@@ -32,7 +32,7 @@ PUBLIC void init_mouse_cursor(int *mouse, int bc)
                 mouse[y * 16 + x] = 0xffffff;	//如果是*则填充黑色
             }
             if (cursor[y][x] == 'O') {
-                mouse[y * 16 + x] = 0x236B8E;	//如果是O则填充白色
+                mouse[y * 16 + x] = 0x236B8E;	//如果是O则填充钢蓝
             }
             if (cursor[y][x] == '.') {
                 mouse[y * 16 + x] = bc;		//如果是.则填充透明色
