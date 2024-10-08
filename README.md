@@ -122,3 +122,6 @@ Makefile里有一个变量“REL”，填版本。
 ### BuildVersion 18 【已虚拟机测试】
 2024年10月6日 Guoqiyu1115
 - 调整分辨率
+### BuildVersion 19 【已虚拟机测试】
+2024年10月8日 Cinaodai123
+- 添加了一个makefile
