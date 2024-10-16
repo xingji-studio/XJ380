@@ -5,11 +5,13 @@
 
 #define MAX_SHEET       256
 
+// 系统图层类型
 enum SystemSheetType {
-    FixedSheetType,
-    MovableSheetType,
-    TopSheetType
+    FixedSheetType,  // 固定图层
+    MovableSheetType,  // 可移动图层
+    TopSheetType  // 最顶层图层
 };
+
 
 enum SystemSheetColorType {
     NoAlpha,
@@ -28,10 +30,10 @@ struct SHEET {
 
 struct SHEET_INFO
 {
-    SHEET sheet[MAX_SHEET];
-    VOID *temp_buffer;
-    UINT32 scrx, scry;
-    UINT32 sheet_num;
+    SHEET sheet[MAX_SHEET];  // 图层主体
+    VOID *temp_buffer;  
+    UINT32 scrx, scry;  // 一个图层的 横，纵坐标
+    UINT32 sheet_num;  //
     const FrameBufferConfig *fbc;
 };
 
