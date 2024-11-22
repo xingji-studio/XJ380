@@ -2,7 +2,7 @@
 #ifndef _MEMORY_H_
 #define _MEMORY_H_
 #define FREE_MEMORY 0
-#define OS_COTA     1     // code&data
+#define OS_COTA     1 // code&data
 //#define OS_CODE     1
 //#define OS_DATA     2
 #define AP_CODE     3
@@ -139,7 +139,7 @@ dlexport void sized_mpool_init(sized_mpool_t pool, void *ptr, size_t bsize, size
 dlexport void *sized_mpool_alloc(sized_mpool_t pool);
 
 /**
- *\brief 
+ *\brief
  *
  *\param pool     内存池
  *\param ptr      param

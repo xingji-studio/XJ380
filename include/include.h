@@ -4,18 +4,18 @@
 #define _INCLUDE_HPP_
 
 #include "./cppinc/GOP.hpp"
-#include "./global/boot.h"
-#include "./cppinc/sheet.h"
 #include "./cppinc/proto.hpp"
-#include "./global/stdint.h"
+#include "./cppinc/sheet.h"
+#include "./global/apic.h"
+#include "./global/boot.h"
+#include "./global/gdt.h"
 #include "./global/global_color.h"
 #include "./global/memory.h"
-#include "./global/gdt.h"
 #include "./global/protect.h"
-#include "./global/apic.h"
+#include "./global/stdint.h"
 
 extern "C" {
-#include "./global/idt.h"
 #include "./efi.h"
+#include "./global/idt.h"
 }
-#endif 
+#endif

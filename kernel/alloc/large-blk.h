@@ -37,8 +37,7 @@ finline large_blk_t large_blk_find(large_blks_t blks, void *ptr) {
 }
 
 // 保证 size 大于 ALLOC_LARGE_BLK_SIZE
-finline void *large_blk_alloc(size_t size, large_blks_t blks, cb_reqmem_t reqmem,
-                              cb_delmem_t delmem) {
+finline void *large_blk_alloc(size_t size, large_blks_t blks, cb_reqmem_t reqmem, cb_delmem_t delmem) {
   size      = PADDING_4k(size);
   void *ptr = reqmem(null, size);
   if (ptr == null) return null;

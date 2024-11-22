@@ -52,7 +52,7 @@ Restore_all:
 
     popq %rax
     addq $0x10, %rsp // 弹出变量FUNC和errcode
-    
+
     sti
     iretq
 
@@ -85,23 +85,23 @@ Err_Code:
 	pushq	%r15
 
     cld
-    
+
     movq ERRCODE(%rsp), %rsi    // 把错误码装进rsi，作为函数的第二个参数
     movq FUNC(%rsp), %rdx
-    
+
     movq $0x10, %rdi    // 加载内核段的地址
     movq %rdi, %ds
     movq %rdi, %es
 
     movq %rsp, %rdi // 把栈指针装入rdi，作为函数的第一个的参数
-    
+
     callq *%rdx //调用服务程序 带*号表示调用的是绝对地址
     jmp ret_from_exception
 
 
 // 0 #DE 除法错误
 ENTRY(divide_error)
-    
+
     pushq $0                                    // 由于#DE不会产生错误码，但是为了保持弹出结构的一致性，故也压入一个错误码0
     pushq %rax                                  // 先将rax入栈
     leaq wsod_unexpect_intrrupt(%rip), %rax     // 获取中断服务程序的地址
@@ -110,8 +110,8 @@ ENTRY(divide_error)
 
 // 1 #DB 调试异常
 ENTRY(debug)
-    pushq $0    
-    pushq %rax  
+    pushq $0
+    pushq %rax
     leaq wsod_unexpect_intrrupt(%rip), %rax    // 获取中断服务程序的地址
     xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
     jmp Err_Code

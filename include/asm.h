@@ -1,12 +1,9 @@
 #pragma once
 
-#ifndef _ASM_H_
-#define _ASM_H_
-
 // 符号名
-#define SYMBOL_NAME(X) X
+#define SYMBOL_NAME(X)       X
 // 符号名字符串
-#define SYMBOL_NAME_STR(X) #X
+#define SYMBOL_NAME_STR(X)   #X
 // 符号名label
 #define SYMBOL_NAME_LABEL(X) X##:
 
@@ -16,8 +13,6 @@
 
 #define ____cacheline_aligned __attribute__((__aligned__(L1_CACHE_BYTES)))
 
-#define ENTRY(name)            \
-    .global SYMBOL_NAME(name); \
-    SYMBOL_NAME_LABEL(name)
-
-#endif
+#define ENTRY(name)                                                                                                                                  \
+  .global SYMBOL_NAME(name);                                                                                                                         \
+  SYMBOL_NAME_LABEL(name)

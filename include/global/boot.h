@@ -2,10 +2,9 @@
 #ifndef _BOOT_H_
 #define _BOOT_H_
 #include "../efi.h"
-#include "./stdint.h"
 #include "./memory.h"
-typedef struct
-{
-    MEMORY_MAP MemoryMap;
+#include "./stdint.h"
+typedef struct {
+  MEMORY_MAP MemoryMap;
 } BOOT_CONFIG;
 #endif

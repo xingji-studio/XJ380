@@ -47,10 +47,10 @@ void init_MemoryManager(const FrameBufferConfig &fbc, BOOT_CONFIG *BootConfig) {
         EfiMemory++;
     }
     */
-  OS_MEMORY_DESCRIPTOR *OsMemory          = NULL;
-  int                   EfiMemoryPageSize = (BootConfig->MemoryMap.MapSize >> 12) + 1;
-  EFI_PHYSICAL_ADDRESS  OsMemoryAddress   = 0;
-  int EfiDescriptorCount = BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize;
+  OS_MEMORY_DESCRIPTOR *OsMemory           = NULL;
+  int                   EfiMemoryPageSize  = (BootConfig->MemoryMap.MapSize >> 12) + 1;
+  EFI_PHYSICAL_ADDRESS  OsMemoryAddress    = 0;
+  int                   EfiDescriptorCount = BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize;
   for (int i = 0; i < EfiDescriptorCount; i++) {
     if (EfiMemoryPageSize < EfiMemory[i].NumberOfPages && EfiMemory[i].Type == 7) {
       OsMemoryAddress = EfiMemory[i].PhysicalStart;
@@ -88,8 +88,7 @@ void init_MemoryManager(const FrameBufferConfig &fbc, BOOT_CONFIG *BootConfig) {
     }
 
     if (i > 0 && OsMemory->Type == (OsMemory - 1)->Type) {
-      if (OsMemory->PhysicalStart ==
-          (OsMemory - 1)->PhysicalStart + ((OsMemory - 1)->PageSize << 12)) {
+      if (OsMemory->PhysicalStart == (OsMemory - 1)->PhysicalStart + ((OsMemory - 1)->PageSize << 12)) {
         (OsMemory - 1)->PageSize += OsMemory->PageSize;
         continue;
       }

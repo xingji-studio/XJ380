@@ -138,9 +138,7 @@ dlexport void *mman_alloc(mman_t man, size_t size) {
   if (size == 0) size = 2 * sizeof(size_t);
   size = PADDING(size);
 
-  if (size >= ALLOC_LARGE_BLK_SIZE) {
-    return large_blk_alloc(size, man->large, man->cb_reqmem, man->cb_delmem);
-  }
+  if (size >= ALLOC_LARGE_BLK_SIZE) { return large_blk_alloc(size, man->large, man->cb_reqmem, man->cb_delmem); }
 
   void *ptr = freelists_match(man->freed, size);
 

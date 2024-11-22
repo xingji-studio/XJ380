@@ -3,15 +3,15 @@
 #ifndef _CINCLUDE_H_
 #define _CINCLUDE_H_
 
-#include "./global/stdint.h"
-#include "./cinc/fbc.h"
 #include "./cinc/elf.h"
-#include "./global/global_color.h"
-#include "./global/memory.h"
+#include "./cinc/fbc.h"
 #include "./efi.h"
+#include "./global/apic.h"
 #include "./global/boot.h"
 #include "./global/gdt.h"
+#include "./global/global_color.h"
 #include "./global/idt.h"
+#include "./global/memory.h"
 #include "./global/protect.h"
-#include "./global/apic.h"
-#endif 
+#include "./global/stdint.h"
+#endif

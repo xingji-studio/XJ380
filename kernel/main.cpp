@@ -1,9 +1,9 @@
-#include "../include/include.h"
 #include "../include/efi.h"
+#include "../include/include.h"
 #include "./build_settings.h"
 
-#define NULL        0
-SHEET_INFO          shtinf;
+#define NULL 0
+SHEET_INFO shtinf;
 
 static inline __attribute__((always_inline)) char *u64tostrb16(char *buf, size_t len, uint64_t n) {
   char *s = buf + len;
@@ -18,21 +18,21 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
   disable_intr();
   init_gdt();
   init_idt();
-  
+
   //unsigned long long spp_status;
   //struct EFI_SIMPLE_POINTER_STATE spp_state;
 
   //char                 str[3]; // 打印用的字符串
   //struct EFI_INPUT_KEY key;    // 用于接收按键
 
-  EFI_TIME time;
+  EFI_TIME              time;
   EFI_TIME_CAPABILITIES time_capab;
-  
+
   init_MemoryManager(fbc, BootConfig);
 
   UINT16 desktop_sheet_id = 1145; // 如果SheetTest那行输出的是1145的话那么绝对有问题
-  UINT16 dock_sheet_id = 1145;
-  UINT16 mouse_sheet_id = 1145;
+  UINT16 dock_sheet_id    = 1145;
+  UINT16 mouse_sheet_id   = 1145;
   init_sheet(fbc, &shtinf);
 
   int mouse_x = 128;
@@ -89,7 +89,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     PrintString(&shtinf, &desktop_sheet_id, 8, 400, "SheetManagerTest", WHITE);
     PrintDec(&shtinf, &desktop_sheet_id, 8, 416, (UINT64)desktop_sheet_id, WHITE);
     PrintDec(&shtinf, &desktop_sheet_id, 148, 416, (UINT64)*shtinf.sheet[0].number, WHITE);
-    
+
     PrintHex(&shtinf, &desktop_sheet_id, 8, 432, (UINT64)shtinf.temp_buffer, WHITE);
     PrintDec(&shtinf, &desktop_sheet_id, 148, 432, (UINT64)shtinf.sheet_num, WHITE);
 
@@ -101,7 +101,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
   draw_mouse(&shtinf, &mouse_sheet_id);
 
-  refresh_sheet(&shtinf);   // 刷新
+  refresh_sheet(&shtinf); // 刷新
 
   while (1) {
     /*
@@ -129,7 +129,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
       // out
       if (spp_state.LeftButton == 1) {
         int tx1 = shtinf.scrx * 0.1875;
-        if (mouse_x > tx1 && mouse_x < tx1 + 16 && 
+        if (mouse_x > tx1 && mouse_x < tx1 + 16 &&
                 mouse_y > 4 && mouse_y < 20) {
           SystemTable.RuntimeServices->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
         }
@@ -142,7 +142,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
       sppy /= 0x2000;
       mouse_x += sppx;
       mouse_y += sppy;
-      
+
       if (mouse_x < 0) { mouse_x = 0; }
       if (mouse_y < 0) { mouse_y = 0; }
       if (mouse_x > shtinf.scrx - 1) { mouse_x = shtinf.scrx - 1; }
@@ -150,11 +150,11 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
       move_mouse(&shtinf, &mouse_sheet_id, mouse_x, mouse_y);
       SPP.Reset(&SPP, 0);
-      refresh_part_sheet(&shtinf, tbx, tby, 
-                                tbx + shtinf.sheet[mouse_sheet_id].width, 
+      refresh_part_sheet(&shtinf, tbx, tby,
+                                tbx + shtinf.sheet[mouse_sheet_id].width,
                                 tby + shtinf.sheet[mouse_sheet_id].height);
-      refresh_part_sheet(&shtinf, shtinf.sheet[mouse_sheet_id].bx, shtinf.sheet[mouse_sheet_id].by, 
-                                shtinf.sheet[mouse_sheet_id].bx + shtinf.sheet[mouse_sheet_id].width, 
+      refresh_part_sheet(&shtinf, shtinf.sheet[mouse_sheet_id].bx, shtinf.sheet[mouse_sheet_id].by,
+                                shtinf.sheet[mouse_sheet_id].bx + shtinf.sheet[mouse_sheet_id].width,
                                 shtinf.sheet[mouse_sheet_id].by + shtinf.sheet[mouse_sheet_id].height);
     }
     */

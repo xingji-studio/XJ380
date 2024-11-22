@@ -12,8 +12,7 @@ struct EFI_SIMPLE_POINTER_PROTOCOL     *SPP;  // 鼠标
 struct EFI_BATTERY_CHARGING_PROTOCOL   *BAT;  // 电池
 EFI_HANDLE                              IM;
 
-static inline __attribute__((always_inline)) uint16_t *u64tostrb16(uint16_t *buf, size_t len,
-                                                                   uint64_t n) {
+static inline __attribute__((always_inline)) uint16_t *u64tostrb16(uint16_t *buf, size_t len, uint64_t n) {
   uint16_t *s = buf + len;
   *--s        = '\0';
   if (n == 0) return (*--s = '0', s);
@@ -35,7 +34,7 @@ struct EFI_GUID spp_guid = {
     0x31878c87, 0xb75, 0x11d5, {0x9a, 0x4f, 0x0, 0x90, 0x27, 0x3f, 0xc1, 0x4d}
 };
 struct EFI_GUID battery_guid = {
-  0x840cb643, 0x8198, 0x428a, {0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9}
+    0x840cb643, 0x8198, 0x428a, {0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9}
 };
 
 void putc(unsigned short c) {
@@ -95,8 +94,7 @@ void free(void *buf) {
 EFI_STATUS mallocAt(EFI_PHYSICAL_ADDRESS addr, UINTN size) {
   EFI_STATUS           status;
   EFI_PHYSICAL_ADDRESS allocated_addr = addr;
-  status =
-      BS->AllocatePages(AllocateAnyPages, EfiLoaderData, (size + 0xfff) / 0x1000, &allocated_addr);
+  status                              = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, (size + 0xfff) / 0x1000, &allocated_addr);
   return status;
 }
 
@@ -134,8 +132,7 @@ EFI_STATUS GetMMP(MEMORY_MAP *MemoryMap) {
   MemoryMap->Buffer = malloc(MemoryMap->MapSize);
 
   // 获取内存表
-  while (BS->GetMemoryMap(&MemoryMap->MapSize, (EFI_MEMORY_DESCRIPTOR *)MemoryMap->Buffer,
-                          &MemoryMap->MapKey, &MemoryMap->DescriptorSize,
+  while (BS->GetMemoryMap(&MemoryMap->MapSize, (EFI_MEMORY_DESCRIPTOR *)MemoryMap->Buffer, &MemoryMap->MapKey, &MemoryMap->DescriptorSize,
                           &MemoryMap->DescriptorVersion) == EFI_BUFFER_TOO_SMALL) {
     if (MemoryMap->Buffer) {
       free(MemoryMap->Buffer);
@@ -151,22 +148,17 @@ EFI_STATUS GetMMP(MEMORY_MAP *MemoryMap) {
   return GetMemoryMapStatus;
 }
 
-void SwitchToResolution(unsigned int x, unsigned int y)
-{
-    unsigned long long sizeofInfo = 0;
-    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
-    for (unsigned int i = 0; i < GOP->Mode->MaxMode; i++) {
-        GOP->QueryMode(GOP, i, &sizeofInfo, &info);
+void SwitchToResolution(unsigned int x, unsigned int y) {
+  unsigned long long                    sizeofInfo = 0;
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
+  for (unsigned int i = 0; i < GOP->Mode->MaxMode; i++) {
+    GOP->QueryMode(GOP, i, &sizeofInfo, &info);
 
-        if (info->HorizontalResolution == x && info->VerticalResolution == y) {
-            GOP->SetMode(GOP, i);
-        }
-    }
+    if (info->HorizontalResolution == x && info->VerticalResolution == y) { GOP->SetMode(GOP, i); }
+  }
 }
 
-
-typedef void (*__attribute__((sysv_abi))
-              Kernel)(const struct FrameBufferConfig *, struct EFI_SYSTEM_TABLE *, struct BOOT_CONFIG *);
+typedef void (*__attribute__((sysv_abi)) Kernel)(const struct FrameBufferConfig *, struct EFI_SYSTEM_TABLE *, struct BOOT_CONFIG *);
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable) {
   efi_init(ImageHandle, SystemTable);
@@ -220,9 +212,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
   SwitchToResolution(1280, 720);
 
-  struct FrameBufferConfig config = {
-      (UINT8 *)GOP->Mode->FrameBufferBase, GOP->Mode->Info->PixelsPerScanLine,
-      GOP->Mode->Info->HorizontalResolution, GOP->Mode->Info->VerticalResolution};
+  struct FrameBufferConfig config = {(UINT8 *)GOP->Mode->FrameBufferBase, GOP->Mode->Info->PixelsPerScanLine, GOP->Mode->Info->HorizontalResolution,
+                                     GOP->Mode->Info->VerticalResolution};
 
   switch (GOP->Mode->Info->PixelFormat) {
   case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
@@ -249,7 +240,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
   ExitBSStatus = BS->ExitBootServices(ImageHandle, BootConfig.MemoryMap.MapKey);
 
-  if(EFI_ERROR(ExitBSStatus)) {
+  if (EFI_ERROR(ExitBSStatus)) {
     puts(L"XJ380 does not boot properly. Please visit "
          L"https://xingjisoft.top/product/os/xj380/error.html. Error code: "
          L"CANNOT_BOOT_SYSTEM");
