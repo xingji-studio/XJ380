@@ -107,7 +107,6 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
   //wsod_debug();
 
   draw_mouse(&shtinf, &mouse_sheet_id);
-
   refresh_sheet(&shtinf);   // 刷新
   while (1) {
     /*
