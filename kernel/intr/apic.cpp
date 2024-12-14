@@ -106,7 +106,7 @@ void init_x2Apic(UINT64 MADT) {
         }
     }
 
-    // 启用xAPIC和x2APIC
+    // 启用APIC和x2APIC
     UINT32 ApicMsrEax, ApicMsrEdx;
     GetMSR(IA32_APIC_BASE_MSR, &ApicMsrEax, &ApicMsrEdx);
     ApicMsrEax |= IA32_APIC_BASE_MSR_ENABLE;    // 0000 0000 0000 0000 0000 1000 0000 0000 启用APIC
@@ -114,7 +114,7 @@ void init_x2Apic(UINT64 MADT) {
     SetMSR(IA32_APIC_BASE_MSR,  ApicMsrEax,  ApicMsrEdx);
     GetMSR(IA32_APIC_BASE_MSR, &ApicMsrEax, &ApicMsrEdx);
     // 检测是否启用
-    if (ApicMsrEax & 0xC00) { /* 好像没啥要干的 */ }
+    if (ApicMsrEax & 0xC00) { write_serial_string("xAPIC Enabled\n"); }
     
     // 设置SVR寄存器，启用Local APIC，禁止EOI广播
     GetMSR(IA32_APIC_SVR_MSR, &ApicMsrEax, &ApicMsrEdx);
@@ -142,6 +142,37 @@ void init_x2Apic(UINT64 MADT) {
     io_mfence();
 }
 
+void init_xApic(UINT64 MADT) {
+    //TODO: xAPIC
+    //下面，全TM是错的
+    // ACPI_TABLE_HEADER      *MadtHeader           = (ACPI_TABLE_HEADER *)(MADT);             // 获取表头
+    // MADT_FLAG              *MadtFlag             = (MADT_FLAG *)(MadtHeader + 1);           // 获取Flag
+    // UINT8                  *MadtEntryPointer     = (UINT8 *)(MadtFlag + 1);                 // 获取表开头
+    // UINT64                  LocalApicAddr        = MadtFlag->LocalApicAddr;                 // APIC寄存器地址
+
+    // // 遍历所有表入口
+    // for (/* PASS */; MadtEntryPointer <= MadtEntryPointer + MadtHeader->length; /* PASS */) {
+    //     MADT_ENTRY_FLAG    *MadtEntryFlagPointer = (MADT_ENTRY_FLAG *)(MadtEntryPointer);   // 获取入口类型
+    //     if (MadtEntryFlagPointer->EntryType == 5) {
+    //         MADT_LOCAL_APIC_AddrOverride *LApicAddrEntry = (MADT_LOCAL_APIC_AddrOverride *)(MadtEntryFlagPointer + 1);
+    //         // 如果定义了就用这个（虽然这个判断看起来很若至但考虑到有些良心厂商emmmmm以防万一）
+    //         if (LApicAddrEntry->LocalApicAddr) {
+    //             LocalApicAddr = LApicAddrEntry->LocalApicAddr;
+    //         }
+    //     }
+    // }
+
+    // // 启用APIC和x2APIC
+    // UINT32 ApicMsrEax, ApicMsrEdx;
+    // GetMSR(IA32_APIC_BASE_MSR, &ApicMsrEax, &ApicMsrEdx);
+    // ApicMsrEax |= IA32_APIC_BASE_MSR_ENABLE;
+    // SetMSR(IA32_APIC_BASE_MSR, ApicMsrEax, ApicMsrEdx);
+    // GetMSR(IA32_APIC_BASE_MSR, &ApicMsrEax, &ApicMsrEdx);
+    // if (ApicMsrEax & 0xC00) { 
+    //     write_serial_string("xAPIC Enabled\n");
+    // }
+}
+
 /** 
  * 
  * @brief 初始化Local APIC
@@ -158,7 +189,7 @@ void init_LocalApic(UINT64 MADT) {
     if (check_apic() == 2) {
         init_x2Apic(MADT);
     } else if (check_apic() == 1) {
-        //
+        init_xApic(MADT);
     } else {
         wsod_apic_not_found();
     }
