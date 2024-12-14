@@ -40,13 +40,3 @@ void write_serial_string(char *str) {
       write_serial(*str++);
    }
 }
-
-int serial_received() {
-   return inb(PORT + 5) & 1;
-}
-
-char read_serial() {
-   while (serial_received() == 0);
-
-   return inb(PORT);
-}
