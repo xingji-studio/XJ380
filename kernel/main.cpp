@@ -85,6 +85,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     draw_rect(&shtinf, &desktop_sheet_id, 740 - 472, 300, 760 - 472, 320, LIGHT_GREEN);
     draw_rect(&shtinf, &desktop_sheet_id, 760 - 472, 300, 780 - 472, 320, BLUE);
     draw_rect(&shtinf, &desktop_sheet_id, 780 - 472, 300, 800 - 472, 320, SKY_BLUE);
+    draw_rect(&shtinf, &desktop_sheet_id, 800 - 472, 300, 820 - 472, 320, GHOST_WHITE);
+    draw_rect(&shtinf, &desktop_sheet_id, 820 - 472, 300, 840 - 472, 320, ORANGE);
 
     PrintString(&shtinf, &desktop_sheet_id, 8, 332, "MemoryMapTypeSheet", WHITE);
     PrintString(&shtinf, &desktop_sheet_id, 8, 348, "0x0: Free", WHITE);
@@ -107,7 +109,6 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
   draw_mouse(&shtinf, &mouse_sheet_id);
 
   refresh_sheet(&shtinf);   // 刷新
-
   while (1) {
     /*
     spp_status = SPP.GetState(&SPP, &spp_state);
