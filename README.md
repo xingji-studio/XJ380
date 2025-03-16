@@ -4,43 +4,15 @@ XINGJI工作室A级机密 | 保密编号XSEC202212011-11-A
 1、严禁泄露源代码及非正式版镜像。<br>
 2、Push代码请推送到自己的分支上。<br>
 3、严禁擅自合并分支。<br>
-4、main分支为主分支，每个主分支版本要新建一个分支专门储存。<br>
-5、编译环境为Windows10\11。请严格按照规定配置开发环境。<br>
-6、更新日志按照BV1作为规范（版本+【状态】 日期+用户名），状态分为 已实机测试 \ 已VM测试 \ 已虚拟机测试 \ 通过编译未测试 \ 未通过编译未测试 \ 暂未编译（如果实机运行不通过须使用VMWare进行测试）
+4、编译环境为Linux（或WSL）。请严格按照规定配置开发环境。<br>
+5、更新日志按照BV1作为规范（版本+【状态】 日期+用户名），状态分为 已实机测试 \ 已VM测试 \ 已虚拟机测试 \ 通过编译未测试 \ 未通过编译未测试 \ 暂未编译（如果实机运行不通过须使用VMWare进行测试）
 ## 环境配置
 ### 环境所用软件
 - mingw-w64
 - x86_64-elf-tools
 - make
 - qemu
-- dd
-### make
-1、去这里下载并安装make(安装至默认路径)：<br>
-https://sourceforge.net/projects/gnuwin32/files/make/3.81/make-3.81.exe/download?use_mirror=jaist&download=
-### 其他
-已经配置好放在tools里了。
-### 环境变量
-1、在搜索框搜索“编辑系统环境变量”<br>
-2、选择“环境变量”<br>
-3、双击“Path”一栏<br>
-4、选择“新建”<br>
-5、输入路径<br>
-6、重复第4 5步
-路径：
-- C:\Program Files (x86)\GnuWin32\bin
-## 编译须知
-make：编译并运行。<br>
-make mkrel：编译并输出至文件夹（需手动创建并复制文件至镜像）。<br>
-make clear：清空编译出来的所有文件。<br>
-<br>
-Makefile里有一个变量“REL”，填版本。
-## 版本命名规则
-日常测试版：XJ380_DEBUG<br>
-测试完成的构建基础功能版：XJ380_BUILD_V<填版本，例如BuildVersion2就是V2><br>
-测试完成的开发版：XJ380_BETA_V<同样填版本><br>
-正式版：XJ380_RELEASE_V<大版本号><br>
-<br>
-自己玩的话愿意叫啥叫啥。
+- 剩下对着makefile装吧反正linux简单（bushi
 
 ## 更新日志
 
@@ -199,11 +171,11 @@ Makefile里有一个变量“REL”，填版本。
 - IO APIC设置成功（大抵是吧）
 
 ### BuildVersion 31 【已虚拟机测试】
-2025年1月20日 XIAOYI
+2025年1月20日 XIAOYI12
 - 增加Hpet高精计时器解析,并成功获取 nanoTime
 
 ### BuildVersion 32 【已虚拟机测试】
-2025年1月21日 XIAOYI & CodeCube
+2025年1月21日 XIAOYI12 & CodeCube
 - 支持x2APIC (LocalAPIC/IO APIC)
 - 启用APIC时钟中断
 
@@ -219,6 +191,65 @@ Makefile里有一个变量“REL”，填版本。
 ### BuildVersion 35 【已虚拟机测试】
 2025年1月25日 Guoqiyu1115
 - 修复了图层管理在重启后卡死循环的bug
+
+### BuildVersion 36 【已虚拟机测试】
+2025年1月31日 VOID
+- SMP
+
+### BuildVersion 37 【已虚拟机测试】
+2025年1月31日 VOID
+- 重新映射页表
+
+### BuildVersion 38 【已虚拟机测试】
+2025年2月1日 VOID
+- 异常回溯
+
+### BuildVersion 39 【已虚拟机测试】
+2025年2月1日 VOID
+- 进程调度
+
+### BuildVersion 40 【已虚拟机测试】
+2025年2月1日 VOID
+- 多任务
+- 内核提升至高地址
+
+### BuildVersion 41 【已虚拟机测试】
+2025年2月3日 VOID & Code-Cube
+- 修复了亿点点bug
+- 更换为makefile
+
+### BuildVersion 42 【已虚拟机测试】
+2025年2月3日 VOID
+- PCI驱动
+- AHCI驱动
+
+### BuildVersion 43 【已虚拟机测试】
+2025年2月3日 VOID
+- PCIe驱动
+- NVMe驱动
+
+### BuildVersion 44 【已虚拟机测试】
+2025年2月4日 VOID & Code-Cube
+- 修复了亿些warning
+- 封装了通用中断处理函数
+
+### BuildVersion 45 【已虚拟机测试】
+2025年2月4日 VOID & Code-Cube
+- 修复了亿些warning
+- 封装了通用中断处理函数
+
+### BuildVersion 46 【已虚拟机测试】
+2025年2月4日 VOID
+- VFS
+- 文件系统（FAT32）
+
+### BuildVersion 47 【已虚拟机测试】
+2025年2月6日 VOID
+- syscall
+
+### BuildVersion 48 【已虚拟机测试】
+2025年3月16日 VOID
+- 修复硬盘驱动（execve死循环bug）
 
 ## 中断号分配表
 ### 0   ~   31	异常
