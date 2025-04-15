@@ -1,0 +1,20 @@
+#include "include.h"
+
+//哦，我们亲爱的派
+#define PI (float64_t)3.1415926535 //搞笑版:3.14159265358979323846264338327950288419716939937510582097494459230781640628620899
+#define TAU (float64_t)6.2831853071 //搞笑版:6.28318530717958647692528676655900576839433879875021164194988918553642212019584998
+#define PI_DIV_2 (float64_t)1.5707963267 //搞笑版:1.570796326794896619231321691639751442098584699687552910487840454326648213393607260249141273724587006606315588174881520920962829254091715364367892590360011330530548820466521384146951941511609433057270365759591953092186117381932611793105118548074462379962749567351885752724891227938183011949128831426076896280457
+
+dlimport int32_t equal(float64_t elem1, float64_t elem2);
+dlimport float64_t power_unsigned_exp(float64_t base, uint32_t exponent);
+dlimport float64_t pow(float64_t base, int32_t exponent);
+dlimport double sqrt(double x);
+dlimport double sin(double x);
+dlimport double cos(double x);
+dlimport double acos(double x);
+dlimport unsigned int abs(int value);
+dlimport double fabs(double x);
+dlimport double floor(double x);
+dlimport double ceil(double x);
+dlimport double round(double x);
+dlimport double fmod(double x, double y);
