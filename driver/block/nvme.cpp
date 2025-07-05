@@ -161,25 +161,25 @@ void failed_nvme(NVME_CONTROLLER *ctrl)
 
     if (ctrl->ICQ.CQE)
     {
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)ctrl->ICQ.CQE), 1);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)ctrl->ICQ.CQE), 1);
     }
     if (ctrl->ISQ.SQE)
     {
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)ctrl->ISQ.SQE), 1);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)ctrl->ISQ.SQE), 1);
     }
     if (ctrl->ACQ.CQE)
     {
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)ctrl->ACQ.CQE), 1);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)ctrl->ACQ.CQE), 1);
     }
     if (ctrl->ASQ.SQE)
     {
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)ctrl->ASQ.SQE), 1);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)ctrl->ASQ.SQE), 1);
     }
 }
 
 void failed_namespace(NVME_IDENTIFY_NAMESPACE *identifyNS)
 {
-    PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)identifyNS), 1);
+    PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)identifyNS), 1);
 }
 
 int NvmeRead(void *dev, void *buf, size_t count, int idx, int flags)
@@ -302,7 +302,7 @@ void init_nvme()
 
     ctrl->NSC = identify->NNAM;
     uint8_t mdts = identify->MDTS;
-    PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)identify), 1);
+    PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)identify), 1);
 
     if (ctrl->NSC == 0)
     {
@@ -425,7 +425,7 @@ void init_nvme()
         if (!NVME_DMA_MEMORY)
         {
             pagCont = 1;
-            NVME_DMA_MEMORY = PAGE_ALLOC.alloc_pages(pagCont);
+            NVME_DMA_MEMORY = (void *)PAGE_ALLOC.alloc_pages(pagCont);
         }
 
         NVME_NAMESPACE *ns = (NVME_NAMESPACE *)malloc(sizeof(NVME_NAMESPACE));

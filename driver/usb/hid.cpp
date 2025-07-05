@@ -150,8 +150,8 @@ uint32_t ConfigureHIDKeyboard(USB_COMMON *common, USB_ENDPOINT *epdesc)
 
     KERNEL_MAPPER mapper((uint64_t *)convert_physical_to_virtual((uint64_t)current_task->mm->pgd));
 
-    uint64_t keyevent0_phys = (uint64_t)PAGE_ALLOC.alloc_page();
-    uint64_t keyevent1_phys = (uint64_t)PAGE_ALLOC.alloc_page();
+    uint64_t keyevent0_phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
+    uint64_t keyevent1_phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
     uint64_t keyevent0_virt = (uint64_t)convert_physical_to_virtual(keyevent0_phys);
     uint64_t keyevent1_virt = (uint64_t)convert_physical_to_virtual(keyevent1_phys);
 

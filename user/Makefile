@@ -1,12 +1,12 @@
 all: init.elf shell.elf cp537.elf
 
-export CFLAGS ?= -O0 -Wall -g -ffreestanding -fno-builtin -mno-sse -mno-mmx -mno-sse2 -m64 -std=c++11 -fno-stack-protector -fno-exceptions -fshort-wchar -nostdinc
+export CFLAGS ?= -O0 -Wall -g3 -ffreestanding -fno-builtin -mno-sse -mno-mmx -mno-sse2 -m64 -std=c++11 -fno-stack-protector -fno-exceptions -fshort-wchar -nostdinc
 
 build_xapi:
 	make -C xapi
 
 init.elf: init.c
-	@x86_64-linux-musl-gcc -static $< -o ../out/$@
+	@musl-gcc -static $< -o ../out/$@
 	@$(OBJD) -x -d -s ../out/$@ > ../out/$@.txt
 	@echo "CC $< -> ../out/$@"
 

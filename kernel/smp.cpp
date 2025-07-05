@@ -107,7 +107,7 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
     __asm__ __volatile__(
         "fnclex \n\t"
         "fninit \n\t");
-    current_task->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_page());
+    current_task->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(1));
     xmemset(current_task->fpu, 0, sizeof(fpu_context));
     current_task->fpu->mxscr = 0x1f80;
     current_task->fpu->fcw = 0x037f;
@@ -263,13 +263,13 @@ void SMP::ap_startup(uint64_t madt_addr)
         *tr = tr_value;
         init_tss[i] = INIT_TSS;
         gdt_set_system_gate(tr_value, (UINT64)&init_tss[i], sizeof(init_tss[i]) - 1, 0x89, 0xAF);
-        uint64_t stack_start = convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages_align(STACK_SIZE / PAGE_SIZE, STACK_SIZE) + STACK_SIZE);
+        uint64_t stack_start = convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(STACK_SIZE / PAGE_SIZE) + STACK_SIZE);
         xmemset((void *)stack_start, 0, STACK_SIZE);
         *rsp = stack_start;
         init_tss[i].rsp0 = stack_start;
         init_tss[i].rsp1 = stack_start;
         init_tss[i].rsp2 = stack_start;
-        uint64_t ist_stack_start = convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages_align(STACK_SIZE / PAGE_SIZE, STACK_SIZE) + STACK_SIZE);
+        uint64_t ist_stack_start = convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(STACK_SIZE / PAGE_SIZE) + STACK_SIZE);
         xmemset((void *)ist_stack_start, 0, STACK_SIZE);
         init_tss[i].ist1 = ist_stack_start;
         init_tss[i].ist2 = ist_stack_start;

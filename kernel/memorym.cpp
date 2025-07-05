@@ -6,15 +6,6 @@
 extern bool MemoryWasInit;
 #endif
 
-typedef struct
-{
-    UINT32 Type;
-    EFI_PHYSICAL_ADDRESS PhysicalStart;
-    EFI_VIRTUAL_ADDRESS VirtualStart;
-    UINT64 NumberOfPages;
-    UINT64 Attribute;
-} __attribute__((__aligned__(16))) EfiMemoryDesc;
-
 extern "C" void memory_init(void *ptr, size_t size);
 extern spinlock_t malloc_lock;
 
@@ -79,84 +70,67 @@ void set_bitmap(void* bitmap, size_t size) {
     }
 }
 
+// 启用ACPI之后，EfiACPIReclaimMemory 区域的内存也可以自由使用
+// 另外，不知道EfiRuntimeServicesCode和EfiRuntimeServicesData是什么情况
+// 这里就先不动他俩了
+static bool is_os_available_memory(UINT32 type) {
+    switch(type) {
+        case EfiLoaderCode:
+        // case EfiLoaderData: // EfiMemoryDesc数据就在这个区域，要用这个区域也不好办，这里就简单的忽略掉这个区域吧
+        case EfiBootServicesCode:
+        // case EfiBootServicesData: // 同样有EfiMemoryDesc的数据
+        case EfiConventionalMemory:
+            return true;
+    }
+    return false;
+}
+
 void init_MemoryManager(const FrameBufferConfig &fbc, BOOT_CONFIG *BootConfig)
 {
-    // Setup PAGE_ALLOC
-    uint64_t total_pages = 0;
-
-    // 初始化
     write_serial_string("Initializing Memory Manager...\n");
-    EfiMemoryDesc *EfiMemory = (EfiMemoryDesc *)convert_physical_to_virtual((uint64_t)(BootConfig->MemoryMap.Buffer));
-#if BUILD_EDITION == DEBUG_VERSION
-    write_serial_string("MemoryMap:\n");
-#endif
 
-    for (int i = 0; i < (BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize); i++)
-    {
-#if BUILD_EDITION == DEBUG_VERSION
-        write_serial_hex(EfiMemory->Type);
-        write_serial_string(" ");
-        write_serial_hex(EfiMemory->PhysicalStart);
-        write_serial_string(" ");
-        write_serial_hex(EfiMemory->VirtualStart);
-        write_serial_string(" ");
-        write_serial_hex(EfiMemory->NumberOfPages);
-        write_serial_string(" ");
-        write_serial_hex(EfiMemory->Attribute);
-        write_serial_string("\n");
-#endif
-        if (EfiMemory->Type == EfiConventionalMemory)
-        {
-            total_pages += EfiMemory->NumberOfPages;
-        }
-        EfiMemory++;
+    size_t efi_memory_count = BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize;
+    EfiMemoryDesc *efi_memory = (EfiMemoryDesc *)convert_physical_to_virtual((uint64_t)(BootConfig->MemoryMap.Buffer));
+
+    uint64_t total_pages = 0;
+    bitmap_t *prev = nullptr;
+    for(size_t i = 0; i < efi_memory_count; ++i) {
+        if(!is_os_available_memory(efi_memory[i].Type)) continue;
+        if(efi_memory[i].NumberOfPages <= 1) continue;
+
+        bitmap_t *bitmap = (bitmap_t *)convert_physical_to_virtual(efi_memory[i].PhysicalStart);
+        uint8_t *bitmap_data = (uint8_t *)(bitmap + 1);
+
+        xmemset(bitmap_data, 0, bitstr_size(efi_memory[i].NumberOfPages));
+
+        size_t bitmap_page_count = byte_page_size(sizeof(bitmap_t) + bitstr_size(efi_memory[i].NumberOfPages));
+        bit_nset(bitmap_data, 0, bitmap_page_count - 1);
+
+        bitmap->bit_count = efi_memory[i].NumberOfPages;
+        bitmap->prev = prev;
+        prev = bitmap;
+
+        total_pages += efi_memory[i].NumberOfPages - bitmap_page_count;
     }
-    EfiMemory = (EfiMemoryDesc *)convert_physical_to_virtual((uint64_t)(BootConfig->MemoryMap.Buffer));
+
+    PAGE_ALLOC.init(prev);
 
     write_serial_string("Total pages: ");
     write_serial_hex(total_pages);
     write_serial_string("\n");
 
-    uint64_t last_size = ~(0ULL);
-    uint64_t bitmap_phys = 0;
-    uint8_t *bitmap = nullptr;
-
-    uint64_t bitmap_size = ((total_pages / 8) + 7) / 8;
-    for (int i = 0; i < (BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize); i++)
+    /*
     {
-        if (EfiMemory->Type == EfiConventionalMemory && EfiMemory->NumberOfPages * PAGE_SIZE >= bitmap_size && EfiMemory->NumberOfPages * PAGE_SIZE < last_size)
-        {
-            bitmap_phys = EfiMemory->PhysicalStart;
-            bitmap = (uint8_t *)convert_physical_to_virtual(bitmap_phys);
-        }
-        EfiMemory++;
+        uint64_t a = PAGE_ALLOC.alloc_pages(18);
+        uint64_t b = PAGE_ALLOC.alloc_pages(1);
+        uint64_t c = PAGE_ALLOC.alloc_pages(1);
+        PAGE_ALLOC.free_pages(a, 18);
+        PAGE_ALLOC.free_pages(b, 1);
+        PAGE_ALLOC.free_pages(c, 1);
     }
-    EfiMemory = (EfiMemoryDesc *)convert_physical_to_virtual((uint64_t)(BootConfig->MemoryMap.Buffer));
+    */
 
-    xmemset(bitmap, 0xFF, bitmap_size);
-    write_serial_string("Masked all physical memory\n");
-
-    PAGE_ALLOC.init((void *)0x0, total_pages, bitmap);
-    for (int i = 0; i < (BootConfig->MemoryMap.MapSize / BootConfig->MemoryMap.DescriptorSize); i++)
-    {
-        if (EfiMemory->Type == EfiConventionalMemory)
-        {
-            write_serial_string("Clearing physical memory mask at ");
-            write_serial_hex(EfiMemory->PhysicalStart);
-            write_serial_string(" - ");
-            write_serial_hex(EfiMemory->PhysicalStart + EfiMemory->NumberOfPages * PAGE_SIZE);
-            write_serial_string("\n");
-            for (uint64_t idx = (EfiMemory->PhysicalStart / PAGE_SIZE); idx < (EfiMemory->PhysicalStart / PAGE_SIZE) + EfiMemory->NumberOfPages; idx++)
-            {
-                PAGE_ALLOC.clear_bit(idx);
-            }
-        }
-        EfiMemory++;
-    }
-
-    set_bitmap(bitmap, bitmap_size);
-
-    // EfiMemory = (EfiMemoryDesc *)convert_physical_to_virtual((uint64_t)(BootConfig->MemoryMap.Buffer));
+    //while(1) __asm("hlt");
 
     // Setup heap
     uint64_t cr3;

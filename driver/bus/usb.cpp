@@ -115,7 +115,7 @@ uint32_t ConfigureUSB(USB_COMMON *common)
     USB_CONTROLLER *controller = common->CTRL;
     // Set the max packet size for endpoint 0 of this device
     // Get first 8 byte of device desc
-    uint64_t devinfo_phys = (uint64_t)PAGE_ALLOC.alloc_page();
+    uint64_t devinfo_phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
     USB_DEVICE *devinfo = (USB_DEVICE *)convert_physical_to_virtual(devinfo_phys);
 
     mapper.map_page((uint64_t)devinfo, devinfo_phys, 0x3);
@@ -152,13 +152,13 @@ uint32_t ConfigureUSB(USB_COMMON *common)
     };
 
     common->PIPE = controller->CPIP(common, common->PIPE, &epdesc);
-    PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)devinfo));
+    PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)devinfo), 1);
 
     // Get device config
     USB_CONFIG *config = 0;
 
     {
-        uint64_t cfg_phys = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t cfg_phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         USB_CONFIG *cfg = (USB_CONFIG *)convert_physical_to_virtual(cfg_phys);
 
         mapper.map_page((uint64_t)cfg, cfg_phys, 0x3);

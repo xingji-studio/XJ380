@@ -4,117 +4,64 @@
 // 这个page alloc专门用来dma，task的page table等
 PageAlloc PAGE_ALLOC;
 
-PageAlloc::PageAlloc() : bitmap(nullptr), page_start(nullptr), page_count(0)
-{
+PageAlloc::PageAlloc() :bitmap(nullptr) {}
+
+void PageAlloc::init(bitmap_t *bitmap) {
+    this->bitmap = bitmap;
 }
 
-PageAlloc::~PageAlloc()
-{
-}
-
-void PageAlloc::init(void *page_start, size_t page_count, uint8_t *bitmap)
-{
-    this->page_start = page_start;
-    this->page_count = page_count;
-    this->bitmap = (uint8_t *)bitmap;
-}
-
-void *PageAlloc::alloc_page()
-{
-    for (uint64_t i = 0; i < page_count; i++)
-    {
-        if (!test_bit(i))
-        {
-            set_bit(i);
-            return (void *)((char *)page_start + i * 4096);
-        }
+// 这里还是一个bit一个bit的操作，我知道这样很没有效率
+// 我没有找到一个合适的代码用来移植，另外就是这里这样做的效率还可以接受
+// 要我自己写的话，也同样不太行
+// 如果你相信自己的能力，你来改进一下这个函数
+// 一次操作64个bit可以让这个代码的效率提高64倍
+// 但是同样的复杂度也放在那了
+static long bit_find_clear_range(bitmap_t *bitmap, size_t bit_count) {
+    long prev = -1;
+    size_t count = 0;
+    uint8_t *bitmap_data = (uint8_t *)(bitmap + 1);
+    for(size_t i = 0; i < bitmap->bit_count; ++i) {
+        if(bit_test(bitmap_data, i)) {
+            prev = i; count = 0;
+        } else if(++count == bit_count) return prev + 1;
     }
-    return nullptr; // 没有可用页面
+    return -1;
 }
 
-void PageAlloc::free_page(void *page)
-{
-    uint64_t index = ((char *)page - (char *)page_start) / 4096;
-    if (index < page_count)
-    {
-        clear_bit(index);
+uint64_t PageAlloc::alloc_pages(size_t page_count) {
+    bitmap_t *bitmap = this->bitmap;
+    for(bitmap_t *bitmap = this->bitmap; bitmap; bitmap = bitmap->prev) {
+        long start = bit_find_clear_range(bitmap, page_count);
+        if(start == -1) continue;
+        bit_nset((uint8_t *)(bitmap + 1), start, start + page_count - 1);
+        //return (uint8_t *)bitmap + start * PAGE_SIZE;
+        // 虽然可以直接返回虚拟地址，但是调用的地方太多了
+        // 要把调用的地方全改一遍还是算了，这里就再把虚拟地址转回物理地址返回吧
+        // 为了兼容旧代码
+        void *virt_addr = (uint8_t *)bitmap + start * PAGE_SIZE;
+        return convert_virtual_to_physical((uint64_t)virt_addr);
+    }
+    return 0;
+}
+
+void PageAlloc::free_pages(uint64_t addr, size_t page_count) {
+    for(size_t i = 0; i < page_count; ++i) {
+        this->free_page(addr + i * PAGE_SIZE);
     }
 }
 
-void PageAlloc::set_bit(uint64_t index)
-{
-    bitmap[index / 8] |= (1 << (index % 8));
-}
-
-void PageAlloc::clear_bit(uint64_t index)
-{
-    bitmap[index / 8] &= ~(1 << (index % 8));
-}
-
-bool PageAlloc::test_bit(uint64_t index)
-{
-    return (bitmap[index / 8] & (1 << (index % 8))) != 0;
-}
-
-void *PageAlloc::alloc_pages(size_t page_count)
-{
-    return this->alloc_pages_align(page_count, PAGE_SIZE);
-}
-
-void *PageAlloc::alloc_pages_align(size_t page_count, uint64_t align)
-{
-    if (page_count == 0 || page_count > this->page_count || align == 0)
-    {
-        return nullptr;
+void PageAlloc::free_page(uint64_t addr) {
+    void *page = (void *)convert_physical_to_virtual(addr);
+    for(bitmap_t *bitmap = this->bitmap; bitmap; bitmap = bitmap->prev) {
+        if(page < bitmap) continue;
+        if((uint8_t *)bitmap + bitmap->bit_count * PAGE_SIZE <= page) continue;
+        long bit = ((uint64_t)page - (uint64_t)bitmap) / PAGE_SIZE;
+        uint8_t *bitmap_data = (uint8_t *)(bitmap + 1);
+        if(!bit_test(bitmap_data, bit)) break;
+        bit_clear(bitmap_data, bit);
+        return;
     }
-
-    // 确保对齐是页大小的倍数且是2的幂
-    if ((align % 4096) != 0 || (align & (align - 1)) != 0)
-    {
-        return nullptr;
-    }
-
-    uint64_t start_page = 0;
-    uint64_t consecutive_free = 0;
-    uint64_t align_pages = align / 4096; // 对齐要求的页面数
-
-    for (uint64_t i = 0; i < this->page_count; i++)
-    {
-        if (!test_bit(i))
-        {
-            consecutive_free++;
-            if (consecutive_free >= page_count)
-            {
-                start_page = i - page_count + 1;
-
-                // 检查对齐要求
-                uint64_t addr = (uint64_t)this->page_start + start_page * 4096;
-                if ((addr & (align - 1)) == 0)
-                {
-                    // 满足对齐要求，标记页面为已使用
-                    for (uint64_t j = 0; j < page_count; j++)
-                    {
-                        set_bit(start_page + j);
-                    }
-                    return (void *)addr;
-                }
-                // 不满足对齐要求，继续搜索
-                consecutive_free = page_count - 1; // 保留可能的连续空间
-            }
-        }
-        else
-        {
-            consecutive_free = 0;
-        }
-    }
-
-    return nullptr; // 没有找到满足条件的连续页面
-}
-
-void PageAlloc::free_pages(void *page, size_t page_count)
-{
-    for (size_t i = 0; i < page_count; i++)
-    {
-        free_page((void *)((char *)page + i * 4096));
-    }
+    // 1. 找不到管理page的位图（地址不在任何管理区域）
+    // 2. 检测到双重释放（页面已是空闲状态）
+    while(1) asm volatile("hlt");
 }

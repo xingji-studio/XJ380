@@ -18,7 +18,7 @@ uint64_t KERNEL_MAPPER::map_page(uint64_t vaddr, uint64_t paddr, uint64_t flags)
     uint64_t pml4_id = (vaddr >> 39) & 0x1FFUL;
     if (pml4[pml4_id] == 0)
     {
-        uint64_t pml4_addr = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t pml4_addr = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         xmemset((void *)convert_physical_to_virtual(pml4_addr), 0, PAGE_SIZE);
         pml4[pml4_id] = pml4_addr | flags;
     }
@@ -26,7 +26,7 @@ uint64_t KERNEL_MAPPER::map_page(uint64_t vaddr, uint64_t paddr, uint64_t flags)
     uint64_t pdpt_id = (vaddr >> 30) & 0x1FFUL;
     if (pdpt[pdpt_id] == 0)
     {
-        uint64_t pdpt_addr = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t pdpt_addr = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         xmemset((void *)convert_physical_to_virtual(pdpt_addr), 0, PAGE_SIZE);
         pdpt[pdpt_id] = pdpt_addr | flags;
     }
@@ -34,7 +34,7 @@ uint64_t KERNEL_MAPPER::map_page(uint64_t vaddr, uint64_t paddr, uint64_t flags)
     uint64_t pd_id = (vaddr >> 21) & 0x1FFUL;
     if (pd[pd_id] == 0)
     {
-        uint64_t pd_addr = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t pd_addr = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         xmemset((void *)convert_physical_to_virtual(pd_addr), 0, PAGE_SIZE);
         pd[pd_id] = pd_addr | flags;
     }
@@ -42,7 +42,7 @@ uint64_t KERNEL_MAPPER::map_page(uint64_t vaddr, uint64_t paddr, uint64_t flags)
     uint64_t pt_id = (vaddr >> 12) & 0x1FFUL;
     if (paddr == 0)
     {
-        uint64_t phys = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         pt[pt_id] = phys | flags;
         return phys;
     }
@@ -65,13 +65,13 @@ void KERNEL_MAPPER::unmap_page(uint64_t vaddr)
     uint64_t *pd = (uint64_t *)convert_physical_to_virtual(pdpt[pdpt_id] & ~(0xFFFUL));
     uint64_t pd_id = (vaddr >> 21) & 0x1FFUL;
 
-    PAGE_ALLOC.free_page((void *)pd[pd_id]);
+    PAGE_ALLOC.free_pages(pd[pd_id], 1);
     pd[pd_id] = 0;
-    PAGE_ALLOC.free_page((void *)pd);
+    PAGE_ALLOC.free_pages((uint64_t)pd, 1);
     pdpt[pdpt_id] = 0;
-    PAGE_ALLOC.free_page((void *)pdpt);
+    PAGE_ALLOC.free_pages((uint64_t)pdpt, 1);
     pml4[pml4_id] = 0;
-    PAGE_ALLOC.free_page((void *)pml4);
+    PAGE_ALLOC.free_pages((uint64_t)pml4, 1);
 }
 
 uint64_t KERNEL_MAPPER::map_range(uint64_t vaddr, uint64_t paddr, uint64_t size, uint64_t flags)

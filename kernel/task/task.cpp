@@ -60,7 +60,7 @@ bool stack_range(uint64_t pml4_idx, uint64_t pdpt_idx, uint64_t pd_idx, uint64_t
 
 uint64_t clone_page_table(uint64_t cr3_old, uint64_t clone_flags, uint64_t user_stack_start, uint64_t user_stack_end)
 {
-    uint64_t cr3_new = (uint64_t)PAGE_ALLOC.alloc_page(); // 就不判断申请失败的情况了，不然有点麻烦，你自己加上吧
+    uint64_t cr3_new = (uint64_t)PAGE_ALLOC.alloc_pages(1); // 就不判断申请失败的情况了，不然有点麻烦，你自己加上吧
     if (cr3_new == 0)
     {
         write_serial_string("Cannot clone page table: no page can be allocated");
@@ -89,7 +89,7 @@ uint64_t clone_page_table(uint64_t cr3_old, uint64_t clone_flags, uint64_t user_
             continue; // 这里给你挖上一个坑，不知道你未来会不会掉进去，^_^
         // if(pml4e_old_large) cpu_halt();
 
-        uint64_t pml4e_new = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t pml4e_new = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         pml4e_new |= PT_FLAG_VALID;
         pml4e_new |= pml4e_old_write ? PT_FLAG_WRITE : 0;
         pml4e_new |= pml4e_old_user ? PT_FLAG_USER : 0;
@@ -118,7 +118,7 @@ uint64_t clone_page_table(uint64_t cr3_old, uint64_t clone_flags, uint64_t user_
             if (pdpte_old_large)
                 cpu_halt();
 
-            uint64_t pdpte_new = (uint64_t)PAGE_ALLOC.alloc_page();
+            uint64_t pdpte_new = (uint64_t)PAGE_ALLOC.alloc_pages(1);
             pdpte_new |= PT_FLAG_VALID;
             pdpte_new |= pdpte_old_write ? PT_FLAG_WRITE : 0;
             pdpte_new |= pdpte_old_user ? PT_FLAG_USER : 0;
@@ -143,7 +143,7 @@ uint64_t clone_page_table(uint64_t cr3_old, uint64_t clone_flags, uint64_t user_
                 if (pde_old_large)
                     cpu_halt(); // 2M page
 
-                uint64_t pde_new = (uint64_t)PAGE_ALLOC.alloc_page();
+                uint64_t pde_new = (uint64_t)PAGE_ALLOC.alloc_pages(1);
                 pde_new |= PT_FLAG_VALID;
                 pde_new |= pde_old_write ? PT_FLAG_WRITE : 0;
                 pde_new |= pde_old_user ? PT_FLAG_USER : 0;
@@ -165,7 +165,7 @@ uint64_t clone_page_table(uint64_t cr3_old, uint64_t clone_flags, uint64_t user_
                     uint64_t *page_old = (uint64_t *)convert_physical_to_virtual(pte_old & PT_PADDR_MASK);
                     if (clone_flags & CLONE_VM || stack_range(pml4_idx, pdpt_idx, pd_idx, pt_idx, user_stack_start, user_stack_end))
                     {
-                        uint64_t pte_new = (uint64_t)PAGE_ALLOC.alloc_page();
+                        uint64_t pte_new = (uint64_t)PAGE_ALLOC.alloc_pages(1);
                         pte_new |= PT_FLAG_VALID;
                         pte_new |= pte_old_write ? PT_FLAG_WRITE : 0;
                         pte_new |= pte_old_user ? PT_FLAG_USER : 0;
@@ -746,7 +746,7 @@ uint64_t fork_copy_mm(struct task_struct *tsk, uint64_t clone_flags)
 
 uint64_t fork_exit_mm(struct task_struct *tsk)
 {
-    PAGE_ALLOC.free_page((void *)tsk->mm->pgd);
+    PAGE_ALLOC.free_pages((uint64_t)tsk->mm->pgd, 1);
 
     if (tsk->mm)
     {
@@ -816,7 +816,7 @@ uint64_t do_fork(struct X64_REGS *regs, uint64_t clone_flags, uint64_t stack_sta
     void *p = (void *)NULL;           // 临时指针变量
 
     // 为新进程分配内核栈空间并转换为虚拟地址
-    uint64_t p_phys = (uint64_t)PAGE_ALLOC.alloc_pages_align(STACK_SIZE / PAGE_SIZE, STACK_SIZE);
+    uint64_t p_phys = (uint64_t)PAGE_ALLOC.alloc_pages(STACK_SIZE / PAGE_SIZE);
     p = (void *)convert_physical_to_virtual(p_phys);
     if (!p)
     {
@@ -860,21 +860,21 @@ uint64_t do_fork(struct X64_REGS *regs, uint64_t clone_flags, uint64_t stack_sta
 
     if (current_task->fpu)
     {
-        tsk->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_page());
+        tsk->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(1));
         xmemcpy(tsk->fpu, current_task->fpu, sizeof(fpu_context));
     }
 
     if ((int64_t)fork_copy_mm(tsk, clone_flags) < 0)
     {
         fork_exit_mm(tsk);
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)tsk), STACK_SIZE / PAGE_SIZE);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)tsk), STACK_SIZE / PAGE_SIZE);
         return (uint64_t)-ENOMEM;
     }
 
     if ((int64_t)fork_copy_thread(clone_flags, stack_start, stack_size, tsk, regs) < 0)
     {
         fork_exit_thread(tsk);
-        PAGE_ALLOC.free_pages((void *)convert_virtual_to_physical((uint64_t)tsk), STACK_SIZE / PAGE_SIZE);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)tsk), STACK_SIZE / PAGE_SIZE);
         return (uint64_t)-ENOMEM;
     }
 
@@ -1009,7 +1009,7 @@ void init_task_manager()
     __asm__ __volatile__(
         "fnclex \n\t"
         "fninit \n\t");
-    current_task->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_page());
+    current_task->fpu = (fpu_context *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(1));
     xmemset(current_task->fpu, 0, sizeof(fpu_context));
     current_task->fpu->mxscr = 0x1f80;
     current_task->fpu->fcw = 0x037f;

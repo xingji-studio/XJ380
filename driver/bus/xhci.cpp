@@ -281,7 +281,7 @@ uint64_t usb_new_dev_kernel_thread(uint64_t arg)
 
 uint32_t ConfigureXHCI(XHCI_CONTROLLER *controller)
 {
-    uint64_t physicalAddress = (uint64_t)PAGE_ALLOC.alloc_page();
+    uint64_t physicalAddress = (uint64_t)PAGE_ALLOC.alloc_pages(1);
     uint64_t virtualAddress = convert_physical_to_virtual(physicalAddress);
 
     KERNEL_MAPPER mapper((uint64_t *)convert_physical_to_virtual((uint64_t)current_task->mm->pgd));
@@ -343,12 +343,12 @@ uint32_t ConfigureXHCI(XHCI_CONTROLLER *controller)
     uint32_t spb = (reg >> 21 & 0x1F) << 5 | reg >> 27;
     if (spb)
     {
-        uint64_t pageAddress = (uint64_t)PAGE_ALLOC.alloc_page();
+        uint64_t pageAddress = (uint64_t)PAGE_ALLOC.alloc_pages(1);
         uint64_t *spba = (uint64_t *)convert_physical_to_virtual(pageAddress);
         xmemset(spba, 0, PAGE_SIZE);
         for (uint32_t i = 0; i < spb; i++)
         {
-            uint64_t pageAddress = (uint64_t)PAGE_ALLOC.alloc_page();
+            uint64_t pageAddress = (uint64_t)PAGE_ALLOC.alloc_pages(1);
             xmemset((void *)convert_physical_to_virtual(pageAddress), 0, PAGE_SIZE);
             spba[i] = pageAddress;
         }
@@ -385,7 +385,7 @@ uint32_t ConfigureXHCI(XHCI_CONTROLLER *controller)
     return 0;
 
 FAILED:;
-    PAGE_ALLOC.free_page((void *)physicalAddress);
+    PAGE_ALLOC.free_pages(physicalAddress, 1);
     return 1;
 }
 
@@ -496,7 +496,7 @@ uint64_t XHCICreateInputContext(USB_COMMON *usbdev, uint32_t maxepid)
 
     XHCI_CONTROLLER *controller = (XHCI_CONTROLLER *)usbdev->CTRL;
     uint64_t size = (sizeof(XHCI_INPUT_CONTROL_CONTEXT) << controller->CSZ) * 33;
-    uint64_t icctx_phys = (uint64_t)PAGE_ALLOC.alloc_page();
+    uint64_t icctx_phys = (uint64_t)PAGE_ALLOC.alloc_pages(1);
     XHCI_INPUT_CONTROL_CONTEXT *icctx = (XHCI_INPUT_CONTROL_CONTEXT *)convert_physical_to_virtual(icctx_phys);
 
     mapper.map_range((uint64_t)icctx, icctx_phys, size, 0x3);
@@ -553,7 +553,7 @@ USB_PIPE *XHCICreatePipe(USB_COMMON *common, USB_PIPE *upipe, USB_ENDPOINT *epde
         if (upipe)
         {
             XHCI_PIPE *xpipe = (XHCI_PIPE *)upipe;
-            PAGE_ALLOC.free_page((void *)mapper.translate_address((uint64_t)xpipe->RING.RING));
+            PAGE_ALLOC.free_pages(mapper.translate_address((uint64_t)xpipe->RING.RING), 1);
             free(xpipe);
         }
         return 0;
@@ -672,7 +672,7 @@ USB_PIPE *XHCICreatePipe(USB_COMMON *common, USB_PIPE *upipe, USB_ENDPOINT *epde
             uint32_t slot = controller->CMD.EVT.DATA[3] >> 24;
 
             uint32_t size = (sizeof(XHCI_SLOT_CONTEXT) << controller->CSZ) * 32;
-            XHCI_SLOT_CONTEXT *dev = (XHCI_SLOT_CONTEXT *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_page());
+            XHCI_SLOT_CONTEXT *dev = (XHCI_SLOT_CONTEXT *)convert_physical_to_virtual((uint64_t)PAGE_ALLOC.alloc_pages(1));
             xmemset(dev, 0, size);
             controller->DVC[slot] = mapper.translate_address((uint64_t)dev);
 
@@ -699,11 +699,11 @@ USB_PIPE *XHCICreatePipe(USB_COMMON *common, USB_PIPE *upipe, USB_ENDPOINT *epde
                     goto FAILED;
                 }
                 controller->DVC[slot] = 0;
-                PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)dev));
+                PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)dev), 1);
                 goto FAILED;
             }
             pipe->SID = slot;
-            PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)dev));
+            PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)dev), 1);
         }
         else
         {
@@ -722,12 +722,12 @@ USB_PIPE *XHCICreatePipe(USB_COMMON *common, USB_PIPE *upipe, USB_ENDPOINT *epde
                 goto FAILED;
             }
         }
-        PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)icctx));
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)icctx), 1);
         return &pipe->USB;
 
     FAILED:;
-        PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)icctx));
-        PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)pipe->RING.RING));
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)icctx), 1);
+        PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)pipe->RING.RING), 1);
         free(pipe);
         return 0;
     }
@@ -768,7 +768,7 @@ USB_PIPE *XHCICreatePipe(USB_COMMON *common, USB_PIPE *upipe, USB_ENDPOINT *epde
     {
         write_serial_string("CREATE PIPE:EVALUATE CONTROL ENDPOINT FAILED\n");
     }
-    PAGE_ALLOC.free_page((void *)convert_virtual_to_physical((uint64_t)in));
+    PAGE_ALLOC.free_pages(convert_virtual_to_physical((uint64_t)in), 1);
     return upipe;
 }
 uint32_t XHCITransfer(USB_PIPE *pipe, USB_DEVICE_REQUEST *req, void *data, uint32_t xferlen, uint32_t wait)
@@ -853,7 +853,7 @@ void XHCICreateTransferRing(XHCI_TRANSFER_RING *tr)
 {
     KERNEL_MAPPER mapper((uint64_t *)convert_physical_to_virtual((uint64_t)current_task->mm->pgd));
 
-    uint64_t pagePhysAddress = (uint64_t)PAGE_ALLOC.alloc_page();
+    uint64_t pagePhysAddress = (uint64_t)PAGE_ALLOC.alloc_pages(1);
     uint64_t pageAddress = convert_physical_to_virtual(pagePhysAddress);
     mapper.map_range(pageAddress, pagePhysAddress, PAGE_SIZE, 0x3);
     flush_tlb();

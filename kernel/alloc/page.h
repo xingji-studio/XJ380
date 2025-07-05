@@ -3,28 +3,73 @@
 
 #include "../../include/include.h"
 
+typedef unsigned char bitstr_t;
+
+/* byte of the bitstring bit is in */
+#define _bit_byte(bit) \
+    ((bit) >> 3)
+
+/* set bits start ... stop in bitstring */
+#define bit_nset(name, start, stop) do { \
+    bitstr_t *_name = (name); \
+    long _start = (start), _stop = (stop); \
+    long _startbyte = _bit_byte(_start); \
+    long _stopbyte = _bit_byte(_stop); \
+    if (_startbyte == _stopbyte) { \
+        _name[_startbyte] |= ((0xff << (_start&0x7)) & \
+                (0xff >> (7 - (_stop&0x7)))); \
+    } else { \
+        _name[_startbyte] |= 0xff << ((_start)&0x7); \
+        while (++_startbyte < _stopbyte) \
+        _name[_startbyte] = 0xff; \
+        _name[_stopbyte] |= 0xff >> (7 - (_stop&0x7)); \
+    } \
+} while (0)
+
+/* bytes in a bitstring of nbits bits */
+#define bitstr_size(nbits) \
+    (((nbits) + 7) >> 3)
+
+/* mask for the bit within its byte */
+#define _bit_mask(bit) \
+    (1 << ((bit)&0x7))
+
+/* is bit N of bitstring name set? */
+#define bit_test(name, bit) \
+    ((name)[_bit_byte(bit)] & _bit_mask(bit))
+
+/* clear bit N of bitstring name */
+#define bit_clear(name, bit) \
+    ((name)[_bit_byte(bit)] &= ~_bit_mask(bit))
+
+#define byte_page_size(nbytes) \
+    (((nbytes) + (PAGE_SIZE - 1)) / PAGE_SIZE)
+
+typedef struct
+{
+    UINT32 Type;
+    EFI_PHYSICAL_ADDRESS PhysicalStart;
+    EFI_VIRTUAL_ADDRESS VirtualStart;
+    UINT64 NumberOfPages;
+    UINT64 Attribute;
+} __attribute__((__aligned__(16))) EfiMemoryDesc;
+
+struct bitmap_t {
+    bitmap_t *prev;
+    uint64_t bit_count;
+};
+
 class PageAlloc
 {
-private:
-    uint8_t *bitmap;     // 位图数组
-    void *page_start;    // 页面起始地址
-    uint64_t page_count; // 总页面数
-
 public:
     PageAlloc();
-    ~PageAlloc();
+    void init(bitmap_t *bitmap);
 
-    void init(void *page_start, size_t page_count, uint8_t *bitmap);
-    void *alloc_page();
-    void free_page(void *page);
-
-    void *alloc_pages(size_t page_count);
-    void *alloc_pages_align(size_t page_count, uint64_t align);
-    void free_pages(void *page, size_t page_count);
-
-    void set_bit(uint64_t index);
-    void clear_bit(uint64_t index);
-    bool test_bit(uint64_t index);
+    uint64_t alloc_pages(size_t page_count);
+    void free_pages(uint64_t addr, size_t page_count);
+private:
+    bitmap_t *bitmap;
+    void free_page(uint64_t addr);
 };
 
 extern PageAlloc PAGE_ALLOC;
