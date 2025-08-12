@@ -2,6 +2,10 @@
 
 #include <stdint.h>
 
+#define EHDR_START_ADDR       0x0000300000000000       // ELF头起始地址
+#define INTERPRETER_EHDR_ADDR 0x0000200000000000       // 链接器ELF头起始地址
+#define INTERPRETER_BASE_ADDR 0x0000100000000000       // 链接器基址起始地址
+
 #ifdef __cplusplus // Fuck you C++
 extern "C" {
 #endif

@@ -1,6 +1,12 @@
 #ifndef _IDT_H_
 #define _IDT_H_
 
+#define SA_RPL3 3
+
+#define SA_RPL_MASK      0xFFFC
+#define SA_TI_MASK       0xFFFB
+#define GET_SEL(cs, rpl) ((cs & SA_RPL_MASK & SA_TI_MASK) | (rpl))
+
 #define IDT_SIZE         256
 #define X86_64_INTR_GATE 0x8E
 #define X86_64_TRAP_GATE 0x8F

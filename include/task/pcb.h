@@ -7,6 +7,7 @@
 #include "lock_queue.h"
 #include "mm/page.h"
 #include "stdint.h"
+#include "sysuser.h"
 
 typedef struct registers
 {
@@ -78,26 +79,33 @@ struct process_control_block
 {
     size_t            pid;          // 进程ID
     uint64_t          ppid;         // 父进程ID
+    char             *cmdline;      // 命令行参数
     char              name[32];     // 进程名称
     page_directory_t *pagedir;      // 页表目录
     pcb_t             parent_task;  // 父进程
     lock_queue       *thread_queue; // 线程队列
     size_t            queue_index;  // 进程队列索引
+    ucb_t             user;         // 用户会话
     TaskStatus        status;       // 进程状态
+    void             *elf_file;     // 可执行文件指针
+    size_t            elf_size;     // 可执行文件大小
 };
 
 struct thread_control_block
 {
-    pcb_t       parent_group; // 父进程
-    int         task_level;   // 进程等级
-    size_t      tid;          // 线程ID
-    char        name[32];     // 线程名称
-    TaskStatus  status;       // 线程状态
-    size_t      cpu_id;       // 运行的CPU ID
-    TaskContext context0;     // 线程上下文
-    uint64_t    kernel_stack; // 内核栈地址
-    size_t      queue_index;  // 调度队列索引
-    size_t      group_index;  // 进程队列索引
+    pcb_t       parent_group;  // 父进程
+    int         task_level;    // 进程等级
+    size_t      tid;           // 线程ID
+    char        name[32];      // 线程名称
+    TaskStatus  status;        // 线程状态
+    size_t      cpu_id;        // 运行的CPU ID
+    TaskContext context0;      // 线程上下文
+    uint64_t      main;        // 入口函数地址
+    uint64_t    kernel_stack;  // 内核栈地址
+    uint64_t    user_stack;    // 用户栈地址
+    uint64_t    user_stack_top;// 用户栈顶部地址
+    size_t      queue_index;   // 调度队列索引
+    size_t      group_index;   // 进程队列索引
 
     uint64_t fs_base; // FS段基址
     uint64_t fs;
