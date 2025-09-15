@@ -458,7 +458,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack)
 
     return new_pcb->pid;
      */
-    // return 0;
+    return 0;
 }
 size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb, size_t cpuid)
 {

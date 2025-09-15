@@ -2,17 +2,21 @@
 #include "./xapi/include/xposix.h"
 
 HDLE handle;
-// void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
-// {
-//     WSTR str;
-//     str[0] = lData;
-//     switch (Type)
-//     {
-//         case MSG_CHAR:
-//             xapi_DrawText(handle, 100, 100, str, 11, 0x000000ff);
-//             break;
-//     }
-// }
+void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
+{
+    char tmp[2];
+    tmp[0] = Type + '0';
+    tmp[1] = '\0';
+    write(1, tmp, 0);
+    WSTR str = nullptr;
+    str = (WSTR)lData;
+    switch (Type)
+    {
+        case MSG_CHAR:
+            xapi_DrawText(handle, 100, 100, str, 11, 0x000000ff);
+            break;
+    }
+}
 
 int main(int argc, char *argv[], char *envp[])
 {
