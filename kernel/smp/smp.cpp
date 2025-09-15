@@ -9,6 +9,7 @@
 #include <cpu/msr.h>
 #include <krlibc.h>
 #include <syscall/syscall.h>
+#include <task/killer.h>
 
 XSK_SMP_INFO *xsi;
 
@@ -151,10 +152,13 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
 
     get_current_cpu()->current_task = apu_idle;
 
+    create_kernel_thread((void *)halt_service, NULL, "free service", kernel_group, lapic_id());
+
     spin_unlock(apu_lock);
     enable_intr();
 
     scheduler_is_ready++;
+    
 
     while (true)
     {
@@ -198,7 +202,7 @@ bool start_ap(uint32_t cs_number, uint32_t lapic_id, PROCESSOR_INFO *cpuinf)
         lapic_write(LAPIC_REG_ICR0, 0x4500);
     }
 
-    delay_ms(100);
+    for(int i=0;i<150;i++)cpu_relax();
 
     // Send the Startup IPI
     if (ApicInfo.x2Apic)
@@ -220,7 +224,7 @@ bool start_ap(uint32_t cs_number, uint32_t lapic_id, PROCESSOR_INFO *cpuinf)
             write_serial_string(" Initialize Success.\n");
             return true;
         }
-        for(int i=0;i<100;i++)
+        for(int i=0;i<200;i++)
         {
             cpu_relax();
         }
@@ -364,6 +368,7 @@ void init_smp(uint64_t MADT0)
             cpuinf->processor_id    = lapic->ACPI_Processor_UID;
             cpuinf->lapic_id        = lapic->local_apic_id;
             cpuinf->scheduler_queue = queue_init();
+            cpuinf->death_queue = queue_init();
 
             // 如果是BSP就跑路
             if (lapic->local_apic_id == bsp_lapic_id)

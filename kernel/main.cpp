@@ -24,10 +24,12 @@
 #include <syscall/syscall.h>
 #include <task/pcb.h>
 #include <ttf.h>
+#include <task/killer.h>
 
 SHEET_INFO *sht_img;
 XWM_INFO   *xwmii;
 uint16_t   *msid;
+int tid;
 
 extern mouse_dec     ms_dec;
 extern bool          winRD_lock;
@@ -363,10 +365,12 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     write_serial_string("Alloc memory: ");
     write_serial_hex(phys);
     write_serial_string("\n");
+    
 
     init_syscall();
 
     process_setup();
+    killer_setup();
 
     while (true)
     {
@@ -375,15 +379,15 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
     pcb_t ugp = create_process_group("Test User Group", NULL, NULL, "");
 
-    // create_kernel_thread((void *)tst, NULL, (char *)"1", NULL);
-    create_kernel_thread((void *)components_flusher, NULL, (char *)"components_flusher", NULL);
-    create_kernel_thread((void *)desktop_flusher, NULL, (char *)"desktop_flusher", NULL);
+    create_kernel_thread((void *)tst, NULL, (char *)"1", NULL, __SIZE_MAX__);
+    // tid =  create_kernel_thread((void *)components_flusher, NULL, (char *)"components_flusher", NULL,__SIZE_MAX__);
+    // create_kernel_thread((void *)desktop_flusher, NULL, (char *)"desktop_flusher", NULL,__SIZE_MAX__);
 
     // uint64_t utsk = page_alloc_random(get_current_directory(), 114, PTE_PRESENT | PTE_USER);
     // memcpy((void *)utsk, (void *)test_task, 114);
     // create_user_thread((void *)utsk, NULL, (char *)"test_task2", ugp);
 
-    create_user_process_from_file((char *)"/init.elf", NULL);
+    
 
     enable_scheduler();
     open_interrupt;

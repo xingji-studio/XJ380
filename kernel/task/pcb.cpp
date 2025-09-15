@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fs/vfs/vfs.h>
 #include <cpu/longm.h>
+#include <task/killer.h>
 
 #define SA_RPL3 3
 
@@ -21,15 +22,109 @@ lock_queue   *pcb_group_queue = NULL;
 pcb_t         kernel_group    = NULL;
 
 extern bool no_interrupt;
+void kill_proc(pcb_t pcb, int exit_code, bool is_zombie) {
+    if (pcb == NULL) return;
+    if (pcb->pid == kernel_group->pid) {
+        write_serial_fmt("Cannot kill System process.");
+        return;
+    }
 
+
+    if (is_zombie) {
+        if (pcb->thread_queue->size > 0) {
+            queue_foreach(pcb->thread_queue, node) {
+                tcb_t tcb = (tcb_t)node->data;
+                kill_thread(tcb);
+            }
+        }
+
+        pcb->status       = ZOMBIE;
+    } else {
+        queue_remove_at(pcb->parent_task->child_pcb, pcb->child_index);
+        add_death_proc(pcb);
+        pcb->status = DEATH;
+    }
+}
+void free_envp(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        free(envp[i]);
+    }
+    free(envp);
+}
+
+void kill_proc0(pcb_t pcb) {
+    queue_destroy(pcb->thread_queue);
+    queue_remove_at(pcb_group_queue, pcb->queue_index);
+
+    for (uint64_t i = 3; i < 256; i++)
+    {
+        if (!get_current_task()->fds[i]) continue;
+        vfs_close(get_current_task()->fds[i]);
+        free(get_current_task()->fds[i]);
+        get_current_task()->fds[i] = NULL;
+    }
+
+
+
+    free(pcb->cmdline);
+    free(pcb->cwd);
+    if (pcb->envp) free_envp(pcb->envp);
+    write_serial_fmt("Freeing process %s (PID: %d) vfork: %s\n", pcb->name, pcb->pid,
+          pcb->vfork ? "true" : "false");
+    if (!pcb->vfork) free_page_directory(pcb->pagedir);
+    free(pcb);
+}
+pcb_t found_pcb(int pid) {
+    pcb_t ret = NULL;
+    spin_lock(pcb_group_queue->lock);
+    queue_foreach(pcb_group_queue, node) {
+        pcb_t pcb = (pcb_t)node->data;
+        if (pcb->pid == pid) {
+            ret = pcb;
+            break;
+        }
+    }
+    spin_unlock(pcb_group_queue->lock);
+    return ret;
+}
+
+tcb_t found_thread(pcb_t pcb, int tid) {
+    if (pcb == NULL) return NULL;
+    queue_foreach(pcb->thread_queue, node) {
+        tcb_t thread = (tcb_t)node->data;
+        if (thread->tid == tid) { return thread; }
+    }
+    return NULL;
+}
+void kill_thread(tcb_t task) {
+    if (task == NULL) return;
+    if (task->task_level == TASK_IDLE_LEVEL) {
+        write_serial_fmt("Cannot stop kernel thread.");
+        return;
+    }
+    // write_serial_fmt("Killing thread %s (PID: %d, TID: %d)\n", task->name, task->parent_group->pid, task->tid);
+    task->status = DEATH;
+    PROCESSOR_INFO *cpu = get_cpu(task->cpu_id);
+    queue_remove_at(cpu->scheduler_queue, task->queue_index);
+
+
+    task->death_index = lock_queue_enqueue(cpu->death_queue, task);
+    spin_unlock(cpu->death_queue->lock);
+}
+
+void kill_thread0(tcb_t task) {
+    task->status = OUT;
+    page_directory_t *src_dir = get_current_directory();
+    switch_process_page_directory(task->parent_group->pagedir);
+    switch_process_page_directory(src_dir);
+    remove_task(task);
+}
 [[noreturn]] void process_exit()
 {
     uint64_t rax = 0;
     __asm__("movq %%rax,%0" ::"r"(rax) :);
-    write_serial_string("Kernel thread exit, Code: ");
-    write_serial_dec(rax);
-    write_serial_string("\n");
-    //    kill_thread(get_current_task());
+    kill_thread(get_current_task());
     while (true)
         __asm__ volatile("hlt");
 }
@@ -365,8 +460,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack)
      */
     // return 0;
 }
-
-size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
+size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb, size_t cpuid)
 {
     close_interrupt;
     disable_scheduler();
@@ -413,7 +507,7 @@ size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
     new_task->kernel_stack    = (new_task->context0.rsp);
 
     new_task->fs_base = (uint64_t)new_task;
-    add_task(new_task);
+    cpuid == __SIZE_MAX__ ? add_task(new_task) : add_task(new_task, cpuid);
     if (!no_interrupt)
     {
         enable_scheduler();

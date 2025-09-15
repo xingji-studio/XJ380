@@ -240,3 +240,18 @@ size_t add_task(tcb_t new_task)
     debug_sched_queue(cpu0->scheduler_queue);
     return new_task->queue_index;
 }
+size_t add_task(tcb_t new_task, size_t cpu_id)
+{
+    if (new_task == NULL) return -1;
+    PROCESSOR_INFO *cpu0 = get_cpu(cpu_id);
+    new_task->cpu_id      = cpu_id;
+    new_task->queue_index = queue_enqueue(cpu0->scheduler_queue, new_task);
+    debug_sched_queue(cpu0->scheduler_queue);
+    return new_task->queue_index;
+}
+void remove_task(tcb_t task) {
+    if (task == NULL) return;
+
+    PROCESSOR_INFO *smp = get_cpu(task->cpu_id);
+    queue_remove_at(smp->scheduler_queue, task->queue_index);
+}

@@ -51,6 +51,7 @@ typedef enum
     START   = 4, // 准备调度
     FUTEX   = 5, // 被挂起(无法被调度, 线程状态为等待唤醒)
     OUT     = 6, // 已被处死(无法被调度)
+    ZOMBIE  = 7, // 僵尸进程(无法被调度)
 } TaskStatus;
 
 typedef struct
@@ -121,6 +122,7 @@ struct process_control_block
     lock_queue       *child_pcb;    // 子进程列表
     char             *cmdline;
     int               task_level; // 进程等级
+    size_t        death_index;      // 死亡队列索引
 };
 #define EHDR_START_ADDR 0x0000300000000000 // ELF头起始地址
 uint64_t parse_elf_file(char *path, pcb_t group);
@@ -144,6 +146,7 @@ struct thread_control_block
     uint64_t      kernel_stack;   // 内核栈地址
     size_t        queue_index;    // 调度队列索引
     size_t        group_index;    // 进程队列索引
+    size_t        death_index;      // 死亡队列索引
     uint64_t      main;           // 线程入口地址
     uint64_t      user_stack;     // 用户栈
     uint64_t      user_stack_top; // 用户栈顶部地址
@@ -165,8 +168,16 @@ size_t   add_task(tcb_t task);
 void     enable_scheduler();
 void     disable_scheduler();
 tcb_t    get_current_task();
-size_t   create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb);
 size_t   create_user_thread(void *_start, void *args, char *name, pcb_t pcb);
 pcb_t    create_process_group(const char *name, pcb_t parent, page_directory_t *directory, char *cmdline);
 uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack);
 void     process_setup();
+void kill_proc(pcb_t pcb, int exit_code, bool is_zombie);
+void kill_proc0(pcb_t pcb);
+void kill_thread(tcb_t task);
+void kill_thread0(tcb_t task) ;
+size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb, size_t cpuid);
+void remove_task(tcb_t task);
+size_t add_task(tcb_t new_task, size_t cpu_id);
+tcb_t found_thread(pcb_t pcb, int tid) ;
+pcb_t found_pcb(int pid);
