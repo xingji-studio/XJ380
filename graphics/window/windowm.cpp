@@ -4,11 +4,11 @@
  *      Copyright(C) XINGJI Interactive Software 2017-2025 All rights reserved.
  *
  */
-#include<proto.hpp>
+#include <proto.hpp>
 #include <graphics/window/window.h>
 #include <ttf.h>
 #include <global_color.h>
-#include "./wbuttons.h"
+#include "./wbuttons.h" 
 
 #define WINDOW_ALPHA_VALUE  0xaa
 #define WINDOW_COLOR_R      0x00
@@ -23,7 +23,6 @@
                                 WINDOW_ALPHA_VALUE}
 
 bool WindowIsCreating = false;
-
 void init_xwm(XWM_INFO *xwmi)
 {
     write_serial_string("Initializing XWM...\n");
@@ -68,7 +67,8 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
     draw_rect(sht, &(new_window->w_sheet), 0, 0, width + 9, height + 26, WINDOW_COLOR);
 
     draw_rect(sht, &(new_window->w_sheet), 5, 22, width + 3, height + 21, {0xff, 0xff, 0xff, 0xff});
-
+    
+    // border
     for (int y = 0; y < 9; y++)
     {
         for (int x = 0; x < 9; x++)
@@ -87,7 +87,8 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
             }
         }
     }
-
+    
+    // xmark
     for (int y = 0; y < 17; y++)
     {
         for (int x = 0; x < 32; x++)
@@ -106,7 +107,8 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
             }
         }
     }
-
+    
+    // minimize
     for (int y = 0; y < 17; y++)
     {
         for (int x = 0; x < 32; x++)
