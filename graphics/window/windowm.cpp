@@ -22,6 +22,7 @@
      (uint8_t)(WINDOW_COLOR_B + WINDOW_LIGHT_OFFEST), WINDOW_ALPHA_VALUE}
 
 bool WindowIsCreating = false;
+
 void init_xwm(XWM_INFO *xwmi)
 {
     write_serial_string("Initializing XWM...\n");
@@ -66,8 +67,7 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
     draw_rect(sht, &(new_window->w_sheet), 0, 0, width + 9, height + 26, WINDOW_COLOR);
 
     draw_rect(sht, &(new_window->w_sheet), 5, 22, width + 3, height + 21, {0xff, 0xff, 0xff, 0xff});
-    
-    // border
+
     for (int y = 0; y < 9; y++)
     {
         for (int x = 0; x < 9; x++)
@@ -83,8 +83,7 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
             }
         }
     }
-    
-    // xmark
+
     for (int y = 0; y < 17; y++)
     {
         for (int x = 0; x < 32; x++)
@@ -103,8 +102,7 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
             }
         }
     }
-    
-    // minimize
+
     for (int y = 0; y < 17; y++)
     {
         for (int x = 0; x < 32; x++)
