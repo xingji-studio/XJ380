@@ -494,63 +494,38 @@ static int xhci_reset_port(usb_hcd_t *hcd, uint8_t port) {
 
     xhci_port_info_t *port_info = &xhci->port_info[port];
 
-    if (port_info->protocol == XHCI_PROTOCOL_USB3) {
-        // 检查端口是否已经在 U0 状态
-        uint32_t portsc = xhci_readl(&xhci->port_regs[port].portsc);
-        uint32_t pls = (portsc >> 5) & 0xF; // Port Link State
+    uint32_t portsc = xhci_readl(&xhci->port_regs[port].portsc);
+    uint32_t pls = (portsc >> 5) & 0xF; // Port Link State
 
-        write_serial_fmt("  Port Link State: %u\n", pls);
-
-        if (pls == 0) { // U0 - active
-            write_serial_fmt("  Port is in U0 (active) - ready for enumeration\n");
-        } else {
-            write_serial_fmt("  Port not in U0, waiting for link training...\n");
-
-            // 等待链路训练完成
-            int timeout = 100;
-            while (timeout-- > 0) {
-                portsc = xhci_readl(&xhci->port_regs[port].portsc);
-                pls = (portsc >> 5) & 0xF;
-
-                if (pls == 0) { // U0
-                    write_serial_fmt("  Link training complete, port in U0\n");
-                    break;
-                }
-
-                scheduler_yield();
-            }
-
-            if (pls != 0) {
-                write_serial_fmt("  WARNING: Port not in U0 after timeout (PLS=%u)\n",
-                       pls);
-                return -1;
-            }
-        }
-
+    if (pls == 0) {
         return 0; // 成功，无需重置
     }
 
-    uint32_t portsc = xhci_readl(&xhci->port_regs[port].portsc);
+    portsc = xhci_readl(&xhci->port_regs[port].portsc);
 
     // 发起端口重置
     portsc |= XHCI_PORTSC_PR;
     xhci_writel(&xhci->port_regs[port].portsc, portsc);
 
     // 等待重置完成
-    int timeout = 1000;
-    while (timeout--) {
+    bool timeout = true;
+    uint64_t time_ns = nanoTime() + 1ULL * 1000000000ULL;
+    while (nanoTime() < time_ns) {
         portsc = xhci_readl(&xhci->port_regs[port].portsc);
-        if (!(portsc & XHCI_PORTSC_CCS))
+        if (!(portsc & XHCI_PORTSC_CCS)) {
+            write_serial_string("XHCI: Port disconnected while resetting port\n");
             return -1;
-        if (portsc & XHCI_PORTSC_PED) {
+        }
+        if (portsc & XHCI_PORTSC_PRC) {
+            timeout = false;
             break;
         }
 
         scheduler_yield();
     }
 
-    if (timeout <= 0) {
-        write_serial_fmt("XHCI: Port reset timeout\n");
+    if (timeout) {
+        write_serial_string("XHCI: Port reset timeout\n");
         return -1;
     }
 
