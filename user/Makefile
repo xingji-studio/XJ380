@@ -1,4 +1,4 @@
-all: init.elf shell.elf cp537.elf fmanager.elf bcms-sp.elf ctrlmenu.elf calc.elf texter.elf
+all: init.elf shell.elf cp537.elf fmanager.elf bcms-sp.elf ctrlmenu.elf calc.elf texter.elf picviewer.elf
 
 export CFLAGS ?= -O0 -Wall -g -ffreestanding -fno-builtin -m64 -std=c++11 -fno-stack-protector -fno-exceptions -fshort-wchar -nostdinc -I ./xapi/include -Wno-writable-strings
 
@@ -55,17 +55,22 @@ CALC_SOURCES := ./calc/calc.cpp
 
 TEXTER_SOURCES := ./texter/texter.cpp
 
+PICVIEWER_SOURCES := ./picviewer/picviewer.cpp
+
 
 SHELL_OBJECTS := $(patsubst ./shell/%.cpp, ../out/shell/%.o, $(SHELL_SOURCES))
 FMANAGER_OBJECTS := $(patsubst ./fmanager/%.cpp, ../out/fmanager/%.o, $(FMANAGER_SOURCES))
 CTRLMENU_OBJECTS := $(patsubst ./ctrlmenu/%.cpp, ../out/ctrlmenu/%.o, $(CTRLMENU_SOURCES))
 CALC_OBJECTS := $(patsubst ./calc/%.cpp, ../out/calc/%.o, $(CALC_SOURCES))
 TEXTER_OBJECTS := $(patsubst ./texter/%.cpp, ../out/texter/%.o, $(TEXTER_SOURCES))
+PICVIEWER_OBJECTS := $(patsubst ./picviewer/%.cpp, ../out/picviewer/%.o, $(PICVIEWER_SOURCES))
+
 
 ../out/calc/%.o: ./calc/%.cpp
 	@mkdir -p $(@D)
 	@$(CPP) $(CFLAGS) -c $< -o $@
 	@echo "CPP $< -> $@"
+
 
 shell.elf: $(SHELL_OBJECTS)
 	@$(LD) -z muldefs -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") $(SHELL_OBJECTS) -o ../out/$@
@@ -77,6 +82,7 @@ shell.elf: $(SHELL_OBJECTS)
 	@mkdir -p $(@D)
 	@$(CPP) $(CFLAGS) -c $< -o $@
 	@echo "CPP $< -> $@"
+
 
 fmanager.elf: $(FMANAGER_OBJECTS)
 	@$(LD) -z muldefs -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") $(FMANAGER_OBJECTS) -o ../out/$@
@@ -92,7 +98,6 @@ calc.elf: $(CALC_OBJECTS)
 	@mkdir -p $(@D)
 	@$(CPP) $(CFLAGS) -c $< -o $@
 	@echo "CPP $< -> $@"
-
 
 
 ctrlmenu.elf: $(CTRLMENU_OBJECTS)
@@ -116,6 +121,17 @@ texter.elf: $(TEXTER_OBJECTS)
 	@$(CPP) $(CFLAGS) -c $< -o $@
 	@echo "CPP $< -> $@"
 
+
+picviewer.elf: $(PICVIEWER_OBJECTS)
+	@$(LD) -z muldefs -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") $(PICVIEWER_OBJECTS) -o ../out/$@
+#	@$(OBJD) -x -d -s ../out/$@ > ../out/$@.txt
+	@echo "LINK picviewer objects -> ../out/$@"
+
+../out/picviewer/%.o: ./picviewer/%.cpp
+	@mkdir -p $(@D)
+	@$(CPP) $(CFLAGS) -c $< -o $@
+	@echo "CPP $< -> $@"
+
 .PHONY: clean
 clean:
-	rm -rf ../out/xapi ../out/init.* ../out/shell.* ../out/shell/*.* ../out/cp537.* ../out/fmanager/*.* ../out/bcms-sp.* ../out/ctrlmenu/*.* ../out/texter/*.*
+	rm -rf ../out/xapi ../out/init.* ../out/shell.* ../out/shell/*.* ../out/cp537.* ../out/fmanager/*.* ../out/bcms-sp.* ../out/ctrlmenu/*.* ../out/texter/*.* ../out/picviewer/*.*

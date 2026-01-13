@@ -123,6 +123,8 @@ typedef struct {
 
 #define XAPI_DRAW_PICTURE   419
 
+#define XAPI_GET_PIC_SIZE   440
+
 // P4.4
 #define XAPI_SET_MSH_PROCOR 405
 
@@ -159,7 +161,7 @@ typedef struct {
 #define XWIN_FRAME_OFF			1
 #define XWIN_FULL_SCR			2
 
-// 当前最大号：439
+// 当前最大号：440
 
 // Proto (XAPI Edition)
 void do_xapi_Output(char *str);
@@ -211,6 +213,7 @@ void do_xapi_RegisterRightButtonMenu(uint64_t handle, uint64_t items, uint64_t c
 void do_xapi_DeleteRightButtonMenu(uint64_t handle);
 int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
 void do_xapi_Run(char *path);
+void do_xapi_GetPicSize(uint64_t widthp, uint64_t heightp, uint64_t path);
 
 
 

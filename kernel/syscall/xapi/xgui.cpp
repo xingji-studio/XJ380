@@ -580,3 +580,12 @@ void do_xapi_DeleteRightButtonMenu(uint64_t handle)
 
     unregister_right_rb_button_menu_components(WindowHandle->WindowNodePtr);
 }
+
+void do_xapi_GetPicSize(uint64_t widthp, uint64_t heightp, uint64_t path)
+{
+    int  *width = (int *)widthp;
+    int  *height = (int *)heightp;
+    char *fpath = (char *)path;
+
+    GetPictureSize(width, height, fpath);
+}

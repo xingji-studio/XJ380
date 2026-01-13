@@ -265,3 +265,38 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
     free(bf);
     vfs_close(v);
 }
+
+void GetPictureSize(int *width, int *height, char *path)
+{
+    spin_lock(PPlk);
+    int         bpp;
+    vfs_node_t v = vfs_open(path);
+    if (!v)
+    {
+        write_serial_fmt("LoadPictureOgM: cannot open '%s'\n", path);
+        spin_unlock(PPlk);
+        return;
+    }
+    unsigned char *bf = (unsigned char *)malloc(v->size);
+    if (!bf)
+    {
+        write_serial_fmt("LoadPictureOgM: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        vfs_close(v);
+        spin_unlock(PPlk);
+        return;
+    }
+    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    stbi_uc *b = stbi_load_from_memory(bf, v->size, width, height, &bpp, 0);
+    if (!b)
+    {
+        write_serial_fmt("LoadPictureOgM: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        spin_unlock(PPlk);
+        return;
+    }
+    stbi_image_free(b);
+    free(bf);
+    vfs_close(v);
+    spin_unlock(PPlk);
+}
