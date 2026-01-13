@@ -18,6 +18,7 @@ out/draw.o
 *.tags
 *.elf
 *.o
+*.a
 *.xz
 *.zip
 2.txt

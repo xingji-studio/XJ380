@@ -17,6 +17,10 @@ SECTIONS
     {  
         _text = .; /* 定义text段的开始位置 */
         *(.text)  
+    . = ALIGN(4K);
+        _revert_func_start = .;
+        *(.text.revert)
+        _revert_func_end = .;
         _etext = .; /* 定义text段的结束位置 */  
     }  
   

@@ -326,6 +326,7 @@ errno_t devfs_delete(const char *path) {
     }
     list_delete(node->parent->child, node);
     vfs_free(node);
+    return EOK;
 }
 
 errno_t devfs_register(const char *path, size_t id) {

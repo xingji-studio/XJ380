@@ -5,17 +5,15 @@ HDLE handle;
 
 char file_path[256] = "newfile";
 
-int text_offest = 0;
-bool need_flush = false;
-bool need_exit = false;
+int  text_offest = 0;
+bool need_flush  = false;
+bool need_exit   = false;
 
 void texter_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
     switch (Type)
     {
-    case MSG_CHAR:
-        process_key((char)lData);
-        break;
+    case MSG_CHAR: process_key((char)lData); break;
     }
     return;
 }
@@ -24,10 +22,7 @@ int main(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
-    if (argc == 1)
-    {
-        strcpy(file_path, argv[0]);
-    }
+    if (argc == 1) { strcpy(file_path, argv[0]); }
 
     XWINDOW Winfo;
     Winfo.title  = (char *)"文本编辑器";
@@ -46,11 +41,11 @@ flush:
     xapi_DrawRect(handle, 0, 0, TXR_X - 1, TXR_Y - 1, 0xffffffff, true);
 
     uint64_t offest = (uint64_t)f->buffer;
-    for (int i = 0; ; i++)
+    for (int i = 0;; i++)
     {
-        char file_buffer[256];
-        uint64_t begin_offest = offest;
-        offest += getline_from_file((void *)offest, file_buffer);
+        char     file_buffer[256];
+        uint64_t begin_offest  = offest;
+        offest                += getline_from_file((void *)offest, file_buffer);
         if (offest == begin_offest || i - text_offest >= 24) break;
         if (i >= text_offest) xapi_DrawSWText(handle, 4, 4 + (i - text_offest) * 16, file_buffer, 0x000000ff);
     }
@@ -68,10 +63,7 @@ flush:
             need_flush = false;
             goto flush;
         }
-        if (need_exit)
-        {
-            break;
-        }
+        if (need_exit) { break; }
     }
 
     xapi_CloseFile(f);
@@ -83,13 +75,14 @@ flush:
 uint64_t getline_from_file(void *buffer, char *str)
 {
     char *before = (char *)buffer;
-    char *p = (char *)buffer;
-    char *q = str;
+    char *p      = (char *)buffer;
+    char *q      = str;
 
     while (*p && *p != '\n' && *p != '\r')
-    {    
+    {
         *q = *p;
-        p++; q++;
+        p++;
+        q++;
     }
 
     *q = '\0';

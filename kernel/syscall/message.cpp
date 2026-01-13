@@ -1,19 +1,21 @@
 #include <cpu/msr.h>
 #include <errno.h>
+#include <mm/frame.h>
 #include <pctable/gdt.h>
 #include <pctable/idt.h>
 #include <proto.hpp>
 #include <stdint.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
-#include <mm/frame.h>
 
 // 信号恢复函数
-void message_revert()
+__attribute__((naked)) __attribute__((section(".text.revert"))) void message_revert()
 {
     // 通过系统调用返回
     __asm__ __volatile__("syscall" : : "a"(SXAH_SYSCALL_RETURN) : "rcx", "r11", "memory");
 }
+
+extern uint8_t _revert_func_start[], _revert_func_end[];
 
 void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinMpf, tcb_t ftask)
 {
@@ -29,16 +31,19 @@ void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinM
     // 检查是否有注册的信号处理函数
     if (WinMpf != NULL)
     {
+        page_map_range(current->parent_group->pagedir, XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS,
+                       translate_address(get_kernel_pagedir(), (uint64_t)&_revert_func_start), 1,
+                       PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
+
         // current->parent_group->msgprci = true;
         // 准备信号处理栈
-        create_signal_thread((void *)WinMpf, msg_type, hData, lData, 
-                             XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST, 
+        create_signal_thread((void *)WinMpf, msg_type, hData, lData, XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS,
                              current->parent_group);
     }
     // 空的就不用管了
 }
 
-void message_end() 
+void message_end()
 {
     // get_current_task()->parent_group->msgprci = false;
     kill_thread(get_current_task()); // 他紫砂了
@@ -51,12 +56,5 @@ void message_end()
 
 void init_message()
 {
-    page_map_range_to_random(get_current_directory(), 
-                             XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS, 1, 
-                             PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
-                             
-    memcpy((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST), 
-           (void *)message_revert, 0xff);   // 我也不知道这个会有多大，就这样吧先
-
     write_serial_fmt("XJ380 Message Initialize Success.\n");
 }

@@ -33,6 +33,7 @@ int main(int argc, char *argv[], char *envp[])
     Winfo.title  = (char *)"文件管理器";
     Winfo.width  = FMR_X;
     Winfo.height = FMR_Y;
+    Winfo.sets   = XWIN_NORMAL;
     xapi_CreateWindow(&handle, &Winfo);
     xapi_SetIcon(handle, "/system/icon/folder.png");
     SetMsgPrcor(handle, fmanager_MessagePrcor);
@@ -44,7 +45,7 @@ int main(int argc, char *argv[], char *envp[])
     for (int i = 0; i < 20; i++) {
         memset(path_his[i], 0, 1024);
     }
-    strcpy(path_his[0], "/");  // 初始路径为根目录
+    strcpy(path_his[0], "/Users/GuoqiFish");  // 初始路径为根目录
     path_p = 0;  // 当前位置指针
     path_r = 0;  // 最早位置指针
 

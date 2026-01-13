@@ -5,7 +5,6 @@
 #include <cpu/longm.h>
 
 #define XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS 0x000000011717450000
-#define XPSR_OFFEST                         0x927
 
 #define SYSCALL_SUCCESS      EOK
 #define SYSCALL_FAULT        ((uint64_t)-(ENOSYS))

@@ -2,7 +2,7 @@
 #define _PROTO_H_
 
 #include "fs/vfs/list.h"
-#define KERNEL_STACK_SIZE 262144UL // 任务内核栈地址
+#define KERNEL_STACK_SIZE 131072UL // 任务内核栈地址
 #define BIG_USER_STACK    999424   // 用户栈大小，要对齐到页
 
 #include <graphics/window/window.h>
@@ -12,7 +12,7 @@
 #include <stdint.h>
 extern SHEET_INFO *sht_img;
 extern XWM_INFO   *xwmii;
-extern SHEET   *msid;
+extern SHEET      *msid;
 
 #define close_interrupt disable_intr()
 #define open_interrupt  enable_intr()
@@ -263,9 +263,7 @@ void backtrace(struct X64_REGS *regs);
 uint64_t get_counter();
 uint32_t get_freq();
 
-
-
-char getch_from_file(void *buffer);
+char     getch_from_file(void *buffer);
 uint64_t getline_from_file(void *buffer, char *str);
 
 #endif
