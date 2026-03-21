@@ -45,7 +45,6 @@ errno_t lazy_tryalloc(pcb_t pcb, uint64_t address) {
         mm_virtual_page_t *left  = NULL;
         mm_virtual_page_t *right = NULL;
 
-        // 左侧未分配部分
         if (fault_index > 0) {
             left            = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
             left->start     = range_start;
@@ -54,7 +53,6 @@ errno_t lazy_tryalloc(pcb_t pcb, uint64_t address) {
             left->index     = queue_enqueue(pcb->virt_queue, left);
         }
 
-        // 右侧未分配部分
         if (fault_index + 1 < virt_page->count) {
             right            = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
             right->start     = range_start + (fault_index + 1) * PAGE_SIZE;
@@ -95,7 +93,6 @@ void unmap_virtual_page(pcb_t process, uint64_t vaddr, size_t length) {
             goto free_end;
         }
         if (vaddr <= start && vaddr_end < end) {
-            // 覆盖左边，保留右段
             mm_virtual_page_t *right = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
             right->start             = vaddr_end;
             right->count             = (end - vaddr_end) / PAGE_SIZE;
@@ -106,7 +103,6 @@ void unmap_virtual_page(pcb_t process, uint64_t vaddr, size_t length) {
         }
 
         if (vaddr > start && vaddr_end >= end) {
-            // 覆盖右边，保留左段
             mm_virtual_page_t *left = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
             left->start             = start;
             left->count             = (vaddr - start) / PAGE_SIZE;
@@ -159,6 +155,7 @@ void lazy_infoalloc(pcb_t process, uint64_t vaddr, size_t length, uint64_t page_
 }
 
 void lazy_free(pcb_t process) {
+    if (process == NULL || process->virt_queue == NULL) return;
     if (process->virt_queue->size > 0) {
     refree_virt:
         mm_virtual_page_t *virt_page = NULL;
@@ -175,3 +172,4 @@ void lazy_free(pcb_t process) {
         }
     }
 }
+

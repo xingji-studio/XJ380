@@ -53,6 +53,13 @@ typedef struct
     uint64_t hData;
 } MessageInfoFormat;
 
+typedef struct
+{
+    uint64_t msg_type;
+    uint64_t hData;
+    uint64_t lData;
+} XGuiEventPacket;
+
 
 // define
 typedef struct {
@@ -174,6 +181,8 @@ typedef struct {
 
 #define XAPI_REG_RB_MENU    436
 #define XAPI_URG_RB_MENU    437
+#define XAPI_GET_MESSAGE_FD 446
+#define XAPI_GET_IPC_FD     447
 
 // 4-1
 #define XWIN_NORMAL				0
@@ -234,6 +243,8 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
 void do_xapi_Run(char *path);
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags);
 void do_xapi_FlushTime();
+int do_xapi_GetMessageFd();
+int do_xapi_GetIpcFd();
 
 
 
@@ -245,3 +256,6 @@ void init_message();
 void init_window_message(WINDOWLSP window, MsgPrcor func);
 void message_thread(tcb_t task);
 uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldatap, uint64_t funcp, uint64_t taskp);
+bool init_message_channel(tcb_t task);
+void destroy_message_channel(tcb_t task);
+int  message_open_fd(tcb_t task);

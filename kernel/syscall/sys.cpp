@@ -8,6 +8,131 @@
 #include <pipe.h>
 #include <rtc.h>
 #include <math.hpp>
+extern vfs_node_t pipefs_root;
+extern int pipefs_id;
+extern int pipefd_id;
+
+void pipe_release_handle(fd_file_handle *handle)
+{
+    if (handle == NULL) return;
+    if (handle->node != NULL) vfs_close(handle->node);
+    free(handle);
+}
+
+int pipe_create_pair(lock_queue *queue, uint64_t flags, fd_file_handle **read_handle_out, fd_file_handle **write_handle_out)
+{
+    if (read_handle_out == NULL || write_handle_out == NULL) return -EINVAL;
+    if (pipefs_root == NULL) return -ENOMEM;
+
+    char name_buf[32];
+    vfs_node_t node_input   = NULL;
+    vfs_node_t node_output  = NULL;
+    pipe_info_t *info       = NULL;
+    pipe_specific_t *read_spec  = NULL;
+    pipe_specific_t *write_spec = NULL;
+    fd_file_handle *handle_in   = NULL;
+    fd_file_handle *handle_out  = NULL;
+
+    snprintf(name_buf, sizeof(name_buf), "pipe%u.in", pipefd_id++);
+    node_input = vfs_node_alloc(pipefs_root, name_buf);
+    if (node_input == NULL) goto fail;
+    node_input->type = file_pipe;
+    node_input->fsid = pipefs_id;
+    node_input->size = (uint64_t)-1;
+
+    snprintf(name_buf, sizeof(name_buf), "pipe%u.out", pipefd_id++);
+    node_output = vfs_node_alloc(pipefs_root, name_buf);
+    if (node_output == NULL) goto fail;
+    node_output->type = file_pipe;
+    node_output->fsid = pipefs_id;
+    node_output->size = (uint64_t)-1;
+
+    info = (pipe_info_t *)calloc(1, sizeof(pipe_info_t));
+    if (info == NULL) goto fail;
+    info->buf = (char *)calloc(1, PIPE_BUFF);
+    if (info->buf == NULL) goto fail;
+    info->read_fds  = 1;
+    info->write_fds = 1;
+    info->ptr       = 0;
+    info->lock      = SPIN_INIT;
+
+    read_spec = (pipe_specific_t *)calloc(1, sizeof(pipe_specific_t));
+    if (read_spec == NULL) goto fail;
+    read_spec->write = false;
+    read_spec->info  = info;
+    read_spec->node  = node_input;
+
+    write_spec = (pipe_specific_t *)calloc(1, sizeof(pipe_specific_t));
+    if (write_spec == NULL) goto fail;
+    write_spec->write = true;
+    write_spec->info  = info;
+    write_spec->node  = node_output;
+
+    node_input->handle  = read_spec;
+    node_output->handle = write_spec;
+
+    handle_in = (fd_file_handle *)calloc(1, sizeof(fd_file_handle));
+    if (handle_in == NULL) goto fail;
+    handle_in->node   = node_input;
+    handle_in->offset = 0;
+    handle_in->flags  = flags;
+    handle_in->fd     = (size_t)-1;
+    if (queue != NULL) {
+        handle_in->fd = queue_enqueue(queue, handle_in);
+        if (handle_in->fd == (size_t)-1) goto fail;
+    }
+
+    handle_out = (fd_file_handle *)calloc(1, sizeof(fd_file_handle));
+    if (handle_out == NULL) goto fail;
+    handle_out->node   = node_output;
+    handle_out->offset = 0;
+    handle_out->flags  = flags;
+    handle_out->fd     = (size_t)-1;
+    if (queue != NULL) {
+        handle_out->fd = queue_enqueue(queue, handle_out);
+        if (handle_out->fd == (size_t)-1) goto fail;
+    }
+
+    *read_handle_out  = handle_in;
+    *write_handle_out = handle_out;
+    return 0;
+
+fail:
+    if (queue != NULL) {
+        if (handle_out != NULL && handle_out->fd != (size_t)-1) {
+            fd_file_handle *removed = (fd_file_handle *)queue_remove_at(queue, handle_out->fd);
+            if (removed != NULL) free(removed);
+        }
+        if (handle_in != NULL && handle_in->fd != (size_t)-1) {
+            fd_file_handle *removed = (fd_file_handle *)queue_remove_at(queue, handle_in->fd);
+            if (removed != NULL) free(removed);
+        }
+    }
+    if (handle_out != NULL && handle_out->fd == (size_t)-1) free(handle_out);
+    if (handle_in != NULL && handle_in->fd == (size_t)-1) free(handle_in);
+    if (node_output != NULL) {
+        if (node_output->handle != NULL) {
+            node_output->refcount = 1;
+            vfs_close(node_output);
+            vfs_free(node_output);
+        } else {
+            pipefs_root->child = list_delete(pipefs_root->child, node_output);
+            vfs_free(node_output);
+        }
+    }
+    if (node_input != NULL) {
+        if (node_input->handle != NULL) {
+            node_input->refcount = 1;
+            vfs_close(node_input);
+            vfs_free(node_input);
+        } else {
+            pipefs_root->child = list_delete(pipefs_root->child, node_input);
+            vfs_free(node_input);
+        }
+    }
+    return -ENOMEM;
+}
+
 sys_(exit, int exit_code)
 {
     tcb_t exit_thread = get_current_task();
@@ -46,19 +171,25 @@ sys_(open, char *path0, uint64_t flags, uint64_t mode)
     }
 next:
     fd_file_handle *fd_handle = (fd_file_handle *)calloc(1, sizeof(fd_file_handle));
-    // not_null_assets(fd_handle, "sys_open: null alloc fd");
+    if (fd_handle == NULL)
+    {
+        vfs_close(node);
+        free(normalized_path);
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+    node->refcount++;
     fd_handle->offset = flags & O_APPEND ? node->size : 0;
     fd_handle->node   = node;
+    fd_handle->flags  = flags;
     int index         = (int)lock_queue_enqueue(get_current_task()->parent_group->file_open, fd_handle);
     fd_handle->fd     = index;
-    spin_unlock(&get_current_task()->parent_group->file_open->lock);
     if (index == -1)
     {
         write_serial_fmt("sys_open: open %s failed.\n", normalized_path);
         vfs_close(node);
         free(fd_handle);
         free(normalized_path);
-        return SYSCALL_FAULT_(ENOENT);
+        return SYSCALL_FAULT_(ENOMEM);
     }
     free(normalized_path);
     return index;
@@ -68,6 +199,7 @@ sys_(close, int fd)
 {
     if (unlikely(fd < 0)) return SYSCALL_FAULT_(EINVAL);
     fd_file_handle *handle = (fd_file_handle *)queue_remove_at(get_current_task()->parent_group->file_open, fd);
+    if (handle == NULL) return SYSCALL_FAULT_(EBADF);
     vfs_close(handle->node);
     free(handle);
     return 0;
@@ -85,8 +217,11 @@ sys_(write, int fd, uint8_t *buffer, size_t size)
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
     if (!handle) return SYSCALL_FAULT_(EBADF);
     size_t ret = vfs_write(handle->node, buffer, handle->offset, size);
+    if (ret == (size_t)-EPIPE) return SYSCALL_FAULT_(EPIPE);
+    if (ret == (size_t)-EBADF) return SYSCALL_FAULT_(EBADF);
+    if (ret == (size_t)-EINVAL) return SYSCALL_FAULT_(EINVAL);
     if (ret == (size_t)VFS_STATUS_FAILED) return SYSCALL_FAULT_(EIO);
-    if (handle->node->size != (uint64_t)-1) handle->offset += ret;
+    if (!(handle->node->type & file_pipe) && handle->node->size != (uint64_t)-1) handle->offset += ret;
     vfs_update(handle->node);
     return ret;
 }
@@ -97,34 +232,31 @@ sys_(read, int fd, uint8_t *buffer, size_t size)
     if (unlikely(size == 0)) return 0;
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
     if (!handle) return SYSCALL_FAULT_(EBADF);
-    if (handle->node->type & file_pipe && handle->node->size == 0 && handle->flags & O_NONBLOCK)
+    if (!(handle->node->type & file_pipe) && handle->node->size != (uint64_t)-1 && handle->offset >= handle->node->size)
     {
-        return SYSCALL_FAULT_(EWOULDBLOCK);
+        return 0;
     }
-    size_t ret;
-    if (handle->node->size != (uint64_t)-1)
+    if (handle->node->type & file_pipe && handle->flags & O_NONBLOCK)
     {
-        if (handle->offset >= handle->node->size)
+        int poll_events = vfs_poll(handle->node, EPOLLIN);
+        if (poll_events == VFS_STATUS_FAILED) return SYSCALL_FAULT_(EIO);
+        if (poll_events < 0) return SYSCALL_FAULT_(EINVAL);
+        if (!(poll_events & EPOLLIN))
         {
-            if (handle->node->type & file_pipe) { goto pipe; }
-            return 0;
+            if (poll_events & EPOLLHUP) return 0;
+            return SYSCALL_FAULT_(EWOULDBLOCK);
         }
     }
-read:;
-    ret = vfs_read(handle->node, buffer, handle->offset, size);
+    size_t ret = vfs_read(handle->node, buffer, handle->offset, size);
+    if (ret == (size_t)-EBADF) return SYSCALL_FAULT_(EBADF);
+    if (ret == (size_t)-EINVAL) return SYSCALL_FAULT_(EINVAL);
+    if (ret == (size_t)-EAGAIN) return SYSCALL_FAULT_(EWOULDBLOCK);
     if (ret == (size_t)VFS_STATUS_FAILED) return SYSCALL_FAULT_(EIO);
-    if (handle->node->size != (uint64_t)-1) { handle->offset += ret; }
+    if (!(handle->node->type & file_pipe) && handle->node->size != (uint64_t)-1) { handle->offset += ret; }
     return ret;
-pipe:;
-    while (handle->offset >= handle->node->size)
-    {
-        vfs_update(handle->node);
-        scheduler_yield();
-    }
-    goto read;
 }
 
-//è¦IPC
+//ÒªIPC
 
 // sys_(waitpid, int pid, int *status, uint64_t options)
 
@@ -241,7 +373,7 @@ void scheduler_nano_sleep(uint64_t nano) {
             return;
         }
         if (nano > 10) {
-            scheduler_yield(); // è®©å‡ºCPUæ—¶é—´ç‰‡
+            scheduler_yield(); // ÈÃ³öCPUÊ±¼äÆ¬
         }
     }
 }
@@ -412,7 +544,7 @@ uint64_t sys_brk(uint64_t brk) {
             if (vma_insert(&get_current_task()->parent_group->vma_manager,
                            vma) != 0) {
                 vma_free(vma);
-                // ç»§ç»­æ‰§è¡Œï¼Œå³ä½¿VMAæ’å…¥å¤±è´¥
+                // ¼ÌĞøÖ´ĞĞ£¬¼´Ê¹VMA²åÈëÊ§°Ü
             }
         }
 
@@ -442,14 +574,14 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         if (!addr) return SYSCALL_FAULT_(EINVAL);
 
         start_addr = addr;
-        // æ£€æŸ¥åœ°å€æ˜¯å¦å¯ç”¨
+        // ¼ì²éµØÖ·ÊÇ·ñ¿ÉÓÃ
         if (vma_find_intersection(mgr, start_addr, start_addr + aligned_len)) {
             vma_unmap_range(mgr, start_addr, start_addr + aligned_len);
         }
     } else {
         if (addr) {
             start_addr = addr;
-            // æ£€æŸ¥åœ°å€æ˜¯å¦å¯ç”¨
+            // ¼ì²éµØÖ·ÊÇ·ñ¿ÉÓÃ
             if (vma_find_intersection(mgr, start_addr, start_addr + aligned_len)) {
                 return SYSCALL_FAULT_(ENOMEM);
             }
@@ -542,26 +674,26 @@ sys_(munmap, uint64_t addr, size_t size) {
     while (vma) {
         next = vma->vm_next;
 
-        // å®Œå…¨åŒ…å«åœ¨è¦å–æ¶ˆæ˜ å°„çš„èŒƒå›´å†…
+        // ÍêÈ«°üº¬ÔÚÒªÈ¡ÏûÓ³ÉäµÄ·¶Î§ÄÚ
         if (vma->vm_start >= start && vma->vm_end <= end) {
             vma_remove(mgr, vma);
             vma_free(vma);
         }
-        // éƒ¨åˆ†é‡å  - éœ€è¦åˆ†å‰²
+        // ²¿·ÖÖØµş - ĞèÒª·Ö¸î
         else if (!(vma->vm_end <= start || vma->vm_start >= end)) {
             if (vma->vm_start < start && vma->vm_end > end) {
-                // VMAè·¨è¶Šæ•´ä¸ªå–æ¶ˆæ˜ å°„èŒƒå›´ - åˆ†å‰²æˆä¸¤éƒ¨åˆ†
+                // VMA¿çÔ½Õû¸öÈ¡ÏûÓ³Éä·¶Î§ - ·Ö¸î³ÉÁ½²¿·Ö
                 vma_split(vma, end);
                 vma_split(vma, start);
-                // ç§»é™¤ä¸­é—´éƒ¨åˆ†
+                // ÒÆ³ıÖĞ¼ä²¿·Ö
                 vma_t *middle = vma->vm_next;
                 vma_remove(mgr, middle);
                 vma_free(middle);
             } else if (vma->vm_start < start) {
-                // æˆªæ–­VMAçš„æœ«å°¾
+                // ½Ø¶ÏVMAµÄÄ©Î²
                 vma->vm_end = start;
             } else if (vma->vm_end > end) {
-                // æˆªæ–­VMAçš„å¼€å¤´
+                // ½Ø¶ÏVMAµÄ¿ªÍ·
                 vma->vm_start = end;
                 if (vma->vm_type == VMA_TYPE_FILE) { vma->vm_offset += end - vma->vm_start; }
             }
@@ -589,7 +721,7 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
     uint64_t old_addr_phys = page_virt_to_phys(old_addr);
 
-    // å¦‚æœæ–°å¤§å°æ›´å°ï¼Œç›´æ¥æˆªæ–­
+    // Èç¹ûĞÂ´óĞ¡¸üĞ¡£¬Ö±½Ó½Ø¶Ï
     if (new_size <= vma->vm_end - vma->vm_start) {
         unmap_page_range(get_current_directory(), vma->vm_end,
                          vma->vm_start + new_size - vma->vm_end);
@@ -597,7 +729,7 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         return old_addr;
     }
 
-    // å¦‚æœéœ€è¦æ‰©å¤§ï¼Œæ£€æŸ¥æ˜¯å¦æœ‰è¶³å¤Ÿç©ºé—´
+    // Èç¹ûĞèÒªÀ©´ó£¬¼ì²éÊÇ·ñÓĞ×ã¹»¿Õ¼ä
     uint64_t new_end = vma->vm_start + new_size;
     if (!vma_find_intersection(mgr, vma->vm_end, new_end)) {
         uint64_t pt_flags = PTE_USER | PTE_PRESENT | PTE_WRITEABLE;
@@ -615,7 +747,7 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
     }
 
     if (flags & MREMAP_MAYMOVE) {
-        // ç®€å•çš„åœ°å€åˆ†é…ç­–ç•¥ï¼šä»é«˜åœ°å€å¼€å§‹
+        // ¼òµ¥µÄµØÖ··ÖÅä²ßÂÔ£º´Ó¸ßµØÖ·¿ªÊ¼
         uint64_t start_addr = USER_MMAP_START;
         while (vma_find_intersection(mgr, start_addr, start_addr + new_size)) {
             start_addr += PAGE_SIZE;
@@ -723,7 +855,7 @@ sys_(exit_group, int exit_code)
     write_serial_fmt("task: Process %s exit with code %d.\n", exit_process->name, exit_code);
     close_interrupt;
     kill_proc(exit_process, exit_code,
-              true); // å­è¿›ç¨‹è°ƒç”¨ï¼Œis_zombie = trueï¼Œä¸èƒ½åœ¨child_pcbä¸­åˆ é™¤å½“å‰è¿›ç¨‹
+              true); // ×Ó½ø³Ìµ÷ÓÃ£¬is_zombie = true£¬²»ÄÜÔÚchild_pcbÖĞÉ¾³ıµ±Ç°½ø³Ì
     open_interrupt;
     //scheduler_yield();
     cpu_hlt;
@@ -731,29 +863,40 @@ sys_(exit_group, int exit_code)
 
 sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
 {
+    if (nfds > 0 && fds_user == NULL) return SYSCALL_FAULT_(EINVAL);
+
     int      ready      = 0;
     uint64_t start_time = nanoTime();
     bool     sigexit    = false;
+    uint64_t timeout_ns = timeout == (size_t)-1 ? UINT64_MAX : timeout * 1000000ULL;
 
     extern vfs_callback_t fs_callbacks[256];
 
     do
     {
-        // æ£€æŸ¥æ¯ä¸ªæ–‡ä»¶æè¿°ç¬¦
-        size_t i = 0;
-        queue_foreach(get_current_task()->parent_group->file_open, node0)
+        ready = 0;
+        for (size_t i = 0; i < nfds; ++i)
         {
-            if (i >= nfds) break;
-            fd_file_handle *handle = (fd_file_handle *)node0->data;
-            vfs_node_t      node   = handle->node;
+            fds_user[i].revents = 0;
+            if (fds_user[i].fd < 0) continue;
+
+            fd_file_handle *handle =
+                (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, (size_t)fds_user[i].fd);
+            if (handle == NULL)
+            {
+                fds_user[i].revents = POLLNVAL;
+                ready++;
+                continue;
+            }
+
+            vfs_node_t node = handle->node;
             if (fs_callbacks[node->fsid]->poll == (void *)empty)
             {
-                if (fds_user[i].events & POLLIN || fds_user[i].events & POLLOUT)
+                if ((fds_user[i].events & POLLIN) || (fds_user[i].events & POLLOUT))
                 {
-                    fds_user[i].revents = fds_user[i].events & POLLIN ? POLLIN : POLLOUT;
+                    fds_user[i].revents = (fds_user[i].events & POLLIN) ? POLLIN : POLLOUT;
                     ready++;
                 }
-                i++;
                 continue;
             }
             int revents = (int)epoll_to_poll_comp(vfs_poll(node, poll_to_epoll_comp(fds_user[i].events)));
@@ -762,16 +905,14 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
                 fds_user[i].revents = (short)revents;
                 ready++;
             }
-            i++;
         }
-
-        // sigexit = signals_pending_quick(get_current_task());
 
         if (ready > 0 || sigexit) break;
 
         open_interrupt;
         __asm__("pause");
-    } while (timeout != 0 && ((int)timeout == -1 || (nanoTime() - start_time) < timeout));
+        scheduler_yield();
+    } while (timeout != 0 && (timeout == (size_t)-1 || (nanoTime() - start_time) < timeout_ns));
 
     close_interrupt;
 
@@ -829,18 +970,28 @@ sys_(fcntl, int fd, int cmd, uint64_t arg)
 
     switch (cmd)
     {
-    case F_GETFD: return (handle->node->flags & O_CLOEXEC) != 0;
-    case F_SETFD: return handle->node->flags |= O_CLOEXEC;
+    case F_GETFD: return (handle->flags & O_CLOEXEC) != 0;
+    case F_SETFD:
+        if (arg & O_CLOEXEC) handle->flags |= O_CLOEXEC;
+        else handle->flags &= ~O_CLOEXEC;
+        return 0;
     case F_DUPFD_CLOEXEC:
-        {uint64_t newfd       = sys_dup(fd, 0, 0, 0, 0, 0, regs);
-        handle->node->flags |= O_CLOEXEC;
-        return newfd;}
+        {
+            uint64_t newfd = sys_dup(fd, 0, 0, 0, 0, 0, regs);
+            fd_file_handle *dup_handle =
+                (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, (size_t)newfd);
+            if (dup_handle != NULL) dup_handle->flags |= O_CLOEXEC;
+            return newfd;
+        }
     case F_DUPFD: return sys_dup(fd, 0, 0, 0, 0, 0, regs);
-    case F_GETFL: return handle->node->flags;
+    case F_GETFL: return handle->flags;
     case F_SETFL:
-        {uint32_t valid_flags  = O_APPEND | O_DIRECT | O_NOATIME | O_NONBLOCK;
-        handle->node->flags  &= ~valid_flags;
-        handle->node->flags  |= arg & valid_flags;}
+        {
+            uint32_t valid_flags  = O_APPEND | O_DIRECT | O_NOATIME | O_NONBLOCK;
+            handle->flags &= ~valid_flags;
+            handle->flags |= arg & valid_flags;
+            return 0;
+        }
     default: break;
     }
     return 0;
@@ -1173,62 +1324,13 @@ sys_(statx, int dirfd, char *pathname, uint64_t flags, uint64_t mask, struct sta
 
 sys_(pipe2, int *pipefd, uint64_t flags)
 {
-    /* fs/pipefs.c */
-    extern vfs_node_t pipefs_root;
-    extern int        pipefd_id;
-    extern int        pipefs_id;
+    if (pipefd == NULL) return SYSCALL_FAULT_(EINVAL);
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK)) return SYSCALL_FAULT_(EINVAL);
 
-    if (pipefs_root == NULL) return SYSCALL_FAULT_(ENOSYS);
-
-    char buf[16];
-    sprintf(buf, "pipe%d", pipefd_id++);
-
-    vfs_node_t node_input = vfs_node_alloc(pipefs_root, buf);
-    node_input->type      = file_pipe;
-    node_input->fsid      = pipefs_id;
-    node_input->refcount++;
-    pipefs_root->mode = 0700;
-
-    sprintf(buf, "pipe%d", pipefd_id++);
-    vfs_node_t node_output = vfs_node_alloc(pipefs_root, buf);
-    node_output->type      = file_pipe;
-    node_output->fsid      = pipefs_id;
-    node_output->refcount++;
-    pipefs_root->mode = 0700;
-
-    pipe_info_t *info = (pipe_info_t *)malloc(sizeof(pipe_info_t));
-    memset(info, 0, sizeof(pipe_info_t));
-    info->buf       = (char*)calloc(1, PIPE_BUFF);
-    info->read_fds  = 1;
-    info->write_fds = 1;
-    info->ptr       = 0;
-    info->lock      = SPIN_INIT;
-
-    pipe_specific_t *read_spec = (pipe_specific_t *)malloc(sizeof(pipe_specific_t));
-    read_spec->write           = false;
-    read_spec->info            = info;
-    read_spec->node            = node_input;
-
-    pipe_specific_t *write_spec = (pipe_specific_t *)malloc(sizeof(pipe_specific_t));
-    write_spec->write           = true;
-    write_spec->info            = info;
-    write_spec->node            = node_output;
-
-    node_input->handle  = read_spec;
-    node_output->handle = write_spec;
-
-    lock_queue     *queue     = get_current_task()->parent_group->file_open;
-    fd_file_handle *handle_in = (fd_file_handle*)malloc(sizeof(fd_file_handle));
-    handle_in->node           = node_input;
-    handle_in->offset         = 0;
-    handle_in->flags          = flags;
-    handle_in->fd             = queue_enqueue(queue, handle_in);
-
-    fd_file_handle *handle_out = (fd_file_handle*)malloc(sizeof(fd_file_handle));
-    handle_out->node           = node_output;
-    handle_out->offset         = 0;
-    handle_out->flags          = flags;
-    handle_out->fd             = queue_enqueue(queue, handle_out);
+    fd_file_handle *handle_in  = NULL;
+    fd_file_handle *handle_out = NULL;
+    int status = pipe_create_pair(get_current_task()->parent_group->file_open, flags, &handle_in, &handle_out);
+    if (status < 0) return SYSCALL_FAULT_(ENOMEM);
 
     pipefd[0] = (int)handle_in->fd;
     pipefd[1] = (int)handle_out->fd;
@@ -1557,7 +1659,7 @@ sys_(rename, char *oldpath, char *newpath)
         ret = SYSCALL_FAULT_(ENOENT);
         goto end_rename;
     }
-    vfs_close(parent_dir); // æ›´æ–°çˆ¶ç›®å½•çš„ä¿¡æ¯
+    vfs_close(parent_dir); // ¸üĞÂ¸¸Ä¿Â¼µÄĞÅÏ¢
     free(parent);
 end_rename:
     free(noldpath);
@@ -1677,7 +1779,7 @@ sys_(mincore, uint64_t addr, uint64_t size, uint64_t vec)
 
 sys_(pivot_root, char *new_root, char *put_old)
 {
-    //TODO æœªç»æµ‹è¯•å’ŒéªŒè¯çš„å®ç°
+    //TODO Î´¾­²âÊÔºÍÑéÖ¤µÄÊµÏÖ
     vfs_node_t nroot = vfs_open(new_root);
     vfs_node_t src_root;
     if (nroot == NULL) return SYSCALL_FAULT_(ENOENT);
@@ -1767,3 +1869,5 @@ sys_(sendfile, int out_fd, int in_fd, uint64_t *offset_ptr, size_t count)
     }
     return total_sent;
 }
+
+

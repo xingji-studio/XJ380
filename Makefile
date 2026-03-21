@@ -14,7 +14,7 @@ DEBUG_FLAG = -s -S
 endif
 
 ifeq ($(SUDO), 1)
-SUDO_CMD = sudo -E env DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY
+SUDO_CMD = sudo -E env
 endif
 
 ifeq ($(KVM), 1)
@@ -165,6 +165,12 @@ vdisk: all
 	@cp -a $(BUILD_DIR)/texter.elf $(BUILD_DIR)/XJ380/system
 
 	@cp -a $(BUILD_DIR)/picturer.elf $(BUILD_DIR)/XJ380/system
+	@cp -a $(BUILD_DIR)/guipoll.elf $(BUILD_DIR)/XJ380/system
+	@cp -a $(BUILD_DIR)/test-poll.elf $(BUILD_DIR)/XJ380/system
+	@cp -a $(BUILD_DIR)/test-select.elf $(BUILD_DIR)/XJ380/system
+	@cp -a $(BUILD_DIR)/test-pselect.elf $(BUILD_DIR)/XJ380/system
+
+	@cp -a $(BUILD_DIR)/ipcpipe.elf $(BUILD_DIR)/XJ380/system
 
 	@cp -a $(BUILD_DIR)/init.elf $(BUILD_DIR)/XJ380/apps
 	@cp -a $(BUILD_DIR)/cp537.elf $(BUILD_DIR)/XJ380/apps

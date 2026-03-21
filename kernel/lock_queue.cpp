@@ -19,31 +19,19 @@ lock_queue *queue_init()
 
 size_t lock_queue_enqueue(lock_queue *q, void *data)
 {
-    if (q == NULL) return -1;
+    if (q == NULL) return (size_t)-1;
     spin_lock(&q->lock);
     lock_node *new_node = (lock_node *)malloc(sizeof(lock_node));
     if (!new_node) {
         spin_unlock(&q->lock);
-        return -1;
+        return (size_t)-1;
     }
     new_node->data  = data;
     new_node->next  = NULL;
     new_node->index = q->next_index++;
 
     if (q->head == NULL) { q->head = new_node; }
-    else
-    {
-        lock_node *current = q->head;
-        while (true)
-        {
-            if (current->next == NULL)
-            {
-                current->next = new_node;
-                break;
-            }
-            current = current->next;
-        }
-    }
+    else { q->tail->next = new_node; }
     q->tail = new_node;
     q->size++;
     spin_unlock(&q->lock);
@@ -53,29 +41,20 @@ size_t lock_queue_enqueue(lock_queue *q, void *data)
 
 size_t queue_enqueue(lock_queue *q, void *data)
 {
-    if (q == NULL) return -1;
+    if (q == NULL) return (size_t)-1;
     spin_lock(&q->lock);
 
     lock_node *new_node = (lock_node *)malloc(sizeof(lock_node));
-    if (!new_node) return -1;
+    if (!new_node) {
+        spin_unlock(&q->lock);
+        return (size_t)-1;
+    }
     new_node->data  = data;
     new_node->next  = NULL;
     new_node->index = q->next_index++;
 
     if (q->head == NULL) { q->head = new_node; }
-    else
-    {
-        lock_node *current = q->head;
-        while (true)
-        {
-            if (current->next == NULL)
-            {
-                current->next = new_node;
-                break;
-            }
-            current = current->next;
-        }
-    }
+    else { q->tail->next = new_node; }
     q->tail = new_node;
     q->size++;
     spin_unlock(&q->lock);
@@ -85,29 +64,20 @@ size_t queue_enqueue(lock_queue *q, void *data)
 
 size_t queue_enqueue_id(lock_queue *q, void *data, size_t id)
 {
-    if (q == NULL) return -1;
+    if (q == NULL) return (size_t)-1;
     spin_lock(&q->lock);
 
     lock_node *new_node = (lock_node *)malloc(sizeof(lock_node));
-    if (!new_node) return -1;
+    if (!new_node) {
+        spin_unlock(&q->lock);
+        return (size_t)-1;
+    }
     new_node->data  = data;
     new_node->next  = NULL;
     new_node->index = id;
 
     if (q->head == NULL) { q->head = new_node; }
-    else
-    {
-        lock_node *current = q->head;
-        while (true)
-        {
-            if (current->next == NULL)
-            {
-                current->next = new_node;
-                break;
-            }
-            current = current->next;
-        }
-    }
+    else { q->tail->next = new_node; }
     q->tail = new_node;
     q->size++;
     spin_unlock(&q->lock);
@@ -151,6 +121,8 @@ void *queue_remove_at(lock_queue *q, size_t index)
                 q->head             = new_head;
             }
             else { previous->next = current->next; }
+            if (current == q->tail) { q->tail = previous; }
+            if (q->head == NULL) { q->tail = NULL; }
             void *handle = current->data;
             free(current);
             q->size--;
@@ -166,6 +138,7 @@ void *queue_remove_at(lock_queue *q, size_t index)
 
 void *queue_dequeue(lock_queue *q)
 {
+    if (q == NULL) return NULL;
     spin_lock(&q->lock);
     if (!q->head)
     {
@@ -240,6 +213,7 @@ void queue_iterate(lock_queue *q, void (*callback)(void *, void *), void *argume
 
 void queue_destroy(lock_queue *q)
 {
+    if (q == NULL) return;
     spin_lock(&q->lock);
     lock_node *current = q->head;
     while (current)

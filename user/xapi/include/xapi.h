@@ -13,4 +13,6 @@
 #pragma once
 
 #include "xguiapi.h"
+#include "xcanvas.h"
+#include "xevent.h"
 #include "xtuiapi.h"

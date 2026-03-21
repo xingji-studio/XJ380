@@ -244,6 +244,7 @@
 #define SYS_WRITEV 20
 
 #define SYS_PIPE 22
+#define SYS_SELECT 23
 
 #define SYS_MREMAP 25
 #define SYS_MSYNC  26
@@ -292,6 +293,8 @@
 
 #define SYS_EXIT_GROUP 231
 
+#define SYS_PSELECT6 270
+
 #define SYS_SET_ROBUST_LIST 273
 
 #define SYS_RSEQ 334
@@ -331,7 +334,7 @@ struct stat {
     char              _pad[24];
 };
 
-typedef struct {
+typedef struct fd_file_handle {
     vfs_node_t node;
     size_t     offset;
     size_t     fd;
@@ -437,6 +440,9 @@ struct statfs {
     uint64_t        f_spare[4];
 };
 fd_file_handle *fd_dup(fd_file_handle *src);
+int             pipe_create_pair(lock_queue *queue, uint64_t flags, fd_file_handle **read_handle,
+                                 fd_file_handle **write_handle);
+void            pipe_release_handle(fd_file_handle *handle);
 /*
 // Proto (POSIX Edition)
 int sys_read(uint32_t fd, uint8_t *buf, size_t count);

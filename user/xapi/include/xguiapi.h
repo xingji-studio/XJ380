@@ -56,6 +56,21 @@ typedef struct
 	WSTR	text;
 } RightMenuItem;
 
+typedef struct
+{
+	UINT64	Type;
+	UINT64	hData;
+	UINT64	lData;
+} XGuiEvent;
+
+typedef struct
+{
+	int		pid;
+	UINT8	type;
+	UINT8	reserved[3];
+	UINT8	data[64];
+} XIpcEvent;
+
 
 // 4-1
 #define XWIN_NORMAL				0
@@ -260,3 +275,5 @@ void xapi_RegisterRightButtonMenu(
 );
 
 void xapi_DeleteRightButtonMenu(HDLE handle);
+int  xapi_GetMessageFd();
+int  xapi_GetIpcFd();

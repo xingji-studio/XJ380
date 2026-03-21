@@ -56,6 +56,46 @@ extern bool allow_to_flush;
 
 extern UserInfo *current_user;
 
+enum BootUserProgram
+{
+    BOOT_USER_GUIPOLL,
+    BOOT_USER_IPCPIPE,
+    BOOT_USER_TEST_POLL,
+    BOOT_USER_TEST_SELECT,
+    BOOT_USER_TEST_PSELECT,
+    BOOT_USER_TEST_KRLIBC,
+};
+
+// Change this one value to select which IPC/event test boots automatically.
+static const BootUserProgram kBootUserProgram = BOOT_USER_GUIPOLL;
+
+static const char *get_boot_user_program_path(BootUserProgram program)
+{
+    switch (program)
+    {
+    case BOOT_USER_GUIPOLL:
+        // GUI event-loop demo: waits on message_fd + ipc_fd + pipefd.
+        return "/system/guipoll.elf";
+    case BOOT_USER_IPCPIPE:
+        // Console integration test: poll() on ipc fd and pipe, then verify data + EOF.
+        return "/system/ipcpipe.elf";
+    case BOOT_USER_TEST_POLL:
+        // Syscall regression: poll() waits on ipc fd and pipe.
+        return "/system/test-poll.elf";
+    case BOOT_USER_TEST_SELECT:
+        // Syscall regression: select() waits on ipc fd and pipe.
+        return "/system/test-select.elf";
+    case BOOT_USER_TEST_PSELECT:
+        // Syscall regression: pselect6() waits on ipc fd and pipe.
+        return "/system/test-pselect.elf";
+    case BOOT_USER_TEST_KRLIBC:
+        // User libc regression: snprintf/sprintf formatting and truncation.
+        return "/system/test-krlibc.elf";
+    default:
+        return "/system/guipoll.elf";
+    }
+}
+
 void test_task()
 {
     uint64_t ret;
@@ -323,15 +363,20 @@ void desktop_flusher()
 
     desktop_done = true;
 
-    delay_s_hp(1);
+    delay_s_hp(10);
     
     
 
+    const char *boot_user_program = get_boot_user_program_path(kBootUserProgram);
+    write_serial_string("boot user test: ");
+    write_serial_string((char *)boot_user_program);
+    write_serial_string("\n");
+
     // char *argv[2] = {"/system/icon/folder.png", NULL};
     // create_user_process_from_file((char *)"/apps/init.elf", NULL, NULL);
-    create_user_process_from_file((char *)"/system/fmanager.elf", NULL, NULL);
+    // create_user_process_from_file((char *)boot_user_program, NULL, NULL);
     // create_user_process_from_file((char *)"/system/picturer.elf", NULL, argv);
-    // create_user_process_from_file((char *)"/system/shell.elf", NULL, NULL);
+    create_user_process_from_file((char *)"/system/calc.elf", NULL, NULL);
     // create_user_process_from_file((char *)"/system/ctrlmenu.elf", NULL, NULL);
     // create_user_process_from_file((char *)"/apps/cp537.elf", NULL, NULL);
     // create_user_process_from_file((char *)"/apps/bcms-sp.elf", NULL, NULL);

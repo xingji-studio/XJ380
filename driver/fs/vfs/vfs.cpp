@@ -380,22 +380,23 @@ void vfs_deinit() {
 
 fd_file_handle *fd_dup(fd_file_handle *src) {
     fd_file_handle *nw = (fd_file_handle *)malloc(sizeof(fd_file_handle));
+    if (nw == NULL) return NULL;
     // not_null_assets(new, "fd_dup out of memory.");
-    src->node->refcount++;
-    nw->node       = src->node;
+    vfs_node_t node = src->node;
+    if (node != NULL && callbackof(node, dup) != (vfs_dup_t)empty) {
+        nw->node = callbackof(node, dup)(node);
+        if (nw->node == NULL)
+        {
+            free(nw);
+            return NULL;
+        }
+    } else {
+        src->node->refcount++;
+        nw->node = src->node;
+    }
     nw->offset     = src->offset;
     nw->flags      = src->flags;
     nw->fd         = src->fd;
-    vfs_node_t node = nw->node;
-    // if (node->type == file_pipe) {
-    //     pipe_specific_t *spec = node->handle;
-    //     pipe_info_t     *pipe = spec->info;
-    //     if (spec->write) {
-    //         pipe->write_fds++;
-    //     } else {
-    //         pipe->read_fds++;
-    //     }
-    // }
     return nw;
 }
 
@@ -448,6 +449,9 @@ errno_t vfs_close(vfs_node_t node) {
     {
         return VFS_STATUS_SUCCESS;
     } 
+    if (!(node->type & file_delete) && node->refcount > 0) {
+        return VFS_STATUS_SUCCESS;
+    }
     if (node->type & file_delete && node->refcount <= 0) {
         errno_t res = callbackof(node, del)(node->parent->handle, node);
         if (res < 0) return res;

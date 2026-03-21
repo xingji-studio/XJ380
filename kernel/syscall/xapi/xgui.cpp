@@ -18,11 +18,22 @@
 #include <proto.hpp>
 #include <rtc.h>
 #include <syscall/pxapi.h>
+#include <task/ipc.h>
 #include <task/pcb.h>
 #include <ttf.h>
 #include <graphics/components/button.h>
 
 bool winRD_lock = false;
+
+int do_xapi_GetMessageFd()
+{
+    return message_open_fd(get_current_task());
+}
+
+int do_xapi_GetIpcFd()
+{
+    return ipc_open_fd(get_current_task()->parent_group);
+}
 
 static bool clip_window_region(WINDOW_HANDLE *handle, uint32_t *x, uint32_t *y, uint32_t *width, uint32_t *height,
                                int *base_x, int *base_y, int *xsize_out)

@@ -17,10 +17,10 @@
 #include <ttf.h>
 
 // MSR寄存器地址定义
-#define MSR_EFER         0xC0000080 // EFER MSR寄存器
-#define MSR_STAR         0xC0000081 // STAR MSR寄存器
-#define MSR_LSTAR        0xC0000082 // LSTAR MSR寄存器
-#define MSR_SYSCALL_MASK 0xC0000084 // SYSCALL_MASK MSR寄存器
+#define MSR_EFER         0xC0000080 // EFER MSR寄存�?
+#define MSR_STAR         0xC0000081 // STAR MSR寄存�?
+#define MSR_LSTAR        0xC0000082 // LSTAR MSR寄存�?
+#define MSR_SYSCALL_MASK 0xC0000084 // SYSCALL_MASK MSR寄存�?
 
 void init_syscall()
 {
@@ -28,7 +28,7 @@ void init_syscall()
 
     // 1. 启用 EFER.SCE (System Call Extensions)
     efer  = rdmsr(MSR_EFER);
-    efer |= 1; // 设置 SCE 位
+    efer |= 1; // 设置 SCE �?
     wrmsr(MSR_EFER, efer);
 
     uint16_t cs_sysret_cmp  = SELECTOR_USER_CS - 16;
@@ -51,10 +51,10 @@ void init_syscall()
     // 2. 设置 STAR MSR
     uint64_t star = 0;
     star          = ((uint64_t)(SELECTOR_USER_DS - 8) << 48) | // SYSRET 的基础 CS
-           ((uint64_t)SELECTOR_KERNEL_CS << 32);               // SYSCALL 的 CS
+           ((uint64_t)SELECTOR_KERNEL_CS << 32);               // SYSCALL �?CS
     wrmsr(MSR_STAR, star);
 
-    // 3. 设置 LSTAR MSR (系统调用入口点)
+    // 3. 设置 LSTAR MSR (系统调用入口�?
     wrmsr(MSR_LSTAR, (uint64_t)syscall_handler);
 
     // 4. 设置 SYSCALL_MASK MSR (RFLAGS 掩码)
@@ -111,6 +111,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_OPEN: regs->rax = (uint64_t)sys_open((char *)regs->rdi, regs->rsi, regs->rdx,0,0,0,regs); break;
     case SYS_CLOSE: regs->rax = (uint64_t)sys_close(regs->rdi,0,0,0,0,0,regs); break;
     case SYS_FSTAT: regs->rax = (uint64_t)sys_fstat(regs->rdi, (struct stat *)regs->rsi,0,0,0,0,regs); break;
+    case SYS_POLL: regs->rax = (uint64_t)sys_poll((struct pollfd *)regs->rdi, regs->rsi, regs->rdx,0,0,0,regs); break;
     case SYS_CREAT: regs->rax = (uint64_t)sys_open((char *)regs->rdi, regs->rsi,O_CREAT,0,0,0,regs); break;
     case SYS_MKDIR: regs->rax = (uint64_t)sys_mkdir((char *)regs->rdi, regs->rsi,0,0,0,0,regs); break;
     case SYS_RMDIR: regs->rax = (uint64_t)sys_rmdir(regs->rdi,0,0,0,0,0,regs); break;
@@ -118,21 +119,24 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_CHDIR: regs->rax = (uint64_t)sys_chdir((char *)regs->rdi,0,0,0,0,0,regs); break;
     case SYS_GETCWD: regs->rax = (uint64_t)sys_getcwd((char *)regs->rdi, regs->rsi,0,0,0,0,regs); break;
     case SYS_LSEEK: regs->rax = (uint64_t)sys_lseek(regs->rdi, regs->rsi, regs->rdx,0,0,0,regs); break;
+    case SYS_PIPE: regs->rax = (uint64_t)sys_pipe((int *)regs->rdi,0,0,0,0,0,regs); break;
+    case SYS_SELECT: regs->rax = (uint64_t)sys_select((int)regs->rdi, (uint8_t *)regs->rsi, (uint8_t *)regs->rdx, (uint8_t *)regs->r10, (struct timeval *)regs->r8, 0, regs); break;
     case SYS_GETDENTS: regs->rax = (uint64_t)sys_getdents(regs->rdi, (dirent*)regs->rsi, regs->rdx,0,0,0,regs); break;
     case SYS_DUP: regs->rax = (uint64_t)sys_dup(regs->rdi,0,0,0,0,0,regs); break;
     case SYS_DUP2: regs->rax = (uint64_t)sys_dup2(regs->rdi, regs->rsi,0,0,0,0,regs); break;
 
     case SYS_FORK: regs->rax = (uint64_t)process_fork(regs, false, 0); break;
     case SYS_VFORK: regs->rax = (uint64_t)process_fork(regs, true, 0); break;
+    case SYS_PSELECT6: regs->rax = (uint64_t)sys_pselect6(regs->rdi, (fd_set *)regs->rsi, (fd_set *)regs->rdx, (fd_set *)regs->r10, (struct timespec *)regs->r8, (WeirdPselect6 *)regs->r9, regs); break;
     case SYS_EXECVE:
         regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
         break;
     case SYS_EXIT:
         sys_exit(regs->rdi,0,0,0,0,0,regs);
         break;
-        // case SYS_EXIT_GROUP:
-        //     regs->rax = (uint64_t)sys_exit(regs->rdi);
-        //     break;
+    case SYS_EXIT_GROUP:
+        sys_exit_group(regs->rdi,0,0,0,0,0,regs);
+        break;
         case SYS_GETPID:
             regs->rax = get_current_task()->parent_group->pid;
             break;
@@ -254,11 +258,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_PIC_SIZE: GetPictureSize((int *)regs->rdi, (int *)regs->rsi, (char *)regs->rdx); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi,0,0,0,0,0,regs); break;
-    case XAPI_FLUSH_TIME: do_xapi_FlushTime();
+    case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
+    case XAPI_GET_MESSAGE_FD: regs->rax = (uint64_t)do_xapi_GetMessageFd(); break;
+    case XAPI_GET_IPC_FD: regs->rax = (uint64_t)do_xapi_GetIpcFd(); break;
 
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
 
-    /* XJ380API 隐藏版（严禁泄露） */
+    /* XJ380API 隐藏版（严禁泄露�?*/
     case SXAH_SYSCALL_RETURN:
         // get_current_task()->parent_group->msgprci = false;
         // message_end();
@@ -280,3 +286,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 
     return user_rsp;
 }
+
+
+
+
+

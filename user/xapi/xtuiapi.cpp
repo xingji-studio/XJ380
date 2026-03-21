@@ -232,7 +232,7 @@ UINT64  xapi_Execve(WSTR filename, WSTR argv[], WSTR envp[]) {
 }
 
 void	xapi_Exit(UINT64 value) {
-	enter_syscall(SYS_EXIT, value, 0, 0, 0, 0, 0);
+	enter_syscall(SYS_EXIT_GROUP, value, 0, 0, 0, 0, 0);
 }
 
 // 3-5

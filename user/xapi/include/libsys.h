@@ -27,6 +27,7 @@
 #define SYS_WRITEV 20
 
 #define SYS_PIPE 22
+#define SYS_SELECT 23
 
 #define SYS_MREMAP 25
 #define SYS_MSYNC 26
@@ -78,6 +79,8 @@
 #define SYS_SET_ROBUST_LIST 273
 
 #define SYS_RSEQ 334
+
+#define SYS_PSELECT6 270
 
 
 
@@ -197,5 +200,7 @@
 
 #define XAPI_REG_RB_MENU    436
 #define XAPI_URG_RB_MENU    437
+#define XAPI_GET_MESSAGE_FD 446
+#define XAPI_GET_IPC_FD     447
 
 uint64_t enter_syscall(uint64_t syscall_number, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5, uint64_t arg6);

@@ -11,6 +11,7 @@
 #include <mm/lazyalloc.h>
 #include <syscall/syscall.h>
 #include <task/ipc.h>
+#include <syscall/pxapi.h>
 
 #define SA_RPL3 3
 
@@ -143,7 +144,9 @@ void kill_proc0(pcb_t pcb)
         free(handle);
     }
 
-    // 保存需要在free之后访问的字段
+    ipc_shutdown_channel(pcb);
+
+    // 保存需要在free之后访问的字�?
     char *cmdline = pcb->cmdline;
     void *elf_file = pcb->elf_file;
     char **envp = pcb->envp;
@@ -157,13 +160,13 @@ void kill_proc0(pcb_t pcb)
     lock_queue *ipc_queue = pcb->ipc_queue;
     lock_queue *virt_queue = pcb->virt_queue;
 
+    lazy_free(pcb);
+
     pcb->file_open = NULL;
     pcb->ipc_queue = NULL;
     pcb->virt_queue = NULL;
 
-    lazy_free(pcb);
-
-    // 现在销毁队列
+    // 现在销毁队�?
     if (file_open) queue_destroy(file_open);
     if (ipc_queue) queue_destroy(ipc_queue);
     if (virt_queue) queue_destroy(virt_queue);
@@ -186,13 +189,25 @@ void kill_thread(tcb_t task)
         return;
     }
     task->status = DEATH;
-    // kill_thread0(task); 瑕佺敤鐨勮В鎺?浣嗗彲鑳借鍔犻攣
+    // kill_thread0(task); 瑕佺敤鐨勮В鎺?浣嗗彲鑳借鍔犻�?
 }
 
 extern void remove_task(tcb_t task);
 
 void kill_thread0(tcb_t task)
 {
+    if (task->message_queue != NULL)
+    {
+        while (true)
+        {
+            MessageInfoFormat *mif = (MessageInfoFormat *)queue_dequeue(task->message_queue);
+            if (mif == NULL) break;
+            free(mif);
+        }
+        queue_destroy(task->message_queue);
+        task->message_queue = NULL;
+    }
+    destroy_message_channel(task);
     task->status = OUT;
     free_frames((uint64_t)virt_to_phys((task->kernel_stack - KERNEL_STACK_SIZE)), KERNEL_STACK_SIZE / PAGE_SIZE);
     free_frames((uint64_t)virt_to_phys((task->syscall_stack - KERNEL_STACK_SIZE)), KERNEL_STACK_SIZE / PAGE_SIZE);
@@ -315,11 +330,11 @@ void switch_to_user_mode()
 
     uint64_t rsp = get_current_task()->user_stack_top;
 
-    // 鏋勫缓鐢ㄦ埛鏍堝苟鑾峰彇 argc 鍜?argv
+    // 鏋勫缓鐢ㄦ埛鏍堝苟鑾峰彇 argc �?argv
     uint64_t ep;
     rsp = build_user_stack(get_current_task(), rsp, get_current_task()->main, 0, NULL, 0, &ep);
 
-    // 浠庢爤涓鍙?argc 鍜?argv
+    // 浠庢爤涓�?argc �?argv
     uint64_t argc = *(uint64_t *)rsp;
     char   **argv = (char **)(rsp + 8);
     // char** envp = (char**)ep;
@@ -559,6 +574,8 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     spin_unlock(&process->ipc_queue->lock);
     queue_destroy(process->ipc_queue);
     process->ipc_queue = queue_init();
+    ipc_shutdown_channel(process);
+    ipc_init_channel(process);
 
     free(norm_path);
 
@@ -603,7 +620,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack)
 
     new_pcb->pagedir = is_vfork ? current_pcb->pagedir : clone_page_directory(current_pcb->pagedir, false);
 
-    if (!vma_manager_clone(&current_pcb->vma_manager, &new_pcb->vma_manager))//calloc灏辨垜鐙楀懡
+    if (!vma_manager_clone(&current_pcb->vma_manager, &new_pcb->vma_manager))//calloc灏辨垜鐙楀�?
     {
         write_serial_fmt("task: cannot clone process vma information.\n");
         free(new_pcb);
@@ -619,6 +636,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack)
     new_pcb->virt_queue   = queue_copy(current_pcb->virt_queue, virt_copy);
     new_pcb->file_open    = queue_copy(current_pcb->file_open, file_copy);
     new_pcb->ipc_queue    = queue_init();
+    ipc_init_channel(new_pcb);
 
     new_pcb->xtttp_stc = (xtttp_dtt *)malloc(sizeof(xtttp_dtt));
     memset(new_pcb->xtttp_stc, 0, sizeof(xtttp_dtt));
@@ -649,7 +667,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack)
     new_task->context0.ss     = reg->ss;
     new_task->context0.es     = reg->es;
     new_task->context0.ds     = reg->ds;
-    new_task->context0.rax    = 0; // 瀛愮嚎绋嬭繑鍥?0
+    new_task->context0.rax    = 0; // 瀛愮嚎绋嬭繑�?0
     new_task->context0.rdi    = reg->rdi;
     new_task->context0.rsi    = reg->rsi;
     new_task->context0.rdx    = reg->rdx;
@@ -746,8 +764,8 @@ size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
     uint64_t kernel_stack     = (uint64_t)phys_to_virt(alloc_frames(KERNEL_STACK_SIZE / PAGE_SIZE));
     new_task->context0.rflags = 0x202;
     new_task->context0.rip    = (uint64_t)_start;
-    new_task->context0.rsp    = kernel_stack + KERNEL_STACK_SIZE; // 璁剧疆涓婁笅鏂?
-    new_task->kernel_stack    = kernel_stack + KERNEL_STACK_SIZE; // 鏍?6瀛楄妭瀵归綈
+    new_task->context0.rsp    = kernel_stack + KERNEL_STACK_SIZE; // 璁剧疆涓婁笅�?
+    new_task->kernel_stack    = kernel_stack + KERNEL_STACK_SIZE; // �?6瀛楄妭瀵归�?
     new_task->context0.cs     = 0x8;
     new_task->context0.ss     = 0x10;
     new_task->context0.es     = 0x10;
@@ -986,6 +1004,7 @@ pcb_t create_process_group(const char *name, pcb_t parent, page_directory_t *dir
 
     pcb->xtttp_stc = (xtttp_dtt *)malloc(sizeof(xtttp_dtt));
     memset(pcb->xtttp_stc, 0, sizeof(xtttp_dtt));
+    ipc_init_channel(pcb);
 
     return pcb;
 }
@@ -1014,6 +1033,7 @@ void process_setup()
     kernel_pcb->file_open    = queue_init();
     kernel_pcb->virt_queue   = queue_init();
     kernel_pcb->ipc_queue    = queue_init();
+    ipc_init_channel(kernel_pcb);
 
     kernel_pcb->child_index = 0;
 
@@ -1024,3 +1044,7 @@ void process_setup()
 
     write_serial_fmt("Setup process <%s> PID:%zu\n", kernel_pcb->name, kernel_pcb->pid);
 }
+
+
+
+

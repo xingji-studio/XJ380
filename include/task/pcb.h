@@ -44,6 +44,8 @@ typedef struct registers
 
 typedef struct process_control_block *pcb_t;
 typedef struct thread_control_block  *tcb_t;
+struct fd_file_handle;
+typedef struct fd_file_handle fd_file_handle;
 
 typedef enum
 {
@@ -94,6 +96,8 @@ struct process_control_block
     TaskStatus        status;       // 进程状态
 
     lock_queue       *ipc_queue;   // 进程消息队列
+    fd_file_handle   *ipc_read_handle;
+    fd_file_handle   *ipc_write_handle;
 
     lock_queue *file_open; // 文件句柄占用队列
     char      **envp;      // 环境变量指针
@@ -166,6 +170,8 @@ struct thread_control_block
     uint64_t winnum;
     bool     hasfscr;
     lock_queue *message_queue;  // message消息队列
+    fd_file_handle *message_read_handle;
+    fd_file_handle *message_write_handle;
 
     uint64_t window_count;
 };

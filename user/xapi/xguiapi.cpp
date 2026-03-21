@@ -254,3 +254,13 @@ void xapi_RegisterRightButtonMenu(
 void xapi_DeleteRightButtonMenu(HDLE handle) {
 	enter_syscall(XAPI_URG_RB_MENU, handle, 0, 0, 0, 0, 0);
 }
+
+int xapi_GetMessageFd()
+{
+	return (int)enter_syscall(XAPI_GET_MESSAGE_FD, 0, 0, 0, 0, 0, 0);
+}
+
+int xapi_GetIpcFd()
+{
+	return (int)enter_syscall(XAPI_GET_IPC_FD, 0, 0, 0, 0, 0, 0);
+}
