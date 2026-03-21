@@ -49,6 +49,11 @@ static vsound_t  snd;
 static void     *hda_buffer_ptr = NULL;
 static bool      hda_stopping   = false;
 static pcb_t    use_task;
+static bool      hda_available  = false;
+static bool      hda_probed     = false;
+static uint64_t  hda_output_buffer_phys = 0;
+static uint64_t  corb_phys             = 0;
+static uint64_t  rirb_phys             = 0;
 
 static int hda_open(vsound_t vsound) {
     write_serial_fmt("hda open has been called");
@@ -252,6 +257,12 @@ void explicit_bzero(void *_s, size_t _n) {
 
 void hda_play_pcm(void *buffer, uint32_t size, uint32_t sample_rate, uint32_t channels,
                   uint32_t bits_per_sample) {
+    uintptr_t buffer_phys = (uintptr_t)buffer;
+    uint64_t  mapped_phys = page_virt_to_phys((uint64_t)buffer);
+    if (mapped_phys != 0) {
+        buffer_phys = mapped_phys;
+    }
+
     uint16_t data_format = hda_return_sound_data_format(sample_rate, channels, bits_per_sample);
     if (!(hda_pin_stream_format_cap & 1)) {
         write_serial_fmt("pcm format not supported\n");
@@ -281,18 +292,20 @@ void hda_play_pcm(void *buffer, uint32_t size, uint32_t sample_rate, uint32_t ch
 
     mem_set8(hda_output_base + 0x3, 0b11100);
     explicit_bzero(hda_output_buffer, 16 * 2);
-    hda_output_buffer[0] = (uint32_t)(uintptr_t)buffer;
+    hda_output_buffer[0] = (uint32_t)buffer_phys;
+    hda_output_buffer[1] = (uint32_t)(buffer_phys >> 32);
     hda_output_buffer[2] = size;
     hda_output_buffer[3] = 1;
 
-    hda_output_buffer[4] = (uint32_t)(uintptr_t)buffer + size;
+    hda_output_buffer[4] = (uint32_t)(buffer_phys + size);
+    hda_output_buffer[5] = (uint32_t)((buffer_phys + size) >> 32);
     hda_output_buffer[6] = size;
     hda_output_buffer[7] = 1;
 
     __asm__ volatile("wbinvd");
 
-    mem_set32(hda_output_base + 0x18, (uint32_t)(uintptr_t)hda_output_buffer);
-    mem_set32(hda_output_base + 0x1c, 0);
+    mem_set32(hda_output_base + 0x18, (uint32_t)hda_output_buffer_phys);
+    mem_set32(hda_output_base + 0x1c, (uint32_t)(hda_output_buffer_phys >> 32));
 
     mem_set32(hda_output_base + 0x8, size * 2);
     mem_set16(hda_output_base + 0xc, 1);
@@ -479,6 +492,10 @@ uint8_t pci_get_drive_irq(uint8_t bus, uint8_t slot, uint8_t func) {
 }
 extern void init_idt_desc(uint8_t number, uint8_t gate_type, int_func function, uint8_t privilege, void *data);
 void hda_init() {
+    if (hda_probed) return;
+    hda_probed    = true;
+    hda_available = false;
+
     pci_device_t *device = pci_find_vid_did(0x8086, 0x2668);
     if (device == NULL) {
         device = pci_find_vid_did(0x8086, 0x27d8);
@@ -517,7 +534,9 @@ void hda_init() {
     int input_stream_count = (mem_get16(hda_base + 0x00) >> 8) & 0x0f;
     write_serial_fmt("input stream count: %d\n", input_stream_count);
     hda_output_base   = hda_base + 0x80 + (0x20 * input_stream_count);
-    hda_output_buffer = (uint32_t*)malloc(4096);
+    hda_output_buffer_phys = alloc_frames(1);
+    hda_output_buffer      = (uint32_t*)phys_to_virt(hda_output_buffer_phys);
+    memset(hda_output_buffer, 0, PAGE_SIZE);
 
     int irq = pci_get_drive_irq(device->bus, device->slot, device->func);
     write_serial_fmt("HDA irq %d\n",0x20+irq);
@@ -531,9 +550,11 @@ void hda_init() {
     mem_set8(hda_base + 0x4c, 0);
     mem_set8(hda_base + 0x5c, 0);
 
-    corb = (uint32_t*)malloc(4096);
-    mem_set32(hda_base + 0x40, (uint32_t)(uintptr_t)corb);
-    mem_set32(hda_base + 0x44, 0);
+    corb_phys = alloc_frames(1);
+    corb      = (uint32_t*)phys_to_virt(corb_phys);
+    memset(corb, 0, PAGE_SIZE);
+    mem_set32(hda_base + 0x40, (uint32_t)corb_phys);
+    mem_set32(hda_base + 0x44, (uint32_t)(corb_phys >> 32));
     uint8_t rirb_size;
     uint32_t corb_size = mem_get8(hda_base + 0x4e) >> 4 & 0x0f;
     if (corb_size & 0b0001) {
@@ -567,9 +588,11 @@ void hda_init() {
     corb_write_pointer = 1;
     write_serial_fmt("corb has been reset already\n");
 
-    rirb = (uint32_t*)malloc(4096);
-    mem_set32(hda_base + 0x50, (uint32_t)(uintptr_t)rirb);
-    mem_set32(hda_base + 0x54, 0);
+    rirb_phys = alloc_frames(1);
+    rirb      = (uint32_t*)phys_to_virt(rirb_phys);
+    memset(rirb, 0, PAGE_SIZE);
+    mem_set32(hda_base + 0x50, (uint32_t)rirb_phys);
+    mem_set32(hda_base + 0x54, (uint32_t)(rirb_phys >> 32));
 
     rirb_size = mem_get8(hda_base + 0x5e) >> 4 & 0x0f;
     if (rirb_size & 0b0001) {
@@ -602,6 +625,7 @@ void hda_init() {
         if (codec_id != 0) {
             hda_codec_number = i;
             hda_init_codec(i);
+            hda_available = true;
             write_serial_fmt("Intel High Definition Audio load done!\n");
             return;
         }
@@ -616,6 +640,7 @@ mmio:
         if (codec_id != 0) {
             hda_codec_number = i;
             hda_init_codec(i);
+            hda_available = true;
             write_serial_fmt( "Intel High Definition Audio load done!\n");
             return;
         }
@@ -651,4 +676,8 @@ void hda_regist() {
     vsound_set_supported_ch(snd, 2);
     vsound_addbuf(snd, hda_buffer_ptr);
     vsound_addbuf(snd, (void*)(((uint64_t*)hda_buffer_ptr) + HDA_BUF_SIZE));
+}
+
+bool hda_is_available() {
+    return hda_available;
 }

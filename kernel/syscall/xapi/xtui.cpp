@@ -1,3 +1,4 @@
+#include <audio/sound.h>
 #include <ahci/ahci.h>
 #include <efi/boot.h>
 #include <efi/efi.h>
@@ -224,4 +225,9 @@ void do_xapi_FlushTime()
 
     vfs_close(v);
     free(sdff);
+}
+
+uint64_t do_xapi_TestSound()
+{
+    return (uint64_t)audio_play_test_sound();
 }

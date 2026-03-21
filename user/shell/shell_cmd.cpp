@@ -165,6 +165,19 @@ void check_command()
     }
     else if (strncmp("pwd", cmd, 3) == 0) { print_working_directory(); }
     else if (strncmp("clear", cmd, 5) == 0) { clear_screen(); }
+    else if (strncmp("testsound", cmd, 9) == 0)
+    {
+        print_to_console("Running audio test...");
+        uint64_t result = xapi_TestSound();
+        if (result == 1)
+            print_to_console("Audio test finished on Intel HDA.");
+        else if (result == 2)
+            print_to_console("Audio test finished on Sound Blaster 16.");
+        else if (result == 3)
+            print_to_console("Audio test finished on PC speaker.");
+        else
+            print_to_console("Audio test failed: no available output device.");
+    }
     else if (strncmp("help", cmd, 4) == 0)
     {
         print_to_console("Available commands:");
@@ -178,6 +191,7 @@ void check_command()
         print_to_console("  cp          - Copy file");
         print_to_console("  mv          - Move/rename file");
         print_to_console("  clear       - Clear screen");
+        print_to_console("  testsound   - Play a short audio test");
         print_to_console("  version     - Show version information");
         print_to_console("  help        - Show this help");
         print_to_console("  edit        - Edit file");

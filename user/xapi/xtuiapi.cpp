@@ -284,6 +284,11 @@ void 	xapi_FlushTime()
 	enter_syscall(XAPI_FLUSH_TIME, 0, 0, 0, 0, 0, 0);
 }
 
+UINT64  xapi_TestSound()
+{
+	return enter_syscall(XAPI_TEST_SOUND, 0, 0, 0, 0, 0, 0);
+}
+
 // 3-7
 void   *xapi_AllocateMemory(UINT64 size)
 {

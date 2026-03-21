@@ -133,6 +133,7 @@
 #define XAPI_RUN            439
 
 #define XAPI_FLUSH_TIME     445
+#define XAPI_TEST_SOUND     446
 
 // P3.7
 #define XAPI_MALLOC         441

@@ -1,5 +1,6 @@
 #include "build_settings.h"
 #include <ahci/ahci.h>
+#include <audio/sound.h>
 #include <cpu/regio.h>
 #include <device.h>
 #include <dlinker.h>
@@ -442,9 +443,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     partition_init();
     // enable_intr();
 
-    // disable_intr();
-    // hda_init();
-    // sb16_init();
+    audio_init();
 
     keyboard_init();
     mouse_init();

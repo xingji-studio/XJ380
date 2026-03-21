@@ -29,6 +29,7 @@
 
 /* Initialize sb16 sound card */
 void sb16_init(void);
+bool sb16_is_available(void);
 
 /* Reset sb16 sound card */
 bool sb_reset(void);

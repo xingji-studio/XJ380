@@ -5,6 +5,8 @@
 
 static volatile bool sig     = false;
 uint64_t             buf_phy = 0;
+static bool          sb16_available = false;
+static bool          sb16_probed    = false;
 
 /* sb16 interrupt handler */
 extern "C" void sb16_handler(struct X64_REGS *frame, uint64_t errcode)
@@ -27,6 +29,9 @@ extern void init_idt_desc(uint8_t number, uint8_t gate_type, int_func function, 
 /* Initialize sb16 sound card */
 void sb16_init(void)
 {
+    if (sb16_probed) return;
+    sb16_probed = true;
+
     if (!sb_reset()) return;
 
     buf_phy = alloc_frames(PADDING_UP(DMA_BUF_SIZE, PAGE_SIZE) / PAGE_SIZE);
@@ -37,6 +42,12 @@ void sb16_init(void)
     sb_out(DSP_CMD_SPEAKER_ON);
 
     init_idt_desc(40,X86_64_INTR_GATE,sb16_interr,0,NULL);
+    sb16_available = true;
+}
+
+bool sb16_is_available(void)
+{
+    return sb16_available;
 }
 
 /* Reset sb16 sound card */
