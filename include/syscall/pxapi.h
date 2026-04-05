@@ -16,15 +16,16 @@ struct XWINDOW
 };
 
 typedef  struct {
-	char	    filename[256];
+	char   filename[256];
 	uint64_t	length;
 	uint64_t	filetype;
 }  XAPIT_DirNode;
 
 typedef struct {
-    char*        filename[256];
+    char* filename[256];
 	uint64_t    length;
 	void*	    buffer;
+    char* path[256];
 } XFILE;
 
 
