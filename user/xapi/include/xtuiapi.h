@@ -38,6 +38,7 @@ typedef struct {
 } XFILE;
 
 typedef struct {
+    char*        filename[256];
     char            name[64];   // 用户名
     UserType        user_type;  // 用户等级
 } UserInfo;
