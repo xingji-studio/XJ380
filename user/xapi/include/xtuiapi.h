@@ -32,6 +32,7 @@ typedef enum {
 } UserType;
 
 typedef struct {
+    char* filename[256];
 	UINT64	length;
 	void*	buffer;
 } XFILE;

@@ -22,10 +22,9 @@ typedef  struct {
 }  XAPIT_DirNode;
 
 typedef struct {
+    char* filename[256];
 	uint64_t    length;
 	void*	    buffer;
-    // 以下成员隐藏
-    char path[256];
 } XFILE;
 
 
