@@ -39,7 +39,8 @@ static void kb_synth_lock_release()
 
 static bool kb_value_repeatable(uint8_t value)
 {
-    return value == '\b' || value == '\n' || (value >= 32 && value < 127);
+    return value == '\b' || value == '\n' || value == KEY_UP || value == KEY_DOWN ||
+           value == KEY_LEFT || value == KEY_RIGHT || (value >= 32 && value < 127);
 }
 
 static void kb_synth_enqueue_locked(uint8_t value)
@@ -66,6 +67,7 @@ static void keyboard_prepare_fifo()
     kb_fifo.shift  = false;
     kb_fifo.alt    = false;
     kb_fifo.caps   = false;
+    kb_fifo.e0_prefix = false;
     memset(kb_fifo.buf, 0, KB_BUF_SIZE);
     kb_synth_head  = kb_synth_buf;
     kb_synth_tail  = kb_synth_buf;
@@ -130,38 +132,29 @@ uint8_t keyboard_code1[256] = {                                                 
     '*', KEY_ALT, ' ', KEY_CAPS, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
     KEY_NUML, KEY_SCROLL, '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.', 0, 0, 0, KEY_F11, KEY_F12};
 
+static uint8_t kb_translate_scan_code(uint8_t scan, bool shift, bool caps)
+{
+    uint8_t value = keyboard_code[scan];
+    if (value == 0)
+    {
+        return 0;
+    }
+
+    if (value >= 'a' && value <= 'z')
+    {
+        return (shift ^ caps) ? keyboard_code1[scan] : value;
+    }
+
+    return shift ? keyboard_code1[scan] : value;
+}
+
 extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
 {
     keyboard_prepare_fifo();
+    (void)regs_ptr;
+    (void)error_code;
 
-    uint8_t x;
-    x = inb(0x60);
-    if (x == 0x2a || x == 0x36)
-    { // Shift按下
-        kb_fifo.shift = 1;
-    }
-    else if (x == 0x1d)
-    { // Ctrl按下
-        kb_fifo.ctrl = 1;
-    }
-    else if (x == 0x3a)
-    { // Caps Lock按下
-        kb_fifo.caps = kb_fifo.caps ^ 1;
-    }
-    else if (x == 0xaa || x == 0xb6)
-    { // Shift松开
-        kb_fifo.shift = 0;
-    }
-    else if (x == 0x9d)
-    { // Ctrl按下
-        kb_fifo.ctrl = 0;
-    }
-    if (x < 0x80)
-    {
-        // write_serial_string("scan code: ");
-        // write_serial_hex(x);
-        // write_serial_string("\n");
-    }
+    uint8_t x = inb(0x60);
 
     if (kb_fifo.p_head == kb_fifo.buf + KB_BUF_SIZE) { kb_fifo.p_head = kb_fifo.buf; }
     if (kb_fifo.count >= KB_BUF_SIZE) {
@@ -186,15 +179,89 @@ uint8_t get_keyboard_input()
         return synthetic;
     }
 
-    if (kb_fifo.p_tail != kb_fifo.p_head)
+    while (kb_fifo.count > 0)
     {
-        // 有没有读的
-        uint8_t temp = keyboard_code[*kb_fifo.p_tail];
-        if (kb_fifo.shift == 1 || kb_fifo.caps == 1) { temp = keyboard_code1[*kb_fifo.p_tail]; }
-
         if (kb_fifo.p_tail == kb_fifo.buf + KB_BUF_SIZE) { kb_fifo.p_tail = kb_fifo.buf; }
+        uint8_t raw = *kb_fifo.p_tail;
         kb_fifo.p_tail++;
-        return temp;
+        kb_fifo.count--;
+
+        if (raw == 0xe0)
+        {
+            kb_fifo.e0_prefix = true;
+            continue;
+        }
+
+        bool release = (raw & 0x80) != 0;
+        uint8_t scan = raw & 0x7f;
+        uint8_t temp = 0;
+
+        if (kb_fifo.e0_prefix)
+        {
+            kb_fifo.e0_prefix = false;
+            switch (scan)
+            {
+            case 0x1d:
+                kb_fifo.ctrl = !release;
+                if (!release) temp = KEY_CTRL;
+                break;
+            case 0x38:
+                kb_fifo.alt = !release;
+                if (!release) temp = KEY_ALT;
+                break;
+            case 0x48:
+                if (!release) temp = KEY_UP;
+                break;
+            case 0x50:
+                if (!release) temp = KEY_DOWN;
+                break;
+            case 0x4b:
+                if (!release) temp = KEY_LEFT;
+                break;
+            case 0x4d:
+                if (!release) temp = KEY_RIGHT;
+                break;
+            default:
+                break;
+            }
+        }
+        else
+        {
+            switch (scan)
+            {
+            case 0x2a:
+            case 0x36:
+                kb_fifo.shift = !release;
+                if (!release) temp = KEY_SHIFT;
+                break;
+            case 0x1d:
+                kb_fifo.ctrl = !release;
+                if (!release) temp = KEY_CTRL;
+                break;
+            case 0x38:
+                kb_fifo.alt = !release;
+                if (!release) temp = KEY_ALT;
+                break;
+            case 0x3a:
+                if (!release)
+                {
+                    kb_fifo.caps = kb_fifo.caps ^ 1;
+                    temp = KEY_CAPS;
+                }
+                break;
+            default:
+                if (!release)
+                {
+                    temp = kb_translate_scan_code(scan, kb_fifo.shift, kb_fifo.caps);
+                }
+                break;
+            }
+        }
+
+        if (temp != 0)
+        {
+            return temp;
+        }
     }
     return NULL;
 }

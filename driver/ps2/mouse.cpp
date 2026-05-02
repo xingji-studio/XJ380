@@ -503,9 +503,9 @@ void process_mouse_info()
                 ms_dec.win_move_lock = true;
                 ms_dec.sht_now       = get_sheet(sht_img, movable_sheet);
                 lift_sheet(sht_img, ms_dec.sht_now);
-                refresh_part_sheet_deferred_or_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
-                                                   ms_dec.sht_now->bx + ms_dec.sht_now->width,
-                                                   ms_dec.sht_now->by + ms_dec.sht_now->height);
+                refresh_part_sheet_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
+                                       ms_dec.sht_now->bx + ms_dec.sht_now->width,
+                                       ms_dec.sht_now->by + ms_dec.sht_now->height);
                 ms_dec.win_x_offset = mouse_x - ms_dec.sht_now->bx;
                 ms_dec.win_y_offset = mouse_y - ms_dec.sht_now->by;
             }
@@ -545,14 +545,18 @@ void process_mouse_info()
             int next_x = mouse_x - ms_dec.win_x_offset;
             int next_y = mouse_y - ms_dec.win_y_offset;
             clamp_drag_window_position(sht_img, ms_dec.sht_now, &next_x, &next_y);
+            if (next_x == his_x && next_y == his_y)
+            {
+                return;
+            }
             ms_dec.sht_now->bx = next_x;
             ms_dec.sht_now->by = next_y;
-            refresh_union_rect_deferred_or_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
-                                               ms_dec.sht_now->bx + ms_dec.sht_now->width,
-                                               ms_dec.sht_now->by + ms_dec.sht_now->height,
-                                               his_x, his_y,
-                                               his_x + ms_dec.sht_now->width,
-                                               his_y + ms_dec.sht_now->height);
+            refresh_union_rect_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
+                                   ms_dec.sht_now->bx + ms_dec.sht_now->width,
+                                   ms_dec.sht_now->by + ms_dec.sht_now->height,
+                                   his_x, his_y,
+                                   his_x + ms_dec.sht_now->width,
+                                   his_y + ms_dec.sht_now->height);
         }
     }
 }

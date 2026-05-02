@@ -22,12 +22,16 @@ void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     case MSG_CRL:
         process_crl(hData);
         break;
+    case MSG_ROLLER:
+        process_roller((int)hData);
+        break;
     case MSG_CHAR:
         process_key((char)lData);
         break;
     case MSG_SPCHAR:
         if ((char)(lData) == '\b') { backspace(); }
         else if ((char)(lData) == '\n') { delete_typebox(); }
+        else { process_special_key((int)lData); }
     }
     return;
 }
@@ -137,11 +141,8 @@ void process_crl(int CRLid)
     }
     else 
     {
-        uint32_t count = 0;
-        DirNode  fdir[256];
-        memset(fdir, 0, sizeof(DirNode) * 256);
-        xapi_SearchFile(current_path, &count, fdir);
-        if (count == 0 || count == 404)
+        int file_index = choosing_index + file_count_base;
+        if (file_count <= 0 || file_index < 0 || file_index >= file_count)
         {
             return;
         }
@@ -149,9 +150,9 @@ void process_crl(int CRLid)
         memset(filepath, 0, 256);
         strcat(filepath, current_path);
         strcat(filepath, "/");
-        strcat(filepath, fdir[choosing_index + file_count_base].filename);
+        strcat(filepath, file_dir_cache[file_index].filename);
 
-        if (fdir[choosing_index + file_count_base].filetype == 0)
+        if (file_dir_cache[file_index].filetype == 0)
             xapi_DeleteFile(filepath);
         else
             xapi_Rmdir(filepath);
@@ -219,11 +220,8 @@ void delete_typebox()
     }
     else if (tb_cop == 2)
     {
-        uint32_t count = 0;
-        DirNode  fdir[256];
-        memset(fdir, 0, sizeof(DirNode) * 256);
-        xapi_SearchFile(current_path, &count, fdir);
-        if (count == 0 || count == 404)
+        int file_index = choosing_index + file_count_base;
+        if (file_count <= 0 || file_index < 0 || file_index >= file_count)
         {
             return;
         }
@@ -231,7 +229,7 @@ void delete_typebox()
         memset(old_path, 0, 256);
         strcat(old_path, current_path);
         strcat(old_path, "/");
-        strcat(old_path, fdir[choosing_index + file_count_base].filename);
+        strcat(old_path, file_dir_cache[file_index].filename);
         char new_path[256];
         memset(new_path, 0, 256);
         strcat(new_path, current_path);

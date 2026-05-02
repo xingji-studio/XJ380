@@ -70,7 +70,7 @@
 // 透明
 #define DOCK_COL                                                                                                       \
     {                                                                                                                  \
-        0xff, 0xff, 0xff, 0x7d                                                                                         \
-    } // 任务栏专用色
+        0x20, 0x20, 0x20, 0xff                                                                                         \
+    } // 任务栏专用色（性能优先，不透明）
 
 #endif

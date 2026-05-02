@@ -39,6 +39,87 @@ extern UserInfo *current_user;
 
 void init_desktop_icon(SHEET_INFO *sht, SHEET *csheet);
 
+static const SHEET_BUFFER kDesktopTopBar      = {0x24, 0x24, 0x24, 0xff};
+static const SHEET_BUFFER kDesktopTopBarLine  = {0x3a, 0x3a, 0x3a, 0xff};
+static const SHEET_BUFFER kDesktopTaskbar     = {0x20, 0x20, 0x20, 0xff};
+static const SHEET_BUFFER kDesktopTaskbarLine = {0x4a, 0x4a, 0x4a, 0xff};
+static const SHEET_BUFFER kDesktopText        = {0xf3, 0xf3, 0xf3, 0xff};
+static const SHEET_BUFFER kDesktopTextMuted   = {0xc9, 0xc9, 0xc9, 0xff};
+static const SHEET_BUFFER kDesktopPanel       = {0x2b, 0x2b, 0x2b, 0xff};
+static const SHEET_BUFFER kDesktopPanelLine   = {0x4f, 0x4f, 0x4f, 0xff};
+
+static SHEET_BUFFER *g_desktop_background_cache = NULL;
+static char          g_desktop_background_path[256] = {0};
+static int           g_desktop_background_width = 0;
+static int           g_desktop_background_height = 0;
+
+static bool ensure_desktop_background_cache(const char *path, int scrx, int scry)
+{
+    if (path == NULL || path[0] == '\0') return false;
+
+    if (g_desktop_background_cache != NULL &&
+        g_desktop_background_width == scrx &&
+        g_desktop_background_height == scry &&
+        strcmp(g_desktop_background_path, path) == 0)
+    {
+        return true;
+    }
+
+    int           w, h, bpp;
+    vfs_node_t    v = vfs_open(path);
+    if (!v)
+    {
+        write_serial_fmt("init_desktop: cannot open '%s'\n", path);
+        return false;
+    }
+
+    unsigned char *bf = (unsigned char *)malloc(v->size);
+    if (!bf)
+    {
+        write_serial_fmt("init_desktop: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        vfs_close(v);
+        return false;
+    }
+
+    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    stbi_uc *decoded = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 0);
+    free(bf);
+    vfs_close(v);
+
+    if (!decoded)
+    {
+        write_serial_fmt("init_desktop: decode failed for '%s'\n", path);
+        return false;
+    }
+
+    SHEET_BUFFER *new_cache = (SHEET_BUFFER *)malloc((size_t)scrx * scry * sizeof(SHEET_BUFFER));
+    if (!new_cache)
+    {
+        stbi_image_free(decoded);
+        return false;
+    }
+
+    stbir_resize_uint8(decoded, w, h, 0, (uint8_t *)new_cache, scrx, scry, 0, 4);
+    stbi_image_free(decoded);
+
+    for (int i = 0; i < scrx * scry; ++i)
+    {
+        new_cache[i].a = 0xff;
+    }
+
+    if (g_desktop_background_cache != NULL)
+    {
+        free(g_desktop_background_cache);
+    }
+
+    g_desktop_background_cache  = new_cache;
+    g_desktop_background_width  = scrx;
+    g_desktop_background_height = scry;
+    strncpy(g_desktop_background_path, path, sizeof(g_desktop_background_path) - 1);
+    g_desktop_background_path[sizeof(g_desktop_background_path) - 1] = '\0';
+    return true;
+}
+
 /*
 static const char *xapi_demoSvgCheck =
     "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 448 512\">"
@@ -70,36 +151,11 @@ void init_desktop(SHEET_INFO *sht, SHEET *csheet, SHEET *dock_ct_sheet)
 
     SettingsDataFileFormat *file_format = (SettingsDataFileFormat *)settings_file_buffer;
 
-    // 渲染
-    SHEET_BUFFER *buff = (SHEET_BUFFER *)malloc(scrx * scry * 4);
-    int           w, h, bpp;
-    vfs_node_t    v = vfs_open(file_format->BackgroundFilePath);
-    if (!v)
-    {
-        write_serial_fmt("init_desktop: cannot open '%s'\n", file_format->BackgroundFilePath);
-        return;
-    }
-    unsigned char *bf = (unsigned char *)malloc(v->size);
-    if (!bf)
-    {
-        write_serial_fmt("init_desktop: failed to allocate %u bytes for '%s'\n", (unsigned)v->size,
-                         file_format->BackgroundFilePath);
-        vfs_close(v);
-        return;
-    }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 0);
-    free(bf);
-    if (!b)
-    {
-        write_serial_fmt("init_desktop: decode failed for '%s' (%u bytes)\n", file_format->BackgroundFilePath,
-                         (unsigned)v->size);
-        vfs_close(v);
-        return;
-    }
-    stbir_resize_uint8(b, w, h, 0, (uint8_t *)(buff), scrx, scry, 0, 4);
-    stbi_image_free(b);
-    vfs_close(v);
+    if (!ensure_desktop_background_cache(file_format->BackgroundFilePath, scrx, scry)) return;
+
+    SHEET_BUFFER *buff = (SHEET_BUFFER *)malloc((size_t)scrx * scry * sizeof(SHEET_BUFFER));
+    if (!buff) return;
+    memcpy(buff, g_desktop_background_cache, (size_t)scrx * scry * sizeof(SHEET_BUFFER));
 
     SHEET *front_p = sht->start;
     while (true)
@@ -112,6 +168,10 @@ void init_desktop(SHEET_INFO *sht, SHEET *csheet, SHEET *dock_ct_sheet)
     // SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
 
     // 检查内存对齐情况
+    if (front_p->buffer != NULL && front_p->buffer != buff)
+    {
+        free(front_p->buffer);
+    }
     front_p->buffer = (void *)buff;
 
     init_dock(sht, dock_ct_sheet);
@@ -180,19 +240,9 @@ void init_dock(SHEET_INFO *sht, SHEET *csheet)
 {
     int scrx = sht->scrx;
     int scry = sht->scry;
-    int tmpx = scrx * 0.75; // 75%
-    int tmpy = scry - 48;
-    draw_rect(sht, csheet, 0, scry - 48, tmpx - 1, scry - 1, DOCK_COL);
-
-    for (int y = 0; y <= 47; y++)
-    {
-        for (int x = 0; x <= y; x++)
-        {
-            draw_point(sht, csheet, x + tmpx, y + tmpy, DOCK_COL);
-        }
-    }
-
-    draw_logo(sht, csheet, 24, scry - 24 - 63);
+    draw_rect(sht, csheet, 0, scry - 48, scrx - 1, scry - 1, kDesktopTaskbar);
+    draw_rect(sht, csheet, 0, scry - 48, scrx - 1, scry - 48, kDesktopTaskbarLine);
+    draw_logo(sht, csheet, 18, scry - 42);
     flush_task_dock();
 }
 
@@ -202,15 +252,16 @@ void init_shortcut_dock(SHEET_INFO *sht, SHEET *csheet)
     int y1 = 0;
     int x2 = sht->scrx * 0.8125;
     int y2 = 24;
-    draw_rect(sht, csheet, x1, y1, x2 - 1, y2 - 1, DOCK_COL);
+    draw_rect(sht, csheet, 0, y1, sht->scrx - 1, y2 - 1, kDesktopTopBar);
+    draw_rect(sht, csheet, 0, y2 - 1, sht->scrx - 1, y2 - 1, kDesktopTopBarLine);
 
     draw_studio_logo(sht, csheet, x1 + 8, 4);
 
-    print_box_ttf(sht, csheet, (char *)"文件", BLACK, x1 + 32, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"设置", BLACK, x1 + 32 + 25 + 8, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"终端", BLACK, x1 + 32 + 25 + 8 + 25 + 9, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"进程", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"关于", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 1, 10);
+    print_box_ttf(sht, csheet, (char *)"文件", kDesktopText, x1 + 32, 4, 10);
+    print_box_ttf(sht, csheet, (char *)"设置", kDesktopText, x1 + 32 + 25 + 8, 4, 10);
+    print_box_ttf(sht, csheet, (char *)"终端", kDesktopText, x1 + 32 + 25 + 8 + 25 + 9, 4, 10);
+    print_box_ttf(sht, csheet, (char *)"进程", kDesktopText, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 4, 10);
+    print_box_ttf(sht, csheet, (char *)"关于", kDesktopText, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 4, 10);
     // PrintString(sht, ct_sheet, x1 + 32, 4, "Files", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8, 4, "Settings", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8 + 64 + 8, 4, "Terminal", BLACK);
@@ -218,8 +269,8 @@ void init_shortcut_dock(SHEET_INFO *sht, SHEET *csheet)
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8 + 64 + 8 + 64 + 8 + 64 + 8, 4, "About", BLACK);
     tm time;
     time_read(&time);
-    draw_rect(sht, csheet, x2 - 40, 0, x2 - 3, 23, DOCK_COL);
-    print_fmt_box_ttf(sht, csheet, BLACK, x2 - 40, 1, 10, "%02u:%02u", time.tm_hour % 24, time.tm_min);
+    draw_rect(sht, csheet, x2 - 40, 0, x2 - 3, 23, kDesktopTopBar);
+    print_fmt_box_ttf(sht, csheet, kDesktopText, x2 - 40, 4, 10, "%02u:%02u", time.tm_hour % 24, time.tm_min);
 }
 
 void process_desktop_find_block(int x, int y)
@@ -324,7 +375,7 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
 }
 
 void draw_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi)
-{ PrintPicture_blend(sht, csheet, xi, yi, 84, 64, "/system/xj380.png"); }
+{ PrintPicture_blend(sht, csheet, xi, yi, 36, 36, "/system/xj380.png"); }
 
 void draw_studio_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi)
 { PrintPicture_blend(sht, csheet, xi, yi, 16, 16, "/system/xingji.png"); }
@@ -354,45 +405,26 @@ spin_t task_dock_lock = SPIN_INIT;
 
 void paint_task_dock_item(TDB_t tdb, int count)
 {
-    draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 48,
-              task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, DOCK_COL);
-    draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-              task_dock_index_bx + 80 * count + 64, sht_img->scry - 49, {0, 0, 0, 0});
+    int slot_x = task_dock_index_bx + 80 * count;
+    int icon_x = slot_x + 16;
+    int icon_y = sht_img->scry - 40;
 
-    PrintPicture_blend(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63, 64, 64,
-                       tdb->path);
+    draw_rect(sht_img, dock_ct_sheet, slot_x, sht_img->scry - 48, slot_x + 63, sht_img->scry - 1, kDesktopTaskbar);
+    draw_rect(sht_img, dock_ct_sheet, slot_x, sht_img->scry - 48, slot_x + 63, sht_img->scry - 48, kDesktopTaskbarLine);
+
+    PrintPicture_blend(sht_img, dock_ct_sheet, icon_x, icon_y, 32, 32, tdb->path);
 
     if (tdb->in_focus)
     {
-        for (int y = 0; y < 4; y++)
-        {
-            for (int x = 0; x < 16; x++)
-            {
-                if (in_focus_window_dock_ball_bitmap[y][x] == '#')
-                {
-                    draw_point(sht_img, dock_ct_sheet, x + task_dock_index_bx + 80 * count + 24,
-                               y + sht_img->scry - 16, WIN_BLUE);
-                }
-            }
-        }
+        draw_rect(sht_img, dock_ct_sheet, slot_x + 18, sht_img->scry - 5, slot_x + 45, sht_img->scry - 3, WIN_BLUE);
     }
     else
     {
-        for (int y = 0; y < 4; y++)
-        {
-            for (int x = 0; x < 4; x++)
-            {
-                if (out_focus_window_dock_ball_bitmap[y][x] == '#')
-                {
-                    draw_point(sht_img, dock_ct_sheet, x + task_dock_index_bx + 80 * count + 30,
-                               y + sht_img->scry - 16, BGRAY);
-                }
-            }
-        }
+        draw_rect(sht_img, dock_ct_sheet, slot_x + 28, sht_img->scry - 5, slot_x + 35, sht_img->scry - 3,
+                  kDesktopTextMuted);
     }
 
-    refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-                       task_dock_index_bx + 80 * count + 64, sht_img->scry);
+    refresh_part_sheet(sht_img, slot_x, sht_img->scry - 48, slot_x + 64, sht_img->scry);
 }
 
 extern bool have_full_screen_app;
@@ -462,20 +494,16 @@ void unregister_task_dock(WINDOWLSP window)
 
             int count = i;
             draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 48,
-                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, DOCK_COL);
-            draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 49, {0, 0, 0, 0});
-            refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
+                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, kDesktopTaskbar);
+            refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 48,
                                task_dock_index_bx + 80 * count + 64, sht_img->scry);
 
             if (front_p2 == NULL || front_p2->next == NULL) break;
 
             count++;
             draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 48,
-                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, DOCK_COL);
-            draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 49, {0, 0, 0, 0});
-            refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
+                      task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, kDesktopTaskbar);
+            refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 48,
                                task_dock_index_bx + 80 * count + 64, sht_img->scry);
 
             break;
@@ -564,10 +592,14 @@ void draw_app_message_box(char *title, char *text)
     if (have_full_screen_app) return;
 
     int scdx = fbc_addr->horizontal_resolution * 13 / 16 - 1;
-    draw_rect(sht_img, dock_ct_sheet, scdx - 300, 28, scdx, 128, DOCK_COL);
+    draw_rect(sht_img, dock_ct_sheet, scdx - 300, 28, scdx, 128, kDesktopPanel);
+    draw_rect(sht_img, dock_ct_sheet, scdx - 300, 28, scdx, 28, WIN_BLUE);
+    draw_rect(sht_img, dock_ct_sheet, scdx - 300, 29, scdx - 300, 128, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, scdx, 29, scdx, 128, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, scdx - 300, 128, scdx, 128, kDesktopPanelLine);
 
-    print_box_ttf(sht_img, dock_ct_sheet, title, BLACK, scdx - 300 + 8, 28, 16);
-    print_box_ttf(sht_img, dock_ct_sheet, text, BLACK, scdx - 300 + 8, 60, 10);
+    print_box_ttf(sht_img, dock_ct_sheet, title, kDesktopText, scdx - 300 + 8, 34, 16);
+    print_box_ttf(sht_img, dock_ct_sheet, text, kDesktopTextMuted, scdx - 300 + 8, 66, 10);
     refresh_part_sheet(sht_img, scdx - 300, 28, scdx, 128);
 
     delay_s_hp(5);
@@ -583,10 +615,16 @@ void draw_logo_menu()
 {
     if (have_full_screen_app) return;
     int x1 = sht_img->scrx * 0.1875;
-    draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 93, DOCK_COL);
-    print_box_ttf(sht_img, dock_ct_sheet, "重启", {0,0,0,255}, x1 + 8, 28, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, "关机", {0,0,0,255}, x1 + 8, 50, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, "刷新", {0,0,0,255}, x1 + 8, 72, 10);
+    draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 93, kDesktopPanel);
+    draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 28, WIN_BLUE);
+    draw_rect(sht_img, dock_ct_sheet, x1, 29, x1, 93, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, x1 + 99, 29, x1 + 99, 93, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, x1, 93, x1 + 99, 93, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, x1 + 1, 49, x1 + 98, 49, kDesktopPanelLine);
+    draw_rect(sht_img, dock_ct_sheet, x1 + 1, 71, x1 + 98, 71, kDesktopPanelLine);
+    print_box_ttf(sht_img, dock_ct_sheet, "重启", kDesktopText, x1 + 8, 34, 10);
+    print_box_ttf(sht_img, dock_ct_sheet, "关机", kDesktopText, x1 + 8, 56, 10);
+    print_box_ttf(sht_img, dock_ct_sheet, "刷新", kDesktopText, x1 + 8, 78, 10);
     refresh_part_sheet(sht_img, x1, 28, x1 + 100, 94);
     logo_menu_just_born = true;
     logo_menu_is_open = true;
@@ -602,7 +640,7 @@ void delete_logo_menu()
     }
 
     int x1 = sht_img->scrx * 0.1875;
-    draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 93, {0, 0, 0, 0});
-    refresh_part_sheet(sht_img, x1, 28, x1 + 100, 94);
+    init_shortcut_dock(sht_img, dock_ct_sheet);
+    refresh_part_sheet(sht_img, x1, 0, x1 + 100, 94);
     logo_menu_is_open = false;
 }

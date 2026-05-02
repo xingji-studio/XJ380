@@ -276,7 +276,7 @@ void components_flusher()
                 *old_time         = *time;
                 draw_rect(shtinf, dock_ct_sheet, scdx - 40, 0, scdx - 3, 23, DOCK_COL);
                 // 12 小时制
-                print_fmt_box_ttf(shtinf, dock_ct_sheet, BLACK, scdx - 40, 1, 10, "%02u:%02u", time->tm_hour % 24,
+                print_fmt_box_ttf(shtinf, dock_ct_sheet, WHITE, scdx - 40, 4, 10, "%02u:%02u", time->tm_hour % 24,
                                   time->tm_min);
                 tw_data->flushing   = false;
                 tw_data->need_flush = true;

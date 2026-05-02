@@ -6,7 +6,7 @@ bool get_file_type(char *name, char *type)
 {
     char *p = name;
     char *q = type;
-    bool have_type;
+    bool have_type = false;
     while (*p)
     {
         p++;

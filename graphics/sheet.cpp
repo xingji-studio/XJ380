@@ -1,9 +1,12 @@
+#include <cpu/lock.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <proto.hpp>
-#include <cpu/lock.h>
+
 bool SheetIsRefreshing = false;
 bool SheetIsCreating   = false;
+bool allow_to_flush    = false;
+
 extern SHEET *mouse_ct_sheet_img;
 
 typedef struct
@@ -27,8 +30,8 @@ typedef struct
     bool             pending;
 } SheetDamageQueueState;
 
-static spin_t               g_sheet_damage_lock = SPIN_INIT;
-static spin_t               g_sheet_flush_lock  = SPIN_INIT;
+static spin_t                g_sheet_damage_lock = SPIN_INIT;
+static spin_t                g_sheet_flush_lock  = SPIN_INIT;
 static SheetDamageQueueState g_sheet_damage_queue = {NULL, {}, 0, false};
 
 static inline int rect_min_int(int a, int b)
@@ -86,33 +89,27 @@ static void sheet_damage_queue_compact_locked(SheetDamageQueueState *queue)
     }
 
     queue->pending = queue->count != 0;
-    if (!queue->pending) {
+    if (!queue->pending)
+    {
         queue->sht = NULL;
     }
 }
 
 static void sheet_damage_queue_push_locked(SheetDamageQueueState *queue, SHEET_INFO *sht, int x1, int y1, int x2, int y2)
 {
+    SheetDamageRect rect;
+    sheet_damage_rect_set(&rect, x1, y1, x2, y2);
+
     if (queue->pending && queue->sht != sht)
     {
-        // Current callers use a single compositor. If another sheet manager
-        // starts sharing this queue, keep correctness by falling back to
-        // immediate coalescing on the existing owner first.
-        SheetDamageRect merged = queue->rects[0];
-        for (uint8_t i = 1; i < queue->count; ++i)
-        {
-            sheet_damage_rect_union_into(&merged, &queue->rects[i]);
-        }
-        queue->sht      = queue->sht;
-        queue->rects[0] = merged;
-        queue->count    = queue->count ? 1 : 0;
-        queue->pending  = queue->count != 0;
+        queue->sht      = sht;
+        queue->rects[0] = rect;
+        queue->count    = 1;
+        queue->pending  = true;
+        return;
     }
 
     queue->sht = sht;
-
-    SheetDamageRect rect;
-    sheet_damage_rect_set(&rect, x1, y1, x2, y2);
 
     for (uint8_t i = 0; i < queue->count;)
     {
@@ -159,8 +156,6 @@ static size_t sheet_buffer_bytes(uint32_t width, uint32_t height)
 
 static void *alloc_shared_sheet_buffer(size_t bytes)
 {
-    // Sheet buffers are shared by the desktop flusher and syscall paths across
-    // different CR3 contexts, so they must live in the shared kernel heap.
     void *buffer = calloc(1, bytes);
     if (buffer != NULL) return buffer;
 
@@ -207,7 +202,6 @@ static bool clip_sheet_copy_region(const SHEET *dst_sheet, int *dst_x, int *dst_
 
     if (dx + w > (int)dst_sheet->width) w = (int)dst_sheet->width - dx;
     if (dy + h > (int)dst_sheet->height) h = (int)dst_sheet->height - dy;
-
     if (sx < 0 || sy < 0 || w <= 0 || h <= 0) return false;
 
     *dst_x  = dx;
@@ -222,37 +216,181 @@ static bool clip_sheet_copy_region(const SHEET *dst_sheet, int *dst_x, int *dst_
 static inline bool is_point_in_sheet_rect(const SHEET *sheet, int x, int y)
 {
     if (sheet == NULL) return false;
-    return sheet->bx <= x && sheet->bx + (int)sheet->width >= x && sheet->by <= y &&
-           sheet->by + (int)sheet->height >= y;
+    return sheet->bx <= x && sheet->bx + (int)sheet->width > x &&
+           sheet->by <= y && sheet->by + (int)sheet->height > y;
 }
 
-static inline bool is_sheet_pixel_opaque_at(const SHEET *sheet, int x, int y)
+static inline bool is_sheet_pixel_visible_at(const SHEET *sheet, int x, int y)
 {
     if (sheet == NULL || !is_valid_sheet_buffer(sheet->buffer)) return false;
+
     int lx = x - sheet->bx;
     int ly = y - sheet->by;
     if (lx < 0 || ly < 0 || lx >= (int)sheet->width || ly >= (int)sheet->height) return false;
+
     SHEET_BUFFER *buf = (SHEET_BUFFER *)sheet->buffer;
     return buf[ly * (int)sheet->width + lx].a != 0;
 }
 
+static SHEET *sheet_tail(SHEET_INFO *sht)
+{
+    if (sht == NULL || sht->start == NULL) return NULL;
+
+    SHEET *node = sht->start;
+    while (node->next != NULL)
+    {
+        node = node->next;
+    }
+    return node;
+}
+
+static int sheet_count(const SHEET_INFO *sht)
+{
+    int count = 0;
+    if (sht == NULL) return 0;
+
+    for (SHEET *node = sht->start; node != NULL; node = node->next)
+    {
+        count++;
+    }
+    return count;
+}
+
+static void sync_sheet_num(SHEET_INFO *sht)
+{
+    int count = sheet_count(sht);
+    sht->sheet_num = count > 0 ? (uint16_t)(count - 1) : (uint16_t)-1;
+}
+
+static SHEET *sheet_at_index(SHEET_INFO *sht, int index)
+{
+    if (sht == NULL || index < 0) return NULL;
+
+    SHEET *node = sht->start;
+    for (int i = 0; node != NULL; i++, node = node->next)
+    {
+        if (i == index) return node;
+    }
+    return NULL;
+}
+
+static int sheet_index_of(SHEET_INFO *sht, SHEET *target)
+{
+    if (sht == NULL || target == NULL) return -1;
+
+    SHEET *node = sht->start;
+    for (int index = 0; node != NULL; index++, node = node->next)
+    {
+        if (node == target) return index;
+    }
+    return -1;
+}
+
+static void sheet_detach(SHEET_INFO *sht, SHEET *sheet)
+{
+    if (sht == NULL || sheet == NULL) return;
+
+    if (sheet->front != NULL)
+    {
+        sheet->front->next = sheet->next;
+    }
+    else
+    {
+        sht->start = sheet->next;
+    }
+
+    if (sheet->next != NULL)
+    {
+        sheet->next->front = sheet->front;
+    }
+
+    sheet->front = NULL;
+    sheet->next  = NULL;
+}
+
+static void sheet_insert_before(SHEET_INFO *sht, SHEET *anchor, SHEET *sheet)
+{
+    if (sht == NULL || sheet == NULL) return;
+
+    if (anchor == NULL)
+    {
+        SHEET *tail = sheet_tail(sht);
+        if (tail == NULL)
+        {
+            sht->start = sheet;
+            sheet->front = NULL;
+            sheet->next  = NULL;
+            return;
+        }
+
+        tail->next  = sheet;
+        sheet->front = tail;
+        sheet->next  = NULL;
+        return;
+    }
+
+    sheet->next  = anchor;
+    sheet->front = anchor->front;
+    if (anchor->front != NULL)
+    {
+        anchor->front->next = sheet;
+    }
+    else
+    {
+        sht->start = sheet;
+    }
+    anchor->front = sheet;
+}
+
+static int default_insert_index(int count)
+{
+    if (count <= 2) return count;
+    return count - 2;
+}
+
+static void compose_sheet_row(SHEET_BUFFER *dst_row, SHEET_BUFFER *src_row, int width)
+{
+    for (int x = 0; x < width; x++)
+    {
+        SHEET_BUFFER src = src_row[x];
+        if (src.a == 0) continue;
+
+        if (src.a == 255)
+        {
+            dst_row[x] = src;
+            continue;
+        }
+
+        SHEET_BUFFER dst = dst_row[x];
+        uint32_t alpha     = src.a;
+        uint32_t inv_alpha = 255 - alpha;
+
+        dst_row[x].r = (uint8_t)((src.r * alpha + dst.r * inv_alpha + 127) / 255);
+        dst_row[x].g = (uint8_t)((src.g * alpha + dst.g * inv_alpha + 127) / 255);
+        dst_row[x].b = (uint8_t)((src.b * alpha + dst.b * inv_alpha + 127) / 255);
+
+        uint32_t out_alpha = alpha + (dst.a * inv_alpha + 127) / 255;
+        dst_row[x].a = out_alpha > 255 ? 255 : (uint8_t)out_alpha;
+    }
+}
+
 void init_foxland(SHEET_INFO *sht)
 {
-    sht->foxland.fl_peek_buffer = (SHEET_BUFFER *)malloc(sht->scrx * sht->scry * 4);//不要乱用pagealloc
-    sht->foxland.peek_sign      = (uint8_t *)calloc(sht->scrx * sht->scry, sizeof(uint8_t));
-    sht->foxland.opaque_count   = (uint8_t *)calloc(sht->scrx * sht->scry, sizeof(uint8_t));
-    LoadPicture((SHEET_BUFFER *)sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, "/system/foxland/peek.png");
+    sht->foxland.fl_peek_buffer = NULL;
+    sht->foxland.peek_sign      = NULL;
+    sht->foxland.opaque_count   = NULL;
 }
+
 void init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht)
 {
     write_serial_string("Initializing Sheet Manager...\n");
-    sht->fbc         = &fbc;
-    sht->scrx        = fbc.horizontal_resolution;
-    sht->scry        = fbc.vertical_resolution;
-    sht->start       = NULL;
-    size_t temp_buffer_bytes = sheet_buffer_bytes(sht->scrx, sht->scry);
-    sht->temp_buffer = alloc_shared_sheet_buffer(temp_buffer_bytes);
-    sht->sheet_num            = -1;
+
+    sht->fbc        = &fbc;
+    sht->scrx       = fbc.horizontal_resolution;
+    sht->scry       = fbc.vertical_resolution;
+    sht->start      = NULL;
+    sht->temp_buffer = alloc_shared_sheet_buffer(sheet_buffer_bytes(sht->scrx, sht->scry));
+    sht->sheet_num   = (uint16_t)-1;
 
     init_foxland(sht);
 
@@ -264,246 +402,99 @@ void create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
 {
     while (true)
     {
-        if (!SheetIsRefreshing && !SheetIsCreating) { break; }
+        if (!SheetIsRefreshing && !SheetIsCreating) break;
     }
 
-    SheetIsCreating  = true;
-    SHEET *new_sheet = (SHEET *)(malloc(sizeof(SHEET))); // 开辟内存空间
+    SheetIsCreating = true;
+
+    SHEET *new_sheet = (SHEET *)malloc(sizeof(SHEET));
     memset(new_sheet, 0, sizeof(SHEET));
-    size_t buffer_bytes = sheet_buffer_bytes(x, y);
 
-    SHEET *front_p = sht->start;
-    if (index > 0)
+    new_sheet->bx        = (int)bx;
+    new_sheet->by        = (int)by;
+    new_sheet->width     = x;
+    new_sheet->height    = y;
+    new_sheet->type      = type;
+    new_sheet->buffer    = alloc_shared_sheet_buffer(sheet_buffer_bytes(x, y));
+    new_sheet->is_change = true;
+
+    int count = sheet_count(sht);
+    if (index == 0)
     {
-        // 指定图层高度
-        if (front_p != NULL)
-        {
-            SHEET *record = front_p;
-            int count = -1;
-            while (true)
-            {
-                count++;
-                if (front_p->next == NULL) { break; }
-                else if (count + 1 >= index) { break; }
-                else if (record == front_p->next || front_p == front_p->next)
-                {
-                    front_p->next = NULL;
-                    break;
-                }
-                front_p = front_p->next;
-            }
-
-            if (front_p->next != NULL)
-            {
-                // 后继有人，给他踢出去换成自己
-                new_sheet->next      = front_p->next;   // 把自己的下一个标记为曾经的
-                new_sheet->front     = front_p;         // 把自己的上一个标记为上一个
-                front_p->next->front = new_sheet;       // 把曾经的上一个标记为自己
-                front_p->next        = new_sheet;       // 把自己的上一个的下一个标记为自己
-                front_p              = new_sheet->next; // 指针指向自己的下一个（曾经的）
-                record               = front_p;
-                // // 给后面的全++
-                // while (true)
-                // {
-                //     front_p->index++;
-                //     if (front_p->next == NULL) { break; }
-                //     else if (record == front_p->next || front_p == front_p->next)
-                //     {
-                //         front_p->next = NULL;
-                //         break;
-                //     }
-                //     front_p = front_p->next;
-                // }
-
-                // 分配
-                *sheet = new_sheet;
-
-                new_sheet->bx        = bx;
-                new_sheet->by        = by;
-                new_sheet->width     = x;
-                new_sheet->height    = y;
-                new_sheet->type      = type;
-                new_sheet->buffer    = alloc_shared_sheet_buffer(buffer_bytes);
-                new_sheet->is_change = true;
-
-                sht->sheet_num++;
-            }
-            else
-            {
-                // 哦亲爱的孩子你是第一个分配的
-                new_sheet->front = front_p;
-                front_p->next    = new_sheet;
-
-                // 分配
-                *sheet = new_sheet;
-
-                new_sheet->bx        = bx;
-                new_sheet->by        = by;
-                new_sheet->width     = x;
-                new_sheet->height    = y;
-                new_sheet->type      = type;
-                new_sheet->buffer    = alloc_shared_sheet_buffer(buffer_bytes);
-                new_sheet->is_change = true;
-
-                sht->sheet_num++;
-            }
-        }
-        else
-        {
-            sht->start = new_sheet;
-
-            *sheet = new_sheet;
-
-            new_sheet->bx        = bx;
-            new_sheet->by        = by;
-            new_sheet->width     = x;
-            new_sheet->height    = y;
-            new_sheet->type      = type;
-            new_sheet->buffer    = alloc_shared_sheet_buffer(buffer_bytes);
-            new_sheet->is_change = true;
-
-            sht->sheet_num++;
-        }
+        sheet_insert_before(sht, sht->start, new_sheet);
+    }
+    else if (index > 0)
+    {
+        SHEET *anchor = sheet_at_index(sht, index);
+        sheet_insert_before(sht, anchor, new_sheet);
     }
     else
     {
-        // 随便分配
-        // 直接分配下一个
-        if (front_p != NULL)
-        {
-            for (int i = 0; i < sht->sheet_num - 2; i++)
-            {
-                front_p = front_p->next;
-            }
-
-            if (front_p->next == NULL)
-            {
-                front_p->next    = new_sheet;
-                new_sheet->front = front_p;
-            }
-            else
-            {
-                new_sheet->next      = front_p->next;
-                front_p->next->front = new_sheet;
-                front_p->next        = new_sheet;
-                new_sheet->front     = front_p;
-            }
-
-            *sheet = new_sheet;
-
-            new_sheet->bx        = bx;
-            new_sheet->by        = by;
-            new_sheet->width     = x;
-            new_sheet->height    = y;
-            new_sheet->type      = type;
-            new_sheet->buffer    = alloc_shared_sheet_buffer(buffer_bytes);
-            new_sheet->is_change = true;
-
-            sht->sheet_num++;
-        }
-        else
-        {
-            sht->start = new_sheet;
-
-            *sheet = new_sheet;
-
-            new_sheet->bx        = bx;
-            new_sheet->by        = by;
-            new_sheet->width     = x;
-            new_sheet->height    = y;
-            new_sheet->type      = type;
-            new_sheet->buffer    = alloc_shared_sheet_buffer(buffer_bytes);
-            new_sheet->is_change = true;
-
-            sht->sheet_num++;
-        }
+        int default_index = default_insert_index(count);
+        SHEET *anchor = sheet_at_index(sht, default_index);
+        sheet_insert_before(sht, anchor, new_sheet);
     }
-    // write_serial_fmt("Sheet Create Success. SheetID: %d\n", *ct_sheet);
+
+    sync_sheet_num(sht);
+    *sheet = new_sheet;
+
     SheetIsCreating = false;
 }
 
 uint32_t getBX(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return NULL;
-    return csheet->bx;
+    (void)sht;
+    return csheet ? (uint32_t)csheet->bx : 0;
 }
 
 uint32_t getBY(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return NULL;
-    return csheet->by;
+    (void)sht;
+    return csheet ? (uint32_t)csheet->by : 0;
 }
 
 uint32_t getXsize(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return NULL;
-    return csheet->width;
+    (void)sht;
+    return csheet ? csheet->width : 0;
 }
 
 uint32_t getYsize(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return NULL;
-    return csheet->height;
+    (void)sht;
+    return csheet ? csheet->height : 0;
 }
 
 SHEET *found_sheet(SHEET_INFO *sht, uint32_t x, uint32_t y)
 {
-    if (sht == NULL || sht->start == NULL) {
-        return NULL;
-    }
+    if (sht == NULL || sht->start == NULL) return NULL;
 
-    SHEET *front_p = sht->start;
-    while (true)
+    for (SHEET *node = sheet_tail(sht); node != NULL; node = node->front)
     {
-        if (front_p->next == NULL)
+        if (is_point_in_sheet_rect(node, (int)x, (int)y))
         {
-            while (true)
-            {
-                if (front_p->bx <= x && front_p->bx + front_p->width >= x && front_p->by <= y &&
-                    front_p->by + front_p->height >= y)
-                {
-                    return front_p;
-                }
-                else if (front_p->front == NULL) { return NULL; }
-                front_p = front_p->front;
-            }
-            return NULL;
+            return node;
         }
-        front_p = front_p->next;
     }
+    return NULL;
 }
 
 SHEET *found_sheetmb(SHEET_INFO *sht, uint32_t x, uint32_t y)
 {
-    if (sht == NULL || sht->start == NULL) {
-        return NULL;
-    }
+    if (sht == NULL || sht->start == NULL) return NULL;
 
-    SHEET *front_p = sht->start;
-    while (front_p->next != NULL) {
-        front_p = front_p->next;
-    }
-
-    while (front_p != NULL)
+    for (SHEET *node = sheet_tail(sht); node != NULL; node = node->front)
     {
-        if (!is_point_in_sheet_rect(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (front_p == mouse_ct_sheet_img) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (!is_sheet_pixel_opaque_at(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
+        if (node == mouse_ct_sheet_img) continue;
+        if (!is_point_in_sheet_rect(node, (int)x, (int)y)) continue;
+        if (!is_sheet_pixel_visible_at(node, (int)x, (int)y)) continue;
+
+        if (node->type == MovableSheetType || node->type == NoEdgeWindowSheetType ||
+            node->type == TopWindowSheetType)
+        {
+            return node;
         }
 
-        if (front_p->type == MovableSheetType || front_p->type == NoEdgeWindowSheetType ||
-            front_p->type == TopWindowSheetType) {
-            return front_p;
-        }
-        // 顶层非窗口图层（例如底栏）已经遮挡住该点，不应继续穿透到底下窗口。
         return NULL;
     }
 
@@ -512,48 +503,34 @@ SHEET *found_sheetmb(SHEET_INFO *sht, uint32_t x, uint32_t y)
 
 SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
 {
-    if (sht == NULL || sht->start == NULL) {
-        return NULL;
-    }
+    if (sht == NULL || sht->start == NULL) return NULL;
 
-    SHEET *front_p = sht->start;
-    while (front_p->next != NULL) {
-        front_p = front_p->next;
-    }
-
-    while (front_p != NULL)
+    for (SHEET *node = sheet_tail(sht); node != NULL; node = node->front)
     {
-        if (!is_point_in_sheet_rect(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (front_p == mouse_ct_sheet_img) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (!is_sheet_pixel_opaque_at(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
-        }
+        if (node == mouse_ct_sheet_img) continue;
+        if (!is_point_in_sheet_rect(node, (int)x, (int)y)) continue;
+        if (!is_sheet_pixel_visible_at(node, (int)x, (int)y)) continue;
 
-        if (front_p->type == MovableSheetType)
+        if (node->type == MovableSheetType)
         {
-            if (front_p->bx + 22 <= x && front_p->bx + (int)front_p->width - 32 >= x &&
-                front_p->by <= y && front_p->by + 22 >= y)
+            if (node->bx + 22 <= (int)x && node->bx + (int)node->width - 32 >= (int)x &&
+                node->by <= (int)y && node->by + 22 >= (int)y)
             {
-                return front_p;
+                return node;
             }
             return NULL;
         }
-        if (front_p->type == NoEdgeWindowSheetType)
+
+        if (node->type == NoEdgeWindowSheetType)
         {
-            return front_p;
+            return node;
         }
-        if (front_p->type == TopWindowSheetType) {
+
+        if (node->type == TopWindowSheetType)
+        {
             return NULL;
         }
 
-        // 被其他可见图层（比如底栏）挡住时，不允许拖动其下层窗口。
         return NULL;
     }
 
@@ -562,249 +539,151 @@ SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
 
 void change_sheet_type(SHEET_INFO *sht, SHEET *csheet, uint32_t new_type)
 {
+    (void)sht;
     if (!csheet) return;
     csheet->type = new_type;
 }
 
 SHEET *get_sheet(SHEET_INFO *sht, SHEET *csheet)
 {
+    (void)sht;
     return csheet;
 }
 
 void setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
+    (void)sht;
     if (!csheet) return;
-    csheet->bx = num;
+    csheet->bx = (int)num;
 }
 
 void setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
+    (void)sht;
     if (!csheet) return;
-    csheet->by = num;
+    csheet->by = (int)num;
 }
 
 void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return;
+    if (!sht || !csheet) return;
+
     while (true)
     {
-        if (!SheetIsCreating && !SheetIsRefreshing) { break; }
+        if (!SheetIsCreating && !SheetIsRefreshing) break;
     }
 
     SheetIsCreating = true;
-    
-    if (csheet->front == NULL) {
-        sht->start = csheet->next;
-        if (csheet->next) {
-            csheet->next->front = NULL;
-        }
-    } else if (csheet->next == NULL) {
-        csheet->front->next = NULL;
-    } else {
-        csheet->front->next = csheet->next;
-        csheet->next->front = csheet->front;
+
+    sheet_detach(sht, csheet);
+    sync_sheet_num(sht);
+
+    if (csheet->buffer != NULL)
+    {
+        free(csheet->buffer);
     }
-    
-    // 释放内存
-    free(csheet->buffer);
     memset(csheet, 0, sizeof(SHEET));
-    free((void *)(csheet));
-    sht->sheet_num--;
+    free(csheet);
 
     SheetIsCreating = false;
 }
 
-// 这个lift_sheet是将图层提升到倒数第三个（低于任务栏和鼠标），不是最顶上！！！没有100%确认不要动这里plz！！！
-// don't touch this
 void lift_sheet(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return;
+    if (!sht || !csheet) return;
+
     while (true)
     {
-        if (!SheetIsRefreshing && !SheetIsCreating) { break; }
+        if (!SheetIsRefreshing && !SheetIsCreating) break;
     }
 
-    SheetIsCreating  = true;
-    SHEET *front_p = csheet;
-    front_p->next->front = front_p->front;
-    front_p->front->next = front_p->next;
-    SHEET *front_p2      = sht->start;
-    for (int i = 0; i < sht->sheet_num - 3; i++)
-    {
-        front_p2 = front_p2->next; // 寻找最后一个
-    }
+    int count = sheet_count(sht);
+    if (count <= 2) return;
+    if (sheet_index_of(sht, csheet) < 0) return;
 
-    front_p->next        = front_p2->next;
-    front_p->next->front = front_p;
-    front_p2->next       = front_p;
-    front_p->front       = front_p2;
+    SheetIsCreating = true;
+
+    sheet_detach(sht, csheet);
+
+    int target_index = count > 3 ? (count - 3) : 1;
+    SHEET *anchor = sheet_at_index(sht, target_index);
+    sheet_insert_before(sht, anchor, csheet);
+    sync_sheet_num(sht);
 
     SheetIsCreating = false;
 }
-
-bool allow_to_flush = false;
 
 static bool clip_refresh_region(SHEET_INFO *sht, int *bex1, int *bey1, int *bex2, int *bey2)
 {
     if (sht == NULL) return false;
+
     if (*bex1 < 0) *bex1 = 0;
     if (*bey1 < 0) *bey1 = 0;
-    if (*bex2 > (int)sht->scrx) *bex2 = sht->scrx;
-    if (*bey2 > (int)sht->scry) *bey2 = sht->scry;
+    if (*bex2 > (int)sht->scrx) *bex2 = (int)sht->scrx;
+    if (*bey2 > (int)sht->scry) *bey2 = (int)sht->scry;
     if (*bex1 >= *bex2 || *bey1 >= *bey2) return false;
+
     return true;
 }
 
 static void refresh_part_sheet_now(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
 {
+    if (!clip_refresh_region(sht, &bex1, &bey1, &bex2, &bey2)) return;
+
     SheetIsRefreshing = true;
 
     SHEET_BUFFER *temp_buf_base = (SHEET_BUFFER *)sht->temp_buffer;
-    uint8_t *temp_peek_sign = sht->foxland.peek_sign;
-    uint8_t *temp_opaque_count = sht->foxland.opaque_count;
-    bool need_peek_overlay = false;
     int refresh_width = bex2 - bex1;
 
-    for (int y = bey1; y < bey2; y++) {
-        int offset = y * sht->scrx + bex1;
+    for (int y = bey1; y < bey2; y++)
+    {
+        int offset = y * (int)sht->scrx + bex1;
         memset(&temp_buf_base[offset], 0, (size_t)refresh_width * sizeof(SHEET_BUFFER));
-        memset(&temp_peek_sign[offset], 0, (size_t)refresh_width);
-        memset(&temp_opaque_count[offset], 0, (size_t)refresh_width);
     }
 
-    for (SHEET *st = sht->start; st != nullptr; st = st->next) {
-        int vx0 = (bex1 > (int)st->bx) ? bex1 : (int)st->bx;
-        int vy0 = (bey1 > (int)st->by) ? bey1 : (int)st->by;
-        int vx1 = (bex2 < (int)(st->bx + st->width)) ? bex2 : (int)(st->bx + st->width);
-        int vy1 = (bey2 < (int)(st->by + st->height)) ? bey2 : (int)(st->by + st->height);
-
-        if (vx0 >= vx1 || vy0 >= vy1) continue;
+    for (SHEET *st = sht->start; st != NULL; st = st->next)
+    {
         if (!is_valid_sheet_buffer(st->buffer)) continue;
+
+        int vx0 = rect_max_int(bex1, st->bx);
+        int vy0 = rect_max_int(bey1, st->by);
+        int vx1 = rect_min_int(bex2, st->bx + (int)st->width);
+        int vy1 = rect_min_int(bey2, st->by + (int)st->height);
+        if (vx0 >= vx1 || vy0 >= vy1) continue;
 
         SHEET_BUFFER *st_buf = (SHEET_BUFFER *)st->buffer;
         int width = vx1 - vx0;
 
-        for (int y = vy0; y < vy1; y++) {
-            int screen_off = y * sht->scrx + vx0;
-            int st_off = (y - st->by) * st->width + (vx0 - st->bx);
-
-            SHEET_BUFFER *p_src = &st_buf[st_off];
-            uint8_t *p_opaque = &temp_opaque_count[screen_off];
-            for (int x = 0; x < width; x++) {
-                if (p_src[x].a == 255 && p_opaque[x] != 255) {
-                    p_opaque[x]++;
-                }
-            }
+        for (int y = vy0; y < vy1; y++)
+        {
+            int screen_off = y * (int)sht->scrx + vx0;
+            int st_off = (y - st->by) * (int)st->width + (vx0 - st->bx);
+            compose_sheet_row(&temp_buf_base[screen_off], &st_buf[st_off], width);
         }
     }
 
-    // 遍历所有图层进行合成 - 优化：减少分支判断
-    for (SHEET *st = sht->start; st != nullptr; st = st->next) {
-        // 计算当前图层与刷新区域的交集
-        int vx0 = (bex1 > (int)st->bx) ? bex1 : (int)st->bx;
-        int vy0 = (bey1 > (int)st->by) ? bey1 : (int)st->by;
-        int vx1 = (bex2 < (int)(st->bx + st->width)) ? bex2 : (int)(st->bx + st->width);
-        int vy1 = (bey2 < (int)(st->by + st->height)) ? bey2 : (int)(st->by + st->height);
-
-        // 不在当前刷新区域内直接跳过
-        if (vx0 >= vx1 || vy0 >= vy1) continue;
-        if (!is_valid_sheet_buffer(st->buffer)) continue;
-
-        SHEET_BUFFER *st_buf = (SHEET_BUFFER *)st->buffer;
-        int width = vx1 - vx0; // 计算一次，避免重复计算
-        
-        for (int y = vy0; y < vy1; y++) {
-            int screen_off = y * sht->scrx + vx0;
-            int st_off = (y - st->by) * st->width + (vx0 - st->bx);
-            
-            SHEET_BUFFER *p_dst = &temp_buf_base[screen_off];
-            SHEET_BUFFER *p_src = &st_buf[st_off];
-            uint8_t *p_sign = &temp_peek_sign[screen_off];
-            uint8_t *p_opaque = &temp_opaque_count[screen_off];
-
-            for (int x = 0; x < width; ) {
-                uint8_t alpha = p_src[x].a;
-                if (alpha == 255) {
-                    int run = 1;
-                    while (x + run < width && p_src[x + run].a == 255) {
-                        run++;
-                    }
-
-                    for (int i = 0; i < run; i++) {
-                        if (p_opaque[x + i] <= 1) {
-                            p_dst[x + i] = p_src[x + i];
-                        }
-                        p_sign[x + i] = 0;
-                        if (p_opaque[x + i] != 0) {
-                            p_opaque[x + i]--;
-                        }
-                    }
-                    x += run;
-                    continue;
-                }
-
-                if (alpha > 0) {
-                    if (p_opaque[x] != 0) {
-                        x++;
-                        continue;
-                    }
-                    uint32_t inv_alpha = 255 - alpha;
-
-                    p_dst[x].r = (p_src[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                    p_dst[x].g = (p_src[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                    p_dst[x].b = (p_src[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
-
-                    p_sign[x] = 1;
-                    need_peek_overlay = true;
-                }
-                x++;
-            }
-        }
-    }
-
-    // Foxland Peek 处理 - 优化：减少指针计算
-    if (need_peek_overlay) {
-        SHEET_BUFFER *temp_peek = (SHEET_BUFFER *)sht->foxland.fl_peek_buffer;
-        int peek_width = bex2 - bex1;
-
-        for (int y = bey1; y < bey2; y++) {
-            int offset = y * sht->scrx + bex1;
-            SHEET_BUFFER *p_dst = &temp_buf_base[offset];
-            uint8_t *p_sign = &temp_peek_sign[offset];
-            SHEET_BUFFER *p_peek = &temp_peek[offset];
-
-            for (int x = 0; x < peek_width; x++) {
-                if (p_sign[x] == 1) {
-                    uint32_t alpha = p_peek[x].a;
-                    uint32_t inv_alpha = 255 - alpha;
-                    p_dst[x].r = (p_peek[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                    p_dst[x].g = (p_peek[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                    p_dst[x].b = (p_peek[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
-                    p_sign[x] = 0;
-                }
-            }
-        }
-    }
-
-    // 写入显存 - 优化：使用 memcpy 批量复制
     uint8_t *frame_buffer = (uint8_t *)sht->fbc->frame_buffer;
     uint32_t pixels_per_scan_line = sht->fbc->pixels_per_scan_line;
     size_t row_bytes = (size_t)(bex2 - bex1) * sizeof(SHEET_BUFFER);
-    
-    if (sht->fbc->pixel_format == PixelFormat::kRGBR) {
-        for (int y = bey1; y < bey2; y++) {
-            SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
-            uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
 
+    if (sht->fbc->pixel_format == PixelFormat::kRGBR)
+    {
+        for (int y = bey1; y < bey2; y++)
+        {
+            SHEET_BUFFER *src_line = &temp_buf_base[y * (int)sht->scrx + bex1];
+            uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
             memcpy(dst_line, src_line, row_bytes);
         }
-    } else {
-        for (int y = bey1; y < bey2; y++) {
-            SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
+    }
+    else
+    {
+        for (int y = bey1; y < bey2; y++)
+        {
+            SHEET_BUFFER *src_line = &temp_buf_base[y * (int)sht->scrx + bex1];
             uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
-            
-            // 转换并复制整行
-            for (int x = 0; x < (bex2 - bex1); x++) {
+
+            for (int x = 0; x < bex2 - bex1; x++)
+            {
                 dst_line[x * 4 + 0] = src_line[x].b;
                 dst_line[x * 4 + 1] = src_line[x].g;
                 dst_line[x * 4 + 2] = src_line[x].r;
@@ -829,7 +708,8 @@ void refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
 
 void refresh_sheet(SHEET_INFO *sht)
 {
-    refresh_part_sheet(sht, 0, 0, sht->scrx, sht->scry);
+    if (sht == NULL) return;
+    refresh_part_sheet(sht, 0, 0, (int)sht->scrx, (int)sht->scry);
 }
 
 void flush_sheet_damage_queue(SHEET_INFO *sht)
@@ -839,8 +719,8 @@ void flush_sheet_damage_queue(SHEET_INFO *sht)
     spin_lock(&g_sheet_flush_lock);
     while (true)
     {
-        SHEET_INFO      *pending_sht = NULL;
-        SheetDamageRect  rect        = {0, 0, 0, 0};
+        SHEET_INFO     *pending_sht = NULL;
+        SheetDamageRect rect        = {0, 0, 0, 0};
 
         spin_lock(&g_sheet_damage_lock);
         if (g_sheet_damage_queue.pending && g_sheet_damage_queue.sht == sht && g_sheet_damage_queue.count != 0)
@@ -849,7 +729,8 @@ void flush_sheet_damage_queue(SHEET_INFO *sht)
             rect = g_sheet_damage_queue.rects[g_sheet_damage_queue.count - 1];
             g_sheet_damage_queue.count--;
             g_sheet_damage_queue.pending = g_sheet_damage_queue.count != 0;
-            if (!g_sheet_damage_queue.pending) {
+            if (!g_sheet_damage_queue.pending)
+            {
                 g_sheet_damage_queue.sht = NULL;
             }
         }
@@ -874,6 +755,7 @@ uint32_t get_ver()
 void copy_buffer_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x, uint32_t dst_y,
                        uint32_t width, uint32_t height)
 {
+    (void)sht;
     if (!dst_sheet || src == NULL) return;
 
     int dst_x_i = (int)dst_x;
@@ -888,7 +770,7 @@ void copy_buffer_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uin
     SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
     for (int y = 0; y < height_i; y++)
     {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
+        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * (int)dst_sheet->width + dst_x_i];
         SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
         memcpy(dst_row, src_row, (size_t)width_i * sizeof(SHEET_BUFFER));
     }
@@ -897,6 +779,7 @@ void copy_buffer_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uin
 void copy_buffer_by_id_without_alpha(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x,
                                      uint32_t dst_y, uint32_t width, uint32_t height)
 {
+    (void)sht;
     if (!dst_sheet || src == NULL) return;
 
     int dst_x_i = (int)dst_x;
@@ -911,7 +794,7 @@ void copy_buffer_by_id_without_alpha(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BU
     SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
     for (int y = 0; y < height_i; y++)
     {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
+        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * (int)dst_sheet->width + dst_x_i];
         SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
         for (int x = 0; x < width_i; x++)
         {
@@ -926,6 +809,7 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
 void copy_buffer_blend_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x, uint32_t dst_y,
                              uint32_t width, uint32_t height)
 {
+    (void)sht;
     if (!dst_sheet || src == NULL) return;
 
     int dst_x_i = (int)dst_x;
@@ -940,7 +824,7 @@ void copy_buffer_blend_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *sr
     SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
     for (int y = 0; y < height_i; y++)
     {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
+        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * (int)dst_sheet->width + dst_x_i];
         SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
         for (int x = 0; x < width_i; x++)
         {
@@ -958,11 +842,13 @@ void copy_buffer_blend_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *sr
 
 void *get_sheet_buffer(SHEET_INFO *sht, SHEET *csheet)
 {
+    (void)sht;
     if (!csheet) return NULL;
     return csheet->buffer;
 }
 
 SHEET *found_sheet_byid(SHEET_INFO *sht, SHEET *csheet)
 {
+    (void)sht;
     return csheet;
 }

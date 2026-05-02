@@ -20,6 +20,15 @@ char wdaystr_table[7][20] = {
 };
 
 static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2);
+static void draw_header_region();
+static void draw_body_region();
+
+static const uint32_t CTRL_BG_COLOR        = 0x1f2125ff;
+static const uint32_t CTRL_HEADER_COLOR    = 0x2a2d33ff;
+static const uint32_t CTRL_PANEL_COLOR     = 0x25282eff;
+static const uint32_t CTRL_ACCENT_COLOR    = 0x0078d7ff;
+static const uint32_t CTRL_TEXT_COLOR      = 0xffffffff;
+static const uint32_t CTRL_SUBTEXT_COLOR   = 0xffc8f7ff;
 
 static int ctrlmenu_read_text_file(const char *path, char *buffer, size_t size)
 {
@@ -116,29 +125,42 @@ static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 
 {
     if (dont_refresh) return;
 
-    xapi_DrawRect(handle, 0, 0, win_width - 1, win_height - 1, 0x4d4d4dea, true);
-    xapi_DrawPicture(handle, 0, 0, win_width, win_height, "/system/resources/image/background3.png");
-    xapi_DrawText(handle, 30, 18, "控制中心", 40, 0xffffffff);
-    xapi_DrawRect(handle, 0, 116, win_width - 1, 120, 0x00a2e8ff, true);
-
-    if (cindex == 1) 
+    if (refresh_y1 < 121)
     {
-        xapi_DrawRect(handle, 280, 60, 386, 120, 0x00a2e8ff, true);
-        draw_mainpage();
+        draw_header_region();
     }
-    else if (cindex == 2) 
+    if (refresh_y2 > 121)
     {
-        xapi_DrawRect(handle, 386, 60, 544, 120, 0x00a2e8ff, true);
+        draw_body_region();
+    }
+
+    xapi_RefreshPartWindow(handle, refresh_x1, refresh_y1, refresh_x2, refresh_y2);
+}
+
+static void draw_header_region()
+{
+    xapi_DrawRect(handle, 0, 0, win_width - 1, 120, CTRL_HEADER_COLOR, true);
+    xapi_DrawRect(handle, 0, 116, win_width - 1, 120, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 30, 18, "控制中心", 40, CTRL_TEXT_COLOR);
+
+    if (cindex == 1)
+    {
+        xapi_DrawRect(handle, 280, 60, 386, 120, CTRL_ACCENT_COLOR, true);
+    }
+    else if (cindex == 2)
+    {
+        xapi_DrawRect(handle, 386, 60, 544, 120, CTRL_ACCENT_COLOR, true);
     }
     else if (cindex == 3)
     {
-        xapi_DrawRect(handle, 544, 60, 670, 120, 0x00a2e8ff, true);
-        draw_setting();
+        xapi_DrawRect(handle, 544, 60, 670, 120, CTRL_ACCENT_COLOR, true);
     }
 
-    xapi_DrawText(handle, 312, 64, "主页", 16, 0xffffffff);
-    xapi_DrawText(handle, 412, 64, "应用陈列柜", 16, 0xffffffff);
-    xapi_DrawText(handle, 576, 64, "控制台", 16, 0xffffffff);
+    xapi_DrawText(handle, 312, 64, "主页", 16, CTRL_TEXT_COLOR);
+    xapi_DrawText(handle, 412, 64, "应用陈列柜", 16, CTRL_TEXT_COLOR);
+    xapi_DrawText(handle, 576, 64, "控制台", 16, CTRL_TEXT_COLOR);
+
+    xapi_DrawRect(handle, 900, 18, win_width - 8, 68, CTRL_HEADER_COLOR, true);
 
     char time_str_buffer[64];
     memset(time_str_buffer, 0, 64);
@@ -146,39 +168,53 @@ static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 
     TimeType tm;
     xapi_GetTimeX(&tm);
 
-    sprintf(time_str_buffer, "%d 年 %d 月 %d 日 %s %02u:%02u", tm.tm_year, tm.tm_mon, tm.tm_mday, 
-                    wdaystr_table[tm.tm_wday - 1], tm.tm_hour, tm.tm_min);
-    xapi_DrawText(handle, 940, 44, time_str_buffer, 16, 0xffffffff);
+    sprintf(time_str_buffer, "%d 年 %d 月 %d 日 %s %02u:%02u", tm.tm_year, tm.tm_mon, tm.tm_mday,
+            wdaystr_table[tm.tm_wday - 1], tm.tm_hour, tm.tm_min);
+    xapi_DrawText(handle, 940, 44, time_str_buffer, 16, CTRL_TEXT_COLOR);
+}
 
-    xapi_RefreshPartWindow(handle, refresh_x1, refresh_y1, refresh_x2, refresh_y2);
+static void draw_body_region()
+{
+    xapi_DrawRect(handle, 0, 121, win_width - 1, win_height - 1, CTRL_BG_COLOR, true);
+
+    if (cindex == 1)
+    {
+        draw_mainpage();
+    }
+    else if (cindex == 3)
+    {
+        draw_setting();
+    }
 }
 
 void draw_mainpage()
 {
-    xapi_DrawRect(handle, 8, win_height - 38, win_width - 8, win_height - 8, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, win_height - 38, "→ 返回桌面", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, win_height - 38, win_width - 8, win_height - 8, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, win_height - 38, "→ 返回桌面", 16, CTRL_TEXT_COLOR);
 }
 
 int setting_cindex = 1;
 
 void draw_setting()
 {
-    xapi_DrawRect(handle, win_width / 10 * 3 + 8, 128, win_width / 10 * 3 + 12, win_height - 8, 0x00a2e8ff, true);
+    xapi_DrawRect(handle, 8, 128, win_width / 10 * 3, win_height - 8, CTRL_PANEL_COLOR, true);
+    xapi_DrawRect(handle, win_width / 10 * 3 + 8, 128, win_width - 8, win_height - 8, CTRL_PANEL_COLOR, true);
+    xapi_DrawRect(handle, win_width / 10 * 3 + 8, 128, win_width / 10 * 3 + 12, win_height - 8, CTRL_ACCENT_COLOR, true);
 
-    xapi_DrawRect(handle, 8, 128, win_width / 10 * 3, 158, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, 128, "系统", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, 128, win_width / 10 * 3, 158, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, 128, "系统", 16, CTRL_TEXT_COLOR);
 
-    xapi_DrawRect(handle, 8, 166, win_width / 10 * 3, 196, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, 166, "网络", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, 166, win_width / 10 * 3, 196, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, 166, "网络", 16, CTRL_TEXT_COLOR);
 
-    xapi_DrawRect(handle, 8, 204, win_width / 10 * 3, 234, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, 204, "外观", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, 204, win_width / 10 * 3, 234, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, 204, "外观", 16, CTRL_TEXT_COLOR);
 
-    xapi_DrawRect(handle, 8, 242, win_width / 10 * 3, 272, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, 242, "应用", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, 242, win_width / 10 * 3, 272, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, 242, "应用", 16, CTRL_TEXT_COLOR);
 
-    xapi_DrawRect(handle, 8, 280, win_width / 10 * 3, 310, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, 280, "时间与位置", 16, 0xffffffff);
+    xapi_DrawRect(handle, 8, 280, win_width / 10 * 3, 310, CTRL_ACCENT_COLOR, true);
+    xapi_DrawText(handle, 16, 280, "时间与位置", 16, CTRL_TEXT_COLOR);
 
     if (setting_cindex == 1)
     {

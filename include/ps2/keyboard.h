@@ -66,7 +66,11 @@ enum special_key_code
     KEY_F11,
     KEY_F12,
     KEY_NUML,
-    KEY_SCROLL
+    KEY_SCROLL,
+    KEY_UP,
+    KEY_DOWN,
+    KEY_LEFT,
+    KEY_RIGHT
 };
 #    define wait_KB_write() while (inb(PORT_KB_STATUS) & KBSTATUS_IBF)
 
@@ -81,6 +85,7 @@ struct keyboard_buf
     bool     shift;
     bool     alt;
     bool     caps;
+    bool     e0_prefix;
     uint8_t  buf[KB_BUF_SIZE];
 };
 

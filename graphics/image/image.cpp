@@ -61,49 +61,119 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
  */
 spin_t PPlk = SPIN_INIT;
 
-void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
+enum
 {
-    spin_lock(&PPlk);
+    PICTURE_CACHE_CAPACITY = 24,
+};
+
+typedef struct
+{
+    bool          valid;
+    int           width;
+    int           height;
+    char          path[256];
+    SHEET_BUFFER *pixels;
+} PictureCacheEntry;
+
+static PictureCacheEntry g_picture_cache[PICTURE_CACHE_CAPACITY];
+
+static SHEET_BUFFER *load_resized_picture_from_file(const char *path, int ow, int oh)
+{
     int        w, h, bpp;
-    vfs_node_t v = vfs_open(path);
+    vfs_node_t v = vfs_open((char *)path);
     if (!v)
     {
         write_serial_fmt("PrintPic: cannot open '%s'\n", path);
-        spin_unlock(&PPlk);
-        return;
+        return NULL;
     }
+
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
         write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
-        spin_unlock(&PPlk);
-        return;
+        return NULL;
     }
+
     vfs_read(v, (uint8_t *)bf, 0, v->size);
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
-    /* source memory no longer needed after load */
+    stbi_uc *decoded = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     free(bf);
-    if (!b)
+    vfs_close(v);
+
+    if (!decoded)
     {
-        write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        write_serial_fmt("PrintPicture: decode failed for '%s'\n", path);
         write_serial_fmt("STBI Failure Reason: %s\n", stbi_failure_reason());
-        vfs_close(v);
-        spin_unlock(&PPlk);
-        return;
+        return NULL;
     }
-    uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
-    if (!b1)
+
+    SHEET_BUFFER *resized = (SHEET_BUFFER *)malloc((size_t)ow * oh * sizeof(SHEET_BUFFER));
+    if (!resized)
     {
-        write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
-                         (unsigned)(ow * oh * 4), path, ow, oh);
-        stbi_image_free(b);
-        vfs_close(v);
+        stbi_image_free(decoded);
+        return NULL;
+    }
+
+    stbir_resize_uint8(decoded, w, h, 0, (uint8_t *)resized, ow, oh, 0, 4);
+    stbi_image_free(decoded);
+    return resized;
+}
+
+static SHEET_BUFFER *get_resized_picture_cached_locked(const char *path, int ow, int oh, bool *need_free)
+{
+    for (int i = 0; i < PICTURE_CACHE_CAPACITY; ++i)
+    {
+        PictureCacheEntry *entry = &g_picture_cache[i];
+        if (!entry->valid) continue;
+        if (entry->width == ow && entry->height == oh && strcmp(entry->path, path) == 0)
+        {
+            *need_free = false;
+            return entry->pixels;
+        }
+    }
+
+    SHEET_BUFFER *pixels = load_resized_picture_from_file(path, ow, oh);
+    if (!pixels) return NULL;
+
+    for (int i = 0; i < PICTURE_CACHE_CAPACITY; ++i)
+    {
+        PictureCacheEntry *entry = &g_picture_cache[i];
+        if (entry->valid) continue;
+
+        entry->valid  = true;
+        entry->width  = ow;
+        entry->height = oh;
+        entry->pixels = pixels;
+        strncpy(entry->path, path, sizeof(entry->path) - 1);
+        entry->path[sizeof(entry->path) - 1] = '\0';
+        *need_free = false;
+        return entry->pixels;
+    }
+
+    *need_free = true;
+    return pixels;
+}
+
+static inline void blend_pixel_over_opaque(SHEET_BUFFER *dst, const SHEET_BUFFER *src)
+{
+    uint32_t alpha     = src->a;
+    uint32_t inv_alpha = 255 - alpha;
+    dst->r = (uint8_t)((src->r * alpha + dst->r * inv_alpha + 127) / 255);
+    dst->g = (uint8_t)((src->g * alpha + dst->g * inv_alpha + 127) / 255);
+    dst->b = (uint8_t)((src->b * alpha + dst->b * inv_alpha + 127) / 255);
+    dst->a = 0xff;
+}
+
+void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
+{
+    spin_lock(&PPlk);
+    bool          need_free = false;
+    SHEET_BUFFER *buff      = get_resized_picture_cached_locked(path, ow, oh, &need_free);
+    if (!buff)
+    {
         spin_unlock(&PPlk);
         return;
     }
-    stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
-    SHEET_BUFFER *buff = (SHEET_BUFFER *)b1;
 
     SHEET *front_p = csheet;
     SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
@@ -114,13 +184,23 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
             int dst_y = i + y;
             int dst_x = j + x;
             if (dst_x < 0 || dst_y < 0 || dst_x >= (int)front_p->width || dst_y >= (int)front_p->height) continue;
-            SheetBuffer[dst_y * front_p->width + dst_x] =
-                LCD_AlphaBlend(buff[i * ow + j], SheetBuffer[dst_y * front_p->width + dst_x], buff[i * ow + j].a);
+            SHEET_BUFFER *dst = &SheetBuffer[dst_y * front_p->width + dst_x];
+            SHEET_BUFFER *src = &buff[i * ow + j];
+            if (src->a == 0) continue;
+            if (src->a == 255)
+            {
+                *dst = *src;
+                continue;
+            }
+            if (dst->a == 255)
+            {
+                blend_pixel_over_opaque(dst, src);
+                continue;
+            }
+            *dst = LCD_AlphaBlend(*src, *dst, src->a);
         }
     }
-    free(b1);
-    stbi_image_free(b);
-    vfs_close(v);
+    if (need_free) free(buff);
     spin_unlock(&PPlk);
 }
 
@@ -137,40 +217,14 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
  */
 void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
 {
-    int        w, h, bpp;
-    vfs_node_t v = vfs_open(path);
-    if (!v)
+    spin_lock(&PPlk);
+    bool          need_free = false;
+    SHEET_BUFFER *buff      = get_resized_picture_cached_locked(path, ow, oh, &need_free);
+    if (!buff)
     {
-        write_serial_fmt("PrintPicture: cannot open '%s'\n", path);
+        spin_unlock(&PPlk);
         return;
     }
-    unsigned char *bf = (unsigned char *)malloc(v->size);
-    if (!bf)
-    {
-        write_serial_fmt("PrintPicture: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
-        vfs_close(v);
-        return;
-    }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
-    free(bf);
-    if (!b)
-    {
-        write_serial_fmt("PrintPic_PNG: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-        vfs_close(v);
-        return;
-    }
-    uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
-    if (!b1)
-    {
-        write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
-                         (unsigned)(ow * oh * 4), path, ow, oh);
-        stbi_image_free(b);
-        vfs_close(v);
-        return;
-    }
-    stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
-    SHEET_BUFFER *buff = (SHEET_BUFFER *)b1;
 
     SHEET *front_p = csheet;
     SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
@@ -184,9 +238,8 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
             SheetBuffer[dst_y * front_p->width + dst_x] = buff[i * ow + j];
         }
     }
-    free(b1);
-    stbi_image_free(b);
-    vfs_close(v);
+    if (need_free) free(buff);
+    spin_unlock(&PPlk);
 }
 
 void LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)

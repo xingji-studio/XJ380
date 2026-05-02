@@ -17,6 +17,58 @@ extern mouse_dec ms_dec;
 
 int window_create_offest_xy = 32;
 
+static const SHEET_BUFFER kWin10FrameBg      = {0xf3, 0xf3, 0xf3, 0xff};
+static const SHEET_BUFFER kWin10Border       = {0xc8, 0xc8, 0xc8, 0xff};
+static const SHEET_BUFFER kWin10InnerBorder  = {0xe5, 0xe5, 0xe5, 0xff};
+static const SHEET_BUFFER kWin10ContentBg    = {0xff, 0xff, 0xff, 0xff};
+static const SHEET_BUFFER kWin10TitleText    = {0x20, 0x20, 0x20, 0xff};
+static const SHEET_BUFFER kWin10ControlGlyph = {0x48, 0x48, 0x48, 0xff};
+static const SHEET_BUFFER kWin10Accent       = {0x00, 0x78, 0xd7, 0xff};
+
+static void draw_window_button_close(SHEET_INFO *sht, SHEET *sheet, int x, int y, int width, int height)
+{
+    for (int i = 0; i < 10; ++i)
+    {
+        draw_point(sht, sheet, x + 13 + i, y + 4 + i, kWin10ControlGlyph);
+        draw_point(sht, sheet, x + 22 - i, y + 4 + i, kWin10ControlGlyph);
+        draw_point(sht, sheet, x + 13 + i, y + 5 + i, kWin10ControlGlyph);
+        draw_point(sht, sheet, x + 22 - i, y + 5 + i, kWin10ControlGlyph);
+    }
+}
+
+static void draw_window_button_min(SHEET_INFO *sht, SHEET *sheet, int x, int y, int width, int height)
+{
+    int line_y = y + height / 2 + 2;
+    draw_rect(sht, sheet, x + 8, line_y, x + width - 9, line_y + 1, kWin10ControlGlyph);
+}
+
+static void paint_flat_window_frame(SHEET_INFO *sht, SHEET *sheet, const char *title, uint32_t width, uint32_t height,
+                                    bool with_controls)
+{
+    uint32_t total_width  = width + 24;
+    uint32_t total_height = height + 47;
+
+    draw_rect(sht, sheet, 0, 0, total_width - 1, total_height - 1, kWin10Border);
+    draw_rect(sht, sheet, 1, 1, total_width - 2, total_height - 2, kWin10FrameBg);
+    draw_rect(sht, sheet, 0, 0, total_width - 1, 1, kWin10Accent);
+
+    draw_rect(sht, sheet, 11, 26, width + 12, height + 27, kWin10InnerBorder);
+    draw_rect(sht, sheet, 12, 27, width + 11, height + 26, kWin10ContentBg);
+
+    if (title != NULL && title[0] != '\0')
+    {
+        print_box_ttf(sht, sheet, (char *)title, kWin10TitleText, 18, 6, 11);
+    }
+
+    if (with_controls)
+    {
+        int close_x = (int)total_width - 45;
+        int min_x   = (int)total_width - 72;
+        draw_window_button_min(sht, sheet, min_x, 4, 26, 18);
+        draw_window_button_close(sht, sheet, close_x, 4, 41, 18);
+    }
+}
+
 static bool is_valid_gui_ptr(const void *ptr)
 {
     return ptr != NULL && (uint64_t)ptr >= get_physical_memory_offset();
@@ -30,13 +82,7 @@ void init_xwm(XWM_INFO *xwmi)
     tmp_window->number = 30000;
     xwmi->start   = tmp_window;
     xwmi->win_num = 0;
-    write_serial_string("Reading Theme...\n");
-    LoadPictureOgM(&xwmi->theme.top,      "/system/theme/skyglass/top.png");
-    LoadPictureOgM(&xwmi->theme.bottom,   "/system/theme/skyglass/bottom.png");
-    LoadPictureOgM(&xwmi->theme.left,     "/system/theme/skyglass/left.png");
-    LoadPictureOgM(&xwmi->theme.right,    "/system/theme/skyglass/right.png");
-    LoadPictureOgM(&xwmi->theme.close,    "/system/theme/skyglass/close.png");
-    LoadPictureOgM(&xwmi->theme.min,      "/system/theme/skyglass/min.png");
+    write_serial_string("Using flat Win10-style window theme.\n");
     write_serial_string("XWM Initializing Success.\n");
 }
 
@@ -137,7 +183,7 @@ void create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
 
     create_sheet(sht, window_create_offest_xy, window_create_offest_xy, 
                  width + 24, height + 47, NoEdgeWindowSheetType, -1, &new_window->w_sheet);
-    draw_rect(sht, new_window->w_sheet, 12, 27, width + 12, height + 26, {0xff, 0xff, 0xff, 0xff});
+    paint_flat_window_frame(sht, new_window->w_sheet, NULL, width, height, false);
     int refresh_bx = getBX(sht, new_window->w_sheet);
     int refresh_by = getBY(sht, new_window->w_sheet);
 
@@ -193,37 +239,12 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
 
     create_sheet(sht, window_create_offest_xy, window_create_offest_xy, 
                  width + 24, height + 47, MovableSheetType, -1, &new_window->w_sheet);
-    draw_rect(sht, new_window->w_sheet, 12, 27, width + 12, height + 26, {0xff, 0xff, 0xff, 0xff});
+    paint_flat_window_frame(sht, new_window->w_sheet, title, width, height, true);
     int refresh_bx = getBX(sht, new_window->w_sheet);
     int refresh_by = getBY(sht, new_window->w_sheet);
 
     window_create_offest_xy %= sht_img->fbc->vertical_resolution / 2;
     window_create_offest_xy += 32;
-
-    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((width + 24) * 27 * 4);
-    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc(height * 12 * 4);
-
-    // 标题栏
-    resize_theme_width(top, xwmi->theme.top, width + 24, 336, 27);
-    copy_buffer_by_id(sht, new_window->w_sheet, top, 0, 0, width + 24, 27);
-    // 底部
-    resize_theme_width(top, xwmi->theme.bottom, width + 24, 181, 20);
-    copy_buffer_by_id(sht, new_window->w_sheet, top, 0, height + 27, width + 24, 20);
-    // 左侧
-    resize_theme_height(lft, xwmi->theme.left, 12, height, 600);
-    copy_buffer_by_id(sht, new_window->w_sheet, lft, 0, 27, 12, height);
-    // 右侧
-    resize_theme_height(lft, xwmi->theme.right, 12, height, 600);
-    copy_buffer_by_id(sht, new_window->w_sheet, lft, width + 12, 27, 12, height);
-    // 关闭 & 最小化按钮
-    copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.close, width - 21, 5, 41, 18);
-    copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.min, width - 48, 5, 26, 18);
-
-    // print_box_ttf(sht, new_window->w_sheet, title, {0xd7, 0xd7, 0xd7, 0xff}, 11, 3, 12);
-    print_box_ttf(sht, new_window->w_sheet, title, BLACK, 12, 4, 11);
-
-    free(top);
-    free(lft);
 
     refresh_part_sheet(sht, refresh_bx, refresh_by, refresh_bx + width + 24, refresh_by + height + 47);
 
@@ -234,11 +255,13 @@ void create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
 
 void change_title(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title)
 {
-    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((windowls->width + 24) * 27 * 4);
-    resize_theme_width(top, xwmi->theme.top, windowls->width + 24, 336, 27);
-    copy_buffer_by_id(sht, windowls->w_sheet, top, 0, 0, windowls->width + 24, 27);
-    print_box_ttf(sht, windowls->w_sheet, title, WHITE, 22, 0, 11);
-    free(top);
+    strncpy(windowls->title, title, sizeof(windowls->title) - 1);
+    windowls->title[sizeof(windowls->title) - 1] = '\0';
+    draw_rect(sht, windowls->w_sheet, 1, 2, windowls->width + 22, 25, kWin10FrameBg);
+    draw_rect(sht, windowls->w_sheet, 0, 0, windowls->width + 23, 1, kWin10Accent);
+    print_box_ttf(sht, windowls->w_sheet, title, kWin10TitleText, 18, 6, 11);
+    draw_window_button_min(sht, windowls->w_sheet, windowls->width + 24 - 72, 4, 26, 18);
+    draw_window_button_close(sht, windowls->w_sheet, windowls->width + 24 - 45, 4, 41, 18);
     refresh_part_sheet(sht, getBX(sht, windowls->w_sheet), getBY(sht, windowls->w_sheet),
                        getBX(sht, windowls->w_sheet) + getXsize(sht, windowls->w_sheet) + 10,
                        getBY(sht, windowls->w_sheet) + 22);

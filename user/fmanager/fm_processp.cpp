@@ -38,17 +38,13 @@ bool need_paint = false;
 
 static bool get_clicked_file_index(int x, int y, int *file_index, int *visible_index)
 {
-    if (x < 4 || x > FMR_X / 10 * 8 || y < 148)
+    if (x < 4 || x > FM_SCROLLBAR_LEFT - 6 || y < FM_LIST_TOP)
     {
         return false;
     }
 
-    int current_visible_index = (y - 148) / 24;
-    int visible_count = file_count - file_count_base;
-    if (visible_count > 12)
-    {
-        visible_count = 12;
-    }
+    int current_visible_index = (y - FM_LIST_TOP) / FM_LIST_ROW_HEIGHT;
+    int visible_count = visible_file_count;
 
     if (visible_count <= 0 || current_visible_index < 0 || current_visible_index >= visible_count)
     {
@@ -58,6 +54,106 @@ static bool get_clicked_file_index(int x, int y, int *file_index, int *visible_i
     *visible_index = current_visible_index;
     *file_index = file_count_base + current_visible_index;
     return true;
+}
+
+bool scroll_file_list(int wheel_delta)
+{
+    if (file_count <= visible_file_count || wheel_delta == 0)
+    {
+        return false;
+    }
+
+    int max_base = file_count - visible_file_count;
+    int next_base = file_count_base;
+
+    if (wheel_delta > 0)
+    {
+        next_base -= wheel_delta;
+    }
+    else
+    {
+        next_base += -wheel_delta;
+    }
+
+    if (next_base < 0) next_base = 0;
+    if (next_base > max_base) next_base = max_base;
+    if (next_base == file_count_base)
+    {
+        return false;
+    }
+
+    file_count_base = next_base;
+    normalize_fm_view_state();
+    refresh_fm_list();
+    return true;
+}
+
+void process_roller(int wheel_delta)
+{
+    if (register_lock)
+    {
+        return;
+    }
+    scroll_file_list(wheel_delta);
+}
+
+static void move_selection_relative(int delta)
+{
+    if (register_lock || file_count <= 0 || visible_file_count <= 0 || delta == 0)
+    {
+        return;
+    }
+
+    int selected_file_index = (choosing_index >= 0) ? (file_count_base + choosing_index) :
+        (delta > 0 ? -1 : file_count);
+    if (selected_file_index < 0) selected_file_index = 0;
+    if (selected_file_index >= file_count) selected_file_index = file_count - 1;
+
+    int next_file_index = selected_file_index + delta;
+    if (next_file_index < 0) next_file_index = 0;
+    if (next_file_index >= file_count) next_file_index = file_count - 1;
+    if (next_file_index == selected_file_index && choosing_index >= 0)
+    {
+        return;
+    }
+
+    int old_visible_index = choosing_index;
+
+    if (next_file_index < file_count_base)
+    {
+        file_count_base = next_file_index;
+        normalize_fm_view_state();
+        choosing_index = 0;
+        refresh_fm_list();
+        return;
+    }
+
+    if (next_file_index >= file_count_base + visible_file_count)
+    {
+        file_count_base = next_file_index - visible_file_count + 1;
+        normalize_fm_view_state();
+        choosing_index = next_file_index - file_count_base;
+        refresh_fm_list();
+        return;
+    }
+
+    choosing_index = next_file_index - file_count_base;
+    if (old_visible_index != choosing_index)
+    {
+        refresh_choose_change(old_visible_index, choosing_index);
+    }
+}
+
+void process_special_key(int key)
+{
+    if (key == FM_KEY_UP)
+    {
+        move_selection_relative(-1);
+    }
+    else if (key == FM_KEY_DOWN)
+    {
+        move_selection_relative(1);
+    }
 }
 
 void reg_lock()
@@ -131,13 +227,11 @@ void register_click(int x, int y)
         {
             if (y > 148 && y < 166 && file_count_base > 0)
             {
-                file_count_base--;
-                need_paint = true;
+                scroll_file_list(1);
             }
             else if (y > 170 && y < 188 && file_count_base + 13 <= file_count)
             {
-                file_count_base++;
-                need_paint = true;
+                scroll_file_list(-1);
             }
         }
     }
