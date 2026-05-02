@@ -36,6 +36,7 @@ extern bool allow_to_flush;
 extern bool desktop_done;
 
 static volatile bool desktop_refresh_pending = false;
+static volatile bool mouse_event_processed_immediately = false;
 
 static inline int rect_min_int(int a, int b)
 {
@@ -66,14 +67,18 @@ static void refresh_part_sheet_now(SHEET_INFO *sht, int x1, int y1, int x2, int 
         return;
     }
     refresh_part_sheet(sht, x1, y1, x2, y2);
-    flush_sheet_damage_queue(sht);
+    if (!desktop_done) {
+        flush_sheet_damage_queue(sht);
+    }
 }
 
 static void refresh_union_rect_now(SHEET_INFO *sht, int x1, int y1, int x2, int y2,
                                    int other_x1, int other_y1, int other_x2, int other_y2)
 {
     refresh_union_rect(sht, x1, y1, x2, y2, other_x1, other_y1, other_x2, other_y2);
-    flush_sheet_damage_queue(sht);
+    if (!desktop_done) {
+        flush_sheet_damage_queue(sht);
+    }
 }
 
 static void refresh_part_sheet_deferred_or_now(SHEET_INFO *sht, int x1, int y1, int x2, int y2)
@@ -350,19 +355,29 @@ void process_mouse_button()
 
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
+    (void)regs_ptr;
+    (void)error_code;
     send_eoi();
     uint8_t data = inb(PS2_DATA_PORT);
     if (mousedecode(data))
     {
         ms_dec.need_flush = true;
         process_mouse_button();
+        mouse_event_processed_immediately = true;
     }
 }
 
 void process_mouse_info()
 {
     ms_dec.need_flush = false;
-    process_mouse_button();
+    if (mouse_event_processed_immediately)
+    {
+        mouse_event_processed_immediately = false;
+    }
+    else
+    {
+        process_mouse_button();
+    }
 
     if (desktop_refresh_pending)
     {
@@ -697,6 +712,7 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 
     ms_dec.need_flush = true;
     process_mouse_button();
+    mouse_event_processed_immediately = true;
 }
 
 EXPORT_SYMBOL(mouse_inject_report);

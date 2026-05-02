@@ -53,6 +53,21 @@ static char          g_desktop_background_path[256] = {0};
 static int           g_desktop_background_width = 0;
 static int           g_desktop_background_height = 0;
 
+static SHEET *find_target_sheet(SHEET_INFO *sht, SHEET *target)
+{
+    if (sht == NULL || target == NULL) return NULL;
+
+    for (SHEET *node = sht->start; node != NULL; node = node->next)
+    {
+        if (node == target)
+        {
+            return node;
+        }
+    }
+
+    return NULL;
+}
+
 static bool ensure_desktop_background_cache(const char *path, int scrx, int scry)
 {
     if (path == NULL || path[0] == '\0') return false;
@@ -153,26 +168,10 @@ void init_desktop(SHEET_INFO *sht, SHEET *csheet, SHEET *dock_ct_sheet)
 
     if (!ensure_desktop_background_cache(file_format->BackgroundFilePath, scrx, scry)) return;
 
-    SHEET_BUFFER *buff = (SHEET_BUFFER *)malloc((size_t)scrx * scry * sizeof(SHEET_BUFFER));
-    if (!buff) return;
-    memcpy(buff, g_desktop_background_cache, (size_t)scrx * scry * sizeof(SHEET_BUFFER));
+    SHEET *front_p = find_target_sheet(sht, csheet);
+    if (front_p == NULL || front_p->buffer == NULL) return;
 
-    SHEET *front_p = sht->start;
-    while (true)
-    {
-        if (front_p == csheet) { break; }
-        else if (front_p->next == NULL) { return; }
-        front_p = front_p->next;
-    }
-
-    // SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
-
-    // 检查内存对齐情况
-    if (front_p->buffer != NULL && front_p->buffer != buff)
-    {
-        free(front_p->buffer);
-    }
-    front_p->buffer = (void *)buff;
+    memcpy(front_p->buffer, g_desktop_background_cache, (size_t)scrx * scry * sizeof(SHEET_BUFFER));
 
     init_dock(sht, dock_ct_sheet);
     init_shortcut_dock(sht, dock_ct_sheet);
@@ -423,8 +422,6 @@ void paint_task_dock_item(TDB_t tdb, int count)
         draw_rect(sht_img, dock_ct_sheet, slot_x + 28, sht_img->scry - 5, slot_x + 35, sht_img->scry - 3,
                   kDesktopTextMuted);
     }
-
-    refresh_part_sheet(sht_img, slot_x, sht_img->scry - 48, slot_x + 64, sht_img->scry);
 }
 
 extern bool have_full_screen_app;
@@ -436,17 +433,25 @@ void flush_task_dock()
     spin_lock(&task_dock_lock);
     TDB_t front_p = first_dock_block;
     int   i       = 0;
+    int   max_slot = -1;
     while (true)
     {
         if (front_p->mcount)
         {
             paint_task_dock_item(front_p, i);
+            max_slot = i;
             i++;
         }
         if (front_p->next == NULL) { break; }
         front_p = front_p->next;
     }
     spin_unlock(&task_dock_lock);
+
+    if (max_slot >= 0)
+    {
+        refresh_part_sheet(sht_img, task_dock_index_bx, sht_img->scry - 48,
+                           task_dock_index_bx + 80 * max_slot + 64, sht_img->scry);
+    }
 }
 
 void register_task_dock(WINDOWLSP window)
