@@ -47,6 +47,11 @@ other shipped materials.
   - Project intent: consume Mbed TLS under Apache-2.0
   - See: `third_party/mbedtls-src/LICENSE`
 
+- `third_party/lua-5.5.0`
+  - Upstream: Lua
+  - License style: MIT
+  - See: `third_party/lua-5.5.0/doc/readme.html`
+
 - `liballoc-x86_64.a`
   - Source origin: downloaded by `Makefile` from the `plos-clan/liballoc`
     release URL

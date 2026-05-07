@@ -7,6 +7,116 @@ uint64_t rp = 0;
 extern bool input_is_enter; // shell_tam.cpp
 extern bool server_mode; // shell_main.cpp
 
+static bool shell_path_exists(char *path)
+{
+    XFILE *xf = xapi_OpenFile(path);
+    if (xf == NULL) return false;
+    xapi_CloseFile(xf);
+    return true;
+}
+
+static bool shell_resolve_command(char *cmd, char *path, uint64_t path_size)
+{
+    if (cmd == NULL || *cmd == '\0' || path == NULL || path_size == 0) return false;
+
+    if (cmd[0] == '/')
+    {
+        snprintf(path, path_size, "%s", cmd);
+        normalize_path(path);
+        return shell_path_exists(path);
+    }
+
+    if (strchr(cmd, '/') != NULL)
+    {
+        snprintf(path, path_size, "%s%s%s", current_path,
+                 current_path[strlen(current_path) - 1] == '/' ? "" : "/", cmd);
+        normalize_path(path);
+        return shell_path_exists(path);
+    }
+
+    snprintf(path, path_size, "%s%s%s", current_path,
+             current_path[strlen(current_path) - 1] == '/' ? "" : "/", cmd);
+    normalize_path(path);
+    if (shell_path_exists(path)) return true;
+
+    snprintf(path, path_size, "%s%s%s.elf", current_path,
+             current_path[strlen(current_path) - 1] == '/' ? "" : "/", cmd);
+    normalize_path(path);
+    if (shell_path_exists(path)) return true;
+
+    snprintf(path, path_size, "/system/%s", cmd);
+    normalize_path(path);
+    if (shell_path_exists(path)) return true;
+
+    snprintf(path, path_size, "/system/%s.elf", cmd);
+    normalize_path(path);
+    if (shell_path_exists(path)) return true;
+
+    return false;
+}
+
+static int shell_parse_argv(char *cmd, char *args, char *exec_path, char *argv[], int argv_max)
+{
+    int argc = 0;
+    if (argv_max <= 0) return 0;
+    argv[argc++] = exec_path;
+
+    char *p = args;
+    while (p != NULL && *p != '\0' && argc < argv_max - 1)
+    {
+        while (*p == ' ')
+            p++;
+        if (*p == '\0') break;
+
+        if (*p == '"' || *p == '\'')
+        {
+            char quote = *p++;
+            argv[argc++] = p;
+            while (*p != '\0' && *p != quote)
+                p++;
+            if (*p == quote) *p++ = '\0';
+        }
+        else
+        {
+            argv[argc++] = p;
+            while (*p != '\0' && *p != ' ')
+                p++;
+            if (*p == ' ') *p++ = '\0';
+        }
+    }
+
+    argv[argc] = NULL;
+    (void)cmd;
+    return argc;
+}
+
+static bool shell_run_external(char *cmd, char *args)
+{
+    char exec_path[512];
+    if (!shell_resolve_command(cmd, exec_path, sizeof(exec_path))) return false;
+
+    char *argv[16];
+    shell_parse_argv(cmd, args, exec_path, argv, sizeof(argv) / sizeof(argv[0]));
+
+    uint64_t pid = xapi_Fork();
+    if (pid == 0)
+    {
+        uint64_t ret = xapi_Execve(exec_path, argv, NULL);
+        if (ret != 0)
+        {
+            print_to_console("execve failed.");
+        }
+        xapi_Exit(127);
+    }
+    if ((int64_t)pid > 0)
+    {
+        int status = 0;
+        waitpid((int)pid, &status, 0);
+    }
+
+    return true;
+}
+
 void check_command()
 {
     if (server_mode)
@@ -183,6 +293,7 @@ void check_command()
         print_to_console("  help        - Show this help");
         print_to_console("  edit        - Edit file");
         print_to_console("  taskmgr     - Open task manager");
+        print_to_console("  command     - Run /system/command.elf or a local executable");
     }
     else if (strncmp("../", input_buf, 3) == 0) { change_directory(input_buf); }
     else if (strncmp("edit", cmd, 4) == 0)
@@ -211,19 +322,22 @@ void check_command()
     }
     else
     {
-        if (check_dir_com(input_buf) == 1)
+        if (shell_run_external(cmd, args))
         {
-            char runfile_path[256];
+        }
+        else if (check_dir_com(cmd) == 1)
+        {
+            char runfile_path[256] = "";
             strcat(runfile_path, current_path);
             strcat(runfile_path, "/");
-            strcat(runfile_path, input_buf);
+            strcat(runfile_path, cmd);
             normalize_path(runfile_path);
             xapi_Run(runfile_path);
         }
-        else if (check_dir_com(input_buf) == 2)
+        else if (check_dir_com(cmd) == 2)
         {
             strcat(current_path, "/");
-            strcat(current_path, input_buf);
+            strcat(current_path, cmd);
         }
         else if (p_inbuf > 0)
         {

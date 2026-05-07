@@ -91,6 +91,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     {
         // 主循环中检查并刷新缓冲区
         if (p_chbuffer) { flush_buffer(); }
+        poll_terminal_output();
         update_terminal_cursor_blink(16);
         xapi_Sleep(16);
         __asm__ __volatile__("pause");

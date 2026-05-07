@@ -104,6 +104,23 @@ void ptt_console_sp(char *str)
         p++;
     }
 }
+
+void poll_terminal_output()
+{
+    char output_stream[1024];
+    memset(output_stream, 0, sizeof(output_stream));
+    read_xttp_buffer(output_stream);
+    if (output_stream[0] != '\0')
+    {
+        ptt_console_sp(output_stream);
+        reset_terminal_cursor_blink();
+        show_terminal_cursor(false);
+        memset(output_stream, 0, (strlen(output_stream) + 1) * sizeof(uint8_t));
+        xapi_RefreshWindow(handle);
+        terminal_app_mark_finish_output();
+    }
+}
+
 void tam_main_loop()
 {
     cur_y += 2;
@@ -118,17 +135,7 @@ void tam_main_loop()
         update_terminal_cursor_blink(16);
 
         // 检查输出缓冲区
-        char output_stream[1024];
-        read_xttp_buffer(output_stream);
-        if (output_stream[0] != '\0') 
-        {
-            ptt_console_sp(output_stream);
-            reset_terminal_cursor_blink();
-            show_terminal_cursor(false);
-            memset(output_stream, 0, (strlen(output_stream) + 1) * sizeof(uint8_t));
-            xapi_RefreshWindow(handle);
-            terminal_app_mark_finish_output();
-        }
+        poll_terminal_output();
 
         // 检查输入缓冲区
         if (check_read_xttp_buffer() && input_is_enter)

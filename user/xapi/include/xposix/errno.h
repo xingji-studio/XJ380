@@ -126,3 +126,15 @@
 #define EMEDIUMTYPE     124 /* Wrong medium type */
 
 #define EOK 0
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int *__errno_location(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#define errno (*__errno_location())

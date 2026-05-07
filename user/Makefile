@@ -1,4 +1,4 @@
-all: init.elf shell.elf cp537.elf fmanager.elf bcms-sp.elf ctrlmenu.elf calc.elf texter.elf picturer.elf chat.elf httpget.elf browser.elf netcfg.elf taskmgr.elf
+all: init.elf shell.elf cp537.elf fmanager.elf bcms-sp.elf ctrlmenu.elf calc.elf texter.elf picturer.elf chat.elf httpget.elf browser.elf netcfg.elf taskmgr.elf lua.elf
 
 export CXX ?= g++
 export CC ?= gcc
@@ -6,6 +6,12 @@ export CFLAGS ?= -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -s
 XAPI_HEADERS := $(shell find ./xapi/include -type f \( -name "*.h" -o -name "*.hpp" \))
 USER_HEADERS := $(shell find ./include -type f \( -name "*.h" -o -name "*.hpp" \))
 BROWSER_HEADERS := $(shell find ./browser -type f \( -name "*.h" -o -name "*.hpp" \))
+LUA_SRC_DIR := ../third_party/lua-5.5.0/src
+LUA_SOURCES := $(filter-out $(LUA_SRC_DIR)/lua.c $(LUA_SRC_DIR)/luac.c,$(shell find $(LUA_SRC_DIR) -maxdepth 1 -name "*.c" | sort))
+LUA_OBJECTS := $(patsubst $(LUA_SRC_DIR)/%.c, ../out/lua/%.o, $(LUA_SOURCES))
+LUA_MAIN_OBJECT := ../out/lua/xj380_lua_main.o
+LUA_CFLAGS := -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fshort-wchar -nostdinc -I ./xapi/include -I ./xapi/include/xposix -I ./lua -I $(LUA_SRC_DIR) -include xj380_lua_compat.h -Wno-unused-function -Wno-unused-variable -Wno-missing-braces -Wno-incompatible-library-redeclaration -Wno-builtin-requires-header
+LUA_LD_XAPI_OBJECTS := $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o" |grep -v "start.cpp.o") ../out/xapi/constart.cpp.o
 
 MBEDTLS_SRC_DIR := ../third_party/mbedtls-src
 MBEDTLS_CONFIG_HEADER := mbed_compat/xj380_mbedtls_user_config.h
@@ -201,11 +207,25 @@ netcfg.elf: netcfg.cpp $(XAPI_HEADERS) $(USER_HEADERS)
 	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a ../out/$@.o -o ../out/$@
 	@echo "CPPLD $< -> ../out/$@"
 
+lua.elf: $(LUA_OBJECTS) $(LUA_MAIN_OBJECT)
+	@$(LD) -Ttext=0x200000 $(LUA_LD_XAPI_OBJECTS) ../out/xapi/liballoc-x86_64.a $(LUA_OBJECTS) $(LUA_MAIN_OBJECT) -o ../out/$@
+	@echo "LINK lua objects -> ../out/$@"
+
+../out/lua/%.o: $(LUA_SRC_DIR)/%.c $(XAPI_HEADERS) ./lua/xj380_lua_compat.h
+	@mkdir -p $(@D)
+	@$(CC) $(LUA_CFLAGS) -c $< -o $@
+	@echo "CC $< -> $@"
+
+$(LUA_MAIN_OBJECT): ./lua/xj380_lua_main.cpp $(LUA_SRC_DIR)/lua.c $(XAPI_HEADERS) ./lua/xj380_lua_compat.h
+	@mkdir -p $(@D)
+	@$(CXX) $(CFLAGS) -I ./xapi/include/xposix -I $(LUA_SRC_DIR) -I ./lua -c $< -o $@
+	@echo "CPP $< -> $@"
+
 HTTPGET_SOURCES := ./httpget.cpp ./https_client.cpp ./http_tls_compat.cpp
 HTTPGET_OBJECTS := $(patsubst ./%.cpp, ../out/httpget/%.o, $(HTTPGET_SOURCES))
 
 httpget.elf: $(HTTPGET_OBJECTS) $(MBEDTLS_LIBRARY_OBJECTS)
-	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(HTTPGET_OBJECTS) $(MBEDTLS_LIBRARY_OBJECTS) $(BROWSER_BUILTINS) -o ../out/$@
+	@$(LD) -z muldefs -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(HTTPGET_OBJECTS) $(MBEDTLS_LIBRARY_OBJECTS) $(BROWSER_BUILTINS) -o ../out/$@
 	@echo "LINK httpget objects -> ../out/$@"
 
 ../out/httpget/%.o: ./%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
@@ -219,7 +239,7 @@ httpget.elf: $(HTTPGET_OBJECTS) $(MBEDTLS_LIBRARY_OBJECTS)
 	@echo "CC $< -> $@"
 
 browser.elf: $(BROWSER_START_OBJECT) $(BROWSER_OBJECTS) $(LITEHTML_OBJECTS) $(GUMBO_OBJECTS) $(WEBP_DEC_OBJECTS) $(BROWSER_TLS_OBJECTS)
-	@$(LD) -Ttext=0x200000 --gc-sections --wrap=free $(shell find ../out/xapi -name "*.o" |grep -v "start.cpp.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(BROWSER_START_OBJECT) $(BROWSER_OBJECTS) $(LITEHTML_OBJECTS) $(GUMBO_OBJECTS) $(WEBP_DEC_OBJECTS) $(BROWSER_TLS_OBJECTS) --start-group $(BROWSER_STDCPP) $(BROWSER_SUPCPP) $(BROWSER_LIBGCC_EH) $(BROWSER_LIBGCC) $(BROWSER_BUILTINS) --end-group -o ../out/$@
+	@$(LD) -z muldefs -Ttext=0x200000 --gc-sections --wrap=free $(shell find ../out/xapi -name "*.o" |grep -v "start.cpp.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(BROWSER_START_OBJECT) $(BROWSER_OBJECTS) $(LITEHTML_OBJECTS) $(GUMBO_OBJECTS) $(WEBP_DEC_OBJECTS) $(BROWSER_TLS_OBJECTS) --start-group $(BROWSER_STDCPP) $(BROWSER_SUPCPP) $(BROWSER_LIBGCC_EH) $(BROWSER_LIBGCC) $(BROWSER_BUILTINS) --end-group -o ../out/$@
 	@echo "LINK browser objects -> ../out/$@"
 
 ../out/browser/browser_start.o: ./browser/browser_start.cpp $(XAPI_HEADERS) $(USER_HEADERS) $(BROWSER_HEADERS)

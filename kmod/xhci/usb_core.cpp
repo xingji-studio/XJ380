@@ -5,6 +5,10 @@ static usb_hub *g_usb_hubs = NULL;
 static bool g_usb_core_inited = false;
 static bool g_usb_hotplug_started = false;
 
+#ifndef XJ380_USB_ENABLE_HOTPLUG_WORKER
+#define XJ380_USB_ENABLE_HOTPLUG_WORKER 0
+#endif
+
 static void usb_hotplug_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -169,12 +173,14 @@ void usb_core_init(void) {
     }
 
     g_usb_core_inited = true;
+#if XJ380_USB_ENABLE_HOTPLUG_WORKER
     if (!g_usb_hotplug_started) {
         size_t tid = create_kernel_thread((void *)usb_hotplug_worker, NULL,
                                           (char *)"usb-hotplug", NULL);
         g_usb_hotplug_started = true;
         printk("usb: hotplug worker started tid=%u\n", (unsigned int)tid);
     }
+#endif
 }
 
 void usb_register_driver(usb_driver *driver) {

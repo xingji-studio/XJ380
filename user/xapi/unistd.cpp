@@ -1,5 +1,6 @@
 #include "./include/xposix.h"
 #include "./include/libsys.h"
+#include "./include/x3api.h"
 
 extern "C" uint64_t fork()
 {
@@ -47,4 +48,14 @@ extern "C" char *getcwd(char *buffer, uint64_t length)
     int ret = (int)enter_syscall(SYS_GETCWD, (uint64_t)buffer, length, 0, 0, 0, 0);
     if (ret < 0) return NULL;
     return buffer;
+}
+
+extern "C" int remove(const char *path)
+{
+    return (int)xapi_DeleteFile((char *)path);
+}
+
+extern "C" int rename(const char *old_path, const char *new_path)
+{
+    return (int)xapi_RenameFile((char *)old_path, (char *)new_path);
 }

@@ -180,7 +180,7 @@ bool get_file_exname(char *name, char *exname)
 {
     char *p = name;
     char *q = exname;
-    bool have_type;
+    bool have_type = false;
     while (*p)
     {
         p++;
