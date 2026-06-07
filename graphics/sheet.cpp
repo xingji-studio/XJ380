@@ -18,6 +18,7 @@ typedef struct
 enum
 {
     SHEET_DAMAGE_QUEUE_CAPACITY = 8,
+    SHEET_FLUSH_RECT_BUDGET = 2,
 };
 
 typedef struct
@@ -29,8 +30,27 @@ typedef struct
 } SheetDamageQueueState;
 
 static spin_t               g_sheet_damage_lock = SPIN_INIT;
-static spin_t               g_sheet_flush_lock  = SPIN_INIT;
+static volatile long        g_sheet_flush_busy  = 0;
 static SheetDamageQueueState g_sheet_damage_queue = {NULL, {}, 0, false};
+
+static bool sheet_flush_try_begin()
+{
+    unsigned char busy;
+    asm volatile("lock btsq $0, %1\n\t"
+                 "setc %0\n\t"
+                 : "=q"(busy), "+m"(g_sheet_flush_busy)
+                 :
+                 : "memory", "cc");
+    return !busy;
+}
+
+static void sheet_flush_end()
+{
+    asm volatile("lock btrq $0, %0\n\t"
+                 : "+m"(g_sheet_flush_busy)
+                 :
+                 : "memory", "cc");
+}
 
 static inline int rect_min_int(int a, int b)
 {
@@ -239,10 +259,18 @@ static inline bool is_sheet_pixel_opaque_at(const SHEET *sheet, int x, int y)
 
 void init_foxland(SHEET_INFO *sht)
 {
-    sht->foxland.fl_peek_buffer = (SHEET_BUFFER *)malloc(sht->scrx * sht->scry * 4);//不要乱用pagealloc
+    sht->foxland.enabled        = false;
+    sht->foxland.fl_peek_buffer = (SHEET_BUFFER *)calloc((size_t)sht->scrx * sht->scry, sizeof(SHEET_BUFFER));//不要乱用pagealloc
     sht->foxland.peek_sign      = (uint8_t *)calloc(sht->scrx * sht->scry, sizeof(uint8_t));
     sht->foxland.opaque_layer   = (uint16_t *)calloc(sht->scrx * sht->scry, sizeof(uint16_t));
-    LoadPicture((SHEET_BUFFER *)sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, "/system/foxland/peek.png");
+    if (sht->foxland.fl_peek_buffer == NULL || sht->foxland.peek_sign == NULL || sht->foxland.opaque_layer == NULL)
+    {
+        write_serial_string("Foxland Peek disabled: allocation failed.\n");
+        return;
+    }
+    sht->foxland.enabled =
+        LoadPicture((SHEET_BUFFER *)sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, "/system/foxland/peek.png");
+    if (!sht->foxland.enabled) write_serial_string("Foxland Peek disabled: /system/foxland/peek.png unavailable.\n");
 }
 void init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht)
 {
@@ -266,6 +294,7 @@ void create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
     while (true)
     {
         if (!SheetIsRefreshing && !SheetIsCreating) { break; }
+        scheduler_yield();
     }
 
     SheetIsCreating  = true;
@@ -517,6 +546,8 @@ SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
         return NULL;
     }
 
+    int px = (int)x;
+    int py = (int)y;
     SHEET *front_p = sht->start;
     while (front_p->next != NULL) {
         front_p = front_p->next;
@@ -524,7 +555,7 @@ SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
 
     while (front_p != NULL)
     {
-        if (!is_point_in_sheet_rect(front_p, (int)x, (int)y)) {
+        if (!is_point_in_sheet_rect(front_p, px, py)) {
             front_p = front_p->front;
             continue;
         }
@@ -532,15 +563,15 @@ SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
             front_p = front_p->front;
             continue;
         }
-        if (!is_sheet_pixel_opaque_at(front_p, (int)x, (int)y)) {
+        if (!is_sheet_pixel_opaque_at(front_p, px, py)) {
             front_p = front_p->front;
             continue;
         }
 
         if (front_p->type == MovableSheetType)
         {
-            if (front_p->bx + 22 <= x && front_p->bx + (int)front_p->width - 32 >= x &&
-                front_p->by <= y && front_p->by + 22 >= y)
+            if (front_p->bx + 22 <= px && front_p->bx + (int)front_p->width - 32 >= px &&
+                front_p->by <= py && front_p->by + 22 >= py)
             {
                 return front_p;
             }
@@ -590,6 +621,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
     while (true)
     {
         if (!SheetIsCreating && !SheetIsRefreshing) { break; }
+        scheduler_yield();
     }
 
     SheetIsCreating = true;
@@ -615,7 +647,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
     SheetIsCreating = false;
 }
 
-// 这个lift_sheet是将图层提升到倒数第四个（低于任务栏和鼠标），不是最顶上！！！没有100%确认不要动这里plz！！！
+// 这个lift_sheet是将图层提升到倒数第五个（低于任务栏和鼠标），不是最顶上！！！没有100%确认不要动这里plz！！！
 // don't touch this
 void lift_sheet(SHEET_INFO *sht, SHEET *csheet)
 {
@@ -623,6 +655,7 @@ void lift_sheet(SHEET_INFO *sht, SHEET *csheet)
     while (true)
     {
         if (!SheetIsRefreshing && !SheetIsCreating) { break; }
+        scheduler_yield();
     }
 
     SheetIsCreating  = true;
@@ -630,7 +663,7 @@ void lift_sheet(SHEET_INFO *sht, SHEET *csheet)
     front_p->next->front = front_p->front;
     front_p->front->next = front_p->next;
     SHEET *front_p2      = sht->start;
-    for (int i = 0; i < sht->sheet_num - 4; i++)
+    for (int i = 0; i < sht->sheet_num - 5; i++)
     {
         front_p2 = front_p2->next; // 寻找最后一个
     }
@@ -769,8 +802,11 @@ static void refresh_part_sheet_now(SHEET_INFO *sht, int bex1, int bey1, int bex2
                     p_dst[x].g = (p_src[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
                     p_dst[x].b = (p_src[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
 
-                    p_sign[x] = 1;
-                    need_peek_overlay = true;
+                    if (sht->foxland.enabled && st->type != FixedSheetType)
+                    {
+                        p_sign[x] = 1;
+                        need_peek_overlay = true;
+                    }
                 }
                 x++;
             }
@@ -779,7 +815,7 @@ static void refresh_part_sheet_now(SHEET_INFO *sht, int bex1, int bey1, int bex2
     }
 
     // Foxland Peek 处理 - 优化：减少指针计算
-    if (need_peek_overlay) {
+    if (need_peek_overlay && sht->foxland.enabled) {
         SHEET_BUFFER *temp_peek = (SHEET_BUFFER *)sht->foxland.fl_peek_buffer;
         int peek_width = bex2 - bex1;
 
@@ -855,8 +891,9 @@ void refresh_sheet(SHEET_INFO *sht)
 void flush_sheet_damage_queue(SHEET_INFO *sht)
 {
     if (!allow_to_flush || sht == NULL) return;
+    if (!sheet_flush_try_begin()) return;
 
-    spin_lock(&g_sheet_flush_lock);
+    int flushed = 0;
     while (true)
     {
         SHEET_INFO      *pending_sht = NULL;
@@ -877,8 +914,10 @@ void flush_sheet_damage_queue(SHEET_INFO *sht)
 
         if (pending_sht == NULL) break;
         refresh_part_sheet_now(pending_sht, rect.x1, rect.y1, rect.x2, rect.y2);
+        flushed++;
+        if (flushed >= SHEET_FLUSH_RECT_BUDGET) break;
     }
-    spin_unlock(&g_sheet_flush_lock);
+    sheet_flush_end();
 }
 
 uint32_t get_hor()

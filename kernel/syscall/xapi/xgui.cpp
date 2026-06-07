@@ -100,6 +100,124 @@ static bool clip_window_region(WINDOW_HANDLE *handle, uint32_t *x, uint32_t *y, 
     return true;
 }
 
+static bool xapi_window_content_bounds(WINDOW_HANDLE *handle, SHEET **sheet_out, int *base_x, int *base_y,
+                                       int *content_w, int *content_h)
+{
+    if (handle == NULL || handle->WindowNodePtr == NULL || handle->WindowNodePtr->w_sheet == NULL) return false;
+
+    SHEET *sheet = found_sheet_byid(sht_img, handle->WindowNodePtr->w_sheet);
+    if (sheet == NULL) return false;
+
+    int x = 0;
+    int y = 0;
+    int w = (int)sheet->width;
+    int h = (int)sheet->height;
+    if (handle->WindowNodePtr->type == XWIN_NORMAL)
+    {
+        x = 12;
+        y = 27;
+        w -= 24;
+        h -= 47;
+    }
+
+    if (w <= 0 || h <= 0) return false;
+    *sheet_out = sheet;
+    *base_x = x;
+    *base_y = y;
+    *content_w = w;
+    *content_h = h;
+    return true;
+}
+
+static uint32_t clamp_window_coord(uint32_t value, int limit)
+{
+    if (limit <= 0) return 0;
+    if (value >= (uint32_t)limit) return (uint32_t)(limit - 1);
+    return value;
+}
+
+static bool clip_window_rect(uint32_t *x1, uint32_t *y1, uint32_t *x2, uint32_t *y2, int content_w, int content_h)
+{
+    if (content_w <= 0 || content_h <= 0) return false;
+    if (*x1 > *x2)
+    {
+        uint32_t tmp = *x1;
+        *x1 = *x2;
+        *x2 = tmp;
+    }
+    if (*y1 > *y2)
+    {
+        uint32_t tmp = *y1;
+        *y1 = *y2;
+        *y2 = tmp;
+    }
+    if (*x1 >= (uint32_t)content_w || *y1 >= (uint32_t)content_h) return false;
+
+    *x2 = clamp_window_coord(*x2, content_w);
+    *y2 = clamp_window_coord(*y2, content_h);
+    return *x1 <= *x2 && *y1 <= *y2;
+}
+
+static bool clip_window_line(uint32_t *x1, uint32_t *y1, uint32_t *x2, uint32_t *y2, int content_w, int content_h)
+{
+    if (content_w <= 0 || content_h <= 0) return false;
+    if ((*x1 >= (uint32_t)content_w && *x2 >= (uint32_t)content_w) ||
+        (*y1 >= (uint32_t)content_h && *y2 >= (uint32_t)content_h))
+    {
+        return false;
+    }
+
+    *x1 = clamp_window_coord(*x1, content_w);
+    *x2 = clamp_window_coord(*x2, content_w);
+    *y1 = clamp_window_coord(*y1, content_h);
+    *y2 = clamp_window_coord(*y2, content_h);
+    return true;
+}
+
+static void xapi_mark_window_dirty(WINDOW_HANDLE *handle, int x1, int y1, int x2, int y2)
+{
+    if (handle == NULL) return;
+    if (x1 > x2)
+    {
+        int tmp = x1;
+        x1 = x2;
+        x2 = tmp;
+    }
+    if (y1 > y2)
+    {
+        int tmp = y1;
+        y1 = y2;
+        y2 = tmp;
+    }
+
+    if (!handle->dirty)
+    {
+        handle->dirty = true;
+        handle->dirty_x1 = x1;
+        handle->dirty_y1 = y1;
+        handle->dirty_x2 = x2;
+        handle->dirty_y2 = y2;
+        return;
+    }
+
+    if (x1 < handle->dirty_x1) handle->dirty_x1 = x1;
+    if (y1 < handle->dirty_y1) handle->dirty_y1 = y1;
+    if (x2 > handle->dirty_x2) handle->dirty_x2 = x2;
+    if (y2 > handle->dirty_y2) handle->dirty_y2 = y2;
+}
+
+static void xapi_mark_window_full_dirty(WINDOW_HANDLE *handle)
+{
+    if (handle == NULL || handle->WindowNodePtr == NULL || handle->WindowNodePtr->w_sheet == NULL) return;
+    SHEET *sheet = found_sheet_byid(sht_img, handle->WindowNodePtr->w_sheet);
+    if (sheet == NULL) return;
+    handle->dirty = true;
+    handle->dirty_x1 = 0;
+    handle->dirty_y1 = 0;
+    handle->dirty_x2 = (int)sheet->width;
+    handle->dirty_y2 = (int)sheet->height;
+}
+
 /*
  *
  *  @param handle 指向HDLE的指针，HDLE存储WINDOW_HANDLE的地址，即handle=**WH
@@ -127,9 +245,14 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     }
     *(uint64_t *)(handle)       = (uint64_t)(malloc(sizeof(WINDOW_HANDLE))); // HDLE
     WINDOW_HANDLE *WindowHandle = *(WINDOW_HANDLE **)(handle);
-    XWINDOW       *WindowInfo   = (XWINDOW *)(xwin);
-    uint8_t        window_type  = WindowInfo->sets & XWIN_TYPE_MASK;
-    if (window_type == XWIN_NORMAL || window_type == NULL)
+    if (WindowHandle == NULL)
+    {
+        free(title);
+        return false;
+    }
+    memset(WindowHandle, 0, sizeof(WINDOW_HANDLE));
+    uint8_t        window_type  = window_info.sets & XWIN_TYPE_MASK;
+    if (window_type == XWIN_NORMAL)
     {
         create_window(xwmii, sht_img, &WindowHandle->WindowNodePtr, title ? title : (char *)"", window_info.width,
                       window_info.height);
@@ -138,17 +261,37 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     {
         create_window_fmoff(xwmii, sht_img, &WindowHandle->WindowNodePtr, window_info.width, window_info.height);
     }
-    else
+    else if (window_type == XWIN_FULL_SCR)
     {
         create_window_fscr(xwmii, sht_img, &WindowHandle->WindowNodePtr);
+    }
+    else if (window_type == XWIN_DESKTOP)
+    {
+        create_window_desktop(xwmii, sht_img, &WindowHandle->WindowNodePtr);
+    }
+    else if (window_type == XWIN_DOCK)
+    {
+        create_window_dock(xwmii, sht_img, &WindowHandle->WindowNodePtr);
+    }
+    else if (window_type == XWIN_LOGIN)
+    {
+        create_window_login(xwmii, sht_img, &WindowHandle->WindowNodePtr);
+    }
+    else
+    {
+        free(WindowHandle);
+        *(uint64_t *)(handle) = 0;
+        free(title);
+        return false;
     }
 
     if (WindowHandle->WindowNodePtr != NULL)
     {
         set_window_maximize_support(xwmii, sht_img, WindowHandle->WindowNodePtr,
-                                    (WindowInfo->sets & XWIN_SUPPORT_RESIZEABLE) != 0);
+                                    (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0);
     }
 
+    free(title);
     return true;
 }
 
@@ -204,22 +347,20 @@ int do_xapi_DrawPoint(uint64_t handle, uint32_t x, uint32_t y, uint32_t color)
 {
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        x %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        y %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        draw_point(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 12, y + 27,
-                   {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                    (uint8_t)((color) & 0xFF)});
-    }
-    else
-    {
-        x %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        y %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        draw_point(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y,
-                   {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                    (uint8_t)((color) & 0xFF)});
-    }
+
+    SHEET *sheet = NULL;
+    int base_x = 0;
+    int base_y = 0;
+    int content_w = 0;
+    int content_h = 0;
+    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
+    if (x >= (uint32_t)content_w || y >= (uint32_t)content_h) return false;
+
+    draw_point(sht_img, sheet, (int)x + base_x, (int)y + base_y,
+               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+                (uint8_t)((color) & 0xFF)});
+    xapi_mark_window_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, (int)x + base_x + 1,
+                           (int)y + base_y + 1);
 
     return true;
 }
@@ -228,26 +369,20 @@ int do_xapi_DrawLine(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
 {
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1 + 12, y1 + 27, x2 + 12, y2 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
-    else
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1, y1, x2, y2,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
+
+    SHEET *sheet = NULL;
+    int base_x = 0;
+    int base_y = 0;
+    int content_w = 0;
+    int content_h = 0;
+    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
+
+    if (!clip_window_line(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
+    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
+    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
+                           (int)y2 + base_y + 1);
 
     return true;
 }
@@ -256,26 +391,20 @@ int do_xapi_DrawRect_fill(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2
 {
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        draw_rect(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1 + 12, y1 + 27, x2 + 12, y2 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
-    else
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        draw_rect(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1, y1, x2, y2,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
+
+    SHEET *sheet = NULL;
+    int base_x = 0;
+    int base_y = 0;
+    int content_w = 0;
+    int content_h = 0;
+    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
+
+    if (!clip_window_rect(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
+    draw_rect(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
+    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
+                           (int)y2 + base_y + 1);
 
     return true;
 }
@@ -285,46 +414,29 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width - 12;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height - 27;
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1 + 12, y1 + 27, x2 + 12, y1 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1 + 12, y2 + 27, x2 + 12, y2 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
+    SHEET *sheet = NULL;
+    int base_x = 0;
+    int base_y = 0;
+    int content_w = 0;
+    int content_h = 0;
+    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
 
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1 + 12, y1 + 27, x1 + 12, y2 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x2 + 12, y1 + 27, x2 + 12, y2 + 27,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
-    else
-    {
-        x1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        x2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->width;
-        y1 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        y2 %= found_sheet_byid(sht_img, WindowHandle->WindowNodePtr->w_sheet)->height;
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1, y1, x2, y1,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1, y2, x2, y2,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
+    if (!clip_window_rect(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
+    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y1 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
+    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y2 + base_y, (int)x2 + base_x, (int)y2 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
 
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x1, y1, x1, y2,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-        draw_line(sht_img, WindowHandle->WindowNodePtr->w_sheet, x2, y1, x2, y2,
-                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                   (uint8_t)((color) & 0xFF)});
-    }
+    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x1 + base_x, (int)y2 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
+    draw_line(sht_img, sheet, (int)x2 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
+              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+               (uint8_t)((color) & 0xFF)});
+    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
+                           (int)y2 + base_y + 1);
 
     return true;
 }
@@ -363,6 +475,7 @@ int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint
                   {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
                    (uint8_t)((color) & 0xFF)});
     }
+    xapi_mark_window_full_dirty(WindowHandle);
     free(TextString);
     return true;
 }
@@ -394,6 +507,7 @@ int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t si
                     (uint8_t)((color) & 0xFF)},
                    &input_width);
     }
+    xapi_mark_window_full_dirty(WindowHandle);
     if (i_width != 0) copy_to_user_pagedir(xapi_current_pagedir(), (void *)i_width, &input_width, sizeof(input_width));
     free(TextString);
     return true;
@@ -421,6 +535,7 @@ int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, ui
                      {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
                      (uint8_t)((color) & 0xFF)});
     }
+    xapi_mark_window_full_dirty(WindowHandle);
     free(TextString);
     return true;
 }
@@ -482,6 +597,8 @@ void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
             dst_row[wx].a = 255;
         }
     }
+    xapi_mark_window_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, (int)(x + width) + base_x,
+                           (int)(y + height) + base_y);
 }
 
 void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
@@ -526,6 +643,8 @@ void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t widt
         if (!xapi_checked_mul_size((size_t)wy, row_bytes, &src_offset)) return;
         if (!copy_from_user_pagedir(pagedir, dst_row, (uint8_t *)buf + src_offset, row_bytes)) return;
     }
+    xapi_mark_window_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, (int)(x + width) + base_x,
+                           (int)(y + height) + base_y);
 }
 
 int do_xapi_RefreshWindow(uint64_t handle)
@@ -534,8 +653,21 @@ int do_xapi_RefreshWindow(uint64_t handle)
     if (WindowHandle == NULL) return false;
     int            bx           = getBX(sht_img, WindowHandle->WindowNodePtr->w_sheet);
     int            by           = getBY(sht_img, WindowHandle->WindowNodePtr->w_sheet);
-    int            ex           = bx + getXsize(sht_img, WindowHandle->WindowNodePtr->w_sheet);
-    int            ey           = by + getYsize(sht_img, WindowHandle->WindowNodePtr->w_sheet);
+    int            ex           = 0;
+    int            ey           = 0;
+    if (WindowHandle->dirty)
+    {
+        bx += WindowHandle->dirty_x1;
+        by += WindowHandle->dirty_y1;
+        ex = getBX(sht_img, WindowHandle->WindowNodePtr->w_sheet) + WindowHandle->dirty_x2;
+        ey = getBY(sht_img, WindowHandle->WindowNodePtr->w_sheet) + WindowHandle->dirty_y2;
+        WindowHandle->dirty = false;
+    }
+    else
+    {
+        ex = bx + getXsize(sht_img, WindowHandle->WindowNodePtr->w_sheet);
+        ey = by + getYsize(sht_img, WindowHandle->WindowNodePtr->w_sheet);
+    }
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;
@@ -591,6 +723,7 @@ int xapi_doDrawSvg(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint
 
     int ret = xapi_drawSvgBySheet(sht_img, window_handle->WindowNodePtr->w_sheet, (int)x + content_x,
                                   (int)y + content_y, (int)width, svg_string, enable_trans != 0);
+    xapi_mark_window_full_dirty(window_handle);
     free(svg_string);
     return ret;
 }
@@ -632,6 +765,7 @@ int xapi_doDrawFA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint6
 
     int ret = xapi_drawFABySheet(sht_img, window_handle->WindowNodePtr->w_sheet, (int)x + content_x,
                                  (int)y + content_y, (int)width, fa_name, enable_trans != 0);
+    xapi_mark_window_full_dirty(window_handle);
     free(fa_name);
     return ret;
 }
@@ -661,6 +795,7 @@ void do_xapi_DrawBMP(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, ui
         PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
     }
 
+    xapi_mark_window_full_dirty(WindowHandle);
     free(filepath);
 }
 
@@ -680,6 +815,7 @@ void do_xapi_DrawPNG(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, ui
         PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
     }
 
+    xapi_mark_window_full_dirty(WindowHandle);
     free(filepath);
 }
 
@@ -699,6 +835,7 @@ void do_xapi_DrawPicture(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
         PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
     }
 
+    xapi_mark_window_full_dirty(WindowHandle);
     free(filepath);
 }
 
@@ -717,6 +854,7 @@ void do_xapi_Button(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, uin
     {
         put_button_theme(WindowHandle->WindowNodePtr, x, y, button_text, CRLid, false);
     }
+    xapi_mark_window_full_dirty(WindowHandle);
     free(button_text);
 }
 

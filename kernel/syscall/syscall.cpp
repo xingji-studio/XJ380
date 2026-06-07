@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fs/vfs/anonfs.h>
 #include <fs/vfs/vfs.h>
+#include <installer_protocol.h>
 #include <math.hpp>
 #include <mm/lazyalloc.h>
 #include <mm/vma.h>
@@ -135,6 +136,15 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_UTIMES: return "utimes";
     case SYS_OPENAT: return "openat";
     case SYS_NEWFSTATAT: return "newfstatat";
+    case SXAH_INSTALLER_ENUM_DISKS: return "sxah_installer_enum_disks";
+    case SXAH_INSTALLER_START: return "sxah_installer_start";
+    case SXAH_INSTALLER_PROGRESS: return "sxah_installer_progress";
+    case SXAH_INSTALLER_PRECHECK: return "sxah_installer_precheck";
+    case SXAH_INSTALLER_START_EX: return "sxah_installer_start_ex";
+    case SXAH_INSTALLER_RESCUE: return "sxah_installer_rescue";
+    case SXAH_INSTALLER_LOG: return "sxah_installer_log";
+    case SXAH_INSTALLER_START_OPTIONS: return "sxah_installer_start_options";
+    case SXAH_INSTALLER_PRECHECK_OPTIONS: return "sxah_installer_precheck_options";
     case SYS_READLINKAT: return "readlinkat";
     case SYS_PSELECT6: return "pselect6";
     case SYS_PIPE2: return "pipe2";
@@ -862,7 +872,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
-
+    case XAPI_USER_OOBE_REQUIRED: regs->rax = do_xapi_UserOobeRequired(); break;
+    case XAPI_USER_LIST: regs->rax = do_xapi_UserList(regs->rdi, regs->rsi); break;
+    case XAPI_USER_LOGIN: regs->rax = do_xapi_UserLogin(regs->rdi, regs->rsi); break;
+    case XAPI_USER_CREATE_FIRST: regs->rax = do_xapi_UserCreateFirst(regs->rdi, regs->rsi); break;
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
 
     /* XJ380API 隐藏版（严禁泄露） */
@@ -876,6 +889,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SXAH_CHECK_INPUT_BUFFER: regs->rax = check_input_waiting_status(); break;
     case SXAH_UNLOCK_OUTPUT_LOCK: terminal_finish_app_output(); break;
     case SXAH_MESSAGE_ASK: regs->rax = message_ask(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
+    case SXAH_INSTALLER_ENUM_DISKS: regs->rax = do_xapi_InstallerEnumDisks(regs->rdi); break;
+    case SXAH_INSTALLER_START: regs->rax = do_xapi_InstallerStart(regs->rdi); break;
+    case SXAH_INSTALLER_START_EX: regs->rax = do_xapi_InstallerStartEx(regs->rdi, regs->rsi); break;
+    case SXAH_INSTALLER_START_OPTIONS: regs->rax = do_xapi_InstallerStartOptions(regs->rdi); break;
+    case SXAH_INSTALLER_PRECHECK: regs->rax = do_xapi_InstallerPrecheck(regs->rdi, regs->rsi, regs->rdx); break;
+    case SXAH_INSTALLER_PRECHECK_OPTIONS: regs->rax = do_xapi_InstallerPrecheckOptions(regs->rdi, regs->rsi); break;
+    case SXAH_INSTALLER_PROGRESS: regs->rax = do_xapi_InstallerProgress(regs->rdi); break;
+    case SXAH_INSTALLER_RESCUE: regs->rax = do_xapi_InstallerRescue(regs->rdi, regs->rsi, regs->rdx); break;
+    case SXAH_INSTALLER_LOG: regs->rax = do_xapi_InstallerLog(regs->rdi); break;
 
     default:
         regs->rax = (uint64_t)-ENOSYS;

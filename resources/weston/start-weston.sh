@@ -63,4 +63,4 @@ udevadm settle
 
 exec dbus-run-session -- \
     seatd-launch -- \
-    startxfce4 --wayland
+    weston --backend=drm-backend.so --shell=desktop-shell.so -- ptyxis

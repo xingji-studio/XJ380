@@ -5,6 +5,11 @@
 struct WINDOW_HANDLE
 {
     WINDOWLS *WindowNodePtr;
+    bool      dirty;
+    int       dirty_x1;
+    int       dirty_y1;
+    int       dirty_x2;
+    int       dirty_y2;
 };
 
 struct XWINDOW
@@ -33,7 +38,7 @@ typedef struct {
 #define XAPI_OFFEST 380
 
 // 一些隐藏的API，不对外开放，严禁泄露！
-#define SXAH_SYSCALL_RETURN         128956723895689201      // syscall返回 
+#define SXAH_SYSCALL_RETURN         128956723895689201      // syscall返回
 #define SXAH_CREATE_KERNEL_TERMINAL 128956723895689202      // 创建内核态进程
 #define SXAH_CHECK_USER_PASSWORD    128956723895689203      // 检查用户密码
 #define SXAH_MARK_IS_TERMINAL       128956723895689204      // 标记为命令行
@@ -42,6 +47,15 @@ typedef struct {
 #define SXAH_CHECK_INPUT_BUFFER     128956723895689207      // 检查是否需要输入
 #define SXAH_UNLOCK_OUTPUT_LOCK     128956723895689208      // 完成输出，关闭输出锁
 #define SXAH_MESSAGE_ASK            128956723895689209      // message查询
+#define SXAH_INSTALLER_ENUM_DISKS       128956723895689220
+#define SXAH_INSTALLER_START            128956723895689221
+#define SXAH_INSTALLER_PROGRESS         128956723895689222
+#define SXAH_INSTALLER_PRECHECK         128956723895689223
+#define SXAH_INSTALLER_START_EX         128956723895689224
+#define SXAH_INSTALLER_RESCUE           128956723895689225
+#define SXAH_INSTALLER_LOG              128956723895689226
+#define SXAH_INSTALLER_START_OPTIONS    128956723895689227
+#define SXAH_INSTALLER_PRECHECK_OPTIONS 128956723895689228
 
 #define SXAH_CHECK_TERMINAL_INIT_STATUS  3801    // 查询终端初始化状态
 
@@ -59,6 +73,11 @@ typedef struct {
     char            name[64];   // 用户名
     UserType        user_type;  // 用户等级
 } xapi_type_UserInfo;
+
+typedef struct {
+    char     name[64];
+    UserType user_type;
+} xapi_type_LoginUserInfo;
 
 // P3.1
 #define XAPI_OUTPUT    7381
@@ -80,7 +99,7 @@ typedef struct {
 
 #define XAPI_MAKEDIR        7425
 #define XAPI_CREATE_FILE    7420
-#define XAPI_DELETE_FILE    7421  
+#define XAPI_DELETE_FILE    7421
 #define XAPI_RENAME_FILE    7422
 #define XAPI_READ_FILE      7423
 #define XAPI_WRITE_FILE     7424
@@ -111,6 +130,10 @@ typedef struct {
 
 #define XAPI_RUN            7439
 #define XAPI_RUN_ARGS       7451
+#define XAPI_USER_OOBE_REQUIRED 7452
+#define XAPI_USER_LIST          7453
+#define XAPI_USER_LOGIN         7454
+#define XAPI_USER_CREATE_FIRST  7455
 
 #define XAPI_FLUSH_TIME     7445
 
@@ -162,6 +185,8 @@ typedef struct {
 #define MSG_CRL     6
 #define MSG_SPCHAR  7
 #define MSG_RESIZE  8
+#define MSG_KEYUP   9
+#define MSG_KEYDOWN 10
 
 // P4.5
 #define XAPI_READBUFFER     7406
@@ -186,10 +211,13 @@ typedef struct {
 #define XWIN_NORMAL				0
 #define XWIN_FRAME_OFF			1
 #define XWIN_FULL_SCR			2
+#define XWIN_DESKTOP            3
+#define XWIN_DOCK               4
+#define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7449
+// 当前最大号：7455
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -267,6 +295,19 @@ uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags);
 void do_xapi_FlushTime();
 uint64_t do_xapi_GetTaskList(uint64_t buffer, uint64_t max_count);
 uint64_t do_xapi_KillProcess(uint64_t pid);
+uint64_t do_xapi_UserOobeRequired();
+uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count);
+uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password);
+uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password);
+uint64_t do_xapi_InstallerEnumDisks(uint64_t list);
+uint64_t do_xapi_InstallerStart(uint64_t disk_id);
+uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode);
+uint64_t do_xapi_InstallerStartOptions(uint64_t options);
+uint64_t do_xapi_InstallerPrecheck(uint64_t disk_id, uint64_t mode, uint64_t out);
+uint64_t do_xapi_InstallerPrecheckOptions(uint64_t options, uint64_t out);
+uint64_t do_xapi_InstallerProgress(uint64_t progress);
+uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out);
+uint64_t do_xapi_InstallerLog(uint64_t out);
 
 
 

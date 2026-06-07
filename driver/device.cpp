@@ -288,10 +288,12 @@ void delete_device(int vdiskid) {
         mutex_unlock(&blk_cached_bounce_lock[vdiskid]);
     }
     device_t dev = device_ctl[vdiskid];
-    errno_t del_ret = devfs_delete(dev.path);
+    const char *devfs_path = dev.path != NULL ? dev.path :
+                             dev.drive_name[0] != '\0' ? dev.drive_name : NULL;
+    errno_t del_ret = devfs_path != NULL ? devfs_delete(devfs_path) : -ENOENT;
     write_serial_fmt("[udev-trace] device:devfs-delete id=%d path=%s ret=%d\n",
                      vdiskid,
-                     dev.path != NULL ? dev.path : "(null)",
+                     devfs_path != NULL ? devfs_path : "(null)",
                      del_ret);
     free(dev.path);
     id_free(dev_allocator, dev.vdiskid);
@@ -387,18 +389,27 @@ size_t device_write(size_t lba, size_t number, const void *buffer, int drive) {
     if (have_vdisk(drive)) {
         if (device_ctl[drive].sector_size == 0 ||
             (number != 0 && device_ctl[drive].sector_size > (size_t)-1 / number)) {
+            write_serial_fmt("device_write: reject drive=%d name=%s lba=%zu sectors=%zu sector_size=%zu\n",
+                             drive, device_ctl[drive].drive_name, lba, number, device_ctl[drive].sector_size);
             return 0;
         }
         size_t max_sectors = blk_device_max_sectors(&device_ctl[drive]);
         size_t ret_size = 0;
         for (size_t i = 0; i < number; i += max_sectors) {
             size_t sectors  = MIN(number - i, max_sectors);
-            ret_size    += rw_device(drive, lba + i,
-                                     (uint8_t *)((uint64_t)buffer + i * device_ctl[drive].sector_size),
-                                     sectors, 0);
+            size_t got = rw_device(drive, lba + i,
+                                   (uint8_t *)((uint64_t)buffer + i * device_ctl[drive].sector_size),
+                                   sectors, 0);
+            ret_size += got;
+            if (got != sectors) {
+                write_serial_fmt("device_write: short drive=%d name=%s lba=%zu sectors=%zu got=%zu\n",
+                                 drive, device_ctl[drive].drive_name, lba + i, sectors, got);
+                break;
+            }
         }
         return ret_size;
     }
+    write_serial_fmt("device_write: missing drive=%d lba=%zu sectors=%zu\n", drive, lba, number);
     return 0;
 }
 

@@ -2,7 +2,7 @@ all: init.elf shell.elf cp537.elf fmanager.elf bcms-sp.elf terminal.elf ctrlmenu
 
 export CXX ?= g++
 export CC ?= gcc
-export CFLAGS ?= -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fshort-wchar -nostdinc -I ./xapi/include -I ./include -Wno-write-strings
+export CFLAGS ?= -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fshort-wchar -nostdinc -I ./xapi/include -I ./include -I ../include -Wno-write-strings
 XAPI_HEADERS := $(shell find ./xapi/include -type f \( -name "*.h" -o -name "*.hpp" \))
 USER_HEADERS := $(shell find ./include -type f \( -name "*.h" -o -name "*.hpp" \))
 BROWSER_HEADERS := $(shell find ./browser -type f \( -name "*.h" -o -name "*.hpp" \))
@@ -10,7 +10,7 @@ BROWSER_HEADERS := $(shell find ./browser -type f \( -name "*.h" -o -name "*.hpp
 MBEDTLS_SRC_DIR := ../third_party/mbedtls-src
 MBEDTLS_CONFIG_HEADER := mbed_compat/xj380_mbedtls_user_config.h
 MBEDTLS_CFLAGS := -I ./include/mbed_compat -I $(MBEDTLS_SRC_DIR)/include -DMBEDTLS_USER_CONFIG_FILE='"$(MBEDTLS_CONFIG_HEADER)"'
-MBEDTLS_CCFLAGS := -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fshort-wchar -nostdinc -I ./include/mbed_compat -I ./xapi/include -I ./include -I $(MBEDTLS_SRC_DIR)/include -DMBEDTLS_USER_CONFIG_FILE='"$(MBEDTLS_CONFIG_HEADER)"' -DMBEDTLS_NO_UDBL_DIVISION
+MBEDTLS_CCFLAGS := -O0 -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fshort-wchar -nostdinc -I ./include/mbed_compat -I ./xapi/include -I ./include -I ../include -I $(MBEDTLS_SRC_DIR)/include -DMBEDTLS_USER_CONFIG_FILE='"$(MBEDTLS_CONFIG_HEADER)"' -DMBEDTLS_NO_UDBL_DIVISION
 MBEDTLS_LIBRARY_SOURCES := \
 	$(MBEDTLS_SRC_DIR)/library/aes.c \
 	$(MBEDTLS_SRC_DIR)/library/aria.c \
@@ -346,26 +346,35 @@ SHELL_SOURCES := ./shell/shell_main.cpp \
 FMANAGER_SOURCES := ./fmanager/fmanager.cpp \
                 ./fmanager/fm_paint.cpp \
                 ./fmanager/fm_pathp.cpp \
-                ./fmanager/fm_processp.cpp 
+                ./fmanager/fm_processp.cpp
 
+DESKTOP_SOURCES := ./desktop/desktop.cpp
+LOGIN_SOURCES := ./login/login.cpp
+DOCK_SOURCES := ./dock/dock.cpp
 CTRLMENU_SOURCES := ./ctrlmenu/ctrlmenu.cpp \
                 ./ctrlmenu/cm_graph.cpp \
-                ./ctrlmenu/cm_processp.cpp 
+                ./ctrlmenu/cm_processp.cpp
 
 CALC_SOURCES := ./calc/calc.cpp
 
 TEXTER_SOURCES := ./texter/texter.cpp
 TASKMGR_SOURCES := ./taskmgr/taskmgr.cpp
 FILEDLG_SOURCES := ./filedlg/filedlg.cpp
+INSTALLER_SOURCES := ./installer/installer.cpp \
+                ./installer/installer_hidden.cpp
 
 
 SHELL_OBJECTS := $(patsubst ./shell/%.cpp, ../out/shell/%.o, $(SHELL_SOURCES))
+DESKTOP_OBJECTS := $(patsubst ./desktop/%.cpp, ../out/desktop/%.o, $(DESKTOP_SOURCES))
+LOGIN_OBJECTS := $(patsubst ./login/%.cpp, ../out/login/%.o, $(LOGIN_SOURCES))
+DOCK_OBJECTS := $(patsubst ./dock/%.cpp, ../out/dock/%.o, $(DOCK_SOURCES))
 FMANAGER_OBJECTS := $(patsubst ./fmanager/%.cpp, ../out/fmanager/%.o, $(FMANAGER_SOURCES))
 CTRLMENU_OBJECTS := $(patsubst ./ctrlmenu/%.cpp, ../out/ctrlmenu/%.o, $(CTRLMENU_SOURCES))
 CALC_OBJECTS := $(patsubst ./calc/%.cpp, ../out/calc/%.o, $(CALC_SOURCES))
 TEXTER_OBJECTS := $(patsubst ./texter/%.cpp, ../out/texter/%.o, $(TEXTER_SOURCES))
 TASKMGR_OBJECTS := $(patsubst ./taskmgr/%.cpp, ../out/taskmgr/%.o, $(TASKMGR_SOURCES))
 FILEDLG_OBJECTS := $(patsubst ./filedlg/%.cpp, ../out/filedlg/%.o, $(FILEDLG_SOURCES))
+INSTALLER_OBJECTS := $(patsubst ./installer/%.cpp, ../out/installer/%.o, $(INSTALLER_SOURCES))
 
 ../out/calc/%.o: ./calc/%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
 	@mkdir -p $(@D)
@@ -387,6 +396,33 @@ fmanager.elf: $(FMANAGER_OBJECTS)
 	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(FMANAGER_OBJECTS) -o ../out/$@
 #	@$(OBJD) -x -d -s ../out/$@ > ../out/$@.txt
 	@echo "LINK fmanager objects -> ../out/$@"
+
+desktop.elf: $(DESKTOP_OBJECTS)
+	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(DESKTOP_OBJECTS) -o ../out/$@
+	@echo "LINK desktop objects -> ../out/$@"
+
+../out/desktop/%.o: ./desktop/%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
+	@mkdir -p $(@D)
+	@$(CXX) $(CFLAGS) -c $< -o $@
+	@echo "CPP $< -> $@"
+
+login.elf: build_xapi $(LOGIN_OBJECTS)
+	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(LOGIN_OBJECTS) -o ../out/$@
+	@echo "LINK login objects -> ../out/$@"
+
+../out/login/%.o: ./login/%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
+	@mkdir -p $(@D)
+	@$(CXX) $(CFLAGS) -c $< -o $@
+	@echo "CPP $< -> $@"
+
+dock.elf: build_xapi $(DOCK_OBJECTS)
+	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(DOCK_OBJECTS) -o ../out/$@
+	@echo "LINK dock objects -> ../out/$@"
+
+../out/dock/%.o: ./dock/%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
+	@mkdir -p $(@D)
+	@$(CXX) $(CFLAGS) -c $< -o $@
+	@echo "CPP $< -> $@"
 
 calc.elf: $(CALC_OBJECTS)
 	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(CALC_OBJECTS) -o ../out/$@
@@ -435,6 +471,15 @@ filedlg.elf: $(FILEDLG_OBJECTS)
 	@echo "LINK filedlg objects -> ../out/$@"
 
 ../out/filedlg/%.o: ./filedlg/%.cpp $(XAPI_HEADERS) $(USER_HEADERS)
+	@mkdir -p $(@D)
+	@$(CXX) $(CFLAGS) -c $< -o $@
+	@echo "CPP $< -> $@"
+
+installer.elf: build_xapi $(INSTALLER_OBJECTS)
+	@$(LD) -Ttext=0x200000 $(shell find ../out/xapi -name "*.o" |grep -v "constart.cpp.o") ../out/xapi/liballoc-x86_64.a $(INSTALLER_OBJECTS) -o ../out/$@
+	@echo "LINK installer objects -> ../out/$@"
+
+../out/installer/%.o: ./installer/%.cpp $(XAPI_HEADERS) $(USER_HEADERS) ../include/installer_protocol.h ./installer/installer_hidden.h
 	@mkdir -p $(@D)
 	@$(CXX) $(CFLAGS) -c $< -o $@
 	@echo "CPP $< -> $@"

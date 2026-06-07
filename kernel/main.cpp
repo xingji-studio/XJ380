@@ -515,9 +515,7 @@ void desktop_flusher()
 
     write_serial_string("user & settings initialized.\n");
 
-    init_desktop(&shtinf, desktop_ct_sheet, dock_ct_sheet);
-
-    write_serial_string("desktop initialized.\n");
+    write_serial_string("desktop sheet initialized.\n");
 
     winRD_lock = true;
 
