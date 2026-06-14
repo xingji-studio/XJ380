@@ -295,10 +295,11 @@ void focus_window_dock(WINDOWLSP win)
     if (user_dock_owns_dock_sheet) return;
     spin_lock(&task_dock_lock);
     TDB_t front_p = first_dock_block;
-    while (front_p != NULL)
+    while (true)
     {
         front_p->in_focus = false;
-        if (win != NULL && front_p->windowls == win) { front_p->in_focus = true; }
+        if (front_p->windowls == win) { front_p->in_focus = true; }
+        if (front_p->next == NULL) { break; }
         front_p = front_p->next;
     }
 
