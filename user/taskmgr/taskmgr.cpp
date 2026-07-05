@@ -1,5 +1,6 @@
 #include <x3api.h>
 #include <krlibc.h>
+#include <xj380_i18n.h>
 
 #define TASKMGR_WIDTH  860
 #define TASKMGR_HEIGHT 540
@@ -27,21 +28,33 @@ static UINT64        g_selected_pid = 0;
 static UINT64        g_selected_tid = 0;
 static UINT64        g_width = TASKMGR_WIDTH;
 static UINT64        g_height = TASKMGR_HEIGHT;
-static char          g_status[128] = "Ready.";
+static char          g_status[128] = "就绪。";
 static bool          g_need_redraw = true;
+static int           g_language = XJ380_LANGUAGE_ZH_CN;
+
+static char *taskmgr_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
+
+static void set_status_text(const char *zh_cn, const char *en_us)
+{
+    memset(g_status, 0, sizeof(g_status));
+    strncpy(g_status, taskmgr_tr(zh_cn, en_us), sizeof(g_status) - 1);
+}
 
 static const char *status_name(UINT32 status)
 {
     switch (status)
     {
-    case 0: return "CREATE";
-    case 1: return "RUNNING";
-    case 2: return "WAIT";
-    case 3: return "DEATH";
-    case 4: return "START";
-    case 5: return "FUTEX";
-    case 6: return "OUT";
-    case 7: return "ZOMBIE";
+    case 0: return taskmgr_tr("创建", "Created");
+    case 1: return taskmgr_tr("运行", "Running");
+    case 2: return taskmgr_tr("等待", "Waiting");
+    case 3: return taskmgr_tr("结束", "Ended");
+    case 4: return taskmgr_tr("启动", "Starting");
+    case 5: return taskmgr_tr("互斥", "Mutex");
+    case 6: return taskmgr_tr("退出", "Exited");
+    case 7: return taskmgr_tr("僵尸", "Zombie");
     default: return "?";
     }
 }
@@ -50,9 +63,9 @@ static const char *level_name(UINT64 level)
 {
     switch (level)
     {
-    case 0: return "kernel";
-    case 1: return "idle";
-    case 2: return "app";
+    case 0: return taskmgr_tr("内核", "Kernel");
+    case 1: return taskmgr_tr("空闲", "Idle");
+    case 2: return taskmgr_tr("应用", "App");
     default: return "?";
     }
 }
@@ -158,36 +171,38 @@ static void draw_task_row(int row, int task_index)
 
 static void render()
 {
+    g_language = xj380_read_language();
     xapi_GetWindowSize(g_window, &g_width, &g_height);
     clamp_scroll();
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 56, COLOR_HEADER, true);
-    xapi_DrawSWText(g_window, 20, 18, (char *)"Task Manager", 0xffffffff);
+    xapi_DrawSWText(g_window, 20, 18, taskmgr_tr("任务管理器", "Task Manager"), 0xffffffff);
 
     char summary[96];
     char count_text[24];
     uint64_to_string(g_task_count, count_text, sizeof(count_text));
-    strcpy(summary, "Threads: ");
+    strcpy(summary, taskmgr_tr("线程数: ", "Threads: "));
     strcat(summary, count_text);
-    strcat(summary, "    Click a row, then End Process.");
+    strcat(summary, taskmgr_tr("    单击一行后可结束应用进程。", "    Select an app row to end it."));
     xapi_DrawSWText(g_window, 160, 18, summary, 0xdce6f2ff);
 
-    draw_button((int)g_width - 240, 16, (int)g_width - 156, 42, "Refresh", COLOR_PRIMARY);
-    draw_button((int)g_width - 144, 16, (int)g_width - 24, 42, "End Process", selected_process_can_end() ? COLOR_DANGER : COLOR_DISABLED);
+    draw_button((int)g_width - 240, 16, (int)g_width - 156, 42, taskmgr_tr("刷新", "Refresh"), COLOR_PRIMARY);
+    draw_button((int)g_width - 144, 16, (int)g_width - 24, 42, taskmgr_tr("结束进程", "End Process"),
+                selected_process_can_end() ? COLOR_DANGER : COLOR_DISABLED);
 
     xapi_DrawRect(g_window, 18, 70, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_PANEL, true);
     xapi_DrawRect(g_window, 18, 70, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_LINE, false);
 
     xapi_DrawSWText(g_window, 26, 78, (char *)"PID", COLOR_MUTED);
     xapi_DrawSWText(g_window, 72, 78, (char *)"TID", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 122, 78, (char *)"Process", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 266, 78, (char *)"Thread", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 410, 78, (char *)"P-State", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 494, 78, (char *)"T-State", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 578, 78, (char *)"Level", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 642, 78, (char *)"Th", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 702, 78, (char *)"Win", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 754, 78, (char *)"Memory", COLOR_MUTED);
+    xapi_DrawSWText(g_window, 122, 78, taskmgr_tr("进程", "Process"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 266, 78, taskmgr_tr("线程", "Thread"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 410, 78, taskmgr_tr("进程态", "P-State"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 494, 78, taskmgr_tr("线程态", "T-State"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 578, 78, taskmgr_tr("层级", "Level"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 642, 78, taskmgr_tr("线程", "Th"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 702, 78, taskmgr_tr("窗口", "Win"), COLOR_MUTED);
+    xapi_DrawSWText(g_window, 754, 78, taskmgr_tr("内存", "Memory"), COLOR_MUTED);
     xapi_DrawSWText(g_window, 816, 78, (char *)"CPU", COLOR_MUTED);
     xapi_DrawLine(g_window, 18, 93, (UINT32)g_width - 18, 93, COLOR_LINE);
 
@@ -215,7 +230,8 @@ static void end_selected_process()
 {
     if (!selected_process_can_end())
     {
-        strcpy(g_status, "Select an application process first.");
+        g_language = xj380_read_language();
+        set_status_text("请先选择一个应用进程。", "Select an app process first.");
         g_need_redraw = true;
         return;
     }
@@ -227,7 +243,7 @@ static void end_selected_process()
 
     if (ret == 0)
     {
-        strcpy(g_status, "Ended PID ");
+        strcpy(g_status, taskmgr_tr("已结束 PID ", "Ended PID "));
         strcat(g_status, pid_text);
         strcat(g_status, ".");
         g_selected_index = -1;
@@ -236,7 +252,7 @@ static void end_selected_process()
     }
     else
     {
-        strcpy(g_status, "Failed to end PID ");
+        strcpy(g_status, taskmgr_tr("结束 PID 失败 ", "Failed to end PID "));
         strcat(g_status, pid_text);
         strcat(g_status, ".");
     }
@@ -249,10 +265,11 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     switch (Type)
     {
     case MSG_LBUTTON:
+        g_language = xj380_read_language();
         if (in_rect(hData, lData, (int)g_width - 240, 16, (int)g_width - 156, 42))
         {
             load_tasks();
-            strcpy(g_status, "Refreshed.");
+            set_status_text("已刷新。", "Refreshed.");
             g_need_redraw = true;
         }
         else if (in_rect(hData, lData, (int)g_width - 144, 16, (int)g_width - 24, 42))
@@ -268,7 +285,7 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
                 g_selected_index = index;
                 g_selected_pid = g_tasks[index].pid;
                 g_selected_tid = g_tasks[index].tid;
-                strcpy(g_status, "Selected PID ");
+                strcpy(g_status, taskmgr_tr("已选择 PID ", "Selected PID "));
                 char pid_text[24];
                 uint64_to_string(g_selected_pid, pid_text, sizeof(pid_text));
                 strcat(g_status, pid_text);
@@ -301,7 +318,9 @@ static int taskmgr_main_impl(int argc, char *argv[], char *envp[])
     (void)envp;
 
     XWINDOW window;
-    window.title = (char *)"Task Manager";
+    g_language = xj380_read_language();
+    set_status_text("就绪。", "Ready.");
+    window.title = taskmgr_tr("任务管理器", "Task Manager");
     window.width = TASKMGR_WIDTH;
     window.height = TASKMGR_HEIGHT;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

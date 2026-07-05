@@ -2,21 +2,21 @@
   "symbols": {
     "tools/gen_ninja.py": {
       "ipo_ts": 1783169453038,
-      "edit_count": 4,
-      "last_lines": 1339,
-      "last_ts": 1783220622355,
+      "edit_count": 5,
+      "last_lines": 1366,
+      "last_ts": 1783256676918,
       "delisted": false,
       "last_source": "onEdit",
-      "last_content_hash": "ec35f7e0"
+      "last_content_hash": "77e95540"
     },
     "tools/__pycache__/gen_ninja.cpython-312.pyc": {
       "ipo_ts": 1783169467236,
-      "edit_count": 1,
+      "edit_count": 2,
       "last_lines": 320,
-      "last_ts": 1783169467236,
+      "last_ts": 1783256964910,
       "delisted": false,
       "last_source": "onEdit",
-      "last_content_hash": "badc48cb"
+      "last_content_hash": "7b73023"
     },
     "tools/__pycache__/gen_ninja.cpython-313.pyc": {
       "ipo_ts": 1783169467668,
@@ -29,21 +29,21 @@
     },
     "build.ninja": {
       "ipo_ts": 1783169484531,
-      "edit_count": 3,
-      "last_lines": 2050,
-      "last_ts": 1783220644513,
+      "edit_count": 5,
+      "last_lines": 2051,
+      "last_ts": 1783256739409,
       "delisted": false,
       "last_source": "onEdit",
-      "last_content_hash": "f3a426c9"
+      "last_content_hash": "e86a9ead"
     },
     ".ninja_log": {
       "ipo_ts": 1783169502649,
-      "edit_count": 6,
-      "last_lines": 6,
-      "last_ts": 1783221849285,
+      "edit_count": 20,
+      "last_lines": 174,
+      "last_ts": 1783257121141,
       "delisted": false,
       "last_source": "onEdit",
-      "last_content_hash": "77b4352b"
+      "last_content_hash": "31d22219"
     },
     ".gitignore": {
       "ipo_ts": 1783220276763,
@@ -80,6 +80,906 @@
       "delisted": false,
       "last_source": "onEdit",
       "last_content_hash": "e229dc26"
+    },
+    "user/dyn_hello.c": {
+      "ipo_ts": 1783250923191,
+      "edit_count": 1,
+      "last_lines": 22,
+      "last_ts": 1783250923191,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "9b4cbe45"
+    },
+    "user/browser/browser_app.cpp": {
+      "ipo_ts": 1783251083875,
+      "edit_count": 6,
+      "last_lines": 2896,
+      "last_ts": 1783255167074,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "2359c895"
+    },
+    "user/shell/shell_cmd.cpp": {
+      "ipo_ts": 1783251083883,
+      "edit_count": 2,
+      "last_lines": 474,
+      "last_ts": 1783254607887,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "4a24cf1a"
+    },
+    "kernel/build_config.h": {
+      "ipo_ts": 1783251112098,
+      "edit_count": 1,
+      "last_lines": 3,
+      "last_ts": 1783251112098,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f52aa7c9"
+    },
+    "out/kernel/cpu/common.o": {
+      "ipo_ts": 1783251112107,
+      "edit_count": 1,
+      "last_lines": 94,
+      "last_ts": 1783251112107,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "40d481c7"
+    },
+    "out/kernel/cpu/cpuid.o": {
+      "ipo_ts": 1783251112115,
+      "edit_count": 1,
+      "last_lines": 62,
+      "last_ts": 1783251112115,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "370fed9c"
+    },
+    "out/kernel/cpu/fpu.o": {
+      "ipo_ts": 1783251112124,
+      "edit_count": 1,
+      "last_lines": 34,
+      "last_ts": 1783251112124,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "fa8e6d3"
+    },
+    "out/kernel/intr/handler.o": {
+      "ipo_ts": 1783251112133,
+      "edit_count": 1,
+      "last_lines": 8,
+      "last_ts": 1783251112133,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a4983798"
+    },
+    "out/kernel/smp/smp_trapo.o": {
+      "ipo_ts": 1783251112142,
+      "edit_count": 1,
+      "last_lines": 8,
+      "last_ts": 1783251112142,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "121b2b43"
+    },
+    "out/kernel/atom_queue.o": {
+      "ipo_ts": 1783251112591,
+      "edit_count": 1,
+      "last_lines": 305,
+      "last_ts": 1783251112591,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c922117a"
+    },
+    "out/kernel/cpu/delay.o": {
+      "ipo_ts": 1783251112599,
+      "edit_count": 1,
+      "last_lines": 487,
+      "last_ts": 1783251112599,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "237ebd28"
+    },
+    "out/kernel/cpu/fsgsbase.o": {
+      "ipo_ts": 1783251112610,
+      "edit_count": 1,
+      "last_lines": 268,
+      "last_ts": 1783251112610,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "dcd33ea9"
+    },
+    "out/kernel/cpu/mtrr.o": {
+      "ipo_ts": 1783251112618,
+      "edit_count": 1,
+      "last_lines": 237,
+      "last_ts": 1783251112618,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "855b1a8c"
+    },
+    "out/kernel/id_alloc.o": {
+      "ipo_ts": 1783251112626,
+      "edit_count": 1,
+      "last_lines": 65,
+      "last_ts": 1783251112626,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a57ef37e"
+    },
+    "out/kernel/lock_queue.o": {
+      "ipo_ts": 1783251112634,
+      "edit_count": 1,
+      "last_lines": 179,
+      "last_ts": 1783251112634,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "e8ffa69b"
+    },
+    "out/kernel/memory/bitmap.o": {
+      "ipo_ts": 1783251112641,
+      "edit_count": 1,
+      "last_lines": 111,
+      "last_ts": 1783251112641,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c335a00d"
+    },
+    "out/xapi/posix_fs.cpp.o": {
+      "ipo_ts": 1783251112653,
+      "edit_count": 1,
+      "last_lines": 383,
+      "last_ts": 1783251112653,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "5e99fc1"
+    },
+    "out/kernel/intr/8259a.o": {
+      "ipo_ts": 1783251112715,
+      "edit_count": 1,
+      "last_lines": 225,
+      "last_ts": 1783251112715,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "463bbb34"
+    },
+    "out/kernel/installer_mode.o": {
+      "ipo_ts": 1783251112912,
+      "edit_count": 1,
+      "last_lines": 413,
+      "last_ts": 1783251112912,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "8c6e8cd0"
+    },
+    "out/kernel/intr/apic.o": {
+      "ipo_ts": 1783251112920,
+      "edit_count": 1,
+      "last_lines": 466,
+      "last_ts": 1783251112920,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "ceae0519"
+    },
+    "out/kernel/intr/hpet.o": {
+      "ipo_ts": 1783251112930,
+      "edit_count": 1,
+      "last_lines": 359,
+      "last_ts": 1783251112930,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "18b002c"
+    },
+    "out/kernel/dlinker.o": {
+      "ipo_ts": 1783251113411,
+      "edit_count": 1,
+      "last_lines": 1065,
+      "last_ts": 1783251113411,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d8b1feb4"
+    },
+    "out/kernel/krlibc.o": {
+      "ipo_ts": 1783251113423,
+      "edit_count": 1,
+      "last_lines": 570,
+      "last_ts": 1783251113423,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "ae949d17"
+    },
+    "out/kernel/memory/buddy.o": {
+      "ipo_ts": 1783251113432,
+      "edit_count": 1,
+      "last_lines": 477,
+      "last_ts": 1783251113432,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d6b54586"
+    },
+    "out/kernel/memory/frame.o": {
+      "ipo_ts": 1783251113442,
+      "edit_count": 1,
+      "last_lines": 706,
+      "last_ts": 1783251113442,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a0847de4"
+    },
+    "out/kernel/memory/heap.o": {
+      "ipo_ts": 1783251113453,
+      "edit_count": 1,
+      "last_lines": 466,
+      "last_ts": 1783251113453,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "72488efe"
+    },
+    "out/kernel/memory/hhdm.o": {
+      "ipo_ts": 1783251113461,
+      "edit_count": 1,
+      "last_lines": 345,
+      "last_ts": 1783251113461,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a0f0813e"
+    },
+    "out/kernel/memory/lazyalloc.o": {
+      "ipo_ts": 1783251113471,
+      "edit_count": 1,
+      "last_lines": 426,
+      "last_ts": 1783251113471,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c66b93c9"
+    },
+    "out/kernel/main.o": {
+      "ipo_ts": 1783251113535,
+      "edit_count": 2,
+      "last_lines": 1348,
+      "last_ts": 1783253192776,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f7a832dd"
+    },
+    ".ninja_deps": {
+      "ipo_ts": 1783251113542,
+      "edit_count": 9,
+      "last_lines": 70,
+      "last_ts": 1783256944112,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f79b79e5"
+    },
+    "user/xmlviewer.cpp": {
+      "ipo_ts": 1783251432108,
+      "edit_count": 3,
+      "last_lines": 672,
+      "last_ts": 1783254863927,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "2190afa8"
+    },
+    "user/httpget.cpp": {
+      "ipo_ts": 1783251547568,
+      "edit_count": 1,
+      "last_lines": 473,
+      "last_ts": 1783251547568,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "15fda6d7"
+    },
+    "user/nut/main.cpp": {
+      "ipo_ts": 1783251547573,
+      "edit_count": 1,
+      "last_lines": 505,
+      "last_ts": 1783251547573,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "2575834d"
+    },
+    "out/posixdemo.elf.o": {
+      "ipo_ts": 1783251684711,
+      "edit_count": 1,
+      "last_lines": 425,
+      "last_ts": 1783251684711,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "33076b27"
+    },
+    "out/shell/shell_cmd.o": {
+      "ipo_ts": 1783251684718,
+      "edit_count": 2,
+      "last_lines": 361,
+      "last_ts": 1783255012257,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "3821e838"
+    },
+    "out/shell/shell_fs.o": {
+      "ipo_ts": 1783251684724,
+      "edit_count": 2,
+      "last_lines": 501,
+      "last_ts": 1783255012271,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a6eaf9a6"
+    },
+    "out/shell/shell_main.o": {
+      "ipo_ts": 1783251684730,
+      "edit_count": 2,
+      "last_lines": 307,
+      "last_ts": 1783255012282,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "5cc19ae9"
+    },
+    "out/sigtest.elf.o": {
+      "ipo_ts": 1783251684737,
+      "edit_count": 1,
+      "last_lines": 555,
+      "last_ts": 1783251684737,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "b30ecba8"
+    },
+    "out/nut/main.o": {
+      "ipo_ts": 1783251685127,
+      "edit_count": 1,
+      "last_lines": 768,
+      "last_ts": 1783251685127,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d928306d"
+    },
+    "out/taskmgr/taskmgr.o": {
+      "ipo_ts": 1783251685133,
+      "edit_count": 2,
+      "last_lines": 1066,
+      "last_ts": 1783253192299,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "65c20d20"
+    },
+    "out/texter/texter.o": {
+      "ipo_ts": 1783251685140,
+      "edit_count": 2,
+      "last_lines": 1696,
+      "last_ts": 1783255012510,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f0a62a0a"
+    },
+    "out/xjver/xjver.rs.o": {
+      "ipo_ts": 1783251685145,
+      "edit_count": 4,
+      "last_lines": 599,
+      "last_ts": 1783257120989,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d54bb68"
+    },
+    "out/kernel/syscall/fs.o": {
+      "ipo_ts": 1783251764391,
+      "edit_count": 1,
+      "last_lines": 1,
+      "last_ts": 1783251764391,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c95ad620"
+    },
+    "out/kernel/memory/vma.o": {
+      "ipo_ts": 1783251765005,
+      "edit_count": 1,
+      "last_lines": 417,
+      "last_ts": 1783251765005,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a1e1ea5b"
+    },
+    "out/kernel/netdev.o": {
+      "ipo_ts": 1783251765010,
+      "edit_count": 1,
+      "last_lines": 350,
+      "last_ts": 1783251765010,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "592d933f"
+    },
+    "out/kernel/pctable/gdt.o": {
+      "ipo_ts": 1783251765016,
+      "edit_count": 1,
+      "last_lines": 240,
+      "last_ts": 1783251765016,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "14919cf8"
+    },
+    "out/kernel/pctable/idt.o": {
+      "ipo_ts": 1783251765022,
+      "edit_count": 1,
+      "last_lines": 307,
+      "last_ts": 1783251765022,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f0c1c526"
+    },
+    "out/kernel/smp/smp.o": {
+      "ipo_ts": 1783251765030,
+      "edit_count": 1,
+      "last_lines": 901,
+      "last_ts": 1783251765030,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "6d00977a"
+    },
+    "out/kernel/stress.o": {
+      "ipo_ts": 1783251765035,
+      "edit_count": 1,
+      "last_lines": 294,
+      "last_ts": 1783251765035,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "456557c4"
+    },
+    "out/kernel/syscall/message.o": {
+      "ipo_ts": 1783251765042,
+      "edit_count": 1,
+      "last_lines": 567,
+      "last_ts": 1783251765042,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "90b1828d"
+    },
+    "out/kernel/syscall/proc.o": {
+      "ipo_ts": 1783251765048,
+      "edit_count": 1,
+      "last_lines": 216,
+      "last_ts": 1783251765048,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f5e0a7a6"
+    },
+    "out/kernel/syscall/signal.o": {
+      "ipo_ts": 1783251765055,
+      "edit_count": 1,
+      "last_lines": 581,
+      "last_ts": 1783251765055,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "10350c50"
+    },
+    "out/kernel/syscall/xapi/xfile.o": {
+      "ipo_ts": 1783251765062,
+      "edit_count": 1,
+      "last_lines": 637,
+      "last_ts": 1783251765062,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "13664225"
+    },
+    "out/kernel/task/ipc.o": {
+      "ipo_ts": 1783251765068,
+      "edit_count": 1,
+      "last_lines": 174,
+      "last_ts": 1783251765068,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "61770d3a"
+    },
+    "out/kernel/memory/page.o": {
+      "ipo_ts": 1783251765191,
+      "edit_count": 1,
+      "last_lines": 973,
+      "last_ts": 1783251765191,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c9bd1f67"
+    },
+    "out/kernel/syscall/syscall.o": {
+      "ipo_ts": 1783251765199,
+      "edit_count": 1,
+      "last_lines": 974,
+      "last_ts": 1783251765199,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "ec435bd5"
+    },
+    "out/kernel/task/mutex.o": {
+      "ipo_ts": 1783251765205,
+      "edit_count": 1,
+      "last_lines": 338,
+      "last_ts": 1783251765205,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "cac1953d"
+    },
+    "out/kernel/task/poll.o": {
+      "ipo_ts": 1783251765211,
+      "edit_count": 1,
+      "last_lines": 258,
+      "last_ts": 1783251765211,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "8ce8df15"
+    },
+    "out/kernel/task/reaper.o": {
+      "ipo_ts": 1783251765217,
+      "edit_count": 1,
+      "last_lines": 482,
+      "last_ts": 1783251765217,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "61214fa0"
+    },
+    "out/kernel/syscall/xapi/xgui.o": {
+      "ipo_ts": 1783251765486,
+      "edit_count": 1,
+      "last_lines": 1051,
+      "last_ts": 1783251765486,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "5f679342"
+    },
+    "out/kernel/syscall/xapi/xinstaller.o": {
+      "ipo_ts": 1783251765494,
+      "edit_count": 1,
+      "last_lines": 1227,
+      "last_ts": 1783251765494,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "bdc58f45"
+    },
+    "out/kernel/syscall/xapi/xtui.o": {
+      "ipo_ts": 1783251765502,
+      "edit_count": 2,
+      "last_lines": 935,
+      "last_ts": 1783253192786,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "deb495bc"
+    },
+    "out/kernel/task/scheduler.o": {
+      "ipo_ts": 1783251765507,
+      "edit_count": 1,
+      "last_lines": 707,
+      "last_ts": 1783251765507,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "bb811e17"
+    },
+    "out/kernel/user/hardware_reg.o": {
+      "ipo_ts": 1783251765512,
+      "edit_count": 1,
+      "last_lines": 339,
+      "last_ts": 1783251765512,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "7de8aa52"
+    },
+    "out/kernel/user/runfile.o": {
+      "ipo_ts": 1783251765517,
+      "edit_count": 2,
+      "last_lines": 676,
+      "last_ts": 1783253192436,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "bbd55010"
+    },
+    "out/kernel/user/ulog.o": {
+      "ipo_ts": 1783251765522,
+      "edit_count": 1,
+      "last_lines": 341,
+      "last_ts": 1783251765522,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "cff9d4a6"
+    },
+    "out/kernel/user/x3tp.o": {
+      "ipo_ts": 1783251765527,
+      "edit_count": 1,
+      "last_lines": 575,
+      "last_ts": 1783251765527,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f2e3def2"
+    },
+    "out/kernel/utflib.o": {
+      "ipo_ts": 1783251765532,
+      "edit_count": 1,
+      "last_lines": 267,
+      "last_ts": 1783251765532,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "355ba74e"
+    },
+    "out/kernel/user/user.o": {
+      "ipo_ts": 1783251765734,
+      "edit_count": 1,
+      "last_lines": 1079,
+      "last_ts": 1783251765734,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "99cb7597"
+    },
+    "out/kernel/task/pcb.o": {
+      "ipo_ts": 1783251765890,
+      "edit_count": 1,
+      "last_lines": 1317,
+      "last_ts": 1783251765890,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d2d9cda1"
+    },
+    "out/kernel/syscall/sys.o": {
+      "ipo_ts": 1783251766257,
+      "edit_count": 1,
+      "last_lines": 3029,
+      "last_ts": 1783251766257,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "505461fb"
+    },
+    "user/include/xj380_i18n.h": {
+      "ipo_ts": 1783252508067,
+      "edit_count": 1,
+      "last_lines": 49,
+      "last_ts": 1783252508067,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "c7f6509"
+    },
+    "user/ctrlmenu/cm_proto.h": {
+      "ipo_ts": 1783252583958,
+      "edit_count": 1,
+      "last_lines": 59,
+      "last_ts": 1783252583958,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "40fc80fc"
+    },
+    "user/ctrlmenu/cm_graph.cpp": {
+      "ipo_ts": 1783252628162,
+      "edit_count": 5,
+      "last_lines": 1026,
+      "last_ts": 1783253319813,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "afafbc0e"
+    },
+    "user/dock/dock.cpp": {
+      "ipo_ts": 1783252922445,
+      "edit_count": 1,
+      "last_lines": 269,
+      "last_ts": 1783252922445,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "d9bda071"
+    },
+    "user/taskmgr/taskmgr.cpp": {
+      "ipo_ts": 1783252965279,
+      "edit_count": 2,
+      "last_lines": 354,
+      "last_ts": 1783253091229,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "206567a7"
+    },
+    "kernel/user/runfile.cpp": {
+      "ipo_ts": 1783253013245,
+      "edit_count": 1,
+      "last_lines": 228,
+      "last_ts": 1783253013245,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "ec437b40"
+    },
+    "out/dock/dock.o": {
+      "ipo_ts": 1783253192272,
+      "edit_count": 1,
+      "last_lines": 505,
+      "last_ts": 1783253192272,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "15338c80"
+    },
+    "out/xapi/stdlib.cpp.o": {
+      "ipo_ts": 1783253221394,
+      "edit_count": 1,
+      "last_lines": 626,
+      "last_ts": 1783253221394,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "4ec108be"
+    },
+    "out/ctrlmenu/cm_graph.o": {
+      "ipo_ts": 1783253351796,
+      "edit_count": 1,
+      "last_lines": 2195,
+      "last_ts": 1783253351796,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "e7e11c16"
+    },
+    "user/texter/texter.cpp": {
+      "ipo_ts": 1783253997106,
+      "edit_count": 2,
+      "last_lines": 878,
+      "last_ts": 1783254012482,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "ad80d4a5"
+    },
+    "user/netcfg.cpp": {
+      "ipo_ts": 1783254067045,
+      "edit_count": 2,
+      "last_lines": 634,
+      "last_ts": 1783254091442,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "2ff31f7d"
+    },
+    "user/chat.cpp": {
+      "ipo_ts": 1783254330155,
+      "edit_count": 1,
+      "last_lines": 483,
+      "last_ts": 1783254330155,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "de3aec5e"
+    },
+    "user/filedlg/filedlg.cpp": {
+      "ipo_ts": 1783254475630,
+      "edit_count": 1,
+      "last_lines": 416,
+      "last_ts": 1783254475630,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "6d1bc54"
+    },
+    "user/shell/shell_main.cpp": {
+      "ipo_ts": 1783254560432,
+      "edit_count": 1,
+      "last_lines": 160,
+      "last_ts": 1783254560432,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "5ee0809c"
+    },
+    "user/shell/shell_fs.cpp": {
+      "ipo_ts": 1783254652409,
+      "edit_count": 1,
+      "last_lines": 414,
+      "last_ts": 1783254652409,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "3afe5ce2"
+    },
+    "out/picturer.elf.o": {
+      "ipo_ts": 1783255012191,
+      "edit_count": 1,
+      "last_lines": 231,
+      "last_ts": 1783255012191,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "bbfb3537"
+    },
+    "out/shell/shell_editor.o": {
+      "ipo_ts": 1783255012200,
+      "edit_count": 1,
+      "last_lines": 503,
+      "last_ts": 1783255012200,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "742f866c"
+    },
+    "out/chat.elf.o": {
+      "ipo_ts": 1783255012216,
+      "edit_count": 1,
+      "last_lines": 1067,
+      "last_ts": 1783255012216,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "344d2670"
+    },
+    "out/filedlg/filedlg.o": {
+      "ipo_ts": 1783255012230,
+      "edit_count": 1,
+      "last_lines": 927,
+      "last_ts": 1783255012230,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "991df828"
+    },
+    "out/netcfg.elf.o": {
+      "ipo_ts": 1783255012245,
+      "edit_count": 1,
+      "last_lines": 1675,
+      "last_ts": 1783255012245,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "f120b5f0"
+    },
+    "out/browser/browser_app.o": {
+      "ipo_ts": 1783255208548,
+      "edit_count": 1,
+      "last_lines": 40604,
+      "last_ts": 1783255208548,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "5ed45917"
+    },
+    "user/rust_i18n.rs": {
+      "ipo_ts": 1783256292546,
+      "edit_count": 2,
+      "last_lines": 152,
+      "last_ts": 1783256866858,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "12c280b"
+    },
+    "user/launcher/launcher.rs": {
+      "ipo_ts": 1783256307425,
+      "edit_count": 6,
+      "last_lines": 1556,
+      "last_ts": 1783257060330,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "3a9d475e"
+    },
+    "user/calc/calc.rs": {
+      "ipo_ts": 1783256490042,
+      "edit_count": 4,
+      "last_lines": 518,
+      "last_ts": 1783257073202,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "6884ad9c"
+    },
+    "user/xjver/xjver.rs": {
+      "ipo_ts": 1783256625654,
+      "edit_count": 2,
+      "last_lines": 249,
+      "last_ts": 1783257084807,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "8cf31565"
+    },
+    "user/busyterm.rs": {
+      "ipo_ts": 1783256653674,
+      "edit_count": 2,
+      "last_lines": 1273,
+      "last_ts": 1783257098524,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "3c730ef5"
+    },
+    "out/busyterm.rs.o": {
+      "ipo_ts": 1783256789346,
+      "edit_count": 3,
+      "last_lines": 1727,
+      "last_ts": 1783257120972,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "21aa1f75"
+    },
+    "out/calc/calc.rs.o": {
+      "ipo_ts": 1783256789356,
+      "edit_count": 3,
+      "last_lines": 1179,
+      "last_ts": 1783257120981,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "dc157fb0"
+    },
+    "out/launcher/launcher.rs.o": {
+      "ipo_ts": 1783256789745,
+      "edit_count": 3,
+      "last_lines": 2200,
+      "last_ts": 1783257121152,
+      "delisted": false,
+      "last_source": "onEdit",
+      "last_content_hash": "a3f2a795"
     }
   }
 }

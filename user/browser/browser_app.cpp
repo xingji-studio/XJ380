@@ -53,6 +53,75 @@ constexpr std::uint32_t COLOR_BUTTON = 0x244766ff;
 constexpr std::uint32_t COLOR_BUTTON_DISABLED = 0x50667aff;
 constexpr std::uint32_t COLOR_HIGHLIGHT = 0xffe08aff;
 
+constexpr int XJ380_LANGUAGE_ZH_CN = 0;
+constexpr int XJ380_LANGUAGE_EN_US = 1;
+
+struct BrowserXFile
+{
+    unsigned long long length;
+    void              *buffer;
+};
+
+struct BrowserUserInfo
+{
+    char name[64];
+    int  user_type;
+};
+
+struct BrowserSettingsData
+{
+    char background_file_path[256];
+    int  clock_hour_offset;
+    int  language;
+};
+
+extern "C" {
+BrowserXFile *xapi_OpenFile(WSTR path);
+void          xapi_CloseFile(BrowserXFile *file);
+void          xapi_GetCurrentUser(BrowserUserInfo *user_info);
+}
+
+static int g_browser_language = XJ380_LANGUAGE_ZH_CN;
+
+static int browser_normalize_language(int language)
+{
+    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static int browser_read_language()
+{
+    BrowserUserInfo user {};
+    xapi_GetCurrentUser(&user);
+    if (user.name[0] == '\0') {
+        return XJ380_LANGUAGE_ZH_CN;
+    }
+
+    char path[256];
+    std::snprintf(path, sizeof(path), "/users/%s/settings.dat", user.name);
+
+    BrowserXFile *file = xapi_OpenFile(path);
+    if (file == nullptr || file->buffer == nullptr) {
+        if (file != nullptr) {
+            xapi_CloseFile(file);
+        }
+        return XJ380_LANGUAGE_ZH_CN;
+    }
+
+    int language = XJ380_LANGUAGE_ZH_CN;
+    if (file->length >= sizeof(BrowserSettingsData)) {
+        const BrowserSettingsData *settings = static_cast<const BrowserSettingsData *>(file->buffer);
+        language = settings->language;
+    }
+
+    xapi_CloseFile(file);
+    return browser_normalize_language(language);
+}
+
+static char *browser_tr(const char *zh_cn, const char *en_us)
+{
+    return (char *)(browser_normalize_language(g_browser_language) == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
+}
+
 static std::uint32_t litehtml_color(const litehtml::web_color &color)
 {
     return xj380_rgba(color.red, color.green, color.blue, color.alpha);
@@ -633,7 +702,7 @@ static bool decode_data_url(const std::string &url, BrowserFetchResult &result)
     const std::size_t comma = url.find(',');
     if (comma == std::string::npos) {
         result.ok = false;
-        result.error = "invalid data url";
+        result.error = browser_tr("data URL 无效", "Invalid data URL");
         return true;
     }
 
@@ -646,7 +715,8 @@ static bool decode_data_url(const std::string &url, BrowserFetchResult &result)
     const bool ok = is_base64 ? decode_base64(payload, decoded) : percent_decode(payload, decoded);
     if (!ok) {
         result.ok = false;
-        result.error = is_base64 ? "bad data url base64" : "bad data url escape";
+        result.error = is_base64 ? browser_tr("data URL base64 无效", "Invalid data URL base64") :
+                                   browser_tr("data URL 转义无效", "Invalid data URL escaping");
         return true;
     }
 
@@ -913,7 +983,7 @@ static std::vector<std::string> wrap_text_for_width(const std::string &text, int
     }
 
     if (lines.empty()) {
-        lines.emplace_back("No content.");
+        lines.emplace_back(browser_tr("没有内容。", "No content."));
     }
 
     return lines;
@@ -1016,10 +1086,11 @@ class BrowserApp
 public:
     BrowserApp() : container_(*this)
     {
+        g_browser_language = browser_read_language();
         std::snprintf(url_input_, sizeof(url_input_), "%s", "http://neverssl.com/");
         input_len_ = static_cast<int>(std::strlen(url_input_));
         input_cursor_ = input_len_;
-        std::snprintf(status_, sizeof(status_), "%s", "Ready");
+        std::snprintf(status_, sizeof(status_), "%s", browser_tr("就绪", "Ready"));
     }
 
     int run();
@@ -1432,7 +1503,7 @@ void BrowserContainer::import_css(litehtml::string &text, const litehtml::string
 
     BrowserFetchResult response = app_.fetch_resource(resolved.str());
     if (!response.ok) {
-        log_line("css load failed: " + resolved.str() + " error=" + response.error);
+        log_line("CSS 加载失败：" + resolved.str() + " 错误=" + response.error);
         return;
     }
 
@@ -1497,8 +1568,13 @@ void BrowserContainer::get_media_features(litehtml::media_features &media) const
 
 void BrowserContainer::get_language(litehtml::string &language, litehtml::string &culture) const
 {
-    language = "en";
-    culture = "US";
+    if (g_browser_language == XJ380_LANGUAGE_EN_US) {
+        language = "en";
+        culture = "US";
+    } else {
+        language = "zh";
+        culture = "CN";
+    }
 }
 
 void BrowserApp::set_title(const std::string &title)
@@ -1656,7 +1732,7 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
                         script_base_url = script_response.final_url.empty() ? resolved : script_response.final_url;
                         ++prepared.external_scripts;
                     } else {
-                        log_line("script load failed: " + shorten_url_for_log(resolved) + " error=" + script_response.error);
+                        log_line("脚本加载失败：" + shorten_url_for_log(resolved) + " 错误=" + script_response.error);
                         script_source.clear();
                     }
                 }
@@ -1692,8 +1768,9 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
 
     if (find_case_insensitive(html, "<html") == std::string::npos &&
         find_case_insensitive(html, "<body") == std::string::npos) {
-        html = build_fallback_document("HTML Fragment",
-                                       "The response does not contain a full HTML document. Rendering a simplified wrapper.",
+        html = build_fallback_document(browser_tr("HTML 片段", "HTML Fragment"),
+                                       browser_tr("响应不是完整 HTML 文档，已使用简化包装进行渲染。",
+                                                  "The response is not a full HTML document, so it was rendered in a simplified wrapper."),
                                        html);
     }
 
@@ -1813,8 +1890,8 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
     if (!response.ok) {
         entry.failed = true;
         image_cache_.push_back(std::move(entry));
-        log_line("image load failed: " + shorten_url_for_log(url) + " error=" + response.error +
-                 " ctype=" + (response.content_type.empty() ? std::string("-") : response.content_type));
+        log_line("图片加载失败：" + shorten_url_for_log(url) + " 错误=" + response.error +
+                 " 类型=" + (response.content_type.empty() ? std::string("-") : response.content_type));
         return nullptr;
     }
 
@@ -1822,15 +1899,15 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
     if (!browser_decode_image(response.body, response.content_type, entry.image, decode_error)) {
         entry.failed = true;
         image_cache_.push_back(std::move(entry));
-        log_line("image decode failed: " + shorten_url_for_log(url) + " error=" + decode_error +
-                 " ctype=" + (response.content_type.empty() ? std::string("-") : response.content_type));
+        log_line("图片解码失败：" + shorten_url_for_log(url) + " 错误=" + decode_error +
+                 " 类型=" + (response.content_type.empty() ? std::string("-") : response.content_type));
         return nullptr;
     }
 
     char info[256];
     std::snprintf(info,
                   sizeof(info),
-                  "image ready: %s %dx%d ctype=%s",
+                  "图片就绪：%s %dx%d 类型=%s",
                   shorten_url_for_log(url).c_str(),
                   entry.image.width,
                   entry.image.height,
@@ -1907,12 +1984,12 @@ void BrowserApp::reload_current()
 void BrowserApp::stop_loading()
 {
     if (!load_pending_) {
-        set_status("Ready");
+        set_status(browser_tr("就绪", "Ready"));
         return;
     }
     load_pending_ = false;
     pending_url_.clear();
-    set_status("Stopped");
+    set_status(browser_tr("已停止", "Stopped"));
 }
 
 int BrowserApp::scroll_content_height() const
@@ -1979,7 +2056,8 @@ void BrowserApp::prepare_text_view(const BrowserFetchResult &response)
     std::string text = looks_like_html(response) ? html_to_text(response.body) : response.body;
     text = trim_copy(text);
     if (text.empty()) {
-        text = "Page loaded, but no visible text content was produced.";
+        text = browser_tr("页面已加载，但没有生成可见文本内容。",
+                          "The page loaded, but did not produce visible text content.");
     }
 
     page_text_ = text;
@@ -2011,10 +2089,10 @@ BrowserCommand BrowserApp::command_at(int x, int y) const
     const BrowserButton buttons[] = {
         {BrowserCommand::Back, 14, 16, 52, 44, "<"},
         {BrowserCommand::Forward, 58, 16, 96, 44, ">"},
-        {BrowserCommand::Reload, 102, 16, 172, 44, "Reload"},
-        {BrowserCommand::Stop, 178, 16, 242, 44, "Stop"},
-        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, "Prev"},
-        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, "Next"},
+        {BrowserCommand::Reload, 102, 16, 172, 44, browser_tr("刷新", "Reload")},
+        {BrowserCommand::Stop, 178, 16, 242, 44, browser_tr("停止", "Stop")},
+        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, browser_tr("上个", "Prev")},
+        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, browser_tr("下个", "Next")},
     };
 
     for (const BrowserButton &button : buttons) {
@@ -2178,7 +2256,7 @@ void BrowserApp::find_next(int direction)
     }
     update_find_matches();
     if (find_match_count_ <= 0) {
-        set_status("Find: no match");
+        set_status(browser_tr("查找：无匹配", "Find: no matches"));
         return;
     }
 
@@ -2204,7 +2282,11 @@ void BrowserApp::find_next(int direction)
     }
 
     char text[64];
-    std::snprintf(text, sizeof(text), "Find %d/%d", find_match_index_ + 1, find_match_count_);
+    std::snprintf(text,
+                  sizeof(text),
+                  browser_tr("查找 %d/%d", "Find %d/%d"),
+                  find_match_index_ + 1,
+                  find_match_count_);
     set_status(text);
     refresh_content_view();
 }
@@ -2430,7 +2512,7 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
 void BrowserApp::load_current_url()
 {
     load_pending_ = false;
-    set_status("Loading...");
+    set_status(browser_tr("正在加载...", "Loading..."));
     render();
 
     std::string target = pending_url_.empty() ? std::string(url_input_) : pending_url_;
@@ -2441,14 +2523,14 @@ void BrowserApp::load_current_url()
         constexpr int kMaxCompatRedirects = 3;
         int compat_redirects = 0;
         while (true) {
-            log_line("fetch begin url=" + target);
+            log_line(std::string(browser_tr("开始获取 URL=", "Fetching URL=")) + target);
             response = fetch_resource(target);
             if (!response.ok) {
-                log_line("load failed: " + response.error);
+                log_line(std::string(browser_tr("加载失败：", "Load failed: ")) + response.error);
                 document_.reset();
                 base_url_ = target;
                 scroll_y_ = 0;
-                set_status("Load failed");
+                set_status(browser_tr("加载失败", "Load failed"));
                 invalidate_content();
                 return;
             }
@@ -2459,7 +2541,8 @@ void BrowserApp::load_current_url()
             char info[256];
             std::snprintf(info,
                           sizeof(info),
-                          "fetch ok status=%d bytes=%llu ctype=%s charset=%s",
+                          browser_tr("获取成功 状态=%d 字节=%llu 类型=%s 字符集=%s",
+                                     "Fetch ok status=%d bytes=%llu type=%s charset=%s"),
                           response.status_code,
                           static_cast<unsigned long long>(response.body.size()),
                           response.content_type.empty() ? "-" : response.content_type.c_str(),
@@ -2473,7 +2556,8 @@ void BrowserApp::load_current_url()
                     char js_info[256];
                     std::snprintf(js_info,
                                   sizeof(js_info),
-                                  "js compat scripts=%d external=%d writes=%d effects=%d",
+                                  browser_tr("JS 兼容：脚本=%d 外部=%d 写入=%d 生效=%d",
+                                             "JS compat: scripts=%d external=%d writes=%d effects=%d"),
                                   prepared.script_blocks,
                                   prepared.external_scripts,
                                   prepared.document_writes,
@@ -2485,7 +2569,8 @@ void BrowserApp::load_current_url()
             if (!prepared.redirect_url.empty() &&
                 prepared.redirect_url != target &&
                 compat_redirects < kMaxCompatRedirects) {
-                log_line("js redirect: " + shorten_url_for_log(target) + " -> " + shorten_url_for_log(prepared.redirect_url));
+                log_line(std::string(browser_tr("JS 重定向：", "JS redirect: ")) +
+                         shorten_url_for_log(target) + " -> " + shorten_url_for_log(prepared.redirect_url));
                 target = prepared.redirect_url;
                 ++compat_redirects;
                 continue;
@@ -2513,10 +2598,10 @@ void BrowserApp::load_current_url()
             }
 
             container_.set_viewport(content_width(), content_height());
-            log_line("document create begin");
+            log_line(browser_tr("开始创建文档", "Creating document"));
             document_ = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
             if (document_) {
-                log_line("document render begin");
+                log_line(browser_tr("开始渲染文档", "Rendering document"));
                 document_->render(static_cast<float>(content_width()));
                 page_text_.clear();
                 if (document_->root()) {
@@ -2524,7 +2609,7 @@ void BrowserApp::load_current_url()
                     page_text_ = trim_copy(page_text_);
                     update_find_matches();
                 }
-                log_line("document render done");
+                log_line(browser_tr("文档渲染完成", "Document rendered"));
             } else {
                 prepared_fallback = true;
             }
@@ -2532,13 +2617,14 @@ void BrowserApp::load_current_url()
 
         if (prepared_fallback) {
             if (!BROWSER_ENABLE_LITEHTML) {
-                log_line("litehtml disabled: safe mode active");
+                log_line(browser_tr("litehtml 已禁用：启用安全文本模式",
+                                    "litehtml is disabled: using safe text mode"));
             }
             prepare_text_view(response);
-            log_line("safe text render ready");
+            log_line(browser_tr("安全文本渲染就绪", "Safe text rendering is ready"));
         }
         clamp_scroll();
-        set_status("Loaded");
+        set_status(browser_tr("已加载", "Loaded"));
         if (!suppress_history_record_) {
             record_history(base_url_);
         } else {
@@ -2547,14 +2633,14 @@ void BrowserApp::load_current_url()
         }
         invalidate_content();
     } catch (const std::exception &ex) {
-        log_line(std::string("exception: ") + ex.what());
+        log_line(std::string(browser_tr("异常：", "Exception: ")) + ex.what());
         document_.reset();
-        set_status("Exception");
+        set_status(browser_tr("异常", "Exception"));
         invalidate_content();
     } catch (...) {
-        log_line("unknown exception");
+        log_line(browser_tr("未知异常", "Unknown exception"));
         document_.reset();
-        set_status("Exception");
+        set_status(browser_tr("异常", "Exception"));
         invalidate_content();
     }
 }
@@ -2607,10 +2693,10 @@ void BrowserApp::render_header()
     const BrowserButton buttons[] = {
         {BrowserCommand::Back, 14, 16, 52, 44, "<"},
         {BrowserCommand::Forward, 58, 16, 96, 44, ">"},
-        {BrowserCommand::Reload, 102, 16, 172, 44, "Reload"},
-        {BrowserCommand::Stop, 178, 16, 242, 44, "Stop"},
-        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, "Prev"},
-        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, "Next"},
+        {BrowserCommand::Reload, 102, 16, 172, 44, browser_tr("刷新", "Reload")},
+        {BrowserCommand::Stop, 178, 16, 242, 44, browser_tr("停止", "Stop")},
+        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, browser_tr("上个", "Prev")},
+        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, browser_tr("下个", "Next")},
     };
     for (const BrowserButton &button : buttons) {
         draw_button(button);
@@ -2618,7 +2704,7 @@ void BrowserApp::render_header()
 
     xapi_DrawSWText(window_, 20, 56, const_cast<char *>(status_), COLOR_STATUS);
     xapi_DrawSWText(window_, BROWSER_INPUT_X - 34, 20, const_cast<char *>("URL"), COLOR_MUTED);
-    xapi_DrawSWText(window_, BROWSER_FIND_X - 48, 56, const_cast<char *>("Find"), COLOR_MUTED);
+    xapi_DrawSWText(window_, BROWSER_FIND_X - 48, 56, browser_tr("查找", "Find"), COLOR_MUTED);
     const int url_text_width = input_right() - BROWSER_INPUT_X - 16;
     const int find_text_width = find_right() - BROWSER_FIND_X - 16;
     const std::string visible_url = clipped_tail_for_width(url_input_, url_text_width);
@@ -2648,7 +2734,7 @@ void BrowserApp::render_header()
         xapi_DrawSWText(window_, find_right() + 8, BROWSER_FIND_Y + 4, find_info, COLOR_STATUS);
     }
 
-    const std::string title = page_title_.empty() ? std::string("litehtml browser") : page_title_;
+    const std::string title = page_title_.empty() ? std::string(browser_tr("litehtml 浏览器", "litehtml Browser")) : page_title_;
     xapi_DrawRect(window_, window_width_ - 136, 16, window_width_ - BROWSER_MARGIN, 44, COLOR_HEADER, true);
     draw_text_clipped(window_width_ - 132, 20, 110, title, COLOR_MUTED);
 
@@ -2676,13 +2762,13 @@ void BrowserApp::render_content()
                                     static_cast<float>(content_height()));
             document_->draw(window_, static_cast<float>(content_x()), static_cast<float>(content_y() - scroll_y_), &clip);
         } catch (const std::exception &ex) {
-            log_line(std::string("draw exception: ") + ex.what());
+            log_line(std::string(browser_tr("绘制异常：", "Draw exception: ")) + ex.what());
             document_.reset();
-            set_status("Draw exception");
+            set_status(browser_tr("绘制异常", "Draw exception"));
         } catch (...) {
-            log_line("draw unknown exception");
+            log_line(browser_tr("绘制未知异常", "Unknown draw exception"));
             document_.reset();
-            set_status("Draw exception");
+            set_status(browser_tr("绘制异常", "Draw exception"));
         }
     } else if (!text_lines_.empty()) {
         const int start_line = std::max(0, scroll_y_ / BROWSER_TEXT_LINE_HEIGHT);
@@ -2703,7 +2789,11 @@ void BrowserApp::render_content()
                             COLOR_TEXT);
         }
     } else {
-        xapi_DrawSWText(window_, content_x() + 12, content_y() + 12, const_cast<char *>("No page loaded."), COLOR_ERROR);
+        xapi_DrawSWText(window_,
+                        content_x() + 12,
+                        content_y() + 12,
+                        browser_tr("尚未加载页面。", "No page loaded."),
+                        COLOR_ERROR);
     }
 
     draw_scrollbar();
@@ -2759,7 +2849,7 @@ int BrowserApp::run()
     g_app = this;
 
     XWINDOW window {};
-    window.title = const_cast<char *>("Browser");
+    window.title = browser_tr("浏览器", "Browser");
     window.width = BROWSER_WIDTH;
     window.height = BROWSER_HEIGHT;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

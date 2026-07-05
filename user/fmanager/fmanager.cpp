@@ -16,6 +16,11 @@ int fmr_height = FMR_Y;
 
 static void fm_cancel_inline_rename();
 
+char *fm_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr(zh_cn, en_us);
+}
+
 void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
     switch (Type)
@@ -68,7 +73,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     }
 
     XWINDOW Winfo;
-    Winfo.title  = (char *)"文件管理器";
+    Winfo.title  = fm_tr("文件管理器", "File Manager");
     Winfo.width  = FMR_X;
     Winfo.height = FMR_Y;
     Winfo.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -88,19 +93,19 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     path_r = 0;  // 最早位置指针
 
     RightMenuItem rmi[7];
-    rmi[0].text = (char *)"新建文件夹";
+    rmi[0].text = fm_tr("新建文件夹", "New Folder");
     rmi[0].CRLid = FM_CMD_NEW_FOLDER;
-    rmi[1].text = (char *)"重命名";
+    rmi[1].text = fm_tr("重命名", "Rename");
     rmi[1].CRLid = FM_CMD_RENAME;
-    rmi[2].text = (char *)"删除";
+    rmi[2].text = fm_tr("删除", "Delete");
     rmi[2].CRLid = FM_CMD_DELETE;
-    rmi[3].text = (char *)"复制";
+    rmi[3].text = fm_tr("复制", "Copy");
     rmi[3].CRLid = FM_CMD_COPY;
-    rmi[4].text = (char *)"剪切";
+    rmi[4].text = fm_tr("剪切", "Cut");
     rmi[4].CRLid = FM_CMD_CUT;
-    rmi[5].text = (char *)"粘贴";
+    rmi[5].text = fm_tr("粘贴", "Paste");
     rmi[5].CRLid = FM_CMD_PASTE;
-    rmi[6].text = (char *)"属性";
+    rmi[6].text = fm_tr("属性", "Properties");
     rmi[6].CRLid = FM_CMD_PROPERTIES;
     xapi_RegisterRightButtonMenu(handle, rmi, 7);
 
@@ -248,23 +253,23 @@ static INT64 fm_create_empty_file(const char *path)
 
 static const char *fm_error_text(INT64 ret)
 {
-    if (ret == 0) return "操作成功。";
+    if (ret == 0) return fm_tr("操作成功。", "Operation completed.");
     if (ret < 0) ret = -ret;
     switch (ret)
     {
-    case ENOENT: return "路径不存在。";
-    case EACCES: return "权限不足。";
-    case EPERM: return "权限不足或文件系统拒绝操作。";
-    case EISDIR: return "目标是文件夹，不能按文件处理。";
-    case ENOTDIR: return "路径中的某一项不是文件夹。";
-    case ENOTEMPTY: return "文件夹不是空的。";
-    case EEXIST: return "目标已经存在。";
-    case ENOSPC: return "磁盘空间不足。";
-    case EROFS: return "目标文件系统是只读的。";
-    case EINVAL: return "输入的名称或路径无效。";
-    case ENAMETOOLONG: return "路径太长。";
-    case EIO: return "磁盘读写失败。";
-    default: return "文件系统返回了错误。";
+    case ENOENT: return fm_tr("路径不存在。", "Path does not exist.");
+    case EACCES: return fm_tr("权限不足。", "Permission denied.");
+    case EPERM: return fm_tr("权限不足或文件系统拒绝操作。", "Permission denied or file system rejected the operation.");
+    case EISDIR: return fm_tr("目标是文件夹，不能按文件处理。", "Target is a folder and cannot be handled as a file.");
+    case ENOTDIR: return fm_tr("路径中的某一项不是文件夹。", "A path component is not a folder.");
+    case ENOTEMPTY: return fm_tr("文件夹不是空的。", "Folder is not empty.");
+    case EEXIST: return fm_tr("目标已经存在。", "Target already exists.");
+    case ENOSPC: return fm_tr("磁盘空间不足。", "Not enough disk space.");
+    case EROFS: return fm_tr("目标文件系统是只读的。", "Target file system is read-only.");
+    case EINVAL: return fm_tr("输入的名称或路径无效。", "The name or path is invalid.");
+    case ENAMETOOLONG: return fm_tr("路径太长。", "Path is too long.");
+    case EIO: return fm_tr("磁盘读写失败。", "Disk read/write failed.");
+    default: return fm_tr("文件系统返回了错误。", "The file system returned an error.");
     }
 }
 
@@ -273,12 +278,12 @@ static bool fm_make_selected_path(char *out, int out_size, DirNode *out_node)
     DirNode selected_file;
     if (!fm_get_selected_file(&selected_file))
     {
-        fm_show_error("未选择项目", "请先选择一个文件或文件夹。");
+        fm_show_error(fm_tr("未选择项目", "No Item Selected"), fm_tr("请先选择一个文件或文件夹。", "Select a file or folder first."));
         return false;
     }
     if (!fm_join_path_checked(out, out_size, current_path, selected_file.filename))
     {
-        fm_show_error("路径错误", "文件路径过长或名称无效。");
+        fm_show_error(fm_tr("路径错误", "Path Error"), fm_tr("文件路径过长或名称无效。", "The file path is too long or invalid."));
         return false;
     }
     if (out_node != NULL) *out_node = selected_file;
@@ -313,9 +318,9 @@ static void fm_wait_modal()
 void fm_show_error(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? "错误" : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? "操作失败。" : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, "窗口会自动关闭。", 10, 0x777777ff);
+    fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y);
+    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail), 10, 0x333333ff);
+    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -323,9 +328,9 @@ void fm_show_error(const char *title, const char *detail)
 void fm_show_info(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? "提示" : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? "操作完成。" : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, "窗口会自动关闭。", 10, 0x777777ff);
+    fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y);
+    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail), 10, 0x333333ff);
+    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -333,7 +338,7 @@ void fm_show_info(const char *title, const char *detail)
 static void fm_show_progress(const char *title, const char *path, UINT64 done, UINT64 total)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? "正在处理" : title, 500, 140, &x, &y);
+    fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y);
     char line[512];
     snprintf(line, sizeof(line), "%s", path == NULL ? "" : path);
     xapi_DrawText(handle, x + 18, y + 48, line, 10, 0x333333ff);
@@ -350,7 +355,7 @@ static void fm_show_progress(const char *title, const char *path, UINT64 done, U
 
 static void fm_show_copy_progress(const char *path, UINT64 done, UINT64 total)
 {
-    fm_show_progress(g_clipboard_cut ? "正在移动" : "正在复制", path, done, total);
+    fm_show_progress(g_clipboard_cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), path, done, total);
 }
 
 static bool fm_select_file_by_name(const char *name)
@@ -384,7 +389,7 @@ static bool fm_start_inline_rename(const char *old_name)
 
     if (!fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), old_name))
     {
-        fm_show_error("重命名失败", "文件名太长。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("文件名太长。", "The file name is too long."));
         return false;
     }
 
@@ -395,7 +400,7 @@ static bool fm_start_inline_rename(const char *old_name)
     if (g_inline_rename_box == 0)
     {
         g_inline_rename_old_name[0] = '\0';
-        fm_show_error("重命名失败", "无法创建输入框。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("无法创建输入框。", "Could not create the input box."));
         return false;
     }
 
@@ -408,7 +413,7 @@ static void fm_rename_selected()
     DirNode selected_file;
     if (!fm_get_selected_file(&selected_file))
     {
-        fm_show_error("重命名失败", "请先选择一个文件或文件夹。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("请先选择一个文件或文件夹。", "Select a file or folder first."));
         return;
     }
 
@@ -425,7 +430,7 @@ static void fm_new_folder()
         snprintf(folder_name, sizeof(folder_name), "folder%d", i);
         if (!fm_join_path_checked(folder_path, sizeof(folder_path), current_path, folder_name))
         {
-            fm_show_error("新建文件夹失败", "路径太长或名称无效。");
+            fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("路径太长或名称无效。", "The path is too long or invalid."));
             return;
         }
         if (fm_path_exists(folder_path)) continue;
@@ -434,8 +439,8 @@ static void fm_new_folder()
         if (ret < 0)
         {
             char detail[256];
-            snprintf(detail, sizeof(detail), "%s 错误码：%lld", fm_error_text(ret), (long long)ret);
-            fm_show_error("新建文件夹失败", detail);
+            snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
+            fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), detail);
             return;
         }
 
@@ -448,7 +453,7 @@ static void fm_new_folder()
         return;
     }
 
-    fm_show_error("新建文件夹失败", "可用的默认文件夹名称已用完。");
+    fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("可用的默认文件夹名称已用完。", "No default folder name is available."));
 }
 
 static INT64 fm_copy_file(const char *src, const char *dst, UINT64 *done, UINT64 total)
@@ -563,41 +568,44 @@ void fm_copy_selected(bool cut)
     if (!fm_copy_string(g_clipboard_path, sizeof(g_clipboard_path), path) ||
         !fm_copy_string(g_clipboard_name, sizeof(g_clipboard_name), selected_file.filename))
     {
-        fm_show_error("无法记录剪贴板", "文件路径或名称过长。");
+        fm_show_error(fm_tr("无法记录剪贴板", "Clipboard Failed"), fm_tr("文件路径或名称过长。", "The file path or name is too long."));
         return;
     }
     g_clipboard_is_dir = selected_file.filetype == 1;
     g_clipboard_cut = cut;
-    fm_show_info(cut ? "已剪切" : "已复制", cut ? "已记录剪切项目，请到目标文件夹粘贴。" : "已记录复制项目，请到目标文件夹粘贴。");
+    fm_show_info(cut ? fm_tr("已剪切", "Cut") : fm_tr("已复制", "Copied"),
+                 cut ? fm_tr("已记录剪切项目，请到目标文件夹粘贴。", "Cut item recorded. Paste it in the target folder.")
+                     : fm_tr("已记录复制项目，请到目标文件夹粘贴。", "Copied item recorded. Paste it in the target folder."));
 }
 
 void fm_paste_clipboard()
 {
     if (g_clipboard_path[0] == '\0')
     {
-        fm_show_error("无法粘贴", "剪贴板中没有文件或文件夹。");
+        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("剪贴板中没有文件或文件夹。", "The clipboard has no file or folder."));
         return;
     }
 
     char dst[1024];
     if (!fm_join_path_checked(dst, sizeof(dst), current_path, g_clipboard_name))
     {
-        fm_show_error("无法粘贴", "目标路径过长或名称无效。");
+        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标路径过长或名称无效。", "The target path is too long or invalid."));
         return;
     }
     if (strcmp(g_clipboard_path, dst) == 0)
     {
-        fm_show_error("无法粘贴", "源路径和目标路径相同。");
+        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("源路径和目标路径相同。", "Source and target paths are the same."));
         return;
     }
     if (g_clipboard_is_dir && fm_is_path_prefix(current_path, g_clipboard_path))
     {
-        fm_show_error("无法粘贴", "不能把文件夹复制或移动到它自己的内部。");
+        fm_show_error(fm_tr("无法粘贴", "Paste Failed"),
+                      fm_tr("不能把文件夹复制或移动到它自己的内部。", "A folder cannot be copied or moved inside itself."));
         return;
     }
     if (fm_path_exists(dst))
     {
-        fm_show_error("无法粘贴", "目标位置已经存在同名项目。");
+        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标位置已经存在同名项目。", "An item with the same name already exists."));
         return;
     }
 
@@ -609,7 +617,7 @@ void fm_paste_clipboard()
         {
             UINT64 total = fm_tree_size(g_clipboard_path);
             UINT64 done = 0;
-            fm_show_progress("正在移动", g_clipboard_path, 0, total);
+            fm_show_progress(fm_tr("正在移动", "Moving"), g_clipboard_path, 0, total);
             ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
             if (ret >= 0) ret = fm_delete_tree(g_clipboard_path);
         }
@@ -624,15 +632,15 @@ void fm_paste_clipboard()
     {
         UINT64 total = fm_tree_size(g_clipboard_path);
         UINT64 done = 0;
-        fm_show_progress("正在复制", g_clipboard_path, 0, total);
+        fm_show_progress(fm_tr("正在复制", "Copying"), g_clipboard_path, 0, total);
         ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
     }
 
     if (ret < 0)
     {
         char detail[256];
-        snprintf(detail, sizeof(detail), "%s 错误码：%lld", fm_error_text(ret), (long long)ret);
-        fm_show_error("粘贴失败", detail);
+        snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
+        fm_show_error(fm_tr("粘贴失败", "Paste Failed"), detail);
     }
     else
     {
@@ -649,28 +657,29 @@ void fm_show_properties()
     memset(&st, 0, sizeof(st));
     if (stat(path, &st) != 0)
     {
-        fm_show_error("无法读取属性", "目标路径不存在或无法访问。");
+        fm_show_error(fm_tr("无法读取属性", "Properties Failed"), fm_tr("目标路径不存在或无法访问。", "The target path does not exist or cannot be accessed."));
         return;
     }
 
     int x, y;
-    fm_draw_modal_base("属性", 520, 246, &x, &y);
+    fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y);
     char line[640];
-    snprintf(line, sizeof(line), "名称：%s", selected_file.filename);
+    snprintf(line, sizeof(line), fm_tr("名称：%s", "Name: %s"), selected_file.filename);
     xapi_DrawText(handle, x + 18, y + 46, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "路径：%s", path);
+    snprintf(line, sizeof(line), fm_tr("路径：%s", "Path: %s"), path);
     xapi_DrawText(handle, x + 18, y + 70, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "类型：%s", S_ISDIR(st.st_mode) ? "文件夹" : "文件");
+    snprintf(line, sizeof(line), fm_tr("类型：%s", "Type: %s"),
+             S_ISDIR(st.st_mode) ? fm_tr("文件夹", "Folder") : fm_tr("文件", "File"));
     xapi_DrawText(handle, x + 18, y + 94, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "大小：%lld 字节", (long long)st.st_size);
+    snprintf(line, sizeof(line), fm_tr("大小：%lld 字节", "Size: %lld bytes"), (long long)st.st_size);
     xapi_DrawText(handle, x + 18, y + 118, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "权限：0%o", st.st_mode & 0777);
+    snprintf(line, sizeof(line), fm_tr("权限：0%o", "Mode: 0%o"), st.st_mode & 0777);
     xapi_DrawText(handle, x + 18, y + 142, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "修改时间：%lld", (long long)st.st_mtime);
+    snprintf(line, sizeof(line), fm_tr("修改时间：%lld", "Modified: %lld"), (long long)st.st_mtime);
     xapi_DrawText(handle, x + 18, y + 166, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), "创建/变更时间：%lld", (long long)st.st_ctime);
+    snprintf(line, sizeof(line), fm_tr("创建/变更时间：%lld", "Created/Changed: %lld"), (long long)st.st_ctime);
     xapi_DrawText(handle, x + 18, y + 190, line, 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 216, "窗口会自动关闭。", 10, 0x777777ff);
+    xapi_DrawText(handle, x + 18, y + 216, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -689,8 +698,8 @@ void process_crl(int CRLid)
         if (ret < 0)
         {
             char detail[256];
-            snprintf(detail, sizeof(detail), "%s 错误码：%lld", fm_error_text(ret), (long long)ret);
-            fm_show_error("删除失败", detail);
+            snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
+            fm_show_error(fm_tr("删除失败", "Delete Failed"), detail);
             return;
         }
 
@@ -713,7 +722,7 @@ void fm_finish_inline_rename()
     if (!fm_name_is_valid(new_name))
     {
         fm_cancel_inline_rename();
-        fm_show_error("重命名失败", "名称不能为空，且不能包含路径分隔符。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("名称不能为空，且不能包含路径分隔符。", "Name cannot be empty or contain path separators."));
         return;
     }
 
@@ -728,7 +737,7 @@ void fm_finish_inline_rename()
     if (!fm_join_path_checked(old_path, sizeof(old_path), current_path, g_inline_rename_old_name))
     {
         fm_cancel_inline_rename();
-        fm_show_error("重命名失败", "原路径太长或名称无效。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("原路径太长或名称无效。", "The original path is too long or invalid."));
         return;
     }
 
@@ -736,7 +745,7 @@ void fm_finish_inline_rename()
     if (!fm_join_path_checked(new_path, sizeof(new_path), current_path, new_name))
     {
         fm_cancel_inline_rename();
-        fm_show_error("重命名失败", "新路径太长或名称无效。");
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("新路径太长或名称无效。", "The new path is too long or invalid."));
         return;
     }
 
@@ -745,8 +754,8 @@ void fm_finish_inline_rename()
     if (ret < 0)
     {
         char detail[256];
-        snprintf(detail, sizeof(detail), "%s 错误码：%lld", fm_error_text(ret), (long long)ret);
-        fm_show_error("重命名失败", detail);
+        snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
+        fm_show_error(fm_tr("重命名失败", "Rename Failed"), detail);
         return;
     }
 

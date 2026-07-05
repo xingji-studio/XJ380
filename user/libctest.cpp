@@ -17,11 +17,11 @@ static void out(const char *s)
 static void expect(int cond, const char *name)
 {
     if (cond) {
-        out("ok ");
+        out("通过 ");
         out(name);
         out("\n");
     } else {
-        out("FAIL ");
+        out("失败 ");
         out(name);
         out("\n");
         g_failures++;
@@ -51,7 +51,7 @@ static int intcmp(const void *lhs, const void *rhs)
 
 static int libctest_main_impl()
 {
-    out("libctest: start\n");
+    out("libctest：开始\n");
 
     char mem[16];
     memset(mem, 'A', sizeof(mem));
@@ -182,14 +182,14 @@ static int libctest_main_impl()
     errno = ENOENT;
     expect(__errno_location() == &errno, "__errno_location");
     expect(same(strerror(errno), "No such file or directory"), "strerror");
-    perror("libctest perror sample");
+    perror("libctest perror 示例");
 
     if (g_failures == 0) {
-        out("libctest: done\n");
+        out("libctest：完成\n");
         return 0;
     }
 
-    out("libctest: failed\n");
+    out("libctest：失败\n");
     return 1;
 }
 

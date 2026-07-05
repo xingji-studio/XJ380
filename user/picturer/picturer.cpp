@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xj380_i18n.h>
 
 static HDLE picturer_handle;
 static char picturer_path[256];
@@ -75,7 +76,7 @@ static int picturer_main_impl(int argc, char *argv[], char *envp[])
     picturer_height = h;
 
     XWINDOW Winfo;
-    Winfo.title = (char *)"图片查看器";
+    Winfo.title = xj380_tr("图片查看器", "Image Viewer");
     Winfo.sets  = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     Winfo.width = w;
     Winfo.height = h;

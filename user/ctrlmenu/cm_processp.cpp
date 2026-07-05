@@ -29,6 +29,7 @@ void process_left_key(int x, int y)
             if (y > 242 && y < 272) { setting_cindex = 4; }
             if (y > 280 && y < 310) { setting_cindex = 5; }
             if (y > 318 && y < 348) { setting_cindex = 6; }
+            if (y > 356 && y < 386) { setting_cindex = 7; }
             draw_background_body();
         }
         else if (setting_cindex == 1)

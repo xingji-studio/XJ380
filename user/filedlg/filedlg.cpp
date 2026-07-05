@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xj380_i18n.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -34,14 +35,15 @@ static UINT64 g_mode = XAPI_FILE_DIALOG_OPEN;
 static bool g_need_redraw = true;
 static bool g_running = true;
 static bool g_accept = false;
+static int g_language = XJ380_LANGUAGE_ZH_CN;
 
-static char g_title[64] = "选择文件";
+static char g_title[64] = "";
 static char g_current_path[DLG_PATH_MAX] = "/";
 static char g_name_input[128] = {0};
 static int g_name_len = 0;
 static int g_scroll = 0;
 static int g_selected = -1;
-static char g_status[128] = "请选择文件";
+static char g_status[128] = "";
 
 static dialog_item_t g_items[DLG_MAX_ITEMS];
 static int g_item_count = 0;
@@ -49,11 +51,21 @@ static int g_item_count = 0;
 static int dlg_min(int a, int b) { return a < b ? a : b; }
 static int dlg_max(int a, int b) { return a > b ? a : b; }
 
+static char *dlg_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
+
 static void set_status(const char *text)
 {
     if (text == NULL) text = "";
     strncpy(g_status, text, sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
+}
+
+static void set_status_tr(const char *zh_cn, const char *en_us)
+{
+    set_status(dlg_tr(zh_cn, en_us));
 }
 
 static void set_name_input(const char *text)
@@ -123,7 +135,7 @@ static void reload_dir()
     if (g_mode != XAPI_FILE_DIALOG_SAVE) set_name_input("");
 
     if (dir == NULL) {
-        set_status("无法打开目录");
+        set_status_tr("无法打开目录", "Cannot open directory");
         g_need_redraw = true;
         return;
     }
@@ -138,7 +150,11 @@ static void reload_dir()
     }
     closedir(dir);
     sort_items();
-    set_status(g_mode == XAPI_FILE_DIALOG_SAVE ? "选择位置后可输入文件名保存" : "双击目录进入，单击文件选择");
+    if (g_mode == XAPI_FILE_DIALOG_SAVE) {
+        set_status_tr("选择位置后可输入文件名保存", "Choose a location, then enter a file name to save");
+    } else {
+        set_status_tr("双击目录进入，单击文件选择", "Double-click a folder to enter, click a file to select");
+    }
     g_need_redraw = true;
 }
 
@@ -163,7 +179,7 @@ static void accept_current()
 
     if (g_mode == XAPI_FILE_DIALOG_SAVE) {
         if (g_name_input[0] == '\0') {
-            set_status("请输入文件名");
+            set_status_tr("请输入文件名", "Enter a file name");
             g_need_redraw = true;
             return;
         }
@@ -173,7 +189,7 @@ static void accept_current()
     }
 
     if (g_selected < 0 || g_selected >= g_item_count || g_items[g_selected].is_dir) {
-        set_status("请选择文件");
+        set_status_tr("请选择文件", "Select a file");
         g_need_redraw = true;
         return;
     }
@@ -209,9 +225,13 @@ static void render_dialog()
     xapi_DeleteButton(g_handle, DLG_BTN_UP);
     xapi_DeleteButton(g_handle, DLG_BTN_OK);
     xapi_DeleteButton(g_handle, DLG_BTN_CANCEL);
-    xapi_Button(g_handle, DLG_BTN_UP, 12, 10, (char *)"上一级");
-    xapi_Button(g_handle, DLG_BTN_OK, (UINT64)g_width - 180, (UINT64)g_height - 44, (char *)(g_mode == XAPI_FILE_DIALOG_SAVE ? "保存" : "打开"));
-    xapi_ButtonEmp(g_handle, DLG_BTN_CANCEL, (UINT64)g_width - 92, (UINT64)g_height - 44, (char *)"取消");
+    xapi_Button(g_handle, DLG_BTN_UP, 12, 10, dlg_tr("上一级", "Up"));
+    xapi_Button(g_handle,
+                DLG_BTN_OK,
+                (UINT64)g_width - 180,
+                (UINT64)g_height - 44,
+                g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("保存", "Save") : dlg_tr("打开", "Open"));
+    xapi_ButtonEmp(g_handle, DLG_BTN_CANCEL, (UINT64)g_width - 92, (UINT64)g_height - 44, dlg_tr("取消", "Cancel"));
 
     xapi_DrawSWText(g_handle, 16, 46, g_title, 0xffffffff);
     xapi_DrawSWText(g_handle, 16, 68, g_current_path, 0xdcefefff);
@@ -226,11 +246,15 @@ static void render_dialog()
         int y = DLG_HEADER_H + 10 + (i - start) * DLG_ROW_H;
         if (i == g_selected) xapi_DrawRect(g_handle, 16, y - 1, (UINT32)g_width - 18, y + DLG_ROW_H - 2, 0xc7e0f4ff, true);
         char line[300];
-        snprintf(line, sizeof(line), "%s %s", g_items[i].is_dir ? "[DIR]" : "     ", g_items[i].name);
+        snprintf(line, sizeof(line), "%s %s", g_items[i].is_dir ? dlg_tr("[目录]", "[DIR]") : "      ", g_items[i].name);
         xapi_DrawSWText(g_handle, 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
     }
 
-    xapi_DrawSWText(g_handle, 16, (UINT32)g_height - 72, (char *)(g_mode == XAPI_FILE_DIALOG_SAVE ? "文件名:" : "已选:"), 0x3d405bff);
+    xapi_DrawSWText(g_handle,
+                    16,
+                    (UINT32)g_height - 72,
+                    g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("文件名:", "File name:") : dlg_tr("已选:", "Selected:"),
+                    0x3d405bff);
     xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xffffffff, true);
     xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xc8c1b5ff, false);
     xapi_DrawSWText(g_handle, 90, (UINT32)g_height - 72, g_name_input, 0x111111ff);
@@ -327,9 +351,16 @@ static int filedlg_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
+    g_language = xj380_read_language();
+
     if (argc > 1 && argv[1] != NULL) g_mode = (UINT64)atoi(argv[1]);
     if (argc > 2 && argv[2] != NULL && argv[2][0] != '\0') {
         strncpy(g_title, argv[2], sizeof(g_title) - 1);
+        g_title[sizeof(g_title) - 1] = '\0';
+    } else {
+        strncpy(g_title,
+                g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("保存文件", "Save File") : dlg_tr("选择文件", "Select File"),
+                sizeof(g_title) - 1);
         g_title[sizeof(g_title) - 1] = '\0';
     }
     if (argc > 3 && argv[3] != NULL && argv[3][0] != '\0') {

@@ -52,7 +52,7 @@ static int64_t raw_syscall(uint64_t nr,
 static void log_step(const char *name, bool ok)
 {
     char buf[96];
-    snprintf(buf, sizeof(buf), "sigtest: %s: %s\n", name, ok ? "PASS" : "FAIL");
+    snprintf(buf, sizeof(buf), "sigtest：%s：%s\n", name, ok ? "通过" : "失败");
     xapi_OutputSerial(buf);
 }
 
@@ -62,7 +62,7 @@ static bool expect_ret(const char *name, int64_t ret)
     if (!ok)
     {
         char buf[128];
-        snprintf(buf, sizeof(buf), "sigtest: %s failed ret=%lld\n", name, (long long)ret);
+        snprintf(buf, sizeof(buf), "sigtest：%s 失败 ret=%lld\n", name, (long long)ret);
         xapi_OutputSerial(buf);
     }
     log_step(name, ok);
@@ -75,7 +75,7 @@ static int sigtest_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
-    xapi_OutputSerial((char *)"sigtest: start\n");
+    xapi_OutputSerial((char *)"sigtest：开始\n");
 
     struct sigaction act;
     struct sigaction oldact;
@@ -175,7 +175,7 @@ static int sigtest_main_impl(int argc, char *argv[], char *envp[])
             char buf[160];
             snprintf(buf,
                      sizeof(buf),
-                     "sigtest: default action status waited=%d child=%llu status=0x%x code=%d\n",
+                     "sigtest：默认动作状态 waited=%d child=%llu status=0x%x code=%d\n",
                      waited,
                      (unsigned long long)child,
                      (unsigned int)status,
@@ -186,7 +186,7 @@ static int sigtest_main_impl(int argc, char *argv[], char *envp[])
         ok &= default_term;
     }
 
-    xapi_OutputSerial(ok ? (char *)"sigtest: PASS\n" : (char *)"sigtest: FAIL\n");
+    xapi_OutputSerial(ok ? (char *)"sigtest：通过\n" : (char *)"sigtest：失败\n");
     return ok ? 0 : 1;
 }
 

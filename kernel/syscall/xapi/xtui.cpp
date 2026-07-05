@@ -27,6 +27,7 @@
 #include <syscall/syscall.h>
 #include "../../build_settings.h"
 #include <user/runfile.h>
+#include <user/settings.h>
 #include <user/user.h>
 #include <errno.h>
 

@@ -240,12 +240,12 @@ static void paint_sidebar()
     if (width <= 0) return;
     xapi_DrawRect(handle, 0, 120, width, fmr_height - 1, 0xf8f8f8ff, true);
     xapi_DrawLine(handle, width, 120, width, fmr_height - 1, 0xd6d6d6ff);
-    xapi_DrawText(handle, 12, 124, "常用位置", 10, 0x333333ff);
-    paint_sidebar_item(0, "根目录", "/");
-    paint_sidebar_item(1, "用户", "/users");
-    paint_sidebar_item(2, "应用", "/apps");
-    paint_sidebar_item(3, "系统", "/system");
-    paint_sidebar_item(4, "磁盘/分区", "/dev");
+    xapi_DrawText(handle, 12, 124, fm_tr("常用位置", "Locations"), 10, 0x333333ff);
+    paint_sidebar_item(0, fm_tr("根目录", "Root"), "/");
+    paint_sidebar_item(1, fm_tr("用户", "Users"), "/users");
+    paint_sidebar_item(2, fm_tr("应用", "Apps"), "/apps");
+    paint_sidebar_item(3, fm_tr("系统", "System"), "/system");
+    paint_sidebar_item(4, fm_tr("磁盘/分区", "Disks"), "/dev");
 }
 
 void paint_fm_back()
@@ -289,7 +289,7 @@ void paint_item(int index, char *name, bool is_folder, int size, bool is_choosin
     {
         xapi_DrawFA(handle, left + 4, y + 2, 16, "folder-open");
         // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/folder.png");
-        xapi_DrawText(handle, fm_type_x(), y - 3, "文件夹", 10, 0x6d6d6dff);
+        xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("文件夹", "Folder"), 10, 0x6d6d6dff);
     }
     else
     {
@@ -299,32 +299,32 @@ void paint_item(int index, char *name, bool is_folder, int size, bool is_choosin
         {
             if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "可执行文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("可执行文件", "Executable"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "gear");
             }
             else if (strcmp("txt", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "文本文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("文本文件", "Text File"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file-lines");
             }
             else if (strcmp("png", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "PNG 图片文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("PNG 图片文件", "PNG Image"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file-image");
             }
             else if (strcmp("jpg", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "JPEG 图片文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("JPEG 图片文件", "JPEG Image"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file-image");
             }
             else if (strcmp("bmp", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "位图文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("位图文件", "Bitmap Image"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file-image");
             }
             else if (strcmp("svg", file_type) == 0)
             {
-                xapi_DrawText(handle, fm_type_x(), y - 3, "矢量图文件", 10, 0x6d6d6dff);
+                xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("矢量图文件", "Vector Image"), 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file-image");
             }
             else if (strcmp("md", file_type) == 0)
@@ -343,14 +343,14 @@ void paint_item(int index, char *name, bool is_folder, int size, bool is_choosin
                         goto type_is_found;
                     }
                 }
-                strcat(file_type, " 文件");
+                strcat(file_type, xj380_read_language() == XJ380_LANGUAGE_EN_US ? " file" : " 文件");
                 xapi_DrawText(handle, fm_type_x(), y - 3, file_type, 10, 0x6d6d6dff);
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file");
             }
         }
         else 
         {
-            xapi_DrawText(handle, fm_type_x(), y - 3, "未知类型文件", 10, 0x6d6d6dff);
+            xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("未知类型文件", "Unknown File"), 10, 0x6d6d6dff);
             xapi_DrawFA(handle, left + 6, y + 2, 12, "file");
             // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/unknowfile.png");
         }
@@ -429,16 +429,16 @@ void paint_dir(char *path)
     paint_sidebar();
     
     xapi_DrawLine(handle, 0, 141, fmr_width - 1, 141, 0xc4c4c4ff);
-    xapi_DrawText(handle, fm_list_left() + 12, 120, "文件名称", 10, 0x000000ff);
-    xapi_DrawText(handle, fm_type_x(), 120, "类型", 10, 0x000000ff);
-    xapi_DrawText(handle, fm_size_x(), 120, "大小", 10, 0x000000ff);
+    xapi_DrawText(handle, fm_list_left() + 12, 120, fm_tr("文件名称", "Name"), 10, 0x000000ff);
+    xapi_DrawText(handle, fm_type_x(), 120, fm_tr("类型", "Type"), 10, 0x000000ff);
+    xapi_DrawText(handle, fm_size_x(), 120, fm_tr("大小", "Size"), 10, 0x000000ff);
     UINT64 tmp_fmr_width = 0;
     UINT64 tmp_fmr_height = 0;
     xapi_GetWindowSize(handle, &tmp_fmr_width, &tmp_fmr_height);
     if (count == 0 || count == 404) 
     {
         // 不知道为什么居中会看起来偏右，那就往左偏一点吧（视觉错误这一块）
-        xapi_DrawText(handle, tmp_fmr_width / 2 - 32, 154, "空文件夹", 10, 0x6d6d6dff);
+        xapi_DrawText(handle, tmp_fmr_width / 2 - 32, 154, fm_tr("空文件夹", "Empty Folder"), 10, 0x6d6d6dff);
     }
 
     for (int i = file_count_base; i < ((file_count > visible_rows + file_count_base) ? visible_rows + file_count_base : file_count); i++)

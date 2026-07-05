@@ -21,6 +21,8 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         else if (hData == 2001) { change_clock_hour_offset(+1); }
         else if (hData == 2002) { change_clock_hour_offset(23); }
         else if (hData == 3000) { change_setting_background(); }
+        else if (hData == 5000) { change_settings_language(XJ380_LANGUAGE_ZH_CN); }
+        else if (hData == 5001) { change_settings_language(XJ380_LANGUAGE_EN_US); }
         else if (hData == 114514) { delete_input_box(false); }
         else if (hData == 114515) { delete_input_box(true); }
         break;
@@ -51,7 +53,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     }
 
     XWINDOW Winfo;
-    Winfo.title = (char *)"控制中心";
+    Winfo.title = xj380_tr("控制中心", "Control Center");
     Winfo.sets  = XWIN_FULL_SCR;  
     xapi_CreateWindow(&handle, &Winfo);
     xapi_GetWindowSize(handle, &win_width, &win_height);
@@ -128,24 +130,8 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
 
             if (charbox_input_complete != -1)
             {
-                UserInfo usif;
-                xapi_GetCurrentUser(&usif);
-                char runfile_path[256];
-                memset((void *)runfile_path, 0, 256);
-                strcat(runfile_path, "/users/");
-                strcat(runfile_path, usif.name);
-                strcat(runfile_path, "/settings.dat");
-                XFILE *f = xapi_OpenFile(runfile_path);
-                if (f) 
-                {
-                    SettingsDataFileFormat *sdff = (SettingsDataFileFormat *)f->buffer;
-
-                    strcpy(sdff->BackgroundFilePath, setting_apps_change_char_buffer);
-
-                    xapi_CloseFile(f);
-
-                    draw_background_body();
-                }
+                change_settings_background_path(setting_apps_change_char_buffer);
+                draw_background_body();
             }
             waiting_change_setting_background = false;
         }

@@ -80,7 +80,7 @@ extern "C" int fbtest_main_cpp(int, char **, char **)
     int fd = open("/dev/fb0", O_RDWR);
     if (fd < 0)
     {
-        out("fbtest: open failed\n");
+        out("fbtest：open 失败\n");
         return 1;
     }
 
@@ -88,7 +88,7 @@ extern "C" int fbtest_main_cpp(int, char **, char **)
     fb_var_screeninfo var{};
     if (ioctl(fd, FBIOGET_FSCREENINFO, &fix) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0)
     {
-        out("fbtest: ioctl failed\n");
+        out("fbtest：ioctl 失败\n");
         close(fd);
         return 1;
     }
@@ -96,7 +96,7 @@ extern "C" int fbtest_main_cpp(int, char **, char **)
     uint8_t *fb = (uint8_t *)mmap(nullptr, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fb == MAP_FAILED)
     {
-        out("fbtest: mmap failed\n");
+        out("fbtest：mmap 失败\n");
         close(fd);
         return 1;
     }
@@ -122,10 +122,10 @@ extern "C" int fbtest_main_cpp(int, char **, char **)
     var.yoffset = page * var.yres;
     if (ioctl(fd, FBIOPAN_DISPLAY, &var) < 0)
     {
-        out("fbtest: pan failed\n");
+        out("fbtest：pan 失败\n");
         return 1;
     }
 
-    out("fbtest: ok\n");
+    out("fbtest：通过\n");
     return 0;
 }

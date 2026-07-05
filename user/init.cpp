@@ -6,19 +6,19 @@ static int init_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
-    xapi_OutputSerial((char *)"init: start waitpid selftest\n");
+    xapi_OutputSerial((char *)"init：开始 waitpid 自检\n");
 
     int      status = -1;
     uint64_t pid    = fork();
     if ((int64_t)pid < 0)
     {
         char logbuf[128];
-        snprintf(logbuf, sizeof(logbuf), "waitpid-selftest: fork failed ret=%lld\n", (long long)(int64_t)pid);
+        snprintf(logbuf, sizeof(logbuf), "waitpid 自检：fork 失败 ret=%lld\n", (long long)(int64_t)pid);
         xapi_OutputSerial(logbuf);
     }
     else if (pid == 0)
     {
-        xapi_OutputSerial((char *)"waitpid-selftest: child exit 42\n");
+        xapi_OutputSerial((char *)"waitpid 自检：子进程退出 42\n");
         exit(42);
     }
     else
@@ -27,7 +27,7 @@ static int init_main_impl(int argc, char *argv[], char *envp[])
         char logbuf[160];
         snprintf(logbuf,
                  sizeof(logbuf),
-                 "waitpid-selftest: waited=%d expect=%llu status=0x%x exited=%d code=%d\n",
+                 "waitpid 自检：waited=%d expect=%llu status=0x%x exited=%d code=%d\n",
                  waited,
                  (unsigned long long)pid,
                  (unsigned int)status,
@@ -37,11 +37,11 @@ static int init_main_impl(int argc, char *argv[], char *envp[])
 
         if (waited == (int)pid && WIFEXITED(status) && WEXITSTATUS(status) == 42)
         {
-            xapi_OutputSerial((char *)"waitpid-selftest: PASS\n");
+            xapi_OutputSerial((char *)"waitpid 自检：通过\n");
         }
         else
         {
-            xapi_OutputSerial((char *)"waitpid-selftest: FAIL\n");
+            xapi_OutputSerial((char *)"waitpid 自检：失败\n");
         }
     }
     

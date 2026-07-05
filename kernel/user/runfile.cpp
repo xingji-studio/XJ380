@@ -26,6 +26,7 @@
 #include <task/pcb.h>
 #include <user/user.h>
 #include <user/runfile.h>
+#include <user/settings.h>
 
 extern UserInfo *current_user;
 
@@ -130,6 +131,7 @@ bool init_user_settings(const char *username)
 
     strcpy(file_data->BackgroundFilePath, "/system/resources/image/background2.png");
     file_data->ClockHourOffset = 8;
+    file_data->Language = XJ380_LANGUAGE_ZH_CN;
 
     return write_file_if_empty(settings_path, settings_data_buffer, sizeof(settings_data_buffer));
 }

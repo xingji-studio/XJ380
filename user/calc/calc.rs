@@ -4,6 +4,9 @@
 use core::ffi::{c_char, c_int};
 use core::panic::PanicInfo;
 
+#[path = "../rust_i18n.rs"]
+mod rust_i18n;
+
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
 
@@ -132,7 +135,7 @@ impl CalculatorState {
             b'*' => self.result = self.operand1 * self.operand2,
             b'/' => {
                 if self.operand2 == 0 {
-                    self.set_display_bytes(b"Error");
+                    self.set_display_bytes(tr_bytes("错误".as_bytes(), b"Error"));
                     self.is_new_operand = true;
                     return;
                 }
@@ -183,6 +186,7 @@ static mut STATE: CalculatorState = CalculatorState::new();
 static mut WINDOW_HANDLE: Hdl = 0;
 static mut CALC_WINDOW_WIDTH: i32 = 380;
 static mut CALC_WINDOW_HEIGHT: i32 = 480;
+static mut LANGUAGE: c_int = rust_i18n::XJ380_LANGUAGE_ZH_CN;
 
 fn cstr_len(buf: &[u8]) -> usize {
     let mut len = 0;
@@ -194,6 +198,18 @@ fn cstr_len(buf: &[u8]) -> usize {
 
 fn cstr_slice(buf: &[u8]) -> &[u8] {
     &buf[..cstr_len(buf)]
+}
+
+fn current_language() -> c_int {
+    unsafe { LANGUAGE }
+}
+
+fn tr_bytes(zh_cn: &'static [u8], en_us: &'static [u8]) -> &'static [u8] {
+    rust_i18n::tr_bytes_lang(current_language(), zh_cn, en_us)
+}
+
+fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
+    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
 }
 
 fn parse_i64(buf: &[u8]) -> i64 {
@@ -330,7 +346,14 @@ fn draw_calculator_interface(handle: Hdl) {
     let height = unsafe { CALC_WINDOW_HEIGHT };
     draw_rect(handle, 0, 0, width - 1, height - 1, COLOR_BACKGROUND, true);
 
-    draw_text(handle, ox + 120, oy + 10, c"Calculator".as_ptr() as *mut c_char, 20, COLOR_TEXT_DARK);
+    draw_text(
+        handle,
+        ox + 120,
+        oy + 10,
+        tr_cstr(c"计算器".as_ptr(), c"Calculator".as_ptr()),
+        20,
+        COLOR_TEXT_DARK,
+    );
     update_display(handle);
 
     draw_button(handle, 20, 110, c"C".as_ptr() as *mut c_char, COLOR_FUNCTION_BG, COLOR_TEXT_LIGHT);
@@ -465,11 +488,12 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c_char) -> c_int {
     unsafe {
         STATE.reset();
+        LANGUAGE = rust_i18n::read_language();
 
         let mut window = XWindow {
             width: 380,
             height: 480,
-            title: c"计算器".as_ptr() as *mut c_char,
+            title: tr_cstr(c"计算器".as_ptr(), c"Calculator".as_ptr()),
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
 

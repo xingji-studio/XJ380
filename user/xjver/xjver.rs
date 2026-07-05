@@ -4,6 +4,9 @@
 use core::ffi::{c_char, c_int};
 use core::panic::PanicInfo;
 
+#[path = "../rust_i18n.rs"]
+mod rust_i18n;
+
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
 
@@ -48,19 +51,28 @@ unsafe extern "C" {
 
 static mut WINDOW_HANDLE: Hdl = 0;
 static mut EXIT_REQUESTED: bool = false;
+static mut LANGUAGE: c_int = rust_i18n::XJ380_LANGUAGE_ZH_CN;
 
 static KERNEL_VERSION: &[u8] = include_bytes!("../../kernel/build_settings.h");
+
+fn current_language() -> c_int {
+    unsafe { LANGUAGE }
+}
+
+fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
+    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
+}
 
 fn draw_header(handle: Hdl) {
     unsafe {
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, 72, COLOR_BLUE, true);
         xapi_DrawRect(handle, 0, 68, WINDOW_WIDTH - 1, 72, COLOR_BLUE_DARK, true);
-        xapi_DrawText(handle, 24, 18, c"关于 XJ380".as_ptr() as *mut c_char, 24, 0xffffffff);
+        xapi_DrawText(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
         xapi_DrawText(
             handle,
             26,
             50,
-            c"XINGJI Desktop System".as_ptr() as *mut c_char,
+            tr_cstr(c"XINGJI 桌面系统".as_ptr(), c"XINGJI Desktop System".as_ptr()),
             11,
             0xeaf6ffff,
         );
@@ -134,14 +146,28 @@ fn draw_info(handle: Hdl) {
     copy_kernel_version(&mut kernel_version);
 
     unsafe {
-        xapi_DrawText(handle, 168, 98, c"XJ380 操作系统".as_ptr() as *mut c_char, 22, COLOR_TEXT);
+        xapi_DrawText(
+            handle,
+            168,
+            98,
+            tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr()),
+            22,
+            COLOR_TEXT,
+        );
         xapi_DrawText(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
 
         xapi_DrawRect(handle, 168, 172, 476, 173, COLOR_LINE, true);
-        xapi_DrawText(handle, 170, 194, c"内核版本".as_ptr() as *mut c_char, 11, COLOR_MUTED);
+        xapi_DrawText(handle, 170, 194, tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr()), 11, COLOR_MUTED);
         xapi_DrawText(handle, 252, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
-        xapi_DrawText(handle, 170, 222, c"系统类型".as_ptr() as *mut c_char, 11, COLOR_MUTED);
-        xapi_DrawText(handle, 252, 222, c"x64 操作系统，基于 x86_64 处理器".as_ptr() as *mut c_char, 11, COLOR_TEXT);
+        xapi_DrawText(handle, 170, 222, tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr()), 11, COLOR_MUTED);
+        xapi_DrawText(
+            handle,
+            252,
+            222,
+            tr_cstr(c"x64 操作系统，基于 x86_64 处理器".as_ptr(), c"x64 OS, x86_64 processor".as_ptr()),
+            11,
+            COLOR_TEXT,
+        );
 
         xapi_DrawText(
             handle,
@@ -155,12 +181,15 @@ fn draw_info(handle: Hdl) {
             handle,
             30,
             272,
-            c"本产品按原样提供，适用于 XJ380 桌面环境。".as_ptr() as *mut c_char,
+            tr_cstr(
+                c"本产品按原样提供，适用于 XJ380 桌面环境。".as_ptr(),
+                c"Provided as-is for the XJ380 desktop environment.".as_ptr(),
+            ),
             10,
             COLOR_MUTED,
         );
 
-        xapi_Button(handle, BUTTON_OK, 426, 312, c"确定".as_ptr() as *mut c_char);
+        xapi_Button(handle, BUTTON_OK, 426, 312, tr_cstr(c"确定".as_ptr(), c"OK".as_ptr()));
     }
 }
 
@@ -189,10 +218,11 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, _l_data: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c_char) -> c_int {
     unsafe {
+        LANGUAGE = rust_i18n::read_language();
         let mut window = XWindow {
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,
-            title: c"关于 XJ380".as_ptr() as *mut c_char,
+            title: tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()),
             sets: XWIN_NORMAL,
         };
 

@@ -5,6 +5,9 @@ use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use core::panic::PanicInfo;
 use core::ptr;
 
+#[path = "rust_i18n.rs"]
+mod rust_i18n;
+
 type SizeT = usize;
 type SSizeT = isize;
 type Hdl = u64;
@@ -246,6 +249,7 @@ static mut G_RESIZE_PENDING_WIDTH: i32 = BUSY_WIDTH;
 static mut G_RESIZE_PENDING_HEIGHT: i32 = BUSY_HEIGHT;
 static mut G_RESIZE_LAST_EVENT_NS: u64 = 0;
 static mut G_TERMINAL_PAINTED: bool = false;
+static mut G_LANGUAGE: c_int = rust_i18n::XJ380_LANGUAGE_ZH_CN;
 static mut ENV_USERNAME: [u8; 64] = [0; 64];
 static mut ENV_HOME: [u8; 104] = [0; 104];
 static mut ENV_USER: [u8; 80] = [0; 80];
@@ -311,6 +315,18 @@ unsafe extern "C" {
 
 fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn current_language() -> c_int {
+    unsafe { G_LANGUAGE }
+}
+
+fn tr_bytes(zh_cn: &'static [u8], en_us: &'static [u8]) -> &'static [u8] {
+    rust_i18n::tr_bytes_lang(current_language(), zh_cn, en_us)
+}
+
+fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
+    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
 }
 
 fn c_strlen(s: *const c_char) -> usize {
@@ -934,7 +950,10 @@ fn terminal_write_chunk(buf: *const c_char, len: i32, flush_damage: bool) -> boo
                 G_WINDOW,
                 TERM_LEFT_X as u32,
                 TERM_TOP_Y as u32,
-                c"busyterm: libvterm init failed".as_ptr() as *mut c_char,
+                tr_cstr(
+                    c"busyterm：libvterm 初始化失败".as_ptr(),
+                    c"busyterm: libvterm initialization failed".as_ptr(),
+                ),
                 COLOR_FG,
             );
             return true;
@@ -1180,11 +1199,18 @@ fn drain_pty_output() {
 fn write_spawn_error() {
     let mut msg = [0u8; 128];
     let mut pos = 0usize;
-    append_bytes(&mut msg, &mut pos, b"busyterm: failed to start shell at ");
+    append_bytes(
+        &mut msg,
+        &mut pos,
+        tr_bytes(
+            "busyterm：启动 Shell 失败，阶段 ".as_bytes(),
+            b"busyterm: failed to start Shell at stage ",
+        ),
+    );
     unsafe {
         append_cstr(&mut msg, &mut pos, G_SPAWN_STAGE);
     }
-    append_bytes(&mut msg, &mut pos, b" errno=");
+    append_bytes(&mut msg, &mut pos, tr_bytes(" 错误码=".as_bytes(), b" error="));
     unsafe {
         append_i32(&mut msg, &mut pos, G_SPAWN_ERROR);
     }
@@ -1195,10 +1221,11 @@ fn write_spawn_error() {
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int {
     unsafe {
+        G_LANGUAGE = rust_i18n::read_language();
         let mut win = XWindow {
             width: BUSY_WIDTH as u32,
             height: BUSY_HEIGHT as u32,
-            title: c"Terminal".as_ptr() as *mut c_char,
+            title: tr_cstr(c"终端".as_ptr(), c"Terminal".as_ptr()),
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
         xapi_CreateWindow(&raw mut G_WINDOW, &mut win);
@@ -1223,7 +1250,8 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
                 let mut status = 0;
                 if waitpid(G_CHILD_PID, &mut status, WNOHANG) == G_CHILD_PID {
                     G_CHILD_PID = -1;
-                    terminal_write(c"\n[shell exited]\n".as_ptr(), c"\n[shell exited]\n".to_bytes().len() as i32);
+                    let exited = tr_bytes("\n[Shell 已退出]\n".as_bytes(), b"\n[Shell exited]\n");
+                    terminal_write(exited.as_ptr() as *const c_char, exited.len() as i32);
                     xapi_RefreshWindow(G_WINDOW);
                     if G_PTY_MASTER >= 0 {
                         close(G_PTY_MASTER);

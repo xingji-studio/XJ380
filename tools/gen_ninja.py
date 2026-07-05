@@ -557,7 +557,20 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
-    targets.append(rust_gui_app(n, "xjver", "user/xjver/xjver.rs", Path("out/xjver/xjver.rs.o"), core_objs, start_obj, liballoc, rust_libs))
+    rust_i18n = ROOT / "user/rust_i18n.rs"
+    targets.append(
+        rust_gui_app(
+            n,
+            "xjver",
+            "user/xjver/xjver.rs",
+            Path("out/xjver/xjver.rs.o"),
+            core_objs,
+            start_obj,
+            liballoc,
+            rust_libs,
+            extra_inputs=[rust_i18n],
+        )
+    )
     targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
     # launcher.rs imports xapi_keys.rs as a Rust module.  Rustc discovers it at
     # compile time, but Ninja still needs it as an implicit input so key/window
@@ -572,10 +585,22 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs"],
+            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n],
         )
     )
-    targets.append(rust_gui_app(n, "calc", "user/calc/calc.rs", Path("out/calc/calc.rs.o"), core_objs, start_obj, liballoc, rust_libs))
+    targets.append(
+        rust_gui_app(
+            n,
+            "calc",
+            "user/calc/calc.rs",
+            Path("out/calc/calc.rs.o"),
+            core_objs,
+            start_obj,
+            liballoc,
+            rust_libs,
+            extra_inputs=[rust_i18n],
+        )
+    )
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "taskmgr", ["taskmgr/taskmgr.cpp"], "taskmgr", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "filedlg", ["filedlg/filedlg.cpp"], "filedlg", core_objs, liballoc, common_implicit))
@@ -618,6 +643,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
+            extra_inputs=[rust_i18n],
             link_inputs=libvterm_objs,
         )
     )
@@ -1222,6 +1248,7 @@ def main() -> None:
         "user/xjver/xjver.rs",
         "user/launcher/launcher.rs",
         "user/launcher/xapi_keys.rs",
+        "user/rust_i18n.rs",
         "user/elfrun/elfrun.cpp",
         "user/msgtest.cpp",
     ]

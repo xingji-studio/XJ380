@@ -120,7 +120,7 @@ static int run_external_command(char *cmd, char *args)
     int64_t pid = (int64_t)xapi_RunArgs(runfile_path, argv);
     if (pid < 0)
     {
-        print_to_console("run failed");
+        print_to_console_zh(shell_tr("运行失败", "Run failed"));
         return -1;
     }
     return (int)pid;
@@ -160,9 +160,12 @@ void check_command()
 
     if (strncmp("version", cmd, 7) == 0)
     {
-        print_to_console("XINGJI SpaceTerminal for XJ380 [Release Edition]");
-        print_to_console("Version 1.0.0 - 2026/10/4   Platform: Only for XJ380");
-        print_to_console("Copyright(C) XINGJI Interactive Software 2017-2025 All rights reserved.");
+        print_to_console_zh(shell_tr("XINGJI SpaceTerminal for XJ380 [正式版]",
+                                     "XINGJI SpaceTerminal for XJ380 [Release]"));
+        print_to_console_zh(shell_tr("版本 1.0.0 - 2026/10/4   平台：仅适用于 XJ380",
+                                     "Version 1.0.0 - 2026/10/4   Platform: XJ380 only"));
+        print_to_console_zh(shell_tr("版权所有(C) XINGJI Interactive Software 2017-2025。保留所有权利。",
+                                     "Copyright (C) XINGJI Interactive Software 2017-2025. All rights reserved."));
     }
     else if (strncmp("dir", cmd, 3) == 0 || strncmp("ls", cmd, 2) == 0) { print_dir(); }
     else if (strncmp("fork", cmd, 4) == 0)
@@ -174,8 +177,8 @@ void check_command()
     {
         if (args == NULL || *args == '\0')
         {
-            print_to_console("mkdir: missing operand");
-            print_to_console("Usage: mkdir [-p] directory_name");
+            print_to_console_zh(shell_tr("mkdir：缺少操作数", "mkdir: missing operand"));
+            print_to_console_zh(shell_tr("用法：mkdir [-p] 目录名", "Usage: mkdir [-p] directory"));
         }
         else
         {
@@ -194,8 +197,8 @@ void check_command()
     {
         if (args == NULL || *args == '\0')
         {
-            print_to_console("cat: missing operand");
-            print_to_console("Usage: cat filename");
+            print_to_console_zh(shell_tr("cat：缺少操作数", "cat: missing operand"));
+            print_to_console_zh(shell_tr("用法：cat 文件名", "Usage: cat file"));
         }
         else
         {
@@ -206,8 +209,8 @@ void check_command()
     {
         if (args == NULL || *args == '\0')
         {
-            print_to_console("touch: missing operand");
-            print_to_console("Usage: touch filename");
+            print_to_console_zh(shell_tr("touch：缺少操作数", "touch: missing operand"));
+            print_to_console_zh(shell_tr("用法：touch 文件名", "Usage: touch file"));
         }
         else
         {
@@ -218,8 +221,8 @@ void check_command()
     {
         if (args == NULL || *args == '\0')
         {
-            print_to_console("rm: missing operand");
-            print_to_console("Usage: rm filename");
+            print_to_console_zh(shell_tr("rm：缺少操作数", "rm: missing operand"));
+            print_to_console_zh(shell_tr("用法：rm 文件名", "Usage: rm file"));
         }
         else
         {
@@ -247,8 +250,8 @@ void check_command()
 
         if (src == NULL || dst == NULL || *dst == '\0')
         {
-            print_to_console("cp: missing operand");
-            print_to_console("Usage: cp source destination");
+            print_to_console_zh(shell_tr("cp：缺少操作数", "cp: missing operand"));
+            print_to_console_zh(shell_tr("用法：cp 源 目标", "Usage: cp source target"));
         }
         else
         {
@@ -278,7 +281,7 @@ void check_command()
         // if (src == NULL || dst == NULL || *dst == '\0')
         // {
         //     print_to_console("mv: missing operand");
-        //     print_to_console("Usage: mv source destination");
+        //     print_to_console_zh("用法：mv 源 目标");
         // }
         // else
         // {
@@ -295,7 +298,7 @@ void check_command()
         if ((int64_t)pid < 0)
         {
             should_paint_prompt = true;
-            print_to_console("taskmgr: failed to start process");
+            print_to_console_zh(shell_tr("taskmgr：启动进程失败", "taskmgr: failed to start process"));
         }
         else if (pid == 0)
         {
@@ -355,13 +358,16 @@ void check_command()
         if ((int64_t)pid < 0)
         {
             should_paint_prompt = true;
-            print_to_console("nut: failed to start process");
+            print_to_console_zh(shell_tr("nut：启动进程失败", "nut: failed to start process"));
         }
         else if (pid == 0)
         {
             uint64_t exec_ret = xapi_Execve("/apps/builtin/nut.elf", nut_argv, NULL);
             char     nut_log[128];
-            snprintf(nut_log, sizeof(nut_log), "nut: execve failed ret=%d", (int)((int64_t)exec_ret));
+            snprintf(nut_log,
+                     sizeof(nut_log),
+                     shell_tr("nut：execve 失败 ret=%d", "nut: execve failed ret=%d"),
+                     (int)((int64_t)exec_ret));
             xapi_OutputSerial(nut_log);
             print_to_console(nut_log);
             exit(127);
@@ -374,22 +380,23 @@ void check_command()
     }
     else if (strncmp("help", cmd, 4) == 0)
     {
-        print_to_console("Available commands:");
-        print_to_console("  ls, dir     - List directory contents");
-        print_to_console("  cd          - Change directory");
-        print_to_console("  pwd         - Print working directory");
-        print_to_console("  mkdir       - Create directory");
-        print_to_console("  touch       - Create empty file");
-        print_to_console("  cat         - Print file content");
-        print_to_console("  rm          - Remove file or directory");
-        print_to_console("  cp          - Copy file");
-        print_to_console("  mv          - Move/rename file");
-        print_to_console("  clear       - Clear screen");
-        print_to_console("  version     - Show version information");
-        print_to_console("  help        - Show this help");
-        print_to_console("  edit        - Edit file");
-        print_to_console("  taskmgr     - Open task manager");
-        print_to_console("  <program> [args...] - Run executable with arguments");
+        print_to_console_zh(shell_tr("可用命令：", "Available commands:"));
+        print_to_console_zh(shell_tr("  ls, dir     - 列出目录内容", "  ls, dir     - List directory contents"));
+        print_to_console_zh(shell_tr("  cd          - 切换目录", "  cd          - Change directory"));
+        print_to_console_zh(shell_tr("  pwd         - 显示当前目录", "  pwd         - Show current directory"));
+        print_to_console_zh(shell_tr("  mkdir       - 创建目录", "  mkdir       - Create a directory"));
+        print_to_console_zh(shell_tr("  touch       - 创建空文件", "  touch       - Create an empty file"));
+        print_to_console_zh(shell_tr("  cat         - 显示文件内容", "  cat         - Print file contents"));
+        print_to_console_zh(shell_tr("  rm          - 删除文件或目录", "  rm          - Remove a file or directory"));
+        print_to_console_zh(shell_tr("  cp          - 复制文件", "  cp          - Copy a file"));
+        print_to_console_zh(shell_tr("  mv          - 移动/重命名文件", "  mv          - Move or rename a file"));
+        print_to_console_zh(shell_tr("  clear       - 清屏", "  clear       - Clear the screen"));
+        print_to_console_zh(shell_tr("  version     - 显示版本信息", "  version     - Show version information"));
+        print_to_console_zh(shell_tr("  help        - 显示此帮助", "  help        - Show this help"));
+        print_to_console_zh(shell_tr("  edit        - 编辑文件", "  edit        - Edit a file"));
+        print_to_console_zh(shell_tr("  taskmgr     - 打开任务管理器", "  taskmgr     - Open Task Manager"));
+        print_to_console_zh(shell_tr("  <程序> [参数...] - 带参数运行可执行文件",
+                                     "  <program> [args...] - Run an executable with arguments"));
     }
     else if (strncmp("../", cmd, 3) == 0) { change_directory(cmd); }
     else if (strncmp("edit", cmd, 4) == 0)
@@ -409,12 +416,12 @@ void check_command()
         print_to_console(version_info);
     }else if(strncmp("RP++", cmd, 4)==0)
     {
-        print_to_console("Your RP: ");
+        print_to_console_zh(shell_tr("你的 RP：", "Your RP:"));
         rp++;
         char buf[1024];
         uint64_to_string(rp,buf,sizeof(buf));
         print_to_console(buf);
-        print_to_console_zh(" 祝你2026 CSP J/S 一等奖!\n");
+        print_to_console_zh(shell_tr(" 祝你2026 CSP J/S 一等奖!\n", " Good luck with 2026 CSP J/S!\n"));
     }
     else
     {
@@ -432,7 +439,7 @@ void check_command()
             if ((int64_t)pid < 0)
             {
                 should_paint_prompt = true;
-                print_to_console("run: failed to start process");
+                print_to_console_zh(shell_tr("run：启动进程失败", "run: failed to start process"));
             }
             else if (pid == 0)
             {
@@ -452,8 +459,9 @@ void check_command()
         }
         else if (p_inbuf > 0)
         {
-            print_to_console_zh("不存在的命令或路径。请检查您的输入是否有误并再试一次。");
-            print_to_console("Bad command. Please check your command and try again.");
+            print_to_console_zh(shell_tr("不存在的命令或路径。请检查您的输入是否有误并再试一次。",
+                                         "No such command or path. Check your input and try again."));
+            print_to_console_zh(shell_tr("错误命令。请检查后重试。", "Invalid command. Check it and try again."));
         }
     }
 

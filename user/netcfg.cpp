@@ -1,5 +1,6 @@
 #include <libsys.h>
 #include <x3api.h>
+#include <xj380_i18n.h>
 
 static const int      NETCFG_WIDTH             = 760;
 static const int      NETCFG_HEIGHT            = 540;
@@ -33,7 +34,7 @@ static bool          g_need_redraw          = true;
 static int           g_startup_submit_guard = NETCFG_STARTUP_GUARD;
 static char          g_input[256]           = "auto";
 static int           g_input_len            = 4;
-static char          g_status[128]          = "Ready";
+static char          g_status[128]          = "就绪";
 static netcfg_line_t g_status_lines[NETCFG_MAX_STATUS_LINES];
 static int           g_status_line_count    = 0;
 static netcfg_line_t g_log_lines[NETCFG_MAX_LOG_LINES];
@@ -43,6 +44,12 @@ static int           g_log_scroll_top       = 0;
 static int           g_last_mouse_y         = 0;
 static UINT64        g_width                = NETCFG_WIDTH;
 static UINT64        g_height               = NETCFG_HEIGHT;
+static int           g_language             = XJ380_LANGUAGE_ZH_CN;
+
+static char *netcfg_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
 
 static int netcfg_log_panel_top(void)
 {
@@ -219,6 +226,11 @@ static void netcfg_set_status(const char *text)
     g_need_redraw                  = true;
 }
 
+static void netcfg_set_status_tr(const char *zh_cn, const char *en_us)
+{
+    netcfg_set_status(netcfg_tr(zh_cn, en_us));
+}
+
 static void netcfg_append_log(const char *text, uint32_t color)
 {
     if (text == NULL) {
@@ -340,9 +352,11 @@ static void netcfg_refresh_status(void)
     int got = netcfg_read_text_file(status_path, buffer, sizeof(buffer));
     if (got <= 0) {
         netcfg_append_visual_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES,
-                                  "Failed to read /run/NetworkManager/status", NETCFG_COLOR_ERROR);
+                                  netcfg_tr("读取 /run/NetworkManager/status 失败",
+                                            "Failed to read /run/NetworkManager/status"),
+                                  NETCFG_COLOR_ERROR);
         g_status_scroll_top = 0;
-        netcfg_set_status("status read failed");
+        netcfg_set_status_tr("读取状态失败", "Status read failed");
         return;
     }
 
@@ -368,11 +382,12 @@ static void netcfg_refresh_status(void)
 
     g_status_scroll_top = 0;
     netcfg_clamp_status_scroll();
-    netcfg_set_status("status refreshed");
+    netcfg_set_status_tr("状态已刷新", "Status refreshed");
 }
 
 static void netcfg_render_window(void)
 {
+    g_language = xj380_read_language();
     char header_status[NETCFG_LINE_LENGTH];
     char input_view[NETCFG_LINE_LENGTH];
     xapi_GetWindowSize(g_window, &g_width, &g_height);
@@ -393,18 +408,18 @@ static void netcfg_render_window(void)
     xapi_DrawRect(g_window, 12, log_top, (UINT32)g_width - 13, log_bottom, 0xd3d8deff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd9d9d9ff, false);
 
-    xapi_DrawSWText(g_window, 16, 12, (char *)"Network Config", 0xffffffff);
+    xapi_DrawSWText(g_window, 16, 12, netcfg_tr("网络配置", "Network Config"), 0xffffffff);
     xapi_DrawSWText(g_window, 164, 12, header_status, NETCFG_COLOR_STATUS);
-    xapi_DrawSWText(g_window, (UINT32)g_width - 204, 12, (char *)"Wheel: panel scroll", 0xcfe8e6ff);
+    xapi_DrawSWText(g_window, (UINT32)g_width - 204, 12, netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
 
-    xapi_DrawSWText(g_window, 18, 56, (char *)"Commands:", NETCFG_COLOR_MUTED);
+    xapi_DrawSWText(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
     xapi_DrawSWText(g_window, 118, 56, (char *)"auto", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 88, (char *)"dns <ip|auto>    refresh", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 470, 56, (char *)"Status file", NETCFG_COLOR_MUTED);
+    xapi_DrawSWText(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
     xapi_DrawSWText(g_window, 470, 72, (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 116, (char *)"Live network state", NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 18, log_top - 16, (char *)"Recent operations", NETCFG_COLOR_MUTED);
+    xapi_DrawSWText(g_window, 18, 116, netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
+    xapi_DrawSWText(g_window, 18, log_top - 16, netcfg_tr("最近操作", "Recent Activity"), NETCFG_COLOR_MUTED);
 
     netcfg_clamp_status_scroll();
     netcfg_clamp_log_scroll();
@@ -421,7 +436,7 @@ static void netcfg_render_window(void)
                         g_log_lines[i].text, g_log_lines[i].color);
     }
 
-    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, (char *)"Input:", NETCFG_COLOR_MUTED);
+    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, netcfg_tr("输入:", "Input:"), NETCFG_COLOR_MUTED);
     xapi_DrawSWText(g_window, 74, (UINT32)g_height - 56, input_view, NETCFG_COLOR_TEXT);
     xapi_RefreshWindow(g_window);
     g_need_redraw = false;
@@ -437,44 +452,46 @@ static void netcfg_apply_command(void)
 
     char *verb = strtok(command, " ");
     if (verb == NULL) {
-        netcfg_set_status("empty command");
-        netcfg_append_log("Command is empty.", NETCFG_COLOR_ERROR);
+        netcfg_set_status_tr("命令为空", "Command is empty");
+        netcfg_append_log(netcfg_tr("命令为空。", "Command is empty."), NETCFG_COLOR_ERROR);
         return;
     }
 
     if (strcmp(verb, "refresh") == 0) {
         netcfg_refresh_status();
-        netcfg_append_log("Refreshed network status.", NETCFG_COLOR_LOG);
+        netcfg_append_log(netcfg_tr("已刷新网络状态。", "Network status refreshed."), NETCFG_COLOR_LOG);
         return;
     }
 
     if (strcmp(verb, "auto") == 0) {
         if (netcfg_write_text_file(ipv4_path, "method=auto\n") < 0) {
-            netcfg_set_status("apply failed");
-            netcfg_append_log("Failed to enable DHCP.", NETCFG_COLOR_ERROR);
+            netcfg_set_status_tr("应用失败", "Apply failed");
+            netcfg_append_log(netcfg_tr("启用 DHCP 失败。", "Failed to enable DHCP."), NETCFG_COLOR_ERROR);
             return;
         }
         netcfg_refresh_status();
-        netcfg_set_status("dhcp enabled");
-        netcfg_append_log("IPv4 method switched to DHCP.", NETCFG_COLOR_LOG);
+        netcfg_set_status_tr("DHCP 已启用", "DHCP enabled");
+        netcfg_append_log(netcfg_tr("IPv4 已切换为 DHCP。", "IPv4 switched to DHCP."), NETCFG_COLOR_LOG);
         return;
     }
 
     if (strcmp(verb, "dns") == 0) {
         char *dns = strtok(NULL, " ");
         if (dns == NULL) {
-            netcfg_set_status("bad dns command");
-            netcfg_append_log("Usage: dns <ip|auto|ali|ali2>", NETCFG_COLOR_ERROR);
+            netcfg_set_status_tr("DNS 命令无效", "Invalid DNS command");
+            netcfg_append_log("用法: dns <ip|auto|ali|ali2>", NETCFG_COLOR_ERROR);
             return;
         }
         if (netcfg_apply_dns_value(dns) < 0) {
-            netcfg_set_status("dns apply failed");
-            netcfg_append_log("Failed to update DNS server. Try: dns ali", NETCFG_COLOR_ERROR);
+            netcfg_set_status_tr("DNS 应用失败", "DNS apply failed");
+            netcfg_append_log(netcfg_tr("更新 DNS 服务器失败。可尝试：dns ali",
+                                        "Failed to update DNS server. Try: dns ali"),
+                              NETCFG_COLOR_ERROR);
             return;
         }
         netcfg_refresh_status();
-        netcfg_set_status("dns updated");
-        netcfg_append_log("DNS server updated.", NETCFG_COLOR_LOG);
+        netcfg_set_status_tr("DNS 已更新", "DNS updated");
+        netcfg_append_log(netcfg_tr("DNS 服务器已更新。", "DNS server updated."), NETCFG_COLOR_LOG);
         return;
     }
 
@@ -484,8 +501,8 @@ static void netcfg_apply_command(void)
         char *gw   = strtok(NULL, " ");
         char *dns  = strtok(NULL, " ");
         if (ip == NULL || mask == NULL || gw == NULL) {
-            netcfg_set_status("bad manual command");
-            netcfg_append_log("Usage: manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_ERROR);
+            netcfg_set_status_tr("手动配置命令无效", "Invalid manual command");
+            netcfg_append_log("用法: manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_ERROR);
             return;
         }
 
@@ -497,28 +514,30 @@ static void netcfg_apply_command(void)
                  "gateway=%s\n",
                  ip, mask, gw);
         if (netcfg_write_text_file(ipv4_path, ipv4_text) < 0) {
-            netcfg_set_status("manual apply failed");
-            netcfg_append_log("Failed to apply manual IPv4 config.", NETCFG_COLOR_ERROR);
+            netcfg_set_status_tr("手动配置失败", "Manual config failed");
+            netcfg_append_log(netcfg_tr("应用手动 IPv4 配置失败。", "Failed to apply manual IPv4 config."),
+                              NETCFG_COLOR_ERROR);
             return;
         }
 
         if (dns != NULL) {
             if (netcfg_apply_dns_value(dns) < 0) {
-                netcfg_set_status("dns apply failed");
-                netcfg_append_log("IPv4 applied, but DNS update failed.", NETCFG_COLOR_ERROR);
+                netcfg_set_status_tr("DNS 应用失败", "DNS apply failed");
+                netcfg_append_log(netcfg_tr("IPv4 已应用，但 DNS 更新失败。", "IPv4 was applied, but DNS update failed."),
+                                  NETCFG_COLOR_ERROR);
                 netcfg_refresh_status();
                 return;
             }
         }
 
         netcfg_refresh_status();
-        netcfg_set_status("manual ipv4 applied");
-        netcfg_append_log("Manual IPv4 config applied.", NETCFG_COLOR_LOG);
+        netcfg_set_status_tr("手动 IPv4 已应用", "Manual IPv4 applied");
+        netcfg_append_log(netcfg_tr("手动 IPv4 配置已应用。", "Manual IPv4 config applied."), NETCFG_COLOR_LOG);
         return;
     }
 
-    netcfg_set_status("unknown command");
-    netcfg_append_log("Unknown command.", NETCFG_COLOR_ERROR);
+    netcfg_set_status_tr("未知命令", "Unknown command");
+    netcfg_append_log(netcfg_tr("未知命令。", "Unknown command."), NETCFG_COLOR_ERROR);
 }
 
 static void netcfg_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
@@ -576,7 +595,9 @@ static int netcfg_main_impl(int argc, char *argv[], char *envp[])
     (void)envp;
 
     XWINDOW window;
-    window.title  = (char *)"Network Config";
+    g_language = xj380_read_language();
+    netcfg_set_status_tr("就绪", "Ready");
+    window.title  = netcfg_tr("网络配置", "Network Config");
     window.width  = NETCFG_WIDTH;
     window.height = NETCFG_HEIGHT;
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -586,8 +607,10 @@ static int netcfg_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_window, netcfg_message_proc);
     netcfg_log_serial((char *)"netcfg: window created\n");
 
-    netcfg_append_log("Ready. Press Enter to apply the current command.", NETCFG_COLOR_LOG);
-    netcfg_append_log("DNS shortcuts: dns ali / dns ali2", NETCFG_COLOR_LOG);
+    netcfg_append_log(netcfg_tr("就绪。按 Enter 应用当前命令。", "Ready. Press Enter to apply the current command."),
+                      NETCFG_COLOR_LOG);
+    netcfg_append_log(netcfg_tr("DNS 快捷命令：dns ali / dns ali2", "DNS shortcuts: dns ali / dns ali2"),
+                      NETCFG_COLOR_LOG);
     netcfg_refresh_status();
     netcfg_render_window();
 

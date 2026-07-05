@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../xapi/include/x3api.h"
+#include <xj380_i18n.h>
+
 extern HDLE handle;
 extern int  cur_x;
 extern int  cur_y;
@@ -21,6 +23,7 @@ extern bool putchar_lock;
 extern bool paint_cursor_lock;
 extern bool shell_prompt_pending;
 extern int shell_running_external_pid;
+extern int shell_language;
 
 #define TML_X 720
 #define TML_Y 405
@@ -33,6 +36,8 @@ void print_dir();
 
 void print_to_console(char *str);
 void print_to_console_zh(char *str);
+char *shell_tr(const char *zh_cn, const char *en_us);
+void shell_init_language();
 void putchar_at_cur(char *ch);
 void paint_arrow_sign(int sx, int sy);
 void hide_terminal_cursor(bool refresh);
