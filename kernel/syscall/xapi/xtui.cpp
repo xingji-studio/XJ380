@@ -331,10 +331,6 @@ void do_xapi_OutputSerial(char *str)
 {
     char *kstr = NULL;
     if (xapi_copy_string_from_user(&kstr, str, XAPI_USER_STRING_MAX) < 0) return;
-    tcb_t task = get_current_task();
-    write_serial_fmt("[xapi-serial task=%s ptr=0x%llx] ",
-                     task != NULL ? task->name : "<none>",
-                     (unsigned long long)(uint64_t)str);
     write_serial_string(kstr);
     free(kstr);
 }

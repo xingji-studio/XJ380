@@ -1,52 +1,59 @@
 #include "./xapi/include/x3api.h"
 
+static int spawn_exec(char *path, char *const argv[])
+{
+    uint64_t pid = fork();
+    if ((int64_t)pid < 0)
+    {
+        char logbuf[192];
+        snprintf(logbuf, sizeof(logbuf), "init: fork failed path=%s ret=%lld\n", path, (long long)(int64_t)pid);
+        xapi_OutputSerial(logbuf);
+        return -1;
+    }
+    if (pid == 0)
+    {
+        execve(path, argv, NULL);
+        {
+            char logbuf[192];
+            snprintf(logbuf, sizeof(logbuf), "init: execve failed path=%s errno=%d\n", path, errno);
+            xapi_OutputSerial(logbuf);
+        }
+        exit(127);
+    }
+    return (int)pid;
+}
+
 static int init_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)argc;
     (void)argv;
     (void)envp;
 
-    xapi_OutputSerial((char *)"init: start waitpid selftest\n");
+    char *gslogd_argv[] = {
+        (char *)"gslogd",
+        (char *)"-s",
+        (char *)"/run/gslog.sock",
+        (char *)"-f",
+        (char *)"/var/log/gslog.log",
+        NULL,
+    };
+    if (spawn_exec((char *)"/apps/gslogd", gslogd_argv) < 0) return 1;
 
-    int      status = -1;
-    uint64_t pid    = fork();
-    if ((int64_t)pid < 0)
-    {
-        char logbuf[128];
-        snprintf(logbuf, sizeof(logbuf), "waitpid-selftest: fork failed ret=%lld\n", (long long)(int64_t)pid);
-        xapi_OutputSerial(logbuf);
-    }
-    else if (pid == 0)
-    {
-        xapi_OutputSerial((char *)"waitpid-selftest: child exit 42\n");
-        exit(42);
-    }
-    else
-    {
-        int  waited = waitpid((int)pid, &status, 0);
-        char logbuf[160];
-        snprintf(logbuf,
-                 sizeof(logbuf),
-                 "waitpid-selftest: waited=%d expect=%llu status=0x%x exited=%d code=%d\n",
-                 waited,
-                 (unsigned long long)pid,
-                 (unsigned int)status,
-                 WIFEXITED(status),
-                 WEXITSTATUS(status));
-        xapi_OutputSerial(logbuf);
+    sleep(1);
 
-        if (waited == (int)pid && WIFEXITED(status) && WEXITSTATUS(status) == 42)
-        {
-            xapi_OutputSerial((char *)"waitpid-selftest: PASS\n");
-        }
-        else
-        {
-            xapi_OutputSerial((char *)"waitpid-selftest: FAIL\n");
-        }
-    }
-    
-    while(1)__asm__ __volatile__("pause");
-    return -1;
+    char *gsmand_argv[] = {
+        (char *)"gsmand",
+        (char *)"-c",
+        (char *)"/etc/gsman/services",
+        (char *)"-s",
+        (char *)"/run/gsman.sock",
+        (char *)"-L",
+        (char *)"/run/gslog.sock",
+        NULL,
+    };
+    if (spawn_exec((char *)"/apps/gsmand", gsmand_argv) < 0) return 1;
+
+    return 0;
 }
 
 extern "C" int init_main_cpp(int argc, char *argv[], char *envp[]) asm("_Z4mainiPPcS0_");

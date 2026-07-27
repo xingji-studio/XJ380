@@ -157,20 +157,6 @@ static const char *debug_syscall_name(uint64_t nr)
     }
 }
 
-static bool debug_trace_xbps_task()
-{
-    tcb_t task = get_current_task();
-    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
-    return strstr(task->name, "xbps") != NULL || strstr(task->parent_group->name, "xbps") != NULL;
-}
-
-static bool debug_trace_grep_task()
-{
-    tcb_t task = get_current_task();
-    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
-    return strstr(task->name, "grep") != NULL || strstr(task->parent_group->name, "grep") != NULL;
-}
-
 void init_syscall()
 {
     uint64_t efer;
@@ -233,21 +219,6 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     }
 
     uint64_t syscall_number = regs->rax;
-    bool trace_grep = debug_trace_grep_task();
-    if (trace_grep)
-    {
-        write_serial_fmt("[DEBUG-grep-syscall] enter task=%s nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx rip=%llx\n",
-                         syscall_task != NULL ? syscall_task->name : "?",
-                         syscall_number,
-                         debug_syscall_name(syscall_number),
-                         regs->rdi,
-                         regs->rsi,
-                         regs->rdx,
-                         regs->r10,
-                         regs->r8,
-                         regs->rip);
-    }
-
     switch (syscall_number)
     {
 
@@ -290,6 +261,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_ACCEPT:
         regs->rax =
             (uint64_t)sys_accept(regs->rdi, (struct sockaddr *)regs->rsi, (socklen_t *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_ACCEPT4:
+        regs->rax =
+            (uint64_t)sys_accept4(regs->rdi, (struct sockaddr *)regs->rsi, (socklen_t *)regs->rdx, regs->r10, 0, 0, regs);
         break;
     case SYS_SENDTO:
         regs->rax = (uint64_t)sys_sendto(regs->rdi, (const void *)regs->rsi, regs->rdx, regs->r10,
@@ -772,29 +747,6 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         write_serial_dec(syscall_number);
         write_serial_string("\n");
         break;
-    }
-    if (debug_trace_xbps_task() && (int64_t)regs->rax < 0)
-    {
-        tcb_t task = get_current_task();
-        write_serial_fmt("[DEBUG-xbps-syscall] task=%s nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx ret=%lld\n",
-                         task != NULL ? task->name : "?",
-                         syscall_number,
-                         debug_syscall_name(syscall_number),
-                         regs->rdi,
-                         regs->rsi,
-                         regs->rdx,
-                         regs->r10,
-                         regs->r8,
-                         (long long)regs->rax);
-    }
-    if (trace_grep)
-    {
-        tcb_t task = get_current_task();
-        write_serial_fmt("[DEBUG-grep-syscall] ret task=%s nr=%llu(%s) ret=%lld\n",
-                         task != NULL ? task->name : "?",
-                         syscall_number,
-                         debug_syscall_name(syscall_number),
-                         (long long)regs->rax);
     }
     signal_deliver_pending(regs);
     tcb_t return_task = get_current_task();

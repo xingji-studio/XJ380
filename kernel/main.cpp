@@ -92,10 +92,7 @@ static void setup_xbps_vfs_aliases()
     static const char *xbps_void_key_target =
         "/var/db/xbps/keys/60_ae_0c_d6_f0_95_17_80_bc_93_46_7a_89_af_a3_2d.plist";
 
-    if (vfs_register_alias(xbps_void_key_alias, xbps_void_key_target) == EOK)
-    {
-        write_serial_fmt("[xbps-debug] key alias %s -> %s\n", xbps_void_key_alias, xbps_void_key_target);
-    }
+    vfs_register_alias(xbps_void_key_alias, xbps_void_key_target);
 }
 
 static void setup_busybox_vfs_aliases()
@@ -586,21 +583,30 @@ void desktop_flusher()
     if (installer_mode) {
         installer_launch_app();
     } else {
-        create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
-        while (current_user == NULL || current_user->user_type == XUT_Root)
-        {
-            dispatch_keyboard_input_to_focused_window();
-            scheduler_yield();
-            flush_sheet_damage_queue_now(&shtinf);
-        }
         init_time();
-        create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
-        for (int i = 0; i < 8; i++)
+        bool use_gsman_init = (vfs_open("/apps/gsmand") != NULL) && (vfs_open("/lib64/ld-linux-x86-64.so.2") != NULL);
+        if (use_gsman_init)
         {
-            scheduler_yield();
-            flush_sheet_damage_queue_now(&shtinf);
+            write_serial_string("init: starting gsman session manager\n");
+            create_user_process_from_file((char *)"/apps/init.elf", NULL, NULL);
         }
-        create_user_process_from_file((char *)"/apps/system/dock.elf", NULL, NULL);
+        else
+        {
+            create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
+            while (current_user == NULL || current_user->user_type == XUT_Root)
+            {
+                dispatch_keyboard_input_to_focused_window();
+                scheduler_yield();
+                flush_sheet_damage_queue_now(&shtinf);
+            }
+            create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
+            for (int i = 0; i < 8; i++)
+            {
+                scheduler_yield();
+                flush_sheet_damage_queue_now(&shtinf);
+            }
+            create_user_process_from_file((char *)"/apps/system/dock.elf", NULL, NULL);
+        }
 
         // TEMP_stress_test_function();
     }

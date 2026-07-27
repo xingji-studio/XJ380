@@ -36,9 +36,14 @@ struct unix_sock {
 
     lock_queue *dg_queue;
 
-    spin_t  lock;
-    size_t  refcount;
-    bool    closed;
+    spin_t   lock;
+    uint64_t flags;
+    size_t   refcount;
+    bool     closed;
+    bool     shut_rd;
+    bool     shut_wr;
+    bool     peer_shut_rd;
+    bool     peer_shut_wr;
 };
 
 struct unix_dgram {

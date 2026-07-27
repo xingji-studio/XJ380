@@ -186,59 +186,56 @@ bool lazy_infoalloc(pcb_t process, uint64_t vaddr, size_t length, uint64_t page_
     if (flags & MAP_FIXED) {
         unmap_virtual_page(process, vaddr, length);
         unmap_page_range(get_current_directory(), vaddr, length);
-        page_map_range_to_random(get_current_directory(), vaddr, length, page_flags);
-        return true;
-    } else {
-        uint64_t new_start = vaddr;
-        uint64_t new_end   = 0;
-        if (!lazy_range_end(new_start, count, &new_end)) return false;
-
-        while (true) {
-            mm_virtual_page_t candidate;
-            memset(&candidate, 0, sizeof(candidate));
-            bool found = false;
-
-            spin_lock(&process->virt_queue->lock);
-            queue_foreach(process->virt_queue, node) {
-                mm_virtual_page_t *vpage = (mm_virtual_page_t *)node->data;
-                uint64_t           vpage_end;
-                if (vpage == NULL || vpage->flags != flags || vpage->pte_flags != page_flags) continue;
-                if (!lazy_range_end(vpage->start, vpage->count, &vpage_end)) continue;
-                if (new_end < vpage->start || new_start > vpage_end) continue;
-
-                candidate = *vpage;
-                found     = true;
-                break;
-            }
-            spin_unlock(&process->virt_queue->lock);
-
-            if (!found) break;
-
-            mm_virtual_page_t *removed = (mm_virtual_page_t *)queue_remove_at(process->virt_queue, candidate.index);
-            if (removed == NULL) continue;
-
-            uint64_t removed_end = 0;
-            if (lazy_range_end(removed->start, removed->count, &removed_end)) {
-                new_start = MIN(new_start, removed->start);
-                new_end   = MAX(new_end, removed_end);
-            }
-            free(removed);
-        }
-
-        mm_virtual_page_t *virt_page = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
-        if (virt_page == NULL) return false;
-        // not_null_assets(virt_page, "Out of memory for virtual page allocation");
-        virt_page->start     = new_start;
-        virt_page->count     = (new_end - new_start) / PAGE_SIZE;
-        virt_page->flags     = flags;
-        virt_page->pte_flags = page_flags;
-        virt_page->index     = queue_enqueue(process->virt_queue, virt_page);
-        if (virt_page->index == (size_t)-1) {
-            free(virt_page);
-            return false;
-        }
-        return true;
     }
+
+    uint64_t new_start = vaddr;
+    uint64_t new_end   = 0;
+    if (!lazy_range_end(new_start, count, &new_end)) return false;
+
+    while (true) {
+        mm_virtual_page_t candidate;
+        memset(&candidate, 0, sizeof(candidate));
+        bool found = false;
+
+        spin_lock(&process->virt_queue->lock);
+        queue_foreach(process->virt_queue, node) {
+            mm_virtual_page_t *vpage = (mm_virtual_page_t *)node->data;
+            uint64_t           vpage_end;
+            if (vpage == NULL || vpage->flags != flags || vpage->pte_flags != page_flags) continue;
+            if (!lazy_range_end(vpage->start, vpage->count, &vpage_end)) continue;
+            if (new_end < vpage->start || new_start > vpage_end) continue;
+
+            candidate = *vpage;
+            found     = true;
+            break;
+        }
+        spin_unlock(&process->virt_queue->lock);
+
+        if (!found) break;
+
+        mm_virtual_page_t *removed = (mm_virtual_page_t *)queue_remove_at(process->virt_queue, candidate.index);
+        if (removed == NULL) continue;
+
+        uint64_t removed_end = 0;
+        if (lazy_range_end(removed->start, removed->count, &removed_end)) {
+            new_start = MIN(new_start, removed->start);
+            new_end   = MAX(new_end, removed_end);
+        }
+        free(removed);
+    }
+
+    mm_virtual_page_t *virt_page = (mm_virtual_page_t*)malloc(sizeof(mm_virtual_page_t));
+    if (virt_page == NULL) return false;
+    virt_page->start     = new_start;
+    virt_page->count     = (new_end - new_start) / PAGE_SIZE;
+    virt_page->flags     = flags;
+    virt_page->pte_flags = page_flags;
+    virt_page->index     = queue_enqueue(process->virt_queue, virt_page);
+    if (virt_page->index == (size_t)-1) {
+        free(virt_page);
+        return false;
+    }
+    return true;
 }
 
 void lazy_free(pcb_t process) {

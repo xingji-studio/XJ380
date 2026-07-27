@@ -48,10 +48,20 @@ static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
     sk->in_head = sk->in_tail = 0;
     sk->dg_queue = NULL;
     sk->lock     = SPIN_INIT;
+    sk->flags    = 0;
     sk->refcount = 1;
     sk->closed   = false;
+    sk->shut_rd = false;
+    sk->shut_wr = false;
+    sk->peer_shut_rd = false;
+    sk->peer_shut_wr = false;
     memset(&sk->local_addr, 0, sizeof(sk->local_addr));
     memset(&sk->peer_addr, 0, sizeof(sk->peer_addr));
+}
+
+static inline bool unix_nonblock(const struct unix_sock *sk)
+{
+    return sk != NULL && (sk->flags & O_NONBLOCK) != 0;
 }
 
 static void unix_sock_free(struct unix_sock *sk)
@@ -66,10 +76,13 @@ static void unix_sock_free(struct unix_sock *sk)
                 if (cs->peer != NULL) {
                     spin_lock(&cs->peer->lock);
                     cs->peer->peer = NULL;
-                    cs->peer->closed = true;
+                    cs->peer->peer_shut_rd = true;
+                    cs->peer->peer_shut_wr = true;
                     spin_unlock(&cs->peer->lock);
                 }
                 cs->peer = NULL;
+                cs->peer_shut_rd = true;
+                cs->peer_shut_wr = true;
                 cs->state = UNIX_FREE;
                 spin_unlock(&cs->lock);
                 unix_sock_free(cs);
@@ -312,6 +325,14 @@ int unix_accept(void *impl, void **out_new, struct sockaddr *addr, socklen_t *ad
     }
 
     while (sk->conn_queue->head == NULL) {
+        if (sk->closed) {
+            spin_unlock(&sk->lock);
+            return -EINVAL;
+        }
+        if (unix_nonblock(sk)) {
+            spin_unlock(&sk->lock);
+            return -EAGAIN;
+        }
         spin_unlock(&sk->lock);
         scheduler_yield();
         spin_lock(&sk->lock);
@@ -387,9 +408,24 @@ int unix_shutdown(void *impl, int how)
 {
     struct unix_sock *sk = (struct unix_sock *)impl;
     if (sk == NULL) return -EINVAL;
-    (void)how;
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return -EINVAL;
+
     spin_lock(&sk->lock);
-    sk->closed = true;
+    struct unix_sock *peer = sk->peer;
+    if (how == SHUT_RD || how == SHUT_RDWR)
+        sk->shut_rd = true;
+    if (how == SHUT_WR || how == SHUT_RDWR)
+        sk->shut_wr = true;
+
+    if (peer != NULL) {
+        spin_lock(&peer->lock);
+        if (how == SHUT_RD || how == SHUT_RDWR)
+            peer->peer_shut_rd = true;
+        if (how == SHUT_WR || how == SHUT_RDWR)
+            peer->peer_shut_wr = true;
+        spin_unlock(&peer->lock);
+    }
+
     spin_unlock(&sk->lock);
     return 0;
 }
@@ -404,7 +440,8 @@ ssize_t unix_read(void *impl, void *buf, size_t size, uint64_t flags)
         spin_lock(&sk->lock);
         if (sk->dg_queue == NULL) sk->dg_queue = queue_init();
         while (sk->dg_queue->head == NULL) {
-            if (sk->closed) { spin_unlock(&sk->lock); return 0; }
+            if (sk->closed || sk->shut_rd) { spin_unlock(&sk->lock); return 0; }
+            if (unix_nonblock(sk)) { spin_unlock(&sk->lock); return -EAGAIN; }
             spin_unlock(&sk->lock);
             scheduler_yield();
             spin_lock(&sk->lock);
@@ -420,9 +457,13 @@ ssize_t unix_read(void *impl, void *buf, size_t size, uint64_t flags)
 
     spin_lock(&sk->lock);
     while (ring_readable(sk) == 0) {
-        if (sk->closed || sk->peer == NULL) {
+        if (sk->closed || sk->shut_rd || sk->peer == NULL || sk->peer_shut_wr) {
             spin_unlock(&sk->lock);
             return 0;
+        }
+        if (unix_nonblock(sk)) {
+            spin_unlock(&sk->lock);
+            return -EAGAIN;
         }
         spin_unlock(&sk->lock);
         scheduler_yield();
@@ -438,6 +479,17 @@ ssize_t unix_write(void *impl, const void *buf, size_t size, uint64_t flags)
     (void)flags;
     struct unix_sock *sk = (struct unix_sock *)impl;
     if (sk == NULL || buf == NULL) return -EINVAL;
+
+    spin_lock(&sk->lock);
+    if (sk->closed || sk->shut_wr) {
+        spin_unlock(&sk->lock);
+        return -EPIPE;
+    }
+    if (sk->peer == NULL || sk->peer_shut_rd) {
+        spin_unlock(&sk->lock);
+        return -EPIPE;
+    }
+    spin_unlock(&sk->lock);
 
     if (sk->type == SOCK_DGRAM) {
         if (sk->peer_addr.sun_family != AF_UNIX || sk->peer_addr.sun_path[0] == '\0')
@@ -468,9 +520,20 @@ ssize_t unix_write(void *impl, const void *buf, size_t size, uint64_t flags)
     spin_lock(&peer->lock);
     size_t total = 0;
     while (total < size) {
+        if (peer->closed || peer->shut_rd) {
+            spin_unlock(&peer->lock);
+            return total > 0 ? (ssize_t)total : -EPIPE;
+        }
         size_t n = ring_write(peer, src + total, size - total);
         if (n == 0) {
-            if (peer->closed) { spin_unlock(&peer->lock); return -EPIPE; }
+            if (peer->closed || peer->shut_rd) {
+                spin_unlock(&peer->lock);
+                return total > 0 ? (ssize_t)total : -EPIPE;
+            }
+            if (unix_nonblock(sk)) {
+                spin_unlock(&peer->lock);
+                return total > 0 ? (ssize_t)total : -EAGAIN;
+            }
             spin_unlock(&peer->lock);
             scheduler_yield();
             spin_lock(&peer->lock);
@@ -529,10 +592,24 @@ ssize_t unix_recvfrom(void *impl, void *buf, size_t size, uint64_t flags,
     struct unix_sock *sk = (struct unix_sock *)impl;
     if (sk == NULL || buf == NULL) return -EINVAL;
 
+    if (sk->type == SOCK_STREAM) {
+        ssize_t ret = unix_read(impl, buf, size, flags);
+        if (ret < 0) return ret;
+
+        if (addr != NULL && addrlen != NULL) {
+            socklen_t copy_len = *addrlen;
+            if (copy_len > (socklen_t)sizeof(sk->peer_addr)) copy_len = (socklen_t)sizeof(sk->peer_addr);
+            if (copy_len > 0) memcpy(addr, &sk->peer_addr, copy_len);
+            *addrlen = sizeof(sk->peer_addr);
+        }
+        return ret;
+    }
+
     spin_lock(&sk->lock);
     if (sk->dg_queue == NULL) sk->dg_queue = queue_init();
     while (sk->dg_queue->head == NULL) {
-        if (sk->closed) { spin_unlock(&sk->lock); return 0; }
+        if (sk->closed || sk->shut_rd) { spin_unlock(&sk->lock); return 0; }
+        if (unix_nonblock(sk)) { spin_unlock(&sk->lock); return -EAGAIN; }
         spin_unlock(&sk->lock);
         scheduler_yield();
         spin_lock(&sk->lock);
@@ -565,20 +642,21 @@ int unix_poll(void *impl, size_t events)
         if (sk->dg_queue != NULL && sk->dg_queue->head != NULL)
             revents |= POLLIN;
     } else {
-        if (ring_readable(sk) > 0)
+        if (ring_readable(sk) > 0 || sk->peer == NULL || sk->peer_shut_wr)
             revents |= POLLIN;
     }
 
     if (sk->peer != NULL) {
         spin_lock(&sk->peer->lock);
-        if (ring_writable(sk->peer) > 0)
+        if (!sk->shut_wr && !sk->peer_shut_rd && !sk->peer->closed && !sk->peer->shut_rd &&
+            ring_writable(sk->peer) > 0)
             revents |= POLLOUT;
         spin_unlock(&sk->peer->lock);
     } else if (sk->type == SOCK_DGRAM) {
         revents |= POLLOUT;
     }
 
-    if (sk->closed)
+    if (sk->closed || sk->peer == NULL || sk->peer_shut_wr)
         revents |= POLLHUP;
 
     if (sk->state == UNIX_LISTENING && sk->conn_queue != NULL && sk->conn_queue->head != NULL)
@@ -595,10 +673,13 @@ int unix_close(void *impl)
 
     spin_lock(&sk->lock);
     sk->closed = true;
+    sk->shut_rd = true;
+    sk->shut_wr = true;
 
     if (sk->peer != NULL) {
         spin_lock(&sk->peer->lock);
-        sk->peer->closed = true;
+        sk->peer->peer_shut_rd = true;
+        sk->peer->peer_shut_wr = true;
         sk->peer->peer   = NULL;
         spin_unlock(&sk->peer->lock);
         sk->peer = NULL;
@@ -617,7 +698,12 @@ int unix_close(void *impl)
 
 int unix_set_flags(void *impl, uint64_t flags)
 {
-    (void)impl; (void)flags;
+    struct unix_sock *sk = (struct unix_sock *)impl;
+    if (sk == NULL) return -EINVAL;
+
+    spin_lock(&sk->lock);
+    sk->flags = flags;
+    spin_unlock(&sk->lock);
     return 0;
 }
 

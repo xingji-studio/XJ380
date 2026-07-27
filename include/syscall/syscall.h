@@ -272,6 +272,7 @@
 #define SYS_SOCKET 41
 #define SYS_CONNECT 42
 #define SYS_ACCEPT 43
+#define SYS_ACCEPT4 288
 #define SYS_SENDTO 44
 #define SYS_RECVFROM 45
 #define SYS_SENDMSG 46
@@ -645,6 +646,7 @@ sys_(getpid);
 sys_(socket, int domain, int type, int protocol);
 sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen);
 sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen);
+sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 sys_(sendto, int fd, const void *buffer, size_t size, uint64_t flags, const struct sockaddr *addr, socklen_t addrlen);
 sys_(recvfrom, int fd, void *buffer, size_t size, uint64_t flags, struct sockaddr *addr, socklen_t *addrlen);
 sys_(sendmsg, int fd, const struct msghdr *msg, uint64_t flags);

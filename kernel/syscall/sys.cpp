@@ -250,31 +250,6 @@ static uint64_t lstat_kernel_path(const char *path, struct stat *out)
     return ret;
 }
 
-static bool busybox_debug_current_linux_abi()
-{
-    tcb_t task = get_current_task();
-    return task != NULL && task->parent_group != NULL && task->parent_group->linux_abi;
-}
-
-static bool trace_clang_cc1_current()
-{
-    tcb_t task = get_current_task();
-    pcb_t process = task != NULL ? task->parent_group : NULL;
-    if (process == NULL || !process->linux_abi) return false;
-    if (strcmp(process->name, "clang") != 0) return false;
-    return process->cmdline != NULL && strstr(process->cmdline, "-cc1") != NULL;
-}
-
-static bool trace_clang_cc1_emit_obj_current()
-{
-    tcb_t task = get_current_task();
-    pcb_t process = task != NULL ? task->parent_group : NULL;
-    if (process == NULL || !process->linux_abi) return false;
-    if (strcmp(process->name, "clang") != 0) return false;
-    if (process->cmdline == NULL || strstr(process->cmdline, "-cc1") == NULL) return false;
-    return strstr(process->cmdline, "-emit-obj") != NULL;
-}
-
 static uint64_t copy_stat_to_user(struct stat *user_stat, const struct stat *kstat)
 {
     if (user_stat == NULL || kstat == NULL) return SYSCALL_FAULT_(EINVAL);
@@ -386,33 +361,6 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
     free(bounce);
     if (!socket_mode) vfs_update(handle->node);
     return (int64_t)total;
-}
-
-static bool trace_xbps_task()
-{
-    tcb_t task = get_current_task();
-    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
-    return strstr(task->name, "xbps") != NULL || strstr(task->parent_group->name, "xbps") != NULL;
-}
-
-static void mirror_linux_output_to_serial(const char *tag, const uint8_t *buffer, size_t size)
-{
-    static constexpr size_t OUTPUT_SERIAL_CHUNK = 256;
-    if (buffer == NULL || size == 0) return;
-
-    tcb_t task = get_current_task();
-    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return;
-
-    char bounce[OUTPUT_SERIAL_CHUNK + 1];
-    size_t total = 0;
-    while (total < size)
-    {
-        size_t chunk = MIN(size - total, OUTPUT_SERIAL_CHUNK);
-        if (!copy_from_user_pagedir(task->parent_group->pagedir, bounce, buffer + total, chunk)) break;
-        bounce[chunk] = '\0';
-        write_serial_fmt("[%s %s] %s", tag, task->name, bounce);
-        total += chunk;
-    }
 }
 
 static size_t ioctl_arg_size(int request)
@@ -789,8 +737,6 @@ sys_(close, int fd)
     if (unlikely(fd < 0)) return SYSCALL_FAULT_(EINVAL);
     fd_file_handle *handle = (fd_file_handle *)queue_remove_at(get_current_task()->parent_group->file_open, fd);
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] close fd=%d\n", fd);
     vfs_close(handle->node);
     free(handle);
     return 0;
@@ -858,45 +804,23 @@ sys_(close_range, uint32_t first, uint32_t last, uint32_t flags)
 
 sys_(write, int fd, uint8_t *buffer, size_t size)
 {
-    pcb_t process = get_current_task()->parent_group;
-    if (process != NULL && process->linux_abi)
-    {
-        // write_serial_fmt("[busybox-debug] sys_write fd=%d size=%llu\n", fd, (unsigned long long)size);
-    }
     if (unlikely(fd < 0 || buffer == NULL)) return SYSCALL_FAULT_(EINVAL);
     if (unlikely(size == 0)) return 0;
-    if (fd == 2) mirror_linux_output_to_serial("stderr", buffer, size);
-    else if (fd == 1 && trace_xbps_task()) mirror_linux_output_to_serial("stdout", buffer, size);
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
     if (!handle) return SYSCALL_FAULT_(EBADF);
     if (handle->node->type & file_socket)
     {
         int64_t ret = write_from_user_buffer(handle, buffer, size, true);
-        if (trace_clang_cc1_emit_obj_current())
-            write_serial_fmt("[cc1-trace] write fd=%d size=%llu(socket) -> %lld\n",
-                             fd,
-                             (unsigned long long)size,
-                             (long long)ret);
         if (ret < 0) return SYSCALL_FAULT_((int)-ret);
         return (uint64_t)ret;
     }
     int64_t ret = write_from_user_buffer(handle, buffer, size, false);
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] write fd=%d size=%llu -> %lld\n",
-                         fd,
-                         (unsigned long long)size,
-                         (long long)ret);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
     return (uint64_t)ret;
 }
 
 sys_(read, int fd, uint8_t *buffer, size_t size)
 {
-    pcb_t process = get_current_task()->parent_group;
-    if (process != NULL && process->linux_abi)
-    {
-        // write_serial_fmt("[busybox-debug] sys_read fd=%d size=%llu\n", fd, (unsigned long long)size);
-    }
     if (unlikely(fd < 0 || buffer == NULL)) return SYSCALL_FAULT_(EINVAL);
     if (unlikely(size == 0)) return 0;
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
@@ -1487,6 +1411,34 @@ sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen)
     return ret;
 }
 
+sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+{
+    if ((flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0) return SYSCALL_FAULT_(EINVAL);
+
+    uint64_t ret = sys_accept(fd, addr, addrlen, 0, 0, 0, regs);
+    if ((int64_t)ret < 0) return ret;
+
+    if (flags != 0)
+    {
+        fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, (int)ret);
+        if (handle != NULL)
+        {
+            uint64_t fd_flags = 0;
+            if (flags & SOCK_CLOEXEC) fd_flags |= O_CLOEXEC;
+            if (flags & SOCK_NONBLOCK) fd_flags |= O_NONBLOCK;
+            handle->flags |= fd_flags;
+            handle->node->flags |= fd_flags;
+            if (handle->node->type & file_socket)
+            {
+                int flags_ret = socket_apply_flags(handle->node, handle->node->flags);
+                if (flags_ret < 0) return SYSCALL_FAULT_(-flags_ret);
+            }
+        }
+    }
+
+    return ret;
+}
+
 
 sys_(stat, char *fn, struct stat *buf)
 {
@@ -1713,14 +1665,6 @@ sys_(clock_nanosleep, int clockid, int flags, const struct timespec *request, st
 
 sys_(ioctl, int fd, int options, void *arg2)
 {
-    pcb_t process = get_current_task()->parent_group;
-    if (process != NULL && process->linux_abi)
-    {
-        // write_serial_fmt("[busybox-debug] sys_ioctl fd=%d req=0x%x arg=0x%llx\n",
-        //                  fd,
-        //                  options,
-        //                  (unsigned long long)(uintptr_t)arg2);
-    }
     if (unlikely(fd < 0)) return SYSCALL_FAULT_(EINVAL);
     fd_file_handle *handle =  (fd_file_handle*)queue_get(get_current_task()->parent_group->file_open, fd);
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
@@ -1760,24 +1704,10 @@ sys_(ioctl, int fd, int options, void *arg2)
         }
         int ret = socket_apply_flags(handle->node, handle->node->flags);
         if (arg_size > 0) free(karg);
-        if (trace_xbps_task())
-        {
-            write_serial_fmt("[DEBUG-xbps-syscall] ioctl FIONBIO fd=%d value=%d flags=0x%llx ret=%d\n",
-                             fd,
-                             nonblock,
-                             (unsigned long long)handle->node->flags,
-                             ret);
-        }
         return ret < 0 ? SYSCALL_FAULT_(-ret) : 0;
     }
 
     int ret = vfs_ioctl(handle->node, options, karg);
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] ioctl fd=%d req=0x%x arg=%p -> %d\n",
-                         fd,
-                         options,
-                         arg2,
-                         ret);
     if (ret == EOK && arg_size > 0 && ioctl_writes_user(options) &&
         !copy_to_user_pagedir(current_user_pagedir(), arg2, karg, arg_size))
     {
@@ -1785,10 +1715,6 @@ sys_(ioctl, int fd, int options, void *arg2)
         return SYSCALL_FAULT_(EFAULT);
     }
     if (arg_size > 0) free(karg);
-    if (process != NULL && process->linux_abi)
-    {
-        // write_serial_fmt("[busybox-debug] sys_ioctl ret=%d\n", ret);
-    }
     return ret;
 }
 
@@ -1904,22 +1830,6 @@ static bool mapped_page_intersects(page_directory_t *pagedir, uint64_t start, ui
         if (translate_address(pagedir, start + offset) != 0) return true;
     }
     return false;
-}
-
-static bool map_zero_user_range(page_directory_t *pagedir, uint64_t start, uint64_t length, uint64_t flags)
-{
-    if (pagedir == NULL) return false;
-
-    for (uint64_t page = start; page < start + length; page += PAGE_SIZE) {
-        uint64_t frame = alloc_frames(1);
-        if (frame == 0) {
-            unmap_page_range(pagedir, start, page - start);
-            return false;
-        }
-        memset(phys_to_virt(frame), 0, PAGE_SIZE);
-        page_map_to(pagedir, page, frame, flags | PTE_FRAME_ALLOCATED);
-    }
-    return true;
 }
 
 static bool user_range_available(pcb_t process, uint64_t start, uint64_t length)
@@ -2095,26 +2005,14 @@ static bool heap_insert_range(pcb_t process, uint64_t start, uint64_t end)
 
 uint64_t sys_brk(uint64_t brk) {
     pcb_t process = get_current_task()->parent_group;
-    bool trace_clang = trace_clang_cc1_emit_obj_current();
 
     // Linux 语义里 brk(0) 用来查询当前 program break，不能返回堆起点。
     if (!brk) {
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] brk query -> 0x%llx (start=0x%llx end=0x%llx)\n",
-                             (unsigned long long)process->brk_current,
-                             (unsigned long long)process->brk_start,
-                             (unsigned long long)process->brk_end);
         return process->brk_current;
     }
 
     // 用户堆只能在装载器预留的 brk 区间里伸缩，越界时保持原 break 不变。
     if (brk < process->brk_start || brk > process->brk_end) {
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] brk reject req=0x%llx cur=0x%llx start=0x%llx end=0x%llx\n",
-                             (unsigned long long)brk,
-                             (unsigned long long)process->brk_current,
-                             (unsigned long long)process->brk_start,
-                             (unsigned long long)process->brk_end);
         return process->brk_current;
     }
 
@@ -2142,8 +2040,11 @@ uint64_t sys_brk(uint64_t brk) {
             return process->brk_current;
         }
 
-        if (!map_zero_user_range(process->pagedir, old_map_end, new_map_end - old_map_end,
-                                 PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE))
+        if (!lazy_infoalloc(process,
+                            old_map_end,
+                            new_map_end - old_map_end,
+                            PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE,
+                            0))
         {
             vma_unmap_range(&process->vma_manager, old_map_end, new_map_end);
             mm_op_lock_release();
@@ -2160,20 +2061,11 @@ uint64_t sys_brk(uint64_t brk) {
 
     mm_op_lock_release();
 
-    if (trace_clang)
-        write_serial_fmt("[cc1-trace] brk set req=0x%llx -> 0x%llx old_map_end=0x%llx new_map_end=0x%llx\n",
-                         (unsigned long long)brk,
-                         (unsigned long long)process->brk_current,
-                         (unsigned long long)old_map_end,
-                         (unsigned long long)new_map_end);
     return process->brk_current;
 }
 
 sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
          uint64_t offset) {
-
-    bool trace_clang = trace_clang_cc1_current();
-
     addr = addr & (~(PAGE_SIZE - 1));
 
     uint64_t aligned_len = 0;
@@ -2268,15 +2160,6 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (!(flags & MAP_ANONYMOUS)) {
         uint64_t ret = (uint64_t)vfs_map(file_handle->node, start_addr, aligned_len, prot, flags, offset);
         mm_op_lock_release();
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] mmap file addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=%d off=0x%llx -> 0x%llx\n",
-                             (unsigned long long)addr,
-                             (unsigned long long)aligned_len,
-                             (unsigned long long)prot,
-                             (unsigned long long)flags,
-                             fd,
-                             (unsigned long long)offset,
-                             (unsigned long long)ret);
         return ret;
     }
 
@@ -2288,11 +2171,7 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         if (!(prot & PROT_EXEC)) pt_flags |= PTE_NO_EXECUTE;
     }
 
-    bool anon_map_ok = false;
-    if (process->linux_abi)
-        anon_map_ok = map_zero_user_range(pagedir, start_addr, aligned_len, pt_flags);
-    else
-        anon_map_ok = lazy_infoalloc(process, start_addr, aligned_len, pt_flags, flags);
+    bool anon_map_ok = lazy_infoalloc(process, start_addr, aligned_len, pt_flags, flags);
 
     if (!anon_map_ok) {
         vma_unmap_range(mgr, start_addr, end_addr);
@@ -2301,15 +2180,6 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     }
     mm_op_lock_release();
 
-    if (trace_clang)
-        write_serial_fmt("[cc1-trace] mmap anon addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=%d off=0x%llx -> 0x%llx\n",
-                         (unsigned long long)addr,
-                         (unsigned long long)aligned_len,
-                         (unsigned long long)prot,
-                         (unsigned long long)flags,
-                         fd,
-                         (unsigned long long)offset,
-                         (unsigned long long)start_addr);
     return start_addr;
 
     return addr;
@@ -2330,7 +2200,6 @@ sys_(madvise, uint64_t addr, size_t length, int advice)//掩饰一下啦
 
 sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
 {
-    bool trace_clang = trace_clang_cc1_current();
     if (length == 0) return 0;
 
     addr = addr & (~(PAGE_SIZE - 1));
@@ -2384,16 +2253,10 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
     update_lazy_pte_flags(process, start, end, pte_flags);
 
     mm_op_lock_release();
-    if (trace_clang)
-        write_serial_fmt("[cc1-trace] mprotect addr=0x%llx len=0x%llx prot=0x%llx -> 0\n",
-                         (unsigned long long)addr,
-                         (unsigned long long)length,
-                         (unsigned long long)prot);
     return 0;
 }
 
 sys_(munmap, uint64_t addr, size_t size) {
-    bool trace_clang = trace_clang_cc1_current();
     if (size == 0) return 0;
 
     addr = addr & (~(PAGE_SIZE - 1));
@@ -2411,16 +2274,11 @@ sys_(munmap, uint64_t addr, size_t size) {
 
     unmap_virtual_page(get_current_task()->parent_group, addr, size);
     unmap_page_range(get_current_directory(), addr, size);
-    if (trace_clang)
-        write_serial_fmt("[cc1-trace] munmap addr=0x%llx len=0x%llx -> 0\n",
-                         (unsigned long long)addr,
-                         (unsigned long long)size);
     return 0;
 }
 
 sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags,
          uint64_t new_addr) {
-    bool trace_clang = trace_clang_cc1_emit_obj_current();
     old_addr = old_addr & (~(PAGE_SIZE - 1));
     new_addr = new_addr & (~(PAGE_SIZE - 1));
     if (!align_up_u64(old_size, PAGE_SIZE, &old_size) ||
@@ -2442,13 +2300,6 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         if (new_end < vma->vm_end)
             unmap_page_range(get_current_directory(), new_end, vma->vm_end - new_end);
         vma->vm_end = vma->vm_start + new_size;
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] mremap shrink old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx -> 0x%llx\n",
-                             (unsigned long long)old_addr,
-                             (unsigned long long)old_size,
-                             (unsigned long long)new_size,
-                             (unsigned long long)flags,
-                             (unsigned long long)old_addr);
         return old_addr;
     }
 
@@ -2475,13 +2326,6 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
         vma->vm_end = new_end;
         mgr->vm_used += new_end - old_end;
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] mremap grow-inplace old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx -> 0x%llx\n",
-                             (unsigned long long)old_addr,
-                             (unsigned long long)old_size,
-                             (unsigned long long)new_size,
-                             (unsigned long long)flags,
-                             (unsigned long long)old_addr);
         return old_addr;
     }
 
@@ -2553,14 +2397,6 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         }
 
         sys_munmap(old_addr, old_size, 0, 0, 0, 0, regs);
-        if (trace_clang)
-            write_serial_fmt("[cc1-trace] mremap move old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx new_addr=0x%llx -> 0x%llx\n",
-                             (unsigned long long)old_addr,
-                             (unsigned long long)old_size,
-                             (unsigned long long)new_size,
-                             (unsigned long long)flags,
-                             (unsigned long long)new_addr,
-                             (unsigned long long)start_addr);
         return start_addr;
     }
 
@@ -3042,8 +2878,6 @@ sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask)
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset)
 {
     int ret = syscall_ssetmask(how, set, oldset);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] rt_sigprocmask how=%d set=%p old=%p -> %d\n", how, set, oldset, ret);
     return ret;
 }
 
@@ -3051,13 +2885,6 @@ sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t 
 {
     if (sigsetsize < sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
     int ret = syscall_sig_action(sig, action, oldaction);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] rt_sigaction sig=%d act=%p old=%p sz=%llu -> %d\n",
-                         sig,
-                         action,
-                         oldaction,
-                         (unsigned long long)sigsetsize,
-                         ret);
     return ret < 0 ? (uint64_t)ret : (uint64_t)ret;
 }
 
@@ -3366,11 +3193,6 @@ sys_(fstat, int fd, struct stat *buf)
     struct stat kstat;
     uint64_t ret = fill_stat_from_node(handle->node, &kstat);
     if ((int64_t)ret < 0) return ret;
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] fstat fd=%d -> mode=0%llo size=%llu\n",
-                         fd,
-                         (unsigned long long)kstat.st_mode,
-                         (unsigned long long)kstat.st_size);
     return copy_stat_to_user(buf, &kstat);
 }
 
@@ -3527,12 +3349,6 @@ sys_(lseek, int fd, int64_t offset, size_t whence)
     }
 
     handle->offset = (size_t)new_offset;
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] lseek fd=%d off=%lld whence=%llu -> 0x%llx\n",
-                         fd,
-                         (long long)offset,
-                         (unsigned long long)whence,
-                         (unsigned long long)handle->offset);
     return handle->offset;
 }
 
@@ -3879,14 +3695,6 @@ sys_(newfstatat, int dirfd, char *pathname, struct stat *buf, uint64_t flags)
     uint64_t ret = (flags & AT_SYMLINK_NOFOLLOW) ?
                    lstat_kernel_path(resolved, &kstat) :
                    stat_kernel_path(resolved, &kstat);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] newfstatat dirfd=%d path=%s flags=0x%llx -> %lld mode=0%llo size=%llu\n",
-                         dirfd,
-                         resolved != NULL ? resolved : "(null)",
-                         (unsigned long long)flags,
-                         (long long)ret,
-                         (unsigned long long)kstat.st_mode,
-                         (unsigned long long)kstat.st_size);
 
     free(resolved);
     if ((int64_t)ret < 0) return ret;
@@ -3903,15 +3711,6 @@ sys_(statx, int dirfd, char *pathname, uint64_t flags, uint64_t mask, struct sta
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     uint64_t ret = stat_kernel_path(resolved, &simple);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] statx dirfd=%d path=%s flags=0x%llx mask=0x%llx -> %lld mode=0%llo size=%llu\n",
-                         dirfd,
-                         resolved != NULL ? resolved : "(null)",
-                         (unsigned long long)flags,
-                         (unsigned long long)mask,
-                         (long long)ret,
-                         (unsigned long long)simple.st_mode,
-                         (unsigned long long)simple.st_size);
     free(resolved);
     if ((int64_t)ret < 0) return ret;
 
@@ -4194,14 +3993,6 @@ sys_(openat)
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     uint64_t ret = open_kernel_path(path, flags, mode);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] openat dirfd=%d path=%s flags=0x%llx mode=0%llo -> %lld\n",
-                         dirfd,
-                         path != NULL ? path : "(null)",
-                         (unsigned long long)flags,
-                         (unsigned long long)mode,
-                         (long long)ret);
-
     free(path);
 
     return ret;
@@ -4329,12 +4120,6 @@ sys_(pread, int fd, uint8_t *buffer, size_t size, uint64_t offset)
     if (handle->node->size != (uint64_t)-1 && offset >= handle->node->size) return 0;
 
     int64_t ret = read_to_user_buffer(handle, buffer, size, false, (size_t)offset, false);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] pread fd=%d size=%llu off=0x%llx -> %lld\n",
-                         fd,
-                         (unsigned long long)size,
-                         (unsigned long long)offset,
-                         (long long)ret);
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
 }
 
@@ -4353,12 +4138,6 @@ sys_(pwrite, int fd, uint8_t *buffer, size_t size, int64_t offset)
     handle->offset = (size_t)offset;
     int64_t ret = write_from_user_buffer(handle, buffer, size, false);
     handle->offset = old_offset;
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] pwrite fd=%d size=%llu off=0x%llx -> %lld\n",
-                         fd,
-                         (unsigned long long)size,
-                         (unsigned long long)offset,
-                         (long long)ret);
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
 }
 
@@ -4656,11 +4435,6 @@ sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath)
     if (newnode) { vfs_delete(newnode); }
 
     uint64_t ret = vfs_rename(oldnode, resolved_new) == VFS_STATUS_SUCCESS ? 0 : SYSCALL_FAULT_(ENOENT);
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] renameat old=%s new=%s -> %lld\n",
-                         resolved_old != NULL ? resolved_old : "(null)",
-                         resolved_new != NULL ? resolved_new : "(null)",
-                         (long long)ret);
     vfs_close(oldnode);
     free(resolved_old);
     free(resolved_new);
@@ -4810,10 +4584,6 @@ sys_(readlink)
         free(kbuf);
         return SYSCALL_FAULT_(EFAULT);
     }
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] readlink path=%s -> %llu\n",
-                         path != NULL ? path : "(null)",
-                         (unsigned long long)read);
     free(kbuf);
     return read;
 }
@@ -4855,11 +4625,6 @@ sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
         free(kbuf);
         return SYSCALL_FAULT_(EFAULT);
     }
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] readlinkat dirfd=%d path=%s -> %llu\n",
-                         dirfd,
-                         path != NULL ? path : "(null)",
-                         (unsigned long long)read);
     free(kbuf);
     return read;
 }
@@ -4901,10 +4666,6 @@ sys_(ftruncate, int fd, uint64_t length)
     if (handle->node->type == file_dir) return SYSCALL_FAULT_(EISDIR);
     if (vfs_resize(handle->node, length) != VFS_STATUS_SUCCESS) return SYSCALL_FAULT_(EIO);
     if (handle->offset > length) handle->offset = length;
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] ftruncate fd=%d len=0x%llx -> 0\n",
-                         fd,
-                         (unsigned long long)length);
     return 0;
 }
 
@@ -4914,8 +4675,6 @@ sys_(fsync, int fd)
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
     if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
     vfs_update(handle->node);
-    if (trace_clang_cc1_emit_obj_current())
-        write_serial_fmt("[cc1-trace] fsync fd=%d -> 0\n", fd);
     return 0;
 }
 
@@ -4992,12 +4751,6 @@ sys_(getrandom, void *buf, size_t buflen, uint64_t flags)
     }
 
     free(bounce);
-    if (trace_clang_cc1_current())
-        write_serial_fmt("[cc1-trace] getrandom buf=%p len=%llu flags=0x%llx -> %llu\n",
-                         buf,
-                         (unsigned long long)buflen,
-                         (unsigned long long)flags,
-                         (unsigned long long)written);
     return written;
 }
 

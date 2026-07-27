@@ -20,6 +20,7 @@ stage_base_dirs()
         "$root/boot" \
         "$root/dev" \
         "$root/etc/fastfetch" \
+        "$root/etc/gsman/services" \
         "$root/etc/ssl/certs" \
         "$root/etc/xbps.d" \
         "$root/home" \

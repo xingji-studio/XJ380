@@ -1072,7 +1072,6 @@ static int read_vfs_file(vfs_node_t file, uint8_t **out, uint64_t *out_size)
     if (phys == 0) return -ENOMEM;
     uint8_t *buf = (uint8_t *)phys_to_virt(phys);
     if (buf == NULL) return -ENOMEM;
-    memset(buf, 0, pages * PAGE_SIZE);
 
     size_t got = vfs_read(file, buf, 0, size);
     if (got != size)
@@ -1080,6 +1079,9 @@ static int read_vfs_file(vfs_node_t file, uint8_t **out, uint64_t *out_size)
         free_file_image(buf, size);
         return -EIO;
     }
+
+    uint64_t tail = size & (PAGE_SIZE - 1);
+    if (tail != 0) memset(buf + size, 0, PAGE_SIZE - tail);
 
     *out = buf;
     *out_size = size;
@@ -1181,7 +1183,6 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
 
     page_map_range_to_random(group->pagedir, load_start, load_end - load_start,
                              PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
-    memset((void *)load_start, 0, load_end - load_start);
 
     uint64_t phdr_addr = 0;
     for (int i = 0; i < ehdr->e_phnum; i++)
@@ -1344,11 +1345,6 @@ uint64_t parse_elf_file(char *path, pcb_t group)
     group->elf_size = file_size;
 
     uint64_t entry = interp_buf != NULL ? interp_elf.entry : main_elf.entry;
-    if (interp_buf != NULL)
-    {
-        write_serial_fmt("ELF interpreter: %s base=0x%llx entry=0x%llx main_entry=0x%llx\n",
-                         interp_path, interp_elf.load_bias, interp_elf.entry, main_elf.entry);
-    }
 
     free_file_image(interp_buf, interp_size);
     free_file_image(buf, file_size);
@@ -1540,7 +1536,6 @@ int create_user_process_from_file(char *path, pcb_t pcb, char *argv[])
         return -ENOMEM;
     }
     group->argc = argc;
-    group->linux_abi = true;
     char *cwd = getCwd(path);
     if (cwd == NULL)
     {

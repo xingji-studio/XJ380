@@ -80,38 +80,6 @@ static void close_process_file_table(pcb_t pcb);
 static bool fd_table_unref(pcb_t pcb);
 extern int futex_wake_address(page_directory_t *pagedir, uint32_t *uaddr, int max_wake);
 
-static bool should_trace_linux_tool_exec(const char *path, char **argv)
-{
-    if (path == NULL) return false;
-
-    const char *base = strrchr(path, '/');
-    base = base != NULL ? base + 1 : path;
-    if (strcmp(base, "clang") == 0) return true;
-    if (strcmp(base, "ld") == 0) return true;
-    if (strcmp(base, "x86_64-pc-linux-gnu-ld") == 0) return true;
-    if (argv != NULL && argv[0] != NULL)
-    {
-        if (strcmp(argv[0], "clang") == 0) return true;
-        if (strcmp(argv[0], "ld") == 0) return true;
-        if (strcmp(argv[0], "x86_64-pc-linux-gnu-ld") == 0) return true;
-    }
-    return false;
-}
-
-static void trace_linux_tool_exec_argv(const char *path, char **argv, size_t argc)
-{
-    write_serial_fmt("[tool-trace] exec path=%s argc=%llu\n",
-                     path != NULL ? path : "(null)",
-                     (unsigned long long)argc);
-    if (argv == NULL) return;
-    for (size_t i = 0; i < argc && argv[i] != NULL; i++)
-    {
-        write_serial_fmt("[tool-trace] argv[%llu]=%s\n",
-                         (unsigned long long)i,
-                         argv[i]);
-    }
-}
-
 static tcb_t alloc_zeroed_tcb(void)
 {
     static_assert(offsetof(struct thread_control_block, syscall_stack) == 0xb48,
@@ -1452,10 +1420,6 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         free_page_directory(new_page_dir);
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)-ENOMEM;
-    }
-    if (process->linux_abi && should_trace_linux_tool_exec(norm_path, kargv))
-    {
-        trace_linux_tool_exec_argv(norm_path, kargv, kargc);
     }
     if (kargc > 0)
     {

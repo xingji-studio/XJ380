@@ -1,0 +1,10 @@
+{
+  "name": "session-main",
+  "description": "XJ380 login and desktop session",
+  "exec_start": "/apps/session-main.elf",
+  "exec_mode": "xj380",
+  "type": "simple",
+  "dependencies": [],
+  "autostart": true,
+  "restart": "on-failure"
+}

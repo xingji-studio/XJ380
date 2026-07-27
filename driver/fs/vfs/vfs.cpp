@@ -606,7 +606,6 @@ err:
     if (allow_alias) {
         char *alias_target = vfs_alias_target_dup(str);
         if (alias_target != NULL) {
-            write_serial_fmt("[busybox-debug] vfs_alias_hit %s -> %s\n", str, alias_target);
             vfs_node_t alias_node = vfs_open_impl(alias_target, follow_final_symlink, false);
             free(alias_target);
             return alias_node;

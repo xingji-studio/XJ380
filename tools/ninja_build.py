@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COMPLETE_BASE_CACHE_VERSION = 2
 
 XBPS_BOOTSTRAP_BASE = (
     "base-minimal bash dash coreutils findutils sed grep gawk diffutils gzip tar "
@@ -29,8 +30,15 @@ def env_bool(name: str, default: str) -> bool:
     return env(name, default) == "1"
 
 
-def uid_root(prefix: str) -> Path:
-    return Path(f"/tmp/{prefix}-{os.getuid()}")
+def user_cache_root() -> Path:
+    xdg_cache_home = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache_home:
+        return Path(xdg_cache_home) / "xj380"
+    return Path.home() / ".cache" / "xj380"
+
+
+def cache_uid_root(prefix: str) -> Path:
+    return user_cache_root() / f"{prefix}-{os.getuid()}"
 
 
 def run(args: list[str], *, cwd: Path = ROOT, env_extra: dict[str, str] | None = None) -> None:
@@ -94,7 +102,15 @@ def fat_offset_bytes() -> int:
 
 
 def complete_base_cache_dir() -> Path:
-    return uid_root("xj380-complete-base")
+    return cache_uid_root("complete-base")
+
+
+def default_vdisk_root() -> Path:
+    return cache_uid_root("vdisk") / "XJ380"
+
+
+def default_installer_root(name: str) -> Path:
+    return cache_uid_root("installer") / name
 
 
 def complete_base_cache_image() -> Path:
@@ -113,26 +129,52 @@ def complete_runtime_hash_file() -> Path:
     return complete_base_cache_dir() / ".runtime-hashes"
 
 
+def hash_path(sha: hashlib._hashlib.HASH, path: Path, *, rel_base: Path | None = None) -> None:
+    if path.is_file():
+        rel = path.relative_to(rel_base) if rel_base is not None else path.relative_to(ROOT)
+        sha.update(rel.as_posix().encode())
+        sha.update(path.read_bytes())
+        return
+    if not path.is_dir():
+        return
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(rel_base) if rel_base is not None else item.relative_to(ROOT)
+            sha.update(rel.as_posix().encode())
+            sha.update(item.read_bytes())
+
+
 def complete_base_cache_key() -> str:
     sha = hashlib.sha256()
+    sha.update(f"complete-base-v{COMPLETE_BASE_CACHE_VERSION}".encode())
     sha.update(env("IMAGE_TOOLCHAIN", "clang").encode())
     sha.update(env("HOST_GCC", "gcc").encode())
     sha.update(env("HOST_CLANG", "clang").encode())
     sha.update(env("HOST_CLANGXX", "clang++").encode())
     for rel in (
-        "tools/ninja_build.py",
         "tools/stage_image_base.sh",
         "tools/stage_image_toolchain.sh",
         "tools/stage_elf_deps.sh",
+        "tools/stage_image_xbps.sh",
+        "tools/stage_prepared_root.sh",
+        "tools/stage_xbps_bootstrap.sh",
+        "1.c",
     ):
         path = ROOT / rel
         if path.is_file():
             sha.update(rel.encode())
             sha.update(path.read_bytes())
-    for path in sorted((ROOT / "resources/musl").glob("*")):
-        if path.is_file():
-            sha.update(path.name.encode())
-            sha.update(path.read_bytes())
+    hash_path(sha, ROOT / "resources/musl")
+
+    for rel in (
+        env("APP_BUSYBOX", "resources/apps/busybox"),
+        env("APP_FASTFETCH", "resources/apps/fastfetch"),
+    ):
+        path = Path(rel)
+        if not path.is_absolute():
+            path = ROOT / path
+        if path.exists():
+            hash_path(sha, path, rel_base=path.parent if path.is_file() else path)
     return sha.hexdigest()
 
 
@@ -271,9 +313,11 @@ def copy_system_apps(root: Path) -> None:
         cp(ROOT / f"out/{name}.elf", system)
     for name in ("calc", "texter", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
-    for name in ("init", "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
+    for name in ("init", "session-main", "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
         cp(ROOT / f"out/{name}.elf", apps)
     cp(ROOT / "out/dyn-hello", apps)
+    for name in ("gsmand", "gsmanctl", "gslogd", "gslogctl"):
+        cp(ROOT / f"out/{name}", apps)
 
 
 def copy_common_assets(root: Path) -> None:
@@ -318,6 +362,8 @@ def stage_runtime_payload(root: Path) -> None:
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
+    if (ROOT / "resources/gsman/services").is_dir():
+        cp(ROOT / "resources/gsman/services", root / "etc/gsman")
 
 
 def strip_linux_compat_payload(root: Path) -> None:
@@ -488,28 +534,31 @@ def installer_prepare() -> None:
 
 def vdisk(*, complete: bool) -> None:
     image = ROOT / "XJ380.img"
-    vdisk_root = Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))
+    vdisk_root = Path(env("VDISK_ROOT", str(default_vdisk_root())))
     if complete:
         base_image = ensure_complete_base_image()
         cache_key = complete_base_cache_key()
         image_key_file = complete_image_base_key_file()
         manifest_file = complete_runtime_hash_file()
+        old_hashes = read_hash_manifest(manifest_file)
+        stage_incremental_payload(vdisk_root)
+        new_hashes = payload_hashes(vdisk_root)
+        removed_files = sorted(set(old_hashes) - set(new_hashes))
         refresh_image = (
             env_bool("COMPLETE_IMAGE_REFRESH", "0")
             or not image.is_file()
             or not manifest_file.is_file()
             or not image_key_file.is_file()
             or image_key_file.read_text(encoding="utf-8").strip() != cache_key
+            or bool(removed_files)
         )
         if refresh_image:
             print(f"Refreshing complete image from cache: {base_image}")
+            if removed_files:
+                print(f"Detected removed payload files: {len(removed_files)}")
             run(["cp", "--reflink=auto", str(base_image), str(image)])
-            old_hashes: dict[str, str] = {}
         else:
             print(f"Incrementally updating changed files in complete image: {image}")
-            old_hashes = read_hash_manifest(manifest_file)
-        stage_incremental_payload(vdisk_root)
-        new_hashes = payload_hashes(vdisk_root)
         removed = prune_unchanged_payload(vdisk_root, old_hashes, new_hashes)
         if removed:
             print(f"Skipped unchanged files: {removed}")
@@ -524,14 +573,14 @@ def vdisk(*, complete: bool) -> None:
 
 def installer_system_stage() -> None:
     installer_prepare()
-    root = Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
+    root = Path(env("INSTALLER_SYSTEM_ROOT", str(default_installer_root("system-root"))))
     reset_dir(root)
     stage_full_system(root, include_linux_compat=True)
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")])
 
 
 def installer_root_stage() -> None:
-    root = Path(env("INSTALLER_ROOT", f"/tmp/xj380-installer-{os.getuid()}/installer-root"))
+    root = Path(env("INSTALLER_ROOT", str(default_installer_root("installer-root"))))
     reset_dir(root)
     for rel in (
         "apps",
@@ -558,7 +607,7 @@ def installer_iso() -> None:
         [
             "sh",
             env("MAKE_INSTALLER_ISO", "tools/make_installer_iso.sh"),
-            env("INSTALLER_ISO_ROOT", f"/tmp/xj380-installer-{os.getuid()}/iso-root"),
+            env("INSTALLER_ISO_ROOT", str(default_installer_root("iso-root"))),
             "out/BOOTX64.efi",
             "out/kernel.krl",
             env("INSTALLER_ROOT_PAK", "out/installer-root.pak"),
@@ -913,8 +962,8 @@ def main() -> None:
     commands = {
         "prepare": prepare,
         "installer-prepare": installer_prepare,
-        "stage-selfhost-user": lambda: stage_selfhost_user(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
-        "stage-linux-compat": lambda: stage_linux_compat(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
+        "stage-selfhost-user": lambda: stage_selfhost_user(Path(env("VDISK_ROOT", str(default_vdisk_root())))),
+        "stage-linux-compat": lambda: stage_linux_compat(Path(env("VDISK_ROOT", str(default_vdisk_root())))),
         "vdisk": lambda: vdisk(complete=False),
         "complete": lambda: vdisk(complete=True),
         "installer-system-stage": installer_system_stage,

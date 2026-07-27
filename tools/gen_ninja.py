@@ -507,6 +507,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     n.comment("USER APPS: single-source GUI utilities")
     for name, src in (
         ("init.elf", "user/init.cpp"),
+        ("session-main.elf", "user/session_main.cpp"),
         ("sigtest.elf", "user/sigtest.cpp"),
         ("posixdemo.elf", "user/posixdemo.cpp"),
         ("libctest.elf", "user/libctest.cpp"),
@@ -626,6 +627,40 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             link_inputs=libvterm_objs,
         )
     )
+
+    n.comment("USER APPS: external gsman Linux-ABI service manager tools")
+    gsman_root = ROOT / "third_party/gsman"
+    gsman_sources = [
+        gsman_root / "Cargo.toml",
+        gsman_root / "Cargo.lock",
+        gsman_root / "README.md",
+        gsman_root / "src/lib.rs",
+        gsman_root / "src/common.rs",
+        gsman_root / "src/gslog.rs",
+        gsman_root / "src/service.rs",
+        gsman_root / "src/sys.rs",
+        gsman_root / "src/xj380.rs",
+        gsman_root / "src/bin/gsmand.rs",
+        gsman_root / "src/bin/gsmanctl.rs",
+        gsman_root / "src/bin/gslogd.rs",
+        gsman_root / "src/bin/gslogctl.rs",
+    ]
+    gsman_stamp = Path("out/gsman/.stamp")
+    n.build(
+        gsman_stamp,
+        "gsman_cargo",
+        gsman_sources,
+        variables={"message": log_desc("RUST", "gsman cargo build")},
+    )
+    for tool_name in ("gsmand", "gsmanctl", "gslogd", "gslogctl"):
+        out_path = Path("out") / tool_name
+        n.build(
+            out_path,
+            "gsman_copy",
+            gsman_stamp,
+            variables={"tool_name": tool_name, "message": log_desc("CP", f"{tool_name} -> {out_path.as_posix()}")},
+        )
+        targets.append(out_path)
 
     # Mbed TLS keeps an explicit allow-list; do not glob the whole vendored tree
     # because unused files may need unsupported libc pieces.
@@ -1191,6 +1226,16 @@ def main() -> None:
         log_desc("LD", "$out"),
     )
     n.rule("copy", "mkdir -p $$(dirname $out) && cp -a $in $out", log_desc("CP", "$in -> $out"))
+    n.rule(
+        "gsman_copy",
+        "mkdir -p $$(dirname $out) && cp -a /tmp/xj380-gsman-target/release/$tool_name $out && chmod +x $out",
+        log_desc("CP", "gsman $tool_name -> $out"),
+    )
+    n.rule(
+        "gsman_cargo",
+        "mkdir -p out/gsman && env CARGO_TARGET_DIR=/tmp/xj380-gsman-target cargo build --manifest-path third_party/gsman/Cargo.toml --release --offline && touch $out",
+        log_desc("RUST", "third_party/gsman"),
+    )
     n.rule("user_cxx_custom", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("user_cc_custom", "mkdir -p $$(dirname $out) && $user_cc $cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("rust_user", "mkdir -p $$(dirname $out) && $rustc $rust_user_flags $in -o $out", log_desc("RUST", "$in -> $out"))
