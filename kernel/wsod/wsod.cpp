@@ -100,12 +100,68 @@ void wsod_nmi(struct X64_REGS *regs, uint64_t error_code)
 // 双重错误
 void wsod_double_fault(struct X64_REGS *regs, uint64_t error_code)
 {
+    disable_scheduler();
+    serial_show_screen_overlay_now();
+    write_serial_string("DOUBLE FAULT\n");
+    write_serial_string("Error Code: ");
+    write_serial_hex(error_code);
+    write_serial_string("\n");
+    if (regs != NULL)
+    {
+        write_serial_string("RIP: ");
+        write_serial_hex(regs->rip);
+        write_serial_string(" RSP: ");
+        write_serial_hex(regs->rsp);
+        write_serial_string(" CS: ");
+        write_serial_hex(regs->cs);
+        write_serial_string("\n");
+    }
+    write_serial_string("Fault Thread Name: ");
+    if (get_current_task() != NULL)
+    {
+        write_serial_string(get_current_task()->name);
+        write_serial_string(" ");
+        write_serial_hex((uint64_t)get_current_task());
+    }
+    else
+    {
+        write_serial_string("<none>");
+    }
+    write_serial_string("\n");
     do_wsod("DOUBLE_FAULT", regs);
 }
 
 // 内核错误
 void wsod_system_kernel_error(struct X64_REGS *regs, uint64_t error_code)
 {
+    disable_scheduler();
+    serial_show_screen_overlay_now();
+    write_serial_string("SYSTEM KERNEL ERROR\n");
+    write_serial_string("Error Code: ");
+    write_serial_hex(error_code);
+    write_serial_string("\n");
+    if (regs != NULL)
+    {
+        write_serial_string("RIP: ");
+        write_serial_hex(regs->rip);
+        write_serial_string(" RSP: ");
+        write_serial_hex(regs->rsp);
+        write_serial_string(" CS: ");
+        write_serial_hex(regs->cs);
+        write_serial_string("\n");
+    }
+    write_serial_string("Fault Thread Name: ");
+    if (get_current_task() != NULL)
+    {
+        write_serial_string(get_current_task()->name);
+        write_serial_string(" ");
+        write_serial_hex((uint64_t)get_current_task());
+    }
+    else
+    {
+        write_serial_string("<none>");
+    }
+    write_serial_string("\n");
     do_wsod("SYSTEM_KERNEL_ERROR", regs);
 }
 

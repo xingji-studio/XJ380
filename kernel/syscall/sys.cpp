@@ -18,6 +18,7 @@
 #include <task/ipc.h>
 #include <mutex.h>
 #include <math.hpp>
+#include <smp/smp.h>
 #include <user/user.h>
 
 extern lock_queue *pcb_group_queue;
@@ -71,13 +72,6 @@ static bool add_u64_i64(uint64_t base, int64_t offset, uint64_t *out)
     return true;
 }
 
-static bool trace_xbps_wait_task()
-{
-    tcb_t task = get_current_task();
-    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
-    return strstr(task->name, "xbps") != NULL || strstr(task->parent_group->name, "xbps") != NULL;
-}
-
 static size_t bounded_strlen(const char *str, size_t max_len)
 {
     if (str == NULL) return 0;
@@ -113,6 +107,20 @@ static bool process_has_other_live_thread(pcb_t process, tcb_t exiting_thread)
     }
     spin_unlock(&process->thread_queue->lock);
     return has_live_thread;
+}
+
+static bool process_is_current_on_any_cpu(pcb_t process)
+{
+    if (process == NULL) return false;
+
+    for (size_t i = 0; i < get_cpu_num(); i++)
+    {
+        PROCESSOR_INFO *cpu = get_cpu(i);
+        tcb_t task = cpu != NULL ? cpu->current_task : NULL;
+        if (task != NULL && task->parent_group == process) return true;
+    }
+
+    return false;
 }
 
 static uint8_t dirent_type_from_node(vfs_node_t node)
@@ -246,6 +254,25 @@ static bool busybox_debug_current_linux_abi()
 {
     tcb_t task = get_current_task();
     return task != NULL && task->parent_group != NULL && task->parent_group->linux_abi;
+}
+
+static bool trace_clang_cc1_current()
+{
+    tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
+    if (process == NULL || !process->linux_abi) return false;
+    if (strcmp(process->name, "clang") != 0) return false;
+    return process->cmdline != NULL && strstr(process->cmdline, "-cc1") != NULL;
+}
+
+static bool trace_clang_cc1_emit_obj_current()
+{
+    tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
+    if (process == NULL || !process->linux_abi) return false;
+    if (strcmp(process->name, "clang") != 0) return false;
+    if (process->cmdline == NULL || strstr(process->cmdline, "-cc1") == NULL) return false;
+    return strstr(process->cmdline, "-emit-obj") != NULL;
 }
 
 static uint64_t copy_stat_to_user(struct stat *user_stat, const struct stat *kstat)
@@ -639,16 +666,9 @@ static uint64_t wait4_reap_child(pcb_t parent, pcb_t child, int *status)
     }
 
     wait4_discard_exit_message(parent, child_pid);
-    if (trace_xbps_wait_task())
-    {
-        write_serial_fmt("[DEBUG-xbps-wait] reap parent=%s pid=%llu child=%s child_pid=%llu exit=%d status=%d\n",
-                         parent->name,
-                         (unsigned long long)parent->pid,
-                         child->name,
-                         (unsigned long long)child_pid,
-                         child->exit_code,
-                         child->status);
-    }
+    while (process_is_current_on_any_cpu(child))
+        scheduler_yield();
+
     kill_proc(child, child->exit_code, false);
     return child_pid;
 }
@@ -769,6 +789,8 @@ sys_(close, int fd)
     if (unlikely(fd < 0)) return SYSCALL_FAULT_(EINVAL);
     fd_file_handle *handle = (fd_file_handle *)queue_remove_at(get_current_task()->parent_group->file_open, fd);
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] close fd=%d\n", fd);
     vfs_close(handle->node);
     free(handle);
     return 0;
@@ -850,10 +872,20 @@ sys_(write, int fd, uint8_t *buffer, size_t size)
     if (handle->node->type & file_socket)
     {
         int64_t ret = write_from_user_buffer(handle, buffer, size, true);
+        if (trace_clang_cc1_emit_obj_current())
+            write_serial_fmt("[cc1-trace] write fd=%d size=%llu(socket) -> %lld\n",
+                             fd,
+                             (unsigned long long)size,
+                             (long long)ret);
         if (ret < 0) return SYSCALL_FAULT_((int)-ret);
         return (uint64_t)ret;
     }
     int64_t ret = write_from_user_buffer(handle, buffer, size, false);
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] write fd=%d size=%llu -> %lld\n",
+                         fd,
+                         (unsigned long long)size,
+                         (long long)ret);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
     return (uint64_t)ret;
 }
@@ -1324,23 +1356,11 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
 
     pcb_t parent = get_current_task()->parent_group;
     long  pid    = (long)(int32_t)(uint32_t)pid_value;
-    bool  trace  = trace_xbps_wait_task();
     (void)rusage;
     if (parent == NULL || parent->child_pcb == NULL) return SYSCALL_FAULT_(ECHILD);
     if ((options & ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED)) != 0) return SYSCALL_FAULT_(EINVAL);
     if (pid < -1 || pid == 0) return SYSCALL_FAULT_(EINVAL);
     if (wait4_find_child(parent, pid) == NULL) return SYSCALL_FAULT_(ECHILD);
-
-    if (trace)
-    {
-        write_serial_fmt("[DEBUG-xbps-wait] enter parent=%s parent_pid=%llu wait_pid=%ld options=0x%x children=%llu ipc=%llu\n",
-                         parent->name,
-                         (unsigned long long)parent->pid,
-                         pid,
-                         options,
-                         (unsigned long long)parent->child_pcb->size,
-                         parent->ipc_queue != NULL ? (unsigned long long)parent->ipc_queue->size : 0ULL);
-    }
 
     pcb_t zombie = wait4_find_zombie_child(parent, pid);
     if (zombie != NULL) return wait4_reap_child(parent, zombie, status);
@@ -1357,15 +1377,6 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
         ipc_message_t message = wait4_pop_exit_message(parent, pid, false);
         if (message == NULL)
         {
-            if (trace && (spins == 1000 || spins == 10000 || spins == 100000))
-            {
-                write_serial_fmt("[DEBUG-xbps-wait] waiting parent=%s wait_pid=%ld children=%llu ipc=%llu spins=%llu\n",
-                                 parent->name,
-                                 pid,
-                                 (unsigned long long)parent->child_pcb->size,
-                                 parent->ipc_queue != NULL ? (unsigned long long)parent->ipc_queue->size : 0ULL,
-                                 (unsigned long long)spins);
-            }
             spins++;
             __asm__ volatile("pause");
             scheduler_yield();
@@ -1375,14 +1386,6 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
         int exit_code = (int)message->data[0] | ((int)message->data[1] << 8) | ((int)message->data[2] << 16) |
                         ((int)message->data[3] << 24);
         int child_pid = message->pid;
-        if (trace)
-        {
-            write_serial_fmt("[DEBUG-xbps-wait] got-msg parent=%s wait_pid=%ld child_pid=%d exit=%d\n",
-                             parent->name,
-                             pid,
-                             child_pid,
-                             exit_code);
-        }
         free(message);
 
         pcb_t child = wait4_find_child(parent, child_pid);
@@ -1521,7 +1524,7 @@ sys_(arch_prctl, uint64_t code, uint64_t addr)
     //     write_gsbase(thread->gs_base);
     //     break;
     // case ARCH_GET_GS: return thread->gs_base;
-    default: return SYSCALL_FAULT;
+    default: return SYSCALL_FAULT_(EINVAL);
     }
     return 0;
 }
@@ -1613,6 +1616,60 @@ static uint64_t timespec_to_ns_checked(const struct timespec *ts, bool *ok)
     if ((uint64_t)ts->tv_sec > (UINT64_MAX - (uint64_t)ts->tv_nsec) / 1000000000ULL) return 0;
     if (ok != NULL) *ok = true;
     return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+}
+
+struct futex_waiter
+{
+    futex_waiter     *next;
+    tcb_t             task;
+    page_directory_t *pagedir;
+    uint32_t         *uaddr;
+    bool              woken;
+};
+
+static spin_t futex_wait_lock = SPIN_INIT;
+static futex_waiter *futex_waiters = NULL;
+
+static void futex_remove_waiter_locked(futex_waiter *waiter)
+{
+    if (waiter == NULL) return;
+
+    futex_waiter **cursor = &futex_waiters;
+    while (*cursor != NULL)
+    {
+        if (*cursor == waiter)
+        {
+            *cursor = waiter->next;
+            waiter->next = NULL;
+            return;
+        }
+        cursor = &(*cursor)->next;
+    }
+}
+
+int futex_wake_address(page_directory_t *pagedir, uint32_t *uaddr, int max_wake)
+{
+    if (pagedir == NULL || uaddr == NULL || max_wake <= 0) return 0;
+
+    int woke = 0;
+    spin_lock(&futex_wait_lock);
+    futex_waiter **cursor = &futex_waiters;
+    while (*cursor != NULL && woke < max_wake)
+    {
+        futex_waiter *waiter = *cursor;
+        if (waiter->pagedir == pagedir && waiter->uaddr == uaddr)
+        {
+            *cursor = waiter->next;
+            waiter->next = NULL;
+            waiter->woken = true;
+            scheduler_wake_task(waiter->task);
+            woke++;
+            continue;
+        }
+        cursor = &waiter->next;
+    }
+    spin_unlock(&futex_wait_lock);
+    return woke;
 }
 
 sys_(nano_sleep, void *time_handle)
@@ -1715,6 +1772,12 @@ sys_(ioctl, int fd, int options, void *arg2)
     }
 
     int ret = vfs_ioctl(handle->node, options, karg);
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] ioctl fd=%d req=0x%x arg=%p -> %d\n",
+                         fd,
+                         options,
+                         arg2,
+                         ret);
     if (ret == EOK && arg_size > 0 && ioctl_writes_user(options) &&
         !copy_to_user_pagedir(current_user_pagedir(), arg2, karg, arg_size))
     {
@@ -2032,14 +2095,26 @@ static bool heap_insert_range(pcb_t process, uint64_t start, uint64_t end)
 
 uint64_t sys_brk(uint64_t brk) {
     pcb_t process = get_current_task()->parent_group;
+    bool trace_clang = trace_clang_cc1_emit_obj_current();
 
     // Linux 语义里 brk(0) 用来查询当前 program break，不能返回堆起点。
     if (!brk) {
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] brk query -> 0x%llx (start=0x%llx end=0x%llx)\n",
+                             (unsigned long long)process->brk_current,
+                             (unsigned long long)process->brk_start,
+                             (unsigned long long)process->brk_end);
         return process->brk_current;
     }
 
     // 用户堆只能在装载器预留的 brk 区间里伸缩，越界时保持原 break 不变。
     if (brk < process->brk_start || brk > process->brk_end) {
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] brk reject req=0x%llx cur=0x%llx start=0x%llx end=0x%llx\n",
+                             (unsigned long long)brk,
+                             (unsigned long long)process->brk_current,
+                             (unsigned long long)process->brk_start,
+                             (unsigned long long)process->brk_end);
         return process->brk_current;
     }
 
@@ -2067,8 +2142,8 @@ uint64_t sys_brk(uint64_t brk) {
             return process->brk_current;
         }
 
-        if (!lazy_infoalloc(process, old_map_end, new_map_end - old_map_end,
-                            PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE, 0))
+        if (!map_zero_user_range(process->pagedir, old_map_end, new_map_end - old_map_end,
+                                 PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE))
         {
             vma_unmap_range(&process->vma_manager, old_map_end, new_map_end);
             mm_op_lock_release();
@@ -2085,11 +2160,19 @@ uint64_t sys_brk(uint64_t brk) {
 
     mm_op_lock_release();
 
+    if (trace_clang)
+        write_serial_fmt("[cc1-trace] brk set req=0x%llx -> 0x%llx old_map_end=0x%llx new_map_end=0x%llx\n",
+                         (unsigned long long)brk,
+                         (unsigned long long)process->brk_current,
+                         (unsigned long long)old_map_end,
+                         (unsigned long long)new_map_end);
     return process->brk_current;
 }
 
 sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
          uint64_t offset) {
+
+    bool trace_clang = trace_clang_cc1_current();
 
     addr = addr & (~(PAGE_SIZE - 1));
 
@@ -2185,6 +2268,15 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (!(flags & MAP_ANONYMOUS)) {
         uint64_t ret = (uint64_t)vfs_map(file_handle->node, start_addr, aligned_len, prot, flags, offset);
         mm_op_lock_release();
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] mmap file addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=%d off=0x%llx -> 0x%llx\n",
+                             (unsigned long long)addr,
+                             (unsigned long long)aligned_len,
+                             (unsigned long long)prot,
+                             (unsigned long long)flags,
+                             fd,
+                             (unsigned long long)offset,
+                             (unsigned long long)ret);
         return ret;
     }
 
@@ -2196,13 +2288,28 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         if (!(prot & PROT_EXEC)) pt_flags |= PTE_NO_EXECUTE;
     }
 
-    if (!lazy_infoalloc(process, start_addr, aligned_len, pt_flags, flags)) {
+    bool anon_map_ok = false;
+    if (process->linux_abi)
+        anon_map_ok = map_zero_user_range(pagedir, start_addr, aligned_len, pt_flags);
+    else
+        anon_map_ok = lazy_infoalloc(process, start_addr, aligned_len, pt_flags, flags);
+
+    if (!anon_map_ok) {
         vma_unmap_range(mgr, start_addr, end_addr);
         mm_op_lock_release();
         return SYSCALL_FAULT_(ENOMEM);
     }
     mm_op_lock_release();
 
+    if (trace_clang)
+        write_serial_fmt("[cc1-trace] mmap anon addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=%d off=0x%llx -> 0x%llx\n",
+                         (unsigned long long)addr,
+                         (unsigned long long)aligned_len,
+                         (unsigned long long)prot,
+                         (unsigned long long)flags,
+                         fd,
+                         (unsigned long long)offset,
+                         (unsigned long long)start_addr);
     return start_addr;
 
     return addr;
@@ -2223,6 +2330,7 @@ sys_(madvise, uint64_t addr, size_t length, int advice)//掩饰一下啦
 
 sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
 {
+    bool trace_clang = trace_clang_cc1_current();
     if (length == 0) return 0;
 
     addr = addr & (~(PAGE_SIZE - 1));
@@ -2276,10 +2384,16 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
     update_lazy_pte_flags(process, start, end, pte_flags);
 
     mm_op_lock_release();
+    if (trace_clang)
+        write_serial_fmt("[cc1-trace] mprotect addr=0x%llx len=0x%llx prot=0x%llx -> 0\n",
+                         (unsigned long long)addr,
+                         (unsigned long long)length,
+                         (unsigned long long)prot);
     return 0;
 }
 
 sys_(munmap, uint64_t addr, size_t size) {
+    bool trace_clang = trace_clang_cc1_current();
     if (size == 0) return 0;
 
     addr = addr & (~(PAGE_SIZE - 1));
@@ -2297,11 +2411,16 @@ sys_(munmap, uint64_t addr, size_t size) {
 
     unmap_virtual_page(get_current_task()->parent_group, addr, size);
     unmap_page_range(get_current_directory(), addr, size);
+    if (trace_clang)
+        write_serial_fmt("[cc1-trace] munmap addr=0x%llx len=0x%llx -> 0\n",
+                         (unsigned long long)addr,
+                         (unsigned long long)size);
     return 0;
 }
 
 sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags,
          uint64_t new_addr) {
+    bool trace_clang = trace_clang_cc1_emit_obj_current();
     old_addr = old_addr & (~(PAGE_SIZE - 1));
     new_addr = new_addr & (~(PAGE_SIZE - 1));
     if (!align_up_u64(old_size, PAGE_SIZE, &old_size) ||
@@ -2323,6 +2442,13 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         if (new_end < vma->vm_end)
             unmap_page_range(get_current_directory(), new_end, vma->vm_end - new_end);
         vma->vm_end = vma->vm_start + new_size;
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] mremap shrink old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx -> 0x%llx\n",
+                             (unsigned long long)old_addr,
+                             (unsigned long long)old_size,
+                             (unsigned long long)new_size,
+                             (unsigned long long)flags,
+                             (unsigned long long)old_addr);
         return old_addr;
     }
 
@@ -2349,6 +2475,13 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
         vma->vm_end = new_end;
         mgr->vm_used += new_end - old_end;
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] mremap grow-inplace old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx -> 0x%llx\n",
+                             (unsigned long long)old_addr,
+                             (unsigned long long)old_size,
+                             (unsigned long long)new_size,
+                             (unsigned long long)flags,
+                             (unsigned long long)old_addr);
         return old_addr;
     }
 
@@ -2420,6 +2553,14 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         }
 
         sys_munmap(old_addr, old_size, 0, 0, 0, 0, regs);
+        if (trace_clang)
+            write_serial_fmt("[cc1-trace] mremap move old=0x%llx old_size=0x%llx new_size=0x%llx flags=0x%llx new_addr=0x%llx -> 0x%llx\n",
+                             (unsigned long long)old_addr,
+                             (unsigned long long)old_size,
+                             (unsigned long long)new_size,
+                             (unsigned long long)flags,
+                             (unsigned long long)new_addr,
+                             (unsigned long long)start_addr);
         return start_addr;
     }
 
@@ -2900,13 +3041,23 @@ sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask)
 
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset)
 {
-    return syscall_ssetmask(how, set, oldset);
+    int ret = syscall_ssetmask(how, set, oldset);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] rt_sigprocmask how=%d set=%p old=%p -> %d\n", how, set, oldset, ret);
+    return ret;
 }
 
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize)
 {
     if (sigsetsize < sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
     int ret = syscall_sig_action(sig, action, oldaction);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] rt_sigaction sig=%d act=%p old=%p sz=%llu -> %d\n",
+                         sig,
+                         action,
+                         oldaction,
+                         (unsigned long long)sigsetsize,
+                         ret);
     return ret < 0 ? (uint64_t)ret : (uint64_t)ret;
 }
 
@@ -3102,28 +3253,94 @@ sys_(set_tid_address, int *tidptr)
     return task->tid;
 }
 
+sys_(set_robust_list, void *head, size_t len)
+{
+    static constexpr size_t ROBUST_LIST_HEAD_SIZE_X86_64 = 24;
+
+    if (head != NULL && !user_range_mapped(current_user_pagedir(), head, sizeof(uint64_t)))
+        return SYSCALL_FAULT_(EFAULT);
+    if (len != ROBUST_LIST_HEAD_SIZE_X86_64) return SYSCALL_FAULT_(EINVAL);
+    return 0;
+}
+
 sys_(futex, uint32_t *uaddr, int op, uint32_t val, const struct timespec *timeout, uint32_t *uaddr2, uint32_t val3)
 {
-    (void)timeout;
     (void)uaddr2;
     (void)val3;
 
     if (uaddr == NULL) return SYSCALL_FAULT_(EFAULT);
 
-    uint32_t current = 0;
     int cmd = op & 0x7f;
 
     switch (cmd)
     {
     case FUTEX_WAIT:
-    case FUTEX_WAIT_BITSET:
-        if (!copy_from_user_pagedir(current_user_pagedir(), &current, uaddr, sizeof(current)))
+    case FUTEX_WAIT_BITSET: {
+        page_directory_t *pagedir = current_user_pagedir();
+        tcb_t task = get_current_task();
+        if (pagedir == NULL || task == NULL) return SYSCALL_FAULT_(EFAULT);
+
+        uint64_t wakeup_time = 0;
+        if (timeout != NULL)
+        {
+            struct timespec k_timeout;
+            if (!copy_from_user_pagedir(pagedir, &k_timeout, timeout, sizeof(k_timeout)))
+                return SYSCALL_FAULT_(EFAULT);
+
+            bool ok = false;
+            uint64_t delta = timespec_to_ns_checked(&k_timeout, &ok);
+            if (!ok) return SYSCALL_FAULT_(EINVAL);
+
+            uint64_t now = nanoTime();
+            wakeup_time = now + delta;
+            if (wakeup_time < now) wakeup_time = (uint64_t)-1;
+        }
+
+        futex_waiter *waiter = (futex_waiter *)malloc(sizeof(futex_waiter));
+        if (waiter == NULL) return SYSCALL_FAULT_(ENOMEM);
+        memset(waiter, 0, sizeof(*waiter));
+        waiter->task = task;
+        waiter->pagedir = pagedir;
+        waiter->uaddr = uaddr;
+
+        uint32_t current = 0;
+        spin_lock(&futex_wait_lock);
+        if (!copy_from_user_pagedir(pagedir, &current, uaddr, sizeof(current)))
+        {
+            spin_unlock(&futex_wait_lock);
+            free(waiter);
             return SYSCALL_FAULT_(EFAULT);
-        if (current != val) return SYSCALL_FAULT_(EAGAIN);
-        scheduler_yield();
-        return SYSCALL_FAULT_(ETIMEDOUT);
+        }
+        if (current != val)
+        {
+            spin_unlock(&futex_wait_lock);
+            free(waiter);
+            return SYSCALL_FAULT_(EAGAIN);
+        }
+
+        waiter->next = futex_waiters;
+        futex_waiters = waiter;
+        task->wakeup_time = wakeup_time;
+        task->status = WAIT;
+        spin_unlock(&futex_wait_lock);
+
+        do {
+            scheduler_yield();
+        } while (task->status == WAIT);
+
+        if (task->status == START) task->status = RUNNING;
+        task->wakeup_time = 0;
+
+        spin_lock(&futex_wait_lock);
+        futex_remove_waiter_locked(waiter);
+        bool woken = waiter->woken;
+        spin_unlock(&futex_wait_lock);
+        free(waiter);
+
+        return woken ? 0 : SYSCALL_FAULT_(ETIMEDOUT);
+    }
     case FUTEX_WAKE:
-        return 0;
+        return futex_wake_address(current_user_pagedir(), uaddr, (int)val);
     default:
         return SYSCALL_FAULT_(ENOSYS);
     }
@@ -3149,6 +3366,11 @@ sys_(fstat, int fd, struct stat *buf)
     struct stat kstat;
     uint64_t ret = fill_stat_from_node(handle->node, &kstat);
     if ((int64_t)ret < 0) return ret;
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] fstat fd=%d -> mode=0%llo size=%llu\n",
+                         fd,
+                         (unsigned long long)kstat.st_mode,
+                         (unsigned long long)kstat.st_size);
     return copy_stat_to_user(buf, &kstat);
 }
 
@@ -3305,6 +3527,12 @@ sys_(lseek, int fd, int64_t offset, size_t whence)
     }
 
     handle->offset = (size_t)new_offset;
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] lseek fd=%d off=%lld whence=%llu -> 0x%llx\n",
+                         fd,
+                         (long long)offset,
+                         (unsigned long long)whence,
+                         (unsigned long long)handle->offset);
     return handle->offset;
 }
 
@@ -3651,6 +3879,14 @@ sys_(newfstatat, int dirfd, char *pathname, struct stat *buf, uint64_t flags)
     uint64_t ret = (flags & AT_SYMLINK_NOFOLLOW) ?
                    lstat_kernel_path(resolved, &kstat) :
                    stat_kernel_path(resolved, &kstat);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] newfstatat dirfd=%d path=%s flags=0x%llx -> %lld mode=0%llo size=%llu\n",
+                         dirfd,
+                         resolved != NULL ? resolved : "(null)",
+                         (unsigned long long)flags,
+                         (long long)ret,
+                         (unsigned long long)kstat.st_mode,
+                         (unsigned long long)kstat.st_size);
 
     free(resolved);
     if ((int64_t)ret < 0) return ret;
@@ -3667,6 +3903,15 @@ sys_(statx, int dirfd, char *pathname, uint64_t flags, uint64_t mask, struct sta
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     uint64_t ret = stat_kernel_path(resolved, &simple);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] statx dirfd=%d path=%s flags=0x%llx mask=0x%llx -> %lld mode=0%llo size=%llu\n",
+                         dirfd,
+                         resolved != NULL ? resolved : "(null)",
+                         (unsigned long long)flags,
+                         (unsigned long long)mask,
+                         (long long)ret,
+                         (unsigned long long)simple.st_mode,
+                         (unsigned long long)simple.st_size);
     free(resolved);
     if ((int64_t)ret < 0) return ret;
 
@@ -3893,10 +4138,6 @@ sys_(access, char *filename)
 
     struct stat buf;
     uint64_t stat_ret = stat_kernel_path(path, &buf);
-    if (busybox_debug_current_linux_abi())
-    {
-        write_serial_fmt("[busybox-debug] access path=%s ret=%lld\n", path, (long long)stat_ret);
-    }
     free(path);
     return stat_ret;
 }
@@ -3915,15 +4156,6 @@ sys_(faccessat)
 
     struct stat buf;
     uint64_t ret = stat_kernel_path(resolved, &buf);
-    if (busybox_debug_current_linux_abi())
-    {
-        write_serial_fmt("[busybox-debug] faccessat dirfd=%d path=%s mode=0x%llx ret=%lld\n",
-                         dirfd,
-                         resolved,
-                         (unsigned long long)mode,
-                         (long long)ret);
-    }
-
     free(resolved);
 
     return ret;
@@ -3945,16 +4177,6 @@ sys_(faccessat2)
 
     struct stat buf;
     uint64_t ret = stat_kernel_path(resolved, &buf);
-    if (busybox_debug_current_linux_abi())
-    {
-        write_serial_fmt("[busybox-debug] faccessat2 dirfd=%llu path=%s mode=0x%llx flags=0x%llx ret=%lld\n",
-                         (unsigned long long)dirfd,
-                         resolved,
-                         (unsigned long long)mode,
-                         (unsigned long long)flag,
-                         (long long)ret);
-    }
-
     free(resolved);
 
     return ret;
@@ -3972,6 +4194,13 @@ sys_(openat)
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     uint64_t ret = open_kernel_path(path, flags, mode);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] openat dirfd=%d path=%s flags=0x%llx mode=0%llo -> %lld\n",
+                         dirfd,
+                         path != NULL ? path : "(null)",
+                         (unsigned long long)flags,
+                         (unsigned long long)mode,
+                         (long long)ret);
 
     free(path);
 
@@ -4100,6 +4329,12 @@ sys_(pread, int fd, uint8_t *buffer, size_t size, uint64_t offset)
     if (handle->node->size != (uint64_t)-1 && offset >= handle->node->size) return 0;
 
     int64_t ret = read_to_user_buffer(handle, buffer, size, false, (size_t)offset, false);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] pread fd=%d size=%llu off=0x%llx -> %lld\n",
+                         fd,
+                         (unsigned long long)size,
+                         (unsigned long long)offset,
+                         (long long)ret);
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
 }
 
@@ -4118,6 +4353,12 @@ sys_(pwrite, int fd, uint8_t *buffer, size_t size, int64_t offset)
     handle->offset = (size_t)offset;
     int64_t ret = write_from_user_buffer(handle, buffer, size, false);
     handle->offset = old_offset;
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] pwrite fd=%d size=%llu off=0x%llx -> %lld\n",
+                         fd,
+                         (unsigned long long)size,
+                         (unsigned long long)offset,
+                         (long long)ret);
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
 }
 
@@ -4415,6 +4656,11 @@ sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath)
     if (newnode) { vfs_delete(newnode); }
 
     uint64_t ret = vfs_rename(oldnode, resolved_new) == VFS_STATUS_SUCCESS ? 0 : SYSCALL_FAULT_(ENOENT);
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] renameat old=%s new=%s -> %lld\n",
+                         resolved_old != NULL ? resolved_old : "(null)",
+                         resolved_new != NULL ? resolved_new : "(null)",
+                         (long long)ret);
     vfs_close(oldnode);
     free(resolved_old);
     free(resolved_new);
@@ -4564,6 +4810,10 @@ sys_(readlink)
         free(kbuf);
         return SYSCALL_FAULT_(EFAULT);
     }
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] readlink path=%s -> %llu\n",
+                         path != NULL ? path : "(null)",
+                         (unsigned long long)read);
     free(kbuf);
     return read;
 }
@@ -4605,6 +4855,11 @@ sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
         free(kbuf);
         return SYSCALL_FAULT_(EFAULT);
     }
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] readlinkat dirfd=%d path=%s -> %llu\n",
+                         dirfd,
+                         path != NULL ? path : "(null)",
+                         (unsigned long long)read);
     free(kbuf);
     return read;
 }
@@ -4646,6 +4901,10 @@ sys_(ftruncate, int fd, uint64_t length)
     if (handle->node->type == file_dir) return SYSCALL_FAULT_(EISDIR);
     if (vfs_resize(handle->node, length) != VFS_STATUS_SUCCESS) return SYSCALL_FAULT_(EIO);
     if (handle->offset > length) handle->offset = length;
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] ftruncate fd=%d len=0x%llx -> 0\n",
+                         fd,
+                         (unsigned long long)length);
     return 0;
 }
 
@@ -4655,6 +4914,8 @@ sys_(fsync, int fd)
     fd_file_handle *handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, fd);
     if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
     vfs_update(handle->node);
+    if (trace_clang_cc1_emit_obj_current())
+        write_serial_fmt("[cc1-trace] fsync fd=%d -> 0\n", fd);
     return 0;
 }
 
@@ -4731,6 +4992,12 @@ sys_(getrandom, void *buf, size_t buflen, uint64_t flags)
     }
 
     free(bounce);
+    if (trace_clang_cc1_current())
+        write_serial_fmt("[cc1-trace] getrandom buf=%p len=%llu flags=0x%llx -> %llu\n",
+                         buf,
+                         (unsigned long long)buflen,
+                         (unsigned long long)flags,
+                         (unsigned long long)written);
     return written;
 }
 
@@ -4925,13 +5192,6 @@ sys_(chmod, char *path, uint64_t mode)
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     vfs_node_t node = vfs_open(resolved);
-    if (busybox_debug_current_linux_abi())
-    {
-        write_serial_fmt("[busybox-debug] chmod path=%s mode=0%llo open=%s\n",
-                         resolved,
-                         (unsigned long long)(mode & 07777),
-                         node != NULL ? "hit" : "miss");
-    }
     free(resolved);
     if (node == NULL) return SYSCALL_FAULT_(ENOENT);
 
@@ -4996,15 +5256,6 @@ sys_(fchmodat, int dirfd, char *pathname, uint64_t mode, int flags)
     if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
 
     vfs_node_t node = vfs_open(resolved);
-    if (busybox_debug_current_linux_abi())
-    {
-        write_serial_fmt("[busybox-debug] fchmodat dirfd=%d path=%s mode=0%llo flags=0x%x open=%s\n",
-                         dirfd,
-                         resolved,
-                         (unsigned long long)(mode & 07777),
-                         flags,
-                         node != NULL ? "hit" : "miss");
-    }
     free(resolved);
     if (node == NULL) return SYSCALL_FAULT_(ENOENT);
 

@@ -78,6 +78,39 @@ extern uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldata
 static void close_exec_file_descriptors(pcb_t process);
 static void close_process_file_table(pcb_t pcb);
 static bool fd_table_unref(pcb_t pcb);
+extern int futex_wake_address(page_directory_t *pagedir, uint32_t *uaddr, int max_wake);
+
+static bool should_trace_linux_tool_exec(const char *path, char **argv)
+{
+    if (path == NULL) return false;
+
+    const char *base = strrchr(path, '/');
+    base = base != NULL ? base + 1 : path;
+    if (strcmp(base, "clang") == 0) return true;
+    if (strcmp(base, "ld") == 0) return true;
+    if (strcmp(base, "x86_64-pc-linux-gnu-ld") == 0) return true;
+    if (argv != NULL && argv[0] != NULL)
+    {
+        if (strcmp(argv[0], "clang") == 0) return true;
+        if (strcmp(argv[0], "ld") == 0) return true;
+        if (strcmp(argv[0], "x86_64-pc-linux-gnu-ld") == 0) return true;
+    }
+    return false;
+}
+
+static void trace_linux_tool_exec_argv(const char *path, char **argv, size_t argc)
+{
+    write_serial_fmt("[tool-trace] exec path=%s argc=%llu\n",
+                     path != NULL ? path : "(null)",
+                     (unsigned long long)argc);
+    if (argv == NULL) return;
+    for (size_t i = 0; i < argc && argv[i] != NULL; i++)
+    {
+        write_serial_fmt("[tool-trace] argv[%llu]=%s\n",
+                         (unsigned long long)i,
+                         argv[i]);
+    }
+}
 
 static tcb_t alloc_zeroed_tcb(void)
 {
@@ -426,7 +459,7 @@ void kill_proc0(pcb_t pcb)
     free(exe_path);
     free(elf_file);
     if (envp) free_envp(envp);
-    if (!vfork && pagedir != NULL && pagedir != get_kernel_pagedir()) free_page_directory(pagedir);
+    if (!vfork && pagedir != NULL && pagedir != get_kernel_pagedir() && !pcb->linux_abi) free_page_directory(pagedir);
     free_tty(tty);
     free(xtttp);
     free(pcb);
@@ -440,6 +473,7 @@ static void clear_child_tid_if_requested(tcb_t task)
 
     int zero = 0;
     copy_to_user_pagedir(task->tid_directory, (void *)task->clear_child_tid, &zero, sizeof(zero));
+    futex_wake_address(task->tid_directory, (uint32_t *)task->clear_child_tid, 1);
     task->clear_child_tid = 0;
     task->tid_directory = NULL;
 }
@@ -573,20 +607,6 @@ static uint64_t build_user_stack(tcb_t task, uint64_t sp, uint64_t entry_point, 
         return 0;
     }
     if (argc > (int)EXECVE_VECTOR_MAX) argc = (int)EXECVE_VECTOR_MAX;
-    write_serial_fmt("[busybox-debug] build_user_stack proc=%s pid=%llu argc=%d argv_source=%s cmdline=%s\n",
-                     task->parent_group ? task->parent_group->name : "(null)",
-                     task->parent_group ? (unsigned long long)task->parent_group->pid : 0ULL,
-                     argc,
-                     argv_owned_by_parser ? "cmdline" : "tcb",
-                     task->parent_group && task->parent_group->cmdline ? task->parent_group->cmdline : "(null)");
-    if (argv != NULL)
-    {
-        for (int i = 0; i < argc && argv[i] != NULL; i++)
-        {
-            write_serial_fmt("[busybox-debug] build_user_stack argv[%d]=%s\n", i, argv[i]);
-        }
-    }
-
     char **envp = task->parent_group->envp ? task->parent_group->envp : current_user->envp;
 
     uint64_t tmp_stack = sp;
@@ -1115,15 +1135,6 @@ static int rewrite_shebang_exec(vfs_node_t *node, char **norm_path, char ***argv
         return -ENOENT;
     }
 
-    if (get_current_task() != NULL && get_current_task()->parent_group != NULL &&
-        get_current_task()->parent_group->linux_abi)
-    {
-        write_serial_fmt("[busybox-debug] shebang %s -> %s argc=%llu\n",
-                         *norm_path,
-                         interp,
-                         (unsigned long long)out_i);
-    }
-
     vfs_close(*node);
     *node = interp_node;
     free(*norm_path);
@@ -1365,13 +1376,6 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         return (uint64_t)-ENOMEM;
     }
     vfs_node_t node      = vfs_open(norm_path);
-    if (process != NULL && process->linux_abi)
-    {
-        write_serial_fmt("[busybox-debug] execve request path=%s argv0=%s open=%s\n",
-                         norm_path,
-                         (kargv != NULL && kargv[0] != NULL) ? kargv[0] : "(null)",
-                         node == NULL ? "miss" : "hit");
-    }
     if (node == NULL)
     {
         free(norm_path);
@@ -1448,6 +1452,10 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         free_page_directory(new_page_dir);
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)-ENOMEM;
+    }
+    if (process->linux_abi && should_trace_linux_tool_exec(norm_path, kargv))
+    {
+        trace_linux_tool_exec_argv(norm_path, kargv, kargc);
     }
     if (kargc > 0)
     {
@@ -1595,33 +1603,7 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)exec_ret;
     }
-    uint64_t stack = page_reserve_user_range(get_current_directory(), BIG_USER_STACK);
-    if (stack == 0)
-    {
-        memcpy(current_task->name, old_thread_name, sizeof(old_thread_name));
-        memcpy(process->name, old_process_name, sizeof(old_process_name));
-        process->brk_start = old_brk_start;
-        process->brk_end = old_brk_end;
-        process->brk_current = old_brk_current;
-        process->mmap_start = old_mmap_start;
-        process->pagedir = old_page_dir;
-        vma_manager_exit_cleanup(&process->vma_manager);
-        process->vma_manager = old_vma_manager;
-        switch_page_directory(old_page_dir);
-        free_page_directory(new_page_dir);
-        vfs_close(node);
-        free(norm_path);
-        free(kpath);
-        free(new_cmdline);
-        free_envp(new_task_argv);
-        free_envp(new_process_argv);
-        free(new_exe_path);
-        free_envp(kargv);
-        free_envp(new_envp);
-        spin_unlock(&execve_image_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (uint64_t)-ENOMEM;
-    }
+    uint64_t stack = 0;
     char **old_envp = process->envp;
     char  *old_cmdline = process->cmdline;
     char **old_process_argv = process->argv;
@@ -1665,6 +1647,24 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     spin_unlock(&process->virt_queue->lock);
     queue_destroy(process->virt_queue);
     process->virt_queue = queue_init();
+    if (process->virt_queue == NULL)
+    {
+        memcpy(current_task->name, old_thread_name, sizeof(old_thread_name));
+        memcpy(process->name, old_process_name, sizeof(old_process_name));
+        spin_unlock(&execve_image_lock);
+        restore_runtime_state(was_scheduler_enabled, is_sti);
+        return (uint64_t)-ENOMEM;
+    }
+
+    stack = page_reserve_user_range(process->pagedir, BIG_USER_STACK);
+    if (stack == 0)
+    {
+        memcpy(current_task->name, old_thread_name, sizeof(old_thread_name));
+        memcpy(process->name, old_process_name, sizeof(old_process_name));
+        spin_unlock(&execve_image_lock);
+        restore_runtime_state(was_scheduler_enabled, is_sti);
+        return (uint64_t)-ENOMEM;
+    }
 
     spin_lock(&process->ipc_queue->lock);
     queue_foreach(process->ipc_queue, node)

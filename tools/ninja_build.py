@@ -112,11 +112,25 @@ def stage_selfhost_user(root: Path) -> None:
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
     triple = host_gcc_triple()
-    cp("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
+    rm_rf(root / "lib/libc.so")
+    mkdir(root / "lib")
+    mkdir(root / "usr/lib")
+    mkdir(root / "lib64")
+    if Path("/usr/lib/ld-linux-x86-64.so.2").exists():
+        cp("/usr/lib/ld-linux-x86-64.so.2", root / "usr/lib/ld-linux-x86-64.so.2")
+        cp("/usr/lib/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
+    elif Path("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2").exists():
+        cp("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
     cp(ROOT / "resources/musl/ld-musl-x86_64.so.1", root / "lib/ld-musl-x86_64.so.1")
-    cp(ROOT / "resources/musl/libc.so", root / "lib/libc.so")
     cp(ROOT / "resources/musl/libc.musl-x86_64.so.1", root / "lib/libc.musl-x86_64.so.1")
-    cp(ROOT / "resources/musl/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
+    cp("/usr/lib/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
+    if Path("/usr/lib/libc.so").exists():
+        cp("/usr/lib/libc.so", root / "usr/lib/libc.so")
+    if Path("/usr/lib/libc.so.6").exists():
+        cp("/usr/lib/libc.so.6", root / "usr/lib/libc.so.6")
+        cp("/usr/lib/libc.so.6", root / "lib64/libc.so.6")
+    if Path("/usr/lib/libc_nonshared.a").exists():
+        cp("/usr/lib/libc_nonshared.a", root / "usr/lib/libc_nonshared.a")
     if triple:
         cp(f"/lib/{triple}/libc.so.6", root / "lib64/libc.so.6")
 

@@ -1495,7 +1495,6 @@ int create_user_process_from_file(char *path, pcb_t pcb, char *argv[])
     {
         for (int i = 0; argv[i]; i++)
         {
-            write_serial_fmt("[busybox-debug] create_process argv[%d]=%s\n", i, argv[i]);
             if (!append_cmdline_arg(cmdline, sizeof(cmdline), &cmdline_ptr, argv[i]))
             {
                 write_serial_fmt("Create User Process Failed. Reason: Command Line Too Long.\n");
@@ -1525,10 +1524,6 @@ int create_user_process_from_file(char *path, pcb_t pcb, char *argv[])
 
     char *old_cmdline = group->cmdline;
     group->cmdline    = strdup(cmdline);
-    write_serial_fmt("[busybox-debug] create_process cmdline=%s argc=%d linux_abi=%d\n",
-                     cmdline,
-                     argc,
-                     group->linux_abi);
     if (group->cmdline == NULL)
     {
         group->cmdline = old_cmdline;

@@ -26,6 +26,13 @@ extern lock_queue *pcb_group_queue;
 
 static uint64_t page_entry_value(page_directory_t *directory, uint64_t addr);
 
+static inline bool page_phys_addr_valid(uint64_t phys)
+{
+    if (phys == 0) return false;
+    if ((phys & (PAGE_SIZE - 1)) != 0) return false;
+    return phys < memory_size;
+}
+
 static inline uint64_t page_align_up(uint64_t length)
 {
     if (length == 0) return 0;
@@ -617,6 +624,8 @@ page_directory_t *get_current_directory()
 
 EXPORT_SYMBOL(get_current_directory);
 
+static void free_page_table_recursive(page_table_t *table, int level);
+
 static page_table_t *copy_page_table_recursive(page_table_t *source_table, int level, bool all_copy, bool kernel_space)
 {
     if (source_table == NULL) return NULL;
@@ -625,6 +634,7 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
         if (kernel_space) { return source_table; }
 
         uint64_t      frame          = alloc_frames(1);
+        if (frame == 0) return NULL;
         page_table_t *new_page_table = (page_table_t *)phys_to_virt(frame);
         page_table_clear(new_page_table);
         for (int i = 0; i < 512; i++)
@@ -646,8 +656,17 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
             // mmap/lazy pages do not carry PTE_FRAME_ALLOCATED, but sharing
             // them lets the parent corrupt the child's heap/stack view.
             uint64_t source_phys = source_entry & PTE_ADDR_MASK;
+            if (!page_phys_addr_valid(source_phys))
+            {
+                free_page_table_recursive(new_page_table, 1);
+                return NULL;
+            }
             uint64_t new_phys    = alloc_frames(1);
-            if (new_phys == 0) { continue; }
+            if (new_phys == 0)
+            {
+                free_page_table_recursive(new_page_table, 1);
+                return NULL;
+            }
 
             memcpy((void *)phys_to_virt(new_phys), (const void *)phys_to_virt(source_phys), PAGE_SIZE);
             new_page_table->entries[i].value = (source_entry & ~PTE_ADDR_MASK) | new_phys | PTE_FRAME_ALLOCATED;
@@ -656,6 +675,7 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
     }
 
     uint64_t      phy_frame = alloc_frames(1);
+    if (phy_frame == 0) return NULL;
     page_table_t *new_table = (page_table_t *)(phys_to_virt(phy_frame));
     page_table_clear(new_table);
     for (uint64_t i = 0; i < (all_copy ? 512 : (level == 4 ? 256 : 512)); i++)
@@ -673,10 +693,25 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
         }
 
         // 指向一个4K的页表
-        page_table_t *source_page_table_next =
-            (page_table_t *)phys_to_virt(source_table->entries[i].value & PTE_ADDR_MASK);
+        uint64_t next_phys = source_table->entries[i].value & PTE_ADDR_MASK;
+        if (!page_phys_addr_valid(next_phys))
+        {
+            free_page_table_recursive(new_table, level);
+            return NULL;
+        }
+        page_table_t *source_page_table_next = (page_table_t *)phys_to_virt(next_phys);
+        if (source_page_table_next == NULL)
+        {
+            free_page_table_recursive(new_table, level);
+            return NULL;
+        }
         page_table_t *new_page_table = copy_page_table_recursive(source_page_table_next, level - 1, all_copy,
                                                                  level != 4 ? kernel_space : i >= 256);
+        if (new_page_table == NULL)
+        {
+            free_page_table_recursive(new_table, level);
+            return NULL;
+        }
         new_table->entries[i].value =
             (uint64_t)virt_to_phys((uint64_t)new_page_table) | (source_table->entries[i].value & ~PTE_ADDR_MASK);
     }
@@ -717,8 +752,18 @@ page_directory_t *clone_page_directory(page_directory_t *dir, bool all_copy)
 {
     spin_lock(&page_lock);
     page_directory_t *new_directory = (page_directory_t *)(malloc(sizeof(page_directory_t)));
-    if (new_directory == NULL) return NULL;
+    if (new_directory == NULL)
+    {
+        spin_unlock(&page_lock);
+        return NULL;
+    }
     new_directory->table = copy_page_table_recursive(dir->table, 4, all_copy, false);
+    if (new_directory->table == NULL)
+    {
+        free(new_directory);
+        spin_unlock(&page_lock);
+        return NULL;
+    }
     if (!all_copy) memcpy((uint64_t *)new_directory->table + 256, (uint64_t *)dir->table + 256, PAGE_SIZE / 2);
     spin_unlock(&page_lock);
     return new_directory;

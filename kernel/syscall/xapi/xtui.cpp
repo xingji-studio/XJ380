@@ -398,14 +398,6 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
         free(fpath);
         return (uint64_t)ret;
     }
-    write_serial_fmt("[busybox-debug] do_xapi_RunArgs fpath=%s\n", fpath);
-    if (kargv != NULL)
-    {
-        for (int i = 0; kargv[i] != NULL; i++)
-        {
-            write_serial_fmt("[busybox-debug] do_xapi_RunArgs argv[%d]=%s\n", i, kargv[i]);
-        }
-    }
 
     ret = create_user_process_from_file(fpath, get_current_task()->parent_group, kargv);
     switch_page_directory(caller_pagedir);

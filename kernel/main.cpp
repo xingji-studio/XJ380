@@ -107,10 +107,7 @@ static void setup_busybox_vfs_aliases()
         {
             char alias_path[128];
             snprintf(alias_path, sizeof(alias_path), "%s/%s", prefixes[p], busybox_alias_applets[i]);
-            if (vfs_register_alias(alias_path, busybox_binary_path) == EOK)
-            {
-                write_serial_fmt("[busybox-debug] busybox alias %s -> %s\n", alias_path, busybox_binary_path);
-            }
+            vfs_register_alias(alias_path, busybox_binary_path);
         }
     }
 }
