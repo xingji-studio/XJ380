@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import os
 import shutil
 import subprocess
@@ -86,6 +87,90 @@ def rm_rf(path: str | Path) -> None:
 
 def mkdir(path: str | Path) -> None:
     Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def fat_offset_bytes() -> int:
+    return 2048 * 512
+
+
+def complete_base_cache_dir() -> Path:
+    return uid_root("xj380-complete-base")
+
+
+def complete_base_cache_image() -> Path:
+    return complete_base_cache_dir() / "XJ380-base.img"
+
+
+def complete_base_cache_key_file() -> Path:
+    return complete_base_cache_dir() / ".cache-key"
+
+
+def complete_image_base_key_file() -> Path:
+    return complete_base_cache_dir() / ".image-base-key"
+
+
+def complete_runtime_hash_file() -> Path:
+    return complete_base_cache_dir() / ".runtime-hashes"
+
+
+def complete_base_cache_key() -> str:
+    sha = hashlib.sha256()
+    sha.update(env("IMAGE_TOOLCHAIN", "clang").encode())
+    sha.update(env("HOST_GCC", "gcc").encode())
+    sha.update(env("HOST_CLANG", "clang").encode())
+    sha.update(env("HOST_CLANGXX", "clang++").encode())
+    for rel in (
+        "tools/ninja_build.py",
+        "tools/stage_image_base.sh",
+        "tools/stage_image_toolchain.sh",
+        "tools/stage_elf_deps.sh",
+    ):
+        path = ROOT / rel
+        if path.is_file():
+            sha.update(rel.encode())
+            sha.update(path.read_bytes())
+    for path in sorted((ROOT / "resources/musl").glob("*")):
+        if path.is_file():
+            sha.update(path.name.encode())
+            sha.update(path.read_bytes())
+    return sha.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def payload_hashes(root: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if not root.exists():
+        return hashes
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            hashes[path.relative_to(root).as_posix()] = file_sha256(path)
+    return hashes
+
+
+def read_hash_manifest(path: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if not path.is_file():
+        return hashes
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        digest, _, rel = line.partition("\t")
+        if digest and rel:
+            hashes[rel] = digest
+    return hashes
+
+
+def write_hash_manifest(path: Path, hashes: dict[str, str]) -> None:
+    mkdir(path.parent)
+    text = "".join(f"{digest}\t{rel}\n" for rel, digest in sorted(hashes.items()))
+    path.write_text(text, encoding="utf-8")
 
 
 def stage_base(root: Path) -> None:
@@ -186,7 +271,7 @@ def copy_system_apps(root: Path) -> None:
         cp(ROOT / f"out/{name}.elf", system)
     for name in ("calc", "texter", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
-    for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
+    for name in ("init", "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
         cp(ROOT / f"out/{name}.elf", apps)
     cp(ROOT / "out/dyn-hello", apps)
 
@@ -224,19 +309,150 @@ def fix_links(root: Path) -> None:
     )
 
 
-def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
-    stage_base(root)
+def stage_runtime_payload(root: Path) -> None:
     cp(ROOT / "user/fmanager/fm_bg.png", root / "system/resources/image")
     cp(ROOT / "out/BOOTX64.efi", root / "EFI/BOOT")
     cp(ROOT / "out/kernel.krl", root / "system")
     copy_system_apps(root)
-    if include_linux_compat:
-        stage_linux_compat(root)
     copy_common_assets(root)
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
+
+
+def strip_linux_compat_payload(root: Path) -> None:
+    for rel in (
+        "apps/1.c",
+        "apps/busybox",
+        "apps/fastfetch",
+        "apps/include",
+        "apps/lib",
+        "apps/liballoc-x86_64.a",
+        "apps/lolcat.deb",
+        "apps/third_party",
+        "apps/user",
+        "lib",
+        "lib64",
+        "usr/bin",
+        "usr/include",
+        "usr/lib",
+        "usr/libexec",
+        "usr/local",
+        "usr/sbin",
+    ):
+        rm_rf(root / rel)
+
+
+def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
+    stage_base(root)
+    stage_runtime_payload(root)
+    if include_linux_compat:
+        stage_linux_compat(root)
     fix_links(root)
+
+
+def stage_incremental_payload(root: Path) -> None:
+    reset_dir(root)
+    stage_base(root)
+    stage_runtime_payload(root)
+    fix_links(root)
+
+
+def prune_unchanged_payload(root: Path, old_hashes: dict[str, str], new_hashes: dict[str, str]) -> int:
+    removed = 0
+    for rel, digest in new_hashes.items():
+        if old_hashes.get(rel) != digest:
+            continue
+        path = root / rel
+        if path.is_file():
+            path.unlink()
+            removed += 1
+    for path in sorted((p for p in root.rglob("*") if p.is_dir()), reverse=True):
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+def payload_has_files(root: Path) -> bool:
+    return root.exists() and any(path.is_file() for path in root.rglob("*"))
+
+
+def write_root_to_image(image: Path, root: Path) -> None:
+    if not payload_has_files(root):
+        print("No changed files to copy into image.")
+        return
+    proc = subprocess.run(
+        ["bash", "-lc", f'mcopy -o -s -i "{image}"@@{fat_offset_bytes()} "{root}"/* ::'],
+        cwd=str(ROOT),
+        env=os.environ.copy(),
+        check=False,
+    )
+    if proc.returncode == 0:
+        return
+    for fat_path in ("::/EFI/BOOT/BOOTX64.efi", "::/system/kernel.krl", "::/apps/system/shell.elf", "::/mod/e1000.sys"):
+        verify = subprocess.run(
+            ["mdir", "-i", f"{image}@@{fat_offset_bytes()}", fat_path],
+            cwd=str(ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if verify.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args)
+
+
+def can_incremental_complete(image: Path) -> bool:
+    if not env_bool("COMPLETE_INCREMENTAL", "1"):
+        return False
+    if not image.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            ["mdir", "-i", f"{image}@@{fat_offset_bytes()}", "::/usr/lib/libc.so"],
+            cwd=str(ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False
+    return proc.returncode == 0
+
+
+def build_disk_image(image: Path, root: Path, *, include_linux_compat: bool) -> None:
+    image.unlink(missing_ok=True)
+    reset_dir(root, explain_fix=True)
+    run(["dd", "if=/dev/zero", f"of={image}", "bs=1M", f"count={env('VDISK_SIZE_MIB', '3072')}"])
+    sudo = env("VDISK_SUDO", "").strip()
+    shell(f'{sudo + " " if sudo else ""}sgdisk "{image}" -n 1:2048 -t 1:ef00')
+    shell(
+        f'{sudo + " " if sudo else ""}mkfs.vfat -F 32 --offset 2048 -S 512 '
+        f'"{image}" $(( {env("VDISK_FAT_MIB", "3072")} * 1024 ))'
+    )
+    stage_full_system(root, include_linux_compat=include_linux_compat)
+    write_root_to_image(image, root)
+    reset_dir(root, explain_fix=True)
+
+
+def ensure_complete_base_image() -> Path:
+    cache_dir = complete_base_cache_dir()
+    cache_image = complete_base_cache_image()
+    cache_key_file = complete_base_cache_key_file()
+    cache_key = complete_base_cache_key()
+    if (
+        env_bool("COMPLETE_BASE_REFRESH", "0")
+        or not cache_image.is_file()
+        or not cache_key_file.is_file()
+        or cache_key_file.read_text(encoding="utf-8").strip() != cache_key
+    ):
+        print(f"Rebuilding complete base image cache: {cache_image}")
+        mkdir(cache_dir)
+        root = cache_dir / "root"
+        build_disk_image(cache_image, root, include_linux_compat=True)
+        cache_key_file.write_text(cache_key + "\n", encoding="utf-8")
+    return cache_image
 
 
 def prepare() -> None:
@@ -272,19 +488,38 @@ def installer_prepare() -> None:
 
 def vdisk(*, complete: bool) -> None:
     image = ROOT / "XJ380.img"
-    image.unlink(missing_ok=True)
     vdisk_root = Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))
-    reset_dir(vdisk_root, explain_fix=True)
-    run(["dd", "if=/dev/zero", f"of={image}", "bs=1M", f"count={env('VDISK_SIZE_MIB', '3072')}"])
-    sudo = env("VDISK_SUDO", "").strip()
-    shell(f'{sudo + " " if sudo else ""}sgdisk XJ380.img -n 1:2048 -t 1:ef00')
-    shell(
-        f'{sudo + " " if sudo else ""}mkfs.vfat -F 32 --offset 2048 -S 512 '
-        f'XJ380.img $(( {env("VDISK_FAT_MIB", "3072")} * 1024 ))'
-    )
-    stage_full_system(vdisk_root, include_linux_compat=complete)
-    shell(f'mcopy -o -s -i XJ380.img@@$((2048*512)) "{vdisk_root}"/* ::')
-    reset_dir(vdisk_root, explain_fix=True)
+    if complete:
+        base_image = ensure_complete_base_image()
+        cache_key = complete_base_cache_key()
+        image_key_file = complete_image_base_key_file()
+        manifest_file = complete_runtime_hash_file()
+        refresh_image = (
+            env_bool("COMPLETE_IMAGE_REFRESH", "0")
+            or not image.is_file()
+            or not manifest_file.is_file()
+            or not image_key_file.is_file()
+            or image_key_file.read_text(encoding="utf-8").strip() != cache_key
+        )
+        if refresh_image:
+            print(f"Refreshing complete image from cache: {base_image}")
+            run(["cp", "--reflink=auto", str(base_image), str(image)])
+            old_hashes: dict[str, str] = {}
+        else:
+            print(f"Incrementally updating changed files in complete image: {image}")
+            old_hashes = read_hash_manifest(manifest_file)
+        stage_incremental_payload(vdisk_root)
+        new_hashes = payload_hashes(vdisk_root)
+        removed = prune_unchanged_payload(vdisk_root, old_hashes, new_hashes)
+        if removed:
+            print(f"Skipped unchanged files: {removed}")
+        write_root_to_image(image, vdisk_root)
+        write_hash_manifest(manifest_file, new_hashes)
+        image_key_file.write_text(cache_key + "\n", encoding="utf-8")
+        reset_dir(vdisk_root, explain_fix=True)
+        return
+
+    build_disk_image(image, vdisk_root, include_linux_compat=False)
 
 
 def installer_system_stage() -> None:
