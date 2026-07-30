@@ -14,13 +14,6 @@ extern bool about_memory_show_mb;
 
 extern bool exit_cm;
 
-extern char setting_apps_change_char_buffer[256];
-extern int charbox_input_complete;
-
-extern bool waiting_change_setting_apps;
-extern bool waiting_change_setting_background;
-extern int change_setting_apps_id;
-
 struct RunfileSettings_Item
 {
     char exname[10];
@@ -43,14 +36,18 @@ void draw_app_showcase();
 void draw_setting();
 bool ctrlmenu_handle_mainpage_click(int x, int y);
 bool ctrlmenu_handle_app_showcase_click(int x, int y);
-void create_input_box(char *buf);
+void ctrlmenu_settings_init();
+void ctrlmenu_settings_hide_controls();
+bool ctrlmenu_settings_handle_click(int x, int y);
+bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data);
+void ctrlmenu_settings_scroll(int delta);
 void delete_input_box(bool save);
 
-void draw_setting_apps();
 void change_setting_apps(int id);
 
 void change_setting_background();
 void change_settings_background_path(const char *path);
+void set_background_file_path(const char *path);
 
 int read_settings_time_offset();
 void change_clock_hour_offset(int value);
