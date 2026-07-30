@@ -427,6 +427,11 @@ static void chat_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
         chat_clamp_scroll();
         g_need_redraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_window, chat_tr("聊天", "Chat"));
+        g_need_redraw = true;
+        break;
     default:
         break;
     }

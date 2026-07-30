@@ -583,6 +583,11 @@ static void netcfg_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
         netcfg_clamp_log_scroll();
         g_need_redraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_window, netcfg_tr("网络配置", "Network Config"));
+        g_need_redraw = true;
+        break;
     default:
         break;
     }

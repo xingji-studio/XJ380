@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "../../include/user/settings.h"
+
 namespace
 {
 
@@ -53,9 +55,6 @@ constexpr std::uint32_t COLOR_BUTTON = 0x244766ff;
 constexpr std::uint32_t COLOR_BUTTON_DISABLED = 0x50667aff;
 constexpr std::uint32_t COLOR_HIGHLIGHT = 0xffe08aff;
 
-constexpr int XJ380_LANGUAGE_ZH_CN = 0;
-constexpr int XJ380_LANGUAGE_EN_US = 1;
-
 struct BrowserXFile
 {
     unsigned long long length;
@@ -66,13 +65,6 @@ struct BrowserUserInfo
 {
     char name[64];
     int  user_type;
-};
-
-struct BrowserSettingsData
-{
-    char background_file_path[256];
-    int  clock_hour_offset;
-    int  language;
 };
 
 extern "C" {
@@ -108,9 +100,9 @@ static int browser_read_language()
     }
 
     int language = XJ380_LANGUAGE_ZH_CN;
-    if (file->length >= sizeof(BrowserSettingsData)) {
-        const BrowserSettingsData *settings = static_cast<const BrowserSettingsData *>(file->buffer);
-        language = settings->language;
+    if (file->length >= sizeof(SettingsDataFileFormat)) {
+        const SettingsDataFileFormat *settings = static_cast<const SettingsDataFileFormat *>(file->buffer);
+        language = settings->Language;
     }
 
     xapi_CloseFile(file);
@@ -1166,6 +1158,7 @@ private:
     void render_content();
     void refresh_content_view();
     void set_status(const std::string &text);
+    void handle_language_changed(unsigned long long language);
     void prepare_text_view(const BrowserFetchResult &response);
     BrowserPreparedDocument prepare_document_html(const BrowserFetchResult &response);
     std::string run_script_compat(const std::string &script_source,
@@ -2504,9 +2497,31 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         clamp_scroll();
         invalidate_all();
         break;
+    case MSG_LANGUAGE_CHANGED:
+        handle_language_changed(hData);
+        break;
     default:
         break;
     }
+}
+
+void BrowserApp::handle_language_changed(unsigned long long language)
+{
+    const int next_language = browser_normalize_language(static_cast<int>(language));
+    if (g_browser_language == next_language) {
+        return;
+    }
+
+    g_browser_language = next_language;
+    xapi_SetWindowTitle(window_, browser_tr("浏览器", "Browser"));
+    if (document_) {
+        container_.set_viewport(content_width(), content_height());
+        document_->render(static_cast<float>(content_width()));
+    } else if (!page_text_.empty()) {
+        text_lines_ = wrap_text_for_width(page_text_, std::max(120, content_width() - 24));
+        text_content_height_ = static_cast<int>(text_lines_.size()) * BROWSER_TEXT_LINE_HEIGHT + 24;
+    }
+    invalidate_all();
 }
 
 void BrowserApp::load_current_url()

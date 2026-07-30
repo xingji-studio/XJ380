@@ -80,6 +80,31 @@ static bool write_file_if_empty(const char *path, const void *data, size_t size)
     return wrote == size;
 }
 
+static int normalize_settings_language(int language)
+{
+    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static int read_default_settings_language()
+{
+    int language = XJ380_LANGUAGE_ZH_CN;
+
+    vfs_node_t seed = vfs_open(XJ380_LANGUAGE_SEED_PATH);
+    if (seed == NULL) return language;
+
+    char buffer[16];
+    memset(buffer, 0, sizeof(buffer));
+    size_t read_size = seed->size < sizeof(buffer) - 1 ? seed->size : sizeof(buffer) - 1;
+    if (read_size > 0 && vfs_read(seed, buffer, 0, read_size) > 0)
+    {
+        if (buffer[0] == '1' || strncmp(buffer, "en", 2) == 0 || strncmp(buffer, "EN", 2) == 0)
+            language = XJ380_LANGUAGE_EN_US;
+    }
+
+    vfs_close(seed);
+    return normalize_settings_language(language);
+}
+
 bool init_user_runfile(const char *username)
 {
     if (!init_user_dirs(username)) return false;
@@ -131,7 +156,7 @@ bool init_user_settings(const char *username)
 
     strcpy(file_data->BackgroundFilePath, "/system/resources/image/background2.png");
     file_data->ClockHourOffset = 8;
-    file_data->Language = XJ380_LANGUAGE_ZH_CN;
+    file_data->Language = read_default_settings_language();
 
     return write_file_if_empty(settings_path, settings_data_buffer, sizeof(settings_data_buffer));
 }

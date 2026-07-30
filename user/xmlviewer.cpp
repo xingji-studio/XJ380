@@ -629,6 +629,11 @@ void xmlv_messagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         xmlv_fixScroll();
         g_needRedraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_handle, xmlv_tr("XML 浏览器", "XML Viewer"));
+        g_needRedraw = true;
+        break;
     default:
         break;
     }

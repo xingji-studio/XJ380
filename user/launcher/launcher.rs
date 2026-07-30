@@ -32,6 +32,7 @@ const MSG_LBUTTON: u64 = 2;
 const MSG_CRL: u64 = 6;
 const MSG_SPCHAR: u64 = 7;
 const MSG_KEYDOWN: u64 = 10;
+const MSG_LANGUAGE_CHANGED: u64 = 13;
 
 const COLOR_BG: u32 = 0xf7f9fcff;
 const COLOR_PANEL: u32 = 0xffffffff;
@@ -1513,6 +1514,10 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
             }
         }
         MSG_CRL => {}
+        MSG_LANGUAGE_CHANGED => unsafe {
+            LANGUAGE = rust_i18n::normalize_language(h_data as c_int);
+            STATE.redraw = true;
+        },
         _ => {}
     }
 }

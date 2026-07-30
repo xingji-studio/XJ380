@@ -24,6 +24,7 @@ const MSG_CHAR: u64 = 0;
 const MSG_LBUTTON: u64 = 2;
 const MSG_SPCHAR: u64 = 7;
 const MSG_RESIZE: u64 = 8;
+const MSG_LANGUAGE_CHANGED: u64 = 13;
 
 const XWIN_NORMAL: u8 = 0;
 const XWIN_SUPPORT_RESIZEABLE: u8 = 0x80;
@@ -38,6 +39,7 @@ struct XWindow {
 
 unsafe extern "C" {
     fn xapi_CreateWindow(handle: *mut Hdl, window: *mut XWindow);
+    fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
     fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
@@ -476,6 +478,12 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
             MSG_RESIZE => {
                 CALC_WINDOW_WIDTH = h_data as i32;
                 CALC_WINDOW_HEIGHT = l_data as i32;
+                draw_calculator_interface(WINDOW_HANDLE);
+                xapi_RefreshWindow(WINDOW_HANDLE);
+            }
+            MSG_LANGUAGE_CHANGED => {
+                LANGUAGE = rust_i18n::normalize_language(h_data as c_int);
+                xapi_SetWindowTitle(WINDOW_HANDLE, tr_cstr(c"计算器".as_ptr(), c"Calculator".as_ptr()));
                 draw_calculator_interface(WINDOW_HANDLE);
                 xapi_RefreshWindow(WINDOW_HANDLE);
             }

@@ -30,6 +30,9 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         else if (hData == 114514) { delete_input_box(false); }
         else if (hData == 114515) { delete_input_box(true); }
         break;
+    case MSG_LANGUAGE_CHANGED:
+        reload_ctrlmenu_language((int)hData);
+        break;
     }
     return;
 }

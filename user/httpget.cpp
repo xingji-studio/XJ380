@@ -1,5 +1,6 @@
 #include "httpclient.h"
 #include "https_client.h"
+#include <xj380_i18n.h>
 
 static const int      HTTPGET_WIDTH            = 760;
 static const int      HTTPGET_HEIGHT           = 520;
@@ -35,11 +36,19 @@ static bool           g_ignore_first_submit = true;
 static int            g_startup_submit_guard = HTTPGET_STARTUP_GUARD_TICKS;
 static char           g_input[512]  = "GET https://example.com/";
 static int            g_input_len   = 24;
-static char           g_status[128] = "就绪";
+static char           g_status[128] = "";
+static const char    *g_status_zh   = "就绪";
+static const char    *g_status_en   = "Ready";
 static httpget_line_t g_lines[HTTPGET_MAX_LINES];
 static int            g_line_count  = 0;
 static UINT64         g_width       = HTTPGET_WIDTH;
 static UINT64         g_height      = HTTPGET_HEIGHT;
+static int            g_language    = XJ380_LANGUAGE_ZH_CN;
+
+static char *httpget_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
 
 static int httpget_visible_lines()
 {
@@ -47,11 +56,18 @@ static int httpget_visible_lines()
     return visible < 1 ? 1 : visible;
 }
 
-static void set_status(const char *text)
+static void refresh_status_translation()
 {
-    strncpy(g_status, text, sizeof(g_status) - 1);
+    strncpy(g_status, httpget_tr(g_status_zh, g_status_en), sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
     g_need_redraw                  = true;
+}
+
+static void set_status_text(const char *zh_cn, const char *en_us)
+{
+    g_status_zh = zh_cn == NULL ? "" : zh_cn;
+    g_status_en = en_us == NULL ? "" : en_us;
+    refresh_status_translation();
 }
 
 static void append_line(const char *text, uint32_t color)
@@ -173,12 +189,21 @@ static void render_window()
     xapi_DrawRect(g_window, 12, 52, (UINT32)g_width - 13, (UINT32)g_height - 84, HTTPGET_COLOR_PANEL, true);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xffffffff, true);
 
-    xapi_DrawSWText(g_window, 16, 12, (char *)"HTTP 客户端", 0xffffffff);
+    xapi_DrawSWText(g_window, 16, 12, httpget_tr("HTTP 客户端", "HTTP Client"), 0xffffffff);
     xapi_DrawSWText(g_window, 170, 12, g_status, HTTPGET_COLOR_STATUS);
-    xapi_DrawSWText(g_window, 18, 56, (char *)"语法: METHOD URL [BODY] 或 METHOD HOST PORT PATH [BODY]", HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, 72, (char *)"方法: GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT", HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, 88, (char *)"示例: GET https://example.com/  或  POST 10.0.2.2 80 /api hi", HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, (char *)"请求:", HTTPGET_COLOR_INFO);
+    xapi_DrawSWText(g_window, 18, 56,
+                    httpget_tr("语法: METHOD URL [BODY] 或 METHOD HOST PORT PATH [BODY]",
+                               "Syntax: METHOD URL [BODY] or METHOD HOST PORT PATH [BODY]"),
+                    HTTPGET_COLOR_INFO);
+    xapi_DrawSWText(g_window, 18, 72,
+                    httpget_tr("方法: GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT",
+                               "Methods: GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT"),
+                    HTTPGET_COLOR_INFO);
+    xapi_DrawSWText(g_window, 18, 88,
+                    httpget_tr("示例: GET https://example.com/  或  POST 10.0.2.2 80 /api hi",
+                               "Example: GET https://example.com/  or  POST 10.0.2.2 80 /api hi"),
+                    HTTPGET_COLOR_INFO);
+    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, httpget_tr("请求:", "Request:"), HTTPGET_COLOR_INFO);
     xapi_DrawSWText(g_window, 90, (UINT32)g_height - 56, g_input, HTTPGET_COLOR_TEXT);
 
     int visible_lines = httpget_visible_lines();
@@ -207,14 +232,16 @@ static void run_http_request()
     char *body   = strtok(NULL, "");
 
     if (method == NULL || target == NULL) {
-        append_line("语法无效。请使用：METHOD URL 或 METHOD HOST PORT PATH [BODY]", HTTPGET_COLOR_ERROR);
-        set_status("解析失败");
+        append_line(httpget_tr("语法无效。请使用：METHOD URL 或 METHOD HOST PORT PATH [BODY]",
+                               "Invalid syntax. Use: METHOD URL or METHOD HOST PORT PATH [BODY]"),
+                    HTTPGET_COLOR_ERROR);
+        set_status_text("解析失败", "Parse failed");
         return;
     }
 
     if (!xhttp_validate_method(method)) {
-        append_line("HTTP 方法无效。", HTTPGET_COLOR_ERROR);
-        set_status("方法无效");
+        append_line(httpget_tr("HTTP 方法无效。", "Invalid HTTP method."), HTTPGET_COLOR_ERROR);
+        set_status_text("方法无效", "Invalid method");
         return;
     }
 
@@ -229,30 +256,31 @@ static void run_http_request()
         target_copy[sizeof(target_copy) - 1] = '\0';
 
         if (!httpget_parse_url_target(target_copy, &use_tls, &host, &port, &path)) {
-            append_line("URL 主机或端口无效。", HTTPGET_COLOR_ERROR);
-            set_status("URL 无效");
+            append_line(httpget_tr("URL 主机或端口无效。", "Invalid URL host or port."), HTTPGET_COLOR_ERROR);
+            set_status_text("URL 无效", "Invalid URL");
             return;
         }
     } else {
         host = target;
         if (port_s == NULL || path == NULL) {
-            append_line("旧语法缺少 HOST PORT PATH。", HTTPGET_COLOR_ERROR);
-            set_status("解析失败");
+            append_line(httpget_tr("旧语法缺少 HOST PORT PATH。", "Legacy syntax requires HOST PORT PATH."),
+                        HTTPGET_COLOR_ERROR);
+            set_status_text("解析失败", "Parse failed");
             return;
         }
 
         long parsed_port = strtol(port_s, NULL, 10);
         if (parsed_port <= 0 || parsed_port > 65535) {
-            append_line("端口无效。", HTTPGET_COLOR_ERROR);
-            set_status("端口无效");
+            append_line(httpget_tr("端口无效。", "Invalid port."), HTTPGET_COLOR_ERROR);
+            set_status_text("端口无效", "Invalid port");
             return;
         }
         port = (uint16_t)parsed_port;
     }
 
     if (host == NULL || host[0] == '\0') {
-        append_line("主机无效。", HTTPGET_COLOR_ERROR);
-        set_status("主机无效");
+        append_line(httpget_tr("主机无效。", "Invalid host."), HTTPGET_COLOR_ERROR);
+        set_status_text("主机无效", "Invalid host");
         return;
     }
 
@@ -264,8 +292,9 @@ static void run_http_request()
         size_t normalized_len = strlen(normalized_path) + 1;
         char *owned_path = (char *)malloc(normalized_len);
         if (owned_path == NULL) {
-            append_line("整理路径时内存不足。", HTTPGET_COLOR_ERROR);
-            set_status("内存不足");
+            append_line(httpget_tr("整理路径时内存不足。", "Not enough memory while normalizing the path."),
+                        HTTPGET_COLOR_ERROR);
+            set_status_text("内存不足", "Out of memory");
             return;
         }
         memcpy(owned_path, normalized_path, normalized_len);
@@ -285,9 +314,15 @@ static void run_http_request()
     httpget_response_state_t response_state;
     memset(&response_state, 0, sizeof(response_state));
 
-    append_line(use_tls ? "HTTPS 请求已排队。" : "HTTP 请求已排队。", HTTPGET_COLOR_INFO);
-    append_line("---------------- 响应 ----------------", HTTPGET_COLOR_INFO);
-    set_status(use_tls ? "正在 TLS 请求" : "正在请求");
+    append_line(use_tls ? httpget_tr("HTTPS 请求已排队。", "HTTPS request queued.")
+                        : httpget_tr("HTTP 请求已排队。", "HTTP request queued."),
+                HTTPGET_COLOR_INFO);
+    append_line(httpget_tr("---------------- 响应 ----------------", "---------------- Response ----------------"),
+                HTTPGET_COLOR_INFO);
+    if (use_tls)
+        set_status_text("正在 TLS 请求", "Requesting with TLS");
+    else
+        set_status_text("正在请求", "Requesting");
     render_window();
     xapi_OutputSerial((char *)"httpget：分发请求\n");
 
@@ -307,79 +342,84 @@ static void run_http_request()
     }
 
     if (status == XHTTP_OK) {
-        append_line("-------------- 响应结束 --------------", HTTPGET_COLOR_INFO);
-        set_status("完成");
+        append_line(httpget_tr("-------------- 响应结束 --------------", "-------------- Response End --------------"),
+                    HTTPGET_COLOR_INFO);
+        set_status_text("完成", "Done");
         return;
     }
 
     switch (status) {
     case XHTTP_ERR_SOCKET:
-        append_line("socket() 失败", HTTPGET_COLOR_ERROR);
-        set_status("套接字失败");
+        append_line(httpget_tr("socket() 失败", "socket() failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("套接字失败", "Socket failed");
         break;
     case XHTTP_ERR_CONNECT:
-        append_line("connect() 失败", HTTPGET_COLOR_ERROR);
-        set_status("连接失败");
+        append_line(httpget_tr("connect() 失败", "connect() failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("连接失败", "Connect failed");
         break;
     case XHTTP_ERR_REQUEST_BUILD:
-        append_line("请求过大。", HTTPGET_COLOR_ERROR);
-        set_status("请求过大");
+        append_line(httpget_tr("请求过大。", "Request is too large."), HTTPGET_COLOR_ERROR);
+        set_status_text("请求过大", "Request too large");
         break;
     case XHTTP_ERR_SEND:
-        append_line("send() 失败", HTTPGET_COLOR_ERROR);
-        set_status("发送失败");
+        append_line(httpget_tr("send() 失败", "send() failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("发送失败", "Send failed");
         break;
     case XHTTP_ERR_RECV:
-        append_line("read() 失败", HTTPGET_COLOR_ERROR);
-        set_status("接收失败");
+        append_line(httpget_tr("read() 失败", "read() failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("接收失败", "Receive failed");
         break;
     case XHTTP_ERR_TIMEOUT:
-        append_line("请求超时", HTTPGET_COLOR_ERROR);
-        set_status("超时");
+        append_line(httpget_tr("请求超时", "Request timed out"), HTTPGET_COLOR_ERROR);
+        set_status_text("超时", "Timed out");
         break;
     case XHTTP_ERR_TLS_INIT:
-        append_line("TLS 初始化失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 初始化失败");
+        append_line(httpget_tr("TLS 初始化失败", "TLS initialization failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 初始化失败", "TLS init failed");
         break;
     case XHTTP_ERR_TLS_SEED:
-        append_line("TLS 随机种子失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 种子失败");
+        append_line(httpget_tr("TLS 随机种子失败", "TLS random seed failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 种子失败", "TLS seed failed");
         break;
     case XHTTP_ERR_TLS_CONFIG:
-        append_line("TLS 配置失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 配置失败");
+        append_line(httpget_tr("TLS 配置失败", "TLS configuration failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 配置失败", "TLS config failed");
         break;
     case XHTTP_ERR_TLS_HANDSHAKE:
-        append_line("TLS 握手失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 握手失败");
+        append_line(httpget_tr("TLS 握手失败", "TLS handshake failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 握手失败", "TLS handshake failed");
         break;
     case XHTTP_ERR_TLS_SEND:
-        append_line("TLS 写入失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 发送失败");
+        append_line(httpget_tr("TLS 写入失败", "TLS write failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 发送失败", "TLS send failed");
         break;
     case XHTTP_ERR_TLS_RECV:
-        append_line("TLS 读取失败", HTTPGET_COLOR_ERROR);
-        set_status("TLS 接收失败");
+        append_line(httpget_tr("TLS 读取失败", "TLS read failed"), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 接收失败", "TLS receive failed");
         break;
     case XHTTP_ERR_TLS_CA_LOAD:
-        append_line("找不到 TLS CA 证书包。请安装 /etc/ssl/certs/ca-certificates.crt。", HTTPGET_COLOR_ERROR);
-        set_status("缺少 TLS CA");
+        append_line(httpget_tr("找不到 TLS CA 证书包。请安装 /etc/ssl/certs/ca-certificates.crt。",
+                               "TLS CA bundle was not found. Install /etc/ssl/certs/ca-certificates.crt."),
+                    HTTPGET_COLOR_ERROR);
+        set_status_text("缺少 TLS CA", "Missing TLS CA");
         break;
     case XHTTP_ERR_TLS_CA_PARSE:
-        append_line("TLS CA 证书包解析失败。", HTTPGET_COLOR_ERROR);
-        set_status("TLS CA 无效");
+        append_line(httpget_tr("TLS CA 证书包解析失败。", "TLS CA bundle parsing failed."),
+                    HTTPGET_COLOR_ERROR);
+        set_status_text("TLS CA 无效", "Invalid TLS CA");
         break;
     case XHTTP_ERR_TLS_VERIFY:
-        append_line("TLS 证书验证失败。", HTTPGET_COLOR_ERROR);
-        set_status("TLS 验证失败");
+        append_line(httpget_tr("TLS 证书验证失败。", "TLS certificate verification failed."), HTTPGET_COLOR_ERROR);
+        set_status_text("TLS 验证失败", "TLS verify failed");
         break;
     default:
-        append_line("HTTP 请求失败。", HTTPGET_COLOR_ERROR);
-        set_status("请求失败");
+        append_line(httpget_tr("HTTP 请求失败。", "HTTP request failed."), HTTPGET_COLOR_ERROR);
+        set_status_text("请求失败", "Request failed");
         break;
     }
 
-    append_line("-------------- 响应结束 --------------", HTTPGET_COLOR_INFO);
+    append_line(httpget_tr("-------------- 响应结束 --------------", "-------------- Response End --------------"),
+                HTTPGET_COLOR_INFO);
 }
 
 static void httpget_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
@@ -420,6 +460,12 @@ static void httpget_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
         g_height = lData;
         g_need_redraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_window, httpget_tr("HTTP 客户端", "HTTP Client"));
+        refresh_status_translation();
+        g_need_redraw = true;
+        break;
     default:
         break;
     }
@@ -432,9 +478,11 @@ static int httpget_main_impl(int argc, char *argv[], char *envp[])
     (void)envp;
 
     xapi_OutputSerial((char *)"httpget：进入主函数\n");
+    g_language = xj380_read_language();
+    set_status_text("就绪", "Ready");
 
     XWINDOW window;
-    window.title  = (char *)"HTTP 客户端";
+    window.title  = httpget_tr("HTTP 客户端", "HTTP Client");
     window.width  = HTTPGET_WIDTH;
     window.height = HTTPGET_HEIGHT;
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -446,7 +494,8 @@ static int httpget_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_window, httpget_message_proc);
     xapi_OutputSerial((char *)"httpget：消息处理器已设置\n");
 
-    append_line("已就绪，可以发送 HTTP/HTTPS 请求。", HTTPGET_COLOR_INFO);
+    append_line(httpget_tr("已就绪，可以发送 HTTP/HTTPS 请求。", "Ready. You can send HTTP/HTTPS requests."),
+                HTTPGET_COLOR_INFO);
     render_window();
     xapi_OutputSerial((char *)"httpget：初始渲染完成\n");
 

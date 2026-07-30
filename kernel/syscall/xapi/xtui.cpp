@@ -752,3 +752,10 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
     return (uint64_t)-EINVAL;
 }
+
+uint64_t do_xapi_NotifyLanguageChanged(uint64_t language)
+{
+    language = language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+    broadcast_window_message(MSG_LANGUAGE_CHANGED, language, 0);
+    return 0;
+}

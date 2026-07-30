@@ -35,6 +35,7 @@ static UINT64 g_mode = XAPI_FILE_DIALOG_OPEN;
 static bool g_need_redraw = true;
 static bool g_running = true;
 static bool g_accept = false;
+static bool g_title_is_default = false;
 static int g_language = XJ380_LANGUAGE_ZH_CN;
 
 static char g_title[64] = "";
@@ -342,6 +343,22 @@ static void dialog_message(UINT64 type, UINT64 hData, UINT64 lData)
         g_height = lData;
         g_need_redraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        if (g_title_is_default) {
+            strncpy(g_title,
+                    g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("保存文件", "Save File") : dlg_tr("选择文件", "Select File"),
+                    sizeof(g_title) - 1);
+            g_title[sizeof(g_title) - 1] = '\0';
+            xapi_SetWindowTitle(g_handle, g_title);
+        }
+        if (g_mode == XAPI_FILE_DIALOG_SAVE) {
+            set_status_tr("选择位置后可输入文件名保存", "Choose a location, then enter a file name to save");
+        } else {
+            set_status_tr("双击目录进入，单击文件选择", "Double-click a folder to enter, click a file to select");
+        }
+        g_need_redraw = true;
+        break;
     default:
         break;
     }
@@ -357,11 +374,13 @@ static int filedlg_main_impl(int argc, char *argv[], char *envp[])
     if (argc > 2 && argv[2] != NULL && argv[2][0] != '\0') {
         strncpy(g_title, argv[2], sizeof(g_title) - 1);
         g_title[sizeof(g_title) - 1] = '\0';
+        g_title_is_default = false;
     } else {
         strncpy(g_title,
                 g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("保存文件", "Save File") : dlg_tr("选择文件", "Select File"),
                 sizeof(g_title) - 1);
         g_title[sizeof(g_title) - 1] = '\0';
+        g_title_is_default = true;
     }
     if (argc > 3 && argv[3] != NULL && argv[3][0] != '\0') {
         strncpy(g_current_path, argv[3], sizeof(g_current_path) - 1);

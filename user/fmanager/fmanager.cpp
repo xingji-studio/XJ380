@@ -21,6 +21,33 @@ char *fm_tr(const char *zh_cn, const char *en_us)
     return xj380_tr(zh_cn, en_us);
 }
 
+static void register_fmanager_context_menu()
+{
+    RightMenuItem rmi[7];
+    rmi[0].text = fm_tr("新建文件夹", "New Folder");
+    rmi[0].CRLid = FM_CMD_NEW_FOLDER;
+    rmi[1].text = fm_tr("重命名", "Rename");
+    rmi[1].CRLid = FM_CMD_RENAME;
+    rmi[2].text = fm_tr("删除", "Delete");
+    rmi[2].CRLid = FM_CMD_DELETE;
+    rmi[3].text = fm_tr("复制", "Copy");
+    rmi[3].CRLid = FM_CMD_COPY;
+    rmi[4].text = fm_tr("剪切", "Cut");
+    rmi[4].CRLid = FM_CMD_CUT;
+    rmi[5].text = fm_tr("粘贴", "Paste");
+    rmi[5].CRLid = FM_CMD_PASTE;
+    rmi[6].text = fm_tr("属性", "Properties");
+    rmi[6].CRLid = FM_CMD_PROPERTIES;
+    xapi_RegisterRightButtonMenu(handle, rmi, 7);
+}
+
+static void refresh_fmanager_language()
+{
+    xapi_SetWindowTitle(handle, fm_tr("文件管理器", "File Manager"));
+    register_fmanager_context_menu();
+    need_paint = true;
+}
+
 void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
     switch (Type)
@@ -59,6 +86,9 @@ void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         fm_clamp_scroll_base();
         need_paint = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        refresh_fmanager_language();
+        break;
     }
     return;
 }
@@ -92,22 +122,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     path_p = 0;  // 当前位置指针
     path_r = 0;  // 最早位置指针
 
-    RightMenuItem rmi[7];
-    rmi[0].text = fm_tr("新建文件夹", "New Folder");
-    rmi[0].CRLid = FM_CMD_NEW_FOLDER;
-    rmi[1].text = fm_tr("重命名", "Rename");
-    rmi[1].CRLid = FM_CMD_RENAME;
-    rmi[2].text = fm_tr("删除", "Delete");
-    rmi[2].CRLid = FM_CMD_DELETE;
-    rmi[3].text = fm_tr("复制", "Copy");
-    rmi[3].CRLid = FM_CMD_COPY;
-    rmi[4].text = fm_tr("剪切", "Cut");
-    rmi[4].CRLid = FM_CMD_CUT;
-    rmi[5].text = fm_tr("粘贴", "Paste");
-    rmi[5].CRLid = FM_CMD_PASTE;
-    rmi[6].text = fm_tr("属性", "Properties");
-    rmi[6].CRLid = FM_CMD_PROPERTIES;
-    xapi_RegisterRightButtonMenu(handle, rmi, 7);
+    register_fmanager_context_menu();
 
     while (1)
     {

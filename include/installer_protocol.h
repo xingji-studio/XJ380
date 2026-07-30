@@ -90,6 +90,8 @@ typedef struct {
 typedef struct {
     xj380_inst_u32 disk_id;
     xj380_inst_u32 mode;
+    xj380_inst_u32 language;
+    xj380_inst_u32 reserved;
     xj380_inst_u64 components;
 } xj380_installer_start_options;
 

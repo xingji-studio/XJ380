@@ -31,6 +31,7 @@ const RESIZE_DEBOUNCE_NS: u64 = 30_000_000;
 const MSG_CHAR: u64 = 0;
 const MSG_SPCHAR: u64 = 7;
 const MSG_RESIZE: u64 = 8;
+const MSG_LANGUAGE_CHANGED: u64 = 13;
 
 const XWIN_NORMAL: u8 = 0;
 const XWIN_SUPPORT_RESIZEABLE: u8 = 0x80;
@@ -266,6 +267,7 @@ static PALETTE: [u32; 16] = [
 unsafe extern "C" {
     static mut errno: c_int;
     fn xapi_CreateWindow(handle: *mut Hdl, window: *mut XWindow);
+    fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
     fn xapi_DrawSWText(handle: Hdl, x: u32, y: u32, text: *mut c_char, color: u32);
@@ -1090,6 +1092,9 @@ extern "C" fn busyterm_msg(type_: u64, h_data: u64, l_data: u64) {
             }
         } else if type_ == MSG_RESIZE {
             queue_terminal_resize(h_data as i32, l_data as i32);
+        } else if type_ == MSG_LANGUAGE_CHANGED {
+            G_LANGUAGE = rust_i18n::normalize_language(h_data as c_int);
+            xapi_SetWindowTitle(G_WINDOW, tr_cstr(c"终端".as_ptr(), c"Terminal".as_ptr()));
         }
     }
 }

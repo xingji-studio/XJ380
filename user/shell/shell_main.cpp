@@ -52,6 +52,13 @@ void shell_init_language()
 
 void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
+    if (Type == MSG_LANGUAGE_CHANGED)
+    {
+        shell_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(handle, shell_tr("终端", "Terminal"));
+        return;
+    }
+
     if (shell_prompt_pending)
     {
         switch (Type)

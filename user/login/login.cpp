@@ -1,8 +1,10 @@
 #include <x3api.h>
+#include <xj380_i18n.h>
 
 static HDLE   g_handle = 0;
 static UINT64 g_width  = 0;
 static UINT64 g_height = 0;
+static int    g_language = XJ380_LANGUAGE_ZH_CN;
 
 static const UINT32 BLUE       = 0x0f4c9aff;
 static const UINT32 ACCENT     = 0x00a2e8ff;
@@ -54,6 +56,11 @@ static const Rect LOGIN_INPUT_RECT = {128, 168, 301, 29};
 static const Rect LOGIN_MESSAGE_RECT = {64, 210, 520, 28};
 
 UINT32 g_message_color = RED;
+
+static char *login_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
 
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
@@ -200,11 +207,12 @@ static void draw_oobe()
 {
     g_frame_drawn = true;
     draw_background();
-    xapi_DrawText(g_handle, 64, 42, (char *)"欢迎使用 XJ380", 36, WHITE);
-    xapi_DrawText(g_handle, 64, 98, (char *)"创建第一个管理员账户", 16, WHITE);
-    xapi_DrawText(g_handle, 64, 142, (char *)"用户名：", 14, WHITE);
-    xapi_DrawText(g_handle, 64, 192, (char *)"密码：", 14, WHITE);
-    xapi_DrawText(g_handle, 64, 242, (char *)"确认密码：", 14, WHITE);
+    xapi_DrawText(g_handle, 64, 42, login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE);
+    xapi_DrawText(g_handle, 64, 98, login_tr("创建第一个管理员账户", "Create the first administrator account"), 16,
+                  WHITE);
+    xapi_DrawText(g_handle, 64, 142, login_tr("用户名：", "Username:"), 14, WHITE);
+    xapi_DrawText(g_handle, 64, 192, login_tr("密码：", "Password:"), 14, WHITE);
+    xapi_DrawText(g_handle, 64, 242, login_tr("确认密码：", "Confirm password:"), 14, WHITE);
     capture_oobe_dynamic_regions();
 
     draw_input_box(224, 136, 320, g_username, false, g_focus == 0);
@@ -212,9 +220,12 @@ static void draw_oobe()
     draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
 
     xapi_DrawRect(g_handle, 224, 294, 374, 328, ACCENT, true);
-    xapi_DrawText(g_handle, 258, 302, (char *)"创建账户", 13, WHITE);
+    xapi_DrawText(g_handle, 258, 302, login_tr("创建账户", "Create Account"), 13, WHITE);
     xapi_DrawText(g_handle, 64, 350,
-                  g_message[0] != '\0' ? g_message : (char *)"按制表键切换输入框，按回车键创建账户。", 12,
+                  g_message[0] != '\0' ? g_message :
+                                          login_tr("按制表键切换输入框，按回车键创建账户。",
+                                                   "Press Tab to move between fields; Enter creates the account."),
+                  12,
                   g_message[0] != '\0' ? g_message_color : WHITE);
     xapi_RefreshWindow(g_handle);
 }
@@ -224,10 +235,10 @@ static void draw_login()
     g_frame_drawn = true;
     draw_background();
     const char *name = g_user_count > 0 ? g_users[g_selected_user].name : "";
-    xapi_DrawText(g_handle, 64, 44, (char *)"登录", 40, WHITE);
-    xapi_DrawText(g_handle, 64, 130, (char *)"用户：", 16, WHITE);
+    xapi_DrawText(g_handle, 64, 44, login_tr("登录", "Sign in"), 40, WHITE);
+    xapi_DrawText(g_handle, 64, 130, login_tr("用户：", "User:"), 16, WHITE);
     xapi_DrawText(g_handle, 128, 130, (char *)name, 16, WHITE);
-    xapi_DrawText(g_handle, 64, 164, (char *)"密码：", 16, WHITE);
+    xapi_DrawText(g_handle, 64, 164, login_tr("密码：", "Password:"), 16, WHITE);
     capture_login_dynamic_regions();
 
     draw_input_box(128, 168, 300, g_password, true, true);
@@ -251,7 +262,10 @@ static void redraw_oobe_dynamic()
     draw_input_box(224, 186, 320, g_password, true, g_focus == 1);
     draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
     xapi_DrawText(g_handle, 64, 350,
-                  g_message[0] != '\0' ? g_message : (char *)"按制表键切换输入框，按回车键创建账户。", 12,
+                  g_message[0] != '\0' ? g_message :
+                                          login_tr("按制表键切换输入框，按回车键创建账户。",
+                                                   "Press Tab to move between fields; Enter creates the account."),
+                  12,
                   g_message[0] != '\0' ? g_message_color : WHITE);
 
     xapi_RefreshPartWindow(g_handle, 224, 136, 545, 165);
@@ -279,12 +293,17 @@ static void redraw_login_dynamic()
 
 static const char *error_message(INT64 ret, bool create)
 {
-    if (ret == -13) return "密码错误，请重试。";
-    if (ret == -17) return "系统中已经存在账户。";
-    if (ret == -22) return create ? "用户名或密码不符合要求。" : "请输入用户名和密码。";
-    if (ret == -2) return "没有找到这个用户。";
-    if (ret == -5) return "写入账户信息失败，请检查磁盘。";
-    return create ? "创建账户失败。" : "登录失败。";
+    if (ret == -13) return login_tr("密码错误，请重试。", "Incorrect password. Try again.");
+    if (ret == -17) return login_tr("系统中已经存在账户。", "An account already exists on this system.");
+    if (ret == -22)
+    {
+        return create ? login_tr("用户名或密码不符合要求。", "The username or password is invalid.") :
+                        login_tr("请输入用户名和密码。", "Enter a username and password.");
+    }
+    if (ret == -2) return login_tr("没有找到这个用户。", "This user was not found.");
+    if (ret == -5) return login_tr("写入账户信息失败，请检查磁盘。", "Failed to write account data. Check the disk.");
+    return create ? login_tr("创建账户失败。", "Failed to create the account.") :
+                    login_tr("登录失败。", "Sign-in failed.");
 }
 
 static bool submit_oobe()
@@ -293,24 +312,26 @@ static bool submit_oobe()
 
     if (!username_ok(g_username))
     {
-        copy_cstr(g_message, sizeof(g_message), "用户名只能使用英文、数字、空格、下划线和短横线。");
+        copy_cstr(g_message, sizeof(g_message),
+                  login_tr("用户名只能使用英文、数字、空格、下划线和短横线。",
+                           "Usernames can only use letters, numbers, spaces, underscores, and hyphens."));
         return false;
     }
     if (g_password[0] == '\0')
     {
-        copy_cstr(g_message, sizeof(g_message), "请输入密码。");
+        copy_cstr(g_message, sizeof(g_message), login_tr("请输入密码。", "Enter a password."));
         return false;
     }
     if (strcmp(g_password, g_confirm) != 0)
     {
-        copy_cstr(g_message, sizeof(g_message), "两次输入的密码不一致。");
+        copy_cstr(g_message, sizeof(g_message), login_tr("两次输入的密码不一致。", "The passwords do not match."));
         return false;
     }
 
     g_oobe_submitting = true;
 
     g_message_color = GREEN;
-    copy_cstr(g_message, sizeof(g_message), "正在创建账户...");
+    copy_cstr(g_message, sizeof(g_message), login_tr("正在创建账户...", "Creating account..."));
     redraw_oobe_dynamic();
 
     INT64 ret = (INT64)xapi_UserCreateFirst(g_username, g_password);
@@ -320,6 +341,7 @@ static bool submit_oobe()
         return true;
     }
     g_oobe_submitting = false;
+    g_message_color = RED;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, true));
     return false;
 }
@@ -328,7 +350,7 @@ static bool submit_login()
 {
     if (g_user_count == 0)
     {
-        copy_cstr(g_message, sizeof(g_message), "没有可登录的用户。");
+        copy_cstr(g_message, sizeof(g_message), login_tr("没有可登录的用户。", "No users are available to sign in."));
         return false;
     }
     INT64 ret = (INT64)xapi_UserLogin(g_users[g_selected_user].name, g_password);
@@ -360,7 +382,12 @@ static void handle_oobe_key(UINT64 ch, bool *done)
         if (g_focus == 0)
         {
             if (username_char_ok((char)ch)) append_char(g_username, sizeof(g_username), (char)ch);
-            else copy_cstr(g_message, sizeof(g_message), "用户名只能使用英文、数字、空格、下划线和短横线。");
+            else
+            {
+                copy_cstr(g_message, sizeof(g_message),
+                          login_tr("用户名只能使用英文、数字、空格、下划线和短横线。",
+                                   "Usernames can only use letters, numbers, spaces, underscores, and hyphens."));
+            }
         }
         else if (g_focus == 1) append_char(g_password, sizeof(g_password), (char)ch);
         else append_char(g_confirm, sizeof(g_confirm), (char)ch);
@@ -444,6 +471,13 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             if (!g_done) draw_login();
         }
     }
+    else if (Type == MSG_LANGUAGE_CHANGED)
+    {
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_handle, login_tr("登录", "Sign in"));
+        if (g_oobe) draw_oobe();
+        else draw_login();
+    }
 }
 
 static int login_main_impl(int argc, char *argv[], char *envp[])
@@ -452,9 +486,11 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
+    g_language = xj380_read_language();
+
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = (char *)"登录";
+    window.title = login_tr("登录", "Sign in");
     window.sets = XWIN_LOGIN;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return 1;

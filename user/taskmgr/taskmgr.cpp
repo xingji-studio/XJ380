@@ -306,6 +306,12 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         clamp_scroll();
         g_need_redraw = true;
         break;
+    case MSG_LANGUAGE_CHANGED:
+        g_language = xj380_normalize_language((int)hData);
+        xapi_SetWindowTitle(g_window, taskmgr_tr("任务管理器", "Task Manager"));
+        set_status_text("就绪。", "Ready.");
+        g_need_redraw = true;
+        break;
     default:
         break;
     }

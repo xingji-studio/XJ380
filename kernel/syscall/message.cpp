@@ -230,6 +230,22 @@ void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinM
     // 空的就不用管了
 }
 
+void broadcast_window_message(uint64_t msg_type, uint64_t hData, uint64_t lData)
+{
+    if (xwmii == NULL) return;
+
+    WINDOWLS *front_p = xwmii->start;
+    while (front_p != NULL)
+    {
+        WINDOWLS *next = front_p->next;
+        if (front_p->WinMPf != NULL && front_p->w_task != NULL)
+        {
+            do_message(msg_type, hData, lData, front_p->WinMPf, front_p->w_task);
+        }
+        front_p = next;
+    }
+}
+
 void init_message()
 {
     size_t message_thread_size = (size_t)((uintptr_t)message_ask - (uintptr_t)message_thread);
