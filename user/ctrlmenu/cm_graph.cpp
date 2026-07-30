@@ -503,80 +503,128 @@ bool ctrlmenu_handle_app_showcase_click(int x, int y)
 
 int setting_cindex = 1;
 
-char setting_apps_change_char_buffer[256];
-
-char *charbox_buf = NULL;
-int charbox_input_complete = 0;
-static UINT64 charbox_input_id = 0;
-
-int change_setting_apps_id = -1;
-
-void create_input_box(char *buf)
+enum CtrlmenuInputTarget
 {
+    CM_INPUT_NONE,
+    CM_INPUT_DEFAULT_APP,
+    CM_INPUT_BACKGROUND,
+};
+
+static char                charbox_buffer[256];
+static UINT64              charbox_input_id       = 0;
+static CtrlmenuInputTarget charbox_target         = CM_INPUT_NONE;
+static int                 charbox_default_app_id = -1;
+
+static bool save_default_app_path(int id, const char *path)
+{
+    if (id < 0 || id >= 1024 || path == NULL) return false;
+
+    UserInfo user;
+    xapi_GetCurrentUser(&user);
+    char runfile_path[256];
+    snprintf(runfile_path, sizeof(runfile_path), "/users/%s/runfile.dat", user.name);
+    XFILE *file = xapi_OpenFile(runfile_path);
+    if (file == NULL || file->buffer == NULL || file->length < sizeof(RunfileSettings_Format))
+    {
+        if (file != NULL) xapi_CloseFile(file);
+        return false;
+    }
+
+    RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
+    strncpy(settings->items[id].runpath, path, sizeof(settings->items[id].runpath) - 1);
+    settings->items[id].runpath[sizeof(settings->items[id].runpath) - 1] = '\0';
+    xapi_CloseFile(file);
+    return true;
+}
+
+static bool create_input_box(const char *initial_value, CtrlmenuInputTarget target,
+                             int default_app_id)
+{
+    if (charbox_input_id != 0 || target == CM_INPUT_NONE) return false;
+
+    memset(charbox_buffer, 0, sizeof(charbox_buffer));
+    if (initial_value != NULL)
+    {
+        strncpy(charbox_buffer, initial_value, sizeof(charbox_buffer) - 1);
+    }
+
     dont_refresh = true;
-    xapi_DrawRect(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300, win_height / 2 + 50, 0x007accff, true);
-    xapi_DrawText(handle, win_width / 2 - 300 + 8, win_height / 2 - 50 + 4, "输入新的值：", 11, 0xffffffff);
+    xapi_DrawRect(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300,
+                  win_height / 2 + 50, 0x007accff, true);
+    xapi_DrawText(handle, win_width / 2 - 300 + 8, win_height / 2 - 50 + 4, "输入新的值：", 11,
+                  0xffffffff);
     xapi_Button(handle, 114514, win_width / 2 + 300 - 58, win_height / 2 + 50 - 32, "取消");
     xapi_Button(handle, 114515, win_width / 2 + 300 - 116, win_height / 2 + 50 - 32, "确定");
-    charbox_input_id = xapi_PutTextInputBox(handle, win_width / 2 - 300 + 8, win_height / 2 - 12, 584, buf);
-    xapi_RefreshPartWindow(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300, win_height / 2 + 50);
+    charbox_input_id =
+        xapi_PutTextInputBox(handle, win_width / 2 - 300 + 8, win_height / 2 - 12, 584, charbox_buffer);
+    if (charbox_input_id == 0)
+    {
+        xapi_DeleteButton(handle, 114514);
+        xapi_DeleteButton(handle, 114515);
+        dont_refresh = false;
+        draw_background_body();
+        return false;
+    }
 
-    charbox_buf = buf;
+    charbox_target = target;
+    charbox_default_app_id = default_app_id;
+    xapi_RefreshPartWindow(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300,
+                           win_height / 2 + 50);
+    return true;
 }
 
 void delete_input_box(bool save)
 {
-    if (save && charbox_buf != NULL && charbox_input_id != 0)
+    if (charbox_input_id == 0) return;
+
+    if (save) xapi_GetTextInputBox(charbox_input_id, charbox_buffer);
+    xapi_DeleteTextInputBox(charbox_input_id);
+    xapi_DeleteButton(handle, 114514);
+    xapi_DeleteButton(handle, 114515);
+    charbox_input_id = 0;
+
+    CtrlmenuInputTarget target         = charbox_target;
+    int                 default_app_id = charbox_default_app_id;
+    charbox_target                     = CM_INPUT_NONE;
+    charbox_default_app_id = -1;
+
+    if (save)
     {
-        xapi_GetTextInputBox(charbox_input_id, charbox_buf);
+        if (target == CM_INPUT_DEFAULT_APP) save_default_app_path(default_app_id, charbox_buffer);
+        else if (target == CM_INPUT_BACKGROUND) set_background_file_path(charbox_buffer);
     }
-    if (charbox_input_id != 0)
-    {
-        xapi_DeleteTextInputBox(charbox_input_id);
-        charbox_input_id = 0;
-    }
-    charbox_input_complete = save ? 1 : -1;
-    charbox_buf = NULL;
+
     dont_refresh = false;
     draw_background_body();
 }
 
-bool waiting_change_setting_apps = false;
-
 void change_setting_apps(int id)
 {
-    memset(setting_apps_change_char_buffer, 0, sizeof(setting_apps_change_char_buffer));
-    UserInfo usif;
-    xapi_GetCurrentUser(&usif);
-    char runfile_path[256];
-    memset((void *)runfile_path, 0, 256);
-    strcat(runfile_path, "/users/");
-    strcat(runfile_path, usif.name);
-    strcat(runfile_path, "/runfile.dat");
-    XFILE *f = xapi_OpenFile(runfile_path);
-    if (f)
-    {
-        RunfileSettings_Format *rff = (RunfileSettings_Format *)f->buffer;
-        strcpy(setting_apps_change_char_buffer, rff->items[id].runpath);
-        xapi_CloseFile(f);
-    }
-    create_input_box(setting_apps_change_char_buffer);
-    change_setting_apps_id = id;
-    waiting_change_setting_apps = true;
-}
+    if (id < 0 || id >= 1024 || charbox_input_id != 0) return;
 
-bool waiting_change_setting_background = false;
+    char current_path[256];
+    memset(current_path, 0, sizeof(current_path));
+    UserInfo user;
+    xapi_GetCurrentUser(&user);
+    char runfile_path[256];
+    snprintf(runfile_path, sizeof(runfile_path), "/users/%s/runfile.dat", user.name);
+    XFILE *file = xapi_OpenFile(runfile_path);
+    if (file != NULL && file->buffer != NULL && file->length >= sizeof(RunfileSettings_Format))
+    {
+        RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
+        strncpy(current_path, settings->items[id].runpath, sizeof(current_path) - 1);
+    }
+    if (file != NULL) xapi_CloseFile(file);
+
+    create_input_box(current_path, CM_INPUT_DEFAULT_APP, id);
+}
 
 void change_setting_background()
 {
-    memset(setting_apps_change_char_buffer, 0, sizeof(setting_apps_change_char_buffer));
+    if (charbox_input_id != 0) return;
+
     char *background = get_background_file_path();
-    if (background != NULL)
-    {
-        strcpy(setting_apps_change_char_buffer, background);
-    }
-    create_input_box(setting_apps_change_char_buffer);
-    waiting_change_setting_background = true;
+    create_input_box(background, CM_INPUT_BACKGROUND, -1);
 }
 
 int read_settings_time_offset()

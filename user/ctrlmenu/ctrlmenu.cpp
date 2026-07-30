@@ -93,68 +93,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         }
         old_sec = tm.tm_sec;
 
-        if (waiting_change_setting_apps)
-        {
-            while (true)
-            {
-                if (charbox_input_complete != 0) break;
-            }
-
-            if (charbox_input_complete != -1)
-            {
-                UserInfo usif;
-                xapi_GetCurrentUser(&usif);
-                char runfile_path[256];
-                memset((void *)runfile_path, 0, 256);
-                strcat(runfile_path, "/users/");
-                strcat(runfile_path, usif.name);
-                strcat(runfile_path, "/runfile.dat");
-                XFILE *f = xapi_OpenFile(runfile_path);
-                if (f) 
-                {
-                    RunfileSettings_Format *rff = (RunfileSettings_Format *)f->buffer;
-
-                    strcpy(rff->items[change_setting_apps_id].runpath, setting_apps_change_char_buffer);
-
-                    xapi_CloseFile(f);
-
-                    draw_background_body();
-                }
-            }
-            waiting_change_setting_apps = false;
-        }
-        if (waiting_change_setting_background)
-        {
-            
-            while (true)
-            {
-                if (charbox_input_complete != 0) break;
-            }
-
-            if (charbox_input_complete != -1)
-            {
-                UserInfo usif;
-                xapi_GetCurrentUser(&usif);
-                char runfile_path[256];
-                memset((void *)runfile_path, 0, 256);
-                strcat(runfile_path, "/users/");
-                strcat(runfile_path, usif.name);
-                strcat(runfile_path, "/settings.dat");
-                XFILE *f = xapi_OpenFile(runfile_path);
-                if (f) 
-                {
-                    SettingsDataFileFormat *sdff = (SettingsDataFileFormat *)f->buffer;
-
-                    strcpy(sdff->BackgroundFilePath, setting_apps_change_char_buffer);
-
-                    xapi_CloseFile(f);
-
-                    draw_background_body();
-                }
-            }
-            waiting_change_setting_background = false;
-        }
-        
         xapi_Sleep(1000);
     }
 }
