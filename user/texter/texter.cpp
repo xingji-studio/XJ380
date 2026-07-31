@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <xj380_i18n.h>
 #include "texter.h"
 
 static const int TXR_APPBAR_H = 58;
@@ -56,7 +57,8 @@ enum {
 struct TexterButton
 {
     UINT64 id;
-    const char *label;
+    const char *label_zh;
+    const char *label_en;
     int x;
     int y;
     int w;
@@ -64,10 +66,10 @@ struct TexterButton
 };
 
 static TexterButton g_buttons[] = {
-    {BTN_NEW, "新建", 20, 0, 66, 28},
-    {BTN_OPEN, "打开", 94, 0, 66, 28},
-    {BTN_SAVE, "保存", 168, 0, 66, 28},
-    {BTN_SAVE_AS, "另存为", 242, 0, 78, 28},
+    {BTN_NEW, "新建", "New", 20, 0, 66, 28},
+    {BTN_OPEN, "打开", "Open", 94, 0, 66, 28},
+    {BTN_SAVE, "保存", "Save", 168, 0, 66, 28},
+    {BTN_SAVE_AS, "另存为", "Save As", 242, 0, 78, 28},
 };
 
 static HDLE g_handle = 0;
@@ -78,6 +80,7 @@ static bool g_need_layout_redraw = true;
 static bool g_need_text_redraw = true;
 static bool g_need_status_redraw = true;
 static bool g_running = true;
+static int g_language = XJ380_LANGUAGE_ZH_CN;
 
 static char *g_text = NULL;
 static int g_length = 0;
@@ -93,6 +96,21 @@ static char g_status[160] = "就绪";
 
 static int txr_min(int a, int b) { return a < b ? a : b; }
 static int txr_max(int a, int b) { return a > b ? a : b; }
+
+static char *txr_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
+
+static const char *txr_untitled()
+{
+    return txr_tr("未命名", "Untitled");
+}
+
+static const char *txr_untitled_document()
+{
+    return txr_tr("未命名文档", "Untitled Document");
+}
 
 static int txr_button_count()
 {
@@ -110,10 +128,11 @@ static void set_status(const char *text)
 
 static void update_title()
 {
+    g_language = xj380_read_language();
     if (g_handle == 0) return;
     char title[320];
-    const char *path = g_file_path[0] ? g_file_path : "Untitled";
-    snprintf(title, sizeof(title), "%s%s - 文本编辑器", path, g_dirty ? " *" : "");
+    const char *path = g_file_path[0] ? g_file_path : txr_untitled();
+    snprintf(title, sizeof(title), "%s%s - %s", path, g_dirty ? " *" : "", txr_tr("文本编辑器", "Text Editor"));
     xapi_SetWindowTitle(g_handle, title);
 }
 
@@ -124,7 +143,7 @@ static bool ensure_capacity(int need)
     while (new_cap < need) new_cap += TXR_GROW_STEP;
     char *new_buf = (char *)realloc(g_text, (size_t)new_cap);
     if (new_buf == NULL) {
-        set_status("内存不足");
+        set_status(txr_tr("内存不足", "Not enough memory"));
         return false;
     }
     g_text = new_buf;
@@ -158,13 +177,13 @@ static void clear_document()
 static bool save_to_path(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
-        set_status("保存路径为空");
+        set_status(txr_tr("保存路径为空", "Save path is empty"));
         return false;
     }
 
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) {
-        set_status("无法打开文件保存");
+        set_status(txr_tr("无法打开文件保存", "Cannot open file for saving"));
         return false;
     }
 
@@ -173,7 +192,7 @@ static bool save_to_path(const char *path)
         int ret = write(fd, g_text + wrote, (size_t)(g_length - wrote));
         if (ret <= 0) {
             close(fd);
-            set_status("写入失败");
+            set_status(txr_tr("写入失败", "Write failed"));
             return false;
         }
         wrote += ret;
@@ -183,20 +202,20 @@ static bool save_to_path(const char *path)
     strncpy(g_file_path, path, sizeof(g_file_path) - 1);
     g_file_path[sizeof(g_file_path) - 1] = '\0';
     mark_dirty(false);
-    set_status("已保存");
+    set_status(txr_tr("已保存", "Saved"));
     return true;
 }
 
 static bool load_from_path(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
-        set_status("打开路径为空");
+        set_status(txr_tr("打开路径为空", "Open path is empty"));
         return false;
     }
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        set_status("无法打开文件");
+        set_status(txr_tr("无法打开文件", "Cannot open file"));
         return false;
     }
 
@@ -217,7 +236,7 @@ static bool load_from_path(const char *path)
         int got = read(fd, g_text + total, (size_t)(g_capacity - total - 1));
         if (got < 0) {
             close(fd);
-            set_status("读取失败");
+            set_status(txr_tr("读取失败", "Read failed"));
             return false;
         }
         if (got == 0) break;
@@ -244,7 +263,7 @@ static bool load_from_path(const char *path)
     strncpy(g_file_path, path, sizeof(g_file_path) - 1);
     g_file_path[sizeof(g_file_path) - 1] = '\0';
     mark_dirty(false);
-    set_status("已打开文件");
+    set_status(txr_tr("已打开文件", "File opened"));
     g_need_text_redraw = true;
     return true;
 }
@@ -255,11 +274,11 @@ static bool run_file_dialog(UINT64 mode, const char *title, char *path, int path
     memset(result, 0, sizeof(result));
     UINT64 ret = xapi_FileDialog(mode, (char *)title, path != NULL ? path : (char *)"", result, sizeof(result));
     if ((INT64)ret < 0) {
-        set_status("文件对话框调用失败");
+        set_status(txr_tr("文件对话框调用失败", "File dialog failed"));
         return false;
     }
     if (result[0] == '\0') {
-        set_status("已取消");
+        set_status(txr_tr("已取消", "Canceled"));
         return false;
     }
 
@@ -276,7 +295,7 @@ static bool do_save(bool save_as)
         strncpy(path, g_file_path, sizeof(path) - 1);
     } else {
         strncpy(path, g_file_path[0] ? g_file_path : "/users", sizeof(path) - 1);
-        if (!run_file_dialog(XAPI_FILE_DIALOG_SAVE, "另存为", path, sizeof(path))) return false;
+        if (!run_file_dialog(XAPI_FILE_DIALOG_SAVE, txr_tr("另存为", "Save As"), path, sizeof(path))) return false;
     }
     return save_to_path(path);
 }
@@ -286,7 +305,7 @@ static bool do_open()
     char path[TXR_MAX_PATH];
     strncpy(path, g_file_path[0] ? g_file_path : "/users", sizeof(path) - 1);
     path[sizeof(path) - 1] = '\0';
-    if (!run_file_dialog(XAPI_FILE_DIALOG_OPEN, "打开文件", path, sizeof(path))) return false;
+    if (!run_file_dialog(XAPI_FILE_DIALOG_OPEN, txr_tr("打开文件", "Open File"), path, sizeof(path))) return false;
     return load_from_path(path);
 }
 
@@ -294,7 +313,7 @@ static void do_new()
 {
     g_file_path[0] = '\0';
     clear_document();
-    set_status("新建文件");
+    set_status(txr_tr("新建文件", "New file"));
 }
 
 static int visible_rows()
@@ -454,7 +473,8 @@ static void draw_command_button(const TexterButton &button)
     xapi_DrawLine(g_handle, button.x, y + button.h, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x, y, button.x, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x + button.w, y, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
-    xapi_DrawSWText(g_handle, button.x + 15, y + 7, (char *)button.label, TXR_COLOR_BUTTON_TEXT);
+    xapi_DrawSWText(g_handle, button.x + 15, y + 7,
+                    xj380_tr_lang(g_language, button.label_zh, button.label_en), TXR_COLOR_BUTTON_TEXT);
 }
 
 static UINT64 hit_command_button(int x, int y)
@@ -469,6 +489,7 @@ static UINT64 hit_command_button(int x, int y)
 
 static void render_layout()
 {
+    g_language = xj380_read_language();
     xapi_DrawRect(g_handle, 0, 0, g_width - 1, g_height - 1, TXR_COLOR_BG, true);
     xapi_DrawRect(g_handle, 0, 0, g_width - 1, TXR_APPBAR_H - 1, TXR_COLOR_APPBAR, true);
     xapi_DrawRect(g_handle, 0, TXR_APPBAR_H - 3, g_width - 1, TXR_APPBAR_H - 1, TXR_COLOR_APPBAR_DARK, true);
@@ -485,13 +506,13 @@ static void render_layout()
     xapi_DrawRect(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - 1, TXR_COLOR_STATUS, true);
     xapi_DrawLine(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - TXR_STATUS_H, TXR_COLOR_BORDER);
 
-    xapi_DrawSWText(g_handle, 20, 12, (char *)"文本编辑器", TXR_COLOR_WHITE);
-    xapi_DrawSWText(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)"未命名文档", 0xd8ecffff);
+    xapi_DrawSWText(g_handle, 20, 12, txr_tr("文本编辑器", "Text Editor"), TXR_COLOR_WHITE);
+    xapi_DrawSWText(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)txr_untitled_document(), 0xd8ecffff);
 
     for (int i = 0; i < txr_button_count(); ++i) {
         draw_command_button(g_buttons[i]);
     }
-    xapi_DrawSWText(g_handle, 350, command_top() + 13, (char *)"UTF-8 纯文本", TXR_COLOR_MUTED);
+    xapi_DrawSWText(g_handle, 350, command_top() + 13, txr_tr("UTF-8 纯文本", "UTF-8 Plain Text"), TXR_COLOR_MUTED);
 
     g_need_layout_redraw = false;
     g_need_text_redraw = true;
@@ -586,18 +607,20 @@ static void render_text_area()
 
 static void render_status_bar()
 {
+    g_language = xj380_read_language();
     xapi_DrawRect(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - 1, TXR_COLOR_STATUS, true);
     xapi_DrawLine(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - TXR_STATUS_H, TXR_COLOR_BORDER);
     char info[256];
     int cursor_line;
     int cursor_col;
     cursor_line_col(g_cursor, &cursor_line, &cursor_col);
-    snprintf(info, sizeof(info), "%s | 行 %d，列 %d | %d 字节 | %s%s",
-             g_file_path[0] ? g_file_path : "未命名",
+    snprintf(info, sizeof(info), txr_tr("%s | 行 %d，列 %d | %d 字节 | %s%s",
+                                       "%s | Line %d, Col %d | %d bytes | %s%s"),
+             g_file_path[0] ? g_file_path : txr_untitled(),
              cursor_line + 1,
              cursor_col + 1,
              g_length,
-             g_dirty ? "未保存 | " : "",
+             g_dirty ? txr_tr("未保存 | ", "Unsaved | ") : "",
              g_status);
     xapi_DrawSWText(g_handle, 14, g_height - 22, info, TXR_COLOR_MUTED);
     g_need_status_redraw = false;
@@ -816,6 +839,8 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
+    g_language = xj380_read_language();
+    set_status(txr_tr("就绪", "Ready"));
     if (!ensure_capacity(TXR_GROW_STEP)) return -1;
     clear_document();
 
@@ -826,7 +851,8 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
     }
 
     XWINDOW window;
-    window.title = (char *)"文本编辑器";
+    g_language = xj380_read_language();
+    window.title = txr_tr("文本编辑器", "Text Editor");
     window.width = TXR_X;
     window.height = TXR_Y;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

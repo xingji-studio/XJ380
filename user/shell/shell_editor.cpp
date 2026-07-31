@@ -47,30 +47,36 @@ void editor_save_file(char *filename, char *content)
     if (ret < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "编辑器: 无法保存文件 '%s'", filename);
+        snprintf(error_msg, sizeof(error_msg), shell_tr("编辑器: 无法保存文件 '%s'", "Editor: cannot save file '%s'"), filename);
         print_to_console(error_msg);
     }
     else
     {
         char success_msg[256];
-        snprintf(success_msg, sizeof(success_msg), "编辑器: 文件 '%s' 已保存 (%d 字节)", filename, strlen(content));
+        snprintf(success_msg,
+                 sizeof(success_msg),
+                 shell_tr("编辑器: 文件 '%s' 已保存 (%d 字节)", "Editor: saved '%s' (%d bytes)"),
+                 filename,
+                 (int)strlen(content));
         print_to_console(success_msg);
     }
 }
 
 void editor_display_help()
 {
-    print_to_console("=== 文本编辑器命令 ===");
-    print_to_console("i [文本]    - 在当前位置插入文本");
-    print_to_console("d [行号]    - 删除指定行 (不指定则删除当前行)");
-    print_to_console("l           - 显示所有行");
-    print_to_console("l [起始]-[结束] - 显示指定范围的行");
-    print_to_console("s /旧文本/新文本 - 替换文本");
-    print_to_console("g [行号]    - 跳转到指定行");
-    print_to_console("c           - 清空缓冲区");
-    print_to_console("w           - 保存文件");
-    print_to_console("q           - 退出编辑器");
-    print_to_console("h           - 显示此帮助");
+    print_to_console(shell_tr("=== 文本编辑器命令 ===", "=== Text Editor Commands ==="));
+    print_to_console(shell_tr("i [文本]    - 在当前位置插入文本", "i [text]    - Insert text at the current position"));
+    print_to_console(shell_tr("d [行号]    - 删除指定行 (不指定则删除当前行)",
+                              "d [line]    - Delete a line (current line if omitted)"));
+    print_to_console(shell_tr("l           - 显示所有行", "l           - Show all lines"));
+    print_to_console(shell_tr("l [起始]-[结束] - 显示指定范围的行",
+                              "l [start]-[end] - Show a range of lines"));
+    print_to_console(shell_tr("s /旧文本/新文本 - 替换文本", "s /old/new/ - Replace text"));
+    print_to_console(shell_tr("g [行号]    - 跳转到指定行", "g [line]    - Go to a line"));
+    print_to_console(shell_tr("c           - 清空缓冲区", "c           - Clear the buffer"));
+    print_to_console(shell_tr("w           - 保存文件", "w           - Save the file"));
+    print_to_console(shell_tr("q           - 退出编辑器", "q           - Quit the editor"));
+    print_to_console(shell_tr("h           - 显示此帮助", "h           - Show this help"));
     print_to_console("=====================");
 }
 
@@ -133,8 +139,8 @@ void text_editor(char *filename)
 {
     if (filename == NULL || *filename == '\0')
     {
-        print_to_console_zh("编辑器: 缺少文件名");
-        print_to_console_zh("用法: edit 文件名");
+        print_to_console_zh(shell_tr("编辑器: 缺少文件名", "Editor: missing file name"));
+        print_to_console_zh(shell_tr("用法: edit 文件名", "Usage: edit file"));
         return;
     }
 
@@ -142,10 +148,14 @@ void text_editor(char *filename)
     int   total_lines = editor_count_lines(content);
 
     char welcome_msg[256];
-    snprintf(welcome_msg, sizeof(welcome_msg), "文本编辑器 - 编辑: %s (%d 行, %d 字节)", filename, total_lines,
-             strlen(content));
+    snprintf(welcome_msg,
+             sizeof(welcome_msg),
+             shell_tr("文本编辑器 - 编辑: %s (%d 行, %d 字节)", "Text Editor - Editing: %s (%d lines, %d bytes)"),
+             filename,
+             total_lines,
+             (int)strlen(content));
     print_to_console_zh(welcome_msg);
-    print_to_console_zh("输入 'h' 查看帮助命令");
+    print_to_console_zh(shell_tr("输入 'h' 查看帮助命令", "Type 'h' to show help commands"));
 
     editor_running = true;
     char edit_cmd[256];
@@ -184,12 +194,12 @@ void text_editor(char *filename)
                     editor_cursor += len;
 
                     char msg[64];
-                    snprintf(msg, sizeof(msg), "已插入 %d 字符", len);
+                    snprintf(msg, sizeof(msg), shell_tr("已插入 %d 字符", "Inserted %d characters"), len);
                     print_to_console_zh(msg);
                 }
                 else
                 {
-                    print_to_console_zh("错误: 缓冲区已满");
+                    print_to_console_zh(shell_tr("错误: 缓冲区已满", "Error: buffer is full"));
                 }
             }
             break;
@@ -234,13 +244,13 @@ void text_editor(char *filename)
                     int line_len = line_end - editor_buffer;
                     editor_memmove(editor_buffer, line_end + 1, strlen(line_end + 1) + 1);
                     editor_cursor = 0;
-                    print_to_console_zh("已删除当前行");
+                    print_to_console_zh(shell_tr("已删除当前行", "Deleted current line"));
                 }
                 else
                 {
                     editor_buffer[0] = '\0';
                     editor_cursor    = 0;
-                    print_to_console_zh("已删除当前行");
+                    print_to_console_zh(shell_tr("已删除当前行", "Deleted current line"));
                 }
             }
             break;
@@ -275,21 +285,21 @@ void text_editor(char *filename)
                         {
                             editor_memmove(pos + new_len, pos + old_len, strlen(pos + old_len) + 1);
                             memcpy(pos, new_text, new_len);
-                            print_to_console_zh("已替换文本");
+                            print_to_console_zh(shell_tr("已替换文本", "Replaced text"));
                         }
                         else
                         {
-                            print_to_console_zh("错误: 替换后缓冲区会溢出");
+                            print_to_console_zh(shell_tr("错误: 替换后缓冲区会溢出", "Error: replacement would overflow the buffer"));
                         }
                     }
                     else
                     {
-                        print_to_console_zh("未找到匹配的文本");
+                        print_to_console_zh(shell_tr("未找到匹配的文本", "No matching text found"));
                     }
                 }
                 else
                 {
-                    print_to_console_zh("用法: s /旧文本/新文本/");
+                    print_to_console_zh(shell_tr("用法: s /旧文本/新文本/", "Usage: s /old/new/"));
                 }
             }
             break;
@@ -297,7 +307,7 @@ void text_editor(char *filename)
         case 'c':
             editor_buffer[0] = '\0';
             editor_cursor    = 0;
-            print_to_console_zh("缓冲区已清空");
+            print_to_console_zh(shell_tr("缓冲区已清空", "Buffer cleared"));
             break;
 
         case 'w':
@@ -306,7 +316,7 @@ void text_editor(char *filename)
 
         case 'q':
             editor_running = false;
-            print_to_console_zh("退出编辑器");
+            print_to_console_zh(shell_tr("退出编辑器", "Quit editor"));
             break;
 
         case 'h':
@@ -314,7 +324,7 @@ void text_editor(char *filename)
             break;
 
         default:
-            print_to_console_zh("未知命令。输入 'h' 查看帮助。");
+            print_to_console_zh(shell_tr("未知命令。输入 'h' 查看帮助。", "Unknown command. Type 'h' for help."));
             break;
         }
     }

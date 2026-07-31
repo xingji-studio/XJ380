@@ -89,7 +89,7 @@ static bool parse_url(const std::string &input, ParsedUrl &parsed, std::string &
 {
     std::string url = trim_copy(input);
     if (url.empty()) {
-        error = "empty url";
+        error = "URL 为空";
         return false;
     }
 
@@ -101,7 +101,7 @@ static bool parse_url(const std::string &input, ParsedUrl &parsed, std::string &
 
     parsed.scheme = lower_copy(url.substr(0, scheme_sep));
     if (parsed.scheme != "http" && parsed.scheme != "https") {
-        error = "unsupported scheme";
+        error = "不支持的 URL 协议";
         return false;
     }
 
@@ -112,32 +112,32 @@ static bool parse_url(const std::string &input, ParsedUrl &parsed, std::string &
     parsed.path = path_start == std::string::npos ? "/" : url.substr(path_start);
 
     if (authority.empty()) {
-        error = "missing host";
+        error = "缺少主机";
         return false;
     }
 
     if (authority.front() == '[') {
         const std::size_t host_end = authority.find(']');
         if (host_end == std::string::npos) {
-            error = "bad host";
+            error = "主机格式错误";
             return false;
         }
 
         parsed.host = authority.substr(1, host_end - 1);
         if (parsed.host.empty()) {
-            error = "missing host";
+            error = "缺少主机";
             return false;
         }
 
         if (host_end + 1 < authority.size()) {
             if (authority[host_end + 1] != ':') {
-                error = "bad port";
+                error = "端口无效";
                 return false;
             }
             const std::string port_text = authority.substr(host_end + 2);
             const long        port_value = std::strtol(port_text.c_str(), nullptr, 10);
             if (port_value <= 0 || port_value > 65535) {
-                error = "bad port";
+                error = "端口无效";
                 return false;
             }
             parsed.port = static_cast<std::uint16_t>(port_value);
@@ -151,7 +151,7 @@ static bool parse_url(const std::string &input, ParsedUrl &parsed, std::string &
             const std::string port_text = authority.substr(port_sep + 1);
             const long        port_value = std::strtol(port_text.c_str(), nullptr, 10);
             if (port_value <= 0 || port_value > 65535) {
-                error = "bad port";
+                error = "端口无效";
                 return false;
             }
             parsed.port = static_cast<std::uint16_t>(port_value);
@@ -162,7 +162,7 @@ static bool parse_url(const std::string &input, ParsedUrl &parsed, std::string &
     }
 
     if (parsed.host.empty()) {
-        error = "missing host";
+        error = "缺少主机";
         return false;
     }
 
@@ -323,7 +323,7 @@ static BrowserFetchResult fetch_http(const ParsedUrl &url)
 
     const int sockfd = connect_tcp_socket(url);
     if (sockfd < 0) {
-        result.error = "connect failed";
+        result.error = "连接失败";
         return result;
     }
 
@@ -342,7 +342,7 @@ static BrowserFetchResult fetch_http(const ParsedUrl &url)
 
     if (!send_all(sockfd, request.c_str(), request.size())) {
         close(sockfd);
-        result.error = "send failed";
+        result.error = "发送失败";
         return result;
     }
 
@@ -356,19 +356,19 @@ static BrowserFetchResult fetch_http(const ParsedUrl &url)
         const int wait_ret = poll(&fd, 1, 5000);
         if (wait_ret < 0) {
             close(sockfd);
-            result.error = "poll failed";
+            result.error = "等待网络事件失败";
             return result;
         }
         if (wait_ret == 0) {
             close(sockfd);
-            result.error = "timeout";
+            result.error = "请求超时";
             return result;
         }
 
         const int got = read(sockfd, buffer, sizeof(buffer));
         if (got < 0) {
             close(sockfd);
-            result.error = "recv failed";
+            result.error = "接收失败";
             return result;
         }
         if (got == 0) {
@@ -403,13 +403,13 @@ static BrowserFetchResult fetch_https(const ParsedUrl &url)
     const int status = xtls_request(&request, append_response_chunk, &response);
     if (status != 0) {
         if (status == XHTTP_ERR_TLS_CA_LOAD) {
-            result.error = "tls ca bundle missing";
+            result.error = "缺少 TLS CA 证书包";
         } else if (status == XHTTP_ERR_TLS_CA_PARSE) {
-            result.error = "tls ca bundle invalid";
+            result.error = "TLS CA 证书包无效";
         } else if (status == XHTTP_ERR_TLS_VERIFY) {
-            result.error = "tls certificate verification failed";
+            result.error = "TLS 证书验证失败";
         } else {
-            result.error = "tls request failed";
+            result.error = "TLS 请求失败";
         }
         return result;
     }
@@ -551,7 +551,7 @@ BrowserFetchResult browser_fetch_url(const std::string &input_url)
 
     RawHttpResponse response;
     if (!split_http_response(raw_result.body, response)) {
-        raw_result.error = "bad http response";
+        raw_result.error = "HTTP 响应格式无效";
         raw_result.ok = false;
         return raw_result;
     }
@@ -563,7 +563,7 @@ BrowserFetchResult browser_fetch_url(const std::string &input_url)
     result.charset = response.charset;
     result.body = response.body;
     if (!result.ok) {
-        result.error = "http status " + std::to_string(response.status_code);
+        result.error = "HTTP 状态 " + std::to_string(response.status_code);
     }
     return result;
 }

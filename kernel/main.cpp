@@ -38,6 +38,7 @@
 #include <task/pcb.h>
 #include <ttf.h>
 #include <user/runfile.h>
+#include <user/settings.h>
 #include <user/info_register.h>
 #include <hda/vsound.h>
 #include <hda/hda.h>

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <xj380_i18n.h>
+
 // 文件管理器窗口尺寸
 #define FMR_X 800
 #define FMR_Y 450
@@ -70,6 +72,7 @@ void fm_copy_selected(bool cut);
 void fm_paste_clipboard();
 bool fm_selected_path(char *out, int out_size, DirNode *out_node);
 void fm_select_item_at(int x, int y);
+char *fm_tr(const char *zh_cn, const char *en_us);
 
 void reg_lock();
 void reg_unlock();

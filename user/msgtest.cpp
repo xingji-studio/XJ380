@@ -23,7 +23,7 @@ static void notify_callback(UINT64 notification_id, UINT64 action_id)
     g_callback_count++;
 
     char buf[192];
-    snprintf(buf, sizeof(buf), "msgtest: callback notification=%llu action=%llu count=%llu\n",
+    snprintf(buf, sizeof(buf), "msgtest：回调 notification=%llu action=%llu count=%llu\n",
              notification_id, action_id, g_callback_count);
     log_line(buf);
 }
@@ -53,11 +53,11 @@ static UINT64 send_notification(const char *name,
     req.action1_id   = action1_id;
 
     char logbuf[192];
-    snprintf(logbuf, sizeof(logbuf), "msgtest: send %s\n", name);
+    snprintf(logbuf, sizeof(logbuf), "msgtest：发送 %s\n", name);
     log_line(logbuf);
 
     UINT64 ret = xapi_SendNotification(&req);
-    snprintf(logbuf, sizeof(logbuf), "msgtest: ret %s = %lld\n", name, (long long)ret);
+    snprintf(logbuf, sizeof(logbuf), "msgtest：返回 %s = %lld\n", name, (long long)ret);
     log_line(logbuf);
 
     if (delay_ms > 0) xapi_Sleep(delay_ms);
@@ -72,8 +72,8 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
     {
         UINT64 ret = send_notification("nondesktop",
                                        0,
-                                       "Non-desktop notification",
-                                       "Expected result is 0 outside desktop state.",
+                                       "非桌面态通知",
+                                       "非桌面态下预期返回 0。",
                                        XNOTIFY_ICON_WARNING,
                                        NULL,
                                        NULL,
@@ -81,28 +81,28 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
                                        NULL,
                                        0,
                                        0);
-        log_u64("msgtest: nondesktop ret=", ret);
+        log_u64("msgtest：非桌面态返回=", ret);
         return ret == 0 ? 0 : 1;
     }
 
-    log_line("msgtest: start XAPI 3.6.2 toast notification test\n");
+    log_line("msgtest：开始 XAPI 3.6.2 toast 通知测试\n");
     UINT64 set_ret = xapi_SetNotifyPrcor(notify_callback);
-    log_u64("msgtest: set notify prcor ret=", set_ret);
+    log_u64("msgtest：设置通知处理器返回=", set_ret);
 
-    xapi_SendAppMessage((char *)"Compat SendAppMessage",
-                        (char *)"This old API should return immediately as an info toast.");
-    log_line("msgtest: compat call returned\n");
+    xapi_SendAppMessage((char *)"兼容 SendAppMessage",
+                        (char *)"旧 API 应立即返回，并显示 info toast。");
+    log_line("msgtest：兼容调用已返回\n");
     xapi_Sleep(500);
 
-    send_notification("overflow-1", 0, "Overflow 1", "Oldest visible toast.", XNOTIFY_ICON_INFO, NULL, NULL, 0, NULL, 0, 250);
-    send_notification("overflow-2", 0, "Overflow 2", "Second visible toast.", XNOTIFY_ICON_SUCCESS, NULL, NULL, 0, NULL, 0, 250);
-    send_notification("overflow-3", 0, "Overflow 3", "Third visible toast.", XNOTIFY_ICON_WARNING, NULL, NULL, 0, NULL, 0, 250);
-    send_notification("overflow-4", 0, "Overflow 4", "This should evict Overflow 1.", XNOTIFY_ICON_ERROR, NULL, NULL, 0, NULL, 0, 600);
+    send_notification("overflow-1", 0, "溢出 1", "当前最老的可见 toast。", XNOTIFY_ICON_INFO, NULL, NULL, 0, NULL, 0, 250);
+    send_notification("overflow-2", 0, "溢出 2", "第二条可见 toast。", XNOTIFY_ICON_SUCCESS, NULL, NULL, 0, NULL, 0, 250);
+    send_notification("overflow-3", 0, "溢出 3", "第三条可见 toast。", XNOTIFY_ICON_WARNING, NULL, NULL, 0, NULL, 0, 250);
+    send_notification("overflow-4", 0, "溢出 4", "这条应淘汰溢出 1。", XNOTIFY_ICON_ERROR, NULL, NULL, 0, NULL, 0, 600);
 
     UINT64 key_first = send_notification("key-first",
                                          362,
-                                         "Keyed Toast",
-                                         "First version. The id should be reused.",
+                                         "带 key 的 Toast",
+                                         "第一版。ID 应被复用。",
                                          XNOTIFY_ICON_APP,
                                          NULL,
                                          NULL,
@@ -112,8 +112,8 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
                                          700);
     UINT64 key_second = send_notification("key-update",
                                           362,
-                                          "Keyed Toast Updated",
-                                          "Updated in place. Timer resets and id is stable.",
+                                          "带 key 的 Toast 已更新",
+                                          "原地更新。计时重置且 ID 稳定。",
                                           XNOTIFY_ICON_APP,
                                           NULL,
                                           NULL,
@@ -121,13 +121,13 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
                                           NULL,
                                           0,
                                           700);
-    log_u64("msgtest: keyed first id=", key_first);
-    log_u64("msgtest: keyed second id=", key_second);
+    log_u64("msgtest：key 首次 ID=", key_first);
+    log_u64("msgtest：key 更新 ID=", key_second);
 
     send_notification("path-icon",
                       0,
-                      "Path Icon",
-                      "Uses a real resource path when available.",
+                      "路径图标",
+                      "可用时使用真实资源路径。",
                       XNOTIFY_ICON_INFO,
                       "/system/icon/computer.png",
                       NULL,
@@ -137,8 +137,8 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
                       600);
     send_notification("bad-path-icon",
                       0,
-                      "Icon Fallback",
-                      "Bad icon path should fall back to warning icon.",
+                      "图标回退",
+                      "错误图标路径应回退到 warning 图标。",
                       XNOTIFY_ICON_WARNING,
                       "/system/icon/does-not-exist.png",
                       NULL,
@@ -149,20 +149,20 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
 
     send_notification("actions",
                       0,
-                      "Action Toast",
-                      "Click either action button; serial log should show distinct action ids.",
+                      "动作 Toast",
+                      "点击任一动作按钮；串口日志应显示不同 action_id。",
                       XNOTIFY_ICON_INFO,
                       NULL,
-                      "Action A",
+                      "动作 A",
                       1001,
-                      "Action B",
+                      "动作 B",
                       1002,
                       0);
 
     send_notification("close-only",
                       0,
-                      "Close Button Test",
-                      "Click X: it should close without callback.",
+                      "关闭按钮测试",
+                      "点击 X：应关闭且不回调。",
                       XNOTIFY_ICON_SUCCESS,
                       NULL,
                       NULL,
@@ -171,11 +171,11 @@ static int msgtest_main_impl(int argc, char *argv[], char *envp[])
                       0,
                       0);
 
-    log_line("msgtest: manual checks: click action buttons and close button, then watch serial output\n");
+    log_line("msgtest：手动检查：点击动作按钮和关闭按钮，然后观察串口输出\n");
     xapi_Sleep(9000);
-    log_u64("msgtest: callback count=", g_callback_count);
-    log_u64("msgtest: last action=", g_last_action_id);
-    log_line("msgtest: done\n");
+    log_u64("msgtest：回调次数=", g_callback_count);
+    log_u64("msgtest：最后动作=", g_last_action_id);
+    log_line("msgtest：完成\n");
     return 0;
 }
 

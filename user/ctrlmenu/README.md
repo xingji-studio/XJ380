@@ -15,7 +15,9 @@
 - `divider`、`space|像素`
 - `dynamic|default_apps`、`dynamic|network_status`
 
-普通文字可直接写在值字段中。动态值以 `@` 开头，目前包含 `@os_version`、
+普通文字可直接写在值字段中，也可以写成 `中文^English`，控制中心会按当前语言显示。
+动态值以 `@` 开头，目前包含 `@os_version`、
 `@system_version`、`@kernel_version`、`@cpu`、`@memory`、`@resolution`、
-`@memory_mb`、`@background`、`@current_time`、`@timezone` 和 `@wheel_reverse`。
+`@memory_mb`、`@background`、`@current_time`、`@timezone`、`@language` 和
+`@wheel_reverse`。
 可写设置还需要在 `cm_settings.cpp` 的 action 分派中绑定后端，以免配置文件获得任意系统调用能力。

@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xj380_i18n.h>
 #include <string.h>
 
 static const UINT32 RUN_WIDTH = 520;
@@ -11,7 +12,15 @@ static const int RUN_ARG_MAX = 16;
 static HDLE g_handle = 0;
 static UINT64 g_input_id = 0;
 static bool g_running = true;
-static char g_status[96] = "请输入 ELF 文件路径";
+static char g_status[96] = "";
+static const char *g_status_zh = "请输入 ELF 文件路径";
+static const char *g_status_en = "Enter an ELF path";
+static int g_language = XJ380_LANGUAGE_ZH_CN;
+
+static char *run_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
 
 static void draw_status()
 {
@@ -20,12 +29,18 @@ static void draw_status()
     xapi_RefreshPartWindow(g_handle, 16, 150, 310, 177);
 }
 
-static void set_status(const char *text)
+static void refresh_status_translation()
 {
-    if (text == NULL) text = "";
-    strncpy(g_status, text, sizeof(g_status) - 1);
+    strncpy(g_status, run_tr(g_status_zh, g_status_en), sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
-    draw_status();
+    if (g_handle != 0) draw_status();
+}
+
+static void set_status_text(const char *zh_cn, const char *en_us)
+{
+    g_status_zh = zh_cn == NULL ? "" : zh_cn;
+    g_status_en = en_us == NULL ? "" : en_us;
+    refresh_status_translation();
 }
 
 static void close_run_dialog()
@@ -37,6 +52,17 @@ static void close_run_dialog()
     }
     xapi_CloseWindow(g_handle);
     g_running = false;
+}
+
+static void recreate_input_box(const char *text)
+{
+    if (g_input_id != 0)
+    {
+        xapi_DeleteTextInputBox(g_input_id);
+        g_input_id = 0;
+    }
+    g_input_id = xapi_PutTextInputBox(g_handle, 70, 112, 420,
+                                      (char *)(text == NULL ? "/apps/system/" : text));
 }
 
 static bool split_command(char *command, char **argv)
@@ -74,14 +100,14 @@ static void run_command()
     memset(argv, 0, sizeof(argv));
     if (!split_command(command, argv))
     {
-        set_status("请输入要运行的 ELF 路径");
+        set_status_text("请输入要运行的 ELF 路径", "Enter the ELF path to run");
         return;
     }
 
     INT64 pid = (INT64)xapi_RunArgs(argv[0], argv);
     if (pid <= 0)
     {
-        set_status("启动失败，请检查路径是否正确");
+        set_status_text("启动失败，请检查路径是否正确", "Launch failed. Check the path.");
         return;
     }
 
@@ -93,15 +119,17 @@ static void draw_run_dialog()
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xf4f8ffff, true);
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, 58, 0x2474c6ff, true);
     xapi_DrawRect(g_handle, 0, 58, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xffffffff, true);
-    xapi_DrawSWText(g_handle, 18, 18, (char *)"运行", 0xffffffff);
-    xapi_DrawSWText(g_handle, 18, 78, (char *)"输入 ELF 文件路径，按 Enter 或“确定”运行。", 0x1d3557ff);
-    xapi_DrawSWText(g_handle, 18, 116, (char *)"路径:", 0x111111ff);
+    xapi_DrawSWText(g_handle, 18, 18, run_tr("运行", "Run"), 0xffffffff);
+    xapi_DrawSWText(g_handle, 18, 78, run_tr("输入 ELF 文件路径，按 Enter 或“确定”运行。",
+                                             "Enter an ELF path, then press Enter or OK."),
+                    0x1d3557ff);
+    xapi_DrawSWText(g_handle, 18, 116, run_tr("路径:", "Path:"), 0x111111ff);
     draw_status();
 
     xapi_DeleteButton(g_handle, RUN_BTN_OK);
     xapi_DeleteButton(g_handle, RUN_BTN_CANCEL);
-    xapi_Button(g_handle, RUN_BTN_OK, 332, 160, (char *)"确定");
-    xapi_ButtonEmp(g_handle, RUN_BTN_CANCEL, 418, 160, (char *)"取消");
+    xapi_Button(g_handle, RUN_BTN_OK, 332, 160, run_tr("确定", "OK"));
+    xapi_ButtonEmp(g_handle, RUN_BTN_CANCEL, 418, 160, run_tr("取消", "Cancel"));
     xapi_RefreshWindow(g_handle);
 }
 
@@ -127,9 +155,11 @@ static int elfrun_main_impl(int argc, char *argv[], char *envp[])
     (void)argc;
     (void)argv;
     (void)envp;
+    g_language = xj380_read_language();
+    set_status_text("请输入 ELF 文件路径", "Enter an ELF path");
 
     XWINDOW window;
-    window.title = (char *)"运行";
+    window.title = run_tr("运行", "Run");
     window.width = RUN_WIDTH;
     window.height = RUN_HEIGHT;
     window.sets = XWIN_NORMAL;
@@ -138,7 +168,7 @@ static int elfrun_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_handle, run_message);
 
     draw_run_dialog();
-    g_input_id = xapi_PutTextInputBox(g_handle, 70, 112, 420, (char *)"/apps/system/");
+    recreate_input_box("/apps/system/");
 
     while (g_running)
     {

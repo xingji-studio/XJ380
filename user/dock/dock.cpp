@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xj380_i18n.h>
 
 static HDLE   g_handle = 0;
 static UINT64 g_width  = 0;
@@ -7,6 +8,30 @@ static UINT64 g_height = 0;
 static const UINT32 DOCK_GLASS = 0xffffff7d;
 static const UINT32 BLACK     = 0x000000ff;
 static const UINT32 CLEAR     = 0x00000000;
+
+enum DockTopbarAction
+{
+    DOCK_TOPBAR_FILES,
+    DOCK_TOPBAR_SETTINGS,
+    DOCK_TOPBAR_TERMINAL,
+    DOCK_TOPBAR_TASKS,
+    DOCK_TOPBAR_ABOUT,
+};
+
+struct DockTopbarItem
+{
+    const char *label_zh;
+    const char *label_en;
+    DockTopbarAction action;
+};
+
+static const DockTopbarItem g_topbar_items[] = {
+    {"文件", "Files", DOCK_TOPBAR_FILES},
+    {"设置", "Settings", DOCK_TOPBAR_SETTINGS},
+    {"终端", "Terminal", DOCK_TOPBAR_TERMINAL},
+    {"进程", "Tasks", DOCK_TOPBAR_TASKS},
+    {"关于", "About", DOCK_TOPBAR_ABOUT},
+};
 
 static void clear_dock_layer_buffer()
 {
@@ -61,16 +86,21 @@ static void draw_bottom_dock()
 
 static void draw_topbar()
 {
+    int language = xj380_read_language();
     int x1 = topbar_x1();
     int x2 = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/xingji.png");
 
-    xapi_DrawText(g_handle, x1 + 32, 1, (char *)"文件", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 32 + 25 + 8, 1, (char *)"设置", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 32 + 25 + 8 + 25 + 9, 1, (char *)"终端", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 1, (char *)"进程", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 1, (char *)"关于", 10, BLACK);
+    int cursor = x1 + 32;
+    for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
+    {
+        char *label = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        xapi_DrawText(g_handle, cursor, 1, label, 10, BLACK);
+        int label_w = (int)xapi_CalcTextWidth(label, 10);
+        if (label_w < 25) label_w = 25;
+        cursor += label_w + 12;
+    }
 }
 
 static void draw_time()
@@ -107,16 +137,44 @@ static void refresh_topbar_only()
 
 static void show_logo_menu()
 {
+    int language = xj380_read_language();
     int x1 = topbar_x1();
     xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x1 + 8, 28, (char *)"重启", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 50, (char *)"关机", 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 72, (char *)"刷新", 10, BLACK);
+    xapi_DrawText(g_handle, x1 + 8, 28, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
+    xapi_DrawText(g_handle, x1 + 8, 50, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
+    xapi_DrawText(g_handle, x1 + 8, 72, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
     xapi_RefreshPartWindow(g_handle, x1, 28, x1 + 100, 94);
+}
+
+static void run_topbar_action(DockTopbarAction action)
+{
+    if (action == DOCK_TOPBAR_FILES)
+    {
+        xapi_Run((char *)"/apps/system/fmanager.elf");
+    }
+    else if (action == DOCK_TOPBAR_SETTINGS)
+    {
+        run_with_one_arg("/apps/system/ctrlmenu.elf", "shortdock-open-settings");
+    }
+    else if (action == DOCK_TOPBAR_TERMINAL)
+    {
+        xapi_Run((char *)"/apps/system/shell.elf");
+    }
+    else if (action == DOCK_TOPBAR_TASKS)
+    {
+        xapi_Run((char *)"/apps/system/taskmgr.elf");
+    }
+    else if (action == DOCK_TOPBAR_ABOUT)
+    {
+        xapi_Run((char *)"/apps/system/xjver.elf");
+    }
 }
 
 static void handle_topbar_click(int x, int y)
 {
+    (void)y;
+
+    int language = xj380_read_language();
     int x1 = topbar_x1();
     if (x > x1 && x < x1 + 32)
     {
@@ -124,30 +182,20 @@ static void handle_topbar_click(int x, int y)
         return;
     }
 
-    if (x > x1 + 32 && x < x1 + 32 + 25 + 8)
+    int cursor = x1 + 32;
+    for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
     {
-        xapi_Run((char *)"/apps/system/fmanager.elf");
+        char *label = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        int label_w = (int)xapi_CalcTextWidth(label, 10);
+        if (label_w < 25) label_w = 25;
+        int next = cursor + label_w + 12;
+        if (x > cursor && x < next)
+        {
+            run_topbar_action(g_topbar_items[i].action);
+            return;
+        }
+        cursor = next;
     }
-    else if (x > x1 + 32 + 25 + 8 && x < x1 + 32 + 25 + 8 + 25 + 9)
-    {
-        run_with_one_arg("/apps/system/ctrlmenu.elf", "shortdock-open-settings");
-    }
-    else if (x > x1 + 32 + 25 + 8 + 25 + 9 && x < x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9)
-    {
-        xapi_Run((char *)"/apps/system/shell.elf");
-    }
-    else if (x > x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 &&
-             x < x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8)
-    {
-        xapi_Run((char *)"/apps/system/taskmgr.elf");
-    }
-    else if (x > x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8 &&
-             x < x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8 + 25)
-    {
-        xapi_Run((char *)"/apps/system/xjver.elf");
-    }
-
-    (void)y;
 }
 
 static void handle_bottom_dock_click(int x, int y)
@@ -186,7 +234,7 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = (char *)"Dock";
+    window.title = xj380_tr("程序坞", "Dock");
     window.sets = XWIN_DOCK;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return 1;

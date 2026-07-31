@@ -76,6 +76,33 @@ static char *cm_trim(char *text)
     return text;
 }
 
+static char *cm_text(char *text)
+{
+    if (text == NULL) return (char *)"";
+
+    char *separator = strchr(text, '^');
+    if (separator == NULL) return text;
+
+    static char buffers[4][256];
+    static int  buffer_index = 0;
+    char       *buffer = buffers[buffer_index++ % 4];
+    memset(buffer, 0, 256);
+
+    if (read_settings_language() == XJ380_LANGUAGE_EN_US)
+    {
+        strncpy(buffer, separator + 1, 255);
+    }
+    else
+    {
+        size_t length = (size_t)(separator - text);
+        if (length > 255) length = 255;
+        memcpy(buffer, text, length);
+        buffer[length] = '\0';
+    }
+
+    return buffer;
+}
+
 static int cm_split_fields(char *line, char **fields, int capacity)
 {
     int count = 0;
@@ -282,8 +309,16 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     {
         TimeType time;
         xapi_GetTimeX(&time);
-        snprintf(buffer, size, "%d 年 %d 月 %d 日 %02u:%02u", time.tm_year, time.tm_mon, time.tm_mday,
-                 time.tm_hour, time.tm_min);
+        if (read_settings_language() == XJ380_LANGUAGE_EN_US)
+        {
+            snprintf(buffer, size, "%04d-%02u-%02u %02u:%02u", time.tm_year, time.tm_mon, time.tm_mday,
+                     time.tm_hour, time.tm_min);
+        }
+        else
+        {
+            snprintf(buffer, size, "%d 年 %d 月 %d 日 %02u:%02u", time.tm_year, time.tm_mon, time.tm_mday,
+                     time.tm_hour, time.tm_min);
+        }
     }
     else if (strcmp(value, "@timezone") == 0)
     {
@@ -296,6 +331,10 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     else if (strcmp(value, "@wheel_reverse") == 0)
     {
         strcpy(buffer, g_wheel_reverse ? "1" : "0");
+    }
+    else if (strcmp(value, "@language") == 0)
+    {
+        strcpy(buffer, read_settings_language() == XJ380_LANGUAGE_EN_US ? "English" : "中文");
     }
     return buffer;
 }
@@ -384,7 +423,10 @@ static void cm_draw_default_apps(int y)
     XFILE *file = xapi_OpenFile(path);
     if (file == NULL)
     {
-        if (cm_fully_visible(y, 30)) xapi_DrawText(handle, cm_content_left(), y, "默认应用配置不可用。", 11, 0xffffffff);
+        if (cm_fully_visible(y, 30))
+            xapi_DrawText(handle, cm_content_left(), y,
+                          cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."), 11,
+                          0xffffffff);
         return;
     }
 
@@ -401,7 +443,7 @@ static void cm_draw_default_apps(int y)
         xapi_DrawText(handle, cm_content_left() + 112, row_y + 7, settings->items[i].describe, 11, 0xc8f7ffff);
         xapi_DrawText(handle, cm_content_left() + 14, row_y + 28, settings->items[i].runpath, 9, 0xb8d8e8ff);
         UINT64 id = CM_APP_BUTTON_BASE + i;
-        xapi_Button(handle, id, cm_content_right() - 82, row_y + 11, "更改");
+        xapi_Button(handle, id, cm_content_right() - 82, row_y + 11, cm_text((char *)"更改^Change"));
         cm_remember_control(id, 0);
     }
     xapi_CloseFile(file);
@@ -414,14 +456,19 @@ static void cm_draw_network_status(int y)
     int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
     if (fd < 0)
     {
-        if (cm_fully_visible(y, 30)) xapi_DrawText(handle, cm_content_left(), y, "网络运行态不可用。", 11, 0xffffffff);
+        if (cm_fully_visible(y, 30))
+            xapi_DrawText(handle, cm_content_left(), y,
+                          cm_text((char *)"网络运行态不可用。^Network runtime status is unavailable."), 11,
+                          0xffffffff);
         return;
     }
     int got = read(fd, buffer, sizeof(buffer) - 1);
     close(fd);
     if (got <= 0)
     {
-        if (cm_fully_visible(y, 30)) xapi_DrawText(handle, cm_content_left(), y, "状态文件为空。", 11, 0xffffffff);
+        if (cm_fully_visible(y, 30))
+            xapi_DrawText(handle, cm_content_left(), y, cm_text((char *)"状态文件为空。^Status file is empty."), 11,
+                          0xffffffff);
         return;
     }
 
@@ -467,36 +514,36 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     switch (item->type)
     {
     case CM_ITEM_H1:
-        xapi_DrawText(handle, left, y + 4, item->fields[0], 22, 0xffffffff);
+        xapi_DrawText(handle, left, y + 4, cm_text(item->fields[0]), 22, 0xffffffff);
         break;
     case CM_ITEM_H2:
-        xapi_DrawText(handle, left, y + 10, item->fields[0], 16, 0xffffffff);
+        xapi_DrawText(handle, left, y + 10, cm_text(item->fields[0]), 16, 0xffffffff);
         break;
     case CM_ITEM_H3:
-        xapi_DrawText(handle, left, y + 8, item->fields[0], 12, 0x00a2e8ff);
+        xapi_DrawText(handle, left, y + 8, cm_text(item->fields[0]), 12, 0x00a2e8ff);
         break;
     case CM_ITEM_TEXT:
-        xapi_DrawText(handle, left, y + 8, item->fields[0], 11, 0xb8d8e8ff);
+        xapi_DrawText(handle, left, y + 8, cm_text(item->fields[0]), 11, 0xb8d8e8ff);
         break;
     case CM_ITEM_VALUE:
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 12, item->fields[0], 11, 0xffffffff);
-        xapi_DrawText(handle, left + 220, y + 12, value, 11, 0xc8f7ffff);
+        xapi_DrawText(handle, left + 14, y + 12, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(handle, left + 220, y + 12, cm_text(value), 11, 0xc8f7ffff);
         break;
     case CM_ITEM_BUTTON:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 9, item->fields[0], 11, 0xffffffff);
-        xapi_DrawText(handle, left + 220, y + 9, value, 11, 0xc8f7ffff);
+        xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        xapi_Button(handle, id, right - 96, y + 14, item->fields[2]);
+        xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
         cm_remember_control(id, 0);
         break;
     }
     case CM_ITEM_INPUT:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 17, item->fields[0], 11, 0xffffffff);
+        xapi_DrawText(handle, left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
         int input_left = left + 180;
         int input_right = right - 112;
         if (!item->input_initialized)
@@ -509,15 +556,15 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
                                                item->input_buffer);
         if (item->input_id != 0) cm_remember_control(item->input_id, 2);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        xapi_Button(handle, id, right - 96, y + 14, item->fields[2]);
+        xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
         cm_remember_control(id, 0);
         break;
     }
     case CM_ITEM_SWITCH:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 8, item->fields[0], 11, 0xffffffff);
-        xapi_DrawText(handle, left + 14, y + 30, item->fields[1], 9, 0xb8d8e8ff);
+        xapi_DrawText(handle, left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(handle, left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
         UINT64 id = CM_ITEM_SWITCH_BASE + item_index;
         xapi_PutSwitch(handle, right - 82, y + 16, cm_value_is_true(item->fields[2]) ? 1 : 0, id);
         cm_remember_control(id, 1);
@@ -558,7 +605,7 @@ static void cm_draw_sidebar()
         int y = 132 + i * 44;
         UINT32 color = i + 1 == setting_cindex ? 0x00a2e8ff : 0x173c58e8;
         xapi_DrawRect(handle, 8, y, sidebar_right, y + 34, color, true);
-        xapi_DrawText(handle, 18, y + 4, g_pages[i].title, 14, 0xffffffff);
+        xapi_DrawText(handle, 18, y + 4, cm_text(g_pages[i].title), 14, 0xffffffff);
         if (i + 1 == setting_cindex)
         {
             xapi_DrawRect(handle, sidebar_right, y, sidebar_right + 8, y + 34, 0x00a2e8ff, true);
@@ -587,7 +634,9 @@ void draw_setting()
     cm_draw_sidebar();
     if (g_page_count == 0)
     {
-        xapi_DrawText(handle, cm_content_left(), CM_CONTENT_TOP, "无法读取控制中心配置文件。", 16, 0xffffffff);
+        xapi_DrawText(handle, cm_content_left(), CM_CONTENT_TOP,
+                      cm_text((char *)"无法读取控制中心配置文件。^Unable to read Control Center configuration."),
+                      16, 0xffffffff);
         return;
     }
     if (setting_cindex < 1 || setting_cindex > g_page_count) setting_cindex = 1;
@@ -610,6 +659,8 @@ static void cm_run_action(char *action)
     }
     else if (strcmp(action, "timezone_plus") == 0) change_clock_hour_offset(+1);
     else if (strcmp(action, "timezone_minus") == 0) change_clock_hour_offset(23);
+    else if (strcmp(action, "language_zh") == 0) change_settings_language(XJ380_LANGUAGE_ZH_CN);
+    else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
     else if (strcmp(action, "toggle_wheel_reverse") == 0) g_wheel_reverse = !g_wheel_reverse;
     draw_background_body();
 }

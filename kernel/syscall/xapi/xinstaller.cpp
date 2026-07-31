@@ -14,6 +14,7 @@
 #include <syscall/xapi_user.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
+#include <user/settings.h>
 
 extern device_t device_ctl[256];
 
@@ -37,6 +38,7 @@ typedef struct {
 static volatile int g_installer_running = 0;
 static size_t       g_installer_target_disk = 0;
 static uint32_t     g_installer_mode = XJ380_INSTALLER_MODE_FRESH;
+static uint32_t     g_installer_language = XJ380_LANGUAGE_ZH_CN;
 static uint64_t     g_installer_components = XJ380_INSTALLER_COMPONENT_DEFAULT;
 static xj380_installer_log g_installer_log;
 static xj380_installer_progress g_installer_progress = {
@@ -50,8 +52,24 @@ static xj380_installer_progress g_installer_progress = {
 typedef struct {
     size_t   disk_id;
     uint32_t mode;
+    uint32_t language;
     uint64_t components;
 } installer_worker_args;
+
+static uint32_t installer_normalize_language(uint32_t language)
+{
+    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static const char *installer_tr(uint32_t language, const char *zh_cn, const char *en_us)
+{
+    return installer_normalize_language(language) == XJ380_LANGUAGE_EN_US ? en_us : zh_cn;
+}
+
+static const char *installer_tr_current(const char *zh_cn, const char *en_us)
+{
+    return installer_tr(g_installer_language, zh_cn, en_us);
+}
 
 static void installer_log_text(const char *line)
 {
@@ -123,11 +141,11 @@ static const char *installer_mode_name(uint32_t mode)
 {
     switch (mode)
     {
-    case XJ380_INSTALLER_MODE_REPAIR_BOOT: return "仅修复引导";
-    case XJ380_INSTALLER_MODE_KEEP_USERS: return "重装系统保留用户";
-    case XJ380_INSTALLER_MODE_DEVELOPER: return "开发者安装";
+    case XJ380_INSTALLER_MODE_REPAIR_BOOT: return installer_tr_current("仅修复引导", "Repair boot only");
+    case XJ380_INSTALLER_MODE_KEEP_USERS: return installer_tr_current("重装系统保留用户", "Reinstall and keep users");
+    case XJ380_INSTALLER_MODE_DEVELOPER: return installer_tr_current("开发者安装", "Developer install");
     case XJ380_INSTALLER_MODE_FRESH:
-    default: return "全新安装";
+    default: return installer_tr_current("全新安装", "Fresh install");
     }
 }
 
@@ -631,7 +649,8 @@ static void installer_copy_progress(installer_copy_context *ctx, const char *det
     uint32_t percent = installer_copy_percent(ctx);
     if (!force && percent == ctx->last_percent) return;
     ctx->last_percent = percent;
-    installer_set_progress(XJ380_INSTALLER_RUNNING, percent, 0, "正在复制系统文件", detail);
+    installer_set_progress(XJ380_INSTALLER_RUNNING, percent, 0,
+                           installer_tr_current("正在复制系统文件", "Copying system files"), detail);
     g_installer_progress.stage_percent = ctx->total_file_bytes == 0 ? 0 :
         (xj380_inst_u32)MIN((ctx->copied_file_bytes * 100ULL) / ctx->total_file_bytes, 100ULL);
     installer_progress_sync_queue(ctx);
@@ -785,11 +804,12 @@ static void installer_precheck_add(xj380_installer_precheck *check, uint32_t sta
     if (status == XJ380_INSTALLER_CHECK_ERROR) check->can_continue = 0;
 }
 
-static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t components,
-                                    xj380_installer_precheck *check)
+static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t components, uint32_t language,
+                                     xj380_installer_precheck *check)
 {
     if (check == NULL) return -EINVAL;
     components = installer_normalize_components(components);
+    language = installer_normalize_language(language);
     memset(check, 0, sizeof(*check));
     check->disk_id = (xj380_inst_u32)disk_id;
     check->mode = mode;
@@ -799,44 +819,82 @@ static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t comp
     device_t *disk = get_device(disk_id);
     if (disk == NULL || disk->type != DEVICE_BLOCK || disk->flag < 1)
     {
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 1, "目标硬盘不可用", "内核找不到指定的块设备。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 1,
+                               installer_tr(language, "目标硬盘不可用", "Target disk unavailable"),
+                               installer_tr(language, "内核找不到指定的块设备。",
+                                            "The kernel could not find the selected block device."));
         return -ENODEV;
     }
 
     char detail[XJ380_INSTALLER_DETAIL_LEN];
-    snprintf(detail, sizeof(detail), "设备 %s，容量 %llu MiB。", disk->drive_name, disk->size / 1024ULL / 1024ULL);
-    installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "发现目标硬盘", detail);
+    if (language == XJ380_LANGUAGE_EN_US)
+        snprintf(detail, sizeof(detail), "Device %s, size %llu MiB.",
+                 disk->drive_name, disk->size / 1024ULL / 1024ULL);
+    else
+        snprintf(detail, sizeof(detail), "设备 %s，容量 %llu MiB。", disk->drive_name,
+                 disk->size / 1024ULL / 1024ULL);
+    installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                           installer_tr(language, "发现目标硬盘", "Target disk found"), detail);
 
     if (disk->write == NULL)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 2, "目标硬盘不可写", "该设备没有写入接口，可能是 ISO 光驱或只读设备。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 2,
+                               installer_tr(language, "目标硬盘不可写", "Target disk is not writable"),
+                               installer_tr(language, "该设备没有写入接口，可能是 ISO 光驱或只读设备。",
+                                            "This device has no write interface. It may be an ISO drive or read-only device."));
     else
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "硬盘可写", "内核检测到该块设备支持写入。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                               installer_tr(language, "硬盘可写", "Disk is writable"),
+                               installer_tr(language, "内核检测到该块设备支持写入。",
+                                            "The kernel detected that this block device supports writes."));
 
     if (installer_device_is_slice_name(disk->drive_name) || installer_is_boot_media_name(disk->drive_name))
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 3, "设备类型不允许", "不能安装到分区、ISO 或启动介质。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 3,
+                               installer_tr(language, "设备类型不允许", "Device type is not allowed"),
+                               installer_tr(language, "不能安装到分区、ISO 或启动介质。",
+                                            "Cannot install to a partition, ISO, or boot media."));
     else
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "设备类型正常", "该设备看起来是整块硬盘。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                               installer_tr(language, "设备类型正常", "Device type is valid"),
+                               installer_tr(language, "该设备看起来是整块硬盘。",
+                                            "This device appears to be a whole disk."));
 
     if (disk->sector_size != 512)
     {
-        snprintf(detail, sizeof(detail), "当前扇区大小是 %zu 字节，安装器目前只支持 512 字节。", disk->sector_size);
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 4, "扇区大小不支持", detail);
+        if (language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "Current sector size is %zu bytes. The installer supports only 512-byte disks.",
+                     disk->sector_size);
+        else
+            snprintf(detail, sizeof(detail), "当前扇区大小是 %zu 字节，安装器目前只支持 512 字节。", disk->sector_size);
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 4,
+                               installer_tr(language, "扇区大小不支持", "Sector size not supported"), detail);
     }
     else
     {
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "扇区大小正确", "目标硬盘扇区大小为 512 字节。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                               installer_tr(language, "扇区大小正确", "Sector size is valid"),
+                               installer_tr(language, "目标硬盘扇区大小为 512 字节。",
+                                            "The target disk sector size is 512 bytes."));
     }
 
     if (disk->size == 0)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 5, "容量读取失败", "内核无法读取目标硬盘容量。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 5,
+                               installer_tr(language, "容量读取失败", "Could not read capacity"),
+                               installer_tr(language, "内核无法读取目标硬盘容量。",
+                                            "The kernel could not read the target disk capacity."));
     if (disk->sector_size != 0 && (disk->size / disk->sector_size) > 0xffffffffULL)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 6, "目标硬盘过大", "当前 FAT32 后端暂不支持该硬盘大小。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 6,
+                               installer_tr(language, "目标硬盘过大", "Target disk is too large"),
+                               installer_tr(language, "当前 FAT32 后端暂不支持该硬盘大小。",
+                                            "The current FAT32 backend does not support this disk size."));
 
     size_t payload_size = 0;
     const uint8_t *payload = installer_payload_virt(installer_current_boot_config(), &payload_size);
     if (payload == NULL || payload_size < sizeof(xj380_pak_header))
     {
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 7, "系统包不可用", "安装介质中的 system-payload.pak 无法读取。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 7,
+                               installer_tr(language, "系统包不可用", "System package unavailable"),
+                               installer_tr(language, "安装介质中的 system-payload.pak 无法读取。",
+                                            "Could not read system-payload.pak from the installation media."));
         return -EINVAL;
     }
 
@@ -847,14 +905,22 @@ static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t comp
                                                   NULL, NULL, NULL);
     if (ret < 0)
     {
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 8, "系统包格式错误", "安装介质中的 system-payload.pak 无法解析。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 8,
+                               installer_tr(language, "系统包格式错误", "Invalid system package"),
+                               installer_tr(language, "安装介质中的 system-payload.pak 无法解析。",
+                                            "Could not parse system-payload.pak from the installation media."));
         return ret;
     }
     check->payload_bytes = payload_file_bytes;
     check->required_bytes = payload_required_bytes;
-    snprintf(detail, sizeof(detail), "系统文件约 %llu MiB，需要约 %llu MiB 可用空间。",
-             payload_file_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
-    installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "系统包检查完成", detail);
+    if (language == XJ380_LANGUAGE_EN_US)
+        snprintf(detail, sizeof(detail), "System files are about %llu MiB and require about %llu MiB free space.",
+                 payload_file_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+    else
+        snprintf(detail, sizeof(detail), "系统文件约 %llu MiB，需要约 %llu MiB 可用空间。",
+                 payload_file_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+    installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                           installer_tr(language, "系统包检查完成", "System package checked"), detail);
 
     if (disk->sector_size != 0)
     {
@@ -865,36 +931,70 @@ static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t comp
         check->efi_last_lba = last_lba;
         if (total_lba < 4096 || last_lba <= first_lba)
         {
-            installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 9, "无法创建 EFI 分区", "目标硬盘太小，无法放下 GPT 和 EFI 系统分区。");
+            installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 9,
+                                   installer_tr(language, "无法创建 EFI 分区", "Cannot create EFI partition"),
+                                   installer_tr(language, "目标硬盘太小，无法放下 GPT 和 EFI 系统分区。",
+                                                "The target disk is too small for GPT and an EFI system partition."));
         }
         else
         {
             check->target_bytes = (last_lba - first_lba + 1) * disk->sector_size;
-            snprintf(detail, sizeof(detail), "将创建 1 个 FAT32 EFI 系统分区，可用约 %llu MiB。",
-                     check->target_bytes / 1024ULL / 1024ULL);
-            installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0, "EFI 分区可创建", detail);
+            if (language == XJ380_LANGUAGE_EN_US)
+                snprintf(detail, sizeof(detail), "One FAT32 EFI system partition will be created, about %llu MiB usable.",
+                         check->target_bytes / 1024ULL / 1024ULL);
+            else
+                snprintf(detail, sizeof(detail), "将创建 1 个 FAT32 EFI 系统分区，可用约 %llu MiB。",
+                         check->target_bytes / 1024ULL / 1024ULL);
+            installer_precheck_add(check, XJ380_INSTALLER_CHECK_OK, 0,
+                                   installer_tr(language, "EFI 分区可创建", "EFI partition can be created"), detail);
             if (mode != XJ380_INSTALLER_MODE_REPAIR_BOOT && check->target_bytes < payload_required_bytes)
             {
-                snprintf(detail, sizeof(detail), "目标分区约 %llu MiB，系统需要约 %llu MiB。",
-                         check->target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
-                installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 10, "目标硬盘空间不足", detail);
+                if (language == XJ380_LANGUAGE_EN_US)
+                    snprintf(detail, sizeof(detail), "Target partition is about %llu MiB, system requires about %llu MiB.",
+                             check->target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+                else
+                    snprintf(detail, sizeof(detail), "目标分区约 %llu MiB，系统需要约 %llu MiB。",
+                             check->target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+                installer_precheck_add(check, XJ380_INSTALLER_CHECK_ERROR, 10,
+                                       installer_tr(language, "目标硬盘空间不足", "Target disk has insufficient space"),
+                                       detail);
             }
         }
     }
 
     if (mode == XJ380_INSTALLER_MODE_REPAIR_BOOT)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "仅修复引导", "该模式需要已有 EFI 分区，只会重写 EFI/BOOT/BOOTX64.efi 和 /system/kernel.krl。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "仅修复引导", "Repair boot only"),
+                               installer_tr(language,
+                                            "该模式需要已有 EFI 分区，只会重写 EFI/BOOT/BOOTX64.efi 和 /system/kernel.krl。",
+                                            "This mode requires an existing EFI partition and rewrites only EFI/BOOT/BOOTX64.efi and /system/kernel.krl."));
     else if (mode == XJ380_INSTALLER_MODE_KEEP_USERS)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "保留用户目录", "该模式需要已有 XJ380 分区，会覆盖系统文件并跳过 /users，不会格式化硬盘。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "保留用户目录", "Keep user directories"),
+                               installer_tr(language,
+                                            "该模式需要已有 XJ380 分区，会覆盖系统文件并跳过 /users，不会格式化硬盘。",
+                                            "This mode requires an existing XJ380 partition, overwrites system files, skips /users, and does not format the disk."));
     else if (mode == XJ380_INSTALLER_MODE_DEVELOPER)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "开发者安装", "安装过程会显示更详细的复制和日志信息。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "开发者安装", "Developer install"),
+                               installer_tr(language, "安装过程会显示更详细的复制和日志信息。",
+                                            "The install process will show more detailed copy and log information."));
     else
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "全新安装", "该模式会清空目标硬盘上的所有数据。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "全新安装", "Fresh install"),
+                               installer_tr(language, "该模式会清空目标硬盘上的所有数据。",
+                                            "This mode erases all data on the target disk."));
 
     if ((components & XJ380_INSTALLER_COMPONENT_LINUX_COMPAT) == 0)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "未选择 Linux 兼容层", "将跳过 /usr、Linux 动态库和 Linux 工具程序。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "未选择 Linux 兼容层", "Linux compatibility not selected"),
+                               installer_tr(language, "将跳过 /usr、Linux 动态库和 Linux 工具程序。",
+                                            "The installer will skip /usr, Linux shared libraries, and Linux tools."));
     else if (components != XJ380_INSTALLER_COMPONENT_DEFAULT)
-        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0, "自定义组件", "将只安装已勾选的可选包。");
+        installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
+                               installer_tr(language, "自定义组件", "Custom components"),
+                               installer_tr(language, "将只安装已勾选的可选包。",
+                                            "Only checked optional packages will be installed."));
 
     return check->can_continue ? EOK : -EINVAL;
 }
@@ -1073,7 +1173,9 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
         return ret;
     }
     installer_progress_sync_queue(&ctx);
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 55, 0, "正在复制系统文件", "准备复制系统文件。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 55, 0,
+                           installer_tr_current("正在复制系统文件", "Copying system files"),
+                           installer_tr_current("准备复制系统文件。", "Preparing to copy system files."));
     installer_progress_sync_queue(&ctx);
 
     size_t off = sizeof(*header);
@@ -1149,7 +1251,8 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
             if (ret < 0)
             {
                 uint32_t percent = installer_copy_percent(&ctx);
-                installer_set_progress(XJ380_INSTALLER_RUNNING, percent, ret, "正在复制系统文件", rel);
+                installer_set_progress(XJ380_INSTALLER_RUNNING, percent, ret,
+                                       installer_tr_current("正在复制系统文件", "Copying system files"), rel);
                 write_serial_fmt("installer: payload file failed ret=%d rel=%s out=%s size=%llu\n",
                                  ret, rel, out_path, entry->size);
                 installer_dir_cache_free(&ctx.dirs);
@@ -1177,10 +1280,136 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
             scheduler_yield();
         }
     }
-    installer_copy_progress(&ctx, "系统文件复制完成。", true);
+    installer_copy_progress(&ctx, installer_tr_current("系统文件复制完成。", "System file copy completed."), true);
     installer_dir_cache_free(&ctx.dirs);
     installer_file_list_free(&ctx.files);
     return EOK;
+}
+
+static void installer_default_settings(SettingsDataFileFormat *settings, uint32_t language)
+{
+    if (settings == NULL) return;
+    memset(settings, 0, sizeof(*settings));
+    strcpy(settings->BackgroundFilePath, "/system/resources/image/background2.png");
+    settings->ClockHourOffset = 8;
+    settings->Language = (int)installer_normalize_language(language);
+}
+
+static int installer_write_text_file(const char *path, const char *text)
+{
+    if (path == NULL || text == NULL) return -EINVAL;
+
+    int ret = installer_prepare_payload_parent_cached(NULL, path);
+    if (ret < 0) return ret;
+
+    vfs_node_t node = vfs_open(path);
+    if (node == NULL)
+    {
+        ret = vfs_mkfile(path);
+        if (ret != EOK) return ret < 0 ? ret : -EIO;
+        node = vfs_open(path);
+    }
+    if (node == NULL) return -ENOENT;
+
+    size_t size = strlen(text);
+    vfs_resize(node, 0);
+    size_t wrote = vfs_write(node, (void *)text, 0, size);
+    vfs_close(node);
+    return wrote == size ? EOK : -EIO;
+}
+
+static int installer_write_user_settings_file(const char *path, uint32_t language)
+{
+    if (path == NULL) return -EINVAL;
+
+    int ret = installer_prepare_payload_parent_cached(NULL, path);
+    if (ret < 0) return ret;
+
+    SettingsDataFileFormat settings;
+    installer_default_settings(&settings, language);
+
+    vfs_node_t node = vfs_open(path);
+    if (node != NULL)
+    {
+        SettingsDataFileFormat existing;
+        memset(&existing, 0, sizeof(existing));
+        if (!(node->type & file_dir) && node->size >= sizeof(existing) &&
+            vfs_read(node, &existing, 0, sizeof(existing)) == sizeof(existing))
+        {
+            settings = existing;
+            settings.Language = (int)installer_normalize_language(language);
+        }
+    }
+    else
+    {
+        ret = vfs_mkfile(path);
+        if (ret != EOK) return ret < 0 ? ret : -EIO;
+        node = vfs_open(path);
+    }
+    if (node == NULL) return -ENOENT;
+
+    vfs_resize(node, 0);
+    size_t wrote = vfs_write(node, &settings, 0, sizeof(settings));
+    vfs_close(node);
+    return wrote == sizeof(settings) ? EOK : -EIO;
+}
+
+static int installer_update_existing_user_settings(const char *target_prefix, uint32_t language)
+{
+    if (target_prefix == NULL) return -EINVAL;
+
+    char users_path[640];
+    snprintf(users_path, sizeof(users_path), "%s/users", target_prefix);
+    vfs_node_t users = vfs_open(users_path);
+    if (users == NULL || !(users->type & file_dir))
+    {
+        if (users != NULL) vfs_close(users);
+        return EOK;
+    }
+
+    char names[128][64];
+    uint32_t count = 0;
+    vfs_child_lock();
+    list_foreach(users->child, node)
+    {
+        if (count >= 128) break;
+        vfs_node_t child = (vfs_node_t)node->data;
+        if (child == NULL || child->name == NULL || !(child->type & file_dir)) continue;
+        memset(names[count], 0, sizeof(names[count]));
+        strncpy(names[count], child->name, sizeof(names[count]) - 1);
+        count++;
+    }
+    vfs_child_unlock();
+    vfs_close(users);
+
+    int first_error = EOK;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        char settings_path[640];
+        snprintf(settings_path, sizeof(settings_path), "%s/users/%s/settings.dat", target_prefix, names[i]);
+        int ret = installer_write_user_settings_file(settings_path, language);
+        if (ret < 0 && first_error == EOK) first_error = ret;
+    }
+    return first_error;
+}
+
+static int installer_apply_language_to_target(const char *target_prefix, uint32_t language)
+{
+    if (target_prefix == NULL) return -EINVAL;
+    language = installer_normalize_language(language);
+
+    char seed_path[640];
+    snprintf(seed_path, sizeof(seed_path), "%s%s", target_prefix, XJ380_LANGUAGE_SEED_PATH);
+    const char *seed_text = language == XJ380_LANGUAGE_EN_US ? "en\n" : "zh\n";
+    int ret = installer_write_text_file(seed_path, seed_text);
+    if (ret < 0) return ret;
+
+    char root_settings_path[640];
+    snprintf(root_settings_path, sizeof(root_settings_path), "%s/users/Root/settings.dat", target_prefix);
+    ret = installer_write_user_settings_file(root_settings_path, language);
+    if (ret < 0) return ret;
+
+    return installer_update_existing_user_settings(target_prefix, language);
 }
 
 static int installer_copy_payload_file_by_rel(const uint8_t *pak, size_t pak_size, const char *rel, const char *target_prefix)
@@ -1259,11 +1488,17 @@ static const uint8_t *installer_payload_virt(const BOOT_CONFIG *config, size_t *
 static int installer_mount_first_partition(size_t disk_id, const char *stage, uint32_t percent, char *out_part_path, size_t out_part_path_size)
 {
     device_t *disk = get_device(disk_id);
-    if (disk == NULL) return installer_fail(-ENODEV, percent, stage, "内核找不到指定的块设备。");
+    if (disk == NULL)
+        return installer_fail(-ENODEV, percent, stage,
+                              installer_tr_current("内核找不到指定的块设备。",
+                                                   "The kernel could not find the selected block device."));
 
     partition_rescan_device(disk_id, false);
     int part_index = partition_find_first_for_disk(disk_id);
-    if (part_index < 0) return installer_fail(-ENODEV, percent, stage, "内核没有识别到目标硬盘上的 EFI 分区。");
+    if (part_index < 0)
+        return installer_fail(-ENODEV, percent, stage,
+                              installer_tr_current("内核没有识别到目标硬盘上的 EFI 分区。",
+                                                   "The kernel did not find an EFI partition on the target disk."));
 
     char part_path[64];
     snprintf(part_path, sizeof(part_path), "/dev/%sp%d", disk->drive_name, part_index);
@@ -1275,60 +1510,98 @@ static int installer_mount_first_partition(size_t disk_id, const char *stage, ui
 
     vfs_mkdir("/target");
     vfs_node_t target = vfs_open("/target");
-    if (target == NULL) return installer_fail(-ENOENT, percent, "挂载失败", "无法创建 /target 挂载点。");
+    if (target == NULL)
+        return installer_fail(-ENOENT, percent, installer_tr_current("挂载失败", "Mount failed"),
+                              installer_tr_current("无法创建 /target 挂载点。",
+                                                   "Could not create the /target mount point."));
     int ret = vfs_mount(part_path, target);
-    if (ret != EOK) return installer_fail(-EIO, percent, "挂载失败", "无法挂载 FAT32 目标分区。");
+    if (ret != EOK)
+        return installer_fail(-EIO, percent, installer_tr_current("挂载失败", "Mount failed"),
+                              installer_tr_current("无法挂载 FAT32 目标分区。",
+                                                   "Could not mount the FAT32 target partition."));
     return EOK;
 }
 
 static int installer_repair_boot_on_mounted_target(const uint8_t *payload, size_t payload_size)
 {
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 55, 0, "正在修复引导", "正在写入 UEFI bootloader。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 55, 0,
+                           installer_tr_current("正在修复引导", "Repairing boot"),
+                           installer_tr_current("正在写入 UEFI bootloader。", "Writing the UEFI bootloader."));
     int ret = installer_copy_payload_file_by_rel(payload, payload_size, "/EFI/BOOT/BOOTX64.efi", "/target");
     if (ret < 0) return ret;
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 75, 0, "正在修复引导", "正在写入系统内核。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 75, 0,
+                           installer_tr_current("正在修复引导", "Repairing boot"),
+                           installer_tr_current("正在写入系统内核。", "Writing the system kernel."));
     ret = installer_copy_payload_file_by_rel(payload, payload_size, "/system/kernel.krl", "/target");
     if (ret < 0) return ret;
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 92, 0, "正在修复引导", "引导文件已重建。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 92, 0,
+                           installer_tr_current("正在修复引导", "Repairing boot"),
+                           installer_tr_current("引导文件已重建。", "Boot files have been rebuilt."));
     return EOK;
 }
 
-static int installer_install_to_disk(size_t disk_id, uint32_t mode, uint64_t components)
+static int installer_install_to_disk(size_t disk_id, uint32_t mode, uint64_t components, uint32_t language)
 {
     g_installer_mode = mode;
+    g_installer_language = installer_normalize_language(language);
     components = installer_normalize_components(components);
     g_installer_components = components;
     device_t *disk = get_device(disk_id);
     if (disk == NULL || disk->type != DEVICE_BLOCK || disk->flag < 1)
-        return installer_fail(-ENODEV, 0, "目标硬盘不可用", "内核找不到指定的块设备。");
+        return installer_fail(-ENODEV, 0, installer_tr_current("目标硬盘不可用", "Target disk unavailable"),
+                              installer_tr_current("内核找不到指定的块设备。",
+                                                   "The kernel could not find the selected block device."));
     if (disk->write == NULL)
     {
         char detail[XJ380_INSTALLER_DETAIL_LEN];
-        snprintf(detail, sizeof(detail), "设备 %s 不是可写硬盘，可能是 ISO 光驱。", disk->drive_name);
-        return installer_fail(-EROFS, 0, "目标硬盘不可写", detail);
+        if (g_installer_language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "Device %s is not writable. It may be an ISO drive.", disk->drive_name);
+        else
+            snprintf(detail, sizeof(detail), "设备 %s 不是可写硬盘，可能是 ISO 光驱。", disk->drive_name);
+        return installer_fail(-EROFS, 0, installer_tr_current("目标硬盘不可写", "Target disk is not writable"),
+                              detail);
     }
     if (installer_device_is_slice_name(disk->drive_name) || installer_is_boot_media_name(disk->drive_name))
-        return installer_fail(-EINVAL, 0, "目标硬盘不可用", "不能安装到分区或 ISO 启动介质。");
+        return installer_fail(-EINVAL, 0, installer_tr_current("目标硬盘不可用", "Target disk unavailable"),
+                              installer_tr_current("不能安装到分区或 ISO 启动介质。",
+                                                   "Cannot install to a partition, ISO, or boot media."));
     if (disk->sector_size != 512)
     {
         char detail[XJ380_INSTALLER_DETAIL_LEN];
-        snprintf(detail, sizeof(detail), "设备 %s 的扇区大小是 %zu 字节，当前只支持 512 字节硬盘。",
-                 disk->drive_name, disk->sector_size);
-        return installer_fail(-EINVAL, 0, "目标硬盘不支持", detail);
+        if (g_installer_language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "Device %s has %zu-byte sectors. Only 512-byte disks are supported.",
+                     disk->drive_name, disk->sector_size);
+        else
+            snprintf(detail, sizeof(detail), "设备 %s 的扇区大小是 %zu 字节，当前只支持 512 字节硬盘。",
+                     disk->drive_name, disk->sector_size);
+        return installer_fail(-EINVAL, 0, installer_tr_current("目标硬盘不支持", "Target disk not supported"), detail);
     }
-    if (disk->size == 0) return installer_fail(-ENODEV, 0, "目标硬盘不可用", "内核无法读取目标硬盘容量。");
-    if ((disk->size / disk->sector_size) > 0xffffffffULL) return installer_fail(-ENOSPC, 0, "目标硬盘过大", "当前 FAT32 后端暂不支持该硬盘大小。");
+    if (disk->size == 0)
+        return installer_fail(-ENODEV, 0, installer_tr_current("目标硬盘不可用", "Target disk unavailable"),
+                              installer_tr_current("内核无法读取目标硬盘容量。",
+                                                   "The kernel could not read the target disk capacity."));
+    if ((disk->size / disk->sector_size) > 0xffffffffULL)
+        return installer_fail(-ENOSPC, 0, installer_tr_current("目标硬盘过大", "Target disk is too large"),
+                              installer_tr_current("当前 FAT32 后端暂不支持该硬盘大小。",
+                                                   "The current FAT32 backend does not support this disk size."));
 
     size_t payload_size = 0;
     const uint8_t *payload = installer_payload_virt(installer_current_boot_config(), &payload_size);
     if (payload == NULL || payload_size < sizeof(xj380_pak_header))
-        return installer_fail(-EINVAL, 0, "系统包不可用", "安装介质中的 system-payload.pak 无法读取。");
+        return installer_fail(-EINVAL, 0, installer_tr_current("系统包不可用", "System package unavailable"),
+                              installer_tr_current("安装介质中的 system-payload.pak 无法读取。",
+                                                   "Could not read system-payload.pak from the installation media."));
 
     uint64_t total_lba = disk->size / disk->sector_size;
-    if (total_lba < 4096) return installer_fail(-ENOSPC, 0, "目标硬盘过小", "目标硬盘空间不足。");
+    if (total_lba < 4096)
+        return installer_fail(-ENOSPC, 0, installer_tr_current("目标硬盘过小", "Target disk is too small"),
+                              installer_tr_current("目标硬盘空间不足。", "The target disk has insufficient space."));
     uint64_t first_lba = 2048;
     uint64_t last_lba = total_lba - 34;
-    if (last_lba <= first_lba) return installer_fail(-ENOSPC, 0, "目标硬盘过小", "无法创建 EFI 系统分区。");
+    if (last_lba <= first_lba)
+        return installer_fail(-ENOSPC, 0, installer_tr_current("目标硬盘过小", "Target disk is too small"),
+                              installer_tr_current("无法创建 EFI 系统分区。",
+                                                   "Could not create the EFI system partition."));
 
     uint64_t payload_file_bytes = 0;
     uint64_t payload_required_bytes = 0;
@@ -1336,94 +1609,203 @@ static int installer_install_to_disk(size_t disk_id, uint32_t mode, uint64_t com
                                                           &payload_file_bytes, &payload_required_bytes,
                                                           NULL, NULL, NULL);
     if (payload_ret < 0)
-        return installer_fail(payload_ret, 0, "系统包不可用", "安装介质中的 system-payload.pak 格式不正确。");
+        return installer_fail(payload_ret, 0, installer_tr_current("系统包不可用", "System package unavailable"),
+                              installer_tr_current("安装介质中的 system-payload.pak 格式不正确。",
+                                                   "system-payload.pak on the installation media is invalid."));
     uint64_t target_bytes = (last_lba - first_lba + 1) * disk->sector_size;
     if (mode != XJ380_INSTALLER_MODE_REPAIR_BOOT && target_bytes < payload_required_bytes)
     {
         char detail[XJ380_INSTALLER_DETAIL_LEN];
-        snprintf(detail, sizeof(detail), "目标分区约 %llu MiB，系统需要约 %llu MiB。请使用更大的硬盘。",
-                 target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+        if (g_installer_language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "Target partition is about %llu MiB, system requires about %llu MiB. Use a larger disk.",
+                     target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
+        else
+            snprintf(detail, sizeof(detail), "目标分区约 %llu MiB，系统需要约 %llu MiB。请使用更大的硬盘。",
+                     target_bytes / 1024ULL / 1024ULL, payload_required_bytes / 1024ULL / 1024ULL);
         write_serial_fmt("installer: target too small target=%llu file_bytes=%llu required=%llu payload=%zu\n",
                          target_bytes, payload_file_bytes, payload_required_bytes, payload_size);
-        return installer_fail(-ENOSPC, 0, "目标硬盘过小", detail);
+        return installer_fail(-ENOSPC, 0, installer_tr_current("目标硬盘过小", "Target disk is too small"), detail);
     }
 
     write_serial_fmt("installer: start disk=%s id=%zu mode=%u components=0x%llx size=%llu sector=%zu payload=%zu file_bytes=%llu required=%llu target=%llu\n",
                      disk->drive_name, disk_id, mode, components, disk->size, disk->sector_size, payload_size,
                      payload_file_bytes, payload_required_bytes, target_bytes);
-    installer_log_fmt("开始安装：disk=%llu mode=%llu size=%llu", disk_id, mode, disk->size);
-    installer_log_fmt("可选组件：mask=0x%llx", components, 0, 0);
+    installer_log_fmt(installer_tr_current("开始安装：disk=%llu mode=%llu size=%llu",
+                                           "Install started: disk=%llu mode=%llu size=%llu"),
+                      disk_id, mode, disk->size);
+    installer_log_fmt(installer_tr_current("可选组件：mask=0x%llx", "Optional components: mask=0x%llx"),
+                      components, 0, 0);
 
     if (mode == XJ380_INSTALLER_MODE_REPAIR_BOOT)
     {
-        installer_set_progress(XJ380_INSTALLER_RUNNING, 20, 0, "正在查找现有系统", "准备挂载目标 EFI 分区。");
+        installer_set_progress(XJ380_INSTALLER_RUNNING, 20, 0,
+                               installer_tr_current("正在查找现有系统", "Finding existing system"),
+                               installer_tr_current("准备挂载目标 EFI 分区。",
+                                                    "Preparing to mount the target EFI partition."));
         char part_path[64];
-        int ret = installer_mount_first_partition(disk_id, "查找分区失败", 30, part_path, sizeof(part_path));
+        int ret = installer_mount_first_partition(disk_id,
+                                                  installer_tr_current("查找分区失败", "Partition lookup failed"),
+                                                  30, part_path, sizeof(part_path));
         if (ret < 0) return ret;
         ret = installer_repair_boot_on_mounted_target(payload, payload_size);
         vfs_unmount("/target");
         if (disk->ioctl != NULL) disk->ioctl(disk, IOBLKSYNC, NULL);
-        if (ret < 0) return installer_fail(ret, g_installer_progress.percent, "修复引导失败", g_installer_progress.detail);
-        installer_set_progress(XJ380_INSTALLER_DONE, 100, 0, "修复完成", "EFI 引导文件已重新写入。");
+        if (ret < 0)
+            return installer_fail(ret, g_installer_progress.percent,
+                                  installer_tr_current("修复引导失败", "Boot repair failed"),
+                                  g_installer_progress.detail);
+        installer_set_progress(XJ380_INSTALLER_DONE, 100, 0,
+                               installer_tr_current("修复完成", "Repair completed"),
+                               installer_tr_current("EFI 引导文件已重新写入。",
+                                                    "EFI boot files have been rewritten."));
         return EOK;
     }
 
     if (mode == XJ380_INSTALLER_MODE_KEEP_USERS)
     {
-        installer_set_progress(XJ380_INSTALLER_RUNNING, 20, 0, "正在查找现有系统", "准备挂载目标系统分区。");
+        installer_set_progress(XJ380_INSTALLER_RUNNING, 20, 0,
+                               installer_tr_current("正在查找现有系统", "Finding existing system"),
+                               installer_tr_current("准备挂载目标系统分区。",
+                                                    "Preparing to mount the target system partition."));
         char part_path[64];
-        int ret = installer_mount_first_partition(disk_id, "查找分区失败", 30, part_path, sizeof(part_path));
+        int ret = installer_mount_first_partition(disk_id,
+                                                  installer_tr_current("查找分区失败", "Partition lookup failed"),
+                                                  30, part_path, sizeof(part_path));
         if (ret < 0) return ret;
-        installer_set_progress(XJ380_INSTALLER_RUNNING, 52, 0, "正在挂载目标系统", "将覆盖系统文件并保留 /users。");
+        installer_set_progress(XJ380_INSTALLER_RUNNING, 52, 0,
+                               installer_tr_current("正在挂载目标系统", "Mounting target system"),
+                               installer_tr_current("将覆盖系统文件并保留 /users。",
+                                                    "System files will be overwritten and /users will be preserved."));
         ret = installer_unpack_pak_to_target(payload, payload_size, "/target", mode, components);
         if (ret < 0)
         {
             vfs_unmount("/target");
-            return installer_fail(ret, g_installer_progress.percent, "复制系统失败", g_installer_progress.detail);
+            return installer_fail(ret, g_installer_progress.percent,
+                                  installer_tr_current("复制系统失败", "System copy failed"),
+                                  g_installer_progress.detail);
         }
-        installer_set_progress(XJ380_INSTALLER_RUNNING, 97, 0, "正在完成安装", "正在同步并卸载目标分区。");
+        installer_set_progress(XJ380_INSTALLER_RUNNING, 96, 0,
+                               installer_tr_current("正在写入语言设置", "Writing language settings"),
+                               installer_tr_current("正在把安装器语言写入目标系统。",
+                                                    "Writing the installer language into the target system."));
+        ret = installer_apply_language_to_target("/target", g_installer_language);
+        if (ret < 0)
+        {
+            vfs_unmount("/target");
+            return installer_fail(ret, g_installer_progress.percent,
+                                  installer_tr_current("写入语言设置失败", "Writing language settings failed"),
+                                  installer_tr_current("无法保存目标系统语言选项。",
+                                                       "Could not save the target system language option."));
+        }
+        installer_set_progress(XJ380_INSTALLER_RUNNING, 97, 0,
+                               installer_tr_current("正在完成安装", "Finishing installation"),
+                               installer_tr_current("正在同步并卸载目标分区。",
+                                                    "Syncing and unmounting the target partition."));
         vfs_unmount("/target");
         if (disk->ioctl != NULL) disk->ioctl(disk, IOBLKSYNC, NULL);
-        installer_set_progress(XJ380_INSTALLER_DONE, 100, 0, "安装完成", "XJ380 已重装完成，/users 已保留。");
+        installer_set_progress(XJ380_INSTALLER_DONE, 100, 0,
+                               installer_tr_current("安装完成", "Installation completed"),
+                               installer_tr_current("XJ380 已重装完成，/users 已保留。",
+                                                    "XJ380 has been reinstalled and /users was preserved."));
         return EOK;
     }
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 5, 0, "正在清理磁盘", "写入新的 GPT 分区表前会清除磁盘头尾区域。");
-    if (!installer_zero_sectors(disk_id, 0, 2048)) return installer_fail(-EIO, 5, "清理磁盘失败", "写入磁盘头部区域失败。");
-    if (!installer_zero_sectors(disk_id, total_lba - 2048, 2048)) return installer_fail(-EIO, 12, "清理磁盘失败", "写入磁盘尾部区域失败。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 5, 0,
+                           installer_tr_current("正在清理磁盘", "Cleaning disk"),
+                           installer_tr_current("写入新的 GPT 分区表前会清除磁盘头尾区域。",
+                                                "The disk head and tail will be cleared before writing a new GPT."));
+    if (!installer_zero_sectors(disk_id, 0, 2048))
+        return installer_fail(-EIO, 5, installer_tr_current("清理磁盘失败", "Disk cleanup failed"),
+                              installer_tr_current("写入磁盘头部区域失败。",
+                                                   "Failed to write the disk head area."));
+    if (!installer_zero_sectors(disk_id, total_lba - 2048, 2048))
+        return installer_fail(-EIO, 12, installer_tr_current("清理磁盘失败", "Disk cleanup failed"),
+                              installer_tr_current("写入磁盘尾部区域失败。",
+                                                   "Failed to write the disk tail area."));
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 18, 0, "正在创建分区表", "创建一个 UEFI 可启动的 FAT32 EFI 系统分区。");
-    if (!installer_write_gpt(disk_id, first_lba, last_lba)) return installer_fail(-EIO, 18, "创建分区表失败", "写入 GPT 分区表失败。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 18, 0,
+                           installer_tr_current("正在创建分区表", "Creating partition table"),
+                           installer_tr_current("创建一个 UEFI 可启动的 FAT32 EFI 系统分区。",
+                                                "Creating one UEFI-bootable FAT32 EFI system partition."));
+    if (!installer_write_gpt(disk_id, first_lba, last_lba))
+        return installer_fail(-EIO, 18, installer_tr_current("创建分区表失败", "Partition table creation failed"),
+                              installer_tr_current("写入 GPT 分区表失败。", "Failed to write the GPT partition table."));
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 30, 0, "正在扫描新分区", "等待内核识别目标硬盘上的新分区。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 30, 0,
+                           installer_tr_current("正在扫描新分区", "Scanning new partition"),
+                           installer_tr_current("等待内核识别目标硬盘上的新分区。",
+                                                "Waiting for the kernel to detect the new partition on the target disk."));
     partition_rescan_device(disk_id, false);
     int part_index = partition_find_first_for_disk(disk_id);
-    if (part_index < 0) return installer_fail(-ENODEV, 30, "扫描分区失败", "内核没有识别到新创建的 EFI 分区。");
+    if (part_index < 0)
+        return installer_fail(-ENODEV, 30, installer_tr_current("扫描分区失败", "Partition scan failed"),
+                              installer_tr_current("内核没有识别到新创建的 EFI 分区。",
+                                                   "The kernel did not detect the newly created EFI partition."));
 
     char part_path[64];
     snprintf(part_path, sizeof(part_path), "/dev/%sp%d", disk->drive_name, part_index);
     vfs_node_t part = vfs_open(part_path);
-    if (part == NULL) return installer_fail(-ENOENT, 35, "打开分区失败", part_path);
+    if (part == NULL)
+        return installer_fail(-ENOENT, 35, installer_tr_current("打开分区失败", "Opening partition failed"),
+                              part_path);
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 42, 0, "正在格式化硬盘", "正在将目标分区格式化为 FAT32。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 42, 0,
+                           installer_tr_current("正在格式化硬盘", "Formatting disk"),
+                           installer_tr_current("正在将目标分区格式化为 FAT32。",
+                                                "Formatting the target partition as FAT32."));
     int ret = fatfs_format_node(part);
     vfs_close(part);
-    if (ret < 0) return installer_fail(ret, 42, "格式化失败", "FAT32 格式化目标分区失败。");
+    if (ret < 0)
+        return installer_fail(ret, 42, installer_tr_current("格式化失败", "Formatting failed"),
+                              installer_tr_current("FAT32 格式化目标分区失败。",
+                                                   "FAT32 formatting of the target partition failed."));
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 52, 0, "正在挂载目标系统", "准备把 XJ380 系统文件写入硬盘。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 52, 0,
+                           installer_tr_current("正在挂载目标系统", "Mounting target system"),
+                           installer_tr_current("准备把 XJ380 系统文件写入硬盘。",
+                                                "Preparing to write XJ380 system files to disk."));
     vfs_mkdir("/target");
     vfs_node_t target = vfs_open("/target");
-    if (target == NULL) return installer_fail(-ENOENT, 52, "挂载失败", "无法创建 /target 挂载点。");
+    if (target == NULL)
+        return installer_fail(-ENOENT, 52, installer_tr_current("挂载失败", "Mount failed"),
+                              installer_tr_current("无法创建 /target 挂载点。",
+                                                   "Could not create the /target mount point."));
     ret = vfs_mount(part_path, target);
-    if (ret != EOK) return installer_fail(-EIO, 52, "挂载失败", "无法挂载 FAT32 目标分区。");
+    if (ret != EOK)
+        return installer_fail(-EIO, 52, installer_tr_current("挂载失败", "Mount failed"),
+                              installer_tr_current("无法挂载 FAT32 目标分区。",
+                                                   "Could not mount the FAT32 target partition."));
 
     ret = installer_unpack_pak_to_target(payload, payload_size, "/target", mode, components);
-    if (ret < 0) return installer_fail(ret, g_installer_progress.percent, "复制系统失败", g_installer_progress.detail);
+    if (ret < 0)
+        return installer_fail(ret, g_installer_progress.percent,
+                              installer_tr_current("复制系统失败", "System copy failed"),
+                              g_installer_progress.detail);
 
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 97, 0, "正在完成安装", "正在同步并卸载目标分区。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 96, 0,
+                           installer_tr_current("正在写入语言设置", "Writing language settings"),
+                           installer_tr_current("正在把安装器语言写入目标系统。",
+                                                "Writing the installer language into the target system."));
+    ret = installer_apply_language_to_target("/target", g_installer_language);
+    if (ret < 0)
+    {
+        vfs_unmount("/target");
+        return installer_fail(ret, g_installer_progress.percent,
+                              installer_tr_current("写入语言设置失败", "Writing language settings failed"),
+                              installer_tr_current("无法保存目标系统语言选项。",
+                                                   "Could not save the target system language option."));
+    }
+
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 97, 0,
+                           installer_tr_current("正在完成安装", "Finishing installation"),
+                           installer_tr_current("正在同步并卸载目标分区。",
+                                                "Syncing and unmounting the target partition."));
     vfs_unmount("/target");
     if (disk->ioctl != NULL) disk->ioctl(disk, IOBLKSYNC, NULL);
-    installer_set_progress(XJ380_INSTALLER_DONE, 100, 0, "安装完成", "XJ380 已安装到硬盘。请关机后移除 ISO 安装介质。");
+    installer_set_progress(XJ380_INSTALLER_DONE, 100, 0,
+                           installer_tr_current("安装完成", "Installation completed"),
+                           installer_tr_current("XJ380 已安装到硬盘。请关机后移除 ISO 安装介质。",
+                                                "XJ380 has been installed to disk. Shut down and remove the ISO installation media."));
     return EOK;
 }
 
@@ -1432,13 +1814,16 @@ static void installer_worker(void *arg)
     installer_worker_args *args = (installer_worker_args *)arg;
     size_t disk_id = args != NULL ? args->disk_id : 0;
     uint32_t mode = args != NULL ? args->mode : XJ380_INSTALLER_MODE_FRESH;
+    uint32_t language = args != NULL ? args->language : XJ380_LANGUAGE_ZH_CN;
     uint64_t components = args != NULL ? args->components : XJ380_INSTALLER_COMPONENT_DEFAULT;
     if (args != NULL) free(args);
-    int ret = installer_install_to_disk(disk_id, mode, components);
+    int ret = installer_install_to_disk(disk_id, mode, components, language);
     if (ret < 0)
     {
         if (g_installer_progress.state != XJ380_INSTALLER_FAILED)
-            installer_fail(ret, g_installer_progress.percent, "安装失败", "安装过程中发生错误。");
+            installer_fail(ret, g_installer_progress.percent,
+                           installer_tr_current("安装失败", "Installation failed"),
+                           installer_tr_current("安装过程中发生错误。", "An error occurred during installation."));
     }
     g_installer_running = 0;
 }
@@ -1476,20 +1861,25 @@ uint64_t do_xapi_InstallerStart(uint64_t disk_id)
     return do_xapi_InstallerStartEx(disk_id, XJ380_INSTALLER_MODE_FRESH);
 }
 
-static uint64_t installer_start_internal(uint64_t disk_id, uint64_t mode, uint64_t components)
+static uint64_t installer_start_internal(uint64_t disk_id, uint64_t mode, uint64_t components, uint64_t language)
 {
     const BOOT_CONFIG *config = installer_current_boot_config();
     if (config == NULL || !installer_boot_active(*config)) return (uint64_t)-ENOSYS;
     if (disk_id >= 256) return (uint64_t)-EINVAL;
     if (mode > XJ380_INSTALLER_MODE_DEVELOPER) return (uint64_t)-EINVAL;
     components = installer_normalize_components(components);
+    language = installer_normalize_language((uint32_t)language);
+    g_installer_language = (uint32_t)language;
 
     xj380_installer_precheck check;
-    int precheck_ret = installer_build_precheck((size_t)disk_id, (uint32_t)mode, components, &check);
+    int precheck_ret = installer_build_precheck((size_t)disk_id, (uint32_t)mode, components,
+                                                (uint32_t)language, &check);
     if (precheck_ret < 0 || !check.can_continue)
     {
         installer_set_progress(XJ380_INSTALLER_FAILED, 0, precheck_ret < 0 ? precheck_ret : -EINVAL,
-                               "安装前检查失败", "目标硬盘未通过安装前检查。");
+                               installer_tr_current("安装前检查失败", "Pre-install check failed"),
+                               installer_tr_current("目标硬盘未通过安装前检查。",
+                                                    "The target disk did not pass pre-install checks."));
         return (uint64_t)(precheck_ret < 0 ? precheck_ret : -EINVAL);
     }
 
@@ -1499,26 +1889,34 @@ static uint64_t installer_start_internal(uint64_t disk_id, uint64_t mode, uint64
     g_installer_mode = (uint32_t)mode;
     g_installer_components = components;
     memset(&g_installer_log, 0, sizeof(g_installer_log));
-    installer_log_text("安装任务启动。");
+    installer_log_text(installer_tr_current("安装任务启动。", "Install task started."));
     installer_log_text(installer_mode_name((uint32_t)mode));
-    installer_set_progress(XJ380_INSTALLER_RUNNING, 0, 0, "准备安装", "安装程序正在初始化。");
+    installer_set_progress(XJ380_INSTALLER_RUNNING, 0, 0,
+                           installer_tr_current("准备安装", "Preparing installation"),
+                           installer_tr_current("安装程序正在初始化。", "The installer is initializing."));
     installer_worker_args *args = (installer_worker_args *)malloc(sizeof(installer_worker_args));
     if (args == NULL)
     {
         g_installer_running = 0;
-        installer_set_progress(XJ380_INSTALLER_FAILED, 0, -ENOMEM, "无法启动安装线程", "内核无法分配安装参数。");
+        installer_set_progress(XJ380_INSTALLER_FAILED, 0, -ENOMEM,
+                               installer_tr_current("无法启动安装线程", "Could not start install thread"),
+                               installer_tr_current("内核无法分配安装参数。",
+                                                    "The kernel could not allocate install parameters."));
         return (uint64_t)-ENOMEM;
     }
     args->disk_id = (size_t)disk_id;
     args->mode = (uint32_t)mode;
+    args->language = (uint32_t)language;
     args->components = components;
     size_t tid = create_kernel_thread((void *)installer_worker, args, (char *)"XJ380 Installer", NULL);
     if ((int64_t)tid < 0)
     {
         free(args);
         g_installer_running = 0;
-        installer_set_progress(XJ380_INSTALLER_FAILED, 0, (int64_t)tid, "无法启动安装线程",
-                               "内核无法创建安装工作线程。");
+        installer_set_progress(XJ380_INSTALLER_FAILED, 0, (int64_t)tid,
+                               installer_tr_current("无法启动安装线程", "Could not start install thread"),
+                               installer_tr_current("内核无法创建安装工作线程。",
+                                                    "The kernel could not create the install worker thread."));
         return tid;
     }
     return 0;
@@ -1526,7 +1924,7 @@ static uint64_t installer_start_internal(uint64_t disk_id, uint64_t mode, uint64
 
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode)
 {
-    return installer_start_internal(disk_id, mode, XJ380_INSTALLER_COMPONENT_DEFAULT);
+    return installer_start_internal(disk_id, mode, XJ380_INSTALLER_COMPONENT_DEFAULT, XJ380_LANGUAGE_ZH_CN);
 }
 
 uint64_t do_xapi_InstallerStartOptions(uint64_t options)
@@ -1537,7 +1935,7 @@ uint64_t do_xapi_InstallerStartOptions(uint64_t options)
 
     xj380_installer_start_options local;
     if (!copy_from_user_pagedir(pagedir, &local, (const void *)options, sizeof(local))) return (uint64_t)-EFAULT;
-    return installer_start_internal(local.disk_id, local.mode, local.components);
+    return installer_start_internal(local.disk_id, local.mode, local.components, local.language);
 }
 
 uint64_t do_xapi_InstallerPrecheck(uint64_t disk_id, uint64_t mode, uint64_t out)
@@ -1549,7 +1947,7 @@ uint64_t do_xapi_InstallerPrecheck(uint64_t disk_id, uint64_t mode, uint64_t out
 
     xj380_installer_precheck local;
     int ret = installer_build_precheck((size_t)disk_id, (uint32_t)mode,
-                                       XJ380_INSTALLER_COMPONENT_DEFAULT, &local);
+                                       XJ380_INSTALLER_COMPONENT_DEFAULT, XJ380_LANGUAGE_ZH_CN, &local);
     if (!copy_to_user_pagedir(pagedir, (void *)out, &local, sizeof(local))) return (uint64_t)-EFAULT;
     return (uint64_t)ret;
 }
@@ -1563,9 +1961,11 @@ uint64_t do_xapi_InstallerPrecheckOptions(uint64_t options, uint64_t out)
     xj380_installer_start_options opts;
     if (!copy_from_user_pagedir(pagedir, &opts, (const void *)options, sizeof(opts))) return (uint64_t)-EFAULT;
     if (opts.disk_id >= 256 || opts.mode > XJ380_INSTALLER_MODE_DEVELOPER) return (uint64_t)-EINVAL;
+    opts.language = installer_normalize_language(opts.language);
+    g_installer_language = opts.language;
 
     xj380_installer_precheck local;
-    int ret = installer_build_precheck((size_t)opts.disk_id, opts.mode, opts.components, &local);
+    int ret = installer_build_precheck((size_t)opts.disk_id, opts.mode, opts.components, opts.language, &local);
     if (!copy_to_user_pagedir(pagedir, (void *)out, &local, sizeof(local))) return (uint64_t)-EFAULT;
     return (uint64_t)ret;
 }
@@ -1609,16 +2009,25 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
         switch_page_directory(pagedir);
         result.result = pid < 0 ? pid : 0;
         if (pid < 0)
-            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-pid, "终端启动失败", "无法启动 /apps/system/shell.elf。");
+            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-pid,
+                                  installer_tr_current("终端启动失败", "Terminal launch failed"),
+                                  installer_tr_current("无法启动 /apps/system/shell.elf。",
+                                                       "Could not launch /apps/system/shell.elf."));
         else
-            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0, "终端已打开", "已启动安装环境终端。");
+            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
+                                  installer_tr_current("终端已打开", "Terminal opened"),
+                                  installer_tr_current("已启动安装环境终端。",
+                                                       "The installer environment terminal has been launched."));
         if (!copy_to_user_pagedir(pagedir, (void *)out, &result, sizeof(result))) return (uint64_t)-EFAULT;
         return (uint64_t)result.result;
     }
 
     if (action == XJ380_INSTALLER_RESCUE_VIEW_LOG)
     {
-        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0, "安装日志", "日志面板会显示最近的安装器日志。");
+        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
+                              installer_tr_current("安装日志", "Install log"),
+                              installer_tr_current("日志面板会显示最近的安装器日志。",
+                                                   "The log panel shows recent installer logs."));
         if (!copy_to_user_pagedir(pagedir, (void *)out, &result, sizeof(result))) return (uint64_t)-EFAULT;
         return 0;
     }
@@ -1628,7 +2037,10 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
     if (disk == NULL || disk->type != DEVICE_BLOCK || disk->flag < 1)
     {
         result.result = -ENODEV;
-        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, 1, "目标硬盘不可用", "内核找不到指定的块设备。");
+        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, 1,
+                              installer_tr_current("目标硬盘不可用", "Target disk unavailable"),
+                              installer_tr_current("内核找不到指定的块设备。",
+                                                   "The kernel could not find the selected block device."));
         copy_to_user_pagedir(pagedir, (void *)out, &result, sizeof(result));
         return (uint64_t)result.result;
     }
@@ -1640,26 +2052,39 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
     {
         xj380_installer_precheck check;
         int ret = installer_build_precheck((size_t)disk_id, XJ380_INSTALLER_MODE_FRESH,
-                                           XJ380_INSTALLER_COMPONENT_DEFAULT, &check);
+                                           XJ380_INSTALLER_COMPONENT_DEFAULT, g_installer_language, &check);
         result.result = ret;
         for (uint32_t i = 0; i < check.item_count && result.item_count < XJ380_INSTALLER_RESCUE_ITEMS; i++)
             installer_rescue_add(&result, check.items[i].status, check.items[i].code, check.items[i].title, check.items[i].detail);
         break;
     }
     case XJ380_INSTALLER_RESCUE_VIEW_DISK:
-        snprintf(detail, sizeof(detail), "设备名 %s，容量 %llu MiB，扇区 %zu 字节，标志 0x%llx。",
-                 disk->drive_name, disk->size / 1024ULL / 1024ULL, disk->sector_size,
-                 (unsigned long long)installer_disk_flags(disk));
-        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0, "硬盘信息", detail);
+        if (g_installer_language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "Device %s, size %llu MiB, sector %zu bytes, flags 0x%llx.",
+                     disk->drive_name, disk->size / 1024ULL / 1024ULL, disk->sector_size,
+                     (unsigned long long)installer_disk_flags(disk));
+        else
+            snprintf(detail, sizeof(detail), "设备名 %s，容量 %llu MiB，扇区 %zu 字节，标志 0x%llx。",
+                     disk->drive_name, disk->size / 1024ULL / 1024ULL, disk->sector_size,
+                     (unsigned long long)installer_disk_flags(disk));
+        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
+                              installer_tr_current("硬盘信息", "Disk information"), detail);
         partition_rescan_device((size_t)disk_id, false);
-        snprintf(detail, sizeof(detail), "第一分区编号：%d。", partition_find_first_for_disk((size_t)disk_id));
-        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0, "分区扫描", detail);
+        if (g_installer_language == XJ380_LANGUAGE_EN_US)
+            snprintf(detail, sizeof(detail), "First partition index: %d.",
+                     partition_find_first_for_disk((size_t)disk_id));
+        else
+            snprintf(detail, sizeof(detail), "第一分区编号：%d。", partition_find_first_for_disk((size_t)disk_id));
+        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
+                              installer_tr_current("分区扫描", "Partition scan"), detail);
         break;
     case XJ380_INSTALLER_RESCUE_REBUILD_BOOT:
     {
         size_t payload_size = 0;
         const uint8_t *payload = installer_payload_virt(installer_current_boot_config(), &payload_size);
-        int ret = installer_mount_first_partition((size_t)disk_id, "查找分区失败", 0, NULL, 0);
+        int ret = installer_mount_first_partition((size_t)disk_id,
+                                                  installer_tr_current("查找分区失败", "Partition lookup failed"),
+                                                  0, NULL, 0);
         if (ret >= 0)
         {
             ret = installer_repair_boot_on_mounted_target(payload, payload_size);
@@ -1667,14 +2092,23 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
         }
         result.result = ret;
         if (ret < 0)
-            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-ret, "重建引导失败", "无法写入 EFI 引导文件。");
+            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-ret,
+                                  installer_tr_current("重建引导失败", "Boot rebuild failed"),
+                                  installer_tr_current("无法写入 EFI 引导文件。",
+                                                       "Could not write EFI boot files."));
         else
-            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0, "重建引导完成", "EFI/BOOT/BOOTX64.efi 和系统内核已写入。");
+            installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
+                                  installer_tr_current("重建引导完成", "Boot rebuild completed"),
+                                  installer_tr_current("EFI/BOOT/BOOTX64.efi 和系统内核已写入。",
+                                                       "EFI/BOOT/BOOTX64.efi and the system kernel have been written."));
         break;
     }
     default:
         result.result = -EINVAL;
-        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, 1, "未知救援操作", "安装器不支持该救援命令。");
+        installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, 1,
+                              installer_tr_current("未知救援操作", "Unknown rescue action"),
+                              installer_tr_current("安装器不支持该救援命令。",
+                                                   "The installer does not support this rescue command."));
         break;
     }
 

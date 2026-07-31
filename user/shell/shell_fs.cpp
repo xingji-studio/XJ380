@@ -20,13 +20,17 @@ void print_dir()
     uint32_t count;
     DirNode  fdir[256];
     xapi_SearchFile(current_path, &count, fdir);
-    print_to_console("Filename         Type   Size");
+    print_to_console_zh(shell_tr("文件名           类型   大小", "Name             Type   Size"));
     print_to_console("==============================================");
     if (count == 0 || count == 404) return;
     for (int i = 0; i < count; i++)
     {
         xapi_DrawSWText(handle, *ab_x, *ab_y, fdir[i].filename, TERMINAL_TEXT_COLOR);
-        xapi_DrawSWText(handle, *ab_x + 17 * 9, *ab_y, (char *)(fdir[i].filetype ? "Folder" : "File"), TERMINAL_TEXT_COLOR);
+        xapi_DrawSWText(handle,
+                        *ab_x + 17 * 9,
+                        *ab_y,
+                        fdir[i].filetype ? shell_tr("文件夹", "Folder") : shell_tr("文件", "File"),
+                        TERMINAL_TEXT_COLOR);
         if (fdir[i].filetype == 0)
         {
             xapi_DrawSWText(handle, *ab_x + 24 * 9, *ab_y, xcr_int2char(fdir[i].length), TERMINAL_TEXT_COLOR);
@@ -83,16 +87,13 @@ void create_directory(char *path)
         if (create_directory_recursive(full_path))
         {
             char success_msg[256];
-            strcpy(success_msg, "Directories created: ");
-            strcat(success_msg, full_path);
+            snprintf(success_msg, sizeof(success_msg), shell_tr("已创建目录: %s", "Created directory: %s"), full_path);
             print_to_console(success_msg);
         }
         else
         {
             char error_msg[256];
-            strcpy(error_msg, "mkdir: failed to create directories '");
-            strcat(error_msg, full_path);
-            strcat(error_msg, "'");
+            snprintf(error_msg, sizeof(error_msg), shell_tr("mkdir：创建目录失败 '%s'", "mkdir: failed to create directory '%s'"), full_path);
             print_to_console(error_msg);
         }
     }
@@ -101,16 +102,13 @@ void create_directory(char *path)
         if (xapi_Mkdir(full_path) == 0)
         {
             char success_msg[256];
-            strcpy(success_msg, "Directory created: ");
-            strcat(success_msg, full_path);
+            snprintf(success_msg, sizeof(success_msg), shell_tr("已创建目录: %s", "Created directory: %s"), full_path);
             print_to_console(success_msg);
         }
         else
         {
             char error_msg[256];
-            strcpy(error_msg, "mkdir: failed to create directory '");
-            strcat(error_msg, full_path);
-            strcat(error_msg, "'");
+            snprintf(error_msg, sizeof(error_msg), shell_tr("mkdir：创建目录失败 '%s'", "mkdir: failed to create directory '%s'"), full_path);
             print_to_console(error_msg);
         }
     }
@@ -172,9 +170,13 @@ void change_directory(char *path)
     if (ret < 0)
     {
         char error_msg[256];
-        if (-ret == ENOTDIR) { snprintf(error_msg, sizeof(error_msg), "cd: not a directory: %s", path); }
-        else if (-ret == ENOENT) { snprintf(error_msg, sizeof(error_msg), "cd: no such directory: %s", path); }
-        else { snprintf(error_msg, sizeof(error_msg), "cd: failed to change directory: %s", path); }
+        if (-ret == ENOTDIR) {
+            snprintf(error_msg, sizeof(error_msg), shell_tr("cd：不是目录：%s", "cd: not a directory: %s"), path);
+        } else if (-ret == ENOENT) {
+            snprintf(error_msg, sizeof(error_msg), shell_tr("cd：目录不存在：%s", "cd: directory not found: %s"), path);
+        } else {
+            snprintf(error_msg, sizeof(error_msg), shell_tr("cd：切换目录失败：%s", "cd: failed to change directory: %s"), path);
+        }
         print_to_console(error_msg);
         return;
     }
@@ -235,7 +237,10 @@ void print_file_content(char *filename)
     if (ret < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "cat: cannot read '%s': No such file or directory", filename);
+        snprintf(error_msg,
+                 sizeof(error_msg),
+                 shell_tr("cat：无法读取 '%s'：文件或目录不存在", "cat: cannot read '%s': file or directory not found"),
+                 filename);
         print_to_console(error_msg);
         return;
     }
@@ -271,13 +276,17 @@ void create_file(char *filename)
     if (ret < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "touch: cannot create '%s': File exists or permission denied", filename);
+        snprintf(error_msg,
+                 sizeof(error_msg),
+                 shell_tr("touch：无法创建 '%s'：文件已存在或权限不足",
+                          "touch: cannot create '%s': file exists or permission denied"),
+                 filename);
         print_to_console(error_msg);
     }
     else
     {
         char success_msg[256];
-        snprintf(success_msg, sizeof(success_msg), "File created: %s", filename);
+        snprintf(success_msg, sizeof(success_msg), shell_tr("已创建文件: %s", "Created file: %s"), filename);
         print_to_console(success_msg);
     }
 }
@@ -301,7 +310,10 @@ void remove_file_or_directory(char *path)
     if (count == 404)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "rm: cannot remove '%s': No such file or directory", path);
+        snprintf(error_msg,
+                 sizeof(error_msg),
+                 shell_tr("rm：无法删除 '%s'：文件或目录不存在", "rm: cannot remove '%s': file or directory not found"),
+                 path);
         print_to_console(error_msg);
         return;
     }
@@ -311,13 +323,16 @@ void remove_file_or_directory(char *path)
     if (ret < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "rm: cannot remove '%s': Operation failed", path);
+        snprintf(error_msg,
+                 sizeof(error_msg),
+                 shell_tr("rm：无法删除 '%s'：操作失败", "rm: cannot remove '%s': operation failed"),
+                 path);
         print_to_console(error_msg);
     }
     else
     {
         char success_msg[256];
-        snprintf(success_msg, sizeof(success_msg), "Removed: %s", path);
+        snprintf(success_msg, sizeof(success_msg), shell_tr("已删除: %s", "Removed: %s"), path);
         print_to_console(success_msg);
     }
 }
@@ -348,7 +363,7 @@ void copy_file(char *src, char *dst)
     if (bytes_read < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "cp: cannot copy '%s': No such file", src);
+        snprintf(error_msg, sizeof(error_msg), shell_tr("cp：无法复制 '%s'：文件不存在", "cp: cannot copy '%s': file not found"), src);
         print_to_console(error_msg);
         return;
     }
@@ -358,13 +373,13 @@ void copy_file(char *src, char *dst)
     if (bytes_written < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "cp: cannot create '%s': Permission denied", dst);
+        snprintf(error_msg, sizeof(error_msg), shell_tr("cp：无法创建 '%s'：权限不足", "cp: cannot create '%s': permission denied"), dst);
         print_to_console(error_msg);
     }
     else
     {
         char success_msg[256];
-        snprintf(success_msg, sizeof(success_msg), "Copied '%s' to '%s'", src, dst);
+        snprintf(success_msg, sizeof(success_msg), shell_tr("已复制 '%s' 到 '%s'", "Copied '%s' to '%s'"), src, dst);
         print_to_console(success_msg);
     }
 }
@@ -376,13 +391,17 @@ void move_file(char *src, char *dst)
     if (ret < 0)
     {
         char error_msg[256];
-        snprintf(error_msg, sizeof(error_msg), "mv: cannot move '%s' to '%s': Operation failed", src, dst);
+        snprintf(error_msg,
+                 sizeof(error_msg),
+                 shell_tr("mv：无法将 '%s' 移动到 '%s'：操作失败", "mv: cannot move '%s' to '%s': operation failed"),
+                 src,
+                 dst);
         print_to_console(error_msg);
     }
     else
     {
         char success_msg[256];
-        snprintf(success_msg, sizeof(success_msg), "Moved '%s' to '%s'", src, dst);
+        snprintf(success_msg, sizeof(success_msg), shell_tr("已将 '%s' 移动到 '%s'", "Moved '%s' to '%s'"), src, dst);
         print_to_console(success_msg);
     }
 }
@@ -390,6 +409,6 @@ void move_file(char *src, char *dst)
 void print_working_directory()
 {
     char pwd_msg[512];
-    snprintf(pwd_msg, sizeof(pwd_msg), "Current directory: %s", current_path);
+    snprintf(pwd_msg, sizeof(pwd_msg), shell_tr("当前目录: %s", "Current directory: %s"), current_path);
     print_to_console(pwd_msg);
 }

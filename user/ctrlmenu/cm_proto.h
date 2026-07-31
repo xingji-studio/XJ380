@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <xj380_i18n.h>
 
 extern HDLE handle;
 
@@ -25,12 +26,6 @@ struct RunfileSettings_Format
     RunfileSettings_Item items[1024];
 };
 
-struct SettingsDataFileFormat
-{
-    char    BackgroundFilePath[256];
-    int     ClockHourOffset;
-};
-
 void draw_background();
 void draw_background_body();
 void draw_background_time();
@@ -51,8 +46,11 @@ void delete_input_box(bool save);
 void change_setting_apps(int id);
 
 void change_setting_background();
+void change_settings_background_path(const char *path);
 void set_background_file_path(const char *path);
 
 int read_settings_time_offset();
 void change_clock_hour_offset(int value);
+int read_settings_language();
+void change_settings_language(int language);
 char *get_background_file_path();
