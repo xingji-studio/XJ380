@@ -66,15 +66,20 @@ class GenNinjaDiagnosticColorTests(unittest.TestCase):
         cls.text = generated_ninja_text()
 
     def test_compiler_diagnostics_force_color_under_ninja(self) -> None:
-        self.assertIn("diagnostic_color = -fdiagnostics-color=always\n", self.text)
-        self.assertIn("c_flags = $diagnostic_color $opt", self.text)
-        self.assertIn("cpp_flags = $diagnostic_color $opt", self.text)
+        self.assertIn("DIAGNOSTIC_COLOR = -fdiagnostics-color=always\n", self.text)
+        self.assertIn("diagnostic_color = $DIAGNOSTIC_COLOR\n", self.text)
+        self.assertIn("C_FLAGS = $DIAGNOSTIC_COLOR $OPT_FLAG", self.text)
+        self.assertIn("CPP_FLAGS = $DIAGNOSTIC_COLOR $OPT_FLAG", self.text)
+        self.assertIn("c_flags = $C_FLAGS\n", self.text)
+        self.assertIn("cpp_flags = $CPP_FLAGS\n", self.text)
         self.assertIn("$user_cxx $diagnostic_color $opt", self.text)
         self.assertIn("$user_cc $diagnostic_color $opt", self.text)
 
     def test_rust_diagnostics_force_color_under_ninja(self) -> None:
-        self.assertIn("rust_diagnostic_color = --color always\n", self.text)
-        self.assertIn("rust_user_flags = $rust_diagnostic_color --edition=2024", self.text)
+        self.assertIn("RUST_DIAGNOSTIC_COLOR = --color always\n", self.text)
+        self.assertIn("rust_diagnostic_color = $RUST_DIAGNOSTIC_COLOR\n", self.text)
+        self.assertIn("RUST_FLAGS = $RUST_DIAGNOSTIC_COLOR --edition=2024", self.text)
+        self.assertIn("rust_user_flags = $RUST_FLAGS\n", self.text)
 
 
 if __name__ == "__main__":

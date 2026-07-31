@@ -9,6 +9,7 @@ instead of hand-editing build.ninja, because build.ninja is regenerated.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -927,7 +928,7 @@ def kmods(n: Ninja) -> list[Path]:
         obj = Path("out/kmod/netserver") / item.replace(".c", ".o")
         n.build(obj, "netserver_cc", src)
         net_objs.append(obj)
-    for item in ("netserver.cpp", "arch/sys_arch.cpp", "arch/utils.cpp"):
+    for item in ("netserver.cpp", "arch/sys_arch.cpp"):
         src = Path("kmod/netserver") / item
         obj = Path("out/kmod/netserver") / item.replace(".cpp", ".o")
         n.build(obj, "netserver_cxx", src)
@@ -1239,6 +1240,12 @@ def main() -> None:
     n.rule("kmod_xhci_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./kmod/xhci -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("netserver_cc", "mkdir -p $$(dirname $out) && $cc $netserver_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in"), depfile="$out.d")
     n.rule("netserver_cxx", "mkdir -p $$(dirname $out) && $cxx $netserver_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule(
+        "package_compliance",
+        "python3 tools/package_third_party.py --output out/compliance/third-party",
+        log_desc("STAGE", "third-party compliance"),
+        restat=True,
+    )
     n.rule("kmod_link", "$cxx -shared $in $ldflags -o $out", log_desc("LD", "$out"))
     n.rule("stardust_cxx", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
@@ -1293,6 +1300,27 @@ def main() -> None:
         variables={"bin_input": "./graphics/logo/xj380_2.png"},
     )
     n.build("out/kernel.krl", "kernel_link", kernel_objs + [Path("font/hankaku.o"), Path("graphics/logo/xj380_2.o"), Path("liballoc-x86_64.a")], implicit=["linker.ld"])
+    compliance_bundle = Path("out/compliance/third-party/MANIFEST.json")
+    compliance_manifest_path = Path("third_party/compliance-manifest.json")
+    compliance_manifest = json.loads((ROOT / compliance_manifest_path).read_text(encoding="utf-8"))
+    compliance_inputs = [
+        Path("tools/package_third_party.py"),
+        compliance_manifest_path,
+        Path("THIRD_PARTY_NOTICES.md"),
+    ]
+    for component in compliance_manifest["components"]:
+        packaged_materials = list(component["license_files"])
+        if component["bundle_source"]:
+            packaged_materials.extend(component["source_files"])
+        for material in packaged_materials:
+            material_path = Path(material)
+            if material_path not in compliance_inputs:
+                compliance_inputs.append(material_path)
+    n.build(
+        compliance_bundle,
+        "package_compliance",
+        compliance_inputs,
+    )
 
     n.comment("USERLAND, KMODS, AND STARDUSTUI - first-class ELF/module outputs")
     core_objs, start_obj, constart_obj, xapi_liballoc = xapi(n)
@@ -1301,7 +1329,7 @@ def main() -> None:
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
 
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
-    all_deps = [Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + kmod_targets + stardust_targets
+    all_deps = [Path("out/BOOTX64.efi"), Path("out/kernel.krl"), compliance_bundle] + user_targets + kmod_targets + stardust_targets
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])
     phony(n, "stardustui.examples.copy", stardust_targets)

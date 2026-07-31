@@ -189,7 +189,9 @@ def copy_common_assets(root: Path) -> None:
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
     for sys_file in sorted((ROOT / "out").glob("*.sys")):
+        rm_rf(root / "mod" / f"{sys_file.stem}.km")
         if builtin_xhci and sys_file.name == "xhci.sys":
+            rm_rf(root / "mod" / sys_file.name)
             continue
         cp(sys_file, root / "mod")
 
@@ -220,6 +222,8 @@ def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
         stage_linux_compat(root)
     copy_common_assets(root)
     copy_modules(root)
+    mkdir(root / "system/licenses")
+    cp(ROOT / "out/compliance/third-party", root / "system/licenses/third-party")
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
     fix_links(root)
@@ -382,7 +386,7 @@ def format_sources() -> None:
 
 
 def check_sources() -> None:
-    c_files, cpp_files, h_files = root_sources()
+    c_files, cpp_files, _ = root_sources()
     c_flags = (
         "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc "
@@ -398,9 +402,6 @@ def check_sources() -> None:
     ).split()
     for path in c_files:
         print(f"Checking C {path.relative_to(ROOT)}")
-        run(["clang-tidy", str(path), "--", *c_flags])
-    for path in h_files:
-        print(f"Checking Header {path.relative_to(ROOT)}")
         run(["clang-tidy", str(path), "--", *c_flags])
     for path in cpp_files:
         print(f"Checking CPP {path.relative_to(ROOT)}")

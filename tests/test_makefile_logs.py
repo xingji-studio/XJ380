@@ -5,19 +5,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class MakefileLogTests(unittest.TestCase):
+class NinjaFileLogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.text = (ROOT / "Makefile").read_text(encoding="utf-8")
+        cls.text = (ROOT / "build.ninja").read_text(encoding="utf-8")
 
     def test_direct_compile_rules_use_bracketed_labels(self) -> None:
-        self.assertIn('printf "\\033[1;35m[ASM]\\033[0m %s -> %s\\n" $< $@', self.text)
-        self.assertIn('printf "\\033[1;32m[CC]\\033[0m %s -> %s\\n" $< $@', self.text)
-        self.assertIn('printf "\\033[1;36m[CXX]\\033[0m %s -> %s\\n" $< $@', self.text)
-        self.assertNotIn('echo "NA $< -> $@"', self.text)
-        self.assertNotIn('echo "AS $< -> $@"', self.text)
-        self.assertNotIn('echo "CC $< -> $@"', self.text)
-        self.assertNotIn('echo "CPP $< -> $@"', self.text)
+        self.assertIn("rule nasm\n", self.text)
+        self.assertIn("rule root_as\n", self.text)
+        self.assertIn("rule root_cc\n", self.text)
+        self.assertIn("rule root_cxx\n", self.text)
+        self.assertIn("description = \x1b[1;35m[ASM]\x1b[0m $in -> $out\n", self.text)
+        self.assertIn("description = \x1b[1;32m[CC]\x1b[0m $in -> $out\n", self.text)
+        self.assertIn("description = \x1b[1;36m[CXX]\x1b[0m $in -> $out\n", self.text)
 
 
 if __name__ == "__main__":

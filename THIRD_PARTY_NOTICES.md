@@ -1,64 +1,39 @@
 # Third-Party Notices
 
-This repository contains third-party source code and headers that remain under
-their respective upstream licenses. Binary distributions should reproduce the
-required notices for components that require attribution in documentation or
-other shipped materials.
+XJ380 includes third-party components under their upstream licenses. The
+machine-readable inventory is `third_party/compliance-manifest.json`; the build
+generates a distributable bundle at `out/compliance/third-party`.
 
-## Included third-party components
+## Components
 
-- `system/kmod/netserver/lwip`
-  - Upstream: lwIP TCP/IP stack
-  - License style: BSD-like redistribution notice carried in individual files
-  - Distribution note: binary redistribution must reproduce the upstream notice
-    and disclaimer in documentation and/or other accompanying materials
+| Component | Selected license | Material |
+|---|---|---|
+| musl ELF definitions | MIT | `third_party/musl-elf` |
+| lwIP | BSD-3-Clause | `kmod/netserver/lwip` |
+| FatFs | BSD-style permissive | `driver/fs/fatfs` |
+| stb libraries | MIT OR Unlicense | embedded in headers |
+| dr_mp3 | MIT-0 OR Unlicense | `include/dr_mp3.h` |
+| litehtml | BSD-3-Clause | `third_party/litehtml/LICENSE` |
+| Gumbo Parser | Apache-2.0 | `third_party/litehtml/src/gumbo/LICENSE` |
+| libvterm | MIT | `third_party/libvterm/LICENSE` |
+| libwebp | BSD-3-Clause | embedded in source headers |
+| NanoSVG | Zlib | embedded in source headers |
+| Mbed TLS | Apache-2.0 | `third_party/mbedtls-license-selection.json` |
+| Lexbor | Apache-2.0 | `third_party/lexbor/LICENSE` and `NOTICE` |
+| StardustUI | MIT | `frameworks/StardustUI/LICENSE` |
+| ab_glyph_rasterizer | Apache-2.0 OR MIT | upstream `LICENSE` |
+| RapidJSON | MIT | embedded in `rapidjson.h` |
+| Rust alloc/compiler_builtins | Apache-2.0 OR MIT | `third_party/rust-runtime` |
+| BusyBox 1.31.1 | GPL-2.0-only | `third_party/busybox-source` |
 
-- `driver/fs/fatfs`
-  - Upstream: FatFs by ChaN
-  - License style: permissive source/binary redistribution notice in file
-    headers
+The BusyBox bundle includes the complete upstream source archive, GPLv2 text,
+build configuration, compiler-compatibility patch, and rebuild instructions.
+The two shipped BusyBox paths are built from that recorded material and must
+remain byte-identical.
 
-- `graphics/image/stbi.h`
-  - Upstream: `stb_image`
-  - License style: MIT or public domain, as embedded in the file
+## Project-local replacements
 
-- `graphics/image/stbir.h`
-  - Upstream: `stb_image_resize`
-  - License style: MIT or public domain, as embedded in the file
-
-- `include/dr_mp3.h`
-  - Upstream: `dr_mp3`
-  - License style: public domain or MIT-0, as embedded in the file
-
-- `include/elf.h`
-  - Upstream: GNU C Library `elf.h`
-  - License style: LGPL-2.1-or-later, as embedded in the file
-  - Distribution note: ship the corresponding LGPL notice text with products
-    that redistribute this header or binaries built from it
-
-- `third_party/litehtml`
-  - Upstream: litehtml
-  - License style: BSD-3-Clause
-  - See: `third_party/litehtml/LICENSE`
-
-- `third_party/mbedtls-src`
-  - Upstream: Mbed TLS
-  - License style: Apache-2.0 OR GPL-2.0-or-later
-  - Project intent: consume Mbed TLS under Apache-2.0
-  - See: `third_party/mbedtls-src/LICENSE`
-
-- `liballoc-x86_64.a`
-  - Source origin: downloaded by `Makefile` from the `plos-clan/liballoc`
-    release URL
-  - Compliance note: keep the upstream source and license text available when
-    distributing builds that include this archive
-
-## Locally rewritten code
-
-The following files were rewritten in-tree to remove ambiguous inherited
-provenance and are intended to be treated as project-local implementations:
-
-- `include/dma.h`
-- `driver/dma.cpp`
-- `system/kmod/netserver/arch/sys_arch.cpp`
-- `system/kmod/netserver/arch/utils.cpp`
+`include/elf.h` is the MIT-licensed musl header. `include/dma.h`,
+`driver/dma.cpp`, `driver/dma_plan.h`, `kmod/netserver/netserver.cpp`, and
+`kmod/netserver/arch/sys_arch.*` are project-local implementations. The
+netserver continues to link the separately licensed BSD-3-Clause lwIP source.
