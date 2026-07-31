@@ -460,12 +460,6 @@ static void httpget_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
         g_height = lData;
         g_need_redraw = true;
         break;
-    case MSG_LANGUAGE_CHANGED:
-        g_language = xj380_normalize_language((int)hData);
-        xapi_SetWindowTitle(g_window, httpget_tr("HTTP 客户端", "HTTP Client"));
-        refresh_status_translation();
-        g_need_redraw = true;
-        break;
     default:
         break;
     }

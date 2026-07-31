@@ -145,19 +145,6 @@ static void run_message(UINT64 type, UINT64 hData, UINT64 lData)
         if (lData == '\n') run_command();
         else if (lData == XKEY_ESC) close_run_dialog();
         break;
-    case MSG_LANGUAGE_CHANGED:
-    {
-        char command[RUN_INPUT_MAX];
-        memset(command, 0, sizeof(command));
-        bool had_input = g_input_id != 0;
-        if (had_input) xapi_GetTextInputBox(g_input_id, command);
-        g_language = xj380_normalize_language((int)hData);
-        xapi_SetWindowTitle(g_handle, run_tr("运行", "Run"));
-        refresh_status_translation();
-        draw_run_dialog();
-        recreate_input_box(had_input ? command : "/apps/system/");
-        break;
-    }
     default:
         break;
     }

@@ -53,5 +53,4 @@ int read_settings_time_offset();
 void change_clock_hour_offset(int value);
 int read_settings_language();
 void change_settings_language(int language);
-void reload_ctrlmenu_language(int language);
 char *get_background_file_path();

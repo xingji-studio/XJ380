@@ -830,12 +830,6 @@ static void texter_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
         g_need_layout_redraw = true;
         g_need_redraw = true;
         break;
-    case MSG_LANGUAGE_CHANGED:
-        g_language = xj380_normalize_language((int)hData);
-        update_title();
-        g_need_layout_redraw = true;
-        g_need_redraw = true;
-        break;
     default:
         break;
     }

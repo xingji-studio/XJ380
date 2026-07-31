@@ -14,7 +14,6 @@ const WINDOW_WIDTH: u32 = 520;
 const WINDOW_HEIGHT: u32 = 360;
 
 const MSG_CRL: u64 = 6;
-const MSG_LANGUAGE_CHANGED: u64 = 13;
 const XWIN_NORMAL: u8 = 0;
 
 const COLOR_BG: u32 = 0xf5f9ffff;
@@ -213,10 +212,6 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, _l_data: u64) {
         if msg_type == MSG_CRL && h_data == BUTTON_OK {
             EXIT_REQUESTED = true;
             xapi_CloseWindow(WINDOW_HANDLE);
-        } else if msg_type == MSG_LANGUAGE_CHANGED {
-            LANGUAGE = rust_i18n::normalize_language(h_data as c_int);
-            xapi_SetWindowTitle(WINDOW_HANDLE, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()));
-            draw_window(WINDOW_HANDLE);
         }
     }
 }

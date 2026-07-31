@@ -224,11 +224,6 @@ static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         }
         else refresh_topbar_only();
     }
-    else if (Type == MSG_LANGUAGE_CHANGED)
-    {
-        clear_dock_layer_buffer();
-        redraw_dock_after_layer_clear();
-    }
 }
 
 static int dock_main_impl(int argc, char *argv[], char *envp[])

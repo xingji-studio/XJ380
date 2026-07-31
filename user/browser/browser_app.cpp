@@ -1158,7 +1158,6 @@ private:
     void render_content();
     void refresh_content_view();
     void set_status(const std::string &text);
-    void handle_language_changed(unsigned long long language);
     void prepare_text_view(const BrowserFetchResult &response);
     BrowserPreparedDocument prepare_document_html(const BrowserFetchResult &response);
     std::string run_script_compat(const std::string &script_source,
@@ -2497,31 +2496,9 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         clamp_scroll();
         invalidate_all();
         break;
-    case MSG_LANGUAGE_CHANGED:
-        handle_language_changed(hData);
-        break;
     default:
         break;
     }
-}
-
-void BrowserApp::handle_language_changed(unsigned long long language)
-{
-    const int next_language = browser_normalize_language(static_cast<int>(language));
-    if (g_browser_language == next_language) {
-        return;
-    }
-
-    g_browser_language = next_language;
-    xapi_SetWindowTitle(window_, browser_tr("浏览器", "Browser"));
-    if (document_) {
-        container_.set_viewport(content_width(), content_height());
-        document_->render(static_cast<float>(content_width()));
-    } else if (!page_text_.empty()) {
-        text_lines_ = wrap_text_for_width(page_text_, std::max(120, content_width() - 24));
-        text_content_height_ = static_cast<int>(text_lines_.size()) * BROWSER_TEXT_LINE_HEIGHT + 24;
-    }
-    invalidate_all();
 }
 
 void BrowserApp::load_current_url()

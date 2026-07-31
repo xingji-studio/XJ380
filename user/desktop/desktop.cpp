@@ -1101,12 +1101,6 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         end_icon_drag((int)hData, (int)lData);
     }
-    else if (Type == MSG_LANGUAGE_CHANGED)
-    {
-        g_desktop_language = xj380_normalize_language((int)hData);
-        g_context_menu_open = false;
-        g_needs_redraw = true;
-    }
 }
 
 static int desktop_main_impl(int argc, char *argv[], char *envp[])

@@ -86,9 +86,6 @@ void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         fm_clamp_scroll_base();
         need_paint = true;
         break;
-    case MSG_LANGUAGE_CHANGED:
-        refresh_fmanager_language();
-        break;
     }
     return;
 }

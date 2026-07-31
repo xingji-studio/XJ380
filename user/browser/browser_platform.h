@@ -34,7 +34,6 @@ constexpr unsigned long long MSG_ROLLER = 5;
 constexpr unsigned long long MSG_CRL = 6;
 constexpr unsigned long long MSG_SPCHAR = 7;
 constexpr unsigned long long MSG_RESIZE = 8;
-constexpr unsigned long long MSG_LANGUAGE_CHANGED = 13;
 
 constexpr unsigned char XWIN_SUPPORT_RESIZEABLE = 0x80;
 

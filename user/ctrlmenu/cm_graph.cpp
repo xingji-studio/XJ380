@@ -791,23 +791,9 @@ void change_settings_language(int language)
 {
     SettingsDataFileFormat settings;
     load_settings_data(&settings);
-    int next_language = xj380_normalize_language(language);
-    bool changed = g_ctrlmenu_language != next_language;
-    settings.Language = next_language;
+    settings.Language = xj380_normalize_language(language);
     save_settings_data(&settings);
     g_ctrlmenu_language = settings.Language;
-    draw_background();
-    if (changed)
-    {
-        xapi_NotifyLanguageChanged(settings.Language);
-    }
-}
-
-void reload_ctrlmenu_language(int language)
-{
-    int next_language = xj380_normalize_language(language);
-    if (g_ctrlmenu_language == next_language) return;
-    g_ctrlmenu_language = next_language;
     draw_background();
 }
 

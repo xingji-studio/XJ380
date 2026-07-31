@@ -471,13 +471,6 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             if (!g_done) draw_login();
         }
     }
-    else if (Type == MSG_LANGUAGE_CHANGED)
-    {
-        g_language = xj380_normalize_language((int)hData);
-        xapi_SetWindowTitle(g_handle, login_tr("登录", "Sign in"));
-        if (g_oobe) draw_oobe();
-        else draw_login();
-    }
 }
 
 static int login_main_impl(int argc, char *argv[], char *envp[])

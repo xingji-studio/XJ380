@@ -143,7 +143,6 @@ typedef struct {
 // P3.6.2
 #define XAPI_NOTIFY_SEND        7465
 #define XAPI_NOTIFY_SET_PROCOR  7466
-#define XAPI_NOTIFY_LANGUAGE_CHANGED 7471
 
 #define XPOWER_REBOOT   1
 #define XPOWER_SHUTDOWN 2
@@ -227,7 +226,6 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define MSG_KEYDOWN 10
 #define MSG_LBUTTONDOWN 11
 #define MSG_LBUTTONUP   12
-#define MSG_LANGUAGE_CHANGED 13
 
 // P4.5
 #define XAPI_READBUFFER     7406
@@ -271,7 +269,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7471
+// 当前最大号：7470
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -367,7 +365,6 @@ uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count);
 uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password);
 uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password);
 uint64_t do_xapi_PowerAction(uint64_t action);
-uint64_t do_xapi_NotifyLanguageChanged(uint64_t language);
 uint64_t do_xapi_SendAppMessage(char *title, char *text);
 uint64_t do_xapi_SendNotification(const XApiNotificationRequest *req);
 uint64_t do_xapi_SetNotifyPrcor(uint64_t func);
@@ -387,7 +384,6 @@ void init_syscall();
 
 // Proto (XAPI Edition)
 void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinMpf, tcb_t ftask);
-void broadcast_window_message(uint64_t msg_type, uint64_t hData, uint64_t lData);
 void init_message();
 void init_window_message(WINDOWLSP window, MsgPrcor func);
 bool init_notify_message(pcb_t process, uint64_t func);

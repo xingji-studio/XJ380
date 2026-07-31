@@ -138,7 +138,6 @@ void	xapi_Broken(WSTR broken_info);
 void	xapi_SendAppMessage(WSTR title, WSTR text);
 UINT64  xapi_SetNotifyPrcor(XApiNotifyPrcor func);
 UINT64  xapi_SendNotification(const XApiNotificationRequest *req);
-UINT64  xapi_NotifyLanguageChanged(UINT64 language);
 void 	xapi_Sleep(UINT64 ms);
 void 	xapi_Run(WSTR path);
 UINT64  xapi_RunArgs(WSTR path, WSTR argv[]);

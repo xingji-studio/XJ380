@@ -312,11 +312,6 @@ extern "C" UINT64 xapi_SendNotification(const XApiNotificationRequest *req)
     return enter_syscall(XAPI_NOTIFY_SEND, (uint64_t)req, 0, 0, 0, 0, 0);
 }
 
-extern "C" UINT64 xapi_NotifyLanguageChanged(UINT64 language)
-{
-    return enter_syscall(XAPI_NOTIFY_LANGUAGE_CHANGED, language, 0, 0, 0, 0, 0);
-}
-
 extern "C" void 	xapi_Sleep(UINT64 ms)
 {
 	enter_syscall(XAPI_SLEEP, ms, 0, 0, 0, 0, 0);
