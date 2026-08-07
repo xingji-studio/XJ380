@@ -95,7 +95,8 @@ typedef struct {
 #define XAPI_OPEN_FILE      7387
 #define XAPI_CLOSE_FILE     7388
 
-#define XAPI_SEARCH_FILE    7416
+#define XAPI_SEARCH_FILE       7416
+#define XAPI_SEARCH_FILE_FREEM 7471
 
 #define XAPI_MAKEDIR        7425
 #define XAPI_CREATE_FILE    7420
@@ -269,7 +270,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7470
+// 当前最大号：7471
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -296,7 +297,8 @@ char do_xapi_Getch();
 void do_xapi_Endline();
 void do_xapi_Printline(char *str);
 void do_xapi_OutputSerial(char *str);
-void do_xapi_SearchFile(uint64_t path, uint64_t count, uint64_t dir);
+void do_xapi_SearchFile(uint64_t path, uint64_t count, XAPIT_DirNode **dir);
+void do_xapi_SearchFile_freem(XAPIT_DirNode *dir, int32_t count);
 int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin);
 int do_xapi_SetWindowTitle(uint64_t handle, uint64_t str);
 int do_xapi_CloseWindow(uint64_t handle);

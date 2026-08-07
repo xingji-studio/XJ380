@@ -790,14 +790,17 @@ static void draw_desktop_icons()
     current_desktop_path(desktop_path, sizeof(desktop_path));
     xapi_Mkdir(desktop_path);
 
-    memset(g_entries, 0, sizeof(g_entries));
     g_entry_count = 0;
-    xapi_SearchFile(desktop_path, &g_entry_count, g_entries);
-    if (g_entry_count == 404)
-    {
-        g_entry_count = 0;
-    }
+    DirNode *entries = NULL;
+    INT32 entry_count = 0;
+    xapi_SearchFile(desktop_path, &entry_count, &entries);
+    INT32 allocated_count = entry_count;
+    if (entry_count <= 0 || entries == NULL) entry_count = 0;
+    g_entry_count = (UINT32)entry_count;
     if (g_entry_count > 255) g_entry_count = 255;
+    if (g_entry_count != 0 && entries != NULL)
+        memcpy(g_entries, entries, sizeof(DirNode) * g_entry_count);
+    xapi_SearchFile_freem(entries, allocated_count);
 
     g_icon_count = (int)g_entry_count + 2;
     arrange_icon_slots();

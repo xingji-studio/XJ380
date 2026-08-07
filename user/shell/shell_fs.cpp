@@ -17,12 +17,16 @@ void revert_path(char *path)
 
 void print_dir()
 {
-    uint32_t count;
-    DirNode  fdir[256];
-    xapi_SearchFile(current_path, &count, fdir);
+    int32_t count;
+    DirNode *fdir = NULL;
+    xapi_SearchFile(current_path, &count, &fdir);
     print_to_console_zh(shell_tr("文件名           类型   大小", "Name             Type   Size"));
     print_to_console("==============================================");
-    if (count == 0 || count == 404) return;
+    if (count <= 0 || fdir == NULL)
+    {
+        xapi_SearchFile_freem(fdir, count);
+        return;
+    }
     for (int i = 0; i < count; i++)
     {
         xapi_DrawSWText(handle, *ab_x, *ab_y, fdir[i].filename, TERMINAL_TEXT_COLOR);
@@ -37,21 +41,29 @@ void print_dir()
         }
         newline();
     }
+    xapi_SearchFile_freem(fdir, count);
 }
 
 int check_dir_com(char *str)
 {
-    uint32_t count;
-    DirNode  fdir[256];
-    xapi_SearchFile(current_path, &count, fdir);
+    int32_t count;
+    DirNode *fdir = NULL;
+    xapi_SearchFile(current_path, &count, &fdir);
+    if (count <= 0 || fdir == NULL)
+    {
+        xapi_SearchFile_freem(fdir, count);
+        return 0;
+    }
     for (int i = 0; i < count; i++)
     {
         if (strcmp(fdir[i].filename, str) == 0)
         {
-            if (fdir[i].filetype != 1) { return 1; }
-            else { return 2; }
+            int result = fdir[i].filetype != 1 ? 1 : 2;
+            xapi_SearchFile_freem(fdir, count);
+            return result;
         }
     }
+    xapi_SearchFile_freem(fdir, count);
     return 0;
 }
 
@@ -132,12 +144,13 @@ bool create_directory_recursive(char *path)
         if (strlen(temp_path) > 0 && temp_path[strlen(temp_path) - 1] != '/') { strcat(temp_path, "/"); }
         strcat(temp_path, token);
 
-        uint32_t count;
-        DirNode  fdir[256];
-        xapi_SearchFile(temp_path, &count, fdir);
+        int32_t count;
+        DirNode *fdir = NULL;
+        xapi_SearchFile(temp_path, &count, &fdir);
         int result = count;
+        xapi_SearchFile_freem(fdir, count);
 
-        if (result == 404)
+        if (result < 0)
         {
             if (xapi_Mkdir(temp_path) != 0) { return false; }
         }
@@ -303,11 +316,11 @@ void remove_file_or_directory(char *path)
         strcat(full_path, path);
     }
 
-    uint32_t count;
-    DirNode  fdir[256];
-    xapi_SearchFile(full_path, &count, fdir);
+    int32_t count;
+    DirNode *fdir = NULL;
+    xapi_SearchFile(full_path, &count, &fdir);
 
-    if (count == 404)
+    if (count < 0)
     {
         char error_msg[256];
         snprintf(error_msg,
@@ -315,8 +328,10 @@ void remove_file_or_directory(char *path)
                  shell_tr("rm：无法删除 '%s'：文件或目录不存在", "rm: cannot remove '%s': file or directory not found"),
                  path);
         print_to_console(error_msg);
+        xapi_SearchFile_freem(fdir, 0);
         return;
     }
+    xapi_SearchFile_freem(fdir, count);
 
     int ret = xapi_DeleteFile(full_path);
 

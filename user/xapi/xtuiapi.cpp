@@ -73,10 +73,15 @@ extern "C" void xapi_CloseFile(XFILE* fsptr) {
 
 extern "C" void  xapi_SearchFile(
 	WSTR	  path,
-	UINT32	 *count,
-	DirNode	 *dir
+	INT32	 *count,
+	DirNode	 **dir
 ) {
 	enter_syscall(XAPI_SEARCH_FILE, (UINT64)(path), (UINT64)(count), (UINT64)(dir), 0, 0, 0);
+}
+
+extern "C" void xapi_SearchFile_freem(DirNode *dir, INT32 count)
+{
+	enter_syscall(XAPI_SEARCH_FILE_FREEM, (UINT64)(dir), (UINT64)(count), 0, 0, 0, 0);
 }
 
 extern "C" UINT64 xapi_Mkdir(WSTR path)

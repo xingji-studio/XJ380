@@ -180,7 +180,8 @@ unsafe extern "C" {
     fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
     fn xapi_DrawFA(handle: Hdl, x: u32, y: u32, width: u32, name: *mut c_char, enable_trans: bool) -> i32;
     fn xapi_RefreshWindow(handle: Hdl);
-    fn xapi_SearchFile(path: *mut c_char, count: *mut u32, dir: *mut DirNode);
+    fn xapi_SearchFile(path: *mut c_char, count: *mut i32, dir: *mut *mut DirNode);
+    fn xapi_SearchFile_freem(dir: *mut DirNode, count: i32);
     fn xapi_OpenFile(path: *mut c_char) -> *mut XFile;
     fn xapi_CloseFile(file: *mut XFile);
     fn xapi_WriteFile(filename: *mut c_char, buffer: *mut c_char, size: u64, offset: u64) -> u64;
@@ -715,17 +716,26 @@ fn scan_dir_candidates(
     let query_len = cstr_len(query);
     let mut path = [0u8; PATH_CAP];
     copy_bytes(&mut path, dir);
-    let mut count: u32 = 0;
+    let mut count: i32 = 0;
 
     unsafe {
         zero_dir_buffer();
-        xapi_SearchFile(path.as_mut_ptr() as *mut c_char, &mut count as *mut u32, DIR_BUFFER.as_mut_ptr());
-        if count == 404 {
+        let mut entries: *mut DirNode = core::ptr::null_mut();
+        xapi_SearchFile(path.as_mut_ptr() as *mut c_char, &mut count as *mut i32, &mut entries as *mut *mut DirNode);
+        if count < 0 {
             return;
         }
-        if count > DIRNODE_COUNT as u32 {
-            count = DIRNODE_COUNT as u32;
+        if count != 0 && entries.is_null() {
+            return;
         }
+        let allocated_count = count;
+        if count > DIRNODE_COUNT as i32 {
+            count = DIRNODE_COUNT as i32;
+        }
+        if count != 0 {
+            core::ptr::copy_nonoverlapping(entries, DIR_BUFFER.as_mut_ptr(), count as usize);
+        }
+        xapi_SearchFile_freem(entries, allocated_count);
 
         let mut i = 0usize;
         while i < count as usize && *candidate_count < MAX_CANDIDATES {

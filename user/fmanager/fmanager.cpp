@@ -508,21 +508,34 @@ static INT64 fm_copy_tree(const char *src, const char *dst, UINT64 *done, UINT64
     INT64 ret = (INT64)xapi_Mkdir((char *)dst);
     if (ret < 0 && ret != -EEXIST) return ret;
 
-    DirNode children[256];
-    uint32_t count = 0;
-    memset(children, 0, sizeof(children));
-    xapi_SearchFile((char *)src, &count, children);
-    if (count == 404) return -ENOENT;
-    if (count > 255) count = 255;
-    for (uint32_t i = 0; i < count; i++)
+    DirNode *children = NULL;
+    int32_t count = 0;
+    xapi_SearchFile((char *)src, &count, &children);
+    if (count < 0) return -ENOENT;
+    int32_t allocated_count = count;
+    if (count != 0 && children == NULL) return -ENOMEM;
+    for (int32_t i = 0; i < count; i++)
     {
         char child_src[1024];
         char child_dst[1024];
-        if (!fm_join_path_checked(child_src, sizeof(child_src), src, children[i].filename)) return -ENAMETOOLONG;
-        if (!fm_join_path_checked(child_dst, sizeof(child_dst), dst, children[i].filename)) return -ENAMETOOLONG;
+        if (!fm_join_path_checked(child_src, sizeof(child_src), src, children[i].filename))
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return -ENAMETOOLONG;
+        }
+        if (!fm_join_path_checked(child_dst, sizeof(child_dst), dst, children[i].filename))
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return -ENAMETOOLONG;
+        }
         ret = fm_copy_tree(child_src, child_dst, done, total);
-        if (ret < 0) return ret;
+        if (ret < 0)
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return ret;
+        }
     }
+    xapi_SearchFile_freem(children, allocated_count);
     return 0;
 }
 
@@ -534,18 +547,23 @@ static UINT64 fm_tree_size(const char *path)
     if (!S_ISDIR(st.st_mode)) return st.st_size < 0 ? 0 : (UINT64)st.st_size;
 
     UINT64 total = 0;
-    DirNode children[256];
-    uint32_t count = 0;
-    memset(children, 0, sizeof(children));
-    xapi_SearchFile((char *)path, &count, children);
-    if (count == 404) return 0;
-    if (count > 255) count = 255;
-    for (uint32_t i = 0; i < count; i++)
+    DirNode *children = NULL;
+    int32_t count = 0;
+    xapi_SearchFile((char *)path, &count, &children);
+    if (count < 0) return 0;
+    int32_t allocated_count = count;
+    if (count != 0 && children == NULL) return 0;
+    for (int32_t i = 0; i < count; i++)
     {
         char child[1024];
-        if (!fm_join_path_checked(child, sizeof(child), path, children[i].filename)) return total;
+        if (!fm_join_path_checked(child, sizeof(child), path, children[i].filename))
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return total;
+        }
         total += fm_tree_size(child);
     }
+    xapi_SearchFile_freem(children, allocated_count);
     return total;
 }
 
@@ -556,19 +574,28 @@ static INT64 fm_delete_tree(const char *path)
     if (stat(path, &st) != 0) return -ENOENT;
     if (!S_ISDIR(st.st_mode)) return (INT64)xapi_DeleteFile((char *)path);
 
-    DirNode children[256];
-    uint32_t count = 0;
-    memset(children, 0, sizeof(children));
-    xapi_SearchFile((char *)path, &count, children);
-    if (count == 404) return -ENOENT;
-    if (count > 255) count = 255;
-    for (uint32_t i = 0; i < count; i++)
+    DirNode *children = NULL;
+    int32_t count = 0;
+    xapi_SearchFile((char *)path, &count, &children);
+    if (count < 0) return -ENOENT;
+    int32_t allocated_count = count;
+    if (count != 0 && children == NULL) return -ENOMEM;
+    for (int32_t i = 0; i < count; i++)
     {
         char child[1024];
-        if (!fm_join_path_checked(child, sizeof(child), path, children[i].filename)) return -ENAMETOOLONG;
+        if (!fm_join_path_checked(child, sizeof(child), path, children[i].filename))
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return -ENAMETOOLONG;
+        }
         INT64 ret = fm_delete_tree(child);
-        if (ret < 0) return ret;
+        if (ret < 0)
+        {
+            xapi_SearchFile_freem(children, allocated_count);
+            return ret;
+        }
     }
+    xapi_SearchFile_freem(children, allocated_count);
     return (INT64)xapi_Rmdir((char *)path);
 }
 

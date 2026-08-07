@@ -400,13 +400,17 @@ void paint_dir(char *path)
     if (register_lock) return;
     reg_lock();
 
-    uint32_t count = 0;
+    int32_t count = 0;
     const int visible_rows = fm_visible_rows();
-    memset(file_dir_cache, 0, sizeof(DirNode) * 256);
     xapi_DrawRect(handle, 0, 0, fmr_width - 1, fmr_height - 1, 0xffffffff, true);
-    xapi_SearchFile(path, &count, file_dir_cache);
-    file_count = (count == 404) ? 0 : (int)count;
+    DirNode *entries = NULL;
+    xapi_SearchFile(path, &count, &entries);
+    int32_t allocated_count = count;
+    file_count = count <= 0 || entries == NULL ? 0 : (int)count;
     if (file_count > 255) file_count = 255;
+    if (file_count != 0 && entries != NULL)
+        memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
+    xapi_SearchFile_freem(entries, allocated_count);
     fm_sort_file_cache();
 
     if (file_count > visible_rows)
@@ -434,10 +438,10 @@ void paint_dir(char *path)
     UINT64 tmp_fmr_width = 0;
     UINT64 tmp_fmr_height = 0;
     xapi_GetWindowSize(handle, &tmp_fmr_width, &tmp_fmr_height);
-    if (count == 0 || count == 404) 
+    if (count <= 0)
     {
         // 不知道为什么居中会看起来偏右，那就往左偏一点吧（视觉错误这一块）
-        xapi_DrawText(handle, tmp_fmr_width / 2 - 32, 154, fm_tr("空文件夹", "Empty Folder"), 10, 0x6d6d6dff);
+        xapi_DrawText(handle, tmp_fmr_width / 2 - 32 + 55, 154, fm_tr("空文件夹", "Empty Folder"), 10, 0x6d6d6dff);
     }
 
     for (int i = file_count_base; i < ((file_count > visible_rows + file_count_base) ? visible_rows + file_count_base : file_count); i++)
