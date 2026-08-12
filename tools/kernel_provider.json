@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "provider_base": "OpenXJ380",
+  "provider_roots": ["kernel", "driver", "lib"],
+  "product_roots": ["graphics", "font"],
+  "provider_excludes": [
+    "kernel/main.cpp",
+    "kernel/syscall/syscall.cpp",
+    "user"
+  ],
+  "local_overrides": [
+    "special/main.cpp",
+    "special/syscall.cpp",
+    "special/module_abi.cpp"
+  ],
+  "product_sources": [
+    "driver/fbdev.cpp",
+    "driver/ps2/keyboard.cpp",
+    "driver/ps2/mouse.cpp",
+    "kernel/syscall/xapi/xgui.cpp",
+    "kmod/graphics/graphics.cpp"
+  ]
+}

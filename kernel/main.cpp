@@ -24,6 +24,9 @@
 #include <mm/alloc/alloc.h>
 #include <mm/frame.h>
 #include <nvme/nvme.h>
+#include <openxj380/config.h>
+#include <openxj380/socket.h>
+#include <openxj380/syscall.h>
 #include <pci/pci.h>
 #include <pipe.h>
 #include <power.h>
@@ -34,6 +37,7 @@
 #include <rtc.h>
 #include <sb16.h>
 #include <syscall/signal.h>
+#include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
 #include <ttf.h>
@@ -59,6 +63,151 @@ const FrameBufferConfig *fbc_addr;
 uint64_t                *saved_mtrrs;
 void                    *temp_stack[MAX_CPU_NUM];
 bool                     no_interrupt = false; // 为true时代表严禁开启中断
+static OpenXJ380MouseInterruptHook g_openxj380_mouse_hook = NULL;
+static OpenXJ380KeyboardInterruptHook g_openxj380_keyboard_hook = NULL;
+static OpenXJ380SyscallHook g_openxj380_syscall_hook = NULL;
+extern EFI_SYSTEM_TABLE *EFI_ST;
+extern BOOT_CONFIG *EFI_BC;
+
+extern "C" int OpenXJ380Socket_RegisterMouseHook(OpenXJ380MouseInterruptHook hook)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    if (hook == NULL) return -1;
+    OpenXJ380MouseInterruptHook expected = NULL;
+    return __atomic_compare_exchange_n(&g_openxj380_mouse_hook, &expected, hook, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED)
+               ? 0
+               : -1;
+#else
+    (void)hook;
+    return -1;
+#endif
+}
+
+extern "C" int OpenXJ380Socket_RegisterKeyboardHook(OpenXJ380KeyboardInterruptHook hook)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    if (hook == NULL) return -1;
+    OpenXJ380KeyboardInterruptHook expected = NULL;
+    return __atomic_compare_exchange_n(&g_openxj380_keyboard_hook, &expected, hook, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED)
+               ? 0
+               : -1;
+#else
+    (void)hook;
+    return -1;
+#endif
+}
+
+extern "C" void OpenXJ380Socket_UnregisterMouseHook(OpenXJ380MouseInterruptHook hook)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380MouseInterruptHook expected = hook;
+    __atomic_compare_exchange_n(&g_openxj380_mouse_hook, &expected, NULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+#else
+    (void)hook;
+#endif
+}
+
+extern "C" void OpenXJ380Socket_UnregisterKeyboardHook(OpenXJ380KeyboardInterruptHook hook)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380KeyboardInterruptHook expected = hook;
+    __atomic_compare_exchange_n(&g_openxj380_keyboard_hook, &expected, NULL, false, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+#else
+    (void)hook;
+#endif
+}
+
+extern "C" bool OpenXJ380Socket_MouseInterrupte(const OpenXJ380MouseInterruptInfo *event)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380MouseInterruptHook hook = __atomic_load_n(&g_openxj380_mouse_hook, __ATOMIC_ACQUIRE);
+    return hook != NULL && event != NULL && hook(event);
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+extern "C" bool OpenXJ380Socket_KeyboardInterrupt(const OpenXJ380KeyboardInterruptInfo *event)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380KeyboardInterruptHook hook = __atomic_load_n(&g_openxj380_keyboard_hook, __ATOMIC_ACQUIRE);
+    return hook != NULL && event != NULL && hook(event);
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+extern "C" const void *OpenXJ380Socket_FramebufferConfig()
+{
+    return fbc_addr;
+}
+
+extern "C" uint64_t OpenXJ380Socket_PowerAction(uint64_t action)
+{
+#if OPENXJ380_INPUT_OUTPUT_DISABLED
+    (void)action;
+    return (uint64_t)-1;
+#else
+    if (EFI_ST == NULL || EFI_BC == NULL) return (uint64_t)-1;
+    if (action == XPOWER_REBOOT) power_reboot(EFI_ST, EFI_BC);
+    if (action == XPOWER_SHUTDOWN) power_shutdown(EFI_ST, EFI_BC);
+    return (uint64_t)-1;
+#endif
+}
+
+extern "C" int OpenXJ380Socket_RegisterSyscallHook(OpenXJ380SyscallHook hook)
+{
+#if !OPENXJ380_GUI_DISABLED
+    if (hook == NULL) return -1;
+    OpenXJ380SyscallHook expected = NULL;
+    return __atomic_compare_exchange_n(&g_openxj380_syscall_hook, &expected, hook, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED)
+               ? 0
+               : -1;
+#else
+    (void)hook;
+    return -1;
+#endif
+}
+
+extern "C" void OpenXJ380Socket_UnregisterSyscallHook(OpenXJ380SyscallHook hook)
+{
+#if !OPENXJ380_GUI_DISABLED
+    OpenXJ380SyscallHook expected = hook;
+    __atomic_compare_exchange_n(&g_openxj380_syscall_hook, &expected, NULL, false, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+#else
+    (void)hook;
+#endif
+}
+
+extern "C" bool OpenXJ380Socket_DispatchSyscall(uint64_t syscall_number, struct X64_REGS *regs)
+{
+#if !OPENXJ380_GUI_DISABLED
+    OpenXJ380SyscallHook hook = __atomic_load_n(&g_openxj380_syscall_hook, __ATOMIC_ACQUIRE);
+    return hook != NULL && regs != NULL && hook(syscall_number, regs);
+#else
+    (void)syscall_number;
+    (void)regs;
+    return false;
+#endif
+}
+
+EXPORT_SYMBOL(OpenXJ380Socket_RegisterMouseHook);
+EXPORT_SYMBOL(OpenXJ380Socket_RegisterKeyboardHook);
+EXPORT_SYMBOL(OpenXJ380Socket_MouseInterrupte);
+EXPORT_SYMBOL(OpenXJ380Socket_KeyboardInterrupt);
+EXPORT_SYMBOL(OpenXJ380Socket_UnregisterMouseHook);
+EXPORT_SYMBOL(OpenXJ380Socket_UnregisterKeyboardHook);
+EXPORT_SYMBOL(OpenXJ380Socket_FramebufferConfig);
+EXPORT_SYMBOL(OpenXJ380Socket_PowerAction);
+EXPORT_SYMBOL(OpenXJ380Socket_RegisterSyscallHook);
+EXPORT_SYMBOL(OpenXJ380Socket_UnregisterSyscallHook);
 extern spin_t            fb_print_lock;
 
 extern bool allow_to_flush;

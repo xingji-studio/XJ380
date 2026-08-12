@@ -5,6 +5,8 @@
 #include <graphics/components/text_input_box.h>
 #include <graphics/mouse.hpp>
 #include <graphics/sheet.h>
+#include <openxj380/config.h>
+#include <openxj380/socket.h>
 #include <proto.hpp>
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
@@ -1385,14 +1387,33 @@ void process_mouse_button()
 
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
-    (void)regs_ptr;
-    (void)error_code;
     send_eoi();
     uint8_t data = inb(PS2_DATA_PORT);
-    if (mousedecode(data))
+    int old_x = mouse_x;
+    int old_y = mouse_y;
+    bool packet_complete = mousedecode(data);
+    if (packet_complete)
     {
         ms_dec.need_flush = true;
     }
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380MouseInterruptInfo event = {};
+    event.regs = regs_ptr;
+    event.error_code = error_code;
+    event.source = OPENXJ380_INPUT_SOURCE_PS2;
+    event.packet_byte = data;
+    event.packet_complete = packet_complete ? 1 : 0;
+    event.buttons = (uint8_t)(ms_dec.btn & 0x07);
+    event.delta_x = (int16_t)(mouse_x - old_x);
+    event.delta_y = (int16_t)(mouse_y - old_y);
+    event.wheel = packet_complete ? (int16_t)ms_dec.scroll : 0;
+    event.x = mouse_x;
+    event.y = mouse_y;
+    OpenXJ380Socket_MouseInterrupte(&event);
+#else
+    (void)regs_ptr;
+    (void)error_code;
+#endif
 }
 
 void process_mouse_info()

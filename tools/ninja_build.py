@@ -188,10 +188,11 @@ def copy_common_assets(root: Path) -> None:
 
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    for sys_file in sorted((ROOT / "out").glob("*.sys")):
-        if builtin_xhci and sys_file.name == "xhci.sys":
-            continue
-        cp(sys_file, root / "mod")
+    module_names = ["e1000.sys", "netserver.sys", "graphics.sys"]
+    if not builtin_xhci:
+        module_names.append("xhci.sys")
+    for module_name in module_names:
+        cp(ROOT / "out" / module_name, root / "mod")
 
 
 def copy_stardust_examples(root: Path) -> None:
