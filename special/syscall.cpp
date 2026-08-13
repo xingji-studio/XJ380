@@ -11,11 +11,15 @@
 #include <pctable/gdt.h>
 #include <pctable/idt.h>
 #include <pipe.h>
+#include <syscall/pxapi.h>
 #include <proto.hpp>
 #include <rtc.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
 #include <task/poll.h>
+
+extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
+                                   uint64_t out_path, uint64_t out_size);
 
 // MSR寄存器地址定义
 #define MSR_EFER         0xC0000080 // EFER MSR寄存器
@@ -631,7 +635,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_OUTPUT_SERIAL: do_xapi_OutputSerial((char *)regs->rdi); break;
     case XAPI_OPEN_FILE: regs->rax = do_xapi_OpenFile(regs->rdi); break;
     case XAPI_CLOSE_FILE: do_xapi_CloseFile(regs->rdi); break;
-    case XAPI_FILE_DIALOG: regs->rax = (uint64_t)-ENOSYS; break;
+    case XAPI_FILE_DIALOG:
+        regs->rax = do_xapi_FileDialog(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
     case XAPI_SEARCH_FILE: do_xapi_SearchFile(regs->rdi, regs->rsi, (XAPIT_DirNode **)regs->rdx); break;
     case XAPI_SEARCH_FILE_FREEM: do_xapi_SearchFile_freem((XAPIT_DirNode *)regs->rdi, (int32_t)regs->rsi); break;
     case XAPI_MAKEDIR: regs->rax = (uint64_t)vfs_mkdir((char *)regs->rdi); break;
@@ -664,25 +670,28 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
-    case XAPI_BROKEN: do_xapi_Broken((char *)regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
     case XAPI_GET_CPU_MODEL: get_cpu_name((char *)regs->rdi); break;
     case XAPI_GET_MEMORY_SIZE: regs->rax = do_xapi_GetMemorySize(); break;
-    case XAPI_SEND_APP_MSG: regs->rax = do_xapi_SendAppMessage((char *)regs->rdi, (char *)regs->rsi); break;
+    case XAPI_SEND_APP_MSG:
+    case XAPI_BROKEN:
+    case XAPI_NOTIFY_SEND:
+    case XAPI_NOTIFY_SET_PROCOR:
+    case XAPI_POWER_ACTION:
+        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
     case XAPI_RUN: do_xapi_Run((char *)regs->rdi); break;
     case XAPI_RUN_ARGS: regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
-    case XAPI_FLUSH_TIME: regs->rax = (uint64_t)-ENOSYS; break;
-    case XAPI_GET_TASK_LIST: regs->rax = (uint64_t)-ENOSYS; break;
-    case XAPI_KILL_PROCESS: regs->rax = (uint64_t)-ENOSYS; break;
+    case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
+    case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
+    case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_USER_OOBE_REQUIRED: regs->rax = do_xapi_UserOobeRequired(); break;
     case XAPI_USER_LIST: regs->rax = do_xapi_UserList(regs->rdi, regs->rsi); break;
     case XAPI_USER_LOGIN: regs->rax = do_xapi_UserLogin(regs->rdi, regs->rsi); break;
     case XAPI_USER_CREATE_FIRST: regs->rax = do_xapi_UserCreateFirst(regs->rdi, regs->rsi); break;
     case XAPI_GET_TIME_NANO: regs->rax = nanoTime(); break;
-    case XAPI_POWER_ACTION: regs->rax = (uint64_t)-ENOSYS; break;
-    case XAPI_NOTIFY_SEND: case XAPI_NOTIFY_SET_PROCOR: regs->rax = (uint64_t)-ENOSYS; break;
 
     /* Private XJ380 extension range; this is not a stable public ABI. */
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;

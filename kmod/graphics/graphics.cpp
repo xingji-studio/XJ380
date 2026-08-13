@@ -234,6 +234,10 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_GET_PIC_SIZE: GetPictureSize((int *)regs->rdi, (int *)regs->rsi, (char *)regs->rdx); break;
     case XAPI_CALC_TEXT_WIDTH: regs->rax = calc_ttf_length((char *)regs->rdi, regs->rsi); break;
     case XAPI_POWER_ACTION: regs->rax = do_xapi_PowerAction(regs->rdi); break;
+    case XAPI_BROKEN: do_xapi_Broken((char *)regs->rdi); break;
+    case XAPI_SEND_APP_MSG: regs->rax = do_xapi_SendAppMessage((char *)regs->rdi, (char *)regs->rsi); break;
+    case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
+    case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
     default: return false;
     }
     return true;
@@ -241,19 +245,12 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 
 static void graphics_worker(void *)
 {
-    const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
+    const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
-    fbc_addr = fbc;
     init_sheet(*fbc, &graphics_sheet_info);
     sht_img = &graphics_sheet_info;
     init_xwm(&graphics_window_manager);
     xwmii = &graphics_window_manager;
-
-    uint64_t rflags = 0;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) : : "memory");
-    keyboard_init();
-    mouse_init();
-    if ((rflags & (1ULL << 9)) != 0) __asm__ volatile("sti" : : : "memory");
 
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 0,
                  &desktop_ct_sheet);
@@ -310,6 +307,10 @@ static void graphics_worker(void *)
 
 extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
 {
+    const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
+    if (fbc == NULL) return -1;
+    fbc_addr = fbc;
+
     if (OpenXJ380Socket_RegisterMouseHook(graphics_mouse_event) != 0) return -1;
     if (OpenXJ380Socket_RegisterKeyboardHook(graphics_keyboard_event) != 0)
     {
@@ -322,6 +323,12 @@ extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlma
         OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
         return -1;
     }
+
+    /* dlmain runs before interrupts and the scheduler are enabled.  Initialize
+     * the product input path here so the i8042 setup has the same ordering as
+     * the original built-in XJ380 implementation. */
+    keyboard_init();
+    mouse_init();
     create_kernel_thread((void *)graphics_worker, NULL, (char *)"graphics", NULL);
     return 0;
 }

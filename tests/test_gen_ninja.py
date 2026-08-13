@@ -122,6 +122,19 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("MSG_CHAR : MSG_SPCHAR", graphics_module)
         self.assertGreaterEqual(graphics_module.count("graphics_dispatch_keyboard_character();"), 2)
 
+    def test_product_input_is_initialized_synchronously_before_graphics_worker(self) -> None:
+        graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
+        dlmain = graphics_module[graphics_module.index("int dlmain(void)") :]
+        self.assertLess(dlmain.index("fbc_addr = fbc"), dlmain.index("keyboard_init();"))
+        self.assertLess(dlmain.index("keyboard_init();"), dlmain.index("mouse_init();"))
+        self.assertLess(dlmain.index("mouse_init();"), dlmain.index("create_kernel_thread"))
+
+    def test_unhandled_provider_ps2_irqs_drain_i8042(self) -> None:
+        provider_keyboard = (ROOT / "OpenXJ380/driver/ps2/keyboard.cpp").read_text(encoding="utf-8")
+        provider_mouse = (ROOT / "OpenXJ380/driver/ps2/mouse.cpp").read_text(encoding="utf-8")
+        self.assertIn("(void)inb(PORT_KB_DATA);\n        send_eoi();", provider_keyboard)
+        self.assertIn("(void)inb(PS2_DATA_PORT);\n        send_eoi();", provider_mouse)
+
     def test_provider_userland_is_excluded_and_product_userland_remains(self) -> None:
         self.assertNotIn("OpenXJ380/user/", self.text)
         self.assertIn("build out/init.elf.o: user_cxx_custom user/init.cpp", self.text)
@@ -135,6 +148,29 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("graphics/graphics/window/windowm.o", self.text)
         self.assertIn("graphics/driver/ps2/keyboard.o", self.text)
         self.assertIn("graphics/driver/ps2/mouse.o", self.text)
+
+    def test_product_xapi_is_outside_provider_clear_run(self) -> None:
+        kernel_link = next(line for line in self.text.splitlines() if line.startswith("build out/kernel.krl:"))
+        self.assertNotIn("out/OpenXJ380/kernel/syscall/xapi/xfile.o", kernel_link)
+        self.assertNotIn("out/OpenXJ380/kernel/syscall/xapi/xtui.o", kernel_link)
+        self.assertNotIn("out/OpenXJ380/kernel/xapi_stubs.o", kernel_link)
+        for source in ("xfile", "xtui", "xinstaller"):
+            self.assertIn(f"build out/special/{source}.o: special_cxx special/{source}.cpp", self.text)
+
+    def test_product_xapi_syscalls_are_not_hard_disabled(self) -> None:
+        syscall = (ROOT / "special/syscall.cpp").read_text(encoding="utf-8")
+        self.assertIn("do_xapi_FileDialog", syscall)
+        self.assertIn("do_xapi_FlushTime", syscall)
+        self.assertIn("do_xapi_GetTaskList", syscall)
+        self.assertIn("do_xapi_KillProcess", syscall)
+        self.assertNotIn("case XAPI_POWER_ACTION: regs->rax = (uint64_t)-ENOSYS", syscall)
+        self.assertIn("case XAPI_NOTIFY_SEND:", syscall)
+
+    def test_graphics_handles_product_notification_xapi(self) -> None:
+        graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
+        self.assertIn("do_xapi_SendAppMessage", graphics_module)
+        self.assertIn("do_xapi_SendNotification", graphics_module)
+        self.assertIn("do_xapi_SetNotifyPrcor", graphics_module)
 
     def test_clear_run_macro_is_scoped_to_provider_kernel(self) -> None:
         cpp_flags_default = next(line for line in self.text.splitlines() if line.startswith("CPP_FLAGS ="))

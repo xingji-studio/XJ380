@@ -3,16 +3,11 @@
 #include <efi/efi.h>
 #include <efi/fbc.h>
 #include <errno.h>
-#include <font.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/partition.h>
 #include <fs/vfs/devfs.h>
 #include <fs/vfs/sys.h>
 #include <fs/vfs/vfs.h>
-#include <global_color.h>
-#include <graphics/GOP.hpp>
-#include <graphics/sheet.h>
-#include <graphics/window/window.h>
 #include <krlibc.h>
 #include <mm/frame.h>
 #include <mm/uaccess.h>
@@ -25,7 +20,6 @@
 #include <syscall/syscall.h>
 #include <syscall/xapi_user.h>
 #include <task/pcb.h>
-#include <ttf.h>
 
 // x86-64 PTE bit 9 is software-available; mark mappings that this API may release.
 static constexpr uint64_t XAPI_SEARCH_FILE_PTE_FLAG = 1ULL << 9;

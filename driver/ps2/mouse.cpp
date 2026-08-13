@@ -1862,11 +1862,9 @@ void mouse_init()
     // 位0: 启用键盘IRQ
     outb(PORT_KB_DATA, cmd_byte);
 
-    delay_ms(20);
 
     // 5. 重置鼠标
     mouse_write(0xFF); // 重置命令
-    delay_ms(100);
 
     // 读取ACK和自检结果
     uint8_t ack = mouse_read();
@@ -1876,7 +1874,6 @@ void mouse_init()
         return;
     }
 
-    delay_ms(500);
     uint8_t self_test = mouse_read();
     if (self_test != 0xAA)
     {
@@ -1889,7 +1886,6 @@ void mouse_init()
 
     // 6. 设置默认参数
     mouse_write(0xF6); // 设置默认参数
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA)
     {
@@ -1899,41 +1895,34 @@ void mouse_init()
 
     // 7. 设置采样率（重要！实体机需要）
     mouse_write(0xF3); // 设置采样率
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     mouse_write(200); // 200 samples/s keeps cursor motion smoother.
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     // 8. 设置分辨率
     mouse_write(0xE8); // 设置分辨率
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     mouse_write(0x03); // 8 counts/mm（中等分辨率）
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     // 9. 设置缩放（1:1）
     mouse_write(0xE6); // 设置缩放1:1
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     // 10. 启用数据报告
     mouse_write(0xF4);
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
     // 11. 识别鼠标类型（支持滚轮检测）
     mouse_write(0xF2); // 获取设备ID
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
@@ -1961,7 +1950,6 @@ void mouse_init()
 
     // 12. 重新启用数据报告（某些鼠标需要）
     mouse_write(0xF4);
-    delay_ms(10);
     ack = mouse_read();
     if (ack != 0xFA) return;
 
