@@ -514,6 +514,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("msgtest.elf", "user/msgtest.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
         ("picturer.elf", "user/picturer/picturer.cpp"),
+        ("minesweeper.elf", "user/minesweeper/minesweeper.cpp"),
         ("chat.elf", "user/chat.cpp"),
         ("netcfg.elf", "user/netcfg.cpp"),
     ):
@@ -577,6 +578,31 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         )
     )
     targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
+    n.comment("USER APPS: Doomgeneric port and Freedoom launcher")
+    doom_sources = [
+        "dummy.c", "am_map.c", "doomdef.c", "doomgeneric.c", "doomstat.c", "dstrings.c", "d_event.c", "d_items.c", "d_iwad.c",
+        "d_loop.c", "d_main.c", "d_mode.c", "d_net.c", "f_finale.c", "f_wipe.c", "g_game.c", "hu_lib.c",
+        "hu_stuff.c", "info.c", "i_cdmus.c", "i_endoom.c", "i_joystick.c", "i_scale.c", "i_sound.c",
+        "i_timer.c", "memio.c", "m_argv.c", "m_bbox.c", "m_cheat.c", "m_config.c",
+        "m_controls.c", "m_fixed.c", "m_menu.c", "m_misc.c", "m_random.c", "p_ceilng.c", "p_doors.c",
+        "p_enemy.c", "p_floor.c", "p_inter.c", "p_lights.c", "p_map.c", "p_maputl.c", "p_mobj.c",
+        "p_plats.c", "p_pspr.c", "p_saveg.c", "p_setup.c", "p_sight.c", "p_spec.c", "p_switch.c",
+        "p_telept.c", "p_tick.c", "p_user.c", "r_bsp.c", "r_data.c", "r_draw.c", "r_main.c", "r_plane.c",
+        "r_segs.c", "r_sky.c", "r_things.c", "sha1.c", "sounds.c", "statdump.c", "st_lib.c", "st_stuff.c",
+        "s_sound.c", "tables.c", "v_video.c", "wi_stuff.c", "w_checksum.c", "w_file.c", "w_main.c",
+        "w_wad.c", "z_zone.c", "i_input.c", "i_video.c",
+    ]
+    doom_headers = headers("third_party/doomgeneric") + headers("user/doom/compat") + xapi_headers
+    doom_objs: list[Path] = []
+    for source in doom_sources:
+        obj = Path("out/doomgeneric") / source.replace(".c", ".o")
+        doom_objs.append(user_compile_c(n, obj, f"third_party/doomgeneric/{source}", "$doom_cflags", doom_headers))
+    for source in ("doom_compat.c", "doom_system.c", "doom_wad_xj380.c", "doom_sound_xj380.c", "doom_xj380.c", "doom_main.c"):
+        obj = Path("out/doom") / source.replace(".c", ".o")
+        doom_objs.append(user_compile_c(n, obj, f"user/doom/{source}", "$doom_cflags", doom_headers))
+    n.build("out/doom.elf", "user_ld", gui_core + [liballoc] + doom_objs, variables={"message": log_desc("LD", "out/doom.elf")})
+    targets.append(Path("out/doom.elf"))
+    targets.append(grouped_cpp_app(n, "doom-launcher", ["doom/doom_launcher.cpp"], "doom-launcher", core_objs, liballoc, common_implicit))
     # launcher.rs imports xapi_keys.rs as a Rust module.  Rustc discovers it at
     # compile time, but Ninja still needs it as an implicit input so key/window
     # constant edits rebuild out/launcher.elf.
@@ -1153,6 +1179,7 @@ def main() -> None:
     n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -DLITEHTML_KEEP_GUMBO_OUTPUT -MMD -MP")
     n.var("BROWSER_HOSTED_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c11 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DNDEBUG -DHAVE_CONFIG_H -MMD -MP")
     n.var("LIBVTERM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c99 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./third_party/libvterm/include -I ./third_party/libvterm/src -MMD -MP")
+    n.var("DOOM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=gnu11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -DFEATURE_SOUND -include ./user/xapi/include/unistd.h -I ./user/doom/compat -I ./user/xapi/include -I ./user/doom -I ./third_party/doomgeneric -MMD -MP")
     n.var("KMOD_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -Wno-writable-strings -Wno-c++11-narrowing -fPIC -fvisibility=hidden -MMD -MP")
     n.var("NETSERVER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 -fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP -I./include -I./kmod/netserver/lwip/include -I./kmod/netserver")
     n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS -MMD -MP -I./include -I./kmod/netserver/lwip/include -I./kmod/netserver")
@@ -1172,6 +1199,7 @@ def main() -> None:
     n.var("browser_hosted_cxxflags", "$BROWSER_HOSTED_CXXFLAGS")
     n.var("browser_hosted_cflags", "$BROWSER_HOSTED_CFLAGS")
     n.var("libvterm_cflags", "$LIBVTERM_CFLAGS")
+    n.var("doom_cflags", "$DOOM_CFLAGS")
     n.var("kmod_cxxflags", "$KMOD_CXXFLAGS")
     n.var("netserver_cflags", "$NETSERVER_CFLAGS")
     n.var("netserver_cxxflags", "$NETSERVER_CXXFLAGS")
@@ -1197,8 +1225,7 @@ def main() -> None:
     )
     n.rule(
         "refresh_manifest",
-        "python3 tools/gen_ninja.py --out build.ninja --fail-if-changed && "
-        "mkdir -p $$(dirname $out) && touch $out",
+        "python3 tools/refresh_manifest.py build.ninja $out",
         log_desc("GEN", "refresh build.ninja"),
         generator=True,
         restat=True,
@@ -1254,6 +1281,14 @@ def main() -> None:
         "user/launcher/xapi_keys.rs",
         "user/rust_i18n.rs",
         "user/elfrun/elfrun.cpp",
+        "user/doom/doom_xj380.c",
+        "user/doom/doom_main.c",
+        "user/doom/doom_compat.c",
+        "user/doom/doom_system.c",
+        "user/doom/doom_wad_xj380.c",
+        "user/doom/doom_sound_xj380.c",
+        "user/doom/doom_launcher.cpp",
+        "user/minesweeper/minesweeper.cpp",
         "user/msgtest.cpp",
     ]
     # The manifest self-edge only tracks the generator itself.  The forced
@@ -1275,7 +1310,7 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "always_refresh_manifest"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/refresh_manifest.py", "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
     )

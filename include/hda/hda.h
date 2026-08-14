@@ -27,7 +27,7 @@
 #define HDA_PIN_COMPLEX_SPDIF_IN           0xc
 #define HDA_PIN_COMPLEX_DIG_IN             0xd
 
-#define HDA_BUF_SIZE 4096
+#define HDA_BUF_SIZE 5040
 
 #include "krlibc.h"
 

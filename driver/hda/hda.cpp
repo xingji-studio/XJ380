@@ -92,6 +92,7 @@ static void *hda_alloc_dma32(size_t size, uint64_t *phys_out) {
 
 static int hda_open(vsound_t vsound) {
     write_serial_fmt("hda open has been called");
+    hda_stopping = false;
     use_task = get_current_task()->parent_group;
     return 0;
 }
@@ -105,8 +106,9 @@ static void hda_close(vsound_t snd) {
 }
 
 static int hda_start_dma(vsound_t snd, void *addr) {
+    (void)addr;
     if (snd->is_dma_ready) return 0;
-    hda_play_pcm(addr, HDA_BUF_SIZE, snd->rate, snd->channels, sound_fmt_bytes((sound_pcmfmt_t)snd->fmt) * 8);
+    hda_play_pcm(hda_buffer_ptr, HDA_BUF_SIZE, snd->rate, snd->channels, sound_fmt_bytes((sound_pcmfmt_t)snd->fmt) * 8);
     return 0;
 }
 

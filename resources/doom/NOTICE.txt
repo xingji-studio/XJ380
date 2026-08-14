@@ -1,0 +1,8 @@
+DOOM port resources for XJ380
+
+Doomgeneric source: https://github.com/ozkl/doomgeneric
+Pinned revision: dcb7a8dbc7a16ce3dda29382ac9aae9d77d21284
+License: GNU GPL version 2. See DOOMGENERIC-LICENSE.txt.
+
+Freedoom Phase 1 IWAD: Freedoom 0.13.0
+License: BSD-3-Clause. See FREEDOOM-LICENSE.txt.

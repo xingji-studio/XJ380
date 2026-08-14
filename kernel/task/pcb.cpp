@@ -17,6 +17,7 @@
 #include <pctable/gdt.h>
 #include <procfs.h>
 #include <syscall/syscall.h>
+#include <syscall/pxapi.h>
 #include <task/ipc.h>
 
 #define SA_RPL3 3
@@ -314,6 +315,8 @@ bool kill_proc_deferred(pcb_t pcb, int exit_code)
     {
         delete_process_windows(xwmii, sht_img, pcb);
     }
+
+    xapi_audio_release_process(pcb);
 
     pcb->exit_code = exit_code;
     close_process_file_table(pcb);

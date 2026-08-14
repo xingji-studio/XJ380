@@ -770,6 +770,8 @@ int vsound_clearbuffer(vsound_t snd) {
     if (snd->buf != NULL) {
         memset(snd->buf, 0, snd->bufsize);
         queue_enqueue(snd->bufs0, snd->buf);
+        snd->buf = NULL;
+        snd->bufpos = 0;
     }
     return 0;
 }

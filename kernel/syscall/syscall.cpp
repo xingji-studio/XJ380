@@ -741,6 +741,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_POWER_ACTION: regs->rax = do_xapi_PowerAction(regs->rdi); break;
     case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
     case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
+    case XAPI_AUDIO_OPEN: regs->rax = do_xapi_AudioOpen(regs->rdi, regs->rsi, regs->rdx); break;
+    case XAPI_AUDIO_WRITE: regs->rax = do_xapi_AudioWrite(regs->rdi, regs->rsi); break;
+    case XAPI_AUDIO_CLOSE: regs->rax = do_xapi_AudioClose(); break;
 
     /* XJ380API 隐藏版（严禁泄露） */
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;

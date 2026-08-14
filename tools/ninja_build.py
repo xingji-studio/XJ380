@@ -104,7 +104,7 @@ def stage_selfhost_user(root: Path) -> None:
     cp(ROOT / "include", root / "apps/include")
     cp(ROOT / "lib", root / "apps/lib")
     cp(ROOT / "liballoc-x86_64.a", root / "apps/liballoc-x86_64.a")
-    for rel in ("third_party/mbedtls-src", "third_party/litehtml", "third_party/libvterm"):
+    for rel in ("third_party/mbedtls-src", "third_party/litehtml", "third_party/libvterm", "third_party/doomgeneric"):
         cp(ROOT / rel, root / "apps/third_party")
     shell(f'find "{root / "apps/user"}" "{root / "apps/third_party"}" -type d -name .git -prune -exec rm -rf {{}} +')
 
@@ -170,7 +170,7 @@ def copy_system_apps(root: Path) -> None:
     apps = root / "apps"
     for name in ("shell", "login", "dock", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg"):
         cp(ROOT / f"out/{name}.elf", system)
-    for name in ("calc", "texter", "picturer", "browser", "nut"):
+    for name in ("calc", "texter", "picturer", "minesweeper", "browser", "nut", "doom", "doom-launcher"):
         cp(ROOT / f"out/{name}.elf", builtin)
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
         cp(ROOT / f"out/{name}.elf", apps)
@@ -468,6 +468,8 @@ def size_report() -> None:
             Path("out/browser.elf"),
             Path("out/httpget.elf"),
             Path("out/nut.elf"),
+            Path("out/doom.elf"),
+            Path("out/doom-launcher.elf"),
             Path("out/busyterm.elf"),
             Path("out/bcms-sp.elf"),
         ],

@@ -348,6 +348,12 @@ typedef struct
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 
+#define XAPI_AUDIO_OPEN  7471
+#define XAPI_AUDIO_WRITE 7472
+#define XAPI_AUDIO_CLOSE 7473
+
+#define XAPI_AUDIO_FMT_S16_LE 1
+
 #define XWIN_NORMAL             0
 #define XWIN_FRAME_OFF          1
 #define XWIN_FULL_SCR           2
@@ -361,6 +367,10 @@ typedef struct
 extern "C" {
 #endif
 uint64_t enter_syscall(uint64_t syscall_number, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5, uint64_t arg6);
+
+int     xapi_AudioOpen(uint32_t rate, uint16_t channels, uint16_t format);
+int64_t xapi_AudioWrite(const void *samples, uint64_t frames);
+int     xapi_AudioClose(void);
 #ifdef __cplusplus
 }
 #endif

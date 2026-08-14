@@ -259,6 +259,13 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 
+// P4.7
+#define XAPI_AUDIO_OPEN  7471
+#define XAPI_AUDIO_WRITE 7472
+#define XAPI_AUDIO_CLOSE 7473
+
+#define XAPI_AUDIO_FMT_S16_LE 1
+
 // 4-1
 #define XWIN_NORMAL				0
 #define XWIN_FRAME_OFF			1
@@ -269,7 +276,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7470
+// 当前最大号：7473
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -368,6 +375,10 @@ uint64_t do_xapi_PowerAction(uint64_t action);
 uint64_t do_xapi_SendAppMessage(char *title, char *text);
 uint64_t do_xapi_SendNotification(const XApiNotificationRequest *req);
 uint64_t do_xapi_SetNotifyPrcor(uint64_t func);
+uint64_t do_xapi_AudioOpen(uint64_t rate, uint64_t channels, uint64_t fmt);
+uint64_t do_xapi_AudioWrite(uint64_t samples, uint64_t frames);
+uint64_t do_xapi_AudioClose();
+void xapi_audio_release_process(struct process_control_block *process);
 uint64_t do_xapi_InstallerEnumDisks(uint64_t list);
 uint64_t do_xapi_InstallerStart(uint64_t disk_id);
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode);

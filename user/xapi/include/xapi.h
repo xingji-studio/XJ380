@@ -14,5 +14,6 @@
 
 #include "xguiapi.h"
 #include "xtuiapi.h"
+#include "libsys.h"
 #include "xapi_xml.h"
 #include "webrequest.h"
