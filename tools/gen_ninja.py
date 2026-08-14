@@ -1380,9 +1380,29 @@ def main() -> None:
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=find_files("boot/include", (".h",)))
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
+        "graphics/logo/xj380_2.o",
+        "objcopy_bin",
+        "graphics/logo/xj380_2.png",
+        variables={"bin_input": "./graphics/logo/xj380_2.png"},
+    )
+    kernel_draw_obj       = Path("out/special/graphics_draw.o")
+    kernel_draw_sheet_obj = Path("out/special/graphics_draw_sheet.o")
+    kernel_font_obj       = Path("out/special/font.o")
+    n.build(kernel_draw_obj, "graphics_kmod_cxx", "graphics/draw.cpp")
+    n.build(kernel_draw_sheet_obj, "graphics_kmod_cxx", "graphics/draw_sheet.cpp")
+    n.build(kernel_font_obj, "graphics_kmod_cxx", "font/font.cpp")
+    n.build(
         "out/kernel.krl",
         "kernel_link",
-        kernel_objs + [Path("font/hankaku.o"), Path("liballoc-x86_64.a")],
+        kernel_objs
+        + [
+            kernel_draw_obj,
+            kernel_draw_sheet_obj,
+            kernel_font_obj,
+            Path("font/hankaku.o"),
+            Path("graphics/logo/xj380_2.o"),
+            Path("liballoc-x86_64.a"),
+        ],
         implicit=["OpenXJ380/linker.ld"],
     )
 

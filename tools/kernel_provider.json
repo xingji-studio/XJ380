@@ -15,6 +15,7 @@
     "special/main.cpp",
     "special/syscall.cpp",
     "special/module_abi.cpp",
+    "special/boot_image.cpp",
     "special/xfile.cpp",
     "special/xtui.cpp",
     "special/xinstaller.cpp"

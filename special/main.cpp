@@ -13,6 +13,9 @@
 #include <fs/partition.h>
 #include <fs/vfs/devfs.h>
 #include <fs/vfs/vfs.h>
+#include <graphics/GOP.hpp>
+#include <graphics/sheet.h>
+#include <font.h>
 #include <hda/hda.h>
 #include <hda/pcspk.h>
 #include <krlibc.h>
@@ -376,6 +379,111 @@ EFI_SYSTEM_TABLE *EFI_ST;
 BOOT_CONFIG *EFI_BC;
 static BOOT_CONFIG g_kernel_boot_config;
 
+extern const uint8_t _binary___graphics_logo_xj380_2_png_start;
+extern const uint8_t _binary___graphics_logo_xj380_2_png_end;
+extern "C" unsigned char *stbi_load_from_memory(const unsigned char *buffer, int len, int *x, int *y,
+                                                 int *channels_in_file, int desired_channels);
+extern "C" void           stbi_image_free(void *retval_from_stbi_load);
+extern "C" int            stbir_resize_uint8(const unsigned char *input_pixels, int input_w, int input_h,
+                                             int input_stride_in_bytes, unsigned char *output_pixels, int output_w,
+                                             int output_h, int output_stride_in_bytes, int num_channels);
+
+static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
+{
+    // 早期启动阶段（KernelMain 进度条）显示真实 XJ380 Logo
+    rect(fbc, 0, 0, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});
+
+    const unsigned char *png      = (const unsigned char *)&_binary___graphics_logo_xj380_2_png_start;
+    const unsigned char *png_end  = (const unsigned char *)&_binary___graphics_logo_xj380_2_png_end;
+    size_t               png_bytes = (size_t)(png_end - png);
+    if (png_bytes == 0) {
+        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, ((int)fbc.vertical_resolution - 16) / 2,
+                    "XJ380", {0xff, 0xff, 0xff});
+        return;
+    }
+
+    int src_w = 0, src_h = 0, src_c = 0;
+    unsigned char *src_rgba = stbi_load_from_memory(png, (int)png_bytes, &src_w, &src_h, &src_c, 4);
+    if (src_rgba == NULL || src_w <= 0 || src_h <= 0) {
+        if (src_rgba) stbi_image_free(src_rgba);
+        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, ((int)fbc.vertical_resolution - 16) / 2,
+                    "XJ380", {0xff, 0xff, 0xff});
+        return;
+    }
+
+    int logo_w = (int)(fbc.horizontal_resolution * 0.30f);
+    if (logo_w < 180) logo_w = 180;
+    if (logo_w > 520) logo_w = 520;
+    int logo_h = (int)(((int64_t)logo_w * src_h) / src_w);
+
+    int logo_x = ((int)fbc.horizontal_resolution - logo_w) / 2;
+    int logo_y = ((int)fbc.vertical_resolution - logo_h) / 2 - 8;
+    if (logo_y < 16) logo_y = 16;
+
+    unsigned char *blit_rgba = src_rgba;
+    if (logo_w != src_w || logo_h != src_h) {
+        unsigned char *scaled = (unsigned char *)malloc((size_t)logo_w * logo_h * 4);
+        if (scaled != NULL &&
+            stbir_resize_uint8(src_rgba, src_w, src_h, 0, scaled, logo_w, logo_h, 0, 4) != 0) {
+            blit_rgba = scaled;
+        } else if (scaled != NULL) {
+            free(scaled);
+            logo_w = src_w;
+            logo_h = src_h;
+            logo_x = ((int)fbc.horizontal_resolution - logo_w) / 2;
+            logo_y = ((int)fbc.vertical_resolution - logo_h) / 2 - 8;
+            if (logo_y < 16) logo_y = 16;
+        }
+    }
+
+    for (int y = 0; y < logo_h; ++y)
+    {
+        int dst_y = logo_y + y;
+        if (dst_y < 0 || dst_y >= (int)fbc.vertical_resolution) continue;
+        for (int x = 0; x < logo_w; ++x)
+        {
+            int dst_x = logo_x + x;
+            if (dst_x < 0 || dst_x >= (int)fbc.horizontal_resolution) continue;
+
+            const uint8_t *src = &blit_rgba[(y * logo_w + x) * 4];
+            uint8_t        sa  = src[3];
+            if (sa == 0) continue;
+
+            uint8_t *dst = PixelAt(dst_x, dst_y, fbc);
+            uint8_t  dr, dg, db;
+            if (fbc.pixel_format == PixelFormat::kRGBR) {
+                dr = dst[0];
+                dg = dst[1];
+                db = dst[2];
+            } else {
+                db = dst[0];
+                dg = dst[1];
+                dr = dst[2];
+            }
+
+            uint8_t nr = (uint8_t)(((uint16_t)src[0] * sa + (uint16_t)dr * (255 - sa)) / 255);
+            uint8_t ng = (uint8_t)(((uint16_t)src[1] * sa + (uint16_t)dg * (255 - sa)) / 255);
+            uint8_t nb = (uint8_t)(((uint16_t)src[2] * sa + (uint16_t)db * (255 - sa)) / 255);
+
+            if (fbc.pixel_format == PixelFormat::kRGBR) {
+                dst[0] = nr;
+                dst[1] = ng;
+                dst[2] = nb;
+            } else {
+                dst[0] = nb;
+                dst[1] = ng;
+                dst[2] = nr;
+            }
+        }
+    }
+
+    if (blit_rgba != src_rgba) free(blit_rgba);
+    stbi_image_free(src_rgba);
+
+    WriteString(fbc, ((int)fbc.horizontal_resolution - 88) / 2, logo_y + logo_h + 14, "Starting...",
+                {0xb4, 0xc2, 0xdd});
+}
+
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, BOOT_CONFIG &BootConfigIn)
 {
     memcpy(&g_kernel_boot_config, &BootConfigIn, sizeof(g_kernel_boot_config));
@@ -390,15 +498,21 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     EFI_ST = &SystemTable;
     EFI_BC = &BootConfig;
 
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution), 7, {0xe6, 0xe6, 0xe6}); // 开机进度条
+
     init_cpu();
     init_idt();
     init_gdt();
     init_hpet(BootConfig.HPET);
     init_apic(BootConfig.MADT);
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 1, 7, {0x00, 0xa2, 0xe8}); // CPU好了来一下
 
     init_hhdm();
     init_frame(BootConfig.MemoryMap);
     init_heap();
+    draw_boot_progress_logo(*fbc_addr);
+
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 3, 7, {0x00, 0xa2, 0xe8}); // 内存好了来一下
 
     write_serial_string("BOOT: device_manager_init begin\n");
     device_manager_init();
@@ -455,6 +569,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     keyboard_init();
     mouse_init();
 
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 5, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
+
     disable_intr();
 
     process_setup();
@@ -497,6 +613,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     xhci_start_workers();
 #endif
 
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 20 * 11, 7, {0x00, 0xa2, 0xe8}); // 多任务好了来一下
+
     bool installer_mode = false;
     mount_root();
 #if CONFIG_KERNEL_BUSYBOX_ALIASES
@@ -516,6 +634,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     signal_init();
     init_syscall();
     init_message();
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 6, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
 
     bool kernel_modules_enabled =
         (BootConfig.boot_flags & (BOOT_FLAG_SAFE_MODE | BOOT_FLAG_DISABLE_KMOD | BOOT_FLAG_INSTALLER)) == 0;
@@ -526,6 +645,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     } else {
         write_serial_string("BOOT: kernel modules skipped by boot menu\n");
     }
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 6, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
 
     while (true)
     {
@@ -535,6 +655,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
     init_reaper();
     write_serial_string("Process Reaper is ready\n");
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 7, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
 
     if (BootConfig.is_qemu == 1) pr_warn("XJ380 is running under the QEMU/BOCHS.\n");
 
@@ -559,6 +680,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     // create_user_thread((void *)utsk, NULL, (char *)"test_task2", ugp);
 
 
+    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7, {0x00, 0xa2, 0xe8}); // 全都好了来一下
     enable_scheduler();
     open_interrupt;
     no_interrupt = false;
