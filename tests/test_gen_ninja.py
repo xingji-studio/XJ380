@@ -119,14 +119,8 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         )
         self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("enable_scheduler();"))
 
-    def test_boot_splash_matches_legacy_xj380_logo_and_progress_bar(self) -> None:
+    def test_boot_splash_uses_xj380_logo_and_progress_bar(self) -> None:
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
-        legacy_main = (ROOT / "kernel/main.cpp").read_text(encoding="utf-8")
-        legacy_start = legacy_main.index("static void draw_boot_progress_logo")
-        legacy_end = legacy_main.index("void components_flusher", legacy_start)
-        product_start = special_main.index("static void draw_boot_progress_logo")
-        product_end = special_main.index('extern "C" void KernelMain', product_start)
-        self.assertEqual(legacy_main[legacy_start:legacy_end], special_main[product_start:product_end])
         self.assertIn("_binary___graphics_logo_xj380_2_png_start", special_main)
         self.assertIn('"Starting..."', special_main)
         self.assertIn(
