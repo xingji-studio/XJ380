@@ -322,6 +322,9 @@ int do_xapi_Input(char *str, size_t capacity, uint64_t flags)
                 scheduler_yield();
             }
             size_t input_len = p_xapi_strnlen(front_p->xtttp_stc->input, sizeof(front_p->xtttp_stc->input) - 1);
+            while (input_len > 0 && (front_p->xtttp_stc->input[input_len - 1] == '\n' ||
+                                     front_p->xtttp_stc->input[input_len - 1] == '\r'))
+                input_len--;
             front_p->xtttp_stc->input[input_len] = '\0';
             if (input_len >= capacity) input_len = capacity - 1;
             bool copied = copy_to_user_pagedir(xapi_current_pagedir(), str, front_p->xtttp_stc->input, input_len);

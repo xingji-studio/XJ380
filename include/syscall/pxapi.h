@@ -292,7 +292,7 @@ typedef struct
 
 // Proto (XAPI Edition)
 void do_xapi_Output(char *str);
-void do_xapi_Input(char *str);
+int  do_xapi_Input(char *str, size_t capacity, uint64_t flags);
 char do_xapi_Getch();
 void do_xapi_Endline();
 void do_xapi_Printline(char *str);

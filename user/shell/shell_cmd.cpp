@@ -427,29 +427,16 @@ void check_command()
     {
         if (check_dir_com(input_buf) == 1)
         {
-            char runfile_path[256];
-            memset(runfile_path, 0, sizeof(runfile_path));
-            strcat(runfile_path, current_path);
-            strcat(runfile_path, "/");
-            strcat(runfile_path, input_buf);
-            normalize_path(runfile_path);
             should_paint_prompt = false;
-            int status = 0;
-            uint64_t pid = fork();
-            if ((int64_t)pid < 0)
+            int pid = run_external_command(cmd, args);
+            if (pid <= 0)
             {
                 should_paint_prompt = true;
-                print_to_console_zh(shell_tr("run：启动进程失败", "run: failed to start process"));
-            }
-            else if (pid == 0)
-            {
-                char *run_argv[] = {runfile_path, NULL};
-                xapi_Execve(runfile_path, run_argv, NULL);
-                exit(127);
             }
             else
             {
-                waitpid((int)pid, &status, 0);
+                shell_running_external_pid = pid;
+                shell_prompt_pending = true;
             }
         }
         else if (check_dir_com(cmd) == 2)
