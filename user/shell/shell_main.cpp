@@ -132,7 +132,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     xapi_RefreshWindow(handle);
     while (1)
     {
-        terminal_child_flush_input_if_requested();
+        if (shell_prompt_pending) { terminal_child_flush_input_if_requested(); }
 
         // 主循环中检查并刷新缓冲区
         if (p_chbuffer) { flush_buffer(); }

@@ -49,6 +49,7 @@ static constexpr uint32_t POWER_CONFIRM_OK_X1  = 238;
 static constexpr uint32_t POWER_CONFIRM_OK_X2  = 328;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y1 = 100;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y2 = 126;
+static constexpr uint64_t XAPI_WAIT_POLL_NS     = 1000000ULL;
 
 
 uint64_t do_xapi_GetTime()
@@ -104,7 +105,7 @@ void p_xapi_output_kernel(const char *str)
             while (true)
             {
                 if (front_p->xtttp_stc->output_lock) break;
-                scheduler_yield();
+                scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
             }
             memset(front_p->xtttp_stc->output, 0, sizeof(front_p->xtttp_stc->output));
             return;
@@ -280,7 +281,7 @@ int do_xapi_Input(char *str, size_t capacity, uint64_t flags)
                 uint8_t value = get_keyboard_input();
                 if (value == 0)
                 {
-                    scheduler_yield();
+                    scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
                     continue;
                 }
                 if (value == '\b')
@@ -319,7 +320,7 @@ int do_xapi_Input(char *str, size_t capacity, uint64_t flags)
             while (true)
             {
                 if (front_p->xtttp_stc->input_lock) break;
-                scheduler_yield();
+                scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
             }
             size_t input_len = p_xapi_strnlen(front_p->xtttp_stc->input, sizeof(front_p->xtttp_stc->input) - 1);
             while (input_len > 0 && (front_p->xtttp_stc->input[input_len - 1] == '\n' ||
@@ -356,7 +357,7 @@ char do_xapi_Getch()
             while (true)
             {
                 if (!front_p->xtttp_stc->wait_for_getch) break;
-                scheduler_yield();
+                scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
             }
             // found it!
             return front_p->xtttp_stc->char_for_getch;
@@ -779,7 +780,7 @@ static bool xapi_confirm_power_action(uint64_t action)
         {
             break;
         }
-        scheduler_yield();
+        scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
     }
     close_interrupt;
 
