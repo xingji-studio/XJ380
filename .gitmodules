@@ -1,3 +1,6 @@
 [submodule "frameworks/StardustUI"]
 	path = frameworks/StardustUI
 	url = https://github.com/xingji-studio/StardustUI.git
+[submodule "OpenXJ380"]
+	path = OpenXJ380
+	url = https://github.com/xingji-studio/OpenXJ380

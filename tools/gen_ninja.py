@@ -9,6 +9,7 @@ instead of hand-editing build.ninja, because build.ninja is regenerated.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build.ninja"
+KERNEL_PROVIDER_CONFIG = ROOT / "tools/kernel_provider.json"
 
 # Keep generated Ninja output easy to scan with colored progress labels.
 LOG_RESET = "\033[0m"
@@ -216,6 +218,73 @@ def find_files(base: str, suffixes: tuple[str, ...], *, max_depth: int | None = 
     return sorted(out)
 
 
+def load_kernel_provider_config() -> dict[str, object]:
+    try:
+        config = json.loads(KERNEL_PROVIDER_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"cannot load tools/kernel_provider.json: {error}") from error
+    if config.get("schema") != 1:
+        raise SystemExit("unsupported OpenXJ380 provider schema")
+    return config
+
+
+def collect_openxj380_sources() -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    config = load_kernel_provider_config()
+    provider_base = str(config.get("provider_base", "OpenXJ380")).strip("/")
+    provider_roots = config.get("provider_roots")
+    provider_excludes = config.get("provider_excludes")
+    local_overrides = config.get("local_overrides")
+    if not isinstance(provider_roots, list) or not all(isinstance(item, str) for item in provider_roots):
+        raise SystemExit("kernel provider_roots must be a string list")
+    if not isinstance(provider_excludes, list) or not all(isinstance(item, str) for item in provider_excludes):
+        raise SystemExit("kernel provider_excludes must be a string list")
+    if not isinstance(local_overrides, list) or not all(isinstance(item, str) for item in local_overrides):
+        raise SystemExit("kernel local_overrides must be a string list")
+
+    excluded_files: set[str] = set()
+    excluded_prefixes: list[str] = []
+    for item in provider_excludes:
+        provider_path = f"{provider_base}/{item.strip('/')}"
+        if (ROOT / provider_path).is_dir() or item.endswith("/"):
+            excluded_prefixes.append(provider_path.rstrip("/") + "/")
+        else:
+            excluded_files.add(provider_path)
+
+    sources: dict[str, list[Path]] = {suffix: [] for suffix in (".asm", ".S", ".c", ".cpp")}
+    for provider_root in provider_roots:
+        for suffix in sources:
+            for source in find_files(f"{provider_base}/{provider_root}", (suffix,)):
+                relative = source.relative_to(ROOT).as_posix()
+                if relative in excluded_files or any(relative.startswith(prefix) for prefix in excluded_prefixes):
+                    continue
+                sources[suffix].append(source)
+    for override in local_overrides:
+        source = ROOT / override
+        if not source.is_file() or source.suffix not in sources:
+            raise SystemExit(f"invalid kernel provider override: {override}")
+        sources[source.suffix].append(source)
+    return tuple(sorted(sources[suffix]) for suffix in (".asm", ".S", ".c", ".cpp"))
+
+
+def collect_graphics_module_sources() -> list[Path]:
+    config = load_kernel_provider_config()
+    product_roots = config.get("product_roots")
+    product_sources = config.get("product_sources")
+    if not isinstance(product_roots, list) or not all(isinstance(item, str) for item in product_roots):
+        raise SystemExit("kernel product_roots must be a string list")
+    if not isinstance(product_sources, list) or not all(isinstance(item, str) for item in product_sources):
+        raise SystemExit("kernel product_sources must be a string list")
+    sources: list[Path] = []
+    for product_root in product_roots:
+        sources.extend(find_files(product_root, (".cpp",)))
+    for item in product_sources:
+        source = ROOT / item
+        if not source.is_file() or source.suffix != ".cpp":
+            raise SystemExit(f"invalid graphics module source: {item}")
+        sources.append(source)
+    return sorted(set(sources))
+
+
 def headers(*bases: str) -> list[Path]:
     """Collect headers for implicit dependencies on generated object edges.
 
@@ -334,9 +403,9 @@ def root_objects(
     """Emit kernel/root object build edges and return their object paths."""
     # Root objects use the same source lists emitted in the generated FILES
     # section, so the readable list and the real build graph cannot drift.
-    n.comment("ROOT OBJECTS - kernel, built-in drivers, graphics, font, lib, optional built-in xhci")
+    n.comment("ROOT OBJECTS - OpenXJ380 kernel, built-in drivers, lib, and optional built-in xhci")
     config = Path("kernel/build_config.h")
-    settings = Path("kernel/build_settings.h")
+    settings = Path("OpenXJ380/kernel/build_settings.h")
     objs: list[Path] = []
     for src in nasm_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
@@ -352,7 +421,8 @@ def root_objects(
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        n.build(obj, "root_cxx", src, implicit=[settings, config])
+        rule = "special_cxx" if src.relative_to(ROOT).parts[0] == "special" else "root_cxx"
+        n.build(obj, rule, src, implicit=[settings, config])
         objs.append(obj)
     return objs
 
@@ -946,6 +1016,24 @@ def kmods(n: Ninja) -> list[Path]:
         xhci_objs.append(obj)
     n.build("out/xhci.sys", "kmod_link", xhci_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"})
     targets.append(Path("out/xhci.sys"))
+
+    n.comment("KMOD: XJ380 graphics and windowing product layer")
+    graphics_sources = collect_graphics_module_sources()
+    graphics_objs: list[Path] = []
+    for source in sorted(graphics_sources):
+        obj = Path("out/kmod/graphics") / source.relative_to(ROOT).with_suffix(".o")
+        n.build(obj, "graphics_kmod_cxx", source)
+        graphics_objs.append(obj)
+    graphics_font = Path("out/kmod/graphics/hankaku.o")
+    n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
+    graphics_objs.append(graphics_font)
+    n.build(
+        "out/graphics.sys",
+        "kmod_link",
+        graphics_objs,
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"},
+    )
+    targets.append(Path("out/graphics.sys"))
     return targets
 
 
@@ -1096,30 +1184,29 @@ def main() -> None:
     n.comment("FILES - generated source and header discovery lists")
     # These root lists intentionally feed both the readable FILES section and
     # root_objects(); one scan owns both display and build behavior.
-    root_source_roots = ["kernel", "driver", "graphics", "font", "lib"]
-    nasm_files: list[Path] = []
-    asm_files: list[Path] = []
-    c_files: list[Path] = []
-    cpp_files: list[Path] = []
-    for base in root_source_roots:
-        nasm_files.extend(find_files(base, (".asm",)))
-        asm_files.extend(find_files(base, (".S",)))
-        c_files.extend(find_files(base, (".c",)))
-        cpp_files.extend(find_files(base, (".cpp",)))
+    provider_config = load_kernel_provider_config()
+    provider_base = str(provider_config.get("provider_base", "OpenXJ380")).strip("/")
+    root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
+    root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
+    nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()
     if builtin_xhci:
-        cpp_files.extend(find_files("kmod/xhci", (".cpp",)))
+        provider_xhci = f"{provider_base}/kmod/xhci"
+        cpp_files.extend(find_files(provider_xhci, (".cpp",)))
+        root_source_roots.append(provider_xhci)
     xapi_sources = sorted(
         p
         for p in find_files("user/xapi", (".cpp", ".S"))
         if p.name not in ("start.cpp", "constart.cpp")
     )
     n.var("BUILTIN_XHCI", "1" if builtin_xhci else "0")
+    n.var("KERNEL_PROVIDER", "OpenXJ380")
+    n.var("OPENXJ380_CLEAR_RUN", os.environ.get("OPENXJ380CONFIG_CLEAR_RUN", "0"))
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
     n.var_list("C_FILES", c_files)
     n.var_list("CPP_FILES", cpp_files)
-    n.var_list("HEADER_FILES", headers("include"))
+    n.var_list("HEADER_FILES", headers("OpenXJ380/include", "include"))
     n.var_list("XAPI_SOURCES", xapi_sources)
     n.var_list("XAPI_HEADERS", headers("user/xapi/include"))
     n.var_list("USER_HEADERS", headers("user/include"))
@@ -1141,8 +1228,11 @@ def main() -> None:
     n.var("RUST_DIAGNOSTIC_COLOR", rust_diagnostic_color_flag())
     n.var("NASM_FLAGS", "-f elf64 -DX86_64_TARGET -DUEFI")
     n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
-    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./include -MMD -MP")
-    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra)
+    # The provider kernel is always compiled with its headless/quiet feature switch.
+    kernel_clear_run_define = " -DOPENXJ380CONFIG_CLEAR_RUN"
+    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define)
+    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + kernel_clear_run_define)
+    n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra)
     n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR -g -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar")
     n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./include -Wno-write-strings -MMD -MP")
     n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG -C debuginfo=2 -C overflow-checks=off")
@@ -1164,6 +1254,7 @@ def main() -> None:
     n.var("asm_flags", "$ASM_FLAGS")
     n.var("c_flags", "$C_FLAGS")
     n.var("cpp_flags", "$CPP_FLAGS")
+    n.var("special_cpp_flags", "$SPECIAL_CPP_FLAGS")
     n.var("boot_c_flags", "$BOOT_C_FLAGS")
     n.var("user_cflags", "$USER_CFLAGS")
     n.var("rust_user_flags", "$RUST_FLAGS")
@@ -1207,12 +1298,13 @@ def main() -> None:
     n.rule("root_as", "mkdir -p $$(dirname $out) && $cc -mcmodel=large $asm_flags -MF $out.d -c $in -o $out", log_desc("ASM", "$in -> $out"), depfile="$out.d")
     n.rule("root_cc", "mkdir -p $$(dirname $out) && $cc -fno-pic -fno-pie -mcmodel=large $c_flags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("root_cxx", "mkdir -p $$(dirname $out) && $cxx -fno-pic -fno-pie -mcmodel=large $cpp_flags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
+    n.rule("special_cxx", "mkdir -p $$(dirname $out) && $cxx -fno-pic -fno-pie -mcmodel=large $special_cpp_flags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("gen_config", "tmp=$out.tmp; { echo '#pragma once'; echo '#define CONFIG_KERNEL_BUSYBOX_ALIASES '$${KERNEL_BUSYBOX_ALIASES:-1}; echo '#define CONFIG_KERNEL_BUILTIN_XHCI '$${BUILTIN_XHCI:-1}; } > $$tmp; if ! cmp -s $$tmp $out; then mv $$tmp $out; else rm -f $$tmp; fi", log_desc("GEN", "$out"))
     n.rule("boot", "mkdir -p $$(dirname $out) && x86_64-w64-mingw32-gcc $boot_c_flags -o $out boot/bootx64.c boot/bootlib.c", log_desc("BOOT", "$out"))
     n.rule("objcopy_bin", "mkdir -p $$(dirname $out) && $objc -I binary -O elf64-x86-64 $bin_input $out", log_desc("OBJCOPY", "$bin_input"))
     n.rule(
         "kernel_link",
-        "$ld -z muldefs -T linker.ld --static --wrap=malloc --wrap=calloc --wrap=realloc --wrap=aligned_alloc "
+        "$ld -z muldefs -T OpenXJ380/linker.ld --static --wrap=malloc --wrap=calloc --wrap=realloc --wrap=aligned_alloc "
         "-o $out $in",
         log_desc("LD", "$out"),
     )
@@ -1237,6 +1329,7 @@ def main() -> None:
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("kmod_e1000_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("kmod_xhci_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./kmod/xhci -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("netserver_cc", "mkdir -p $$(dirname $out) && $cc $netserver_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in"), depfile="$out.d")
     n.rule("netserver_cxx", "mkdir -p $$(dirname $out) && $cxx $netserver_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("kmod_link", "$cxx -shared $in $ldflags -o $out", log_desc("LD", "$out"))
@@ -1262,7 +1355,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/ninja_build.py"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1275,7 +1368,7 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "always_refresh_manifest"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json", "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
     )
@@ -1292,7 +1385,26 @@ def main() -> None:
         "graphics/logo/xj380_2.png",
         variables={"bin_input": "./graphics/logo/xj380_2.png"},
     )
-    n.build("out/kernel.krl", "kernel_link", kernel_objs + [Path("font/hankaku.o"), Path("graphics/logo/xj380_2.o"), Path("liballoc-x86_64.a")], implicit=["linker.ld"])
+    kernel_draw_obj       = Path("out/special/graphics_draw.o")
+    kernel_draw_sheet_obj = Path("out/special/graphics_draw_sheet.o")
+    kernel_font_obj       = Path("out/special/font.o")
+    n.build(kernel_draw_obj, "graphics_kmod_cxx", "graphics/draw.cpp")
+    n.build(kernel_draw_sheet_obj, "graphics_kmod_cxx", "graphics/draw_sheet.cpp")
+    n.build(kernel_font_obj, "graphics_kmod_cxx", "font/font.cpp")
+    n.build(
+        "out/kernel.krl",
+        "kernel_link",
+        kernel_objs
+        + [
+            kernel_draw_obj,
+            kernel_draw_sheet_obj,
+            kernel_font_obj,
+            Path("font/hankaku.o"),
+            Path("graphics/logo/xj380_2.o"),
+            Path("liballoc-x86_64.a"),
+        ],
+        implicit=["OpenXJ380/linker.ld"],
+    )
 
     n.comment("USERLAND, KMODS, AND STARDUSTUI - first-class ELF/module outputs")
     core_objs, start_obj, constart_obj, xapi_liballoc = xapi(n)

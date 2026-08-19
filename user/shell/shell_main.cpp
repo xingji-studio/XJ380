@@ -132,6 +132,8 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     xapi_RefreshWindow(handle);
     while (1)
     {
+        if (shell_prompt_pending) { terminal_child_flush_input_if_requested(); }
+
         // 主循环中检查并刷新缓冲区
         if (p_chbuffer) { flush_buffer(); }
 
@@ -146,6 +148,8 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
             xapi_RefreshWindow(handle);
             terminal_app_mark_finish_output();
         }
+
+        poll_external_command_prompt();
 
         update_terminal_cursor_blink(16);
         xapi_Sleep(16);

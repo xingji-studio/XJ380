@@ -2,6 +2,8 @@
 #include <atom_queue.h>
 #include <dlinker.h>
 #include <graphics/components/text_input_box.h>
+#include <openxj380/config.h>
+#include <openxj380/socket.h>
 #include <syscall/syscall.h>
 extern mouse_dec ms_dec;
 
@@ -21,6 +23,37 @@ static uint8_t kb_ps2_pressed_values[2][128];
 static uint8_t kb_usb_pressed_values[256];
 extern uint8_t keyboard_code[256];
 extern uint8_t keyboard_code1[256];
+
+static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, uint8_t raw_scancode,
+                                            uint8_t make_code, uint8_t value, bool extended, bool pressed)
+{
+#if !OPENXJ380_INPUT_OUTPUT_DISABLED
+    OpenXJ380KeyboardInterruptInfo event = {};
+    event.regs = regs_ptr;
+    event.error_code = error_code;
+    event.source = OPENXJ380_INPUT_SOURCE_PS2;
+    event.raw_scancode = raw_scancode;
+    event.make_code = make_code;
+    event.value = value;
+    event.message_type = (uint8_t)(pressed ? MSG_KEYDOWN : MSG_KEYUP);
+    event.extended = extended ? 1 : 0;
+    event.pressed = pressed ? 1 : 0;
+    event.shift = kb_fifo.shift ? 1 : 0;
+    event.ctrl = kb_fifo.ctrl ? 1 : 0;
+    event.alt = kb_fifo.alt ? 1 : 0;
+    event.win = kb_fifo.win ? 1 : 0;
+    event.caps = kb_fifo.caps ? 1 : 0;
+    OpenXJ380Socket_KeyboardInterrupt(&event);
+#else
+    (void)regs_ptr;
+    (void)error_code;
+    (void)raw_scancode;
+    (void)make_code;
+    (void)value;
+    (void)extended;
+    (void)pressed;
+#endif
+}
 
 #define KB_USB_REPEAT_SLOTS 6
 #define KB_USB_REPEAT_DELAY_NS 500000000ULL
@@ -440,6 +473,28 @@ static keyboard_global_shortcut_key keyboard_usb_global_shortcut_key(uint8_t usa
     }
 }
 
+extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
+{
+    if (event == NULL) return;
+    if (event->source == OPENXJ380_INPUT_SOURCE_PS2 && event->make_code == 0) return;
+
+    keyboard_prepare_fifo();
+    kb_fifo.shift = event->shift != 0;
+    kb_fifo.ctrl  = event->ctrl != 0;
+    kb_fifo.alt   = event->alt != 0;
+    kb_fifo.win   = event->win != 0;
+    kb_fifo.caps  = event->caps != 0;
+
+    keyboard_global_shortcut_key shortcut = event->source == OPENXJ380_INPUT_SOURCE_USB
+                                                ? keyboard_usb_global_shortcut_key(event->usb_usage)
+                                                : keyboard_ps2_global_shortcut_key(event->make_code,
+                                                                                   event->extended != 0);
+    if (keyboard_handle_global_shortcut_key(shortcut, event->pressed != 0))
+        return;
+
+    keyboard_dispatch_key_message(event->message_type, event->value);
+}
+
 /*
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25， 26, 27, 28,
@@ -473,6 +528,7 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
     if (x == 0xe0)
     {
         kb_e0_prefix = true;
+        keyboard_emit_openxj380_socket(regs_ptr, error_code, x, 0, 0, true, true);
         send_eoi();
         return;
     }
@@ -484,6 +540,7 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
 
     if (keyboard_handle_global_shortcut_key(keyboard_ps2_global_shortcut_key(make_code, extended), pressed))
     {
+        keyboard_emit_openxj380_socket(regs_ptr, error_code, x, make_code, 0, extended, pressed);
         kb_e0_prefix = false;
         send_eoi();
         return;
@@ -525,6 +582,8 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
     );
 
     keyboard_update_modifier_state(make_code, extended, pressed);
+
+    keyboard_emit_openxj380_socket(regs_ptr, error_code, x, make_code, event_value, extended, pressed);
 
     kb_e0_prefix = false;
 
