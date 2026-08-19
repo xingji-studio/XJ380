@@ -1,3 +1,4 @@
+#include "apic/apic.h"
 #include "cpu/fpu.h"
 #include "cpu/fsgsbase.h"
 #include "cpu/lock.h"
@@ -8,6 +9,7 @@
 #include "fs/vfs/anonfs.h"
 #include "smp/smp.h"
 #include "task/pcb.h"
+#include <syscall/syscall.h>
 
 static volatile bool scheduler_started = false;
 extern lock_queue   *pcb_group_queue;
@@ -21,6 +23,7 @@ static constexpr uint64_t EEVDF_MIN_SLICE_NS   = MIN_SLICE * EEVDF_TICK_NS;
 static constexpr uint64_t EEVDF_WAKEUP_CREDIT  = EEVDF_BASE_SLICE_NS;
 static constexpr uint64_t EEVDF_SLEEPER_CREDIT = EEVDF_BASE_SLICE_NS * 2;
 static constexpr uint64_t EEVDF_DEFAULT_WEIGHT = 1024ULL;
+static size_t             next_cpu_hint         = 0;
 static constexpr uint32_t EEVDF_NICE_WEIGHTS[] = {
     88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
     9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
@@ -257,6 +260,12 @@ static inline uint64_t task_virtual_deadline(tcb_t task)
     return task->eevdf_vruntime > (uint64_t)-1 - slice ? (uint64_t)-1 : task->eevdf_vruntime + slice;
 }
 
+static inline void renew_eevdf_request(tcb_t task)
+{
+    if (task == NULL) return;
+    task->eevdf_deadline = task_virtual_deadline(task);
+}
+
 static inline void apply_eevdf_wakeup_credit(tcb_t task, uint64_t base_vruntime)
 {
     if (task == NULL || task->task_level == TASK_IDLE_LEVEL) return;
@@ -266,16 +275,22 @@ static inline void apply_eevdf_wakeup_credit(tcb_t task, uint64_t base_vruntime)
     if (credit > max_credit) credit = max_credit;
 
     uint64_t placed_vruntime = base_vruntime > credit ? base_vruntime - credit : 0;
-    if (task->eevdf_vruntime > placed_vruntime) {
+    if (task->eevdf_vruntime < placed_vruntime) {
+        uint64_t placement_delta = placed_vruntime - task->eevdf_vruntime;
         task->eevdf_vruntime = placed_vruntime;
+        if (task->eevdf_deadline > (uint64_t)-1 - placement_delta) {
+            task->eevdf_deadline = (uint64_t)-1;
+        } else {
+            task->eevdf_deadline += placement_delta;
+        }
     }
-    task->eevdf_deadline = task_virtual_deadline(task);
+    if (task->eevdf_deadline <= task->eevdf_vruntime) renew_eevdf_request(task);
 }
 
 static inline bool wake_sleeping_task(tcb_t task, uint64_t now, uint64_t base_vruntime)
 {
     if (task == NULL) return false;
-    if (task->status == WAIT && task->wakeup_time != 0 && now >= task->wakeup_time) {
+    if ((task->status == WAIT || task->status == FUTEX) && task->wakeup_time != 0 && now >= task->wakeup_time) {
         task->wakeup_time = 0;
         task->status = START;
         apply_eevdf_wakeup_credit(task, base_vruntime);
@@ -292,23 +307,51 @@ static inline bool deadline_before(tcb_t left, tcb_t right)
     return left->eevdf_vruntime < right->eevdf_vruntime;
 }
 
-static void charge_current_eevdf_runtime(tcb_t current, uint64_t runtime_ns)
+static bool charge_current_eevdf_runtime(tcb_t current, uint64_t now)
 {
-    if (current == NULL || current->task_level == TASK_IDLE_LEVEL) return;
-    if (current->status != RUNNING) return;
-    if (runtime_ns == 0) return;
+    if (current == NULL || current->task_level == TASK_IDLE_LEVEL) return false;
+    if (current->status != RUNNING) return false;
+
+    uint64_t last_start = current->eevdf_last_start;
+    current->eevdf_last_start = now;
+    if (last_start == 0 || now <= last_start) return false;
+    uint64_t runtime_ns = now - last_start;
 
     __atomic_fetch_add(&current->cpu_runtime_ns, runtime_ns, __ATOMIC_RELAXED);
     PROCESSOR_INFO *cpu = get_current_cpu();
     if (cpu != NULL) __atomic_fetch_add(&cpu->cpu_runtime_ns, runtime_ns, __ATOMIC_RELAXED);
-    current->eevdf_vruntime += task_vruntime_delta(current, runtime_ns);
-    current->eevdf_deadline = task_virtual_deadline(current);
+
+    uint64_t vruntime_delta = task_vruntime_delta(current, runtime_ns);
+    if (current->eevdf_vruntime > (uint64_t)-1 - vruntime_delta) {
+        current->eevdf_vruntime = (uint64_t)-1;
+    } else {
+        current->eevdf_vruntime += vruntime_delta;
+    }
+
+    if (current->eevdf_deadline != 0 && current->eevdf_vruntime < current->eevdf_deadline) return false;
+    renew_eevdf_request(current);
+    return true;
+}
+
+static inline bool is_eevdf_runnable(tcb_t task, tcb_t current)
+{
+    if (task == NULL || task->task_level == TASK_IDLE_LEVEL) return false;
+    return task == current ? is_current_task_runnable(task) : is_task_schedulable(task, current);
+}
+
+static inline uint64_t weighted_average_step(uint64_t average, uint64_t value, uint64_t weight,
+                                             uint64_t total_weight)
+{
+    // Keep the eligibility average weighted without accumulating vruntime * weight in 64 bits.
+    uint64_t delta = value >= average ? value - average : average - value;
+    uint64_t adjustment = (delta / total_weight) * weight + ((delta % total_weight) * weight) / total_weight;
+    return value >= average ? average + adjustment : average - adjustment;
 }
 
 static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_t now, tcb_t *fallback, tcb_t *idle)
 {
-    uint64_t sum = 0;
-    uint64_t count = 0;
+    uint64_t average = 0;
+    uint64_t total_weight = 0;
     if (fallback != NULL) *fallback = NULL;
     if (idle != NULL) *idle = NULL;
 
@@ -320,22 +363,21 @@ static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_
         if (candidate != current && candidate != NULL && candidate->task_level == TASK_IDLE_LEVEL && idle != NULL) {
             *idle = candidate;
         }
-        if (candidate == current) {
-            if (is_current_task_runnable(candidate)) {
-                sum += candidate->eevdf_vruntime;
-                count++;
+        if (is_eevdf_runnable(candidate, current)) {
+            uint64_t weight = task_sched_weight(candidate);
+            uint64_t new_total_weight = total_weight + weight;
+            if (total_weight == 0) {
+                average = candidate->eevdf_vruntime;
+            } else {
+                average = weighted_average_step(average, candidate->eevdf_vruntime, weight, new_total_weight);
             }
-        } else if (is_task_schedulable(candidate, current)) {
-            sum += candidate->eevdf_vruntime;
-            count++;
-            if (fallback != NULL && deadline_before(candidate, *fallback)) {
-                *fallback = candidate;
-            }
+            total_weight = new_total_weight;
+            if (fallback != NULL && deadline_before(candidate, *fallback)) *fallback = candidate;
         }
         node = node->next;
     }
 
-    return count == 0 ? 0 : sum / count;
+    return total_weight == 0 ? 0 : average;
 }
 
 static void init_task_eevdf_entity(tcb_t task, uint64_t base_vruntime, uint64_t now)
@@ -343,8 +385,9 @@ static void init_task_eevdf_entity(tcb_t task, uint64_t base_vruntime, uint64_t 
     if (task == NULL) return;
     uint64_t slice = task_sched_slice(task);
     task->eevdf_slice = slice;
-    task->eevdf_vruntime = base_vruntime > EEVDF_WAKEUP_CREDIT ? base_vruntime - EEVDF_WAKEUP_CREDIT : 0;
-    task->eevdf_deadline = task_virtual_deadline(task);
+    uint64_t credit = task_vruntime_delta(task, EEVDF_WAKEUP_CREDIT);
+    task->eevdf_vruntime = base_vruntime > credit ? base_vruntime - credit : 0;
+    renew_eevdf_request(task);
     task->eevdf_last_start = now;
 }
 
@@ -359,56 +402,96 @@ static void mark_task_dispatched(tcb_t task, uint64_t now)
     if (task->eevdf_slice < EEVDF_MIN_SLICE_NS) {
         task->eevdf_slice = EEVDF_BASE_SLICE_NS;
     }
-    if (task->eevdf_deadline == 0) {
-        task->eevdf_deadline = task_virtual_deadline(task);
-    }
+    if (task->eevdf_deadline == 0) renew_eevdf_request(task);
     task->eevdf_last_start = now;
 }
 
-tcb_t select_next_task_safe()
-{
-    struct PROCESSOR_INFO *cpu = get_current_cpu();
-    lock_queue *queue = cpu->scheduler_queue;
-    
-    if (queue == NULL || queue->size == 0) {
-        return NULL;
-    }
+static uint64_t java_debug_last_ns = 0;
 
-    spin_lock(&queue->lock);
-    
+static void debug_java_runqueue_locked(PROCESSOR_INFO *cpu, uint64_t now)
+{
+    if (cpu == NULL || cpu->scheduler_queue == NULL) return;
+
+    bool has_java = false;
+    queue_foreach(cpu->scheduler_queue, node)
+    {
+        tcb_t task = (tcb_t)node->data;
+        if (task != NULL && strstr(task->name, "java") != NULL)
+        {
+            has_java = true;
+            break;
+        }
+    }
+    if (!has_java) return;
+
+    uint64_t last = __atomic_load_n(&java_debug_last_ns, __ATOMIC_RELAXED);
+    if (now - last < 1000000000ULL ||
+        !__atomic_compare_exchange_n(&java_debug_last_ns, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+
+    tcb_t current = cpu->current_task;
+    write_serial_fmt("[DEBUG-java-hang] runqueue cpu=%llu current=%s/%llu status=%d\n",
+                     (unsigned long long)cpu->processor_id,
+                     current != NULL ? current->name : "?",
+                     (unsigned long long)(current != NULL ? current->tid : 0),
+                     current != NULL ? current->status : -1);
+    size_t shown = 0;
+    queue_foreach(cpu->scheduler_queue, node)
+    {
+        tcb_t task = (tcb_t)node->data;
+        if (task == NULL || strstr(task->name, "java") == NULL) continue;
+        write_serial_fmt("[DEBUG-java-hang] task tid=%llu status=%d vruntime=%llu deadline=%llu last=%llu\n",
+                         (unsigned long long)task->tid,
+                         task->status,
+                         (unsigned long long)task->eevdf_vruntime,
+                         (unsigned long long)task->eevdf_deadline,
+                         (unsigned long long)task->eevdf_last_start);
+        if (++shown == 32) break;
+    }
+}
+
+static tcb_t select_next_task_locked(PROCESSOR_INFO *cpu)
+{
+    if (cpu == NULL) return NULL;
+
+    lock_queue *queue = cpu->scheduler_queue;
+    if (queue == NULL || queue->head == NULL) return NULL;
+
     tcb_t current = get_current_task();
     uint64_t now = nanoTime();
+    debug_java_runqueue_locked(cpu, now);
     wake_sleeping_task(current, now, current != NULL ? current->eevdf_vruntime : 0);
-    if (queue->head == NULL) {
-        spin_unlock(&queue->lock);
-        return NULL;
-    }
 
     tcb_t fallback = NULL;
     tcb_t idle = NULL;
     const uint64_t avg_vruntime = queue_average_vruntime(queue, current, now, &fallback, &idle);
     tcb_t best = NULL;
 
-    if (fallback != NULL && fallback->eevdf_vruntime <= avg_vruntime) {
-        best = fallback;
-    }
-
-    if (best == NULL && fallback != NULL) {
-        lock_node *node = queue->head;
-        while (node != NULL) {
-            tcb_t candidate = (tcb_t)node->data;
-            if (is_task_schedulable(candidate, current) && candidate->eevdf_vruntime <= avg_vruntime &&
-                deadline_before(candidate, best)) {
-                    best = candidate;
-            }
-            node = node->next;
+    lock_node *node = queue->head;
+    while (node != NULL) {
+        tcb_t candidate = (tcb_t)node->data;
+        if (is_eevdf_runnable(candidate, current) && candidate->eevdf_vruntime <= avg_vruntime &&
+            deadline_before(candidate, best)) {
+            best = candidate;
         }
+        node = node->next;
     }
 
     if (best == NULL) best = fallback;
 
     tcb_t result = best != NULL ? best : (is_current_task_runnable(current) ? current : idle);
     if (result != NULL) mark_task_dispatched(result, now);
+    return result;
+}
+
+tcb_t select_next_task_safe()
+{
+    PROCESSOR_INFO *cpu = get_current_cpu();
+    lock_queue *queue = cpu != NULL ? cpu->scheduler_queue : NULL;
+    if (queue == NULL) return NULL;
+
+    spin_lock(&queue->lock);
+    tcb_t result = select_next_task_locked(cpu);
     spin_unlock(&queue->lock);
     return result;
 }
@@ -430,15 +513,18 @@ tcb_t select_next_task()
 }
 
 extern pcb_t kernel_group;
-extern "C" registers_t *timer_handle(registers_t *reg)
+static registers_t *scheduler_interrupt_handle(registers_t *reg, bool timer_tick)
 {
-    // send_eoi();
     if (!scheduler_is_enabled()) {
         send_eoi();
-        return reg; 
+        return reg;
     }
 
-    anonfs_timerfd_check_wakeup();
+    if (timer_tick)
+    {
+        anonfs_timerfd_check_wakeup();
+        syscall_itimer_tick();
+    }
 
     tcb_t current = get_current_task();
     if (current == NULL) {
@@ -448,19 +534,35 @@ extern "C" registers_t *timer_handle(registers_t *reg)
 
     PROCESSOR_INFO *cpu = get_current_cpu();
     if (likely(current->status == RUNNING && current->task_level != TASK_IDLE_LEVEL)) {
-        cpu->scheduler_ticks++;
-        charge_current_eevdf_runtime(current, EEVDF_TICK_NS);
-        if (cpu->scheduler_ticks < TIME_SLICE) {
-            send_eoi();
-            return reg;
+        uint64_t now = nanoTime();
+        bool request_expired = charge_current_eevdf_runtime(current, now);
+        if (timer_tick)
+        {
+            cpu->scheduler_ticks++;
+            if (!request_expired && cpu->scheduler_ticks < TIME_SLICE)
+            {
+                send_eoi();
+                return reg;
+            }
         }
     } else {
         cpu->scheduler_ticks = 0;
     }
 
-    tcb_t best = select_next_task();
+    lock_queue *queue = cpu->scheduler_queue;
+    if (queue == NULL) {
+        cpu->scheduler_ticks = 0;
+        send_eoi();
+        return reg;
+    }
+
+    // Selection and current_task publication form one runqueue transaction.
+    // A reaper holding the same lock can then distinguish queued from on-CPU tasks.
+    spin_lock(&queue->lock);
+    tcb_t best = select_next_task_locked(cpu);
     if (best == NULL || best == current) {
         cpu->scheduler_ticks = 0;
+        spin_unlock(&queue->lock);
         send_eoi();
         return reg;
     }
@@ -501,8 +603,19 @@ extern "C" registers_t *timer_handle(registers_t *reg)
         
         enable_scheduler();
     }
+    spin_unlock(&queue->lock);
     send_eoi();
     return reg;
+}
+
+extern "C" registers_t *timer_handle(registers_t *reg)
+{
+    return scheduler_interrupt_handle(reg, true);
+}
+
+extern "C" registers_t *c_ipi_reschedule_handler(registers_t *reg)
+{
+    return scheduler_interrupt_handle(reg, false);
 }
 
 void scheduler_yield()
@@ -544,22 +657,46 @@ void scheduler_wake_task(tcb_t task)
 {
     if (task == NULL || (task->status != WAIT && task->status != FUTEX)) return;
 
-    uint64_t base_vruntime = 0;
-    tcb_t current = get_current_task();
-    if (current != NULL && current->task_level != TASK_IDLE_LEVEL) {
-        base_vruntime = current->eevdf_vruntime;
+    PROCESSOR_INFO *target_cpu = task->cpu_id < get_cpu_num() ? get_cpu(task->cpu_id) : NULL;
+    lock_queue *target_queue = target_cpu != NULL ? target_cpu->scheduler_queue : NULL;
+    if (target_queue == NULL) {
+        task->wakeup_time = 0;
+        task->status = START;
+        return;
     }
 
+    spin_lock(&target_queue->lock);
+    if (task->status != WAIT && task->status != FUTEX) {
+        spin_unlock(&target_queue->lock);
+        return;
+    }
+
+    // Per-CPU run queues have independent vruntime timelines. A cross-CPU
+    // wakeup must use the target queue's timeline, not the waker's vruntime.
+    uint64_t base_vruntime = queue_average_vruntime(target_queue, NULL, nanoTime(), NULL, NULL);
     task->wakeup_time = 0;
     task->status = START;
     apply_eevdf_wakeup_credit(task, base_vruntime);
+    tcb_t current = target_cpu->current_task;
+    bool should_reschedule =
+        current == NULL || current->task_level == TASK_IDLE_LEVEL || deadline_before(task, current);
+    if (should_reschedule)
+    {
+        __atomic_store_n(&target_cpu->scheduler_ticks, TIME_SLICE, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&target_queue->lock);
+
+    if (should_reschedule && target_cpu != get_current_cpu())
+    {
+        lapic_send_fixed_ipi(target_cpu->lapic_id, LAPIC_RESCHEDULE_VECTOR);
+    }
 }
 EXPORT_SYMBOL(scheduler_wake_task);
 
 void scheduler_reweight_task(tcb_t task)
 {
     if (task == NULL || task->task_level == TASK_IDLE_LEVEL) return;
-    task->eevdf_deadline = task_virtual_deadline(task);
+    renew_eevdf_request(task);
 }
 
 void debug_sched_queue(lock_queue *q)
@@ -575,6 +712,28 @@ void debug_sched_queue(lock_queue *q)
     }
     write_serial_string("\n");
     spin_unlock(&q->lock);
+}
+
+static size_t scheduler_runnable_load(PROCESSOR_INFO *cpu)
+{
+    if (cpu == NULL || cpu->scheduler_queue == NULL) return (size_t)-1;
+
+    size_t runnable = 0;
+    spin_lock(&cpu->scheduler_queue->lock);
+    queue_foreach(cpu->scheduler_queue, node)
+    {
+        tcb_t task = (tcb_t)node->data;
+        if (task == cpu->current_task)
+        {
+            if (is_current_task_runnable(task) && task->task_level != TASK_IDLE_LEVEL) runnable++;
+        }
+        else if (is_task_schedulable(task, cpu->current_task))
+        {
+            runnable++;
+        }
+    }
+    spin_unlock(&cpu->scheduler_queue->lock);
+    return runnable;
 }
 
 size_t add_task(tcb_t new_task)
@@ -604,16 +763,25 @@ size_t add_task(tcb_t new_task)
 
     if (min_cpu == NULL || min_cpu->scheduler_queue == NULL)
     {
-        for (size_t i = 0; i < get_cpu_num(); i++)
+        size_t cpu_count = get_cpu_num();
+        size_t best_load = (size_t)-1;
+        size_t start_cpu = cpu_count != 0 ? next_cpu_hint % cpu_count : 0;
+        for (size_t offset = 0; offset < cpu_count; offset++)
         {
+            size_t i = (start_cpu + offset) % cpu_count;
             struct PROCESSOR_INFO *candidate = get_cpu(i);
             if (candidate == NULL || candidate->scheduler_queue == NULL) continue;
-            if (min_cpu == NULL || candidate->scheduler_queue->size < min_cpu->scheduler_queue->size)
+            size_t load = scheduler_runnable_load(candidate);
+            if (min_cpu == NULL || load < best_load)
             {
                 min_cpu = candidate;
                 min_cpu_index = i;
+                best_load = load;
+                if (load == 0) break;
             }
         }
+        if (cpu_count != 0 && min_cpu_index != TASK_CPU_UNASSIGNED)
+            next_cpu_hint = (min_cpu_index + 1) % cpu_count;
     }
 
     if (min_cpu == NULL || min_cpu_index == TASK_CPU_UNASSIGNED)
@@ -625,15 +793,13 @@ size_t add_task(tcb_t new_task)
     if (uses_user_address_space && new_task->parent_group->home_cpu == TASK_CPU_UNASSIGNED)
     {
         new_task->parent_group->home_cpu = min_cpu_index;
-        write_serial_fmt("[DEBUG-mm-affinity] pid=%llu process=%s cpu=%llu queue=%llu\n",
-                         (unsigned long long)new_task->parent_group->pid,
-                         new_task->parent_group->name,
-                         (unsigned long long)min_cpu_index,
-                         (unsigned long long)min_cpu->scheduler_queue->size);
     }
-	    
+
     uint64_t now = nanoTime();
-    init_task_eevdf_entity(new_task, queue_average_vruntime(min_cpu->scheduler_queue, NULL, now, NULL, NULL), now);
+    spin_lock(&min_cpu->scheduler_queue->lock);
+    uint64_t base_vruntime = queue_average_vruntime(min_cpu->scheduler_queue, NULL, now, NULL, NULL);
+    spin_unlock(&min_cpu->scheduler_queue->lock);
+    init_task_eevdf_entity(new_task, base_vruntime, now);
     new_task->cpu_id      = min_cpu_index;
     new_task->queue_index = queue_enqueue_ref(min_cpu->scheduler_queue, new_task, &new_task->sched_node);
 
@@ -675,4 +841,51 @@ void remove_task(tcb_t task) {
     }
 
     spin_unlock(&scheduler_lock);
+}
+
+bool scheduler_detach_process(pcb_t process)
+{
+    if (process == NULL) return false;
+
+    spin_lock(&scheduler_lock);
+    process->status = DEATH;
+
+    // First establish that no thread from this address space is current. Once
+    // the process is DEATH, a later selection cannot make one current.
+    for (size_t i = 0; i < get_cpu_num(); i++) {
+        PROCESSOR_INFO *cpu = get_cpu(i);
+        lock_queue *queue = cpu != NULL ? cpu->scheduler_queue : NULL;
+        if (queue == NULL) continue;
+
+        spin_lock(&queue->lock);
+        tcb_t current = cpu->current_task;
+        if (current != NULL && current->parent_group == process) {
+            spin_unlock(&queue->lock);
+            spin_unlock(&scheduler_lock);
+            return false;
+        }
+        spin_unlock(&queue->lock);
+    }
+
+    for (size_t i = 0; i < get_cpu_num(); i++) {
+        PROCESSOR_INFO *cpu = get_cpu(i);
+        lock_queue *queue = cpu != NULL ? cpu->scheduler_queue : NULL;
+        if (queue == NULL) continue;
+
+        spin_lock(&queue->lock);
+        lock_node *node = queue->head;
+        while (node != NULL) {
+            lock_node *next = node->next;
+            tcb_t task = (tcb_t)node->data;
+            if (task != NULL && task->parent_group == process) {
+                task->status = DEATH;
+                task->sched_node = NULL;
+                queue_remove_node_locked(queue, node);
+            }
+            node = next;
+        }
+        spin_unlock(&queue->lock);
+    }
+    spin_unlock(&scheduler_lock);
+    return true;
 }

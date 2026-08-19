@@ -21,6 +21,7 @@
 // #include "pipefs.h"
 #include <syscall/syscall.h>
 #include <device.h>
+#include <mm/uaccess.h>
 #include <task/poll.h>
 
 vfs_node_t rootdir = NULL;
@@ -265,7 +266,8 @@ static errno_t vfs_release_final(vfs_node_t node, bool force_destroy, bool per_f
         return VFS_STATUS_SUCCESS;
     }
 
-    if (node->type & file_pipe)
+    vfs_filesystem_t filesystem = get_filesystem_node(node);
+    if ((node->type & file_pipe) && filesystem != NULL && strcmp(filesystem->name, "pipefs") == 0)
     {
         if (!per_fd_close_done && node->handle != NULL) callbackof(node, close)(node->handle);
         node->handle = NULL;
@@ -738,6 +740,113 @@ errno_t vfs_mkfile(const char *name) {
     return status;
 }
 
+static errno_t vfs_mknod_unsupported(void *parent, const char *name, vfs_node_t node, uint32_t mode, uint64_t dev)
+{
+    (void)parent;
+    (void)name;
+    (void)node;
+    (void)mode;
+    (void)dev;
+    return -EOPNOTSUPP;
+}
+
+static errno_t vfs_punch_hole_unsupported(void *current, uint64_t offset, uint64_t length)
+{
+    (void)current;
+    (void)offset;
+    (void)length;
+    return -EOPNOTSUPP;
+}
+
+errno_t vfs_mknod(const char *name, uint32_t mode, uint64_t dev)
+{
+    if (name == NULL || name[0] != '/') return -EINVAL;
+
+    uint32_t file_type = mode & S_IFMT;
+    if (file_type == 0 || file_type == S_IFREG)
+    {
+        errno_t ret = vfs_mkfile(name);
+        if (ret != EOK) return ret;
+
+        vfs_node_t node = vfs_open_no_follow(name);
+        if (node == NULL) return -EIO;
+        node->mode        = mode & 07777;
+        node->permissions = node->mode;
+        node->rdev        = 0;
+        vfs_close(node);
+        return EOK;
+    }
+
+    uint16_t node_type;
+    switch (file_type)
+    {
+    case S_IFCHR: node_type = file_stream; break;
+    case S_IFBLK: node_type = file_block; break;
+    case S_IFIFO: node_type = file_pipe; break;
+    case S_IFSOCK: node_type = file_socket; break;
+    default: return -EINVAL;
+    }
+
+    char *fullpath = strdup(name);
+    if (fullpath == NULL) return -ENOMEM;
+
+    char *filename  = fullpath;
+    char *lastslash = strrchr(fullpath, '/');
+    vfs_node_t parent = NULL;
+    if (lastslash == fullpath)
+    {
+        filename   = fullpath + 1;
+        *lastslash = '\0';
+        parent     = rootdir;
+    }
+    else if (lastslash != NULL)
+    {
+        *lastslash = '\0';
+        filename   = lastslash + 1;
+        parent     = vfs_open(fullpath);
+    }
+
+    if (parent == NULL || filename[0] == '\0' || !(parent->type & file_dir))
+    {
+        if (parent != NULL && parent != rootdir) vfs_close(parent);
+        free(fullpath);
+        return -ENOTDIR;
+    }
+    if (vfs_child_find(parent, filename) != NULL)
+    {
+        if (parent != rootdir) vfs_close(parent);
+        free(fullpath);
+        return -EEXIST;
+    }
+
+    vfs_node_t node = vfs_child_append(parent, filename, NULL);
+    if (node == NULL)
+    {
+        if (parent != rootdir) vfs_close(parent);
+        free(fullpath);
+        return -ENOMEM;
+    }
+
+    node->type        = node_type;
+    node->mode        = mode & 07777;
+    node->permissions = node->mode;
+    node->rdev        = dev;
+    errno_t ret       = callbackof(parent, mknod)(parent->handle, filename, node, mode, dev);
+    if (ret == EOK)
+    {
+        vfs_notify_path(parent, filename, IN_CREATE);
+    }
+    else
+    {
+        vfs_detach_from_parent(node);
+        vfs_node_destroy(node);
+    }
+
+    if (parent != rootdir) vfs_close(parent);
+    free(fullpath);
+    return ret;
+}
+
 static errno_t vfs_delete_locked(vfs_node_t node) {
     if (node == rootdir)
     {
@@ -990,8 +1099,18 @@ errno_t vfs_resize_fast(vfs_node_t node, uint64_t size) {
     return VFS_STATUS_SUCCESS;
 }
 
+errno_t vfs_punch_hole(vfs_node_t node, uint64_t offset, uint64_t length)
+{
+    if (node == NULL) return -EBADF;
+    do_update(node);
+    if (node->type == file_dir) return -EISDIR;
+    return callbackof(node, punch_hole)(node->handle, offset, length);
+}
+
 int vfs_regist(const char *name, vfs_callback_t callback, int register_id, uint64_t magic) {
     if (callback == NULL) return VFS_STATUS_FAILED;
+    if (callback->mknod == NULL) callback->mknod = vfs_mknod_unsupported;
+    if (callback->punch_hole == NULL) callback->punch_hole = vfs_punch_hole_unsupported;
     for (size_t i = 0; i < sizeof(struct vfs_callback) / sizeof(void *); i++) {
         if (((void **)callback)[i] == NULL) return VFS_STATUS_FAILED;
     }
@@ -1528,16 +1647,42 @@ void *general_map(vfs_read_t read_callback, void *file, uint64_t addr, uint64_t 
 
     if (!(prot & PROT_EXEC)) pt_flags |= PTE_NO_EXECUTE;
 
-    page_map_range_to_random(get_current_directory(), map_addr, map_len, pt_flags);
+    page_directory_t *pagedir = get_current_directory();
+    page_map_range_to_random(pagedir, map_addr, map_len, pt_flags);
 
-    ssize_t ret = read_callback(file, (void *)addr, offset, len);
-    if (ret < 0) {
-        unmap_page_range(get_current_directory(), map_addr, map_len);
-        return (void *)SYSCALL_FAULT_(EIO);
+    uint8_t *page_buffer = (uint8_t *)malloc(PAGE_SIZE);
+    if (page_buffer == NULL) {
+        unmap_page_range(pagedir, map_addr, map_len);
+        return (void *)SYSCALL_FAULT_(ENOMEM);
     }
-    if ((uint64_t)ret < len) {
-        memset((void *)(addr + (uint64_t)ret), 0, len - (uint64_t)ret);
+
+    uint64_t copied = 0;
+    bool     eof    = false;
+    while (copied < len) {
+        size_t chunk = (size_t)MIN((uint64_t)PAGE_SIZE, len - copied);
+        size_t got   = 0;
+
+        if (!eof) {
+            ssize_t ret = read_callback(file, page_buffer, offset + copied, chunk);
+            if (ret < 0 || (uint64_t)ret > chunk) {
+                free(page_buffer);
+                unmap_page_range(pagedir, map_addr, map_len);
+                return (void *)SYSCALL_FAULT_(EIO);
+            }
+            got = (size_t)ret;
+            eof = got < chunk;
+        }
+
+        if (got < chunk) memset(page_buffer + got, 0, chunk - got);
+        if (!copy_to_user_pagedir(pagedir, (void *)(addr + copied), page_buffer, chunk)) {
+            free(page_buffer);
+            unmap_page_range(pagedir, map_addr, map_len);
+            return (void *)SYSCALL_FAULT_(EFAULT);
+        }
+        copied += chunk;
     }
+
+    free(page_buffer);
 
     return (void *)addr;
 }
@@ -1692,10 +1837,7 @@ static bool vfs_get_process_snapshot(pcb_t process, pcb_t *parent_out, xtttp_dtt
         {
             if (!vfs_pcb_is_exiting(process))
             {
-                xtttp_dtt *terminal = process->xtttp_stc;
                 if (parent_out != NULL) *parent_out = process->parent_task;
-                if (terminal_out != NULL) *terminal_out = terminal;
-                if (is_terminal_out != NULL) *is_terminal_out = terminal != NULL && terminal->is_shell;
                 found = true;
             }
             break;
@@ -1732,7 +1874,6 @@ static void tty_kernel_print(tty_t *tty, const char *msg)
 {
     (void)tty;
     write_serial_fmt("%s", msg);
-    if (current_xtttp_terminal() != NULL) p_xapi_output_kernel(msg);
 }
 
 static void tty_kernel_putc(tty_t *tty, int c)
@@ -1740,7 +1881,6 @@ static void tty_kernel_putc(tty_t *tty, int c)
     (void)tty;
     char buf[2] = {(char)c, '\0'};
     write_serial_fmt("%s", buf);
-    if (current_xtttp_terminal() != NULL) p_xapi_output_kernel(buf);
 }
 
 static void tty_termios_default(termios_t *termios)

@@ -1,4 +1,5 @@
 #include "handler.h"
+#include "../../include/asm_offsets.h"
 
 .code64
 
@@ -26,11 +27,11 @@ CS	    =	0xa0
 RFLAGS	=	0xa8
 OLD_RSP	=	0xb0
 OLDSS	=	0xb8
-CPU_CURRENT_TASK = 0x4c0
-CPU_SYSCALL_USER_RSP = 0x4e0
-CPU_SYSCALL_USER_RAX = 0x4e8
-THREAD_SYSCALL_STACK = 0xb48
-THREAD_SYSCALL_USER_RSP = 0xb50
+CPU_CURRENT_TASK = PROCESSOR_CURRENT_TASK_OFFSET
+CPU_SYSCALL_USER_RSP = PROCESSOR_SYSCALL_USER_RSP_OFFSET
+CPU_SYSCALL_USER_RAX = PROCESSOR_SYSCALL_USER_RAX_OFFSET
+THREAD_SYSCALL_STACK = THREAD_SYSCALL_STACK_OFFSET
+THREAD_SYSCALL_USER_RSP = THREAD_SYSCALL_USER_RSP_OFFSET
 
 Restore_all:
     // === 恢复调用现场 ===
@@ -296,6 +297,62 @@ ENTRY(ipi_smoke_handler)
     xchgq %rax, (%rsp)
     jmp Err_Code
 
+ENTRY(ipi_tlb_shootdown_handler)
+    pushq $0
+    pushq %rax
+    leaq c_ipi_tlb_shootdown_handler(%rip), %rax
+    xchgq %rax, (%rsp)
+    jmp Err_Code
+
+ENTRY(ipi_reschedule_handler)
+    cli
+    cld
+    pushq $0
+    pushq $0
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rdi
+    pushq %rsi
+    pushq %rbp
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+    movq %es, %rax
+    pushq %rax
+    movq %ds, %rax
+    pushq %rax
+    movq %rsp, %rdi
+    call c_ipi_reschedule_handler
+    movq %rax, %rsp
+    popq %rax
+    movq %rax, %ds
+    popq %rax
+    movq %rax, %es
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rbp
+    popq %rsi
+    popq %rdi
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    addq $16, %rsp
+    iretq
+
 ENTRY(xhci_interrupt)
     pushq $0
     pushq %rax
@@ -303,19 +360,6 @@ ENTRY(xhci_interrupt)
     xchgq %rax, (%rsp)
     jmp Err_Code
 
-ENTRY(hda_interrupt)
-    pushq $0
-    pushq %rax
-    leaq hda_interrupt_handler(%rip), %rax
-    xchgq %rax, (%rsp)
-    jmp Err_Code
-
-ENTRY(sb16_interr)
-    pushq $0
-    pushq %rax
-    leaq sb16_handler(%rip), %rax
-    xchgq %rax, (%rsp)
-    jmp Err_Code
 
 ENTRY(syscall_handler)
     cli

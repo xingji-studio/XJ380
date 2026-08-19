@@ -19,4 +19,5 @@ typedef struct procfs_self_handle {
 void procfs_update_task_list();
 void procfs_on_new_task(pcb_t task);
 void procfs_on_exit_task(pcb_t task);
+void procfs_register();
 void procfs_setup();

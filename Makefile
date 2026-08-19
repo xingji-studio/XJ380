@@ -1,7 +1,7 @@
 NASM_FLAGS = -f elf64 -DX86_64_TARGET -DUEFI
-ASM_FLAGS = -O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -mno-80387
-C_FLAGS = -O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./include
-CPP_FLAGS = -O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./include -Wno-writable-strings -Wno-c++11-narrowing
+ASM_FLAGS = -O0 -g -mgeneral-regs-only -mno-sse -mno-red-zone  -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -mno-80387
+C_FLAGS = -O0 -g -mgeneral-regs-only -mno-sse -mno-red-zone  -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./include
+CPP_FLAGS = -O0 -g -mgeneral-regs-only -mno-sse -mno-red-zone  -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./include -Wno-writable-strings -Wno-c++11-narrowing
 BOOT_C_FLAGS = -g -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar
 
 DEBUG ?= 0
@@ -27,8 +27,9 @@ endif
 BUILD_DIR := out
 BOOT_EFI := $(BUILD_DIR)/BOOTX64.efi
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
-FONT_BIN_OBJ := $(BUILD_DIR)/font/hankaku.o
-LOGO_BIN_OBJ := $(BUILD_DIR)/graphics/logo/xj380_2.o
+VDSO_OBJ := $(BUILD_DIR)/kernel/vdso/vdso.o
+VDSO_SO := $(BUILD_DIR)/vdso.so
+VDSO_BIN_OBJ := $(BUILD_DIR)/kernel/vdso_blob.o
 VDISK_IMAGE := XJ380.img
 VMDK_IMAGE := XJ380.vmdk
 VDISK_ESP_IMAGE := XJ380-esp.img
@@ -41,7 +42,7 @@ VDISK_ESP_MIB := $(shell expr $(VDISK_ROOTFS_START_MIB) - $(VDISK_ESP_START_MIB)
 VDISK_ROOTFS_MIB ?= $(shell expr $(VDISK_SIZE_MIB) - $(VDISK_ROOTFS_START_MIB))
 VDISK_EXT_BLOCK_SIZE ?= 1024
 VDISK_EXT_INODE_SIZE ?= 256
-VDISK_EXT_FEATURES ?= extent,64bit,flex_bg,huge_file,dir_nlink,extra_isize,dir_index,metadata_csum,^has_journal,^quota,^metadata_csum_seed,^orphan_file,^project,^encrypt,^verity,^casefold,^inline_data,^ea_inode,^bigalloc,^mmp,^fast_commit,^sparse_super2
+VDISK_EXT_FEATURES ?= filetype,dir_index,sparse_super,large_file,^has_journal,^ext_attr,^extent,^64bit,^flex_bg,^huge_file,^dir_nlink,^extra_isize,^metadata_csum,^quota,^metadata_csum_seed,^orphan_file,^project,^encrypt,^verity,^casefold,^inline_data,^ea_inode,^bigalloc,^mmp,^fast_commit,^sparse_super2
 VDISK_ROOT ?= $(XBPS_PREPARE_ROOT)
 VDISK_ROOTFS_START_SECTORS := $(shell expr $(VDISK_ROOTFS_START_MIB) \* 2048)
 VDISK_ESP_END_SECTORS := $(shell expr $(VDISK_ROOTFS_START_SECTORS) - 1)
@@ -51,16 +52,13 @@ STARDUSTUI_EXAMPLE_DIRS := \
 	frameworks/StardustUI/examples/helloworld \
 	frameworks/StardustUI/examples/layout \
 	$(STARDUSTUI_DUCKCHAT_DIR)
-SYSTEM_APPS := shell.elf fmanager.elf taskmgr.elf ctrlmenu.elf
-BUILTIN_APPS := calc.elf texter.elf picturer.elf browser.elf nut.elf
-USER_APPS := init.elf terminal.elf bcms-sp.elf sigtest.elf posixdemo.elf libctest.elf scmtest.elf anonfdtest.elf dyn-hello
-STARDUSTUI_BUILTIN_APPS := helloworld.elf layout.elf $(if $(STARDUSTUI_DUCKCHAT_DIR),duckchat.elf)
+USER_APPS := init.elf
 
 # QEMU "--display" expects a display backend type (gtk/sdl/curses/none/...),
 # not an X11 DISPLAY string like ":0".
 # Use "DISPLAY_BACKEND" to select the backend; keep exporting X11 DISPLAY
 # via SUDO_CMD when needed.
-DISPLAY_BACKEND ?= gtk
+DISPLAY_BACKEND ?= sdl
 USB_XHCI_DEVICES ?= -device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2
 AUDIO ?= 0
 AUDIO_BACKEND ?= sdl
@@ -73,11 +71,16 @@ QEMU_CMD = $(SUDO_CMD) qemu-system-x86_64 --display $(DISPLAY_BACKEND) -M q35 -b
 COMPILER_PREFIX ?=
 
 # FILES
-NASM_FILES := $(shell find ./kernel ./driver ./graphics ./font ./lib -name "*.asm")
-ASM_FILES := $(shell find ./kernel ./driver ./graphics ./font ./lib -name "*.S")
-C_FILES := $(shell find ./kernel ./driver ./graphics ./font ./lib -name "*.c")
-CPP_FILES := $(shell find ./kernel ./driver ./graphics ./font ./lib -name "*.cpp")
+NASM_FILES := $(shell find ./kernel ./driver ./lib -name "*.asm")
+VDSO_SOURCE := kernel/vdso/vdso.S
+ASM_FILES := $(filter-out ./$(VDSO_SOURCE),$(shell find ./kernel ./driver ./lib -name "*.S"))
+C_FILES := $(shell find ./kernel ./driver  ./lib -name "*.c")
+CPP_FILES := $(shell find ./kernel ./driver  ./lib -name "*.cpp")
 HEADER_FILES := $(shell find ./include -name "*.h" -o -name "*.hpp")
+LWEXT4_FORBIDDEN_FILES := ./third_party/lwext4/src/ext4_extent.c ./third_party/lwext4/src/ext4_xattr.c
+ifneq ($(strip $(wildcard $(LWEXT4_FORBIDDEN_FILES))),)
+$(error GPL-only lwext4 sources are not permitted: $(wildcard $(LWEXT4_FORBIDDEN_FILES)))
+endif
 LWEXT4_C_FILES := $(shell find ./third_party/lwext4/src -name "*.c")
 
 export CC = $(COMPILER_PREFIX)clang
@@ -93,6 +96,7 @@ KERNEL_BUSYBOX_ALIASES ?= 0
 KERNEL_START_DESKTOP ?= 0
 KERNEL_START_COMPONENT_FLUSHER ?= $(KERNEL_START_DESKTOP)
 KERNEL_UDEV_TRACE ?= 0
+KERNEL_UNIX_TRACE ?= 0
 KERNEL_BUSYBOX_DEBUG ?= 0
 KERNEL_LINUX_OUTPUT_MIRROR ?= 0
 KERNEL_XBPS_WAIT_DEBUG ?= 0
@@ -103,17 +107,18 @@ XBPS_PREPARE_ROOT ?= Bf/xbps-root
 XBPS_ARCH ?= x86_64
 XBPS_INSTALL ?= $(BF_DIR)/usr/bin/xbps-install
 XBPS_STATIC_TARBALL ?= $(BF_DIR)/xbps-static-latest.$(XBPS_ARCH)-musl.tar.xz
-XBPS_REPOSITORY ?= http://mirrors.tuna.tsinghua.edu.cn/voidlinux/current
+XBPS_REPOSITORY ?= https://mirrors.tuna.tsinghua.edu.cn/voidlinux/current
 XBPS_CACHEDIR ?= $(BF_DIR)/xbps-cache
 XBPS_BOOTSTRAP_BASE ?= base-minimal bash coreutils util-linux inetutils bind-utils pciutils usbutils sudo iw \
     gcc binutils make strace git \
     glibc-locales ncurses tzdata which shadow grep elfutils curl htop \
     seatd eudev dbus xfce4 labwc xorg-server-xwayland xrandr xkeyboard-config \
-    fastfetch mesa mesa-dri mesa-demos lite-xl qemu-system-amd64 libwebkit2gtk41 \
-    adwaita-icon-theme noto-fonts-cjk
+    fastfetch lite-xl libwebkit2gtk41 openjdk21 \
+    adwaita-icon-theme noto-fonts-cjk ptyxis chromium
 XBPS_BOOTSTRAP ?= $(strip $(XBPS_BOOTSTRAP_BASE) $(XBPS_BOOTSTRAP_EXTRA))
 KERNEL_TRACE_DEFS := \
 	-DCONFIG_KERNEL_UDEV_TRACE=$(KERNEL_UDEV_TRACE) \
+	-DCONFIG_KERNEL_UNIX_TRACE=$(KERNEL_UNIX_TRACE) \
 	-DCONFIG_KERNEL_BUSYBOX_DEBUG=$(KERNEL_BUSYBOX_DEBUG) \
 	-DCONFIG_KERNEL_LINUX_OUTPUT_MIRROR=$(KERNEL_LINUX_OUTPUT_MIRROR) \
 	-DCONFIG_KERNEL_XBPS_WAIT_DEBUG=$(KERNEL_XBPS_WAIT_DEBUG) \
@@ -121,7 +126,9 @@ KERNEL_TRACE_DEFS := \
 LWEXT4_FLAGS := \
 	-I./third_party/lwext4/include \
 	-DCONFIG_USE_DEFAULT_CFG=1 \
-	-DCONFIG_EXT_FEATURE_SET_LVL=4 \
+	-DCONFIG_EXT_FEATURE_SET_LVL=3 \
+	-DCONFIG_XATTR_ENABLE=0 \
+	-DCONFIG_EXTENTS_ENABLE=0 \
 	-DCONFIG_HAVE_OWN_ERRNO=1 \
 	-DCONFIG_HAVE_OWN_OFLAGS=1 \
 	-DCONFIG_HAVE_OWN_ASSERT=1 \
@@ -162,6 +169,7 @@ $(BUILD_CONFIG_HEADER): FORCE
 		echo "#define CONFIG_KERNEL_START_DESKTOP $(KERNEL_START_DESKTOP)"; \
 		echo "#define CONFIG_KERNEL_START_COMPONENT_FLUSHER $(KERNEL_START_COMPONENT_FLUSHER)"; \
 		echo "#define CONFIG_KERNEL_UDEV_TRACE $(KERNEL_UDEV_TRACE)"; \
+		echo "#define CONFIG_KERNEL_UNIX_TRACE $(KERNEL_UNIX_TRACE)"; \
 		echo "#define CONFIG_KERNEL_BUSYBOX_DEBUG $(KERNEL_BUSYBOX_DEBUG)"; \
 		echo "#define CONFIG_KERNEL_LINUX_OUTPUT_MIRROR $(KERNEL_LINUX_OUTPUT_MIRROR)"; \
 		echo "#define CONFIG_KERNEL_XBPS_WAIT_DEBUG $(KERNEL_XBPS_WAIT_DEBUG)"; \
@@ -193,16 +201,24 @@ $(BOOT_EFI): boot/bootx64.c boot/bootlib.c
 	@mkdir -p $(@D)
 	@x86_64-w64-mingw32-gcc $(BOOT_C_FLAGS) -o $@ $^
 
-$(FONT_BIN_OBJ): font/hankaku.bin
+$(VDSO_OBJ): $(VDSO_SOURCE)
 	@mkdir -p $(@D)
-	@$(OBJC) -I binary -O elf64-x86-64 ./$< $@
+	@$(CC) -m64 -fPIC -nostdlib -ffreestanding -fno-stack-protector -c $< -o $@
+	@echo "VDSO-AS $< -> $@"
 
-$(LOGO_BIN_OBJ): graphics/logo/xj380_2.png
+$(VDSO_SO): $(VDSO_OBJ) kernel/vdso/vdso.lds kernel/vdso/vdso.map
+	@$(LD) -shared -Bsymbolic --hash-style=both -soname=linux-vdso.so.1 \
+		--version-script=kernel/vdso/vdso.map -T kernel/vdso/vdso.lds -o $@ $(VDSO_OBJ)
+	@echo "VDSO-LD $(VDSO_OBJ) -> $@"
+
+$(VDSO_BIN_OBJ): $(VDSO_SO)
 	@mkdir -p $(@D)
-	@$(OBJC) -I binary -O elf64-x86-64 ./$< $@
+	@cd $(BUILD_DIR) && $(OBJC) -I binary -O elf64-x86-64 \
+		--rename-section .data=.rodata.vdso,alloc,load,readonly,data,contents vdso.so kernel/vdso_blob.o
 
-$(KERNEL_ELF): $(KERNEL_OBJS) $(FONT_BIN_OBJ) $(LOGO_BIN_OBJ) liballoc-x86_64.a linker.ld
-	@$(LD) -z muldefs -T linker.ld --static -o $@ $(KERNEL_OBJS) $(FONT_BIN_OBJ) $(LOGO_BIN_OBJ) liballoc-x86_64.a
+$(KERNEL_ELF): $(KERNEL_OBJS) $(VDSO_BIN_OBJ) liballoc-x86_64.a linker.ld
+	@$(LD) -z muldefs -T linker.ld --static --wrap=malloc --wrap=calloc --wrap=realloc --wrap=aligned_alloc \
+		-o $@ $(KERNEL_OBJS) $(VDSO_BIN_OBJ) liballoc-x86_64.a
 
 %.fmt: %
 	@echo "Formatting $<"
@@ -236,33 +252,21 @@ liballoc-x86_64.a:
 
 kernel.artifacts: $(BOOT_EFI) $(KERNEL_ELF)
 
-user.xapi: kernel.artifacts liballoc-x86_64.a
-	@$(MAKE) -C user build_xapi
-
-user.apps: user.xapi
+user.apps: kernel.artifacts liballoc-x86_64.a
 	@$(MAKE) -C user
 
 kmods: user.apps
 	@$(MAKE) -C $(KMOD_DIR)
 
-stardustui.examples.copy: kmods
-	@for dir in $(STARDUSTUI_EXAMPLE_DIRS); do \
-		$(MAKE) -C $$dir copy PLATFORM=xj380 || exit $$?; \
-	done
-
-stage.xj380: stardustui.examples.copy stage.xbps-caches
+stage.xj380: kmods stage.xbps-caches
 	@test -d "$(VDISK_ROOT)/var/db/xbps" || { echo "missing prepared root: $(VDISK_ROOT)"; echo "run: make prepare"; exit 1; }
 	@mkdir -p "$(VDISK_ROOT)/EFI/BOOT" "$(VDISK_ROOT)/apps/system" "$(VDISK_ROOT)/apps/builtin" "$(VDISK_ROOT)/mod" \
-		"$(VDISK_ROOT)/system/config" "$(VDISK_ROOT)/system/font" "$(VDISK_ROOT)/system/foxland" \
-		"$(VDISK_ROOT)/system/resources/image" "$(VDISK_ROOT)/system/theme" "$(VDISK_ROOT)/etc/xdg/weston" \
-		"$(VDISK_ROOT)/etc/runit/runsvdir/default"
+		"$(VDISK_ROOT)/system/config" "$(VDISK_ROOT)/system/foxland" \
+		"$(VDISK_ROOT)/system/resources/image" "$(VDISK_ROOT)/system/theme" \
+		"$(VDISK_ROOT)/etc/runit/runsvdir/default" "$(VDISK_ROOT)/root/.config/glib-2.0/settings"
 	@cp -a "$(BOOT_EFI)" "$(VDISK_ROOT)/EFI/BOOT/BOOTX64.efi"
 	@cp -a "$(KERNEL_ELF)" "$(VDISK_ROOT)/system/kernel.elf"
-	@rm -f $(addprefix $(VDISK_ROOT)/apps/system/,$(SYSTEM_APPS))
-	@rm -f $(addprefix $(VDISK_ROOT)/apps/builtin/,$(BUILTIN_APPS) $(STARDUSTUI_BUILTIN_APPS))
 	@rm -f $(addprefix $(VDISK_ROOT)/apps/,$(USER_APPS))
-	@cp -a $(addprefix $(BUILD_DIR)/,$(SYSTEM_APPS)) "$(VDISK_ROOT)/apps/system/"
-	@cp -a $(addprefix $(BUILD_DIR)/,$(BUILTIN_APPS) $(STARDUSTUI_BUILTIN_APPS)) "$(VDISK_ROOT)/apps/builtin/"
 	@cp -a $(addprefix $(BUILD_DIR)/,$(USER_APPS)) "$(VDISK_ROOT)/apps/"
 	@rm -rf "$(VDISK_ROOT)/apps/user" "$(VDISK_ROOT)/apps/include" "$(VDISK_ROOT)/apps/lib" "$(VDISK_ROOT)/apps/liballoc-x86_64.a"
 	@cp -a ./user "$(VDISK_ROOT)/apps/user"
@@ -270,27 +274,24 @@ stage.xj380: stardustui.examples.copy stage.xbps-caches
 	@cp -a ./lib "$(VDISK_ROOT)/apps/lib"
 	@cp -a ./liballoc-x86_64.a "$(VDISK_ROOT)/apps/liballoc-x86_64.a"
 	@find "$(VDISK_ROOT)/apps/user" -type d -name .git -prune -exec rm -rf {} +
-	@cp -a ./font/ttf/XJ380F.ttf "$(VDISK_ROOT)/system/font/XJ380F.ttf"
-	@cp -a ./font/ttf/XJ380C.ttf "$(VDISK_ROOT)/system/font/XJ380C.ttf"
 	@rm -rf "$(VDISK_ROOT)/system/theme/skyglass" "$(VDISK_ROOT)/system/icon" "$(VDISK_ROOT)/system/resources/image" \
 		"$(VDISK_ROOT)/system/resources/svg" "$(VDISK_ROOT)/system/resources/weston"
-	@cp -a ./graphics/window/theme/skyglass "$(VDISK_ROOT)/system/theme/skyglass"
-	@cp -a ./graphics/peek.png "$(VDISK_ROOT)/system/foxland/peek.png"
-	@cp -a ./graphics/logo/. "$(VDISK_ROOT)/system/"
-	@cp -a ./graphics/icon "$(VDISK_ROOT)/system/icon"
 	@mkdir -p "$(VDISK_ROOT)/system/resources"
 	@cp -a ./resources/image "$(VDISK_ROOT)/system/resources/image"
 	@cp -a ./resources/svg "$(VDISK_ROOT)/system/resources/svg"
-	@cp -a ./resources/weston "$(VDISK_ROOT)/system/resources/weston"
-	@cp -a ./resources/weston/weston.ini "$(VDISK_ROOT)/etc/xdg/weston/weston.ini"
-	@cp -a ./resources/weston/start-weston.sh "$(VDISK_ROOT)/system/resources/start-weston.sh"
-	@cp -a ./resources/weston/start-xfce4-session "$(VDISK_ROOT)/system/resources/start-xfce4-session"
+	@rm -rf "$(VDISK_ROOT)/system/licenses/xfce4"
+	@mkdir -p "$(VDISK_ROOT)/system/licenses/xfce4"
+	@cp -a ./resources/licenses/xfce4/. "$(VDISK_ROOT)/system/licenses/xfce4/"
+	@rm -rf "$(VDISK_ROOT)/etc/sv/aether-xfce" "$(VDISK_ROOT)/usr/lib/aether" "$(VDISK_ROOT)/etc/xdg/weston"
+	@rm -f "$(VDISK_ROOT)/etc/runit/runsvdir/default/aether-xfce" \
+		"$(VDISK_ROOT)/system/resources/start-weston.sh" "$(VDISK_ROOT)/system/resources/start-xfce4-session"
 	@cp -a ./resources/aether/. "$(VDISK_ROOT)/"
-	@chmod 0755 "$(VDISK_ROOT)/etc/sv/aether-xfce/run" "$(VDISK_ROOT)/usr/lib/aether/start-xfce4-session"
-	@for service in dbus elogind polkitd seatd udevd aether-xfce; do \
+	@cp -a ./resources/xj380/. "$(VDISK_ROOT)/"
+	@chmod 0755 "$(VDISK_ROOT)/etc/sv/xj380-desktop/run" "$(VDISK_ROOT)/usr/lib/xj380/graphical-session" \
+		"$(VDISK_ROOT)/usr/local/bin/g++" "$(VDISK_ROOT)/usr/local/bin/c++"
+	@for service in dbus elogind polkitd seatd udevd xj380-desktop; do \
 		ln -sfn "/etc/sv/$$service" "$(VDISK_ROOT)/etc/runit/runsvdir/default/$$service"; \
 	done
-	@cp -a ./user/fmanager/fm_bg.png "$(VDISK_ROOT)/system/resources/image/fm_bg.png"
 	@find "$(VDISK_ROOT)/mod" -maxdepth 1 -type f -name '*.km' -delete
 	@cp -a ./$(BUILD_DIR)/*.km "$(VDISK_ROOT)/mod/" 2>/dev/null || true
 
@@ -420,6 +421,8 @@ $(VDISK_ROOTFS_IMAGE): stage.xj380
 	@dd if=/dev/zero of="$(VDISK_ROOTFS_IMAGE)" bs=1M count=0 seek=$(VDISK_ROOTFS_MIB)
 	@$(VDISK_SUDO) mkfs.ext4 -b $(VDISK_EXT_BLOCK_SIZE) -I $(VDISK_EXT_INODE_SIZE) -O "$(VDISK_EXT_FEATURES)" \
 		-E lazy_itable_init=0,lazy_journal_init=0 -F -q -d "$(VDISK_ROOT)" "$(VDISK_ROOTFS_IMAGE)"
+	@debugfs -w -R "set_inode_field /usr/libexec/dbus-daemon-launch-helper uid 0" "$(VDISK_ROOTFS_IMAGE)" >/dev/null
+	@debugfs -w -R "set_inode_field /usr/libexec/dbus-daemon-launch-helper gid 22" "$(VDISK_ROOTFS_IMAGE)" >/dev/null
 
 $(VDISK_IMAGE): $(VDISK_ROOTFS_IMAGE)
 	@rm -f "$(VDISK_IMAGE)" "$(VDISK_ESP_IMAGE)"

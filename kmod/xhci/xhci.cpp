@@ -352,7 +352,7 @@ static void xhci_handle_mouse_report(xhci_slot_state *slot, const uint8_t *repor
     int dy = (int)(int8_t)report[2];
     int wheel = 0;
     if (report_len >= 4) {
-        wheel = -(int)(int8_t)report[3];
+        wheel = (int)(int8_t)report[3];
     }
 
     mouse_inject_report(dx, dy, report[0] & 0x07U, wheel);

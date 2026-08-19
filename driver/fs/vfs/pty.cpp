@@ -27,6 +27,15 @@ static spin_t              pty_global_lock = SPIN_INIT;
 static id_allocator_t     *pty_allocator   = NULL;
 static vfs_node_t          pts_root        = NULL;
 
+static bool ptyxis_trace_task()
+{
+    tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
+    if (task == NULL || process == NULL) return false;
+    return strstr(task->name, "ptyxis") != NULL || strstr(process->name, "ptyxis") != NULL ||
+           (process->exe_path != NULL && strstr(process->exe_path, "ptyxis") != NULL);
+}
+
 static uint64_t pty_mkdev(uint32_t major, uint32_t minor)
 {
     return ((uint64_t)(major & 0xfffU) << 8) | (uint64_t)(minor & 0xffU) |
@@ -436,6 +445,10 @@ static void ptmx_open(void *parent, const char *name, vfs_node_t node)
     spin_lock(&pty_global_lock);
     llist_append(&ptmx_list_head, &pair->list_node);
     spin_unlock(&pty_global_lock);
+    if (ptyxis_trace_task())
+        write_serial_fmt("[DEBUG-ptyxis] ptmx-open id=%d node=%p pair=%p master_fds=%llu slave_fds=%llu ref=%u\n",
+                         pair->id, node, pair, (unsigned long long)pair->master_fds,
+                         (unsigned long long)pair->slave_fds, node->refcount);
 }
 
 static void ptmx_close(void *handle)
@@ -446,6 +459,10 @@ static void ptmx_close(void *handle)
     spin_lock(&pair->lock);
     if (pair->master_fds > 0) pair->master_fds--;
     bool destroy = pair->master_fds == 0 && pair->slave_fds == 0;
+    if (ptyxis_trace_task())
+        write_serial_fmt("[DEBUG-ptyxis] ptmx-close id=%d pair=%p master_fds=%llu slave_fds=%llu destroy=%d\n",
+                         pair->id, pair, (unsigned long long)pair->master_fds,
+                         (unsigned long long)pair->slave_fds, destroy ? 1 : 0);
     spin_unlock(&pair->lock);
 
     if (destroy)
@@ -463,7 +480,6 @@ static size_t ptmx_read(void *file, void *addr, size_t offset, size_t size)
     pty_handle_t *pair = (pty_handle_t *)file;
     if (pair == NULL || addr == NULL) return VFS_STATUS_FAILED;
     if (size == 0) return 0;
-
     while (true)
     {
         spin_lock(&pair->lock);
@@ -845,6 +861,9 @@ static vfs_node_t ptmx_dup(vfs_node_t node)
     {
         spin_lock(&pair->lock);
         pair->master_fds++;
+        if (ptyxis_trace_task())
+            write_serial_fmt("[DEBUG-ptyxis] ptmx-dup id=%d node=%p pair=%p master_fds=%llu ref=%u\n",
+                             pair->id, node, pair, (unsigned long long)pair->master_fds, node->refcount);
         spin_unlock(&pair->lock);
     }
     return node;

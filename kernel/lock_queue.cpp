@@ -23,7 +23,7 @@ static inline void queue_append_node(lock_queue *q, lock_node *new_node)
     q->size++;
 }
 
-static inline void *queue_remove_locked(lock_queue *q, lock_node *node)
+void *queue_remove_node_locked(lock_queue *q, lock_node *node)
 {
     if (q == NULL || node == NULL) return NULL;
 
@@ -94,6 +94,19 @@ size_t lock_queue_enqueue(lock_queue *q, void *data)
     queue_append_node(q, new_node);
     spin_unlock(&q->lock);
 
+    return new_node->index;
+}
+
+size_t queue_enqueue_locked(lock_queue *q, void *data)
+{
+    if (q == NULL || q->next_index == (size_t)-1) return (size_t)-1;
+
+    lock_node *new_node = (lock_node *)malloc(sizeof(lock_node));
+    if (new_node == NULL) return (size_t)-1;
+
+    new_node->data  = data;
+    new_node->index = q->next_index++;
+    queue_append_node(q, new_node);
     return new_node->index;
 }
 
@@ -247,7 +260,7 @@ void *queue_remove_at(lock_queue *q, size_t index)
     {
         if (current->index == index)
         {
-            void *handle = queue_remove_locked(q, current);
+            void *handle = queue_remove_node_locked(q, current);
             spin_unlock(&q->lock);
             return handle;
         }
@@ -267,7 +280,7 @@ void *queue_remove_data(lock_queue *q, void *data)
     {
         if (current->data == data)
         {
-            void *handle = queue_remove_locked(q, current);
+            void *handle = queue_remove_node_locked(q, current);
             spin_unlock(&q->lock);
             return handle;
         }
@@ -282,7 +295,7 @@ void *queue_remove_node(lock_queue *q, lock_node *node)
     if (q == NULL || node == NULL) return NULL;
 
     spin_lock(&q->lock);
-    void *handle = queue_remove_locked(q, node);
+    void *handle = queue_remove_node_locked(q, node);
     spin_unlock(&q->lock);
     return handle;
 }

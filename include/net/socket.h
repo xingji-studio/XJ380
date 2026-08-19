@@ -80,6 +80,7 @@ typedef uint32_t socklen_t;
 #define IPPROTO_ICMP 1
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
+#define IP_RECVERR 11
 #define TCP_NODELAY 1
 #define TCP_KEEPALIVE 2
 #define TCP_KEEPIDLE 3
@@ -230,6 +231,7 @@ typedef struct socket_provider {
     int     (*accept)(void *socket, void **out_socket, struct sockaddr *addr, socklen_t *addrlen);
     int     (*shutdown)(void *socket, int how);
     int     (*poll)(void *socket, size_t events);
+    size_t  (*available)(void *socket);
     int     (*set_flags)(void *socket, uint64_t flags);
     int     (*resolve_ipv4)(const char *hostname, uint32_t *out_addr);
     int     (*resolve_ipv6)(const char *hostname, uint8_t out_addr[16]);

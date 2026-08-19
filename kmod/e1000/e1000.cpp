@@ -81,6 +81,30 @@ static inline void free_frames_bytes(void *ptr, uint64_t bytes) {
                 (bytes + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
+static void e1000_tx_reclaim(e1000_device_t *dev) {
+    while (dev->tx_head != dev->tx_tail) {
+        uint16_t idx = dev->tx_head;
+        struct e1000_tx_desc *desc = &dev->tx_descs[idx];
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!(desc->status & E1000_TXD_STAT_DD)) {
+            break;
+        }
+
+        if (dev->tx_buffers[idx]) {
+            free_frames_bytes(dev->tx_buffers[idx], dev->tx_lengths[idx]);
+            dev->tx_buffers[idx] = NULL;
+            dev->tx_lengths[idx] = 0;
+        }
+
+        desc->buffer_addr = 0;
+        desc->length = 0;
+        desc->cmd = 0;
+        desc->status = 0;
+        dev->tx_head = (idx + 1) % E1000_NUM_TX_DESC;
+    }
+}
+
 // Initialize RX descriptors and buffers
 static int e1000_init_rx(e1000_device_t *dev) {
     // Allocate RX descriptors (must be 16-byte aligned)
@@ -141,6 +165,10 @@ static int e1000_init_tx(e1000_device_t *dev) {
 
     // Initialize TX descriptors
     memset(dev->tx_descs, 0, E1000_NUM_TX_DESC * sizeof(struct e1000_tx_desc));
+    for (int i = 0; i < E1000_NUM_TX_DESC; i++) {
+        dev->tx_buffers[i] = NULL;
+        dev->tx_lengths[i] = 0;
+    }
 
     // Program TX descriptor registers
     uint64_t tx_desc_phys = (uint64_t)virt_to_phys((uint64_t)dev->tx_descs);
@@ -254,6 +282,8 @@ int e1000_send(void *dev_desc, void *data, uint32_t len) {
         g_e1000_tx_log_count++;
     }
 
+    e1000_tx_reclaim(dev);
+
     // Check if we have a free TX descriptor
     uint16_t next_tail = (dev->tx_tail + 1) % E1000_NUM_TX_DESC;
     if (next_tail == dev->tx_head) {
@@ -279,14 +309,20 @@ int e1000_send(void *dev_desc, void *data, uint32_t len) {
 
     // Store buffer pointer for later cleanup
     dev->tx_buffers[dev->tx_tail] = tx_buffer;
+    dev->tx_lengths[dev->tx_tail] = (uint16_t)len;
 
     // Update tail pointer
     dev->tx_tail = next_tail;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     e1000_write32(dev, E1000_TDT, dev->tx_tail);
 
     // Poll for completion, but never spin forever.
     uint64_t wait_start = nanoTime();
-    while (!(dev->tx_descs[dev->tx_head].status & E1000_TXD_STAT_DD)) {
+    while (dev->tx_head != dev->tx_tail) {
+        e1000_tx_reclaim(dev);
+        if (dev->tx_head == dev->tx_tail) {
+            break;
+        }
         if (nanoTime() - wait_start >= 100000000ULL) {
             // printk("e1000: tx timeout head=%u tail=%u len=%u status=0x%x\n",
             //        (unsigned int)dev->tx_head,
@@ -296,20 +332,6 @@ int e1000_send(void *dev_desc, void *data, uint32_t len) {
             return -1;
         }
         __asm__ volatile("pause" ::: "memory");
-    }
-
-    // Clean up completed descriptors
-    while (dev->tx_head != dev->tx_tail) {
-        if (dev->tx_descs[dev->tx_head].status & E1000_TXD_STAT_DD) {
-            if (dev->tx_buffers[dev->tx_head]) {
-                free_frames_bytes(dev->tx_buffers[dev->tx_head], len);
-                dev->tx_buffers[dev->tx_head] = NULL;
-            }
-            dev->tx_descs[dev->tx_head].status = 0;
-            dev->tx_head = (dev->tx_head + 1) % E1000_NUM_TX_DESC;
-        } else {
-            break;
-        }
     }
 
     return len;
@@ -444,7 +466,7 @@ static void e1000_pci_remove(pci_device_t *pci_dev) {
             }
             for (int j = 0; j < E1000_NUM_TX_DESC; j++) {
                 if (dev->tx_buffers[j]) {
-                    free_frames_bytes(dev->tx_buffers[j], E1000_TX_BUFFER_SIZE);
+                    free_frames_bytes(dev->tx_buffers[j], dev->tx_lengths[j]);
                 }
             }
 

@@ -26,6 +26,7 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <user/user.h>
+#include <user/vdso.h>
 #include <graphics/svg.h>
 
 #include <ttf.h>
@@ -44,14 +45,6 @@ UserInfo root_user = {
     .envc = 3,
     .envp = current_user_envp,
 };
-
-void init_root_user()
-{
-    current_user = &root_user;
-    vfs_mkdir("/users");
-    vfs_mkdir("/users/Root");
-}
-
 static uint32_t stable_user_name_id(const char *name)
 {
     uint32_t hash = 2166136261u;
@@ -157,213 +150,6 @@ static bool append_cmdline_arg(char *cmdline, size_t cmdline_size, char **cursor
     if (quote && !append_cmdline_char(cmdline, cmdline_size, cursor, '"')) return false;
     if (!append_cmdline_char(cmdline, cmdline_size, cursor, ' ')) return false;
     return true;
-}
-
-char password_layout_ball_bitmap[8][9] = {
-    "..####..",
-    ".######.",
-    "########",
-    "########",
-    "########",
-    "########",
-    ".######.",
-    "..####..",
-};
-
-static const int PASSWORD_BOX_X      = 128;
-static const int PASSWORD_BOX_Y      = 168;
-static const int PASSWORD_BOX_WIDTH  = 300;
-static const int PASSWORD_BOX_HEIGHT = 24;
-static const int PASSWORD_TEXT_X     = 136;
-static const int PASSWORD_TEXT_Y     = 176;
-static const int PASSWORD_SLOT_WIDTH = 16;
-static const int PASSWORD_MAX_INPUT  = 18;
-static const uint64_t PASSWORD_CURSOR_BLINK_NS = 500000000ULL;
-
-static void refresh_user_ui_now(int x1, int y1, int x2, int y2)
-{
-    refresh_part_sheet(sht_img, x1, y1, x2, y2);
-    flush_sheet_damage_queue(sht_img);
-}
-
-static void refresh_user_fullscreen_now()
-{
-    refresh_sheet(sht_img);
-    flush_sheet_damage_queue(sht_img);
-}
-
-static void service_user_wait_loop()
-{
-    flush_sheet_damage_queue(sht_img);
-    __asm__ __volatile__("pause");
-}
-
-static void render_password_input(const char *input_password, int input_count, bool show_cursor)
-{
-    (void)input_password;
-
-    draw_rect(sht_img, desktop_ct_sheet, PASSWORD_BOX_X, PASSWORD_BOX_Y, PASSWORD_BOX_X + PASSWORD_BOX_WIDTH,
-              PASSWORD_BOX_Y + PASSWORD_BOX_HEIGHT, WHITE);
-
-    for (int i = 0; i < input_count; i++)
-    {
-        for (int y = 0; y < 8; y++)
-        {
-            for (int x = 0; x < 8; x++)
-            {
-                if (password_layout_ball_bitmap[y][x] == '#')
-                {
-                    draw_point(sht_img, desktop_ct_sheet, PASSWORD_TEXT_X + PASSWORD_SLOT_WIDTH * i + x,
-                               PASSWORD_TEXT_Y + y, BLACK);
-                }
-            }
-        }
-    }
-
-    if (show_cursor)
-    {
-        int cursor_x = PASSWORD_TEXT_X + PASSWORD_SLOT_WIDTH * input_count;
-        draw_rect(sht_img, desktop_ct_sheet, cursor_x, PASSWORD_BOX_Y + 4, cursor_x + 1, PASSWORD_BOX_Y + 20, BLACK);
-    }
-
-    refresh_user_ui_now(PASSWORD_BOX_X, PASSWORD_BOX_Y, PASSWORD_BOX_X + PASSWORD_BOX_WIDTH,
-                        PASSWORD_BOX_Y + PASSWORD_BOX_HEIGHT);
-}
-
-void init_user()
-{
-    char user_reg_data_path[256];
-    memset(user_reg_data_path, 0, 256);
-    strcat(user_reg_data_path, "/system/config/usereg.dat");
-    vfs_mkfile(user_reg_data_path);
-
-    char  urf_buffer[sizeof(UserRegisterList)];
-    vfs_node_t urd_v = vfs_open(user_reg_data_path);
-    if (!urd_v) return;
-
-    vfs_read(urd_v, urf_buffer, 0, sizeof(UserRegisterList));
-
-    UserRegisterList *urf_data = (UserRegisterList *)urf_buffer;
-    int current_user_number = 1;
-
-    // 选择用户
-    draw_rect(sht_img, desktop_ct_sheet, 0, 0, sht_img->scrx - 1, sht_img->scry - 1, {0x3f, 0x48, 0xcc, 0xff});
-    PrintPicture_blend(sht_img, desktop_ct_sheet, 0, 0, sht_img->scrx, sht_img->scry, "/system/resources/image/background3.png");
-    print_box_ttf(sht_img, desktop_ct_sheet, "选择一个用户", WHITE, 64, 44, 40);
-
-    for (int i = 1; i < urf_data->user_count; i++)
-    {
-        // PrintPicture_blend(sht_img, desktop_ct_sheet, 64, 130 + (i - 1) * 50, 50, 50, "/system/icon/user.png");
-        xapi_drawFABySheet(sht_img, desktop_ct_sheet, 64, 132 + (i - 1) * 50, 38, "user", true);
-        print_box_ttf(sht_img, desktop_ct_sheet, urf_data->uinf[i].name, WHITE, 122, 138 + (i - 1) * 50, 16);
-    }
-
-    refresh_user_fullscreen_now();
-
-    while (1)
-    {
-        service_user_wait_loop();
-        if (ms_dec.left)
-        {
-            if (get_mouse_x() > 64 && get_mouse_y() > 130 && get_mouse_y() < 130 + (urf_data->user_count) * 50)
-            {
-                current_user_number = (get_mouse_y() - 130) / 50 + 1;
-                break;
-            }
-        }
-    }
-
-    // 登录
-    draw_rect(sht_img, desktop_ct_sheet, 0, 0, sht_img->scrx - 1, sht_img->scry - 1, {0x3f, 0x48, 0xcc, 0xff});
-    PrintPicture_blend(sht_img, desktop_ct_sheet, 0, 0, sht_img->scrx, sht_img->scry, "/system/resources/image/background3.png");
-    print_box_ttf(sht_img, desktop_ct_sheet, "登录", WHITE, 64, 44, 40);
-    print_box_ttf(sht_img, desktop_ct_sheet, "用户：", WHITE, 64, 130, 16);
-    print_box_ttf(sht_img, desktop_ct_sheet, "密码：", WHITE, 64, 164, 16);
-
-    draw_rect(sht_img, desktop_ct_sheet, PASSWORD_BOX_X, PASSWORD_BOX_Y, PASSWORD_BOX_X + PASSWORD_BOX_WIDTH,
-              PASSWORD_BOX_Y + PASSWORD_BOX_HEIGHT, WHITE);
-    print_box_ttf(sht_img, desktop_ct_sheet, urf_data->uinf[current_user_number].name, WHITE, 128, 130, 16);
-    PrintPicture_blend(sht_img, desktop_ct_sheet, 128 + 300 + 8, 168, 24, 24, "/system/icon/nextstep.png");
-
-    refresh_user_fullscreen_now();
-
-    int input_count = 0;
-    char input_password[64];
-    memset(input_password, 0, sizeof(input_password));
-    bool cursor_visible = true;
-    uint64_t last_cursor_toggle = nanoTime();
-    render_password_input(input_password, input_count, cursor_visible);
-    while (1)
-    {
-        service_user_wait_loop();
-        uint64_t now = nanoTime();
-        if (now - last_cursor_toggle >= PASSWORD_CURSOR_BLINK_NS)
-        {
-            cursor_visible = !cursor_visible;
-            last_cursor_toggle = now;
-            render_password_input(input_password, input_count, cursor_visible);
-        }
-
-        uint8_t k_input = get_keyboard_input();
-        if (k_input != '\b' && k_input != '\n' && k_input != NULL && k_input < 128 && input_count < PASSWORD_MAX_INPUT)
-        {
-            input_password[input_count] = k_input;
-            input_count++;
-            cursor_visible = true;
-            last_cursor_toggle = nanoTime();
-            render_password_input(input_password, input_count, cursor_visible);
-        }
-        else if (k_input == '\b')
-        {
-            if (input_count > 0)
-            {
-                input_count--;
-                input_password[input_count] = '\0';
-                cursor_visible = true;
-                last_cursor_toggle = nanoTime();
-                render_password_input(input_password, input_count, cursor_visible);
-            }
-        }
-        else if (k_input == '\n')
-        {
-            goto check_password;
-        }
-
-        if (ms_dec.left)
-        {
-            if (get_mouse_x() > 128 + 300 + 8 && get_mouse_y() > 168 && 
-                get_mouse_x() < 128 + 300 + 8 + 24 && get_mouse_y() < 168 + 24)
-            {
-                // 检查密码
-check_password:
-                input_password[input_count] = '\0';
-                if (strcmp(input_password, urf_data->uinf[current_user_number].password) == 0)
-                {
-                    break;
-                }
-                else
-                {
-                    print_box_ttf(sht_img, desktop_ct_sheet, "密码错误，请重试。", RED, 64, 200, 12);
-                    refresh_user_ui_now(64, 200, 220, 216);
-                    delay_ms(200);
-                }
-            }
-        }
-    }
-
-    current_user = (UserInfo *)malloc(sizeof(UserInfo));
-    strcpy(current_user->name, urf_data->uinf[current_user_number].name);
-    strcpy(current_user->password, urf_data->uinf[current_user_number].password);
-    current_user->user_type = urf_data->uinf[current_user_number].user_type;
-    current_user->envc      = 3;
-    current_user->envp      = current_user_envp;
-
-    
-
-    vfs_mkdir("/users");
-    char user_folder_path[265] = "/users/";
-    strcat(user_folder_path, current_user->name);
-    vfs_mkdir(user_folder_path);
 }
 
 void copy_args(char *dst[], char *src[], int n)
@@ -709,6 +495,10 @@ uint64_t parse_elf_file(char *path, pcb_t group)
         ret = load_user_elf_image(interp_buf, interp_size, group, interp_path, USER_INTERP_BASE, &interp_elf);
     }
 
+    bool linux_abi = interp_buf != NULL || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX;
+    uint64_t vdso_ehdr = 0;
+    if (ret == 0 && linux_abi) ret = map_linux_vdso(group, &vdso_ehdr);
+
     switch_page_directory(current_pagedir); // 恢复页表
     restore_runtime_state(was_scheduler_enabled, is_sti);
 
@@ -721,7 +511,7 @@ uint64_t parse_elf_file(char *path, pcb_t group)
         return (uint64_t)ret;
     }
 
-    group->linux_abi = interp_buf != NULL || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX;
+    group->linux_abi = linux_abi;
     group->load_start = main_elf.map_start;
     group->aux_phdr = main_elf.phdr;
     group->aux_phent = main_elf.phent;
@@ -729,6 +519,7 @@ uint64_t parse_elf_file(char *path, pcb_t group)
     group->aux_base = interp_buf != NULL ? interp_elf.load_bias : 0;
     group->aux_entry = main_elf.entry;
     group->aux_execfn = 0;
+    group->aux_sysinfo_ehdr = vdso_ehdr;
     group->elf_file = NULL;
     group->elf_size = file_size;
 

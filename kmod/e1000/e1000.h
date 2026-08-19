@@ -124,6 +124,7 @@ typedef struct e1000_device {
     // TX descriptors and buffers
     struct e1000_tx_desc *tx_descs;
     void *tx_buffers[E1000_NUM_TX_DESC];
+    uint16_t tx_lengths[E1000_NUM_TX_DESC];
     uint16_t tx_head;
     uint16_t tx_tail;
 } e1000_device_t;

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: LicenseRef-XJ380-Proprietary
+
+exec 2>&1
+exec /usr/lib/xj380/graphical-session supervised

@@ -58,6 +58,10 @@ static bool sata_submit_one(struct hba_device *dev, uint64_t buf, uint64_t lba, 
     }
     if (!ahci_try_send(port, slot)) { return false; }
     io_mfence();
+    if (header->transferred_size != len) {
+        write_serial_fmt("[DEBUG-block-read] short DMA lba=%llu requested=%u transferred=%u write=%d\n", lba, len,
+                         header->transferred_size, write);
+    }
     if (!write && lba < 8) {
         // write_serial_fmt("AHCI TRACE: done lba=%llu prdbc=0x%x tfd=0x%x\n", lba, header->transferred_size,
         //                  port->regs[HBA_RPxTFD]);

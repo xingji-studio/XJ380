@@ -11,6 +11,7 @@
 #include <ext4_inode.h>
 #include <ext4_types.h>
 #include <mm/alloc/alloc.h>
+#include <syscall/syscall.h>
 
 static const size_t LWEXT4_READAHEAD_BYTES = 0x80000UL;
 static const uint64_t LWEXT4_DIR_CACHE_VALID = 1;
@@ -151,6 +152,8 @@ static uint16_t lwext4_vfs_type_from_mode(uint32_t mode)
         return file_symlink;
     case EXT4_INODE_MODE_BLOCKDEV:
         return file_block;
+    case EXT4_INODE_MODE_CHARDEV:
+        return file_stream;
     case EXT4_INODE_MODE_FIFO:
         return file_pipe;
     case EXT4_INODE_MODE_SOCKET:
@@ -202,6 +205,7 @@ static int lwext4_apply_path(lwext4_mount_t *mount, const char *path, vfs_node_t
     if (ext4_raw_inode_fill(path, &ino, &inode) == EOK)
     {
         node->inode = ino;
+        if (node->type & (file_block | file_stream)) node->rdev = ext4_inode_get_dev(&inode);
         if (ext4_get_sblock(mount->mount_point, &sb) == EOK && sb != NULL)
         {
             node->size = (node->type & file_dir) ? 0 : ext4_inode_get_size(sb, &inode);
@@ -784,7 +788,29 @@ static size_t lwext4fs_write(void *file, const void *addr, size_t offset, size_t
         return VFS_STATUS_FAILED;
     }
 
-    int ret = ext4_fseek(handle->file, (int64_t)offset, SEEK_SET);
+    int ret = EOK;
+    if ((uint64_t)offset > handle->file->fsize)
+    {
+        /*
+         * Linux permits seeking past EOF and fills the gap with zeroes on the
+         * next write. lwext4's ext4_fseek() rejects such offsets and its
+         * truncate helper cannot grow files, so materialize the gap here.
+         * Linkers rely on this for out-of-order sections.
+         */
+        static const uint8_t zeroes[PAGE_SIZE] = {};
+        uint64_t gap = (uint64_t)offset - handle->file->fsize;
+
+        ret = ext4_fseek(handle->file, (int64_t)handle->file->fsize, SEEK_SET);
+        while (ret == EOK && gap > 0)
+        {
+            size_t chunk = (size_t)MIN(gap, (uint64_t)sizeof(zeroes));
+            size_t written = 0;
+            ret = ext4_fwrite(handle->file, zeroes, chunk, &written);
+            if (ret == EOK && written != chunk) ret = EIO;
+            gap -= written;
+        }
+    }
+    if (ret == EOK) ret = ext4_fseek(handle->file, (int64_t)offset, SEEK_SET);
     if (ret != EOK)
     {
         lwext4fs_unlock();
@@ -896,6 +922,52 @@ static errno_t lwext4fs_mkfile(void *parent, const char *name, vfs_node_t node)
         ext4_fclose(&fp);
         node->type = file_none;
         lwext4_apply_path(parent_handle->mount, path, node);
+        lwext4_invalidate_dir_cache(node->parent);
+    }
+    free(path);
+
+    lwext4fs_unlock();
+    return lwext4_err(ret);
+}
+
+static errno_t lwext4fs_mknod(void *parent, const char *name, vfs_node_t node, uint32_t mode, uint64_t dev)
+{
+    lwext4fs_lock();
+
+    lwext4_handle_t *parent_handle = (lwext4_handle_t *)parent;
+    if (parent_handle == NULL || dev > 0xffffffffULL)
+    {
+        lwext4fs_unlock();
+        return -EINVAL;
+    }
+
+    int filetype;
+    switch (mode & S_IFMT)
+    {
+    case S_IFCHR: filetype = EXT4_DE_CHRDEV; break;
+    case S_IFBLK: filetype = EXT4_DE_BLKDEV; break;
+    case S_IFIFO: filetype = EXT4_DE_FIFO; break;
+    case S_IFSOCK: filetype = EXT4_DE_SOCK; break;
+    default:
+        lwext4fs_unlock();
+        return -EINVAL;
+    }
+
+    char *path = lwext4_join_path(parent_handle->path, name);
+    if (path == NULL)
+    {
+        lwext4fs_unlock();
+        return -ENOMEM;
+    }
+
+    int ret = ext4_mknod(path, filetype, (uint32_t)dev);
+    if (ret == EOK) ret = ext4_mode_set(path, mode & 07777);
+    if (ret == EOK)
+    {
+        lwext4_apply_path(parent_handle->mount, path, node);
+        node->mode        = mode & 07777;
+        node->permissions = node->mode;
+        node->rdev        = dev;
         lwext4_invalidate_dir_cache(node->parent);
     }
     free(path);
@@ -1125,6 +1197,7 @@ static struct vfs_callback lwext4fs_callbacks = {
     .resize   = lwext4fs_resize,
     .del      = lwext4fs_delete,
     .rename   = lwext4fs_rename,
+    .mknod    = lwext4fs_mknod,
 };
 
 void lwext4fs_init()

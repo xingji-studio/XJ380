@@ -23,7 +23,7 @@ kmod/netserver/
 ## CONVENTIONS
 - C lwIP sources compile with `gnu11`; first-party glue compiles as freestanding GNU++17 PIC.
 - `netserver.cpp` owns module-level state: provider registration, DHCP readiness, manual IPv4, DNS override, log counters.
-- Default DNS is `223.5.5.5`; image staging also writes this to `/etc/resolv.conf`.
+- Default DNS is QEMU user networking's `10.0.2.3`; dnsfs exposes it through `/etc/resolv.conf`.
 - The network device path depends on `netdev_t` callbacks and E1000/module registration order.
 - `arch/sys_arch.cpp` is the correct layer for lwIP mutex/protect/scheduler semantics; do not scatter OS-port behavior through lwIP core files.
 - Document lwIP integration boundaries here, not inside `lwip/` child docs.

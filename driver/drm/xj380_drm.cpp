@@ -3,7 +3,7 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fs/vfs/anonfs.h>
-#include <fbdev.h>
+#include <drm/xj380_drm.h>
 #include <fs/vfs/vfs.h>
 #include <ioctl.h>
 #include <krlibc.h>
@@ -17,6 +17,7 @@
 #include <task/pcb.h>
 
 /* ---- Driver constants ---- */
+#define MAX_DRM_DEVICES      8
 #define MAX_DUMB_BUFFERS     32
 #define MAX_FB_OBJECTS       32
 #define MAX_PROP_BLOBS       16
@@ -80,8 +81,13 @@ struct event_entry {
 
 /* ---- Device state ---- */
 struct xj380_drm {
-    device_t            device;
     spin_t              lock;
+    bool                registered;
+    uint32_t            card_index;
+    int                 device_id;
+
+    /* GOP scanout owned by this DRM device. */
+    FrameBufferConfig   gop;
 
     /* singleton objects */
     uint32_t            crtc_id;
@@ -113,12 +119,29 @@ struct xj380_drm {
     bool                event_awaiting;  /* reader is sleeping */
 };
 
-static struct xj380_drm g_drm;
-static bool g_inited = false;
+static struct xj380_drm g_drm[MAX_DRM_DEVICES];
 
 /* ---- Helpers ---- */
 
-static inline bool drm_initialized() { return g_inited; }
+static inline bool drm_initialized(const struct xj380_drm *drm)
+{
+    return drm != NULL && drm->registered;
+}
+
+static struct xj380_drm *drm_by_drive(int drive)
+{
+    for (size_t i = 0; i < MAX_DRM_DEVICES; i++)
+    {
+        if (drm_initialized(&g_drm[i]) && g_drm[i].device_id == drive) return &g_drm[i];
+    }
+    return NULL;
+}
+
+static struct xj380_drm *drm_by_device(device_t *device)
+{
+    if (device == NULL) return NULL;
+    return drm_by_drive((int)device->vdiskid);
+}
 
 static void drm_monotonic_timeval(uint32_t *sec, uint32_t *usec)
 {
@@ -497,10 +520,9 @@ static void ev_queue(struct xj380_drm *drm, uint64_t user_data)
     poll_notify_event();
 }
 
-static int drm_poll(size_t events)
+static int drm_poll_device(struct xj380_drm *drm, size_t events)
 {
-    struct xj380_drm *drm = &g_drm;
-    if (!drm_initialized()) return EPOLLERR;
+    if (!drm_initialized(drm)) return EPOLLERR;
 
     int revents = 0;
     spin_lock(&drm->lock);
@@ -509,6 +531,32 @@ static int drm_poll(size_t events)
     spin_unlock(&drm->lock);
     return revents;
 }
+
+#define DEFINE_DRM_POLL_WRAPPER(index)                             \
+    static int drm_poll_##index(size_t events)                     \
+    {                                                               \
+        return drm_poll_device(&g_drm[index], events);              \
+    }
+
+DEFINE_DRM_POLL_WRAPPER(0)
+DEFINE_DRM_POLL_WRAPPER(1)
+DEFINE_DRM_POLL_WRAPPER(2)
+DEFINE_DRM_POLL_WRAPPER(3)
+DEFINE_DRM_POLL_WRAPPER(4)
+DEFINE_DRM_POLL_WRAPPER(5)
+DEFINE_DRM_POLL_WRAPPER(6)
+DEFINE_DRM_POLL_WRAPPER(7)
+
+static pollf g_drm_poll[MAX_DRM_DEVICES] = {
+    drm_poll_0,
+    drm_poll_1,
+    drm_poll_2,
+    drm_poll_3,
+    drm_poll_4,
+    drm_poll_5,
+    drm_poll_6,
+    drm_poll_7,
+};
 
 /* ---- Present: copy dumb buffer to gop framebuffer ---- */
 static bool drm_format_is_rgb_order(uint32_t format)
@@ -605,14 +653,11 @@ static int present_rect(struct xj380_drm *drm,
     struct dumb_buffer *db = &drm->dumb[idx];
     uint8_t *src = (uint8_t *)driver_phys_to_virt(db->phys_addr);
 
-    uint8_t *dst = fbdev_kernel_framebuffer();
-    if (!dst) return -ENODEV;
+    const FrameBufferConfig *gop = &drm->gop;
+    uint8_t *dst = gop->frame_buffer;
+    if (dst == NULL || gop->pixels_per_scan_line == 0) return -ENODEV;
 
-    const FrameBufferConfig *fbc = fbdev_get_fbc();
-    if (!fbc) return -ENODEV;
-
-    size_t dst_pitch = fbdev_framebuffer_pitch();
-    if (dst_pitch == 0) return -ENODEV;
+    size_t dst_pitch = (size_t)gop->pixels_per_scan_line * 4;
 
     if (src_x >= fb->width || src_y >= fb->height) return 0;
     if (crtc_x >= drm->fb_width || crtc_y >= drm->fb_height) return 0;
@@ -624,7 +669,7 @@ static int present_rect(struct xj380_drm *drm,
     if (w == 0 || h == 0) return 0;
 
     if (!drm_format_is_rgb_order(fb->format) && !drm_format_is_bgr_order(fb->format)) return -EINVAL;
-    bool dst_rgb = fbc->pixel_format == PixelFormat::kRGBR;
+    bool dst_rgb = gop->pixel_format == PixelFormat::kRGBR;
 
     src += fb->offset;
     size_t row_bytes = (size_t)w * 4;
@@ -636,7 +681,6 @@ static int present_rect(struct xj380_drm *drm,
             uint8_t *src_row = src + (size_t)(src_y + y) * (size_t)fb->pitch + (size_t)src_x * 4;
             memcpy(dst_row, src_row, row_bytes);
         }
-        fbdev_present_kernel_region(crtc_x, crtc_y, crtc_x + w, crtc_y + h);
         return 0;
     }
 
@@ -667,8 +711,6 @@ static int present_rect(struct xj380_drm *drm,
         }
     }
 
-    /* Tell fbdev to actually flush to GOP */
-    fbdev_present_kernel_region(crtc_x, crtc_y, crtc_x + w, crtc_y + h);
     return 0;
 }
 
@@ -812,7 +854,7 @@ static int drm_get_stats(struct drm_stats *stats)
     return 0;
 }
 
-static int drm_wait_vblank(union drm_wait_vblank *vblank)
+static int drm_wait_vblank(struct xj380_drm *drm, union drm_wait_vblank *vblank)
 {
     if (!vblank) return -EFAULT;
     union drm_wait_vblank kv;
@@ -823,9 +865,9 @@ static int drm_wait_vblank(union drm_wait_vblank *vblank)
     uint32_t usec;
     drm_monotonic_timeval(&sec, &usec);
 
-    spin_lock(&g_drm.lock);
-    kv.reply.sequence = ++g_drm.vblank_sequence;
-    spin_unlock(&g_drm.lock);
+    spin_lock(&drm->lock);
+    kv.reply.sequence = ++drm->vblank_sequence;
+    spin_unlock(&drm->lock);
     kv.reply.tval_sec = sec;
     kv.reply.tval_usec = usec;
     if (!copy_to_user_pagedir(get_current_task()->parent_group->pagedir, vblank, &kv, sizeof(kv)))
@@ -2076,9 +2118,8 @@ static int drm_mode_getpropblob(struct xj380_drm *drm, struct drm_mode_get_blob 
 
 static int drm_ioctl(device_t *dev, size_t req, void *arg)
 {
-    (void)dev;
-    struct xj380_drm *drm = &g_drm;
-    if (!drm_initialized()) return -ENODEV;
+    struct xj380_drm *drm = drm_by_device(dev);
+    if (!drm_initialized(drm)) return -ENODEV;
 
     /*
      * Linux ioctl commands are 32-bit values. The syscall path may sign-extend
@@ -2096,7 +2137,7 @@ static int drm_ioctl(device_t *dev, size_t req, void *arg)
     case DRM_IOCTL_GET_CAP:          ret = drm_get_cap((struct drm_get_cap *)arg); break;
     case DRM_IOCTL_SET_VERSION:      ret = drm_set_version((struct drm_set_version *)arg); break;
     case DRM_IOCTL_GET_STATS:        ret = drm_get_stats((struct drm_stats *)arg); break;
-    case DRM_IOCTL_WAIT_VBLANK:      ret = drm_wait_vblank((union drm_wait_vblank *)arg); break;
+    case DRM_IOCTL_WAIT_VBLANK:      ret = drm_wait_vblank(drm, (union drm_wait_vblank *)arg); break;
     case DRM_IOCTL_SET_CLIENT_CAP:   ret = drm_set_client_cap(drm, (struct drm_set_client_cap *)arg, NULL); break;
     case DRM_IOCTL_PRIME_HANDLE_TO_FD: ret = drm_prime_handle_to_fd(drm, (struct drm_prime_handle *)arg); break;
     case DRM_IOCTL_PRIME_FD_TO_HANDLE: ret = drm_prime_fd_to_handle(drm, (struct drm_prime_handle *)arg); break;
@@ -2155,9 +2196,9 @@ static int drm_ioctl(device_t *dev, size_t req, void *arg)
 /* ---- read (event dequeuer) ---- */
 static size_t drm_read(int drive, uint8_t *buf, size_t len, size_t offset)
 {
-    (void)drive; (void)offset;
-    struct xj380_drm *drm = &g_drm;
-    if (!drm_initialized()) return (size_t)-ENODEV;
+    (void)offset;
+    struct xj380_drm *drm = drm_by_drive(drive);
+    if (!drm_initialized(drm)) return (size_t)-ENODEV;
     if (len < sizeof(struct drm_event_vblank)) return (size_t)-EINVAL;
 
     spin_lock(&drm->lock);
@@ -2178,9 +2219,8 @@ static size_t drm_read(int drive, uint8_t *buf, size_t len, size_t offset)
 /* ---- mmap (dumb buffer map to user) ---- */
 static void *drm_map(int drive, void *addr, size_t len, size_t offset)
 {
-    (void)drive;
-    struct xj380_drm *drm = &g_drm;
-    if (!drm_initialized()) return NULL;
+    struct xj380_drm *drm = drm_by_drive(drive);
+    if (!drm_initialized(drm)) return NULL;
     if (offset == 0 || len == 0 || addr == NULL) return NULL;
 
     /* Look up the dumb buffer by physical address (offset) */
@@ -2199,76 +2239,86 @@ static void *drm_map(int drive, void *addr, size_t len, size_t offset)
     return NULL;
 }
 
-/* ---- Init ---- */
+/* ---- Device registration ---- */
 
-void drm_init()
+int drm_register_device(const FrameBufferConfig *gop)
 {
-    write_serial_string("[udev-trace] drm:init begin\n");
-    if (!fbdev_ready()) {
-        write_serial_string("[udev-trace] drm:init fbdev-not-ready skip\n");
-        write_serial_string("drm: fbdev not ready, skipping\n");
-        return;
+    if (gop == NULL || gop->frame_buffer == NULL || gop->horizontal_resolution == 0 ||
+        gop->vertical_resolution == 0 || gop->pixels_per_scan_line < gop->horizontal_resolution)
+        return -EINVAL;
+    if (gop->pixel_format != PixelFormat::kRGBR && gop->pixel_format != PixelFormat::kBGRR)
+        return -EINVAL;
+
+    for (size_t i = 0; i < MAX_DRM_DEVICES; i++)
+    {
+        if (drm_initialized(&g_drm[i]) && g_drm[i].gop.frame_buffer == gop->frame_buffer)
+            return (int)g_drm[i].card_index;
     }
 
-    memset(&g_drm, 0, sizeof(g_drm));
-    spin_init(&g_drm.lock);
-
-    strncpy(g_drm.drv_name, "xj380", sizeof(g_drm.drv_name) - 1);
-    strncpy(g_drm.drv_date, "20260525", sizeof(g_drm.drv_date) - 1);
-    strncpy(g_drm.drv_desc, "XJ380 DRM driver", sizeof(g_drm.drv_desc) - 1);
-
-    /* Get framebuffer dimensions from fbdev */
-    g_drm.fb_width  = 1024;//先这样吧
-    g_drm.fb_height = 768;
-
-    const FrameBufferConfig *fbc = fbdev_get_fbc();
-    if (fbc) {
-        g_drm.fb_width  = fbc->horizontal_resolution;
-        g_drm.fb_height = fbc->vertical_resolution;
+    size_t card_index = MAX_DRM_DEVICES;
+    for (size_t i = 0; i < MAX_DRM_DEVICES; i++)
+    {
+        if (!g_drm[i].registered)
+        {
+            card_index = i;
+            break;
+        }
     }
-    write_serial_fmt("[udev-trace] drm:init fb=%ux%u fbc=%p\n", g_drm.fb_width, g_drm.fb_height, fbc);
-    drm_init_mode(&g_drm.mode, g_drm.fb_width, g_drm.fb_height, 60);
-    
-    /* 调试输出 */
-    write_serial_fmt("[drm] mode: %dx%d, clock=%d kHz, htotal=%d, vtotal=%d, vrefresh=%d\n",
-                     g_drm.mode.hdisplay, g_drm.mode.vdisplay,
-                     g_drm.mode.clock, g_drm.mode.htotal, 
-                     g_drm.mode.vtotal, g_drm.mode.vrefresh);
-    
-    /* Object IDs */
-    g_drm.crtc_id      = 1;
-    g_drm.connector_id = 2;
-    g_drm.encoder_id   = 3;
-    g_drm.plane_id     = 4;
-    g_drm.next_fb_id   = 10;
+    if (card_index == MAX_DRM_DEVICES) return -ENOSPC;
 
-    /* Register /dev/dri/card0 */
-    device_t dev = {};
-    dev.read   = drm_read;
-    dev.write  = NULL;
-    dev.ioctl  = drm_ioctl;
-    dev.map    = drm_map;
-    dev.poll   = drm_poll;
-    dev.flag   = 1;
-    dev.type   = DEVICE_STREAM;
-    dev.size   = 0;
-    dev.sector_size = 1;
-    dev.max_size = 0;
-    dev.major = 226;
-    dev.minor = 0;
-    strcpy(dev.drive_name, "card0");
+    struct xj380_drm *drm = &g_drm[card_index];
+    memset(drm, 0, sizeof(*drm));
+    spin_init(&drm->lock);
+    drm->card_index = (uint32_t)card_index;
+    drm->device_id = -1;
+    drm->gop = *gop;
+    drm->fb_width = gop->horizontal_resolution;
+    drm->fb_height = gop->vertical_resolution;
 
-    g_inited = true;
+    strncpy(drm->drv_name, "xj380", sizeof(drm->drv_name) - 1);
+    strncpy(drm->drv_date, "20260525", sizeof(drm->drv_date) - 1);
+    strncpy(drm->drv_desc, "XJ380 DRM driver", sizeof(drm->drv_desc) - 1);
+    drm_init_mode(&drm->mode, drm->fb_width, drm->fb_height, 60);
 
+    drm->crtc_id = 1;
+    drm->connector_id = 2;
+    drm->encoder_id = 3;
+    drm->plane_id = 4;
+    drm->next_fb_id = 10;
+
+    device_t device = {};
+    device.read = drm_read;
+    device.ioctl = drm_ioctl;
+    device.map = drm_map;
+    device.poll = g_drm_poll[card_index];
+    device.flag = 1;
+    device.type = DEVICE_STREAM;
+    device.sector_size = 1;
+    device.major = 226;
+    device.minor = (uint32_t)card_index;
+    snprintf(device.drive_name, sizeof(device.drive_name), "card%u", (uint32_t)card_index);
+
+    char device_path[32];
+    snprintf(device_path, sizeof(device_path), "dri/card%u", (uint32_t)card_index);
     errno_t mkdir_ret = vfs_mkdir("/dev/dri");
-    write_serial_fmt("[udev-trace] drm:init mkdir /dev/dri ret=%d\n", mkdir_ret);
-    int dev_id = regist_device("dri/card0", dev);
-    write_serial_fmt("[udev-trace] drm:init regist_device dri/card0 id=%d major=%u minor=%u\n",
-                     dev_id,
-                     dev.major,
-                     dev.minor);
+    write_serial_fmt("[udev-trace] drm:register mkdir=/dev/dri ret=%d card=%u\n",
+                     mkdir_ret,
+                     (uint32_t)card_index);
 
-    write_serial_fmt("drm: XJ380 DRM initialized, fb=%ux%u\n", g_drm.fb_width, g_drm.fb_height);
+    int device_id = regist_device(device_path, device);
+    if (device_id < 0)
+    {
+        memset(drm, 0, sizeof(*drm));
+        return -ENOSPC;
+    }
+
+    drm->device_id = device_id;
+    drm->registered = true;
+    write_serial_fmt("drm: registered /dev/%s id=%d fb=%ux%u gop=%p\n",
+                     device_path,
+                     device_id,
+                     drm->fb_width,
+                     drm->fb_height,
+                     drm->gop.frame_buffer);
+    return (int)card_index;
 }
-
-extern "C" void drm_init_c() { drm_init(); }

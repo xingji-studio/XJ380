@@ -46,13 +46,11 @@ void syscall_handler();
 
 void nv_handler();
 
-void sb16_interr();
-
 // 默认处理程序
 void undefined_interrupt();
-
-void hda_interrupt();
 void ipi_smoke_handler();
+void ipi_tlb_shootdown_handler();
+void ipi_reschedule_handler();
 void xhci_interrupt();
 
 #ifdef __cplusplus

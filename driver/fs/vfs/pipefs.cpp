@@ -30,15 +30,50 @@ static bool pipe_add_waiter(task_block_list_t *head, tcb_t task) {
     return true;
 }
 
-static void pipe_wake_waiters(task_block_list_t *head) {
+static task_block_list_t *pipe_take_waiters(task_block_list_t *head) {
     task_block_list_t *node = head->next;
     head->next = NULL;
+    return node;
+}
+
+static void pipe_wake_waiters(task_block_list_t *node) {
     while (node != NULL) {
         task_block_list_t *next = node->next;
         scheduler_wake_task(node->thread);
         free(node);
         node = next;
     }
+}
+
+static bool pipe_can_destroy_locked(pipe_info_t *pipe) {
+    return pipe->write_fds == 0 && pipe->read_fds == 0 && pipe->read_spec == NULL &&
+           pipe->write_spec == NULL && pipe->active_operations == 0;
+}
+
+static void pipe_destroy(pipe_info_t *pipe) {
+    free(pipe->buf);
+    free(pipe);
+}
+
+static pipe_info_t *pipe_begin_operation(pipe_specific_t *spec) {
+    if (spec == NULL || spec->info == NULL) return NULL;
+
+    pipe_info_t *pipe = spec->info;
+    spin_lock(&pipe->lock);
+    pipe->active_operations++;
+    spin_unlock(&pipe->lock);
+    return pipe;
+}
+
+static size_t pipe_finish_operation(pipe_info_t *pipe, size_t result) {
+    bool destroy = false;
+    spin_lock(&pipe->lock);
+    if (pipe->active_operations != 0) pipe->active_operations--;
+    destroy = pipe_can_destroy_locked(pipe);
+    spin_unlock(&pipe->lock);
+
+    if (destroy) pipe_destroy(pipe);
+    return result;
 }
 
 static void pipe_wait_on(pipe_info_t *pipe, task_block_list_t *head) {
@@ -73,38 +108,38 @@ void pipefs_open(void *parent, const char *name, vfs_node_t node) {
 
 size_t pipefs_read(void *file, void *addr, size_t offset, size_t size) {
     (void)offset;
+    if (size == 0) return 0;
     if (size > PIPE_BUFF) size = PIPE_BUFF;
 
     pipe_specific_t *spec = (pipe_specific_t *)file;
-    if (!spec) return -EINVAL;
-    pipe_info_t *pipe = spec->info;
-    if (!pipe) return -EINVAL;
+    pipe_info_t *pipe = pipe_begin_operation(spec);
+    if (pipe == NULL) return -EINVAL;
 
     while (true) {
         spin_lock(&pipe->lock);
         if (pipe->ptr != 0) {
+            bool was_full = pipe->ptr == PIPE_BUFF;
             uint32_t to_read = MIN(size, pipe->ptr);
             memcpy(addr, pipe->buf, to_read);
             if (pipe->ptr > to_read) {
                 memmove(pipe->buf, pipe->buf + to_read, pipe->ptr - to_read);
             }
             pipe->ptr -= to_read;
-            pipe_wake_waiters(&pipe->blocking_write);
+            task_block_list_t *waiters = pipe_take_waiters(&pipe->blocking_write);
             spin_unlock(&pipe->lock);
-            return to_read;
+            pipe_wake_waiters(waiters);
+            if (was_full) poll_notify_event();
+            return pipe_finish_operation(pipe, to_read);
         }
         if (pipe->write_fds == 0) {
             spin_unlock(&pipe->lock);
-            return 0;
+            return pipe_finish_operation(pipe, 0);
         }
         pipe_wait_on(pipe, &pipe->blocking_read);
     }
 }
 
-size_t pipe_write_inner(void *file, const void *addr, size_t size) {
-    pipe_specific_t *spec = (pipe_specific_t *)file;
-    pipe_info_t     *pipe = spec->info;
-
+static size_t pipe_write_inner(pipe_info_t *pipe, const void *addr, size_t size) {
     while (true) {
         spin_lock(&pipe->lock);
         if (pipe->read_fds == 0) {
@@ -112,10 +147,13 @@ size_t pipe_write_inner(void *file, const void *addr, size_t size) {
             return (size_t)-EPIPE;
         }
         if ((PIPE_BUFF - pipe->ptr) >= size) {
+            bool was_empty = pipe->ptr == 0;
             memcpy(&pipe->buf[pipe->ptr], addr, size);
             pipe->ptr += size;
-            pipe_wake_waiters(&pipe->blocking_read);
+            task_block_list_t *waiters = pipe_take_waiters(&pipe->blocking_read);
             spin_unlock(&pipe->lock);
+            pipe_wake_waiters(waiters);
+            if (was_empty) poll_notify_event();
             return size;
         }
         pipe_wait_on(pipe, &pipe->blocking_write);
@@ -124,6 +162,12 @@ size_t pipe_write_inner(void *file, const void *addr, size_t size) {
 
 size_t pipefs_write(void *file, const void *addr, size_t offset, size_t size) {
     (void)offset;
+    if (size == 0) return 0;
+
+    pipe_specific_t *spec = (pipe_specific_t *)file;
+    pipe_info_t *pipe = pipe_begin_operation(spec);
+    if (pipe == NULL) return -EINVAL;
+
     size_t ret       = 0;
     size_t chunks    = size / PIPE_BUFF;
     size_t remainder = size % PIPE_BUFF;
@@ -132,8 +176,9 @@ size_t pipefs_write(void *file, const void *addr, size_t offset, size_t size) {
             size_t cycle = 0;
             while (cycle != PIPE_BUFF)
             {
-                size_t wrote = pipe_write_inner(file, (const char *)addr + i * PIPE_BUFF + cycle, PIPE_BUFF - cycle);
-                if (wrote == (size_t)-EPIPE) return ret ? ret : wrote;
+                size_t wrote =
+                    pipe_write_inner(pipe, (const char *)addr + i * PIPE_BUFF + cycle, PIPE_BUFF - cycle);
+                if (wrote == (size_t)-EPIPE) return pipe_finish_operation(pipe, ret ? ret : wrote);
                 cycle += wrote;
             }
             ret += cycle;
@@ -143,36 +188,21 @@ size_t pipefs_write(void *file, const void *addr, size_t offset, size_t size) {
         size_t cycle = 0;
         while (cycle != remainder)
         {
-            size_t wrote = pipe_write_inner(file, (const char *)addr + chunks * PIPE_BUFF + cycle, remainder - cycle);
-            if (wrote == (size_t)-EPIPE) return ret ? ret : wrote;
+            size_t wrote =
+                pipe_write_inner(pipe, (const char *)addr + chunks * PIPE_BUFF + cycle, remainder - cycle);
+            if (wrote == (size_t)-EPIPE) return pipe_finish_operation(pipe, ret ? ret : wrote);
             cycle += wrote;
         }
         ret += cycle;
     }
 
-    return ret;
+    return pipe_finish_operation(pipe, ret);
 }
 
 int pipefs_ioctl(void *file, ssize_t cmd, ssize_t arg) {
     switch (cmd) {
     default: return -ENOSYS;
     }
-}
-
-static void pipefs_trace_close(const char *stage, pipe_specific_t *spec, pipe_info_t *pipe) {
-    if (spec == NULL || pipe == NULL) return;
-
-    write_serial_fmt("[udev-trace] pipefs:close-%s name=%s node=%p spec=%p pipe=%p end=%s read_fds=%d write_fds=%d ref=%u ptr=%u\n",
-                     stage != NULL ? stage : "?",
-                     spec->node != NULL && spec->node->name != NULL ? spec->node->name : "(null)",
-                     spec->node,
-                     spec,
-                     pipe,
-                     spec->write ? "write" : "read",
-                     pipe->read_fds,
-                     pipe->write_fds,
-                     spec->node != NULL ? spec->node->refcount : 0,
-                     pipe->ptr);
 }
 
 bool pipefs_close(void *current) {
@@ -187,18 +217,22 @@ bool pipefs_close(void *current) {
 
     bool release_spec = spec->node == NULL || spec->node->refcount == 0;
     bool free_pipe    = false;
+    bool notify_poll  = false;
+    task_block_list_t *read_waiters = NULL;
+    task_block_list_t *write_waiters = NULL;
 
     spin_lock(&pipe->lock);
-    pipefs_trace_close("begin", spec, pipe);
     if (spec->write) {
         if (pipe->write_fds > 0) pipe->write_fds--;
         if (pipe->write_fds == 0) {
-            pipe_wake_waiters(&pipe->blocking_read);
+            read_waiters = pipe_take_waiters(&pipe->blocking_read);
+            notify_poll = true;
         }
     } else {
         if (pipe->read_fds > 0) pipe->read_fds--;
         if (pipe->read_fds == 0) {
-            pipe_wake_waiters(&pipe->blocking_write);
+            write_waiters = pipe_take_waiters(&pipe->blocking_write);
+            notify_poll = true;
         }
     }
     if (release_spec) {
@@ -207,17 +241,18 @@ bool pipefs_close(void *current) {
         if (spec->node != NULL && spec->node->handle == spec) spec->node->handle = NULL;
         spec->info = NULL;
     }
-    free_pipe = (pipe->write_fds == 0 && pipe->read_fds == 0 &&
-                 pipe->read_spec == NULL && pipe->write_spec == NULL);
-    pipefs_trace_close("end", spec, pipe);
+    free_pipe = pipe_can_destroy_locked(pipe);
     spin_unlock(&pipe->lock);
+
+    pipe_wake_waiters(read_waiters);
+    pipe_wake_waiters(write_waiters);
+    if (notify_poll) poll_notify_event();
 
     if (release_spec) {
         free(spec);
     }
     if (free_pipe) {
-        free(pipe->buf);
-        free(pipe);
+        pipe_destroy(pipe);
     }
 
     return true;

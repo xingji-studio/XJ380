@@ -18,6 +18,8 @@ typedef struct tmpfs_entry {
     size_t              page_count;
     size_t              page_capacity;
     bool                is_dir;
+    uint16_t            type;
+    uint64_t            rdev;
     uint64_t            inode;
 } tmpfs_entry_t;
 
@@ -58,6 +60,7 @@ static tmpfs_entry_t *tmpfs_alloc_entry(vfs_node_t node, tmpfs_entry_t *parent, 
         return NULL;
     }
     entry->is_dir = is_dir;
+    entry->type   = is_dir ? file_dir : file_none;
     entry->inode  = tmpfs_next_ino++;
     entry->next   = tmpfs_entries;
     tmpfs_entries = entry;
@@ -186,11 +189,12 @@ static void tmpfs_zero_range(tmpfs_entry_t *entry, size_t start, size_t end)
 static void tmpfs_apply_stat(tmpfs_entry_t *entry, vfs_node_t node)
 {
     node->fsid  = tmpfs_id;
-    node->type  = entry->is_dir ? file_dir : file_none;
+    node->type  = entry->type;
     node->size  = entry->is_dir ? 0 : entry->size;
     node->inode = entry->inode;
     node->blksz = PAGE_SIZE;
     node->dev   = node->root != NULL ? node->root->dev : 0;
+    node->rdev  = entry->rdev;
     node->mode  = node->mode == 0 ? (entry->is_dir ? 0777 : 0666) : node->mode;
 }
 
@@ -277,6 +281,43 @@ static errno_t tmpfs_mkfile(void *parent, const char *name, vfs_node_t node)
     return VFS_STATUS_SUCCESS;
 }
 
+static errno_t tmpfs_mknod(void *parent, const char *name, vfs_node_t node, uint32_t mode, uint64_t dev)
+{
+    uint16_t type;
+    switch (mode & S_IFMT)
+    {
+    case S_IFCHR: type = file_stream; break;
+    case S_IFBLK: type = file_block; break;
+    case S_IFIFO: type = file_pipe; break;
+    case S_IFSOCK: type = file_socket; break;
+    default: return -EINVAL;
+    }
+
+    spin_lock(&tmpfs_lock);
+    tmpfs_entry_t *parent_entry = (tmpfs_entry_t *)parent;
+    if (parent_entry == NULL || !parent_entry->is_dir || tmpfs_find_child(parent_entry, name) != NULL)
+    {
+        spin_unlock(&tmpfs_lock);
+        return -EEXIST;
+    }
+
+    tmpfs_entry_t *entry = tmpfs_alloc_entry(node, parent_entry, name, false);
+    if (entry == NULL)
+    {
+        spin_unlock(&tmpfs_lock);
+        return -ENOMEM;
+    }
+
+    entry->type  = type;
+    entry->rdev  = dev;
+    node->handle = entry;
+    tmpfs_apply_stat(entry, node);
+    node->mode        = mode & 07777;
+    node->permissions = node->mode;
+    spin_unlock(&tmpfs_lock);
+    return VFS_STATUS_SUCCESS;
+}
+
 static size_t tmpfs_read(void *file, void *addr, size_t offset, size_t size)
 {
     if (file == NULL || addr == NULL) return VFS_STATUS_FAILED;
@@ -327,6 +368,31 @@ static void tmpfs_resize(void *file, uint64_t size)
         entry->size = (size_t)size;
     }
     spin_unlock(&tmpfs_lock);
+}
+
+static errno_t tmpfs_punch_hole(void *file, uint64_t offset, uint64_t length)
+{
+    if (file == NULL || offset > (uint64_t)((size_t)-1) || length > (uint64_t)((size_t)-1)) return -EINVAL;
+
+    spin_lock(&tmpfs_lock);
+    tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
+    if (entry->is_dir)
+    {
+        spin_unlock(&tmpfs_lock);
+        return -EISDIR;
+    }
+    if (offset >= entry->size)
+    {
+        spin_unlock(&tmpfs_lock);
+        return EOK;
+    }
+
+    size_t start = (size_t)offset;
+    size_t available = entry->size - start;
+    size_t clear_length = MIN((size_t)length, available);
+    tmpfs_zero_range(entry, start, start + clear_length);
+    spin_unlock(&tmpfs_lock);
+    return EOK;
 }
 
 static void *tmpfs_map(void *file, void *addr, size_t offset, size_t size, size_t prot, size_t flags)
@@ -457,32 +523,42 @@ static struct vfs_callback tmpfs_callbacks = {
     .poll     = tmpfs_poll,
     .map      = tmpfs_map,
     .resize   = tmpfs_resize,
+    .punch_hole = tmpfs_punch_hole,
     .del      = tmpfs_delete,
     .rename   = tmpfs_rename,
+    .mknod    = tmpfs_mknod,
 };
 
-int tmpfs_setup(void)
+int tmpfs_register(void)
 {
+    if (tmpfs_id != 0) return tmpfs_id > 0 ? 0 : -EIO;
     tmpfs_id = vfs_regist("tmpfs", &tmpfs_callbacks, TMPFS_REGISTER_ID, 0x01021994);
     if (tmpfs_id == VFS_STATUS_FAILED) return -EIO;
+    return 0;
+}
 
-    vfs_mkdir("/tmp");
-    vfs_node_t tmp = vfs_open("/tmp");
+int tmpfs_mount_path(const char *path)
+{
+    if (path == NULL || *path == '\0') return -EINVAL;
+    if (tmpfs_register() < 0) return -EIO;
+
+    vfs_mkdir(path);
+    vfs_node_t tmp = vfs_open(path);
     if (tmp == NULL) return -ENOENT;
     if (vfs_mount((const char *)TMPFS_REGISTER_ID, tmp) == VFS_STATUS_FAILED) return -EIO;
     vfs_close(tmp);
+    return 0;
+}
 
-    vfs_mkdir("/run");
-    vfs_node_t run = vfs_open("/run");
-    if (run == NULL) return -ENOENT;
-    if (vfs_mount((const char *)TMPFS_REGISTER_ID, run) == VFS_STATUS_FAILED) return -EIO;
-    vfs_close(run);
+int tmpfs_setup(void)
+{
+    if (tmpfs_register() < 0) return -EIO;
 
-    vfs_mkdir("/dev/shm");
-    vfs_node_t shm = vfs_open("/dev/shm");
-    if (shm == NULL) return -ENOENT;
-    if (vfs_mount((const char *)TMPFS_REGISTER_ID, shm) == VFS_STATUS_FAILED) return -EIO;
+    if (tmpfs_mount_path("/tmp") < 0) return -ENOENT;
+
+    if (tmpfs_mount_path("/run") < 0) return -ENOENT;
+
+    if (tmpfs_mount_path("/dev/shm") < 0) return -ENOENT;
     write_serial_fmt("tmpfs: mounted /dev/shm\n");
-    vfs_close(shm);
     return 0;
 }

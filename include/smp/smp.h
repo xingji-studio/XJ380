@@ -49,6 +49,7 @@ struct PROCESSOR_INFO
     uint64_t            syscall_user_rax;
     page_directory_t    directory_snapshot; // 当前核心最近一次页表快照
     volatile bool       scheduler_disabled; // 当前核心的本地调度禁止状态
+    volatile uint64_t   loaded_page_table_root;
 };
 
 struct XSK_SMP_INFO

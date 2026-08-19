@@ -1,0 +1,127 @@
+#!/bin/sh
+# SPDX-License-Identifier: LicenseRef-XJ380-Proprietary
+
+set -eu
+
+readonly runtime_dir=/run/user/0
+
+log_error()
+{
+    printf 'xj380-session: %s\n' "$*" >&2
+}
+
+mount_runtime_filesystems()
+{
+    mkdir -p /tmp /dev/shm /proc /sys
+    mount -t devfs devfs /dev
+    mount -t sysfs sysfs /sys
+    mount -t tmpfs tmpfs /tmp
+    mount -t tmpfs tmpfs /dev/shm
+    mount -t proc proc /proc
+}
+
+create_runtime_layout()
+{
+    mkdir -p /tmp/.X11-unix /tmp/.ICE-unix /root/.config/dconf /run/dbus /var/lib/dbus "$runtime_dir"
+    chmod 01777 /tmp/.X11-unix /tmp/.ICE-unix
+    chmod 0700 "$runtime_dir"
+}
+
+wait_for_udev()
+{
+    attempts=0
+    while [ ! -e /run/udev/control ]
+    do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 200 ]
+        then
+            log_error "udev control socket did not appear"
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+prepare_standalone_services()
+{
+    mount_runtime_filesystems
+    create_runtime_layout
+    dbus-uuidgen --ensure
+    dbus-daemon --system --fork
+    udevd --daemon
+    wait_for_udev
+    udevadm trigger --type=subsystems --action=add
+    udevadm trigger --type=devices --action=add
+    udevadm settle --timeout=30
+}
+
+find_service_root()
+{
+    if [ -d /run/runit/runsvdir/current ]
+    then
+        printf '%s\n' /run/runit/runsvdir/current
+    else
+        printf '%s\n' /etc/runit/runsvdir/current
+    fi
+}
+
+require_supervised_services()
+{
+    service_root=$(find_service_root)
+    for service_name in dbus elogind polkitd seatd udevd
+    do
+        if [ ! -d "$service_root/$service_name" ] || ! sv check "$service_root/$service_name" >/dev/null
+        then
+            log_error "required service is unavailable: $service_name"
+            return 1
+        fi
+    done
+
+    for console_name in agetty-tty1 agetty-tty2 agetty-tty3 agetty-tty4 agetty-tty5 agetty-tty6
+    do
+        if [ -d "$service_root/$console_name" ]
+        then
+            sv down "$service_root/$console_name" >/dev/null 2>&1 || true
+        fi
+    done
+
+    create_runtime_layout
+    udevadm settle --timeout=30
+}
+
+launch_desktop()
+{
+    export HOME=/root
+    export SHELL=/bin/bash
+    export LANG=en_US.UTF-8
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    export XDG_RUNTIME_DIR="$runtime_dir"
+    export XDG_CONFIG_DIRS=/etc/xdg
+    export XDG_SESSION_TYPE=wayland
+    export XDG_SESSION_DESKTOP=xfce
+    export XDG_CURRENT_DESKTOP=XFCE
+    export NO_AT_BRIDGE=1
+    export XCURSOR_THEME=Adwaita
+    export XCURSOR_SIZE=24
+    export XCURSOR_PATH=/usr/share/icons:/usr/share/pixmaps
+    export SDL_VIDEODRIVER=wayland
+    export SDL_AUDIODRIVER=pipewire
+
+    /usr/bin/fc-match sans-serif
+    exec dbus-run-session -- seatd-launch -- startxfce4 --wayland
+}
+
+case "${1:-}" in
+boot)
+    prepare_standalone_services
+    ;;
+supervised)
+    require_supervised_services
+    ;;
+*)
+    log_error "usage: graphical-session {boot|supervised}"
+    exit 2
+    ;;
+esac
+
+launch_desktop

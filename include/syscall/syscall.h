@@ -270,6 +270,7 @@
 #define SYS_NANOSLEEP 35
 
 #define SYS_ALARM 37
+#define SYS_SETITIMER 38
 
 #define SYS_GETPID 39
 #define SYS_SENDFILE 40
@@ -327,6 +328,7 @@
 #define SYS_GETTIMEOFDAY 96
 #define SYS_GETRLIMIT 97
 
+#define SYS_GETRUSAGE 98
 #define SYS_SYSINFO 99
 #define SYS_GETUID 102
 #define SYS_GETGID 104
@@ -424,6 +426,7 @@ struct sched_param
 
 #define SYS_OPENAT 257
 #define SYS_MKDIRAT 258
+#define SYS_MKNODAT 259
 #define SYS_FCHOWNAT 260
 #define SYS_NEWFSTATAT 262
 #define SYS_UNLINKAT 263
@@ -453,6 +456,7 @@ struct sched_param
 #define SYS_TIMERFD_SETTIME 286
 #define SYS_PRLIMIT64 302
 #define SYS_SENDMMSG 307
+#define SYS_GETCPU 309
 #define SYS_RENAMEAT2 316
 #define SYS_MEMFD_CREATE 319
 #define SYS_GETRANDOM 318
@@ -574,6 +578,31 @@ struct timeval {
     long tv_sec;
     long tv_usec;
 };
+
+struct itimerval {
+    struct timeval it_interval;
+    struct timeval it_value;
+};
+
+struct rusage {
+    struct timeval ru_utime;
+    struct timeval ru_stime;
+    long           ru_maxrss;
+    long           ru_ixrss;
+    long           ru_idrss;
+    long           ru_isrss;
+    long           ru_minflt;
+    long           ru_majflt;
+    long           ru_nswap;
+    long           ru_inblock;
+    long           ru_oublock;
+    long           ru_msgsnd;
+    long           ru_msgrcv;
+    long           ru_nsignals;
+    long           ru_nvcsw;
+    long           ru_nivcsw;
+};
+
 struct rlimit {
     uint64_t rlim_cur;
     uint64_t rlim_max;
@@ -733,6 +762,7 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
          uint64_t offset);//sb
 sys_(mprotect, uint64_t addr, size_t length, uint64_t prot);
 sys_(munmap, uint64_t addr, size_t size);//fuck
+sys_(msync, uint64_t addr, size_t length, int flags);
 
 sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags,
          uint64_t new_addr);//g
@@ -758,6 +788,7 @@ sys_(epoll_pwait2, int epfd, struct epoll_event *events, int maxevents, const st
 sys_(sched_setscheduler, int pid, int policy, const struct sched_param *param);
 sys_(sched_setaffinity, int pid, size_t cpusetsize, const void *mask);
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask);
+sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
 sys_(kill, int pid, int sig);
 sys_(tgkill, int tgid, int tid, int sig);
@@ -778,6 +809,9 @@ sys_(execve, char *path, char **argv, char **envp);
 sys_(fstat, int fd, struct stat *buf);
 sys_(time, int64_t *timer);
 sys_(gettimeofday, struct timeval *tv, void *tz);
+sys_(alarm, uint64_t seconds);
+sys_(setitimer, int which, const struct itimerval *value, struct itimerval *old_value);
+sys_(getrusage, int who, struct rusage *usage);
 sys_(clock_gettime, uint64_t arg0, struct timespec *ts);
 sys_(sendfile, int out_fd, int in_fd, uint64_t *offset_ptr, size_t count);
 sys_(statfs, char *path, struct statfs *buf);
@@ -818,6 +852,7 @@ sys_(readlink);
 sys_(readlinkat, int dirfd, char *path, char *buf, size_t size);
 sys_(name_to_handle_at, int dirfd, char *pathname, void *handle, int *mount_id, uint32_t flags);
 sys_(mkdirat, int dirfd, char *pathname, uint64_t mode);
+sys_(mknodat, int dirfd, char *pathname, uint64_t mode, uint64_t dev);
 sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath);
 sys_(renameat2, int olddirfd, char *oldpath, int newdirfd, char *newpath, uint32_t flags);
 sys_(linkat, int olddirfd, char *oldpath, int newdirfd, char *newpath, int flags);
@@ -881,6 +916,8 @@ sys_(getdents64, int fd, void *dents, size_t size);
 sys_(pselect6, uint64_t nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timespec *timeout,
      WeirdPselect6 *weirdPselect6);
 sys_(select, int nfds, uint8_t *read, uint8_t *write, uint8_t *except, struct timeval *timeout);
+
+void syscall_itimer_tick();
 sys_(lseek, int fd, int64_t offset, size_t whence);
 sys_(mkdir, char *name, uint64_t mode);
 sys_(clock_getres);

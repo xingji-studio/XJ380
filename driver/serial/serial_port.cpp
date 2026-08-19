@@ -39,194 +39,20 @@ static bool serial_is_suppressed_prefix(const char *str)
     if (serial_has_prefix(str, "[stderr ")) return true;
     if (serial_has_prefix(str, "[stdout ")) return true;
 #endif
+#if !CONFIG_KERNEL_BUSYBOX_DEBUG
+    /* Process creation is frequent during desktop startup.  At 38400 baud,
+     * emitting these informational lines can consume an entire time slice. */
+    if (serial_has_prefix(str, "Creating User Process.")) return true;
+    if (serial_has_prefix(str, "Creating User Thread.")) return true;
+    if (serial_has_prefix(str, "CWD: ")) return true;
+    if (serial_has_prefix(str, "ELF interpreter: ")) return true;
+    if (serial_has_prefix(str, "execve process name :")) return true;
+    if (serial_has_prefix(str, "fork name: ")) return true;
+    if (serial_has_prefix(str, "FORK PID: ")) return true;
+    if (serial_has_prefix(str, "task: Freeing process ")) return true;
+#endif
     return false;
 }
-
-#if BUILD_EDITION == DEBUG_VERSION
-int serial_x     = 0;
-int serial_y     = 0;
-int serial_x_max = 0;
-static constexpr int SERIAL_CHAR_WIDTH  = 8;
-static constexpr int SERIAL_CHAR_HEIGHT = 16;
-static constexpr int SERIAL_SCREEN_PADDING   = 8;
-static constexpr int SERIAL_SCREEN_MARGIN    = 8;
-static constexpr int SERIAL_SCREEN_MIN_COLS  = 32;
-static constexpr int SERIAL_SCREEN_MAX_COLS  = 96;
-static constexpr int SERIAL_SCREEN_MIN_LINES = 6;
-static constexpr int SERIAL_SCREEN_MAX_LINES = 14;
-static constexpr int SERIAL_LOG_RING_LINES   = 128;
-static constexpr int SERIAL_LOG_LINE_CAP     = 128;
-
-static constexpr PixelColor SERIAL_SCREEN_WHITE  = {0xff, 0xff, 0xff};
-static constexpr PixelColor SERIAL_SCREEN_GRAY   = {0x80, 0x80, 0x80};
-static constexpr PixelColor SERIAL_SCREEN_BLUE   = {0x31, 0x56, 0xd6};
-static constexpr PixelColor SERIAL_SCREEN_YELLOW = {0xff, 0xf1, 0x22};
-static constexpr PixelColor SERIAL_SCREEN_CYAN   = {0x43, 0xd7, 0xff};
-static constexpr PixelColor SERIAL_SCREEN_RED    = {0xff, 0x3b, 0x30};
-static constexpr PixelColor SERIAL_SCREEN_RED_SOFT = {0xff, 0x78, 0x78};
-static constexpr PixelColor SERIAL_SCREEN_BG     = {0x00, 0x00, 0x00};
-static constexpr PixelColor SERIAL_SCREEN_BORDER = {0x44, 0x44, 0x44};
-
-typedef struct serial_screen_line {
-    char       text[SERIAL_LOG_LINE_CAP];
-    uint16_t   len;
-    PixelColor color;
-} serial_screen_line_t;
-
-static serial_screen_line_t g_serial_log_lines[SERIAL_LOG_RING_LINES];
-static int                  g_serial_log_head        = 0;
-static int                  g_serial_log_count       = 0;
-static int                  g_serial_log_current     = -1;
-static int                  g_serial_screen_cols     = SERIAL_SCREEN_MIN_COLS;
-static int                  g_serial_screen_rows     = SERIAL_SCREEN_MIN_LINES;
-static int                  g_serial_screen_left     = 0;
-static int                  g_serial_screen_top      = 0;
-static int                  g_serial_screen_width    = 0;
-static int                  g_serial_screen_height   = 0;
-static bool                 g_serial_overlay_force_show = true;
-
-static bool serial_runtime_overlay_enabled()
-{
-    if (EFI_BC != NULL && EFI_BC->is_qemu == 1 && !g_serial_overlay_force_show) {
-        return false;
-    }
-    return true;
-}
-
-static inline int serial_clamp_int(int value, int min_value, int max_value)
-{
-    if (value < min_value) return min_value;
-    if (value > max_value) return max_value;
-    return value;
-}
-
-static void serial_screen_update_layout()
-{
-    if (fbc_addr == NULL || fbc_addr->frame_buffer == NULL) {
-        return;
-    }
-
-    int width  = (int)fbc_addr->horizontal_resolution;
-    int height = (int)fbc_addr->vertical_resolution;
-
-    g_serial_screen_cols = serial_clamp_int(width / SERIAL_CHAR_WIDTH / 3,
-                                            SERIAL_SCREEN_MIN_COLS,
-                                            SERIAL_SCREEN_MAX_COLS);
-    g_serial_screen_rows = serial_clamp_int(height / SERIAL_CHAR_HEIGHT / 4,
-                                            SERIAL_SCREEN_MIN_LINES,
-                                            SERIAL_SCREEN_MAX_LINES);
-    g_serial_screen_width =
-        g_serial_screen_cols * SERIAL_CHAR_WIDTH + SERIAL_SCREEN_PADDING * 2;
-    g_serial_screen_height =
-        g_serial_screen_rows * SERIAL_CHAR_HEIGHT + SERIAL_SCREEN_PADDING * 2;
-    g_serial_screen_left =
-        width - g_serial_screen_width - SERIAL_SCREEN_MARGIN;
-    if (g_serial_screen_left < SERIAL_SCREEN_MARGIN) {
-        g_serial_screen_left = SERIAL_SCREEN_MARGIN;
-    }
-    g_serial_screen_top =
-        height - g_serial_screen_height - SERIAL_SCREEN_MARGIN;
-    if (g_serial_screen_top < SERIAL_SCREEN_MARGIN) {
-        g_serial_screen_top = SERIAL_SCREEN_MARGIN;
-    }
-}
-
-static void serial_screen_reset_line(serial_screen_line_t *line, const PixelColor &color)
-{
-    if (line == NULL) {
-        return;
-    }
-    memset(line->text, 0, sizeof(line->text));
-    line->len   = 0;
-    line->color = color;
-}
-
-static serial_screen_line_t *serial_screen_current_line(const PixelColor &color)
-{
-    if (g_serial_log_current >= 0) {
-        serial_screen_line_t *line = &g_serial_log_lines[g_serial_log_current];
-        if (line->len == 0) {
-            line->color = color;
-        }
-        return line;
-    }
-
-    int index;
-    if (g_serial_log_count < SERIAL_LOG_RING_LINES) {
-        index = (g_serial_log_head + g_serial_log_count) % SERIAL_LOG_RING_LINES;
-        g_serial_log_count++;
-    } else {
-        index = g_serial_log_head;
-        g_serial_log_head = (g_serial_log_head + 1) % SERIAL_LOG_RING_LINES;
-    }
-
-    g_serial_log_current = index;
-    serial_screen_reset_line(&g_serial_log_lines[index], color);
-    return &g_serial_log_lines[index];
-}
-
-static void serial_screen_finish_line()
-{
-    if (g_serial_log_current < 0) {
-        return;
-    }
-
-    serial_screen_line_t *line = &g_serial_log_lines[g_serial_log_current];
-    if (line->len == 0 && g_serial_log_count > 0) {
-        g_serial_log_count--;
-    }
-    g_serial_log_current = -1;
-}
-
-static void serial_screen_append_char(char ch, const PixelColor &color)
-{
-    if (ch == '\r') {
-        return;
-    }
-    if (ch == '\n') {
-        serial_screen_finish_line();
-        return;
-    }
-
-    serial_screen_update_layout();
-
-    if (ch == '\t') {
-        ch = ' ';
-    }
-
-    serial_screen_line_t *line = serial_screen_current_line(color);
-    if (line == NULL) {
-        return;
-    }
-
-    if (line->len >= (SERIAL_LOG_LINE_CAP - 1) ||
-        line->len >= (uint16_t)g_serial_screen_cols) {
-        serial_screen_finish_line();
-        line = serial_screen_current_line(color);
-        if (line == NULL) {
-            return;
-        }
-    }
-
-    line->text[line->len++] = ch;
-    line->text[line->len]   = '\0';
-}
-
-static void serial_screen_draw_line(int x, int y, const serial_screen_line_t *line)
-{
-    if (line == NULL) {
-        return;
-    }
-
-    for (uint16_t i = 0; i < line->len; ++i) {
-        int draw_x = x + (int)i * SERIAL_CHAR_WIDTH;
-        rect(*fbc_addr, draw_x, y, draw_x + SERIAL_CHAR_WIDTH,
-             y + SERIAL_CHAR_HEIGHT, SERIAL_SCREEN_BG);
-        WriteAscii(*fbc_addr, draw_x, y, line->text[i], line->color);
-    }
-}
-#endif
-
 #define PORT 0x3f8 // COM1
 
 int init_serial()
@@ -276,108 +102,6 @@ void write_serial(char a)
     outb(PORT, a);
 }
 
-static void serial_redraw_screen_overlay_locked()
-{
-#if BUILD_EDITION == DEBUG_VERSION
-    if (!serial_runtime_overlay_enabled()) {
-        return;
-    }
-    if (fbc_addr == NULL || fbc_addr->frame_buffer == NULL) {
-        return;
-    }
-
-    serial_screen_update_layout();
-    rect(*fbc_addr, g_serial_screen_left, g_serial_screen_top,
-         g_serial_screen_left + g_serial_screen_width,
-         g_serial_screen_top + g_serial_screen_height, SERIAL_SCREEN_BG);
-    rect(*fbc_addr, g_serial_screen_left, g_serial_screen_top,
-         g_serial_screen_left + g_serial_screen_width, g_serial_screen_top + 1,
-         SERIAL_SCREEN_BORDER);
-    rect(*fbc_addr, g_serial_screen_left, g_serial_screen_top + g_serial_screen_height - 1,
-         g_serial_screen_left + g_serial_screen_width,
-         g_serial_screen_top + g_serial_screen_height, SERIAL_SCREEN_BORDER);
-
-    int visible = g_serial_log_count;
-    if (visible > g_serial_screen_rows) {
-        visible = g_serial_screen_rows;
-    }
-
-    int start = g_serial_log_count - visible;
-    for (int i = 0; i < visible; ++i) {
-        int index = (g_serial_log_head + start + i) % SERIAL_LOG_RING_LINES;
-        int draw_x = g_serial_screen_left + SERIAL_SCREEN_PADDING;
-        int draw_y = g_serial_screen_top + SERIAL_SCREEN_PADDING + i * SERIAL_CHAR_HEIGHT;
-        serial_screen_draw_line(draw_x, draw_y, &g_serial_log_lines[index]);
-    }
-
-    serial_y     = g_serial_screen_top + SERIAL_SCREEN_PADDING + (visible > 0 ? (visible - 1) * SERIAL_CHAR_HEIGHT : 0);
-    serial_x     = g_serial_screen_left + SERIAL_SCREEN_PADDING;
-    serial_x_max = g_serial_screen_left + g_serial_screen_width - SERIAL_SCREEN_PADDING;
-#else
-    return;
-#endif
-}
-
-static bool serial_overlay_intersects_dirty_rect(int x1, int y1, int x2, int y2)
-{
-#if BUILD_EDITION == DEBUG_VERSION
-    if (!serial_runtime_overlay_enabled()) {
-        return false;
-    }
-    if (fbc_addr == NULL || fbc_addr->frame_buffer == NULL) {
-        return false;
-    }
-
-    serial_screen_update_layout();
-    const int overlay_x1 = g_serial_screen_left;
-    const int overlay_y1 = g_serial_screen_top;
-    const int overlay_x2 = g_serial_screen_left + g_serial_screen_width;
-    const int overlay_y2 = g_serial_screen_top + g_serial_screen_height;
-
-    return x1 < overlay_x2 && x2 > overlay_x1 && y1 < overlay_y2 && y2 > overlay_y1;
-#else
-    (void)x1;
-    (void)y1;
-    (void)x2;
-    (void)y2;
-    return false;
-#endif
-}
-
-void serial_redraw_screen_overlay()
-{
-#if BUILD_EDITION == DEBUG_VERSION
-    spin_lock(&serial_lock);
-    serial_redraw_screen_overlay_locked();
-    spin_unlock(&serial_lock);
-#endif
-}
-
-void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
-{
-#if BUILD_EDITION == DEBUG_VERSION
-    spin_lock(&serial_lock);
-    if (serial_overlay_intersects_dirty_rect(x1, y1, x2, y2)) {
-        serial_redraw_screen_overlay_locked();
-    }
-    spin_unlock(&serial_lock);
-#else
-    (void)x1;
-    (void)y1;
-    (void)x2;
-    (void)y2;
-#endif
-}
-
-void serial_show_screen_overlay_now()
-{
-#if BUILD_EDITION == DEBUG_VERSION
-    spin_lock(&serial_lock);
-    g_serial_overlay_force_show = true;
-    serial_redraw_screen_overlay_locked();
-    spin_unlock(&serial_lock);
-#endif
-}
 
 static void write_serial_string_colored(const char *str, const PixelColor &color)
 {
@@ -397,11 +121,7 @@ static void write_serial_string_colored(const char *str, const PixelColor &color
 void write_serial_string(const char *str)
 {
     if (serial_is_suppressed_prefix(str)) return;
-#if BUILD_EDITION == DEBUG_VERSION
-    write_serial_string_colored(str, SERIAL_SCREEN_WHITE);
-#else
     write_serial_string_colored(str, {0xff, 0xff, 0xff});
-#endif
 }
 
 void write_serial_dec(unsigned long long dec)

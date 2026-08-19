@@ -9,6 +9,12 @@
 #include <task/pcb.h>
 #include <task/poll.h>
 
+#if CONFIG_KERNEL_UNIX_TRACE
+#define UNIX_TRACE(...) write_serial_fmt(__VA_ARGS__)
+#else
+#define UNIX_TRACE(...) ((void)0)
+#endif
+
 socket_provider_t g_unix_provider;
 
 struct unix_path_node {
@@ -247,12 +253,13 @@ static void unix_delete_path_node(const char *path)
 static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
 {
     tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
     sk->state    = UNIX_FREE;
     sk->type     = type;
     sk->protocol = protocol;
-    sk->owner_pid = task != NULL && task->parent_group != NULL ? (int)task->parent_group->pid : 0;
-    sk->owner_uid = user_uid(task_effective_user());
-    sk->owner_gid = user_gid(task_effective_user());
+    sk->owner_pid = process != NULL ? (int)process->pid : 0;
+    sk->owner_uid = process != NULL ? process->uid : user_uid(task_effective_user());
+    sk->owner_gid = process != NULL ? process->gid : user_gid(task_effective_user());
     sk->peer     = NULL;
     sk->conn_queue = NULL;
     sk->flags    = 0;
@@ -300,10 +307,11 @@ static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
 static struct ucred unix_current_cred(void)
 {
     tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
     struct ucred cred = {};
-    cred.pid = task != NULL && task->parent_group != NULL ? (int)task->parent_group->pid : 0;
-    cred.uid = (int)user_uid(task_effective_user());
-    cred.gid = (int)user_gid(task_effective_user());
+    cred.pid = process != NULL ? (int)process->pid : 0;
+    cred.uid = process != NULL ? (int)process->uid : (int)user_uid(task_effective_user());
+    cred.gid = process != NULL ? (int)process->gid : (int)user_gid(task_effective_user());
     return cred;
 }
 
@@ -900,7 +908,7 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
     spin_unlock(&listener->lock);
     spin_unlock(&sk->lock);
     tcb_t task = get_current_task();
-    write_serial_fmt("[unix-trace] connect task=%s pid=%llu client=%p server=%p listener=%p path=%s\n",
+    UNIX_TRACE("[unix-trace] connect task=%s pid=%llu client=%p server=%p listener=%p path=%s\n",
                      task != NULL ? task->name : "?",
                      (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                      sk, server_sk, listener, peer_path != NULL ? peer_path : "(anonymous)");
@@ -968,7 +976,7 @@ int unix_accept(void *impl, void **out_new, struct sockaddr *addr, socklen_t *ad
     *out_new = new_sk;
     spin_unlock(&sk->lock);
     tcb_t task = get_current_task();
-    write_serial_fmt("[unix-trace] accept task=%s pid=%llu listener=%p server=%p client=%p\n",
+    UNIX_TRACE("[unix-trace] accept task=%s pid=%llu listener=%p server=%p client=%p\n",
                      task != NULL ? task->name : "?",
                      (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                      sk, new_sk, client);
@@ -1033,6 +1041,7 @@ static bool unix_sock_has_input_locked(struct unix_sock *sk)
     return sk->stream_queue != NULL && sk->stream_queue->head != NULL;
 }
 
+#if CONFIG_KERNEL_UNIX_TRACE
 static void unix_trace_wayland_receive(struct unix_sock *sk, const uint8_t *buf, ssize_t ret, const char *operation,
                                        size_t fd_count)
 {
@@ -1347,6 +1356,14 @@ static void unix_trace_wayland_client_send(struct unix_sock *sk, struct unix_soc
     }
 }
 
+#else
+
+#define unix_trace_wayland_receive(...)    ((void)0)
+#define unix_trace_wayland_error_send(...) ((void)0)
+#define unix_trace_wayland_client_send(...) ((void)0)
+
+#endif
+
 int unix_getsockopt(void *impl, int level, int optname, void *optval, socklen_t *optlen)
 {
     struct unix_sock *sk = (struct unix_sock *)impl;
@@ -1593,7 +1610,7 @@ int unix_shutdown(void *impl, int how)
     if (peer != NULL) unix_sock_get(peer);
     spin_unlock(&sk->lock);
     tcb_t task = get_current_task();
-    write_serial_fmt("[unix-trace] shutdown task=%s pid=%llu sk=%p peer=%p how=%d\n",
+    UNIX_TRACE("[unix-trace] shutdown task=%s pid=%llu sk=%p peer=%p how=%d\n",
                      task != NULL ? task->name : "?",
                      (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                      sk, peer, how);
@@ -1720,7 +1737,7 @@ ssize_t unix_write(void *impl, const void *buf, size_t size, uint64_t flags)
     unix_sock_put(peer);
     if (ret == -EPIPE) {
         tcb_t task = get_current_task();
-        write_serial_fmt("[unix-trace] EPIPE op=write task=%s pid=%llu sk=%p peer=%p peer_closed=%d size=%llu\n",
+        UNIX_TRACE("[unix-trace] EPIPE op=write task=%s pid=%llu sk=%p peer=%p peer_closed=%d size=%llu\n",
                          task != NULL ? task->name : "?",
                          (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                          sk, peer, peer_closed ? 1 : 0, (unsigned long long)size);
@@ -1932,7 +1949,7 @@ int unix_close(void *impl)
 
     if (peer != NULL || state == UNIX_LISTENING) {
         tcb_t task = get_current_task();
-        write_serial_fmt("[unix-trace] close task=%s pid=%llu sk=%p owner=%d state=%d peer=%p peer_owner=%d\n",
+        UNIX_TRACE("[unix-trace] close task=%s pid=%llu sk=%p owner=%d state=%d peer=%p peer_owner=%d\n",
                          task != NULL ? task->name : "?",
                          (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                          sk, owner_pid, state, peer, peer_owner_pid);
@@ -2028,7 +2045,7 @@ ssize_t unix_sendmsg_kernel(void *impl, const uint8_t *buf, size_t size, uint64_
     unix_sock_put(peer);
     if (ret == -EPIPE) {
         tcb_t task = get_current_task();
-        write_serial_fmt("[unix-trace] EPIPE op=sendmsg task=%s pid=%llu sk=%p peer=%p peer_closed=%d size=%llu fds=%llu\n",
+        UNIX_TRACE("[unix-trace] EPIPE op=sendmsg task=%s pid=%llu sk=%p peer=%p peer_closed=%d size=%llu fds=%llu\n",
                          task != NULL ? task->name : "?",
                          (unsigned long long)(task != NULL && task->parent_group != NULL ? task->parent_group->pid : 0),
                          sk, peer, peer_closed ? 1 : 0, (unsigned long long)size, (unsigned long long)fd_count);
@@ -2177,6 +2194,9 @@ ssize_t unix_recvmsg_kernel(void *impl, uint8_t *buf, size_t size, uint64_t flag
             unix_stream_packet_free(packet);
         }
         stream_node = next_node;
+        /* Keep the returned bytes aligned with the descriptor array. Linux
+         * stops a stream recv after consuming the packet carrying SCM_RIGHTS. */
+        if (ancillary_taken) break;
         if (n == 0) break;
     }
 
@@ -2203,11 +2223,11 @@ int unix_socketpair(int type, int protocol, int sv[2])
 
     sk1->state = UNIX_CONNECTED;
     sk2->state = UNIX_CONNECTED;
-    sk1->owner_pid = get_current_task() != NULL && get_current_task()->parent_group != NULL
-                         ? (int)get_current_task()->parent_group->pid
-                         : 0;
-    sk1->owner_uid = user_uid(task_effective_user());
-    sk1->owner_gid = user_gid(task_effective_user());
+    tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
+    sk1->owner_pid = process != NULL ? (int)process->pid : 0;
+    sk1->owner_uid = process != NULL ? process->uid : user_uid(task_effective_user());
+    sk1->owner_gid = process != NULL ? process->gid : user_gid(task_effective_user());
     sk2->owner_pid = sk1->owner_pid;
     sk2->owner_uid = sk1->owner_uid;
     sk2->owner_gid = sk1->owner_gid;

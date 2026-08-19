@@ -4,6 +4,7 @@
 #include <cpu/lock.h>
 #include <errno.h>
 #include <fs/vfs/vfs.h>
+#include <ioctl.h>
 #include <krlibc.h>
 #include <net/socket.h>
 #include <syscall/syscall.h>
@@ -64,7 +65,8 @@ static inline bool socketfs_provider_valid(const socket_provider_t *provider)
            provider->getsockname != NULL && provider->getpeername != NULL &&
            provider->getsockopt != NULL && provider->setsockopt != NULL &&
            provider->connect != NULL && provider->listen != NULL && provider->accept != NULL &&
-           provider->shutdown != NULL && provider->poll != NULL && provider->set_flags != NULL &&
+           provider->shutdown != NULL && provider->poll != NULL && provider->available != NULL &&
+           provider->set_flags != NULL &&
            provider->resolve_ipv4 != NULL && provider->resolve_ipv6 != NULL &&
            provider->set_dns_server != NULL &&
            provider->get_dns_server != NULL && provider->set_ipv4_config != NULL &&
@@ -186,9 +188,19 @@ static size_t socketfs_write_cb(void *file, const void *addr, size_t offset, siz
 
 static errno_t socketfs_ioctl(void *file, size_t req, void *arg)
 {
-    (void)file;
-    (void)req;
-    (void)arg;
+    socketfs_handle_t *handle = (socketfs_handle_t *)file;
+    if (handle == NULL) return -EBADF;
+
+    if (req == FIONREAD)
+    {
+        if (arg == NULL) return -EFAULT;
+        if (handle->provider.available == NULL) return -ENOTTY;
+
+        size_t available = handle->provider.available(handle->socket);
+        *(int *)arg = available > 0x7fffffffU ? 0x7fffffff : (int)available;
+        return EOK;
+    }
+
     return -ENOTTY;
 }
 

@@ -15,6 +15,7 @@ typedef struct pipe_info {
 
     int write_fds;
     int read_fds;
+    size_t active_operations;
 
     spin_t lock;
 

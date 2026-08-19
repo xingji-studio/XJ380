@@ -11,6 +11,7 @@
 #include <smp/smp.h>
 
 extern bool no_interrupt; // 涓簍rue鏃朵唬琛ㄤ弗绂佸紑鍚腑鏂?
+extern lock_queue *pcb_group_queue;
 
 static bool process_is_current_on_any_cpu(pcb_t process)
 {
@@ -26,22 +27,23 @@ static bool process_is_current_on_any_cpu(pcb_t process)
     return false;
 }
 
-static pcb_t find_reapable_child(pcb_t parent)
+static pcb_t find_reapable_process()
 {
-    if (parent == NULL || parent->child_pcb == NULL) return NULL;
+    if (pcb_group_queue == NULL) return NULL;
 
     pcb_t target = NULL;
-    spin_lock(&parent->child_pcb->lock);
-    for (lock_node *node = parent->child_pcb->head; node != NULL; node = node->next)
+    spin_lock(&pcb_group_queue->lock);
+    for (lock_node *node = pcb_group_queue->head; node != NULL; node = node->next)
     {
-        pcb_t child = (pcb_t)node->data;
-        if (child != NULL && child->status == DEATH && !process_is_current_on_any_cpu(child))
+        pcb_t process = (pcb_t)node->data;
+        if (process != NULL && process != kernel_group && process->status == DEATH &&
+            !process_is_current_on_any_cpu(process) && process_try_claim_reap(process))
         {
-            target = child;
+            target = process;
             break;
         }
     }
-    spin_unlock(&parent->child_pcb->lock);
+    spin_unlock(&pcb_group_queue->lock);
     return target;
 }
 
@@ -54,8 +56,8 @@ void reaper_thread()
             open_interrupt;
             enable_scheduler();
         }
-        pcb_t target = find_reapable_child(kernel_group);
-        if (target != NULL) kill_proc(target, 0, false);
+        pcb_t target = find_reapable_process();
+        if (target != NULL) kill_proc0_claimed(target);
         scheduler_yield();
     }
 }

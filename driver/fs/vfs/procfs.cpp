@@ -61,17 +61,17 @@ static const char *procfs_kernel_cmdline()
 
 static const char *procfs_kernel_version()
 {
-    return "Linux version 6.6.30 (xj380@localhost) (x86_64-xj380-gcc) #1 SMP PREEMPT_DYNAMIC Wed May 6 00:00:00 CST 2026\n";
+    return "XJ380 version XSK2.1 (xj380@localhost)\n";
 }
 
 static const char *procfs_kernel_ostype()
 {
-    return "Linux\n";
+    return "XJ380\n";
 }
 
 static const char *procfs_kernel_osrelease()
 {
-    return "6.6.30\n";
+    return "XSK 2.1\n";
 }
 
 static const char *procfs_kernel_hostname()
@@ -256,30 +256,12 @@ static char *proc_gen_root_stat(size_t *content_len)
 
 static uint32_t proc_task_uid(pcb_t task)
 {
-    if (task == NULL) return 0;
-    if (task->thread_queue != NULL)
-    {
-        queue_foreach(task->thread_queue, node)
-        {
-            tcb_t thread = (tcb_t)node->data;
-            if (thread != NULL && thread->user_info != NULL) return user_uid(thread->user_info);
-        }
-    }
-    return user_uid(task_effective_user());
+    return task != NULL ? task->uid : 0;
 }
 
 static uint32_t proc_task_gid(pcb_t task)
 {
-    if (task == NULL) return 0;
-    if (task->thread_queue != NULL)
-    {
-        queue_foreach(task->thread_queue, node)
-        {
-            tcb_t thread = (tcb_t)node->data;
-            if (thread != NULL && thread->user_info != NULL) return user_gid(thread->user_info);
-        }
-    }
-    return user_gid(task_effective_user());
+    return task != NULL ? task->gid : 0;
 }
 
 static void procfs_set_owner(vfs_node_t node, pcb_t task)
@@ -504,8 +486,8 @@ char *proc_gen_status_file(pcb_t task, size_t *content_len) {
                       (unsigned long long)(task->parent_task ? task->parent_task->pid : 0),
                       proc_task_state_text(task),
                       (unsigned long long)task->pid,
-                      uid, uid, uid, uid,
-                      gid, gid, gid, gid,
+                      uid, task->euid, task->suid, task->fsuid,
+                      gid, task->egid, task->sgid, task->fsgid,
                       (unsigned long long)(task->thread_queue ? task->thread_queue->size : 0),
                       (unsigned long long)(vsize / 1024),
                       (unsigned long long)(vsize / 1024));
@@ -542,13 +524,13 @@ char *proc_gen_stat_file(pcb_t task, size_t *content_len) {
     uint64_t sigcatch = 0;
     if (main_thread != NULL)
     {
-        for (size_t i = 0; i < MAX_SIGNALS; i++)
+        for (size_t sig = MINSIG; sig <= MAXSIG; sig++)
         {
-            if (main_thread->actions[i].sa_handler == SIG_IGN) sigignore |= (1ULL << i);
-            else if (main_thread->actions[i].sa_handler != SIG_DFL &&
-                     main_thread->actions[i].sa_handler != NULL)
+            if (main_thread->actions[sig].sa_handler == SIG_IGN) sigignore |= SIGMASK(sig);
+            else if (main_thread->actions[sig].sa_handler != SIG_DFL &&
+                     main_thread->actions[sig].sa_handler != NULL)
             {
-                sigcatch |= (1ULL << i);
+                sigcatch |= SIGMASK(sig);
             }
         }
     }
@@ -1273,9 +1255,14 @@ static struct vfs_callback procfs_callbacks = {
     .rename   = (vfs_rename_t)dummy,
 };
 
-void procfs_setup() {
+void procfs_register() {
+    if (procfs_id != 0 && proc_self_id != 0) return;
     procfs_id    = vfs_regist("proc", &procfs_callbacks, PROC_REGISTER_ID, 0x9fa0);
     proc_self_id = vfs_regist("proc_self", &procfs_self_callbacks, PROC_REGISTER_ID, 0x0);
+}
+
+void procfs_setup() {
+    procfs_register();
     vfs_node_t proot;
     vfs_mkdir("/proc");
     proot=vfs_open("/proc");

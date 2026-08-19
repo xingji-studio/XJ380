@@ -45,3 +45,7 @@ bool lazy_infoalloc(pcb_t process, uint64_t vaddr, size_t length, uint64_t page_
  * @param process 释放进程
  */
 void lazy_free(pcb_t process);
+
+void lazy_debug_record_page_unmap(pcb_t process, uint64_t address, uint64_t physical, uint64_t pte);
+void lazy_debug_record_user_write(pcb_t process, uint64_t address, size_t length, const void *source);
+void lazy_debug_dump(pcb_t process, uint64_t address);

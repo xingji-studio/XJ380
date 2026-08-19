@@ -35,9 +35,18 @@
 #define SIGUNUSED SIGSYS
 #define SIGIOT    SIGABRT
 
-#define SIG_NOMASK  0x40000000
-#define SIG_ONESHOT 0x80000000
-#define SA_ONSTACK  0x08000000
+#define SA_SIGINFO   0x00000004
+#define SA_RESTORER  0x04000000
+#define SA_ONSTACK   0x08000000
+#define SA_RESTART   0x10000000
+#define SA_NODEFER   0x40000000
+#define SA_RESETHAND 0x80000000
+
+#define SIG_NOMASK  SA_NODEFER
+#define SIG_ONESHOT SA_RESETHAND
+
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
 
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
@@ -48,14 +57,14 @@
 #define MINSIGSTKSZ 2048
 
 #define MINSIG 1
-#define MAXSIG 32
+#define MAXSIG 64
 
-#define HAS_SIGNAL(sigset, signum) (sigset & (1ULL << signum))
-#define SIGMASK(sig)               (1ULL << (sig))
+#define HAS_SIGNAL(sigset, signum) (sigset & SIGMASK(signum))
+#define SIGMASK(sig)               (1ULL << ((sig) - 1))
 
 #define SIG_DFL ((sighandler_t)0) // 默认的信号处理程序（信号句柄）
 #define SIG_IGN ((sighandler_t)1) // 忽略信号的处理程序
-#define MAX_SIGNALS 64
+#define MAX_SIGNALS (MAXSIG + 1)
 
 #include "errno.h"
 #include "krlibc.h"
@@ -96,9 +105,10 @@ typedef struct {
     int32_t si_signo; // Signal number
     int32_t si_errno; // Error number (if applicable)
     int32_t si_code;  // Signal code
+    int32_t __pad0;
 
     union {
-        int32_t _pad[128 - 3 * sizeof(int32_t) / sizeof(int32_t)];
+        int32_t _pad[(128 - 4 * sizeof(int32_t)) / sizeof(int32_t)];
 
         // Kill
         struct {
@@ -150,40 +160,25 @@ typedef struct {
     } _sifields;
 } siginfo_t;
 
-typedef struct arch_signal_frame {
-    uint64_t        r8;
-    uint64_t        r9;
-    uint64_t        r10;
-    uint64_t        r11;
-    uint64_t        r12;
-    uint64_t        r13;
-    uint64_t        r14;
-    uint64_t        r15;
-    uint64_t        rdi;
-    uint64_t        rsi;
-    uint64_t        rbp;
-    uint64_t        rbx;
-    uint64_t        rdx;
-    uint64_t        rax;
-    uint64_t        rcx;
-    uint64_t        rsp;
-    uint64_t        rip;
-    uint64_t        eflags; /* RFLAGS */
-    uint16_t        cs;
-    uint16_t        gs;
-    uint16_t        fs;
-    uint16_t        ss; /* __pad0 */
-    uint64_t        err;
-    uint64_t        trapno;
-    uint64_t        oldmask;
-    uint64_t        cr2;
-    struct fpstate *fpstate; /* zero when no FPU context */
-} __attribute__((packed)) signal_frame_t;
+typedef struct linux_x64_fpstate {
+    uint8_t bytes[512];
+} linux_x64_fpstate_t;
 
-struct sigcontext {
-    signal_frame_t arch;
-    uint64_t       reserved1[8];
-};
+typedef struct linux_x64_mcontext {
+    uint64_t gregs[23];
+    linux_x64_fpstate_t *fpregs;
+    uint64_t reserved[8];
+} linux_x64_mcontext_t;
+
+typedef struct linux_x64_ucontext {
+    uint64_t                  uc_flags;
+    struct linux_x64_ucontext *uc_link;
+    stack_t                   uc_stack;
+    linux_x64_mcontext_t      uc_mcontext;
+    uint64_t                  uc_sigmask[16];
+    linux_x64_fpstate_t       fpregs_mem;
+    uint64_t                  ssp[4];
+} linux_x64_ucontext_t;
 
 typedef struct thread_control_block  *tcb_t;
 typedef struct process_control_block *pcb_t;
@@ -197,6 +192,7 @@ int  signal_send_process(pcb_t process, int sig);
 int  signal_send_process_info(pcb_t process, int sig, const siginfo_t *info);
 int  signal_send_process_group(size_t pgid, int sig);
 bool signal_deliver_pending(struct X64_REGS *regs);
+bool signal_deliver_sync(struct X64_REGS *regs, int sig, const siginfo_t *info);
 uint64_t signal_return(struct X64_REGS *regs);
 
 void register_signal(pcb_t task, int sig, void (*handler)(int));

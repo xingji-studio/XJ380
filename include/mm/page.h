@@ -99,6 +99,8 @@ void page_table_clear(page_table_t *table);
  */
 void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
 
+void page_flush_mapping(page_directory_t *directory, uint64_t addr);
+
 /**
  * Map an already-owned physical page and hold one mapping reference.
  * The mapping will drop that reference through unmap_page().

@@ -54,6 +54,8 @@ size_t queue_enqueue_ref(lock_queue *q, void *data, lock_node **out_node);
  */
 size_t lock_queue_enqueue(lock_queue *q, void *data);
 
+size_t queue_enqueue_locked(lock_queue *q, void *data);
+
 /**
  * 删除指定索引的节点
  * @param q 队列
@@ -77,6 +79,11 @@ void *queue_remove_data(lock_queue *q, void *data);
  * @return == NULL ? 找不到节点 : 被删除节点的句柄
  */
 void *queue_remove_node(lock_queue *q, lock_node *node);
+
+/**
+ * 删除指定节点，调用方必须已经持有 q->lock
+ */
+void *queue_remove_node_locked(lock_queue *q, lock_node *node);
 
 /**
  * 出队操作

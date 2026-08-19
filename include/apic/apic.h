@@ -41,8 +41,10 @@ extern "C" {
 #define LAPIC_REG_ICR0        0x300
 #define LAPIC_REG_ICR1        0x310
 #define LAPIC_REG_EOI         0x0b0
-#define LAPIC_ICR_DELIVERY_STATUS (1U << 12)
-#define LAPIC_IPI_SMOKE_VECTOR    0xf1
+#define LAPIC_ICR_DELIVERY_STATUS   (1U << 12)
+#define LAPIC_IPI_SMOKE_VECTOR      0xf1
+#define LAPIC_TLB_SHOOTDOWN_VECTOR 0xf2
+#define LAPIC_RESCHEDULE_VECTOR     0xf3
 
 #define LAPIC_LVT_TIMER_OFFEST   0x320
 #define LAPIC_LVT_THERMAL_OFFEST 0x330
@@ -64,6 +66,12 @@ struct APIC_INFO
 
 bool lapic_send_fixed_ipi(uint64_t target_lapic_id, uint8_t vector);
 void apic_ipi_smoke_test();
+void apic_tlb_shootdown_enable();
+uint64_t apic_tlb_switch_begin();
+void apic_tlb_switch_end(uint64_t rflags);
+void apic_tlb_note_cr3(uint64_t directory_root);
+bool apic_tlb_shootdown(uint64_t directory_root, uint64_t address, bool broadcast);
+bool apic_tlb_shootdown_all(uint64_t directory_root);
 
 #define MADT_APIC_LOCAL   0x00
 #define MADT_APIC_IO      0x01

@@ -30,7 +30,12 @@ extern "C" {
 typedef struct xj380_lwip_socket {
     struct netconn *conn;
     struct pbuf    *rx_buf;
+    struct netbuf  *udp_rx_buf;
+    ip_addr_t       peer_addr;
+    u16_t           peer_port;
     bool            is_listener;
+    bool            connected;
+    bool            ip_recverr;
 } xj380_lwip_socket_t;
 
 static struct netif g_netif;
@@ -42,10 +47,10 @@ static bool         g_provider_registered = false;
 static bool         g_dhcp_started        = false;
 static bool         g_dhcp_ready_logged   = false;
 static uint8_t      g_ipv4_method         = SOCKET_IPV4_METHOD_NONE;
-static constexpr uint32_t kDefaultDnsServer = ((uint32_t)5U << 24) |
-                                              ((uint32_t)5U << 16) |
-                                              ((uint32_t)5U << 8) |
-                                              223U; // 223.5.5.5
+static constexpr uint32_t kDefaultDnsServer = ((uint32_t)3U << 24) |
+                                              ((uint32_t)2U << 16) |
+                                              ((uint32_t)0U << 8) |
+                                              10U; // QEMU user-network DNS: 10.0.2.3
 static bool         g_dns_manual_override = true;
 static uint32_t     g_rx_log_count        = 24;
 static uint32_t     g_tx_log_count        = 24;
@@ -67,6 +72,14 @@ typedef struct xj380_dns_query {
 } xj380_dns_query_t;
 
 static void xj380_update_net_state(void);
+
+static void xj380_netconn_poll_event(struct netconn *conn, enum netconn_evt evt, u16_t len)
+{
+    (void)conn;
+    (void)evt;
+    (void)len;
+    poll_notify_event();
+}
 
 static int xj380_err_to_errno(err_t err)
 {
@@ -387,6 +400,28 @@ static bool xj380_socket_is_udp(const xj380_lwip_socket_t *socket)
            NETCONNTYPE_GROUP(netconn_type(socket->conn)) == NETCONN_UDP;
 }
 
+static int xj380_socket_fetch_udp_datagram(xj380_lwip_socket_t *socket, uint8_t api_flags)
+{
+    if (socket == NULL || socket->conn == NULL) {
+        return -EINVAL;
+    }
+    if (socket->udp_rx_buf != NULL) {
+        return 0;
+    }
+
+    struct netbuf *buf = NULL;
+    err_t err = netconn_recv_udp_raw_netbuf_flags(socket->conn, &buf, api_flags);
+    if (err != ERR_OK) {
+        return xj380_err_to_errno(err);
+    }
+    if (buf == NULL) {
+        return -EIO;
+    }
+
+    socket->udp_rx_buf = buf;
+    return 0;
+}
+
 static void xj380_dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
     xj380_dns_query_t *query = (xj380_dns_query_t *)arg;
@@ -521,15 +556,12 @@ static ssize_t xj380_socket_recvfrom_impl(xj380_lwip_socket_t *socket,
         api_flags |= NETCONN_DONTBLOCK;
     }
 
-    struct netbuf *buf = NULL;
-    err_t err = netconn_recv_udp_raw_netbuf_flags(socket->conn, &buf, api_flags);
-    if (err != ERR_OK) {
-        return xj380_err_to_errno(err);
-    }
-    if (buf == NULL) {
-        return -EIO;
+    int ret = xj380_socket_fetch_udp_datagram(socket, api_flags);
+    if (ret < 0) {
+        return ret;
     }
 
+    struct netbuf *buf = socket->udp_rx_buf;
     u16_t copy_len = (u16_t)MIN(size, (size_t)netbuf_len(buf));
     if (copy_len > 0) {
         netbuf_copy_partial(buf, buffer, copy_len, 0);
@@ -538,6 +570,7 @@ static ssize_t xj380_socket_recvfrom_impl(xj380_lwip_socket_t *socket,
         xj380_ip_to_sockaddr(netbuf_fromaddr(buf), netbuf_fromport(buf), addr, addrlen);
     }
     netbuf_delete(buf);
+    socket->udp_rx_buf = NULL;
     return copy_len;
 }
 
@@ -559,6 +592,9 @@ static ssize_t xj380_socket_sendto_impl(xj380_lwip_socket_t *socket,
     struct netbuf buf;
     memset(&buf, 0, sizeof(buf));
 
+    ip_addr_t destination;
+    u16_t     destination_port = 0;
+
     if (addr != NULL) {
         ip_addr_t ip;
         u16_t     port;
@@ -566,13 +602,18 @@ static ssize_t xj380_socket_sendto_impl(xj380_lwip_socket_t *socket,
         if (ret < 0) {
             return ret;
         }
-        ip_addr_set(&buf.addr, &ip);
-        buf.port = port;
+        ip_addr_set(&destination, &ip);
+        destination_port = port;
+    } else if (socket->connected) {
+        ip_addr_set(&destination, &socket->peer_addr);
+        destination_port = socket->peer_port;
+    } else {
+        return -EDESTADDRREQ;
     }
 
     err_t err = netbuf_ref(&buf, buffer, (u16_t)size);
     if (err == ERR_OK) {
-        err = netconn_send(socket->conn, &buf);
+        err = netconn_sendto(socket->conn, &buf, &destination, destination_port);
     }
     netbuf_free(&buf);
     if (err != ERR_OK) {
@@ -622,7 +663,7 @@ static int xj380_provider_create(int domain, int type, int protocol, void **out_
     }
 
     printk("netserver: netconn_new begin type=%d\n", (int)conn_type);
-    struct netconn *conn = netconn_new(conn_type);
+    struct netconn *conn = netconn_new_with_callback(conn_type, xj380_netconn_poll_event);
     if (conn == NULL) {
         printk("netserver: netconn_new failed\n");
         return -ENOMEM;
@@ -649,6 +690,9 @@ static int xj380_provider_close(void *socket_ptr)
 
     if (socket->rx_buf != NULL) {
         pbuf_free(socket->rx_buf);
+    }
+    if (socket->udp_rx_buf != NULL) {
+        netbuf_delete(socket->udp_rx_buf);
     }
     if (socket->conn != NULL) {
         netconn_delete(socket->conn);
@@ -789,6 +833,19 @@ static int xj380_provider_connect(void *socket_ptr, const struct sockaddr *addr,
         return -EINVAL;
     }
 
+    if (addr != NULL && addrlen >= sizeof(sa_family_t) && addr->sa_family == AF_UNSPEC) {
+        if (!xj380_socket_is_udp(socket)) {
+            return -EINVAL;
+        }
+        int ret = xj380_err_to_errno(netconn_disconnect(socket->conn));
+        if (ret == 0) {
+            socket->connected = false;
+            socket->peer_port = 0;
+            ip_addr_set_zero(&socket->peer_addr);
+        }
+        return ret;
+    }
+
     int ret = xj380_sockaddr_to_ip(addr, addrlen, &ip, &port);
     if (ret < 0) {
         return ret;
@@ -812,7 +869,13 @@ static int xj380_provider_connect(void *socket_ptr, const struct sockaddr *addr,
         g_connect_log_count++;
     }
 
-    return xj380_err_to_errno(err);
+    ret = xj380_err_to_errno(err);
+    if (ret == 0) {
+        socket->connected = true;
+        ip_addr_set(&socket->peer_addr, &ip);
+        socket->peer_port = port;
+    }
+    return ret;
 }
 
 static int xj380_provider_sockname_impl(void *socket_ptr, struct sockaddr *addr, socklen_t *addrlen, u8_t local)
@@ -856,6 +919,16 @@ static int xj380_provider_getsockopt(void *socket_ptr, int level, int optname, v
     int value = 0;
     err_t pending_before = socket->conn->pending_err;
     switch (level) {
+    case IPPROTO_IP:
+        switch (optname) {
+        case IP_RECVERR:
+            value = socket->ip_recverr ? 1 : 0;
+            break;
+        default:
+            return -ENOPROTOOPT;
+        }
+        break;
+
     case SOL_SOCKET:
         switch (optname) {
         case SO_TYPE:
@@ -932,6 +1005,15 @@ static int xj380_provider_setsockopt(void *socket_ptr, int level, int optname, c
 
     int value = *(const int *)optval;
     switch (level) {
+    case IPPROTO_IP:
+        switch (optname) {
+        case IP_RECVERR:
+            socket->ip_recverr = value != 0;
+            return 0;
+        default:
+            return -ENOPROTOOPT;
+        }
+
     case SOL_SOCKET:
         if (socket->conn->pcb.ip == NULL) {
             return -ENOTCONN;
@@ -1052,7 +1134,7 @@ static int xj380_provider_poll(void *socket_ptr, size_t events)
     bool accept_ready = false;
 
     if (events & EPOLLIN) {
-        if (socket->rx_buf != NULL) {
+        if (socket->rx_buf != NULL || socket->udp_rx_buf != NULL) {
             out |= EPOLLIN;
         } else if (socket->is_listener) {
             accept_ready = xj380_mbox_has_data(&socket->conn->acceptmbox);
@@ -1091,6 +1173,23 @@ static int xj380_provider_poll(void *socket_ptr, size_t events)
         g_poll_log_count++;
     }
     return out;
+}
+
+static size_t xj380_provider_available(void *socket_ptr)
+{
+    xj380_lwip_socket_t *socket = (xj380_lwip_socket_t *)socket_ptr;
+    if (socket == NULL || socket->conn == NULL) {
+        return 0;
+    }
+
+    if (xj380_socket_is_udp(socket)) {
+        if (xj380_socket_fetch_udp_datagram(socket, NETCONN_DONTBLOCK) < 0) {
+            return 0;
+        }
+        return socket->udp_rx_buf != NULL ? netbuf_len(socket->udp_rx_buf) : 0;
+    }
+
+    return socket->rx_buf != NULL ? socket->rx_buf->tot_len : 0;
 }
 
 static int xj380_provider_set_flags(void *socket_ptr, uint64_t flags)
@@ -1359,6 +1458,7 @@ static socket_provider_t g_socket_provider = {
     .accept    = xj380_provider_accept,
     .shutdown  = xj380_provider_shutdown,
     .poll      = xj380_provider_poll,
+    .available = xj380_provider_available,
     .set_flags = xj380_provider_set_flags,
     .resolve_ipv4 = xj380_provider_resolve_ipv4,
     .resolve_ipv6 = xj380_provider_resolve_ipv6,

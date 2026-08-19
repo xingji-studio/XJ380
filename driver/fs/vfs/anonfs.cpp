@@ -330,19 +330,24 @@ static size_t anonfs_eventfd_write(anonfs_eventfd_t *efd, const void *addr, size
 
 static size_t anonfs_signalfd_read(anonfs_signalfd_t *sfd, void *addr, size_t size)
 {
-    if (size < sizeof(struct signalfd_siginfo)) return VFS_STATUS_FAILED;
+    if (size < sizeof(struct signalfd_siginfo)) return (size_t)-EINVAL;
 
     while (true)
     {
         spin_lock(&sfd->lock);
         if (sfd->count != 0)
         {
-            struct signalfd_siginfo info = sfd->queue[sfd->head];
-            sfd->head = (sfd->head + 1) % (sizeof(sfd->queue) / sizeof(sfd->queue[0]));
-            sfd->count--;
+            size_t records = MIN(size / sizeof(struct signalfd_siginfo), sfd->count);
+            for (size_t i = 0; i < records; i++)
+            {
+                memcpy((uint8_t *)addr + i * sizeof(struct signalfd_siginfo),
+                       &sfd->queue[sfd->head],
+                       sizeof(struct signalfd_siginfo));
+                sfd->head = (sfd->head + 1) % (sizeof(sfd->queue) / sizeof(sfd->queue[0]));
+                sfd->count--;
+            }
             spin_unlock(&sfd->lock);
-            memcpy(addr, &info, sizeof(info));
-            return sizeof(info);
+            return records * sizeof(struct signalfd_siginfo);
         }
         spin_unlock(&sfd->lock);
         if (sfd->flags & SFD_NONBLOCK) return (size_t)-EWOULDBLOCK;
@@ -1156,34 +1161,34 @@ static void anonfs_signalfd_copy_info(struct signalfd_siginfo *dst, int sig, con
     if (info == NULL) return;
     dst->ssi_errno = info->si_errno;
     dst->ssi_code  = info->si_code;
-    dst->ssi_pid   = (uint32_t)info->_sifields._kill.si_pid;
-    dst->ssi_uid   = info->_sifields._kill.si_uid;
-    dst->ssi_status = info->_sifields._sigchld.si_status;
-    dst->ssi_int = info->_sifields._rt.si_sigval;
-    dst->ssi_tid = (uint32_t)info->_sifields._timer.si_tid;
-    dst->ssi_overrun = (uint32_t)info->_sifields._timer.si_overrun;
-    dst->ssi_addr = info->_sifields._sigfault.si_addr;
-    dst->ssi_addr_lsb = (uint16_t)info->_sifields._sigfault.si_addr_lsb;
-    dst->ssi_band = (uint32_t)info->_sifields._sigpoll.si_band;
-    dst->ssi_fd = info->_sifields._sigpoll.si_fd;
-    dst->ssi_syscall = info->_sifields._sigsys.si_syscall;
-    dst->ssi_call_addr = info->_sifields._sigsys.si_call_addr;
-    dst->ssi_arch = info->_sifields._sigsys.si_arch;
+    if (sig == SIGCHLD)
+    {
+        dst->ssi_pid    = (uint32_t)info->_sifields._sigchld.si_pid;
+        dst->ssi_uid    = info->_sifields._sigchld.si_uid;
+        dst->ssi_status = info->_sifields._sigchld.si_status;
+        return;
+    }
+
+    dst->ssi_pid = (uint32_t)info->_sifields._kill.si_pid;
+    dst->ssi_uid = info->_sifields._kill.si_uid;
 }
 
 int anonfs_create_signalfd(int ufd, const sigset_t *mask, size_t sizemask, uint32_t flags)
 {
+    if (ufd < -1) return -EINVAL;
     if ((flags & ~(SFD_CLOEXEC | SFD_NONBLOCK)) != 0) return -EINVAL;
-    if (mask == NULL || sizemask < sizeof(sigset_t)) return -EINVAL;
+    if (mask == NULL || sizemask != sizeof(sigset_t)) return -EINVAL;
 
     page_directory_t *pagedir = get_current_task()->parent_group->pagedir;
     sigset_t kmask = 0;
     if (!copy_from_user_pagedir(pagedir, &kmask, mask, sizeof(kmask))) return -EFAULT;
+    kmask &= ~(SIGMASK(SIGKILL) | SIGMASK(SIGSTOP));
 
     if (ufd >= 0)
     {
         fd_file_handle *fd_handle = (fd_file_handle *)queue_get(get_current_task()->parent_group->file_open, (size_t)ufd);
         if (fd_handle == NULL || fd_handle->node == NULL || fd_handle->node->handle == NULL) return -EBADF;
+        if ((fd_handle->node->type & file_anon) == 0 || fd_handle->node->fsid != anonfs_id) return -EINVAL;
         anonfs_handle_t *handle = (anonfs_handle_t *)fd_handle->node->handle;
         if (handle->kind != ANONFS_SIGNALFD) return -EINVAL;
         spin_lock(&handle->u.signalfd.lock);
@@ -1368,15 +1373,46 @@ size_t anonfs_notify_signal(pcb_t process, int sig, const siginfo_t *info)
 {
     if (process == NULL || process->file_open == NULL || sig < MINSIG || sig > MAXSIG) return 0;
 
+    bool blocked = false;
+    if (process->thread_queue != NULL)
+    {
+        blocked = true;
+        spin_lock(&process->thread_queue->lock);
+        queue_foreach(process->thread_queue, thread_node)
+        {
+            tcb_t thread = (tcb_t)thread_node->data;
+            if (thread == NULL || thread->status == DEATH || thread->status == OUT) continue;
+            if ((thread->blocked & SIGMASK(sig)) == 0)
+            {
+                blocked = false;
+                break;
+            }
+        }
+        spin_unlock(&process->thread_queue->lock);
+    }
+    if (!blocked) return 0;
+
     size_t delivered = 0;
     spin_lock(&process->file_open->lock);
     for (lock_node *node = process->file_open->head; node != NULL; node = node->next)
     {
         fd_file_handle *fd_handle = (fd_file_handle *)node->data;
         if (fd_handle == NULL || fd_handle->node == NULL || fd_handle->node->handle == NULL) continue;
+        if ((fd_handle->node->type & file_anon) == 0 || fd_handle->node->fsid != anonfs_id) continue;
 
         anonfs_handle_t *handle = (anonfs_handle_t *)fd_handle->node->handle;
         if (handle->kind != ANONFS_SIGNALFD) continue;
+        bool duplicate = false;
+        for (lock_node *previous = process->file_open->head; previous != node; previous = previous->next)
+        {
+            fd_file_handle *previous_fd = (fd_file_handle *)previous->data;
+            if (previous_fd != NULL && previous_fd->node != NULL && previous_fd->node->handle == handle)
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
 
         anonfs_signalfd_t *sfd = &handle->u.signalfd;
         spin_lock(&sfd->lock);
@@ -1390,6 +1426,7 @@ size_t anonfs_notify_signal(pcb_t process, int sig, const siginfo_t *info)
             poll_notify_event();
         }
         spin_unlock(&sfd->lock);
+        if (delivered != 0) break;
     }
     spin_unlock(&process->file_open->lock);
     if (sig == SIGCHLD)

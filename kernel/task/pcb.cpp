@@ -95,33 +95,8 @@ static tcb_t alloc_zeroed_tcb(void)
     if (task != NULL)
     {
         memset(task, 0, sizeof(struct thread_control_block));
-        task->message_pipe_read_fd  = -1;
-        task->message_pipe_write_fd = -1;
     }
     return task;
-}
-
-uint16_t dock_ct_sheet;
-static constexpr uint64_t MESSAGE_THREAD_STACK_HEADROOM = PAGE_SIZE;
-
-static bool ensure_message_entry_stub(page_directory_t *pagedir)
-{
-    if (pagedir == NULL) return false;
-
-    constexpr uint64_t stub_page = XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS;
-    const size_t message_thread_size = (size_t)((uintptr_t)message_ask - (uintptr_t)message_thread);
-    if (message_thread_size == 0 || message_thread_size > (PAGE_SIZE - XPSR_OFFEST)) return false;
-
-    if (translate_address(pagedir, stub_page) == 0)
-    {
-        page_map_range_to_random(pagedir, stub_page, PAGE_SIZE, PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
-    }
-
-    page_directory_t *current_dir = get_current_directory();
-    switch_page_directory(pagedir);
-    memcpy((void *)(stub_page + XPSR_OFFEST), (void *)message_thread, message_thread_size);
-    switch_page_directory(current_dir);
-    return true;
 }
 
 static void restore_runtime_state(bool was_scheduler_enabled, bool was_interrupt_enabled)
@@ -182,8 +157,6 @@ static void invalidate_process_message_pipes(pcb_t process)
     {
         tcb_t thread = (tcb_t)node->data;
         if (thread == NULL) continue;
-        thread->message_pipe_read_fd  = -1;
-        thread->message_pipe_write_fd = -1;
     }
     spin_unlock(&process->thread_queue->lock);
 }
@@ -226,9 +199,10 @@ void kill_proc(pcb_t pcb, int exit_code, bool is_zombie)
         return;
     }
 
-    if (xwmii != NULL && sht_img != NULL)
+    if (!is_zombie && pcb->status == DEATH)
     {
-        delete_process_windows(xwmii, sht_img, pcb);
+        kill_proc0(pcb);
+        return;
     }
 
     pcb->exit_code = exit_code;
@@ -267,9 +241,17 @@ void kill_proc(pcb_t pcb, int exit_code, bool is_zombie)
     }
     else
     {
-        queue_remove_at(pcb->parent_task->child_pcb, pcb->child_index);
+        if (!process_try_claim_reap(pcb)) return;
+
         pcb->status = DEATH;
-        kill_proc0(pcb);
+        spin_lock(&pcb->thread_queue->lock);
+        queue_foreach(pcb->thread_queue, node)
+        {
+            tcb_t thread = (tcb_t)node->data;
+            if (thread != NULL) thread->status = DEATH;
+        }
+        spin_unlock(&pcb->thread_queue->lock);
+        kill_proc0_claimed(pcb);
     }
 }
 
@@ -325,16 +307,29 @@ static void reparent_orphaned_children(pcb_t process)
     }
 }
 
-void kill_proc0(pcb_t pcb)
+bool process_try_claim_reap(pcb_t pcb)
 {
+    if (pcb == NULL) return false;
+
+    bool expected = false;
+    return __atomic_compare_exchange_n(&pcb->reap_claimed, &expected, true, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+bool kill_proc0_claimed(pcb_t pcb)
+{
+    if (pcb == NULL) return false;
+    if (!scheduler_detach_process(pcb))
+    {
+        __atomic_store_n(&pcb->reap_claimed, false, __ATOMIC_RELEASE);
+        return false;
+    }
+
     procfs_on_exit_task(pcb);
     reparent_orphaned_children(pcb);
 
-    queue_foreach(pcb->thread_queue, thread_node)
-    {
-        tcb_t thread = (tcb_t)thread_node->data;
-        if (thread != NULL) thread->status = DEATH;
-    }
+    if (pcb->parent_task != NULL && pcb->parent_task->child_pcb != NULL)
+        queue_remove_at(pcb->parent_task->child_pcb, pcb->child_index);
 
     close_process_file_table(pcb);
 
@@ -361,7 +356,6 @@ void kill_proc0(pcb_t pcb)
     void *elf_file = pcb->elf_file;
     char **envp = pcb->envp;
     tty_t *tty = pcb->tty;
-    xtttp_dtt *xtttp = pcb->xtttp_stc;
     char name[sizeof(pcb->name)];
     memset(name, 0, sizeof(name));
     strncpy(name, pcb->name, sizeof(name) - 1);
@@ -389,10 +383,16 @@ void kill_proc0(pcb_t pcb)
     free(elf_file);
     if (envp) free_envp(envp);
     free_tty(tty);
-    free(xtttp);
     free(pcb);
     write_serial_fmt("task: Freeing process %s (PID: %d) vfork: %s\n", name, pid,
                      vfork ? "true" : "false");
+    return true;
+}
+
+bool kill_proc0(pcb_t pcb)
+{
+    if (!process_try_claim_reap(pcb)) return false;
+    return kill_proc0_claimed(pcb);
 }
 
 static void clear_child_tid_if_requested(tcb_t task)
@@ -405,6 +405,8 @@ static void clear_child_tid_if_requested(tcb_t task)
     task->clear_child_tid = 0;
     task->tid_directory = NULL;
 }
+
+extern void remove_task(tcb_t task);
 
 void kill_thread(tcb_t task)
 {
@@ -420,8 +422,6 @@ void kill_thread(tcb_t task)
     task->status = DEATH;
     // kill_thread0(task); 瑕佺敤鐨勮В鎺?浣嗗彲鑳借鍔犻攣
 }
-
-extern void remove_task(tcb_t task);
 
 void kill_thread0(tcb_t task)
 {
@@ -583,7 +583,7 @@ static uint64_t build_user_stack(tcb_t task, uint64_t sp, uint64_t entry_point, 
     ok = ok && tmp_stack != 0;
     uint64_t aux_random_ptr = tmp_stack;
 
-    uint64_t total_length = 2 * sizeof(uint64_t) + 24 * 2 * sizeof(uint64_t) + (env_i + 0) * sizeof(uint64_t) +
+    uint64_t total_length = 2 * sizeof(uint64_t) + 25 * 2 * sizeof(uint64_t) + (env_i + 0) * sizeof(uint64_t) +
                             sizeof(uint64_t) + (argv_i + 0) * sizeof(uint64_t) + sizeof(uint64_t) + sizeof(uint64_t);
     tmp_stack -= (tmp_stack - total_length) % 0x10;
 
@@ -603,11 +603,17 @@ static uint64_t build_user_stack(tcb_t task, uint64_t sp, uint64_t entry_point, 
     }
     memset(tmp, 0, 2 * sizeof(uint64_t));
     uint64_t *aux_tmp = (uint64_t *)tmp;
-    uint64_t uid = user_uid(task->user_info);
-    uint64_t gid = user_gid(task->user_info);
+    pcb_t process = task->parent_group;
+    uint64_t uid  = process != NULL ? process->uid : user_uid(task->user_info);
+    uint64_t gid  = process != NULL ? process->gid : user_gid(task->user_info);
+    uint64_t euid = process != NULL ? process->euid : uid;
+    uint64_t egid = process != NULL ? process->egid : gid;
     if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_NULL, 0);
     ok = ok && tmp_stack != 0;
-    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_SECURE, 0);
+    if (ok && task->parent_group->aux_sysinfo_ehdr != 0)
+        tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_SYSINFO_EHDR, task->parent_group->aux_sysinfo_ehdr);
+    ok = ok && tmp_stack != 0;
+    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_SECURE, uid != euid || gid != egid);
     ok = ok && tmp_stack != 0;
     if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_EXECFN, task->parent_group->aux_execfn);
     ok = ok && tmp_stack != 0;
@@ -617,11 +623,11 @@ static uint64_t build_user_stack(tcb_t task, uint64_t sp, uint64_t entry_point, 
     ok = ok && tmp_stack != 0;
     if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_HWCAP, 0);
     ok = ok && tmp_stack != 0;
-    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_EGID, gid);
+    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_EGID, egid);
     ok = ok && tmp_stack != 0;
     if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_GID, gid);
     ok = ok && tmp_stack != 0;
-    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_EUID, uid);
+    if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_EUID, euid);
     ok = ok && tmp_stack != 0;
     if (ok) tmp_stack = push_auxv(task, tmp_stack, aux_tmp, AT_UID, uid);
     ok = ok && tmp_stack != 0;
@@ -783,42 +789,6 @@ skip_stdio_bootstrap:
 void switch_to_user_mode()
 {
     switch_task_to_user_mode(get_current_task());
-}
-
-
-
-void jump_to_message(uint64_t tcb)
-{
-    close_interrupt;
-    uint64_t rsp_value = get_current_task()->user_stack_top;
-    if (rsp_value > MESSAGE_THREAD_STACK_HEADROOM) rsp_value -= MESSAGE_THREAD_STACK_HEADROOM;
-    rsp_value &= ~0xFULL;
-    rsp_value -= sizeof(uint64_t);
-    *(uint64_t *)rsp_value = 0;
-    uint64_t *rsp = (uint64_t *)rsp_value;
-
-    get_current_task()->context0.rflags = 0 << 12 | 0b10 | 1 << 9;
-    uint64_t func                       = get_current_task()->main;
-
-    // Message threads enter user mode through the same syscall path.
-    write_kgsbase((uint64_t)get_current_cpu());
-    write_gsbase(0);
-	
-    __asm__ volatile("mov %0, %%es\n"
-                     "mov %0, %%ds\n"
-                     "pushq %5\n"      // SS
-                     "pushq %1\n"      // RSP
-                     "pushq %2\n"      // RFLAGS
-                     "pushq %3\n"      // CS
-                     "pushq %4\n"      // RIP
-                     "mov %6, %%rdi\n" // arg1
-                     "iretq\n"
-                     :
-                     : "r"((uint64_t)GET_SEL(4 * 8, SA_RPL3)), "r"((uint64_t)rsp),
-                       "r"(get_current_task()->context0.rflags), "r"((uint64_t)SELECTOR_USER_CS), "r"(func),
-                       "r"((uint64_t)SELECTOR_USER_DS),
-                       "r"(tcb)
-                     : "memory");
 }
 
 size_t envp_length(char **envp)
@@ -1099,6 +1069,37 @@ static constexpr uint64_t CLONE_CHILD_CLEARTID_FLAG = 0x00200000;
 static constexpr uint64_t CLONE_CHILD_SETTID_FLAG   = 0x01000000;
 static constexpr uint64_t CLONE_EXIT_SIGNAL_MASK    = 0x000000ff;
 
+static void set_thread_user_stack_bounds(tcb_t child, tcb_t parent, pcb_t process, uint64_t user_stack)
+{
+    if (child == NULL || parent == NULL) return;
+
+    if (user_stack == 0)
+    {
+        child->user_stack     = parent->user_stack;
+        child->user_stack_top = parent->user_stack_top;
+        return;
+    }
+
+    vma_t *stack_vma = process != NULL ? vma_find(&process->vma_manager, user_stack - 1) : NULL;
+    if (stack_vma != NULL && (stack_vma->vm_flags & VMA_WRITE) != 0)
+    {
+        child->user_stack     = stack_vma->vm_start;
+        child->user_stack_top = stack_vma->vm_end;
+        return;
+    }
+
+    uint64_t stack_top = (user_stack + PAGE_SIZE - 1) & PAGE_MASK;
+    if (stack_top >= user_stack && stack_top >= BIG_USER_STACK)
+    {
+        child->user_stack     = stack_top - BIG_USER_STACK;
+        child->user_stack_top = stack_top;
+        return;
+    }
+
+    child->user_stack     = parent->user_stack;
+    child->user_stack_top = parent->user_stack_top;
+}
+
 uint64_t thread_clone(struct X64_REGS *reg, uint64_t flags, uint64_t stack, int *parent_tid, int *child_tid,
                       uint64_t tls)
 {
@@ -1167,8 +1168,7 @@ uint64_t thread_clone(struct X64_REGS *reg, uint64_t flags, uint64_t stack, int 
     new_task->kernel_stack  = (uint64_t)phys_to_virt(kernel_stack_phys) + KERNEL_STACK_SIZE;
     new_task->syscall_stack = (uint64_t)phys_to_virt(syscall_stack_phys) + KERNEL_STACK_SIZE;
     new_task->main          = parent_task->main;
-    new_task->user_stack    = stack != 0 ? stack : parent_task->user_stack;
-    new_task->user_stack_top = stack != 0 ? stack : parent_task->user_stack_top;
+    set_thread_user_stack_bounds(new_task, parent_task, process, stack);
 
     new_task->context0.rip    = reg->rcx;
     new_task->context0.rflags = reg->r11;
@@ -1204,9 +1204,6 @@ uint64_t thread_clone(struct X64_REGS *reg, uint64_t flags, uint64_t stack, int 
     if (new_task->cwd != NULL && !vfs_retain(new_task->cwd)) new_task->cwd = NULL;
     new_task->str_cwd = parent_task->str_cwd != NULL ? strdup(parent_task->str_cwd) : NULL;
     new_task->user_info = parent_task->user_info;
-    new_task->winnum = 0;
-    new_task->hasfscr = false;
-    new_task->window_count = 0;
     new_task->tid = alloc_tid();
     int tid = (int)new_task->tid;
     if ((flags & CLONE_PARENT_SETTID_FLAG) && !copy_to_user_pagedir(pagedir, parent_tid, &tid, sizeof(tid)))
@@ -1347,6 +1344,9 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)shebang_ret;
     }
+    uint16_t exec_mode  = node->mode;
+    uint32_t exec_owner = node->owner;
+    uint32_t exec_group = node->group;
 
     close_interrupt;
     disable_scheduler();
@@ -1609,6 +1609,13 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     // process->pagedir = get_current_directory();
     process->vfork   = false;
 
+    if (exec_mode & S_ISUID) process->euid = exec_owner;
+    if (exec_mode & S_ISGID) process->egid = exec_group;
+    process->suid  = process->euid;
+    process->sgid  = process->egid;
+    process->fsuid = process->euid;
+    process->fsgid = process->egid;
+
     vfs_close(node);
 
     spin_lock(&process->virt_queue->lock);
@@ -1643,8 +1650,6 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     current_task->user_stack     = stack;
     current_task->user_stack_top = stack + BIG_USER_STACK;
     current_task->main           = e_entry;
-    current_task->hasfscr        = false;
-    current_task->winnum         = 0;
     current_task->fs             = GET_SEL(4 * 8, SA_RPL3);
     current_task->fs_base        = 0;
     __asm__ __volatile__("movq %0, %%fs\n\t" ::"r"(task_user_fs_selector(current_task)));
@@ -1787,7 +1792,6 @@ static void free_partial_process(pcb_t pcb, bool owns_pagedir)
     free(pcb->cmdline);
     free_envp(pcb->argv);
     free(pcb->exe_path);
-    free(pcb->xtttp_stc);
     free(pcb);
 }
 
@@ -1902,6 +1906,14 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
     new_pcb->pgid = current_pcb->pgid;
     new_pcb->sid = current_pcb->sid;
     new_pcb->nice = current_pcb->nice;
+    new_pcb->uid = current_pcb->uid;
+    new_pcb->gid = current_pcb->gid;
+    new_pcb->euid = current_pcb->euid;
+    new_pcb->egid = current_pcb->egid;
+    new_pcb->suid = current_pcb->suid;
+    new_pcb->sgid = current_pcb->sgid;
+    new_pcb->fsuid = current_pcb->fsuid;
+    new_pcb->fsgid = current_pcb->fsgid;
     new_pcb->start_time_ns = bootNanoTime();
     strcpy(new_pcb->name, current_pcb->name);
     write_serial_fmt("fork name: %s\n", new_pcb->name);
@@ -1917,6 +1929,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
     new_pcb->aux_base   = current_pcb->aux_base;
     new_pcb->aux_entry  = current_pcb->aux_entry;
     new_pcb->aux_execfn = current_pcb->aux_execfn;
+    new_pcb->aux_sysinfo_ehdr = current_pcb->aux_sysinfo_ehdr;
     new_pcb->elf_size   = current_pcb->elf_size;
 
     new_pcb->pagedir = is_vfork ? current_pcb->pagedir : clone_page_directory(current_pcb->pagedir, false);
@@ -1963,20 +1976,18 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
     new_pcb->ipc_queue    = queue_init();
     new_pcb->tty          = alloc_default_tty();
 
-    new_pcb->xtttp_stc = (xtttp_dtt *)malloc(sizeof(xtttp_dtt));
     if (new_pcb->cmdline == NULL || (current_pcb->argc > 0 && new_pcb->argv == NULL) ||
         (current_pcb->exe_path != NULL && new_pcb->exe_path == NULL) ||
         new_pcb->thread_queue == NULL || new_pcb->child_pcb == NULL ||
         new_pcb->virt_queue == NULL || new_pcb->file_open == NULL || new_pcb->file_open_shared_refs == NULL ||
         new_pcb->ipc_queue == NULL ||
-        new_pcb->tty == NULL || new_pcb->xtttp_stc == NULL)
+        new_pcb->tty == NULL)
     {
         free_partial_process(new_pcb, !is_vfork);
         spin_unlock(&create_thread_lock);
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)-ENOMEM;
     }
-    memset(new_pcb->xtttp_stc, 0, sizeof(xtttp_dtt));
 
     new_pcb->queue_index = queue_enqueue(pcb_group_queue, new_pcb);
     if (new_pcb->queue_index == (size_t)-1)
@@ -2035,8 +2046,6 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
     new_task->str_cwd       = parent_task->str_cwd != NULL ? strdup(parent_task->str_cwd) : NULL;
     new_task->user_info     = parent_task->user_info;
     strcpy(new_task->name, parent_task->name);
-    new_task->winnum  = 0;
-    new_task->hasfscr = false;
 
     init_fork_child_context(new_task, &fork_frame, user_stack);
 
@@ -2084,8 +2093,6 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (uint64_t)-ENOMEM;
     }
-
-    new_task->window_count = 0;
 
     procfs_on_new_task(new_pcb);
     if (add_task(new_task) == (size_t)-1)
@@ -2180,9 +2187,6 @@ size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
     new_task->main            = (uint64_t)_start;
     save_fpu_context(&new_task->fpu_context);
 
-    new_task->winnum  = 0;
-    new_task->hasfscr = false;
-
     new_task->user_info = &root_user;
 
     uint64_t *stack_top = (uint64_t *)new_task->kernel_stack;
@@ -2196,7 +2200,6 @@ size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
 
     new_task->str_cwd = "/";
     new_task->cwd     = rootdir;
-    new_task->window_count = 0;
 
     new_task->group_index = queue_enqueue(target_group->thread_queue, new_task);
     if (new_task->group_index == (size_t)-1)
@@ -2234,10 +2237,6 @@ size_t create_user_thread(void *_start, void *args, int argc, char *name, pcb_t 
     }
     if (!address_space_owned_by_current_cpu(pcb))
     {
-        write_serial_fmt("[DEBUG-mm-affinity] reject=user-thread pid=%llu home=%llu current=%llu\n",
-                         (unsigned long long)pcb->pid,
-                         (unsigned long long)pcb->home_cpu,
-                         (unsigned long long)get_current_cpu()->processor_id);
         spin_unlock(&create_thread_lock);
         restore_runtime_state(was_scheduler_enabled, is_sti);
         return (size_t)-EXDEV;
@@ -2296,9 +2295,6 @@ size_t create_user_thread(void *_start, void *args, int argc, char *name, pcb_t 
     }
     new_task->str_cwd = cwd;
 
-    new_task->winnum  = 0;
-    new_task->hasfscr = false;
-
     new_task->argv = (char **)args;
     new_task->argc = argc;
 
@@ -2326,9 +2322,6 @@ size_t create_user_thread(void *_start, void *args, int argc, char *name, pcb_t 
     save_fpu_context(&new_task->fpu_context);
 
     new_task->fs_base = 0;
-
-    new_task->window_count = 0;
-
     new_task->group_index = queue_enqueue(pcb->thread_queue, new_task);
     if (new_task->group_index == (size_t)-1)
     {
@@ -2344,162 +2337,6 @@ size_t create_user_thread(void *_start, void *args, int argc, char *name, pcb_t 
     new_task->tid = alloc_tid();
 
     procfs_on_new_task(pcb);
-    add_task(new_task);
-    spin_unlock(&create_thread_lock);
-    restore_runtime_state(was_scheduler_enabled, is_sti);
-    return new_task->tid;
-}
-
-size_t create_message_thread(void *_start, char *name, pcb_t pcb, char *cwd, uint64_t arg)
-{
-    bool is_sti                = are_interrupts_enabled();
-    bool was_scheduler_enabled = scheduler_is_enabled();
-    if (!no_interrupt) open_interrupt;
-
-    tcb_t creator_task = get_current_task();
-
-    spin_lock(&create_thread_lock);
-    close_interrupt;
-    disable_scheduler();
-    if (_start == NULL || name == NULL || pcb == NULL || pcb->thread_queue == NULL || pcb->pagedir == NULL || !cwd)
-    {
-        write_serial_fmt("You can't create an message thread WITHOUT A CWD \n");
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-(EINVAL);
-    }
-    if (!address_space_owned_by_current_cpu(pcb))
-    {
-        write_serial_fmt("[DEBUG-mm-affinity] reject=message-thread pid=%llu home=%llu current=%llu\n",
-                         (unsigned long long)pcb->pid,
-                         (unsigned long long)pcb->home_cpu,
-                         (unsigned long long)get_current_cpu()->processor_id);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-EXDEV;
-    }
-    tcb_t new_task = alloc_zeroed_tcb();
-    if (new_task == NULL)
-    {
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOMEM;
-    }
-
-    new_task->task_level = TASK_APPLICATION_LEVEL;
-    new_task->cpu_id     = pcb->home_cpu;
-    strncpy(new_task->name, name, sizeof(new_task->name) - 1);
-    new_task->parent_group = pcb;
-
-    new_task->context0.rdi = arg;
-
-    uint64_t kernel_stack_phys = alloc_frames(KERNEL_STACK_SIZE / PAGE_SIZE);
-    if (kernel_stack_phys == 0)
-    {
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOMEM;
-    }
-    uint64_t kernel_stack     = (uint64_t)phys_to_virt(kernel_stack_phys) + KERNEL_STACK_SIZE;
-    uint64_t *stack_top       = (uint64_t *)kernel_stack;
-    *(--stack_top)            = 0;
-    *(--stack_top)            = 0;
-    *(--stack_top)            = (uint64_t)jump_to_message;
-    new_task->context0.rflags = 0x202;
-    new_task->context0.rip    = (uint64_t)jump_to_message;
-    new_task->context0.rsp    = (uint64_t)stack_top;
-    new_task->kernel_stack    = kernel_stack;
-    uint64_t syscall_stack_phys = alloc_frames(KERNEL_STACK_SIZE / PAGE_SIZE);
-    if (syscall_stack_phys == 0)
-    {
-        free_frames(kernel_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOMEM;
-    }
-    new_task->syscall_stack   = (uint64_t)phys_to_virt(syscall_stack_phys) + KERNEL_STACK_SIZE;
-
-    new_task->cwd = vfs_open(cwd);
-    if (new_task->cwd == NULL)
-    {
-        free_frames(syscall_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free_frames(kernel_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOENT;
-    }
-    new_task->str_cwd = cwd;
-
-    new_task->winnum  = 0;
-    new_task->hasfscr = false;
-
-    new_task->user_info = current_user;
-
-    new_task->user_stack     = page_alloc_random(pcb->pagedir, BIG_USER_STACK, PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
-    if (new_task->user_stack == 0)
-    {
-        vfs_close(new_task->cwd);
-        free_frames(syscall_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free_frames(kernel_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOMEM;
-    }
-    new_task->user_stack_top = new_task->user_stack + BIG_USER_STACK;
-
-    if (!ensure_message_entry_stub(pcb->pagedir))
-    {
-        vfs_close(new_task->cwd);
-        unmap_page_range(pcb->pagedir, new_task->user_stack, BIG_USER_STACK);
-        free_frames(syscall_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free_frames(kernel_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        write_serial_string("Failed to prepare message thread entry stub.\n");
-        return (size_t)-ENOMEM;
-    }
-
-    new_task->main           = (uint64_t)_start;
-    new_task->context0.cs    = 0x8;
-    new_task->context0.ss = new_task->context0.es = new_task->context0.ds = 0x10;
-    new_task->fs                                                   = 0;
-    new_task->status                                                      = CREATE;
-    save_fpu_context(&new_task->fpu_context);
-
-    // The user-mode message stub runs as a normal application thread. If it
-    // inherits the default kernel-side TCB pointer as FSBASE, any libstdc++
-    // or stack-canary access through %fs will fault in user mode.
-    if (creator_task != NULL && creator_task->parent_group == pcb)
-    {
-        new_task->fs      = creator_task->fs;
-        new_task->fs_base = creator_task->fs_base;
-    }
-    else
-    {
-        new_task->fs_base = (uint64_t)new_task;
-    }
-
-    new_task->window_count = 0;
-
-    new_task->group_index = queue_enqueue(pcb->thread_queue, new_task);
-    if (new_task->group_index == (size_t)-1)
-    {
-        vfs_close(new_task->cwd);
-        unmap_page_range(pcb->pagedir, new_task->user_stack, BIG_USER_STACK);
-        free_frames(syscall_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free_frames(kernel_stack_phys, KERNEL_STACK_SIZE / PAGE_SIZE);
-        free(new_task);
-        spin_unlock(&create_thread_lock);
-        restore_runtime_state(was_scheduler_enabled, is_sti);
-        return (size_t)-ENOMEM;
-    }
-    new_task->tid = alloc_tid();
-
     add_task(new_task);
     spin_unlock(&create_thread_lock);
     restore_runtime_state(was_scheduler_enabled, is_sti);
@@ -2563,12 +2400,22 @@ pcb_t create_process_group(const char *name, pcb_t parent, page_directory_t *dir
     if (parent == NULL)
     {
         UserInfo *user = current_user != NULL ? current_user : &root_user;
+        pcb->uid = pcb->euid = pcb->suid = pcb->fsuid = user_uid(user);
+        pcb->gid = pcb->egid = pcb->sgid = pcb->fsgid = user_gid(user);
         pcb->envc = user->envc;
         pcb->envp = copy_envp(user->envp);
     }
     else
     {
         UserInfo *user = current_user != NULL ? current_user : &root_user;
+        pcb->uid = parent->uid;
+        pcb->gid = parent->gid;
+        pcb->euid = parent->euid;
+        pcb->egid = parent->egid;
+        pcb->suid = parent->suid;
+        pcb->sgid = parent->sgid;
+        pcb->fsuid = parent->fsuid;
+        pcb->fsgid = parent->fsgid;
         pcb->envc = parent->envp == NULL ? user->envc : parent->envc;
         pcb->envp = copy_envp(parent->envp == NULL ? user->envp : parent->envp);
     }
@@ -2622,26 +2469,6 @@ pcb_t create_process_group(const char *name, pcb_t parent, page_directory_t *dir
     pcb->brk_end     = USER_BRK_END;
     pcb->brk_current = pcb->brk_start;
     pcb->mmap_start  = USER_MMAP_START;
-    // pcb->msgprci = false;
-
-    pcb->xtttp_stc = (xtttp_dtt *)malloc(sizeof(xtttp_dtt));
-    if (pcb->xtttp_stc == NULL)
-    {
-        queue_remove_at(pcb->parent_task->child_pcb, pcb->child_index);
-        free(pcb->cmdline);
-        free_envp(pcb->envp);
-        queue_destroy(pcb->thread_queue);
-        queue_destroy(pcb->child_pcb);
-        queue_destroy(pcb->file_open);
-        queue_destroy(pcb->virt_queue);
-        queue_destroy(pcb->ipc_queue);
-        free_tty(pcb->tty);
-        queue_remove_at(pcb_group_queue, pcb->queue_index);
-        free(pcb);
-        return NULL;
-    }
-    memset(pcb->xtttp_stc, 0, sizeof(xtttp_dtt));
-
     return pcb;
 }
 
@@ -2669,7 +2496,6 @@ void process_setup()
     kernel_pcb->queue_index  = queue_enqueue(pcb_group_queue, kernel_pcb);
     kernel_pcb->thread_queue = queue_init();
     kernel_pcb->child_pcb    = queue_init();
-    kernel_pcb->xtttp_stc    = (xtttp_dtt *)calloc(1,sizeof(xtttp_dtt));
     kernel_pcb->file_open    = queue_init();
     kernel_pcb->file_open_shared_refs = alloc_fd_table_ref();
     kernel_pcb->virt_queue   = queue_init();

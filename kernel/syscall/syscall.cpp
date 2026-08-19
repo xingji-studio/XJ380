@@ -1,4 +1,5 @@
 #include "../build_settings.h"
+#include <asm_offsets.h>
 #include <cpu/fsgsbase.h>
 #include <cpu/msr.h>
 #include <errno.h>
@@ -6,6 +7,7 @@
 #include <fs/vfs/vfs.h>
 #include <math.hpp>
 #include <mm/lazyalloc.h>
+#include <mm/uaccess.h>
 #include <mm/vma.h>
 #include <pctable/gdt.h>
 #include <pctable/idt.h>
@@ -17,6 +19,12 @@
 #include <syscall/syscall.h>
 #include <task/poll.h>
 #include <ttf.h>
+
+static_assert(offsetof(PROCESSOR_INFO, current_task) == PROCESSOR_CURRENT_TASK_OFFSET);
+static_assert(offsetof(PROCESSOR_INFO, syscall_user_rsp) == PROCESSOR_SYSCALL_USER_RSP_OFFSET);
+static_assert(offsetof(PROCESSOR_INFO, syscall_user_rax) == PROCESSOR_SYSCALL_USER_RAX_OFFSET);
+static_assert(offsetof(thread_control_block, syscall_stack) == THREAD_SYSCALL_STACK_OFFSET);
+static_assert(offsetof(thread_control_block, syscall_user_rsp) == THREAD_SYSCALL_USER_RSP_OFFSET);
 
 // MSR寄存器地址定义
 #define MSR_EFER         0xC0000080 // EFER MSR寄存器
@@ -45,6 +53,8 @@ sys_(signalfd, int ufd, sigset_t *mask, size_t sizemask);
 sys_(signalfd4, int ufd, sigset_t *mask, size_t sizemask, uint64_t flags);
 sys_(timerfd_create, int clockid, int flags);
 sys_(timerfd_settime, int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value);
+sys_(alarm, uint64_t seconds);
+sys_(setitimer, int which, const struct itimerval *value, struct itimerval *old_value);
 sys_(memfd_create, const char *name, uint64_t flags);
 sys_(waitid, int idtype, uint64_t id, siginfo_t *infop, int options, void *rusage);
 
@@ -66,6 +76,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_MMAP: return "mmap";
     case SYS_MPROTECT: return "mprotect";
     case SYS_MUNMAP: return "munmap";
+    case SYS_MSYNC: return "msync";
     case SYS_BRK: return "brk";
     case SYS_MADVISE: return "madvise";
     case SYS_RT_SIGACTION: return "rt_sigaction";
@@ -76,6 +87,8 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_DUP3: return "dup3";
     case SYS_SELECT: return "select";
     case SYS_NANOSLEEP: return "nanosleep";
+    case SYS_ALARM: return "alarm";
+    case SYS_SETITIMER: return "setitimer";
     case SYS_GETPID: return "getpid";
     case SYS_SOCKET: return "socket";
     case SYS_CONNECT: return "connect";
@@ -103,6 +116,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_FSYNC: return "fsync";
     case SYS_FDATASYNC: return "fdatasync";
     case SYS_SYNC_FILE_RANGE: return "sync_file_range";
+    case SYS_GETRUSAGE: return "getrusage";
     case SYS_SYSINFO: return "sysinfo";
     case SYS_SETUID: return "setuid";
     case SYS_SETGID: return "setgid";
@@ -133,6 +147,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_UNLINK: return "unlink";
     case SYS_STATFS: return "statfs";
     case SYS_MKDIRAT: return "mkdirat";
+    case SYS_MKNODAT: return "mknodat";
     case SYS_RENAMEAT: return "renameat";
     case SYS_RENAMEAT2: return "renameat2";
     case SYS_LINKAT: return "linkat";
@@ -170,6 +185,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_FUTEX: return "futex";
     case SYS_SCHED_SETAFFINITY: return "sched_setaffinity";
     case SYS_SCHED_GETAFFINITY: return "sched_getaffinity";
+    case SYS_GETCPU: return "getcpu";
     case SYS_EPOLL_CREATE: return "epoll_create";
     case SYS_EPOLL_WAIT: return "epoll_wait";
     case SYS_EPOLL_CTL: return "epoll_ctl";
@@ -217,6 +233,36 @@ static bool debug_trace_grep_task()
     tcb_t task = get_current_task();
     if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
     return strstr(task->name, "grep") != NULL || strstr(task->parent_group->name, "grep") != NULL;
+}
+
+static bool debug_trace_java_syscall(uint64_t syscall_number)
+{
+    tcb_t task = get_current_task();
+    if (task == NULL || task->parent_group == NULL || !task->parent_group->linux_abi) return false;
+    if (strstr(task->name, "java") == NULL && strstr(task->parent_group->name, "java") == NULL) return false;
+
+    switch (syscall_number)
+    {
+    case SYS_CLONE:
+    case SYS_CLONE3:
+    case SYS_MMAP:
+    case SYS_MPROTECT:
+    case SYS_MUNMAP:
+    case SYS_FUTEX:
+    case SYS_SCHED_YIELD:
+    case SYS_SCHED_SETAFFINITY:
+    case SYS_SCHED_GETAFFINITY:
+    case SYS_SET_TID_ADDRESS:
+    case SYS_SET_ROBUST_LIST:
+    case SYS_RT_SIGACTION:
+    case SYS_RSEQ:
+    case SYS_TGKILL:
+    case SYS_NANOSLEEP:
+    case SYS_CLOCK_NANOSLEEP:
+    case SYS_EXIT:
+    case SYS_EXIT_GROUP: return true;
+    default: return false;
+    }
 }
 
 void init_syscall()
@@ -270,9 +316,11 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     regs->rsp    = user_rsp;
     regs->ss     = SELECTOR_USER_DS;
 
+    uint64_t syscall_number = regs->rax;
     tcb_t syscall_task = get_current_task();
     if (syscall_task != NULL && syscall_task->task_level == TASK_APPLICATION_LEVEL)
     {
+        uint64_t saved_fs_base = syscall_task->fs_base;
         uint64_t hw_fs_base = read_fsbase();
         if (hw_fs_base != 0 || syscall_task->fs_base == 0)
             syscall_task->fs_base = hw_fs_base;
@@ -280,9 +328,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
             write_fsbase(syscall_task->fs_base);
     }
 
-    uint64_t syscall_number = regs->rax;
     uint64_t profiler_start_ns = bootNanoTime();
     bool trace_grep = debug_trace_grep_task();
+    bool trace_xbps = debug_trace_xbps_task();
+    bool trace_java = debug_trace_java_syscall(syscall_number);
     if (trace_grep)
     {
         write_serial_fmt("[DEBUG-grep-syscall] enter task=%s nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx rip=%llx\n",
@@ -296,7 +345,19 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                          regs->r8,
                          regs->rip);
     }
-
+    if (trace_java)
+    {
+        write_serial_fmt("[DEBUG-java-hang] enter pid=%llu tid=%llu nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx\n",
+                         (unsigned long long)syscall_task->parent_group->pid,
+                         (unsigned long long)syscall_task->tid,
+                         (unsigned long long)syscall_number,
+                         debug_syscall_name(syscall_number),
+                         regs->rdi,
+                         regs->rsi,
+                         regs->rdx,
+                         regs->r10,
+                         regs->r8);
+    }
     switch (syscall_number)
     {
 
@@ -428,6 +489,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_GETRLIMIT:
         regs->rax = (uint64_t)sys_getrlimit(regs->rdi, (struct rlimit *)regs->rsi, 0, 0, 0, 0, regs);
         break;
+    case SYS_GETRUSAGE:
+        regs->rax = (uint64_t)sys_getrusage(regs->rdi, (struct rusage *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
     case SYS_GETDENTS:
         regs->rax = (uint64_t)sys_getdents(regs->rdi, (dirent *)regs->rsi, regs->rdx, 0, 0, 0, regs);
         break;
@@ -479,6 +543,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_SCHED_SETAFFINITY:
         regs->rax =
             (uint64_t)sys_sched_setaffinity(regs->rdi, regs->rsi, (const void *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_GETCPU:
+        regs->rax = (uint64_t)sys_getcpu((uint32_t *)regs->rdi, (uint32_t *)regs->rsi, (void *)regs->rdx,
+                                        0, 0, 0, regs);
         break;
     case SYS_DUP: regs->rax = (uint64_t)sys_dup(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_DUP2: regs->rax = (uint64_t)sys_dup2(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
@@ -607,6 +675,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_MPROTECT: regs->rax = (uint64_t)sys_mprotect(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_MUNMAP: regs->rax = (uint64_t)sys_munmap(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
+    case SYS_MSYNC: regs->rax = (uint64_t)sys_msync(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_MREMAP:
         regs->rax = (uint64_t)sys_mremap(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, 0, regs);
         break;
@@ -616,6 +685,11 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_MLOCKALL: regs->rax = (uint64_t)sys_mlockall(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_MUNLOCKALL: regs->rax = (uint64_t)sys_munlockall(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_NANOSLEEP: regs->rax = (uint64_t)sys_nano_sleep((void *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
+    case SYS_ALARM: regs->rax = (uint64_t)sys_alarm(regs->rdi, 0, 0, 0, 0, 0, regs); break;
+    case SYS_SETITIMER:
+        regs->rax = (uint64_t)sys_setitimer(regs->rdi, (const struct itimerval *)regs->rsi,
+                                             (struct itimerval *)regs->rdx, 0, 0, 0, regs);
+        break;
     case SYS_CLOCK_GETRES:
         regs->rax = (uint64_t)sys_clock_getres(regs->rdi, (uint64_t)regs->rsi, 0, 0, 0, 0, regs);
         break;
@@ -694,6 +768,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_OPENAT: regs->rax = (uint64_t)sys_openat(regs->rdi, regs->rsi, regs->rdx, regs->r10, 0, 0, regs); break;
     case SYS_MKDIRAT:
         regs->rax = (uint64_t)sys_mkdirat(regs->rdi, (char *)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_MKNODAT:
+        regs->rax = (uint64_t)sys_mknodat(regs->rdi, (char *)regs->rsi, regs->rdx, regs->r10, 0, 0, regs);
         break;
     case SYS_NEWFSTATAT:
         regs->rax =
@@ -799,132 +876,6 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)sys_pidfd_open(regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
         break;
 
-
-
-
-
-
-
-
-
-
-
-    /* XJ380API XAPI Edition */
-    case XAPI_OUTPUT: do_xapi_Output((char *)regs->rdi); break;
-    case XAPI_INPUT: do_xapi_Input((char *)regs->rdi); break;
-    case XAPI_GETCH: regs->rax = (uint64_t)do_xapi_Getch(); break;
-    case XAPI_ENDLINE: do_xapi_Endline(); break;
-    case XAPI_PRINTLINE: do_xapi_Printline((char *)regs->rdi); break;
-    case XAPI_PRINTF: do_xapi_Printf((char *)regs->rdi); break;
-    case XAPI_OUTPUT_SERIAL: do_xapi_OutputSerial((char *)regs->rdi); break;
-    case XAPI_OPEN_FILE: regs->rax = do_xapi_OpenFile(regs->rdi); break;
-    case XAPI_CLOSE_FILE: do_xapi_CloseFile(regs->rdi); break;
-    case XAPI_FILE_DIALOG:
-        regs->rax = do_xapi_FileDialog(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
-        break;
-    case XAPI_SEARCH_FILE: do_xapi_SearchFile(regs->rdi, regs->rsi, regs->rdx); break;
-    case XAPI_MAKEDIR: regs->rax = (uint64_t)vfs_mkdir((char *)regs->rdi); break;
-    case XAPI_CREATE_FILE: regs->rax = (uint64_t)sys_open((char *)regs->rdi, O_CREAT, 0644, 0, 0, 0, regs); break;
-    case XAPI_DELETE_FILE: regs->rax = (uint64_t)sys_unlink(regs->rdi, 0, 0, 0, 0, 0, regs); break;
-    case XAPI_RENAME_FILE:
-        regs->rax = (uint64_t)sys_rename((char *)regs->rdi, (char *)regs->rsi, 0, 0, 0, 0, regs);
-        break;
-    case XAPI_READ_FILE: regs->rax = (uint64_t)do_xapi_ReadFile(regs); break;
-    case XAPI_WRITE_FILE: regs->rax = (uint64_t)do_xapi_WriteFile(regs); break;
-    case XAPI_FORK: regs->rax = (uint64_t)process_fork(regs, false, 0); break;
-    case XAPI_EXECVE:
-        regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
-        break;
-    case XAPI_CREATE_WINDOW: regs->rax = (uint64_t)do_xapi_CreateWindow(regs->rdi, regs->rsi); break;
-    case XAPI_SET_WINDOW_TITLE: regs->rax = (uint64_t)do_xapi_SetWindowTitle(regs->rdi, regs->rsi); break;
-    case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
-    case XAPI_SET_ICON: regs->rax = (uint64_t)do_xapi_SetIcon(regs->rdi, regs->rsi); break;
-    case XAPI_GET_WIN_SZIE: regs->rax = (uint64_t)do_xapi_GetWindowSize(regs->rdi, regs->rsi, regs->rdx); break;
-    case XAPI_DRAW_POINT: regs->rax = (uint64_t)do_xapi_DrawPoint(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
-    case XAPI_DRAW_LINE:
-        regs->rax = (uint64_t)do_xapi_DrawLine(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_RECT:
-        regs->rax = (uint64_t)do_xapi_DrawRect(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_RECT_FILL:
-        regs->rax = (uint64_t)do_xapi_DrawRect_fill(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    // case XAPI_DRAW_CIRCLE:
-    //     regs->rax = (uint64_t)do_xapi_DrawCircle(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
-    //     break;
-    // case XAPI_DRAW_CIRCLE_FILL:
-    //     regs->rax = (uint64_t)do_xapi_DrawCircle_fill(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
-    //     break;
-    case XAPI_DRAW_TEXT:
-        regs->rax = (uint64_t)do_xapi_DrawText(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_TEXT_L:
-        regs->rax = (uint64_t)do_xapi_DrawTextl(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_TEXT_SW:
-        regs->rax = (uint64_t)do_xapi_DrawSWText(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_BMP: do_xapi_DrawBMP(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_DRAW_PNG: do_xapi_DrawPNG(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_DRAW_PICTURE: do_xapi_DrawPicture(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_DRAW_SVG:
-        regs->rax = (uint64_t)xapi_doDrawSvg(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_DRAW_FA:
-        regs->rax = (uint64_t)xapi_doDrawFA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
-        break;
-    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi); break;
-    case XAPI_READBUFFER: do_xapi_ReadBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_WRITEBUFFER: do_xapi_WriteBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_READBUFFERA: do_xapi_ReadBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_WRITEBUFFERA: do_xapi_WriteBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
-    case XAPI_REFRESH_WINDOW: regs->rax = (uint64_t)do_xapi_RefreshWindow(regs->rdi); break;
-    case XAPI_BUTTON: do_xapi_Button(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
-    case XAPI_BUTTON_EMP: do_xapi_ButtonEmp(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
-    case XAPI_DELETE_BUTTON: do_xapi_DeleteButton(regs->rdi, regs->rsi); break;
-    case XAPI_GET_VERSION: do_xapi_GetSystemVersion(regs->rdi); break;
-    case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;
-    case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
-    case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
-    case XAPI_CALC_TEXT_WIDTH: regs->rax = calc_ttf_length((char *)regs->rdi, regs->rsi); break;
-    case XAPI_BROKEN: do_xapi_Broken((char *)regs->rdi); break;
-    case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
-    case XAPI_GET_CPU_MODEL: get_cpu_name((char *)regs->rdi); break;
-    case XAPI_GET_MEMORY_SIZE: regs->rax = do_xapi_GetMemorySize(); break;
-    case XAPI_SEND_APP_MSG:
-        open_interrupt;
-        draw_app_message_box((char *)regs->rdi, (char *)regs->rsi);
-        close_interrupt;
-        break;
-    case XAPI_REG_RB_MENU: do_xapi_RegisterRightButtonMenu(regs->rdi, regs->rsi, regs->rdx); break;
-    case XAPI_URG_RB_MENU: do_xapi_DeleteRightButtonMenu(regs->rdi); break;
-    case XAPI_REFRESH_PART_WINDOW:
-        do_xapi_RefreshPartWindow(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
-        break;
-    case XAPI_RUN: do_xapi_Run((char *)regs->rdi); break;
-    case XAPI_RUN_ARGS: regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi); break;
-    case XAPI_GET_PIC_SIZE: GetPictureSize((int *)regs->rdi, (int *)regs->rsi, (char *)regs->rdx); break;
-    case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
-    case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
-    case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
-    case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
-    case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
-
-    case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
-
-    /* XJ380API 隐藏版（严禁泄露） */
-    case SXAH_SYSCALL_RETURN:
-        // get_current_task()->parent_group->msgprci = false;
-        // message_end();
-        break;
-    case SXAH_MARK_IS_TERMINAL: mark_process_is_terminal(); break;
-    case SXAH_READ_OUTPUT_BUFFER: read_terminal_app_output_buffer((char *)regs->rdi); break;
-    case SXAH_WRITE_INPUT_BUFFER: write_terminal_app_output_buffer((char *)regs->rdi); break;
-    case SXAH_CHECK_INPUT_BUFFER: regs->rax = check_input_waiting_status(); break;
-    case SXAH_UNLOCK_OUTPUT_LOCK: terminal_finish_app_output(); break;
-    case SXAH_MESSAGE_ASK: regs->rax = message_ask(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
-
     default:
         regs->rax = (uint64_t)-ENOSYS;
         write_serial_string("Unknown syscall index: ");
@@ -932,25 +883,32 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         write_serial_string("\n");
         break;
     }
-    // if (debug_trace_xbps_task() && (int64_t)regs->rax < 0)
-    // {
-    //     tcb_t task = get_current_task();
-    //     write_serial_fmt("[DEBUG-xbps-syscall] task=%s nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx ret=%lld\n",
-    //                      task != NULL ? task->name : "?",
-    //                      syscall_number,
-    //                      debug_syscall_name(syscall_number),
-    //                      regs->rdi,
-    //                      regs->rsi,
-    //                      regs->rdx,
-    //                      regs->r10,
-    //                      regs->r8,
-    //                      (long long)regs->rax);
-    // }
+    if (trace_xbps && (int64_t)regs->rax < 0)
+    {
+        tcb_t task = get_current_task();
+        write_serial_fmt("[DEBUG-dns-path] task=%s nr=%llu(%s) args=%llx,%llx,%llx,%llx,%llx ret=%lld\n",
+                         task != NULL ? task->name : "?",
+                         syscall_number,
+                         debug_syscall_name(syscall_number),
+                         regs->rdi,
+                         regs->rsi,
+                         regs->rdx,
+                         regs->r10,
+                         regs->r8,
+                         (long long)regs->rax);
+    }
+    if (trace_java)
+        write_serial_fmt("[DEBUG-java-hang] exit tid=%llu nr=%llu(%s) ret=%lld\n",
+                         (unsigned long long)(get_current_task() != NULL ? get_current_task()->tid : 0),
+                         (unsigned long long)syscall_number,
+                         debug_syscall_name(syscall_number),
+                         (long long)regs->rax);
     profiler_syscall_exit(syscall_number, bootNanoTime() - profiler_start_ns, (int64_t)regs->rax);
     signal_deliver_pending(regs);
     tcb_t return_task = get_current_task();
     if (return_task != NULL && return_task->task_level == TASK_APPLICATION_LEVEL)
     {
+        return_task->syscall_user_rsp = regs->rsp;
         uint64_t fs_selector = task_user_fs_selector(return_task);
         __asm__ __volatile__("movq %0, %%fs\n\t" ::"r"(fs_selector));
         write_fsbase(return_task->fs_base);

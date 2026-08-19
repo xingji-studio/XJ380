@@ -60,6 +60,8 @@ void init_idt()
     init_idt_desc(34, X86_64_INTR_GATE, mouse_handler, RING0, NULL);
     init_idt_desc(XHCI_MSI_VECTOR, X86_64_INTR_GATE, xhci_interrupt, RING0, NULL);
     init_idt_desc(LAPIC_IPI_SMOKE_VECTOR, X86_64_INTR_GATE, ipi_smoke_handler, RING0, NULL);
+    init_idt_desc(LAPIC_TLB_SHOOTDOWN_VECTOR, X86_64_INTR_GATE, ipi_tlb_shootdown_handler, RING0, NULL);
+    init_idt_desc(LAPIC_RESCHEDULE_VECTOR, X86_64_INTR_GATE, ipi_reschedule_handler, RING0, NULL);
 
     __asm__ volatile("lidt %0" : : "m"(idt_ptr));
 

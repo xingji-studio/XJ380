@@ -16,6 +16,14 @@ static inline bool fault_in_user_page(page_directory_t *pagedir, uint64_t page)
     return translate_address(pagedir, page) != 0;
 }
 
+static inline bool user_pagedir_is_active(page_directory_t *pagedir)
+{
+    if (pagedir == NULL || pagedir->table == NULL) return false;
+
+    page_directory_t *active = get_current_directory();
+    return active != NULL && active->table == pagedir->table;
+}
+
 static inline bool copy_user_bytes_pagedir(page_directory_t *pagedir, void *dst, const void *src, size_t size,
                                            bool to_user)
 {
@@ -41,7 +49,13 @@ static inline bool copy_user_bytes_pagedir(page_directory_t *pagedir, void *dst,
         void *kaddr = phys_to_virt(phys);
         if (kaddr == NULL) return false;
 
-        if (to_user) memcpy(kaddr, s + done, chunk);
+        if (to_user)
+        {
+            pcb_t process = get_current_task() != NULL ? get_current_task()->parent_group : NULL;
+            if (process != NULL && cur_uva >= process->brk_start && cur_uva < process->brk_current)
+                lazy_debug_record_user_write(process, cur_uva, chunk, s + done);
+            memcpy(kaddr, s + done, chunk);
+        }
         else memcpy(d + done, kaddr, chunk);
 
         done += chunk;
@@ -82,6 +96,18 @@ static inline bool copy_from_user_pagedir(page_directory_t *pagedir, void *dst, 
     if (size == 0) return true;
     if (dst == NULL) return false;
     if (!user_range_mapped(pagedir, src, size)) return false;
+
+    /* Syscall entry keeps interrupts masked, so the validated active mapping is stable. */
+    if (!are_interrupts_enabled() && user_pagedir_is_active(pagedir))
+    {
+        pcb_t process = get_current_task() != NULL ? get_current_task()->parent_group : NULL;
+        if (process != NULL && (uint64_t)dst >= process->brk_start &&
+            (uint64_t)dst < process->brk_current)
+            lazy_debug_record_user_write(process, (uint64_t)dst, size, src);
+        memcpy(dst, src, size);
+        return true;
+    }
+
     return copy_user_bytes_pagedir(pagedir, dst, src, size, false);
 }
 
@@ -90,5 +116,12 @@ static inline bool copy_to_user_pagedir(page_directory_t *pagedir, void *dst, co
     if (size == 0) return true;
     if (src == NULL) return false;
     if (!user_range_mapped(pagedir, dst, size)) return false;
+
+    if (!are_interrupts_enabled() && user_pagedir_is_active(pagedir))
+    {
+        memcpy(dst, src, size);
+        return true;
+    }
+
     return copy_user_bytes_pagedir(pagedir, dst, src, size, true);
 }

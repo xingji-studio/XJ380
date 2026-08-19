@@ -1,3 +1,4 @@
+#include <apic/apic.h>
 #include <cpu/lock.h>
 #include <cpu/fsgsbase.h>
 #include <cpu/longm.h>
@@ -8,6 +9,7 @@
 #include <mm/page.h>
 #include <mm/uaccess.h>
 #include <proto.hpp>
+#include <syscall/signal.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <stdint.h>
@@ -26,6 +28,29 @@ void           *early_alloc(size_t size);
 extern lock_queue *pcb_group_queue;
 
 static uint64_t page_entry_value(page_directory_t *directory, uint64_t addr);
+
+static bool flush_page_mapping(page_directory_t *directory, uint64_t addr, bool force_broadcast = false)
+{
+    uint64_t root      = (uint64_t)virt_to_phys((uint64_t)directory->table) & PTE_ADDR_MASK;
+    bool     broadcast = force_broadcast || directory == get_kernel_pagedir() || addr >= 0xffff800000000000ULL;
+    return apic_tlb_shootdown(root, addr, broadcast);
+}
+
+static void update_page_mapping_flags(page_directory_t *directory, page_table_entry_t *entry, uint64_t physical,
+                                      uint64_t keep_flags, uint64_t new_flags, uint64_t address)
+{
+    uint64_t rflags = get_rflags();
+    disable_intr();
+    entry->value = physical | keep_flags | new_flags;
+    flush_page_mapping(directory, address);
+    if (rflags & (1ULL << 9)) enable_intr();
+}
+
+void page_flush_mapping(page_directory_t *directory, uint64_t addr)
+{
+    if (directory == NULL || directory->table == NULL) return;
+    flush_page_mapping(directory, addr);
+}
 
 static inline uint64_t page_align_up(uint64_t length)
 {
@@ -324,6 +349,32 @@ static void dump_user_frame_chain(page_directory_t *pagedir, uint64_t rbp)
     }
 }
 
+static void dump_fault_vma(pcb_t process, uint64_t address)
+{
+    if (process == NULL) return;
+
+    vma_t *vma = vma_find(&process->vma_manager, address);
+    if (vma == NULL)
+    {
+        write_serial_fmt("[DEBUG-vma-fault] task=%s addr=0x%llx vma=(none)\n",
+                         process->name,
+                         (unsigned long long)address);
+        return;
+    }
+
+    write_serial_fmt("[DEBUG-vma-fault] task=%s addr=0x%llx start=0x%llx end=0x%llx flags=0x%llx "
+                     "type=%u fd=%d off=0x%llx name=%s\n",
+                     process->name,
+                     (unsigned long long)address,
+                     (unsigned long long)vma->vm_start,
+                     (unsigned long long)vma->vm_end,
+                     (unsigned long long)vma->vm_flags,
+                     (unsigned)vma->vm_type,
+                     vma->vm_fd,
+                     (unsigned long long)vma->vm_offset,
+                     vma->vm_name != NULL ? vma->vm_name : "(null)");
+}
+
 static void dump_user_mapping_probe(page_directory_t *pagedir, const char *tag, uint64_t addr)
 {
     if (pagedir == NULL || tag == NULL || addr == 0) return;
@@ -372,12 +423,22 @@ extern "C" void handle_page_fault(struct X64_REGS *frame, uint64_t error_code)
         pcb_t current_proc = current_task->parent_group;
         if (current_proc != NULL && current_proc->task_level == TASK_APPLICATION_LEVEL)
         {
-            errno_t status = lazy_tryalloc(current_proc, faulting_address);
-            if (status == 0)
+            if (!(error_code & 0x1))
             {
-                enable_scheduler();
-                open_interrupt;
-                return;
+                errno_t status = lazy_tryalloc(current_proc, faulting_address);
+                if (status == 0)
+                {
+                    enable_scheduler();
+                    open_interrupt;
+                    return;
+                }
+                if (status == -EALREADY)
+                {
+                    page_flush_mapping(current_proc->pagedir, faulting_address);
+                    enable_scheduler();
+                    open_interrupt;
+                    return;
+                }
             }
             if (try_map_user_stack_fault(current_task, faulting_address))
             {
@@ -385,11 +446,27 @@ extern "C" void handle_page_fault(struct X64_REGS *frame, uint64_t error_code)
                 open_interrupt;
                 return;
             }
+
+            if (error_code & 0x4)
+            {
+                siginfo_t info;
+                memset(&info, 0, sizeof(info));
+                info.si_signo = SIGSEGV;
+                info.si_code = vma_find(&current_proc->vma_manager, faulting_address) != NULL
+                                   ? SEGV_ACCERR
+                                   : SEGV_MAPERR;
+                info._sifields._sigfault.si_addr = faulting_address;
+                if (signal_deliver_sync(frame, SIGSEGV, &info))
+                {
+                    enable_scheduler();
+                    open_interrupt;
+                    return;
+                }
+            }
             goto err;
         }
     }
 err:;
-    serial_show_screen_overlay_now();
     write_serial_string("Page fault virtual address (cr2): ");
     write_serial_hex(faulting_address);
     write_serial_string(" ");
@@ -448,12 +525,14 @@ err:;
             if (frame->rbp >= 0x40)
                 dump_user_qwords(current_task->parent_group->pagedir, "[pf-user-rbp]", frame->rbp - 0x40, 16);
             dump_user_frame_chain(current_task->parent_group->pagedir, frame->rbp);
+            dump_fault_vma(current_task->parent_group, frame->rip);
             dump_user_mapping_probe(current_task->parent_group->pagedir, "[pf-map-rip]",
                                     frame->rip & PAGE_MASK);
             if (frame->rip >= USER_MMAP_START)
                 dump_user_mapping_probe(current_task->parent_group->pagedir, "[pf-map-libc-base]",
                                         USER_MMAP_START);
             dump_user_mapping_probe(current_task->parent_group->pagedir, "[pf-map-main-base]", 0x40000000ULL);
+            lazy_debug_dump(current_task->parent_group, frame->rdx);
         }
         dump_pf_frame_words(frame);
     }
@@ -560,8 +639,7 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     if (pml4->entries[l4_index].value & PTE_HUGE)
     {
         uint64_t phys                 = pml4->entries[l4_index].value & PTE_ADDR_MASK;
-        pml4->entries[l4_index].value = phys | new_flags;
-        flush_tlb(addr);
+        update_page_mapping_flags(directory, &pml4->entries[l4_index], phys, 0, new_flags, addr);
         return true;
     }
 
@@ -571,8 +649,7 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     if (pdpt->entries[l3_index].value & PTE_HUGE)
     {
         uint64_t phys                 = pdpt->entries[l3_index].value & PTE_ADDR_MASK;
-        pdpt->entries[l3_index].value = phys | new_flags;
-        flush_tlb(addr);
+        update_page_mapping_flags(directory, &pdpt->entries[l3_index], phys, 0, new_flags, addr);
         return true;
     }
 
@@ -582,20 +659,18 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     if (pd->entries[l2_index].value & PTE_HUGE)
     {
         uint64_t phys               = pd->entries[l2_index].value & PTE_ADDR_MASK;
-        pd->entries[l2_index].value = phys | new_flags;
-        flush_tlb(addr);
+        update_page_mapping_flags(directory, &pd->entries[l2_index], phys, 0, new_flags, addr);
         return true;
     }
 
     page_table_t *pt = (page_table_t *)phys_to_virt(pd->entries[l2_index].value & PTE_ADDR_MASK);
     if (pt == NULL) return false;
-    if (!(pt->entries[l1_index].value & PTE_PRESENT)) return false;
+    uint64_t leaf = pt->entries[l1_index].value;
+    if (!(leaf & PTE_PRESENT) && !(leaf & PTE_FRAME_ALLOCATED)) return false;
 
-    uint64_t phys               = pt->entries[l1_index].value & PTE_ADDR_MASK;
-    uint64_t keep               = pt->entries[l1_index].value & PTE_FRAME_ALLOCATED;
-    pt->entries[l1_index].value = phys | keep | new_flags;
-
-    flush_tlb(addr);
+    uint64_t phys = leaf & PTE_ADDR_MASK;
+    uint64_t keep = leaf & PTE_FRAME_ALLOCATED;
+    update_page_mapping_flags(directory, &pt->entries[l1_index], phys, keep, new_flags, addr);
     return true;
 }
 
@@ -663,7 +738,7 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
         for (int i = 0; i < 512; i++)
         {
             uint64_t source_entry = source_table->entries[i].value;
-            if (!(source_entry & PTE_PRESENT))
+            if (!(source_entry & PTE_PRESENT) && !(source_entry & PTE_FRAME_ALLOCATED))
             {
                 new_page_table->entries[i].value = 0;
                 continue;
@@ -675,8 +750,8 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
                 continue;
             }
 
-            // fork needs a private snapshot of every present user page; sharing
-            // it would let the parent corrupt the child's heap/stack view.
+            // A protected non-present leaf still owns materialized data and must
+            // be copied just like a present page during fork.
             uint64_t source_phys = source_entry & PTE_ADDR_MASK;
             uint64_t new_phys    = alloc_frames(1);
             if (new_phys == 0)
@@ -741,7 +816,7 @@ static void free_page_table_recursive(page_table_t *table, int level)
         for (int i = 0; i < 512; i++)
         {
             uint64_t entry = table->entries[i].value;
-            if ((entry & PTE_PRESENT) && (entry & PTE_FRAME_ALLOCATED))
+            if (entry & PTE_FRAME_ALLOCATED)
             {
                 free_frame(entry & PTE_ADDR_MASK);
                 table->entries[i].value = 0;
@@ -788,6 +863,11 @@ page_directory_t *clone_page_directory(page_directory_t *dir, bool all_copy)
 
 void free_page_directory(page_directory_t *dir)
 {
+    if (dir == NULL || dir->table == NULL) return;
+
+    uint64_t root = (uint64_t)virt_to_phys((uint64_t)dir->table) & PTE_ADDR_MASK;
+    if (!apic_tlb_shootdown_all(root)) return;
+
     spin_lock(&page_lock);
     free_page_table_recursive(dir->table, 4);
     free(dir);
@@ -822,12 +902,21 @@ void unmap_page(page_directory_t *directory, uint64_t vaddr)
     page_table_t *l1_table =
         (page_table_t *)(phys_to_virt((&(l2_table->entries[l2_index]))->value & PTE_ADDR_MASK));
     if (l1_table == NULL) return;
-    if (!(l1_table->entries[l1_index].value & PTE_PRESENT)) return;
+    uint64_t leaf = l1_table->entries[l1_index].value;
+    if (!(leaf & PTE_PRESENT) && !(leaf & PTE_FRAME_ALLOCATED)) return;
 
-    if (l1_table->entries[l1_index].value & PTE_FRAME_ALLOCATED)
-        free_frame(l1_table->entries[l1_index].value & PTE_ADDR_MASK);
+    if (vaddr >= USER_BRK_START && vaddr < USER_BRK_END)
+    {
+        pcb_t owner = find_process_by_pagedir(directory);
+        lazy_debug_record_page_unmap(owner, vaddr & PAGE_MASK, leaf & PTE_ADDR_MASK, leaf);
+    }
+
+    uint64_t rflags = get_rflags();
+    disable_intr();
     l1_table->entries[l1_index].value = 0;
-    flush_tlb(vaddr);
+    bool invalidated = flush_page_mapping(directory, vaddr, true);
+    if ((leaf & PTE_FRAME_ALLOCATED) && invalidated) free_frame(leaf & PTE_ADDR_MASK);
+    if (rflags & (1ULL << 9)) enable_intr();
 }
 
 void unmap_page_range(page_directory_t *directory, uint64_t vaddr, uint64_t size)
@@ -857,9 +946,11 @@ void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uin
 
     if (!frame) { serial_wprintf("WARNING: Invalid frame addr: 0\n"); }
 
+    uint64_t rflags = get_rflags();
+    disable_intr();
     l1_table->entries[l1_index].value = (frame & PTE_ADDR_MASK) | flags;
-
-    flush_tlb(addr);
+    flush_page_mapping(directory, addr);
+    if (rflags & (1ULL << 9)) enable_intr();
 }
 
 void page_map_ref_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags)
@@ -899,7 +990,10 @@ void switch_page_directory(page_directory_t *dir)
     // write_serial_string("\nVirtAddr:");
     // write_serial_hex((uint64_t)(phys_to_virt((uint64_t)(physical_table))));
     // write_serial_string("\n");
-    __asm__ volatile("mov %0, %%cr3" : : "r"(physical_table));
+    uint64_t rflags = apic_tlb_switch_begin();
+    __asm__ volatile("mov %0, %%cr3" : : "r"(physical_table) : "memory");
+    apic_tlb_note_cr3((uint64_t)physical_table);
+    apic_tlb_switch_end(rflags);
 }
 
 uint64_t page_alloc_random(page_directory_t *directory, uint64_t length, uint64_t flags)

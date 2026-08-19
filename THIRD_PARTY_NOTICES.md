@@ -7,12 +7,6 @@ other shipped materials.
 
 ## Included third-party components
 
-- `system/kmod/netserver/lwip`
-  - Upstream: lwIP TCP/IP stack
-  - License style: BSD-like redistribution notice carried in individual files
-  - Distribution note: binary redistribution must reproduce the upstream notice
-    and disclaimer in documentation and/or other accompanying materials
-
 - `driver/fs/fatfs`
   - Upstream: FatFs by ChaN
   - License style: permissive source/binary redistribution notice in file
@@ -26,15 +20,16 @@ other shipped materials.
   - Upstream: `stb_image_resize`
   - License style: MIT or public domain, as embedded in the file
 
-- `include/dr_mp3.h`
-  - Upstream: `dr_mp3`
-  - License style: public domain or MIT-0, as embedded in the file
-
 - `include/elf.h`
   - Upstream: GNU C Library `elf.h`
   - License style: LGPL-2.1-or-later, as embedded in the file
   - Distribution note: ship the corresponding LGPL notice text with products
     that redistribute this header or binaries built from it
+
+- `boot/include/elf.h`
+  - Scope: XJ380-specific UEFI loader declarations and segment-copy helpers
+  - Provenance: separate project code; this file is not the GNU C Library
+    `elf.h` and must not be used as a substitute for its LGPL notice
 
 - `third_party/litehtml`
   - Upstream: litehtml
@@ -46,6 +41,18 @@ other shipped materials.
   - License style: Apache-2.0 OR GPL-2.0-or-later
   - Project intent: consume Mbed TLS under Apache-2.0
   - See: `third_party/mbedtls-src/LICENSE`
+
+- `third_party/lwext4`
+  - Upstream: lwext4, revision `58bcf89a121b72d4fb66334f1693d3b30e4cb9c5`
+  - License style: permissive file-level terms, including BSD-2-Clause, BSD-3-Clause, and an RSA MD4 notice
+  - Project scope: permissive subset only; extent and xattr implementations are excluded
+  - See: `third_party/lwext4/XJ380-NOTICE.md` and `third_party/lwext4/DISTRIBUTION-NOTICES.md`
+
+- XFCE4 desktop packages staged through XBPS
+  - Version set: XFCE 4.20 and the exact package revisions recorded in the manifest
+  - License style: GPL-2.0, GPL-3.0, LGPL-2.0, and LGPL-2.1 variants
+  - Distribution note: standard texts are installed in `/system/licenses/xfce4`
+  - See: `resources/licenses/xfce4/MANIFEST.md`
 
 - `liballoc-x86_64.a`
   - Source origin: downloaded by `Makefile` from the `plos-clan/liballoc`
@@ -60,5 +67,3 @@ provenance and are intended to be treated as project-local implementations:
 
 - `include/dma.h`
 - `driver/dma.cpp`
-- `system/kmod/netserver/arch/sys_arch.cpp`
-- `system/kmod/netserver/arch/utils.cpp`

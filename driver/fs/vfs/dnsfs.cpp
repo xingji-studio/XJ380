@@ -10,6 +10,7 @@ enum {
     DNSFS_KIND_ROOT = 0,
     DNSFS_KIND_RESOLVE = 1,
     DNSFS_KIND_SERVER = 2,
+    DNSFS_SERVER_FILE_SIZE = 96,
 };
 
 typedef struct dnsfs_handle {
@@ -212,7 +213,7 @@ static errno_t dnsfs_mount(const char *handle, vfs_node_t node)
     vfs_node_t server_node = vfs_child_append(node, "server", &dnsfs_server_handle);
     if (server_node != NULL) {
         server_node->type = file_stream;
-        server_node->size = (uint64_t)-1;
+        server_node->size = DNSFS_SERVER_FILE_SIZE;
     }
 
     return VFS_STATUS_SUCCESS;
@@ -232,7 +233,7 @@ static void dnsfs_open(void *parent, const char *name, vfs_node_t node)
     } else if (name != NULL && strcmp(name, "server") == 0) {
         node->handle = &dnsfs_server_handle;
         node->type = file_stream;
-        node->size = (uint64_t)-1;
+        node->size = DNSFS_SERVER_FILE_SIZE;
     } else {
         node->type = file_stream;
         node->size = (uint64_t)-1;
@@ -250,6 +251,9 @@ static errno_t dnsfs_stat(void *file, vfs_node_t node)
     if (handle->kind == DNSFS_KIND_ROOT) {
         node->type = file_dir;
         node->size = 0;
+    } else if (handle->kind == DNSFS_KIND_SERVER) {
+        node->type = file_stream;
+        node->size = DNSFS_SERVER_FILE_SIZE;
     } else {
         node->type = file_stream;
         node->size = (uint64_t)-1;
@@ -416,7 +420,7 @@ int dnsfs_setup(void)
 
     vfs_mkdir("/etc");
     if (vfs_open("/etc/resolv.conf") == NULL) {
-        vfs_symlink("/run/dns/server", "/etc/resolv.conf");
+        vfs_symlink("/etc/resolv.conf", "/run/dns/server");
     }
 
     return 0;

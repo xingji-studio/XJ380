@@ -92,6 +92,15 @@ struct process_control_block
     int      nice; // Linux nice 值，范围 [-20, 19]
     uint64_t ppid; // 父进程ID
 
+    uint32_t uid;   // Real user ID
+    uint32_t gid;   // Real group ID
+    uint32_t euid;  // Effective user ID
+    uint32_t egid;  // Effective group ID
+    uint32_t suid;  // Saved user ID
+    uint32_t sgid;  // Saved group ID
+    uint32_t fsuid; // Filesystem user ID
+    uint32_t fsgid; // Filesystem group ID
+
     char              name[32];     // 进程名称
     page_directory_t *pagedir;      // 页表目录
     size_t            home_cpu;     // 地址空间固定运行的 CPU
@@ -99,6 +108,7 @@ struct process_control_block
     lock_queue       *thread_queue; // 线程队列
     size_t            queue_index;  // 进程队列索引
     TaskStatus        status;       // 进程状态
+    volatile bool     reap_claimed; // 进程资源回收所有权
 
     lock_queue       *ipc_queue;   // 进程消息队列
 
@@ -127,6 +137,7 @@ struct process_control_block
     uint64_t    aux_base;
     uint64_t    aux_entry;
     uint64_t    aux_execfn;
+    uint64_t    aux_sysinfo_ehdr;
     bool        linux_abi;
     uint16_t    umask;
     vma_manager_t     vma_manager; // VMA 分配管理器
@@ -136,9 +147,11 @@ struct process_control_block
     uint64_t brk_end;
     uint64_t brk_current ;
     uint64_t start_time_ns;
+    spin_t   itimer_lock;
+    uint64_t itimer_real_at_ns;
+    uint64_t itimer_real_interval_ns;
 
     tty_t       *tty;
-    xtttp_dtt   *xtttp_stc;
 
     int      notify_pcor_pipe_read_fd;
     int      notify_pcor_pipe_write_fd;
@@ -175,7 +188,7 @@ struct thread_control_block
     TaskContext   context0;    // 线程上下文
     fpu_context_t fpu_context; // 浮点寄存器上下文
 
-    sigaction_t   actions[64]; // 信号处理器回调
+    sigaction_t   actions[MAXSIG + 1]; // 信号处理器回调
     uint64_t      blocked;         // 屏蔽位图
     uint64_t      signal;          // 信号位图
     uint64_t kernel_stack;   // 内核栈地址
@@ -211,13 +224,6 @@ struct thread_control_block
     char **argv; // 参数指针
     size_t argc; // 参数数量
 
-    uint64_t winnum;
-    bool     hasfscr;
-    int      message_pipe_read_fd;
-    int      message_pipe_write_fd;
-
-    uint64_t window_count;
-
     uint64_t eevdf_vruntime;
     uint64_t eevdf_deadline;
     uint64_t eevdf_slice;
@@ -225,6 +231,7 @@ struct thread_control_block
     uint64_t cpu_runtime_ns;
 
     bool owns_user_stack;
+    volatile uint32_t poll_wake_refs;
 };
 
 extern pcb_t kernel_group;
@@ -253,9 +260,11 @@ void init_reaper();
 typedef void (*elf_start)(int, char **, char **);
 void kill_proc(pcb_t pcb, int exit_code, bool is_zombie);
 bool kill_proc_deferred(pcb_t pcb, int exit_code);
+bool process_try_claim_reap(pcb_t pcb);
+bool kill_proc0_claimed(pcb_t pcb);
 void kill_thread(tcb_t task);
 void kill_thread0(tcb_t task);
-void kill_proc0(pcb_t pcb);
+bool kill_proc0(pcb_t pcb);
 pcb_t found_pcb(int pid);
 pcb_t found_process_by_exe_path(const char *exe_path);
 tcb_t found_thread(pcb_t pcb, int tid);

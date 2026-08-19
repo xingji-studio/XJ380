@@ -37,6 +37,9 @@ char *normalize_path(const char *path);
 #define F_SEAL_FUTURE_WRITE 0x0010
 #define F_SEAL_EXEC         0x0020
 
+#define FALLOC_FL_KEEP_SIZE  0x01
+#define FALLOC_FL_PUNCH_HOLE 0x02
+
 #define SEEK_SET  0 /* Seek from beginning of file.  */
 #define SEEK_CUR  1 /* Seek from current position.  */
 #define SEEK_END  2 /* Seek from end of file.  */
@@ -99,6 +102,7 @@ typedef void (*vfs_unmount_t)(void *root);
 typedef void (*vfs_open_t)(void *parent, const char *name, vfs_node_t node);
 typedef void (*vfs_close_t)(void *current);
 typedef void (*vfs_resize_t)(void *current, uint64_t size);
+typedef errno_t (*vfs_punch_hole_t)(void *current, uint64_t offset, uint64_t length);
 
 // 读写一个文件
 typedef size_t (*vfs_write_t)(void *file, const void *addr, size_t offset, size_t size);
@@ -109,6 +113,7 @@ typedef errno_t (*vfs_stat_t)(void *file, vfs_node_t node);
 
 // 创建一个文件或文件夹
 typedef errno_t (*vfs_mk_t)(void *parent, const char *name, vfs_node_t node);
+typedef errno_t (*vfs_mknod_t)(void *parent, const char *name, vfs_node_t node, uint32_t mode, uint64_t dev);
 typedef errno_t (*vfs_del_t)(void *parent, vfs_node_t node);
 typedef errno_t (*vfs_rename_t)(void *current, const char *nw);
 
@@ -156,8 +161,10 @@ typedef struct vfs_callback { // VFS回调函数
     vfs_poll_t     poll;      // 轮询文件状态 (仅 devfs 等特殊文件系统实现)
     vfs_mapfile_t  map;       // 映射文件到内存 (仅 devfs 等特殊文件系统实现)
     vfs_resize_t   resize;    // 调整文件大小
+    vfs_punch_hole_t punch_hole; // 清零文件区间并保持文件长度
     vfs_del_t      del;         // 删除文件或文件夹
     vfs_rename_t   rename;      // 重命名文件或文件夹
+    vfs_mknod_t    mknod;       // 创建特殊文件节点
 } *vfs_callback_t;
 
 typedef struct vfs_filesystem {
@@ -238,6 +245,8 @@ errno_t vfs_mkdir(const char *name);
  * @return 非0代表创建失败
  */
 errno_t vfs_mkfile(const char *name);
+
+errno_t vfs_mknod(const char *name, uint32_t mode, uint64_t dev);
 
 /**
  * 注册文件系统回调指针
@@ -350,6 +359,7 @@ errno_t    vfs_delete(vfs_node_t node);
 errno_t    vfs_rename(vfs_node_t node, const char *nw);
 errno_t    vfs_resize(vfs_node_t node, uint64_t size);
 errno_t    vfs_resize_fast(vfs_node_t node, uint64_t size);
+errno_t    vfs_punch_hole(vfs_node_t node, uint64_t offset, uint64_t length);
 errno_t    vfs_poll(vfs_node_t node, size_t event);
 void      *vfs_map(vfs_node_t node, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
                    uint64_t offset);

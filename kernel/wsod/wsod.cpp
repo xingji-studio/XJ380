@@ -53,7 +53,6 @@ void wsod_divide_error(struct X64_REGS *regs, uint64_t error_code)
 void wsod_undefined_opcode(struct X64_REGS *regs, uint64_t error_code)
 {
     disable_scheduler();
-    serial_show_screen_overlay_now();
 
     write_serial_string("Undefined opcode at RIP: ");
     write_serial_hex(regs->rip);
@@ -113,7 +112,6 @@ void wsod_system_kernel_error(struct X64_REGS *regs, uint64_t error_code)
 void wsod_general_protection(struct X64_REGS *regs, uint64_t error_code)
 {
     disable_scheduler();
-    serial_show_screen_overlay_now();
 
     write_serial_string("Fault Thread Name: ");
     write_serial_string(get_current_task()->name);

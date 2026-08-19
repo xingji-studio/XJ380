@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 typedef struct thread_control_block *tcb_t;
+typedef struct process_control_block *pcb_t;
 
 extern const uint64_t TIME_SLICE;
 extern const uint64_t MIN_SLICE;
@@ -14,5 +15,6 @@ void scheduler_wake_task(tcb_t task);
 void scheduler_tick();
 void scheduler_init_task(tcb_t task);
 void scheduler_reweight_task(tcb_t task);
+bool scheduler_detach_process(pcb_t process);
 
 // tcb_t select_next_task_safe();
