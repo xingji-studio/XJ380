@@ -130,14 +130,14 @@ static int xtls_load_ca_bundle(xtls_ca_bundle_t *bundle)
             bundle->len  = len;
             bundle->path = g_xtls_ca_paths[i];
             char logbuf[160];
-            snprintf(logbuf, sizeof(logbuf), "xtls: loaded ca bundle %s len=%u\n",
+            snprintf(logbuf, sizeof(logbuf), "xtls：已加载 CA 证书包 %s 长度=%u\n",
                      bundle->path, (unsigned int)bundle->len);
             xapi_OutputSerial(logbuf);
             return XHTTP_OK;
         }
     }
 
-    xapi_OutputSerial((char *)"xtls: no ca bundle found\n");
+    xapi_OutputSerial((char *)"xtls：未找到 CA 证书包\n");
     return XHTTP_ERR_TLS_CA_LOAD;
 }
 
@@ -162,7 +162,7 @@ static int xtls_socket_send(void *ctx, const unsigned char *buf, size_t len)
             if (wait_status == XHTTP_ERR_TIMEOUT) return MBEDTLS_ERR_SSL_TIMEOUT;
             if (wait_status != XHTTP_OK) {
                 char logbuf[96];
-                snprintf(logbuf, sizeof(logbuf), "xtls: send retry wait status=%d\n", wait_status);
+                snprintf(logbuf, sizeof(logbuf), "xtls：发送重试等待状态=%d\n", wait_status);
                 xapi_OutputSerial(logbuf);
                 return MBEDTLS_ERR_NET_POLL_FAILED;
             }
@@ -171,7 +171,7 @@ static int xtls_socket_send(void *ctx, const unsigned char *buf, size_t len)
 
         if (sent < 0) {
             char logbuf[96];
-            snprintf(logbuf, sizeof(logbuf), "xtls: send write ret=%d\n", sent);
+            snprintf(logbuf, sizeof(logbuf), "xtls：发送写入返回=%d\n", sent);
             xapi_OutputSerial(logbuf);
             if (sent == -EWOULDBLOCK || sent == -EAGAIN) return MBEDTLS_ERR_SSL_WANT_WRITE;
             return MBEDTLS_ERR_NET_SEND_FAILED;
@@ -179,7 +179,7 @@ static int xtls_socket_send(void *ctx, const unsigned char *buf, size_t len)
     }
     {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: send wrote=%d len=%u\n", sent, (unsigned int)len);
+        snprintf(logbuf, sizeof(logbuf), "xtls：已发送=%d 长度=%u\n", sent, (unsigned int)len);
         xapi_OutputSerial(logbuf);
     }
     return sent;
@@ -192,7 +192,7 @@ static int xtls_socket_recv(void *ctx, unsigned char *buf, size_t len)
     if (wait_status == XHTTP_ERR_TIMEOUT) return MBEDTLS_ERR_SSL_TIMEOUT;
     if (wait_status != XHTTP_OK) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: recv wait status=%d\n", wait_status);
+        snprintf(logbuf, sizeof(logbuf), "xtls：接收等待状态=%d\n", wait_status);
         xapi_OutputSerial(logbuf);
         return MBEDTLS_ERR_NET_POLL_FAILED;
     }
@@ -200,14 +200,14 @@ static int xtls_socket_recv(void *ctx, unsigned char *buf, size_t len)
     int got = read(fd, (char *)buf, (uint64_t)len);
     if (got < 0) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: recv read ret=%d\n", got);
+        snprintf(logbuf, sizeof(logbuf), "xtls：接收读取返回=%d\n", got);
         xapi_OutputSerial(logbuf);
         if (got == -EWOULDBLOCK || got == -EAGAIN) return MBEDTLS_ERR_SSL_WANT_READ;
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
     {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: recv got=%d\n", got);
+        snprintf(logbuf, sizeof(logbuf), "xtls：已接收=%d\n", got);
         xapi_OutputSerial(logbuf);
     }
     return got;
@@ -216,7 +216,7 @@ static int xtls_socket_recv(void *ctx, unsigned char *buf, size_t len)
 static void xtls_log_mbedtls_error(const char *stage, int ret)
 {
     char logbuf[128];
-    snprintf(logbuf, sizeof(logbuf), "xtls: %s ret=%d hex=0x%x\n", stage, ret, (unsigned int)(-ret));
+    snprintf(logbuf, sizeof(logbuf), "xtls：%s 返回=%d 十六进制=0x%x\n", stage, ret, (unsigned int)(-ret));
     xapi_OutputSerial(logbuf);
 }
 
@@ -293,7 +293,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     uint64_t tls_saved_fs = 0;
     void    *tls_block = NULL;
     if (xtls_prepare_runtime(&tls_saved_fs, &tls_block) != 0) {
-        xapi_OutputSerial((char *)"xtls: prepare runtime failed\n");
+        xapi_OutputSerial((char *)"xtls：准备运行时失败\n");
         shutdown(sockfd, SHUT_RDWR);
         close(sockfd);
         return XHTTP_ERR_TLS_INIT;
@@ -330,7 +330,7 @@ static int xtls_request_once(const xhttp_request_t *request,
                                     (const unsigned char *)personal, sizeof(personal) - 1);
     if (ret != 0) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: ctr_drbg_seed ret=%d\n", ret);
+        snprintf(logbuf, sizeof(logbuf), "xtls：ctr_drbg_seed 返回=%d\n", ret);
         xapi_OutputSerial(logbuf);
         status = XHTTP_ERR_TLS_SEED;
         goto cleanup;
@@ -342,7 +342,7 @@ static int xtls_request_once(const xhttp_request_t *request,
                                       MBEDTLS_SSL_PRESET_DEFAULT);
     if (ret != 0) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: ssl_config_defaults ret=%d\n", ret);
+        snprintf(logbuf, sizeof(logbuf), "xtls：ssl_config_defaults 返回=%d\n", ret);
         xapi_OutputSerial(logbuf);
         status = XHTTP_ERR_TLS_CONFIG;
         goto cleanup;
@@ -360,7 +360,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     ret = mbedtls_x509_crt_parse(&ca_chain, ca_bundle.data, ca_bundle.len);
     if (ret < 0) {
         char logbuf[128];
-        snprintf(logbuf, sizeof(logbuf), "xtls: ca parse ret=%d path=%s\n",
+        snprintf(logbuf, sizeof(logbuf), "xtls：CA 解析返回=%d 路径=%s\n",
                  ret, ca_bundle.path ? ca_bundle.path : "(null)");
         xapi_OutputSerial(logbuf);
         status = XHTTP_ERR_TLS_CA_PARSE;
@@ -374,7 +374,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     ret = mbedtls_ssl_setup(&ssl, &conf);
     if (ret != 0) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: ssl_setup ret=%d\n", ret);
+        snprintf(logbuf, sizeof(logbuf), "xtls：ssl_setup 返回=%d\n", ret);
         xapi_OutputSerial(logbuf);
         status = XHTTP_ERR_TLS_INIT;
         goto cleanup;
@@ -383,7 +383,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     ret = mbedtls_ssl_set_hostname(&ssl, request->host);
     if (ret != 0) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: set_hostname ret=%d\n", ret);
+        snprintf(logbuf, sizeof(logbuf), "xtls：set_hostname 返回=%d\n", ret);
         xapi_OutputSerial(logbuf);
         status = XHTTP_ERR_TLS_INIT;
         goto cleanup;
@@ -401,7 +401,7 @@ static int xtls_request_once(const xhttp_request_t *request,
                 char verify_info[256];
                 mbedtls_x509_crt_verify_info(verify_info, sizeof(verify_info), "  ! ", verify_flags);
                 char logbuf[384];
-                snprintf(logbuf, sizeof(logbuf), "xtls: certificate verify failed flags=0x%x %s\n",
+                snprintf(logbuf, sizeof(logbuf), "xtls：证书验证失败 flags=0x%x %s\n",
                          (unsigned int)verify_flags, verify_info);
                 xapi_OutputSerial(logbuf);
             }
@@ -413,7 +413,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     }
     {
         char logbuf[160];
-        snprintf(logbuf, sizeof(logbuf), "xtls: handshake ok version=%s cipher=%s\n",
+        snprintf(logbuf, sizeof(logbuf), "xtls：握手成功 version=%s cipher=%s\n",
                  mbedtls_ssl_get_version(&ssl),
                  mbedtls_ssl_get_ciphersuite(&ssl));
         xapi_OutputSerial(logbuf);
@@ -424,7 +424,7 @@ static int xtls_request_once(const xhttp_request_t *request,
             char verify_info[256];
             mbedtls_x509_crt_verify_info(verify_info, sizeof(verify_info), "  ! ", verify_flags);
             char logbuf[384];
-            snprintf(logbuf, sizeof(logbuf), "xtls: certificate verify failed flags=0x%x %s\n",
+            snprintf(logbuf, sizeof(logbuf), "xtls：证书验证失败 flags=0x%x %s\n",
                      (unsigned int)verify_flags, verify_info);
             xapi_OutputSerial(logbuf);
             status = XHTTP_ERR_TLS_VERIFY;
@@ -481,7 +481,7 @@ static int xtls_request_once(const xhttp_request_t *request,
 cleanup:
     if (status != XHTTP_OK) {
         char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "xtls: request status=%d maxver=0x%x\n", status, max_tls_version);
+        snprintf(logbuf, sizeof(logbuf), "xtls：请求状态=%d maxver=0x%x\n", status, max_tls_version);
         xapi_OutputSerial(logbuf);
     }
     mbedtls_ssl_free(&ssl);
@@ -511,7 +511,7 @@ int xtls_request(const xhttp_request_t *request,
         return status;
     }
 
-    xapi_OutputSerial((char *)"xtls: retry handshake with tls1.2\n");
+    xapi_OutputSerial((char *)"xtls：使用 TLS 1.2 重试握手\n");
 #endif
 
     return xtls_request_once(request, callback, user_data, MBEDTLS_SSL_VERSION_TLS1_2);

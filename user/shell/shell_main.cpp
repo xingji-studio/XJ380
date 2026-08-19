@@ -34,10 +34,21 @@ bool paint_cursor_lock   = false;
 bool server_mode = false;
 bool shell_prompt_pending = false;
 int shell_running_external_pid = -1;
+int shell_language = XJ380_LANGUAGE_ZH_CN;
 
 HDLE handle;
 
 int blkc = 0, cf = 0;
+
+char *shell_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(shell_language, zh_cn, en_us);
+}
+
+void shell_init_language()
+{
+    shell_language = xj380_read_language();
+}
 
 void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
@@ -81,8 +92,10 @@ static void poll_external_command_prompt()
 
 static int shell_main_impl(int argc, char *argv[], char *envp[])
 {
+    shell_init_language();
+
     XWINDOW Winfo;
-    Winfo.title  = (char *)"终端";
+    Winfo.title  = shell_tr("终端", "Terminal");
     Winfo.width  = TML_X;
     Winfo.height = TML_Y;
     Winfo.sets   = XWIN_NORMAL;
@@ -110,14 +123,17 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     }
 
     if (getcwd(current_path, sizeof(current_path)) == NULL) { strcpy(current_path, "/"); }
-    print_to_console("XINGJI SpaceTerminal for XJ380");
-    print_to_console("Copyright(C) XINGJI Interactive Software 2017-2026 All rights reserved.");
+    print_to_console_zh("XINGJI SpaceTerminal for XJ380");
+    print_to_console_zh(shell_tr("版权所有(C) XINGJI Interactive Software 2017-2026。保留所有权利。",
+                                 "Copyright (C) XINGJI Interactive Software 2017-2026. All rights reserved."));
     paint_arrow_sign(2, 40);
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
     xapi_RefreshWindow(handle);
     while (1)
     {
+        if (shell_prompt_pending) { terminal_child_flush_input_if_requested(); }
+
         // 主循环中检查并刷新缓冲区
         if (p_chbuffer) { flush_buffer(); }
 
@@ -132,6 +148,8 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
             xapi_RefreshWindow(handle);
             terminal_app_mark_finish_output();
         }
+
+        poll_external_command_prompt();
 
         update_terminal_cursor_blink(16);
         xapi_Sleep(16);

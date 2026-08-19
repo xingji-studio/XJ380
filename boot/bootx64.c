@@ -29,6 +29,13 @@ EFI_HANDLE                              IM;
 #define BOOT_MENU_POLL_US 10000
 
 #define BOOT_MENU_OPTION_COUNT 9
+#define BOOT_COLOR_NORMAL 0x0f
+#define BOOT_COLOR_MUTED 0x07
+#define BOOT_COLOR_PANEL 0x1f
+#define BOOT_COLOR_SELECTED 0x1f
+#define BOOT_COLOR_TITLE 0x0b
+#define BOOT_COLOR_WARNING 0x0e
+
 typedef struct
 {
     const char *title;
@@ -40,6 +47,9 @@ typedef struct
 static UINT64 BootMenuFlags;
 static char   BootStatusLines[8][80];
 static int    BootStatusCount;
+static int    BootProgressStep;
+static int    BootRenderedProgressStep;
+static int    BootProgressScreenDrawn;
 
 static const BOOT_MENU_OPTION BootMenuOptions[BOOT_MENU_OPTION_COUNT] = {
     {"Safe Mode",
@@ -131,6 +141,9 @@ EFI_GUID acpi_table_guid = {
 EFI_GUID efi_acpi_table_guid = {
     0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}
 };
+EFI_GUID efi_file_info_guid = {
+    0x09576e92, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
 
 /**
  * @brief 输出一个16位的字符到控制台
@@ -151,11 +164,106 @@ void puts(unsigned short *s)
 
 static void puts_ascii(const char *s)
 {
+    CHAR16 buffer[128];
+    UINTN  pos = 0;
+
     while (*s)
     {
-        putc((unsigned short)*s);
+        buffer[pos++] = (CHAR16)*s;
         s++;
+        if (pos == sizeof(buffer) / sizeof(buffer[0]) - 1)
+        {
+            buffer[pos] = L'\0';
+            puts(buffer);
+            pos = 0;
+        }
     }
+
+    if (pos > 0)
+    {
+        buffer[pos] = L'\0';
+        puts(buffer);
+    }
+}
+
+static void puts_repeat(char ch, int count)
+{
+    CHAR16 buffer[128];
+    while (count > 0)
+    {
+        int chunk = count;
+        if (chunk > (int)(sizeof(buffer) / sizeof(buffer[0]) - 1))
+            chunk = (int)(sizeof(buffer) / sizeof(buffer[0]) - 1);
+        for (int i = 0; i < chunk; i++)
+            buffer[i] = (CHAR16)ch;
+        buffer[chunk] = L'\0';
+        puts(buffer);
+        count -= chunk;
+    }
+}
+
+static void boot_console_attr(UINTN attr)
+{
+    ST->ConOut->SetAttribute(ST->ConOut, attr);
+}
+
+static void boot_clear(UINTN attr)
+{
+    boot_console_attr(attr);
+    ST->ConOut->ClearScreen(ST->ConOut);
+}
+
+static void boot_move(UINTN col, UINTN row)
+{
+    ST->ConOut->SetCursorPosition(ST->ConOut, col, row);
+}
+
+static void boot_hide_cursor(void)
+{
+    ST->ConOut->EnableCursor(ST->ConOut, 0);
+}
+
+static void boot_hr(void)
+{
+    boot_console_attr(BOOT_COLOR_PANEL);
+    puts_ascii("  ");
+    puts_repeat(' ', 76);
+    puts(L"\r\n");
+    boot_console_attr(BOOT_COLOR_NORMAL);
+}
+
+static void boot_header(const char *title, const char *subtitle)
+{
+    boot_clear(BOOT_COLOR_NORMAL);
+    boot_hide_cursor();
+    boot_console_attr(BOOT_COLOR_PANEL);
+    puts(L"  XJ380 Boot Manager                                                        \r\n");
+    puts(L"                                                                            \r\n");
+    boot_console_attr(BOOT_COLOR_TITLE);
+    puts_ascii("  ");
+    puts_ascii(title);
+    puts(L"\r\n");
+    boot_console_attr(BOOT_COLOR_MUTED);
+    if (subtitle != NULL)
+    {
+        puts_ascii("  ");
+        puts_ascii(subtitle);
+        puts(L"\r\n");
+    }
+    puts(L"\r\n");
+    boot_hr();
+}
+
+static void puts_ascii_padded(const char *s, int width)
+{
+    int len = 0;
+    if (s != NULL)
+    {
+        while (s[len] != '\0' && len < width)
+            len++;
+        puts_ascii(s);
+    }
+    if (width > len) puts_repeat(' ', width - len);
 }
 
 static void puts_dec(UINT64 value)
@@ -166,7 +274,7 @@ static void puts_dec(UINT64 value)
 
     if (value == 0)
     {
-        putc(L'0');
+        puts(L"0");
         return;
     }
 
@@ -176,44 +284,85 @@ static void puts_dec(UINT64 value)
         value /= 10;
     }
 
+    CHAR16 out[24];
     while (pos < len)
-        putc((unsigned short)buf[len - 1 - pos++]);
+    {
+        out[pos] = (CHAR16)buf[len - 1 - pos];
+        pos++;
+    }
+    out[pos] = L'\0';
+    puts(out);
+}
+
+static void boot_progress_bar(int step, int total)
+{
+    int width = 42;
+    int filled;
+    char bar[48];
+    if (total <= 0) total = 1;
+    if (step < 0) step = 0;
+    if (step > total) step = total;
+    filled = width * step / total;
+
+    boot_console_attr(BOOT_COLOR_NORMAL);
+    puts_ascii("  [");
+    boot_console_attr(BOOT_COLOR_TITLE);
+    for (int i = 0; i < width; i++)
+        bar[i] = i < filled ? '=' : ' ';
+    bar[width] = '\0';
+    puts_ascii(bar);
+    boot_console_attr(BOOT_COLOR_NORMAL);
+    puts_ascii("] ");
+    puts_dec((UINT64)(step * 100 / total));
+    puts_ascii("%");
+    puts(L"\r\n");
 }
 
 static void boot_text_status_screen(const char *status)
 {
-    ST->ConOut->SetAttribute(ST->ConOut, 0x0f);
-    ST->ConOut->ClearScreen(ST->ConOut);
-    puts(L"XJ380 Bootloader\r\n");
-    puts(L"\r\n");
-    puts_ascii(status);
-    puts(L"\r\n\r\n");
-    puts(L"[");
-    for (int i = 0; i < 10; i++)
-        puts_ascii(i < BootStatusCount ? "=" : " ");
-    puts(L"]\r\n\r\n");
+    if (!BootProgressScreenDrawn)
+    {
+        boot_header("Starting XJ380", "Firmware is preparing the operating system.");
+        boot_console_attr(BOOT_COLOR_NORMAL);
+        puts(L"  Current stage: \r\n\r\n");
+        puts(L"\r\n");
+        boot_console_attr(BOOT_COLOR_MUTED);
+        puts(L"  Boot log\r\n");
+        BootProgressScreenDrawn = 1;
+    }
 
+    boot_move(17, 7);
+    boot_console_attr(BOOT_COLOR_TITLE);
+    puts_ascii_padded(status != NULL ? status : "working", 58);
+
+    boot_move(0, 9);
+    boot_progress_bar(BootProgressStep, 10);
+
+    boot_console_attr(BOOT_COLOR_NORMAL);
     for (int i = 0; i < BootStatusCount; i++)
     {
-        puts_ascii("  ");
-        puts_ascii(BootStatusLines[i]);
-        puts(L"\r\n");
+        boot_move(0, 12 + i);
+        puts_ascii("    ");
+        puts_ascii_padded(BootStatusLines[i], 70);
     }
 }
 
 static void boot_prompt_screen(void)
 {
-    ST->ConOut->SetAttribute(ST->ConOut, 0x0f);
-    ST->ConOut->ClearScreen(ST->ConOut);
-    puts(L"XJ380 Bootloader\r\n");
+    boot_header("XJ380", "Press DELETE for Advanced Boot Options.");
+    boot_console_attr(BOOT_COLOR_NORMAL);
+    puts(L"  The system will start automatically.\r\n");
     puts(L"\r\n");
-    puts(L"Press DELETE for Advanced Boot Options\r\n");
+    boot_console_attr(BOOT_COLOR_MUTED);
+    puts(L"  DELETE  Advanced options\r\n");
+    puts(L"  ESC     Continue startup\r\n");
 }
 
 static void boot_status(const char *status)
 {
     if (status != NULL)
     {
+        if (BootProgressStep < 10) BootProgressStep++;
         if (BootStatusCount < 8)
         {
             UINTN i = 0;
@@ -239,13 +388,24 @@ static void boot_status(const char *status)
         }
     }
     if ((BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) != 0)
-        boot_text_status_screen(status);
+    {
+        int should_render = BootRenderedProgressStep == 0 || BootProgressStep >= 10 ||
+                            BootProgressStep >= BootRenderedProgressStep + 3;
+        if (should_render)
+        {
+            BootRenderedProgressStep = BootProgressStep;
+            boot_text_status_screen(status);
+        }
+    }
 }
 
 static void boot_menu_init_defaults(void)
 {
     BootMenuFlags = 0;
     BootStatusCount = 0;
+    BootProgressStep = 0;
+    BootRenderedProgressStep = 0;
+    BootProgressScreenDrawn = 0;
 }
 
 static int read_boot_key(struct EFI_INPUT_KEY *key)
@@ -274,6 +434,7 @@ static int wait_for_boot_menu_key(void)
         if (read_boot_key(&key))
         {
             if (key.ScanCode == EFI_SCAN_DELETE) return 1;
+            if (key.ScanCode == EFI_SCAN_ESC || key.UnicodeChar == L'\r') return 0;
         }
 
         BS->Stall(BOOT_MENU_POLL_US);
@@ -283,45 +444,72 @@ static int wait_for_boot_menu_key(void)
     return 0;
 }
 
-static void draw_nt6_menu_item(int index, int selected)
+static void draw_boot_menu_item_at(int index, int selected, int row)
 {
+    boot_move(0, (UINTN)row);
+    boot_console_attr(selected ? BOOT_COLOR_SELECTED : BOOT_COLOR_NORMAL);
+    puts_ascii("  ");
     if (selected)
     {
-        ST->ConOut->SetAttribute(ST->ConOut, 0x70);
-        puts_ascii(" ");
+        char number[2] = {(char)('1' + index), '\0'};
+        puts_ascii("> ");
+        puts_ascii(number);
+        puts_ascii(". ");
         puts_ascii(BootMenuOptions[index].title);
-        puts_ascii(" ");
-        ST->ConOut->SetAttribute(ST->ConOut, 0x0f);
-        puts(L"\r\n");
+        int pad = 44 - (int)strlen(BootMenuOptions[index].title);
+        if (pad < 1) pad = 1;
+        puts_repeat(' ', pad);
     }
     else
     {
-        puts_ascii(" ");
+        char number[2] = {(char)('1' + index), '\0'};
+        puts_ascii("  ");
+        puts_ascii(number);
+        puts_ascii(". ");
         puts_ascii(BootMenuOptions[index].title);
-        puts(L"\r\n");
     }
+    boot_console_attr(BOOT_COLOR_NORMAL);
+    puts_repeat(' ', 28);
 }
 
-static void draw_boot_menu(int selected)
+static void draw_boot_menu_description(int selected)
 {
-    ST->ConOut->SetAttribute(ST->ConOut, 0x0f);
-    ST->ConOut->ClearScreen(ST->ConOut);
-    puts(L"Advanced Boot Options\r\n");
-    puts(L"\r\n");
-    puts(L"Choose Advanced Options for: XJ380 Operating System\r\n");
-    puts(L"\r\n");
-    puts(L"Use the arrow keys to highlight your choice.\r\n");
-    puts(L"\r\n");
-    puts(L"Advanced options:\r\n");
+    boot_move(0, 18);
+    boot_console_attr(BOOT_COLOR_PANEL);
+    puts(L"  Selected option                                                           ");
+    boot_move(0, 19);
+    boot_console_attr(BOOT_COLOR_NORMAL);
+    puts_ascii("  ");
+    puts_ascii_padded(BootMenuOptions[selected].title, 72);
+    boot_move(0, 20);
+    boot_console_attr(BOOT_COLOR_MUTED);
+    puts_ascii("  ");
+    puts_ascii_padded(BootMenuOptions[selected].description, 72);
+    boot_move(0, 22);
+    boot_console_attr(BOOT_COLOR_WARNING);
+    puts(L"  ENTER=Start selected    ESC=Start normally    DELETE=Stay in this menu   ");
+    boot_console_attr(BOOT_COLOR_NORMAL);
+}
+
+static void draw_boot_menu_full(int selected)
+{
+    boot_header("Advanced Boot Options", "Choose how XJ380 should start.");
+    boot_console_attr(BOOT_COLOR_MUTED);
+    puts(L"  Use UP/DOWN to select. Press ENTER to boot. Number keys choose directly.\r\n");
     puts(L"\r\n");
 
     for (int i = 0; i < BOOT_MENU_OPTION_COUNT; i++)
-        draw_nt6_menu_item(i, selected == i);
+        draw_boot_menu_item_at(i, selected == i, 7 + i);
 
-    puts(L"\r\n");
-    puts_ascii(BootMenuOptions[selected].description);
-    puts(L"\r\n\r\n");
-    puts(L"ENTER=Choose    ESC=Start normally\r\n");
+    draw_boot_menu_description(selected);
+}
+
+static void update_boot_menu_selection(int previous, int selected)
+{
+    if (previous >= 0 && previous < BOOT_MENU_OPTION_COUNT)
+        draw_boot_menu_item_at(previous, 0, 7 + previous);
+    draw_boot_menu_item_at(selected, 1, 7 + selected);
+    draw_boot_menu_description(selected);
 }
 
 static int apply_boot_menu_action(int selected)
@@ -340,22 +528,27 @@ static int apply_boot_menu_action(int selected)
 static void boot_menu(void)
 {
     int selected = 0;
+    int previous;
     struct EFI_INPUT_KEY key;
 
     drain_boot_keys();
+    draw_boot_menu_full(selected);
     while (1)
     {
-        draw_boot_menu(selected);
         while (!read_boot_key(&key))
             BS->Stall(BOOT_MENU_POLL_US);
 
         if (key.ScanCode == EFI_SCAN_UP)
         {
+            previous = selected;
             selected = selected == 0 ? BOOT_MENU_OPTION_COUNT - 1 : selected - 1;
+            update_boot_menu_selection(previous, selected);
         }
         else if (key.ScanCode == EFI_SCAN_DOWN)
         {
+            previous = selected;
             selected = selected == BOOT_MENU_OPTION_COUNT - 1 ? 0 : selected + 1;
+            update_boot_menu_selection(previous, selected);
         }
         else if (key.ScanCode == EFI_SCAN_ESC)
         {
@@ -368,7 +561,9 @@ static void boot_menu(void)
         }
         else if (key.UnicodeChar >= L'1' && key.UnicodeChar <= L'9')
         {
+            previous = selected;
             selected = (int)(key.UnicodeChar - L'1');
+            update_boot_menu_selection(previous, selected);
             if (apply_boot_menu_action(selected)) return;
         }
     }
@@ -428,6 +623,128 @@ void *malloc(size_t buf_size)
 void free(void *buf)
 {
     BS->FreePool(buf);
+}
+
+static EFI_STATUS open_boot_file(struct EFI_FILE_PROTOCOL *root, CHAR16 *path, struct EFI_FILE_PROTOCOL **file)
+{
+    return root->Open(root, file, path, EFI_FILE_MODE_READ, 0);
+}
+
+static EFI_STATUS boot_file_exists(struct EFI_FILE_PROTOCOL *root, CHAR16 *path)
+{
+    if (root == NULL || path == NULL) return EFI_INVALID_PARAMETER;
+
+    struct EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS status = open_boot_file(root, path, &file);
+    if (EFI_ERROR(status)) return status;
+
+    file->Close(file);
+    return EFI_SUCCESS;
+}
+
+static int boot_volume_has_system_markers(struct EFI_FILE_PROTOCOL *root)
+{
+    return !EFI_ERROR(boot_file_exists(root, L"\\EFI\\BOOT\\BOOTX64.EFI")) &&
+           !EFI_ERROR(boot_file_exists(root, L"\\system\\kernel.krl"));
+}
+
+static EFI_STATUS open_system_volume(struct EFI_FILE_PROTOCOL **out_root)
+{
+    if (out_root == NULL) return EFI_INVALID_PARAMETER;
+    *out_root = NULL;
+
+    EFI_HANDLE *handles = NULL;
+    UINTN       handle_count = 0;
+    EFI_STATUS  status = BS->LocateHandleBuffer(ByProtocol, &sfsp_guid, NULL, &handle_count, &handles);
+    if (EFI_ERROR(status)) return status;
+
+    for (UINTN i = 0; i < handle_count; i++)
+    {
+        struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+        status = BS->OpenProtocol(handles[i], &sfsp_guid, (void **)&fs, IM, NULL,
+                                  EFI_OPEN_PROTOCOL_BY_HANDLE_PROTOCOL);
+        if (EFI_ERROR(status) || fs == NULL) continue;
+
+        struct EFI_FILE_PROTOCOL *candidate = NULL;
+        status = fs->OpenVolume(fs, &candidate);
+        if (EFI_ERROR(status) || candidate == NULL) continue;
+
+        if (boot_volume_has_system_markers(candidate))
+        {
+            *out_root = candidate;
+            BS->FreePool(handles);
+            return EFI_SUCCESS;
+        }
+
+        candidate->Close(candidate);
+    }
+
+    BS->FreePool(handles);
+    return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS boot_file_size(struct EFI_FILE_PROTOCOL *file, UINTN *out_size)
+{
+    if (file == NULL || out_size == NULL) return EFI_INVALID_PARAMETER;
+
+    UINTN info_size = sizeof(struct EFI_FILE_INFO) + 256 * sizeof(CHAR16);
+    struct EFI_FILE_INFO *info = (struct EFI_FILE_INFO *)malloc(info_size);
+    if (info == NULL) return EFI_OUT_OF_RESOURCES;
+
+    EFI_STATUS status = file->GetInfo(file, &efi_file_info_guid, &info_size, info);
+    if (status == EFI_BUFFER_TOO_SMALL)
+    {
+        free(info);
+        info = (struct EFI_FILE_INFO *)malloc(info_size);
+        if (info == NULL) return EFI_OUT_OF_RESOURCES;
+        status = file->GetInfo(file, &efi_file_info_guid, &info_size, info);
+    }
+
+    if (!EFI_ERROR(status))
+        *out_size = (UINTN)info->FileSize;
+
+    free(info);
+    return status;
+}
+
+static EFI_STATUS read_boot_file(struct EFI_FILE_PROTOCOL *root, CHAR16 *path, void **out_buffer, UINTN *out_size)
+{
+    if (root == NULL || path == NULL || out_buffer == NULL || out_size == NULL) return EFI_INVALID_PARAMETER;
+    *out_buffer = NULL;
+    *out_size = 0;
+
+    struct EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS status = open_boot_file(root, path, &file);
+    if (EFI_ERROR(status)) return status;
+
+    UINTN size = 0;
+    status = boot_file_size(file, &size);
+    if (EFI_ERROR(status) || size == 0)
+    {
+        file->Close(file);
+        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
+    }
+
+    void *buffer = malloc(size);
+    if (buffer == NULL)
+    {
+        file->Close(file);
+        return EFI_OUT_OF_RESOURCES;
+    }
+    xmemset(buffer, 0, size);
+
+    UINTN read_size = size;
+    status = file->Read(file, &read_size, buffer);
+    file->Close(file);
+    if (EFI_ERROR(status) || read_size != size)
+    {
+        free(buffer);
+        return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
+    }
+
+    *out_buffer = buffer;
+    *out_size = size;
+    return EFI_SUCCESS;
 }
 
 EFI_STATUS mallocAt(EFI_PHYSICAL_ADDRESS addr, UINTN size)
@@ -628,10 +945,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
     EFI_STATUS                status;
     EFI_PHYSICAL_ADDRESS      entry_addr;
-    struct EFI_FILE_PROTOCOL *root, *kernel_file;
-    UINTN                     kernel_size   = 4194304;
-    void                     *kernel_buffer = malloc(kernel_size);
-    xmemset(kernel_buffer,0,kernel_size);
+    struct EFI_FILE_PROTOCOL *root;
+    UINTN                     kernel_size   = 0;
+    void                     *kernel_buffer = NULL;
+    UINTN                     installer_root_size = 0;
+    UINTN                     system_payload_size = 0;
+    void                     *installer_root_buffer = NULL;
+    void                     *system_payload_buffer = NULL;
+    int                       installer_mode = 0;
 
     // 引导内核
     status = SFSP->OpenVolume(SFSP, &root);
@@ -639,7 +960,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     if (EFI_ERROR(status))
     {
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: OPEN_ROOT_DIR_ERROR");
+             L"https://xingjisoft.com/os/xj380/error. Error code: OPEN_ROOT_DIR_ERROR");
         write_serial_string("Root Dir Open Failed. Stop.\n");
         while (1)
             ;
@@ -647,27 +968,60 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     write_serial_string("Root Dir Open Success.\n");
     boot_status("Opening kernel image");
 
-    status = root->Open(root, &kernel_file, L"\\system\\kernel.elf", EFI_FILE_MODE_READ, 0);
+    status = read_boot_file(root, L"\\installer\\installer-kernel.elf", &kernel_buffer, &kernel_size);
+    if (!EFI_ERROR(status))
+    {
+        installer_mode = 1;
+        BootMenuFlags |= BOOT_FLAG_INSTALLER | BOOT_FLAG_SHOW_PROGRESS | BOOT_FLAG_DISABLE_KMOD |
+                         BOOT_FLAG_SAFE_STORAGE_IO;
+        write_serial_string("Installer kernel found.\n");
+        boot_status("Loading installer payloads");
+
+        status = read_boot_file(root, L"\\installer\\installer-root.pak", &installer_root_buffer,
+                                &installer_root_size);
+        if (EFI_ERROR(status))
+        {
+            puts(L"XJ380 installer payload is missing. Error code: INSTALLER_ROOT_NOT_FOUND");
+            write_serial_string("Installer root payload read failed. Stop.\n");
+            while (1)
+                ;
+        }
+
+        status = read_boot_file(root, L"\\installer\\system-payload.pak", &system_payload_buffer,
+                                &system_payload_size);
+        if (EFI_ERROR(status))
+        {
+            puts(L"XJ380 installer payload is missing. Error code: SYSTEM_PAYLOAD_NOT_FOUND");
+            write_serial_string("System payload read failed. Stop.\n");
+            while (1)
+                ;
+        }
+    }
+    else
+    {
+        root->Close(root);
+        root = NULL;
+
+        status = open_system_volume(&root);
+        if (EFI_ERROR(status))
+        {
+            write_serial_string("system not found\n");
+            while (1)
+                ;
+        }
+
+        status = read_boot_file(root, L"\\system\\kernel.krl", &kernel_buffer, &kernel_size);
+    }
 
     if (EFI_ERROR(status))
     {
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: KERNEL_NOT_FOUND");
+             L"https://xingjisoft.com/os/xj380/error. Error code: KERNEL_NOT_FOUND");
         write_serial_string("Kernel Read Failed. Stop.\n");
         while (1)
             ;
     }
 
-    status = kernel_file->Read(kernel_file, &kernel_size,
-                               kernel_buffer); // 读取内核，直接读到kernel_buffer
-    if (EFI_ERROR(status))
-    {
-        puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: CANNOT_READ_KERNEL");
-        write_serial_string("Kernel Read Failed. Stop.\n");
-        while (1)
-            ;
-    }
     write_serial_string("XSK2.1 Kernel Read Success.\n");
     boot_status("Mapping kernel image");
 
@@ -709,7 +1063,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     default:
 
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
              L"UNSUPPORTED_PIXEL_FORMAT");
         write_serial_string("Video Initialize Failed. Stop.\n");
         while (1)
@@ -724,6 +1078,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
     BootConfig->is_qemu = 0;
     BootConfig->boot_flags = BootMenuFlags;
+    if (installer_mode)
+    {
+        BootConfig->installer_root_pak = (UINT64)installer_root_buffer;
+        BootConfig->installer_root_pak_size = (UINT64)installer_root_size;
+        BootConfig->system_payload_pak = (UINT64)system_payload_buffer;
+        BootConfig->system_payload_pak_size = (UINT64)system_payload_size;
+    }
 
     // 获取RSDP
     EFI_CONFIGURATION_TABLE *SystemConfigTable = NULL;
@@ -809,7 +1170,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     if (AcpiTableWasFound == 0)
     {
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
              L"ACPI_TABLE_NOT_FOUND\r\n");
         write_serial_string("ACPI Table Not Found. Stop.\n");
         while (1)
@@ -818,7 +1179,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     if (BootConfig->MADT == 0)
     {
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
              L"MADT_NOT_FOUND\r\n");
         write_serial_string("MADT Not Found. Stop.\n");
         while (1)
@@ -880,7 +1241,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     if (EFI_ERROR(ExitBSStatus))
     {
         puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.top/os/xj380/error. Error code: "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
              L"CANNOT_BOOT_SYSTEM");
         write_serial_string("Boot Services Exit Failed. Stop.\n");
         while (1)
@@ -890,7 +1251,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     Kernel kernel = (Kernel)entry_addr;
     kernel((struct FrameBufferConfig *)((UINT64)&config + 0xFFFF800000000000), SystemTable, BootConfig); // 滚进去！
 
-    // 此处=kernel.elf
+    // 此处=kernel.krl
 
     while (1)
         ; // 趋势

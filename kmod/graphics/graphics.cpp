@@ -1,0 +1,334 @@
+#include <dlinker.h>
+#include <cpu/longm.h>
+#include <efi/fbc.h>
+#include <fs/vfs/vfs.h>
+#include <graphics/GOP.hpp>
+#include <graphics/sheet.h>
+#include <graphics/window/window.h>
+#include <openxj380/config.h>
+#include <openxj380/socket.h>
+#include <openxj380/syscall.h>
+#include <ps2/keyboard.h>
+#include <ps2/mouse.h>
+#include <pipe.h>
+#include <syscall/pxapi.h>
+#include <syscall/syscall.h>
+#include <task/pcb.h>
+#include <ttf.h>
+#include <user/user.h>
+
+/* Product-owned state.  The provider never needs to know about these objects. */
+bool desktop_done = false;
+bool have_full_screen_app = false;
+bool allow_to_flush = false;
+SHEET_INFO *sht_img = NULL;
+XWM_INFO *xwmii = NULL;
+SHEET *msid = NULL;
+SHEET *mouse_ct_sheet_img = NULL;
+SHEET *desktop_ct_sheet = NULL;
+SHEET *dock_ct_sheet = NULL;
+SHEET *middle_ct_sheet = NULL;
+SHEET *mouse_ct_sheet = NULL;
+SHEET *top_ct_sheet = NULL;
+const FrameBufferConfig *fbc_addr = NULL;
+SHEET *zhe_shi_yi_ge_sha_bi_dao_ji_zhi_de_cao_zuo_da_jia_bu_yao_xue___GuoqiFish_is_shabi_and_this_var_is_cao_gao_zhi =
+    NULL;
+
+extern mouse_dec ms_dec;
+extern SHEET *mouse_ct_sheet_img;
+extern bool winRD_lock;
+extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event);
+extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code);
+extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code);
+extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed);
+
+static SHEET_INFO graphics_sheet_info;
+static XWM_INFO graphics_window_manager;
+static bool graphics_forwarding_xj380_keyboard_irq = false;
+static bool graphics_forwarding_xj380_mouse_irq = false;
+
+void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
+{
+    (void)x1;
+    (void)y1;
+    (void)x2;
+    (void)y2;
+}
+
+static bool graphics_message_pipe_valid(tcb_t task)
+{
+    if (task == NULL || task->parent_group == NULL || task->message_pipe_write_fd < 0) return false;
+    fd_file_handle *handle =
+        (fd_file_handle *)queue_get(task->parent_group->file_open, (size_t)task->message_pipe_write_fd);
+    if (handle == NULL || handle->node == NULL || !(handle->node->type & file_pipe) || handle->node->handle == NULL)
+        return false;
+    pipe_specific_t *pipe = (pipe_specific_t *)handle->node->handle;
+    return pipe != NULL && pipe->write && pipe->info != NULL;
+}
+
+void init_window_message(WINDOWLSP window, MsgPrcor func)
+{
+    if (window == NULL || window->w_task == NULL) return;
+
+    tcb_t current = window->w_task;
+    window->WinMPf = func;
+    if (current->message_pipe_read_fd >= 0 && current->message_pipe_write_fd >= 0 &&
+        graphics_message_pipe_valid(current))
+        return;
+
+    current->message_pipe_read_fd = -1;
+    current->message_pipe_write_fd = -1;
+    int pipefd[2] = {-1, -1};
+    if ((int64_t)sys_pipe2(pipefd, 0, 0, 0, 0, 0, NULL) < 0)
+    {
+        write_serial_string("graphics: window message pipe create failed\n");
+        return;
+    }
+
+    current->message_pipe_read_fd = pipefd[0];
+    current->message_pipe_write_fd = pipefd[1];
+    size_t tid = create_message_thread((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST),
+                                       "Window Message Thread", current->parent_group, strdup(current->str_cwd),
+                                       (uint64_t)pipefd[0]);
+    if ((int64_t)tid < 0)
+    {
+        sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
+        sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
+        current->message_pipe_read_fd = -1;
+        current->message_pipe_write_fd = -1;
+        write_serial_string("graphics: window message thread create failed\n");
+    }
+}
+
+static bool graphics_mouse_event(const OpenXJ380MouseInterruptInfo *event)
+{
+    if (event == NULL) return false;
+    if (graphics_forwarding_xj380_mouse_irq) return true;
+    if (event->route == OPENXJ380_INPUT_ROUTE_XJ380_PS2_IRQ)
+    {
+        graphics_forwarding_xj380_mouse_irq = true;
+        c_mouse_handler(event->regs, event->error_code);
+        graphics_forwarding_xj380_mouse_irq = false;
+        return true;
+    }
+    if (event->route == OPENXJ380_INPUT_ROUTE_XJ380_USB)
+    {
+        mouse_inject_report(event->delta_x, event->delta_y, event->buttons, event->wheel);
+        return true;
+    }
+    if (!event->packet_complete) return true;
+    mouse_inject_report(event->delta_x, event->delta_y, event->buttons, event->wheel);
+    return true;
+}
+
+static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
+{
+    if (event == NULL) return false;
+    if (graphics_forwarding_xj380_keyboard_irq) return true;
+    if (event->route == OPENXJ380_INPUT_ROUTE_XJ380_PS2_IRQ)
+    {
+        graphics_forwarding_xj380_keyboard_irq = true;
+        c_keyboard_handler(event->regs, event->error_code);
+        graphics_forwarding_xj380_keyboard_irq = false;
+        return true;
+    }
+    if (event->route == OPENXJ380_INPUT_ROUTE_XJ380_USB)
+    {
+        keyboard_usb_key_event(event->usb_usage, event->value, event->pressed);
+        return true;
+    }
+    xj380_graphics_keyboard_event(event);
+    return true;
+}
+
+static void graphics_dispatch_keyboard_character()
+{
+    uint8_t value = get_keyboard_input();
+    if (value == 0 || xwmii == NULL || sht_img == NULL || ms_dec.sht_now == NULL) return;
+
+    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (current_window == NULL) return;
+
+    uint64_t message_type = value != '\n' && value != '\b' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
+    do_message(message_type, 0, value, current_window->WinMPf, current_window->w_task);
+}
+
+uint64_t do_xapi_PowerAction(uint64_t action)
+{
+    return OpenXJ380Socket_PowerAction(action);
+}
+
+static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
+{
+    if (regs == NULL) return false;
+    switch (syscall_number)
+    {
+    case XAPI_CREATE_WINDOW: regs->rax = (uint64_t)do_xapi_CreateWindow(regs->rdi, regs->rsi); break;
+    case XAPI_SET_WINDOW_TITLE: regs->rax = (uint64_t)do_xapi_SetWindowTitle(regs->rdi, regs->rsi); break;
+    case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
+    case XAPI_SET_ICON: regs->rax = (uint64_t)do_xapi_SetIcon(regs->rdi, regs->rsi); break;
+    case XAPI_GET_WIN_SZIE: regs->rax = (uint64_t)do_xapi_GetWindowSize(regs->rdi, regs->rsi, regs->rdx); break;
+    case XAPI_DRAW_POINT: regs->rax = (uint64_t)do_xapi_DrawPoint(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
+    case XAPI_DRAW_LINE:
+        regs->rax = (uint64_t)do_xapi_DrawLine(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_RECT:
+        regs->rax = (uint64_t)do_xapi_DrawRect(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_RECT_FILL:
+        regs->rax = (uint64_t)do_xapi_DrawRect_fill(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_TEXT:
+        regs->rax = (uint64_t)do_xapi_DrawText(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_TEXT_L:
+        regs->rax = (uint64_t)do_xapi_DrawTextl(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_TEXT_SW:
+        regs->rax = (uint64_t)do_xapi_DrawSWText(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_BMP: do_xapi_DrawBMP(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
+    case XAPI_DRAW_PNG: do_xapi_DrawPNG(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
+    case XAPI_DRAW_PICTURE:
+        do_xapi_DrawPicture(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_LOAD_PICTURE: regs->rax = do_xapi_LoadPicture(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
+    case XAPI_DRAW_SVG:
+        regs->rax = (uint64_t)xapi_doDrawSvg(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DRAW_FA:
+        regs->rax = (uint64_t)xapi_doDrawFA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi); break;
+    case XAPI_READBUFFER: do_xapi_ReadBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
+    case XAPI_WRITEBUFFER: do_xapi_WriteBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
+    case XAPI_READBUFFERA: do_xapi_ReadBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
+    case XAPI_WRITEBUFFERA:
+        do_xapi_WriteBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_REFRESH_WINDOW: regs->rax = (uint64_t)do_xapi_RefreshWindow(regs->rdi); break;
+    case XAPI_BUTTON: do_xapi_Button(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
+    case XAPI_BUTTON_EMP: do_xapi_ButtonEmp(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
+    case XAPI_DELETE_BUTTON: do_xapi_DeleteButton(regs->rdi, regs->rsi); break;
+    case XAPI_PUT_SWITCH: do_xapi_PutSwitch(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
+    case XAPI_SET_SWITCH: do_xapi_SetSwitch(regs->rdi, regs->rsi, regs->rdx); break;
+    case XAPI_DEL_SWITCH: do_xapi_DeleteSwitch(regs->rdi, regs->rsi); break;
+    case XAPI_PUT_VERTICAL_SCROLL_BAR:
+        do_xapi_PutVerticalScrollBar(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_PUT_HORIZONTAL_SCROLL_BAR:
+        do_xapi_PutHorizontalScrollBar(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
+        break;
+    case XAPI_DELETE_SCROLL_BAR: do_xapi_DeleteScrollBar(regs->rdi, regs->rsi); break;
+    case XAPI_SET_SCROLL_BAR_POSITION: do_xapi_SetScrollBarPosition(regs->rdi, regs->rsi, regs->rdx); break;
+    case XAPI_PUT_TEXT_INBOX:
+        regs->rax = do_xapi_PutTextInputBox(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
+    case XAPI_GET_TEXT_INBOX: regs->rax = do_xapi_GetTextInputBox(regs->rdi, regs->rsi); break;
+    case XAPI_DEL_TEXT_INBOX: regs->rax = do_xapi_DeleteTextInputBox(regs->rdi); break;
+    case XAPI_REG_RB_MENU: do_xapi_RegisterRightButtonMenu(regs->rdi, regs->rsi, regs->rdx); break;
+    case XAPI_URG_RB_MENU: do_xapi_DeleteRightButtonMenu(regs->rdi); break;
+    case XAPI_REFRESH_PART_WINDOW:
+        regs->rax = (uint64_t)do_xapi_RefreshPartWindow(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
+    case XAPI_GET_PIC_SIZE: GetPictureSize((int *)regs->rdi, (int *)regs->rsi, (char *)regs->rdx); break;
+    case XAPI_CALC_TEXT_WIDTH: regs->rax = calc_ttf_length((char *)regs->rdi, regs->rsi); break;
+    case XAPI_POWER_ACTION: regs->rax = do_xapi_PowerAction(regs->rdi); break;
+    case XAPI_BROKEN: do_xapi_Broken((char *)regs->rdi); break;
+    case XAPI_SEND_APP_MSG: regs->rax = do_xapi_SendAppMessage((char *)regs->rdi, (char *)regs->rsi); break;
+    case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
+    case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
+    default: return false;
+    }
+    return true;
+}
+
+static void graphics_worker(void *)
+{
+    const FrameBufferConfig *fbc = fbc_addr;
+    if (fbc == NULL) return;
+    init_sheet(*fbc, &graphics_sheet_info);
+    sht_img = &graphics_sheet_info;
+    init_xwm(&graphics_window_manager);
+    xwmii = &graphics_window_manager;
+
+    create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 0,
+                 &desktop_ct_sheet);
+    create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32700,
+                 &dock_ct_sheet);
+    create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32759,
+                 &middle_ct_sheet);
+    create_sheet(sht_img, (fbc->horizontal_resolution - 16) / 2, (fbc->vertical_resolution - 57) / 2, 29, 22,
+                 FixedSheetType, 32766,
+                 &mouse_ct_sheet);
+    create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32767,
+                 &top_ct_sheet);
+    mouse_ct_sheet_img = mouse_ct_sheet;
+    msid = mouse_ct_sheet;
+    if (desktop_ct_sheet == NULL || dock_ct_sheet == NULL || middle_ct_sheet == NULL || mouse_ct_sheet == NULL ||
+        top_ct_sheet == NULL)
+        return;
+
+    init_ttf();
+    draw_mouse(sht_img, mouse_ct_sheet);
+    allow_to_flush = true;
+    winRD_lock = true;
+    refresh_sheet(sht_img);
+    flush_sheet_damage_queue_now(sht_img);
+    desktop_done = true;
+
+    user_session_use_root();
+    init_xuls();
+    create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
+    while (current_user == NULL || current_user->user_type == XUT_Root)
+    {
+        graphics_dispatch_keyboard_character();
+        if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+        flush_sheet_damage_queue_now(sht_img);
+        scheduler_yield();
+    }
+    create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
+    for (int i = 0; i < 8; i++)
+    {
+        scheduler_yield();
+        flush_sheet_damage_queue_now(sht_img);
+    }
+    create_user_process_from_file((char *)"/apps/system/dock.elf", NULL, NULL);
+
+    while (true)
+    {
+        graphics_dispatch_keyboard_character();
+        toast_manager_flush();
+        if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+        flush_sheet_damage_queue(sht_img);
+        scheduler_yield();
+    }
+}
+
+extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
+{
+    const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
+    if (fbc == NULL) return -1;
+    fbc_addr = fbc;
+
+    if (OpenXJ380Socket_RegisterMouseHook(graphics_mouse_event) != 0) return -1;
+    if (OpenXJ380Socket_RegisterKeyboardHook(graphics_keyboard_event) != 0)
+    {
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+    if (OpenXJ380Socket_RegisterSyscallHook(graphics_syscall) != 0)
+    {
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+
+    /* dlmain runs before interrupts and the scheduler are enabled.  Initialize
+     * the product input path here so the i8042 setup has the same ordering as
+     * the original built-in XJ380 implementation. */
+    keyboard_init();
+    mouse_init();
+    create_kernel_thread((void *)graphics_worker, NULL, (char *)"graphics", NULL);
+    return 0;
+}

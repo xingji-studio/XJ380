@@ -6,16 +6,16 @@ int main(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
-    xapi_Output("XJ380 C compatibility layer demo\n");
-    xapi_PrintLine("This app is written in C and calls xapi_* directly.");
-    xapi_Printf("Current tick: %llu\n", (unsigned long long)xapi_GetTime());
+    xapi_Output("XJ380 C 兼容层演示\n");
+    xapi_PrintLine("这个应用使用 C 编写，并直接调用 xapi_*。");
+    xapi_Printf("当前 tick：%llu\n", (unsigned long long)xapi_GetTime());
 
     UserInfo user_info;
     xapi_GetCurrentUser(&user_info);
-    xapi_Printf("Current user: %s\n", user_info.name);
+    xapi_Printf("当前用户：%s\n", user_info.name);
 
     xapi_EndLine();
-    xapi_PrintLine("Press any key to exit...");
+    xapi_PrintLine("按任意键退出...");
     xapi_Getch();
     return 0;
 }

@@ -14,6 +14,10 @@ out/draw.o
 /compile_commands.json
 .cache
 .config
+.ninja_deps
+.ninja_log
+__pycache__/
+*.py[cod]
 include/generated/
 kernel/build_config.h
 
@@ -21,6 +25,7 @@ bash-*
 
 *.img
 *.vmdk
+/XJ380-installer.iso
 *.tags
 *.elf
 *.o
@@ -43,6 +48,10 @@ scsi.txt
 # will generate by Makefile
 .clangd
 
+build.ninja
+
 .codex
+
+XJ380/
 
 venv/

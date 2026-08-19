@@ -1,0 +1,73 @@
+#include <dlinker.h>
+#include <atom_queue.h>
+#include <cpu/regio.h>
+#include <fs/vfs/vfs.h>
+#include <lock_queue.h>
+#include <mm/alloc/alloc.h>
+#include <mm/hhdm.h>
+#include <mm/lazyalloc.h>
+#include <mm/page.h>
+#include <mutex.h>
+#include <proto.hpp>
+#include <rtc.h>
+#include <stdio.h>
+#include <syscall/pxapi.h>
+#include <syscall/syscall.h>
+#include <task/pcb.h>
+#include <user/user.h>
+#include <xapi_xml.h>
+
+extern UserInfo *current_user;
+
+EXPORT_SYMBOL(chartorune);
+EXPORT_SYMBOL(alloc_frames);
+EXPORT_SYMBOL(free_frames);
+EXPORT_SYMBOL(atom_pop);
+EXPORT_SYMBOL(atom_push);
+EXPORT_SYMBOL(init_atom_queue);
+EXPORT_SYMBOL(create_message_thread);
+EXPORT_SYMBOL(create_user_process_from_file);
+EXPORT_SYMBOL(create_user_process_singleton_from_file);
+EXPORT_SYMBOL(delay_ms);
+EXPORT_SYMBOL(delay_s_hp);
+EXPORT_SYMBOL(do_message);
+EXPORT_SYMBOL(mutex_lock);
+EXPORT_SYMBOL(mutex_unlock);
+EXPORT_SYMBOL(kill_thread);
+EXPORT_SYMBOL(lazy_tryalloc);
+EXPORT_SYMBOL(translate_address);
+EXPORT_SYMBOL(vfs_cwd_path_build);
+EXPORT_SYMBOL(init_notify_message);
+EXPORT_SYMBOL(init_xuls);
+EXPORT_SYMBOL(inb);
+EXPORT_SYMBOL(outb);
+EXPORT_SYMBOL(send_eoi);
+EXPORT_SYMBOL(sys_close);
+EXPORT_SYMBOL(sys_pipe2);
+EXPORT_SYMBOL(user_session_use_root);
+EXPORT_SYMBOL(page_table_get_flags);
+EXPORT_SYMBOL(get_physical_memory_offset);
+EXPORT_SYMBOL(write_serial_dec);
+EXPORT_SYMBOL(utflen);
+EXPORT_SYMBOL(vfs_open);
+EXPORT_SYMBOL(vfs_read);
+EXPORT_SYMBOL(vfs_write);
+EXPORT_SYMBOL(vfs_close);
+EXPORT_SYMBOL(vwprintf);
+EXPORT_SYMBOL(found_pcb);
+EXPORT_SYMBOL(queue_get);
+EXPORT_SYMBOL(time_read);
+EXPORT_SYMBOL(mktime);
+EXPORT_SYMBOL(realloc);
+EXPORT_SYMBOL(fopen);
+EXPORT_SYMBOL(fclose);
+EXPORT_SYMBOL(feof);
+EXPORT_SYMBOL(ferror);
+EXPORT_SYMBOL(fgetc);
+EXPORT_SYMBOL(fread);
+EXPORT_SYMBOL(fseek);
+EXPORT_SYMBOL(ftell);
+EXPORT_SYMBOL(ungetc);
+EXPORT_SYMBOL(xapi_parseXml);
+EXPORT_SYMBOL(xapi_freeXmlTree);
+EXPORT_SYMBOL_OBJECT(current_user);

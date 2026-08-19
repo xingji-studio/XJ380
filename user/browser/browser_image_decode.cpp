@@ -348,7 +348,7 @@ static bool decode_webp(const std::string &encoded,
                     encoded.size(),
                     &width,
                     &height) == 0) {
-        error = "bad webp header";
+        error = "WebP 头无效";
         return false;
     }
 
@@ -357,7 +357,7 @@ static bool decode_webp(const std::string &encoded,
                                         ? static_cast<std::size_t>(width) * static_cast<std::size_t>(height)
                                         : 0;
     if (!valid_size || pixel_count == 0 || pixel_count > kMaxDecodedPixels) {
-        error = "decoded image exceeds limit";
+        error = "解码后的图片超过限制";
         return false;
     }
 
@@ -371,7 +371,7 @@ static bool decode_webp(const std::string &encoded,
                            pixel_count * sizeof(XCOLORA),
                            width * static_cast<int>(sizeof(XCOLORA))) == nullptr) {
         decoded = BrowserDecodedImage();
-        error = "webp decode failed";
+        error = "WebP 解码失败";
         return false;
     }
     return true;
@@ -386,7 +386,7 @@ static bool decode_svg(const std::string &encoded,
 
     NSVGimage *image = nsvgParse(source.data(), "px", 96.0f);
     if (image == nullptr) {
-        error = "svg parse failed";
+        error = "SVG 解析失败";
         return false;
     }
 
@@ -398,14 +398,14 @@ static bool decode_svg(const std::string &encoded,
                                         : 0;
     if (!valid_size || pixel_count == 0 || pixel_count > kMaxDecodedPixels) {
         nsvgDelete(image);
-        error = "decoded image exceeds limit";
+        error = "解码后的图片超过限制";
         return false;
     }
 
     NSVGrasterizer *rasterizer = nsvgCreateRasterizer();
     if (rasterizer == nullptr) {
         nsvgDelete(image);
-        error = "svg rasterizer init failed";
+        error = "SVG 光栅化器初始化失败";
         return false;
     }
 
@@ -438,11 +438,11 @@ bool browser_decode_image(const std::string &encoded,
     decoded = BrowserDecodedImage();
 
     if (encoded.empty()) {
-        error = "empty image body";
+        error = "图片内容为空";
         return false;
     }
     if (encoded.size() > kMaxEncodedImageBytes) {
-        error = "image too large";
+        error = "图片过大";
         return false;
     }
 
@@ -464,8 +464,7 @@ bool browser_decode_image(const std::string &encoded,
                                           &channels,
                                           4);
     if (data == nullptr) {
-        const char *reason = stbi_failure_reason();
-        error = reason == nullptr ? "decode failed" : reason;
+        error = "图片解码失败";
         return false;
     }
 
@@ -475,7 +474,7 @@ bool browser_decode_image(const std::string &encoded,
                                         : 0;
     if (!valid_size || pixel_count == 0 || pixel_count > kMaxDecodedPixels) {
         stbi_image_free(data);
-        error = "decoded image exceeds limit";
+        error = "解码后的图片超过限制";
         return false;
     }
 

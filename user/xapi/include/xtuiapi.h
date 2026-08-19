@@ -47,10 +47,20 @@ typedef struct {
 } UserInfo;
 
 typedef struct {
+    char     name[64];
+    UserType user_type;
+} LoginUserInfo;
+
+typedef struct {
 	char	 filename[256];
 	UINT64	 length;
 	UINT64	 filetype;
 }  DirNode;
+
+typedef enum {
+    XAPI_FILE_DIALOG_OPEN = 0,
+    XAPI_FILE_DIALOG_SAVE = 1
+} XApiFileDialogMode;
 
 typedef struct
 {
@@ -83,9 +93,10 @@ void xapi_CloseFile(XFILE* fsptr);
 
 void  xapi_SearchFile(
 	WSTR	 path,
-	UINT32	*count,
-	DirNode	*dir
+	INT32	*count,
+	DirNode	**dir
 );
+void  xapi_SearchFile_freem(DirNode *dir, INT32 count);
 
 UINT64 xapi_Mkdir(WSTR path);
 UINT64 xapi_CreateFile(WSTR filename);
@@ -94,6 +105,7 @@ UINT64 xapi_RenameFile(WSTR old_path, WSTR new_path);
 UINT64 xapi_ReadFile(WSTR filename, char *buffer, UINT64 size, UINT64 offset);
 UINT64 xapi_WriteFile(WSTR filename, char *buffer, UINT64 size, UINT64 offset);
 UINT64 xapi_Rmdir(WSTR path);
+UINT64 xapi_FileDialog(UINT64 mode, WSTR title, WSTR initial_path, char *out_path, UINT64 out_size);
 
 // 3-3
 UINT64 	xcr_char2int(WSTR str);
@@ -113,16 +125,24 @@ UINT64  xapi_KillProcess(UINT64 pid);
 void	xapi_GetSystemVersion(WSTR version);
 UINT64	xapi_GetTime(void);
 void	xapi_GetCurrentUser(UserInfo *user_info);
+UINT64  xapi_UserOobeRequired(void);
+UINT64  xapi_UserList(LoginUserInfo *buffer, UINT64 max_count);
+UINT64  xapi_UserLogin(WSTR username, WSTR password);
+UINT64  xapi_UserCreateFirst(WSTR username, WSTR password);
 void	xapi_GetTimeX(TimeType *tm);
 void	xapi_GetCpuModel(WSTR version);
 UINT64	xapi_GetMemorySize(void);
+UINT64	xapi_GetTimeNano();
 
 // 3-6
 void	xapi_Broken(WSTR broken_info);
 void	xapi_SendAppMessage(WSTR title, WSTR text);
+UINT64  xapi_SetNotifyPrcor(XApiNotifyPrcor func);
+UINT64  xapi_SendNotification(const XApiNotificationRequest *req);
 void 	xapi_Sleep(UINT64 ms);
 void 	xapi_Run(WSTR path);
 UINT64  xapi_RunArgs(WSTR path, WSTR argv[]);
+UINT64  xapi_PowerAction(UINT64 action);
 void 	xapi_FlushTime(void);
 
 // 3-7

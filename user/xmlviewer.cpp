@@ -1,4 +1,5 @@
 #include "./xapi/include/x3api.h"
+#include <xj380_i18n.h>
 
 #define XMLV_WINDOW_WIDTH   980
 #define XMLV_WINDOW_HEIGHT  620
@@ -61,9 +62,15 @@ static int            g_lineCount = 0;
 static int            g_scrollTop = 0;
 static UINT64         g_width = XMLV_WINDOW_WIDTH;
 static UINT64         g_height = XMLV_WINDOW_HEIGHT;
+static int            g_language = XJ380_LANGUAGE_ZH_CN;
 
 static const char *g_defaultXml =
     "<node1><node2 attribute=\"3\"></node2><node3><node4>something</node4><node4>something</node4></node3></node1>";
+
+static char *xmlv_tr(const char *zh_cn, const char *en_us)
+{
+    return xj380_tr_lang(g_language, zh_cn, en_us);
+}
 
 static int xmlv_min(int a, int b)
 {
@@ -353,7 +360,7 @@ static void xmlv_parseInput()
 
     if (g_inputLen == 0)
     {
-        xmlv_setStatus("input is empty");
+        xmlv_setStatus(xmlv_tr("输入为空", "Input is empty"));
         g_needRedraw = true;
         return;
     }
@@ -363,12 +370,12 @@ static void xmlv_parseInput()
     {
         g_treeValid = true;
         xmlv_rebuildLines();
-        snprintf(g_status, XMLV_STATUS_MAX, "parse success, lines=%d", g_lineCount);
+        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("解析成功，行数=%d", "Parse OK, lines=%d"), g_lineCount);
     }
     else
     {
         g_treeValid = false;
-        snprintf(g_status, XMLV_STATUS_MAX, "parse failed, code=%d", ret);
+        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("解析失败，代码=%d", "Parse failed, code=%d"), ret);
     }
     g_needRedraw = true;
 }
@@ -398,7 +405,7 @@ static void xmlv_clearInput()
 {
     g_inputLen = 0;
     g_input[0] = '\0';
-    xmlv_setStatus("input cleared");
+    xmlv_setStatus(xmlv_tr("输入已清空", "Input cleared"));
     g_needRedraw = true;
 }
 
@@ -426,13 +433,17 @@ static void xmlv_getInputTail(char *out, int outLen)
 
 static void xmlv_drawUi()
 {
+    g_language = xj380_read_language();
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     xmlv_fixScroll();
     xapi_DrawRect(g_handle, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, 0xf6f8faff, true);
 
     xapi_DrawRect(g_handle, 0, XMLV_HEADER_Y1, (UINT32)g_width - 1, XMLV_HEADER_Y2, 0xe4e9efff, true);
-    xapi_DrawText(g_handle, XMLV_PADDING, 2, (char *)"XML Explorer", 11, 0x0a1929ff);
-    xapi_DrawText(g_handle, 150, 2, (char *)"Input XML then press Enter or Parse. Click [+]/[-] lines to fold.", 10,
+    xapi_DrawText(g_handle, XMLV_PADDING, 2, xmlv_tr("XML 浏览器", "XML Viewer"), 11, 0x0a1929ff);
+    xapi_DrawText(g_handle, 150, 2,
+                  xmlv_tr("输入 XML 后按 Enter 或解析。点击 [+]/[-] 行可折叠。",
+                           "Enter XML, then press Enter or Parse. Click [+]/[-] to fold."),
+                  10,
                   0x2b3a49ff);
 
     xapi_DrawRect(g_handle, xmlv_inputX1(), XMLV_INPUT_Y1, xmlv_inputX2(), XMLV_INPUT_Y2, 0x00000020, false);
@@ -440,10 +451,10 @@ static void xmlv_drawUi()
                   true);
 
     xapi_DrawRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1, xmlv_parseBtnX2(), XMLV_INPUT_Y2, 0x2d8cf0ff, true);
-    xapi_DrawText(g_handle, xmlv_parseBtnX1() + 15, XMLV_INPUT_Y1 + 2, (char *)"Parse", 11, 0xffffffff);
+    xapi_DrawText(g_handle, xmlv_parseBtnX1() + 15, XMLV_INPUT_Y1 + 2, xmlv_tr("解析", "Parse"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1, xmlv_clearBtnX2(), XMLV_INPUT_Y2, 0x6c757dff, true);
-    xapi_DrawText(g_handle, xmlv_clearBtnX1() + 15, XMLV_INPUT_Y1 + 2, (char *)"Clear", 11, 0xffffffff);
+    xapi_DrawText(g_handle, xmlv_clearBtnX1() + 15, XMLV_INPUT_Y1 + 2, xmlv_tr("清空", "Clear"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, XMLV_PADDING, XMLV_STATUS_Y1, (UINT32)g_width - XMLV_PADDING, XMLV_STATUS_Y2, 0xffffffff,
                   true);
@@ -630,7 +641,8 @@ int main(int argc, char *argv[], char *envp[])
     (void)envp;
 
     XWINDOW win;
-    win.title  = (char *)"XML Explorer";
+    g_language = xj380_read_language();
+    win.title  = xmlv_tr("XML 浏览器", "XML Viewer");
     win.width  = XMLV_WINDOW_WIDTH;
     win.height = XMLV_WINDOW_HEIGHT;
     win.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -640,7 +652,7 @@ int main(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_handle, xmlv_messagePrcor);
 
     xmlv_setDefaultInput();
-    xmlv_setStatus("ready");
+    xmlv_setStatus(xmlv_tr("就绪", "Ready"));
     xmlv_parseInput();
     g_needRedraw = true;
 

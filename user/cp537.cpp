@@ -51,7 +51,7 @@ static int cp537_main_impl(int argc, char *argv[], char *envp[])
     XWINDOW window;
     window.width  = 400;
     window.height = 160;
-    window.title  = (char *)"CP537 Demo";
+    window.title  = (char *)"CP537 演示";
     // window.sets = NORMAL;
     HDLE handle;
     xapi_CreateWindow(&handle, &window);

@@ -16,19 +16,20 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     case MSG_LBUTTON:
         process_left_key(hData, lData);
         break;
+    case MSG_ROLLER:
+        ctrlmenu_settings_scroll((int)hData);
+        break;
     case MSG_CRL:
-        if (hData <= 1999) { change_setting_apps(hData); } // cm_graph.cpp:145
+        if (cindex == 3 && ctrlmenu_settings_handle_control(hData, lData)) break;
+        if (hData <= 1999) { change_setting_apps(hData); }
         else if (hData == 2001) { change_clock_hour_offset(+1); }
         else if (hData == 2002) { change_clock_hour_offset(23); }
         else if (hData == 3000) { change_setting_background(); }
-        else if (hData == 114514) { delete_input_box(); charbox_input_complete = -1; }
-        else if (hData == 114515) { delete_input_box(); charbox_input_complete = 1; }
+        else if (hData == 5000) { change_settings_language(XJ380_LANGUAGE_ZH_CN); }
+        else if (hData == 5001) { change_settings_language(XJ380_LANGUAGE_EN_US); }
+        else if (hData == 114514) { delete_input_box(false); }
+        else if (hData == 114515) { delete_input_box(true); }
         break;
-    case MSG_CHAR:
-        put_char((char)lData);
-        break;
-    case MSG_SPCHAR:
-        if (lData == '\b') { backspace(); }
     }
     return;
 }
@@ -45,7 +46,8 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         }
         else if (strcmp(argv[0], "shortdock-open-about") == 0)
         {
-            cindex = 3;
+            xapi_Run((char *)"/apps/system/xjver.elf");
+            return 0;
         }
         else if (strcmp(argv[0], "shortdock-open-graphics") == 0)
         {
@@ -55,10 +57,12 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     }
 
     XWINDOW Winfo;
-    Winfo.title = (char *)"控制中心";
+    Winfo.title = xj380_tr("控制中心", "Control Center");
     Winfo.sets  = XWIN_FULL_SCR;  
     xapi_CreateWindow(&handle, &Winfo);
     xapi_GetWindowSize(handle, &win_width, &win_height);
+    init_ctrlmenu_background_cache();
+    ctrlmenu_settings_init();
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
@@ -91,68 +95,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         }
         old_sec = tm.tm_sec;
 
-        if (waiting_change_setting_apps)
-        {
-            while (true)
-            {
-                if (charbox_input_complete != 0) break;
-            }
-
-            if (charbox_input_complete != -1)
-            {
-                UserInfo usif;
-                xapi_GetCurrentUser(&usif);
-                char runfile_path[256];
-                memset((void *)runfile_path, 0, 256);
-                strcat(runfile_path, "/users/");
-                strcat(runfile_path, usif.name);
-                strcat(runfile_path, "/runfile.dat");
-                XFILE *f = xapi_OpenFile(runfile_path);
-                if (f) 
-                {
-                    RunfileSettings_Format *rff = (RunfileSettings_Format *)f->buffer;
-
-                    strcpy(rff->items[change_setting_apps_id].runpath, charbox_buf);
-
-                    xapi_CloseFile(f);
-
-                    draw_background_body();
-                }
-            }
-            waiting_change_setting_apps = false;
-        }
-        if (waiting_change_setting_background)
-        {
-            
-            while (true)
-            {
-                if (charbox_input_complete != 0) break;
-            }
-
-            if (charbox_input_complete != -1)
-            {
-                UserInfo usif;
-                xapi_GetCurrentUser(&usif);
-                char runfile_path[256];
-                memset((void *)runfile_path, 0, 256);
-                strcat(runfile_path, "/users/");
-                strcat(runfile_path, usif.name);
-                strcat(runfile_path, "/settings.dat");
-                XFILE *f = xapi_OpenFile(runfile_path);
-                if (f) 
-                {
-                    SettingsDataFileFormat *sdff = (SettingsDataFileFormat *)f->buffer;
-
-                    strcpy(sdff->BackgroundFilePath, charbox_buf);
-
-                    xapi_CloseFile(f);
-
-                    draw_background_body();
-                }
-            }
-            waiting_change_setting_background = false;
-        }
-        
         xapi_Sleep(1000);
     }
 }

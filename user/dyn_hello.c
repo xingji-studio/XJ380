@@ -6,7 +6,7 @@
 
 int main(int argc, char **argv)
 {
-    printf("[dyn-hello] argc=%d argv0=%s\n", argc, argc > 0 ? argv[0] : "(null)");
+    printf("[dyn-hello] 参数数=%d argv0=%s\n", argc, argc > 0 ? argv[0] : "(null)");
     printf("[dyn-hello] AT_BASE=0x%lx AT_ENTRY=0x%lx AT_PHDR=0x%lx\n",
            getauxval(AT_BASE),
            getauxval(AT_ENTRY),
@@ -14,8 +14,9 @@ int main(int argc, char **argv)
 
     errno = 0;
     long pagesz = sysconf(_SC_PAGESIZE);
-    printf("[dyn-hello] sysconf(_SC_PAGESIZE)=%ld errno=%d\n", pagesz, errno);
+    printf("[dyn-hello] sysconf(_SC_PAGESIZE)=%ld 错误码=%d\n", pagesz, errno);
 
-    write(STDOUT_FILENO, "[dyn-hello] write syscall works\n", 32);
+    static const char write_msg[] = "[dyn-hello] write 系统调用可用\n";
+    write(STDOUT_FILENO, write_msg, sizeof(write_msg) - 1);
     return 0;
 }
