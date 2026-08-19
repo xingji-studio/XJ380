@@ -225,6 +225,34 @@ static void xapi_mark_window_full_dirty(WINDOW_HANDLE *handle)
     handle->dirty_y2 = (int)sheet->height;
 }
 
+static void xapi_mark_text_dirty(WINDOW_HANDLE *handle, int x, int y, uint32_t width, uint32_t size,
+                                 const char *text)
+{
+    SHEET *sheet = xapi_get_window_sheet(handle);
+    if (sheet == NULL || text == NULL) return;
+
+    for (const char *p = text; *p != '\0'; ++p)
+    {
+        if (*p == '\n')
+        {
+            xapi_mark_window_full_dirty(handle);
+            return;
+        }
+    }
+
+    int x1 = x < 0 ? 0 : x;
+    int y1 = y < 0 ? 0 : y;
+    int text_height = size > 256 ? 1 : (int)size * 2 + 4;
+    int x2 = x1 + (int)width;
+    int y2 = y1 + text_height;
+    if (x2 <= x1) x2 = x1 + 1;
+    if (y2 <= y1) y2 = y1 + 1;
+    if (x1 >= (int)sheet->width || y1 >= (int)sheet->height) return;
+    if (x2 > (int)sheet->width) x2 = (int)sheet->width;
+    if (y2 > (int)sheet->height) y2 = (int)sheet->height;
+    xapi_mark_window_dirty(handle, x1, y1, x2, y2);
+}
+
 /*
  *
  *  @param handle 指向HDLE的指针，HDLE存储WINDOW_HANDLE的地址，即handle=**WH
@@ -498,10 +526,12 @@ int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint
     }
     x %= (uint32_t)content_w;
     y %= (uint32_t)content_h;
-    draw_text(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_full_dirty(WindowHandle);
+    uint32_t text_width = 0;
+    draw_textl(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
+               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+                (uint8_t)((color) & 0xFF)},
+               &text_width);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
     free(TextString);
     return true;
 }
@@ -531,7 +561,7 @@ int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t si
                {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
                 (uint8_t)((color) & 0xFF)},
                &input_width);
-    xapi_mark_window_full_dirty(WindowHandle);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, input_width, size, TextString);
     if (i_width != 0) copy_to_user_pagedir(xapi_current_pagedir(), (void *)i_width, &input_width, sizeof(input_width));
     free(TextString);
     return true;
@@ -555,10 +585,12 @@ int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, ui
     }
     x %= (uint32_t)content_w;
     y %= (uint32_t)content_h;
+    uint32_t text_width = 0;
     draw_text_sw(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                  (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_full_dirty(WindowHandle);
+                  (uint8_t)((color) & 0xFF)},
+                 &text_width);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
     free(TextString);
     return true;
 }

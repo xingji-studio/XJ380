@@ -84,13 +84,17 @@ static void flush_ttf_buffer_c(FbTTFWriterData *data)
         if (free_rune) { free(r); }
         return;
     }
-    put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, 2560, data->color);
-    refresh_part_sheet(data->sht, data->x, data->y, data->x + (int)width, data->y + (int)height);
+    if (data->i_width != NULL) { *data->i_width = width; }
+    put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, width > 0 ? width : 1, data->color);
+    if (data->flush == 0)
+    {
+        refresh_part_sheet(data->sht, data->x, data->y, data->x + (int)width, data->y + (int)height);
+    }
 
     // 更新光标位置
     data->x += (int)width;
 
-    free_frames((uint64_t)virt_to_phys((uint64_t)bitmap), (2560 * 1440 + PAGE_SIZE - 1) / PAGE_SIZE);
+    free(bitmap);
     if (free_rune) { free(r); }
     data->idx = 0; // 重置缓冲区
 }
@@ -159,4 +163,34 @@ void print_fmt_box_ttf_c(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x,
 
     free(buf);
     free(rune_buf);
+}
+
+void print_box_ttfl_c_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y,
+                               int size, uint32_t *i_width)
+{
+    if (sht == NULL || csheet == NULL || buf == NULL) return;
+
+    char text_buffer[TTF_BUF_SIZE] = {};
+    Rune rune_buffer[TTF_BUF_SIZE] = {};
+    FbTTFWriterData writer_data = {
+        .sht           = sht,
+        .ct_sheet      = csheet,
+        .color         = fc,
+        .start_x       = (int)x,
+        .start_y       = (int)y,
+        .x             = (int)x,
+        .y             = (int)y,
+        .size          = size,
+        .i_width       = i_width,
+        .rune_buf      = rune_buffer,
+        .rune_buf_size = TTF_BUF_SIZE,
+        .buf           = text_buffer,
+        .idx           = 0,
+        .buf_size      = TTF_BUF_SIZE,
+        .flush         = 1,
+    };
+    Writer writer = {.data = &writer_data, .handler = fb_ttf_writer_handler_c};
+    for (const char *p = buf; *p != '\0'; ++p) fb_ttf_writer_handler_c(&writer, *p);
+    flush_ttf_buffer_c(&writer_data);
+    if (i_width != NULL) *i_width = (uint32_t)MAX(0, writer_data.x - writer_data.start_x);
 }

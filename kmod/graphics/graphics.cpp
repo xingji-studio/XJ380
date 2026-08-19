@@ -47,6 +47,9 @@ static XWM_INFO graphics_window_manager;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
 
+// Per-call serial logging serializes every draw syscall and can dominate page startup.
+static constexpr uint64_t GRAPHICS_SYSCALL_LOG_THRESHOLD_NS = 1000000ULL;
+
 void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
     (void)x1;
@@ -160,6 +163,7 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 {
+    uint64_t started_ns = nanoTime();
     if (regs == NULL) return false;
     switch (syscall_number)
     {
@@ -239,6 +243,11 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
     case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
     default: return false;
+    }
+    uint64_t elapsed_ns = nanoTime() - started_ns;
+    if (elapsed_ns >= GRAPHICS_SYSCALL_LOG_THRESHOLD_NS)
+    {
+        write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
     }
     return true;
 }

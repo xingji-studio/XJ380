@@ -695,19 +695,20 @@ void set_window_maximize_support(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *wind
 void draw_text(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
                SHEET_BUFFER color)
 {
-    print_box_ttf(sht, windowls->w_sheet, title, color, x, y, size);
+    uint32_t ignored_width = 0;
+    print_box_ttfl_deferred(sht, windowls->w_sheet, title, color, x, y, size, &ignored_width);
 }
 
 void draw_textl(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
                SHEET_BUFFER color, uint32_t *i_width)
 {
-    print_box_ttfl(sht, windowls->w_sheet, title, color, x, y, size, i_width);
+    print_box_ttfl_deferred(sht, windowls->w_sheet, title, color, x, y, size, i_width);
 }
 
 void draw_text_sw(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
-               SHEET_BUFFER color)
+                  SHEET_BUFFER color, uint32_t *i_width)
 {
-    print_box_ttf_c(sht, windowls->w_sheet, title, color, x, y, size);
+    print_box_ttfl_c_deferred(sht, windowls->w_sheet, title, color, x, y, size, i_width);
 }
 
 
