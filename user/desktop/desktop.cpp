@@ -52,6 +52,10 @@ static int  g_drag_preview_slot = 0;
 static bool g_icon_settings_loaded = false;
 static bool g_dragging_icon = false;
 static bool g_icon_drag_moved = false;
+static int  g_last_click_icon = -1;
+static UINT64 g_last_click_ns = 0;
+
+static const UINT64 DESKTOP_DOUBLE_CLICK_NS = 500000000ULL;
 
 static const UINT32 WIDGET_GLASS       = 0x12324ae8;
 static const UINT32 WIDGET_GLASS_SOFT  = 0x1d4c69dd;
@@ -937,6 +941,42 @@ static void open_desktop_icon_at(int x, int y)
     else open_desktop_file(run_path);
 }
 
+static void reset_desktop_double_click()
+{
+    g_last_click_icon = -1;
+    g_last_click_ns = 0;
+}
+
+static void open_desktop_icon_on_double_click(int x, int y)
+{
+    int icon = icon_at(x, y);
+    if (icon < 0)
+    {
+        reset_desktop_double_click();
+        return;
+    }
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+    {
+        reset_desktop_double_click();
+        return;
+    }
+
+    UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
+    bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
+                           now_ns - g_last_click_ns <= DESKTOP_DOUBLE_CLICK_NS;
+    if (is_double_click)
+    {
+        reset_desktop_double_click();
+        open_desktop_icon_at(x, y);
+        return;
+    }
+
+    g_last_click_icon = icon;
+    g_last_click_ns = now_ns;
+}
+
 static void begin_icon_drag(int x, int y)
 {
     if (g_context_menu_open || y < 24) return;
@@ -1078,11 +1118,29 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         int x = (int)hData;
         int y = (int)lData;
-        if (handle_context_menu_click(x, y)) return;
-        if (y >= 24 && !open_widget_app_at(x, y)) open_desktop_icon_at(x, y);
+        bool icon_dragged = g_dragging_icon && g_icon_drag_moved;
+        end_icon_drag(x, y);
+        if (handle_context_menu_click(x, y))
+        {
+            reset_desktop_double_click();
+            return;
+        }
+        if (icon_dragged)
+        {
+            reset_desktop_double_click();
+            return;
+        }
+        if (y >= 24 && open_widget_app_at(x, y))
+        {
+            reset_desktop_double_click();
+            return;
+        }
+        if (y >= 24) open_desktop_icon_on_double_click(x, y);
+        else reset_desktop_double_click();
     }
     else if (Type == MSG_RBUTTON)
     {
+        reset_desktop_double_click();
         g_context_menu_x = (int)hData;
         g_context_menu_y = (int)lData;
         g_context_menu_open = true;
@@ -1092,17 +1150,13 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         handle_widget_command(hData);
     }
-    else if (Type == MSG_LBUTTONDOWN)
+    else if (Type == MSG_LBUTTON_PRESS)
     {
         begin_icon_drag((int)hData, (int)lData);
     }
     else if (Type == MSG_MOVE)
     {
         move_icon_drag((int)hData, (int)lData);
-    }
-    else if (Type == MSG_LBUTTONUP)
-    {
-        end_icon_drag((int)hData, (int)lData);
     }
 }
 

@@ -227,6 +227,9 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define MSG_KEYDOWN 10
 #define MSG_LBUTTONDOWN 11
 #define MSG_LBUTTONUP   12
+#define MSG_LBUTTON_PRESS  13
+#define MSG_MBUTTON_PRESS  14
+#define MSG_RBUTTON_PRESS  15
 
 // P4.5
 #define XAPI_READBUFFER     7406

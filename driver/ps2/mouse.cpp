@@ -793,6 +793,7 @@ static bool send_desktop_mouse_message(uint64_t type, uint64_t x, uint64_t y)
 static bool g_desktop_context_menu_open = false;
 static bool g_desktop_left_pressed = false;
 static bool g_desktop_left_dragged = false;
+static bool g_desktop_middle_pressed = false;
 static int  g_desktop_press_x = 0;
 static int  g_desktop_press_y = 0;
 
@@ -969,9 +970,79 @@ static void process_left_button_down(int x, int y)
             close_window_and_task(xwmii, sht_img, launcher_window);
             ms_dec.sht_now = NULL;
         }
-        activate_window_at(x, y);
+        if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
     }
     ms_dec.left = true;
+}
+
+static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, int y)
+{
+    if (window == NULL || window->w_sheet == NULL) return false;
+    if (x < window->w_sheet->bx + 12 || y < window->w_sheet->by + 27 ||
+        x > window->w_sheet->bx + window->w_sheet->width - 12 ||
+        y > window->w_sheet->by + window->w_sheet->height - 20)
+        return false;
+
+    if (window->type == XWIN_NORMAL)
+    {
+        do_message(type, x - window->w_sheet->bx - 12, y - window->w_sheet->by - 27, window->WinMPf,
+                   window->w_task);
+    }
+    else
+    {
+        do_message(type, x - window->w_sheet->bx, y - window->w_sheet->by, window->WinMPf, window->w_task);
+    }
+    return true;
+}
+
+static void process_left_button_press(int x, int y)
+{
+    process_left_button_down(x, y);
+
+    g_desktop_left_pressed = desktop_mouse_area_at(x, y);
+    g_desktop_left_dragged = false;
+    if (g_desktop_left_pressed)
+    {
+        g_desktop_press_x = x;
+        g_desktop_press_y = y;
+        send_desktop_mouse_message(MSG_LBUTTON_PRESS, x, y);
+    }
+
+    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (current_window != NULL && current_window->w_sheet != NULL)
+    {
+        send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y);
+        process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
+                                            y - current_window->w_sheet->by);
+    }
+}
+
+static void process_right_button_press(int x, int y)
+{
+    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+    ms_dec.right = true;
+
+    if (desktop_mouse_area_at(x, y))
+    {
+        send_desktop_mouse_message(MSG_RBUTTON_PRESS, x, y);
+        return;
+    }
+
+    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_RBUTTON_PRESS, x, y);
+}
+
+static void process_middle_button_press(int x, int y)
+{
+    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+    ms_dec.center = true;
+    g_desktop_middle_pressed = desktop_mouse_area_at(x, y);
+    if (g_desktop_middle_pressed)
+    {
+        send_desktop_mouse_message(MSG_MBUTTON_PRESS, x, y);
+        return;
+    }
+
+    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON_PRESS, x, y);
 }
 
 static void process_window_resize_drag()
@@ -1053,29 +1124,14 @@ void process_mouse_button()
     if ((pending_down & 0x01) && !left_down_after_up)
     {
         // 左键按下
-        process_left_button_down(tbx, tby);
-
-        g_desktop_left_pressed = desktop_mouse_area_at(tbx, tby);
-        g_desktop_left_dragged = false;
-        if (g_desktop_left_pressed)
-        {
-            g_desktop_press_x = tbx;
-            g_desktop_press_y = tby;
-            send_desktop_mouse_message(MSG_LBUTTONDOWN, tbx, tby);
-        }
-
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (current_window != NULL && current_window->w_sheet != NULL)
-        {
-            process_scroll_bar_mouse_down_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                tby - current_window->w_sheet->by);
-        }
+        process_left_button_press(tbx, tby);
     }
     if ((pending_up & 0x01) && ms_dec.left)
     {
-        if (g_desktop_left_pressed)
+        bool desktop_left_release = g_desktop_left_pressed;
+        if (desktop_left_release)
         {
-            send_desktop_mouse_message(MSG_LBUTTONUP, tbx, tby);
+            send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
             g_desktop_left_pressed = false;
         }
         bool was_resizing = ms_dec.win_resize_lock;
@@ -1084,7 +1140,7 @@ void process_mouse_button()
         bool window_release_consumed = window_drag_suppressed;
         if (g_desktop_context_menu_open)
         {
-            send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
+            if (!desktop_left_release) send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
             g_desktop_context_menu_open = false;
             window_release_consumed = true;
         }
@@ -1115,6 +1171,11 @@ void process_mouse_button()
             ms_dec.first_click = false;
             ms_dec.double_click = false;
             g_desktop_left_dragged = false;
+        }
+        else if (desktop_left_release)
+        {
+            ms_dec.first_click = false;
+            ms_dec.double_click = false;
         }
 
         WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
@@ -1224,9 +1285,9 @@ void process_mouse_button()
         ms_dec.resize_edges = 0;
         update_hover_resize_cursor();
     }
-    if (left_down_after_up) { process_left_button_down(tbx, tby); }
+    if (left_down_after_up) { process_left_button_press(tbx, tby); }
 
-    if ((pending_down & 0x02) && !right_down_after_up) { ms_dec.right = true; }
+    if ((pending_down & 0x02) && !right_down_after_up) { process_right_button_press(tbx, tby); }
     if ((pending_up & 0x02) && ms_dec.right)
     {
         bool handled_right = false;
@@ -1245,28 +1306,8 @@ void process_mouse_button()
         if (!handled_right && current_window != NULL)
         {
             g_desktop_context_menu_open = false;
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
-            }
-            else
+            if (send_window_mouse_message(current_window, MSG_RBUTTON, tbx, tby))
             {
-                if (current_window->type == XWIN_NORMAL)
-                {
-                    do_message(MSG_RBUTTON, tbx - current_window->w_sheet->bx - 12,
-                               tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                               current_window->w_task);
-                }
-                else
-                {
-                    do_message(MSG_RBUTTON, tbx - current_window->w_sheet->bx,
-                               tby - current_window->w_sheet->by, current_window->WinMPf,
-                               current_window->w_task);
-                }
                 close_menu(current_window, tbx, tby);
                 delete_logo_menu();
                 process_right_button_click_event(current_window, tbx, tby);
@@ -1280,42 +1321,24 @@ void process_mouse_button()
 
         ms_dec.right = false;
     }
-    if (right_down_after_up) { ms_dec.right = true; }
+    if (right_down_after_up) { process_right_button_press(tbx, tby); }
 
-    if ((pending_down & 0x04) && !center_down_after_up) { ms_dec.center = true; }
+    if ((pending_down & 0x04) && !center_down_after_up) { process_middle_button_press(tbx, tby); }
     if ((pending_up & 0x04) && ms_dec.center)
     {
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (current_window != NULL)
+        if (g_desktop_middle_pressed)
         {
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
-            }
-            else
-            {
-                if (current_window->type == XWIN_NORMAL)
-                {
-                    do_message(MSG_MBUTTON, tbx - current_window->w_sheet->bx - 12,
-                               tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                               current_window->w_task);
-                }
-                else
-                {
-                    do_message(MSG_MBUTTON, tbx - current_window->w_sheet->bx,
-                               tby - current_window->w_sheet->by, current_window->WinMPf,
-                               current_window->w_task);
-                }
-            }
+            send_desktop_mouse_message(MSG_MBUTTON, tbx, tby);
+            g_desktop_middle_pressed = false;
+        }
+        else
+        {
+            send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON, tbx, tby);
         }
 
         ms_dec.center = false;
     }
-    if (center_down_after_up) { ms_dec.center = true; }
+    if (center_down_after_up) { process_middle_button_press(tbx, tby); }
 
     if (mouse_moved && mouse_ct_sheet_img != NULL)
     {
@@ -1575,17 +1598,7 @@ void process_mouse_info()
                 }
             }
             SHEET *hover_sheet = found_sheetmb(sht_img, mouse_x, mouse_y);
-            if (hover_sheet == NULL)
-            {
-                // 点在了桌面或快捷栏上
-                // do nothing
-                if (ms_dec.double_click)
-                {
-                    ms_dec.double_click = false;
-                    send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
-                }
-            }
-            else
+            if (hover_sheet != NULL)
             {
                 SHEET *active_sheet = get_sheet(sht_img, hover_sheet);
                 if (!sheet_contains(sht_img, active_sheet)) return;
