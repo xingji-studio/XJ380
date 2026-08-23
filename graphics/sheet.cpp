@@ -998,8 +998,9 @@ static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
     if (fbdev_ready()) {
         fbdev_present_kernel_region((uint32_t)frame->x1, (uint32_t)frame->y1,
                                     (uint32_t)frame->x2, (uint32_t)frame->y2);
+    } else {
+        serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
     }
-    serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
 }
 
 static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)

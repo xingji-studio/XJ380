@@ -1,0 +1,248 @@
+#include "../OpenXJ380/kernel/build_settings.h"
+#include <serial_overlay.h>
+
+#include <cpu/lock.h>
+#include <openxj380/config.h>
+#include <stdint.h>
+
+extern const uint8_t _binary___font_hankaku_bin_start;
+
+namespace
+{
+constexpr int    kOverlayMargin      = 8;
+constexpr int    kOverlayPadding     = 6;
+constexpr int    kOverlayCharWidth   = 8;
+constexpr int    kOverlayCharHeight  = 16;
+constexpr int    kOverlayColumns     = 48;
+constexpr int    kOverlayRows        = 10;
+constexpr size_t kOverlayLogBytes    = 2048;
+
+struct OverlayBounds
+{
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+    int columns;
+    int rows;
+};
+
+static const FrameBufferConfig *g_framebuffer = nullptr;
+static spin_t                   g_overlay_lock = SPIN_INIT;
+static char                     g_log[kOverlayLogBytes] = {};
+static size_t                   g_log_head = 0;
+static size_t                   g_log_size = 0;
+static uint64_t                 g_generation = 0;
+static uint64_t                 g_rendered_generation = ~(uint64_t)0;
+
+static bool overlay_enabled()
+{
+#if DEVELOP_MODE_SERIAL_OUTPUT == 1
+    return true;
+#else
+    return false;
+#endif
+}
+
+static void put_pixel(uint32_t x, uint32_t y, uint32_t color)
+{
+    uint8_t *pixel = g_framebuffer->frame_buffer +
+                     ((uint64_t)y * g_framebuffer->pixels_per_scan_line + x) * 4;
+    uint8_t red   = (uint8_t)((color >> 16) & 0xff);
+    uint8_t green = (uint8_t)((color >> 8) & 0xff);
+    uint8_t blue  = (uint8_t)(color & 0xff);
+    if (g_framebuffer->pixel_format == PixelFormat::kRGBR)
+    {
+        pixel[0] = red;
+        pixel[1] = green;
+        pixel[2] = blue;
+    }
+    else
+    {
+        pixel[0] = blue;
+        pixel[1] = green;
+        pixel[2] = red;
+    }
+    pixel[3] = 0;
+}
+
+static bool overlay_bounds(OverlayBounds *bounds)
+{
+    if (g_framebuffer == nullptr || g_framebuffer->frame_buffer == nullptr || bounds == nullptr) return false;
+
+    int available_width = (int)g_framebuffer->horizontal_resolution - kOverlayMargin * 2;
+    int available_height = (int)g_framebuffer->vertical_resolution - kOverlayMargin * 2;
+    int columns = (available_width - kOverlayPadding * 2) / kOverlayCharWidth;
+    int rows = (available_height - kOverlayPadding * 2) / kOverlayCharHeight;
+    if (columns <= 0 || rows <= 0) return false;
+    if (columns > kOverlayColumns) columns = kOverlayColumns;
+    if (rows > kOverlayRows) rows = kOverlayRows;
+
+    int width = columns * kOverlayCharWidth + kOverlayPadding * 2;
+    int height = rows * kOverlayCharHeight + kOverlayPadding * 2;
+    if (width > available_width || height > available_height) return false;
+
+    bounds->x1 = (int)g_framebuffer->horizontal_resolution - kOverlayMargin - width;
+    bounds->y1 = (int)g_framebuffer->vertical_resolution - kOverlayMargin - height;
+    bounds->x2 = bounds->x1 + width;
+    bounds->y2 = bounds->y1 + height;
+    bounds->columns = columns;
+    bounds->rows = rows;
+    return true;
+}
+
+static bool overlay_intersects(const OverlayBounds &bounds, int x1, int y1, int x2, int y2)
+{
+    return x1 < bounds.x2 && x2 > bounds.x1 && y1 < bounds.y2 && y2 > bounds.y1;
+}
+
+static void fill_rect(int x1, int y1, int x2, int y2, uint32_t color)
+{
+    for (int y = y1; y < y2; ++y)
+        for (int x = x1; x < x2; ++x) put_pixel((uint32_t)x, (uint32_t)y, color);
+}
+
+static void draw_char(int x, int y, char ch, uint32_t color)
+{
+    const uint8_t *glyph = &_binary___font_hankaku_bin_start + (size_t)(uint8_t)ch * kOverlayCharHeight;
+    for (int dy = 0; dy < kOverlayCharHeight; ++dy)
+        for (int dx = 0; dx < kOverlayCharWidth; ++dx)
+            if ((glyph[dy] & (0x80U >> dx)) != 0) put_pixel((uint32_t)(x + dx), (uint32_t)(y + dy), color);
+}
+
+static void clear_line(char *line, int columns)
+{
+    for (int i = 0; i < columns; ++i) line[i] = ' ';
+}
+
+static void advance_line(char lines[kOverlayRows][kOverlayColumns], int rows, int columns, int *line, int *column)
+{
+    if (*line + 1 < rows)
+    {
+        ++*line;
+    }
+    else
+    {
+        for (int y = 1; y < rows; ++y)
+            for (int x = 0; x < columns; ++x) lines[y - 1][x] = lines[y][x];
+        clear_line(lines[rows - 1], columns);
+    }
+    *column = 0;
+}
+
+static void append_char(char lines[kOverlayRows][kOverlayColumns], int rows, int columns, int *line, int *column,
+                        char ch)
+{
+    if (ch == '\n')
+    {
+        advance_line(lines, rows, columns, line, column);
+        return;
+    }
+    if (ch == '\r')
+    {
+        *column = 0;
+        return;
+    }
+    if (ch == '\t')
+    {
+        do
+        {
+            append_char(lines, rows, columns, line, column, ' ');
+        } while ((*column & 3) != 0);
+        return;
+    }
+    if ((uint8_t)ch < 32 || (uint8_t)ch >= 127) return;
+
+    lines[*line][*column] = ch;
+    ++*column;
+    if (*column == columns) advance_line(lines, rows, columns, line, column);
+}
+
+static void redraw_locked()
+{
+    if (!overlay_enabled()) return;
+
+    OverlayBounds bounds{};
+    if (!overlay_bounds(&bounds)) return;
+
+    char lines[kOverlayRows][kOverlayColumns] = {};
+    for (int y = 0; y < bounds.rows; ++y) clear_line(lines[y], bounds.columns);
+
+    size_t count = g_log_size;
+    size_t start = (g_log_head + kOverlayLogBytes - g_log_size) % kOverlayLogBytes;
+    int line = 0;
+    int column = 0;
+    for (size_t i = 0; i < count; ++i)
+        append_char(lines, bounds.rows, bounds.columns, &line, &column,
+                    g_log[(start + i) % kOverlayLogBytes]);
+
+    fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y2, 0x00121822);
+    fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y1 + 1, 0x0066bbd4);
+    fill_rect(bounds.x1, bounds.y2 - 1, bounds.x2, bounds.y2, 0x0066bbd4);
+    fill_rect(bounds.x1, bounds.y1, bounds.x1 + 1, bounds.y2, 0x0066bbd4);
+    fill_rect(bounds.x2 - 1, bounds.y1, bounds.x2, bounds.y2, 0x0066bbd4);
+
+    for (int y = 0; y < bounds.rows; ++y)
+        for (int x = 0; x < bounds.columns; ++x)
+            draw_char(bounds.x1 + kOverlayPadding + x * kOverlayCharWidth,
+                      bounds.y1 + kOverlayPadding + y * kOverlayCharHeight, lines[y][x], 0x00e8f4fa);
+    g_rendered_generation = g_generation;
+}
+}
+
+extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
+{
+    g_framebuffer = &fbc;
+    spin_init(&g_overlay_lock);
+    g_rendered_generation = ~(uint64_t)0;
+    serial_overlay_show_now();
+}
+
+extern "C" void serial_overlay_redraw()
+{
+    if (!overlay_enabled()) return;
+    spin_lock(&g_overlay_lock);
+    redraw_locked();
+    spin_unlock(&g_overlay_lock);
+}
+
+extern "C" void serial_overlay_redraw_part(int x1, int y1, int x2, int y2)
+{
+    if (!overlay_enabled()) return;
+    spin_lock(&g_overlay_lock);
+    OverlayBounds bounds{};
+    if (overlay_bounds(&bounds) && overlay_intersects(bounds, x1, y1, x2, y2)) redraw_locked();
+    spin_unlock(&g_overlay_lock);
+}
+
+extern "C" void serial_overlay_show_now()
+{
+    if (!overlay_enabled()) return;
+    spin_lock(&g_overlay_lock);
+    if (g_rendered_generation != g_generation) redraw_locked();
+    spin_unlock(&g_overlay_lock);
+}
+
+/* Optional hook used by the generic serial driver.  A null string means that
+ * serial output is no longer being assembled under serial_lock and may be painted. */
+extern "C" void serial_output_observer(const char *str)
+{
+    if (!overlay_enabled()) return;
+
+    spin_lock(&g_overlay_lock);
+    if (str != nullptr)
+    {
+        while (*str != '\0')
+        {
+            g_log[g_log_head] = *str++;
+            g_log_head = (g_log_head + 1) % kOverlayLogBytes;
+            if (g_log_size < kOverlayLogBytes) ++g_log_size;
+        }
+        ++g_generation;
+    }
+    else if (g_rendered_generation != g_generation)
+    {
+        redraw_locked();
+    }
+    spin_unlock(&g_overlay_lock);
+}

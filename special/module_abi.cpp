@@ -10,6 +10,7 @@
 #include <mutex.h>
 #include <proto.hpp>
 #include <rtc.h>
+#include <serial_overlay.h>
 #include <stdio.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
@@ -48,6 +49,9 @@ EXPORT_SYMBOL(user_session_use_root);
 EXPORT_SYMBOL(page_table_get_flags);
 EXPORT_SYMBOL(get_physical_memory_offset);
 EXPORT_SYMBOL(write_serial_dec);
+EXPORT_SYMBOL(serial_overlay_redraw);
+EXPORT_SYMBOL(serial_overlay_redraw_part);
+EXPORT_SYMBOL(serial_overlay_show_now);
 EXPORT_SYMBOL(utflen);
 EXPORT_SYMBOL(vfs_open);
 EXPORT_SYMBOL(vfs_read);

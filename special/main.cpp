@@ -32,6 +32,7 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <rtc.h>
+#include <serial_overlay.h>
 #include <sb16.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
@@ -491,6 +492,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
     fbc_addr = &fbc;
     console_init(fbc);
+    serial_overlay_init(fbc);
     no_interrupt = true;
     disable_intr();
     disable_scheduler();
@@ -511,6 +513,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     init_frame(BootConfig.MemoryMap);
     init_heap();
     draw_boot_progress_logo(*fbc_addr);
+    serial_overlay_redraw();
 
     rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 3, 7, {0x00, 0xa2, 0xe8}); // 内存好了来一下
 

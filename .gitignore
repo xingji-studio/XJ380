@@ -2,6 +2,8 @@
 out
 esp
 serial*
+!include/serial_overlay.h
+!special/serial_overlay.cpp
 .vs
 .idea/
 .trae

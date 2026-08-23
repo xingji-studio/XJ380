@@ -11,6 +11,7 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <pipe.h>
+#include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
@@ -52,10 +53,17 @@ static constexpr uint64_t GRAPHICS_SYSCALL_LOG_THRESHOLD_NS = 1000000ULL;
 
 void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
-    (void)x1;
-    (void)y1;
-    (void)x2;
-    (void)y2;
+    serial_overlay_redraw_part(x1, y1, x2, y2);
+}
+
+void serial_redraw_screen_overlay()
+{
+    serial_overlay_redraw();
+}
+
+void serial_show_screen_overlay_now()
+{
+    serial_overlay_show_now();
 }
 
 static bool graphics_message_pipe_valid(tcb_t task)
@@ -284,6 +292,7 @@ static void graphics_worker(void *)
     winRD_lock = true;
     refresh_sheet(sht_img);
     flush_sheet_damage_queue_now(sht_img);
+    serial_redraw_screen_overlay();
     desktop_done = true;
 
     user_session_use_root();
@@ -294,6 +303,7 @@ static void graphics_worker(void *)
         graphics_dispatch_keyboard_character();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue_now(sht_img);
+        serial_show_screen_overlay_now();
         scheduler_yield();
     }
     create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
@@ -310,6 +320,7 @@ static void graphics_worker(void *)
         toast_manager_flush();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue(sht_img);
+        serial_show_screen_overlay_now();
         scheduler_yield();
     }
 }
