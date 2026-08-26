@@ -120,6 +120,7 @@ UINT64  xapi_Execve(WSTR filename, WSTR argv[], WSTR envp[]);
 void	xapi_Exit(UINT64 value);
 UINT64  xapi_GetTaskList(XapiTaskInfo *buffer, UINT64 max_count);
 UINT64  xapi_KillProcess(UINT64 pid);
+UINT64  xapi_GetSystemStats(XapiSystemStats *stats);
 
 // 3-5
 void	xapi_GetSystemVersion(WSTR version);

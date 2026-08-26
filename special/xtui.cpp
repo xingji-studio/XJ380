@@ -20,6 +20,8 @@
 #include <graphics/window/window.h>
 #include <krlibc.h>
 #include <mm/frame.h>
+#include <mm/buddy.h>
+#include <mm/memory.h>
 #include <mm/uaccess.h>
 #include <pci/pci.h>
 #include <proto.hpp>
@@ -27,6 +29,7 @@
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
+#include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <ttf.h>
@@ -416,10 +419,39 @@ void do_xapi_GetTimeX(uint64_t tt)
 }
 
 extern uint64_t memory_total_size;
+extern XSK_SMP_INFO *xsi;
+extern volatile uint64_t system_cpu_total_ticks;
+extern volatile uint64_t system_cpu_busy_ticks;
 
 uint64_t do_xapi_GetMemorySize()
 {
     return memory_total_size / 1024;
+}
+
+uint64_t do_xapi_GetSystemStats(uint64_t buffer)
+{
+    if (buffer == 0) return (uint64_t)-EINVAL;
+
+    XapiSystemStats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.cpu_total_ticks = __atomic_load_n(&system_cpu_total_ticks, __ATOMIC_RELAXED);
+    stats.cpu_busy_ticks  = __atomic_load_n(&system_cpu_busy_ticks, __ATOMIC_RELAXED);
+    stats.cpu_count       = xsi != NULL ? xsi->cpu_count : 1;
+    stats.timestamp_ns    = nanoTime();
+
+    for (int i = 0; i < __MAX_NR_ZONES; ++i)
+    {
+        zone_t *zone = zones[i];
+        if (zone == NULL) continue;
+        spin_lock(&zone->allocator.lock);
+        stats.memory_total_bytes += zone->managed_pages * PAGE_SIZE;
+        stats.memory_free_bytes += zone->free_pages * PAGE_SIZE;
+        spin_unlock(&zone->allocator.lock);
+    }
+
+    if (!copy_to_user_pagedir(xapi_current_pagedir(), (void *)buffer, &stats, sizeof(stats)))
+        return (uint64_t)-EFAULT;
+    return 0;
 }
 
 void do_xapi_Run(char *path)

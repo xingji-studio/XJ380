@@ -171,6 +171,7 @@
 
 #define XAPI_SEARCH_FILE       7416
 #define XAPI_SEARCH_FILE_FREEM 7471
+#define XAPI_GET_SYSTEM_STATS  7472
 
 #define XAPI_MAKEDIR        7425
 #define XAPI_CREATE_FILE    7420
@@ -300,6 +301,16 @@ typedef struct
     char   process_name[XAPI_TASK_NAME_LEN];
     char   thread_name[XAPI_TASK_NAME_LEN];
 } XapiTaskInfo;
+
+typedef struct
+{
+    UINT64 cpu_total_ticks;
+    UINT64 cpu_busy_ticks;
+    UINT64 cpu_count;
+    UINT64 memory_total_bytes;
+    UINT64 memory_free_bytes;
+    UINT64 timestamp_ns;
+} XapiSystemStats;
 
 // P4.4
 #define XAPI_SET_MSH_PROCOR 7405

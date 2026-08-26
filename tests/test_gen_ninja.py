@@ -215,5 +215,37 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("graphics/hankaku.o", self.clear_text)
 
 
+class TaskManagerPerformanceTests(unittest.TestCase):
+    def test_system_stats_abi_is_synced_across_kernel_and_user_headers(self) -> None:
+        root_header = (ROOT / "include/syscall/pxapi.h").read_text(encoding="utf-8")
+        provider_header = (ROOT / "OpenXJ380/include/syscall/pxapi.h").read_text(encoding="utf-8")
+        user_header = (ROOT / "user/xapi/include/libsys.h").read_text(encoding="utf-8")
+        for header in (root_header, provider_header, user_header):
+            self.assertIn("XAPI_GET_SYSTEM_STATS", header)
+            self.assertIn("cpu_total_ticks", header)
+            self.assertIn("memory_free_bytes", header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS          7472", root_header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS          7472", provider_header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS  7472", user_header)
+
+    def test_system_stats_dispatch_and_scheduler_counters_are_wired(self) -> None:
+        syscall = (ROOT / "special/syscall.cpp").read_text(encoding="utf-8")
+        xtui = (ROOT / "special/xtui.cpp").read_text(encoding="utf-8")
+        scheduler = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text(encoding="utf-8")
+        self.assertIn("case XAPI_GET_SYSTEM_STATS", syscall)
+        self.assertIn("do_xapi_GetSystemStats", xtui)
+        self.assertIn("__atomic_fetch_add(&system_cpu_total_ticks", scheduler)
+        self.assertIn("__atomic_fetch_add(&system_cpu_busy_ticks", scheduler)
+
+    def test_task_manager_has_two_tabs_and_one_minute_sampling_history(self) -> None:
+        taskmgr = (ROOT / "user/taskmgr/taskmgr.cpp").read_text(encoding="utf-8")
+        self.assertIn("PERFORMANCE_TAB", taskmgr)
+        self.assertIn("#define TASKMGR_HISTORY 60", taskmgr)
+        self.assertIn("xapi_GetSystemStats(&stats)", taskmgr)
+        self.assertIn("stats_tick >= 10", taskmgr)
+        self.assertIn("g_have_previous_stats", taskmgr)
+        self.assertIn("g_memory_history", taskmgr)
+
+
 if __name__ == "__main__":
     unittest.main()
