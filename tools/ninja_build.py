@@ -201,6 +201,36 @@ def copy_stardust_examples(root: Path) -> None:
         cp(ROOT / "out/duckchat.elf", root / "apps/builtin")
 
 
+def copy_license_material(root: Path, *, complete: bool) -> None:
+    destination = root / "usr/share/doc/xj380/licenses"
+    mkdir(destination)
+    cp(ROOT / "LICENSE", destination / "LICENSE")
+    cp(ROOT / "LICENSES.md", destination / "LICENSES.md")
+    cp(ROOT / "THIRD_PARTY_NOTICES.md", destination / "THIRD_PARTY_NOTICES.md")
+    for license_file in sorted((ROOT / "licenses").glob("*.txt")):
+        cp(license_file, destination / license_file.name)
+
+    if not complete:
+        return
+
+    external_root = Path(env("COMPLETE_LICENSES", "licenses/complete"))
+    required = ("musl", "gcc-runtime", "glibc-runtime", "busybox", "fastfetch", "xbps", "void-packages")
+    missing = [name for name in required if not (ROOT / external_root / name).is_dir()]
+    if missing:
+        raise RuntimeError(
+            "complete image license material is missing under "
+            f"{external_root}: {', '.join(missing)}; set COMPLETE_LICENSES to the resolved source directory"
+        )
+    for name in required:
+        cp(ROOT / external_root / name, destination / name)
+
+    # Package-manager installs expose their notices below /usr/share/licenses.
+    # Preserve them with the resolved XBPS material instead of flattening them.
+    system_licenses = root / "usr/share/licenses"
+    if system_licenses.is_dir():
+        shell(f'cp -a "{system_licenses}"/. "{destination / "xbps"}"/')
+
+
 def fix_links(root: Path) -> None:
     shell(f'find "{root}" -xtype l -delete')
     shell(
@@ -222,6 +252,7 @@ def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
+    copy_license_material(root, complete=include_linux_compat)
     fix_links(root)
 
 
