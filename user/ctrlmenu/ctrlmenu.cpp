@@ -23,7 +23,7 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         if (cindex == 3 && ctrlmenu_settings_handle_control(hData, lData)) break;
         if (hData <= 1999) { change_setting_apps(hData); }
         else if (hData == 2001) { change_clock_hour_offset(+1); }
-        else if (hData == 2002) { change_clock_hour_offset(23); }
+        else if (hData == 2002) { change_clock_hour_offset(-1); }
         else if (hData == 3000) { change_setting_background(); }
         else if (hData == 5000) { change_settings_language(XJ380_LANGUAGE_ZH_CN); }
         else if (hData == 5001) { change_settings_language(XJ380_LANGUAGE_EN_US); }
@@ -61,7 +61,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     Winfo.sets  = XWIN_FULL_SCR;  
     xapi_CreateWindow(&handle, &Winfo);
     xapi_GetWindowSize(handle, &win_width, &win_height);
-    init_ctrlmenu_background_cache();
     ctrlmenu_settings_init();
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 

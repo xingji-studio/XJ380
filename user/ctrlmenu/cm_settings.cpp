@@ -300,11 +300,6 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     {
         snprintf(buffer, size, "%llux%llu", (unsigned long long)win_width, (unsigned long long)win_height);
     }
-    else if (strcmp(value, "@background") == 0)
-    {
-        char *path = get_background_file_path();
-        if (path != NULL) strncpy(buffer, path, size - 1);
-    }
     else if (strcmp(value, "@current_time") == 0)
     {
         TimeType time;
@@ -320,21 +315,37 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
                      time.tm_hour, time.tm_min);
         }
     }
-    else if (strcmp(value, "@timezone") == 0)
+    else
     {
-        snprintf(buffer, size, "UTC%+d", read_settings_time_offset());
-    }
-    else if (strcmp(value, "@memory_mb") == 0)
-    {
-        strcpy(buffer, about_memory_show_mb ? "1" : "0");
-    }
-    else if (strcmp(value, "@wheel_reverse") == 0)
-    {
-        strcpy(buffer, g_wheel_reverse ? "1" : "0");
-    }
-    else if (strcmp(value, "@language") == 0)
-    {
-        strcpy(buffer, read_settings_language() == XJ380_LANGUAGE_EN_US ? "English" : "中文");
+        const char *name = value + 1;
+        if (strcmp(name, "timezone") == 0)
+        {
+            char setting_value[64];
+            if (read_settings_dynamic_value(name, setting_value, sizeof(setting_value)))
+            {
+                int offset = atoi(setting_value) % 24;
+                if (offset > 12) offset -= 24;
+                snprintf(buffer, size, "UTC%+d", offset);
+            }
+        }
+        else if (strcmp(name, "language") == 0)
+        {
+            strcpy(buffer, read_settings_language() == XJ380_LANGUAGE_EN_US ? "English" : "中文");
+        }
+        else if (strcmp(name, "memory_mb") == 0)
+        {
+            about_memory_show_mb = read_settings_bool(name, about_memory_show_mb);
+            strcpy(buffer, about_memory_show_mb ? "1" : "0");
+        }
+        else if (strcmp(name, "wheel_reverse") == 0)
+        {
+            g_wheel_reverse = read_settings_bool(name, g_wheel_reverse);
+            strcpy(buffer, g_wheel_reverse ? "1" : "0");
+        }
+        else
+        {
+            read_settings_dynamic_value(name, buffer, size);
+        }
     }
     return buffer;
 }
@@ -353,11 +364,17 @@ static int cm_default_app_count()
     char path[256];
     snprintf(path, sizeof(path), "/users/%s/runfile.dat", user.name);
     XFILE *file = xapi_OpenFile(path);
-    if (file == NULL) return 0;
+    if (file == NULL || file->buffer == NULL || file->length < sizeof(RunfileSettings_Item))
+    {
+        if (file != NULL) xapi_CloseFile(file);
+        return 0;
+    }
 
     RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
+    UINT64 available = file->length / sizeof(RunfileSettings_Item);
+    if (available > 1024) available = 1024;
     int count = 0;
-    while (count < 128 && settings->items[count].exname[0] != '\0') count++;
+    while ((UINT64)count < available && count < 128 && settings->items[count].exname[0] != '\0') count++;
     xapi_CloseFile(file);
     return count;
 }
@@ -430,18 +447,36 @@ static void cm_draw_default_apps(int y)
         return;
     }
 
-    RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
-    for (int i = 0; i < 128 && settings->items[i].exname[0] != '\0'; i++)
+    if (file->buffer == NULL || file->length < sizeof(RunfileSettings_Item))
     {
-        int row_y = y + i * 54;
+        xapi_CloseFile(file);
+        if (cm_fully_visible(y, 30))
+            xapi_DrawText(handle, cm_content_left(), y,
+                          cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."), 11,
+                          0xffffffff);
+        return;
+    }
+
+    RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
+    UINT64 available = file->length / sizeof(RunfileSettings_Item);
+    if (available > 1024) available = 1024;
+    for (UINT64 i = 0; i < available && i < 128 && settings->items[i].exname[0] != '\0'; i++)
+    {
+        int row_y = y + (int)i * 54;
         if (!cm_fully_visible(row_y, 50)) continue;
         cm_draw_card(row_y, 54);
         char extension[16] = ".";
         memcpy(extension + 1, settings->items[i].exname, sizeof(settings->items[i].exname));
         extension[sizeof(settings->items[i].exname) + 1] = '\0';
+        char describe[sizeof(settings->items[i].describe)];
+        char runpath[sizeof(settings->items[i].runpath)];
+        memcpy(describe, settings->items[i].describe, sizeof(describe));
+        memcpy(runpath, settings->items[i].runpath, sizeof(runpath));
+        describe[sizeof(describe) - 1] = '\0';
+        runpath[sizeof(runpath) - 1] = '\0';
         xapi_DrawText(handle, cm_content_left() + 14, row_y + 7, extension, 11, 0xffffffff);
-        xapi_DrawText(handle, cm_content_left() + 112, row_y + 7, settings->items[i].describe, 11, 0xc8f7ffff);
-        xapi_DrawText(handle, cm_content_left() + 14, row_y + 28, settings->items[i].runpath, 9, 0xb8d8e8ff);
+        xapi_DrawText(handle, cm_content_left() + 112, row_y + 7, describe, 11, 0xc8f7ffff);
+        xapi_DrawText(handle, cm_content_left() + 14, row_y + 28, runpath, 9, 0xb8d8e8ff);
         UINT64 id = CM_APP_BUTTON_BASE + i;
         xapi_Button(handle, id, cm_content_right() - 82, row_y + 11, cm_text((char *)"更改^Change"));
         cm_remember_control(id, 0);
@@ -651,17 +686,30 @@ void draw_setting()
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
-    if (strcmp(action, "toggle_memory_unit") == 0) about_memory_show_mb = !about_memory_show_mb;
+    if (strcmp(action, "toggle_memory_unit") == 0)
+    {
+        about_memory_show_mb = !read_settings_bool("memory_mb", about_memory_show_mb);
+        change_settings_bool("memory_mb", about_memory_show_mb);
+    }
     else if (strcmp(action, "edit_background") == 0)
     {
         change_setting_background();
         return;
     }
+    else if (strcmp(action, "edit_ctrlmenu_background") == 0)
+    {
+        change_setting_ctrlmenu_background();
+        return;
+    }
     else if (strcmp(action, "timezone_plus") == 0) change_clock_hour_offset(+1);
-    else if (strcmp(action, "timezone_minus") == 0) change_clock_hour_offset(23);
+    else if (strcmp(action, "timezone_minus") == 0) change_clock_hour_offset(-1);
     else if (strcmp(action, "language_zh") == 0) change_settings_language(XJ380_LANGUAGE_ZH_CN);
     else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
-    else if (strcmp(action, "toggle_wheel_reverse") == 0) g_wheel_reverse = !g_wheel_reverse;
+    else if (strcmp(action, "toggle_wheel_reverse") == 0)
+    {
+        g_wheel_reverse = !read_settings_bool("wheel_reverse", g_wheel_reverse);
+        change_settings_bool("wheel_reverse", g_wheel_reverse);
+    }
     draw_background_body();
 }
 
@@ -695,12 +743,27 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
     if (item_index < 0 || item_index >= g_item_count) return false;
 
     CmSettingItem *item = &g_items[item_index];
+    if (item->type == CM_ITEM_SWITCH && item->fields[2] != NULL && item->fields[2][0] == '@')
+    {
+        const char *name = item->fields[2] + 1;
+        bool value = data != 0;
+        change_settings_bool(name, value);
+        if (strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
+        else if (strcmp(name, "wheel_reverse") == 0) g_wheel_reverse = value;
+        draw_background_body();
+        return true;
+    }
     if (item->type == CM_ITEM_INPUT && item->input_id != 0)
     {
         xapi_GetTextInputBox(item->input_id, item->input_buffer);
         if (item->fields[3] != NULL && strcmp(item->fields[3], "edit_background") == 0)
         {
             set_background_file_path(item->input_buffer);
+            return true;
+        }
+        if (item->fields[3] != NULL && strcmp(item->fields[3], "edit_ctrlmenu_background") == 0)
+        {
+            set_ctrlmenu_background_file_path(item->input_buffer);
             return true;
         }
     }

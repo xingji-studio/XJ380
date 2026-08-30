@@ -5,7 +5,7 @@
 # input|文字|值|按钮文字|action
 # switch|文字|说明|状态值|action
 # divider；space|像素；dynamic|default_apps 或 network_status
-# 以 @ 开头的值由 ctrlmenu 的动态值注册表提供。
+# 以 @ 开头的值先由 ctrlmenu 的动态值注册表解析；设置项未命中时从 /users/<用户名>/settings.json 读取同名键。
 # 可显示文字支持 中文^English 双语格式。
 
 page|system|系统^System
@@ -38,6 +38,10 @@ h2|桌面背景^Desktop Background
 h3|壁纸文件^Wallpaper File
 input|文件路径^File Path|@background|更改^Change|edit_background
 text|输入系统内可读取的图片绝对路径，确认后桌面会使用新壁纸。^Enter an absolute path to a readable image. The desktop will use it after confirmation.
+h2|控制中心和登录背景^Control Center and Login Background
+h3|背景文件^Background File
+input|文件路径^File Path|@ctrlmenu_background|更改^Change|edit_ctrlmenu_background
+text|输入系统内可读取的图片绝对路径，确认后控制中心和登录界面会使用新背景。^Enter an absolute path to a readable image. The Control Center and login screen will use it after confirmation.
 
 page|apps|应用^Apps
 h1|应用^Apps
