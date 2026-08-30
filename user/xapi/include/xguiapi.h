@@ -296,6 +296,13 @@ void xapi_WriteBufferA(
 	XCOLORA*  	buffer
 );
 
+UINT64 xapi_CaptureScreen(
+    XCOLORA *buffer,
+    UINT64   pixel_capacity,
+    UINT32  *width,
+    UINT32  *height
+);
+
 void xapi_RefreshWindow(
 	HDLE		handle
 );

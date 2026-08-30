@@ -263,6 +263,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 #define XAPI_GET_SYSTEM_STATS          7472
+#define XAPI_CAPTURE_SCREEN            7473
 
 // 4-1
 #define XWIN_NORMAL				0
@@ -288,6 +289,7 @@ typedef struct
     uint64_t thread_count;
     uint64_t window_count;
     uint64_t memory_bytes;
+    uint64_t cpu_runtime_ticks;
     uint32_t process_status;
     uint32_t thread_status;
     char     process_name[XAPI_TASK_NAME_LEN];
@@ -331,6 +333,7 @@ void do_xapi_ReadBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width,
 void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
+uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height);
 int do_xapi_RefreshWindow(uint64_t handle);
 int do_xapi_SetMsgProc(uint64_t handle, uint64_t func);
 void do_xapi_GetSystemVersion(uint64_t str);

@@ -11,19 +11,25 @@
 #define TASKMGR_TAB_H 28
 #define TASKMGR_HISTORY 60
 
-#define COLOR_BG        0xf4f6f8ff
-#define COLOR_HEADER    0x203040ff
-#define COLOR_PANEL     0xffffffff
-#define COLOR_LINE      0xd7dde4ff
-#define COLOR_TEXT      0x14202bff
-#define COLOR_MUTED     0x667381ff
-#define COLOR_SELECTED  0xdbeafeff
-#define COLOR_DANGER    0xb42318ff
-#define COLOR_PRIMARY   0x1f6febff
-#define COLOR_DISABLED  0xa9b2bdff
-#define COLOR_CPU       0x1f6febff
-#define COLOR_MEMORY    0x1f9d55ff
-#define COLOR_GRID      0xe7ebf0ff
+#define COLOR_BG          0xf4f6f8ff
+#define COLOR_HEADER      0x203040ff
+#define COLOR_PANEL       0xffffffff
+#define COLOR_LINE        0xd7dde4ff
+#define COLOR_TEXT        0x14202bff
+#define COLOR_MUTED       0x667381ff
+#define COLOR_SELECTED    0xdbeafeff
+#define COLOR_DANGER      0xb42318ff
+#define COLOR_PRIMARY     0x1f6febff
+#define COLOR_DISABLED    0xa9b2bdff
+#define COLOR_CPU         0x1f6febff
+#define COLOR_MEMORY      0x1f9d55ff
+#define COLOR_CPU_FILL    0xe8f1ffff
+#define COLOR_MEMORY_FILL 0xe5f7ecff
+#define COLOR_GRID        0xe7ebf0ff
+#define COLOR_USAGE_TRACK 0xedf1f4ff
+#define COLOR_CPU_BAR     0xcfe2ffff
+#define COLOR_MEMORY_BAR  0xd5f0e0ff
+#define COLOR_USAGE_HIGH  0xfbd5d2ff
 
 enum TaskMgrTab
 {
@@ -31,9 +37,24 @@ enum TaskMgrTab
     PERFORMANCE_TAB = 1
 };
 
+enum TaskSortMode
+{
+    TASK_SORT_NONE = 0,
+    TASK_SORT_CPU_DESC,
+    TASK_SORT_CPU_ASC,
+    TASK_SORT_MEMORY_DESC,
+    TASK_SORT_MEMORY_ASC
+};
+
 static HDLE          g_window;
 static XapiTaskInfo  g_tasks[TASKMGR_MAX_TASKS];
+static XapiTaskInfo  g_previous_tasks[TASKMGR_MAX_TASKS];
 static UINT64        g_task_count = 0;
+static UINT64        g_previous_task_count = 0;
+static UINT64        g_previous_total_ticks = 0;
+static UINT64        g_task_cpu_percent[TASKMGR_MAX_TASKS];
+static bool          g_have_task_cpu_baseline = false;
+static TaskSortMode  g_sort_mode = TASK_SORT_NONE;
 static int           g_scroll_top = 0;
 static int           g_selected_index = -1;
 static UINT64        g_selected_pid = 0;
@@ -53,6 +74,9 @@ static UINT64         g_memory_history[TASKMGR_HISTORY];
 static int             g_history_count = 0;
 static UINT64         g_last_cpu_percent = 0;
 static UINT64         g_last_memory_percent = 0;
+
+static UINT64 clamp_percent(UINT64 value);
+static void update_task_cpu_usage(UINT64 total_ticks);
 
 static char *taskmgr_tr(const char *zh_cn, const char *en_us)
 {
@@ -124,12 +148,81 @@ static void restore_selection()
     }
 }
 
+static int find_previous_task(const XapiTaskInfo *task)
+{
+    for (int i = 0; i < (int)g_previous_task_count; ++i)
+    {
+        if (g_previous_tasks[i].pid == task->pid) return i;
+    }
+    return -1;
+}
+
+static bool task_sort_should_swap(int first, int second)
+{
+    switch (g_sort_mode)
+    {
+    case TASK_SORT_CPU_DESC: return g_task_cpu_percent[second] > g_task_cpu_percent[first];
+    case TASK_SORT_CPU_ASC: return g_task_cpu_percent[second] < g_task_cpu_percent[first];
+    case TASK_SORT_MEMORY_DESC: return g_tasks[second].memory_bytes > g_tasks[first].memory_bytes;
+    case TASK_SORT_MEMORY_ASC: return g_tasks[second].memory_bytes < g_tasks[first].memory_bytes;
+    default: return false;
+    }
+}
+
+static void sort_tasks()
+{
+    if (g_sort_mode == TASK_SORT_NONE) return;
+
+    for (int i = 0; i < (int)g_task_count; ++i)
+    {
+        for (int j = i + 1; j < (int)g_task_count; ++j)
+        {
+            if (!task_sort_should_swap(i, j)) continue;
+            XapiTaskInfo task = g_tasks[i];
+            g_tasks[i] = g_tasks[j];
+            g_tasks[j] = task;
+            UINT64 percent = g_task_cpu_percent[i];
+            g_task_cpu_percent[i] = g_task_cpu_percent[j];
+            g_task_cpu_percent[j] = percent;
+        }
+    }
+}
+
+static void update_task_cpu_usage(UINT64 total_ticks)
+{
+    UINT64 total_delta = 0;
+    if (g_have_task_cpu_baseline && total_ticks >= g_previous_total_ticks)
+        total_delta = total_ticks - g_previous_total_ticks;
+
+    for (int i = 0; i < (int)g_task_count; ++i)
+    {
+        g_task_cpu_percent[i] = 0;
+        int previous = find_previous_task(&g_tasks[i]);
+        if (total_delta == 0 || previous < 0 ||
+            g_tasks[i].cpu_runtime_ticks < g_previous_tasks[previous].cpu_runtime_ticks)
+            continue;
+
+        UINT64 runtime_delta = g_tasks[i].cpu_runtime_ticks - g_previous_tasks[previous].cpu_runtime_ticks;
+        g_task_cpu_percent[i] = clamp_percent((runtime_delta * 100 + total_delta / 2) / total_delta);
+    }
+
+    memcpy(g_previous_tasks, g_tasks, sizeof(XapiTaskInfo) * g_task_count);
+    g_previous_task_count = g_task_count;
+    g_previous_total_ticks = total_ticks;
+    g_have_task_cpu_baseline = true;
+    sort_tasks();
+}
+
 static void load_tasks()
 {
     remember_selection();
     memset(g_tasks, 0, sizeof(g_tasks));
     g_task_count = xapi_GetTaskList(g_tasks, TASKMGR_MAX_TASKS);
     if (g_task_count > TASKMGR_MAX_TASKS) g_task_count = TASKMGR_MAX_TASKS;
+    XapiSystemStats stats;
+    memset(&stats, 0, sizeof(stats));
+    UINT64 total_ticks = xapi_GetSystemStats(&stats) == 0 ? stats.cpu_total_ticks : g_previous_total_ticks;
+    update_task_cpu_usage(total_ticks);
     restore_selection();
     clamp_scroll();
 }
@@ -150,6 +243,28 @@ static void draw_button(int x1, int y1, int x2, int y2, const char *text, UINT32
 static UINT64 clamp_percent(UINT64 value)
 {
     return value > 100 ? 100 : value;
+}
+
+static UINT64 task_memory_percent(const XapiTaskInfo *task)
+{
+    if (!g_stats_valid || g_stats.memory_total_bytes == 0) return 0;
+    return clamp_percent((task->memory_bytes * 100 + g_stats.memory_total_bytes / 2) /
+                         g_stats.memory_total_bytes);
+}
+
+static void draw_usage_bar(int left, int right, int y, UINT64 percent, UINT32 color)
+{
+    if (right <= left) return;
+    percent = clamp_percent(percent);
+    int top = y + 3;
+    int bottom = y + TASKMGR_ROW_H - 4;
+    xapi_DrawRect(g_window, left, top, right, bottom, COLOR_USAGE_TRACK, true);
+    if (percent == 0) return;
+
+    int fill_right = left + (right - left) * (int)percent / 100;
+    if (fill_right == left) ++fill_right;
+    xapi_DrawRect(g_window, left, top, fill_right, bottom,
+                  percent >= 80 ? COLOR_USAGE_HIGH : color, true);
 }
 
 static void append_history(UINT64 *history, UINT64 value)
@@ -204,7 +319,7 @@ static void sample_system_stats()
 }
 
 static void draw_metric_chart(int x, int y, int width, int height, const char *title, const char *unit,
-                              const UINT64 *history, UINT32 color)
+                              const UINT64 *history, UINT32 color, UINT32 fill_color)
 {
     const int left = x + 34;
     const int right = x + width - 10;
@@ -213,6 +328,19 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
     xapi_DrawSWText(g_window, x + 10, y + 7, (char *)title, COLOR_TEXT);
     xapi_DrawSWText(g_window, right - 32, y + 7, (char *)unit, COLOR_MUTED);
     xapi_DrawRect(g_window, left, top, right, bottom, COLOR_PANEL, true);
+    if (g_stats_valid && g_history_count > 0)
+    {
+        for (int i = 0; i < g_history_count; ++i)
+        {
+            int bar_left = left + (right - left) * i / (TASKMGR_HISTORY - 1);
+            int bar_right = i + 1 < TASKMGR_HISTORY
+                                ? left + (right - left) * (i + 1) / (TASKMGR_HISTORY - 1) - 1
+                                : right - 1;
+            int bar_top = bottom - (bottom - top) * (int)clamp_percent(history[i]) / 100;
+            if (bar_right < bar_left) bar_right = bar_left;
+            xapi_DrawRect(g_window, bar_left, bar_top, bar_right, bottom - 1, fill_color, true);
+        }
+    }
     xapi_DrawRect(g_window, left, top, right, bottom, COLOR_LINE, false);
     for (int level = 0; level <= 2; ++level)
     {
@@ -222,15 +350,40 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
     xapi_DrawSWText(g_window, x + 5, top - 4, (char *)"100", COLOR_MUTED);
     xapi_DrawSWText(g_window, x + 12, (top + bottom) / 2 - 4, (char *)"50", COLOR_MUTED);
     xapi_DrawSWText(g_window, x + 18, bottom - 4, (char *)"0", COLOR_MUTED);
-    if (!g_stats_valid || g_history_count < 2) return;
+    if (!g_stats_valid || g_history_count == 0) return;
 
-    for (int i = 1; i < g_history_count; ++i)
+    if (g_history_count >= 2)
     {
-        int x1 = left + (right - left) * (i - 1) / (TASKMGR_HISTORY - 1);
-        int x2 = left + (right - left) * i / (TASKMGR_HISTORY - 1);
-        int y1 = bottom - (bottom - top) * (int)clamp_percent(history[i - 1]) / 100;
-        int y2 = bottom - (bottom - top) * (int)clamp_percent(history[i]) / 100;
-        xapi_DrawLine(g_window, x1, y1, x2, y2, color);
+        for (int i = 1; i < g_history_count; ++i)
+        {
+            int x1 = left + (right - left) * (i - 1) / (TASKMGR_HISTORY - 1);
+            int x2 = left + (right - left) * i / (TASKMGR_HISTORY - 1);
+            int y1 = bottom - (bottom - top) * (int)clamp_percent(history[i - 1]) / 100;
+            int y2 = bottom - (bottom - top) * (int)clamp_percent(history[i]) / 100;
+            xapi_DrawLine(g_window, x1, y1, x2, y2, color);
+        }
+    }
+
+    int latest = g_history_count - 1;
+    int latest_x = left + (right - left) * latest / (TASKMGR_HISTORY - 1);
+    int latest_y = bottom - (bottom - top) * (int)clamp_percent(history[latest]) / 100;
+    int marker_x = latest_x;
+    int marker_y = latest_y;
+    if (marker_x < left + 3) marker_x = left + 3;
+    if (marker_x > right - 3) marker_x = right - 3;
+    if (marker_y < top + 3) marker_y = top + 3;
+    if (marker_y > bottom - 3) marker_y = bottom - 3;
+    xapi_DrawRect(g_window, marker_x - 3, marker_y - 3, marker_x + 3, marker_y + 3, COLOR_PANEL, true);
+    xapi_DrawRect(g_window, marker_x - 2, marker_y - 2, marker_x + 2, marker_y + 2, color, true);
+
+    if (right - left >= 160)
+    {
+        if (g_history_count == TASKMGR_HISTORY)
+            xapi_DrawSWText(g_window, left, bottom + 7, taskmgr_tr("60 秒前", "60s ago"), COLOR_MUTED);
+        int now_x = latest_x - 8;
+        if (now_x < left) now_x = left;
+        if (now_x > right - 28) now_x = right - 28;
+        xapi_DrawSWText(g_window, now_x, bottom + 7, taskmgr_tr("现在", "Now"), COLOR_MUTED);
     }
 }
 
@@ -285,9 +438,10 @@ static void render_performance()
                         COLOR_MUTED);
         return;
     }
-    draw_metric_chart(28, 146, chart_width, chart_height, taskmgr_tr("CPU", "CPU"), "%", g_cpu_history, COLOR_CPU);
+    draw_metric_chart(28, 146, chart_width, chart_height, taskmgr_tr("CPU", "CPU"), "%", g_cpu_history, COLOR_CPU,
+                      COLOR_CPU_FILL);
     draw_metric_chart(28, 156 + chart_height, chart_width, chart_height, taskmgr_tr("内存", "Memory"), "%",
-                      g_memory_history, COLOR_MEMORY);
+                      g_memory_history, COLOR_MEMORY, COLOR_MEMORY_FILL);
 }
 
 static void draw_task_row(int row, int task_index)
@@ -302,7 +456,8 @@ static void draw_task_row(int row, int task_index)
     char pid[16], tid[16], cpu[16], wins[16], mem[24], threads[16];
     uint64_to_string(task->pid, pid, sizeof(pid));
     uint64_to_string(task->tid, tid, sizeof(tid));
-    uint64_to_string(task->cpu_id, cpu, sizeof(cpu));
+    uint64_to_string(g_task_cpu_percent[task_index], cpu, sizeof(cpu));
+    strcat(cpu, "%");
     uint64_to_string(task->window_count, wins, sizeof(wins));
     uint64_to_string(task->thread_count, threads, sizeof(threads));
 
@@ -319,6 +474,10 @@ static void draw_task_row(int row, int task_index)
         strcat(mem, "K");
     }
 
+    UINT64 memory_percent = task_memory_percent(task);
+    draw_usage_bar(746, 804, y, memory_percent, COLOR_MEMORY_BAR);
+    draw_usage_bar(806, 840, y, g_task_cpu_percent[task_index], COLOR_CPU_BAR);
+
     xapi_DrawSWText(g_window, 26, y + 5, pid, COLOR_TEXT);
     xapi_DrawSWText(g_window, 72, y + 5, tid, COLOR_TEXT);
     xapi_DrawSWText(g_window, 122, y + 5, task->process_name, COLOR_TEXT);
@@ -329,7 +488,7 @@ static void draw_task_row(int row, int task_index)
     xapi_DrawSWText(g_window, 642, y + 5, threads, COLOR_TEXT);
     xapi_DrawSWText(g_window, 702, y + 5, wins, COLOR_TEXT);
     xapi_DrawSWText(g_window, 754, y + 5, mem, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 816, y + 5, cpu, COLOR_MUTED);
+    xapi_DrawSWText(g_window, 808, y + 5, cpu, COLOR_TEXT);
 
     xapi_DrawLine(g_window, 18, y + TASKMGR_ROW_H - 1, (UINT32)g_width - 18, y + TASKMGR_ROW_H - 1, COLOR_LINE);
 }
@@ -387,8 +546,14 @@ static void render()
     xapi_DrawSWText(g_window, 578, 110, taskmgr_tr("层级", "Level"), COLOR_MUTED);
     xapi_DrawSWText(g_window, 642, 110, taskmgr_tr("线程", "Th"), COLOR_MUTED);
     xapi_DrawSWText(g_window, 702, 110, taskmgr_tr("窗口", "Win"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 754, 110, taskmgr_tr("内存", "Memory"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 816, 110, (char *)"CPU", COLOR_MUTED);
+    xapi_DrawSWText(g_window, 746, 110, taskmgr_tr("内存", "Memory"), COLOR_MUTED);
+    if (g_sort_mode == TASK_SORT_MEMORY_DESC || g_sort_mode == TASK_SORT_MEMORY_ASC)
+        xapi_DrawSWText(g_window, 796, 110,
+                        g_sort_mode == TASK_SORT_MEMORY_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);
+    xapi_DrawSWText(g_window, 808, 110, (char *)"CPU%", COLOR_MUTED);
+    if (g_sort_mode == TASK_SORT_CPU_DESC || g_sort_mode == TASK_SORT_CPU_ASC)
+        xapi_DrawSWText(g_window, 798, 110,
+                        g_sort_mode == TASK_SORT_CPU_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);
     xapi_DrawLine(g_window, 18, 125, (UINT32)g_width - 18, 125, COLOR_LINE);
 
     int visible_rows = ((int)g_height - TASKMGR_TABLE_Y - 56) / TASKMGR_ROW_H;
@@ -470,6 +635,34 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         else if (g_tab == TASKS_TAB && in_rect(hData, lData, (int)g_width - 144, 16, (int)g_width - 24, 42))
         {
             end_selected_process();
+        }
+        else if (g_tab == TASKS_TAB && in_rect(hData, lData, 742, 102, 805, 125))
+        {
+            if (g_sort_mode == TASK_SORT_MEMORY_DESC) g_sort_mode = TASK_SORT_MEMORY_ASC;
+            else if (g_sort_mode == TASK_SORT_MEMORY_ASC) g_sort_mode = TASK_SORT_NONE;
+            else g_sort_mode = TASK_SORT_MEMORY_DESC;
+            load_tasks();
+            if (g_sort_mode == TASK_SORT_MEMORY_DESC)
+                set_status_text("已按内存占用降序排列。", "Sorted by memory usage descending.");
+            else if (g_sort_mode == TASK_SORT_MEMORY_ASC)
+                set_status_text("已按内存占用升序排列。", "Sorted by memory usage ascending.");
+            else
+                set_status_text("已恢复任务顺序。", "Restored task order.");
+            g_need_redraw = true;
+        }
+        else if (g_tab == TASKS_TAB && in_rect(hData, lData, 806, 102, (int)g_width - 18, 125))
+        {
+            if (g_sort_mode == TASK_SORT_CPU_DESC) g_sort_mode = TASK_SORT_CPU_ASC;
+            else if (g_sort_mode == TASK_SORT_CPU_ASC) g_sort_mode = TASK_SORT_NONE;
+            else g_sort_mode = TASK_SORT_CPU_DESC;
+            load_tasks();
+            if (g_sort_mode == TASK_SORT_CPU_DESC)
+                set_status_text("已按 CPU 占用降序排列。", "Sorted by CPU usage descending.");
+            else if (g_sort_mode == TASK_SORT_CPU_ASC)
+                set_status_text("已按 CPU 占用升序排列。", "Sorted by CPU usage ascending.");
+            else
+                set_status_text("已恢复任务顺序。", "Restored task order.");
+            g_need_redraw = true;
         }
         else if (g_tab == TASKS_TAB && lData >= TASKMGR_TABLE_Y && lData < g_height - 48)
         {

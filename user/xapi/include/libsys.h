@@ -283,6 +283,7 @@ typedef void (*XApiNotifyPrcor)(UINT64 notification_id, UINT64 action_id);
 #define XAPI_DRAW_FA        7447
 
 #define XAPI_LOAD_PICTURE   7463
+#define XAPI_CAPTURE_SCREEN 7473
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -296,6 +297,7 @@ typedef struct
     UINT64 thread_count;
     UINT64 window_count;
     UINT64 memory_bytes;
+    UINT64 cpu_runtime_ticks;
     UINT32 process_status;
     UINT32 thread_status;
     char   process_name[XAPI_TASK_NAME_LEN];
