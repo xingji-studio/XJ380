@@ -4,6 +4,7 @@
 
 #include <litehtml.h>
 #include <litehtml/url.h>
+#include "../../include/xapi_json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -55,12 +56,6 @@ constexpr std::uint32_t COLOR_BUTTON = 0x244766ff;
 constexpr std::uint32_t COLOR_BUTTON_DISABLED = 0x50667aff;
 constexpr std::uint32_t COLOR_HIGHLIGHT = 0xffe08aff;
 
-struct BrowserXFile
-{
-    unsigned long long length;
-    void              *buffer;
-};
-
 struct BrowserUserInfo
 {
     char name[64];
@@ -68,8 +63,7 @@ struct BrowserUserInfo
 };
 
 extern "C" {
-BrowserXFile *xapi_OpenFile(WSTR path);
-void          xapi_CloseFile(BrowserXFile *file);
+int           open(const char *path, int flags, ...);
 void          xapi_GetCurrentUser(BrowserUserInfo *user_info);
 }
 
@@ -89,23 +83,38 @@ static int browser_read_language()
     }
 
     char path[256];
-    std::snprintf(path, sizeof(path), "/users/%s/settings.dat", user.name);
+    std::snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
 
-    BrowserXFile *file = xapi_OpenFile(path);
-    if (file == nullptr || file->buffer == nullptr) {
-        if (file != nullptr) {
-            xapi_CloseFile(file);
-        }
+    int fd = open(path, 0);
+    if (fd < 0) {
         return XJ380_LANGUAGE_ZH_CN;
     }
 
     int language = XJ380_LANGUAGE_ZH_CN;
-    if (file->length >= sizeof(SettingsDataFileFormat)) {
-        const SettingsDataFileFormat *settings = static_cast<const SettingsDataFileFormat *>(file->buffer);
-        language = settings->Language;
+    char *json_text = static_cast<char *>(std::malloc(65536));
+    if (json_text != nullptr) {
+        std::size_t json_length = 0;
+        while (json_length < 65535) {
+            int got = read(fd, json_text + json_length, 65535 - json_length);
+            if (got <= 0) break;
+            json_length += static_cast<std::size_t>(got);
+        }
+        json_text[json_length] = '\0';
+        if (json_length > 0) {
+            xapi_JsonDocument document{};
+            if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != nullptr &&
+                document.root->type == XAPI_JSON_VALUE_OBJECT) {
+                xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "language");
+                if (value != nullptr && value->type == XAPI_JSON_VALUE_NUMBER) {
+                    language = static_cast<int>(value->as.numberValue);
+                }
+            }
+            xapi_freeJsonDocument(&document);
+        }
+        std::free(json_text);
     }
 
-    xapi_CloseFile(file);
+    close(fd);
     return browser_normalize_language(language);
 }
 

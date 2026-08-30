@@ -1,6 +1,9 @@
 #include <x3api.h>
+#include <xapi_json.h>
+#include <fcntl.h>
 #include <libsys.h>
 #include <krlibc.h>
+#include <unistd.h>
 #include "cm_proto.h"
 #include "../../kernel/build_settings.h"
 
@@ -14,6 +17,9 @@ static int g_ctrlmenu_language = XJ380_LANGUAGE_ZH_CN;
 static XCOLORA *ctrlmenu_background_cache = NULL;
 static UINT64   ctrlmenu_background_width = 0;
 static UINT64   ctrlmenu_background_height = 0;
+static char     ctrlmenu_background_path[256];
+static const char *CTRLMENU_CONFIG_BACKGROUND = "/system/resources/image/background3.png";
+static const char *CTRLMENU_FALLBACK_BACKGROUND = "/system/resources/image/background3.png";
 
 static const char *wdaystr_table_zh[7] = {
     "星期日",
@@ -37,6 +43,22 @@ static const char *wdaystr_table_en[7] = {
 
 static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2);
 
+static bool draw_ctrlmenu_background_image(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return false;
+
+    UINT32 image_width = 0;
+    UINT32 image_height = 0;
+    xapi_GetPicSize(&image_width, &image_height, (char *)path);
+    if (image_width == 0 || image_height == 0) return false;
+
+    // Use the same compositor path as the desktop.  The old LoadPicture /
+    // WriteBufferA cache bypassed picture blending and could show a different
+    // result for the same configured image.
+    xapi_DrawPicture(handle, 0, 0, (UINT32)win_width, (UINT32)win_height, (char *)path);
+    return true;
+}
+
 static char *cm_tr(const char *zh_cn, const char *en_us)
 {
     return xj380_tr_lang(g_ctrlmenu_language, zh_cn, en_us);
@@ -45,8 +67,13 @@ static char *cm_tr(const char *zh_cn, const char *en_us)
 void init_ctrlmenu_background_cache()
 {
     if (win_width == 0 || win_height == 0) return;
+
+    char requested_path[sizeof(ctrlmenu_background_path)];
+    memset(requested_path, 0, sizeof(requested_path));
+    strncpy(requested_path, get_ctrlmenu_background_file_path(), sizeof(requested_path) - 1);
+
     if (ctrlmenu_background_cache != NULL && ctrlmenu_background_width == win_width &&
-        ctrlmenu_background_height == win_height)
+        ctrlmenu_background_height == win_height && strcmp(ctrlmenu_background_path, requested_path) == 0)
         return;
 
     if (ctrlmenu_background_cache != NULL)
@@ -61,18 +88,33 @@ void init_ctrlmenu_background_cache()
     ctrlmenu_background_cache = (XCOLORA *)malloc(pixel_count * sizeof(XCOLORA));
     if (ctrlmenu_background_cache == NULL) return;
 
-    if (!xapi_LoadPicture(ctrlmenu_background_cache, (UINT32)win_width, (UINT32)win_height,
-                          (char *)"/system/resources/image/background3.png"))
+    bool loaded = xapi_LoadPicture(ctrlmenu_background_cache, (UINT32)win_width, (UINT32)win_height,
+                                   (char *)requested_path);
+    if (!loaded && strcmp(requested_path, CTRLMENU_CONFIG_BACKGROUND) != 0)
+    {
+        loaded = xapi_LoadPicture(ctrlmenu_background_cache, (UINT32)win_width, (UINT32)win_height,
+                                  (char *)CTRLMENU_CONFIG_BACKGROUND);
+    }
+    if (!loaded)
+    {
+        loaded = xapi_LoadPicture(ctrlmenu_background_cache, (UINT32)win_width, (UINT32)win_height,
+                                  (char *)CTRLMENU_FALLBACK_BACKGROUND);
+    }
+
+    if (!loaded)
     {
         free(ctrlmenu_background_cache);
         ctrlmenu_background_cache = NULL;
         ctrlmenu_background_width = 0;
         ctrlmenu_background_height = 0;
+        ctrlmenu_background_path[0] = '\0';
         return;
     }
 
     ctrlmenu_background_width = win_width;
     ctrlmenu_background_height = win_height;
+    strncpy(ctrlmenu_background_path, requested_path, sizeof(ctrlmenu_background_path) - 1);
+    ctrlmenu_background_path[sizeof(ctrlmenu_background_path) - 1] = '\0';
 }
 
 static const UINT32 CTRLMENU_BLUE        = 0x00a2e8ff;
@@ -338,16 +380,13 @@ static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 
 {
     if (dont_refresh) return;
     g_ctrlmenu_language = read_settings_language();
-
-    xapi_DrawRect(handle, 0, 0, win_width - 1, win_height - 1, 0x4d4d4dea, true);
-    if (ctrlmenu_background_cache != NULL && ctrlmenu_background_width == win_width &&
-        ctrlmenu_background_height == win_height)
+    about_memory_show_mb = read_settings_bool("memory_mb", about_memory_show_mb);
+    const char *background_path = get_ctrlmenu_background_file_path();
+    if (!draw_ctrlmenu_background_image(background_path) &&
+        (background_path == NULL || strcmp(background_path, CTRLMENU_CONFIG_BACKGROUND) != 0) &&
+        !draw_ctrlmenu_background_image(CTRLMENU_CONFIG_BACKGROUND))
     {
-        xapi_WriteBufferA(handle, 0, 0, (UINT32)win_width, (UINT32)win_height, ctrlmenu_background_cache);
-    }
-    else
-    {
-        xapi_DrawPicture(handle, 0, 0, win_width, win_height, "/system/resources/image/background3.png");
+        draw_ctrlmenu_background_image(CTRLMENU_FALLBACK_BACKGROUND);
     }
     xapi_DrawText(handle, 30, 18, cm_tr("控制中心", "Control Center"), 40, 0xffffffff);
     xapi_DrawRect(handle, 0, 116, win_width - 1, 120, 0x00a2e8ff, true);
@@ -568,6 +607,7 @@ enum CtrlmenuInputTarget
     CM_INPUT_NONE,
     CM_INPUT_DEFAULT_APP,
     CM_INPUT_BACKGROUND,
+    CM_INPUT_CTRL_BACKGROUND,
 };
 
 static char                charbox_buffer[256];
@@ -654,71 +694,448 @@ void delete_input_box(bool save)
     {
         if (target == CM_INPUT_DEFAULT_APP) save_default_app_path(default_app_id, charbox_buffer);
         else if (target == CM_INPUT_BACKGROUND) set_background_file_path(charbox_buffer);
+        else if (target == CM_INPUT_CTRL_BACKGROUND) set_ctrlmenu_background_file_path(charbox_buffer);
     }
 
     dont_refresh = false;
     draw_background_body();
 }
 
+enum CmJsonSettingType
+{
+    CM_JSON_STRING,
+    CM_JSON_NUMBER,
+    CM_JSON_BOOL,
+};
+
+struct CmJsonSetting
+{
+    char               key[64];
+    CmJsonSettingType  type;
+    char               string_value[512];
+    double             number_value;
+    bool               bool_value;
+};
+
+static const char *CM_SETTINGS_JSON_SUFFIX = "/settings.json";
+static const char *CM_LEGACY_SETTINGS_SUFFIX = "/settings.dat";
+static const int   CM_MAX_JSON_SETTINGS = 128;
+static CmJsonSetting g_json_settings[CM_MAX_JSON_SETTINGS];
+static int            g_json_setting_count = 0;
+static bool           g_json_settings_loaded = false;
+
 static void make_settings_path(char *path, size_t path_size)
 {
     if (path == NULL || path_size == 0) return;
 
     UserInfo usif;
+    memset(&usif, 0, sizeof(usif));
     xapi_GetCurrentUser(&usif);
 
     memset(path, 0, path_size);
-    snprintf(path, path_size, "/users/%s/settings.dat", usif.name);
+    snprintf(path, path_size, "/users/%s%s", usif.name, CM_SETTINGS_JSON_SUFFIX);
 }
 
-static void default_settings_data(SettingsDataFileFormat *settings)
+static int cm_json_find_setting(const char *name)
 {
-    if (settings == NULL) return;
-    memset(settings, 0, sizeof(SettingsDataFileFormat));
-    strcpy(settings->BackgroundFilePath, "/system/resources/image/background2.png");
-    settings->ClockHourOffset = 8;
-    settings->Language = XJ380_LANGUAGE_ZH_CN;
+    if (name == NULL) return -1;
+    for (int i = 0; i < g_json_setting_count; i++)
+    {
+        if (strcmp(g_json_settings[i].key, name) == 0) return i;
+    }
+    return -1;
 }
 
-static bool load_settings_data(SettingsDataFileFormat *settings)
+static void cm_json_set_default(CmJsonSetting *setting, const char *name)
 {
-    if (settings == NULL) return false;
-    default_settings_data(settings);
+    if (setting == NULL || name == NULL) return;
+    memset(setting, 0, sizeof(*setting));
+    strncpy(setting->key, name, sizeof(setting->key) - 1);
+    if (strcmp(name, "background") == 0)
+    {
+        setting->type = CM_JSON_STRING;
+        strcpy(setting->string_value, "/system/resources/image/background2.png");
+    }
+    else if (strcmp(name, "ctrlmenu_background") == 0)
+    {
+        setting->type = CM_JSON_STRING;
+        strcpy(setting->string_value, "/system/resources/image/background3.png");
+    }
+    else if (strcmp(name, "timezone") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 8;
+    }
+    else if (strcmp(name, "language") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = XJ380_LANGUAGE_ZH_CN;
+    }
+    else
+    {
+        setting->type = CM_JSON_BOOL;
+        setting->bool_value = false;
+    }
+}
+
+static int cm_json_add_setting(const char *name)
+{
+    if (name == NULL || *name == '\0' || g_json_setting_count >= CM_MAX_JSON_SETTINGS) return -1;
+    int index = g_json_setting_count++;
+    cm_json_set_default(&g_json_settings[index], name);
+    return index;
+}
+
+static bool cm_json_save();
+
+static char *cm_read_file(const char *path, size_t *length_out)
+{
+    if (path == NULL || length_out == NULL) return NULL;
+    *length_out = 0;
+
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+
+    const size_t capacity = 65535;
+    char *buffer = (char *)malloc(capacity + 1);
+    if (buffer == NULL)
+    {
+        close(fd);
+        return NULL;
+    }
+
+    size_t length = 0;
+    while (length < capacity)
+    {
+        ssize_t got = read(fd, buffer + length, capacity - length);
+        if (got <= 0) break;
+        length += (size_t)got;
+    }
+    close(fd);
+    buffer[length] = '\0';
+    *length_out = length;
+    return buffer;
+}
+
+static bool cm_json_load()
+{
+    if (g_json_settings_loaded) return true;
+    g_json_settings_loaded = true;
+    g_json_setting_count = 0;
 
     char path[256];
     make_settings_path(path, sizeof(path));
-    XFILE *f = xapi_OpenFile(path);
-    if (!f || f->buffer == NULL)
+    size_t text_length = 0;
+    char *text = cm_read_file(path, &text_length);
+
+    bool json_needs_save = false;
+    if (text != NULL)
     {
-        if (f) xapi_CloseFile(f);
-        return false;
+        xapi_JsonDocument document;
+        memset(&document, 0, sizeof(document));
+        if (xapi_parseJson(text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+            document.root->type == XAPI_JSON_VALUE_OBJECT)
+        {
+            for (xapi_JsonObjectEntry *entry = document.root->as.objectValue; entry != NULL; entry = entry->next)
+            {
+                if (entry->key == NULL || entry->value == NULL || cm_json_find_setting(entry->key) >= 0) continue;
+                int index = cm_json_add_setting(entry->key);
+                if (index < 0) break;
+                CmJsonSetting *setting = &g_json_settings[index];
+                xapi_JsonValue *value = entry->value;
+                if (value->type == XAPI_JSON_VALUE_STRING && value->as.stringValue != NULL)
+                {
+                    setting->type = CM_JSON_STRING;
+                    strncpy(setting->string_value, value->as.stringValue, sizeof(setting->string_value) - 1);
+                }
+                else if (value->type == XAPI_JSON_VALUE_NUMBER)
+                {
+                    setting->type = CM_JSON_NUMBER;
+                    setting->number_value = value->as.numberValue;
+                }
+                else if (value->type == XAPI_JSON_VALUE_BOOL)
+                {
+                    setting->type = CM_JSON_BOOL;
+                    setting->bool_value = value->as.boolValue != 0;
+                }
+            }
+        }
+        xapi_freeJsonDocument(&document);
+        free(text);
     }
 
-    SettingsDataFileFormat loaded;
-    default_settings_data(&loaded);
-    size_t copy_size = f->length < sizeof(loaded) ? (size_t)f->length : sizeof(loaded);
-    if (copy_size > 0) memcpy(&loaded, f->buffer, copy_size);
-    xapi_CloseFile(f);
-
-    loaded.BackgroundFilePath[sizeof(loaded.BackgroundFilePath) - 1] = '\0';
-    if (loaded.BackgroundFilePath[0] != '\0')
+    // Import the legacy binary settings once. JSON values always win; the
+    // binary file only supplies keys that are absent from the JSON object.
+    char legacy_path[256];
+    UserInfo user;
+    memset(&user, 0, sizeof(user));
+    xapi_GetCurrentUser(&user);
+    memset(legacy_path, 0, sizeof(legacy_path));
+    snprintf(legacy_path, sizeof(legacy_path), "/users/%s%s", user.name, CM_LEGACY_SETTINGS_SUFFIX);
+    bool legacy_valid = false;
+    char legacy_background_value[256];
+    memset(legacy_background_value, 0, sizeof(legacy_background_value));
+    size_t legacy_length = 0;
+    char *legacy_buffer = cm_read_file(legacy_path, &legacy_length);
+    if (legacy_buffer != NULL)
     {
-        strcpy(settings->BackgroundFilePath, loaded.BackgroundFilePath);
+        if (legacy_length >= sizeof(SettingsDataFileFormat))
+        {
+            legacy_valid = true;
+            SettingsDataFileFormat *old = (SettingsDataFileFormat *)legacy_buffer;
+            memcpy(legacy_background_value, old->BackgroundFilePath, sizeof(old->BackgroundFilePath));
+            legacy_background_value[sizeof(legacy_background_value) - 1] = '\0';
+            int index = cm_json_find_setting("background");
+            if (index < 0)
+            {
+                index = cm_json_add_setting("background");
+                if (index >= 0)
+                {
+                    g_json_settings[index].type = CM_JSON_STRING;
+                    memset(g_json_settings[index].string_value, 0,
+                           sizeof(g_json_settings[index].string_value));
+                    strncpy(g_json_settings[index].string_value, legacy_background_value,
+                            sizeof(g_json_settings[index].string_value) - 1);
+                    json_needs_save = true;
+                }
+            }
+
+            index = cm_json_find_setting("timezone");
+            if (index < 0)
+            {
+                index = cm_json_add_setting("timezone");
+                if (index >= 0)
+                {
+                    g_json_settings[index].type = CM_JSON_NUMBER;
+                    g_json_settings[index].number_value = old->ClockHourOffset;
+                    json_needs_save = true;
+                }
+            }
+
+            index = cm_json_find_setting("language");
+            if (index < 0)
+            {
+                index = cm_json_add_setting("language");
+                if (index >= 0)
+                {
+                    g_json_settings[index].type = CM_JSON_NUMBER;
+                    g_json_settings[index].number_value = xj380_normalize_language(old->Language);
+                    json_needs_save = true;
+                }
+            }
+        }
+        free(legacy_buffer);
     }
-    settings->ClockHourOffset = loaded.ClockHourOffset;
-    settings->Language = copy_size >= sizeof(SettingsDataFileFormat) ?
-                         xj380_normalize_language(loaded.Language) : XJ380_LANGUAGE_ZH_CN;
+
+    if (legacy_valid && (!json_needs_save || cm_json_save())) xapi_DeleteFile(legacy_path);
     return true;
 }
 
-static void save_settings_data(const SettingsDataFileFormat *settings)
+static void cm_json_escape_string(const char *value, char *buffer, size_t size)
 {
-    if (settings == NULL) return;
+    size_t position = 0;
+    if (size == 0) return;
+    buffer[0] = '\0';
+    for (const char *p = value != NULL ? value : ""; *p != '\0' && position + 1 < size; p++)
+    {
+        const char *escaped = NULL;
+        char one[2] = {*p, '\0'};
+        switch (*p)
+        {
+        case '\\': escaped = "\\\\"; break;
+        case '"': escaped = "\\\""; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: escaped = one; break;
+        }
+        size_t length = strlen(escaped);
+        if (position + length >= size) break;
+        memcpy(buffer + position, escaped, length);
+        position += length;
+        buffer[position] = '\0';
+    }
+}
 
+static bool cm_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
+{
+    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
+    size_t length = strlen(value);
+    if (length >= capacity - *position) return false;
+    memcpy(buffer + *position, value, length);
+    *position += length;
+    buffer[*position] = '\0';
+    return true;
+}
+
+static bool cm_json_save()
+{
     char path[256];
     make_settings_path(path, sizeof(path));
-    xapi_CreateFile(path);
-    xapi_WriteFile(path, (char *)settings, sizeof(SettingsDataFileFormat), 0);
+
+    size_t capacity = 2;
+    for (int i = 0; i < g_json_setting_count; i++)
+    {
+        size_t key_length = strlen(g_json_settings[i].key);
+        size_t value_length = g_json_settings[i].type == CM_JSON_STRING ? strlen(g_json_settings[i].string_value) : 32;
+        capacity += key_length * 2 + value_length * 2 + 16;
+    }
+    char *text = (char *)malloc(capacity);
+    if (text == NULL) return false;
+
+    size_t position = 0;
+    text[0] = '\0';
+    if (!cm_json_append(text, capacity, &position, "{"))
+    {
+        free(text);
+        return false;
+    }
+    for (int i = 0; i < g_json_setting_count; i++)
+    {
+        CmJsonSetting *setting = &g_json_settings[i];
+        char escaped[1024];
+        if (i != 0 && !cm_json_append(text, capacity, &position, ","))
+        {
+            free(text);
+            return false;
+        }
+        cm_json_escape_string(setting->key, escaped, sizeof(escaped));
+        if (!cm_json_append(text, capacity, &position, "\"") ||
+            !cm_json_append(text, capacity, &position, escaped) ||
+            !cm_json_append(text, capacity, &position, "\":"))
+        {
+            free(text);
+            return false;
+        }
+        if (setting->type == CM_JSON_STRING)
+        {
+            cm_json_escape_string(setting->string_value, escaped, sizeof(escaped));
+            if (!cm_json_append(text, capacity, &position, "\"") ||
+                !cm_json_append(text, capacity, &position, escaped) ||
+                !cm_json_append(text, capacity, &position, "\""))
+            {
+                free(text);
+                return false;
+            }
+        }
+        else if (setting->type == CM_JSON_NUMBER)
+        {
+            char number[32];
+            int_to_string((int)setting->number_value, number, sizeof(number));
+            if (!cm_json_append(text, capacity, &position, number))
+            {
+                free(text);
+                return false;
+            }
+        }
+        else
+        {
+            if (!cm_json_append(text, capacity, &position, setting->bool_value ? "true" : "false"))
+            {
+                free(text);
+                return false;
+            }
+        }
+    }
+    if (!cm_json_append(text, capacity, &position, "}"))
+    {
+        free(text);
+        return false;
+    }
+
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0)
+    {
+        free(text);
+        return false;
+    }
+
+    size_t written_total = 0;
+    while (written_total < position)
+    {
+        ssize_t written = write(fd, text + written_total, position - written_total);
+        if (written <= 0)
+        {
+            close(fd);
+            free(text);
+            return false;
+        }
+        written_total += (size_t)written;
+    }
+    bool success = fsync(fd) == 0;
+    if (close(fd) != 0) success = false;
+    free(text);
+    return success;
+}
+
+static int cm_json_ensure_setting(const char *name)
+{
+    if (!cm_json_load()) return -1;
+    int index = cm_json_find_setting(name);
+    if (index >= 0) return index;
+    index = cm_json_add_setting(name);
+    if (index >= 0) cm_json_save();
+    return index;
+}
+
+bool read_settings_dynamic_value(const char *name, char *buffer, size_t size)
+{
+    if (name == NULL || buffer == NULL || size == 0) return false;
+    buffer[0] = '\0';
+    int index = cm_json_ensure_setting(name);
+    if (index < 0) return false;
+    CmJsonSetting *setting = &g_json_settings[index];
+    if (setting->type == CM_JSON_STRING) strncpy(buffer, setting->string_value, size - 1);
+    else if (setting->type == CM_JSON_NUMBER) int_to_string((int)setting->number_value, buffer, (int)size);
+    else strcpy(buffer, setting->bool_value ? "1" : "0");
+    buffer[size - 1] = '\0';
+    return true;
+}
+
+bool read_settings_bool(const char *name, bool default_value)
+{
+    char value[64];
+    if (!read_settings_dynamic_value(name, value, sizeof(value))) return default_value;
+    return strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0;
+}
+
+void change_settings_bool(const char *name, bool value)
+{
+    int index = cm_json_ensure_setting(name);
+    if (index < 0) return;
+    g_json_settings[index].type = CM_JSON_BOOL;
+    g_json_settings[index].bool_value = value;
+    cm_json_save();
+}
+
+static void cm_json_set_string(const char *name, const char *value)
+{
+    int index = cm_json_ensure_setting(name);
+    if (index < 0) return;
+    g_json_settings[index].type = CM_JSON_STRING;
+    memset(g_json_settings[index].string_value, 0, sizeof(g_json_settings[index].string_value));
+    strncpy(g_json_settings[index].string_value, value != NULL ? value : "",
+            sizeof(g_json_settings[index].string_value) - 1);
+    cm_json_save();
+}
+
+static double cm_json_get_number(const char *name, double default_value)
+{
+    int index = cm_json_ensure_setting(name);
+    if (index < 0) return default_value;
+    CmJsonSetting *setting = &g_json_settings[index];
+    if (setting->type == CM_JSON_NUMBER) return setting->number_value;
+    if (setting->type == CM_JSON_BOOL) return setting->bool_value ? 1 : 0;
+    return atoi(setting->string_value);
+}
+
+static void cm_json_set_number(const char *name, double value)
+{
+    int index = cm_json_ensure_setting(name);
+    if (index < 0) return;
+    g_json_settings[index].type = CM_JSON_NUMBER;
+    g_json_settings[index].number_value = value;
+    cm_json_save();
 }
 
 void change_setting_apps(int id)
@@ -750,31 +1167,37 @@ void change_setting_background()
     create_input_box(background, CM_INPUT_BACKGROUND, -1);
 }
 
+void change_setting_ctrlmenu_background()
+{
+    if (charbox_input_id != 0) return;
+
+    char *background = get_ctrlmenu_background_file_path();
+    create_input_box(background, CM_INPUT_CTRL_BACKGROUND, -1);
+}
+
 void change_settings_background_path(const char *path)
 {
     if (path == NULL) return;
+    cm_json_set_string("background", path);
+}
 
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    memset(settings.BackgroundFilePath, 0, sizeof(settings.BackgroundFilePath));
-    strncpy(settings.BackgroundFilePath, path, sizeof(settings.BackgroundFilePath) - 1);
-    settings.BackgroundFilePath[sizeof(settings.BackgroundFilePath) - 1] = '\0';
-    save_settings_data(&settings);
+void change_settings_ctrlmenu_background_path(const char *path)
+{
+    if (path == NULL) return;
+    cm_json_set_string("ctrlmenu_background", path);
 }
 
 int read_settings_time_offset()
 {
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    return settings.ClockHourOffset;
+    return (int)cm_json_get_number("timezone", 8);
 }
 
 void change_clock_hour_offset(int value)
 {
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    settings.ClockHourOffset += value;
-    save_settings_data(&settings);
+    int offset = (int)cm_json_get_number("timezone", 8);
+    offset = (offset + value) % 24;
+    if (offset < 0) offset += 24;
+    cm_json_set_number("timezone", offset);
 
     xapi_FlushTime();
     draw_background_body();
@@ -782,18 +1205,14 @@ void change_clock_hour_offset(int value)
 
 int read_settings_language()
 {
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    return settings.Language;
+    return xj380_normalize_language((int)cm_json_get_number("language", XJ380_LANGUAGE_ZH_CN));
 }
 
 void change_settings_language(int language)
 {
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    settings.Language = xj380_normalize_language(language);
-    save_settings_data(&settings);
-    g_ctrlmenu_language = settings.Language;
+    int normalized = xj380_normalize_language(language);
+    cm_json_set_number("language", normalized);
+    g_ctrlmenu_language = normalized;
     draw_background();
 }
 
@@ -806,10 +1225,26 @@ void set_background_file_path(const char *path)
     draw_background_body();
 }
 
+void set_ctrlmenu_background_file_path(const char *path)
+{
+    if (path == NULL) return;
+    change_settings_ctrlmenu_background_path(path);
+    draw_background_body();
+}
+
 char *get_background_file_path()
 {
-    SettingsDataFileFormat settings;
-    load_settings_data(&settings);
-    strcpy(background_file_path, settings.BackgroundFilePath);
+    if (!read_settings_dynamic_value("background", background_file_path, sizeof(background_file_path)))
+        strcpy(background_file_path, "/system/resources/image/background2.png");
     return background_file_path;
+}
+
+char ctrlmenu_background_file_path[256];
+
+char *get_ctrlmenu_background_file_path()
+{
+    if (!read_settings_dynamic_value("ctrlmenu_background", ctrlmenu_background_file_path,
+                                     sizeof(ctrlmenu_background_file_path)))
+        strcpy(ctrlmenu_background_file_path, CTRLMENU_CONFIG_BACKGROUND);
+    return ctrlmenu_background_file_path;
 }

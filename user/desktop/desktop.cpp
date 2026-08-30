@@ -1,5 +1,7 @@
 #include <x3api.h>
+#include <fcntl.h>
 #include <krlibc.h>
+#include <unistd.h>
 #include <xj380_i18n.h>
 
 static const char *DEFAULT_DESKTOP_BACKGROUND = "/system/resources/image/background2.png";
@@ -12,6 +14,8 @@ static bool   g_needs_redraw    = false;
 static bool   g_widgets_dirty   = false;
 static bool   g_context_menu_open = false;
 static int    g_desktop_language = XJ380_LANGUAGE_ZH_CN;
+static char   g_desktop_background_path[256];
+static bool   g_desktop_settings_snapshot_valid = false;
 
 static DirNode g_entries[256];
 static UINT32  g_entry_count = 0;
@@ -104,11 +108,12 @@ static int g_last_widget_min = -1;
 static int g_context_menu_x = 0;
 static int g_context_menu_y = 0;
 
+typedef SettingsDataFileFormat DesktopSettings;
+
 static void redraw_desktop();
 static const char *desktop_icon_key(int index);
 static void set_saved_icon_slot(const char *key, int slot);
-
-typedef SettingsDataFileFormat DesktopSettings;
+static void load_desktop_settings(DesktopSettings *settings);
 
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
@@ -116,6 +121,26 @@ static void copy_cstr(char *dst, size_t dst_size, const char *src)
     memset(dst, 0, dst_size);
     if (src == NULL) return;
     strncpy(dst, src, dst_size - 1);
+}
+
+static void update_desktop_settings_snapshot(const DesktopSettings *settings)
+{
+    if (settings == NULL) return;
+    copy_cstr(g_desktop_background_path, sizeof(g_desktop_background_path), settings->BackgroundFilePath);
+    g_desktop_language = settings->Language;
+    g_desktop_settings_snapshot_valid = true;
+}
+
+static void poll_desktop_settings()
+{
+    DesktopSettings settings;
+    load_desktop_settings(&settings);
+    if (!g_desktop_settings_snapshot_valid ||
+        strcmp(g_desktop_background_path, settings.BackgroundFilePath) != 0 ||
+        g_desktop_language != settings.Language)
+    {
+        g_needs_redraw = true;
+    }
 }
 
 static char *desktop_tr(const char *zh_cn, const char *en_us)
@@ -153,6 +178,155 @@ static void set_default_desktop_settings(DesktopSettings *settings)
     settings->Language = XJ380_LANGUAGE_ZH_CN;
 }
 
+static bool desktop_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
+{
+    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
+    size_t length = strlen(value);
+    if (length >= capacity - *position) return false;
+    memcpy(buffer + *position, value, length);
+    *position += length;
+    buffer[*position] = '\0';
+    return true;
+}
+
+static void desktop_json_escape(const char *value, char *buffer, size_t capacity)
+{
+    size_t position = 0;
+    if (buffer == NULL || capacity == 0) return;
+    buffer[0] = '\0';
+    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0' && position + 1 < capacity; cursor++)
+    {
+        const char *escaped = NULL;
+        char one[2] = {*cursor, '\0'};
+        switch (*cursor)
+        {
+        case '\\': escaped = "\\\\"; break;
+        case '"': escaped = "\\\""; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: escaped = one; break;
+        }
+        size_t length = strlen(escaped);
+        if (position + length >= capacity) break;
+        memcpy(buffer + position, escaped, length);
+        position += length;
+        buffer[position] = '\0';
+    }
+}
+
+static bool save_desktop_settings_json(const UserInfo *user, const DesktopSettings *settings)
+{
+    if (user == NULL || settings == NULL || user->name[0] == '\0') return false;
+
+    char path[256];
+    snprintf(path, sizeof(path), "/users/%s/settings.json", user->name);
+    char escaped_background[768];
+    desktop_json_escape(settings->BackgroundFilePath, escaped_background, sizeof(escaped_background));
+    const char *ctrlmenu_background = "/system/resources/image/background3.png";
+
+    char json[1280];
+    size_t length = 0;
+    json[0] = '\0';
+    bool ok = desktop_json_append(json, sizeof(json), &length, "{\"background\":\"") &&
+              desktop_json_append(json, sizeof(json), &length, escaped_background) &&
+              desktop_json_append(json, sizeof(json), &length, "\",\"timezone\":");
+    if (ok)
+    {
+        char number[32];
+        int_to_string(settings->ClockHourOffset, number, sizeof(number));
+        ok = desktop_json_append(json, sizeof(json), &length, number);
+    }
+    if (ok)
+    {
+        char number[32];
+        int_to_string(xj380_normalize_language(settings->Language), number, sizeof(number));
+        ok = desktop_json_append(json, sizeof(json), &length, ",\"language\":") &&
+             desktop_json_append(json, sizeof(json), &length, number) &&
+             desktop_json_append(json, sizeof(json), &length, ",\"ctrlmenu_background\":\"") &&
+             desktop_json_append(json, sizeof(json), &length, ctrlmenu_background) &&
+             desktop_json_append(json, sizeof(json), &length, "\"") &&
+             desktop_json_append(json, sizeof(json), &length, "}");
+    }
+    if (!ok) return false;
+
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return false;
+    size_t written_total = 0;
+    while (written_total < length)
+    {
+        ssize_t written = write(fd, json + written_total, length - written_total);
+        if (written <= 0)
+        {
+            close(fd);
+            return false;
+        }
+        written_total += (size_t)written;
+    }
+    bool success = fsync(fd) == 0;
+    if (close(fd) != 0) success = false;
+    return success;
+}
+
+static char *read_desktop_settings_file(const char *path, size_t *length_out)
+{
+    if (path == NULL || length_out == NULL) return NULL;
+    *length_out = 0;
+
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+
+    const size_t capacity = 65535;
+    char *buffer = (char *)malloc(capacity + 1);
+    if (buffer == NULL)
+    {
+        close(fd);
+        return NULL;
+    }
+
+    size_t length = 0;
+    while (length < capacity)
+    {
+        ssize_t got = read(fd, buffer + length, capacity - length);
+        if (got <= 0) break;
+        length += (size_t)got;
+    }
+    close(fd);
+    buffer[length] = '\0';
+    *length_out = length;
+    return buffer;
+}
+
+static bool load_legacy_desktop_settings(const UserInfo *user, DesktopSettings *settings)
+{
+    if (user == NULL || settings == NULL || user->name[0] == '\0') return false;
+
+    char path[256];
+    snprintf(path, sizeof(path), "/users/%s/settings.dat", user->name);
+    size_t legacy_length = 0;
+    char *legacy_buffer = read_desktop_settings_file(path, &legacy_length);
+    if (legacy_buffer == NULL)
+    {
+        return false;
+    }
+
+    DesktopSettings legacy;
+    memset(&legacy, 0, sizeof(legacy));
+    size_t copy_size = legacy_length < sizeof(legacy) ? legacy_length : sizeof(legacy);
+    if (copy_size > 0) memcpy(&legacy, legacy_buffer, copy_size);
+    free(legacy_buffer);
+    legacy.BackgroundFilePath[sizeof(legacy.BackgroundFilePath) - 1] = '\0';
+    if (legacy.BackgroundFilePath[0] != '\0')
+        copy_cstr(settings->BackgroundFilePath, sizeof(settings->BackgroundFilePath), legacy.BackgroundFilePath);
+    if (copy_size >= sizeof(legacy))
+    {
+        settings->ClockHourOffset = legacy.ClockHourOffset;
+        settings->Language = xj380_normalize_language(legacy.Language);
+    }
+    if (save_desktop_settings_json(user, settings)) xapi_DeleteFile(path);
+    return true;
+}
+
 static void load_desktop_settings(DesktopSettings *settings)
 {
     if (settings == NULL) return;
@@ -165,28 +339,45 @@ static void load_desktop_settings(DesktopSettings *settings)
 
     char path[256];
     memset(path, 0, sizeof(path));
-    snprintf(path, sizeof(path), "/users/%s/settings.dat", user.name);
+    snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
 
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL || file->buffer == NULL)
+    size_t json_length = 0;
+    char *json_text = read_desktop_settings_file(path, &json_length);
+    if (json_text == NULL || json_length == 0 || json_length > 65535)
     {
-        if (file != NULL) xapi_CloseFile(file);
+        if (json_text != NULL) free(json_text);
+        load_legacy_desktop_settings(&user, settings);
         return;
     }
 
-    DesktopSettings loaded;
-    memset(&loaded, 0, sizeof(loaded));
-    size_t copy_size = file->length < sizeof(loaded) ? (size_t)file->length : sizeof(loaded);
-    if (copy_size > 0) memcpy(&loaded, file->buffer, copy_size);
-    xapi_CloseFile(file);
-
-    loaded.BackgroundFilePath[sizeof(loaded.BackgroundFilePath) - 1] = '\0';
-    if (loaded.BackgroundFilePath[0] != '\0')
+    xapi_JsonDocument document;
+    memset(&document, 0, sizeof(document));
+    if (xapi_parseJson(json_text, &document) != XAPI_JSON_PARSE_OK || document.root == NULL ||
+        document.root->type != XAPI_JSON_VALUE_OBJECT)
     {
-        copy_cstr(settings->BackgroundFilePath, sizeof(settings->BackgroundFilePath), loaded.BackgroundFilePath);
+        free(json_text);
+        xapi_freeJsonDocument(&document);
+        load_legacy_desktop_settings(&user, settings);
+        return;
     }
-    settings->ClockHourOffset = loaded.ClockHourOffset;
-    settings->Language = copy_size >= sizeof(loaded) ? xj380_normalize_language(loaded.Language) : XJ380_LANGUAGE_ZH_CN;
+    xapi_JsonValue *background = xapi_jsonObjectGet(document.root, "background");
+    if (background != NULL && background->type == XAPI_JSON_VALUE_STRING && background->as.stringValue != NULL)
+        copy_cstr(settings->BackgroundFilePath, sizeof(settings->BackgroundFilePath), background->as.stringValue);
+    xapi_JsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
+    if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
+        settings->ClockHourOffset = (int)timezone->as.numberValue;
+    xapi_JsonValue *language = xapi_jsonObjectGet(document.root, "language");
+    if (language != NULL && language->type == XAPI_JSON_VALUE_NUMBER)
+        settings->Language = xj380_normalize_language((int)language->as.numberValue);
+    xapi_freeJsonDocument(&document);
+    free(json_text);
+
+    // The unmodified legacy login path may recreate settings.dat. Once JSON is
+    // valid, remove that stale copy so both desktop and control center use one
+    // persistent settings source.
+    char legacy_path[256];
+    snprintf(legacy_path, sizeof(legacy_path), "/users/%s/settings.dat", user.name);
+    xapi_DeleteFile(legacy_path);
 }
 
 static void current_user_base_path(char *path, size_t path_size)
@@ -852,7 +1043,7 @@ static void refresh_widget_area()
 
     DesktopSettings settings;
     load_desktop_settings(&settings);
-    g_desktop_language = settings.Language;
+    update_desktop_settings_snapshot(&settings);
     draw_background(settings.BackgroundFilePath);
     draw_desktop_icons();
     draw_desktop_widgets();
@@ -878,7 +1069,7 @@ static void redraw_desktop()
 {
     DesktopSettings settings;
     load_desktop_settings(&settings);
-    g_desktop_language = settings.Language;
+    update_desktop_settings_snapshot(&settings);
     draw_background(settings.BackgroundFilePath);
     draw_desktop_icons();
     draw_desktop_widgets();
@@ -1179,6 +1370,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     load_icon_settings();
     redraw_desktop();
 
+    int settings_poll_ticks = 0;
     while (1)
     {
         if (g_needs_redraw)
@@ -1198,6 +1390,11 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
         {
             refresh_widget_area();
         }
+        // if (++settings_poll_ticks >= 5)
+        // {
+        //     settings_poll_ticks = 0;
+        //     poll_desktop_settings();
+        // }
         xapi_Sleep(g_dragging_icon ? 16 : 200);
     }
 

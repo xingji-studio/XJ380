@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xapi_json.h>
 #include <xj380_i18n.h>
 
 static HDLE   g_handle = 0;
@@ -26,6 +27,7 @@ static char g_message[160];
 static bool g_done = false;
 static bool g_frame_drawn = false;
 static bool g_oobe_submitting = false;
+static const char *LOGIN_DEFAULT_BACKGROUND = "/system/resources/image/background3.png";
 
 struct Rect
 {
@@ -142,13 +144,49 @@ static void restore_region(RegionCache *cache)
 
 static void draw_background()
 {
+    char configured_path[256];
+    copy_cstr(configured_path, sizeof(configured_path), LOGIN_DEFAULT_BACKGROUND);
+
+    if (!g_oobe && g_user_count > 0 && g_selected_user < g_user_count)
+    {
+        char settings_path[256];
+        snprintf(settings_path, sizeof(settings_path), "/users/%s/settings.json", g_users[g_selected_user].name);
+        XFILE *file = xapi_OpenFile(settings_path);
+        if (file != NULL && file->buffer != NULL && file->length > 0 && file->length <= 65535)
+        {
+            char *json_text = (char *)malloc((size_t)file->length + 1);
+            if (json_text != NULL)
+            {
+                memcpy(json_text, file->buffer, (size_t)file->length);
+                json_text[file->length] = '\0';
+                xapi_JsonDocument document;
+                memset(&document, 0, sizeof(document));
+                if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+                    document.root->type == XAPI_JSON_VALUE_OBJECT)
+                {
+                    xapi_JsonValue *background = xapi_jsonObjectGet(document.root, "ctrlmenu_background");
+                    if (background != NULL && background->type == XAPI_JSON_VALUE_STRING &&
+                        background->as.stringValue != NULL && background->as.stringValue[0] != '\0')
+                        copy_cstr(configured_path, sizeof(configured_path), background->as.stringValue);
+                }
+                xapi_freeJsonDocument(&document);
+                free(json_text);
+            }
+        }
+        if (file != NULL) xapi_CloseFile(file);
+    }
+
     UINT32 image_width = 0;
     UINT32 image_height = 0;
-    xapi_GetPicSize(&image_width, &image_height, (char *)"/system/resources/image/background3.png");
+    xapi_GetPicSize(&image_width, &image_height, configured_path);
+    if ((image_width == 0 || image_height == 0) && strcmp(configured_path, LOGIN_DEFAULT_BACKGROUND) != 0)
+    {
+        copy_cstr(configured_path, sizeof(configured_path), LOGIN_DEFAULT_BACKGROUND);
+        xapi_GetPicSize(&image_width, &image_height, configured_path);
+    }
     if (image_width != 0 && image_height != 0)
     {
-        xapi_DrawPicture(g_handle, 0, 0, (UINT32)g_width, (UINT32)g_height,
-                         (char *)"/system/resources/image/background3.png");
+        xapi_DrawPicture(g_handle, 0, 0, (UINT32)g_width, (UINT32)g_height, configured_path);
         return;
     }
 

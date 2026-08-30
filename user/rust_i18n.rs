@@ -1,15 +1,9 @@
 #![allow(dead_code)]
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_void};
 
 pub const XJ380_LANGUAGE_ZH_CN: c_int = 0;
 pub const XJ380_LANGUAGE_EN_US: c_int = 1;
-
-#[repr(C)]
-struct XFile {
-    length: u64,
-    buffer: *mut u8,
-}
 
 #[repr(C)]
 struct UserInfo {
@@ -18,16 +12,41 @@ struct UserInfo {
 }
 
 #[repr(C)]
-struct SettingsDataFileFormat {
-    background_file_path: [u8; 256],
-    clock_hour_offset: c_int,
-    language: c_int,
+struct JsonObjectEntry {
+    key: *mut c_char,
+    value: *mut JsonValue,
+    next: *mut JsonObjectEntry,
+}
+
+#[repr(C)]
+union JsonValueData {
+    bool_value: c_int,
+    number_value: f64,
+    string_value: *mut c_char,
+    array_value: *mut JsonValue,
+    object_value: *mut JsonObjectEntry,
+}
+
+#[repr(C)]
+struct JsonValue {
+    value_type: c_int,
+    data: JsonValueData,
+    next: *mut JsonValue,
+}
+
+#[repr(C)]
+struct JsonDocument {
+    root: *mut JsonValue,
 }
 
 unsafe extern "C" {
     fn xapi_GetCurrentUser(user_info: *mut UserInfo);
-    fn xapi_OpenFile(path: *mut c_char) -> *mut XFile;
-    fn xapi_CloseFile(file: *mut XFile);
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn read(fd: c_int, buffer: *mut c_void, length: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn xapi_parseJson(json_text: *const c_char, document: *mut JsonDocument) -> c_int;
+    fn xapi_freeJsonDocument(document: *mut JsonDocument);
+    fn xapi_jsonObjectGet(object: *const JsonValue, key: *const c_char) -> *mut JsonValue;
 }
 
 pub fn normalize_language(language: c_int) -> c_int {
@@ -105,7 +124,7 @@ fn settings_path(out: &mut [u8]) -> bool {
     while pos < out.len() && out[pos] != 0 {
         pos += 1;
     }
-    append_bytes(out, &mut pos, b"/settings.dat");
+    append_bytes(out, &mut pos, b"/settings.json");
     true
 }
 
@@ -117,19 +136,37 @@ pub fn read_language() -> c_int {
     }
 
     unsafe {
-        let file = xapi_OpenFile(path.as_mut_ptr() as *mut c_char);
-        if file.is_null() {
+        let fd = open(path.as_ptr() as *const c_char, 0);
+        if fd < 0 {
             return language;
         }
 
-        if !(*file).buffer.is_null()
-            && (*file).length as usize >= core::mem::size_of::<SettingsDataFileFormat>()
-        {
-            let settings = (*file).buffer as *const SettingsDataFileFormat;
-            language = (*settings).language;
+        let mut json_text = [0u8; 65536];
+        let mut length = 0usize;
+        while length < 65535 {
+            let got = read(fd, json_text[length..].as_mut_ptr() as *mut c_void, 65535 - length);
+            if got <= 0 {
+                break;
+            }
+            length += got as usize;
+        }
+        if length > 0 {
+            json_text[length] = 0;
+            let mut document = JsonDocument { root: core::ptr::null_mut() };
+            if xapi_parseJson(json_text.as_ptr() as *const c_char, &mut document) == 0
+                && !document.root.is_null()
+                && (*document.root).value_type == 5
+            {
+                let key = b"language\0";
+                let value = xapi_jsonObjectGet(document.root, key.as_ptr() as *const c_char);
+                if !value.is_null() && (*value).value_type == 2 {
+                    language = (*value).data.number_value as c_int;
+                }
+            }
+            xapi_freeJsonDocument(&mut document);
         }
 
-        xapi_CloseFile(file);
+        close(fd);
     }
 
     normalize_language(language)

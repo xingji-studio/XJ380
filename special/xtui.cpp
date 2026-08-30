@@ -15,6 +15,7 @@
 #include <fs/vfs/sys.h>
 #include <fs/vfs/vfs.h>
 #include <global_color.h>
+#include <xapi_json.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
@@ -41,6 +42,7 @@
 #include <errno.h>
 
 extern UserInfo *current_user;
+static void migrate_user_settings_after_login(const char *username);
 extern lock_queue *pcb_group_queue;
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
@@ -233,6 +235,7 @@ uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password)
     }
 
     ret = user_session_login(kusername, kpassword);
+    if (ret == 0 && current_user != NULL) migrate_user_settings_after_login(current_user->name);
     free(kusername);
     free(kpassword);
     return (uint64_t)ret;
@@ -252,6 +255,7 @@ uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password)
     }
 
     ret = user_session_create_first(kusername, kpassword);
+    if (ret == 0 && current_user != NULL) migrate_user_settings_after_login(current_user->name);
     free(kusername);
     free(kpassword);
     return (uint64_t)ret;
@@ -589,33 +593,441 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
 
 extern int clock_hour_offset;
 
+static int settings_json_normalize_language(int language)
+{
+    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static bool settings_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
+{
+    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
+    size_t length = strlen(value);
+    if (length >= capacity - *position) return false;
+    memcpy(buffer + *position, value, length);
+    *position += length;
+    buffer[*position] = '\0';
+    return true;
+}
+
+static bool settings_json_append_int(char *buffer, size_t capacity, size_t *position, int value)
+{
+    char number[32];
+    size_t length = 0;
+    bool negative = value < 0;
+    unsigned int magnitude = negative ? (unsigned int)(-(value + 1)) + 1U : (unsigned int)value;
+    do
+    {
+        number[length++] = (char)('0' + (magnitude % 10U));
+        magnitude /= 10U;
+    } while (magnitude != 0 && length < sizeof(number) - 1);
+    if (negative && length < sizeof(number) - 1) number[length++] = '-';
+    for (size_t left = 0, right = length - 1; left < right; left++, right--)
+    {
+        char digit = number[left];
+        number[left] = number[right];
+        number[right] = digit;
+    }
+    number[length] = '\0';
+    return settings_json_append(buffer, capacity, position, number);
+}
+
+static void settings_json_escape(const char *value, char *buffer, size_t capacity)
+{
+    size_t position = 0;
+    if (buffer == NULL || capacity == 0) return;
+    buffer[0] = '\0';
+    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0' && position + 1 < capacity; cursor++)
+    {
+        const char *escaped = NULL;
+        char one[2] = {*cursor, '\0'};
+        switch (*cursor)
+        {
+        case '\\': escaped = "\\\\"; break;
+        case '"': escaped = "\\\""; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: escaped = one; break;
+        }
+        size_t length = strlen(escaped);
+        if (position + length >= capacity) break;
+        memcpy(buffer + position, escaped, length);
+        position += length;
+        buffer[position] = '\0';
+    }
+}
+
+static bool settings_json_append_quoted(char *buffer, size_t capacity, size_t *position, const char *value)
+{
+    if (!settings_json_append(buffer, capacity, position, "\"")) return false;
+    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0'; cursor++)
+    {
+        const char *escaped = NULL;
+        char        one[2] = {*cursor, '\0'};
+        switch (*cursor)
+        {
+        case '\\': escaped = "\\\\"; break;
+        case '\"': escaped = "\\\""; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: escaped = one; break;
+        }
+        if (!settings_json_append(buffer, capacity, position, escaped)) return false;
+    }
+    return settings_json_append(buffer, capacity, position, "\"");
+}
+
+static bool settings_json_append_value(char *buffer, size_t capacity, size_t *position,
+                                       const xapi_JsonValue *value)
+{
+    if (value == NULL) return settings_json_append(buffer, capacity, position, "null");
+
+    if (value->type == XAPI_JSON_VALUE_NULL)
+        return settings_json_append(buffer, capacity, position, "null");
+    if (value->type == XAPI_JSON_VALUE_BOOL)
+        return settings_json_append(buffer, capacity, position, value->as.boolValue ? "true" : "false");
+    if (value->type == XAPI_JSON_VALUE_NUMBER)
+        return settings_json_append_int(buffer, capacity, position, (int)value->as.numberValue);
+    if (value->type == XAPI_JSON_VALUE_STRING)
+        return settings_json_append_quoted(buffer, capacity, position, value->as.stringValue);
+    if (value->type == XAPI_JSON_VALUE_ARRAY)
+    {
+        if (!settings_json_append(buffer, capacity, position, "[")) return false;
+        bool first = true;
+        for (const xapi_JsonValue *item = value->as.arrayValue; item != NULL; item = item->next)
+        {
+            if (!first && !settings_json_append(buffer, capacity, position, ",")) return false;
+            if (!settings_json_append_value(buffer, capacity, position, item)) return false;
+            first = false;
+        }
+        return settings_json_append(buffer, capacity, position, "]");
+    }
+    if (value->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        if (!settings_json_append(buffer, capacity, position, "{")) return false;
+        bool first = true;
+        for (const xapi_JsonObjectEntry *entry = value->as.objectValue; entry != NULL; entry = entry->next)
+        {
+            if (!first && !settings_json_append(buffer, capacity, position, ",")) return false;
+            if (!settings_json_append_quoted(buffer, capacity, position, entry->key) ||
+                !settings_json_append(buffer, capacity, position, ":") ||
+                !settings_json_append_value(buffer, capacity, position, entry->value))
+                return false;
+            first = false;
+        }
+        return settings_json_append(buffer, capacity, position, "}");
+    }
+    return false;
+}
+
+static bool settings_json_write_defaults(const char *username, const xapi_JsonValue *existing_root,
+                                         const SettingsDataFileFormat *legacy)
+{
+    if (username == NULL || username[0] == '\0') return false;
+
+    char path[256];
+    snprintf(path, sizeof(path), "/users/%s/settings.json", username);
+
+    char background[256];
+    char ctrlmenu_background[256];
+    memset(background, 0, sizeof(background));
+    memset(ctrlmenu_background, 0, sizeof(ctrlmenu_background));
+    strcpy(background, "/system/resources/image/background2.png");
+    strcpy(ctrlmenu_background, "/system/resources/image/background3.png");
+    int timezone = 8;
+    int language = XJ380_LANGUAGE_ZH_CN;
+
+    bool has_background = false;
+    bool has_timezone = false;
+    bool has_language = false;
+    if (existing_root != NULL && existing_root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *value = xapi_jsonObjectGet(existing_root, "background");
+        if (value != NULL && value->type == XAPI_JSON_VALUE_STRING && value->as.stringValue != NULL)
+        {
+            strncpy(background, value->as.stringValue, sizeof(background) - 1);
+            background[sizeof(background) - 1] = '\0';
+            has_background = true;
+        }
+        value = xapi_jsonObjectGet(existing_root, "ctrlmenu_background");
+        if (value != NULL && value->type == XAPI_JSON_VALUE_STRING && value->as.stringValue != NULL)
+        {
+            strncpy(ctrlmenu_background, value->as.stringValue, sizeof(ctrlmenu_background) - 1);
+            ctrlmenu_background[sizeof(ctrlmenu_background) - 1] = '\0';
+        }
+        value = xapi_jsonObjectGet(existing_root, "timezone");
+        if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
+        {
+            timezone = (int)value->as.numberValue;
+            has_timezone = true;
+        }
+        value = xapi_jsonObjectGet(existing_root, "language");
+        if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
+        {
+            language = settings_json_normalize_language((int)value->as.numberValue);
+            has_language = true;
+        }
+    }
+
+    if (legacy != NULL)
+    {
+        char legacy_background[sizeof(legacy->BackgroundFilePath)];
+        memcpy(legacy_background, legacy->BackgroundFilePath, sizeof(legacy_background));
+        legacy_background[sizeof(legacy_background) - 1] = '\0';
+        if (!has_background && legacy_background[0] != '\0')
+        {
+            strncpy(background, legacy_background, sizeof(background) - 1);
+            background[sizeof(background) - 1] = '\0';
+            has_background = true;
+        }
+        if (!has_timezone) timezone = legacy->ClockHourOffset;
+        if (!has_language) language = settings_json_normalize_language(legacy->Language);
+    }
+
+    // Keep arbitrary JSON settings intact while replacing or adding the
+    // migrated settings and the independent Control Center/login background.
+    const size_t json_capacity = 131072;
+    char *json = (char *)malloc(json_capacity);
+    if (json == NULL) return false;
+    size_t position = 0;
+    json[0] = '\0';
+    bool emitted_background = false;
+    bool emitted_ctrlmenu_background = false;
+    bool emitted_timezone = false;
+    bool emitted_language = false;
+    bool first = true;
+    bool ok = settings_json_append(json, json_capacity, &position, "{");
+    if (ok && existing_root != NULL && existing_root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        for (const xapi_JsonObjectEntry *entry = existing_root->as.objectValue; entry != NULL; entry = entry->next)
+        {
+            const char *key = entry->key != NULL ? entry->key : "";
+            bool is_background = strcmp(key, "background") == 0;
+            bool is_ctrlmenu_background = strcmp(key, "ctrlmenu_background") == 0;
+            bool is_timezone = strcmp(key, "timezone") == 0;
+            bool is_language = strcmp(key, "language") == 0;
+            if ((is_background && emitted_background) || (is_ctrlmenu_background && emitted_ctrlmenu_background) ||
+                (is_timezone && emitted_timezone) ||
+                (is_language && emitted_language))
+                continue;
+            if (!first && !settings_json_append(json, json_capacity, &position, ",")) { ok = false; break; }
+            if (!settings_json_append_quoted(json, json_capacity, &position, key) ||
+                !settings_json_append(json, json_capacity, &position, ":"))
+            {
+                ok = false;
+                break;
+            }
+            if (is_background)
+            {
+                ok = settings_json_append_quoted(json, json_capacity, &position, background);
+                emitted_background = true;
+            }
+            else if (is_ctrlmenu_background)
+            {
+                ok = settings_json_append_quoted(json, json_capacity, &position, ctrlmenu_background);
+                emitted_ctrlmenu_background = true;
+            }
+            else if (is_timezone)
+            {
+                ok = settings_json_append_int(json, json_capacity, &position, timezone);
+                emitted_timezone = true;
+            }
+            else if (is_language)
+            {
+                ok = settings_json_append_int(json, json_capacity, &position, language);
+                emitted_language = true;
+            }
+            else
+            {
+                ok = settings_json_append_value(json, json_capacity, &position, entry->value);
+            }
+            if (!ok) break;
+            first = false;
+        }
+    }
+    if (ok && !emitted_background)
+    {
+        if (!first) ok = settings_json_append(json, json_capacity, &position, ",");
+        ok = ok && settings_json_append_quoted(json, json_capacity, &position, "background") &&
+             settings_json_append(json, json_capacity, &position, ":") &&
+             settings_json_append_quoted(json, json_capacity, &position, background);
+        emitted_background = true;
+        first = false;
+    }
+    if (ok && !emitted_timezone)
+    {
+        if (!first) ok = settings_json_append(json, json_capacity, &position, ",");
+        ok = ok && settings_json_append_quoted(json, json_capacity, &position, "timezone") &&
+             settings_json_append(json, json_capacity, &position, ":") &&
+             settings_json_append_int(json, json_capacity, &position, timezone);
+        emitted_timezone = true;
+        first = false;
+    }
+    if (ok && !emitted_ctrlmenu_background)
+    {
+        if (!first) ok = settings_json_append(json, json_capacity, &position, ",");
+        ok = ok && settings_json_append_quoted(json, json_capacity, &position, "ctrlmenu_background") &&
+             settings_json_append(json, json_capacity, &position, ":") &&
+             settings_json_append_quoted(json, json_capacity, &position, ctrlmenu_background);
+        emitted_ctrlmenu_background = true;
+        first = false;
+    }
+    if (ok && !emitted_language)
+    {
+        if (!first) ok = settings_json_append(json, json_capacity, &position, ",");
+        ok = ok && settings_json_append_quoted(json, json_capacity, &position, "language") &&
+             settings_json_append(json, json_capacity, &position, ":") &&
+             settings_json_append_int(json, json_capacity, &position, language);
+        emitted_language = true;
+        first = false;
+    }
+    ok = ok && settings_json_append(json, json_capacity, &position, "}");
+    if (!ok)
+    {
+        free(json);
+        return false;
+    }
+
+    vfs_node_t node = vfs_open(path);
+    if (node == NULL)
+    {
+        if (vfs_mkfile(path) != EOK)
+        {
+            free(json);
+            return false;
+        }
+        node = vfs_open(path);
+    }
+    if (node == NULL || (node->type & file_dir))
+    {
+        if (node != NULL) vfs_close(node);
+        free(json);
+        return false;
+    }
+    vfs_resize(node, 0);
+    size_t wrote = vfs_write(node, json, 0, position);
+    vfs_close(node);
+    free(json);
+    return wrote == position;
+}
+
+static void migrate_user_settings_after_login(const char *username)
+{
+    if (username == NULL || username[0] == '\0') return;
+
+    char json_path[256];
+    char legacy_path[256];
+    snprintf(json_path, sizeof(json_path), "/users/%s/settings.json", username);
+    snprintf(legacy_path, sizeof(legacy_path), "/users/%s/settings.dat", username);
+
+    xapi_JsonDocument existing_document;
+    memset(&existing_document, 0, sizeof(existing_document));
+    bool json_valid = false;
+    bool json_complete = false;
+    vfs_node_t json_node = vfs_open(json_path);
+    if (json_node != NULL && !(json_node->type & file_dir) && json_node->size > 0 && json_node->size <= 65535)
+    {
+        char *text = (char *)malloc((size_t)json_node->size + 1);
+        if (text != NULL && vfs_read(json_node, text, 0, (size_t)json_node->size) == (size_t)json_node->size)
+        {
+            text[json_node->size] = '\0';
+            if (xapi_parseJson(text, &existing_document) == XAPI_JSON_PARSE_OK && existing_document.root != NULL &&
+                existing_document.root->type == XAPI_JSON_VALUE_OBJECT)
+            {
+                json_valid = true;
+                xapi_JsonValue *background = xapi_jsonObjectGet(existing_document.root, "background");
+                xapi_JsonValue *ctrlmenu_background =
+                    xapi_jsonObjectGet(existing_document.root, "ctrlmenu_background");
+                xapi_JsonValue *timezone = xapi_jsonObjectGet(existing_document.root, "timezone");
+                xapi_JsonValue *language = xapi_jsonObjectGet(existing_document.root, "language");
+                json_complete = background != NULL && background->type == XAPI_JSON_VALUE_STRING &&
+                                ctrlmenu_background != NULL && ctrlmenu_background->type == XAPI_JSON_VALUE_STRING &&
+                                timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER &&
+                                language != NULL && language->type == XAPI_JSON_VALUE_NUMBER;
+            }
+            free(text);
+        }
+        else if (text != NULL)
+        {
+            free(text);
+        }
+    }
+    if (json_node != NULL) vfs_close(json_node);
+
+    if (json_valid && json_complete)
+    {
+        vfs_node_t stale = vfs_open(legacy_path);
+        if (stale != NULL)
+        {
+            vfs_delete(stale);
+            /* vfs_delete releases the node; do not close it again. */
+        }
+        xapi_freeJsonDocument(&existing_document);
+        return;
+    }
+
+    SettingsDataFileFormat legacy;
+    memset(&legacy, 0, sizeof(legacy));
+    bool have_legacy = false;
+    vfs_node_t legacy_node = vfs_open(legacy_path);
+    if (legacy_node != NULL && !(legacy_node->type & file_dir) && legacy_node->size >= sizeof(legacy) &&
+        vfs_read(legacy_node, &legacy, 0, sizeof(legacy)) == sizeof(legacy))
+        have_legacy = true;
+    if (legacy_node != NULL) vfs_close(legacy_node);
+
+    if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
+                                     have_legacy ? &legacy : NULL))
+    {
+        legacy_node = vfs_open(legacy_path);
+        if (legacy_node != NULL) vfs_delete(legacy_node);
+    }
+    xapi_freeJsonDocument(&existing_document);
+}
+
 void do_xapi_FlushTime()
 {
     if (current_user == NULL) return;
+    clock_hour_offset = 8;
 
     char setfile_path[256];
     memset(setfile_path, 0, 256);
     strcat(setfile_path, "/users/");
     strcat(setfile_path, current_user->name);
-    strcat(setfile_path, "/settings.dat");
+    strcat(setfile_path, "/settings.json");
     vfs_node_t v = vfs_open(setfile_path);
     if (!v) return;
 
-    SettingsDataFileFormat sdff;
-    memset(&sdff, 0, sizeof(sdff));
-    size_t read_size = v->size < sizeof(sdff) ? (size_t)v->size : sizeof(sdff);
-    if (read_size == 0 || vfs_read(v, &sdff, 0, read_size) == -1)
+    if (v->size == 0 || v->size > 65535)
     {
         vfs_close(v);
         return;
     }
 
-    clock_hour_offset = sdff.ClockHourOffset;
+    char *json_text = (char *)malloc((size_t)v->size + 1);
+    if (json_text == NULL || vfs_read(v, json_text, 0, (size_t)v->size) != (ssize_t)v->size)
+    {
+        if (json_text != NULL) free(json_text);
+        vfs_close(v);
+        return;
+    }
+    json_text[v->size] = '\0';
+    vfs_close(v);
+
+    xapi_JsonDocument document;
+    memset(&document, 0, sizeof(document));
+    if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+        document.root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
+        if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
+            clock_hour_offset = (int)timezone->as.numberValue;
+    }
+    xapi_freeJsonDocument(&document);
+    free(json_text);
 
     if (clock_hour_offset < 0)
         clock_hour_offset = 0;
-
-    vfs_close(v);
 }
 
 static uint64_t taskmgr_process_memory_bytes(pcb_t process, uint64_t thread_count)
