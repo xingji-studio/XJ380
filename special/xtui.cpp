@@ -21,6 +21,8 @@
 #include <graphics/window/window.h>
 #include <krlibc.h>
 #include <mm/frame.h>
+#include <mm/buddy.h>
+#include <mm/memory.h>
 #include <mm/uaccess.h>
 #include <pci/pci.h>
 #include <proto.hpp>
@@ -28,6 +30,7 @@
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
+#include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <ttf.h>
@@ -420,10 +423,39 @@ void do_xapi_GetTimeX(uint64_t tt)
 }
 
 extern uint64_t memory_total_size;
+extern XSK_SMP_INFO *xsi;
+extern volatile uint64_t system_cpu_total_ticks;
+extern volatile uint64_t system_cpu_busy_ticks;
 
 uint64_t do_xapi_GetMemorySize()
 {
     return memory_total_size / 1024;
+}
+
+uint64_t do_xapi_GetSystemStats(uint64_t buffer)
+{
+    if (buffer == 0) return (uint64_t)-EINVAL;
+
+    XapiSystemStats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.cpu_total_ticks = __atomic_load_n(&system_cpu_total_ticks, __ATOMIC_RELAXED);
+    stats.cpu_busy_ticks  = __atomic_load_n(&system_cpu_busy_ticks, __ATOMIC_RELAXED);
+    stats.cpu_count       = xsi != NULL ? xsi->cpu_count : 1;
+    stats.timestamp_ns    = nanoTime();
+
+    for (int i = 0; i < __MAX_NR_ZONES; ++i)
+    {
+        zone_t *zone = zones[i];
+        if (zone == NULL) continue;
+        spin_lock(&zone->allocator.lock);
+        stats.memory_total_bytes += zone->managed_pages * PAGE_SIZE;
+        stats.memory_free_bytes += zone->free_pages * PAGE_SIZE;
+        spin_unlock(&zone->allocator.lock);
+    }
+
+    if (!copy_to_user_pagedir(xapi_current_pagedir(), (void *)buffer, &stats, sizeof(stats)))
+        return (uint64_t)-EFAULT;
+    return 0;
 }
 
 void do_xapi_Run(char *path)
@@ -1033,8 +1065,23 @@ static uint64_t taskmgr_count_windows(pcb_t process, uint64_t *thread_count)
     return windows;
 }
 
+static uint64_t taskmgr_process_runtime_ticks(pcb_t process)
+{
+    if (process == NULL || process->thread_queue == NULL) return 0;
+
+    uint64_t runtime_ticks = 0;
+    spin_lock(&process->thread_queue->lock);
+    queue_foreach(process->thread_queue, node)
+    {
+        tcb_t thread = (tcb_t)node->data;
+        if (thread != NULL) runtime_ticks += __atomic_load_n(&thread->runtime_ticks, __ATOMIC_RELAXED);
+    }
+    spin_unlock(&process->thread_queue->lock);
+    return runtime_ticks;
+}
+
 static void taskmgr_fill_info(XapiTaskInfo *info, pcb_t process, tcb_t thread, uint64_t thread_count,
-                              uint64_t window_count, uint64_t memory_bytes)
+                              uint64_t window_count, uint64_t memory_bytes, uint64_t runtime_ticks)
 {
     memset(info, 0, sizeof(XapiTaskInfo));
     info->pid            = process->pid;
@@ -1045,6 +1092,7 @@ static void taskmgr_fill_info(XapiTaskInfo *info, pcb_t process, tcb_t thread, u
     info->thread_count   = thread_count;
     info->window_count   = window_count;
     info->memory_bytes   = memory_bytes;
+    info->cpu_runtime_ticks = runtime_ticks;
     info->process_status = process->status;
     info->thread_status  = thread != NULL ? thread->status : process->status;
     taskmgr_copy_name(info->process_name, process->name);
@@ -1071,12 +1119,13 @@ uint64_t do_xapi_GetTaskList(uint64_t buffer, uint64_t max_count)
         uint64_t thread_count = 0;
         uint64_t window_count = taskmgr_count_windows(process, &thread_count);
         uint64_t memory_bytes = taskmgr_process_memory_bytes(process, thread_count);
+        uint64_t runtime_ticks = taskmgr_process_runtime_ticks(process);
 
         if (process->thread_queue == NULL || thread_count == 0)
         {
             if (written >= max_count) break;
             XapiTaskInfo info;
-            taskmgr_fill_info(&info, process, NULL, thread_count, window_count, memory_bytes);
+            taskmgr_fill_info(&info, process, NULL, thread_count, window_count, memory_bytes, runtime_ticks);
             if (!copy_to_user_pagedir(pagedir, &out[written], &info, sizeof(info)))
             {
                 copy_fault = true;
@@ -1094,7 +1143,7 @@ uint64_t do_xapi_GetTaskList(uint64_t buffer, uint64_t max_count)
             tcb_t thread = (tcb_t)tnode->data;
             if (thread == NULL) continue;
             XapiTaskInfo info;
-            taskmgr_fill_info(&info, process, thread, thread_count, window_count, memory_bytes);
+            taskmgr_fill_info(&info, process, thread, thread_count, window_count, memory_bytes, runtime_ticks);
             if (!copy_to_user_pagedir(pagedir, &out[written], &info, sizeof(info)))
             {
                 copy_fault = true;

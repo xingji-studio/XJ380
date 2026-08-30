@@ -2,6 +2,7 @@
 #include <efi/boot.h>
 #include <efi/efi.h>
 #include <efi/fbc.h>
+#include <errno.h>
 #include <font.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/partition.h>
@@ -704,6 +705,40 @@ void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t widt
     }
     xapi_mark_window_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, (int)(x + width) + base_x,
                            (int)(y + height) + base_y);
+}
+
+uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height)
+{
+    if (sht_img == NULL || sht_img->temp_buffer == NULL) return (uint64_t)-ENODEV;
+    if (width == 0 || height == 0) return (uint64_t)-EINVAL;
+
+    uint32_t screen_width = sht_img->scrx;
+    uint32_t screen_height = sht_img->scry;
+    page_directory_t *pagedir = xapi_current_pagedir();
+    if (!copy_to_user_pagedir(pagedir, (void *)width, &screen_width, sizeof(screen_width)) ||
+        !copy_to_user_pagedir(pagedir, (void *)height, &screen_height, sizeof(screen_height)))
+        return (uint64_t)-EFAULT;
+    if (buffer == 0) return 0;
+
+    size_t pixel_count = 0;
+    size_t byte_count = 0;
+    if (!xapi_checked_mul_size((size_t)screen_width, (size_t)screen_height, &pixel_count) ||
+        !xapi_checked_mul_size(pixel_count, sizeof(SHEET_BUFFER), &byte_count))
+        return (uint64_t)-EINVAL;
+    if (pixel_capacity < pixel_count) return (uint64_t)-ENOSPC;
+
+    SHEET_BUFFER *snapshot = (SHEET_BUFFER *)malloc(byte_count);
+    if (snapshot == NULL) return (uint64_t)-ENOMEM;
+
+    flush_sheet_damage_queue_now(sht_img);
+    lock_sheet_manager();
+    memcpy(snapshot, sht_img->temp_buffer, byte_count);
+    unlock_sheet_manager();
+    for (size_t i = 0; i < pixel_count; ++i) snapshot[i].a = 0xff;
+
+    bool copied = copy_to_user_pagedir(pagedir, (void *)buffer, snapshot, byte_count);
+    free(snapshot);
+    return copied ? 0 : (uint64_t)-EFAULT;
 }
 
 int do_xapi_RefreshWindow(uint64_t handle)

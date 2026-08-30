@@ -18,6 +18,7 @@ static bool kb_e0_prefix = false;
 static bool kb_win_r_down = false;
 static bool kb_win_d_down = false;
 static bool kb_win_space_down = false;
+static bool kb_win_shift_s_down = false;
 static bool kb_alt_tab_down = false;
 static uint8_t kb_ps2_pressed_values[2][128];
 static uint8_t kb_usb_pressed_values[256];
@@ -61,12 +62,14 @@ static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, 
 #define KB_PS2_TAB_MAKE_CODE 0x0f
 #define KB_PS2_R_MAKE_CODE 0x13
 #define KB_PS2_D_MAKE_CODE 0x20
+#define KB_PS2_S_MAKE_CODE 0x1f
 #define KB_PS2_SPACE_MAKE_CODE 0x39
 #define KB_PS2_LEFT_WIN_MAKE_CODE 0x5b
 #define KB_PS2_RIGHT_WIN_MAKE_CODE 0x5c
 #define KB_USB_TAB_USAGE 0x2b
 #define KB_USB_R_USAGE 0x15
 #define KB_USB_D_USAGE 0x07
+#define KB_USB_S_USAGE 0x16
 #define KB_USB_SPACE_USAGE 0x2c
 #define KB_USB_LEFT_GUI_USAGE 0xe3
 #define KB_USB_RIGHT_GUI_USAGE 0xe7
@@ -78,6 +81,7 @@ enum keyboard_global_shortcut_key
     KeyboardGlobalShortcutRunDialog,
     KeyboardGlobalShortcutShowDesktop,
     KeyboardGlobalShortcutLauncher,
+    KeyboardGlobalShortcutScreenshot,
     KeyboardGlobalShortcutWin,
 };
 
@@ -86,6 +90,7 @@ enum keyboard_global_shortcut_action
     KeyboardGlobalActionRunDialog,
     KeyboardGlobalActionShowDesktop,
     KeyboardGlobalActionLauncher,
+    KeyboardGlobalActionScreenshot,
 };
 
 struct keyboard_usb_repeat_slot
@@ -320,6 +325,7 @@ static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
             kb_win_r_down = false;
             kb_win_d_down = false;
             kb_win_space_down = false;
+            kb_win_shift_s_down = false;
         }
         return;
     default:
@@ -341,6 +347,11 @@ static void keyboard_launch_launcher()
     create_user_process_singleton_from_file((char *)"/apps/system/launcher.elf", NULL, NULL);
 }
 
+static void keyboard_launch_snipping_tool()
+{
+    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool.elf", NULL, NULL);
+}
+
 static void keyboard_switch_window()
 {
     alt_tab_preview_next(xwmii, sht_img);
@@ -356,6 +367,7 @@ static void keyboard_reset_win_shortcut_latches()
     kb_win_r_down = false;
     kb_win_d_down = false;
     kb_win_space_down = false;
+    kb_win_shift_s_down = false;
 }
 
 static void keyboard_run_global_action(keyboard_global_shortcut_action action)
@@ -370,6 +382,9 @@ static void keyboard_run_global_action(keyboard_global_shortcut_action action)
         return;
     case KeyboardGlobalActionLauncher:
         keyboard_launch_launcher();
+        return;
+    case KeyboardGlobalActionScreenshot:
+        keyboard_launch_snipping_tool();
         return;
     default:
         return;
@@ -403,6 +418,24 @@ static bool keyboard_handle_win_shortcut(bool pressed, bool *down_flag,
     return kb_fifo.win;
 }
 
+static bool keyboard_handle_screenshot_shortcut(bool pressed)
+{
+    if (pressed && kb_fifo.win && kb_fifo.shift && !kb_win_shift_s_down)
+    {
+        kb_win_shift_s_down = true;
+        keyboard_run_global_action(KeyboardGlobalActionScreenshot);
+        return true;
+    }
+
+    if (!pressed)
+    {
+        bool was_down = kb_win_shift_s_down;
+        kb_win_shift_s_down = false;
+        return was_down || (kb_fifo.win && kb_fifo.shift);
+    }
+    return kb_fifo.win && kb_fifo.shift;
+}
+
 static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key, bool pressed)
 {
     switch (key)
@@ -415,6 +448,8 @@ static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key
         return keyboard_handle_win_shortcut(pressed, &kb_win_d_down, KeyboardGlobalActionShowDesktop);
     case KeyboardGlobalShortcutLauncher:
         return keyboard_handle_win_shortcut(pressed, &kb_win_space_down, KeyboardGlobalActionLauncher);
+    case KeyboardGlobalShortcutScreenshot:
+        return keyboard_handle_screenshot_shortcut(pressed);
     case KeyboardGlobalShortcutWin:
         kb_fifo.win = pressed;
         if (!pressed) keyboard_reset_win_shortcut_latches();
@@ -446,6 +481,8 @@ static keyboard_global_shortcut_key keyboard_ps2_global_shortcut_key(uint8_t mak
         return KeyboardGlobalShortcutRunDialog;
     case KB_PS2_D_MAKE_CODE:
         return KeyboardGlobalShortcutShowDesktop;
+    case KB_PS2_S_MAKE_CODE:
+        return KeyboardGlobalShortcutScreenshot;
     case KB_PS2_SPACE_MAKE_CODE:
         return KeyboardGlobalShortcutLauncher;
     default:
@@ -463,6 +500,8 @@ static keyboard_global_shortcut_key keyboard_usb_global_shortcut_key(uint8_t usa
         return KeyboardGlobalShortcutRunDialog;
     case KB_USB_D_USAGE:
         return KeyboardGlobalShortcutShowDesktop;
+    case KB_USB_S_USAGE:
+        return KeyboardGlobalShortcutScreenshot;
     case KB_USB_SPACE_USAGE:
         return KeyboardGlobalShortcutLauncher;
     case KB_USB_LEFT_GUI_USAGE:

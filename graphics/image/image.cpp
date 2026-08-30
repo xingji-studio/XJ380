@@ -62,6 +62,12 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
  */
 spin_t PPlk = SPIN_INIT;
 
+struct image_decode_guard
+{
+    image_decode_guard() { spin_lock(&PPlk); }
+    ~image_decode_guard() { spin_unlock(&PPlk); }
+};
+
 void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
 {
     spin_lock(&PPlk);
@@ -81,7 +87,14 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
         spin_unlock(&PPlk);
         return;
     }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    {
+        write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        spin_unlock(&PPlk);
+        return;
+    }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     /* source memory no longer needed after load */
     free(bf);
@@ -139,6 +152,7 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
  */
 void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
 {
+    image_decode_guard guard;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -153,7 +167,13 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
         vfs_close(v);
         return;
     }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    {
+        write_serial_fmt("PrintPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        return;
+    }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     free(bf);
     if (!b)
@@ -193,6 +213,7 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
 
 bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
 {
+    image_decode_guard guard;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -207,7 +228,13 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
         vfs_close(v);
         return false;
     }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    {
+        write_serial_fmt("LoadPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        return false;
+    }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     free(bf);
     if (!b)
@@ -224,6 +251,7 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
 
 void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
 {
+    image_decode_guard guard;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -238,7 +266,13 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
         vfs_close(v);
         return;
     }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    {
+        write_serial_fmt("LoadPictureOgM: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        return;
+    }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     if (!b)
     {
@@ -282,7 +316,14 @@ void GetPictureSize(int *w, int *h, char *path)
         spin_unlock(&PPlk);
         return;
     }
-    vfs_read(v, (uint8_t *)bf, 0, v->size);
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    {
+        write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        free(bf);
+        vfs_close(v);
+        spin_unlock(&PPlk);
+        return;
+    }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, w, h, &bpp, 0);
     /* source memory no longer needed after load */
     free(bf);

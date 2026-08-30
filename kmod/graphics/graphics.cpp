@@ -218,6 +218,9 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_WRITEBUFFERA:
         do_xapi_WriteBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
+    case XAPI_CAPTURE_SCREEN:
+        regs->rax = do_xapi_CaptureScreen(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        break;
     case XAPI_REFRESH_WINDOW: regs->rax = (uint64_t)do_xapi_RefreshWindow(regs->rdi); break;
     case XAPI_BUTTON: do_xapi_Button(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
     case XAPI_BUTTON_EMP: do_xapi_ButtonEmp(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
