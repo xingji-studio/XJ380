@@ -74,4 +74,6 @@ typedef enum mouse_type {
 
 #    define KB_EN_MOUSE_INTFACE 0xa8
 
+extern "C" int mouse_transform_wheel_delta(int wheel);
+
 #endif

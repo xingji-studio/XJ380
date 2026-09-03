@@ -263,6 +263,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 #define XAPI_GET_SYSTEM_STATS          7472
+#define XAPI_SET_WHEEL_REVERSE         7474
 #define XAPI_CAPTURE_SCREEN            7473
 
 // 4-1

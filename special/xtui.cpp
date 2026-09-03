@@ -598,6 +598,17 @@ static int settings_json_normalize_language(int language)
     return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
 }
 
+static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
+{
+    bool enabled = false;
+    if (root != NULL && root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *value = xapi_jsonObjectGet(root, "wheel_reverse");
+        enabled = value != NULL && value->type == XAPI_JSON_VALUE_BOOL && value->as.boolValue;
+    }
+    set_mouse_wheel_reverse(enabled);
+}
+
 static bool settings_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
 {
     if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
@@ -916,6 +927,8 @@ static void migrate_user_settings_after_login(const char *username)
 {
     if (username == NULL || username[0] == '\0') return;
 
+    set_mouse_wheel_reverse(false);
+
     char json_path[256];
     char legacy_path[256];
     snprintf(json_path, sizeof(json_path), "/users/%s/settings.json", username);
@@ -954,6 +967,8 @@ static void migrate_user_settings_after_login(const char *username)
         }
     }
     if (json_node != NULL) vfs_close(json_node);
+
+    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
 
     if (json_valid && json_complete)
     {

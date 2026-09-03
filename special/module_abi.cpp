@@ -8,6 +8,7 @@
 #include <mm/lazyalloc.h>
 #include <mm/page.h>
 #include <mutex.h>
+#include <ps2/mouse.h>
 #include <proto.hpp>
 #include <rtc.h>
 #include <serial_overlay.h>
@@ -43,6 +44,7 @@ EXPORT_SYMBOL(init_xuls);
 EXPORT_SYMBOL(inb);
 EXPORT_SYMBOL(outb);
 EXPORT_SYMBOL(send_eoi);
+EXPORT_SYMBOL(mouse_transform_wheel_delta);
 EXPORT_SYMBOL(sys_close);
 EXPORT_SYMBOL(sys_pipe2);
 EXPORT_SYMBOL(user_session_use_root);

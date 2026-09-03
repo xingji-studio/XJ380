@@ -298,6 +298,11 @@ extern "C" UINT64	xapi_GetTimeNano() {
 	return enter_syscall(XAPI_GET_TIME_NANO, 0, 0, 0, 0, 0, 0);
 }
 
+extern "C" UINT64 xapi_SetWheelReverse(UINT64 enabled)
+{
+    return enter_syscall(XAPI_SET_WHEEL_REVERSE, enabled, 0, 0, 0, 0, 0);
+}
+
 // 3-6
 extern "C" void	xapi_Broken(WSTR broken_info) {
 	enter_syscall(XAPI_BROKEN, (uint64_t)broken_info, 0, 0, 0, 0, 0);

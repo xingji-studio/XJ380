@@ -1688,7 +1688,7 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
-        ms_dec.scroll = -wheel_delta;
+        ms_dec.scroll = mouse_transform_wheel_delta(-wheel_delta);
         // 更新鼠标位置
         mouse_x += ms_dec.x;
         mouse_y += ms_dec.y;
@@ -1772,7 +1772,7 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
     __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_btn), __ATOMIC_RELEASE);
     ms_dec.x   = dx;
     ms_dec.y   = dy;
-    ms_dec.scroll += wheel;
+    ms_dec.scroll += mouse_transform_wheel_delta(wheel);
 
     mouse_x += dx;
     mouse_y += dy;

@@ -62,7 +62,6 @@ static int              g_item_count = 0;
 static int              g_active_control_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
-static bool             g_wheel_reverse = false;
 
 static char *cm_trim(char *text)
 {
@@ -336,11 +335,6 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
         {
             about_memory_show_mb = read_settings_bool(name, about_memory_show_mb);
             strcpy(buffer, about_memory_show_mb ? "1" : "0");
-        }
-        else if (strcmp(name, "wheel_reverse") == 0)
-        {
-            g_wheel_reverse = read_settings_bool(name, g_wheel_reverse);
-            strcpy(buffer, g_wheel_reverse ? "1" : "0");
         }
         else
         {
@@ -683,6 +677,12 @@ void draw_setting()
     cm_draw_scrollbar();
 }
 
+static void cm_set_wheel_reverse(bool enabled)
+{
+    change_settings_bool("wheel_reverse", enabled);
+    xapi_SetWheelReverse(enabled ? 1 : 0);
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -707,8 +707,8 @@ static void cm_run_action(char *action)
     else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
     else if (strcmp(action, "toggle_wheel_reverse") == 0)
     {
-        g_wheel_reverse = !read_settings_bool("wheel_reverse", g_wheel_reverse);
-        change_settings_bool("wheel_reverse", g_wheel_reverse);
+        bool enabled = !read_settings_bool("wheel_reverse", false);
+        cm_set_wheel_reverse(enabled);
     }
     draw_background_body();
 }
@@ -747,9 +747,12 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
     {
         const char *name = item->fields[2] + 1;
         bool value = data != 0;
-        change_settings_bool(name, value);
-        if (strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
-        else if (strcmp(name, "wheel_reverse") == 0) g_wheel_reverse = value;
+        if (strcmp(name, "wheel_reverse") == 0) cm_set_wheel_reverse(value);
+        else
+        {
+            change_settings_bool(name, value);
+            if (strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
+        }
         draw_background_body();
         return true;
     }
@@ -799,9 +802,8 @@ bool ctrlmenu_settings_handle_click(int x, int y)
 void ctrlmenu_settings_scroll(int delta)
 {
     if (delta == 0 || cindex != 3) return;
-    int direction = g_wheel_reverse ? -1 : 1;
     int old_scroll = g_scroll_y;
-    g_scroll_y -= delta * 54 * direction;
+    g_scroll_y -= delta * 54;
     cm_clamp_scroll();
     if (old_scroll != g_scroll_y) draw_background_body();
 }

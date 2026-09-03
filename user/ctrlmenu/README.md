@@ -20,4 +20,4 @@
 `@system_version`、`@kernel_version`、`@cpu`、`@memory`、`@resolution`、
 `@memory_mb`、`@background`、`@ctrlmenu_background`、`@current_time`、`@timezone`、`@language` 和
 `@wheel_reverse`。
-用户设置保存在 `/users/<用户名>/settings.json`。其中 `background` 是桌面壁纸，`ctrlmenu_background` 同时用于控制中心和登录界面，默认分别为 `background2.png` 和 `background3.png`。JSON 对象的键名与样式文件中的 `@` 动态值名称对应；缺少的键会在首次读取时按默认值创建。可写设置仍需要在 `cm_settings.cpp` 的 action 分派中绑定后端，以免配置文件获得任意系统调用能力。
+用户设置保存在 `/users/<用户名>/settings.json`。其中 `background` 是桌面壁纸，`ctrlmenu_background` 同时用于控制中心和登录界面，默认分别为 `background2.png` 和 `background3.png`；`wheel_reverse` 是在用户登录时恢复的全局鼠标滚轮方向设置。JSON 对象的键名与样式文件中的 `@` 动态值名称对应；缺少的键会在首次读取时按默认值创建。可写设置仍需要在 `cm_settings.cpp` 的 action 分派中绑定后端，以免配置文件获得任意系统调用能力。

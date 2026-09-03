@@ -63,7 +63,7 @@ h1|设备^Devices
 text|管理输入设备及其他硬件相关选项。^Manage input devices and other hardware-related options.
 h2|鼠标^Mouse
 h3|滚轮^Scroll Wheel
-switch|控制中心滚轮反转^Reverse Control Center scrolling|反转本次控制中心会话的页面滚动方向^Reverse page scrolling for this Control Center session|@wheel_reverse|toggle_wheel_reverse
+switch|全局滚轮反转^Reverse scrolling|反转所有应用和窗口中的鼠标滚轮方向。^Reverse mouse wheel direction in all apps and windows.|@wheel_reverse|toggle_wheel_reverse
 divider
 h2|配置能力示例^Configuration Examples
 text|页面支持一级、二级、三级标题、正文、键值、右侧按钮、右侧输入框、开关、分隔线和动态列表。^Pages support headings, text, key-value rows, right-side buttons, inputs, switches, dividers, and dynamic lists.
