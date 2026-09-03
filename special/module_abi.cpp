@@ -48,6 +48,8 @@ EXPORT_SYMBOL(mouse_transform_wheel_delta);
 EXPORT_SYMBOL(sys_close);
 EXPORT_SYMBOL(sys_pipe2);
 EXPORT_SYMBOL(user_session_use_root);
+EXPORT_SYMBOL(user_session_is_ready);
+EXPORT_SYMBOL(user_session_set_ready);
 EXPORT_SYMBOL(page_table_get_flags);
 EXPORT_SYMBOL(get_physical_memory_offset);
 EXPORT_SYMBOL(write_serial_dec);

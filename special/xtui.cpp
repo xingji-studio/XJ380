@@ -235,7 +235,11 @@ uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password)
     }
 
     ret = user_session_login(kusername, kpassword);
-    if (ret == 0 && current_user != NULL) migrate_user_settings_after_login(current_user->name);
+    if (ret == 0 && current_user != NULL)
+    {
+        migrate_user_settings_after_login(current_user->name);
+        user_session_set_ready(true);
+    }
     free(kusername);
     free(kpassword);
     return (uint64_t)ret;
@@ -255,7 +259,11 @@ uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password)
     }
 
     ret = user_session_create_first(kusername, kpassword);
-    if (ret == 0 && current_user != NULL) migrate_user_settings_after_login(current_user->name);
+    if (ret == 0 && current_user != NULL)
+    {
+        migrate_user_settings_after_login(current_user->name);
+        user_session_set_ready(true);
+    }
     free(kusername);
     free(kpassword);
     return (uint64_t)ret;

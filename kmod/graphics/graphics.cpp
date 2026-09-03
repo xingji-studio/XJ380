@@ -301,7 +301,7 @@ static void graphics_worker(void *)
     user_session_use_root();
     init_xuls();
     create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
-    while (current_user == NULL || current_user->user_type == XUT_Root)
+    while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
         graphics_dispatch_keyboard_character();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
