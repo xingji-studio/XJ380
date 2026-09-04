@@ -771,6 +771,11 @@ static void cm_json_set_default(CmJsonSetting *setting, const char *name)
         setting->type = CM_JSON_NUMBER;
         setting->number_value = XJ380_LANGUAGE_ZH_CN;
     }
+    else if (strcmp(name, "show_hardware_usage") == 0)
+    {
+        setting->type = CM_JSON_BOOL;
+        setting->bool_value = true;
+    }
     else
     {
         setting->type = CM_JSON_BOOL;

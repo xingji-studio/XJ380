@@ -22,6 +22,7 @@ value|运行内存^Memory|@memory
 value|系统类型^System Type|x64 操作系统，基于 x86_64 处理器^x64 operating system, based on x86_64 processors
 h3|显示^Display
 value|当前分辨率^Current Resolution|@resolution
+switch|显示硬件利用率^Show hardware usage|在桌面顶部显示 CPU、内存和网络状态。^Show CPU, memory, and network status in the desktop top bar.|@show_hardware_usage|toggle_hardware_usage
 switch|以 MB 显示内存^Show memory in MB|关闭时以 GB 显示^Shows GB when disabled|@memory_mb|toggle_memory_unit
 
 page|network|网络^Network

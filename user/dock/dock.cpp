@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xapi_json.h>
 #include <xj380_i18n.h>
 
 static HDLE            g_handle = 0;
@@ -11,6 +12,7 @@ static bool            g_cpu_percent_valid   = false;
 static UINT32          g_cpu_percent         = 0;
 static UINT32          g_memory_percent      = 0;
 static UINT32          g_network_state       = 0;
+static bool            g_show_hardware_usage = true;
 
 static const UINT32 DOCK_GLASS   = 0xffffff7d;
 static const UINT32 BLACK        = 0x000000ff;
@@ -80,15 +82,106 @@ static int topbar_x1()
 static int topbar_x2()
 { return (int)(g_width * 13 / 16); }
 
+static int system_stats_x2()
+{ return topbar_x2() - 48; }
+
+static int maximum_text_width(const char *first, const char *second)
+{
+    int first_width  = (int)xapi_CalcTextWidth((char *)first, 10);
+    int second_width = (int)xapi_CalcTextWidth((char *)second, 10);
+    return first_width > second_width ? first_width : second_width;
+}
+
+static int system_stats_width()
+{
+    int cpu_width     = maximum_text_width("CPU 100%", "CPU --%");
+    int memory_width  = maximum_text_width("MEM 100%", "MEM --%");
+    int network_width = maximum_text_width("NET ...", "NET OFF");
+    network_width     = network_width > maximum_text_width("NET ON", "NET --")
+                            ? network_width
+                            : maximum_text_width("NET ON", "NET --");
+    return cpu_width + memory_width + network_width + 30;
+}
+
 static int system_stats_x1()
 {
-    int preferred = topbar_x2() - 218;
+    int preferred = system_stats_x2() - system_stats_width();
     int minimum   = topbar_x1() + 32;
     return preferred > minimum ? preferred : minimum;
 }
 
-static int system_stats_x2()
-{ return topbar_x2() - 48; }
+static bool read_hardware_usage_setting(bool *enabled)
+{
+    if (enabled == NULL) return false;
+
+    UserInfo user;
+    memset(&user, 0, sizeof(user));
+    xapi_GetCurrentUser(&user);
+    if (user.name[0] == '\0')
+    {
+        *enabled = true;
+        return true;
+    }
+
+    char path[256];
+    memset(path, 0, sizeof(path));
+    snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
+
+    XFILE *file = xapi_OpenFile(path);
+    if (file == NULL)
+    {
+        *enabled = true;
+        return true;
+    }
+    if (file->buffer == NULL || file->length == 0 || file->length > 65535)
+    {
+        xapi_CloseFile(file);
+        return false;
+    }
+
+    char *json_text = (char *)malloc((size_t)file->length + 1);
+    if (json_text == NULL)
+    {
+        xapi_CloseFile(file);
+        return false;
+    }
+    memcpy(json_text, file->buffer, (size_t)file->length);
+    json_text[file->length] = '\0';
+    xapi_CloseFile(file);
+
+    bool valid = false;
+    xapi_JsonDocument document;
+    memset(&document, 0, sizeof(document));
+    if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+        document.root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
+        if (value == NULL)
+        {
+            *enabled = true;
+            valid = true;
+        }
+        else if (value->type == XAPI_JSON_VALUE_BOOL)
+        {
+            *enabled = value->as.boolValue != 0;
+            valid = true;
+        }
+    }
+    xapi_freeJsonDocument(&document);
+    free(json_text);
+    return valid;
+}
+
+static bool update_hardware_usage_setting()
+{
+    bool enabled = g_show_hardware_usage;
+    if (!read_hardware_usage_setting(&enabled) || enabled == g_show_hardware_usage) return false;
+
+    g_show_hardware_usage = enabled;
+    g_have_stats_baseline  = false;
+    g_cpu_percent_valid    = false;
+    return true;
+}
 
 static UINT32 clamp_percent(UINT64 value)
 { return value > 100 ? 100 : (UINT32)value; }
@@ -168,9 +261,9 @@ static void sample_system_stats()
 
 static void draw_system_stats()
 {
-    int  x1      = system_stats_x1();
-    int  x2      = system_stats_x2();
-    bool compact = x2 - x1 < 165;
+    int x1 = system_stats_x1();
+    int x2 = system_stats_x2();
+    if (x2 <= x1) return;
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
 
     char cpu_text[16];
@@ -208,30 +301,15 @@ static void draw_system_stats()
     default: strcpy(network_text, "NET --"); break;
     }
 
-    if (compact)
+    char  *texts[]  = {cpu_text, memory_text, network_text};
+    UINT32 colors[] = {CPU_COLOR, MEMORY_COLOR, network_color};
+    int    cursor   = x1 + 2;
+    for (int i = 0; i < 3; i++)
     {
-        char compact_cpu[8];
-        char compact_memory[8];
-        if (g_stats_available && g_cpu_percent_valid)
-            snprintf(compact_cpu, sizeof(compact_cpu), "C%u", g_cpu_percent);
-        else
-            strcpy(compact_cpu, "C-");
-        if (g_stats_available)
-            snprintf(compact_memory, sizeof(compact_memory), "M%u", g_memory_percent);
-        else
-            strcpy(compact_memory, "M-");
-        xapi_DrawText(g_handle, x1 + 2, 1, compact_cpu, 10, CPU_COLOR);
-        xapi_DrawText(g_handle, x1 + 32, 1, compact_memory, 10, MEMORY_COLOR);
-        xapi_DrawText(g_handle, x1 + 62, 1, (char *)"N", 10, network_color);
-    }
-    else
-    {
-        int cpu_x     = x1 + 2;
-        int memory_x  = cpu_x + (int)xapi_CalcTextWidth(cpu_text, 10) + 12;
-        int network_x = memory_x + (int)xapi_CalcTextWidth(memory_text, 10) + 12;
-        xapi_DrawText(g_handle, (UINT32)cpu_x, 1, cpu_text, 10, CPU_COLOR);
-        xapi_DrawText(g_handle, (UINT32)memory_x, 1, memory_text, 10, MEMORY_COLOR);
-        xapi_DrawText(g_handle, (UINT32)network_x, 1, network_text, 10, network_color);
+        int width = (int)xapi_CalcTextWidth(texts[i], 10);
+        if (cursor + width > x2 - 4) break;
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, texts[i], 10, colors[i]);
+        cursor += width + 12;
     }
 }
 
@@ -286,12 +364,22 @@ static void draw_time()
     xapi_DrawText(g_handle, x2 - 40, 1, text, 10, BLACK);
 }
 
+static void draw_topbar_status()
+{
+    int x1 = system_stats_x1();
+    int x2 = topbar_x2();
+    if (x2 <= x1) return;
+
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
+    if (g_show_hardware_usage) draw_system_stats();
+    draw_time();
+}
+
 static void redraw_dock_after_layer_clear()
 {
     draw_bottom_dock();
     draw_topbar();
-    draw_system_stats();
-    draw_time();
+    draw_topbar_status();
     xapi_RefreshWindow(g_handle);
 }
 
@@ -301,8 +389,7 @@ static void refresh_topbar_only()
     int x2 = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     draw_topbar();
-    draw_system_stats();
-    draw_time();
+    draw_topbar_status();
     xapi_RefreshPartWindow(g_handle, x1, 0, x2, 24);
 }
 
@@ -341,7 +428,7 @@ static void handle_topbar_click(int x, int y)
         return;
     }
 
-    if (x >= system_stats_x1() && x < system_stats_x2())
+    if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
     {
         xapi_Run((char *)"/apps/system/netcfg.elf");
         return;
@@ -408,8 +495,12 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     SetMsgPrcor(g_handle, dock_MessagePrcor);
     clear_dock_layer_buffer();
-    sample_system_stats();
-    sample_network_status();
+    update_hardware_usage_setting();
+    if (g_show_hardware_usage)
+    {
+        sample_system_stats();
+        sample_network_status();
+    }
     redraw_dock_after_layer_clear();
 
     int last_min   = -1;
@@ -429,10 +520,17 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
         stats_tick++;
         if (stats_tick >= 2)
         {
-            sample_system_stats();
-            sample_network_status();
-            draw_system_stats();
-            xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, system_stats_x2(), 24);
+            bool display_changed = update_hardware_usage_setting();
+            if (g_show_hardware_usage)
+            {
+                sample_system_stats();
+                sample_network_status();
+            }
+            if (g_show_hardware_usage || display_changed)
+            {
+                draw_topbar_status();
+                xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, topbar_x2(), 24);
+            }
             stats_tick = 0;
         }
     }
