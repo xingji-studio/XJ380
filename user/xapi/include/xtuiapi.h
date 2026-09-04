@@ -135,8 +135,6 @@ void	xapi_GetCpuModel(WSTR version);
 UINT64	xapi_GetMemorySize(void);
 UINT64	xapi_GetTimeNano();
 
-UINT64  xapi_SetWheelReverse(UINT64 enabled);
-
 // 3-6
 void	xapi_Broken(WSTR broken_info);
 void	xapi_SendAppMessage(WSTR title, WSTR text);

@@ -3,6 +3,9 @@
 #include "cm_proto.h"
 #include "../../kernel/build_settings.h"
 
+/* Keep this control path on the private SXAH ABI; it is intentionally not an XAPI entry. */
+#define SXAH_SET_MOUSE_WHEEL_REVERSE 128956723895689210ULL
+
 static const char *CM_SETTINGS_PATH = "/system/resources/ctrlmenu.settings";
 static const int   CM_MAX_PAGES = 16;
 static const int   CM_MAX_ITEMS = 256;
@@ -680,7 +683,7 @@ void draw_setting()
 static void cm_set_wheel_reverse(bool enabled)
 {
     change_settings_bool("wheel_reverse", enabled);
-    xapi_SetWheelReverse(enabled ? 1 : 0);
+    enter_syscall(SXAH_SET_MOUSE_WHEEL_REVERSE, enabled ? 1 : 0, 0, 0, 0, 0, 0);
 }
 
 static void cm_run_action(char *action)

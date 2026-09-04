@@ -47,6 +47,7 @@ typedef struct {
 #define SXAH_CHECK_INPUT_BUFFER     128956723895689207      // 检查是否需要输入
 #define SXAH_UNLOCK_OUTPUT_LOCK     128956723895689208      // 完成输出，关闭输出锁
 #define SXAH_MESSAGE_ASK            128956723895689209      // message查询
+#define SXAH_SET_MOUSE_WHEEL_REVERSE 128956723895689210     // 设置全局鼠标滚轮方向
 #define SXAH_INSTALLER_ENUM_DISKS       128956723895689220
 #define SXAH_INSTALLER_START            128956723895689221
 #define SXAH_INSTALLER_PROGRESS         128956723895689222
@@ -263,7 +264,6 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 #define XAPI_GET_SYSTEM_STATS          7472
-#define XAPI_SET_WHEEL_REVERSE         7474
 #define XAPI_CAPTURE_SCREEN            7473
 
 // 4-1
