@@ -338,6 +338,7 @@ static const char *error_message(INT64 ret, bool create)
         return create ? login_tr("用户名或密码不符合要求。", "The username or password is invalid.") :
                         login_tr("请输入用户名和密码。", "Enter a username and password.");
     }
+    if (ret == -11) return login_tr("尝试次数过多，请稍后再试。", "Too many attempts. Please try again later.");
     if (ret == -2) return login_tr("没有找到这个用户。", "This user was not found.");
     if (ret == -5) return login_tr("写入账户信息失败，请检查磁盘。", "Failed to write account data. Check the disk.");
     return create ? login_tr("创建账户失败。", "Failed to create the account.") :
@@ -491,6 +492,14 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             return;
         }
 
+        // Handle the login control before user rows, whose first row overlaps its y range.
+        if (x > 436 && y > 168 && x < 460 && y < 192)
+        {
+            g_done = submit_login();
+            if (!g_done) draw_login();
+            return;
+        }
+
         for (UINT64 i = 0; i < g_user_count; i++)
         {
             int row_y = 130 + (int)i * 50;
@@ -502,11 +511,6 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
                 draw_login();
                 return;
             }
-        }
-        if (x > 436 && y > 168 && x < 460 && y < 192)
-        {
-            g_done = submit_login();
-            if (!g_done) draw_login();
         }
     }
 }
