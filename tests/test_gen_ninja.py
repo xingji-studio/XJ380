@@ -67,6 +67,17 @@ class GenNinjaLogTests(unittest.TestCase):
         self.assertNotIn("LINK browser objects", self.text)
 
 
+class GenNinjaImageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = generated_ninja_text()
+
+    def test_vdisk_alias_tracks_real_image_output(self) -> None:
+        self.assertIn("build XJ380.img: python_cmd ", self.text)
+        self.assertIn("build vdisk: phony XJ380.img", self.text)
+        self.assertNotIn("build vdisk XJ380.img: python_cmd ", self.text)
+
+
 class GenNinjaDiagnosticColorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

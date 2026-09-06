@@ -34,6 +34,7 @@ def uid_root(prefix: str) -> Path:
 
 def run(args: list[str], *, cwd: Path = ROOT, env_extra: dict[str, str] | None = None) -> None:
     proc_env = os.environ.copy()
+    proc_env["PATH"] = f"/usr/sbin:/sbin:{proc_env.get('PATH', '')}"
     if env_extra:
         proc_env.update(env_extra)
     subprocess.run(args, cwd=str(cwd), env=proc_env, check=True)
@@ -41,9 +42,11 @@ def run(args: list[str], *, cwd: Path = ROOT, env_extra: dict[str, str] | None =
 
 def shell(command: str, *, cwd: Path = ROOT, env_extra: dict[str, str] | None = None) -> None:
     proc_env = os.environ.copy()
+    proc_env["PATH"] = f"/usr/sbin:/sbin:{proc_env.get('PATH', '')}"
     if env_extra:
         proc_env.update(env_extra)
-    subprocess.run(["bash", "-lc", command], cwd=str(cwd), env=proc_env, check=True)
+    wrapped = f"export PATH=/usr/sbin:/sbin:$PATH; {command}"
+    subprocess.run(["bash", "-c", wrapped], cwd=str(cwd), env=proc_env, check=True)
 
 
 def capture(args: list[str]) -> str:
@@ -542,14 +545,33 @@ def find_browser_builtins(clang: str | None = None) -> tuple[str | None, str]:
 
     clang_bin = clang or find_tool(["clang"])
     if clang_bin:
+        libgcc = capture([clang_bin, "-print-libgcc-file-name", "-rtlib=compiler-rt"])
+        if libgcc and Path(libgcc).is_file():
+            return str(libgcc), "clang -print-libgcc-file-name"
+
         runtime_dir = capture([clang_bin, "--print-runtime-dir"])
         candidate = Path(runtime_dir) / "libclang_rt.builtins-x86_64.a" if runtime_dir else Path()
         if candidate.is_file():
             return str(candidate), "clang runtime dir"
 
+        resource_dir = capture([clang_bin, "--print-resource-dir"])
+        if resource_dir:
+            resource_path = Path(resource_dir)
+            for cand in [
+                resource_path / "lib" / "linux" / "libclang_rt.builtins-x86_64.a",
+                resource_path / "lib" / "x86_64-unknown-linux-gnu" / "libclang_rt.builtins-x86_64.a",
+                resource_path / "lib" / "x86_64-pc-linux-gnu" / "libclang_rt.builtins-x86_64.a",
+            ]:
+                if cand.is_file():
+                    return str(cand), "clang resource dir"
+
     matches = sorted(Path("/usr/lib/clang").glob("**/libclang_rt.builtins-x86_64.a"))
     if matches:
         return str(matches[-1]), "/usr/lib/clang"
+
+    llvm_matches = sorted(Path("/usr/lib").glob("llvm*/lib/clang/**/libclang_rt.builtins-x86_64.a"))
+    if llvm_matches:
+        return str(llvm_matches[-1]), "/usr/lib/llvm*"
 
     return None, "libclang_rt.builtins-x86_64.a not found"
 

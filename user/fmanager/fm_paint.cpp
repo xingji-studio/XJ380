@@ -1,21 +1,21 @@
-#include <x3api.h>
-#include <krlibc.h>
 #include "fm_proto.h"
+#include <krlibc.h>
+#include <x3api.h>
 #include <xguiapi.h>
 #include <xposix/stdlib.h>
 
 char path[1024] = "/";
 
 FILE_TYPEINFO_INDEX file_ti_index[2048];
-DirNode file_dir_cache[256];
+DirNode             file_dir_cache[256];
 
-bool need_duopage = false;
+bool need_duopage    = false;
 int  file_count_base = 0;
-int  file_count = 0;
+int  file_count      = 0;
 
 static const int FM_CONTENT_TOP = 148;
-static const int FM_ROW_HEIGHT = 24;
-static const int FM_SIDEBAR_W = 132;
+static const int FM_ROW_HEIGHT  = 24;
+static const int FM_SIDEBAR_W   = 132;
 
 /*
 static const char *xapi_demoSvgCheck =
@@ -75,12 +75,9 @@ bool fm_scrollbar_thumb_rect(int *x1, int *y1, int *x2, int *y2)
     if (thumb_h > track_h) thumb_h = track_h;
 
     int max_base = fm_max_scroll_base();
-    int travel = track_h - thumb_h;
-    int thumb_y = bar_y1;
-    if (max_base > 0 && travel > 0)
-    {
-        thumb_y += (file_count_base * travel + max_base / 2) / max_base;
-    }
+    int travel   = track_h - thumb_h;
+    int thumb_y  = bar_y1;
+    if (max_base > 0 && travel > 0) { thumb_y += (file_count_base * travel + max_base / 2) / max_base; }
 
     if (x1 != NULL) *x1 = bar_x1 + 2;
     if (y1 != NULL) *y1 = thumb_y;
@@ -92,21 +89,15 @@ bool fm_scrollbar_thumb_rect(int *x1, int *y1, int *x2, int *y2)
 static bool visible_index_is_valid(int visible_index)
 {
     int visible_count = file_count - file_count_base;
-    int visible_rows = fm_visible_rows();
-    if (visible_count > visible_rows)
-    {
-        visible_count = visible_rows;
-    }
+    int visible_rows  = fm_visible_rows();
+    if (visible_count > visible_rows) { visible_count = visible_rows; }
 
     return visible_index >= 0 && visible_index < visible_count;
 }
 
 static int fm_lower_ascii(int ch)
 {
-    if (ch >= 'A' && ch <= 'Z')
-    {
-        return ch + ('a' - 'A');
-    }
+    if (ch >= 'A' && ch <= 'Z') { return ch + ('a' - 'A'); }
     return ch;
 }
 
@@ -119,10 +110,7 @@ static int fm_compare_filename(const char *a, const char *b)
     {
         int ca = fm_lower_ascii((unsigned char)*a);
         int cb = fm_lower_ascii((unsigned char)*b);
-        if (ca != cb)
-        {
-            return ca - cb;
-        }
+        if (ca != cb) { return ca - cb; }
         a++;
         b++;
     }
@@ -133,37 +121,25 @@ static int fm_compare_filename(const char *a, const char *b)
 
 static int fm_compare_dirnode(const void *a, const void *b)
 {
-    const DirNode *left = (const DirNode *)a;
+    const DirNode *left  = (const DirNode *)a;
     const DirNode *right = (const DirNode *)b;
 
-    if (left->filetype != right->filetype)
-    {
-        return left->filetype ? -1 : 1;
-    }
+    if (left->filetype != right->filetype) { return left->filetype ? -1 : 1; }
 
     return fm_compare_filename(left->filename, right->filename);
 }
 
 static void fm_sort_file_cache()
 {
-    if (file_count > 1)
-    {
-        qsort(file_dir_cache, file_count, sizeof(file_dir_cache[0]), fm_compare_dirnode);
-    }
+    if (file_count > 1) { qsort(file_dir_cache, file_count, sizeof(file_dir_cache[0]), fm_compare_dirnode); }
 }
 
 bool fm_get_selected_file(DirNode *node)
 {
-    if (node == NULL || choosing_index < 0)
-    {
-        return false;
-    }
+    if (node == NULL || choosing_index < 0) { return false; }
 
     int file_index = choosing_index + file_count_base;
-    if (file_index < 0 || file_index >= file_count)
-    {
-        return false;
-    }
+    if (file_index < 0 || file_index >= file_count) { return false; }
 
     *node = file_dir_cache[file_index];
     return true;
@@ -225,9 +201,9 @@ static bool path_is_prefix(const char *path, const char *prefix)
 
 static void paint_sidebar_item(int index, const char *label, const char *target)
 {
-    int x = 8;
-    int y = FM_CONTENT_TOP + index * 34;
-    int w = fm_sidebar_width() - 16;
+    int  x        = 8;
+    int  y        = FM_CONTENT_TOP + index * 34;
+    int  w        = fm_sidebar_width() - 16;
     bool selected = strcmp(target, "/") == 0 ? strcmp(current_path, "/") == 0 : path_is_prefix(current_path, target);
     xapi_DrawRect(handle, x, y, x + w, y + 28, selected ? 0xe5f3ffff : 0xf8f8f8ff, true);
     xapi_DrawRect(handle, x, y, x + w, y + 28, selected ? 0x9cc7f4ff : 0xe4e4e4ff, false);
@@ -252,7 +228,7 @@ void paint_fm_back()
 {
     xapi_DeleteScrollBar(handle, FM_CMD_SCROLLBAR);
 
-    xapi_DrawRect(handle, 0, 0 , fmr_width - 1, 25, 0xeaeaeaff, true);
+    xapi_DrawRect(handle, 0, 0, fmr_width - 1, 25, 0xeaeaeaff, true);
     xapi_DrawRect(handle, 52, 4, fmr_width - 5, 22, 0xffffffff, true);
     xapi_DrawPNG(handle, 0, 26, fmr_width - 1, 94, "/system/resources/image/fm_bg.png");
     // xapi_DrawPNG(handle, 5, 4, 18, 18, "/system/icon/bleft.png");
@@ -277,8 +253,8 @@ void paint_fm_back()
 
 void paint_item(int index, char *name, bool is_folder, int size, bool is_choosing)
 {
-    int left = fm_list_left();
-    int y = FM_CONTENT_TOP + FM_ROW_HEIGHT * index;
+    int left  = fm_list_left();
+    int y     = FM_CONTENT_TOP + FM_ROW_HEIGHT * index;
     int right = fm_list_right();
     xapi_DrawRect(handle, left, y - 4, right, y + FM_ROW_HEIGHT - 4, 0xffffffff, true);
     if (is_choosing) xapi_DrawRect(handle, left, y - 4, right, y + FM_ROW_HEIGHT - 4, 0xe5f3ffff, true);
@@ -347,13 +323,13 @@ void paint_item(int index, char *name, bool is_folder, int size, bool is_choosin
                 xapi_DrawFA(handle, left + 6, y + 2, 12, "file");
             }
         }
-        else 
+        else
         {
             xapi_DrawText(handle, fm_type_x(), y - 3, fm_tr("未知类型文件", "Unknown File"), 10, 0x6d6d6dff);
             xapi_DrawFA(handle, left + 6, y + 2, 12, "file");
             // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/unknowfile.png");
         }
-type_is_found:
+    type_is_found:
         char file_size_str[32];
         memset(file_size_str, 0, sizeof(char) * 32);
         strcpy(file_size_str, xcr_int2char((size + 1023) / 1024));
@@ -364,52 +340,39 @@ type_is_found:
 
 static void refresh_visible_item(int visible_index)
 {
-    if (!visible_index_is_valid(visible_index))
-    {
-        return;
-    }
+    if (!visible_index_is_valid(visible_index)) { return; }
 
     int file_index = file_count_base + visible_index;
-    paint_item(visible_index,
-        file_dir_cache[file_index].filename,
-        file_dir_cache[file_index].filetype,
-        file_dir_cache[file_index].length,
-        (choosing_index == visible_index));
-    refresh_fm_part(fm_list_left(), FM_CONTENT_TOP + FM_ROW_HEIGHT * visible_index - 4,
-                    fmr_width - 1, FM_CONTENT_TOP + FM_ROW_HEIGHT * visible_index + 20);
+    paint_item(visible_index, file_dir_cache[file_index].filename, file_dir_cache[file_index].filetype,
+               file_dir_cache[file_index].length, (choosing_index == visible_index));
+    refresh_fm_part(fm_list_left(), FM_CONTENT_TOP + FM_ROW_HEIGHT * visible_index - 4, fmr_width - 1,
+                    FM_CONTENT_TOP + FM_ROW_HEIGHT * visible_index + 20);
 }
 
 void refresh_choose_change(int old_visible_index, int new_visible_index)
 {
-    if (register_lock)
-    {
-        return;
-    }
+    if (register_lock) { return; }
 
-    reg_lock();
+    if (!reg_lock()) return;
     refresh_visible_item(old_visible_index);
-    if (new_visible_index != old_visible_index)
-    {
-        refresh_visible_item(new_visible_index);
-    }
+    if (new_visible_index != old_visible_index) { refresh_visible_item(new_visible_index); }
     reg_unlock();
 }
 
 void paint_dir(char *path)
 {
     if (register_lock) return;
-    reg_lock();
+    if (!reg_lock()) return;
 
-    int32_t count = 0;
+    int32_t   count        = 0;
     const int visible_rows = fm_visible_rows();
     xapi_DrawRect(handle, 0, 0, fmr_width - 1, fmr_height - 1, 0xffffffff, true);
     DirNode *entries = NULL;
     xapi_SearchFile(path, &count, &entries);
     int32_t allocated_count = count;
-    file_count = count <= 0 || entries == NULL ? 0 : (int)count;
+    file_count              = count <= 0 || entries == NULL ? 0 : (int)count;
     if (file_count > 255) file_count = 255;
-    if (file_count != 0 && entries != NULL)
-        memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
+    if (file_count != 0 && entries != NULL) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
     xapi_SearchFile_freem(entries, allocated_count);
     fm_sort_file_cache();
 
@@ -422,20 +385,20 @@ void paint_dir(char *path)
             fm_clamp_scroll_base();
         }
     }
-    else 
+    else
     {
-        need_duopage = false;
+        need_duopage    = false;
         file_count_base = 0;
     }
 
     paint_fm_back();
     paint_sidebar();
-    
+
     xapi_DrawLine(handle, 0, 141, fmr_width - 1, 141, 0xc4c4c4ff);
     xapi_DrawText(handle, fm_list_left() + 12, 120, fm_tr("文件名称", "Name"), 10, 0x000000ff);
     xapi_DrawText(handle, fm_type_x(), 120, fm_tr("类型", "Type"), 10, 0x000000ff);
     xapi_DrawText(handle, fm_size_x(), 120, fm_tr("大小", "Size"), 10, 0x000000ff);
-    UINT64 tmp_fmr_width = 0;
+    UINT64 tmp_fmr_width  = 0;
     UINT64 tmp_fmr_height = 0;
     xapi_GetWindowSize(handle, &tmp_fmr_width, &tmp_fmr_height);
     if (count <= 0)
@@ -444,13 +407,11 @@ void paint_dir(char *path)
         xapi_DrawText(handle, tmp_fmr_width / 2 - 32 + 55, 154, fm_tr("空文件夹", "Empty Folder"), 10, 0x6d6d6dff);
     }
 
-    for (int i = file_count_base; i < ((file_count > visible_rows + file_count_base) ? visible_rows + file_count_base : file_count); i++)
+    for (int i = file_count_base;
+         i < ((file_count > visible_rows + file_count_base) ? visible_rows + file_count_base : file_count); i++)
     {
-        paint_item(i - file_count_base, 
-            file_dir_cache[i].filename, 
-            file_dir_cache[i].filetype, 
-            file_dir_cache[i].length, 
-            (choosing_index == i - file_count_base));
+        paint_item(i - file_count_base, file_dir_cache[i].filename, file_dir_cache[i].filetype,
+                   file_dir_cache[i].length, (choosing_index == i - file_count_base));
     }
     refresh_fm_part(0, 0, fmr_width - 1, fmr_height - 1);
 

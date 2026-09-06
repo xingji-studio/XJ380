@@ -1,33 +1,19 @@
-#include <x3api.h>
-#include <krlibc.h>
 #include "fm_proto.h"
+#include <krlibc.h>
+#include <x3api.h>
 
 bool get_file_type(char *name, char *type)
 {
-    char *p = name;
-    char *q = type;
-    bool have_type;
-    while (*p)
+    if (name == NULL || type == NULL) return false;
+
+    const char *dot = NULL;
+    for (const char *p = name; *p != '\0'; p++)
     {
-        p++;
-        if (*p == '.')
-            have_type = true;
+        if (*p == '.') dot = p;
     }
+    if (dot == NULL || dot == name || dot[1] == '\0') return false;
 
-    if (!have_type)
-        return false;
-    
-    while (*p != '.')
-        p--;
-
-    p++;
-
-    while (*p)
-    {
-        *q = *p;
-        p++; q++;
-    }
-    
+    strcpy(type, dot + 1);
     return true;
 }
 
@@ -35,14 +21,12 @@ void cat_path(char *folder_name)
 {
     char *p = current_path;
 
-    while (*p) p++;
+    while (*p)
+        p++;
 
     p--;
 
-    if (*p == '/')
-    {
-        strcat(current_path, folder_name);
-    }
+    if (*p == '/') { strcat(current_path, folder_name); }
     else
     {
         strcat(current_path, "/");
@@ -75,6 +59,6 @@ void record_current_path()
     path_p++;
 
     if (path_p == 20) path_p = 0;
-    
+
     choosing_index = -1;
 }

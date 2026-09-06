@@ -1426,11 +1426,12 @@ def main() -> None:
     # helper script because they are imperative workflows rather than compile
     # edges.  Ninja still tracks their visible target names here.
     n.build(
-        ["vdisk", "XJ380.img"],
+        "XJ380.img",
         "python_cmd",
         all_deps,
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
+    phony(n, "vdisk", ["XJ380.img"])
     n.build(
         "complete",
         "python_cmd",

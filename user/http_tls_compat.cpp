@@ -861,11 +861,11 @@ extern "C" size_t wcsnrtombs(char *dest, const wchar_t **src, size_t nwc, size_t
 {
     size_t copied = 0;
     if (src == NULL || *src == NULL) return 0;
-    while (copied < nwc && copied < len && (*src)[copied] != 0) {
+    while (copied < nwc && (dest == NULL || copied < len) && (*src)[copied] != 0) {
         if (dest != NULL) dest[copied] = (char)(*src)[copied];
         ++copied;
     }
-    *src += copied;
+    if (dest != NULL) *src += copied;
     return copied;
 }
 
@@ -873,12 +873,34 @@ extern "C" size_t mbsnrtowcs(wchar_t *dest, const char **src, size_t nms, size_t
 {
     size_t copied = 0;
     if (src == NULL || *src == NULL) return 0;
-    while (copied < nms && copied < len && (*src)[copied] != '\0') {
+    while (copied < nms && (dest == NULL || copied < len) && (*src)[copied] != '\0') {
         if (dest != NULL) dest[copied] = (unsigned char)(*src)[copied];
         ++copied;
     }
-    *src += copied;
+    if (dest != NULL) *src += copied;
     return copied;
+}
+
+extern "C" size_t mbsrtowcs(wchar_t *dest, const char **src, size_t len, void *ps)
+{
+    return mbsnrtowcs(dest, src, (size_t)-1, len, ps);
+}
+
+extern "C" size_t wcsrtombs(char *dest, const wchar_t **src, size_t len, void *ps)
+{
+    return wcsnrtombs(dest, src, (size_t)-1, len, ps);
+}
+
+extern "C" size_t mbstowcs(wchar_t *dest, const char *src, size_t n)
+{
+    const char *s = src;
+    return mbsnrtowcs(dest, &s, (size_t)-1, n, NULL);
+}
+
+extern "C" size_t wcstombs(char *dest, const wchar_t *src, size_t n)
+{
+    const wchar_t *s = src;
+    return wcsnrtombs(dest, &s, (size_t)-1, n, NULL);
 }
 
 extern "C" size_t __mbsrtowcs_chk(wchar_t *dest, const char **src, size_t len, size_t dstlen, void *ps)
