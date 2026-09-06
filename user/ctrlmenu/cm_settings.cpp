@@ -5,6 +5,16 @@
 
 /* Keep this control path on the private SXAH ABI; it is intentionally not an XAPI entry. */
 #define SXAH_SET_MOUSE_WHEEL_REVERSE 128956723895689210ULL
+#define SXAH_SET_LOG_CONFIG          128956723895689211ULL
+
+#define LOG_CONFIG_OVERLAY_ENABLED   (1ULL << 0)
+#define LOG_CONFIG_RECORD_LOGS       (1ULL << 1)
+#define LOG_CONFIG_CAT_GRAPHICS      (1ULL << 2)
+#define LOG_CONFIG_CAT_NETWORK       (1ULL << 3)
+#define LOG_CONFIG_CAT_DRIVER        (1ULL << 4)
+#define LOG_CONFIG_CAT_DEBUG         (1ULL << 5)
+#define LOG_CONFIG_CAT_KERNEL        (1ULL << 6)
+
 
 static const char *CM_SETTINGS_PATH = "/system/resources/ctrlmenu.settings";
 static const int   CM_MAX_PAGES = 16;
@@ -339,10 +349,16 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             about_memory_show_mb = read_settings_bool(name, about_memory_show_mb);
             strcpy(buffer, about_memory_show_mb ? "1" : "0");
         }
+        else if (strncmp(name, "show_log_", 9) == 0 || strcmp(name, "record_logs") == 0)
+        {
+            bool val = read_settings_bool(name, true);
+            strcpy(buffer, val ? "1" : "0");
+        }
         else
         {
             read_settings_dynamic_value(name, buffer, size);
         }
+
     }
     return buffer;
 }
@@ -686,6 +702,19 @@ static void cm_set_wheel_reverse(bool enabled)
     enter_syscall(SXAH_SET_MOUSE_WHEEL_REVERSE, enabled ? 1 : 0, 0, 0, 0, 0, 0);
 }
 
+static void cm_sync_log_config()
+{
+    uint64_t flags = 0;
+    if (read_settings_bool("show_log_overlay", true)) flags |= LOG_CONFIG_OVERLAY_ENABLED;
+    if (read_settings_bool("record_logs", true))      flags |= LOG_CONFIG_RECORD_LOGS;
+    if (read_settings_bool("show_log_graphics", true))flags |= LOG_CONFIG_CAT_GRAPHICS;
+    if (read_settings_bool("show_log_network", true)) flags |= LOG_CONFIG_CAT_NETWORK;
+    if (read_settings_bool("show_log_driver", true))  flags |= LOG_CONFIG_CAT_DRIVER;
+    if (read_settings_bool("show_log_debug", true))   flags |= LOG_CONFIG_CAT_DEBUG;
+    if (read_settings_bool("show_log_kernel", true))  flags |= LOG_CONFIG_CAT_KERNEL;
+    enter_syscall(SXAH_SET_LOG_CONFIG, flags, 0, 0, 0, 0, 0);
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -713,8 +742,51 @@ static void cm_run_action(char *action)
         bool enabled = !read_settings_bool("wheel_reverse", false);
         cm_set_wheel_reverse(enabled);
     }
+    else if (strcmp(action, "toggle_log_overlay") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_overlay", true);
+        change_settings_bool("show_log_overlay", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_record_logs") == 0)
+    {
+        bool enabled = !read_settings_bool("record_logs", true);
+        change_settings_bool("record_logs", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_log_graphics") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_graphics", true);
+        change_settings_bool("show_log_graphics", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_log_network") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_network", true);
+        change_settings_bool("show_log_network", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_log_driver") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_driver", true);
+        change_settings_bool("show_log_driver", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_log_debug") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_debug", true);
+        change_settings_bool("show_log_debug", enabled);
+        cm_sync_log_config();
+    }
+    else if (strcmp(action, "toggle_log_kernel") == 0)
+    {
+        bool enabled = !read_settings_bool("show_log_kernel", true);
+        change_settings_bool("show_log_kernel", enabled);
+        cm_sync_log_config();
+    }
     draw_background_body();
 }
+
 
 bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
 {
@@ -751,11 +823,17 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
         const char *name = item->fields[2] + 1;
         bool value = data != 0;
         if (strcmp(name, "wheel_reverse") == 0) cm_set_wheel_reverse(value);
+        else if (strncmp(name, "show_log_", 9) == 0 || strcmp(name, "record_logs") == 0)
+        {
+            change_settings_bool(name, value);
+            cm_sync_log_config();
+        }
         else
         {
             change_settings_bool(name, value);
             if (strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
         }
+
         draw_background_body();
         return true;
     }

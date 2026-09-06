@@ -771,11 +771,19 @@ static void cm_json_set_default(CmJsonSetting *setting, const char *name)
         setting->type = CM_JSON_NUMBER;
         setting->number_value = XJ380_LANGUAGE_ZH_CN;
     }
-    else if (strcmp(name, "show_hardware_usage") == 0)
+    else if (strcmp(name, "show_hardware_usage") == 0 ||
+             strcmp(name, "show_log_overlay") == 0 ||
+             strcmp(name, "record_logs") == 0 ||
+             strcmp(name, "show_log_graphics") == 0 ||
+             strcmp(name, "show_log_network") == 0 ||
+             strcmp(name, "show_log_driver") == 0 ||
+             strcmp(name, "show_log_debug") == 0 ||
+             strcmp(name, "show_log_kernel") == 0)
     {
         setting->type = CM_JSON_BOOL;
         setting->bool_value = true;
     }
+
     else
     {
         setting->type = CM_JSON_BOOL;

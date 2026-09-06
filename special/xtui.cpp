@@ -3,7 +3,10 @@
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
 #include <ps2/mouse.h>
+#include <serial_overlay.h>
+#include <syscall/pxapi.h>
 #define OPENXJ380_XTUI_NO_GUI
+
 #include <ahci/ahci.h>
 #include <efi/boot.h>
 #include <efi/efi.h>
@@ -617,6 +620,37 @@ static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
     set_mouse_wheel_reverse(enabled);
 }
 
+static void settings_apply_log_config(const xapi_JsonValue *root)
+{
+    uint64_t flags = LOG_CONFIG_DEFAULT;
+    if (root != NULL && root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *v = xapi_jsonObjectGet(root, "show_log_overlay");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_OVERLAY_ENABLED;
+        v = xapi_jsonObjectGet(root, "record_logs");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_RECORD_LOGS;
+        v = xapi_jsonObjectGet(root, "show_log_graphics");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_CAT_GRAPHICS;
+        v = xapi_jsonObjectGet(root, "show_log_network");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_CAT_NETWORK;
+        v = xapi_jsonObjectGet(root, "show_log_driver");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_CAT_DRIVER;
+        v = xapi_jsonObjectGet(root, "show_log_debug");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_CAT_DEBUG;
+        v = xapi_jsonObjectGet(root, "show_log_kernel");
+        if (v != NULL && v->type == XAPI_JSON_VALUE_BOOL && !v->as.boolValue)
+            flags &= ~LOG_CONFIG_CAT_KERNEL;
+    }
+    serial_overlay_apply_config(flags);
+}
+
+
 static bool settings_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
 {
     if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
@@ -936,6 +970,8 @@ static void migrate_user_settings_after_login(const char *username)
     if (username == NULL || username[0] == '\0') return;
 
     set_mouse_wheel_reverse(false);
+    serial_overlay_apply_config(LOG_CONFIG_DEFAULT);
+
 
     char json_path[256];
     char legacy_path[256];
@@ -976,7 +1012,14 @@ static void migrate_user_settings_after_login(const char *username)
     }
     if (json_node != NULL) vfs_close(json_node);
 
-    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
+
+    if (json_valid)
+    {
+        settings_apply_wheel_reverse(existing_document.root);
+        settings_apply_log_config(existing_document.root);
+    }
+
+
 
     if (json_valid && json_complete)
     {

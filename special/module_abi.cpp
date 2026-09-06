@@ -56,6 +56,9 @@ EXPORT_SYMBOL(write_serial_dec);
 EXPORT_SYMBOL(serial_overlay_redraw);
 EXPORT_SYMBOL(serial_overlay_redraw_part);
 EXPORT_SYMBOL(serial_overlay_show_now);
+EXPORT_SYMBOL(serial_overlay_register_clear_hook);
+EXPORT_SYMBOL(serial_overlay_apply_config);
+
 EXPORT_SYMBOL(utflen);
 EXPORT_SYMBOL(vfs_open);
 EXPORT_SYMBOL(vfs_read);

@@ -11,7 +11,9 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <pipe.h>
+#include <fbdev.h>
 #include <serial_overlay.h>
+
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
@@ -65,6 +67,20 @@ void serial_show_screen_overlay_now()
 {
     serial_overlay_show_now();
 }
+
+static void graphics_overlay_clear_callback(int x1, int y1, int x2, int y2)
+{
+    if (fbdev_ready())
+    {
+        fbdev_present_kernel_region((uint32_t)x1, (uint32_t)y1, (uint32_t)x2, (uint32_t)y2);
+    }
+    else if (sht_img != NULL)
+    {
+        refresh_part_sheet(sht_img, x1, y1, x2, y2);
+        flush_sheet_damage_queue_now(sht_img);
+    }
+}
+
 
 static bool graphics_message_pipe_valid(tcb_t task)
 {
@@ -295,7 +311,9 @@ static void graphics_worker(void *)
     winRD_lock = true;
     refresh_sheet(sht_img);
     flush_sheet_damage_queue_now(sht_img);
+    serial_overlay_register_clear_hook(graphics_overlay_clear_callback);
     serial_redraw_screen_overlay();
+
     desktop_done = true;
 
     user_session_use_root();

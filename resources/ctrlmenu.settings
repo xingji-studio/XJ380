@@ -76,3 +76,19 @@ h2|显示语言^Display Language
 value|当前语言^Current Language|@language
 button|中文^Chinese|@language|设为中文^Use Chinese|language_zh
 button|English^English|@language|Use English^Use English|language_en
+
+page|log|日志^Logs
+h1|日志设置^Log Settings
+text|配置系统日志的记录与屏幕日志框的分类显示。^Configure system log recording and on-screen log box filtering.
+h2|日志框与记录^Log Box & Recording
+switch|显示日志框^Show log box|在屏幕右下角显示实时调试日志框。^Display the real-time debug log box on screen.|@show_log_overlay|toggle_log_overlay
+switch|记录日志^Record logs|开启系统与内核日志记录；关闭后不记录日志。^Record system and kernel logs; disable to stop recording logs.|@record_logs|toggle_record_logs
+divider
+h2|日志框分类过滤^Log Box Filtering
+text|设置在屏幕日志框中显示的日志类型。关闭后日志框将不显示对应类型的日志。^Set which log types are displayed in the on-screen log box. When disabled, the log box will not show logs of that type.
+switch|图形类日志^Graphics logs|包括图形绘制、图层合成、字体与图像解码日志。^Includes UI rendering, sheet composite, font, and image logs.|@show_log_graphics|toggle_log_graphics
+switch|网络类日志^Network logs|包括网络协议栈 (lwIP)、网卡驱动与套接字日志。^Includes network stack (lwIP), NIC driver, and socket logs.|@show_log_network|toggle_log_network
+switch|硬件驱动日志^Driver & hardware logs|包括键鼠输入、USB、存储控制器等硬件设备驱动日志。^Includes keyboard, mouse, USB, storage, and device driver logs.|@show_log_driver|toggle_log_driver
+switch|调试级别日志^Debug level logs|包括内核与驱动输出的 DEBUG 级别调试信息。^Includes DEBUG level log output from kernel and drivers.|@show_log_debug|toggle_log_debug
+switch|内核通用日志^General kernel logs|包括内核常规消息、通知与系统生命周期日志。^Includes general kernel notices, messages, and system status logs.|@show_log_kernel|toggle_log_kernel
+
