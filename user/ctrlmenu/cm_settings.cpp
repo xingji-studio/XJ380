@@ -743,6 +743,19 @@ static bool cm_write_network_file(const char *path, const char *text)
     return wrote == (int)n;
 }
 
+static const char *cm_network_input_value(const char *action)
+{
+    for (int i = 0; i < g_item_count; i++)
+    {
+        CmSettingItem *item = &g_items[i];
+        if (item->type != CM_ITEM_INPUT || item->fields[3] == NULL || strcmp(item->fields[3], action) != 0)
+            continue;
+        if (item->input_id != 0) xapi_GetTextInputBox(item->input_id, item->input_buffer);
+        return item->input_buffer;
+    }
+    return "";
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -778,6 +791,23 @@ static void cm_run_action(char *action)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
     else if (strcmp(action, "network_dns_auto") == 0)
         cm_write_network_file("/run/dns/server", "auto\n");
+    else if (strcmp(action, "network_static_apply") == 0)
+    {
+        const char *address = cm_network_input_value("network_address_input");
+        const char *netmask = cm_network_input_value("network_netmask_input");
+        const char *gateway = cm_network_input_value("network_gateway_input");
+        const char *dns = cm_network_input_value("network_dns_input");
+        char config[512];
+        snprintf(config, sizeof(config), "method=manual\naddress=%s\nnetmask=%s\ngateway=%s\n",
+                 address, netmask, gateway);
+        cm_write_network_file("/run/NetworkManager/ipv4", config);
+        if (dns[0] != '\0')
+        {
+            char dns_config[128];
+            snprintf(dns_config, sizeof(dns_config), "%s\n", dns);
+            cm_write_network_file("/run/dns/server", dns_config);
+        }
+    }
     draw_background_body();
 }
 

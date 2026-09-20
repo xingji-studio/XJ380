@@ -36,6 +36,11 @@ value|当前 IP^Current IP|@network_address
 value|网关^Gateway|@network_gateway
 value|DNS^DNS|@network_dns
 button|网络模式^Network Mode|自动 (DHCP)^Automatic (DHCP)|切换^Use|network_dhcp
+input|静态 IP^Static IP|@network_address|编辑^Edit|network_address_input
+input|子网掩码^Netmask|@network_netmask|编辑^Edit|network_netmask_input
+input|网关^Gateway|@network_gateway|编辑^Edit|network_gateway_input
+input|DNS^DNS|@network_dns|编辑^Edit|network_dns_input
+button|应用静态配置^Apply static configuration||应用^Apply|network_static_apply
 button|重新连接^Reconnect|重新启动 DHCP^Restart DHCP|执行^Run|network_reconnect
 dynamic|network_status
 
