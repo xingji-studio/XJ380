@@ -275,6 +275,8 @@ void ctrlmenu_settings_hide_controls()
     cm_clear_controls();
 }
 
+#include "cm_appearance.h"
+
 static char *cm_resolve_value(char *value, char *buffer, size_t size)
 {
     if (value == NULL) return (char *)"";
@@ -290,6 +292,22 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     else if (strcmp(value, "@cpu") == 0)
     {
         xapi_GetCpuModel(buffer);
+    }
+    else if (strcmp(value, "@cpu_count") == 0)
+    {
+        XapiSystemStats stats;
+        memset(&stats, 0, sizeof(stats));
+        xapi_GetSystemStats(&stats);
+        snprintf(buffer, size, "%llu", (unsigned long long)stats.cpu_count);
+    }
+    else if (strcmp(value, "@uptime") == 0)
+    {
+        XapiSystemStats stats;
+        memset(&stats, 0, sizeof(stats));
+        xapi_GetSystemStats(&stats);
+        unsigned long long seconds = stats.timestamp_ns / 1000000000ULL;
+        snprintf(buffer, size, "%llud %02lluh %02llum", seconds / 86400ULL,
+                 (seconds / 3600ULL) % 24ULL, (seconds / 60ULL) % 60ULL);
     }
     else if (strcmp(value, "@memory") == 0)
     {
@@ -320,7 +338,24 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     else
     {
         const char *name = value + 1;
-        if (strcmp(name, "timezone") == 0)
+        if (strncmp(name, "network_", 8) == 0)
+        {
+            char data[1024] = {0};
+            int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
+            if (fd >= 0)
+            {
+                int got = read(fd, data, sizeof(data) - 1); close(fd);
+                const char *key = name + 8; char *line = data;
+                while (got > 0 && line && *line)
+                {
+                    char *next = strchr(line, '\n'); if (next) *next++ = '\0';
+                    char *eq = strchr(line, '=');
+                    if (eq) { *eq = '\0'; if (strcmp(line, key) == 0) { strncpy(buffer, eq + 1, size - 1); break; } }
+                    line = next;
+                }
+            }
+        }
+        else if (strcmp(name, "timezone") == 0)
         {
             char setting_value[64];
             if (read_settings_dynamic_value(name, setting_value, sizeof(setting_value)))
@@ -577,7 +612,8 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         cm_draw_card(y, height);
         xapi_DrawText(handle, left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
         int input_left = left + 180;
-        int input_right = right - 112;
+        bool wallpaper_input = cm_wallpaper_input(item);
+        int input_right = right - (wallpaper_input ? 210 : 112);
         if (!item->input_initialized)
         {
             strncpy(item->input_buffer, value, sizeof(item->input_buffer) - 1);
@@ -590,6 +626,12 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
         xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
         cm_remember_control(id, 0);
+        if (wallpaper_input)
+        {
+            UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
+            xapi_Button(handle, browse_id, right - 202, y + 14, cm_text((char *)"浏览…^Browse…"));
+            cm_remember_control(browse_id, 0);
+        }
         break;
     }
     case CM_ITEM_SWITCH:
@@ -718,6 +760,7 @@ static void cm_run_action(char *action)
 
 bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
 {
+    if (cm_handle_wallpaper_browse(id)) return true;
     if (id == CM_SCROLLBAR_ID)
     {
         int track_height = cm_visible_height();
@@ -772,6 +815,11 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             set_ctrlmenu_background_file_path(item->input_buffer);
             return true;
         }
+    }
+    if (item->type == CM_ITEM_BUTTON && cm_run_appearance_action(item->fields[3]))
+    {
+        draw_background_body();
+        return true;
     }
     cm_run_action(item->fields[3]);
     return true;

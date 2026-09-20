@@ -18,6 +18,8 @@ value|系统版本^System Version|@system_version
 value|内核版本^Kernel Version|@kernel_version
 h2|设备规格^Device Specifications
 value|处理器^Processor|@cpu
+value|CPU 核数^CPU Cores|@cpu_count
+value|运行时间^Uptime|@uptime
 value|运行内存^Memory|@memory
 value|系统类型^System Type|x64 操作系统，基于 x86_64 处理器^x64 operating system, based on x86_64 processors
 h3|显示^Display
@@ -30,6 +32,9 @@ h1|网络^Network
 text|查看 NetworkManager 当前导出的连接状态。^View the connection status currently exported by NetworkManager.
 h2|运行状态^Runtime Status
 value|状态文件^Status File|/run/NetworkManager/status
+value|当前 IP^Current IP|@network_address
+value|网关^Gateway|@network_gateway
+value|DNS^DNS|@network_dns
 dynamic|network_status
 
 page|appearance|外观^Appearance
@@ -42,6 +47,9 @@ text|输入系统内可读取的图片绝对路径，确认后桌面会使用新
 h2|控制中心和登录背景^Control Center and Login Background
 h3|背景文件^Background File
 input|文件路径^File Path|@ctrlmenu_background|更改^Change|edit_ctrlmenu_background
+button|默认壁纸 1^Wallpaper 1||选择^Use|ctrl_wallpaper_1
+button|默认壁纸 2^Wallpaper 2||选择^Use|ctrl_wallpaper_2
+button|恢复默认^Restore default||恢复^Restore|ctrl_wallpaper_default
 text|输入系统内可读取的图片绝对路径，确认后控制中心和登录界面会使用新背景。^Enter an absolute path to a readable image. The Control Center and login screen will use it after confirmation.
 
 page|apps|应用^Apps
