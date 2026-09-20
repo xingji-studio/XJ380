@@ -68,6 +68,7 @@ static int              g_scroll_y = 0;
 static int              g_content_height = 0;
 static int              g_controls_page = -1;
 static int              g_controls_scroll = -1;
+static bool             g_skip_control_creation = false;
 
 static char *cm_trim(char *text)
 {
@@ -613,8 +614,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
         xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
-        cm_remember_control(id, 0);
+        if (!g_skip_control_creation)
+        {
+            xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
+            cm_remember_control(id, 0);
+        }
         break;
     }
     case CM_ITEM_INPUT:
@@ -630,17 +634,23 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
             item->input_buffer[sizeof(item->input_buffer) - 1] = '\0';
             item->input_initialized = true;
         }
-        item->input_id = xapi_PutTextInputBox(handle, input_left, y + 13, input_right - input_left,
-                                               item->input_buffer);
-        if (item->input_id != 0) cm_remember_control(item->input_id, 2);
-        UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
-        cm_remember_control(id, 0);
-        if (wallpaper_input)
+        if (!g_skip_control_creation)
         {
-            UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
-            xapi_Button(handle, browse_id, right - 202, y + 14, cm_text((char *)"浏览…^Browse…"));
-            cm_remember_control(browse_id, 0);
+            item->input_id = xapi_PutTextInputBox(handle, input_left, y + 13, input_right - input_left,
+                                                   item->input_buffer);
+            if (item->input_id != 0) cm_remember_control(item->input_id, 2);
+        }
+        UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
+        if (!g_skip_control_creation)
+        {
+            xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
+            cm_remember_control(id, 0);
+            if (wallpaper_input)
+            {
+                UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
+                xapi_Button(handle, browse_id, right - 202, y + 14, cm_text((char *)"浏览…^Browse…"));
+                cm_remember_control(browse_id, 0);
+            }
         }
         break;
     }
@@ -650,8 +660,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         xapi_DrawText(handle, left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
         xapi_DrawText(handle, left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
         UINT64 id = CM_ITEM_SWITCH_BASE + item_index;
-        xapi_PutSwitch(handle, right - 82, y + 16, cm_value_is_true(item->fields[2]) ? 1 : 0, id);
-        cm_remember_control(id, 1);
+        if (!g_skip_control_creation)
+        {
+            xapi_PutSwitch(handle, right - 82, y + 16, cm_value_is_true(item->fields[2]) ? 1 : 0, id);
+            cm_remember_control(id, 1);
+        }
         break;
     }
     case CM_ITEM_DIVIDER:
@@ -726,14 +739,16 @@ void draw_setting()
 
     /* Controls are persistent window-manager objects. Rebuilding them on each
        clock/background refresh steals focus from the active text box. */
-    if (g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y) return;
-    cm_clear_controls();
+    bool reuse_controls = g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y;
+    if (!reuse_controls) cm_clear_controls();
+    g_skip_control_creation = reuse_controls;
 
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
     cm_clamp_scroll();
     cm_layout_page(page, true);
     cm_draw_scrollbar();
+    g_skip_control_creation = false;
     g_controls_page = setting_cindex;
     g_controls_scroll = g_scroll_y;
 }
