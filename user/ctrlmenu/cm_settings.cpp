@@ -66,6 +66,8 @@ static int              g_item_count = 0;
 static int              g_active_control_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
+static int              g_controls_page = -1;
+static int              g_controls_scroll = -1;
 
 static char *cm_trim(char *text)
 {
@@ -274,6 +276,8 @@ static void cm_clear_controls()
 void ctrlmenu_settings_hide_controls()
 {
     cm_clear_controls();
+    g_controls_page = -1;
+    g_controls_scroll = -1;
 }
 
 #include "cm_appearance.h"
@@ -710,7 +714,6 @@ static void cm_draw_scrollbar()
 void draw_setting()
 {
     ctrlmenu_settings_init();
-    cm_clear_controls();
     cm_draw_sidebar();
     if (g_page_count == 0)
     {
@@ -721,11 +724,18 @@ void draw_setting()
     }
     if (setting_cindex < 1 || setting_cindex > g_page_count) setting_cindex = 1;
 
+    /* Controls are persistent window-manager objects. Rebuilding them on each
+       clock/background refresh steals focus from the active text box. */
+    if (g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y) return;
+    cm_clear_controls();
+
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
     cm_clamp_scroll();
     cm_layout_page(page, true);
     cm_draw_scrollbar();
+    g_controls_page = setting_cindex;
+    g_controls_scroll = g_scroll_y;
 }
 
 static void cm_set_wheel_reverse(bool enabled)
@@ -760,6 +770,7 @@ static const char *cm_network_input_value(const char *action)
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
+    g_controls_page = -1;
     if (strcmp(action, "toggle_memory_unit") == 0)
     {
         about_memory_show_mb = !read_settings_bool("memory_mb", about_memory_show_mb);
@@ -905,6 +916,7 @@ bool ctrlmenu_settings_handle_click(int x, int y)
                 {
                     setting_cindex = i + 1;
                     g_scroll_y = 0;
+                    g_controls_page = -1;
                 }
                 draw_background_body();
                 return true;
