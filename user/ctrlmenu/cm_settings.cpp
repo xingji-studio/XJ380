@@ -360,9 +360,14 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             char setting_value[64];
             if (read_settings_dynamic_value(name, setting_value, sizeof(setting_value)))
             {
-                int offset = atoi(setting_value) % 24;
-                if (offset > 12) offset -= 24;
-                snprintf(buffer, size, "UTC%+d", offset);
+                int offset = atoi(setting_value);
+                int minutes = 0;
+                char minute_value[64];
+                if (read_settings_dynamic_value("timezone_minutes", minute_value, sizeof(minute_value)))
+                    offset = atoi(minute_value);
+                else offset *= 60;
+                int hours = offset / 60; minutes = offset < 0 ? -offset % 60 : offset % 60;
+                snprintf(buffer, size, "UTC%+d:%02d", hours, minutes);
             }
         }
         else if (strcmp(name, "language") == 0)
@@ -728,6 +733,16 @@ static void cm_set_wheel_reverse(bool enabled)
     enter_syscall(SXAH_SET_MOUSE_WHEEL_REVERSE, enabled ? 1 : 0, 0, 0, 0, 0, 0);
 }
 
+static bool cm_write_network_file(const char *path, const char *text)
+{
+    int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)path, 2, 0, 0, 0, 0);
+    if (fd < 0) return false;
+    size_t n = strlen(text);
+    int wrote = write(fd, (char *)text, (uint64_t)n);
+    close(fd);
+    return wrote == (int)n;
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -746,8 +761,10 @@ static void cm_run_action(char *action)
         change_setting_ctrlmenu_background();
         return;
     }
-    else if (strcmp(action, "timezone_plus") == 0) change_clock_hour_offset(+1);
-    else if (strcmp(action, "timezone_minus") == 0) change_clock_hour_offset(-1);
+    else if (strcmp(action, "timezone_plus") == 0) change_clock_offset_minutes(+60);
+    else if (strcmp(action, "timezone_minus") == 0) change_clock_offset_minutes(-60);
+    else if (strcmp(action, "timezone_plus30") == 0) change_clock_offset_minutes(+30);
+    else if (strcmp(action, "timezone_minus30") == 0) change_clock_offset_minutes(-30);
     else if (strcmp(action, "language_zh") == 0) change_settings_language(XJ380_LANGUAGE_ZH_CN);
     else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
     else if (strcmp(action, "toggle_wheel_reverse") == 0)
@@ -755,6 +772,12 @@ static void cm_run_action(char *action)
         bool enabled = !read_settings_bool("wheel_reverse", false);
         cm_set_wheel_reverse(enabled);
     }
+    else if (strcmp(action, "network_dhcp") == 0)
+        cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
+    else if (strcmp(action, "network_reconnect") == 0)
+        cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
+    else if (strcmp(action, "network_dns_auto") == 0)
+        cm_write_network_file("/run/dns/server", "auto\n");
     draw_background_body();
 }
 

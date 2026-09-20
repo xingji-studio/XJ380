@@ -35,6 +35,8 @@ value|状态文件^Status File|/run/NetworkManager/status
 value|当前 IP^Current IP|@network_address
 value|网关^Gateway|@network_gateway
 value|DNS^DNS|@network_dns
+button|网络模式^Network Mode|自动 (DHCP)^Automatic (DHCP)|切换^Use|network_dhcp
+button|重新连接^Reconnect|重新启动 DHCP^Restart DHCP|执行^Run|network_reconnect
 dynamic|network_status
 
 page|appearance|外观^Appearance
@@ -66,6 +68,8 @@ value|本地时间^Local Time|@current_time
 h3|时区偏移^Time Zone Offset
 button|向东调整一小时^Move one hour east|@timezone|+1 小时^+1 Hour|timezone_plus
 button|向西调整一小时^Move one hour west|@timezone|-1 小时^-1 Hour|timezone_minus
+button|向东调整半小时^Move 30 minutes east|@timezone|+30 分钟^+30 Minutes|timezone_plus30
+button|向西调整半小时^Move 30 minutes west|@timezone|-30 分钟^-30 Minutes|timezone_minus30
 
 page|device|设备^Devices
 h1|设备^Devices

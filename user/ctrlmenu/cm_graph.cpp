@@ -1197,6 +1197,18 @@ int read_settings_time_offset()
     return (int)cm_json_get_number("timezone", 8);
 }
 
+void change_clock_offset_minutes(int value)
+{
+    int offset = (int)cm_json_get_number("timezone_minutes", 8 * 60);
+    offset += value;
+    while (offset < -12 * 60) offset += 24 * 60;
+    while (offset >= 14 * 60) offset -= 24 * 60;
+    cm_json_set_number("timezone_minutes", offset);
+    cm_json_set_number("timezone", offset / 60);
+    xapi_FlushTime();
+    draw_background_body();
+}
+
 void change_clock_hour_offset(int value)
 {
     int offset = (int)cm_json_get_number("timezone", 8);
