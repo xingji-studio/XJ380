@@ -12,9 +12,10 @@ static const int   CM_MAX_ITEMS = 256;
 static const int   CM_MAX_ACTIVE_CONTROLS = 192;
 static const int   CM_CONTENT_TOP = 132;
 static const int   CM_SCROLLBAR_ID = 52000;
-static const int   CM_ITEM_BUTTON_BASE = 53000;
-static const int   CM_ITEM_SWITCH_BASE = 54000;
-static const int   CM_APP_BUTTON_BASE = 55000;
+/* Keep synthetic control IDs far away from window-manager allocated text-box IDs. */
+static const int   CM_ITEM_BUTTON_BASE = 1000000;
+static const int   CM_ITEM_SWITCH_BASE = 1100000;
+static const int   CM_APP_BUTTON_BASE = 1200000;
 
 enum CmSettingItemType
 {
@@ -814,6 +815,18 @@ static void cm_run_action(char *action)
 bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
 {
     if (cm_handle_wallpaper_browse(id)) return true;
+    /* Text input IDs come from the window manager and may overlap our
+       synthetic button ID ranges. Resolve them first so clicking one field
+       never dispatches to a different row's button. */
+    for (int i = 0; i < g_item_count; i++)
+    {
+        CmSettingItem *input_item = &g_items[i];
+        if (input_item->type == CM_ITEM_INPUT && input_item->input_id != 0 && input_item->input_id == id)
+        {
+            xapi_GetTextInputBox(input_item->input_id, input_item->input_buffer);
+            return true;
+        }
+    }
     if (id == CM_SCROLLBAR_ID)
     {
         int track_height = cm_visible_height();

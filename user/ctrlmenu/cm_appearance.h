@@ -2,7 +2,7 @@
 
 // Included by cm_settings.cpp after its control helpers: wallpaper actions must
 // preserve other edited fields while replacing the corresponding path buffer.
-static const int CM_WALLPAPER_BROWSE_BASE = 56000;
+static const int CM_WALLPAPER_BROWSE_BASE = 1300000;
 
 static bool cm_wallpaper_input(CmSettingItem *item)
 {
