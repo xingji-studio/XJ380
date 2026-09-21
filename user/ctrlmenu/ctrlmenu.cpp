@@ -88,10 +88,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
             }
             old_min = tm.tm_min;
         }
-        else if (cindex == 3 && setting_cindex == 2 && tm.tm_sec != old_sec)
-        {
-            draw_background_body();
-        }
         old_sec = tm.tm_sec;
 
         xapi_Sleep(1000);
