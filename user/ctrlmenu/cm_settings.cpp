@@ -740,9 +740,10 @@ void draw_setting()
 
     /* Controls are persistent window-manager objects. Rebuilding them on each
        clock/background refresh steals focus from the active text box. */
-    bool reuse_controls = g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y;
-    if (!reuse_controls) cm_clear_controls();
-    g_skip_control_creation = reuse_controls;
+    /* Redrawing the background paints over XAPI child controls. Recreate the
+       controls after every body refresh so inputs remain visible. */
+    cm_clear_controls();
+    g_skip_control_creation = false;
 
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
