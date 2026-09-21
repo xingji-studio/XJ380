@@ -587,7 +587,12 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         cm_draw_dynamic(item, y);
         return;
     }
-    if (!cm_fully_visible(y, height)) return;
+    bool visible = cm_fully_visible(y, height);
+    /* Window-manager controls must exist even while their row is outside the
+       viewport; otherwise scrolling creates only the currently visible subset
+       and the set of text boxes appears to change. */
+    if (!visible && item->type != CM_ITEM_BUTTON && item->type != CM_ITEM_INPUT && item->type != CM_ITEM_SWITCH)
+        return;
 
     switch (item->type)
     {
@@ -610,9 +615,12 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         break;
     case CM_ITEM_BUTTON:
     {
-        cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
+        if (visible)
+        {
+            cm_draw_card(y, height);
+            xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
+            xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
+        }
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
         if (!g_skip_control_creation)
         {
@@ -623,8 +631,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     }
     case CM_ITEM_INPUT:
     {
-        cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
+        if (visible)
+        {
+            cm_draw_card(y, height);
+            xapi_DrawText(handle, left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
+        }
         int input_left = left + 180;
         bool wallpaper_input = cm_wallpaper_input(item);
         int input_right = right - (wallpaper_input ? 210 : 112);
@@ -656,9 +667,12 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     }
     case CM_ITEM_SWITCH:
     {
-        cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(handle, left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
+        if (visible)
+        {
+            cm_draw_card(y, height);
+            xapi_DrawText(handle, left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
+            xapi_DrawText(handle, left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
+        }
         UINT64 id = CM_ITEM_SWITCH_BASE + item_index;
         if (!g_skip_control_creation)
         {
