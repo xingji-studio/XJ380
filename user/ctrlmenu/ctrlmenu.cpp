@@ -58,16 +58,28 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW Winfo;
     Winfo.title = xj380_tr("控制中心", "Control Center");
-    Winfo.sets  = XWIN_FULL_SCR;  
-    xapi_CreateWindow(&handle, &Winfo);
+    Winfo.sets  = XWIN_FULL_SCR;
+    handle = 0;
+    for (int attempt = 0; attempt < 20 && handle == 0; attempt++)
+    {
+        xapi_CreateWindow(&handle, &Winfo);
+        if (handle == 0) xapi_Sleep(50);
+    }
+    if (handle == 0) return 1;
+
     xapi_GetWindowSize(handle, &win_width, &win_height);
+    if (win_width == 0 || win_height == 0)
+    {
+        xapi_CloseWindow(handle);
+        handle = 0;
+        return 1;
+    }
     ctrlmenu_settings_init();
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
 
     int old_min = 60;
-    int old_sec = -1;
 
     while (1)
     {
@@ -88,7 +100,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
             }
             old_min = tm.tm_min;
         }
-        old_sec = tm.tm_sec;
 
         xapi_Sleep(1000);
     }

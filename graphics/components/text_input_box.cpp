@@ -161,6 +161,17 @@ bool unregister_text_input_box_component(uint64_t id)
     return true;
 }
 
+void redraw_text_input_box_components(SHEET *sheet)
+{
+    if (sheet == NULL) return;
+    text_input_box_regt_p box = first_text_input_box;
+    while (box != NULL)
+    {
+        if (box->obj_sheet == sheet) redraw_text_input_box(box, false);
+        box = box->next;
+    }
+}
+
 bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size)
 {
     if (buffer == NULL || buffer_size == 0) return false;

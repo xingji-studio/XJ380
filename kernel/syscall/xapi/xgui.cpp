@@ -764,6 +764,7 @@ int do_xapi_RefreshWindow(uint64_t handle)
         ex = bx + getXsize(sht_img, sheet);
         ey = by + getYsize(sht_img, sheet);
     }
+    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;
@@ -779,6 +780,7 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     int            by           = getBY(sht_img, sheet) + y1;
     int            ex           = getBX(sht_img, sheet) + x2;
     int            ey           = getBY(sht_img, sheet) + y2;
+    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;

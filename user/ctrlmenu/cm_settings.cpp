@@ -738,8 +738,9 @@ void draw_setting()
     }
     if (setting_cindex < 1 || setting_cindex > g_page_count) setting_cindex = 1;
 
-    /* Keep XAPI child controls alive while the page is refreshed. Recreating
-       them steals focus and moves it to the last input box. */
+    /* XAPI text boxes are painted directly into the window sheet. Keep their
+       instances alive across normal redraws; the kernel refresh path restores
+       their pixels without changing the active input box. */
     bool reuse_controls = g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y;
     if (!reuse_controls) cm_clear_controls();
     g_skip_control_creation = reuse_controls;
