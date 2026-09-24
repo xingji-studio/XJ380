@@ -5,7 +5,7 @@
 
 /* Keep this control path on the private SXAH ABI; it is intentionally not an XAPI entry. */
 #define SXAH_SET_MOUSE_WHEEL_REVERSE 128956723895689210ULL
-
+#define SXAH_SET_INPUT_SETTINGS      128956723895689211ULL
 static const char *CM_SETTINGS_PATH = "/system/resources/ctrlmenu.settings";
 static const int   CM_MAX_PAGES = 16;
 static const int   CM_MAX_ITEMS = 256;
@@ -385,6 +385,12 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             about_memory_show_mb = read_settings_bool(name, about_memory_show_mb);
             strcpy(buffer, about_memory_show_mb ? "1" : "0");
         }
+        else if (strcmp(name, "keyboard_layout") == 0)
+        {
+            char layout[32];
+            read_settings_dynamic_value(name, layout, sizeof(layout));
+            strcpy(buffer, atoi(layout) == 1 ? "Dvorak^Dvorak" : "US^US");
+        }
         else
         {
             read_settings_dynamic_value(name, buffer, size);
@@ -761,6 +767,48 @@ static void cm_set_wheel_reverse(bool enabled)
     enter_syscall(SXAH_SET_MOUSE_WHEEL_REVERSE, enabled ? 1 : 0, 0, 0, 0, 0, 0);
 }
 
+static const char *cm_device_input_value(const char *action)
+{
+    for (int i = 0; i < g_item_count; i++)
+    {
+        CmSettingItem *item = &g_items[i];
+        if (item->type != CM_ITEM_INPUT || item->fields[3] == NULL || strcmp(item->fields[3], action) != 0)
+            continue;
+        if (item->input_id != 0) xapi_GetTextInputBox(item->input_id, item->input_buffer);
+        return item->input_buffer;
+    }
+    return "";
+}
+
+static int cm_clamp_device_number(const char *text, int fallback, int minimum, int maximum)
+{
+    int value = text != NULL && text[0] != '\0' ? atoi(text) : fallback;
+    if (value < minimum) value = minimum;
+    if (value > maximum) value = maximum;
+    return value;
+}
+
+static void cm_apply_device_settings()
+{
+    char value[64];
+    read_settings_dynamic_value("keyboard_layout", value, sizeof(value));
+    int layout = cm_clamp_device_number(value, 0, 0, 1);
+    int repeat_rate = cm_clamp_device_number(cm_device_input_value("apply_keyboard_repeat_rate"), 40, 1, 100);
+    int repeat_delay = cm_clamp_device_number(cm_device_input_value("apply_keyboard_repeat_delay"), 500, 0, 5000);
+    int long_press = cm_clamp_device_number(cm_device_input_value("apply_keyboard_long_press"), 500, 0, 10000);
+    int pointer_speed = cm_clamp_device_number(cm_device_input_value("apply_mouse_pointer_speed"), 100, 10, 400);
+    int double_click = cm_clamp_device_number(cm_device_input_value("apply_mouse_double_click"), 2000, 100, 2000);
+
+    change_settings_number("keyboard_layout", layout);
+    change_settings_number("keyboard_repeat_rate", repeat_rate);
+    change_settings_number("keyboard_repeat_delay", repeat_delay);
+    change_settings_number("keyboard_long_press", long_press);
+    change_settings_number("mouse_pointer_speed", pointer_speed);
+    change_settings_number("mouse_double_click", double_click);
+    enter_syscall(SXAH_SET_INPUT_SETTINGS, layout, repeat_rate, repeat_delay, long_press, pointer_speed,
+                  double_click);
+}
+
 static bool cm_write_network_file(const char *path, const char *text)
 {
     int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)path, 2, 0, 0, 0, 0);
@@ -813,6 +861,21 @@ static void cm_run_action(char *action)
     {
         bool enabled = !read_settings_bool("wheel_reverse", false);
         cm_set_wheel_reverse(enabled);
+    }
+    else if (strcmp(action, "toggle_keyboard_layout") == 0)
+    {
+        char value[32];
+        read_settings_dynamic_value("keyboard_layout", value, sizeof(value));
+        change_settings_number("keyboard_layout", atoi(value) == 1 ? 0 : 1);
+        cm_apply_device_settings();
+    }
+    else if (strcmp(action, "apply_keyboard_repeat_rate") == 0 ||
+             strcmp(action, "apply_keyboard_repeat_delay") == 0 ||
+             strcmp(action, "apply_keyboard_long_press") == 0 ||
+             strcmp(action, "apply_mouse_pointer_speed") == 0 ||
+             strcmp(action, "apply_mouse_double_click") == 0)
+    {
+        cm_apply_device_settings();
     }
     else if (strcmp(action, "network_dhcp") == 0)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");

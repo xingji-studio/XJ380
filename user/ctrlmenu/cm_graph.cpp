@@ -776,6 +776,36 @@ static void cm_json_set_default(CmJsonSetting *setting, const char *name)
         setting->type = CM_JSON_BOOL;
         setting->bool_value = true;
     }
+    else if (strcmp(name, "keyboard_layout") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 0;
+    }
+    else if (strcmp(name, "keyboard_repeat_rate") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 40;
+    }
+    else if (strcmp(name, "keyboard_repeat_delay") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 500;
+    }
+    else if (strcmp(name, "keyboard_long_press") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 500;
+    }
+    else if (strcmp(name, "mouse_pointer_speed") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 100;
+    }
+    else if (strcmp(name, "mouse_double_click") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 2000;
+    }
     else
     {
         setting->type = CM_JSON_BOOL;
@@ -1141,6 +1171,11 @@ static void cm_json_set_number(const char *name, double value)
     g_json_settings[index].type = CM_JSON_NUMBER;
     g_json_settings[index].number_value = value;
     cm_json_save();
+}
+
+void change_settings_number(const char *name, int value)
+{
+    cm_json_set_number(name, value);
 }
 
 void change_setting_apps(int id)

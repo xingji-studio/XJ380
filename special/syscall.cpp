@@ -11,6 +11,7 @@
 #include <pctable/gdt.h>
 #include <pctable/idt.h>
 #include <pipe.h>
+#include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <syscall/pxapi.h>
 #include <proto.hpp>
@@ -700,6 +701,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
     case SXAH_SET_MOUSE_WHEEL_REVERSE:
         set_mouse_wheel_reverse(regs->rdi != 0);
+        regs->rax = 0;
+        break;
+    case SXAH_SET_INPUT_SETTINGS:
+        keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        mouse_set_settings(regs->r8, regs->r9);
+        OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, regs);
         regs->rax = 0;
         break;
     case SXAH_SYSCALL_RETURN:

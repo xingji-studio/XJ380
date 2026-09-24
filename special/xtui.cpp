@@ -2,6 +2,9 @@
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
+#include <cpu/longm.h>
+#include <openxj380/syscall.h>
+#include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #define OPENXJ380_XTUI_NO_GUI
 #include <ahci/ahci.h>
@@ -617,6 +620,49 @@ static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
     set_mouse_wheel_reverse(enabled);
 }
 
+static uint64_t settings_json_number(const xapi_JsonValue *root, const char *key, uint64_t fallback)
+{
+    if (root == NULL || root->type != XAPI_JSON_VALUE_OBJECT || key == NULL) return fallback;
+    xapi_JsonValue *value = xapi_jsonObjectGet(root, key);
+    if (value == NULL || value->type != XAPI_JSON_VALUE_NUMBER || value->as.numberValue < 0)
+        return fallback;
+    return (uint64_t)value->as.numberValue;
+}
+
+static void settings_apply_input_settings(const xapi_JsonValue *root)
+{
+    uint64_t layout = settings_json_number(root, "keyboard_layout", KEYBOARD_LAYOUT_US);
+    uint64_t repeat_rate = settings_json_number(root, "keyboard_repeat_rate", 40);
+    uint64_t repeat_delay = settings_json_number(root, "keyboard_repeat_delay", 500);
+    uint64_t long_press = settings_json_number(root, "keyboard_long_press", 500);
+    uint64_t pointer_speed = settings_json_number(root, "mouse_pointer_speed", 100);
+    uint64_t double_click = settings_json_number(root, "mouse_double_click", 2000);
+    keyboard_set_settings(layout, repeat_rate, repeat_delay, long_press);
+    mouse_set_settings(pointer_speed, double_click);
+    X64_REGS regs = {};
+    regs.rdi = layout;
+    regs.rsi = repeat_rate;
+    regs.rdx = repeat_delay;
+    regs.r10 = long_press;
+    regs.r8 = pointer_speed;
+    regs.r9 = double_click;
+    OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, &regs);
+}
+
+static void settings_apply_default_input_settings()
+{
+    keyboard_set_settings(KEYBOARD_LAYOUT_US, 40, 500, 500);
+    mouse_set_settings(100, 2000);
+    X64_REGS regs = {};
+    regs.rdi = KEYBOARD_LAYOUT_US;
+    regs.rsi = 40;
+    regs.rdx = 500;
+    regs.r10 = 500;
+    regs.r8 = 100;
+    regs.r9 = 2000;
+    OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, &regs);
+}
+
 static bool settings_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
 {
     if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
@@ -976,7 +1022,11 @@ static void migrate_user_settings_after_login(const char *username)
     }
     if (json_node != NULL) vfs_close(json_node);
 
-    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
+    if (json_valid)
+    {
+        settings_apply_wheel_reverse(existing_document.root);
+        settings_apply_input_settings(existing_document.root);
+    }
 
     if (json_valid && json_complete)
     {
@@ -1002,6 +1052,7 @@ static void migrate_user_settings_after_login(const char *username)
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
     {
+        settings_apply_default_input_settings();
         legacy_node = vfs_open(legacy_path);
         if (legacy_node != NULL) vfs_delete(legacy_node);
     }

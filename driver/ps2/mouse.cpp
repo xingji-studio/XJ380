@@ -67,6 +67,10 @@ static const uint64_t WINDOW_MOVE_FRAME_INTERVAL_NS = 16666666ULL;
 static const uint64_t WINDOW_RESIZE_FRAME_INTERVAL_NS = 16666666ULL;
 static const uint32_t WINDOW_MIN_CONTENT_WIDTH = 80;
 static const uint32_t WINDOW_MIN_CONTENT_HEIGHT = 60;
+static volatile uint64_t g_mouse_pointer_speed_percent = 100;
+static volatile uint64_t g_mouse_double_click_speed_ms = 2000;
+static int64_t g_mouse_scale_remainder_x = 0;
+static int64_t g_mouse_scale_remainder_y = 0;
 
 enum WindowSnapPreviewKind
 {
@@ -117,6 +121,17 @@ static inline int rect_max_int(int a, int b)
 static inline int abs_int(int value)
 {
     return value < 0 ? -value : value;
+}
+
+static int mouse_scale_delta(int value, int64_t *remainder)
+{
+    uint64_t speed = __atomic_load_n(&g_mouse_pointer_speed_percent, __ATOMIC_RELAXED);
+    if (speed < 10) speed = 10;
+    if (speed > 400) speed = 400;
+    int64_t scaled = (int64_t)value * (int64_t)speed + (remainder != NULL ? *remainder : 0);
+    int64_t result = scaled / 100;
+    if (remainder != NULL) *remainder = scaled - result * 100;
+    return (int)result;
 }
 
 static inline uint64_t rect_area_int(int x1, int y1, int x2, int y2)
@@ -1153,10 +1168,11 @@ void process_mouse_button()
             process_window_resize_drag();
             apply_pending_window_resize(true);
         }
-        tm time;
-        time_read(&time);
-        uint64_t click_time = mktime(&time);
-        if (ms_dec.first_click && click_time - ms_dec.click_time < 2)
+        uint64_t click_time = nanoTime();
+        uint64_t double_click_ns =
+            __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED) * 1000000ULL;
+        if (ms_dec.first_click && click_time >= ms_dec.click_time &&
+            click_time - ms_dec.click_time <= double_click_ns)
         {
             ms_dec.first_click  = false;
             ms_dec.double_click = true;
@@ -1665,6 +1681,8 @@ bool mousedecode(uint8_t data)
         if ((ms_dec.buf[0] & 0x10) != 0) ms_dec.x |= 0xffffff00;
         if ((ms_dec.buf[0] & 0x20) != 0) ms_dec.y |= 0xffffff00;
         ms_dec.y = -ms_dec.y;
+        ms_dec.x = mouse_scale_delta(ms_dec.x, &g_mouse_scale_remainder_x);
+        ms_dec.y = mouse_scale_delta(ms_dec.y, &g_mouse_scale_remainder_y);
         if (type == OnlyScroll || type == FiveButton)
         {
             ms_dec.phase = 4;
@@ -1765,6 +1783,8 @@ int get_mouse_scroll()
 
 extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
+    dx = mouse_scale_delta(dx, &g_mouse_scale_remainder_x);
+    dy = mouse_scale_delta(dy, &g_mouse_scale_remainder_y);
     int old_btn = ms_dec.btn;
     ms_dec.btn = buttons & 0x07;
     int changed = old_btn ^ ms_dec.btn;
@@ -1783,6 +1803,28 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
     if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
 
     ms_dec.need_flush = true;
+}
+
+extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms)
+{
+    if (pointer_speed_percent < 10) pointer_speed_percent = 10;
+    if (pointer_speed_percent > 400) pointer_speed_percent = 400;
+    if (double_click_ms < 100) double_click_ms = 100;
+    if (double_click_ms > 2000) double_click_ms = 2000;
+    __atomic_store_n(&g_mouse_pointer_speed_percent, pointer_speed_percent, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mouse_double_click_speed_ms, double_click_ms, __ATOMIC_RELAXED);
+    g_mouse_scale_remainder_x = 0;
+    g_mouse_scale_remainder_y = 0;
+}
+
+extern "C" uint64_t mouse_get_pointer_speed_percent()
+{
+    return __atomic_load_n(&g_mouse_pointer_speed_percent, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t mouse_get_double_click_speed_ms()
+{
+    return __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED);
 }
 
 EXPORT_SYMBOL(mouse_inject_report);

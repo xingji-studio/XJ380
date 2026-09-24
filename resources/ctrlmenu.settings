@@ -82,9 +82,15 @@ text|管理输入设备及其他硬件相关选项。^Manage input devices and o
 h2|鼠标^Mouse
 h3|滚轮^Scroll Wheel
 switch|全局滚轮反转^Reverse scrolling|反转所有应用和窗口中的鼠标滚轮方向。^Reverse mouse wheel direction in all apps and windows.|@wheel_reverse|toggle_wheel_reverse
+input|指针速度 (%)^Pointer speed (%)|@mouse_pointer_speed|应用^Apply|apply_mouse_pointer_speed
+input|双击判定速度 (ms)^Double-click speed (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
 divider
-h2|配置能力示例^Configuration Examples
-text|页面支持一级、二级、三级标题、正文、键值、右侧按钮、右侧输入框、开关、分隔线和动态列表。^Pages support headings, text, key-value rows, right-side buttons, inputs, switches, dividers, and dynamic lists.
+h2|键盘^Keyboard
+button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout
+input|重复率 (Hz)^Repeat rate (Hz)|@keyboard_repeat_rate|应用^Apply|apply_keyboard_repeat_rate
+input|重复延迟 (ms)^Repeat delay (ms)|@keyboard_repeat_delay|应用^Apply|apply_keyboard_repeat_delay
+input|长按判定时间 (ms)^Long-press time (ms)|@keyboard_long_press|应用^Apply|apply_keyboard_long_press
+text|默认使用美式键码表；布局和输入参数会保存到当前用户设置，并在下次登录时由内核恢复。^US key mapping is used by default. Layout and input values are saved for the current user and restored by the kernel at the next login.
 
 page|language|语言^Language
 h1|语言^Language

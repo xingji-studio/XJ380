@@ -57,6 +57,53 @@ static inline int xj380_read_language()
     return xj380_normalize_language(language);
 }
 
+static inline UINT64 xj380_read_setting_number(const char *name, UINT64 fallback)
+{
+    if (name == NULL || name[0] == '\0') return fallback;
+
+    UserInfo user;
+    memset(&user, 0, sizeof(user));
+    xapi_GetCurrentUser(&user);
+    if (user.name[0] == '\0') return fallback;
+
+    char path[256];
+    memset(path, 0, sizeof(path));
+    snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
+
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return fallback;
+
+    UINT64 result = fallback;
+    char *json_text = (char *)malloc(65536);
+    size_t json_length = 0;
+    if (json_text != NULL)
+    {
+        while (json_length < 65535)
+        {
+            ssize_t got = read(fd, json_text + json_length, 65535 - json_length);
+            if (got <= 0) break;
+            json_length += (size_t)got;
+        }
+        json_text[json_length] = '\0';
+        if (json_length > 0)
+        {
+            xapi_JsonDocument document;
+            memset(&document, 0, sizeof(document));
+            if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+                document.root->type == XAPI_JSON_VALUE_OBJECT)
+            {
+                xapi_JsonValue *value = xapi_jsonObjectGet(document.root, name);
+                if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER && value->as.numberValue >= 0)
+                    result = (UINT64)value->as.numberValue;
+            }
+            xapi_freeJsonDocument(&document);
+        }
+        free(json_text);
+    }
+    close(fd);
+    return result;
+}
+
 static inline char *xj380_tr_lang(int language, const char *zh_cn, const char *en_us)
 {
     return (char *)(xj380_normalize_language(language) == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
