@@ -39,6 +39,7 @@
 #include <ttf.h>
 #include <syscall/syscall.h>
 #include "../kernel/build_settings.h"
+#include <user/ctrlmenu.h>
 #include <user/runfile.h>
 #include <user/settings.h>
 #include <user/user.h>
@@ -469,6 +470,43 @@ uint64_t do_xapi_GetSystemStats(uint64_t buffer)
     return 0;
 }
 
+static uint32_t control_center_launch_in_progress = 0;
+
+int xj380_launch_control_center(pcb_t parent, char *argv[])
+{
+    // Reserve the launch before checking the process table: ELF loading can
+    // yield before the new process has published its executable path.
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&control_center_launch_in_progress, &expected, 1, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return -EAGAIN;
+
+    int pid = -1;
+    if (pcb_group_queue != NULL)
+    {
+        spin_lock(&pcb_group_queue->lock);
+        queue_foreach(pcb_group_queue, node)
+        {
+            pcb_t process = (pcb_t)node->data;
+            if (process == NULL || process->exe_path == NULL) continue;
+            if (process->status == DEATH || process->status == OUT || process->status == ZOMBIE) continue;
+            if (strcmp(process->exe_path, XJ380_CTRLMENU_PATH) == 0)
+            {
+                // Copy the PID while locked; the process may exit after unlock.
+                pid = (int)process->pid;
+                break;
+            }
+        }
+        spin_unlock(&pcb_group_queue->lock);
+    }
+
+    if (pid < 0) pid = create_user_process_from_file((char *)XJ380_CTRLMENU_PATH, parent, argv);
+    // The process table protects the running instance. Release this reservation
+    // after both successful and failed launches so a later request can retry.
+    __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);
+    return pid;
+}
+
 void do_xapi_Run(char *path)
 {
     page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
@@ -477,7 +515,10 @@ void do_xapi_Run(char *path)
     char  *fpath = vfs_cwd_path_build(upath);
     free(upath);
     if (fpath == NULL) return;
-    runfile(fpath);
+    if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
+        xj380_launch_control_center(get_current_task()->parent_group, NULL);
+    else
+        runfile(fpath);
     switch_page_directory(caller_pagedir);
     free(fpath);
 }
@@ -509,7 +550,10 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
         }
     }
 
-    ret = create_user_process_from_file(fpath, get_current_task()->parent_group, kargv);
+    if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
+        ret = xj380_launch_control_center(get_current_task()->parent_group, kargv);
+    else
+        ret = create_user_process_from_file(fpath, get_current_task()->parent_group, kargv);
     switch_page_directory(caller_pagedir);
     p_xapi_free_argv(kargv);
     free(fpath);
@@ -646,20 +690,6 @@ static void settings_apply_input_settings(const xapi_JsonValue *root)
     regs.r10 = long_press;
     regs.r8 = pointer_speed;
     regs.r9 = double_click;
-    OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, &regs);
-}
-
-static void settings_apply_default_input_settings()
-{
-    keyboard_set_settings(KEYBOARD_LAYOUT_US, 40, 500, 500);
-    mouse_set_settings(100, 2000);
-    X64_REGS regs = {};
-    regs.rdi = KEYBOARD_LAYOUT_US;
-    regs.rsi = 40;
-    regs.rdx = 500;
-    regs.r10 = 500;
-    regs.r8 = 100;
-    regs.r9 = 2000;
     OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, &regs);
 }
 
@@ -1022,11 +1052,11 @@ static void migrate_user_settings_after_login(const char *username)
     }
     if (json_node != NULL) vfs_close(json_node);
 
-    if (json_valid)
-    {
-        settings_apply_wheel_reverse(existing_document.root);
-        settings_apply_input_settings(existing_document.root);
-    }
+    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
+
+    // Apply once per login, independent of metadata migration and write success.
+    // Missing or invalid input keys use defaults without replacing valid values.
+    settings_apply_input_settings(json_valid ? existing_document.root : NULL);
 
     if (json_valid && json_complete)
     {
@@ -1052,7 +1082,6 @@ static void migrate_user_settings_after_login(const char *username)
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
     {
-        settings_apply_default_input_settings();
         legacy_node = vfs_open(legacy_path);
         if (legacy_node != NULL) vfs_delete(legacy_node);
     }

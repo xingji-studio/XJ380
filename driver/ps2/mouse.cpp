@@ -10,6 +10,7 @@
 #include <proto.hpp>
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
+#include <user/ctrlmenu.h>
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
@@ -1498,7 +1499,7 @@ void process_mouse_info()
             if (click_x > 24 && click_y > sht_img->scry - 24 - 63 && click_x < 24 + 84)
             {
                 handled = send_dock_mouse_message(MSG_LBUTTON, click_x, click_y);
-                if (!handled) create_user_process_from_file((char *)"/apps/system/ctrlmenu.elf", NULL, NULL);
+                if (!handled) xj380_launch_control_center(NULL, NULL);
                 handled = true;
             }
             else if (click_x > 132 && click_y > sht_img->scry - 24 - 63)
