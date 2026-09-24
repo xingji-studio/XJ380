@@ -5,7 +5,7 @@
 
 /* Keep this control path on the private SXAH ABI; it is intentionally not an XAPI entry. */
 #define SXAH_SET_MOUSE_WHEEL_REVERSE 128956723895689210ULL
-#define SXAH_SET_INPUT_SETTINGS      128956723895689211ULL
+#define SXAH_SET_INPUT_SETTINGS      128956723895689213ULL
 static const char *CM_SETTINGS_PATH = "/system/resources/ctrlmenu.settings";
 static const int   CM_MAX_PAGES = 16;
 static const int   CM_MAX_ITEMS = 256;
