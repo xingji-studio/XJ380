@@ -78,6 +78,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
+    xapi_RefreshWindow(handle);
 
     int old_min = 60;
 
