@@ -18,6 +18,7 @@
 #include <efi/boot.h>
 #include <dlinker.h>
 #include <power.h>
+#include <cpu/lock.h>
 
 mouse_dec ms_dec;
 int       mouse_x = 0;
@@ -72,6 +73,7 @@ static volatile uint64_t g_mouse_pointer_speed_percent = 100;
 static volatile uint64_t g_mouse_double_click_speed_ms = 2000;
 static int64_t g_mouse_scale_remainder_x = 0;
 static int64_t g_mouse_scale_remainder_y = 0;
+static spin_t g_mouse_scale_lock = SPIN_INIT;
 
 enum WindowSnapPreviewKind
 {
@@ -124,7 +126,7 @@ static inline int abs_int(int value)
     return value < 0 ? -value : value;
 }
 
-static int mouse_scale_delta(int value, int64_t *remainder)
+static int mouse_scale_delta_locked(int value, int64_t *remainder)
 {
     uint64_t speed = __atomic_load_n(&g_mouse_pointer_speed_percent, __ATOMIC_RELAXED);
     if (speed < 10) speed = 10;
@@ -133,6 +135,14 @@ static int mouse_scale_delta(int value, int64_t *remainder)
     int64_t result = scaled / 100;
     if (remainder != NULL) *remainder = scaled - result * 100;
     return (int)result;
+}
+
+static int mouse_scale_delta(int value, int64_t *remainder)
+{
+    spin_lock(&g_mouse_scale_lock);
+    int result = mouse_scale_delta_locked(value, remainder);
+    spin_unlock(&g_mouse_scale_lock);
+    return result;
 }
 
 static inline uint64_t rect_area_int(int x1, int y1, int x2, int y2)
@@ -1814,8 +1824,10 @@ extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t doub
     if (double_click_ms > 2000) double_click_ms = 2000;
     __atomic_store_n(&g_mouse_pointer_speed_percent, pointer_speed_percent, __ATOMIC_RELAXED);
     __atomic_store_n(&g_mouse_double_click_speed_ms, double_click_ms, __ATOMIC_RELAXED);
+    spin_lock(&g_mouse_scale_lock);
     g_mouse_scale_remainder_x = 0;
     g_mouse_scale_remainder_y = 0;
+    spin_unlock(&g_mouse_scale_lock);
 }
 
 extern "C" uint64_t mouse_get_pointer_speed_percent()
