@@ -314,13 +314,37 @@ static void graphics_worker(void *)
         serial_show_screen_overlay_now();
         scheduler_yield();
     }
-    create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
-    for (int i = 0; i < 8; i++)
+    const char *desktop_path = "/apps/system/desktop.elf";
+    int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
+    write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
+
+    constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
+    uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
+    while (find_window_by_exe_path(xwmii, desktop_path) == NULL && nanoTime() < desktop_deadline)
     {
-        scheduler_yield();
         flush_sheet_damage_queue_now(sht_img);
+        scheduler_yield();
     }
-    create_user_process_from_file((char *)"/apps/system/dock.elf", NULL, NULL);
+    if (find_window_by_exe_path(xwmii, desktop_path) == NULL)
+        write_serial_fmt("graphics: desktop window startup timed out\n");
+
+    const char *dock_path = "/apps/system/dock.elf";
+    int dock_pid = -1;
+    constexpr int DOCK_START_ATTEMPTS = 3;
+    constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
+    for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
+    {
+        dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
+        write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
+        uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
+        while (find_window_by_exe_path(xwmii, dock_path) == NULL && nanoTime() < dock_deadline)
+        {
+            flush_sheet_damage_queue_now(sht_img);
+            scheduler_yield();
+        }
+        if (find_window_by_exe_path(xwmii, dock_path) != NULL) break;
+        write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
+    }
 
     while (true)
     {
