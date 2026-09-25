@@ -1832,9 +1832,9 @@ EXPORT_SYMBOL(mouse_inject_report);
 
 static bool send_command(uint8_t value)
 {
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PS2_CMD_PORT, KB_SEND2MOUSE);
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PS2_DATA_PORT, value);
     return inb(PS2_DATA_PORT) != 0xfa;
 }
@@ -1885,7 +1885,7 @@ static MouseType get_mouse_type()
     send_command(80);
 
     send_command(0xf2);
-    wait_ps2_read();
+    if (!wait_ps2_read()) return Standard;
     uint8_t type0 = inb(PS2_DATA_PORT);
     return type0 == 0x3 ? OnlyScroll : (type0 == 0x4 ? FiveButton : Standard);
 }

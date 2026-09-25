@@ -1,4 +1,5 @@
 #include <dlinker.h>
+#include <errno.h>
 #include <cpu/longm.h>
 #include <efi/fbc.h>
 #include <fs/vfs/vfs.h>
@@ -254,9 +255,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
     case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
     case SXAH_SET_INPUT_SETTINGS:
-        keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        regs->rax = keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10) ? 0 : (uint64_t)-EIO;
         mouse_set_settings(regs->r8, regs->r9);
-        regs->rax = 0;
         break;
     default: return false;
     }

@@ -852,32 +852,36 @@ uint8_t get_keyboard_input()
     return NULL;
 }
 
-void wait_ps2_write()
+bool wait_ps2_write()
 {
     for (size_t i = 0; i < MAX_WAIT_INDEX; ++i)
     {
-        if (!(inb(PS2_CMD_PORT) & KB_STATUS_IBF)) return;
+        if (!(inb(PS2_CMD_PORT) & KB_STATUS_IBF)) return true;
+        __asm__ volatile("pause" ::: "memory");
     }
+    return false;
 }
 
-void wait_ps2_read()
+bool wait_ps2_read()
 {
     for (size_t i = 0; i < MAX_WAIT_INDEX; ++i)
     {
-        if (!(inb(PS2_CMD_PORT) & KB_STATUS_OBF)) return;
+        if (!(inb(PS2_CMD_PORT) & KB_STATUS_OBF)) return true;
+        __asm__ volatile("pause" ::: "memory");
     }
+    return false;
 }
 
 void keyboard_init()
 {
     keyboard_prepare_fifo();
-    wait_ps2_write();
+    if (!wait_ps2_write()) return;
     outb(PORT_KB_CMD, KBCMD_WRITE_CMD);
-    wait_ps2_read();
+    if (!wait_ps2_read()) return;
     outb(PORT_KB_DATA, KB_INIT_MODE);
 }
 
-static void keyboard_apply_ps2_typematic()
+static bool keyboard_apply_ps2_typematic()
 {
     uint64_t delay = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
     uint64_t rate = __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
@@ -889,13 +893,14 @@ static void keyboard_apply_ps2_typematic()
     code = code > 8 ? code - 8 : 0;
     if (code > 31) code = 31;
 
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PORT_KB_DATA, 0xf3);
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PORT_KB_DATA, (uint8_t)((delay_code << 5) | code));
+    return true;
 }
 
-extern "C" void keyboard_set_settings(uint64_t layout, uint64_t repeat_rate_hz, uint64_t repeat_delay_ms,
+extern "C" bool keyboard_set_settings(uint64_t layout, uint64_t repeat_rate_hz, uint64_t repeat_delay_ms,
                                        uint64_t long_press_ms)
 {
     if (layout > KEYBOARD_LAYOUT_DVORAK) layout = KEYBOARD_LAYOUT_US;
@@ -907,7 +912,7 @@ extern "C" void keyboard_set_settings(uint64_t layout, uint64_t repeat_rate_hz, 
     __atomic_store_n(&kb_repeat_rate_hz, repeat_rate_hz, __ATOMIC_RELAXED);
     __atomic_store_n(&kb_repeat_delay_ms, repeat_delay_ms, __ATOMIC_RELAXED);
     __atomic_store_n(&kb_long_press_ms, long_press_ms, __ATOMIC_RELAXED);
-    keyboard_apply_ps2_typematic();
+    return keyboard_apply_ps2_typematic();
 }
 
 extern "C" uint64_t keyboard_get_layout()

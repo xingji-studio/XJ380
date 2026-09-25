@@ -704,11 +704,14 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = 0;
         break;
     case SXAH_SET_INPUT_SETTINGS:
-        keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+    {
+        bool keyboard_ok = keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10);
         mouse_set_settings(regs->r8, regs->r9);
+        regs->rax = keyboard_ok ? 0 : (uint64_t)-EIO;
         OpenXJ380Socket_DispatchSyscall(SXAH_SET_INPUT_SETTINGS, regs);
-        regs->rax = 0;
+        if (!keyboard_ok) regs->rax = (uint64_t)-EIO;
         break;
+    }
     case SXAH_SYSCALL_RETURN:
         // get_current_task()->parent_group->msgprci = false;
         // message_end();
