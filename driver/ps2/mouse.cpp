@@ -11,6 +11,7 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <user/ctrlmenu.h>
+#include <user/settings.h>
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
@@ -70,7 +71,7 @@ static const uint64_t WINDOW_RESIZE_FRAME_INTERVAL_NS = 16666666ULL;
 static const uint32_t WINDOW_MIN_CONTENT_WIDTH = 80;
 static const uint32_t WINDOW_MIN_CONTENT_HEIGHT = 60;
 static volatile uint64_t g_mouse_pointer_speed_percent = 100;
-static volatile uint64_t g_mouse_double_click_speed_ms = 2000;
+static volatile uint64_t g_mouse_double_click_speed_ms = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS;
 static int64_t g_mouse_scale_remainder_x = 0;
 static int64_t g_mouse_scale_remainder_y = 0;
 static spin_t g_mouse_scale_lock = SPIN_INIT;
@@ -1820,8 +1821,8 @@ extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t doub
 {
     if (pointer_speed_percent < 10) pointer_speed_percent = 10;
     if (pointer_speed_percent > 400) pointer_speed_percent = 400;
-    if (double_click_ms < 100) double_click_ms = 100;
-    if (double_click_ms > 2000) double_click_ms = 2000;
+    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
     __atomic_store_n(&g_mouse_pointer_speed_percent, pointer_speed_percent, __ATOMIC_RELAXED);
     __atomic_store_n(&g_mouse_double_click_speed_ms, double_click_ms, __ATOMIC_RELAXED);
     spin_lock(&g_mouse_scale_lock);

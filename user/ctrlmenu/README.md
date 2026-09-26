@@ -51,7 +51,7 @@ ninja -f build.ninja vdisk
 - **外观**：桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
 - **应用**：读取用户 `runfile.dat`，显示文件扩展名对应的默认应用并支持修改路径。
 - **时间与位置**：当前时间、整小时和半小时的时区调整。
-- **设备**：鼠标滚轮反转、指针速度、双击判定速度，以及键盘布局、重复率、重复延迟和长按判定时间。
+- **设备**：鼠标滚轮反转、指针速度、双击最大间隔，以及键盘布局、重复率、重复延迟和长按判定时间。
 - **语言**：中文和 English。
 
 ## 页面配置文件
@@ -113,7 +113,7 @@ text|查看当前网络状态。^View the current network status.
 | `@keyboard_repeat_delay` | 键盘重复延迟（ms） |
 | `@keyboard_long_press` | 键盘长按判定时间（ms） |
 | `@mouse_pointer_speed` | 鼠标指针速度百分比 |
-| `@mouse_double_click` | 鼠标双击判定速度（ms） |
+| `@mouse_double_click` | 鼠标双击最大间隔（ms） |
 | `@background` | 桌面壁纸路径 |
 | `@ctrlmenu_background` | 控制中心和登录界面背景路径 |
 | `@network_address` | 当前 IPv4 地址 |
@@ -150,7 +150,7 @@ text|查看当前网络状态。^View the current network status.
 | `apply_keyboard_repeat_delay` | 应用键盘重复延迟 |
 | `apply_keyboard_long_press` | 应用键盘长按判定时间 |
 | `apply_mouse_pointer_speed` | 应用鼠标指针速度 |
-| `apply_mouse_double_click` | 应用鼠标双击判定速度 |
+| `apply_mouse_double_click` | 应用鼠标双击最大间隔 |
 
 输入行的 action 可以作为输入项标识。例如网络页使用
 `network_address_input`、`network_netmask_input`、`network_gateway_input` 和
@@ -171,8 +171,12 @@ text|查看当前网络状态。^View the current network status.
 `mouse_pointer_speed` 和 `mouse_double_click`。缺少的键会在读取时使用代码中的
 默认值。
 
+`mouse_double_click` 以毫秒保存，缺省为 `500`，有效范围为 `100–2000`。数值越大，
+两次点击允许的间隔越长。图形输入层、桌面图标和文件管理器使用相同默认值和范围；
+已经保存的有效设置（包括旧的 `2000`）会保留。
+
 键盘布局默认是 US。重复率、重复延迟和长按判定时间由键盘驱动使用；长按达到阈值时，
-内核向当前窗口发送 `MSG_KEYLONGPRESS`。鼠标指针速度和双击判定速度由图形输入层使用。
+内核向当前窗口发送 `MSG_KEYLONGPRESS`。鼠标指针速度和双击最大间隔由图形输入层使用。
 
 网络操作使用 netserver 导出的运行时文件：
 

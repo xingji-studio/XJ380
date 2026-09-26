@@ -1,6 +1,7 @@
 #include <x3api.h>
 #include <libsys.h>
 #include <krlibc.h>
+#include <user/settings.h>
 #include "fm_proto.h"
 
 #define FM_CLOCK_MONOTONIC 1
@@ -20,9 +21,9 @@ static UINT64 get_click_time_ns()
 
 static UINT64 get_double_click_timeout_ns()
 {
-    UINT64 timeout_ms = xj380_read_setting_number("mouse_double_click", 2000);
-    if (timeout_ms < 100) timeout_ms = 100;
-    if (timeout_ms > 2000) timeout_ms = 2000;
+    UINT64 timeout_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
     return timeout_ms * 1000000ULL;
 }
 

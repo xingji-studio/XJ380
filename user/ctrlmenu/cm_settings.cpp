@@ -797,7 +797,9 @@ static void cm_apply_device_settings()
     int repeat_delay = cm_clamp_device_number(cm_device_input_value("apply_keyboard_repeat_delay"), 500, 0, 5000);
     int long_press = cm_clamp_device_number(cm_device_input_value("apply_keyboard_long_press"), 500, 0, 10000);
     int pointer_speed = cm_clamp_device_number(cm_device_input_value("apply_mouse_pointer_speed"), 100, 10, 400);
-    int double_click = cm_clamp_device_number(cm_device_input_value("apply_mouse_double_click"), 2000, 100, 2000);
+    int double_click = cm_clamp_device_number(cm_device_input_value("apply_mouse_double_click"),
+                                             XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS, XJ380_MOUSE_DOUBLE_CLICK_MIN_MS,
+                                             XJ380_MOUSE_DOUBLE_CLICK_MAX_MS);
 
     change_settings_number("keyboard_layout", layout);
     change_settings_number("keyboard_repeat_rate", repeat_rate);

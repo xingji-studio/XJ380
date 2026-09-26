@@ -680,7 +680,7 @@ static void settings_apply_input_settings(const xapi_JsonValue *root)
     uint64_t repeat_delay = settings_json_number(root, "keyboard_repeat_delay", 500);
     uint64_t long_press = settings_json_number(root, "keyboard_long_press", 500);
     uint64_t pointer_speed = settings_json_number(root, "mouse_pointer_speed", 100);
-    uint64_t double_click = settings_json_number(root, "mouse_double_click", 2000);
+    uint64_t double_click = settings_json_number(root, "mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
     keyboard_set_settings(layout, repeat_rate, repeat_delay, long_press);
     mouse_set_settings(pointer_speed, double_click);
     X64_REGS regs = {};

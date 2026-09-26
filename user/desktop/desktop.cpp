@@ -1153,9 +1153,9 @@ static void open_desktop_icon_on_double_click(int x, int y)
     }
 
     UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
-    UINT64 double_click_ms = xj380_read_setting_number("mouse_double_click", 2000);
-    if (double_click_ms < 100) double_click_ms = 100;
-    if (double_click_ms > 2000) double_click_ms = 2000;
+    UINT64 double_click_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
     UINT64 double_click_ns = double_click_ms * 1000000ULL;
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
                            now_ns - g_last_click_ns <= double_click_ns;

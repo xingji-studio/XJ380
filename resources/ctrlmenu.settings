@@ -83,7 +83,8 @@ h2|鼠标^Mouse
 h3|滚轮^Scroll Wheel
 switch|全局滚轮反转^Reverse scrolling|反转所有应用和窗口中的鼠标滚轮方向。^Reverse mouse wheel direction in all apps and windows.|@wheel_reverse|toggle_wheel_reverse
 input|指针速度 (%)^Pointer speed (%)|@mouse_pointer_speed|应用^Apply|apply_mouse_pointer_speed
-input|双击判定速度 (ms)^Double-click speed (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
+input|双击最大间隔 (ms)^Double-click interval (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
+text|默认 500 ms，范围 100–2000 ms。数值越大，两次点击允许的间隔越长。^Default: 500 ms. Range: 100–2000 ms. Larger values allow more time between clicks.
 divider
 h2|键盘^Keyboard
 button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout

@@ -804,7 +804,7 @@ static void cm_json_set_default(CmJsonSetting *setting, const char *name)
     else if (strcmp(name, "mouse_double_click") == 0)
     {
         setting->type = CM_JSON_NUMBER;
-        setting->number_value = 2000;
+        setting->number_value = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS;
     }
     else
     {
