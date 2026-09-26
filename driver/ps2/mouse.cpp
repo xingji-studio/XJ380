@@ -997,7 +997,21 @@ static void process_left_button_down(int x, int y)
             close_window_and_task(xwmii, sht_img, launcher_window);
             ms_dec.sht_now = NULL;
         }
-        if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+        if (desktop_mouse_area_at(x, y))
+        {
+            // The desktop is a fixed background window. Keep stale focus from
+            // consuming the first click after startup or after another window
+            // was closed.
+            ms_dec.sht_now = NULL;
+            ms_dec.win_move_lock = false;
+            ms_dec.win_resize_lock = false;
+            ms_dec.win_move_pending = false;
+            ms_dec.win_resize_pending = false;
+        }
+        else if (!activate_window_at(x, y))
+        {
+            ms_dec.sht_now = NULL;
+        }
     }
     ms_dec.left = true;
 }
