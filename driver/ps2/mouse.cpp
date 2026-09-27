@@ -28,6 +28,7 @@ int       tby;
 int       tbx;
 static uint8_t g_ps2_mouse_buttons = 0;
 static uint8_t g_usb_mouse_buttons = 0;
+static spin_t  g_mouse_button_lock = SPIN_INIT;
 
 extern char wbutton_close[18][33];
 extern char wbutton_little[18][33];
@@ -152,6 +153,7 @@ static void mouse_update_button_source(uint8_t *source_buttons, uint8_t buttons)
 {
     if (source_buttons == NULL) return;
 
+    spin_lock(&g_mouse_button_lock);
     uint8_t old_buttons = (uint8_t)ms_dec.btn & 0x07U;
     *source_buttons = buttons & 0x07U;
     uint8_t new_buttons = (uint8_t)(g_ps2_mouse_buttons | g_usb_mouse_buttons) & 0x07U;
@@ -159,6 +161,7 @@ static void mouse_update_button_source(uint8_t *source_buttons, uint8_t buttons)
     uint8_t changed = old_buttons ^ new_buttons;
     __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & new_buttons), __ATOMIC_RELEASE);
     __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_buttons), __ATOMIC_RELEASE);
+    spin_unlock(&g_mouse_button_lock);
 }
 
 static inline uint64_t rect_area_int(int x1, int y1, int x2, int y2)
@@ -2042,6 +2045,7 @@ void mouse_init()
     // 这里应当直接进入首字节等待状态，否则运行期数据包会被一直丢掉。
     g_ps2_mouse_buttons = 0;
     g_usb_mouse_buttons = 0;
+    spin_init(&g_mouse_button_lock);
     ms_dec.phase         = 1;
     ms_dec.win_move_lock = false;
     ms_dec.win_resize_lock = false;
