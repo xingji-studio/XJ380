@@ -271,6 +271,8 @@ static void cm_clear_controls()
     }
     for (int i = 0; i < g_item_count; i++) g_items[i].input_id = 0;
     g_active_control_count = 0;
+    g_controls_page = -1;
+    g_controls_scroll = -1;
     xapi_DeleteScrollBar(handle, CM_SCROLLBAR_ID);
 }
 
