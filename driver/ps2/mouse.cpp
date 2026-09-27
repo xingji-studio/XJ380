@@ -26,6 +26,8 @@ int       mouse_x = 0;
 int       mouse_y = 0;
 int       tby;
 int       tbx;
+static uint8_t g_ps2_mouse_buttons = 0;
+static uint8_t g_usb_mouse_buttons = 0;
 
 extern char wbutton_close[18][33];
 extern char wbutton_little[18][33];
@@ -144,6 +146,19 @@ static int mouse_scale_delta(int value, int64_t *remainder)
     int result = mouse_scale_delta_locked(value, remainder);
     spin_unlock(&g_mouse_scale_lock);
     return result;
+}
+
+static void mouse_update_button_source(uint8_t *source_buttons, uint8_t buttons)
+{
+    if (source_buttons == NULL) return;
+
+    uint8_t old_buttons = (uint8_t)ms_dec.btn & 0x07U;
+    *source_buttons = buttons & 0x07U;
+    uint8_t new_buttons = (uint8_t)(g_ps2_mouse_buttons | g_usb_mouse_buttons) & 0x07U;
+    ms_dec.btn = new_buttons;
+    uint8_t changed = old_buttons ^ new_buttons;
+    __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & new_buttons), __ATOMIC_RELEASE);
+    __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_buttons), __ATOMIC_RELEASE);
 }
 
 static inline uint64_t rect_area_int(int x1, int y1, int x2, int y2)
@@ -1682,11 +1697,7 @@ bool mousedecode(uint8_t data)
     {
         ms_dec.buf[2] = data;
         ms_dec.phase  = 1;
-        int old_btn   = ms_dec.btn;
-        ms_dec.btn    = ms_dec.buf[0] & 0x07;
-        int changed   = old_btn ^ ms_dec.btn;
-        __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & ms_dec.btn), __ATOMIC_RELEASE);
-        __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_btn), __ATOMIC_RELEASE);
+        mouse_update_button_source(&g_ps2_mouse_buttons, ms_dec.buf[0] & 0x07);
         ms_dec.x      = ms_dec.buf[1];
         ms_dec.y      = ms_dec.buf[2];
 
@@ -1797,11 +1808,7 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
     dx = mouse_scale_delta(dx, &g_mouse_scale_remainder_x);
     dy = mouse_scale_delta(dy, &g_mouse_scale_remainder_y);
-    int old_btn = ms_dec.btn;
-    ms_dec.btn = buttons & 0x07;
-    int changed = old_btn ^ ms_dec.btn;
-    __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & ms_dec.btn), __ATOMIC_RELEASE);
-    __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_btn), __ATOMIC_RELEASE);
+    mouse_update_button_source(&g_usb_mouse_buttons, buttons);
     ms_dec.x   = dx;
     ms_dec.y   = dy;
     ms_dec.scroll += mouse_transform_wheel_delta(wheel);
@@ -2033,6 +2040,8 @@ void mouse_init()
     mouse_y              = (get_ver() - 28 - 29) / 2;
     // 所有初始化命令的 ACK 都已经在 mouse_init() 内同步读走了，
     // 这里应当直接进入首字节等待状态，否则运行期数据包会被一直丢掉。
+    g_ps2_mouse_buttons = 0;
+    g_usb_mouse_buttons = 0;
     ms_dec.phase         = 1;
     ms_dec.win_move_lock = false;
     ms_dec.win_resize_lock = false;
