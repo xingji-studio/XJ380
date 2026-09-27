@@ -301,15 +301,23 @@ static void draw_system_stats()
     default: strcpy(network_text, "NET --"); break;
     }
 
-    char  *texts[]  = {cpu_text, memory_text, network_text};
-    UINT32 colors[] = {CPU_COLOR, MEMORY_COLOR, network_color};
-    int    cursor   = x1 + 2;
-    for (int i = 0; i < 3; i++)
+    int cpu_width = (int)xapi_CalcTextWidth(cpu_text, 10);
+    int memory_width = (int)xapi_CalcTextWidth(memory_text, 10);
+    int network_width = (int)xapi_CalcTextWidth(network_text, 10);
+    int cursor = x1 + 2;
+    if (cursor + cpu_width <= x2 - 4)
     {
-        int width = (int)xapi_CalcTextWidth(texts[i], 10);
-        if (cursor + width > x2 - 4) break;
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, texts[i], 10, colors[i]);
-        cursor += width + 12;
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, cpu_text, 10, CPU_COLOR);
+        cursor += cpu_width + 12;
+    }
+    if (cursor + memory_width <= x2 - 4)
+    {
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, memory_text, 10, MEMORY_COLOR);
+        cursor += memory_width + 12;
+    }
+    if (cursor + network_width <= x2 - 4)
+    {
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, network_text, 10, network_color);
     }
 }
 
