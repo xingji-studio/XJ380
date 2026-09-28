@@ -57,6 +57,7 @@ static void flush_ttf_buffer_c(FbTTFWriterData *data)
     if (utf_len > data->rune_buf_size)
     {
         r         = (Rune *)malloc((utf_len + 1) * sizeof(Rune));
+        if (r == NULL) return;
         free_rune = 1;
     }
     else
