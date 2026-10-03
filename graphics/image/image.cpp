@@ -6,6 +6,7 @@
 #include "./stbir.h"
 
 #include <fs/vfs/vfs.h>
+#include <mutex.h>
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
@@ -60,23 +61,46 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
  * @param oh 目标高度
  * @param path 路径
  */
-spin_t PPlk = SPIN_INIT;
+/*
+ * Image decoding and resizing use stb's process-global decoder state, so the
+ * operations still need serialization.  This must be a sleeping/yielding
+ * mutex, however: decoding a full-screen image can take hundreds of
+ * milliseconds under QEMU.  A spin lock disables interrupts for the whole
+ * decode and makes every other CPU spin with interrupts disabled as well,
+ * which looks like a machine-wide hang.
+ */
+static mutex_t PPlk = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
 struct image_decode_guard
 {
-    image_decode_guard() { spin_lock(&PPlk); }
-    ~image_decode_guard() { spin_unlock(&PPlk); }
+    bool locked;
+
+    image_decode_guard() : locked(mutex_lock(&PPlk) == 0) {}
+
+    ~image_decode_guard()
+    {
+        if (locked) mutex_unlock(&PPlk);
+    }
 };
+
+void abort_image_decode_for_process(pcb_t process)
+{
+    if (mutex_abort_for_process(&PPlk, process))
+    {
+        write_serial_fmt("graphics: recovered image decode lock for process %s pid=%u\n",
+                         process->name, (unsigned)process->pid);
+    }
+}
 
 void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
 {
-    spin_lock(&PPlk);
+    image_decode_guard guard;
+    if (!guard.locked) return;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
         write_serial_fmt("PrintPic: cannot open '%s'\n", path);
-        spin_unlock(&PPlk);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
@@ -84,7 +108,6 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
     {
         write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
@@ -92,7 +115,6 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
         write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
@@ -103,7 +125,6 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
         write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         write_serial_fmt("STBI Failure Reason: %s\n", stbi_failure_reason());
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
@@ -113,7 +134,6 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
                          (unsigned)(ow * oh * 4), path, ow, oh);
         stbi_image_free(b);
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
@@ -136,7 +156,6 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
     free(b1);
     stbi_image_free(b);
     vfs_close(v);
-    spin_unlock(&PPlk);
 }
 
 /**
@@ -153,6 +172,7 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
 void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
 {
     image_decode_guard guard;
+    if (!guard.locked) return;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -214,6 +234,7 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
 bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
 {
     image_decode_guard guard;
+    if (!guard.locked) return false;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -252,6 +273,7 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
 void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
 {
     image_decode_guard guard;
+    if (!guard.locked) return;
     int        w, h, bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
@@ -299,13 +321,13 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
 
 void GetPictureSize(int *w, int *h, char *path)
 {
-    spin_lock(&PPlk);
+    image_decode_guard guard;
+    if (!guard.locked) return;
     int        bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
         write_serial_fmt("GetPictureSize: cannot open '%s'\n", path);
-        spin_unlock(&PPlk);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
@@ -313,7 +335,6 @@ void GetPictureSize(int *w, int *h, char *path)
     {
         write_serial_fmt("GetPictureSize: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
@@ -321,7 +342,6 @@ void GetPictureSize(int *w, int *h, char *path)
         write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
-        spin_unlock(&PPlk);
         return;
     }
     stbi_uc *b = stbi_load_from_memory(bf, v->size, w, h, &bpp, 0);
@@ -329,5 +349,4 @@ void GetPictureSize(int *w, int *h, char *path)
     free(bf);
     stbi_image_free(b);
     vfs_close(v);
-    spin_unlock(&PPlk);
 }

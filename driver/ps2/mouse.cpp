@@ -332,8 +332,8 @@ static bool apply_pending_window_move(bool force)
         return false;
     }
 
-    ms_dec.sht_now->bx = next_x;
-    ms_dec.sht_now->by = next_y;
+    setBX(sht_img, ms_dec.sht_now, next_x);
+    setBY(sht_img, ms_dec.sht_now, next_y);
     refresh_two_rects_deferred_or_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
                                       ms_dec.sht_now->bx + ms_dec.sht_now->width,
                                       ms_dec.sht_now->by + ms_dec.sht_now->height,
@@ -1487,6 +1487,8 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 
 void process_mouse_info()
 {
+    static uint64_t last_mouse_trace_ns = 0;
+    static uint8_t last_trace_buttons = 0;
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
@@ -1584,6 +1586,8 @@ void process_mouse_info()
         delete_logo_menu();
         ms_dec.left_release_window  = NULL;
         ms_dec.left_release_pending = false;
+        write_serial_fmt("mouse: click release pos=%d,%d handled=%d window=%p\n",
+                         click_x, click_y, handled ? 1 : 0, (void *)current_window);
     }
 
     if (!consumed_left_click && ms_dec.left)
@@ -1671,6 +1675,17 @@ void process_mouse_info()
             ms_dec.win_move_pending = true;
             apply_pending_window_move(false);
         }
+    }
+
+    uint64_t now = nanoTime();
+    uint8_t buttons = (uint8_t)ms_dec.btn;
+    if (now - last_mouse_trace_ns >= 1000000000ULL &&
+        (buttons != last_trace_buttons || ms_dec.left_release_pending))
+    {
+        write_serial_fmt("mouse: loop pos=%d,%d btn=0x%x pending=%d,%d\n",
+                         tbx, tby, buttons, ms_dec.pending_btn_down, ms_dec.pending_btn_up);
+        last_mouse_trace_ns = now;
+        last_trace_buttons = buttons;
     }
 }
 

@@ -48,6 +48,18 @@ static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
+static void graphics_process_exit(void *process)
+{
+    if (process == NULL) return;
+    pcb_t exiting_process = (pcb_t)process;
+    abort_image_decode_for_process(exiting_process);
+    abort_task_dock_render_for_process(exiting_process);
+    abort_toast_for_process(exiting_process);
+    abort_window_creation_for_process(exiting_process);
+    if (xwmii == NULL || sht_img == NULL) return;
+    toast_manager_mark_process_exit(exiting_process);
+    delete_process_windows(xwmii, sht_img, exiting_process);
+}
 
 // Per-call serial logging serializes every draw syscall and can dominate page startup.
 static constexpr uint64_t GRAPHICS_SYSCALL_LOG_THRESHOLD_NS = 1000000ULL;
@@ -371,6 +383,13 @@ extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlma
     }
     if (OpenXJ380Socket_RegisterSyscallHook(graphics_syscall) != 0)
     {
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+    if (OpenXJ380Socket_RegisterProcessExitHook(graphics_process_exit) != 0)
+    {
+        OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
         OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
         OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
         return -1;

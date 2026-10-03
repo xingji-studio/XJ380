@@ -37,6 +37,7 @@ EXPORT_SYMBOL(delay_s_hp);
 EXPORT_SYMBOL(do_message);
 EXPORT_SYMBOL(mutex_lock);
 EXPORT_SYMBOL(mutex_unlock);
+EXPORT_SYMBOL(mutex_abort_for_process);
 EXPORT_SYMBOL(kill_thread);
 EXPORT_SYMBOL(lazy_tryalloc);
 EXPORT_SYMBOL(translate_address);

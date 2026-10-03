@@ -117,7 +117,7 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
             "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7,",
             kernel_main,
         )
-        self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("enable_scheduler();"))
+        self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("scheduler_start();"))
 
     def test_boot_splash_uses_xj380_logo_and_progress_bar(self) -> None:
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")

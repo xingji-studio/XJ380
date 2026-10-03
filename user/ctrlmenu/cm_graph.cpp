@@ -18,6 +18,7 @@ static XCOLORA *ctrlmenu_background_cache = NULL;
 static UINT64   ctrlmenu_background_width = 0;
 static UINT64   ctrlmenu_background_height = 0;
 static char     ctrlmenu_background_path[256];
+static volatile UINT32 ctrlmenu_background_draw_lock = 0;
 static const char *CTRLMENU_CONFIG_BACKGROUND = "/system/resources/image/background3.png";
 static const char *CTRLMENU_FALLBACK_BACKGROUND = "/system/resources/image/background3.png";
 
@@ -42,20 +43,47 @@ static const char *wdaystr_table_en[7] = {
 };
 
 static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2);
+void init_ctrlmenu_background_cache();
+
+class ctrlmenu_background_draw_guard
+{
+    bool locked;
+
+public:
+    ctrlmenu_background_draw_guard() : locked(false)
+    {
+        while (__sync_lock_test_and_set(&ctrlmenu_background_draw_lock, 1U) != 0U)
+        {
+            xapi_Sleep(1);
+        }
+        __sync_synchronize();
+        locked = true;
+    }
+
+    ~ctrlmenu_background_draw_guard()
+    {
+        if (!locked) return;
+        __sync_synchronize();
+        __sync_lock_release(&ctrlmenu_background_draw_lock);
+    }
+};
 
 static bool draw_ctrlmenu_background_image(const char *path)
 {
     if (path == NULL || path[0] == '\0') return false;
 
-    UINT32 image_width = 0;
-    UINT32 image_height = 0;
-    xapi_GetPicSize(&image_width, &image_height, (char *)path);
-    if (image_width == 0 || image_height == 0) return false;
+    /*
+     * The control center is redrawn for clock updates, setting changes, and
+     * input events.  Decoding the full-screen background on every redraw made
+     * each event take close to a second under QEMU.  Keep the decoded pixels
+     * and only copy them into the window.
+     */
+    init_ctrlmenu_background_cache();
+    if (ctrlmenu_background_cache == NULL || ctrlmenu_background_width != win_width ||
+        ctrlmenu_background_height != win_height)
+        return false;
 
-    // Use the same compositor path as the desktop.  The old LoadPicture /
-    // WriteBufferA cache bypassed picture blending and could show a different
-    // result for the same configured image.
-    xapi_DrawPicture(handle, 0, 0, (UINT32)win_width, (UINT32)win_height, (char *)path);
+    xapi_WriteBufferA(handle, 0, 0, (UINT32)win_width, (UINT32)win_height, ctrlmenu_background_cache);
     return true;
 }
 
@@ -379,6 +407,7 @@ void draw_background_time()
 static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2)
 {
     if (dont_refresh) return;
+    ctrlmenu_background_draw_guard draw_guard;
     g_ctrlmenu_language = read_settings_language();
     about_memory_show_mb = read_settings_bool("memory_mb", about_memory_show_mb);
     const char *background_path = get_ctrlmenu_background_file_path();

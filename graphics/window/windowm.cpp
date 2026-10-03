@@ -17,7 +17,13 @@ bool WindowIsCreating = false;
 extern mouse_dec ms_dec;
 
 int window_create_offest_xy = 32;
-static volatile int window_create_lock = 0;
+static spin_t window_create_state_lock = SPIN_INIT;
+static bool window_create_lock = false;
+static tcb_t window_create_owner = NULL;
+static uint64_t window_create_started_ns = 0;
+
+static void begin_window_creation();
+static void clear_window_creation_state(WINDOWLS **windowls);
 
 static bool is_valid_gui_ptr(const void *ptr)
 {
@@ -106,22 +112,15 @@ static void draw_window_title(SHEET_INFO *sht, SHEET *sheet, CHAR8 *title, uint3
     print_box_ttf(sht, sheet, title, BLACK, 12, 4, 11);
 }
 
-static void redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
+static bool redraw_window_frame_with_buffers(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
+                                             SHEET_BUFFER *top, SHEET_BUFFER *lft)
 {
-    if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL) return;
+    if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL || top == NULL || lft == NULL)
+        return false;
 
     uint32_t width = windowls->width;
     uint32_t height = windowls->height;
     SHEET *sheet = windowls->w_sheet;
-
-    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((width + 24) * 27 * sizeof(SHEET_BUFFER));
-    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc(height * 12 * sizeof(SHEET_BUFFER));
-    if (top == NULL || lft == NULL)
-    {
-        if (top != NULL) free(top);
-        if (lft != NULL) free(lft);
-        return;
-    }
 
     resize_theme_width(top, xwmi->theme.top, width + 24, 336, 27);
     copy_buffer_by_id(sht, sheet, top, 0, 0, width + 24, 27);
@@ -148,7 +147,26 @@ static void redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windo
     }
 
     draw_window_title(sht, sheet, windowls->title, width);
+    return true;
+}
 
+static void redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
+{
+    if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL) return;
+
+    uint32_t width = windowls->width;
+    uint32_t height = windowls->height;
+
+    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((width + 24) * 27 * sizeof(SHEET_BUFFER));
+    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc(height * 12 * sizeof(SHEET_BUFFER));
+    if (top == NULL || lft == NULL)
+    {
+        if (top != NULL) free(top);
+        if (lft != NULL) free(lft);
+        return;
+    }
+
+    redraw_window_frame_with_buffers(xwmi, sht, windowls, top, lft);
     free(top);
     free(lft);
 }
@@ -156,9 +174,17 @@ static void redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windo
 bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
                                             int bx, int by, uint32_t width, uint32_t height)
 {
+    /*
+     * Serialize resize with window deletion.  The sheet manager lock only
+     * protects the short pointer/geometry transaction; frame repainting
+     * allocates and renders text and must happen after that spin lock is
+     * released.
+     */
+    begin_window_creation();
     if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->type != XWIN_NORMAL ||
         windowls->w_sheet == NULL)
     {
+        clear_window_creation_state(NULL);
         return false;
     }
 
@@ -166,7 +192,11 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     uint32_t new_sheet_height = height + 47;
     SHEET_BUFFER *new_buffer = (SHEET_BUFFER *)calloc((size_t)new_sheet_width * new_sheet_height,
                                                        sizeof(SHEET_BUFFER));
-    if (new_buffer == NULL) return false;
+    if (new_buffer == NULL)
+    {
+        clear_window_creation_state(NULL);
+        return false;
+    }
 
     SHEET_BUFFER white = {0xff, 0xff, 0xff, 0xff};
     for (uint32_t y = 27; y < height + 27; y++)
@@ -184,6 +214,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     {
         unlock_sheet_manager();
         free(new_buffer);
+        clear_window_creation_state(NULL);
         return false;
     }
 
@@ -216,14 +247,15 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     sheet->height = new_sheet_height;
     windowls->width = width;
     windowls->height = height;
-
-    redraw_window_frame(xwmi, sht, windowls);
+    sheet_manager_note_mutation();
 
     unlock_sheet_manager();
 
+    redraw_window_frame(xwmi, sht, windowls);
     if (is_valid_gui_ptr(old_buffer)) free(old_buffer);
     refresh_part_sheet(sht, old_bx, old_by, old_bx + (int)old_sheet_width, old_by + (int)old_sheet_height);
     refresh_part_sheet(sht, bx, by, bx + (int)new_sheet_width, by + (int)new_sheet_height);
+    clear_window_creation_state(NULL);
     return true;
 }
 
@@ -285,20 +317,103 @@ static void publish_window_node(XWM_INFO *xwmi, WINDOWLS *new_window, WINDOWLS *
     xwmi->win_num++;
 }
 
+static bool window_owner_is_reclaimable_locked()
+{
+    if (!window_create_lock || window_create_owner == NULL) return false;
+
+    tcb_t owner = window_create_owner;
+    return owner->status == DEATH || owner->status == OUT;
+}
+
+static void release_window_creation_state_locked()
+{
+    WindowIsCreating = false;
+    window_create_owner = NULL;
+    window_create_started_ns = 0;
+    window_create_lock = false;
+}
+
 static void clear_window_creation_state(WINDOWLS **windowls)
 {
     if (windowls != NULL) *windowls = NULL;
-    WindowIsCreating = false;
-    __sync_lock_release(&window_create_lock);
+
+    tcb_t current = get_current_task();
+    spin_lock(&window_create_state_lock);
+    if (window_create_lock && window_create_owner == current)
+    {
+        uint64_t held_ns = window_create_started_ns != 0 ? nanoTime() - window_create_started_ns : 0;
+        if (held_ns >= 100000000ULL)
+        {
+            write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
+                             (unsigned long long)(held_ns / 1000000ULL),
+                             current ? current->name : "<unknown>", current ? (unsigned)current->tid : 0);
+        }
+        release_window_creation_state_locked();
+    }
+    spin_unlock(&window_create_state_lock);
 }
 
 static void begin_window_creation()
 {
-    while (__sync_lock_test_and_set(&window_create_lock, 1) != 0)
+    uint64_t wait_started_ns = nanoTime();
+    bool wait_reported = false;
+    tcb_t current = get_current_task();
+    while (true)
     {
+        spin_lock(&window_create_state_lock);
+        if (!window_create_lock)
+        {
+            window_create_lock = true;
+            window_create_owner = current;
+            window_create_started_ns = nanoTime();
+            WindowIsCreating = true;
+            spin_unlock(&window_create_state_lock);
+            return;
+        }
+
+        if (window_owner_is_reclaimable_locked())
+        {
+            tcb_t stale_owner = window_create_owner;
+            uint64_t held_ns =
+                window_create_started_ns != 0 ? nanoTime() - window_create_started_ns : 0;
+            release_window_creation_state_locked();
+            spin_unlock(&window_create_state_lock);
+            write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n",
+                             stale_owner ? stale_owner->name : "<unknown>",
+                             stale_owner ? (unsigned)stale_owner->tid : 0,
+                             (unsigned long long)(held_ns / 1000000ULL));
+            continue;
+        }
+
+        uint64_t waited_ns = nanoTime() - wait_started_ns;
+        if (!wait_reported && waited_ns >= 100000000ULL)
+        {
+            tcb_t owner = window_create_owner;
+            write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
+                             (unsigned long long)(waited_ns / 1000000ULL), owner ? owner->name : "<unknown>",
+                             owner ? (unsigned)owner->tid : 0, current ? current->name : "<unknown>",
+                             current ? (unsigned)current->tid : 0);
+            wait_reported = true;
+        }
+        spin_unlock(&window_create_state_lock);
         scheduler_yield();
     }
-    WindowIsCreating = true;
+}
+
+void abort_window_creation_for_process(pcb_t process)
+{
+    if (process == NULL) return;
+
+    spin_lock(&window_create_state_lock);
+    tcb_t owner = window_create_owner;
+    if (window_create_lock && owner != NULL && owner->parent_group == process &&
+        (owner->status == DEATH || owner->status == OUT))
+    {
+        write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n",
+                         process->name, (unsigned)process->pid);
+        release_window_creation_state_locked();
+    }
+    spin_unlock(&window_create_state_lock);
 }
 
 static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
@@ -561,8 +676,6 @@ bool create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
         return false;
     }
 
-    publish_window_node(xwmi, new_window, windowls);
-
     // 标题栏
     resize_theme_width(top, xwmi->theme.top, width + 24, 336, 27);
     copy_buffer_by_id(sht, new_window->w_sheet, top, 0, 0, width + 24, 27);
@@ -596,8 +709,10 @@ bool create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
     refresh_part_sheet(sht, refresh_bx, refresh_by, refresh_bx + width + 24, refresh_by + height + 47);
 
     register_task_dock(new_window);
+    publish_window_node(xwmi, new_window, windowls);
 
     clear_window_creation_state(NULL);
+    flush_task_dock();
     return true;
 }
 
@@ -751,7 +866,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         SHEET *fs_sheet = found_sheet_byid(sht_img, windowls->w_sheet);
         if (is_valid_gui_ptr(fs_sheet) && is_valid_gui_ptr(fs_sheet->buffer))
         {
-            fs_sheet->type = FixedSheetType;
+            change_sheet_type(sht_img, fs_sheet, FixedSheetType);
             memset(fs_sheet->buffer, 0, sizeof(SHEET_BUFFER) * fs_sheet->width * fs_sheet->height);
             need_refresh = true;
         }
@@ -804,15 +919,16 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         front_p  = front_p->next;
     }
 
-    clear_window_creation_state(NULL);
-
     if (front_p == NULL)
     {
         write_serial_string("Window Delete Faild. (Cannot found window)\n");
+        clear_window_creation_state(NULL);
         return;
     }
 
+    flush_task_dock();
     if (need_refresh) refresh_part_sheet(sht_img, bx, by, ex, ey);
+    clear_window_creation_state(NULL);
 }
 
 void delete_process_windows(XWM_INFO *xwmi, SHEET_INFO *sht, pcb_t process)
@@ -1138,8 +1254,8 @@ static bool show_desktop_restore_window(WINDOWLS *window)
     {
         if (g_show_desktop.items[i] != window) continue;
 
-        window->w_sheet->bx = g_show_desktop.bx[i];
-        window->w_sheet->by = g_show_desktop.by[i];
+        setBX(sht_img, window->w_sheet, g_show_desktop.bx[i]);
+        setBY(sht_img, window->w_sheet, g_show_desktop.by[i]);
         show_desktop_remove_window(window);
         return true;
     }
@@ -1209,8 +1325,8 @@ static void restore_minimized_window(WINDOWLS *window)
     {
         if (front_p->mcount && front_p->windowls == window && front_p->min_mode)
         {
-            window->w_sheet->bx = front_p->bmx;
-            window->w_sheet->by = front_p->bmy;
+            setBX(sht_img, window->w_sheet, front_p->bmx);
+            setBY(sht_img, window->w_sheet, front_p->bmy);
             front_p->min_mode = false;
             return;
         }
@@ -1233,7 +1349,7 @@ bool minimize_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     int by = windowls->w_sheet->by;
     int w = (int)windowls->w_sheet->width;
     int h = (int)windowls->w_sheet->height;
-    windowls->w_sheet->bx = sht->scrx + 10;
+    setBX(sht, windowls->w_sheet, sht->scrx + 10);
     if (ms_dec.sht_now == windowls->w_sheet) ms_dec.sht_now = NULL;
     show_desktop_remove_window(windowls);
     refresh_part_sheet(sht, bx, by, bx + w, by + h);
@@ -1299,8 +1415,8 @@ bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
             int old_y = window->w_sheet->by;
             int old_w = (int)window->w_sheet->width;
             int old_h = (int)window->w_sheet->height;
-            window->w_sheet->bx = g_show_desktop.bx[i];
-            window->w_sheet->by = g_show_desktop.by[i];
+            setBX(sht, window->w_sheet, g_show_desktop.bx[i]);
+            setBY(sht, window->w_sheet, g_show_desktop.by[i]);
             mark_dock_window_restored(window);
             refresh_part_sheet(sht, old_x, old_y, old_x + old_w, old_y + old_h);
             refresh_part_sheet(sht, window->w_sheet->bx, window->w_sheet->by,
@@ -1336,7 +1452,7 @@ bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
         int by = window->w_sheet->by;
         int w = (int)window->w_sheet->width;
         int h = (int)window->w_sheet->height;
-        window->w_sheet->bx = sht->scrx + 10;
+        setBX(sht, window->w_sheet, sht->scrx + 10);
         refresh_part_sheet(sht, bx, by, bx + w, by + h);
     }
 
