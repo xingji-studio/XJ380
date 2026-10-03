@@ -52,6 +52,8 @@ void unlock_sheet_manager()
 
 void sheet_manager_note_mutation()
 {
+    // Snapshot composition uses this generation to reject metadata captured
+    // across a sheet create/delete/reorder/move/resize transaction.
     __atomic_add_fetch(&g_sheet_generation, 1ULL, __ATOMIC_RELEASE);
 }
 
@@ -913,6 +915,8 @@ static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2
     *captured_entries = 0;
     lock_sheet_manager();
 
+    // Copy pixels while the manager lock pins the sheet and backing buffer,
+    // but never allocate, decode images, or perform composition under it.
     if (__atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE) != expected_generation)
     {
         unlock_sheet_manager();
