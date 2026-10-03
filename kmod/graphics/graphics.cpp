@@ -1,3 +1,8 @@
+#if __has_include("../OpenXJ380/kernel/build_settings.h")
+#include "../OpenXJ380/kernel/build_settings.h"
+#elif __has_include("../../OpenXJ380/kernel/build_settings.h")
+#include "../../OpenXJ380/kernel/build_settings.h"
+#endif
 #include <dlinker.h>
 #include <errno.h>
 #include <cpu/longm.h>
@@ -61,8 +66,10 @@ static void graphics_process_exit(void *process)
     delete_process_windows(xwmii, sht_img, exiting_process);
 }
 
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
 // Per-call serial logging serializes every draw syscall and can dominate page startup.
 static constexpr uint64_t GRAPHICS_SYSCALL_LOG_THRESHOLD_NS = 1000000ULL;
+#endif
 
 void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
@@ -184,7 +191,9 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 {
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
     uint64_t started_ns = nanoTime();
+#endif
     if (regs == NULL) return false;
     switch (syscall_number)
     {
@@ -272,11 +281,13 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
         break;
     default: return false;
     }
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
     uint64_t elapsed_ns = nanoTime() - started_ns;
     if (elapsed_ns >= GRAPHICS_SYSCALL_LOG_THRESHOLD_NS)
     {
         write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
     }
+#endif
     return true;
 }
 

@@ -1,3 +1,8 @@
+#if __has_include("../OpenXJ380/kernel/build_settings.h")
+#include "../OpenXJ380/kernel/build_settings.h"
+#elif __has_include("../../OpenXJ380/kernel/build_settings.h")
+#include "../../OpenXJ380/kernel/build_settings.h"
+#endif
 #include <global_color.h>
 #include <graphics/GOP.hpp>
 #include <graphics/components/button.h>
@@ -1487,8 +1492,10 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 
 void process_mouse_info()
 {
+#if CONFIG_KERNEL_DEBUG_MOUSE_LOOP
     static uint64_t last_mouse_trace_ns = 0;
     static uint8_t last_trace_buttons = 0;
+#endif
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
@@ -1677,6 +1684,7 @@ void process_mouse_info()
         }
     }
 
+#if CONFIG_KERNEL_DEBUG_MOUSE_LOOP
     uint64_t now = nanoTime();
     uint8_t buttons = (uint8_t)ms_dec.btn;
     if (now - last_mouse_trace_ns >= 1000000000ULL &&
@@ -1687,6 +1695,7 @@ void process_mouse_info()
         last_mouse_trace_ns = now;
         last_trace_buttons = buttons;
     }
+#endif
 }
 
 bool mousedecode(uint8_t data)
