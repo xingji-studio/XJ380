@@ -220,6 +220,11 @@ extern "C" void xapi_WriteBufferA(
 	enter_syscall(XAPI_WRITEBUFFERA, handle, x, y, width, height, (UINT64)(buffer));
 }
 
+extern "C" UINT64 xapi_CaptureScreen(XCOLORA *buffer, UINT64 pixel_capacity, UINT32 *width, UINT32 *height)
+{
+	return enter_syscall(XAPI_CAPTURE_SCREEN, (UINT64)buffer, pixel_capacity, (UINT64)width, (UINT64)height, 0, 0);
+}
+
 extern "C" void xapi_RefreshWindow(HDLE handle) {
 	enter_syscall(XAPI_REFRESH_WINDOW, handle, 0, 0, 0, 0, 0);
 }

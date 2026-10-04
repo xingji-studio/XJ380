@@ -15,6 +15,7 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <user/settings.h>
+#include <xapi_json.h>
 
 extern device_t device_ctl[256];
 
@@ -1286,15 +1287,6 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
     return EOK;
 }
 
-static void installer_default_settings(SettingsDataFileFormat *settings, uint32_t language)
-{
-    if (settings == NULL) return;
-    memset(settings, 0, sizeof(*settings));
-    strcpy(settings->BackgroundFilePath, "/system/resources/image/background2.png");
-    settings->ClockHourOffset = 8;
-    settings->Language = (int)installer_normalize_language(language);
-}
-
 static int installer_write_text_file(const char *path, const char *text)
 {
     if (path == NULL || text == NULL) return -EINVAL;
@@ -1305,17 +1297,90 @@ static int installer_write_text_file(const char *path, const char *text)
     vfs_node_t node = vfs_open(path);
     if (node == NULL)
     {
-        ret = vfs_mkfile(path);
-        if (ret != EOK) return ret < 0 ? ret : -EIO;
-        node = vfs_open(path);
+        if (node == NULL)
+        {
+            ret = vfs_mkfile(path);
+            if (ret != EOK) return ret < 0 ? ret : -EIO;
+            node = vfs_open(path);
+        }
     }
     if (node == NULL) return -ENOENT;
+    if (node->type & file_dir)
+    {
+        vfs_close(node);
+        return -EISDIR;
+    }
 
     size_t size = strlen(text);
     vfs_resize(node, 0);
     size_t wrote = vfs_write(node, (void *)text, 0, size);
     vfs_close(node);
     return wrote == size ? EOK : -EIO;
+}
+
+static void installer_json_escape(const char *value, char *buffer, size_t buffer_size)
+{
+    size_t position = 0;
+    if (buffer == NULL || buffer_size == 0) return;
+    buffer[0] = '\0';
+    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0' && position + 1 < buffer_size; cursor++)
+    {
+        const char *escaped = NULL;
+        char        one[2] = {*cursor, '\0'};
+        switch (*cursor)
+        {
+        case '\\': escaped = "\\\\"; break;
+        case '"': escaped = "\\\""; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: escaped = one; break;
+        }
+        size_t escaped_length = strlen(escaped);
+        if (position + escaped_length >= buffer_size) break;
+        memcpy(buffer + position, escaped, escaped_length);
+        position += escaped_length;
+        buffer[position] = '\0';
+    }
+}
+
+static bool installer_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
+{
+    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
+    size_t length = strlen(value);
+    if (length >= capacity - *position) return false;
+    memcpy(buffer + *position, value, length);
+    *position += length;
+    buffer[*position] = '\0';
+    return true;
+}
+
+static bool installer_json_append_uint(char *buffer, size_t capacity, size_t *position, uint64_t value)
+{
+    char digits[32];
+    size_t count = 0;
+    do
+    {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0 && count < sizeof(digits));
+
+    while (count > 0)
+    {
+        char one[2] = {digits[--count], '\0'};
+        if (!installer_json_append(buffer, capacity, position, one)) return false;
+    }
+    return true;
+}
+
+static bool installer_json_append_int(char *buffer, size_t capacity, size_t *position, int value)
+{
+    if (value < 0)
+    {
+        if (!installer_json_append(buffer, capacity, position, "-")) return false;
+        return installer_json_append_uint(buffer, capacity, position, (uint64_t)(-(value + 1)) + 1);
+    }
+    return installer_json_append_uint(buffer, capacity, position, (uint64_t)value);
 }
 
 static int installer_write_user_settings_file(const char *path, uint32_t language)
@@ -1325,33 +1390,189 @@ static int installer_write_user_settings_file(const char *path, uint32_t languag
     int ret = installer_prepare_payload_parent_cached(NULL, path);
     if (ret < 0) return ret;
 
-    SettingsDataFileFormat settings;
-    installer_default_settings(&settings, language);
+    char background[256];
+    char ctrlmenu_background[256];
+    memset(background, 0, sizeof(background));
+    memset(ctrlmenu_background, 0, sizeof(ctrlmenu_background));
+    strcpy(background, "/system/resources/image/background2.png");
+    strcpy(ctrlmenu_background, "/system/resources/image/background3.png");
+    int timezone = 8;
+    bool memory_mb = false;
+    bool wheel_reverse = false;
+    bool has_memory_mb = false;
+    bool has_wheel_reverse = false;
+    bool has_background = false;
+    bool has_timezone = false;
 
     vfs_node_t node = vfs_open(path);
+    if (node != NULL && (node->type & file_dir))
+    {
+        vfs_close(node);
+        return -EISDIR;
+    }
     if (node != NULL)
     {
-        SettingsDataFileFormat existing;
-        memset(&existing, 0, sizeof(existing));
-        if (!(node->type & file_dir) && node->size >= sizeof(existing) &&
-            vfs_read(node, &existing, 0, sizeof(existing)) == sizeof(existing))
+        if (!(node->type & file_dir) && node->size > 0 && node->size <= 65535)
         {
-            settings = existing;
-            settings.Language = (int)installer_normalize_language(language);
+            char *json_text = (char *)malloc((size_t)node->size + 1);
+            if (json_text != NULL && vfs_read(node, json_text, 0, (size_t)node->size) == (ssize_t)node->size)
+            {
+                json_text[node->size] = '\0';
+                xapi_JsonDocument document;
+                memset(&document, 0, sizeof(document));
+                if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+                    document.root->type == XAPI_JSON_VALUE_OBJECT)
+                {
+                    xapi_JsonValue *existing_background = xapi_jsonObjectGet(document.root, "background");
+                    if (existing_background != NULL && existing_background->type == XAPI_JSON_VALUE_STRING &&
+                        existing_background->as.stringValue != NULL)
+                    {
+                        strncpy(background, existing_background->as.stringValue, sizeof(background) - 1);
+                        has_background = true;
+                    }
+                    xapi_JsonValue *existing_ctrlmenu_background =
+                        xapi_jsonObjectGet(document.root, "ctrlmenu_background");
+                    if (existing_ctrlmenu_background != NULL &&
+                        existing_ctrlmenu_background->type == XAPI_JSON_VALUE_STRING &&
+                        existing_ctrlmenu_background->as.stringValue != NULL)
+                    {
+                        strncpy(ctrlmenu_background, existing_ctrlmenu_background->as.stringValue,
+                                sizeof(ctrlmenu_background) - 1);
+                        ctrlmenu_background[sizeof(ctrlmenu_background) - 1] = '\0';
+                    }
+                    xapi_JsonValue *existing_timezone = xapi_jsonObjectGet(document.root, "timezone");
+                    if (existing_timezone != NULL && existing_timezone->type == XAPI_JSON_VALUE_NUMBER)
+                    {
+                        timezone = (int)existing_timezone->as.numberValue;
+                        has_timezone = true;
+                    }
+                    xapi_JsonValue *existing_memory_mb = xapi_jsonObjectGet(document.root, "memory_mb");
+                    if (existing_memory_mb != NULL && existing_memory_mb->type == XAPI_JSON_VALUE_BOOL)
+                    {
+                        memory_mb = existing_memory_mb->as.boolValue != 0;
+                        has_memory_mb = true;
+                    }
+                    xapi_JsonValue *existing_wheel_reverse = xapi_jsonObjectGet(document.root, "wheel_reverse");
+                    if (existing_wheel_reverse != NULL && existing_wheel_reverse->type == XAPI_JSON_VALUE_BOOL)
+                    {
+                        wheel_reverse = existing_wheel_reverse->as.boolValue != 0;
+                        has_wheel_reverse = true;
+                    }
+                }
+                xapi_freeJsonDocument(&document);
+                free(json_text);
+            }
+            else if (json_text != NULL)
+            {
+                free(json_text);
+            }
         }
     }
-    else
+    if (!has_background || !has_timezone)
     {
-        ret = vfs_mkfile(path);
-        if (ret != EOK) return ret < 0 ? ret : -EIO;
-        node = vfs_open(path);
+        // Keep settings from installations created before the JSON migration.
+        // Values already present in JSON take precedence.
+        char legacy_path[640];
+        size_t path_length = strlen(path);
+        const char *json_suffix = "/settings.json";
+        size_t suffix_length = strlen(json_suffix);
+        if (path_length > suffix_length && strcmp(path + path_length - suffix_length, json_suffix) == 0)
+        {
+            memset(legacy_path, 0, sizeof(legacy_path));
+            size_t legacy_length = path_length - suffix_length;
+            if (legacy_length + strlen("/settings.dat") + 1 < sizeof(legacy_path))
+            {
+                memcpy(legacy_path, path, legacy_length);
+                strcpy(legacy_path + legacy_length, "/settings.dat");
+                vfs_node_t legacy_node = vfs_open(legacy_path);
+                if (legacy_node != NULL && !(legacy_node->type & file_dir) &&
+                    legacy_node->size >= sizeof(SettingsDataFileFormat))
+                {
+                    SettingsDataFileFormat legacy_settings;
+                    memset(&legacy_settings, 0, sizeof(legacy_settings));
+                    if (vfs_read(legacy_node, &legacy_settings, 0, sizeof(legacy_settings)) ==
+                        sizeof(legacy_settings))
+                    {
+                        legacy_settings.BackgroundFilePath[sizeof(legacy_settings.BackgroundFilePath) - 1] = '\0';
+                        if (!has_background && legacy_settings.BackgroundFilePath[0] != '\0')
+                        {
+                            strncpy(background, legacy_settings.BackgroundFilePath, sizeof(background) - 1);
+                            has_background = true;
+                        }
+                        if (!has_timezone)
+                        {
+                            timezone = legacy_settings.ClockHourOffset;
+                            has_timezone = true;
+                        }
+                    }
+                }
+                if (legacy_node != NULL) vfs_close(legacy_node);
+            }
+        }
+        // Reuse an existing (possibly incomplete or invalid) JSON file.  The
+        // VFS mkfile primitive does not deduplicate names, so calling it here
+        // for an existing node would create a shadow duplicate and make the
+        // persisted settings dependent on lookup order.
+        if (node == NULL)
+        {
+            ret = vfs_mkfile(path);
+            if (ret != EOK) return ret < 0 ? ret : -EIO;
+            node = vfs_open(path);
+        }
     }
     if (node == NULL) return -ENOENT;
 
+    char escaped_background[768];
+    char escaped_ctrlmenu_background[768];
+    installer_json_escape(background, escaped_background, sizeof(escaped_background));
+    installer_json_escape(ctrlmenu_background, escaped_ctrlmenu_background, sizeof(escaped_ctrlmenu_background));
+    char json_text[2048];
+    size_t json_size = 0;
+    json_text[0] = '\0';
+    bool json_ok = installer_json_append(json_text, sizeof(json_text), &json_size, "{\"background\":\"") &&
+                   installer_json_append(json_text, sizeof(json_text), &json_size, escaped_background) &&
+                   installer_json_append(json_text, sizeof(json_text), &json_size, "\",\"timezone\":") &&
+                   installer_json_append_int(json_text, sizeof(json_text), &json_size, timezone) &&
+                   installer_json_append(json_text, sizeof(json_text), &json_size, ",\"ctrlmenu_background\":\"") &&
+                   installer_json_append(json_text, sizeof(json_text), &json_size, escaped_ctrlmenu_background) &&
+                   installer_json_append(json_text, sizeof(json_text), &json_size, "\",\"language\":") &&
+                   installer_json_append_uint(json_text, sizeof(json_text), &json_size,
+                                              installer_normalize_language(language));
+    if (json_ok && has_memory_mb)
+        json_ok = installer_json_append(json_text, sizeof(json_text), &json_size, ",\"memory_mb\":") &&
+                  installer_json_append(json_text, sizeof(json_text), &json_size, memory_mb ? "true" : "false");
+    if (json_ok && has_wheel_reverse)
+        json_ok = installer_json_append(json_text, sizeof(json_text), &json_size, ",\"wheel_reverse\":") &&
+                  installer_json_append(json_text, sizeof(json_text), &json_size,
+                                        wheel_reverse ? "true" : "false");
+    json_ok = json_ok && installer_json_append(json_text, sizeof(json_text), &json_size, "}");
+    if (!json_ok)
+    {
+        vfs_close(node);
+        return -EOVERFLOW;
+    }
     vfs_resize(node, 0);
-    size_t wrote = vfs_write(node, &settings, 0, sizeof(settings));
+    size_t wrote = vfs_write(node, json_text, 0, (size_t)json_size);
     vfs_close(node);
-    return wrote == sizeof(settings) ? EOK : -EIO;
+    if (wrote != (size_t)json_size) return -EIO;
+
+    const char *json_suffix = "/settings.json";
+    size_t path_length = strlen(path);
+    size_t suffix_length = strlen(json_suffix);
+    if (path_length > suffix_length && strcmp(path + path_length - suffix_length, json_suffix) == 0)
+    {
+        char legacy_path[640];
+        size_t legacy_length = path_length - suffix_length;
+        if (legacy_length + strlen("/settings.dat") + 1 < sizeof(legacy_path))
+        {
+            memcpy(legacy_path, path, legacy_length);
+            strcpy(legacy_path + legacy_length, "/settings.dat");
+            vfs_node_t legacy_node = vfs_open(legacy_path);
+            if (legacy_node != NULL && !(legacy_node->type & file_dir)) vfs_delete(legacy_node);
+            else if (legacy_node != NULL) vfs_close(legacy_node);
+        }
+    }
+    return EOK;
 }
 
 static int installer_update_existing_user_settings(const char *target_prefix, uint32_t language)
@@ -1386,7 +1607,7 @@ static int installer_update_existing_user_settings(const char *target_prefix, ui
     for (uint32_t i = 0; i < count; i++)
     {
         char settings_path[640];
-        snprintf(settings_path, sizeof(settings_path), "%s/users/%s/settings.dat", target_prefix, names[i]);
+        snprintf(settings_path, sizeof(settings_path), "%s/users/%s/settings.json", target_prefix, names[i]);
         int ret = installer_write_user_settings_file(settings_path, language);
         if (ret < 0 && first_error == EOK) first_error = ret;
     }
@@ -1405,7 +1626,7 @@ static int installer_apply_language_to_target(const char *target_prefix, uint32_
     if (ret < 0) return ret;
 
     char root_settings_path[640];
-    snprintf(root_settings_path, sizeof(root_settings_path), "%s/users/Root/settings.dat", target_prefix);
+    snprintf(root_settings_path, sizeof(root_settings_path), "%s/users/Root/settings.json", target_prefix);
     ret = installer_write_user_settings_file(root_settings_path, language);
     if (ret < 0) return ret;
 

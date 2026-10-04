@@ -1,23 +1,216 @@
-# 控制中心页面配置
+# XJ380 控制中心
 
-控制台页面由镜像中的 `/system/resources/ctrlmenu.settings` 生成；仓库源文件是
-`resources/ctrlmenu.settings`。文件使用 UTF-8 文本，每行一个声明，字段以 `|` 分隔，空行和
-以 `#` 开头的行会被忽略。
+`ctrlmenu` 是 XJ380 的全屏控制中心应用，程序路径为
+`/apps/system/ctrlmenu.elf`。它提供主页、应用陈列柜和控制台三个顶层区域；
+控制台中的页面和大部分行项目由 `resources/ctrlmenu.settings` 驱动。
 
-页面必须从 `page|标识|侧栏标题` 开始。页面内支持：
+## 目录与职责
 
-- `h1|文字`、`h2|文字`、`h3|文字`
-- `text|文字`
-- `value|左侧文字|右侧值`
-- `button|文字|值|按钮文字|action`
-- `input|文字|值|按钮文字|action`
-- `switch|文字|说明|状态值|action`
-- `divider`、`space|像素`
-- `dynamic|default_apps`、`dynamic|network_status`
+| 文件 | 作用 |
+| --- | --- |
+| `ctrlmenu.cpp` | 程序入口、全屏窗口创建、消息循环和顶层消息分派 |
+| `cm_graph.cpp` | 背景、主页、应用陈列柜、时间显示、设置 JSON 和临时编辑框 |
+| `cm_settings.cpp` | `ctrlmenu.settings` 解析、控制台布局、控件创建、动态值和 action 分派 |
+| `cm_processp.cpp` | 顶部区域切换、鼠标点击和滚轮消息路由 |
+| `cm_appearance.h` | 壁纸文件选择、预置壁纸和恢复默认壁纸的实现片段 |
+| `cm_proto.h` | 控制中心内部接口和共享数据结构 |
 
-普通文字可直接写在值字段中，也可以写成 `中文^English`，控制中心会按当前语言显示。
-动态值以 `@` 开头，目前包含 `@os_version`、
-`@system_version`、`@kernel_version`、`@cpu`、`@memory`、`@resolution`、
-`@memory_mb`、`@background`、`@current_time`、`@timezone`、`@language` 和
-`@wheel_reverse`。
-可写设置还需要在 `cm_settings.cpp` 的 action 分派中绑定后端，以免配置文件获得任意系统调用能力。
+`cm_appearance.h` 由 `cm_settings.cpp` 包含，不能作为独立源文件编译。
+
+## 启动方式
+
+桌面 Dock 通常直接运行 `/apps/system/ctrlmenu.elf`。程序也接受以下启动参数：
+
+| 参数 | 启动后行为 |
+| --- | --- |
+| `shortdock-open-settings` | 打开控制台区域 |
+| `shortdock-open-graphics` | 打开控制台的外观页面 |
+| `shortdock-open-about` | 启动关于 XJ380 页面，然后退出当前控制中心进程 |
+
+控制中心使用 `XWIN_FULL_SCR` 创建全屏窗口。窗口创建失败时会短暂重试；仍然失败则直接退出，避免继续使用无效窗口句柄。
+
+构建单个应用：
+
+```bash
+ninja -f build.ninja out/ctrlmenu.elf
+```
+
+构建并写入磁盘镜像：
+
+```bash
+ninja -f build.ninja vdisk
+```
+
+## 当前页面
+
+页面定义在 `resources/ctrlmenu.settings`，构建镜像时会复制到
+`/system/resources/ctrlmenu.settings`。当前页面包括：
+
+- **系统**：系统版本、内核版本、CPU 型号、CPU 核数、运行时间、内存和分辨率。
+- **网络**：当前 IP、网关、DNS、DHCP/静态配置、静态地址输入框、重新连接和运行状态。
+- **外观**：桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
+- **应用**：读取用户 `runfile.dat`，显示文件扩展名对应的默认应用并支持修改路径。
+- **时间与位置**：当前时间、整小时和半小时的时区调整。
+- **设备**：鼠标滚轮反转、指针速度、双击最大间隔，以及键盘布局、重复率、重复延迟和长按判定时间。
+- **语言**：中文和 English。
+
+## 页面配置文件
+
+配置文件使用 UTF-8 编码，每行一条声明，字段用 `|` 分隔。空行和以 `#` 开头的行会被忽略。
+页面必须先声明：
+
+```text
+page|页面标识|侧栏标题
+```
+
+同一页面下的项目会按文件顺序垂直排列。支持的项目类型如下：
+
+| 形式 | 含义 |
+| --- | --- |
+| `h1|文字` | 页面主标题 |
+| `h2|文字` | 分组标题 |
+| `h3|文字` | 小标题 |
+| `text|文字` | 说明文字 |
+| `value|名称|值` | 只读键值行 |
+| `button|名称|值|按钮文字|action` | 带按钮的操作行 |
+| `input|名称|值|按钮文字|action` | 文本输入行 |
+| `switch|名称|说明|状态值|action` | 开关行 |
+| `divider` | 分隔线 |
+| `space|像素` | 空白区域 |
+| `dynamic|default_apps` | 默认应用动态列表 |
+| `dynamic|network_status` | 网络运行状态动态列表 |
+
+文字支持中英文并列写法：
+
+```text
+text|查看当前网络状态。^View the current network status.
+```
+
+控制中心根据当前语言选择 `^` 前后的文本。没有 `^` 时，两种语言使用同一段文字。
+
+### 动态值
+
+以 `@` 开头的值会在绘制时解析。当前内置动态值如下：
+
+| 动态值 | 内容 |
+| --- | --- |
+| `@os_version` | 操作系统发行版本 |
+| `@system_version` | 系统构建版本 |
+| `@kernel_version` | 内核版本 |
+| `@cpu` | CPU 型号 |
+| `@cpu_count` | CPU 核数 |
+| `@uptime` | 运行时间，显示为天、小时和分钟 |
+| `@memory` | 内存容量 |
+| `@resolution` | 当前屏幕分辨率 |
+| `@current_time` | 当前本地时间 |
+| `@timezone` | 当前 UTC 偏移，包括半小时分钟部分 |
+| `@language` | 当前语言 |
+| `@memory_mb` | 是否用 MB 显示内存的设置值 |
+| `@show_hardware_usage` | 是否显示桌面硬件利用率的设置值 |
+| `@wheel_reverse` | 是否反转滚轮的设置值 |
+| `@keyboard_layout` | 当前键盘布局（US 或 Dvorak） |
+| `@keyboard_repeat_rate` | 键盘重复率（Hz） |
+| `@keyboard_repeat_delay` | 键盘重复延迟（ms） |
+| `@keyboard_long_press` | 键盘长按判定时间（ms） |
+| `@mouse_pointer_speed` | 鼠标指针速度百分比 |
+| `@mouse_double_click` | 鼠标双击最大间隔（ms） |
+| `@background` | 桌面壁纸路径 |
+| `@ctrlmenu_background` | 控制中心和登录界面背景路径 |
+| `@network_address` | 当前 IPv4 地址 |
+| `@network_netmask` | 当前 IPv4 子网掩码 |
+| `@network_gateway` | 当前网关 |
+| `@network_dns` | 当前 DNS |
+
+未被特殊处理的 `@名称` 会从当前用户的设置 JSON 中读取同名键。动态值只负责显示；
+修改设置必须通过受控的 action 完成。
+
+### action
+
+`button`、`input` 和 `switch` 的最后一个字段是 action 名称。action 由
+`cm_settings.cpp` 或 `cm_appearance.h` 显式分派，当前支持的主要 action 包括：
+
+| action | 作用 |
+| --- | --- |
+| `network_dhcp` | 写入 DHCP 网络配置 |
+| `network_reconnect` | 重新写入 DHCP 配置，触发网络重新连接 |
+| `network_dns_auto` | 恢复自动 DNS |
+| `network_static_apply` | 读取静态 IP、子网掩码、网关和 DNS 输入框并写入配置 |
+| `timezone_plus` / `timezone_minus` | 调整一小时的时区偏移 |
+| `timezone_plus30` / `timezone_minus30` | 调整半小时的时区偏移 |
+| `language_zh` / `language_en` | 切换界面语言 |
+| `edit_background` | 编辑桌面壁纸路径 |
+| `edit_ctrlmenu_background` | 编辑控制中心和登录界面背景路径 |
+| `ctrl_wallpaper_1` / `ctrl_wallpaper_2` | 使用控制中心预置背景 |
+| `ctrl_wallpaper_default` | 恢复控制中心默认背景 |
+| `wallpaper_1` / `wallpaper_2` / `wallpaper_3` | 使用桌面预置壁纸 |
+| `wallpaper_default` | 恢复桌面默认壁纸 |
+| `toggle_wheel_reverse` | 更新全局滚轮反转设置 |
+| `toggle_keyboard_layout` | 在 US 和 Dvorak 键盘布局之间切换 |
+| `apply_keyboard_repeat_rate` | 应用键盘重复率 |
+| `apply_keyboard_repeat_delay` | 应用键盘重复延迟 |
+| `apply_keyboard_long_press` | 应用键盘长按判定时间 |
+| `apply_mouse_pointer_speed` | 应用鼠标指针速度 |
+| `apply_mouse_double_click` | 应用鼠标双击最大间隔 |
+
+输入行的 action 可以作为输入项标识。例如网络页使用
+`network_address_input`、`network_netmask_input`、`network_gateway_input` 和
+`network_dns_input`，静态配置 action 会按这些标识读取对应输入框。新增输入项时必须保证
+标识唯一，且在对应 action 中明确读取，不能让配置文件直接调用任意系统调用。
+
+## 设置与运行时文件
+
+用户设置保存在：
+
+```text
+/users/<用户名>/settings.json
+```
+
+常用键包括 `background`、`ctrlmenu_background`、`timezone_minutes`、`language`、
+`memory_mb`、`show_hardware_usage`、`wheel_reverse`、`keyboard_layout`、
+`keyboard_repeat_rate`、`keyboard_repeat_delay`、`keyboard_long_press`、
+`mouse_pointer_speed` 和 `mouse_double_click`。缺少的键会在读取时使用代码中的
+默认值。
+
+`mouse_double_click` 以毫秒保存，缺省为 `500`，有效范围为 `100–2000`。数值越大，
+两次点击允许的间隔越长。图形输入层、桌面图标和文件管理器使用相同默认值和范围；
+已经保存的有效设置（包括旧的 `2000`）会保留。
+
+键盘布局默认是 US。重复率、重复延迟和长按判定时间由键盘驱动使用；长按达到阈值时，
+内核向当前窗口发送 `MSG_KEYLONGPRESS`。鼠标指针速度和双击最大间隔由图形输入层使用。
+
+网络操作使用 netserver 导出的运行时文件：
+
+```text
+/run/NetworkManager/status
+/run/NetworkManager/ipv4
+/run/dns/server
+```
+
+控制中心从 `status` 读取当前网络信息；DHCP、静态 IPv4 和 DNS 覆盖则写入另外两个配置文件，
+由 netserver 负责应用。
+
+## 刷新与控件生命周期
+
+XAPI 文本框直接绘制在窗口 sheet 上。控制台重绘背景或切换时间时，已有输入框会被重新绘制，
+而不是重新创建。这样可以保持输入框内容和当前焦点，避免焦点自动跳到最后一个输入框。
+
+切换页面或滚动位置时，控制中心会删除旧页面控件，再按新页面位置创建控件。修改页面布局、
+控件数量或输入项时，应同时检查 `cm_clear_controls()`、页面滚动状态和输入框 action 的读取逻辑。
+
+## 扩展控制中心
+
+新增一个只读显示项时，通常只需：
+
+1. 在 `resources/ctrlmenu.settings` 增加 `value` 或 `dynamic` 行。
+2. 如果使用新的 `@名称`，在 `cm_resolve_value()` 中实现解析。
+3. 重新构建 `out/ctrlmenu.elf` 和磁盘镜像。
+
+新增可写设置时，还需要：
+
+1. 为输入框、按钮或开关分配唯一的 action/状态键。
+2. 在 `cm_settings.cpp` 或 `cm_appearance.h` 中实现受控分派。
+3. 在保存设置后刷新页面，并处理控件复用或清理。
+4. 对网络、壁纸、默认应用等外部文件操作检查路径和写入结果。
+
+控制中心依赖 XAPI、X3API、`xapi_FileDialog`、文本框、按钮、开关和滚动条组件；
+修改公共控件实现时，应同时验证其他用户程序对这些组件的使用。

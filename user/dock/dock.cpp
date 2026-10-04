@@ -1,13 +1,24 @@
 #include <x3api.h>
+#include <xapi_json.h>
 #include <xj380_i18n.h>
 
-static HDLE   g_handle = 0;
-static UINT64 g_width  = 0;
-static UINT64 g_height = 0;
+static HDLE            g_handle = 0;
+static UINT64          g_width  = 0;
+static UINT64          g_height = 0;
+static XapiSystemStats g_previous_stats;
+static bool            g_have_stats_baseline = false;
+static bool            g_stats_available     = false;
+static bool            g_cpu_percent_valid   = false;
+static UINT32          g_cpu_percent         = 0;
+static UINT32          g_memory_percent      = 0;
+static UINT32          g_network_state       = 0;
+static bool            g_show_hardware_usage = true;
 
-static const UINT32 DOCK_GLASS = 0xffffff7d;
-static const UINT32 BLACK     = 0x000000ff;
-static const UINT32 CLEAR     = 0x00000000;
+static const UINT32 DOCK_GLASS   = 0xffffff7d;
+static const UINT32 BLACK        = 0x000000ff;
+static const UINT32 CLEAR        = 0x00000000;
+static const UINT32 CPU_COLOR    = 0x12304aff;
+static const UINT32 MEMORY_COLOR = 0x0b4f3aff;
 
 enum DockTopbarAction
 {
@@ -18,27 +29,35 @@ enum DockTopbarAction
     DOCK_TOPBAR_ABOUT,
 };
 
+enum DockNetworkState
+{
+    DOCK_NETWORK_UNKNOWN,
+    DOCK_NETWORK_OFFLINE,
+    DOCK_NETWORK_CONNECTING,
+    DOCK_NETWORK_ONLINE,
+};
+
 struct DockTopbarItem
 {
-    const char *label_zh;
-    const char *label_en;
+    const char      *label_zh;
+    const char      *label_en;
     DockTopbarAction action;
 };
 
 static const DockTopbarItem g_topbar_items[] = {
-    {"文件", "Files", DOCK_TOPBAR_FILES},
+    {"文件", "Files",    DOCK_TOPBAR_FILES   },
     {"设置", "Settings", DOCK_TOPBAR_SETTINGS},
     {"终端", "Terminal", DOCK_TOPBAR_TERMINAL},
-    {"进程", "Tasks", DOCK_TOPBAR_TASKS},
-    {"关于", "About", DOCK_TOPBAR_ABOUT},
+    {"进程", "Tasks",    DOCK_TOPBAR_TASKS   },
+    {"关于", "About",    DOCK_TOPBAR_ABOUT   },
 };
 
 static void clear_dock_layer_buffer()
 {
     if (g_width == 0 || g_height == 0) return;
 
-    UINT64 pixel_count = g_width * g_height;
-    XCOLORA *pixels = (XCOLORA *)calloc(pixel_count, sizeof(XCOLORA));
+    UINT64   pixel_count = g_width * g_height;
+    XCOLORA *pixels      = (XCOLORA *)calloc(pixel_count, sizeof(XCOLORA));
     if (pixels != NULL)
     {
         xapi_WriteBufferA(g_handle, 0, 0, (UINT32)g_width, (UINT32)g_height, pixels);
@@ -58,13 +77,248 @@ static void run_with_one_arg(const char *path, const char *arg)
 }
 
 static int topbar_x1()
-{
-    return (int)(g_width * 3 / 16);
-}
+{ return (int)(g_width * 3 / 16); }
 
 static int topbar_x2()
+{ return (int)(g_width * 13 / 16); }
+
+static int system_stats_x2()
+{ return topbar_x2() - 48; }
+
+static int maximum_text_width(const char *first, const char *second)
 {
-    return (int)(g_width * 13 / 16);
+    int first_width  = (int)xapi_CalcTextWidth((char *)first, 10);
+    int second_width = (int)xapi_CalcTextWidth((char *)second, 10);
+    return first_width > second_width ? first_width : second_width;
+}
+
+static int system_stats_width()
+{
+    int cpu_width     = maximum_text_width("CPU 100%", "CPU --%");
+    int memory_width  = maximum_text_width("MEM 100%", "MEM --%");
+    int network_width = maximum_text_width("NET ...", "NET OFF");
+    network_width     = network_width > maximum_text_width("NET ON", "NET --")
+                            ? network_width
+                            : maximum_text_width("NET ON", "NET --");
+    return cpu_width + memory_width + network_width + 30;
+}
+
+static int system_stats_x1()
+{
+    int preferred = system_stats_x2() - system_stats_width();
+    int minimum   = topbar_x1() + 32;
+    return preferred > minimum ? preferred : minimum;
+}
+
+static bool read_hardware_usage_setting(bool *enabled)
+{
+    if (enabled == NULL) return false;
+
+    UserInfo user;
+    memset(&user, 0, sizeof(user));
+    xapi_GetCurrentUser(&user);
+    if (user.name[0] == '\0')
+    {
+        *enabled = true;
+        return true;
+    }
+
+    char path[256];
+    memset(path, 0, sizeof(path));
+    snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
+
+    XFILE *file = xapi_OpenFile(path);
+    if (file == NULL)
+    {
+        *enabled = true;
+        return true;
+    }
+    if (file->buffer == NULL || file->length == 0 || file->length > 65535)
+    {
+        xapi_CloseFile(file);
+        return false;
+    }
+
+    char *json_text = (char *)malloc((size_t)file->length + 1);
+    if (json_text == NULL)
+    {
+        xapi_CloseFile(file);
+        return false;
+    }
+    memcpy(json_text, file->buffer, (size_t)file->length);
+    json_text[file->length] = '\0';
+    xapi_CloseFile(file);
+
+    bool valid = false;
+    xapi_JsonDocument document;
+    memset(&document, 0, sizeof(document));
+    if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
+        document.root->type == XAPI_JSON_VALUE_OBJECT)
+    {
+        xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
+        if (value == NULL)
+        {
+            *enabled = true;
+            valid = true;
+        }
+        else if (value->type == XAPI_JSON_VALUE_BOOL)
+        {
+            *enabled = value->as.boolValue != 0;
+            valid = true;
+        }
+    }
+    xapi_freeJsonDocument(&document);
+    free(json_text);
+    return valid;
+}
+
+static bool update_hardware_usage_setting()
+{
+    bool enabled = g_show_hardware_usage;
+    if (!read_hardware_usage_setting(&enabled) || enabled == g_show_hardware_usage) return false;
+
+    g_show_hardware_usage = enabled;
+    g_have_stats_baseline  = false;
+    g_cpu_percent_valid    = false;
+    return true;
+}
+
+static UINT32 clamp_percent(UINT64 value)
+{ return value > 100 ? 100 : (UINT32)value; }
+
+static UINT32 read_network_state()
+{
+    char status[1024];
+    int  fd = open("/run/NetworkManager/status", O_RDONLY);
+    if (fd < 0) return DOCK_NETWORK_UNKNOWN;
+    ssize_t read_size = read(fd, status, sizeof(status) - 1);
+    close(fd);
+    if (read_size <= 0) return DOCK_NETWORK_UNKNOWN;
+    status[read_size] = '\0';
+
+    char *connectivity = strstr(status, "[connectivity]");
+    if (connectivity != NULL)
+    {
+        char *state = strstr(connectivity, "state=");
+        if (state != NULL)
+        {
+            state += 6;
+            if (strncmp(state, "full", 4) == 0) return DOCK_NETWORK_ONLINE;
+            if (strncmp(state, "none", 4) == 0) return DOCK_NETWORK_OFFLINE;
+        }
+    }
+
+    char *device = strstr(status, "[device]");
+    if (device != NULL)
+    {
+        char *state = strstr(device, "state=");
+        if (state != NULL)
+        {
+            state += 6;
+            if (strncmp(state, "connected", 9) == 0) return DOCK_NETWORK_ONLINE;
+            if (strncmp(state, "configuring", 11) == 0 || strncmp(state, "starting", 8) == 0)
+                return DOCK_NETWORK_CONNECTING;
+            if (strncmp(state, "disconnected", 12) == 0) return DOCK_NETWORK_OFFLINE;
+        }
+    }
+    return DOCK_NETWORK_UNKNOWN;
+}
+
+static void sample_network_status()
+{ g_network_state = read_network_state(); }
+
+static void sample_system_stats()
+{
+    XapiSystemStats stats;
+    memset(&stats, 0, sizeof(stats));
+    if (xapi_GetSystemStats(&stats) != 0 || stats.memory_total_bytes == 0)
+    {
+        g_stats_available   = false;
+        g_cpu_percent_valid = false;
+        return;
+    }
+
+    g_cpu_percent_valid = false;
+    if (g_have_stats_baseline && stats.cpu_total_ticks >= g_previous_stats.cpu_total_ticks &&
+        stats.cpu_busy_ticks >= g_previous_stats.cpu_busy_ticks)
+    {
+        UINT64 total_delta = stats.cpu_total_ticks - g_previous_stats.cpu_total_ticks;
+        UINT64 busy_delta  = stats.cpu_busy_ticks - g_previous_stats.cpu_busy_ticks;
+        if (total_delta != 0)
+        {
+            g_cpu_percent       = clamp_percent((busy_delta * 100 + total_delta / 2) / total_delta);
+            g_cpu_percent_valid = true;
+        }
+    }
+
+    UINT64 used_bytes =
+        stats.memory_total_bytes > stats.memory_free_bytes ? stats.memory_total_bytes - stats.memory_free_bytes : 0;
+    g_memory_percent      = clamp_percent((used_bytes * 100 + stats.memory_total_bytes / 2) / stats.memory_total_bytes);
+    g_previous_stats      = stats;
+    g_have_stats_baseline = true;
+    g_stats_available     = true;
+}
+
+static void draw_system_stats()
+{
+    int x1 = system_stats_x1();
+    int x2 = system_stats_x2();
+    if (x2 <= x1) return;
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
+
+    char cpu_text[16];
+    char memory_text[16];
+    char network_text[16];
+    if (!g_stats_available)
+    {
+        strcpy(cpu_text, "CPU --%");
+        strcpy(memory_text, "MEM --%");
+    }
+    else
+    {
+        if (g_cpu_percent_valid)
+            snprintf(cpu_text, sizeof(cpu_text), "CPU %u%%", g_cpu_percent);
+        else
+            strcpy(cpu_text, "CPU --%");
+        snprintf(memory_text, sizeof(memory_text), "MEM %u%%", g_memory_percent);
+    }
+
+    UINT32 network_color = 0x243447ff;
+    switch (g_network_state)
+    {
+    case DOCK_NETWORK_ONLINE:
+        strcpy(network_text, "NET ON");
+        network_color = 0x075c32ff;
+        break;
+    case DOCK_NETWORK_CONNECTING:
+        strcpy(network_text, "NET ...");
+        network_color = 0x7a4b00ff;
+        break;
+    case DOCK_NETWORK_OFFLINE:
+        strcpy(network_text, "NET OFF");
+        network_color = 0x8b1e1eff;
+        break;
+    default: strcpy(network_text, "NET --"); break;
+    }
+
+    int cpu_width = (int)xapi_CalcTextWidth(cpu_text, 10);
+    int memory_width = (int)xapi_CalcTextWidth(memory_text, 10);
+    int network_width = (int)xapi_CalcTextWidth(network_text, 10);
+    int cursor = x1 + 2;
+    if (cursor + cpu_width <= x2 - 4)
+    {
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, cpu_text, 10, CPU_COLOR);
+        cursor += cpu_width + 12;
+    }
+    if (cursor + memory_width <= x2 - 4)
+    {
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, memory_text, 10, MEMORY_COLOR);
+        cursor += memory_width + 12;
+    }
+    if (cursor + network_width <= x2 - 4)
+    {
+        xapi_DrawText(g_handle, (UINT32)cursor, 1, network_text, 10, network_color);
+    }
 }
 
 static void draw_bottom_dock()
@@ -87,18 +341,19 @@ static void draw_bottom_dock()
 static void draw_topbar()
 {
     int language = xj380_read_language();
-    int x1 = topbar_x1();
-    int x2 = topbar_x2();
+    int x1       = topbar_x1();
+    int x2       = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/xingji.png");
 
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
     {
-        char *label = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
-        xapi_DrawText(g_handle, cursor, 1, label, 10, BLACK);
-        int label_w = (int)xapi_CalcTextWidth(label, 10);
+        char *label   = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
+        if (cursor + label_w >= system_stats_x1() - 8) break;
+        xapi_DrawText(g_handle, cursor, 1, label, 10, BLACK);
         cursor += label_w + 12;
     }
 }
@@ -109,7 +364,7 @@ static void draw_time()
     memset(&tm, 0, sizeof(tm));
     xapi_GetTimeX(&tm);
 
-    int x2 = topbar_x2();
+    int  x2 = topbar_x2();
     char text[16];
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
@@ -117,11 +372,22 @@ static void draw_time()
     xapi_DrawText(g_handle, x2 - 40, 1, text, 10, BLACK);
 }
 
+static void draw_topbar_status()
+{
+    int x1 = system_stats_x1();
+    int x2 = topbar_x2();
+    if (x2 <= x1) return;
+
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
+    if (g_show_hardware_usage) draw_system_stats();
+    draw_time();
+}
+
 static void redraw_dock_after_layer_clear()
 {
     draw_bottom_dock();
     draw_topbar();
-    draw_time();
+    draw_topbar_status();
     xapi_RefreshWindow(g_handle);
 }
 
@@ -131,14 +397,14 @@ static void refresh_topbar_only()
     int x2 = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     draw_topbar();
-    draw_time();
+    draw_topbar_status();
     xapi_RefreshPartWindow(g_handle, x1, 0, x2, 24);
 }
 
 static void show_logo_menu()
 {
     int language = xj380_read_language();
-    int x1 = topbar_x1();
+    int x1       = topbar_x1();
     xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
     xapi_DrawText(g_handle, x1 + 8, 28, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
     xapi_DrawText(g_handle, x1 + 8, 50, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
@@ -148,26 +414,14 @@ static void show_logo_menu()
 
 static void run_topbar_action(DockTopbarAction action)
 {
-    if (action == DOCK_TOPBAR_FILES)
-    {
-        xapi_Run((char *)"/apps/system/fmanager.elf");
-    }
+    if (action == DOCK_TOPBAR_FILES) { xapi_Run((char *)"/apps/system/fmanager.elf"); }
     else if (action == DOCK_TOPBAR_SETTINGS)
     {
         run_with_one_arg("/apps/system/ctrlmenu.elf", "shortdock-open-settings");
     }
-    else if (action == DOCK_TOPBAR_TERMINAL)
-    {
-        xapi_Run((char *)"/apps/system/shell.elf");
-    }
-    else if (action == DOCK_TOPBAR_TASKS)
-    {
-        xapi_Run((char *)"/apps/system/taskmgr.elf");
-    }
-    else if (action == DOCK_TOPBAR_ABOUT)
-    {
-        xapi_Run((char *)"/apps/system/xjver.elf");
-    }
+    else if (action == DOCK_TOPBAR_TERMINAL) { xapi_Run((char *)"/apps/system/shell.elf"); }
+    else if (action == DOCK_TOPBAR_TASKS) { xapi_Run((char *)"/apps/system/taskmgr.elf"); }
+    else if (action == DOCK_TOPBAR_ABOUT) { xapi_Run((char *)"/apps/system/xjver.elf"); }
 }
 
 static void handle_topbar_click(int x, int y)
@@ -175,19 +429,26 @@ static void handle_topbar_click(int x, int y)
     (void)y;
 
     int language = xj380_read_language();
-    int x1 = topbar_x1();
+    int x1       = topbar_x1();
     if (x > x1 && x < x1 + 32)
     {
         show_logo_menu();
         return;
     }
 
+    if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
+    {
+        xapi_Run((char *)"/apps/system/netcfg.elf");
+        return;
+    }
+
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
     {
-        char *label = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
-        int label_w = (int)xapi_CalcTextWidth(label, 10);
+        char *label   = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
+        if (cursor + label_w >= system_stats_x1() - 8) break;
         int next = cursor + label_w + 12;
         if (x > cursor && x < next)
         {
@@ -200,10 +461,7 @@ static void handle_topbar_click(int x, int y)
 
 static void handle_bottom_dock_click(int x, int y)
 {
-    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63)
-    {
-        xapi_Run((char *)"/apps/system/ctrlmenu.elf");
-    }
+    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xapi_Run((char *)"/apps/system/ctrlmenu.elf"); }
 }
 
 static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
@@ -212,8 +470,10 @@ static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         int x = (int)hData;
         int y = (int)lData;
-        if (y < 24) handle_topbar_click(x, y);
-        else handle_bottom_dock_click(x, y);
+        if (y < 24)
+            handle_topbar_click(x, y);
+        else
+            handle_bottom_dock_click(x, y);
     }
     else if (Type == MSG_CRL)
     {
@@ -222,7 +482,8 @@ static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             clear_dock_layer_buffer();
             redraw_dock_after_layer_clear();
         }
-        else refresh_topbar_only();
+        else
+            refresh_topbar_only();
     }
 }
 
@@ -235,16 +496,23 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
     XWINDOW window;
     memset(&window, 0, sizeof(window));
     window.title = xj380_tr("程序坞", "Dock");
-    window.sets = XWIN_DOCK;
+    window.sets  = XWIN_DOCK;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return 1;
 
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     SetMsgPrcor(g_handle, dock_MessagePrcor);
     clear_dock_layer_buffer();
+    update_hardware_usage_setting();
+    if (g_show_hardware_usage)
+    {
+        sample_system_stats();
+        sample_network_status();
+    }
     redraw_dock_after_layer_clear();
 
-    int last_min = -1;
+    int last_min   = -1;
+    int stats_tick = 0;
     while (1)
     {
         TimeType tm;
@@ -257,6 +525,22 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
             xapi_RefreshPartWindow(g_handle, topbar_x2() - 44, 0, topbar_x2(), 24);
         }
         xapi_Sleep(500);
+        stats_tick++;
+        if (stats_tick >= 2)
+        {
+            bool display_changed = update_hardware_usage_setting();
+            if (g_show_hardware_usage)
+            {
+                sample_system_stats();
+                sample_network_status();
+            }
+            if (g_show_hardware_usage || display_changed)
+            {
+                draw_topbar_status();
+                xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, topbar_x2(), 24);
+            }
+            stats_tick = 0;
+        }
     }
 
     return 0;
@@ -264,6 +548,4 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
 
 extern "C" int dock_main_cpp(int argc, char *argv[], char *envp[]) asm("_Z4mainiPPcS0_");
 extern "C" int dock_main_cpp(int argc, char *argv[], char *envp[])
-{
-    return dock_main_impl(argc, argv, envp);
-}
+{ return dock_main_impl(argc, argv, envp); }

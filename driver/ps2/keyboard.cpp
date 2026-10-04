@@ -18,11 +18,29 @@ static bool kb_e0_prefix = false;
 static bool kb_win_r_down = false;
 static bool kb_win_d_down = false;
 static bool kb_win_space_down = false;
+static bool kb_win_shift_s_down = false;
 static bool kb_alt_tab_down = false;
 static uint8_t kb_ps2_pressed_values[2][128];
 static uint8_t kb_usb_pressed_values[256];
 extern uint8_t keyboard_code[256];
 extern uint8_t keyboard_code1[256];
+static volatile uint64_t kb_layout = KEYBOARD_LAYOUT_US;
+static volatile uint64_t kb_repeat_rate_hz = 40;
+static volatile uint64_t kb_repeat_delay_ms = 500;
+static volatile uint64_t kb_long_press_ms = 500;
+extern "C" void keyboard_dispatch_key_message(uint64_t msg_type, uint8_t value);
+
+#define KB_LONG_PRESS_SLOTS 32
+struct keyboard_long_press_slot
+{
+    bool active;
+    uint16_t key_id;
+    uint8_t value;
+    bool fired;
+    uint64_t started_ns;
+};
+
+static keyboard_long_press_slot kb_long_press_slots[KB_LONG_PRESS_SLOTS];
 
 static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, uint8_t raw_scancode,
                                             uint8_t make_code, uint8_t value, bool extended, bool pressed)
@@ -55,18 +73,19 @@ static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, 
 #endif
 }
 
-#define KB_USB_REPEAT_SLOTS 6
-#define KB_USB_REPEAT_DELAY_NS 500000000ULL
-#define KB_USB_REPEAT_INTERVAL_NS 25000000ULL
+// USB HID keyboard usages are one byte wide, so keep one repeat slot per usage.
+#define KB_USB_REPEAT_SLOTS 256
 #define KB_PS2_TAB_MAKE_CODE 0x0f
 #define KB_PS2_R_MAKE_CODE 0x13
 #define KB_PS2_D_MAKE_CODE 0x20
+#define KB_PS2_S_MAKE_CODE 0x1f
 #define KB_PS2_SPACE_MAKE_CODE 0x39
 #define KB_PS2_LEFT_WIN_MAKE_CODE 0x5b
 #define KB_PS2_RIGHT_WIN_MAKE_CODE 0x5c
 #define KB_USB_TAB_USAGE 0x2b
 #define KB_USB_R_USAGE 0x15
 #define KB_USB_D_USAGE 0x07
+#define KB_USB_S_USAGE 0x16
 #define KB_USB_SPACE_USAGE 0x2c
 #define KB_USB_LEFT_GUI_USAGE 0xe3
 #define KB_USB_RIGHT_GUI_USAGE 0xe7
@@ -78,6 +97,7 @@ enum keyboard_global_shortcut_key
     KeyboardGlobalShortcutRunDialog,
     KeyboardGlobalShortcutShowDesktop,
     KeyboardGlobalShortcutLauncher,
+    KeyboardGlobalShortcutScreenshot,
     KeyboardGlobalShortcutWin,
 };
 
@@ -86,6 +106,7 @@ enum keyboard_global_shortcut_action
     KeyboardGlobalActionRunDialog,
     KeyboardGlobalActionShowDesktop,
     KeyboardGlobalActionLauncher,
+    KeyboardGlobalActionScreenshot,
 };
 
 struct keyboard_usb_repeat_slot
@@ -114,6 +135,119 @@ static void kb_synth_lock_release()
 static bool kb_value_repeatable(uint8_t value)
 {
     return value == '\b' || value == '\n' || (value >= 32 && value < 127);
+}
+
+static uint8_t keyboard_dvorak_value(uint8_t make_code, bool shifted)
+{
+    char value = 0;
+    switch (make_code)
+    {
+    case 0x0c: value = '['; break;
+    case 0x0d: value = ']'; break;
+    case 0x10: value = '\''; break;
+    case 0x11: value = ','; break;
+    case 0x12: value = '.'; break;
+    case 0x13: value = 'p'; break;
+    case 0x14: value = 'y'; break;
+    case 0x15: value = 'f'; break;
+    case 0x16: value = 'g'; break;
+    case 0x17: value = 'c'; break;
+    case 0x18: value = 'r'; break;
+    case 0x19: value = 'l'; break;
+    case 0x1a: value = '/'; break;
+    case 0x1b: value = '='; break;
+    case 0x1e: value = 'a'; break;
+    case 0x1f: value = 'o'; break;
+    case 0x20: value = 'e'; break;
+    case 0x21: value = 'u'; break;
+    case 0x22: value = 'i'; break;
+    case 0x23: value = 'd'; break;
+    case 0x24: value = 'h'; break;
+    case 0x25: value = 't'; break;
+    case 0x26: value = 'n'; break;
+    case 0x27: value = 's'; break;
+    case 0x28: value = '-'; break;
+    case 0x2c: value = ';'; break;
+    case 0x2d: value = 'q'; break;
+    case 0x2e: value = 'j'; break;
+    case 0x2f: value = 'k'; break;
+    case 0x30: value = 'x'; break;
+    case 0x31: value = 'b'; break;
+    case 0x32: value = 'm'; break;
+    case 0x33: value = 'w'; break;
+    case 0x34: value = 'v'; break;
+    case 0x35: value = 'z'; break;
+    default:
+        return shifted ? keyboard_code1[make_code] : keyboard_code[make_code];
+    }
+
+    if (!shifted) return (uint8_t)value;
+    if (value >= 'a' && value <= 'z') return (uint8_t)(value - 'a' + 'A');
+    switch (value)
+    {
+    case '\'': return '"';
+    case ',': return '<';
+    case '.': return '>';
+    case '/': return '?';
+    case '=': return '+';
+    case '-': return '_';
+    case '[': return '{';
+    case ']': return '}';
+    case ';': return ':';
+    default: return (uint8_t)value;
+    }
+}
+
+static uint8_t keyboard_dvorak_value_with_state(uint8_t make_code, bool shift, bool caps)
+{
+    uint8_t value = keyboard_dvorak_value(make_code, shift);
+    if (value >= 'a' && value <= 'z' && (shift ^ caps))
+        value = (uint8_t)(value - 'a' + 'A');
+    else if (value >= 'A' && value <= 'Z' && !(shift ^ caps))
+        value = (uint8_t)(value - 'A' + 'a');
+    return value;
+}
+
+static uint8_t keyboard_usb_usage_to_make_code(uint8_t usage)
+{
+    static const uint8_t letter_make_codes[] = {
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x35,
+    };
+    if (usage >= 0x04 && usage <= 0x1d)
+        return letter_make_codes[usage - 0x04];
+    if (usage >= 0x1e && usage <= 0x27)
+        return (uint8_t)(0x02 + usage - 0x1e);
+
+    switch (usage)
+    {
+    case 0x28: return 0x1c;
+    case 0x29: return 0x01;
+    case 0x2a: return 0x0e;
+    case 0x2b: return 0x0f;
+    case 0x2c: return 0x39;
+    case 0x2d: return 0x0c;
+    case 0x2e: return 0x0d;
+    case 0x2f: return 0x1a;
+    case 0x30: return 0x1b;
+    case 0x31: return 0x2b;
+    case 0x33: return 0x27;
+    case 0x34: return 0x28;
+    case 0x35: return 0x29;
+    case 0x36: return 0x33;
+    case 0x37: return 0x34;
+    case 0x38: return 0x35;
+    default: return 0;
+    }
+}
+
+static uint8_t keyboard_translate_usb_usage(uint8_t usage, bool shift, bool caps)
+{
+    if (__atomic_load_n(&kb_layout, __ATOMIC_RELAXED) != KEYBOARD_LAYOUT_DVORAK)
+        return 0;
+
+    uint8_t make_code = keyboard_usb_usage_to_make_code(usage);
+    return make_code == 0 ? 0 : keyboard_dvorak_value_with_state(make_code, shift, caps);
 }
 
 static void kb_synth_enqueue_locked(uint8_t value)
@@ -149,6 +283,7 @@ static void keyboard_prepare_fifo()
     memset(kb_ps2_pressed_values, 0, sizeof(kb_ps2_pressed_values));
     memset(kb_usb_pressed_values, 0, sizeof(kb_usb_pressed_values));
     memset(kb_usb_repeat, 0, sizeof(kb_usb_repeat));
+    memset(kb_long_press_slots, 0, sizeof(kb_long_press_slots));
     kb_fifo_ready = true;
 }
 
@@ -176,11 +311,60 @@ static uint8_t kb_synth_dequeue()
     return value;
 }
 
+static void keyboard_long_press_event(uint16_t key_id, uint8_t value, bool pressed)
+{
+    if (value == 0) return;
+    uint64_t now = nanoTime();
+    if (pressed)
+    {
+        keyboard_long_press_slot *free_slot = NULL;
+        for (size_t i = 0; i < KB_LONG_PRESS_SLOTS; ++i)
+        {
+            keyboard_long_press_slot *slot = &kb_long_press_slots[i];
+            if (slot->active && slot->key_id == key_id) return;
+            if (!slot->active && free_slot == NULL) free_slot = slot;
+        }
+        if (free_slot != NULL)
+        {
+            free_slot->active = true;
+            free_slot->key_id = key_id;
+            free_slot->value = value;
+            free_slot->fired = false;
+            free_slot->started_ns = now;
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < KB_LONG_PRESS_SLOTS; ++i)
+    {
+        if (kb_long_press_slots[i].active && kb_long_press_slots[i].key_id == key_id)
+        {
+            kb_long_press_slots[i].active = false;
+            return;
+        }
+    }
+}
+
+static void keyboard_long_press_service(uint64_t now)
+{
+    uint64_t threshold = __atomic_load_n(&kb_long_press_ms, __ATOMIC_RELAXED) * 1000000ULL;
+    for (size_t i = 0; i < KB_LONG_PRESS_SLOTS; ++i)
+    {
+        keyboard_long_press_slot *slot = &kb_long_press_slots[i];
+        if (!slot->active || slot->fired || now < slot->started_ns ||
+            now - slot->started_ns < threshold)
+            continue;
+        slot->fired = true;
+        keyboard_dispatch_key_message(MSG_KEYLONGPRESS, slot->value);
+    }
+}
+
 static void kb_usb_repeat_service()
 {
     uint64_t now = nanoTime();
     if (now == 0) return;
 
+    keyboard_long_press_service(now);
     kb_synth_lock_acquire();
     for (size_t i = 0; i < KB_USB_REPEAT_SLOTS; ++i)
     {
@@ -188,7 +372,9 @@ static void kb_usb_repeat_service()
         if (!slot->active || now < slot->next_repeat_ns) { continue; }
 
         kb_synth_enqueue_locked(slot->value);
-        slot->next_repeat_ns = now + KB_USB_REPEAT_INTERVAL_NS;
+        uint64_t rate = __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
+        if (rate == 0) rate = 1;
+        slot->next_repeat_ns = now + 1000000000ULL / rate;
     }
     kb_synth_lock_release();
 }
@@ -198,6 +384,11 @@ static uint8_t keyboard_translate_base_make_code(uint8_t make_code, bool shift,
 {
     if (make_code >= 128) {
         return 0;
+    }
+
+    if (__atomic_load_n(&kb_layout, __ATOMIC_RELAXED) == KEYBOARD_LAYOUT_DVORAK)
+    {
+        return keyboard_dvorak_value_with_state(make_code, shift, caps);
     }
 
     uint8_t base = keyboard_code[make_code];
@@ -320,6 +511,7 @@ static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
             kb_win_r_down = false;
             kb_win_d_down = false;
             kb_win_space_down = false;
+            kb_win_shift_s_down = false;
         }
         return;
     default:
@@ -341,6 +533,11 @@ static void keyboard_launch_launcher()
     create_user_process_singleton_from_file((char *)"/apps/system/launcher.elf", NULL, NULL);
 }
 
+static void keyboard_launch_snipping_tool()
+{
+    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool.elf", NULL, NULL);
+}
+
 static void keyboard_switch_window()
 {
     alt_tab_preview_next(xwmii, sht_img);
@@ -356,6 +553,7 @@ static void keyboard_reset_win_shortcut_latches()
     kb_win_r_down = false;
     kb_win_d_down = false;
     kb_win_space_down = false;
+    kb_win_shift_s_down = false;
 }
 
 static void keyboard_run_global_action(keyboard_global_shortcut_action action)
@@ -370,6 +568,9 @@ static void keyboard_run_global_action(keyboard_global_shortcut_action action)
         return;
     case KeyboardGlobalActionLauncher:
         keyboard_launch_launcher();
+        return;
+    case KeyboardGlobalActionScreenshot:
+        keyboard_launch_snipping_tool();
         return;
     default:
         return;
@@ -403,6 +604,24 @@ static bool keyboard_handle_win_shortcut(bool pressed, bool *down_flag,
     return kb_fifo.win;
 }
 
+static bool keyboard_handle_screenshot_shortcut(bool pressed)
+{
+    if (pressed && kb_fifo.win && kb_fifo.shift && !kb_win_shift_s_down)
+    {
+        kb_win_shift_s_down = true;
+        keyboard_run_global_action(KeyboardGlobalActionScreenshot);
+        return true;
+    }
+
+    if (!pressed)
+    {
+        bool was_down = kb_win_shift_s_down;
+        kb_win_shift_s_down = false;
+        return was_down || (kb_fifo.win && kb_fifo.shift);
+    }
+    return kb_fifo.win && kb_fifo.shift;
+}
+
 static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key, bool pressed)
 {
     switch (key)
@@ -415,6 +634,8 @@ static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key
         return keyboard_handle_win_shortcut(pressed, &kb_win_d_down, KeyboardGlobalActionShowDesktop);
     case KeyboardGlobalShortcutLauncher:
         return keyboard_handle_win_shortcut(pressed, &kb_win_space_down, KeyboardGlobalActionLauncher);
+    case KeyboardGlobalShortcutScreenshot:
+        return keyboard_handle_screenshot_shortcut(pressed);
     case KeyboardGlobalShortcutWin:
         kb_fifo.win = pressed;
         if (!pressed) keyboard_reset_win_shortcut_latches();
@@ -446,6 +667,8 @@ static keyboard_global_shortcut_key keyboard_ps2_global_shortcut_key(uint8_t mak
         return KeyboardGlobalShortcutRunDialog;
     case KB_PS2_D_MAKE_CODE:
         return KeyboardGlobalShortcutShowDesktop;
+    case KB_PS2_S_MAKE_CODE:
+        return KeyboardGlobalShortcutScreenshot;
     case KB_PS2_SPACE_MAKE_CODE:
         return KeyboardGlobalShortcutLauncher;
     default:
@@ -463,6 +686,8 @@ static keyboard_global_shortcut_key keyboard_usb_global_shortcut_key(uint8_t usa
         return KeyboardGlobalShortcutRunDialog;
     case KB_USB_D_USAGE:
         return KeyboardGlobalShortcutShowDesktop;
+    case KB_USB_S_USAGE:
+        return KeyboardGlobalShortcutScreenshot;
     case KB_USB_SPACE_USAGE:
         return KeyboardGlobalShortcutLauncher;
     case KB_USB_LEFT_GUI_USAGE:
@@ -492,6 +717,8 @@ extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptIn
     if (keyboard_handle_global_shortcut_key(shortcut, event->pressed != 0))
         return;
 
+    keyboard_long_press_event((uint16_t)(event->make_code | (event->extended ? 0x100 : 0)),
+                              event->value, event->pressed != 0);
     keyboard_dispatch_key_message(event->message_type, event->value);
 }
 
@@ -580,6 +807,7 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
         pressed ? MSG_KEYDOWN : MSG_KEYUP,
         event_value
     );
+    keyboard_long_press_event((uint16_t)(make_code | (extended ? 0x100 : 0)), event_value, pressed);
 
     keyboard_update_modifier_state(make_code, extended, pressed);
 
@@ -625,29 +853,87 @@ uint8_t get_keyboard_input()
     return NULL;
 }
 
-void wait_ps2_write()
+bool wait_ps2_write()
 {
     for (size_t i = 0; i < MAX_WAIT_INDEX; ++i)
     {
-        if (!(inb(PS2_CMD_PORT) & KB_STATUS_IBF)) return;
+        if (!(inb(PS2_CMD_PORT) & KB_STATUS_IBF)) return true;
+        __asm__ volatile("pause" ::: "memory");
     }
+    return false;
 }
 
-void wait_ps2_read()
+bool wait_ps2_read()
 {
     for (size_t i = 0; i < MAX_WAIT_INDEX; ++i)
     {
-        if (!(inb(PS2_CMD_PORT) & KB_STATUS_OBF)) return;
+        if (!(inb(PS2_CMD_PORT) & KB_STATUS_OBF)) return true;
+        __asm__ volatile("pause" ::: "memory");
     }
+    return false;
 }
 
 void keyboard_init()
 {
     keyboard_prepare_fifo();
-    wait_ps2_write();
+    if (!wait_ps2_write()) return;
     outb(PORT_KB_CMD, KBCMD_WRITE_CMD);
-    wait_ps2_read();
+    if (!wait_ps2_read()) return;
     outb(PORT_KB_DATA, KB_INIT_MODE);
+}
+
+static bool keyboard_apply_ps2_typematic()
+{
+    uint64_t delay = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
+    uint64_t rate = __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
+    if (rate < 2) rate = 2;
+    if (rate > 30) rate = 30;
+
+    uint8_t delay_code = delay <= 375 ? 0 : delay <= 625 ? 1 : delay <= 875 ? 2 : 3;
+    uint64_t code = (30ULL * 8ULL + rate / 2) / rate;
+    code = code > 8 ? code - 8 : 0;
+    if (code > 31) code = 31;
+
+    if (!wait_ps2_write()) return false;
+    outb(PORT_KB_DATA, 0xf3);
+    if (!wait_ps2_write()) return false;
+    outb(PORT_KB_DATA, (uint8_t)((delay_code << 5) | code));
+    return true;
+}
+
+extern "C" bool keyboard_set_settings(uint64_t layout, uint64_t repeat_rate_hz, uint64_t repeat_delay_ms,
+                                       uint64_t long_press_ms)
+{
+    if (layout > KEYBOARD_LAYOUT_DVORAK) layout = KEYBOARD_LAYOUT_US;
+    if (repeat_rate_hz < 1) repeat_rate_hz = 1;
+    if (repeat_rate_hz > 100) repeat_rate_hz = 100;
+    if (repeat_delay_ms > 5000) repeat_delay_ms = 5000;
+    if (long_press_ms > 10000) long_press_ms = 10000;
+    __atomic_store_n(&kb_layout, layout, __ATOMIC_RELAXED);
+    __atomic_store_n(&kb_repeat_rate_hz, repeat_rate_hz, __ATOMIC_RELAXED);
+    __atomic_store_n(&kb_repeat_delay_ms, repeat_delay_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&kb_long_press_ms, long_press_ms, __ATOMIC_RELAXED);
+    return keyboard_apply_ps2_typematic();
+}
+
+extern "C" uint64_t keyboard_get_layout()
+{
+    return __atomic_load_n(&kb_layout, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t keyboard_get_repeat_rate_hz()
+{
+    return __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t keyboard_get_repeat_delay_ms()
+{
+    return __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t keyboard_get_long_press_ms()
+{
+    return __atomic_load_n(&kb_long_press_ms, __ATOMIC_RELAXED);
 }
 
 extern "C" void keyboard_push_input(uint8_t value)
@@ -684,6 +970,10 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
             alt_tab_preview_commit(xwmii, sht_img);
         }
     }
+    else if (value == KEY_CAPS && key_pressed)
+    {
+        kb_fifo.caps = !kb_fifo.caps;
+    }
 
     if (keyboard_handle_global_shortcut_key(shortcut_key, key_pressed))
     {
@@ -702,6 +992,8 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
 
     if (key_pressed)
     {
+        uint8_t translated = keyboard_translate_usb_usage(usage, kb_fifo.shift, kb_fifo.caps);
+        if (translated != 0) event_value = translated;
         kb_usb_pressed_values[usage] = event_value;
     }
     else
@@ -710,39 +1002,31 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
     }
 
     keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value);
+    keyboard_long_press_event((uint16_t)(0x200 | usage), event_value, key_pressed);
 
     kb_synth_lock_acquire();
-    keyboard_usb_repeat_slot *free_slot = NULL;
-    keyboard_usb_repeat_slot *match = NULL;
-
-    for (size_t i = 0; i < KB_USB_REPEAT_SLOTS; ++i)
-    {
-        keyboard_usb_repeat_slot *slot = &kb_usb_repeat[i];
-        if (slot->active && slot->usage == usage) { match = slot; }
-        else if (!slot->active && free_slot == NULL) { free_slot = slot; }
-    }
+    keyboard_usb_repeat_slot *slot = &kb_usb_repeat[usage];
 
     if (key_pressed)
     {
         kb_synth_enqueue_locked(event_value);
         if (kb_value_repeatable(event_value))
         {
-            keyboard_usb_repeat_slot *slot = match ? match : free_slot;
-            if (slot != NULL)
-            {
-                uint64_t now = nanoTime();
-                slot->active = true;
-                slot->usage = usage;
-                slot->value = event_value;
-                slot->next_repeat_ns = now ? now + KB_USB_REPEAT_DELAY_NS : 0;
-            }
+            uint64_t now = nanoTime();
+            slot->active = true;
+            slot->usage = usage;
+            slot->value = event_value;
+            uint64_t delay_ms = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
+            slot->next_repeat_ns = now ? now + delay_ms * 1000000ULL : 0;
+        }
+        else
+        {
+            slot->active = false;
         }
     }
     else
     {
-        if (match != NULL) {
-            match->active = false;
-        }
+        slot->active = false;
         if (event_value == KEY_CTRL)
         {
             // Keep legacy terminal input behavior consistent with the PS/2 path.

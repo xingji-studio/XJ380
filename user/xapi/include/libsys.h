@@ -171,6 +171,7 @@
 
 #define XAPI_SEARCH_FILE       7416
 #define XAPI_SEARCH_FILE_FREEM 7471
+#define XAPI_GET_SYSTEM_STATS  7472
 
 #define XAPI_MAKEDIR        7425
 #define XAPI_CREATE_FILE    7420
@@ -282,6 +283,7 @@ typedef void (*XApiNotifyPrcor)(UINT64 notification_id, UINT64 action_id);
 #define XAPI_DRAW_FA        7447
 
 #define XAPI_LOAD_PICTURE   7463
+#define XAPI_CAPTURE_SCREEN 7473
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -295,11 +297,22 @@ typedef struct
     UINT64 thread_count;
     UINT64 window_count;
     UINT64 memory_bytes;
+    UINT64 cpu_runtime_ticks;
     UINT32 process_status;
     UINT32 thread_status;
     char   process_name[XAPI_TASK_NAME_LEN];
     char   thread_name[XAPI_TASK_NAME_LEN];
 } XapiTaskInfo;
+
+typedef struct
+{
+    UINT64 cpu_total_ticks;
+    UINT64 cpu_busy_ticks;
+    UINT64 cpu_count;
+    UINT64 memory_total_bytes;
+    UINT64 memory_free_bytes;
+    UINT64 timestamp_ns;
+} XapiSystemStats;
 
 // P4.4
 #define XAPI_SET_MSH_PROCOR 7405
@@ -315,8 +328,12 @@ typedef struct
 #define MSG_RESIZE  8
 #define MSG_KEYUP   9
 #define MSG_KEYDOWN 10
+#define MSG_KEYLONGPRESS 16
 #define MSG_LBUTTONDOWN 11
 #define MSG_LBUTTONUP   12
+#define MSG_LBUTTON_PRESS  13
+#define MSG_MBUTTON_PRESS  14
+#define MSG_RBUTTON_PRESS  15
 
 // P4.5
 #define XAPI_READBUFFER     7406

@@ -5,7 +5,7 @@
 # input|文字|值|按钮文字|action
 # switch|文字|说明|状态值|action
 # divider；space|像素；dynamic|default_apps 或 network_status
-# 以 @ 开头的值由 ctrlmenu 的动态值注册表提供。
+# 以 @ 开头的值先由 ctrlmenu 的动态值注册表解析；设置项未命中时从 /users/<用户名>/settings.json 读取同名键。
 # 可显示文字支持 中文^English 双语格式。
 
 page|system|系统^System
@@ -18,10 +18,13 @@ value|系统版本^System Version|@system_version
 value|内核版本^Kernel Version|@kernel_version
 h2|设备规格^Device Specifications
 value|处理器^Processor|@cpu
+value|CPU 核数^CPU Cores|@cpu_count
+value|运行时间^Uptime|@uptime
 value|运行内存^Memory|@memory
 value|系统类型^System Type|x64 操作系统，基于 x86_64 处理器^x64 operating system, based on x86_64 processors
 h3|显示^Display
 value|当前分辨率^Current Resolution|@resolution
+switch|显示硬件利用率^Show hardware usage|在桌面顶部显示 CPU、内存和网络状态。^Show CPU, memory, and network status in the desktop top bar.|@show_hardware_usage|toggle_hardware_usage
 switch|以 MB 显示内存^Show memory in MB|关闭时以 GB 显示^Shows GB when disabled|@memory_mb|toggle_memory_unit
 
 page|network|网络^Network
@@ -29,6 +32,16 @@ h1|网络^Network
 text|查看 NetworkManager 当前导出的连接状态。^View the connection status currently exported by NetworkManager.
 h2|运行状态^Runtime Status
 value|状态文件^Status File|/run/NetworkManager/status
+value|当前 IP^Current IP|@network_address
+value|网关^Gateway|@network_gateway
+value|DNS^DNS|@network_dns
+button|网络模式^Network Mode|自动 (DHCP)^Automatic (DHCP)|切换^Use|network_dhcp
+input|静态 IP^Static IP|@network_address|编辑^Edit|network_address_input
+input|子网掩码^Netmask|@network_netmask|编辑^Edit|network_netmask_input
+input|网关^Gateway|@network_gateway|编辑^Edit|network_gateway_input
+input|DNS^DNS|@network_dns|编辑^Edit|network_dns_input
+button|应用静态配置^Apply static configuration||应用^Apply|network_static_apply
+button|重新连接^Reconnect|重新启动 DHCP^Restart DHCP|执行^Run|network_reconnect
 dynamic|network_status
 
 page|appearance|外观^Appearance
@@ -38,6 +51,13 @@ h2|桌面背景^Desktop Background
 h3|壁纸文件^Wallpaper File
 input|文件路径^File Path|@background|更改^Change|edit_background
 text|输入系统内可读取的图片绝对路径，确认后桌面会使用新壁纸。^Enter an absolute path to a readable image. The desktop will use it after confirmation.
+h2|控制中心和登录背景^Control Center and Login Background
+h3|背景文件^Background File
+input|文件路径^File Path|@ctrlmenu_background|更改^Change|edit_ctrlmenu_background
+button|默认壁纸 1^Wallpaper 1||选择^Use|ctrl_wallpaper_1
+button|默认壁纸 2^Wallpaper 2||选择^Use|ctrl_wallpaper_2
+button|恢复默认^Restore default||恢复^Restore|ctrl_wallpaper_default
+text|输入系统内可读取的图片绝对路径，确认后控制中心和登录界面会使用新背景。^Enter an absolute path to a readable image. The Control Center and login screen will use it after confirmation.
 
 page|apps|应用^Apps
 h1|应用^Apps
@@ -53,16 +73,25 @@ value|本地时间^Local Time|@current_time
 h3|时区偏移^Time Zone Offset
 button|向东调整一小时^Move one hour east|@timezone|+1 小时^+1 Hour|timezone_plus
 button|向西调整一小时^Move one hour west|@timezone|-1 小时^-1 Hour|timezone_minus
+button|向东调整半小时^Move 30 minutes east|@timezone|+30 分钟^+30 Minutes|timezone_plus30
+button|向西调整半小时^Move 30 minutes west|@timezone|-30 分钟^-30 Minutes|timezone_minus30
 
 page|device|设备^Devices
 h1|设备^Devices
 text|管理输入设备及其他硬件相关选项。^Manage input devices and other hardware-related options.
 h2|鼠标^Mouse
 h3|滚轮^Scroll Wheel
-switch|控制中心滚轮反转^Reverse Control Center scrolling|反转本次控制中心会话的页面滚动方向^Reverse page scrolling for this Control Center session|@wheel_reverse|toggle_wheel_reverse
+switch|全局滚轮反转^Reverse scrolling|反转所有应用和窗口中的鼠标滚轮方向。^Reverse mouse wheel direction in all apps and windows.|@wheel_reverse|toggle_wheel_reverse
+input|指针速度 (%)^Pointer speed (%)|@mouse_pointer_speed|应用^Apply|apply_mouse_pointer_speed
+input|双击最大间隔 (ms)^Double-click interval (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
+text|默认 500 ms，范围 100–2000 ms。数值越大，两次点击允许的间隔越长。^Default: 500 ms. Range: 100–2000 ms. Larger values allow more time between clicks.
 divider
-h2|配置能力示例^Configuration Examples
-text|页面支持一级、二级、三级标题、正文、键值、右侧按钮、右侧输入框、开关、分隔线和动态列表。^Pages support headings, text, key-value rows, right-side buttons, inputs, switches, dividers, and dynamic lists.
+h2|键盘^Keyboard
+button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout
+input|重复率 (Hz)^Repeat rate (Hz)|@keyboard_repeat_rate|应用^Apply|apply_keyboard_repeat_rate
+input|重复延迟 (ms)^Repeat delay (ms)|@keyboard_repeat_delay|应用^Apply|apply_keyboard_repeat_delay
+input|长按判定时间 (ms)^Long-press time (ms)|@keyboard_long_press|应用^Apply|apply_keyboard_long_press
+text|默认使用美式键码表；布局和输入参数会保存到当前用户设置，并在下次登录时由内核恢复。^US key mapping is used by default. Layout and input values are saved for the current user and restored by the kernel at the next login.
 
 page|language|语言^Language
 h1|语言^Language

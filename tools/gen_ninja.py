@@ -628,6 +628,8 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "shell", shell_sources, "shell", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "login", login_sources, "login", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "dock", dock_sources, "dock", core_objs, liballoc, common_implicit))
+    targets.append(grouped_cpp_app(n, "snippingtool", ["snippingtool/snippingtool.cpp"], "snippingtool", core_objs, liballoc,
+                                   common_implicit))
     targets.append(grouped_cpp_app(n, "desktop", desktop_sources, "desktop", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
@@ -1231,7 +1233,7 @@ def main() -> None:
     # The provider kernel is always compiled with its headless/quiet feature switch.
     kernel_clear_run_define = " -DOPENXJ380CONFIG_CLEAR_RUN"
     n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define)
-    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + kernel_clear_run_define)
+    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP -DXJ380" + cpp_extra + kernel_clear_run_define)
     n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra)
     n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR -g -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar")
     n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./include -Wno-write-strings -MMD -MP")
@@ -1304,7 +1306,8 @@ def main() -> None:
     n.rule("objcopy_bin", "mkdir -p $$(dirname $out) && $objc -I binary -O elf64-x86-64 $bin_input $out", log_desc("OBJCOPY", "$bin_input"))
     n.rule(
         "kernel_link",
-        "$ld -z muldefs -T OpenXJ380/linker.ld --static --wrap=malloc --wrap=calloc --wrap=realloc --wrap=aligned_alloc "
+        "$ld -z muldefs -T OpenXJ380/linker.ld --static --wrap=malloc --wrap=calloc --wrap=free --wrap=realloc "
+        "--wrap=aligned_alloc "
         "-o $out $in",
         log_desc("LD", "$out"),
     )

@@ -1,3 +1,8 @@
+#if __has_include("../OpenXJ380/kernel/build_settings.h")
+#include "../OpenXJ380/kernel/build_settings.h"
+#elif __has_include("../../OpenXJ380/kernel/build_settings.h")
+#include "../../OpenXJ380/kernel/build_settings.h"
+#endif
 #include <global_color.h>
 #include <graphics/GOP.hpp>
 #include <graphics/components/button.h>
@@ -10,6 +15,8 @@
 #include <proto.hpp>
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
+#include <user/ctrlmenu.h>
+#include <user/settings.h>
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
@@ -17,12 +24,16 @@
 #include <efi/boot.h>
 #include <dlinker.h>
 #include <power.h>
+#include <cpu/lock.h>
 
 mouse_dec ms_dec;
 int       mouse_x = 0;
 int       mouse_y = 0;
 int       tby;
 int       tbx;
+static uint8_t g_ps2_mouse_buttons = 0;
+static uint8_t g_usb_mouse_buttons = 0;
+static spin_t  g_mouse_button_lock = SPIN_INIT;
 
 extern char wbutton_close[18][33];
 extern char wbutton_little[18][33];
@@ -67,6 +78,11 @@ static const uint64_t WINDOW_MOVE_FRAME_INTERVAL_NS = 16666666ULL;
 static const uint64_t WINDOW_RESIZE_FRAME_INTERVAL_NS = 16666666ULL;
 static const uint32_t WINDOW_MIN_CONTENT_WIDTH = 80;
 static const uint32_t WINDOW_MIN_CONTENT_HEIGHT = 60;
+static volatile uint64_t g_mouse_pointer_speed_percent = 100;
+static volatile uint64_t g_mouse_double_click_speed_ms = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS;
+static int64_t g_mouse_scale_remainder_x = 0;
+static int64_t g_mouse_scale_remainder_y = 0;
+static spin_t g_mouse_scale_lock = SPIN_INIT;
 
 enum WindowSnapPreviewKind
 {
@@ -117,6 +133,40 @@ static inline int rect_max_int(int a, int b)
 static inline int abs_int(int value)
 {
     return value < 0 ? -value : value;
+}
+
+static int mouse_scale_delta_locked(int value, int64_t *remainder)
+{
+    uint64_t speed = __atomic_load_n(&g_mouse_pointer_speed_percent, __ATOMIC_RELAXED);
+    if (speed < 10) speed = 10;
+    if (speed > 400) speed = 400;
+    int64_t scaled = (int64_t)value * (int64_t)speed + (remainder != NULL ? *remainder : 0);
+    int64_t result = scaled / 100;
+    if (remainder != NULL) *remainder = scaled - result * 100;
+    return (int)result;
+}
+
+static int mouse_scale_delta(int value, int64_t *remainder)
+{
+    spin_lock(&g_mouse_scale_lock);
+    int result = mouse_scale_delta_locked(value, remainder);
+    spin_unlock(&g_mouse_scale_lock);
+    return result;
+}
+
+static void mouse_update_button_source(uint8_t *source_buttons, uint8_t buttons)
+{
+    if (source_buttons == NULL) return;
+
+    spin_lock(&g_mouse_button_lock);
+    uint8_t old_buttons = (uint8_t)ms_dec.btn & 0x07U;
+    *source_buttons = buttons & 0x07U;
+    uint8_t new_buttons = (uint8_t)(g_ps2_mouse_buttons | g_usb_mouse_buttons) & 0x07U;
+    ms_dec.btn = new_buttons;
+    uint8_t changed = old_buttons ^ new_buttons;
+    __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & new_buttons), __ATOMIC_RELEASE);
+    __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_buttons), __ATOMIC_RELEASE);
+    spin_unlock(&g_mouse_button_lock);
 }
 
 static inline uint64_t rect_area_int(int x1, int y1, int x2, int y2)
@@ -287,8 +337,8 @@ static bool apply_pending_window_move(bool force)
         return false;
     }
 
-    ms_dec.sht_now->bx = next_x;
-    ms_dec.sht_now->by = next_y;
+    setBX(sht_img, ms_dec.sht_now, next_x);
+    setBY(sht_img, ms_dec.sht_now, next_y);
     refresh_two_rects_deferred_or_now(sht_img, ms_dec.sht_now->bx, ms_dec.sht_now->by,
                                       ms_dec.sht_now->bx + ms_dec.sht_now->width,
                                       ms_dec.sht_now->by + ms_dec.sht_now->height,
@@ -793,6 +843,7 @@ static bool send_desktop_mouse_message(uint64_t type, uint64_t x, uint64_t y)
 static bool g_desktop_context_menu_open = false;
 static bool g_desktop_left_pressed = false;
 static bool g_desktop_left_dragged = false;
+static bool g_desktop_middle_pressed = false;
 static int  g_desktop_press_x = 0;
 static int  g_desktop_press_y = 0;
 
@@ -969,9 +1020,79 @@ static void process_left_button_down(int x, int y)
             close_window_and_task(xwmii, sht_img, launcher_window);
             ms_dec.sht_now = NULL;
         }
-        activate_window_at(x, y);
+        if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
     }
     ms_dec.left = true;
+}
+
+static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, int y)
+{
+    if (window == NULL || window->w_sheet == NULL) return false;
+    if (x < window->w_sheet->bx + 12 || y < window->w_sheet->by + 27 ||
+        x > window->w_sheet->bx + window->w_sheet->width - 12 ||
+        y > window->w_sheet->by + window->w_sheet->height - 20)
+        return false;
+
+    if (window->type == XWIN_NORMAL)
+    {
+        do_message(type, x - window->w_sheet->bx - 12, y - window->w_sheet->by - 27, window->WinMPf,
+                   window->w_task);
+    }
+    else
+    {
+        do_message(type, x - window->w_sheet->bx, y - window->w_sheet->by, window->WinMPf, window->w_task);
+    }
+    return true;
+}
+
+static void process_left_button_press(int x, int y)
+{
+    process_left_button_down(x, y);
+
+    g_desktop_left_pressed = desktop_mouse_area_at(x, y);
+    g_desktop_left_dragged = false;
+    if (g_desktop_left_pressed)
+    {
+        g_desktop_press_x = x;
+        g_desktop_press_y = y;
+        send_desktop_mouse_message(MSG_LBUTTON_PRESS, x, y);
+    }
+
+    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (current_window != NULL && current_window->w_sheet != NULL)
+    {
+        send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y);
+        process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
+                                            y - current_window->w_sheet->by);
+    }
+}
+
+static void process_right_button_press(int x, int y)
+{
+    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+    ms_dec.right = true;
+
+    if (desktop_mouse_area_at(x, y))
+    {
+        send_desktop_mouse_message(MSG_RBUTTON_PRESS, x, y);
+        return;
+    }
+
+    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_RBUTTON_PRESS, x, y);
+}
+
+static void process_middle_button_press(int x, int y)
+{
+    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+    ms_dec.center = true;
+    g_desktop_middle_pressed = desktop_mouse_area_at(x, y);
+    if (g_desktop_middle_pressed)
+    {
+        send_desktop_mouse_message(MSG_MBUTTON_PRESS, x, y);
+        return;
+    }
+
+    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON_PRESS, x, y);
 }
 
 static void process_window_resize_drag()
@@ -1053,29 +1174,14 @@ void process_mouse_button()
     if ((pending_down & 0x01) && !left_down_after_up)
     {
         // 左键按下
-        process_left_button_down(tbx, tby);
-
-        g_desktop_left_pressed = desktop_mouse_area_at(tbx, tby);
-        g_desktop_left_dragged = false;
-        if (g_desktop_left_pressed)
-        {
-            g_desktop_press_x = tbx;
-            g_desktop_press_y = tby;
-            send_desktop_mouse_message(MSG_LBUTTONDOWN, tbx, tby);
-        }
-
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (current_window != NULL && current_window->w_sheet != NULL)
-        {
-            process_scroll_bar_mouse_down_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                tby - current_window->w_sheet->by);
-        }
+        process_left_button_press(tbx, tby);
     }
     if ((pending_up & 0x01) && ms_dec.left)
     {
-        if (g_desktop_left_pressed)
+        bool desktop_left_release = g_desktop_left_pressed;
+        if (desktop_left_release)
         {
-            send_desktop_mouse_message(MSG_LBUTTONUP, tbx, tby);
+            send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
             g_desktop_left_pressed = false;
         }
         bool was_resizing = ms_dec.win_resize_lock;
@@ -1084,7 +1190,7 @@ void process_mouse_button()
         bool window_release_consumed = window_drag_suppressed;
         if (g_desktop_context_menu_open)
         {
-            send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
+            if (!desktop_left_release) send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
             g_desktop_context_menu_open = false;
             window_release_consumed = true;
         }
@@ -1097,10 +1203,11 @@ void process_mouse_button()
             process_window_resize_drag();
             apply_pending_window_resize(true);
         }
-        tm time;
-        time_read(&time);
-        uint64_t click_time = mktime(&time);
-        if (ms_dec.first_click && click_time - ms_dec.click_time < 2)
+        uint64_t click_time = nanoTime();
+        uint64_t double_click_ns =
+            __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED) * 1000000ULL;
+        if (ms_dec.first_click && click_time >= ms_dec.click_time &&
+            click_time - ms_dec.click_time <= double_click_ns)
         {
             ms_dec.first_click  = false;
             ms_dec.double_click = true;
@@ -1115,6 +1222,11 @@ void process_mouse_button()
             ms_dec.first_click = false;
             ms_dec.double_click = false;
             g_desktop_left_dragged = false;
+        }
+        else if (desktop_left_release)
+        {
+            ms_dec.first_click = false;
+            ms_dec.double_click = false;
         }
 
         WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
@@ -1224,9 +1336,9 @@ void process_mouse_button()
         ms_dec.resize_edges = 0;
         update_hover_resize_cursor();
     }
-    if (left_down_after_up) { process_left_button_down(tbx, tby); }
+    if (left_down_after_up) { process_left_button_press(tbx, tby); }
 
-    if ((pending_down & 0x02) && !right_down_after_up) { ms_dec.right = true; }
+    if ((pending_down & 0x02) && !right_down_after_up) { process_right_button_press(tbx, tby); }
     if ((pending_up & 0x02) && ms_dec.right)
     {
         bool handled_right = false;
@@ -1245,28 +1357,8 @@ void process_mouse_button()
         if (!handled_right && current_window != NULL)
         {
             g_desktop_context_menu_open = false;
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
-            }
-            else
+            if (send_window_mouse_message(current_window, MSG_RBUTTON, tbx, tby))
             {
-                if (current_window->type == XWIN_NORMAL)
-                {
-                    do_message(MSG_RBUTTON, tbx - current_window->w_sheet->bx - 12,
-                               tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                               current_window->w_task);
-                }
-                else
-                {
-                    do_message(MSG_RBUTTON, tbx - current_window->w_sheet->bx,
-                               tby - current_window->w_sheet->by, current_window->WinMPf,
-                               current_window->w_task);
-                }
                 close_menu(current_window, tbx, tby);
                 delete_logo_menu();
                 process_right_button_click_event(current_window, tbx, tby);
@@ -1280,42 +1372,24 @@ void process_mouse_button()
 
         ms_dec.right = false;
     }
-    if (right_down_after_up) { ms_dec.right = true; }
+    if (right_down_after_up) { process_right_button_press(tbx, tby); }
 
-    if ((pending_down & 0x04) && !center_down_after_up) { ms_dec.center = true; }
+    if ((pending_down & 0x04) && !center_down_after_up) { process_middle_button_press(tbx, tby); }
     if ((pending_up & 0x04) && ms_dec.center)
     {
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (current_window != NULL)
+        if (g_desktop_middle_pressed)
         {
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
-            }
-            else
-            {
-                if (current_window->type == XWIN_NORMAL)
-                {
-                    do_message(MSG_MBUTTON, tbx - current_window->w_sheet->bx - 12,
-                               tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                               current_window->w_task);
-                }
-                else
-                {
-                    do_message(MSG_MBUTTON, tbx - current_window->w_sheet->bx,
-                               tby - current_window->w_sheet->by, current_window->WinMPf,
-                               current_window->w_task);
-                }
-            }
+            send_desktop_mouse_message(MSG_MBUTTON, tbx, tby);
+            g_desktop_middle_pressed = false;
+        }
+        else
+        {
+            send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON, tbx, tby);
         }
 
         ms_dec.center = false;
     }
-    if (center_down_after_up) { ms_dec.center = true; }
+    if (center_down_after_up) { process_middle_button_press(tbx, tby); }
 
     if (mouse_moved && mouse_ct_sheet_img != NULL)
     {
@@ -1418,6 +1492,10 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 
 void process_mouse_info()
 {
+#if CONFIG_KERNEL_DEBUG_MOUSE_LOOP
+    static uint64_t last_mouse_trace_ns = 0;
+    static uint8_t last_trace_buttons = 0;
+#endif
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
@@ -1459,7 +1537,7 @@ void process_mouse_info()
             if (click_x > 24 && click_y > sht_img->scry - 24 - 63 && click_x < 24 + 84)
             {
                 handled = send_dock_mouse_message(MSG_LBUTTON, click_x, click_y);
-                if (!handled) create_user_process_from_file((char *)"/apps/system/ctrlmenu.elf", NULL, NULL);
+                if (!handled) xj380_launch_control_center(NULL, NULL);
                 handled = true;
             }
             else if (click_x > 132 && click_y > sht_img->scry - 24 - 63)
@@ -1515,6 +1593,8 @@ void process_mouse_info()
         delete_logo_menu();
         ms_dec.left_release_window  = NULL;
         ms_dec.left_release_pending = false;
+        write_serial_fmt("mouse: click release pos=%d,%d handled=%d window=%p\n",
+                         click_x, click_y, handled ? 1 : 0, (void *)current_window);
     }
 
     if (!consumed_left_click && ms_dec.left)
@@ -1575,17 +1655,7 @@ void process_mouse_info()
                 }
             }
             SHEET *hover_sheet = found_sheetmb(sht_img, mouse_x, mouse_y);
-            if (hover_sheet == NULL)
-            {
-                // 点在了桌面或快捷栏上
-                // do nothing
-                if (ms_dec.double_click)
-                {
-                    ms_dec.double_click = false;
-                    send_desktop_mouse_message(MSG_LBUTTON, tbx, tby);
-                }
-            }
-            else
+            if (hover_sheet != NULL)
             {
                 SHEET *active_sheet = get_sheet(sht_img, hover_sheet);
                 if (!sheet_contains(sht_img, active_sheet)) return;
@@ -1613,6 +1683,19 @@ void process_mouse_info()
             apply_pending_window_move(false);
         }
     }
+
+#if CONFIG_KERNEL_DEBUG_MOUSE_LOOP
+    uint64_t now = nanoTime();
+    uint8_t buttons = (uint8_t)ms_dec.btn;
+    if (now - last_mouse_trace_ns >= 1000000000ULL &&
+        (buttons != last_trace_buttons || ms_dec.left_release_pending))
+    {
+        write_serial_fmt("mouse: loop pos=%d,%d btn=0x%x pending=%d,%d\n",
+                         tbx, tby, buttons, ms_dec.pending_btn_down, ms_dec.pending_btn_up);
+        last_mouse_trace_ns = now;
+        last_trace_buttons = buttons;
+    }
+#endif
 }
 
 bool mousedecode(uint8_t data)
@@ -1641,17 +1724,15 @@ bool mousedecode(uint8_t data)
     {
         ms_dec.buf[2] = data;
         ms_dec.phase  = 1;
-        int old_btn   = ms_dec.btn;
-        ms_dec.btn    = ms_dec.buf[0] & 0x07;
-        int changed   = old_btn ^ ms_dec.btn;
-        __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & ms_dec.btn), __ATOMIC_RELEASE);
-        __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_btn), __ATOMIC_RELEASE);
+        mouse_update_button_source(&g_ps2_mouse_buttons, ms_dec.buf[0] & 0x07);
         ms_dec.x      = ms_dec.buf[1];
         ms_dec.y      = ms_dec.buf[2];
 
         if ((ms_dec.buf[0] & 0x10) != 0) ms_dec.x |= 0xffffff00;
         if ((ms_dec.buf[0] & 0x20) != 0) ms_dec.y |= 0xffffff00;
         ms_dec.y = -ms_dec.y;
+        ms_dec.x = mouse_scale_delta(ms_dec.x, &g_mouse_scale_remainder_x);
+        ms_dec.y = mouse_scale_delta(ms_dec.y, &g_mouse_scale_remainder_y);
         if (type == OnlyScroll || type == FiveButton)
         {
             ms_dec.phase = 4;
@@ -1675,7 +1756,7 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
-        ms_dec.scroll = -wheel_delta;
+        ms_dec.scroll = mouse_transform_wheel_delta(-wheel_delta);
         // 更新鼠标位置
         mouse_x += ms_dec.x;
         mouse_y += ms_dec.y;
@@ -1752,14 +1833,12 @@ int get_mouse_scroll()
 
 extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
-    int old_btn = ms_dec.btn;
-    ms_dec.btn = buttons & 0x07;
-    int changed = old_btn ^ ms_dec.btn;
-    __atomic_fetch_or(&ms_dec.pending_btn_down, (uint8_t)(changed & ms_dec.btn), __ATOMIC_RELEASE);
-    __atomic_fetch_or(&ms_dec.pending_btn_up, (uint8_t)(changed & old_btn), __ATOMIC_RELEASE);
+    dx = mouse_scale_delta(dx, &g_mouse_scale_remainder_x);
+    dy = mouse_scale_delta(dy, &g_mouse_scale_remainder_y);
+    mouse_update_button_source(&g_usb_mouse_buttons, buttons);
     ms_dec.x   = dx;
     ms_dec.y   = dy;
-    ms_dec.scroll += wheel;
+    ms_dec.scroll += mouse_transform_wheel_delta(wheel);
 
     mouse_x += dx;
     mouse_y += dy;
@@ -1772,13 +1851,37 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
     ms_dec.need_flush = true;
 }
 
+extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms)
+{
+    if (pointer_speed_percent < 10) pointer_speed_percent = 10;
+    if (pointer_speed_percent > 400) pointer_speed_percent = 400;
+    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    __atomic_store_n(&g_mouse_pointer_speed_percent, pointer_speed_percent, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mouse_double_click_speed_ms, double_click_ms, __ATOMIC_RELAXED);
+    spin_lock(&g_mouse_scale_lock);
+    g_mouse_scale_remainder_x = 0;
+    g_mouse_scale_remainder_y = 0;
+    spin_unlock(&g_mouse_scale_lock);
+}
+
+extern "C" uint64_t mouse_get_pointer_speed_percent()
+{
+    return __atomic_load_n(&g_mouse_pointer_speed_percent, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t mouse_get_double_click_speed_ms()
+{
+    return __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED);
+}
+
 EXPORT_SYMBOL(mouse_inject_report);
 
 static bool send_command(uint8_t value)
 {
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PS2_CMD_PORT, KB_SEND2MOUSE);
-    wait_ps2_write();
+    if (!wait_ps2_write()) return false;
     outb(PS2_DATA_PORT, value);
     return inb(PS2_DATA_PORT) != 0xfa;
 }
@@ -1829,7 +1932,7 @@ static MouseType get_mouse_type()
     send_command(80);
 
     send_command(0xf2);
-    wait_ps2_read();
+    if (!wait_ps2_read()) return Standard;
     uint8_t type0 = inb(PS2_DATA_PORT);
     return type0 == 0x3 ? OnlyScroll : (type0 == 0x4 ? FiveButton : Standard);
 }
@@ -1964,6 +2067,9 @@ void mouse_init()
     mouse_y              = (get_ver() - 28 - 29) / 2;
     // 所有初始化命令的 ACK 都已经在 mouse_init() 内同步读走了，
     // 这里应当直接进入首字节等待状态，否则运行期数据包会被一直丢掉。
+    g_ps2_mouse_buttons = 0;
+    g_usb_mouse_buttons = 0;
+    spin_init(&g_mouse_button_lock);
     ms_dec.phase         = 1;
     ms_dec.win_move_lock = false;
     ms_dec.win_resize_lock = false;

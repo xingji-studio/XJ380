@@ -68,6 +68,11 @@ XJ380/
 - `.clangd` files are generated from `.clangd_template` with `ninja gen.clangd`; boot has its own template.
 - Treat `third_party/**`, `user/browser/third_party/**`, `kmod/netserver/lwip/**`, and `frameworks/StardustUI/**` as external unless deliberately syncing/updating integration.
 - Keep mandatory core-kernel code in `kernel/`; built-in drivers in `driver/`; loadable modules in `kmod/`.
+- Scheduler/allocator/GUI locking invariants are documented in `OpenXJ380/docs/SCHEDULER_AND_LOCKING.md`; read it before changing scheduler state, liballoc wrappers, exec/IPC publication, or sheet composition.
+- Never merge the global boot scheduler gate with per-CPU nested preemption depth. Preserve the fixed `PROCESSOR_INFO` offsets consumed by `OpenXJ380/kernel/intr/handler.S`.
+- Do not allocate, free, decode, render, call VFS, wait/yield, or take a blocking mutex under sheet/dock spin locks or while scheduling is disabled.
+- Keep all five allocator `--wrap` flags synchronized in both Ninja generators; all normal kernel/module allocator calls must resolve through the IRQ-saving wrappers.
+- Do not impose single-instance or launch-rate limits on user applications to mask kernel scheduling or locking failures. GUI login and normal app launching are regression requirements.
 - User app link rules depend on the generated Ninja XAPI runtime objects under `out/xapi/`.
 
 ## ANTI-PATTERNS (THIS PROJECT)

@@ -65,9 +65,10 @@ void draw_text(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title
 void draw_textl(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
                 SHEET_BUFFER color, uint32_t *i_width);
 void draw_text_sw(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
-                  SHEET_BUFFER color);
+                  SHEET_BUFFER color, uint32_t *i_width);
 void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls);
 void delete_process_windows(XWM_INFO *xwmi, SHEET_INFO *sht, pcb_t process);
+void abort_window_creation_for_process(pcb_t process);
 bool window_contains(XWM_INFO *xwmi, WINDOWLS *windowls);
 WINDOWLS *sht_found_win(XWM_INFO *xwmi, SHEET_INFO *sht, SHEET *csheet);
 WINDOWLS *sht_found_win_by_type(XWM_INFO *xwmi, SHEET_INFO *sht, SHEET *csheet, uint64_t type);

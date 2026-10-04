@@ -31,6 +31,7 @@ uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t
 void unregister_text_input_box_components(SHEET *sheet);
 bool unregister_text_input_box_component(uint64_t id);
 bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size);
+void redraw_text_input_box_components(SHEET *sheet);
 void process_text_input_box_click_event(SHEET *current_sht, int x, int y);
 bool process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uint8_t value);
 void put_text_input_box_theme(WINDOWLS *windowls, int x, int y);

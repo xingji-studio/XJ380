@@ -18,7 +18,8 @@
     "special/boot_image.cpp",
     "special/xfile.cpp",
     "special/xtui.cpp",
-    "special/xinstaller.cpp"
+    "special/xinstaller.cpp",
+    "special/serial_overlay.cpp"
   ],
   "product_sources": [
     "driver/fbdev.cpp",

@@ -74,4 +74,9 @@ typedef enum mouse_type {
 
 #    define KB_EN_MOUSE_INTFACE 0xa8
 
+extern "C" int mouse_transform_wheel_delta(int wheel);
+extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms);
+extern "C" uint64_t mouse_get_pointer_speed_percent();
+extern "C" uint64_t mouse_get_double_click_speed_ms();
+
 #endif

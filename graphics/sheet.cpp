@@ -35,6 +35,7 @@ typedef struct
 static spin_t               g_sheet_damage_lock = SPIN_INIT;
 static volatile long        g_sheet_flush_busy  = 0;
 static spin_t               g_sheet_manager_lock = SPIN_INIT;
+static volatile uint64_t     g_sheet_generation = 0;
 static SheetDamageQueueState g_sheet_damage_queue = {NULL, {}, 0, false};
 static SheetDamageStats      g_sheet_damage_stats = {};
 static uint64_t              g_sheet_next_frame_ns = 0;
@@ -47,6 +48,13 @@ void lock_sheet_manager()
 void unlock_sheet_manager()
 {
     spin_unlock(&g_sheet_manager_lock);
+}
+
+void sheet_manager_note_mutation()
+{
+    // Snapshot composition uses this generation to reject metadata captured
+    // across a sheet create/delete/reorder/move/resize transaction.
+    __atomic_add_fetch(&g_sheet_generation, 1ULL, __ATOMIC_RELEASE);
 }
 
 static void keep_mouse_sheet_on_top_locked(SHEET_INFO *sht, SHEET *new_sheet)
@@ -524,6 +532,7 @@ bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
     }
     // write_serial_fmt("Sheet Create Success. SheetID: %d\n", *ct_sheet);
     keep_mouse_sheet_on_top_locked(sht, new_sheet);
+    sheet_manager_note_mutation();
     SheetIsCreating = false;
     unlock_sheet_manager();
     return *sheet != NULL;
@@ -672,7 +681,13 @@ SHEET *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y)
 void change_sheet_type(SHEET_INFO *sht, SHEET *csheet, uint32_t new_type)
 {
     if (!csheet) return;
-    csheet->type = new_type;
+    lock_sheet_manager();
+    if (csheet->type != new_type)
+    {
+        csheet->type = new_type;
+        sheet_manager_note_mutation();
+    }
+    unlock_sheet_manager();
 }
 
 SHEET *get_sheet(SHEET_INFO *sht, SHEET *csheet)
@@ -696,13 +711,25 @@ bool sheet_contains(SHEET_INFO *sht, SHEET *csheet)
 void setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
     if (!csheet) return;
-    csheet->bx = num;
+    lock_sheet_manager();
+    if (csheet->bx != (int)num)
+    {
+        csheet->bx = num;
+        sheet_manager_note_mutation();
+    }
+    unlock_sheet_manager();
 }
 
 void setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
     if (!csheet) return;
-    csheet->by = num;
+    lock_sheet_manager();
+    if (csheet->by != (int)num)
+    {
+        csheet->by = num;
+        sheet_manager_note_mutation();
+    }
+    unlock_sheet_manager();
 }
 
 void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
@@ -729,6 +756,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
     free((void *)(csheet));
     sht->sheet_num--;
 
+    sheet_manager_note_mutation();
     SheetIsCreating = false;
     unlock_sheet_manager();
 }
@@ -771,6 +799,7 @@ void lift_sheet(SHEET_INFO *sht, SHEET *csheet)
     target->next  = csheet;
     csheet->front = target;
 
+    sheet_manager_note_mutation();
     SheetIsCreating = false;
     unlock_sheet_manager();
 }
@@ -796,12 +825,163 @@ static bool clip_refresh_region(SHEET_INFO *sht, int *bex1, int *bey1, int *bex2
     return true;
 }
 
+static bool checked_size_mul(size_t a, size_t b, size_t *result)
+{
+    if (result == NULL) return false;
+    if (a != 0 && b > (size_t)-1 / a) return false;
+    *result = a * b;
+    return true;
+}
+
+static bool checked_size_add(size_t a, size_t b, size_t *result)
+{
+    if (result == NULL) return false;
+    if (b > (size_t)-1 - a) return false;
+    *result = a + b;
+    return true;
+}
+
+struct compose_entry
+{
+    int bx;
+    int by;
+    uint32_t width;
+    uint32_t height;
+    uint32_t type;
+    int copy_x;
+    int copy_y;
+    int copy_width;
+    int copy_height;
+    SHEET_BUFFER *buffer;
+};
+
+static bool get_sheet_damage_intersection(const SHEET *st, int bex1, int bey1, int bex2, int bey2,
+                                          int *vx0, int *vy0, int *vx1, int *vy1)
+{
+    if (st == NULL || vx0 == NULL || vy0 == NULL || vx1 == NULL || vy1 == NULL) return false;
+
+    *vx0 = bex1 > st->bx ? bex1 : st->bx;
+    *vy0 = bey1 > st->by ? bey1 : st->by;
+    *vx1 = bex2 < st->bx + (int)st->width ? bex2 : st->bx + (int)st->width;
+    *vy1 = bey2 < st->by + (int)st->height ? bey2 : st->by + (int)st->height;
+    return *vx0 < *vx1 && *vy0 < *vy1;
+}
+
+static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
+                                          size_t *entry_count, size_t *pixel_bytes, uint64_t *generation)
+{
+    if (sht == NULL || entry_count == NULL || pixel_bytes == NULL || generation == NULL) return false;
+
+    *entry_count = 0;
+    *pixel_bytes = 0;
+
+    lock_sheet_manager();
+    *generation = __atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE);
+
+    for (SHEET *st = sht->start; st != NULL; st = st->next)
+    {
+        int vx0;
+        int vy0;
+        int vx1;
+        int vy1;
+        if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
+            !is_valid_sheet_buffer(st->buffer))
+        {
+            continue;
+        }
+
+        size_t copy_pixels;
+        size_t copy_bytes;
+        if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
+            !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
+            !checked_size_add(*pixel_bytes, copy_bytes, pixel_bytes) ||
+            !checked_size_add(*entry_count, 1, entry_count))
+        {
+            unlock_sheet_manager();
+            return false;
+        }
+    }
+
+    unlock_sheet_manager();
+    return true;
+}
+
+static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
+                                   uint64_t expected_generation, compose_entry *entries, size_t expected_entries,
+                                   SHEET_BUFFER *pixels, size_t expected_pixel_bytes, size_t *captured_entries)
+{
+    if (sht == NULL || captured_entries == NULL) return false;
+
+    *captured_entries = 0;
+    lock_sheet_manager();
+
+    // Copy pixels while the manager lock pins the sheet and backing buffer,
+    // but never allocate, decode images, or perform composition under it.
+    if (__atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE) != expected_generation)
+    {
+        unlock_sheet_manager();
+        return false;
+    }
+
+    size_t pixel_offset = 0;
+    size_t entry_index = 0;
+    bool valid = true;
+    for (SHEET *st = sht->start; st != NULL; st = st->next)
+    {
+        int vx0;
+        int vy0;
+        int vx1;
+        int vy1;
+        if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
+            !is_valid_sheet_buffer(st->buffer))
+        {
+            continue;
+        }
+
+        size_t copy_pixels;
+        size_t copy_bytes;
+        if (entry_index >= expected_entries ||
+            !checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
+            !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
+            pixel_offset > expected_pixel_bytes || copy_bytes > expected_pixel_bytes - pixel_offset)
+        {
+            valid = false;
+            break;
+        }
+
+        int copy_x = vx0 - st->bx;
+        int copy_y = vy0 - st->by;
+        int copy_width = vx1 - vx0;
+        int copy_height = vy1 - vy0;
+        SHEET_BUFFER *copy = pixels + pixel_offset / sizeof(SHEET_BUFFER);
+        SHEET_BUFFER *source = (SHEET_BUFFER *)st->buffer;
+        for (int row = 0; row < copy_height; row++)
+        {
+            memcpy(copy + (size_t)row * copy_width,
+                   source + (size_t)(copy_y + row) * st->width + copy_x,
+                   (size_t)copy_width * sizeof(SHEET_BUFFER));
+        }
+
+        entries[entry_index++] = {
+            st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height, copy};
+        pixel_offset += copy_bytes;
+    }
+
+    if (__atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE) != expected_generation ||
+        entry_index != expected_entries || pixel_offset != expected_pixel_bytes)
+    {
+        valid = false;
+    }
+
+    if (valid) *captured_entries = entry_index;
+    unlock_sheet_manager();
+    return valid;
+}
+
 static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
 {
     uint64_t flush_start_ns = nanoTime();
-    lock_sheet_manager();
     SheetIsRefreshing = true;
-
     SHEET_BUFFER *temp_buf_base = (SHEET_BUFFER *)sht->temp_buffer;
     uint8_t *temp_peek_sign = sht->foxland.peek_sign;
     bool foxland_enabled = sht->foxland.enabled && temp_peek_sign != NULL && sht->foxland.fl_peek_buffer != NULL;
@@ -809,119 +989,170 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     int refresh_width = bex2 - bex1;
     size_t refresh_row_bytes = (size_t)refresh_width * sizeof(SHEET_BUFFER);
 
-    for (int y = bey1; y < bey2; y++) {
-        int offset = y * sht->scrx + bex1;
-        memset(&temp_buf_base[offset], 0, refresh_row_bytes);
-        if (foxland_enabled) {
-            memset(&temp_peek_sign[offset], 0, (size_t)refresh_width);
+    compose_entry *entries = NULL;
+    SHEET_BUFFER *snapshot_pixels = NULL;
+    size_t entry_count = 0;
+    bool snapshot_ready = false;
+    constexpr int kSnapshotAttempts = 3;
+
+    for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
+    {
+        size_t planned_entries = 0;
+        size_t planned_pixel_bytes = 0;
+        uint64_t generation = 0;
+        if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries,
+                                           &planned_pixel_bytes, &generation))
+        {
+            write_serial_string("Sheet snapshot size calculation overflowed.\n");
+            break;
+        }
+
+        size_t entries_bytes = 0;
+        if (!checked_size_mul(planned_entries, sizeof(compose_entry), &entries_bytes))
+        {
+            write_serial_string("Sheet snapshot entry allocation size overflowed.\n");
+            break;
+        }
+
+        compose_entry *new_entries = entries_bytes == 0 ? NULL : (compose_entry *)malloc(entries_bytes);
+        SHEET_BUFFER *new_pixels =
+            planned_pixel_bytes == 0 ? NULL : (SHEET_BUFFER *)malloc(planned_pixel_bytes);
+        if ((entries_bytes != 0 && new_entries == NULL) || (planned_pixel_bytes != 0 && new_pixels == NULL))
+        {
+            free(new_entries);
+            free(new_pixels);
+            write_serial_string("Sheet snapshot allocation failed.\n");
+            break;
+        }
+
+        size_t captured_entries = 0;
+        if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, new_entries, planned_entries,
+                                   new_pixels, planned_pixel_bytes, &captured_entries))
+        {
+            entries = new_entries;
+            snapshot_pixels = new_pixels;
+            entry_count = captured_entries;
+            snapshot_ready = true;
+        }
+        else
+        {
+            free(new_entries);
+            free(new_pixels);
         }
     }
 
-    for (SHEET *st = sht->start; st != nullptr; st = st->next) {
-        int vx0 = (bex1 > (int)st->bx) ? bex1 : (int)st->bx;
-        int vy0 = (bey1 > (int)st->by) ? bey1 : (int)st->by;
-        int vx1 = (bex2 < (int)(st->bx + st->width)) ? bex2 : (int)(st->bx + st->width);
-        int vy1 = (bey2 < (int)(st->by + st->height)) ? bey2 : (int)(st->by + st->height);
+    if (!snapshot_ready)
+    {
+        write_serial_string("Sheet snapshot was invalidated before capture.\n");
+        SheetIsRefreshing = false;
+        refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+        return;
+    }
 
-        if (vx0 >= vx1 || vy0 >= vy1 || !is_valid_sheet_buffer(st->buffer)) {
-            continue;
-        }
+    for (int y = bey1; y < bey2; y++)
+    {
+        int offset = y * sht->scrx + bex1;
+        memset(&temp_buf_base[offset], 0, refresh_row_bytes);
+        if (foxland_enabled) memset(&temp_peek_sign[offset], 0, (size_t)refresh_width);
+    }
 
-        SHEET_BUFFER *st_buf = (SHEET_BUFFER *)st->buffer;
+    for (size_t entry_i = 0; entry_i < entry_count; entry_i++)
+    {
+        compose_entry *entry = &entries[entry_i];
+        int vx0 = bex1 > entry->bx ? bex1 : entry->bx;
+        int vy0 = bey1 > entry->by ? bey1 : entry->by;
+        int vx1 = bex2 < entry->bx + (int)entry->width ? bex2 : entry->bx + (int)entry->width;
+        int vy1 = bey2 < entry->by + (int)entry->height ? bey2 : entry->by + (int)entry->height;
+        if (vx0 >= vx1 || vy0 >= vy1) continue;
+
+        SHEET_BUFFER *st_buf = entry->buffer;
         int width = vx1 - vx0;
-        
-        for (int y = vy0; y < vy1; y++) {
+        for (int y = vy0; y < vy1; y++)
+        {
             int screen_off = y * sht->scrx + vx0;
-            int st_off = (y - st->by) * st->width + (vx0 - st->bx);
-            
+            int st_off = (y - vy0) * entry->copy_width + (vx0 - (entry->bx + entry->copy_x));
             SHEET_BUFFER *p_dst = &temp_buf_base[screen_off];
             SHEET_BUFFER *p_src = &st_buf[st_off];
             uint8_t *p_sign = foxland_enabled ? &temp_peek_sign[screen_off] : NULL;
 
-            for (int x = 0; x < width; ) {
+            for (int x = 0; x < width;)
+            {
                 uint8_t alpha = p_src[x].a;
-                if (alpha == 0) {
-                    int run = 1;
-                    while (x + run < width && p_src[x + run].a == 0) {
-                        run++;
-                    }
-                    x += run;
-                    continue;
-                }
-
-                if (alpha == 255) {
-                    int run = 1;
-                    while (x + run < width && p_src[x + run].a == 255) {
-                        run++;
-                    }
-                    memcpy(&p_dst[x], &p_src[x], (size_t)run * sizeof(SHEET_BUFFER));
-                    if (foxland_enabled) {
-                        memset(&p_sign[x], 0, (size_t)run);
-                    }
-                    x += run;
-                    continue;
-                }
-
+                if (alpha == 0)
                 {
-                    uint32_t inv_alpha = 255 - alpha;
+                    int run = 1;
+                    while (x + run < width && p_src[x + run].a == 0) run++;
+                    x += run;
+                    continue;
+                }
 
-                    p_dst[x].r = (p_src[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                    p_dst[x].g = (p_src[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                    p_dst[x].b = (p_src[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
+                if (alpha == 255)
+                {
+                    int run = 1;
+                    while (x + run < width && p_src[x + run].a == 255) run++;
+                    memcpy(&p_dst[x], &p_src[x], (size_t)run * sizeof(SHEET_BUFFER));
+                    if (foxland_enabled) memset(&p_sign[x], 0, (size_t)run);
+                    x += run;
+                    continue;
+                }
 
-                    if (foxland_enabled && st->type != FixedSheetType)
-                    {
-                        p_sign[x] = 1;
-                        need_peek_overlay = true;
-                    }
+                uint32_t inv_alpha = 255 - alpha;
+                p_dst[x].r = (p_src[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
+                p_dst[x].g = (p_src[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
+                p_dst[x].b = (p_src[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
+                if (foxland_enabled && entry->type != FixedSheetType)
+                {
+                    p_sign[x] = 1;
+                    need_peek_overlay = true;
                 }
                 x++;
             }
         }
     }
 
-    if (need_peek_overlay && foxland_enabled) {
+    if (need_peek_overlay && foxland_enabled)
+    {
         SHEET_BUFFER *temp_peek = (SHEET_BUFFER *)sht->foxland.fl_peek_buffer;
         int peek_width = bex2 - bex1;
-
-        for (int y = bey1; y < bey2; y++) {
+        for (int y = bey1; y < bey2; y++)
+        {
             int offset = y * sht->scrx + bex1;
             SHEET_BUFFER *p_dst = &temp_buf_base[offset];
             uint8_t *p_sign = &temp_peek_sign[offset];
             SHEET_BUFFER *p_peek = &temp_peek[offset];
-
-            for (int x = 0; x < peek_width; x++) {
-                if (p_sign[x] == 1) {
-                    uint32_t alpha = p_peek[x].a;
-                    uint32_t inv_alpha = 255 - alpha;
-                    p_dst[x].r = (p_peek[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                    p_dst[x].g = (p_peek[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                    p_dst[x].b = (p_peek[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
-                    p_sign[x] = 0;
-                }
+            for (int x = 0; x < peek_width; x++)
+            {
+                if (p_sign[x] != 1) continue;
+                uint32_t alpha = p_peek[x].a;
+                uint32_t inv_alpha = 255 - alpha;
+                p_dst[x].r = (p_peek[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
+                p_dst[x].g = (p_peek[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
+                p_dst[x].b = (p_peek[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
+                p_sign[x] = 0;
             }
         }
     }
 
-    // 写入后备 framebuffer，帧调度器统一 present 到 GOP。
     uint8_t *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
     uint32_t pixels_per_scan_line = sht->fbc->pixels_per_scan_line;
     size_t row_bytes = (size_t)(bex2 - bex1) * sizeof(SHEET_BUFFER);
-    
-    if (sht->fbc->pixel_format == PixelFormat::kRGBR) {
-        for (int y = bey1; y < bey2; y++) {
+    if (sht->fbc->pixel_format == PixelFormat::kRGBR)
+    {
+        for (int y = bey1; y < bey2; y++)
+        {
             SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
             uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
-
             memcpy(dst_line, src_line, row_bytes);
         }
-    } else {
-        for (int y = bey1; y < bey2; y++) {
+    }
+    else
+    {
+        for (int y = bey1; y < bey2; y++)
+        {
             SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
             uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
-            
-            // 转换并复制整行
-            for (int x = 0; x < (bex2 - bex1); x++) {
+            for (int x = 0; x < bex2 - bex1; x++)
+            {
                 dst_line[x * 4 + 0] = src_line[x].b;
                 dst_line[x * 4 + 1] = src_line[x].g;
                 dst_line[x * 4 + 2] = src_line[x].r;
@@ -930,14 +1161,14 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         }
     }
 
+    free(snapshot_pixels);
+    free(entries);
     SheetIsRefreshing = false;
-    unlock_sheet_manager();
 
     uint64_t elapsed_ns = nanoTime() - flush_start_ns;
     spin_lock(&g_sheet_damage_lock);
     g_sheet_damage_stats.flushed_rects++;
-    g_sheet_damage_stats.flushed_pixels +=
-        (uint64_t)(bex2 - bex1) * (uint64_t)(bey2 - bey1);
+    g_sheet_damage_stats.flushed_pixels += (uint64_t)(bex2 - bex1) * (uint64_t)(bey2 - bey1);
     g_sheet_damage_stats.last_flush_ns = elapsed_ns;
     if (elapsed_ns > g_sheet_damage_stats.max_flush_ns) g_sheet_damage_stats.max_flush_ns = elapsed_ns;
     spin_unlock(&g_sheet_damage_lock);
@@ -998,8 +1229,9 @@ static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
     if (fbdev_ready()) {
         fbdev_present_kernel_region((uint32_t)frame->x1, (uint32_t)frame->y1,
                                     (uint32_t)frame->x2, (uint32_t)frame->y2);
+    } else {
+        serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
     }
-    serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
 }
 
 static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)

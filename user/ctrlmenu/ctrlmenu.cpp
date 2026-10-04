@@ -23,7 +23,7 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         if (cindex == 3 && ctrlmenu_settings_handle_control(hData, lData)) break;
         if (hData <= 1999) { change_setting_apps(hData); }
         else if (hData == 2001) { change_clock_hour_offset(+1); }
-        else if (hData == 2002) { change_clock_hour_offset(23); }
+        else if (hData == 2002) { change_clock_hour_offset(-1); }
         else if (hData == 3000) { change_setting_background(); }
         else if (hData == 5000) { change_settings_language(XJ380_LANGUAGE_ZH_CN); }
         else if (hData == 5001) { change_settings_language(XJ380_LANGUAGE_EN_US); }
@@ -58,17 +58,29 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW Winfo;
     Winfo.title = xj380_tr("控制中心", "Control Center");
-    Winfo.sets  = XWIN_FULL_SCR;  
-    xapi_CreateWindow(&handle, &Winfo);
+    Winfo.sets  = XWIN_FULL_SCR;
+    handle = 0;
+    for (int attempt = 0; attempt < 20 && handle == 0; attempt++)
+    {
+        xapi_CreateWindow(&handle, &Winfo);
+        if (handle == 0) xapi_Sleep(50);
+    }
+    if (handle == 0) return 1;
+
     xapi_GetWindowSize(handle, &win_width, &win_height);
-    init_ctrlmenu_background_cache();
+    if (win_width == 0 || win_height == 0)
+    {
+        xapi_CloseWindow(handle);
+        handle = 0;
+        return 1;
+    }
     ctrlmenu_settings_init();
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
+    xapi_RefreshWindow(handle);
 
     int old_min = 60;
-    int old_sec = -1;
 
     while (1)
     {
@@ -89,11 +101,6 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
             }
             old_min = tm.tm_min;
         }
-        else if (cindex == 3 && setting_cindex == 2 && tm.tm_sec != old_sec)
-        {
-            draw_background_body();
-        }
-        old_sec = tm.tm_sec;
 
         xapi_Sleep(1000);
     }

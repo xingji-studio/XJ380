@@ -2,6 +2,7 @@
 #include <efi/boot.h>
 #include <efi/efi.h>
 #include <efi/fbc.h>
+#include <errno.h>
 #include <font.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/partition.h>
@@ -223,6 +224,34 @@ static void xapi_mark_window_full_dirty(WINDOW_HANDLE *handle)
     handle->dirty_y1 = 0;
     handle->dirty_x2 = (int)sheet->width;
     handle->dirty_y2 = (int)sheet->height;
+}
+
+static void xapi_mark_text_dirty(WINDOW_HANDLE *handle, int x, int y, uint32_t width, uint32_t size,
+                                 const char *text)
+{
+    SHEET *sheet = xapi_get_window_sheet(handle);
+    if (sheet == NULL || text == NULL) return;
+
+    for (const char *p = text; *p != '\0'; ++p)
+    {
+        if (*p == '\n')
+        {
+            xapi_mark_window_full_dirty(handle);
+            return;
+        }
+    }
+
+    int x1 = x < 0 ? 0 : x;
+    int y1 = y < 0 ? 0 : y;
+    int text_height = size > 256 ? 1 : (int)size * 2 + 4;
+    int x2 = x1 + (int)width;
+    int y2 = y1 + text_height;
+    if (x2 <= x1) x2 = x1 + 1;
+    if (y2 <= y1) y2 = y1 + 1;
+    if (x1 >= (int)sheet->width || y1 >= (int)sheet->height) return;
+    if (x2 > (int)sheet->width) x2 = (int)sheet->width;
+    if (y2 > (int)sheet->height) y2 = (int)sheet->height;
+    xapi_mark_window_dirty(handle, x1, y1, x2, y2);
 }
 
 /*
@@ -498,10 +527,12 @@ int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint
     }
     x %= (uint32_t)content_w;
     y %= (uint32_t)content_h;
-    draw_text(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_full_dirty(WindowHandle);
+    uint32_t text_width = 0;
+    draw_textl(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
+               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+                (uint8_t)((color) & 0xFF)},
+               &text_width);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
     free(TextString);
     return true;
 }
@@ -531,7 +562,7 @@ int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t si
                {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
                 (uint8_t)((color) & 0xFF)},
                &input_width);
-    xapi_mark_window_full_dirty(WindowHandle);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, input_width, size, TextString);
     if (i_width != 0) copy_to_user_pagedir(xapi_current_pagedir(), (void *)i_width, &input_width, sizeof(input_width));
     free(TextString);
     return true;
@@ -555,10 +586,12 @@ int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, ui
     }
     x %= (uint32_t)content_w;
     y %= (uint32_t)content_h;
+    uint32_t text_width = 0;
     draw_text_sw(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
                  {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                  (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_full_dirty(WindowHandle);
+                  (uint8_t)((color) & 0xFF)},
+                 &text_width);
+    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
     free(TextString);
     return true;
 }
@@ -674,6 +707,40 @@ void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t widt
                            (int)(y + height) + base_y);
 }
 
+uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height)
+{
+    if (sht_img == NULL || sht_img->temp_buffer == NULL) return (uint64_t)-ENODEV;
+    if (width == 0 || height == 0) return (uint64_t)-EINVAL;
+
+    uint32_t screen_width = sht_img->scrx;
+    uint32_t screen_height = sht_img->scry;
+    page_directory_t *pagedir = xapi_current_pagedir();
+    if (!copy_to_user_pagedir(pagedir, (void *)width, &screen_width, sizeof(screen_width)) ||
+        !copy_to_user_pagedir(pagedir, (void *)height, &screen_height, sizeof(screen_height)))
+        return (uint64_t)-EFAULT;
+    if (buffer == 0) return 0;
+
+    size_t pixel_count = 0;
+    size_t byte_count = 0;
+    if (!xapi_checked_mul_size((size_t)screen_width, (size_t)screen_height, &pixel_count) ||
+        !xapi_checked_mul_size(pixel_count, sizeof(SHEET_BUFFER), &byte_count))
+        return (uint64_t)-EINVAL;
+    if (pixel_capacity < pixel_count) return (uint64_t)-ENOSPC;
+
+    SHEET_BUFFER *snapshot = (SHEET_BUFFER *)malloc(byte_count);
+    if (snapshot == NULL) return (uint64_t)-ENOMEM;
+
+    flush_sheet_damage_queue_now(sht_img);
+    lock_sheet_manager();
+    memcpy(snapshot, sht_img->temp_buffer, byte_count);
+    unlock_sheet_manager();
+    for (size_t i = 0; i < pixel_count; ++i) snapshot[i].a = 0xff;
+
+    bool copied = copy_to_user_pagedir(pagedir, (void *)buffer, snapshot, byte_count);
+    free(snapshot);
+    return copied ? 0 : (uint64_t)-EFAULT;
+}
+
 int do_xapi_RefreshWindow(uint64_t handle)
 {
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
@@ -697,6 +764,7 @@ int do_xapi_RefreshWindow(uint64_t handle)
         ex = bx + getXsize(sht_img, sheet);
         ey = by + getYsize(sht_img, sheet);
     }
+    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;
@@ -712,6 +780,7 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     int            by           = getBY(sht_img, sheet) + y1;
     int            ex           = getBX(sht_img, sheet) + x2;
     int            ey           = getBY(sht_img, sheet) + y2;
+    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;

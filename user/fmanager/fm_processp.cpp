@@ -1,9 +1,9 @@
 #include <x3api.h>
 #include <libsys.h>
 #include <krlibc.h>
+#include <user/settings.h>
 #include "fm_proto.h"
 
-#define FM_DOUBLE_CLICK_NS 1000000000ULL
 #define FM_CLOCK_MONOTONIC 1
 
 typedef struct {
@@ -17,6 +17,14 @@ static UINT64 get_click_time_ns()
     memset(&ts, 0, sizeof(ts));
     enter_syscall(SYS_CLOCK_GETTIME, FM_CLOCK_MONOTONIC, (UINT64)&ts, 0, 0, 0, 0);
     return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static UINT64 get_double_click_timeout_ns()
+{
+    UINT64 timeout_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    return timeout_ms * 1000000ULL;
 }
 
 bool first_click = false;
@@ -194,8 +202,8 @@ void register_click(int x, int y)
     bool click_on_file = get_clicked_file_index(x, y, &current_file_index, &current_visible_index);
     UINT64 current_time = get_click_time_ns();
 
-    if (click_on_file && first_click &&
-        current_time - clicktime_recorder < FM_DOUBLE_CLICK_NS &&
+    if (click_on_file && first_click && current_time >= clicktime_recorder &&
+        current_time - clicktime_recorder <= get_double_click_timeout_ns() &&
         current_file_index == last_click_file_index)
     {
         double_click = true;

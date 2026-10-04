@@ -20,7 +20,7 @@ static text_input_box_regt_p find_text_input_box_by_id(uint64_t id)
     return NULL;
 }
 
-static void redraw_text_input_box(text_input_box_regt_p box)
+static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
 {
     if (box == NULL || box->obj_sheet == NULL) return;
 
@@ -34,7 +34,9 @@ static void redraw_text_input_box(text_input_box_regt_p box)
 
     if (box->text[0] != '\0')
     {
-        print_box_ttf(sht_img, box->obj_sheet, box->text, BLACK, box->x1 + 6, box->y1 + 2, 10);
+        uint32_t ignored_width = 0;
+        print_box_ttfl_deferred(sht_img, box->obj_sheet, box->text, BLACK, box->x1 + 6, box->y1 + 2, 10,
+                                 &ignored_width);
     }
 
     if (box == active_text_input_box)
@@ -45,9 +47,13 @@ static void redraw_text_input_box(text_input_box_regt_p box)
         draw_line(sht_img, box->obj_sheet, cursor_x, box->y1 + 4, cursor_x, box->y2 - 4, WIN_BLUE);
     }
 
-    refresh_part_sheet(sht_img, getBX(sht_img, box->obj_sheet) + box->x1, getBY(sht_img, box->obj_sheet) + box->y1,
-                       getBX(sht_img, box->obj_sheet) + box->x2 + 1,
-                       getBY(sht_img, box->obj_sheet) + box->y2 + 1);
+    if (refresh)
+    {
+        refresh_part_sheet(sht_img, getBX(sht_img, box->obj_sheet) + box->x1,
+                           getBY(sht_img, box->obj_sheet) + box->y1,
+                           getBX(sht_img, box->obj_sheet) + box->x2 + 1,
+                           getBY(sht_img, box->obj_sheet) + box->y2 + 1);
+    }
 }
 
 static uint32_t normalize_text_input_box_width(uint32_t width)
@@ -115,8 +121,8 @@ uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t
 
     text_input_box_regt_p old_active = active_text_input_box;
     active_text_input_box = new_box;
-    if (old_active != NULL) redraw_text_input_box(old_active);
-    redraw_text_input_box(new_box);
+    if (old_active != NULL) redraw_text_input_box(old_active, old_active->obj_sheet != sheet);
+    redraw_text_input_box(new_box, false);
     return new_box->id;
 }
 
@@ -155,6 +161,17 @@ bool unregister_text_input_box_component(uint64_t id)
     return true;
 }
 
+void redraw_text_input_box_components(SHEET *sheet)
+{
+    if (sheet == NULL) return;
+    text_input_box_regt_p box = first_text_input_box;
+    while (box != NULL)
+    {
+        if (box->obj_sheet == sheet) redraw_text_input_box(box, false);
+        box = box->next;
+    }
+}
+
 bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size)
 {
     if (buffer == NULL || buffer_size == 0) return false;
@@ -188,8 +205,8 @@ void process_text_input_box_click_event(SHEET *current_sht, int x, int y)
 
     if (old_active != active_text_input_box)
     {
-        redraw_text_input_box(old_active);
-        redraw_text_input_box(active_text_input_box);
+        redraw_text_input_box(old_active, true);
+        redraw_text_input_box(active_text_input_box, true);
     }
 }
 
@@ -218,7 +235,7 @@ bool process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uin
         changed = true;
     }
 
-    if (changed) redraw_text_input_box(active_text_input_box);
+    if (changed) redraw_text_input_box(active_text_input_box, true);
     return changed;
 }
 

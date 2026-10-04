@@ -5,6 +5,8 @@
 void print_box_ttf(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y, int size);
 void print_box_ttfl(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc,
                    /*unsigned bc, */ unsigned x, unsigned y, int size, uint32_t *i_width);
+void print_box_ttfl_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y,
+                             int size, uint32_t *i_width);
 void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, int y, int size, const char *fmt,
                        ...);
 void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, int y, int size, uint32_t *i_width, const char *fmt,
@@ -12,7 +14,11 @@ void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, i
                        
 void print_box_ttf_c(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc,
 				   /*unsigned bc, */ unsigned x, unsigned y, int size);
+void print_box_ttfl_c_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y,
+                               int size, uint32_t *i_width);
 void init_ttf();
+void TTF_Measure(int *buf, unsigned *width, unsigned *height, int size);
+void TTF_Measure_c(int *buf, unsigned *width, unsigned *height, int size);
 
 // 劲爆美味！
 uint64_t calc_ttf_length(char *str, int size);

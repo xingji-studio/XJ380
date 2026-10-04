@@ -48,6 +48,8 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
         size_t off = (size_t)y * pitch + (size_t)x1 * 4;
         memcpy(dst + off, src + off, row_bytes);
     }
+    // Keep the development serial overlay above both compositor and fbdev page presents.
+    serial_redraw_screen_overlay_part((int)x1, (int)y1, (int)x2, (int)y2);
 }
 
 static uint8_t *fbdev_page_framebuffer(uint32_t page)

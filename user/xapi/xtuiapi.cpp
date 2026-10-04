@@ -347,6 +347,11 @@ extern "C" UINT64 xapi_KillProcess(UINT64 pid)
 	return enter_syscall(XAPI_KILL_PROCESS, pid, 0, 0, 0, 0, 0);
 }
 
+extern "C" UINT64 xapi_GetSystemStats(XapiSystemStats *stats)
+{
+    return enter_syscall(XAPI_GET_SYSTEM_STATS, (uint64_t)stats, 0, 0, 0, 0, 0);
+}
+
 // 3-7
 extern "C" void   *xapi_AllocateMemory(UINT64 size)
 {

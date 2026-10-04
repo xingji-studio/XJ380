@@ -459,8 +459,8 @@ static void toast_layout_entry(ToastEntry *entry, int slot)
 
     entry->bx = x;
     entry->by = y;
-    entry->sheet->bx = x;
-    entry->sheet->by = y;
+    setBX(sht_img, entry->sheet, x);
+    setBY(sht_img, entry->sheet, y);
     if ((old_x != 0 || old_y != 0) && (old_x != x || old_y != y))
     {
         refresh_part_sheet(sht_img, old_x, old_y, old_x + entry->width, old_y + entry->height);
@@ -768,6 +768,16 @@ void toast_manager_flush()
     toast_tick();
     toast_reflow();
     mutex_unlock(&g_toast_lock);
+}
+
+void abort_toast_for_process(pcb_t process)
+{
+    if (process == NULL) return;
+    if (mutex_abort_for_process(&g_toast_lock, process))
+    {
+        write_serial_fmt("graphics: recovered toast lock for process %s pid=%u\n",
+                         process->name, (unsigned)process->pid);
+    }
 }
 
 void toast_manager_mark_process_exit(pcb_t process)

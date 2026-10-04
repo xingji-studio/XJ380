@@ -8,12 +8,15 @@
 #include <mm/lazyalloc.h>
 #include <mm/page.h>
 #include <mutex.h>
+#include <ps2/mouse.h>
 #include <proto.hpp>
 #include <rtc.h>
+#include <serial_overlay.h>
 #include <stdio.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
+#include <user/ctrlmenu.h>
 #include <user/user.h>
 #include <xapi_xml.h>
 
@@ -28,11 +31,13 @@ EXPORT_SYMBOL(init_atom_queue);
 EXPORT_SYMBOL(create_message_thread);
 EXPORT_SYMBOL(create_user_process_from_file);
 EXPORT_SYMBOL(create_user_process_singleton_from_file);
+EXPORT_SYMBOL(xj380_launch_control_center);
 EXPORT_SYMBOL(delay_ms);
 EXPORT_SYMBOL(delay_s_hp);
 EXPORT_SYMBOL(do_message);
 EXPORT_SYMBOL(mutex_lock);
 EXPORT_SYMBOL(mutex_unlock);
+EXPORT_SYMBOL(mutex_abort_for_process);
 EXPORT_SYMBOL(kill_thread);
 EXPORT_SYMBOL(lazy_tryalloc);
 EXPORT_SYMBOL(translate_address);
@@ -42,12 +47,18 @@ EXPORT_SYMBOL(init_xuls);
 EXPORT_SYMBOL(inb);
 EXPORT_SYMBOL(outb);
 EXPORT_SYMBOL(send_eoi);
+EXPORT_SYMBOL(mouse_transform_wheel_delta);
 EXPORT_SYMBOL(sys_close);
 EXPORT_SYMBOL(sys_pipe2);
 EXPORT_SYMBOL(user_session_use_root);
+EXPORT_SYMBOL(user_session_is_ready);
+EXPORT_SYMBOL(user_session_set_ready);
 EXPORT_SYMBOL(page_table_get_flags);
 EXPORT_SYMBOL(get_physical_memory_offset);
 EXPORT_SYMBOL(write_serial_dec);
+EXPORT_SYMBOL(serial_overlay_redraw);
+EXPORT_SYMBOL(serial_overlay_redraw_part);
+EXPORT_SYMBOL(serial_overlay_show_now);
 EXPORT_SYMBOL(utflen);
 EXPORT_SYMBOL(vfs_open);
 EXPORT_SYMBOL(vfs_read);

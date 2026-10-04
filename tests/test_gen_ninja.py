@@ -117,7 +117,7 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
             "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7,",
             kernel_main,
         )
-        self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("enable_scheduler();"))
+        self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("scheduler_start();"))
 
     def test_boot_splash_uses_xj380_logo_and_progress_bar(self) -> None:
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
@@ -213,6 +213,113 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("graphics/graphics/window/windowm.o", self.clear_text)
         self.assertIn("graphics/driver/ps2/keyboard.o", self.clear_text)
         self.assertIn("graphics/hankaku.o", self.clear_text)
+
+
+class TaskManagerPerformanceTests(unittest.TestCase):
+    def test_system_stats_abi_is_synced_across_kernel_and_user_headers(self) -> None:
+        root_header = (ROOT / "include/syscall/pxapi.h").read_text(encoding="utf-8")
+        provider_header = (ROOT / "OpenXJ380/include/syscall/pxapi.h").read_text(encoding="utf-8")
+        user_header = (ROOT / "user/xapi/include/libsys.h").read_text(encoding="utf-8")
+        for header in (root_header, provider_header, user_header):
+            self.assertIn("XAPI_GET_SYSTEM_STATS", header)
+            self.assertIn("cpu_total_ticks", header)
+            self.assertIn("memory_free_bytes", header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS          7472", root_header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS          7472", provider_header)
+        self.assertIn("#define XAPI_GET_SYSTEM_STATS  7472", user_header)
+
+    def test_system_stats_dispatch_and_scheduler_counters_are_wired(self) -> None:
+        syscall = (ROOT / "special/syscall.cpp").read_text(encoding="utf-8")
+        xtui = (ROOT / "special/xtui.cpp").read_text(encoding="utf-8")
+        scheduler = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text(encoding="utf-8")
+        self.assertIn("case XAPI_GET_SYSTEM_STATS", syscall)
+        self.assertIn("do_xapi_GetSystemStats", xtui)
+        self.assertIn("__atomic_fetch_add(&system_cpu_total_ticks", scheduler)
+        self.assertIn("__atomic_fetch_add(&system_cpu_busy_ticks", scheduler)
+
+    def test_task_manager_has_two_tabs_and_one_minute_sampling_history(self) -> None:
+        taskmgr = (ROOT / "user/taskmgr/taskmgr.cpp").read_text(encoding="utf-8")
+        self.assertIn("PERFORMANCE_TAB", taskmgr)
+        self.assertIn("#define TASKMGR_HISTORY 60", taskmgr)
+        self.assertIn("xapi_GetSystemStats(&stats)", taskmgr)
+        self.assertIn("stats_tick >= 10", taskmgr)
+        self.assertIn("g_have_previous_stats", taskmgr)
+        self.assertIn("g_memory_history", taskmgr)
+
+    def test_task_cpu_runtime_is_exported_and_sorted_in_task_manager(self) -> None:
+        root_abi = (ROOT / "include/syscall/pxapi.h").read_text(encoding="utf-8")
+        provider_abi = (ROOT / "OpenXJ380/include/syscall/pxapi.h").read_text(encoding="utf-8")
+        pcb = (ROOT / "OpenXJ380/include/task/pcb.h").read_text(encoding="utf-8")
+        scheduler = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text(encoding="utf-8")
+        taskmgr = (ROOT / "user/taskmgr/taskmgr.cpp").read_text(encoding="utf-8")
+        xtui = (ROOT / "special/xtui.cpp").read_text(encoding="utf-8")
+        for source in (root_abi, provider_abi):
+            self.assertIn("cpu_runtime_ticks", source)
+        self.assertIn("uint64_t runtime_ticks;", pcb)
+        self.assertIn("__atomic_fetch_add(&current->runtime_ticks", scheduler)
+        self.assertIn("taskmgr_process_runtime_ticks", xtui)
+        self.assertIn("g_task_cpu_percent", taskmgr)
+        self.assertIn("TASK_SORT_CPU_DESC", taskmgr)
+        self.assertIn("TASK_SORT_MEMORY_DESC", taskmgr)
+        self.assertIn("draw_usage_bar", taskmgr)
+        self.assertIn("COLOR_CPU_FILL", taskmgr)
+        self.assertIn("COLOR_MEMORY_FILL", taskmgr)
+        self.assertIn('taskmgr_tr("现在", "Now")', taskmgr)
+        self.assertIn("Sorted by CPU usage descending.", taskmgr)
+        self.assertIn("Sorted by memory usage descending.", taskmgr)
+
+    def test_dock_displays_live_cpu_and_memory_percentages(self) -> None:
+        dock = (ROOT / "user/dock/dock.cpp").read_text(encoding="utf-8")
+        self.assertIn("xapi_GetSystemStats(&stats)", dock)
+        self.assertIn("g_cpu_percent", dock)
+        self.assertIn("g_memory_percent", dock)
+        self.assertIn('"CPU --%"', dock)
+        self.assertIn('"MEM --%"', dock)
+        self.assertIn("read_network_state", dock)
+        self.assertIn('open("/run/NetworkManager/status", O_RDONLY)', dock)
+        self.assertIn('"NET ON"', dock)
+        self.assertIn('"NET OFF"', dock)
+        self.assertIn("0x12304aff", dock)
+        self.assertIn("0x0b4f3aff", dock)
+        self.assertIn("xapi_CalcTextWidth(cpu_text, 10)", dock)
+        self.assertIn("xapi_CalcTextWidth(memory_text, 10)", dock)
+        self.assertIn('"/run/NetworkManager/status"', dock)
+        self.assertIn('"/apps/system/netcfg.elf"', dock)
+        self.assertIn("stats_tick >= 2", dock)
+        self.assertIn("xapi_RefreshPartWindow(g_handle, system_stats_x1()", dock)
+
+    def test_snipping_tool_wiring_and_bmp_capture(self) -> None:
+        root_header = (ROOT / "include/syscall/pxapi.h").read_text(encoding="utf-8")
+        provider_header = (ROOT / "OpenXJ380/include/syscall/pxapi.h").read_text(encoding="utf-8")
+        user_header = (ROOT / "user/xapi/include/libsys.h").read_text(encoding="utf-8")
+        graphics = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
+        keyboard = (ROOT / "driver/ps2/keyboard.cpp").read_text(encoding="utf-8")
+        snipping = (ROOT / "user/snippingtool/snippingtool.cpp").read_text(encoding="utf-8")
+        for header in (root_header, provider_header, user_header):
+            self.assertIn("XAPI_CAPTURE_SCREEN", header)
+        self.assertIn("case XAPI_CAPTURE_SCREEN", graphics)
+        self.assertIn("KeyboardGlobalActionScreenshot", keyboard)
+        self.assertIn("KB_USB_S_USAGE", keyboard)
+        self.assertIn("snippingtool.elf", keyboard)
+        self.assertIn("xapi_CaptureScreen", snipping)
+        self.assertIn("xapi_WriteBufferA", snipping)
+        self.assertIn("draw_size_label", snipping)
+        self.assertIn("xapi_SendNotification", snipping)
+        self.assertIn("make_capture_path", snipping)
+        self.assertIn("header[0]", snipping)
+        self.assertIn("header[1]", snipping)
+        self.assertIn('fopen(path, "wb")', snipping)
+        self.assertIn('"snippingtool/snippingtool.cpp"', (ROOT / "tools/gen_ninja.py").read_text(encoding="utf-8"))
+        self.assertIn('"snippingtool"', (ROOT / "tools/ninja_build.py").read_text(encoding="utf-8"))
+
+    def test_fatfs_and_image_failures_do_not_reach_decoder_with_bad_buffers(self) -> None:
+        fatfs = (ROOT / "OpenXJ380/driver/fs/fatfs/fatfs.cpp").read_text(encoding="utf-8")
+        image = (ROOT / "graphics/image/image.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (res != FR_OK)", fatfs)
+        self.assertIn("fatfs_open: f_open failed", fatfs)
+        self.assertIn("image_decode_guard", image)
+        self.assertIn("PrintPicture_blend: read failed", image)
+        self.assertIn("LoadPicture: read failed", image)
 
 
 if __name__ == "__main__":

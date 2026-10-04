@@ -111,6 +111,7 @@ SHEET    *get_sheet(SHEET_INFO *sht, SHEET *csheet);
 bool      sheet_contains(SHEET_INFO *sht, SHEET *csheet);
 void      lock_sheet_manager();
 void      unlock_sheet_manager();
+void      sheet_manager_note_mutation();
 void      setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      lift_sheet(SHEET_INFO *sht, SHEET *csheet);
@@ -145,6 +146,7 @@ void draw_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi);
 void draw_studio_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi);
 
 void flush_task_dock();
+void abort_task_dock_render_for_process(pcb_t process);
 void register_task_dock(WINDOWLSP window);
 void unregister_task_dock(WINDOWLSP window);
 void focus_window_dock(WINDOWLSP win);
@@ -156,6 +158,7 @@ void draw_app_message_box(char *title, char *text);
 
 void draw_logo_menu();
 void delete_logo_menu();
+void abort_toast_for_process(pcb_t process);
 void toast_manager_mark_process_exit(pcb_t process);
 void toast_manager_flush();
 bool toast_manager_handle_mouse_click(int x, int y);

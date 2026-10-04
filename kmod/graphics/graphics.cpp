@@ -1,4 +1,10 @@
+#if __has_include("../OpenXJ380/kernel/build_settings.h")
+#include "../OpenXJ380/kernel/build_settings.h"
+#elif __has_include("../../OpenXJ380/kernel/build_settings.h")
+#include "../../OpenXJ380/kernel/build_settings.h"
+#endif
 #include <dlinker.h>
+#include <errno.h>
 #include <cpu/longm.h>
 #include <efi/fbc.h>
 #include <fs/vfs/vfs.h>
@@ -11,6 +17,7 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <pipe.h>
+#include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
@@ -46,13 +53,37 @@ static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
+static void graphics_process_exit(void *process)
+{
+    if (process == NULL) return;
+    pcb_t exiting_process = (pcb_t)process;
+    abort_image_decode_for_process(exiting_process);
+    abort_task_dock_render_for_process(exiting_process);
+    abort_toast_for_process(exiting_process);
+    abort_window_creation_for_process(exiting_process);
+    if (xwmii == NULL || sht_img == NULL) return;
+    toast_manager_mark_process_exit(exiting_process);
+    delete_process_windows(xwmii, sht_img, exiting_process);
+}
+
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
+// Per-call serial logging serializes every draw syscall and can dominate page startup.
+static constexpr uint64_t GRAPHICS_SYSCALL_LOG_THRESHOLD_NS = 1000000ULL;
+#endif
 
 void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
-    (void)x1;
-    (void)y1;
-    (void)x2;
-    (void)y2;
+    serial_overlay_redraw_part(x1, y1, x2, y2);
+}
+
+void serial_redraw_screen_overlay()
+{
+    serial_overlay_redraw();
+}
+
+void serial_show_screen_overlay_now()
+{
+    serial_overlay_show_now();
 }
 
 static bool graphics_message_pipe_valid(tcb_t task)
@@ -160,6 +191,9 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 {
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
+    uint64_t started_ns = nanoTime();
+#endif
     if (regs == NULL) return false;
     switch (syscall_number)
     {
@@ -206,6 +240,9 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_WRITEBUFFERA:
         do_xapi_WriteBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
+    case XAPI_CAPTURE_SCREEN:
+        regs->rax = do_xapi_CaptureScreen(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        break;
     case XAPI_REFRESH_WINDOW: regs->rax = (uint64_t)do_xapi_RefreshWindow(regs->rdi); break;
     case XAPI_BUTTON: do_xapi_Button(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
     case XAPI_BUTTON_EMP: do_xapi_ButtonEmp(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
@@ -238,8 +275,19 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_SEND_APP_MSG: regs->rax = do_xapi_SendAppMessage((char *)regs->rdi, (char *)regs->rsi); break;
     case XAPI_NOTIFY_SEND: regs->rax = do_xapi_SendNotification((const XApiNotificationRequest *)regs->rdi); break;
     case XAPI_NOTIFY_SET_PROCOR: regs->rax = do_xapi_SetNotifyPrcor(regs->rdi); break;
+    case SXAH_SET_INPUT_SETTINGS:
+        regs->rax = keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10) ? 0 : (uint64_t)-EIO;
+        mouse_set_settings(regs->r8, regs->r9);
+        break;
     default: return false;
     }
+#if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
+    uint64_t elapsed_ns = nanoTime() - started_ns;
+    if (elapsed_ns >= GRAPHICS_SYSCALL_LOG_THRESHOLD_NS)
+    {
+        write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
+    }
+#endif
     return true;
 }
 
@@ -275,25 +323,51 @@ static void graphics_worker(void *)
     winRD_lock = true;
     refresh_sheet(sht_img);
     flush_sheet_damage_queue_now(sht_img);
+    serial_redraw_screen_overlay();
     desktop_done = true;
 
     user_session_use_root();
     init_xuls();
     create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
-    while (current_user == NULL || current_user->user_type == XUT_Root)
+    while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
         graphics_dispatch_keyboard_character();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue_now(sht_img);
+        serial_show_screen_overlay_now();
         scheduler_yield();
     }
-    create_user_process_from_file((char *)"/apps/system/desktop.elf", NULL, NULL);
-    for (int i = 0; i < 8; i++)
+    const char *desktop_path = "/apps/system/desktop.elf";
+    int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
+    write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
+
+    constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
+    uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
+    while (find_window_by_exe_path(xwmii, desktop_path) == NULL && nanoTime() < desktop_deadline)
     {
-        scheduler_yield();
         flush_sheet_damage_queue_now(sht_img);
+        scheduler_yield();
     }
-    create_user_process_from_file((char *)"/apps/system/dock.elf", NULL, NULL);
+    if (find_window_by_exe_path(xwmii, desktop_path) == NULL)
+        write_serial_fmt("graphics: desktop window startup timed out\n");
+
+    const char *dock_path = "/apps/system/dock.elf";
+    int dock_pid = -1;
+    constexpr int DOCK_START_ATTEMPTS = 3;
+    constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
+    for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
+    {
+        dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
+        write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
+        uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
+        while (find_window_by_exe_path(xwmii, dock_path) == NULL && nanoTime() < dock_deadline)
+        {
+            flush_sheet_damage_queue_now(sht_img);
+            scheduler_yield();
+        }
+        if (find_window_by_exe_path(xwmii, dock_path) != NULL) break;
+        write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
+    }
 
     while (true)
     {
@@ -301,6 +375,7 @@ static void graphics_worker(void *)
         toast_manager_flush();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue(sht_img);
+        serial_show_screen_overlay_now();
         scheduler_yield();
     }
 }
@@ -319,6 +394,13 @@ extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlma
     }
     if (OpenXJ380Socket_RegisterSyscallHook(graphics_syscall) != 0)
     {
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+    if (OpenXJ380Socket_RegisterProcessExitHook(graphics_process_exit) != 0)
+    {
+        OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
         OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
         OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
         return -1;

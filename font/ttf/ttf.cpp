@@ -391,43 +391,27 @@ static bool ttf_load_font_file(const char *path, char **buffer_out, stbtt_fontin
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
-    uint8_t       text_r   = foreground_color.r;
-    uint8_t       text_g   = foreground_color.g;
-    uint8_t       text_b   = foreground_color.b;
-    uint8_t       text_a   = foreground_color.a;
-    uint8_t       coverage = alpha;
-    SHEET_BUFFER *dst      = &background_color;
+    uint32_t src_alpha = ((uint32_t)foreground_color.a * alpha + 127) / 255;
+    uint32_t dst_alpha = background_color.a;
+    if (src_alpha == 0) return background_color;
+    if (src_alpha == 255) return foreground_color;
 
-    // 转换为浮点运算（0.0-1.0范围）
-    float cov       = coverage / 255.0f;
-    float txt_alpha = text_a / 255.0f;
-    float src_alpha = cov * txt_alpha;
+    uint32_t inv_alpha = 255 - src_alpha;
+    uint32_t out_alpha = src_alpha + (dst_alpha * inv_alpha + 127) / 255;
+    if (out_alpha == 0) return {0, 0, 0, 0};
 
-    // 源颜色预乘alpha
-    float src_r = (text_r / 255.0f) * src_alpha;
-    float src_g = (text_g / 255.0f) * src_alpha;
-    float src_b = (text_b / 255.0f) * src_alpha;
-
-    // 目标颜色预乘alpha
-    float dst_a = dst->a / 255.0f;
-    float dst_r = (dst->r / 255.0f) * dst_a;
-    float dst_g = (dst->g / 255.0f) * dst_a;
-    float dst_b = (dst->b / 255.0f) * dst_a;
-
-    // 混合计算
-    float blended_alpha = src_alpha + dst_a * (1.0f - src_alpha);
-
-    // 颜色混合
-    float blended_r = (src_r + dst_r * (1.0f - src_alpha)) / blended_alpha;
-    float blended_g = (src_g + dst_g * (1.0f - src_alpha)) / blended_alpha;
-    float blended_b = (src_b + dst_b * (1.0f - src_alpha)) / blended_alpha;
-
-    // 转换回0-255并存储
-    dst->r = (uint8_t)(blended_r * 255 + 0.5f);
-    dst->g = (uint8_t)(blended_g * 255 + 0.5f);
-    dst->b = (uint8_t)(blended_b * 255 + 0.5f);
-    dst->a = (uint8_t)(blended_alpha * 255 + 0.5f);
-    return *dst;
+    SHEET_BUFFER result = background_color;
+    result.r = (uint8_t)(((uint32_t)foreground_color.r * src_alpha +
+                          (uint32_t)background_color.r * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
+                         out_alpha);
+    result.g = (uint8_t)(((uint32_t)foreground_color.g * src_alpha +
+                          (uint32_t)background_color.g * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
+                         out_alpha);
+    result.b = (uint8_t)(((uint32_t)foreground_color.b * src_alpha +
+                          (uint32_t)background_color.b * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
+                         out_alpha);
+    result.a = (uint8_t)out_alpha;
+    return result;
 }
 
 void set_size(int s1) {}
@@ -441,6 +425,69 @@ int roundf(double n)
         return -n - int(-n) >= 0.5 ? -(int(-n) + 1) : -int(-n);
 }
 
+static bool ttf_measure_font(stbtt_fontinfo *font_info, int *word, int size, unsigned *width, unsigned *height)
+{
+    if (font_info == NULL || word == NULL || size <= 0 || size > 256 || font_info->numGlyphs <= 0) return false;
+
+    float scale = stbtt_ScaleForPixelHeight(font_info, size * 2.0f);
+    int ascent = 0;
+    int descent = 0;
+    int line_gap = 0;
+    stbtt_GetFontVMetrics(font_info, &ascent, &descent, &line_gap);
+    ascent = roundf(ascent * scale);
+    descent = roundf(descent * scale);
+
+    int x = 0;
+    int render_right = 0;
+    int offset_x = 0;
+    bool first_glyph = true;
+    for (int i = 0; word[i] != 0; ++i)
+    {
+        int glyph = stbtt_FindGlyphIndex(font_info, word[i]);
+        if (glyph < 0 || glyph >= font_info->numGlyphs) glyph = 0;
+
+        int advance_width = 0;
+        stbtt_GetGlyphHMetrics(font_info, glyph, &advance_width, NULL);
+        int c_x1, c_y1, c_x2, c_y2;
+        stbtt_GetGlyphBitmapBox(font_info, glyph, scale, scale, &c_x1, &c_y1, &c_x2, &c_y2);
+        if (first_glyph)
+        {
+            offset_x = -c_x1;
+            first_glyph = false;
+        }
+        int glyph_width = c_x2 - c_x1;
+        if (glyph_width > 0) render_right = MAX(render_right, x + c_x1 + offset_x + glyph_width);
+
+        x += roundf(advance_width * scale);
+        int next_glyph = stbtt_FindGlyphIndex(font_info, word[i + 1]);
+        if (next_glyph < 0 || next_glyph >= font_info->numGlyphs) next_glyph = 0;
+        x += roundf(stbtt_GetGlyphKernAdvance(font_info, glyph, next_glyph) * scale);
+        if (x + offset_x >= 2560) break;
+    }
+
+    *width = (unsigned)MIN(2560, MAX(0, MAX(render_right, x + offset_x)));
+    *height = (unsigned)MIN(1440, MAX(0, (int)((float)(ascent - descent + line_gap * scale))));
+    return true;
+}
+
+void TTF_Measure(int *buf, unsigned *width, unsigned *height, int size)
+{
+    if (!ttf_measure_font(&font, buf, size, width, height))
+    {
+        *width = 0;
+        *height = 0;
+    }
+}
+
+void TTF_Measure_c(int *buf, unsigned *width, unsigned *height, int size)
+{
+    if (!ttf_measure_font(&font_c, buf, size, width, height))
+    {
+        *width = 0;
+        *height = 0;
+    }
+}
+
 unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *width, unsigned *heigh, int size);
 
 unsigned char *TTF_Print(int *buf, unsigned *width, unsigned *heigh, int size)
@@ -450,50 +497,35 @@ unsigned char *TTF_Print(int *buf, unsigned *width, unsigned *heigh, int size)
 
 unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *width, unsigned *heigh, int size)
 {
-    /* 创建位图 */
-    int            bitmap_w = 2560; /* 位图的宽 */
-    int            bitmap_h = 1440; /* 位图的高 */
-    unsigned char *bitmap =
-        (unsigned char *)(phys_to_virt(alloc_frames((bitmap_w * bitmap_h + PAGE_SIZE - 1) / PAGE_SIZE)));
-    if (!bitmap) { return NULL; }
-    memset((void *)(bitmap), 0, bitmap_w * bitmap_h);
-
-    if (font_info == NULL || buf == NULL || size <= 0 || size > 256 || font_info->numGlyphs <= 0)
+    if (!ttf_measure_font(font_info, buf, size, width, heigh))
     {
         *width = 0;
         *heigh = 0;
-        return bitmap;
+        return NULL;
     }
 
     /* "STB"的 unicode 编码 */
     int *word = buf;
-
-    /* 计算字体缩放 */
-    float pixels = size * 2;                                 /* 字体大小（字号） */
-    float scale  = stbtt_ScaleForPixelHeight(font_info, pixels); /* scale = pixels / (ascent - descent) */
-
-    /**
-	 * 获取垂直方向上的度量
-	 * ascent：字体从基线到顶部的高度；
-	 * descent：基线到底部的高度，通常为负值；
-	 * lineGap：两个字体之间的间距；
-	 * 行间距为：ascent - descent + lineGap。
-	 */
-    int ascent  = 0;
+    float scale = stbtt_ScaleForPixelHeight(font_info, size * 2.0f);
+    int ascent = 0;
     int descent = 0;
-    int lineGap = 0;
-    stbtt_GetFontVMetrics(font_info, &ascent, &descent, &lineGap);
-
-    /* 根据缩放调整字高 */
-    ascent  = roundf(ascent * scale);
+    int line_gap = 0;
+    stbtt_GetFontVMetrics(font_info, &ascent, &descent, &line_gap);
+    ascent = roundf(ascent * scale);
     descent = roundf(descent * scale);
 
-    int x = 0; /*位图的x*/
-    int render_right = 0;
+    unsigned bitmap_w = *width > 0 ? *width : 1;
+    unsigned bitmap_h = *heigh > 0 ? *heigh : 1;
+    size_t bitmap_bytes = (size_t)bitmap_w * bitmap_h;
+    unsigned char *bitmap = (unsigned char *)malloc(bitmap_bytes);
+    if (!bitmap) return NULL;
+    memset(bitmap, 0, bitmap_bytes);
 
-    int offset_x = 0; /* 整体的x偏移量 */
-    /* 循环加载word中每个字符 */
-    unsigned h = (unsigned)MIN(bitmap_h, MAX(0, (int)((float)(ascent - descent + lineGap * scale))));
+    int x = 0;
+    int render_right = 0;
+    int offset_x = 0;
+    bool first_glyph = true;
+    /* 第二遍实际栅格化字符 */
     for (int i = 0; word[i] != 0; ++i)
     {
         int glyph = stbtt_FindGlyphIndex(font_info, word[i]);
@@ -515,21 +547,25 @@ unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *widt
         int y = ascent + c_y1;
 
         /* 渲染字符 */
-        if (i <= 0) { offset_x = -c_x1; } /* 把首个字符的左侧偏移，给整体偏移回去 */
+        if (first_glyph)
+        {
+            offset_x = -c_x1;
+            first_glyph = false;
+        }
         int glyph_w = c_x2 - c_x1;
         int glyph_h = c_y2 - c_y1;
         int dst_x   = x + c_x1 + offset_x;
         int dst_y   = y;
-        if (glyph_w > 0 && glyph_h > 0 && glyph_w <= bitmap_w && glyph_h <= bitmap_h) {
+        if (glyph_w > 0 && glyph_h > 0 && glyph_w <= (int)bitmap_w && glyph_h <= (int)bitmap_h) {
             render_right = MAX(render_right, dst_x + glyph_w);
-            if (dst_x >= 0 && dst_y >= 0 && dst_x + glyph_w <= bitmap_w && dst_y + glyph_h <= bitmap_h) {
+            if (dst_x >= 0 && dst_y >= 0 && dst_x + glyph_w <= (int)bitmap_w && dst_y + glyph_h <= (int)bitmap_h) {
                 stbtt_MakeGlyphBitmap(font_info, bitmap + dst_y * bitmap_w + dst_x, glyph_w, glyph_h, bitmap_w,
                                       scale, scale, glyph);
             } else {
                 int copy_x0 = MAX(0, -dst_x);
                 int copy_y0 = MAX(0, -dst_y);
-                int copy_x1 = MIN(glyph_w, bitmap_w - dst_x);
-                int copy_y1 = MIN(glyph_h, bitmap_h - dst_y);
+                int copy_x1 = MIN(glyph_w, (int)bitmap_w - dst_x);
+                int copy_y1 = MIN(glyph_h, (int)bitmap_h - dst_y);
                 if (copy_x1 > copy_x0 && copy_y1 > copy_y0) {
                     unsigned char *glyph_bitmap = (unsigned char *)malloc((size_t)glyph_w * glyph_h);
                     if (glyph_bitmap == NULL) { continue; }
@@ -553,11 +589,8 @@ unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *widt
         if (next_glyph < 0 || next_glyph >= font_info->numGlyphs) { next_glyph = 0; }
         kern  = stbtt_GetGlyphKernAdvance(font_info, glyph, next_glyph);
         x    += roundf(kern * scale);
-        if (x >= bitmap_w) { break; }
+        if (x + offset_x >= (int)bitmap_w) break;
     }
-    *width = (unsigned)MIN(bitmap_w, MAX(render_right, MAX(0, x + offset_x)));
-    *heigh = h;
-
     return bitmap;
 }
 
@@ -578,12 +611,37 @@ void put_bitmap(SHEET_INFO *sht, SHEET *csheet, unsigned char *bitmap, unsigned 
     unsigned clipped_width  = MIN(width, (unsigned)front_p->width - x);
     unsigned clipped_height = MIN(heigh, (unsigned)front_p->height - y);
     SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
-    for (unsigned i = 0; i < clipped_width; i++)
+    for (unsigned j = 0; j < clipped_height; j++)
     {
-        for (unsigned j = 0; j < clipped_height; j++)
+        for (unsigned i = 0; i < clipped_width; i++)
         {
-            SheetBuffer[(y + j) * front_p->width + (x + i)] =
-                LCD_AlphaBlend(fc, SheetBuffer[(y + j) * front_p->width + (x + i)], bitmap[j * bitmap_xsize + i]);
+            uint8_t coverage = bitmap[j * bitmap_xsize + i];
+            if (coverage == 0) continue;
+            SHEET_BUFFER *dst = &SheetBuffer[(y + j) * front_p->width + (x + i)];
+            uint32_t alpha = ((uint32_t)fc.a * coverage + 127) / 255;
+            if (alpha == 0) continue;
+            if (alpha == 255)
+            {
+                *dst = fc;
+                continue;
+            }
+            uint32_t inv_alpha = 255 - alpha;
+            if (dst->a == 255)
+            {
+                dst->r = (uint8_t)(((uint32_t)fc.r * alpha + (uint32_t)dst->r * inv_alpha + 127) / 255);
+                dst->g = (uint8_t)(((uint32_t)fc.g * alpha + (uint32_t)dst->g * inv_alpha + 127) / 255);
+                dst->b = (uint8_t)(((uint32_t)fc.b * alpha + (uint32_t)dst->b * inv_alpha + 127) / 255);
+                continue;
+            }
+            uint32_t out_alpha = alpha + ((uint32_t)dst->a * inv_alpha + 127) / 255;
+            if (out_alpha == 0) continue;
+            dst->r = (uint8_t)(((uint32_t)fc.r * alpha + (uint32_t)dst->r * dst->a * inv_alpha / 255 + out_alpha / 2) /
+                               out_alpha);
+            dst->g = (uint8_t)(((uint32_t)fc.g * alpha + (uint32_t)dst->g * dst->a * inv_alpha / 255 + out_alpha / 2) /
+                               out_alpha);
+            dst->b = (uint8_t)(((uint32_t)fc.b * alpha + (uint32_t)dst->b * dst->a * inv_alpha / 255 + out_alpha / 2) /
+                               out_alpha);
+            dst->a = (uint8_t)out_alpha;
         }
     }
 }
@@ -606,13 +664,21 @@ extern SHEET
 
 uint64_t calc_ttf_length(char *str, int size)
 {
-    // 懒得整了就这样吧
-    uint32_t temp_i_width = 0;
-    print_fmt_box_ttf(
-        sht_img,
-        zhe_shi_yi_ge_sha_bi_dao_ji_zhi_de_cao_zuo_da_jia_bu_yao_xue___GuoqiFish_is_shabi_and_this_var_is_cao_gao_zhi,
-        {0, 0, 0, 0}, 0, 0, size, &temp_i_width, "%s", str);
-    return temp_i_width;
+    if (str == NULL) return 0;
+    size_t rune_count = utflen(str);
+    Rune *runes = (Rune *)malloc((rune_count + 1) * sizeof(Rune));
+    if (runes == NULL) return 0;
+
+    size_t i = 0;
+    const char *p = str;
+    while (*p != '\0' && i < rune_count) p += chartorune(&runes[i++], p);
+    runes[i] = 0;
+
+    unsigned width = 0;
+    unsigned height = 0;
+    TTF_Measure(runes, &width, &height, size);
+    free(runes);
+    return width;
 }
 
 #define TTF_BUF_SIZE 128
@@ -681,19 +747,22 @@ static void flush_ttf_buffer(FbTTFWriterData *data)
     if (front_p == NULL)
     {
         if (free_rune) { free(r); }
-        free_frames((uint64_t)virt_to_phys((uint64_t)bitmap), (2560 * 1440 + PAGE_SIZE - 1) / PAGE_SIZE);
+        free(bitmap);
         return;
     }
 
-    put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, 2560, data->color);
-    refresh_part_sheet(data->sht, data->x, data->y, data->x + (int)width, data->y + (int)height);
+    put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, MAX(1u, width), data->color);
+    if (data->flush == 0)
+    {
+        refresh_part_sheet(data->sht, data->x, data->y, data->x + (int)width, data->y + (int)height);
+    }
 
     if (data->i_width != NULL) { *data->i_width = width; }
 
     // 更新光标位置
     data->x += (int)width;
 
-    free_frames((uint64_t)virt_to_phys((uint64_t)bitmap), (2560 * 1440 + PAGE_SIZE - 1) / PAGE_SIZE);
+    free(bitmap);
     if (free_rune) { free(r); }
     data->idx = 0; // 重置缓冲区
 }
@@ -811,6 +880,36 @@ void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, i
 
     free(buf);
     free(rune_buf);
+}
+
+void print_box_ttfl_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y,
+                             int size, uint32_t *i_width)
+{
+    if (sht == NULL || csheet == NULL || buf == NULL) return;
+
+    char text_buffer[TTF_BUF_SIZE] = {};
+    Rune rune_buffer[TTF_BUF_SIZE] = {};
+    FbTTFWriterData writer_data = {
+        .sht           = sht,
+        .ct_sheet      = csheet,
+        .color         = fc,
+        .start_x       = (int)x,
+        .start_y       = (int)y,
+        .x             = (int)x,
+        .y             = (int)y,
+        .size          = size,
+        .i_width       = i_width,
+        .rune_buf      = rune_buffer,
+        .rune_buf_size = TTF_BUF_SIZE,
+        .buf           = text_buffer,
+        .idx           = 0,
+        .buf_size      = TTF_BUF_SIZE,
+        .flush         = 1,
+    };
+    Writer writer = {.data = &writer_data, .handler = fb_ttf_writer_handler};
+    for (const char *p = buf; *p != '\0'; ++p) fb_ttf_writer_handler(&writer, *p);
+    flush_ttf_buffer(&writer_data);
+    if (i_width != NULL) *i_width = (uint32_t)MAX(0, writer_data.x - writer_data.start_x);
 }
 
 // void draw_text(SHEET_INFO *sht, WINDOWLS* wls, char *buf, SHEET_BUFFER fc,
