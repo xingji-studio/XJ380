@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -11,6 +12,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The kernel/driver/lib sources live inside the provider repository recorded in
+# tools/kernel_provider.json.  Resolve these paths from the manifest instead of
+# hard-coding directory names so a provider move cannot break staging again.
+PROVIDER_CONFIG = ROOT / "tools/kernel_provider.json"
 
 XBPS_BOOTSTRAP_BASE = (
     "base-minimal bash dash coreutils findutils sed grep gawk diffutils gzip tar "
@@ -26,6 +32,27 @@ def env(name: str, default: str) -> str:
 
 def env_bool(name: str, default: str) -> bool:
     return env(name, default) == "1"
+
+
+def load_provider_config() -> dict:
+    """Load tools/kernel_provider.json, the manifest shared with gen_ninja.py."""
+    try:
+        return json.loads(PROVIDER_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"cannot load tools/kernel_provider.json: {error}") from error
+
+
+def provider_base() -> str:
+    """Return the provider repository directory that owns kernel/driver/lib."""
+    base = str(load_provider_config().get("provider_base", "OpenXJ380")).strip("/")
+    if not base:
+        raise SystemExit("kernel provider_base must be a non-empty string")
+    return base
+
+
+def provider_path(*parts: str) -> Path:
+    """Resolve a path inside the kernel provider repository."""
+    return ROOT.joinpath(provider_base(), *parts)
 
 
 def uid_root(prefix: str) -> Path:
@@ -101,7 +128,7 @@ def stage_selfhost_user(root: Path) -> None:
         rm_rf(root / rel)
     mkdir(root / "apps/third_party")
     cp(ROOT / "include", root / "apps/include")
-    cp(ROOT / "lib", root / "apps/lib")
+    cp(provider_path("lib"), root / "apps/lib")
     cp(ROOT / "liballoc-x86_64.a", root / "apps/liballoc-x86_64.a")
     for rel in ("third_party/mbedtls-src", "third_party/litehtml", "third_party/libvterm"):
         cp(ROOT / rel, root / "apps/third_party")
@@ -363,13 +390,24 @@ def clean() -> None:
 
 
 def root_sources() -> tuple[list[Path], list[Path], list[Path]]:
-    roots = [ROOT / p for p in ("kernel", "driver", "graphics", "font", "lib")]
+    """Collect first-party sources for `ninja format`/`ninja check`.
+
+    Provider roots (kernel/driver/lib) were moved into the provider repository,
+    while product roots (graphics/font) stay in this checkout.  Reading the
+    manifest keeps formatting/linting aligned with the compiled source set.
+    """
+    config = load_provider_config()
+    roots = [provider_path(str(item).strip("/")) for item in config.get("provider_roots", [])]
+    roots.extend(ROOT / str(item).strip("/") for item in config.get("product_roots", []))
     c_files: list[Path] = []
     cpp_files: list[Path] = []
-    h_files = list((ROOT / "include").rglob("*.h")) + list((ROOT / "include").rglob("*.hpp"))
+    h_files: list[Path] = []
     for base in roots:
         c_files.extend(base.rglob("*.c"))
         cpp_files.extend(base.rglob("*.cpp"))
+    for base in (ROOT / "include", provider_path("include")):
+        h_files.extend(base.rglob("*.h"))
+        h_files.extend(base.rglob("*.hpp"))
     return sorted(c_files), sorted(cpp_files), sorted(h_files)
 
 
@@ -383,10 +421,11 @@ def format_sources() -> None:
 
 def check_sources() -> None:
     c_files, cpp_files, h_files = root_sources()
+    provider_include = f"-I./{provider_base()}/include"
     c_flags = (
         "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc "
-        "-mno-80387 -I./include"
+        f"-mno-80387 -I./include {provider_include}"
     ).split()
     cpp_flags = (
         "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
@@ -394,7 +433,7 @@ def check_sources() -> None:
         "-nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 "
         "-Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions "
         "-Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion "
-        "-I./include -Wno-writable-strings -Wno-c++11-narrowing"
+        f"-I./include {provider_include} -Wno-writable-strings -Wno-c++11-narrowing"
     ).split()
     for path in c_files:
         print(f"Checking C {path.relative_to(ROOT)}")
