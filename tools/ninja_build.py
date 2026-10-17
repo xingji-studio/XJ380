@@ -250,6 +250,8 @@ def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
     fix_links(root)
+    # Package roots contain their own distro identity; the final image is XJ380.
+    run(["sh", "tools/stage_os_release.sh", str(root)])
 
 
 def prepare() -> None:
