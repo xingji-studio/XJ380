@@ -24,7 +24,7 @@ const CELL_H: i32 = 16;
 const COLOR_BG: u32 = 0x0b0f14ff;
 const COLOR_FG: u32 = 0xe6edf3ff;
 const PTY_CHUNK: usize = 1024;
-const DEFAULT_SHELL: *const c_char = c"/bin/sh".as_ptr();
+const DEFAULT_SHELL: *const c_char = c"/usr/bin/bash".as_ptr();
 const BUSYBOX_PATH: *const c_char = c"/apps/busybox".as_ptr();
 const RESIZE_DEBOUNCE_NS: u64 = 30_000_000;
 
@@ -508,7 +508,7 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
             (b"LOGNAME", ENV_LOGNAME.as_mut_ptr() as *mut c_char),
             (b"HOSTNAME", c"HOSTNAME=localhost".as_ptr() as *mut c_char),
             (b"PATH", c"PATH=/apps:/system:/bin:/usr/bin".as_ptr() as *mut c_char),
-            (b"SHELL", c"SHELL=/bin/sh".as_ptr() as *mut c_char),
+            (b"SHELL", c"SHELL=/usr/bin/bash".as_ptr() as *mut c_char),
             (b"PWD", c"PWD=/apps".as_ptr() as *mut c_char),
             (b"PS1", ENV_PS1.as_mut_ptr() as *mut c_char),
         ];
@@ -524,12 +524,17 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
         let total = base_count + extra_count + 1;
         let child_env = malloc(total * core::mem::size_of::<*mut c_char>()) as *mut *mut c_char;
         if child_env.is_null() {
-            return envp;
+            return ptr::null_mut();
         }
 
         let mut out = 0usize;
         for i in 0..base_count {
-            *child_env.add(out) = *envp.add(i);
+            // SHELL describes the program we launch, even when inherited from another shell.
+            *child_env.add(out) = if c_starts_with_env_key(*envp.add(i), b"SHELL") {
+                c"SHELL=/usr/bin/bash".as_ptr() as *mut c_char
+            } else {
+                *envp.add(i)
+            };
             out += 1;
         }
         for &(key, value) in &extras {
@@ -1132,7 +1137,6 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
         sync_pty_window_size();
         let pid = fork();
         if pid == 0 {
-            let child_env = build_shell_env(envp);
             let slave = open(slave_name, O_RDWR | O_NOCTTY);
             if slave < 0 {
                 exit(126);
@@ -1146,9 +1150,33 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             }
             close(G_PTY_MASTER);
 
-            let mut shell_argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
-            execve(DEFAULT_SHELL, shell_argv.as_mut_ptr(), child_env);
-            execve(BUSYBOX_PATH, shell_argv.as_mut_ptr(), child_env);
+            let child_env = build_shell_env(envp);
+            if child_env.is_null() {
+                let message = b"busyterm: cannot allocate shell environment\n";
+                write(2, message.as_ptr() as *const c_void, message.len());
+                exit(126);
+            }
+
+            // /bin/sh may be dash. The interactive prompt and editing require Bash or BusyBox ash.
+            let mut bash_argv = [c"bash".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
+            execve(DEFAULT_SHELL, bash_argv.as_mut_ptr(), child_env);
+            let bash_error = errno;
+            for i in 0..env_count(child_env) {
+                if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
+                    *child_env.add(i) = c"SHELL=/apps/busybox".as_ptr() as *mut c_char;
+                }
+            }
+            let mut ash_argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
+            execve(BUSYBOX_PATH, ash_argv.as_mut_ptr(), child_env);
+            let busybox_error = errno;
+            let mut message = [0u8; 160];
+            let mut pos = 0usize;
+            append_bytes(&mut message, &mut pos, b"busyterm: exec /usr/bin/bash failed, errno=");
+            append_i32(&mut message, &mut pos, bash_error);
+            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox sh failed, errno=");
+            append_i32(&mut message, &mut pos, busybox_error);
+            append_bytes(&mut message, &mut pos, b"\n");
+            write(2, message.as_ptr() as *const c_void, pos);
             exit(127);
         }
         if pid < 0 {
