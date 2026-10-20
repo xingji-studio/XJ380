@@ -1456,7 +1456,7 @@ def main() -> None:
         ["installer.system.stage", "installer.root.stage"],
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
-    n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["vdisk"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
+    n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
     n.build("run", "python_cmd", ["vdisk"], variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})
     n.build("run-complete", "python_cmd", ["complete"], variables={"cmd": "run", "desc": log_desc("RUN", "complete QEMU"), "pool": "console"})
     n.build("justrun", "python_cmd", variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})
