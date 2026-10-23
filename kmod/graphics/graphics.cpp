@@ -296,15 +296,23 @@ static void graphics_worker(void *)
     init_xwm(&graphics_window_manager);
     xwmii = &graphics_window_manager;
 
+    // 0 桌面层
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 0,
                  &desktop_ct_sheet);
+    // 1-32699 窗口层
+    // 32700 任务栏/快捷栏层
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32700,
                  &dock_ct_sheet);
+    // 32701-32758 预留
+    // 32759 预留层（登录等不能覆盖鼠标的系统画面）
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32759,
                  &middle_ct_sheet);
+    // 32760-32765 预留
+    // 32766 鼠标层
     create_sheet(sht_img, (fbc->horizontal_resolution - 16) / 2, (fbc->vertical_resolution - 57) / 2, 29, 22,
                  FixedSheetType, 32766,
                  &mouse_ct_sheet);
+    // 32767 最顶层（预留）
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32767,
                  &top_ct_sheet);
     mouse_ct_sheet_img = mouse_ct_sheet;
