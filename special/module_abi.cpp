@@ -95,3 +95,6 @@ EXPORT_SYMBOL(ime_snapshot_ui);
 EXPORT_SYMBOL(ime_candidate_click);
 EXPORT_SYMBOL(do_message_unfiltered);
 EXPORT_SYMBOL(ime_set_text_sink);
+
+EXPORT_SYMBOL(ime_snapshot_ui_v2);
+EXPORT_SYMBOL(ime_ui_action);

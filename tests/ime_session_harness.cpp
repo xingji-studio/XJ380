@@ -6,6 +6,7 @@
 #include <cstring>
 #include <errno.h>
 #include <syscall/pxapi.h>
+#include <user/user.h>
 
 static process_control_block application = {}, engine = {}, manager = {};
 static thread_control_block  application_task = {}, engine_task = {}, manager_task = {};
@@ -14,6 +15,13 @@ static uint64_t              ticks   = 1;
 static ImeRegistry           saved;
 static bool                  fail_save;
 bool                         ime_test_abandoned, ime_test_aborted;
+
+static UserInfo user = {"test-user"};
+UserInfo *current_user = &user;
+bool user_session_is_ready() { return true; }
+void ime_user_store_initialize() {}
+void ime_user_store_process_exit(pcb_t) {}
+int64_t ime_user_store_syscall(uint64_t) { return -EPERM; }
 
 tcb_t get_current_task()
 {
@@ -264,5 +272,58 @@ int main()
     assert(call(XAPI_IME_GET_STATE, &state) == 0 && !state.attached);
     assert(ime_take_delivery(&delivery) && delivery.value == 's');
     assert(!ime_take_delivery(&delivery));
+    manager.ime_role = 2; // Recreate the manager role after the preceding exit test.
+    strcpy(select.id, "vendor.pinyin");
+    // V2 negotiation is per session, with V1 calls still validated at their
+    // original size. Long commits are delivered as complete UTF-8 messages.
+    current = &manager_task;
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == 0);
+    ime_service();
+    current = &engine_task;
+    auto v2session = request<XImeSessionV2>(); v2session.version = XIME_ABI_V2;
+    assert(call(XAPI_IME_ATTACH, &v2session) == 0 && v2session.page_size == 9);
+    auto get_v2 = [&]() {
+        auto value = request<XImeEventV2>(); value.version = XIME_ABI_V2;
+        assert(call(XAPI_IME_GET_EVENT, &value) == 0); return value;
+    };
+    assert(get_v2().kind == XIME_EVENT_RESET);
+    auto legacy_event = request<XImeEvent>();
+    assert(call(XAPI_IME_GET_EVENT, &legacy_event) == -EINVAL);
+    assert(ime_filter_message(MSG_CHAR, 'p', 100, &application_task));
+    auto v2event = get_v2();
+    auto v2ui = request<XImeUiV2>(); v2ui.version = XIME_ABI_V2;
+    v2ui.session = v2event.session; v2ui.context = v2event.context; v2ui.sequence = v2event.sequence;
+    v2ui.visible = 1; v2ui.count = 2; v2ui.page_size = 9; v2ui.revision = 77; v2ui.flags = XIME_UI_NEXT;
+    strcpy(v2ui.candidates[0], "完整候选"); strcpy(v2ui.candidates[1], "第二项");
+    assert(call(XAPI_IME_UPDATE_UI, &v2ui) == 0);
+    ime_ui_action(XIME_EVENT_PAGE, 1, 76, v2event.context); // Stale displayed page.
+    auto v2reply = request<XImeReplyV2>(); v2reply.version = XIME_ABI_V2;
+    v2reply.session = v2event.session; v2reply.context = v2event.context; v2reply.sequence = v2event.sequence;
+    v2reply.action = XIME_REPLY_COMMIT_UTF8;
+    for (unsigned i = 0; i < 100; ++i) strcat(v2reply.text, "中");
+    assert(strlen(v2reply.text) > XIME_TEXT_BYTES);
+    assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    unsigned characters = 0;
+    while (ime_take_delivery(&delivery)) { assert(delivery.value == 0xadb8e4); ++characters; }
+    assert(characters == 100);
+    auto none = request<XImeEventV2>(); none.version = XIME_ABI_V2;
+    assert(call(XAPI_IME_GET_EVENT, &none) == -EAGAIN);
+    ime_ui_action(XIME_EVENT_PAGE, 1, 77, v2event.context);
+    auto page_event = get_v2();
+    assert(page_event.kind == XIME_EVENT_PAGE && page_event.revision == 77 && page_event.value == 1);
+    v2reply.sequence = page_event.sequence; v2reply.action = XIME_REPLY_CONSUMED; v2reply.text[0] = 0;
+    assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    assert(!ime_take_delivery(&delivery));
+    auto data = request<XImeUserData>(); data.version = XIME_ABI_V2; data.session = v2session.session;
+    data.operation = XIME_DATA_SAVE;
+    ImeUserIdentity identity = {};
+    assert(ime_user_authorize(&data, &identity) == 0 && !strcmp(identity.user, "test-user"));
+    strcpy(data.id, "another.engine"); assert(ime_user_authorize(&data, &identity) < 0); data.id[0] = 0;
+    current = &application_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
+    current = &manager_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
+    data.operation = XIME_DATA_CLEAR; assert(ime_user_authorize(&data, &identity) == 0);
+    current = &engine_task;
+    strcpy(user.name, "another-account"); assert(ime_user_authorize(&data, &identity) == -EPERM);
+    strcpy(user.name, "test-user");
     puts("IME roles, replies, focus, UTF-8, overflow, timeout, exit and abandoned-owner tests passed");
 }

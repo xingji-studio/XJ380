@@ -510,6 +510,7 @@ def grouped_cpp_app(
     implicit: list[Path],
     *,
     extra_implicit: list[Path] | None = None,
+    extra_flags: str = "",
 ) -> Path:
     """Emit a multi-source C++ GUI app and keep its objects grouped."""
     # Multi-file GUI apps keep object files under out/<obj_prefix>/ so files
@@ -518,7 +519,8 @@ def grouped_cpp_app(
     for src in sources:
         src_path = Path(src)
         obj = Path("out") / obj_prefix / src_path.name.replace(".cpp", ".o")
-        user_compile(n, obj, f"user/{src}", "$user_cflags", implicit + (extra_implicit or []))
+        user_compile(n, obj, f"user/{src}", "$user_cflags" + (" " + extra_flags if extra_flags else ""),
+                     implicit + (extra_implicit or []))
         objs.append(obj)
     target = Path(f"out/{name}.elf")
     n.build(target, "user_ld", core_objs + [Path("out/xapi/start.cpp.o"), liballoc] + objs, variables={"message": log_desc("LD", target.as_posix())})
@@ -622,8 +624,17 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ctrlmenu/cm_processp.cpp",
         "ctrlmenu/cm_settings.cpp",
     ]
-    targets.append(grouped_cpp_app(n, "inmeth_pinyin", ["inmeth_pinyin/main.cpp", "inmeth_pinyin/engine.cpp"],
-                                   "inmeth_pinyin", core_objs, liballoc, common_implicit))
+    pinyin_index = Path("out/inmeth_pinyin/lexicon.generated.h")
+    n.rule("pinyin_lexicon", "python3 user/inmeth_pinyin/generate_lexicon.py --out $out",
+           log_desc("GEN", "offline pinyin lexicon"))
+    pinyin_data = [Path("user/inmeth_pinyin/data") / name for name in
+                   ("pinyin.txt", "phrases.txt", "frequency.txt", "platform_words.tsv", "SOURCES.json")]
+    n.build(pinyin_index, "pinyin_lexicon", Path("user/inmeth_pinyin/generate_lexicon.py"), implicit=pinyin_data)
+    targets.append(grouped_cpp_app(n, "inmeth_pinyin",
+                                   ["inmeth_pinyin/main.cpp", "inmeth_pinyin/engine.cpp",
+                                    "inmeth_pinyin/lexicon.cpp", "inmeth_pinyin/user_model.cpp"],
+                                   "inmeth_pinyin", core_objs, liballoc, common_implicit + [pinyin_index],
+                                   extra_flags="-I./out/inmeth_pinyin"))
     installer_sources = ["installer/installer.cpp", "installer/installer_hidden.cpp"]
 
     n.comment("USER APPS: desktop shell, login, dock, desktop, file manager, control menu")

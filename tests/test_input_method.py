@@ -10,6 +10,26 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class InputMethodTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sources = [ROOT / 'user/inmeth_pinyin/generate_lexicon.py'] + list((ROOT / 'user/inmeth_pinyin/data').glob('*'))
+        index = ROOT / 'out/inmeth_pinyin/lexicon.generated.h'
+        if not index.exists() or any(p.stat().st_mtime > index.stat().st_mtime for p in sources):
+            subprocess.run(['python3', str(sources[0]), '--out', str(index)], check=True)
+
+    def test_sentence_learning_and_prediction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = pathlib.Path(directory)
+            shutil.copy(ROOT / 'user/xapi/include/ime_utf8.h', tmp / 'ime_utf8.h')
+            subprocess.run(['g++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+                            '-fno-omit-frame-pointer', '-I', str(tmp), '-I', str(ROOT),
+                            '-I', str(ROOT / 'out/inmeth_pinyin'),
+                            str(ROOT / 'tests/ime_decoder_harness.cpp'),
+                            str(ROOT / 'user/inmeth_pinyin/engine.cpp'),
+                            str(ROOT / 'user/inmeth_pinyin/lexicon.cpp'),
+                            str(ROOT / 'user/inmeth_pinyin/user_model.cpp'), '-o', str(tmp / 'test')], check=True)
+            subprocess.run([str(tmp / 'test')], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+
     def test_kernel_sessions(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = pathlib.Path(directory)
@@ -70,7 +90,7 @@ char *normalize_path(const char *);
 vfs_node_t vfs_open(const char *);
 int vfs_close(vfs_node_t);
 ''')
-            stub('user/user.h', '#include <task/pcb.h>\nint create_user_process_from_file(char *, pcb_t, char **);\n')
+            stub('user/user.h', '#include <task/pcb.h>\nstruct UserInfo { char name[64]; };\nextern UserInfo *current_user;\nbool user_session_is_ready();\nint create_user_process_from_file(char *, pcb_t, char **);\n')
             stub('task/scheduler.h', '#include <task/pcb.h>\n')
             stub('syscall/xapi_user.h', r'''
 #pragma once
@@ -160,10 +180,12 @@ int main() {
 }
 '''
             (tmp / 'test.cpp').write_text(source)
-            subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+            subprocess.run(['g++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                             '-fno-omit-frame-pointer', '-I', str(tmp), '-I', str(ROOT),
                             str(tmp / 'test.cpp'), str(ROOT / 'user/inmeth_pinyin/engine.cpp'),
-                            '-o', str(tmp / 'test')], check=True)
+                            str(ROOT / 'user/inmeth_pinyin/lexicon.cpp'),
+                            str(ROOT / 'user/inmeth_pinyin/user_model.cpp'),
+                            '-I', str(ROOT / 'out/inmeth_pinyin'), '-o', str(tmp / 'test')], check=True)
             subprocess.run([str(tmp / 'test')], check=True, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
 
     def test_kernel_settings_service(self):
@@ -181,6 +203,7 @@ int main() {
 struct vfs_node;
 typedef vfs_node *vfs_node_t;
 #define TASK_APPLICATION_LEVEL 2
+typedef void *pcb_t;
 struct thread_control_block { int task_level; unsigned ime_config_depth, ime_storage_depth; };
 typedef thread_control_block *tcb_t;
 tcb_t get_current_task();
@@ -219,7 +242,7 @@ size_t vfs_write(vfs_node_t, void *, size_t, size_t);
     def test_abi_numbers_and_copies(self):
         import re
         expected = ['REGISTER', 'ENUM', 'GET_STATE', 'SET_ACTIVE', 'UNREGISTER', 'ATTACH',
-                    'GET_EVENT', 'REPLY_EVENT', 'UPDATE_UI', 'SET_MODE', 'SET_CONTEXT']
+                    'GET_EVENT', 'REPLY_EVENT', 'UPDATE_UI', 'SET_MODE', 'SET_CONTEXT', 'USER_DATA']
         for path in ['include/syscall/pxapi.h', 'OpenXJ380/include/syscall/pxapi.h',
                      'user/xapi/include/libsys.h', 'OpenXJ380/user/xapi/include/libsys.h']:
             text = (ROOT / path).read_text()

@@ -2,56 +2,134 @@
 #include <errno.h>
 #include <x3api.h>
 
+static XImeUserData data_request(uint32_t operation, uint64_t session)
+{
+    XImeUserData request = {};
+    request.size = sizeof(request);
+    request.version = XIME_ABI_V2;
+    request.operation = operation;
+    request.session = session;
+    return request;
+}
+
+static bool load_model(PinyinEngine &engine, uint64_t session, void *buffer, uint64_t *generation)
+{
+    XImeUserData request = data_request(XIME_DATA_LOAD, session);
+    request.buffer = (uint64_t)buffer;
+    request.capacity = XIME_USER_DATA_LIMIT;
+    int64_t result = xapi_ImeUserData(&request);
+    engine.model.clear();
+    engine.model.enabled = false;
+    if (result < 0) return false;
+    *generation = request.generation;
+    engine.model.load(buffer, request.length);
+    engine.model.enabled = (request.flags & XIME_DATA_ENABLED) != 0;
+    return true;
+}
+
+static bool save_model(PinyinEngine &engine, uint64_t session, uint64_t generation, void *buffer)
+{
+    if (!engine.model.enabled || !engine.model.dirty) return false;
+    size_t length = engine.model.save(buffer, XIME_USER_DATA_LIMIT);
+    if (!length) return false;
+    XImeUserData request = data_request(XIME_DATA_SAVE, session);
+    request.buffer = (uint64_t)buffer;
+    request.capacity = request.length = length;
+    request.generation = generation;
+    request.flags = XIME_DATA_ASYNC;
+    if (xapi_ImeUserData(&request) < 0) return false;
+    engine.model.dirty = false;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     XImeRegistration registration = {};
-    registration.size             = sizeof(registration);
-    registration.version          = XIME_ABI_VERSION;
+    registration.size = sizeof(registration);
+    registration.version = XIME_ABI_VERSION;
     strcpy(registration.id, "xingji.pinyin");
     strcpy(registration.name, "星际拼音");
-    int64_t registered = xapi_ImeRegister(&registration);
-    if (registered < 0) return 1;
-    // Running the application manually registers it. Only the manager's
-    // controlled launch can attach to the keyboard stream.
+    if (xapi_ImeRegister(&registration) < 0) return 1;
     if (argc > 1 && !strcmp(argv[1], "--register")) return 0;
-    XImeSession session = {};
-    session.size        = sizeof(session);
-    session.version     = XIME_ABI_VERSION;
-    if (xapi_ImeAttach(&session) < 0) return 0;
+    XImeSessionV2 session = {};
+    session.size = sizeof(session);
+    session.version = XIME_ABI_V2;
+    session.capabilities = XIME_CAP_PAGING | XIME_CAP_LONG_TEXT;
+    if (xapi_ImeAttachV2(&session) < 0) return 0;
     PinyinEngine engine;
+    void *buffer = malloc(XIME_USER_DATA_LIMIT);
+    uint64_t generation = 0;
+    engine.model.enabled = false;
+    bool storage_ready = false, saving = false;
+    unsigned idle_ticks = 0, events = 0;
     while (true)
     {
-        XImeEvent event = {};
-        event.size      = sizeof(event);
-        event.version   = XIME_ABI_VERSION;
-        int64_t result  = xapi_ImeGetEvent(&event);
+        XImeEventV2 event = {};
+        event.size = sizeof(event);
+        event.version = XIME_ABI_V2;
+        int64_t result = xapi_ImeGetEventV2(&event);
         if (result == -EAGAIN)
         {
             xapi_Sleep(5);
-            continue;
+            ++idle_ticks;
         }
-        if (result < 0) break;
-        XImeReply reply;
-        XImeUi    ui;
-        bool      mode_changed;
-        uint32_t  old_mode = engine.mode;
-        engine.process(event, &reply, &ui, &mode_changed);
-        if (event.kind == XIME_EVENT_RESET) continue;
-        if (mode_changed)
+        else if (result < 0) break;
+        else
         {
-            XImeMode mode = {};
-            mode.size     = sizeof(mode);
-            mode.version  = XIME_ABI_VERSION;
-            mode.session  = session.session;
-            mode.mode     = engine.mode;
-            if (xapi_ImeSetMode(&mode) < 0) engine.mode = old_mode;
+            XImeReplyV2 reply;
+            XImeUiV2 ui;
+            bool mode_changed;
+            uint32_t old_mode = engine.mode;
+            engine.process(event, &reply, &ui, &mode_changed);
+            if (event.kind == XIME_EVENT_RESET)
+            {
+                // Manager clears/preferences also reset the session context.
+                XImeUserData info = data_request(XIME_DATA_INFO, session.session);
+                bool unchanged = storage_ready && xapi_ImeUserData(&info) == 0 && info.generation == generation;
+                if (unchanged) engine.model.enabled = (info.flags & XIME_DATA_ENABLED) != 0;
+                else
+                {
+                    storage_ready = buffer && load_model(engine, session.session, buffer, &generation);
+                    saving = false;
+                }
+                continue;
+            }
+            if (mode_changed)
+            {
+                XImeMode mode = {};
+                mode.size = sizeof(mode); mode.version = XIME_ABI_VERSION;
+                mode.session = session.session; mode.mode = engine.mode;
+                if (xapi_ImeSetMode(&mode) < 0) engine.mode = old_mode;
+            }
+            xapi_ImeUpdateUiV2(&ui);
+            bool accepted = xapi_ImeReplyEventV2(&reply) == 0;
+            engine.accepted(event.sequence, accepted);
+            if (!accepted) engine.reset();
+            ++events;
+            if (accepted && reply.action == XIME_REPLY_COMMIT_UTF8 && storage_ready && !saving)
+                saving = save_model(engine, session.session, generation, buffer);
         }
-        xapi_ImeUpdateUi(&ui);
-        if (xapi_ImeReplyEvent(&reply) < 0)
+        if (idle_ticks >= 40 || events >= 128)
         {
-            engine.composition[0] = 0;
-            engine.page           = 0;
+            idle_ticks = events = 0;
+            if (saving)
+            {
+                XImeUserData status = data_request(XIME_DATA_STATUS, session.session);
+                int64_t stored = xapi_ImeUserData(&status);
+                if (!(status.flags & XIME_DATA_PENDING))
+                {
+                    saving = false;
+                    if (stored == -ESTALE && buffer)
+                    {
+                        engine.reset();
+                        storage_ready = load_model(engine, session.session, buffer, &generation);
+                    }
+                    else if (stored < 0) engine.model.dirty = true;
+                }
+            }
+            if (storage_ready && !saving) saving = save_model(engine, session.session, generation, buffer);
         }
     }
+    free(buffer);
     return 0;
 }

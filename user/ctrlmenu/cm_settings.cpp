@@ -399,6 +399,15 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
                     if (!strcmp(list.entries[i].id, state.active)) snprintf(buffer, size, "%s", list.entries[i].name);
             }
         }
+        else if (strcmp(name, "ime_learning") == 0)
+        {
+            XImeUserData request = {};
+            request.size = sizeof(request); request.version = XIME_ABI_V2;
+            request.operation = XIME_DATA_INFO;
+            if (xapi_ImeUserData(&request) == 0)
+                snprintf(buffer, size, "%s", request.flags & XIME_DATA_ENABLED ? "已开启 / On" : "已关闭 / Off");
+            else snprintf(buffer, size, "%s", "未选择输入法 / No active input method");
+        }
         else if (strcmp(name, "keyboard_layout") == 0)
         {
             char layout[32];
@@ -905,6 +914,25 @@ static void cm_run_action(char *action)
             }
             if (result < 0) xapi_SendAppMessage("输入法 / Input method", "无法保存输入法设置 / Unable to save input method settings");
         }
+    }
+    else if (strcmp(action, "ime_learning_toggle") == 0 || strcmp(action, "ime_learning_clear") == 0)
+    {
+        XImeUserData request = {};
+        request.size = sizeof(request); request.version = XIME_ABI_V2;
+        request.operation = XIME_DATA_INFO;
+        int64_t result = xapi_ImeUserData(&request);
+        if (result == 0)
+        {
+            if (!strcmp(action, "ime_learning_clear")) request.operation = XIME_DATA_CLEAR;
+            else
+            {
+                request.operation = XIME_DATA_SET_ENABLED;
+                request.flags = request.flags & XIME_DATA_ENABLED ? 0 : XIME_DATA_ENABLED;
+            }
+            result = xapi_ImeUserData(&request);
+        }
+        if (result < 0)
+            xapi_SendAppMessage("输入法 / Input method", "无法更新学习设置 / Unable to update learning settings");
     }
     else if (strcmp(action, "toggle_keyboard_layout") == 0)
     {

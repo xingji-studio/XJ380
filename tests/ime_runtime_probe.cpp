@@ -5,7 +5,7 @@
 #include <unistd.h>
 #include <x3api.h>
 
-static char report[4096];
+static char report[8192];
 static int  used, failures;
 
 static void check(const char *name, bool passed)
@@ -57,7 +57,7 @@ int main()
     XImeRegistration registration = {};
     registration.size             = sizeof(registration);
     registration.version          = XIME_ABI_VERSION;
-    strcpy(registration.id, "test.registration");
+    strcpy(registration.id, "test.registration.v2");
     strcpy(registration.name, "Registration test");
     check("registration", xapi_ImeRegister(&registration) == 0);
     check("idempotent registration", xapi_ImeRegister(&registration) == 0);
@@ -73,8 +73,50 @@ int main()
     select.size       = sizeof(select);
     select.version    = XIME_ABI_VERSION;
     check("ordinary process cannot select", xapi_ImeSetActive(&select) == -EPERM);
-    strcpy(select.id, "test.registration");
+    strcpy(select.id, "test.registration.v2");
     check("ordinary process cannot unregister", xapi_ImeUnregister(&select) == -EPERM);
+    XImeSessionV2 modern = {};
+    modern.size = sizeof(modern);
+    modern.version = XIME_ABI_V2;
+    check("ordinary process cannot attach v2", xapi_ImeAttachV2(&modern) == -EPERM);
+    for (unsigned operation = XIME_DATA_INFO; operation <= XIME_DATA_STATUS; ++operation)
+    {
+        XImeUserData data = {};
+        data.size = sizeof(data);
+        data.version = XIME_ABI_V2;
+        data.operation = operation;
+        strcpy(data.id, "xingji.pinyin");
+        check("registration grants no learning-store authority", xapi_ImeUserData(&data) == -EPERM);
+    }
+
+    // This probe is deliberately restricted to the disposable imetest account.
+    const char *learning[] = {
+        "/users/imetest/ime/e78696e676a692e70696e79696e/u696d6574657374.0",
+        "/users/IMETEST/IME/e78696e676a692e70696e79696e/u696d6574657374.1",
+        "/users/imetest/ime/probe-new"
+    };
+    for (const char *path : learning)
+    {
+        fd = open(path, O_RDONLY);
+        check("direct learning read denied", fd < 0);
+        if (fd >= 0) close(fd);
+        fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        check("direct learning write denied", fd < 0);
+        if (fd >= 0) close(fd);
+        char byte = 'x';
+        check("XAPI learning write denied", (INT64)xapi_WriteFile((char *)path, &byte, 1, 0) < 0);
+        check("learning rename destination denied", rename(source, path) < 0);
+    }
+    check("cannot replace account directory", rename(source, "/users/imetest") < 0);
+    check("cannot rename account directory", rename("/users/imetest", "/users/ime-renamed") < 0);
+    check("cannot remove learning directory", rmdir("/users/imetest/ime") < 0);
+    check("cannot shadow learning directory", symlink("/users", "/users/imetest/ime") < 0);
+    check("cannot link learning content", symlink(learning[0], "/users/ime-probe-alias") < 0);
+    original[0] = 0;
+    fd = open(source, O_RDONLY);
+    check("learning protection preserves rename source", fd >= 0 && read(fd, original, 9) == 9 &&
+          !strcmp(original, "unchanged"));
+    if (fd >= 0) close(fd);
     used += snprintf(report + used, sizeof(report) - used, "failures=%d\n", failures);
     fd    = open("/users/ime-probe.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd >= 0)

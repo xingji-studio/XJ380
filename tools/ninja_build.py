@@ -206,6 +206,8 @@ def copy_system_apps(root: Path) -> None:
 def copy_common_assets(root: Path) -> None:
     (root / "system/licenses/inmeth_pinyin").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "user/inmeth_pinyin/data/LICENSE.pinyin-data", root / "system/licenses/inmeth_pinyin")
+    for name in ("LICENSE.phrase-pinyin-data", "LICENSE.jieba", "SOURCES.json"):
+        cp(ROOT / "user/inmeth_pinyin/data" / name, root / "system/licenses/inmeth_pinyin")
     cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/font")
     cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/font")
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/theme/skyglass")

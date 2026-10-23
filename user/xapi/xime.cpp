@@ -55,3 +55,28 @@ extern "C" int64_t xapi_ImeSetContext(const XImeContext *request)
 {
     return (int64_t)enter_syscall(XAPI_IME_SET_CONTEXT, (uint64_t)request, 0, 0, 0, 0, 0);
 }
+
+extern "C" XImeResult xapi_ImeAttachV2(XImeSessionV2 *request)
+{
+    return (XImeResult)enter_syscall(XAPI_IME_ATTACH, (uint64_t)request, 0, 0, 0, 0, 0);
+}
+
+extern "C" XImeResult xapi_ImeGetEventV2(XImeEventV2 *request)
+{
+    return (XImeResult)enter_syscall(XAPI_IME_GET_EVENT, (uint64_t)request, 0, 0, 0, 0, 0);
+}
+
+extern "C" XImeResult xapi_ImeReplyEventV2(const XImeReplyV2 *request)
+{
+    return (XImeResult)enter_syscall(XAPI_IME_REPLY_EVENT, (uint64_t)request, 0, 0, 0, 0, 0);
+}
+
+extern "C" XImeResult xapi_ImeUpdateUiV2(const XImeUiV2 *request)
+{
+    return (XImeResult)enter_syscall(XAPI_IME_UPDATE_UI, (uint64_t)request, 0, 0, 0, 0, 0);
+}
+
+extern "C" XImeResult xapi_ImeUserData(XImeUserData *request)
+{
+    return (XImeResult)enter_syscall(XAPI_IME_USER_DATA, (uint64_t)request, 0, 0, 0, 0, 0);
+}

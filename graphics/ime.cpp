@@ -2,6 +2,7 @@
 #include <graphics/components/text_input_box.h>
 #include <graphics/ime.h>
 #include <input_method.h>
+#include <ime_utf8.h>
 #include <proto.hpp>
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
@@ -10,11 +11,16 @@
 #include <ttf.h>
 
 extern mouse_dec ms_dec;
-static XImeUi    displayed_ui;
+static XImeUiV2  displayed_ui;
 static uint64_t  displayed_revision;
 static bool      candidate_pressed;
 static int       panel_x, panel_y, panel_width, panel_height;
-static const int ROW_HEIGHT = 25;
+static int backing_width, layout_size;
+static const int PANEL_HEIGHT = 88, CANDIDATE_TOP = 29, CANDIDATE_HEIGHT = 28, ARROWS_WIDTH = 58;
+static uint32_t pressed_kind;
+static uint64_t pressed_value, pressed_revision, pressed_context;
+static uint64_t layout_revision;
+static int candidate_left[XIME_MAX_CANDIDATES], candidate_right[XIME_MAX_CANDIDATES];
 
 static WINDOWLS *current_window()
 {
@@ -88,24 +94,71 @@ uint64_t graphics_ime_set_context(uint64_t address)
 
 void graphics_ime_initialize()
 {
-    panel_width  = sht_img->scrx < 440 ? (int)sht_img->scrx : 440;
-    panel_height = 34 + XIME_MAX_CANDIDATES * ROW_HEIGHT;
-    create_sheet(sht_img, 0, 0, panel_width, panel_height, FixedSheetType, 32765, &ime_ct_sheet_img);
-    if (ime_ct_sheet_img) memset(ime_ct_sheet_img->buffer, 0, panel_width * panel_height * sizeof(SHEET_BUFFER));
+    backing_width = sht_img->scrx < 1016 ? (int)sht_img->scrx : 1016;
+    panel_width = backing_width;
+    panel_height = PANEL_HEIGHT;
+    layout_size = (backing_width - ARROWS_WIDTH - 20) / 72;
+    if (layout_size < 1) layout_size = 1;
+    if (layout_size > (int)XIME_MAX_CANDIDATES) layout_size = XIME_MAX_CANDIDATES;
+    create_sheet(sht_img, 0, 0, backing_width, panel_height, FixedSheetType, 32765, &ime_ct_sheet_img);
+    if (ime_ct_sheet_img) memset(ime_ct_sheet_img->buffer, 0, backing_width * panel_height * sizeof(SHEET_BUFFER));
     ime_set_text_sink(graphics_ime_text);
+}
+
+// Clip only the label. The engine retains the original candidate for commit.
+static void fit_label(char *out, size_t capacity, const char *text, int pixels)
+{
+    uint16_t positions[XIME_COMMIT_BYTES];
+    size_t count = 0, used = 0;
+    positions[count++] = 0;
+    while (text[used] && used + 4 < capacity && count < XIME_COMMIT_BYTES)
+    {
+        size_t n = ime_utf8_scalar_bytes(text + used, 4);
+        if (!n) break;
+        used += n;
+        positions[count++] = (uint16_t)used;
+    }
+    memcpy(out, text, used);
+    out[used] = 0;
+    if (pixels <= 0) { out[0] = 0; return; }
+    if ((int)calc_ttf_length(out, 10) <= pixels) return;
+    size_t low = 0, high = count;
+    while (low + 1 < high)
+    {
+        size_t middle = (low + high) / 2;
+        size_t bytes = positions[middle];
+        memcpy(out, text, bytes);
+        memcpy(out + bytes, "...", 4);
+        if ((int)calc_ttf_length(out, 10) <= pixels) low = middle;
+        else high = middle;
+    }
+    used = positions[low];
+    memcpy(out, text, used);
+    memcpy(out + used, "...", 4);
+    if ((int)calc_ttf_length(out, 10) > pixels) out[0] = 0;
 }
 
 static void render_panel()
 {
-    XImeUi next = {};
-    int    x = 0, y = 0;
-    if (!ime_ct_sheet_img || !ime_snapshot_ui(&next, &x, &y, &displayed_revision)) return;
+    XImeUiV2 next = {};
+    int x = 0, y = 0;
+    if (!ime_ct_sheet_img || !ime_snapshot_ui_v2(&next, &x, &y, &displayed_revision)) return;
     int old_x = panel_x, old_y = panel_y;
     displayed_ui = next;
-    memset(ime_ct_sheet_img->buffer, 0, panel_width * panel_height * sizeof(SHEET_BUFFER));
-    int height = 34 + (int)next.count * ROW_HEIGHT;
+    memset(ime_ct_sheet_img->buffer, 0, backing_width * panel_height * sizeof(SHEET_BUFFER));
+    unsigned visible = next.count < (unsigned)layout_size ? next.count : (unsigned)layout_size;
+    int wanted = 24 + ARROWS_WIDTH;
+    for (unsigned i = 0; i < visible; ++i)
+    {
+        int width = (int)calc_ttf_length(next.candidates[i], 10) + 28;
+        if (width < 72) width = 72;
+        if (width > 190) width = 190;
+        wanted += width;
+    }
+    if (wanted < 440) wanted = 440;
+    panel_width = wanted < backing_width ? wanted : backing_width;
     if (x + panel_width > (int)sht_img->scrx) x = (int)sht_img->scrx - panel_width;
-    if (y + height > (int)sht_img->scry) y -= height + 30;
+    if (y + panel_height > (int)sht_img->scry) y -= panel_height + 30;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     panel_x = x;
@@ -114,27 +167,77 @@ static void render_panel()
     setBY(sht_img, ime_ct_sheet_img, y);
     if (next.visible)
     {
-        draw_rect(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, height - 1, WHITE);
+        draw_rect(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, panel_height - 1, WHITE);
         draw_line(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, 0, WIN_BLUE);
+        char text[XIME_COMMIT_BYTES + 8];
         uint32_t width = 0;
-        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, next.preedit, BLACK, 10, 5, 10, &width);
-        for (uint32_t i = 0; i < next.count; ++i)
+        fit_label(text, sizeof(text), next.preedit, panel_width - 20);
+        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, BLACK, 10, 5, 10, &width);
+        int available = panel_width - ARROWS_WIDTH - 20;
+        for (uint32_t i = 0; i < visible; ++i)
         {
-            int top = 32 + (int)i * ROW_HEIGHT;
-            if (i == next.selected) draw_rect(sht_img, ime_ct_sheet_img, 2, top, panel_width - 3, top + 23, GRAY);
-            char text[XIME_CANDIDATE_BYTES + 8];
-            sprintf(text, "%u. %s", i + 1, next.candidates[i]);
-            print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, BLACK, 10, top + 2, 10, &width);
+            int left = 10 + available * (int)i / (int)visible;
+            int right = 10 + available * (int)(i + 1) / (int)visible;
+            candidate_left[i] = left;
+            candidate_right[i] = right;
+            if (i == next.selected)
+                draw_rect(sht_img, ime_ct_sheet_img, left, CANDIDATE_TOP, right - 2,
+                          CANDIDATE_TOP + CANDIDATE_HEIGHT - 2, GRAY);
+            char label[XIME_LABEL_BYTES + 8];
+            sprintf(label, "%u.%s", i + 1, next.candidates[i]);
+            fit_label(text, sizeof(text), label, right - left - 8);
+            print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, BLACK, left + 3,
+                                   CANDIDATE_TOP + 3, 10, &width);
+        }
+        int arrow_x = panel_width - ARROWS_WIDTH;
+        char previous[] = "<", following[] = ">";
+        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, previous,
+                               next.flags & XIME_UI_PREVIOUS ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
+                               arrow_x + 5, CANDIDATE_TOP + 3, 10, &width);
+        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, following,
+                               next.flags & XIME_UI_NEXT ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
+                               arrow_x + 33, CANDIDATE_TOP + 3, 10, &width);
+        fit_label(text, sizeof(text), next.preview, panel_width - 20);
+        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, WIN_BLUE, 10, 62, 10, &width);
+        if (next.version == XIME_ABI_V2 && next.page_size != (uint32_t)layout_size &&
+            next.revision != layout_revision)
+        {
+            layout_revision = next.revision;
+            ime_ui_action(XIME_EVENT_LAYOUT, layout_size, next.revision, next.context);
         }
     }
-    refresh_part_sheet(sht_img, old_x, old_y, old_x + panel_width, old_y + panel_height);
-    refresh_part_sheet(sht_img, x, y, x + panel_width, y + panel_height);
+    refresh_part_sheet(sht_img, old_x, old_y, old_x + backing_width, old_y + panel_height);
+    refresh_part_sheet(sht_img, x, y, x + backing_width, y + panel_height);
 }
 
 bool graphics_ime_hit(int x, int y)
 {
-    return displayed_ui.visible && x >= panel_x && x < panel_x + panel_width && y >= panel_y &&
-           y < panel_y + 34 + (int)displayed_ui.count * ROW_HEIGHT;
+    return displayed_ui.visible && x >= panel_x && x < panel_x + panel_width &&
+           y >= panel_y && y < panel_y + panel_height;
+}
+
+static bool pointer_action(int x, int y, uint32_t *kind, uint64_t *value)
+{
+    if (!graphics_ime_hit(x, y)) return false;
+    x -= panel_x;
+    y -= panel_y;
+    if (y < CANDIDATE_TOP || y >= CANDIDATE_TOP + CANDIDATE_HEIGHT) return false;
+    if (x >= panel_width - ARROWS_WIDTH)
+    {
+        *kind = XIME_EVENT_PAGE;
+        *value = x < panel_width - ARROWS_WIDTH + 28 ? 0 : 1;
+        return displayed_ui.flags & (*value ? XIME_UI_NEXT : XIME_UI_PREVIOUS);
+    }
+    for (uint32_t i = 0; i < displayed_ui.count && i < (uint32_t)layout_size; ++i)
+    {
+        if (x >= candidate_left[i] && x < candidate_right[i])
+        {
+            *kind = XIME_EVENT_CANDIDATE;
+            *value = i;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool graphics_ime_pointer(int x, int y, bool pressed)
@@ -142,11 +245,19 @@ bool graphics_ime_pointer(int x, int y, bool pressed)
     if (pressed)
     {
         candidate_pressed = graphics_ime_hit(x, y);
+        pressed_kind = 0;
+        pointer_action(x, y, &pressed_kind, &pressed_value);
+        pressed_revision = displayed_ui.revision;
+        pressed_context = displayed_ui.context;
         return candidate_pressed;
     }
     if (!candidate_pressed) return false;
     candidate_pressed = false;
-    if (graphics_ime_hit(x, y) && y >= panel_y + 32) ime_candidate_click((uint32_t)(y - panel_y - 32) / ROW_HEIGHT);
+    uint32_t kind = 0;
+    uint64_t value = 0;
+    if (pointer_action(x, y, &kind, &value) && kind == pressed_kind && value == pressed_value &&
+        displayed_ui.revision == pressed_revision && displayed_ui.context == pressed_context)
+        ime_ui_action(kind, value, pressed_revision, pressed_context);
     return true;
 }
 
