@@ -264,7 +264,11 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
         vfs_close(v);
         return false;
     }
-    int ok = stbir_resize_uint8(b, w, h, 0, (uint8_t *)(buffer), ow, oh, 0, 4);
+    // The viewer caches native-resolution RGBA; preserve those pixels exactly
+    // and avoid running a resampling pass when no scaling is requested.
+    int ok = 1;
+    if (w == ow && h == oh) memcpy(buffer, b, (size_t)w * h * 4);
+    else ok = stbir_resize_uint8(b, w, h, 0, (uint8_t *)(buffer), ow, oh, 0, 4);
     stbi_image_free(b);
     vfs_close(v);
     return ok != 0;
@@ -321,13 +325,22 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
 
 void GetPictureSize(int *w, int *h, char *path)
 {
+    if (w == NULL || h == NULL) return;
+    *w = 0;
+    *h = 0;
+    if (path == NULL) return;
+
     image_decode_guard guard;
     if (!guard.locked) return;
-    int        bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
         write_serial_fmt("GetPictureSize: cannot open '%s'\n", path);
+        return;
+    }
+    if (v->size == 0 || v->size > 0x7fffffff)
+    {
+        vfs_close(v);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
@@ -337,16 +350,21 @@ void GetPictureSize(int *w, int *h, char *path)
         vfs_close(v);
         return;
     }
-    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) == v->size)
+    {
+        // Query the header without allocating/decompressing the full image.
+        // Applications can reject unreasonable dimensions before decoding.
+        int width = 0, height = 0, components = 0;
+        if (stbi_info_from_memory(bf, (int)v->size, &width, &height, &components) && width > 0 && height > 0)
+        {
+            *w = width;
+            *h = height;
+        }
+    }
+    else
     {
         write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-        free(bf);
-        vfs_close(v);
-        return;
     }
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, w, h, &bpp, 0);
-    /* source memory no longer needed after load */
     free(bf);
-    stbi_image_free(b);
     vfs_close(v);
 }

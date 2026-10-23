@@ -1049,6 +1049,7 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
 static void process_left_button_press(int x, int y)
 {
     process_left_button_down(x, y);
+    ms_dec.left_press_window = NULL;
 
     g_desktop_left_pressed = desktop_mouse_area_at(x, y);
     g_desktop_left_dragged = false;
@@ -1062,7 +1063,8 @@ static void process_left_button_press(int x, int y)
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
     if (current_window != NULL && current_window->w_sheet != NULL)
     {
-        send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y);
+        if (send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y))
+            ms_dec.left_press_window = current_window;
         process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
                                             y - current_window->w_sheet->by);
     }
@@ -1158,6 +1160,21 @@ static void process_window_resize_drag()
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 
+// Release is an edge, not a click: deliver it to the pressed window even when
+// the pointer left its client area. MSG_LBUTTON keeps its existing hit-tested
+// click behavior. Keep the press owner across focus changes; delete_window
+// clears it before freeing a window, just like the existing release owner.
+static void send_window_left_release(int x, int y)
+{
+    WINDOWLSP window = ms_dec.left_press_window;
+    ms_dec.left_press_window = NULL;
+    if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL) return;
+    int origin_x = window->w_sheet->bx + (window->type == XWIN_NORMAL ? 12 : 0);
+    int origin_y = window->w_sheet->by + (window->type == XWIN_NORMAL ? 27 : 0);
+    do_message(MSG_LBUTTONUP, (uint64_t)(int64_t)(x - origin_x), (uint64_t)(int64_t)(y - origin_y),
+               window->WinMPf, window->w_task);
+}
+
 void process_mouse_button()
 {
     if (sht_img == NULL) return;
@@ -1167,6 +1184,7 @@ void process_mouse_button()
     tby = get_mouse_y();
     uint8_t pending_down = __atomic_exchange_n(&ms_dec.pending_btn_down, 0, __ATOMIC_ACQ_REL);
     uint8_t pending_up = __atomic_exchange_n(&ms_dec.pending_btn_up, 0, __ATOMIC_ACQ_REL);
+    if ((pending_up & 1) && ms_dec.left) send_window_left_release(tbx, tby);
     if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
     if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
     bool button_changed = pending_down != 0 || pending_up != 0 || ms_dec.btn != ms_dec.last_btn;
@@ -2095,6 +2113,7 @@ void mouse_init()
     ms_dec.left_release_pending = false;
     ms_dec.left          = false;
     ms_dec.left_release_window  = NULL;
+    ms_dec.left_press_window = NULL;
     ms_dec.right         = false;
     ms_dec.center        = false;
     ms_dec.scroll        = 0;

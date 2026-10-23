@@ -856,6 +856,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         ms_dec.left_release_window  = NULL;
         ms_dec.left_release_pending = false;
     }
+    if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
     show_desktop_remove_window(windowls);
 
     bool need_refresh = false;
