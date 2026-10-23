@@ -194,7 +194,7 @@ def copy_system_apps(root: Path) -> None:
     system = root / "apps/system"
     builtin = root / "apps/builtin"
     apps = root / "apps"
-    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg"):
+    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg", "inmeth_pinyin"):
         cp(ROOT / f"out/{name}.elf", system)
     for name in ("calc", "texter", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
@@ -204,6 +204,8 @@ def copy_system_apps(root: Path) -> None:
 
 
 def copy_common_assets(root: Path) -> None:
+    (root / "system/licenses/inmeth_pinyin").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/inmeth_pinyin/data/LICENSE.pinyin-data", root / "system/licenses/inmeth_pinyin")
     cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/font")
     cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/font")
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/theme/skyglass")

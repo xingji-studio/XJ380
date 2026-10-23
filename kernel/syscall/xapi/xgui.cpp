@@ -336,6 +336,7 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     }
 
     uint64_t user_handle = (uint64_t)WindowHandle;
+    WindowHandle->WindowNodePtr->ime_user_handle = user_handle;
     if (!copy_to_user_pagedir(pagedir, (void *)handle, &user_handle, sizeof(user_handle)))
     {
         delete_window(xwmii, sht_img, WindowHandle->WindowNodePtr);

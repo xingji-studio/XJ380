@@ -1,3 +1,4 @@
+#include <graphics/ime.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -1069,6 +1070,7 @@ static void process_left_button_press(int x, int y)
 
 static void process_right_button_press(int x, int y)
 {
+    if (graphics_ime_hit(x, y)) return;
     if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
     ms_dec.right = true;
 
@@ -1165,6 +1167,8 @@ void process_mouse_button()
     tby = get_mouse_y();
     uint8_t pending_down = __atomic_exchange_n(&ms_dec.pending_btn_down, 0, __ATOMIC_ACQ_REL);
     uint8_t pending_up = __atomic_exchange_n(&ms_dec.pending_btn_up, 0, __ATOMIC_ACQ_REL);
+    if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
+    if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
     bool button_changed = pending_down != 0 || pending_up != 0 || ms_dec.btn != ms_dec.last_btn;
     bool mouse_moved = tbx != ms_dec.last_mouse_x || tby != ms_dec.last_mouse_y;
     bool left_down_after_up = (pending_down & 0x01) && (pending_up & 0x01) && (ms_dec.btn & 0x01);

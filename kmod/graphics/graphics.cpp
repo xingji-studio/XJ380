@@ -1,3 +1,5 @@
+#include <graphics/ime.h>
+#include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -174,14 +176,7 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 static void graphics_dispatch_keyboard_character()
 {
-    uint8_t value = get_keyboard_input();
-    if (value == 0 || xwmii == NULL || sht_img == NULL || ms_dec.sht_now == NULL) return;
-
-    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-    if (current_window == NULL) return;
-
-    uint64_t message_type = value != '\n' && value != '\b' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
-    do_message(message_type, 0, value, current_window->WinMPf, current_window->w_task);
+    graphics_ime_poll();
 }
 
 uint64_t do_xapi_PowerAction(uint64_t action)
@@ -197,6 +192,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     if (regs == NULL) return false;
     switch (syscall_number)
     {
+    case XAPI_IME_SET_CONTEXT: regs->rax = graphics_ime_set_context(regs->rdi); break;
     case XAPI_CREATE_WINDOW: regs->rax = (uint64_t)do_xapi_CreateWindow(regs->rdi, regs->rsi); break;
     case XAPI_SET_WINDOW_TITLE: regs->rax = (uint64_t)do_xapi_SetWindowTitle(regs->rdi, regs->rsi); break;
     case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
@@ -318,6 +314,7 @@ static void graphics_worker(void *)
         return;
 
     init_ttf();
+    graphics_ime_initialize();
     draw_mouse(sht_img, mouse_ct_sheet);
     allow_to_flush = true;
     winRD_lock = true;
@@ -337,6 +334,8 @@ static void graphics_worker(void *)
         serial_show_screen_overlay_now();
         scheduler_yield();
     }
+    ime_enable();
+    ime_service();
     const char *desktop_path = "/apps/system/desktop.elf";
     int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
     write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);

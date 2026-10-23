@@ -16,3 +16,5 @@
 #include "xtuiapi.h"
 #include "xapi_xml.h"
 #include "webrequest.h"
+
+#include "xime.h"

@@ -1,3 +1,6 @@
+#include <graphics/ime.h>
+#include <input_method.h>
+#include <xime.h>
 #include <proto.hpp>
 #include <atom_queue.h>
 #include <dlinker.h>
@@ -372,6 +375,7 @@ static void kb_usb_repeat_service()
         if (!slot->active || now < slot->next_repeat_ns) { continue; }
 
         kb_synth_enqueue_locked(slot->value);
+        keyboard_dispatch_key_message(MSG_KEYDOWN, slot->value);
         uint64_t rate = __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
         if (rate == 0) rate = 1;
         slot->next_repeat_ns = now + 1000000000ULL / rate;
@@ -438,24 +442,37 @@ uint8_t keyboard_translate_event_value(uint8_t make_code, bool extended,
     return keyboard_translate_base_make_code(make_code, shift, caps);
 }
 
-static WINDOWLSP keyboard_target_window()
+static spin_t gui_key_lock = SPIN_INIT;
+static ImeRawKey gui_keys[256];
+static size_t gui_key_head, gui_key_count;
+static bool gui_key_overflow;
+
+extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
 {
-    return sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (!value) return;
+    ImeRawKey event = {type, value, (uint64_t)ms_dec.sht_now,
+        (uint32_t)((kb_fifo.shift ? XIME_MOD_SHIFT : 0) | (kb_fifo.ctrl ? XIME_MOD_CTRL : 0) |
+                   (kb_fifo.alt ? XIME_MOD_ALT : 0) | (kb_fifo.win ? XIME_MOD_WIN : 0) |
+                   (kb_fifo.caps ? XIME_MOD_CAPS : 0))};
+    spin_lock(&gui_key_lock);
+    if (gui_key_count < 256) gui_keys[(gui_key_head + gui_key_count++) % 256] = event;
+    else gui_key_overflow = true;
+    spin_unlock(&gui_key_lock);
 }
 
-extern "C" void keyboard_dispatch_key_message(uint64_t msg_type, uint8_t value)
+bool keyboard_poll_gui_event(ImeRawKey *event)
 {
-    if (value == 0) {
-        return;
-    }
-
-    WINDOWLSP current_window = keyboard_target_window();
-    if (current_window == NULL) {
-        return;
-    }
-
-    process_text_input_box_key_event(ms_dec.sht_now, msg_type, value);
-    do_message(msg_type, NULL, value, current_window->WinMPf, current_window->w_task);
+    // Legacy FIFOs remain available to non-GUI callers. Drain their duplicate
+    // characters here; the GUI synthesizes characters from the same key event.
+    get_keyboard_input();
+    spin_lock(&gui_key_lock);
+    bool overflow = gui_key_overflow;
+    gui_key_overflow = false;
+    bool found = gui_key_count != 0;
+    if (found) { *event = gui_keys[gui_key_head]; gui_key_head = (gui_key_head + 1) % 256; --gui_key_count; }
+    spin_unlock(&gui_key_lock);
+    if (overflow) ime_reset_input();
+    return found;
 }
 
 static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
@@ -803,13 +820,12 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
         }
     }
 
+    keyboard_update_modifier_state(make_code, extended, pressed);
     keyboard_dispatch_key_message(
         pressed ? MSG_KEYDOWN : MSG_KEYUP,
         event_value
     );
     keyboard_long_press_event((uint16_t)(make_code | (extended ? 0x100 : 0)), event_value, pressed);
-
-    keyboard_update_modifier_state(make_code, extended, pressed);
 
     keyboard_emit_openxj380_socket(regs_ptr, error_code, x, make_code, event_value, extended, pressed);
 
@@ -939,6 +955,7 @@ extern "C" uint64_t keyboard_get_long_press_ms()
 extern "C" void keyboard_push_input(uint8_t value)
 {
     kb_synth_enqueue(value);
+    keyboard_dispatch_key_message(MSG_KEYDOWN, value);
 }
 
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed)

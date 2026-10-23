@@ -29,6 +29,9 @@ typedef struct WINDOWLS
     uint32_t  restore_height;
     bool      can_maximize;
     bool      can_resize;
+    uint64_t  ime_user_handle, ime_control;
+    uint32_t  ime_context_flags;
+    int32_t   ime_caret_x, ime_caret_y;
 } WINDOWLS;
 
 typedef struct WIN_THEME
@@ -94,3 +97,6 @@ void resize_theme_height(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, u
 void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);
 
 #endif
+
+void window_lifetime_lock();
+void window_lifetime_unlock();

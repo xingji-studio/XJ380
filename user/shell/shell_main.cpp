@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include "../xapi/include/krlibc.h"
 #include "../xapi/include/x3api.h"
 #include "convert.h"
@@ -56,7 +57,7 @@ void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         switch (Type)
         {
-        case MSG_CHAR: terminal_child_putchar((char)lData); break;
+        case MSG_CHAR: terminal_child_putchar(lData); break;
         case MSG_SPCHAR:
             if (lData == '\n') { terminal_child_submit_line(); }
             if (lData == '\b') { terminal_child_backspace(); }
@@ -102,6 +103,9 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     xapi_CreateWindow(&handle, &Winfo);
     xapi_SetIcon(handle, "/system/icon/terminal.png");
     SetMsgPrcor(handle, shell_MessagePrcor);
+    XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
+    ime.window = handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED; ime.caret_x = 10; ime.caret_y = 30;
+    xapi_ImeSetContext(&ime);
 
     mark_terminal();
 

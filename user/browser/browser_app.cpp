@@ -16,6 +16,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "../xapi/include/ime_utf8.h"
+#include "../xapi/include/xime.h"
 
 #include "../../include/user/settings.h"
 
@@ -1197,9 +1199,10 @@ private:
     void go_history(int delta);
     void reload_current();
     void stop_loading();
+    void update_ime_context();
     void focus_url(bool select_all);
     void focus_find(bool select_all);
-    void insert_char(char ch);
+    void insert_char(uint64_t packed);
     void backspace_input();
     void update_find_matches();
     void find_next(int direction);
@@ -2153,6 +2156,28 @@ void BrowserApp::execute_command(BrowserCommand command)
     }
 }
 
+void BrowserApp::update_ime_context()
+{
+    XImeContext ime = {};
+    ime.size = sizeof(ime);
+    ime.version = XIME_ABI_VERSION;
+    ime.window = window_;
+    const bool url = input_mode_ == BrowserInputMode::Url;
+    const char *buffer = url ? url_input_ : find_input_;
+    const int length = url ? input_len_ : find_len_;
+    const int cursor = url ? input_cursor_ : find_cursor_;
+    const int left = url ? BROWSER_INPUT_X : BROWSER_FIND_X;
+    const int right = url ? input_right() : find_right();
+    const std::string visible = clipped_tail_for_width(buffer, right - left - 16);
+    const int position = std::clamp(cursor - (length - static_cast<int>(visible.size())),
+                                    0, static_cast<int>(visible.size()));
+    ime.control = url ? 1 : 2;
+    ime.flags = XIME_CONTEXT_ENABLED;
+    ime.caret_x = std::min(right - 6, left + 8 + text_width_px(visible.substr(0, position), 10));
+    ime.caret_y = url ? BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT : BROWSER_FIND_Y + BROWSER_FIND_HEIGHT;
+    xapi_ImeSetContext(&ime);
+}
+
 void BrowserApp::focus_url(bool select_all)
 {
     input_mode_ = BrowserInputMode::Url;
@@ -2179,27 +2204,20 @@ void BrowserApp::focus_find(bool select_all)
     invalidate_header();
 }
 
-void BrowserApp::insert_char(char ch)
+void BrowserApp::insert_char(uint64_t packed)
 {
+    char bytes[8] = {}; memcpy(bytes, &packed, sizeof(packed));
+    size_t count = ime_utf8_scalar_bytes(bytes, 4);
+    if (!count || (unsigned char)bytes[0] < ' ') return;
     char *buffer = input_mode_ == BrowserInputMode::Url ? url_input_ : find_input_;
     int &length = input_mode_ == BrowserInputMode::Url ? input_len_ : find_len_;
     int &cursor = input_mode_ == BrowserInputMode::Url ? input_cursor_ : find_cursor_;
-    const int capacity = input_mode_ == BrowserInputMode::Url ? static_cast<int>(sizeof(url_input_)) : static_cast<int>(sizeof(find_input_));
-
-    if (length >= capacity - 1) {
-        return;
-    }
-
-    for (int i = length; i >= cursor; --i) {
-        buffer[i + 1] = buffer[i];
-    }
-    buffer[cursor++] = ch;
-    ++length;
-    buffer[length] = '\0';
-
-    if (input_mode_ == BrowserInputMode::Find) {
-        update_find_matches();
-    }
+    const size_t capacity = input_mode_ == BrowserInputMode::Url ? sizeof(url_input_) : sizeof(find_input_);
+    if ((size_t)length + count >= capacity) return;
+    memmove(buffer + cursor + count, buffer + cursor, length - cursor + 1);
+    memcpy(buffer + cursor, bytes, count);
+    cursor += (int)count; length += (int)count;
+    if (input_mode_ == BrowserInputMode::Find) update_find_matches();
     invalidate_header();
 }
 
@@ -2213,11 +2231,10 @@ void BrowserApp::backspace_input()
         return;
     }
 
-    for (int i = cursor - 1; i < length; ++i) {
-        buffer[i] = buffer[i + 1];
-    }
-    --cursor;
-    --length;
+    int previous = (int)ime_utf8_previous(buffer, cursor);
+    memmove(buffer + previous, buffer + cursor, length - cursor + 1);
+    length -= cursor - previous;
+    cursor = previous;
 
     if (input_mode_ == BrowserInputMode::Find) {
         update_find_matches();
@@ -2301,7 +2318,9 @@ std::string BrowserApp::clipped_tail_for_width(const std::string &text, int widt
     std::string visible = text;
     while (!visible.empty() &&
            xapi_CalcTextWidth(const_cast<char *>(visible.c_str()), 10) > static_cast<unsigned long long>(width)) {
-        visible.erase(visible.begin());
+        // Clipping must remove a complete scalar, as insertion/backspace do.
+        const size_t bytes = ime_utf8_scalar_bytes(visible.data(), visible.size());
+        visible.erase(0, bytes ? bytes : 1);
     }
     return visible;
 }
@@ -2455,9 +2474,9 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
 {
     switch (type) {
     case MSG_CHAR:
-        if (static_cast<char>(lData) >= ' ') {
+        if (static_cast<unsigned char>(lData) >= ' ') {
             startup_guard_ = false;
-            insert_char(static_cast<char>(lData));
+            insert_char(lData);
         }
         break;
     case MSG_SPCHAR:
@@ -2508,6 +2527,7 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
     default:
         break;
     }
+    if (type != MSG_MOVE && type != MSG_ROLLER) update_ime_context();
 }
 
 void BrowserApp::load_current_url()
@@ -2863,6 +2883,7 @@ int BrowserApp::run()
         }
     });
 
+    update_ime_context();
     render();
 
     while (true) {

@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include "../xapi/include/krlibc.h"
 #include "../xapi/include/x3api.h"
 #include "convert.h"
@@ -52,17 +53,15 @@ char app_input_buffer[1024];
 int  p_input_buffer = 0;
 bool input_is_enter = false;
 
-void terminal_child_putchar(char ch)
+void terminal_child_putchar(uint64_t packed)
 {
-    if (p_input_buffer >= (int)sizeof(app_input_buffer) - 2) return;
-
-    char text[2] = {ch, '\0'};
-    app_input_buffer[p_input_buffer++] = ch;
-    app_input_buffer[p_input_buffer] = '\0';
+    char text[8] = {}; memcpy(text, &packed, sizeof(packed));
+    size_t count = ime_utf8_scalar_bytes(text, 4);
+    if (!count || p_input_buffer + count >= sizeof(app_input_buffer)) return;
+    memcpy(app_input_buffer + p_input_buffer, text, count);
+    p_input_buffer += count; app_input_buffer[p_input_buffer] = 0;
     ptt_console_sp(text);
-    reset_terminal_cursor_blink();
-    show_terminal_cursor(false);
-    xapi_RefreshWindow(handle);
+    reset_terminal_cursor_blink(); show_terminal_cursor(false); xapi_RefreshWindow(handle);
 }
 
 bool terminal_child_special_key(uint64_t key)
@@ -110,17 +109,19 @@ void terminal_child_backspace()
 {
     if (p_input_buffer <= 0) return;
 
-    p_input_buffer--;
+    int previous = (int)ime_utf8_previous(app_input_buffer, p_input_buffer);
+    int width = p_input_buffer - previous > 1 ? 18 : 9;
+    p_input_buffer = previous;
     app_input_buffer[p_input_buffer] = '\0';
 
     hide_terminal_cursor(false);
-    if (cur_x != 8) { cur_x -= 9; }
+    if (cur_x != 8) { cur_x -= width; }
     else
     {
         cur_x  = TML_X - 17;
         cur_y -= 16;
     }
-    xapi_DrawRect(handle, cur_x, cur_y, cur_x + 9, cur_y + 16, BACKGROUND_COLOR, true);
+    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + 16, BACKGROUND_COLOR, true);
     reset_terminal_cursor_blink();
     show_terminal_cursor(false);
     xapi_RefreshWindow(handle);
@@ -165,17 +166,12 @@ void tam_flush_buffer()
         char_buffer[p_chbuffer] = '\0';
         char temp[256];
         strcpy(temp, char_buffer);
-        int temp_pchb = p_chbuffer;
-
-        hide_terminal_cursor(false);
-        if (cur_x + temp_pchb * 9 >= TML_X - 8) { newline(); }
-
         p_chbuffer = 0;
-        xapi_DrawSWText(handle, cur_x, cur_y, temp, TERMINAL_TEXT_COLOR);
-
-        strcpy(&app_input_buffer[p_input_buffer], char_buffer);
-        p_input_buffer += strlen(char_buffer);
-        cur_x += temp_pchb * 9;
+        size_t count = strlen(temp);
+        if (p_input_buffer + count >= sizeof(app_input_buffer)) return;
+        memcpy(app_input_buffer + p_input_buffer, temp, count + 1);
+        p_input_buffer += count;
+        ptt_console_sp(temp);
         reset_terminal_cursor_blink();
         show_terminal_cursor(false);
         xapi_RefreshWindow(handle);

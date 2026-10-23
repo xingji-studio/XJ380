@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include "st_proto.h"
 #include "convert.h"
 #include "gh_sign.h"
@@ -191,14 +192,13 @@ void print_to_console_zh(char *str)
 
 void putchar_at_cur(char *ch)
 {
-    if (p_chbuffer < 255)
+    size_t count = ime_utf8_scalar_bytes(ch, 4);
+    if (!count) return;
+    if (p_chbuffer + count >= sizeof(char_buffer)) flush_buffer();
+    if (p_chbuffer + count < sizeof(char_buffer))
     {
-        char_buffer[p_chbuffer++] = *ch;
-    }
-    else
-    {
-        flush_buffer();
-        if (p_chbuffer < 255) { char_buffer[p_chbuffer++] = *ch; }
+        memcpy(char_buffer + p_chbuffer, ch, count);
+        p_chbuffer += count; char_buffer[p_chbuffer] = 0;
     }
 }
 
@@ -214,18 +214,21 @@ void newline()
 void backspace()
 {
     if (p_inbuf == 0) return;
+    int previous = (int)ime_utf8_previous(input_buf, p_inbuf);
+    int width = p_inbuf - previous > 1 ? 18 : 9;
     hide_terminal_cursor(false);
-    if (cur_x != 8) { cur_x -= 9; }
+    if (cur_x != 8) { cur_x -= width; }
     else
     {
         cur_x  = TML_X - 17;
         cur_y -= 16;
     }
-    xapi_DrawRect(handle, cur_x, cur_y, cur_x + 9, cur_y + 16, BACKGROUND_COLOR, true);
+    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + 16, BACKGROUND_COLOR, true);
     reset_terminal_cursor_blink();
     show_terminal_cursor(false);
     xapi_RefreshWindow(handle);
-    p_inbuf--;
+    p_inbuf = previous;
+    input_buf[p_inbuf] = 0;
 }
 
 void flush_buffer()
@@ -240,17 +243,12 @@ void flush_buffer()
         char_buffer[p_chbuffer] = '\0';
         char temp[256];
         strcpy(temp, char_buffer);
-        int temp_pchb = p_chbuffer;
-
-        hide_terminal_cursor(false);
-        if (cur_x + temp_pchb * 9 >= TML_X - 8) { newline(); }
-
         p_chbuffer = 0;
-        xapi_DrawSWText(handle, cur_x, cur_y, temp, TERMINAL_TEXT_COLOR);
-
-        strcpy(&input_buf[p_inbuf], char_buffer);
-        p_inbuf += strlen(char_buffer);
-        cur_x += temp_pchb * 9;
+        size_t count = strlen(temp);
+        if (p_inbuf + count >= sizeof(input_buf)) return;
+        memcpy(input_buf + p_inbuf, temp, count + 1);
+        p_inbuf += count;
+        ptt_console_sp(temp);
         reset_terminal_cursor_blink();
         show_terminal_cursor(false);
         xapi_RefreshWindow(handle);

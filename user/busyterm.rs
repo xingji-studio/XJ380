@@ -263,7 +263,13 @@ static PALETTE: [u32; 16] = [
     0x79c0ffff, 0xd2a8ffff, 0x56d4ddff, 0xf0f6fcff,
 ];
 
+#[repr(C)]
+struct XImeContext {
+    size: u32, version: u32, window: u64, control: u64,
+    flags: u32, reserved: u32, caret_x: i32, caret_y: i32,
+}
 unsafe extern "C" {
+    fn xapi_ImeSetContext(context: *const XImeContext) -> i64;
     static mut errno: c_int;
     fn xapi_CreateWindow(handle: *mut Hdl, window: *mut XWindow);
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
@@ -1071,8 +1077,10 @@ extern "C" fn busyterm_msg(type_: u64, h_data: u64, l_data: u64) {
                     return;
                 }
             }
-            let one = [c];
-            send_child(one.as_ptr() as *const c_char, 1);
+            let bytes = l_data.to_le_bytes();
+            let count = if c < 0x80 { 1 } else if c >= 0xc2 && c <= 0xdf { 2 }
+                else if c >= 0xe0 && c <= 0xef { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 };
+            if count > 0 { send_child(bytes.as_ptr() as *const c_char, count); }
         } else if type_ == MSG_SPCHAR {
             if l_data == TERM_KEY_CTRL {
                 G_CTRL_DOWN = true;
@@ -1260,6 +1268,9 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
         xapi_CreateWindow(&raw mut G_WINDOW, &mut win);
         xapi_SetIcon(G_WINDOW, c"/system/icon/terminal.png".as_ptr() as *mut c_char);
         SetMsgPrcor(G_WINDOW, busyterm_msg);
+        let ime = XImeContext { size: core::mem::size_of::<XImeContext>() as u32, version: 1,
+            window: G_WINDOW, control: 1, flags: 1, reserved: 0, caret_x: 10, caret_y: 30 };
+        xapi_ImeSetContext(&ime);
         let (cols, rows) = calculate_terminal_geometry(BUSY_WIDTH, BUSY_HEIGHT);
         G_TERM_COLS = cols;
         G_TERM_ROWS = rows;

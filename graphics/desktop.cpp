@@ -271,7 +271,7 @@ void flush_task_dock()
     if (have_full_screen_app) return;
     // Keep the metadata spin lock out of image decoding, allocation, and
     // compositor refresh. Those operations may yield or wait on other locks.
-    if (mutex_lock(&task_dock_render_lock) < 0) return;
+    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
 
     TASK_DOCK_RENDER_ITEM *items = NULL;
     int count = snapshot_task_dock(&items);

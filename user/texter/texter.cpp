@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include <x3api.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -377,10 +378,22 @@ static void delete_backward()
         return;
     }
     if (g_cursor <= 0) return;
-    memmove(g_text + g_cursor - 1, g_text + g_cursor, (size_t)(g_length - g_cursor + 1));
-    g_cursor--;
-    g_length--;
+    int start = (int)ime_utf8_previous(g_text, g_cursor);
+    memmove(g_text + start, g_text + g_cursor, (size_t)(g_length - g_cursor + 1));
+    g_length -= g_cursor - start;
+    g_cursor = start;
     mark_dirty(true);
+}
+
+static int scalar_size(int pos)
+{
+    size_t count = ime_utf8_scalar_bytes(g_text + pos, g_length - pos);
+    return (int)(count ? count : 1);
+}
+
+static int scalar_columns(int pos)
+{
+    return scalar_size(pos) > 1 ? 2 : 1;
 }
 
 static void cursor_line_col(int pos, int *line, int *col)
@@ -389,13 +402,14 @@ static void cursor_line_col(int pos, int *line, int *col)
     int c = 0;
     if (pos < 0) pos = 0;
     if (pos > g_length) pos = g_length;
-    for (int i = 0; i < pos; ++i) {
+    for (int i = 0; i < pos;) {
         if (g_text[i] == '\n') {
             l++;
             c = 0;
         } else {
-            c++;
+            c += scalar_columns(i);
         }
+        i += scalar_size(i);
     }
     *line = l;
     *col = c;
@@ -405,15 +419,16 @@ static int position_from_line_col(int target_line, int target_col)
 {
     int line = 0;
     int col = 0;
-    for (int i = 0; i < g_length; ++i) {
-        if (line == target_line && col == target_col) return i;
+    for (int i = 0; i < g_length;) {
+        if (line == target_line && col + scalar_columns(i) > target_col) return i;
         if (g_text[i] == '\n') {
             if (line == target_line) return i;
             line++;
             col = 0;
         } else {
-            col++;
+            col += scalar_columns(i);
         }
+        i += scalar_size(i);
     }
     return g_length;
 }
@@ -438,6 +453,7 @@ static void move_cursor_to(int pos, bool keep_selection)
 {
     if (pos < 0) pos = 0;
     if (pos > g_length) pos = g_length;
+    while (pos > 0 && pos < g_length && ((unsigned char)g_text[pos] & 0xc0) == 0x80) --pos;
     if (!keep_selection) g_select_anchor = -1;
     else if (g_select_anchor < 0) g_select_anchor = g_cursor;
     g_cursor = pos;
@@ -548,9 +564,11 @@ static void render_text_area()
         xapi_DrawSWText(g_handle, gutter_left() + 10, y, line_label, TXR_COLOR_MUTED);
     }
 
-    for (int i = 0; i <= g_length; ++i) {
+    for (int i = 0; i <= g_length;) {
         bool end = i == g_length;
         char ch = end ? '\0' : g_text[i];
+        int count = end ? 0 : scalar_size(i);
+        int columns = end ? 0 : scalar_columns(i);
 
         if (line_no >= g_scroll_y && line_no < g_scroll_y + rows) {
             int visible_col = col - g_scroll_x;
@@ -558,9 +576,11 @@ static void render_text_area()
                 int x = text_area_left() + visible_col * TXR_CHAR_W;
                 int y = text_area_top() + (line_no - g_scroll_y) * TXR_LINE_H;
                 if (sel_start >= 0 && i >= sel_start && i < sel_end) {
-                    xapi_DrawRect(g_handle, x - 1, y, x + TXR_CHAR_W, y + TXR_LINE_H - 1, TXR_COLOR_SELECTION, true);
+                    xapi_DrawRect(g_handle, x - 1, y, x + columns * TXR_CHAR_W,
+                                  y + TXR_LINE_H - 1, TXR_COLOR_SELECTION, true);
                 }
-                char buf[2] = {ch, '\0'};
+                char buf[5] = {};
+                memcpy(buf, g_text + i, count);
                 xapi_DrawSWText(g_handle, x, y, buf, TXR_COLOR_TEXT);
             }
             if (i == g_cursor && !cursor_drawn) {
@@ -569,6 +589,11 @@ static void render_text_area()
                 if (cursor_x < text_area_left()) cursor_x = text_area_left();
                 if (cursor_x > text_area_right()) cursor_x = text_area_right();
                 xapi_DrawLine(g_handle, cursor_x, cursor_y, cursor_x, cursor_y + TXR_LINE_H - 2, TXR_COLOR_BLUE);
+                XImeContext ime = {};
+                ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
+                ime.window = g_handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED;
+                ime.caret_x = cursor_x; ime.caret_y = cursor_y + TXR_LINE_H;
+                xapi_ImeSetContext(&ime);
                 cursor_drawn = true;
             }
         }
@@ -578,8 +603,9 @@ static void render_text_area()
             line_no++;
             col = 0;
         } else {
-            col++;
+            col += columns;
         }
+        i += count;
     }
 
     if (!cursor_drawn) {
@@ -646,11 +672,12 @@ static int position_from_mouse(int x, int y)
     return position_from_line_col(g_scroll_y + row, g_scroll_x + col);
 }
 
-static void handle_char(char ch)
+static void handle_char(uint64_t packed)
 {
-    if (ch == '\r' || ch < ' ') return;
-    char buf[2] = {ch, '\0'};
-    insert_bytes(buf, 1);
+    char buf[8] = {}; memcpy(buf, &packed, sizeof(packed));
+    size_t count = ime_utf8_scalar_bytes(buf, 4);
+    if (!count || (unsigned char)buf[0] < ' ') return;
+    insert_bytes(buf, (int)count);
     ensure_cursor_visible();
     request_text_redraw();
 }
@@ -664,7 +691,7 @@ static void move_cursor_left()
         move_cursor_to(sel_start, false);
         return;
     }
-    if (g_cursor > 0) move_cursor_to(g_cursor - 1, false);
+    if (g_cursor > 0) move_cursor_to((int)ime_utf8_previous(g_text, g_cursor), false);
 }
 
 static void move_cursor_right()
@@ -676,7 +703,11 @@ static void move_cursor_right()
         move_cursor_to(sel_end, false);
         return;
     }
-    if (g_cursor < g_length) move_cursor_to(g_cursor + 1, false);
+    if (g_cursor < g_length)
+    {
+        size_t n = ime_utf8_scalar_bytes(g_text + g_cursor, g_length - g_cursor);
+        move_cursor_to(g_cursor + (int)(n ? n : 1), false);
+    }
 }
 
 static void move_cursor_up()
@@ -721,8 +752,10 @@ static void delete_forward()
         return;
     }
     if (g_cursor >= g_length) return;
-    memmove(g_text + g_cursor, g_text + g_cursor + 1, (size_t)(g_length - g_cursor));
-    g_length--;
+    size_t n = ime_utf8_scalar_bytes(g_text + g_cursor, g_length - g_cursor);
+    if (!n) n = 1;
+    memmove(g_text + g_cursor, g_text + g_cursor + n, (size_t)(g_length - g_cursor + 1) - n);
+    g_length -= (int)n;
     mark_dirty(true);
 }
 
@@ -793,11 +826,11 @@ static void handle_control(UINT64 id)
     }
 }
 
-static void texter_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
+static void texter_handle_message(UINT64 type, UINT64 hData, UINT64 lData)
 {
     switch (type) {
     case MSG_CHAR:
-        handle_char((char)lData);
+        handle_char(lData);
         break;
     case MSG_SPCHAR:
         handle_special(lData);
@@ -835,6 +868,37 @@ static void texter_message_proc(UINT64 type, UINT64 hData, UINT64 lData)
     }
 }
 
+struct TexterMessage
+{
+    UINT64 type, high, low;
+};
+
+// The XAPI callback runs on its message thread. Transfer complete messages to
+// the editor thread so rendering never reads a buffer being reallocated/edited.
+static TexterMessage g_messages[256];
+static unsigned g_message_read, g_message_write;
+
+static void texter_message_proc(UINT64 type, UINT64 high, UINT64 low)
+{
+    unsigned write = __atomic_load_n(&g_message_write, __ATOMIC_RELAXED);
+    unsigned next = (write + 1) % 256;
+    while (next == __atomic_load_n(&g_message_read, __ATOMIC_ACQUIRE)) xapi_Sleep(1);
+    g_messages[write] = {type, high, low};
+    __atomic_store_n(&g_message_write, next, __ATOMIC_RELEASE);
+}
+
+static void process_editor_messages()
+{
+    unsigned read = __atomic_load_n(&g_message_read, __ATOMIC_RELAXED);
+    while (read != __atomic_load_n(&g_message_write, __ATOMIC_ACQUIRE))
+    {
+        TexterMessage message = g_messages[read];
+        read = (read + 1) % 256;
+        __atomic_store_n(&g_message_read, read, __ATOMIC_RELEASE);
+        texter_handle_message(message.type, message.high, message.low);
+    }
+}
+
 static int texter_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
@@ -860,10 +924,14 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
     if (g_handle == 0) return -1;
     xapi_SetIcon(g_handle, "/system/icon/texter.png");
     SetMsgPrcor(g_handle, texter_message_proc);
+    XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
+    ime.window = g_handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED; ime.caret_x = 80; ime.caret_y = 145;
+    xapi_ImeSetContext(&ime);
     update_title();
     g_need_redraw = true;
 
     while (g_running) {
+        process_editor_messages();
         if (g_need_redraw) render_editor();
         xapi_Sleep(16);
     }

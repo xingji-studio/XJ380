@@ -1,3 +1,4 @@
+#include <input_method.h>
 #include <dlinker.h>
 #include <atom_queue.h>
 #include <cpu/regio.h>
@@ -36,6 +37,7 @@ EXPORT_SYMBOL(delay_ms);
 EXPORT_SYMBOL(delay_s_hp);
 EXPORT_SYMBOL(do_message);
 EXPORT_SYMBOL(mutex_lock);
+EXPORT_SYMBOL(mutex_lock_recoverable);
 EXPORT_SYMBOL(mutex_unlock);
 EXPORT_SYMBOL(mutex_abort_for_process);
 EXPORT_SYMBOL(kill_thread);
@@ -82,3 +84,14 @@ EXPORT_SYMBOL(ungetc);
 EXPORT_SYMBOL(xapi_parseXml);
 EXPORT_SYMBOL(xapi_freeXmlTree);
 EXPORT_SYMBOL_OBJECT(current_user);
+
+EXPORT_SYMBOL(ime_enable);
+EXPORT_SYMBOL(ime_service);
+EXPORT_SYMBOL(ime_set_focus);
+EXPORT_SYMBOL(ime_set_modifiers);
+EXPORT_SYMBOL(ime_reset_input);
+EXPORT_SYMBOL(ime_take_delivery);
+EXPORT_SYMBOL(ime_snapshot_ui);
+EXPORT_SYMBOL(ime_candidate_click);
+EXPORT_SYMBOL(do_message_unfiltered);
+EXPORT_SYMBOL(ime_set_text_sink);

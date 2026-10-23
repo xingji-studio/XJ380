@@ -1,3 +1,5 @@
+#include <graphics/ime.h>
+SHEET *ime_ct_sheet_img = NULL;
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <fbdev.h>
@@ -57,40 +59,21 @@ void sheet_manager_note_mutation()
     __atomic_add_fetch(&g_sheet_generation, 1ULL, __ATOMIC_RELEASE);
 }
 
-static void keep_mouse_sheet_on_top_locked(SHEET_INFO *sht, SHEET *new_sheet)
+static void move_system_sheet_to_tail_locked(SHEET_INFO *sht, SHEET *sheet)
 {
-    if (sht == NULL || mouse_ct_sheet_img == NULL || mouse_ct_sheet_img == new_sheet ||
-        sht->start == NULL || mouse_ct_sheet_img->next == NULL)
-    {
-        return;
-    }
-
-    if (mouse_ct_sheet_img->front != NULL)
-    {
-        mouse_ct_sheet_img->front->next = mouse_ct_sheet_img->next;
-    }
-    else
-    {
-        sht->start = mouse_ct_sheet_img->next;
-    }
-    mouse_ct_sheet_img->next->front = mouse_ct_sheet_img->front;
-
+    if (!sht || !sheet || !sheet->next) return;
+    if (sheet->front) sheet->front->next = sheet->next;
+    else sht->start = sheet->next;
+    sheet->next->front = sheet->front;
     SHEET *tail = sht->start;
-    while (tail != NULL && tail->next != NULL)
-    {
-        tail = tail->next;
-    }
-    if (tail == NULL)
-    {
-        sht->start = mouse_ct_sheet_img;
-        mouse_ct_sheet_img->front = NULL;
-        mouse_ct_sheet_img->next = NULL;
-        return;
-    }
+    while (tail->next) tail = tail->next;
+    tail->next = sheet; sheet->front = tail; sheet->next = NULL;
+}
 
-    tail->next = mouse_ct_sheet_img;
-    mouse_ct_sheet_img->front = tail;
-    mouse_ct_sheet_img->next = NULL;
+static void keep_mouse_sheet_on_top_locked(SHEET_INFO *sht, SHEET *)
+{
+    move_system_sheet_to_tail_locked(sht, ime_ct_sheet_img);
+    move_system_sheet_to_tail_locked(sht, mouse_ct_sheet_img);
 }
 
 static bool sheet_flush_try_begin()
@@ -501,7 +484,7 @@ bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
         // 直接分配下一个
         if (front_p != NULL)
         {
-            for (int i = 0; i < sht->sheet_num - 4; i++)
+            for (int i = 0; i < sht->sheet_num - (ime_ct_sheet_img ? 5 : 4); i++)
             {
                 front_p = front_p->next;
             }

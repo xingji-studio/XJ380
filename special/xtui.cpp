@@ -1,3 +1,4 @@
+#include <input_method.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -371,15 +372,12 @@ char do_xapi_Getch()
         }
         if (front_p->xtttp_stc->is_shell)
         {
-            // 等待命令行输入
-            front_p->xtttp_stc->wait_for_getch = true;
             while (true)
             {
-                if (!front_p->xtttp_stc->wait_for_getch) break;
+                int value = message_getch_try(front_p->xtttp_stc);
+                if (value >= 0) return (char)value;
                 scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
             }
-            // found it!
-            return front_p->xtttp_stc->char_for_getch;
         }
         front_p = front_p->parent_task;
     }
@@ -500,7 +498,7 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0) pid = create_user_process_from_file((char *)XJ380_CTRLMENU_PATH, parent, argv);
+    if (pid < 0) pid = ime_launch_manager(parent, argv);
     // The process table protects the running instance. Release this reservation
     // after both successful and failed launches so a later request can retry.
     __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);

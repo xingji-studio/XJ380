@@ -75,7 +75,7 @@ struct image_decode_guard
 {
     bool locked;
 
-    image_decode_guard() : locked(mutex_lock(&PPlk) == 0) {}
+    image_decode_guard() : locked(mutex_lock_recoverable(&PPlk) == 0) {}
 
     ~image_decode_guard()
     {
