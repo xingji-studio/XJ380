@@ -50,6 +50,7 @@ extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptIn
 extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed);
+extern "C" void keyboard_service_global_shortcuts();
 
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
@@ -176,6 +177,7 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 static void graphics_dispatch_keyboard_character()
 {
+    keyboard_service_global_shortcuts();
     graphics_ime_poll();
 }
 
