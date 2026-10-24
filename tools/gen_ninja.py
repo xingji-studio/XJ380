@@ -692,6 +692,18 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         )
     )
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
+    space_paint_sources = [
+        "space-paint/main.cpp", "space-paint/app.cpp", "space-paint/ui.cpp",
+        "space-paint/canvas.cpp", "space-paint/tools.cpp", "space-paint/history.cpp",
+        "space-paint/image_io.cpp", "space-paint/png_codec.cpp",
+    ]
+    targets.append(grouped_cpp_app(
+        n, "space-paint", space_paint_sources, "space-paint", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/space-paint") + [
+            ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
+            ROOT / "third_party/litehtml/containers/test/lodepng.h",
+        ],
+    ))
     targets.append(grouped_cpp_app(n, "taskmgr", ["taskmgr/taskmgr.cpp"], "taskmgr", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "filedlg", ["filedlg/filedlg.cpp"], "filedlg", core_objs, liballoc, common_implicit))
     targets.append(

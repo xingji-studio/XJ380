@@ -196,7 +196,7 @@ def copy_system_apps(root: Path) -> None:
     apps = root / "apps"
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg", "inmeth_pinyin"):
         cp(ROOT / f"out/{name}.elf", system)
-    for name in ("calc", "texter", "picturer", "browser", "nut"):
+    for name in ("calc", "texter", "space-paint", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
         cp(ROOT / f"out/{name}.elf", apps)
@@ -214,6 +214,9 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "graphics/peek.png", root / "system/foxland")
     cp_glob("graphics/logo/*.*", root / "system")
     cp_glob("graphics/icon/*.*", root / "system/icon")
+    cp(ROOT / "user/space-paint/assets/space-paint.png", root / "system/icon")
+    (root / "system/licenses/space-paint").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/space-paint/assets/LICENSE.LodePNG", root / "system/licenses/space-paint")
 
 
 def copy_modules(root: Path) -> None:
@@ -509,6 +512,7 @@ def size_report() -> None:
             Path("out/installer.elf"),
             Path("out/calc.elf"),
             Path("out/texter.elf"),
+            Path("out/space-paint.elf"),
             Path("out/picturer.elf"),
             Path("out/browser.elf"),
             Path("out/httpget.elf"),
