@@ -68,7 +68,8 @@ enum WindowResizeEdge
     WindowResizeBottom = 8,
 };
 
-static const int WINDOW_RESIZE_HOTZONE = 10;
+static const int WINDOW_RESIZE_HOTZONE = 7;
+static const int WINDOW_TOP_RESIZE_INSET = 4;
 static const int WINDOW_SNAP_HOTZONE = 8;
 static const int WINDOW_DRAG_THRESHOLD = 6;
 static const int WINDOW_SNAP_PREVIEW_INSET = 8;
@@ -446,7 +447,8 @@ static uint8_t get_window_resize_edges(WINDOWLS *window, int x, int y)
     if (x <= right + WINDOW_RESIZE_HOTZONE &&
         (x >= right - WINDOW_RESIZE_HOTZONE || (x >= right - 12 && y >= content_top && y <= content_bottom)))
         edges |= WindowResizeRight;
-    if (y >= top - WINDOW_RESIZE_HOTZONE && y <= top + WINDOW_RESIZE_HOTZONE) edges |= WindowResizeTop;
+    // Leave most of the title bar available for dragging the window.
+    if (y >= top - WINDOW_RESIZE_HOTZONE && y <= top + WINDOW_TOP_RESIZE_INSET) edges |= WindowResizeTop;
     if (y <= bottom + WINDOW_RESIZE_HOTZONE && y >= bottom - 20) edges |= WindowResizeBottom;
 
     return edges;
