@@ -1,7 +1,10 @@
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
 
@@ -52,14 +55,34 @@ static void current_user_desktop_path(char *path, size_t path_size)
         snprintf(path, path_size, "/users/%s/desktop", user.name);
 }
 
+static bool write_all(int fd, const void *buffer, size_t length)
+{
+    const unsigned char *cursor = (const unsigned char *)buffer;
+    while (length > 0)
+    {
+        ssize_t written = write(fd, cursor, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        cursor += (size_t)written;
+        length -= (size_t)written;
+    }
+    return true;
+}
+
 static bool write_bmp(const char *path, int x1, int y1, int x2, int y2)
 {
+    if (g_capture == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
+        (UINT32)x2 >= g_screen_width || (UINT32)y2 >= g_screen_height)
+        return false;
+
     int width  = x2 - x1 + 1;
     int height = y2 - y1 + 1;
-    if (width <= 0 || height <= 0 || g_capture == NULL) return false;
+    UINT64 row_bytes64  = ((UINT64)width * 3 + 3) & ~(UINT64)3;
+    UINT64 image_size64 = row_bytes64 * (UINT64)height;
+    if (image_size64 > 0xffffffffULL - 54) return false;
 
-    UINT32        row_bytes  = (UINT32)(((width * 3) + 3) & ~3);
-    UINT32        image_size = row_bytes * (UINT32)height;
+    UINT32        row_bytes  = (UINT32)row_bytes64;
+    UINT32        image_size = (UINT32)image_size64;
     UINT32        file_size  = 54 + image_size;
     unsigned char header[54];
     memset(header, 0, sizeof(header));
@@ -86,9 +109,12 @@ static bool write_bmp(const char *path, int x1, int y1, int x2, int y2)
     header[36] = (unsigned char)((image_size >> 16) & 0xff);
     header[37] = (unsigned char)((image_size >> 24) & 0xff);
 
-    FILE *file = fopen(path, "wb");
-    if (file == NULL) return false;
-    bool           success = fwrite(header, 1, sizeof(header), file) == sizeof(header);
+    // The legacy XAPI-backed FILE writer replaces the entire file on each call.
+    // POSIX descriptors retain an offset across rows; exclusive creation also
+    // prevents overwriting another capture made after the filename check.
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return false;
+    bool           success = write_all(fd, header, sizeof(header));
     unsigned char *row     = (unsigned char *)calloc(row_bytes, 1);
     if (success && row != NULL)
     {
@@ -103,7 +129,7 @@ static bool write_bmp(const char *path, int x1, int y1, int x2, int y2)
                 row[out_x * 3 + 1] = pixel.Green;
                 row[out_x * 3 + 2] = pixel.Red;
             }
-            if (fwrite(row, 1, row_bytes, file) != row_bytes)
+            if (!write_all(fd, row, row_bytes))
             {
                 success = false;
                 break;
@@ -115,7 +141,8 @@ static bool write_bmp(const char *path, int x1, int y1, int x2, int y2)
         success = false;
     }
     if (row != NULL) free(row);
-    fclose(file);
+    if (close(fd) != 0) success = false;
+    if (!success) unlink(path);
     return success;
 }
 
@@ -158,18 +185,18 @@ static void send_capture_notification(bool success, const char *path)
     xapi_SendNotification(&notification);
 }
 
-static void finish_capture()
+static void finish_capture(bool full_screen = false)
 {
-    int x1 = g_start_x;
-    int y1 = g_start_y;
-    int x2 = g_end_x;
-    int y2 = g_end_y;
+    int x1 = full_screen ? 0 : g_start_x;
+    int y1 = full_screen ? 0 : g_start_y;
+    int x2 = full_screen ? (int)g_screen_width - 1 : g_end_x;
+    int y2 = full_screen ? (int)g_screen_height - 1 : g_end_y;
     normalize_rect(&x1, &y1, &x2, &y2);
     x1 = clamp_int(x1, 0, (int)g_screen_width - 1);
     y1 = clamp_int(y1, 0, (int)g_screen_height - 1);
     x2 = clamp_int(x2, 0, (int)g_screen_width - 1);
     y2 = clamp_int(y2, 0, (int)g_screen_height - 1);
-    if (x2 - x1 < 2 || y2 - y1 < 2)
+    if (!full_screen && (x2 - x1 < 2 || y2 - y1 < 2))
     {
         xapi_CloseWindow(g_window);
         exit(0);
@@ -184,9 +211,9 @@ static void finish_capture()
     xapi_GetTimeX(&tm);
     bool has_path = make_capture_path(path, sizeof(path), desktop, &tm);
     bool success  = has_path && write_bmp(path, x1, y1, x2, y2);
-    xapi_CloseWindow(g_window);
+    if (g_window != 0) xapi_CloseWindow(g_window);
     send_capture_notification(success, has_path ? path : "");
-    exit(0);
+    exit(success ? 0 : 1);
 }
 
 static void draw_selection(int x1, int y1, int x2, int y2)
@@ -227,6 +254,10 @@ static void draw_size_label(int x1, int y1, int x2, int y2)
 static void draw_overlay()
 {
     xapi_DrawRect(g_window, 0, 0, g_screen_width - 1, g_screen_height - 1, 0x17203388, true);
+    xapi_DrawSWText(g_window, 16, 16,
+                   xj380_tr("拖选区域 | Enter：保存全屏 | Esc：取消",
+                            "Drag to select | Enter: save full screen | Esc: cancel"),
+                   0xffffffff);
     if (g_dragging || g_end_x != g_start_x || g_end_y != g_start_y)
     {
         int x1 = g_start_x;
@@ -270,6 +301,10 @@ static void snippingtool_MessagePrcor(UINT64 type, UINT64 hData, UINT64 lData)
         g_dragging = false;
         finish_capture();
     }
+    else if (type == MSG_KEYDOWN && (lData == '\n' || lData == XKEY_ENTER))
+    {
+        finish_capture(true);
+    }
     else if (type == MSG_KEYDOWN && lData == XKEY_ESC)
     {
         xapi_CloseWindow(g_window);
@@ -277,27 +312,55 @@ static void snippingtool_MessagePrcor(UINT64 type, UINT64 hData, UINT64 lData)
     }
 }
 
+static bool capture_screen()
+{
+    // A concurrent compositor frame or a mode change must never leave us with a
+    // torn snapshot or an undersized buffer. Retry only these transient failures.
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        UINT32 width  = 0;
+        UINT32 height = 0;
+        if (xapi_CaptureScreen(NULL, 0, &width, &height) != 0 || width == 0 || height == 0 ||
+            width > 0x7fffffffU || height > 0x7fffffffU)
+            return false;
+
+        UINT64 pixel_count = (UINT64)width * height;
+        if (pixel_count > (size_t)-1 / sizeof(XCOLORA)) return false;
+        XCOLORA *capture = (XCOLORA *)malloc((size_t)pixel_count * sizeof(XCOLORA));
+        if (capture == NULL) return false;
+
+        INT64 result = (INT64)xapi_CaptureScreen(capture, pixel_count, &width, &height);
+        if (result == 0 && width != 0 && height != 0 && width <= 0x7fffffffU && height <= 0x7fffffffU &&
+            (UINT64)width * height <= pixel_count)
+        {
+            g_capture       = capture;
+            g_screen_width  = width;
+            g_screen_height = height;
+            return true;
+        }
+        free(capture);
+        if (result != -EAGAIN && result != -ENOSPC) return false;
+        xapi_Sleep(10);
+    }
+    return false;
+}
+
 static int snippingtool_main_impl(int argc, char *argv[], char *envp[])
 {
-    (void)argc;
-    (void)argv;
     (void)envp;
 
-    UINT32 width  = 0;
-    UINT32 height = 0;
-    if (xapi_CaptureScreen(NULL, 0, &width, &height) != 0 || width == 0 || height == 0) return 1;
-    UINT64 pixel_count = (UINT64)width * height;
-    g_capture          = (XCOLORA *)malloc(pixel_count * sizeof(XCOLORA));
+    if (!capture_screen()) return 1;
+    if (argc > 1 && argv != NULL && argv[1] != NULL && strcmp(argv[1], "--fullscreen") == 0)
+        finish_capture(true);
+
+    UINT64 pixel_count = (UINT64)g_screen_width * g_screen_height;
     g_selection        = (XCOLORA *)malloc(pixel_count * sizeof(XCOLORA));
-    if (g_capture == NULL || g_selection == NULL || xapi_CaptureScreen(g_capture, pixel_count, &width, &height) != 0)
+    if (g_selection == NULL)
     {
         if (g_capture != NULL) free(g_capture);
         if (g_selection != NULL) free(g_selection);
         return 1;
     }
-    g_screen_width  = width;
-    g_screen_height = height;
-
     XWINDOW window;
     memset(&window, 0, sizeof(window));
     window.title = xj380_tr("截图工具", "Snipping Tool");

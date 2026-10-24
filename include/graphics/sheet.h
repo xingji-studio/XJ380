@@ -120,6 +120,8 @@ void      refresh_sheet(SHEET_INFO *sht);
 void      refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2);
 void      flush_sheet_damage_queue(SHEET_INFO *sht);
 void      flush_sheet_damage_queue_now(SHEET_INFO *sht);
+// Copies a stable composed frame, or returns false when the compositor is busy.
+bool      copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity);
 void      get_sheet_damage_stats(SheetDamageStats *stats);
 uint32_t  get_hor();
 uint32_t  get_ver();

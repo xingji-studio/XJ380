@@ -310,7 +310,7 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("make_capture_path", snipping)
         self.assertIn("header[0]", snipping)
         self.assertIn("header[1]", snipping)
-        self.assertIn('fopen(path, "wb")', snipping)
+        self.assertIn('open(path, O_WRONLY | O_CREAT | O_EXCL, 0644)', snipping)
         self.assertIn('"snippingtool/snippingtool.cpp"', (ROOT / "tools/gen_ninja.py").read_text(encoding="utf-8"))
         self.assertIn('"snippingtool"', (ROOT / "tools/ninja_build.py").read_text(encoding="utf-8"))
 

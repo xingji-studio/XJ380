@@ -715,6 +715,7 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
 
     uint32_t screen_width = sht_img->scrx;
     uint32_t screen_height = sht_img->scry;
+    if (screen_width == 0 || screen_height == 0) return (uint64_t)-EINVAL;
     page_directory_t *pagedir = xapi_current_pagedir();
     if (!copy_to_user_pagedir(pagedir, (void *)width, &screen_width, sizeof(screen_width)) ||
         !copy_to_user_pagedir(pagedir, (void *)height, &screen_height, sizeof(screen_height)))
@@ -731,12 +732,20 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
     SHEET_BUFFER *snapshot = (SHEET_BUFFER *)malloc(byte_count);
     if (snapshot == NULL) return (uint64_t)-ENOMEM;
 
+    // Reserved security entry point: authorize the caller and queue a trusted
+    // capture-access reminder here. Dimension-only queries above read no pixels.
+    // Neither reminders nor process-lifetime SetSecret protection are active yet.
     flush_sheet_damage_queue_now(sht_img);
-    lock_sheet_manager();
-    memcpy(snapshot, sht_img->temp_buffer, byte_count);
-    unlock_sheet_manager();
+    if (!copy_screen_snapshot(sht_img, snapshot, pixel_count))
+    {
+        free(snapshot);
+        return (uint64_t)-EAGAIN;
+    }
     for (size_t i = 0; i < pixel_count; ++i) snapshot[i].a = 0xff;
 
+    // Reserved security delivery point: future SetSecret must synchronize with
+    // this copy, not merely check a flag before taking the snapshot. See
+    // docs/SCREEN_CAPTURE.md for process lifetime and fbdev read/mapping coverage.
     bool copied = copy_to_user_pagedir(pagedir, (void *)buffer, snapshot, byte_count);
     free(snapshot);
     return copied ? 0 : (uint64_t)-EFAULT;

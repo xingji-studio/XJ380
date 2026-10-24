@@ -1255,6 +1255,25 @@ void flush_sheet_damage_queue_now(SHEET_INFO *sht)
     flush_sheet_damage_queue_frame(sht, true);
 }
 
+bool copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity)
+{
+    if (sht == NULL || sht->temp_buffer == NULL || buffer == NULL) return false;
+
+    size_t pixel_count;
+    size_t byte_count;
+    if (!checked_size_mul((size_t)sht->scrx, (size_t)sht->scry, &pixel_count) || pixel_count == 0 ||
+        pixel_capacity < pixel_count || !checked_size_mul(pixel_count, sizeof(SHEET_BUFFER), &byte_count))
+        return false;
+
+    // The sheet metadata lock does not protect writes to the composed frame.
+    // Share the compositor's nonblocking gate instead; no spin lock or disabled
+    // scheduling spans this copy, and callers allocate/copy to user space outside it.
+    if (!sheet_flush_try_begin()) return false;
+    memcpy(buffer, sht->temp_buffer, byte_count);
+    sheet_flush_end();
+    return true;
+}
+
 uint32_t get_hor()
 {
     return fbc_addr->horizontal_resolution;
