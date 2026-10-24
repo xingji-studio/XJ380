@@ -21,6 +21,10 @@ struct text_input_box_regt
     uint64_t id;
     char    text[TEXT_INPUT_BOX_MAX + 1];
     size_t  length;
+    // UTF-8 byte offsets, always at character boundaries.
+    size_t  cursor;
+    size_t  view_start;
+    int     cursor_x;
     text_input_box_regt_p prev;
     text_input_box_regt_p next;
 };
