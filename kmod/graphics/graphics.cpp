@@ -1,3 +1,5 @@
+#include <graphics/ime.h>
+#include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -48,6 +50,7 @@ extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptIn
 extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed);
+extern "C" void keyboard_service_global_shortcuts();
 
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
@@ -174,14 +177,8 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 static void graphics_dispatch_keyboard_character()
 {
-    uint8_t value = get_keyboard_input();
-    if (value == 0 || xwmii == NULL || sht_img == NULL || ms_dec.sht_now == NULL) return;
-
-    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-    if (current_window == NULL) return;
-
-    uint64_t message_type = value != '\n' && value != '\b' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
-    do_message(message_type, 0, value, current_window->WinMPf, current_window->w_task);
+    keyboard_service_global_shortcuts();
+    graphics_ime_poll();
 }
 
 uint64_t do_xapi_PowerAction(uint64_t action)
@@ -197,6 +194,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     if (regs == NULL) return false;
     switch (syscall_number)
     {
+    case XAPI_IME_SET_CONTEXT: regs->rax = graphics_ime_set_context(regs->rdi); break;
     case XAPI_CREATE_WINDOW: regs->rax = (uint64_t)do_xapi_CreateWindow(regs->rdi, regs->rsi); break;
     case XAPI_SET_WINDOW_TITLE: regs->rax = (uint64_t)do_xapi_SetWindowTitle(regs->rdi, regs->rsi); break;
     case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
@@ -300,15 +298,23 @@ static void graphics_worker(void *)
     init_xwm(&graphics_window_manager);
     xwmii = &graphics_window_manager;
 
+    // 0 桌面层
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 0,
                  &desktop_ct_sheet);
+    // 1-32699 窗口层
+    // 32700 任务栏/快捷栏层
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32700,
                  &dock_ct_sheet);
+    // 32701-32758 预留
+    // 32759 预留层（登录等不能覆盖鼠标的系统画面）
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32759,
                  &middle_ct_sheet);
+    // 32760-32765 预留
+    // 32766 鼠标层
     create_sheet(sht_img, (fbc->horizontal_resolution - 16) / 2, (fbc->vertical_resolution - 57) / 2, 29, 22,
                  FixedSheetType, 32766,
                  &mouse_ct_sheet);
+    // 32767 最顶层（预留）
     create_sheet(sht_img, 0, 0, fbc->horizontal_resolution, fbc->vertical_resolution, FixedSheetType, 32767,
                  &top_ct_sheet);
     mouse_ct_sheet_img = mouse_ct_sheet;
@@ -318,6 +324,7 @@ static void graphics_worker(void *)
         return;
 
     init_ttf();
+    graphics_ime_initialize();
     draw_mouse(sht_img, mouse_ct_sheet);
     allow_to_flush = true;
     winRD_lock = true;
@@ -337,6 +344,8 @@ static void graphics_worker(void *)
         serial_show_screen_overlay_now();
         scheduler_yield();
     }
+    ime_enable();
+    ime_service();
     const char *desktop_path = "/apps/system/desktop.elf";
     int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
     write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);

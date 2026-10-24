@@ -1,0 +1,329 @@
+// Run the production manager against host task, clock, loader and user-copy
+// adapters. No GUI or scheduler behavior is simulated by these tests.
+#include "ime_internal.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <errno.h>
+#include <syscall/pxapi.h>
+#include <user/user.h>
+
+static process_control_block application = {}, engine = {}, manager = {};
+static thread_control_block  application_task = {}, engine_task = {}, manager_task = {};
+static tcb_t                 current = &application_task;
+static uint64_t              ticks   = 1;
+static ImeRegistry           saved;
+static bool                  fail_save;
+bool                         ime_test_abandoned, ime_test_aborted;
+
+static UserInfo user = {"test-user"};
+UserInfo *current_user = &user;
+bool user_session_is_ready() { return true; }
+void ime_user_store_initialize() {}
+void ime_user_store_process_exit(pcb_t) {}
+int64_t ime_user_store_syscall(uint64_t) { return -EPERM; }
+
+tcb_t get_current_task()
+{
+    return current;
+}
+uint64_t nanoTime()
+{
+    return ticks;
+}
+int ime_config_load(ImeRegistry *out)
+{
+    *out = saved;
+    return 0;
+}
+int ime_config_save(const ImeRegistry *value)
+{
+    if (fail_save) return -EIO;
+    saved = *value;
+    return 0;
+}
+bool ime_valid_id(const char *id)
+{
+    return id[0] && memchr(id, 0, XIME_ID_BYTES) && !strchr(id, '/');
+}
+char *normalize_path(const char *path)
+{
+    return strdup(path);
+}
+vfs_node_t vfs_open(const char *)
+{
+    return nullptr;
+}
+int vfs_close(vfs_node_t)
+{
+    return 0;
+}
+int create_user_process_from_file(char *, pcb_t, char **)
+{
+    engine          = {};
+    engine.pid      = 2;
+    engine.exe_path = (char *)"/apps/pinyin.elf";
+    ime_process_loaded(&engine);
+    return 2;
+}
+
+template <class T>
+static T request()
+{
+    T value       = {};
+    value.size    = sizeof(value);
+    value.version = XIME_ABI_VERSION;
+    return value;
+}
+
+template <class T>
+static int64_t call(uint64_t number, T *value)
+{
+    return ime_syscall(number, (uint64_t)value);
+}
+
+static XImeEvent next_event()
+{
+    current    = &engine_task;
+    auto event = request<XImeEvent>();
+    assert(call(XAPI_IME_GET_EVENT, &event) == 0);
+    return event;
+}
+
+static XImeReply reply_to(const XImeEvent &event, uint32_t action, const char *text = "")
+{
+    auto reply     = request<XImeReply>();
+    reply.session  = event.session;
+    reply.context  = event.context;
+    reply.sequence = event.sequence;
+    reply.action   = action;
+    strcpy(reply.text, text);
+    return reply;
+}
+
+static void activate()
+{
+    current     = &manager_task;
+    auto select = request<XImeSelect>();
+    strcpy(select.id, "vendor.pinyin");
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == 0);
+    ime_service();
+    current      = &engine_task;
+    auto session = request<XImeSession>();
+    assert(call(XAPI_IME_ATTACH, &session) == 0);
+    assert(call(XAPI_IME_ATTACH, &session) == -EBUSY);
+    assert(next_event().kind == XIME_EVENT_RESET);
+}
+
+int main()
+{
+    application.pid               = 3;
+    application.exe_path          = (char *)"/apps/other.elf";
+    application_task.parent_group = &application;
+    application_task.tid          = 30;
+    engine_task.parent_group      = &engine;
+    engine_task.tid               = 20;
+    manager.pid                   = 4;
+    manager.ime_role              = 2;
+    manager_task.parent_group     = &manager;
+    saved.provisioned             = true;
+    saved.count                   = 1;
+    saved.mode                    = XIME_MODE_CHINESE;
+    strcpy(saved.active, "vendor.pinyin");
+    strcpy(saved.entries[0].id, "vendor.pinyin");
+    strcpy(saved.entries[0].name, "拼音");
+    strcpy(saved.entries[0].executable, "/apps/pinyin.elf");
+    ime_initialize();
+    ime_enable();
+    ime_service();
+    assert(application_task.ime_launch_role == 0);
+
+    auto session = request<XImeSession>();
+    assert(call(XAPI_IME_ATTACH, &session) == -EPERM);
+    auto select = request<XImeSelect>();
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == -EPERM);
+    assert(ime_syscall(XAPI_IME_REGISTER, 0) == -EFAULT);
+    auto registration = request<XImeRegistration>();
+    strcpy(registration.id, "other.ime");
+    strcpy(registration.name, "Other");
+    assert(call(XAPI_IME_REGISTER, &registration) == 0);
+    assert(call(XAPI_IME_REGISTER, &registration) == 0);
+    strcpy(registration.name, "Replaced");
+    assert(call(XAPI_IME_REGISTER, &registration) == -EEXIST);
+    strcpy(registration.id, "another.ime");
+    assert(call(XAPI_IME_REGISTER, &registration) == -EEXIST);
+    assert(saved.count == 2 && !strcmp(saved.active, "vendor.pinyin"));
+    current = &engine_task;
+    assert(call(XAPI_IME_ATTACH, &session) == 0);
+    assert(next_event().kind == XIME_EVENT_RESET);
+
+    ImeFocus focus = {};
+    focus.pid      = application.pid;
+    focus.tid      = application_task.tid;
+    focus.window   = 42;
+    focus.control  = 1;
+    focus.callback = 100;
+    focus.flags    = XIME_CONTEXT_ENABLED | XIME_CONTEXT_PASSWORD;
+    ime_set_focus(&focus);
+    assert(!ime_filter_message(MSG_CHAR, 'p', 100, &application_task));
+    focus.flags = XIME_CONTEXT_ENABLED;
+    ime_set_focus(&focus);
+    assert(next_event().kind == XIME_EVENT_RESET);
+    assert(!ime_filter_message(MSG_CHAR, 'x', 99, &application_task));
+    assert(ime_filter_message(MSG_CHAR, 'n', 100, &application_task));
+    auto event   = next_event();
+    auto pending = request<XImeEvent>();
+    assert(call(XAPI_IME_GET_EVENT, &pending) == -EAGAIN);
+    auto reply = reply_to(event, XIME_REPLY_COMMIT_UTF8, "你好😀");
+    current    = &application_task;
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EPERM);
+    current = &engine_task;
+    ++reply.sequence;
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -ESTALE);
+    --reply.sequence;
+    ++reply.context;
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EINVAL);
+    --reply.context;
+    strcpy(reply.text, "\xed\xa0\x80");
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EINVAL);
+    strcpy(reply.text, "\n");
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EINVAL);
+    strcpy(reply.text, "你好😀");
+    auto ui     = request<XImeUi>();
+    ui.session  = event.session;
+    ui.context  = event.context;
+    ui.sequence = event.sequence;
+    assert(call(XAPI_IME_UPDATE_UI, &ui) == 0);
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == 0);
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -ESTALE);
+    assert(call(XAPI_IME_UPDATE_UI, &ui) == -ESTALE);
+    ImeDelivery delivery = {};
+    for (uint64_t value : {0xa0bde4ULL, 0xbda5e5ULL, 0x80989ff0ULL})
+    {
+        assert(ime_take_delivery(&delivery));
+        assert(delivery.message == MSG_CHAR && delivery.value == value);
+        assert(delivery.target.window == 42 && delivery.target.pid == application.pid);
+    }
+    assert(!ime_take_delivery(&delivery));
+
+    assert(ime_filter_message(MSG_CHAR, 'a', 100, &application_task));
+    event = next_event();
+    reply = reply_to(event, XIME_REPLY_COMMIT_UTF8, "错");
+    ++focus.control;
+    ime_set_focus(&focus);
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EINVAL);
+    assert(!ime_take_delivery(&delivery));
+    assert(next_event().kind == XIME_EVENT_RESET);
+
+    // Fill the queue without polling: all originals, including the overflow
+    // trigger, must emerge in order. Late engine replies lose authorization.
+    for (unsigned i = 0; i < 128; ++i)
+        assert(ime_filter_message(MSG_CHAR, 32 + i, 100, &application_task));
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EPERM);
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        assert(ime_take_delivery(&delivery));
+        assert(delivery.value == 32 + i);
+    }
+    assert(!ime_take_delivery(&delivery));
+    assert(!ime_filter_message(MSG_CHAR, 'z', 100, &application_task));
+
+    activate();
+    assert(ime_filter_message(MSG_CHAR, 'x', 100, &application_task));
+    event = next_event();
+    reply = reply_to(event, XIME_REPLY_COMMIT_UTF8, "你好");
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == 0);
+    assert(ime_take_delivery(&delivery) && delivery.value == 0xa0bde4);
+    assert(ime_filter_message(MSG_CHAR, 'y', 100, &application_task));
+    ticks += 2000000001ULL;
+    ime_service();
+    assert(ime_take_delivery(&delivery) && delivery.value == 0xbda5e5);
+    assert(ime_take_delivery(&delivery) && delivery.value == 'y');
+    assert(!ime_take_delivery(&delivery));
+    assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EPERM);
+
+    activate();
+    assert(ime_filter_message(MSG_CHAR, 'e', 100, &application_task));
+    ime_process_exit(&engine);
+    assert(engine.ime_role == 0);
+    assert(ime_take_delivery(&delivery) && delivery.value == 'e');
+    assert(!ime_take_delivery(&delivery));
+    current    = &application_task;
+    auto state = request<XImeState>();
+    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !state.attached);
+    fail_save = true;
+    current   = &manager_task;
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == -EIO);
+    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !strcmp(state.active, "vendor.pinyin"));
+    fail_save = false;
+    activate();
+    assert(ime_filter_message(MSG_CHAR, 'r', 100, &application_task));
+    ime_test_abandoned = true;
+    current = &application_task;
+    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !state.attached);
+    assert(!strcmp(state.active, "vendor.pinyin"));
+    assert(ime_take_delivery(&delivery) && delivery.value == 'r');
+    assert(!ime_take_delivery(&delivery));
+    activate();
+    assert(ime_filter_message(MSG_CHAR, 's', 100, &application_task));
+    ime_test_aborted = true;
+    ime_process_exit(&manager);
+    current = &application_task;
+    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !state.attached);
+    assert(ime_take_delivery(&delivery) && delivery.value == 's');
+    assert(!ime_take_delivery(&delivery));
+    manager.ime_role = 2; // Recreate the manager role after the preceding exit test.
+    strcpy(select.id, "vendor.pinyin");
+    // V2 negotiation is per session, with V1 calls still validated at their
+    // original size. Long commits are delivered as complete UTF-8 messages.
+    current = &manager_task;
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == 0);
+    ime_service();
+    current = &engine_task;
+    auto v2session = request<XImeSessionV2>(); v2session.version = XIME_ABI_V2;
+    assert(call(XAPI_IME_ATTACH, &v2session) == 0 && v2session.page_size == 9);
+    auto get_v2 = [&]() {
+        auto value = request<XImeEventV2>(); value.version = XIME_ABI_V2;
+        assert(call(XAPI_IME_GET_EVENT, &value) == 0); return value;
+    };
+    assert(get_v2().kind == XIME_EVENT_RESET);
+    auto legacy_event = request<XImeEvent>();
+    assert(call(XAPI_IME_GET_EVENT, &legacy_event) == -EINVAL);
+    assert(ime_filter_message(MSG_CHAR, 'p', 100, &application_task));
+    auto v2event = get_v2();
+    auto v2ui = request<XImeUiV2>(); v2ui.version = XIME_ABI_V2;
+    v2ui.session = v2event.session; v2ui.context = v2event.context; v2ui.sequence = v2event.sequence;
+    v2ui.visible = 1; v2ui.count = 2; v2ui.page_size = 9; v2ui.revision = 77; v2ui.flags = XIME_UI_NEXT;
+    strcpy(v2ui.candidates[0], "完整候选"); strcpy(v2ui.candidates[1], "第二项");
+    assert(call(XAPI_IME_UPDATE_UI, &v2ui) == 0);
+    ime_ui_action(XIME_EVENT_PAGE, 1, 76, v2event.context); // Stale displayed page.
+    auto v2reply = request<XImeReplyV2>(); v2reply.version = XIME_ABI_V2;
+    v2reply.session = v2event.session; v2reply.context = v2event.context; v2reply.sequence = v2event.sequence;
+    v2reply.action = XIME_REPLY_COMMIT_UTF8;
+    for (unsigned i = 0; i < 100; ++i) strcat(v2reply.text, "中");
+    assert(strlen(v2reply.text) > XIME_TEXT_BYTES);
+    assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    unsigned characters = 0;
+    while (ime_take_delivery(&delivery)) { assert(delivery.value == 0xadb8e4); ++characters; }
+    assert(characters == 100);
+    auto none = request<XImeEventV2>(); none.version = XIME_ABI_V2;
+    assert(call(XAPI_IME_GET_EVENT, &none) == -EAGAIN);
+    ime_ui_action(XIME_EVENT_PAGE, 1, 77, v2event.context);
+    auto page_event = get_v2();
+    assert(page_event.kind == XIME_EVENT_PAGE && page_event.revision == 77 && page_event.value == 1);
+    v2reply.sequence = page_event.sequence; v2reply.action = XIME_REPLY_CONSUMED; v2reply.text[0] = 0;
+    assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    assert(!ime_take_delivery(&delivery));
+    auto data = request<XImeUserData>(); data.version = XIME_ABI_V2; data.session = v2session.session;
+    data.operation = XIME_DATA_SAVE;
+    ImeUserIdentity identity = {};
+    assert(ime_user_authorize(&data, &identity) == 0 && !strcmp(identity.user, "test-user"));
+    strcpy(data.id, "another.engine"); assert(ime_user_authorize(&data, &identity) < 0); data.id[0] = 0;
+    current = &application_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
+    current = &manager_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
+    data.operation = XIME_DATA_CLEAR; assert(ime_user_authorize(&data, &identity) == 0);
+    current = &engine_task;
+    strcpy(user.name, "another-account"); assert(ime_user_authorize(&data, &identity) == -EPERM);
+    strcpy(user.name, "test-user");
+    puts("IME roles, replies, focus, UTF-8, overflow, timeout, exit and abandoned-owner tests passed");
+}

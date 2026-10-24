@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include <graphics/components/text_input_box.h>
 #include <global_color.h>
 #include <krlibc.h>
@@ -210,29 +211,34 @@ void process_text_input_box_click_event(SHEET *current_sht, int x, int y)
     }
 }
 
-bool process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uint8_t value)
+bool process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uint64_t value)
 {
-    if (msg_type != MSG_KEYDOWN || active_text_input_box == NULL || active_text_input_box->obj_sheet != current_sht)
+    if (active_text_input_box == NULL || active_text_input_box->obj_sheet != current_sht)
     {
         return false;
     }
 
     bool changed = false;
-    if (value == '\b' || value == KEY_BACKSPACE)
+    if (msg_type == MSG_KEYDOWN && (value == '\b' || value == KEY_BACKSPACE))
     {
         if (active_text_input_box->length > 0)
         {
-            active_text_input_box->length--;
+            active_text_input_box->length = ime_utf8_previous(active_text_input_box->text, active_text_input_box->length);
             active_text_input_box->text[active_text_input_box->length] = '\0';
             changed = true;
         }
     }
-    else if (value >= ' ' && value <= '~' && active_text_input_box->length < TEXT_INPUT_BOX_MAX)
+    else if (msg_type == MSG_CHAR)
     {
-        active_text_input_box->text[active_text_input_box->length] = (char)value;
-        active_text_input_box->length++;
-        active_text_input_box->text[active_text_input_box->length] = '\0';
-        changed = true;
+        char bytes[8]; memcpy(bytes, &value, sizeof(bytes));
+        size_t count = ime_utf8_scalar_bytes(bytes, 4);
+        if (count && (unsigned char)bytes[0] >= ' ' && active_text_input_box->length + count <= TEXT_INPUT_BOX_MAX)
+        {
+            memcpy(active_text_input_box->text + active_text_input_box->length, bytes, count);
+            active_text_input_box->length += count;
+            active_text_input_box->text[active_text_input_box->length] = 0;
+            changed = true;
+        }
     }
 
     if (changed) redraw_text_input_box(active_text_input_box, true);
@@ -259,4 +265,12 @@ void put_text_input_box_theme(WINDOWLS *windowls, int x, int y, uint32_t width)
     draw_line(sht_img, sheet, x, y, x, y + TEXT_INPUT_BOX_HEIGHT, BGRAY);
     draw_line(sht_img, sheet, x + (int)width, y, x + (int)width,
               y + TEXT_INPUT_BOX_HEIGHT, BGRAY);
+}
+
+uint64_t text_input_box_ime_context(SHEET *sheet, int *x, int *y)
+{
+    if (!active_text_input_box || active_text_input_box->obj_sheet != sheet) return 0;
+    *x = active_text_input_box->x1 + 6;
+    *y = active_text_input_box->y2 + 4;
+    return active_text_input_box->id;
 }

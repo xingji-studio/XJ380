@@ -1,3 +1,4 @@
+#include <xime.h>
 #include <x3api.h>
 #include <krlibc.h>
 #include "cm_proto.h"
@@ -387,6 +388,26 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             about_memory_show_mb = read_settings_bool(name, about_memory_show_mb);
             strcpy(buffer, about_memory_show_mb ? "1" : "0");
         }
+        else if (strcmp(name, "ime_active") == 0)
+        {
+            XImeState state = {}; state.size = sizeof(state); state.version = XIME_ABI_VERSION;
+            XImeList list = {}; list.size = sizeof(list); list.version = XIME_ABI_VERSION;
+            if (xapi_ImeGetState(&state) == 0 && xapi_ImeEnum(&list) == 0)
+            {
+                snprintf(buffer, size, "%s", state.active[0] ? state.active : "直接输入 / Direct");
+                for (uint32_t i = 0; i < list.count; ++i)
+                    if (!strcmp(list.entries[i].id, state.active)) snprintf(buffer, size, "%s", list.entries[i].name);
+            }
+        }
+        else if (strcmp(name, "ime_learning") == 0)
+        {
+            XImeUserData request = {};
+            request.size = sizeof(request); request.version = XIME_ABI_V2;
+            request.operation = XIME_DATA_INFO;
+            if (xapi_ImeUserData(&request) == 0)
+                snprintf(buffer, size, "%s", request.flags & XIME_DATA_ENABLED ? "已开启 / On" : "已关闭 / Off");
+            else snprintf(buffer, size, "%s", "未选择输入法 / No active input method");
+        }
         else if (strcmp(name, "keyboard_layout") == 0)
         {
             char layout[32];
@@ -583,6 +604,15 @@ static void cm_draw_dynamic(CmSettingItem *item, int y)
     else if (strcmp(item->fields[0], "network_status") == 0) cm_draw_network_status(y);
 }
 
+static void cm_draw_button_control(UINT64 id, int x, int y, char *label)
+{
+    // Cards repaint their background on every update. Recreate only the button
+    // artwork/registration while keeping text boxes and their focus intact.
+    if (g_skip_control_creation) xapi_DeleteButton(handle, id);
+    xapi_Button(handle, id, x, y, label);
+    if (!g_skip_control_creation) cm_remember_control(id, 0);
+}
+
 static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
 {
     char value_buffer[512];
@@ -623,11 +653,7 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
         xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        if (!g_skip_control_creation)
-        {
-            xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
-            cm_remember_control(id, 0);
-        }
+        cm_draw_button_control(id, right - 96, y + 14, cm_text(item->fields[2]));
         break;
     }
     case CM_ITEM_INPUT:
@@ -650,16 +676,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
             if (item->input_id != 0) cm_remember_control(item->input_id, 2);
         }
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        if (!g_skip_control_creation)
+        cm_draw_button_control(id, right - 96, y + 14, cm_text(item->fields[2]));
+        if (wallpaper_input)
         {
-            xapi_Button(handle, id, right - 96, y + 14, cm_text(item->fields[2]));
-            cm_remember_control(id, 0);
-            if (wallpaper_input)
-            {
-                UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
-                xapi_Button(handle, browse_id, right - 202, y + 14, cm_text((char *)"浏览…^Browse…"));
-                cm_remember_control(browse_id, 0);
-            }
+            UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
+            cm_draw_button_control(browse_id, right - 202, y + 14, cm_text((char *)"浏览…^Browse…"));
         }
         break;
     }
@@ -865,6 +886,53 @@ static void cm_run_action(char *action)
     {
         bool enabled = !read_settings_bool("wheel_reverse", false);
         cm_set_wheel_reverse(enabled);
+    }
+    else if (strcmp(action, "ime_next") == 0 || strcmp(action, "ime_direct") == 0 ||
+             strcmp(action, "ime_remove") == 0)
+    {
+        XImeList list = {}; list.size = sizeof(list); list.version = XIME_ABI_VERSION;
+        XImeState state = {}; state.size = sizeof(state); state.version = XIME_ABI_VERSION;
+        if (xapi_ImeEnum(&list) == 0 && xapi_ImeGetState(&state) == 0)
+        {
+            XImeSelect select = {}; select.size = sizeof(select); select.version = XIME_ABI_VERSION;
+            int64_t result = 0;
+            if (!strcmp(action, "ime_remove"))
+            {
+                strcpy(select.id, state.active);
+                if (select.id[0]) result = xapi_ImeUnregister(&select);
+            }
+            else
+            {
+                if (!strcmp(action, "ime_next") && list.count)
+                {
+                    uint32_t next = 0;
+                    for (uint32_t i = 0; i < list.count; ++i)
+                        if (!strcmp(list.entries[i].id, state.active)) next = (i + 1) % list.count;
+                    strcpy(select.id, list.entries[next].id);
+                }
+                result = xapi_ImeSetActive(&select);
+            }
+            if (result < 0) xapi_SendAppMessage("输入法 / Input method", "无法保存输入法设置 / Unable to save input method settings");
+        }
+    }
+    else if (strcmp(action, "ime_learning_toggle") == 0 || strcmp(action, "ime_learning_clear") == 0)
+    {
+        XImeUserData request = {};
+        request.size = sizeof(request); request.version = XIME_ABI_V2;
+        request.operation = XIME_DATA_INFO;
+        int64_t result = xapi_ImeUserData(&request);
+        if (result == 0)
+        {
+            if (!strcmp(action, "ime_learning_clear")) request.operation = XIME_DATA_CLEAR;
+            else
+            {
+                request.operation = XIME_DATA_SET_ENABLED;
+                request.flags = request.flags & XIME_DATA_ENABLED ? 0 : XIME_DATA_ENABLED;
+            }
+            result = xapi_ImeUserData(&request);
+        }
+        if (result < 0)
+            xapi_SendAppMessage("输入法 / Input method", "无法更新学习设置 / Unable to update learning settings");
     }
     else if (strcmp(action, "toggle_keyboard_layout") == 0)
     {

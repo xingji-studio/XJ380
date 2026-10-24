@@ -86,6 +86,15 @@ input|指针速度 (%)^Pointer speed (%)|@mouse_pointer_speed|应用^Apply|apply
 input|双击最大间隔 (ms)^Double-click interval (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
 text|默认 500 ms，范围 100–2000 ms。数值越大，两次点击允许的间隔越长。^Default: 500 ms. Range: 100–2000 ms. Larger values allow more time between clicks.
 divider
+h2|输入法^Input methods
+value|当前输入法^Active input method|@ime_active
+button|选择已安装的输入法^Select installed input method|@ime_active|下一个^Next|ime_next
+button|直接输入^Direct input||启用^Enable|ime_direct
+button|移除当前输入法^Remove active input method||移除^Remove|ime_remove
+button|用户习惯学习^Personal learning|@ime_learning|切换^Toggle|ime_learning_toggle
+button|清除当前输入法的学习数据^Clear learning for the active input method||清除^Clear|ime_learning_clear
+text|Ctrl+Space 切换中英文；大写锁定直接输入。运行输入法程序可注册到列表。^Ctrl+Space switches Chinese/English; Caps Lock types directly. Run an input method to register it.
+divider
 h2|键盘^Keyboard
 button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout
 input|重复率 (Hz)^Repeat rate (Hz)|@keyboard_repeat_rate|应用^Apply|apply_keyboard_repeat_rate

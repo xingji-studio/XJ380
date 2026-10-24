@@ -1,0 +1,298 @@
+# 输入法系统与 XAPI 扩展
+
+## 使用与构建
+
+首次登录后，系统将镜像中的 `/apps/system/inmeth_pinyin.elf` 注册为
+`xingji.pinyin` 并启用。输入法程序源代码位于 `user/inmeth_pinyin/`。
+“设置 → 设备 → 输入法”可以轮换已安装项、启用直接输入或移除当前项。
+移除最后一个输入法后，重启不会再次自动安装。
+
+拼音输入使用小写字母，`v` 表示 ü，单引号分隔音节。
+空格选择首项，数字 1–9 或鼠标点击选择对应项；`-` / `=`、PageUp / PageDown
+翻页，横向候选末尾的 `<` / `>` 也可用鼠标翻页；Backspace 编辑，Esc 取消，Enter 提交拼音原文。
+Ctrl+Space 切换中英文，Caps Lock 和大写字母直接输入。
+有未完成拼音时切换英文或输入大写，将先提交拼音原文。
+
+```sh
+python3 tools/gen_ninja.py --out build.ninja
+ninja -f build.ninja all
+ninja -f build.ninja vdisk
+python3 -m unittest discover -s tests -p 'test_input_method.py' -v
+python3 -m unittest discover -s tests -p 'test_ime_user_store.py' -v
+python3 -m unittest discover -s tests -p 'test_recoverable_mutex.py' -v
+```
+
+`ninja all` 生成 `out/inmeth_pinyin.elf`，镜像构建负责安装程序及词库许可证。
+词库构建完全离线，原始数据和许可证在 `user/inmeth_pinyin/data/`，
+来源提交与 SHA-256 记录在 `SOURCES.json`，生成时验证校验和：
+
+| 数据 | 来源 | 用途 |
+| --- | --- | --- |
+| `pinyin.txt` | [pinyin-data v0.15.0](https://github.com/mozillazg/pinyin-data/tree/v0.15.0)（MIT） | 单字及多音字兜底 |
+| `phrases.txt` | [phrase-pinyin-data](https://github.com/mozillazg/phrase-pinyin-data/tree/cee0ed6e6e4898580cafd2bd5e3723e20b214aa0)（MIT） | 词语的实际读音 |
+| `frequency.txt` | [jieba](https://github.com/fxsjy/jieba/tree/67fa2e36e72f69d9134b8a1037b83fbb070b9775)（MIT） | 常用字词频率 |
+| `platform_words.tsv` | 本项目 | 平台用语与保留的常用短语先验；不冒充语料统计 |
+
+Ninja 自动运行 `generate_lexicon.py`，生成忽略目录
+`out/inmeth_pinyin/lexicon.generated.h` 及 `.stats.json`。
+当前索引有 389,222 个字词、397,870 个读音项、20,419 条词间转移。
+只读索引约 14 MiB，输入法 ELF 约 17 MiB；运行时解码状态与用户模型另占约 2 MiB。
+许可证及来源清单安装到 `/system/licenses/inmeth_pinyin/`。
+旧 `generate_dictionary.py` 仅保留用于旧索引，不参与当前输入法构建。
+
+## XAPI 编号
+
+声明位于 `user/xapi/include/xime.h`，包装函数在 `user/xapi/xime.cpp`。
+所有调用的第一个参数均为请求结构体指针；结构体需要设置
+`size = sizeof(结构体)`；v1 使用 `version = XIME_ABI_VERSION`（值仍为 1），
+v2 使用 `version = XIME_ABI_V2`（值为 2），其余字段先清零。
+成功返回 0，失败返回负 errno；获取空事件队列返回 `-EAGAIN`。
+
+| 编号 | 宏 | 包装函数 | 结构体 | 调用权限 |
+| --- | --- | --- | --- | --- |
+| 7474 | `XAPI_IME_REGISTER` | `xapi_ImeRegister` | `XImeRegistration` | 普通程序，仅注册自身 |
+| 7475 | `XAPI_IME_ENUM` | `xapi_ImeEnum` | `XImeList` | 普通程序，只读列表 |
+| 7476 | `XAPI_IME_GET_STATE` | `xapi_ImeGetState` | `XImeState` | 普通程序，只读状态 |
+| 7477 | `XAPI_IME_SET_ACTIVE` | `xapi_ImeSetActive` | `XImeSelect` | 系统启动的设置程序 |
+| 7478 | `XAPI_IME_UNREGISTER` | `xapi_ImeUnregister` | `XImeSelect` | 系统启动的设置程序 |
+| 7479 | `XAPI_IME_ATTACH` | `xapi_ImeAttach` | `XImeSession` | 系统启动的当前输入法 |
+| 7480 | `XAPI_IME_GET_EVENT` | `xapi_ImeGetEvent` | `XImeEvent` | 已绑定的输入法进程 |
+| 7481 | `XAPI_IME_REPLY_EVENT` | `xapi_ImeReplyEvent` | `XImeReply` | 已绑定的输入法进程 |
+| 7482 | `XAPI_IME_UPDATE_UI` | `xapi_ImeUpdateUi` | `XImeUi` | 已绑定的输入法进程 |
+| 7483 | `XAPI_IME_SET_MODE` | `xapi_ImeSetMode` | `XImeMode` | 当前输入法或系统设置程序 |
+| 7484 | `XAPI_IME_SET_CONTEXT` | `xapi_ImeSetContext` | `XImeContext` | 窗口所属进程 |
+| 7485 | `XAPI_IME_USER_DATA` | `xapi_ImeUserData` | `XImeUserData`（v2） | 已绑定输入法或系统设置程序，按操作限制 |
+
+本扩展沿用 [XAPI 1.3](https://docs.xingjisoft.com/#/develop/xj380/XJ380_API_Spec_1_3)
+的 `MSG_CHAR` UTF-8 语义，未引入 UTF-32 消息或新消息号。
+一次 `MSG_CHAR` 的 `lData` 保存一个完整 UTF-8 字符，按内存字节顺序放入低位，
+`hData` 为 0。例如“中”的 UTF-8 为 `e4 b8 ad`，`lData = 0xadb8e4`。
+多字提交拆成多个完整字符消息；应用不能将 `lData` 截断成 `char`。
+
+## v2 会话与横向候选
+
+7479–7482 沿用原编号，通过结构体的 size/version 协商版本；没有改变 v1 布局。
+新包装函数为 `xapi_ImeAttachV2`、`xapi_ImeGetEventV2`、
+`xapi_ImeReplyEventV2`、`xapi_ImeUpdateUiV2`。同一会话必须一直使用协商的版本。
+
+| 结构体 | 字节数 | 新能力 |
+| --- | --- | --- |
+| `XImeSessionV2` | 24 | `capabilities`、`page_size`；分页与长文本能力位 |
+| `XImeEventV2` | 72 | `revision` 绑定用户看到的候选版本 |
+| `XImeReplyV2` | 1064 | `text[1024]`，包含结尾 NUL |
+| `XImeUiV2` | 4416 | revision、分页 flags、page_size、1024 字节 preedit/preview、9 个 256 字节标签 |
+| `XImeUserData` | 96 | 受限用户学习存储请求 |
+
+UI 的 `count` 为当前页条目数，`selected` 为当前页下标，`page` 从 0 开始。
+`XIME_UI_PREVIOUS` / `XIME_UI_NEXT` 控制末尾箭头，`XIME_UI_PREDICTION` 标记联想。
+`XIME_EVENT_PAGE` 的 value 为 0（上一页）或 1（下一页）；
+`XIME_EVENT_LAYOUT` 的 value 为实际可用条目数（1–9）。显示空间足够时每页 9 项。
+面板宽度上限 1016 像素，长标签按 UTF-8 边界裁剪，并提供单独预览行；
+预览超过屏宽仍会裁剪，提交内容保留完整文本。
+鼠标按下和释放必须命中同一项、同一 context/revision，过期点击不提交。
+旧 v1 会话继续使用原结构和长度限制。
+
+## 应用接入
+
+内置文本输入框自动获得上下文。自绘编辑器应在焦点、控件或光标位置变化时调用：
+
+```cpp
+XImeContext context = {};
+context.size = sizeof(context);
+context.version = XIME_ABI_VERSION;
+context.window = window_handle;
+context.control = editor_id;
+context.flags = XIME_CONTEXT_ENABLED;
+context.caret_x = caret_x;
+context.caret_y = caret_y;
+xapi_ImeSetContext(&context);
+```
+
+坐标相对窗口客户区。切换至非文本控件时将 flags 设为 0；密码字段使用
+`XIME_CONTEXT_ENABLED | XIME_CONTEXT_PASSWORD`，其按键不交给输入法。
+登录界面禁用输入法。窗口句柄只用于查找内核窗口记录并验证进程归属。
+文本编辑器、终端和浏览器地址/查找框已接入；其他自绘控件需要按上述方式接入。
+字节型 `xapi_Getch` 逐字节返回 UTF-8，完整字符仍通过 `MSG_CHAR` 提供。
+
+## 输入法程序接入
+
+程序提交 ID 与显示名称即可注册，注册结构没有路径、默认项或任意 JSON 字段。
+内核从当前进程的可执行文件路径生成安装记录。相同信息重复注册成功；
+占用其他 ID 或同一程序使用多个 ID 会失败。最多安装 16 项。
+注册不会启用输入法，也不授予配置文件或键盘访问权限。
+内置拼音支持手动运行注册及 `--register` 注册后退出。
+
+被用户选中后，内核以专用角色启动该程序。程序调用 ATTACH 获得 session，
+循环 GET_EVENT；空队列应休眠后重试。RESET 事件用于清除组合状态，无需回复。
+每次最多取出一个尚未回复的事件。处理后先 UPDATE_UI，再 REPLY_EVENT。
+回复可以透传原消息、消费消息或提交 UTF-8 文本；UI 最多包含 9 个候选。
+输入法不持有目标窗口指针，提交目标由内核会话与焦点决定。
+
+每个回复绑定进程、session、context 和 sequence。伪造其他进程身份、过期焦点、
+重复回复、未取出的事件、无效 UTF-8 和控制字符提交都会被拒绝。
+焦点/控件变化、关闭、exec 会撤销旧上下文。fork/clone 不继承角色或配置访问范围。
+输入法异常退出、2 秒未响应或事件队列溢出后，未回复的原消息按顺序回放，
+已接受回复保留，旧会话失效；可以在设置中重新选择输入法。
+
+## 连续拼音、整句与学习
+
+小写连续拼音进入音节/词语图搜索，每个位置保留最多 16 条路径。
+候选结合词频、词间转移、分词长度和用户选择记录排序，提供整句候选及前缀词候选；
+最多保留 256 项。单引号强制音节边界，例如 `xian` 与 `xi'an` 分开处理。
+只补全最后一个未输完的音节，不自动补出后续未输入音节。
+组合最多保存 255 字节拼音，每条解码路径最多 64 个音节；
+超出字节容量的按键不破坏已有组合，无法转换的拼音可继续编辑或按 Enter 提交原文。
+
+选择前缀词会锁定该部分，继续转换剩余拼音；整段完成后一次提交到应用。
+Backspace 先编辑剩余拼音，清空后可撤销前一个锁定片段。
+整句预测采用有界分词搜索与从词典复合词中提取的回退统计转移，
+支持未直接收录整句的组合转换；它是小型统计模型，尚非神经语言模型。
+已确认文字的上下文还能生成下一词联想，只有再次选择才提交；
+焦点/控件变化、导航和直接英文输入清除该上下文。
+
+学习仅在内核接受 COMMIT 回复后记录，拒绝、重复回复和取消不计数。
+这里的“接受”指内核消息提交成功，不代表应用已经确认处理。
+记录选中字词、整段拼音/文本、前词及选择计数，不保存原始按键日志。
+用户模型最多 1536 条，每条拼音键最多 191 字节、文本最多 255 字节，
+超出单条容量的整句仍提交并学习可容纳的分词。模型以有界频次、逻辑时间衰减和淘汰控制大小；
+模型校验失败会丢弃该快照中的模型数据。词库频次作为默认排序，
+学习使用户常选的同音词逐步前移。
+“设置 → 设备 → 输入法”可关闭/开启学习或清除当前输入法的记录；
+关闭后保留已有数据，暂停其排序加权，也不再新增学习；重新开启后恢复使用。
+
+## 私有学习存储（7485）
+
+所有请求使用 `XImeUserData`，版本 2。内核从当前登录账户和角色推导身份与路径，
+结构中没有用户名称或文件路径。`buffer` 是当前进程地址，单个模型上限 1 MiB。
+输入法的 id 留空或填自身 ID；设置程序指定已安装 ID。
+
+| operation | 允许调用者 | 语义 |
+| --- | --- | --- |
+| `XIME_DATA_INFO`（0） | 当前输入法、设置 | 返回 enabled、generation、length；不返回模型 |
+| `XIME_DATA_LOAD`（1） | 当前输入法 | 按 capacity 读取模型；空间不足返回 `-ENOSPC` 并给出所需 length |
+| `XIME_DATA_SAVE`（2） | 当前输入法 | 保存 length 字节，必须携带当前 generation |
+| `XIME_DATA_CLEAR`（3） | 设置 | 清空记录并增加 generation，保留 enabled |
+| `XIME_DATA_SET_ENABLED`（4） | 设置 | 按 `XIME_DATA_ENABLED` 设置开关并增加 generation |
+| `XIME_DATA_STATUS`（5） | 当前输入法 | 查询本 session 最后一次异步保存，不访问 VFS |
+
+INFO/LOAD 的 flags 返回 `XIME_DATA_ENABLED`。SAVE 可传 `XIME_DATA_ASYNC`，
+内核复制模型后排队，由独立 `ime-learning` 线程写入；STATUS 返回
+`XIME_DATA_PENDING` 表示排队或执行中，完成后返回保存结果。
+全局最多一个未完成保存，忙时 `-EAGAIN`；每次请求应重新清零 flags，
+不要将返回的 PENDING 位当作输入标志复用。
+同步 SAVE 仍可使用，但内置引擎用异步快照避免磁盘等待阻塞键盘回复。
+
+文件位于 `/users/<account>/ime/e<hex(IME ID)>/u<hex(account)>.0` 和 `.1`；
+十六进制编码避免 FAT 大小写和尾随点别名导致不同 ID 共用模型。
+两个槽包含版本、长度、开关、generation、serial、校验和及模型负载；
+读取选最新有效槽，写入旧槽并读回验证。CLEAR 同时尝试清空另一个槽。
+清空/切换开关后重置输入上下文，旧 generation 的延迟保存返回 `-ESTALE`，
+不能恢复已经清除的记录。账户切换撤销引擎会话，模型不跨账户共享。
+
+普通应用、注册后普通启动的输入法及设置程序均不能直接访问学习目录；
+已绑定引擎只能通过该接口读取自身模型，不能清空或改开关。
+路径、解析后节点、FAT 长短名及链接同样受 VFS 保护，账户目录锚点禁止替换。
+可信内核目录初始化在当前线程限定范围内运行，普通应用不获得相同范围。
+
+学习模型在确认提交后及空闲批次保存；焦点变化不会抹掉尚未保存的内存记录。
+进程突然退出可能丢失最近尚未排队的记录。双槽可恢复有效快照，
+仍不保证任意物理掉电下的原子性；关闭学习后不积累新的计数。
+
+## 内核、图层和配置
+
+`OpenXJ380/kernel/syscall/message.cpp` 在消息投递前进入内核管理器。
+IRQ 路径仅捕获有界按键记录，图形工作线程执行拦截、投递和渲染。
+普通绘图层之上为输入法层（预留层 32765），其上为鼠标；创建新窗口或通知
+也会维持这一顺序。候选点击先于普通窗口的激活处理。
+
+配置由内核在根 `/settings.json` 的 `input_method` 成员中管理：
+
+```json
+{
+  "input_method": {
+    "version": 1,
+    "active": "xingji.pinyin",
+    "mode": "zh",
+    "installed": [
+      {"id": "xingji.pinyin", "name": "星际拼音", "executable": "/apps/system/inmeth_pinyin.elf"}
+    ]
+  }
+}
+```
+
+其他根成员按原始 JSON 文本保存，包括大整数。配置限制 32 KiB、嵌套深度 24。
+更新时写入并读回校验备份、重做记录及目标文件；启动时恢复有效重做记录或备份。
+两个辅助文件为 `/settings.json.ime-new`、`/settings.json.ime-backup`。
+当前 FAT 接口不提供原子替换；该恢复机制不能保证任意物理掉电情况下的原子性。
+
+VFS 同时检查路径、解析后的节点、链接目标及 FAT 长短文件名标记。
+普通应用通过 XAPI/POSIX 的读取、写入、创建、删除、改名、截断、映射等入口
+不能访问这三个配置文件；也不能借助普通挂载或原始块设备绕过文件保护。
+FAT 内部块 I/O 使用仅限当前内核调用线程的存储访问范围。
+配置写入范围同样只在当前内核事务线程有效，结束即撤销。
+设置程序本身也没有直接访问配置文件的权限；管理操作使用受限 XAPI。
+`/apps/system/ctrlmenu.elf` 及其祖先目录受替换保护，普通启动/复制的程序
+无法取得系统启动设置程序的管理角色。
+这些保护覆盖本实现的文件/输入法接口；不代表已审计整个操作系统的安全隔离。
+
+## 验证范围与限制
+
+`tests/test_input_method.py` 使用 ASan/UBSan 执行实际拼音引擎、UTF-8 编解码、
+内核配置服务及内核会话管理代码。会话测试使用任务/时钟/用户拷贝适配器，
+不能替代真实调度器或窗口生命周期的运行测试。
+`tests/test_recoverable_mutex.py` 执行真实互斥锁实现，检查活线程、已标记死亡但
+仍在 CPU 上执行的线程都不会被夺锁，离开 CPU 的死亡线程才允许恢复。
+图像解码、任务栏绘制及输入法服务使用这一受限恢复方式；普通互斥锁保持原语义。
+`tests/ime_runtime_probe.cpp` 是供一次性镜像使用的访客测试程序，
+会尝试受保护文件访问及注册权限，并将结果写到 `/users/ime-probe.txt`。
+
+`tests/ime_decoder_harness.cpp` 测试整句、强制音节边界、词频/学习排序、
+部分确认/撤销、下一词联想、长提交、翻页及过期点击。
+`tests/test_ime_user_store.py` 对实际存储及 VFS 保护代码执行 ASan/UBSan，
+覆盖账户隔离、双槽恢复、开关、异步保存与清空代际冲突。
+索引生成不需要网络或第三方 Python 包。
+
+### 首版验证记录（2026-10-23）
+
+- `python3 tools/gen_ninja.py --out build.ninja` 和 `ninja -f build.ninja all` 完成。
+- 输入法 4 项行为测试、锁恢复 1 项行为测试通过，使用 ASan/UBSan。
+  构建图 28 项及控制中心启动生命周期 1 项回归通过。
+- 全量 unittest 已执行的 43 项测试通过；`test_makefile_logs` 在类初始化时因
+  仓库没有根 `Makefile` 报错，该项仍需迁移到 Ninja，不能将全量测试报告为全通过。
+- 一次性 FAT 镜像内的权限探针 35 项通过，包含长名/大小写/短名访问、截断、
+  POSIX/XAPI 改名、失败改名保留源文件、注册幂等、禁止越权绑定/选择/卸载。
+- QEMU（4 CPU、2 GiB、PS/2）完成 GUI 登录，输入“你好中国ABCXYZhello”，
+  其中 XYZ 使用 Caps Lock，验证空格/鼠标选词、中英文切换、整字删除；
+  浏览器验证地址栏长中文裁剪、查找框候选定位及 UTF-8 退格。
+- 设置界面验证选择/直接输入/移除，移除后重启不会自动重装；手动运行可重新注册。
+- 最终桌面回归连续启动 15 个文件管理器，再打开控制中心，窗口正常绘制；
+  GDB 读取四个 CPU 的调度禁用深度均为 0，调度启动门开启。
+  USB 实机键盘/鼠标没有单独验证。
+
+截图、串口日志及访客权限报告保留在宿主 `/tmp/xj380-ime-smoke/`。
+测试没有写入仓库原有的 `XJ380.img`。
+
+### 第二阶段验证（2026-10-23）
+
+- v1/v2 ABI、内核会话、配置恢复、UTF-8 和整句/学习测试 5 项通过（ASan/UBSan）。
+- 私有学习存储行为测试 1 项通过（ASan/UBSan），包含启动失败与清空时延迟保存。
+- `python3 tools/gen_ninja.py --out build.ninja`、`ninja all` 完成。
+  构建图 28 项、控制中心生命周期和互斥锁恢复回归通过。
+- 本轮执行的 49 项 unittest 回归通过；执行时排除了上述仍依赖缺失根
+  Makefile 的旧 `test_makefile_logs`，不将其报告为通过。
+- 从相同原始数据在另一目录离线再生成，索引逐字节一致；所有来源 SHA-256 校验通过。
+- QEMU（4 CPU、2 GiB、PS/2）完成 GUI 登录，验证“你好中国”整段转换、
+  横向 1–9 候选、鼠标箭头翻页、英文及 Caps Lock 直接输入、下一词联想。
+- 首次 `shishi` 以“实施”为首项，选择“事实”一次后升至首项；重启后仍为首项。
+  关闭学习回到默认排序，重新开启后清空，恢复默认排序；再次重启后旧记录没有复现。
+- 清空后的两个磁盘槽均为 generation 4，旧“事实”记录已移除；
+  后续正常输入只留下新的“你好”“中国”记录。后台 `ime-learning` 线程实际完成
+  异步保存（job state=3，result=0），服务和存储互斥锁均释放，四核调度禁用深度为 0。
+- 一次性镜像权限探针 60 项通过，覆盖配置/学习目录的 POSIX 与 XAPI 访问、改名、
+  链接、目录替换、注册不提权、v2 越权绑定和全部学习操作拒绝。
+- 连续启动 15 个文件管理器，15 个进程及其窗口消息线程均存在，控制中心仍可打开并正常绘制。
+  GDB 确认调度启动门开启，四核调度禁用深度均为 0，输入法服务和存储锁均未持有。
+
+本轮截图、串口、权限报告和学习快照在 `/tmp/xj380-ime-v2-smoke/`，
+宿主回归日志在 `/tmp/xj380-ime-v2-*.log`；未写入仓库原有 `XJ380.img`。
+USB 实机输入设备尚未单独验证。

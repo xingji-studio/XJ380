@@ -305,6 +305,16 @@ static ENTRIES: &[StaticEntry] = &[
         keywords: b"text editor texter wenben bianji",
     },
     StaticEntry {
+        title_zh: b"SpacePaint \xe7\xbb\x98\xe5\x9b\xbe\0",
+        title_en: b"SpacePaint\0",
+        subtitle_zh: b"/apps/builtin/space-paint.elf\0",
+        subtitle_en: b"/apps/builtin/space-paint.elf\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/space-paint.elf",
+        arg: b"",
+        keywords: b"spacepaint space paint draw drawing bitmap huitu huatu",
+    },
+    StaticEntry {
         title_zh: b"\xe5\x9b\xbe\xe7\x89\x87\xe6\x9f\xa5\xe7\x9c\x8b\xe5\x99\xa8\0",
         title_en: b"Image Viewer\0",
         subtitle_zh: b"/apps/builtin/picturer.elf\0",

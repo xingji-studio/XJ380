@@ -83,6 +83,9 @@ static int create_user_process_from_file(char *path, pcb_t caller, char **argv)
     return processes.back().pid;
 }
 
+static int ime_launch_manager(pcb_t parent, char **argv)
+{ return create_user_process_from_file((char *)XJ380_CTRLMENU_PATH, parent, argv); }
+
 static void runfile(char *path) { create_user_process_from_file(path, &parent, nullptr); }
 static void switch_page_directory(page_directory_t *) {}
 static void write_serial_fmt(const char *, ...) {}

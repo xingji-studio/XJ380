@@ -856,6 +856,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         ms_dec.left_release_window  = NULL;
         ms_dec.left_release_pending = false;
     }
+    if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
     show_desktop_remove_window(windowls);
 
     bool need_refresh = false;
@@ -1507,3 +1508,6 @@ bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
     if (target == NULL || have_full_screen_app) return false;
     return switch_to_window(xwmi, sht, target);
 }
+
+void window_lifetime_lock() { begin_window_creation(); }
+void window_lifetime_unlock() { clear_window_creation_state(NULL); }

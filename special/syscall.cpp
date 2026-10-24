@@ -1,3 +1,4 @@
+#include <input_method.h>
 #include "../OpenXJ380/kernel/build_settings.h"
 #include <cpu/fsgsbase.h>
 #include <cpu/msr.h>
@@ -668,6 +669,17 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
         if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
+    case XAPI_IME_REGISTER: case XAPI_IME_ENUM: case XAPI_IME_GET_STATE:
+    case XAPI_IME_SET_ACTIVE: case XAPI_IME_UNREGISTER: case XAPI_IME_ATTACH:
+    case XAPI_IME_GET_EVENT: case XAPI_IME_REPLY_EVENT: case XAPI_IME_UPDATE_UI: case XAPI_IME_SET_MODE: case XAPI_IME_USER_DATA:
+        regs->rax = (uint64_t)ime_syscall(syscall_number, regs->rdi); break;
+    case XAPI_IME_SET_CONTEXT:
+        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
+    case XAPI_SET_SECRET:
+        // Reserved for process-lifetime capture protection; never report false success.
+        regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_GET_VERSION: do_xapi_GetSystemVersion(regs->rdi); break;
     case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;

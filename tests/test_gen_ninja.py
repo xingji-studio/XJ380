@@ -146,8 +146,10 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
 
     def test_graphics_worker_dispatches_keyboard_characters_to_user_windows(self) -> None:
         graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
-        self.assertIn("uint8_t value = get_keyboard_input()", graphics_module)
-        self.assertIn("MSG_CHAR : MSG_SPCHAR", graphics_module)
+        ime_graphics = (ROOT / "graphics/ime.cpp").read_text(encoding="utf-8")
+        self.assertIn("graphics_ime_poll();", graphics_module)
+        self.assertIn("keyboard_poll_gui_event(&event)", ime_graphics)
+        self.assertIn("MSG_CHAR : MSG_SPCHAR", ime_graphics)
         self.assertGreaterEqual(graphics_module.count("graphics_dispatch_keyboard_character();"), 2)
 
     def test_product_input_is_initialized_synchronously_before_graphics_worker(self) -> None:
@@ -308,7 +310,7 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("make_capture_path", snipping)
         self.assertIn("header[0]", snipping)
         self.assertIn("header[1]", snipping)
-        self.assertIn('fopen(path, "wb")', snipping)
+        self.assertIn('open(path, O_WRONLY | O_CREAT | O_EXCL, 0644)', snipping)
         self.assertIn('"snippingtool/snippingtool.cpp"', (ROOT / "tools/gen_ninja.py").read_text(encoding="utf-8"))
         self.assertIn('"snippingtool"', (ROOT / "tools/ninja_build.py").read_text(encoding="utf-8"))
 
