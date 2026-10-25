@@ -1,3 +1,4 @@
+#include <graphics/animation.h>
 #include <graphics/ime.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
@@ -1665,6 +1666,7 @@ void process_mouse_info()
                 }
                 else
                 {
+                    graphics_animation_cancel_position(ms_dec.sht_now);
                     ms_dec.win_x_offset = mouse_x - ms_dec.sht_now->bx;
                     ms_dec.win_y_offset = mouse_y - ms_dec.sht_now->by;
                     ms_dec.move_start_mouse_x = mouse_x;

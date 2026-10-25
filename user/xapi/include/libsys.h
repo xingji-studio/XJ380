@@ -399,3 +399,9 @@ uint64_t enter_syscall(uint64_t syscall_number, uint64_t arg1, uint64_t arg2, ui
 
 // Reserved: process-lifetime screen capture protection (not implemented).
 #define XAPI_SET_SECRET           7486
+
+// GUI animation ABI v1.
+#define XAPI_ANIMATION_START   7487
+#define XAPI_ANIMATION_CONTROL 7488
+#define XAPI_ANIMATION_QUERY   7489
+#define XAPI_ANIMATION_RELEASE 7490

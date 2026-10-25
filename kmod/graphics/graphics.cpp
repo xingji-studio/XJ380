@@ -1,4 +1,5 @@
 #include <graphics/ime.h>
+#include <graphics/animation.h>
 #include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
@@ -60,6 +61,7 @@ static void graphics_process_exit(void *process)
 {
     if (process == NULL) return;
     pcb_t exiting_process = (pcb_t)process;
+    graphics_animation_process_exit(exiting_process);
     abort_image_decode_for_process(exiting_process);
     abort_task_dock_render_for_process(exiting_process);
     abort_toast_for_process(exiting_process);
@@ -194,6 +196,18 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     if (regs == NULL) return false;
     switch (syscall_number)
     {
+    case XAPI_ANIMATION_START:
+        regs->rax = (uint64_t)graphics_animation_start_user(regs->rdi, regs->rsi);
+        break;
+    case XAPI_ANIMATION_CONTROL:
+        regs->rax = (uint64_t)graphics_animation_control_user(regs->rdi, regs->rsi);
+        break;
+    case XAPI_ANIMATION_QUERY:
+        regs->rax = (uint64_t)graphics_animation_query_user(regs->rdi, regs->rsi);
+        break;
+    case XAPI_ANIMATION_RELEASE:
+        regs->rax = (uint64_t)graphics_animation_release_user(regs->rdi);
+        break;
     case XAPI_IME_SET_CONTEXT: regs->rax = graphics_ime_set_context(regs->rdi); break;
     case XAPI_CREATE_WINDOW: regs->rax = (uint64_t)do_xapi_CreateWindow(regs->rdi, regs->rsi); break;
     case XAPI_SET_WINDOW_TITLE: regs->rax = (uint64_t)do_xapi_SetWindowTitle(regs->rdi, regs->rsi); break;

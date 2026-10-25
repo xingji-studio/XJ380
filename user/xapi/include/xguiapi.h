@@ -427,3 +427,5 @@ inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *na
 	return xapi_DrawFA(handle, x, y, width, name, false);
 }
 #endif
+
+#include "xanimation.h"

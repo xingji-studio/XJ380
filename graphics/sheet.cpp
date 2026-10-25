@@ -1,4 +1,5 @@
 #include <graphics/ime.h>
+#include <graphics/animation.h>
 SHEET *ime_ct_sheet_img = NULL;
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -694,6 +695,7 @@ bool sheet_contains(SHEET_INFO *sht, SHEET *csheet)
 void setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
     if (!csheet) return;
+    graphics_animation_cancel_position(csheet);
     lock_sheet_manager();
     if (csheet->bx != (int)num)
     {
@@ -706,6 +708,7 @@ void setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 void setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 {
     if (!csheet) return;
+    graphics_animation_cancel_position(csheet);
     lock_sheet_manager();
     if (csheet->by != (int)num)
     {
@@ -1229,6 +1232,10 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         return;
     }
     g_sheet_next_frame_ns = now + SHEET_FRAME_INTERVAL_NS;
+
+    // Animations may create this frame's first damage rectangle. Advance them
+    // before draining the queue, including during login and forced refreshes.
+    graphics_animation_tick(now);
 
     SheetDamageRect frame_rects[SHEET_DAMAGE_QUEUE_CAPACITY];
     spin_lock(&g_sheet_damage_lock);

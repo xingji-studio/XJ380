@@ -5,6 +5,7 @@
  *
  */
 #include "./wbuttons.h"
+#include <graphics/animation.h>
 #include <global_color.h>
 #include <graphics/window/window.h>
 #include <graphics/components/text_input_box.h>
@@ -188,6 +189,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
         return false;
     }
 
+    graphics_animation_cancel_position(windowls->w_sheet);
     uint32_t new_sheet_width = width + 24;
     uint32_t new_sheet_height = height + 47;
     SHEET_BUFFER *new_buffer = (SHEET_BUFFER *)calloc((size_t)new_sheet_width * new_sheet_height,
@@ -859,6 +861,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
     show_desktop_remove_window(windowls);
 
+    graphics_animation_forget_window(windowls);
     bool need_refresh = false;
 
     if (windowls->type == XWIN_FULL_SCR || windowls->type == XWIN_LOGIN)

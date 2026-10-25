@@ -1,4 +1,5 @@
 #include <input_method.h>
+#include "../include/xanimation.h"
 #include "../OpenXJ380/kernel/build_settings.h"
 #include <cpu/fsgsbase.h>
 #include <cpu/msr.h>
@@ -662,6 +663,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR: case XAPI_READBUFFER:
     case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA: case XAPI_CAPTURE_SCREEN:
     case XAPI_REFRESH_WINDOW:
+    case XAPI_ANIMATION_START: case XAPI_ANIMATION_CONTROL:
+    case XAPI_ANIMATION_QUERY: case XAPI_ANIMATION_RELEASE:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
