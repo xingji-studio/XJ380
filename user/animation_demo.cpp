@@ -102,16 +102,21 @@ static void paint_bar(int y, int value, UINT32 color)
 {
     if (value < 0) value = 0;
     if (value > 300) value = 300;
-    xapi_DrawRect(demo_window, 20, (UINT32)y, 320, (UINT32)y + 24, 0xe8e8e8ffU, true);
+    // DrawRect includes both endpoints. Keep the bar exactly 300 by 24 pixels
+    // and paint disjoint spans so composition cannot catch a cleared fill.
     if (value > 0)
-        xapi_DrawRect(demo_window, 20, (UINT32)y, (UINT32)(20 + value), (UINT32)y + 24, color, true);
+        xapi_DrawRect(demo_window, 20, (UINT32)y, (UINT32)(19 + value), (UINT32)y + 23, color, true);
+    if (value < 300)
+        xapi_DrawRect(demo_window, (UINT32)(20 + value), (UINT32)y, 319, (UINT32)y + 23, 0xe8e8e8ffU, true);
 }
 
 static void paint_values(int linear, int ease_out)
 {
     paint_bar(48, linear, 0x4080ffffU);
     paint_bar(108, ease_out, 0x30b080ffU);
-    xapi_RefreshPartWindow(demo_window, 20, 48, 321, 133);
+    // Submit the tracked dirty bounds, which already include the window frame.
+    // RefreshPartWindow takes sheet coordinates rather than drawing coordinates.
+    xapi_RefreshWindow(demo_window);
 }
 
 static void paint_labels()

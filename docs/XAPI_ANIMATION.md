@@ -102,8 +102,10 @@ An animation still advances if delivery fails; Query remains available.
 Window-position animations update geometry and enqueue old/new damage
 automatically. Value animations only produce values. Their application message
 handler must erase the previous drawing, paint the current representation, and
-call `xapi_RefreshPartWindow` or `xapi_RefreshWindow`. Already drawn shapes do
-not become independent retained objects.
+call `xapi_RefreshWindow` to submit the accumulated dirty bounds. This includes
+normal-window frame offsets automatically. `xapi_RefreshPartWindow` instead
+expects sheet-relative, half-open bounds, while drawing uses client-relative
+coordinates. Already drawn shapes do not become independent retained objects.
 
 Applications can omit `XANIM_NOTIFY` and query snapshots from their existing
 event or redraw loop instead. Query does not advance time or render a frame.
@@ -129,12 +131,12 @@ enum { TAG_MOVE = 1, TAG_PROGRESS = 2 };
 static void paint_progress(XAnimI32 value)
 {
     UINT32 end = 20U + (UINT32)value * 280U / 1000U;
-    xapi_DrawRect(demo_window, 20, 20, 300, 36, 0xe8e8e8ffU, true);
+    xapi_DrawRect(demo_window, 20, 20, 299, 36, 0xe8e8e8ffU, true);
     if (end > 20)
     {
-        xapi_DrawRect(demo_window, 20, 20, end, 36, 0x4080ffffU, true);
+        xapi_DrawRect(demo_window, 20, 20, end - 1, 36, 0x4080ffffU, true);
     }
-    xapi_RefreshPartWindow(demo_window, 20, 20, 301, 37);
+    xapi_RefreshWindow(demo_window);
 }
 
 static void demo_message(UINT64 type, UINT64 hData, UINT64 lData)
