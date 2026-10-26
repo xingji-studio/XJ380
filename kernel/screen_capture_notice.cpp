@@ -16,7 +16,7 @@ int screen_capture_post_notice()
     name[sizeof(name) - 1] = '\0';
     if (!name[0] || !ime_utf8_valid(name, sizeof(name))) strcpy(name, "应用程序");
     char message[192];
-    snprintf(message, sizeof(message), "应用程序 %s（PID %llu）正在获取屏幕内容", name,
+    snprintf(message, sizeof(message), "应用程序 %s（PID %llu）进行了截图", name,
              (unsigned long long)process->pid);
     // Queue admission is part of capture authorization: no silent capture if
     // the notice backend is unavailable or its queue cannot accept the ALERT.
