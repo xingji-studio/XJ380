@@ -1,5 +1,6 @@
 #include <graphics/ime.h>
 #include <graphics/animation.h>
+#include <graphics/highlight.h>
 #include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
@@ -339,6 +340,7 @@ static void graphics_worker(void *)
 
     init_ttf();
     graphics_ime_initialize();
+    graphics_highlight_initialize();
     draw_mouse(sht_img, mouse_ct_sheet);
     allow_to_flush = true;
     winRD_lock = true;

@@ -19,6 +19,8 @@ void print_box_ttfl_c_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_
 void init_ttf();
 void TTF_Measure(int *buf, unsigned *width, unsigned *height, int size);
 void TTF_Measure_c(int *buf, unsigned *width, unsigned *height, int size);
+// Returns an owned grayscale glyph coverage mask; caller frees it outside spin locks.
+unsigned char *TTF_Print(int *buf, unsigned *width, unsigned *height, int size);
 
 // 劲爆美味！
 uint64_t calc_ttf_length(char *str, int size);

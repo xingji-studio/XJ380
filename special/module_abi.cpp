@@ -1,4 +1,5 @@
 #include <input_method.h>
+#include <highlight_notice.h>
 #include <dlinker.h>
 #include <atom_queue.h>
 #include <cpu/regio.h>
@@ -22,6 +23,14 @@
 #include <xapi_xml.h>
 
 extern UserInfo *current_user;
+
+EXPORT_SYMBOL(highlight_notice_post);
+EXPORT_SYMBOL(highlight_notice_set_backend);
+EXPORT_SYMBOL(highlight_notice_session_valid);
+EXPORT_SYMBOL(highlight_notice_pending);
+EXPORT_SYMBOL(highlight_notice_take);
+EXPORT_SYMBOL(highlight_notice_requeue);
+EXPORT_SYMBOL(highlight_notice_release);
 
 EXPORT_SYMBOL(chartorune);
 EXPORT_SYMBOL(alloc_frames);

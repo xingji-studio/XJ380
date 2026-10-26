@@ -1,5 +1,6 @@
 #include <graphics/ime.h>
 #include <graphics/animation.h>
+#include <graphics/highlight.h>
 SHEET *ime_ct_sheet_img = NULL;
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -9,6 +10,7 @@ SHEET *ime_ct_sheet_img = NULL;
 bool SheetIsRefreshing = false;
 bool SheetIsCreating   = false;
 extern SHEET *mouse_ct_sheet_img;
+extern SHEET *dock_ct_sheet;
 
 typedef struct
 {
@@ -839,6 +841,7 @@ struct compose_entry
     int copy_width;
     int copy_height;
     SHEET_BUFFER *buffer;
+    bool is_dock;
 };
 
 static bool get_sheet_damage_intersection(const SHEET *st, int bex1, int bey1, int bex2, int bey2,
@@ -949,7 +952,8 @@ static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2
         }
 
         entries[entry_index++] = {
-            st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height, copy};
+            st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height, copy,
+            st == dock_ct_sheet};
         pixel_offset += copy_bytes;
     }
 
@@ -1045,6 +1049,11 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     for (size_t entry_i = 0; entry_i < entry_count; entry_i++)
     {
         compose_entry *entry = &entries[entry_i];
+        // This is a private pixel snapshot. Merge the notice at the Dock
+        // sheet's existing z-order, outside the sheet manager lock.
+        if (entry->is_dock)
+            graphics_highlight_compose(entry->buffer, entry->bx + entry->copy_x, entry->by + entry->copy_y,
+                                       entry->copy_width, entry->copy_height);
         int vx0 = bex1 > entry->bx ? bex1 : entry->bx;
         int vy0 = bey1 > entry->by ? bey1 : entry->by;
         int vx1 = bex2 < entry->bx + (int)entry->width ? bex2 : entry->bx + (int)entry->width;
@@ -1236,6 +1245,7 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
     // Animations may create this frame's first damage rectangle. Advance them
     // before draining the queue, including during login and forced refreshes.
     graphics_animation_tick(now);
+    graphics_highlight_tick(now);
 
     SheetDamageRect frame_rects[SHEET_DAMAGE_QUEUE_CAPACITY];
     spin_lock(&g_sheet_damage_lock);

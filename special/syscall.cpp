@@ -1,4 +1,5 @@
 #include <input_method.h>
+#include <highlight_notice.h>
 #include "../include/xanimation.h"
 #include "../OpenXJ380/kernel/build_settings.h"
 #include <cpu/fsgsbase.h>
@@ -655,6 +656,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_FORK: regs->rax = (uint64_t)process_fork(regs, false, 0); break;
     case XAPI_EXECVE:
         regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
+        break;
+    case XAPI_HIGHLIGHT_NOTICE:
+        regs->rax = (uint64_t)highlight_notice_post_user(regs->rdi, regs->rsi);
         break;
     case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:

@@ -18,3 +18,5 @@
 #include "webrequest.h"
 
 #include "xime.h"
+
+#include "xhighlight.h"

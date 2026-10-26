@@ -429,3 +429,5 @@ inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *na
 #endif
 
 #include "xanimation.h"
+
+#include "xhighlight.h"
