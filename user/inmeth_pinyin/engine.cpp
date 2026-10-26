@@ -28,7 +28,7 @@ struct PinyinEngineState
 {
     Candidate candidates[CANDIDATES];
     unsigned count, page_size, selected;
-    bool dirty, predicting;
+    bool dirty, predicting, single_quote, double_quote;
     Path paths[XIME_TEXT_BYTES][BEAM];
     unsigned counts[XIME_TEXT_BYTES];
     Locked locked[MAX_WORDS];
@@ -105,7 +105,7 @@ static bool user_match(const char *raw, const char *key, uint32_t *consumed)
 }
 
 PinyinEngine::PinyinEngine()
-    : composition{}, mode(XIME_MODE_CHINESE), page(0), consumed(0), suppress_space(false), consumed_keys{},
+    : composition{}, mode(XIME_MODE_CHINESE), page(0), consumed(0), consumed_keys{},
       model(), state((PinyinEngineState *)calloc(1, sizeof(PinyinEngineState)))
 {
     if (state) { state->page_size = XIME_MAX_CANDIDATES; state->dirty = true; state->revision = 1; }
@@ -117,12 +117,12 @@ void PinyinEngine::reset()
 {
     composition[0] = 0;
     page = consumed = 0;
-    suppress_space = false;
     memset(consumed_keys, 0, sizeof(consumed_keys));
     if (!state) return;
     state->count = state->locked_count = state->pending_count = state->previous_id = state->selected = 0;
     state->previous[0] = state->locked_text[0] = state->locked_key[0] = 0;
     state->predicting = false;
+    state->single_quote = state->double_quote = false;
     state->dirty = true;
     state->pending_sequence = 0;
 }
@@ -480,6 +480,78 @@ static void literal(PinyinEngine &engine, XImeReplyV2 *reply, uint64_t value, bo
     engine.reset();
 }
 
+static const char *chinese_punctuation(uint64_t key, const PinyinEngineState *state)
+{
+    switch (key)
+    {
+    case ',': return "，";
+    case '.': return "。";
+    case '?': return "？";
+    case '!': return "！";
+    case ';': return "；";
+    case ':': return "：";
+    case '(': return "（";
+    case ')': return "）";
+    case '[': return "【";
+    case ']': return "】";
+    case '<': return "《";
+    case '>': return "》";
+    case '\\': return "、";
+    case '~': return "～";
+    case '^': return "……";
+    case '_': return "——";
+    case '$': return "￥";
+    case '\'': return state->single_quote ? "’" : "‘";
+    case '"': return state->double_quote ? "”" : "“";
+    default: return NULL;
+    }
+}
+
+static void punctuate(PinyinEngine &engine, const XImeEventV2 &event, XImeReplyV2 *reply, const char *symbol)
+{
+    PinyinEngineState *state = engine.state;
+    bool composing = engine.composition[0] || state->locked_count;
+    // A punctuation key confirms a complete conversion, never an unsolicited
+    // next-word prediction or just the first prefix of the pending spelling.
+    unsigned index = state->count;
+    if (composing && engine.composition[0])
+    {
+        unsigned first = engine.page * state->page_size + state->selected;
+        if (first < state->count && state->candidates[first].consumed == strlen(engine.composition)) index = first;
+        else for (unsigned i = 0; i < state->count; ++i)
+            if (state->candidates[i].consumed == strlen(engine.composition)) { index = i; break; }
+    }
+    const char *text = !composing ? "" : index < state->count ? state->candidates[index].text : engine.composition;
+    if (strlen(state->locked_text) + strlen(text) + strlen(symbol) >= sizeof(reply->text))
+    {
+        // Retain the editable composition if the combined wire record cannot fit.
+        reply->action = XIME_REPLY_CONSUMED;
+        return;
+    }
+    if (composing && index < state->count)
+    {
+        engine.page = index / state->page_size;
+        choose(engine, index % state->page_size, event, reply);
+    }
+    else if (composing)
+    {
+        append(reply->text, sizeof(reply->text), state->locked_text);
+        append(reply->text, sizeof(reply->text), engine.composition);
+        engine.composition[0] = 0;
+        state->locked_count = 0;
+        state->locked_text[0] = state->locked_key[0] = 0;
+    }
+    append(reply->text, sizeof(reply->text), symbol);
+    reply->action = XIME_REPLY_COMMIT_UTF8;
+    if (event.value == '\'') state->single_quote = !state->single_quote;
+    if (event.value == '"') state->double_quote = !state->double_quote;
+    state->previous[0] = 0;
+    state->previous_id = 0;
+    state->predicting = false;
+    state->dirty = true;
+    engine.page = state->selected = 0;
+}
+
 void PinyinEngine::process(const XImeEventV2 &event, XImeReplyV2 *reply, XImeUiV2 *ui, bool *mode_changed)
 {
     memset(reply, 0, sizeof(*reply));
@@ -497,7 +569,8 @@ void PinyinEngine::process(const XImeEventV2 &event, XImeReplyV2 *reply, XImeUiV
     decode(*this);
     uint64_t key = event.value;
     bool composing = composition[0] || state->locked_count;
-    bool toggle = (event.modifiers & XIME_MOD_CTRL) && !(event.modifiers & (XIME_MOD_ALT | XIME_MOD_WIN)) && key == ' ';
+    bool toggle = event.message == 9 && key == XIME_KEY_SHIFT && (event.modifiers & XIME_MOD_SHIFT_TAP);
+    const char *punctuation = chinese_punctuation(key, state);
     if (event.kind == XIME_EVENT_PAGE || event.kind == XIME_EVENT_LAYOUT || event.kind == XIME_EVENT_CANDIDATE)
     {
         reply->action = XIME_REPLY_CONSUMED;
@@ -519,19 +592,12 @@ void PinyinEngine::process(const XImeEventV2 &event, XImeReplyV2 *reply, XImeUiV
             }
         }
     }
-    else if (toggle && event.message == 10)
+    else if (toggle)
     {
         if (composing) literal(*this, reply, 0, false);
         else reset();
         mode = mode == XIME_MODE_CHINESE ? XIME_MODE_ENGLISH : XIME_MODE_CHINESE;
         *mode_changed = true;
-        suppress_space = true;
-        if (!reply->text[0]) reply->action = XIME_REPLY_CONSUMED;
-    }
-    else if (toggle || (suppress_space && key == ' '))
-    {
-        reply->action = XIME_REPLY_CONSUMED;
-        if (event.message == 9) suppress_space = false;
     }
     else if (event.message == 9 && key < 256 && consumed_keys[key])
     {
@@ -543,15 +609,22 @@ void PinyinEngine::process(const XImeEventV2 &event, XImeReplyV2 *reply, XImeUiV
         if (event.message == 0 && composing) literal(*this, reply, key, true);
         else if (!composing) { state->previous[0] = 0; state->dirty = true; }
     }
+    else if (event.modifiers & (XIME_MOD_CTRL | XIME_MOD_ALT | XIME_MOD_WIN))
+    {
+        reset();
+    }
     else if (event.message == 10 || event.message == 9 || event.message == 16)
     {
         if (composing || (key >= 'a' && key <= 'z') ||
+            (punctuation && !(key == '\'' && composition[0])) ||
             (state->predicting && (key == ' ' || (key >= '1' && key <= '9'))))
             reply->action = XIME_REPLY_CONSUMED;
     }
     else if (event.message == 0 || event.message == 7)
     {
-        if (key >= 'a' && key <= 'z')
+        if (punctuation && !(key == '\'' && composition[0]))
+            punctuate(*this, event, reply, punctuation);
+        else if (key >= 'a' && key <= 'z')
         {
             size_t length = strlen(composition);
             if (length + 1 < sizeof(composition)) { composition[length] = (char)key; composition[length + 1] = 0; }

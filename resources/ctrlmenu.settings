@@ -93,7 +93,7 @@ button|直接输入^Direct input||启用^Enable|ime_direct
 button|移除当前输入法^Remove active input method||移除^Remove|ime_remove
 button|用户习惯学习^Personal learning|@ime_learning|切换^Toggle|ime_learning_toggle
 button|清除当前输入法的学习数据^Clear learning for the active input method||清除^Clear|ime_learning_clear
-text|Ctrl+Space 切换中英文；大写锁定直接输入。运行输入法程序可注册到列表。^Ctrl+Space switches Chinese/English; Caps Lock types directly. Run an input method to register it.
+text|单按 Shift 切换中英文；大写锁定直接输入。运行输入法程序可注册到列表。^Tap Shift to switch Chinese/English; Caps Lock types directly. Run an input method to register it.
 divider
 h2|键盘^Keyboard
 button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout

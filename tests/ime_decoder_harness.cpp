@@ -11,16 +11,17 @@ struct Harness
     XImeReplyV2 reply = {};
     XImeUiV2 ui = {};
     uint64_t sequence = 1;
+    bool mode_changed = false;
     void event(uint64_t type, uint64_t value, unsigned kind = XIME_EVENT_KEY,
-               bool accepted = true, uint64_t revision = 0)
+               bool accepted = true, uint64_t revision = 0, uint32_t modifiers = 0)
     {
         XImeEventV2 event = {};
         event.size = sizeof(event); event.version = 2;
         event.session = 77; event.context = 8; event.sequence = sequence++;
         event.message = type; event.value = value; event.kind = kind; event.mode = XIME_MODE_CHINESE;
+        event.modifiers = modifiers;
         event.revision = kind == XIME_EVENT_KEY ? 0 : revision ? revision : ui.revision;
-        bool changed;
-        engine.process(event, &reply, &ui, &changed);
+        engine.process(event, &reply, &ui, &mode_changed);
         engine.accepted(event.sequence, accepted);
         assert(ime_utf8_valid(reply.text, sizeof(reply.text)));
         assert(ime_utf8_valid(ui.preedit, sizeof(ui.preedit)));
@@ -125,5 +126,52 @@ int main()
     prediction.event(0, 0, XIME_EVENT_CANDIDATE);
     assert(!strcmp(prediction.reply.text, following));
     prediction.event(0, 'A'); assert(prediction.reply.action == XIME_REPLY_PASS && !prediction.ui.visible);
+
+    Harness language;
+    language.type("ni");
+    language.event(9, XIME_KEY_SHIFT, XIME_EVENT_KEY, true, 0, XIME_MOD_SHIFT_TAP);
+    assert(language.mode_changed && language.engine.mode == XIME_MODE_ENGLISH);
+    assert(!strcmp(language.reply.text, "ni") && !language.ui.visible);
+    for (char key : {'a', ',', '.', '?', '\'', '"', 'A'})
+    {
+        language.event(0, key);
+        assert(language.reply.action == XIME_REPLY_PASS && !language.reply.text[0] && !language.ui.visible);
+    }
+    language.event(9, XIME_KEY_SHIFT);
+    assert(!language.mode_changed && language.engine.mode == XIME_MODE_ENGLISH);
+    language.event(9, XIME_KEY_SHIFT, XIME_EVENT_KEY, true, 0, XIME_MOD_SHIFT_TAP);
+    assert(language.mode_changed && language.engine.mode == XIME_MODE_CHINESE);
+    language.event(0, ' ', XIME_EVENT_KEY, true, 0, XIME_MOD_CTRL);
+    assert(!language.mode_changed && language.reply.action == XIME_REPLY_PASS);
+
+    Harness punctuation;
+    punctuation.type("nihao"); punctuation.event(10, ','); punctuation.event(0, ',');
+    assert(!strcmp(punctuation.reply.text, "你好，") && !punctuation.ui.visible);
+    assert(punctuation.engine.model.score("ni'hao", "你好", "") > 0);
+    punctuation.event(9, ','); assert(punctuation.reply.action == XIME_REPLY_CONSUMED);
+    struct Symbol { char key; const char *text; };
+    for (Symbol symbol : {Symbol{'.', "。"}, {'?', "？"}, {'!', "！"}, {';', "；"}, {':', "："},
+                          {'(', "（"}, {')', "）"}, {'[', "【"}, {']', "】"}, {'<', "《"}, {'>', "》"},
+                          {'\\', "、"}, {'~', "～"}, {'^', "……"}, {'_', "——"}, {'$', "￥"},
+                          {'\'', "‘"}, {'\'', "’"}, {'"', "“"}, {'"', "”"}})
+    {
+        punctuation.event(10, symbol.key);
+        assert(punctuation.reply.action == XIME_REPLY_CONSUMED);
+        punctuation.event(0, symbol.key);
+        assert(!strcmp(punctuation.reply.text, symbol.text) && !punctuation.ui.visible);
+        punctuation.event(9, symbol.key);
+        assert(punctuation.reply.action == XIME_REPLY_CONSUMED);
+    }
+    punctuation.type("xi'an"); punctuation.event(0, '.'); assert(!strcmp(punctuation.reply.text, "西安。"));
+    punctuation.type("nihaozhongguo"); punctuation.choose("你好");
+    punctuation.event(0, '!'); assert(!strcmp(punctuation.reply.text, "你好中国！"));
+    punctuation.event(0, ',', XIME_EVENT_KEY, true, 0, XIME_MOD_CAPS);
+    assert(punctuation.reply.action == XIME_REPLY_PASS);
+    punctuation.event(0, '.', XIME_EVENT_KEY, true, 0, XIME_MOD_CTRL);
+    assert(punctuation.reply.action == XIME_REPLY_PASS);
+    // Punctuation after a commit must dismiss predictions without choosing one.
+    punctuation.type("zhongguo"); punctuation.event(0, ' ');
+    assert(punctuation.ui.flags & XIME_UI_PREDICTION);
+    punctuation.event(0, ','); assert(!strcmp(punctuation.reply.text, "，") && !punctuation.ui.visible);
     puts("Sentence decoding, ambiguity, frequency, learning, recovery, segmentation, paging and prediction tests passed");
 }

@@ -7,7 +7,7 @@ struct PinyinEngine
 {
     char composition[XIME_TEXT_BYTES];
     XImeU32 mode, page, consumed;
-    bool suppress_space, consumed_keys[256];
+    bool consumed_keys[256];
     PinyinUserModel model;
     PinyinEngineState *state;
     PinyinEngine();

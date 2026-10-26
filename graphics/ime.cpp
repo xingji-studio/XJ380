@@ -20,6 +20,8 @@ static const int PANEL_HEIGHT = 88, CANDIDATE_TOP = 29, CANDIDATE_HEIGHT = 28, A
 static uint32_t pressed_kind;
 static uint64_t pressed_value, pressed_revision, pressed_context;
 static uint64_t layout_revision;
+static ImeModeNotice displayed_notice;
+static bool notice_visible;
 static int candidate_left[XIME_MAX_CANDIDATES], candidate_right[XIME_MAX_CANDIDATES];
 
 static WINDOWLS *current_window()
@@ -138,11 +140,51 @@ static void fit_label(char *out, size_t capacity, const char *text, int pixels)
     if ((int)calc_ttf_length(out, 10) > pixels) out[0] = 0;
 }
 
+static void rounded_box(int left, int top, int width, int height, int radius, const SHEET_BUFFER &color)
+{
+    for (int row = 0; row < height; ++row)
+    {
+        int distance = row < radius ? radius - row - 1 : row >= height - radius ? row - (height - radius) : 0;
+        int inset = 0;
+        while (inset < radius && (radius - inset - 1) * (radius - inset - 1) + distance * distance > radius * radius)
+            ++inset;
+        draw_rect(sht_img, ime_ct_sheet_img, left + inset, top + row, left + width - inset - 1, top + row, color);
+    }
+}
+
+static void render_mode_bubble(uint32_t mode, int caret_x, bool above)
+{
+    const SHEET_BUFFER shadow = {0, 0, 0, 56}, border = {86, 91, 100, 248}, fill = {42, 45, 51, 248};
+    rounded_box(2, 8, panel_width - 2, 42, 12, shadow);
+    rounded_box(0, 4, panel_width - 4, 40, 11, border);
+    rounded_box(1, 5, panel_width - 6, 38, 10, fill);
+    int tip = caret_x - panel_x;
+    if (tip < 12) tip = 12;
+    if (tip > panel_width - 16) tip = panel_width - 16;
+    for (int row = 0; row < 5; ++row)
+        draw_rect(sht_img, ime_ct_sheet_img, tip - row, above ? 48 - row : row,
+                  tip + row, above ? 48 - row : row, fill);
+    char label[8];
+    strcpy(label, mode == XIME_MODE_CHINESE ? "中" : "ABC");
+    uint32_t width = 0;
+    int text_width = (int)calc_ttf_length(label, 12);
+    print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, label, WHITE, (panel_width - 4 - text_width) / 2,
+                           13, 12, &width);
+}
+
 static void render_panel()
 {
-    XImeUiV2 next = {};
-    int x = 0, y = 0;
-    if (!ime_ct_sheet_img || !ime_snapshot_ui_v2(&next, &x, &y, &displayed_revision)) return;
+    if (!ime_ct_sheet_img) return;
+    XImeUiV2 next = displayed_ui;
+    int x = panel_x, y = panel_y;
+    bool changed = ime_snapshot_ui_v2(&next, &x, &y, &displayed_revision);
+    ImeModeNotice notice = {};
+    bool show_notice = ime_snapshot_mode_notice(&notice) && !next.visible;
+    if (!changed && show_notice == notice_visible &&
+        (!show_notice || (notice.revision == displayed_notice.revision &&
+                          notice.x == displayed_notice.x && notice.y == displayed_notice.y))) return;
+    notice_visible = show_notice;
+    displayed_notice = notice;
     int old_x = panel_x, old_y = panel_y;
     displayed_ui = next;
     memset(ime_ct_sheet_img->buffer, 0, backing_width * panel_height * sizeof(SHEET_BUFFER));
@@ -157,15 +199,25 @@ static void render_panel()
     }
     if (wanted < 440) wanted = 440;
     panel_width = wanted < backing_width ? wanted : backing_width;
+    if (show_notice)
+    {
+        panel_width = backing_width < 84 ? backing_width : 84;
+        x = notice.x - 12;
+        y = notice.y + 4;
+    }
+    int visible_height = show_notice ? 52 : panel_height;
     if (x + panel_width > (int)sht_img->scrx) x = (int)sht_img->scrx - panel_width;
-    if (y + panel_height > (int)sht_img->scry) y -= panel_height + 30;
+    bool above = y + visible_height > (int)sht_img->scry;
+    if (above) y -= visible_height + 30;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     panel_x = x;
     panel_y = y;
     setBX(sht_img, ime_ct_sheet_img, x);
     setBY(sht_img, ime_ct_sheet_img, y);
-    if (next.visible)
+    if (show_notice)
+        render_mode_bubble(notice.mode, notice.x, above);
+    else if (next.visible)
     {
         draw_rect(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, panel_height - 1, WHITE);
         draw_line(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, 0, WIN_BLUE);

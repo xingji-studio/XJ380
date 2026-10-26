@@ -323,6 +323,109 @@ int main()
     current = &manager_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
     data.operation = XIME_DATA_CLEAR; assert(ime_user_authorize(&data, &identity) == 0);
     current = &engine_task;
+
+    // Shift itself reaches the app, but only a standalone release reaches the
+    // engine, even in English. Its derived TAP bit cannot be supplied as a
+    // physical keyboard modifier, and a focus change cancels the gesture.
+    auto tap_shift = [&]() {
+        ime_set_modifiers(XIME_MOD_SHIFT);
+        assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+        assert(!ime_filter_message(MSG_SPCHAR, XIME_KEY_SHIFT, 100, &application_task));
+        ime_set_modifiers(0);
+        assert(ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+        auto key = get_v2();
+        assert(key.message == MSG_KEYUP && (key.modifiers & XIME_MOD_SHIFT_TAP));
+        return key;
+    };
+    auto finish_switch = [&](const XImeEventV2 &key, uint32_t mode, const char *text = "") {
+        auto set = request<XImeMode>(); set.session = key.session; set.mode = mode;
+        assert(call(XAPI_IME_SET_MODE, &set) == 0);
+        v2ui.sequence = key.sequence; v2ui.visible = v2ui.count = v2ui.flags = 0; ++v2ui.revision;
+        assert(call(XAPI_IME_UPDATE_UI, &v2ui) == 0);
+        v2reply.sequence = key.sequence;
+        v2reply.action = text[0] ? XIME_REPLY_COMMIT_UTF8 : XIME_REPLY_PASS;
+        strcpy(v2reply.text, text);
+        assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    };
+    ImeModeNotice notice = {};
+    assert(!ime_snapshot_mode_notice(&notice));
+    auto shift = tap_shift();
+    finish_switch(shift, XIME_MODE_ENGLISH, "ni");
+    assert(ime_take_delivery(&delivery) && delivery.message == MSG_CHAR && delivery.value == 'n');
+    assert(ime_take_delivery(&delivery) && delivery.message == MSG_CHAR && delivery.value == 'i');
+    assert(ime_take_delivery(&delivery) && delivery.message == MSG_KEYUP && delivery.value == XIME_KEY_SHIFT);
+    assert(!ime_take_delivery(&delivery));
+    assert(ime_snapshot_mode_notice(&notice) && notice.mode == XIME_MODE_ENGLISH);
+    ++focus.x; ++focus.y; ime_set_focus(&focus);
+    assert(ime_snapshot_mode_notice(&notice) && notice.x == focus.x && notice.y == focus.y);
+    for (uint64_t key : {'a', ',', '.', '?', ' '})
+    {
+        assert(!ime_filter_message(MSG_KEYDOWN, key, 100, &application_task));
+        assert(!ime_filter_message(MSG_CHAR, key, 100, &application_task));
+        assert(!ime_filter_message(MSG_KEYUP, key, 100, &application_task));
+    }
+    // An ordinary Shift chord, including navigation, must never toggle.
+    for (uint64_t key : {uint64_t('A'), uint64_t(155)})
+    {
+        ime_set_modifiers(XIME_MOD_SHIFT);
+        assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+        assert(!ime_filter_message(MSG_KEYDOWN, key, 100, &application_task));
+        assert(!ime_filter_message(MSG_KEYUP, key, 100, &application_task));
+        ime_set_modifiers(0);
+        assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    }
+    ime_set_modifiers(XIME_MOD_SHIFT);
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    ime_set_modifiers(XIME_MOD_SHIFT | XIME_MOD_CTRL);
+    assert(!ime_filter_message(MSG_KEYDOWN, 134, 100, &application_task));
+    assert(!ime_filter_message(MSG_KEYUP, 134, 100, &application_task));
+    ime_set_modifiers(0);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    assert(!ime_filter_message(MSG_KEYDOWN, 'a', 100, &application_task));
+    ime_set_modifiers(XIME_MOD_SHIFT);
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    ime_set_modifiers(0);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    assert(!ime_filter_message(MSG_KEYUP, 'a', 100, &application_task));
+    // A repeated/second Shift press is not a standalone tap either.
+    ime_set_modifiers(XIME_MOD_SHIFT);
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    ime_set_modifiers(0);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    ime_set_modifiers(XIME_MOD_SHIFT_TAP);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    assert(call(XAPI_IME_GET_EVENT, &none) == -EAGAIN);
+    ticks += 900000001ULL;
+    assert(!ime_snapshot_mode_notice(&notice));
+    auto set = request<XImeMode>(); set.session = shift.session; set.mode = XIME_MODE_CHINESE;
+    fail_save = true;
+    assert(call(XAPI_IME_SET_MODE, &set) == -EIO && !ime_snapshot_mode_notice(&notice));
+    fail_save = false;
+    shift = tap_shift();
+    // Keys immediately after the release stay ordered behind the switch.
+    assert(ime_filter_message(MSG_CHAR, 'a', 100, &application_task));
+    finish_switch(shift, XIME_MODE_CHINESE);
+    assert(ime_take_delivery(&delivery) && delivery.message == MSG_KEYUP);
+    assert(ime_snapshot_mode_notice(&notice) && notice.mode == XIME_MODE_CHINESE);
+    auto after_switch = get_v2();
+    assert(after_switch.value == 'a' && !(after_switch.modifiers & XIME_MOD_SHIFT_TAP));
+    v2reply.sequence = after_switch.sequence; v2reply.action = XIME_REPLY_CONSUMED;
+    assert(call(XAPI_IME_REPLY_EVENT, &v2reply) == 0);
+    assert(!ime_take_delivery(&delivery));
+    ime_set_modifiers(XIME_MOD_SHIFT);
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    ++focus.control; ime_set_focus(&focus);
+    assert(!ime_snapshot_mode_notice(&notice));
+    ime_set_modifiers(0);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    assert(get_v2().kind == XIME_EVENT_RESET);
+    focus.flags |= XIME_CONTEXT_PASSWORD; ime_set_focus(&focus);
+    ime_set_modifiers(XIME_MOD_SHIFT);
+    assert(!ime_filter_message(MSG_KEYDOWN, XIME_KEY_SHIFT, 100, &application_task));
+    ime_set_modifiers(0);
+    assert(!ime_filter_message(MSG_KEYUP, XIME_KEY_SHIFT, 100, &application_task));
+    assert(!ime_snapshot_mode_notice(&notice));
     strcpy(user.name, "another-account"); assert(ime_user_authorize(&data, &identity) == -EPERM);
     strcpy(user.name, "test-user");
     puts("IME roles, replies, focus, UTF-8, overflow, timeout, exit and abandoned-owner tests passed");

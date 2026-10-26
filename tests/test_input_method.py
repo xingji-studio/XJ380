@@ -159,11 +159,11 @@ int main() {
     type("zhongguo"); event(0, '1'); assert(!strcmp(reply.text, "中国"));
     type("ni"); event(0, 'A', XIME_MOD_SHIFT); assert(!strcmp(reply.text, "niA"));
     type("ni"); event(0, 'n', XIME_MOD_CAPS); assert(!strcmp(reply.text, "nin"));
-    type("ni"); event(10, ' ', XIME_MOD_CTRL); assert(changed && engine.mode == 0 && !strcmp(reply.text, "ni"));
-    event(0, ' ', XIME_MOD_CTRL); assert(reply.action == XIME_REPLY_CONSUMED);
-    event(9, ' ', XIME_MOD_CTRL); event(0, 'a'); assert(reply.action == XIME_REPLY_PASS);
-    event(10, ' ', XIME_MOD_CTRL); assert(changed && engine.mode == 1);
-    event(0, ' ', XIME_MOD_CTRL); event(9, ' ', XIME_MOD_CTRL);
+    type("ni"); event(9, XIME_KEY_SHIFT, XIME_MOD_SHIFT_TAP);
+    assert(changed && engine.mode == 0 && !strcmp(reply.text, "ni"));
+    event(0, 'a'); assert(reply.action == XIME_REPLY_PASS);
+    event(9, XIME_KEY_SHIFT); assert(!changed && engine.mode == 0);
+    event(9, XIME_KEY_SHIFT, XIME_MOD_SHIFT_TAP); assert(changed && engine.mode == 1);
     type("ni"); event(7, '\b'); assert(!strcmp(engine.composition, "n"));
     event(7, 128); assert(!ui.visible);
     type("zhongguo"); event(0, 0, 0, XIME_EVENT_CANDIDATE); assert(!strcmp(reply.text, "中国"));
