@@ -299,7 +299,8 @@ void xapi_WriteBufferA(
 // NULL buffer queries dimensions only. Capacity is in tightly packed RGBA pixels.
 // Returns 0 on success, otherwise a negative errno encoded as UINT64.
 // -EAGAIN: compositor busy; -ENOSPC: query dimensions again and resize the buffer.
-// Capture reminders and SetSecret protection are reserved and not yet active.
+// Actual pixel reads post a kernel ALERT and fail with -EACCES while a secret process exists.
+// Notice-queue errors fail capture without delivering pixels; dimension-only queries stay available.
 UINT64 xapi_CaptureScreen(
     XCOLORA *buffer,
     UINT64   pixel_capacity,

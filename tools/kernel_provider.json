@@ -20,7 +20,8 @@
     "special/xtui.cpp",
     "special/xinstaller.cpp",
     "special/serial_overlay.cpp",
-    "kernel/highlight_notice.cpp"
+    "kernel/highlight_notice.cpp",
+    "kernel/screen_capture_notice.cpp"
   ],
   "product_sources": [
     "driver/fbdev.cpp",

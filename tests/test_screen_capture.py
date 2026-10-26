@@ -36,7 +36,7 @@ class ScreenCaptureTests(unittest.TestCase):
             )
             subprocess.run([str(binary)], cwd=tmp, check=True, timeout=20)
 
-    def test_reserved_number_wrappers_and_both_kernel_dispatchers(self):
+    def test_number_wrappers_and_both_kernel_dispatchers(self):
         for name in (
             "include/syscall/pxapi.h", "user/xapi/include/libsys.h",
             "OpenXJ380/include/syscall/pxapi.h", "OpenXJ380/user/xapi/include/libsys.h",
@@ -66,14 +66,16 @@ class ScreenCaptureTests(unittest.TestCase):
 using INT64 = int64_t;
 #define XAPI_SET_SECRET 7486
 static int calls;
+static int syscall_result = -EBUSY;
 static uint64_t enter_syscall(uint64_t number, uint64_t a, uint64_t b, uint64_t c,
                               uint64_t d, uint64_t e, uint64_t f)
 {
     assert(number == XAPI_SET_SECRET && !(a | b | c | d | e | f));
     ++calls;
-    return (uint64_t)-ENOSYS;
+    return (uint64_t)syscall_result;
 }
-""" + wrapper + "\nint main() { assert(xapi_SetSecret() == -ENOSYS); assert(calls == 1); }\n")
+""" + wrapper + "\nint main() { assert(xapi_SetSecret() == -EBUSY); syscall_result = 0; "
+                             "assert(xapi_SetSecret() == 0); assert(calls == 2); }\n")
         for dispatcher in dispatchers:
             self.run_harness(r"""
 #include <cassert>
@@ -81,6 +83,7 @@ static uint64_t enter_syscall(uint64_t number, uint64_t a, uint64_t b, uint64_t 
 #include <cstdint>
 #define XAPI_SET_SECRET 7486
 struct Registers { uint64_t rax; };
+static int screen_capture_set_secret() { return 0; }
 int main()
 {
     Registers storage{XAPI_SET_SECRET};
@@ -89,7 +92,7 @@ int main()
 """ + dispatcher + r"""
     default: assert(false);
     }
-    assert((int64_t)regs->rax == -ENOSYS);
+    assert((int64_t)regs->rax == 0);
 }
 """)
 
@@ -113,6 +116,13 @@ static volatile long g_sheet_flush_busy;
 static page_directory_t pagedir;
 static int outstanding, flushes;
 static bool allocation_failure, busy_on_flush;
+static int policy_result, notice_result, notices, access_depth;
+struct ScreenCaptureAccess {
+    int result;
+    ScreenCaptureAccess() : result(policy_result) { if (!result) ++access_depth; }
+    ~ScreenCaptureAccess() { if (!result) --access_depth; }
+};
+static int screen_capture_post_notice() { assert(access_depth == 1); ++notices; return notice_result; }
 static void *bad_pointer = (void *)1;
 static page_directory_t *xapi_current_pagedir() { return &pagedir; }
 static bool copy_to_user_pagedir(page_directory_t *pd, void *dst, const void *src, size_t size)
@@ -182,6 +192,15 @@ int main()
     busy_on_flush = false;
     assert(!copy_screen_snapshot(&screen, result, 5));
     assert(capture(bad_pointer, 6) == -EFAULT && outstanding == 0);
+    policy_result = -EACCES;
+    int old_notices = notices;
+    assert(capture(result, 6) == -EACCES && notices == old_notices && access_depth == 0);
+    assert(capture(nullptr, 0) == 0 && notices == old_notices);
+    policy_result = 0;
+    notice_result = -EAGAIN;
+    memset(result, 0, sizeof(result));
+    assert(capture(result, 6) == -EAGAIN && result[0].r == 0 && access_depth == 0 && outstanding == 0);
+    notice_result = 0;
     screen.scrx = screen.scry = std::numeric_limits<uint32_t>::max();
     assert(capture(result, UINT64_MAX) == -EINVAL && outstanding == 0);
     screen.scrx = 0;

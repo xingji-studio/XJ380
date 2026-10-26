@@ -1,3 +1,4 @@
+#include <screen_capture.h>
 #include <input_method.h>
 #include <highlight_notice.h>
 #include <dlinker.h>
@@ -23,6 +24,11 @@
 #include <xapi_xml.h>
 
 extern UserInfo *current_user;
+
+EXPORT_SYMBOL(screen_capture_begin);
+EXPORT_SYMBOL(screen_capture_end);
+EXPORT_SYMBOL(screen_capture_register_mapping);
+EXPORT_SYMBOL(screen_capture_post_notice);
 
 EXPORT_SYMBOL(highlight_notice_post);
 EXPORT_SYMBOL(highlight_notice_set_backend);

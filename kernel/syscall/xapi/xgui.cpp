@@ -1,3 +1,4 @@
+#include <screen_capture.h>
 #include <ahci/ahci.h>
 #include <efi/boot.h>
 #include <efi/efi.h>
@@ -601,6 +602,9 @@ void do_xapi_ReadBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width,
 {
     WINDOW_HANDLE    *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL || buffer == 0) return;
+    tcb_t task = get_current_task();
+    tcb_t owner = WindowHandle->WindowNodePtr->w_task;
+    if (!task || !owner || task->parent_group != owner->parent_group) return;
     SHEET_BUFFER_WOA *buf          = (SHEET_BUFFER_WOA *)buffer;
     int               xsize        = 0;
     int               base_x       = 0;
@@ -664,6 +668,9 @@ void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
 {
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL || buffer == 0) return;
+    tcb_t task = get_current_task();
+    tcb_t owner = WindowHandle->WindowNodePtr->w_task;
+    if (!task || !owner || task->parent_group != owner->parent_group) return;
     SHEET_BUFFER  *buf          = (SHEET_BUFFER *)buffer;
     int            xsize        = 0;
     int            base_x       = 0;
@@ -729,12 +736,11 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
         return (uint64_t)-EINVAL;
     if (pixel_capacity < pixel_count) return (uint64_t)-ENOSPC;
 
+    ScreenCaptureAccess access;
+    if (access.result < 0) return (uint64_t)access.result;
     SHEET_BUFFER *snapshot = (SHEET_BUFFER *)malloc(byte_count);
     if (snapshot == NULL) return (uint64_t)-ENOMEM;
 
-    // Reserved security entry point: authorize the caller and queue a trusted
-    // capture-access reminder here. Dimension-only queries above read no pixels.
-    // Neither reminders nor process-lifetime SetSecret protection are active yet.
     flush_sheet_damage_queue_now(sht_img);
     if (!copy_screen_snapshot(sht_img, snapshot, pixel_count))
     {
@@ -743,9 +749,14 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
     }
     for (size_t i = 0; i < pixel_count; ++i) snapshot[i].a = 0xff;
 
-    // Reserved security delivery point: future SetSecret must synchronize with
-    // this copy, not merely check a flag before taking the snapshot. See
-    // docs/SCREEN_CAPTURE.md for process lifetime and fbdev read/mapping coverage.
+    // The kernel posts ALERT; the application cannot suppress it. Keep the
+    // capture lease until user delivery completes, including all error returns.
+    int notice = screen_capture_post_notice();
+    if (notice < 0)
+    {
+        free(snapshot);
+        return (uint64_t)notice;
+    }
     bool copied = copy_to_user_pagedir(pagedir, (void *)buffer, snapshot, byte_count);
     free(snapshot);
     return copied ? 0 : (uint64_t)-EFAULT;

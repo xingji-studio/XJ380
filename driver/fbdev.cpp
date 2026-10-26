@@ -7,6 +7,7 @@
 #include <mm/hhdm.h>
 #include <mm/page.h>
 #include <proto.hpp>
+#include <screen_capture.h>
 
 namespace
 {
@@ -159,6 +160,11 @@ static size_t fbdev_read(int, uint8_t *buffer, size_t number, size_t offset)
     if (!g_fbdev.ready || buffer == NULL) return VFS_STATUS_FAILED;
     if (offset >= g_fbdev.total_bytes) return 0;
     size_t bytes = MIN(number, g_fbdev.total_bytes - offset);
+    if (!bytes) return 0;
+    ScreenCaptureAccess access;
+    if (access.result < 0) return (size_t)access.result;
+    int notice = screen_capture_post_notice();
+    if (notice < 0) return (size_t)notice;
     memcpy(buffer, g_fbdev.buffer + offset, bytes);
     return bytes;
 }
@@ -229,6 +235,11 @@ static void *fbdev_map(int, void *addr, size_t len)
     if (len > g_fbdev.total_bytes) return NULL;
     size_t map_len = PADDING_UP(MIN(len, g_fbdev.total_bytes), PAGE_SIZE);
     if (map_len == 0) return NULL;
+    ScreenCaptureAccess access;
+    if (access.result < 0 || screen_capture_post_notice() < 0) return NULL;
+    // Reserve before publishing PTEs so a concurrent fork inherits this barrier.
+    // Such live mappings bypass future read syscalls; SetSecret must reject them.
+    screen_capture_register_mapping();
     page_map_range(get_current_directory(), (uint64_t)addr, g_fbdev.phys, map_len,
                    PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE);
     return addr;
