@@ -363,3 +363,20 @@ extern "C" void xapi_RegisterRightButtonMenu(
 extern "C" void xapi_DeleteRightButtonMenu(HDLE handle) {
 	enter_syscall(XAPI_URG_RB_MENU, handle, 0, 0, 0, 0, 0);
 }
+
+#include "./include/xpaint.h"
+
+extern "C" INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_BEGIN, window, width, height, 0, 0);
+}
+
+extern "C" INT64 xapi_EndPaint(HDLE window, HDLE surface)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_COMMIT, window, surface, 0, 0, 0);
+}
+
+extern "C" void xapi_CancelPaint(HDLE window, HDLE surface)
+{
+    enter_syscall(XAPI_WINDOW_PAINT, XPAINT_CANCEL, window, surface, 0, 0, 0);
+}

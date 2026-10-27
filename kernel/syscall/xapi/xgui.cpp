@@ -15,6 +15,7 @@
 #include <graphics/sheet.h>
 #include <graphics/svg.h>
 #include <graphics/window/window.h>
+#include <graphics/window/paint.h>
 #include <krlibc.h>
 #include <mm/frame.h>
 #include <pci/pci.h>
@@ -32,6 +33,7 @@ bool winRD_lock = false;
 
 static WINDOW_HANDLE *xapi_get_window_handle(uint64_t handle)
 {
+    if (window_paint_is_handle(handle)) return window_paint_resolve(handle);
     if (handle < KERNEL_AREA_MEM) return NULL;
     WINDOW_HANDLE *window_handle = (WINDOW_HANDLE *)handle;
     if (window_handle == NULL || window_handle->WindowNodePtr == NULL) return NULL;
@@ -42,6 +44,7 @@ static WINDOW_HANDLE *xapi_get_window_handle(uint64_t handle)
 static SHEET *xapi_get_window_sheet(WINDOW_HANDLE *handle)
 {
     if (handle == NULL || handle->WindowNodePtr == NULL || handle->WindowNodePtr->w_sheet == NULL) return NULL;
+    if (handle->is_paint_surface) return handle->WindowNodePtr->w_sheet;
     return found_sheet_byid(sht_img, handle->WindowNodePtr->w_sheet);
 }
 
@@ -768,6 +771,11 @@ int do_xapi_RefreshWindow(uint64_t handle)
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
     if (sheet == NULL) return false;
+    if (WindowHandle->is_paint_surface)
+        return window_paint_refresh(WindowHandle, WindowHandle->dirty ? WindowHandle->dirty_x1 : 0,
+                                    WindowHandle->dirty ? WindowHandle->dirty_y1 : 0,
+                                    WindowHandle->dirty ? WindowHandle->dirty_x2 : sheet->width,
+                                    WindowHandle->dirty ? WindowHandle->dirty_y2 : sheet->height);
     int            bx           = getBX(sht_img, sheet);
     int            by           = getBY(sht_img, sheet);
     int            ex           = 0;
@@ -797,6 +805,7 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
     if (sheet == NULL) return false;
+    if (window_paint_refresh(WindowHandle, x1, y1, x2, y2)) return true;
     int            bx           = getBX(sht_img, sheet) + x1;
     int            by           = getBY(sht_img, sheet) + y1;
     int            ex           = getBX(sht_img, sheet) + x2;
@@ -819,7 +828,7 @@ int xapi_doDrawSvg(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint
     }
     if (width == 0) { free(svg_string); return -1; }
 
-    SHEET *sheet = found_sheet_byid(sht_img, window_handle->WindowNodePtr->w_sheet);
+    SHEET *sheet = xapi_get_window_sheet(window_handle);
     if (!sheet) { free(svg_string); return -1; }
 
     int content_x = 0;
@@ -861,7 +870,7 @@ int xapi_doDrawFA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint6
     }
     if (width == 0) { free(fa_name); return -1; }
 
-    SHEET *sheet = found_sheet_byid(sht_img, window_handle->WindowNodePtr->w_sheet);
+    SHEET *sheet = xapi_get_window_sheet(window_handle);
     if (!sheet) { free(fa_name); return -1; }
 
     int content_x = 0;

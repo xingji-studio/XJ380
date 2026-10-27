@@ -308,6 +308,12 @@ UINT64 xapi_CaptureScreen(
     UINT32  *height
 );
 
+// A successful Begin returns an opaque drawing surface; negative values are errno.
+// End consumes the surface even if a concurrent resize makes it return -EAGAIN.
+INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height);
+INT64 xapi_EndPaint(HDLE window, HDLE surface);
+void xapi_CancelPaint(HDLE window, HDLE surface);
+
 void xapi_RefreshWindow(
 	HDLE		handle
 );

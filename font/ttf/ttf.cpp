@@ -597,16 +597,12 @@ unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *widt
 void put_bitmap(SHEET_INFO *sht, SHEET *csheet, unsigned char *bitmap, unsigned x, unsigned y, unsigned width,
                 unsigned heigh, unsigned bitmap_xsize, SHEET_BUFFER fc)
 {
-    // 查找图层
-    SHEET *front_p = sht->start;
-    while (true)
-    {
-        if (front_p == csheet) { break; }
-        else if (front_p->next == NULL) { return; }
-        front_p = front_p->next;
-    }
-
-    if (bitmap == NULL || x >= (unsigned)front_p->width || y >= (unsigned)front_p->height) { return; }
+    // The caller pins the target, which may be an unpublished paint surface.
+    // Rendering must not require membership in the compositor's sheet list.
+    (void)sht;
+    SHEET *front_p = csheet;
+    if (front_p == NULL || front_p->buffer == NULL || bitmap == NULL ||
+        x >= front_p->width || y >= front_p->height) return;
 
     unsigned clipped_width  = MIN(width, (unsigned)front_p->width - x);
     unsigned clipped_height = MIN(heigh, (unsigned)front_p->height - y);
@@ -736,20 +732,6 @@ static void flush_ttf_buffer(FbTTFWriterData *data)
     }
 
     if (data->i_width != NULL) { *data->i_width = width; }
-
-    // 查找图层
-    SHEET *front_p = data->sht->start;
-    while (front_p != NULL)
-    {
-        if (front_p == data->ct_sheet) break;
-        front_p = front_p->next;
-    }
-    if (front_p == NULL)
-    {
-        if (free_rune) { free(r); }
-        free(bitmap);
-        return;
-    }
 
     put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, MAX(1u, width), data->color);
     if (data->flush == 0)

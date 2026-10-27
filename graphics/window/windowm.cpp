@@ -13,6 +13,7 @@
 #include <ps2/mouse.h>
 #include <ttf.h>
 #include <syscall/pxapi.h>
+#include <graphics/window/paint.h>
 
 bool WindowIsCreating = false;
 extern mouse_dec ms_dec;
@@ -245,6 +246,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     sheet->buffer = new_buffer;
     sheet->bx = bx;
     sheet->by = by;
+    sheet->buffer_generation++;
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;
     windowls->width = width;
@@ -862,6 +864,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     show_desktop_remove_window(windowls);
 
     graphics_animation_forget_window(windowls);
+    window_paint_forget_window(windowls);
     bool need_refresh = false;
 
     if (windowls->type == XWIN_FULL_SCR || windowls->type == XWIN_LOGIN)

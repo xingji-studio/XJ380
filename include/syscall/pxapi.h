@@ -6,6 +6,7 @@ struct WINDOW_HANDLE
 {
     WINDOWLS *WindowNodePtr;
     bool      dirty;
+    bool      is_paint_surface;
     int       dirty_x1;
     int       dirty_y1;
     int       dirty_x2;

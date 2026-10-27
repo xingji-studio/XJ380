@@ -4,6 +4,7 @@
 #include <libsys.h>
 #include <xposix/errno.h>
 #include <xposix/sys/stat.h>
+#include "fm_events.h"
 
 char current_path[1024] = "/";
 char path_his[20][1024];
@@ -14,11 +15,24 @@ HDLE handle;
 int fmr_width = FMR_X;
 int fmr_height = FMR_Y;
 
-static void fm_cancel_inline_rename();
+static FmEventQueue events;
+static int cached_language = XJ380_LANGUAGE_ZH_CN;
+static UINT64 double_click_timeout;
+
+UINT64 fm_double_click_timeout_ns() { return double_click_timeout; }
+
+static void load_preferences()
+{
+    cached_language = xj380_read_language();
+    UINT64 timeout = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    double_click_timeout = timeout * 1000000ULL;
+}
 
 char *fm_tr(const char *zh_cn, const char *en_us)
 {
-    return xj380_tr(zh_cn, en_us);
+    return xj380_tr_lang(cached_language, zh_cn, en_us);
 }
 
 static void register_fmanager_context_menu()
@@ -48,13 +62,26 @@ static void refresh_fmanager_language()
     need_paint = true;
 }
 
-void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
+void fmanager_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
+    if (type != MSG_LBUTTON && type != MSG_ROLLER &&
+        type != MSG_RBUTTON && type != MSG_CRL && type != MSG_SPCHAR && type != MSG_KEYDOWN &&
+        type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP && type != MSG_MOVE) return;
+    FmEvent event = {type, high, low, type == MSG_LBUTTON ? fm_clock_ns() : 0};
+    while (!events.push(event)) xapi_Sleep(1); // Backpressure preserves clicks and commands.
+}
+
+static void process_event(const FmEvent &event)
+{
+    UINT64 Type = event.type, hData = event.high, lData = event.low;
     switch (Type)
     {
     case MSG_LBUTTON:
-        register_click(hData, lData);
+        register_click((int)hData, (int)lData, event.timestamp);
         break;
+    case MSG_LBUTTON_PRESS: fm_scrollbar_press((int)hData, (int)lData); break;
+    case MSG_LBUTTONUP: fm_scrollbar_release(); break;
+    case MSG_MOVE: fm_scrollbar_move((int)hData, (int)lData); break;
     case MSG_ROLLER:
         register_scroll_wheel((int)hData);
         break;
@@ -69,35 +96,74 @@ void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         if ((char)(lData) == '\n') { fm_finish_inline_rename(); }
         break;
     case MSG_KEYDOWN:
-        // xapi_OutputSerial("KEY DOWN:");
-        // xapi_OutputSerial((char *)&lData);
-        // xapi_OutputSerial("\n");
-        if (lData == XKEY_ENTER || lData == '\n') { fm_finish_inline_rename(); }
+        if (lData == XKEY_ENTER || lData == '\n') fm_finish_inline_rename();
+        else if (lData == XKEY_F5)
+        {
+            load_preferences();
+            refresh_fmanager_language();
+            fm_cancel_inline_rename();
+            fm_invalidate(FM_RELOAD | FM_LAYOUT);
+        }
         break;
-    // case MSG_KEYUP:
-    //     xapi_OutputSerial("KEY UP:");
-    //     xapi_OutputSerial((char *)(uint64_t)(&lData));
-    //     xapi_OutputSerial("\n");
-    //     break;
     case MSG_RESIZE:
         fm_cancel_inline_rename();
+        fm_scrollbar_release();
         fmr_width = (int)hData;
         fmr_height = (int)lData;
         fm_clamp_scroll_base();
+        need_duopage = file_count > fm_visible_rows();
         need_paint = true;
         break;
     }
     return;
 }
 
+static void fm_process_pending_events()
+{
+    FmEvent event;
+    // Bound one batch so a continuous input stream cannot starve rendering.
+    for (unsigned i = 0; i < FmEventQueue::Capacity && events.pop(&event); ++i)
+    {
+        // Navigation from the preceding event must be reflected before
+        // this event resolves a row index or a file-operation target.
+        fm_sync_directory();
+        process_event(event);
+        // Open immediately after the matching second click, before later
+        // navigation events can change the directory behind its index.
+        if (double_click)
+        {
+            double_click = false;
+            int index = double_click_file_index;
+            double_click_file_index = -1;
+            if (index < 0 || index >= file_count) continue;
+            if (file_dir_cache[index].filetype == 1)
+            {
+                record_current_path();
+                if (!cat_path(file_dir_cache[index].filename))
+                    fm_show_error(fm_tr("路径错误", "Path Error"), fm_tr("路径太长。", "The path is too long."));
+                file_count_base = 0;
+                fm_invalidate(FM_RELOAD | FM_LAYOUT);
+                // Later clicks belong to the newly opened directory.
+                fm_reload_directory();
+            }
+            else
+            {
+                char file_path[1024];
+                int length = snprintf(file_path, sizeof(file_path), "%s%s%s", current_path,
+                                      strcmp(current_path, "/") == 0 ? "" : "/", file_dir_cache[index].filename);
+                if (length > 0 && (size_t)length < sizeof(file_path)) xapi_Run(file_path);
+            }
+        }
+    }
+}
+
 static int fmanager_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
-    if (argc == 1)
-    {
+    load_preferences();
+    if (argc == 1 && argv && argv[0] && strlen(argv[0]) < sizeof(current_path))
         strcpy(current_path, argv[0]);
-    }
 
     XWINDOW Winfo;
     Winfo.title  = fm_tr("文件管理器", "File Manager");
@@ -123,45 +189,8 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
 
     while (1)
     {
-        if (double_click && !register_lock)
-        {
-            double_click = false;
-            need_paint = false;
-
-            int click_index = double_click_file_index;
-            double_click_file_index = -1;
-            if (file_count <= 0)
-            {
-                continue;
-            }
-            if (click_index < 0 || click_index >= file_count)
-            {
-                continue;
-            }
-            if (file_dir_cache[click_index].filetype == 1)
-            {
-                // 是文件夹
-                record_current_path();
-                cat_path(file_dir_cache[click_index].filename);
-                paint_dir(current_path);
-            }
-            else
-            {
-                // 是文件
-                char file_path[1024];
-                memset(file_path, 0, 1024);
-                strcat(file_path, current_path);
-                strcat(file_path, "/");
-                strcat(file_path, file_dir_cache[click_index].filename);
-                xapi_Run(file_path);
-            }
-        }
-        if (need_paint && !register_lock)
-        {
-            fm_cancel_inline_rename();
-            paint_dir(current_path);
-            need_paint = false;
-        }
+        fm_process_pending_events();
+        fm_render_pending();
         xapi_Sleep(1);
     }
 }
@@ -244,11 +273,12 @@ static bool fm_path_exists(const char *path)
     return stat(path, &st) == 0;
 }
 
-static void fm_cancel_inline_rename()
+void fm_cancel_inline_rename()
 {
     if (g_inline_rename_box != 0)
     {
         xapi_DeleteTextInputBox(g_inline_rename_box);
+        fm_invalidate(FM_LIST); // Remove the native editor's pixels in the next completed frame.
     }
     g_inline_rename_box = 0;
     g_inline_rename_old_name[0] = '\0';
@@ -307,32 +337,39 @@ bool fm_selected_path(char *out, int out_size, DirNode *out_node)
     return fm_make_selected_path(out, out_size, out_node);
 }
 
-static void fm_draw_modal_base(const char *title, int w, int h, int *out_x, int *out_y)
+static bool fm_draw_modal_base(const char *title, int w, int h, int *out_x, int *out_y)
 {
+    if (!fm_begin_frame())
+    {
+        fm_invalidate(FM_LAYOUT);
+        return false;
+    }
     int x = fmr_width / 2 - w / 2;
     int y = fmr_height / 2 - h / 2;
     if (x < 16) x = 16;
     if (y < 40) y = 40;
-    xapi_DrawRect(handle, x, y, x + w, y + h, 0xf8fbffff, true);
-    xapi_DrawRect(handle, x, y, x + w, y + h, 0x7aa7d9ff, false);
-    xapi_DrawRect(handle, x, y, x + w, y + 30, 0x0f5fb8ff, true);
-    xapi_DrawText(handle, x + 12, y + 8, (char *)title, 10, 0xffffffff);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0xf8fbffff, true);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0x7aa7d9ff, false);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + 30, 0x0f5fb8ff, true);
+    xapi_DrawText(fm_draw_handle(), x + 12, y + 8, (char *)title, 10, 0xffffffff);
     if (out_x != NULL) *out_x = x;
     if (out_y != NULL) *out_y = y;
+    return true;
 }
 
 static void fm_wait_modal()
 {
-    xapi_RefreshWindow(handle);
+    xapi_RefreshWindow(fm_draw_handle());
+    fm_end_frame();
     xapi_Sleep(1200);
 }
 
 void fm_show_error(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y)) return;
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail), 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -340,9 +377,9 @@ void fm_show_error(const char *title, const char *detail)
 void fm_show_info(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y)) return;
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail), 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -350,19 +387,20 @@ void fm_show_info(const char *title, const char *detail)
 static void fm_show_progress(const char *title, const char *path, UINT64 done, UINT64 total)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y)) return;
     char line[512];
     snprintf(line, sizeof(line), "%s", path == NULL ? "" : path);
-    xapi_DrawText(handle, x + 18, y + 48, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 48, line, 10, 0x333333ff);
     UINT64 percent = total == 0 ? 0 : (done * 100ULL) / total;
     if (percent > 100) percent = 100;
-    xapi_DrawRect(handle, x + 18, y + 82, x + 482, y + 104, 0xe5eef8ff, true);
-    xapi_DrawRect(handle, x + 18, y + 82, x + 482, y + 104, 0x9cc7f4ff, false);
+    xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, x + 482, y + 104, 0xe5eef8ff, true);
+    xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, x + 482, y + 104, 0x9cc7f4ff, false);
     int fill = x + 18 + (int)((464ULL * percent) / 100ULL);
-    if (fill > x + 18) xapi_DrawRect(handle, x + 18, y + 82, fill, y + 104, 0x136fdcff, true);
+    if (fill > x + 18) xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, fill, y + 104, 0x136fdcff, true);
     snprintf(line, sizeof(line), "%llu / %llu KB  %llu%%", done / 1024ULL, total / 1024ULL, percent);
-    xapi_DrawText(handle, x + 18, y + 112, line, 10, 0x555555ff);
-    xapi_RefreshWindow(handle);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 112, line, 10, 0x555555ff);
+    xapi_RefreshWindow(fm_draw_handle());
+    fm_end_frame();
 }
 
 static void fm_show_copy_progress(const char *path, UINT64 done, UINT64 total)
@@ -397,14 +435,20 @@ static bool fm_start_inline_rename(const char *old_name)
 {
     if (old_name == NULL || old_name[0] == '\0') return false;
 
-    fm_cancel_inline_rename();
-
-    if (!fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), old_name))
+    char name[sizeof(g_inline_rename_old_name)];
+    if (!fm_copy_string(name, sizeof(name), old_name))
     {
         fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("文件名太长。", "The file name is too long."));
         return false;
     }
 
+    fm_cancel_inline_rename();
+    // A queued selection may still need painting before the native edit
+    // control is installed. Rendering cancels the old editor and clears its
+    // original name, so publish the new name only after the frame completes.
+    fm_render_pending();
+    if (need_paint) return false; // A resize can reject the frame; retry after a completed repaint.
+    fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), name);
     int x = fm_item_name_x() - 2;
     int y = fm_item_name_y(choosing_index) - 1;
     int width = fm_item_name_width();
@@ -417,6 +461,7 @@ static bool fm_start_inline_rename(const char *old_name)
     }
 
     g_inline_rename_active = true;
+    xapi_RefreshWindow(handle); // Native controls draw outside the application's paint transaction.
     return true;
 }
 
@@ -459,7 +504,7 @@ static void fm_new_folder()
         paint_dir(current_path);
         if (fm_select_file_by_name(folder_name))
         {
-            paint_dir(current_path);
+            fm_invalidate(FM_LIST);
             fm_start_inline_rename(folder_name);
         }
         return;
@@ -681,10 +726,8 @@ void fm_paste_clipboard()
         snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
         fm_show_error(fm_tr("粘贴失败", "Paste Failed"), detail);
     }
-    else
-    {
-        need_paint = true;
-    }
+    // Failed recursive copies can also leave newly created entries.
+    fm_invalidate(FM_RELOAD | FM_LAYOUT);
 }
 
 void fm_show_properties()
@@ -701,24 +744,24 @@ void fm_show_properties()
     }
 
     int x, y;
-    fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y);
+    if (!fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y)) return;
     char line[640];
     snprintf(line, sizeof(line), fm_tr("名称：%s", "Name: %s"), selected_file.filename);
-    xapi_DrawText(handle, x + 18, y + 46, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 46, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("路径：%s", "Path: %s"), path);
-    xapi_DrawText(handle, x + 18, y + 70, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 70, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("类型：%s", "Type: %s"),
              S_ISDIR(st.st_mode) ? fm_tr("文件夹", "Folder") : fm_tr("文件", "File"));
-    xapi_DrawText(handle, x + 18, y + 94, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 94, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("大小：%lld 字节", "Size: %lld bytes"), (long long)st.st_size);
-    xapi_DrawText(handle, x + 18, y + 118, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 118, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("权限：0%o", "Mode: 0%o"), st.st_mode & 0777);
-    xapi_DrawText(handle, x + 18, y + 142, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 142, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("修改时间：%lld", "Modified: %lld"), (long long)st.st_mtime);
-    xapi_DrawText(handle, x + 18, y + 166, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 166, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("创建/变更时间：%lld", "Created/Changed: %lld"), (long long)st.st_ctime);
-    xapi_DrawText(handle, x + 18, y + 190, line, 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 216, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 190, line, 10, 0x333333ff);
+    xapi_DrawText(fm_draw_handle(), x + 18, y + 216, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -739,6 +782,7 @@ void process_crl(int CRLid, UINT64 data)
             char detail[256];
             snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
             fm_show_error(fm_tr("删除失败", "Delete Failed"), detail);
+            fm_invalidate(FM_RELOAD | FM_LAYOUT);
             return;
         }
 

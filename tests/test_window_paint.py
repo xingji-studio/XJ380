@@ -1,0 +1,177 @@
+"""Exercise real window paint transactions with lifetime and allocator adapters."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def function(source, signature):
+    start = source.index(signature)
+    end = source.index("{", start) + 1
+    depth = 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[start:end]
+
+
+class WindowPaintTests(unittest.TestCase):
+    def test_active_kernel_routes_paint_transactions(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        source = (ROOT / "special/syscall.cpp").read_text()
+        begin = source.index("    case XAPI_CREATE_WINDOW:")
+        route = source[begin:source.index("    case XAPI_IME_REGISTER:", begin)]
+        graphics = (ROOT / "kmod/graphics/graphics.cpp").read_text()
+        begin = graphics.index("    case XAPI_WINDOW_PAINT:")
+        operation = graphics[begin:graphics.index("        break;", begin) + len("        break;")]
+        headers = "\n".join((ROOT / name).read_text() for name in (
+            "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h"))
+        definitions = dict(re.findall(r"^#define\s+(XAPI_\w+)\s+(\d+)\b", headers, re.M))
+        constants = "\n".join(f"#define {name} {definitions[name]}" for name in
+                              sorted(set(re.findall(r"\bXAPI_\w+", route)) - {"XAPI_WINDOW_PAINT"}))
+        harness = r'''
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <xpaint.h>
+struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
+static bool available = true;
+static unsigned calls;
+static int64_t window_paint_control(uint64_t op, uint64_t window, uint64_t first, uint64_t second)
+{
+    ++calls;
+    assert(window == 42 && first == 800 && second == 450);
+    return op == XPAINT_BEGIN ? 123 : op == XPAINT_COMMIT ? -EAGAIN : 0;
+}
+static bool OpenXJ380Socket_DispatchSyscall(uint64_t number, X64_REGS *regs)
+{
+    if (!available) return false;
+    switch (number) {
+''' + operation + r'''
+    default: return false;
+    }
+    return true;
+}
+''' + constants + r'''
+static void dispatch(uint64_t syscall_number, X64_REGS *regs)
+{
+    switch (syscall_number) {
+''' + route + r'''
+    default: regs->rax = (uint64_t)-ENOSYS; break;
+    }
+}
+int main()
+{
+    X64_REGS regs = {0, XPAINT_BEGIN, 42, 800, 450};
+    dispatch(XAPI_WINDOW_PAINT, &regs);
+    assert(regs.rax == 123 && calls == 1);
+    regs.rdi = XPAINT_COMMIT;
+    dispatch(XAPI_WINDOW_PAINT, &regs);
+    assert((int64_t)regs.rax == -EAGAIN && calls == 2);
+    regs.rdi = XPAINT_CANCEL;
+    dispatch(XAPI_WINDOW_PAINT, &regs);
+    assert(regs.rax == 0 && calls == 3);
+    available = false;
+    dispatch(XAPI_WINDOW_PAINT, &regs);
+    assert((int64_t)regs.rax == -ENOSYS && calls == 3);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="xj380-paint-routing-") as directory:
+            tmp = Path(directory)
+            (tmp / "xpaint.h").write_text((ROOT / "include/xpaint.h").read_text())
+            (tmp / "route.cpp").write_text(harness)
+            binary = tmp / "route-test"
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
+                            str(tmp / "route.cpp"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_transactions_resize_ownership_and_cleanup(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        self.assertEqual((ROOT / "include/xpaint.h").read_bytes(),
+                         (ROOT / "user/xapi/include/xpaint.h").read_bytes())
+        with tempfile.TemporaryDirectory(prefix="xj380-window-paint-") as directory:
+            tmp = Path(directory)
+
+            def stub(name, content):
+                path = tmp / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+
+            stub("xpaint.h", (ROOT / "include/xpaint.h").read_text())
+            stub("graphics/window/paint.h", (ROOT / "include/graphics/window/paint.h").read_text())
+            source = (ROOT / "graphics/window/paint.cpp").read_text()
+            names = sorted(set(re.findall(r"\bXAPI_\w+", source)))
+            constants = "\n".join(f"#define {name} {i + 100}" for i, name in enumerate(names))
+            stub("syscall/pxapi.h", r'''
+#pragma once
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+struct Process { int status; };
+using pcb_t = Process *;
+struct Task { pcb_t parent_group; int status; };
+using tcb_t = Task *;
+constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 1;
+struct SHEET_BUFFER { uint8_t r, g, b, a; };
+struct SHEET { void *buffer; uint32_t width, height; int bx, by; uint64_t buffer_generation; SHEET *next; };
+struct WINDOWLS {
+    WINDOWLS *next; uint64_t ime_user_handle; tcb_t w_task; SHEET *w_sheet;
+    uint32_t width, height, type;
+};
+struct WINDOW_HANDLE {
+    WINDOWLS *WindowNodePtr; bool dirty, is_paint_surface;
+    int dirty_x1, dirty_y1, dirty_x2, dirty_y2;
+};
+struct XWM_INFO { WINDOWLS *start; };
+struct SHEET_INFO { SHEET *start; };
+extern XWM_INFO *xwmii;
+extern SHEET_INFO *sht_img;
+extern thread_local unsigned spin_depth;
+tcb_t get_current_task();
+void window_lifetime_lock();
+void window_lifetime_unlock();
+void lock_sheet_manager();
+void unlock_sheet_manager();
+void sheet_manager_note_mutation();
+void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
+void *test_allocate(size_t);
+void *test_callocate(size_t, size_t);
+void test_free(void *);
+''' + constants + '\n#define XAPI_CLOSE_WINDOW 99999\n')
+            stub("cpu/lock.h", r'''
+#pragma once
+#include <syscall/pxapi.h>
+struct spin_t { std::mutex mutex; };
+#define SPIN_INIT {}
+inline void spin_lock(spin_t *s) { assert(!spin_depth); s->mutex.lock(); ++spin_depth; }
+inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->mutex.unlock(); }
+''')
+            stub("krlibc.h", "#pragma once\n#include <syscall/pxapi.h>\n"
+                 "#define malloc test_allocate\n#define calloc test_callocate\n#define free test_free\n")
+            font = (ROOT / "font/ttf/ttf.cpp").read_text()
+            stub("paint_text.inc", "\n\n".join(function(font, name) for name in
+                 ("void put_bitmap(", "static void flush_ttf_buffer(")))
+            binary = tmp / "paint-test"
+            subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                            "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                            "-fno-pie", "-no-pie", "-I", str(tmp),
+                            str(ROOT / "tests/window_paint_harness.cpp"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=60,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

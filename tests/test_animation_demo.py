@@ -37,6 +37,7 @@ struct WINDOW_HANDLE {
     WINDOWLS *WindowNodePtr;
     bool dirty;
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;
+    bool is_paint_surface = false;
 };
 constexpr int XWIN_NORMAL = 0;
 constexpr int screen_width = 800, screen_height = 480;
@@ -61,6 +62,7 @@ static int getBY(SHEET_INFO *, SHEET *value) { return value->by; }
 static int getXsize(SHEET_INFO *, SHEET *value) { return value->width; }
 static int getYsize(SHEET_INFO *, SHEET *value) { return value->height; }
 static void redraw_text_input_box_components(SHEET *) {}
+static bool window_paint_refresh(WINDOW_HANDLE *, int, int, int, int) { return false; }
 // Present only the submitted damage, so drawing outside it remains invisible.
 static void refresh_part_sheet(SHEET_INFO *, int x1, int y1, int x2, int y2)
 {

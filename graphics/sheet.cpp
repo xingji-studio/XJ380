@@ -116,11 +116,6 @@ static inline void sheet_damage_rect_set(SheetDamageRect *rect, int x1, int y1, 
     rect->y2 = y2;
 }
 
-static inline bool sheet_damage_rect_intersects_or_touches(const SheetDamageRect *a, const SheetDamageRect *b)
-{
-    return a->x1 <= b->x2 && b->x1 <= a->x2 && a->y1 <= b->y2 && b->y1 <= a->y2;
-}
-
 static inline void sheet_damage_rect_union_into(SheetDamageRect *dst, const SheetDamageRect *src)
 {
     dst->x1 = rect_min_int(dst->x1, src->x1);
@@ -147,7 +142,8 @@ static inline bool sheet_damage_rect_close_enough(const SheetDamageRect *a, cons
 
 static inline bool sheet_damage_should_merge(const SheetDamageRect *a, const SheetDamageRect *b)
 {
-    if (sheet_damage_rect_intersects_or_touches(a, b)) return true;
+    // Even intersecting thin rectangles can have an enormous bounding
+    // box. Apply the same area bound to touching, overlapping and nearby damage.
     if (!sheet_damage_rect_close_enough(a, b)) return false;
 
     SheetDamageRect merged = *a;
@@ -411,6 +407,7 @@ bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
     new_sheet->height    = y;
     new_sheet->type      = type;
     new_sheet->is_change = true;
+    new_sheet->buffer_generation = 1;
 
     lock_sheet_manager();
     SheetIsCreating = true;
@@ -844,6 +841,36 @@ struct compose_entry
     bool is_dock;
 };
 
+// The compositor's exclusive flush gate owns this scratch storage. Reuse it
+// across rectangles and frames; allocation stays outside the sheet spin lock.
+static compose_entry *g_compose_entries;
+static size_t g_compose_entry_capacity;
+static SHEET_BUFFER *g_compose_pixels;
+static size_t g_compose_pixel_capacity;
+
+static bool reserve_compose_storage(size_t entries, size_t pixel_bytes)
+{
+    if (entries > g_compose_entry_capacity)
+    {
+        size_t bytes;
+        if (!checked_size_mul(entries, sizeof(compose_entry), &bytes)) return false;
+        compose_entry *replacement = (compose_entry *)malloc(bytes);
+        if (!replacement) return false;
+        free(g_compose_entries);
+        g_compose_entries = replacement;
+        g_compose_entry_capacity = entries;
+    }
+    if (pixel_bytes > g_compose_pixel_capacity)
+    {
+        SHEET_BUFFER *replacement = (SHEET_BUFFER *)malloc(pixel_bytes);
+        if (!replacement) return false;
+        free(g_compose_pixels);
+        g_compose_pixels = replacement;
+        g_compose_pixel_capacity = pixel_bytes;
+    }
+    return true;
+}
+
 static bool get_sheet_damage_intersection(const SHEET *st, int bex1, int bey1, int bex2, int bey2,
                                           int *vx0, int *vy0, int *vx1, int *vy1)
 {
@@ -968,7 +995,7 @@ static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2
     return valid;
 }
 
-static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
+static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
 {
     uint64_t flush_start_ns = nanoTime();
     SheetIsRefreshing = true;
@@ -980,7 +1007,6 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     size_t refresh_row_bytes = (size_t)refresh_width * sizeof(SHEET_BUFFER);
 
     compose_entry *entries = NULL;
-    SHEET_BUFFER *snapshot_pixels = NULL;
     size_t entry_count = 0;
     bool snapshot_ready = false;
     constexpr int kSnapshotAttempts = 3;
@@ -997,37 +1023,19 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             break;
         }
 
-        size_t entries_bytes = 0;
-        if (!checked_size_mul(planned_entries, sizeof(compose_entry), &entries_bytes))
+        if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
         {
-            write_serial_string("Sheet snapshot entry allocation size overflowed.\n");
-            break;
-        }
-
-        compose_entry *new_entries = entries_bytes == 0 ? NULL : (compose_entry *)malloc(entries_bytes);
-        SHEET_BUFFER *new_pixels =
-            planned_pixel_bytes == 0 ? NULL : (SHEET_BUFFER *)malloc(planned_pixel_bytes);
-        if ((entries_bytes != 0 && new_entries == NULL) || (planned_pixel_bytes != 0 && new_pixels == NULL))
-        {
-            free(new_entries);
-            free(new_pixels);
             write_serial_string("Sheet snapshot allocation failed.\n");
             break;
         }
 
         size_t captured_entries = 0;
-        if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, new_entries, planned_entries,
-                                   new_pixels, planned_pixel_bytes, &captured_entries))
+        if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
+                                   g_compose_pixels, planned_pixel_bytes, &captured_entries))
         {
-            entries = new_entries;
-            snapshot_pixels = new_pixels;
+            entries = g_compose_entries;
             entry_count = captured_entries;
             snapshot_ready = true;
-        }
-        else
-        {
-            free(new_entries);
-            free(new_pixels);
         }
     }
 
@@ -1036,7 +1044,7 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         write_serial_string("Sheet snapshot was invalidated before capture.\n");
         SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
-        return;
+        return false;
     }
 
     for (int y = bey1; y < bey2; y++)
@@ -1156,8 +1164,6 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         }
     }
 
-    free(snapshot_pixels);
-    free(entries);
     SheetIsRefreshing = false;
 
     uint64_t elapsed_ns = nanoTime() - flush_start_ns;
@@ -1167,6 +1173,7 @@ static void refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     g_sheet_damage_stats.last_flush_ns = elapsed_ns;
     if (elapsed_ns > g_sheet_damage_stats.max_flush_ns) g_sheet_damage_stats.max_flush_ns = elapsed_ns;
     spin_unlock(&g_sheet_damage_lock);
+    return true;
 }
 
 void refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
@@ -1205,18 +1212,6 @@ static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect
     return count;
 }
 
-static bool sheet_damage_frame_union(SheetDamageRect *rects, int count, SheetDamageRect *frame)
-{
-    if (rects == NULL || count <= 0 || frame == NULL) return false;
-
-    *frame = rects[0];
-    for (int i = 1; i < count; ++i)
-    {
-        sheet_damage_rect_union_into(frame, &rects[i]);
-    }
-    return !sheet_damage_rect_empty(frame);
-}
-
 static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
 {
     if (sht == NULL || sheet_damage_rect_empty(frame)) return;
@@ -1253,11 +1248,14 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         sheet_damage_queue_take_frame_locked(sht, frame_rects, SHEET_DAMAGE_QUEUE_CAPACITY);
     spin_unlock(&g_sheet_damage_lock);
 
-    SheetDamageRect frame;
-    if (sheet_damage_frame_union(frame_rects, frame_rect_count, &frame))
+    // The queue already merges nearby damage with a bounded area cost. Keep
+    // distant rectangles separate so a cursor and a window update cannot turn
+    // into a nearly fullscreen snapshot/copy on every frame.
+    for (int i = 0; i < frame_rect_count; ++i)
     {
-        refresh_part_sheet_compose(sht, frame.x1, frame.y1, frame.x2, frame.y2);
-        sheet_present_frame(sht, &frame);
+        const SheetDamageRect &frame = frame_rects[i];
+        if (refresh_part_sheet_compose(sht, frame.x1, frame.y1, frame.x2, frame.y2))
+            sheet_present_frame(sht, &frame);
     }
     sheet_flush_end();
 }

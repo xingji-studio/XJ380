@@ -2,6 +2,7 @@
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 #include <input_method.h>
+#include <graphics/window/paint.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -63,6 +64,7 @@ static void graphics_process_exit(void *process)
     if (process == NULL) return;
     pcb_t exiting_process = (pcb_t)process;
     graphics_animation_process_exit(exiting_process);
+    window_paint_process_exit(exiting_process);
     abort_image_decode_for_process(exiting_process);
     abort_task_dock_render_for_process(exiting_process);
     abort_toast_for_process(exiting_process);
@@ -195,8 +197,13 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     uint64_t started_ns = nanoTime();
 #endif
     if (regs == NULL) return false;
+    WindowPaintCall paint_call(syscall_number, regs->rdi);
+    if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
     switch (syscall_number)
     {
+    case XAPI_WINDOW_PAINT:
+        regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        break;
     case XAPI_ANIMATION_START:
         regs->rax = (uint64_t)graphics_animation_start_user(regs->rdi, regs->rsi);
         break;

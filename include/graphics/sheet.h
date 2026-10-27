@@ -66,6 +66,7 @@ struct SHEET
     // uint16_t index;
     bool     is_change;
     SHEETP   next;
+    uint64_t buffer_generation; // Backing storage version; moves do not invalidate paint surfaces.
 };
 
 typedef struct

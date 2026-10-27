@@ -11,20 +11,12 @@ typedef struct {
     UINT64 tv_nsec;
 } fm_timespec;
 
-static UINT64 get_click_time_ns()
+UINT64 fm_clock_ns()
 {
     fm_timespec ts;
     memset(&ts, 0, sizeof(ts));
     enter_syscall(SYS_CLOCK_GETTIME, FM_CLOCK_MONOTONIC, (UINT64)&ts, 0, 0, 0, 0);
     return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
-}
-
-static UINT64 get_double_click_timeout_ns()
-{
-    UINT64 timeout_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
-    if (timeout_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
-    if (timeout_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
-    return timeout_ms * 1000000ULL;
 }
 
 bool first_click = false;
@@ -33,13 +25,20 @@ int double_click_file_index = -1;
 UINT64 clicktime_recorder = 0;
 int last_click_file_index = -1;
 
+void fm_reset_click()
+{
+    first_click = false;
+    double_click = false;
+    double_click_file_index = -1;
+    last_click_file_index = -1;
+}
+
 int click_x = 0;
 int click_y = 0;
 
 int choosing_index = -1;
 int choosing_history = -1;
 
-volatile bool register_lock = false;
 bool yicixing_lock = false;
 
 bool need_paint = false;
@@ -55,7 +54,8 @@ static void set_scroll_base(int base)
     if (file_count_base != old_base)
     {
         choosing_index = -1;
-        need_paint = true;
+        first_click = false;
+        fm_invalidate(FM_LIST);
     }
 }
 
@@ -93,12 +93,13 @@ bool fm_handle_sidebar_click(int x, int y)
     int index = (y - 148) / 34;
     if (index < 0 || index >= fm_sidebar_path_count) return false;
 
+    record_current_path();
     strcpy(current_path, fm_sidebar_paths[index]);
     file_count_base = 0;
     choosing_index = -1;
     first_click = false;
     double_click = false;
-    need_paint = true;
+    fm_invalidate(FM_LAYOUT);
     return true;
 }
 
@@ -107,42 +108,66 @@ static bool point_in_rect(int x, int y, int x1, int y1, int x2, int y2)
     return x >= x1 && x <= x2 && y >= y1 && y <= y2;
 }
 
-void register_scrollbar_click(int x, int y)
-{
-    if (!need_duopage) return;
-
-    int bar_x1, bar_y1, bar_x2, bar_y2;
-    if (!fm_scrollbar_rect(&bar_x1, &bar_y1, &bar_x2, &bar_y2)) return;
-    if (!point_in_rect(x, y, bar_x1, bar_y1, bar_x2, bar_y2)) return;
-
-    int track_h = bar_y2 - bar_y1;
-    int max_base = fm_max_scroll_base();
-    if (track_h <= 0 || max_base <= 0) return;
-
-    int target = ((y - bar_y1) * max_base + track_h / 2) / track_h;
-    set_scroll_base(target);
-}
+static bool scrollbar_dragging;
+static bool scrollbar_click;
+static int scrollbar_offset;
 
 void register_scrollbar_position(int position)
 {
-    if (!need_duopage) return;
-
-    int bar_x1, bar_y1, bar_x2, bar_y2;
-    if (!fm_scrollbar_rect(&bar_x1, &bar_y1, &bar_x2, &bar_y2)) return;
-
-    int track_h = bar_y2 - bar_y1;
-    int max_base = fm_max_scroll_base();
-    if (track_h <= 0 || max_base <= 0) return;
+    int x1, y1, x2, y2, tx1, ty1, tx2, ty2;
+    if (!fm_scrollbar_rect(&x1, &y1, &x2, &y2) ||
+        !fm_scrollbar_thumb_rect(&tx1, &ty1, &tx2, &ty2)) return;
+    int travel = (y2 - y1) - (ty2 - ty1);
+    if (travel <= 0) return;
     if (position < 0) position = 0;
-    if (position > track_h) position = track_h;
+    if (position > travel) position = travel;
+    set_scroll_base((position * fm_max_scroll_base() + travel / 2) / travel);
+}
 
-    int target = (position * max_base + track_h / 2) / track_h;
-    set_scroll_base(target);
+void fm_scrollbar_press(int x, int y)
+{
+    scrollbar_dragging = false;
+    scrollbar_click = false;
+    int x1, y1, x2, y2, tx1, ty1, tx2, ty2;
+    if (!fm_scrollbar_rect(&x1, &y1, &x2, &y2) || !point_in_rect(x, y, x1, y1, x2, y2) ||
+        !fm_scrollbar_thumb_rect(&tx1, &ty1, &tx2, &ty2)) return;
+    scrollbar_dragging = true;
+    scrollbar_click = true;
+    first_click = false;
+    scrollbar_offset = point_in_rect(x, y, tx1, ty1, tx2, ty2) ? y - ty1 : (ty2 - ty1) / 2;
+    register_scrollbar_position(y - y1 - scrollbar_offset);
+}
+
+void fm_scrollbar_move(int x, int y)
+{
+    (void)x;
+    if (!scrollbar_dragging) return;
+    int x1, y1, x2, y2;
+    if (fm_scrollbar_rect(&x1, &y1, &x2, &y2)) register_scrollbar_position(y - y1 - scrollbar_offset);
+}
+
+void fm_scrollbar_release() { scrollbar_dragging = false; }
+bool fm_scrollbar_consumed_click()
+{
+    bool consumed = scrollbar_click;
+    scrollbar_click = false;
+    return consumed;
+}
+
+void register_scrollbar_click(int x, int y)
+{
+    // Compatibility for callers that supply a complete click without a press.
+    fm_scrollbar_press(x, y);
+    fm_scrollbar_release();
+    fm_scrollbar_consumed_click();
 }
 
 void register_scroll_wheel(int delta)
 {
     if (!need_duopage || delta == 0) return;
+    // Coalesced wheel input may span many events; avoid signed overflow.
+    if (delta > 1024) delta = 1024;
+    if (delta < -1024) delta = -1024;
     set_scroll_base(file_count_base - delta * 3);
 }
 
@@ -167,22 +192,10 @@ void fm_select_item_at(int x, int y)
     }
 }
 
-void reg_lock()
+void register_click(int x, int y, UINT64 timestamp)
 {
-    while (register_lock);
-    register_lock = true;
-    need_paint = false;
-}
 
-void reg_unlock()
-{
-    register_lock = false;
-}
-
-void register_click(int x, int y)
-{
-    if (register_lock) return;
-
+    if (fm_scrollbar_consumed_click()) return;
     if (yicixing_lock)
     {
         yicixing_lock = false;
@@ -200,10 +213,10 @@ void register_click(int x, int y)
     int  current_file_index = -1;
     int  current_visible_index = -1;
     bool click_on_file = get_clicked_file_index(x, y, &current_file_index, &current_visible_index);
-    UINT64 current_time = get_click_time_ns();
+    UINT64 current_time = timestamp;
 
     if (click_on_file && first_click && current_time >= clicktime_recorder &&
-        current_time - clicktime_recorder <= get_double_click_timeout_ns() &&
+        current_time - clicktime_recorder <= fm_double_click_timeout_ns() &&
         current_file_index == last_click_file_index)
     {
         double_click = true;
@@ -223,7 +236,7 @@ void register_click(int x, int y)
     if (x >= 5 && x <= 23 && y >= 4 && y <= 22)
     {
         revert_path(current_path);
-        need_paint = true;
+        fm_invalidate(FM_LAYOUT);
     }
     else if (x >= 29 && x <= 47 && y >= 4 && y <= 22)
     {
@@ -233,7 +246,7 @@ void register_click(int x, int y)
             else { path_p--; }
             strcpy(current_path, path_his[path_p]);
 
-            need_paint = true;
+            fm_invalidate(FM_LAYOUT);
         }
     }
     
