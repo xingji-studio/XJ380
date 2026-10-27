@@ -13,6 +13,7 @@
 #include <ps2/mouse.h>
 #include <ttf.h>
 #include <syscall/pxapi.h>
+#include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
 
 bool WindowIsCreating = false;
@@ -864,6 +865,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     show_desktop_remove_window(windowls);
 
     graphics_animation_forget_window(windowls);
+    graphics_clipboard_forget_window(windowls);
     window_paint_forget_window(windowls);
     bool need_refresh = false;
 

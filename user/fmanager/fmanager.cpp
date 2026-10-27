@@ -64,7 +64,7 @@ static void refresh_fmanager_language()
 
 void fmanager_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
-    if (type != MSG_LBUTTON && type != MSG_ROLLER &&
+    if (type != MSG_PASTE && type != MSG_EDIT && type != MSG_LBUTTON && type != MSG_ROLLER &&
         type != MSG_RBUTTON && type != MSG_CRL && type != MSG_SPCHAR && type != MSG_KEYDOWN &&
         type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP && type != MSG_MOVE) return;
     FmEvent event = {type, high, low, type == MSG_LBUTTON ? fm_clock_ns() : 0};
@@ -76,6 +76,19 @@ static void process_event(const FmEvent &event)
     UINT64 Type = event.type, hData = event.high, lData = event.low;
     switch (Type)
     {
+    case MSG_PASTE: fm_receive_paste(hData); break;
+    case MSG_EDIT: {
+        XClipInfo request;
+        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != handle)
+        {
+            xapi_FinishPaste(lData, 0);
+            break;
+        }
+        if (hData == XCLIP_EDIT_COPY) fm_copy_selected(false);
+        if (hData == XCLIP_EDIT_CUT) fm_copy_selected(true);
+        xapi_FinishPaste(lData, 0);
+        break;
+    }
     case MSG_LBUTTON:
         register_click((int)hData, (int)lData, event.timestamp);
         break;
@@ -173,6 +186,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     xapi_CreateWindow(&handle, &Winfo);
     xapi_SetIcon(handle, "/system/icon/folder.png");
     SetMsgPrcor(handle, fmanager_MessagePrcor);
+    xapi_ClipboardAttach(handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_FILES));
     memset(file_ti_index, 0, 2048 * sizeof(FILE_TYPEINFO_INDEX));
 
     paint_dir(current_path);
@@ -201,10 +215,7 @@ extern "C" int fmanager_main_cpp(int argc, char *argv[], char *envp[])
     return fmanager_main_impl(argc, argv, envp);
 }
 
-static char g_clipboard_path[1024];
-static char g_clipboard_name[256];
-static bool g_clipboard_is_dir = false;
-static bool g_clipboard_cut = false;
+static bool   g_transfer_cut         = false;
 static bool g_inline_rename_active = false;
 static UINT64 g_inline_rename_box = 0;
 static char g_inline_rename_old_name[256];
@@ -405,7 +416,7 @@ static void fm_show_progress(const char *title, const char *path, UINT64 done, U
 
 static void fm_show_copy_progress(const char *path, UINT64 done, UINT64 total)
 {
-    fm_show_progress(g_clipboard_cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), path, done, total);
+    fm_show_progress(g_transfer_cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), path, done, total);
 }
 
 static bool fm_select_file_by_name(const char *name)
@@ -646,80 +657,96 @@ static INT64 fm_delete_tree(const char *path)
 
 void fm_copy_selected(bool cut)
 {
-    DirNode selected_file;
     char path[1024];
-    if (!fm_make_selected_path(path, sizeof(path), &selected_file)) return;
-    if (!fm_copy_string(g_clipboard_path, sizeof(g_clipboard_path), path) ||
-        !fm_copy_string(g_clipboard_name, sizeof(g_clipboard_name), selected_file.filename))
-    {
-        fm_show_error(fm_tr("无法记录剪贴板", "Clipboard Failed"), fm_tr("文件路径或名称过长。", "The file path or name is too long."));
-        return;
-    }
-    g_clipboard_is_dir = selected_file.filetype == 1;
-    g_clipboard_cut = cut;
-    fm_show_info(cut ? fm_tr("已剪切", "Cut") : fm_tr("已复制", "Copied"),
-                 cut ? fm_tr("已记录剪切项目，请到目标文件夹粘贴。", "Cut item recorded. Paste it in the target folder.")
-                     : fm_tr("已记录复制项目，请到目标文件夹粘贴。", "Copied item recorded. Paste it in the target folder."));
+    if (!fm_make_selected_path(path, sizeof(path), NULL)) return;
+    size_t      path_bytes = strlen(path) + 1;
+    size_t      bytes      = sizeof(XClipFiles) + sizeof(XClipPath) + path_bytes;
+    XClipFiles *files      = (XClipFiles *)malloc(bytes);
+    if (!files) return;
+    *files          = {sizeof(*files), XCLIP_ABI_VERSION, 1, cut ? XCLIP_FILE_MOVE : XCLIP_FILE_COPY};
+    XClipPath entry = {(XClipU32)(sizeof(*files) + sizeof(XClipPath)), (XClipU32)path_bytes};
+    memcpy(files + 1, &entry, sizeof(entry));
+    memcpy((char *)files + entry.offset, path, path_bytes);
+    XClipOffer offer   = {};
+    offer.size         = sizeof(offer);
+    offer.version      = XCLIP_ABI_VERSION;
+    offer.count        = 2;
+    offer.entries[0]   = {XCLIP_FILES, 0, (XClipU64)files, bytes};
+    offer.entries[1]   = {XCLIP_TEXT, 0, (XClipU64)path, path_bytes - 1};
+    XClipResult result = xapi_ClipboardSetData(&offer);
+    free(files);
+    if (result < 0)
+        fm_show_error(fm_tr("无法记录剪贴板", "Clipboard Failed"),
+                      fm_tr("系统剪贴板暂不可用。", "The system clipboard is unavailable."));
 }
 
 void fm_paste_clipboard()
 {
-    if (g_clipboard_path[0] == '\0')
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("剪贴板中没有文件或文件夹。", "The clipboard has no file or folder."));
-        return;
-    }
-
-    char dst[1024];
-    if (!fm_join_path_checked(dst, sizeof(dst), current_path, g_clipboard_name))
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标路径过长或名称无效。", "The target path is too long or invalid."));
-        return;
-    }
-    if (strcmp(g_clipboard_path, dst) == 0)
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("源路径和目标路径相同。", "Source and target paths are the same."));
-        return;
-    }
-    if (g_clipboard_is_dir && fm_is_path_prefix(current_path, g_clipboard_path))
-    {
+    if (xapi_RequestPaste(handle, 0) < 0)
         fm_show_error(fm_tr("无法粘贴", "Paste Failed"),
-                      fm_tr("不能把文件夹复制或移动到它自己的内部。", "A folder cannot be copied or moved inside itself."));
-        return;
-    }
-    if (fm_path_exists(dst))
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标位置已经存在同名项目。", "An item with the same name already exists."));
-        return;
-    }
+                      fm_tr("剪贴板中没有文件或文件夹。", "The clipboard has no file or folder."));
+}
 
-    INT64 ret = 0;
-    if (g_clipboard_cut)
+void fm_receive_paste(UINT64 paste_id)
+{
+    XClipInfo info;
+    XClipU64  bytes = 0;
+    INT64     ret   = (INT64)xapi_GetPasteInfo(paste_id, &info);
+    if (ret >= 0 && info.window != handle) ret = -EACCES;
+    if (ret >= 0)
+        for (unsigned i = 0; i < info.count; ++i)
+            if (info.entries[i].format == XCLIP_FILES) bytes = info.entries[i].bytes;
+    XClipFiles *files =
+        bytes >= sizeof(XClipFiles) && bytes <= XCLIP_TEXT_LIMIT ? (XClipFiles *)malloc((size_t)bytes) : NULL;
+    char source[1024] = {}, name[256] = {}, destination[1024] = {};
+    bool cut = false;
+    if (!files)
     {
-        ret = (INT64)xapi_RenameFile(g_clipboard_path, dst);
-        if (ret < 0)
-        {
-            UINT64 total = fm_tree_size(g_clipboard_path);
-            UINT64 done = 0;
-            fm_show_progress(fm_tr("正在移动", "Moving"), g_clipboard_path, 0, total);
-            ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
-            if (ret >= 0) ret = fm_delete_tree(g_clipboard_path);
-        }
-        if (ret >= 0)
-        {
-            g_clipboard_path[0] = '\0';
-            g_clipboard_name[0] = '\0';
-            g_clipboard_cut = false;
-        }
+        if (ret >= 0) ret = bytes ? -ENOMEM : -ENODATA;
     }
+    else if (xapi_ReadPaste(paste_id, XCLIP_FILES, files, bytes) != (XClipResult)bytes)
+        ret = -ESTALE;
+    else if (files->count != 1)
+        ret = -EOPNOTSUPP; // The current file manager selects one entry at a time.
     else
     {
-        UINT64 total = fm_tree_size(g_clipboard_path);
-        UINT64 done = 0;
-        fm_show_progress(fm_tr("正在复制", "Copying"), g_clipboard_path, 0, total);
-        ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
+        XClipPath path;
+        memcpy(&path, files + 1, sizeof(path));
+        if (path.offset > bytes || path.bytes > bytes - path.offset || path.bytes > sizeof(source))
+            ret = -ENAMETOOLONG;
+        else
+        {
+            memcpy(source, (char *)files + path.offset, path.bytes);
+            const char *base = strrchr(source, '/');
+            if (!base || !fm_copy_string(name, sizeof(name), base + 1) ||
+                !fm_join_path_checked(destination, sizeof(destination), current_path, name))
+                ret = -ENAMETOOLONG;
+            else
+                ret = 0;
+            cut = files->operation == XCLIP_FILE_MOVE;
+        }
     }
-
+    free(files);
+    struct stat source_stat;
+    if (ret >= 0 && stat(source, &source_stat) < 0) ret = -errno;
+    if (ret >= 0 &&
+        (!strcmp(source, destination) || (S_ISDIR(source_stat.st_mode) && fm_is_path_prefix(current_path, source))))
+        ret = -EINVAL;
+    if (ret >= 0 && fm_path_exists(destination)) ret = -EEXIST;
+    if (ret >= 0 && cut) ret = (INT64)xapi_ClipboardClaimMove(paste_id);
+    if (ret >= 0)
+    {
+        g_transfer_cut = cut;
+        if (cut) ret = (INT64)xapi_RenameFile(source, destination);
+        if (!cut || ret == -EXDEV)
+        {
+            UINT64 total = fm_tree_size(source), done = 0;
+            fm_show_progress(cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), source, 0, total);
+            ret = fm_copy_tree(source, destination, &done, total);
+            if (ret >= 0 && cut) ret = fm_delete_tree(source);
+        }
+    }
+    xapi_FinishPaste(paste_id, ret >= 0 && cut ? XCLIP_FINISH_MOVED : 0);
     if (ret < 0)
     {
         char detail[256];

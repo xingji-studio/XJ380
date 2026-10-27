@@ -16,9 +16,10 @@ static void receive_message(UINT64 type, UINT64 high, UINT64 low)
 {
     // Legacy CHAR/SPCHAR messages duplicate KEYDOWN. Processing only the raw
     // key edges also keeps modifier handling independent of text input modes.
-    if (type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_MOVE && type != MSG_RESIZE &&
-        type != MSG_LBUTTON_PRESS && type != MSG_RBUTTON_PRESS && type != MSG_MBUTTON_PRESS && type != MSG_LBUTTON &&
-        type != MSG_RBUTTON && type != MSG_MBUTTON && type != MSG_LBUTTONUP && type != MSG_ROLLER)
+    if (type != MSG_PASTE && type != MSG_EDIT && type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_MOVE &&
+        type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_RBUTTON_PRESS && type != MSG_MBUTTON_PRESS &&
+        type != MSG_LBUTTON && type != MSG_RBUTTON && type != MSG_MBUTTON && type != MSG_LBUTTONUP &&
+        type != MSG_ROLLER)
         return;
     unsigned write = __atomic_load_n(&write_index, __ATOMIC_RELAXED);
     unsigned next  = (write + 1) % QUEUE_SIZE;
@@ -85,6 +86,7 @@ extern "C" int main(int argc, char *argv[], char *envp[])
     app.layout();
     app.view.fit(app.canvas);
     SetMsgPrcor(app.window, spacepaint::receive_message);
+    xapi_ClipboardAttach(app.window, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_RGBA8));
     // Numeric/hexadecimal dialogs need physical keys, not an IME composition.
     XImeContext context = {};
     context.size        = sizeof(context);

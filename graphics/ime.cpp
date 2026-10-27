@@ -9,6 +9,8 @@
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <ttf.h>
+#include <clipboard.h>
+#include <graphics/clipboard.h>
 
 extern mouse_dec ms_dec;
 static XImeUiV2  displayed_ui;
@@ -47,6 +49,9 @@ static void synchronize_focus()
         {
             value.control = control;
             value.flags   = XIME_CONTEXT_ENABLED | (window->ime_context_flags & XIME_CONTEXT_PASSWORD);
+            uint32_t text_flags = text_input_box_context_flags(window->w_sheet);
+            if (text_flags & XTEXT_PASSWORD) value.flags |= XIME_CONTEXT_PASSWORD;
+            if (text_flags & XTEXT_READ_ONLY) value.flags &= ~XIME_CONTEXT_ENABLED;
         }
         if (!user_session_is_ready() || window->type == XWIN_LOGIN) value.flags = 0;
         value.x = window->w_sheet->bx + x;
@@ -336,6 +341,7 @@ static void deliver_ready()
 void graphics_ime_poll()
 {
     if (!sht_img || !xwmii) return;
+    clipboard_expire();
     ime_service();
     window_lifetime_lock();
     synchronize_focus();
@@ -348,6 +354,7 @@ void graphics_ime_poll()
         // Discard keys captured for a different focus, including a closed window.
         if (!window || !window->w_task || event.sheet != (uint64_t)window->w_sheet) continue;
         ime_set_modifiers(event.modifiers);
+        if (graphics_clipboard_key(window, event)) continue;
         do_message(event.type, 0, event.value, window->WinMPf, window->w_task);
         deliver_ready();
         if (event.type == MSG_KEYDOWN)
@@ -358,8 +365,6 @@ void graphics_ime_poll()
             if (value == KEY_BACKSPACE) value = '\b';
             do_message(type, 0, value, window->WinMPf, window->w_task);
         }
-        if (event.type == MSG_KEYUP && event.value == KEY_CTRL)
-            do_message(MSG_SPCHAR, 0, 0x9d, window->WinMPf, window->w_task);
         deliver_ready();
     }
     render_panel();

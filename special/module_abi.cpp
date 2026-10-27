@@ -22,6 +22,7 @@
 #include <user/ctrlmenu.h>
 #include <user/user.h>
 #include <xapi_xml.h>
+#include <clipboard.h>
 
 extern UserInfo *current_user;
 
@@ -31,6 +32,14 @@ EXPORT_SYMBOL(screen_capture_register_mapping);
 EXPORT_SYMBOL(screen_capture_post_notice);
 
 EXPORT_SYMBOL(highlight_notice_post);
+EXPORT_SYMBOL(clipboard_publish);
+EXPORT_SYMBOL(clipboard_set_text);
+EXPORT_SYMBOL(clipboard_begin_paste);
+EXPORT_SYMBOL(clipboard_info);
+EXPORT_SYMBOL(clipboard_read);
+EXPORT_SYMBOL(clipboard_finish);
+EXPORT_SYMBOL(clipboard_cancel_window);
+EXPORT_SYMBOL(clipboard_expire);
 EXPORT_SYMBOL(highlight_notice_set_backend);
 EXPORT_SYMBOL(highlight_notice_session_valid);
 EXPORT_SYMBOL(highlight_notice_pending);

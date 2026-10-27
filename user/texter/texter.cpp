@@ -91,6 +91,7 @@ static int g_select_anchor = -1;
 static int g_scroll_y = 0;
 static int g_scroll_x = 0;
 static bool g_dirty = false;
+static bool  g_shift_down, g_select_drag;
 
 static char g_file_path[TXR_MAX_PATH] = {0};
 static char g_status[160] = "就绪";
@@ -359,8 +360,12 @@ static void delete_selection()
 static void insert_bytes(const char *text, int len)
 {
     if (text == NULL || len <= 0) return;
+    int start, end;
+    normalize_selection(&start, &end);
+    size_t retained = (size_t)g_length - (start >= 0 ? (size_t)(end - start) : 0);
+    if (retained >= 0x7fffffffU || (size_t)len >= 0x7fffffffU - retained) return;
+    if (!ensure_capacity((int)(retained + (size_t)len + 1))) return;
     delete_selection();
-    if (!ensure_capacity(g_length + len + 1)) return;
     memmove(g_text + g_cursor + len, g_text + g_cursor, (size_t)(g_length - g_cursor + 1));
     memcpy(g_text + g_cursor, text, (size_t)len);
     g_cursor += len;
@@ -687,11 +692,12 @@ static void move_cursor_left()
     int sel_start;
     int sel_end;
     normalize_selection(&sel_start, &sel_end);
-    if (sel_start >= 0) {
+    if (sel_start >= 0 && !g_shift_down)
+    {
         move_cursor_to(sel_start, false);
         return;
     }
-    if (g_cursor > 0) move_cursor_to((int)ime_utf8_previous(g_text, g_cursor), false);
+    if (g_cursor > 0) move_cursor_to((int)ime_utf8_previous(g_text, g_cursor), g_shift_down);
 }
 
 static void move_cursor_right()
@@ -699,14 +705,15 @@ static void move_cursor_right()
     int sel_start;
     int sel_end;
     normalize_selection(&sel_start, &sel_end);
-    if (sel_start >= 0) {
+    if (sel_start >= 0 && !g_shift_down)
+    {
         move_cursor_to(sel_end, false);
         return;
     }
     if (g_cursor < g_length)
     {
         size_t n = ime_utf8_scalar_bytes(g_text + g_cursor, g_length - g_cursor);
-        move_cursor_to(g_cursor + (int)(n ? n : 1), false);
+        move_cursor_to(g_cursor + (int)(n ? n : 1), g_shift_down);
     }
 }
 
@@ -715,7 +722,7 @@ static void move_cursor_up()
     int line;
     int col;
     cursor_line_col(g_cursor, &line, &col);
-    if (line > 0) move_cursor_to(position_from_line_col(line - 1, col), false);
+    if (line > 0) move_cursor_to(position_from_line_col(line - 1, col), g_shift_down);
 }
 
 static void move_cursor_down()
@@ -723,7 +730,7 @@ static void move_cursor_down()
     int line;
     int col;
     cursor_line_col(g_cursor, &line, &col);
-    move_cursor_to(position_from_line_col(line + 1, col), false);
+    move_cursor_to(position_from_line_col(line + 1, col), g_shift_down);
 }
 
 static void move_cursor_home()
@@ -732,14 +739,14 @@ static void move_cursor_home()
     int col;
     cursor_line_col(g_cursor, &line, &col);
     (void)col;
-    move_cursor_to(position_from_line_col(line, 0), false);
+    move_cursor_to(position_from_line_col(line, 0), g_shift_down);
 }
 
 static void move_cursor_end()
 {
     int pos = g_cursor;
     while (pos < g_length && g_text[pos] != '\n') pos++;
-    move_cursor_to(pos, false);
+    move_cursor_to(pos, g_shift_down);
 }
 
 static void delete_forward()
@@ -829,6 +836,86 @@ static void handle_control(UINT64 id)
 static void texter_handle_message(UINT64 type, UINT64 hData, UINT64 lData)
 {
     switch (type) {
+    case MSG_KEYDOWN:
+        if (lData == XKEY_SHIFT) g_shift_down = true;
+        break;
+    case MSG_KEYUP:
+        if (lData == XKEY_SHIFT) g_shift_down = false;
+        break;
+    case MSG_EDIT: {
+        XClipInfo request;
+        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != g_handle)
+        {
+            xapi_FinishPaste(lData, 0);
+            break;
+        }
+        if (hData == XCLIP_EDIT_SELECT_ALL)
+        {
+            g_select_anchor = 0;
+            g_cursor        = g_length;
+        }
+        else
+        {
+            int start, end;
+            normalize_selection(&start, &end);
+            if (start >= 0 && xapi_ClipboardSetText(g_text + start, end - start) >= 0 && hData == XCLIP_EDIT_CUT)
+                delete_selection();
+        }
+        request_text_redraw();
+        xapi_FinishPaste(lData, 0);
+        break;
+    }
+    case MSG_PASTE: {
+        XClipInfo info;
+        if (xapi_GetPasteInfo(hData, &info) == 0 && info.window == g_handle)
+        {
+            for (unsigned i = 0; i < info.count; ++i)
+            {
+                if (info.entries[i].format != XCLIP_TEXT || info.entries[i].bytes > XCLIP_TEXT_LIMIT) continue;
+                int   bytes = (int)info.entries[i].bytes;
+                char *text  = (char *)malloc((size_t)bytes + 1);
+                if (text && xapi_ReadPaste(hData, XCLIP_TEXT, text, bytes) == bytes)
+                {
+                    int used = 0;
+                    for (int offset = 0; offset < bytes; ++offset)
+                    {
+                        char ch = text[offset];
+                        if (ch == '\r')
+                        {
+                            if (offset + 1 < bytes && text[offset + 1] == '\n') ++offset;
+                            ch = '\n';
+                        }
+                        text[used++] = ch;
+                    }
+                    insert_bytes(text, used);
+                    ensure_cursor_visible();
+                    request_text_redraw();
+                }
+                free(text);
+                break;
+            }
+        }
+        xapi_FinishPaste(hData, 0);
+        break;
+    }
+    case MSG_LBUTTON_PRESS:
+        if ((int)hData >= text_area_left() && (int)hData <= text_area_right() && (int)lData >= text_area_top() &&
+            (int)lData < text_area_bottom())
+        {
+            move_cursor_to(position_from_mouse((int)hData, (int)lData), g_shift_down);
+            if (!g_shift_down) g_select_anchor = g_cursor;
+            g_select_drag = true;
+            request_text_redraw();
+        }
+        break;
+    case MSG_MOVE:
+        if (g_select_drag)
+        {
+            move_cursor_to(position_from_mouse((int)hData, (int)lData), true);
+            request_text_redraw();
+        }
+        break;
+    case MSG_LBUTTONUP: g_select_drag = false; break;
     case MSG_CHAR:
         handle_char(lData);
         break;
@@ -842,8 +929,7 @@ static void texter_handle_message(UINT64 type, UINT64 hData, UINT64 lData)
             handle_control(button_id);
         } else if ((int)hData >= text_area_left() && (int)hData <= text_area_right() && (int)lData >= text_area_top() &&
                    (int)lData < text_area_bottom()) {
-            g_select_anchor = -1;
-            move_cursor_to(position_from_mouse((int)hData, (int)lData), false);
+            // Selection was established by the press/drag/release messages.
             request_text_redraw();
         }
         break;
@@ -924,6 +1010,7 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
     if (g_handle == 0) return -1;
     xapi_SetIcon(g_handle, "/system/icon/texter.png");
     SetMsgPrcor(g_handle, texter_message_proc);
+    xapi_ClipboardAttach(g_handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_TEXT));
     XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
     ime.window = g_handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED; ime.caret_x = 80; ime.caret_y = 145;
     xapi_ImeSetContext(&ime);

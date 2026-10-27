@@ -122,6 +122,7 @@ static uint64_t last_type, last_x, last_y;
 #define XWIN_NORMAL 0
 #define MSG_LBUTTONUP 12
 static bool window_contains(void *, Window *target) { return alive && target == &window; }
+static void graphics_clipboard_pointer(unsigned, int, int) {}
 static void do_message(uint64_t type, uint64_t x, uint64_t y, void *, void *)
 {
     ++calls;

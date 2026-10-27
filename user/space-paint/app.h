@@ -4,6 +4,7 @@
 #include "history.h"
 #include "tools.h"
 #include <x3api.h>
+#include <xclipboard.h>
 
 namespace spacepaint {
 
@@ -126,6 +127,7 @@ class App {
     void        render();
     void        layout();
     void        input_lost();
+    void        receive_paste(UINT64 paste_id);
 
   private:
     bool  write_to(const char *filename);

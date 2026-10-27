@@ -20,3 +20,4 @@
 #include "xime.h"
 
 #include "xhighlight.h"
+#include "xclipboard.h"

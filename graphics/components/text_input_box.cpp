@@ -5,10 +5,30 @@
 #include <proto.hpp>
 #include <syscall/pxapi.h>
 #include <ttf.h>
+#include <clipboard.h>
+#include <errno.h>
+#include <xime.h>
 
 static text_input_box_regt_p first_text_input_box;
 static text_input_box_regt_p active_text_input_box;
 static uint64_t next_text_input_box_id = 1;
+static bool                  dragging_text, suppress_release_click;
+
+static void selection_bounds(text_input_box_regt_p box, size_t *start, size_t *end)
+{
+    *start = box->anchor < box->cursor ? box->anchor : box->cursor;
+    *end   = box->anchor > box->cursor ? box->anchor : box->cursor;
+}
+
+static void replace_selection(text_input_box_regt_p box, const char *text, size_t bytes)
+{
+    size_t start, end;
+    selection_bounds(box, &start, &end);
+    memmove(box->text + start + bytes, box->text + end, box->length - end + 1);
+    if (bytes) memcpy(box->text + start, text, bytes);
+    box->length = box->length - (end - start) + bytes;
+    box->cursor = box->anchor = start + bytes;
+}
 
 static text_input_box_regt_p find_text_input_box_by_id(uint64_t id)
 {
@@ -32,8 +52,21 @@ static uint64_t text_input_box_span_width(text_input_box_regt_p box, size_t star
 {
     if (start == end) return 0;
     char text[TEXT_INPUT_BOX_MAX + 1];
-    memcpy(text, box->text + start, end - start);
-    text[end - start] = '\0';
+    size_t used = 0;
+    if (box->flags & XTEXT_PASSWORD)
+    {
+        while (start < end)
+        {
+            text[used++] = '*';
+            start        = next_text_input_box_character(box, start);
+        }
+    }
+    else
+    {
+        used = end - start;
+        memcpy(text, box->text + start, used);
+    }
+    text[used] = '\0';
     return calc_ttf_length(text, 10);
 }
 
@@ -101,7 +134,25 @@ static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
 
     if (visible_text[0] != '\0')
     {
+        size_t start, end;
+        selection_bounds(box, &start, &end);
+        size_t visible_end = box->view_start + strlen(visible_text);
+        if (start < box->view_start) start = box->view_start;
+        if (end > visible_end) end = visible_end;
+        if (start < end)
+        {
+            int left  = box->x1 + 6 + (int)text_input_box_span_width(box, box->view_start, start);
+            int right = box->x1 + 6 + (int)text_input_box_span_width(box, box->view_start, end);
+            draw_rect(sht_img, box->obj_sheet, left, box->y1 + 3, right - 1, box->y2 - 3, SKY_BLUE);
+        }
         uint32_t ignored_width = 0;
+        if (box->flags & XTEXT_PASSWORD)
+        {
+            size_t used = 0;
+            for (size_t pos = box->view_start; pos < visible_end; pos = next_text_input_box_character(box, pos))
+                visible_text[used++] = '*';
+            visible_text[used] = '\0';
+        }
         print_box_ttfl_deferred(sht_img, box->obj_sheet, visible_text, BLACK, box->x1 + 6, box->y1 + 2, 10,
                                 &ignored_width);
     }
@@ -146,6 +197,7 @@ static void set_text_input_box_text(text_input_box_regt_p box, const char *text)
     }
     box->text[box->length] = '\0';
     box->cursor           = box->length;
+    box->anchor            = box->cursor;
 }
 
 uint64_t register_text_input_box_components(SHEET *sheet, int x, int y)
@@ -200,6 +252,7 @@ static void unlink_text_input_box(text_input_box_regt_p box)
 {
     if (box == NULL) return;
     if (box == active_text_input_box) active_text_input_box = NULL;
+    dragging_text = false;
     if (box->prev != NULL)
         box->prev->next = box->next;
     else
@@ -258,6 +311,11 @@ bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size)
 
 void process_text_input_box_click_event(SHEET *current_sht, int x, int y)
 {
+    if (suppress_release_click)
+    {
+        suppress_release_click = false;
+        return;
+    }
     text_input_box_regt_p front_p = first_text_input_box;
     text_input_box_regt_p old_active = active_text_input_box;
     active_text_input_box = NULL;
@@ -280,66 +338,191 @@ void process_text_input_box_click_event(SHEET *current_sht, int x, int y)
     }
 }
 
-bool process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uint64_t value)
+bool process_text_input_box_key_event(SHEET *sheet, uint64_t type, uint64_t value, uint32_t modifiers)
 {
-    if (active_text_input_box == NULL || active_text_input_box->obj_sheet != current_sht)
+    text_input_box_regt_p box = active_text_input_box;
+    if (!box || box->obj_sheet != sheet) return false;
+    bool   changed = false;
+    size_t start, end;
+    selection_bounds(box, &start, &end);
+    if (type == MSG_KEYDOWN)
     {
-        return false;
-    }
-
-    text_input_box_regt_p box     = active_text_input_box;
-    bool                 changed = false;
-    if (msg_type == MSG_KEYDOWN)
-    {
-        if (value == KEY_LEFT && box->cursor > 0)
+        bool extend = (modifiers & XIME_MOD_SHIFT) != 0;
+        if (value == KEY_LEFT || value == KEY_RIGHT || value == KEY_HOME || value == KEY_END)
         {
-            box->cursor = ime_utf8_previous(box->text, box->cursor);
-            changed = true;
-        }
-        else if (value == KEY_RIGHT && box->cursor < box->length)
-        {
-            box->cursor = next_text_input_box_character(box, box->cursor);
-            changed = true;
-        }
-        else if (value == KEY_HOME || value == KEY_END)
-        {
-            size_t position = value == KEY_HOME ? 0 : box->length;
-            changed     = box->cursor != position;
+            size_t position = box->cursor;
+            if (value == KEY_LEFT) position = !extend && start != end ? start : ime_utf8_previous(box->text, position);
+            if (value == KEY_RIGHT)
+                position = !extend && start != end ? end : next_text_input_box_character(box, position);
+            if (value == KEY_HOME) position = 0;
+            if (value == KEY_END) position = box->length;
+            changed     = position != box->cursor || (!extend && box->anchor != position);
             box->cursor = position;
+            if (!extend) box->anchor = position;
         }
-        else if ((value == '\b' || value == KEY_BACKSPACE) && box->cursor > 0)
+        else if (!(box->flags & XTEXT_READ_ONLY))
         {
-            size_t previous = ime_utf8_previous(box->text, box->cursor);
-            memmove(box->text + previous, box->text + box->cursor, box->length - box->cursor + 1);
-            box->length -= box->cursor - previous;
-            box->cursor = previous;
-            changed = true;
-        }
-        else if (value == KEY_DELETE && box->cursor < box->length)
-        {
-            size_t next = next_text_input_box_character(box, box->cursor);
-            memmove(box->text + box->cursor, box->text + next, box->length - next + 1);
-            box->length -= next - box->cursor;
-            changed = true;
+            if (value == '\b' || value == KEY_BACKSPACE)
+            {
+                if (start == end) box->anchor = ime_utf8_previous(box->text, box->cursor);
+                changed = box->anchor != box->cursor;
+                if (changed) replace_selection(box, NULL, 0);
+            }
+            else if (value == KEY_DELETE)
+            {
+                if (start == end) box->anchor = next_text_input_box_character(box, box->cursor);
+                changed = box->anchor != box->cursor;
+                if (changed) replace_selection(box, NULL, 0);
+            }
         }
     }
-    else if (msg_type == MSG_CHAR)
+    else if (type == MSG_CHAR && !(box->flags & XTEXT_READ_ONLY))
     {
         char bytes[8];
         memcpy(bytes, &value, sizeof(bytes));
         size_t count = ime_utf8_scalar_bytes(bytes, 4);
-        if (count && (unsigned char)bytes[0] >= ' ' && box->length + count <= TEXT_INPUT_BOX_MAX)
+        if (count && (unsigned char)bytes[0] >= ' ' && box->length - (end - start) + count <= TEXT_INPUT_BOX_MAX)
         {
-            memmove(box->text + box->cursor + count, box->text + box->cursor, box->length - box->cursor + 1);
-            memcpy(box->text + box->cursor, bytes, count);
-            box->length += count;
-            box->cursor += count;
+            replace_selection(box, bytes, count);
             changed = true;
         }
     }
-
     if (changed) redraw_text_input_box(box, true);
     return changed;
+}
+
+static size_t character_at_x(text_input_box_regt_p box, int x)
+{
+    size_t position = box->view_start;
+    int    left     = box->x1 + 6;
+    if (x < left && position) return ime_utf8_previous(box->text, position);
+    while (position < box->length)
+    {
+        size_t next  = next_text_input_box_character(box, position);
+        int    width = (int)text_input_box_span_width(box, position, next);
+        if (x < left + (width + 1) / 2) break;
+        left     += width;
+        position  = next;
+    }
+    return position;
+}
+
+bool text_input_box_pointer(SHEET *sheet, uint32_t action, int x, int y)
+{
+    if (action == 0)
+    {
+        text_input_box_regt_p old = active_text_input_box;
+        active_text_input_box     = NULL;
+        for (text_input_box_regt_p box = first_text_input_box; box; box = box->next)
+        {
+            if (box->obj_sheet == sheet && x >= box->x1 && x <= box->x2 && y >= box->y1 && y <= box->y2)
+            {
+                active_text_input_box = box;
+                box->cursor = box->anchor = character_at_x(box, x);
+                break;
+            }
+        }
+        dragging_text          = active_text_input_box != NULL;
+        suppress_release_click = true;
+        if (old && old != active_text_input_box) redraw_text_input_box(old, true);
+    }
+    text_input_box_regt_p box = active_text_input_box;
+    if (!box || box->obj_sheet != sheet || !dragging_text) return false;
+    if (action != 0) box->cursor = character_at_x(box, x);
+    redraw_text_input_box(box, true);
+    if (action == 2) dragging_text = false;
+    return true;
+}
+
+int64_t text_input_box_edit(SHEET *sheet, uint32_t operation, bool password)
+{
+    text_input_box_regt_p box = active_text_input_box;
+    if (!box || box->obj_sheet != sheet) return -ENOENT;
+    if (operation == XCLIP_EDIT_SELECT_ALL)
+    {
+        box->anchor = 0;
+        box->cursor = box->length;
+        redraw_text_input_box(box, true);
+        return 0;
+    }
+    if (operation != XCLIP_EDIT_COPY && operation != XCLIP_EDIT_CUT) return -EINVAL;
+    if (password || (box->flags & XTEXT_PASSWORD)) return -EACCES;
+    if (operation == XCLIP_EDIT_CUT && (box->flags & XTEXT_READ_ONLY)) return -EROFS;
+    size_t start, end;
+    selection_bounds(box, &start, &end);
+    if (start == end) return 0;
+    XClipResult result = clipboard_set_text(box->text + start, end - start);
+    if (result >= 0 && operation == XCLIP_EDIT_CUT)
+    {
+        replace_selection(box, NULL, 0);
+        redraw_text_input_box(box, true);
+    }
+    return result;
+}
+
+int64_t text_input_box_paste(SHEET *sheet, uint64_t id, const char *text, size_t bytes)
+{
+    text_input_box_regt_p box = find_text_input_box_by_id(id);
+    if (!box || box->obj_sheet != sheet) return -ENOENT;
+    if (box->flags & XTEXT_READ_ONLY) return -EROFS;
+    char   normalized[TEXT_INPUT_BOX_MAX + 1];
+    size_t used = 0;
+    for (size_t offset = 0; offset < bytes;)
+    {
+        size_t count = ime_utf8_scalar_bytes(text + offset, bytes - offset);
+        if (!count) return -EINVAL;
+        char ch = text[offset];
+        if (ch == '\r' || ch == '\n' || ch == '\t')
+        {
+            if (ch == '\r' && offset + 1 < bytes && text[offset + 1] == '\n') ++offset;
+            if (used == TEXT_INPUT_BOX_MAX) return -ENOSPC;
+            normalized[used++] = ' ';
+        }
+        else
+        {
+            if ((unsigned char)ch < 0x20 || ch == 0x7f) return -EINVAL;
+            if (count > TEXT_INPUT_BOX_MAX - used) return -ENOSPC;
+            memcpy(normalized + used, text + offset, count);
+            used += count;
+        }
+        offset += count;
+    }
+    size_t start, end;
+    selection_bounds(box, &start, &end);
+    if (box->length - (end - start) + used > TEXT_INPUT_BOX_MAX) return -ENOSPC;
+    replace_selection(box, normalized, used);
+    redraw_text_input_box(box, true);
+    return 0;
+}
+
+int64_t text_input_box_selection(SHEET *sheet, uint64_t id, XTextSelection *selection, bool set)
+{
+    text_input_box_regt_p box = find_text_input_box_by_id(id);
+    if (!box || box->obj_sheet != sheet) return -ENOENT;
+    if (set)
+    {
+        if (selection->size != sizeof(*selection) || selection->version != XCLIP_ABI_VERSION ||
+            selection->anchor > box->length || selection->cursor > box->length ||
+            ((unsigned char)box->text[selection->anchor] & 0xc0) == 0x80 ||
+            ((unsigned char)box->text[selection->cursor] & 0xc0) == 0x80)
+            return -EINVAL;
+        box->anchor = (size_t)selection->anchor;
+        box->cursor = (size_t)selection->cursor;
+        redraw_text_input_box(box, true);
+    }
+    else
+        *selection = {sizeof(*selection), XCLIP_ABI_VERSION, box->anchor, box->cursor};
+    return 0;
+}
+
+int64_t text_input_box_flags(SHEET *sheet, uint64_t id, uint32_t flags)
+{
+    text_input_box_regt_p box = find_text_input_box_by_id(id);
+    if (!box || box->obj_sheet != sheet) return -ENOENT;
+    if (flags & ~(XTEXT_READ_ONLY | XTEXT_PASSWORD)) return -EINVAL;
+    box->flags = flags;
+    redraw_text_input_box(box, true);
+    return 0;
 }
 
 void put_text_input_box_theme(WINDOWLS *windowls, int x, int y)
@@ -367,7 +550,12 @@ void put_text_input_box_theme(WINDOWLS *windowls, int x, int y, uint32_t width)
 uint64_t text_input_box_ime_context(SHEET *sheet, int *x, int *y)
 {
     if (!active_text_input_box || active_text_input_box->obj_sheet != sheet) return 0;
-    *x = active_text_input_box->cursor_x;
-    *y = active_text_input_box->y2 + 4;
+    if (x) *x = active_text_input_box->cursor_x;
+    if (y) *y = active_text_input_box->y2 + 4;
     return active_text_input_box->id;
+}
+
+uint32_t text_input_box_context_flags(SHEET *sheet)
+{
+    return active_text_input_box && active_text_input_box->obj_sheet == sheet ? active_text_input_box->flags : 0;
 }

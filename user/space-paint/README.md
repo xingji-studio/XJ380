@@ -23,7 +23,7 @@ image viewer remains the default image-opening application.
 - Pencil, round brush, eraser, contiguous exact-color flood fill and eyedropper.
 - Line, rectangle and ellipse with outline, fill, or outline plus fill.
 - Primary and secondary colors, 24 swatches, hexadecimal RGB input and color swap.
-- Rectangular selection, move, in-app copy/cut/paste, delete and crop.
+- Rectangular selection, move, system clipboard copy/cut/paste, delete and crop.
 - Canvas size changes (top-left anchored, new area uses the secondary color),
   nearest-neighbor image resizing, 90-degree rotation and horizontal/vertical flips.
 - Zoom from 25% to 800%, fit, actual size, scrollbars and canvas panning.
@@ -104,9 +104,9 @@ XAPI's POSIX descriptors. LodePNG copyright and license are in
 Use **File > Exit** to receive the unsaved-change prompt. The native window
 frame's close button currently destroys a window and its last task directly;
 XAPI has no cancellable close notification. SpacePaint does not change that
-kernel/window-manager behavior. The clipboard is private to one SpacePaint
-instance. Text rendering into the image, IME text editing, freeform selections
-and a cross-application image clipboard are reserved for later work.
+kernel/window-manager behavior. The system clipboard transfers RGBA selections between SpacePaint instances and
+the screenshot tool through MSG_PASTE snapshots. Text rendering into the image,
+IME text editing and freeform selections are reserved for later work.
 
 ## Verification
 

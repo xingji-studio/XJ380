@@ -31,6 +31,30 @@
 
 bool winRD_lock = false;
 
+struct TextControlGuard
+{
+    TextControlGuard()
+    {
+        window_lifetime_lock();
+    }
+    ~TextControlGuard()
+    {
+        window_lifetime_unlock();
+    }
+};
+
+static bool xapi_owns_text_control(uint64_t id)
+{
+    tcb_t task = get_current_task();
+    if (!task || !xwmii) return false;
+    XTextSelection selection;
+    for (WINDOWLS *window = xwmii->start; window; window = window->next)
+        if (window->w_task && window->w_task->parent_group == task->parent_group &&
+            text_input_box_selection(window->w_sheet, id, &selection, false) == 0)
+            return true;
+    return false;
+}
+
 static WINDOW_HANDLE *xapi_get_window_handle(uint64_t handle)
 {
     if (window_paint_is_handle(handle)) return window_paint_resolve(handle);
@@ -1153,6 +1177,18 @@ void do_xapi_SetScrollBarPosition(uint64_t handle, uint64_t CRLid, uint64_t posi
 
 uint64_t do_xapi_PutTextInputBox(uint64_t handle, uint64_t x, uint64_t y, uint64_t width, uint64_t text)
 {
+    TextControlGuard guard;
+    tcb_t            task  = get_current_task();
+    bool             owned = false;
+    if (task && xwmii)
+        for (WINDOWLS *window = xwmii->start; window; window = window->next)
+            if (window->ime_user_handle == handle && window->w_task &&
+                window->w_task->parent_group == task->parent_group)
+            {
+                owned = true;
+                break;
+            }
+    if (!owned) return 0;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return 0;
 
@@ -1181,6 +1217,8 @@ uint64_t do_xapi_PutTextInputBox(uint64_t handle, uint64_t x, uint64_t y, uint64
 
 uint64_t do_xapi_GetTextInputBox(uint64_t id, uint64_t text)
 {
+    TextControlGuard guard;
+    if (!xapi_owns_text_control(id)) return false;
     if (id == 0 || text == 0) return false;
 
     char buffer[TEXT_INPUT_BOX_MAX + 1];
@@ -1193,6 +1231,8 @@ uint64_t do_xapi_GetTextInputBox(uint64_t id, uint64_t text)
 
 uint64_t do_xapi_DeleteTextInputBox(uint64_t id)
 {
+    TextControlGuard guard;
+    if (!xapi_owns_text_control(id)) return false;
     if (id == 0) return false;
     return unregister_text_input_box_component(id);
 }

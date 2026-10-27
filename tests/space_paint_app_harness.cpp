@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <map>
 
 // Include the real callback and queue as well as testing the GUI controller.
 #define main space_paint_application_entry
@@ -21,6 +22,60 @@ static UINT32             image_width = 20, image_height = 12;
 static bool               decode_ok = true, flood_dialog_queue = false;
 static std::string        dialog_path, dialog_initial_path, last_title;
 static std::vector<Pixel> screen;
+static std::vector<unsigned char>                     shared_clipboard;
+static std::map<XClipU64, std::vector<unsigned char>> paste_tickets;
+static std::map<XClipU64, XClipU64> paste_windows;
+static XClipU64                                       last_paste;
+static bool                                           clipboard_failed;
+
+extern "C" XClipResult xapi_ClipboardAttach(XClipU64, XClipU32, XClipU32)
+{
+    return 0;
+}
+extern "C" XClipResult xapi_ClipboardSetData(const XClipOffer *offer)
+{
+    if (clipboard_failed) return -1;
+    const auto &data  = offer->entries[0];
+    const auto *bytes = reinterpret_cast<const unsigned char *>(data.data);
+    shared_clipboard.assign(bytes, bytes + data.bytes);
+    return 1;
+}
+extern "C" XClipResult xapi_ClipboardQuery(XClipInfo *info)
+{
+    if (shared_clipboard.empty()) return -1;
+    *info            = {};
+    info->count      = 1;
+    info->entries[0] = {XCLIP_RGBA8, 0, shared_clipboard.size()};
+    return 0;
+}
+extern "C" XClipResult xapi_RequestPaste(XClipU64 window, XClipU64)
+{
+    if (shared_clipboard.empty()) return -1;
+    paste_tickets[++last_paste] = shared_clipboard;
+    paste_windows[last_paste] = window;
+    return last_paste;
+}
+extern "C" XClipResult xapi_GetPasteInfo(XClipU64 id, XClipInfo *info)
+{
+    if (!paste_tickets.count(id)) return -1;
+    *info            = {};
+    info->window = paste_windows[id];
+    info->count      = 1;
+    info->entries[0] = {XCLIP_RGBA8, 0, paste_tickets[id].size()};
+    return 0;
+}
+extern "C" XClipResult xapi_ReadPaste(XClipU64 id, XClipU32, void *buffer, XClipU64 capacity)
+{
+    if (!paste_tickets.count(id) || capacity < paste_tickets[id].size()) return -1;
+    memcpy(buffer, paste_tickets[id].data(), paste_tickets[id].size());
+    return paste_tickets[id].size();
+}
+extern "C" XClipResult xapi_FinishPaste(XClipU64 id, XClipU32)
+{
+    paste_tickets.erase(id);
+    paste_windows.erase(id);
+    return 0;
+}
 
 void xapi_CreateWindow(HDLE *handle, XWINDOW *)
 {
@@ -197,6 +252,7 @@ static void drawing_selection_tests()
     app.command(CMD_UNDO);
     assert(pixels(app.canvas) == before_move);
     app.command(CMD_PASTE);
+    app.message(MSG_PASTE, last_paste, 0);
     assert(!app.selection.empty() && app.tool == SELECT);
     app.command(CMD_CROP);
     assert(app.canvas.width == 21 && app.canvas.height == 21);

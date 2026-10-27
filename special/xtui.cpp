@@ -1,5 +1,6 @@
 #include <highlight_notice.h>
 #include <input_method.h>
+#include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -244,6 +245,7 @@ uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password)
     if (ret == 0 && current_user != NULL)
     {
         highlight_notice_reset_session();
+        clipboard_reset_session();
         migrate_user_settings_after_login(current_user->name);
         user_session_set_ready(true);
     }
@@ -269,6 +271,7 @@ uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password)
     if (ret == 0 && current_user != NULL)
     {
         highlight_notice_reset_session();
+        clipboard_reset_session();
         migrate_user_settings_after_login(current_user->name);
         user_session_set_ready(true);
     }

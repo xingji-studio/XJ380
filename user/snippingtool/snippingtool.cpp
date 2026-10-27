@@ -211,6 +211,27 @@ static void finish_capture(bool full_screen = false)
     xapi_GetTimeX(&tm);
     bool has_path = make_capture_path(path, sizeof(path), desktop, &tm);
     bool success  = has_path && write_bmp(path, x1, y1, x2, y2);
+    // Persist the selected pixels independently of this short-lived process.
+    UINT32 width = (UINT32)(x2 - x1 + 1), height = (UINT32)(y2 - y1 + 1);
+    UINT64 bytes = sizeof(XClipImage) + (UINT64)width * height * sizeof(XCOLORA);
+    if (g_capture != NULL && (UINT64)width * height <= 8388608)
+    {
+        XClipImage *image = (XClipImage *)malloc((size_t)bytes);
+        if (image)
+        {
+            *image = {sizeof(*image), XCLIP_ABI_VERSION, width, height, width * 4, 0};
+            for (UINT32 row = 0; row < height; ++row)
+                memcpy((char *)(image + 1) + (UINT64)row * image->stride,
+                       g_capture + (UINT64)(y1 + row) * g_screen_width + x1, image->stride);
+            XClipOffer offer = {};
+            offer.size       = sizeof(offer);
+            offer.version    = XCLIP_ABI_VERSION;
+            offer.count      = 1;
+            offer.entries[0] = {XCLIP_RGBA8, 0, (XClipU64)image, bytes};
+            xapi_ClipboardSetData(&offer);
+            free(image);
+        }
+    }
     if (g_window != 0) xapi_CloseWindow(g_window);
     send_capture_notification(success, has_path ? path : "");
     exit(success ? 0 : 1);

@@ -1,4 +1,5 @@
 #pragma once
+#include "xclipboard.h"
 
 #include "./stdint.h"
 #include "./krlibc.h"

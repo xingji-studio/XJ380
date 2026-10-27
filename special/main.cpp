@@ -45,6 +45,7 @@
 #include <hda/vsound.h>
 #include <hda/hda.h>
 #include <installer_mode.h>
+#include <clipboard.h>
 
 const FrameBufferConfig *fbc_addr;
 
@@ -162,6 +163,7 @@ extern "C" void OpenXJ380Socket_UnregisterProcessExitHook(OpenXJ380ProcessExitHo
 
 extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
 {
+    if (process != NULL) clipboard_process_exit((pcb_t)process);
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
     if (hook != NULL && process != NULL) hook(process);
 }

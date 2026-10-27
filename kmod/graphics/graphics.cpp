@@ -2,6 +2,7 @@
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 #include <input_method.h>
+#include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
@@ -203,6 +204,9 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     {
     case XAPI_WINDOW_PAINT:
         regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+        break;
+    case XAPI_CLIPBOARD_GUI:
+        regs->rax = (uint64_t)graphics_clipboard_syscall(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
         break;
     case XAPI_ANIMATION_START:
         regs->rax = (uint64_t)graphics_animation_start_user(regs->rdi, regs->rsi);

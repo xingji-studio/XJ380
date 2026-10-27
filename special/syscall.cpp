@@ -24,6 +24,7 @@
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
 #include <task/poll.h>
+#include <clipboard.h>
 
 extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
                                    uint64_t out_path, uint64_t out_size);
@@ -658,6 +659,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_FORK: regs->rax = (uint64_t)process_fork(regs, false, 0); break;
     case XAPI_EXECVE:
         regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
+        break;
+    case XAPI_CLIPBOARD:
+        regs->rax = (uint64_t)clipboard_syscall(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
+    case XAPI_CLIPBOARD_GUI:
+        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_HIGHLIGHT_NOTICE:
         regs->rax = (uint64_t)highlight_notice_post_user(regs->rdi, regs->rsi);

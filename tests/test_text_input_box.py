@@ -23,8 +23,10 @@ class TextInputBoxTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text)
 
-            for name in ("ime_utf8.h", "graphics/components/text_input_box.h"):
+            for name in ("ime_utf8.h", "xime.h", "xclipboard.h", "graphics/components/text_input_box.h"):
                 stub(name, (ROOT / "include" / name).read_text())
+            stub("clipboard.h", "#pragma once\n#include <xclipboard.h>\n"
+                 "XClipResult clipboard_set_text(const char *, uint64_t);\n")
             stub("graphics/sheet.h", """
 #pragma once
 #include <cstddef>
@@ -41,7 +43,7 @@ void draw_line(SHEET_INFO *, SHEET *, int, int, int, int, const SHEET_BUFFER &);
 void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
 """)
             stub("graphics/window/window.h", "#pragma once\nstruct WINDOWLS { SHEET *w_sheet; };\n")
-            stub("global_color.h", "#pragma once\nenum { BGRAY, WIN_BLUE, WHITE, BLACK };\n")
+            stub("global_color.h", "#pragma once\nenum { BGRAY, WIN_BLUE, WHITE, BLACK, SKY_BLUE };\n")
             stub("krlibc.h", "#include <cstdlib>\n#include <cstring>\n")
             keyboard = (ROOT / "include/ps2/keyboard.h").read_text()
             keys = re.search(r"enum special_key_code\s*\{.*?\};", keyboard, re.S).group(0)

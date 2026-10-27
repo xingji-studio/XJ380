@@ -27,6 +27,7 @@
 #include <dlinker.h>
 #include <power.h>
 #include <cpu/lock.h>
+#include <graphics/clipboard.h>
 
 mouse_dec ms_dec;
 int       mouse_x = 0;
@@ -1052,6 +1053,7 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
 static void process_left_button_press(int x, int y)
 {
     process_left_button_down(x, y);
+    graphics_clipboard_pointer(0, x, y);
     ms_dec.left_press_window = NULL;
 
     g_desktop_left_pressed = desktop_mouse_area_at(x, y);
@@ -1169,6 +1171,7 @@ extern BOOT_CONFIG *EFI_BC;
 // clears it before freeing a window, just like the existing release owner.
 static void send_window_left_release(int x, int y)
 {
+    graphics_clipboard_pointer(2, x, y);
     WINDOWLSP window = ms_dec.left_press_window;
     ms_dec.left_press_window = NULL;
     if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL) return;
@@ -1192,6 +1195,7 @@ void process_mouse_button()
     if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
     bool button_changed = pending_down != 0 || pending_up != 0 || ms_dec.btn != ms_dec.last_btn;
     bool mouse_moved = tbx != ms_dec.last_mouse_x || tby != ms_dec.last_mouse_y;
+    if (mouse_moved && ms_dec.left) graphics_clipboard_pointer(1, tbx, tby);
     bool left_down_after_up = (pending_down & 0x01) && (pending_up & 0x01) && (ms_dec.btn & 0x01);
     bool right_down_after_up = (pending_down & 0x02) && (pending_up & 0x02) && (ms_dec.btn & 0x02);
     bool center_down_after_up = (pending_down & 0x04) && (pending_up & 0x04) && (ms_dec.btn & 0x04);
@@ -1293,8 +1297,11 @@ void process_mouse_button()
                                                              tby - current_window->w_sheet->by);
                 process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
                                                tby - current_window->w_sheet->by);
-                process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                   tby - current_window->w_sheet->by);
+                window_lifetime_lock();
+                if (window_contains(xwmii, current_window))
+                    process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                                                       tby - current_window->w_sheet->by);
+                window_lifetime_unlock();
             }
             if (current_window->type == XWIN_NORMAL &&
                 tbx > current_window->w_sheet->bx + current_window->w_sheet->width - 12 - 21 &&

@@ -385,7 +385,33 @@ void App::copy_selection(bool cut)
         set_status("内存不足", "Not enough memory");
         return;
     }
-    set_status("已复制到 SpacePaint 内部剪贴板", "Copied to the SpacePaint clipboard");
+    size_t      bytes = sizeof(XClipImage) + (size_t)clipboard.width * clipboard.height * sizeof(Pixel);
+    XClipImage *image = (XClipImage *)malloc(bytes);
+    if (!image)
+    {
+        set_status("内存不足", "Not enough memory");
+        return;
+    }
+    *image = {sizeof(*image),
+              XCLIP_ABI_VERSION,
+              (XClipU32)clipboard.width,
+              (XClipU32)clipboard.height,
+              (XClipU32)clipboard.width * 4,
+              0};
+    memcpy(image + 1, clipboard.pixels, bytes - sizeof(*image));
+    XClipOffer offer   = {};
+    offer.size         = sizeof(offer);
+    offer.version      = XCLIP_ABI_VERSION;
+    offer.count        = 1;
+    offer.entries[0]   = {XCLIP_RGBA8, 0, (XClipU64)image, bytes};
+    XClipResult result = xapi_ClipboardSetData(&offer);
+    free(image);
+    if (result < 0)
+    {
+        set_status("复制失败，原图未更改", "Copy failed; image was preserved");
+        return;
+    }
+    set_status("已复制到系统剪贴板", "Copied to the system clipboard");
     if (cut) delete_selection();
 }
 
@@ -399,7 +425,37 @@ void App::delete_selection()
 
 void App::paste()
 {
-    if (!clipboard.pixels || !begin_edit()) return;
+    if (xapi_RequestPaste(window, 0) < 0) set_status("剪贴板中没有可粘贴的图像", "The clipboard has no image to paste");
+}
+
+void App::receive_paste(UINT64 paste_id)
+{
+    XClipInfo info;
+    if (modal != MODAL_NONE || drag != DRAG_NONE || xapi_GetPasteInfo(paste_id, &info) < 0 || info.window != window)
+    {
+        xapi_FinishPaste(paste_id, 0);
+        return;
+    }
+    XClipU64 bytes = 0;
+    for (unsigned i = 0; i < info.count; ++i)
+        if (info.entries[i].format == XCLIP_RGBA8) bytes = info.entries[i].bytes;
+    if (bytes < sizeof(XClipImage) || bytes > sizeof(XClipImage) + (XClipU64)MAX_PIXELS * 4)
+    {
+        xapi_FinishPaste(paste_id, 0);
+        return;
+    }
+    XClipImage *image = (XClipImage *)malloc((size_t)bytes);
+    Canvas      imported;
+    bool        loaded = image && xapi_ReadPaste(paste_id, XCLIP_RGBA8, image, bytes) == (XClipResult)bytes &&
+                  image->size == sizeof(*image) && image->version == XCLIP_ABI_VERSION &&
+                  Canvas::valid_size(image->width, image->height) && image->stride == image->width * 4 &&
+                  bytes == sizeof(*image) + (XClipU64)image->stride * image->height &&
+                  imported.create(image->width, image->height);
+    if (loaded) memcpy(imported.pixels, image + 1, (size_t)bytes - sizeof(*image));
+    free(image);
+    xapi_FinishPaste(paste_id, 0);
+    if (!loaded || !begin_edit()) return;
+    imported.swap(clipboard);
     Point p = view.image_point(canvas, view.area.x + 16, view.area.y + 16);
     p.x     = clamp(p.x, 0, maximum(0, canvas.width - clipboard.width));
     p.y     = clamp(p.y, 0, maximum(0, canvas.height - clipboard.height));
@@ -888,6 +944,23 @@ void App::message(UINT64 type, UINT64 high, UINT64 low)
     int x = (int)(INT64)high, y = (int)(INT64)low;
     switch (type)
     {
+    case MSG_PASTE: receive_paste(high); break;
+    case MSG_EDIT: {
+        XClipInfo request;
+        if (xapi_GetPasteInfo(low, &request) < 0 || request.window != window)
+        {
+            xapi_FinishPaste(low, 0);
+            break;
+        }
+        if (high == XCLIP_EDIT_COPY)
+            command(CMD_COPY);
+        else if (high == XCLIP_EDIT_CUT)
+            command(CMD_CUT);
+        else if (high == XCLIP_EDIT_SELECT_ALL)
+            command(CMD_SELECT_ALL);
+        xapi_FinishPaste(low, 0);
+        break;
+    }
     case MSG_KEYDOWN:
         if (low == XKEY_CTRL)
             ctrl = true;

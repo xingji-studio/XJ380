@@ -40,6 +40,7 @@ class SpacePaintTests(unittest.TestCase):
     def test_gui_input_dialogs_selection_and_message_queue(self):
         with tempfile.TemporaryDirectory(prefix="xj380-space-paint-app-") as directory:
             tmp = Path(directory)
+            (tmp / "xclipboard.h").write_text((ROOT / "include/xclipboard.h").read_text())
             messages = (ROOT / "user/xapi/include/libsys.h").read_text()
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
             keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]

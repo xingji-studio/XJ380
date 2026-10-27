@@ -10,6 +10,15 @@ SHEET_INFO       *sht_img = &sheet_info;
 static SHEET      sheet = {100, 200}, other_sheet = {300, 400};
 static std::string rendered;
 static int         caret_x, refreshes;
+static std::string clipboard_text;
+static bool        fail_copy;
+
+XClipResult clipboard_set_text(const char *text, uint64_t bytes)
+{
+    if (fail_copy) return -ENOMEM;
+    clipboard_text.assign(text, bytes);
+    return 1;
+}
 
 uint32_t getBX(SHEET_INFO *, SHEET *target)
 {
@@ -242,5 +251,39 @@ int main()
     editing();
     limits();
     mixed_navigation();
+    uint64_t id = register_text_input_box_components(&sheet, 20, 30, 180, "a中😀z");
+    assert(process_text_input_box_key_event(&sheet, MSG_KEYDOWN, KEY_LEFT, XIME_MOD_SHIFT));
+    assert(process_text_input_box_key_event(&sheet, MSG_KEYDOWN, KEY_LEFT, XIME_MOD_SHIFT));
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_COPY, false) > 0 && clipboard_text == "😀z");
+    fail_copy = true;
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_CUT, false) == -ENOMEM);
+    expect("a中😀z", 4);
+    fail_copy = false;
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_CUT, false) > 0);
+    expect("a中", 4);
+    assert(text_input_box_paste(&sheet, id, "文\r\n字\t", 9) == 0);
+    expect("a中文 字 ", 12);
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_SELECT_ALL, false) == 0);
+    std::string too_long(256, 'a');
+    assert(text_input_box_paste(&sheet, id, too_long.data(), too_long.size()) == -ENOSPC);
+    assert(active_text_input_box->anchor == 0 && active_text_input_box->cursor == 12);
+    assert(text_input_box_flags(&sheet, id, XTEXT_READ_ONLY) == 0);
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_CUT, false) == -EROFS);
+    assert(text_input_box_paste(&sheet, id, "x", 1) == -EROFS);
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_COPY, true) == -EACCES);
+    assert(text_input_box_flags(&sheet, id, 0) == 0);
+    XTextSelection invalid = {sizeof(invalid), XCLIP_ABI_VERSION, 2, 3};
+    assert(text_input_box_selection(&sheet, id, &invalid, true) == -EINVAL);
+    assert(text_input_box_pointer(&sheet, 0, 26, 35));
+    assert(text_input_box_pointer(&sheet, 1, 44, 35));
+    assert(text_input_box_pointer(&sheet, 2, 44, 35));
+    assert(active_text_input_box->anchor == 0 && active_text_input_box->cursor == 4);
+    process_text_input_box_click_event(&sheet, 44, 35);
+    assert(active_text_input_box->anchor == 0 && active_text_input_box->cursor == 4);
+    assert(text_input_box_flags(&sheet, id, XTEXT_PASSWORD) == 0);
+    assert(text_input_box_context_flags(&sheet) == XTEXT_PASSWORD);
+    assert(!rendered.empty() && rendered.find_first_not_of('*') == std::string::npos);
+    assert(text_input_box_edit(&sheet, XCLIP_EDIT_COPY, false) == -EACCES);
+    unregister_text_input_box_components(&sheet);
     puts("Text input navigation, UTF-8 editing, focus and viewport tests passed");
 }

@@ -75,7 +75,14 @@ static bool enabled(const App &app, int id)
     if (id == CMD_REDO) return app.history.can_redo();
     if (id == CMD_CROP || id == CMD_CUT || id == CMD_COPY || id == CMD_DELETE || id == CMD_DESELECT)
         return !app.selection.empty();
-    if (id == CMD_PASTE) return app.clipboard.pixels != NULL;
+    if (id == CMD_PASTE)
+    {
+        XClipInfo info;
+        if (xapi_ClipboardQuery(&info) == 0)
+            for (unsigned i = 0; i < info.count; ++i)
+                if (info.entries[i].format == XCLIP_RGBA8) return true;
+        return false;
+    }
     return true;
 }
 

@@ -248,6 +248,19 @@ static void xapi_RefreshWindow(HDLE) {}
 static void xapi_Sleep(int) { ++sleeps; }
 static void xapi_CreateWindow(HDLE *handle, XWINDOW *) { *handle = 1; ++windows; }
 static void SetMsgPrcor(HDLE, void (*)(UINT64, UINT64, UINT64)) {}
+#include <xclipboard.h>
+static int clipboard_copies;
+extern "C" XClipResult xapi_ClipboardSetData(const XClipOffer *offer)
+{
+    assert(offer->count == 1 && offer->entries[0].format == XCLIP_RGBA8);
+    const XClipImage *image = (const XClipImage *)offer->entries[0].data;
+    assert(image->width && image->height && image->stride == image->width * 4);
+    assert(offer->entries[0].bytes == sizeof(*image) + (UINT64)image->stride * image->height);
+    const XCOLORA *pixels = (const XCOLORA *)(image + 1);
+    assert(pixels[0].Red == 1 && pixels[0].Green == 11 && pixels[0].Blue == 21);
+    ++clipboard_copies;
+    return 1;
+}
 """
         i18n = '#pragma once\nstatic char *xj380_tr(const char *zh, const char *) { return const_cast<char *>(zh); }\n'
         source = r"""
@@ -329,10 +342,12 @@ int main()
     try { snippingtool_MessagePrcor(MSG_KEYDOWN, 0, XKEY_ENTER); assert(false); }
     catch (const CapturedExit &) {}
     assert(closes == 2 && notifications == 3);
+    assert(clipboard_copies == 3);
     reset_capture();
 }
 """
-        self.run_harness(source, {"x3api.h": api, "xj380_i18n.h": i18n})
+        self.run_harness(source, {"x3api.h": api, "xj380_i18n.h": i18n,
+                                  "xclipboard.h": (ROOT / "include/xclipboard.h").read_text()})
 
 
 if __name__ == "__main__":

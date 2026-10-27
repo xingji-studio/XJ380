@@ -1,11 +1,9 @@
 #include "browser_fetch.h"
 #include "browser_image_decode.h"
 #include "browser_platform.h"
-
 #include <litehtml.h>
 #include <litehtml/url.h>
 #include "../../include/xapi_json.h"
-
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -18,8 +16,8 @@
 #include <vector>
 #include "../xapi/include/ime_utf8.h"
 #include "../xapi/include/xime.h"
-
 #include "../../include/user/settings.h"
+#include "../xapi/include/xclipboard.h"
 
 namespace
 {
@@ -40,6 +38,11 @@ constexpr int BROWSER_SCROLLBAR_MIN_THUMB = 32;
 constexpr int BROWSER_SCROLL_STEP = 48;
 constexpr int BROWSER_TEXT_LINE_HEIGHT = 20;
 constexpr unsigned char BROWSER_KEY_F3 = 139;
+constexpr unsigned char BROWSER_KEY_SHIFT           = 133;
+constexpr unsigned char BROWSER_KEY_HOME            = 151;
+constexpr unsigned char BROWSER_KEY_LEFT            = 154;
+constexpr unsigned char BROWSER_KEY_RIGHT           = 155;
+constexpr unsigned char BROWSER_KEY_END             = 156;
 constexpr bool BROWSER_ENABLE_LITEHTML = true;
 constexpr const char *BROWSER_USER_CSS =
     "table{font-size:12px;line-height:16px;border-collapse:collapse;}"
@@ -1144,9 +1147,12 @@ private:
     char                   url_input_[512] {};
     int                    input_len_ = 0;
     int                    input_cursor_ = 0;
+    int                         input_anchor_ = 0;
+    bool                        shift_down_   = false;
     char                   find_input_[128] {};
     int                    find_len_ = 0;
     int                    find_cursor_ = 0;
+    int                         find_anchor_      = 0;
     int                    find_match_index_ = -1;
     int                    find_match_count_ = 0;
     char                   status_[128] {};
@@ -1203,6 +1209,7 @@ private:
     void focus_url(bool select_all);
     void focus_find(bool select_all);
     void insert_char(uint64_t packed);
+    bool                      replace_input(const char *text, size_t bytes);
     void backspace_input();
     void update_find_matches();
     void find_next(int direction);
@@ -1939,7 +1946,7 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
     pending_url_ = url;
     std::snprintf(url_input_, sizeof(url_input_), "%s", url.c_str());
     input_len_ = static_cast<int>(std::strlen(url_input_));
-    input_cursor_ = input_len_;
+    input_cursor_ = input_anchor_ = input_len_;
     load_pending_ = true;
     invalidate_header();
 }
@@ -2181,11 +2188,8 @@ void BrowserApp::update_ime_context()
 void BrowserApp::focus_url(bool select_all)
 {
     input_mode_ = BrowserInputMode::Url;
-    if (select_all) {
-        input_len_ = 0;
-        url_input_[0] = '\0';
-    }
     input_cursor_ = input_len_;
+    input_anchor_  = select_all ? 0 : input_cursor_;
     startup_guard_ = false;
     invalidate_header();
 }
@@ -2193,53 +2197,46 @@ void BrowserApp::focus_url(bool select_all)
 void BrowserApp::focus_find(bool select_all)
 {
     input_mode_ = BrowserInputMode::Find;
-    if (select_all) {
-        find_len_ = 0;
-        find_input_[0] = '\0';
-        find_match_index_ = -1;
-        find_match_count_ = 0;
-    }
     find_cursor_ = find_len_;
+    find_anchor_   = select_all ? 0 : find_cursor_;
     startup_guard_ = false;
     invalidate_header();
+}
+
+bool BrowserApp::replace_input(const char *text, size_t bytes)
+{
+    const bool url      = input_mode_ == BrowserInputMode::Url;
+    char      *buffer   = url ? url_input_ : find_input_;
+    int       &length   = url ? input_len_ : find_len_;
+    int       &cursor   = url ? input_cursor_ : find_cursor_;
+    int       &anchor   = url ? input_anchor_ : find_anchor_;
+    size_t     capacity = url ? sizeof(url_input_) : sizeof(find_input_);
+    int        start = std::min(anchor, cursor), end = std::max(anchor, cursor);
+    if (length - (end - start) + bytes >= capacity) return false;
+    memmove(buffer + start + bytes, buffer + end, length - end + 1);
+    if (bytes) memcpy(buffer + start, text, bytes);
+    length += static_cast<int>(bytes) - (end - start);
+    cursor = anchor = start + static_cast<int>(bytes);
+    if (!url) update_find_matches();
+    invalidate_header();
+    return true;
 }
 
 void BrowserApp::insert_char(uint64_t packed)
 {
     char bytes[8] = {}; memcpy(bytes, &packed, sizeof(packed));
     size_t count = ime_utf8_scalar_bytes(bytes, 4);
-    if (!count || (unsigned char)bytes[0] < ' ') return;
-    char *buffer = input_mode_ == BrowserInputMode::Url ? url_input_ : find_input_;
-    int &length = input_mode_ == BrowserInputMode::Url ? input_len_ : find_len_;
-    int &cursor = input_mode_ == BrowserInputMode::Url ? input_cursor_ : find_cursor_;
-    const size_t capacity = input_mode_ == BrowserInputMode::Url ? sizeof(url_input_) : sizeof(find_input_);
-    if ((size_t)length + count >= capacity) return;
-    memmove(buffer + cursor + count, buffer + cursor, length - cursor + 1);
-    memcpy(buffer + cursor, bytes, count);
-    cursor += (int)count; length += (int)count;
-    if (input_mode_ == BrowserInputMode::Find) update_find_matches();
-    invalidate_header();
+    if (count && static_cast<unsigned char>(bytes[0]) >= ' ') replace_input(bytes, count);
 }
 
 void BrowserApp::backspace_input()
 {
-    char *buffer = input_mode_ == BrowserInputMode::Url ? url_input_ : find_input_;
-    int &length = input_mode_ == BrowserInputMode::Url ? input_len_ : find_len_;
-    int &cursor = input_mode_ == BrowserInputMode::Url ? input_cursor_ : find_cursor_;
-
-    if (cursor <= 0 || length <= 0) {
-        return;
-    }
-
-    int previous = (int)ime_utf8_previous(buffer, cursor);
-    memmove(buffer + previous, buffer + cursor, length - cursor + 1);
-    length -= cursor - previous;
-    cursor = previous;
-
-    if (input_mode_ == BrowserInputMode::Find) {
-        update_find_matches();
-    }
-    invalidate_header();
+    const bool url    = input_mode_ == BrowserInputMode::Url;
+    char      *buffer = url ? url_input_ : find_input_;
+    int       &cursor = url ? input_cursor_ : find_cursor_;
+    int       &anchor = url ? input_anchor_ : find_anchor_;
+    if (anchor == cursor && cursor > 0) anchor = static_cast<int>(ime_utf8_previous(buffer, cursor));
+    if (anchor != cursor) replace_input(nullptr, 0);
 }
 
 void BrowserApp::update_find_matches()
@@ -2473,6 +2470,87 @@ void BrowserApp::process_pointer_click(int x, int y)
 void BrowserApp::handle_message(unsigned long long type, unsigned long long hData, unsigned long long lData)
 {
     switch (type) {
+    case MSG_PASTE: {
+        char              text[sizeof(url_input_)];
+        const XClipResult bytes = xapi_ReadPaste(hData, XCLIP_TEXT, text, sizeof(text) - 1);
+        XClipInfo         info;
+        if (bytes >= 0 && xapi_GetPasteInfo(hData, &info) == 0 && info.window == window_)
+        {
+            bool   valid = true;
+            size_t used  = 0;
+            for (XClipResult i = 0; i < bytes; ++i)
+            {
+                char ch = text[i];
+                if (ch == '\r' && i + 1 < bytes && text[i + 1] == '\n') ++i;
+                if (ch == '\r' || ch == '\n' || ch == '\t')
+                    ch = ' ';
+                else if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f)
+                    valid = false;
+                text[used++] = ch;
+            }
+            BrowserInputMode saved = input_mode_;
+            input_mode_            = info.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Url;
+            if (valid) replace_input(text, used);
+            input_mode_    = saved;
+            startup_guard_ = false;
+        }
+        xapi_FinishPaste(hData, 0);
+        break;
+    }
+    case MSG_EDIT: {
+        XClipInfo request;
+        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != window_)
+        {
+            xapi_FinishPaste(lData, 0);
+            break;
+        }
+        BrowserInputMode saved = input_mode_;
+        input_mode_            = request.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Url;
+        const bool url         = input_mode_ == BrowserInputMode::Url;
+        char      *buffer      = url ? url_input_ : find_input_;
+        int       &cursor      = url ? input_cursor_ : find_cursor_;
+        int       &anchor      = url ? input_anchor_ : find_anchor_;
+        const int  length      = url ? input_len_ : find_len_;
+        if (hData == XCLIP_EDIT_SELECT_ALL)
+        {
+            anchor = 0;
+            cursor = length;
+        }
+        else if (anchor != cursor)
+        {
+            int start = std::min(anchor, cursor), end = std::max(anchor, cursor);
+            if (xapi_ClipboardSetText(buffer + start, end - start) >= 0 && hData == XCLIP_EDIT_CUT)
+                replace_input(nullptr, 0);
+        }
+        invalidate_header();
+        input_mode_ = saved;
+        xapi_FinishPaste(lData, 0);
+        break;
+    }
+    case MSG_KEYDOWN:
+    case MSG_KEYUP: {
+        if (lData == BROWSER_KEY_SHIFT) shift_down_ = type == MSG_KEYDOWN;
+        if (type != MSG_KEYDOWN || (lData != BROWSER_KEY_LEFT && lData != BROWSER_KEY_RIGHT &&
+                                    lData != BROWSER_KEY_HOME && lData != BROWSER_KEY_END))
+            break;
+        const bool url    = input_mode_ == BrowserInputMode::Url;
+        char      *buffer = url ? url_input_ : find_input_;
+        int       &cursor = url ? input_cursor_ : find_cursor_;
+        int       &anchor = url ? input_anchor_ : find_anchor_;
+        const int  length = url ? input_len_ : find_len_;
+        if (lData == BROWSER_KEY_HOME) cursor = 0;
+        if (lData == BROWSER_KEY_END) cursor = length;
+        if (lData == BROWSER_KEY_LEFT)
+            cursor = !shift_down_ && anchor != cursor ? std::min(anchor, cursor)
+                                                      : static_cast<int>(ime_utf8_previous(buffer, cursor));
+        if (lData == BROWSER_KEY_RIGHT)
+            cursor = !shift_down_ && anchor != cursor
+                         ? std::max(anchor, cursor)
+                         : cursor + static_cast<int>(ime_utf8_scalar_bytes(buffer + cursor, length - cursor));
+        if (!shift_down_) anchor = cursor;
+        invalidate_header();
+        break;
+    }
     case MSG_CHAR:
         if (static_cast<unsigned char>(lData) >= ' ') {
             startup_guard_ = false;
@@ -2730,6 +2808,20 @@ void BrowserApp::render_header()
     const int find_text_width = find_right() - BROWSER_FIND_X - 16;
     const std::string visible_url = clipped_tail_for_width(url_input_, url_text_width);
     const std::string visible_find = clipped_tail_for_width(find_input_, find_text_width);
+    auto selection = [&](const char *text, int length, int anchor, int cursor, const std::string &visible, int left,
+                         int top, int height) {
+        int first = length - static_cast<int>(visible.size());
+        int start = std::max(first, std::min(anchor, cursor));
+        int end   = std::min(length, std::max(anchor, cursor));
+        if (start >= end) return;
+        int x1 = left + 8 + text_width_px(std::string(text + first, start - first), 10);
+        int x2 = left + 8 + text_width_px(std::string(text + first, end - first), 10);
+        xapi_DrawRect(window_, x1, top + 2, x2 - 1, top + height - 2, COLOR_HIGHLIGHT, true);
+    };
+    selection(url_input_, input_len_, input_anchor_, input_cursor_, visible_url, BROWSER_INPUT_X, BROWSER_INPUT_Y,
+              BROWSER_INPUT_HEIGHT);
+    selection(find_input_, find_len_, find_anchor_, find_cursor_, visible_find, BROWSER_FIND_X, BROWSER_FIND_Y,
+              BROWSER_FIND_HEIGHT);
     draw_input_text(BROWSER_INPUT_X + 8, BROWSER_INPUT_Y + 3, url_text_width, url_input_, COLOR_TEXT);
     draw_input_text(BROWSER_FIND_X + 8, BROWSER_FIND_Y + 1, find_text_width, find_input_, COLOR_TEXT);
 
@@ -2883,6 +2975,7 @@ int BrowserApp::run()
         }
     });
 
+    xapi_ClipboardAttach(window_, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_TEXT));
     update_ime_context();
     render();
 
