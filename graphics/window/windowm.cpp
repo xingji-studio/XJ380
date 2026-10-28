@@ -716,8 +716,9 @@ bool create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *
     register_task_dock(new_window);
     publish_window_node(xwmi, new_window, windowls);
 
+    // Activate the completed window before releasing its lifetime gate.
+    restore_and_focus_window(xwmi, sht, new_window);
     clear_window_creation_state(NULL);
-    flush_task_dock();
     return true;
 }
 
