@@ -178,6 +178,10 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("graphics/graphics/window/windowm.o", self.text)
         self.assertIn("graphics/driver/ps2/keyboard.o", self.text)
         self.assertIn("graphics/driver/ps2/mouse.o", self.text)
+        self.assertIn(
+            "build out/kmod/graphics/graphics/ime/platform.o: graphics_kmod_cxx graphics/ime/platform.cpp",
+            self.text,
+        )
 
     def test_product_xapi_is_outside_provider_clear_run(self) -> None:
         kernel_link = next(line for line in self.text.splitlines() if line.startswith("build out/kernel.krl:"))

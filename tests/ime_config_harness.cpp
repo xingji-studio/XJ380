@@ -1,7 +1,9 @@
 // Host-side fake VFS; the registry serialization and permission code under
-// test are the production kernel/ime_config.cpp, not a reimplementation.
+// test are the production kernel boundary and graphics/ime/platform.cpp.
 #include "ime_internal.h"
+#include <graphics/ime_platform.h>
 #include <cassert>
+#include <errno.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,9 +135,78 @@ static std::string disk(const char *path)
     return contents[nodes.at(path)];
 }
 
-int main()
+static ImeRegistry generic_registry;
+static int generic_load(ImeRegistry *out) { *out = generic_registry; return 0; }
+static int generic_save(const ImeRegistry *value) { generic_registry = *value; return 0; }
+static const ImeProviderPolicy generic_provider = {
+    "acme.compose", "/pkg/method/core.elf", "/pkg/method/preferences.elf", "/data/private/people", 128, 129
+};
+static const ImePathRule generic_paths[] = {
+    {"/registry/custom.json", IME_PATH_PRIVATE}, {"/pkg/method", IME_PATH_READ_ONLY},
+    {"/pkg/manager.elf", IME_PATH_READ_ONLY}, {"/data/private", IME_PATH_PRIVATE},
+    {"/people/*/secret", IME_PATH_PRIVATE},
+};
+static const ImePlatform generic_platform = {
+    sizeof(ImePlatform), 1, "/pkg/manager.elf", "/people/*/secret",
+    &generic_provider, 1, generic_paths, 5, generic_load, generic_save
+};
+
+static int generic_platform_test()
 {
     root.type = file_dir;
+    assert(!ime_platform());
+    ImeRegistry result = {};
+    assert(ime_config_load(&result) == -ENODEV);
+    auto invalid = generic_platform;
+    auto unprotected = generic_provider;
+    unprotected.settings = "/tmp/copied.elf";
+    invalid.providers = &unprotected;
+    assert(ime_install_platform(&invalid) == -EINVAL && !ime_platform());
+    unprotected = generic_provider;
+    unprotected.option_mask |= XIME_DATA_ASYNC;
+    assert(ime_install_platform(&invalid) == -EINVAL && !ime_platform());
+    assert(ime_install_platform(&generic_platform) == 0);
+    assert(ime_install_platform(&generic_platform) == 0);
+    invalid = generic_platform;
+    assert(ime_install_platform(&invalid) == -EBUSY);
+    assert(ime_provider("xingji.pinyin") == nullptr);
+    assert(ime_provider("acme.compose") == &generic_provider);
+    assert(ime_settings_provider("/tmp/copied.elf") == nullptr);
+    assert(ime_settings_provider(generic_provider.settings) == &generic_provider);
+    assert(!ime_vfs_access(nullptr, "/REGISTRY/CUSTOM.JSON", IME_FILE_READ));
+    assert(!ime_vfs_access(nullptr, "/data/private/new", IME_FILE_WRITE));
+    assert(ime_vfs_access(nullptr, "/data/private-extra/new", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/people/alice/secret/model", IME_FILE_READ));
+    assert(ime_vfs_access(nullptr, "/people/alice/other", IME_FILE_WRITE));
+    vfs_node data = {}, private_alias = {}, child = {};
+    data.name = (char *)"DATA~1"; data.parent = rootdir;
+    ime_vfs_resolved_name(&data, "data");
+    private_alias.name = (char *)"PRIVAT~1"; private_alias.parent = &data;
+    ime_vfs_resolved_name(&private_alias, "private");
+    child.name = (char *)"snapshot"; child.parent = &private_alias;
+    assert(!ime_vfs_access(&child, nullptr, IME_FILE_READ));
+    generic_registry.provisioned = true;
+    generic_registry.count = 1;
+    strcpy(generic_registry.active, generic_provider.id);
+    strcpy(generic_registry.entries[0].id, generic_provider.id);
+    strcpy(generic_registry.entries[0].name, "Example");
+    strcpy(generic_registry.entries[0].executable, generic_provider.executable);
+    assert(ime_config_load(&result) == 0 && !strcmp(result.active, generic_provider.id));
+    strcpy(generic_registry.entries[0].executable, "/tmp/forged.elf");
+    assert(ime_config_load(&result) == -EINVAL); // Reserved IDs cannot be rebound by stored metadata.
+    strcpy(generic_registry.entries[0].executable, generic_provider.executable);
+    puts("Generic platform policy, opaque identity, path aliases and immutable installation passed");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "--generic")) return generic_platform_test();
+    root.type = file_dir;
+    ImeRegistry absent = {};
+    assert(ime_config_load(&absent) == -ENODEV);
+    assert(xj380_ime_install_platform() == 0);
+    assert(xj380_ime_install_platform() == 0); // Resident policy installation is idempotent.
     assert(!ime_vfs_access(nullptr, "/settings.json", IME_FILE_READ));
     assert(!ime_vfs_access(nullptr, "/tmp/../SETTINGS.JSON", IME_FILE_WRITE));
     assert(!ime_vfs_access(nullptr, "/settings.json.ime-new", IME_FILE_READ));
@@ -212,5 +283,16 @@ int main()
     vfs_delete(vfs_open("/settings.json.ime-backup"));
     task.ime_config_depth--;
     assert(ime_config_load(&loaded) < 0); // Never silently overwrite unknown format.
+    seed("/settings.json", "{\"keep\":9007199254740993}");
+    seed("/apps/xingji-pinyin/inmeth_pinyin.elf", "ELF");
+    assert(ime_config_load(&loaded) == 0 && loaded.count == 1 && loaded.provisioned);
+    assert(!strcmp(loaded.active, "xingji.pinyin"));
+    loaded.active[0] = 0;
+    strcpy(loaded.entries[0].executable, "/apps/system/inmeth_pinyin.elf");
+    assert(ime_config_save(&loaded) == 0);
+    assert(ime_config_load(&loaded) == 0 && !loaded.active[0]);
+    assert(!strcmp(loaded.entries[0].executable, "/apps/xingji-pinyin/inmeth_pinyin.elf"));
+    assert(disk("/settings.json").find("9007199254740993") != std::string::npos);
     puts("Settings policy, preservation, journal and recovery tests passed");
+    return 0;
 }

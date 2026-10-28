@@ -83,7 +83,7 @@ int main() {
                 target = tmp / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text)
-            for name in ['input_method.h', 'xime.h', 'ime_utf8.h']:
+            for name in ['input_method.h', 'input_method_platform.h', 'xime.h', 'ime_utf8.h']:
                 shutil.copy(ROOT / 'OpenXJ380/include' / name, tmp / name)
             stub('task/pcb.h', r'''
 #pragma once
@@ -274,16 +274,19 @@ int vfs_resize(vfs_node_t, size_t);
 size_t vfs_read(vfs_node_t, void *, size_t, size_t);
 size_t vfs_write(vfs_node_t, void *, size_t, size_t);
 """)
+            stub('graphics/ime_platform.h', '#pragma once\nint xj380_ime_install_platform();\n')
             stub('krlibc.h', '#include <cctype>\n#include <cstdlib>\n#include <cstring>\n#include <cstdio>\n')
             stub('mm/alloc/alloc.h', '#include <cstdlib>\n')
-            for name in ['xime.h', 'ime_utf8.h', 'xapi_json.h']:
+            for name in ['xime.h', 'input_method_platform.h', 'ime_utf8.h', 'xapi_json.h']:
                 shutil.copy(ROOT / 'OpenXJ380/include' / name, tmp / name)
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                             '-I', str(tmp), '-I', str(ROOT / 'OpenXJ380/kernel'),
                             str(ROOT / 'tests/ime_config_harness.cpp'),
-                            str(ROOT / 'OpenXJ380/kernel/ime_config.cpp'), str(ROOT / 'OpenXJ380/lib/xapi_json.cpp'),
+                            str(ROOT / 'OpenXJ380/kernel/ime_config.cpp'), str(ROOT / 'graphics/ime/platform.cpp'),
+                            str(ROOT / 'OpenXJ380/lib/xapi_json.cpp'),
                             '-o', str(tmp / 'test')], check=True)
             subprocess.run([str(tmp / 'test')], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+            subprocess.run([str(tmp / 'test'), '--generic'], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
 
     def test_abi_numbers_and_copies(self):
         import re

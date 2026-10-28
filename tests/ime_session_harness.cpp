@@ -14,7 +14,23 @@ static tcb_t                 current = &application_task;
 static uint64_t              ticks   = 1;
 static ImeRegistry           saved;
 static bool                  fail_save;
-static bool                  installed_pinyin;
+static const char IME_PINYIN_ID[] = "xingji.pinyin";
+static const char IME_PINYIN_ENGINE[] = "/apps/xingji-pinyin/inmeth_pinyin.elf";
+static const char IME_PINYIN_SETTINGS[] = "/apps/xingji-pinyin/settings.elf";
+static const ImeProviderPolicy test_providers[] = {
+    {IME_PINYIN_ID, IME_PINYIN_ENGINE, IME_PINYIN_SETTINGS, NULL, 24, 17},
+    {"vendor.pinyin", "/apps/pinyin.elf", "/apps/vendor-settings.elf", NULL, 128, 129},
+};
+static const ImePlatform test_platform = {};
+const ImePlatform *ime_platform() { return &test_platform; }
+const ImeProviderPolicy *ime_provider(const char *id) {
+    for (const auto &p : test_providers) if (!strcmp(id, p.id)) return &p;
+    return nullptr;
+}
+const ImeProviderPolicy *ime_settings_provider(const char *executable) {
+    for (const auto &p : test_providers) if (executable && !strcmp(executable, p.settings)) return &p;
+    return nullptr;
+}
 bool                         ime_test_abandoned, ime_test_aborted;
 
 static UserInfo user = {"test-user"};
@@ -53,7 +69,7 @@ char *normalize_path(const char *path)
 }
 vfs_node_t vfs_open(const char *path)
 {
-    if (installed_pinyin && !strcmp(path, IME_PINYIN_ENGINE)) return (vfs_node_t)1;
+    (void)path;
     return nullptr;
 }
 int vfs_close(vfs_node_t)
@@ -470,10 +486,13 @@ int main()
     data.operation = XIME_DATA_INFO;
     assert(ime_user_authorize(&data, &identity) == -EPERM);
     settings.exe_path = (char *)IME_PINYIN_SETTINGS;
-    // Upgrade the known old executable without changing active selection.
-    strcpy(saved.entries[saved.count - 1].executable, "/apps/system/inmeth_pinyin.elf");
-    installed_pinyin = true; ime_test_abandoned = true;
-    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !strcmp(state.active, "vendor.pinyin"));
-    assert(!strcmp(saved.entries[saved.count - 1].executable, IME_PINYIN_ENGINE));
+    // A second provider gets exactly the same generic own-settings authority.
+    settings.exe_path = (char *)"/apps/vendor-settings.elf";
+    ime_process_loaded(&settings);
+    assert(settings.ime_role == 3);
+    data.id[0] = 0;
+    assert(ime_user_authorize(&data, &identity) == 0 && !strcmp(identity.id, "vendor.pinyin"));
+    strcpy(data.id, IME_PINYIN_ID);
+    assert(ime_user_authorize(&data, &identity) == -EPERM);
     puts("IME roles, replies, focus, UTF-8, overflow, timeout, exit and abandoned-owner tests passed");
 }

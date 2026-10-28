@@ -83,9 +83,10 @@ inline bool copy_to_user_pagedir(void *, void *to, const void *from, size_t n) {
     memcpy(to, from, n); return true;
 }
 ''')
+            stub('graphics/ime_platform.h', '#pragma once\nint xj380_ime_install_platform();\n')
             stub('krlibc.h', '#include <cctype>\n#include <cstdlib>\n#include <cstring>\n#include <cstdio>\n')
             stub('mm/alloc/alloc.h', '#include <cstdlib>\n')
-            for name in ['xime.h', 'ime_utf8.h', 'xapi_json.h']:
+            for name in ['xime.h', 'input_method_platform.h', 'ime_utf8.h', 'xapi_json.h']:
                 shutil.copy(ROOT / 'OpenXJ380/include' / name, tmp / name)
             source = r'''
 #define main old_config_main
@@ -110,7 +111,30 @@ int ime_user_authorize(const XImeUserData *r, ImeUserIdentity *out) {
     if (r->id[0] && strcmp(r->id, engine_id)) return -EPERM;
     strcpy(out->user, account); strcpy(out->id, engine_id); return 0;
 }
-int main() {
+int main(int argc, char **) {
+    if (argc > 1) {
+        assert(generic_platform_test() == 0);
+        engine_id = "acme.compose";
+        ime_user_store_initialize();
+        char bytes[16] = "opaque-model";
+        XImeUserData r = {}; r.size = sizeof(r); r.version = 2; r.session = 10;
+        r.operation = XIME_DATA_LOAD; r.capacity = sizeof(bytes); r.buffer = (uint64_t)bytes;
+        auto invoke = [&]() { return ime_user_store_syscall((uint64_t)&r); };
+        assert(invoke() == 0 && r.flags == 129 && r.generation == 1);
+        strcpy(bytes, "opaque-model"); r.operation = XIME_DATA_SAVE; r.length = 13; r.flags = 0;
+        assert(invoke() == 0);
+        role = 3; r.operation = XIME_DATA_SET_OPTIONS; r.flags = 1;
+        assert(invoke() == 0 && r.flags == 1 && r.generation == 2 && r.length == 13);
+        r.flags = 65; assert(invoke() == -EINVAL);
+        r.flags = 129; assert(invoke() == 0 && r.flags == 129 && r.length == 13);
+        r.operation = XIME_DATA_CLEAR; r.flags = 0;
+        assert(invoke() == 0 && r.flags == 129 && !r.length);
+        assert(!vfs_open("/data/private/people/u616c696365.0"));
+        assert(nodes.count("/data/private/people/u616c696365.0"));
+        puts("Opaque provider option bit 128 and custom private storage passed");
+        return 0;
+    }
+    assert(xj380_ime_install_platform() == 0);
     ime_user_store_initialize();
     char data[64] = {};
     auto request = [&](unsigned operation) {
@@ -217,8 +241,11 @@ int main() {
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                             '-I', str(tmp), '-I', str(ROOT), '-I', str(ROOT / 'OpenXJ380/kernel'),
                             str(tmp / 'test.cpp'), str(ROOT / 'OpenXJ380/kernel/ime_config.cpp'),
+                            str(ROOT / 'graphics/ime/platform.cpp'),
                             str(ROOT / 'OpenXJ380/lib/xapi_json.cpp'), '-o', str(tmp / 'test')], check=True)
             subprocess.run([str(tmp / 'test')], check=True,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+            subprocess.run([str(tmp / 'test'), '--generic'], check=True,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
 
 

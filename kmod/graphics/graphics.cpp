@@ -1,4 +1,5 @@
 #include <graphics/ime.h>
+#include <graphics/ime_platform.h>
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 #include <input_method.h>
@@ -436,6 +437,15 @@ extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlma
     }
     if (OpenXJ380Socket_RegisterProcessExitHook(graphics_process_exit) != 0)
     {
+        OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+
+    if (xj380_ime_install_platform() != 0)
+    {
+        OpenXJ380Socket_UnregisterProcessExitHook(graphics_process_exit);
         OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
         OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
         OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);

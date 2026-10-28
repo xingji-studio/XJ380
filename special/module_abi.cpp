@@ -1,5 +1,6 @@
 #include <screen_capture.h>
 #include <input_method.h>
+#include <input_method_platform.h>
 #include <highlight_notice.h>
 #include <dlinker.h>
 #include <atom_queue.h>
@@ -22,6 +23,7 @@
 #include <user/ctrlmenu.h>
 #include <user/user.h>
 #include <xapi_xml.h>
+#include <xapi_json.h>
 #include <clipboard.h>
 
 extern UserInfo *current_user;
@@ -90,6 +92,9 @@ EXPORT_SYMBOL(vfs_open);
 EXPORT_SYMBOL(vfs_read);
 EXPORT_SYMBOL(vfs_write);
 EXPORT_SYMBOL(vfs_close);
+EXPORT_SYMBOL(vfs_mkfile);
+EXPORT_SYMBOL(vfs_resize);
+EXPORT_SYMBOL(vfs_delete);
 EXPORT_SYMBOL(vwprintf);
 EXPORT_SYMBOL(found_pcb);
 EXPORT_SYMBOL(queue_get);
@@ -110,6 +115,11 @@ EXPORT_SYMBOL(xapi_freeXmlTree);
 EXPORT_SYMBOL_OBJECT(current_user);
 
 EXPORT_SYMBOL(ime_enable);
+EXPORT_SYMBOL(ime_install_platform);
+EXPORT_SYMBOL(ime_valid_id);
+EXPORT_SYMBOL(xapi_parseJson);
+EXPORT_SYMBOL(xapi_freeJsonDocument);
+EXPORT_SYMBOL(xapi_jsonObjectGet);
 EXPORT_SYMBOL(ime_service);
 EXPORT_SYMBOL(ime_set_focus);
 EXPORT_SYMBOL(ime_set_modifiers);
