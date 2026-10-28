@@ -25,6 +25,9 @@ class TextInputBoxTests(unittest.TestCase):
 
             for name in ("ime_utf8.h", "xime.h", "xclipboard.h", "graphics/components/text_input_box.h"):
                 stub(name, (ROOT / "include" / name).read_text())
+            stub("graphics/window/paint.h", "#pragma once\n#include <graphics/sheet.h>\ninline void window_paint_note_control_change(SHEET *) {}\n"
+                 "inline bool window_paint_manages_controls(SHEET *) { return false; }\n"
+                 "inline bool window_paint_render_control(SHEET *, int, int, int, int, void (*)(SHEET *, void *), void *) { return false; }\n")
             stub("clipboard.h", "#pragma once\n#include <xclipboard.h>\n"
                  "XClipResult clipboard_set_text(const char *, uint64_t);\n")
             stub("graphics/sheet.h", """

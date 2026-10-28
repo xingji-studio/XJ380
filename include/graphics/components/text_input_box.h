@@ -20,6 +20,7 @@ struct text_input_box_regt
     int     x2;
     int     y2;
     uint64_t id;
+    uint64_t paint_key;
     char    text[TEXT_INPUT_BOX_MAX + 1];
     size_t  length;
     // UTF-8 byte offsets, always at character boundaries.
@@ -51,3 +52,7 @@ void put_text_input_box_theme(WINDOWLS *windowls, int x, int y, uint32_t width);
 
 uint64_t text_input_box_ime_context(SHEET *sheet, int *x, int *y);
 uint32_t text_input_box_context_flags(SHEET *sheet);
+text_input_box_regt *prepare_paint_text_input(SHEET *source, SHEET *target, uint64_t key, int x, int y,
+                                            unsigned width, const char *text, uint64_t *focus, bool reset);
+void draw_paint_text_input(text_input_box_regt *box, bool focused);
+text_input_box_regt *replace_paint_text_inputs(SHEET *sheet, text_input_box_regt *replacement, uint64_t focus);

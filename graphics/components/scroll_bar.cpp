@@ -3,6 +3,7 @@
 #include <krlibc.h>
 #include <proto.hpp>
 #include <syscall/syscall.h>
+#include <graphics/window/paint.h>
 
 static scroll_bar_regt_p first_scroll_bar;
 static scroll_bar_regt_p active_scroll_bar;
@@ -65,11 +66,26 @@ static void update_scroll_bar_thumb_rect(scroll_bar_regt_p bar)
     }
 }
 
-static void draw_scroll_bar(scroll_bar_regt_p bar)
+void draw_scroll_bar(scroll_bar_regt_p bar)
 {
     if (bar == NULL || bar->obj_sheet == NULL) return;
 
     update_scroll_bar_thumb_rect(bar);
+
+    if (window_paint_manages_controls(bar->obj_sheet))
+    {
+        scroll_bar_regt local = *bar;
+        local.x2 -= local.x1;
+        local.y2 -= local.y1;
+        local.x1 = local.y1 = 0;
+        window_paint_render_control(bar->obj_sheet, bar->x1, bar->y1, local.x2 + 1, local.y2 + 1,
+            [](SHEET *target, void *context) {
+                scroll_bar_regt *copy = (scroll_bar_regt *)context;
+                copy->obj_sheet = target;
+                draw_scroll_bar(copy);
+            }, &local);
+        return;
+    }
 
     draw_rect(sht_img, bar->obj_sheet, bar->x1, bar->y1, bar->x2, bar->y2, SCROLL_BAR_TRACK_COLOR);
     draw_line(sht_img, bar->obj_sheet, bar->x1, bar->y1, bar->x2, bar->y1, SCROLL_BAR_BORDER_COLOR);
@@ -148,6 +164,7 @@ void register_scroll_bar_components(SHEET *sheet, int x, int y, int length, int 
                                     ScrollBarDirection direction)
 {
     if (sheet == NULL) return;
+    window_paint_note_control_change(sheet);
 
     length       = normalize_scroll_bar_length(length);
     thumb_length = normalize_scroll_bar_thumb_length(length, thumb_length);
@@ -199,6 +216,7 @@ void unregister_scroll_bar_components(SHEET *sheet, int CRLid)
         scroll_bar_regt_p next = front_p->next;
         if (front_p->obj_sheet == sheet && front_p->CRLid == CRLid)
         {
+            window_paint_note_control_change(sheet);
             if (active_scroll_bar == front_p) active_scroll_bar = NULL;
             clear_scroll_bar(front_p);
             if (front_p->prev != NULL)
@@ -219,6 +237,7 @@ void set_scroll_bar_position_components(SHEET *sheet, int CRLid, int position)
     {
         if (front_p->obj_sheet == sheet && front_p->CRLid == CRLid)
         {
+            window_paint_note_control_change(sheet);
             front_p->thumb_position = position;
             draw_scroll_bar(front_p);
             refresh_scroll_bar(front_p);
@@ -232,6 +251,7 @@ static void drag_scroll_bar_to(scroll_bar_regt_p bar, int x, int y)
     if (bar == NULL) return;
 
     int position = scroll_bar_track_position(bar, x, y) - bar->thumb_length / 2;
+    window_paint_note_control_change(bar->obj_sheet);
     bar->thumb_position = normalize_scroll_bar_position(bar, position);
     draw_scroll_bar(bar);
     refresh_scroll_bar(bar);
@@ -306,4 +326,37 @@ void put_scroll_bar_theme(WINDOWLS *windowls, int x, int y, int length, int thum
 
     SHEET *sheet = found_sheet_byid(sht_img, windowls->w_sheet);
     register_scroll_bar_components(sheet, x, y, length, thumb_length, CRLid, direction);
+}
+
+scroll_bar_regt *replace_paint_scroll_bars(SHEET *sheet, scroll_bar_regt *replacement)
+{
+    bool captured = active_scroll_bar && active_scroll_bar->obj_sheet == sheet;
+    if (captured) active_scroll_bar = NULL;
+    scroll_bar_regt *removed = NULL;
+    scroll_bar_regt **link = &first_scroll_bar, *previous = NULL;
+    while (*link)
+    {
+        scroll_bar_regt *item = *link;
+        if (item->obj_sheet == sheet)
+        {
+            *link = item->next;
+            if (*link) (*link)->prev = previous;
+            item->next = removed;
+            removed = item;
+        }
+        else { previous = item; link = &item->next; }
+    }
+    while (replacement)
+    {
+        scroll_bar_regt *item = replacement;
+        replacement = item->next;
+        item->obj_sheet = sheet;
+        item->prev = previous;
+        item->next = NULL;
+        *link = item;
+        previous = item;
+        link = &item->next;
+    }
+    if (captured) active_scroll_bar = find_scroll_bar(sheet, active_scroll_bar_crlid);
+    return removed;
 }

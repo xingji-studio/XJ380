@@ -8,6 +8,7 @@
 #include <clipboard.h>
 #include <errno.h>
 #include <xime.h>
+#include <graphics/window/paint.h>
 
 static text_input_box_regt_p first_text_input_box;
 static text_input_box_regt_p active_text_input_box;
@@ -117,7 +118,7 @@ static int layout_text_input_box(text_input_box_regt_p box, char *visible_text)
     return box->cursor_x;
 }
 
-static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
+static void redraw_text_input_box_with_focus(text_input_box_regt_p box, bool refresh, bool focused)
 {
     if (box == NULL || box->obj_sheet == NULL) return;
 
@@ -125,7 +126,7 @@ static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
     int  cursor_x = layout_text_input_box(box, visible_text);
 
     SHEET_BUFFER border = BGRAY;
-    if (box == active_text_input_box) border = WIN_BLUE;
+    if (focused) border = WIN_BLUE;
     draw_rect(sht_img, box->obj_sheet, box->x1, box->y1, box->x2, box->y2, WHITE);
     draw_line(sht_img, box->obj_sheet, box->x1, box->y1, box->x2, box->y1, border);
     draw_line(sht_img, box->obj_sheet, box->x1, box->y2, box->x2, box->y2, border);
@@ -157,7 +158,7 @@ static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
                                 &ignored_width);
     }
 
-    if (box == active_text_input_box)
+    if (focused)
     {
         draw_line(sht_img, box->obj_sheet, cursor_x, box->y1 + 4, cursor_x, box->y2 - 4, WIN_BLUE);
     }
@@ -169,6 +170,36 @@ static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
                            getBX(sht_img, box->obj_sheet) + box->x2 + 1,
                            getBY(sht_img, box->obj_sheet) + box->y2 + 1);
     }
+}
+
+static void redraw_text_input_box(text_input_box_regt_p box, bool refresh)
+{
+    if (box && refresh) window_paint_note_control_change(box->obj_sheet);
+    if (box && window_paint_manages_controls(box->obj_sheet))
+    {
+        text_input_box_regt local = *box;
+        local.x2 -= local.x1;
+        local.y2 -= local.y1;
+        local.x1 = local.y1 = 0;
+        struct DrawContext { text_input_box_regt *box; bool focused; } context = {&local, box == active_text_input_box};
+        if (window_paint_render_control(box->obj_sheet, box->x1, box->y1, local.x2 + 1, local.y2 + 1,
+            [](SHEET *target, void *value) {
+                DrawContext *draw = (DrawContext *)value;
+                draw->box->obj_sheet = target;
+                redraw_text_input_box_with_focus(draw->box, false, draw->focused);
+            }, &context))
+        {
+            box->view_start = local.view_start;
+            box->cursor_x = box->x1 + local.cursor_x;
+            if (refresh)
+                refresh_part_sheet(sht_img, getBX(sht_img, box->obj_sheet) + box->x1,
+                                   getBY(sht_img, box->obj_sheet) + box->y1,
+                                   getBX(sht_img, box->obj_sheet) + box->x2 + 1,
+                                   getBY(sht_img, box->obj_sheet) + box->y2 + 1);
+        }
+        return;
+    }
+    redraw_text_input_box_with_focus(box, refresh, box == active_text_input_box);
 }
 
 static uint32_t normalize_text_input_box_width(uint32_t width)
@@ -213,6 +244,7 @@ uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t
 uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t width, const char *text)
 {
     if (sheet == NULL) return 0;
+    window_paint_note_control_change(sheet);
 
     width = normalize_text_input_box_width(width);
 
@@ -251,6 +283,7 @@ uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t
 static void unlink_text_input_box(text_input_box_regt_p box)
 {
     if (box == NULL) return;
+    window_paint_note_control_change(box->obj_sheet);
     if (box == active_text_input_box) active_text_input_box = NULL;
     dragging_text = false;
     if (box->prev != NULL)
@@ -558,4 +591,72 @@ uint64_t text_input_box_ime_context(SHEET *sheet, int *x, int *y)
 uint32_t text_input_box_context_flags(SHEET *sheet)
 {
     return active_text_input_box && active_text_input_box->obj_sheet == sheet ? active_text_input_box->flags : 0;
+}
+
+text_input_box_regt *prepare_paint_text_input(SHEET *source, SHEET *target, uint64_t key, int x, int y,
+                                            unsigned width, const char *text, uint64_t *focus, bool reset)
+{
+    text_input_box_regt *box = (text_input_box_regt *)calloc(1, sizeof(text_input_box_regt));
+    if (!box) return NULL;
+    text_input_box_regt *existing = first_text_input_box;
+    while (existing && (existing->obj_sheet != source || existing->paint_key != key)) existing = existing->next;
+    if (existing)
+    {
+        *box = *existing;
+        if (reset) set_text_input_box_text(box, text);
+        if (existing == active_text_input_box) *focus = existing->id;
+    }
+    else
+    {
+        box->id = next_text_input_box_id++;
+        if (!next_text_input_box_id) next_text_input_box_id = 1;
+        set_text_input_box_text(box, text);
+    }
+    box->obj_sheet = target;
+    box->paint_key = key;
+    box->x1 = x;
+    box->y1 = y;
+    box->x2 = x + (int)width;
+    box->y2 = y + TEXT_INPUT_BOX_HEIGHT;
+    box->prev = box->next = NULL;
+    return box;
+}
+
+void draw_paint_text_input(text_input_box_regt *box, bool focused)
+{
+    redraw_text_input_box_with_focus(box, false, focused);
+}
+
+text_input_box_regt *replace_paint_text_inputs(SHEET *sheet, text_input_box_regt *replacement, uint64_t focus)
+{
+    bool had_focus = active_text_input_box && active_text_input_box->obj_sheet == sheet;
+    if (had_focus) active_text_input_box = NULL;
+    text_input_box_regt *removed = NULL;
+    text_input_box_regt **link = &first_text_input_box, *previous = NULL;
+    while (*link)
+    {
+        text_input_box_regt *item = *link;
+        if (item->obj_sheet == sheet)
+        {
+            *link = item->next;
+            if (*link) (*link)->prev = previous;
+            item->next = removed;
+            removed = item;
+        }
+        else { previous = item; link = &item->next; }
+    }
+    while (replacement)
+    {
+        text_input_box_regt *item = replacement;
+        replacement = item->next;
+        item->obj_sheet = sheet;
+        item->prev = previous;
+        item->next = NULL;
+        *link = item;
+        previous = item;
+        link = &item->next;
+        if (item->id == focus) active_text_input_box = item;
+    }
+    if (had_focus && !active_text_input_box) dragging_text = false;
+    return removed;
 }

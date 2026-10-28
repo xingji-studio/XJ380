@@ -380,3 +380,9 @@ extern "C" void xapi_CancelPaint(HDLE window, HDLE surface)
 {
     enter_syscall(XAPI_WINDOW_PAINT, XPAINT_CANCEL, window, surface, 0, 0, 0);
 }
+
+extern "C" INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count)
+{
+    XPaintControls request = {sizeof(XPaintControls), XPAINT_CONTROLS_VERSION, count, 0, (UINT64)items};
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_CONTROLS, window, surface, (UINT64)&request, 0, 0);
+}

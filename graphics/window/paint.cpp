@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <krlibc.h>
 #include <cpu/lock.h>
+#include <graphics/window/paint_controls.h>
+#include <syscall/xapi_user.h>
 
 // Private, unpublished sheets reuse the existing draw APIs. Only the owning
 // thread may draw into a surface. The compositor sees pixels only at commit.
@@ -21,6 +23,9 @@ struct PaintState
     unsigned references;
     bool active, preparing, retired, explicit_damage;
     int x1, y1, x2, y2;
+    PaintControls *controls;
+    uint64_t controls_generation, frame_controls_generation;
+    bool manages_controls;
 };
 
 static spin_t paint_lock = SPIN_INIT;
@@ -41,9 +46,60 @@ static void release_state(PaintState *state)
     spin_unlock(&paint_lock);
     if (destroy)
     {
+        destroy_paint_controls(state->controls);
         free(state->target.buffer);
         free(state);
     }
+}
+
+void window_paint_note_control_change(SHEET *sheet)
+{
+    if (!sheet) return;
+    spin_lock(&paint_lock);
+    for (PaintState *state = paint_states; state; state = state->next)
+        if (state->source == sheet) ++state->controls_generation;
+    spin_unlock(&paint_lock);
+}
+
+bool window_paint_manages_controls(SHEET *sheet)
+{
+    bool managed = false;
+    spin_lock(&paint_lock);
+    for (PaintState *state = paint_states; state; state = state->next)
+        if (state->source == sheet && state->manages_controls) { managed = true; break; }
+    spin_unlock(&paint_lock);
+    return managed;
+}
+
+bool window_paint_render_control(SHEET *sheet, int x, int y, int width, int height,
+                                 void (*render)(SHEET *, void *), void *context)
+{
+    // Input dispatch owns the window lifetime lock. Render a complete widget
+    // outside the sheet lock, then publish just its small rectangle. This also
+    // keeps a cursor flush from observing half a native key/drag update.
+    if (!sheet || x < 0 || y < 0 || width <= 0 || height <= 0 || width > (int)sheet->width ||
+        height > (int)sheet->height || x > (int)sheet->width - width || y > (int)sheet->height - height)
+        return false;
+    SHEET target = {};
+    target.width = width;
+    target.height = height;
+    target.buffer = malloc((size_t)width * height * sizeof(SHEET_BUFFER));
+    if (!target.buffer) return false;
+    lock_sheet_manager();
+    for (int row = 0; row < height; ++row)
+        memcpy((SHEET_BUFFER *)target.buffer + (size_t)row * width,
+               (SHEET_BUFFER *)sheet->buffer + (size_t)(y + row) * sheet->width + x,
+               (size_t)width * sizeof(SHEET_BUFFER));
+    unlock_sheet_manager();
+    render(&target, context);
+    lock_sheet_manager();
+    for (int row = 0; row < height; ++row)
+        memcpy((SHEET_BUFFER *)sheet->buffer + (size_t)(y + row) * sheet->width + x,
+               (SHEET_BUFFER *)target.buffer + (size_t)row * width, (size_t)width * sizeof(SHEET_BUFFER));
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    free(target.buffer);
+    return true;
 }
 
 bool window_paint_is_handle(uint64_t handle)
@@ -253,6 +309,7 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
                     state->thread = task;
                     state->token = XPAINT_HANDLE_TAG | (++paint_sequence & ~XPAINT_HANDLE_MASK);
                     state->explicit_damage = false;
+                    state->frame_controls_generation = state->controls_generation;
                     state->active = true;
                     result = (int64_t)state->token;
                 }
@@ -283,7 +340,10 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
     {
         window_lifetime_lock();
         WINDOWLS *window = owned_window(handle, state->owner);
-        if (window == state->window && window->w_sheet == state->source)
+        spin_lock(&paint_lock);
+        bool controls_current = state->controls_generation == state->frame_controls_generation;
+        spin_unlock(&paint_lock);
+        if (window == state->window && window->w_sheet == state->source && controls_current)
         {
             lock_sheet_manager();
             SHEET *source = window->w_sheet;
@@ -315,14 +375,81 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
                 result = 0;
             }
             unlock_sheet_manager();
+            if (result == 0 && state->controls)
+            {
+                publish_paint_controls(state->source, state->controls);
+                spin_lock(&paint_lock);
+                state->manages_controls = true;
+                spin_unlock(&paint_lock);
+            }
         }
         window_lifetime_unlock();
     }
     spin_lock(&paint_lock);
+    PaintControls *retired_controls = state->controls;
+    state->controls = NULL;
     state->active = false;
     spin_unlock(&paint_lock);
+    destroy_paint_controls(retired_controls);
     if (result == 0 && commit && x1 < x2 && y1 < y2)
         refresh_part_sheet(sht_img, bx + x1, by + y1, bx + x2, by + y2);
+    release_state(state);
+    return result;
+}
+
+static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t address)
+{
+    PaintState *state = acquire_surface(token);
+    if (!state) return -EBADF;
+    int64_t result = -EINVAL;
+    XPaintControls request = {};
+    XPaintControl *items = NULL;
+    PaintControls *prepared = NULL;
+    page_directory_t *pagedir = xapi_current_pagedir();
+    if (state->user_window != handle) result = -EBADF;
+    else if (state->controls) result = -EBUSY;
+    else if (!copy_from_user_pagedir(pagedir, &request, (void *)address, sizeof(request))) result = -EFAULT;
+    else if (request.size == sizeof(request) && request.version == XPAINT_CONTROLS_VERSION &&
+             !request.reserved && request.count <= XPAINT_MAX_CONTROLS)
+    {
+        size_t bytes = (size_t)request.count * sizeof(XPaintControl);
+        items = bytes ? (XPaintControl *)malloc(bytes) : NULL;
+        if (bytes && !items) result = -ENOMEM;
+        else if (bytes && !copy_from_user_pagedir(pagedir, items, (void *)request.items, bytes)) result = -EFAULT;
+        else
+        {
+            result = -EAGAIN;
+            window_lifetime_lock();
+            WINDOWLS *window = owned_window(handle, state->owner);
+            spin_lock(&paint_lock);
+            bool current = !state->retired && state->controls_generation == state->frame_controls_generation;
+            spin_unlock(&paint_lock);
+            if (window == state->window && window->w_sheet == state->source && current &&
+                window->width == state->target_window.width && window->height == state->target_window.height &&
+                window->w_sheet->buffer_generation == state->source_generation)
+                result = prepare_paint_controls(window, &state->target, items, request.count, &prepared);
+            window_lifetime_unlock();
+            if (result == 0 && !render_paint_controls(prepared, items, request.count)) result = -ENOMEM;
+            if (result == 0 && bytes && !copy_to_user_pagedir(pagedir, (void *)request.items, items, bytes))
+                result = -EFAULT;
+            if (result == 0)
+            {
+                state->controls = prepared;
+                prepared = NULL;
+                // Native drawing helpers do not mark a WINDOW_HANDLE dirty.
+                // A caller may still select a smaller explicit damage region,
+                // exactly as it can after ordinary surface drawing operations.
+                WINDOW_HANDLE &drawing = state->target_handle;
+                drawing.dirty = true;
+                drawing.dirty_x1 = state->target_window.type == XWIN_NORMAL ? 12 : 0;
+                drawing.dirty_y1 = state->target_window.type == XWIN_NORMAL ? 27 : 0;
+                drawing.dirty_x2 = drawing.dirty_x1 + state->target_window.width;
+                drawing.dirty_y2 = drawing.dirty_y1 + state->target_window.height;
+            }
+        }
+    }
+    destroy_paint_controls(prepared);
+    free(items);
     release_state(state);
     return result;
 }
@@ -330,6 +457,7 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
 int64_t window_paint_control(uint64_t operation, uint64_t handle, uint64_t first, uint64_t second)
 {
     if (operation == XPAINT_BEGIN) return begin_paint(handle, first, second);
+    if (operation == XPAINT_CONTROLS) return set_paint_controls(handle, first, second);
     if (operation == XPAINT_COMMIT || operation == XPAINT_CANCEL)
         return finish_paint(handle, first, operation == XPAINT_COMMIT);
     return -EINVAL;

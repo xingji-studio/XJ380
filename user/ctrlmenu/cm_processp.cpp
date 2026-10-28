@@ -4,6 +4,7 @@
 
 void process_left_key(int x, int y)
 {
+    if (dont_refresh) return;
     if (y > 60 && y < 120)
     {
         if (x > 280 && x < 386) { cindex = 1; }

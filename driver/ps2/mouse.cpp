@@ -1070,8 +1070,11 @@ static void process_left_button_press(int x, int y)
     {
         if (send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y))
             ms_dec.left_press_window = current_window;
-        process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
-                                            y - current_window->w_sheet->by);
+        window_lifetime_lock();
+        if (window_contains(xwmii, current_window))
+            process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
+                                                y - current_window->w_sheet->by);
+        window_lifetime_unlock();
     }
 }
 
@@ -1293,14 +1296,16 @@ void process_mouse_button()
                                current_window->w_task);
                 }
 
-                process_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                             tby - current_window->w_sheet->by);
-                process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                               tby - current_window->w_sheet->by);
                 window_lifetime_lock();
                 if (window_contains(xwmii, current_window))
+                {
+                    process_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                                         tby - current_window->w_sheet->by);
+                    process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                                                   tby - current_window->w_sheet->by);
                     process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
                                                        tby - current_window->w_sheet->by);
+                }
                 window_lifetime_unlock();
             }
             if (current_window->type == XWIN_NORMAL &&
@@ -1359,7 +1364,9 @@ void process_mouse_button()
         ms_dec.left_release_pending = !was_resizing && !window_release_consumed;
 
         ms_dec.left          = false;
+        window_lifetime_lock();
         process_scroll_bar_mouse_up_event();
+        window_lifetime_unlock();
         ms_dec.win_move_lock = false;
         ms_dec.win_resize_lock = false;
         ms_dec.win_move_dragged = false;
@@ -1446,7 +1453,9 @@ void process_mouse_button()
                 g_desktop_left_dragged = true;
             send_desktop_mouse_message(MSG_MOVE, tbx, tby);
         }
+        window_lifetime_lock();
         process_scroll_bar_drag_event(tbx, tby);
+        window_lifetime_unlock();
     }
 
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);

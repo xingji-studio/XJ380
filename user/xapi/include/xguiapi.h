@@ -438,3 +438,12 @@ inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *na
 #include "xanimation.h"
 
 #include "xhighlight.h"
+
+#include "xpaint.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count);
+#ifdef __cplusplus
+}
+#endif

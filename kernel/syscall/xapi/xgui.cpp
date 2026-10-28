@@ -791,6 +791,7 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
 
 int do_xapi_RefreshWindow(uint64_t handle)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
@@ -825,6 +826,7 @@ int do_xapi_RefreshWindow(uint64_t handle)
 
 int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
@@ -1031,6 +1033,7 @@ uint64_t do_xapi_LoadPicture(uint64_t buffer, uint32_t width, uint32_t height, u
 
 void do_xapi_Button(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, uint64_t text)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
     if (xapi_get_window_sheet(WindowHandle) == NULL) return;
@@ -1051,6 +1054,7 @@ void do_xapi_Button(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, uin
 
 void do_xapi_ButtonEmp(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, uint64_t text)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
     if (xapi_get_window_sheet(WindowHandle) == NULL) return;
@@ -1070,6 +1074,7 @@ void do_xapi_ButtonEmp(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, 
 
 void do_xapi_DeleteButton(uint64_t handle, uint64_t CRLid)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
@@ -1079,6 +1084,7 @@ void do_xapi_DeleteButton(uint64_t handle, uint64_t CRLid)
 
 void do_xapi_PutSwitch(uint64_t handle, uint64_t x, uint64_t y, uint64_t status, uint64_t CRLid)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
     if (xapi_get_window_sheet(WindowHandle) == NULL) return;
@@ -1095,6 +1101,7 @@ void do_xapi_PutSwitch(uint64_t handle, uint64_t x, uint64_t y, uint64_t status,
 
 void do_xapi_SetSwitch(uint64_t handle, uint64_t CRLid, uint64_t status)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
 
@@ -1106,6 +1113,7 @@ void do_xapi_SetSwitch(uint64_t handle, uint64_t CRLid, uint64_t status)
 
 void do_xapi_DeleteSwitch(uint64_t handle, uint64_t CRLid)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
 
@@ -1117,6 +1125,7 @@ void do_xapi_DeleteSwitch(uint64_t handle, uint64_t CRLid)
 static void do_xapi_PutScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,
                                  uint64_t CRLid, ScrollBarDirection direction)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
     if (xapi_get_window_sheet(WindowHandle) == NULL) return;
@@ -1157,6 +1166,7 @@ void do_xapi_PutHorizontalScrollBar(uint64_t handle, uint64_t x, uint64_t y, uin
 
 void do_xapi_DeleteScrollBar(uint64_t handle, uint64_t CRLid)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
 
@@ -1167,6 +1177,7 @@ void do_xapi_DeleteScrollBar(uint64_t handle, uint64_t CRLid)
 
 void do_xapi_SetScrollBarPosition(uint64_t handle, uint64_t CRLid, uint64_t position)
 {
+    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return;
 

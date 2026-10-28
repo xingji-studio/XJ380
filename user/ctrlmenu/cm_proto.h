@@ -33,7 +33,7 @@ void init_ctrlmenu_background_cache();
 void process_left_key(int x, int y);
 void draw_mainpage();
 void draw_app_showcase();
-void draw_setting();
+void draw_setting(bool sidebar = true);
 bool ctrlmenu_handle_mainpage_click(int x, int y);
 bool ctrlmenu_handle_app_showcase_click(int x, int y);
 void ctrlmenu_settings_init();
@@ -63,3 +63,17 @@ int read_settings_language();
 void change_settings_language(int language);
 char *get_background_file_path();
 char *get_ctrlmenu_background_file_path();
+
+// Only the main thread mutates UI state or owns an active paint surface.
+enum CmDamage { CM_FULL = 1, CM_BODY = 2, CM_CLOCK = 4, CM_CONTENT = 8 };
+void ctrlmenu_invalidate(unsigned damage);
+void ctrlmenu_render_pending();
+HDLE ctrlmenu_draw_handle();
+UINT64 ctrlmenu_clock_ns();
+extern bool dont_refresh;
+XPaintControl *ctrlmenu_control(unsigned type, UINT64 key, int x, int y, const char *text = NULL);
+void ctrlmenu_reset_controls();
+UINT64 ctrlmenu_control_id(UINT64 key);
+void ctrlmenu_settings_sync_inputs();
+void ctrlmenu_settings_controls_committed();
+void ctrlmenu_settings_prepare_data(bool reload);

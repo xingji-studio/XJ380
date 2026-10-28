@@ -1,6 +1,8 @@
 #include <x3api.h>
 #include <krlibc.h>
 #include "cm_proto.h"
+#include "cm_events.h"
+#include <xposix/time.h>
 
 HDLE handle;
 
@@ -9,8 +11,30 @@ UINT64 win_height;
 
 bool exit_cm = false;
 
-void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
+static CmEventQueue events;
+
+UINT64 ctrlmenu_clock_ns()
 {
+    struct timespec now = {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec;
+}
+
+void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
+{
+    if (type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_CRL && type != MSG_RESIZE) return;
+    CmEvent event = {type, high, low, 0};
+    while (!events.push(event)) xapi_Sleep(1);
+}
+
+static void process_event(UINT64 Type, UINT64 hData, UINT64 lData)
+{
+    if (dont_refresh)
+    {
+        if (Type == MSG_CRL && hData == 114514) delete_input_box(false);
+        else if (Type == MSG_CRL && hData == 114515) delete_input_box(true);
+        return;
+    }
     switch (Type)
     {
     case MSG_LBUTTON:
@@ -18,6 +42,11 @@ void ctrlmenu_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         break;
     case MSG_ROLLER:
         ctrlmenu_settings_scroll((int)hData);
+        break;
+    case MSG_RESIZE:
+        win_width = hData;
+        win_height = lData;
+        draw_background();
         break;
     case MSG_CRL:
         if (cindex == 3 && ctrlmenu_settings_handle_control(hData, lData)) break;
@@ -38,7 +67,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
-    if (argc == 1)
+    if (argc == 1 && argv && argv[0])
     {
         if (strcmp(argv[0], "shortdock-open-settings") == 0)
         {
@@ -78,32 +107,34 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
-    xapi_RefreshWindow(handle);
+    TimeType initial_time;
+    xapi_GetTimeX(&initial_time);
+    int old_min = initial_time.tm_min;
+    UINT64 next_clock_check = 0;
 
-    int old_min = 60;
-
-    while (1)
+    while (!exit_cm)
     {
-        if (exit_cm)
-            xapi_Exit(0);
-            
-        xapi_Sleep(1);
-
-        TimeType tm;
-        xapi_GetTimeX(&tm);
-
-        if (tm.tm_min != old_min)
+        CmEvent event;
+        // Bound each batch so continuous input cannot starve presentation.
+        for (unsigned i = 0; i < CmEventQueue::Capacity && !exit_cm && events.pop(&event); ++i)
+            process_event(event.type, event.high, event.low);
+        UINT64 now = ctrlmenu_clock_ns();
+        if (now >= next_clock_check)
         {
-            draw_background_time();
-            if (cindex == 3 && setting_cindex == 5)
+            next_clock_check = now + 1000000000ULL;
+            TimeType tm;
+            xapi_GetTimeX(&tm);
+            if (tm.tm_min != old_min)
             {
-                draw_background_body();
+                draw_background_time();
+                if (cindex == 3 && setting_cindex == 5) draw_background_body();
+                old_min = tm.tm_min;
             }
-            old_min = tm.tm_min;
         }
-
-        xapi_Sleep(1000);
+        if (!exit_cm) ctrlmenu_render_pending();
+        xapi_Sleep(1);
     }
+    return 0;
 }
 
 extern "C" int ctrlmenu_main_cpp(int argc, char *argv[], char *envp[]) asm("_Z4mainiPPcS0_");

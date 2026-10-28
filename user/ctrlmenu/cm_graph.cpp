@@ -18,7 +18,36 @@ static XCOLORA *ctrlmenu_background_cache = NULL;
 static UINT64   ctrlmenu_background_width = 0;
 static UINT64   ctrlmenu_background_height = 0;
 static char     ctrlmenu_background_path[256];
-static volatile UINT32 ctrlmenu_background_draw_lock = 0;
+static unsigned pending_damage = CM_FULL;
+static HDLE drawing_surface;
+static XPaintControl frame_controls[XPAINT_MAX_CONTROLS];
+static unsigned frame_control_count;
+static bool frame_controls_valid;
+static XCOLORA *background_region_cache;
+static size_t background_region_capacity;
+
+HDLE ctrlmenu_draw_handle() { return drawing_surface; }
+
+void ctrlmenu_invalidate(unsigned damage) { pending_damage |= damage; }
+
+void ctrlmenu_reset_controls() { frame_control_count = 0; frame_controls_valid = true; }
+
+XPaintControl *ctrlmenu_control(unsigned type, UINT64 key, int x, int y, const char *text)
+{
+    if (frame_control_count == XPAINT_MAX_CONTROLS) { frame_controls_valid = false; return NULL; }
+    XPaintControl *item = &frame_controls[frame_control_count++];
+    memset(item, 0, sizeof(*item));
+    item->type = type; item->key = key; item->x = x; item->y = y;
+    if (text) strncpy(item->text, text, sizeof(item->text) - 1);
+    return item;
+}
+
+UINT64 ctrlmenu_control_id(UINT64 key)
+{
+    for (unsigned i = 0; i < frame_control_count; ++i)
+        if (frame_controls[i].key == key) return frame_controls[i].native_id;
+    return 0;
+}
 static const char *CTRLMENU_CONFIG_BACKGROUND = "/system/resources/image/background3.png";
 static const char *CTRLMENU_FALLBACK_BACKGROUND = "/system/resources/image/background3.png";
 
@@ -42,48 +71,32 @@ static const char *wdaystr_table_en[7] = {
     "Saturday",
 };
 
-static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2);
 void init_ctrlmenu_background_cache();
 
-class ctrlmenu_background_draw_guard
+static bool restore_background(int x1, int y1, int x2, int y2)
 {
-    bool locked;
-
-public:
-    ctrlmenu_background_draw_guard() : locked(false)
-    {
-        while (__sync_lock_test_and_set(&ctrlmenu_background_draw_lock, 1U) != 0U)
-        {
-            xapi_Sleep(1);
-        }
-        __sync_synchronize();
-        locked = true;
-    }
-
-    ~ctrlmenu_background_draw_guard()
-    {
-        if (!locked) return;
-        __sync_synchronize();
-        __sync_lock_release(&ctrlmenu_background_draw_lock);
-    }
-};
-
-static bool draw_ctrlmenu_background_image(const char *path)
-{
-    if (path == NULL || path[0] == '\0') return false;
-
-    /*
-     * The control center is redrawn for clock updates, setting changes, and
-     * input events.  Decoding the full-screen background on every redraw made
-     * each event take close to a second under QEMU.  Keep the decoded pixels
-     * and only copy them into the window.
-     */
     init_ctrlmenu_background_cache();
-    if (ctrlmenu_background_cache == NULL || ctrlmenu_background_width != win_width ||
-        ctrlmenu_background_height != win_height)
-        return false;
-
-    xapi_WriteBufferA(handle, 0, 0, (UINT32)win_width, (UINT32)win_height, ctrlmenu_background_cache);
+    if (!ctrlmenu_background_cache) return false;
+    int width = x2 - x1, height = y2 - y1;
+    if (width <= 0 || height <= 0) return false;
+    XCOLORA *pixels = ctrlmenu_background_cache + (size_t)y1 * win_width;
+    if (width != (int)win_width || x1 != 0)
+    {
+        size_t count = (size_t)width * height;
+        if (count > background_region_capacity)
+        {
+            XCOLORA *replacement = (XCOLORA *)malloc(count * sizeof(XCOLORA));
+            if (!replacement) return false;
+            free(background_region_cache);
+            background_region_cache = replacement;
+            background_region_capacity = count;
+        }
+        pixels = background_region_cache;
+        for (int y = 0; y < height; ++y)
+            memcpy(pixels + (size_t)y * width,
+                   ctrlmenu_background_cache + (size_t)(y1 + y) * win_width + x1, width * sizeof(XCOLORA));
+    }
+    xapi_WriteBufferA(drawing_surface, x1, y1, width, height, pixels);
     return true;
 }
 
@@ -265,28 +278,28 @@ static bool ctrlmenu_point_in_rect(int x, int y, int x1, int y1, int x2, int y2)
 
 static void ctrlmenu_draw_card(int x1, int y1, int x2, int y2, UINT32 fill)
 {
-    xapi_DrawRect(handle, x1, y1, x2, y2, fill, true);
-    xapi_DrawRect(handle, x1, y1, x2, y1 + 2, CTRLMENU_BLUE, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), x1, y1, x2, y2, fill, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), x1, y1, x2, y1 + 2, CTRLMENU_BLUE, true);
 }
 
 static void ctrlmenu_draw_app_icon(int x, int y, char *icon)
 {
-    xapi_DrawRect(handle, x, y, x + 39, y + 39, CTRLMENU_PANEL_SOFT, true);
-    xapi_DrawFA(handle, x + 10, y + 9, 19, icon);
+    xapi_DrawRect(ctrlmenu_draw_handle(), x, y, x + 39, y + 39, CTRLMENU_PANEL_SOFT, true);
+    xapi_DrawFA(ctrlmenu_draw_handle(), x + 10, y + 9, 19, icon);
 }
 
 static void ctrlmenu_draw_app_card(const CtrlmenuAppEntry *app, int x1, int y1, int x2, int y2)
 {
     ctrlmenu_draw_card(x1, y1, x2, y2, CTRLMENU_CARD);
     ctrlmenu_draw_app_icon(x1 + 14, y1 + 18, app->icon);
-    xapi_DrawText(handle, x1 + 66, y1 + 14, ctrlmenu_app_title(app), 16, CTRLMENU_WHITE);
-    xapi_DrawText(handle, x1 + 66, y1 + 46, ctrlmenu_app_desc(app), 11, CTRLMENU_TEXT_DIM);
+    xapi_DrawText(ctrlmenu_draw_handle(), x1 + 66, y1 + 14, ctrlmenu_app_title(app), 16, CTRLMENU_WHITE);
+    xapi_DrawText(ctrlmenu_draw_handle(), x1 + 66, y1 + 46, ctrlmenu_app_desc(app), 11, CTRLMENU_TEXT_DIM);
 }
 
 static void ctrlmenu_draw_status_row(int x, int y, char *name, char *value)
 {
-    xapi_DrawText(handle, x, y, name, 11, CTRLMENU_TEXT_MUTED);
-    xapi_DrawText(handle, x + 92, y, value, 11, CTRLMENU_WHITE);
+    xapi_DrawText(ctrlmenu_draw_handle(), x, y, name, 11, CTRLMENU_TEXT_MUTED);
+    xapi_DrawText(ctrlmenu_draw_handle(), x + 92, y, value, 11, CTRLMENU_WHITE);
 }
 
 static void ctrlmenu_format_memory(char *buffer, size_t size)
@@ -389,57 +402,26 @@ static void ctrlmenu_showcase_app_rect(int visible_index, int *x1, int *y1, int 
     *y2 = *y1 + height;
 }
 
-void draw_background()
+void draw_background() { ctrlmenu_invalidate(CM_FULL); }
+
+void draw_background_body() { ctrlmenu_invalidate(CM_BODY); }
+
+void draw_background_time() { ctrlmenu_invalidate(CM_CLOCK); }
+
+static void paint_header()
 {
-    draw_background_region(0, 0, win_width, win_height);
+    xapi_DrawText(drawing_surface, 30, 18, cm_tr("控制中心", "Control Center"), 40, 0xffffffff);
+    xapi_DrawRect(drawing_surface, 0, 116, win_width - 1, 120, 0x00a2e8ff, true);
+    if (cindex == 1) xapi_DrawRect(drawing_surface, 280, 60, 386, 120, 0x00a2e8ff, true);
+    else if (cindex == 2) xapi_DrawRect(drawing_surface, 386, 60, 544, 120, 0x00a2e8ff, true);
+    else xapi_DrawRect(drawing_surface, 544, 60, 670, 120, 0x00a2e8ff, true);
+    xapi_DrawText(drawing_surface, 312, 64, cm_tr("主页", "Home"), 16, 0xffffffff);
+    xapi_DrawText(drawing_surface, 412, 64, cm_tr("应用陈列柜", "Apps"), 16, 0xffffffff);
+    xapi_DrawText(drawing_surface, 576, 64, cm_tr("控制台", "Panel"), 16, 0xffffffff);
 }
 
-void draw_background_body()
+static void paint_clock()
 {
-    draw_background_region(0, 121, win_width, win_height);
-}
-
-void draw_background_time()
-{
-    draw_background_region(900, 18, win_width - 8, 68);
-}
-
-static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 refresh_x2, UINT64 refresh_y2)
-{
-    if (dont_refresh) return;
-    ctrlmenu_background_draw_guard draw_guard;
-    g_ctrlmenu_language = read_settings_language();
-    about_memory_show_mb = read_settings_bool("memory_mb", about_memory_show_mb);
-    const char *background_path = get_ctrlmenu_background_file_path();
-    if (!draw_ctrlmenu_background_image(background_path) &&
-        (background_path == NULL || strcmp(background_path, CTRLMENU_CONFIG_BACKGROUND) != 0) &&
-        !draw_ctrlmenu_background_image(CTRLMENU_CONFIG_BACKGROUND))
-    {
-        draw_ctrlmenu_background_image(CTRLMENU_FALLBACK_BACKGROUND);
-    }
-    xapi_DrawText(handle, 30, 18, cm_tr("控制中心", "Control Center"), 40, 0xffffffff);
-    xapi_DrawRect(handle, 0, 116, win_width - 1, 120, 0x00a2e8ff, true);
-
-    if (cindex == 1) 
-    {
-        xapi_DrawRect(handle, 280, 60, 386, 120, 0x00a2e8ff, true);
-        draw_mainpage();
-    }
-    else if (cindex == 2) 
-    {
-        xapi_DrawRect(handle, 386, 60, 544, 120, 0x00a2e8ff, true);
-        draw_app_showcase();
-    }
-    else if (cindex == 3)
-    {
-        xapi_DrawRect(handle, 544, 60, 670, 120, 0x00a2e8ff, true);
-        draw_setting();
-    }
-
-    xapi_DrawText(handle, 312, 64, cm_tr("主页", "Home"), 16, 0xffffffff);
-    xapi_DrawText(handle, 412, 64, cm_tr("应用陈列柜", "Apps"), 16, 0xffffffff);
-    xapi_DrawText(handle, 576, 64, cm_tr("控制台", "Panel"), 16, 0xffffffff);
-
     char time_str_buffer[64];
     memset(time_str_buffer, 0, 64);
 
@@ -458,9 +440,8 @@ static void draw_background_region(UINT64 refresh_x1, UINT64 refresh_y1, UINT64 
         sprintf(time_str_buffer, "%d 年 %d 月 %d 日 %s %02u:%02u", tm.tm_year, tm.tm_mon, tm.tm_mday,
                 wdaystr_table_zh[wday_index], tm.tm_hour, tm.tm_min);
     }
-    xapi_DrawText(handle, 940, 44, time_str_buffer, 16, 0xffffffff);
+    xapi_DrawText(ctrlmenu_draw_handle(), 940, 44, time_str_buffer, 16, 0xffffffff);
 
-    xapi_RefreshPartWindow(handle, refresh_x1, refresh_y1, refresh_x2, refresh_y2);
 }
 
 void draw_mainpage()
@@ -485,21 +466,21 @@ void draw_mainpage()
     int user_y2 = 260;
     ctrlmenu_draw_card(user_x1, user_y1, user_x2, user_y2, CTRLMENU_PANEL);
     ctrlmenu_draw_app_icon(user_x1 + 18, user_y1 + 32, (char *)"user");
-    xapi_DrawText(handle, user_x1 + 76, user_y1 + 24, cm_tr("当前账户", "Current Account"), 11, CTRLMENU_TEXT_DIM);
-    xapi_DrawText(handle, user_x1 + 76, user_y1 + 54, user_info.name, 18, CTRLMENU_WHITE);
+    xapi_DrawText(ctrlmenu_draw_handle(), user_x1 + 76, user_y1 + 24, cm_tr("当前账户", "Current Account"), 11, CTRLMENU_TEXT_DIM);
+    xapi_DrawText(ctrlmenu_draw_handle(), user_x1 + 76, user_y1 + 54, user_info.name, 18, CTRLMENU_WHITE);
 
     int system_x1 = 368;
     int system_y1 = 140;
     int system_x2 = (int)win_width - 24;
     int system_y2 = 260;
     ctrlmenu_draw_card(system_x1, system_y1, system_x2, system_y2, CTRLMENU_PANEL);
-    xapi_DrawText(handle, system_x1 + 18, system_y1 + 16, cm_tr("XJ380 操作系统", "XJ380 Operating System"),
+    xapi_DrawText(ctrlmenu_draw_handle(), system_x1 + 18, system_y1 + 16, cm_tr("XJ380 操作系统", "XJ380 Operating System"),
                   18, CTRLMENU_WHITE);
-    xapi_DrawText(handle, system_x1 + 18, system_y1 + 48, OS_VERSION, 11, CTRLMENU_TEXT_DIM);
+    xapi_DrawText(ctrlmenu_draw_handle(), system_x1 + 18, system_y1 + 48, OS_VERSION, 11, CTRLMENU_TEXT_DIM);
     ctrlmenu_draw_status_row(system_x1 + 18, system_y1 + 80, cm_tr("系统版本", "System Version"), system_version);
     ctrlmenu_draw_status_row(system_x1 + 310, system_y1 + 80, cm_tr("内核版本", "Kernel Version"), (char *)KN_VERSION);
 
-    xapi_DrawText(handle, 24, 282, cm_tr("常用入口", "Quick Access"), 16, CTRLMENU_WHITE);
+    xapi_DrawText(ctrlmenu_draw_handle(), 24, 282, cm_tr("常用入口", "Quick Access"), 16, CTRLMENU_WHITE);
     int home_apps[] = {0, 1, 2, 3, 4, 5};
     for (int i = 0; i < (int)(sizeof(home_apps) / sizeof(home_apps[0])); i++)
     {
@@ -514,20 +495,20 @@ void draw_mainpage()
     if (info_y + 86 < (int)win_height - 50)
     {
         ctrlmenu_draw_card(info_x1, info_y, info_x2, info_y + 86, CTRLMENU_PANEL);
-        xapi_DrawText(handle, info_x1 + 16, info_y + 14, cm_tr("系统状态", "System Status"), 16, CTRLMENU_WHITE);
+        xapi_DrawText(ctrlmenu_draw_handle(), info_x1 + 16, info_y + 14, cm_tr("系统状态", "System Status"), 16, CTRLMENU_WHITE);
         ctrlmenu_draw_status_row(info_x1 + 16, info_y + 48, cm_tr("运行内存", "Memory"), memory_size);
         ctrlmenu_draw_status_row(info_x1 + 260, info_y + 48, cm_tr("分辨率", "Resolution"), resolution);
         ctrlmenu_draw_status_row(info_x1 + 504, info_y + 48, cm_tr("当前时间", "Current Time"), datetime);
     }
 
-    xapi_DrawRect(handle, 8, win_height - 38, win_width - 8, win_height - 8, 0x00a2e8ff, true);
-    xapi_DrawText(handle, 16, win_height - 38, cm_tr("→ 返回桌面", "-> Back to Desktop"), 16, 0xffffffff);
+    xapi_DrawRect(ctrlmenu_draw_handle(), 8, win_height - 38, win_width - 8, win_height - 8, 0x00a2e8ff, true);
+    xapi_DrawText(ctrlmenu_draw_handle(), 16, win_height - 38, cm_tr("→ 返回桌面", "-> Back to Desktop"), 16, 0xffffffff);
 }
 
 void draw_app_showcase()
 {
-    xapi_DrawText(handle, 24, 136, cm_tr("应用陈列柜", "App Showcase"), 24, CTRLMENU_WHITE);
-    xapi_DrawText(handle, 24, 176, cm_tr("选择分类或直接启动应用", "Choose a category or launch an app directly"),
+    xapi_DrawText(ctrlmenu_draw_handle(), 24, 136, cm_tr("应用陈列柜", "App Showcase"), 24, CTRLMENU_WHITE);
+    xapi_DrawText(ctrlmenu_draw_handle(), 24, 176, cm_tr("选择分类或直接启动应用", "Choose a category or launch an app directly"),
                   11, CTRLMENU_TEXT_DIM);
 
     int category_x1 = 24;
@@ -538,8 +519,8 @@ void draw_app_showcase()
         int y1 = category_y + i * 42;
         int y2 = y1 + 30;
         UINT32 color = (i == g_app_showcase_category) ? CTRLMENU_CARD_ACTIVE : CTRLMENU_CARD;
-        xapi_DrawRect(handle, category_x1, y1, category_x2, y2, color, true);
-        xapi_DrawText(handle, category_x1 + 14, y1 + 5, ctrlmenu_category_title(&g_ctrlmenu_categories[i]), 11,
+        xapi_DrawRect(ctrlmenu_draw_handle(), category_x1, y1, category_x2, y2, color, true);
+        xapi_DrawText(ctrlmenu_draw_handle(), category_x1 + 14, y1 + 5, ctrlmenu_category_title(&g_ctrlmenu_categories[i]), 11,
                       CTRLMENU_WHITE);
     }
 
@@ -548,9 +529,9 @@ void draw_app_showcase()
     int panel_x2 = (int)win_width - 24;
     int panel_y2 = (int)win_height - 24;
     ctrlmenu_draw_card(panel_x1, panel_y1, panel_x2, panel_y2, CTRLMENU_PANEL);
-    xapi_DrawText(handle, panel_x1 + 16, panel_y1 + 14,
+    xapi_DrawText(ctrlmenu_draw_handle(), panel_x1 + 16, panel_y1 + 14,
                   ctrlmenu_category_title(&g_ctrlmenu_categories[g_app_showcase_category]), 18, CTRLMENU_WHITE);
-    xapi_DrawText(handle, panel_x1 + 16, panel_y1 + 48,
+    xapi_DrawText(ctrlmenu_draw_handle(), panel_x1 + 16, panel_y1 + 48,
                   cm_tr("点击卡片启动应用；控制面板会在当前控制中心内打开。",
                         "Click a card to launch an app; Control Panel opens here."),
                   11, CTRLMENU_TEXT_DIM);
@@ -669,7 +650,7 @@ static bool save_default_app_path(int id, const char *path)
 static bool create_input_box(const char *initial_value, CtrlmenuInputTarget target,
                              int default_app_id)
 {
-    if (charbox_input_id != 0 || target == CM_INPUT_NONE) return false;
+    if (dont_refresh || target == CM_INPUT_NONE) return false;
 
     memset(charbox_buffer, 0, sizeof(charbox_buffer));
     if (initial_value != NULL)
@@ -678,40 +659,17 @@ static bool create_input_box(const char *initial_value, CtrlmenuInputTarget targ
     }
 
     dont_refresh = true;
-    xapi_DrawRect(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300,
-                  win_height / 2 + 50, 0x007accff, true);
-    xapi_DrawText(handle, win_width / 2 - 300 + 8, win_height / 2 - 50 + 4,
-                  cm_tr("输入新的值：", "Enter a new value:"), 11, 0xffffffff);
-    xapi_Button(handle, 114514, win_width / 2 + 300 - 58, win_height / 2 + 50 - 32,
-                cm_tr("取消", "Cancel"));
-    xapi_Button(handle, 114515, win_width / 2 + 300 - 116, win_height / 2 + 50 - 32,
-                cm_tr("确定", "OK"));
-    charbox_input_id =
-        xapi_PutTextInputBox(handle, win_width / 2 - 300 + 8, win_height / 2 - 12, 584, charbox_buffer);
-    if (charbox_input_id == 0)
-    {
-        xapi_DeleteButton(handle, 114514);
-        xapi_DeleteButton(handle, 114515);
-        dont_refresh = false;
-        draw_background_body();
-        return false;
-    }
-
     charbox_target = target;
     charbox_default_app_id = default_app_id;
-    xapi_RefreshPartWindow(handle, win_width / 2 - 300, win_height / 2 - 50, win_width / 2 + 300,
-                           win_height / 2 + 50);
+    draw_background_body();
     return true;
 }
 
 void delete_input_box(bool save)
 {
-    if (charbox_input_id == 0) return;
+    if (!dont_refresh) return;
 
     if (save) xapi_GetTextInputBox(charbox_input_id, charbox_buffer);
-    xapi_DeleteTextInputBox(charbox_input_id);
-    xapi_DeleteButton(handle, 114514);
-    xapi_DeleteButton(handle, 114515);
     charbox_input_id = 0;
 
     CtrlmenuInputTarget target         = charbox_target;
@@ -1328,4 +1286,71 @@ char *get_ctrlmenu_background_file_path()
                                      sizeof(ctrlmenu_background_file_path)))
         strcpy(ctrlmenu_background_file_path, CTRLMENU_CONFIG_BACKGROUND);
     return ctrlmenu_background_file_path;
+}
+
+static void paint_input_dialog()
+{
+    ctrlmenu_reset_controls(); // Underlying controls must not receive modal input.
+    int x = (int)win_width / 2 - 300, y = (int)win_height / 2 - 50;
+    xapi_DrawRect(drawing_surface, x, y, x + 600, y + 100, 0x007accff, true);
+    xapi_DrawText(drawing_surface, x + 8, y + 4, cm_tr("输入新的值：", "Enter a new value:"), 11, 0xffffffff);
+    ctrlmenu_control(XPAINT_BUTTON, 114514, x + 542, y + 68, cm_tr("取消", "Cancel"));
+    ctrlmenu_control(XPAINT_BUTTON, 114515, x + 484, y + 68, cm_tr("确定", "OK"));
+    XPaintControl *input = ctrlmenu_control(XPAINT_TEXT_INPUT, 1400000, x + 8, y + 38, charbox_buffer);
+    if (input) { input->width = 584; input->flags = XPAINT_CONTROL_FOCUS; }
+}
+
+void ctrlmenu_render_pending()
+{
+    if (!pending_damage) return;
+    unsigned damage = pending_damage;
+    pending_damage = 0;
+    // The fixed header has no clock area on narrow displays. Consume that
+    // invalidation without repeatedly retrying an empty/out-of-bounds frame.
+    if (win_width <= 948 || win_height <= 68) damage &= ~CM_CLOCK;
+    if (!damage) return;
+    INT64 surface = xapi_BeginPaint(handle, win_width, win_height);
+    if (surface <= 0) { pending_damage |= damage; return; }
+    drawing_surface = (HDLE)surface;
+    bool content = damage & (CM_FULL | CM_BODY | CM_CONTENT);
+    bool full = damage & CM_FULL;
+    int x1 = 0, y1 = full ? 0 : 121, x2 = (int)win_width, y2 = (int)win_height;
+    if (!content) { x1 = 900; y1 = 18; x2 -= 8; y2 = 68; }
+    else if (!(damage & (CM_FULL | CM_BODY)) && cindex == 3) x1 = (int)(win_width / 10 * 3) + 16;
+    bool okay = restore_background(x1, y1, x2, y2);
+    g_ctrlmenu_language = read_settings_language();
+    about_memory_show_mb = read_settings_bool("memory_mb", about_memory_show_mb);
+    if (full) paint_header();
+    if (full || !content) paint_clock();
+    if (content)
+    {
+        ctrlmenu_settings_sync_inputs();
+        ctrlmenu_reset_controls();
+        if (cindex == 1) draw_mainpage();
+        else if (cindex == 2) draw_app_showcase();
+        else
+        {
+            ctrlmenu_settings_prepare_data(damage & (CM_FULL | CM_BODY));
+            draw_setting(x1 == 0);
+        }
+        if (dont_refresh) paint_input_dialog();
+        okay = okay && frame_controls_valid &&
+               xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count) == 0;
+    }
+    xapi_RefreshPartWindow(drawing_surface, x1, y1, x2, y2);
+    if (content && (damage & CM_CLOCK) && !full)
+    {
+        okay = restore_background(900, 18, (int)win_width - 8, 68) && okay;
+        paint_clock();
+        xapi_RefreshPartWindow(drawing_surface, 900, 18, win_width - 8, 68);
+    }
+    if (!okay) xapi_CancelPaint(handle, drawing_surface);
+    else okay = xapi_EndPaint(handle, drawing_surface) == 0;
+    drawing_surface = 0;
+    if (!okay) pending_damage |= damage;
+    else if (content)
+    {
+        ctrlmenu_settings_controls_committed();
+        charbox_input_id = dont_refresh ? ctrlmenu_control_id(1400000) : 0;
+    }
 }

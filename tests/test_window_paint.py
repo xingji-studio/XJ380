@@ -108,6 +108,31 @@ int main()
 
             stub("xpaint.h", (ROOT / "include/xpaint.h").read_text())
             stub("graphics/window/paint.h", (ROOT / "include/graphics/window/paint.h").read_text())
+            stub("graphics/window/paint_controls.h", r'''
+#pragma once
+#include <syscall/pxapi.h>
+#include <xpaint.h>
+struct PaintControls { unsigned count; };
+inline int prepare_paint_controls(WINDOWLS *, SHEET *, XPaintControl *, unsigned n, PaintControls **out)
+{
+    *out = (PaintControls *)test_allocate(sizeof(PaintControls));
+    (*out)->count = n;
+    return 0;
+}
+inline bool render_paint_controls(PaintControls *, const XPaintControl *, unsigned) { return true; }
+inline void publish_paint_controls(SHEET *, PaintControls *) {}
+inline void destroy_paint_controls(PaintControls *p) { test_free(p); }
+''')
+            stub("syscall/xapi_user.h", r'''
+#pragma once
+#include <syscall/pxapi.h>
+using page_directory_t = int;
+inline page_directory_t *xapi_current_pagedir() { return nullptr; }
+inline bool copy_from_user_pagedir(page_directory_t *, void *out, const void *in, size_t n)
+{ if (!in) return false; std::memcpy(out, in, n); return true; }
+inline bool copy_to_user_pagedir(page_directory_t *, void *out, const void *in, size_t n)
+{ if (!out) return false; std::memcpy(out, in, n); return true; }
+''')
             source = (ROOT / "graphics/window/paint.cpp").read_text()
             names = sorted(set(re.findall(r"\bXAPI_\w+", source)))
             constants = "\n".join(f"#define {name} {i + 100}" for i, name in enumerate(names))

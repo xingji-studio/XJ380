@@ -3,6 +3,7 @@
 #include <proto.hpp>
 #include <ttf.h>
 #include <syscall/syscall.h>
+#include <graphics/window/paint.h>
 
 button_regt_p first_button;
 
@@ -18,6 +19,19 @@ static void draw_switch_components(button_regt_p button)
 {
     if (button == NULL || button->obj_sheet == NULL) return;
 
+    if (window_paint_manages_controls(button->obj_sheet))
+    {
+        button_regt local = *button;
+        local.x1 = local.y1 = 0;
+        window_paint_render_control(button->obj_sheet, button->x1, button->y1, SWITCH_WIDTH, SWITCH_HEIGHT,
+            [](SHEET *target, void *context) {
+                button_regt *copy = (button_regt *)context;
+                copy->obj_sheet = target;
+                draw_switch_components(copy);
+            }, &local);
+        return;
+    }
+
     SHEET_BUFFER *mtl = NULL;
     LoadPictureOgM(&mtl, (char *)switch_theme_path(button->switch_status));
     if (mtl == NULL) return;
@@ -30,6 +44,7 @@ static void draw_switch_components(button_regt_p button)
 void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, int CRLid)
 {
     if (sheet == NULL) return;
+    window_paint_note_control_change(sheet);
 
     button_regt_p new_button = (button_regt_p)malloc(sizeof(button_regt));
     if (new_button == NULL) return;
@@ -68,6 +83,7 @@ void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, in
 static void register_switch_components(SHEET *sheet, int x1, int y1, int CRLid, int status)
 {
     if (sheet == NULL) return;
+    window_paint_note_control_change(sheet);
 
     button_regt_p new_switch = (button_regt_p)malloc(sizeof(button_regt));
     if (new_switch == NULL) return;
@@ -110,6 +126,7 @@ void unregister_button_components(SHEET *sheet, int CRLid)
         button_regt_p next = front_p->next;
         if (front_p->obj_sheet == sheet && front_p->CRLid == CRLid)
         {
+            window_paint_note_control_change(sheet);
             if (front_p->prev != NULL)
                 front_p->prev->next = front_p->next;
             else
@@ -129,6 +146,7 @@ void unregister_switch_components(SHEET *sheet, int CRLid)
         button_regt_p next = front_p->next;
         if (front_p->obj_sheet == sheet && front_p->CRLid == CRLid && front_p->is_switch)
         {
+            window_paint_note_control_change(sheet);
             if (front_p->prev != NULL)
                 front_p->prev->next = front_p->next;
             else
@@ -147,6 +165,7 @@ void set_switch_components(SHEET *sheet, int CRLid, int status)
     {
         if (front_p->obj_sheet == sheet && front_p->CRLid == CRLid && front_p->is_switch)
         {
+            window_paint_note_control_change(sheet);
             front_p->switch_status = status != 0 ? 1 : 0;
             draw_switch_components(front_p);
         }
@@ -173,6 +192,7 @@ void process_click_event(SHEET *current_sht, int x, int y)
                 {
                     if (front_p->is_switch)
                     {
+                        window_paint_note_control_change(current_sht);
                         front_p->switch_status = front_p->switch_status == 0 ? 1 : 0;
                         draw_switch_components(front_p);
                         refresh_part_sheet(sht_img, getBX(sht_img, current_sht) + front_p->x1,
@@ -184,7 +204,7 @@ void process_click_event(SHEET *current_sht, int x, int y)
                     }
                     else
                     {
-                        do_message(MSG_CRL, front_p->CRLid, NULL, current_window->WinMPf, current_window->w_task);
+                        do_message(MSG_CRL, front_p->CRLid, 0, current_window->WinMPf, current_window->w_task);
                     }
                 }
             }
@@ -239,4 +259,77 @@ void put_switch_theme(WINDOWLS *windowls, int x, int y, int status, int CRLid)
     tmp.prev = NULL;
     tmp.next = NULL;
     draw_switch_components(&tmp);
+}
+
+// Immutable decoded themes are shared by transactional windows. Duplicate
+// first loads are harmless; only a complete image is published to the cache.
+static SHEET_BUFFER *paint_button_themes[3];
+
+static SHEET_BUFFER *paint_button_theme(unsigned index)
+{
+    SHEET_BUFFER *pixels = __atomic_load_n(&paint_button_themes[index], __ATOMIC_ACQUIRE);
+    if (pixels) return pixels;
+    SHEET_BUFFER *loaded = (SHEET_BUFFER *)malloc(52 * 24 * sizeof(SHEET_BUFFER));
+    if (!loaded) return NULL;
+    const char *path = index == 0 ? "/system/icon/button.png" : switch_theme_path(index == 2);
+    if (!LoadPicture(loaded, 52, 24, (char *)path)) { free(loaded); return NULL; }
+    SHEET_BUFFER *expected = NULL;
+    if (!__atomic_compare_exchange_n(&paint_button_themes[index], &expected, loaded, false,
+                                      __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+    {
+        free(loaded);
+        return expected;
+    }
+    return loaded;
+}
+
+bool draw_paint_button(SHEET *sheet, button_regt *button, const char *label)
+{
+    SHEET_BUFFER *theme = paint_button_theme(button->is_switch ? (button->switch_status ? 2 : 1) : 0);
+    if (!theme) return false;
+    int width = button->x2 - button->x1;
+    if (button->is_switch)
+        copy_buffer_blend_by_id(sht_img, sheet, theme, button->x1, button->y1, SWITCH_WIDTH, SWITCH_HEIGHT);
+    else
+    {
+        SHEET_BUFFER *pixels = (SHEET_BUFFER *)malloc((size_t)width * 24 * sizeof(SHEET_BUFFER));
+        if (!pixels) return false;
+        resize_theme_width(pixels, theme, width, 52, 24);
+        copy_buffer_blend_by_id(sht_img, sheet, pixels, button->x1, button->y1, width, 24);
+        free(pixels);
+        uint32_t ignored = 0;
+        print_box_ttfl_deferred(sht_img, sheet, (char *)label, {0, 0, 0, 255}, button->x1 + 11,
+                                 button->y1 + 1, 10, &ignored);
+    }
+    return true;
+}
+
+button_regt *replace_paint_buttons(SHEET *sheet, button_regt *replacement)
+{
+    button_regt *removed = NULL;
+    button_regt **link = &first_button, *previous = NULL;
+    while (*link)
+    {
+        button_regt *item = *link;
+        if (item->obj_sheet == sheet)
+        {
+            *link = item->next;
+            if (*link) (*link)->prev = previous;
+            item->next = removed;
+            removed = item;
+        }
+        else { previous = item; link = &item->next; }
+    }
+    while (replacement)
+    {
+        button_regt *item = replacement;
+        replacement = item->next;
+        item->obj_sheet = sheet;
+        item->prev = previous;
+        item->next = NULL;
+        *link = item;
+        previous = item;
+        link = &item->next;
+    }
+    return removed;
 }

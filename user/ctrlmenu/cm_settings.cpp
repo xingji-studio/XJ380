@@ -10,12 +10,12 @@
 static const char *CM_SETTINGS_PATH = "/system/resources/ctrlmenu.settings";
 static const int   CM_MAX_PAGES = 16;
 static const int   CM_MAX_ITEMS = 256;
-static const int   CM_MAX_ACTIVE_CONTROLS = 192;
 static const int   CM_CONTENT_TOP = 132;
 static const int   CM_SCROLLBAR_ID = 52000;
 /* Keep synthetic control IDs far away from window-manager allocated text-box IDs. */
 static const int   CM_ITEM_BUTTON_BASE = 1000000;
 static const int   CM_ITEM_SWITCH_BASE = 1100000;
+static const int   CM_ITEM_INPUT_BASE = 1500000;
 static const int   CM_APP_BUTTON_BASE = 1200000;
 
 enum CmSettingItemType
@@ -41,6 +41,7 @@ struct CmSettingItem
     int               height;
     UINT64            input_id;
     bool              input_initialized;
+    bool              input_reset;
     char              input_buffer[256];
 };
 
@@ -52,24 +53,13 @@ struct CmSettingPage
     int   item_count;
 };
 
-struct CmActiveControl
-{
-    UINT64 id;
-    int    type;
-};
-
 static char            *g_config_data = NULL;
 static CmSettingPage    g_pages[CM_MAX_PAGES];
 static CmSettingItem    g_items[CM_MAX_ITEMS];
-static CmActiveControl  g_active_controls[CM_MAX_ACTIVE_CONTROLS];
 static int              g_page_count = 0;
 static int              g_item_count = 0;
-static int              g_active_control_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
-static int              g_controls_page = -1;
-static int              g_controls_scroll = -1;
-static bool             g_skip_control_creation = false;
 
 static char *cm_trim(char *text)
 {
@@ -250,38 +240,66 @@ static bool cm_fully_visible(int y, int height)
     return y >= CM_CONTENT_TOP && y + height <= cm_content_bottom();
 }
 
-static void cm_remember_control(UINT64 id, int type)
+void ctrlmenu_settings_sync_inputs()
 {
-    if (g_active_control_count >= CM_MAX_ACTIVE_CONTROLS) return;
-    g_active_controls[g_active_control_count].id = id;
-    g_active_controls[g_active_control_count].type = type;
-    g_active_control_count++;
+    for (int i = 0; i < g_item_count; ++i)
+        if (g_items[i].input_id && !g_items[i].input_reset)
+            xapi_GetTextInputBox(g_items[i].input_id, g_items[i].input_buffer);
 }
 
 static void cm_clear_controls()
 {
-    for (int i = 0; i < g_item_count; i++)
-    {
-        if (g_items[i].input_id != 0) xapi_GetTextInputBox(g_items[i].input_id, g_items[i].input_buffer);
-    }
-    for (int i = 0; i < g_active_control_count; i++)
-    {
-        if (g_active_controls[i].type == 1) xapi_DeleteSwitch(handle, g_active_controls[i].id);
-        else if (g_active_controls[i].type == 2) xapi_DeleteTextInputBox(g_active_controls[i].id);
-        else xapi_DeleteButton(handle, g_active_controls[i].id);
-    }
-    for (int i = 0; i < g_item_count; i++) g_items[i].input_id = 0;
-    g_active_control_count = 0;
-    g_controls_page = -1;
-    g_controls_scroll = -1;
-    xapi_DeleteScrollBar(handle, CM_SCROLLBAR_ID);
+    ctrlmenu_settings_sync_inputs();
 }
 
-void ctrlmenu_settings_hide_controls()
+void ctrlmenu_settings_hide_controls() { cm_clear_controls(); }
+
+void ctrlmenu_settings_controls_committed()
 {
-    cm_clear_controls();
-    g_controls_page = -1;
-    g_controls_scroll = -1;
+    for (int i = 0; i < g_item_count; ++i)
+    {
+        g_items[i].input_id = ctrlmenu_control_id(CM_ITEM_INPUT_BASE + i);
+        if (g_items[i].input_id) g_items[i].input_reset = false;
+    }
+}
+
+static RunfileSettings_Item cached_apps[128];
+static int cached_app_count;
+static bool cached_apps_available;
+static char cached_network[1024];
+static bool cached_network_available;
+static int cached_data_page = -1;
+
+void ctrlmenu_settings_prepare_data(bool reload)
+{
+    if (!reload && cached_data_page == setting_cindex) return;
+    cached_data_page = setting_cindex;
+    if (setting_cindex == 4)
+    {
+        UserInfo user;
+        xapi_GetCurrentUser(&user);
+        char path[256];
+        snprintf(path, sizeof(path), "/users/%s/runfile.dat", user.name);
+        XFILE *file = xapi_OpenFile(path);
+        cached_app_count = 0;
+        cached_apps_available = file && file->buffer && file->length >= sizeof(RunfileSettings_Item);
+        if (cached_apps_available)
+        {
+            UINT64 count = file->length / sizeof(RunfileSettings_Item);
+            if (count > 128) count = 128;
+            memcpy(cached_apps, file->buffer, count * sizeof(RunfileSettings_Item));
+            while ((UINT64)cached_app_count < count && cached_apps[cached_app_count].exname[0])
+                ++cached_app_count;
+        }
+        if (file) xapi_CloseFile(file);
+    }
+    if (setting_cindex == 2)
+    {
+        memset(cached_network, 0, sizeof(cached_network));
+        int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
+        cached_network_available = fd >= 0;
+        if (fd >= 0) { read(fd, cached_network, sizeof(cached_network) - 1); close(fd); }
+    }
 }
 
 #include "cm_appearance.h"
@@ -349,19 +367,21 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
         const char *name = value + 1;
         if (strncmp(name, "network_", 8) == 0)
         {
-            char data[1024] = {0};
-            int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
-            if (fd >= 0)
+            char data[sizeof(cached_network)];
+            memcpy(data, cached_network, sizeof(data));
+            const char *key = name + 8;
+            char *line = data;
+            while (line && *line)
             {
-                int got = read(fd, data, sizeof(data) - 1); close(fd);
-                const char *key = name + 8; char *line = data;
-                while (got > 0 && line && *line)
+                char *next = strchr(line, '\n');
+                if (next) *next++ = '\0';
+                char *eq = strchr(line, '=');
+                if (eq)
                 {
-                    char *next = strchr(line, '\n'); if (next) *next++ = '\0';
-                    char *eq = strchr(line, '=');
-                    if (eq) { *eq = '\0'; if (strcmp(line, key) == 0) { strncpy(buffer, eq + 1, size - 1); break; } }
-                    line = next;
+                    *eq = '\0';
+                    if (strcmp(line, key) == 0) { strncpy(buffer, eq + 1, size - 1); break; }
                 }
+                line = next;
             }
         }
         else if (strcmp(name, "timezone") == 0)
@@ -420,41 +440,12 @@ static bool cm_value_is_true(char *value)
     return strcmp(resolved, "1") == 0 || strcmp(resolved, "true") == 0 || strcmp(resolved, "on") == 0;
 }
 
-static int cm_default_app_count()
-{
-    UserInfo user;
-    xapi_GetCurrentUser(&user);
-    char path[256];
-    snprintf(path, sizeof(path), "/users/%s/runfile.dat", user.name);
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL || file->buffer == NULL || file->length < sizeof(RunfileSettings_Item))
-    {
-        if (file != NULL) xapi_CloseFile(file);
-        return 0;
-    }
-
-    RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
-    UINT64 available = file->length / sizeof(RunfileSettings_Item);
-    if (available > 1024) available = 1024;
-    int count = 0;
-    while ((UINT64)count < available && count < 128 && settings->items[count].exname[0] != '\0') count++;
-    xapi_CloseFile(file);
-    return count;
-}
+static int cm_default_app_count() { return cached_app_count; }
 
 static int cm_network_line_count()
 {
-    char buffer[1024];
-    int  fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
-    if (fd < 0) return 1;
-    int got = read(fd, buffer, sizeof(buffer) - 1);
-    close(fd);
-    if (got <= 0) return 1;
     int count = 1;
-    for (int i = 0; i < got; i++)
-    {
-        if (buffer[i] == '\n') count++;
-    }
+    for (const char *p = cached_network; *p; ++p) if (*p == '\n') ++count;
     return count;
 }
 
@@ -491,81 +482,59 @@ static int cm_item_height(CmSettingItem *item)
 
 static void cm_draw_card(int y, int height)
 {
-    xapi_DrawRect(handle, cm_content_left(), y, cm_content_right(), y + height - 6, 0x173c58e8, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), cm_content_left(), y, cm_content_right(), y + height - 6, 0x173c58e8, true);
 }
 
 static void cm_draw_default_apps(int y)
 {
-    UserInfo user;
-    xapi_GetCurrentUser(&user);
-    char path[256];
-    snprintf(path, sizeof(path), "/users/%s/runfile.dat", user.name);
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL)
+    if (!cached_apps_available)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(handle, cm_content_left(), y,
+            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y,
                           cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."), 11,
                           0xffffffff);
         return;
     }
-
-    if (file->buffer == NULL || file->length < sizeof(RunfileSettings_Item))
-    {
-        xapi_CloseFile(file);
-        if (cm_fully_visible(y, 30))
-            xapi_DrawText(handle, cm_content_left(), y,
-                          cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."), 11,
-                          0xffffffff);
-        return;
-    }
-
-    RunfileSettings_Format *settings = (RunfileSettings_Format *)file->buffer;
-    UINT64 available = file->length / sizeof(RunfileSettings_Item);
-    if (available > 1024) available = 1024;
-    for (UINT64 i = 0; i < available && i < 128 && settings->items[i].exname[0] != '\0'; i++)
+    for (int i = 0; i < cached_app_count; ++i)
     {
         int row_y = y + (int)i * 54;
         if (!cm_fully_visible(row_y, 50)) continue;
         cm_draw_card(row_y, 54);
         char extension[16] = ".";
-        memcpy(extension + 1, settings->items[i].exname, sizeof(settings->items[i].exname));
-        extension[sizeof(settings->items[i].exname) + 1] = '\0';
-        char describe[sizeof(settings->items[i].describe)];
-        char runpath[sizeof(settings->items[i].runpath)];
-        memcpy(describe, settings->items[i].describe, sizeof(describe));
-        memcpy(runpath, settings->items[i].runpath, sizeof(runpath));
+        memcpy(extension + 1, cached_apps[i].exname, sizeof(cached_apps[i].exname));
+        extension[sizeof(cached_apps[i].exname) + 1] = '\0';
+        char describe[sizeof(cached_apps[i].describe)];
+        char runpath[sizeof(cached_apps[i].runpath)];
+        memcpy(describe, cached_apps[i].describe, sizeof(describe));
+        memcpy(runpath, cached_apps[i].runpath, sizeof(runpath));
         describe[sizeof(describe) - 1] = '\0';
         runpath[sizeof(runpath) - 1] = '\0';
-        xapi_DrawText(handle, cm_content_left() + 14, row_y + 7, extension, 11, 0xffffffff);
-        xapi_DrawText(handle, cm_content_left() + 112, row_y + 7, describe, 11, 0xc8f7ffff);
-        xapi_DrawText(handle, cm_content_left() + 14, row_y + 28, runpath, 9, 0xb8d8e8ff);
+        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 7, extension, 11, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 112, row_y + 7, describe, 11, 0xc8f7ffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 28, runpath, 9, 0xb8d8e8ff);
         UINT64 id = CM_APP_BUTTON_BASE + i;
-        xapi_Button(handle, id, cm_content_right() - 82, row_y + 11, cm_text((char *)"更改^Change"));
-        cm_remember_control(id, 0);
+        ctrlmenu_control(XPAINT_BUTTON, id, cm_content_right() - 82, row_y + 11, cm_text((char *)"更改^Change"));
     }
-    xapi_CloseFile(file);
 }
 
 static void cm_draw_network_status(int y)
 {
     char buffer[1024];
     memset(buffer, 0, sizeof(buffer));
-    int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
-    if (fd < 0)
+    memcpy(buffer, cached_network, sizeof(buffer));
+    if (!cached_network_available)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(handle, cm_content_left(), y,
+            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y,
                           cm_text((char *)"网络运行态不可用。^Network runtime status is unavailable."), 11,
                           0xffffffff);
         return;
     }
-    int got = read(fd, buffer, sizeof(buffer) - 1);
-    close(fd);
+    int got = (int)strlen(buffer);
     if (got <= 0)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(handle, cm_content_left(), y, cm_text((char *)"状态文件为空。^Status file is empty."), 11,
+            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y, cm_text((char *)"状态文件为空。^Status file is empty."), 11,
                           0xffffffff);
         return;
     }
@@ -581,7 +550,7 @@ static void cm_draw_network_status(int y)
         if (*text != '\0' && cm_fully_visible(row_y, 24))
         {
             UINT32 color = text[0] == '[' ? 0x00a2e8ff : 0xffffffff;
-            xapi_DrawText(handle, cm_content_left() + 10, row_y, text, 11, color);
+            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 10, row_y, text, 11, color);
         }
         line_index++;
         line = next;
@@ -597,17 +566,12 @@ static void cm_draw_dynamic(CmSettingItem *item, int y)
 
 static void cm_draw_button_control(UINT64 id, int x, int y, char *label)
 {
-    // Cards repaint their background on every update. Recreate only the button
-    // artwork/registration while keeping text boxes and their focus intact.
-    if (g_skip_control_creation) xapi_DeleteButton(handle, id);
-    xapi_Button(handle, id, x, y, label);
-    if (!g_skip_control_creation) cm_remember_control(id, 0);
+    ctrlmenu_control(XPAINT_BUTTON, id, x, y, label);
 }
 
 static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
 {
     char value_buffer[512];
-    char *value = cm_resolve_value(item->fields[1], value_buffer, sizeof(value_buffer));
     int   left = cm_content_left();
     int   right = cm_content_right();
 
@@ -618,31 +582,32 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     }
     bool visible = cm_fully_visible(y, height);
     if (!visible) return;
+    char *value = cm_resolve_value(item->fields[1], value_buffer, sizeof(value_buffer));
 
     switch (item->type)
     {
     case CM_ITEM_H1:
-        xapi_DrawText(handle, left, y + 4, cm_text(item->fields[0]), 22, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 4, cm_text(item->fields[0]), 22, 0xffffffff);
         break;
     case CM_ITEM_H2:
-        xapi_DrawText(handle, left, y + 10, cm_text(item->fields[0]), 16, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 10, cm_text(item->fields[0]), 16, 0xffffffff);
         break;
     case CM_ITEM_H3:
-        xapi_DrawText(handle, left, y + 8, cm_text(item->fields[0]), 12, 0x00a2e8ff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 8, cm_text(item->fields[0]), 12, 0x00a2e8ff);
         break;
     case CM_ITEM_TEXT:
-        xapi_DrawText(handle, left, y + 8, cm_text(item->fields[0]), 11, 0xb8d8e8ff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 8, cm_text(item->fields[0]), 11, 0xb8d8e8ff);
         break;
     case CM_ITEM_VALUE:
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 12, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(handle, left + 220, y + 12, cm_text(value), 11, 0xc8f7ffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 12, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 220, y + 12, cm_text(value), 11, 0xc8f7ffff);
         break;
     case CM_ITEM_BUTTON:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(handle, left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
         cm_draw_button_control(id, right - 96, y + 14, cm_text(item->fields[2]));
         break;
@@ -650,7 +615,7 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     case CM_ITEM_INPUT:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
         int input_left = left + 180;
         bool wallpaper_input = cm_wallpaper_input(item);
         int input_right = right - (wallpaper_input ? 210 : 112);
@@ -659,12 +624,14 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
             strncpy(item->input_buffer, value, sizeof(item->input_buffer) - 1);
             item->input_buffer[sizeof(item->input_buffer) - 1] = '\0';
             item->input_initialized = true;
+            item->input_reset = true;
         }
-        if (!g_skip_control_creation)
+        XPaintControl *input = ctrlmenu_control(XPAINT_TEXT_INPUT, CM_ITEM_INPUT_BASE + item_index,
+                                                input_left, y + 13, item->input_buffer);
+        if (input)
         {
-            item->input_id = xapi_PutTextInputBox(handle, input_left, y + 13, input_right - input_left,
-                                                   item->input_buffer);
-            if (item->input_id != 0) cm_remember_control(item->input_id, 2);
+            input->width = input_right - input_left;
+            if (item->input_reset) input->flags = XPAINT_CONTROL_RESET_TEXT;
         }
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
         cm_draw_button_control(id, right - 96, y + 14, cm_text(item->fields[2]));
@@ -678,18 +645,15 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     case CM_ITEM_SWITCH:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(handle, left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(handle, left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
         UINT64 id = CM_ITEM_SWITCH_BASE + item_index;
-        if (!g_skip_control_creation)
-        {
-            xapi_PutSwitch(handle, right - 82, y + 16, cm_value_is_true(item->fields[2]) ? 1 : 0, id);
-            cm_remember_control(id, 1);
-        }
+        XPaintControl *toggle = ctrlmenu_control(XPAINT_SWITCH, id, right - 82, y + 16);
+        if (toggle) toggle->value = cm_value_is_true(item->fields[2]) ? 1 : 0;
         break;
     }
     case CM_ITEM_DIVIDER:
-        xapi_DrawRect(handle, left, y + 10, right, y + 11, 0x4e7d94ff, true);
+        xapi_DrawRect(ctrlmenu_draw_handle(), left, y + 10, right, y + 11, 0x4e7d94ff, true);
         break;
     case CM_ITEM_SPACE:
     case CM_ITEM_DYNAMIC:
@@ -717,16 +681,16 @@ static void cm_layout_page(CmSettingPage *page, bool draw)
 static void cm_draw_sidebar()
 {
     int sidebar_right = (int)(win_width / 10 * 3);
-    xapi_DrawRect(handle, sidebar_right + 8, 128, sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right + 8, 128, sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
     for (int i = 0; i < g_page_count; i++)
     {
         int y = 132 + i * 44;
         UINT32 color = i + 1 == setting_cindex ? 0x00a2e8ff : 0x173c58e8;
-        xapi_DrawRect(handle, 8, y, sidebar_right, y + 34, color, true);
-        xapi_DrawText(handle, 18, y + 4, cm_text(g_pages[i].title), 14, 0xffffffff);
+        xapi_DrawRect(ctrlmenu_draw_handle(), 8, y, sidebar_right, y + 34, color, true);
+        xapi_DrawText(ctrlmenu_draw_handle(), 18, y + 4, cm_text(g_pages[i].title), 14, 0xffffffff);
         if (i + 1 == setting_cindex)
         {
-            xapi_DrawRect(handle, sidebar_right, y, sidebar_right + 8, y + 34, 0x00a2e8ff, true);
+            xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right, y, sidebar_right + 8, y + 34, 0x00a2e8ff, true);
         }
     }
 }
@@ -741,38 +705,28 @@ static void cm_draw_scrollbar()
     if (thumb_height > track_height) thumb_height = track_height;
     int travel = track_height - thumb_height;
     int position = maximum > 0 ? g_scroll_y * travel / maximum : 0;
-    xapi_PutVerticalScrollBar(handle, win_width - 24, CM_CONTENT_TOP, track_height, thumb_height, CM_SCROLLBAR_ID);
-    xapi_SetScrollBarPosition(handle, CM_SCROLLBAR_ID, position);
+    XPaintControl *bar = ctrlmenu_control(XPAINT_SCROLLBAR, CM_SCROLLBAR_ID, win_width - 24, CM_CONTENT_TOP);
+    if (bar) { bar->height = track_height; bar->value = thumb_height; bar->extent = position; }
 }
 
-void draw_setting()
+void draw_setting(bool sidebar)
 {
     ctrlmenu_settings_init();
-    cm_draw_sidebar();
+    if (sidebar) cm_draw_sidebar();
     if (g_page_count == 0)
     {
-        xapi_DrawText(handle, cm_content_left(), CM_CONTENT_TOP,
+        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), CM_CONTENT_TOP,
                       cm_text((char *)"无法读取控制中心配置文件。^Unable to read Control Center configuration."),
                       16, 0xffffffff);
         return;
     }
     if (setting_cindex < 1 || setting_cindex > g_page_count) setting_cindex = 1;
 
-    /* XAPI text boxes are painted directly into the window sheet. Keep their
-       instances alive across normal redraws; the kernel refresh path restores
-       their pixels without changing the active input box. */
-    bool reuse_controls = g_controls_page == setting_cindex && g_controls_scroll == g_scroll_y;
-    if (!reuse_controls) cm_clear_controls();
-    g_skip_control_creation = reuse_controls;
-
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
     cm_clamp_scroll();
     cm_layout_page(page, true);
     cm_draw_scrollbar();
-    g_skip_control_creation = false;
-    g_controls_page = setting_cindex;
-    g_controls_scroll = g_scroll_y;
 }
 
 static void cm_set_wheel_reverse(bool enabled)
@@ -851,7 +805,6 @@ static const char *cm_network_input_value(const char *action)
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
-    g_controls_page = -1;
     if (strcmp(action, "toggle_memory_unit") == 0)
     {
         about_memory_show_mb = !read_settings_bool("memory_mb", about_memory_show_mb);
@@ -960,11 +913,11 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
         if (thumb_height < 32) thumb_height = 32;
         if (thumb_height > track_height) thumb_height = track_height;
         int travel = track_height - thumb_height;
-        int position = (int)data;
+        int position = (int)data - thumb_height / 2;
         if (position < 0) position = 0;
         if (position > travel) position = travel;
-        g_scroll_y = travel > 0 ? position * cm_max_scroll() / travel : 0;
-        draw_background_body();
+        int next_scroll = travel > 0 ? position * cm_max_scroll() / travel : 0;
+        if (next_scroll != g_scroll_y) { g_scroll_y = next_scroll; ctrlmenu_invalidate(CM_CONTENT); }
         return true;
     }
     if (id >= CM_APP_BUTTON_BASE && id < CM_APP_BUTTON_BASE + 128)
@@ -1031,7 +984,6 @@ bool ctrlmenu_settings_handle_click(int x, int y)
                 {
                     setting_cindex = i + 1;
                     g_scroll_y = 0;
-                    g_controls_page = -1;
                 }
                 draw_background_body();
                 return true;
@@ -1045,9 +997,9 @@ bool ctrlmenu_settings_handle_click(int x, int y)
 
 void ctrlmenu_settings_scroll(int delta)
 {
-    if (delta == 0 || cindex != 3) return;
+    if (delta == 0 || cindex != 3 || dont_refresh) return;
     int old_scroll = g_scroll_y;
     g_scroll_y -= delta * 54;
     cm_clamp_scroll();
-    if (old_scroll != g_scroll_y) draw_background_body();
+    if (old_scroll != g_scroll_y) ctrlmenu_invalidate(CM_CONTENT);
 }
