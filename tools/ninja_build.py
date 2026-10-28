@@ -329,6 +329,7 @@ def installer_root_stage() -> None:
         "apps",
         "apps/system",
         "apps/builtin",
+        "config",
         "config/xingji-pinyin/users",
         "system/font",
         "system/theme/skyglass",
@@ -337,6 +338,7 @@ def installer_root_stage() -> None:
         "tmp",
     ):
         mkdir(root / rel)
+    cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
     cp(ROOT / "out/installer.elf", root / "apps/installer.elf")
     cp(ROOT / "out/shell.elf", root / "apps/system/shell.elf")
     cp(ROOT / "out/filedlg.elf", root / "apps/system/filedlg.elf")

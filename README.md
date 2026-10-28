@@ -35,3 +35,14 @@ ninja -f build.ninja all
 ## 更新版本信息
 
 需要手动更改 ``stage_image_base.sh`` 和 ``build_settings.h`` 。
+
+## 系统配置目录 `/config`
+
+系统根目录规定包含 `/config`，用于集中保存 XJ380 原生组件、服务及应用的系统级配置，
+职责类似 Linux 的 `/etc`。新建原生全局配置应按组件划分子目录；用户个人设置、日志和缓存
+应存放在各自的目录。`/etc` 继续用于 Linux/POSIX 兼容程序和软件包，已有 `/system/config`
+路径保留，现有配置不会自动迁移。
+
+用途、目录分工及维护约定见 [配置目录说明](docs/CONFIG.md)。该文档在构建时同步安装为
+系统中的 `/config/README.md`，磁盘镜像、安装器目标系统及安装器临时根文件系统均包含它。
+修改后需重新制作对应镜像，例如运行 `ninja -f build.ninja vdisk`。

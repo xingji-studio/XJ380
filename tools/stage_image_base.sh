@@ -19,6 +19,7 @@ stage_base_dirs()
         "$root/apps/thirdparty" \
         "$root/bin" \
         "$root/boot" \
+        "$root/config" \
         "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \
@@ -81,6 +82,8 @@ stage_base_dirs()
 
 stage_base_files()
 {
+    # Keep the installed directory guide identical to the project documentation.
+    cp docs/CONFIG.md "$root/config/README.md"
     printf "nameserver 223.5.5.5\n" > "$root/etc/resolv.conf"
 
     sh tools/stage_os_release.sh "$root"
