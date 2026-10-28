@@ -79,7 +79,7 @@ int main()
     modern.size = sizeof(modern);
     modern.version = XIME_ABI_V2;
     check("ordinary process cannot attach v2", xapi_ImeAttachV2(&modern) == -EPERM);
-    for (unsigned operation = XIME_DATA_INFO; operation <= XIME_DATA_STATUS; ++operation)
+    for (unsigned operation = XIME_DATA_INFO; operation <= XIME_DATA_SET_OPTIONS; ++operation)
     {
         XImeUserData data = {};
         data.size = sizeof(data);
@@ -93,7 +93,9 @@ int main()
     const char *learning[] = {
         "/users/imetest/ime/e78696e676a692e70696e79696e/u696d6574657374.0",
         "/users/IMETEST/IME/e78696e676a692e70696e79696e/u696d6574657374.1",
-        "/users/imetest/ime/probe-new"
+        "/users/imetest/ime/probe-new",
+        "/config/xingji-pinyin/users/u696d6574657374.0",
+        "/CONFIG/XINGJI-PINYIN/probe-new"
     };
     for (const char *path : learning)
     {
@@ -108,6 +110,12 @@ int main()
         check("learning rename destination denied", rename(source, path) < 0);
     }
     check("cannot replace account directory", rename(source, "/users/imetest") < 0);
+    check("cannot replace private config root", rename(source, "/config/xingji-pinyin") < 0);
+    check("cannot shadow config root", symlink("/users", "/config") < 0);
+    check("cannot shadow Pinyin install", symlink("/users", "/apps/xingji-pinyin") < 0);
+    fd = open("/apps/xingji-pinyin/settings.elf", O_WRONLY | O_TRUNC);
+    check("cannot replace Pinyin settings executable", fd < 0);
+    if (fd >= 0) close(fd);
     check("cannot rename account directory", rename("/users/imetest", "/users/ime-renamed") < 0);
     check("cannot remove learning directory", rmdir("/users/imetest/ime") < 0);
     check("cannot shadow learning directory", symlink("/users", "/users/imetest/ime") < 0);

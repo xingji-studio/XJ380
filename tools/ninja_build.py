@@ -194,8 +194,13 @@ def copy_system_apps(root: Path) -> None:
     system = root / "apps/system"
     builtin = root / "apps/builtin"
     apps = root / "apps"
-    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg", "inmeth_pinyin"):
+    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg"):
         cp(ROOT / f"out/{name}.elf", system)
+    pinyin = root / "apps/xingji-pinyin"
+    pinyin.mkdir(parents=True, exist_ok=True)
+    (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "out/inmeth_pinyin.elf", pinyin)
+    cp(ROOT / "out/pinyin_settings.elf", pinyin / "settings.elf")
     for name in ("calc", "texter", "space-paint", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest", "animation-demo", "highlight-demo"):
@@ -324,6 +329,7 @@ def installer_root_stage() -> None:
         "apps",
         "apps/system",
         "apps/builtin",
+        "config/xingji-pinyin/users",
         "system/font",
         "system/theme/skyglass",
         "system/icon",

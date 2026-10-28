@@ -106,12 +106,23 @@ static bool user_match(const char *raw, const char *key, uint32_t *consumed)
 
 PinyinEngine::PinyinEngine()
     : composition{}, mode(XIME_MODE_CHINESE), page(0), consumed(0), consumed_keys{},
+      prediction_enabled(false), punctuation_enabled(true),
       model(), state((PinyinEngineState *)calloc(1, sizeof(PinyinEngineState)))
 {
     if (state) { state->page_size = XIME_MAX_CANDIDATES; state->dirty = true; state->revision = 1; }
 }
 
 PinyinEngine::~PinyinEngine() { free(state); }
+
+void PinyinEngine::configure(XImeU32 options)
+{
+    bool prediction = (options & XIME_DATA_PREDICTION) != 0;
+    bool punctuation = (options & XIME_DATA_PUNCTUATION) != 0;
+    if (prediction_enabled != prediction || punctuation_enabled != punctuation) reset();
+    prediction_enabled = prediction;
+    punctuation_enabled = punctuation;
+    model.enabled = (options & XIME_DATA_ENABLED) != 0;
+}
 
 void PinyinEngine::reset()
 {
@@ -206,7 +217,7 @@ static bool reconstruct(const PinyinEngine &engine, unsigned end, unsigned slot,
 static void predictions(PinyinEngine &engine)
 {
     PinyinEngineState *state = engine.state;
-    if (!state->previous[0]) return;
+    if (!engine.prediction_enabled || !state->previous[0]) return;
     uint32_t words[8];
     size_t count = pinyin_predictions(state->previous_id, words, 8);
     for (size_t i = 0; i < count; ++i)
@@ -571,6 +582,8 @@ void PinyinEngine::process(const XImeEventV2 &event, XImeReplyV2 *reply, XImeUiV
     bool composing = composition[0] || state->locked_count;
     bool toggle = event.message == 9 && key == XIME_KEY_SHIFT && (event.modifiers & XIME_MOD_SHIFT_TAP);
     const char *punctuation = chinese_punctuation(key, state);
+    char ascii_punctuation[2] = {(char)key, 0};
+    if (punctuation && !punctuation_enabled) punctuation = ascii_punctuation;
     if (event.kind == XIME_EVENT_PAGE || event.kind == XIME_EVENT_LAYOUT || event.kind == XIME_EVENT_CANDIDATE)
     {
         reply->action = XIME_REPLY_CONSUMED;

@@ -149,32 +149,27 @@ static void rounded_box(int left, int top, int width, int height, int radius, co
 {
     for (int row = 0; row < height; ++row)
     {
-        int distance = row < radius ? radius - row - 1 : row >= height - radius ? row - (height - radius) : 0;
+        int distance = row < radius ? 2 * (radius - row) - 1 :
+                       row >= height - radius ? 2 * (row - (height - radius)) + 1 : 0;
         int inset = 0;
-        while (inset < radius && (radius - inset - 1) * (radius - inset - 1) + distance * distance > radius * radius)
+        while (inset < radius && (2 * (radius - inset) - 1) * (2 * (radius - inset) - 1) +
+                                distance * distance > 4 * radius * radius)
             ++inset;
         draw_rect(sht_img, ime_ct_sheet_img, left + inset, top + row, left + width - inset - 1, top + row, color);
     }
 }
 
-static void render_mode_bubble(uint32_t mode, int caret_x, bool above)
+static void render_mode_bubble(uint32_t mode)
 {
-    const SHEET_BUFFER shadow = {0, 0, 0, 56}, border = {86, 91, 100, 248}, fill = {42, 45, 51, 248};
-    rounded_box(2, 8, panel_width - 2, 42, 12, shadow);
-    rounded_box(0, 4, panel_width - 4, 40, 11, border);
-    rounded_box(1, 5, panel_width - 6, 38, 10, fill);
-    int tip = caret_x - panel_x;
-    if (tip < 12) tip = 12;
-    if (tip > panel_width - 16) tip = panel_width - 16;
-    for (int row = 0; row < 5; ++row)
-        draw_rect(sht_img, ime_ct_sheet_img, tip - row, above ? 48 - row : row,
-                  tip + row, above ? 48 - row : row, fill);
+    // An opaque white capsule, exactly 24 px tall with a 12 px radius.
+    // The transparent backing sheet adds no shadow, border or pointer.
+    rounded_box(0, 0, panel_width, 24, 12, SHEET_BUFFER WHITE);
     char label[8];
     strcpy(label, mode == XIME_MODE_CHINESE ? "中" : "ABC");
     uint32_t width = 0;
-    int text_width = (int)calc_ttf_length(label, 12);
-    print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, label, WHITE, (panel_width - 4 - text_width) / 2,
-                           13, 12, &width);
+    int text_width = (int)calc_ttf_length(label, 8);
+    print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, label, BLACK, (panel_width - text_width) / 2,
+                           4, 8, &width);
 }
 
 static void render_panel()
@@ -206,11 +201,13 @@ static void render_panel()
     panel_width = wanted < backing_width ? wanted : backing_width;
     if (show_notice)
     {
-        panel_width = backing_width < 84 ? backing_width : 84;
-        x = notice.x - 12;
-        y = notice.y + 4;
+        int width = (int)calc_ttf_length(notice.mode == XIME_MODE_CHINESE ? (char *)"中" : (char *)"ABC", 8) + 16;
+        if (width < 32) width = 32;
+        panel_width = width < backing_width ? width : backing_width;
+        x = notice.x;
+        y = notice.y + 2;
     }
-    int visible_height = show_notice ? 52 : panel_height;
+    int visible_height = show_notice ? 24 : panel_height;
     if (x + panel_width > (int)sht_img->scrx) x = (int)sht_img->scrx - panel_width;
     bool above = y + visible_height > (int)sht_img->scry;
     if (above) y -= visible_height + 30;
@@ -221,7 +218,7 @@ static void render_panel()
     setBX(sht_img, ime_ct_sheet_img, x);
     setBY(sht_img, ime_ct_sheet_img, y);
     if (show_notice)
-        render_mode_bubble(notice.mode, notice.x, above);
+        render_mode_bubble(notice.mode);
     else if (next.visible)
     {
         draw_rect(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, panel_height - 1, WHITE);

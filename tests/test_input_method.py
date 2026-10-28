@@ -10,6 +10,52 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class InputMethodTests(unittest.TestCase):
+    def test_utf8_commit_after_editor_click(self):
+        source = (ROOT / 'user/texter/texter.cpp').read_text()
+        def function(name):
+            start = source.index('static void ' + name + '(')
+            brace = source.index('{', start)
+            depth, end = 1, brace + 1
+            while depth:
+                depth += (source[end] == '{') - (source[end] == '}')
+                end += 1
+            return source[start:end]
+        program = r'''
+#include <cassert>
+#include <cstring>
+#include <cstdio>
+static char storage[256], *g_text = storage;
+static int g_cursor, g_length, g_select_anchor = -1;
+static bool allocate = true;
+static bool ensure_capacity(int size) { return allocate && size <= 256; }
+static void mark_dirty(bool) {}
+static int txr_min(int a, int b) { return a < b ? a : b; }
+static int txr_max(int a, int b) { return a > b ? a : b; }
+''' + '\n'.join(function(name) for name in ['normalize_selection', 'delete_selection', 'insert_bytes']) + r'''
+int main() {
+    g_select_anchor = g_cursor = 0; // Mouse click with no drag.
+    insert_bytes("事", 3); insert_bytes("实", 3);
+    assert(!strcmp(g_text, "事实") && g_select_anchor == -1 && g_cursor == 6);
+    g_select_anchor = g_cursor;
+    insert_bytes("中", 3); insert_bytes("国", 3); insert_bytes("！", 3);
+    assert(!strcmp(g_text, "事实中国！") && g_length == 15);
+    g_select_anchor = 0;
+    insert_bytes("你", 3); insert_bytes("好", 3);
+    assert(!strcmp(g_text, "你好") && g_cursor == 6 && g_length == 6);
+    allocate = false; g_select_anchor = 0;
+    insert_bytes("错", 3);
+    assert(!strcmp(g_text, "你好") && g_cursor == 6 && g_length == 6 && g_select_anchor == 0);
+    puts("Editor click anchors, UTF-8 commits, replacement and allocation failure passed");
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = pathlib.Path(directory)
+            (tmp / 'test.cpp').write_text(program)
+            subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+                            str(tmp / 'test.cpp'), '-o', str(tmp / 'test')], check=True)
+            subprocess.run([str(tmp / 'test')], check=True,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+
     @classmethod
     def setUpClass(cls):
         sources = [ROOT / 'user/inmeth_pinyin/generate_lexicon.py'] + list((ROOT / 'user/inmeth_pinyin/data').glob('*'))

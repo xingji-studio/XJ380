@@ -94,6 +94,7 @@ inline bool copy_to_user_pagedir(void *, void *to, const void *from, size_t n) {
 #include "OpenXJ380/kernel/ime_user_store.cpp"
 static unsigned role = 1, resets;
 static const char *account = "alice";
+static const char *engine_id = "vendor.pinyin";
 static size_t worker_tid = 1;
 size_t create_kernel_thread(void *, void *, char *, pcb_t) { return worker_tid; }
 void ime_reset_input() { ++resets; }
@@ -103,11 +104,11 @@ int vfs_mkdir(const char *path) {
     return result;
 }
 int ime_user_authorize(const XImeUserData *r, ImeUserIdentity *out) {
-    if (!role || (role == 1 && (r->session != 10 || r->operation == XIME_DATA_CLEAR || r->operation == XIME_DATA_SET_ENABLED))) return -EPERM;
-    if (role == 2 && r->operation != XIME_DATA_INFO && r->operation != XIME_DATA_CLEAR &&
-        r->operation != XIME_DATA_SET_ENABLED) return -EPERM;
-    if (r->id[0] && strcmp(r->id, "vendor.pinyin")) return -EPERM;
-    strcpy(out->user, account); strcpy(out->id, "vendor.pinyin"); return 0;
+    if (!role || (role == 1 && (r->session != 10 || r->operation == XIME_DATA_CLEAR || r->operation == XIME_DATA_SET_ENABLED || r->operation == XIME_DATA_SET_OPTIONS))) return -EPERM;
+    if (role == 3 && r->operation != XIME_DATA_INFO && r->operation != XIME_DATA_CLEAR &&
+        r->operation != XIME_DATA_SET_ENABLED && r->operation != XIME_DATA_SET_OPTIONS) return -EPERM;
+    if (r->id[0] && strcmp(r->id, engine_id)) return -EPERM;
+    strcpy(out->user, account); strcpy(out->id, engine_id); return 0;
 }
 int main() {
     ime_user_store_initialize();
@@ -143,16 +144,16 @@ int main() {
     worker_tid = 1;
     assert(call(save) == 0 && worker_started == 2);
     auto status = request(XIME_DATA_STATUS); assert(call(status) == 0 && (status.flags & XIME_DATA_PENDING));
-    auto clear = request(XIME_DATA_CLEAR); role = 2;
+    auto clear = request(XIME_DATA_CLEAR); role = 3;
     assert(call(clear) == 0 && clear.generation == 2 && resets == 1); role = 1;
     assert(service_save_job()); // The old generation must not resurrect cleared data.
     status.flags = 0; assert(call(status) == -ESTALE);
     load = request(XIME_DATA_LOAD); assert(call(load) == 0 && !load.length && load.generation == 2);
     save.flags = 0; assert(call(save) == -ESTALE);
-    auto toggle = request(XIME_DATA_SET_ENABLED); toggle.flags = 0; role = 2;
+    auto toggle = request(XIME_DATA_SET_ENABLED); toggle.flags = 0; role = 3;
     assert(call(toggle) == 0 && !(toggle.flags & XIME_DATA_ENABLED)); role = 1;
     save.generation = toggle.generation; assert(call(save) == -EPERM);
-    role = 2; toggle.flags = XIME_DATA_ENABLED; assert(call(toggle) == 0); role = 1;
+    role = 3; toggle.flags = XIME_DATA_ENABLED; assert(call(toggle) == 0); role = 1;
     save.generation = toggle.generation; strcpy(data, "learned"); save.length = 8;
     save.flags = XIME_DATA_ASYNC; assert(call(save) == 0 && service_save_job());
     assert(call(status) == 0 && !(status.flags & XIME_DATA_PENDING));
@@ -160,9 +161,55 @@ int main() {
     account = "bob"; load = request(XIME_DATA_LOAD); assert(call(load) == 0 && !load.length);
     account = "alice"; load = request(XIME_DATA_LOAD); assert(call(load) == 0 && !strcmp(data, "learned"));
     load.capacity = 2; assert(call(load) == -ENOSPC && load.length == 8);
-    role = 2; load = request(XIME_DATA_LOAD); assert(call(load) == -EPERM); role = 1;
+    role = 3; load = request(XIME_DATA_LOAD); assert(call(load) == -EPERM); role = 1;
     auto bad = request(XIME_DATA_SAVE); bad.length = XIME_USER_DATA_LIMIT + 1; assert(call(bad) == -EINVAL);
     bad = request(XIME_DATA_LOAD); bad.buffer = 0; assert(call(bad) == -EINVAL);
+
+    // Upgrade the bundled engine's V1 slots into the explicit /config location.
+    // Third-party input methods above retain their existing storage layout.
+    engine_id = "xingji.pinyin";
+    const char *old = "/users/alice/ime/e78696e676a692e70696e79696e/u616c696365.0";
+    const char *migrated = "/config/xingji-pinyin/users/u616c696365.0";
+    {
+        StoreScope scope;
+        assert(directory("/users/alice/ime/e78696e676a692e70696e79696e"));
+        StoreHeader header = {STORE_MAGIC, 1, 8, 1, 9, 20, 0, 0};
+        assert(write_slot(old, &header, "history"));
+    }
+    load = request(XIME_DATA_LOAD);
+    fail_store_write = true;
+    assert(call(load) == -EIO && nodes.count(old));
+    fail_store_write = false;
+    assert(call(load) == 0 && load.generation == 9 && !strcmp(data, "history"));
+    assert((load.flags & XIME_DATA_PUNCTUATION) && !(load.flags & XIME_DATA_PREDICTION));
+    assert(!nodes.count(old) && nodes.count(migrated));
+    assert(!vfs_open(migrated));
+    assert(!ime_vfs_access(nullptr, "/CONFIG/XINGJI-PINYIN/users/new", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/config", IME_FILE_REMOVE));
+    assert(ime_vfs_access(nullptr, "/config/README.md", IME_FILE_READ));
+    vfs_node alias_config = {}; alias_config.name = (char *)"XINGJI~1"; alias_config.parent = nodes["/config"];
+    ime_vfs_resolved_name(&alias_config, "xingji-pinyin");
+    vfs_node child = {}; child.name = (char *)"data"; child.parent = &alias_config;
+    assert(!ime_vfs_access(&child, nullptr, IME_FILE_READ));
+    save = request(XIME_DATA_SAVE); save.generation = load.generation;
+    save.length = 8; save.flags = XIME_DATA_ASYNC;
+    assert(call(save) == 0);
+    auto preferences = request(XIME_DATA_SET_OPTIONS);
+    preferences.generation = load.generation;
+    preferences.flags = XIME_DATA_OPTIONS;
+    role = 3; assert(call(preferences) == 0 && preferences.generation == 10);
+    auto stale = request(XIME_DATA_SET_OPTIONS); stale.generation = 9;
+    assert(call(stale) == -ESTALE);
+    role = 1; assert(service_save_job());
+    status = request(XIME_DATA_STATUS); assert(call(status) == -ESTALE);
+    load = request(XIME_DATA_LOAD); assert(call(load) == 0 && load.flags == XIME_DATA_OPTIONS);
+    assert(!strcmp(data, "history"));
+    role = 3; clear = request(XIME_DATA_CLEAR); assert(call(clear) == 0 && clear.flags == XIME_DATA_OPTIONS);
+    role = 1; load = request(XIME_DATA_LOAD); assert(call(load) == 0 && !load.length && load.flags == XIME_DATA_OPTIONS);
+    account = "bob"; load = request(XIME_DATA_LOAD);
+    assert(call(load) == 0 && !load.length && !(load.flags & XIME_DATA_PREDICTION));
+    account = "alice"; load = request(XIME_DATA_LOAD);
+    assert(call(load) == 0 && !load.length && (load.flags & XIME_DATA_PREDICTION));
     puts("Private learning store, account isolation, journal, async save and clear-generation tests passed");
 }
 '''

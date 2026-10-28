@@ -23,7 +23,7 @@ static bool load_model(PinyinEngine &engine, uint64_t session, void *buffer, uin
     if (result < 0) return false;
     *generation = request.generation;
     engine.model.load(buffer, request.length);
-    engine.model.enabled = (request.flags & XIME_DATA_ENABLED) != 0;
+    engine.configure(request.flags);
     return true;
 }
 
@@ -55,7 +55,11 @@ int main(int argc, char **argv)
     session.size = sizeof(session);
     session.version = XIME_ABI_V2;
     session.capabilities = XIME_CAP_PAGING | XIME_CAP_LONG_TEXT;
-    if (xapi_ImeAttachV2(&session) < 0) return 0;
+    if (xapi_ImeAttachV2(&session) < 0)
+    {
+        char *arguments[] = {(char *)"/apps/xingji-pinyin/settings.elf", NULL};
+        return (INT64)xapi_RunArgs(arguments[0], arguments) > 0 ? 0 : 1;
+    }
     PinyinEngine engine;
     void *buffer = malloc(XIME_USER_DATA_LIMIT);
     uint64_t generation = 0;
@@ -86,7 +90,7 @@ int main(int argc, char **argv)
                 // Manager clears/preferences also reset the session context.
                 XImeUserData info = data_request(XIME_DATA_INFO, session.session);
                 bool unchanged = storage_ready && xapi_ImeUserData(&info) == 0 && info.generation == generation;
-                if (unchanged) engine.model.enabled = (info.flags & XIME_DATA_ENABLED) != 0;
+                if (unchanged) engine.configure(info.flags);
                 else
                 {
                     storage_ready = buffer && load_model(engine, session.session, buffer, &generation);

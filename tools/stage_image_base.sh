@@ -15,9 +15,11 @@ stage_base_dirs()
         "$root/EFI/BOOT" \
         "$root/apps/builtin" \
         "$root/apps/system" \
+        "$root/apps/xingji-pinyin" \
         "$root/apps/thirdparty" \
         "$root/bin" \
         "$root/boot" \
+        "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \
         "$root/etc/ssl/certs" \

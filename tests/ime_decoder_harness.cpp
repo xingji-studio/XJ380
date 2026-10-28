@@ -51,6 +51,7 @@ int main()
     h.type("jintiantianqihenhao");
     assert(!strcmp(h.ui.candidates[0], "今天天气很好"));
     h.event(0, ' '); assert(!strcmp(h.reply.text, "今天天气很好"));
+    assert(!h.ui.visible && !(h.ui.flags & XIME_UI_PREDICTION));
     h.engine.reset(); h.type("woaizhongguo");
     assert(!strcmp(h.ui.candidates[0], "我爱中国"));
     h.engine.reset(); h.type("xi'an");
@@ -119,6 +120,7 @@ int main()
     sentence.event(0, ' '); assert(!strcmp(sentence.reply.text, expected));
 
     Harness prediction;
+    prediction.engine.configure(XIME_DATA_ENABLED | XIME_DATA_PUNCTUATION | XIME_DATA_PREDICTION);
     prediction.type("zhongguo"); prediction.event(0, ' ');
     assert(!strcmp(prediction.reply.text, "中国"));
     assert(prediction.ui.flags & XIME_UI_PREDICTION);
@@ -126,6 +128,9 @@ int main()
     prediction.event(0, 0, XIME_EVENT_CANDIDATE);
     assert(!strcmp(prediction.reply.text, following));
     prediction.event(0, 'A'); assert(prediction.reply.action == XIME_REPLY_PASS && !prediction.ui.visible);
+    prediction.engine.configure(XIME_DATA_ENABLED | XIME_DATA_PUNCTUATION);
+    prediction.type("zhongguo"); prediction.event(0, ' ');
+    assert(!prediction.ui.visible && !(prediction.ui.flags & XIME_UI_PREDICTION));
 
     Harness language;
     language.type("ni");
@@ -170,8 +175,12 @@ int main()
     punctuation.event(0, '.', XIME_EVENT_KEY, true, 0, XIME_MOD_CTRL);
     assert(punctuation.reply.action == XIME_REPLY_PASS);
     // Punctuation after a commit must dismiss predictions without choosing one.
+    punctuation.engine.configure(XIME_DATA_ENABLED | XIME_DATA_PUNCTUATION | XIME_DATA_PREDICTION);
     punctuation.type("zhongguo"); punctuation.event(0, ' ');
     assert(punctuation.ui.flags & XIME_UI_PREDICTION);
     punctuation.event(0, ','); assert(!strcmp(punctuation.reply.text, "，") && !punctuation.ui.visible);
+    punctuation.engine.configure(XIME_DATA_ENABLED);
+    punctuation.type("nihao"); punctuation.event(0, ',');
+    assert(!strcmp(punctuation.reply.text, "你好,") && !punctuation.ui.visible);
     puts("Sentence decoding, ambiguity, frequency, learning, recovery, segmentation, paging and prediction tests passed");
 }

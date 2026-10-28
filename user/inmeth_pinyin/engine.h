@@ -8,6 +8,7 @@ struct PinyinEngine
     char composition[XIME_TEXT_BYTES];
     XImeU32 mode, page, consumed;
     bool consumed_keys[256];
+    bool prediction_enabled, punctuation_enabled;
     PinyinUserModel model;
     PinyinEngineState *state;
     PinyinEngine();
@@ -17,5 +18,6 @@ struct PinyinEngine
     // implemented independently by the manager and is never reinterpreted.
     void process(const XImeEvent &event, XImeReply *reply, XImeUi *ui, bool *mode_changed);
     void accepted(XImeU64 sequence, bool success);
+    void configure(XImeU32 options);
     void reset();
 };

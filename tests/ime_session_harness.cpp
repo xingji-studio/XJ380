@@ -14,6 +14,7 @@ static tcb_t                 current = &application_task;
 static uint64_t              ticks   = 1;
 static ImeRegistry           saved;
 static bool                  fail_save;
+static bool                  installed_pinyin;
 bool                         ime_test_abandoned, ime_test_aborted;
 
 static UserInfo user = {"test-user"};
@@ -50,8 +51,9 @@ char *normalize_path(const char *path)
 {
     return strdup(path);
 }
-vfs_node_t vfs_open(const char *)
+vfs_node_t vfs_open(const char *path)
 {
+    if (installed_pinyin && !strcmp(path, IME_PINYIN_ENGINE)) return (vfs_node_t)1;
     return nullptr;
 }
 int vfs_close(vfs_node_t)
@@ -321,8 +323,9 @@ int main()
     strcpy(data.id, "another.engine"); assert(ime_user_authorize(&data, &identity) < 0); data.id[0] = 0;
     current = &application_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
     current = &manager_task; assert(ime_user_authorize(&data, &identity) == -EPERM);
-    data.operation = XIME_DATA_CLEAR; assert(ime_user_authorize(&data, &identity) == 0);
+    data.operation = XIME_DATA_CLEAR; assert(ime_user_authorize(&data, &identity) == -EPERM);
     current = &engine_task;
+    data.operation = XIME_DATA_SET_OPTIONS; assert(ime_user_authorize(&data, &identity) == -EPERM);
 
     // Shift itself reaches the app, but only a standalone release reaches the
     // engine, even in English. Its derived TAP bit cannot be supplied as a
@@ -428,5 +431,49 @@ int main()
     assert(!ime_snapshot_mode_notice(&notice));
     strcpy(user.name, "another-account"); assert(ime_user_authorize(&data, &identity) == -EPERM);
     strcpy(user.name, "test-user");
+    process_control_block settings = {};
+    settings.pid = 8; settings.exe_path = (char *)IME_PINYIN_SETTINGS;
+    ime_process_loaded(&settings);
+    assert(settings.ime_role == 3);
+    thread_control_block settings_task = {}; settings_task.parent_group = &settings;
+    current = &settings_task;
+    data = request<XImeUserData>(); data.version = XIME_ABI_V2;
+    strcpy(data.id, "vendor.pinyin");
+    data.operation = XIME_DATA_CLEAR;
+    assert(ime_user_authorize(&data, &identity) == -EPERM);
+    current = &application_task;
+    auto pinyin_registration = request<XImeRegistration>();
+    strcpy(pinyin_registration.id, IME_PINYIN_ID); strcpy(pinyin_registration.name, "星际拼音");
+    assert(call(XAPI_IME_REGISTER, &pinyin_registration) == -EPERM);
+    application.exe_path = (char *)IME_PINYIN_ENGINE;
+    assert(call(XAPI_IME_REGISTER, &pinyin_registration) == 0);
+    application.exe_path = (char *)"/apps/other.elf";
+    assert(application.ime_role == 0);
+    current = &settings_task;
+    data.id[0] = 0; data.operation = XIME_DATA_INFO;
+    assert(ime_user_authorize(&data, &identity) == 0 && !strcmp(identity.id, IME_PINYIN_ID));
+    data.operation = XIME_DATA_SET_OPTIONS;
+    assert(ime_user_authorize(&data, &identity) == 0);
+    data.operation = XIME_DATA_CLEAR;
+    assert(ime_user_authorize(&data, &identity) == 0);
+    for (unsigned operation : {XIME_DATA_LOAD, XIME_DATA_SAVE, XIME_DATA_STATUS})
+    {
+        data.operation = operation; assert(ime_user_authorize(&data, &identity) == -EPERM);
+    }
+    assert(call(XAPI_IME_SET_ACTIVE, &select) == -EPERM);
+    set.mode = XIME_MODE_ENGLISH;
+    assert(call(XAPI_IME_SET_MODE, &set) == -EPERM); // Another IME is active.
+    current = &manager_task;
+    assert(call(XAPI_IME_SET_MODE, &set) == -EPERM); // Registry management is not an engine preference role.
+    current = &settings_task;
+    settings.exe_path = (char *)"/apps/copy-of-settings.elf";
+    data.operation = XIME_DATA_INFO;
+    assert(ime_user_authorize(&data, &identity) == -EPERM);
+    settings.exe_path = (char *)IME_PINYIN_SETTINGS;
+    // Upgrade the known old executable without changing active selection.
+    strcpy(saved.entries[saved.count - 1].executable, "/apps/system/inmeth_pinyin.elf");
+    installed_pinyin = true; ime_test_abandoned = true;
+    assert(call(XAPI_IME_GET_STATE, &state) == 0 && !strcmp(state.active, "vendor.pinyin"));
+    assert(!strcmp(saved.entries[saved.count - 1].executable, IME_PINYIN_ENGINE));
     puts("IME roles, replies, focus, UTF-8, overflow, timeout, exit and abandoned-owner tests passed");
 }

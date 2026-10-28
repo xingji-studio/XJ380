@@ -16,6 +16,7 @@ vfs_node_t                               rootdir = &root;
 static std::map<std::string, vfs_node *> nodes;
 static std::map<vfs_node *, std::string> contents;
 static bool                              fail_config_write;
+static bool                              fail_store_write;
 
 tcb_t get_current_task()
 {
@@ -91,6 +92,7 @@ size_t vfs_write(vfs_node_t node, void *data, size_t offset, size_t size)
 {
     if (!ime_vfs_access(node, nullptr, IME_FILE_WRITE)) return (size_t)-1;
     if (fail_config_write && !strcmp(node->name, "settings.json")) return 0;
+    if (fail_store_write && node->name[0] == 'u') return 0;
     auto &text = contents[node];
     if (text.size() < offset + size) text.resize(offset + size);
     memcpy(text.data() + offset, data, size);
@@ -149,6 +151,20 @@ int main()
     assert(!ime_vfs_access(nullptr, "/apps/system", IME_FILE_WRITE));
     assert(!ime_vfs_access(nullptr, "/apps/system/ctrlmenu.elf", IME_FILE_WRITE));
     assert(ime_vfs_access(nullptr, "/apps/system/ctrlmenu.elf", IME_FILE_READ));
+    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings.elf", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/inmeth_pinyin.elf", IME_FILE_REMOVE));
+    assert(ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings.elf", IME_FILE_READ));
+    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/config", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/CONFIG/XINGJI-PINYIN/new", IME_FILE_READ));
+    assert(ime_vfs_access(nullptr, "/config/README.md", IME_FILE_READ));
+    vfs_node apps = {}, pinyin_alias = {}, settings_file = {};
+    apps.name = (char *)"apps"; apps.parent = rootdir;
+    pinyin_alias.name = (char *)"XINGJI~1"; pinyin_alias.parent = &apps;
+    ime_vfs_resolved_name(&pinyin_alias, "xingji-pinyin");
+    settings_file.name = (char *)"SETTIN~1.ELF"; settings_file.parent = &pinyin_alias;
+    assert(ime_vfs_access(&settings_file, nullptr, IME_FILE_READ));
+    assert(!ime_vfs_access(&settings_file, nullptr, IME_FILE_WRITE));
     vfs_node short_alias = {};
     short_alias.parent   = rootdir;
     short_alias.name     = strdup("SETTIN~1.JSO");

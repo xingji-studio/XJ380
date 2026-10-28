@@ -366,6 +366,9 @@ static void insert_bytes(const char *text, int len)
     if (retained >= 0x7fffffffU || (size_t)len >= 0x7fffffffU - retained) return;
     if (!ensure_capacity((int)(retained + (size_t)len + 1))) return;
     delete_selection();
+    // A click may leave an empty anchor at the caret. Collapse it before
+    // inserting, otherwise the next UTF-8 message selects and erases this one.
+    g_select_anchor = -1;
     memmove(g_text + g_cursor + len, g_text + g_cursor, (size_t)(g_length - g_cursor + 1));
     memcpy(g_text + g_cursor, text, (size_t)len);
     g_cursor += len;

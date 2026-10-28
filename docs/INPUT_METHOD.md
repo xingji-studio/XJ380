@@ -2,17 +2,16 @@
 
 ## 使用与构建
 
-首次登录后，系统将镜像中的 `/apps/system/inmeth_pinyin.elf` 注册为
+首次登录后，系统将镜像中的 `/apps/xingji-pinyin/inmeth_pinyin.elf` 注册为
 `xingji.pinyin` 并启用。输入法程序源代码位于 `user/inmeth_pinyin/`。
-“设置 → 设备 → 输入法”可以轮换已安装项、启用直接输入或移除当前项。
-移除最后一个输入法后，重启不会再次自动安装。
+“设置 → 语言 → 输入法”可以轮换已安装项或启用直接输入。
 
 拼音输入使用小写字母，`v` 表示 ü，单引号分隔音节。
 空格选择首项，数字 1–9 或鼠标点击选择对应项；`-` / `=`、PageUp / PageDown
 翻页，横向候选末尾的 `<` / `>` 也可用鼠标翻页；Backspace 编辑，Esc 取消，Enter 提交拼音原文。
 单独按下并松开左/右 Shift 切换中英文，Shift 与字母、方向键或 Ctrl/Alt/Win
 组合时不切换。切换成功后，在文本光标附近显示约 0.9 秒的“中”/“ABC”气泡；
-移动焦点会取消提示，气泡不会捕获鼠标点击。英文模式的普通按键由内核直接投递应用。
+移动焦点会取消提示，气泡不会捕获鼠标点击。气泡为高 24 px、圆角半径 12 px 的纯白胶囊，黑字，无阴影及尖角。英文模式的普通按键由内核直接投递应用。
 Caps Lock 和大写字母直接输入。
 有未完成拼音时切换英文或输入大写，将先提交拼音原文。
 
@@ -30,7 +29,12 @@ python3 -m unittest discover -s tests -p 'test_ime_user_store.py' -v
 python3 -m unittest discover -s tests -p 'test_recoverable_mutex.py' -v
 ```
 
-`ninja all` 生成 `out/inmeth_pinyin.elf`，镜像构建负责安装程序及词库许可证。
+`ninja all` 生成 `out/inmeth_pinyin.elf` 和 `out/pinyin_settings.elf`。
+镜像分别安装到 `/apps/xingji-pinyin/inmeth_pinyin.elf` 和
+`/apps/xingji-pinyin/settings.elf`。直接运行后者打开设置；普通启动前者也会打开设置。
+控制中心只保留切换已安装输入法和直接输入，输入法偏好由独立设置程序管理。
+首次读取旧注册信息时，内核仅迁移星际拼音的已知旧路径 `/apps/system/inmeth_pinyin.elf`，
+保留其他注册信息、当前选择和模式。镜像构建负责安装程序及词库许可证。
 词库构建完全离线，原始数据和许可证在 `user/inmeth_pinyin/data/`，
 来源提交与 SHA-256 记录在 `SOURCES.json`，生成时验证校验和：
 
@@ -67,9 +71,9 @@ v2 使用 `version = XIME_ABI_V2`（值为 2），其余字段先清零。
 | 7480 | `XAPI_IME_GET_EVENT` | `xapi_ImeGetEvent` | `XImeEvent` | 已绑定的输入法进程 |
 | 7481 | `XAPI_IME_REPLY_EVENT` | `xapi_ImeReplyEvent` | `XImeReply` | 已绑定的输入法进程 |
 | 7482 | `XAPI_IME_UPDATE_UI` | `xapi_ImeUpdateUi` | `XImeUi` | 已绑定的输入法进程 |
-| 7483 | `XAPI_IME_SET_MODE` | `xapi_ImeSetMode` | `XImeMode` | 当前输入法或系统设置程序 |
+| 7483 | `XAPI_IME_SET_MODE` | `xapi_ImeSetMode` | `XImeMode` | 当前输入法或其专用设置程序 |
 | 7484 | `XAPI_IME_SET_CONTEXT` | `xapi_ImeSetContext` | `XImeContext` | 窗口所属进程 |
-| 7485 | `XAPI_IME_USER_DATA` | `xapi_ImeUserData` | `XImeUserData`（v2） | 已绑定输入法或系统设置程序，按操作限制 |
+| 7485 | `XAPI_IME_USER_DATA` | `xapi_ImeUserData` | `XImeUserData`（v2） | 已绑定输入法或专用输入法设置程序，按操作限制 |
 
 本扩展沿用 [XAPI 1.3](https://docs.xingjisoft.com/#/develop/xj380/XJ380_API_Spec_1_3)
 的 `MSG_CHAR` UTF-8 语义，未引入 UTF-32 消息或新消息号。
@@ -161,7 +165,8 @@ xapi_ImeSetContext(&context);
 Backspace 先编辑剩余拼音，清空后可撤销前一个锁定片段。
 整句预测采用有界分词搜索与从词典复合词中提取的回退统计转移，
 支持未直接收录整句的组合转换；它是小型统计模型，尚非神经语言模型。
-已确认文字的上下文还能生成下一词联想，只有再次选择才提交；
+后续联想默认关闭，上屏后不会显示预测候选；可在星际拼音设置中开启。开启后，
+已确认文字的上下文可生成下一词联想，只有再次选择才提交；
 焦点/控件变化、导航和直接英文输入清除该上下文。
 
 学习仅在内核接受 COMMIT 回复后记录，拒绝、重复回复和取消不计数。
@@ -171,42 +176,56 @@ Backspace 先编辑剩余拼音，清空后可撤销前一个锁定片段。
 超出单条容量的整句仍提交并学习可容纳的分词。模型以有界频次、逻辑时间衰减和淘汰控制大小；
 模型校验失败会丢弃该快照中的模型数据。词库频次作为默认排序，
 学习使用户常选的同音词逐步前移。
-“设置 → 设备 → 输入法”可关闭/开启学习或清除当前输入法的记录；
+“星际拼音设置”可关闭/开启后续联想、学习、中文标点，切换当前语言或清除学习记录；
 关闭后保留已有数据，暂停其排序加权，也不再新增学习；重新开启后恢复使用。
 
 ## 私有学习存储（7485）
 
 所有请求使用 `XImeUserData`，版本 2。内核从当前登录账户和角色推导身份与路径，
 结构中没有用户名称或文件路径。`buffer` 是当前进程地址，单个模型上限 1 MiB。
-输入法的 id 留空或填自身 ID；设置程序指定已安装 ID。
+输入法的 id 留空或填自身 ID；星际拼音设置只能指定 `xingji.pinyin`（或留空）。
+控制中心无学习数据及偏好操作权限，专用设置不能读写模型负载，也不能选择/删除输入法。
 
 | operation | 允许调用者 | 语义 |
 | --- | --- | --- |
 | `XIME_DATA_INFO`（0） | 当前输入法、设置 | 返回 enabled、generation、length；不返回模型 |
 | `XIME_DATA_LOAD`（1） | 当前输入法 | 按 capacity 读取模型；空间不足返回 `-ENOSPC` 并给出所需 length |
 | `XIME_DATA_SAVE`（2） | 当前输入法 | 保存 length 字节，必须携带当前 generation |
-| `XIME_DATA_CLEAR`（3） | 设置 | 清空记录并增加 generation，保留 enabled |
+| `XIME_DATA_CLEAR`（3） | 设置 | 清空记录并增加 generation，保留所有选项 |
 | `XIME_DATA_SET_ENABLED`（4） | 设置 | 按 `XIME_DATA_ENABLED` 设置开关并增加 generation |
 | `XIME_DATA_STATUS`（5） | 当前输入法 | 查询本 session 最后一次异步保存，不访问 VFS |
+| `XIME_DATA_SET_OPTIONS`（6） | 专用设置 | 按 flags 保存所有开关；携带当前 generation，过期返回 `-ESTALE` |
 
-INFO/LOAD 的 flags 返回 `XIME_DATA_ENABLED`。SAVE 可传 `XIME_DATA_ASYNC`，
+没有新增 XAPI 编号，仍使用 7485、96 字节的 `XImeUserData`。
+INFO/LOAD 的 flags 返回 `XIME_DATA_ENABLED`（1，默认开）、
+`XIME_DATA_PREDICTION`（8，默认关）和 `XIME_DATA_PUNCTUATION`（16，默认开）。
+SET_OPTIONS 原子更新所有选项，保留模型；清除只清模型，保留选项。
+SAVE 可传 `XIME_DATA_ASYNC`，
 内核复制模型后排队，由独立 `ime-learning` 线程写入；STATUS 返回
 `XIME_DATA_PENDING` 表示排队或执行中，完成后返回保存结果。
 全局最多一个未完成保存，忙时 `-EAGAIN`；每次请求应重新清零 flags，
 不要将返回的 PENDING 位当作输入标志复用。
 同步 SAVE 仍可使用，但内置引擎用异步快照避免磁盘等待阻塞键盘回复。
 
-文件位于 `/users/<account>/ime/e<hex(IME ID)>/u<hex(account)>.0` 和 `.1`；
+星际拼音的设置与学习快照位于
+`/config/xingji-pinyin/users/u<hex(account)>.0` 和 `.1`，按账户隔离；
+这是本组件明确采用的 `/config` 例外约定。其他输入法仍使用
+`/users/<account>/ime/e<hex(IME ID)>/u<hex(account)>.0` 和 `.1`。
 十六进制编码避免 FAT 大小写和尾随点别名导致不同 ID 共用模型。
-两个槽包含版本、长度、开关、generation、serial、校验和及模型负载；
+两个槽包含版本、长度、开关、generation、serial、校验和及模型负载。
+V2 存储头保留 V1 的 40 字节大小，原保留字段改为联想/标点选项；V1 读取时使用新默认值。
+首次读取且新位置无有效槽时，将旧位置最新有效快照复制并验证两个新槽，成功后移除旧快照；
+失败保留旧文件供重试，不自动改动其他输入法的数据。
 读取选最新有效槽，写入旧槽并读回验证。CLEAR 同时尝试清空另一个槽。
 清空/切换开关后重置输入上下文，旧 generation 的延迟保存返回 `-ESTALE`，
 不能恢复已经清除的记录。账户切换撤销引擎会话，模型不跨账户共享。
 
-普通应用、注册后普通启动的输入法及设置程序均不能直接访问学习目录；
+普通应用、注册后普通启动的输入法及设置程序均不能直接访问配置/学习目录；
 已绑定引擎只能通过该接口读取自身模型，不能清空或改开关。
 路径、解析后节点、FAT 长短名及链接同样受 VFS 保护，账户目录锚点禁止替换。
 可信内核目录初始化在当前线程限定范围内运行，普通应用不获得相同范围。
+`/apps/xingji-pinyin` 下的程序受保护，专用设置权限由加载的受保护路径赋予，
+复制到其他位置的程序不会得到该权限。设置只能管理自身 ID，不获得控制中心的注册管理角色。
 
 学习模型在确认提交后及空闲批次保存；焦点变化不会抹掉尚未保存的内存记录。
 进程突然退出可能丢失最近尚未排队的记录。双槽可恢复有效快照，
@@ -228,7 +247,7 @@ IRQ 路径仅捕获有界按键记录，图形工作线程执行拦截、投递�
     "active": "xingji.pinyin",
     "mode": "zh",
     "installed": [
-      {"id": "xingji.pinyin", "name": "星际拼音", "executable": "/apps/system/inmeth_pinyin.elf"}
+      {"id": "xingji.pinyin", "name": "星际拼音", "executable": "/apps/xingji-pinyin/inmeth_pinyin.elf"}
     ]
   }
 }
@@ -331,3 +350,28 @@ USB 实机输入设备尚未单独验证。
 
 - 最终运行通过 QMP 正常退出。截图、磁盘副本、串口及保存文本的核对结果位于
   `/tmp/xj380-ime-shift-smoke/`；没有修改仓库原有的 `XJ380.img`。USB 实机尚未验证。
+
+### 独立设置与目录迁移验证（2026-10-28）
+
+- 生成 Ninja 构建图并完成 `ninja all`；本轮选择的 36 项回归通过，包含输入法及
+  文本编辑器 6 项、私有存储 1 项、构建图 28 项和互斥锁恢复 1 项。
+  行为测试使用 ASan/UBSan；本轮没有执行整个仓库的测试集。
+- 基础镜像与安装器临时根目录均生成 `/config/xingji-pinyin/users`，
+  应用安装在 `/apps/xingji-pinyin`。
+- 一次性 QEMU 镜像（4 CPU、2 GiB）完成旧注册路径与 v1 学习数据迁移。
+  迁移后模型内容与旧快照逐字节一致，“事实”的学习排序保留；两个新槽校验成功后
+  旧槽才删除。真实访客权限探针 73 项通过。
+- 独立设置程序验证后续联想、学习和中文标点开关，联想默认关闭，开启后正常出现。
+  重启后开关保持；标点关闭时实际输入 `你好,中国!`，汉字仍正常转换。
+- 清除学习保留三个开关；磁盘双槽均变为长度 0、generation 10，重启后记录没有恢复。
+  手动启动输入法主体可打开独立设置，多个设置窗口可正常使用。
+- 修复文本编辑器空选区锚点导致连续上屏首字被替换的问题，并增加失败保留选区、
+  替换非空选区和连续 UTF-8 输入回归。Shift 提示在真实窗口显示为白色胶囊，
+  截图实测高度 24 px、圆角半径设为 12 px，按原超时自动消失。
+- 控制中心验证输入法选择入口，随后将该区域从设备页移至语言页；最终 QMP 正常退出。
+  最后读取磁盘最新槽为
+  generation 12、模型长度 0，学习和中文标点开启、后续联想关闭。
+
+本轮截图、磁盘副本、串口、迁移快照及权限报告保留在
+`/tmp/xj380-ime-settings-smoke/`；没有修改仓库原有的 `XJ380.img`。
+USB HID 输入在 QEMU 中验证，真实硬件尚未验证。

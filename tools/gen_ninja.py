@@ -637,6 +637,8 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
                                     "inmeth_pinyin/lexicon.cpp", "inmeth_pinyin/user_model.cpp"],
                                    "inmeth_pinyin", core_objs, liballoc, common_implicit + [pinyin_index],
                                    extra_flags="-I./out/inmeth_pinyin"))
+    targets.append(grouped_cpp_app(n, "pinyin_settings", ["inmeth_pinyin/settings.cpp"],
+                                   "pinyin_settings", core_objs, liballoc, common_implicit))
     installer_sources = ["installer/installer.cpp", "installer/installer_hidden.cpp"]
 
     n.comment("USER APPS: desktop shell, login, dock, desktop, file manager, control menu")
