@@ -1,0 +1,50 @@
+"""Run the real user-mode WAV decoder/worker against host files and partial PCM I/O."""
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class AudioPlayerTests(unittest.TestCase):
+    def test_streaming_and_worker_lifetime(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-audio-player-") as directory:
+            tmp = Path(directory)
+            decoder = tmp / "player.o"
+            # The generated adapter remains the production adapter.
+            subprocess.run(["python3", "tools/gen_audio_decoder.py", "include/dr_mp3.h",
+                            str(tmp / "audio_mp3.h")], cwd=ROOT, check=True)
+            subprocess.run(["g++", "-std=c++11", "-g", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
+                            "-nostdinc", "-I", str(ROOT / "user/xapi/include"),
+                            '-DXAUDIO_MP3_HEADER="%s"' % (tmp / "audio_mp3.h"),
+                            "-fsanitize=address,undefined", "-c", str(ROOT / "user/xapi/xaudio_player.cpp"),
+                            "-o", str(decoder)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            binary = tmp / "player-test"
+            subprocess.run(["g++", "-std=c++17", "-pthread", "-fsanitize=address,undefined", "-g",
+                            str(ROOT / "tests/audio_player_harness.cpp"), str(decoder), "-o", str(binary)], check=True)
+            good = tmp / "sound.wav"
+            bad = tmp / "bad.wav"
+            bad.write_bytes(b"RIFF\xff\xff\xff\xffWAVE" + bytes(20))
+            for width in (1, 2, 3, 4):
+                for channels in (1, 2):
+                    with self.subTest(width=width, channels=channels):
+                        samples = bytearray()
+                        for i in range(11025):
+                            sample = int(6000 * math.sin(i * .1))
+                            value = (sample // 256 + 128) if width == 1 else sample * (1 << (8 * (width - 2)))
+                            samples += value.to_bytes(width, "little", signed=width != 1) * channels
+                        with wave.open(str(good), "wb") as audio:
+                            audio.setparams((channels, width, 44100, 0, "NONE", "not compressed"))
+                            audio.writeframes(samples)
+                        subprocess.run([str(binary), str(good), str(bad)], check=True,
+                                       env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0",
+                                            "UBSAN_OPTIONS": "halt_on_error=1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

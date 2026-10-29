@@ -21,3 +21,6 @@
 
 #include "xhighlight.h"
 #include "xclipboard.h"
+
+#include "xaudio.h"
+#include "xaudio_player.h"

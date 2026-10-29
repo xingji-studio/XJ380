@@ -203,7 +203,10 @@ def copy_system_apps(root: Path) -> None:
     cp(ROOT / "out/pinyin_settings.elf", pinyin / "settings.elf")
     for name in ("calc", "texter", "space-paint", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
-    for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest", "animation-demo", "highlight-demo"):
+    for name in (
+        "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
+        "animation-demo", "audio-demo", "highlight-demo",
+    ):
         cp(ROOT / f"out/{name}.elf", apps)
     cp(ROOT / "out/dyn-hello", apps)
 

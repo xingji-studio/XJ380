@@ -1,8 +1,15 @@
 {
   "schema": 1,
   "provider_base": "OpenXJ380",
-  "provider_roots": ["kernel", "driver", "lib"],
-  "product_roots": ["graphics", "font"],
+  "provider_roots": [
+    "kernel",
+    "driver",
+    "lib"
+  ],
+  "product_roots": [
+    "graphics",
+    "font"
+  ],
   "provider_excludes": [
     "kernel/main.cpp",
     "kernel/syscall/syscall.cpp",
@@ -22,7 +29,8 @@
     "special/serial_overlay.cpp",
     "kernel/highlight_notice.cpp",
     "kernel/clipboard.cpp",
-    "kernel/screen_capture_notice.cpp"
+    "kernel/screen_capture_notice.cpp",
+    "kernel/audio/audio.cpp"
   ],
   "product_sources": [
     "driver/fbdev.cpp",

@@ -279,7 +279,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7491（重点栏）
+// 当前最大号：7495（音频）
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -438,3 +438,5 @@ uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldatap, uint
 #define XAPI_ANIMATION_RELEASE 7490
 
 #include "xhighlight.h"
+
+#include <xaudio.h>

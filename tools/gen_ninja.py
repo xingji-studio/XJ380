@@ -432,6 +432,9 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
     # XAPI is split into common runtime objects plus two mutually exclusive
     # entry shims: start.cpp for GUI apps and constart.cpp for console apps.
     n.comment("XAPI RUNTIME - common runtime objects and GUI/console startup shims")
+    decoder = Path("out/xapi/audio_mp3.h")
+    n.rule("audio_decoder_header", "python3 tools/gen_audio_decoder.py $in $out", log_desc("GEN", "XAPI MP3 adapter"))
+    n.build(decoder, "audio_decoder_header", "include/dr_mp3.h", implicit=["tools/gen_audio_decoder.py"])
     xapi_headers = headers("user/xapi/include")
     impl_includes = find_files("user/xapi", (".inc",))
     srcs = sorted(
@@ -444,7 +447,7 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
         rel_src = src.relative_to(ROOT / "user/xapi")
         obj = Path("out/xapi") / Path(str(rel_src) + ".o")
         rule = "xapi_as" if src.suffix == ".S" else "xapi_cxx"
-        n.build(obj, rule, src, implicit=xapi_headers + impl_includes)
+        n.build(obj, rule, src, implicit=xapi_headers + impl_includes + ([decoder] if src.name == "xaudio_player.cpp" else []))
         core_objs.append(obj)
     start_obj = Path("out/xapi/start.cpp.o")
     constart_obj = Path("out/xapi/constart.cpp.o")
@@ -585,6 +588,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("fbtest.elf", "user/fbtest.cpp"),
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
+        ("audio-demo.elf", "user/audio_demo.cpp"),
         ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
         ("picturer.elf", "user/picturer/picturer.cpp"),

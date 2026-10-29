@@ -408,3 +408,5 @@ uint64_t enter_syscall(uint64_t syscall_number, uint64_t arg1, uint64_t arg2, ui
 #define XAPI_ANIMATION_RELEASE 7490
 
 #include "xhighlight.h"
+
+#include "xaudio.h"

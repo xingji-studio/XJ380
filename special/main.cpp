@@ -46,6 +46,7 @@
 #include <hda/hda.h>
 #include <installer_mode.h>
 #include <clipboard.h>
+#include <audio.h>
 
 const FrameBufferConfig *fbc_addr;
 
@@ -164,6 +165,7 @@ extern "C" void OpenXJ380Socket_UnregisterProcessExitHook(OpenXJ380ProcessExitHo
 extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
 {
     if (process != NULL) clipboard_process_exit((pcb_t)process);
+    if (process != NULL) audio_process_exit((pcb_t)process);
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
     if (hook != NULL && process != NULL) hook(process);
 }
@@ -686,6 +688,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
             break;
     }
 
+    audio_init();
     init_reaper();
     write_serial_string("Process Reaper is ready\n");
     rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 7, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下

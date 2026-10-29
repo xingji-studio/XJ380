@@ -1,0 +1,132 @@
+#include "../kernel/audio/audio.cpp"
+#include <atomic>
+#include <cstdio>
+#include <thread>
+
+UserInfo test_user{XUT_Root, {true}};
+thread_local unsigned spin_depth;
+static page_directory_t directory;
+static Process owner{&directory}, outsider{&directory};
+static thread_local Task task{&owner};
+static std::atomic<uint64_t> clock_ns{1};
+bool bad_copy;
+void (*copy_hook)();
+static bool signal_pending;
+tcb_t get_current_task() { return &task; }
+uint64_t nanoTime() { return clock_ns.load(); }
+void scheduler_sleep_ns(uint64_t n) { assert(!spin_depth); clock_ns += n; std::this_thread::yield(); }
+bool signals_pending_quick(tcb_t) { return signal_pending; }
+bool hda_audio_available() { return true; }
+int hda_audio_start() { return 0; }
+int hda_audio_progress(uint64_t *n) { *n = 0; return 0; }
+int hda_audio_refill(uint64_t, const int16_t *) { assert(!spin_depth); return 0; }
+void hda_audio_abort() { assert(!spin_depth); }
+
+static XAudioHandle open(uint32_t rate = 48000, uint32_t channels = 2)
+{
+    XAudioDesc d{sizeof(d), 1, 0, XAUDIO_PLAYBACK, XAUDIO_S16_LE, rate, channels, 256, 1, {0, 0}};
+    XAudioHandle id = 0;
+    assert(audio_syscall(XAUDIO_OP_OPEN, (uint64_t)&d, (uint64_t)&id, 0, 0) == 0);
+    return id;
+}
+
+static XAudioStatus query(uint64_t id)
+{
+    XAudioStatus s{}; s.size = sizeof(s); s.version = 1;
+    assert(audio_syscall(XAUDIO_OP_QUERY, id, (uint64_t)&s, 0, 0) == 0);
+    return s;
+}
+
+static void control(uint64_t id, uint32_t command)
+{
+    assert(audio_syscall(XAUDIO_OP_CONTROL, id, command, 0, 0) == 0);
+}
+
+int main()
+{
+    backend_state = 0;
+    assert(audio_pcm::saturate(65536) == 32767 && audio_pcm::saturate(-65536) == -32768);
+    assert(audio_pcm::interpolate(-30000, 30000, 24000) == 0);
+    int16_t pcm[512];
+    for (auto &sample : pcm) sample = 20000;
+    auto a = open(), b = open(44100, 1);
+    assert(audio_syscall(XAUDIO_OP_WRITE, a, (uint64_t)pcm, 500, 0) == 256);
+    assert(audio_syscall(XAUDIO_OP_WRITE, a, (uint64_t)pcm, 1, 0) == -EAGAIN);
+    assert(audio_syscall(XAUDIO_OP_WRITE, a, (uint64_t)pcm, 1, 2) == -ETIMEDOUT);
+    signal_pending = true;
+    assert(audio_syscall(XAUDIO_OP_WRITE, a, (uint64_t)pcm, 1, -1) == -EINTR);
+    signal_pending = false;
+    assert(audio_syscall(XAUDIO_OP_WRITE, b, (uint64_t)pcm, 200, 0) == 200);
+    control(a, XAUDIO_START); control(b, XAUDIO_START);
+    render(0);
+    assert(output[0] == 32767 && output[1] == 32767); // Two applications mix and saturate.
+    auto s = query(a);
+    assert(s.played_frames == 0 && s.pending_frames == 256); // Mixing isn't hardware playback.
+    control(a, XAUDIO_DRAIN);
+    assert(query(a).state == XAUDIO_DRAINING);
+    complete(0);
+    assert(query(a).played_frames == 256 && query(a).events & XAUDIO_DRAINED);
+    uint32_t event = 0;
+    assert(audio_syscall(XAUDIO_OP_WAIT, a, XAUDIO_DRAINED, 0, (uint64_t)&event) == 0);
+    assert(event == XAUDIO_DRAINED);
+    control(b, XAUDIO_PAUSE);
+    assert(audio_syscall(XAUDIO_OP_WRITE, b, (uint64_t)pcm, 100, 0) == 100);
+    render(1); complete(1);
+    assert(query(b).pending_frames == 100);
+    control(b, XAUDIO_RESUME);
+    audio_syscall(XAUDIO_OP_VOLUME, b, 32768, 0, 0);
+    render(0); assert(output[0] == 10000); complete(0);
+    control(b, XAUDIO_STOP);
+    assert(audio_syscall(XAUDIO_OP_WRITE, b, (uint64_t)pcm, 100, 0) == 100);
+    audio_syscall(XAUDIO_OP_MUTE, b, 1, 0, 0);
+    control(b, XAUDIO_DRAIN); render(0);
+    for (auto sample : output) assert(sample == 0);
+    complete(0); assert(query(b).events & XAUDIO_DRAINED);
+    task.parent_group = &outsider;
+    assert(audio_syscall(XAUDIO_OP_CLOSE, a, 0, 0, 0) == -EBADF);
+    task.parent_group = &owner;
+    assert(audio_syscall(XAUDIO_OP_CLOSE, a, 0, 0, 0) == 0);
+    auto reused = open(); assert(reused != a);
+    assert(audio_syscall(XAUDIO_OP_WRITE, a, (uint64_t)pcm, 1, 0) == -EBADF);
+    bad_copy = true;
+    assert(audio_syscall(XAUDIO_OP_WRITE, reused, (uint64_t)pcm, 1, 0) == -EFAULT);
+    bad_copy = false;
+    // A STOP while user memory is being copied invalidates the pending publication.
+    copy_hook = [] { for (auto &slot : streams) if (slot.s.id) { ++slot.s.stops; } };
+    assert(audio_syscall(XAUDIO_OP_WRITE, reused, (uint64_t)pcm, 1, 0) == -EINTR);
+    audio_process_exit(&owner);
+    assert(audio_syscall(XAUDIO_OP_CLOSE, reused, 0, 0, 0) == -EBADF);
+    // Every accepted source frame, including the final short period, drains at all rates.
+    for (auto rate : audio_pcm::rates)
+    {
+        auto id = open(rate, 1);
+        assert(audio_syscall(XAUDIO_OP_WRITE, id, (uint64_t)pcm, 13, 0) == 13);
+        control(id, XAUDIO_DRAIN); render(0);
+        assert(query(id).state == XAUDIO_DRAINING);
+        complete(0);
+        assert(query(id).played_frames == 13 && query(id).pending_frames == 0);
+        assert(query(id).events & XAUDIO_DRAINED);
+        audio_process_exit(&owner);
+    }
+    XAudioDeviceSettings settings{sizeof(settings), 1, 32768, 0, 0, 0};
+    test_user.user_type = XUT_Visitor;
+    assert(audio_syscall(XAUDIO_OP_SET_SETTINGS, (uint64_t)&settings, 0, 0, 0) == -EACCES);
+    test_user.user_type = XUT_Admin;
+    assert(audio_syscall(XAUDIO_OP_SET_SETTINGS, (uint64_t)&settings, 0, 0, 0) == 0);
+    auto master_stream = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, master_stream, (uint64_t)pcm, 13, 0) == 13);
+    control(master_stream, XAUDIO_DRAIN); render(0);
+    assert(output[0] == 10000); complete(0);
+    audio_process_exit(&owner);
+    // Exec changes the image identity even if a late old-image call still has an ID.
+    auto old_image = open();
+    page_directory_t new_directory;
+    owner.pagedir = &new_directory;
+    assert(audio_syscall(XAUDIO_OP_CLOSE, old_image, 0, 0, 0) == -EBADF);
+    render(0);
+    owner.pagedir = &directory;
+    auto failed = open(); fail_backend();
+    assert(query(failed).state == XAUDIO_ERROR);
+    assert(audio_syscall(XAUDIO_OP_WRITE, failed, (uint64_t)pcm, 1, 0) == -EIO);
+    std::puts("XAudio core: PASS");
+}
