@@ -705,6 +705,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         )
     )
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
+    targets.append(grouped_cpp_app(n, "calendar", ["calendar/calendar.cpp"], "calendar", core_objs, liballoc, common_implicit))
     space_paint_sources = [
         "space-paint/main.cpp", "space-paint/app.cpp", "space-paint/ui.cpp",
         "space-paint/canvas.cpp", "space-paint/tools.cpp", "space-paint/history.cpp",

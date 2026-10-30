@@ -85,6 +85,12 @@ static int topbar_x2()
 static int system_stats_x2()
 { return topbar_x2() - 48; }
 
+static int clock_x1()
+{ return topbar_x2() - 44; }
+
+static int clock_x2()
+{ return topbar_x2(); }
+
 static int maximum_text_width(const char *first, const char *second)
 {
     int first_width  = (int)xapi_CalcTextWidth((char *)first, 10);
@@ -364,12 +370,13 @@ static void draw_time()
     memset(&tm, 0, sizeof(tm));
     xapi_GetTimeX(&tm);
 
-    int  x2 = topbar_x2();
+    int  x1 = clock_x1();
+    int  x2 = clock_x2();
     char text[16];
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
-    xapi_DrawRect(g_handle, x2 - 44, 0, x2 - 3, 23, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x2 - 40, 1, text, 10, BLACK);
+    xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, DOCK_GLASS, true);
+    xapi_DrawText(g_handle, x1 + 4, 1, text, 10, BLACK);
 }
 
 static void draw_topbar_status()
@@ -433,6 +440,12 @@ static void handle_topbar_click(int x, int y)
     if (x > x1 && x < x1 + 32)
     {
         show_logo_menu();
+        return;
+    }
+
+    if (x >= clock_x1() && x < clock_x2())
+    {
+        xapi_Run((char *)"/apps/system/calendar.elf");
         return;
     }
 
@@ -522,7 +535,7 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
         {
             last_min = tm.tm_min;
             draw_time();
-            xapi_RefreshPartWindow(g_handle, topbar_x2() - 44, 0, topbar_x2(), 24);
+            xapi_RefreshPartWindow(g_handle, clock_x1(), 0, clock_x2(), 24);
         }
         xapi_Sleep(500);
         stats_tick++;
