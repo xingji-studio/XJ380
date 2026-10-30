@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <xapi_json.h>
 #include <fcntl.h>
 #include <libsys.h>
@@ -361,7 +362,7 @@ static void ctrlmenu_launch_app(const CtrlmenuAppEntry *app)
         return;
     }
 
-    if (app->path != NULL) xapi_Run(app->path);
+    if (app->path != NULL) xj380_launch_desktop_entry(app->path, NULL);
 }
 
 static void ctrlmenu_home_app_rect(int index, int *x1, int *y1, int *x2, int *y2)

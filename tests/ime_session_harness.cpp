@@ -1,6 +1,7 @@
 // Run the production manager against host task, clock, loader and user-copy
 // adapters. No GUI or scheduler behavior is simulated by these tests.
 #include "ime_internal.h"
+#include <user/process_launch.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -15,8 +16,8 @@ static uint64_t              ticks   = 1;
 static ImeRegistry           saved;
 static bool                  fail_save;
 static const char IME_PINYIN_ID[] = "xingji.pinyin";
-static const char IME_PINYIN_ENGINE[] = "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf";
-static const char IME_PINYIN_SETTINGS[] = "/apps/xingji-pinyin/settings/settings.elf";
+static const char IME_PINYIN_ENGINE[] = "/apps/xingji-pinyin/inmeth_pinyin.elf";
+static const char IME_PINYIN_SETTINGS[] = "/apps/xingji-pinyin/settings.elf";
 static const ImeProviderPolicy test_providers[] = {
     {IME_PINYIN_ID, IME_PINYIN_ENGINE, IME_PINYIN_SETTINGS, NULL, 24, 17},
     {"vendor.pinyin", "/apps/pinyin/pinyin.elf", "/apps/vendor-settings/vendor-settings.elf", NULL, 128, 129},
@@ -83,6 +84,13 @@ int create_user_process_from_file(char *, pcb_t, char **)
     engine.exe_path = (char *)"/apps/pinyin/pinyin.elf";
     ime_process_loaded(&engine);
     return 2;
+}
+
+int create_user_process_with_options(char *path, pcb_t parent, char **argv, const ProcessLaunchOptions &options)
+{
+    assert(options.credentials == XPCS_SESSION || options.credentials == XPCS_VISITOR ||
+           options.credentials == XPCS_INHERIT);
+    return create_user_process_from_file(path, parent, argv);
 }
 
 template <class T>

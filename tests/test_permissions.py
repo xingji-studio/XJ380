@@ -20,6 +20,8 @@ class PermissionTests(unittest.TestCase):
             normalize = vfs[vfs.index('char *normalize_path(const char *path)'):vfs.index('char *vfs_cwd_path_build(')]
             (tmp / 'permissions_normalize.inc').write_text(normalize)
             (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
+            launch = (ROOT / 'include/user/process_launch.h').read_text()
+            (tmp / 'permissions_launch.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', launch, flags=re.M))
             binary = tmp / 'permissions-test'
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-pthread', '-I', str(tmp),
@@ -45,11 +47,13 @@ class PermissionTests(unittest.TestCase):
         paths = ['include/user/permission_types.h', 'OpenXJ380/include/user/permission_types.h',
                  'user/xapi/include/permission_types.h']
         self.assertEqual(len({(ROOT / p).read_bytes() for p in paths}), 1)
+        for path in ['include/user/permissions.h', 'include/user/process_launch.h', 'include/pipe.h']:
+            self.assertEqual((ROOT / path).read_text(), (ROOT / 'OpenXJ380' / path).read_text())
         for path in ['include/syscall/pxapi.h', 'OpenXJ380/include/syscall/pxapi.h',
                      'user/xapi/include/libsys.h', 'OpenXJ380/user/xapi/include/libsys.h']:
             text = (ROOT / path).read_text()
             for name, number in [('LIFT_PERMISSIONS', 7496), ('GET_CURRENT_PERMISSIONS', 7497),
-                                 ('REQUEST_PERMISSIONS', 7498)]:
+                                 ('REQUEST_PERMISSIONS', 7498), ('SPAWN_INHERITED', 7499)]:
                 self.assertRegex(text, rf'#define XAPI_{name}\s+{number}\b')
 
 

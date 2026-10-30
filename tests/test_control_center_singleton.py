@@ -25,12 +25,15 @@ HARNESS = r"""
 
 struct page_directory_t {};
 enum { RUNNING, DEATH, OUT, ZOMBIE };
+enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT };
+struct ProcessLaunchOptions { ProcessCredentialSource credentials = XPCS_SESSION; };
 struct Process
 {
     const char *exe_path;
     int status;
     int pid;
     page_directory_t *pagedir;
+    int identity = 124;
 };
 using pcb_t = Process *;
 struct Node { void *data; };
@@ -62,8 +65,12 @@ static bool loader_released = false;
 static std::mutex loader_mutex;
 static std::condition_variable loader_condition;
 static std::string last_argument;
+static ProcessCredentialSource last_source;
+int xj380_launch_control_center_with_credentials(pcb_t, char **, ProcessCredentialSource);
+static bool permissions_launch_matches(pcb_t process, pcb_t caller, ProcessCredentialSource source)
+{ return process->identity == (source == XPCS_VISITOR ? 96 : source == XPCS_INHERIT ? caller->identity : 124); }
 
-static int create_user_process_from_file(char *path, pcb_t caller, char **argv)
+static int create_user_process_with_options(char *path, pcb_t caller, char **argv, const ProcessLaunchOptions &options)
 {
     assert(caller == &parent);
     int call = ++created;
@@ -78,15 +85,27 @@ static int create_user_process_from_file(char *path, pcb_t caller, char **argv)
     if (call == 1 && fail_first) return -ENOENT;
     std::lock_guard<std::mutex> guard(queue.lock);
     last_argument = argv != nullptr && argv[0] != nullptr ? argv[0] : "";
-    processes.push_back({strdup(path), RUNNING, 100 + call, &directory});
+    last_source = options.credentials;
+    int identity = options.credentials == XPCS_VISITOR ? 96 :
+                   options.credentials == XPCS_INHERIT ? caller->identity : 124;
+    processes.push_back({strdup(path), RUNNING, 100 + call, &directory, identity});
     queue.nodes.push_back({&processes.back()});
     return processes.back().pid;
 }
 
-static int ime_launch_manager(pcb_t parent, char **argv)
-{ return create_user_process_from_file((char *)XJ380_CTRLMENU_PATH, parent, argv); }
+static int ime_launch_manager(pcb_t parent, char **argv, ProcessCredentialSource source)
+{
+    ProcessLaunchOptions options;
+    options.credentials = source;
+    return create_user_process_with_options((char *)XJ380_CTRLMENU_PATH, parent, argv, options);
+}
 
-static void runfile(char *path) { create_user_process_from_file(path, &parent, nullptr); }
+static void runfile(char *path, ProcessCredentialSource source)
+{
+    ProcessLaunchOptions options;
+    options.credentials = source;
+    create_user_process_with_options(path, &parent, nullptr, options);
+}
 static void switch_page_directory(page_directory_t *) {}
 static void write_serial_fmt(const char *, ...) {}
 static int xapi_copy_string_from_user(char **out, const char *source, size_t)
@@ -177,6 +196,22 @@ int main(int argc, char **argv)
         do_xapi_Run(other);
         do_xapi_RunArgs(other, nullptr);
         assert(created == 2);
+        assert(last_source == XPCS_VISITOR);
+        do_xapi_SpawnInherited(other, nullptr);
+        assert(created == 3 && last_source == XPCS_INHERIT);
+    }
+    else if (scenario == "identity_separation")
+    {
+        int kernel_pid = xj380_launch_control_center(&parent, nullptr);
+        assert(last_source == XPCS_SESSION && processes.back().identity == 124);
+        int visitor_pid = static_cast<int>(do_xapi_RunArgs(path, nullptr));
+        assert(visitor_pid != kernel_pid && created == 2);
+        assert(last_source == XPCS_VISITOR && processes.back().identity == 96);
+        assert(do_xapi_RunArgs(path, nullptr) == static_cast<uint64_t>(visitor_pid));
+        assert(do_xapi_SpawnInherited(path, nullptr) == static_cast<uint64_t>(kernel_pid));
+        parent.identity = 65; // A Custom parent also keeps its exact set.
+        assert(do_xapi_SpawnInherited(path, nullptr) > 0);
+        assert(created == 3 && last_source == XPCS_INHERIT && processes.back().identity == 65);
     }
     else
     {
@@ -221,6 +256,7 @@ class ControlCenterSingletonTests(unittest.TestCase):
             "killed",
             "reaped",
             "other_apps",
+            "identity_separation",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(

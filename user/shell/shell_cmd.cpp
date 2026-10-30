@@ -365,23 +365,11 @@ void check_command()
 
         should_paint_prompt = false;
         int status = 0;
-        uint64_t pid = fork();
+        uint64_t pid = xapi_RunArgs(nut_argv[0], nut_argv);
         if ((int64_t)pid < 0)
         {
             should_paint_prompt = true;
             print_to_console_zh(shell_tr("nut：启动进程失败", "nut: failed to start process"));
-        }
-        else if (pid == 0)
-        {
-            uint64_t exec_ret = xapi_Execve("/apps/builtin/nut/nut.elf", nut_argv, NULL);
-            char     nut_log[128];
-            snprintf(nut_log,
-                     sizeof(nut_log),
-                     shell_tr("nut：execve 失败 ret=%d", "nut: execve failed ret=%d"),
-                     (int)((int64_t)exec_ret));
-            xapi_OutputSerial(nut_log);
-            print_to_console(nut_log);
-            exit(127);
         }
         else
         {

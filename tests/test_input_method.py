@@ -137,6 +137,9 @@ vfs_node_t vfs_open(const char *);
 int vfs_close(vfs_node_t);
 ''')
             stub('user/user.h', '#include <task/pcb.h>\nstruct UserInfo { char name[64]; };\nextern UserInfo *current_user;\nbool user_session_is_ready();\nint create_user_process_from_file(char *, pcb_t, char **);\n')
+            stub('user/permissions.h', '#pragma once\n#include <task/pcb.h>\nstruct page_directory_t;\n'
+                 'enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT };\n')
+            shutil.copy(ROOT / 'OpenXJ380/include/user/process_launch.h', tmp / 'user/process_launch.h')
             stub('task/scheduler.h', '#include <task/pcb.h>\n')
             stub('syscall/xapi_user.h', r'''
 #pragma once
@@ -260,7 +263,8 @@ bool ime_vfs_access(vfs_node_t, const char *, ImeFileOperation);
 void ime_vfs_resolved_name(vfs_node_t, const char *);
 """)
             stub('user/permissions.h', '#pragma once\n#include <input_method.h>\n'
-                 'inline bool permissions_file_access(vfs_node_t, const char *, int) { return true; }\n')
+                 'inline bool permissions_file_access(vfs_node_t, const char *, int) { return true; }\n'
+                 'inline bool permissions_dialog_metadata(vfs_node_t, int) { return false; }\n')
             stub('fs/vfs/vfs.h', r"""
 #pragma once
 #include <input_method.h>

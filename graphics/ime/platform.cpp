@@ -360,7 +360,7 @@ static int save_registry(const ImeRegistry *registry)
 // Product installation, JSON field names and upgrade policy belong here,
 // outside the reusable OpenXJ380 session/security implementation.
 static const ImeProviderPolicy providers[] = {
-    {"xingji.pinyin", "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf", "/apps/xingji-pinyin/settings/settings.elf",
+    {"xingji.pinyin", "/apps/xingji-pinyin/inmeth_pinyin.elf", "/apps/xingji-pinyin/settings.elf",
      "/config/xingji-pinyin/users", XIME_DATA_PREDICTION | XIME_DATA_PUNCTUATION,
      XIME_DATA_ENABLED | XIME_DATA_PUNCTUATION},
 };
@@ -399,11 +399,12 @@ static int load_product_registry(ImeRegistry *registry)
     for (uint32_t i = 0; i < registry->count; ++i)
     {
         XImeInfo &entry = registry->entries[i];
-        // Recognize both historical flat installations; persisted registries
-        // must follow the new private application directory after an upgrade.
+        // The engine and settings program share one application directory.
+        // Only known previous locations migrate; the current path stays intact.
         if (strcmp(entry.id, pinyin.id) ||
             (strcmp(entry.executable, "/apps/system/inmeth_pinyin.elf") &&
-             strcmp(entry.executable, "/apps/xingji-pinyin/inmeth_pinyin.elf"))) continue;
+             strcmp(entry.executable, "/apps/system/inmeth_pinyin/inmeth_pinyin.elf") &&
+             strcmp(entry.executable, "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf"))) continue;
         vfs_node_t file = vfs_open(pinyin.executable);
         if (!file) continue;
         vfs_close(file);

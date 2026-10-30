@@ -57,7 +57,7 @@
 `/config/xingji-pinyin/users/`，以账户名的十六进制编码隔离双槽快照。
 这是该组件的专门约定，不改变其他应用的用户数据目录规则。
 内核保护该目录，普通文件 API 无法直接读写；请运行
-`/apps/xingji-pinyin/settings/settings.elf` 调整联想、学习、中文标点及清除学习记录。
+`/apps/xingji-pinyin/settings.elf` 调整联想、学习、中文标点及清除学习记录。
 后续联想默认关闭，学习与中文标点默认开启。
 旧学习目录的验证迁移、存储格式和权限详见项目的 `docs/INPUT_METHOD.md`。
 

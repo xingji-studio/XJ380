@@ -37,6 +37,7 @@ static bool g_running = true;
 static bool g_accept = false;
 static bool g_title_is_default = false;
 static int g_language = XJ380_LANGUAGE_ZH_CN;
+static int g_result_fd = -1;
 
 static char g_title[64] = "";
 static char g_current_path[DLG_PATH_MAX] = "/";
@@ -161,13 +162,10 @@ static void reload_dir()
 
 static void write_result_and_exit(const char *path)
 {
-    int pid = (int)getpid();
-    char out_path[128];
-    snprintf(out_path, sizeof(out_path), "/tmp/filedlg_%d.out", pid);
-    int fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd >= 0) {
-        if (path != NULL && path[0] != '\0') write(fd, path, strlen(path));
-        close(fd);
+    if (g_result_fd >= 0) {
+        if (path != NULL && path[0] != '\0') write(g_result_fd, path, strlen(path));
+        close(g_result_fd);
+        g_result_fd = -1;
     }
     g_accept = true;
     g_running = false;
@@ -352,6 +350,10 @@ static int filedlg_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
+    // Only xapi_FileDialog supplies a private result endpoint. Running this
+    // executable directly gives it ordinary Visitor access and no result file.
+    if (argc > 4 && argv[4] != NULL && !strcmp(argv[4], "3")) g_result_fd = 3;
+
     g_language = xj380_read_language();
 
     if (argc > 1 && argv[1] != NULL) g_mode = (UINT64)atoi(argv[1]);
@@ -409,6 +411,7 @@ static int filedlg_main_impl(int argc, char *argv[], char *envp[])
         xapi_Sleep(16);
     }
 
+    if (g_result_fd >= 0) close(g_result_fd);
     return g_accept ? 0 : 1;
 }
 

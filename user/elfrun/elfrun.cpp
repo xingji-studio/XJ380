@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <xj380_i18n.h>
 #include <string.h>
 
@@ -104,7 +105,7 @@ static void run_command()
         return;
     }
 
-    INT64 pid = (INT64)xapi_RunArgs(argv[0], argv);
+    INT64 pid = (INT64)xj380_launch_desktop_entry(argv[0], argv);
     if (pid <= 0)
     {
         set_status_text("启动失败，请检查路径是否正确", "Launch failed. Check the path.");

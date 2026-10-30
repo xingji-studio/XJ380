@@ -67,12 +67,11 @@ void fm_receive_paste(UINT64) {}
 void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
 void fm_show_error(const char *, const char *) { assert(false && "Unexpected file-operation error"); }
-static void xapi_Run(char *path) { launched_path = path; }
-static UINT64 xapi_RunArgs(char *path, char **args)
+static INT64 xj380_launch_desktop_entry(char *path, char **args)
 {
     launched_path = path;
     launched_args.clear();
-    for (unsigned i = 0; args[i] != nullptr; ++i) launched_args.emplace_back(args[i]);
+    for (unsigned i = 0; args != nullptr && args[i] != nullptr; ++i) launched_args.emplace_back(args[i]);
     return 1;
 }
 static void xapi_GetWindowSize(HDLE window, UINT64 *w, UINT64 *h)

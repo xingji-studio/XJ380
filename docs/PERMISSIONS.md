@@ -59,6 +59,42 @@ waiting indefinitely.
 
 Every process owns a credential snapshot. Threads share it; fork copies it; exec
 retains permissions but invalidates pending consent for the previous image.
+Ordinary `xapi_Run` and `xapi_RunArgs`, including file associations, create a new
+Visitor owned by the current login account. They do not copy the caller's named
+type or previously approved grants. Kernel `create_user_process_from_file`
+launches snapshot the current login account, including its Custom permission set;
+before login they use Admin rather than the boot-time Root placeholder. Passing
+a parent to that kernel function establishes the process relationship without
+changing its credential source. A logged-in Visitor or Custom is never forced
+to Admin.
+
+`xapi_SpawnInherited(path, argv)` (7499) is a parent-associated, fork/exec-style
+spawn. It creates a child with the caller's exact user and permission snapshot
+and copies its environment, returning a PID or negative errno. It does not clone
+the parent's address space or descriptor table. Like fork/exec, it can preserve
+previously approved rights but cannot grant new ones. Actual fork/vfork/execve
+retain their existing inheritance behavior.
+
+The native console runtime execs the fixed shell in terminal-host mode. Only
+that mode receives a read-only image-loading scope for
+`/apps/system/shell/shell.elf`; the scope ends before exec publishes the image
+and enters user mode. The console host and application keep the inherited user
+and permission set, so Visitor console applications start without requiring NV.
+Normal VFS reads of the shell image still require the caller's own permissions.
+The shell's NUT command uses ordinary Visitor launch, like its other external
+functional commands.
+
+Desktop, Dock, launcher, file manager and the run window use the shared
+`xj380_launch_desktop_entry` policy. Only the installed login, desktop, Dock,
+control center, launcher, run window, file manager, task manager, network settings
+and Pinyin settings components use inherited spawn. Calendar, terminal, About,
+screenshot, archive, editor, viewer, calculator and other functional applications
+use ordinary Visitor launch even when installed below `/apps/system`. This list
+selects a launch route; it does not elevate a Visitor caller. Control-center
+instance reuse requires the same owner, named type and effective permission set,
+so an ordinary launch cannot reuse a more privileged instance. Kernel shortcuts
+still follow the kernel launch rule above.
+
 Login changes invalidate outstanding consent and affect the ceiling for new
 requests. They never intersect or revoke existing process permissions. Explicit
 `LiftPermissions` downgrades remain intentional replacements. Thread teardown
@@ -112,15 +148,30 @@ the authenticated account's fixed files and rejects symlinked configuration file
 it cannot read or overwrite system files through a user-controlled alias. These
 services do not grant applications raw system rights. Global input settings, wheel settings, clock flushing and power
 actions retain their existing CS gate. User preferences stay under `/users/<owner>`;
-preferences outside `settings.json` require NV. The current file dialog also
-requires NV for its executable and temporary result, and fails before opening
-when NV is absent. Alarm persistence reports a failed save instead of claiming
+preferences outside `settings.json` require NV. Alarm persistence reports a failed save instead of claiming
 success when user-directory access is denied.
+
+`xapi_FileDialog` works without NV/SV/SR. The fixed picker service receives a
+kernel-issued metadata browsing capability covering every directory, including
+system and other-account paths. This capability permits directory enumeration
+and stat, not selected-file content reads, writes, mount operations or raw disk
+I/O. Its shared rendering resources have a narrow read-only exception. Ordinary
+execution of the picker ELF receives no browsing capability. Fork and exec clear
+the capability; the selected path never grants access to the caller.
+
+The caller temporarily authorizes read-only loading of that exact resolved
+picker image. Its result travels through an anonymous pipe supplied as child
+FD 3 before its first thread runs. There is no `/tmp` result file or writable
+namespace exception. Endpoints close on cancellation, loader failure, normal
+return and caller-thread teardown. Opening or saving the selected path afterward
+continues to check the calling application's own permissions.
 
 ## Installed layout
 
 Each staged native application has its own directory, for example
 `/apps/system/fmanager/fmanager.elf` and `/apps/builtin/texter/texter.elf`.
+The Pinyin engine and settings ELF are parts of one application and share
+`/apps/xingji-pinyin/inmeth_pinyin.elf` and `/apps/xingji-pinyin/settings.elf`.
 Third-party NUT downloads use `/apps/thirdparty/<name>/<name>.elf`. Launcher,
 dock, shell, default file associations, installer payloads and kernel shortcuts
 use these paths. Login migrates recognized installed file associations, old
@@ -135,7 +186,8 @@ resource paths. Source resource directories retain their repository locations.
 Rebuild the image/payloads together with the kernel and applications; replacing
 only the kernel on an older flat-layout installation does not migrate its files.
 
-Syscall numbers 7496, 7497 and 7498 are reserved for these three APIs. The request
+Syscall numbers 7496, 7497 and 7498 are reserved for the permission APIs, and 7499
+for inherited spawn. The request
 wrapper sends a packed mask, rather than relying on small-structure register ABI.
 Previously published `xapi_GetCurrentUser` structure layout is unchanged; it now
 reports the caller's process identity, not the mutable login account.
@@ -144,6 +196,8 @@ Host validation:
 
 ```sh
 python3 -m unittest discover -s tests -p test_permissions.py
+python3 -m unittest discover -s tests -p test_process_launch.py
+python3 -m unittest discover -s tests -p test_control_center_singleton.py
 python3 -m unittest discover -s tests -p test_image_layout.py
 python3 -m unittest discover -s tests -p test_sheet_damage.py
 python3 tools/gen_ninja.py --out build.ninja

@@ -56,17 +56,26 @@ class ImageLayoutTests(unittest.TestCase):
                     text = source.read_text(errors="replace")
                     paths = re.findall(r'"(/apps/(?:system|builtin|xingji-pinyin)/[^"\\]*\.elf)(?:\\0)?"', text)
                     for path in paths:
-                        # These two names are inputs to the persisted IME upgrade.
-                        if source == ROOT / "graphics/ime/platform.cpp" and path in (
-                            "/apps/system/inmeth_pinyin.elf", "/apps/xingji-pinyin/inmeth_pinyin.elf"
+                        # Legacy names occur only in persisted-path migrations.
+                        if source in (ROOT / "graphics/ime/platform.cpp", ROOT / "OpenXJ380/kernel/user/runfile.cpp") and path in (
+                            "/apps/system/inmeth_pinyin.elf", "/apps/system/inmeth_pinyin/inmeth_pinyin.elf",
+                            "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf",
+                            "/apps/xingji-pinyin/settings/settings.elf"
                         ):
                             continue
                         with self.subTest(source=str(source.relative_to(ROOT)), path=path):
                             installed = image / path.lstrip("/")
                             self.assertTrue(installed.is_file())
-                            self.assertEqual(installed.parent.name, installed.stem)
+                            if installed.parent != image / "apps/xingji-pinyin":
+                                self.assertEqual(installed.parent.name, installed.stem)
             for executable in (image / "apps").rglob("*.elf"):
-                self.assertEqual(len(list(executable.parent.glob("*.elf"))), 1)
+                if executable.parent == image / "apps/xingji-pinyin":
+                    self.assertEqual({p.name for p in executable.parent.glob("*.elf")},
+                                     {"inmeth_pinyin.elf", "settings.elf"})
+                else:
+                    self.assertEqual(len(list(executable.parent.glob("*.elf"))), 1)
+            self.assertFalse((image / "apps/xingji-pinyin/inmeth_pinyin").exists())
+            self.assertFalse((image / "apps/xingji-pinyin/settings").exists())
             self.assertFalse((image / "mod").exists())
             self.assertTrue((image / "system/mod/graphics.sys").is_file())
             for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "foxland/peek.png",
@@ -91,6 +100,7 @@ class ImageLayoutTests(unittest.TestCase):
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 struct Node { int type; };
 using vfs_node_t = Node *;
 static constexpr int file_dir = 2;
@@ -98,7 +108,11 @@ static Node executable = {0};
 static vfs_node_t vfs_open(const char *path)
 {
     return !strcmp(path, "/apps/builtin/texter/texter.elf") ||
-           !strcmp(path, "/apps/system/fmanager/fmanager.elf") ? &executable : nullptr;
+           !strcmp(path, "/apps/system/fmanager/fmanager.elf") ||
+           !strcmp(path, "/apps/xingji-pinyin/inmeth_pinyin.elf") ||
+           !strcmp(path, "/apps/xingji-pinyin/settings.elf") ||
+           !strcmp(path, "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf") ||
+           !strcmp(path, "/apps/xingji-pinyin/settings/settings.elf") ? &executable : nullptr;
 }
 static void vfs_close(vfs_node_t) {}
 ''' + code + r'''
@@ -115,6 +129,19 @@ int main()
     assert(!strcmp(path, "/apps/thirdparty/custom.elf"));
     strcpy(path, "/users/test/custom.elf");
     assert(!migrate_runfile_app(path, sizeof(path)));
+    for (const char *installed : {"/apps/xingji-pinyin/inmeth_pinyin.elf", "/apps/xingji-pinyin/settings.elf"})
+    {
+        strcpy(path, installed);
+        assert(!migrate_runfile_app(path, sizeof(path)) && !strcmp(path, installed));
+    }
+    for (const char *legacy : {"/apps/system/inmeth_pinyin.elf", "/apps/system/inmeth_pinyin/inmeth_pinyin.elf",
+                               "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf"})
+    {
+        strcpy(path, legacy);
+        assert(migrate_runfile_app(path, sizeof(path)) && !strcmp(path, "/apps/xingji-pinyin/inmeth_pinyin.elf"));
+    }
+    strcpy(path, "/apps/xingji-pinyin/settings/settings.elf");
+    assert(migrate_runfile_app(path, sizeof(path)) && !strcmp(path, "/apps/xingji-pinyin/settings.elf"));
     memset(path, 'x', sizeof(path));
     assert(!migrate_runfile_app(path, sizeof(path)));
 }

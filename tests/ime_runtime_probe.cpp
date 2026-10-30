@@ -113,7 +113,7 @@ int main()
     check("cannot replace private config root", rename(source, "/config/xingji-pinyin") < 0);
     check("cannot shadow config root", symlink("/users", "/config") < 0);
     check("cannot shadow Pinyin install", symlink("/users", "/apps/xingji-pinyin") < 0);
-    fd = open("/apps/xingji-pinyin/settings/settings.elf", O_WRONLY | O_TRUNC);
+    fd = open("/apps/xingji-pinyin/settings.elf", O_WRONLY | O_TRUNC);
     check("cannot replace Pinyin settings executable", fd < 0);
     if (fd >= 0) close(fd);
     check("cannot rename account directory", rename("/users/imetest", "/users/ime-renamed") < 0);

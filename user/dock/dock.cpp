@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <xapi_json.h>
 #include <xj380_i18n.h>
 
@@ -73,7 +74,7 @@ static void run_with_one_arg(const char *path, const char *arg)
     char *argv[2];
     argv[0] = (char *)arg;
     argv[1] = NULL;
-    xapi_RunArgs((char *)path, argv);
+    xj380_launch_desktop_entry((char *)path, argv);
 }
 
 static int topbar_x1()
@@ -421,14 +422,14 @@ static void show_logo_menu()
 
 static void run_topbar_action(DockTopbarAction action)
 {
-    if (action == DOCK_TOPBAR_FILES) { xapi_Run((char *)"/apps/system/fmanager/fmanager.elf"); }
+    if (action == DOCK_TOPBAR_FILES) { xj380_launch_desktop_entry((char *)"/apps/system/fmanager/fmanager.elf", NULL); }
     else if (action == DOCK_TOPBAR_SETTINGS)
     {
         run_with_one_arg("/apps/system/ctrlmenu/ctrlmenu.elf", "shortdock-open-settings");
     }
-    else if (action == DOCK_TOPBAR_TERMINAL) { xapi_Run((char *)"/apps/system/shell/shell.elf"); }
-    else if (action == DOCK_TOPBAR_TASKS) { xapi_Run((char *)"/apps/system/taskmgr/taskmgr.elf"); }
-    else if (action == DOCK_TOPBAR_ABOUT) { xapi_Run((char *)"/apps/system/xjver/xjver.elf"); }
+    else if (action == DOCK_TOPBAR_TERMINAL) { xj380_launch_desktop_entry((char *)"/apps/system/shell/shell.elf", NULL); }
+    else if (action == DOCK_TOPBAR_TASKS) { xj380_launch_desktop_entry((char *)"/apps/system/taskmgr/taskmgr.elf", NULL); }
+    else if (action == DOCK_TOPBAR_ABOUT) { xj380_launch_desktop_entry((char *)"/apps/system/xjver/xjver.elf", NULL); }
 }
 
 static void handle_topbar_click(int x, int y)
@@ -445,13 +446,13 @@ static void handle_topbar_click(int x, int y)
 
     if (x >= clock_x1() && x < clock_x2())
     {
-        xapi_Run((char *)"/apps/system/calendar/calendar.elf");
+        xj380_launch_desktop_entry((char *)"/apps/system/calendar/calendar.elf", NULL);
         return;
     }
 
     if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
     {
-        xapi_Run((char *)"/apps/system/netcfg/netcfg.elf");
+        xj380_launch_desktop_entry((char *)"/apps/system/netcfg/netcfg.elf", NULL);
         return;
     }
 
@@ -474,7 +475,7 @@ static void handle_topbar_click(int x, int y)
 
 static void handle_bottom_dock_click(int x, int y)
 {
-    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xapi_Run((char *)"/apps/system/ctrlmenu/ctrlmenu.elf"); }
+    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xj380_launch_desktop_entry((char *)"/apps/system/ctrlmenu/ctrlmenu.elf", NULL); }
 }
 
 static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)

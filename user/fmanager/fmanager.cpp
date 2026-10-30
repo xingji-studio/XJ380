@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <krlibc.h>
 #include "fm_proto.h"
 #include <libsys.h>
@@ -171,11 +172,11 @@ static void fm_process_pending_events()
                         (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
                     {
                         char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", file_path, NULL};
-                        if ((INT64)xapi_RunArgs(args[0], args) < 0)
+                        if ((INT64)xj380_launch_desktop_entry(args[0], args) < 0)
                             fm_show_error(fm_tr("打开失败", "Open failed"),
                                           fm_tr("无法启动压缩文件管理器。", "Cannot start the archive manager."));
                     }
-                    else xapi_Run(file_path);
+                    else xj380_launch_desktop_entry(file_path, NULL);
                 }
             }
         }

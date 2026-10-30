@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <fcntl.h>
 #include <krlibc.h>
 #include <unistd.h>
@@ -1080,7 +1081,7 @@ static void run_with_one_arg(const char *path, const char *arg)
     char *argv[2];
     argv[0] = (char *)arg;
     argv[1] = NULL;
-    xapi_RunArgs((char *)path, argv);
+    xj380_launch_desktop_entry((char *)path, argv);
 }
 
 static void open_desktop_file(const char *path)
@@ -1088,7 +1089,7 @@ static void open_desktop_file(const char *path)
     const char *dot = strrchr(path, '.');
     if (dot != NULL && (strcmp(dot, ".elf") == 0 || strcmp(dot, ".epf") == 0))
     {
-        xapi_Run((char *)path);
+        xj380_launch_desktop_entry((char *)path, NULL);
         return;
     }
 
@@ -1124,7 +1125,7 @@ static void open_desktop_icon_at(int x, int y)
     if (icon < 0) return;
     if (icon < 2)
     {
-        if (icon == 0) xapi_Run("/apps/system/fmanager/fmanager.elf");
+        if (icon == 0) xj380_launch_desktop_entry("/apps/system/fmanager/fmanager.elf", NULL);
         return;
     }
 
@@ -1253,7 +1254,7 @@ static bool open_widget_app_at(int x, int y)
         widget_app_rect(widget_x, widget_y, i, &x1, &y1, &x2, &y2);
         if (x >= x1 && x <= x2 && y >= y1 && y <= y2)
         {
-            xapi_Run((char *)g_widget_apps[i].path);
+            xj380_launch_desktop_entry((char *)g_widget_apps[i].path, NULL);
             return true;
         }
     }

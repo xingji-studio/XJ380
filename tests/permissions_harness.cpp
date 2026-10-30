@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <initializer_list>
 #include "../include/user/permission_types.h"
 
 struct UserInfo
@@ -30,6 +31,7 @@ struct process_control_block
     UserInfo permission_user = {};
     uint64_t permission_revision = 1;
     char permission_directory[4096] = "/apps/probe";
+    bool permission_file_dialog = false;
     int status = RUNNING;
 };
 using pcb_t = process_control_block *;
@@ -44,6 +46,9 @@ struct thread_control_block
     int file_access_error = 0;
     const char *permission_profile_owner = nullptr;
     Node *cwd = nullptr;
+    unsigned permission_dialog_launch_depth = 0;
+    Node *permission_dialog_reader = nullptr;
+    bool permission_terminal_launch = false;
 };
 using tcb_t = thread_control_block *;
 struct Node { Node *parent; int type; const char *path; Node *linkto = nullptr; };
@@ -69,7 +74,8 @@ static Node *vfs_open(const char *path)
     assert(!locked);
     return alias_parent && strcmp(path, "/alias") == 0 ? alias_parent : nullptr;
 }
-static int vfs_close(Node *) { assert(!locked); return 0; }
+static int closed_nodes;
+static int vfs_close(Node *) { assert(!locked); ++closed_nodes; return 0; }
 static char *vfs_cwd_path_build(char *path)
 {
     if (path[0] == '/') return normalize_path(path);
@@ -85,7 +91,11 @@ static char *vfs_get_fullpath(Node *n) { assert(!locked); return strdup(n->path)
 static UserInfo root_user = {}, login_user = {};
 static UserInfo *current_user = &login_user;
 static pcb_t kernel_group;
+static bool session_ready = true;
+static bool user_session_is_ready() { return session_ready; }
+struct page_directory_t {};
 #include "permissions_api.inc"
+#include "permissions_launch.inc"
 static void *checked_calloc(size_t n, size_t size) { assert(!locked); return calloc(n, size); }
 static void checked_free(void *p) { assert(!locked); free(p); }
 #define calloc checked_calloc
@@ -100,6 +110,109 @@ static void custom(UserInfo &u, uint8_t bits)
     strcpy(u.name, "tester");
     u.user_type = XUT_Custom;
     u.user_prms = user_permissions_from_mask(bits);
+}
+
+static void test_launch_credentials_and_picker()
+{
+    process_control_block parent, child;
+    thread_control_block task{&parent};
+    active_task = &task;
+    custom(parent.permission_user, XPERM_SR | XPERM_SW);
+    strcpy(parent.permission_user.name, "old-owner");
+    strcpy(parent.permission_user.password, "never-copy");
+    parent.permission_file_dialog = true;
+    custom(login_user, XPERM_CS);
+    strcpy(login_user.name, "new-owner");
+    strcpy(login_user.password, "session-secret");
+    permissions_process_init(&child, &parent, XPCS_SESSION);
+    assert(child.permission_user.user_type == XUT_Custom && mask_of(&child.permission_user) == XPERM_CS);
+    assert(!strcmp(child.permission_user.name, "new-owner") && !child.permission_user.password[0]);
+    assert(!child.permission_directory[0] && !child.permission_file_dialog);
+    assert(permissions_launch_matches(&child, &parent, XPCS_SESSION));
+
+    permissions_process_init(&child, &parent, XPCS_VISITOR);
+    assert(child.permission_user.user_type == XUT_Visitor && mask_of(&child.permission_user) == 96);
+    assert(!strcmp(child.permission_user.name, "new-owner") && !child.permission_user.password[0]);
+    assert(permissions_launch_matches(&child, &parent, XPCS_VISITOR));
+    assert(!permissions_launch_matches(&child, &parent, XPCS_INHERIT));
+    permissions_process_init(&child, &parent, XPCS_INHERIT);
+    assert(mask_of(&child.permission_user) == (XPERM_SR | XPERM_SW));
+    assert(!strcmp(child.permission_user.name, "old-owner") && !child.permission_user.password[0]);
+    assert(!strcmp(child.permission_directory, parent.permission_directory) && !child.permission_file_dialog);
+    assert(permissions_launch_matches(&child, &parent, XPCS_INHERIT));
+    assert(!strcmp(parent.permission_user.password, "never-copy"));
+
+    session_ready = false;
+    root_user.user_type = XUT_Root;
+    strcpy(root_user.name, "Root");
+    permissions_process_init(&child, &parent, XPCS_SESSION);
+    assert(child.permission_user.user_type == XUT_Admin && mask_of(&child.permission_user) == 124);
+    assert(!strcmp(child.permission_user.name, "Root"));
+    permissions_process_init(&child, nullptr, XPCS_SESSION);
+    assert(child.permission_user.user_type == XUT_Admin);
+    permissions_process_init(&child, &parent, XPCS_INHERIT);
+    assert(mask_of(&child.permission_user) == (XPERM_SR | XPERM_SW));
+    session_ready = true;
+    // A logged-in Visitor or Custom is never replaced by the Admin fallback.
+    login_user.user_type = XUT_Visitor;
+    permissions_process_init(&child, nullptr, XPCS_SESSION);
+    assert(child.permission_user.user_type == XUT_Visitor);
+    custom(login_user, XPERM_R);
+    permissions_process_init(&child, nullptr, XPCS_SESSION);
+    assert(mask_of(&child.permission_user) == XPERM_R);
+
+    parent.permission_user.user_type = XUT_Visitor;
+    Node system_dir{nullptr, file_dir, "/system"};
+    Node system_data{&system_dir, 0, "/system/kernel.krl"};
+    Node foreign_settings{nullptr, 0, "/users/another/settings.json"};
+    Node ordinary{nullptr, 0, "/config/README.md"};
+    Node resource{nullptr, 0, "/system/resources/icon/folder.png"};
+    Node image{nullptr, 0, XJ380_FILE_DIALOG_PATH};
+    for (Node *node : {&system_dir, &system_data, &foreign_settings, &ordinary, &resource})
+    {
+        assert(permissions_file_access(node, nullptr, IME_FILE_STAT));
+        assert(permissions_file_access(node, nullptr, IME_FILE_LIST));
+        assert(!permissions_file_access(node, nullptr, IME_FILE_WRITE));
+        assert(!permissions_file_access(node, nullptr, IME_FILE_READ_WRITE));
+    }
+    assert(permissions_file_access(&system_dir, nullptr, IME_FILE_READ));
+    for (Node *node : {&system_data, &foreign_settings, &ordinary})
+        assert(!permissions_file_access(node, nullptr, IME_FILE_READ));
+    assert(permissions_file_access(&resource, nullptr, IME_FILE_READ));
+    permissions_process_exec(&parent);
+    assert(!parent.permission_file_dialog);
+    assert(!permissions_file_access(&system_dir, nullptr, IME_FILE_LIST));
+    assert(!permissions_file_access(&image, nullptr, IME_FILE_READ));
+    Node terminal{nullptr, 0, XJ380_TERMINAL_PATH};
+    assert(!permissions_file_access(&terminal, nullptr, IME_FILE_READ));
+    {
+        PermissionTerminalLaunchScope scope(true);
+        assert(permissions_file_access(&terminal, nullptr, IME_FILE_READ));
+        assert(!permissions_file_access(&terminal, nullptr, IME_FILE_WRITE));
+        assert(!permissions_file_access(&image, nullptr, IME_FILE_READ));
+        assert(!permissions_file_access(&ordinary, nullptr, IME_FILE_READ));
+        scope.finish();
+        assert(!task.permission_terminal_launch && !permissions_file_access(&terminal, nullptr, IME_FILE_READ));
+    }
+    assert(!task.permission_terminal_launch);
+    {
+        PermissionDialogLaunchScope scope;
+        assert(task.permission_dialog_launch_depth == 1);
+        assert(permissions_file_access(&image, nullptr, IME_FILE_READ));
+        assert(!permissions_file_access(&image, nullptr, IME_FILE_WRITE));
+        assert(!permissions_file_access(&system_data, nullptr, IME_FILE_READ));
+        assert(!permissions_file_access(&ordinary, nullptr, IME_FILE_READ));
+    }
+    assert(task.permission_dialog_launch_depth == 0);
+    assert(!permissions_file_access(&image, nullptr, IME_FILE_READ));
+    int before = closed_nodes;
+    { PermissionDialogReaderScope reader(&ordinary); }
+    assert(closed_nodes == before + 1 && !task.permission_dialog_reader);
+    {
+        PermissionDialogReaderScope reader(&ordinary);
+        permissions_thread_exit(&task);
+    }
+    assert(closed_nodes == before + 2 && !task.permission_dialog_reader);
 }
 
 static PermissionPrompt await_prompt()
@@ -312,4 +425,9 @@ static void tests()
     assert(requests == nullptr && tail == nullptr && !permissions_modal_active());
 }
 
-int main() { tests(); puts("permission policy, FIFO, consent and lifecycle tests passed"); }
+int main()
+{
+    test_launch_credentials_and_picker();
+    tests();
+    puts("permission origins, picker isolation, policy, FIFO, consent and lifecycle tests passed");
+}

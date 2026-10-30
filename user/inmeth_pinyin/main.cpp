@@ -1,6 +1,7 @@
 #include "engine.h"
 #include <errno.h>
 #include <x3api.h>
+#include <xlaunch.h>
 
 static XImeUserData data_request(uint32_t operation, uint64_t session)
 {
@@ -57,8 +58,8 @@ int main(int argc, char **argv)
     session.capabilities = XIME_CAP_PAGING | XIME_CAP_LONG_TEXT;
     if (xapi_ImeAttachV2(&session) < 0)
     {
-        char *arguments[] = {(char *)"/apps/xingji-pinyin/settings/settings.elf", NULL};
-        return (INT64)xapi_RunArgs(arguments[0], arguments) > 0 ? 0 : 1;
+        char *arguments[] = {(char *)"/apps/xingji-pinyin/settings.elf", NULL};
+        return (INT64)xj380_launch_desktop_entry(arguments[0], arguments) > 0 ? 0 : 1;
     }
     PinyinEngine engine;
     void *buffer = malloc(XIME_USER_DATA_LIMIT);

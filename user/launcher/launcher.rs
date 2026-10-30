@@ -185,8 +185,7 @@ unsafe extern "C" {
     fn xapi_OpenFile(path: *mut c_char) -> *mut XFile;
     fn xapi_CloseFile(file: *mut XFile);
     fn xapi_WriteFile(filename: *mut c_char, buffer: *mut c_char, size: u64, offset: u64) -> u64;
-    fn xapi_Run(path: *mut c_char);
-    fn xapi_RunArgs(path: *mut c_char, argv: *mut *mut c_char) -> u64;
+    fn xj380_launch_desktop_entry(path: *mut c_char, argv: *mut *mut c_char) -> i64;
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
@@ -1432,11 +1431,10 @@ fn close_launcher() {
 fn run_with_optional_arg(path: &mut [u8], arg: &mut [u8]) -> bool {
     unsafe {
         if cstr_len(arg) == 0 {
-            xapi_Run(path.as_mut_ptr() as *mut c_char);
-            return true;
+            return xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0;
         }
         let mut argv = [arg.as_mut_ptr() as *mut c_char, core::ptr::null_mut()];
-        xapi_RunArgs(path.as_mut_ptr() as *mut c_char, argv.as_mut_ptr()) > 0
+        xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, argv.as_mut_ptr()) >= 0
     }
 }
 
@@ -1464,8 +1462,7 @@ fn run_file(index: usize) -> bool {
             copy_bytes(&mut fmanager, b"/apps/system/fmanager/fmanager.elf");
             run_with_optional_arg(&mut fmanager, &mut arg)
         } else if is_executable_path(&path) {
-            xapi_Run(path.as_mut_ptr() as *mut c_char);
-            true
+            xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
         } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
             let mut archiver = [0u8; PATH_CAP];
             copy_bytes(&mut archiver, b"/apps/system/xarchive/xarchive.elf");
@@ -1498,7 +1495,9 @@ fn run_direct_path() -> bool {
         }
         let mut path = [0u8; PATH_CAP];
         copy_bytes(&mut path, &STATE.query);
-        xapi_Run(path.as_mut_ptr() as *mut c_char);
+        if xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) < 0 {
+            return false;
+        }
         record_recent_path(&path, 0);
         true
     }

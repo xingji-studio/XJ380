@@ -205,8 +205,8 @@ def copy_system_apps(root: Path) -> None:
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
-    copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin/inmeth_pinyin")
-    copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin/settings", "settings.elf")
+    copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
+    copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
     for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "browser", "nut"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",

@@ -1,6 +1,8 @@
 #include <highlight_notice.h>
 #include <input_method.h>
 #include <user/permissions.h>
+#include <user/process_launch.h>
+#include <pipe.h>
 #include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
 #include <graphics/GOP.hpp>
@@ -480,6 +482,11 @@ static uint32_t control_center_launch_in_progress = 0;
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
+    return xj380_launch_control_center_with_credentials(parent, argv, XPCS_SESSION);
+}
+
+int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
+{
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
     uint32_t expected = 0;
@@ -496,7 +503,8 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
             pcb_t process = (pcb_t)node->data;
             if (process == NULL || process->exe_path == NULL) continue;
             if (process->status == DEATH || process->status == OUT || process->status == ZOMBIE) continue;
-            if (strcmp(process->exe_path, XJ380_CTRLMENU_PATH) == 0)
+            if (strcmp(process->exe_path, XJ380_CTRLMENU_PATH) == 0 &&
+                permissions_launch_matches(process, parent, source))
             {
                 // Copy the PID while locked; the process may exit after unlock.
                 pid = (int)process->pid;
@@ -506,7 +514,7 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0) pid = ime_launch_manager(parent, argv);
+    if (pid < 0) pid = ime_launch_manager(parent, argv, source);
     // The process table protects the running instance. Release this reservation
     // after both successful and failed launches so a later request can retry.
     __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);
@@ -522,14 +530,14 @@ void do_xapi_Run(char *path)
     free(upath);
     if (fpath == NULL) return;
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        xj380_launch_control_center(get_current_task()->parent_group, NULL);
+        xj380_launch_control_center_with_credentials(get_current_task()->parent_group, NULL, XPCS_VISITOR);
     else
-        runfile(fpath);
+        runfile(fpath, XPCS_VISITOR);
     switch_page_directory(caller_pagedir);
     free(fpath);
 }
 
-uint64_t do_xapi_RunArgs(char *path, char **argv)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source)
 {
     page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *upath = NULL;
@@ -557,13 +565,27 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = xj380_launch_control_center(get_current_task()->parent_group, kargv);
+        ret = xj380_launch_control_center_with_credentials(get_current_task()->parent_group, kargv, source);
     else
-        ret = create_user_process_from_file(fpath, get_current_task()->parent_group, kargv);
+    {
+        ProcessLaunchOptions options;
+        options.credentials = source;
+        ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
+    }
     switch_page_directory(caller_pagedir);
     p_xapi_free_argv(kargv);
     free(fpath);
     return (uint64_t)ret;
+}
+
+uint64_t do_xapi_RunArgs(char *path, char **argv)
+{
+    return spawn_from_user(path, argv, XPCS_VISITOR);
+}
+
+uint64_t do_xapi_SpawnInherited(char *path, char **argv)
+{
+    return spawn_from_user(path, argv, XPCS_INHERIT);
 }
 
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
@@ -586,11 +608,9 @@ uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
 uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path, uint64_t out_path, uint64_t out_size)
 {
     if (out_path == 0 || out_size == 0) return (uint64_t)-EINVAL;
-    // The dialog executable and its temporary result are outside the caller's
-    // private application directory. Report a denial before launching its UI.
-    if (!permissions_have(XPERM_NV)) return (uint64_t)-EACCES;
-
     page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
+    if (!user_range_mapped(caller_pagedir, (void *)out_path, MIN((size_t)out_size, (size_t)256)))
+        return (uint64_t)-EFAULT;
     char *dialog_title = NULL;
     char *dialog_path = NULL;
 
@@ -611,14 +631,34 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
 
     char mode_buf[16];
     snprintf(mode_buf, sizeof(mode_buf), "%llu", (unsigned long long)mode);
-    char *argv[5];
-    argv[0] = (char *)"/apps/system/filedlg/filedlg.elf";
+    char result_fd[16];
+    snprintf(result_fd, sizeof(result_fd), "%d", XJ380_FILE_DIALOG_RESULT_FD);
+    char *argv[6];
+    argv[0] = (char *)XJ380_FILE_DIALOG_PATH;
     argv[1] = mode_buf;
     argv[2] = dialog_title != NULL ? dialog_title : (char *)"";
     argv[3] = dialog_path != NULL ? dialog_path : (char *)"";
-    argv[4] = NULL;
+    argv[4] = result_fd;
+    argv[5] = NULL;
 
-    int pid = create_user_process_from_file((char *)"/apps/system/filedlg/filedlg.elf", get_current_task()->parent_group, argv);
+    vfs_node_t reader, writer;
+    int pid = pipefs_create_pair(&reader, &writer);
+    if (pid < 0)
+    {
+        free(dialog_title);
+        free(dialog_path);
+        return (uint64_t)pid;
+    }
+    PermissionDialogReaderScope result(reader);
+    ProcessLaunchOptions options;
+    options.credentials = XPCS_VISITOR;
+    options.file_dialog = true;
+    options.result_writer = writer;
+    {
+        PermissionDialogLaunchScope scope;
+        pid = create_user_process_with_options((char *)XJ380_FILE_DIALOG_PATH, get_current_task()->parent_group,
+                                               argv, options);
+    }
     switch_page_directory(caller_pagedir);
     free(dialog_title);
     free(dialog_path);
@@ -628,36 +668,15 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
     switch_page_directory(caller_pagedir);
     if ((int64_t)wait_ret < 0) return wait_ret;
 
-    char result_path[256];
-    memset(result_path, 0, sizeof(result_path));
-    snprintf(result_path, sizeof(result_path), "/tmp/filedlg_%d.out", pid);
-
-    vfs_node_t node = vfs_open(result_path);
-    if (node == NULL) return (uint64_t)-ENOENT;
-
-    size_t copy_bytes = MIN((size_t)out_size, (size_t)node->size + 1);
-    char *buffer = (char *)calloc(copy_bytes, 1);
-    if (buffer == NULL)
-    {
-        vfs_close(node);
-        return (uint64_t)-ENOMEM;
-    }
-
-    if (copy_bytes > 1 && vfs_read(node, buffer, 0, copy_bytes - 1) != copy_bytes - 1)
-    {
-        int error = vfs_last_error();
-        vfs_close(node);
-        free(buffer);
-        return (uint64_t)-error;
-    }
+    // The fixed picker writes at most 255 bytes, smaller than the private pipe
+    // buffer. Waiting before reading therefore cannot block its result writer.
+    char buffer[256] = {};
+    size_t bytes = vfs_read(reader, buffer, 0, sizeof(buffer) - 1);
+    if ((int64_t)bytes < 0) return (uint64_t)-(vfs_last_error() ? vfs_last_error() : EIO);
+    if (bytes >= sizeof(buffer)) return (uint64_t)-EIO;
+    size_t copy_bytes = MIN((size_t)out_size, bytes + 1);
     buffer[copy_bytes - 1] = '\0';
-    vfs_close(node);
-
-    bool ok = copy_to_user_pagedir(xapi_current_pagedir(), (void *)out_path, buffer, copy_bytes);
-    free(buffer);
-    vfs_node_t cleanup_node = vfs_open_no_follow(result_path);
-    if (cleanup_node != NULL) vfs_delete(cleanup_node);
-    if (!ok) return (uint64_t)-EFAULT;
+    if (!copy_to_user_pagedir(caller_pagedir, (void *)out_path, buffer, copy_bytes)) return (uint64_t)-EFAULT;
     return 0;
 }
 
