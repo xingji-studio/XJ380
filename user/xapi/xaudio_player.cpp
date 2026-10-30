@@ -6,14 +6,7 @@
 #include "include/errno.h"
 #include "include/sys/mman.h"
 
-#define DR_MP3_IMPLEMENTATION
-#define DR_MP3_NO_STDIO
-#define DR_MP3_NO_SIMD
-#define DRMP3_API static
-#ifndef XAUDIO_MP3_HEADER
-#define XAUDIO_MP3_HEADER "../../out/xapi/audio_mp3.h"
-#endif
-#include XAUDIO_MP3_HEADER
+#include "include/xmp3.h"
 
 extern "C" long long xapi_audio_spawn(void *, void (*)(void *), void *, int *);
 
@@ -31,7 +24,8 @@ struct Player
     int fd, busy, quit, child_tid, error;
     void *stack;
     bool mp3, decoder_ready;
-    drmp3 decoder;
+    XMp3Handle decoder;
+    unsigned rate_factor;
     int16_t pcm[512 * 2];
 };
 static Player *players[player_limit];
@@ -83,27 +77,6 @@ static bool read_exact(Player *p, void *data, uint64_t size)
     return true;
 }
 
-static size_t mp3_read(void *context, void *data, size_t size)
-{
-    Player *p = (Player *)context;
-    size_t done = 0;
-    while (done < size)
-    {
-        long long n = file_call(SYS_READ, p->fd, (uint64_t)((char *)data + done), size - done);
-        if (n == -EINTR) continue;
-        if (n < 0) p->error = (int)n;
-        if (n <= 0) break;
-        done += n;
-    }
-    return done;
-}
-
-static drmp3_bool32 mp3_seek(void *context, int offset, drmp3_seek_origin origin)
-{
-    Player *p = (Player *)context;
-    return file_call(SYS_LSEEK, p->fd, offset, origin == drmp3_seek_origin_start ? 0 : 1) >= 0;
-}
-
 static uint32_t le32(const unsigned char *v)
 {
     return (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
@@ -114,7 +87,7 @@ static uint32_t le16(const unsigned char *v)
     return (uint32_t)v[0] | (uint32_t)v[1] << 8;
 }
 
-static bool inspect(Player *p)
+static bool inspect(Player *p, const char *path)
 {
     long long length = file_call(SYS_LSEEK, p->fd, 0, 2);
     if (length < 12 || file_call(SYS_LSEEK, p->fd, 0, 0) < 0) return false;
@@ -122,12 +95,19 @@ static bool inspect(Player *p)
     if (!read_exact(p, header, 12)) return false;
     if (memcmp(header, "RIFF", 4) || memcmp(header + 8, "WAVE", 4))
     {
-        file_call(SYS_LSEEK, p->fd, 0, 0);
+        file_call(SYS_CLOSE, p->fd);
+        p->fd = -1;
         p->mp3 = true;
-        if (!drmp3_init(&p->decoder, mp3_read, mp3_seek, p, NULL)) return false;
+        p->error = (int)xapi_Mp3DecoderOpenFile(path, &p->decoder);
+        if (p->error) return false;
         p->decoder_ready = true;
-        p->channels = p->decoder.channels;
-        p->rate = p->decoder.sampleRate;
+        XMp3Info info = {};
+        info.size = sizeof(info);
+        info.version = XMP3_ABI_VERSION;
+        p->error = (int)xapi_Mp3DecoderGetInfo(p->decoder, &info);
+        p->channels = info.channels;
+        p->rate_factor = info.sample_rate == 12000 ? 2 : 1;
+        p->rate = info.sample_rate * p->rate_factor;
         p->duration = XAUDIO_DURATION_UNKNOWN;
         return !p->error;
     }
@@ -171,7 +151,23 @@ static bool inspect(Player *p)
 
 static unsigned decode(Player *p)
 {
-    if (p->mp3) return (unsigned)drmp3_read_pcm_frames_s16(&p->decoder, 512, p->pcm);
+    if (p->mp3)
+    {
+        XMp3Result n = xapi_Mp3DecoderReadPCM(p->decoder, p->pcm, 512 / p->rate_factor);
+        if (n < 0) { p->error = (int)n; return 0; }
+        if (p->rate_factor == 2)
+        {
+            // 12 kHz MPEG-2.5 is adapted to XAudio's supported 24 kHz rate.
+            for (unsigned i = (unsigned)n; i > 0; --i)
+                for (unsigned c = 0; c < p->channels; ++c)
+                {
+                    int16_t value = p->pcm[(i - 1) * p->channels + c];
+                    p->pcm[(2 * i - 2) * p->channels + c] = value;
+                    p->pcm[(2 * i - 1) * p->channels + c] = value;
+                }
+        }
+        return (unsigned)n * p->rate_factor;
+    }
     unsigned char bytes[512 * 8];
     unsigned stride = p->channels * (p->bits / 8);
     uint64_t available = (p->data_bytes - p->cursor) / stride;
@@ -214,7 +210,12 @@ static int seek(Player *p, uint64_t ns)
     if (p->error) return p->error;
     uint64_t frame = (ns / 1000000000ULL) * p->rate + (ns % 1000000000ULL) * p->rate / 1000000000ULL;
     bool ok;
-    if (p->mp3) ok = drmp3_seek_to_pcm_frame(&p->decoder, frame);
+    if (p->mp3)
+    {
+        XAudioU64 actual;
+        ok = xapi_Mp3DecoderSeek(p->decoder, frame / p->rate_factor, &actual) == 0;
+        if (ok) frame = actual * p->rate_factor;
+    }
     else
     {
         uint64_t offset = frame * p->channels * (p->bits / 8);
@@ -276,7 +277,7 @@ static Player *lookup(XAudioPlayer id)
 static void destroy(Player *p)
 {
     if (p->stream) xapi_AudioClose(p->stream);
-    if (p->decoder_ready) drmp3_uninit(&p->decoder);
+    if (p->decoder_ready) xapi_Mp3DecoderClose(p->decoder);
     if (p->fd >= 0) file_call(SYS_CLOSE, p->fd);
     if (p->stack && p->stack != MAP_FAILED) munmap(p->stack, stack_bytes);
     free(p);
@@ -293,7 +294,7 @@ extern "C" XAudioResult xapi_AudioPlayerOpen(const char *path, XAudioPlayer *id)
     long long fd = file_call(SYS_OPEN, (uint64_t)path, 02000000); // O_RDONLY | O_CLOEXEC
     if (fd < 0) { free(p); return fd; }
     p->fd = (int)fd;
-    if (!inspect(p))
+    if (!inspect(p, path))
     {
         int result = p->error ? p->error : -ENOEXEC;
         destroy(p);

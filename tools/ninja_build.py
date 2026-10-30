@@ -205,13 +205,17 @@ def copy_system_apps(root: Path) -> None:
         cp(ROOT / f"out/{name}.elf", builtin)
     for name in (
         "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-        "animation-demo", "audio-demo", "highlight-demo",
+        "animation-demo", "audio-demo", "mp3-decode", "highlight-demo",
     ):
         cp(ROOT / f"out/{name}.elf", apps)
     cp(ROOT / "out/dyn-hello", apps)
 
 
 def copy_common_assets(root: Path) -> None:
+    mp3_licenses = root / "system/licenses/dr_mp3"
+    mp3_licenses.mkdir(parents=True, exist_ok=True)
+    for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
+        cp(ROOT / "third_party/dr_mp3" / name, mp3_licenses)
     (root / "system/licenses/inmeth_pinyin").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "user/inmeth_pinyin/data/LICENSE.pinyin-data", root / "system/licenses/inmeth_pinyin")
     for name in ("LICENSE.phrase-pinyin-data", "LICENSE.jieba", "SOURCES.json"):

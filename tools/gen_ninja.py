@@ -432,9 +432,6 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
     # XAPI is split into common runtime objects plus two mutually exclusive
     # entry shims: start.cpp for GUI apps and constart.cpp for console apps.
     n.comment("XAPI RUNTIME - common runtime objects and GUI/console startup shims")
-    decoder = Path("out/xapi/audio_mp3.h")
-    n.rule("audio_decoder_header", "python3 tools/gen_audio_decoder.py $in $out", log_desc("GEN", "XAPI MP3 adapter"))
-    n.build(decoder, "audio_decoder_header", "include/dr_mp3.h", implicit=["tools/gen_audio_decoder.py"])
     xapi_headers = headers("user/xapi/include")
     impl_includes = find_files("user/xapi", (".inc",))
     srcs = sorted(
@@ -443,12 +440,19 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
         if p.name not in ("start.cpp", "constart.cpp")
     )
     core_objs: list[Path] = []
+    media_objs: list[Path] = []
     for src in srcs:
         rel_src = src.relative_to(ROOT / "user/xapi")
         obj = Path("out/xapi") / Path(str(rel_src) + ".o")
         rule = "xapi_as" if src.suffix == ".S" else "xapi_cxx"
-        n.build(obj, rule, src, implicit=xapi_headers + impl_includes + ([decoder] if src.name == "xaudio_player.cpp" else []))
-        core_objs.append(obj)
+        media = src.name in ("xmp3.cpp", "xaudio_player.cpp", "audio_worker.S")
+        extra = [Path("third_party/dr_mp3/dr_mp3.h")] if src.name == "xmp3.cpp" else []
+        n.build(obj, rule, src, implicit=xapi_headers + impl_includes + extra)
+        (media_objs if media else core_objs).append(obj)
+    media_archive = Path("out/xapi/libxmedia.a")
+    n.rule("xapi_media_ar", "rm -f $out && ar rcs $out $in", log_desc("LD", "$out"))
+    n.build(media_archive, "xapi_media_ar", media_objs)
+    core_objs.append(media_archive)
     start_obj = Path("out/xapi/start.cpp.o")
     constart_obj = Path("out/xapi/constart.cpp.o")
     n.build(start_obj, "xapi_head", "user/xapi/start.cpp", implicit=xapi_headers)
@@ -589,6 +593,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
         ("audio-demo.elf", "user/audio_demo.cpp"),
+        ("mp3-decode.elf", "user/mp3_decode.cpp"),
         ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
         ("picturer.elf", "user/picturer/picturer.cpp"),
@@ -1352,7 +1357,7 @@ def main() -> None:
     n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
     n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
     n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
-    n.rule("user_ld", "$user_ld -Ttext=0x200000 $in -o $out", log_desc("LD", "$out"))
+    n.rule("user_ld", "$user_ld -Ttext=0x200000 --start-group $in --end-group -o $out", log_desc("LD", "$out"))
     n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color -O0 -g -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
     n.rule("mbedtls_cc", "mkdir -p $$(dirname $out) && $user_cc $mbedtls_ccflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("browser_builtins", "mkdir -p $$(dirname $out) && python3 tools/ninja_build.py browser-builtins > $out", log_desc("FIND", "browser builtins"))

@@ -16,17 +16,18 @@ class AudioPlayerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-audio-player-") as directory:
             tmp = Path(directory)
             decoder = tmp / "player.o"
-            # The generated adapter remains the production adapter.
-            subprocess.run(["python3", "tools/gen_audio_decoder.py", "include/dr_mp3.h",
-                            str(tmp / "audio_mp3.h")], cwd=ROOT, check=True)
             subprocess.run(["g++", "-std=c++11", "-g", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
                             "-nostdinc", "-I", str(ROOT / "user/xapi/include"),
-                            '-DXAUDIO_MP3_HEADER="%s"' % (tmp / "audio_mp3.h"),
                             "-fsanitize=address,undefined", "-c", str(ROOT / "user/xapi/xaudio_player.cpp"),
                             "-o", str(decoder)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            mp3 = tmp / "mp3.o"
+            subprocess.run(["g++", "-std=c++11", "-g", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
+                            "-nostdinc", "-I", str(ROOT / "user/xapi/include"),
+                            "-fsanitize=address,undefined", "-c", str(ROOT / "user/xapi/xmp3.cpp"),
+                            "-o", str(mp3)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             binary = tmp / "player-test"
             subprocess.run(["g++", "-std=c++17", "-pthread", "-fsanitize=address,undefined", "-g",
-                            str(ROOT / "tests/audio_player_harness.cpp"), str(decoder), "-o", str(binary)], check=True)
+                            str(ROOT / "tests/audio_player_harness.cpp"), str(decoder), str(mp3), "-o", str(binary)], check=True)
             good = tmp / "sound.wav"
             bad = tmp / "bad.wav"
             bad.write_bytes(b"RIFF\xff\xff\xff\xffWAVE" + bytes(20))
