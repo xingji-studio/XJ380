@@ -3,6 +3,7 @@
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 #include <input_method.h>
+#include <graphics/permissions.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
@@ -184,6 +185,8 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 static void graphics_dispatch_keyboard_character()
 {
+    graphics_permissions_poll();
+    if (graphics_permissions_active()) return;
     keyboard_service_global_shortcuts();
     graphics_ime_poll();
 }
@@ -352,6 +355,7 @@ static void graphics_worker(void *)
 
     init_ttf();
     graphics_ime_initialize();
+    graphics_permissions_initialize();
     graphics_highlight_initialize();
     draw_mouse(sht_img, mouse_ct_sheet);
     allow_to_flush = true;

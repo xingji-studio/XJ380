@@ -19,6 +19,7 @@ class ImeUserStoreTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text)
 
+            stub('user/permissions.h', '#pragma once\n#include <input_method.h>\ninline bool permissions_file_access(vfs_node_t, const char *, int) { return true; }\n')
             stub('input_method.h', r'''
 #pragma once
 #include <cstddef>

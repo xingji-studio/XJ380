@@ -28,13 +28,7 @@ extern "C" {
 #define PTE_HUGE       (0x1 << 7)
 #define PTE_NO_EXECUTE (((uint64_t)0x1) << 63)
 
-typedef enum {
-    XUT_Root,
-    XUT_System,
-    XUT_Admin,
-    XUT_Visitor,
-    XUT_Custom
-} UserType;
+#include "permission_types.h"
 
 typedef struct {
 	UINT64	length;
@@ -154,6 +148,11 @@ INT64 xapi_SetSecret(void);
 void   *xapi_AllocateMemory(UINT64 size);
 void    xapi_FreeMemory(void *ptr);
 void   *xapi_MapMemory(void *ptr, uint64_t size, uint32_t flags);
+
+// Returns a 7-bit failure mask (R..SW), or a negative errno on interface failure.
+int xapi_LiftPermissions(UserType ut);
+int xapi_GetCurrentPermissions(UserPermisson *up);
+int xapiRequestPermissions(UserPermisson up);
 
 #ifdef __cplusplus
 }

@@ -1,5 +1,6 @@
 #include "../OpenXJ380/kernel/build_settings.h"
 #include <serial_overlay.h>
+#include <user/permissions.h>
 
 #include <cpu/lock.h>
 #include <openxj380/config.h>
@@ -160,7 +161,8 @@ static void append_char(char lines[kOverlayRows][kOverlayColumns], int rows, int
 
 static void redraw_locked()
 {
-    if (!overlay_enabled()) return;
+    // The secure approval surface must also outrank this direct framebuffer diagnostic overlay.
+    if (!overlay_enabled() || permissions_modal_active()) return;
 
     OverlayBounds bounds{};
     if (!overlay_bounds(&bounds)) return;

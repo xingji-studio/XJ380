@@ -37,7 +37,7 @@ static bool fail_allocation;
 static spin_t *manager_lock;
 static volatile uint64_t *generation;
 static bool SheetIsRefreshing, SheetIsCreating, allow_to_flush = true;
-static SHEET *ime_ct_sheet_img, *mouse_ct_sheet_img, *dock_ct_sheet;
+static SHEET *ime_ct_sheet_img, *mouse_ct_sheet_img, *dock_ct_sheet, *permission_ct_sheet_img;
 static constexpr int FixedSheetType = 0;
 static std::vector<SHEET_BUFFER> framebuffer;
 struct PresentedRect { int x1, y1, x2, y2; };

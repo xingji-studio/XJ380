@@ -1,3 +1,4 @@
+#include <graphics/permissions.h>
 #include <graphics/ime.h>
 #include <input_method.h>
 #include <xime.h>
@@ -260,7 +261,7 @@ static uint8_t keyboard_translate_usb_usage(uint8_t usage, bool shift, bool caps
 
 static void kb_synth_enqueue_locked(uint8_t value)
 {
-    if (value == 0) return;
+    if (value == 0 || graphics_permissions_active()) return;
 
     uint8_t *next = kb_synth_head + 1;
     if (next == kb_synth_buf + KB_BUF_SIZE) { next = kb_synth_buf; }
@@ -321,7 +322,7 @@ static uint8_t kb_synth_dequeue()
 
 static void keyboard_long_press_event(uint16_t key_id, uint8_t value, bool pressed)
 {
-    if (value == 0) return;
+    if (value == 0 || graphics_permissions_active()) return;
     uint64_t now = nanoTime();
     if (pressed)
     {
@@ -454,7 +455,7 @@ static bool gui_key_overflow;
 
 extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
 {
-    if (!value) return;
+    if (!value || graphics_permissions_active()) return;
     ImeRawKey event = {type, value, (uint64_t)ms_dec.sht_now,
         (uint32_t)((kb_fifo.shift ? XIME_MOD_SHIFT : 0) | (kb_fifo.ctrl ? XIME_MOD_CTRL : 0) |
                    (kb_fifo.alt ? XIME_MOD_ALT : 0) | (kb_fifo.win ? XIME_MOD_WIN : 0) |
@@ -654,6 +655,12 @@ static bool keyboard_handle_screenshot_shortcut(bool pressed)
 
 static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key, bool pressed)
 {
+    if (graphics_permissions_active())
+    {
+        kb_fifo.shift = kb_fifo.ctrl = kb_fifo.alt = kb_fifo.win = false;
+        kb_win_tap_pending = false;
+        return true;
+    }
     if (key == KeyboardGlobalShortcutWin || key == KeyboardGlobalShortcutRightWin)
     {
         uint8_t mask = key == KeyboardGlobalShortcutWin ? 1 : 2;

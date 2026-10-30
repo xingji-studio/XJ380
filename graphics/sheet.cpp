@@ -1,4 +1,5 @@
 #include <graphics/ime.h>
+#include <graphics/permissions.h>
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 SHEET *ime_ct_sheet_img = NULL;
@@ -76,6 +77,7 @@ static void move_system_sheet_to_tail_locked(SHEET_INFO *sht, SHEET *sheet)
 static void keep_mouse_sheet_on_top_locked(SHEET_INFO *sht, SHEET *)
 {
     move_system_sheet_to_tail_locked(sht, ime_ct_sheet_img);
+    move_system_sheet_to_tail_locked(sht, permission_ct_sheet_img);
     move_system_sheet_to_tail_locked(sht, mouse_ct_sheet_img);
 }
 
@@ -484,7 +486,8 @@ bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
         // 直接分配下一个
         if (front_p != NULL)
         {
-            for (int i = 0; i < sht->sheet_num - (ime_ct_sheet_img ? 5 : 4); i++)
+            int reserved = 4 + (ime_ct_sheet_img ? 1 : 0) + (permission_ct_sheet_img ? 1 : 0);
+            for (int i = 0; i < sht->sheet_num - reserved; i++)
             {
                 front_p = front_p->next;
             }

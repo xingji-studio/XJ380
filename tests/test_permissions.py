@@ -1,0 +1,54 @@
+"""Run the production permission engine with host scheduling and device adapters."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PermissionTests(unittest.TestCase):
+    def test_policy_queue_and_lifecycle(self):
+        source = (ROOT / 'OpenXJ380/kernel/user/permissions.cpp').read_text()
+        api = (ROOT / 'include/user/permissions.h').read_text()
+        with tempfile.TemporaryDirectory(prefix='xj380-permissions-') as directory:
+            tmp = Path(directory)
+            (tmp / 'permissions_production.inc').write_text(re.sub(r'^#include.*$', '', source, flags=re.M))
+            (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
+            binary = tmp / 'permissions-test'
+            subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-pthread', '-I', str(tmp),
+                            str(ROOT / 'tests/permissions_harness.cpp'), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30,
+                           env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1', 'ASAN_OPTIONS': 'detect_leaks=0'})
+
+    def test_secure_dialog_input(self):
+        source = (ROOT / 'graphics/permissions.cpp').read_text()
+        api = (ROOT / 'include/user/permissions.h').read_text()
+        with tempfile.TemporaryDirectory(prefix='xj380-permission-ui-') as directory:
+            tmp = Path(directory)
+            (tmp / 'permissions_gui_production.inc').write_text(re.sub(r'^#include.*$', '', source, flags=re.M))
+            (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
+            binary = tmp / 'permissions-gui-test'
+            subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-I', str(tmp),
+                            str(ROOT / 'tests/permissions_gui_harness.cpp'), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+
+    def test_shared_abi(self):
+        paths = ['include/user/permission_types.h', 'OpenXJ380/include/user/permission_types.h',
+                 'user/xapi/include/permission_types.h']
+        self.assertEqual(len({(ROOT / p).read_bytes() for p in paths}), 1)
+        for path in ['include/syscall/pxapi.h', 'OpenXJ380/include/syscall/pxapi.h',
+                     'user/xapi/include/libsys.h', 'OpenXJ380/user/xapi/include/libsys.h']:
+            text = (ROOT / path).read_text()
+            for name, number in [('LIFT_PERMISSIONS', 7496), ('GET_CURRENT_PERMISSIONS', 7497),
+                                 ('REQUEST_PERMISSIONS', 7498)]:
+                self.assertRegex(text, rf'#define XAPI_{name}\s+{number}\b')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,3 +1,5 @@
+#include <user/permissions.h>
+#include <mm/uaccess.h>
 #include <screen_capture.h>
 #include <input_method.h>
 #include <highlight_notice.h>
@@ -261,7 +263,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                          regs->rip);
     }
 
-    switch (syscall_number)
+    if ((syscall_number == SXAH_SET_INPUT_SETTINGS || syscall_number == SXAH_SET_MOUSE_WHEEL_REVERSE ||
+         syscall_number == XAPI_POWER_ACTION || syscall_number == XAPI_FLUSH_TIME) &&
+        !permissions_have(XPERM_CS))
+    {
+        regs->rax = (uint64_t)-EACCES;
+    }
+    else switch (syscall_number)
     {
 
     case SYS_WRITE: regs->rax = (uint64_t)sys_write(regs->rdi, (uint8_t *)regs->rsi, regs->rdx, 0, 0, 0, regs); break;
@@ -702,6 +710,21 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case XAPI_GET_VERSION: do_xapi_GetSystemVersion(regs->rdi); break;
     case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;
+    case XAPI_LIFT_PERMISSIONS:
+        regs->rax = (uint64_t)(int64_t)(regs->rdi > XUT_Custom ? -EINVAL : permissions_lift((UserType)regs->rdi));
+        break;
+    case XAPI_GET_CURRENT_PERMISSIONS:
+    {
+        UserPermisson value = user_permissions_from_mask(permissions_current_mask());
+        tcb_t caller = get_current_task();
+        regs->rax = caller && caller->parent_group &&
+            copy_to_user_pagedir(caller->parent_group->pagedir, (void *)regs->rdi, &value, sizeof(value)) ?
+                0 : (uint64_t)-EFAULT;
+        break;
+    }
+    case XAPI_REQUEST_PERMISSIONS:
+        regs->rax = (uint64_t)(int64_t)(regs->rdi > XPERM_ALL ? -EINVAL : permissions_request(regs->rdi));
+        break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;

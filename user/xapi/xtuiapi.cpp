@@ -367,3 +367,18 @@ extern "C" void   *xapi_MapMemory(void *ptr, uint64_t size, uint32_t flags)
 {
 	return (void *)enter_syscall(XAPI_MAP_MEMORY, (uint64_t)ptr, size, flags, 0, 0, 0);
 }
+
+extern "C" int xapi_LiftPermissions(UserType ut)
+{
+    return (int)enter_syscall(XAPI_LIFT_PERMISSIONS, (UINT64)ut, 0, 0, 0, 0, 0);
+}
+
+extern "C" int xapi_GetCurrentPermissions(UserPermisson *up)
+{
+    return (int)enter_syscall(XAPI_GET_CURRENT_PERMISSIONS, (UINT64)up, 0, 0, 0, 0, 0);
+}
+
+extern "C" int xapiRequestPermissions(UserPermisson up)
+{
+    return (int)enter_syscall(XAPI_REQUEST_PERMISSIONS, user_permission_mask(up), 0, 0, 0, 0, 0);
+}

@@ -1,3 +1,4 @@
+#include <graphics/permissions.h>
 #include <graphics/animation.h>
 #include <graphics/ime.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
@@ -1540,6 +1541,7 @@ void process_mouse_info()
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
+    if (graphics_permissions_mouse()) return;
     process_mouse_button();
 
     if (ms_dec.left_release_pending)
