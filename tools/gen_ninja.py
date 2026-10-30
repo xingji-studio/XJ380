@@ -998,6 +998,24 @@ def kmods(n: Ninja) -> list[Path]:
     n.build("out/e1000.sys", "kmod_link", e1000_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
     targets.append(Path("out/e1000.sys"))
 
+    n.comment("KMOD: RTL8139 PCI network driver")
+    rtl8139_objs: list[Path] = []
+    for src in find_files("kmod/rtl8139", (".cpp",), max_depth=1):
+        obj = Path("out/kmod/rtl8139") / src.name.replace(".cpp", ".o")
+        n.build(obj, "kmod_rtl8139_cxx", src)
+        rtl8139_objs.append(obj)
+    n.build("out/rtl8139.sys", "kmod_link", rtl8139_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
+    targets.append(Path("out/rtl8139.sys"))
+
+    n.comment("KMOD: legacy/transitional VirtIO network driver")
+    virtio_net_objs: list[Path] = []
+    for src in find_files("kmod/virtio-net", (".cpp",), max_depth=1):
+        obj = Path("out/kmod/virtio-net") / src.name.replace(".cpp", ".o")
+        n.build(obj, "kmod_virtio_net_cxx", src)
+        virtio_net_objs.append(obj)
+    n.build("out/virtio-net.sys", "kmod_link", virtio_net_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
+    targets.append(Path("out/virtio-net.sys"))
+
     # Netserver vendors lwIP, but this OS glue supports only the subset below.
     # Avoid enabling extra lwIP files accidentally because some depend on PPP or
     # platform hooks that are intentionally not wired in this tree.
@@ -1257,6 +1275,8 @@ def main() -> None:
     n.var_list("LITEHTML_SOURCES", find_files("third_party/litehtml/src", (".cpp",), max_depth=1))
     n.var_list("GUMBO_SOURCES", find_files("third_party/litehtml/src/gumbo", (".c",), max_depth=1))
     n.var_list("KMOD_E1000_SOURCES", find_files("kmod/e1000", (".cpp",), max_depth=1))
+    n.var_list("KMOD_RTL8139_SOURCES", find_files("kmod/rtl8139", (".cpp",), max_depth=1))
+    n.var_list("KMOD_VIRTIO_NET_SOURCES", find_files("kmod/virtio-net", (".cpp",), max_depth=1))
     n.line()
     # Emit uppercase canonical flag variables first, then lowercase aliases for
     # older generated rule bodies.  That makes the build options readable while
@@ -1370,6 +1390,8 @@ def main() -> None:
     n.rule("link_browser", "$user_ld -Ttext=0x200000 --gc-sections --wrap=free $in --start-group $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("kmod_e1000_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("kmod_rtl8139_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("kmod_virtio_net_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("kmod_xhci_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./kmod/xhci -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("netserver_cc", "mkdir -p $$(dirname $out) && $cc $netserver_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in"), depfile="$out.d")
