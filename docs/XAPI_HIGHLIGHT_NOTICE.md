@@ -74,7 +74,7 @@ fullscreen screen hides them, the current request returns to its queue and
 restarts after desktop visibility returns. Font allocation failures retain the
 request and retry later. Waiting and invisible time never consume its hold.
 
-`/apps/highlight-demo.elf` opens a keyboard-driven demo. Pass `A` through `E`
+`/apps/highlight-demo/highlight-demo.elf` opens a keyboard-driven demo. Pass `A` through `E`
 and an optional quoted message to submit once without a window, or pass
 `--sequence` to exercise priority, warning preemption and application-exit
 lifetime. C/D tests require a Root/System process; ordinary desktop Admin

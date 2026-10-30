@@ -85,7 +85,7 @@ fn draw_logo(handle: Hdl) {
         xapi_DrawRect(handle, 30, 100, 137, 207, COLOR_LOGO_BG, true);
         xapi_DrawRect(handle, 30, 100, 137, 103, COLOR_BLUE, true);
         xapi_DrawRect(handle, 30, 204, 137, 207, COLOR_BLUE, true);
-        xapi_DrawPicture(handle, 46, 124, 76, 58, c"/system/xj380.png".as_ptr() as *mut c_char);
+        xapi_DrawPicture(handle, 46, 124, 76, 58, c"/system/resources/xj380.png".as_ptr() as *mut c_char);
     }
 }
 
@@ -228,7 +228,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         };
 
         xapi_CreateWindow(&raw mut WINDOW_HANDLE, &mut window);
-        xapi_SetIcon(WINDOW_HANDLE, c"/system/icon/xjver.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(WINDOW_HANDLE, c"/system/resources/icon/xjver.png".as_ptr() as *mut c_char);
         SetMsgPrcor(WINDOW_HANDLE, message_handler);
         draw_window(WINDOW_HANDLE);
 

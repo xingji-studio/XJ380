@@ -90,8 +90,8 @@ static bool toast_visible_desktop_ready()
     if (have_full_screen_app) return false;
     if (current_user == NULL) return false;
 
-    WINDOWLS *desktop_win = find_window_by_exe_path(xwmii, "/apps/system/desktop.elf");
-    WINDOWLS *dock_win    = find_window_by_exe_path(xwmii, "/apps/system/dock.elf");
+    WINDOWLS *desktop_win = find_window_by_exe_path(xwmii, "/apps/system/desktop/desktop.elf");
+    WINDOWLS *dock_win    = find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf");
     return desktop_win != NULL && dock_win != NULL;
 }
 

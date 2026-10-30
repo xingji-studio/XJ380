@@ -130,7 +130,7 @@ static void current_user_path(char *path, size_t size)
     snprintf(path, size, "/users/%s/alarmclock.dat", user.name);
 }
 
-static void save_alarms()
+static bool save_alarms()
 {
     char path[256];
     current_user_path(path, sizeof(path));
@@ -142,7 +142,11 @@ static void save_alarms()
     memcpy(data.alarms, g_alarms, sizeof(g_alarms));
 
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) return;
+    if (fd < 0)
+    {
+        status("无法保存闹钟，请检查用户目录访问权限（NV）。", "Cannot save alarms; check user directory access (NV).");
+        return false;
+    }
     size_t written = 0;
     while (written < sizeof(data))
     {
@@ -152,6 +156,12 @@ static void save_alarms()
     }
     if (written == sizeof(data)) fsync(fd);
     close(fd);
+    if (written != sizeof(data))
+    {
+        status("闹钟写入失败。", "Could not write alarms.");
+        return false;
+    }
+    return true;
 }
 
 static void load_alarms()
@@ -529,7 +539,7 @@ static void save_alarm_form()
     alarm->repeat_mask = g_edit_repeat_mask;
     alarm->enabled = 1;
     g_edit_index = -1;
-    save_alarms();
+    if (!save_alarms()) return;
     char time_text[8], message[96];
     format_hhmm(time_text, alarm->hour, alarm->minute);
     snprintf(message, sizeof(message), "%s %s",
@@ -546,8 +556,7 @@ static void delete_alarm(int index)
     else if (g_edit_index > index) --g_edit_index;
     for (int i = index; i + 1 < g_alarm_count; ++i) g_alarms[i] = g_alarms[i + 1];
     memset(&g_alarms[--g_alarm_count], 0, sizeof(Alarm));
-    save_alarms();
-    status("闹钟已删除。", "Alarm deleted.");
+    if (save_alarms()) status("闹钟已删除。", "Alarm deleted.");
 }
 
 static void dismiss_alarm()
@@ -612,9 +621,9 @@ static void process_click(int x, int y)
                 if (inside(x, y, 522, row, 604, row + 34))
                 {
                     g_alarms[i].enabled = !g_alarms[i].enabled;
-                    save_alarms();
-                    status(g_alarms[i].enabled ? "闹钟已启用。" : "闹钟已停用。",
-                           g_alarms[i].enabled ? "Alarm enabled." : "Alarm disabled.");
+                    if (save_alarms())
+                        status(g_alarms[i].enabled ? "闹钟已启用。" : "闹钟已停用。",
+                               g_alarms[i].enabled ? "Alarm enabled." : "Alarm disabled.");
                 }
                 else if (inside(x, y, 604, row, 692, row + 34)) delete_alarm(i);
                 else if (inside(x, y, 320, row, 522, row + 34))

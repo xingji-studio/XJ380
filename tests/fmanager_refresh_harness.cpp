@@ -332,7 +332,7 @@ int main()
         click(180, y);
         fm_process_pending_events();
         fm_render_pending();
-        assert(launched_path == "/apps/system/xarchive.elf");
+        assert(launched_path == "/apps/system/xarchive/xarchive.elf");
         assert(launched_args.size() == 2 && launched_args[0] == launched_path);
         assert(launched_args[1] == std::string("/archive-tests/") + name);
     }

@@ -904,11 +904,11 @@ void print_box_ttfl_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BU
 void init_ttf()
 {
     write_serial_string("Initializing Font...\n");
-    if (!ttf_load_font_file("/system/font/XJ380F.ttf", &ttf_buffer, &font)) {
+    if (!ttf_load_font_file("/system/resources/font/XJ380F.ttf", &ttf_buffer, &font)) {
         return;
     }
     set_size(16);
-    if (!ttf_load_font_file("/system/font/XJ380C.ttf", &ttf_buffer_c, &font_c)) {
+    if (!ttf_load_font_file("/system/resources/font/XJ380C.ttf", &ttf_buffer_c, &font_c)) {
         return;
     }
     set_size(16);

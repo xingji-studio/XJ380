@@ -147,10 +147,12 @@ def stage_linux_compat(root: Path) -> None:
         cp(f"/lib/{triple}/libc.so.6", root / "lib64/libc.so.6")
 
     if env_bool("IMAGE_BUSYBOX", "1"):
-        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox")
+        mkdir(root / "apps/busybox")
+        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox/busybox")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
-    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch")
+    mkdir(root / "apps/fastfetch")
+    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch/fastfetch")
     cp(ROOT / "1.c", root / "apps/1.c")
 
     stage_env = {
@@ -190,25 +192,27 @@ def stage_linux_compat(root: Path) -> None:
         raise SystemExit(1)
 
 
+def copy_app(root: Path, source: str, directory: str, executable: str | None = None) -> None:
+    """Every application has its own permission boundary, including small demos."""
+    destination = root / directory
+    destination.mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "out" / source, destination / (executable or source))
+
+
+
 def copy_system_apps(root: Path) -> None:
-    system = root / "apps/system"
-    builtin = root / "apps/builtin"
-    apps = root / "apps"
-    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar"):
-        cp(ROOT / f"out/{name}.elf", system)
-    pinyin = root / "apps/xingji-pinyin"
-    pinyin.mkdir(parents=True, exist_ok=True)
+    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
+                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
+        copy_app(root, f"{name}.elf", f"apps/system/{name}")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
-    cp(ROOT / "out/inmeth_pinyin.elf", pinyin)
-    cp(ROOT / "out/pinyin_settings.elf", pinyin / "settings.elf")
+    copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin/inmeth_pinyin")
+    copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin/settings", "settings.elf")
     for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "browser", "nut"):
-        cp(ROOT / f"out/{name}.elf", builtin)
-    for name in (
-        "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-        "animation-demo", "audio-demo", "mp3-decode", "highlight-demo",
-    ):
-        cp(ROOT / f"out/{name}.elf", apps)
-    cp(ROOT / "out/dyn-hello", apps)
+        copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo"):
+        copy_app(root, f"{name}.elf", f"apps/{name}")
+    copy_app(root, "dyn-hello", "apps/dyn-hello")
 
 
 def copy_common_assets(root: Path) -> None:
@@ -223,13 +227,13 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "user/inmeth_pinyin/data/LICENSE.pinyin-data", root / "system/licenses/inmeth_pinyin")
     for name in ("LICENSE.phrase-pinyin-data", "LICENSE.jieba", "SOURCES.json"):
         cp(ROOT / "user/inmeth_pinyin/data" / name, root / "system/licenses/inmeth_pinyin")
-    cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/font")
-    cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/font")
-    cp_glob("graphics/window/theme/skyglass/*.*", root / "system/theme/skyglass")
-    cp(ROOT / "graphics/peek.png", root / "system/foxland")
-    cp_glob("graphics/logo/*.*", root / "system")
-    cp_glob("graphics/icon/*.*", root / "system/icon")
-    cp(ROOT / "user/space-paint/assets/space-paint.png", root / "system/icon")
+    cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/resources/font")
+    cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/resources/font")
+    cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
+    cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
+    cp_glob("graphics/logo/*.png", root / "system/resources")
+    cp_glob("graphics/icon/*.*", root / "system/resources/icon")
+    cp(ROOT / "user/space-paint/assets/space-paint.png", root / "system/resources/icon")
     (root / "system/licenses/space-paint").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "user/space-paint/assets/LICENSE.LodePNG", root / "system/licenses/space-paint")
 
@@ -240,14 +244,13 @@ def copy_modules(root: Path) -> None:
     if not builtin_xhci:
         module_names.append("xhci.sys")
     for module_name in module_names:
-        cp(ROOT / "out" / module_name, root / "mod")
+        cp(ROOT / "out" / module_name, root / "system/mod")
 
 
 def copy_stardust_examples(root: Path) -> None:
-    cp(ROOT / "out/helloworld.elf", root / "apps/builtin")
-    cp(ROOT / "out/layout.elf", root / "apps/builtin")
-    if (ROOT / "frameworks/StardustUI/examples/duckchat").is_dir() and (ROOT / "out/duckchat.elf").is_file():
-        cp(ROOT / "out/duckchat.elf", root / "apps/builtin")
+    for name in ("helloworld", "layout", "duckchat"):
+        if (ROOT / f"out/{name}.elf").is_file():
+            copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
 
 
 def fix_links(root: Path) -> None:
@@ -341,17 +344,17 @@ def installer_root_stage() -> None:
         "apps/builtin",
         "config",
         "config/xingji-pinyin/users",
-        "system/font",
-        "system/theme/skyglass",
-        "system/icon",
+        "system/resources/font",
+        "system/resources/theme/skyglass",
+        "system/resources/icon",
         "system/resources/image",
         "tmp",
     ):
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
-    cp(ROOT / "out/installer.elf", root / "apps/installer.elf")
-    cp(ROOT / "out/shell.elf", root / "apps/system/shell.elf")
-    cp(ROOT / "out/filedlg.elf", root / "apps/system/filedlg.elf")
+    copy_app(root, "installer.elf", "apps/installer")
+    copy_app(root, "shell.elf", "apps/system/shell")
+    copy_app(root, "filedlg.elf", "apps/system/filedlg")
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])

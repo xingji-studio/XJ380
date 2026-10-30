@@ -804,10 +804,10 @@ struct WidgetAppShortcut
 };
 
 static const WidgetAppShortcut g_widget_apps[] = {
-    {"文件", "Files", "/apps/system/fmanager.elf", "folder-open"},
-    {"终端", "Terminal", "/apps/system/shell.elf", "file-lines"},
-    {"设置", "Settings", "/apps/system/ctrlmenu.elf", "gear"},
-    {"文本", "Text", "/apps/builtin/texter.elf", "markdown"},
+    {"文件", "Files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
+    {"终端", "Terminal", "/apps/system/shell/shell.elf", "file-lines"},
+    {"设置", "Settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
+    {"文本", "Text", "/apps/builtin/texter/texter.elf", "markdown"},
 };
 
 static int widget_app_count()
@@ -999,15 +999,15 @@ static void draw_desktop_icons()
     arrange_icon_slots();
 
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 0))
-        draw_desktop_icon(desktop_tr("系统", "System"), "/system/icon/d_system.png", g_icon_slots[0]);
+        draw_desktop_icon(desktop_tr("系统", "System"), "/system/resources/icon/d_system.png", g_icon_slots[0]);
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 1))
-        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/icon/bin.png", g_icon_slots[1]);
+        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/resources/icon/bin.png", g_icon_slots[1]);
 
     for (UINT32 i = 0; i < g_entry_count; i++)
     {
         int index = (int)i + 2;
         if (g_dragging_icon && g_icon_drag_moved && g_drag_icon == index) continue;
-        const char *icon_path = g_entries[i].filetype == 1 ? "/system/icon/folder.png" : "/system/icon/texter.png";
+        const char *icon_path = g_entries[i].filetype == 1 ? "/system/resources/icon/folder.png" : "/system/resources/icon/texter.png";
         draw_desktop_icon(g_entries[i].filename, icon_path, g_icon_slots[index]);
     }
 
@@ -1017,10 +1017,10 @@ static void draw_desktop_icons()
         const char *label = g_drag_icon == 0 ? desktop_tr("系统", "System") :
                             g_drag_icon == 1 ? desktop_tr("垃圾桶", "Trash") :
                             g_entries[g_drag_icon - 2].filename;
-        const char *icon_path = g_drag_icon == 0 ? "/system/icon/d_system.png" :
-                                g_drag_icon == 1 ? "/system/icon/bin.png" :
-                                g_entries[g_drag_icon - 2].filetype == 1 ? "/system/icon/folder.png" :
-                                                                        "/system/icon/texter.png";
+        const char *icon_path = g_drag_icon == 0 ? "/system/resources/icon/d_system.png" :
+                                g_drag_icon == 1 ? "/system/resources/icon/bin.png" :
+                                g_entries[g_drag_icon - 2].filetype == 1 ? "/system/resources/icon/folder.png" :
+                                                                        "/system/resources/icon/texter.png";
         draw_desktop_icon(label, icon_path, g_drag_preview_slot);
     }
 }
@@ -1096,23 +1096,23 @@ static void open_desktop_file(const char *path)
     {
         if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)
         {
-            run_with_one_arg("/apps/system/xarchive.elf", path);
+            run_with_one_arg("/apps/system/xarchive/xarchive.elf", path);
             return;
         }
         if (strcmp(dot, ".png") == 0 || strcmp(dot, ".jpg") == 0 || strcmp(dot, ".jpeg") == 0 ||
             strcmp(dot, ".bmp") == 0)
         {
-            run_with_one_arg("/apps/builtin/picturer.elf", path);
+            run_with_one_arg("/apps/builtin/picturer/picturer.elf", path);
             return;
         }
         if (strcmp(dot, ".txt") == 0 || strcmp(dot, ".inf") == 0 || strcmp(dot, ".xtb") == 0)
         {
-            run_with_one_arg("/apps/builtin/texter.elf", path);
+            run_with_one_arg("/apps/builtin/texter/texter.elf", path);
             return;
         }
     }
 
-    run_with_one_arg("/apps/builtin/texter.elf", path);
+    run_with_one_arg("/apps/builtin/texter/texter.elf", path);
 }
 
 static void open_desktop_icon_at(int x, int y)
@@ -1124,14 +1124,14 @@ static void open_desktop_icon_at(int x, int y)
     if (icon < 0) return;
     if (icon < 2)
     {
-        if (icon == 0) xapi_Run("/apps/system/fmanager.elf");
+        if (icon == 0) xapi_Run("/apps/system/fmanager/fmanager.elf");
         return;
     }
 
     UINT32 entry = (UINT32)(icon - 2);
     char run_path[512];
     path_join(run_path, sizeof(run_path), desktop_path, g_entries[entry].filename);
-    if (g_entries[entry].filetype == 1) run_with_one_arg("/apps/system/fmanager.elf", run_path);
+    if (g_entries[entry].filetype == 1) run_with_one_arg("/apps/system/fmanager/fmanager.elf", run_path);
     else open_desktop_file(run_path);
 }
 

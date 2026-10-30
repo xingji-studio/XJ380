@@ -53,17 +53,24 @@ using vfs_node_t = TestNode *;
 static std::map<std::string, TestNode> files;
 static bool writable = true;
 static constexpr unsigned file_dir = 1;
+static constexpr unsigned file_symlink = 2;
 static constexpr int EOK = 0;
+struct PermissionProfileScope { explicit PermissionProfileScope(const char *) {} };
 static constexpr uint64_t KEYBOARD_LAYOUT_US = 0;
 static constexpr uint64_t SXAH_SET_INPUT_SETTINGS = 128956723895689213ULL;
 struct X64_REGS { uint64_t rdi, rsi, rdx, r10, r8, r9; };
 static std::array<uint64_t, 6> applied;
 static int keyboard_calls = 0, mouse_calls = 0, graphics_calls = 0;
 
-static vfs_node_t vfs_open(const char *path)
+static vfs_node_t vfs_open_no_follow(const char *path)
 {
     auto it = files.find(path);
     return it == files.end() ? nullptr : &it->second;
+}
+static vfs_node_t vfs_open(const char *path)
+{
+    vfs_node_t node = vfs_open_no_follow(path);
+    return node && (node->type & file_symlink) ? vfs_open_no_follow(node->data.c_str()) : node;
 }
 static void vfs_close(vfs_node_t) {}
 static void vfs_delete(vfs_node_t node)
@@ -124,13 +131,23 @@ int main(int argc, char **argv)
     applied.fill(777);
     writable = strcmp(argv[2], "writable") == 0;
     const char *path = "/users/test/settings.json";
+    auto &protected_file = files["/system/protected"];
+    protected_file.data = "must remain private";
+    protected_file.size = protected_file.data.size();
     if (strcmp(argv[1], "missing") != 0)
     {
         auto &node = files[path];
         node.data = argv[1];
         node.size = node.data.size();
+        if (!strcmp(argv[1], "symlink-json"))
+        {
+            node.type = file_symlink;
+            node.data = "/system/protected";
+            node.size = node.data.size();
+        }
     }
     migrate_user_settings_after_login("test");
+    assert(files.count("/system/protected") && files["/system/protected"].data == "must remain private");
     printf("%d %d %d\n", keyboard_calls, mouse_calls, graphics_calls);
     for (uint64_t value : applied) printf("%llu ", (unsigned long long)value);
     printf("\n%s\n", files.count(path) ? files[path].data.c_str() : "null");
@@ -182,6 +199,25 @@ class LoginInputSettingsTests(unittest.TestCase):
                 expected = [*list(CUSTOM_INPUT.values())[:-1], interval]
                 persisted = self.migrate(settings, expected)
                 self.assertEqual(json.loads(persisted), settings)
+
+    def test_migrates_resource_paths_without_replacing_user_preferences(self):
+        for old, new in (("/system/xj380.png", "/system/resources/xj380.png"),
+                         ("/system/foxland/peek.png", "/system/resources/foxland/peek.png"),
+                         ("/system/theme/skyglass/top.png", "/system/resources/theme/skyglass/top.png")):
+            with self.subTest(path=old):
+                settings = {**COMPLETE_SETTINGS, "background": old, "custom": {"preserve": 42}}
+                result = json.loads(self.migrate(settings, list(CUSTOM_INPUT.values())))
+                self.assertEqual(result, {**settings, "background": new})
+
+    def test_keeps_existing_resource_and_custom_paths(self):
+        for path in ("/system/resources/image/background2.png", "/users/test/wallpaper.png",
+                     "/system/font-other/test.png"):
+            with self.subTest(path=path):
+                settings = {**COMPLETE_SETTINGS, "background": path}
+                self.assertEqual(json.loads(self.migrate(settings, list(CUSTOM_INPUT.values()))), settings)
+
+    def test_does_not_follow_settings_symlink_during_privileged_migration(self):
+        self.assertEqual(self.migrate("symlink-json", INPUT_DEFAULTS), "/system/protected")
 
     def test_incomplete_metadata_keeps_custom_input(self):
         for missing_key in ("background", "ctrlmenu_background", "timezone", "language"):

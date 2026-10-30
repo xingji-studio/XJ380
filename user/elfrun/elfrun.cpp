@@ -164,7 +164,7 @@ static int elfrun_main_impl(int argc, char *argv[], char *envp[])
     window.height = RUN_HEIGHT;
     window.sets = XWIN_NORMAL;
     xapi_CreateWindow(&g_handle, &window);
-    xapi_SetIcon(g_handle, (char *)"/system/icon/unknowexe.png");
+    xapi_SetIcon(g_handle, (char *)"/system/resources/icon/unknowexe.png");
     SetMsgPrcor(g_handle, run_message);
 
     draw_run_dialog();

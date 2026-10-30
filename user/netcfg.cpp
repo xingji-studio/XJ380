@@ -603,7 +603,7 @@ static int netcfg_main_impl(int argc, char *argv[], char *envp[])
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&g_window, &window);
-    xapi_SetIcon(g_window, "/system/icon/terminal.png");
+    xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     SetMsgPrcor(g_window, netcfg_message_proc);
     netcfg_log_serial((char *)"netcfg: window created\n");
 

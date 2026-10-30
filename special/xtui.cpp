@@ -1,5 +1,6 @@
 #include <highlight_notice.h>
 #include <input_method.h>
+#include <user/permissions.h>
 #include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
 #include <graphics/GOP.hpp>
@@ -585,6 +586,9 @@ uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
 uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path, uint64_t out_path, uint64_t out_size)
 {
     if (out_path == 0 || out_size == 0) return (uint64_t)-EINVAL;
+    // The dialog executable and its temporary result are outside the caller's
+    // private application directory. Report a denial before launching its UI.
+    if (!permissions_have(XPERM_NV)) return (uint64_t)-EACCES;
 
     page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *dialog_title = NULL;
@@ -608,13 +612,13 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
     char mode_buf[16];
     snprintf(mode_buf, sizeof(mode_buf), "%llu", (unsigned long long)mode);
     char *argv[5];
-    argv[0] = (char *)"/apps/system/filedlg.elf";
+    argv[0] = (char *)"/apps/system/filedlg/filedlg.elf";
     argv[1] = mode_buf;
     argv[2] = dialog_title != NULL ? dialog_title : (char *)"";
     argv[3] = dialog_path != NULL ? dialog_path : (char *)"";
     argv[4] = NULL;
 
-    int pid = create_user_process_from_file((char *)"/apps/system/filedlg.elf", get_current_task()->parent_group, argv);
+    int pid = create_user_process_from_file((char *)"/apps/system/filedlg/filedlg.elf", get_current_task()->parent_group, argv);
     switch_page_directory(caller_pagedir);
     free(dialog_title);
     free(dialog_path);
@@ -639,7 +643,13 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
         return (uint64_t)-ENOMEM;
     }
 
-    if (copy_bytes > 1) vfs_read(node, buffer, 0, copy_bytes - 1);
+    if (copy_bytes > 1 && vfs_read(node, buffer, 0, copy_bytes - 1) != copy_bytes - 1)
+    {
+        int error = vfs_last_error();
+        vfs_close(node);
+        free(buffer);
+        return (uint64_t)-error;
+    }
     buffer[copy_bytes - 1] = '\0';
     vfs_close(node);
 
@@ -656,6 +666,40 @@ extern int clock_hour_offset;
 static int settings_json_normalize_language(int language)
 {
     return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static bool migrate_settings_resource_path(char *path, size_t capacity)
+{
+    if (strncmp(path, "/system/", 8)) return false;
+    const char *relative = path + 8;
+    const char *directories[] = {"font", "icon", "theme", "foxland"};
+    bool legacy = false;
+    for (const char *directory : directories)
+    {
+        size_t length = strlen(directory);
+        if (!strncmp(relative, directory, length) && (!relative[length] || relative[length] == '/')) legacy = true;
+    }
+    size_t length = strlen(relative);
+    if (!strchr(relative, '/') && length > 4 && !strcmp(relative + length - 4, ".png")) legacy = true;
+    if (!legacy || strlen(path) + 10 >= capacity) return false;
+    memmove(path + 18, relative, length + 1);
+    memcpy(path, "/system/resources/", 18);
+    return true;
+}
+
+static bool settings_resources_need_migration(const xapi_JsonValue *root)
+{
+    const char *keys[] = {"background", "ctrlmenu_background"};
+    for (const char *key : keys)
+    {
+        const xapi_JsonValue *value = xapi_jsonObjectGet(root, key);
+        if (!value || value->type != XAPI_JSON_VALUE_STRING || !value->as.stringValue) continue;
+        char path[256];
+        if (strlen(value->as.stringValue) >= sizeof(path)) continue;
+        strcpy(path, value->as.stringValue);
+        if (migrate_settings_resource_path(path, sizeof(path))) return true;
+    }
+    return false;
 }
 
 static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
@@ -885,6 +929,9 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
         if (!has_language) language = settings_json_normalize_language(legacy->Language);
     }
 
+    migrate_settings_resource_path(background, sizeof(background));
+    migrate_settings_resource_path(ctrlmenu_background, sizeof(ctrlmenu_background));
+
     // Keep arbitrary JSON settings intact while replacing or adding the
     // migrated settings and the independent Control Center/login background.
     const size_t json_capacity = 131072;
@@ -989,7 +1036,7 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
         return false;
     }
 
-    vfs_node_t node = vfs_open(path);
+    vfs_node_t node = vfs_open_no_follow(path);
     if (node == NULL)
     {
         if (vfs_mkfile(path) != EOK)
@@ -997,9 +1044,9 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
             free(json);
             return false;
         }
-        node = vfs_open(path);
+        node = vfs_open_no_follow(path);
     }
-    if (node == NULL || (node->type & file_dir))
+    if (node == NULL || (node->type & (file_dir | file_symlink)))
     {
         if (node != NULL) vfs_close(node);
         free(json);
@@ -1014,6 +1061,8 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
 
 static void migrate_user_settings_after_login(const char *username)
 {
+    PermissionProfileScope scope(username);
+
     if (username == NULL || username[0] == '\0') return;
 
     set_mouse_wheel_reverse(false);
@@ -1027,7 +1076,13 @@ static void migrate_user_settings_after_login(const char *username)
     memset(&existing_document, 0, sizeof(existing_document));
     bool json_valid = false;
     bool json_complete = false;
-    vfs_node_t json_node = vfs_open(json_path);
+    vfs_node_t json_node = vfs_open_no_follow(json_path);
+    if (json_node && (json_node->type & file_symlink))
+    {
+        vfs_close(json_node);
+        settings_apply_input_settings(NULL);
+        return;
+    }
     if (json_node != NULL && !(json_node->type & file_dir) && json_node->size > 0 && json_node->size <= 65535)
     {
         char *text = (char *)malloc((size_t)json_node->size + 1);
@@ -1063,9 +1118,9 @@ static void migrate_user_settings_after_login(const char *username)
     // Missing or invalid input keys use defaults without replacing valid values.
     settings_apply_input_settings(json_valid ? existing_document.root : NULL);
 
-    if (json_valid && json_complete)
+    if (json_valid && json_complete && !settings_resources_need_migration(existing_document.root))
     {
-        vfs_node_t stale = vfs_open(legacy_path);
+        vfs_node_t stale = vfs_open_no_follow(legacy_path);
         if (stale != NULL)
         {
             vfs_delete(stale);
@@ -1078,8 +1133,8 @@ static void migrate_user_settings_after_login(const char *username)
     SettingsDataFileFormat legacy;
     memset(&legacy, 0, sizeof(legacy));
     bool have_legacy = false;
-    vfs_node_t legacy_node = vfs_open(legacy_path);
-    if (legacy_node != NULL && !(legacy_node->type & file_dir) && legacy_node->size >= sizeof(legacy) &&
+    vfs_node_t legacy_node = vfs_open_no_follow(legacy_path);
+    if (legacy_node != NULL && !(legacy_node->type & (file_dir | file_symlink)) && legacy_node->size >= sizeof(legacy) &&
         vfs_read(legacy_node, &legacy, 0, sizeof(legacy)) == sizeof(legacy))
         have_legacy = true;
     if (legacy_node != NULL) vfs_close(legacy_node);
@@ -1087,7 +1142,7 @@ static void migrate_user_settings_after_login(const char *username)
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
     {
-        legacy_node = vfs_open(legacy_path);
+        legacy_node = vfs_open_no_follow(legacy_path);
         if (legacy_node != NULL) vfs_delete(legacy_node);
     }
     xapi_freeJsonDocument(&existing_document);
@@ -1095,13 +1150,14 @@ static void migrate_user_settings_after_login(const char *username)
 
 void do_xapi_FlushTime()
 {
-    if (current_user == NULL) return;
+    const UserInfo *owner = task_effective_user();
+    if (owner == NULL) return;
     clock_hour_offset = 8;
 
     char setfile_path[256];
     memset(setfile_path, 0, 256);
     strcat(setfile_path, "/users/");
-    strcat(setfile_path, current_user->name);
+    strcat(setfile_path, owner->name);
     strcat(setfile_path, "/settings.json");
     vfs_node_t v = vfs_open(setfile_path);
     if (!v) return;

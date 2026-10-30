@@ -29,10 +29,11 @@ struct vfs_node;
 typedef vfs_node *vfs_node_t;
 typedef void *pcb_t;
 #define TASK_APPLICATION_LEVEL 2
-struct thread_control_block { int task_level; unsigned ime_config_depth, ime_storage_depth; };
+struct thread_control_block { int task_level; unsigned ime_config_depth, ime_storage_depth;
+                              const char *permission_profile_owner = nullptr; };
 typedef thread_control_block *tcb_t;
 tcb_t get_current_task();
-enum ImeFileOperation { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT };
+enum ImeFileOperation { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT, IME_FILE_LOOKUP, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE };
 bool ime_vfs_access(vfs_node_t, const char *, ImeFileOperation);
 void ime_vfs_resolved_name(vfs_node_t, const char *);
 void ime_reset_input();

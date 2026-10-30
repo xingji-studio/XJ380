@@ -108,10 +108,10 @@ inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cas
             with mock.patch.object(staging, "cp") as copy, mock.patch.object(staging, "cp_glob"):
                 staging.copy_system_apps(tmp)
                 staging.copy_common_assets(tmp)
-                copy.assert_any_call(ROOT / "out/space-paint.elf", tmp / "apps/builtin")
-                copy.assert_any_call(APP / "assets/space-paint.png", tmp / "system/icon")
+                copy.assert_any_call(ROOT / "out/space-paint.elf", tmp / "apps/builtin/space-paint/space-paint.elf")
+                copy.assert_any_call(APP / "assets/space-paint.png", tmp / "system/resources/icon")
             self.assertTrue((APP / "assets/space-paint.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertIn('path: b"/apps/builtin/space-paint.elf"',
+            self.assertIn('path: b"/apps/builtin/space-paint/space-paint.elf"',
                           (ROOT / "user/launcher/launcher.rs").read_text())
 
 

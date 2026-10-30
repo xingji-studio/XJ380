@@ -280,7 +280,7 @@ static void draw_login()
     capture_login_dynamic_regions();
 
     draw_input_box(128, 168, 300, g_password, true, true);
-    xapi_DrawPicture(g_handle, 436, 168, 24, 24, (char *)"/system/icon/nextstep.png");
+    xapi_DrawPicture(g_handle, 436, 168, 24, 24, (char *)"/system/resources/icon/nextstep.png");
     if (g_message[0] != '\0') xapi_DrawText(g_handle, 64, 210, g_message, 12, RED);
     xapi_RefreshWindow(g_handle);
 }

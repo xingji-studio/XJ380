@@ -26,7 +26,7 @@ const COLOR_BG: u32 = 0x0b0f14ff;
 const COLOR_FG: u32 = 0xe6edf3ff;
 const PTY_CHUNK: usize = 1024;
 const DEFAULT_SHELL: *const c_char = c"/usr/bin/bash".as_ptr();
-const BUSYBOX_PATH: *const c_char = c"/apps/busybox".as_ptr();
+const BUSYBOX_PATH: *const c_char = c"/apps/busybox/busybox".as_ptr();
 const RESIZE_DEBOUNCE_NS: u64 = 30_000_000;
 
 const MSG_CHAR: u64 = 0;
@@ -1408,7 +1408,7 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             let bash_error = errno;
             for i in 0..env_count(child_env) {
                 if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
-                    *child_env.add(i) = c"SHELL=/apps/busybox".as_ptr() as *mut c_char;
+                    *child_env.add(i) = c"SHELL=/apps/busybox/busybox".as_ptr() as *mut c_char;
                 }
             }
             let mut ash_argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
@@ -1418,7 +1418,7 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             let mut pos = 0usize;
             append_bytes(&mut message, &mut pos, b"busyterm: exec /usr/bin/bash failed, errno=");
             append_i32(&mut message, &mut pos, bash_error);
-            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox sh failed, errno=");
+            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox/busybox sh failed, errno=");
             append_i32(&mut message, &mut pos, busybox_error);
             append_bytes(&mut message, &mut pos, b"\n");
             write(2, message.as_ptr() as *const c_void, pos);
@@ -1503,7 +1503,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
         xapi_CreateWindow(&raw mut G_WINDOW, &mut win);
-        xapi_SetIcon(G_WINDOW, c"/system/icon/terminal.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(G_WINDOW, c"/system/resources/icon/terminal.png".as_ptr() as *mut c_char);
         SetMsgPrcor(G_WINDOW, busyterm_msg);
         xapi_ClipboardAttach(G_WINDOW, 2, 1);
         let ime = XImeContext { size: core::mem::size_of::<XImeContext>() as u32, version: 1,

@@ -101,7 +101,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     Winfo.height = TML_Y;
     Winfo.sets   = XWIN_NORMAL;
     xapi_CreateWindow(&handle, &Winfo);
-    xapi_SetIcon(handle, "/system/icon/terminal.png");
+    xapi_SetIcon(handle, "/system/resources/icon/terminal.png");
     SetMsgPrcor(handle, shell_MessagePrcor);
     XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
     ime.window = handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED; ime.caret_x = 10; ime.caret_y = 30;

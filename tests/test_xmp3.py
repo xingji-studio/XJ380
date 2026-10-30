@@ -48,7 +48,8 @@ class Mp3Tests(unittest.TestCase):
         import ninja_build
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for child in ('system/theme/skyglass', 'system/foxland', 'system/icon'):
+            for child in ('system/resources/font', 'system/resources/theme/skyglass',
+                          'system/resources/foxland', 'system/resources/icon'):
                 (root / child).mkdir(parents=True, exist_ok=True)
             ninja_build.copy_common_assets(root)
             for name in ('LICENSE.MIT-0', 'LICENSE.CC0-1.0', 'SOURCE.md'):

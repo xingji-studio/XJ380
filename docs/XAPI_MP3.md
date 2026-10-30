@@ -54,7 +54,7 @@ Read 返回负错误。库可能跳过损坏帧或尾部垃圾；本接口不是
 普通应用不再强制包含 MP3 解码代码。Ninja 使用链接组处理原有“运行时先于应用对象”的顺序。
 手动链接时在应用对象后放置 libxmedia.a 和 XAPI 运行时/分配器，或使用链接组。
 
-`out/mp3-decode.elf` 是不打开声卡的解码示例，正式镜像安装为 `/apps/mp3-decode.elf`。
+`out/mp3-decode.elf` 是不打开声卡的解码示例，正式镜像安装为 `/apps/mp3-decode/mp3-decode.elf`。
 未传参数时读取 `/xmp3-test.mp3`，可通过运行对话框传入其他文件路径。
 
 ```sh

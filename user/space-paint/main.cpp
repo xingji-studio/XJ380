@@ -75,7 +75,7 @@ extern "C" int main(int argc, char *argv[], char *envp[])
     }
     xapi_CreateWindow(&app.window, &window);
     if (!app.window) return 1;
-    xapi_SetIcon(app.window, (char *)"/system/icon/space-paint.png");
+    xapi_SetIcon(app.window, (char *)"/system/resources/icon/space-paint.png");
     UINT64 width = 0, height = 0;
     xapi_GetWindowSize(app.window, &width, &height);
     if (width && height)

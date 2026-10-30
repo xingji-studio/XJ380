@@ -56,7 +56,7 @@ vfs_node_t vfs_open(const char *path)
     auto found = nodes.find(key);
     if (found == nodes.end()) return nullptr;
     vfs_node_t node = found->second;
-    return ime_vfs_access(node, nullptr, IME_FILE_READ) ? node : nullptr;
+    return ime_vfs_access(node, nullptr, IME_FILE_LOOKUP) ? node : nullptr;
 }
 int vfs_close(vfs_node_t)
 {
@@ -220,11 +220,11 @@ int main(int argc, char **argv)
     assert(!ime_vfs_access(nullptr, nullptr, IME_FILE_MOUNT));
     assert(!ime_vfs_access(nullptr, "/apps", IME_FILE_WRITE));
     assert(!ime_vfs_access(nullptr, "/apps/system", IME_FILE_WRITE));
-    assert(!ime_vfs_access(nullptr, "/apps/system/ctrlmenu.elf", IME_FILE_WRITE));
-    assert(ime_vfs_access(nullptr, "/apps/system/ctrlmenu.elf", IME_FILE_READ));
-    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings.elf", IME_FILE_WRITE));
-    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/inmeth_pinyin.elf", IME_FILE_REMOVE));
-    assert(ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings.elf", IME_FILE_READ));
+    assert(!ime_vfs_access(nullptr, "/apps/system/ctrlmenu/ctrlmenu.elf", IME_FILE_WRITE));
+    assert(ime_vfs_access(nullptr, "/apps/system/ctrlmenu/ctrlmenu.elf", IME_FILE_READ));
+    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings/settings.elf", IME_FILE_WRITE));
+    assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf", IME_FILE_REMOVE));
+    assert(ime_vfs_access(nullptr, "/apps/xingji-pinyin/settings/settings.elf", IME_FILE_READ));
     assert(!ime_vfs_access(nullptr, "/apps/xingji-pinyin", IME_FILE_WRITE));
     assert(!ime_vfs_access(nullptr, "/config", IME_FILE_WRITE));
     assert(!ime_vfs_access(nullptr, "/CONFIG/XINGJI-PINYIN/new", IME_FILE_READ));
@@ -256,7 +256,7 @@ int main(int argc, char **argv)
     strcpy(registry.active, "vendor.pinyin");
     strcpy(registry.entries[0].id, "vendor.pinyin");
     strcpy(registry.entries[0].name, "拼音\"测试");
-    strcpy(registry.entries[0].executable, "/apps/pinyin.elf");
+    strcpy(registry.entries[0].executable, "/apps/pinyin/pinyin.elf");
     assert(ime_config_save(&registry) == 0);
     assert(disk("/settings.json").find("9007199254740993") != std::string::npos);
     assert(disk("/settings.json").find("x,y\\\"z") != std::string::npos);
@@ -284,14 +284,17 @@ int main(int argc, char **argv)
     task.ime_config_depth--;
     assert(ime_config_load(&loaded) < 0); // Never silently overwrite unknown format.
     seed("/settings.json", "{\"keep\":9007199254740993}");
-    seed("/apps/xingji-pinyin/inmeth_pinyin.elf", "ELF");
+    seed("/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf", "ELF");
     assert(ime_config_load(&loaded) == 0 && loaded.count == 1 && loaded.provisioned);
     assert(!strcmp(loaded.active, "xingji.pinyin"));
     loaded.active[0] = 0;
-    strcpy(loaded.entries[0].executable, "/apps/system/inmeth_pinyin.elf");
-    assert(ime_config_save(&loaded) == 0);
-    assert(ime_config_load(&loaded) == 0 && !loaded.active[0]);
-    assert(!strcmp(loaded.entries[0].executable, "/apps/xingji-pinyin/inmeth_pinyin.elf"));
+    for (const char *old_path : {"/apps/system/inmeth_pinyin.elf", "/apps/xingji-pinyin/inmeth_pinyin.elf"})
+    {
+        strcpy(loaded.entries[0].executable, old_path);
+        assert(ime_config_save(&loaded) == 0);
+        assert(ime_config_load(&loaded) == 0 && !loaded.active[0]);
+        assert(!strcmp(loaded.entries[0].executable, "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf"));
+    }
     assert(disk("/settings.json").find("9007199254740993") != std::string::npos);
     puts("Settings policy, preservation, journal and recovery tests passed");
     return 0;

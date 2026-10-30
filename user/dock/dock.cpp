@@ -341,7 +341,7 @@ static void draw_bottom_dock()
         }
     }
 
-    xapi_DrawPicture(g_handle, 24, (UINT32)g_height - 24 - 63, 84, 64, (char *)"/system/xj380.png");
+    xapi_DrawPicture(g_handle, 24, (UINT32)g_height - 24 - 63, 84, 64, (char *)"/system/resources/xj380.png");
 }
 
 static void draw_topbar()
@@ -350,7 +350,7 @@ static void draw_topbar()
     int x1       = topbar_x1();
     int x2       = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
-    xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/xingji.png");
+    xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/resources/xingji.png");
 
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
@@ -421,14 +421,14 @@ static void show_logo_menu()
 
 static void run_topbar_action(DockTopbarAction action)
 {
-    if (action == DOCK_TOPBAR_FILES) { xapi_Run((char *)"/apps/system/fmanager.elf"); }
+    if (action == DOCK_TOPBAR_FILES) { xapi_Run((char *)"/apps/system/fmanager/fmanager.elf"); }
     else if (action == DOCK_TOPBAR_SETTINGS)
     {
-        run_with_one_arg("/apps/system/ctrlmenu.elf", "shortdock-open-settings");
+        run_with_one_arg("/apps/system/ctrlmenu/ctrlmenu.elf", "shortdock-open-settings");
     }
-    else if (action == DOCK_TOPBAR_TERMINAL) { xapi_Run((char *)"/apps/system/shell.elf"); }
-    else if (action == DOCK_TOPBAR_TASKS) { xapi_Run((char *)"/apps/system/taskmgr.elf"); }
-    else if (action == DOCK_TOPBAR_ABOUT) { xapi_Run((char *)"/apps/system/xjver.elf"); }
+    else if (action == DOCK_TOPBAR_TERMINAL) { xapi_Run((char *)"/apps/system/shell/shell.elf"); }
+    else if (action == DOCK_TOPBAR_TASKS) { xapi_Run((char *)"/apps/system/taskmgr/taskmgr.elf"); }
+    else if (action == DOCK_TOPBAR_ABOUT) { xapi_Run((char *)"/apps/system/xjver/xjver.elf"); }
 }
 
 static void handle_topbar_click(int x, int y)
@@ -445,13 +445,13 @@ static void handle_topbar_click(int x, int y)
 
     if (x >= clock_x1() && x < clock_x2())
     {
-        xapi_Run((char *)"/apps/system/calendar.elf");
+        xapi_Run((char *)"/apps/system/calendar/calendar.elf");
         return;
     }
 
     if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
     {
-        xapi_Run((char *)"/apps/system/netcfg.elf");
+        xapi_Run((char *)"/apps/system/netcfg/netcfg.elf");
         return;
     }
 
@@ -474,7 +474,7 @@ static void handle_topbar_click(int x, int y)
 
 static void handle_bottom_dock_click(int x, int y)
 {
-    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xapi_Run((char *)"/apps/system/ctrlmenu.elf"); }
+    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xapi_Run((char *)"/apps/system/ctrlmenu/ctrlmenu.elf"); }
 }
 
 static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)

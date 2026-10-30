@@ -15,11 +15,11 @@ static uint64_t              ticks   = 1;
 static ImeRegistry           saved;
 static bool                  fail_save;
 static const char IME_PINYIN_ID[] = "xingji.pinyin";
-static const char IME_PINYIN_ENGINE[] = "/apps/xingji-pinyin/inmeth_pinyin.elf";
-static const char IME_PINYIN_SETTINGS[] = "/apps/xingji-pinyin/settings.elf";
+static const char IME_PINYIN_ENGINE[] = "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf";
+static const char IME_PINYIN_SETTINGS[] = "/apps/xingji-pinyin/settings/settings.elf";
 static const ImeProviderPolicy test_providers[] = {
     {IME_PINYIN_ID, IME_PINYIN_ENGINE, IME_PINYIN_SETTINGS, NULL, 24, 17},
-    {"vendor.pinyin", "/apps/pinyin.elf", "/apps/vendor-settings.elf", NULL, 128, 129},
+    {"vendor.pinyin", "/apps/pinyin/pinyin.elf", "/apps/vendor-settings/vendor-settings.elf", NULL, 128, 129},
 };
 static const ImePlatform test_platform = {};
 const ImePlatform *ime_platform() { return &test_platform; }
@@ -80,7 +80,7 @@ int create_user_process_from_file(char *, pcb_t, char **)
 {
     engine          = {};
     engine.pid      = 2;
-    engine.exe_path = (char *)"/apps/pinyin.elf";
+    engine.exe_path = (char *)"/apps/pinyin/pinyin.elf";
     ime_process_loaded(&engine);
     return 2;
 }
@@ -136,7 +136,7 @@ static void activate()
 int main()
 {
     application.pid               = 3;
-    application.exe_path          = (char *)"/apps/other.elf";
+    application.exe_path          = (char *)"/apps/other/other.elf";
     application_task.parent_group = &application;
     application_task.tid          = 30;
     engine_task.parent_group      = &engine;
@@ -150,7 +150,7 @@ int main()
     strcpy(saved.active, "vendor.pinyin");
     strcpy(saved.entries[0].id, "vendor.pinyin");
     strcpy(saved.entries[0].name, "拼音");
-    strcpy(saved.entries[0].executable, "/apps/pinyin.elf");
+    strcpy(saved.entries[0].executable, "/apps/pinyin/pinyin.elf");
     ime_initialize();
     ime_enable();
     ime_service();
@@ -463,7 +463,7 @@ int main()
     assert(call(XAPI_IME_REGISTER, &pinyin_registration) == -EPERM);
     application.exe_path = (char *)IME_PINYIN_ENGINE;
     assert(call(XAPI_IME_REGISTER, &pinyin_registration) == 0);
-    application.exe_path = (char *)"/apps/other.elf";
+    application.exe_path = (char *)"/apps/other/other.elf";
     assert(application.ime_role == 0);
     current = &settings_task;
     data.id[0] = 0; data.operation = XIME_DATA_INFO;
@@ -482,12 +482,12 @@ int main()
     current = &manager_task;
     assert(call(XAPI_IME_SET_MODE, &set) == -EPERM); // Registry management is not an engine preference role.
     current = &settings_task;
-    settings.exe_path = (char *)"/apps/copy-of-settings.elf";
+    settings.exe_path = (char *)"/apps/copy-of-settings/copy-of-settings.elf";
     data.operation = XIME_DATA_INFO;
     assert(ime_user_authorize(&data, &identity) == -EPERM);
     settings.exe_path = (char *)IME_PINYIN_SETTINGS;
     // A second provider gets exactly the same generic own-settings authority.
-    settings.exe_path = (char *)"/apps/vendor-settings.elf";
+    settings.exe_path = (char *)"/apps/vendor-settings/vendor-settings.elf";
     ime_process_loaded(&settings);
     assert(settings.ime_role == 3);
     data.id[0] = 0;

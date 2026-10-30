@@ -102,7 +102,7 @@ int main(int argc, char **argv)
     assert(argc == 2);
     std::string directory = argv[1];
     std::string first = directory + "/2.JPG";
-    char executable[] = "/apps/builtin/picturer.elf";
+    char executable[] = "/apps/builtin/picturer/picturer.elf";
     char *empty[] = {executable, nullptr};
     startup(1, empty);
     assert(!g_image && !g_path[0] && mock_loads == 0 && mock_uploads > 0);

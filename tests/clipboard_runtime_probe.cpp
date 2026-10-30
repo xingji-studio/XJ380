@@ -59,7 +59,7 @@ static void publish_file(bool move)
     if (!published) return;
     __atomic_store_n(move ? &watch_move : &watch_copy, true, __ATOMIC_RELEASE);
     char *arguments[] = {destination, NULL}; // Existing file manager: argv[0] is its directory.
-    check("interactive-file-manager-launch", (INT64)xapi_RunArgs((char *)"/apps/system/fmanager.elf", arguments) > 0);
+    check("interactive-file-manager-launch", (INT64)xapi_RunArgs((char *)"/apps/system/fmanager/fmanager.elf", arguments) > 0);
 }
 
 static void receive(UINT64 type, UINT64 high, UINT64)

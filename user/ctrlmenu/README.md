@@ -1,7 +1,7 @@
 # XJ380 控制中心
 
 `ctrlmenu` 是 XJ380 的全屏控制中心应用，程序路径为
-`/apps/system/ctrlmenu.elf`。它提供主页、应用陈列柜和控制台三个顶层区域；
+`/apps/system/ctrlmenu/ctrlmenu.elf`。它提供主页、应用陈列柜和控制台三个顶层区域；
 控制台中的页面和大部分行项目由 `resources/ctrlmenu.settings` 驱动。
 
 ## 目录与职责
@@ -19,7 +19,7 @@
 
 ## 启动方式
 
-桌面 Dock 通常直接运行 `/apps/system/ctrlmenu.elf`。程序也接受以下启动参数：
+桌面 Dock 通常直接运行 `/apps/system/ctrlmenu/ctrlmenu.elf`。程序也接受以下启动参数：
 
 | 参数 | 启动后行为 |
 | --- | --- |

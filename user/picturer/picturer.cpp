@@ -674,7 +674,7 @@ static int picturer_main_impl(int argc, char *argv[], char *envp[])
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&g_window, &window);
     if (!g_window) return -1;
-    xapi_SetIcon(g_window, (char *)"/system/icon/picviewer.png");
+    xapi_SetIcon(g_window, (char *)"/system/resources/icon/picviewer.png");
     SetMsgPrcor(g_window, picturer_message_proc);
     layout_toolbar();
 

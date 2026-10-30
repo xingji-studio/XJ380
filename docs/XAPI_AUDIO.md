@@ -110,7 +110,7 @@ ninja -f build.ninja all
 python3 -m unittest discover -s tests -p 'test_audio*.py' -v
 ```
 
-`out/audio-demo.elf` 被安装到 `/apps/audio-demo.elf`。它通过串口报告并发 PCM、
+`out/audio-demo.elf` 被安装到 `/apps/audio-demo/audio-demo.elf`。它通过串口报告并发 PCM、
 重采样、硬件帧计数和排空结果，并播放参数指定文件；未传参数时执行 PCM 检查，并在文件存在时读取测试镜像中的
 `/xaudio-test.wav` 和 `/xaudio-test.mp3`（测试资源不随正式镜像安装）。
 播放器通过独立的 XMP3 用户态接口解码 MP3；实现及许可证见 `docs/XAPI_MP3.md`。

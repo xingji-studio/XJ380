@@ -499,7 +499,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         };
 
         xapi_CreateWindow(&raw mut WINDOW_HANDLE, &mut window);
-        xapi_SetIcon(WINDOW_HANDLE, c"/system/icon/calc.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(WINDOW_HANDLE, c"/system/resources/icon/calc.png".as_ptr() as *mut c_char);
         SetMsgPrcor(WINDOW_HANDLE, message_handler);
         draw_calculator_interface(WINDOW_HANDLE);
         xapi_RefreshWindow(WINDOW_HANDLE);

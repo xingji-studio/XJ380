@@ -1011,7 +1011,7 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return -1;
-    xapi_SetIcon(g_handle, "/system/icon/texter.png");
+    xapi_SetIcon(g_handle, "/system/resources/icon/texter.png");
     SetMsgPrcor(g_handle, texter_message_proc);
     xapi_ClipboardAttach(g_handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_TEXT));
     XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;

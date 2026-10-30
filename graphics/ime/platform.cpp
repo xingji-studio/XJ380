@@ -360,7 +360,7 @@ static int save_registry(const ImeRegistry *registry)
 // Product installation, JSON field names and upgrade policy belong here,
 // outside the reusable OpenXJ380 session/security implementation.
 static const ImeProviderPolicy providers[] = {
-    {"xingji.pinyin", "/apps/xingji-pinyin/inmeth_pinyin.elf", "/apps/xingji-pinyin/settings.elf",
+    {"xingji.pinyin", "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf", "/apps/xingji-pinyin/settings/settings.elf",
      "/config/xingji-pinyin/users", XIME_DATA_PREDICTION | XIME_DATA_PUNCTUATION,
      XIME_DATA_ENABLED | XIME_DATA_PUNCTUATION},
 };
@@ -369,7 +369,7 @@ static const ImePathRule protected_paths[] = {
     {"/settings.json", IME_PATH_PRIVATE},
     {"/settings.json.ime-new", IME_PATH_PRIVATE},
     {"/settings.json.ime-backup", IME_PATH_PRIVATE},
-    {"/apps/system/ctrlmenu.elf", IME_PATH_READ_ONLY},
+    {"/apps/system/ctrlmenu/ctrlmenu.elf", IME_PATH_READ_ONLY},
     {"/apps/xingji-pinyin", IME_PATH_READ_ONLY},
     {"/config/xingji-pinyin", IME_PATH_PRIVATE},
     {"/users/*/ime", IME_PATH_PRIVATE},
@@ -399,7 +399,11 @@ static int load_product_registry(ImeRegistry *registry)
     for (uint32_t i = 0; i < registry->count; ++i)
     {
         XImeInfo &entry = registry->entries[i];
-        if (strcmp(entry.id, pinyin.id) || strcmp(entry.executable, "/apps/system/inmeth_pinyin.elf")) continue;
+        // Recognize both historical flat installations; persisted registries
+        // must follow the new private application directory after an upgrade.
+        if (strcmp(entry.id, pinyin.id) ||
+            (strcmp(entry.executable, "/apps/system/inmeth_pinyin.elf") &&
+             strcmp(entry.executable, "/apps/xingji-pinyin/inmeth_pinyin.elf"))) continue;
         vfs_node_t file = vfs_open(pinyin.executable);
         if (!file) continue;
         vfs_close(file);
@@ -410,7 +414,7 @@ static int load_product_registry(ImeRegistry *registry)
 }
 
 static const ImePlatform product_platform = {
-    sizeof(ImePlatform), 1, "/apps/system/ctrlmenu.elf", "/users/*/ime",
+    sizeof(ImePlatform), 1, "/apps/system/ctrlmenu/ctrlmenu.elf", "/users/*/ime",
     providers, sizeof(providers) / sizeof(providers[0]),
     protected_paths, sizeof(protected_paths) / sizeof(protected_paths[0]), load_product_registry, save_registry,
 };

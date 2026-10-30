@@ -899,7 +899,7 @@ static int graphical_main(const char *path)
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&g_window, &window);
     if (!g_window) return 1;
-    xapi_SetIcon(g_window, (char *)"/system/icon/folder.png");
+    xapi_SetIcon(g_window, (char *)"/system/resources/icon/folder.png");
     SetMsgPrcor(g_window, message_proc);
     if (getcwd(g_directory, sizeof(g_directory)) == NULL) strcpy(g_directory, "/users");
     if (path && path[0])

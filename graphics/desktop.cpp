@@ -122,10 +122,10 @@ SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER backgrou
 }
 
 void draw_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi)
-{ PrintPicture_blend(sht, csheet, xi, yi, 84, 64, "/system/xj380.png"); }
+{ PrintPicture_blend(sht, csheet, xi, yi, 84, 64, "/system/resources/xj380.png"); }
 
 void draw_studio_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi)
-{ PrintPicture_blend(sht, csheet, xi, yi, 16, 16, "/system/xingji.png"); }
+{ PrintPicture_blend(sht, csheet, xi, yi, 16, 16, "/system/resources/xingji.png"); }
 
 TASK_DOCK_BLOCK tmp_dock_block   = {.mcount = 0, .next = NULL};
 TDB_t           first_dock_block = &tmp_dock_block;
@@ -309,7 +309,7 @@ void register_task_dock(WINDOWLSP window)
     TDB_t new_win = (TDB_t)malloc(sizeof(TASK_DOCK_BLOCK));
     if (new_win == NULL) return;
     memset(new_win, 0, sizeof(TASK_DOCK_BLOCK));
-    strcpy(new_win->path, "/system/icon/unknowexe.png");
+    strcpy(new_win->path, "/system/resources/icon/unknowexe.png");
     new_win->mcount   = 1;
     new_win->windowls = window;
     new_win->next     = NULL;

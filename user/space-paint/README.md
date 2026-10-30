@@ -12,8 +12,8 @@ ninja -f build.ninja out/space-paint.elf out/launcher.elf
 ninja -f build.ninja vdisk
 ```
 
-The image contains `/apps/builtin/space-paint.elf` and
-`/system/icon/space-paint.png`. Search for `SpacePaint`, `paint`, `draw`, `huitu`,
+The image contains `/apps/builtin/space-paint/space-paint.elf` and
+`/system/resources/icon/space-paint.png`. Search for `SpacePaint`, `paint`, `draw`, `huitu`,
 or `huatu` in the launcher. The app accepts an optional image path using both
 normal `argv[1]` and the legacy XAPI single-argument convention. The existing
 image viewer remains the default image-opening application.

@@ -12,7 +12,7 @@ static const int SWITCH_HEIGHT = 24;
 
 static const char *switch_theme_path(int status)
 {
-    return status != 0 ? "/system/icon/switch_on.png" : "/system/icon/switch_off.png";
+    return status != 0 ? "/system/resources/icon/switch_on.png" : "/system/resources/icon/switch_off.png";
 }
 
 static void draw_switch_components(button_regt_p button)
@@ -219,8 +219,8 @@ void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bo
     SHEET_BUFFER *mtl;
     SHEET_BUFFER *dst = (SHEET_BUFFER *)malloc((width + 22) * 24 * 4);
     if (dst == NULL) return;
-    if (!underline) { LoadPictureOgM(&mtl, "/system/icon/button.png"); }
-    else { LoadPictureOgM(&mtl, "/system/icon/buttonemp.png"); }
+    if (!underline) { LoadPictureOgM(&mtl, "/system/resources/icon/button.png"); }
+    else { LoadPictureOgM(&mtl, "/system/resources/icon/buttonemp.png"); }
     resize_theme_width(dst, mtl, width + 22, 52, 24);
     copy_buffer_blend_by_id(sht_img, windowls->w_sheet, dst, x, y, width + 22, 24);
     register_button_components(found_sheet_byid(sht_img, windowls->w_sheet), 
@@ -271,7 +271,7 @@ static SHEET_BUFFER *paint_button_theme(unsigned index)
     if (pixels) return pixels;
     SHEET_BUFFER *loaded = (SHEET_BUFFER *)malloc(52 * 24 * sizeof(SHEET_BUFFER));
     if (!loaded) return NULL;
-    const char *path = index == 0 ? "/system/icon/button.png" : switch_theme_path(index == 2);
+    const char *path = index == 0 ? "/system/resources/icon/button.png" : switch_theme_path(index == 2);
     if (!LoadPicture(loaded, 52, 24, (char *)path)) { free(loaded); return NULL; }
     SHEET_BUFFER *expected = NULL;
     if (!__atomic_compare_exchange_n(&paint_button_themes[index], &expected, loaded, false,

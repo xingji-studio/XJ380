@@ -1041,9 +1041,9 @@ static bool installer_should_skip_linux_compat_path(const char *rel)
     if (installer_path_is_or_under(rel, "/var")) return true;
     if (installer_path_is_or_under(rel, "/opt")) return true;
     if (installer_path_is_or_under(rel, "/root")) return true;
-    if (installer_path_is_or_under(rel, "/apps/busybox")) return true;
-    if (installer_path_is_or_under(rel, "/apps/fastfetch")) return true;
-    if (installer_path_is_or_under(rel, "/apps/dyn-hello")) return true;
+    if (installer_path_is_or_under(rel, "/apps/busybox/busybox")) return true;
+    if (installer_path_is_or_under(rel, "/apps/fastfetch/fastfetch")) return true;
+    if (installer_path_is_or_under(rel, "/apps/dyn-hello/dyn-hello")) return true;
     if (installer_path_is_or_under(rel, "/apps/lolcat.deb")) return true;
     if (installer_path_is_or_under(rel, "/apps/1.c")) return true;
     if (installer_path_is_or_under(rel, "/lib/ld-linux-x86-64.so.2")) return true;
@@ -2230,14 +2230,14 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
 
     if (action == XJ380_INSTALLER_RESCUE_OPEN_TERM)
     {
-        int pid = create_user_process_from_file((char *)"/apps/system/shell.elf", NULL, NULL);
+        int pid = create_user_process_from_file((char *)"/apps/system/shell/shell.elf", NULL, NULL);
         switch_page_directory(pagedir);
         result.result = pid < 0 ? pid : 0;
         if (pid < 0)
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-pid,
                                   installer_tr_current("终端启动失败", "Terminal launch failed"),
-                                  installer_tr_current("无法启动 /apps/system/shell.elf。",
-                                                       "Could not launch /apps/system/shell.elf."));
+                                  installer_tr_current("无法启动 /apps/system/shell/shell.elf。",
+                                                       "Could not launch /apps/system/shell/shell.elf."));
         else
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
                                   installer_tr_current("终端已打开", "Terminal opened"),

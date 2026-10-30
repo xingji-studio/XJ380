@@ -265,13 +265,13 @@ occupied. Preserve the signed `XAnimResult` when checking errors.
 
 ## Extension and validation
 
-The image includes `/apps/animation-demo.elf`. Launch it to compare a blue
+The image includes `/apps/animation-demo/animation-demo.elf`. Launch it to compare a blue
 linear bar and green cubic ease-out bar over the same 1,200ms interval. Click
 the window to replay, or press M to animate its position from the current
 location. The application's main loop owns rendering and handles; its existing
 message thread only records input and notification delivery.
 
-Run `/apps/animation-demo.elf --smoke` for a finite GUI regression. It checks
+Run `/apps/animation-demo/animation-demo.elf --smoke` for a finite GUI regression. It checks
 that ease-out leads linear interpolation near the middle, both tracks reach
 their exact endpoint, and animation messages reach the user-mode message
 thread. It also exercises window movement, pause/resume, finish, cancel,

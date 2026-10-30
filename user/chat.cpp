@@ -448,7 +448,7 @@ static int chat_main_impl(int argc, char *argv[], char *envp[])
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&g_window, &window);
-    xapi_SetIcon(g_window, "/system/icon/terminal.png");
+    xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     SetMsgPrcor(g_window, chat_message_proc);
 
     append_line(chat_tr("输入消息后按 Enter 发送。", "Type a message and press Enter to send."), 0x3d405bff);

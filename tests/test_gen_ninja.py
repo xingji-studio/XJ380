@@ -290,7 +290,7 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("xapi_CalcTextWidth(cpu_text, 10)", dock)
         self.assertIn("xapi_CalcTextWidth(memory_text, 10)", dock)
         self.assertIn('"/run/NetworkManager/status"', dock)
-        self.assertIn('"/apps/system/netcfg.elf"', dock)
+        self.assertIn('"/apps/system/netcfg/netcfg.elf"', dock)
         self.assertIn("stats_tick >= 2", dock)
         self.assertIn("xapi_RefreshPartWindow(g_handle, system_stats_x1()", dock)
 

@@ -552,21 +552,21 @@ static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
 
 static void keyboard_launch_run_dialog()
 {
-    create_user_process_from_file((char *)"/apps/system/elfrun.elf", NULL, NULL);
+    create_user_process_from_file((char *)"/apps/system/elfrun/elfrun.elf", NULL, NULL);
 }
 
 static void keyboard_launch_launcher()
 {
-    if (focus_window_by_exe_path(xwmii, sht_img, "/apps/system/launcher.elf"))
+    if (focus_window_by_exe_path(xwmii, sht_img, "/apps/system/launcher/launcher.elf"))
     {
         return;
     }
-    create_user_process_singleton_from_file((char *)"/apps/system/launcher.elf", NULL, NULL);
+    create_user_process_singleton_from_file((char *)"/apps/system/launcher/launcher.elf", NULL, NULL);
 }
 
 static void keyboard_launch_snipping_tool()
 {
-    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool.elf", NULL, NULL);
+    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool/snippingtool.elf", NULL, NULL);
 }
 
 static void keyboard_switch_window()

@@ -171,7 +171,7 @@ void check_command()
     else if (strncmp("fork", cmd, 4) == 0)
     {
         uint64_t pid = xapi_Fork();
-        xapi_Execve("/apps/system/shell.elf", NULL, NULL);
+        xapi_Execve("/apps/system/shell/shell.elf", NULL, NULL);
     }
     else if (strncmp("mkdir", cmd, 5) == 0)
     {
@@ -291,9 +291,9 @@ void check_command()
     else if (strncmp("pwd", cmd, 3) == 0) { print_working_directory(); }
     else if (strncmp("clear", cmd, 5) == 0) { clear_screen(); }
     else if (strcmp(cmd, "xarchive") == 0 || strcmp(cmd, "xarchive.elf") == 0 ||
-             strcmp(cmd, "/apps/system/xarchive.elf") == 0)
+             strcmp(cmd, "/apps/system/xarchive/xarchive.elf") == 0)
     {
-        int pid = run_external_command((char *)"/apps/system/xarchive.elf", args);
+        int pid = run_external_command((char *)"/apps/system/xarchive/xarchive.elf", args);
         if (pid > 0)
         {
             should_paint_prompt = false;
@@ -313,8 +313,8 @@ void check_command()
         }
         else if (pid == 0)
         {
-            char *taskmgr_argv[] = {(char *)"/apps/system/taskmgr.elf", NULL};
-            xapi_Execve("/apps/system/taskmgr.elf", taskmgr_argv, NULL);
+            char *taskmgr_argv[] = {(char *)"/apps/system/taskmgr/taskmgr.elf", NULL};
+            xapi_Execve("/apps/system/taskmgr/taskmgr.elf", taskmgr_argv, NULL);
             exit(127);
         }
         else
@@ -327,7 +327,7 @@ void check_command()
         char *nut_argv[16] = {0};
         int   nut_argc = 1;
 
-        nut_argv[0] = (char *)"/apps/builtin/nut.elf";
+        nut_argv[0] = (char *)"/apps/builtin/nut/nut.elf";
 
         if (args != NULL && *args != '\0')
         {
@@ -373,7 +373,7 @@ void check_command()
         }
         else if (pid == 0)
         {
-            uint64_t exec_ret = xapi_Execve("/apps/builtin/nut.elf", nut_argv, NULL);
+            uint64_t exec_ret = xapi_Execve("/apps/builtin/nut/nut.elf", nut_argv, NULL);
             char     nut_log[128];
             snprintf(nut_log,
                      sizeof(nut_log),
@@ -413,7 +413,7 @@ void check_command()
     else if (strncmp("../", cmd, 3) == 0) { change_directory(cmd); }
     else if (strncmp("edit", cmd, 4) == 0)
     {
-        // xapi_Execve("/system/shell.elf",NULL,NULL);
+        // xapi_Execve("/apps/system/shell/shell.elf",NULL,NULL);
     }
     else if (strncmp("info", cmd, 4) == 0)
     {

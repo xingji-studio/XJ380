@@ -43,7 +43,7 @@ static ProcessQueue queue;
 static ProcessQueue *pcb_group_queue = &queue;
 static std::list<Process> processes;
 static page_directory_t directory;
-static Process parent = {"/apps/system/dock.elf", RUNNING, 1, &directory};
+static Process parent = {"/apps/system/dock/dock.elf", RUNNING, 1, &directory};
 struct Task { pcb_t parent_group; };
 static Task task = {&parent};
 static Task *get_current_task() { return &task; }
@@ -52,7 +52,7 @@ static void spin_unlock(std::mutex *lock) { lock->unlock(); }
 #define queue_foreach(q, node) \
     for (Node &entry : (q)->nodes) for (Node *node = &entry; node != nullptr; node = nullptr)
 
-static constexpr const char *XJ380_CTRLMENU_PATH = "/apps/system/ctrlmenu.elf";
+static constexpr const char *XJ380_CTRLMENU_PATH = "/apps/system/ctrlmenu/ctrlmenu.elf";
 static constexpr size_t XAPI_USER_PATH_MAX = 4096;
 static std::atomic<int> created{0};
 static bool fail_first = false;
@@ -173,7 +173,7 @@ int main(int argc, char **argv)
     }
     else if (scenario == "other_apps")
     {
-        char *other = const_cast<char *>("/apps/system/fmanager.elf");
+        char *other = const_cast<char *>("/apps/system/fmanager/fmanager.elf");
         do_xapi_Run(other);
         do_xapi_RunArgs(other, nullptr);
         assert(created == 2);

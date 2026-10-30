@@ -1,7 +1,7 @@
 # XArchive 压缩文件管理器
 
 XArchive 是 XJ380 的原生用户态 ZIP / TAR 归档工具，安装到
-`/apps/system/xarchive.elf`，本说明安装到 `/system/docs/XARCHIVE.md`。
+`/apps/system/xarchive/xarchive.elf`，本说明安装到 `/system/docs/XARCHIVE.md`。
 
 ## 图形界面
 

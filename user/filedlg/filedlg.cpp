@@ -400,7 +400,7 @@ static int filedlg_main_impl(int argc, char *argv[], char *envp[])
     window.height = DLG_HEIGHT;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&g_handle, &window);
-    xapi_SetIcon(g_handle, "/system/icon/folder.png");
+    xapi_SetIcon(g_handle, "/system/resources/icon/folder.png");
     SetMsgPrcor(g_handle, dialog_message);
 
     reload_dir();

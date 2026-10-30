@@ -273,16 +273,16 @@ void init_xwm(XWM_INFO *xwmi)
     xwmi->start   = tmp_window;
     xwmi->win_num = 0;
     write_serial_string("Reading Theme...\n");
-    LoadPictureOgM(&xwmi->theme.top,        "/system/theme/skyglass/top.png");
-    LoadPictureOgM(&xwmi->theme.bottom,     "/system/theme/skyglass/bottom.png");
-    LoadPictureOgM(&xwmi->theme.left,       "/system/theme/skyglass/left.png");
-    LoadPictureOgM(&xwmi->theme.right,      "/system/theme/skyglass/right.png");
-    LoadPictureOgM(&xwmi->theme.close,      "/system/theme/skyglass/close.png");
-    LoadPictureOgM(&xwmi->theme.min,        "/system/theme/skyglass/min.png");
-    LoadPictureOgM(&xwmi->theme.max,        "/system/theme/skyglass/max.png");
-    LoadPictureOgM(&xwmi->theme.close_light,"/system/theme/skyglass/close_light.png");
-    LoadPictureOgM(&xwmi->theme.max_light,  "/system/theme/skyglass/max_light.png");
-    LoadPictureOgM(&xwmi->theme.min_light,  "/system/theme/skyglass/min_light.png");
+    LoadPictureOgM(&xwmi->theme.top,        "/system/resources/theme/skyglass/top.png");
+    LoadPictureOgM(&xwmi->theme.bottom,     "/system/resources/theme/skyglass/bottom.png");
+    LoadPictureOgM(&xwmi->theme.left,       "/system/resources/theme/skyglass/left.png");
+    LoadPictureOgM(&xwmi->theme.right,      "/system/resources/theme/skyglass/right.png");
+    LoadPictureOgM(&xwmi->theme.close,      "/system/resources/theme/skyglass/close.png");
+    LoadPictureOgM(&xwmi->theme.min,        "/system/resources/theme/skyglass/min.png");
+    LoadPictureOgM(&xwmi->theme.max,        "/system/resources/theme/skyglass/max.png");
+    LoadPictureOgM(&xwmi->theme.close_light,"/system/resources/theme/skyglass/close_light.png");
+    LoadPictureOgM(&xwmi->theme.max_light,  "/system/resources/theme/skyglass/max_light.png");
+    LoadPictureOgM(&xwmi->theme.min_light,  "/system/resources/theme/skyglass/min_light.png");
     write_serial_string("XWM Initializing Success.\n");
 }
 

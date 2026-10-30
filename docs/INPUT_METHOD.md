@@ -2,7 +2,7 @@
 
 ## 使用与构建
 
-首次登录后，系统将镜像中的 `/apps/xingji-pinyin/inmeth_pinyin.elf` 注册为
+首次登录后，系统将镜像中的 `/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf` 注册为
 `xingji.pinyin` 并启用。输入法程序源代码位于 `user/inmeth_pinyin/`。
 “设置 → 语言 → 输入法”可以轮换已安装项或启用直接输入。
 
@@ -30,10 +30,10 @@ python3 -m unittest discover -s tests -p 'test_recoverable_mutex.py' -v
 ```
 
 `ninja all` 生成 `out/inmeth_pinyin.elf` 和 `out/pinyin_settings.elf`。
-镜像分别安装到 `/apps/xingji-pinyin/inmeth_pinyin.elf` 和
-`/apps/xingji-pinyin/settings.elf`。直接运行后者打开设置；普通启动前者也会打开设置。
+镜像分别安装到 `/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf` 和
+`/apps/xingji-pinyin/settings/settings.elf`。直接运行后者打开设置；普通启动前者也会打开设置。
 控制中心只保留切换已安装输入法和直接输入，输入法偏好由独立设置程序管理。
-首次读取旧注册信息时，产品层仅迁移星际拼音的已知旧路径 `/apps/system/inmeth_pinyin.elf`，
+首次读取旧注册信息时，产品层仅迁移星际拼音的已知旧路径 `/apps/system/inmeth_pinyin/inmeth_pinyin.elf`，
 保留其他注册信息、当前选择和模式。镜像构建负责安装程序及词库许可证。
 词库构建完全离线，原始数据和许可证在 `user/inmeth_pinyin/data/`，
 来源提交与 SHA-256 记录在 `SOURCES.json`，生成时验证校验和：
@@ -264,7 +264,7 @@ IRQ 路径仅捕获有界按键记录，图形工作线程执行拦截、投递�
     "active": "xingji.pinyin",
     "mode": "zh",
     "installed": [
-      {"id": "xingji.pinyin", "name": "星际拼音", "executable": "/apps/xingji-pinyin/inmeth_pinyin.elf"}
+      {"id": "xingji.pinyin", "name": "星际拼音", "executable": "/apps/xingji-pinyin/inmeth_pinyin/inmeth_pinyin.elf"}
     ]
   }
 }
@@ -281,7 +281,7 @@ VFS 同时检查路径、解析后的节点、链接目标及 FAT 长短文件�
 FAT 内部块 I/O 使用仅限当前内核调用线程的存储访问范围。
 配置写入范围同样只在当前内核事务线程有效，结束即撤销。
 设置程序本身也没有直接访问配置文件的权限；管理操作使用受限 XAPI。
-`/apps/system/ctrlmenu.elf` 及其祖先目录受替换保护，普通启动/复制的程序
+`/apps/system/ctrlmenu/ctrlmenu.elf` 及其祖先目录受替换保护，普通启动/复制的程序
 无法取得系统启动设置程序的管理角色。
 这些保护覆盖本实现的文件/输入法接口；不代表已审计整个操作系统的安全隔离。
 

@@ -142,8 +142,8 @@ static bool desktop_visible()
         sht_img->scrx < 128 || sht_img->scry < kTop + kHeight)
         return false;
     window_lifetime_lock();
-    bool visible = find_window_by_exe_path(xwmii, "/apps/system/desktop.elf") != NULL &&
-                   find_window_by_exe_path(xwmii, "/apps/system/dock.elf") != NULL;
+    bool visible = find_window_by_exe_path(xwmii, "/apps/system/desktop/desktop.elf") != NULL &&
+                   find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf") != NULL;
     window_lifetime_unlock();
     return visible;
 }

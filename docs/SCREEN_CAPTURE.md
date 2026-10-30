@@ -1,6 +1,6 @@
 # Screen capture and process privacy
 
-Start `/apps/system/snippingtool.elf` with Win+Shift+S. Drag a rectangle to save
+Start `/apps/system/snippingtool/snippingtool.elf` with Win+Shift+S. Drag a rectangle to save
 it, press Enter to save the full screen, or press Esc to cancel. `--fullscreen`
 saves immediately without the selection overlay. Images are 24-bit BMP files
 under `/users/<username>/desktop/screenshot-YYYYMMDD-HHMMSS.bmp`, with numeric

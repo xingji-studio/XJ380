@@ -30,7 +30,7 @@ stage_base_dirs()
         "$root/lib64" \
         "$root/media" \
         "$root/mnt" \
-        "$root/mod" \
+        "$root/system/mod" \
         "$root/opt" \
         "$root/proc" \
         "$root/root" \
@@ -38,11 +38,11 @@ stage_base_dirs()
         "$root/sbin" \
         "$root/sys" \
         "$root/system/config" \
-        "$root/system/font" \
-        "$root/system/foxland" \
-        "$root/system/icon" \
+        "$root/system/resources/font" \
+        "$root/system/resources/foxland" \
+        "$root/system/resources/icon" \
         "$root/system/resources/image" \
-        "$root/system/theme/skyglass" \
+        "$root/system/resources/theme/skyglass" \
         "$root/tmp" \
         "$root/usr/bin" \
         "$root/usr/include" \

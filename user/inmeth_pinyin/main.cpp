@@ -57,7 +57,7 @@ int main(int argc, char **argv)
     session.capabilities = XIME_CAP_PAGING | XIME_CAP_LONG_TEXT;
     if (xapi_ImeAttachV2(&session) < 0)
     {
-        char *arguments[] = {(char *)"/apps/xingji-pinyin/settings.elf", NULL};
+        char *arguments[] = {(char *)"/apps/xingji-pinyin/settings/settings.elf", NULL};
         return (INT64)xapi_RunArgs(arguments[0], arguments) > 0 ? 0 : 1;
     }
     PinyinEngine engine;

@@ -16,6 +16,9 @@ class PermissionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='xj380-permissions-') as directory:
             tmp = Path(directory)
             (tmp / 'permissions_production.inc').write_text(re.sub(r'^#include.*$', '', source, flags=re.M))
+            vfs = (ROOT / 'OpenXJ380/driver/fs/vfs/vfs.cpp').read_text()
+            normalize = vfs[vfs.index('char *normalize_path(const char *path)'):vfs.index('char *vfs_cwd_path_build(')]
+            (tmp / 'permissions_normalize.inc').write_text(normalize)
             (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
             binary = tmp / 'permissions-test'
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',

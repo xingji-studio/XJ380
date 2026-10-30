@@ -483,7 +483,7 @@ static int httpget_main_impl(int argc, char *argv[], char *envp[])
 
     xapi_CreateWindow(&g_window, &window);
     xapi_OutputSerial((char *)"httpget：窗口已创建\n");
-    xapi_SetIcon(g_window, "/system/icon/terminal.png");
+    xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     xapi_OutputSerial((char *)"httpget：图标已设置\n");
     SetMsgPrcor(g_window, httpget_message_proc);
     xapi_OutputSerial((char *)"httpget：消息处理器已设置\n");

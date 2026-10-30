@@ -2968,7 +2968,7 @@ int BrowserApp::run()
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&window_, &window);
-    xapi_SetIcon(window_, const_cast<char *>("/system/icon/terminal.png"));
+    xapi_SetIcon(window_, const_cast<char *>("/system/resources/icon/terminal.png"));
     SetMsgPrcor(window_, [](unsigned long long type, unsigned long long hData, unsigned long long lData) {
         if (g_app != nullptr) {
             g_app->handle_message(type, hData, lData);

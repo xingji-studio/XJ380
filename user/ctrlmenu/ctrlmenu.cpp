@@ -75,7 +75,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         }
         else if (strcmp(argv[0], "shortdock-open-about") == 0)
         {
-            xapi_Run((char *)"/apps/system/xjver.elf");
+            xapi_Run((char *)"/apps/system/xjver/xjver.elf");
             return 0;
         }
         else if (strcmp(argv[0], "shortdock-open-graphics") == 0)

@@ -170,7 +170,7 @@ static void fm_process_pending_events()
                     if (get_file_type(file_path, extension, sizeof(extension)) &&
                         (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
                     {
-                        char *args[] = {(char *)"/apps/system/xarchive.elf", file_path, NULL};
+                        char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", file_path, NULL};
                         if ((INT64)xapi_RunArgs(args[0], args) < 0)
                             fm_show_error(fm_tr("打开失败", "Open failed"),
                                           fm_tr("无法启动压缩文件管理器。", "Cannot start the archive manager."));
@@ -196,7 +196,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     Winfo.height = FMR_Y;
     Winfo.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&handle, &Winfo);
-    xapi_SetIcon(handle, "/system/icon/folder.png");
+    xapi_SetIcon(handle, "/system/resources/icon/folder.png");
     SetMsgPrcor(handle, fmanager_MessagePrcor);
     xapi_ClipboardAttach(handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_FILES));
     memset(file_ti_index, 0, 2048 * sizeof(FILE_TYPEINFO_INDEX));

@@ -19,10 +19,10 @@ static void log(const char *step, int result)
 extern "C" int main(int, char **, char **)
 {
     log("start", 0);
-    char *fm[] = {(char *)"/apps/system/fmanager.elf", NULL};
+    char *fm[] = {(char *)"/apps/system/fmanager/fmanager.elf", NULL};
     log("launch-fmanager-a", (int)xapi_RunArgs(fm[0], fm));
     log("launch-fmanager-b", (int)xapi_RunArgs(fm[0], fm));
-    char *settings[] = {(char *)"/apps/system/ctrlmenu.elf", NULL};
+    char *settings[] = {(char *)"/apps/system/ctrlmenu/ctrlmenu.elf", NULL};
     log("launch-settings", (int)xapi_RunArgs(settings[0], settings));
     xapi_Sleep(2000);
     log("bad-pointer", xapi_GetCurrentPermissions((UserPermisson *)1));

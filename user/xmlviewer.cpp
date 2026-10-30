@@ -648,7 +648,7 @@ int main(int argc, char *argv[], char *envp[])
     win.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&g_handle, &win);
-    xapi_SetIcon(g_handle, "/system/icon/texter.png");
+    xapi_SetIcon(g_handle, "/system/resources/icon/texter.png");
     SetMsgPrcor(g_handle, xmlv_messagePrcor);
 
     xmlv_setDefaultInput();

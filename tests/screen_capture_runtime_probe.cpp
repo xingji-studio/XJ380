@@ -177,7 +177,7 @@ extern "C" int main(int argc, char **argv, char **envp)
         report("fbdev-not-registered", -errno);
         if (errno != ENOENT) return 4;
     }
-    const char *program = argc && argv[0] ? argv[0] : "/apps/system/capprobe.elf";
+    const char *program = argc && argv[0] ? argv[0] : "/apps/system/capprobe/capprobe.elf";
     HDLE window_handle = 0;
     XWINDOW window = {640, 360, (char *)"Screen privacy test", XWIN_NORMAL};
     xapi_CreateWindow(&window_handle, &window);

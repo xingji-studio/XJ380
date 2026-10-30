@@ -64,20 +64,76 @@ requests. They never intersect or revoke existing process permissions. Explicit
 `LiftPermissions` downgrades remain intentional replacements. Thread teardown
 withdraws and frees its outstanding requests before its TCB is destroyed.
 
-The VFS boundary used by native and POSIX I/O checks the effective set on each
-operation, including already-open descriptors. NV controls access outside
-`/users/<owner>` (with traversal through `/` and `/users` allowed). Protected
-system trees are `/system`, `/config`, `/boot`, and `/mod`: visiting needs SV,
-reading files needs SR, and mutations need SW, alongside ordinary R/W checks.
-Shared UI assets under `/system/resources`, `/system/icon`, `/system/font`,
-`/system/theme` and `/system/foxland` are readable with R/SV without SR; mutations
-still require SW. This preserves normal Admin desktops and application rendering.
-Writing system configuration also needs CS. Checks use resolved node paths as
-well as supplied paths; existing IME privacy/raw-device restrictions still apply.
-The fixed account database is accessed through a scoped kernel authentication
-service, so account login does not require granting applications raw SR access.
-Global input settings, wheel settings, clock flushing and power actions require CS.
-User preferences remain in `/users/<owner>`.
+The VFS boundary checks the process-owned effective set on every operation,
+including already-open descriptors. Named types use the CSV mapping above;
+Custom uses `UserInfo.user_prms`, in R/W/CS/NV/SV/SR/SW order. Later login changes
+do not remove a process's existing rights.
+
+Paths are normalized and checked against resolved VFS nodes. Classification is
+ordered; permissions for one category do not substitute for another:
+
+| Category | Listing / metadata | File reads | Writes / creation / deletion |
+| --- | --- | --- | --- |
+| `/users/<process owner>/settings.json` | CS | CS | CS |
+| Any other account's `settings.json` | denied | denied | denied |
+| `/system`, `/EFI`, and their descendants, except the resource prefix below | SV | SR | SW |
+| The executable's own directory and descendants | R | R | W |
+| Every other path, including `/config`, user data, and shared resources | NV | NV | NV |
+
+`/system/resources` is a literal, case-insensitive prefix exception: all paths
+starting with it are ordinary paths, even `/system/resources-extra`. They use
+R/W when inside the executable's own directory; otherwise they use NV. System
+prefixes and application directory boundaries match whole path components, so
+`/systematic` is ordinary. Changing cwd never widens the executable directory.
+Exec records the resolved image directory; fork copies it. A read/write open
+needs both category-specific rights; a write-only open never requires read rights.
+
+Creation checks the actual parent, including each newly created intermediate
+directory. Symlinks are checked against their resolved targets when used. Hard
+links retain the source's authorization checks and cannot cross categories,
+including the CS boundary; this also prevents policy loss after remount. Moving
+data across categories also requires source read permission, preventing SW-only moves from exporting
+system data into an NV directory. Filesystem backend block I/O uses its scoped
+storage service, so W/SW do not implicitly require NV on device nodes. Anonymous
+pipes remain outside the mounted pathname tree and work without NV. Applications
+cannot rename the `/users` root or account directory roots to escape the CS boundary. Existing IME privacy and
+raw-device restrictions still apply.
+
+`permissions_set_folder_policy` reserves a trusted-kernel hook for later
+per-directory consent in the NV category. A hook may use the default NV policy,
+allow/deny a scoped path, or return `XFD_CONFIRM`. Until a UI handler is installed,
+confirmation returns `EAGAIN`; it never silently allows access. Callbacks run
+outside spin locks and cannot override the mandatory system, CS or application
+category checks. POSIX callers receive `EACCES` for ordinary permission denial.
+
+The account database, authenticated profile initialization and fixed kernel log
+append use narrowly scoped kernel services. Profile migration authorizes only
+the authenticated account's fixed files and rejects symlinked configuration files;
+it cannot read or overwrite system files through a user-controlled alias. These
+services do not grant applications raw system rights. Global input settings, wheel settings, clock flushing and power
+actions retain their existing CS gate. User preferences stay under `/users/<owner>`;
+preferences outside `settings.json` require NV. The current file dialog also
+requires NV for its executable and temporary result, and fails before opening
+when NV is absent. Alarm persistence reports a failed save instead of claiming
+success when user-directory access is denied.
+
+## Installed layout
+
+Each staged native application has its own directory, for example
+`/apps/system/fmanager/fmanager.elf` and `/apps/builtin/texter/texter.elf`.
+Third-party NUT downloads use `/apps/thirdparty/<name>/<name>.elf`. Launcher,
+dock, shell, default file associations, installer payloads and kernel shortcuts
+use these paths. Login migrates recognized installed file associations, old
+Pinyin registry paths, and relocated background paths without replacing other
+user preferences. Native kernel modules live under `/system/mod`, so NV cannot
+modify them.
+
+Shared fonts, icons, themes, `foxland/peek.png`, and system-root PNGs are installed
+under `/system/resources`. Licenses, documentation and `oslog.log` keep their
+system paths. Both full images and installer temporary roots stage the same
+resource paths. Source resource directories retain their repository locations.
+Rebuild the image/payloads together with the kernel and applications; replacing
+only the kernel on an older flat-layout installation does not migrate its files.
 
 Syscall numbers 7496, 7497 and 7498 are reserved for these three APIs. The request
 wrapper sends a packed mask, rather than relying on small-structure register ABI.
@@ -88,6 +144,7 @@ Host validation:
 
 ```sh
 python3 -m unittest discover -s tests -p test_permissions.py
+python3 -m unittest discover -s tests -p test_image_layout.py
 python3 -m unittest discover -s tests -p test_sheet_damage.py
 python3 tools/gen_ninja.py --out build.ninja
 ninja -f build.ninja all
@@ -97,3 +154,10 @@ Runtime validation must cover login/desktop startup, modal placement, fresh-clic
 handling, two callers queuing, mixed approvals and denials, login changes,
 process exit and repeated ordinary application launches. Build success alone
 does not validate those interactions.
+
+`tests/vfs_permissions_runtime_probe.cpp` is the VFS QEMU probe. Its header lists
+the fixture account and data. It checks private-directory R/W, CS account
+isolation, NV resources, independent SV/SR/SW, inherited descriptors, links,
+rename denial without deleting the destination, anonymous pipes, and repeated
+application launches. Approve NV, SW and SR in that order; a successful serial
+log ends with `VFS_PROBE COMPLETE failures=0 mask=107`.

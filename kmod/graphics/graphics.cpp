@@ -367,7 +367,7 @@ static void graphics_worker(void *)
 
     user_session_use_root();
     init_xuls();
-    create_user_process_from_file((char *)"/apps/system/login.elf", NULL, NULL);
+    create_user_process_from_file((char *)"/apps/system/login/login.elf", NULL, NULL);
     while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
         graphics_dispatch_keyboard_character();
@@ -378,7 +378,7 @@ static void graphics_worker(void *)
     }
     ime_enable();
     ime_service();
-    const char *desktop_path = "/apps/system/desktop.elf";
+    const char *desktop_path = "/apps/system/desktop/desktop.elf";
     int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
     write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
 
@@ -392,7 +392,7 @@ static void graphics_worker(void *)
     if (find_window_by_exe_path(xwmii, desktop_path) == NULL)
         write_serial_fmt("graphics: desktop window startup timed out\n");
 
-    const char *dock_path = "/apps/system/dock.elf";
+    const char *dock_path = "/apps/system/dock/dock.elf";
     int dock_pid = -1;
     constexpr int DOCK_START_ATTEMPTS = 3;
     constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;

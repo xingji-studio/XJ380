@@ -367,7 +367,7 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
     if (is_folder)
     {
         fm_draw_icon(left + 4, y + 2, 16, "folder-open", is_choosing ? 0xe5f3ffff : 0xffffffff);
-        // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/folder.png");
+        // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/folder.png");
         xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("文件夹", "Folder"), 10, 0x6d6d6dff);
     }
     else
@@ -417,7 +417,7 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
                 {
                     if (strcmp(file_type, file_ti_index[i].file_type) == 0)
                     {
-                        // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/folder.png");
+                        // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/folder.png");
                         xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, file_ti_index[i].file_type_name, 10, 0x6d6d6dff);
                         goto type_is_found;
                     }
@@ -432,7 +432,7 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
         {
             xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("未知类型文件", "Unknown File"), 10, 0x6d6d6dff);
             fm_draw_icon(left + 6, y + 2, 12, "file", is_choosing ? 0xe5f3ffff : 0xffffffff);
-            // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/icon/unknowfile.png");
+            // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/unknowfile.png");
         }
 type_is_found:
         char file_size_str[32];

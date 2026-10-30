@@ -1019,7 +1019,7 @@ static void process_left_button_down(int x, int y)
 {
     if (!ms_dec.left)
     {
-        WINDOWLS *launcher_window = find_window_by_exe_path(xwmii, "/apps/system/launcher.elf");
+        WINDOWLS *launcher_window = find_window_by_exe_path(xwmii, "/apps/system/launcher/launcher.elf");
         if (launcher_window != NULL && launcher_window->w_sheet != NULL &&
             !is_point_in_window(launcher_window, x, y))
         {

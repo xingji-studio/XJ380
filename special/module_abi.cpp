@@ -138,3 +138,6 @@ EXPORT_SYMBOL(ime_ui_action);
 EXPORT_SYMBOL(permissions_prompt);
 EXPORT_SYMBOL(permissions_answer);
 EXPORT_SYMBOL(permissions_set_backend);
+
+EXPORT_SYMBOL(vfs_check_access);
+EXPORT_SYMBOL(vfs_last_error);

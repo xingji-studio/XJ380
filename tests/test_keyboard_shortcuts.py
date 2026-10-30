@@ -21,6 +21,8 @@ struct { int user_type; } user = {XUT_User};
 static auto *current_user = &user;
 static bool session_ready = true;
 static bool user_session_is_ready() { return session_ready; }
+static bool permission_modal;
+static bool graphics_permissions_active() { return permission_modal; }
 static void *xwmii, *sht_img;
 static int launches, run_dialogs, desktops, launchers, screenshots, switches;
 static int xj380_launch_control_center(void *parent, char **argv)
@@ -139,6 +141,19 @@ int main()
         user.user_type = XUT_User;
         poll();
         assert(launches == before);
+
+        // A permission dialog consumes shortcuts, including the later Win
+        // release, so consent cannot trigger an application launch underneath.
+        permission_modal = true;
+        int runs_before = run_dialogs;
+        win(left, true);
+        assert(key(usb, codes[0], true));
+        key(usb, codes[0], false);
+        win(left, false);
+        poll();
+        permission_modal = false;
+        poll();
+        assert(run_dialogs == runs_before && launches == before);
 
         win(left, true);
         win(left, false);

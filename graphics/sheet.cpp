@@ -356,8 +356,8 @@ void init_foxland(SHEET_INFO *sht)
         return;
     }
     sht->foxland.enabled =
-        LoadPicture((SHEET_BUFFER *)sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, "/system/foxland/peek.png");
-    if (!sht->foxland.enabled) write_serial_string("Foxland Peek disabled: /system/foxland/peek.png unavailable.\n");
+        LoadPicture((SHEET_BUFFER *)sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, "/system/resources/foxland/peek.png");
+    if (!sht->foxland.enabled) write_serial_string("Foxland Peek disabled: /system/resources/foxland/peek.png unavailable.\n");
 }
 void init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht)
 {
