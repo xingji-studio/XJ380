@@ -201,7 +201,7 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "out/inmeth_pinyin.elf", pinyin)
     cp(ROOT / "out/pinyin_settings.elf", pinyin / "settings.elf")
-    for name in ("calc", "texter", "space-paint", "picturer", "browser", "nut"):
+    for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "browser", "nut"):
         cp(ROOT / f"out/{name}.elf", builtin)
     for name in (
         "busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
@@ -527,6 +527,7 @@ def size_report() -> None:
             Path("out/installer.elf"),
             Path("out/calc.elf"),
             Path("out/texter.elf"),
+            Path("out/alarmclock.elf"),
             Path("out/space-paint.elf"),
             Path("out/picturer.elf"),
             Path("out/browser.elf"),

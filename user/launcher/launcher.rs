@@ -295,6 +295,16 @@ static ENTRIES: &[StaticEntry] = &[
         keywords: b"calc calculator jisuanqi",
     },
     StaticEntry {
+        title_zh: b"\xe9\x97\xb9\xe9\x92\x9f\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
+        title_en: b"Clock & Stopwatch\0",
+        subtitle_zh: b"\xe9\x97\xe9\x92\x9f\xe3\x80\x81\xe9\x87\x8d\xe5\xa4\x8d\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
+        subtitle_en: b"Alarms, repeat schedules, and stopwatch\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/alarmclock.elf",
+        arg: b"",
+        keywords: b"clock alarm stopwatch timer shijian naozhong miaobiao",
+    },
+    StaticEntry {
         title_zh: b"\xe6\x96\x87\xe6\x9c\xac\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8\0",
         title_en: b"Text Editor\0",
         subtitle_zh: b"/apps/builtin/texter.elf\0",
