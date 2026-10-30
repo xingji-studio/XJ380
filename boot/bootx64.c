@@ -644,7 +644,7 @@ static EFI_STATUS boot_file_exists(struct EFI_FILE_PROTOCOL *root, CHAR16 *path)
 
 static int boot_volume_has_system_markers(struct EFI_FILE_PROTOCOL *root)
 {
-    return !EFI_ERROR(boot_file_exists(root, L"\\EFI\\BOOT\\BOOTX64.EFI")) &&
+    return !EFI_ERROR(boot_file_exists(root, L"\\system\\activept.cfk")) &&
            !EFI_ERROR(boot_file_exists(root, L"\\system\\kernel.krl"));
 }
 

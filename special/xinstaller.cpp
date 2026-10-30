@@ -967,8 +967,10 @@ static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t comp
         installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
                                installer_tr(language, "仅修复引导", "Repair boot only"),
                                installer_tr(language,
-                                            "该模式需要已有 EFI 分区，只会重写 EFI/BOOT/BOOTX64.efi 和 /system/kernel.krl。",
-                                            "This mode requires an existing EFI partition and rewrites only EFI/BOOT/BOOTX64.efi and /system/kernel.krl."));
+                                            "该模式需要已有 EFI 分区，会重写 EFI 引导文件、系统内核及 "
+                                            "/system/activept.cfk。",
+                                            "This mode requires an existing EFI partition and rewrites the EFI "
+                                            "bootloader, system kernel, and /system/activept.cfk."));
     else if (mode == XJ380_INSTALLER_MODE_KEEP_USERS)
         installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
                                installer_tr(language, "保留用户目录", "Keep user directories"),
@@ -1755,6 +1757,8 @@ static int installer_repair_boot_on_mounted_target(const uint8_t *payload, size_
                            installer_tr_current("正在写入系统内核。", "Writing the system kernel."));
     ret = installer_copy_payload_file_by_rel(payload, payload_size, "/system/kernel.krl", "/target");
     if (ret < 0) return ret;
+    ret = installer_copy_payload_file_by_rel(payload, payload_size, "/system/activept.cfk", "/target");
+    if (ret < 0) return ret;
     installer_set_progress(XJ380_INSTALLER_RUNNING, 92, 0,
                            installer_tr_current("正在修复引导", "Repairing boot"),
                            installer_tr_current("引导文件已重建。", "Boot files have been rebuilt."));
@@ -2320,8 +2324,9 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
         else
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
                                   installer_tr_current("重建引导完成", "Boot rebuild completed"),
-                                  installer_tr_current("EFI/BOOT/BOOTX64.efi 和系统内核已写入。",
-                                                       "EFI/BOOT/BOOTX64.efi and the system kernel have been written."));
+                                  installer_tr_current("EFI 引导文件、系统内核和系统分区标记已写入。",
+                                                       "The EFI bootloader, system kernel, and system partition "
+                                                       "marker have been written."));
         break;
     }
     default:

@@ -1499,24 +1499,28 @@ def main() -> None:
         ["vdisk", "XJ380.img"],
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk"],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
     n.build(
         "complete",
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk"],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
         ["installer.system.stage", "out/system-payload.pak"],
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk"],
         variables={"cmd": "installer-system-stage", "desc": log_desc("STAGE", "installer system")},
     )
     n.build(
         ["installer.root.stage", "out/installer-root.pak"],
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
     n.build(

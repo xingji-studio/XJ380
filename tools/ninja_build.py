@@ -213,6 +213,7 @@ def copy_system_apps(root: Path) -> None:
 
 def copy_common_assets(root: Path) -> None:
     (root / "system/docs").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
