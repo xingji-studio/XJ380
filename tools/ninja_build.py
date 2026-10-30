@@ -194,7 +194,7 @@ def copy_system_apps(root: Path) -> None:
     system = root / "apps/system"
     builtin = root / "apps/builtin"
     apps = root / "apps"
-    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg", "calendar"):
+    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar"):
         cp(ROOT / f"out/{name}.elf", system)
     pinyin = root / "apps/xingji-pinyin"
     pinyin.mkdir(parents=True, exist_ok=True)
@@ -212,6 +212,8 @@ def copy_system_apps(root: Path) -> None:
 
 
 def copy_common_assets(root: Path) -> None:
+    (root / "system/docs").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
@@ -519,6 +521,7 @@ def size_report() -> None:
             Path("out/shell.elf"),
             Path("out/fmanager.elf"),
             Path("out/ctrlmenu.elf"),
+            Path("out/xarchive.elf"),
             Path("out/xjver.elf"),
             Path("out/elfrun.elf"),
             Path("out/launcher.elf"),

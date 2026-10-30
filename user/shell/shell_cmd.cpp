@@ -290,6 +290,17 @@ void check_command()
     }
     else if (strncmp("pwd", cmd, 3) == 0) { print_working_directory(); }
     else if (strncmp("clear", cmd, 5) == 0) { clear_screen(); }
+    else if (strcmp(cmd, "xarchive") == 0 || strcmp(cmd, "xarchive.elf") == 0 ||
+             strcmp(cmd, "/apps/system/xarchive.elf") == 0)
+    {
+        int pid = run_external_command((char *)"/apps/system/xarchive.elf", args);
+        if (pid > 0)
+        {
+            should_paint_prompt = false;
+            shell_running_external_pid = pid;
+            shell_prompt_pending = true;
+        }
+    }
     else if (strncmp("taskmgr", cmd, 7) == 0)
     {
         should_paint_prompt = false;
@@ -383,6 +394,7 @@ void check_command()
         print_to_console_zh(shell_tr("可用命令：", "Available commands:"));
         print_to_console_zh(shell_tr("  ls, dir     - 列出目录内容", "  ls, dir     - List directory contents"));
         print_to_console_zh(shell_tr("  cd          - 切换目录", "  cd          - Change directory"));
+        print_to_console_zh(shell_tr("  xarchive    - ZIP / TAR 压缩文件管理器（--help 查看参数）", "  xarchive    - ZIP / TAR archive manager (--help for arguments)"));
         print_to_console_zh(shell_tr("  pwd         - 显示当前目录", "  pwd         - Show current directory"));
         print_to_console_zh(shell_tr("  mkdir       - 创建目录", "  mkdir       - Create a directory"));
         print_to_console_zh(shell_tr("  touch       - 创建空文件", "  touch       - Create an empty file"));

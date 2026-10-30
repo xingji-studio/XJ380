@@ -46,6 +46,7 @@ static unsigned native_boxes;
 static bool native_visible;
 static std::string native_text, renamed_from, renamed_to;
 static std::string launched_path;
+static std::vector<std::string> launched_args;
 struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit; };
 static Counters counts;
 
@@ -67,6 +68,13 @@ void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
 void fm_show_error(const char *, const char *) { assert(false && "Unexpected file-operation error"); }
 static void xapi_Run(char *path) { launched_path = path; }
+static UINT64 xapi_RunArgs(char *path, char **args)
+{
+    launched_path = path;
+    launched_args.clear();
+    for (unsigned i = 0; args[i] != nullptr; ++i) launched_args.emplace_back(args[i]);
+    return 1;
+}
 static void xapi_GetWindowSize(HDLE window, UINT64 *w, UINT64 *h)
 {
     assert(window == handle);
@@ -309,5 +317,24 @@ int main()
     assert(native_text == "menu-regression" && g_inline_rename_active);
     fm_invalidate(FM_LAYOUT); fm_render_pending();
     assert(!g_inline_rename_active && !native_boxes && !need_paint);
+    // Archive associations pass the full document path as a distinct argument,
+    // including spaces and uppercase suffixes.
+    strcpy(current_path, "/archive-tests");
+    directories[current_path] = {entry("bundle.TAR", false), entry("my files.ZIP", false)};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT);
+    fm_render_pending();
+    for (const char *name : {"bundle.TAR", "my files.ZIP"})
+    {
+        assert(fm_select_file_by_name(name));
+        fm_reset_click();
+        int y = 148 + choosing_index * 24 + 8;
+        click(180, y);
+        click(180, y);
+        fm_process_pending_events();
+        fm_render_pending();
+        assert(launched_path == "/apps/system/xarchive.elf");
+        assert(launched_args.size() == 2 && launched_args[0] == launched_path);
+        assert(launched_args[1] == std::string("/archive-tests/") + name);
+    }
     puts("event_fifo=100000 paths=passed deferred_input=passed navigation=passed rename=passed");
 }

@@ -1094,6 +1094,11 @@ static void open_desktop_file(const char *path)
 
     if (dot != NULL)
     {
+        if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)
+        {
+            run_with_one_arg("/apps/system/xarchive.elf", path);
+            return;
+        }
         if (strcmp(dot, ".png") == 0 || strcmp(dot, ".jpg") == 0 || strcmp(dot, ".jpeg") == 0 ||
             strcmp(dot, ".bmp") == 0)
         {

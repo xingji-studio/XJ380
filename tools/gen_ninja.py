@@ -659,6 +659,13 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "desktop", desktop_sources, "desktop", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
+    # The codec is integer-only. Keep its state out of SIMD registers and the
+    # red zone across native syscall/interrupt entry.
+    targets.append(grouped_cpp_app(n, "xarchive",
+                                   ["xarchive/archive.cpp", "xarchive/deflate.cpp", "xarchive/cli.cpp",
+                                    "xarchive/xarchive.cpp"],
+                                   "xarchive", core_objs, liballoc, common_implicit,
+                                   extra_flags="-mgeneral-regs-only -mno-red-zone"))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
     targets.append(

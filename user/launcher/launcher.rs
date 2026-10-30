@@ -195,6 +195,16 @@ unsafe extern "C" {
 
 static ENTRIES: &[StaticEntry] = &[
     StaticEntry {
+        title_zh: "压缩文件管理器\0".as_bytes(),
+        title_en: b"XArchive\0",
+        subtitle_zh: "创建、浏览和解压 ZIP / TAR 归档\0".as_bytes(),
+        subtitle_en: b"Create, browse and extract ZIP / TAR archives\0",
+        kind: EntryKind::App,
+        path: b"/apps/system/xarchive.elf",
+        arg: b"",
+        keywords: b"archive xarchive zip tar compress extract winrar yasuo jieya guanliqi",
+    },
+    StaticEntry {
         title_zh: b"\xe6\x96\x87\xe4\xbb\xb6\xe8\xb5\x84\xe6\xba\x90\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8\0",
         title_en: b"File Manager\0",
         subtitle_zh: b"/apps/system/fmanager.elf\0",
@@ -1422,6 +1432,10 @@ fn run_file(index: usize) -> bool {
         } else if is_executable_path(&path) {
             xapi_Run(path.as_mut_ptr() as *mut c_char);
             true
+        } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
+            let mut archiver = [0u8; PATH_CAP];
+            copy_bytes(&mut archiver, b"/apps/system/xarchive.elf");
+            run_with_optional_arg(&mut archiver, &mut arg)
         } else if has_suffix(&path, b".png")
             || has_suffix(&path, b".jpg")
             || has_suffix(&path, b".jpeg")

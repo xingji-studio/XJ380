@@ -164,7 +164,19 @@ static void fm_process_pending_events()
                 char file_path[1024];
                 int length = snprintf(file_path, sizeof(file_path), "%s%s%s", current_path,
                                       strcmp(current_path, "/") == 0 ? "" : "/", file_dir_cache[index].filename);
-                if (length > 0 && (size_t)length < sizeof(file_path)) xapi_Run(file_path);
+                if (length > 0 && (size_t)length < sizeof(file_path))
+                {
+                    char extension[32];
+                    if (get_file_type(file_path, extension, sizeof(extension)) &&
+                        (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
+                    {
+                        char *args[] = {(char *)"/apps/system/xarchive.elf", file_path, NULL};
+                        if ((INT64)xapi_RunArgs(args[0], args) < 0)
+                            fm_show_error(fm_tr("打开失败", "Open failed"),
+                                          fm_tr("无法启动压缩文件管理器。", "Cannot start the archive manager."));
+                    }
+                    else xapi_Run(file_path);
+                }
             }
         }
     }
