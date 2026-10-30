@@ -32,6 +32,21 @@ ninja -f build.ninja check.tools
 ninja -f build.ninja all
 ```
 
+## 打包磁盘镜像
+
+`ninja -f build.ninja vdisk` 生成 FAT32 系统镜像。`VDISK_SIZE_MIB` 设置整盘容量，默认
+3072 MiB；`VDISK_IMAGE` 可指定输出及运行镜像：
+
+```bash
+VDISK_IMAGE=out/XJ380-fat32.img ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-fat32.img ninja -f build.ninja justrun
+```
+
+当前内核没有可用的 ext4 驱动。`VDISK_FS=ext4` 和 `--fs ext4` 会在修改暂存目录、输出
+镜像之前报错。独立宿主打包工具仍保留 ext4 格式测试能力，但不代表系统可以从该分区运行。
+新的驱动必须满足闭源主项目与 Apache-2.0 内核的授权要求；接入步骤见
+[ext4 接入计划](docs/EXT4.md)。安装器仍使用 FAT32。
+
 ## 更新版本信息
 
 需要手动更改 ``stage_image_base.sh`` 和 ``build_settings.h`` 。

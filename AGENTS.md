@@ -85,6 +85,7 @@ XJ380/
 - `docs/CONFIG.md` is the single source for the directory guide, copied to image `/config/README.md`. Keep base image staging and the separate installer temporary root staging consistent. Rebuilding an image does not migrate an existing installation.
 
 ## ANTI-PATTERNS (THIS PROJECT)
+- The parent XJ380 project is closed source; OpenXJ380 is Apache-2.0. Review exact per-file licenses, provenance, build features, and transitive dependencies before importing or linking new third-party code. New linked dependencies must preserve both projects' licensing goals; GPL code must not be linked into the kernel or proprietary applications. A permissive wrapper or top-level license does not override copyleft source files. Host tools invoked as separate processes and existing explicit license exceptions require their own review; do not treat them as permission to link GPL implementations.
 - Do not leak source or non-official images; `README.md` marks the project confidential.
 - Do not push directly to `main`; create a separate branch, open a PR, and merge only after review.
 - Do not edit generated Mbed TLS files marked `DO NOT EDIT`; regenerate or update wrappers instead.

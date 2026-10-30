@@ -1499,14 +1499,14 @@ def main() -> None:
         ["vdisk", "XJ380.img"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk"],
+        implicit=["resources/activept.cfk", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
     n.build(
         "complete",
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk"],
+        implicit=["resources/activept.cfk", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
