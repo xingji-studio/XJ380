@@ -76,6 +76,9 @@ class ImageLayoutTests(unittest.TestCase):
                     self.assertEqual(len(list(executable.parent.glob("*.elf"))), 1)
             self.assertFalse((image / "apps/xingji-pinyin/inmeth_pinyin").exists())
             self.assertFalse((image / "apps/xingji-pinyin/settings").exists())
+            self.assertTrue((image / "apps/permission-demo/permission-demo.elf").is_file())
+            self.assertEqual((image / "apps/permission-demo/README.md").read_bytes(),
+                             (ROOT / "docs/PERMISSIONS_TESTING.md").read_bytes())
             self.assertFalse((image / "mod").exists())
             self.assertTrue((image / "system/mod/graphics.sys").is_file())
             for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "foxland/peek.png",

@@ -468,6 +468,16 @@ void refresh_choose_change(int old_visible_index, int new_visible_index)
 
 void fm_reload_directory()
 {
+    if (xj380_ensure_file_access(current_path, XFA_LIST) < 0)
+    {
+        if (cached_path[0]) strcpy(current_path, cached_path);
+        else { strcpy(cached_path, current_path); file_count = 0; }
+        pending_damage &= ~FM_RELOAD;
+        fm_invalidate(FM_LAYOUT);
+        fm_show_error(fm_tr("访问被拒绝", "Access denied"),
+                      fm_tr("未获得目录访问权限，原列表已保留。", "Directory access denied; the current list was kept."));
+        return;
+    }
     char selected_name[sizeof(file_dir_cache[0].filename)] = {};
     int selected = file_count_base + choosing_index;
     bool same_path = strcmp(cached_path, current_path) == 0;

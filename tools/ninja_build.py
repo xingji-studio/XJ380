@@ -210,15 +210,17 @@ def copy_system_apps(root: Path) -> None:
     for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "browser", "nut"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo"):
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
+    cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "apps/permission-demo/README.md")
 
 
 def copy_common_assets(root: Path) -> None:
     (root / "system/docs").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
+    cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
@@ -562,6 +564,7 @@ def size_report() -> None:
             Path("out/alarmclock.elf"),
             Path("out/space-paint.elf"),
             Path("out/picturer.elf"),
+            Path("out/permission-demo.elf"),
             Path("out/browser.elf"),
             Path("out/httpget.elf"),
             Path("out/nut.elf"),

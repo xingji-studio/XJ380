@@ -69,6 +69,7 @@ struct BrowserUserInfo
 
 extern "C" {
 int           open(const char *path, int flags, ...);
+void          xj380_reset_permission_prompts(void);
 void          xapi_GetCurrentUser(BrowserUserInfo *user_info);
 }
 
@@ -1936,6 +1937,9 @@ void BrowserApp::request_navigation(const std::string &url)
 
 void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
 {
+    // Navigation/reload is a new user action; DNS and the TLS CA file may be
+    // retried after an earlier refusal. Resource fetches do not reset this state.
+    xj380_reset_permission_prompts();
     if (url.empty()) {
         return;
     }

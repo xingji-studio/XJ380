@@ -1,0 +1,103 @@
+# Visitor 应用权限核对与内测指南
+
+## 启动测试程序
+
+在启动器搜索“权限测试 / Permission Demo”，或在“运行”中输入：
+
+```text
+/apps/permission-demo/permission-demo.elf
+```
+
+普通启动必须显示 `Type=Visitor`、`Mask=1100000 (96)`。程序启动不读取用户设置、不加载共享图标，避免在第一次测试前改变基线。标题区显示 PID、PPID、所属用户名、当前类型及权限集合。
+
+测试说明也安装到本程序目录的 `README.md`，Visitor 的 R 可以直接读取它；另一份位于 `/system/docs/PERMISSIONS_TESTING.md`。
+
+位顺序固定为 **R W CS NV SV SR SW**，从高到低分别为 64、32、16、8、4、2、1。申请返回值中为 1 的位表示未获得：包括用户拒绝和当前登录用户本身没有该权限。已有权限不因申请新权限而丢失。
+
+## 先做这组检查
+
+1. **原始 R/W 测试**：在本程序目录新建、写入、读回、删除探针。Visitor 应通过；共享图标、系统文件、自己的 settings.json 原始读取应返回 `-13`，权限集合不变。
+2. **选择文件（不读写）**：浏览 `/system`、`/EFI` 或其他目录。选择或取消后权限集合不变，文件没有被打开读取。选其他用户的 settings.json 也不代表有读取权限。
+3. **读取已选文件**：这时才按真实路径申请缺少的权限。拒绝后显示缺失掩码；再点击可重新申请。批准后只显示读取字节数，文件内容不写进日志。
+4. **共享资源 NV / 用户设置 CS / 列举系统目录 SV / 读取系统文件 SR**：每项单独测试批准、拒绝和再次申请。共享资源算普通外部目录，需要 NV；SV 只能查看系统目录，不能替代 SR 或 SW。
+5. **系统新文件 SW**：只在 `/system` 创建带 PID 和时间戳的新探针，写入固定测试文字后删除，不读写已有系统文件。单独批准 SW 后仍不能读取系统文件。
+6. **另存测试新文件**：文件选择窗口只选择位置；确认返回后才申请写入权限。目标必须不存在，已有文件直接返回 `-17`，不会截断或覆盖。取消或拒绝时不会创建文件。
+7. **逐项申请全部权限**：只为缺少且登录用户拥有的位弹窗，顺序为 R、W、CS、NV、SV、SR、SW。混合批准和拒绝，对照返回二进制掩码。
+8. **两个进程排队申请**：两个新的 Visitor 子进程分别申请 CS 和 NV。全局始终只能有一个确认窗，实际入队顺序决定先后；确认窗显示对应 PID。处理完一个才显示下一个。
+9. **新 Visitor 子进程**：父进程批准过权限后启动，子进程仍应为 Visitor / 96。**fork / exec 继承**和 **SpawnInherited 继承**则应保留父进程类型及权限集合。
+10. **导出测试报告**：报告写到 `/apps/permission-demo/report-<PID>-<时间戳>.txt`，包括身份和最近 64 条操作记录。串口也有 `PERMISSION_DEMO` 前缀。请反馈报告及批准/拒绝的选择顺序。
+
+“恢复 Visitor”是程序主动调用降权接口，会明确恢复 Visitor 集合；它与“登录用户权限变化时保留程序已有授权”的规则不同。“切换 Admin”测试命名等级接口，不是所有操作的默认前置条件。
+
+建议分别使用 Root/System、Admin、Visitor、Custom 登录账户测试。Admin 没有 SR/SW，Visitor 没有 CS/NV/SV/SR/SW，这些不可获得的位应直接失败，不应出现无效的批准弹窗。Custom 按登录用户的实际集合判断，不按枚举值比较。受保护的输入法私有数据、只读锚点、原始磁盘设备和其他用户的 settings.json 不能通过这些通用申请绕过。
+
+## 实际应用复测
+
+每次从桌面/启动器打开一个新的普通应用，从 Visitor 基线开始。共享图标和可选设置可能先申请 NV/CS；拒绝可选内容后应用仍应保留主界面。SDK 对自动加载每个缺失位最多申请一次，刷新/绘制不重复弹窗；用户明确再次打开、保存或提交命令可重试。
+
+| 应用 / 构建目标 | 需要访问的内容 | 申请与拒绝后的行为 |
+| --- | --- | --- |
+| texter | 选中文件及保存目标 | 按路径申请 NV、CS 或 SR/SW；拒绝打开保留原文档，拒绝保存保留未保存标志及磁盘原文件。 |
+| picturer | 选中图片、同目录列表、共享图标 | 打开及上一张/下一张先授权，再释放旧图片；拒绝保留原图片。只有 SR 时可读指定图片，SV 负责系统目录列表。 |
+| space-paint | 图片输入、输出及同目录临时文件 | 先授权再打开或保存；拒绝保留画布、历史和未保存标志。原有临时文件/替换恢复逻辑继续处理存储错误。 |
+| xarchive（GUI/CLI） | 归档输入、源目录、输出及解压目录 | GUI 明确操作先申请，底层 SDK 检查递归中的真实路径；拒绝显示错误，不发布未完成的归档。递归提取遇到中途错误时可能保留已完成的输出，不能把错误报告成全部成功。 |
+| alarmclock | `/users/<当前用户>/alarmclock.dat`、音频设备 | 用户数据需要 NV，播放沿用音频服务校验；读取未获准时不以空列表覆盖旧闹钟；编辑/删除/切换前重试授权，保存失败回滚列表，秒表仍可使用。 |
+| snippingtool | 当前用户桌面及截图文件 | 输出需要 NV；拒绝后提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
+| calendar、calc | 可选语言设置 | CS 被拒绝时使用默认语言，计算和日历逻辑不依赖文件授权。 |
+| xjver、animation-demo、highlight-demo | 可选语言、共享图标/图片 | 图片通过 SDK 按路径申请 NV；拒绝不终止文字/动画主功能。 |
+| audio-demo、mp3-decode | 音频设备和指定音频文件 | 音频文件按路径申请；全局设备设置按需申请 CS，普通流音量使用原服务接口。拒绝返回 EACCES，停止本次操作并显示错误。 |
+| browser、httpget、chat、nut | DNS 节点、CA 证书及包安装目录 | DNS 改用 SDK 文件入口申请 NV；CA 路径正常分类，拒绝按原网络/TLS错误路径退出本次操作，不能退回不校验证书。新导航/命令可重试；nut 在下载前申请目标写入，拒绝取消安装。browser 当前只支持 HTTP/HTTPS，没有本地 file:// 打开功能。 |
+| busyterm | PTY、用户目录、BusyBox ELF 及其库 | 使用 SDK 申请 NV；拒绝时终端初始化/命令失败，不借助内核身份。fork/exec 子进程继承已获权限。 |
+| shell | 当前目录、命令文件、编辑/复制目标 | 每次明确提交命令可重试；SDK 统一检查列举、读写、创建和删除；编辑拒绝时不清空原缓冲。控制台启动器只对固定 shell ELF 有只读加载例外，不给任意文件授权。 |
+| fmanager | 目录、复制/移动/删除目标 | 目录访问拒绝保留原列表；递归复制/删除先预查授权，再执行；失败显示错误，不误报成功或剪切已完成。每次实际 I/O 仍由 VFS 重查。 |
+| ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 可选读取拒绝使用默认值；保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。网络写入拒绝显示错误并停止该操作。 |
+| desktop、dock、login、launcher、elfrun、taskmgr、netcfg | 用户目录、图标、首选项、启动目标、运行状态 | SDK 共享入口申请；正常桌面链按已有规则继承登录身份。直接通过普通 XAPI 启动它们仍是 Visitor，拒绝对应资源时使用默认界面或显示错误；启动器电源操作按需申请 CS，拒绝保持界面并显示错误。 |
+| inmeth_pinyin、pinyin settings | 同一 `/apps/xingji-pinyin/` 中两个 ELF、输入法服务 | 两个 ELF 同应用目录；词库已编入程序，配置/学习使用原服务 API 的身份校验和错误返回，不能用 NV 绕过私有存储。 |
+| filedlg | 目录元数据、固定共享界面资源 | 仅由 xapi_FileDialog 启动的服务拥有浏览例外；关闭 SDK 自动申请，避免浏览时替调用者申请 CS/NV。结果路径不附带数据权限。 |
+| init、cp537、fbtest、sigtest、posixdemo、libctest、msgtest、bcms-sp、ccompat-demo、xmlviewer 及 StardustUI 示例 | 各自测试/样例用到的文件、设备或图像 | 已核对文件入口；链接本 SDK 的文件和图像调用统一受控，拒绝走各程序的失败返回。未安装的构建目标不会因本次核对自动加入系统镜像。 |
+| installer | 系统安装入口和目标存储 | 安装使用专用内核安装服务，普通 VFS 文件权限不代替该服务的授权。启动安装或写入引导修复前单独申请 Admin 级别，内核同时检查该权限集合；拒绝不启动写盘任务。真实安装/修复流程需另做测试。 |
+| dyn-hello 与 Linux/POSIX 外部软件 | 外部 ELF、依赖、数据 | 外部二进制不链接原生 SDK，不能保证自行弹原生申请框；沿用父进程已获权限并由 VFS 检查，拒绝返回系统调用错误。此项不宣称完成所有第三方包的运行兼容验证。 |
+
+共享 TTF 字体由内核在启动时初始化，普通文字绘制无需应用重新读取字体；应用主动读取 `/system/resources/font/*` 仍需要 NV。共享资源不放宽为默认可读，且没有为应用整体提升 Admin。
+
+## 开发接口与回归
+
+公开新增的路径接口：
+
+```c
+int64_t xapi_QueryFileAccess(const char *path, uint64_t access);
+int64_t xapi_RequestFileAccess(const char *path, uint64_t access);
+```
+
+`Query` 不弹窗、不授予权限、不创建或截断文件；返回 0、正的缺失位掩码或负 errno。`Request` 只申请这次操作缺少的位，弹窗同时显示可执行文件、PID/PPID/TID、所属用户、目标权限以及解析后的目标路径。确认后再次查询路径，防止等待期间路径变化。返回值同 `Query`，未授权时调用方必须停止本次 I/O。
+
+访问标志在 `file_access.h`：`XFA_READ`、`XFA_WRITE`、`XFA_LIST`、`XFA_STAT`、`XFA_CREATE`、`XFA_REMOVE`、`XFA_NOFOLLOW`、`XFA_EXCLUSIVE`、`XFA_EXPORT`（跨类别移动目录时按数据读取申请，系统目录需要 SR）。创建必须带 WRITE。`CREATE|EXCLUSIVE` 对已有目标返回 EEXIST。系统文件的 STAT 需要 SV，读取数据需要 SR，两者互不替代。
+
+应用明确操作可调用 `xj380_ensure_file_access(path, flags)`：成功返回 0；拒绝/错误返回 -1 并设置 errno，不执行 I/O。后台加载用 `xj380_auto_file_access`，每个进程每个缺失位只自动询问一次；新 PID/exec 有独立状态。`xj380_reset_permission_prompts()` 仅在新的明确操作边界使用。固定文件选择服务关闭自动询问，保留自身元数据浏览能力。
+
+SDK 覆盖原生 POSIX open/stat/目录与常用写入操作、XAPI 文件及图片入口。非 AT_FDCWD 的相对 `*at`、已有 FD 的操作和第三方直接系统调用仍由内核强制检查，不擅自把相对路径当成 CWD 来申请；现有原生应用没有这种相对 dirfd 文件操作。申请和 I/O 之间仍可能有普通文件系统竞态，实际 VFS 检查始终是最终授权边界。
+
+```sh
+python3 -m unittest discover -s tests -p test_permissions.py
+python3 -m unittest discover -s tests -p test_permission_clients.py
+python3 -m unittest discover -s tests -p test_picturer.py
+python3 -m unittest discover -s tests -p test_space_paint.py
+python3 -m unittest discover -s tests -p test_fmanager_refresh.py
+python3 -m unittest discover -s tests -p test_process_launch.py
+python3 -m unittest discover -s tests -p test_image_layout.py
+python3 tools/gen_ninja.py --out build.ninja
+ninja -f build.ninja all
+```
+
+主机测试执行真实权限引擎、SDK 和应用操作函数，覆盖路径分类、别名/硬链接、FIFO、混合批准、拒绝不截断、重试、并发刷新去重、旧权限保留及文档/画布/图片状态。图层置顶、鼠标点击、文件选择和真实应用交互须另外在 QEMU 中复测；构建通过不等于所有图形/网络/音频路径都已运行验证。
+
+专用 QEMU 探针为 `tests/visitor_permissions_runtime_probe.cpp`，只用于带固定测试账号和数据的可丢弃镜像，不安装进正式镜像。它验证拒绝不截断、后台不重复申请、选择路径不授予读取、SR/SV/SW 分离、SW 只写 FILE 流、登录权限降低后保留旧授权、新 Visitor 子进程以及 fork/exec 继承。账号和文件夹具、批准/拒绝的顺序写在源文件开头。
+
+本次新增内核 XAPI 编号 7500/7501；更新已有安装时须同时更新内核、静态链接 SDK 的应用和新路径资源，只复制测试 ELF 无法获得新接口。
+
+## 本次验证记录
+
+- 主机回归覆盖权限引擎、SDK、文件选择通道、进程启动、输入法、编辑器/画图/看图/文件管理器拒绝处理、安装服务授权边界，以及 XAPI 错误码和全局设置申请。
+- 隔离文件系统基线的 `ninja all` 通过；提交前又在合入 ext4 的当前工作区重新生成构建图并运行 `ninja all`，全部通过。创建路径及原生重命名授权测试也已通过。
+- QEMU 专用探针 42 项断言通过，末行为 `VISITOR_PROBE COMPLETE failures=0 mask=105`。另外实测了 demo 的 NV/SR 拒绝后重试、文件选择不授权、两个进程的 FIFO 弹窗和报告导出。
+- 对所有原生应用完成了源码路径核对与构建检查，未逐项实际运行所有网络、音频和安装/修复流程。第三方二进制的运行限制见前表。

@@ -224,7 +224,7 @@ static int xnetdb_query_dnsfs_text(const char *hostname, const char *prefix, cha
         return EAI_NONAME;
     }
 
-    int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)dnsfs_path, 0, 0, 0, 0, 0);
+    int fd = open(dnsfs_path, O_RDONLY);
     if (fd < 0) {
         return EAI_FAIL;
     }

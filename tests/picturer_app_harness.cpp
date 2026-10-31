@@ -6,6 +6,13 @@
 #include "../user/picturer/picturer.cpp"
 
 struct StopViewer {};
+static bool mock_permission_denied;
+extern "C" int xj380_ensure_file_access(const char *, uint64_t)
+{
+    if (!mock_permission_denied) return 0;
+    errno = EACCES;
+    return -1;
+}
 static bool mock_stop;
 static UINT64 mock_now = 1000000000ULL;
 static int mock_loads, mock_headers, mock_uploads, mock_dialogs;
@@ -143,6 +150,15 @@ int main(int argc, char **argv)
     load_requested_image();
     assert(g_image && g_file_index == 2);
     std::string old_path = g_path;
+    auto old_image = g_image;
+    int old_index = g_file_index;
+    mock_permission_denied = true;
+    request_open((directory + "/1.png").c_str());
+    assert(g_image == old_image && g_path == old_path && !g_load_requested);
+    execute_command(CommandNext);
+    assert(g_image == old_image && g_path == old_path && g_file_index == old_index && !g_load_requested);
+    assert(strstr(g_status, "kept"));
+    mock_permission_denied = false;
     mock_dialog_path.clear();
     execute_command(CommandOpen);
     assert(old_path == g_path && g_image && !g_load_requested);

@@ -216,6 +216,9 @@ static CtrlmenuAppEntry g_ctrlmenu_apps[] = {
     {(char *)"计算器", (char *)"Calculator", (char *)"基础计算工具", (char *)"Basic calculator",
      (char *)"/apps/builtin/calc/calc.elf", (char *)"file",
      CM_APP_FAVORITE, 0},
+    {(char *)"权限测试", (char *)"Permission Demo", (char *)"测试权限申请、拒绝与文件读写",
+     (char *)"Test permissions, consent and file access", (char *)"/apps/permission-demo/permission-demo.elf",
+     (char *)"gear", CM_APP_DEV, 0},
     {(char *)"文本编辑器", (char *)"Text Editor", (char *)"编辑文本和配置文件",
      (char *)"Edit text and configuration files", (char *)"/apps/builtin/texter/texter.elf", (char *)"markdown",
      CM_APP_FAVORITE | CM_APP_CREATE | CM_APP_DEV, 0},
@@ -850,6 +853,13 @@ static bool cm_json_load()
     make_settings_path(path, sizeof(path));
     size_t text_length = 0;
     char *text = cm_read_file(path, &text_length);
+    if (!text && errno != ENOENT)
+    {
+        // Never turn an unread settings file into writable defaults. A later
+        // grant must reload it before changing any key.
+        g_json_settings_loaded = false;
+        return false;
+    }
 
     bool json_needs_save = false;
     if (text != NULL)
@@ -1066,6 +1076,7 @@ static bool cm_json_save()
         return false;
     }
 
+    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return false;
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0)
     {
@@ -1089,6 +1100,23 @@ static bool cm_json_save()
     if (close(fd) != 0) success = false;
     free(text);
     return success;
+}
+
+static bool cm_prepare_settings_write()
+{
+    char path[256];
+    make_settings_path(path, sizeof(path));
+    if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0)
+    {
+        xapi_SendAppMessage("设置 / Settings", "未获得设置权限，修改未保存 / Settings access denied; changes were not saved");
+        return false;
+    }
+    return cm_json_load();
+}
+
+static void cm_settings_save_failed()
+{
+    xapi_SendAppMessage("设置 / Settings", "设置保存失败，原值已保留 / Save failed; the previous value was kept");
 }
 
 static int cm_json_ensure_setting(const char *name)
@@ -1124,22 +1152,26 @@ bool read_settings_bool(const char *name, bool default_value)
 
 void change_settings_bool(const char *name, bool value)
 {
+    if (!cm_prepare_settings_write()) return;
     int index = cm_json_ensure_setting(name);
     if (index < 0) return;
+    CmJsonSetting previous = g_json_settings[index];
     g_json_settings[index].type = CM_JSON_BOOL;
     g_json_settings[index].bool_value = value;
-    cm_json_save();
+    if (!cm_json_save()) { g_json_settings[index] = previous; cm_settings_save_failed(); }
 }
 
 static void cm_json_set_string(const char *name, const char *value)
 {
+    if (!cm_prepare_settings_write()) return;
     int index = cm_json_ensure_setting(name);
     if (index < 0) return;
+    CmJsonSetting previous = g_json_settings[index];
     g_json_settings[index].type = CM_JSON_STRING;
     memset(g_json_settings[index].string_value, 0, sizeof(g_json_settings[index].string_value));
     strncpy(g_json_settings[index].string_value, value != NULL ? value : "",
             sizeof(g_json_settings[index].string_value) - 1);
-    cm_json_save();
+    if (!cm_json_save()) { g_json_settings[index] = previous; cm_settings_save_failed(); }
 }
 
 static double cm_json_get_number(const char *name, double default_value)
@@ -1152,13 +1184,18 @@ static double cm_json_get_number(const char *name, double default_value)
     return atoi(setting->string_value);
 }
 
-static void cm_json_set_number(const char *name, double value)
+static bool cm_json_set_number(const char *name, double value)
 {
+    if (!cm_prepare_settings_write()) return false;
     int index = cm_json_ensure_setting(name);
-    if (index < 0) return;
+    if (index < 0) return false;
+    CmJsonSetting previous = g_json_settings[index];
     g_json_settings[index].type = CM_JSON_NUMBER;
     g_json_settings[index].number_value = value;
-    cm_json_save();
+    if (cm_json_save()) return true;
+    g_json_settings[index] = previous;
+    cm_settings_save_failed();
+    return false;
 }
 
 void change_settings_number(const char *name, int value)
@@ -1251,7 +1288,7 @@ int read_settings_language()
 void change_settings_language(int language)
 {
     int normalized = xj380_normalize_language(language);
-    cm_json_set_number("language", normalized);
+    if (!cm_json_set_number("language", normalized)) return;
     g_ctrlmenu_language = normalized;
     draw_background();
 }

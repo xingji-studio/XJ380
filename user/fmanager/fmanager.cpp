@@ -514,6 +514,11 @@ static void fm_new_folder()
             fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("路径太长或名称无效。", "The path is too long or invalid."));
             return;
         }
+        if (xj380_ensure_file_access(folder_path, XFA_WRITE | XFA_CREATE) < 0)
+        {
+            fm_show_error(fm_tr("新建失败", "Create failed"), fm_tr("写入权限被拒绝。", "Write permission denied."));
+            return;
+        }
         if (fm_path_exists(folder_path)) continue;
 
         INT64 ret = (INT64)xapi_Mkdir(folder_path);
@@ -535,6 +540,34 @@ static void fm_new_folder()
     }
 
     fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("可用的默认文件夹名称已用完。", "No default folder name is available."));
+}
+
+static INT64 fm_authorize_tree(const char *source, const char *destination, bool removing, unsigned depth = 0)
+{
+    if (depth >= 64) return -ELOOP;
+    if (xj380_ensure_file_access(source, XFA_STAT | (removing ? XFA_REMOVE : XFA_READ)) < 0) return -errno;
+    if (destination && xj380_ensure_file_access(destination, XFA_WRITE | XFA_CREATE) < 0) return -errno;
+    struct stat st;
+    if (stat(source, &st) < 0) return -errno;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (xj380_ensure_file_access(source, XFA_LIST) < 0) return -errno;
+    DirNode *entries = NULL;
+    int32_t count = 0;
+    xapi_SearchFile((char *)source, &count, &entries);
+    if (count < 0) return count;
+    if (count && !entries) return -ENOMEM;
+    INT64 result = 0;
+    for (int32_t i = 0; i < count && result == 0; ++i)
+    {
+        if (!strcmp(entries[i].filename, ".") || !strcmp(entries[i].filename, "..")) continue;
+        char child_source[1024], child_destination[1024];
+        if (!fm_join_path_checked(child_source, sizeof(child_source), source, entries[i].filename) ||
+            (destination && !fm_join_path_checked(child_destination, sizeof(child_destination), destination,
+                                                  entries[i].filename))) result = -ENAMETOOLONG;
+        else result = fm_authorize_tree(child_source, destination ? child_destination : NULL, removing, depth + 1);
+    }
+    xapi_SearchFile_freem(entries, count);
+    return result;
 }
 
 static INT64 fm_copy_file(const char *src, const char *dst, UINT64 *done, UINT64 total)
@@ -702,6 +735,7 @@ void fm_paste_clipboard()
 
 void fm_receive_paste(UINT64 paste_id)
 {
+    xj380_reset_permission_prompts(); // A fresh explicit transfer can retry a refusal.
     XClipInfo info;
     XClipU64  bytes = 0;
     INT64     ret   = (INT64)xapi_GetPasteInfo(paste_id, &info);
@@ -741,6 +775,8 @@ void fm_receive_paste(UINT64 paste_id)
     }
     free(files);
     struct stat source_stat;
+    if (ret >= 0 && (xj380_ensure_file_access(source, XFA_STAT | (cut ? XFA_REMOVE : XFA_READ)) < 0 ||
+                     xj380_ensure_file_access(destination, XFA_WRITE | XFA_CREATE) < 0)) ret = -errno;
     if (ret >= 0 && stat(source, &source_stat) < 0) ret = -errno;
     if (ret >= 0 &&
         (!strcmp(source, destination) || (S_ISDIR(source_stat.st_mode) && fm_is_path_prefix(current_path, source))))
@@ -753,6 +789,15 @@ void fm_receive_paste(UINT64 paste_id)
         if (cut) ret = (INT64)xapi_RenameFile(source, destination);
         if (!cut || ret == -EXDEV)
         {
+            ret = fm_authorize_tree(source, destination, false);
+            if (ret >= 0 && cut) ret = fm_authorize_tree(source, NULL, true);
+            if (ret < 0)
+            {
+                xapi_FinishPaste(paste_id, 0);
+                fm_show_error(fm_tr("粘贴已取消", "Paste cancelled"),
+                              fm_tr("未获得所需权限，文件未复制或删除。", "Permission denied; files were not copied or deleted."));
+                return;
+            }
             UINT64 total = fm_tree_size(source), done = 0;
             fm_show_progress(cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), source, 0, total);
             ret = fm_copy_tree(source, destination, &done, total);
@@ -816,7 +861,8 @@ void process_crl(int CRLid, UINT64 data)
         char filepath[1024];
         if (!fm_make_selected_path(filepath, sizeof(filepath), &selected_file)) return;
 
-        INT64 ret = fm_delete_tree(filepath);
+        INT64 ret = fm_authorize_tree(filepath, NULL, true);
+        if (ret >= 0) ret = fm_delete_tree(filepath);
         if (ret < 0)
         {
             char detail[256];
@@ -837,6 +883,7 @@ void process_crl(int CRLid, UINT64 data)
 
 void fm_finish_inline_rename()
 {
+    xj380_reset_permission_prompts(); // A fresh explicit transfer can retry a refusal.
     if (!g_inline_rename_active || g_inline_rename_box == 0) return;
 
     char new_name[XAPI_TEXT_INPUT_BOX_BUFFER_SIZE];
@@ -873,6 +920,12 @@ void fm_finish_inline_rename()
         return;
     }
 
+    if (xj380_ensure_file_access(old_path, XFA_REMOVE) < 0 ||
+        xj380_ensure_file_access(new_path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        fm_show_error(fm_tr("重命名已取消", "Rename cancelled"), fm_tr("写入权限被拒绝。", "Write permission denied."));
+        return;
+    }
     INT64 ret = (INT64)xapi_RenameFile(old_path, new_path);
     fm_cancel_inline_rename();
     if (ret < 0)

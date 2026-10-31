@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xpermissions.h>
 #include <xj380_i18n.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -349,6 +350,10 @@ static void dialog_message(UINT64 type, UINT64 hData, UINT64 lData)
 static int filedlg_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
+    // The kernel gives this service metadata browsing, never user data rights.
+    // Optional locale reads must not turn a file-selection operation into an
+    // unrelated permission request on behalf of its caller.
+    xj380_set_automatic_permissions(false);
 
     // Only xapi_FileDialog supplies a private result endpoint. Running this
     // executable directly gives it ordinary Visitor access and no result file.

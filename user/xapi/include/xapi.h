@@ -26,3 +26,5 @@
 #include "xaudio_player.h"
 
 #include "xmp3.h"
+
+#include "xpermissions.h"

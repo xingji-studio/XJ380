@@ -17,10 +17,24 @@ char *editor_read_file(char *filename)
         strcat(full_path, filename);
     }
 
+    if (xj380_ensure_file_access(full_path, XFA_READ) < 0)
+    {
+        if (errno == ENOENT && xj380_ensure_file_access(full_path, XFA_WRITE | XFA_CREATE) == 0)
+        {
+            // A new document has no data to read. Check its creation rights
+            // before replacing the current editor buffer with an empty one.
+            editor_buffer[0] = '\0';
+            editor_cursor = 0;
+            return editor_buffer;
+        }
+        print_to_console(shell_tr("编辑器：读取权限被拒绝，原内容已保留", "Editor: read denied; the current text was kept"));
+        return NULL;
+    }
     int ret = xapi_ReadFile(full_path, editor_buffer, sizeof(editor_buffer) - 1, 0);
     if (ret < 0)
     {
-        editor_buffer[0] = '\0';
+        print_to_console(shell_tr("编辑器：读取失败，原内容已保留", "Editor: read failed; the current text was kept"));
+        return NULL;
     }
     else
     {
@@ -43,6 +57,11 @@ void editor_save_file(char *filename, char *content)
         strcat(full_path, filename);
     }
 
+    if (xj380_ensure_file_access(full_path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        print_to_console(shell_tr("编辑器：保存权限被拒绝，修改仍保留", "Editor: save denied; edits were kept"));
+        return;
+    }
     int ret = xapi_WriteFile(full_path, content, strlen(content), 0);
     if (ret < 0)
     {
@@ -145,6 +164,7 @@ void text_editor(char *filename)
     }
 
     char *content     = editor_read_file(filename);
+    if (!content) return;
     int   total_lines = editor_count_lines(content);
 
     char welcome_msg[256];

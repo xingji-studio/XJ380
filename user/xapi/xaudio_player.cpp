@@ -4,6 +4,7 @@
 #include "include/string.h"
 #include "include/unistd.h"
 #include "include/errno.h"
+#include "include/xtuiapi.h"
 #include "include/sys/mman.h"
 
 #include "include/xmp3.h"
@@ -288,6 +289,8 @@ extern "C" XAudioResult xapi_AudioPlayerOpen(const char *path, XAudioPlayer *id)
 {
     if (!path || !id) return -EINVAL;
     if (!same_process()) return -EOPNOTSUPP;
+    INT64 access = xapi_RequestFileAccess(path, XFA_READ);
+    if (access != 0) return access > 0 ? -EACCES : access;
     Player *p = (Player *)calloc(1, sizeof(Player));
     if (!p) return -ENOMEM;
     p->fd = -1;

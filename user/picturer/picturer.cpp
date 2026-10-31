@@ -366,6 +366,11 @@ static void request_open(const char *path)
         set_status(viewer_tr("路径过长或无效", "The path is too long or invalid"));
         return;
     }
+    if (xj380_ensure_file_access(absolute, XFA_READ) < 0)
+    {
+        set_status(viewer_tr("未获得读取权限，原图片已保留", "Read permission denied; the current image was kept"));
+        return;
+    }
     picturer_copy_path(g_path, sizeof(g_path), absolute);
     g_scan_requested = g_load_requested = true;
     g_image_drag = g_slider_drag = false;
@@ -392,13 +397,24 @@ static void load_requested_image()
     invalidate_view();
     redraw();
 
-    struct stat st;
+    // Reading a known system file needs SR alone. Obtain the byte limit from
+    // the readable descriptor rather than requiring SV just for stat().
+    off_t file_size = -1;
+    if (picturer_image_path(g_path))
+    {
+        int fd = open(g_path, O_RDONLY);
+        if (fd >= 0)
+        {
+            file_size = lseek(fd, 0, SEEK_END);
+            close(fd);
+        }
+    }
     UINT32 width = 0, height = 0;
     if (!picturer_image_path(g_path))
         set_status(viewer_tr("支持 PNG、JPEG 和 BMP 图片", "Supported images: PNG, JPEG and BMP"));
-    else if (stat(g_path, &st) < 0 || !S_ISREG(st.st_mode))
+    else if (file_size < 0)
         set_status(viewer_tr("图片不存在或无法读取", "The image is missing or unreadable"));
-    else if (st.st_size <= 0 || (UINT64)st.st_size > FILE_BYTE_LIMIT)
+    else if (file_size == 0 || (UINT64)file_size > FILE_BYTE_LIMIT)
         set_status(viewer_tr("图片文件为空或超过 64 MiB", "The image file is empty or exceeds 64 MiB"));
     else
     {
@@ -408,7 +424,7 @@ static void load_requested_image()
         bool have_stats = xapi_GetSystemStats(&stats) == 0;
         // Loading temporarily holds a decoded image plus a kernel output copy,
         // in addition to the application's cache and the compressed input.
-        UINT64 required = bytes <= IMAGE_BYTE_LIMIT ? bytes * 3 + (UINT64)st.st_size + 16 * 1024 * 1024 : 0;
+        UINT64 required = bytes <= IMAGE_BYTE_LIMIT ? bytes * 3 + (UINT64)file_size + 16 * 1024 * 1024 : 0;
         if (!width || !height)
             set_status(viewer_tr("图片损坏或格式不受支持", "The image is corrupt or unsupported"));
         else if (width > 32768 || height > 32768 || bytes > IMAGE_BYTE_LIMIT)
@@ -479,9 +495,14 @@ static void execute_command(PicturerCommand command)
             char path[PATH_CAPACITY];
             if (picturer_join_path(path, sizeof(path), g_directory, g_files[next]))
             {
-                g_file_index = next;
-                picturer_copy_path(g_path, sizeof(g_path), path);
-                g_load_requested = true;
+                if (xj380_ensure_file_access(path, XFA_READ) < 0)
+                    set_status(viewer_tr("无法读取图片，原图片已保留", "Cannot read image; the current image was kept"));
+                else
+                {
+                    g_file_index = next;
+                    picturer_copy_path(g_path, sizeof(g_path), path);
+                    g_load_requested = true;
+                }
             }
         }
     }

@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
+static bool permission_denied;
+extern "C" long long xapi_RequestFileAccess(const char *, unsigned long long) { return permission_denied ? 8 : 0; }
 extern "C" unsigned long long enter_syscall(unsigned long long op, unsigned long long a,
     unsigned long long b, unsigned long long c, unsigned long long d, unsigned long long e, unsigned long long f)
 {
@@ -20,6 +22,9 @@ int main(int argc, char **argv)
     fseek(file, 0, SEEK_END); long bytes = ftell(file); rewind(file);
     std::vector<unsigned char> input(bytes); assert(fread(input.data(), 1, bytes, file) == (size_t)bytes); fclose(file);
     XMp3Handle a, b;
+    permission_denied = true;
+    assert(xapi_Mp3DecoderOpenFile(argv[1], &a) == -EACCES);
+    permission_denied = false;
     assert(xapi_Mp3DecoderOpenFile(argv[1], &a) == 0);
     assert(xapi_Mp3DecoderOpenMemory(input.data(), input.size(), 0, &b) == 0);
     // Copy mode owns its input; changing the original cannot change PCM.

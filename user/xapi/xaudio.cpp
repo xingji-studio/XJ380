@@ -1,5 +1,7 @@
 #include "include/xaudio.h"
 #include "include/libsys.h"
+#include "include/xtuiapi.h"
+#include "include/errno.h"
 
 static XAudioResult call(XAudioU64 op, XAudioU64 a = 0, XAudioU64 b = 0, XAudioU64 c = 0, XAudioU64 d = 0)
 {
@@ -68,5 +70,8 @@ extern "C" XAudioResult xapi_AudioGetDeviceSettings(XAudioU64 device, XAudioDevi
 
 extern "C" XAudioResult xapi_AudioSetDeviceSettings(const XAudioDeviceSettings *settings)
 {
+    if (!settings) return -EINVAL;
+    int result = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+    if (result != 0) return result > 0 ? -EACCES : result;
     return call(XAUDIO_OP_SET_SETTINGS, (XAudioU64)settings);
 }

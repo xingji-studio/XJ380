@@ -304,6 +304,16 @@ static ENTRIES: &[StaticEntry] = &[
         keywords: b"calc calculator jisuanqi",
     },
     StaticEntry {
+        title_zh: b"\xe6\x9d\x83\xe9\x99\x90\xe6\xb5\x8b\xe8\xaf\x95\0",
+        title_en: b"Permission Demo\0",
+        subtitle_zh: b"Visitor / R W CS NV SV SR SW\0",
+        subtitle_en: b"Test file access, consent, denial and process inheritance\0",
+        kind: EntryKind::App,
+        path: b"/apps/permission-demo/permission-demo.elf",
+        arg: b"",
+        keywords: b"permission permissions demo visitor test quanxian ceshi",
+    },
+    StaticEntry {
         title_zh: b"\xe9\x97\xb9\xe9\x92\x9f\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
         title_en: b"Clock & Stopwatch\0",
         subtitle_zh: b"\xe9\x97\xe9\x92\x9f\xe3\x80\x81\xe9\x87\x8d\xe5\xa4\x8d\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
@@ -1511,8 +1521,18 @@ fn run_selected() {
         let item = STATE.results[STATE.selected];
         let power_action = power_action_for_item(item);
         if power_action != 0 {
-            xapi_PowerAction(power_action);
-            close_launcher();
+            if (xapi_PowerAction(power_action) as i64) < 0 {
+                copy_bytes(
+                    &mut STATE.status,
+                    tr_bytes(
+                        b"\xe6\x9d\x83\xe9\x99\x90\xe8\xa2\xab\xe6\x8b\x92\xe7\xbb\x9d\xe6\x88\x96\xe7\x94\xb5\xe6\xba\x90\xe6\x93\x8d\xe4\xbd\x9c\xe5\xa4\xb1\xe8\xb4\xa5",
+                        b"Permission denied or power action failed",
+                    ),
+                );
+                STATE.redraw = true;
+            } else {
+                close_launcher();
+            }
             return;
         }
 

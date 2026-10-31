@@ -10,6 +10,7 @@
 #include <atomic>
 #include <initializer_list>
 #include "../include/user/permission_types.h"
+#include "../include/user/file_access.h"
 
 struct UserInfo
 {
@@ -56,9 +57,10 @@ using vfs_node_t = Node *;
 enum { file_dir = 2, file_block = 4, file_symlink = 16, file_pipe = 256, file_socket = 512,
        file_stream = 8, file_ptmx = 2048, file_pts = 4096 };
 enum { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT, IME_FILE_LOOKUP,
-       IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE };
+       IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE, IME_FILE_EXPORT };
 static Node *rootdir;
 static Node *alias_parent;
+static Node *query_nodes[32];
 static thread_local tcb_t active_task;
 static thread_local int locked;
 static tcb_t get_current_task() { return active_task; }
@@ -72,8 +74,11 @@ static void scheduler_sleep_ns(uint64_t) { assert(!locked); std::this_thread::sl
 static Node *vfs_open(const char *path)
 {
     assert(!locked);
-    return alias_parent && strcmp(path, "/alias") == 0 ? alias_parent : nullptr;
+    if (alias_parent && strcmp(path, "/alias") == 0) return alias_parent;
+    for (Node *node : query_nodes) if (node && !strcmp(node->path, path)) return node;
+    return nullptr;
 }
+static Node *vfs_open_no_follow(const char *path) { return vfs_open(path); }
 static int closed_nodes;
 static int vfs_close(Node *) { assert(!locked); ++closed_nodes; return 0; }
 static char *vfs_cwd_path_build(char *path)
@@ -96,6 +101,10 @@ static bool user_session_is_ready() { return session_ready; }
 struct page_directory_t {};
 #include "permissions_api.inc"
 #include "permissions_launch.inc"
+static bool ime_vfs_requirements(Node *node, const char *path, int operation, uint8_t *required)
+{
+    return permissions_file_requirements(node, path, operation, required);
+}
 static void *checked_calloc(size_t n, size_t size) { assert(!locked); return calloc(n, size); }
 static void checked_free(void *p) { assert(!locked); free(p); }
 #define calloc checked_calloc
@@ -425,9 +434,84 @@ static void tests()
     assert(requests == nullptr && tail == nullptr && !permissions_modal_active());
 }
 
+static void test_path_preflights()
+{
+    process_control_block app;
+    thread_control_block task{&app};
+    active_task = &task;
+    custom(app.permission_user, XPERM_R | XPERM_W);
+    Node root{nullptr, file_dir, "/"};
+    Node own{&root, file_dir, "/apps/probe"};
+    Node ordinary{&own, 0, "/apps/probe/data.txt"};
+    Node system{&root, file_dir, "/system"};
+    Node protected_file{&system, 0, "/system/data.txt"};
+    Node resource{&root, 0, "/system/resources/icon/folder.png"};
+    Node settings{&root, 0, "/users/tester/settings.json"};
+    Node foreign{&root, 0, "/users/another/settings.json"};
+    Node hardlink{&own, 0, "/apps/probe/link", &protected_file};
+    Node directory_alias{&root, file_dir, "/system/real"};
+    Node *nodes[] = {&root, &own, &ordinary, &system, &protected_file, &resource, &settings, &foreign, &hardlink};
+    memcpy(query_nodes, nodes, sizeof(nodes));
+    rootdir = &root;
+    alias_parent = nullptr;
+    task.cwd = &own;
+    assert(permissions_query_file_access("data.txt", XFA_READ | XFA_WRITE) == 0);
+    assert(permissions_query_file_access("/system", XFA_LIST) == XPERM_SV);
+    assert(permissions_query_file_access("/system", XFA_READ | XFA_EXPORT) == XPERM_SR);
+    assert(permissions_query_file_access(protected_file.path, XFA_READ) == XPERM_SR);
+    assert(permissions_query_file_access(protected_file.path, XFA_WRITE) == XPERM_SW);
+    assert(permissions_query_file_access(protected_file.path, XFA_READ | XFA_STAT) == (XPERM_SR | XPERM_SV));
+    assert(permissions_query_file_access(resource.path, XFA_READ) == XPERM_NV);
+    assert(permissions_query_file_access(settings.path, XFA_READ | XFA_WRITE) == XPERM_CS);
+    assert(permissions_query_file_access(foreign.path, XFA_READ) == -EACCES);
+    assert(permissions_query_file_access(hardlink.path, XFA_READ) == XPERM_SR);
+    assert(permissions_query_file_access(hardlink.path, XFA_REMOVE) == 0);
+    assert(permissions_query_file_access("new/child.txt", XFA_WRITE | XFA_CREATE) == 0);
+    assert(permissions_query_file_access("/system/new/child.txt", XFA_WRITE | XFA_CREATE) == XPERM_SW);
+    assert(permissions_query_file_access("/system/new/child.txt", XFA_READ | XFA_WRITE | XFA_CREATE) ==
+           (XPERM_SR | XPERM_SW));
+    assert(permissions_query_file_access(ordinary.path, XFA_WRITE | XFA_CREATE | XFA_EXCLUSIVE) == -EEXIST);
+    assert(permissions_query_file_access("missing", XFA_READ) == -ENOENT);
+    assert(permissions_query_file_access("data.txt/child", XFA_WRITE | XFA_CREATE) == -ENOTDIR);
+    assert(permissions_query_file_access("data.txt", 0) == -EINVAL);
+    assert(permissions_query_file_access("data.txt", XFA_CREATE) == -EINVAL);
+    assert(permissions_query_file_access("data.txt", 256) == -EINVAL);
+    alias_parent = &directory_alias;
+    char resolved[128];
+    assert(permissions_query_file_access("/alias/new/child.txt", XFA_WRITE | XFA_CREATE,
+                                         resolved, sizeof(resolved)) == XPERM_SW);
+    assert(!strcmp(resolved, "/system/real/new/child.txt"));
+    alias_parent = nullptr;
+
+    custom(login_user, XPERM_NV); // Existing SR survives the session's lower ceiling.
+    custom(app.permission_user, XPERM_R | XPERM_W | XPERM_SR);
+    permissions_set_backend(true);
+    int answer = -999;
+    std::thread denied([&] { active_task = &task; answer = permissions_request_file_access(resource.path, XFA_READ); });
+    PermissionPrompt prompt = await_prompt();
+    assert(prompt.asking == XPERM_NV && !strcmp(prompt.resource, resource.path));
+    permissions_answer(prompt.token, false);
+    denied.join();
+    assert(answer == XPERM_NV && permissions_current_mask() == (96 | XPERM_SR));
+    // A caller may limit an automatic retry to previously unattempted bits.
+    assert(permissions_request_file_access(resource.path, XFA_READ, 0) == XPERM_NV);
+    assert(!permissions_modal_active());
+    std::thread approved([&] { active_task = &task; answer = permissions_request_file_access(resource.path, XFA_READ); });
+    prompt = await_prompt();
+    permissions_answer(prompt.token, true);
+    approved.join();
+    assert(answer == 0 && permissions_current_mask() == (96 | XPERM_SR | XPERM_NV));
+    assert(permissions_request_file_access(protected_file.path, XFA_WRITE) == XPERM_SW);
+    assert(!permissions_modal_active()); // Session has no SW; no impossible prompt.
+    permissions_set_backend(false);
+    memset(query_nodes, 0, sizeof(query_nodes));
+    rootdir = nullptr;
+}
+
 int main()
 {
     test_launch_credentials_and_picker();
     tests();
+    test_path_preflights();
     puts("permission origins, picker isolation, policy, FIFO, consent and lifecycle tests passed");
 }

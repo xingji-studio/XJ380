@@ -253,7 +253,7 @@ static int netcfg_open_file(const char *path)
     if (path == NULL) {
         return -1;
     }
-    return (int)enter_syscall(SYS_OPEN, (uint64_t)path, 0, 0, 0, 0, 0);
+    return open(path, O_RDONLY);
 }
 
 static int netcfg_read_text_file(const char *path, char *buffer, size_t size)
@@ -444,6 +444,7 @@ static void netcfg_render_window(void)
 
 static void netcfg_apply_command(void)
 {
+    xj380_reset_permission_prompts(); // A fresh user command may retry a denial.
     static char ipv4_path[] = "/run/NetworkManager/ipv4";
 
     char command[sizeof(g_input)];

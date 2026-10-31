@@ -41,12 +41,15 @@ class SpacePaintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-space-paint-app-") as directory:
             tmp = Path(directory)
             (tmp / "xclipboard.h").write_text((ROOT / "include/xclipboard.h").read_text())
+            (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
+            (tmp / "xpermissions.h").write_bytes((ROOT / "user/xapi/include/xpermissions.h").read_bytes())
             messages = (ROOT / "user/xapi/include/libsys.h").read_text()
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
             keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
             (tmp / "x3api.h").write_text(r'''
 #pragma once
 #include <cstdint>
+#include "xpermissions.h"
 using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;

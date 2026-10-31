@@ -13,6 +13,8 @@ static XAudioDesc description;
 static uint64_t stream_id, accepted, peak, total;
 static uint32_t state, volume;
 static bool drained;
+static bool permission_denied;
+extern "C" long long xapi_RequestFileAccess(const char *, unsigned long long) { return permission_denied ? 8 : 0; }
 extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned long long a,
     unsigned long long b, unsigned long long c, unsigned long long d, unsigned long long e, unsigned long long f)
 {
@@ -75,6 +77,9 @@ int main(int argc, char **argv)
 {
     assert(argc == 3);
     XAudioPlayer player;
+    permission_denied = true;
+    assert(xapi_AudioPlayerOpen(argv[1], &player) == -EACCES);
+    permission_denied = false;
     assert(xapi_AudioPlayerOpen(argv[2], &player) < 0); // Malformed WAV is rejected before opening a stream.
     assert(xapi_AudioPlayerOpen(argv[1], &player) == 0);
     XAudioPlayerStatus status{}; status.size = sizeof(status); status.version = 1;

@@ -1,4 +1,5 @@
 #include "./include/xguiapi.h"
+#include "./include/xpermissions.h"
 #include "./include/libsys.h"
 
 // 4-1
@@ -15,6 +16,7 @@ extern "C" void xapi_CloseWindow(HDLE handle) {
 }
 
 extern "C" void xapi_SetIcon(HDLE handle, WSTR path) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_SET_ICON, handle, (UINT64)(path), 0, 0, 0, 0);
 }
 
@@ -128,6 +130,7 @@ extern "C" void xapi_DrawBMP(
 	UINT32	height,
 	WSTR    path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_BMP, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -139,6 +142,7 @@ extern "C" void xapi_DrawPNG(
 	UINT32	height,
 	WSTR  	path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_PNG, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -150,6 +154,7 @@ extern "C" void xapi_DrawPicture(
 	UINT32	height,
 	WSTR  	path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_PICTURE, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -159,6 +164,7 @@ extern "C" bool xapi_LoadPicture(
 	UINT32   height,
 	WSTR     path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return false;
 	return enter_syscall(XAPI_LOAD_PICTURE, (UINT64)(buffer), width, height, (UINT64)(path), 0, 0) != 0;
 }
 
@@ -167,6 +173,9 @@ extern "C" void xapi_GetPicSize(
 	UINT32	*height,
 	WSTR  	 path
 ) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_GET_PIC_SIZE, (UINT64)(width), (UINT64)(height), (UINT64)(path), 0, 0, 0);
 }
 

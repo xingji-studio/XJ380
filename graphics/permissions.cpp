@@ -83,17 +83,39 @@ void graphics_permissions_poll()
             size_t count = length - offset < columns ? length - offset : columns;
             memcpy(line, prompt.path + offset, count);
             line[count] = 0;
-            if (row == 2 && offset + count < length && count >= 3) memcpy(line + count - 3, "...", 3);
+            if (row == 2 && offset + count < length && count >= 3)
+            {
+                memcpy(line, "...", 3);
+                memcpy(line + 3, prompt.path + length - count + 3, count - 3);
+            }
             text(panel_x + 20, panel_y + 108 + row * 18, line);
         }
-        static const char *labels[] = {"R  Read ordinary files", "W  Write ordinary files", "CS Change settings",
+        if (prompt.resource[0])
+        {
+            text(panel_x + 20, panel_y + 166, "Requested file / directory:");
+            for (size_t row = 0; row < 2; ++row)
+            {
+                size_t offset = row * columns, length = strlen(prompt.resource);
+                if (offset >= length) break;
+                size_t count = length - offset < columns ? length - offset : columns;
+                memcpy(line, prompt.resource + offset, count);
+                line[count] = 0;
+                if (row == 1 && offset + count < length && count >= 3)
+                {
+                    memcpy(line, "...", 3);
+                    memcpy(line + 3, prompt.resource + length - count + 3, count - 3);
+                }
+                text(panel_x + 20, panel_y + 184 + row * 18, line);
+            }
+        }
+        static const char *labels[] = {"R  Read ordinary files", "W  Write ordinary files", "CS Access own settings",
             "NV Visit other directories", "SV Visit system directories", "SR Read system files", "SW Write system files"};
         for (unsigned i = 0; i < 7; ++i)
         {
             uint8_t bit = XPERM_R >> i;
             snprintf(line, sizeof(line), "%s  [%c -> %c] %s", labels[i], prompt.current & bit ? 'Y' : 'N',
                      (prompt.current | prompt.asking) & bit ? 'Y' : 'N', prompt.asking & bit ? "REQUESTING" : "");
-            text(panel_x + 20, panel_y + 174 + i * 23, line);
+            text(panel_x + 20, panel_y + 228 + i * 18, line);
         }
         draw_rect(sht_img, permission_ct_sheet_img, panel_x + 20, button_y, panel_x + panel_w / 2 - 10,
                   button_y + 34, {45, 112, 76, 255});

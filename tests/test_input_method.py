@@ -264,6 +264,7 @@ void ime_vfs_resolved_name(vfs_node_t, const char *);
 """)
             stub('user/permissions.h', '#pragma once\n#include <input_method.h>\n'
                  'inline bool permissions_file_access(vfs_node_t, const char *, int) { return true; }\n'
+                 'inline bool permissions_file_requirements(vfs_node_t, const char *, int, uint8_t *) { return true; }\n'
                  'inline bool permissions_dialog_metadata(vfs_node_t, int) { return false; }\n')
             stub('fs/vfs/vfs.h', r"""
 #pragma once

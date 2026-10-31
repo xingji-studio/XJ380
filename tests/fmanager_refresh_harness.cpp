@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "../include/user/file_access.h"
 
 using UINT64 = uint64_t;
 using INT64 = int64_t;
@@ -33,6 +34,15 @@ char current_path[1024] = "/", path_his[20][1024];
 int path_p, path_r, fmr_width = FMR_X, fmr_height = FMR_Y;
 HDLE handle = 1;
 static FmEventQueue events{};
+static bool permission_denied;
+static void xj380_reset_permission_prompts() {}
+static unsigned permission_errors;
+static int xj380_ensure_file_access(const char *, uint64_t)
+{
+    if (!permission_denied) return 0;
+    errno = EACCES;
+    return -1;
+}
 static int cached_language;
 static UINT64 double_click_timeout;
 static bool g_inline_rename_active;
@@ -66,7 +76,11 @@ void xapi_FinishPaste(UINT64, UINT64) {}
 void fm_receive_paste(UINT64) {}
 void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
-void fm_show_error(const char *, const char *) { assert(false && "Unexpected file-operation error"); }
+void fm_show_error(const char *, const char *)
+{
+    assert(permission_denied && "Unexpected file-operation error");
+    ++permission_errors;
+}
 static INT64 xj380_launch_desktop_entry(char *path, char **args)
 {
     launched_path = path;
@@ -335,5 +349,15 @@ int main()
         assert(launched_args.size() == 2 && launched_args[0] == launched_path);
         assert(launched_args[1] == std::string("/archive-tests/") + name);
     }
+
+    unsigned previous_count = file_count;
+    permission_denied = true;
+    strcpy(current_path, "/system");
+    fm_invalidate(FM_RELOAD | FM_LAYOUT);
+    fm_render_pending();
+    assert(!strcmp(current_path, "/archive-tests") && (unsigned)file_count == previous_count && permission_errors == 1);
+    fm_render_pending();
+    assert(permission_errors == 1); // A rejected reload must not prompt every frame.
+    permission_denied = false;
     puts("event_fifo=100000 paths=passed deferred_input=passed navigation=passed rename=passed");
 }

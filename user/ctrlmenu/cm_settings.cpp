@@ -296,7 +296,7 @@ void ctrlmenu_settings_prepare_data(bool reload)
     if (setting_cindex == 2)
     {
         memset(cached_network, 0, sizeof(cached_network));
-        int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)"/run/NetworkManager/status", 0, 0, 0, 0, 0);
+        int fd = open("/run/NetworkManager/status", O_RDONLY);
         cached_network_available = fd >= 0;
         if (fd >= 0) { read(fd, cached_network, sizeof(cached_network) - 1); close(fd); }
     }
@@ -781,11 +781,22 @@ static void cm_apply_device_settings()
 
 static bool cm_write_network_file(const char *path, const char *text)
 {
-    int fd = (int)enter_syscall(SYS_OPEN, (uint64_t)path, 2, 0, 0, 0, 0);
-    if (fd < 0) return false;
+    if (xj380_ensure_file_access(path, XFA_WRITE) < 0)
+    {
+        xapi_SendAppMessage("网络 / Network", "未获得写入权限，配置未应用 / Write access denied; configuration not applied");
+        return false;
+    }
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+    {
+        xapi_SendAppMessage("网络 / Network", "无法打开网络配置 / Cannot open network configuration");
+        return false;
+    }
     size_t n = strlen(text);
     int wrote = write(fd, (char *)text, (uint64_t)n);
     close(fd);
+    if (wrote != (int)n)
+        xapi_SendAppMessage("网络 / Network", "网络配置写入失败 / Network configuration write failed");
     return wrote == (int)n;
 }
 
@@ -880,7 +891,7 @@ static void cm_run_action(char *action)
         char config[512];
         snprintf(config, sizeof(config), "method=manual\naddress=%s\nnetmask=%s\ngateway=%s\n",
                  address, netmask, gateway);
-        cm_write_network_file("/run/NetworkManager/ipv4", config);
+        if (!cm_write_network_file("/run/NetworkManager/ipv4", config)) return;
         if (dns[0] != '\0')
         {
             char dns_config[128];

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "stdint.h"
+#include "file_access.h"
 #include "./libsys.h"
 #include "./liballoc/alloc.h"
 
@@ -141,6 +142,9 @@ UINT64  xapi_RunArgs(WSTR path, WSTR argv[]);
 // Parent-associated fork/exec-style spawn: snapshots the caller's user and permissions.
 // Returns a child PID or a negative errno; never grants permissions beyond the parent.
 UINT64  xapi_SpawnInherited(WSTR path, WSTR argv[]);
+// Zero means permitted; positive values are missing permission bits; negatives are errors.
+INT64 xapi_QueryFileAccess(const char *path, UINT64 access);
+INT64 xapi_RequestFileAccess(const char *path, UINT64 access);
 UINT64  xapi_PowerAction(UINT64 action);
 void 	xapi_FlushTime(void);
 

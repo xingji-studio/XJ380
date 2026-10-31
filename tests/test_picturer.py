@@ -46,17 +46,21 @@ class PicturerTests(unittest.TestCase):
             (tmp / "many").mkdir()
             for i in range(300):
                 (tmp / "many" / f"{i:03}.png").write_bytes(b"mock image")
+            (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
+            (tmp / "xpermissions.h").write_bytes((ROOT / "user/xapi/include/xpermissions.h").read_bytes())
             messages = (ROOT / "user/xapi/include/libsys.h").read_text()
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
             keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
             (tmp / "x3api.h").write_text(r'''
 #pragma once
 #include <cstdint>
+#include "xpermissions.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
 #include <unistd.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
 using UINT32 = uint32_t;

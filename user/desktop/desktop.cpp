@@ -249,6 +249,7 @@ static bool save_desktop_settings_json(const UserInfo *user, const DesktopSettin
     }
     if (!ok) return false;
 
+    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return false;
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) return false;
     size_t written_total = 0;

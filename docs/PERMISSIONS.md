@@ -215,3 +215,19 @@ isolation, NV resources, independent SV/SR/SW, inherited descriptors, links,
 rename denial without deleting the destination, anonymous pipes, and repeated
 application launches. Approve NV, SW and SR in that order; a successful serial
 log ends with `VFS_PROBE COMPLETE failures=0 mask=107`.
+
+## Visitor application integration
+
+`xapi_QueryFileAccess` (7500) and `xapi_RequestFileAccess` (7501) classify a
+resolved path using the same VFS policy. They return zero, a positive missing
+permission mask, or negative errno; neither performs the requested I/O. Path
+requests add the resource path to the trusted consent prompt and recheck it
+after the response. See `file_access.h` for operation flags.
+
+The native SDK now preflights file and image entry points. Automatic resource
+loads ask at most once per missing bit per process; explicit application actions
+can retry a refusal with `xj380_ensure_file_access`. The fixed file picker turns
+automatic requests off and retains only its existing browsing capability.
+
+See [PERMISSIONS_TESTING.md](PERMISSIONS_TESTING.md) for the full native app audit,
+the installed Permission Demo, refusal cases and the manual test matrix.

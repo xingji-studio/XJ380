@@ -1,4 +1,6 @@
 #include "./include/xposix.h"
+#include "./include/xpermissions.h"
+#include "./include/xtuiapi.h"
 #include "./include/libsys.h"
 #include "./include/xposix/syscall_ret.h"
 
@@ -34,11 +36,15 @@ extern "C" int fcntl(int fd, int cmd, uint64_t arg)
 
 extern "C" int execve(const char *filename, char *const argv[], char *const envp[])
 {
+    bool terminal = filename && !strcmp(filename, "/apps/system/shell/shell.elf") && argv && argv[0] &&
+                    !strcmp(argv[0], "-xj380sys-terminal-app-mode");
+    if (!terminal && xj380_auto_file_access(filename, XFA_READ) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_EXECVE, (uint64_t)filename, (uint64_t)argv, (uint64_t)envp, 0, 0, 0));
 }
 
 extern "C" int chdir(const char *path)
 {
+    if (xj380_auto_file_access(path, XFA_LIST) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_CHDIR, (uint64_t)path, 0, 0, 0, 0, 0));
 }
 
@@ -130,23 +136,37 @@ extern "C" int pipe2(int pipefd[2], int flags)
 
 extern "C" int access(const char *path, int mode)
 {
-    (void)mode;
+    uint64_t required = XFA_STAT;
+    if (mode & (R_OK | X_OK)) required |= XFA_READ;
+    if (mode & W_OK) required |= XFA_WRITE;
+    if (xj380_auto_file_access(path, required) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_ACCESS, (uint64_t)path, 0, 0, 0, 0, 0));
 }
 
 extern "C" int unlink(const char *path)
 {
+    if (xj380_auto_file_access(path, XFA_REMOVE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_UNLINK, (uint64_t)path, 0, 0, 0, 0, 0));
 }
 
 extern "C" int rmdir(const char *path)
 {
+    if (xj380_auto_file_access(path, XFA_REMOVE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_RMDIR, (uint64_t)path, 0, 0, 0, 0, 0));
 }
 
 extern "C" int rename(const char *oldpath, const char *newpath)
 {
-    return (int)__xposix_ret(enter_syscall(SYS_RENAME, (uint64_t)oldpath, (uint64_t)newpath, 0, 0, 0, 0));
+    if (xj380_auto_file_access(oldpath, XFA_REMOVE) < 0 ||
+        xj380_auto_file_access(newpath, XFA_WRITE | XFA_CREATE) < 0) return -1;
+    int64_t result = (int64_t)enter_syscall(SYS_RENAME, (uint64_t)oldpath, (uint64_t)newpath, 0, 0, 0, 0);
+    // Crossing a category also exports the source data. Ask for source read
+    // only when the kernel's transfer guard requires it; same-category moves
+    // with SW must continue working without SR.
+    if (result == -EACCES && xapi_QueryFileAccess(oldpath, XFA_READ | XFA_EXPORT) > 0 &&
+        xj380_auto_file_access(oldpath, XFA_READ | XFA_EXPORT) == 0)
+        result = (int64_t)enter_syscall(SYS_RENAME, (uint64_t)oldpath, (uint64_t)newpath, 0, 0, 0, 0);
+    return (int)__xposix_ret((uint64_t)result);
 }
 
 extern "C" int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
@@ -156,6 +176,8 @@ extern "C" int renameat(int olddirfd, const char *oldpath, int newdirfd, const c
 
 extern "C" int link(const char *oldpath, const char *newpath)
 {
+    if (xj380_auto_file_access(oldpath, XFA_READ) < 0 ||
+        xj380_auto_file_access(newpath, XFA_WRITE | XFA_CREATE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_LINK, (uint64_t)oldpath, (uint64_t)newpath, 0, 0, 0, 0));
 }
 
@@ -166,6 +188,7 @@ extern "C" int linkat(int olddirfd, const char *oldpath, int newdirfd, const cha
 
 extern "C" int symlink(const char *target, const char *linkpath)
 {
+    if (xj380_auto_file_access(linkpath, XFA_WRITE | XFA_CREATE | XFA_NOFOLLOW) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_SYMLINK, (uint64_t)target, (uint64_t)linkpath, 0, 0, 0, 0));
 }
 
@@ -176,6 +199,7 @@ extern "C" int symlinkat(const char *target, int newdirfd, const char *linkpath)
 
 extern "C" ssize_t readlink(const char *path, char *buf, size_t bufsiz)
 {
+    if (xj380_auto_file_access(path, XFA_STAT | XFA_NOFOLLOW) < 0) return -1;
     return (ssize_t)__xposix_ret(enter_syscall(SYS_READLINK, (uint64_t)path, (uint64_t)buf, bufsiz, 0, 0, 0));
 }
 

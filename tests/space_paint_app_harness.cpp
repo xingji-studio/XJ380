@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 #include <map>
+#include <unistd.h>
 
 // Include the real callback and queue as well as testing the GUI controller.
 #define main space_paint_application_entry
@@ -27,6 +28,13 @@ static std::map<XClipU64, std::vector<unsigned char>> paste_tickets;
 static std::map<XClipU64, XClipU64> paste_windows;
 static XClipU64                                       last_paste;
 static bool                                           clipboard_failed;
+static bool permission_denied;
+extern "C" int xj380_ensure_file_access(const char *, uint64_t)
+{
+    if (!permission_denied) return 0;
+    errno = EACCES;
+    return -1;
+}
 
 extern "C" XClipResult xapi_ClipboardAttach(XClipU64, XClipU32, XClipU32)
 {
@@ -314,6 +322,13 @@ static void dialog_and_save_tests(const std::string &directory)
     assert(!app.save(false) && app.history.dirty());
     assert(dialog_initial_path[0] == '/' && dialog_initial_path.find("/SpacePaint.png") != std::string::npos);
     dialog_path        = directory + "/saved.png";
+    permission_denied = true;
+    auto refused_canvas = pixels(app.canvas);
+    std::string refused_path = app.path;
+    assert(!app.save(false) && app.history.dirty() && pixels(app.canvas) == refused_canvas);
+    assert(app.path == refused_path && access(dialog_path.c_str(), F_OK) < 0);
+    assert(!app.load("another.png") && app.history.dirty() && pixels(app.canvas) == refused_canvas);
+    permission_denied = false;
     flood_dialog_queue = true;
     assert(app.save(false) && !app.history.dirty());
     flood_dialog_queue = false;

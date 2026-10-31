@@ -171,6 +171,11 @@ static bool load_directory(const char *path)
     char directory[XA_PATH_MAX];
     if (strlen(path) >= sizeof(directory)) { status(tr("目录路径过长", "Directory path is too long")); return false; }
     copy_text(directory, sizeof(directory), path);
+    if (xj380_ensure_file_access(directory, XFA_LIST | XFA_STAT) < 0)
+    {
+        status(tr("未获得目录访问权限，原列表已保留", "Directory access denied; the current list was kept"));
+        return false;
+    }
     DIR *dir = opendir(directory);
     if (dir == NULL) { status(tr("无法打开目录", "Cannot open directory")); return false; }
     copy_text(g_directory, sizeof(g_directory), directory);
@@ -248,6 +253,11 @@ static bool load_archive(const char *path)
     char archive[XA_PATH_MAX];
     if (strlen(path) >= sizeof(archive)) { status(tr("归档路径过长", "Archive path is too long")); return false; }
     copy_text(archive, sizeof(archive), path);
+    if (xj380_ensure_file_access(archive, XFA_READ | XFA_STAT) < 0)
+    {
+        status(tr("未获得归档读取权限，原列表已保留", "Archive read denied; the current list was kept"));
+        return false;
+    }
     XaEntry *entries = (XaEntry *)calloc(XA_MAX_ENTRIES, sizeof(XaEntry));
     if (entries == NULL) { status(tr("内存不足", "Out of memory")); return false; }
     char error[256] = {};
@@ -601,6 +611,12 @@ static void accept_modal()
         else load_archive(path);
         return;
     }
+    if (xj380_ensure_file_access(g_archive, XFA_READ) < 0 ||
+        xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        status(tr("未获得解压权限，操作已取消", "Extraction permission denied; operation cancelled"));
+        return;
+    }
     begin_work(tr("正在解压归档，请稍候...", "Extracting archive, please wait..."));
     char error[256] = {};
     if (xa_extract_archive(g_archive, path, error, sizeof(error)) != 0) status(error);
@@ -650,6 +666,17 @@ static void create_archive(int format)
         if (length + 4 >= sizeof(output)) { status(tr("输出路径过长", "Output path is too long")); return; }
         memcpy(output + length, extension, 5);
     }
+    if (xj380_ensure_file_access(output, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        status(tr("未获得归档保存权限，操作已取消", "Archive save denied; operation cancelled"));
+        return;
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (xj380_ensure_file_access(paths[i], XFA_READ | XFA_STAT) < 0)
+        {
+            status(tr("未获得源文件读取权限，操作已取消", "Source read denied; operation cancelled"));
+            return;
+        }
     begin_work(tr("正在创建归档，请稍候...", "Creating archive, please wait..."));
     char error[256] = {};
     if (xa_create_archive(output, format, paths, count, error, sizeof(error)) != 0) status(error);

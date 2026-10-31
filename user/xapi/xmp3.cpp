@@ -4,6 +4,7 @@
 #include "include/string.h"
 #include "include/unistd.h"
 #include "include/errno.h"
+#include "include/xtuiapi.h"
 
 #define DR_MP3_IMPLEMENTATION
 #define DR_MP3_NO_STDIO
@@ -199,6 +200,8 @@ extern "C" XMp3Result xapi_Mp3DecoderOpenFile(const char *path, XMp3Handle *hand
 {
     if (!path || !handle) return -EINVAL;
     if (!own_process()) return -EOPNOTSUPP;
+    INT64 access = xapi_RequestFileAccess(path, XFA_READ);
+    if (access != 0) return access > 0 ? -EACCES : access;
     long long fd = call(SYS_OPEN, (uint64_t)path, 02000000);
     if (fd < 0) return fd;
     long long length = call(SYS_LSEEK, fd, 0, 2);

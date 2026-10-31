@@ -598,6 +598,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
         ("picturer.elf", "user/picturer/picturer.cpp"),
+        ("permission-demo.elf", "user/permission-demo/permission-demo.cpp"),
         ("chat.elf", "user/chat.cpp"),
         ("netcfg.elf", "user/netcfg.cpp"),
     ):

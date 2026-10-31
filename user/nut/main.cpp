@@ -449,6 +449,13 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
+    if (xj380_ensure_file_access(target_path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        xapi_Printf((char *)"未获得安装目录写入权限，安装已取消\n");
+        xapi_freeJsonDocument(&document);
+        free(index_body);
+        return -1;
+    }
     xapi_Printf((char *)"正在下载 https://ftp.xingjisoft.com%s\n", download_path);
     char   *file_body       = NULL;
     size_t  file_size       = 0;

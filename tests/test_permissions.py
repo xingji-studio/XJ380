@@ -49,11 +49,15 @@ class PermissionTests(unittest.TestCase):
         self.assertEqual(len({(ROOT / p).read_bytes() for p in paths}), 1)
         for path in ['include/user/permissions.h', 'include/user/process_launch.h', 'include/pipe.h']:
             self.assertEqual((ROOT / path).read_text(), (ROOT / 'OpenXJ380' / path).read_text())
+        access_headers = ['include/user/file_access.h', 'OpenXJ380/include/user/file_access.h',
+                          'user/xapi/include/file_access.h', 'OpenXJ380/user/xapi/include/file_access.h']
+        self.assertEqual(len({(ROOT / path).read_bytes() for path in access_headers}), 1)
         for path in ['include/syscall/pxapi.h', 'OpenXJ380/include/syscall/pxapi.h',
                      'user/xapi/include/libsys.h', 'OpenXJ380/user/xapi/include/libsys.h']:
             text = (ROOT / path).read_text()
             for name, number in [('LIFT_PERMISSIONS', 7496), ('GET_CURRENT_PERMISSIONS', 7497),
-                                 ('REQUEST_PERMISSIONS', 7498), ('SPAWN_INHERITED', 7499)]:
+                                 ('REQUEST_PERMISSIONS', 7498), ('SPAWN_INHERITED', 7499),
+                                 ('QUERY_FILE_ACCESS', 7500), ('REQUEST_FILE_ACCESS', 7501)]:
                 self.assertRegex(text, rf'#define XAPI_{name}\s+{number}\b')
 
 

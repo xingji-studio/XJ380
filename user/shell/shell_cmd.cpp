@@ -134,6 +134,7 @@ void check_command()
         return;
     }
 
+    xj380_reset_permission_prompts();
     command_ck_lock = true;
 
     input_buf[p_inbuf] = '\0';

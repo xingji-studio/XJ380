@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <xj380_i18n.h>
+#include <xpermissions.h>
 
 namespace spacepaint {
 
@@ -148,6 +149,11 @@ bool App::load(const char *filename)
         set_status("图片路径为空或过长", "The image path is empty or too long");
         return false;
     }
+    if (xj380_ensure_file_access(source_path, XFA_READ) < 0)
+    {
+        set_status("未获得读取权限，原画布已保留", "Read permission denied; the current canvas was kept");
+        return false;
+    }
     filename = source_path;
     UINT32 w = 0, h = 0;
     xapi_GetPicSize(&w, &h, (char *)filename);
@@ -220,6 +226,11 @@ bool App::save(bool save_as)
             strcat(filename, ".png");
         }
     }
+    if (xj380_ensure_file_access(filename, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        set_status("未获得保存权限，画布修改仍保留", "Save permission denied; canvas changes were kept");
+        return false;
+    }
     struct stat st;
     if (chose_path && writable_format(filename) && stat(filename, &st) == 0)
     {
@@ -232,6 +243,11 @@ bool App::save(bool save_as)
 
 bool App::write_to(const char *filename)
 {
+    if (xj380_ensure_file_access(filename, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        set_status("未获得保存权限，画布修改仍保留", "Save permission denied; canvas changes were kept");
+        return false;
+    }
     char     recovery[576];
     IoResult result = save_image(canvas, filename, recovery, sizeof(recovery));
     if (result != IO_OK)

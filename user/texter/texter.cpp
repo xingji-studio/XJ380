@@ -183,6 +183,11 @@ static bool save_to_path(const char *path)
         return false;
     }
 
+    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        set_status(txr_tr("未获得保存权限，修改仍保留", "Save permission denied; edits were kept"));
+        return false;
+    }
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) {
         set_status(txr_tr("无法打开文件保存", "Cannot open file for saving"));
@@ -215,6 +220,11 @@ static bool load_from_path(const char *path)
         return false;
     }
 
+    if (xj380_ensure_file_access(path, XFA_READ) < 0)
+    {
+        set_status(txr_tr("未获得读取权限，原文档已保留", "Read permission denied; the current document was kept"));
+        return false;
+    }
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         set_status(txr_tr("无法打开文件", "Cannot open file"));
