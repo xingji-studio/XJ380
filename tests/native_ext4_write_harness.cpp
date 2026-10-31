@@ -25,6 +25,7 @@ struct Device
     std::vector<uint8_t> durable;
     int calls = 0;
     unsigned writes = 0;
+    unsigned reads = 0;
     int cut = -1;
     bool through = false;
     bool fail_reads = false;
@@ -37,6 +38,7 @@ struct Device
 static bool read_device(void *context, uint64_t offset, void *output, xjext4::Size bytes)
 {
     auto &device = *static_cast<Device *>(context);
+    ++device.reads;
     assert(offset <= device.current.size() && bytes <= device.current.size() - offset);
     if (device.fail_reads) return false;
     std::memcpy(output, device.current.data() + offset, bytes);
@@ -158,6 +160,40 @@ int main(int argc, char **argv)
     {
         save(argv[3], device.durable);
         std::cout << "bounded journaled overwrite verified\n";
+        return 0;
+    }
+    if (mode == "cache")
+    {
+        auto session = std::make_unique<xjext4::WriteSession>();
+        assert(session->open(interface(device), *workspace) == 0);
+        assert(read_file(session->view(), inode.number) == new_data);
+        unsigned before = device.reads;
+        for (unsigned i = 0; i < 50; ++i) assert(read_file(session->view(), inode.number) == new_data);
+        assert(device.reads == before);
+        xjext4::Size completed;
+        assert(session->pwrite(inode.number, 0, old_data.data(), old_data.size(), timestamp + 1, completed) == 0);
+        assert(completed == old_data.size() && read_file(session->view(), inode.number) == old_data);
+        assert(session->close() == 0);
+        save(argv[3], device.durable);
+        // A cold read error must poison even warm cache reads and all subsequent
+        // writes. Use a newly attached large file view of a cold physical block.
+        auto failed = std::make_unique<xjext4::WriteSession>();
+        assert(failed->open(interface(device), *workspace) == 0);
+        assert(read_file(failed->view(), inode.number) == old_data);
+        xjext4::Inode cold = {};
+        cold.mode = 0100644;
+        cold.size = ro.block_size();
+        uint32_t last_block = uint32_t(device.current.size() / ro.block_size() - 1);
+        for (unsigned i = 0; i < 4; ++i) cold.block_map[i] = uint8_t(last_block >> (8 * i));
+        std::vector<uint8_t> output(ro.block_size());
+        device.fail_reads = true;
+        assert(failed->view().read(cold, 0, output.data(), output.size(), completed) == -EIO && failed->failed());
+        before = device.reads;
+        xjext4::Inode warm;
+        assert(failed->view().read_inode(inode.number, warm) == -EIO && device.reads == before);
+        assert(failed->pwrite(inode.number, 0, old_data.data(), 1, timestamp, completed) == -EIO && !completed);
+        std::cout << "50 warm file reads: zero device I/O; "
+                     "checkpoint invalidation and read-failure quarantine passed\n";
         return 0;
     }
     if (mode == "unsupported-flush")

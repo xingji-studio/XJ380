@@ -71,6 +71,9 @@ class ProviderStagingTests(unittest.TestCase):
                 self.assertEqual((root / "system/activept.cfk").read_bytes(), b"OpenXJ380 system root\n")
                 self.assertEqual((root / "system/licenses/native-ext4/LICENSE").read_bytes(),
                                  (PROVIDER / "LICENSE").read_bytes())
+                for name in ("REFERENCES.json", "LWEXT4_BSD_NOTICE.txt"):
+                    self.assertEqual((root / "system/licenses/native-ext4" / name).read_bytes(),
+                                     (PROVIDER / "driver/fs/ext4" / name).read_bytes())
                 self.assertTrue((root / "system/licenses/third-party/fixture.txt").is_file())
                 if filesystem == "ext4":
                     self.assertTrue(link.is_symlink())

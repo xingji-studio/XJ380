@@ -98,6 +98,16 @@ class NativeExt4WriteTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), source.read_bytes())
         self.check_image(output)
 
+    def test_cache_hits_checkpoint_invalidation_and_read_failure_quarantine(self):
+        for block in (1024, 2048, 4096):
+            with self.subTest(block=block):
+                source = self.fixture("cache", block)
+                output = self.work / f"cache-{block}-result.img"
+                result = run(self.harness, "cache", source, output, env=self.environment, timeout=45)
+                self.assertIn(b"50 warm file reads: zero device I/O", result.stdout)
+                self.assertIn(b"checkpoint invalidation and read-failure quarantine passed", result.stdout)
+                self.check_image(output)
+
 
 if __name__ == "__main__":
     unittest.main()

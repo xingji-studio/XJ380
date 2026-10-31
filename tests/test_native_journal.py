@@ -53,6 +53,13 @@ class NativeJournalTests(unittest.TestCase):
         result = command(self.harness, "selftest", env=self.environment)
         self.assertIn(b"journal atomic crash prefixes", result.stdout)
 
+    def test_clean_cache_and_batched_io_preserve_crash_semantics(self):
+        result = command(self.harness, "batchtest", env=self.environment, timeout=120)
+        self.assertIn(b"clean cache:", result.stdout)
+        self.assertIn(b"commit writes: 37 -> 7; flushes: 6", result.stdout)
+        self.assertIn(b"crash/subset states, fragmentation, checksums and wrap passed", result.stdout)
+        print(result.stdout.decode().strip())
+
     def make_fixture(self, block_size=4096, version=0, data_blocks=2, wide=True, size_mib=128, journal_mib=0, label=""):
         name = self.id().split(".")[-1] + f"-{block_size}-v{version}-n{data_blocks}-w{wide}-s{size_mib}-{label}"
         work = self.work / name

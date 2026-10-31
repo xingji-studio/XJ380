@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../OpenXJ380/driver/fs/ext4/journal.h"
+#include "../OpenXJ380/driver/fs/ext4/io_cache.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -65,6 +66,9 @@ struct MemoryDisk
     bool validated_magic = false;
     unsigned transaction_validations = 0;
     bool read_error_during_transaction = false;
+    unsigned write_calls = 0, flush_calls = 0, largest_write = 0;
+    bool batch = false;
+    uint32_t failed_mask = 0xffffffffU;
 
     uint8_t *block(uint64_t number)
     {
@@ -92,15 +96,27 @@ struct MemoryDisk
     static bool write(void *opaque, uint64_t number, const void *input, uint32_t size)
     {
         auto &disk = *static_cast<MemoryDisk *>(opaque);
-        if (size != block_size || !disk.block(number)) return false;
+        if (!size || size % block_size || (!disk.batch && size != block_size) ||
+            !disk.block(number) || !disk.block(number + size / block_size - 1)) return false;
+        ++disk.write_calls;
+        if (size > disk.largest_write) disk.largest_write = size;
         bool fail = int(disk.operation) == disk.fail_at;
-        if (!fail || disk.persist_failed) std::memcpy(disk.block(number), input, size);
+        for (unsigned i = 0; i < size / block_size; ++i)
+        {
+            if (!fail || (disk.persist_failed && (disk.failed_mask & (1U << i))))
+                std::memcpy(disk.block(number + i), static_cast<const uint8_t *>(input) + i * block_size, block_size);
+            // Successful multi-block requests can also lose power between any
+            // constituent blocks. Preserve those states before the next flush.
+            if (size > block_size) disk.snapshots.push_back({disk.live, disk.durable});
+        }
         return disk.boundary(false);
     }
 
     static bool flush(void *opaque)
     {
-        return static_cast<MemoryDisk *>(opaque)->boundary(true);
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        ++disk.flush_calls;
+        return disk.boundary(true);
     }
 
     static bool map(void *opaque, uint32_t logical, uint64_t &physical)
@@ -141,7 +157,8 @@ struct MemoryDisk
     xjext4::JournalDevice device()
     {
         xjext4::JournalDevice result = {this, read, write, flush, map,
-            high ? (1ULL << 32) + 512 : 512, uint64_t(length) * block_size, block_size, length, {}, nullptr, nullptr, nullptr};
+            high ? (1ULL << 32) + 512 : 512, uint64_t(length) * block_size, block_size, length,
+            {}, nullptr, nullptr, nullptr, 0};
         for (unsigned i = 0; i < 16; ++i) result.uuid[i] = uint8_t(31 + i);
         return result;
     }
@@ -269,6 +286,200 @@ static void checksum_fault_tests()
             }
         }
     }
+}
+
+static void cache_test()
+{
+    struct Disk
+    {
+        Bytes bytes = Bytes(64 * 4096 + 3);
+        unsigned reads = 0;
+        bool fail = false;
+        static bool read(void *opaque, uint64_t offset, void *out, xjext4::Size length)
+        {
+            auto &disk = *static_cast<Disk *>(opaque);
+            ++disk.reads;
+            assert(offset <= disk.bytes.size() && length <= disk.bytes.size() - offset);
+            if (disk.fail) { std::memset(out, 0xee, length / 2); return false; }
+            std::memcpy(out, disk.bytes.data() + offset, length);
+            return true;
+        }
+    } disk;
+    auto cache = std::make_unique<xjext4::ReadCache>();
+    for (uint32_t size : {1024U, 2048U, 4096U})
+    {
+        cache->reset();
+        for (unsigned i = 0; i < disk.bytes.size(); ++i) disk.bytes[i] = uint8_t(i / size);
+        uint8_t output[8192];
+        auto read = [&](uint64_t offset, unsigned length = 1)
+        {
+            return cache->read(Disk::read, &disk, disk.bytes.size(), size, offset, output, length);
+        };
+        unsigned before = disk.reads;
+        assert(read(3 * size + 17, 10) && output[0] == 3 && disk.reads == before + 1);
+        output[0] = 99;
+        assert(read(3 * size + 1) && output[0] == 3 && disk.reads == before + 1);
+        for (unsigned i = 0; i < 500; ++i)
+        {
+            assert(read(size) && read(2 * size) && read(3 * size));
+            before = disk.reads;
+            cache->invalidate(2 * size - 1, 2, size);
+            assert(read(3 * size) && disk.reads == before);
+            assert(read(size) && read(2 * size) && disk.reads == before + 2);
+        }
+        cache->reset();
+        for (unsigned i = 0; i < 32; ++i) assert(read(i * size));
+        before = disk.reads;
+        assert(read(0) && read(32 * size) && read(0) && disk.reads == before + 1);
+        assert(read(size) && disk.reads == before + 2); // Actual LRU eviction, not FIFO.
+        bool ranks[33] = {};
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            assert(cache->rank[i] && cache->rank[i] <= 32 && !ranks[cache->rank[i]]);
+            ranks[cache->rank[i]] = true;
+        }
+        before = disk.reads;
+        assert(read(size - 1, size + 2) && disk.reads == before + 1); // One direct I/O.
+        assert(read(disk.bytes.size() - 2, 2) && disk.reads == before + 2); // Partial final block.
+        before = disk.reads;
+        assert(!read(disk.bytes.size() - 2, 3) && disk.reads == before);
+        assert(cache->read(Disk::read, &disk, disk.bytes.size(), size, disk.bytes.size(), nullptr, 0));
+        disk.fail = true;
+        cache->invalidate(40 * size, size, size);
+        assert(!read(40 * size));
+        disk.fail = false;
+        before = disk.reads;
+        assert(read(40 * size) && output[0] == 40 && disk.reads == before + 1);
+    }
+    std::cout << "clean cache: hits, LRU, partial invalidation, failed fills and bounded direct I/O passed\n";
+}
+
+static void batch_test()
+{
+    cache_test();
+    Bytes payload[16];
+    xjext4::BlockUpdate updates[16];
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        payload[i] = value(0x70 + i);
+        if (!(i % 3)) put32(payload[i].data(), kMagic);
+        updates[i] = {7 + i, payload[i].data()};
+    }
+    auto workspace = std::make_unique<xjext4::JournalWorkspace>();
+    unsigned checked = 0;
+    auto recover = [&](const Bytes &snapshot, const Bytes &original, bool fragment)
+    {
+        MemoryDisk recovered;
+        recovered.fragment = fragment;
+        recovered.live = recovered.durable = snapshot;
+        xjext4::Journal journal{};
+        assert(journal.open(recovered.device()) == 0);
+        bool replayed;
+        assert(journal.recover(replayed) == 0);
+        bool old = true, changed = true;
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            old &= !std::memcmp(recovered.block(7 + i), original.data() + (7 + i) * 1024, 1024);
+            changed &= !std::memcmp(recovered.block(7 + i), payload[i].data(), 1024);
+        }
+        assert(old || changed);
+        ++checked;
+    };
+    for (unsigned version : {0U, 2U, 3U})
+    {
+        for (bool fragment : {false, true})
+        {
+            MemoryDisk baseline;
+            baseline.initialize(true, 0xffffffffU, version);
+            baseline.fragment = fragment;
+            Bytes initial = baseline.live;
+            xjext4::Journal original{};
+            auto fallback = baseline.device();
+            fallback.maximum_transfer_blocks = 16; // No workspace still means single-block I/O.
+            assert(original.open(fallback) == 0 && original.commit(updates, 16) == 0);
+            assert(baseline.largest_write == 1024);
+            for (unsigned maximum : {2U, 3U, 16U, 0xffffffffU})
+            {
+                if (version && (maximum == 2 || maximum == 0xffffffffU)) continue;
+                MemoryDisk batched;
+                batched.live = batched.durable = initial;
+                batched.fragment = fragment;
+                batched.batch = true;
+                auto parameters = batched.device();
+                parameters.workspace = workspace.get();
+                parameters.maximum_transfer_blocks = maximum;
+                xjext4::Journal journal{};
+                assert(journal.open(parameters) == 0 && journal.commit(updates, 16) == 0);
+                assert(batched.live == baseline.live && batched.flush_calls == baseline.flush_calls);
+                assert(batched.write_calls < baseline.write_calls && batched.largest_write > 1024);
+                assert(batched.largest_write <= (maximum < 16 ? maximum : 16) * 1024);
+                Bytes pending;
+                for (const auto &snapshot : batched.snapshots)
+                {
+                    recover(snapshot.all_writes, initial, fragment);
+                    recover(snapshot.flushed, initial, fragment);
+                    const uint8_t *super = snapshot.all_writes.data() + MemoryDisk::first * 1024;
+                    const uint8_t *commit = super + 18 * 1024;
+                    if (pending.empty() && be32(super + 28) == 1 && be32(commit) == kMagic &&
+                        be32(commit + 4) == 2 && !std::memcmp(snapshot.all_writes.data() + 7 * 1024,
+                                                            initial.data() + 7 * 1024, 16 * 1024))
+                        pending = snapshot.all_writes;
+                }
+                if (!fragment && version == 0 && maximum == 16)
+                    std::cout << "16-image journal commit writes: " << baseline.write_calls << " -> "
+                              << batched.write_calls << "; flushes: " << batched.flush_calls << "\n";
+                for (unsigned cut = 0; cut < batched.operation; ++cut)
+                {
+                    for (uint32_t mask : {0U, 0xffffffffU, 0x55555555U, 0x8001U})
+                    {
+                        MemoryDisk failed;
+                        failed.live = failed.durable = initial;
+                        failed.fragment = fragment;
+                        failed.batch = true;
+                        failed.fail_at = int(cut);
+                        failed.persist_failed = mask != 0;
+                        failed.failed_mask = mask;
+                        parameters.context = &failed;
+                        xjext4::Journal instance{};
+                        assert(instance.open(parameters) == 0 && instance.commit(updates, 16) == -EIO);
+                        unsigned stopped = failed.operation;
+                        assert(instance.failed() && instance.commit(updates, 16) == -EIO &&
+                               failed.operation == stopped);
+                        recover(failed.live, initial, fragment);
+                        recover(failed.durable, initial, fragment);
+                    }
+                }
+                assert(!pending.empty());
+                MemoryDisk replay;
+                replay.live = replay.durable = pending;
+                replay.fragment = fragment;
+                replay.batch = true;
+                parameters.context = &replay;
+                xjext4::Journal recovery{};
+                bool replayed;
+                assert(recovery.open(parameters) == 0 && recovery.recover(replayed) == 0 && replayed);
+                assert(replay.live == baseline.live && replay.largest_write <= (maximum < 16 ? maximum : 16) * 1024);
+                for (unsigned cut = 0; cut < replay.operation; ++cut)
+                    for (uint32_t mask : {0U, 0xffffffffU, 0x55555555U, 0x8001U})
+                    {
+                        MemoryDisk failed;
+                        failed.live = failed.durable = pending;
+                        failed.fragment = fragment;
+                        failed.batch = true;
+                        failed.fail_at = int(cut);
+                        failed.persist_failed = mask != 0;
+                        failed.failed_mask = mask;
+                        parameters.context = &failed;
+                        xjext4::Journal instance{};
+                        assert(instance.open(parameters) == 0 && instance.recover(replayed) == -EIO &&
+                               instance.failed());
+                        recover(failed.live, initial, fragment);
+                        recover(failed.durable, initial, fragment);
+                    }
+            }
+        }
+    }
+    std::cout << "batched journal: " << checked << " crash/subset states, fragmentation, checksums and wrap passed\n";
 }
 
 static void self_test()
@@ -602,8 +813,9 @@ struct FileDisk
         bool journal = false;
         for (uint64_t physical : disk.mapping) if (physical == block) journal = true;
         if (disk.stop_home && !journal) return false;
-        return length == disk.block_size && block <= 0x7fffffffffffffffULL / length &&
-               pwrite(disk.descriptor, input, length, off_t(block * length)) == ssize_t(length);
+        return length && !(length % disk.block_size) && length <= 16 * disk.block_size &&
+               block <= 0x7fffffffffffffffULL / disk.block_size &&
+               pwrite(disk.descriptor, input, length, off_t(block * disk.block_size)) == ssize_t(length);
     }
 
     static bool flush(void *opaque) { return fsync(static_cast<FileDisk *>(opaque)->descriptor) == 0; }
@@ -637,6 +849,7 @@ struct FileDisk
 int main(int argc, char **argv)
 {
     if (argc == 2 && std::string(argv[1]) == "selftest") { self_test(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "batchtest") { batch_test(); return 0; }
     assert(argc == 11);
     FileDisk disk = {open(argv[2], O_RDWR), uint32_t(std::stoul(argv[3])), std::stoull(argv[4]),
                      uint32_t(std::stoul(argv[5])), std::string(argv[1]) == "pending", {}};
@@ -648,7 +861,7 @@ int main(int argc, char **argv)
     auto workspace = std::make_unique<xjext4::JournalWorkspace>();
     xjext4::JournalDevice parameters = {&disk, FileDisk::read, FileDisk::write, FileDisk::flush, FileDisk::map,
         std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
-        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get()};
+        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16};
     std::string mode = argv[1];
     if (mode == "recover-large" || mode == "reject-large-policy")
     {

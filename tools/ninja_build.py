@@ -228,6 +228,8 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("LICENSE"), ext4_notices / "LICENSE")
     cp(provider_path("driver/fs/ext4/PROVENANCE.md"), ext4_notices)
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
+    cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
+    cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):

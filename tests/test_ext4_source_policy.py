@@ -149,6 +149,52 @@ class Ext4SourcePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(POLICY.PolicyError, "unsafe source path"):
             POLICY.audit(self.root)
 
+    def add_reference_record(self):
+        upstream = ROOT / "OpenXJ380/driver/fs/ext4"
+        for name in ("REFERENCES.json", "LWEXT4_BSD_NOTICE.txt", "io_cache.h"):
+            (self.driver / name).write_bytes((upstream / name).read_bytes())
+        self.record_sources()
+
+    def test_design_reference_record_preserves_notices_without_approving_imports(self):
+        self.add_reference_record()
+        POLICY.audit(self.root)
+        record_path = self.driver / "REFERENCES.json"
+        record = json.loads(record_path.read_text())
+        record["copied_or_translated_implementation"] = True
+        record_path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(POLICY.PolicyError, "reuse requires"):
+            POLICY.audit(self.root)
+
+    def test_missing_changed_notice_and_excluded_reference_are_rejected(self):
+        self.add_reference_record()
+        notice = self.driver / "LWEXT4_BSD_NOTICE.txt"
+        original = notice.read_bytes()
+        notice.write_bytes(original + b"changed\n")
+        with self.assertRaisesRegex(POLICY.PolicyError, "notice hash changed"):
+            POLICY.audit(self.root)
+        notice.unlink()
+        with self.assertRaisesRegex(POLICY.PolicyError, "missing BSD"):
+            POLICY.audit(self.root)
+        notice.write_bytes(original)
+        path = self.driver / "REFERENCES.json"
+        record = json.loads(path.read_text())
+        record["sources"][0]["path"] = "src/ext4_extent.c"
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(POLICY.PolicyError, "unreviewed or excluded"):
+            POLICY.audit(self.root)
+        path.unlink()
+        with self.assertRaisesRegex(POLICY.PolicyError, "missing.*REFERENCES"):
+            POLICY.audit(self.root)
+
+    def test_excluded_upstream_filenames_cannot_be_relabelled_as_first_party(self):
+        for name in ("ext4_extent.c", "ext4_extents.c", "ext4_xattr.c"):
+            source = self.driver / name
+            source.write_text(NOTICE + "int excluded;\n")
+            self.record_sources()
+            with self.assertRaisesRegex(POLICY.PolicyError, "excluded upstream implementation"):
+                POLICY.audit(self.root)
+            source.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
