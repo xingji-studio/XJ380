@@ -42,12 +42,12 @@ class NativeExt4MutationTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def fixture(self, block, name, megabytes=16):
+    def fixture(self, block, name, megabytes=16, *, mkfs_options=()):
         image = self.work / f"{name}-{block}.img"
         with image.open("wb") as output:
             output.truncate(megabytes * 1024 * 1024)
         run("mke2fs", "-q", "-F", "-t", "ext4", "-b", block, "-I", "256", "-O", "^orphan_file",
-            "-E", "lazy_itable_init=0,lazy_journal_init=0", "-d", self.root, image)
+            "-E", "lazy_itable_init=0,lazy_journal_init=0", "-d", self.root, *mkfs_options, image)
         return image
 
     def test_growth_sparse_holes_and_truncate_do_not_disclose_old_bytes(self):
@@ -78,7 +78,11 @@ class NativeExt4MutationTests(unittest.TestCase):
                 self.assertIn(b"checkpoints recovered", result.stdout)
 
     def test_uninitialized_block_group_bitmap_is_initialized_in_the_transaction(self):
-        image = self.fixture(1024, "lazy-group", megabytes=24)
+        # Automatic journal placement can consume group 1 and initialize its
+        # bitmap. Keep a bounded inode table and the journal inside group 0 so
+        # the lazy-bitmap precondition does not depend on host mkfs defaults.
+        image = self.fixture(1024, "lazy-group", megabytes=24,
+                             mkfs_options=("-N", "1024", "-J", "size=1,location=4096"))
         raw = image.read_bytes()
         block = 1024
         gdt = 2 * block

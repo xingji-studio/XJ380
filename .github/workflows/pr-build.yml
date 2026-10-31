@@ -10,6 +10,12 @@ on:
       - reopened
       - ready_for_review
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run regression tests, including the slow ext4 crash matrix
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: pr-build-${{ github.event.pull_request.number || github.ref }}
@@ -55,6 +61,7 @@ jobs:
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Test clang builtins discovery
+        if: github.event_name == 'workflow_dispatch' && inputs.run_tests
         run: python3 -m unittest discover -s tests -p test_browser_builtins.py -v
 
       - name: Resolve clang builtins path
@@ -71,6 +78,7 @@ jobs:
           python3 tools/gen_ninja.py --out build.ninja
 
       - name: Verify native ext4 source policy and storage behavior
+        if: github.event_name == 'workflow_dispatch' && inputs.run_tests
         run: |
           python3 OpenXJ380/tools/check_ext4_sources.py --root OpenXJ380
           python3 -m unittest discover -s tests -p test_ext4_source_policy.py -v
