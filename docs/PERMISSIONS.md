@@ -231,3 +231,73 @@ automatic requests off and retains only its existing browsing capability.
 
 See [PERMISSIONS_TESTING.md](PERMISSIONS_TESTING.md) for the full native app audit,
 the installed Permission Demo, refusal cases and the manual test matrix.
+
+## Persistent special permissions
+
+`int64_t xapi_RequestSpecialPermission(uint64_t spid)` (7502) returns zero on
+approval, `-EACCES` on remembered refusal or unavailable consent, `-EINVAL` for
+reserved/unknown IDs, `-ESTALE` for cancelled identity/session state, and a
+negative storage errno when the decision cannot be saved. It never returns the
+ordinary seven-bit failure mask. The four kernel/SDK copies of
+`permission_types.h` define the same ABI.
+
+| ID | Name | Protected operation |
+| --- | --- | --- |
+| 0 | `XSPT_Zero` | Reserved; requests fail. |
+| 1 | `XSPT_ReadPicture` | List, inspect and read the owner's album. |
+| 2 | `XSPT_WritePicture` | Create and write album data. |
+| 3 | `XSPT_DeletePicture` | Remove album entries, including rename sources. |
+
+The album is `/users/<username>/picture` and all its descendants. The singular
+`/user` spelling in the initial header was a typo. These checks override every
+ordinary file category, including Root/System and the NV folder-policy hook.
+Approval bypasses ordinary R/W/NV requirements inside that album; another
+account's album is never included. Delete and write are independent. Moving data
+out of an album also requires its read grant; hard links across categories are
+refused. Resolved symlinks and hard-link targets retain the normal VFS checks.
+The fixed FileDialog's metadata-only browsing exception remains in force;
+selecting a path grants no data access. IME private storage, raw-device and
+read-only filesystem restrictions still apply.
+
+Identity is the process-owned username plus the full canonical executable path,
+not PID, window title, cwd or application directory. Same-path app updates retain
+their decisions. Fork and same-image relaunch reuse them; exec of a different
+image uses that image's own decisions. Each `(user, executable, spid)` is asked
+once, and **both approval and refusal persist**. New decisions require that
+the logged-in user match the process owner. Pending ordinary and special
+requests share the same topmost, single global FIFO; concurrent identical
+requests share one result. Special approval does not change ordinary user type
+or file permission bits.
+
+The kernel owns `/system/config/user/<username>/permission.dat`. As explicitly
+requested, this component uses that path rather than migrating to `/config`.
+Ordinary applications cannot read, forge, remove or relocate this store, even
+with SW. The verified previous snapshot is `permission.dat.backup`.
+
+The V1 little-endian file begins with the 96-byte
+`SpecialPermissionSettingFileFormat` (`SpecialPremissionSettingFileFormat` is a
+compatibility spelling). It contains magic/version, app count, payload length,
+generation, checksum, commit marker and exact username. Each application has a
+24-byte `SpecialPermissionAppRecord` followed by its NUL-terminated executable
+path. Records are unaligned and must be copied before decoding. `Decided` and
+`Granted` use `1ULL << spid`; granted bits must be a subset of decided bits.
+The limit is 256 applications per account and 4096 bytes per executable path.
+
+Writers verify a backup before updating the primary, invalidate its commit
+marker, write the snapshot, and write the nonzero commit marker last. They
+publish a new cache only after exact writes and readback validation; native
+ext4 is synced before success. Loading checks lengths, counts, duplicate paths,
+username, known masks, commit marker and checksum. A damaged primary falls back
+to a verified backup; two invalid snapshots return EIO and grant nothing. This
+does not claim arbitrary host power-loss durability for FAT drivers.
+
+Login loads the account snapshot; requests also load it lazily. VFS policy uses
+only the verified memory cache and does not allocate or call VFS under its cache
+spin lock. Live edits to the store are not supported. Offline test resets must
+clear both snapshots and reboot a disposable test image. No public revoke API
+or permissions-management GUI is added here.
+
+Native file/image SDK preflights request the corresponding special grant when
+an album operation needs it. Remembered refusal returns immediately without
+another prompt. Direct syscalls stay noninteractive and return EACCES; callers
+can explicitly use `xapi_RequestSpecialPermission` first.

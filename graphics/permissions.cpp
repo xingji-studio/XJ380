@@ -108,14 +108,30 @@ void graphics_permissions_poll()
                 text(panel_x + 20, panel_y + 184 + row * 18, line);
             }
         }
-        static const char *labels[] = {"R  Read ordinary files", "W  Write ordinary files", "CS Access own settings",
-            "NV Visit other directories", "SV Visit system directories", "SR Read system files", "SW Write system files"};
-        for (unsigned i = 0; i < 7; ++i)
+        if (prompt.special_id)
         {
-            uint8_t bit = XPERM_R >> i;
-            snprintf(line, sizeof(line), "%s  [%c -> %c] %s", labels[i], prompt.current & bit ? 'Y' : 'N',
-                     (prompt.current | prompt.asking) & bit ? 'Y' : 'N', prompt.asking & bit ? "REQUESTING" : "");
-            text(panel_x + 20, panel_y + 228 + i * 18, line);
+            const char *description = prompt.special_id == XSPT_ReadPicture ? "List and read your pictures" :
+                prompt.special_id == XSPT_WritePicture ? "Create and write your pictures" : "Delete your pictures";
+            snprintf(line, sizeof(line), "Special permission #%llu: %s", (unsigned long long)prompt.special_id,
+                     description);
+            text(panel_x + 20, panel_y + 230, line);
+            text(panel_x + 20, panel_y + 264, "Your choice is remembered for this user and executable.");
+            text(panel_x + 20, panel_y + 286, "Approval and denial both apply to future launches.");
+            text(panel_x + 20, panel_y + 308, "Other users' albums are never included.");
+            text(panel_x + 20, panel_y + 330, "Ordinary file grants cannot override this decision.");
+        }
+        else
+        {
+            static const char *labels[] = {"R  Read ordinary files", "W  Write ordinary files",
+                "CS Access own settings", "NV Visit other directories", "SV Visit system directories",
+                "SR Read system files", "SW Write system files"};
+            for (unsigned i = 0; i < 7; ++i)
+            {
+                uint8_t bit = XPERM_R >> i;
+                snprintf(line, sizeof(line), "%s  [%c -> %c] %s", labels[i], prompt.current & bit ? 'Y' : 'N',
+                         (prompt.current | prompt.asking) & bit ? 'Y' : 'N', prompt.asking & bit ? "REQUESTING" : "");
+                text(panel_x + 20, panel_y + 228 + i * 18, line);
+            }
         }
         draw_rect(sht_img, permission_ct_sheet_img, panel_x + 20, button_y, panel_x + panel_w / 2 - 10,
                   button_y + 34, {45, 112, 76, 255});

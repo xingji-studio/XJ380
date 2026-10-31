@@ -50,8 +50,10 @@ static void result(const char *operation, INT64 value)
 {
     char message[144], bits[8];
     binary(value > 0 && value <= XPERM_ALL ? (unsigned)value : 0, bits);
+    const char *state = value > 0 || value == -EACCES ? " (denied/unavailable)" :
+                        value < 0 ? " (error)" : " (OK)";
     snprintf(message, sizeof(message), "%s: result=%lld missing=%s mask=%u%s", operation, (long long)value, bits,
-             current_mask(), value > 0 ? " (denied/unavailable)" : value < 0 ? " (error)" : " (OK)");
+             current_mask(), state);
     log(message);
 }
 
@@ -277,6 +279,27 @@ static void action(unsigned id)
         else result("query only; no consent", xapi_QueryFileAccess(selected, XFA_READ));
         break;
     case 17: spawn("--inherit-spawn", true); break;
+    case 18: result("special: read pictures", xapi_RequestSpecialPermission(XSPT_ReadPicture)); break;
+    case 19: result("special: write pictures", xapi_RequestSpecialPermission(XSPT_WritePicture)); break;
+    case 20: result("special: delete pictures", xapi_RequestSpecialPermission(XSPT_DeletePicture)); break;
+    case 21:
+    {
+        UserInfo user = {};
+        xapi_GetCurrentUser(&user);
+        snprintf(path, sizeof(path), "/users/%s/picture", user.name);
+        log("Album queries do not request permissions; expected 0 or -13 for each independent operation.");
+        result("album read/list query", xapi_QueryFileAccess(path, XFA_READ | XFA_LIST));
+        result("album write query", xapi_QueryFileAccess(path, XFA_WRITE));
+        result("album delete query", xapi_QueryFileAccess(path, XFA_REMOVE));
+        log("Ordinary Visitor/Root masks do not override album decisions. Picker selection never grants them.");
+        break;
+    }
+    case 22:
+        spawn("--queue-special-read", false);
+        spawn("--queue-special-write", false);
+        log("Special children share this executable's persisted decisions; only undecided items display.");
+        break;
+    case 23: spawn("--recheck-special", false); break;
     }
     // Pointer/key events queued during a synchronous prompt belong to the old
     // view. They must not trigger another operation after consent or refusal.
@@ -288,7 +311,8 @@ static const char *buttons[] = {
     "读取系统文件 SR", "系统新文件 SW", "选择文件（不读写）", "读取已选文件",
     "另存测试新文件", "逐项申请全部权限", "切换 Admin", "恢复 Visitor",
     "新 Visitor 子进程", "两个进程排队申请", "fork / exec 继承", "导出测试报告",
-    "仅查询已选文件", "SpawnInherited 继承"
+    "仅查询已选文件", "SpawnInherited 继承", "相册读取特殊权限", "相册写入特殊权限",
+    "相册删除特殊权限", "相册权限探针", "两个特殊申请排队", "新进程复用特殊权限"
 };
 
 static void draw_text(int x, int y, const char *text, UINT32 color = 0x233247ff)
@@ -321,11 +345,11 @@ static void paint()
         draw_text(x + 10, y + 7, buttons[i]);
     }
     snprintf(header, sizeof(header), "Selected: %.105s", selected[0] ? selected : "(none)");
-    draw_text(20, 358, header);
-    xapi_DrawRect(window, 16, 382, 944, 546, 0xffffffff, true);
-    unsigned first = line_count > 8 ? line_count - 8 : 0;
-    for (unsigned i = first; i < line_count; ++i) draw_text(24, 390 + (i - first) * 18, lines[i % 64]);
-    draw_text(20, 554, "拒绝后可再次点击重试。写入只新建文件；系统探针写完即删除。报告保存在本程序目录。", 0x596b82ff);
+    draw_text(20, 398, header);
+    xapi_DrawRect(window, 16, 422, 944, 546, 0xffffffff, true);
+    unsigned first = line_count > 6 ? line_count - 6 : 0;
+    for (unsigned i = first; i < line_count; ++i) draw_text(24, 430 + (i - first) * 18, lines[i % 64]);
+    draw_text(20, 554, "普通权限可重试；特殊权限会记住批准和拒绝。测试写入只新建文件，报告保存在本程序目录。", 0x596b82ff);
     xapi_RefreshWindow(window);
     redraw = false;
 }
@@ -366,6 +390,12 @@ extern "C" int main(int argc, char **argv, char **)
         log("Queue child: sending one request now. See PID in the trusted prompt.");
         result("queue child request", xapiRequestPermissions(user_permissions_from_mask(bit)));
     }
+    if (!strcmp(mode, "--queue-special-read") || !strcmp(mode, "--queue-special-write"))
+        result("special queue child", xapi_RequestSpecialPermission(!strcmp(mode, "--queue-special-read") ?
+                                                                   XSPT_ReadPicture : XSPT_WritePicture));
+    if (!strcmp(mode, "--recheck-special"))
+        for (uint64_t id = XSPT_ReadPicture; id <= XSPT_DeletePicture; ++id)
+            result("new process special decision", xapi_RequestSpecialPermission(id));
     for (;;)
     {
         unsigned read = __atomic_load_n(&event_read, __ATOMIC_RELAXED);
@@ -378,7 +408,7 @@ extern "C" int main(int argc, char **argv, char **)
                 unsigned index = (click.x - 20) / 132;
                 if (index < 7 && (click.x - 20) % 132 <= 120) action(index);
             }
-            else if (click.y >= 150 && click.y < 342 && click.x >= 20)
+            else if (click.y >= 150 && click.y < 382 && click.x >= 20)
             {
                 unsigned column = (click.x - 20) / 230, row = (click.y - 150) / 40;
                 unsigned index = row * 4 + column;

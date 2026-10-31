@@ -109,6 +109,15 @@ static void *checked_calloc(size_t n, size_t size) { assert(!locked); return cal
 static void checked_free(void *p) { assert(!locked); free(p); }
 #define calloc checked_calloc
 #define free checked_free
+// These tests exercise the ordinary engine; special persistence has a
+// separate harness running its real implementation and filesystem adapter.
+static int special_permissions_access(pcb_t, const char *, const char *, int) { return 0; }
+static bool special_permissions_store_path(const char *, bool) { return false; }
+static uint64_t special_permissions_path_mask(const char *, int, const char *) { return 0; }
+static void special_permissions_store_exit(pcb_t) {}
+static int special_permissions_get(const char *, const char *, uint64_t) { return 0; }
+static int special_permissions_cached(const char *, const char *, uint64_t) { return 0; }
+static int special_permissions_save(const char *, const char *, uint64_t, bool) { return 0; }
 #include "permissions_production.inc"
 #undef calloc
 #undef free

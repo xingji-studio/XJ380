@@ -155,6 +155,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_syscall_metadata.py -v
           python3 -m unittest discover -s tests -p test_ext4_attribute_policy.py -v
           python3 -m unittest discover -s tests -p test_permission_create_anchors.py -v
+          python3 -m unittest discover -s tests -p test_special_permissions.py -v
 
       - name: Check bootstrap tools
         run: |

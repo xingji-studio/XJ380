@@ -12,7 +12,7 @@
 #include "../include/user/file_access.h"
 using UINT64 = uint64_t;
 using INT64 = int64_t;
-enum { XAPI_QUERY_FILE_ACCESS, XAPI_REQUEST_FILE_ACCESS, SYS_GETPID, SYS_OPEN };
+enum { XAPI_QUERY_FILE_ACCESS, XAPI_REQUEST_FILE_ACCESS, XAPI_REQUEST_SPECIAL_PERMISSION, SYS_GETPID, SYS_OPEN };
 static std::atomic<unsigned> mask(96), session(127), approved(0), asks(0), io_calls(0), pid(42);
 static std::atomic<bool> block_request(false), entered(false);
 static unsigned required(const char *path, UINT64 flags)
@@ -25,6 +25,7 @@ static unsigned required(const char *path, UINT64 flags)
 static UINT64 enter_syscall(UINT64 number, UINT64 a, UINT64 b, UINT64 c, UINT64, UINT64, UINT64)
 {
     if (number == SYS_GETPID) return pid;
+    if (number == XAPI_REQUEST_SPECIAL_PERMISSION) return a == XSPT_ReadPicture ? 0 : (UINT64)-EACCES;
     const char *path = (const char *)a;
     if (number == SYS_OPEN) { ++io_calls; return 7; }
     if (!path) return (UINT64)-EFAULT;
@@ -88,5 +89,7 @@ int main()
     block_request = false;
     first.join();
     assert(asks == before + 1);
+    assert(xapi_RequestSpecialPermission(XSPT_ReadPicture) == 0);
+    assert(xapi_RequestSpecialPermission(XSPT_Zero) == -EACCES); // Wrapper forwards the full ID unchanged.
     puts("SDK consent, denial, retry, no truncation, partial grants, fork and concurrent refresh passed");
 }

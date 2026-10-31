@@ -31,6 +31,11 @@ extern "C" int xj380_ensure_file_access(const char *path, uint64_t access)
 extern "C" int xj380_auto_file_access(const char *path, uint64_t access)
 {
     INT64 needed = xapi_QueryFileAccess(path, access);
+    // Special scopes are not ordinary seven-bit failures. Their persistent
+    // decision is queried/applied by the kernel; remembered refusal never
+    // displays again. Ordinary grants are not offered on this retry.
+    if (needed == -EACCES && __atomic_load_n(&automatic_permissions, __ATOMIC_ACQUIRE))
+        return access_result((INT64)enter_syscall(XAPI_REQUEST_FILE_ACCESS, (uint64_t)path, access, 0, 0, 0, 0));
     if (needed <= 0) return access_result(needed);
     if (needed & ~XPERM_ALL) return access_result(-EIO);
     if (!__atomic_load_n(&automatic_permissions, __ATOMIC_ACQUIRE)) return access_result(needed);
@@ -60,4 +65,9 @@ extern "C" void xj380_reset_permission_prompts(void)
 extern "C" void xj380_set_automatic_permissions(bool enabled)
 {
     __atomic_store_n(&automatic_permissions, enabled, __ATOMIC_RELEASE);
+}
+
+extern "C" INT64 xapi_RequestSpecialPermission(uint64_t spid)
+{
+    return (INT64)enter_syscall(XAPI_REQUEST_SPECIAL_PERMISSION, spid, 0, 0, 0, 0, 0);
 }
