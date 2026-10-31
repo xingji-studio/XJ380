@@ -207,8 +207,10 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "browser", "nut"):
+    for name in ("calc", "texter", "alarmclock", "space-paint", "picturer", "gallery", "browser", "nut"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
+    cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
                  "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
@@ -221,6 +223,7 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
+    cp(ROOT / "docs/GALLERY.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
@@ -247,6 +250,8 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "user/space-paint/assets/space-paint.png", root / "system/resources/icon")
     (root / "system/licenses/space-paint").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "user/space-paint/assets/LICENSE.LodePNG", root / "system/licenses/space-paint")
+    (root / "system/licenses/gallery").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/space-paint/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
 
 
 def copy_modules(root: Path) -> None:
@@ -566,6 +571,7 @@ def size_report() -> None:
             Path("out/alarmclock.elf"),
             Path("out/space-paint.elf"),
             Path("out/picturer.elf"),
+            Path("out/gallery.elf"),
             Path("out/permission-demo.elf"),
             Path("out/browser.elf"),
             Path("out/httpget.elf"),

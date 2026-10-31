@@ -354,6 +354,16 @@ static ENTRIES: &[StaticEntry] = &[
         keywords: b"picture image viewer picturer tupian chakankan",
     },
     StaticEntry {
+        title_zh: b"\xe7\x9b\xb8\xe5\x86\x8c\0",
+        title_en: b"Gallery\0",
+        subtitle_zh: b"\xe6\xb5\x8f\xe8\xa7\x88\xe3\x80\x81\xe6\x90\x9c\xe7\xb4\xa2\xe5\x92\x8c\xe7\xae\xa1\xe7\x90\x86\xe7\x85\xa7\xe7\x89\x87\0",
+        subtitle_en: b"Browse, search and manage photos\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/gallery/gallery.elf",
+        arg: b"",
+        keywords: b"gallery album photos photo pictures xiangce zhaopian tupian",
+    },
+    StaticEntry {
         title_zh: b"\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\0",
         title_en: b"Browser\0",
         subtitle_zh: b"/apps/builtin/browser/browser.elf\0",

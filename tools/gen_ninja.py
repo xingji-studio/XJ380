@@ -728,6 +728,18 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             ROOT / "third_party/litehtml/containers/test/lodepng.h",
         ],
     ))
+    gallery_sources = [
+        "gallery/main.cpp", "gallery/app.cpp", "gallery/ui.cpp", "gallery/library.cpp",
+        "space-paint/canvas.cpp", "space-paint/tools.cpp", "space-paint/history.cpp",
+        "space-paint/image_io.cpp", "space-paint/png_codec.cpp",
+    ]
+    targets.append(grouped_cpp_app(
+        n, "gallery", gallery_sources, "gallery", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/gallery", "user/space-paint", "user/picturer") + [
+            ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
+            ROOT / "third_party/litehtml/containers/test/lodepng.h",
+        ],
+    ))
     targets.append(grouped_cpp_app(n, "taskmgr", ["taskmgr/taskmgr.cpp"], "taskmgr", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "filedlg", ["filedlg/filedlg.cpp"], "filedlg", core_objs, liballoc, common_implicit))
     targets.append(
