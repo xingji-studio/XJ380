@@ -640,18 +640,33 @@ def find_browser_builtins(clang: str | None = None) -> tuple[str | None, str]:
             return override, "BROWSER_BUILTINS"
         return None, f"BROWSER_BUILTINS points to a missing file: {override}"
 
+    filename = "libclang_rt.builtins-x86_64.a"
     clang_bin = clang or find_tool(["clang"])
     if clang_bin:
+        # Ask the selected driver first instead of assuming its installation layout.
+        library = capture([clang_bin, "--rtlib=compiler-rt", "--print-libgcc-file-name"])
+        candidate = Path(library)
+        if candidate.name == filename and candidate.is_file():
+            return str(candidate), "clang compiler-rt runtime"
+
         runtime_dir = capture([clang_bin, "--print-runtime-dir"])
-        candidate = Path(runtime_dir) / "libclang_rt.builtins-x86_64.a" if runtime_dir else Path()
-        if candidate.is_file():
+        candidate = Path(runtime_dir) / filename
+        if runtime_dir and candidate.is_file():
             return str(candidate), "clang runtime dir"
 
-    matches = sorted(Path("/usr/lib/clang").glob("**/libclang_rt.builtins-x86_64.a"))
-    if matches:
-        return str(matches[-1]), "/usr/lib/clang"
+        resource_dir = capture([clang_bin, "--print-resource-dir"])
+        candidate = Path(resource_dir) / "lib/linux" / filename
+        if resource_dir and candidate.is_file():
+            return str(candidate), "clang resource dir"
 
-    return None, "libclang_rt.builtins-x86_64.a not found"
+    # Debian/Ubuntu may install runtimes only below a versioned LLVM prefix.
+    # Explicit path segments also follow version-directory symlinks.
+    for pattern in ("/usr/lib/clang/*/lib/linux", "/usr/lib/llvm-*/lib/clang/*/lib/linux"):
+        matches = sorted(path for path in glob.glob(f"{pattern}/{filename}") if Path(path).is_file())
+        if matches:
+            return matches[-1], pattern
+
+    return None, f"{filename} not found; install libclang-rt-dev or set BROWSER_BUILTINS"
 
 
 def check_tools() -> None:
@@ -716,7 +731,8 @@ def check_tools() -> None:
     else:
         print(f"[缺失] libclang_rt.builtins       浏览器/httpget/nut 链接需要 compiler-rt builtins")
         missing.append(("libclang_rt.builtins-x86_64.a", builtins_source,
-                        "sudo apt install clang；或设置 BROWSER_BUILTINS=/path/to/libclang_rt.builtins-x86_64.a"))
+                        "sudo apt install clang libclang-rt-dev；或设置 "
+                        "BROWSER_BUILTINS=/path/to/libclang_rt.builtins-x86_64.a"))
 
     if missing:
         print("\n缺失工具和建议安装命令：")

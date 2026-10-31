@@ -33,6 +33,7 @@ jobs:
           sudo apt-get install -y \
             build-essential \
             clang \
+            libclang-rt-dev \
             lld \
             nasm \
             ninja-build \
@@ -53,24 +54,16 @@ jobs:
           rustup target add x86_64-unknown-none
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
+      - name: Test clang builtins discovery
+        run: python3 -m unittest discover -s tests -p test_browser_builtins.py -v
+
       - name: Resolve clang builtins path
         id: builtins
         shell: bash
         run: |
           set -euo pipefail
-          path=""
-          runtime_dir="$(clang --print-runtime-dir 2>/dev/null || true)"
-          if [[ -n "${runtime_dir}" && -f "${runtime_dir}/libclang_rt.builtins-x86_64.a" ]]; then
-            path="${runtime_dir}/libclang_rt.builtins-x86_64.a"
-          else
-            path="$(find /usr/lib/clang -type f -name 'libclang_rt.builtins-x86_64.a' | sort -V | tail -n 1 || true)"
-          fi
-
-          if [[ -z "${path}" || ! -f "${path}" ]]; then
-            echo "Cannot find libclang_rt.builtins-x86_64.a"
-            exit 1
-          fi
-
+          path="$(python3 tools/ninja_build.py browser-builtins)"
+          echo "Using clang builtins: ${path}"
           echo "path=${path}" >> "${GITHUB_OUTPUT}"
 
       - name: Generate Ninja graph
