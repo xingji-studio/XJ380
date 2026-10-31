@@ -29,6 +29,7 @@
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
+#include <task/kernel_worker.h>
 #include <ttf.h>
 #include <user/user.h>
 
@@ -319,8 +320,12 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     return true;
 }
 
-static void graphics_worker(void *)
+static int (*installer_boot_launch)();
+static unsigned char installer_graphics_tag;
+
+static void graphics_worker(void *argument)
 {
+    const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
     init_sheet(*fbc, &graphics_sheet_info);
@@ -367,6 +372,23 @@ static void graphics_worker(void *)
 
     user_session_use_root();
     init_xuls();
+    if (installer_boot)
+    {
+        // The normal credential launcher gives an explicit bootstrap Admin
+        // process before a login session exists. No synthetic Root user is
+        // created, and the native service still checks that original process.
+        int result = installer_boot_launch ? installer_boot_launch() : -ENODEV;
+        write_serial_fmt("graphics: installer launch result=%d\n", result);
+        while (true)
+        {
+            graphics_dispatch_keyboard_character();
+            toast_manager_flush();
+            if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+            flush_sheet_damage_queue(sht_img);
+            serial_show_screen_overlay_now();
+            scheduler_yield();
+        }
+    }
     create_user_process_from_file((char *)"/apps/system/login/login.elf", NULL, NULL);
     while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
@@ -421,7 +443,7 @@ static void graphics_worker(void *)
     }
 }
 
-extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
+static int graphics_start(void *argument)
 {
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
@@ -461,6 +483,30 @@ extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlma
      * the original built-in XJ380 implementation. */
     keyboard_init();
     mouse_init();
-    create_kernel_thread((void *)graphics_worker, NULL, (char *)"graphics", NULL);
+    size_t tid = create_kernel_worker((void *)graphics_worker, argument, "graphics");
+    if ((int64_t)tid < 0)
+    {
+        OpenXJ380Socket_UnregisterProcessExitHook(graphics_process_exit);
+        OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return (int)tid;
+    }
     return 0;
+}
+
+extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
+{
+    return graphics_start(NULL);
+}
+
+// Product installer module entry; it shares the normal compositor/input
+// initialization while keeping normal login/desktop startup unchanged.
+extern "C" __attribute__((used, visibility("default"))) int xj380_graphics_start_installer(int (*launch)())
+{
+    if (!launch || installer_boot_launch) return -EINVAL;
+    installer_boot_launch = launch;
+    int error = graphics_start(&installer_graphics_tag);
+    if (error) installer_boot_launch = NULL;
+    return error;
 }

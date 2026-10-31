@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <cassert>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+#include "root_binding.h"
+#include "partition_types.inc"
+
+struct device_t { size_t sector_size = 512, size = 0; unsigned flag = 1, type = 1; char drive_name[64] = "nvme0"; };
+struct vfs_node {};
+using vfs_node_t = vfs_node *;
+static constexpr unsigned DEVICE_BLOCK = 1, VFS_STATUS_SUCCESS = 0;
+static constexpr uint64_t BOOT_FLAG_BOUND_ROOT = 1ULL << 8;
+struct BOOT_CONFIG { uint64_t boot_flags; XJ_ROOT_BINDING root_binding; };
+static BOOT_CONFIG configuration;
+static BOOT_CONFIG *EFI_BC = &configuration;
+static vfs_node root_node;
+static vfs_node_t rootdir = &root_node;
+static partition_t partitions[MAX_PARTITIONS_NUM];
+static size_t partition_num;
+#include "partition_identity.inc"
+static PartitionGptIdentity partition_gpt_disks[256];
+static bool partition_inventory_complete = true;
+static device_t devices[256];
+static std::vector<uint8_t> disk;
+static unsigned native_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
+static int adapter_error;
+static std::string mounted_path;
+static device_t *get_device(size_t index) { return index < 256 && devices[index].flag ? &devices[index] : nullptr; }
+static void pr_info(const char *, ...) {}
+static void pr_debug(const char *, ...) {}
+static void pr_warn(const char *, ...) {}
+static void write_serial_string(const char *) {}
+static void delay_ms_hp(unsigned) {}
+static size_t vfs_read(vfs_node_t, void *output, size_t offset, size_t bytes)
+{
+    if (offset > disk.size() || bytes > disk.size() - offset) return 0;
+    memcpy(output, disk.data() + offset, bytes);
+    return bytes;
+}
+static bool root_probe_partition(const char *) { ++legacy_probes; return true; }
+static bool mount_named_root_fallback() { ++fallback_calls; return false; }
+static int vfs_mount(const char *, vfs_node_t) { ++legacy_mounts; return VFS_STATUS_SUCCESS; }
+struct RootHalt {};
+[[noreturn]] static void root_mount_halt() { throw RootHalt{}; }
+static int ext4fs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *binding)
+{
+    ++native_mounts;
+    mounted_path = path;
+    assert(binding == &EFI_BC->root_binding);
+    assert(xj_root_binding_kernel_bytes(binding) == 12345 && xj_root_binding_kernel_crc32c(binding) == 0x12345678);
+    if (adapter_error) return adapter_error;
+    for (unsigned i = 0; i < 16; ++i)
+        if (xj_root_binding_ext4_uuid(binding)[i] != i + 1) return -EXDEV;
+    return 0;
+}
+#include "partition_production.inc"
+
+static std::vector<uint8_t> original;
+static void set32(uint8_t *bytes, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i) bytes[i] = uint8_t(value >> (8 * i));
+}
+static void seal_binding() { set32(configuration.root_binding.bytes + 92,
+                                  xj_root_binding_crc32c(configuration.root_binding.bytes, 92)); }
+static void initialize()
+{
+    disk = original;
+    partition_num = 0;
+    memset(partitions, 0, sizeof(partitions));
+    memset(partition_gpt_disks, 0, sizeof(partition_gpt_disks));
+    partition_inventory_complete = true;
+    memset(&configuration, 0, sizeof(configuration));
+    configuration.boot_flags = BOOT_FLAG_BOUND_ROOT;
+    auto *binding = configuration.root_binding.bytes;
+    memcpy(binding, "XJROOT01", 8);
+    set32(binding + 8, 1);
+    set32(binding + 12, 96);
+    memcpy(binding + 16, disk.data() + 568, 16);
+    memcpy(binding + 32, disk.data() + 1040, 16);
+    memcpy(binding + 48, disk.data() + 1168, 16);
+    for (unsigned i = 0; i < 16; ++i) binding[64 + i] = uint8_t(i + 1);
+    set32(binding + 80, 12345);
+    set32(binding + 88, 0x12345678);
+    seal_binding();
+    devices[0].size = disk.size();
+    devices[0].flag = 1;
+    assert(parser_block_device(rootdir, devices[0], 0));
+    assert(partition_num == 2 && partition_gpt_disks[0].seen && partition_gpt_disks[0].complete);
+    native_mounts = legacy_mounts = legacy_probes = fallback_calls = writes = 0;
+    adapter_error = 0;
+    mounted_path.clear();
+}
+static void refused(bool reaches_adapter = false)
+{
+    bool halted = false;
+    try { mount_root(); } catch (RootHalt) { halted = true; }
+    assert(halted && native_mounts == unsigned(reaches_adapter));
+    assert(!legacy_mounts && !legacy_probes && !fallback_calls && !writes);
+}
+static void identities_and_no_fallback()
+{
+    initialize();
+    assert(partition_crc32("123456789", 9, false) == 0xcbf43926U);
+    mount_root();
+    assert(native_mounts == 1 && mounted_path == "/dev/nvme0p0" && !legacy_probes && !legacy_mounts);
+    initialize();
+    std::swap(partitions[0], partitions[1]);
+    mount_root();
+    assert(native_mounts == 1 && mounted_path == "/dev/nvme0p1");
+    initialize(); configuration.root_binding.bytes[92] ^= 1; refused();
+    initialize(); configuration.root_binding.bytes[16] ^= 1; seal_binding(); refused();
+    initialize(); partitions[0].unique_partition_guid[0] ^= 1; refused();
+    initialize(); partitions[1].unique_partition_guid[0] ^= 1; refused();
+    initialize(); partition_gpt_disks[1] = partition_gpt_disks[0]; refused(); // Empty cloned GPT disk.
+    initialize(); partitions[2] = partitions[0]; partitions[2].vdisk_id = 1; ++partition_num; refused();
+    initialize(); partitions[2] = partitions[1]; partitions[2].vdisk_id = 1; ++partition_num; refused();
+    initialize(); partitions[1].vdisk_id = 1; refused();
+    initialize(); partitions[0].partition_type_guid[0] ^= 1; refused();
+    initialize(); partitions[1].partition_type_guid[0] ^= 1; refused();
+    initialize(); partitions[0].disk_guid[0] ^= 1; refused();
+    initialize(); partition_inventory_complete = false; refused();
+    initialize(); partition_gpt_disks[1].seen = true; refused();
+    initialize(); memset(configuration.root_binding.bytes + 64, 0, 16); seal_binding(); refused();
+    initialize(); configuration.root_binding.bytes[64] ^= 1; seal_binding(); refused(true);
+    initialize(); adapter_error = -EIO; refused(true);
+    initialize(); devices[0].flag = 0; refused();
+    initialize(); configuration.boot_flags = 0; mount_root();
+    assert(legacy_probes == 1 && legacy_mounts == 1 && !native_mounts);
+}
+static void reseal_gpt()
+{
+    auto *header = reinterpret_cast<GPT_DPT *>(disk.data() + 512);
+    header->partition_entry_array_crc32 = partition_crc32(disk.data() + 1024, 128 * 128, false);
+    header->header_crc32 = partition_crc32(header, header->header_size, true);
+}
+static void inventory_integrity()
+{
+    initialize();
+    disk[450] = 0x0c; // Hybrid MBR must not hide its actual GPT identities.
+    partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0));
+    assert(partition_num == 2 && partition_gpt_disks[0].complete);
+    initialize(); disk[528] ^= 1; partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0));
+    assert(!partition_gpt_disks[0].complete); refused();
+    initialize(); disk[1024 + 56] ^= 1; partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0)); refused();
+    initialize();
+    auto *esp = reinterpret_cast<GPT_DPTE *>(disk.data() + 1152);
+    esp->starting_lba = 700;
+    reseal_gpt(); partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0)); refused();
+    initialize();
+    memset(disk.data() + 1040, 0, 16); reseal_gpt(); partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0)); refused();
+    initialize();
+    memcpy(disk.data() + 1168, disk.data() + 1040, 16); reseal_gpt(); partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0)); refused();
+    initialize();
+    memset(disk.data() + 1024, 0, 128 * 128); reseal_gpt();
+    assert(parser_block_device(rootdir, devices[0], 1));
+    assert(partition_gpt_disks[1].seen && partition_gpt_disks[1].complete);
+    refused(); // An independently parsed empty GPT clone still makes disk GUID ambiguous.
+}
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    std::ifstream input(argv[1], std::ios::binary);
+    original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    assert(original.size() == 1024 * 512);
+    identities_and_no_fallback();
+    inventory_integrity();
+    std::puts("actual GPT inventory/bound root selector/no-fallback: passed");
+}

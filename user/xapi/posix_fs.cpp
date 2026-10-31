@@ -161,12 +161,8 @@ extern "C" int ftruncate(int fd, off_t length)
 
 extern "C" int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags)
 {
-    // FAT/当前 VFS 时间戳写入尚不完整；先作为成功空操作兼容 cp -p/touch 的普通路径。
-    (void)dirfd;
-    (void)path;
-    (void)times;
-    (void)flags;
-    return 0;
+    return (int)__xposix_ret(enter_syscall(SYS_UTIMENSAT, dirfd, (uint64_t)path, (uint64_t)times,
+                                         (uint64_t)flags, 0, 0));
 }
 
 extern "C" int getdents(int fd, struct dirent *dents, size_t size)

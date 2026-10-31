@@ -41,7 +41,7 @@ struct thread_control_block { pcb_t parent_group; TaskStatus status; };
 using tcb_t = thread_control_block *;
 tcb_t get_current_task();
 ''')
-            stub('task/scheduler.h', '#pragma once\nvoid scheduler_yield();\n')
+            stub('task/scheduler.h', '#pragma once\n#include <task/pcb.h>\nvoid scheduler_yield();\nbool scheduler_task_referenced(tcb_t);\n')
             stub('smp/smp.h', r'''
 #pragma once
 #include <task/pcb.h>
@@ -71,7 +71,14 @@ static PROCESSOR_INFO cpus[MAX_CPU_NUM] = {{&owner}, {&waiter}};
 static tcb_t current = &owner;
 static mutex_t mutex;
 static int yields, phase;
+static tcb_t selected, previous;
 tcb_t get_current_task() { return current; }
+bool scheduler_task_referenced(tcb_t task)
+{
+    if (task == selected || task == previous) return true;
+    for (const auto &cpu : cpus) if (cpu.current_task == task) return true;
+    return false;
+}
 uint64_t get_cpu_num() { return MAX_CPU_NUM; }
 PROCESSOR_INFO *get_cpu(uint64_t i) { assert(i < MAX_CPU_NUM); return &cpus[i]; }
 void scheduler_yield()
@@ -132,6 +139,12 @@ int main()
     cpus[0].current_task = nullptr;
     assert(mutex_lock(&mutex) == 0);
     assert(!mutex_abort_for_process(&mutex, &other));
+    selected = &owner;
+    assert(!mutex_abort_for_process(&mutex, &process));
+    selected = nullptr;
+    previous = &owner;
+    assert(!mutex_abort_for_process(&mutex, &process));
+    previous = nullptr;
     assert(mutex_abort_for_process(&mutex, &process));
     assert(mutex.owner == nullptr && mutex.rcc == 0 && mutex.state == MUTEX_UNLOCKED);
     assert(mutex_lock(&mutex) == 0);

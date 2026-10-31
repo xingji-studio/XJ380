@@ -117,8 +117,13 @@ class DiskImageTests(unittest.TestCase):
             output = subprocess.run(["debugfs", "-R", f'cat "{name}"', str(root_image)],
                                     check=True, capture_output=True)
             self.assertEqual(output.stdout, expected, name)
-        for name in images.BOOT_FILES:
+        for name in images.ESP_BOOT_FILES:
             self.assertEqual(self.fat_file(self.image, esp[1], name), self.content[name])
+        descriptor = self.fat_file(self.image, esp[1], images.ROOT_BINDING_PATH)
+        self.assertEqual(images.parse_root_binding(descriptor)["kernel_size"], len(self.content["system/kernel.krl"]))
+        missing_marker = subprocess.run(["mcopy", "-i", f"{self.image}@@{esp[1] * 512}",
+                                         "::/system/activept.cfk", str(self.work / "no-marker")], capture_output=True)
+        self.assertNotEqual(missing_marker.returncode, 0)
         missing = subprocess.run(["mcopy", "-i", f"{self.image}@@{esp[1] * 512}",
                                   "::/config/README.md", str(self.work / "must-not-exist")], capture_output=True)
         self.assertNotEqual(missing.returncode, 0)
@@ -174,43 +179,74 @@ class ImageBuildOptionTests(unittest.TestCase):
             build = load("staging_" + prefix.name, prefix / "tools/ninja_build.py")
             with tempfile.TemporaryDirectory() as directory:
                 image = Path(directory) / "output.img"
+                explicit_image = Path(directory) / "selected output.img"
                 stage = Path(directory) / "stage"
-                with mock.patch.dict(os.environ, {"VDISK_FS": "fat32", "VDISK_IMAGE": str(image),
-                                                  "VDISK_ROOT": str(stage), "VDISK_SIZE_MIB": "512",
-                                                  "VDISK_ESP_MIB": "96"}), \
-                     mock.patch.object(build, "stage_full_system") as staging, \
-                     mock.patch.object(build, "reset_dir"), \
-                     mock.patch.object(build, "run") as execute:
-                    for complete in (False, True):
-                        build.vdisk(complete=complete)
-                        staging.assert_called_with(stage, include_linux_compat=complete)
-                        command = execute.call_args.args[0]
-                        self.assertEqual(command[command.index("--fs") + 1], "fat32")
-                        self.assertEqual(command[command.index("--image") + 1], str(image))
-                        self.assertEqual(command[command.index("--esp-mib") + 1], "96")
-                    build.vdisk(complete=False, filesystem="fat32")
-                    command = execute.call_args.args[0]
-                    self.assertEqual(command[command.index("--fs") + 1], "fat32")
+                for filesystem in ("fat32", "ext4"):
+                    # Exercise environment selection and explicit override of
+                    # the opposite value, including an explicit output path.
+                    for explicit in (False, True):
+                        environment_fs = ("ext4" if filesystem == "fat32" else "fat32") if explicit else filesystem
+                        environment = {"VDISK_FS": environment_fs, "VDISK_IMAGE": str(image),
+                                       "VDISK_ROOT": str(stage), "VDISK_SIZE_MIB": "512", "VDISK_ESP_MIB": "96",
+                                       "VDISK_FAT_MIB": "384", "VDISK_SUDO": ""}
+                        for complete in (False, True):
+                            with self.subTest(prefix=prefix, filesystem=filesystem, explicit=explicit, complete=complete), \
+                                 mock.patch.dict(os.environ, environment), \
+                                 mock.patch.object(build, "stage_full_system") as staging, \
+                                 mock.patch.object(build, "reset_dir") as reset, \
+                                 mock.patch.object(build, "run") as execute:
+                                options = {"filesystem": filesystem, "image_path": explicit_image} if explicit else {}
+                                build.vdisk(complete=complete, **options)
+                                staging.assert_called_once_with(stage, include_linux_compat=complete,
+                                                                filesystem=filesystem)
+                                execute.assert_called_once()
+                                self.assertEqual(reset.call_args_list,
+                                                 [mock.call(stage, explain_fix=True), mock.call(stage, explain_fix=True)])
+                                command = execute.call_args.args[0]
+                                formatter = Path(command[1])
+                                expected_formatter = (build.provider_path("tools", "make_disk_image.py")
+                                                      if prefix == ROOT else prefix / "tools/make_disk_image.py")
+                                self.assertEqual(formatter, expected_formatter)
+                                self.assertTrue(formatter.is_file(), f"selected formatter does not exist: {formatter}")
+                                self.assertEqual(command[command.index("--fs") + 1], filesystem)
+                                self.assertEqual(command[command.index("--image") + 1],
+                                                 str(explicit_image if explicit else image))
+                                self.assertEqual(command[command.index("--root") + 1], str(stage))
+                                self.assertEqual(command[command.index("--size-mib") + 1], "512")
+                                self.assertEqual(command[command.index("--esp-mib") + 1], "96")
+                                if filesystem == "fat32":
+                                    self.assertEqual(command[command.index("--fat-mib") + 1], "384")
+                                else:
+                                    self.assertNotIn("--fat-mib", command)
 
-    def test_ext4_system_images_fail_before_touching_staging_or_output(self):
+    def test_unknown_filesystem_fails_before_touching_staging_or_output(self):
         for prefix in (ROOT, ROOT / "OpenXJ380"):
-            build = load("disabled_ext4_" + prefix.name, prefix / "tools/ninja_build.py")
+            build = load("unknown_filesystem_" + prefix.name, prefix / "tools/ninja_build.py")
             with tempfile.TemporaryDirectory() as directory:
                 image = Path(directory) / "existing.img"
                 image.write_bytes(b"previous working image")
-                with mock.patch.dict(os.environ, {"VDISK_FS": "ext4", "VDISK_IMAGE": str(image)}), \
-                     mock.patch.object(build, "stage_full_system") as staging, \
-                     mock.patch.object(build, "reset_dir") as reset, \
-                     mock.patch.object(build, "run") as execute:
-                    for complete in (False, True):
-                        for options in ({}, {"filesystem": "ext4"}):
-                            with self.subTest(prefix=prefix, complete=complete, options=options):
-                                with self.assertRaisesRegex(SystemExit, "license-compatible kernel driver"):
-                                    build.vdisk(complete=complete, **options)
-                    staging.assert_not_called()
-                    reset.assert_not_called()
-                    execute.assert_not_called()
-                self.assertEqual(image.read_bytes(), b"previous working image")
+                stage = Path(directory) / "existing stage"
+                stage.mkdir()
+                sentinel = stage / "keep.txt"
+                sentinel.write_bytes(b"previous staging data")
+                for complete in (False, True):
+                    for explicit in (False, True):
+                        environment = {"VDISK_FS": "fat32" if explicit else "unsupported",
+                                       "VDISK_IMAGE": str(image), "VDISK_ROOT": str(stage)}
+                        with self.subTest(prefix=prefix, complete=complete, explicit=explicit), \
+                             mock.patch.dict(os.environ, environment), \
+                             mock.patch.object(build, "stage_full_system") as staging, \
+                             mock.patch.object(build, "reset_dir") as reset, \
+                             mock.patch.object(build, "run") as execute:
+                            options = {"filesystem": "unsupported"} if explicit else {}
+                            with self.assertRaisesRegex(SystemExit, "VDISK_FS must be fat32 or ext4"):
+                                build.vdisk(complete=complete, **options)
+                            staging.assert_not_called()
+                            reset.assert_not_called()
+                            execute.assert_not_called()
+                            self.assertEqual(image.read_bytes(), b"previous working image")
+                            self.assertEqual(sentinel.read_bytes(), b"previous staging data")
+                            self.assertEqual(sorted(path.name for path in stage.iterdir()), ["keep.txt"])
 
     def test_product_and_provider_qemu_use_the_selected_image(self):
         for prefix in (ROOT, ROOT / "OpenXJ380"):

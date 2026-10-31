@@ -42,10 +42,20 @@ VDISK_IMAGE=out/XJ380-fat32.img ninja -f build.ninja vdisk
 VDISK_IMAGE=out/XJ380-fat32.img ninja -f build.ninja justrun
 ```
 
-当前内核没有可用的 ext4 驱动。`VDISK_FS=ext4` 和 `--fs ext4` 会在修改暂存目录、输出
-镜像之前报错。独立宿主打包工具仍保留 ext4 格式测试能力，但不代表系统可以从该分区运行。
-新的驱动必须满足闭源主项目与 Apache-2.0 内核的授权要求；接入步骤见
-[ext4 接入计划](docs/EXT4.md)。安装器仍使用 FAT32。
+原生 Apache-2.0 ext4 驱动已接入普通 VFS，支持日志读写、创建、删除、增长、
+截断、重命名及 xattr。可生成 ext4 系统根分区＋FAT32 EFI 引导分区：
+
+```bash
+VDISK_FS=ext4 VDISK_IMAGE=out/XJ380-ext4.img ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-ext4.img ninja -f build.ninja justrun
+# 对已编译的产物直接打包：
+python3 tools/ninja_build.py vdisk --fs ext4 --image out/XJ380-ext4.img
+```
+
+默认打包仍为 FAT32。原生安装器支持全新安装 ext4＋FAT32 双分区，旧安装路径保留 FAT32。
+ext4 镜像通过 GUID、文件系统 UUID 和
+内核校验绑定引导分区与系统分区；单独替换其中一份内核会被拒绝启动，应重新打包
+完整镜像。支持范围、掉电恢复测试和许可证审查见 [ext4 文档](docs/EXT4.md)。
 
 ## 更新版本信息
 

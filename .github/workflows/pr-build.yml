@@ -40,6 +40,7 @@ jobs:
             mtools \
             dosfstools \
             gdisk \
+            e2fsprogs \
             qemu-system-x86 \
             qemu-utils \
             xorriso \
@@ -75,6 +76,83 @@ jobs:
       - name: Generate Ninja graph
         run: |
           python3 tools/gen_ninja.py --out build.ninja
+
+      - name: Verify native ext4 source policy and storage behavior
+        run: |
+          python3 OpenXJ380/tools/check_ext4_sources.py --root OpenXJ380
+          python3 -m unittest discover -s tests -p test_ext4_source_policy.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4.py -v
+          python3 -m unittest discover -s tests -p test_vfs_readonly.py -v
+          python3 -m unittest discover -s tests -p test_vfs_mount_errors.py -v
+          python3 -m unittest discover -s tests -p test_vfs_legacy_unmount.py -v
+          python3 -m unittest discover -s tests -p test_fat32_image_geometry.py -v
+          python3 -m unittest discover -s tests -p test_boot_memory.py -v
+          python3 -m unittest discover -s tests -p test_installer_boot_proof.py -v
+          python3 -m unittest discover -s tests -p test_block_source.py -v
+          python3 -m unittest discover -s tests -p test_installer_loader.py -v
+          python3 -m unittest discover -s tests -p test_installer_build_profile.py -v
+          python3 -m unittest discover -s tests -p test_installer_entry_gates.py -v
+          python3 -m unittest discover -s tests -p test_installer_session_runtime.py -v
+          python3 -m unittest discover -s tests -p test_installer_source_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_installer_jobs.py -v
+          python3 -m unittest discover -s tests -p test_installer_native_service.py -v
+          python3 -m unittest discover -s tests -p test_installer_native_ui.py -v
+          python3 -m unittest discover -s tests -p test_installer_native_runner.py -v
+          python3 -m unittest discover -s tests -p test_installer_managed_root.py -v
+          python3 -m unittest discover -s tests -p test_kernel_worker.py -v
+          python3 -m unittest discover -s tests -p test_installer_private_root.py -v
+          python3 -m unittest discover -s tests -p test_installer_package.py -v
+          python3 -m unittest discover -s tests -p test_installer_package_consumers.py -v
+          python3 -m unittest discover -s tests -p test_installer_gpt.py -v
+          python3 -m unittest discover -s tests -p test_installer_disk_layout.py -v
+          python3 -m unittest discover -s tests -p test_installer_esp.py -v
+          python3 -m unittest discover -s tests -p test_installer_esp_verify.py -v
+          python3 -m unittest discover -s tests -p test_installer_ext4_verify.py -v
+          python3 -m unittest discover -s tests -p test_installer_factory.py -v
+          python3 -m unittest discover -s tests -p test_ahci_flush.py -v
+          python3 -m unittest discover -s tests -p test_ahci_capacity.py -v
+          python3 -m unittest discover -s tests -p test_hpet_counter.py -v
+          python3 -m unittest discover -s tests -p test_nvme_flush.py -v
+          python3 -m unittest discover -s tests -p test_native_journal.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_write.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_format.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_large_format.py -v
+          python3 -m unittest discover -s tests -p test_ext4_sparse_device.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_large.py -v
+          python3 -m unittest discover -s tests -p test_ext4_format_adapter.py -v
+          python3 -m unittest discover -s tests -p test_installer_ext4_import.py -v
+          python3 -m unittest discover -s tests -p test_ext4_build_adapter.py -v
+          python3 -m unittest discover -s tests -p test_block_access.py -v
+          python3 -m unittest discover -s tests -p test_block_access_glue.py -v
+          python3 -m unittest discover -s tests -p test_fatfs_guard_recovery.py -v
+          python3 -m unittest discover -s tests -p test_ext4_write_bounds.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_mutations.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_namespace.py -v
+          python3 -m unittest discover -s tests -p test_ext4_directory_hash.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_directory_index.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_mapping.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_attributes.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_xattr.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_xattr_census.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_orphan.py -v
+          python3 -m unittest discover -s tests -p test_native_ext4_orphan_delete.py -v
+          python3 -m unittest discover -s tests -p test_ext4_cache_refresh.py -v
+          python3 -m unittest discover -s tests -p test_ext4_guard_recovery.py -v
+          python3 -m unittest discover -s tests -p test_boot_root_binding.py -v
+          python3 -m unittest discover -s tests -p test_bound_root_selection.py -v
+          python3 -m unittest discover -s tests -p test_vfs_root_graft.py -v
+          python3 -m unittest discover -s tests -p test_ext4_root_validation.py -v
+          python3 -m unittest discover -s tests -p test_hybrid_root_binding.py -v
+          python3 -m unittest discover -s tests -p test_provider_staging.py -v
+          python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_procfs_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_process_exit_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_scheduler_references.py -v
+          python3 -m unittest discover -s tests -p test_recoverable_mutex.py -v
+          python3 -m unittest discover -s tests -p test_syscall_rename.py -v
+          python3 -m unittest discover -s tests -p test_syscall_xattr.py -v
+          python3 -m unittest discover -s tests -p test_syscall_metadata.py -v
+          python3 -m unittest discover -s tests -p test_ext4_attribute_policy.py -v
 
       - name: Check bootstrap tools
         run: |

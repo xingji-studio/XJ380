@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../OpenXJ380/driver/fs/ext4/journal.h"
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using Bytes = std::vector<uint8_t>;
+constexpr uint32_t kMagic = 0xc03b3998;
+
+static uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+static void put32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(value >> (24 - i * 8));
+}
+
+static uint32_t crc32c(const uint8_t *bytes, unsigned length, uint32_t value = 0xffffffffU)
+{
+    while (length--)
+    {
+        value ^= *bytes++;
+        for (unsigned bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) ? 0x82f63b78U : 0);
+    }
+    return value;
+}
+
+struct Snapshot
+{
+    Bytes all_writes;
+    Bytes flushed;
+};
+
+struct MemoryDisk
+{
+    static constexpr uint32_t block_size = 1024;
+    static constexpr uint32_t first = 128;
+    static constexpr uint32_t length = 64;
+    Bytes live = Bytes(512 * block_size);
+    Bytes durable = live;
+    std::vector<Snapshot> snapshots;
+    unsigned operation = 0;
+    int fail_at = -1;
+    bool persist_failed = false;
+    bool fragment = false;
+    bool alias = false;
+    bool high = false;
+    bool read_error = false;
+    int fail_read_at = -1;
+    unsigned read_operations = 0;
+    uint64_t rejected_target = ~uint64_t(0);
+    unsigned validations = 0;
+    bool validated_magic = false;
+    unsigned transaction_validations = 0;
+    bool read_error_during_transaction = false;
+
+    uint8_t *block(uint64_t number)
+    {
+        if (high && number >= (1ULL << 32)) number -= 1ULL << 32;
+        return number < 512 ? live.data() + number * block_size : nullptr;
+    }
+
+    static bool read(void *opaque, uint64_t number, void *output, uint32_t size)
+    {
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        bool fail = int(disk.read_operations++) == disk.fail_read_at;
+        if (fail || disk.read_error || size != block_size || !disk.block(number)) return false;
+        std::memcpy(output, disk.block(number), size);
+        return true;
+    }
+
+    bool boundary(bool flush)
+    {
+        bool fail = int(operation++) == fail_at;
+        if (flush && (!fail || persist_failed)) durable = live;
+        snapshots.push_back({live, durable});
+        return !fail;
+    }
+
+    static bool write(void *opaque, uint64_t number, const void *input, uint32_t size)
+    {
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        if (size != block_size || !disk.block(number)) return false;
+        bool fail = int(disk.operation) == disk.fail_at;
+        if (!fail || disk.persist_failed) std::memcpy(disk.block(number), input, size);
+        return disk.boundary(false);
+    }
+
+    static bool flush(void *opaque)
+    {
+        return static_cast<MemoryDisk *>(opaque)->boundary(true);
+    }
+
+    static bool map(void *opaque, uint32_t logical, uint64_t &physical)
+    {
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        physical = first + logical;
+        if (disk.fragment && logical == 7) physical += length;
+        if (disk.alias && logical == 7) ++physical;
+        return logical < length;
+    }
+
+    static bool validate(void *opaque, uint64_t target, const void *after)
+    {
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        ++disk.validations;
+        if (target == 7 && be32(static_cast<const uint8_t *>(after)) == kMagic) disk.validated_magic = true;
+        return target != disk.rejected_target;
+    }
+
+    static bool validate_transaction(void *opaque, const xjext4::JournalTransaction &transaction)
+    {
+        auto &disk = *static_cast<MemoryDisk *>(opaque);
+        ++disk.transaction_validations;
+        if (transaction.count != 2 || transaction.block_size != block_size ||
+            transaction.blocks[0] != 7 || transaction.blocks[1] != 9) return false;
+        uint8_t first_image[block_size], second_image[block_size];
+        assert(!transaction.read(transaction.context, transaction.count, first_image));
+        assert(!transaction.read(transaction.context, 0, nullptr));
+        if (disk.read_error_during_transaction) disk.read_error = true;
+        // The policy needs both related images and intentionally requests them
+        // out of order. A per-block callback cannot enforce this relationship.
+        if (!transaction.read(transaction.context, 1, second_image) ||
+            !transaction.read(transaction.context, 0, first_image)) return false;
+        disk.validated_magic = be32(first_image) == kMagic;
+        return disk.validated_magic && first_image[4] == 0x77 && second_image[0] == first_image[4] + 0x11;
+    }
+
+    xjext4::JournalDevice device()
+    {
+        xjext4::JournalDevice result = {this, read, write, flush, map,
+            high ? (1ULL << 32) + 512 : 512, uint64_t(length) * block_size, block_size, length, {}, nullptr, nullptr, nullptr};
+        for (unsigned i = 0; i < 16; ++i) result.uuid[i] = uint8_t(31 + i);
+        return result;
+    }
+
+    void initialize(bool wide = false, uint32_t sequence = 1, unsigned checksum_version = 0)
+    {
+        auto *super = block(first);
+        put32(super, kMagic);
+        put32(super + 4, 4);
+        put32(super + 12, block_size);
+        put32(super + 16, length);
+        put32(super + 20, 1);
+        put32(super + 24, sequence);
+        put32(super + 40, (wide ? 3 : 1) | (checksum_version == 2 ? 8 : checksum_version == 3 ? 16 : 0));
+        auto parameters = device();
+        std::memcpy(super + 48, parameters.uuid, 16);
+        put32(super + 64, 1);
+        if (checksum_version)
+        {
+            super[0x50] = 4;
+            put32(super + 0xfc, crc32c(super, block_size));
+        }
+        std::memset(block(7), 0x11, block_size);
+        std::memset(block(9), 0x22, block_size);
+        durable = live;
+    }
+};
+
+static Bytes value(unsigned byte)
+{
+    return Bytes(MemoryDisk::block_size, uint8_t(byte));
+}
+
+static void assert_atomic_recovery(const Bytes &snapshot, const Bytes &old_a, const Bytes &old_b,
+                                   const Bytes &new_a, const Bytes &new_b)
+{
+    MemoryDisk disk;
+    disk.live = disk.durable = snapshot;
+    xjext4::Journal journal;
+    assert(journal.open(disk.device()) == 0);
+    bool replayed = false;
+    int error = journal.recover(replayed);
+    assert(error == 0);
+    bool old = std::memcmp(disk.block(7), old_a.data(), old_a.size()) == 0 &&
+               std::memcmp(disk.block(9), old_b.data(), old_b.size()) == 0;
+    bool updated = std::memcmp(disk.block(7), new_a.data(), new_a.size()) == 0 &&
+                   std::memcmp(disk.block(9), new_b.data(), new_b.size()) == 0;
+    assert(old || updated);
+    assert(!journal.has_pending());
+    auto after = disk.live;
+    assert(journal.recover(replayed) == 0 && !replayed && after == disk.live);
+}
+
+static void checksum_fault_tests()
+{
+    Bytes old_a = value(0x11), old_b = value(0x22), new_a = value(0x77), new_b = value(0x88);
+    put32(new_a.data(), kMagic);
+    xjext4::BlockUpdate updates[] = {{7, new_a.data()}, {9, new_b.data()}};
+    for (unsigned version : {2U, 3U})
+    {
+        for (bool wide : {false, true})
+        {
+            MemoryDisk clean;
+            clean.initialize(wide, 0xffffffffU, version);
+            Bytes initial = clean.live, pending;
+            xjext4::Journal journal;
+            assert(journal.open(clean.device()) == 0 && journal.commit(updates, 2) == 0 && journal.sequence() == 0);
+            for (const auto &snapshot : clean.snapshots)
+            {
+                assert_atomic_recovery(snapshot.all_writes, old_a, old_b, new_a, new_b);
+                assert_atomic_recovery(snapshot.flushed, old_a, old_b, new_a, new_b);
+                const uint8_t *super = snapshot.all_writes.data() + MemoryDisk::first * MemoryDisk::block_size;
+                const uint8_t *commit = super + 4 * MemoryDisk::block_size;
+                const uint8_t *home = snapshot.all_writes.data() + 7 * MemoryDisk::block_size;
+                if (pending.empty() && be32(super + 28) == 1 && be32(commit) == kMagic && be32(commit + 4) == 2 &&
+                    !std::memcmp(home, old_a.data(), old_a.size())) pending = snapshot.all_writes;
+            }
+            assert(!pending.empty());
+            for (unsigned cut = 0; cut < clean.operation; ++cut)
+            {
+                for (bool persisted : {false, true})
+                {
+                    MemoryDisk failed;
+                    failed.live = failed.durable = initial;
+                    failed.fail_at = int(cut);
+                    failed.persist_failed = persisted;
+                    xjext4::Journal instance;
+                    assert(instance.open(failed.device()) == 0 && instance.commit(updates, 2) == -EIO);
+                    assert(instance.failed());
+                    assert_atomic_recovery(failed.live, old_a, old_b, new_a, new_b);
+                    assert_atomic_recovery(failed.durable, old_a, old_b, new_a, new_b);
+                }
+            }
+            MemoryDisk recovered;
+            recovered.live = recovered.durable = pending;
+            bool replayed;
+            xjext4::Journal recovery;
+            assert(recovery.open(recovered.device()) == 0 && recovery.recover(replayed) == 0 && replayed);
+            for (unsigned cut = 0; cut < recovered.read_operations; ++cut)
+            {
+                MemoryDisk failed;
+                failed.live = failed.durable = pending;
+                failed.fail_read_at = int(cut);
+                xjext4::Journal instance;
+                int result = instance.open(failed.device());
+                if (!result) result = instance.recover(replayed);
+                assert(result == -EIO && instance.failed());
+                assert_atomic_recovery(failed.live, old_a, old_b, new_a, new_b);
+                assert_atomic_recovery(failed.durable, old_a, old_b, new_a, new_b);
+            }
+            for (unsigned cut = 0; cut < recovered.operation; ++cut)
+            {
+                for (bool persisted : {false, true})
+                {
+                    MemoryDisk failed;
+                    failed.live = failed.durable = pending;
+                    failed.fail_at = int(cut);
+                    failed.persist_failed = persisted;
+                    xjext4::Journal instance;
+                    assert(instance.open(failed.device()) == 0 && instance.recover(replayed) == -EIO);
+                    assert(instance.failed());
+                    assert_atomic_recovery(failed.live, old_a, old_b, new_a, new_b);
+                    assert_atomic_recovery(failed.durable, old_a, old_b, new_a, new_b);
+                }
+            }
+        }
+    }
+}
+
+static void self_test()
+{
+    MemoryDisk clean;
+    clean.initialize();
+    const Bytes initial = clean.live;
+    Bytes old_a = value(0x11), old_b = value(0x22), new_a = value(0x77), new_b = value(0x88);
+    put32(new_a.data(), kMagic); // Must be escaped in the journal, restored at home.
+    xjext4::BlockUpdate updates[] = {{7, new_a.data()}, {9, new_b.data()}};
+    xjext4::Journal journal;
+    assert(journal.open(clean.device()) == 0 && journal.usable() && !journal.has_pending());
+    assert(journal.commit(updates, 2) == 0 && journal.sequence() == 2);
+    assert(be32(clean.block(MemoryDisk::first) + 24) == 2);
+    assert(std::memcmp(clean.block(7), new_a.data(), new_a.size()) == 0);
+    assert(std::memcmp(clean.block(9), new_b.data(), new_b.size()) == 0);
+    Bytes pending;
+    for (const auto &snapshot : clean.snapshots)
+    {
+        assert_atomic_recovery(snapshot.all_writes, old_a, old_b, new_a, new_b);
+        assert_atomic_recovery(snapshot.flushed, old_a, old_b, new_a, new_b);
+        const uint8_t *super = snapshot.all_writes.data() + MemoryDisk::first * MemoryDisk::block_size;
+        const uint8_t *commit = super + 4 * MemoryDisk::block_size;
+        const uint8_t *home = snapshot.all_writes.data() + 7 * MemoryDisk::block_size;
+        if (pending.empty() && be32(super + 28) == 1 && be32(commit) == kMagic && be32(commit + 4) == 2 &&
+            std::memcmp(home, old_a.data(), old_a.size()) == 0)
+            pending = snapshot.all_writes;
+    }
+    assert(!pending.empty());
+    {
+        MemoryDisk accepted;
+        accepted.initialize();
+        auto parameters = accepted.device();
+        parameters.validate_transaction = MemoryDisk::validate_transaction;
+        xjext4::Journal instance;
+        assert(instance.open(parameters) == 0 && instance.commit(updates, 2) == 0);
+        assert(accepted.transaction_validations == 1 && accepted.validated_magic && !instance.has_pending());
+    }
+    {
+        MemoryDisk rejected;
+        rejected.initialize();
+        auto parameters = rejected.device();
+        parameters.validate_transaction = MemoryDisk::validate_transaction;
+        auto before = rejected.live;
+        Bytes incompatible = value(0x66);
+        xjext4::BlockUpdate inconsistent[] = {{7, new_a.data()}, {9, incompatible.data()}};
+        xjext4::Journal instance;
+        assert(instance.open(parameters) == 0 && instance.commit(inconsistent, 2) == -EOPNOTSUPP);
+        assert(rejected.transaction_validations == 1 && rejected.validated_magic && !rejected.operation &&
+               before == rejected.live && instance.usable() && !instance.has_pending());
+    }
+    {
+        MemoryDisk accepted;
+        accepted.live = accepted.durable = pending;
+        // Checkpointing might have torn either home copy. Policy validation
+        // must inspect complete committed after-images rather than those homes.
+        std::memset(accepted.block(7) + 200, 0xee, 300);
+        std::memset(accepted.block(9), 0x01, 200);
+        auto parameters = accepted.device();
+        parameters.validate_transaction = MemoryDisk::validate_transaction;
+        xjext4::Journal instance;
+        bool replayed;
+        assert(instance.open(parameters) == 0 && instance.recover(replayed) == 0 && replayed);
+        assert(accepted.transaction_validations == 1 && accepted.validated_magic && !instance.has_pending());
+        assert(!std::memcmp(accepted.block(7), new_a.data(), new_a.size()));
+        assert(!std::memcmp(accepted.block(9), new_b.data(), new_b.size()));
+    }
+    {
+        MemoryDisk rejected;
+        rejected.live = rejected.durable = pending;
+        rejected.block(MemoryDisk::first + 3)[0] = 0x66;
+        auto parameters = rejected.device();
+        parameters.validate_transaction = MemoryDisk::validate_transaction;
+        auto before = rejected.live;
+        xjext4::Journal instance;
+        bool replayed;
+        assert(instance.open(parameters) == 0 && instance.recover(replayed) == -EOPNOTSUPP && !replayed);
+        assert(rejected.transaction_validations == 1 && !rejected.operation && before == rejected.live &&
+               instance.usable() && instance.has_pending());
+    }
+    {
+        MemoryDisk rejected;
+        rejected.live = rejected.durable = pending;
+        rejected.read_error_during_transaction = true;
+        auto parameters = rejected.device();
+        parameters.validate_transaction = MemoryDisk::validate_transaction;
+        auto before = rejected.live;
+        xjext4::Journal instance;
+        bool replayed;
+        assert(instance.open(parameters) == 0 && instance.recover(replayed) == -EIO && !replayed);
+        assert(rejected.transaction_validations == 1 && !rejected.operation && before == rejected.live &&
+               instance.failed() && instance.has_pending());
+    }
+    {
+        MemoryDisk rejected;
+        rejected.initialize();
+        rejected.rejected_target = 9;
+        auto parameters = rejected.device();
+        parameters.validate = MemoryDisk::validate;
+        auto before = rejected.live;
+        xjext4::Journal instance;
+        assert(instance.open(parameters) == 0);
+        assert(instance.commit(updates, 2) == -EOPNOTSUPP);
+        assert(rejected.validations == 2 && rejected.validated_magic && !rejected.operation &&
+               before == rejected.live && instance.usable() && !instance.has_pending());
+    }
+    {
+        MemoryDisk rejected;
+        rejected.live = rejected.durable = pending;
+        rejected.rejected_target = 9;
+        auto parameters = rejected.device();
+        parameters.validate = MemoryDisk::validate;
+        auto before = rejected.live;
+        xjext4::Journal instance;
+        assert(instance.open(parameters) == 0);
+        bool replayed;
+        assert(instance.recover(replayed) == -EOPNOTSUPP && !replayed);
+        assert(rejected.validations == 2 && rejected.validated_magic && !rejected.operation &&
+               before == rejected.live && instance.usable() && instance.has_pending());
+    }
+    // Failed commands may have completed in hardware. Both possibilities must
+    // latch the old instance, and a fresh mount must recover an atomic result.
+    unsigned boundaries = clean.operation;
+    for (unsigned index = 0; index < boundaries; ++index)
+    {
+        for (bool persisted : {false, true})
+        {
+            MemoryDisk failed;
+            failed.live = failed.durable = initial;
+            failed.fail_at = int(index);
+            failed.persist_failed = persisted;
+            xjext4::Journal instance;
+            assert(instance.open(failed.device()) == 0);
+            assert(instance.commit(updates, 2) == -EIO && instance.failed() && !instance.usable());
+            unsigned operations = failed.operation;
+            bool replayed;
+            assert(instance.commit(updates, 2) == -EIO && instance.recover(replayed) == -EIO);
+            assert(failed.operation == operations);
+            assert_atomic_recovery(failed.live, old_a, old_b, new_a, new_b);
+            assert_atomic_recovery(failed.durable, old_a, old_b, new_a, new_b);
+        }
+    }
+    {
+        MemoryDisk recovered;
+        recovered.live = recovered.durable = pending;
+        xjext4::Journal instance;
+        assert(instance.open(recovered.device()) == 0);
+        bool replayed;
+        assert(instance.recover(replayed) == 0 && replayed);
+        for (unsigned index = 0; index < recovered.operation; ++index)
+        {
+            for (bool persisted : {false, true})
+            {
+                MemoryDisk failed;
+                failed.live = failed.durable = pending;
+                failed.fail_at = int(index);
+                failed.persist_failed = persisted;
+                xjext4::Journal recovery;
+                assert(recovery.open(failed.device()) == 0);
+                assert(recovery.recover(replayed) == -EIO && recovery.failed());
+                assert_atomic_recovery(failed.live, old_a, old_b, new_a, new_b);
+                assert_atomic_recovery(failed.durable, old_a, old_b, new_a, new_b);
+            }
+        }
+    }
+    {
+        MemoryDisk ring;
+        ring.live = ring.durable = pending;
+        Bytes records[4];
+        for (unsigned index = 0; index < 4; ++index)
+            records[index] = Bytes(ring.block(MemoryDisk::first + 1 + index),
+                                   ring.block(MemoryDisk::first + 1 + index) + MemoryDisk::block_size);
+        unsigned positions[] = {62, 63, 1, 2};
+        for (unsigned index = 0; index < 4; ++index)
+            std::memcpy(ring.block(MemoryDisk::first + positions[index]), records[index].data(), MemoryDisk::block_size);
+        put32(ring.block(MemoryDisk::first) + 28, 62);
+        assert_atomic_recovery(ring.live, old_a, old_b, new_a, new_b);
+    }
+    for (unsigned corruption = 0; corruption < 5; ++corruption)
+    {
+        MemoryDisk unknown;
+        unknown.live = unknown.durable = pending;
+        uint8_t *descriptor = unknown.block(MemoryDisk::first + 1);
+        if (corruption == 0) put32(descriptor + 16, 0x10); // Unknown tag flag.
+        if (corruption == 1) descriptor[20] ^= 1; // Wrong explicit UUID.
+        if (corruption == 2) put32(unknown.block(MemoryDisk::first + 2), 0x1234); // Bad escape representation.
+        if (corruption == 3) put32(descriptor + 12, MemoryDisk::first + 17); // Journal overlap.
+        if (corruption == 4)
+        {
+            auto *next = unknown.block(MemoryDisk::first + 5);
+            put32(next, kMagic); put32(next + 4, 1); put32(next + 8, 2);
+        }
+        Bytes before = unknown.live;
+        xjext4::Journal rejected;
+        assert(rejected.open(unknown.device()) == 0);
+        bool replayed;
+        assert(rejected.recover(replayed) < 0 && !replayed && !unknown.operation && before == unknown.live);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        auto parameters = disk.device();
+        parameters.mapped_blocks = 4097;
+        parameters.journal_bytes = uint64_t(parameters.mapped_blocks) * parameters.block_size;
+        xjext4::Journal rejected;
+        assert(rejected.open(parameters) == -EOPNOTSUPP && !disk.operation);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        std::vector<Bytes> data(16, Bytes(MemoryDisk::block_size));
+        xjext4::BlockUpdate maximum[16];
+        for (unsigned index = 0; index < 16; ++index)
+        {
+            std::memset(data[index].data(), int(0x70 + index), MemoryDisk::block_size);
+            maximum[index] = {20 + index, data[index].data()};
+        }
+        xjext4::Journal instance;
+        assert(instance.open(disk.device()) == 0 && instance.commit(maximum, 16) == 0);
+        for (unsigned index = 0; index < 16; ++index)
+            assert(std::memcmp(disk.block(20 + index), data[index].data(), MemoryDisk::block_size) == 0);
+    }
+    for (unsigned offset : {0x24U, 0x28U, 0x2cU})
+    {
+        MemoryDisk invalid;
+        invalid.initialize();
+        put32(invalid.block(MemoryDisk::first) + offset, 0x40);
+        auto before = invalid.live;
+        xjext4::Journal rejected;
+        assert(rejected.open(invalid.device()) < 0 && invalid.live == before && !invalid.operation);
+    }
+    {
+        MemoryDisk invalid;
+        invalid.initialize();
+        invalid.alias = true;
+        xjext4::Journal rejected;
+        assert(rejected.open(invalid.device()) == -EUCLEAN && !invalid.operation);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        disk.fragment = true;
+        xjext4::Journal accepted;
+        assert(accepted.open(disk.device()) == 0);
+        xjext4::BlockUpdate overlap = {MemoryDisk::first + 7 + MemoryDisk::length, new_a.data()};
+        assert(accepted.commit(&overlap, 1) == -EINVAL && !disk.operation);
+        assert(accepted.commit(updates, 2) == 0);
+    }
+    {
+        MemoryDisk invalid;
+        invalid.initialize();
+        auto parameters = invalid.device();
+        parameters.journal_bytes -= MemoryDisk::block_size;
+        xjext4::Journal rejected;
+        assert(rejected.open(parameters) == -EINVAL);
+        parameters = invalid.device();
+        parameters.uuid[0] ^= 1;
+        assert(rejected.open(parameters) == -EUCLEAN);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        xjext4::Journal instance;
+        assert(instance.open(disk.device()) == 0);
+        xjext4::BlockUpdate overlap = {MemoryDisk::first + 4, new_a.data()};
+        assert(instance.commit(&overlap, 1) == -EINVAL && !disk.operation);
+        xjext4::BlockUpdate duplicate[] = {{7, new_a.data()}, {7, new_b.data()}};
+        assert(instance.commit(duplicate, 2) == -EINVAL && !disk.operation);
+        assert(instance.commit(updates, 17) == -EINVAL && !disk.operation);
+    }
+    {
+        MemoryDisk disk;
+        disk.high = true;
+        disk.initialize(true, 0xffffffffU);
+        xjext4::Journal instance;
+        assert(instance.open(disk.device()) == 0);
+        xjext4::BlockUpdate wide[] = {{(1ULL << 32) + 7, new_a.data()}, {(1ULL << 32) + 9, new_b.data()}};
+        assert(instance.commit(wide, 2) == 0 && instance.sequence() == 0);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        put32(disk.block(MemoryDisk::first) + 28, 1);
+        auto *record = disk.block(MemoryDisk::first + 1);
+        put32(record, kMagic);
+        put32(record + 4, 5); // Malformed revoke lacks the minimum r_count header.
+        put32(record + 8, 1);
+        auto before = disk.live;
+        xjext4::Journal instance;
+        assert(instance.open(disk.device()) == 0 && instance.has_pending());
+        bool replayed;
+        assert(instance.recover(replayed) == -EUCLEAN && disk.live == before && !disk.operation);
+        assert(instance.commit(updates, 2) == -EBUSY);
+    }
+    {
+        MemoryDisk disk;
+        disk.initialize();
+        xjext4::Journal instance;
+        assert(instance.open(disk.device()) == 0);
+        disk.read_error = true;
+        // Empty journals need no reads during recover; force a pending anchor.
+        auto parameters = disk.device();
+        assert(instance.open(parameters) == -EIO && instance.failed());
+    }
+    std::cout << "journal atomic crash prefixes, failed I/O, features and bounds passed ("
+              << boundaries << " mutation boundaries)\n";
+    checksum_fault_tests();
+}
+
+struct FileDisk
+{
+    int descriptor;
+    uint32_t block_size;
+    uint64_t journal_first;
+    uint32_t journal_blocks;
+    bool stop_home;
+    std::vector<uint64_t> mapping;
+    bool reject_large_policy = false;
+    unsigned large_policy_calls = 0;
+
+    static bool read(void *opaque, uint64_t block, void *output, uint32_t length)
+    {
+        auto &disk = *static_cast<FileDisk *>(opaque);
+        return length == disk.block_size && block <= 0x7fffffffffffffffULL / length &&
+               pread(disk.descriptor, output, length, off_t(block * length)) == ssize_t(length);
+    }
+
+    static bool write(void *opaque, uint64_t block, const void *input, uint32_t length)
+    {
+        auto &disk = *static_cast<FileDisk *>(opaque);
+        bool journal = false;
+        for (uint64_t physical : disk.mapping) if (physical == block) journal = true;
+        if (disk.stop_home && !journal) return false;
+        return length == disk.block_size && block <= 0x7fffffffffffffffULL / length &&
+               pwrite(disk.descriptor, input, length, off_t(block * length)) == ssize_t(length);
+    }
+
+    static bool flush(void *opaque) { return fsync(static_cast<FileDisk *>(opaque)->descriptor) == 0; }
+    static bool map(void *opaque, uint32_t logical, uint64_t &physical)
+    {
+        auto &disk = *static_cast<FileDisk *>(opaque);
+        if (logical >= disk.mapping.size()) return false;
+        physical = disk.mapping[logical];
+        return true;
+    }
+
+    static bool validate_large(void *opaque, const xjext4::JournalTransaction &transaction)
+    {
+        auto &disk = *static_cast<FileDisk *>(opaque);
+        ++disk.large_policy_calls;
+        assert(transaction.count > xjext4::Journal::kMaximumUpdates && transaction.find);
+        uint8_t image[4096];
+        for (unsigned remaining = transaction.count; remaining; --remaining)
+        {
+            unsigned index = remaining - 1, found = transaction.count;
+            assert(transaction.find(transaction.context, transaction.blocks[index], found) && found == index);
+            assert(transaction.read(transaction.context, found, image));
+            for (unsigned offset = 0; offset < transaction.block_size; ++offset) assert(image[offset] == 0xa7);
+        }
+        unsigned absent;
+        assert(!transaction.find(transaction.context, ~uint64_t(0), absent));
+        return !disk.reject_large_policy;
+    }
+};
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && std::string(argv[1]) == "selftest") { self_test(); return 0; }
+    assert(argc == 11);
+    FileDisk disk = {open(argv[2], O_RDWR), uint32_t(std::stoul(argv[3])), std::stoull(argv[4]),
+                     uint32_t(std::stoul(argv[5])), std::string(argv[1]) == "pending", {}};
+    assert(disk.descriptor >= 0);
+    std::ifstream mapping(argv[10]);
+    uint64_t physical;
+    while (mapping >> physical) disk.mapping.push_back(physical);
+    assert(disk.mapping.size() == disk.journal_blocks);
+    auto workspace = std::make_unique<xjext4::JournalWorkspace>();
+    xjext4::JournalDevice parameters = {&disk, FileDisk::read, FileDisk::write, FileDisk::flush, FileDisk::map,
+        std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
+        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get()};
+    std::string mode = argv[1];
+    if (mode == "recover-large" || mode == "reject-large-policy")
+    {
+        parameters.validate_transaction = FileDisk::validate_large;
+        disk.reject_large_policy = mode == "reject-large-policy";
+    }
+    std::string uuid = argv[7];
+    assert(uuid.size() == 32);
+    for (unsigned i = 0; i < 16; ++i) parameters.uuid[i] = uint8_t(std::stoul(uuid.substr(i * 2, 2), nullptr, 16));
+    xjext4::Journal journal;
+    int opened = journal.open(parameters);
+    if (std::string(argv[1]) == "reject-open")
+    {
+        assert(opened < 0);
+        close(disk.descriptor);
+        return 0;
+    }
+    assert(opened == 0);
+    if (mode == "reject" || mode == "reject-large-policy")
+    {
+        bool replayed;
+        int result = journal.recover(replayed);
+        if (mode == "reject-large-policy" && result != -EOPNOTSUPP) std::cerr << "recovery status " << result << '\n';
+        assert(result < 0 && !replayed && journal.has_pending());
+    }
+    else if (mode == "recover" || mode == "discard" || mode == "recover-large")
+    {
+        bool replayed;
+        int result = journal.recover(replayed);
+        if (result) std::cerr << "recovery status " << result << '\n';
+        assert(result == 0 &&
+               replayed == (mode != "discard") && !journal.has_pending());
+    }
+    else
+    {
+        Bytes first(disk.block_size, 0x77), second(disk.block_size, 0x88);
+        put32(first.data(), kMagic);
+        xjext4::BlockUpdate updates[] = {{std::stoull(argv[8]), first.data()}, {std::stoull(argv[9]), second.data()}};
+        int result = journal.commit(updates, 2);
+        assert(disk.stop_home ? result == -EIO && journal.failed() : result == 0);
+    }
+    if (mode == "recover-large" || mode == "reject-large-policy") assert(disk.large_policy_calls == 1);
+    close(disk.descriptor);
+    return 0;
+}
