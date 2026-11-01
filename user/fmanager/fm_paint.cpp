@@ -536,8 +536,19 @@ void fm_render_pending()
         xapi_DrawRect(fm_draw_handle(), fm_list_left(), FM_CONTENT_TOP - 4, fmr_width - 1,
                       fmr_height - 1, 0xffffffff, true);
         if (file_count == 0)
-            xapi_DrawText(fm_draw_handle(), fm_list_left() + 55, 154, fm_tr("空文件夹", "Empty Folder"),
-                          10, 0x6d6d6dff);
+        {
+            char *message = fm_tr("空文件夹", "Empty Folder");
+            const int font_size = 10;
+            int text_width = (int)xapi_CalcTextWidth(message, font_size);
+            int left = fm_list_left();
+            int top = FM_CONTENT_TOP - 4;
+            // Preserve the slight leftward optical correction within the file pane.
+            int x = left + (fmr_width - left - text_width) / 2 - 10;
+            int y = top + (fmr_height - top - font_size * 2) / 2;
+            if (x < left) x = left;
+            if (y < top) y = top;
+            xapi_DrawText(fm_draw_handle(), x, y, message, font_size, 0x6d6d6dff);
+        }
         for (int i = 0; i < fm_visible_rows() && i + file_count_base < file_count; ++i)
             paint_item(i, file_dir_cache[i + file_count_base].filename,
                        file_dir_cache[i + file_count_base].filetype, file_dir_cache[i + file_count_base].length,

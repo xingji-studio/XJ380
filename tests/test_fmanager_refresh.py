@@ -34,6 +34,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             main = (ROOT / "user/fmanager/fmanager.cpp").read_text()
             selected = [
                 "UINT64 fm_double_click_timeout_ns()", "static void load_preferences()",
+                "static void fm_set_initial_path(",
                 "char *fm_tr(", "void fmanager_MessagePrcor(", "static void process_event(",
                 "static void fm_process_pending_events()", "static bool fm_copy_string(",
                 "static bool fm_append_string(", "static bool fm_join_path_checked(",

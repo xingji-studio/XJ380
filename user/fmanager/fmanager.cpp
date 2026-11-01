@@ -183,13 +183,30 @@ static void fm_process_pending_events()
     }
 }
 
+static void fm_set_initial_path(int argc, char *argv[])
+{
+    strcpy(current_path, "/");
+    if (argc <= 0 || argv == NULL) return;
+
+    // Shell launches include the executable in argv[0]; desktop directory
+    // launches use the older XAPI convention of passing only the directory.
+    const char *initial_path = argc > 1 ? argv[1] : argv[0];
+    if (initial_path == NULL || initial_path[0] == '\0' || strlen(initial_path) >= sizeof(current_path)) return;
+    if (argc == 1)
+    {
+        // A no-argument launch may supply the executable itself as argv[0].
+        struct stat info = {};
+        if (stat(initial_path, &info) < 0 || !S_ISDIR(info.st_mode)) return;
+    }
+    strcpy(current_path, initial_path);
+}
+
 static int fmanager_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
     load_preferences();
-    if (argc == 1 && argv && argv[0] && strlen(argv[0]) < sizeof(current_path))
-        strcpy(current_path, argv[0]);
+    fm_set_initial_path(argc, argv);
 
     XWINDOW Winfo;
     Winfo.title  = fm_tr("文件管理器", "File Manager");

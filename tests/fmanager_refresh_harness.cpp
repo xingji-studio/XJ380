@@ -8,6 +8,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "../include/user/file_access.h"
 
 using UINT64 = uint64_t;
@@ -109,6 +111,7 @@ static void drawing(HDLE surface) { assert(surface == 77); }
 static void xapi_DrawRect(HDLE surface, int, int, int, int, UINT32, bool) { drawing(surface); ++counts.rect; }
 static void xapi_DrawLine(HDLE surface, int, int, int, int, UINT32) { drawing(surface); ++counts.line; }
 static void xapi_DrawText(HDLE surface, int, int, char *, int, UINT32) { drawing(surface); ++counts.text; }
+static UINT64 xapi_CalcTextWidth(char *text, UINT32 size) { return strlen(text) * size; }
 static int xapi_DrawFA(HDLE surface, int, int, int, char *) { drawing(surface); ++counts.fa; return 16; }
 static void xapi_DrawPNG(HDLE surface, int, int, int, int, char *) { drawing(surface); ++counts.png; }
 static void xapi_WriteBufferA(HDLE surface, int, int, int, int, XCOLORA *) { drawing(surface); }
@@ -220,6 +223,49 @@ static void test_paths()
     strcpy(current_path, "/");
 }
 
+static void test_startup_paths()
+{
+    char directory[] = "/tmp/xj380-fmanager-startup-XXXXXX";
+    assert(mkdtemp(directory));
+    std::string executable = std::string(directory) + "/fmanager.elf";
+    std::string target = std::string(directory) + "/Folder with spaces";
+    std::string named_target = target + "/fmanager.elf";
+    FILE *file = fopen(executable.c_str(), "wb");
+    assert(file && fclose(file) == 0);
+    assert(mkdir(target.c_str(), 0700) == 0 && mkdir(named_target.c_str(), 0700) == 0);
+
+    fm_set_initial_path(0, nullptr);
+    assert(!strcmp(current_path, "/"));
+    char *self_args[] = {const_cast<char *>(executable.c_str()), nullptr};
+    fm_set_initial_path(1, self_args);
+    assert(!strcmp(current_path, "/"));
+
+    char *desktop_args[] = {const_cast<char *>(target.c_str()), nullptr};
+    fm_set_initial_path(1, desktop_args);
+    assert(current_path == target);
+    char *shell_args[] = {self_args[0], desktop_args[0], nullptr};
+    fm_set_initial_path(2, shell_args);
+    assert(current_path == target);
+    char *named_args[] = {const_cast<char *>(named_target.c_str()), nullptr};
+    fm_set_initial_path(1, named_args);
+    assert(current_path == named_target);
+
+    fm_set_initial_path(0, nullptr);
+    assert(!strcmp(current_path, "/"));
+    fm_set_initial_path(1, nullptr);
+    assert(!strcmp(current_path, "/"));
+    char *empty_args[] = {self_args[0], (char *)"", nullptr};
+    fm_set_initial_path(2, empty_args);
+    assert(!strcmp(current_path, "/"));
+    std::string long_path(sizeof(current_path), 'x');
+    char *long_args[] = {self_args[0], const_cast<char *>(long_path.c_str()), nullptr};
+    fm_set_initial_path(2, long_args);
+    assert(!strcmp(current_path, "/"));
+
+    assert(unlink(executable.c_str()) == 0 && rmdir(named_target.c_str()) == 0);
+    assert(rmdir(target.c_str()) == 0 && rmdir(directory) == 0);
+}
+
 static void test_queue()
 {
     FmEventQueue queue{};
@@ -265,6 +311,7 @@ static void click(int x, int y)
 int main()
 {
     test_paths();
+    test_startup_paths();
     test_queue();
     for (unsigned i = 0; i < 40; ++i)
     {
@@ -359,5 +406,5 @@ int main()
     fm_render_pending();
     assert(permission_errors == 1); // A rejected reload must not prompt every frame.
     permission_denied = false;
-    puts("event_fifo=100000 paths=passed deferred_input=passed navigation=passed rename=passed");
+    puts("event_fifo=100000 paths=passed startup_paths=passed deferred_input=passed navigation=passed rename=passed");
 }
