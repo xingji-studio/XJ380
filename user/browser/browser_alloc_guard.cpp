@@ -1,6 +1,8 @@
 #include "../xapi/include/x3api.h"
 
 extern "C" void __real_free(void *ptr);
+extern "C" void __real_abort(void);
+extern "C" __attribute__((noreturn)) void __real___cxa_throw(void *, void *, void (*)(void *));
 
 extern "C" void *g_browser_heap_base;
 extern "C" unsigned long long g_browser_heap_size;
@@ -46,4 +48,25 @@ extern "C" void __wrap_free(void *ptr)
     }
 
     __real_free(ptr);
+}
+
+// Used by the runtime probe's --wrap=abort diagnostic. In a build without
+// exception unwinding, libstdc++ can abort directly instead of throwing.
+extern "C" void __wrap_abort(void)
+{
+    char message[160];
+    snprintf(message, sizeof(message), "browser runtime abort: caller=%p\n", __builtin_return_address(0));
+    xapi_OutputSerial(message);
+    __real_abort();
+    __builtin_unreachable();
+}
+
+extern "C" __attribute__((noreturn)) void __wrap___cxa_throw(void *exception, void *type, void (*destroy)(void *))
+{
+    const char *name = type != nullptr ? static_cast<const char *const *>(type)[1] : "?";
+    char message[240];
+    snprintf(message, sizeof(message), "browser runtime throw: type=%s caller=%p\n",
+             name, __builtin_return_address(0));
+    xapi_OutputSerial(message);
+    __real___cxa_throw(exception, type, destroy);
 }

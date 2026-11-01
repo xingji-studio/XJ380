@@ -122,14 +122,29 @@ constexpr int F_GETFL = 3;
 constexpr int F_SETFL = 4;
 constexpr int O_NONBLOCK = 04000;
 
+#ifndef EAGAIN
 constexpr int EAGAIN = 11;
+#endif
+#ifndef EWOULDBLOCK
 constexpr int EWOULDBLOCK = EAGAIN;
+#endif
+#ifndef EINTR
 constexpr int EINTR = 4;
+#endif
+#ifndef EINVAL
 constexpr int EINVAL = 22;
+#endif
+#ifndef EALREADY
 constexpr int EALREADY = 114;
+#endif
+#ifndef EINPROGRESS
 constexpr int EINPROGRESS = 115;
+#endif
 
 extern "C" {
+long long xapi_BeginPaint(HDLE handle, unsigned int width, unsigned int height);
+void xapi_CancelPaint(HDLE handle, HDLE surface);
+void xapi_ReadBufferA(HDLE handle, unsigned int x, unsigned int y, unsigned int width, unsigned int height, XCOLORA *buffer);
 void     xapi_CreateWindow(HDLE *handle, XWINDOW *xwin);
 void     xapi_SetWindowTitle(HDLE handle, WSTR str);
 void     xapi_CloseWindow(HDLE handle);

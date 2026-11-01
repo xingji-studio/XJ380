@@ -1,6 +1,10 @@
 #include "browser_fetch.h"
 #include "browser_image_decode.h"
 #include "browser_platform.h"
+#include "browser_events.h"
+#include "browser_parser_memory.h"
+#include "browser_html_scripts.h"
+#include "browser_url.h"
 #include <litehtml.h>
 #include <litehtml/url.h>
 #include "../../include/xapi_json.h"
@@ -300,15 +304,6 @@ static int hex_value(char ch)
     return -1;
 }
 
-static bool is_identifier_char(char ch)
-{
-    return (ch >= '0' && ch <= '9') ||
-           (ch >= 'a' && ch <= 'z') ||
-           (ch >= 'A' && ch <= 'Z') ||
-           ch == '_' ||
-           ch == '$';
-}
-
 static std::size_t skip_js_space(const std::string &text, std::size_t pos)
 {
     while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
@@ -368,7 +363,8 @@ static bool decode_js_string_literal(const std::string &text,
             value.push_back('\t');
             break;
         case 'x':
-            if (pos + 1 > text.size()) {
+            if (text.size() - pos < 2)
+            {
                 return false;
             } else {
                 const int hi = hex_value(text[pos]);
@@ -380,24 +376,41 @@ static bool decode_js_string_literal(const std::string &text,
                 pos += 2;
             }
             break;
-        case 'u':
-            if (pos + 3 >= text.size()) {
-                return false;
+        case 'u': {
+            auto read_unit = [&](unsigned &unit) {
+                if (text.size() - pos < 4) return false;
+                unit = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    int digit = hex_value(text[pos++]);
+                    if (digit < 0) return false;
+                    unit = (unit << 4) | static_cast<unsigned>(digit);
+                }
+                return true;
+            };
+            unsigned cp;
+            if (!read_unit(cp)) return false;
+            if (cp >= 0xd800 && cp <= 0xdbff)
+            {
+                if (text.size() - pos < 6 || text[pos] != '\\' || text[pos + 1] != 'u') return false;
+                pos += 2;
+                unsigned low;
+                if (!read_unit(low) || low < 0xdc00 || low > 0xdfff) return false;
+                cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+            } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
+            if (cp <= 0x7f) value.push_back(static_cast<char>(cp));
+            else if (cp <= 0x7ff) {
+                value.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+                value.push_back(static_cast<char>(0x80 | (cp & 63)));
             } else {
-                int codepoint = 0;
-                for (int i = 0; i < 4; ++i) {
-                    const int digit = hex_value(text[pos + i]);
-                    if (digit < 0) {
-                        return false;
-                    }
-                    codepoint = (codepoint << 4) | digit;
-                }
-                pos += 4;
-                if (codepoint <= 0x7f) {
-                    value.push_back(static_cast<char>(codepoint));
-                }
+                if (cp > 0xffff) value.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+                value.push_back(static_cast<char>((cp > 0xffff ? 0x80 : 0xe0) |
+                                                  ((cp >> 12) & (cp > 0xffff ? 63 : 15))));
+                value.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
+                value.push_back(static_cast<char>(0x80 | (cp & 63)));
             }
             break;
+        }
         default:
             value.push_back(escaped);
             break;
@@ -436,51 +449,6 @@ static bool parse_js_string_expression(const std::string &text,
     return true;
 }
 
-static std::string extract_tag_attribute(const std::string &tag, const std::string &name)
-{
-    std::size_t pos = 0;
-    while (pos < tag.size()) {
-        pos = find_case_insensitive(tag, name, pos);
-        if (pos == std::string::npos) {
-            break;
-        }
-        if (pos > 0 && is_identifier_char(tag[pos - 1])) {
-            pos += name.size();
-            continue;
-        }
-
-        std::size_t value_pos = skip_js_space(tag, pos + name.size());
-        if (value_pos >= tag.size() || tag[value_pos] != '=') {
-            pos += name.size();
-            continue;
-        }
-
-        value_pos = skip_js_space(tag, value_pos + 1);
-        if (value_pos >= tag.size()) {
-            return std::string();
-        }
-
-        if (tag[value_pos] == '"' || tag[value_pos] == '\'') {
-            const char quote = tag[value_pos++];
-            const std::size_t value_end = tag.find(quote, value_pos);
-            if (value_end == std::string::npos) {
-                return tag.substr(value_pos);
-            }
-            return tag.substr(value_pos, value_end - value_pos);
-        }
-
-        std::size_t value_end = value_pos;
-        while (value_end < tag.size() &&
-               std::isspace(static_cast<unsigned char>(tag[value_end])) == 0 &&
-               tag[value_end] != '>') {
-            ++value_end;
-        }
-        return tag.substr(value_pos, value_end - value_pos);
-    }
-
-    return std::string();
-}
-
 static bool is_executable_script_type(const std::string &type)
 {
     const std::string lowered = lower_copy(trim_copy(type));
@@ -493,58 +461,29 @@ static bool is_executable_script_type(const std::string &type)
            lowered == "text/module";
 }
 
-static bool find_js_call(const std::string &source,
-                         const std::string &needle,
-                         std::size_t start,
-                         std::size_t &call_pos,
-                         std::size_t &arg_pos)
+// The compatibility grammar is deliberately limited to complete, literal-only
+// programs. Unknown syntax rejects the whole program before any effect occurs.
+static bool skip_script_space(const std::string &source, std::size_t &pos)
 {
-    std::size_t pos = start;
-    while (true) {
-        pos = find_case_insensitive(source, needle, pos);
-        if (pos == std::string::npos) {
-            return false;
-        }
-        if (pos > 0 && is_identifier_char(source[pos - 1])) {
-            pos += needle.size();
+    while (pos < source.size())
+    {
+        if (std::isspace(static_cast<unsigned char>(source[pos]))) { ++pos; continue; }
+        if (source.compare(pos, 2, "//") == 0)
+        {
+            pos = source.find('\n', pos + 2);
+            if (pos == std::string::npos) pos = source.size();
             continue;
         }
-
-        std::size_t open_pos = skip_js_space(source, pos + needle.size());
-        if (open_pos < source.size() && source[open_pos] == '(') {
-            call_pos = pos;
-            arg_pos = open_pos + 1;
-            return true;
-        }
-        pos += needle.size();
-    }
-}
-
-static bool find_js_assignment(const std::string &source,
-                               const std::string &needle,
-                               std::size_t start,
-                               std::size_t &assign_pos,
-                               std::size_t &value_pos)
-{
-    std::size_t pos = start;
-    while (true) {
-        pos = find_case_insensitive(source, needle, pos);
-        if (pos == std::string::npos) {
-            return false;
-        }
-        if (pos > 0 && is_identifier_char(source[pos - 1])) {
-            pos += needle.size();
+        if (source.compare(pos, 2, "/*") == 0)
+        {
+            const auto end = source.find("*/", pos + 2);
+            if (end == std::string::npos) return false;
+            pos = end + 2;
             continue;
         }
-
-        std::size_t equal_pos = skip_js_space(source, pos + needle.size());
-        if (equal_pos < source.size() && source[equal_pos] == '=') {
-            assign_pos = pos;
-            value_pos = skip_js_space(source, equal_pos + 1);
-            return true;
-        }
-        pos += needle.size();
+        break;
     }
+    return true;
 }
 
 struct BrowserPreparedDocument
@@ -645,7 +584,7 @@ static bool percent_decode(const std::string &input, std::string &output)
             i += 2;
             continue;
         }
-        output.push_back(ch == '+' ? ' ' : ch);
+        output.push_back(ch);
     }
     return true;
 }
@@ -675,7 +614,7 @@ static bool decode_base64(const std::string &input, std::string &output)
     output.clear();
     output.reserve((input.size() * 3) / 4);
 
-    int accum = 0;
+    unsigned int accum = 0;
     int bits = 0;
     for (char ch : input) {
         if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
@@ -960,18 +899,22 @@ static std::vector<std::string> wrap_text_for_width(const std::string &text, int
                 }
 
                 if (candidate.empty()) {
-                    std::size_t hard_end = start + 1;
+                    const std::size_t first_end = start + std::max<std::size_t>(
+                        1, ime_utf8_scalar_bytes(raw_line.data() + start, raw_line.size() - start));
+                    std::size_t hard_end = first_end;
                     while (hard_end <= raw_line.size()) {
                         const std::string part = raw_line.substr(start, hard_end - start);
                         const unsigned long long width = xapi_CalcTextWidth(const_cast<char *>(part.c_str()), 16);
-                        if (width > static_cast<unsigned long long>(pixel_width) && hard_end > start + 1) {
-                            --hard_end;
+                        if (width > static_cast<unsigned long long>(pixel_width) && hard_end > first_end)
+                        {
+                            hard_end = ime_utf8_previous(raw_line.data(), hard_end);
                             break;
                         }
                         if (hard_end == raw_line.size()) {
                             break;
                         }
-                        ++hard_end;
+                        hard_end += std::max<std::size_t>(
+                            1, ime_utf8_scalar_bytes(raw_line.data() + hard_end, raw_line.size() - hard_end));
                     }
                     candidate = raw_line.substr(start, hard_end - start);
                     last_fit = hard_end;
@@ -1054,6 +997,8 @@ public:
     void get_media_features(litehtml::media_features &media) const override;
     void get_language(litehtml::string &language, litehtml::string &culture) const override;
 
+    void begin_draw(const litehtml::position &clip) { clip_stack_.clear(); clip_stack_.push_back(clip); }
+    void end_draw() { clip_stack_.clear(); }
     void set_viewport(int width, int height)
     {
         viewport_.x = 0;
@@ -1101,10 +1046,22 @@ public:
     }
 
     int run();
+    void initialize_window();
+    void open_initial_url(const char *url) { if (url && *url) navigate_to(url); }
     void handle_message(unsigned long long type, unsigned long long hData, unsigned long long lData);
     void request_navigation(const std::string &url);
     void set_title(const std::string &title);
-    void set_base_url(const std::string &url) { base_url_ = url; }
+    void set_base_url(const std::string &url)
+    {
+        if (!base_url_set_ && !url.empty())
+        {
+            base_url_set_ = true;
+            base_url_ = browser_resolve_url(loading_ ? loading_document_url_ : current_url_, url);
+        }
+    }
+    void enqueue_message(unsigned long long type, unsigned long long high, unsigned long long low);
+    void drain_messages(bool during_fetch = false);
+    bool continue_fetch();
     const std::string &base_url() const { return base_url_; }
     std::string resolve_url(const std::string &url, const std::string &base_url) const;
     BrowserFetchResult fetch_resource(const std::string &url);
@@ -1125,10 +1082,19 @@ private:
         bool                failed = false;
     };
 
+    BrowserEventQueue      events_;
+    bool                   base_url_set_ = false;
+    bool                   loading_ = false;
+    bool                   cancelled_ = false;
+    unsigned int           loading_serial_ = 0;
+    int                    pending_history_index_ = -1;
+    bool                   deferred_resize_ = false;
+    unsigned long long     resize_width_ = 0, resize_height_ = 0;
     HDLE                   window_ = 0;
     BrowserContainer       container_;
     litehtml::document::ptr document_;
     std::string            base_url_;
+    std::string            loading_document_url_;
     std::string            pending_url_;
     std::string            page_title_;
     bool                   need_redraw_ = true;
@@ -1145,7 +1111,7 @@ private:
     int                    scroll_y_ = 0;
     int                    text_content_height_ = 0;
     unsigned int           navigation_serial_ = 0;
-    char                   url_input_[512] {};
+    char                   url_input_[4096] {};
     int                    input_len_ = 0;
     int                    input_cursor_ = 0;
     int                         input_anchor_ = 0;
@@ -1188,8 +1154,8 @@ private:
     int  find_right() const { return window_width_ - BROWSER_MARGIN - 152; }
     int  content_x() const { return BROWSER_MARGIN; }
     int  content_y() const { return BROWSER_HEADER_HEIGHT + BROWSER_MARGIN; }
-    int  content_width() const { return window_width_ - BROWSER_MARGIN * 2 - BROWSER_SCROLLBAR_WIDTH; }
-    int  content_height() const { return window_height_ - content_y() - BROWSER_MARGIN; }
+    int  content_width() const { return std::max(1, window_width_ - BROWSER_MARGIN * 2 - BROWSER_SCROLLBAR_WIDTH); }
+    int  content_height() const { return std::max(1, window_height_ - content_y() - BROWSER_MARGIN); }
     int  scrollbar_x() const { return content_x() + content_width(); }
     int  scroll_content_height() const;
     void clamp_scroll();
@@ -1214,6 +1180,12 @@ private:
     void backspace_input();
     void update_find_matches();
     void find_next(int direction);
+    struct TextRun { std::size_t offset, bytes; litehtml::position box; unsigned font_size; };
+    std::vector<TextRun> text_runs_;
+    std::vector<std::size_t> find_matches_;
+    void collect_text(const litehtml::element::ptr &element);
+    void scroll_to_fragment(const std::string &url);
+    void draw_find_highlights();
     std::string clipped_tail_for_width(const std::string &text, int width) const;
     int  text_width_px(const std::string &text, unsigned int size) const;
     void draw_text_clipped(int x, int y, int width, const std::string &text, std::uint32_t color);
@@ -1225,6 +1197,57 @@ private:
 };
 
 static BrowserApp *g_app = nullptr;
+
+void BrowserApp::enqueue_message(unsigned long long type, unsigned long long high, unsigned long long low)
+{
+    const BrowserEvent event {type, high, low};
+    while (!events_.push(event))
+    {
+        if (type == MSG_MOVE) return; // Motion is disposable; keyboard/paste ownership is not.
+        xapi_Sleep(1);
+    }
+}
+
+void BrowserApp::drain_messages(bool during_fetch)
+{
+    BrowserEvent event;
+    unsigned processed = 0;
+    while (processed++ < 256 && events_.pop(event))
+    {
+        if (during_fetch)
+        {
+            const auto command = event.type == MSG_LBUTTON
+                                     ? command_at(static_cast<int>(event.high), static_cast<int>(event.low))
+                                     : BrowserCommand::None;
+            if (command == BrowserCommand::FindNext || command == BrowserCommand::FindPrev ||
+                (event.type == MSG_SPCHAR && (static_cast<unsigned char>(event.low) == BROWSER_KEY_F3 ||
+                 (static_cast<char>(event.low) == '\n' && input_mode_ == BrowserInputMode::Find)))) continue;
+            // Resource callbacks may run inside litehtml parsing/drawing. Never
+            // reenter the document while pumping input to cancel network I/O.
+            if (event.type == MSG_RESIZE)
+            {
+                deferred_resize_ = true;
+                resize_width_ = event.high;
+                resize_height_ = event.low;
+                continue;
+            }
+            if (event.type == MSG_MOVE || event.type == MSG_ROLLER ||
+                (event.type == MSG_LBUTTON && static_cast<int>(event.low) >= content_y())) continue;
+        }
+        handle_message(event.type, event.high, event.low);
+    }
+    if (!during_fetch && deferred_resize_)
+    {
+        deferred_resize_ = false;
+        handle_message(MSG_RESIZE, resize_width_, resize_height_);
+    }
+}
+
+bool BrowserApp::continue_fetch()
+{
+    drain_messages(true);
+    return !cancelled_ && (!loading_ || loading_serial_ == navigation_serial_);
+}
 
 litehtml::position BrowserContainer::current_clip() const
 {
@@ -1271,7 +1294,7 @@ litehtml::uint_ptr BrowserContainer::create_font(const litehtml::font_descriptio
                                                  litehtml::font_metrics *fm)
 {
     FontHandle *font = new FontHandle();
-    font->size = std::max(10, static_cast<int>(descr.size));
+    font->size = static_cast<int>(std::clamp(descr.size, 10.0f, 256.0f));
     font->metrics.font_size = static_cast<float>(font->size);
     font->metrics.height = static_cast<float>(font->size + 4);
     font->metrics.ascent = static_cast<float>(font->size);
@@ -1318,12 +1341,62 @@ void BrowserContainer::draw_text(litehtml::uint_ptr hdc,
         return;
     }
 
-    xapi_DrawText(static_cast<HDLE>(hdc),
-                  static_cast<std::uint32_t>(pos.x),
-                  static_cast<std::uint32_t>(pos.y),
-                  const_cast<char *>(text),
-                  static_cast<std::uint32_t>(font->size),
-                  litehtml_color(color));
+    const int left = static_cast<int>(std::ceil(clip.x));
+    const int top = static_cast<int>(std::ceil(clip.y));
+    const int right = static_cast<int>(std::floor(clip.right()));
+    const int bottom = static_cast<int>(std::floor(clip.bottom()));
+    const int x = static_cast<int>(std::floor(pos.x)), y = static_cast<int>(std::floor(pos.y));
+    const int width = static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(text), font->size));
+    const int height = font->size + 4;
+    if (x >= left && y >= top && x + width <= right && y + height <= bottom)
+    {
+        xapi_DrawText(hdc, x, y, const_cast<char *>(text), font->size, litehtml_color(color));
+        return;
+    }
+    unsigned long long window_width = 0, window_height = 0;
+    xapi_GetWindowSize(hdc, &window_width, &window_height);
+    if (window_width == 0 || window_height == 0) return;
+    const long long token =
+        xapi_BeginPaint(hdc, static_cast<unsigned>(window_width), static_cast<unsigned>(window_height));
+    if (token < 0) return; // A missing scratch surface must never draw outside the clip.
+    struct ScratchScope
+    {
+        HDLE window, surface;
+        ~ScratchScope() { xapi_CancelPaint(window, surface); }
+    } scratch {hdc, static_cast<HDLE>(token)};
+    int cursor = x;
+    const std::string value(text);
+    for (std::size_t offset = 0; offset < value.size() && cursor < right;)
+    {
+        const auto bytes = ime_utf8_scalar_bytes(value.data() + offset, value.size() - offset);
+        if (!bytes) break;
+        const std::string glyph = value.substr(offset, bytes);
+        const int advance = static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(glyph.c_str()), font->size));
+        const int gx = std::max(left, cursor), gy = std::max(top, y);
+        const int gw = std::min(right, cursor + advance) - gx;
+        const int gh = std::min(bottom, y + height) - gy;
+        if (gw > 0 && gh > 0 && advance > 0 && static_cast<unsigned>(advance) < window_width &&
+            static_cast<unsigned>(height) < window_height) {
+            xapi_DrawRect(scratch.surface, 0, 0, advance, height, 0, true);
+            xapi_DrawText(scratch.surface, 0, 0, const_cast<char *>(glyph.c_str()), font->size, litehtml_color(color));
+            std::vector<XCOLORA> pixels(static_cast<std::size_t>(gw) * gh), background(pixels.size());
+            xapi_ReadBufferA(scratch.surface, gx - cursor, gy - y, gw, gh, pixels.data());
+            xapi_ReadBufferA(hdc, gx, gy, gw, gh, background.data());
+            for (std::size_t i = 0; i < pixels.size(); ++i)
+            {
+                const unsigned alpha = pixels[i].Alpha;
+                auto blend = [&](unsigned foreground, unsigned back) {
+                    return static_cast<unsigned char>((foreground * alpha + back * (255 - alpha) + 127) / 255);
+                };
+                background[i].Red = blend(pixels[i].Red, background[i].Red);
+                background[i].Green = blend(pixels[i].Green, background[i].Green);
+                background[i].Blue = blend(pixels[i].Blue, background[i].Blue);
+            }
+            xapi_WriteBufferA(hdc, gx, gy, gw, gh, background.data());
+        }
+        cursor += advance;
+        offset += bytes;
+    }
 }
 
 void BrowserContainer::draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &marker)
@@ -1510,17 +1583,15 @@ void BrowserContainer::import_css(litehtml::string &text, const litehtml::string
         resolve_base = app_.base_url();
     }
 
-    litehtml::url resolved = resolve_base.empty() ? litehtml::url(url)
-                                                  : litehtml::resolve(litehtml::url(resolve_base), litehtml::url(url));
-
-    BrowserFetchResult response = app_.fetch_resource(resolved.str());
+    const std::string resolved = browser_resolve_url(resolve_base, url);
+    BrowserFetchResult response = app_.fetch_resource(resolved);
     if (!response.ok) {
-        log_line("CSS 加载失败：" + resolved.str() + " 错误=" + response.error);
+        log_line("CSS 加载失败：" + resolved + " 错误=" + response.error);
         return;
     }
 
     text = response.body;
-    baseurl = response.final_url.empty() ? resolved.str() : response.final_url;
+    baseurl = response.final_url.empty() ? resolved : response.final_url;
 }
 
 void BrowserContainer::transform_text(litehtml::string &text, litehtml::text_transform tt)
@@ -1601,91 +1672,53 @@ void BrowserApp::set_status(const std::string &text)
     invalidate_header();
 }
 
-std::string BrowserApp::run_script_compat(const std::string &script_source,
-                                          const std::string &script_base_url,
+std::string BrowserApp::run_script_compat(const std::string &source,
+                                          const std::string &document_base,
                                           BrowserPreparedDocument &prepared)
 {
-    std::string injected_html;
-
-    std::size_t search_pos = 0;
-    while (search_pos < script_source.size()) {
-        std::size_t write_call = std::string::npos;
-        std::size_t write_arg = 0;
-        std::size_t writeln_call = std::string::npos;
-        std::size_t writeln_arg = 0;
-        const bool has_write = find_js_call(script_source, "document.write", search_pos, write_call, write_arg);
-        const bool has_writeln = find_js_call(script_source, "document.writeln", search_pos, writeln_call, writeln_arg);
-        if (!has_write && !has_writeln) {
-            break;
+    if (source.size() > 256 * 1024) return {};
+    struct Operation { int kind; std::string value; };
+    std::vector<Operation> operations;
+    std::size_t pos = 0, total = 0;
+    while (true)
+    {
+        if (!skip_script_space(source, pos)) return {};
+        if (pos == source.size()) break;
+        if (source[pos] == ';') { ++pos; continue; }
+        const char *names[] = {"document.writeln", "document.write", "document.title",
+                              "window.location.replace", "location.replace", "window.location.assign",
+                              "location.assign", "window.location.href", "location.href", "window.location"};
+        int found = -1;
+        for (int i = 0; i < 10; ++i)
+        {
+            const std::size_t n = std::strlen(names[i]);
+            if (source.compare(pos, n, names[i]) == 0) { found = i; pos += n; break; }
         }
-
-        const bool use_writeln = !has_write || (has_writeln && writeln_call < write_call);
-        const std::size_t call_pos = use_writeln ? writeln_call : write_call;
-        const std::size_t arg_pos = use_writeln ? writeln_arg : write_arg;
-
+        if (found < 0 || !skip_script_space(source, pos)) return {};
+        const bool call = found < 2 || (found >= 3 && found <= 6);
+        if (pos == source.size() || source[pos++] != (call ? '(' : '=')) return {};
         std::string value;
-        std::size_t after_value = 0;
-        if (parse_js_string_expression(script_source, arg_pos, value, after_value)) {
-            after_value = skip_js_space(script_source, after_value);
-            if (after_value < script_source.size() && script_source[after_value] == ')') {
-                injected_html += value;
-                if (use_writeln) {
-                    injected_html.push_back('\n');
-                }
-                ++prepared.document_writes;
-            }
-        }
-
-        search_pos = call_pos + 1;
+        if (!parse_js_string_expression(source, pos, value, pos)) return {};
+        if (!skip_script_space(source, pos)) return {};
+        if (call && (pos == source.size() || source[pos++] != ')')) return {};
+        if (!skip_script_space(source, pos)) return {};
+        if (pos < source.size() && source[pos] != ';') return {};
+        total += value.size();
+        if (total > 256 * 1024) return {};
+        operations.push_back({found, std::move(value)});
     }
-
-    if (prepared.redirect_url.empty()) {
-        std::string redirect_value;
-        std::size_t match_pos = std::string::npos;
-        std::size_t value_pos = 0;
-        std::size_t after_value = 0;
-
-        const auto try_redirect_call = [&](const char *needle) -> bool {
-            if (!find_js_call(script_source, needle, 0, match_pos, value_pos)) {
-                return false;
-            }
-            if (!parse_js_string_expression(script_source, value_pos, redirect_value, after_value)) {
-                return false;
-            }
-            after_value = skip_js_space(script_source, after_value);
-            return after_value < script_source.size() && script_source[after_value] == ')';
-        };
-
-        const auto try_redirect_assignment = [&](const char *needle) -> bool {
-            if (!find_js_assignment(script_source, needle, 0, match_pos, value_pos)) {
-                return false;
-            }
-            return parse_js_string_expression(script_source, value_pos, redirect_value, after_value);
-        };
-
-        if (try_redirect_call("window.location.replace") ||
-            try_redirect_call("location.replace") ||
-            try_redirect_call("window.location.assign") ||
-            try_redirect_call("location.assign") ||
-            try_redirect_assignment("window.location.href") ||
-            try_redirect_assignment("location.href") ||
-            try_redirect_assignment("window.location")) {
-            prepared.redirect_url = resolve_url(redirect_value, script_base_url);
-        }
+    std::string output;
+    for (const auto &op : operations)
+    {
+        if (op.kind < 2)
+        {
+            output += op.value;
+            if (op.kind == 0) output += '\n';
+            ++prepared.document_writes;
+        } else if (op.kind == 2) prepared.title_override = op.value;
+        else { prepared.redirect_url = resolve_url(op.value, document_base); break; }
     }
-
-    if (prepared.title_override.empty()) {
-        std::string title_value;
-        std::size_t match_pos = std::string::npos;
-        std::size_t value_pos = 0;
-        std::size_t after_value = 0;
-        if (find_js_assignment(script_source, "document.title", 0, match_pos, value_pos) &&
-            parse_js_string_expression(script_source, value_pos, title_value, after_value)) {
-            prepared.title_override = title_value;
-        }
-    }
-
-    return injected_html;
+    return output;
 }
 
 BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResult &response)
@@ -1697,51 +1730,36 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
         return prepared;
     }
 
+    constexpr std::size_t kMaxHtmlBytes = 256 * 1024;
+    if (response.body.size() > kMaxHtmlBytes) { prepared.fallback_used = true; return prepared; }
     std::string html = response.body;
-    erase_tag_markers(html, "noscript");
-
+    const auto discovered = browser_html_scripts(html);
+    const std::string page_base = base_url_;
+    if (discovered.has_base)
+    {
+        base_url_ = browser_resolve_url(page_base, discovered.base_href);
+        base_url_set_ = true;
+    }
     std::string output;
     output.reserve(html.size());
-
     std::size_t cursor = 0;
-    while (cursor < html.size()) {
-        const std::size_t script_pos = find_case_insensitive(html, "<script", cursor);
-        if (script_pos == std::string::npos) {
-            output.append(html, cursor, html.size() - cursor);
-            break;
-        }
-
-        output.append(html, cursor, script_pos - cursor);
-
-        const std::size_t open_end = html.find('>', script_pos);
-        if (open_end == std::string::npos) {
-            break;
-        }
-        const std::size_t close_pos = find_case_insensitive(html, "</script", open_end + 1);
-        if (close_pos == std::string::npos) {
-            break;
-        }
-        const std::size_t close_end = html.find('>', close_pos);
-        if (close_end == std::string::npos) {
-            break;
-        }
-
+    for (const auto &script : discovered.scripts)
+    {
+        if (script.begin < cursor) continue;
+        output.append(html, cursor, script.begin - cursor);
         ++prepared.script_blocks;
-
-        const std::string open_tag = html.substr(script_pos, open_end - script_pos + 1);
-        const std::string type = extract_tag_attribute(open_tag, "type");
-        if (is_executable_script_type(type)) {
-            std::string script_base_url = base_url_;
-            std::string script_source = html.substr(open_end + 1, close_pos - open_end - 1);
-
-            const std::string src = extract_tag_attribute(open_tag, "src");
+        if (is_executable_script_type(script.type))
+        {
+            const std::string script_base_url =
+                discovered.has_base && discovered.base_begin < script.begin ? base_url_ : page_base;
+            std::string script_source = html.substr(script.content_begin, script.content_end - script.content_begin);
+            const std::string &src = script.src;
             if (!src.empty()) {
-                const std::string resolved = resolve_url(src, base_url_);
+                const std::string resolved = resolve_url(src, script_base_url);
                 if (!resolved.empty()) {
                     BrowserFetchResult script_response = fetch_resource(resolved);
                     if (script_response.ok) {
                         script_source = script_response.body;
-                        script_base_url = script_response.final_url.empty() ? resolved : script_response.final_url;
                         ++prepared.external_scripts;
                     } else {
                         log_line("脚本加载失败：" + shorten_url_for_log(resolved) + " 错误=" + script_response.error);
@@ -1763,12 +1781,12 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
             output += injected;
         }
 
-        cursor = close_end + 1;
+        cursor = script.end;
     }
-
+    output.append(html, cursor, html.size() - cursor);
     html.swap(output);
+    erase_tag_markers(html, "noscript");
 
-    constexpr std::size_t kMaxHtmlBytes = 256 * 1024;
     if (html.size() > kMaxHtmlBytes) {
         prepared.fallback_used = true;
         return prepared;
@@ -1805,9 +1823,7 @@ std::string BrowserApp::resolve_url(const std::string &url, const std::string &b
         resolve_base = base_url_.empty() ? std::string() : base_url_;
     }
 
-    litehtml::url resolved = resolve_base.empty() ? litehtml::url(trimmed)
-                                                  : litehtml::resolve(litehtml::url(resolve_base), litehtml::url(trimmed));
-    const std::string final_url = resolved.str();
+    const std::string final_url = browser_resolve_url(resolve_base, trimmed);
     const std::string scheme = lower_copy(final_url.substr(0, final_url.find(':')));
     if (scheme != "http" && scheme != "https") {
         return std::string();
@@ -1834,6 +1850,15 @@ void BrowserApp::store_cached_resource(const std::string &url, const BrowserFetc
         }
     }
 
+    constexpr std::size_t kMaxCacheBytes = 16 * 1024 * 1024;
+    if (result.body.size() > kMaxCacheBytes) return;
+    std::size_t cached_bytes = result.body.size();
+    for (const auto &item : resource_cache_) cached_bytes += item.result.body.size();
+    while (!resource_cache_.empty() && cached_bytes > kMaxCacheBytes)
+    {
+        cached_bytes -= resource_cache_.front().result.body.size();
+        resource_cache_.erase(resource_cache_.begin());
+    }
     constexpr std::size_t kMaxCachedResources = 24;
     if (resource_cache_.size() >= kMaxCachedResources) {
         resource_cache_.erase(resource_cache_.begin());
@@ -1869,8 +1894,16 @@ BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
         return inline_result;
     }
 
-    BrowserFetchResult result = browser_fetch_url(url);
-    if (result.ok) {
+    struct FetchContext { BrowserApp *app; unsigned serial; } context {this, navigation_serial_};
+    BrowserFetchOptions options;
+    options.keep_running = [](void *value) {
+        auto &context = *static_cast<FetchContext *>(value);
+        return context.app->continue_fetch() && context.serial == context.app->navigation_serial_;
+    };
+    options.user_data = &context;
+    BrowserFetchResult result = browser_fetch_url(url, options);
+    if (result.ok && result.status_code >= 200 && result.status_code < 300)
+    {
         const std::string cache_key = result.final_url.empty() ? url : result.final_url;
         store_cached_resource(cache_key, result);
         if (cache_key != url) {
@@ -1926,6 +1959,14 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
                   response.content_type.empty() ? "-" : response.content_type.c_str());
     log_line(info);
 
+    constexpr std::size_t max_pixels = 16 * 1024 * 1024;
+    std::size_t cached_pixels = entry.image.pixels.size();
+    for (const auto &item : image_cache_) cached_pixels += item.image.pixels.size();
+    while (!image_cache_.empty() && cached_pixels > max_pixels)
+    {
+        cached_pixels -= image_cache_.front().image.pixels.size();
+        image_cache_.erase(image_cache_.begin());
+    }
     image_cache_.push_back(std::move(entry));
     return &image_cache_.back().image;
 }
@@ -1944,6 +1985,19 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
         return;
     }
 
+    const std::size_t fragment = url.find('#');
+    const std::string page = url.substr(0, fragment);
+    const std::string current_page = current_url_.substr(0, current_url_.find('#'));
+    if (!loading_ && reason == BrowserNavReason::Normal && fragment != std::string::npos && page == current_page)
+    {
+        current_url_ = url;
+        scroll_to_fragment(url);
+        record_history(url);
+        std::snprintf(url_input_, sizeof(url_input_), "%s", url.c_str());
+        input_len_ = input_cursor_ = input_anchor_ = static_cast<int>(std::strlen(url_input_));
+        invalidate_all();
+        return;
+    }
     ++navigation_serial_;
     pending_nav_reason_ = reason;
     suppress_history_record_ = reason != BrowserNavReason::Normal;
@@ -1983,8 +2037,8 @@ void BrowserApp::go_history(int delta)
     if (next_index < 0 || next_index >= static_cast<int>(history_.size())) {
         return;
     }
-    history_index_ = next_index;
-    navigate_to(history_[history_index_], BrowserNavReason::History);
+    pending_history_index_ = next_index;
+    navigate_to(history_[next_index], BrowserNavReason::History);
 }
 
 void BrowserApp::reload_current()
@@ -1998,12 +2052,11 @@ void BrowserApp::reload_current()
 
 void BrowserApp::stop_loading()
 {
-    if (!load_pending_) {
-        set_status(browser_tr("就绪", "Ready"));
-        return;
-    }
+    if (!loading_ && !load_pending_) return;
+    cancelled_ = true;
     load_pending_ = false;
     pending_url_.clear();
+    ++navigation_serial_;
     set_status(browser_tr("已停止", "Stopped"));
 }
 
@@ -2128,7 +2181,7 @@ bool BrowserApp::command_enabled(BrowserCommand command) const
     case BrowserCommand::Reload:
         return !current_url_.empty() || input_len_ > 0;
     case BrowserCommand::Stop:
-        return load_pending_;
+        return loading_ || load_pending_;
     case BrowserCommand::FindPrev:
     case BrowserCommand::FindNext:
         return find_len_ > 0 && find_match_count_ > 0;
@@ -2243,71 +2296,138 @@ void BrowserApp::backspace_input()
     if (anchor != cursor) replace_input(nullptr, 0);
 }
 
+void BrowserApp::collect_text(const litehtml::element::ptr &element)
+{
+    if (!element || element->css().get_display() == litehtml::display_none ||
+        element->css().get_visibility() != litehtml::visibility_visible) return;
+    if (element->is_text())
+    {
+        std::string text;
+        element->get_text(text);
+        const auto box = element->get_placement();
+        if (box.width > 0 && box.height > 0 && !text.empty())
+        {
+            text_runs_.push_back({page_text_.size(), text.size(), box,
+                                  static_cast<unsigned>(std::clamp(element->css().get_font_size(), 10.0f, 256.0f))});
+            page_text_ += text;
+        }
+    }
+    else
+    {
+        for (const auto &child : element->children()) collect_text(child);
+        if (element->is_block_box() && !page_text_.empty() && page_text_.back() != '\n') page_text_ += '\n';
+    }
+}
+
+void BrowserApp::scroll_to_fragment(const std::string &url)
+{
+    const auto hash = url.find('#');
+    if (hash == std::string::npos) return;
+    if (hash + 1 == url.size()) { scroll_y_ = 0; return; }
+    std::string id;
+    if (!percent_decode(url.substr(hash + 1), id) || !document_) return;
+    auto visit = [&](auto &&self, const litehtml::element::ptr &node) -> bool {
+        if (!node) return false;
+        const char *node_id = node->get_attr("id");
+        const char *name = node->get_attr("name");
+        if ((node_id && id == node_id) || (name && id == name))
+        {
+            scroll_y_ = std::max(0, static_cast<int>(node->get_placement().y));
+            clamp_scroll();
+            return true;
+        }
+        for (const auto &child : node->children()) if (self(self, child)) return true;
+        return false;
+    };
+    visit(visit, document_->root());
+}
+
 void BrowserApp::update_find_matches()
 {
-    find_match_count_ = 0;
+    find_matches_.clear();
     find_match_index_ = -1;
     const std::string needle = trim_copy(std::string(find_input_));
-    if (needle.empty() || page_text_.empty()) {
-        return;
-    }
-
     std::size_t pos = 0;
-    while (pos < page_text_.size()) {
+    while (!needle.empty() && pos < page_text_.size())
+    {
         pos = find_case_insensitive(page_text_, needle, pos);
-        if (pos == std::string::npos) {
-            break;
-        }
-        ++find_match_count_;
-        pos += std::max<std::size_t>(1, needle.size());
+        if (pos == std::string::npos) break;
+        find_matches_.push_back(pos);
+        pos += needle.size();
     }
-
-    if (find_match_count_ > 0) {
-        find_match_index_ = 0;
-    }
+    find_match_count_ = static_cast<int>(find_matches_.size());
 }
 
 void BrowserApp::find_next(int direction)
 {
-    if (find_len_ <= 0) {
-        focus_find(false);
-        return;
-    }
-    update_find_matches();
-    if (find_match_count_ <= 0) {
+    if (!find_match_count_)
+    {
         set_status(browser_tr("查找：无匹配", "Find: no matches"));
         return;
     }
-
-    if (find_match_index_ < 0) {
-        find_match_index_ = 0;
-    } else {
-        find_match_index_ = (find_match_index_ + direction + find_match_count_) % find_match_count_;
-    }
-
-    if (!document_) {
-        const std::string needle = trim_copy(std::string(find_input_));
-        int seen = 0;
-        for (int i = 0; i < static_cast<int>(text_lines_.size()); ++i) {
-            if (find_case_insensitive(text_lines_[i], needle) != std::string::npos) {
-                if (seen == find_match_index_) {
-                    scroll_y_ = std::max(0, i * BROWSER_TEXT_LINE_HEIGHT - 24);
-                    clamp_scroll();
-                    break;
-                }
-                ++seen;
+    if (find_match_index_ < 0) find_match_index_ = direction < 0 ? find_match_count_ - 1 : 0;
+    else find_match_index_ = (find_match_index_ + direction + find_match_count_) % find_match_count_;
+    const auto offset = find_matches_[find_match_index_];
+    if (document_)
+    {
+        for (const auto &run : text_runs_)
+        {
+            if (offset >= run.offset && offset < run.offset + run.bytes)
+            {
+                scroll_y_ = std::max(0, static_cast<int>(run.box.y) - 24);
+                break;
             }
         }
+    } else {
+        // Count all matches in a line, rather than treating each line as one hit.
+        const std::string needle = trim_copy(std::string(find_input_));
+        int seen = 0;
+        for (std::size_t i = 0; i < text_lines_.size(); ++i)
+        {
+            std::size_t pos = 0;
+            while ((pos = find_case_insensitive(text_lines_[i], needle, pos)) != std::string::npos)
+            {
+                if (seen++ == find_match_index_)
+                {
+                    scroll_y_ = std::max(0, static_cast<int>(i) * BROWSER_TEXT_LINE_HEIGHT - 24);
+                    break;
+                }
+                pos += needle.size();
+            }
+            if (seen > find_match_index_) break;
+        }
     }
+    clamp_scroll();
+    char status[64];
+    std::snprintf(status, sizeof(status), browser_tr("查找 %d/%d", "Find %d/%d"),
+                  find_match_index_ + 1, find_match_count_);
+    set_status(status);
+    invalidate_content();
+}
 
-    char text[64];
-    std::snprintf(text,
-                  sizeof(text),
-                  browser_tr("查找 %d/%d", "Find %d/%d"),
-                  find_match_index_ + 1,
-                  find_match_count_);
-    set_status(text);
-    refresh_content_view();
+void BrowserApp::draw_find_highlights()
+{
+    if (find_match_index_ < 0 || find_match_index_ >= static_cast<int>(find_matches_.size())) return;
+    const auto start = find_matches_[find_match_index_];
+    const auto end = start + trim_copy(std::string(find_input_)).size();
+    for (const auto &run : text_runs_)
+    {
+        if (start >= run.offset + run.bytes || end <= run.offset) continue;
+        // Underline only the matched scalar range, including multiple hits
+        // within one text run, without painting over the glyphs.
+        const auto first = std::max(start, run.offset);
+        const auto last = std::min(end, run.offset + run.bytes);
+        const int prefix = text_width_px(page_text_.substr(run.offset, first - run.offset), run.font_size);
+        const int extent = text_width_px(page_text_.substr(first, last - first), run.font_size);
+        const int x = std::max(content_x(), content_x() + static_cast<int>(run.box.x) + prefix);
+        const int y = content_y() + static_cast<int>(run.box.bottom()) - scroll_y_;
+        const int right = std::min(scrollbar_x() - 1, content_x() + static_cast<int>(run.box.x) + prefix + extent - 1);
+        if (x <= right && y >= content_y() && y + 1 < content_y() + content_height())
+        {
+            xapi_DrawLine(window_, x, y, right, y, COLOR_LINK);
+            xapi_DrawLine(window_, x, y + 1, right, y + 1, COLOR_LINK);
+        }
+    }
 }
 
 std::string BrowserApp::clipped_tail_for_width(const std::string &text, int width) const
@@ -2333,7 +2453,8 @@ void BrowserApp::draw_text_clipped(int x, int y, int width, const std::string &t
         return;
     }
 
-    xapi_DrawSWText(window_, static_cast<unsigned int>(x), static_cast<unsigned int>(y), const_cast<char *>(visible.c_str()), color);
+    xapi_DrawText(window_, static_cast<unsigned int>(x), static_cast<unsigned int>(y),
+                  const_cast<char *>(visible.c_str()), 10, color);
 }
 
 int BrowserApp::text_width_px(const std::string &text, unsigned int size) const
@@ -2594,11 +2715,13 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         }
         break;
     case MSG_RESIZE:
-        window_width_ = static_cast<int>(hData);
-        window_height_ = static_cast<int>(lData);
+        window_width_ = std::max(1, static_cast<int>(hData));
+        window_height_ = std::max(1, static_cast<int>(lData));
         if (document_) {
             container_.set_viewport(content_width(), content_height());
             document_->render(static_cast<float>(content_width()));
+            page_text_.clear(); text_runs_.clear();
+            collect_text(document_->root()); update_find_matches();
         } else if (!page_text_.empty()) {
             text_lines_ = wrap_text_for_width(page_text_, std::max(120, content_width() - 24));
             text_content_height_ = static_cast<int>(text_lines_.size()) * BROWSER_TEXT_LINE_HEIGHT + 24;
@@ -2615,8 +2738,68 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
 void BrowserApp::load_current_url()
 {
     load_pending_ = false;
+    loading_ = true;
+    cancelled_ = false;
+    loading_serial_ = navigation_serial_;
+    const unsigned int serial = loading_serial_;
+    const BrowserNavReason reason = pending_nav_reason_;
+    const int history_target = pending_history_index_;
+    // Build a new page transactionally. Input can supersede this navigation
+    // while resource fetches pump events, so keep the committed page alive.
+    struct LoadScope
+    {
+        BrowserApp &app;
+        litehtml::document::ptr document;
+        std::string current, base, title, text;
+        std::vector<std::string> lines;
+        std::vector<TextRun> runs;
+        std::vector<std::size_t> matches;
+        std::vector<CachedResource> resources;
+        std::vector<CachedImage> images;
+        int scroll, height, match_index, match_count;
+        bool old_base_set;
+        bool committed = false;
+        explicit LoadScope(BrowserApp &owner) : app(owner), document(std::move(owner.document_)),
+            current(owner.current_url_), base(std::move(owner.base_url_)), title(std::move(owner.page_title_)),
+            text(std::move(owner.page_text_)),
+            lines(std::move(owner.text_lines_)), runs(std::move(owner.text_runs_)),
+            matches(std::move(owner.find_matches_)),
+            resources(std::move(owner.resource_cache_)), images(std::move(owner.image_cache_)),
+            scroll(owner.scroll_y_), height(owner.text_content_height_), match_index(owner.find_match_index_),
+            match_count(owner.find_match_count_), old_base_set(owner.base_url_set_) {}
+        ~LoadScope()
+        {
+            app.loading_ = false;
+            app.cancelled_ = false;
+            if (!committed)
+            {
+                app.current_url_ = std::move(current);
+                app.document_ = std::move(document);
+                app.base_url_set_ = old_base_set;
+                app.base_url_ = std::move(base);
+                app.page_title_ = std::move(title);
+                app.page_text_ = std::move(text);
+                app.text_lines_ = std::move(lines);
+                app.text_runs_ = std::move(runs);
+                app.find_matches_ = std::move(matches);
+                app.resource_cache_ = std::move(resources); app.image_cache_ = std::move(images);
+                app.scroll_y_ = scroll; app.text_content_height_ = height;
+                app.find_match_index_ = match_index; app.find_match_count_ = match_count;
+                app.update_find_matches();
+                if (!app.load_pending_)
+                {
+                    std::snprintf(app.url_input_, sizeof(app.url_input_), "%s", app.current_url_.c_str());
+                    app.input_len_ = app.input_cursor_ = app.input_anchor_ =
+                        static_cast<int>(std::strlen(app.url_input_));
+                }
+            }
+            app.invalidate_all();
+        }
+    } load_scope {*this};
     set_status(browser_tr("正在加载...", "Loading..."));
-    render();
+    render_header();
+    xapi_RefreshPartWindow(window_, 0, 0, window_width_, BROWSER_HEADER_HEIGHT);
+    std::string candidate_url;
 
     std::string target = pending_url_.empty() ? std::string(url_input_) : pending_url_;
     try {
@@ -2628,18 +2811,31 @@ void BrowserApp::load_current_url()
         while (true) {
             log_line(std::string(browser_tr("开始获取 URL=", "Fetching URL=")) + target);
             response = fetch_resource(target);
+            if (serial != navigation_serial_ || cancelled_ || response.cancelled) return;
             if (!response.ok) {
+                text_lines_.clear();
+                text_runs_.clear();
+                page_text_.clear();
+                page_title_.clear();
+                text_content_height_ = 0;
+                update_find_matches();
                 log_line(std::string(browser_tr("加载失败：", "Load failed: ")) + response.error);
                 document_.reset();
                 base_url_ = target;
                 scroll_y_ = 0;
+                current_url_ = target;
+                load_scope.committed = true;
                 set_status(browser_tr("加载失败", "Load failed"));
                 invalidate_content();
                 return;
             }
 
+            base_url_set_ = false;
             base_url_ = response.final_url.empty() ? target : response.final_url;
-            current_url_ = base_url_;
+            candidate_url = base_url_;
+            loading_document_url_ = candidate_url;
+            if (target.find('#') != std::string::npos && candidate_url.find('#') == std::string::npos)
+                candidate_url += target.substr(target.find('#'));
 
             char info[256];
             std::snprintf(info,
@@ -2652,6 +2848,16 @@ void BrowserApp::load_current_url()
                           response.charset.empty() ? "-" : response.charset.c_str());
             log_line(info);
 
+            if (looks_like_html(response))
+            {
+                litehtml::estring bytes(response.body);
+                bytes.encoding = litehtml::get_encoding(lower_copy(response.charset));
+                bytes.confidence = bytes.encoding == litehtml::encoding::null ? litehtml::confidence::tentative
+                                                                            : litehtml::confidence::certain;
+                litehtml::encoding_sniffing_algorithm(bytes);
+                response.body = litehtml::decode(bytes, bytes.encoding);
+                response.charset = "utf-8";
+            }
             prepared = BrowserPreparedDocument();
             if (BROWSER_ENABLE_LITEHTML) {
                 prepared = prepare_document_html(response);
@@ -2681,11 +2887,13 @@ void BrowserApp::load_current_url()
             break;
         }
 
+        if (serial != navigation_serial_ || cancelled_) return;
         page_title_.clear();
         scroll_y_ = 0;
         document_.reset();
         text_lines_.clear();
         page_text_.clear();
+        text_runs_.clear();
         text_content_height_ = 0;
 
         bool prepared_fallback = !BROWSER_ENABLE_LITEHTML || prepared.fallback_used;
@@ -2702,14 +2910,14 @@ void BrowserApp::load_current_url()
 
             container_.set_viewport(content_width(), content_height());
             log_line(browser_tr("开始创建文档", "Creating document"));
+            BrowserParserScope parser_scope;
             document_ = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
             if (document_) {
                 log_line(browser_tr("开始渲染文档", "Rendering document"));
                 document_->render(static_cast<float>(content_width()));
                 page_text_.clear();
                 if (document_->root()) {
-                    document_->root()->get_text(page_text_);
-                    page_text_ = trim_copy(page_text_);
+                    collect_text(document_->root());
                     update_find_matches();
                 }
                 log_line(browser_tr("文档渲染完成", "Document rendered"));
@@ -2726,14 +2934,19 @@ void BrowserApp::load_current_url()
             prepare_text_view(response);
             log_line(browser_tr("安全文本渲染就绪", "Safe text rendering is ready"));
         }
+        if (serial != navigation_serial_ || cancelled_) { document_.reset(); return; }
+        current_url_ = candidate_url;
+        scroll_to_fragment(target);
         clamp_scroll();
+        std::snprintf(url_input_, sizeof(url_input_), "%s", current_url_.c_str());
+        input_len_ = input_cursor_ = input_anchor_ = static_cast<int>(std::strlen(url_input_));
         set_status(browser_tr("已加载", "Loaded"));
-        if (!suppress_history_record_) {
-            record_history(base_url_);
-        } else {
-            current_url_ = base_url_;
-            suppress_history_record_ = false;
-        }
+        if (reason == BrowserNavReason::Normal) record_history(current_url_);
+        else if (reason == BrowserNavReason::History && history_target >= 0 &&
+                 history_target < static_cast<int>(history_.size())) history_index_ = history_target;
+        suppress_history_record_ = false;
+        pending_history_index_ = -1;
+        load_scope.committed = true;
         invalidate_content();
     } catch (const std::exception &ex) {
         log_line(std::string(browser_tr("异常：", "Exception: ")) + ex.what());
@@ -2806,7 +3019,7 @@ void BrowserApp::render_header()
     }
 
     xapi_DrawSWText(window_, 20, 56, const_cast<char *>(status_), COLOR_STATUS);
-    xapi_DrawSWText(window_, BROWSER_INPUT_X - 34, 20, const_cast<char *>("URL"), COLOR_MUTED);
+    // The address field follows Stop directly; an extra label would overlap the button.
     xapi_DrawSWText(window_, BROWSER_FIND_X - 48, 56, browser_tr("查找", "Find"), COLOR_MUTED);
     const int url_text_width = input_right() - BROWSER_INPUT_X - 16;
     const int find_text_width = find_right() - BROWSER_FIND_X - 16;
@@ -2877,7 +3090,14 @@ void BrowserApp::render_content()
                                     static_cast<float>(content_y()),
                                     static_cast<float>(content_width()),
                                     static_cast<float>(content_height()));
+            container_.begin_draw(clip);
+            struct DrawScope
+            {
+                BrowserContainer &container;
+                ~DrawScope() { container.end_draw(); }
+            } draw_scope {container_};
             document_->draw(window_, static_cast<float>(content_x()), static_cast<float>(content_y() - scroll_y_), &clip);
+            draw_find_highlights();
         } catch (const std::exception &ex) {
             log_line(std::string(browser_tr("绘制异常：", "Draw exception: ")) + ex.what());
             document_.reset();
@@ -2961,7 +3181,7 @@ void BrowserApp::render()
     need_redraw_ = false;
 }
 
-int BrowserApp::run()
+void BrowserApp::initialize_window()
 {
     g_app = this;
 
@@ -2975,15 +3195,20 @@ int BrowserApp::run()
     xapi_SetIcon(window_, const_cast<char *>("/system/resources/icon/terminal.png"));
     SetMsgPrcor(window_, [](unsigned long long type, unsigned long long hData, unsigned long long lData) {
         if (g_app != nullptr) {
-            g_app->handle_message(type, hData, lData);
+            g_app->enqueue_message(type, hData, lData);
         }
     });
 
     xapi_ClipboardAttach(window_, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_TEXT));
     update_ime_context();
     render();
+}
 
+int BrowserApp::run()
+{
+    initialize_window();
     while (true) {
+        drain_messages();
         if (load_pending_) {
             load_current_url();
         }
@@ -2998,13 +3223,13 @@ int BrowserApp::run()
 
 } // namespace
 
+#ifndef BROWSER_APP_TESTING
 static int browser_main_impl(int argc, char *argv[], char *envp[])
 {
-    (void)argc;
-    (void)argv;
     (void)envp;
 
     BrowserApp app;
+    if (argc > 1) app.open_initial_url(argv[1]);
     return app.run();
 }
 
@@ -3013,3 +3238,5 @@ extern "C" int browser_main_cpp(int argc, char *argv[], char *envp[])
 {
     return browser_main_impl(argc, argv, envp);
 }
+
+#endif // BROWSER_APP_TESTING

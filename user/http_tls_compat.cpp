@@ -7,6 +7,8 @@
 #include <psa/crypto.h>
 #include <psa/crypto_platform.h>
 
+extern "C" void xapi_OutputSerial(char *text);
+
 struct tls_timespec
 {
     int64_t tv_sec;
@@ -229,8 +231,12 @@ extern "C" __attribute__((weak)) void abort(void)
     for (;;) {}
 }
 
-extern "C" void __assert_fail(const char *, const char *, unsigned int, const char *)
+extern "C" void __assert_fail(const char *expression, const char *file, unsigned int line, const char *function)
 {
+    char message[512];
+    snprintf(message, sizeof(message), "browser runtime assertion: %s at %s:%u (%s)\n",
+             expression ? expression : "?", file ? file : "?", line, function ? function : "?");
+    xapi_OutputSerial(message);
     abort();
 }
 

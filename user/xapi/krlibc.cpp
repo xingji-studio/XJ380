@@ -86,11 +86,11 @@ void *memset(void *dst, int val, size_t size)
 char *strcpy(char *dest, const char *src)
 {
     char *ret = dest;
-    do
+    // Test the byte just copied, including the first NUL of an empty string.
+    // Looking at the next source byte can overrun strlen(src) + 1 storage.
+    while ((*dest++ = *src++) != '\0')
     {
-        *dest++ = *src++;
-    } while (*src != 0);
-    *dest = 0;
+    }
     return ret;
 }
 

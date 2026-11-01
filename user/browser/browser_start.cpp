@@ -8,6 +8,9 @@ extern "C" void (*__preinit_array_start[])(void);
 extern "C" void (*__preinit_array_end[])(void);
 extern "C" void (*__init_array_start[])(void);
 extern "C" void (*__init_array_end[])(void);
+extern "C" const unsigned char __browser_eh_frame_start[];
+extern "C" void __register_frame(const void *begin);
+extern "C" void __deregister_frame(const void *begin);
 extern "C" void *g_browser_heap_base = NULL;
 extern "C" unsigned long long g_browser_heap_size = 0;
 
@@ -32,10 +35,15 @@ extern "C" __attribute__((force_align_arg_pointer)) void xapi_start(int argc, ch
         exit(-1);
     }
 
+    // There is no crtbegin/crtend in the freestanding link. Constructors and
+    // browser error paths still use C++ exceptions, so register the linker-
+    // terminated frame table before any hosted C++ code executes.
+    __register_frame(__browser_eh_frame_start);
     run_init_array(__preinit_array_start, __preinit_array_end);
     run_init_array(__init_array_start, __init_array_end);
 
     int ret = browser_cpp_main(argc, argv, envp);
+    __deregister_frame(__browser_eh_frame_start);
     xtls_restore_runtime(runtime_saved_fs, runtime_tls_block);
     exit(ret);
 }
