@@ -24,7 +24,15 @@ static LoginUserInfo g_users[128];
 static UINT64 g_user_count = 0;
 static UINT64 g_selected_user = 0;
 static char g_message[160];
-static bool g_done = false;
+
+enum LoginState
+{
+    LOGIN_ACTIVE,
+    LOGIN_CLOSING,
+    LOGIN_CLOSED,
+};
+
+static UINT32 g_login_state = LOGIN_ACTIVE;
 static bool g_frame_drawn = false;
 static bool g_oobe_submitting = false;
 static const char *LOGIN_DEFAULT_BACKGROUND = "/system/resources/image/background3.png";
@@ -346,7 +354,7 @@ static const char *error_message(INT64 ret, bool create)
 
 static bool submit_oobe()
 {
-    if (g_done || g_oobe_submitting) return true;
+    if (g_oobe_submitting) return false;
 
     if (!username_ok(g_username))
     {
@@ -373,11 +381,7 @@ static bool submit_oobe()
     redraw_oobe_dynamic();
 
     INT64 ret = (INT64)xapi_UserCreateFirst(g_username, g_password);
-    if (ret == 0)
-    {
-        g_done = true;
-        return true;
-    }
+    if (ret == 0) return true;
     g_oobe_submitting = false;
     g_message_color = RED;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, true));
@@ -397,7 +401,18 @@ static bool submit_login()
     return false;
 }
 
-static void handle_oobe_key(UINT64 ch, bool *done)
+static void finish_login()
+{
+    // The message thread owns both painting and closing. Publish CLOSED only
+    // after the kernel has cleared the persistent login sheet, so the main
+    // thread cannot exit the process while a drawing syscall is still running.
+    __atomic_store_n(&g_login_state, LOGIN_CLOSING, __ATOMIC_RELEASE);
+    xapi_CloseWindow(g_handle);
+    g_handle = 0;
+    __atomic_store_n(&g_login_state, LOGIN_CLOSED, __ATOMIC_RELEASE);
+}
+
+static void handle_oobe_key(UINT64 ch)
 {
     if (ch == XKEY_TAB)
     {
@@ -406,7 +421,11 @@ static void handle_oobe_key(UINT64 ch, bool *done)
     }
     else if (ch == '\n' || ch == XKEY_ENTER)
     {
-        *done = submit_oobe();
+        if (submit_oobe())
+        {
+            finish_login();
+            return;
+        }
     }
     else if (ch == '\b' || ch == XKEY_BACKSPACE)
     {
@@ -434,11 +453,15 @@ static void handle_oobe_key(UINT64 ch, bool *done)
     redraw_oobe_dynamic();
 }
 
-static void handle_login_key(UINT64 ch, bool *done)
+static void handle_login_key(UINT64 ch)
 {
     if (ch == '\n' || ch == XKEY_ENTER)
     {
-        *done = submit_login();
+        if (submit_login())
+        {
+            finish_login();
+            return;
+        }
     }
     else if (ch == '\b' || ch == XKEY_BACKSPACE)
     {
@@ -455,10 +478,13 @@ static void handle_login_key(UINT64 ch, bool *done)
 
 static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
+    // Queued input may arrive after authentication has already closed the UI.
+    if (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_ACTIVE) return;
+
     if (Type == MSG_CHAR || Type == MSG_SPCHAR)
     {
-        if (g_oobe) handle_oobe_key(lData, &g_done);
-        else handle_login_key(lData, &g_done);
+        if (g_oobe) handle_oobe_key(lData);
+        else handle_login_key(lData);
         return;
     }
 
@@ -486,8 +512,15 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
                 redraw_oobe_dynamic();
                 return;
             }
-            else if (x >= 224 && x <= 374 && y >= 294 && y <= 328) g_done = submit_oobe();
-            if (!g_done) redraw_oobe_dynamic();
+            else if (x >= 224 && x <= 374 && y >= 294 && y <= 328)
+            {
+                if (submit_oobe())
+                {
+                    finish_login();
+                    return;
+                }
+            }
+            redraw_oobe_dynamic();
             return;
         }
 
@@ -505,8 +538,12 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         }
         if (x > 436 && y > 168 && x < 460 && y < 192)
         {
-            g_done = submit_login();
-            if (!g_done) draw_login();
+            if (submit_login())
+            {
+                finish_login();
+                return;
+            }
+            draw_login();
         }
     }
 }
@@ -527,7 +564,6 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     if (g_handle == 0) return 1;
 
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
-    SetMsgPrcor(g_handle, login_MessagePrcor);
 
     g_oobe = xapi_UserOobeRequired() != 0;
     if (g_oobe)
@@ -541,12 +577,14 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
         draw_login();
     }
 
-    while (!g_done)
+    // Finish initialization and the first frame before input can start drawing.
+    SetMsgPrcor(g_handle, login_MessagePrcor);
+
+    while (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_CLOSED)
     {
         xapi_Sleep(30);
     }
 
-    xapi_CloseWindow(g_handle);
     return 0;
 }
 
