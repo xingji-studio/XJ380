@@ -62,7 +62,9 @@ extern "C" int main(int argc, char **argv, char **)
     }
     check("default-Visitor", mask() == 96);
     xj380_set_automatic_permissions(false);
-    check("raw-shared-denied", raw_open("/system/resources/icon/folder.png", O_RDONLY) == -EACCES);
+    int shared = (int)raw_open("/system/resources/icon/folder.png", O_RDONLY);
+    check("raw-shared-public-without-grants", shared >= 0 && mask() == 96);
+    if (shared >= 0) close(shared);
     check("raw-system-denied", raw_open("/system/permission-refusal.txt", O_RDONLY) == -EACCES);
     check("installer-worker-denied", (INT64)enter_syscall(128956723895689221ULL, 0, 0, 0, 0, 0, 0) == -EACCES);
     xj380_set_automatic_permissions(true);

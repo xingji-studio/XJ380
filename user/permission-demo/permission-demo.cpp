@@ -122,7 +122,7 @@ static void baseline()
     log(own ? "PASS: own directory R/W create, write and read" : "FAIL: own directory R/W");
     INT64 shared = raw_read(SHARED), system = raw_read(SYSTEM_DATA);
     char message[144];
-    snprintf(message, sizeof(message), "Raw shared read=%lld; system read=%lld (Visitor expects -13, -13)",
+    snprintf(message, sizeof(message), "Raw shared read=%lld; system read=%lld (Visitor expects >0, -13)",
              (long long)shared, (long long)system);
     log(message);
     UserInfo user = {};
@@ -184,7 +184,7 @@ static void action(unsigned id)
     {
     case 0: baseline(); break;
     case 1:
-        probe_read("shared resource / NV", SHARED);
+        probe_read("shared resource / public read", SHARED);
         if (xapi_QueryFileAccess(SHARED, XFA_READ) == 0) xapi_SetIcon(window, (char *)SHARED);
         break;
     case 2:
@@ -307,7 +307,7 @@ static void action(unsigned id)
 }
 
 static const char *buttons[] = {
-    "原始 R/W 测试", "共享资源 NV", "用户设置 CS", "列举系统目录 SV",
+    "原始 R/W 测试", "共享资源免申请", "用户设置 CS", "列举系统目录 SV",
     "读取系统文件 SR", "系统新文件 SW", "选择文件（不读写）", "读取已选文件",
     "另存测试新文件", "逐项申请全部权限", "切换 Admin", "恢复 Visitor",
     "新 Visitor 子进程", "两个进程排队申请", "fork / exec 继承", "导出测试报告",

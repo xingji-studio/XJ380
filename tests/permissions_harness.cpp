@@ -377,7 +377,20 @@ static void tests()
     assert(!allowed(nullptr, "/EFI/BOOT/BOOTX64.EFI", IME_FILE_WRITE, XPERM_NV));
     assert(allowed(nullptr, "/efi/boot/BOOTX64.EFI", IME_FILE_WRITE, XPERM_SW));
     assert(allowed(nullptr, "/system/resources/font/XJ380F.ttf", IME_FILE_READ_WRITE, XPERM_NV));
-    assert(!allowed(nullptr, "/system/resources/font/XJ380F.ttf", IME_FILE_READ, XPERM_SR));
+    for (unsigned bits = 0; bits <= XPERM_ALL; ++bits)
+    {
+        for (const char *path : {"/system/resources", "/SYSTEM/RESOURCES/icon/folder.png",
+                                 "/system/resources/font/XJ380F.ttf", "/system/resources-extra/a"})
+        {
+            for (int operation : {IME_FILE_READ, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_EXPORT})
+                assert(allowed(nullptr, path, operation, bits));
+            for (int operation : {IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_READ_WRITE})
+                assert(allowed(nullptr, path, operation, bits) == ((bits & XPERM_NV) != 0));
+        }
+    }
+    assert(!allowed(nullptr, "/system/resources/../config/private.dat", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/system/resource/icon/folder.png", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/system/resources/icon/folder.png", IME_FILE_MOUNT, XPERM_ALL));
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_READ, XPERM_NV));
@@ -409,6 +422,14 @@ static void tests()
     assert(!permissions_file_link(&system_data, "/tmp/linked.dat"));
     assert(permissions_file_link(&system_data, "/system/config/linked.dat"));
     assert(!permissions_file_link(&own_settings, "/tmp/linked-settings.json"));
+    custom(app.permission_user, XPERM_ALL);
+    assert(!permissions_file_link(&home_data, "/system/resources/private-link"));
+    assert(!permissions_file_link(&ordinary, "/system/resources/app-link"));
+    Node resource{&root, 0, "/system/resources/icon/folder.png"};
+    assert(!permissions_file_link(&resource, "/tmp/shared-link"));
+    assert(permissions_file_link(&resource, "/system/resources/icon/another.png"));
+    Node resource_alias{&root, 0, "/system/resources/hidden-link", &system_data};
+    assert(!allowed(&resource_alias, nullptr, IME_FILE_READ, 0));
     custom(app.permission_user, XPERM_W | XPERM_NV);
     assert(permissions_file_move(&ordinary, "/apps/probe/renamed.dat"));
     assert(!permissions_file_move(&ordinary, "/tmp/exported.dat"));
@@ -454,6 +475,8 @@ static void tests()
     assert(permissions_file_error() == EAGAIN);
     assert(allowed(&ordinary, nullptr, IME_FILE_READ, XPERM_R));
     assert(!allowed(&system_data, nullptr, IME_FILE_READ, XPERM_NV));
+    assert(allowed(&resource, nullptr, IME_FILE_READ, 0));
+    assert(allowed(nullptr, "/system/resources", IME_FILE_LIST, 0));
     permissions_set_folder_policy(nullptr);
     permissions_set_backend(false);
     assert(requests == nullptr && tail == nullptr && !permissions_modal_active());
@@ -471,11 +494,13 @@ static void test_path_preflights()
     Node system{&root, file_dir, "/system"};
     Node protected_file{&system, 0, "/system/data.txt"};
     Node resource{&root, 0, "/system/resources/icon/folder.png"};
+    Node external{&root, 0, "/tmp/external.txt"};
     Node settings{&root, 0, "/users/tester/settings.json"};
     Node foreign{&root, 0, "/users/another/settings.json"};
     Node hardlink{&own, 0, "/apps/probe/link", &protected_file};
     Node directory_alias{&root, file_dir, "/system/real"};
-    Node *nodes[] = {&root, &own, &ordinary, &system, &protected_file, &resource, &settings, &foreign, &hardlink};
+    Node *nodes[] = {&root, &own, &ordinary, &system, &protected_file, &resource, &external, &settings, &foreign,
+                     &hardlink};
     memcpy(query_nodes, nodes, sizeof(nodes));
     rootdir = &root;
     alias_parent = nullptr;
@@ -486,7 +511,14 @@ static void test_path_preflights()
     assert(permissions_query_file_access(protected_file.path, XFA_READ) == XPERM_SR);
     assert(permissions_query_file_access(protected_file.path, XFA_WRITE) == XPERM_SW);
     assert(permissions_query_file_access(protected_file.path, XFA_READ | XFA_STAT) == (XPERM_SR | XPERM_SV));
-    assert(permissions_query_file_access(resource.path, XFA_READ) == XPERM_NV);
+    custom(app.permission_user, 0);
+    assert(permissions_query_file_access(resource.path, XFA_READ | XFA_LIST | XFA_STAT) == 0);
+    assert(permissions_query_file_access(resource.path, XFA_READ | XFA_EXPORT) == 0);
+    assert(permissions_request_file_access(resource.path, XFA_READ) == 0 && !permissions_modal_active());
+    assert(permissions_query_file_access(resource.path, XFA_READ | XFA_WRITE) == XPERM_NV);
+    assert(permissions_query_file_access(resource.path, XFA_REMOVE) == XPERM_NV);
+    custom(app.permission_user, XPERM_R | XPERM_W);
+    assert(permissions_query_file_access(external.path, XFA_READ) == XPERM_NV);
     assert(permissions_query_file_access(settings.path, XFA_READ | XFA_WRITE) == XPERM_CS);
     assert(permissions_query_file_access(foreign.path, XFA_READ) == -EACCES);
     assert(permissions_query_file_access(hardlink.path, XFA_READ) == XPERM_SR);
@@ -512,16 +544,16 @@ static void test_path_preflights()
     custom(app.permission_user, XPERM_R | XPERM_W | XPERM_SR);
     permissions_set_backend(true);
     int answer = -999;
-    std::thread denied([&] { active_task = &task; answer = permissions_request_file_access(resource.path, XFA_READ); });
+    std::thread denied([&] { active_task = &task; answer = permissions_request_file_access(external.path, XFA_READ); });
     PermissionPrompt prompt = await_prompt();
-    assert(prompt.asking == XPERM_NV && !strcmp(prompt.resource, resource.path));
+    assert(prompt.asking == XPERM_NV && !strcmp(prompt.resource, external.path));
     permissions_answer(prompt.token, false);
     denied.join();
     assert(answer == XPERM_NV && permissions_current_mask() == (96 | XPERM_SR));
     // A caller may limit an automatic retry to previously unattempted bits.
-    assert(permissions_request_file_access(resource.path, XFA_READ, 0) == XPERM_NV);
+    assert(permissions_request_file_access(external.path, XFA_READ, 0) == XPERM_NV);
     assert(!permissions_modal_active());
-    std::thread approved([&] { active_task = &task; answer = permissions_request_file_access(resource.path, XFA_READ); });
+    std::thread approved([&] { active_task = &task; answer = permissions_request_file_access(external.path, XFA_READ); });
     prompt = await_prompt();
     permissions_answer(prompt.token, true);
     approved.join();

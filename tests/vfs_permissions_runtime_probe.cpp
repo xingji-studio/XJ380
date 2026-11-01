@@ -100,7 +100,7 @@ extern "C" int main(int, char **, char **)
     check("w-creates-without-nv", fd >= 0 && write(fd, &byte, 1) == 1);
     if (fd >= 0) close(fd);
     check("rw-cannot-replace-nv", denied(other, O_RDONLY));
-    check("resource-needs-nv", denied(resource, O_RDONLY));
+    check("resource-public-without-nv", can_read(resource) && mask() == 96);
     check("rw-cannot-replace-cs", denied("/users/permtest/settings.json", O_RDONLY));
     check("efi-needs-system-permission", denied("/EFI/BOOT/BOOTX64.efi", O_RDONLY));
     check("old-nv-descriptor-rechecked", read(ordinary_fd, &byte, 1) < 0 && errno == EACCES);
@@ -120,7 +120,7 @@ extern "C" int main(int, char **, char **)
 
     request("NV", XPERM_NV);
     check("nv-additive-mask", mask() == 104);
-    check("nv-restores-resource-access", can_read(resource));
+    check("resource-still-readable-with-nv", can_read(resource));
     check("nv-other-read-write", can_read(other) && access(other, R_OK | W_OK) == 0);
     check("nv-does-not-replace-cs", denied("/users/permtest/settings.json", O_RDONLY));
     request("SW", XPERM_SW);

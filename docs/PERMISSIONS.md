@@ -112,24 +112,30 @@ ordered; permissions for one category do not substitute for another:
 | --- | --- | --- | --- |
 | `/users/<process owner>/settings.json` | CS | CS | CS |
 | Any other account's `settings.json` | denied | denied | denied |
-| `/system`, `/EFI`, and their descendants, except the resource prefix below | SV | SR | SW |
+| Shared resource prefix `/system/resources` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
+| `/system`, `/EFI`, and their descendants, except the resource prefix above | SV | SR | SW |
 | The executable's own directory and descendants | R | R | W |
-| Every other path, including `/config`, user data, and shared resources | NV | NV | NV |
+| Every other path, including `/config` and user data | NV | NV | NV |
 
 `/system/resources` is a literal, case-insensitive prefix exception: all paths
-starting with it are ordinary paths, even `/system/resources-extra`. They use
-R/W when inside the executable's own directory; otherwise they use NV. System
-prefixes and application directory boundaries match whole path components, so
-`/systematic` is ordinary. Changing cwd never widens the executable directory.
-Exec records the resolved image directory; fork copies it. A read/write open
-needs both category-specific rights; a write-only open never requires read rights.
+starting with it, even `/system/resources-extra`, allow reading, directory
+listing and metadata without R, NV, SV or SR. This applies to Visitor and Custom
+with an empty permission set, both in VFS operations and file-access queries;
+loading a shared icon never requests a grant. Write, creation and deletion keep
+their ordinary W/NV requirements. The future folder-consent hook does not block
+public resource reads. System prefixes and application directory boundaries match
+whole path components, so `/systematic` is ordinary. Changing cwd never widens
+the executable directory. Exec records the resolved image directory; fork copies
+it. A read/write open combines the requirements of both operations; a write-only
+open never requires read rights.
 
 Creation checks the actual parent, including each newly created intermediate
 directory. Symlinks are checked against their resolved targets when used. Hard
 links retain the source's authorization checks and cannot cross categories,
-including the CS boundary; this also prevents policy loss after remount. Moving
-data across categories also requires source read permission, preventing SW-only moves from exporting
-system data into an NV directory. Filesystem backend block I/O uses its scoped
+including the CS and public-resource boundaries; this also prevents policy loss
+after remount. Moving data across categories also requires source read permission,
+preventing SW-only moves from exporting system data into an NV directory.
+Filesystem backend block I/O uses its scoped
 storage service, so W/SW do not implicitly require NV on device nodes. Anonymous
 pipes remain outside the mounted pathname tree and work without NV. Applications
 cannot rename the `/users` root or account directory roots to escape the CS boundary. Existing IME privacy and
@@ -155,9 +161,9 @@ success when user-directory access is denied.
 kernel-issued metadata browsing capability covering every directory, including
 system and other-account paths. This capability permits directory enumeration
 and stat, not selected-file content reads, writes, mount operations or raw disk
-I/O. Its shared rendering resources have a narrow read-only exception. Ordinary
-execution of the picker ELF receives no browsing capability. Fork and exec clear
-the capability; the selected path never grants access to the caller.
+I/O. Its shared rendering resources use the same public read policy as every
+application. Ordinary execution of the picker ELF receives no browsing capability.
+Fork and exec clear the capability; the selected path never grants access to the caller.
 
 The caller temporarily authorizes read-only loading of that exact resolved
 picker image. Its result travels through an anonymous pipe supplied as child
@@ -211,7 +217,7 @@ does not validate those interactions.
 
 `tests/vfs_permissions_runtime_probe.cpp` is the VFS QEMU probe. Its header lists
 the fixture account and data. It checks private-directory R/W, CS account
-isolation, NV resources, independent SV/SR/SW, inherited descriptors, links,
+isolation, public shared resources, independent SV/SR/SW, inherited descriptors, links,
 rename denial without deleting the destination, anonymous pipes, and repeated
 application launches. Approve NV, SW and SR in that order; a successful serial
 log ends with `VFS_PROBE COMPLETE failures=0 mask=107`.
