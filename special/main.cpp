@@ -1,3 +1,4 @@
+#include <net/xnet_provider.h>
 #include <input_method.h>
 #include "../OpenXJ380/kernel/build_settings.h"
 #include "../kernel/build_config.h"
@@ -765,6 +766,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
     signal_init();
     init_syscall();
+    if (int error = xnet_init()) write_serial_fmt("XNet worker initialization failed: %d\n", error);
     init_message();
     ime_initialize();
     rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 6, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下

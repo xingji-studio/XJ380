@@ -344,11 +344,12 @@ void sys_mbox_free(sys_mbox_t *mbox)
 
     spin_lock(&mbox->lock);
     mbox->invalid = true;
-    free(mbox->msges);
+    void **messages = mbox->msges;
     mbox->msges = nullptr;
     mbox->ptrRead = 0;
     mbox->ptrWrite = 0;
     spin_unlock(&mbox->lock);
+    free(messages);
 }
 
 void sys_mbox_set_invalid(sys_mbox_t *mbox)

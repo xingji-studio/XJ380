@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../OpenXJ380/kernel/net/xnet.cpp"
+#include <platform.h>
+#include <string>
+#include <xnet.h>
+#include <xnet_dns.h>
+#include <xnet_manager.h>
+
+unsigned spin_depth;
+bool     allow_settings, pending_signal, fail_copy, referenced, writable = true;
+void (*copy_hook)();
+void (*sleep_hook)();
+page_directory_t image, other_image;
+Process          process{&image}, other_process{&other_image};
+Task             application{&process}, other_task{&other_process};
+tcb_t            current = &application;
+uint64_t         clock_ns;
+unsigned         backend_open, backend_closed, dns_live, config_calls;
+bool             pending_connect, fail_connect_backend, receive_available, receive_eof;
+int              datagram_bytes = -1;
+uint64_t         connect_ready_at;
+XNetHandle       active_handle, active_cancel;
+uint32_t         interface_flags = XNET_STACK_READY | XNET_LINK_UP | XNET_ADDRESS_READY;
+
+tcb_t get_current_task()
+{
+    return current;
+}
+uint64_t nanoTime()
+{
+    return clock_ns;
+}
+void scheduler_sleep_ns(uint64_t amount)
+{
+    assert(!spin_depth);
+    clock_ns += amount;
+    if (sleep_hook)
+    {
+        auto hook  = sleep_hook;
+        sleep_hook = nullptr;
+        hook();
+    }
+    pump();
+}
+extern "C" uint64_t enter_syscall(uint64_t number, uint64_t request, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+    assert(number == XAPI_NET);
+    return uint64_t(xnet_syscall(request));
+}
+struct Connection
+{
+    XNetOpenDesc desc;
+    uint32_t     state;
+};
+struct Dns
+{
+    unsigned polls;
+};
+int mock_open(const XNetOpenDesc *desc, void **out)
+{
+    assert(!spin_depth);
+    if (desc->family != XNET_IPV4) return -EAFNOSUPPORT;
+    auto *c = new Connection{*desc, XNET_CREATED};
+    *out    = c;
+    ++backend_open;
+    return 0;
+}
+void mock_close(void *p)
+{
+    assert(!spin_depth);
+    delete static_cast<Connection *>(p);
+    ++backend_closed;
+}
+int mock_bind(void *p, const XNetEndpoint *)
+{
+    static_cast<Connection *>(p)->state = XNET_BOUND;
+    return 0;
+}
+int mock_listen(void *p, uint32_t)
+{
+    static_cast<Connection *>(p)->state = XNET_LISTENING;
+    return 0;
+}
+int mock_accept(void *p, void **out, XNetEndpoint *peer)
+{
+    if (!receive_available) return -EAGAIN;
+    receive_available = false;
+    mock_open(&static_cast<Connection *>(p)->desc, out);
+    static_cast<Connection *>(*out)->state = XNET_CONNECTED;
+    *peer                                  = {};
+    peer->address.family                   = XNET_IPV4;
+    peer->port                             = 44;
+    return 0;
+}
+int mock_connect(void *p, const XNetEndpoint *)
+{
+    auto *c  = static_cast<Connection *>(p);
+    c->state = pending_connect ? XNET_CONNECTING : XNET_CONNECTED;
+    return pending_connect ? -EINPROGRESS : 0;
+}
+int mock_shutdown(void *, uint32_t)
+{
+    return 0;
+}
+int mock_query(void *p, XNetSocketInfo *info)
+{
+    assert(!spin_depth);
+    auto *c = static_cast<Connection *>(p);
+    if (c->state == XNET_CONNECTING && clock_ns >= connect_ready_at)
+        c->state = fail_connect_backend ? XNET_FAILED : XNET_CONNECTED;
+    info->state             = c->state;
+    info->events            = c->state == XNET_CONNECTED ? XNET_CONNECTION_READY | XNET_WRITABLE
+                              : c->state == XNET_FAILED  ? XNET_ERROR
+                                                         : 0;
+    info->connection_result = c->state == XNET_CONNECTING ? -EINPROGRESS : c->state == XNET_FAILED ? -ECONNREFUSED : 0;
+    if (receive_available || receive_eof || datagram_bytes >= 0) info->events |= XNET_READABLE;
+    return 0;
+}
+int64_t mock_send(void *p, const void *, uint32_t bytes, const XNetEndpoint *)
+{
+    assert(!spin_depth);
+    if (static_cast<Connection *>(p)->desc.transport == XNET_UDP) return bytes > 1472 ? -EMSGSIZE : int64_t(bytes);
+    return bytes > 3 ? 3 : bytes;
+}
+int64_t mock_receive(void *p, void *buffer, uint32_t capacity, XNetDatagramInfo *info)
+{
+    assert(!spin_depth);
+    if (static_cast<Connection *>(p)->desc.transport == XNET_UDP)
+    {
+        if (datagram_bytes < 0) return -EAGAIN;
+        info->original_bytes        = datagram_bytes;
+        info->source.address.family = XNET_IPV4;
+        info->source.port           = 53;
+        uint32_t bytes              = uint32_t(datagram_bytes) < capacity ? uint32_t(datagram_bytes) : capacity;
+        if (bytes < unsigned(datagram_bytes)) info->flags |= XNET_DATAGRAM_TRUNCATED;
+        std::memset(buffer, 'u', bytes);
+        datagram_bytes = -1;
+        return bytes;
+    }
+    if (receive_available)
+    {
+        receive_available = false;
+        uint32_t bytes    = capacity < 3 ? capacity : 3;
+        std::memcpy(buffer, "abc", bytes);
+        return bytes;
+    }
+    return receive_eof ? 0 : -EAGAIN;
+}
+int mock_tcp(void *, XNetTcpOptions *, bool)
+{
+    return 0;
+}
+int mock_udp(void *, XNetUdpOptions *, bool)
+{
+    return 0;
+}
+int mock_dns_start(const char *host, uint32_t family, void **out)
+{
+    assert(!spin_depth);
+    assert(std::string(host) == "example.test");
+    if (family == XNET_IPV6) return -EAFNOSUPPORT;
+    *out = new Dns{};
+    ++dns_live;
+    return 0;
+}
+int mock_dns_poll(void *p, XNetAddress *address)
+{
+    assert(!spin_depth);
+    if (++static_cast<Dns *>(p)->polls < 4) return -EINPROGRESS;
+    *address          = {};
+    address->family   = XNET_IPV4;
+    address->bytes[0] = 192;
+    address->bytes[1] = 0;
+    address->bytes[2] = 2;
+    address->bytes[3] = 1;
+    return 0;
+}
+void mock_dns_release(void *p)
+{
+    assert(!spin_depth);
+    delete static_cast<Dns *>(p);
+    --dns_live;
+}
+int mock_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addresses, uint32_t *n, XNetDnsConfig *dns)
+{
+    assert(!spin_depth);
+    *info              = {};
+    info->size         = sizeof(*info);
+    info->version      = 1;
+    info->interface_id = 1;
+    info->flags        = interface_flags;
+    *dns               = {};
+    dns->size          = sizeof(*dns);
+    dns->version       = 1;
+    dns->interface_id  = 1;
+    if (*n)
+    {
+        addresses[0]                = {};
+        addresses[0].address.family = XNET_IPV4;
+        addresses[0].prefix_bits    = 24;
+        *n                          = 1;
+    }
+    return 0;
+}
+int mock_apply(const XNetInterfaceConfig *)
+{
+    ++config_calls;
+    interface_flags ^= XNET_LINK_UP;
+    return 0;
+}
+int mock_apply_dns(const XNetDnsConfig *)
+{
+    ++config_calls;
+    return 0;
+}
+XNetProvider mock_provider = {sizeof(XNetProvider),
+                              1,
+                              XNET_CAP_IPV4 | XNET_CAP_TCP | XNET_CAP_UDP | XNET_CAP_DNS,
+                              mock_open,
+                              mock_close,
+                              mock_bind,
+                              mock_listen,
+                              mock_accept,
+                              mock_connect,
+                              mock_shutdown,
+                              mock_query,
+                              mock_send,
+                              mock_receive,
+                              mock_tcp,
+                              mock_udp,
+                              mock_dns_start,
+                              mock_dns_poll,
+                              mock_dns_release,
+                              mock_interface,
+                              mock_apply,
+                              mock_apply_dns};
+
+XNetHandle open_socket(uint32_t transport = XNET_TCP)
+{
+    XNetOpenDesc desc = {
+        sizeof(desc), 1, XNET_IPV4, transport, 0, 0, {0, 0}
+    };
+    XNetHandle socket = 0;
+    assert(xapi_NetOpen(&desc, &socket) == 0 && socket);
+    return socket;
+}
+XNetEndpoint endpoint()
+{
+    XNetEndpoint p     = {};
+    p.address.family   = XNET_IPV4;
+    p.address.bytes[0] = 192;
+    p.address.bytes[2] = 2;
+    p.address.bytes[3] = 1;
+    p.port             = 80;
+    return p;
+}
+XNetSocketInfo status(XNetHandle socket)
+{
+    XNetSocketInfo s = {};
+    s.size           = sizeof(s);
+    s.version        = 1;
+    assert(xapi_NetQuery(socket, &s) == 0);
+    return s;
+}
+void close_socket(XNetHandle socket)
+{
+    assert(xapi_NetClose(socket) == 0);
+    pump();
+}
+void signal_cancel()
+{
+    assert(xapi_NetSignalCancel(active_cancel) == 0);
+}
+void close_during_wait()
+{
+    close_socket(active_handle);
+}
+void overlap_receive()
+{
+    char data[3];
+    assert(xapi_NetReceive(active_handle, data, 3, nullptr) == -EBUSY);
+    assert(xapi_NetSend(active_handle, "hello", 5, nullptr) == 3);
+    receive_available = true;
+}
+void receive_copy_hook()
+{
+    // Runs during final output copy, with a completed receive still pinned.
+    assert(xapi_NetClose(active_handle) == 0);
+}
+void arrange_copy_close()
+{
+    receive_available = true;
+    copy_hook         = receive_copy_hook;
+}
+void interrupt_wait()
+{
+    pending_signal = true;
+}
+
+int main()
+{
+    assert(xnet_init() == 0);
+    XNetCapabilities caps = {};
+    caps.size             = sizeof(caps);
+    caps.version          = 1;
+    assert(xapi_NetGetCapabilities(&caps) == 0 && !caps.backend_present);
+    assert(xnet_register_provider(&mock_provider) == 0);
+    assert(xnet_register_provider(&mock_provider) == -EEXIST);
+    assert(xapi_NetGetCapabilities(&caps) == 0 && caps.backend_present && !(caps.features & XNET_CAP_IPV6));
+
+    for (const char *text : {"0.0.0.0", "192.0.2.1", "255.255.255.255", "::", "::1", "2001:db8::1", "fe80::1234%1",
+                             "::ffff:192.0.2.1", "1:2:3:4:5:6:7:8"})
+    {
+        XNetAddress a, b;
+        char        formatted[64];
+        assert(xapi_NetParseAddress(text, &a) == 0);
+        assert(xapi_NetFormatAddress(&a, formatted, sizeof(formatted)) == 0);
+        assert(xapi_NetParseAddress(formatted, &b) == 0 && !std::memcmp(&a, &b, sizeof(a)));
+        char short_buffer[2] = {'!', '!'};
+        assert(xapi_NetFormatAddress(&a, short_buffer, 1) == -ENOBUFS && short_buffer[0] == '!');
+    }
+    for (const char *text :
+         {"", "1.2.3", "1..2.3", ".1.2.3", "1.2.3.", "256.2.3.4", "1.2.3.4x", "1:2:3", "1::2::3", ":::1",
+          "1:2:3:4:5:6:7:8::", "fe80::1%0", "fe80::1%4294967296", "[::1]", "1:2:3:4:5:6:7:8:"})
+    {
+        XNetAddress untouched = {}, a = {};
+        assert(xapi_NetParseAddress(text, &a) == -EINVAL && !std::memcmp(&a, &untouched, sizeof(a)));
+    }
+    auto          p       = endpoint();
+    XNetIoOptions timeout = {sizeof(timeout), 1, 3, 0, 0};
+    XNetIoOptions forever = {sizeof(forever), 1, -1, 0, 0};
+    XNetHandle    h       = open_socket();
+    pending_connect       = true;
+    connect_ready_at      = clock_ns + 3000000;
+    assert(xapi_NetConnect(h, &p, nullptr) == -EINPROGRESS);
+    XNetWaitItem item = {sizeof(item), 1, h, XNET_CONNECTION_READY, 0, 380};
+    assert(xapi_NetWaitMany(&item, 1, &forever) == 1 && item.tag == 380);
+    assert(status(h).state == XNET_CONNECTED);
+    uint64_t sent = 0;
+    assert(xapi_NetSendAll(h, "hello world", 11, nullptr, &sent) == 0 && sent == 11);
+    char buffer[16]   = {};
+    receive_available = true;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), nullptr) == 3 && std::string(buffer, 3) == "abc");
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), nullptr) == -EAGAIN);
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &timeout) == -ETIMEDOUT);
+    receive_eof = true;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), nullptr) == 0);
+    receive_eof   = false;
+    active_handle = h;
+    sleep_hook    = overlap_receive;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &forever) == 3);
+    close_socket(h);
+    assert(xapi_NetSend(h, buffer, 3, nullptr) == -EBADF);
+
+    h                = open_socket();
+    connect_ready_at = clock_ns + 100000000;
+    assert(xapi_NetConnect(h, &p, &timeout) == -ETIMEDOUT);
+    assert(status(h).state == XNET_FAILED && status(h).connection_result == -ETIMEDOUT);
+    close_socket(h);
+    h                    = open_socket();
+    fail_connect_backend = true;
+    connect_ready_at     = clock_ns + 1000000;
+    assert(xapi_NetConnect(h, &p, &forever) == -ECONNREFUSED);
+    assert(status(h).connection_result == -ECONNREFUSED);
+    close_socket(h);
+    fail_connect_backend = pending_connect = false;
+
+    h = open_socket();
+    assert(xapi_NetConnect(h, &p, nullptr) == 0);
+    assert(xapi_NetCreateCancel(&active_cancel) == 0);
+    forever.cancel = active_cancel;
+    sleep_hook     = signal_cancel;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &forever) == XNET_CANCELLED);
+    assert(xapi_NetWaitMany(&item, 1, &forever) == XNET_CANCELLED);
+    close_socket(active_cancel);
+    forever.cancel = 0;
+    active_handle  = h;
+    sleep_hook     = close_during_wait;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &forever) == XNET_CANCELLED);
+    pump();
+    assert(xapi_NetWaitMany(&item, 1, nullptr) == 1 && item.ready == XNET_INVALID);
+
+    h                         = open_socket(XNET_UDP);
+    XNetDatagramInfo datagram = {};
+    datagram.size             = sizeof(datagram);
+    datagram.version          = 1;
+    datagram_bytes            = 0;
+    assert(xapi_NetReceiveFrom(h, buffer, sizeof(buffer), &datagram, nullptr) == 0 && !datagram.flags);
+    datagram_bytes = 100;
+    assert(xapi_NetReceiveFrom(h, buffer, 3, &datagram, nullptr) == 3);
+    assert(datagram.original_bytes == 100 && datagram.flags == XNET_DATAGRAM_TRUNCATED && datagram.source.port == 53);
+    datagram_bytes = 9;
+    assert(xapi_NetReceiveFrom(h, nullptr, 0, &datagram, nullptr) == 0 && datagram.flags == XNET_DATAGRAM_TRUNCATED);
+    assert(xapi_NetSendTo(h, &p, nullptr, 0, nullptr) == 0);
+    assert(xapi_NetSendAll(h, "abc", 3, nullptr, &sent) == -EPROTOTYPE);
+    close_socket(h);
+
+    XNetResolveDesc resolver = {
+        sizeof(resolver), 1, "example.test", XNET_IPV4, 0, 443, 0, 100, 0, {0, 0}
+    };
+    XNetHandle query;
+    assert(xapi_NetResolveStart(&resolver, &query) == 0);
+    uint32_t required = 0;
+    assert(xapi_NetResolveGetResult(query, nullptr, 0, &required) == -EINPROGRESS);
+    item = {sizeof(item), 1, query, XNET_DONE, 0, 19};
+    assert(xapi_NetWaitMany(&item, 1, &forever) == 1);
+    assert(xapi_NetResolveGetResult(query, nullptr, 0, &required) == 0 && required == 1);
+    XNetEndpoint resolved;
+    assert(xapi_NetResolveGetResult(query, &resolved, 1, &required) == 0 && resolved.port == 443);
+    assert(xapi_NetResolveGetResult(query, &resolved, 1, &required) == 0 && resolved.address.bytes[0] == 192);
+    close_socket(query);
+    assert(xapi_NetResolveStart(&resolver, &query) == 0);
+    close_socket(query);
+    assert(dns_live == 0);
+
+    XNetHandle watch;
+    assert(xapi_NetWatchCreate(0, &watch) == 0);
+    XNetInterfaceConfig config = {};
+    config.size                = sizeof(config);
+    config.version             = 1;
+    config.method              = XNET_CONFIG_DHCP;
+    assert(xapi_NetApplyInterfaceConfig(&config) == -EACCES && config_calls == 0);
+    allow_settings = true;
+    assert(xapi_NetApplyInterfaceConfig(&config) == 0 && config_calls == 1);
+    XNetChange change = {sizeof(change), 1, 0, 0, 0};
+    assert(xapi_NetWatchRead(watch, &change) == 0 && change.generation > 1);
+    assert(xapi_NetWatchRead(watch, &change) == -EAGAIN);
+    close_socket(watch);
+    assert(xapi_NetEnumInterfaces(nullptr, 0, &required) == 0 && required == 1);
+    XNetInterfaceId id = 0;
+    assert(xapi_NetEnumInterfaces(&id, 1, &required) == 0 && id == 1);
+    XNetInterfaceAddress address;
+    assert(xapi_NetGetInterfaceAddresses(0, &address, 1, &required) == 0 && required == 1 && address.prefix_bits == 24);
+
+    h       = open_socket();
+    current = &other_task;
+    assert(xapi_NetClose(h) == -EBADF);
+    current = &application;
+    xnet_process_release(&process);
+    process.pagedir = &other_image;
+    assert(xapi_NetClose(h) == -EBADF);
+    pump();
+    process.pagedir = &image;
+
+    h = open_socket();
+    assert(xapi_NetConnect(h, &p, nullptr) == 0);
+    active_handle = h;
+    sleep_hook    = interrupt_wait;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &forever) == -EINTR);
+    pending_signal = false;
+    pump();
+    receive_available = true;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), nullptr) == 3);
+    close_socket(h);
+    h = open_socket();
+    assert(xapi_NetConnect(h, &p, nullptr) == 0);
+    active_handle = h;
+    sleep_hook    = arrange_copy_close;
+    assert(xapi_NetReceive(h, buffer, sizeof(buffer), &forever) == 3);
+    assert(!std::memcmp(buffer, "abc", 3));
+    pump();
+    // A syscall output buffer must be writable before a resource is created.
+    writable          = false;
+    XNetOpenDesc desc = {
+        sizeof(desc), 1, XNET_IPV4, XNET_TCP, 0, 0, {0, 0}
+    };
+    assert(xapi_NetOpen(&desc, &h) == -EFAULT);
+    writable = true;
+    xnet_process_release(&process);
+    auto *orphan = static_cast<Job *>(std::calloc(1, sizeof(Job)));
+    orphan->owner = &application;
+    orphan->phase = Building;
+    spin_lock(&registry_lock);
+    orphan->next = jobs;
+    jobs = orphan;
+    spin_unlock(&registry_lock);
+    application.status = DEATH;
+    referenced = true;
+    xnet_thread_release(&application);
+    assert(!orphan->abandoned);
+    referenced = false;
+    xnet_thread_release(&application);
+    pump();
+    pump();
+    assert(backend_open == backend_closed && dns_live == 0 && jobs == nullptr);
+    for (const Object &object : objects)
+        assert(object.kind == Empty);
+    assert(!spin_depth);
+}

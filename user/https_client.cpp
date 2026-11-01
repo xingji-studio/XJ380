@@ -1,4 +1,5 @@
 #include "https_client.h"
+#include "xnet_runtime.h"
 
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ssl.h>
@@ -13,11 +14,6 @@
 
 extern "C" int xtls_prepare_runtime(uint64_t *saved_fs, void **tls_block);
 extern "C" void xtls_restore_runtime(uint64_t saved_fs, void *tls_block);
-
-typedef struct xtls_seed_state
-{
-    uint64_t state;
-} xtls_seed_state_t;
 
 typedef struct xtls_ca_bundle
 {
@@ -34,34 +30,10 @@ static const char *const g_xtls_ca_paths[] = {
     NULL
 };
 
-static uint64_t xtls_rdtsc()
+static int xtls_entropy(void *, unsigned char *output, size_t len)
 {
-    uint32_t lo = 0;
-    uint32_t hi = 0;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-static uint64_t xtls_mix64(uint64_t x)
-{
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    return x * 2685821657736338717ULL;
-}
-
-static int xtls_entropy(void *ctx, unsigned char *output, size_t len)
-{
-    xtls_seed_state_t *seed = (xtls_seed_state_t *)ctx;
-    if (seed == NULL || output == NULL) return -1;
-
-    for (size_t i = 0; i < len; ++i) {
-        seed->state ^= xtls_rdtsc() + ((uint64_t)(uintptr_t)&output[i] << 7);
-        seed->state = xtls_mix64(seed->state + 0x9e3779b97f4a7c15ULL);
-        output[i]   = (unsigned char)(seed->state >> ((i & 7U) * 8U));
-    }
-
-    return 0;
+    if (len > 0xffffffffULL) return -1;
+    return xapi_secure_random(output, (uint32_t)len);
 }
 
 static int xtls_connect_socket(const xhttp_request_t *request)
@@ -299,8 +271,7 @@ static int xtls_request_once(const xhttp_request_t *request,
         return XHTTP_ERR_TLS_INIT;
     }
 
-    xtls_seed_state_t seed_state;
-    seed_state.state = xtls_rdtsc() ^ (uint64_t)(uintptr_t)request ^ (uint64_t)(uintptr_t)request->host;
+    int certificate_clock_error = 0;
 
     mbedtls_ssl_context      ssl;
     mbedtls_ssl_config       conf;
@@ -326,7 +297,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     static const char personal[] = "xj380-httpget-tls";
 
     int status = XHTTP_OK;
-    int ret = mbedtls_ctr_drbg_seed(&drbg, xtls_entropy, &seed_state,
+    int ret = mbedtls_ctr_drbg_seed(&drbg, xtls_entropy, NULL,
                                     (const unsigned char *)personal, sizeof(personal) - 1);
     if (ret != 0) {
         char logbuf[96];
@@ -368,6 +339,7 @@ static int xtls_request_once(const xhttp_request_t *request,
     }
 
     mbedtls_ssl_conf_ca_chain(&conf, &ca_chain, NULL);
+    mbedtls_ssl_conf_verify(&conf, xapi_tls_verify_time, &certificate_clock_error);
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
 
@@ -499,6 +471,7 @@ int xtls_request(const xhttp_request_t *request,
                  xhttp_response_callback_t callback,
                  void *user_data)
 {
+    if (xapi_tls_runtime_init() != 0) return XHTTP_ERR_TLS_INIT;
     int status = XHTTP_ERR_TLS_HANDSHAKE;
 
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)

@@ -1,0 +1,342 @@
+# XNet V1：XAPI 原生网络接口
+
+包含 `xapi.h`，或按需包含 `xnet.h`、`xnet_dns.h`、`xnet_manager.h`、`xtls.h`、`xhttp.h`。
+系统调用入口是 `XAPI_NET`（7503），封包定义在 `xnet_abi.h`。
+用户态只使用公开函数；provider 回调和 lwIP 对象均不属于用户 ABI。
+
+## 当前实现
+
+- IPv4 TCP 客户端、监听、接受连接、半关闭，以及 UDP 数据报。
+- 原生地址解析/格式化，包括 IPv6 值类型；当前后端关闭 IPv6，打开 IPv6
+  连接返回 `-EAFNOSUPPORT`，能力查询不会声明 IPv6 可用。
+- 进程/映像所属的独立句柄、版本化参数、部分收发、有界等待和一次性取消。
+- 异步 DNS 查询，当前返回一个 IPv4 候选；结果不是完整 DNS 记录集，不提供 TTL。
+- 单个逻辑接口（ID 1）、接口信息、地址/前缀、DNS、运行时配置和状态订阅。
+- TCP NODELAY、默认 keepalive 开关、UDP 广播开关。调整 keepalive 时间参数
+  当前返回 `-EOPNOTSUPP`；组播、raw socket、多接口选择、IPv6 传输尚未实现。
+- 用户态 TLS 1.2/1.3 客户端：独立会话句柄、强制证书验证、部分收发、关闭通知、
+  有界等待和取消，可承载 HTTP 以外的 TCP 应用协议。
+- 流式 HTTP/HTTPS 1.0/1.1 客户端：二进制请求体、状态和重复响应头、Content-Length、
+  chunked、关闭定界、有限重定向和响应大小限制。
+
+持久化配置、TLS 服务端、HTTP/2、WebSocket 和流式上传留待后续阶段。
+现有 `xapi_httpGet` 和 POSIX 调用继续保留。新 API 与 POSIX 共享同一个 netserver/lwIP
+后端，原有 `socket_provider_t` 布局不变；原生 provider 使用独立版本化注册入口。
+通用内核服务位于 OpenXJ380，当前原生 provider 由父项目的 netserver 提供；
+独立 OpenXJ380 的旧 netserver 尚不注册原生 provider，能力查询会如实返回不可用。
+TLS/HTTP 实现与 Mbed TLS 构建集成目前属于父项目；同步公开头文件不代表独立
+OpenXJ380 已经获得该可选用户态库。
+
+## ABI 和对象归属
+
+描述符及输出结构都要填写 `size = sizeof(value)`、`version = XNET_ABI_VERSION`，
+其余字段先清零。V1 要求已知版本和准确的结构大小；未知版本/大小/标志报错。
+地址、端点及接口地址条目是固定布局的嵌入值类型。
+
+IPv4 使用 `address.bytes[0..3]`，其余字节及 `scope_id` 为零；IPv6 使用全部
+16 字节，非零作用域编号在格式化时表现为 `%数字`。IP 字节按网络顺序存储，
+端口是主机顺序整数。`ParseAddress` 不进行 DNS 查询，不接受 URL、端口或方括号。
+失败不会修改输出地址；格式化缓冲区不足返回 `-ENOBUFS`，不输出截断字符串。
+
+句柄零无效。句柄带不可复用的启动期 ID，并检查进程及映像身份。同进程线程共享
+句柄，原生句柄不由 fork 继承，exec/exit 会撤销；POSIX FD 的原有继承语义不变。
+NetClose 可关闭 socket、解析任务、取消对象和网络状态订阅。关闭取消对象等价于
+先发出取消信号。跨进程/映像使用或再次使用已关闭的句柄返回 `-EBADF`。
+
+应用退出与 exec 先逻辑撤销对象，实际销毁由内核工作线程在最后一个操作引用释放后
+完成。正在收发、等待或执行输出复制时，关闭对象不会回收仍被引用的内存。强制终止
+线程后，堆操作票据由证明线程栈静止后的清理钩子回收。输入及异步主机名在系统调用
+边界复制，后台任务不访问应用指针。
+
+## 收发、期限和取消
+
+结果是零或负 errno；收发返回字节数，WaitMany 返回就绪项目数。函数不设置 POSIX
+`errno`。`XNET_CANCELLED` 是 `-ECANCELED`（-125），也可用于旧 SDK 尚无该 errno
+名称的情形。
+
+`XNetIoOptions.timeout_ms`：0 立即尝试，-1 无限等待，正数是包含排队的本次调用
+总期限，使用单调时钟。`io = NULL` 是立即尝试、无取消对象。立即尝试仍需经过内核
+工作线程，不提供硬实时的调用延迟保证。Open 不等待 DHCP；网络模块尚未初始化时
+返回 `-EAGAIN`，未注册原生 provider 时返回 `-ENODEV`。
+
+TCP 收发允许部分完成。正数表示本地实际处理字节数，发送成功不证明对端已经接收。
+容量大于零时接收零表示正常 EOF；零容量 TCP 操作无动作。每个 socket 允许一个
+读操作与一个写操作并行，同方向重叠请求返回 `-EBUSY`。暂不可完成时立即调用返回
+`-EAGAIN`，有限等待耗尽返回 `-ETIMEDOUT`，信号中断返回 `-EINTR`。
+
+SendAll 仅接受 TCP，成功表示全部提交。失败仍通过 `sent` 返回已提交长度；循环
+使用总期限，不会为每一块重新计时。普通 Send 单次最多 65536 字节。
+
+UDP SendTo 一次发送完整报文，零长度报文有效。当前后端不提供 IP 分片，超过接口
+MTU 减去 IPv4/UDP 头长度返回 `-EMSGSIZE`。广播需要显式启用广播选项。
+ReceiveFrom 返回复制长度，`original_bytes` 是原始报文长度；缓冲区不足设置
+`XNET_DATAGRAM_TRUNCATED` 并丢弃余下部分。零容量接收会消费报文并报告其原始长度；
+接收零既可能是空报文，也可能是零容量接收，请结合元数据判断。
+
+NetClose 撤销本地句柄；当前后端会中止 TCP 并丢弃尚未发送的数据。需要完整协议交换
+时，先 SendAll、Shutdown(SEND)，继续接收对端响应/EOF，最后 Close。
+Shutdown 使用 XNET_SHUT_RECEIVE / XNET_SHUT_SEND / XNET_SHUT_BOTH。
+
+取消对象通过 NetCreateCancel 创建，NetSignalCancel 后保持有信号状态，不可重置。
+I/O 的 `cancel` 字段引用它；取消不回滚已经提交的数据。关闭 socket 中断尚未完成
+的操作，返回 XNET_CANCELLED。已完成的操作仍可交付其完成结果。
+
+## 异步连接和等待
+
+Connect 使用立即选项时，已启动但未完成返回 `-EINPROGRESS`；等待
+`XNET_CONNECTION_READY | XNET_ERROR` 后用 NetQuery 检查 `connection_result`。
+该结果不会被查询清除；不能仅凭可写判断连接成功。有限时间 Connect 超时或被取消
+会终止该次尝试，并将对象保留为 FAILED；重新连接应创建新对象。
+
+WaitMany 使用 XNetWaitItem 数组，每项带 size/version、object、关注 events、返回
+ready 和用户 tag。最多 64 项。电平触发；就绪提示在并发消费后可能失效，后续 I/O
+仍可返回 EAGAIN。ERROR/CLOSED/INVALID 无需订阅也会返回。
+
+等待超时返回 0，取消返回 XNET_CANCELLED。Wait 超时只结束本次等待，不会取消 DNS
+或异步连接。等待开始时无效的句柄返回该项 INVALID，已被等待引用的对象关闭后返回
+CLOSED。可以等待取消对象的 DONE。当前实现按 1 ms 睡眠周期检查状态，不忙轮询，
+不依赖可能丢失的单次边沿通知。
+
+## DNS
+
+ResolveStart 的 XNetResolveDesc 包含 hostname、family（0 自动/IPv4/IPv6）、port、
+interface_id、任务 total_timeout_ms 和 cancel。总超时必须是正数，最多 INT32_MAX。
+主机名最长 253 字节；Start 返回一个独立的解析任务句柄。
+
+等待 DONE 后调用 ResolveGetResult。任务未完成返回 EINPROGRESS；失败返回任务
+错误，例如没有结果的 ENOENT、超时 ETIMEDOUT、取消 XNET_CANCELLED。
+结果在任务关闭前稳定，可重复读取。NULL 数组与 capacity=0 仅查询 required；容量
+不足返回 ENOBUFS 并写出 required。调用方提供结果缓冲区，无须跨 ABI 释放分配块。
+
+数值 IP 直接形成结果，不产生 DNS 流量。任务关闭、取消或超时会释放其所有者引用；
+尚未回调的 lwIP 查询保留独立回调引用，迟到回调不会访问已释放的调用栈或任务对象。
+现有 POSIX 解析路径也复用这一生命周期修正。
+
+## 网络管理与权限
+
+EnumInterfaces/GetInterfaceAddresses 使用相同的 capacity/required 规则。
+ID 0 表示默认接口，当前有效 ID 是 1；其他 ID 返回 ENODEV。
+InterfaceInfo 分别报告 LINK_UP、STACK_READY、ADDRESS_READY、DEFAULT_ROUTE 和
+DNS_CONFIGURED。connectivity 保持 UNKNOWN；这些标志不证明互联网可达。
+
+ApplyInterfaceConfig 支持 DHCP 与静态 IPv4（地址、前缀和网关）；静态无网关时用
+family=IPv4、全零字节的网关地址。ApplyDnsConfig 支持一个手动 IPv4 DNS 服务器，
+或在 DHCP 配置下选择 AUTO；自动 DNS 会重启 DHCP，取得新的 DNS 配置。
+Apply 成功表示配置操作已接受，不代表已经取得租约或恢复全部连接；失败后应重新
+读取实际状态。当前接口不保存配置，也不自动加载 /config/network 下的文件。
+
+普通应用可联网和读取状态，无须为 DNS 访问文件节点申请 NV。所有配置写入要求 CS；
+权限在提交应用身份上检查，工作线程的内核身份不会授权调用方。原有 socket_set_dns_server
+和 socket_set_ipv4_config 边界也检查 CS，因此兼容文件节点不能绕过此要求。
+
+WatchCreate 创建变化订阅；WaitMany 等待 CHANGED，WatchRead 取得代次。事件合并为
+最新代次，跨过多个变化时设置 CHANGE_RESYNC，应用应重新读取完整状态。
+
+## TLS/HTTP 的执行与生命周期
+
+TLS 和 HTTP 句柄是 SDK 用户态对象，不可传给 NetWaitMany/NetClose，也不是 POSIX FD。
+它们只依赖原生 XNet 传输接口，不向应用暴露 lwIP 或 Mbed TLS 结构。
+
+Start 复制描述符指向的主机名、URL、请求头、请求体及内存 CA。它建立操作并立即返回；
+Wait/Send/Receive/Read 在调用线程中推进 DNS、连接、握手和协议处理。没有后台线程
+调用应用代码；查询函数只返回已有状态。因此 Start 后必须持续调用这些推进函数。
+加密计算和证书解析不能在中途抢占，本次调用的超时不构成硬实时 CPU 执行期限。
+
+同一对象一次只允许一个推进或查询调用，重叠返回 EBUSY；不同对象可由不同线程处理。
+Cancel/Close 可由另一线程调用：立即撤销/发出信号，已进入调用保留内部引用，返回后
+才销毁上下文。Close 不承诺发送完队列中的数据。不要强行终止正持有用户态加密锁或
+分配器锁的线程；该情形不提供锁恢复保证。
+
+SDK 在首次使用时记录进程身份。fork 之前使用过 TLS/HTTP 后，子进程调用该 SDK
+返回 ECHILD，直到 exec 建立新运行时；这样不会等待从父进程复制的锁。父进程继续可用。
+继承这些 SDK 句柄不会赋予子进程对内核 XNet 对象的访问权。
+
+## 通用 TLS 客户端
+
+| 操作 | 作用 |
+| --- | --- |
+| TlsConnectStart | 复制 XTlsConnectDesc，返回会话句柄 |
+| TlsWait | 推进握手，等待 READY/READABLE/WRITABLE/EOF/ERROR |
+| TlsGetPeerInfo | 读取状态、结果、证书失败标志、协议、密码套件、对端地址 |
+| TlsSend / TlsReceive | 二进制安全的部分收发 |
+| TlsShutdown | 发送 TLS close_notify，继续允许接收 |
+| TlsCancel / TlsClose | 取消会话 / 撤销并关闭句柄 |
+
+连接描述符含 host、port、server_name、CA、总连接期限和取消对象。server_name
+默认使用 host，同时用于 SNI 和证书身份检查；显式指定它可连接数值地址并校验 DNS
+身份。TLS 总连接期限为正毫秒数，0 选择 30000；覆盖 CA 准备、DNS、TCP 和握手，
+握手成功后不再限制会话寿命。Send/Receive/Shutdown 的单次期限沿用 XNetIoOptions。
+
+CA 可以是最多 4 MiB 的 PEM/DER 内存块，或一个文件路径，两者互斥。都未提供时，
+按顺序寻找 `/etc/ssl/certs/ca-certificates.crt`、`/etc/ssl/cert.pem`、
+`/system/ssl/certs/ca-certificates.crt`、`/system/ssl/cert.pem`。只有路径不存在才尝试
+下一项，权限错误、空文件、解析错误均向调用者报告，不降级验证。读文件只使用已有
+权限，不弹出文件授权窗口；应用需要授权时先显式调用文件权限 API，或者传入内存 CA。
+
+最低 TLS 版本为 1.2。证书链、主机名/IP SAN 和有效期必须全部通过，没有跳过验证
+选项。失败分类区分 TRUST、VERIFY、ENTROPY、CLOCK、PROTOCOL 和 TRANSPORT；
+verify_flags 区分过期、尚未生效、身份不符、不受信任和其他证书错误。backend_error
+只供诊断，不构成稳定的跨版本错误枚举。
+
+当前复用项目既有 Mbed TLS 对象集，并明确采用其 Apache-2.0 许可选项；没有导入
+新的加密依赖或修改第三方源码。启用 ALT 互斥锁，先单次初始化 PSA，支持并发会话。
+生产配置关闭库内自测，避免把自测的 rand/宿主运行时依赖带入普通原生客户端。
+
+随机源只使用 CPUID 检查后的 RDSEED/RDRAND，检查每次指令的成功标志并有限重试。
+没有可用硬件随机源或重试失败时明确失败并清零输出，不用时钟、地址或伪随机数替代。
+库配置仍关闭其旧宿主 time/gmtime 适配；证书回调使用真实 CLOCK_REALTIME，保留
+库的其他验证标志。时钟早于 2020-01-01 视为尚未设置，TLS 返回 CLOCK/ERANGE。
+旧 HTTPS 客户端也接入了相同随机源、互斥锁和有效期检查。
+
+TlsWait 返回 1 表示有事件，0 表示本次尚未就绪或等待耗尽，负值表示调用错误或取消。
+ERROR 即使未订阅也会报告；随后读取 PeerInfo 取得稳定的会话错误。READABLE 是
+继续尝试解密的提示，底层 TCP 可读不一定意味着完整 TLS 记录已经到达。
+
+单次 Send/Receive 参数最多 65536 字节；Send 实际提交前缀最多 16384 字节。
+非阻塞 Send 返回 EAGAIN 时 SDK 已保存这一前缀，重试必须提供相同内容，可更换
+调用缓冲区；不同内容或更短前缀返回 EBUSY。有限写超时会终止会话，避免无法判断
+已提交的 TLS 记录。普通读超时保留会话，可继续读取。
+
+TlsReceive 在收到 close_notify 后返回零。只有 TCP EOF、没有 TLS 关闭通知时返回
+EPROTO，防止把截断当成完整消息。TlsShutdown 应在完成发送后显式调用；Close
+自身立即中止传输。取消不会回滚已经发送的应用数据。
+
+## 流式 HTTP/HTTPS 客户端
+
+HttpRequestStart 接受 XHttpRequestDesc：URL、方法（NULL 为 GET）、额外请求头、
+固定二进制请求体、总期限、响应上限、重定向上限、取消对象和 HTTPS CA。方法是
+最长 32 字节 ASCII token；CONNECT 返回 EOPNOTSUPP。请求体最多 1 MiB，Start 时复制。
+当前不提供上传流、
+代理隧道、协议升级、自动解压、Cookie 存储、身份验证协商或连接池。
+
+URL 最多 4095 字节，接受 http/https、显式端口及 IPv6 方括号值；当前实际 IPv6
+传输仍由 XNet 返回 EAFNOSUPPORT。不接受用户信息、空白、反斜杠或非 ASCII URL；
+调用方应先编码路径与国际化域名。片段不发送到服务端。
+
+SDK 生成 Host、Connection: close 和 Content-Length，不允许额外请求头覆盖
+Host、Connection、Content-Length、Transfer-Encoding、Expect、Upgrade、Trailer。
+请求头名字必须是 token，值不允许 CR/LF 注入。响应按 CRLF 严格解析，不接受折行。
+额外请求头和每组响应头各最多 64 项、共 32768 字节，响应单行最多 8192 字节；
+中间响应总量同样有界。
+
+HttpWait 推进请求并报告 HEADERS_READY、BODY_READY、DONE、ERROR。HttpRead
+从固定 8 KiB 输入缓冲区向调用者复制响应体，不分配完整响应。HEADERS_READY
+保持就绪，调用方处理头后应改为等待 BODY_READY/DONE。若只等待 DONE，而缓冲
+中已有尚未消费的响应体，Wait 返回 0；必须调用 Read 消费数据后才能继续完成。
+
+HttpGetResponseInfo 返回状态、HTTP 状态码、最终 URL、重定向次数、已交付 body_bytes，
+及长度/分块标志。只有 LENGTH_KNOWN 时 content_length 才代表声明的长度。
+HttpGetHeader 按大小写无关的名字和重复项索引复制字段值，required 包含终止 NUL；
+原始重复头不会被自动拼接。HttpGetTlsInfo 返回当前或已经关闭的最后一跳 TLS 诊断，
+尚未创建 TLS 会话时返回 EINPROGRESS，普通 HTTP 返回 EOPNOTSUPP。
+HTTP 4xx/5xx 是正常状态码，传输/协议错误才使用负 errno。
+
+支持 Content-Length、唯一且为 chunked 的 Transfer-Encoding、关闭定界，以及
+HEAD、204、205、304 无响应体。相互冲突的长度、TE+CL、非法分块或提前 EOF
+返回 EPROTO。chunked 的结束块和 trailer 必须完整；trailer 验证后丢弃，不作为
+普通响应头公开。HTTPS 关闭定界必须收到 TLS close_notify。
+
+max_response_bytes=0 表示不设置总响应体限制，仍使用固定缓冲；设置上限后，
+声明长度或下一块超过剩余额度时返回 EMSGSIZE。关闭定界响应可能先交付允许的
+前缀，再在下一次读取报告超限。Read 可能先返回已复制字节，后续调用再报告错误。
+
+总期限使用单调时钟，0 默认 30000 ms，-1 取消总请求期限；TLS 建连仍有独立的
+默认 30000 ms 握手上限。期限包括应用未消费响应体的时间，不会因分块或重定向
+重新计时。单次 Read 超时一般保留请求；总期限耗尽或取消使整个请求失败。
+
+重定向默认关闭。max_redirects 可显式设置 1..10；达到上限返回 ELOOP。支持
+301/302/303/307/308、相对路径与点段处理；301/302 的 POST 和 303 的非 HEAD
+改为 GET，307/308 保留复制的二进制请求体。跨源时去掉 Authorization、
+Proxy-Authorization 和 Cookie；HTTPS 到 HTTP 返回 EACCES。应用若允许其他
+目标限制，应在 URL 输入边界执行自己的策略。
+
+```c
+XHttpRequestDesc request = {0};
+request.size = sizeof(request);
+request.version = XHTTP_ABI_VERSION;
+request.url = "https://example.com/data";
+request.max_response_bytes = 4 * 1024 * 1024;
+XHttpHandle handle = 0;
+XNetIoOptions io = {sizeof(io), XNET_ABI_VERSION, 5000, 0, 0};
+int64_t result = xapi_HttpRequestStart(&request, &handle);
+if (result == 0) {
+    unsigned char block[4096];
+    while ((result = xapi_HttpRead(handle, block, sizeof(block), &io)) > 0) {
+        /* 消费 block[0..result)，不能用 strlen 计算二进制长度。 */
+    }
+    /* result == 0: 消息完成；负数: 检查超时/错误并决定是否继续。 */
+    xapi_HttpClose(handle);
+}
+```
+
+## 构建与链接
+
+Ninja 把 TLS/HTTP 和既有 Mbed TLS、编译器 builtins 合并为 `out/xapi/libxnet.a`，
+普通应用的链接组自动包含它；只有引用的成员被提取。使用 Native TLS 不会带入
+浏览器的宿主 libc 兼容实现。自定义链接器命令应将该库和应用对象放在同一个
+`--start-group/--end-group` 中，同时保留原有 XAPI、启动和分配器对象。
+
+## 最小 TCP 调用顺序
+
+```c
+XNetOpenDesc desc = {sizeof(desc), XNET_ABI_VERSION, XNET_IPV4, XNET_TCP, 0, 0, {0, 0}};
+XNetIoOptions io = {sizeof(io), XNET_ABI_VERSION, 5000, 0, 0};
+XNetEndpoint peer = {0};
+XNetHandle socket = 0;
+xapi_NetParseAddress("192.0.2.10", &peer.address);
+peer.port = 9000;
+/* 每一步均应检查返回值；Send/Receive 需要处理部分完成。 */
+xapi_NetOpen(&desc, &socket);
+xapi_NetConnect(socket, &peer, &io);
+/* SendAll / Receive / Shutdown / Close */
+```
+
+## 验证
+
+```sh
+python3 -m unittest discover -s tests -p test_xnet.py
+python3 -m unittest discover -s tests -p test_xhttp.py
+python3 -m unittest discover -s tests -p test_xtls.py
+python3 -m unittest discover -s tests -p test_fd_lifetime.py
+python3 tools/gen_ninja.py --out build.ninja
+ninja -f build.ninja all
+python3 tests/run_xnet_qemu.py
+python3 tests/run_xhttp_qemu.py
+```
+
+主机测试执行真实内核服务和 SDK，覆盖地址值、连接成功/失败/超时、部分收发、
+取消、UDP 空包和截断、句柄隔离、输出复制时关闭、退出回收、CS 检查和订阅。
+另用真实 provider DNS 函数验证取消后的迟到回调、缓存命中、无结果与分配错误。
+
+HTTP 主机测试执行真实 SDK 状态机，以可控制碎片的传输替身验证分帧、重定向、
+超限、超时和关闭/取消时的引用生命周期。TLS 主机测试重新编译同一组 vendored
+Mbed TLS 源码与同一配置，启用 ASan/UBSan，使用真实 loopback socket 和 TLS
+服务器；传输适配器只允许连接回环地址。通过测试替换时钟/随机源函数符号注入故障，
+正常路径使用真实硬件随机源。Python TLS 证书夹具使用主机已安装的 cryptography，
+不把它链接进系统或应用。
+
+QEMU 脚本克隆当前普通 FAT XJ380.img，将新内核、模块和用户态探针放进副本，
+只连接本机 TCP/UDP 或 HTTP/TLS 服务器。HTTP 测试仅在副本中安装临时 CA 和代表性
+测试应用。脚本不修改原镜像、不访问互联网，不宣称完整 GUI 交互或干净关机回归。
+需要运行工具能够创建本机 socket。
+
+## 本次验证记录
+
+- 全量 `ninja -f build.ninja all -j4` 通过。
+- XNet 的 4 项主机测试通过，包含真实服务/SDK、迟到 DNS 回调、C ABI/镜像一致性
+  和系统调用编号检查；服务与回调测试启用 ASan/UBSan。
+- FD 生命周期、进程退出、普通启动和权限相关的另外 8 项主机测试通过。
+- HTTP 的 2 项主机测试通过，覆盖协议/生命周期和 C ABI/头文件镜像一致性；真实
+  Mbed TLS 的 1 项集成测试通过，包含 TLS 1.2/1.3、证书拒绝、随机源/时钟故障、
+  截断、EAGAIN 重试、等待中关闭、并发会话和 HTTPS 流式收发。
+- 四 CPU TCG QEMU 的真实用户态探针通过 35 项检查，包括二进制 TCP 回显、半关闭、
+  UDP 空包/截断、取消、静态地址、DHCP、手动/自动 DNS、订阅、CS 拒绝和重复回收。
+  用户进程退出后继续观察两秒，没有发现页错误。
+- QEMU 结果保存在 `/tmp/xj380-xnet-qemu-tiggvg2y/result.json`，同目录保留串口日志、
+  启动参数和独立测试磁盘。该测试通过主机 monitor 停止，不代表干净关机验证。
+- 第二阶段四 CPU TCG QEMU 通过 95 项检查，包括 TLS 1.2/1.3、主机名/IP SAN、
+  过期/尚未生效/不受信任证书拒绝、HTTP/HTTPS 二进制流、分块、相对重定向、
+  截断、取消、重复回收，以及旧 HTTPS 客户端的正常请求和过期证书拒绝。
+  sigtest、libctest、posixdemo 正常退出；shell 和计算器创建窗口并由内核回收。
+  进程退出后继续观察两秒，没有发现页错误；结果保存在
+  `/tmp/xj380-xhttp-qemu-s01swld_/result.json`，该次测试同样由主机 monitor 停止。

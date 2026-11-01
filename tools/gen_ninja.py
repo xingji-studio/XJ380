@@ -439,6 +439,7 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
         p
         for p in find_files("user/xapi", (".cpp", ".S"))
         if p.name not in ("start.cpp", "constart.cpp")
+        and "network" not in p.relative_to(ROOT / "user/xapi").parts
     )
     core_objs: list[Path] = []
     media_objs: list[Path] = []
@@ -454,6 +455,7 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
     n.rule("xapi_media_ar", "rm -f $out && ar rcs $out $in", log_desc("LD", "$out"))
     n.build(media_archive, "xapi_media_ar", media_objs)
     core_objs.append(media_archive)
+    core_objs.append(Path("out/xapi/libxnet.a"))
     start_obj = Path("out/xapi/start.cpp.o")
     constart_obj = Path("out/xapi/constart.cpp.o")
     n.build(start_obj, "xapi_head", "user/xapi/start.cpp", implicit=xapi_headers)
@@ -867,6 +869,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ssl_tls13_client.c",
         "ssl_tls13_generic.c",
         "ssl_tls13_keys.c",
+        "threading.c",
         "version.c",
         "version_features.c",
         "x509.c",
@@ -893,6 +896,16 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         obj = Path("out/httpget") / name.replace(".cpp", ".o")
         user_compile(n, obj, f"user/{name}", "$mbedtls_cflags $user_cflags", common_implicit)
         httpget_objs.append(obj)
+    network_objs: list[Path] = []
+    for source in find_files("user/xapi/network", (".cpp",)):
+        obj = Path("out/xapi/network") / (source.name + ".o")
+        user_compile(n, obj, source, "$mbedtls_cflags $user_cflags", common_implicit)
+        network_objs.append(obj)
+    n.rule("xapi_net_ar", "python3 tools/build_xnet_library.py --output $out --builtins-file out/browser-builtins.path $in",
+           log_desc("LD", "$out"))
+    n.build("out/xapi/libxnet.a", "xapi_net_ar",
+            network_objs + mbedtls_objs,
+            implicit=[Path("out/browser-builtins.path"), Path("tools/build_xnet_library.py")])
     browser_builtins = Path("out/browser-builtins.path")
     n.build(browser_builtins, "browser_builtins")
     n.build(
@@ -1289,6 +1302,7 @@ def main() -> None:
         p
         for p in find_files("user/xapi", (".cpp", ".S"))
         if p.name not in ("start.cpp", "constart.cpp")
+        and "network" not in p.relative_to(ROOT / "user/xapi").parts
     )
     n.var("BUILTIN_XHCI", "1" if builtin_xhci else "0")
     n.var("KERNEL_PROVIDER", "OpenXJ380")
@@ -1415,12 +1429,12 @@ def main() -> None:
     n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color -O0 -g -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
     n.rule("mbedtls_cc", "mkdir -p $$(dirname $out) && $user_cc $mbedtls_ccflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("browser_builtins", "mkdir -p $$(dirname $out) && python3 tools/ninja_build.py browser-builtins > $out", log_desc("FIND", "browser builtins"))
-    n.rule("link_with_builtins", "$user_ld $ldflags $in $$(cat out/browser-builtins.path) -o $out", log_desc("LD", "$out"))
+    n.rule("link_with_builtins", "$user_ld $ldflags --start-group $in $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("browser_hosted_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fno-exceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_encodings_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("link_browser", "$user_ld -Ttext=0x200000 --gc-sections --wrap=free $in --start-group $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
+    n.rule("link_browser", "$user_ld -Ttext=0x200000 --gc-sections --wrap=free --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("kmod_e1000_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("kmod_rtl8139_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")

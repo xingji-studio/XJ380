@@ -28,3 +28,10 @@
 #include "xmp3.h"
 
 #include "xpermissions.h"
+
+#include "xnet.h"
+#include "xnet_dns.h"
+#include "xnet_manager.h"
+
+#include "xtls.h"
+#include "xhttp.h"

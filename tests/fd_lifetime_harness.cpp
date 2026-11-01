@@ -68,6 +68,9 @@ struct process
 using pcb_t = process *;
 struct task { pcb_t parent_group; TaskStatus status = RUNNING; size_t tid = 1; };
 using tcb_t = task *;
+// Native handle retirement is exercised separately by test_xnet.py.
+static void xnet_process_release(pcb_t) { assert(!locks); }
+static void xnet_thread_release(tcb_t) { assert(!locks); }
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
 struct PROCESSOR_INFO { tcb_t current_task = nullptr; };
