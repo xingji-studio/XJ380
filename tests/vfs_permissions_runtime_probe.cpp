@@ -101,7 +101,8 @@ extern "C" int main(int, char **, char **)
     if (fd >= 0) close(fd);
     check("rw-cannot-replace-nv", denied(other, O_RDONLY));
     check("resource-public-without-nv", can_read(resource) && mask() == 96);
-    check("rw-cannot-replace-cs", denied("/users/permtest/settings.json", O_RDONLY));
+    check("settings-read-without-cs", can_read("/users/permtest/settings.json") && mask() == 96);
+    check("settings-write-still-needs-cs", denied("/users/permtest/settings.json", O_WRONLY));
     check("efi-needs-system-permission", denied("/EFI/BOOT/BOOTX64.efi", O_RDONLY));
     check("old-nv-descriptor-rechecked", read(ordinary_fd, &byte, 1) < 0 && errno == EACCES);
     check("old-sv-descriptor-rechecked", getdents(directory_fd, entries, sizeof(entries)) < 0 && errno == EACCES);
@@ -122,7 +123,7 @@ extern "C" int main(int, char **, char **)
     check("nv-additive-mask", mask() == 104);
     check("resource-still-readable-with-nv", can_read(resource));
     check("nv-other-read-write", can_read(other) && access(other, R_OK | W_OK) == 0);
-    check("nv-does-not-replace-cs", denied("/users/permtest/settings.json", O_RDONLY));
+    check("nv-does-not-replace-cs-write", denied("/users/permtest/settings.json", O_WRONLY));
     request("SW", XPERM_SW);
     check("sw-does-not-add-sr", mask() == 105 && denied(system, O_RDONLY));
     fd = open(system, O_WRONLY);

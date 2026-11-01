@@ -16,10 +16,10 @@
 
 ## 先做这组检查
 
-1. **原始 R/W 测试**：在本程序目录新建、写入、读回、删除探针。Visitor 应通过；共享图标应直接读到数据，系统文件和自己的 settings.json 原始读取应返回 `-13`，权限集合不变。
+1. **原始 R/W 测试**：在本程序目录新建、写入、读回、删除探针。Visitor 应通过；共享图标和自己的 settings.json 应直接读到数据，系统文件读取应返回 `-13`，权限集合不变。`/etc` 的读取、列举和元数据查询同样免申请。
 2. **选择文件（不读写）**：浏览 `/system`、`/EFI` 或其他目录。选择或取消后权限集合不变，文件没有被打开读取。选其他用户的 settings.json 也不代表有读取权限。
 3. **读取已选文件**：这时才按真实路径申请缺少的权限。拒绝后显示缺失掩码；再点击可重新申请。批准后只显示读取字节数，文件内容不写进日志。
-4. **共享资源免申请 / 用户设置 CS / 列举系统目录 SV / 读取系统文件 SR**：共享资源读取应直接成功且不弹窗、不增加 NV/SR/SV；其余各项单独测试批准、拒绝和再次申请。SV 只能查看系统目录，不能替代 SR 或 SW。
+4. **共享资源免申请 / 读取设置免申请 / 列举系统目录 SV / 读取系统文件 SR**：共享资源和所属用户设置读取应直接成功且不弹窗、不增加权限；设置写入查询仍返回缺少的 CS。系统目录列举和系统文件读取单独测试批准、拒绝和再次申请。SV 只能查看系统目录，不能替代 SR 或 SW。
 5. **系统新文件 SW**：只在 `/system` 创建带 PID 和时间戳的新探针，写入固定测试文字后删除，不读写已有系统文件。单独批准 SW 后仍不能读取系统文件。
 6. **另存测试新文件**：文件选择窗口只选择位置；确认返回后才申请写入权限。目标必须不存在，已有文件直接返回 `-17`，不会截断或覆盖。取消或拒绝时不会创建文件。
 7. **逐项申请全部权限**：只为缺少且登录用户拥有的位弹窗，顺序为 R、W、CS、NV、SV、SR、SW。混合批准和拒绝，对照返回二进制掩码。
@@ -56,7 +56,7 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 
 ### 普通应用
 
-每次从桌面/启动器打开一个新的普通应用，从 Visitor 基线开始。`/system/resources` 下共享图标、背景、主题和字体直接可读，不应弹出外部目录或系统目录授权。可选用户设置仍可能申请 NV/CS；拒绝后应用仍应保留主界面。SDK 对自动加载每个缺失位最多申请一次，刷新/绘制不重复弹窗；用户明确再次打开、保存或提交命令可重试。
+每次从桌面/启动器打开一个新的普通应用，从 Visitor 基线开始。`/system/resources` 的共享资源、`/etc` 的配置文件和所属用户的 `settings.json` 直接可读，不应弹窗或增加权限。其他用户数据仍按原规则申请，修改设置仍需要 CS；拒绝后应用仍应保留主界面。SDK 对自动加载每个缺失位最多申请一次，刷新/绘制不重复弹窗；用户明确再次打开、保存或提交命令可重试。
 
 | 应用 / 构建目标 | 需要访问的内容 | 申请与拒绝后的行为 |
 | --- | --- | --- |
@@ -66,14 +66,14 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 | xarchive（GUI/CLI） | 归档输入、源目录、输出及解压目录 | GUI 明确操作先申请，底层 SDK 检查递归中的真实路径；拒绝显示错误，不发布未完成的归档。递归提取遇到中途错误时可能保留已完成的输出，不能把错误报告成全部成功。 |
 | alarmclock | `/users/<当前用户>/alarmclock.dat`、音频设备 | 用户数据需要 NV，播放沿用音频服务校验；读取未获准时不以空列表覆盖旧闹钟；编辑/删除/切换前重试授权，保存失败回滚列表，秒表仍可使用。 |
 | snippingtool | 当前用户桌面及截图文件 | 输出需要 NV；拒绝后提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
-| calendar、calc | 可选语言设置 | CS 被拒绝时使用默认语言，计算和日历逻辑不依赖文件授权。 |
+| calendar、calc | 所属用户语言设置 | 读取免申请；文件缺失或解析失败时使用默认语言，计算和日历逻辑不依赖额外文件授权。 |
 | xjver、animation-demo、highlight-demo | 可选语言、共享图标/图片 | `/system/resources` 图片免申请；其他图片按真实路径申请。可选语言拒绝不终止文字/动画主功能。 |
 | audio-demo、mp3-decode | 音频设备和指定音频文件 | 音频文件按路径申请；全局设备设置按需申请 CS，普通流音量使用原服务接口。拒绝返回 EACCES，停止本次操作并显示错误。 |
-| browser、httpget、chat、nut | 共享图标、DNS 节点、CA 证书及包安装目录 | 共享图标免申请；DNS 改用 SDK 文件入口申请 NV，CA 路径正常分类。拒绝按原网络/TLS错误路径退出本次操作，不能退回不校验证书。新导航/命令可重试；nut 在下载前申请目标写入，拒绝取消安装。browser 当前只支持 HTTP/HTTPS，没有本地 file:// 打开功能。 |
+| browser、httpget、chat、nut | 共享图标、DNS 节点、CA 证书及包安装目录 | 共享图标和 `/etc` 中的 CA 证书免读取申请；其他 CA 路径和文件按实际类别检查。拒绝按原网络/TLS错误路径退出本次操作，不能退回不校验证书。新导航/命令可重试；nut 在下载前申请目标写入，拒绝取消安装。browser 当前只支持 HTTP/HTTPS，没有本地 file:// 打开功能。 |
 | busyterm | PTY、用户目录、BusyBox ELF 及其库 | 使用 SDK 申请 NV；拒绝时终端初始化/命令失败，不借助内核身份。fork/exec 子进程继承已获权限。 |
 | shell | 当前目录、命令文件、编辑/复制目标 | 每次明确提交命令可重试；SDK 统一检查列举、读写、创建和删除；编辑拒绝时不清空原缓冲。控制台启动器只对固定 shell ELF 有只读加载例外，不给任意文件授权。 |
 | fmanager | 目录、复制/移动/删除目标 | 目录访问拒绝保留原列表；递归复制/删除先预查授权，再执行；失败显示错误，不误报成功或剪切已完成。每次实际 I/O 仍由 VFS 重查。 |
-| ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 可选读取拒绝使用默认值；保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。网络写入拒绝显示错误并停止该操作。 |
+| ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 读取设置免申请；显示缺失项时仅使用内存默认值，不自动保存或删除旧设置。保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。网络写入拒绝显示错误并停止该操作。 |
 | desktop、dock、login、launcher、elfrun、taskmgr、netcfg | 用户目录、图标、首选项、启动目标、运行状态 | 共享图标和背景免申请，其余路径由 SDK 按需申请；正常桌面链按已有规则继承登录身份。直接通过普通 XAPI 启动它们仍是 Visitor，拒绝对应数据时使用默认界面或显示错误；启动器电源操作按需申请 CS，拒绝保持界面并显示错误。 |
 | inmeth_pinyin、pinyin settings | 同一 `/apps/xingji-pinyin/` 中两个 ELF、输入法服务 | 两个 ELF 同应用目录；词库已编入程序，配置/学习使用原服务 API 的身份校验和错误返回，不能用 NV 绕过私有存储。 |
 | filedlg | 目录元数据、固定共享界面资源 | 仅由 xapi_FileDialog 启动的服务拥有浏览例外；关闭 SDK 自动申请，避免浏览时替调用者申请 CS/NV。结果路径不附带数据权限。 |
@@ -102,6 +102,7 @@ SDK 覆盖原生 POSIX open/stat/目录与常用写入操作、XAPI 文件及图
 
 ```sh
 python3 -m unittest discover -s tests -p test_permissions.py
+python3 -m unittest discover -s tests -p test_settings_reads.py
 python3 -m unittest discover -s tests -p test_permission_clients.py
 python3 -m unittest discover -s tests -p test_picturer.py
 python3 -m unittest discover -s tests -p test_space_paint.py
@@ -116,7 +117,7 @@ ninja -f build.ninja all
 
 专用 QEMU 探针为 `tests/visitor_permissions_runtime_probe.cpp`，只用于带固定测试账号和数据的可丢弃镜像，不安装进正式镜像。它验证拒绝不截断、后台不重复申请、选择路径不授予读取、SR/SV/SW 分离、SW 只写 FILE 流、登录权限降低后保留旧授权、新 Visitor 子进程以及 fork/exec 继承。账号和文件夹具、批准/拒绝的顺序写在源文件开头。
 
-共享资源回归探针为 `tests/shared_resources_runtime_probe.cpp`。仅在可丢弃镜像中，将其安装为 login 和 elfrun，并准备名为 `resource-none`、密码 `test` 的 Custom 空权限账号。探针先验证新 Visitor 子进程，串口出现 `WAIT_CUSTOM failures=0` 后按 Win+R，验证内核按登录用户启动的空权限 Custom。它覆盖 14 个真实共享资源的查询、申请和 SDK 读取，以及目录列举、元数据、不存在路径、写入/删除限制、`..` 和系统/外部目录权限隔离；同时启动浏览器、计算器、图片查看器和文件管理器供观察窗口与共享资源。成功结束标志为 `SHARED_RESOURCE COMPLETE failures=0`。
+共享读取回归探针为 `tests/shared_resources_runtime_probe.cpp`。仅在可丢弃镜像中，将其安装为 login 和 elfrun，并准备名为 `resource-none`、密码 `test` 的 Custom 空权限账号。夹具还需准备该账号的 `settings.json`（`language=1`、`mouse_double_click=400`）、另一账号的 `/users/foreign/settings.json` 及 `/etc/os-release`。探针先验证新 Visitor 子进程，串口出现 `WAIT_CUSTOM failures=0` 后按 Win+R，验证内核按登录用户启动的空权限 Custom。它覆盖 14 个真实共享资源、`/etc` 及所属用户设置的读取、列举和查询，以及写入/删除限制、`..` 和账号隔离；同时启动浏览器、计算器、图片查看器、文件管理器和控制中心设置页。成功结束标志为 `SHARED_RESOURCE COMPLETE failures=0`。
 
 文件权限 XAPI 编号为 7500/7501，特殊权限申请为 7502；更新已有安装时须同时更新内核、静态链接 SDK 的应用和新路径资源，只复制测试 ELF 无法获得新接口。
 
@@ -130,3 +131,4 @@ ninja -f build.ninja all
 - 特殊权限 QEMU 探针为 `tests/special_permissions_runtime_probe.cpp`。可丢弃 FAT 镜像首轮 34 项断言通过，重启同一镜像后的 21 项断言通过，两个阶段均为 `failures=0`；离线核验了真实 `permission.dat` 的决定掩码以及被拒绝截断的原始文件内容。
 - 更新后的 demo 已通过“运行”入口实测 Visitor 基线、特殊读取批准、写入拒绝与重复申请不弹窗。额外一次 Win+Space 快捷启动器检查出现未显示，尚未定位；现场权限队列和存储互斥均未持锁。此项没有计入已通过的权限断言，也没有在本次修改中调整快捷键或调度代码。
 - 共享资源免申请修复通过 `ninja all`、31 项主机回归和 QEMU 93 项断言；Visitor / 96 与 Custom / 0 均保持原权限集合。实测上述四个应用启动并显示窗口，共享图标/背景未触发授权弹窗。其他原生应用已完成资源路径源码核对，未逐个运行其全部功能。
+- `/etc` 和所属用户设置免读取申请通过 `ninja all`、26 项主机回归及扩展后的 QEMU 124 项断言。Visitor / 96、Custom / 0 的读取均未增加权限，CS/NV 写入与删除检查、其他账号设置隔离仍有效；控制中心设置页已实测。桌面和控制中心的真实加载函数回归覆盖缺失项、旧格式回退、读取失败、拒绝修改与批准后保存，确保只读显示不申请写权限、不自动改写或删除文件。

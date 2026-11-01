@@ -365,7 +365,15 @@ static void tests()
     assert(!allowed(&ordinary, nullptr, IME_FILE_READ_WRITE, XPERM_W));
     assert(!allowed(&ordinary, nullptr, IME_FILE_READ, XPERM_NV));
     assert(allowed(&own_settings, nullptr, IME_FILE_READ_WRITE, XPERM_CS));
-    assert(!allowed(&own_settings, nullptr, IME_FILE_READ, XPERM_R | XPERM_W | XPERM_NV));
+    for (unsigned bits = 0; bits <= XPERM_ALL; ++bits)
+    {
+        for (int operation : {IME_FILE_READ, IME_FILE_STAT, IME_FILE_LIST, IME_FILE_EXPORT})
+            assert(allowed(&own_settings, nullptr, operation, bits));
+        for (int operation : {IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_READ_WRITE})
+            assert(allowed(&own_settings, nullptr, operation, bits) == ((bits & XPERM_CS) != 0));
+        assert(!allowed(&other_settings, nullptr, IME_FILE_READ, bits));
+        assert(!allowed(&other_settings, nullptr, IME_FILE_WRITE, bits));
+    }
     assert(!allowed(&other_settings, nullptr, IME_FILE_READ, XPERM_ALL));
     assert(!allowed(&home_data, nullptr, IME_FILE_READ, XPERM_R));
     assert(allowed(&home_data, nullptr, IME_FILE_READ_WRITE, XPERM_NV));
@@ -380,7 +388,8 @@ static void tests()
     for (unsigned bits = 0; bits <= XPERM_ALL; ++bits)
     {
         for (const char *path : {"/system/resources", "/SYSTEM/RESOURCES/icon/folder.png",
-                                 "/system/resources/font/XJ380F.ttf", "/system/resources-extra/a"})
+                                 "/system/resources/font/XJ380F.ttf", "/system/resources-extra/a",
+                                 "/etc", "/ETC/ssl/certs/ca-certificates.crt", "/etc/nested/settings.conf"})
         {
             for (int operation : {IME_FILE_READ, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_EXPORT})
                 assert(allowed(nullptr, path, operation, bits));
@@ -390,6 +399,8 @@ static void tests()
     }
     assert(!allowed(nullptr, "/system/resources/../config/private.dat", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/system/resource/icon/folder.png", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/etc/../config/README.md", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/etcetera/settings.conf", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/system/resources/icon/folder.png", IME_FILE_MOUNT, XPERM_ALL));
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));
@@ -425,6 +436,9 @@ static void tests()
     custom(app.permission_user, XPERM_ALL);
     assert(!permissions_file_link(&home_data, "/system/resources/private-link"));
     assert(!permissions_file_link(&ordinary, "/system/resources/app-link"));
+    assert(!permissions_file_link(&home_data, "/etc/private-link"));
+    assert(!permissions_file_link(&ordinary, "/etc/app-link"));
+    assert(!permissions_file_link(&own_settings, "/etc/settings-link"));
     Node resource{&root, 0, "/system/resources/icon/folder.png"};
     assert(!permissions_file_link(&resource, "/tmp/shared-link"));
     assert(permissions_file_link(&resource, "/system/resources/icon/another.png"));
@@ -477,6 +491,8 @@ static void tests()
     assert(!allowed(&system_data, nullptr, IME_FILE_READ, XPERM_NV));
     assert(allowed(&resource, nullptr, IME_FILE_READ, 0));
     assert(allowed(nullptr, "/system/resources", IME_FILE_LIST, 0));
+    assert(allowed(nullptr, "/etc/ssl/cert.pem", IME_FILE_READ, 0));
+    assert(allowed(&own_settings, nullptr, IME_FILE_READ, 0));
     permissions_set_folder_policy(nullptr);
     permissions_set_backend(false);
     assert(requests == nullptr && tail == nullptr && !permissions_modal_active());
@@ -495,12 +511,14 @@ static void test_path_preflights()
     Node protected_file{&system, 0, "/system/data.txt"};
     Node resource{&root, 0, "/system/resources/icon/folder.png"};
     Node external{&root, 0, "/tmp/external.txt"};
+    Node etc{&root, file_dir, "/etc"};
+    Node etc_config{&etc, 0, "/etc/example.conf"};
     Node settings{&root, 0, "/users/tester/settings.json"};
     Node foreign{&root, 0, "/users/another/settings.json"};
     Node hardlink{&own, 0, "/apps/probe/link", &protected_file};
     Node directory_alias{&root, file_dir, "/system/real"};
-    Node *nodes[] = {&root, &own, &ordinary, &system, &protected_file, &resource, &external, &settings, &foreign,
-                     &hardlink};
+    Node *nodes[] = {&root, &own, &ordinary, &system, &protected_file, &resource, &external, &etc, &etc_config,
+                     &settings, &foreign, &hardlink};
     memcpy(query_nodes, nodes, sizeof(nodes));
     rootdir = &root;
     alias_parent = nullptr;
@@ -517,6 +535,14 @@ static void test_path_preflights()
     assert(permissions_request_file_access(resource.path, XFA_READ) == 0 && !permissions_modal_active());
     assert(permissions_query_file_access(resource.path, XFA_READ | XFA_WRITE) == XPERM_NV);
     assert(permissions_query_file_access(resource.path, XFA_REMOVE) == XPERM_NV);
+    assert(permissions_query_file_access(etc.path, XFA_LIST | XFA_STAT) == 0);
+    assert(permissions_query_file_access(etc_config.path, XFA_READ | XFA_STAT) == 0);
+    assert(permissions_request_file_access(etc_config.path, XFA_READ) == 0 && !permissions_modal_active());
+    assert(permissions_query_file_access(etc_config.path, XFA_WRITE) == XPERM_NV);
+    assert(permissions_query_file_access(settings.path, XFA_READ | XFA_STAT) == 0);
+    assert(permissions_request_file_access(settings.path, XFA_READ) == 0 && !permissions_modal_active());
+    assert(permissions_query_file_access(settings.path, XFA_WRITE) == XPERM_CS);
+    assert(permissions_query_file_access(settings.path, XFA_REMOVE) == XPERM_CS);
     custom(app.permission_user, XPERM_R | XPERM_W);
     assert(permissions_query_file_access(external.path, XFA_READ) == XPERM_NV);
     assert(permissions_query_file_access(settings.path, XFA_READ | XFA_WRITE) == XPERM_CS);

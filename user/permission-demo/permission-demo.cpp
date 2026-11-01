@@ -128,7 +128,8 @@ static void baseline()
     UserInfo user = {};
     xapi_GetCurrentUser(&user);
     snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
-    snprintf(message, sizeof(message), "Own settings read=%lld (Visitor expects -13)", (long long)raw_read(path));
+    snprintf(message, sizeof(message), "Own settings read=%lld (Visitor expects >0; no CS needed)",
+             (long long)raw_read(path));
     log(message);
     log(before == current_mask() ? "PASS: probes did not change permissions" : "FAIL: mask changed during raw probes");
 }
@@ -192,7 +193,8 @@ static void action(unsigned id)
         UserInfo user = {};
         xapi_GetCurrentUser(&user);
         snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
-        probe_read("own settings / CS", path);
+        probe_read("own settings / public read", path);
+        result("own settings write query / CS", xapi_QueryFileAccess(path, XFA_WRITE));
         break;
     }
     case 3:
@@ -307,7 +309,7 @@ static void action(unsigned id)
 }
 
 static const char *buttons[] = {
-    "原始 R/W 测试", "共享资源免申请", "用户设置 CS", "列举系统目录 SV",
+    "原始 R/W 测试", "共享资源免申请", "读取设置免申请", "列举系统目录 SV",
     "读取系统文件 SR", "系统新文件 SW", "选择文件（不读写）", "读取已选文件",
     "另存测试新文件", "逐项申请全部权限", "切换 Admin", "恢复 Visitor",
     "新 Visitor 子进程", "两个进程排队申请", "fork / exec 继承", "导出测试报告",

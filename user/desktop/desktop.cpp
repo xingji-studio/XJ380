@@ -177,97 +177,6 @@ static void set_default_desktop_settings(DesktopSettings *settings)
     settings->Language = XJ380_LANGUAGE_ZH_CN;
 }
 
-static bool desktop_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
-{
-    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
-    size_t length = strlen(value);
-    if (length >= capacity - *position) return false;
-    memcpy(buffer + *position, value, length);
-    *position += length;
-    buffer[*position] = '\0';
-    return true;
-}
-
-static void desktop_json_escape(const char *value, char *buffer, size_t capacity)
-{
-    size_t position = 0;
-    if (buffer == NULL || capacity == 0) return;
-    buffer[0] = '\0';
-    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0' && position + 1 < capacity; cursor++)
-    {
-        const char *escaped = NULL;
-        char one[2] = {*cursor, '\0'};
-        switch (*cursor)
-        {
-        case '\\': escaped = "\\\\"; break;
-        case '"': escaped = "\\\""; break;
-        case '\n': escaped = "\\n"; break;
-        case '\r': escaped = "\\r"; break;
-        case '\t': escaped = "\\t"; break;
-        default: escaped = one; break;
-        }
-        size_t length = strlen(escaped);
-        if (position + length >= capacity) break;
-        memcpy(buffer + position, escaped, length);
-        position += length;
-        buffer[position] = '\0';
-    }
-}
-
-static bool save_desktop_settings_json(const UserInfo *user, const DesktopSettings *settings)
-{
-    if (user == NULL || settings == NULL || user->name[0] == '\0') return false;
-
-    char path[256];
-    snprintf(path, sizeof(path), "/users/%s/settings.json", user->name);
-    char escaped_background[768];
-    desktop_json_escape(settings->BackgroundFilePath, escaped_background, sizeof(escaped_background));
-    const char *ctrlmenu_background = "/system/resources/image/background3.png";
-
-    char json[1280];
-    size_t length = 0;
-    json[0] = '\0';
-    bool ok = desktop_json_append(json, sizeof(json), &length, "{\"background\":\"") &&
-              desktop_json_append(json, sizeof(json), &length, escaped_background) &&
-              desktop_json_append(json, sizeof(json), &length, "\",\"timezone\":");
-    if (ok)
-    {
-        char number[32];
-        int_to_string(settings->ClockHourOffset, number, sizeof(number));
-        ok = desktop_json_append(json, sizeof(json), &length, number);
-    }
-    if (ok)
-    {
-        char number[32];
-        int_to_string(xj380_normalize_language(settings->Language), number, sizeof(number));
-        ok = desktop_json_append(json, sizeof(json), &length, ",\"language\":") &&
-             desktop_json_append(json, sizeof(json), &length, number) &&
-             desktop_json_append(json, sizeof(json), &length, ",\"ctrlmenu_background\":\"") &&
-             desktop_json_append(json, sizeof(json), &length, ctrlmenu_background) &&
-             desktop_json_append(json, sizeof(json), &length, "\"") &&
-             desktop_json_append(json, sizeof(json), &length, "}");
-    }
-    if (!ok) return false;
-
-    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return false;
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) return false;
-    size_t written_total = 0;
-    while (written_total < length)
-    {
-        ssize_t written = write(fd, json + written_total, length - written_total);
-        if (written <= 0)
-        {
-            close(fd);
-            return false;
-        }
-        written_total += (size_t)written;
-    }
-    bool success = fsync(fd) == 0;
-    if (close(fd) != 0) success = false;
-    return success;
-}
-
 static char *read_desktop_settings_file(const char *path, size_t *length_out)
 {
     if (path == NULL || length_out == NULL) return NULL;
@@ -303,6 +212,9 @@ static bool load_legacy_desktop_settings(const UserInfo *user, DesktopSettings *
 
     char path[256];
     snprintf(path, sizeof(path), "/users/%s/settings.dat", user->name);
+    // Login handles persistent migration. A display-only fallback must neither
+    // request extra permissions nor save/delete settings behind the reader.
+    if (xapi_QueryFileAccess(path, XFA_READ) != 0) return false;
     size_t legacy_length = 0;
     char *legacy_buffer = read_desktop_settings_file(path, &legacy_length);
     if (legacy_buffer == NULL)
@@ -323,7 +235,6 @@ static bool load_legacy_desktop_settings(const UserInfo *user, DesktopSettings *
         settings->ClockHourOffset = legacy.ClockHourOffset;
         settings->Language = xj380_normalize_language(legacy.Language);
     }
-    if (save_desktop_settings_json(user, settings)) xapi_DeleteFile(path);
     return true;
 }
 
@@ -372,12 +283,7 @@ static void load_desktop_settings(DesktopSettings *settings)
     xapi_freeJsonDocument(&document);
     free(json_text);
 
-    // The unmodified legacy login path may recreate settings.dat. Once JSON is
-    // valid, remove that stale copy so both desktop and control center use one
-    // persistent settings source.
-    char legacy_path[256];
-    snprintf(legacy_path, sizeof(legacy_path), "/users/%s/settings.dat", user.name);
-    xapi_DeleteFile(legacy_path);
+    // Persistent legacy cleanup belongs to authenticated login initialization.
 }
 
 static void current_user_base_path(char *path, size_t path_size)

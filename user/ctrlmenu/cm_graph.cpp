@@ -864,7 +864,6 @@ static bool cm_json_load()
         return false;
     }
 
-    bool json_needs_save = false;
     if (text != NULL)
     {
         xapi_JsonDocument document;
@@ -900,24 +899,24 @@ static bool cm_json_load()
         free(text);
     }
 
-    // Import the legacy binary settings once. JSON values always win; the
-    // binary file only supplies keys that are absent from the JSON object.
+    // Read an already-authorized legacy fallback without starting a new grant
+    // request. Login owns persistent migration; displaying settings is read-only.
+    // JSON values always win over legacy keys.
     char legacy_path[256];
     UserInfo user;
     memset(&user, 0, sizeof(user));
     xapi_GetCurrentUser(&user);
     memset(legacy_path, 0, sizeof(legacy_path));
     snprintf(legacy_path, sizeof(legacy_path), "/users/%s%s", user.name, CM_LEGACY_SETTINGS_SUFFIX);
-    bool legacy_valid = false;
     char legacy_background_value[256];
     memset(legacy_background_value, 0, sizeof(legacy_background_value));
     size_t legacy_length = 0;
-    char *legacy_buffer = cm_read_file(legacy_path, &legacy_length);
+    char *legacy_buffer = xapi_QueryFileAccess(legacy_path, XFA_READ) == 0 ?
+                          cm_read_file(legacy_path, &legacy_length) : NULL;
     if (legacy_buffer != NULL)
     {
         if (legacy_length >= sizeof(SettingsDataFileFormat))
         {
-            legacy_valid = true;
             SettingsDataFileFormat *old = (SettingsDataFileFormat *)legacy_buffer;
             memcpy(legacy_background_value, old->BackgroundFilePath, sizeof(old->BackgroundFilePath));
             legacy_background_value[sizeof(legacy_background_value) - 1] = '\0';
@@ -932,7 +931,6 @@ static bool cm_json_load()
                            sizeof(g_json_settings[index].string_value));
                     strncpy(g_json_settings[index].string_value, legacy_background_value,
                             sizeof(g_json_settings[index].string_value) - 1);
-                    json_needs_save = true;
                 }
             }
 
@@ -944,7 +942,6 @@ static bool cm_json_load()
                 {
                     g_json_settings[index].type = CM_JSON_NUMBER;
                     g_json_settings[index].number_value = old->ClockHourOffset;
-                    json_needs_save = true;
                 }
             }
 
@@ -956,14 +953,12 @@ static bool cm_json_load()
                 {
                     g_json_settings[index].type = CM_JSON_NUMBER;
                     g_json_settings[index].number_value = xj380_normalize_language(old->Language);
-                    json_needs_save = true;
                 }
             }
         }
         free(legacy_buffer);
     }
 
-    if (legacy_valid && (!json_needs_save || cm_json_save())) xapi_DeleteFile(legacy_path);
     return true;
 }
 
@@ -1127,9 +1122,8 @@ static int cm_json_ensure_setting(const char *name)
     if (!cm_json_load()) return -1;
     int index = cm_json_find_setting(name);
     if (index >= 0) return index;
-    index = cm_json_add_setting(name);
-    if (index >= 0) cm_json_save();
-    return index;
+    // Defaults stay in memory until an explicit, CS-authorized edit saves them.
+    return cm_json_add_setting(name);
 }
 
 bool read_settings_dynamic_value(const char *name, char *buffer, size_t size)

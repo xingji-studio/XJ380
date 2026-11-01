@@ -110,9 +110,10 @@ ordered; permissions for one category do not substitute for another:
 
 | Category | Listing / metadata | File reads | Writes / creation / deletion |
 | --- | --- | --- | --- |
-| `/users/<process owner>/settings.json` | CS | CS | CS |
+| `/users/<process owner>/settings.json` | allowed without a grant | allowed without a grant | CS |
 | Any other account's `settings.json` | denied | denied | denied |
 | Shared resource prefix `/system/resources` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
+| `/etc` and its descendants | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/system`, `/EFI`, and their descendants, except the resource prefix above | SV | SR | SW |
 | The executable's own directory and descendants | R | R | W |
 | Every other path, including `/config` and user data | NV | NV | NV |
@@ -123,7 +124,11 @@ listing and metadata without R, NV, SV or SR. This applies to Visitor and Custom
 with an empty permission set, both in VFS operations and file-access queries;
 loading a shared icon never requests a grant. Write, creation and deletion keep
 their ordinary W/NV requirements. The future folder-consent hook does not block
-public resource reads. System prefixes and application directory boundaries match
+public resource or `/etc` reads. `/etc` matches complete path components, so
+`/etcetera` keeps the ordinary NV requirement. The process owner's `settings.json`
+is also readable without CS, including metadata queries; CS is required only
+for changes and deletion. Other accounts' settings remain inaccessible. System
+prefixes and application directory boundaries match
 whole path components, so `/systematic` is ordinary. Changing cwd never widens
 the executable directory. Exec records the resolved image directory; fork copies
 it. A read/write open combines the requirements of both operations; a write-only
@@ -156,6 +161,13 @@ services do not grant applications raw system rights. Global input settings, whe
 actions retain their existing CS gate. User preferences stay under `/users/<owner>`;
 preferences outside `settings.json` require NV. Alarm persistence reports a failed save instead of claiming
 success when user-directory access is denied.
+
+Desktop and Control Center settings readers never save defaults, rewrite settings
+or delete legacy files while displaying preferences. Missing keys remain in
+memory until an explicit CS-authorized edit. Legacy fallback reads are attempted
+only when already authorized, and persistent migration/cleanup stays in the
+authenticated login service. Language and other preference readers therefore
+work for Visitor and empty Custom permission sets without a consent dialog.
 
 `xapi_FileDialog` works without NV/SV/SR. The fixed picker service receives a
 kernel-issued metadata browsing capability covering every directory, including
