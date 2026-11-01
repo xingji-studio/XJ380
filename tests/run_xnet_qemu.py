@@ -79,6 +79,7 @@ def main():
     run("cp", "--reflink=auto", "--sparse=always", "--", ROOT / "XJ380.img", disk)
     for source, destination in ((ROOT / "out/kernel.krl", "::/system/kernel.krl"),
                                 (ROOT / "out/netserver.sys", "::/system/mod/netserver.sys"),
+                                    (ROOT / "out/e1000.sys", "::/system/mod/e1000.sys"),
                                 (work / "probe.elf", "::/apps/system/login/login.elf")):
         run("mcopy", "-o", "-i", str(disk) + "@@1048576", source, destination)
     serial = work / "serial.log"

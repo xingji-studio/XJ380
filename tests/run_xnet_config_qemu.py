@@ -52,7 +52,8 @@ def main():
     directory = subprocess.run(["mdir", "-i", image, "::/config/network"], capture_output=True)
     if directory.returncode: run("mmd", "-i", image, "::/config/network")
     for source, destination in ((ROOT / "out/kernel.krl", "::/system/kernel.krl"),
-                                (ROOT / "out/netserver.sys", "::/system/mod/netserver.sys")):
+                                (ROOT / "out/netserver.sys", "::/system/mod/netserver.sys"),
+                                (ROOT / "out/e1000.sys", "::/system/mod/e1000.sys")):
         run("mcopy", "-o", "-i", image, source, destination)
     counts = []
 

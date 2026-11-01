@@ -24,6 +24,8 @@ class XNetTests(unittest.TestCase):
                 for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h"):
                     write(base + name, (ROOT / "include" / name).read_text())
             write("net/xnet_provider.h", (ROOT / "include/net/xnet_provider.h").read_text())
+            for base in ("", "include/"):
+                write(base + "net/xnet_address.h", (ROOT / "include/net/xnet_address.h").read_text())
             write("xnet_sdk.cpp", (ROOT / "user/xapi/xnet.cpp").read_text())
             write("include/libsys.h", '''#pragma once
 #include <stdint.h>
@@ -105,23 +107,33 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
 
         start = source.index("struct NativeDns")
         end = source.index("};", start) + 2
-        functions = ("static XNetEndpoint native_endpoint(", "static void native_dns_release(",
+        functions = ("static int native_endpoint_ip(", "static XNetEndpoint native_endpoint(", "static void native_dns_release(",
                      "static void native_dns_found(", "static int native_dns_start(", "static int native_dns_poll(")
         with tempfile.TemporaryDirectory(prefix="xj380-xnet-dns-") as directory:
             work = Path(directory)
             (work / "xnet.h").write_text((ROOT / "include/xnet.h").read_text())
+            (work / "net").mkdir()
+            (work / "net/xnet_address.h").write_text((ROOT / "include/net/xnet_address.h").read_text())
+            (work / "errno.h").write_text('#pragma once\n#include_next <errno.h>\n')
+            (work / "arch").mkdir()
+            (work / "arch/cc.h").write_text('#pragma once\n#define lwip_htons(x) __builtin_bswap16(x)\n'
+                                               '#define lwip_htonl(x) __builtin_bswap32(x)\n')
+            (work / "lwipopts.h").write_text('#pragma once\n#define NO_SYS 1\n#define LWIP_SOCKET 0\n'
+                '#define LWIP_NETCONN 0\n#define LWIP_IPV4 1\n#define LWIP_IPV6 1\n#define LWIP_IPV6_SCOPES 1\n'
+                '#define LWIP_DNS 1\n')
             (work / "xnet_dns_production.inc").write_text(source[start:end] + "\n" +
                 "\n".join(function(marker) for marker in functions))
             executable = work / "dns-test"
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(work),
+                            "-idirafter", str(ROOT / "kmod/netserver/lwip/include"),
                             str(ROOT / "tests/xnet_dns_harness.cpp"), "-o", str(executable)], check=True)
             subprocess.run([str(executable)], check=True, timeout=15,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_abi_and_mirrors(self):
-        for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h"):
+        for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h", "net/xnet_address.h"):
             expected = (ROOT / "include" / name).read_bytes()
             for base in ("user/xapi/include", "OpenXJ380/include", "OpenXJ380/user/xapi/include"):
                 self.assertEqual(expected, (ROOT / base / name).read_bytes())

@@ -20,6 +20,7 @@ bool             pending_connect, fail_connect_backend, receive_available, recei
 int              datagram_bytes = -1;
 uint64_t         connect_ready_at;
 XNetHandle       active_handle, active_cancel;
+unsigned         mock_address_count = 1;
 uint32_t         interface_flags = XNET_STACK_READY | XNET_LINK_UP | XNET_ADDRESS_READY;
 XNetSavedConfig  saved_fixture;
 unsigned         settings_reads, settings_writes;
@@ -223,12 +224,18 @@ int mock_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addresses, uin
     dns->size          = sizeof(*dns);
     dns->version       = 1;
     dns->interface_id  = 1;
-    if (*n)
+    uint32_t capacity  = *n;
+    *n                 = mock_address_count;
+    for (unsigned i = 0; i < capacity && i < mock_address_count; ++i)
     {
-        addresses[0]                = {};
-        addresses[0].address.family = XNET_IPV4;
-        addresses[0].prefix_bits    = 24;
-        *n                          = 1;
+        addresses[i]                = {};
+        addresses[i].address.family = i ? XNET_IPV6 : XNET_IPV4;
+        addresses[i].prefix_bits    = i ? 64 : 24;
+        if (i)
+        {
+            addresses[i].address.bytes[0]  = 0xfd;
+            addresses[i].address.bytes[15] = uint8_t(i);
+        }
     }
     return 0;
 }
@@ -499,6 +506,17 @@ int main()
     assert(xapi_NetEnumInterfaces(&id, 1, &required) == 0 && id == 1);
     XNetInterfaceAddress address;
     assert(xapi_NetGetInterfaceAddresses(0, &address, 1, &required) == 0 && required == 1 && address.prefix_bits == 24);
+    assert(!xapi_NetWatchCreate(0, &watch));
+    mock_address_count = 5;
+    assert(!xapi_NetGetInterfaceAddresses(0, nullptr, 0, &required) && required == 5);
+    XNetInterfaceAddress dual_stack[5];
+    assert(xapi_NetGetInterfaceAddresses(0, dual_stack, 4, &required) == -ENOBUFS && required == 5);
+    assert(!xapi_NetGetInterfaceAddresses(0, dual_stack, 5, &required) && required == 5);
+    assert(dual_stack[0].address.family == XNET_IPV4 && dual_stack[4].address.family == XNET_IPV6 &&
+           dual_stack[4].address.bytes[15] == 4);
+    assert(!xapi_NetWatchRead(watch, &change));
+    close_socket(watch);
+    mock_address_count = 1;
 
     h       = open_socket();
     current = &other_task;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native provider adapter. Included by netserver.cpp to share its first-party
 // netif and netconn glue; no lwIP source or legacy provider ABI is modified.
+#include "../../include/net/xnet_address.h"
 struct NativeSocket
 {
     xj380_lwip_socket_t socket;
@@ -18,6 +19,20 @@ struct NativeDns
 static int native_endpoint_ip(const XNetEndpoint *endpoint, ip_addr_t *ip, u16_t *port)
 {
     if (!endpoint || endpoint->reserved16 || endpoint->reserved32) return -EINVAL;
+    if (endpoint->address.family == XNET_IPV6)
+    {
+        ip6_addr_p_t packed;
+        memcpy(&packed, endpoint->address.bytes, sizeof(packed));
+        ip_addr_copy_from_ip6_packed(*ip, packed);
+        if (ip6_addr_isipv4mappedipv6(ip_2_ip6(ip))) return -EAFNOSUPPORT;
+        if (endpoint->address.scope_id > 1) return -ENODEV;
+        if (endpoint->address.scope_id && !ip6_addr_has_scope(ip_2_ip6(ip), IP6_UNKNOWN)) return -EINVAL;
+        // XNet scope 1 is the logical default interface, independent of lwIP's
+        // internal netif number. An omitted link-local zone selects this NIC.
+        ip6_addr_assign_zone(ip_2_ip6(ip), IP6_UNKNOWN, &g_netif);
+        *port = endpoint->port;
+        return 0;
+    }
     if (endpoint->address.family != XNET_IPV4) return -EAFNOSUPPORT;
     if (endpoint->address.scope_id) return -EINVAL;
     for (unsigned i = 4; i < 16; ++i)
@@ -32,25 +47,53 @@ static int native_endpoint_ip(const XNetEndpoint *endpoint, ip_addr_t *ip, u16_t
 static XNetEndpoint native_endpoint(const ip_addr_t *ip, u16_t port)
 {
     XNetEndpoint endpoint   = {};
+    if (IP_IS_V6(ip))
+    {
+        endpoint.address.family = XNET_IPV6;
+        xj380_copy_ip6_to_bytes(ip_2_ip6(ip), endpoint.address.bytes);
+        endpoint.address.scope_id = ip6_addr_has_scope(ip_2_ip6(ip), IP6_UNKNOWN) ? 1U : 0U;
+        endpoint.port             = port;
+        return endpoint;
+    }
     endpoint.address.family = XNET_IPV4;
     memcpy(endpoint.address.bytes, &ip_2_ip4(ip)->addr, 4);
     endpoint.port = port;
     return endpoint;
 }
 
+static bool native_ipv6_ready()
+{
+    bool ready = false;
+    LOCK_TCPIP_CORE();
+    for (unsigned i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
+        if (ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) && !ip6_addr_isany(netif_ip6_addr(&g_netif, i)))
+            ready = true;
+    UNLOCK_TCPIP_CORE();
+    return ready;
+}
+
+static bool native_network_ready()
+{
+    return g_stack_initialized && (g_stack_ready || native_ipv6_ready());
+}
+
 static int native_open(const XNetOpenDesc *desc, void **out)
 {
-    if (desc->family != XNET_IPV4) return -EAFNOSUPPORT;
+    if (desc->family != XNET_IPV4 && desc->family != XNET_IPV6) return -EAFNOSUPPORT;
     if (!g_stack_initialized) return -EAGAIN;
     auto *socket = static_cast<NativeSocket *>(calloc(1, sizeof(NativeSocket)));
     if (!socket) return -ENOMEM;
-    socket->socket.conn = netconn_new(desc->transport == XNET_TCP ? NETCONN_TCP : NETCONN_UDP);
+    enum netconn_type type = desc->family == XNET_IPV6
+                                 ? (desc->transport == XNET_TCP ? NETCONN_TCP_IPV6 : NETCONN_UDP_IPV6)
+                                 : (desc->transport == XNET_TCP ? NETCONN_TCP : NETCONN_UDP);
+    socket->socket.conn    = netconn_new(type);
     if (!socket->socket.conn)
     {
         free(socket);
         return -ENOMEM;
     }
     netconn_set_nonblocking(socket->socket.conn, 1);
+    if (desc->family == XNET_IPV6) netconn_set_ipv6only(socket->socket.conn, 1);
     socket->state     = XNET_CREATED;
     socket->family    = desc->family;
     socket->transport = desc->transport;
@@ -80,6 +123,7 @@ static int native_bind(void *impl, const XNetEndpoint *endpoint)
     u16_t     port;
     int       result = native_endpoint_ip(endpoint, &ip, &port);
     if (result) return result;
+    if (endpoint->address.family != socket->family) return -EAFNOSUPPORT;
     result = xj380_err_to_errno(netconn_bind(socket->socket.conn, &ip, port));
     if (!result) socket->state = XNET_BOUND;
     return result;
@@ -108,7 +152,7 @@ static int native_accept(void *impl, void **out, XNetEndpoint *peer)
     }
     socket->socket.conn = conn;
     socket->state       = XNET_CONNECTED;
-    socket->family      = XNET_IPV4;
+    socket->family      = listener->family;
     socket->transport   = XNET_TCP;
     netconn_set_nonblocking(conn, 1);
     ip_addr_t ip;
@@ -125,7 +169,8 @@ static int native_connect(void *impl, const XNetEndpoint *endpoint)
     u16_t     port;
     int       result = native_endpoint_ip(endpoint, &ip, &port);
     if (result) return result;
-    if (!g_stack_ready) return -ENETDOWN;
+    if (endpoint->address.family != socket->family) return -EAFNOSUPPORT;
+    if (socket->family == XNET_IPV6 ? !native_ipv6_ready() : !g_stack_ready) return -ENETDOWN;
     result                    = xj380_err_to_errno(netconn_connect(socket->socket.conn, &ip, port));
     socket->connection_result = result;
     socket->state             = result == -EINPROGRESS ? XNET_CONNECTING : result ? XNET_FAILED : XNET_CONNECTED;
@@ -196,8 +241,8 @@ static int64_t native_send(void *impl, const void *data, uint32_t bytes, const X
     if (socket->transport == XNET_TCP) return xj380_provider_write(&socket->socket, data, bytes, O_NONBLOCK);
     // IP fragmentation is disabled in this backend; reject oversized datagrams
     // before handing any part of the packet to the network device.
-    if (bytes > (g_netif.mtu > 28 ? uint32_t(g_netif.mtu - 28) : 0)) return -EMSGSIZE;
-    if (!g_stack_ready) return -ENETDOWN;
+    uint32_t overhead = socket->family == XNET_IPV6 ? 48 : 28;
+    if (socket->family == XNET_IPV6 ? !native_ipv6_ready() : !g_stack_ready) return -ENETDOWN;
     struct netbuf buffer = {};
     ip_addr_t destination;
     u16_t port = 0;
@@ -205,6 +250,7 @@ static int64_t native_send(void *impl, const void *data, uint32_t bytes, const X
     {
         int result = native_endpoint_ip(peer, &destination, &port);
         if (result) return result;
+        if (peer->address.family != socket->family) return -EAFNOSUPPORT;
     }
     LOCK_TCPIP_CORE();
     struct udp_pcb *pcb = socket->socket.conn->pcb.udp;
@@ -213,16 +259,18 @@ static int64_t native_send(void *impl, const void *data, uint32_t bytes, const X
         destination = pcb->remote_ip;
         port = pcb->remote_port;
     }
-    bool denied = pcb && port && ip4_addr_isbroadcast(ip_2_ip4(&destination), &g_netif) &&
+    bool denied = pcb && port && IP_IS_V4(&destination) && ip4_addr_isbroadcast(ip_2_ip4(&destination), &g_netif) &&
                   !ip_get_option(pcb, SOF_BROADCAST);
+    struct netif *route = pcb && port ? ip_route(&pcb->local_ip, &destination) : NULL;
+    uint32_t      mtu   = route ? (socket->family == XNET_IPV6 ? netif_mtu6(route) : route->mtu) : g_netif.mtu;
+    // A zero IPv4 loopback MTU means that the IP length field is the limit.
+    if (!mtu) mtu = 65535;
     UNLOCK_TCPIP_CORE();
     if (!port) return -EDESTADDRREQ;
     if (denied) return -EACCES;
-    if (peer)
-    {
-        ip_addr_set(&buffer.addr, &destination);
-        buffer.port = port;
-    }
+    if (bytes > (mtu > overhead ? mtu - overhead : 0)) return -EMSGSIZE;
+    ip_addr_set(&buffer.addr, &destination);
+    buffer.port = port;
     err_t error;
     if (!bytes)
     {
@@ -303,6 +351,12 @@ static int native_udp_options(void *impl, XNetUdpOptions *options, bool write)
 {
     auto *socket = static_cast<NativeSocket *>(impl);
     if (write && (options->broadcast > 1 || options->reserved)) return -EINVAL;
+    if (socket->family == XNET_IPV6)
+    {
+        if (write && options->broadcast) return -EOPNOTSUPP;
+        if (!write) *options = {sizeof(*options), XNET_ABI_VERSION, 0, 0};
+        return 0;
+    }
     LOCK_TCPIP_CORE();
     struct udp_pcb *pcb = socket->socket.conn->pcb.udp;
     if (!pcb)
@@ -340,27 +394,51 @@ static void native_dns_found(const char *, const ip_addr_t *ip, void *arg)
 
 static int native_dns_start(const char *host, uint32_t family, void **out)
 {
-    if (family && family != XNET_IPV4) return -EAFNOSUPPORT;
-    if (strchr(host, ':')) return -EAFNOSUPPORT; // IPv6 literals must never become DNS names.
+    if (family && family != XNET_IPV4 && family != XNET_IPV6) return -EAFNOSUPPORT;
     auto *query = static_cast<NativeDns *>(calloc(1, sizeof(NativeDns)));
     if (!query) return -ENOMEM;
     query->refs = 1;
     ip_addr_t address;
-    if (ipaddr_aton(host, &address))
+    XNetAddress literal;
+    if (!xnet_address::parse(host, &literal))
     {
+        if (family && literal.family != family)
+        {
+            free(query);
+            return -EAFNOSUPPORT;
+        }
+        XNetEndpoint endpoint = {};
+        endpoint.address      = literal;
+        u16_t ignored;
+        int   error = native_endpoint_ip(&endpoint, &address, &ignored);
+        if (error)
+        {
+            free(query);
+            return error;
+        }
         query->address = native_endpoint(&address, 0).address;
         query->done    = 1;
     }
     else
     {
-        if (!g_stack_ready)
+        // A malformed IPv6 literal must never become a DNS hostname.
+        if (strchr(host, ':') || strchr(host, '%'))
+        {
+            free(query);
+            return -EINVAL;
+        }
+        if (!native_network_ready())
         {
             free(query);
             return -ENETDOWN;
         }
         __atomic_add_fetch(&query->refs, 1, __ATOMIC_RELAXED);
         LOCK_TCPIP_CORE();
-        err_t error = dns_gethostbyname_addrtype(host, &address, native_dns_found, query, LWIP_DNS_ADDRTYPE_IPV4);
+        uint8_t type  = family == XNET_IPV6   ? LWIP_DNS_ADDRTYPE_IPV6
+                        : family == XNET_IPV4 ? LWIP_DNS_ADDRTYPE_IPV4
+                        : g_stack_ready       ? LWIP_DNS_ADDRTYPE_IPV4_IPV6
+                                              : LWIP_DNS_ADDRTYPE_IPV6_IPV4;
+        err_t   error = dns_gethostbyname_addrtype(host, &address, native_dns_found, query, type);
         UNLOCK_TCPIP_CORE();
         if (error != ERR_INPROGRESS)
         {
@@ -422,35 +500,60 @@ static int native_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addre
         return 0;
     }
     LOCK_TCPIP_CORE();
+    dns->method = g_dns_manual_override ? XNET_DNS_MANUAL : XNET_DNS_AUTO;
     info->flags = XNET_STACK_READY;
     if (netif_is_up(&g_netif) && netif_is_link_up(&g_netif)) info->flags |= XNET_LINK_UP;
     info->mtu         = g_netif.mtu;
     info->ipv4_method = g_ipv4_method;
     info->dhcp_state  = xj380_current_dhcp_state();
     memcpy(info->mac, g_netif.hwaddr, 6);
-    uint32_t          n  = 0;
+    uint32_t          n = 0, capacity = *count;
     const ip4_addr_t *ip = netif_ip4_addr(&g_netif);
     if (ip && ip->addr)
     {
         info->flags |= XNET_ADDRESS_READY;
-        if (*count)
+        if (n < capacity)
         {
             addresses[0]                = {};
             addresses[0].address.family = XNET_IPV4;
             memcpy(addresses[0].address.bytes, &ip->addr, 4);
             addresses[0].prefix_bits = native_prefix(netif_ip4_netmask(&g_netif)->addr);
-            n                        = 1;
         }
+        ++n;
+    }
+    for (unsigned i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
+    {
+        const ip6_addr_t *address = netif_ip6_addr(&g_netif, i);
+        if (!ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) || ip6_addr_isany(address)) continue;
+        info->flags |= XNET_IPV6_ADDRESS_READY;
+        if (!ip6_addr_islinklocal(address) && !ip6_addr_isloopback(address)) info->flags |= XNET_IPV6_GLOBAL_READY;
+        if (n < capacity)
+        {
+            ip_addr_t ip6;
+            ip_addr_copy_from_ip6(ip6, *address);
+            addresses[n]             = {};
+            addresses[n].address     = native_endpoint(&ip6, 0).address;
+            addresses[n].prefix_bits = 64;
+        }
+        ++n;
+    }
+    for (unsigned i = 0; i < LWIP_ND6_NUM_ROUTERS; ++i)
+    {
+        const auto &router = default_router_list[i];
+        if (router.neighbor_entry && router.neighbor_entry->netif == &g_netif && router.invalidation_timer)
+            info->flags |= XNET_IPV6_DEFAULT_ROUTE;
     }
     info->gateway.family = XNET_IPV4;
     memcpy(info->gateway.bytes, &netif_ip4_gw(&g_netif)->addr, 4);
     if (netif_ip4_gw(&g_netif)->addr) info->flags |= XNET_DEFAULT_ROUTE;
-    const ip_addr_t *server = dns_getserver(0);
-    if (server && !ip_addr_isany(server))
+    for (unsigned i = 0; i < 2; ++i)
     {
-        dns->server_count  = 1;
-        dns->servers[0]    = native_endpoint(server, 0).address;
-        info->flags       |= XNET_DNS_CONFIGURED;
+        const ip_addr_t *server = dns_getserver(i);
+        if (server && !ip_addr_isany(server))
+        {
+            dns->servers[dns->server_count++]  = native_endpoint(server, 0).address;
+            info->flags                       |= XNET_DNS_CONFIGURED;
+        }
     }
     UNLOCK_TCPIP_CORE();
     *count = n;
@@ -499,21 +602,34 @@ static int native_apply_dns(const XNetDnsConfig *config)
         return xj380_provider_set_dns_server(0);
     }
     if (config->method != XNET_DNS_MANUAL || !config->server_count) return -EINVAL;
-    if (config->server_count > 1) return -EOPNOTSUPP;
-    if (!native_ipv4_value(config->servers[0])) return -EAFNOSUPPORT;
-    uint32_t address;
-    memcpy(&address, config->servers[0].bytes, 4);
-    if (!address) return -EINVAL;
+    if (config->server_count > 2) return -EOPNOTSUPP;
+    ip_addr_t servers[2] = {};
+    for (unsigned i = 0; i < config->server_count; ++i)
+    {
+        XNetEndpoint endpoint = {};
+        endpoint.address      = config->servers[i];
+        u16_t ignored;
+        int   error = native_endpoint_ip(&endpoint, &servers[i], &ignored);
+        if (error) return error;
+        if (ip_addr_isany(&servers[i]) || ip_addr_ismulticast(&servers[i])) return -EINVAL;
+    }
     LOCK_TCPIP_CORE();
-    int result = xj380_provider_set_dns_server(address);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        g_dns_manual_servers[i] = servers[i];
+        dns_setserver(i, i < config->server_count ? &servers[i] : NULL);
+    }
+    g_dns_manual_count    = config->server_count;
+    g_dns_manual_override = true;
+    g_dns_manual_addr     = IP_IS_V4(&servers[0]) ? ip_2_ip4(&servers[0])->addr : 0;
     UNLOCK_TCPIP_CORE();
-    return result;
+    return 0;
 }
 
 static const XNetProvider native_provider = {sizeof(XNetProvider),
                                              XNET_ABI_VERSION,
-                                             XNET_CAP_IPV4 | XNET_CAP_TCP | XNET_CAP_UDP | XNET_CAP_DNS |
-                                                 XNET_CAP_TCP_NODELAY | XNET_CAP_TCP_KEEPALIVE |
+                                             XNET_CAP_IPV4 | XNET_CAP_IPV6 | XNET_CAP_TCP | XNET_CAP_UDP |
+                                                 XNET_CAP_DNS | XNET_CAP_TCP_NODELAY | XNET_CAP_TCP_KEEPALIVE |
                                                  XNET_CAP_UDP_BROADCAST | XNET_CAP_RUNTIME_CONFIG,
                                              native_open,
                                              native_close,

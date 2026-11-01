@@ -254,6 +254,33 @@ void dial_close(Dial &dial)
     dial.query = dial.socket = 0;
 }
 
+// Keep one alternate-family attempt inside the original overall deadline.
+// Literal addresses never fall back; certificate identity remains the hostname.
+static int dial_retry(Dial &dial, int error, uint64_t deadline)
+{
+    if (!dial.hostname || dial.resolve_family || (deadline && now_ms() >= deadline)) return error;
+    switch (error)
+    {
+    case -EAFNOSUPPORT:
+    case -ENETDOWN:
+    case -ENETUNREACH:
+    case -EHOSTUNREACH:
+    case -ECONNREFUSED:
+    case -ETIMEDOUT:
+    case -ECONNRESET:
+    case -ECONNABORTED:
+    case -EADDRNOTAVAIL: break;
+    default: return error;
+    }
+    uint32_t family = dial.peer.address.family == XNET_IPV6 ? XNET_IPV4 : XNET_IPV6;
+    dial_close(dial);
+    dial.peer             = {};
+    dial.resolve_family   = family;
+    dial.connect_deadline = 0;
+    dial.phase            = 0;
+    return 1;
+}
+
 int dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64_t deadline)
 {
     if (int error = cancelled(owner)) return error;
@@ -261,7 +288,7 @@ int dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64
     switch (dial.phase)
     {
     case 0:
-        if (xapi_NetParseAddress(host, &dial.peer.address) == 0)
+        if (!dial.hostname && xapi_NetParseAddress(host, &dial.peer.address) == 0)
         {
             dial.peer.port = port;
             dial.phase     = 2;
@@ -269,12 +296,14 @@ int dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64
         }
         else
         {
+            dial.hostname = true;
             uint64_t now = now_ms();
             if (deadline && now >= deadline) return -ETIMEDOUT;
             uint64_t remaining = deadline ? deadline - now : 5000;
             if (remaining > 0x7fffffffU) remaining = 0x7fffffffU;
             XNetResolveDesc desc = {
-                sizeof(desc), 1, host, 0, 0, port, 0, uint32_t(remaining ? remaining : 1), owner->cancel, {0, 0}
+                sizeof(desc),  1,     host, dial.resolve_family, 0, port, 0, uint32_t(remaining ? remaining : 1),
+                owner->cancel, {0, 0}
             };
             int result = int(xapi_NetResolveStart(&desc, &dial.query));
             if (result) return result;
@@ -298,14 +327,22 @@ int dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64
         };
         int result = int(xapi_NetOpen(&desc, &dial.socket));
         if (result == -EAGAIN) return 0;
-        if (result) return result;
+        if (result) return dial_retry(dial, result, deadline);
         dial.phase = 3;
         return 1;
     }
     case 3: {
+        if (dial.hostname && !dial.resolve_family)
+        {
+            uint64_t now = now_ms();
+            if (deadline && now >= deadline) return -ETIMEDOUT;
+            uint64_t slice = deadline ? (deadline - now) / 2 : 3000;
+            if (slice > 3000) slice = 3000;
+            dial.connect_deadline = now + (slice ? slice : 1);
+        }
         XNetIoOptions io     = {sizeof(io), 1, 0, 0, owner->cancel};
         int           result = int(xapi_NetConnect(dial.socket, &dial.peer, &io));
-        if (result && result != -EINPROGRESS) return result;
+        if (result && result != -EINPROGRESS) return dial_retry(dial, result, deadline);
         dial.phase = result ? 4 : 5;
         return 1;
     }
@@ -314,10 +351,15 @@ int dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64
         info.size           = sizeof(info);
         info.version        = 1;
         int result          = int(xapi_NetQuery(dial.socket, &info));
-        if (result) return result;
-        if (info.state == XNET_CONNECTING) return 0;
-        if (info.connection_result) return int(info.connection_result);
-        if (info.state != XNET_CONNECTED) return -ECONNABORTED;
+        if (result) return dial_retry(dial, result, deadline);
+        if (info.state == XNET_CONNECTING)
+        {
+            if (dial.connect_deadline && now_ms() >= dial.connect_deadline)
+                return dial_retry(dial, -ETIMEDOUT, deadline);
+            return 0;
+        }
+        if (info.connection_result) return dial_retry(dial, int(info.connection_result), deadline);
+        if (info.state != XNET_CONNECTED) return dial_retry(dial, -ECONNABORTED, deadline);
         dial.phase = 5;
         return 1;
     }

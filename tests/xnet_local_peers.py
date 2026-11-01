@@ -14,8 +14,9 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
 class LocalPeers:
-    def __init__(self, work):
+    def __init__(self, work, ipv6=False):
         self.work = work
+        self.ipv6 = ipv6
         self.stop = threading.Event()
         self.requests = []
         self.errors = []
@@ -51,7 +52,10 @@ class LocalPeers:
                     .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                     .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"),
                                   x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-                                  x509.IPAddress(ipaddress.ip_address("10.0.2.2"))]), critical=False)
+                                  x509.IPAddress(ipaddress.ip_address("10.0.2.2")),
+                                  x509.IPAddress(ipaddress.ip_address("::1")),
+                                  x509.IPAddress(ipaddress.ip_address("fd58:4a38::2")),
+                                  x509.DNSName("v6.test"), x509.DNSName("fallback.test")]), critical=False)
                     .sign(signer, hashes.SHA256()))
             pem = work / (kind + ".pem")
             pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
@@ -64,8 +68,8 @@ class LocalPeers:
         self._listen("drop", None)
 
     def _listen(self, kind, context):
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
+        listener = socket.socket(socket.AF_INET6 if self.ipv6 else socket.AF_INET)
+        listener.bind(("::1" if self.ipv6 else "127.0.0.1", 0))
         listener.listen(32)
         listener.settimeout(0.2)
         self.listeners.append(listener)

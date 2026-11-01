@@ -72,12 +72,14 @@ static void wait_ready()
 static void check_static()
 {
     auto                 info = runtime();
-    XNetInterfaceAddress address;
+    XNetInterfaceAddress address = {}, addresses[XNET_MAX_INTERFACE_ADDRESSES];
     uint32_t             count;
-    XNetResult           result = xapi_NetGetInterfaceAddresses(0, &address, 1, &count);
+    XNetResult           result = xapi_NetGetInterfaceAddresses(0, addresses, XNET_MAX_INTERFACE_ADDRESSES, &count);
+    for (uint32_t i = 0; !result && i < count; ++i)
+        if (addresses[i].address.family == XNET_IPV4) address = addresses[i];
     check("restored-static-address",
-          !result && count == 1 && address.address.bytes[0] == 10 && address.address.bytes[3] == 42 &&
-              address.prefix_bits == 24 && info.ipv4_method == XNET_CONFIG_STATIC,
+          !result && address.address.family == XNET_IPV4 && address.address.bytes[0] == 10 &&
+              address.address.bytes[3] == 42 && address.prefix_bits == 24 && info.ipv4_method == XNET_CONFIG_STATIC,
           result);
     XNetDnsConfig dns = {};
     dns.size          = sizeof(dns);

@@ -6,27 +6,60 @@
 
 ## 当前实现
 
-- IPv4 TCP 客户端、监听、接受连接、半关闭，以及 UDP 数据报。
-- 原生地址解析/格式化，包括 IPv6 值类型；当前后端关闭 IPv6，打开 IPv6
-  连接返回 `-EAFNOSUPPORT`，能力查询不会声明 IPv6 可用。
+- IPv4/IPv6 TCP 客户端、监听、接受连接、半关闭，以及 UDP 数据报。
+- IPv6 链路本地地址、DAD、SLAAC、邻居发现、路由通告及默认路由；双栈和纯 IPv6 网络。
+- 原生地址解析/格式化、数字作用域、IPv6 独立 socket 和本地回环。
 - 进程/映像所属的独立句柄、版本化参数、部分收发、有界等待和一次性取消。
-- 异步 DNS 查询，当前返回一个 IPv4 候选；结果不是完整 DNS 记录集，不提供 TTL。
+- 异步 A/AAAA 查询，当前返回一个 IPv4 或 IPv6 候选；结果不是完整 DNS 记录集，不提供 TTL。
 - 单个逻辑接口（ID 1）、接口信息、地址/前缀、DNS、运行时配置和状态订阅。
 - TCP NODELAY、默认 keepalive 开关、UDP 广播开关。调整 keepalive 时间参数
-  当前返回 `-EOPNOTSUPP`；组播、raw socket、多接口选择、IPv6 传输尚未实现。
+  当前返回 `-EOPNOTSUPP`；用户态组播订阅、raw socket、多接口选择尚未实现。
 - 用户态 TLS 1.2/1.3 客户端：独立会话句柄、强制证书验证、部分收发、关闭通知、
   有界等待和取消，可承载 HTTP 以外的 TCP 应用协议。
 - 流式 HTTP/HTTPS 1.0/1.1 客户端：二进制请求体、状态和重复响应头、Content-Length、
   chunked、关闭定界、有限重定向和响应大小限制。
 - 默认逻辑接口的 IPv4/DNS 启动配置、双快照校验和回退、修订冲突检查、CS 授权保存与重载。
 
-IPv6 传输、多接口持久策略、TLS 服务端、HTTP/2、WebSocket 和流式上传留待后续阶段。
+IPv6 静态地址/路由管理、DHCPv6、多接口持久策略、TLS 服务端、HTTP/2、WebSocket 和流式上传留待后续阶段。
 现有 `xapi_httpGet` 和 POSIX 调用继续保留。新 API 与 POSIX 共享同一个 netserver/lwIP
 后端，原有 `socket_provider_t` 布局不变；原生 provider 使用独立版本化注册入口。
 通用内核服务位于 OpenXJ380，当前原生 provider 由父项目的 netserver 提供；
 独立 OpenXJ380 的旧 netserver 尚不注册原生 provider，能力查询会如实返回不可用。
 TLS/HTTP 实现与 Mbed TLS 构建集成目前属于父项目；同步公开头文件不代表独立
 OpenXJ380 已经获得该可选用户态库。
+
+## IPv6 网络行为
+
+`XNET_CAP_IPV6` 表示后端支持 IPv6 传输。将 Open 描述符的 family 设为 `XNET_IPV6`，
+其余连接、监听、收发、等待和取消接口与 IPv4 相同；不需要另一套 socket 函数。
+IPv6 socket 只接受 IPv6 地址，不隐式接收 IPv4；IPv4-mapped IPv6 地址返回
+`-EAFNOSUPPORT`。`::1` 支持本地回环，绑定 `::` 表示监听所有本地 IPv6 地址。
+
+系统自动生成链路本地地址，通过 DAD 后才枚举为有效地址；从 RA 的 /64 前缀生成
+SLAAC 地址，并学习默认路由。地址枚举包含 IPv4、IPv6 链路本地和 SLAAC 地址，
+最多 `XNET_MAX_INTERFACE_ADDRESSES` 项，不应假定结果只有一个。已弃用但仍有效的
+IPv6 地址仍会枚举；失效或 DAD 未通过的地址不会枚举。
+
+| InterfaceInfo 标志 | 含义 |
+| --- | --- |
+| ADDRESS_READY / IPV4_ADDRESS_READY | 原有 IPv4 地址就绪语义 |
+| IPV6_ADDRESS_READY | 至少一个有效 IPv6 地址，可能只有链路本地地址 |
+| IPV6_GLOBAL_READY | 存在有效的非链路本地 IPv6 地址，含 ULA |
+| IPV6_DEFAULT_ROUTE | 收到的 IPv6 默认路由仍有效 |
+
+原有 DEFAULT_ROUTE 和 gateway 继续报告 IPv4 网关，保留 ABI 及既有调用语义。
+地址或上述标志变化会推进接口 generation 并通知 Watch。这些状态不证明互联网可达。
+IPv4 DHCP 无租约不阻止 IPv6；ApplyInterfaceConfig 继续只管理 IPv4，不重置 IPv6。
+
+数字 scope_id 对应逻辑接口：当前仅 1 有效，链路本地地址省略作用域时选择默认接口。
+`fe80::1%1` 可以用于 ParseAddress、ResolveStart 和 TLS host；其他非零编号返回 ENODEV。
+给全局地址附加作用域返回 EINVAL。值类型解析仍可表示其他编号，实际使用时才检查网卡。
+TLS 证书身份与 SNI、HTTP Host 不携带本地作用域。
+
+IPv6 的 ICMPv6/NDP/MLD 由 lwIP 处理，E1000 接收所需多播帧；未向应用开放组播订阅。
+IPv6 发送分片及重组均关闭。UDP 上限按该族 MTU 减去 IP/UDP 头计算：以太网
+MTU=1500 时 IPv4 是 1472 字节、IPv6 是 1452 字节；IPv6 也遵守 RA 学到的 MTU。
+超限原子返回 EMSGSIZE。TCP 按栈的 MSS/路径 MTU 处理流数据。
 
 ## ABI 和对象归属
 
@@ -109,6 +142,12 @@ interface_id、任务 total_timeout_ms 和 cancel。总超时必须是正数，�
 结果在任务关闭前稳定，可重复读取。NULL 数组与 capacity=0 仅查询 required；容量
 不足返回 ENOBUFS 并写出 required。调用方提供结果缓冲区，无须跨 ABI 释放分配块。
 
+family=IPv4 查询 A，family=IPv6 查询 AAAA；family=0 在 IPv4 已就绪时优先 IPv4，
+否则优先 IPv6，并在没有对应类型记录时尝试另一类型。原生解析仍只返回一个候选。
+TLS/HTTP 对主机名的首个 TCP 候选失败时，会显式解析并尝试另一地址族一次；首个
+连接最多使用 3 秒或剩余总期限的一半，所有尝试共用原有总期限和取消对象。
+这是顺序回退，不是完整候选列表或并行连接竞速；数值地址不执行地址族回退。
+
 数值 IP 直接形成结果，不产生 DNS 流量。任务关闭、取消或超时会释放其所有者引用；
 尚未回调的 lwIP 查询保留独立回调引用，迟到回调不会访问已释放的调用栈或任务对象。
 现有 POSIX 解析路径也复用这一生命周期修正。
@@ -121,8 +160,12 @@ InterfaceInfo 分别报告 LINK_UP、STACK_READY、ADDRESS_READY、DEFAULT_ROUTE
 DNS_CONFIGURED。connectivity 保持 UNKNOWN；这些标志不证明互联网可达。
 
 ApplyInterfaceConfig 支持 DHCP 与静态 IPv4（地址、前缀和网关）；静态无网关时用
-family=IPv4、全零字节的网关地址。ApplyDnsConfig 支持一个手动 IPv4 DNS 服务器，
-或在 DHCP 配置下选择 AUTO；自动 DNS 会重启 DHCP，取得新的 DNS 配置。
+family=IPv4、全零字节的网关地址。ApplyDnsConfig 支持一到两个手动 IPv4/IPv6
+单播 DNS 服务器，或在 DHCP 策略下选择 AUTO。AUTO 重启 DHCP 并发送 IPv6 路由
+请求，允许从 DHCPv4 或 RA RDNSS 学习服务器；纯 IPv6 网络不要求取得 IPv4 租约。
+原有默认手动 DNS 223.5.5.5 保留；纯 IPv6 安装应选择 AUTO 或手动 IPv6 DNS。
+当前 vendored lwIP 的 RDNSS 能新增服务器并处理显式零 lifetime 的移除，但尚未
+完整计时正 lifetime 到期；需要严格过期管理的部署应使用手动 DNS。
 Apply 成功表示配置操作已接受，不代表已经取得租约或恢复全部连接；失败后应重新
 读取实际状态。Apply 只改变运行状态；持久配置通过独立的保存/重载接口管理。
 
@@ -157,8 +200,8 @@ Save 接受并忽略此诊断位。
 DHCP 策略要求地址、网关、前缀全部清零；不能把本次租约地址写成固定配置。
 静态策略要求有效单播 IPv4、1..32 的前缀以及全零或同一子网的有效网关；拒绝
 环回接口地址、网络/广播主机地址和自身网关。/31 按双端点地址处理；/32 可无网关。
-手动 DNS 只支持一个有效 IPv4 单播地址，未使用的地址项清零；自动 DNS 只与 DHCP
-组合，server_count 及地址项为零。全体字段在任何运行状态变动前完整验证。
+手动 DNS 支持一到两个有效 IPv4/IPv6 单播地址，未使用的地址项清零；链路本地
+IPv6 DNS 可指定作用域 1。自动 DNS 只与 DHCP 策略组合，server_count 及地址项为零。全体字段在任何运行状态变动前完整验证。
 
 普通 Save 要求 revision 与当前有效快照一致，冲突返回 ESTALE；应用应重新读取后
 重新决定修改。不要自动重试覆盖。`XNET_CONFIG_ANY_REVISION` 是 CS 调用者显式替换
@@ -171,6 +214,8 @@ DHCP 策略要求地址、网关、前缀全部清零；不能把本次租约地
 
 每次只覆盖另一槽，先使提交标记失效，再写包含 CRC32 的完整文本，最后提交标记并
 执行文件系统同步、关闭与回读校验。记录最长 1023 字节，采用固定字段顺序和格式；
+单个 IPv4 DNS 继续写入 xnet-1；IPv6 或双 DNS 写入 xnet-2，新增 server_count/server2，
+旧 xnet-1 记录继续可读。新格式中的 DNS 地址使用公开地址编解码器的规范格式。
 重复/未知字段、非法地址、校验不符、缺失提交标记或尾部多余数据均无效。较新槽损坏
 而旧槽有效时返回旧策略并设置 RECOVERED；两槽都无效返回 EBADMSG。显式 I/O、
 内存、命名空间错误不会被当作“文件不存在”。服务拒绝符号链接和非常规节点。
@@ -275,8 +320,11 @@ HttpRequestStart 接受 XHttpRequestDesc：URL、方法（NULL 为 GET）、额�
 当前不提供上传流、
 代理隧道、协议升级、自动解压、Cookie 存储、身份验证协商或连接池。
 
-URL 最多 4095 字节，接受 http/https、显式端口及 IPv6 方括号值；当前实际 IPv6
-传输仍由 XNet 返回 EAFNOSUPPORT。不接受用户信息、空白、反斜杠或非 ASCII URL；
+URL 最多 4095 字节，接受 http/https、显式端口及 IPv6 方括号地址，例如
+`https://[2001:db8::1]/`。本地扩展允许 `[fe80::1%1]`，直接使用数字作用域，
+不执行旧 `%25` 作用域转义解码；它不是通用 URI 交换格式。作用域仅供本机选网卡，
+不进入 HTTP Host 或 TLS 身份；参见 [RFC 9844 的本地作用域规则](https://www.rfc-editor.org/rfc/rfc9844.html#section-6)。
+不接受用户信息、空白、反斜杠或非 ASCII URL；
 调用方应先编码路径与国际化域名。片段不发送到服务端。
 
 SDK 生成 Host、Connection: close 和 Content-Length，不允许额外请求头覆盖
@@ -370,6 +418,7 @@ ninja -f build.ninja all
 python3 tests/run_xnet_qemu.py
 python3 tests/run_xnet_config_qemu.py
 python3 tests/run_xhttp_qemu.py
+python3 tests/run_xnet_ipv6_qemu.py
 ```
 
 主机测试执行真实内核服务和 SDK，覆盖地址值、连接成功/失败/超时、部分收发、
@@ -386,7 +435,9 @@ Mbed TLS 源码与同一配置，启用 ASan/UBSan，使用真实 loopback socke
 QEMU 脚本克隆当前普通 FAT XJ380.img，将新内核、模块和用户态探针放进副本，
 只连接本机 TCP/UDP 或 HTTP/TLS 服务器。HTTP 测试仅在副本中安装临时 CA 和代表性
 测试应用。脚本不修改原镜像、不访问互联网，不宣称完整 GUI 交互或干净关机回归。
-需要运行工具能够创建本机 socket。
+需要运行工具能够创建本机 socket。IPv6 脚本另需 unshare/ip/mount，使用独立用户和网络
+及私有挂载命名空间运行 DNS 的固定 53 端口，并仅在该空间中挂载临时 resolv.conf，
+使 libslirp 能向 guest 通告本地 IPv6 DNS；无需 sudo，不修改宿主文件或网络设置。
 
 ## 本次验证记录
 
@@ -421,3 +472,24 @@ QEMU 脚本克隆当前普通 FAT XJ380.img，将新内核、模块和用户态�
   内核回收；结果为 `/tmp/xj380-xhttp-qemu-cy11_fs6/result.json`。这些测试使用主机
   monitor 停止，不是干净关机或断电测试；持久化 QEMU 证据覆盖 FAT，ext4 同步路径
   的新增逻辑由主机故障适配器验证。
+
+- IPv6 阶段全量 `ninja -f build.ninja all -j4` 通过，21 项网络及关联主机测试通过。
+  DNS 回调测试使用真实 lwIP 地址/作用域类型，新增纯 IPv6 优先、数字作用域、
+  不支持的 mapped 地址及迟到回调；接口缓存覆盖 5 个地址和短缓冲区/订阅。
+  持久存储包含独立 Python/zlib 的 xnet-2 IPv6 向量；TLS 主机测试在 IPv4、IPv6
+  回环上分别执行同一套 TLS 1.2/1.3、安全失败及 HTTP 测试，并检查另一地址族回退。
+- IPv6 阶段四 CPU TCG QEMU 的双栈、纯 IPv6、纯 IPv6 配置恢复三次冷启动分别
+  通过 49/51/53 项检查，共 153 项：SLAAC/RA、链路本地作用域、独立 `::1` 回环、
+  TCP 监听/接受/二进制流、UDP 空包/截断/MTU/族隔离、IPv6 DNS/AAAA、RDNSS、
+  IPv6 IP SAN 和域名证书校验、HTTP chunked/重定向、连接回退、双 DNS 保存与恢复。
+  本地服务观察到 12 次 TCP/UDP 回显、15 次 HTTP 请求；结果与网络抓包保存在
+  `/tmp/xj380-ipv6-qemu-naa8z7g8/result.json` 所在目录。测试网络/挂载均与宿主隔离。
+- IPv6 阶段原有 IPv4 XNet 的 35 项和 TLS/HTTP/应用的 97 项 QEMU 回归通过，
+  结果分别为 `/tmp/xj380-xnet-qemu-lhgs2jlf/result.json`、
+  `/tmp/xj380-xhttp-qemu-4_pj4j3h/result.json`。持久策略的六次冷启动、99 项检查
+  同样通过，结果为 `/tmp/xj380-xnet-config-qemu-tcy0svru/result.json`。
+  上述 QEMU 测试仍通过主机 monitor 停止，不表示干净关机或断电验证。
+- 扩展运行 28 项 `test_gen_ninja` 检查时有 27 项通过，一项既有图形初始化测试
+  `test_product_input_is_initialized_synchronously_before_graphics_worker` 失败。
+  它从 `dlmain` 后查找 `fbc_addr = fbc`，但当前 HEAD 已将初始化放在此前的
+  `graphics_start`；本次未修改图形代码或该测试。网络相关的 21 项测试全部通过。

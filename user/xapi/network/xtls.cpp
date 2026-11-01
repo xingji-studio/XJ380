@@ -307,6 +307,17 @@ extern "C" XNetResult xapi_TlsConnectStart(const XTlsConnectDesc *desc, XTlsHand
     error         = copy_string(desc->host, 254, &tls->host);
     if (!error) error = copy_string(desc->server_name ? desc->server_name : desc->host, 254, &tls->name);
     if (!error && (!valid_host(tls->host) || !valid_host(tls->name))) error = -EINVAL;
+    if (!error)
+    {
+        XNetAddress identity;
+        if (!xapi_NetParseAddress(tls->name, &identity) && identity.family == XNET_IPV6)
+        {
+            // A scope selects the local NIC; it is not a certificate identity
+            // and must never be sent to the remote endpoint in TLS SNI.
+            char *zone = strchr(tls->name, '%');
+            if (zone) *zone = 0;
+        }
+    }
     if (!error && desc->ca_file) error = copy_string(desc->ca_file, 4096, &tls->ca_file);
     if (!error && desc->ca_data)
     {

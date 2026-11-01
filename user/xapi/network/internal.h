@@ -62,7 +62,9 @@ struct Dial
 {
     XNetHandle   query, socket;
     XNetEndpoint peer;
-    uint32_t     phase;
+    uint32_t     phase, resolve_family;
+    uint64_t     connect_deadline;
+    bool         hostname;
 };
 int        dial_step(Object *owner, Dial &dial, const char *host, uint16_t port, uint64_t deadline);
 void       dial_close(Dial &dial);

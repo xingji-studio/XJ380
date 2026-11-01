@@ -190,6 +190,14 @@ int main()
         sentinel.revision        = 987;
         assert(xnet_settings_read(&sentinel) == -EBADMSG && sentinel.revision == 987);
     }
+    reset();
+    put(slot0, valid_v6);
+    auto external_v6 = read_config();
+    assert(external_v6.dns.server_count == 2 && external_v6.dns.servers[0].scope_id == 1 &&
+           external_v6.dns.servers[1].family == XNET_IPV6);
+    assert(!xnet_settings_save(external_v6));
+    auto external_roundtrip = read_config();
+    assert(!std::memcmp(&external_roundtrip.dns, &external_v6.dns, sizeof(external_v6.dns)));
     // A disabled snapshot is a durable tombstone, including after corruption
     // of an older enabled slot. The store does not silently revive networking.
     files        = baseline;
@@ -310,6 +318,30 @@ int main()
     valid.ipv4.gateway.bytes[3] = 1;
     valid.ipv4.interface_id     = 2;
     assert(xnet_settings_validate(valid) == -ENODEV);
+    // Extended records round-trip two DNS servers and scoped IPv6 values.
+    valid                          = read_config();
+    valid.dns.server_count         = 2;
+    valid.dns.servers[0]           = {};
+    valid.dns.servers[0].family    = XNET_IPV6;
+    valid.dns.servers[0].bytes[0]  = 0xfe;
+    valid.dns.servers[0].bytes[1]  = 0x80;
+    valid.dns.servers[0].bytes[15] = 0x53;
+    valid.dns.servers[0].scope_id  = 1;
+    valid.dns.servers[1]           = first.dns.servers[0];
+    assert(!xnet_settings_save(valid));
+    auto dual_dns = read_config();
+    assert(dual_dns.revision == valid.revision + 1 && !std::memcmp(&dual_dns.dns, &valid.dns, sizeof(valid.dns)));
+    assert(files[slot1].data.find("format=xnet-2\n") != std::string::npos);
+    auto bad_dns                    = dual_dns;
+    bad_dns.dns.servers[0].scope_id = 2;
+    assert(xnet_settings_validate(bad_dns) == -EINVAL);
+    bad_dns                         = dual_dns;
+    bad_dns.dns.servers[0].bytes[0] = 0xff;
+    assert(xnet_settings_validate(bad_dns) == -EINVAL);
+    dual_dns.dns.server_count = 1;
+    dual_dns.dns.servers[1]   = {};
+    assert(!xnet_settings_save(dual_dns));
+    assert(read_config().dns.servers[0].scope_id == 1);
     reset();
     create_fail = true;
     assert(xnet_settings_save(first) == -ENOSPC);

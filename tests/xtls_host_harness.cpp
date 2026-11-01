@@ -14,6 +14,7 @@
 #include <mbedtls/x509_crt.h>
 #include <memory>
 #include <mutex>
+#include <net/xnet_address.h>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -23,6 +24,8 @@
 #include <xhttp.h>
 #include <xnet_dns.h>
 #include <xnet_runtime.h>
+static bool     ipv6;
+static unsigned alternate_queries;
 
 static std::atomic<bool>     entropy_failure(false), invalid_clock(false), block_send(false);
 static std::atomic<unsigned> receiving(0);
@@ -91,15 +94,7 @@ static bool empty()
 }
 extern "C" XNetResult xapi_NetParseAddress(const char *text, XNetAddress *out)
 {
-    XNetAddress address = {};
-    if (inet_pton(AF_INET, text, address.bytes) == 1)
-        address.family = XNET_IPV4;
-    else if (inet_pton(AF_INET6, text, address.bytes) == 1)
-        address.family = XNET_IPV6;
-    else
-        return -EINVAL;
-    *out = address;
-    return 0;
+    return xnet_address::parse(text, out);
 }
 extern "C" XNetResult xapi_NetCreateCancel(XNetHandle *out)
 {
@@ -119,9 +114,9 @@ extern "C" XNetResult xapi_NetClose(XNetHandle h)
 }
 extern "C" XNetResult xapi_NetOpen(const XNetOpenDesc *desc, XNetHandle *out)
 {
-    if (desc->family != XNET_IPV4) return -EAFNOSUPPORT;
+    if (desc->family != XNET_IPV4 && desc->family != XNET_IPV6) return -EAFNOSUPPORT;
     auto n = std::make_shared<Native>(2);
-    n->fd  = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    n->fd  = socket(desc->family == XNET_IPV6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (n->fd < 0) return -errno;
     return add(n, out);
 }
@@ -129,13 +124,28 @@ extern "C" XNetResult xapi_NetConnect(XNetHandle h, const XNetEndpoint *peer, co
 {
     auto n = get(h);
     if (!n) return -EBADF;
-    if (peer->address.family != XNET_IPV4 || peer->address.bytes[0] != 127) return -EACCES;
-    sockaddr_in address = {};
-    address.sin_family  = AF_INET;
-    address.sin_port    = htons(peer->port);
-    std::memcpy(&address.sin_addr, peer->address.bytes, 4);
+    sockaddr_storage storage = {};
+    socklen_t        bytes;
+    if (peer->address.family == XNET_IPV6)
+    {
+        if (std::memcmp(peer->address.bytes, &in6addr_loopback, 16)) return -EACCES;
+        auto *address        = reinterpret_cast<sockaddr_in6 *>(&storage);
+        address->sin6_family = AF_INET6;
+        address->sin6_port   = htons(peer->port);
+        std::memcpy(&address->sin6_addr, peer->address.bytes, 16);
+        bytes = sizeof(*address);
+    }
+    else
+    {
+        if (peer->address.family != XNET_IPV4 || peer->address.bytes[0] != 127) return -EACCES;
+        auto *address       = reinterpret_cast<sockaddr_in *>(&storage);
+        address->sin_family = AF_INET;
+        address->sin_port   = htons(peer->port);
+        std::memcpy(&address->sin_addr, peer->address.bytes, 4);
+        bytes = sizeof(*address);
+    }
     n->peer    = *peer;
-    int result = connect(n->fd, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+    int result = connect(n->fd, reinterpret_cast<sockaddr *>(&storage), bytes);
     if (result == 0)
     {
         n->state = XNET_CONNECTED;
@@ -178,6 +188,11 @@ extern "C" XNetResult xapi_NetResolveStart(const XNetResolveDesc *desc, XNetHand
     n->peer.address.bytes[0] = 127;
     n->peer.address.bytes[3] = 1;
     n->peer.port             = desc->port;
+    if (desc->family == XNET_IPV6)
+    {
+        ++alternate_queries;
+        assert(!xapi_NetParseAddress("::1", &n->peer.address));
+    }
     return add(n, out);
 }
 extern "C" XNetResult xapi_NetResolveGetResult(XNetHandle h, XNetEndpoint *out, uint32_t, uint32_t *required)
@@ -313,7 +328,8 @@ static std::string tls_read(XTlsHandle h, XNetResult *last = nullptr)
 }
 static XHttpHandle http_start(const char *path, int port, bool secure = true, const std::string &body = "")
 {
-    std::string      url  = std::string(secure ? "https" : "http") + "://127.0.0.1:" + std::to_string(port) + path;
+    std::string url =
+        std::string(secure ? "https" : "http") + (ipv6 ? "://[::1]:" : "://127.0.0.1:") + std::to_string(port) + path;
     XHttpRequestDesc desc = {};
     desc.size             = sizeof(desc);
     desc.version          = 1;
@@ -344,7 +360,8 @@ static std::string http_read(XHttpHandle h, XNetResult *last = nullptr)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 9);
+    assert(argc == 10);
+    ipv6       = std::atoi(argv[9]);
     FILE *file = std::fopen(argv[1], "rb");
     assert(file);
     char   bytes[4096];
@@ -504,5 +521,6 @@ int main(int argc, char **argv)
     int      clock_error = 0;
     assert(!xapi_tls_verify_time(&clock_error, &crt, 0, &flags));
     assert(flags == MBEDTLS_X509_BADCERT_CN_MISMATCH && !clock_error);
+    if (ipv6) assert(alternate_queries >= 10);
     std::puts("TLS 1.2/1.3, certificate rejection, entropy, time, truncation, concurrency and HTTP: PASS");
 }

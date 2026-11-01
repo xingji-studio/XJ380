@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <net/xnet_address.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,12 +39,7 @@ extern "C" uint64_t enter_syscall(uint64_t nr, uint64_t, uint64_t, uint64_t, uin
 }
 extern "C" XNetResult xapi_NetParseAddress(const char *text, XNetAddress *address)
 {
-    if (!text || !text[0] || (text[0] < '0' || text[0] > '9')) return -EINVAL;
-    *address          = {};
-    address->family   = XNET_IPV4;
-    address->bytes[0] = 127;
-    address->bytes[3] = 1;
-    return 0;
+    return xnet_address::parse(text, address);
 }
 extern "C" XNetResult xapi_NetCreateCancel(XNetHandle *out)
 {

@@ -49,7 +49,7 @@ extern "C" int main(int, char **, char **)
     check("backend-ready", caps.backend_present && (interface.flags & XNET_ADDRESS_READY));
     check("ipv4-capabilities", (caps.features & (XNET_CAP_TCP | XNET_CAP_UDP | XNET_CAP_IPV4)) ==
                                        (XNET_CAP_TCP | XNET_CAP_UDP | XNET_CAP_IPV4) &&
-                                   !(caps.features & XNET_CAP_IPV6));
+                                   (caps.features & XNET_CAP_IPV6));
     XNetIoOptions io   = {sizeof(io), 1, 5000, 0, 0};
     XNetOpenDesc  desc = {
         sizeof(desc), 1, XNET_IPV4, XNET_TCP, 0, 0, {0, 0}
@@ -132,8 +132,11 @@ extern "C" int main(int, char **, char **)
     check("watch-no-spurious-change", result == -EAGAIN, result);
     XNetInterfaceAddress address = {};
     uint32_t address_count = 0;
-    result = xapi_NetGetInterfaceAddresses(0, &address, 1, &address_count);
-    check("interface-address", !result && address_count == 1, result);
+    XNetInterfaceAddress addresses[XNET_MAX_INTERFACE_ADDRESSES];
+    result = xapi_NetGetInterfaceAddresses(0, addresses, XNET_MAX_INTERFACE_ADDRESSES, &address_count);
+    for (uint32_t i = 0; !result && i < address_count; ++i)
+        if (addresses[i].address.family == XNET_IPV4) address = addresses[i];
+    check("interface-address", !result && address.address.family == XNET_IPV4, result);
     XNetInterfaceConfig config = {};
     config.size = sizeof(config);
     config.version = 1;

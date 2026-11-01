@@ -287,7 +287,12 @@ int build_request(Http *http)
     writer.append(http->url.path);
     writer.append(" HTTP/1.1\r\nHost: ");
     if (http->url.ipv6) writer.append("[");
-    writer.append(http->url.host);
+    char host[sizeof(http->url.host)];
+    memcpy(host, http->url.host, sizeof(host));
+    // The zone is local routing metadata, never part of the wire authority.
+    char *zone = strchr(host, '%');
+    if (zone) *zone = 0;
+    writer.append(host);
     if (http->url.ipv6) writer.append("]");
     if (http->url.port != (http->url.secure ? 443 : 80))
     {

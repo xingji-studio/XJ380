@@ -49,17 +49,20 @@ class XTlsTests(unittest.TestCase):
             binary = work / "tls-test"
             subprocess.run(["g++", "-no-pie", "-pthread", "-fsanitize=address,undefined", *map(str, objects),
                             "-o", str(binary)], check=True, timeout=90)
-            peers = LocalPeers(work)
-            try:
-                subprocess.run([str(binary), str(work / "ca.pem"),
-                                *[str(peers.ports[k]) for k in ("trusted", "tls12", "expired", "future", "untrusted", "plain", "drop")]],
-                               check=True, timeout=90, env={**os.environ,
-                               "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
-                               "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
-                self.assertFalse(peers.errors)
-                self.assertGreaterEqual(len(peers.requests), 20)
-            finally:
-                peers.close()
+            for ipv6 in (False, True):
+                with self.subTest(ipv6=ipv6):
+                    peers = LocalPeers(work, ipv6=ipv6)
+                    try:
+                        subprocess.run([str(binary), str(work / "ca.pem"),
+                                        *[str(peers.ports[k]) for k in ("trusted", "tls12", "expired", "future", "untrusted", "plain", "drop")],
+                                        str(int(ipv6))], check=True, timeout=90, env={**os.environ,
+                                       "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+                                       "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
+                        self.assertFalse(peers.errors)
+                        self.assertGreaterEqual(len(peers.requests), 20)
+                    finally:
+                        peers.close()
+
 
 
 if __name__ == "__main__":

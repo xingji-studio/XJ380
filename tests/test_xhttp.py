@@ -16,6 +16,8 @@ def prepare_sdk(work):
         path.write_bytes((ROOT / "user/xapi/include" / name).read_bytes())
     for name, standard in (("errno.h", "cerrno"), ("stdlib.h", "cstdlib"), ("string.h", "cstring"), ("time.h", "ctime")):
         (work / "include" / name).write_text(f'#pragma once\n#include <{standard}>\n')
+    (work / "include/net").mkdir()
+    (work / "include/net/xnet_address.h").write_bytes((ROOT / "include/net/xnet_address.h").read_bytes())
     (work / "include/libsys.h").write_text('''#pragma once
 #include <stdint.h>
 #define SYS_READ 0

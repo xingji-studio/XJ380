@@ -296,52 +296,25 @@ static int netcfg_write_text_file(const char *path, const char *text)
     return wrote == expected ? 0 : -1;
 }
 
-static bool netcfg_text_contains(const char *text, const char *needle)
+static int netcfg_apply_dns_value(const char *value, const char *second = NULL)
 {
-    if (text == NULL || needle == NULL || needle[0] == '\0') {
-        return false;
-    }
-    return strstr(text, needle) != NULL;
-}
-
-static int netcfg_apply_dns_value(const char *value)
-{
-    static char dns_path[] = "/run/dns/server";
-
-    if (value == NULL || value[0] == '\0') {
-        return -1;
-    }
-
-    const char *resolved = netcfg_resolve_dns_alias(value);
-    char        dns_text[64];
-    snprintf(dns_text, sizeof(dns_text), "%s\n", resolved);
-
+    if (!value || !value[0]) return -EINVAL;
+    XNetDnsConfig config   = {sizeof(config), 1, 1, XNET_DNS_MANUAL, second ? 2U : 1U, 0, {}};
+    const char   *resolved = netcfg_resolve_dns_alias(value);
+    if (!strcmp(resolved, "auto") || !strcmp(resolved, "dhcp"))
     {
-        char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "netcfg: apply dns value=%s resolved=%s\n", value, resolved);
-        netcfg_log_serial(logbuf);
+        if (second) return -EINVAL;
+        config.method       = XNET_DNS_AUTO;
+        config.server_count = 0;
     }
-
-    if (netcfg_write_text_file(dns_path, dns_text) < 0) {
-        netcfg_log_serial((char *)"netcfg: dns write failed\n");
-        return -1;
+    else
+    {
+        if (xapi_NetParseAddress(resolved, &config.servers[0])) return -EINVAL;
+        if (second && xapi_NetParseAddress(netcfg_resolve_dns_alias(second), &config.servers[1])) return -EINVAL;
     }
-
-    char verify[128];
-    memset(verify, 0, sizeof(verify));
-    if (netcfg_read_text_file(dns_path, verify, sizeof(verify)) <= 0) {
-        netcfg_log_serial((char *)"netcfg: dns verify read failed\n");
-        return -1;
-    }
-
-    if ((strcmp(resolved, "auto") == 0 || strcmp(resolved, "dhcp") == 0)) {
-        return 0;
-    }
-    if (!netcfg_text_contains(verify, resolved)) {
-        netcfg_log_serial((char *)"netcfg: dns verify mismatch\n");
-        return -1;
-    }
-    return 0;
+    int permission = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+    if (permission) return permission < 0 ? permission : -EACCES;
+    return int(xapi_NetApplyDnsConfig(&config));
 }
 
 static void netcfg_saved_status(void)
@@ -389,14 +362,21 @@ static XNetResult netcfg_save_live(void)
     saved.ipv4  = {sizeof(XNetInterfaceConfig), 1, 1, info.ipv4_method, {}, {}, 0, 0};
     if (info.ipv4_method == XNET_CONFIG_STATIC)
     {
-        XNetInterfaceAddress address;
+        XNetInterfaceAddress addresses[XNET_MAX_INTERFACE_ADDRESSES];
         uint32_t             count;
-        result = xapi_NetGetInterfaceAddresses(0, &address, 1, &count);
+        result = xapi_NetGetInterfaceAddresses(0, addresses, XNET_MAX_INTERFACE_ADDRESSES, &count);
         if (result) return result;
-        if (count != 1) return -EADDRNOTAVAIL;
-        saved.ipv4.address     = address.address;
-        saved.ipv4.prefix_bits = address.prefix_bits;
-        saved.ipv4.gateway     = info.gateway;
+        bool found = false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (addresses[i].address.family != XNET_IPV4) continue;
+            saved.ipv4.address     = addresses[i].address;
+            saved.ipv4.prefix_bits = addresses[i].prefix_bits;
+            found                  = true;
+            break;
+        }
+        if (!found) return -EADDRNOTAVAIL;
+        saved.ipv4.gateway = info.gateway;
     }
     saved.dns         = {};
     saved.dns.size    = sizeof(saved.dns);
@@ -467,6 +447,22 @@ static void netcfg_refresh_status(void)
         }
     }
 
+    XNetDnsConfig dns = {};
+    dns.size          = sizeof(dns);
+    dns.version       = 1;
+    if (!xapi_NetGetDnsConfig(&dns))
+    {
+        for (uint32_t i = 0; i < dns.server_count; ++i)
+        {
+            char address[80], line[110];
+            if (!xapi_NetFormatAddress(&dns.servers[i], address, sizeof(address)))
+            {
+                snprintf(line, sizeof(line), "DNS %u: %s", i + 1, address);
+                netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, line,
+                                           NETCFG_COLOR_TEXT);
+            }
+        }
+    }
     netcfg_saved_status();
     g_status_scroll_top = 0;
     netcfg_clamp_status_scroll();
@@ -503,7 +499,7 @@ static void netcfg_render_window(void)
     xapi_DrawSWText(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
     xapi_DrawSWText(g_window, 118, 56, (char *)"auto  save  reload  forget", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 88, (char *)"dns <ip|auto>    refresh", NETCFG_COLOR_TEXT);
+    xapi_DrawSWText(g_window, 18, 88, (char *)"dns <IPv4|IPv6|auto> [server2]", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
     xapi_DrawSWText(g_window, 470, 72, (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 116, netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
@@ -600,12 +596,15 @@ static void netcfg_apply_command(void)
 
     if (strcmp(verb, "dns") == 0) {
         char *dns = strtok(NULL, " ");
-        if (dns == NULL) {
+        char *second = strtok(NULL, " ");
+        if (dns == NULL || strtok(NULL, " ") != NULL)
+        {
             netcfg_set_status_tr("DNS 命令无效", "Invalid DNS command");
-            netcfg_append_log("用法: dns <ip|auto|ali|ali2>", NETCFG_COLOR_ERROR);
+            netcfg_append_log("用法: dns <IPv4|IPv6|auto|ali|ali2> [server2]", NETCFG_COLOR_ERROR);
             return;
         }
-        if (netcfg_apply_dns_value(dns) < 0) {
+        if (netcfg_apply_dns_value(dns, second) < 0)
+        {
             netcfg_set_status_tr("DNS 应用失败", "DNS apply failed");
             netcfg_append_log(netcfg_tr("更新 DNS 服务器失败。可尝试：dns ali",
                                         "Failed to update DNS server. Try: dns ali"),
