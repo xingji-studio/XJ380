@@ -532,3 +532,59 @@ QEMU 脚本克隆当前普通 FAT XJ380.img，将新内核、模块和用户态�
   `test_product_input_is_initialized_synchronously_before_graphics_worker` 失败。
   它从 `dlmain` 后查找 `fbc_addr = fbc`，但当前 HEAD 已将初始化放在此前的
   `graphics_start`；本次未修改图形代码或该测试。网络相关的 21 项测试全部通过。
+
+## 浏览器原生 GET 表单与 Cookie
+
+浏览器在 litehtml 布局树中绘制原生网页控件。文本输入支持 UTF-8 中文提交、按字符退格、
+方向键、Home/End、Shift 选择、剪贴板粘贴和 Tab 焦点切换；页面输入框向系统注册独立的
+IME/剪贴板上下文。支持文本、密码、隐藏字段、提交/重置按钮、复选框、单选框、文本区和
+基础选择框。选择框当前通过激活循环切换选项，尚无下拉弹窗；文件上传不在本阶段范围内。
+
+GET 表单按所属 form 收集成功控件，保留隐藏字段，排除禁用、未勾选及非本次提交的按钮，
+使用 UTF-8 application/x-www-form-urlencoded 编码，支持相对 action、base URL 和提交按钮
+覆盖。GET 替换 action 的查询串并保留片段。POST 等尚未实现的方法显示提示，不会改成 GET。
+历史返回恢复用户编辑值和滚动位置；密码和服务器新返回的隐藏会话字段不从历史记录恢复。
+资源重建通过稳定控件键恢复编辑状态，旧 DOM 的剪贴板请求不能写入新控件。
+
+Cookie 保存在当前浏览器进程内存中，退出后清空。支持重复 Set-Cookie、重定向每一跳的
+收取和发送、Path、Secure、Max-Age/Expires、SameSite 和安全名称前缀。尚未引入公共后缀表，
+因此匹配父域的 Domain 属性保守地限制到实际设置 Cookie 的主机，不共享给兄弟子域。
+Cookie 更新或过期改变缓存代次；依赖 Cookie 的响应不跨导航复用。HTTPS 证书验证和禁止
+HTTPS 降级重定向保持生效。HTML 渲染上限为解码后的 2 MiB；总响应、资源队列及图片预算
+继续受限。
+
+验证命令：
+
+```sh
+XJ380_BROWSER_HOST_OBJECTS=/tmp/xj380-browser-host python3 -m unittest discover -s tests -p 'test_browser*.py'
+python3 tests/run_browser_forms_qemu.py
+python3 tests/run_browser_forms_qemu.py --live
+# WSL 直连不可用且 Windows 本地 CONNECT 代理可用时：
+python3 tests/run_browser_forms_qemu.py --live-relay
+```
+
+QEMU 脚本使用磁盘副本及本地搜索服务器验证中文输入、真实系统剪贴板、GET 隐藏参数、
+重定向 Cookie、结果链接、翻页、返回和再次搜索，并保存截图与请求日志。`--live` 另行访问
+真实百度；其网络错误、验证码、结果页和实际结果/翻页操作单独记录，不能用本地回归通过
+代替真实网站成功。当前没有通用 JavaScript/DOM 执行能力，脚本验证页面仍可能阻止搜索。
+
+`--live-relay` 仅在测试探针中转发公开百度域名的 HTTP/TLS 字节，经 Windows 本地
+`127.0.0.1:7890` CONNECT 代理出站。真实域名解析、SNI 和证书校验仍由 guest 完成；
+不改写响应、不注入 CA，也不改变发布浏览器的网络路径。结果文件单独记录此传输方式。
+
+`--live-http` 显式从 HTTP 首页开始真实站点测试，用于区分 HTTP 入口与 HTTPS 脚本跳转；
+它不会改变产品浏览器的 HTTPS 重定向策略。
+
+本轮实测（2026-11-01）：构建、浏览器主机回归及剪贴板专项通过；QEMU 本地搜索链
+29 项检查通过。经测试专用宿主转发后，真实百度 HTTPS 首页返回 227 字节的脚本降级
+导航；显式 HTTP 首页返回约 740 KiB，可以显示页面，但 CSS 隐藏了原生
+`#form.virtual-form`，实际搜索交互依赖脚本生成的控件和 DOM 事件。因此本阶段尚未达到
+真实百度中文搜索、结果访问和翻页的验收目标。详细结果和截图位于构建目录
+`out/browser-verification/verification.json`，不能把其中的本地回归 PASS 当成实站通过。
+
+浏览器将解码后的 straight-alpha RGBA 图片先与网页绘制表面执行 source-over 合成，再通过
+`xapi_WriteBufferA` 上传。该 API 是 RGBA 复制操作，不会替调用方混色；直接写入图片透明
+像素会清除网页背景的 Alpha，导致桌面穿透。透明图片和 CSS rgba 填充共用合成规则，
+完全透明像素保留目标、不透明图片保留直接上传路径；半透明目标的 Alpha 也参与计算。
+运行 `python3 tests/run_browser_alpha_qemu.py` 可在无网络的 QEMU 副本内验证真实 PNG、
+半透明颜色、缩放裁剪和目标 Alpha，并保存像素检查结果与截图。

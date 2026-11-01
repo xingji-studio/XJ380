@@ -14,20 +14,30 @@ extern "C" void xapi_Sleep(unsigned long long ms);
 extern "C" long long browser_http_start(const char *url, unsigned long long max_bytes, unsigned int timeout_ms,
                                          const char *ca_file, BrowserHttpHandle *handle)
 {
+    return browser_http_start_with_cookie(url, max_bytes, timeout_ms, ca_file, nullptr, handle);
+}
+
+extern "C" long long browser_http_start_with_cookie(const char *url, unsigned long long max_bytes,
+                                                     unsigned int timeout_ms, const char *ca_file,
+                                                     const char *cookie, BrowserHttpHandle *handle)
+{
     if (!handle || !max_bytes || !timeout_ms || timeout_ms > 30000) return -EINVAL;
     *handle = 0;
     const XHttpHeader headers[] = {
         {"User-Agent", "XJ380Browser/0.2"},
         {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
         {"Accept-Encoding", "identity"},
+        {"Cookie", cookie ? cookie : ""},
     };
     XHttpRequestDesc request = {};
     request.size = sizeof(request);
     request.version = XHTTP_ABI_VERSION;
     request.url = url;
     request.headers = headers;
-    request.header_count = sizeof(headers) / sizeof(headers[0]);
-    request.max_redirects = 8;
+    request.header_count = cookie && *cookie ? 4 : 3;
+    // The browser follows each hop itself so intermediate Set-Cookie fields
+    // are observed and the outgoing Cookie header is selected for that host.
+    request.max_redirects = 0;
     request.total_timeout_ms = static_cast<int32_t>(timeout_ms);
     request.max_response_bytes = max_bytes;
     request.flags = XHTTP_REUSE_CONNECTION;
@@ -81,7 +91,20 @@ extern "C" long long browser_http_info(BrowserHttpHandle handle, BrowserHttpInfo
 extern "C" long long browser_http_header(BrowserHttpHandle handle, const char *name, char *value,
                                           unsigned int capacity, unsigned int *required)
 {
-    return xapi_HttpGetHeader(handle, name, 0, value, capacity, required);
+    return browser_http_header_at(handle, name, 0, value, capacity, required);
+}
+
+extern "C" long long browser_http_header_at(BrowserHttpHandle handle, const char *name, unsigned int index,
+                                             char *value, unsigned int capacity, unsigned int *required)
+{
+    return xapi_HttpGetHeader(handle, name, index, value, capacity, required);
+}
+
+extern "C" unsigned long long browser_http_unix_seconds(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0 || now.tv_sec < 0) return 0;
+    return static_cast<unsigned long long>(now.tv_sec);
 }
 
 extern "C" void browser_http_cancel(BrowserHttpHandle handle)

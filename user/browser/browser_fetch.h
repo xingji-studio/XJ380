@@ -23,6 +23,9 @@ struct BrowserFetchOptions
 {
     std::size_t max_response_bytes = 8 * 1024 * 1024;
     unsigned int max_retries = 2; // Clamped to two; only transient GET failures are retried.
+    // Initiating document and request kind determine SameSite cookie access.
+    std::string cookie_site;
+    bool top_level_navigation = false;
     // Called between SDK calls, on the caller's thread. May pump toolbar and
     // cancellation events, but must not reenter document operations.
     bool (*keep_running)(void *) = nullptr;
@@ -84,6 +87,9 @@ inline std::string browser_fetch_error_message(long long code, unsigned int tls_
         return std::string(english ? "Network request failed (" : "网络请求失败 (") + std::to_string(code) + ")";
     }
 }
+
+// Advances on cookie changes and expiry, for invalidating URL-only caches.
+unsigned long long browser_cookie_generation();
 
 BrowserFetchResult browser_fetch_url(const std::string &input_url,
                                      const BrowserFetchOptions &options = BrowserFetchOptions());

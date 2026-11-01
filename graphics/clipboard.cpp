@@ -47,7 +47,10 @@ static XClipResult paste(WINDOWLS *window, uint64_t control)
     if (!user_session_is_ready() || !window || !window->w_task || !window->w_task->parent_group ||
         window->type == XWIN_LOGIN)
         return -EACCES;
-    if (!current_user || window->w_task->user_info != current_user) return -EACCES;
+    // Application tasks retain credential snapshots, so session identity uses
+    // the same UID policy as clipboard.cpp rather than object addresses.
+    if (!current_user || !window->w_task->user_info ||
+        user_uid(window->w_task->user_info) != user_uid(current_user)) return -EACCES;
     if (ms_dec.sht_now != window->w_sheet) return -EACCES;
     pcb_t         owner  = window->w_task->parent_group;
     Registration *item   = registration(window);
@@ -91,7 +94,8 @@ static XClipResult paste(WINDOWLS *window, uint64_t control)
 
 bool graphics_clipboard_key(WINDOWLS *window, const ImeRawKey &event)
 {
-    if (!window->w_task || !current_user || window->w_task->user_info != current_user) return false;
+    if (!window->w_task || !current_user || !window->w_task->user_info ||
+        user_uid(window->w_task->user_info) != user_uid(current_user)) return false;
     if (key_sheet != window->w_sheet)
     {
         memset(swallowed, 0, sizeof(swallowed));

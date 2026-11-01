@@ -21,6 +21,11 @@ extern "C" {
 #endif
 long long browser_http_start(const char *url, unsigned long long max_bytes, unsigned int timeout_ms,
                               const char *ca_file, BrowserHttpHandle *handle);
+long long browser_http_start_with_cookie(const char *url, unsigned long long max_bytes, unsigned int timeout_ms,
+                                          const char *ca_file, const char *cookie, BrowserHttpHandle *handle);
+long long browser_http_header_at(BrowserHttpHandle handle, const char *name, unsigned int index, char *value,
+                                 unsigned int capacity, unsigned int *required);
+unsigned long long browser_http_unix_seconds(void);
 long long browser_http_read(BrowserHttpHandle handle, void *data, unsigned int capacity);
 long long browser_http_step(BrowserHttpHandle handle);
 long long browser_http_info(BrowserHttpHandle handle, BrowserHttpInfo *info);

@@ -1,6 +1,7 @@
 #include "browser_fetch.h"
 #include "browser_http_bridge.h"
 #include "browser_retry.h"
+#include "browser_cookies.h"
 
 #include <cctype>
 #include <cstdio>
@@ -18,6 +19,7 @@ constexpr long long FETCH_TOO_LARGE = -90;
 constexpr unsigned int TLS_FAILURE_TRUST = 1;
 constexpr unsigned int HTTP_COMPLETE = 5;
 constexpr unsigned int HTTP_FAILED = 6;
+browser_cookies::Jar cookie_jar;
 
 static std::string trim_copy(const std::string &value)
 {
@@ -156,21 +158,31 @@ static bool keep_running(const BrowserFetchOptions &options)
     return !options.keep_running || options.keep_running(options.user_data);
 }
 
-static long long read_header(BrowserHttpHandle handle, const char *name, std::string &value)
+static long long read_header_at(BrowserHttpHandle handle, const char *name, unsigned int index, std::string &value)
 {
     unsigned int required = 0;
-    long long error = browser_http_header(handle, name, nullptr, 0, &required);
-    if (error == -2) return 0;
+    long long error = browser_http_header_at(handle, name, index, nullptr, 0, &required);
     if (error < 0) return error;
     if (!required || required > 8193) return FETCH_TOO_LARGE;
     value.resize(required);
-    error = browser_http_header(handle, name, &value[0], required, &required);
+    error = browser_http_header_at(handle, name, index, &value[0], required, &required);
     if (error < 0) return error;
     value.resize(required - 1);
     return 0;
 }
 
+static long long read_header(BrowserHttpHandle handle, const char *name, std::string &value)
+{
+    const auto error = read_header_at(handle, name, 0, value);
+    return error == -2 ? 0 : error;
+}
+
 } // namespace
+
+unsigned long long browser_cookie_generation()
+{
+    return static_cast<unsigned long long>(cookie_jar.generation(browser_http_unix_seconds()));
+}
 
 struct BrowserFetchTask::Impl
 {
@@ -178,7 +190,11 @@ struct BrowserFetchTask::Impl
     BrowserFetchOptions options;
     BrowserFetchResult response;
     HttpRequest request;
-    std::string url;
+    std::string url, original_url;
+    unsigned int redirects = 0;
+    bool continuing_redirect = false, headers_collected = false, cookie_sensitive = false;
+    bool redirected_cross_site = false;
+    unsigned long long cookie_start_generation = 0;
     Phase phase = Phase::Start;
     unsigned int attempts = 0, retries = 0, displayed_seconds = ~0U;
     unsigned long long started = 0, retry_at = 0;
@@ -193,6 +209,7 @@ struct BrowserFetchTask::Impl
             fail(response, -22);
             phase = Phase::Done;
         }
+        original_url = url;
     }
 
     void finish_error(long long error, unsigned int tls_failure = 0)
@@ -231,6 +248,9 @@ struct BrowserFetchTask::Impl
         if (new_attempt)
         {
             ++attempts;
+            url = original_url;
+            redirects = 0;
+            redirected_cross_site = false;
             response = BrowserFetchResult();
             response.attempts = attempts;
             response.final_url = url;
@@ -240,11 +260,36 @@ struct BrowserFetchTask::Impl
         }
         if (now < started) { finish_error(-5); return; }
         if (now - started >= 30000) { finish_error(FETCH_TIMEOUT); return; }
-        const auto error = browser_http_start(url.c_str(), options.max_response_bytes,
+        headers_collected = false;
+        const auto cookie = cookie_jar.header(url, options.cookie_site.empty() ? original_url : options.cookie_site,
+                                              options.top_level_navigation, browser_http_unix_seconds(),
+                                              redirected_cross_site);
+        cookie_sensitive = cookie_sensitive || !cookie.empty();
+        cookie_start_generation = browser_cookie_generation();
+        const auto error = browser_http_start_with_cookie(url.c_str(), options.max_response_bytes,
                                              static_cast<unsigned int>(30000 - (now - started)),
-                                             authorized ? ca_file : nullptr, &request.handle);
+                                             authorized ? ca_file : nullptr, cookie.c_str(), &request.handle);
         if (error < 0) { finish_error(error); return; }
         phase = Phase::Read;
+    }
+
+    void collect_cookie_headers()
+    {
+        if (headers_collected || !request.handle) return;
+        // Header queries return EINPROGRESS until a complete, valid final
+        // header section exists. Cookies survive later body errors/cancellation.
+        for (unsigned int index = 0; index < 64; ++index)
+        {
+            std::string header;
+            const auto error = read_header_at(request.handle, "Set-Cookie", index, header);
+            if (error == -2) { headers_collected = true; break; }
+            if (error == FETCH_TOO_LARGE) continue; // Ignore oversized individual cookie fields.
+            if (error < 0) return;
+            cookie_sensitive = cookie_jar.store(url, header, browser_http_unix_seconds(),
+                options.cookie_site.empty() ? original_url : options.cookie_site,
+                options.top_level_navigation, redirected_cross_site) || cookie_sensitive;
+        }
+        headers_collected = true;
     }
 
     void collect(long long error)
@@ -277,6 +322,31 @@ struct BrowserFetchTask::Impl
             return;
         }
         if (info.state != HTTP_COMPLETE) { finish_error(-71); return; }
+        const auto status = info.status_code;
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+        {
+            std::string location;
+            error = read_header(request.handle, "Location", location);
+            if (error < 0) { finish_error(error); return; }
+            if (!location.empty())
+            {
+                if (redirects >= 8) { finish_error(-40); return; }
+                std::string next;
+                if (!normalize_url(browser_resolve_url(url, location), next)) { finish_error(-22); return; }
+                if (browser_cookies::Url(url).secure && !browser_cookies::Url(next).secure)
+                { finish_error(FETCH_ACCESS); return; }
+                redirected_cross_site = redirected_cross_site || !browser_cookies::same_site(url, next);
+                url = std::move(next);
+                ++redirects;
+                request.close();
+                response = BrowserFetchResult();
+                response.attempts = attempts;
+                response.final_url = url;
+                continuing_redirect = true;
+                phase = Phase::Start;
+                return;
+            }
+        }
         std::string content_type, encoding, age, vary;
         error = read_header(request.handle, "Content-Type", content_type);
         if (!error) error = read_header(request.handle, "Content-Encoding", encoding);
@@ -298,6 +368,11 @@ struct BrowserFetchTask::Impl
             return;
         }
         parse_content_type(content_type, response);
+        // The page cache is URL-based. Do not share cookie-dependent responses
+        // between sessions or reuse them after a later Set-Cookie update.
+        if (cookie_sensitive || cookie_start_generation != browser_cookie_generation() ||
+            lower_copy(vary).find("cookie") != std::string::npos)
+            response.cache_control += ", no-store";
         response.ok = true;
         request.close();
         phase = Phase::Done;
@@ -330,7 +405,9 @@ struct BrowserFetchTask::Impl
         if (phase == Phase::Start)
         {
             if (!allow_start) return false;
-            start(true);
+            const bool new_attempt = !continuing_redirect;
+            continuing_redirect = false;
+            start(new_attempt);
             if (phase != Phase::Read) return phase == Phase::Done;
         }
         // Bound work per turn. A positive Read can expose more buffered data,
@@ -340,6 +417,7 @@ struct BrowserFetchTask::Impl
         {
             if (!keep_running(options)) { cancel(); return true; }
             const auto count = browser_http_read(request.handle, buffer, sizeof(buffer));
+            collect_cookie_headers();
             if (count > 0)
             {
                 if (static_cast<unsigned long long>(count) > sizeof(buffer) ||

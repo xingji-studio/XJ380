@@ -90,7 +90,8 @@ fn main() {
 #include <xime.h>
 ''' + keys + r'''
 enum { MSG_KEYUP = 9, MSG_KEYDOWN = 10, XWIN_LOGIN = 5 };
-struct User {} user, other;
+struct User { uint32_t uid; } user {1000}, snapshot {1000}, other {2000};
+static uint32_t user_uid(const User *value) { return value ? value->uid : 0; }
 static User *current_user = &user;
 struct Sheet {} sheets[2];
 using SHEET = Sheet;
@@ -151,10 +152,15 @@ int main()
     ready = true;
     task.user_info = &other;
     assert(!key('v', XIME_MOD_CTRL));
+    task.user_info = nullptr;
+    assert(!key('v', XIME_MOD_CTRL));
+    task.user_info = &snapshot; // App credentials are copied, with the same UID.
+    assert(key('v', XIME_MOD_CTRL) && pastes == 4);
+    key('v', 0, false);
     task.user_info = &user;
     window.type = XWIN_LOGIN;
     assert(!key('v', XIME_MOD_CTRL));
-    assert(resets == 8);
+    assert(resets == 9);
 }
 ''')
             binary = tmp / "router-test"

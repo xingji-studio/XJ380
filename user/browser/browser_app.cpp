@@ -8,8 +8,10 @@
 #include "browser_parser_memory.h"
 #include "browser_html_scripts.h"
 #include "browser_url.h"
+#include "browser_forms.h"
 #include <litehtml.h>
 #include <litehtml/url.h>
+#include <litehtml/render_image.h>
 #include "../../include/xapi_json.h"
 #include <algorithm>
 #include <cctype>
@@ -122,6 +124,32 @@ static char *browser_tr(const char *zh_cn, const char *en_us)
 static std::uint32_t litehtml_color(const litehtml::web_color &color)
 {
     return xj380_rgba(color.red, color.green, color.blue, color.alpha);
+}
+
+// Decoder pixels use straight alpha. Compose into the page surface before
+// upload: WriteBufferA copies RGBA and must not punch image-shaped holes in it.
+static XCOLORA browser_source_over(const XCOLORA &source, const XCOLORA &destination)
+{
+    const unsigned alpha = source.Alpha;
+    if (alpha == 0) return destination;
+    if (alpha == 255 || destination.Alpha == 0) return source;
+    const unsigned inverse = 255 - alpha;
+    if (destination.Alpha == 255)
+    {
+        auto channel = [&](unsigned foreground, unsigned background) {
+            return static_cast<unsigned char>((foreground * alpha + background * inverse + 127) / 255);
+        };
+        return {channel(source.Red, destination.Red), channel(source.Green, destination.Green),
+                channel(source.Blue, destination.Blue), 255};
+    }
+    const unsigned destination_weight = destination.Alpha * inverse;
+    const unsigned output_weight = alpha * 255 + destination_weight;
+    auto channel = [&](unsigned foreground, unsigned background) {
+        return static_cast<unsigned char>((foreground * alpha * 255 + background * destination_weight +
+                                           output_weight / 2) / output_weight);
+    };
+    return {channel(source.Red, destination.Red), channel(source.Green, destination.Green),
+            channel(source.Blue, destination.Blue), static_cast<unsigned char>((output_weight + 127) / 255)};
 }
 
 static std::string lower_copy(const std::string &value)
@@ -488,6 +516,7 @@ enum class BrowserInputMode
     None,
     Url,
     Find,
+    Page,
 };
 
 enum class BrowserNavReason
@@ -938,6 +967,7 @@ class BrowserApp;
 
 class BrowserContainer final : public litehtml::document_container
 {
+    friend class BrowserApp;
 public:
     explicit BrowserContainer(BrowserApp &app) : app_(app) {}
 
@@ -984,10 +1014,8 @@ public:
     void set_clip(const litehtml::position &pos, const litehtml::border_radiuses &) override;
     void del_clip() override;
     void get_viewport(litehtml::position &viewport) const override { viewport = viewport_; }
-    litehtml::element::ptr create_element(const char *, const litehtml::string_map &, const std::shared_ptr<litehtml::document> &) override
-    {
-        return nullptr;
-    }
+    litehtml::element::ptr create_element(const char *, const litehtml::string_map &,
+                                         const std::shared_ptr<litehtml::document> &) override;
 
     void get_media_features(litehtml::media_features &media) const override;
     void get_language(litehtml::string &language, litehtml::string &culture) const override;
@@ -1059,18 +1087,44 @@ public:
     bool continue_fetch();
     const std::string &base_url() const { return base_url_; }
     std::string resolve_url(const std::string &url, const std::string &base_url) const;
-    BrowserFetchResult fetch_resource(const std::string &url);
+    BrowserFetchResult fetch_resource(const std::string &url, bool navigation = false);
     const BrowserDecodedImage *load_image_resource(const std::string &url);
     void invalidate_view() { invalidate_content(); }
 
 private:
     friend class BrowserContainer;
+    friend class BrowserFormElement;
+    browser_forms::Model forms_;
+    int focused_form_ = -1;
+    unsigned long long form_generation_ = 0;
+    char page_input_[16385] {};
+    int page_len_ = 0, page_cursor_ = 0, page_anchor_ = 0;
+    browser_ui::Canvas form_canvas_;
+    std::vector<XCOLORA> form_background_;
+    struct HistoryState
+    {
+        std::vector<browser_forms::State> forms;
+        int scroll = 0;
+    };
+    std::vector<HistoryState> history_states_;
+    void save_history_state();
+    void focus_form(int index, bool select_all = false);
+    void tab_form(int direction);
+    void activate_form(int index);
+    void submit_form(int index);
+    void draw_form_control(HDLE hdc, const litehtml::element::ptr &element,
+                           const litehtml::position &position, const litehtml::position *clip);
+    unsigned long long form_control_id() const
+    {
+        return 0x100000000ULL + (form_generation_ << 32) +
+               static_cast<unsigned>(focused_form_ + 1);
+    }
     struct CachedResource
     {
         std::string        url;
         BrowserFetchResult result;
         unsigned int serial = 0;
-        unsigned long long expires = 0;
+        unsigned long long expires = 0, cookie_generation = 0;
     };
 
     struct CachedImage
@@ -1079,7 +1133,7 @@ private:
         BrowserDecodedImage image;
         bool                failed = false;
         unsigned int serial = 0;
-        unsigned long long expires = 0;
+        unsigned long long expires = 0, cookie_generation = 0;
     };
     struct ImageSize
     {
@@ -1244,6 +1298,26 @@ private:
     void insert_char(uint64_t packed);
     bool                      replace_input(const char *text, size_t bytes);
     void backspace_input();
+    char *active_input()
+    {
+        return input_mode_ == BrowserInputMode::Page ? page_input_ :
+               input_mode_ == BrowserInputMode::Url ? url_input_ : find_input_;
+    }
+    int &active_length()
+    {
+        return input_mode_ == BrowserInputMode::Page ? page_len_ :
+               input_mode_ == BrowserInputMode::Url ? input_len_ : find_len_;
+    }
+    int &active_cursor()
+    {
+        return input_mode_ == BrowserInputMode::Page ? page_cursor_ :
+               input_mode_ == BrowserInputMode::Url ? input_cursor_ : find_cursor_;
+    }
+    int &active_anchor()
+    {
+        return input_mode_ == BrowserInputMode::Page ? page_anchor_ :
+               input_mode_ == BrowserInputMode::Url ? input_anchor_ : find_anchor_;
+    }
     void update_find_matches();
     void find_next(int direction);
     struct TextRun { std::size_t offset, bytes; litehtml::position box; unsigned font_size; };
@@ -1259,6 +1333,8 @@ private:
 };
 
 static BrowserApp *g_app = nullptr;
+
+#include "browser_form_controls.h"
 
 void BrowserApp::enqueue_message(unsigned long long type, unsigned long long high, unsigned long long low)
 {
@@ -1278,6 +1354,14 @@ void BrowserApp::drain_messages(bool during_fetch)
     {
         if (during_fetch)
         {
+            if (input_mode_ == BrowserInputMode::Page &&
+                (event.type == MSG_CHAR || event.type == MSG_SPCHAR || event.type == MSG_KEYDOWN ||
+                 event.type == MSG_KEYUP || event.type == MSG_PASTE || event.type == MSG_EDIT))
+            {
+                if (event.type == MSG_PASTE) xapi_FinishPaste(event.high, 0);
+                if (event.type == MSG_EDIT) xapi_FinishPaste(event.low, 0);
+                continue;
+            }
             const auto command = event.type == MSG_LBUTTON
                                      ? command_at(static_cast<int>(event.high), static_cast<int>(event.low))
                                      : BrowserCommand::None;
@@ -1293,6 +1377,7 @@ void BrowserApp::drain_messages(bool during_fetch)
                 resize_height_ = event.low;
                 continue;
             }
+            if (event.type == MSG_SPCHAR && static_cast<char>(event.low) == '\t') continue;
             if (event.type == MSG_MOVE || event.type == MSG_ROLLER ||
                 (event.type == MSG_LBUTTON && static_cast<int>(event.low) >= content_y() &&
                  command == BrowserCommand::None &&
@@ -1330,18 +1415,26 @@ litehtml::position BrowserContainer::current_clip() const
 
 void BrowserContainer::fill_rect(HDLE hdc, const litehtml::position &pos, std::uint32_t color) const
 {
-    litehtml::position clipped = pos.intersect(current_clip());
-    if (clipped.width <= 0 || clipped.height <= 0) {
+    const auto clipped = pos.intersect(current_clip());
+    const unsigned alpha = color & 255;
+    if (clipped.width <= 0 || clipped.height <= 0 || alpha == 0) return;
+    const unsigned left = static_cast<unsigned>(std::max(0.0f, std::floor(clipped.x)));
+    const unsigned top = static_cast<unsigned>(std::max(0.0f, std::floor(clipped.y)));
+    const unsigned right = static_cast<unsigned>(std::max(0.0f, std::ceil(clipped.right())));
+    const unsigned bottom = static_cast<unsigned>(std::max(0.0f, std::ceil(clipped.bottom())));
+    if (right <= left || bottom <= top) return;
+    if (alpha == 255)
+    {
+        // CSS rectangles are half-open; native DrawRect endpoints are inclusive.
+        xapi_DrawRect(hdc, left, top, right - 1, bottom - 1, color, true);
         return;
     }
-
-    xapi_DrawRect(hdc,
-                  static_cast<std::uint32_t>(clipped.x),
-                  static_cast<std::uint32_t>(clipped.y),
-                  static_cast<std::uint32_t>(clipped.right()),
-                  static_cast<std::uint32_t>(clipped.bottom()),
-                  color,
-                  true);
+    std::vector<XCOLORA> pixels(static_cast<std::size_t>(right - left) * (bottom - top));
+    xapi_ReadBufferA(hdc, left, top, right - left, bottom - top, pixels.data());
+    const XCOLORA foreground {static_cast<unsigned char>(color >> 24), static_cast<unsigned char>(color >> 16),
+                             static_cast<unsigned char>(color >> 8), static_cast<unsigned char>(alpha)};
+    for (auto &pixel : pixels) pixel = browser_source_over(foreground, pixel);
+    xapi_WriteBufferA(hdc, left, top, right - left, bottom - top, pixels.data());
 }
 
 void BrowserContainer::stroke_border(HDLE hdc,
@@ -1562,6 +1655,7 @@ void BrowserContainer::blit_image(HDLE hdc,
     const std::size_t draw_width = static_cast<std::size_t>(right - left);
     const std::size_t draw_height = static_cast<std::size_t>(bottom - top);
     std::vector<XCOLORA> buffer(draw_width * draw_height);
+    bool translucent = false, visible = false;
 
     for (std::size_t y = 0; y < draw_height; ++y) {
         const float sample_y = ((static_cast<float>(top) + static_cast<float>(y) + 0.5f) - dest.y) / dest.height;
@@ -1572,9 +1666,20 @@ void BrowserContainer::blit_image(HDLE hdc,
             const float sample_x = ((static_cast<float>(left) + static_cast<float>(x) + 0.5f) - dest.x) / dest.width;
             int src_x = static_cast<int>(sample_x * static_cast<float>(image.width));
             src_x = std::clamp(src_x, 0, image.width - 1);
-            buffer[y * draw_width + x] = image.pixels[static_cast<std::size_t>(src_y) * static_cast<std::size_t>(image.width) +
-                                                     static_cast<std::size_t>(src_x)];
+            const XCOLORA pixel = image.pixels[static_cast<std::size_t>(src_y) * image.width + src_x];
+            buffer[y * draw_width + x] = pixel;
+            translucent = translucent || pixel.Alpha != 255;
+            visible = visible || pixel.Alpha != 0;
         }
+    }
+
+    if (!visible) return;
+    if (translucent)
+    {
+        std::vector<XCOLORA> background(buffer.size());
+        xapi_ReadBufferA(hdc, left, top, draw_width, draw_height, background.data());
+        for (std::size_t i = 0; i < buffer.size(); ++i)
+            buffer[i] = browser_source_over(buffer[i], background[i]);
     }
 
     xapi_WriteBufferA(hdc,
@@ -1818,7 +1923,7 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
         return prepared;
     }
 
-    constexpr std::size_t kMaxHtmlBytes = 256 * 1024;
+    constexpr std::size_t kMaxHtmlBytes = 2 * 1024 * 1024;
     if (response.body.size() > kMaxHtmlBytes) { prepared.fallback_used = true; return prepared; }
     std::string html = response.body;
     const auto discovered = browser_html_scripts(html);
@@ -1973,7 +2078,7 @@ const BrowserFetchResult *BrowserApp::find_cached_resource(const std::string &ur
 {
     for (const CachedResource &entry : resource_cache_) {
         const unsigned int serial = loading_ ? loading_serial_ : document_serial_;
-        if (entry.url == url && (entry.serial == serial ||
+        if (entry.url == url && entry.cookie_generation == browser_cookie_generation() && (entry.serial == serial ||
             (!force_reload_ && entry.expires > browser_http_now_ms()))) {
             return &entry.result;
         }
@@ -1988,6 +2093,7 @@ void BrowserApp::store_cached_resource(const std::string &url, const BrowserFetc
     entry.url = url;
     entry.serial = navigation_serial_;
     entry.expires = resource_expiration(result);
+    entry.cookie_generation = browser_cookie_generation();
     const bool cacheable = result.body.size() <= kMaxCacheBytes;
     if (cacheable) entry.result = result;
 
@@ -2016,7 +2122,7 @@ const BrowserApp::CachedImage *BrowserApp::find_cached_image(const std::string &
 {
     for (const CachedImage &entry : image_cache_) {
         const unsigned int serial = loading_ ? loading_serial_ : document_serial_;
-        if (entry.url == url && (entry.serial == serial ||
+        if (entry.url == url && entry.cookie_generation == browser_cookie_generation() && (entry.serial == serial ||
             (!force_reload_ && entry.expires > browser_http_now_ms()))) {
             return &entry;
         }
@@ -2062,7 +2168,7 @@ void BrowserApp::update_retry_status(const BrowserFetchResult &failure, const Br
     xapi_RefreshWindow(window_);
 }
 
-BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
+BrowserFetchResult BrowserApp::fetch_resource(const std::string &url, bool navigation)
 {
     if (const BrowserFetchResult *cached = find_cached_resource(url)) {
         return *cached;
@@ -2103,6 +2209,8 @@ BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
         bool retrying = false;
     } context {this, navigation_serial_, status_};
     BrowserFetchOptions options;
+    options.cookie_site = !navigation && loading_ ? loading_document_url_ : current_url_;
+    options.top_level_navigation = navigation;
     options.keep_running = [](void *value) {
         auto &context = *static_cast<FetchContext *>(value);
         return context.app->continue_fetch() && context.serial == context.app->navigation_serial_;
@@ -2162,6 +2270,8 @@ void BrowserApp::reset_resource_jobs()
     resource_error_.clear();
     retry_notice_url_.clear();
     BrowserFetchOptions options;
+    options.cookie_site = loading_ ? loading_document_url_ : current_url_;
+    options.top_level_navigation = false;
     options.user_data = this;
     options.keep_running = [](void *value) {
         const auto &app = *static_cast<BrowserApp *>(value);
@@ -2254,6 +2364,10 @@ void BrowserApp::rebuild_resource_document(bool recreate)
             anchored = true;
             break;
         }
+    const bool page_focused = input_mode_ == BrowserInputMode::Page;
+    const std::string focus_key = page_focused && focused_form_ >= 0 &&
+        focused_form_ < static_cast<int>(forms_.controls.size()) ? forms_.controls[focused_form_].key : "";
+    const int old_cursor = page_cursor_, old_anchor = page_anchor_;
     if (recreate)
     {
         css_import_count_ = 0;
@@ -2261,10 +2375,15 @@ void BrowserApp::rebuild_resource_document(bool recreate)
         litehtml::estring html(prepared_html_);
         html.encoding = litehtml::encoding::utf_8;
         html.confidence = litehtml::confidence::certain;
-        auto candidate = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
+        auto candidate = litehtml::document::createFromString(html, &container_, browser_master_css(), BROWSER_USER_CSS);
         if (resource_jobs_.pending(BrowserStylesheet)) { rebuild_pending_ = true; return; }
         if (!candidate) return;
+        const auto state = forms_.save_state();
         document_ = std::move(candidate);
+        forms_.collect(document_->root());
+        forms_.restore_state(state);
+        ++form_generation_;
+        if (page_focused) { focused_form_ = -1; input_mode_ = BrowserInputMode::None; }
     }
     container_.set_viewport(content_width(), content_height());
     document_->render(static_cast<float>(content_width()));
@@ -2282,6 +2401,24 @@ void BrowserApp::rebuild_resource_document(bool recreate)
                 break;
             }
     clamp_scroll();
+    if (recreate && page_focused)
+    {
+        focused_form_ = -1;
+        input_mode_ = BrowserInputMode::None;
+        for (std::size_t i = 0; i < forms_.controls.size(); ++i)
+            if (!focus_key.empty() && forms_.controls[i].key == focus_key)
+            {
+                focus_form(i);
+                page_cursor_ = std::clamp(old_cursor, 0, page_len_);
+                page_anchor_ = std::clamp(old_anchor, 0, page_len_);
+                while (page_cursor_ > 0 && (static_cast<unsigned char>(page_input_[page_cursor_]) & 0xc0) == 0x80)
+                    --page_cursor_;
+                while (page_anchor_ > 0 && (static_cast<unsigned char>(page_input_[page_anchor_]) & 0xc0) == 0x80)
+                    --page_anchor_;
+                break;
+            }
+        update_ime_context();
+    }
     prioritize_visible_images();
     invalidate_content();
 }
@@ -2375,7 +2512,7 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
     enqueue_resource(url, BrowserImage);
     // Keep a previous decoded image visible while a reload validates its bytes.
     for (const auto &entry : image_cache_)
-        if (entry.url == url && !entry.failed) return &entry.image;
+        if (entry.url == url && !entry.failed && entry.cookie_generation == browser_cookie_generation()) return &entry.image;
     return nullptr;
 }
 
@@ -2400,12 +2537,14 @@ void BrowserApp::decode_image_resource(const std::string &url, const BrowserFetc
     entry.url = url;
     entry.serial = navigation_serial_;
     entry.expires = resource_expiration(response);
+    entry.cookie_generation = browser_cookie_generation();
     auto previous = std::find_if(image_cache_.begin(), image_cache_.end(), [&](const CachedImage &item) {
         return item.url == url;
     });
     if (!response.ok || response.status_code < 200 || response.status_code >= 300)
     {
-        if (previous != image_cache_.end() && !previous->failed) return;
+        if (previous != image_cache_.end() && !previous->failed &&
+            previous->cookie_generation == browser_cookie_generation()) return;
         remember(0, 0, true);
         entry.failed = true;
         if (previous != image_cache_.end()) image_cache_.erase(previous);
@@ -2475,6 +2614,7 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
         invalidate_all();
         return;
     }
+    save_history_state();
     close_chrome_popup();
     resource_jobs_.cancel();
     image_decode_queue_.clear();
@@ -2509,9 +2649,11 @@ void BrowserApp::record_history(const std::string &url)
 
     if (history_index_ + 1 < static_cast<int>(history_.size())) {
         history_.erase(history_.begin() + history_index_ + 1, history_.end());
+        history_states_.resize(history_.size());
     }
 
     history_.push_back(url);
+    history_states_.resize(history_.size());
     history_index_ = static_cast<int>(history_.size()) - 1;
     current_url_ = url;
 }
@@ -2794,6 +2936,25 @@ void BrowserApp::execute_command(BrowserCommand command)
 
 void BrowserApp::update_ime_context()
 {
+    if (input_mode_ == BrowserInputMode::Page && focused_form_ >= 0 &&
+        focused_form_ < static_cast<int>(forms_.controls.size()))
+    {
+        const auto &control = forms_.controls[focused_form_];
+        const auto box = control.element->get_placement();
+        XImeContext ime {};
+        ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION; ime.window = window_;
+        ime.control = form_control_id();
+        if (control.editable() && !control.read_only && box.bottom() >= scroll_y_ && box.y < scroll_y_ + content_height())
+        {
+            const auto view = browser_ui::input_view(page_input_, page_len_, page_cursor_,
+                std::max(0, static_cast<int>(box.width) - 8), static_cast<unsigned>(control.element->css().get_font_size()));
+            ime.flags = XIME_CONTEXT_ENABLED | (control.kind == browser_forms::Kind::Password ? XIME_CONTEXT_PASSWORD : 0);
+            ime.caret_x = std::clamp(static_cast<int>(box.x) + 4 + view.caret, 0, std::max(0, window_width_ - 1));
+            ime.caret_y = std::clamp(static_cast<int>(box.bottom()) + content_y() - scroll_y_, 0, std::max(0, window_height_ - 1));
+        }
+        xapi_ImeSetContext(&ime);
+        return;
+    }
     const bool url = input_mode_ == BrowserInputMode::Url;
     const auto field = url ? chrome_layout().address_text : chrome_layout().find_text;
     XImeContext ime = {};
@@ -2801,9 +2962,9 @@ void BrowserApp::update_ime_context()
     ime.control = url ? 1 : 2;
     if (input_mode_ != BrowserInputMode::None && (url || find_visible_) && !field.intersect(chrome_layout().bounds).empty())
     {
-        const auto view = browser_ui::input_view(url ? url_input_ : find_input_,
-                                               url ? input_len_ : find_len_,
-                                               url ? input_cursor_ : find_cursor_, std::max(0, field.w - 6));
+        const auto view = browser_ui::input_view(active_input(),
+                                               active_length(),
+                                               active_cursor(), std::max(0, field.w - 6));
         ime.flags = XIME_CONTEXT_ENABLED;
         ime.caret_x = std::clamp(field.x + 3 + view.caret, 0, std::max(0, window_width_ - 1));
         ime.caret_y = std::clamp(field.bottom(), 0, std::max(0, window_height_ - 1));
@@ -2831,19 +2992,35 @@ void BrowserApp::focus_find(bool select_all)
 
 bool BrowserApp::replace_input(const char *text, size_t bytes)
 {
+    if (input_mode_ == BrowserInputMode::Page &&
+        (focused_form_ < 0 || focused_form_ >= static_cast<int>(forms_.controls.size()) ||
+         !forms_.controls[focused_form_].editable() || forms_.controls[focused_form_].read_only)) return false;
     const bool url      = input_mode_ == BrowserInputMode::Url;
-    char      *buffer   = url ? url_input_ : find_input_;
-    int       &length   = url ? input_len_ : find_len_;
-    int       &cursor   = url ? input_cursor_ : find_cursor_;
-    int       &anchor   = url ? input_anchor_ : find_anchor_;
-    size_t     capacity = url ? sizeof(url_input_) : sizeof(find_input_);
+    char      *buffer   = active_input();
+    int       &length   = active_length();
+    int       &cursor   = active_cursor();
+    int       &anchor   = active_anchor();
+    size_t     capacity = input_mode_ == BrowserInputMode::Page ? sizeof(page_input_) : url ? sizeof(url_input_) : sizeof(find_input_);
     int        start = std::min(anchor, cursor), end = std::max(anchor, cursor);
     if (length - (end - start) + bytes >= capacity) return false;
+    if (input_mode_ == BrowserInputMode::Page)
+    {
+        std::string proposed(buffer, start);
+        if (bytes) proposed.append(text, bytes);
+        proposed += buffer + end;
+        if (!ime_utf8_valid(proposed.c_str(), proposed.size() + 1)) return false;
+        if (!forms_.set_value(focused_form_, proposed)) return false;
+    }
     memmove(buffer + start + bytes, buffer + end, length - end + 1);
     if (bytes) memcpy(buffer + start, text, bytes);
     length += static_cast<int>(bytes) - (end - start);
     cursor = anchor = start + static_cast<int>(bytes);
-    if (!url) update_find_matches();
+    if (input_mode_ == BrowserInputMode::Page)
+    {
+        if (focused_form_ < 0 || !forms_.set_value(focused_form_, buffer)) return false;
+        invalidate_content();
+    }
+    else if (!url) update_find_matches();
     invalidate_header();
     return true;
 }
@@ -2857,10 +3034,9 @@ void BrowserApp::insert_char(uint64_t packed)
 
 void BrowserApp::backspace_input()
 {
-    const bool url    = input_mode_ == BrowserInputMode::Url;
-    char      *buffer = url ? url_input_ : find_input_;
-    int       &cursor = url ? input_cursor_ : find_cursor_;
-    int       &anchor = url ? input_anchor_ : find_anchor_;
+    char      *buffer = active_input();
+    int       &cursor = active_cursor();
+    int       &anchor = active_anchor();
     if (anchor == cursor && cursor > 0) anchor = static_cast<int>(ime_utf8_previous(buffer, cursor));
     if (anchor != cursor) replace_input(nullptr, 0);
 }
@@ -3065,6 +3241,9 @@ void BrowserApp::process_pointer_click(int x, int y)
     if (!document_ || page_failed_) return;
     litehtml::position::vector redraw;
     const int client_x = x - content_x(), client_y = y - content_y();
+    document_->on_mouse_over(client_x, client_y + scroll_y_, client_x, client_y, redraw);
+    auto control_index = forms_.index_of(document_->get_over_element());
+    if (control_index < forms_.controls.size()) { activate_form(control_index); return; }
     const unsigned int before = navigation_serial_;
     document_->on_lbutton_down(client_x, client_y + scroll_y_, client_x, client_y, redraw);
     document_->on_lbutton_up(client_x, client_y + scroll_y_, client_x, client_y, redraw);
@@ -3078,27 +3257,39 @@ void BrowserApp::process_pointer_click(int x, int y)
 
 void BrowserApp::handle_message(unsigned long long type, unsigned long long hData, unsigned long long lData)
 {
+    if (input_mode_ == BrowserInputMode::Page &&
+        (focused_form_ < 0 || focused_form_ >= static_cast<int>(forms_.controls.size())))
+    {
+        focused_form_ = -1;
+        input_mode_ = BrowserInputMode::None;
+        update_ime_context();
+    }
     switch (type) {
     case MSG_PASTE: {
         char              text[sizeof(url_input_)];
         const XClipResult bytes = xapi_ReadPaste(hData, XCLIP_TEXT, text, sizeof(text) - 1);
         XClipInfo         info;
-        if (bytes >= 0 && xapi_GetPasteInfo(hData, &info) == 0 && info.window == window_)
+        if (bytes >= 0 && xapi_GetPasteInfo(hData, &info) == 0 && info.window == window_ &&
+            (info.control == 1 || info.control == 2 ||
+             (input_mode_ == BrowserInputMode::Page && info.control == form_control_id())))
         {
             bool   valid = true;
+            const bool multiline = info.control == form_control_id() && focused_form_ >= 0 &&
+                forms_.controls[focused_form_].kind == browser_forms::Kind::Textarea;
             size_t used  = 0;
             for (XClipResult i = 0; i < bytes; ++i)
             {
                 char ch = text[i];
                 if (ch == '\r' && i + 1 < bytes && text[i + 1] == '\n') ++i;
-                if (ch == '\r' || ch == '\n' || ch == '\t')
-                    ch = ' ';
+                if (ch == '\r' || ch == '\n') ch = multiline ? '\n' : ' ';
+                else if (ch == '\t' && !multiline) ch = ' ';
+                else if (ch == '\t' && multiline) {}
                 else if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f)
                     valid = false;
                 text[used++] = ch;
             }
             BrowserInputMode saved = input_mode_;
-            input_mode_            = info.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Url;
+            input_mode_ = info.control == 1 ? BrowserInputMode::Url : info.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Page;
             if (valid) replace_input(text, used);
             input_mode_    = saved;
             startup_guard_ = false;
@@ -3108,30 +3299,33 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
     }
     case MSG_EDIT: {
         XClipInfo request;
-        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != window_)
+        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != window_ ||
+            (request.control != 1 && request.control != 2 &&
+             (input_mode_ != BrowserInputMode::Page || request.control != form_control_id())))
         {
             xapi_FinishPaste(lData, 0);
             break;
         }
         BrowserInputMode saved = input_mode_;
-        input_mode_            = request.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Url;
-        const bool url         = input_mode_ == BrowserInputMode::Url;
-        char      *buffer      = url ? url_input_ : find_input_;
-        int       &cursor      = url ? input_cursor_ : find_cursor_;
-        int       &anchor      = url ? input_anchor_ : find_anchor_;
-        const int  length      = url ? input_len_ : find_len_;
+        input_mode_ = request.control == 1 ? BrowserInputMode::Url : request.control == 2 ? BrowserInputMode::Find : BrowserInputMode::Page;
+        char      *buffer      = active_input();
+        int       &cursor      = active_cursor();
+        int       &anchor      = active_anchor();
+        const int  length      = active_length();
         if (hData == XCLIP_EDIT_SELECT_ALL)
         {
             anchor = 0;
             cursor = length;
         }
-        else if (anchor != cursor)
+        else if (anchor != cursor && !(input_mode_ == BrowserInputMode::Page &&
+                 forms_.controls[focused_form_].kind == browser_forms::Kind::Password))
         {
             int start = std::min(anchor, cursor), end = std::max(anchor, cursor);
             if (xapi_ClipboardSetText(buffer + start, end - start) >= 0 && hData == XCLIP_EDIT_CUT)
                 replace_input(nullptr, 0);
         }
         invalidate_header();
+        if (input_mode_ == BrowserInputMode::Page) invalidate_content();
         input_mode_ = saved;
         xapi_FinishPaste(lData, 0);
         break;
@@ -3148,14 +3342,20 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         if (alt_down_ && lData == BROWSER_KEY_LEFT) { execute_command(BrowserCommand::Back); break; }
         if (alt_down_ && lData == BROWSER_KEY_RIGHT) { execute_command(BrowserCommand::Forward); break; }
         if (lData == 141) { execute_command(BrowserCommand::Reload); break; }
+        if (input_mode_ == BrowserInputMode::Page && lData == 160)
+        {
+            if (page_cursor_ == page_anchor_ && page_cursor_ < page_len_)
+                page_anchor_ += ime_utf8_scalar_bytes(page_input_ + page_cursor_, page_len_ - page_cursor_);
+            replace_input(nullptr, 0);
+            break;
+        }
         if (input_mode_ == BrowserInputMode::None ||
             (lData != BROWSER_KEY_LEFT && lData != BROWSER_KEY_RIGHT &&
              lData != BROWSER_KEY_HOME && lData != BROWSER_KEY_END)) break;
-        const bool url    = input_mode_ == BrowserInputMode::Url;
-        char      *buffer = url ? url_input_ : find_input_;
-        int       &cursor = url ? input_cursor_ : find_cursor_;
-        int       &anchor = url ? input_anchor_ : find_anchor_;
-        const int  length = url ? input_len_ : find_len_;
+        char      *buffer = active_input();
+        int       &cursor = active_cursor();
+        int       &anchor = active_anchor();
+        const int  length = active_length();
         if (lData == BROWSER_KEY_HOME) cursor = 0;
         if (lData == BROWSER_KEY_END) cursor = length;
         if (lData == BROWSER_KEY_LEFT)
@@ -3167,9 +3367,16 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
                          : cursor + static_cast<int>(ime_utf8_scalar_bytes(buffer + cursor, length - cursor));
         if (!shift_down_) anchor = cursor;
         invalidate_header();
+        if (input_mode_ == BrowserInputMode::Page) invalidate_content();
         break;
     }
     case MSG_CHAR:
+        if (input_mode_ == BrowserInputMode::Page && focused_form_ >= 0 &&
+            !forms_.controls[focused_form_].editable())
+        {
+            if (lData == ' ') activate_form(focused_form_);
+            break;
+        }
         if (!ctrl_down_ && !alt_down_ && input_mode_ != BrowserInputMode::None &&
             static_cast<unsigned char>(lData) >= ' ') {
             startup_guard_ = false;
@@ -3181,6 +3388,8 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
             if (popup_ != BrowserPopup::None) close_chrome_popup();
             else if (find_visible_) execute_command(BrowserCommand::CloseFind);
             else stop_loading();
+        } else if (static_cast<char>(lData) == '\t') {
+            tab_form(shift_down_ ? -1 : 1);
         } else if (input_mode_ == BrowserInputMode::None && static_cast<unsigned char>(lData) != BROWSER_KEY_F3) {
             break;
         } else if (static_cast<char>(lData) == '\b') {
@@ -3189,6 +3398,10 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         } else if (static_cast<char>(lData) == '\n') {
             if (input_mode_ == BrowserInputMode::Find) {
                 find_next(1);
+            } else if (input_mode_ == BrowserInputMode::Page) {
+                if (focused_form_ >= 0 && forms_.controls[focused_form_].kind == browser_forms::Kind::Textarea) replace_input("\n", 1);
+                else if (focused_form_ >= 0 && forms_.controls[focused_form_].editable()) submit_form(focused_form_);
+                else activate_form(focused_form_);
             } else if (!startup_guard_) {
                 navigate_to(url_input_, BrowserNavReason::Normal);
             } else {
@@ -3233,7 +3446,7 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
     default:
         break;
     }
-    if (type != MSG_MOVE && type != MSG_ROLLER) update_ime_context();
+    if (type != MSG_MOVE) update_ime_context();
 }
 
 void BrowserApp::load_current_url()
@@ -3251,6 +3464,7 @@ void BrowserApp::load_current_url()
     {
         BrowserApp &app;
         litehtml::document::ptr document;
+        browser_forms::Model forms;
         std::string current, base, title, text, html;
         unsigned int document_serial;
         std::vector<std::string> lines;
@@ -3260,7 +3474,7 @@ void BrowserApp::load_current_url()
         int scroll, height, match_index, match_count;
         bool old_base_set;
         bool committed = false;
-        explicit LoadScope(BrowserApp &owner) : app(owner), document(std::move(owner.document_)),
+        explicit LoadScope(BrowserApp &owner) : app(owner), document(std::move(owner.document_)), forms(std::move(owner.forms_)),
             current(owner.current_url_), base(std::move(owner.base_url_)), title(std::move(owner.page_title_)),
             text(std::move(owner.page_text_)), html(std::move(owner.prepared_html_)),
             document_serial(owner.document_serial_),
@@ -3277,6 +3491,7 @@ void BrowserApp::load_current_url()
             {
                 app.current_url_ = std::move(current);
                 app.document_ = std::move(document);
+                app.forms_ = std::move(forms);
                 app.base_url_set_ = old_base_set;
                 app.base_url_ = std::move(base);
                 app.page_title_ = std::move(title);
@@ -3321,7 +3536,7 @@ void BrowserApp::load_current_url()
         int compat_redirects = 0;
         while (true) {
             log_line(std::string(browser_tr("开始获取 URL=", "Fetching URL=")) + target);
-            response = fetch_resource(target);
+            response = fetch_resource(target, true);
             if (serial != navigation_serial_ || cancelled_ || response.cancelled) return;
             if (!response.ok) {
                 text_lines_.clear();
@@ -3365,6 +3580,7 @@ void BrowserApp::load_current_url()
             base_url_ = response.final_url.empty() ? target : response.final_url;
             candidate_url = base_url_;
             loading_document_url_ = candidate_url;
+            reset_resource_jobs(); // Resource cookies use the newly loaded document site.
             if (target.find('#') != std::string::npos && candidate_url.find('#') == std::string::npos)
                 candidate_url += target.substr(target.find('#'));
 
@@ -3455,7 +3671,7 @@ void BrowserApp::load_current_url()
             for (unsigned int pass = 0; pass < 8; ++pass)
             {
                 css_import_count_ = 0;
-                document_ = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
+                document_ = litehtml::document::createFromString(html, &container_, browser_master_css(), BROWSER_USER_CSS);
                 if (!resource_jobs_.pending(BrowserStylesheet)) break;
                 document_.reset();
                 if (!wait_stylesheets(serial)) return;
@@ -3483,6 +3699,15 @@ void BrowserApp::load_current_url()
             log_line(browser_tr("安全文本渲染就绪", "Safe text rendering is ready"));
         }
         if (serial != navigation_serial_ || cancelled_) { document_.reset(); return; }
+        forms_.collect(document_ ? document_->root() : nullptr);
+        ++form_generation_;
+        focused_form_ = -1;
+        if (reason == BrowserNavReason::History && history_target >= 0 &&
+            history_target < static_cast<int>(history_states_.size()))
+        {
+            forms_.restore_state(history_states_[history_target].forms);
+            scroll_y_ = history_states_[history_target].scroll;
+        }
         current_url_ = candidate_url;
         page_failed_ = false;
         page_secure_ = lower_copy(candidate_url).rfind("https://", 0) == 0;

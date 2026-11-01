@@ -40,8 +40,19 @@ static std::string action_url;
 static const std::string successor_url = "https://example.test/successor";
 struct DrawCall { HDLE target; unsigned x, y, width, height; };
 static std::vector<DrawCall> rectangles, writes;
+static bool capture_image_pixels = false;
+static XCOLORA image_background {1, 2, 3, 255};
+static std::vector<XCOLORA> uploaded_image_pixels;
 static XImeContext last_ime {};
 static unsigned int text_measurements = 0, marker_draws = 0;
+struct PasteFixture
+{
+    XClipInfo info {};
+    std::string text;
+};
+static std::map<XClipU64, PasteFixture> paste_fixtures;
+static std::vector<XClipU64> finished_pastes;
+static std::string clipboard_text;
 
 BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchOptions &options)
 {
@@ -126,6 +137,8 @@ extern "C" unsigned long long browser_http_now_ms()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 extern "C" void browser_http_close_idle() {}
+static unsigned long long cookie_generation = 0;
+unsigned long long browser_cookie_generation() { return cookie_generation; }
 
 extern "C" void xapi_GetCurrentUser(BrowserUserInfo *user) { std::memset(user, 0, sizeof(*user)); }
 extern "C" int xapi_parseJson(const char *, xapi_JsonDocument *) { return XAPI_JSON_PARSE_SYNTAX_ERROR; }
@@ -159,13 +172,14 @@ extern "C" unsigned long long xapi_CalcTextWidth(WSTR text, unsigned)
         if ((*p & 0xc0) != 0x80) width += 8;
     return width;
 }
-extern "C" void xapi_WriteBufferA(HDLE target, unsigned x, unsigned y, unsigned width, unsigned height, XCOLORA *)
+extern "C" void xapi_WriteBufferA(HDLE target, unsigned x, unsigned y, unsigned width, unsigned height, XCOLORA *pixels)
 {
     writes.push_back({target, x, y, width, height});
+    if (capture_image_pixels) uploaded_image_pixels.assign(pixels, pixels + static_cast<std::size_t>(width) * height);
 }
 extern "C" void xapi_ReadBufferA(HDLE, unsigned, unsigned, unsigned width, unsigned height, XCOLORA *pixels)
 {
-    std::fill(pixels, pixels + static_cast<std::size_t>(width) * height, XCOLORA{1, 2, 3, 255});
+    std::fill(pixels, pixels + static_cast<std::size_t>(width) * height, image_background);
 }
 extern "C" long long xapi_BeginPaint(HDLE, unsigned, unsigned) { return 77; }
 extern "C" void xapi_CancelPaint(HDLE, HDLE) {}
@@ -176,10 +190,31 @@ extern "C" void xapi_Sleep(unsigned long long) { std::this_thread::yield(); }
 extern "C" void SetMsgPrcor(HDLE, MsgPrcor) {}
 extern "C" XImeResult xapi_ImeSetContext(const XImeContext *context) { last_ime = *context; return 0; }
 extern "C" XClipResult xapi_ClipboardAttach(XClipU64, XClipU32, XClipU32) { return 0; }
-extern "C" XClipResult xapi_GetPasteInfo(XClipU64, XClipInfo *) { return -1; }
-extern "C" XClipResult xapi_ReadPaste(XClipU64, XClipU32, void *, XClipU64) { return -1; }
-extern "C" XClipResult xapi_FinishPaste(XClipU64, XClipU32) { return 0; }
-extern "C" XClipResult xapi_ClipboardSetText(const char *, XClipU64) { return 0; }
+extern "C" XClipResult xapi_GetPasteInfo(XClipU64 paste, XClipInfo *info)
+{
+    const auto found = paste_fixtures.find(paste);
+    if (found == paste_fixtures.end() || info == nullptr) return -1;
+    *info = found->second.info;
+    return 0;
+}
+extern "C" XClipResult xapi_ReadPaste(XClipU64 paste, XClipU32 format, void *buffer, XClipU64 capacity)
+{
+    const auto found = paste_fixtures.find(paste);
+    if (found == paste_fixtures.end() || format != XCLIP_TEXT || found->second.text.size() > capacity) return -1;
+    std::memcpy(buffer, found->second.text.data(), found->second.text.size());
+    return static_cast<XClipResult>(found->second.text.size());
+}
+extern "C" XClipResult xapi_FinishPaste(XClipU64 paste, XClipU32)
+{
+    finished_pastes.push_back(paste);
+    paste_fixtures.erase(paste);
+    return 0;
+}
+extern "C" XClipResult xapi_ClipboardSetText(const char *text, XClipU64 bytes)
+{
+    clipboard_text.assign(text, bytes);
+    return 0;
+}
 
 static void test_scripts(BrowserApp &app)
 {
@@ -282,6 +317,62 @@ static void test_clip(BrowserApp &app)
         assert(write.target == 1 && write.x >= 10 && write.y >= 10 && write.x + write.width <= 40 && write.y + write.height <= 40);
     app.container_.delete_font(font);
     app.container_.end_draw();
+}
+
+
+static void test_image_alpha(BrowserApp &app)
+{
+    capture_image_pixels = true;
+    image_background = {20, 40, 60, 255};
+    BrowserDecodedImage image;
+    image.width = 3; image.height = 1;
+    image.pixels = {{255, 0, 255, 0}, {200, 100, 50, 128}, {7, 8, 9, 255}};
+    app.container_.blit_image(1, image, litehtml::position(10, 20, 3, 1), litehtml::position(0, 0, 100, 100));
+    assert(uploaded_image_pixels.size() == 3);
+    auto pixel = uploaded_image_pixels[0];
+    assert(pixel.Red == 20 && pixel.Green == 40 && pixel.Blue == 60 && pixel.Alpha == 255);
+    pixel = uploaded_image_pixels[1];
+    assert(pixel.Red == 110 && pixel.Green == 70 && pixel.Blue == 55 && pixel.Alpha == 255);
+    pixel = uploaded_image_pixels[2];
+    assert(pixel.Red == 7 && pixel.Green == 8 && pixel.Blue == 9 && pixel.Alpha == 255);
+
+    // Scaling and clipping must sample the original source rectangle, while
+    // preserving untouched page pixels rather than exposing the desktop.
+    app.container_.blit_image(1, image, litehtml::position(-2, 20, 6, 2), litehtml::position(0, 20, 3, 2));
+    assert(uploaded_image_pixels.size() == 6 && writes.back().x == 0 && writes.back().width == 3);
+    for (unsigned row = 0; row < 2; ++row)
+    {
+        assert(uploaded_image_pixels[row * 3].Red == 110 && uploaded_image_pixels[row * 3].Alpha == 255);
+        assert(uploaded_image_pixels[row * 3 + 1].Red == 110);
+        assert(uploaded_image_pixels[row * 3 + 2].Red == 7);
+    }
+    image_background = {20, 40, 60, 64};
+    image.width = image.height = 1;
+    image.pixels = {{200, 100, 50, 128}};
+    app.container_.blit_image(1, image, litehtml::position(1, 1, 1, 1), litehtml::position(0, 0, 10, 10));
+    pixel = uploaded_image_pixels[0];
+    assert(pixel.Red == 164 && pixel.Green == 88 && pixel.Blue == 52 && pixel.Alpha == 160);
+    image_background = {1, 2, 3, 0};
+    app.container_.blit_image(1, image, litehtml::position(1, 1, 1, 1), litehtml::position(0, 0, 10, 10));
+    pixel = uploaded_image_pixels[0];
+    assert(pixel.Red == 200 && pixel.Green == 100 && pixel.Blue == 50 && pixel.Alpha == 128);
+    image.pixels[0].Alpha = 0;
+    writes.clear();
+    app.container_.blit_image(1, image, litehtml::position(1, 1, 1, 1), litehtml::position(0, 0, 10, 10));
+    assert(writes.empty());
+
+    image_background = {20, 40, 60, 255};
+    app.container_.begin_draw(litehtml::position(0, 0, 100, 100));
+    app.container_.fill_rect(1, litehtml::position(1, 1, 2, 2), 0xc8643280);
+    assert(uploaded_image_pixels.size() == 4 && uploaded_image_pixels[0].Red == 110 &&
+           uploaded_image_pixels[0].Green == 70 && uploaded_image_pixels[0].Blue == 55 &&
+           uploaded_image_pixels[0].Alpha == 255);
+    writes.clear();
+    app.container_.fill_rect(1, litehtml::position(1, 1, 2, 2), 0xff000000);
+    assert(writes.empty());
+    app.container_.end_draw();
+    capture_image_pixels = false;
+    image_background = {1, 2, 3, 255};
 }
 
 static void test_load_rollback(BrowserApp &app)
@@ -475,6 +566,9 @@ static void test_cache_bounds()
     std::size_t bytes = 0;
     for (const auto &entry : app.resource_cache_) bytes += entry.result.body.size();
     assert(bytes == 12 * mib && app.resource_cache_.size() == 2);
+    assert(app.find_cached_resource("https://cache.test/a"));
+    ++cookie_generation;
+    assert(!app.find_cached_resource("https://cache.test/a"));
     // Replacing an entry is also valid when the source is the cache itself.
     app.store_cached_resource(app.resource_cache_.back().url, app.resource_cache_.back().result);
     response.body.assign(17 * mib, 'e');
@@ -595,6 +689,204 @@ static void test_modern_chrome()
     assert(ime_utf8_valid(view.text.c_str(), view.text.size() + 1));
 }
 
+
+static void test_web_forms()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    response_body = "<html><body><form action='/s?discard=1#results'>"
+        "<input name='ie' type='hidden' value='utf-8'>"
+        "<input id='kw' name='wd' placeholder='Search'>"
+        "<input id='su' type='submit' value='Search'>"
+        "<input name='disabled' disabled value='no'>"
+        "</form></body></html>";
+    const auto page = response_body;
+    app.navigate_to("https://forms.test/"); app.load_current_url();
+    assert(app.document_ && app.forms_.controls.size() == 4);
+    auto input = app.document_->root()->select_one("#kw");
+    const auto box = input->get_placement();
+    assert(box.width > 50 && box.height >= 20);
+    app.process_pointer_click(box.x + 5, app.content_y() + box.y + 5);
+    assert(app.input_mode_ == BrowserInputMode::Page && last_ime.flags == XIME_CONTEXT_ENABLED);
+    for (const auto *text : {"中", "文", "a"})
+    {
+        uint64_t packed = 0;
+        std::memcpy(&packed, text, std::strlen(text));
+        app.handle_message(MSG_CHAR, 0, packed);
+    }
+    assert(std::string(input->get_attr("value")) == "中文a");
+    app.handle_message(MSG_SPCHAR, 0, '\b');
+    assert(std::string(input->get_attr("value")) == "中文");
+    app.handle_message(MSG_SPCHAR, 0, '\b');
+    assert(std::string(input->get_attr("value")) == "中");
+    uint64_t packed = 0;
+    std::memcpy(&packed, "文", 3);
+    app.handle_message(MSG_CHAR, 0, packed);
+    app.render();
+    app.handle_message(MSG_SPCHAR, 0, '\n');
+    assert(app.load_pending_ && app.pending_url_ == "https://forms.test/s?ie=utf-8&wd=%E4%B8%AD%E6%96%87#results");
+    response_body = "<html><body><a href='/article'>result</a><a href='/s?wd=x&pn=10'>next</a></body></html>";
+    app.load_current_url();
+    assert(app.document_ && app.history_index_ == 1);
+    app.go_history(-1);
+    response_body = page; app.load_current_url();
+    assert(std::string(app.document_->root()->select_one("#kw")->get_attr("value")) == "中文");
+    app.handle_message(MSG_SPCHAR, 0, '\t');
+    assert(app.input_mode_ == BrowserInputMode::Page);
+    app.handle_message(MSG_SPCHAR, 0, '\t');
+    assert(app.forms_.controls[app.focused_form_].kind == browser_forms::Kind::Submit);
+    app.handle_message(MSG_SPCHAR, 0, '\n');
+    assert(app.load_pending_ && app.pending_url_.find("wd=%E4%B8%AD%E6%96%87") != std::string::npos);
+}
+
+static void offer_paste(XClipU64 paste, const XImeContext &context, const std::string &text)
+{
+    PasteFixture fixture;
+    fixture.info.size = sizeof(fixture.info);
+    fixture.info.version = XCLIP_ABI_VERSION;
+    fixture.info.window = context.window;
+    fixture.info.control = context.control;
+    fixture.info.count = 1;
+    fixture.info.entries[0].format = XCLIP_TEXT;
+    fixture.info.entries[0].bytes = text.size();
+    fixture.text = text;
+    paste_fixtures[paste] = std::move(fixture);
+}
+
+static void type_scalars(BrowserApp &app, std::initializer_list<const char *> scalars)
+{
+    for (const auto *text : scalars)
+    {
+        uint64_t packed = 0;
+        std::memcpy(&packed, text, std::strlen(text));
+        app.handle_message(MSG_CHAR, 0, packed);
+    }
+}
+
+static void test_form_rebuild_focus_and_clipboard()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    response_body = "<html><body><form id='search' action='/s'>"
+        "<input id='kw' name='wd' maxlength='4'>"
+        "<input id='readonly' name='readonly' readonly value='locked'>"
+        "<input id='limited' name='limited' maxlength='2'>"
+        "<textarea id='notes' name='notes'></textarea></form></body></html>";
+    app.navigate_to("https://rebuild.test/");
+    app.load_current_url();
+    auto query = app.document_->root()->select_one("#kw");
+    const auto original_index = app.forms_.index_of(query);
+    app.focus_form(static_cast<int>(original_index));
+    type_scalars(app, {"中", "文"});
+    app.page_cursor_ = 3;
+    app.page_anchor_ = 6;
+    app.update_ime_context();
+    const auto old_context = last_ime;
+    const auto key = app.forms_.controls[original_index].key;
+    assert(old_context.flags == XIME_CONTEXT_ENABLED);
+    // A deferred script/CSS rebuild can introduce an earlier control while
+    // an IME composition or clipboard transfer still targets the old tree.
+    const auto marker = app.prepared_html_.find("<input id='kw'");
+    assert(marker != std::string::npos);
+    app.prepared_html_.insert(marker, "<input id='inserted' name='new' value='server'>");
+    offer_paste(1001, old_context, "stale clipboard");
+    app.rebuild_resource_document(true);
+    query = app.document_->root()->select_one("#kw");
+    const auto rebuilt_index = app.forms_.index_of(query);
+    assert(rebuilt_index == original_index + 1);
+    assert(app.input_mode_ == BrowserInputMode::Page && app.focused_form_ == static_cast<int>(rebuilt_index));
+    assert(app.forms_.controls[rebuilt_index].key == key);
+    assert(app.forms_.controls[rebuilt_index].value == "中文");
+    assert(std::string(app.page_input_) == "中文" && app.page_len_ == 6);
+    assert(app.page_cursor_ == 3 && app.page_anchor_ == 6);
+    assert(std::string(query->get_attr("value")) == "中文");
+    assert(last_ime.flags == XIME_CONTEXT_ENABLED && last_ime.control != old_context.control);
+    const auto new_context = last_ime;
+    app.handle_message(MSG_PASTE, 1001, old_context.control);
+    assert(paste_fixtures.count(1001) == 0 && finished_pastes.back() == 1001);
+    assert(app.forms_.controls[rebuilt_index].value == "中文" && std::string(app.page_input_) == "中文");
+    offer_paste(1002, new_context, "测");
+    app.handle_message(MSG_PASTE, 1002, new_context.control);
+    assert(app.forms_.controls[rebuilt_index].value == "中测" && std::string(app.page_input_) == "中测");
+    assert(paste_fixtures.count(1002) == 0 && finished_pastes.back() == 1002);
+
+    const auto active_context = last_ime;
+    offer_paste(1003, active_context, "removed field");
+    const auto input_start = app.prepared_html_.find("<input id='kw'");
+    const auto input_end = app.prepared_html_.find('>', input_start);
+    assert(input_start != std::string::npos && input_end != std::string::npos);
+    app.prepared_html_.erase(input_start, input_end - input_start + 1);
+    app.rebuild_resource_document(true);
+    assert(app.focused_form_ == -1 && app.input_mode_ == BrowserInputMode::None && last_ime.flags == 0);
+    assert(!app.document_->root()->select_one("#kw"));
+    app.handle_message(MSG_PASTE, 1003, active_context.control);
+    assert(paste_fixtures.count(1003) == 0 && finished_pastes.back() == 1003);
+    assert(std::string(app.document_->root()->select_one("#inserted")->get_attr("value")) == "server");
+    app.handle_message(MSG_CHAR, 0, 'x');
+    assert(app.input_mode_ == BrowserInputMode::None);
+
+    const auto readonly_element = app.document_->root()->select_one("#readonly");
+    const auto readonly_index = app.forms_.index_of(readonly_element);
+    app.focus_form(static_cast<int>(readonly_index), true);
+    assert(app.input_mode_ == BrowserInputMode::Page && last_ime.flags == 0);
+    type_scalars(app, {"改"});
+    app.handle_message(MSG_SPCHAR, 0, '\b');
+    assert(app.forms_.controls[readonly_index].value == "locked" && std::string(app.page_input_) == "locked");
+    assert(app.page_len_ == 6 && app.page_cursor_ == 6 && app.page_anchor_ == 0);
+
+    const auto limited_element = app.document_->root()->select_one("#limited");
+    const auto limited_index = app.forms_.index_of(limited_element);
+    app.focus_form(static_cast<int>(limited_index));
+    type_scalars(app, {"中", "文"});
+    const auto full_context = last_ime;
+    type_scalars(app, {"a", "😀"});
+    assert(app.forms_.controls[limited_index].value == "中文" && std::string(app.page_input_) == "中文");
+    assert(app.page_len_ == 6 && app.page_cursor_ == 6 && app.page_anchor_ == 6);
+    offer_paste(1004, full_context, "too long");
+    app.handle_message(MSG_PASTE, 1004, full_context.control);
+    assert(paste_fixtures.count(1004) == 0 && finished_pastes.back() == 1004);
+    assert(app.forms_.controls[limited_index].value == "中文" && std::string(app.page_input_) == "中文");
+    app.focus_form(static_cast<int>(limited_index), true);
+    type_scalars(app, {"😀"});
+    assert(app.forms_.controls[limited_index].value == "😀" && std::string(app.page_input_) == "😀");
+    assert(app.page_len_ == 4 && app.page_cursor_ == 4 && app.page_anchor_ == 4);
+
+    // A refetch can reject the old edit under a tighter maxlength and supply
+    // a different UTF-8 default. Old byte offsets must not split that scalar.
+    app.focus_form(static_cast<int>(limited_index), true);
+    type_scalars(app, {"a", "b"});
+    app.handle_message(MSG_KEYDOWN, 0, BROWSER_KEY_HOME);
+    app.handle_message(MSG_KEYDOWN, 0, BROWSER_KEY_RIGHT);
+    assert(app.page_cursor_ == 1 && app.page_anchor_ == 1);
+    const std::string old_field = "<input id='limited' name='limited' maxlength='2'>";
+    const auto field_offset = app.prepared_html_.find(old_field);
+    assert(field_offset != std::string::npos);
+    app.prepared_html_.replace(field_offset, old_field.size(),
+        "<input id='limited' name='limited' maxlength='1' value='星'>");
+    app.rebuild_resource_document(true);
+    assert(app.input_mode_ == BrowserInputMode::Page && app.forms_.controls[app.focused_form_].value == "星");
+    assert(std::string(app.page_input_) == "星" && app.page_len_ == 3);
+    assert(ime_utf8_valid(std::string(app.page_input_, app.page_cursor_).c_str(), app.page_cursor_ + 1));
+    assert(ime_utf8_valid(std::string(app.page_input_, app.page_anchor_).c_str(), app.page_anchor_ + 1));
+
+    const auto textarea = app.document_->root()->select_one("#notes");
+    const auto textarea_index = app.forms_.index_of(textarea);
+    app.focus_form(static_cast<int>(textarea_index));
+    offer_paste(1005, last_ime, "first\r\nsecond\tline");
+    app.handle_message(MSG_PASTE, 1005, last_ime.control);
+    assert(app.forms_.controls[textarea_index].value == "first\nsecond\tline");
+    assert(std::string(app.page_input_) == app.forms_.controls[textarea_index].value);
+
+    const auto finished = finished_pastes.size();
+    offer_paste(1006, last_ime, "ignored while parser owns document");
+    offer_paste(1007, last_ime, "");
+    app.enqueue_message(MSG_PASTE, 1006, last_ime.control);
+    app.enqueue_message(MSG_EDIT, XCLIP_EDIT_SELECT_ALL, 1007);
+    app.drain_messages(true);
+    assert(paste_fixtures.empty() && finished_pastes.size() == finished + 2);
+    assert(finished_pastes[finished] == 1006 && finished_pastes.back() == 1007);
+}
+
 int main()
 {
     BrowserApp app;
@@ -606,7 +898,10 @@ int main()
     test_progressive_resources(app);
     test_cache_bounds();
     test_clip(app);
+    test_image_alpha(app);
     test_event_queue(app);
     test_modern_chrome();
+    test_web_forms();
+    test_form_rebuild_focus_and_clipboard();
     assert(browser_parser_live_allocations() == 0);
 }

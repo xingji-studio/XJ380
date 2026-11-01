@@ -451,5 +451,95 @@ int main()
     result = browser_fetch_url("http://cache.test/");
     assert(result.ok && result.cache_control == "max-age=300" && result.cache_age == 200 && result.cache_vary_star);
     xapi_HttpCloseIdleConnections();
-    std::puts("Browser/native HTTP redirects, framing, consent, bounded retries, cancellation and lifetime: PASS");
+    // Intermediate redirect headers establish the same session used by a
+    // subsequent search/result navigation. Repeated Set-Cookie are independent.
+    fixture({"HTTP/1.1 302 Found\r\nLocation: /search\r\nContent-Length: 0\r\n"
+             "Set-Cookie: session=first; Path=/; Secure; HttpOnly\r\n"
+             "Set-Cookie: preference=zh; Domain=.cookie.test; Path=/; Secure\r\n\r\n", response("results")});
+    BrowserFetchOptions navigation;
+    navigation.top_level_navigation = true;
+    navigation.cookie_site = "https://www.cookie.test/";
+    result = browser_fetch_url("https://www.cookie.test/start", navigation);
+    assert(result.ok && result.final_url == "https://www.cookie.test/search" && requests.size() == 2);
+    assert(requests[0].find("Cookie:") == std::string::npos);
+    assert(requests[1].find("Cookie: session=first; preference=zh\r\n") != std::string::npos);
+    assert(result.cache_control.find("no-store") != std::string::npos && objects.empty());
+
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+             "Set-Cookie: session=gone; Path=/; Secure; Max-Age=0\r\n\r\nok"});
+    result = browser_fetch_url("https://www.cookie.test/delete", navigation);
+    assert(result.ok && requests[0].find("session=first") != std::string::npos && objects.empty());
+    fixture({response("next page")});
+    result = browser_fetch_url("https://www.cookie.test/search?pn=10", navigation);
+    assert(result.ok && requests[0].find("session=") == std::string::npos);
+    assert(requests[0].find("Cookie: preference=zh\r\n") != std::string::npos && objects.empty());
+
+    fixture({"HTTP/1.1 302 Found\r\nLocation: https://result.test/landing\r\nContent-Length: 0\r\n\r\n",
+             response("linked result")});
+    result = browser_fetch_url("https://www.cookie.test/link", navigation);
+    assert(result.ok && requests[0].find("preference=zh") != std::string::npos);
+    assert(requests[1].find("Cookie:") == std::string::npos && objects.empty());
+
+    // A reset after valid response headers must not discard Set-Cookie. A
+    // malformed header section must not publish cookies into the session.
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n"
+             "Set-Cookie: retained=yes; Path=/\r\n\r\nshort"});
+    receive_failures = {-ECONNRESET};
+    BrowserFetchOptions once;
+    once.max_retries = 0;
+    result = browser_fetch_url("http://failure-cookie.test/", once);
+    assert(!result.ok && objects.empty());
+    fixture({response("after reset")});
+    result = browser_fetch_url("http://failure-cookie.test/", once);
+    assert(result.ok && requests[0].find("Cookie: retained=yes\r\n") != std::string::npos && objects.empty());
+    fixture({"HTTP/1.1 200 OK\r\nSet-Cookie: invalid=yes; Path=/\r\n"
+             "Content-Length: 1\r\nContent-Length: 2\r\n\r\nx"});
+    result = browser_fetch_url("http://invalid-cookie.test/", once);
+    assert(!result.ok && objects.empty());
+    fixture({response("after invalid headers")});
+    result = browser_fetch_url("http://invalid-cookie.test/", once);
+    assert(result.ok && requests[0].find("Cookie:") == std::string::npos && objects.empty());
+
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+             "Set-Cookie: strict=1; Path=/; SameSite=Strict; Secure\r\n"
+             "Set-Cookie: lax=1; Path=/; Secure\r\n\r\nok"});
+    result = browser_fetch_url("https://same-cookie.test/", navigation);
+    assert(result.ok && objects.empty());
+    fixture({response("cross-site resource")});
+    BrowserFetchOptions subresource;
+    subresource.cookie_site = "https://other.test/";
+    result = browser_fetch_url("https://same-cookie.test/image", subresource);
+    assert(result.ok && requests[0].find("Cookie:") == std::string::npos && objects.empty());
+    fixture({response("cross-site navigation")});
+    subresource.top_level_navigation = true;
+    result = browser_fetch_url("https://same-cookie.test/page", subresource);
+    assert(result.ok && requests[0].find("Cookie: lax=1\r\n") != std::string::npos && objects.empty());
+
+    // A concurrent session change must not turn an older anonymous response
+    // into a fresh entry in the new session's URL-only resource cache.
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nCache-Control: max-age=300\r\n\r\nold",
+             "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nSet-Cookie: session=new; Path=/\r\n\r\nnew"});
+    connection_stalls = {true, false};
+    BrowserFetchTask older("http://generation-cookie.test/before", once);
+    assert(!older.poll());
+    result = browser_fetch_url("http://generation-cookie.test/change", once);
+    assert(result.ok && result.body == "new");
+    connection_stalls[0] = false;
+    while (!older.poll()) {}
+    result = older.take_result();
+    assert(result.ok && result.body == "old" && result.cache_control.find("no-store") != std::string::npos);
+    assert(requests[0].find("Cookie:") == std::string::npos && objects.empty());
+
+    fixture({"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"});
+    result = browser_fetch_url("http://loop.test/", once);
+    assert(!result.ok && result.error_code == -ELOOP && requests.size() == 9 && objects.empty());
+    std::puts("Browser cookies, redirects, framing, consent, bounded retries, cancellation and lifetime: PASS");
 }
