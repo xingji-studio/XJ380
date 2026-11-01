@@ -19,6 +19,8 @@
 #include <cassert>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
+#include <map>
 
 // Only access control changes in the harness; every tested implementation is
 // compiled directly from the production source, including the real renderer.
@@ -30,6 +32,8 @@ static std::string response_body = "<html><body>first version</body></html>";
 static std::string response_charset;
 static unsigned requests;
 static bool stop_on_fetch;
+static std::map<std::string, BrowserFetchResult> routed_responses;
+static std::vector<std::string> request_urls;
 enum class FetchAction { None, FindNext, Supersede, Stop, Throw };
 static FetchAction fetch_action;
 static std::string action_url;
@@ -40,6 +44,7 @@ static std::vector<DrawCall> rectangles, writes;
 BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchOptions &options)
 {
     ++requests;
+    request_urls.push_back(url);
     BrowserFetchResult result;
     if (fetch_action != FetchAction::None && url == action_url && g_app != nullptr)
     {
@@ -71,10 +76,54 @@ BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchO
     result.content_type = "text/html";
     result.charset = response_charset;
     result.body = response_body;
+    if (routed_responses.count(url)) return routed_responses.at(url);
     return result;
 }
 
-bool browser_decode_image(const std::string &, const std::string &, BrowserDecodedImage &, std::string &) { return false; }
+struct BrowserFetchTask::Impl
+{
+    std::string url;
+    BrowserFetchOptions options;
+    BrowserFetchResult response;
+    unsigned polls = 0;
+    bool finished = false, started = false;
+};
+BrowserFetchTask::BrowserFetchTask(const std::string &url, const BrowserFetchOptions &options) : impl_(new Impl)
+{
+    impl_->url = url;
+    impl_->options = options;
+}
+BrowserFetchTask::~BrowserFetchTask() = default;
+bool BrowserFetchTask::poll(bool allow_start)
+{
+    if (impl_->finished) return true;
+    if (!allow_start && !impl_->started) return false;
+    impl_->started = true;
+    if (impl_->url.find("slow-image") != std::string::npos && ++impl_->polls < 5) return false;
+    impl_->response = browser_fetch_url(impl_->url, impl_->options);
+    impl_->finished = true;
+    return true;
+}
+bool BrowserFetchTask::active() const { return impl_->started && !impl_->finished; }
+bool BrowserFetchTask::done() const { return impl_->finished; }
+void BrowserFetchTask::cancel() { impl_->finished = true; impl_->response.cancelled = true; }
+const BrowserFetchResult &BrowserFetchTask::result() const { return impl_->response; }
+BrowserFetchResult BrowserFetchTask::take_result() { return std::move(impl_->response); }
+
+bool browser_decode_image(const std::string &data, const std::string &, BrowserDecodedImage &image, std::string &)
+{
+    if (data != "image-fixture") return false;
+    image.width = 32; image.height = 64;
+    image.pixels.assign(32 * 64, XCOLORA{255, 255, 255, 255});
+    return true;
+}
+
+extern "C" unsigned long long browser_http_now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+extern "C" void browser_http_close_idle() {}
 
 extern "C" void xapi_GetCurrentUser(BrowserUserInfo *user) { std::memset(user, 0, sizeof(*user)); }
 extern "C" int xapi_parseJson(const char *, xapi_JsonDocument *) { return XAPI_JSON_PARSE_SYNTAX_ERROR; }
@@ -305,6 +354,136 @@ static void test_event_queue(BrowserApp &app)
     assert(app.find_len_ == 100);
 }
 
+static void test_stop_after_page_load(BrowserApp &app)
+{
+    g_app = &app;
+    response_body = "<html><body>committed page</body></html>";
+    app.navigate_to("https://example.test/after-load");
+    app.load_current_url();
+    assert(!app.loading_ && !app.load_pending_);
+    const auto document = app.document_;
+    stop_on_fetch = true;
+    const auto stopped = app.fetch_resource("https://example.test/lazy-image.svg");
+    stop_on_fetch = false;
+    assert(stopped.cancelled && app.cancelled_ && app.active_fetches_ == 0);
+    assert(app.document_ == document && !app.command_enabled(BrowserCommand::Stop));
+    const unsigned int before = requests;
+    // Rendering the remainder of the stopped page must not start more requests.
+    assert(app.fetch_resource("https://example.test/another-image.svg").cancelled);
+    assert(requests == before);
+    app.navigate_to("https://example.test/after-stop");
+    app.load_current_url();
+    assert(!app.cancelled_ && app.document_ && app.current_url_ == "https://example.test/after-stop");
+    g_app = nullptr;
+}
+
+static BrowserFetchResult fixture_response(const std::string &url, const std::string &type, const std::string &body)
+{
+    BrowserFetchResult result;
+    result.ok = true; result.status_code = 200; result.final_url = url;
+    result.content_type = type; result.body = body;
+    return result;
+}
+
+static void settle_resources(BrowserApp &app)
+{
+    for (unsigned int i = 0; i < 80 && app.resources_pending(); ++i)
+    {
+        app.drain_messages();
+        app.pump_resources();
+        if (app.need_redraw_) app.render();
+    }
+    assert(!app.resources_pending());
+}
+
+static void test_progressive_resources(BrowserApp &app)
+{
+    const std::string origin = "https://progress.test";
+    g_app = &app;
+    routed_responses.clear(); request_urls.clear();
+    response_body = "<html><head><link rel='stylesheet' href='/critical.css'>"
+                    "<script type='module' src='/unsupported.js'></script>"
+                    "<script defer src='/deferred.js'></script></head><body><p>first screen</p>"
+                    "<img src='/slow-image.png' width='32' height='64'></body></html>";
+    routed_responses[origin + "/critical.css"] = fixture_response(origin + "/critical.css", "text/css", "p{color:red}");
+    routed_responses[origin + "/deferred.js"] = fixture_response(origin + "/deferred.js", "text/javascript",
+        "document.write('<p>deferred literal</p>');");
+    routed_responses[origin + "/slow-image.png"] = fixture_response(origin + "/slow-image.png", "image/png", "image-fixture");
+    app.navigate_to(origin + "/page");
+    app.load_current_url();
+    assert(app.document_ && app.page_text_.find("first screen") != std::string::npos);
+    assert(app.page_text_.find("deferred literal") == std::string::npos);
+    assert(app.image_cache_.empty() || !app.find_cached_image(origin + "/slow-image.png"));
+    assert(std::find(request_urls.begin(), request_urls.end(), origin + "/slow-image.png") == request_urls.end());
+    assert(std::find(request_urls.begin(), request_urls.end(), origin + "/unsupported.js") == request_urls.end());
+    assert(app.command_enabled(BrowserCommand::Stop));
+    app.render(); // Initial paint is complete before the slow image request.
+    settle_resources(app);
+    assert(app.page_text_.find("deferred literal") != std::string::npos);
+    const auto *image = app.find_cached_image(origin + "/slow-image.png");
+    assert(image && !image->failed && image->image.width == 32 && image->image.height == 64);
+    assert(!app.command_enabled(BrowserCommand::Stop));
+
+    // An explicit fresh resource can be reused by another navigation, while a
+    // manual reload still requests new bytes.
+    auto cached = fixture_response(origin + "/cached.css", "text/css", "p{color:blue}");
+    cached.cache_control = "public, max-age=300";
+    cached.cache_age = 301;
+    assert(resource_expiration(cached) == 0);
+    cached.cache_age = 0;
+    cached.cache_vary_star = true;
+    assert(resource_expiration(cached) == 0);
+    cached.cache_vary_star = false;
+    app.store_cached_resource(origin + "/cached.css", cached);
+    response_body = "<html><head><link rel='stylesheet' href='/cached.css'></head><body>cached page</body></html>";
+    const auto before = request_urls.size();
+    app.navigate_to(origin + "/next"); app.load_current_url(); settle_resources(app);
+    assert(std::find(request_urls.begin() + before, request_urls.end(), origin + "/cached.css") == request_urls.end());
+    app.reload_current(); app.load_current_url(); settle_resources(app);
+    assert(std::find(request_urls.begin() + before, request_urls.end(), origin + "/cached.css") != request_urls.end());
+
+    response_body = "<html><body>stop target<img src='/slow-image-two.png'></body></html>";
+    app.navigate_to(origin + "/stop"); app.load_current_url(); app.render();
+    assert(app.resources_pending());
+    app.pump_resources(); // Start a real queue task before stopping.
+    app.stop_loading();
+    const auto stopped_requests = requests;
+    for (unsigned int i = 0; i < 8; ++i) app.pump_resources();
+    assert(requests == stopped_requests && !app.resources_pending());
+    routed_responses.clear();
+    g_app = nullptr;
+}
+
+static void test_cache_bounds()
+{
+    BrowserApp app;
+    const std::size_t mib = 1024 * 1024;
+    auto response = fixture_response("https://cache.test/a", "text/plain", std::string(4 * mib, 'a'));
+    app.store_cached_resource("https://cache.test/a", response);
+    response.body.assign(8 * mib, 'b');
+    app.store_cached_resource("https://cache.test/b", response);
+    response.body.assign(4 * mib, 'c');
+    app.store_cached_resource("https://cache.test/c", response);
+    response.body.assign(8 * mib, 'd');
+    app.store_cached_resource("https://cache.test/a", response);
+    std::size_t bytes = 0;
+    for (const auto &entry : app.resource_cache_) bytes += entry.result.body.size();
+    assert(bytes == 12 * mib && app.resource_cache_.size() == 2);
+    // Replacing an entry is also valid when the source is the cache itself.
+    app.store_cached_resource(app.resource_cache_.back().url, app.resource_cache_.back().result);
+    response.body.assign(17 * mib, 'e');
+    app.store_cached_resource("https://cache.test/a", response);
+    assert(app.resource_cache_.size() == 1 && app.resource_cache_.front().url == "https://cache.test/c");
+
+    response.body.clear(); response.status_code = 404;
+    for (unsigned int i = 0; i < 130; ++i)
+    {
+        ++app.navigation_serial_;
+        app.decode_image_resource("https://cache.test/missing-" + std::to_string(i), response);
+    }
+    assert(app.image_cache_.size() == 64 && app.image_sizes_.size() == 128);
+}
+
 int main()
 {
     BrowserApp app;
@@ -312,6 +491,9 @@ int main()
     test_scripts(app);
     test_navigation_find_cache(app);
     test_load_rollback(app);
+    test_stop_after_page_load(app);
+    test_progressive_resources(app);
+    test_cache_bounds();
     test_clip(app);
     test_event_queue(app);
     assert(browser_parser_live_allocations() == 0);

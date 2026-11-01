@@ -13,11 +13,11 @@ struct Tls : Object
     Dial                     dial;
     XTlsPeerInfo             info;
     uint64_t                 deadline;
-    char                    *host, *name, *ca_file;
+    char                    *host, *name, *ca_file, *trust_path;
     unsigned char           *ca_data, *pending;
     uint32_t                 ca_bytes, pending_bytes, handshake_want, send_want, receive_want;
     int                      transport_error, entropy_error, clock_error;
-    bool                     initialized, eof, shutdown_started, write_shutdown;
+    bool                     initialized, eof, shutdown_started, write_shutdown, http_reuse, trust_inline;
     mbedtls_ssl_context      ssl;
     mbedtls_ssl_config       config;
     mbedtls_ctr_drbg_context random;
@@ -47,6 +47,7 @@ void destroy(Object *base)
     free(tls->host);
     free(tls->name);
     free(tls->ca_file);
+    free(tls->trust_path);
     free(tls);
 }
 
@@ -128,22 +129,35 @@ int bio_receive(void *context, unsigned char *data, size_t bytes)
     return int(result);
 }
 
+int load_trust(Tls *tls, unsigned char **data, uint32_t *bytes, const char **selected)
+{
+    static const char *const paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
+                                        "/system/ssl/certs/ca-certificates.crt", "/system/ssl/cert.pem"};
+    if (tls->ca_file)
+    {
+        *selected = tls->ca_file;
+        return load_ca_file(tls->ca_file, data, bytes);
+    }
+    int error = -ENOENT;
+    for (const char *path : paths)
+    {
+        *selected = path;
+        error = load_ca_file(path, data, bytes);
+        // A denial or invalid bundle must not fall through to a different CA.
+        if (!error || (error != -ENOENT && error != -ENOTDIR)) break;
+    }
+    return error;
+}
+
 int prepare(Tls *tls)
 {
     if (!tls->ca_data)
     {
-        static const char *paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
-                                      "/system/ssl/certs/ca-certificates.crt", "/system/ssl/cert.pem"};
-        int                error   = -ENOENT;
-        if (tls->ca_file)
-            error = load_ca_file(tls->ca_file, &tls->ca_data, &tls->ca_bytes);
-        else
-            for (const char *path : paths)
-            {
-                error = load_ca_file(path, &tls->ca_data, &tls->ca_bytes);
-                if (!error || (error != -ENOENT && error != -ENOTDIR)) break;
-            }
+        const char *selected = NULL;
+        int error = load_trust(tls, &tls->ca_data, &tls->ca_bytes, &selected);
         if (error) return fail(tls, error, XTLS_FAILURE_TRUST);
+        if (tls->http_reuse && (error = copy_string(selected, 4096, &tls->trust_path)))
+            return fail(tls, error, XTLS_FAILURE_TRUST);
     }
     int error = xapi_tls_runtime_init();
     if (error) return fail(tls, error, XTLS_FAILURE_ENTROPY);
@@ -166,8 +180,11 @@ int prepare(Tls *tls)
         }
     error = mbedtls_x509_crt_parse(&tls->roots, tls->ca_data, tls->ca_bytes + (pem ? 1 : 0));
     if (error) return fail(tls, -EBADMSG, XTLS_FAILURE_TRUST, error);
-    free(tls->ca_data);
-    tls->ca_data                          = NULL;
+    if (!tls->http_reuse)
+    {
+        free(tls->ca_data);
+        tls->ca_data = NULL;
+    }
     static const unsigned char personal[] = "XJ380-XTls-v1";
     error = mbedtls_ctr_drbg_seed(&tls->random, entropy, tls, personal, sizeof(personal) - 1);
     if (error) return fail(tls, tls->entropy_error ? tls->entropy_error : -EIO, XTLS_FAILURE_ENTROPY, error);
@@ -276,6 +293,41 @@ int ensure_ready(Tls *tls, Budget &budget)
     }
 }
 } // namespace
+
+int tls_http_enable_reuse(XTlsHandle handle)
+{
+    Reference ref(handle, kind_tls);
+    if (ref.error) return ref.error;
+    auto *tls = static_cast<Tls *>(ref.object);
+    if (tls->info.state != XTLS_PREPARING || tls->external_cancel) return -EINVAL;
+    tls->http_reuse = true;
+    tls->trust_inline = tls->ca_data != NULL;
+    return 0;
+}
+
+bool tls_http_reuse_trust(XTlsHandle handle, const void *ca_data, uint32_t ca_bytes, const char *ca_file)
+{
+    Reference ref(handle, kind_tls);
+    if (ref.error) return false;
+    auto *tls = static_cast<Tls *>(ref.object);
+    if (!tls->http_reuse || tls->info.state != XTLS_READY || tls->eof || tls->pending ||
+        tls->shutdown_started || cancelled(tls)) return false;
+    if (ca_data)
+        return tls->trust_inline && ca_bytes == tls->ca_bytes && !memcmp(ca_data, tls->ca_data, ca_bytes);
+    if (tls->trust_inline || (ca_file == NULL) != (tls->ca_file == NULL) ||
+        (ca_file && strcmp(ca_file, tls->ca_file))) return false;
+    // Reopen with current rights before reuse. A changed, missing or denied
+    // trust file causes a pool miss; the normal connect path reports/authorizes
+    // it, preserving the browser's existing trust-file permission flow.
+    unsigned char *current = NULL;
+    uint32_t bytes = 0;
+    const char *selected = NULL;
+    int error = load_trust(tls, &current, &bytes, &selected);
+    bool same = !error && tls->trust_path && !strcmp(selected, tls->trust_path) && bytes == tls->ca_bytes &&
+                !memcmp(current, tls->ca_data, bytes);
+    free(current);
+    return same;
+}
 } // namespace xnet_sdk
 
 using namespace xnet_sdk;

@@ -7,7 +7,7 @@
 #include "../xapi/include/string.h"
 
 static_assert(sizeof(BrowserHttpHandle) == sizeof(XHttpHandle), "HTTP handle ABI");
-static_assert(sizeof(BrowserHttpInfo) == 4120, "browser HTTP information ABI");
+static_assert(sizeof(BrowserHttpInfo) == 4128, "browser HTTP information ABI");
 
 extern "C" void xapi_Sleep(unsigned long long ms);
 
@@ -30,6 +30,7 @@ extern "C" long long browser_http_start(const char *url, unsigned long long max_
     request.max_redirects = 8;
     request.total_timeout_ms = static_cast<int32_t>(timeout_ms);
     request.max_response_bytes = max_bytes;
+    request.flags = XHTTP_REUSE_CONNECTION;
     request.ca_file = ca_file;
     XHttpHandle sdk_handle = 0;
     const XNetResult result = xapi_HttpRequestStart(&request, &sdk_handle);
@@ -71,6 +72,8 @@ extern "C" long long browser_http_info(BrowserHttpHandle handle, BrowserHttpInfo
     {
         info->tls_failure = tls.failure;
         info->verify_flags = tls.verify_flags;
+        info->tls_state = tls.state;
+        info->tls_backend_error = tls.backend_error;
     }
     return 0;
 }
@@ -89,6 +92,11 @@ extern "C" void browser_http_cancel(BrowserHttpHandle handle)
 extern "C" void browser_http_close(BrowserHttpHandle handle)
 {
     if (handle) xapi_HttpClose(handle);
+}
+
+extern "C" void browser_http_close_idle(void)
+{
+    xapi_HttpCloseIdleConnections();
 }
 
 extern "C" long long browser_http_authorize_ca(char *out, unsigned int capacity)

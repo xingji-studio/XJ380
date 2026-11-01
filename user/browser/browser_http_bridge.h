@@ -11,6 +11,8 @@ typedef struct BrowserHttpInfo
     unsigned int tls_failure;
     unsigned int verify_flags;
     long long    result;
+    unsigned int tls_state;
+    int          tls_backend_error;
     char         final_url[4096];
 } BrowserHttpInfo;
 
@@ -26,6 +28,7 @@ long long browser_http_header(BrowserHttpHandle handle, const char *name, char *
                                unsigned int *required);
 void browser_http_cancel(BrowserHttpHandle handle);
 void browser_http_close(BrowserHttpHandle handle);
+void browser_http_close_idle(void);
 // Authorize only after a TLS trust-file denial, following the SDK's system CA
 // paths. Never search past a denial, invalid file, or I/O error.
 long long browser_http_authorize_ca(char *path, unsigned int capacity);

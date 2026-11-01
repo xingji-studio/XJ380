@@ -89,8 +89,9 @@ NetClose 可关闭 socket、解析任务、取消对象和网络状态订阅。�
 名称的情形。
 
 `XNetIoOptions.timeout_ms`：0 立即尝试，-1 无限等待，正数是包含排队的本次调用
-总期限，使用单调时钟。`io = NULL` 是立即尝试、无取消对象。立即尝试仍需经过内核
-工作线程，不提供硬实时的调用延迟保证。Open 不等待 DHCP；网络模块尚未初始化时
+总期限，使用单调时钟。`io = NULL` 是立即尝试、无取消对象。普通 I/O 的立即尝试仍需经过内核
+工作线程，不提供硬实时的调用延迟保证。零项目、零超时的 WaitMany 只检查取消对象，
+在内核直接完成验证和查询，不分配任务或等待工作线程。Open 不等待 DHCP；网络模块尚未初始化时
 返回 `-EAGAIN`，未注册原生 provider 时返回 `-ENODEV`。
 
 TCP 收发允许部分完成。正数表示本地实际处理字节数，发送成功不证明对端已经接收。
@@ -318,7 +319,7 @@ HttpRequestStart 接受 XHttpRequestDesc：URL、方法（NULL 为 GET）、额�
 固定二进制请求体、总期限、响应上限、重定向上限、取消对象和 HTTPS CA。方法是
 最长 32 字节 ASCII token；CONNECT 返回 EOPNOTSUPP。请求体最多 1 MiB，Start 时复制。
 当前不提供上传流、
-代理隧道、协议升级、自动解压、Cookie 存储、身份验证协商或连接池。
+代理隧道、协议升级、自动解压、Cookie 存储或身份验证协商。
 
 URL 最多 4095 字节，接受 http/https、显式端口及 IPv6 方括号地址，例如
 `https://[2001:db8::1]/`。本地扩展允许 `[fe80::1%1]`，直接使用数字作用域，
@@ -327,7 +328,7 @@ URL 最多 4095 字节，接受 http/https、显式端口及 IPv6 方括号地�
 不接受用户信息、空白、反斜杠或非 ASCII URL；
 调用方应先编码路径与国际化域名。片段不发送到服务端。
 
-SDK 生成 Host、Connection: close 和 Content-Length，不允许额外请求头覆盖
+SDK 生成 Host、Connection 和 Content-Length，默认使用 Connection: close，不允许额外请求头覆盖
 Host、Connection、Content-Length、Transfer-Encoding、Expect、Upgrade、Trailer。
 请求头名字必须是 token，值不允许 CR/LF 注入。响应按 CRLF 严格解析，不接受折行。
 额外请求头和每组响应头各最多 64 项、共 32768 字节，响应单行最多 8192 字节；
@@ -364,6 +365,18 @@ max_response_bytes=0 表示不设置总响应体限制，仍使用固定缓冲�
 Proxy-Authorization 和 Cookie；HTTPS 到 HTTP 返回 EACCES。应用若允许其他
 目标限制，应在 URL 输入边界执行自己的策略。
 
+GET/HEAD 可通过 `request.flags = XHTTP_REUSE_CONNECTION` 显式启用进程内连接复用；
+其他方法仍关闭连接。`flags` 与旧的零值 `reserved` 字段共用原来的 ABI 位置，未知位返回
+EINVAL。池最多保留 4 条空闲连接，空闲期限 15 秒；没有 HTTP pipelining。
+只有响应长度或完整 chunk/trailer 已消费、未关闭且没有多余输入的连接才进入池。
+取消、协议错误、截断、关闭定界和重定向跳转均关闭本次连接。
+
+复用按协议、主机、端口、TLS 身份和信任配置隔离。默认 CA 文件每次取用连接前按当前
+权限和查找顺序重新读取，内容或权限变化会放弃该连接；证书验证规则保持一致。
+关闭旧请求的句柄或取消对象不会取消已借给另一个请求的连接。
+`xapi_HttpCloseIdleConnections()` 可清空空闲池，例如用户要求刷新时调用；活动请求继续
+由自身句柄管理。没有设置复用标志的应用保持原来的逐请求关闭行为。
+
 ```c
 XHttpRequestDesc request = {0};
 request.size = sizeof(request);
@@ -389,6 +402,18 @@ Ninja 把 TLS/HTTP 和既有 Mbed TLS、编译器 builtins 合并为 `out/xapi/l
 普通应用的链接组自动包含它；只有引用的成员被提取。使用 Native TLS 不会带入
 浏览器的宿主 libc 兼容实现。自定义链接器命令应将该库和应用对象放在同一个
 `--start-group/--end-group` 中，同时保留原有 XAPI、启动和分配器对象。
+
+浏览器的资源加载使用主线程协作队列，最多同时推进 4 个请求；图片下载和解码在首屏
+之后逐步完成，DOM 的布局、绘制和资源查询回调不发起同步网络等待。普通导航只跨页
+复用明确声明且仍有效的 max-age 资源，尊重 Age、no-cache、no-store 和 Vary: *；手动
+刷新重新请求资源并清空空闲连接。可重试的传输故障最多尝试 3 次，间隔 2 秒和 5 秒，
+界面显示原因及倒计时，停止或新导航会取消旧页面的资源任务。
+
+生成构建图时浏览器默认使用独立的分箱堆对象 `out/browser/stdlib_bins.o`，其余应用仍使用
+原来的 XAPI 分配器。比较或回退时可运行
+`BROWSER_HEAP_BINS=0 python3 tools/gen_ninja.py --out build.ninja` 后重新构建；恢复默认时
+去掉该环境变量并再次生成。性能修复应与新内核一起安装：异常和调度入口的 FPU 状态
+保护关系到优化后的分配器及 TLS 正确性，参见 [FPU 回归说明](FPU_CONTEXT.md)。
 
 ## 最小 TCP 调用顺序
 
@@ -419,6 +444,10 @@ python3 tests/run_xnet_qemu.py
 python3 tests/run_xnet_config_qemu.py
 python3 tests/run_xhttp_qemu.py
 python3 tests/run_xnet_ipv6_qemu.py
+python3 -m unittest discover -s tests -p 'test_browser*.py'
+python3 tests/run_browser_qemu.py
+python3 tests/run_browser_https_qemu.py
+python3 tests/run_fpu_context_qemu.py
 ```
 
 主机测试执行真实内核服务和 SDK，覆盖地址值、连接成功/失败/超时、部分收发、

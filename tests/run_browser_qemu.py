@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import struct
+import socket
 import tempfile
 import threading
 import time
@@ -26,11 +27,73 @@ class BrowserPeer(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self.server.requests.append({"path": self.path, "host": self.headers.get("Host")})
+        self.server.requests.append({"path": self.path, "host": self.headers.get("Host"),
+                                     "connection": self.client_address[1], "time": time.monotonic()})
+        count = sum(item["path"] == self.path for item in self.server.requests)
+        if self.path in ("/retry-once", "/retry-exhaust", "/retry-stop", "/retry-switch"):
+            resets = 1 if self.path == "/retry-once" else 3 if self.path == "/retry-exhaust" else 100
+            if count <= resets:
+                # Abort before any HTTP headers: a retryable transport reset,
+                # not a malformed or truncated application response.
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.close_connection = True
+                self.connection.close()
+                return
         headers = {}
         status = 200
         if self.path == "/ready":
             body, content_type = b"ready", "text/plain"
+        elif self.path in ("/pool-first", "/pool-second"):
+            body, content_type = b"pool body", "text/plain"
+        elif self.path.startswith("/retry-controls?"):
+            image = "/retry-switch" if "switch" in self.path else "/retry-stop"
+            body = f'<html><body><h1>Retry resource controls</h1><img src="{image}"></body></html>'.encode()
+            content_type = "text/html"
+        elif self.path == "/progressive":
+            images = ''.join(f'<img src="/progressive-image/{i}.svg">' for i in range(8))
+            body = ('''<!doctype html><html><head>
+<script type="module" src="/module-unneeded.js"></script>
+<script src="/classic-write.js"></script><script defer src="/deferred-write.js"></script>
+</head><body><h1>Progressive first paint</h1><p>Visible before images finish</p>
+<img src="/progressive-image/intrinsic.svg"><p>After intrinsic image</p>
+<div style="height:1000px"></div>''' + images + '</body></html>').encode()
+            content_type = "text/html"
+        elif self.path in ("/classic-write.js", "/deferred-write.js"):
+            text = "Deferred literal write" if "deferred" in self.path else "Classic literal write"
+            body = f'document.write("<p>{text}</p>");'.encode()
+            content_type = "text/javascript"
+        elif self.path == "/module-unneeded.js":
+            body, content_type = b'document.write("module must not execute");', "text/javascript"
+        elif self.path.startswith("/lazy-page?"):
+            mode = "switch" if "switch" in self.path else "stop"
+            body = f'<html><body><h1>Lazy {mode} controls</h1><img src="/slow-image/{mode}.svg"></body></html>'.encode()
+            content_type = "text/html"
+        elif self.path.startswith(("/progressive-image/", "/slow-image/")):
+            progressive = self.path.startswith("/progressive-image/")
+            if progressive:
+                with self.server.image_lock:
+                    self.server.active_images += 1
+                    self.server.max_active_images = max(self.server.max_active_images, self.server.active_images)
+            delay = (3.5 if "/7.svg" in self.path else 1.0) if progressive else 2
+            time.sleep(delay)
+            height = 120 if "intrinsic" in self.path else 32
+            body = (f'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="{height}">'
+                    f'<rect width="32" height="{height}" fill="#00aa44"/></svg>').encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.server.image_completions.append(self.path)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                if progressive:
+                    with self.server.image_lock:
+                        self.server.active_images -= 1
+            return
         elif self.path == "/redirect":
             status = 302
             headers["Location"] = "/page?via=redirect"
@@ -45,6 +108,9 @@ class BrowserPeer(http.server.BaseHTTPRequestHandler):
 <div id="tail" style="height:120px;background:#00aa44">Page bottom</div>
 </body></html>""" % self.server.versions).encode()
             content_type = 'text/html; charset="UTF-8"; example=quoted'
+        elif self.path in ("/retry-once", "/retry-exhaust", "/retry-target"):
+            body = b"<html><body><h1>retry recovered page</h1></body></html>"
+            content_type = "text/html"
         elif self.path == "/assets/style.css":
             body = b"body{margin:0;background:white;color:#123456}h1{font-size:24px}p{font-size:16px}"
             content_type = "text/css"
@@ -87,7 +153,7 @@ class BrowserPeer(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def ppm_to_png(source, destination):
+def read_ppm(source):
     # QEMU screendump emits binary P6 with this three-line header. Keep the
     # fixture self-contained; an optional image package must not silently
     # turn a requested screenshot into an unchecked or missing artifact.
@@ -97,6 +163,29 @@ def ppm_to_png(source, destination):
     width, height = map(int, dimensions.split())
     if len(pixels) != width * height * 3:
         raise OSError("QEMU screenshot is not complete yet")
+    return width, height, pixels
+
+
+def header_notice_pixels(source):
+    # Check the composed screen, not the client drawing buffer. XAPI partial
+    # refresh uses sheet coordinates while drawing uses client coordinates;
+    # a correct in-memory notice can otherwise remain invisible on screen.
+    width, height, pixels = read_ppm(source)
+    background = bytes((22, 50, 79))  # Browser COLOR_HEADER.
+    rows = [row for row in range(height)
+            if pixels[row * width * 3:(row + 1) * width * 3].count(background) > width // 3]
+    assert rows, "Browser toolbar was not visible in " + str(source)
+    count = 0
+    for row in range(max(rows) - 20, max(rows) + 1):
+        line = pixels[row * width * 3:(row + 1) * width * 3]
+        for offset in range(0, len(line), 3):
+            red, green, blue = line[offset:offset + 3]
+            count += red > 80 and red > green * 1.8 and red > blue * 1.8
+    return count
+
+
+def ppm_to_png(source, destination):
+    width, height, pixels = read_ppm(source)
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", binascii.crc32(kind + body) & 0xffffffff)
@@ -125,10 +214,14 @@ def capture(process, work, name):
 def main():
     work = Path(tempfile.mkdtemp(prefix="xj380-browser-qemu-"))
     print("Browser QEMU workspace:", work, flush=True)
+    run("ninja", "-f", "build.ninja", "out/browser.elf", "-j8", cwd=ROOT)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrowserPeer)
     server.daemon_threads = True
     server.requests = []
     server.versions = 0
+    server.image_lock = threading.Lock()
+    server.active_images = server.max_active_images = 0
+    server.image_completions = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         compile_command = ninja_command("out/browser/browser_app.o")
@@ -177,8 +270,11 @@ def main():
                         process.stdin.write("sendkey ret\n")
                         process.stdin.flush()
                         entered = True
-                    for name in ("page-top", "page-bottom", "final-page"):
+                    for name in ("page-top", "page-bottom", "retry-wait", "retry-error", "progressive-first", "final-page"):
                         if name not in snapshots and f"BROWSER_RUNTIME SNAPSHOT {name}" in content:
+                            if name == "progressive-first":
+                                assert not any(item["path"].startswith("/progressive-image/")
+                                               for item in server.requests), server.requests
                             capture(process, work, name)
                             snapshots.add(name)
                     if "BROWSER_RUNTIME COMPLETE" in content:
@@ -192,8 +288,20 @@ def main():
                 assert "BROWSER_RUNTIME COMPLETE failures=0" in content, content[-20000:]
                 assert "BROWSER_RUNTIME FAIL" not in content, content[-20000:]
                 assert "Page fault virtual address (cr2)" not in content, content[-12000:]
-                assert len(snapshots) == 3, snapshots
-                assert any(item["path"] == "/slow" for item in server.requests), server.requests
+                assert len(snapshots) == 6, snapshots
+                notice_pixels = {name: header_notice_pixels(work / (name + ".ppm"))
+                                 for name in ("retry-wait", "retry-error")}
+                assert all(count > 50 for count in notice_pixels.values()), notice_pixels
+                for path, expected in (("/retry-once", 2), ("/retry-exhaust", 4),
+                                       ("/retry-stop", 1), ("/retry-switch", 1)):
+                    assert sum(item["path"] == path for item in server.requests) == expected, server.requests
+                assert all(any(item["path"] == f"/slow-image/{mode}.svg" for item in server.requests)
+                           for mode in ("stop", "switch")), server.requests
+                assert server.max_active_images == 4, server.max_active_images
+                assert not any(item["path"] == "/module-unneeded.js" for item in server.requests), server.requests
+                assert sum(item["path"] == "/deferred-write.js" for item in server.requests) == 1, server.requests
+                pool_requests = [item for item in server.requests if item["path"] in ("/pool-first", "/pool-second")]
+                assert len(pool_requests) == 2 and pool_requests[0]["connection"] == pool_requests[1]["connection"], pool_requests
                 assert all("#" not in item["path"] for item in server.requests), server.requests
                 assert all(item["host"] == f"10.0.2.2:{server.server_port}" for item in server.requests), server.requests
                 process.stdin.write("quit\n")
@@ -206,7 +314,8 @@ def main():
                     process.wait(timeout=5)
         result = {"result": "PASS", "passes": content.count("BROWSER_RUNTIME PASS"), "failures": 0,
                   "host_requests": len(server.requests), "serial": str(serial),
-                  "snapshots": sorted(snapshots), "stopped_via_host_quit": True}
+                  "snapshots": sorted(snapshots), "notice_pixels": notice_pixels, "stopped_via_host_quit": True}
+        result["max_active_image_requests"] = server.max_active_images
         (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2), flush=True)
     finally:

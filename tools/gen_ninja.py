@@ -1008,10 +1008,19 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     user_compile(n, browser_bridge, "user/browser/browser_http_bridge.cpp", "$user_cflags", common_implicit + browser_headers)
     browser_objs.append(browser_bridge)
     user_compile(n, browser_start, "user/browser/browser_start.cpp", "$user_cflags", common_implicit + browser_headers)
+    # Keep the optimized heap local to the browser process. Its TLS startup,
+    # hosted libraries and XAPI callbacks must all use the same malloc family.
+    # BROWSER_HEAP_BINS=0 restores the ordinary runtime for comparison/rollback.
+    browser_runtime = browser_core
+    browser_stdlib = Path("out/browser/stdlib_bins.o")
+    user_compile(n, browser_stdlib, "user/xapi/stdlib.cpp", "$user_cflags -DXAPI_HEAP_BINS=1",
+                 common_implicit + [Path("user/xapi/heap_bins.h")])
+    if os.environ.get("BROWSER_HEAP_BINS", "1") != "0":
+        browser_runtime = [browser_stdlib if obj == Path("out/xapi/stdlib.cpp.o") else obj for obj in browser_core]
     n.build(
         "out/browser.elf",
         "link_browser",
-        browser_core + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
+        browser_runtime + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
         implicit=[browser_builtins, Path("user/browser/browser_eh_frame.ld")],
     )
     targets.append(Path("out/browser.elf"))

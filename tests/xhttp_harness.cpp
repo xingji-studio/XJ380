@@ -23,6 +23,8 @@ static std::vector<std::string>       replies, requests;
 static size_t                         next_reply;
 static uint64_t                       next_handle = 100, pid = 123;
 static bool                           stalled;
+static bool                           peer_stays_open, reuse_scripted;
+static unsigned                       socket_opens;
 static unsigned                       fragment = 3;
 static void (*wait_hook)();
 static XHttpHandle active;
@@ -30,7 +32,7 @@ static XHttpHandle active;
 extern "C" uint64_t enter_syscall(uint64_t nr, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
     if (nr == 39) return pid;
-    if (nr == 24)
+    if (nr == 24 || nr == 7430)
     {
         std::this_thread::yield();
         return 0;
@@ -61,6 +63,7 @@ extern "C" XNetResult xapi_NetClose(XNetHandle h)
 extern "C" XNetResult xapi_NetOpen(const XNetOpenDesc *, XNetHandle *out)
 {
     assert(next_reply < replies.size());
+    ++socket_opens;
     *out          = ++next_handle;
     objects[*out] = {2, next_reply++, 0, false};
     requests.push_back("");
@@ -94,6 +97,14 @@ extern "C" XNetResult xapi_NetSend(XNetHandle h, const void *data, uint64_t n, c
     auto it = objects.find(h);
     if (it == objects.end()) return -EBADF;
     if (stalled) return -EAGAIN;
+    if (reuse_scripted && it->second.cursor == replies[it->second.reply].size() &&
+        requests[it->second.reply].find("\r\n\r\n") != std::string::npos)
+    {
+        assert(next_reply < replies.size());
+        it->second.reply = next_reply++;
+        it->second.cursor = 0;
+        requests.push_back("");
+    }
     if (n > 7) n = 7;
     requests[it->second.reply].append(static_cast<const char *>(data), size_t(n));
     return XNetResult(n);
@@ -106,6 +117,7 @@ extern "C" XNetResult xapi_NetReceive(XNetHandle h, void *data, uint64_t n, cons
     Connection        &c     = it->second;
     const std::string &reply = replies[c.reply];
     size_t             bytes = reply.size() - c.cursor;
+    if (!bytes && peer_stays_open) return -EAGAIN;
     if (bytes > fragment) bytes = fragment;
     if (bytes > n) bytes = size_t(n);
     std::memcpy(data, reply.data() + c.cursor, bytes);
@@ -172,13 +184,21 @@ extern "C" XNetResult xapi_TlsClose(XTlsHandle h)
     return xapi_NetClose(h);
 }
 
+namespace xnet_sdk {
+int tls_http_enable_reuse(XTlsHandle) { return 0; }
+bool tls_http_reuse_trust(XTlsHandle, const void *, uint32_t, const char *) { return true; }
+}
+
 static void fixture(std::initializer_list<std::string> response)
 {
+    assert(xapi_HttpCloseIdleConnections() == 0);
     assert(objects.empty());
     replies = response;
     requests.clear();
     next_reply = 0;
     stalled    = false;
+    peer_stays_open = reuse_scripted = false;
+    socket_opens = 0;
     fragment   = 3;
 }
 static XHttpHandle start(const char *url = "http://a.test/a/b", const char *method = "GET", uint32_t redirects = 0,
@@ -413,4 +433,5 @@ int main()
     pid = 123;
     assert(objects.empty());
     std::puts("HTTP framing, binary streaming, redirects, cancellation, timeout and lifetime: PASS");
+    return 0;
 }

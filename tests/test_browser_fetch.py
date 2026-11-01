@@ -27,6 +27,7 @@ class BrowserFetchTests(unittest.TestCase):
             subprocess.run([
                 "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-Wl,--wrap=clock_gettime",
                 "-idirafter", str(work / "include"),
                 str(work / "network/support.cpp"), str(work / "network/xhttp.cpp"),
                 str(work / "browser/browser_http_bridge.cpp"),

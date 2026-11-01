@@ -1,4 +1,6 @@
 #include "browser_fetch.h"
+#include "browser_resources.h"
+#include "browser_http_bridge.h"
 #include "browser_image_decode.h"
 #include "browser_platform.h"
 #include "browser_events.h"
@@ -457,8 +459,7 @@ static bool is_executable_script_type(const std::string &type)
     }
     return lowered.find("javascript") != std::string::npos ||
            lowered.find("ecmascript") != std::string::npos ||
-           lowered == "module" ||
-           lowered == "text/module";
+           lowered == "text/jscript";
 }
 
 // The compatibility grammar is deliberately limited to complete, literal-only
@@ -1069,10 +1070,13 @@ public:
     void invalidate_view() { invalidate_content(); }
 
 private:
+    friend class BrowserContainer;
     struct CachedResource
     {
         std::string        url;
         BrowserFetchResult result;
+        unsigned int serial = 0;
+        unsigned long long expires = 0;
     };
 
     struct CachedImage
@@ -1080,12 +1084,34 @@ private:
         std::string         url;
         BrowserDecodedImage image;
         bool                failed = false;
+        unsigned int serial = 0;
+        unsigned long long expires = 0;
+    };
+    struct ImageSize
+    {
+        std::string url;
+        int width = 0, height = 0;
+        unsigned int failed_serial = ~0U;
     };
 
+    struct DeferredScript
+    {
+        std::string url, base, marker;
+        bool applied = false;
+    };
+    BrowserResourceQueue resource_jobs_;
+    std::vector<std::string> image_decode_queue_;
+    std::vector<DeferredScript> deferred_scripts_;
+    std::string prepared_html_;
+    unsigned int resource_serial_ = 0, document_serial_ = 0, css_import_count_ = 0;
+    bool force_reload_ = false, resource_failed_ = false, processing_resources_ = false;
+    bool rebuild_pending_ = false;
+    std::string resource_error_, retry_notice_url_;
     BrowserEventQueue      events_;
     bool                   base_url_set_ = false;
     bool                   loading_ = false;
     bool                   cancelled_ = false;
+    unsigned int           active_fetches_ = 0;
     unsigned int           loading_serial_ = 0;
     int                    pending_history_index_ = -1;
     bool                   deferred_resize_ = false;
@@ -1123,6 +1149,7 @@ private:
     int                    find_match_index_ = -1;
     int                    find_match_count_ = 0;
     char                   status_[128] {};
+    std::string            network_notice_;
     std::string            hovered_url_;
     std::string            page_text_;
     std::string            current_url_;
@@ -1131,17 +1158,28 @@ private:
     std::vector<std::string> text_lines_;
     std::vector<CachedResource> resource_cache_;
     std::vector<CachedImage> image_cache_;
+    std::vector<ImageSize> image_sizes_;
 
     void invalidate_header() { header_dirty_ = true; need_redraw_ = true; }
     void invalidate_content() { content_dirty_ = true; need_redraw_ = true; }
     void invalidate_all() { frame_dirty_ = true; header_dirty_ = true; content_dirty_ = true; need_redraw_ = true; }
     void load_current_url();
+    void reset_resource_jobs();
+    bool resources_pending() const;
+    bool enqueue_resource(const std::string &url, unsigned int kind, unsigned int priority = 10);
+    const BrowserFetchResult *resource_response(const std::string &url) const;
+    void pump_resources(bool update_document = true);
+    bool wait_stylesheets(unsigned int serial);
+    void decode_image_resource(const std::string &url, const BrowserFetchResult &response);
+    void rebuild_resource_document(bool recreate);
+    void prioritize_visible_images();
     void render();
     void render_frame();
     void render_header();
     void render_content();
     void refresh_content_view();
     void set_status(const std::string &text);
+    void update_retry_status(const BrowserFetchResult &failure, const BrowserRetryStatus &retry);
     void prepare_text_view(const BrowserFetchResult &response);
     BrowserPreparedDocument prepare_document_html(const BrowserFetchResult &response);
     std::string run_script_compat(const std::string &script_source,
@@ -1150,6 +1188,7 @@ private:
     const BrowserFetchResult *find_cached_resource(const std::string &url) const;
     void store_cached_resource(const std::string &url, const BrowserFetchResult &result);
     const CachedImage *find_cached_image(const std::string &url) const;
+    const ImageSize *find_image_size(const std::string &url) const;
     int  input_right() const { return window_width_ - BROWSER_MARGIN - 152; }
     int  find_right() const { return window_width_ - BROWSER_MARGIN - 152; }
     int  content_x() const { return BROWSER_MARGIN; }
@@ -1429,8 +1468,17 @@ void BrowserContainer::get_image_size(const char *src, const char *baseurl, lite
         return;
     }
 
+    if (const auto *known = app_.find_image_size(resolved))
+        if (known->width > 0 && known->height > 0)
+        {
+            sz.width = static_cast<float>(known->width);
+            sz.height = static_cast<float>(known->height);
+            return;
+        }
     const BrowserDecodedImage *image = app_.load_image_resource(resolved);
     if (image == nullptr || image->empty()) {
+        sz.width = 32;
+        sz.height = 32;
         return;
     }
 
@@ -1584,14 +1632,21 @@ void BrowserContainer::import_css(litehtml::string &text, const litehtml::string
     }
 
     const std::string resolved = browser_resolve_url(resolve_base, url);
-    BrowserFetchResult response = app_.fetch_resource(resolved);
-    if (!response.ok) {
-        log_line("CSS 加载失败：" + resolved + " 错误=" + response.error);
+    if (++app_.css_import_count_ > 64)
+    {
+        app_.resource_failed_ = true;
+        app_.network_notice_ = browser_tr("CSS 导入超过限制", "CSS import limit exceeded");
         return;
     }
-
-    text = response.body;
-    baseurl = response.final_url.empty() ? resolved : response.final_url;
+    const BrowserFetchResult *response = app_.resource_response(resolved);
+    if (!response)
+    {
+        app_.enqueue_resource(resolved, BrowserStylesheet, 0);
+        return;
+    }
+    if (!response->ok || response->status_code < 200 || response->status_code >= 300) return;
+    text = response->body;
+    baseurl = response->final_url.empty() ? resolved : response->final_url;
 }
 
 void BrowserContainer::transform_text(litehtml::string &text, litehtml::text_transform tt)
@@ -1754,6 +1809,24 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
                 discovered.has_base && discovered.base_begin < script.begin ? base_url_ : page_base;
             std::string script_source = html.substr(script.content_begin, script.content_end - script.content_begin);
             const std::string &src = script.src;
+            if (!src.empty() && (script.async || script.defer))
+            {
+                const std::string resolved = resolve_url(src, script_base_url);
+                if (!resolved.empty())
+                {
+                    DeferredScript pending;
+                    pending.url = resolved;
+                    pending.base = script_base_url;
+                    pending.marker = "<!--xj380-deferred-" + std::to_string(navigation_serial_) + "-" +
+                        std::to_string(deferred_scripts_.size()) + "-->";
+                    while (html.find(pending.marker) != std::string::npos) pending.marker.insert(4, "x");
+                    output += pending.marker;
+                    deferred_scripts_.push_back(std::move(pending));
+                    enqueue_resource(resolved, BrowserScript, 20);
+                }
+                cursor = script.end;
+                continue;
+            }
             if (!src.empty()) {
                 const std::string resolved = resolve_url(src, script_base_url);
                 if (!resolved.empty()) {
@@ -1831,10 +1904,44 @@ std::string BrowserApp::resolve_url(const std::string &url, const std::string &b
     return final_url;
 }
 
+static unsigned long long resource_expiration(const BrowserFetchResult &response)
+{
+    if (response.cache_vary_star) return 0;
+    const std::string control = lower_copy(response.cache_control);
+    if (control.find("no-store") != std::string::npos || control.find("no-cache") != std::string::npos) return 0;
+    std::size_t pos = 0;
+    while (pos < control.size())
+    {
+        const auto end = control.find(',', pos);
+        const auto field = trim_copy(control.substr(pos, end == std::string::npos ? end : end - pos));
+        if (field.compare(0, 8, "max-age=") == 0)
+        {
+            std::string value = trim_copy(field.substr(8));
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                value = value.substr(1, value.size() - 2);
+            unsigned long long seconds = 0;
+            if (value.empty()) return 0;
+            for (char ch : value)
+            {
+                if (ch < '0' || ch > '9') return 0;
+                seconds = std::min(3600ULL, seconds * 10 + static_cast<unsigned>(ch - '0'));
+            }
+            const auto now = browser_http_now_ms();
+            return now == ~0ULL || response.cache_age >= seconds ? 0 :
+                now + (seconds - response.cache_age) * 1000;
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return 0;
+}
+
 const BrowserFetchResult *BrowserApp::find_cached_resource(const std::string &url) const
 {
     for (const CachedResource &entry : resource_cache_) {
-        if (entry.url == url) {
+        const unsigned int serial = loading_ ? loading_serial_ : document_serial_;
+        if (entry.url == url && (entry.serial == serial ||
+            (!force_reload_ && entry.expires > browser_http_now_ms()))) {
             return &entry.result;
         }
     }
@@ -1843,16 +1950,21 @@ const BrowserFetchResult *BrowserApp::find_cached_resource(const std::string &ur
 
 void BrowserApp::store_cached_resource(const std::string &url, const BrowserFetchResult &result)
 {
-    for (CachedResource &entry : resource_cache_) {
-        if (entry.url == url) {
-            entry.result = result;
-            return;
-        }
-    }
-
     constexpr std::size_t kMaxCacheBytes = 16 * 1024 * 1024;
-    if (result.body.size() > kMaxCacheBytes) return;
-    std::size_t cached_bytes = result.body.size();
+    CachedResource entry;
+    entry.url = url;
+    entry.serial = navigation_serial_;
+    entry.expires = resource_expiration(result);
+    const bool cacheable = result.body.size() <= kMaxCacheBytes;
+    if (cacheable) entry.result = result;
+
+    // Replacements share the insertion budget. Copy first so the input may
+    // safely refer to an existing entry, then discard its previous bytes.
+    resource_cache_.erase(std::remove_if(resource_cache_.begin(), resource_cache_.end(),
+                                        [&](const CachedResource &item) { return item.url == entry.url; }),
+                          resource_cache_.end());
+    if (!cacheable) return;
+    std::size_t cached_bytes = entry.result.body.size();
     for (const auto &item : resource_cache_) cached_bytes += item.result.body.size();
     while (!resource_cache_.empty() && cached_bytes > kMaxCacheBytes)
     {
@@ -1864,20 +1976,55 @@ void BrowserApp::store_cached_resource(const std::string &url, const BrowserFetc
         resource_cache_.erase(resource_cache_.begin());
     }
 
-    CachedResource entry;
-    entry.url = url;
-    entry.result = result;
     resource_cache_.push_back(std::move(entry));
 }
 
 const BrowserApp::CachedImage *BrowserApp::find_cached_image(const std::string &url) const
 {
     for (const CachedImage &entry : image_cache_) {
-        if (entry.url == url) {
+        const unsigned int serial = loading_ ? loading_serial_ : document_serial_;
+        if (entry.url == url && (entry.serial == serial ||
+            (!force_reload_ && entry.expires > browser_http_now_ms()))) {
             return &entry;
         }
     }
     return nullptr;
+}
+
+const BrowserApp::ImageSize *BrowserApp::find_image_size(const std::string &url) const
+{
+    for (const auto &item : image_sizes_) if (item.url == url) return &item;
+    return nullptr;
+}
+
+void BrowserApp::update_retry_status(const BrowserFetchResult &failure, const BrowserRetryStatus &retry)
+{
+    const std::string reason = browser_fetch_error_message(failure.error_code, failure.tls_failure,
+                                                          g_browser_language == XJ380_LANGUAGE_EN_US);
+    char notice[512];
+    if (retry.phase == BrowserRetryStatus::Phase::Waiting)
+    {
+        std::snprintf(notice, sizeof(notice),
+                      browser_tr("%s；%u 秒后重试（第 %u/%u 次尝试）",
+                                 "%s; retrying in %u s (attempt %u/%u)"),
+                      reason.c_str(), (retry.remaining_ms + 999) / 1000, retry.attempt, retry.max_attempts);
+        set_status(browser_tr("等待重试", "Retry pending"));
+    }
+    else
+    {
+        std::snprintf(notice, sizeof(notice), browser_tr("%s；正在重试（第 %u/%u 次尝试）",
+                                                       "%s; retrying (attempt %u/%u)"),
+                      reason.c_str(), retry.attempt, retry.max_attempts);
+        set_status(browser_tr("正在重试", "Retrying"));
+        log_line(std::string(notice) + " " + failure.error);
+    }
+    network_notice_ = notice;
+    // Fetch callbacks can run during parsing/drawing. Only repaint the
+    // toolbar here; document operations remain on the outer call stack.
+    render_header();
+    // Flush recorded damage, which includes the window decoration offset.
+    // RefreshPartWindow uses sheet coordinates and would miss the last row.
+    xapi_RefreshWindow(window_);
 }
 
 BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
@@ -1894,14 +2041,73 @@ BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
         return inline_result;
     }
 
-    struct FetchContext { BrowserApp *app; unsigned serial; } context {this, navigation_serial_};
+    if (cancelled_)
+    {
+        inline_result.cancelled = true;
+        inline_result.error_code = -125;
+        inline_result.error = inline_result.error_summary = browser_fetch_error_message(-125, 0);
+        return inline_result;
+    }
+    struct FetchScope
+    {
+        unsigned int &count;
+        bool active = true;
+        explicit FetchScope(unsigned int &value) : count(value) { ++count; }
+        void finish()
+        {
+            if (active) --count;
+            active = false;
+        }
+        ~FetchScope() { finish(); }
+    } fetch_scope {active_fetches_};
+    struct FetchContext
+    {
+        BrowserApp *app;
+        unsigned serial;
+        std::string previous_status;
+        bool retrying = false;
+    } context {this, navigation_serial_, status_};
     BrowserFetchOptions options;
     options.keep_running = [](void *value) {
         auto &context = *static_cast<FetchContext *>(value);
         return context.app->continue_fetch() && context.serial == context.app->navigation_serial_;
     };
+    options.retry_status = [](const BrowserFetchResult &failure, const BrowserRetryStatus &retry, void *value) {
+        auto &context = *static_cast<FetchContext *>(value);
+        auto &app = *context.app;
+        if (context.serial != app.navigation_serial_ || app.cancelled_) return;
+        context.retrying = true;
+        app.update_retry_status(failure, retry);
+    };
     options.user_data = &context;
     BrowserFetchResult result = browser_fetch_url(url, options);
+    fetch_scope.finish();
+    if (context.serial == navigation_serial_ && !result.cancelled)
+    {
+        if (context.retrying) set_status(context.previous_status);
+        if (result.ok && context.retrying)
+        {
+            network_notice_.clear();
+            invalidate_header();
+        }
+        else if (!result.ok)
+        {
+            network_notice_ = browser_tr("资源加载失败：", "Resource failed: ") +
+                browser_fetch_error_message(result.error_code, result.tls_failure,
+                                            g_browser_language == XJ380_LANGUAGE_EN_US);
+            invalidate_header();
+        }
+        if (context.retrying || !result.ok)
+        {
+            render_header();
+            xapi_RefreshWindow(window_);
+        }
+    }
+    else if (cancelled_)
+    {
+        render_header();
+        xapi_RefreshWindow(window_);
+    }
     if (result.ok && result.status_code >= 200 && result.status_code < 300)
     {
         const std::string cache_key = result.final_url.empty() ? url : result.final_url;
@@ -1913,42 +2119,277 @@ BrowserFetchResult BrowserApp::fetch_resource(const std::string &url)
     return result;
 }
 
+void BrowserApp::reset_resource_jobs()
+{
+    resource_serial_ = navigation_serial_;
+    image_decode_queue_.clear();
+    rebuild_pending_ = false;
+    resource_error_.clear();
+    retry_notice_url_.clear();
+    BrowserFetchOptions options;
+    options.user_data = this;
+    options.keep_running = [](void *value) {
+        const auto &app = *static_cast<BrowserApp *>(value);
+        return !app.cancelled_ && app.resource_serial_ == app.navigation_serial_;
+    };
+    options.retry_status = [](const BrowserFetchResult &failure, const BrowserRetryStatus &retry, void *value) {
+        auto &app = *static_cast<BrowserApp *>(value);
+        if (!app.cancelled_ && app.resource_serial_ == app.navigation_serial_)
+        {
+            app.retry_notice_url_ = failure.final_url;
+            app.update_retry_status(failure, retry);
+        }
+    };
+    resource_jobs_.reset(options, decode_data_url);
+}
+
+bool BrowserApp::resources_pending() const
+{
+    if (resource_serial_ != navigation_serial_) return false;
+    if (resource_jobs_.pending() || !image_decode_queue_.empty() || rebuild_pending_) return true;
+    for (const auto &script : deferred_scripts_) if (!script.applied) return true;
+    return false;
+}
+
+bool BrowserApp::enqueue_resource(const std::string &url, unsigned int kind, unsigned int priority)
+{
+    if (url.empty() || cancelled_ || resource_serial_ != navigation_serial_) return false;
+    if (const auto *cached = find_cached_resource(url)) return resource_jobs_.provide(url, *cached, kind, priority);
+    if (kind & BrowserImage) resource_jobs_.refetch_image(url);
+    if (resource_jobs_.enqueue(url, kind, priority)) return true;
+    resource_failed_ = true;
+    network_notice_ = browser_tr("页面资源超过数量限制", "Page resource limit exceeded");
+    invalidate_header();
+    return false;
+}
+
+const BrowserFetchResult *BrowserApp::resource_response(const std::string &url) const
+{
+    if (const auto *cached = find_cached_resource(url)) return cached;
+    if (resource_serial_ == navigation_serial_)
+        if (const auto *job = resource_jobs_.find(url))
+            if (job->finished) return &job->response;
+    return nullptr;
+}
+
+void BrowserApp::prioritize_visible_images()
+{
+    if (!document_ || !document_->root()) return;
+    auto visit = [&](auto &&self, const litehtml::element::ptr &element) -> void {
+        if (!element) return;
+        const auto placement = element->get_placement();
+        if (placement.bottom() >= scroll_y_ && placement.y <= scroll_y_ + content_height() * 2)
+        {
+            const char *src = element->get_attr("src");
+            if (src)
+            {
+                const auto url = resolve_url(src, base_url_);
+                if (const auto *job = resource_jobs_.find(url))
+                    if (job->kind & BrowserImage) resource_jobs_.enqueue(url, BrowserImage, 2);
+            }
+        }
+        for (const auto &child : element->children()) self(self, child);
+    };
+    visit(visit, document_->root());
+}
+
+bool BrowserApp::wait_stylesheets(unsigned int serial)
+{
+    while (resource_jobs_.pending(BrowserStylesheet))
+    {
+        if (!continue_fetch() || serial != navigation_serial_) return false;
+        pump_resources(false);
+        xapi_Sleep(1);
+    }
+    return continue_fetch() && serial == navigation_serial_ && !cancelled_;
+}
+
+void BrowserApp::rebuild_resource_document(bool recreate)
+{
+    if (!document_ || prepared_html_.empty()) return;
+    const int old_scroll = scroll_y_, old_match = find_match_index_;
+    std::size_t anchor = 0;
+    int delta = 0;
+    bool anchored = false;
+    for (const auto &run : text_runs_)
+        if (run.box.bottom() > old_scroll)
+        {
+            anchor = run.offset;
+            delta = old_scroll - static_cast<int>(run.box.y);
+            anchored = true;
+            break;
+        }
+    if (recreate)
+    {
+        css_import_count_ = 0;
+        BrowserParserScope parser;
+        litehtml::estring html(prepared_html_);
+        html.encoding = litehtml::encoding::utf_8;
+        html.confidence = litehtml::confidence::certain;
+        auto candidate = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
+        if (resource_jobs_.pending(BrowserStylesheet)) { rebuild_pending_ = true; return; }
+        if (!candidate) return;
+        document_ = std::move(candidate);
+    }
+    container_.set_viewport(content_width(), content_height());
+    document_->render(static_cast<float>(content_width()));
+    page_text_.clear();
+    text_runs_.clear();
+    collect_text(document_->root());
+    update_find_matches();
+    if (old_match >= 0 && old_match < find_match_count_) find_match_index_ = old_match;
+    scroll_y_ = old_scroll;
+    if (anchored)
+        for (const auto &run : text_runs_)
+            if (run.offset >= anchor)
+            {
+                scroll_y_ = static_cast<int>(run.box.y) + delta;
+                break;
+            }
+    clamp_scroll();
+    prioritize_visible_images();
+    invalidate_content();
+}
+
+void BrowserApp::pump_resources(bool update_document)
+{
+    if (processing_resources_ || cancelled_ || resource_serial_ != navigation_serial_) return;
+    processing_resources_ = true;
+    struct PumpScope { bool &flag; ~PumpScope() { flag = false; } } scope {processing_resources_};
+    const auto serial = navigation_serial_;
+    const bool was_pending = resources_pending();
+    bool resized = false, recreate = false;
+    for (const auto *job : resource_jobs_.poll())
+    {
+        if (serial != navigation_serial_ || cancelled_) return;
+        const auto &response = job->response;
+        if (retry_notice_url_ == job->url || (!response.final_url.empty() && retry_notice_url_ == response.final_url))
+        {
+            retry_notice_url_.clear();
+            network_notice_ = resource_error_;
+            set_status(browser_tr("正在加载资源", "Loading resources"));
+        }
+        if (response.ok && response.status_code >= 200 && response.status_code < 300)
+        {
+            store_cached_resource(job->url, response);
+            if (!response.final_url.empty() && response.final_url != job->url)
+                store_cached_resource(response.final_url, response);
+        }
+        else if (!response.cancelled)
+        {
+            resource_failed_ = true;
+            network_notice_ = browser_tr("资源加载失败：", "Resource failed: ") +
+                browser_fetch_error_message(response.error_code, response.tls_failure,
+                                            g_browser_language == XJ380_LANGUAGE_EN_US);
+            if (response.ok) network_notice_ = "HTTP " + std::to_string(response.status_code) + " " + job->url;
+            resource_error_ = network_notice_;
+            log_line(network_notice_ + " " + response.error);
+            invalidate_header();
+        }
+        if (job->kind & BrowserImage) image_decode_queue_.push_back(job->url);
+        if ((job->kind & BrowserStylesheet) && document_ && !loading_) recreate = true;
+    }
+    if (!update_document || loading_) return;
+    // Decode at most one image per turn. No engine callback can enter here.
+    if (!image_decode_queue_.empty())
+    {
+        const auto url = std::move(image_decode_queue_.front());
+        image_decode_queue_.erase(image_decode_queue_.begin());
+        const auto *previous = find_image_size(url);
+        const int width = previous ? previous->width : 0, height = previous ? previous->height : 0;
+        if (const auto *job = resource_jobs_.find(url)) decode_image_resource(url, job->response);
+        resource_jobs_.release_body(url);
+        const auto *current = find_image_size(url);
+        resized = current && current->width > 0 && (current->width != width || current->height != height);
+        invalidate_content();
+    }
+    // Deferred literal compatibility programs retain source order. Unknown
+    // programs still have no effects; module scripts were rejected before IO.
+    for (auto &script : deferred_scripts_)
+    {
+        if (script.applied) continue;
+        const auto *job = resource_jobs_.find(script.url);
+        if (!job) { script.applied = true; continue; }
+        if (!job->finished) break;
+        BrowserPreparedDocument effects;
+        const auto output = job->response.ok ? run_script_compat(job->response.body, script.base, effects) : std::string();
+        const auto marker = prepared_html_.find(script.marker);
+        if (marker != std::string::npos) prepared_html_.replace(marker, script.marker.size(), output);
+        script.applied = true;
+        if (!effects.title_override.empty()) set_html_title(prepared_html_, effects.title_override);
+        if (!output.empty() || !effects.title_override.empty()) recreate = true;
+        if (!effects.redirect_url.empty()) { navigate_to(effects.redirect_url); return; }
+    }
+    if (rebuild_pending_ && !resource_jobs_.pending(BrowserStylesheet)) { recreate = true; rebuild_pending_ = false; }
+    if ((resized || recreate) && document_) rebuild_resource_document(recreate);
+    if (serial != navigation_serial_ || cancelled_) return;
+    if (was_pending && !resources_pending())
+    {
+        if (!resource_failed_) network_notice_.clear();
+        set_status(resource_failed_ ? browser_tr("部分资源失败", "Partial load") : browser_tr("已加载", "Loaded"));
+    }
+}
+
 const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &url)
 {
-    if (url.empty()) {
-        return nullptr;
-    }
+    if (url.empty()) return nullptr;
+    if (const auto *known = find_image_size(url))
+        if (known->failed_serial == navigation_serial_) return nullptr;
+    if (const auto *cached = find_cached_image(url)) return cached->failed ? nullptr : &cached->image;
+    enqueue_resource(url, BrowserImage);
+    // Keep a previous decoded image visible while a reload validates its bytes.
+    for (const auto &entry : image_cache_)
+        if (entry.url == url && !entry.failed) return &entry.image;
+    return nullptr;
+}
 
-    if (const CachedImage *cached = find_cached_image(url)) {
-        return cached->failed ? nullptr : &cached->image;
-    }
-
-    constexpr std::size_t kMaxCachedImages = 16;
-    if (image_cache_.size() >= kMaxCachedImages) {
-        image_cache_.erase(image_cache_.begin());
-    }
-
+void BrowserApp::decode_image_resource(const std::string &url, const BrowserFetchResult &response)
+{
+    auto remember = [&](int width, int height, bool failed) {
+        auto item = std::find_if(image_sizes_.begin(), image_sizes_.end(), [&](const ImageSize &value) {
+            return value.url == url;
+        });
+        if (item == image_sizes_.end())
+        {
+            if (image_sizes_.size() >= 128) image_sizes_.erase(image_sizes_.begin());
+            image_sizes_.push_back({url, width, height, failed ? navigation_serial_ : ~0U});
+        }
+        else
+        {
+            item->width = width; item->height = height;
+            item->failed_serial = failed ? navigation_serial_ : ~0U;
+        }
+    };
     CachedImage entry;
     entry.url = url;
-
-    BrowserFetchResult response = fetch_resource(url);
-    if (!response.ok) {
+    entry.serial = navigation_serial_;
+    entry.expires = resource_expiration(response);
+    auto previous = std::find_if(image_cache_.begin(), image_cache_.end(), [&](const CachedImage &item) {
+        return item.url == url;
+    });
+    if (!response.ok || response.status_code < 200 || response.status_code >= 300)
+    {
+        if (previous != image_cache_.end() && !previous->failed) return;
+        remember(0, 0, true);
         entry.failed = true;
+        if (previous != image_cache_.end()) image_cache_.erase(previous);
+        if (image_cache_.size() >= 64) image_cache_.erase(image_cache_.begin());
         image_cache_.push_back(std::move(entry));
-        log_line("图片加载失败：" + shorten_url_for_log(url) + " 错误=" + response.error +
-                 " 类型=" + (response.content_type.empty() ? std::string("-") : response.content_type));
-        return nullptr;
+        return;
     }
-
+    if (previous != image_cache_.end()) image_cache_.erase(previous);
+    if (image_cache_.size() >= 64) image_cache_.erase(image_cache_.begin());
     std::string decode_error;
     if (!browser_decode_image(response.body, response.content_type, entry.image, decode_error)) {
+        remember(0, 0, true);
         entry.failed = true;
         image_cache_.push_back(std::move(entry));
         log_line("图片解码失败：" + shorten_url_for_log(url) + " 错误=" + decode_error +
                  " 类型=" + (response.content_type.empty() ? std::string("-") : response.content_type));
-        return nullptr;
+        return;
     }
 
+    remember(entry.image.width, entry.image.height, false);
     char info[256];
     std::snprintf(info,
                   sizeof(info),
@@ -1968,7 +2409,7 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
         image_cache_.erase(image_cache_.begin());
     }
     image_cache_.push_back(std::move(entry));
-    return &image_cache_.back().image;
+
 }
 
 void BrowserApp::request_navigation(const std::string &url)
@@ -1998,7 +2439,11 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
         invalidate_all();
         return;
     }
+    resource_jobs_.cancel();
+    image_decode_queue_.clear();
     ++navigation_serial_;
+    cancelled_ = false;
+    network_notice_.clear();
     pending_nav_reason_ = reason;
     suppress_history_record_ = reason != BrowserNavReason::Normal;
     pending_url_ = url;
@@ -2052,11 +2497,15 @@ void BrowserApp::reload_current()
 
 void BrowserApp::stop_loading()
 {
-    if (!loading_ && !load_pending_) return;
+    if (!loading_ && !load_pending_ && !active_fetches_ && !resources_pending()) return;
     cancelled_ = true;
+    resource_jobs_.cancel();
+    image_decode_queue_.clear();
+    browser_http_close_idle();
     load_pending_ = false;
     pending_url_.clear();
     ++navigation_serial_;
+    network_notice_.clear();
     set_status(browser_tr("已停止", "Stopped"));
 }
 
@@ -2181,7 +2630,7 @@ bool BrowserApp::command_enabled(BrowserCommand command) const
     case BrowserCommand::Reload:
         return !current_url_.empty() || input_len_ > 0;
     case BrowserCommand::Stop:
-        return loading_ || load_pending_;
+        return loading_ || load_pending_ || active_fetches_ || resources_pending();
     case BrowserCommand::FindPrev:
     case BrowserCommand::FindNext:
         return find_len_ > 0 && find_match_count_ > 0;
@@ -2750,21 +3199,22 @@ void BrowserApp::load_current_url()
     {
         BrowserApp &app;
         litehtml::document::ptr document;
-        std::string current, base, title, text;
+        std::string current, base, title, text, html;
+        unsigned int document_serial;
         std::vector<std::string> lines;
         std::vector<TextRun> runs;
         std::vector<std::size_t> matches;
-        std::vector<CachedResource> resources;
-        std::vector<CachedImage> images;
+        std::vector<DeferredScript> scripts;
         int scroll, height, match_index, match_count;
         bool old_base_set;
         bool committed = false;
         explicit LoadScope(BrowserApp &owner) : app(owner), document(std::move(owner.document_)),
             current(owner.current_url_), base(std::move(owner.base_url_)), title(std::move(owner.page_title_)),
-            text(std::move(owner.page_text_)),
+            text(std::move(owner.page_text_)), html(std::move(owner.prepared_html_)),
+            document_serial(owner.document_serial_),
             lines(std::move(owner.text_lines_)), runs(std::move(owner.text_runs_)),
             matches(std::move(owner.find_matches_)),
-            resources(std::move(owner.resource_cache_)), images(std::move(owner.image_cache_)),
+            scripts(std::move(owner.deferred_scripts_)),
             scroll(owner.scroll_y_), height(owner.text_content_height_), match_index(owner.find_match_index_),
             match_count(owner.find_match_count_), old_base_set(owner.base_url_set_) {}
         ~LoadScope()
@@ -2782,7 +3232,8 @@ void BrowserApp::load_current_url()
                 app.text_lines_ = std::move(lines);
                 app.text_runs_ = std::move(runs);
                 app.find_matches_ = std::move(matches);
-                app.resource_cache_ = std::move(resources); app.image_cache_ = std::move(images);
+                app.prepared_html_ = std::move(html); app.deferred_scripts_ = std::move(scripts);
+                app.document_serial_ = document_serial;
                 app.scroll_y_ = scroll; app.text_content_height_ = height;
                 app.find_match_index_ = match_index; app.find_match_count_ = match_count;
                 app.update_find_matches();
@@ -2796,9 +3247,14 @@ void BrowserApp::load_current_url()
             app.invalidate_all();
         }
     } load_scope {*this};
+    force_reload_ = reason == BrowserNavReason::Reload;
+    if (force_reload_) browser_http_close_idle();
+    resource_failed_ = false;
+    reset_resource_jobs();
+    network_notice_.clear();
     set_status(browser_tr("正在加载...", "Loading..."));
     render_header();
-    xapi_RefreshPartWindow(window_, 0, 0, window_width_, BROWSER_HEADER_HEIGHT);
+    xapi_RefreshWindow(window_);
     std::string candidate_url;
 
     std::string target = pending_url_.empty() ? std::string(url_input_) : pending_url_;
@@ -2824,6 +3280,19 @@ void BrowserApp::load_current_url()
                 base_url_ = target;
                 scroll_y_ = 0;
                 current_url_ = target;
+                const std::string detail = browser_fetch_error_message(response.error_code, response.tls_failure,
+                                                                        g_browser_language == XJ380_LANGUAGE_EN_US);
+                char attempts[128];
+                std::snprintf(attempts, sizeof(attempts), browser_tr("尝试次数：%u", "Attempts: %u"),
+                              response.attempts);
+                network_notice_ = detail + " (" + attempts + ")";
+                BrowserFetchResult error_page;
+                error_page.content_type = "text/plain";
+                error_page.body = std::string(browser_tr("无法打开网页", "Unable to open page")) + "\n\n" +
+                    target + "\n\n" + detail + "\n" + attempts + "\n\n" +
+                    browser_tr("点击刷新可以重新尝试。网络异常时请检查网络或 VPN 设置。",
+                               "Click Reload to try again. For connection problems, check your network or VPN.");
+                prepare_text_view(error_page);
                 load_scope.committed = true;
                 set_status(browser_tr("加载失败", "Load failed"));
                 invalidate_content();
@@ -2881,6 +3350,8 @@ void BrowserApp::load_current_url()
                 log_line(std::string(browser_tr("JS 重定向：", "JS redirect: ")) +
                          shorten_url_for_log(target) + " -> " + shorten_url_for_log(prepared.redirect_url));
                 target = prepared.redirect_url;
+                deferred_scripts_.clear();
+                reset_resource_jobs();
                 ++compat_redirects;
                 continue;
             }
@@ -2896,6 +3367,14 @@ void BrowserApp::load_current_url()
         text_runs_.clear();
         text_content_height_ = 0;
 
+        prepared_html_ = prepared.html;
+        const auto dependencies = browser_html_scripts(prepared_html_);
+        for (const auto &href : dependencies.stylesheets)
+        {
+            const auto url = resolve_url(href, base_url_);
+            if (!resource_response(url)) enqueue_resource(url, BrowserStylesheet, 0);
+        }
+        if (!wait_stylesheets(serial)) return;
         bool prepared_fallback = !BROWSER_ENABLE_LITEHTML || prepared.fallback_used;
         if (!prepared_fallback) {
             litehtml::estring html(prepared.html);
@@ -2911,7 +3390,14 @@ void BrowserApp::load_current_url()
             container_.set_viewport(content_width(), content_height());
             log_line(browser_tr("开始创建文档", "Creating document"));
             BrowserParserScope parser_scope;
-            document_ = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
+            for (unsigned int pass = 0; pass < 8; ++pass)
+            {
+                css_import_count_ = 0;
+                document_ = litehtml::document::createFromString(html, &container_, litehtml::master_css, BROWSER_USER_CSS);
+                if (!resource_jobs_.pending(BrowserStylesheet)) break;
+                document_.reset();
+                if (!wait_stylesheets(serial)) return;
+            }
             if (document_) {
                 log_line(browser_tr("开始渲染文档", "Rendering document"));
                 document_->render(static_cast<float>(content_width()));
@@ -2936,11 +3422,14 @@ void BrowserApp::load_current_url()
         }
         if (serial != navigation_serial_ || cancelled_) { document_.reset(); return; }
         current_url_ = candidate_url;
+        document_serial_ = serial;
         scroll_to_fragment(target);
         clamp_scroll();
         std::snprintf(url_input_, sizeof(url_input_), "%s", current_url_.c_str());
         input_len_ = input_cursor_ = input_anchor_ = static_cast<int>(std::strlen(url_input_));
-        set_status(browser_tr("已加载", "Loaded"));
+        prioritize_visible_images();
+        set_status(resources_pending() ? browser_tr("正在加载资源", "Loading resources") :
+                   resource_failed_ ? browser_tr("部分资源失败", "Partial load") : browser_tr("已加载", "Loaded"));
         if (reason == BrowserNavReason::Normal) record_history(current_url_);
         else if (reason == BrowserNavReason::History && history_target >= 0 &&
                  history_target < static_cast<int>(history_.size())) history_index_ = history_target;
@@ -3068,7 +3557,9 @@ void BrowserApp::render_header()
     xapi_DrawRect(window_, window_width_ - 136, 16, window_width_ - BROWSER_MARGIN, 44, COLOR_HEADER, true);
     draw_text_clipped(window_width_ - 132, 20, 110, title, COLOR_MUTED);
 
-    if (!hovered_url_.empty()) {
+    if (!network_notice_.empty()) {
+        draw_text_clipped(20, 82, window_width_ - 40, network_notice_, COLOR_ERROR);
+    } else if (!hovered_url_.empty()) {
         draw_text_clipped(180, 82, window_width_ - 200, hovered_url_, COLOR_STATUS);
     }
 }
@@ -3164,7 +3655,7 @@ void BrowserApp::render()
 
     if (header_dirty_) {
         render_header();
-        xapi_RefreshPartWindow(window_, 0, 0, window_width_, BROWSER_HEADER_HEIGHT);
+        xapi_RefreshWindow(window_);
         header_dirty_ = false;
     }
 
@@ -3178,7 +3669,7 @@ void BrowserApp::render()
         content_dirty_ = false;
     }
 
-    need_redraw_ = false;
+    need_redraw_ = frame_dirty_ || header_dirty_ || content_dirty_;
 }
 
 void BrowserApp::initialize_window()
@@ -3215,7 +3706,15 @@ int BrowserApp::run()
         if (need_redraw_) {
             render();
         }
-        xapi_Sleep(BROWSER_LOOP_SLEEP_MS);
+        try { pump_resources(); }
+        catch (const std::exception &error)
+        {
+            resource_jobs_.cancel();
+            image_decode_queue_.clear();
+            log_line(error.what());
+            set_status(browser_tr("资源加载异常", "Resource error"));
+        }
+        xapi_Sleep(resources_pending() ? 1 : BROWSER_LOOP_SLEEP_MS);
     }
 
     return 0;

@@ -70,4 +70,7 @@ int        dial_step(Object *owner, Dial &dial, const char *host, uint16_t port,
 void       dial_close(Dial &dial);
 XNetHandle dial_interest(const Dial &dial, uint32_t *mask);
 int        load_ca_file(const char *path, unsigned char **data, uint32_t *bytes);
+// HTTP opt-in transports keep trust bytes and have no request-owned cancel token.
+int        tls_http_enable_reuse(XTlsHandle tls);
+bool       tls_http_reuse_trust(XTlsHandle tls, const void *ca_data, uint32_t ca_bytes, const char *ca_file);
 } // namespace xnet_sdk

@@ -1,7 +1,9 @@
 #include "browser_fetch.h"
 #include "browser_http_bridge.h"
+#include "browser_retry.h"
 
 #include <cctype>
+#include <cstdio>
 #include <new>
 #include <string>
 
@@ -133,13 +135,19 @@ static void fail(BrowserFetchResult &result, long long code, unsigned int tls_fa
     result.ok = false;
     result.error_code = code;
     result.cancelled = code == FETCH_CANCELLED;
-    if (result.cancelled) result.error = "请求已取消";
-    else if (code == FETCH_TIMEOUT) result.error = "请求超时";
-    else if (code == FETCH_TOO_LARGE) result.error = "响应超过大小限制";
-    else if (tls_failure == TLS_FAILURE_TRUST) result.error = "TLS CA 证书包不可用或访问被拒绝";
-    else if (tls_failure == 2) result.error = "TLS 证书验证失败";
-    else if (tls_failure == 4) result.error = "系统时间无效，无法验证 TLS 证书";
-    else result.error = "网络请求失败 (" + std::to_string(code) + ")";
+    result.error_summary = browser_fetch_error_message(code, tls_failure);
+    result.error = result.error_summary;
+    if (result.tls_state)
+    {
+        // Keep native TLS diagnostics before Close destroys the request. This
+        // string is written to serial.log, rather than exposed as UI controls.
+        char diagnostic[192];
+        std::snprintf(diagnostic, sizeof(diagnostic),
+                      " [HTTP=%u TLS=%u failure=%u backend=%d verify=0x%x]",
+                      result.http_state, result.tls_state, result.tls_failure,
+                      result.tls_backend_error, result.tls_verify_flags);
+        result.error += diagnostic;
+    }
     result.body.clear();
 }
 
@@ -164,111 +172,245 @@ static long long read_header(BrowserHttpHandle handle, const char *name, std::st
 
 } // namespace
 
-BrowserFetchResult browser_fetch_url(const std::string &input_url, const BrowserFetchOptions &options)
+struct BrowserFetchTask::Impl
 {
-    BrowserFetchResult result;
+    enum class Phase { Start, Read, Backoff, Done };
+    BrowserFetchOptions options;
+    BrowserFetchResult response;
     HttpRequest request;
-    try
+    std::string url;
+    Phase phase = Phase::Start;
+    unsigned int attempts = 0, retries = 0, displayed_seconds = ~0U;
+    unsigned long long started = 0, retry_at = 0;
+    bool authorized = false;
+    char ca_file[128] {};
+
+    Impl(const std::string &input, const BrowserFetchOptions &value) : options(value)
     {
-        std::string url;
-        if (!normalize_url(input_url, url) || !options.max_response_bytes)
+        retries = options.max_retries > 2 ? 2 : options.max_retries;
+        if (!normalize_url(input, url) || !options.max_response_bytes)
         {
-            fail(result, -22);
-            result.error = "URL 无效或协议不支持";
-            return result;
+            fail(response, -22);
+            phase = Phase::Done;
         }
-        const unsigned long long started = browser_http_now_ms();
-        if (started == ~0ULL) { fail(result, -5); return result; }
-        bool authorized = false;
-        char ca_file[128] = {};
-        for (;;)
+    }
+
+    void finish_error(long long error, unsigned int tls_failure = 0)
+    {
+        fail(response, error, tls_failure);
+        request.close();
+        if (!response.cancelled && attempts <= retries &&
+            browser_should_retry(error, response.tls_failure))
         {
-            if (!keep_running(options)) { fail(result, FETCH_CANCELLED); return result; }
-            const unsigned long long now = browser_http_now_ms();
-            if (now == ~0ULL || now < started) { fail(result, -5); return result; }
-            if (now - started >= 30000) { fail(result, FETCH_TIMEOUT); return result; }
-            long long error = browser_http_start(url.c_str(), options.max_response_bytes,
-                                                  static_cast<unsigned int>(30000 - (now - started)),
-                                                  authorized ? ca_file : nullptr, &request.handle);
-            if (error < 0) { fail(result, error); return result; }
-            result.body.clear();
-            char buffer[4096];
-            while (true)
+            const auto now = browser_http_now_ms();
+            if (now == ~0ULL) { fail(response, -5); phase = Phase::Done; return; }
+            retry_at = now + browser_retry_delay_ms(attempts - 1);
+            phase = Phase::Backoff;
+            const unsigned int delay = browser_retry_delay_ms(attempts - 1);
+            displayed_seconds = (delay + 999) / 1000;
+            notify(BrowserRetryStatus::Phase::Waiting, delay);
+        }
+        else phase = Phase::Done;
+    }
+
+    void notify(BrowserRetryStatus::Phase next, unsigned int remaining)
+    {
+        if (!options.retry_status) return;
+        BrowserRetryStatus status;
+        status.phase = next;
+        status.attempt = attempts + 1;
+        status.max_attempts = retries + 1;
+        status.remaining_ms = remaining;
+        options.retry_status(response, status, options.user_data);
+    }
+
+    void start(bool new_attempt)
+    {
+        const auto now = browser_http_now_ms();
+        if (now == ~0ULL) { finish_error(-5); return; }
+        if (new_attempt)
+        {
+            ++attempts;
+            response = BrowserFetchResult();
+            response.attempts = attempts;
+            response.final_url = url;
+            started = now;
+            authorized = false;
+            ca_file[0] = 0;
+        }
+        if (now < started) { finish_error(-5); return; }
+        if (now - started >= 30000) { finish_error(FETCH_TIMEOUT); return; }
+        const auto error = browser_http_start(url.c_str(), options.max_response_bytes,
+                                             static_cast<unsigned int>(30000 - (now - started)),
+                                             authorized ? ca_file : nullptr, &request.handle);
+        if (error < 0) { finish_error(error); return; }
+        phase = Phase::Read;
+    }
+
+    void collect(long long error)
+    {
+        BrowserHttpInfo info {};
+        const auto queried = browser_http_info(request.handle, &info);
+        if (queried < 0) { finish_error(queried); return; }
+        response.status_code = static_cast<int>(info.status_code);
+        response.http_state = info.state;
+        response.tls_state = info.tls_state;
+        response.tls_failure = info.tls_failure;
+        response.tls_backend_error = info.tls_backend_error;
+        response.tls_verify_flags = info.verify_flags;
+        response.final_url = info.final_url;
+        if (info.state == HTTP_FAILED && info.result < 0) error = info.result;
+        if (error < 0)
+        {
+            if (error == FETCH_ACCESS && info.tls_failure == TLS_FAILURE_TRUST && !authorized)
             {
-                if (!keep_running(options))
+                request.close();
+                if (!keep_running(options)) { finish_error(FETCH_CANCELLED); return; }
+                error = browser_http_authorize_ca(ca_file, sizeof(ca_file));
+                if (error < 0) { finish_error(error, TLS_FAILURE_TRUST); return; }
+                authorized = true;
+                response.body.clear();
+                start(false);
+                return;
+            }
+            finish_error(error, info.tls_failure);
+            return;
+        }
+        if (info.state != HTTP_COMPLETE) { finish_error(-71); return; }
+        std::string content_type, encoding, age, vary;
+        error = read_header(request.handle, "Content-Type", content_type);
+        if (!error) error = read_header(request.handle, "Content-Encoding", encoding);
+        if (!error) error = read_header(request.handle, "Cache-Control", response.cache_control);
+        if (!error) error = read_header(request.handle, "Age", age);
+        if (!error) error = read_header(request.handle, "Vary", vary);
+        if (error < 0) { finish_error(error); return; }
+        response.cache_vary_star = vary.find('*') != std::string::npos;
+        for (char ch : trim_copy(age))
+        {
+            if (ch < '0' || ch > '9') { response.cache_age = 3600; break; }
+            const unsigned int value = response.cache_age * 10 + static_cast<unsigned int>(ch - '0');
+            response.cache_age = value > 3600 ? 3600 : value;
+        }
+        if (!encoding.empty() && lower_copy(trim_copy(encoding)) != "identity")
+        {
+            finish_error(-95);
+            response.error = response.error_summary = "不支持的内容编码：" + encoding;
+            return;
+        }
+        parse_content_type(content_type, response);
+        response.ok = true;
+        request.close();
+        phase = Phase::Done;
+    }
+
+    bool poll(bool allow_start)
+    {
+        if (phase == Phase::Done) return true;
+        if (!keep_running(options)) { cancel(); return true; }
+        const auto now = browser_http_now_ms();
+        if (now == ~0ULL) { finish_error(-5); return phase == Phase::Done; }
+        if (phase == Phase::Backoff)
+        {
+            if (now < retry_at)
+            {
+                const unsigned int remaining = static_cast<unsigned int>(retry_at - now);
+                const unsigned int seconds = (remaining + 999) / 1000;
+                if (seconds != displayed_seconds)
+                {
+                    displayed_seconds = seconds;
+                    notify(BrowserRetryStatus::Phase::Waiting, remaining);
+                }
+                return false;
+            }
+            if (!allow_start) return false;
+            notify(BrowserRetryStatus::Phase::Starting, 0);
+            phase = Phase::Start;
+            if (!keep_running(options)) { cancel(); return true; }
+        }
+        if (phase == Phase::Start)
+        {
+            if (!allow_start) return false;
+            start(true);
+            if (phase != Phase::Read) return phase == Phase::Done;
+        }
+        // Bound work per turn. A positive Read can expose more buffered data,
+        // but must not starve another request, navigation or the first paint.
+        char buffer[8192];
+        for (unsigned int reads = 0; reads < 4 && phase == Phase::Read; ++reads)
+        {
+            if (!keep_running(options)) { cancel(); return true; }
+            const auto count = browser_http_read(request.handle, buffer, sizeof(buffer));
+            if (count > 0)
+            {
+                if (static_cast<unsigned long long>(count) > sizeof(buffer) ||
+                    static_cast<unsigned long long>(count) > options.max_response_bytes - response.body.size())
                 {
                     browser_http_cancel(request.handle);
-                    fail(result, FETCH_CANCELLED);
-                    return result;
-                }
-                const long long count = browser_http_read(request.handle, buffer, sizeof(buffer));
-                if (count > 0)
-                {
-                    if (static_cast<unsigned long long>(count) > sizeof(buffer) ||
-                        static_cast<unsigned long long>(count) > options.max_response_bytes - result.body.size())
-                    {
-                        browser_http_cancel(request.handle);
-                        fail(result, FETCH_TOO_LARGE);
-                        return result;
-                    }
-                    result.body.append(buffer, static_cast<std::size_t>(count));
-                    continue;
-                }
-                if (count != FETCH_AGAIN)
-                {
-                    error = count;
+                    finish_error(FETCH_TOO_LARGE);
                     break;
                 }
-                error = browser_http_step(request.handle);
-                if (error < 0) break;
-                browser_http_pause();
+                response.body.append(buffer, static_cast<std::size_t>(count));
             }
-            BrowserHttpInfo info = {};
-            const long long info_error = browser_http_info(request.handle, &info);
-            if (info_error < 0) { fail(result, info_error); return result; }
-            result.status_code = static_cast<int>(info.status_code);
-            result.final_url = info.final_url;
-            if (info.state == HTTP_FAILED && info.result < 0) error = info.result;
-            if (error < 0)
-            {
-                if (error == FETCH_ACCESS && info.tls_failure == TLS_FAILURE_TRUST && !authorized)
-                {
-                    // Native TLS deliberately never prompts. Preserve browser
-                    // consent for trust-file denial, never certificate failure
-                    // or a prohibited HTTPS -> HTTP downgrade.
-                    request.close();
-                    if (!keep_running(options)) { fail(result, FETCH_CANCELLED); return result; }
-                    error = browser_http_authorize_ca(ca_file, sizeof(ca_file));
-                    if (error < 0) { fail(result, error, TLS_FAILURE_TRUST); return result; }
-                    authorized = true;
-                    continue;
-                }
-                fail(result, error, info.tls_failure);
-                return result;
-            }
-            if (info.state != HTTP_COMPLETE)
-            {
-                fail(result, -71);
-                return result;
-            }
-            std::string content_type, content_encoding;
-            error = read_header(request.handle, "Content-Type", content_type);
-            if (!error) error = read_header(request.handle, "Content-Encoding", content_encoding);
-            if (error < 0) { fail(result, error); return result; }
-            if (!content_encoding.empty() && lower_copy(trim_copy(content_encoding)) != "identity")
-            {
-                fail(result, -95);
-                result.error = "不支持的内容编码：" + content_encoding;
-                return result;
-            }
-            parse_content_type(content_type, result);
-            result.ok = true;
-            return result;
+            else if (count == FETCH_AGAIN) break;
+            else { collect(count); break; }
+            const auto current = browser_http_now_ms();
+            if (current == ~0ULL || current < now) { finish_error(-5); break; }
+            if (current - now >= 8) break;
         }
+        return phase == Phase::Done;
+    }
+
+    void cancel()
+    {
+        if (phase == Phase::Done) return;
+        if (request.handle) browser_http_cancel(request.handle);
+        request.close();
+        fail(response, FETCH_CANCELLED);
+        phase = Phase::Done;
+    }
+};
+
+BrowserFetchTask::BrowserFetchTask(const std::string &url, const BrowserFetchOptions &options)
+    : impl_(new Impl(url, options)) {}
+
+BrowserFetchTask::~BrowserFetchTask() = default;
+
+bool BrowserFetchTask::poll(bool allow_start)
+{
+    try { return impl_->poll(allow_start); }
+    catch (const std::bad_alloc &)
+    {
+        if (impl_->request.handle) browser_http_cancel(impl_->request.handle);
+        impl_->finish_error(-12);
+        return true;
+    }
+}
+
+bool BrowserFetchTask::active() const { return impl_->request.handle != 0; }
+
+bool BrowserFetchTask::done() const { return impl_->phase == Impl::Phase::Done; }
+
+void BrowserFetchTask::cancel() { impl_->cancel(); }
+
+const BrowserFetchResult &BrowserFetchTask::result() const { return impl_->response; }
+
+BrowserFetchResult BrowserFetchTask::take_result()
+{
+    if (!done()) cancel();
+    return std::move(impl_->response);
+}
+
+BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchOptions &options)
+{
+    try
+    {
+        BrowserFetchTask task(url, options);
+        while (!task.poll()) browser_http_pause();
+        return task.take_result();
     }
     catch (const std::bad_alloc &)
     {
-        browser_http_cancel(request.handle);
+        BrowserFetchResult result;
         fail(result, -12);
         return result;
     }

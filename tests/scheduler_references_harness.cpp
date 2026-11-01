@@ -3,6 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+
+struct alignas(16) fpu_context_t
+{
+    uint8_t fxsave_area[512];
+};
 
 enum TaskStatus { CREATE, RUNNING, WAIT, DEATH, START, FUTEX, OUT, ZOMBIE };
 struct process_control_block
@@ -21,6 +27,7 @@ struct thread_control_block
     const char *name;
     uint64_t tid;
     struct { uint64_t rip; } context0;
+    fpu_context_t fpu_context;
 };
 using tcb_t = thread_control_block *;
 struct spin_t { bool held; };
@@ -62,7 +69,12 @@ static PROCESSOR_INFO *get_current_cpu() { return &cpus[current_cpu]; }
 static tcb_t get_current_task() { return get_current_cpu()->current_task; }
 static uint64_t nanoTime() { return now; }
 static uint64_t read_fsbase() { return 42; }
-static void send_eoi() { assert(!get_current_cpu()->scheduler_queue->lock.held); }
+static void (*eoi_hook)();
+static void send_eoi()
+{
+    assert(!get_current_cpu()->scheduler_queue->lock.held);
+    if (eoi_hook != nullptr) eoi_hook();
+}
 static void write_serial_fmt(const char *, ...) {}
 #define likely(value) (value)
 struct registers_t {};
@@ -86,6 +98,7 @@ static lock_node nodes[3];
 static void reset()
 {
     unlock_hook = nullptr;
+    eoi_hook = nullptr;
     current_cpu = 0;
     scheduler_boot_ready = true;
     for (size_t i = 0; i < MAX_CPU_NUM; i++)
@@ -165,5 +178,39 @@ int main()
     cpus[2].current_task = nullptr;
     assert(!scheduler_task_referenced(&tasks[1]));
     assert(!scheduler_task_referenced(nullptr) && !scheduler_process_referenced(nullptr));
+
+    reset();
+    fpu_context_t entry_fpu;
+    memset(&entry_fpu, 0x36, sizeof(entry_fpu));
+    memset(&tasks[0].fpu_context, 0xa1, sizeof(entry_fpu));
+    memset(&tasks[1].fpu_context, 0xb2, sizeof(entry_fpu));
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(cpus[0].current_task == &tasks[1]);
+    for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x36);
+    for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0xb2);
+
+    reset();
+    memset(&entry_fpu, 0x47, sizeof(entry_fpu));
+    memset(&tasks[0].fpu_context, 0xc3, sizeof(entry_fpu));
+    cpus[0].scheduler_disable_depth = 2;
+    // A no-switch epilogue restores its private image even if a helper changes
+    // the TCB after entry. It must never reload a stale or overwritten image.
+    eoi_hook = [] { memset(&tasks[0].fpu_context, 0xd4, sizeof(fpu_context_t)); };
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(cpus[0].current_task == &tasks[0] && cpus[0].scheduler_disable_depth == 2);
+    for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x47);
+
+    reset();
+    memset(&entry_fpu, 0x58, sizeof(entry_fpu));
+    scheduler_boot_ready = false;
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x58);
+    for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x58);
+
+    reset();
+    memset(&entry_fpu, 0x69, sizeof(entry_fpu));
+    cpus[0].current_task = nullptr;
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x69);
     puts("Scheduler selected/current/previous stack references passed");
 }

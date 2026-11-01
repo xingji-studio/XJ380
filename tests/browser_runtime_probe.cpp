@@ -61,12 +61,146 @@ void snapshot(BrowserApp &app, const char *name)
     for (unsigned int i = 0; i < 30; ++i) xapi_Sleep(100);
 }
 
+void tick(BrowserApp &app)
+{
+    app.drain_messages();
+    if (app.load_pending_) app.load_current_url();
+    app.pump_resources();
+    if (app.need_redraw_) app.render();
+    xapi_Sleep(1);
+}
+
+void settle(BrowserApp &app, unsigned int timeout = 15000)
+{
+    const auto started = browser_http_now_ms();
+    while ((app.resources_pending() || app.load_pending_) && browser_http_now_ms() - started < timeout) tick(app);
+    if (app.resources_pending() || app.load_pending_) check("resource-queue-settled", false);
+}
+
 void load(BrowserApp &app, const std::string &url)
 {
     app.navigate_to(url);
     if (app.load_pending_) app.load_current_url();
     app.drain_messages();
     if (app.need_redraw_) app.render();
+    settle(app);
+}
+
+void enter_address(BrowserApp &app, const std::string &url)
+{
+    app.enqueue_message(MSG_LBUTTON, BROWSER_INPUT_X + 20, 20);
+    for (char ch : url) app.enqueue_message(MSG_CHAR, 0, static_cast<unsigned char>(ch));
+    app.enqueue_message(MSG_SPCHAR, 0, '\n');
+    app.drain_messages();
+}
+
+BrowserFetchResult cancel_retry(BrowserApp &app, bool switch_address)
+{
+    const auto resource = origin() + (switch_address ? "/retry-switch" : "/retry-stop");
+    app.navigate_to(origin() + (switch_address ? "/retry-controls?switch" : "/retry-controls?stop"));
+    app.load_current_url();
+    app.render();
+    const auto began = browser_http_now_ms();
+    while (app.network_notice_.find("2/3") == std::string::npos && browser_http_now_ms() - began < 5000) tick(app);
+    const bool visible = app.network_notice_.find("2/3") != std::string::npos &&
+        app.network_notice_.find(browser_fetch_error_message(-104, 0,
+            g_browser_language == XJ380_LANGUAGE_EN_US)) != std::string::npos;
+    if (!switch_address)
+    {
+        app.render();
+        xapi_OutputSerial(const_cast<char *>("BROWSER_RUNTIME SNAPSHOT retry-wait\n"));
+    }
+    const auto waiting = browser_http_now_ms();
+    while (browser_http_now_ms() - waiting < 750) tick(app);
+    if (switch_address) enter_address(app, origin() + "/retry-target");
+    else
+    {
+        app.enqueue_message(MSG_LBUTTON, 190, 25);
+        app.drain_messages();
+    }
+    BrowserFetchResult result;
+    if (const auto *job = app.resource_jobs_.find(resource)) result = job->response;
+    check(switch_address ? "address-change-cancels-retry-wait" : "stop-cancels-retry-wait",
+          result.cancelled && !app.resource_jobs_.active());
+    check(switch_address ? "address-change-wait-remains-responsive" : "stop-wait-remains-responsive",
+          browser_http_now_ms() - waiting < 1500);
+    check(switch_address ? "address-change-real-countdown-visible" : "stop-real-countdown-visible",
+          visible);
+    return result;
+}
+
+float marker_y(const BrowserApp &app, const char *text)
+{
+    const auto offset = app.page_text_.find(text);
+    for (const auto &run : app.text_runs_)
+        if (run.offset >= offset) return run.box.y;
+    return -1;
+}
+
+void progressive(BrowserApp &app)
+{
+    app.navigate_to(origin() + "/progressive");
+    const auto started = browser_http_now_ms();
+    app.load_current_url();
+    app.render();
+    const float before = marker_y(app, "After intrinsic image");
+    bool queued_only = true;
+    for (const auto &job : app.resource_jobs_.jobs_)
+        if (job->kind & BrowserImage) queued_only = queued_only && !job->task && !job->finished;
+    check("first-paint-before-image-io", app.document_ && queued_only && !app.resource_jobs_.active() &&
+          app.page_text_.find("Visible before images finish") != std::string::npos);
+    check("classic-script-write-before-paint", app.page_text_.find("Classic literal write") != std::string::npos);
+    check("deferred-script-waits-for-outer-pump", app.page_text_.find("Deferred literal write") == std::string::npos);
+    check("first-paint-does-not-wait-for-slow-tail", browser_http_now_ms() - started < 3000);
+    snapshot(app, "progressive-first");
+    unsigned peak = 0;
+    const auto settling = browser_http_now_ms();
+    while (app.resources_pending() && browser_http_now_ms() - settling < 15000)
+    {
+        tick(app);
+        peak = std::max(peak, app.resource_jobs_.active());
+    }
+    check("cooperative-four-request-bound", peak == 4 && !app.resources_pending());
+    check("deferred-literal-write-applied", app.page_text_.find("Deferred literal write") != std::string::npos &&
+          app.page_text_.find("module must not execute") == std::string::npos);
+    check("intrinsic-image-completion-reflows", before >= 0 && marker_y(app, "After intrinsic image") > before + 80);
+    unsigned decoded = 0;
+    for (const auto &image : app.image_cache_)
+        if (image.url.find("/progressive-image/") != std::string::npos && !image.failed) ++decoded;
+    check("progressive-images-decoded", decoded == 9 && browser_parser_live_allocations() == 0);
+}
+
+void lazy_controls(BrowserApp &app, bool switch_address)
+{
+    app.navigate_to(origin() + (switch_address ? "/lazy-page?switch" : "/lazy-page?stop"));
+    app.load_current_url();
+    app.render();
+    const auto started = browser_http_now_ms();
+    while (browser_http_now_ms() - started < 250) tick(app);
+    check(switch_address ? "lazy-navigation-has-active-request" : "lazy-stop-has-active-request",
+          app.resource_jobs_.active() > 0 && !app.loading_);
+    const auto cancelled = browser_http_now_ms();
+    if (switch_address) enter_address(app, origin() + "/retry-target");
+    else
+    {
+        app.enqueue_message(MSG_LBUTTON, 190, 25);
+        app.drain_messages();
+    }
+    check(switch_address ? "navigation-cancels-lazy-request" : "stop-cancels-native-request",
+          !app.resource_jobs_.active() && browser_http_now_ms() - cancelled < 1500);
+    if (switch_address)
+    {
+        if (app.load_pending_) app.load_current_url();
+        app.render();
+        const auto wait = browser_http_now_ms();
+        while (browser_http_now_ms() - wait < 2200) tick(app);
+        bool no_old_image = true;
+        for (const auto &image : app.image_cache_)
+            no_old_image = no_old_image && image.url.find("/slow-image/switch.svg") == std::string::npos;
+        check("late-old-resource-cannot-replace-new-navigation", app.current_url_ == origin() + "/retry-target" &&
+              app.page_text_.find("retry recovered page") != std::string::npos && no_old_image);
+    }
+    else check("stop-finishes-promptly", app.cancelled_ && !app.resources_pending());
 }
 
 int probe()
@@ -95,6 +229,11 @@ int probe()
     }
     check("network-ready", network_ready);
     if (!network_ready) return 1;
+
+    browser_http_close_idle();
+    const auto pooled_first = browser_fetch_url(origin() + "/pool-first");
+    const auto pooled_second = browser_fetch_url(origin() + "/pool-second");
+    check("native-persistent-http-pages", pooled_first.ok && pooled_second.ok && pooled_second.body == "pool body");
 
     load(app, origin() + "/redirect");
     check("redirect-final-port-query", app.current_url_ == origin() + "/page?via=redirect");
@@ -145,6 +284,8 @@ int probe()
 
     app.reload_current();
     app.load_current_url();
+    if (app.need_redraw_) app.render();
+    settle(app);
     check("reload-requests-new-content", app.page_text_.find("version-2") != std::string::npos);
     check("reload-keeps-page-address", app.current_url_ == origin() + "/page?via=redirect");
     app.navigate_to(app.current_url_ + "#tail");
@@ -160,32 +301,36 @@ int probe()
     load(app, origin() + "?query=one#fragment");
     check("root-query-host-parsed", app.document_ && app.page_text_.find("root query") != std::string::npos);
     load(app, origin() + "/truncated");
-    check("truncated-response-rejected", !app.document_ && app.page_text_.empty());
+    check("truncated-response-rejected", !app.document_ && !app.page_text_.empty() && !app.network_notice_.empty());
 
-    // Exercise the actual toolbar command and native cancellation while the
-    // local peer has started a response but is withholding its remaining body.
-    app.loading_ = true;
-    app.cancelled_ = false;
-    app.loading_serial_ = app.navigation_serial_;
-    struct CancelContext { BrowserApp *app; unsigned long long started; bool injected; }
-        cancel_context {&app, browser_http_now_ms(), false};
-    BrowserFetchOptions options;
-    options.user_data = &cancel_context;
-    options.keep_running = [](void *value) {
-        auto &context = *static_cast<CancelContext *>(value);
-        if (!context.injected && browser_http_now_ms() - context.started >= 200)
-        {
-            context.injected = true;
-            context.app->enqueue_message(MSG_LBUTTON, 190, 25);
-        }
-        return context.app->continue_fetch();
-    };
-    const unsigned long long before_cancel = browser_http_now_ms();
-    BrowserFetchResult cancelled = browser_fetch_url(origin() + "/slow", options);
-    check("stop-cancels-native-request", cancelled.cancelled && app.cancelled_);
-    check("stop-finishes-promptly", browser_http_now_ms() - before_cancel < 5000);
-    app.loading_ = false;
-    app.cancelled_ = false;
+    load(app, origin() + "/retry-once");
+    check("retry-once-recovers-real-page", app.document_ && app.page_text_.find("retry recovered page") != std::string::npos);
+    check("retry-success-clears-notice", app.network_notice_.empty());
+    load(app, origin() + "/retry-exhaust");
+    check("retry-limit-visible-error", !app.document_ && !app.text_lines_.empty() &&
+          app.page_text_.find(g_browser_language == XJ380_LANGUAGE_EN_US ? "Attempts: 3" : "尝试次数：3") != std::string::npos &&
+          app.page_text_.find(browser_fetch_error_message(-104, 0, g_browser_language == XJ380_LANGUAGE_EN_US)) != std::string::npos);
+    check("retry-error-full-width-notice", !app.network_notice_.empty() &&
+          app.network_notice_.find('3') != std::string::npos);
+    snapshot(app, "retry-error");
+    app.reload_current();
+    app.load_current_url();
+    app.drain_messages();
+    if (app.need_redraw_) app.render();
+    check("manual-reload-after-exhaustion", app.document_ &&
+          app.page_text_.find("retry recovered page") != std::string::npos && app.network_notice_.empty());
+    cancel_retry(app, false);
+    cancel_retry(app, true);
+    check("address-change-queued-during-wait", app.load_pending_ && app.pending_url_ == origin() + "/retry-target");
+    if (app.load_pending_) app.load_current_url();
+    app.drain_messages();
+    if (app.need_redraw_) app.render();
+    check("new-address-loads-after-retry-cancel", app.current_url_ == origin() + "/retry-target" && app.document_ &&
+          app.page_text_.find("retry recovered page") != std::string::npos);
+
+    progressive(app);
+    lazy_controls(app, false);
+    lazy_controls(app, true);
 
     bool parser_clean = true;
     for (unsigned int i = 0; i < 20; ++i)
@@ -197,6 +342,7 @@ int probe()
     load(app, origin() + "/page");
     check("navigation-after-cancel", app.document_ && app.page_text_.find("Browser regression") != std::string::npos);
     snapshot(app, "final-page");
+    browser_http_close_idle();
     g_app = nullptr;
     xapi_CloseWindow(app.window_);
     return failures ? 1 : 0;

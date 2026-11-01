@@ -53,7 +53,7 @@ struct spin_t { std::mutex mutex; };
 #define PAGE_MASK (~4095ULL)
 #define PTE_WRITEABLE 2ULL
 #define XPERM_CS 16U
-extern unsigned spin_depth;
+extern thread_local unsigned spin_depth;
 extern bool allow_settings, pending_signal, fail_copy, writable, referenced;
 extern void (*copy_hook)();
 tcb_t get_current_task();
@@ -86,9 +86,9 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
             write("dlinker.h", '#pragma once\n#define EXPORT_SYMBOL(name)\n')
             executable = work / "xnet-test"
             subprocess.run(["g++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie", "-pthread",
                             "-I", str(work), str(ROOT / "tests/xnet_harness.cpp"), str(work / "xnet_sdk.cpp"),
-                            "-o", str(executable)], check=True, timeout=90)
+                            "-Wl,--wrap=calloc", "-o", str(executable)], check=True, timeout=90)
             subprocess.run([str(executable)], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})

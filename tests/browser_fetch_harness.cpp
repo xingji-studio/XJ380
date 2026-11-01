@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <time.h>
 #include <vector>
 
 namespace
@@ -20,10 +21,51 @@ struct Transport
 };
 std::map<uint64_t, Transport> objects;
 std::vector<std::string> replies, requests, resolved_hosts;
+std::vector<long long> receive_failures;
+std::vector<bool> connection_stalls;
 std::size_t next_reply;
-uint64_t next_handle = 100;
+uint64_t next_handle = 100, monotonic_ms = 1000;
 bool stalled, peer_stays_open, ca_granted, ca_denied;
-unsigned int fragment = 3, tls_fail_mode, prompts, steps;
+unsigned int fragment = 3, tls_fail_mode, prompts, steps, tls_starts, cancellations;
+long long tls_fail_code = -EACCES;
+
+struct RetryTrace
+{
+    std::vector<BrowserRetryStatus> statuses;
+    std::vector<uint64_t> times;
+    bool running = true, cancel_waiting = false, cancel_second_attempt = false;
+};
+
+bool keep_retry_running(void *data)
+{
+    RetryTrace &trace = *static_cast<RetryTrace *>(data);
+    return trace.running && !(trace.cancel_second_attempt && requests.size() >= 2);
+}
+
+void record_retry(const BrowserFetchResult &failed, const BrowserRetryStatus &status, void *data)
+{
+    RetryTrace &trace = *static_cast<RetryTrace *>(data);
+    assert(!failed.ok && !failed.cancelled && failed.error_code == -ECONNRESET && failed.body.empty());
+    assert(!failed.error_summary.empty() && failed.attempts + 1 == status.attempt);
+    assert(objects.empty()); // A failed attempt releases every SDK handle before the countdown.
+    trace.statuses.push_back(status);
+    trace.times.push_back(monotonic_ms);
+    if (trace.cancel_waiting && status.phase == BrowserRetryStatus::Phase::Waiting) trace.running = false;
+}
+
+BrowserFetchOptions retry_options(RetryTrace &trace)
+{
+    BrowserFetchOptions options;
+    options.user_data = &trace;
+    options.keep_running = keep_retry_running;
+    options.retry_status = record_retry;
+    return options;
+}
+
+bool transport_stalled(const Transport &transport)
+{
+    return stalled || (transport.reply < connection_stalls.size() && connection_stalls[transport.reply]);
+}
 
 uint64_t add(unsigned int kind)
 {
@@ -37,9 +79,13 @@ void fixture(std::initializer_list<std::string> response)
     replies = response;
     requests.clear();
     resolved_hosts.clear();
+    receive_failures.clear();
+    connection_stalls.clear();
     next_reply = 0;
     stalled = peer_stays_open = ca_granted = ca_denied = false;
-    tls_fail_mode = prompts = steps = 0;
+    tls_fail_mode = prompts = steps = tls_starts = cancellations = 0;
+    tls_fail_code = -EACCES;
+    monotonic_ms = 1000;
     fragment = 3;
 }
 std::string response(const std::string &body)
@@ -53,6 +99,15 @@ void attach(uint64_t h)
     requests.emplace_back();
 }
 } // namespace
+
+extern "C" int __real_clock_gettime(clockid_t clock, struct timespec *time);
+extern "C" int __wrap_clock_gettime(clockid_t clock, struct timespec *time)
+{
+    if (clock != CLOCK_MONOTONIC) return __real_clock_gettime(clock, time);
+    time->tv_sec = static_cast<time_t>(monotonic_ms / 1000);
+    time->tv_nsec = static_cast<long>((monotonic_ms % 1000) * 1000000);
+    return 0;
+}
 
 extern "C" uint64_t enter_syscall(uint64_t nr, uint64_t path, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
@@ -74,7 +129,10 @@ extern "C" int xj380_auto_file_access(const char *, uint64_t)
     ca_granted = true;
     return 0;
 }
-extern "C" void xapi_Sleep(unsigned long long) {}
+extern "C" void xapi_Sleep(unsigned long long ms)
+{
+    monotonic_ms += ms;
+}
 extern "C" XNetResult xapi_NetParseAddress(const char *text, XNetAddress *address)
 {
     return xnet_address::parse(text, address);
@@ -87,6 +145,7 @@ extern "C" XNetResult xapi_NetCreateCancel(XNetHandle *h)
 extern "C" XNetResult xapi_NetSignalCancel(XNetHandle h)
 {
     assert(objects.count(h));
+    ++cancellations;
     objects[h].signaled = true;
     return 0;
 }
@@ -125,16 +184,18 @@ extern "C" XNetResult xapi_NetResolveGetResult(XNetHandle, XNetEndpoint *out, ui
 }
 extern "C" XNetResult xapi_NetSend(XNetHandle h, const void *data, uint64_t bytes, const XNetIoOptions *)
 {
-    if (stalled) return -EAGAIN;
+    if (transport_stalled(objects.at(h))) return -EAGAIN;
     if (bytes > 7) bytes = 7;
     requests[objects.at(h).reply].append(static_cast<const char *>(data), std::size_t(bytes));
     return XNetResult(bytes);
 }
 extern "C" XNetResult xapi_NetReceive(XNetHandle h, void *data, uint64_t capacity, const XNetIoOptions *)
 {
-    if (stalled) return -EAGAIN;
     Transport &t = objects.at(h);
+    if (transport_stalled(t)) return -EAGAIN;
     std::size_t bytes = replies[t.reply].size() - t.cursor;
+    if (!bytes && t.reply < receive_failures.size() && receive_failures[t.reply])
+        return receive_failures[t.reply];
     if (!bytes && peer_stays_open) return -EAGAIN;
     if (bytes > capacity) bytes = std::size_t(capacity);
     if (bytes > fragment) bytes = fragment;
@@ -151,16 +212,19 @@ extern "C" XNetResult xapi_NetWaitMany(XNetWaitItem *items, uint32_t count, cons
     {
         Transport &t = objects.at(items[i].object);
         items[i].ready = t.kind == 1 ? (t.signaled ? XNET_DONE : 0)
-                          : t.kind == 3 ? XNET_DONE : stalled ? 0 : items[i].events;
+                          : t.kind == 3 ? XNET_DONE : transport_stalled(t) ? 0 : items[i].events;
         ready += items[i].ready != 0;
     }
+    if (!ready && io && io->timeout_ms > 0) monotonic_ms += static_cast<unsigned>(io->timeout_ms);
     return ready;
 }
 extern "C" XNetResult xapi_TlsConnectStart(const XTlsConnectDesc *desc, XTlsHandle *h)
 {
+    ++tls_starts;
     *h = add(4);
     objects[*h].trusted = desc->ca_file != nullptr;
     objects[*h].tls_failure = tls_fail_mode == 2 ? XTLS_FAILURE_VERIFY
+                                    : tls_fail_mode == 3 ? XTLS_FAILURE_PROTOCOL
                                     : tls_fail_mode && !desc->ca_file ? XTLS_FAILURE_TRUST : 0;
     if (!objects[*h].tls_failure) attach(*h);
     return 0;
@@ -174,8 +238,10 @@ extern "C" XNetResult xapi_TlsGetPeerInfo(XTlsHandle h, XTlsPeerInfo *info)
 {
     info->failure = objects.at(h).tls_failure;
     info->state = info->failure ? XTLS_FAILED : XTLS_READY;
-    info->result = info->failure ? -EACCES : 0;
+    info->result = info->failure ? tls_fail_code : 0;
     info->verify_flags = info->failure == XTLS_FAILURE_VERIFY ? XTLS_CERT_NAME : 0;
+    info->backend_error = info->failure == XTLS_FAILURE_VERIFY ? -0x2700
+                          : info->failure == XTLS_FAILURE_PROTOCOL ? -0x7200 : 0;
     return 0;
 }
 extern "C" XNetResult xapi_TlsSend(XTlsHandle h, const void *data, uint64_t bytes, const XNetIoOptions *io)
@@ -191,6 +257,11 @@ extern "C" XNetResult xapi_TlsClose(XTlsHandle h)
     return xapi_NetClose(h);
 }
 
+namespace xnet_sdk {
+int tls_http_enable_reuse(XTlsHandle) { return 0; }
+bool tls_http_reuse_trust(XTlsHandle, const void *, uint32_t, const char *) { return true; }
+}
+
 int main()
 {
     fixture({response("ok")});
@@ -200,6 +271,9 @@ int main()
     assert(resolved_hosts[0] == "a.test");
     assert(requests[0].find("GET /?q=one HTTP/1.1\r\n") == 0);
     assert(requests[0].find("Host: a.test:8080\r\n") != std::string::npos);
+    assert(requests[0].find("Connection: keep-alive\r\n") != std::string::npos);
+    assert(objects.size() == 1); // Browser explicitly opted in; only the idle socket remains.
+    assert(xapi_HttpCloseIdleConnections() == 0);
     assert(requests[0].find("private") == std::string::npos && objects.empty());
 
     for (const char *status : {"301", "302", "303", "307", "308"})
@@ -223,6 +297,7 @@ int main()
         fixture({bad});
         result = browser_fetch_url("http://a.test/");
         assert(!result.ok && result.error_code == -EPROTO && result.body.empty() && objects.empty());
+        assert(result.attempts == 1 && requests.size() == 1);
     }
     fixture({response("too big")});
     BrowserFetchOptions limit;
@@ -272,9 +347,109 @@ int main()
     tls_fail_mode = 2;
     result = browser_fetch_url("https://a.test/");
     assert(!result.ok && result.error_code == -EACCES && !prompts && objects.empty());
+    assert(result.tls_failure == XTLS_FAILURE_VERIFY && result.tls_backend_error == -0x2700 &&
+           result.tls_verify_flags == XTLS_CERT_NAME && result.error.find("backend=-9984") != std::string::npos);
+
+    // Restart the original GET after a partial response resets; bytes from the
+    // failed attempt must not leak into the successful document.
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nstale", response("fresh")});
+    receive_failures = {-ECONNRESET};
+    RetryTrace recovered;
+    result = browser_fetch_url("http://a.test/retry?q=original", retry_options(recovered));
+    assert(result.ok && result.body == "fresh" && result.attempts == 2 && !result.error_code);
+    assert(result.error.empty() && result.error_summary.empty() && requests.size() == 2 && objects.empty());
+    assert(requests[0] == requests[1] && resolved_hosts.size() == 2);
+    assert(recovered.statuses.size() == 3);
+    for (std::size_t i = 0; i < recovered.statuses.size(); ++i)
+    {
+        const auto &status = recovered.statuses[i];
+        assert(status.attempt == 2 && status.max_attempts == 3);
+        assert(status.phase == (i == 2 ? BrowserRetryStatus::Phase::Starting : BrowserRetryStatus::Phase::Waiting));
+        assert(status.remaining_ms == (i == 0 ? 2000U : i == 1 ? 1000U : 0U));
+    }
+    assert(recovered.times[1] - recovered.times[0] == 1000);
+    assert(recovered.times[2] - recovered.times[0] == 2000);
+
+    fixture({"", "", ""});
+    receive_failures = {-ECONNRESET, -ECONNRESET, -ECONNRESET};
+    RetryTrace exhausted;
+    BrowserFetchOptions bounded = retry_options(exhausted);
+    bounded.max_retries = 100; // The production cap still permits only three total attempts.
+    result = browser_fetch_url("http://a.test/", bounded);
+    assert(!result.ok && !result.cancelled && result.error_code == -ECONNRESET && result.attempts == 3);
+    assert(result.body.empty() && !result.error_summary.empty() && requests.size() == 3 && objects.empty());
+    assert(exhausted.statuses.size() == 9);
+    unsigned int starting = 0;
+    uint64_t first_wait = 0;
+    for (std::size_t i = 0; i < exhausted.statuses.size(); ++i)
+    {
+        const auto &status = exhausted.statuses[i];
+        assert(status.max_attempts == 3 && status.attempt == (i < 3 ? 2U : 3U));
+        if (status.phase == BrowserRetryStatus::Phase::Starting)
+        {
+            ++starting;
+            assert(!status.remaining_ms);
+            assert(exhausted.times[i] - first_wait == (starting == 1 ? 2000U : 5000U));
+        }
+        else
+        {
+            if (i == 0 || i == 3) first_wait = exhausted.times[i];
+            assert(status.remaining_ms == (i < 3 ? 2000U - static_cast<unsigned>(i) * 1000U
+                                                 : 5000U - static_cast<unsigned>(i - 3) * 1000U));
+        }
+    }
+    assert(starting == 2);
+
+    fixture({""});
+    receive_failures = {-ETIMEDOUT};
+    BrowserFetchOptions no_retry;
+    no_retry.max_retries = 0;
+    result = browser_fetch_url("http://a.test/", no_retry);
+    assert(!result.ok && result.error_code == -ETIMEDOUT && result.attempts == 1);
+    assert(requests.size() == 1 && objects.empty());
+
+    fixture({""});
+    receive_failures = {-ECONNRESET};
+    RetryTrace waiting_cancel;
+    waiting_cancel.cancel_waiting = true;
+    result = browser_fetch_url("http://a.test/", retry_options(waiting_cancel));
+    assert(!result.ok && result.cancelled && result.error_code == -ECANCELED && result.attempts == 1);
+    assert(result.body.empty() && requests.size() == 1 && objects.empty());
+    assert(waiting_cancel.statuses.size() == 1 &&
+           waiting_cancel.statuses[0].phase == BrowserRetryStatus::Phase::Waiting);
+
+    fixture({"", response("unused")});
+    receive_failures = {-ECONNRESET};
+    connection_stalls = {false, true};
+    RetryTrace active_cancel;
+    active_cancel.cancel_second_attempt = true;
+    result = browser_fetch_url("http://a.test/", retry_options(active_cancel));
+    assert(!result.ok && result.cancelled && result.error_code == -ECANCELED && result.attempts == 2);
+    assert(result.body.empty() && requests.size() == 2 && requests[1].empty() && objects.empty());
+    assert(active_cancel.statuses.size() == 3 && cancellations > 0);
+
+    // TLS classification takes priority even when its associated errno happens
+    // to be transient. Verification diagnostics must survive the retry wrapper.
+    for (unsigned int mode : {2U, 3U})
+    {
+        fixture({});
+        tls_fail_mode = mode;
+        tls_fail_code = -ECONNRESET;
+        RetryTrace blocked_tls;
+        result = browser_fetch_url("https://a.test/", retry_options(blocked_tls));
+        assert(!result.ok && result.error_code == -ECONNRESET && result.attempts == 1);
+        assert(result.tls_failure == (mode == 2 ? XTLS_FAILURE_VERIFY : XTLS_FAILURE_PROTOCOL));
+        assert(result.tls_backend_error == (mode == 2 ? -0x2700 : -0x7200));
+        assert(result.tls_verify_flags == (mode == 2 ? XTLS_CERT_NAME : 0U));
+        assert(blocked_tls.statuses.empty() && tls_starts == 1 && !prompts && objects.empty());
+    }
 
     fixture({"HTTP/1.1 302 Found\r\nLocation: http://a.test/insecure\r\nContent-Length: 0\r\n\r\n"});
     result = browser_fetch_url("https://a.test/");
     assert(!result.ok && result.error_code == -EACCES && !prompts && objects.empty());
-    std::puts("Browser/native HTTP redirects, ports, framing, charset, limits, consent, cancellation and lifetime: PASS");
+    fixture({"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: max-age=300\r\nAge: 200\r\nVary: *\r\n\r\nok"});
+    result = browser_fetch_url("http://cache.test/");
+    assert(result.ok && result.cache_control == "max-age=300" && result.cache_age == 200 && result.cache_vary_star);
+    xapi_HttpCloseIdleConnections();
+    std::puts("Browser/native HTTP redirects, framing, consent, bounded retries, cancellation and lifetime: PASS");
 }

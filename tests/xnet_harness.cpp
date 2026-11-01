@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../OpenXJ380/kernel/net/xnet.cpp"
 #include <platform.h>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <xnet.h>
 #include <xnet_dns.h>
 #include <xnet_manager.h>
 
-unsigned spin_depth;
+thread_local unsigned spin_depth;
+static thread_local bool forbid_calloc;
+extern "C" void *__real_calloc(size_t count, size_t bytes);
+extern "C" void *__wrap_calloc(size_t count, size_t bytes)
+{
+    assert(!forbid_calloc);
+    return __real_calloc(count, bytes);
+}
 bool     allow_settings, pending_signal, fail_copy, referenced, writable = true;
 void (*copy_hook)();
 void (*sleep_hook)();
@@ -16,6 +25,7 @@ Task             application{&process}, other_task{&other_process};
 tcb_t            current = &application;
 uint64_t         clock_ns;
 unsigned         backend_open, backend_closed, dns_live, config_calls;
+unsigned         backend_queries;
 bool             pending_connect, fail_connect_backend, receive_available, receive_eof;
 int              datagram_bytes = -1;
 uint64_t         connect_ready_at;
@@ -136,6 +146,7 @@ int mock_shutdown(void *, uint32_t)
 int mock_query(void *p, XNetSocketInfo *info)
 {
     assert(!spin_depth);
+    ++backend_queries;
     auto *c = static_cast<Connection *>(p);
     if (c->state == XNET_CONNECTING && clock_ns >= connect_ready_at)
         c->state = fail_connect_backend ? XNET_FAILED : XNET_CONNECTED;
@@ -372,6 +383,163 @@ void interrupt_wait()
     pending_signal = true;
 }
 
+static void check_immediate_wait(XNetCall &call, int64_t expected)
+{
+    const uint64_t before_clock = clock_ns, before_turn = turn;
+    const unsigned before_queries = backend_queries;
+    Job *const before_jobs = jobs;
+    forbid_calloc = true;
+    const int64_t result = xnet_syscall(uint64_t(&call));
+    forbid_calloc = false;
+    assert(result == expected);
+    assert(clock_ns == before_clock && turn == before_turn && jobs == before_jobs);
+    assert(backend_queries == before_queries && !spin_depth);
+}
+
+static void change_image_during_copy()
+{
+    process.pagedir = &other_image;
+}
+
+static void release_process_during_copy()
+{
+    xnet_process_release(&process);
+}
+
+static void test_immediate_cancellation_query()
+{
+    pump();
+    XNetCall call = {};
+    call.size = sizeof(call);
+    call.version = XNET_ABI_VERSION;
+    call.operation = XNET_OP_WAIT;
+    call.io = {sizeof(call.io), XNET_ABI_VERSION, 0, 0, 0};
+    check_immediate_wait(call, 0);
+    worker_state = 0;
+    check_immediate_wait(call, -ENODEV);
+    worker_state = 2;
+    fail_copy = true;
+    check_immediate_wait(call, -EFAULT);
+    fail_copy = false;
+
+    for (unsigned field = 0; field < 6; ++field)
+    {
+        XNetCall malformed = call;
+        switch (field)
+        {
+        case 0: --malformed.size; break;
+        case 1: ++malformed.version; break;
+        case 2: malformed.flags = 1; break;
+        case 3: --malformed.io.size; break;
+        case 4: ++malformed.io.version; break;
+        case 5: malformed.io.reserved = 1; break;
+        }
+        check_immediate_wait(malformed, -EINVAL);
+    }
+
+    XNetHandle token = 0;
+    assert(!xapi_NetCreateCancel(&token));
+    pump();
+    call.io.cancel = token;
+    Object *const slot = find_locked(&process, &image, token);
+    assert(slot && slot->kind == Cancel);
+    const unsigned refs = slot->refs;
+    check_immediate_wait(call, 0);
+    assert(slot->refs == refs);
+
+    current = &other_task;
+    check_immediate_wait(call, -EBADF);
+    other_process.pagedir = &image;
+    check_immediate_wait(call, -EBADF);
+    other_process.pagedir = &other_image;
+    current = &application;
+    process.pagedir = &other_image;
+    check_immediate_wait(call, -EBADF);
+    process.pagedir = &image;
+    copy_hook = change_image_during_copy;
+    check_immediate_wait(call, XNET_CANCELLED);
+    process.pagedir = &image;
+
+    pending_signal = true;
+    check_immediate_wait(call, -EINTR);
+    XNetCall invalid = call;
+    invalid.io.cancel = ~uint64_t(0);
+    check_immediate_wait(invalid, -EBADF);
+    invalid.flags = 1;
+    check_immediate_wait(invalid, -EINVAL);
+    pending_signal = false;
+
+    XNetHandle socket = open_socket();
+    invalid = call;
+    invalid.io.cancel = socket;
+    check_immediate_wait(invalid, -EBADF);
+    close_socket(socket);
+    assert(!xapi_NetSignalCancel(token));
+    pump();
+    check_immediate_wait(call, XNET_CANCELLED);
+    assert(slot->refs == refs);
+    close_socket(token);
+    check_immediate_wait(call, -EBADF);
+    XNetHandle replacement = 0;
+    assert(!xapi_NetCreateCancel(&replacement) && replacement != token);
+    assert(find_locked(&process, &image, replacement) == slot);
+    check_immediate_wait(call, -EBADF);
+    call.io.cancel = replacement;
+    check_immediate_wait(call, 0);
+    close_socket(replacement);
+
+    // Reads race the real signal/close operations and registry-slot reuse. A
+    // query owns no pointer after unlocking, so reclamation need not wait for it.
+    assert(!xapi_NetCreateCancel(&token));
+    call.io.cancel = token;
+    std::atomic<unsigned> observed{0};
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+        forbid_calloc = true;
+        while (!stop.load(std::memory_order_acquire))
+        {
+            int64_t result = xnet_syscall(uint64_t(&call));
+            assert(result == 0 || result == XNET_CANCELLED || result == -EBADF);
+            observed.fetch_or(result == 0 ? 1U : result == XNET_CANCELLED ? 2U : 4U, std::memory_order_release);
+        }
+        forbid_calloc = false;
+    });
+    auto await_observation = [&](unsigned bit) {
+        for (unsigned i = 0; !(observed.load(std::memory_order_acquire) & bit) && i < 1000000; ++i)
+            std::this_thread::yield();
+        assert(observed.load(std::memory_order_acquire) & bit);
+    };
+    await_observation(1);
+    assert(!xapi_NetSignalCancel(token));
+    await_observation(2);
+    close_socket(token);
+    await_observation(4);
+    assert(!xapi_NetCreateCancel(&replacement) && replacement != token);
+    for (unsigned i = 0; i < 100; ++i) std::this_thread::yield();
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    assert(observed.load() == 7);
+    close_socket(replacement);
+
+    assert(!xapi_NetCreateCancel(&token));
+    call.io.cancel = token;
+    copy_hook = release_process_during_copy;
+    check_immediate_wait(call, -EBADF);
+    pump();
+
+    // Waiting for a watched object or a nonzero timeout must still use the
+    // worker: the immediate path is deliberately limited to cancellation reads.
+    assert(!xapi_NetCreateCancel(&token));
+    XNetWaitItem item = {sizeof(item), XNET_ABI_VERSION, token, XNET_DONE, 0, 0};
+    uint64_t before_clock = clock_ns;
+    assert(!xapi_NetWaitMany(&item, 1, nullptr) && clock_ns > before_clock);
+    XNetIoOptions delay = {sizeof(delay), XNET_ABI_VERSION, 3, 0, 0};
+    before_clock = clock_ns;
+    assert(!xapi_NetWaitMany(nullptr, 0, &delay) && clock_ns - before_clock >= 3000000);
+    close_socket(token);
+    pump();
+}
+
 int main()
 {
     assert(xnet_init() == 0);
@@ -382,6 +550,7 @@ int main()
     assert(xnet_register_provider(&mock_provider) == 0);
     assert(xnet_register_provider(&mock_provider) == -EEXIST);
     assert(xapi_NetGetCapabilities(&caps) == 0 && caps.backend_present && !(caps.features & XNET_CAP_IPV6));
+    test_immediate_cancellation_query();
 
     for (const char *text : {"0.0.0.0", "192.0.2.1", "255.255.255.255", "::", "::1", "2001:db8::1", "fe80::1234%1",
                              "::ffff:192.0.2.1", "1:2:3:4:5:6:7:8"})

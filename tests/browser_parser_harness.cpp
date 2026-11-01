@@ -90,16 +90,42 @@ int main()
         "<base href='/second'></head><body><!-- <script>comment</script> -->"
         "<textarea><script>textarea</script></textarea><template><script>template</script></template>"
         "<noscript><script>noscript</script></noscript><div data-value=\"<script>attribute</script>\"></div>"
-        "<ScRiPt type='text/javascript' src='/real?a=1&amp;b=2'>first()</sCrIpT>"
+        "<ScRiPt type='text/javascript' src='/real?a=1&amp;b=2' AsYnC='false' DEFER>first()</sCrIpT>"
         "<script>second()</script></body></html>";
     const auto scripts = browser_html_scripts(script_html);
     assert(browser_parser_live_allocations() == baseline);
     assert(scripts.scripts.size() == 2 && scripts.has_base && scripts.base_href == "/first?a=1&b=2");
     assert(scripts.scripts[0].type == "text/javascript" && scripts.scripts[0].src == "/real?a=1&b=2");
+    assert(scripts.scripts[0].async && scripts.scripts[0].defer);
+    assert(!scripts.scripts[1].async && !scripts.scripts[1].defer);
     assert(script_html.substr(scripts.scripts[0].content_begin,
                               scripts.scripts[0].content_end - scripts.scripts[0].content_begin) == "first()");
     assert(script_html.substr(scripts.scripts[1].content_begin,
                               scripts.scripts[1].content_end - scripts.scripts[1].content_begin) == "second()");
+    const auto stylesheet_links = browser_html_scripts(
+        "<html><head><title><link rel=stylesheet href=title.css></title>"
+        "<template><base href='/template/'><link rel=stylesheet href=template-head.css></template>"
+        "<base href='/assets/'><link REL='alternate\tSTYLESHEET\n' HREF='one.css?a=1&amp;b=2'>"
+        "<link rel='\fstylesheet\r' href='two.css'>"
+        "<link rel=stylesheet href=disabled.css disabled='false'>"
+        "<link rel=stylesheet><link rel=stylesheet href=''>"
+        "<link rel='xstylesheet stylesheetx' href=substring.css>"
+        "<link rel='stylesheet&#xB;next' href=vertical-tab.css>"
+        "<link rel='stylesheet&#xA0;next' href=nbsp.css>"
+        "<link rel=preload href=preload.css></head><body>"
+        "<!-- <link rel=stylesheet href=comment.css> -->"
+        "<textarea><link rel=stylesheet href=textarea.css></textarea>"
+        "<template><link rel=stylesheet href=template-body.css></template>"
+        "<noscript><link rel=stylesheet href=noscript.css></noscript>"
+        "<script>let text='<link rel=stylesheet href=script.css>';</script>"
+        "<svg><link rel=stylesheet href=svg.css></svg>"
+        "<div data-value='<link rel=stylesheet href=attribute.css>'></div>"
+        "<div inert><link rel=stylesheet href=inert-interactive.css></div>"
+        "<link rel=stylesheet href=last.css></body></html>");
+    assert(browser_parser_live_allocations() == baseline);
+    assert(stylesheet_links.has_base && stylesheet_links.base_href == "/assets/");
+    assert((stylesheet_links.stylesheets == std::vector<std::string>{
+        "one.css?a=1&b=2", "two.css", "", "inert-interactive.css", "last.css"}));
     TestContainer container;
     for (int i = 0; i < 100; ++i)
     {

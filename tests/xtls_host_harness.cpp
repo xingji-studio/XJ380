@@ -29,6 +29,10 @@ static unsigned alternate_queries;
 
 static std::atomic<bool>     entropy_failure(false), invalid_clock(false), block_send(false);
 static std::atomic<unsigned> receiving(0);
+static std::atomic<unsigned> socket_opens(0);
+static std::string blocked_ca_path;
+static std::string mapped_default_ca;
+static unsigned default_ca_mode;
 extern "C" int               xapi_test_hardware_random(void *, uint32_t);
 extern "C" int               xapi_secure_random(void *p, uint32_t n)
 {
@@ -43,14 +47,26 @@ extern "C" int xapi_test_clock_gettime(clockid_t id, struct timespec *out)
 extern "C" uint64_t enter_syscall(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t, uint64_t, uint64_t)
 {
     if (nr == 39) return getpid();
-    if (nr == 24)
+    if (nr == 24 || nr == 7430)
     {
         std::this_thread::yield();
         return 0;
     }
     long result = -1;
     if (nr == 2)
-        result = open(reinterpret_cast<const char *>(a), int(b), int(c));
+    {
+        const char *path = reinterpret_cast<const char *>(a);
+        if (!blocked_ca_path.empty() && blocked_ca_path == path) return uint64_t(-EACCES);
+        if (!mapped_default_ca.empty() && !std::strcmp(path, "/etc/ssl/certs/ca-certificates.crt"))
+        {
+            if (default_ca_mode == 2) return uint64_t(-ENOENT);
+            if (default_ca_mode == 3) return uint64_t(-EACCES);
+            path = mapped_default_ca.c_str();
+        }
+        else if (!mapped_default_ca.empty() && !std::strcmp(path, "/etc/ssl/cert.pem"))
+            path = mapped_default_ca.c_str();
+        result = open(path, int(b), int(c));
+    }
     else if (nr == 0)
         result = read(int(a), reinterpret_cast<void *>(b), size_t(c));
     else if (nr == 3)
@@ -118,6 +134,7 @@ extern "C" XNetResult xapi_NetOpen(const XNetOpenDesc *desc, XNetHandle *out)
     auto n = std::make_shared<Native>(2);
     n->fd  = socket(desc->family == XNET_IPV6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (n->fd < 0) return -errno;
+    ++socket_opens;
     return add(n, out);
 }
 extern "C" XNetResult xapi_NetConnect(XNetHandle h, const XNetEndpoint *peer, const XNetIoOptions *)
@@ -326,7 +343,9 @@ static std::string tls_read(XTlsHandle h, XNetResult *last = nullptr)
         assert(n == 0);
     return result;
 }
-static XHttpHandle http_start(const char *path, int port, bool secure = true, const std::string &body = "")
+static XHttpHandle http_start(const char *path, int port, bool secure = true, const std::string &body = "",
+                              uint32_t flags = 0, const char *ca_file = nullptr,
+                              const std::string *inline_ca = nullptr, bool system_ca = false)
 {
     std::string url =
         std::string(secure ? "https" : "http") + (ipv6 ? "://[::1]:" : "://127.0.0.1:") + std::to_string(port) + path;
@@ -338,8 +357,15 @@ static XHttpHandle http_start(const char *path, int port, bool secure = true, co
     desc.body             = body.data();
     desc.body_bytes       = body.size();
     desc.max_redirects    = 3;
-    desc.ca_data          = trust.data();
-    desc.ca_bytes         = trust.size();
+    desc.flags            = flags;
+    if (ca_file)
+        desc.ca_file = ca_file;
+    else if (!system_ca)
+    {
+        const std::string &ca = inline_ca ? *inline_ca : trust;
+        desc.ca_data = ca.data();
+        desc.ca_bytes = ca.size();
+    }
     XHttpHandle h;
     assert(!xapi_HttpRequestStart(&desc, &h));
     return h;
@@ -356,6 +382,14 @@ static std::string http_read(XHttpHandle h, XNetResult *last = nullptr)
     else
         assert(n == 0);
     return result;
+}
+
+static void write_trust(const std::string &path, const std::string &data)
+{
+    FILE *file = std::fopen(path.c_str(), "wb");
+    assert(file);
+    assert(std::fwrite(data.data(), 1, data.size(), file) == data.size());
+    assert(!std::fclose(file));
 }
 
 int main(int argc, char **argv)
@@ -512,6 +546,123 @@ int main(int argc, char **argv)
     for (auto &client : clients)
         client.join();
     assert(empty());
+
+    // Real verified TLS persists across requests, including Close of an older
+    // completed request after the connection has been borrowed by a new one.
+    for (int port : {ports[0], ports[1], ports[5]})
+    {
+        bool secure = port != ports[5];
+        unsigned opened = socket_opens;
+        auto first = http_start("/keepalive", port, secure, "", XHTTP_REUSE_CONNECTION);
+        assert(http_read(first) == payload);
+        auto second = http_start("/keepalive/chunked", port, secure, "", XHTTP_REUSE_CONNECTION);
+        assert(!xapi_HttpClose(first));
+        assert(http_read(second) == payload);
+        assert(!xapi_HttpClose(second));
+        auto third = http_start("/keepalive", port, secure, "", XHTTP_REUSE_CONNECTION);
+        assert(http_read(third) == payload);
+        assert(!xapi_HttpClose(third));
+        assert(socket_opens == opened + 1);
+        assert(!xapi_HttpCloseIdleConnections() && empty());
+    }
+
+    unsigned pool_opened = socket_opens;
+    clients.clear();
+    for (unsigned i = 0; i < 4; ++i)
+        clients.emplace_back([&] {
+            for (unsigned j = 0; j < 2; ++j)
+            {
+                auto request = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION);
+                assert(http_read(request) == payload && !xapi_HttpClose(request));
+            }
+        });
+    for (auto &client : clients) client.join();
+    assert(socket_opens <= pool_opened + 4);
+    assert(!xapi_HttpCloseIdleConnections() && empty());
+
+    // A different explicit CA input cannot borrow a connection verified under
+    // an earlier input, even when both valid bundles contain the same root.
+    unsigned opened = socket_opens;
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    const std::string changed_ca = trust + "\n";
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, nullptr, &changed_ca);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    assert(socket_opens == opened + 2);
+    assert(!xapi_HttpCloseIdleConnections() && empty());
+
+    // File-backed trust is re-opened before reuse, checking both current bytes
+    // and current access. A denial becomes a normal trust failure on reconnect.
+    const std::string ca_copy = std::string(argv[1]) + ".pool-copy";
+    write_trust(ca_copy, trust);
+    opened = socket_opens;
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, ca_copy.c_str());
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    write_trust(ca_copy, changed_ca);
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, ca_copy.c_str());
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    assert(socket_opens == opened + 2);
+    blocked_ca_path = ca_copy;
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, ca_copy.c_str());
+    assert(http_read(http, &last).empty() && last == -EACCES);
+    bad = {}; bad.size = sizeof(bad); bad.version = 1;
+    assert(!xapi_HttpGetTlsInfo(http, &bad) && bad.failure == XTLS_FAILURE_TRUST);
+    assert(!xapi_HttpClose(http));
+    blocked_ca_path.clear();
+    assert(!xapi_HttpCloseIdleConnections() && empty());
+
+    // Default CA lookup must preserve its actual selected path and stop at a
+    // new denial on an earlier path instead of bypassing it with a fallback.
+    mapped_default_ca = ca_copy;
+    default_ca_mode = 2; // First path absent; second path is the selected bundle.
+    opened = socket_opens;
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, nullptr, nullptr, true);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, nullptr, nullptr, true);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    assert(socket_opens == opened + 1);
+    default_ca_mode = 1; // First path becomes present with the same bytes.
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, nullptr, nullptr, true);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    assert(socket_opens == opened + 2); // Different selected path forces new verification.
+    default_ca_mode = 3; // A valid fallback exists, but the first path is denied.
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION, nullptr, nullptr, true);
+    assert(http_read(http, &last).empty() && last == -EACCES);
+    assert(!xapi_HttpClose(http));
+    mapped_default_ca.clear();
+    assert(!xapi_HttpCloseIdleConnections() && empty());
+    assert(!std::remove(ca_copy.c_str()));
+
+    // Closing a peer and cancelling an incomplete response never leaves a
+    // reusable connection. A TLS truncation still fails closed.
+    for (const char *path : {"/keepalive/close", "/keepalive/truncated"})
+    {
+        http = http_start(path, ports[0], true, "", XHTTP_REUSE_CONNECTION);
+        auto received = http_read(http, &last);
+        if (std::strstr(path, "truncated")) assert(last == -EPROTO);
+        else assert(last == 0 && received == payload);
+        assert(!xapi_HttpClose(http) && empty());
+    }
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION);
+    assert(xapi_HttpRead(http, bytes, 1, &blocking) == 1);
+    assert(!xapi_HttpCancel(http));
+    assert(xapi_HttpRead(http, bytes, 1, &blocking) == XNET_CANCELLED);
+    assert(!xapi_HttpClose(http) && empty());
+
+    // A request-owned cancel token must wake a blocking pooled TLS read while
+    // the connection itself has an independent lifetime.
+    http = http_start("/keepalive", ports[0], true, "", XHTTP_REUSE_CONNECTION);
+    assert(http_read(http) == payload && !xapi_HttpClose(http));
+    http = http_start("/keepalive/slow", ports[0], true, "", XHTTP_REUSE_CONNECTION);
+    before = receiving;
+    reader = 1;
+    std::thread pooled_reader([&] { char b; reader = xapi_HttpRead(http, &b, 1, &blocking); });
+    while (receiving == before) std::this_thread::yield();
+    assert(!xapi_HttpCancel(http));
+    pooled_reader.join();
+    assert(reader == XNET_CANCELLED);
+    assert(!xapi_HttpClose(http));
+    assert(!xapi_HttpCloseIdleConnections() && empty());
     // A legitimate pre-epoch notBefore must not be confused with a parse error.
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);

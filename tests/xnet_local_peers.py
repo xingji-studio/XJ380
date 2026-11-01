@@ -116,6 +116,9 @@ class LocalPeers:
                 body += part
             path = head.split(b" ", 2)[1]
             self.requests.append((kind, head, body))
+            if path.startswith(b"/keepalive"):
+                self._persistent(kind, connection, path)
+                return
             if path == b"/slow":
                 time.sleep(0.3)
             if path == b"/chunked":
@@ -143,6 +146,36 @@ class LocalPeers:
             self.errors.append(repr(error))
         finally:
             connection.close()
+
+    def _persistent(self, kind, connection, path):
+        while True:
+            if path == b"/keepalive/slow":
+                time.sleep(0.3)
+            if path == b"/keepalive/chunked":
+                reply = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"3\r\na\x00b\r\n2\r\n\xffz\r\n0\r\nX-End: yes\r\n\r\n")
+            elif path == b"/keepalive/close":
+                reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\na\x00b\xffz"
+            elif path == b"/keepalive/truncated":
+                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort")
+                return
+            else:
+                reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na\x00b\xffz"
+            for start in range(0, len(reply), 7):
+                connection.sendall(reply[start:start + 7])
+            if path == b"/keepalive/close":
+                return
+            received = b""
+            while b"\r\n\r\n" not in received:
+                part = connection.recv(4096)
+                if not part:
+                    return
+                received += part
+                if len(received) > 65536:
+                    raise AssertionError("persistent request header limit")
+            head, body = received.split(b"\r\n\r\n", 1)
+            path = head.split(b" ", 2)[1]
+            self.requests.append((kind, head, body))
 
     def close(self):
         self.stop.set()

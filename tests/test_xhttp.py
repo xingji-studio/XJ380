@@ -24,6 +24,7 @@ def prepare_sdk(work):
 #define SYS_OPEN 2
 #define SYS_CLOSE 3
 #define SYS_SCHED_YIELD 24
+#define XAPI_SLEEP 7430
 #define SYS_GETPID 39
 extern "C" uint64_t enter_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 ''')
@@ -34,6 +35,20 @@ extern "C" uint64_t enter_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,u
 
 
 class XHttpTests(unittest.TestCase):
+    def test_opt_in_connection_pool(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-xhttp-pool-") as directory:
+            work = Path(directory)
+            prepare_sdk(work)
+            binary = work / "pool-test"
+            subprocess.run(["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror", "-g", "-O1", "-pthread",
+                            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                            "-Wl,--wrap=clock_gettime", "-idirafter", str(work / "include"),
+                            str(work / "network/support.cpp"), str(work / "network/xhttp.cpp"),
+                            str(ROOT / "tests/xhttp_pool_harness.cpp"), "-o", str(binary)], check=True, timeout=90)
+            subprocess.run([str(binary)], check=True, timeout=40,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+                                "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
+
     def test_protocol_state_and_lifetime(self):
         with tempfile.TemporaryDirectory(prefix="xj380-xhttp-") as directory:
             work = Path(directory)
@@ -61,6 +76,8 @@ _Static_assert(sizeof(XTlsConnectDesc) == 80, "tls descriptor");
 _Static_assert(sizeof(XTlsPeerInfo) == 440, "tls peer information");
 _Static_assert(sizeof(XHttpHeader) == 16, "header");
 _Static_assert(sizeof(XHttpRequestDesc) == 120, "request descriptor");
+_Static_assert(__builtin_offsetof(XHttpRequestDesc, flags) == 60, "request flag offset");
+_Static_assert(__builtin_offsetof(XHttpRequestDesc, reserved) == 60, "legacy reserved offset");
 _Static_assert(sizeof(XHttpResponseInfo) == 4152, "response");
 ''')
             subprocess.run(["cc", "-std=c11", "-ffreestanding", "-nostdinc", "-fsyntax-only",

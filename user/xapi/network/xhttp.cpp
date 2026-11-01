@@ -36,8 +36,124 @@ struct Http : Object
     char              line[8193], storage[XHTTP_MAX_HEADER_BYTES];
     ResponseHeader    response_headers[XHTTP_MAX_HEADERS];
     bool     transport_eof, want_write, headers_ready, status_read, length_seen, transfer_seen, chunked, no_body;
+    bool     reuse, pool_checked, http11, response_close;
     uint32_t chunk_phase, trailer_bytes, trailer_count;
 };
+
+struct IdleConnection
+{
+    Url url;
+    Dial dial;
+    XTlsHandle tls;
+    uint64_t expires;
+};
+// Only idle transports are shared. Callers already passed same_process(),
+// so forked/copied SDK state is rejected before touching this pool lock.
+constexpr unsigned pool_capacity = 4;
+constexpr uint64_t pool_idle_ms = 15000;
+IdleConnection idle_pool[pool_capacity];
+int pool_mutex;
+
+void pool_lock()
+{
+    while (__atomic_exchange_n(&pool_mutex, 1, __ATOMIC_ACQUIRE)) raw_call(XAPI_SLEEP, 0);
+}
+
+void pool_unlock()
+{
+    __atomic_store_n(&pool_mutex, 0, __ATOMIC_RELEASE);
+}
+
+void idle_close(IdleConnection &connection)
+{
+    if (connection.tls) xapi_TlsClose(connection.tls);
+    dial_close(connection.dial);
+    connection = {};
+}
+
+void pool_clear()
+{
+    IdleConnection detached[pool_capacity] = {};
+    pool_lock();
+    for (unsigned i = 0; i < pool_capacity; ++i)
+    {
+        detached[i] = idle_pool[i];
+        idle_pool[i] = {};
+    }
+    pool_unlock();
+    for (auto &connection : detached) idle_close(connection);
+}
+
+int64_t receive(Http *http, void *data, uint32_t bytes);
+
+bool transport_idle(Http *http)
+{
+    unsigned char unexpected;
+    // An idle HTTP/1.1 connection has no application bytes. This also lets
+    // TLS consume pending control records and detect close_notify/TCP EOF.
+    return receive(http, &unexpected, 1) == -EAGAIN;
+}
+
+bool pool_take(Http *http)
+{
+    for (unsigned attempt = 0; attempt < pool_capacity; ++attempt)
+    {
+        IdleConnection candidate = {};
+        uint64_t now = now_ms();
+        pool_lock();
+        for (auto &entry : idle_pool)
+            if (entry.expires && (now >= entry.expires ||
+                (entry.url.secure == http->url.secure && entry.url.port == http->url.port &&
+                 !strcmp(entry.url.host, http->url.host))))
+            {
+                candidate = entry;
+                entry = {};
+                break;
+            }
+        pool_unlock();
+        if (!candidate.expires) return false;
+        bool matching = now < candidate.expires && candidate.url.secure == http->url.secure &&
+                        candidate.url.port == http->url.port && !strcmp(candidate.url.host, http->url.host);
+        if (matching && candidate.tls)
+            matching = tls_http_reuse_trust(candidate.tls, http->ca_data, http->ca_bytes, http->ca_file);
+        if (!matching)
+        {
+            idle_close(candidate);
+            continue;
+        }
+        http->tls = candidate.tls;
+        http->dial = candidate.dial;
+        if (transport_idle(http)) return true;
+        // No request bytes have been sent. Reject an already closed/dirty idle
+        // candidate before connecting normally; never replay a sent request.
+        if (http->tls) xapi_TlsClose(http->tls);
+        http->tls = 0;
+        dial_close(http->dial);
+        http->dial = {};
+    }
+    return false;
+}
+
+void pool_put(Http *http)
+{
+    IdleConnection connection = {http->url, http->dial, http->tls, now_ms() + pool_idle_ms};
+    IdleConnection evicted = {};
+    pool_lock();
+    unsigned slot = 0;
+    for (unsigned i = 0; i < pool_capacity; ++i)
+        if (!idle_pool[i].expires)
+        {
+            slot = i;
+            break;
+        }
+        else if (idle_pool[i].expires < idle_pool[slot].expires) slot = i;
+    evicted = idle_pool[slot];
+    idle_pool[slot] = connection;
+    http->tls = 0;
+    http->dial = {};
+    pool_unlock();
+    idle_close(evicted);
+}
 
 bool token_character(unsigned char ch)
 {
@@ -211,15 +327,20 @@ int serialize(const Url &url, char *out)
     return writer.ok ? 0 : -ENAMETOOLONG;
 }
 
-void transport_close(Http *http)
+void snapshot_tls(Http *http)
 {
     if (http->tls)
     {
         http->tls_info.size    = sizeof(http->tls_info);
         http->tls_info.version = 1;
         xapi_TlsGetPeerInfo(http->tls, &http->tls_info);
-        xapi_TlsClose(http->tls);
     }
+}
+
+void transport_close(Http *http, bool snapshot = true)
+{
+    if (snapshot) snapshot_tls(http);
+    if (http->tls) xapi_TlsClose(http->tls);
     http->tls = 0;
     dial_close(http->dial);
 }
@@ -256,7 +377,19 @@ void complete(Http *http)
 {
     http->info.state  = XHTTP_COMPLETE;
     http->info.result = 0;
-    transport_close(http);
+    snapshot_tls(http);
+    bool framed = http->length_seen || http->chunked || http->no_body;
+    if (http->no_body && (http->chunked ||
+        ((http->info.status_code == 204 || http->info.status_code == 205) && http->info.content_length)))
+        framed = false;
+    if (http->reuse && http->http11 && framed && !http->response_close && !http->transport_eof &&
+        http->begin == http->end && !cancelled(http) &&
+        (!http->deadline || now_ms() < http->deadline) && transport_idle(http))
+        pool_put(http);
+    else
+        // A completed framed response remains valid if an idle health probe
+        // discovers EOF. Keep the successful request's TLS snapshot intact.
+        transport_close(http, false);
 }
 
 int check(Http *http, Budget *budget = NULL)
@@ -299,7 +432,8 @@ int build_request(Http *http)
         writer.append(":");
         writer.number(http->url.port);
     }
-    writer.append("\r\nConnection: close\r\nContent-Length: ");
+    writer.append(http->reuse ? "\r\nConnection: keep-alive\r\nContent-Length: "
+                              : "\r\nConnection: close\r\nContent-Length: ");
     writer.number(http->body_size);
     writer.append("\r\n");
     for (OwnedHeader &header : http->request_headers)
@@ -321,14 +455,16 @@ int build_request(Http *http)
 int64_t send(Http *http, const void *data, uint32_t bytes)
 {
     http->want_write = true;
-    return http->tls ? xapi_TlsSend(http->tls, data, bytes, NULL) : xapi_NetSend(http->dial.socket, data, bytes, NULL);
+    XNetIoOptions io = {sizeof(io), 1, 0, 0, http->cancel};
+    return http->tls ? xapi_TlsSend(http->tls, data, bytes, &io) : xapi_NetSend(http->dial.socket, data, bytes, &io);
 }
 
 int64_t receive(Http *http, void *data, uint32_t bytes)
 {
     http->want_write = false;
-    return http->tls ? xapi_TlsReceive(http->tls, data, bytes, NULL)
-                     : xapi_NetReceive(http->dial.socket, data, bytes, NULL);
+    XNetIoOptions io = {sizeof(io), 1, 0, 0, http->cancel};
+    return http->tls ? xapi_TlsReceive(http->tls, data, bytes, &io)
+                     : xapi_NetReceive(http->dial.socket, data, bytes, &io);
 }
 
 int fill(Http *http)
@@ -384,6 +520,40 @@ bool decimal_length(const char *text, uint64_t *out)
     return true;
 }
 
+bool header_token(const char *text, const char *token)
+{
+    while (*text)
+    {
+        while (*text == ',' || *text == ' ' || *text == '\t') ++text;
+        const char *begin = text;
+        while (*text && *text != ',') ++text;
+        const char *end = text;
+        while (end > begin && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        size_t length = size_t(end - begin);
+        if (length == strlen(token))
+        {
+            size_t i = 0;
+            while (i < length && ascii_lower(begin[i]) == token[i]) ++i;
+            if (i == length) return true;
+        }
+    }
+    return false;
+}
+
+bool connection_tokens_valid(const char *text)
+{
+    for (;;)
+    {
+        while (*text == ' ' || *text == '\t') ++text;
+        const char *begin = text;
+        while (token_character(static_cast<unsigned char>(*text))) ++text;
+        if (text == begin) return false;
+        while (*text == ' ' || *text == '\t') ++text;
+        if (!*text) return true;
+        if (*text++ != ',') return false;
+    }
+}
+
 int split_header(char *text, char **name, char **value)
 {
     if (!text[0] || text[0] == ' ' || text[0] == '\t') return -EPROTO;
@@ -432,6 +602,9 @@ int parse_header(Http *http)
         if (http->transfer_seen || !equal_ascii(value, "chunked")) return fail(http, -EPROTO);
         http->transfer_seen = http->chunked = true;
     }
+    if (equal_ascii(name, "Connection") &&
+        (!connection_tokens_valid(value) || header_token(value, "close") || header_token(value, "upgrade")))
+        http->response_close = true;
     return 0;
 }
 
@@ -452,6 +625,7 @@ void reset_response(Http *http)
     http->response_count = http->interim_count = http->trailer_bytes = http->trailer_count = 0;
     http->transport_eof = http->headers_ready = http->status_read = http->length_seen = false;
     http->transfer_seen = http->chunked = http->no_body = false;
+    http->http11 = http->response_close = false;
     http->content_remaining = http->chunk_remaining = 0;
     http->chunk_phase                               = 0;
     http->info.status_code = http->info.flags = http->info.header_count = 0;
@@ -619,6 +793,7 @@ int follow_redirect(Http *http)
     }
     transport_close(http);
     http->dial = {};
+    http->pool_checked = false;
     http->url  = next;
     ++http->info.redirects;
     reset_response(http);
@@ -637,6 +812,7 @@ int finish_headers(Http *http)
         if (http->info.status_code == 101 || ++http->interim_count > 8) return fail(http, -EPROTO);
         http->status_read = http->length_seen = http->transfer_seen = http->chunked = false;
         http->response_count = http->storage_bytes = 0;
+        http->response_close = false;
         http->info.status_code                     = 0;
         http->info.content_length                  = 0;
         return 1;
@@ -679,6 +855,7 @@ int read_headers(Http *http)
                 return fail(http, -EPROTO);
             http->info.status_code =
                 uint32_t((http->line[9] - '0') * 100 + (http->line[10] - '0') * 10 + http->line[11] - '0');
+            http->http11 = http->line[7] == '1';
             http->status_read = true;
         }
         else if (!length)
@@ -694,6 +871,16 @@ int step(Http *http)
     if (http->info.state == XHTTP_COMPLETE || http->info.state == XHTTP_READING_BODY) return 1;
     if (http->info.state == XHTTP_CONNECTING)
     {
+        if (http->reuse && !http->pool_checked)
+        {
+            http->pool_checked = true;
+            if (pool_take(http))
+            {
+                snapshot_tls(http);
+                http->info.state = XHTTP_SENDING;
+                return 1;
+            }
+        }
         if (http->url.secure)
         {
             if (!http->tls)
@@ -707,14 +894,18 @@ int step(Http *http)
                     http->url.host, NULL,
                     http->url.port, uint32_t(remaining ? remaining : 1),
                     http->ca_data,  http->ca_bytes,
-                    http->ca_file,  http->cancel,
+                    // A pooled TLS connection outlives this request. The
+                    // request token is supplied separately on every TLS I/O.
+                    http->ca_file,  http->reuse ? 0 : http->cancel,
                     {0, 0}
                 };
                 int result = int(xapi_TlsConnectStart(&desc, &http->tls));
                 if (result) return fail(http, result);
+                if (http->reuse && (result = tls_http_enable_reuse(http->tls))) return fail(http, result);
             }
             uint32_t events        = 0;
-            int      result        = int(xapi_TlsWait(http->tls, XTLS_EVENT_READY, NULL, &events));
+            XNetIoOptions io       = {sizeof(io), 1, 0, 0, http->cancel};
+            int      result        = int(xapi_TlsWait(http->tls, XTLS_EVENT_READY, &io, &events));
             http->tls_info.size    = sizeof(http->tls_info);
             http->tls_info.version = 1;
             xapi_TlsGetPeerInfo(http->tls, &http->tls_info);
@@ -770,12 +961,13 @@ int await(Http *http, Budget &budget)
         uint64_t now = now_ms();
         if (http->deadline && now >= http->deadline) return -ETIMEDOUT;
         if (http->deadline && uint64_t(remaining) > http->deadline - now) remaining = int32_t(http->deadline - now);
-        XNetIoOptions io     = {sizeof(io), 1, remaining, 0, budget.io.cancel};
+        XNetIoOptions io     = {sizeof(io), 1, remaining, 0, http->cancel};
         uint32_t      events = 0;
         uint32_t      mask   = http->info.state == XHTTP_CONNECTING ? XTLS_EVENT_READY
                                : http->want_write                   ? XTLS_WRITABLE
                                                                     : XTLS_READABLE;
         int           result = int(xapi_TlsWait(http->tls, mask, &io, &events));
+        if (int error = check(http, &budget)) return error;
         if (result < 0) return result;
         if (events & XTLS_ERROR)
         {
@@ -900,7 +1092,8 @@ using namespace xnet_sdk;
 extern "C" XNetResult xapi_HttpRequestStart(const XHttpRequestDesc *desc, XHttpHandle *out)
 {
     if (!same_process()) return -ECHILD;
-    if (!desc || !out || desc->size != sizeof(*desc) || desc->version != 1 || desc->reserved || desc->reserved2[0] ||
+    if (!desc || !out || desc->size != sizeof(*desc) || desc->version != 1 ||
+        (desc->flags & ~XHTTP_REUSE_CONNECTION) || desc->reserved2[0] ||
         desc->reserved2[1] || desc->total_timeout_ms < -1 || desc->max_redirects > 10 ||
         desc->header_count > XHTTP_MAX_HEADERS || (desc->header_count && !desc->headers) ||
         desc->body_bytes > XHTTP_MAX_REQUEST_BYTES || (desc->body_bytes && !desc->body) ||
@@ -938,6 +1131,8 @@ extern "C" XNetResult xapi_HttpRequestStart(const XHttpRequestDesc *desc, XHttpH
     if (!error && !length) error = -EINVAL;
     if (!error && !strcmp(method, "CONNECT")) error = -EOPNOTSUPP;
     if (!error) memcpy(http->method, method, length);
+    http->reuse = (desc->flags & XHTTP_REUSE_CONNECTION) &&
+                  (!strcmp(http->method, "GET") || !strcmp(http->method, "HEAD")) && !desc->body_bytes;
     uint32_t header_bytes = 0;
     for (uint32_t i = 0; !error && i < desc->header_count; ++i)
     {
@@ -1134,4 +1329,11 @@ extern "C" XNetResult xapi_HttpCancel(XHttpHandle handle)
 extern "C" XNetResult xapi_HttpClose(XHttpHandle handle)
 {
     return xnet_sdk::close(handle, kind_http);
+}
+
+extern "C" XNetResult xapi_HttpCloseIdleConnections(void)
+{
+    if (!same_process()) return -ECHILD;
+    pool_clear();
+    return 0;
 }
