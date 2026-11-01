@@ -94,11 +94,16 @@ void probe()
               app.current_url_ == url(port, "/page") && app.document_serial_ == app.navigation_serial_ &&
               app.document_ && app.page_text_.find("encrypted page") != std::string::npos &&
               browser_parser_live_allocations() == 0);
+        check(port == BROWSER_TLS13_PORT ? "tls13-main-document-security-state" : "tls12-main-document-security-state",
+              app.page_secure_ && !app.page_failed_);
         char state[512];
         std::snprintf(state, sizeof(state), "BROWSER_HTTPS APP_STATE loading=%d pending=%d resources=%d status=%s current=%s\n",
                       app.loading_, app.load_pending_, app.resources_pending(), app.status_, app.current_url_.c_str());
         xapi_OutputSerial(state);
     }
+    app.execute_command(BrowserCommand::SiteInfo);
+    app.render();
+    check("verified-connection-popover", app.popup_ == BrowserPopup::SiteInfo && app.page_secure_);
     xapi_OutputSerial(const_cast<char *>("BROWSER_HTTPS SNAPSHOT\n"));
     for (unsigned i = 0; i < 30; ++i) xapi_Sleep(100);
     g_app = nullptr;

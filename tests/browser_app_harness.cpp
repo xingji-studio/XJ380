@@ -40,6 +40,8 @@ static std::string action_url;
 static const std::string successor_url = "https://example.test/successor";
 struct DrawCall { HDLE target; unsigned x, y, width, height; };
 static std::vector<DrawCall> rectangles, writes;
+static XImeContext last_ime {};
+static unsigned int text_measurements = 0, marker_draws = 0;
 
 BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchOptions &options)
 {
@@ -51,20 +53,20 @@ BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchO
         const auto action = fetch_action;
         fetch_action = FetchAction::None;
         if (action == FetchAction::Throw) throw std::runtime_error("injected resource failure");
-        if (action == FetchAction::Stop) g_app->enqueue_message(MSG_LBUTTON, 190, 25);
+        if (action == FetchAction::Stop) g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().reload.x + 16, g_app->chrome_layout().reload.y + 16);
         if (action == FetchAction::FindNext)
         {
-            g_app->enqueue_message(MSG_LBUTTON, BROWSER_WIDTH - 30, 64);
+            g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().find_next.x + 14, g_app->chrome_layout().find_next.y + 16);
             g_app->enqueue_message(MSG_SPCHAR, 0, BROWSER_KEY_F3);
         }
         if (action == FetchAction::Supersede)
         {
-            g_app->enqueue_message(MSG_LBUTTON, BROWSER_INPUT_X + 10, BROWSER_INPUT_Y + 5);
+            g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().address_text.x + 10, g_app->chrome_layout().address_text.y + 5);
             for (const unsigned char ch : successor_url) g_app->enqueue_message(MSG_CHAR, 0, ch);
             g_app->enqueue_message(MSG_SPCHAR, 0, '\n');
         }
     }
-    if (stop_on_fetch && g_app != nullptr) g_app->enqueue_message(MSG_LBUTTON, 190, 25);
+    if (stop_on_fetch && g_app != nullptr) g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().reload.x + 16, g_app->chrome_layout().reload.y + 16);
     if (options.keep_running && !options.keep_running(options.user_data))
     {
         result.cancelled = true;
@@ -144,10 +146,14 @@ extern "C" void xapi_DrawRect(HDLE target, unsigned x1, unsigned y1, unsigned x2
     rectangles.push_back({target, x1, y1, x2 - x1, y2 - y1});
 }
 extern "C" void xapi_DrawLine(HDLE, unsigned, unsigned, unsigned, unsigned, unsigned) {}
-extern "C" void xapi_DrawText(HDLE, unsigned, unsigned, WSTR, unsigned, unsigned) {}
+extern "C" void xapi_DrawText(HDLE, unsigned, unsigned, WSTR text, unsigned, unsigned)
+{
+    if (std::strstr(text, "marker")) ++marker_draws;
+}
 extern "C" void xapi_DrawSWText(HDLE, unsigned, unsigned, WSTR, unsigned) {}
 extern "C" unsigned long long xapi_CalcTextWidth(WSTR text, unsigned)
 {
+    ++text_measurements;
     unsigned long long width = 0;
     for (const auto *p = reinterpret_cast<const unsigned char *>(text); *p; ++p)
         if ((*p & 0xc0) != 0x80) width += 8;
@@ -168,7 +174,7 @@ extern "C" void xapi_RefreshPartWindow(HDLE, unsigned, unsigned, unsigned, unsig
 extern "C" void xapi_OutputSerial(WSTR) {}
 extern "C" void xapi_Sleep(unsigned long long) { std::this_thread::yield(); }
 extern "C" void SetMsgPrcor(HDLE, MsgPrcor) {}
-extern "C" XImeResult xapi_ImeSetContext(const XImeContext *) { return 0; }
+extern "C" XImeResult xapi_ImeSetContext(const XImeContext *context) { last_ime = *context; return 0; }
 extern "C" XClipResult xapi_ClipboardAttach(XClipU64, XClipU32, XClipU32) { return 0; }
 extern "C" XClipResult xapi_GetPasteInfo(XClipU64, XClipInfo *) { return -1; }
 extern "C" XClipResult xapi_ReadPaste(XClipU64, XClipU32, void *, XClipU64) { return -1; }
@@ -484,6 +490,111 @@ static void test_cache_bounds()
     assert(app.image_cache_.size() == 64 && app.image_sizes_.size() == 128);
 }
 
+static void test_modern_chrome()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    const auto before = requests;
+    app.render();
+    assert(app.content_y() == 56 && !app.find_visible_ && app.input_len_ == 0 && requests == before);
+    response_body = "<html><body><p>needle marker needle marker</p><div style='height:1000px'></div></body></html>";
+    const std::string url = "https://modern.test/page";
+    app.navigate_to(url); app.load_current_url();
+    const auto document = app.document_;
+    assert(document && app.page_secure_ && !app.page_failed_);
+    assert(app.handle_scrollbar_click(app.scrollbar_x() + 6, app.window_height_ - 1));
+    assert(app.scroll_y_ == app.scroll_content_height() - app.content_height());
+    assert(app.handle_scrollbar_click(app.scrollbar_x() + 6, app.content_y()));
+    assert(app.scroll_y_ == 0);
+    const auto search = app.chrome_layout().search;
+    app.process_pointer_click(search.x + 16, search.y + 16);
+    assert(app.find_visible_ && app.input_mode_ == BrowserInputMode::Find);
+    std::strcpy(app.find_input_, "needle");
+    app.find_len_ = app.find_cursor_ = app.find_anchor_ = 6;
+    app.update_find_matches();
+    app.update_ime_context();
+    assert(last_ime.control == 2 && last_ime.caret_x < app.chrome_layout().find_text.right());
+    const auto next = app.chrome_layout().find_next;
+    assert(app.command_at(next.x + 12, next.y + 12) == BrowserCommand::FindNext);
+    app.process_pointer_click(next.x + 12, next.y + 12);
+    assert(app.find_match_index_ == 0);
+    app.execute_command(BrowserCommand::Menu);
+    assert(!app.find_visible_ && app.popup_ == BrowserPopup::Menu);
+    assert(last_ime.flags == 0);
+    app.invalidate_all(); app.render();
+    assert(app.chrome_canvas_.area() == app.chrome_layout().popup);
+    const auto text = app.page_text_;
+    marker_draws = 0;
+    app.execute_command(BrowserCommand::ToggleTheme);
+    app.render();
+    assert(app.dark_theme_ && app.document_ == document && app.page_text_ == text && marker_draws == 0);
+    app.focus_url(true);
+    app.handle_message(MSG_KEYDOWN, 0, BROWSER_KEY_HOME);
+    assert(app.input_cursor_ == 0 && app.input_anchor_ == 0);
+    app.update_ime_context();
+    assert(last_ime.control == 1 && last_ime.caret_x == app.chrome_layout().address_text.x + 3);
+    app.execute_command(BrowserCommand::FocusFind);
+    app.handle_message(MSG_SPCHAR, 0, 128);
+    assert(!app.find_visible_ && app.input_mode_ == BrowserInputMode::None && last_ime.flags == 0);
+
+    BrowserFetchResult failure;
+    failure.error_code = -104; failure.attempts = 3; failure.error = "reset by peer";
+    routed_responses["https://modern.test/failure"] = failure;
+    app.navigate_to("https://modern.test/failure"); app.load_current_url(); app.render();
+    assert(app.page_failed_ && !app.page_secure_ && app.failure_attempts_ == 3 && !app.failure_details_open_);
+    app.execute_command(BrowserCommand::ErrorDetails);
+    assert(app.failure_details_open_);
+    app.execute_command(BrowserCommand::Back);
+    app.load_current_url();
+    assert(!app.page_failed_ && app.current_url_ == url && app.document_);
+    app.update_retry_status(failure, {BrowserRetryStatus::Phase::Waiting, 2, 3, 2000});
+    assert(app.notice_visible() && app.network_notice_.find("2/3") != std::string::npos);
+    assert(app.notice_painted_ && app.notice_backdrop_.valid);
+    const auto banner = app.chrome_layout().banner;
+    app.network_notice_.clear();
+    marker_draws = 0;
+    writes.clear();
+    app.invalidate_header();
+    assert(app.continue_fetch());
+    assert(!app.notice_painted_ && !app.notice_backdrop_.valid && marker_draws == 0);
+    assert(std::any_of(writes.begin(), writes.end(), [banner](const auto &write) {
+        return write.x == static_cast<unsigned>(banner.x) && write.y == static_cast<unsigned>(banner.y) &&
+               write.width == static_cast<unsigned>(banner.w) && write.height == static_cast<unsigned>(banner.h);
+    }));
+    app.update_retry_status(failure, {BrowserRetryStatus::Phase::Waiting, 2, 3, 2000});
+    app.execute_command(BrowserCommand::DismissNotice); app.render();
+    assert(!app.notice_visible());
+    app.update_retry_status(failure, {BrowserRetryStatus::Phase::Waiting, 2, 3, 1000});
+    assert(!app.notice_visible());
+    app.execute_command(BrowserCommand::Menu); app.render();
+    assert(app.chrome_backdrop_.valid);
+    app.navigate_to("https://queued.test/page");
+    assert(!app.chrome_backdrop_.valid && app.page_host() == "queued.test" && last_ime.flags == 0);
+    routed_responses.clear();
+
+    BrowserApp resized;
+    resized.window_ = 1;
+    for (const auto size : {std::pair<int, int>{1, 1}, {120, 48}, {320, 240}, {640, 480}, {1024, 720}})
+    {
+        resized.handle_message(MSG_RESIZE, size.first, size.second);
+        writes.clear(); rectangles.clear();
+        resized.render();
+        for (const auto &write : writes)
+            assert(write.x + write.width <= static_cast<unsigned>(size.first) &&
+                   write.y + write.height <= static_cast<unsigned>(size.second));
+        for (const auto &rect : rectangles)
+            assert(rect.x + rect.width < static_cast<unsigned>(size.first) &&
+                   rect.y + rect.height < static_cast<unsigned>(size.second));
+    }
+    std::string address = "https://modern.test/";
+    for (unsigned int i = 0; i < 800; ++i) address += "中文";
+    text_measurements = 0;
+    const auto view = browser_ui::input_view(address.c_str(), address.size(), address.size(), 200);
+    assert(text_measurements < 64);
+    assert(!view.text.empty() && view.first > 0 && view.caret <= 200);
+    assert(ime_utf8_valid(view.text.c_str(), view.text.size() + 1));
+}
+
 int main()
 {
     BrowserApp app;
@@ -496,5 +607,6 @@ int main()
     test_cache_bounds();
     test_clip(app);
     test_event_queue(app);
+    test_modern_chrome();
     assert(browser_parser_live_allocations() == 0);
 }

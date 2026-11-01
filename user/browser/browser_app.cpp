@@ -1,5 +1,6 @@
 #include "browser_fetch.h"
 #include "browser_resources.h"
+#include "browser_ui.h"
 #include "browser_http_bridge.h"
 #include "browser_image_decode.h"
 #include "browser_platform.h"
@@ -31,16 +32,8 @@ namespace
 constexpr int BROWSER_WIDTH = 1024;
 constexpr int BROWSER_HEIGHT = 720;
 constexpr int BROWSER_LOOP_SLEEP_MS = 16;
-constexpr int BROWSER_HEADER_HEIGHT = 102;
-constexpr int BROWSER_MARGIN = 14;
-constexpr int BROWSER_INPUT_X = 252;
-constexpr int BROWSER_INPUT_Y = 16;
-constexpr int BROWSER_INPUT_HEIGHT = 28;
-constexpr int BROWSER_FIND_X = 252;
-constexpr int BROWSER_FIND_Y = 52;
-constexpr int BROWSER_FIND_HEIGHT = 24;
 constexpr int BROWSER_SCROLLBAR_WIDTH = 14;
-constexpr int BROWSER_SCROLLBAR_MIN_THUMB = 32;
+constexpr int BROWSER_SCROLLBAR_MIN_THUMB = 24;
 constexpr int BROWSER_SCROLL_STEP = 48;
 constexpr int BROWSER_TEXT_LINE_HEIGHT = 20;
 constexpr unsigned char BROWSER_KEY_F3 = 139;
@@ -54,18 +47,9 @@ constexpr const char *BROWSER_USER_CSS =
     "table{font-size:12px;line-height:16px;border-collapse:collapse;}"
     "td,th{font-size:12px;line-height:16px;padding:2px 4px;}";
 
-constexpr std::uint32_t COLOR_BG = 0xe7ecefff;
 constexpr std::uint32_t COLOR_PANEL = 0xfafaf9ff;
-constexpr std::uint32_t COLOR_HEADER = 0x16324fff;
-constexpr std::uint32_t COLOR_INPUT = 0xffffffff;
 constexpr std::uint32_t COLOR_TEXT = 0x1f2933ff;
-constexpr std::uint32_t COLOR_MUTED = 0xc7d2daff;
-constexpr std::uint32_t COLOR_STATUS = 0xb8f2e6ff;
-constexpr std::uint32_t COLOR_ERROR = 0xc1121fff;
 constexpr std::uint32_t COLOR_LINK = 0x1976d2ff;
-constexpr std::uint32_t COLOR_BUTTON = 0x244766ff;
-constexpr std::uint32_t COLOR_BUTTON_DISABLED = 0x50667aff;
-constexpr std::uint32_t COLOR_HIGHLIGHT = 0xffe08aff;
 
 struct BrowserUserInfo
 {
@@ -501,6 +485,7 @@ struct BrowserPreparedDocument
 
 enum class BrowserInputMode
 {
+    None,
     Url,
     Find,
 };
@@ -523,17 +508,26 @@ enum class BrowserCommand
     FocusFind,
     FindPrev,
     FindNext,
+    CloseFind,
+    Menu,
+    SiteInfo,
+    DismissNotice,
+    RetryNow,
+    ToggleTheme,
+    ErrorDetails,
+    ResourceInfo,
 };
+
 
 struct BrowserButton
 {
-    BrowserCommand command = BrowserCommand::None;
-    int            x1 = 0;
-    int            y1 = 0;
-    int            x2 = 0;
-    int            y2 = 0;
-    const char    *label = "";
+    BrowserCommand command;
+    browser_ui::Rect rect;
+    browser_ui::Icon icon;
+    const char *label = nullptr;
 };
+
+enum class BrowserPopup { None, Menu, SiteInfo, ResourceInfo };
 
 static void set_html_title(std::string &html, const std::string &title)
 {
@@ -1040,7 +1034,7 @@ public:
     BrowserApp() : container_(*this)
     {
         g_browser_language = browser_read_language();
-        std::snprintf(url_input_, sizeof(url_input_), "%s", "http://neverssl.com/");
+        url_input_[0] = 0;
         input_len_ = static_cast<int>(std::strlen(url_input_));
         input_cursor_ = input_len_;
         std::snprintf(status_, sizeof(status_), "%s", browser_tr("就绪", "Ready"));
@@ -1142,6 +1136,19 @@ private:
     int                    input_cursor_ = 0;
     int                         input_anchor_ = 0;
     bool                        shift_down_   = false;
+    bool                   ctrl_down_ = false, alt_down_ = false;
+    bool                   find_visible_ = false, dark_theme_ = false;
+    bool                   page_failed_ = false, page_secure_ = false, failure_details_open_ = false;
+    bool                   notice_dismissed_ = false, notice_painted_ = false;
+    BrowserPopup           popup_ = BrowserPopup::None;
+    BrowserCommand         hovered_command_ = BrowserCommand::None;
+    browser_ui::Canvas     chrome_canvas_;
+    browser_ui::Backdrop   chrome_backdrop_, hint_backdrop_, notice_backdrop_;
+    int pointer_x_ = -1, pointer_y_ = -1;
+    std::string            loading_target_, failure_url_, failure_detail_;
+    long long              failure_code_ = 0;
+    unsigned int           failure_tls_ = 0, failure_attempts_ = 0;
+
     char                   find_input_[128] {};
     int                    find_len_ = 0;
     int                    find_cursor_ = 0;
@@ -1189,13 +1196,33 @@ private:
     void store_cached_resource(const std::string &url, const BrowserFetchResult &result);
     const CachedImage *find_cached_image(const std::string &url) const;
     const ImageSize *find_image_size(const std::string &url) const;
-    int  input_right() const { return window_width_ - BROWSER_MARGIN - 152; }
-    int  find_right() const { return window_width_ - BROWSER_MARGIN - 152; }
-    int  content_x() const { return BROWSER_MARGIN; }
-    int  content_y() const { return BROWSER_HEADER_HEIGHT + BROWSER_MARGIN; }
-    int  content_width() const { return std::max(1, window_width_ - BROWSER_MARGIN * 2 - BROWSER_SCROLLBAR_WIDTH); }
-    int  content_height() const { return std::max(1, window_height_ - content_y() - BROWSER_MARGIN); }
-    int  scrollbar_x() const { return content_x() + content_width(); }
+    browser_ui::Layout chrome_layout() const
+    {
+        return browser_ui::Layout::make(window_width_, window_height_, notice_visible());
+    }
+    browser_ui::Theme chrome_theme() const
+    {
+        return dark_theme_ ? browser_ui::Theme::dark() : browser_ui::Theme::light();
+    }
+    bool notice_visible() const { return !page_failed_ && !notice_dismissed_ && !network_notice_.empty(); }
+    bool browser_busy() const { return loading_ || load_pending_ || active_fetches_ || resources_pending(); }
+    int input_right() const { return chrome_layout().address_text.right(); }
+    int find_right() const { return chrome_layout().find_text.right(); }
+    int content_x() const { return 0; }
+    int content_y() const { return chrome_layout().content_top; }
+    int content_width() const { return std::max(1, window_width_ - BROWSER_SCROLLBAR_WIDTH); }
+    int content_height() const { return std::max(1, window_height_ - content_y()); }
+    int scrollbar_x() const { return content_width(); }
+    std::vector<BrowserButton> chrome_buttons() const;
+    browser_ui::Rect control_rect(BrowserCommand command) const;
+    void render_overlays(bool content_repainted = false);
+    void render_native_page();
+    void draw_chrome_button(const BrowserButton &button);
+    void draw_chrome_input(browser_ui::Rect field, bool url);
+    void draw_chrome_paragraph(browser_ui::Rect rect, const std::string &text, uint32_t color);
+    void close_chrome_popup();
+    void update_window_title();
+    std::string page_host() const;
     int  scroll_content_height() const;
     void clamp_scroll();
     void draw_scrollbar();
@@ -1225,11 +1252,7 @@ private:
     void collect_text(const litehtml::element::ptr &element);
     void scroll_to_fragment(const std::string &url);
     void draw_find_highlights();
-    std::string clipped_tail_for_width(const std::string &text, int width) const;
     int  text_width_px(const std::string &text, unsigned int size) const;
-    void draw_text_clipped(int x, int y, int width, const std::string &text, std::uint32_t color);
-    void draw_input_text(int x, int y, int width, const std::string &text, std::uint32_t color);
-    void draw_button(const BrowserButton &button);
     std::string href_from_element(litehtml::element::const_ptr element) const;
     void process_pointer_move(int x, int y);
     void process_pointer_click(int x, int y);
@@ -1271,7 +1294,9 @@ void BrowserApp::drain_messages(bool during_fetch)
                 continue;
             }
             if (event.type == MSG_MOVE || event.type == MSG_ROLLER ||
-                (event.type == MSG_LBUTTON && static_cast<int>(event.low) >= content_y())) continue;
+                (event.type == MSG_LBUTTON && static_cast<int>(event.low) >= content_y() &&
+                 command == BrowserCommand::None &&
+                 !hit_find_input(static_cast<int>(event.high), static_cast<int>(event.low)))) continue;
         }
         handle_message(event.type, event.high, event.low);
     }
@@ -1285,6 +1310,13 @@ void BrowserApp::drain_messages(bool during_fetch)
 bool BrowserApp::continue_fetch()
 {
     drain_messages(true);
+    if (header_dirty_)
+    {
+        header_dirty_ = false;
+        render_header(); render_overlays();
+        xapi_RefreshWindow(window_);
+        need_redraw_ = frame_dirty_ || content_dirty_ || header_dirty_;
+    }
     return !cancelled_ && (!loading_ || loading_serial_ == navigation_serial_);
 }
 
@@ -1718,6 +1750,7 @@ void BrowserContainer::get_language(litehtml::string &language, litehtml::string
 void BrowserApp::set_title(const std::string &title)
 {
     page_title_ = title;
+    update_window_title();
     invalidate_header();
 }
 
@@ -2019,9 +2052,11 @@ void BrowserApp::update_retry_status(const BrowserFetchResult &failure, const Br
         log_line(std::string(notice) + " " + failure.error);
     }
     network_notice_ = notice;
+    // Dismissal lasts for this navigation, including subsequent countdown ticks.
     // Fetch callbacks can run during parsing/drawing. Only repaint the
     // toolbar here; document operations remain on the outer call stack.
     render_header();
+    render_overlays();
     // Flush recorded damage, which includes the window decoration offset.
     // RefreshPartWindow uses sheet coordinates and would miss the last row.
     xapi_RefreshWindow(window_);
@@ -2283,6 +2318,7 @@ void BrowserApp::pump_resources(bool update_document)
                                             g_browser_language == XJ380_LANGUAGE_EN_US);
             if (response.ok) network_notice_ = "HTTP " + std::to_string(response.status_code) + " " + job->url;
             resource_error_ = network_notice_;
+            notice_dismissed_ = false;
             log_line(network_notice_ + " " + response.error);
             invalidate_header();
         }
@@ -2439,8 +2475,12 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
         invalidate_all();
         return;
     }
+    close_chrome_popup();
     resource_jobs_.cancel();
     image_decode_queue_.clear();
+    failure_details_open_ = false; notice_dismissed_ = false;
+    input_mode_ = BrowserInputMode::None;
+    update_ime_context();
     ++navigation_serial_;
     cancelled_ = false;
     network_notice_.clear();
@@ -2506,6 +2546,7 @@ void BrowserApp::stop_loading()
     pending_url_.clear();
     ++navigation_serial_;
     network_notice_.clear();
+    invalidate_content();
     set_status(browser_tr("已停止", "Stopped"));
 }
 
@@ -2525,23 +2566,21 @@ void BrowserApp::clamp_scroll()
 
 void BrowserApp::draw_scrollbar()
 {
-    const int x1 = scrollbar_x();
-    const int x2 = x1 + BROWSER_SCROLLBAR_WIDTH;
-    const int y1 = content_y();
-    const int y2 = content_y() + content_height();
-    xapi_DrawRect(window_, x1, y1, x2, y2, 0xd4dde4ff, true);
-
-    const int total_height = scroll_content_height();
-    if (total_height <= content_height() || total_height <= 0) {
-        xapi_DrawRect(window_, x1 + 2, y1 + 2, x2 - 2, y2 - 2, 0x9aa8b3ff, true);
-        return;
+    if (window_height_ <= content_y() || content_width() >= window_width_) return;
+    const auto theme = chrome_theme();
+    const browser_ui::Rect area {scrollbar_x(), content_y(), window_width_ - scrollbar_x(), content_height()};
+    chrome_canvas_.begin(area, theme.surface);
+    const int total = scroll_content_height();
+    if (total > content_height() && area.h > 8)
+    {
+        const int track = area.h - 8;
+        const int thumb = std::clamp(static_cast<int>(static_cast<long long>(area.h) * track / total),
+                                     std::min(BROWSER_SCROLLBAR_MIN_THUMB, track), track);
+        const int y = area.y + 4 + static_cast<int>(static_cast<long long>(track - thumb) * scroll_y_ /
+                                                  std::max(1, total - area.h));
+        chrome_canvas_.round({area.x + 3, y, std::max(0, area.w - 6), thumb}, 4, theme.secondary);
     }
-
-    const int track_height = content_height() - 4;
-    const int thumb_height = std::max(BROWSER_SCROLLBAR_MIN_THUMB, (content_height() * track_height) / total_height);
-    const int max_scroll = std::max(1, total_height - content_height());
-    const int thumb_y = y1 + 2 + ((track_height - thumb_height) * scroll_y_) / max_scroll;
-    xapi_DrawRect(window_, x1 + 2, thumb_y, x2 - 2, thumb_y + thumb_height, COLOR_BUTTON, true);
+    chrome_canvas_.present(window_);
 }
 
 bool BrowserApp::handle_scrollbar_click(int x, int y)
@@ -2558,11 +2597,14 @@ bool BrowserApp::handle_scrollbar_click(int x, int y)
         return true;
     }
 
-    const int track_height = std::max(1, content_height() - 4);
-    const int thumb_height = std::max(BROWSER_SCROLLBAR_MIN_THUMB, (content_height() * track_height) / total_height);
-    const int max_scroll = std::max(1, total_height - content_height());
-    const int track_click = std::clamp(y - content_y() - 2 - thumb_height / 2, 0, std::max(1, track_height - thumb_height));
-    scroll_y_ = (track_click * max_scroll) / std::max(1, track_height - thumb_height);
+    const int track_height = std::max(1, content_height() - 8);
+    const int thumb_height = std::clamp(
+        static_cast<int>(static_cast<long long>(content_height()) * track_height / total_height),
+        std::min(BROWSER_SCROLLBAR_MIN_THUMB, track_height), track_height);
+    const int max_scroll = total_height - content_height();
+    const int travel = std::max(1, track_height - thumb_height);
+    const int track_click = std::clamp(y - content_y() - 4 - thumb_height / 2, 0, travel);
+    scroll_y_ = static_cast<int>(static_cast<long long>(track_click) * max_scroll / travel);
     clamp_scroll();
     refresh_content_view();
     return true;
@@ -2591,122 +2633,200 @@ bool BrowserApp::hit_content_area(int x, int y) const
 
 bool BrowserApp::hit_url_input(int x, int y) const
 {
-    return x >= BROWSER_INPUT_X && x < input_right() &&
-           y >= BROWSER_INPUT_Y && y < BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT;
+    return chrome_layout().address_text.contains(x, y);
 }
 
 bool BrowserApp::hit_find_input(int x, int y) const
 {
-    return x >= BROWSER_FIND_X && x < find_right() &&
-           y >= BROWSER_FIND_Y && y < BROWSER_FIND_Y + BROWSER_FIND_HEIGHT;
+    return find_visible_ && !page_failed_ && chrome_layout().find_text.contains(x, y);
+}
+
+std::vector<BrowserButton> BrowserApp::chrome_buttons() const
+{
+    using browser_ui::Icon;
+    const auto l = chrome_layout();
+    std::vector<BrowserButton> buttons {
+        {BrowserCommand::Back, l.back, Icon::Back},
+        {BrowserCommand::Forward, l.forward, Icon::Forward},
+        {browser_busy() ? BrowserCommand::Stop : BrowserCommand::Reload, l.reload,
+         browser_busy() ? Icon::Stop : Icon::Reload},
+        {BrowserCommand::FocusFind, l.search, Icon::Search},
+        {BrowserCommand::Menu, l.menu, Icon::Menu},
+        {BrowserCommand::SiteInfo, l.site, Icon::Site}
+    };
+    if (notice_visible())
+    {
+        const bool partial = resource_failed_ && !browser_busy();
+        buttons.push_back({partial ? BrowserCommand::ResourceInfo : BrowserCommand::RetryNow,
+                           l.banner_action, partial ? Icon::Info : Icon::Reload,
+                           partial ? browser_tr("查看详情", "Details") :
+                           browser_busy() ? browser_tr("立即重试", "Retry now") : browser_tr("重新加载", "Reload")});
+        buttons.push_back({browser_busy() ? BrowserCommand::Stop : BrowserCommand::DismissNotice,
+                           l.banner_close, Icon::Stop});
+    }
+    if (page_failed_)
+    {
+        buttons.push_back({BrowserCommand::Reload, l.error_reload, Icon::Reload, browser_tr("重新加载", "Reload")});
+        buttons.push_back({BrowserCommand::Back, l.error_back, Icon::Back, browser_tr("返回上一页", "Go back")});
+        buttons.push_back({BrowserCommand::ErrorDetails, l.error_details, Icon::Down,
+                           browser_tr("查看详细信息", "Show details")});
+    }
+    else if (!document_ && text_lines_.empty() && !loading_)
+    {
+        const int width = std::min(180, std::max(0, window_width_ - 48));
+        buttons.push_back({BrowserCommand::FocusUrl,
+                           {(window_width_ - width) / 2, content_y() + 270, width, 38},
+                           Icon::Arrow, browser_tr("输入网址", "Enter an address")});
+    }
+    if (find_visible_ && !page_failed_)
+    {
+        buttons.push_back({BrowserCommand::FindPrev, l.find_prev, Icon::Up});
+        buttons.push_back({BrowserCommand::FindNext, l.find_next, Icon::Down});
+        buttons.push_back({BrowserCommand::CloseFind, l.find_close, Icon::Stop});
+    }
+    if (popup_ == BrowserPopup::Menu)
+    {
+        const BrowserCommand commands[] = {BrowserCommand::FocusFind, BrowserCommand::FocusUrl,
+            BrowserCommand::Reload, BrowserCommand::SiteInfo, BrowserCommand::ToggleTheme};
+        const Icon icons[] = {Icon::Search, Icon::Arrow, Icon::Reload, Icon::Site,
+                              dark_theme_ ? Icon::Sun : Icon::Moon};
+        const char *labels[] = {browser_tr("在页面中查找   Ctrl+F", "Find in page   Ctrl+F"),
+            browser_tr("输入网址       Ctrl+L", "Open address   Ctrl+L"),
+            browser_tr("重新加载       F5", "Reload         F5"),
+            browser_tr("连接信息", "Connection information"),
+            dark_theme_ ? browser_tr("切换浅色外观", "Use light appearance") : browser_tr("切换深色外观", "Use dark appearance")};
+        for (int i = 0; i < 5; ++i)
+            buttons.push_back({commands[i], {l.popup.x + 6, l.popup.y + 6 + i * 38, l.popup.w - 12, 38},
+                               icons[i], labels[i]});
+    }
+    return buttons;
+}
+
+inline browser_ui::Rect BrowserApp::control_rect(BrowserCommand command) const
+{
+    for (const auto &button : chrome_buttons())
+        if (button.command == command) return button.rect.intersect(chrome_layout().bounds);
+    return {};
 }
 
 BrowserCommand BrowserApp::command_at(int x, int y) const
 {
-    const BrowserButton buttons[] = {
-        {BrowserCommand::Back, 14, 16, 52, 44, "<"},
-        {BrowserCommand::Forward, 58, 16, 96, 44, ">"},
-        {BrowserCommand::Reload, 102, 16, 172, 44, browser_tr("刷新", "Reload")},
-        {BrowserCommand::Stop, 178, 16, 242, 44, browser_tr("停止", "Stop")},
-        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, browser_tr("上个", "Prev")},
-        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, browser_tr("下个", "Next")},
-    };
-
-    for (const BrowserButton &button : buttons) {
-        if (x >= button.x1 && x < button.x2 && y >= button.y1 && y < button.y2) {
-            return button.command;
-        }
-    }
+    const auto buttons = chrome_buttons();
+    for (auto i = buttons.rbegin(); i != buttons.rend(); ++i)
+        if (i->rect.intersect(chrome_layout().bounds).contains(x, y)) return i->command;
     return BrowserCommand::None;
 }
 
 bool BrowserApp::command_enabled(BrowserCommand command) const
 {
-    switch (command) {
-    case BrowserCommand::Back:
-        return history_index_ > 0;
+    switch (command)
+    {
+    case BrowserCommand::Back: return history_index_ > 0;
     case BrowserCommand::Forward:
         return history_index_ >= 0 && history_index_ + 1 < static_cast<int>(history_.size());
     case BrowserCommand::Reload:
-        return !current_url_.empty() || input_len_ > 0;
-    case BrowserCommand::Stop:
-        return loading_ || load_pending_ || active_fetches_ || resources_pending();
+    case BrowserCommand::RetryNow:
+        return !current_url_.empty() || input_len_ > 0 || !loading_target_.empty();
+    case BrowserCommand::Stop: return browser_busy();
+    case BrowserCommand::SiteInfo: return !current_url_.empty() || browser_busy();
+    case BrowserCommand::FocusFind: return !page_failed_ && (document_ || !page_text_.empty());
     case BrowserCommand::FindPrev:
-    case BrowserCommand::FindNext:
-        return find_len_ > 0 && find_match_count_ > 0;
-    default:
-        return true;
+    case BrowserCommand::FindNext: return find_visible_ && find_len_ > 0 && find_match_count_ > 0;
+    default: return true;
     }
+}
+
+void BrowserApp::close_chrome_popup()
+{
+    chrome_backdrop_.restore(window_);
+    popup_ = BrowserPopup::None;
+    invalidate_header();
 }
 
 void BrowserApp::execute_command(BrowserCommand command)
 {
-    if (!command_enabled(command)) {
-        return;
+    if (!command_enabled(command)) return;
+    switch (command)
+    {
+    case BrowserCommand::Back: close_chrome_popup(); go_history(-1); break;
+    case BrowserCommand::Forward: close_chrome_popup(); go_history(1); break;
+    case BrowserCommand::Reload: close_chrome_popup(); reload_current(); break;
+    case BrowserCommand::RetryNow: {
+        const auto target = load_pending_ ? pending_url_ : loading_ ? loading_target_ : current_url_;
+        navigate_to(target.empty() ? std::string(url_input_) : target, BrowserNavReason::Reload);
+        break;
     }
-
-    switch (command) {
-    case BrowserCommand::Back:
-        go_history(-1);
+    case BrowserCommand::Stop: stop_loading(); break;
+    case BrowserCommand::FocusUrl: close_chrome_popup(); focus_url(true); break;
+    case BrowserCommand::FocusFind: close_chrome_popup(); focus_find(true); break;
+    case BrowserCommand::FindPrev: find_next(-1); break;
+    case BrowserCommand::FindNext: find_next(1); break;
+    case BrowserCommand::CloseFind:
+        find_visible_ = false; input_mode_ = BrowserInputMode::None;
+        close_chrome_popup(); invalidate_content(); update_ime_context(); break;
+    case BrowserCommand::Menu:
+    case BrowserCommand::SiteInfo:
+    case BrowserCommand::ResourceInfo: {
+        const auto next = command == BrowserCommand::Menu ? BrowserPopup::Menu :
+                          command == BrowserCommand::SiteInfo ? BrowserPopup::SiteInfo : BrowserPopup::ResourceInfo;
+        const bool open = popup_ != next;
+        if (find_visible_) invalidate_content();
+        close_chrome_popup();
+        find_visible_ = false; input_mode_ = BrowserInputMode::None;
+        if (open) popup_ = next;
+        update_ime_context();
         break;
-    case BrowserCommand::Forward:
-        go_history(1);
-        break;
-    case BrowserCommand::Reload:
-        reload_current();
-        break;
-    case BrowserCommand::Stop:
-        stop_loading();
-        break;
-    case BrowserCommand::FindPrev:
-        find_next(-1);
-        break;
-    case BrowserCommand::FindNext:
-        find_next(1);
-        break;
-    default:
-        break;
+    }
+    case BrowserCommand::DismissNotice:
+        notice_dismissed_ = true; invalidate_content(); invalidate_header(); break;
+    case BrowserCommand::ToggleTheme:
+        dark_theme_ = !dark_theme_; close_chrome_popup();
+        // Appearance belongs to browser chrome. Do not clear or redraw a
+        // website merely to change the surrounding controls.
+        if (!document_ && (page_failed_ || text_lines_.empty())) invalidate_content();
+        else draw_scrollbar();
+        invalidate_header(); break;
+    case BrowserCommand::ErrorDetails:
+        failure_details_open_ = !failure_details_open_; invalidate_content(); break;
+    default: break;
     }
 }
 
 void BrowserApp::update_ime_context()
 {
-    XImeContext ime = {};
-    ime.size = sizeof(ime);
-    ime.version = XIME_ABI_VERSION;
-    ime.window = window_;
     const bool url = input_mode_ == BrowserInputMode::Url;
-    const char *buffer = url ? url_input_ : find_input_;
-    const int length = url ? input_len_ : find_len_;
-    const int cursor = url ? input_cursor_ : find_cursor_;
-    const int left = url ? BROWSER_INPUT_X : BROWSER_FIND_X;
-    const int right = url ? input_right() : find_right();
-    const std::string visible = clipped_tail_for_width(buffer, right - left - 16);
-    const int position = std::clamp(cursor - (length - static_cast<int>(visible.size())),
-                                    0, static_cast<int>(visible.size()));
+    const auto field = url ? chrome_layout().address_text : chrome_layout().find_text;
+    XImeContext ime = {};
+    ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION; ime.window = window_;
     ime.control = url ? 1 : 2;
-    ime.flags = XIME_CONTEXT_ENABLED;
-    ime.caret_x = std::min(right - 6, left + 8 + text_width_px(visible.substr(0, position), 10));
-    ime.caret_y = url ? BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT : BROWSER_FIND_Y + BROWSER_FIND_HEIGHT;
+    if (input_mode_ != BrowserInputMode::None && (url || find_visible_) && !field.intersect(chrome_layout().bounds).empty())
+    {
+        const auto view = browser_ui::input_view(url ? url_input_ : find_input_,
+                                               url ? input_len_ : find_len_,
+                                               url ? input_cursor_ : find_cursor_, std::max(0, field.w - 6));
+        ime.flags = XIME_CONTEXT_ENABLED;
+        ime.caret_x = std::clamp(field.x + 3 + view.caret, 0, std::max(0, window_width_ - 1));
+        ime.caret_y = std::clamp(field.bottom(), 0, std::max(0, window_height_ - 1));
+    }
     xapi_ImeSetContext(&ime);
 }
 
 void BrowserApp::focus_url(bool select_all)
 {
     input_mode_ = BrowserInputMode::Url;
-    input_cursor_ = input_len_;
-    input_anchor_  = select_all ? 0 : input_cursor_;
-    startup_guard_ = false;
-    invalidate_header();
+    input_cursor_ = input_len_; input_anchor_ = select_all ? 0 : input_cursor_;
+    startup_guard_ = false; popup_ = BrowserPopup::None;
+    invalidate_header(); update_ime_context();
 }
 
 void BrowserApp::focus_find(bool select_all)
 {
+    if (page_failed_) return;
     input_mode_ = BrowserInputMode::Find;
-    find_cursor_ = find_len_;
-    find_anchor_   = select_all ? 0 : find_cursor_;
+    find_visible_ = true;
+    find_cursor_ = find_len_; find_anchor_ = select_all ? 0 : find_cursor_;
     startup_guard_ = false;
-    invalidate_header();
+    close_chrome_popup(); invalidate_content(); update_ime_context();
 }
 
 bool BrowserApp::replace_input(const char *text, size_t bytes)
@@ -2856,7 +2976,7 @@ void BrowserApp::find_next(int direction)
 
 void BrowserApp::draw_find_highlights()
 {
-    if (find_match_index_ < 0 || find_match_index_ >= static_cast<int>(find_matches_.size())) return;
+    if (!find_visible_ || find_match_index_ < 0 || find_match_index_ >= static_cast<int>(find_matches_.size())) return;
     const auto start = find_matches_[find_match_index_];
     const auto end = start + trim_copy(std::string(find_input_)).size();
     for (const auto &run : text_runs_)
@@ -2879,64 +2999,9 @@ void BrowserApp::draw_find_highlights()
     }
 }
 
-std::string BrowserApp::clipped_tail_for_width(const std::string &text, int width) const
-{
-    if (width <= 0 || text.empty()) {
-        return std::string();
-    }
-
-    std::string visible = text;
-    while (!visible.empty() &&
-           xapi_CalcTextWidth(const_cast<char *>(visible.c_str()), 10) > static_cast<unsigned long long>(width)) {
-        // Clipping must remove a complete scalar, as insertion/backspace do.
-        const size_t bytes = ime_utf8_scalar_bytes(visible.data(), visible.size());
-        visible.erase(0, bytes ? bytes : 1);
-    }
-    return visible;
-}
-
-void BrowserApp::draw_text_clipped(int x, int y, int width, const std::string &text, std::uint32_t color)
-{
-    const std::string visible = clipped_tail_for_width(text, width);
-    if (visible.empty()) {
-        return;
-    }
-
-    xapi_DrawText(window_, static_cast<unsigned int>(x), static_cast<unsigned int>(y),
-                  const_cast<char *>(visible.c_str()), 10, color);
-}
-
 int BrowserApp::text_width_px(const std::string &text, unsigned int size) const
 {
-    if (text.empty()) {
-        return 0;
-    }
-    return static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(text.c_str()), size));
-}
-
-void BrowserApp::draw_input_text(int x, int y, int width, const std::string &text, std::uint32_t color)
-{
-    const std::string visible = clipped_tail_for_width(text, width);
-    if (visible.empty()) {
-        return;
-    }
-
-    xapi_DrawText(window_,
-                  static_cast<unsigned int>(x),
-                  static_cast<unsigned int>(y),
-                  const_cast<char *>(visible.c_str()),
-                  10,
-                  color);
-}
-
-void BrowserApp::draw_button(const BrowserButton &button)
-{
-    const bool enabled = command_enabled(button.command);
-    xapi_DrawRect(window_, button.x1, button.y1, button.x2, button.y2, enabled ? COLOR_BUTTON : COLOR_BUTTON_DISABLED, true);
-    const int label_width = static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(button.label), 10));
-    const int button_width = button.x2 - button.x1;
-    const int text_x = button.x1 + std::max(4, (button_width - label_width) / 2);
-    draw_text_clipped(text_x, button.y1 + 6, button_width - 8, button.label, enabled ? COLOR_MUTED : 0x9aa8b3ff);
+    return browser_ui::text_width(text, size);
 }
 
 std::string BrowserApp::href_from_element(litehtml::element::const_ptr element) const
@@ -2955,89 +3020,59 @@ std::string BrowserApp::href_from_element(litehtml::element::const_ptr element) 
 
 void BrowserApp::process_pointer_move(int x, int y)
 {
-    if (x >= scrollbar_x() && x < scrollbar_x() + BROWSER_SCROLLBAR_WIDTH &&
-        y >= content_y() && y < content_y() + content_height()) {
-        return;
-    }
-
-    if (!document_ || !hit_content_area(x, y)) {
-        if (!hovered_url_.empty()) {
-            hovered_url_.clear();
-            invalidate_header();
-        }
-        return;
-    }
-
-    litehtml::position::vector redraw;
-    const int client_x = x - content_x();
-    const int client_y = y - content_y();
-    document_->on_mouse_over(static_cast<float>(client_x),
-                             static_cast<float>(client_y + scroll_y_),
-                             static_cast<float>(client_x),
-                             static_cast<float>(client_y),
-                             redraw);
-
-    const std::string href = href_from_element(document_->get_over_element());
-    if (href != hovered_url_) {
-        hovered_url_ = href;
+    pointer_x_ = x; pointer_y_ = y;
+    const auto command = command_at(x, y);
+    if (command != hovered_command_)
+    {
+        hovered_command_ = command;
         invalidate_header();
     }
-
-    if (!redraw.empty()) {
-        invalidate_content();
+    const auto l = chrome_layout();
+    const bool floating = popup_ != BrowserPopup::None && l.popup.contains(x, y);
+    if (command != BrowserCommand::None || floating || (find_visible_ && l.find.contains(x, y)) ||
+        (notice_visible() && l.banner.contains(x, y)) || page_failed_ || !document_ || !hit_content_area(x, y))
+    {
+        if (!hovered_url_.empty()) { hovered_url_.clear(); invalidate_header(); }
+        return;
     }
+    litehtml::position::vector redraw;
+    const int client_x = x - content_x(), client_y = y - content_y();
+    document_->on_mouse_over(client_x, client_y + scroll_y_, client_x, client_y, redraw);
+    const auto href = href_from_element(document_->get_over_element());
+    if (href != hovered_url_) { hovered_url_ = href; invalidate_header(); }
+    if (!redraw.empty()) invalidate_content();
 }
 
 void BrowserApp::process_pointer_click(int x, int y)
 {
-    if (handle_scrollbar_click(x, y)) {
-        return;
+    ctrl_down_ = alt_down_ = false;
+    const auto command = command_at(x, y);
+    if (command != BrowserCommand::None) { execute_command(command); return; }
+    if (popup_ != BrowserPopup::None)
+    {
+        const bool inside = chrome_layout().popup.contains(x, y);
+        close_chrome_popup();
+        if (inside) return;
     }
-
-    const BrowserCommand command = command_at(x, y);
-    if (command != BrowserCommand::None) {
-        execute_command(command);
-        return;
-    }
-
-    if (hit_url_input(x, y)) {
-        focus_url(true);
-        return;
-    }
-
-    if (hit_find_input(x, y)) {
-        focus_find(false);
-        return;
-    }
-
-    if (!document_ || !hit_content_area(x, y)) {
-        return;
-    }
-
+    if (hit_url_input(x, y)) { focus_url(true); return; }
+    if (hit_find_input(x, y)) { focus_find(false); return; }
+    const auto l = chrome_layout();
+    if ((find_visible_ && l.find.contains(x, y)) || (notice_visible() && l.banner.contains(x, y))) return;
+    if (handle_scrollbar_click(x, y)) return;
+    if (!hit_content_area(x, y)) return;
+    input_mode_ = BrowserInputMode::None;
+    update_ime_context(); invalidate_header();
+    if (!document_ || page_failed_) return;
     litehtml::position::vector redraw;
-    const int client_x = x - content_x();
-    const int client_y = y - content_y();
-    const int page_y = client_y + scroll_y_;
-    const unsigned int navigation_before = navigation_serial_;
-    document_->on_lbutton_down(static_cast<float>(client_x),
-                               static_cast<float>(page_y),
-                               static_cast<float>(client_x),
-                               static_cast<float>(client_y),
-                               redraw);
-    document_->on_lbutton_up(static_cast<float>(client_x),
-                             static_cast<float>(page_y),
-                             static_cast<float>(client_x),
-                             static_cast<float>(client_y),
-                             redraw);
-
-    if (navigation_serial_ == navigation_before) {
-        const std::string href = href_from_element(document_->get_over_element());
-        if (!href.empty()) {
-            request_navigation(href);
-            return;
-        }
+    const int client_x = x - content_x(), client_y = y - content_y();
+    const unsigned int before = navigation_serial_;
+    document_->on_lbutton_down(client_x, client_y + scroll_y_, client_x, client_y, redraw);
+    document_->on_lbutton_up(client_x, client_y + scroll_y_, client_x, client_y, redraw);
+    if (before == navigation_serial_)
+    {
+        const auto href = href_from_element(document_->get_over_element());
+        if (!href.empty()) { request_navigation(href); return; }
     }
-
     invalidate_content();
 }
 
@@ -3103,10 +3138,19 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
     }
     case MSG_KEYDOWN:
     case MSG_KEYUP: {
+
         if (lData == BROWSER_KEY_SHIFT) shift_down_ = type == MSG_KEYDOWN;
-        if (type != MSG_KEYDOWN || (lData != BROWSER_KEY_LEFT && lData != BROWSER_KEY_RIGHT &&
-                                    lData != BROWSER_KEY_HOME && lData != BROWSER_KEY_END))
-            break;
+        if (lData == 134) ctrl_down_ = type == MSG_KEYDOWN;
+        if (lData == 135) alt_down_ = type == MSG_KEYDOWN;
+        if (type != MSG_KEYDOWN) break;
+        if (ctrl_down_ && (lData == 'l' || lData == 'L')) { execute_command(BrowserCommand::FocusUrl); break; }
+        if (ctrl_down_ && (lData == 'f' || lData == 'F')) { execute_command(BrowserCommand::FocusFind); break; }
+        if (alt_down_ && lData == BROWSER_KEY_LEFT) { execute_command(BrowserCommand::Back); break; }
+        if (alt_down_ && lData == BROWSER_KEY_RIGHT) { execute_command(BrowserCommand::Forward); break; }
+        if (lData == 141) { execute_command(BrowserCommand::Reload); break; }
+        if (input_mode_ == BrowserInputMode::None ||
+            (lData != BROWSER_KEY_LEFT && lData != BROWSER_KEY_RIGHT &&
+             lData != BROWSER_KEY_HOME && lData != BROWSER_KEY_END)) break;
         const bool url    = input_mode_ == BrowserInputMode::Url;
         char      *buffer = url ? url_input_ : find_input_;
         int       &cursor = url ? input_cursor_ : find_cursor_;
@@ -3126,13 +3170,20 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         break;
     }
     case MSG_CHAR:
-        if (static_cast<unsigned char>(lData) >= ' ') {
+        if (!ctrl_down_ && !alt_down_ && input_mode_ != BrowserInputMode::None &&
+            static_cast<unsigned char>(lData) >= ' ') {
             startup_guard_ = false;
             insert_char(lData);
         }
         break;
     case MSG_SPCHAR:
-        if (static_cast<char>(lData) == '\b') {
+        if (static_cast<unsigned char>(lData) == 128) {
+            if (popup_ != BrowserPopup::None) close_chrome_popup();
+            else if (find_visible_) execute_command(BrowserCommand::CloseFind);
+            else stop_loading();
+        } else if (input_mode_ == BrowserInputMode::None && static_cast<unsigned char>(lData) != BROWSER_KEY_F3) {
+            break;
+        } else if (static_cast<char>(lData) == '\b') {
             startup_guard_ = false;
             backspace_input();
         } else if (static_cast<char>(lData) == '\n') {
@@ -3144,7 +3195,8 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
                 startup_guard_ = false;
             }
         } else if (static_cast<unsigned char>(lData) == BROWSER_KEY_F3) {
-            find_next(1);
+            if (!find_visible_) focus_find(false);
+            find_next(shift_down_ ? -1 : 1);
         }
         break;
     case MSG_MOVE:
@@ -3244,6 +3296,8 @@ void BrowserApp::load_current_url()
                         static_cast<int>(std::strlen(app.url_input_));
                 }
             }
+            app.update_window_title();
+            app.update_ime_context();
             app.invalidate_all();
         }
     } load_scope {*this};
@@ -3258,6 +3312,7 @@ void BrowserApp::load_current_url()
     std::string candidate_url;
 
     std::string target = pending_url_.empty() ? std::string(url_input_) : pending_url_;
+    loading_target_ = target;
     try {
         BrowserFetchResult response;
         BrowserPreparedDocument prepared;
@@ -3286,6 +3341,13 @@ void BrowserApp::load_current_url()
                 std::snprintf(attempts, sizeof(attempts), browser_tr("尝试次数：%u", "Attempts: %u"),
                               response.attempts);
                 network_notice_ = detail + " (" + attempts + ")";
+                page_failed_ = true; page_secure_ = false; failure_details_open_ = false;
+                failure_url_ = target; failure_code_ = response.error_code; failure_tls_ = response.tls_failure;
+                failure_attempts_ = response.attempts; failure_detail_ = response.error;
+                input_mode_ = BrowserInputMode::None;
+                if (reason == BrowserNavReason::Normal) record_history(target);
+                else if (reason == BrowserNavReason::History && history_target >= 0 &&
+                         history_target < static_cast<int>(history_.size())) history_index_ = history_target;
                 BrowserFetchResult error_page;
                 error_page.content_type = "text/plain";
                 error_page.body = std::string(browser_tr("无法打开网页", "Unable to open page")) + "\n\n" +
@@ -3422,6 +3484,10 @@ void BrowserApp::load_current_url()
         }
         if (serial != navigation_serial_ || cancelled_) { document_.reset(); return; }
         current_url_ = candidate_url;
+        page_failed_ = false;
+        page_secure_ = lower_copy(candidate_url).rfind("https://", 0) == 0;
+        failure_detail_.clear();
+        input_mode_ = BrowserInputMode::None;
         document_serial_ = serial;
         scroll_to_fragment(target);
         clamp_scroll();
@@ -3450,225 +3516,367 @@ void BrowserApp::load_current_url()
     }
 }
 
+
+void BrowserApp::update_window_title()
+{
+    std::string title = page_title_;
+    while (title.size() > 160) title.resize(ime_utf8_previous(title.c_str(), title.size()));
+    if (!title.empty()) title += " · ";
+    title += browser_tr("XJ380 浏览器", "XJ380 Browser");
+    if (window_) xapi_SetWindowTitle(window_, const_cast<char *>(title.c_str()));
+}
+
+std::string BrowserApp::page_host() const
+{
+    std::string value = load_pending_ ? pending_url_ : loading_ ? loading_target_ :
+                        current_url_.empty() ? std::string(url_input_) : current_url_;
+    const auto scheme = value.find("://");
+    if (scheme != std::string::npos) value.erase(0, scheme + 3);
+    value.resize(value.find_first_of("/?#") == std::string::npos ? value.size() : value.find_first_of("/?#"));
+    return value;
+}
+
+void BrowserApp::draw_chrome_button(const BrowserButton &button)
+{
+    using browser_ui::Icon;
+    const auto theme = chrome_theme();
+    const bool enabled = command_enabled(button.command);
+    const bool active = (button.command == BrowserCommand::Menu && popup_ == BrowserPopup::Menu) ||
+                        (button.command == BrowserCommand::SiteInfo && popup_ == BrowserPopup::SiteInfo) ||
+                        (button.command == BrowserCommand::FocusFind && find_visible_);
+    const bool hover = button.rect.contains(pointer_x_, pointer_y_);
+    if (enabled && (active || hover)) chrome_canvas_.round(button.rect, 6, theme.hover);
+    const auto color = enabled ? theme.text : theme.disabled;
+    if (button.label)
+    {
+        const browser_ui::Rect image {button.rect.x + 6, button.rect.y, 22, button.rect.h};
+        chrome_canvas_.icon(button.icon, image, color, 16);
+        chrome_canvas_.text({button.rect.x + 34, button.rect.y + (button.rect.h - 16) / 2,
+                             std::max(0, button.rect.w - 42), 20}, button.label, color);
+    }
+    else chrome_canvas_.icon(button.icon, button.rect, color);
+}
+
+void BrowserApp::draw_chrome_input(browser_ui::Rect field, bool url)
+{
+    const auto theme = chrome_theme();
+    const char *buffer = url ? url_input_ : find_input_;
+    const int length = url ? input_len_ : find_len_;
+    const bool editing = input_mode_ == (url ? BrowserInputMode::Url : BrowserInputMode::Find);
+    const int cursor = url ? input_cursor_ : find_cursor_;
+    const int anchor = url ? input_anchor_ : find_anchor_;
+    field = field.inset(3);
+    if (field.empty()) return;
+    if (url && browser_busy() && !editing && field.w > 440)
+    {
+        const int width = std::min(180, text_width_px(status_, 10));
+        chrome_canvas_.text({field.right() - width, field.y + 4, width, 20}, status_, theme.secondary);
+        field.w -= width + 16;
+    }
+    const auto view = browser_ui::input_view(buffer, length, editing ? cursor : 0, field.w);
+    if (editing && cursor != anchor)
+    {
+        const int start = std::max(view.first, std::min(anchor, cursor));
+        const int end = std::min(view.first + static_cast<int>(view.text.size()), std::max(anchor, cursor));
+        if (end > start)
+        {
+            const int x1 = field.x + text_width_px(std::string(buffer + view.first, start - view.first), 10);
+            const int x2 = field.x + text_width_px(std::string(buffer + view.first, end - view.first), 10);
+            chrome_canvas_.fill({x1, field.y + 2, x2 - x1, 20}, theme.selection);
+        }
+    }
+    if (length) chrome_canvas_.text({field.x, field.y + 4, field.w, 22}, view.text, theme.text);
+    else chrome_canvas_.text({field.x, field.y + 4, field.w, 22},
+                             url ? browser_tr("输入网址", "Enter an address") :
+                                   browser_tr("在页面中查找", "Find in page"), theme.secondary);
+    if (editing)
+        chrome_canvas_.fill({field.x + std::min(field.w - 1, view.caret), field.y + 4, 1, 17}, theme.accent);
+}
+
+void BrowserApp::draw_chrome_paragraph(browser_ui::Rect rect, const std::string &text, uint32_t color)
+{
+    if (rect.w <= 0) return;
+    int y = rect.y;
+    for (const auto &line : wrap_text_for_width(text, rect.w))
+    {
+        if (y + 16 > rect.bottom()) break;
+        chrome_canvas_.text({rect.x, y, rect.w, 18}, line, color);
+        y += 18;
+    }
+}
+
 void BrowserApp::render_frame()
 {
-    xapi_DrawRect(window_, 0, 0, window_width_ - 1, window_height_ - 1, COLOR_BG, true);
-    xapi_DrawRect(window_, 0, 0, window_width_ - 1, BROWSER_HEADER_HEIGHT - 1, COLOR_HEADER, true);
-    xapi_DrawRect(window_,
-                  BROWSER_MARGIN,
-                  BROWSER_HEADER_HEIGHT + 2,
-                  window_width_ - BROWSER_MARGIN,
-                  window_height_ - BROWSER_MARGIN,
-                  COLOR_PANEL,
-                  true);
-    xapi_DrawRect(window_,
-                  BROWSER_INPUT_X,
-                  BROWSER_INPUT_Y,
-                  input_right(),
-                  BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT,
-                  COLOR_INPUT,
-                  true);
-    xapi_DrawRect(window_,
-                  BROWSER_FIND_X,
-                  BROWSER_FIND_Y,
-                  find_right(),
-                  BROWSER_FIND_Y + BROWSER_FIND_HEIGHT,
-                  COLOR_INPUT,
-                  true);
+    if (window_width_ > 0 && window_height_ > 0)
+        xapi_DrawRect(window_, 0, 0, window_width_ - 1, window_height_ - 1, COLOR_PANEL, true);
 }
 
 void BrowserApp::render_header()
 {
-    xapi_DrawRect(window_, 0, 0, window_width_ - 1, BROWSER_HEADER_HEIGHT - 1, COLOR_HEADER, true);
-    xapi_DrawRect(window_,
-                  BROWSER_INPUT_X,
-                  BROWSER_INPUT_Y,
-                  input_right(),
-                  BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT,
-                  COLOR_INPUT,
-                  true);
-    xapi_DrawRect(window_,
-                  BROWSER_FIND_X,
-                  BROWSER_FIND_Y,
-                  find_right(),
-                  BROWSER_FIND_Y + BROWSER_FIND_HEIGHT,
-                  COLOR_INPUT,
-                  true);
-
-    const BrowserButton buttons[] = {
-        {BrowserCommand::Back, 14, 16, 52, 44, "<"},
-        {BrowserCommand::Forward, 58, 16, 96, 44, ">"},
-        {BrowserCommand::Reload, 102, 16, 172, 44, browser_tr("刷新", "Reload")},
-        {BrowserCommand::Stop, 178, 16, 242, 44, browser_tr("停止", "Stop")},
-        {BrowserCommand::FindPrev, window_width_ - 132, 52, window_width_ - 76, 76, browser_tr("上个", "Prev")},
-        {BrowserCommand::FindNext, window_width_ - 70, 52, window_width_ - 14, 76, browser_tr("下个", "Next")},
-    };
-    for (const BrowserButton &button : buttons) {
-        draw_button(button);
+    const auto l = chrome_layout();
+    const auto theme = chrome_theme();
+    chrome_canvas_.begin(l.toolbar.intersect(l.bounds), theme.toolbar);
+    if (input_mode_ == BrowserInputMode::Url)
+    {
+        chrome_canvas_.round(l.address, 9, theme.accent);
+        chrome_canvas_.round(l.address.inset(1), 8, theme.surface);
     }
+    else chrome_canvas_.round(l.address, 9, theme.field);
+    for (const auto &button : chrome_buttons())
+        if (button.rect.y < l.content_top) draw_chrome_button(button);
+    draw_chrome_input(l.address_text, true);
+    chrome_canvas_.fill({0, l.content_top - 1, window_width_, 1}, theme.line);
+    if (browser_busy()) chrome_canvas_.fill({0, l.content_top - 2, 100, 2}, theme.accent);
+    chrome_canvas_.present(window_);
+}
 
-    xapi_DrawSWText(window_, 20, 56, const_cast<char *>(status_), COLOR_STATUS);
-    // The address field follows Stop directly; an extra label would overlap the button.
-    xapi_DrawSWText(window_, BROWSER_FIND_X - 48, 56, browser_tr("查找", "Find"), COLOR_MUTED);
-    const int url_text_width = input_right() - BROWSER_INPUT_X - 16;
-    const int find_text_width = find_right() - BROWSER_FIND_X - 16;
-    const std::string visible_url = clipped_tail_for_width(url_input_, url_text_width);
-    const std::string visible_find = clipped_tail_for_width(find_input_, find_text_width);
-    auto selection = [&](const char *text, int length, int anchor, int cursor, const std::string &visible, int left,
-                         int top, int height) {
-        int first = length - static_cast<int>(visible.size());
-        int start = std::max(first, std::min(anchor, cursor));
-        int end   = std::min(length, std::max(anchor, cursor));
-        if (start >= end) return;
-        int x1 = left + 8 + text_width_px(std::string(text + first, start - first), 10);
-        int x2 = left + 8 + text_width_px(std::string(text + first, end - first), 10);
-        xapi_DrawRect(window_, x1, top + 2, x2 - 1, top + height - 2, COLOR_HIGHLIGHT, true);
-    };
-    selection(url_input_, input_len_, input_anchor_, input_cursor_, visible_url, BROWSER_INPUT_X, BROWSER_INPUT_Y,
-              BROWSER_INPUT_HEIGHT);
-    selection(find_input_, find_len_, find_anchor_, find_cursor_, visible_find, BROWSER_FIND_X, BROWSER_FIND_Y,
-              BROWSER_FIND_HEIGHT);
-    draw_input_text(BROWSER_INPUT_X + 8, BROWSER_INPUT_Y + 3, url_text_width, url_input_, COLOR_TEXT);
-    draw_input_text(BROWSER_FIND_X + 8, BROWSER_FIND_Y + 1, find_text_width, find_input_, COLOR_TEXT);
-
-    if (input_mode_ == BrowserInputMode::Url) {
-        const int cursor_in_visible = std::clamp(input_cursor_ - (input_len_ - static_cast<int>(visible_url.size())), 0, static_cast<int>(visible_url.size()));
-        const std::string cursor_prefix = visible_url.substr(0, static_cast<std::size_t>(cursor_in_visible));
-        const int cursor_x = std::min(input_right() - 6, BROWSER_INPUT_X + 8 + text_width_px(cursor_prefix, 10));
-        xapi_DrawLine(window_, cursor_x, BROWSER_INPUT_Y + 5, cursor_x, BROWSER_INPUT_Y + BROWSER_INPUT_HEIGHT - 5, COLOR_LINK);
-    } else {
-        const int cursor_in_visible = std::clamp(find_cursor_ - (find_len_ - static_cast<int>(visible_find.size())), 0, static_cast<int>(visible_find.size()));
-        const std::string cursor_prefix = visible_find.substr(0, static_cast<std::size_t>(cursor_in_visible));
-        const int cursor_x = std::min(find_right() - 6, BROWSER_FIND_X + 8 + text_width_px(cursor_prefix, 10));
-        xapi_DrawLine(window_, cursor_x, BROWSER_FIND_Y + 4, cursor_x, BROWSER_FIND_Y + BROWSER_FIND_HEIGHT - 4, COLOR_LINK);
-    }
-
-    char find_info[32];
-    if (find_len_ > 0) {
-        if (find_match_count_ > 0) {
-            std::snprintf(find_info, sizeof(find_info), "%d/%d", std::max(1, find_match_index_ + 1), find_match_count_);
-        } else {
-            std::snprintf(find_info, sizeof(find_info), "%s", "0/0");
+void BrowserApp::render_native_page()
+{
+    using browser_ui::Icon;
+    const auto l = chrome_layout();
+    const auto theme = chrome_theme();
+    const browser_ui::Rect viewport {0, content_y(), window_width_, content_height()};
+    chrome_canvas_.begin(viewport.intersect(l.bounds), theme.surface);
+    if (page_failed_)
+    {
+        chrome_canvas_.icon(failure_tls_ == 2 ? Icon::Alert : Icon::Globe,
+                            {l.error_title.x, l.error_title.y - 76, 48, 48}, theme.secondary, 44);
+        chrome_canvas_.text({l.error_title.x, l.error_title.y, l.error_title.w, 38},
+                            failure_tls_ == 2 ? browser_tr("无法验证此网站的身份", "Unable to verify this website") :
+                                               browser_tr("暂时无法打开此网页", "This page could not be opened"),
+                            theme.text, window_width_ < 600 ? 15 : 18);
+        chrome_canvas_.text({l.error_title.x, l.error_title.y + 43, l.error_title.w, 22}, page_host(), theme.accent);
+        std::string message = browser_fetch_error_message(failure_code_, failure_tls_,
+                                                          g_browser_language == XJ380_LANGUAGE_EN_US);
+        if (failure_attempts_ > 1)
+            message += browser_tr("。已尝试 ", ". Attempted ") + std::to_string(failure_attempts_) +
+                       browser_tr(" 次，仍未成功。", " times without success.");
+        else message += browser_tr("。", ".");
+        draw_chrome_paragraph(l.error_body, message, theme.secondary);
+        const std::string help = failure_tls_ == 2 || failure_tls_ == 4
+            ? browser_tr("请检查系统日期与时间，或联系网站管理员。", "Check the system date and time, or contact the website owner.")
+            : browser_tr("请检查网址与网络连接，或稍后再试。", "Check the address and network connection, or try again later.");
+        draw_chrome_paragraph({l.error_body.x, l.error_body.y + 58, l.error_body.w, 50}, help, theme.secondary);
+        for (const auto &button : chrome_buttons())
+        {
+            if (button.rect == l.error_reload || button.rect == l.error_back)
+            {
+                const bool primary = button.rect == l.error_reload;
+                chrome_canvas_.round(button.rect, 7, primary ? theme.accent : theme.line);
+                if (!primary) chrome_canvas_.round(button.rect.inset(1), 6, theme.surface);
+                const auto color = primary ? theme.on_accent :
+                                   command_enabled(button.command) ? theme.text : theme.disabled;
+                chrome_canvas_.icon(button.icon, {button.rect.x + 8, button.rect.y, 22, button.rect.h}, color, 16);
+                chrome_canvas_.text({button.rect.x + 36, button.rect.y + 10, button.rect.w - 40, 22},
+                                    button.label, color);
+            }
         }
-        xapi_DrawSWText(window_, find_right() + 8, BROWSER_FIND_Y + 4, find_info, COLOR_STATUS);
+        chrome_canvas_.fill({l.error_details.x, l.error_details.y - 12, l.error_details.w, 1}, theme.line);
+        chrome_canvas_.icon(failure_details_open_ ? Icon::Up : Icon::Down,
+                            {l.error_details.x, l.error_details.y, 18, 28}, theme.secondary, 13);
+        chrome_canvas_.text({l.error_details.x + 24, l.error_details.y + 5, l.error_details.w - 24, 22},
+                            browser_tr("查看详细信息", "Show details"), theme.secondary);
+        if (failure_details_open_)
+        {
+            const std::string code = "errno " + std::to_string(failure_code_) + " / TLS " + std::to_string(failure_tls_);
+            draw_chrome_paragraph({l.error_details.x, l.error_details.bottom() + 6, l.error_details.w, 80},
+                                  code + "\n" + failure_detail_, theme.secondary);
+        }
     }
-
-    const std::string title = page_title_.empty() ? std::string(browser_tr("litehtml 浏览器", "litehtml Browser")) : page_title_;
-    xapi_DrawRect(window_, window_width_ - 136, 16, window_width_ - BROWSER_MARGIN, 44, COLOR_HEADER, true);
-    draw_text_clipped(window_width_ - 132, 20, 110, title, COLOR_MUTED);
-
-    if (!network_notice_.empty()) {
-        draw_text_clipped(20, 82, window_width_ - 40, network_notice_, COLOR_ERROR);
-    } else if (!hovered_url_.empty()) {
-        draw_text_clipped(180, 82, window_width_ - 200, hovered_url_, COLOR_STATUS);
+    else
+    {
+        const int width = std::max(0, std::min(540, window_width_ - 48));
+        const int left = std::max(0, (window_width_ - width) / 2);
+        const int top = content_y() + 68;
+        chrome_canvas_.round({window_width_ / 2 - 28, top, 56, 56}, 15, theme.field);
+        chrome_canvas_.icon(Icon::Globe, {window_width_ / 2 - 28, top, 56, 56}, theme.accent, 32);
+        const std::string title = browser_tr("从一个网址开始。", "Start with an address.");
+        const unsigned size = window_width_ < 520 ? 17 : 21;
+        const int text_width = text_width_px(title, size);
+        chrome_canvas_.text({std::max(left, (window_width_ - text_width) / 2), top + 85, width, 42}, title, theme.text, size);
+        const std::string description = browser_tr("在地址栏输入网址，按 Enter 打开。", "Enter a website address above and press Enter.");
+        draw_chrome_paragraph({left + 12, top + 143, std::max(0, width - 24), 56}, description, theme.secondary);
+        for (const auto &button : chrome_buttons())
+            if (button.command == BrowserCommand::FocusUrl)
+            {
+                chrome_canvas_.round(button.rect, 8, theme.accent);
+                chrome_canvas_.icon(Icon::Arrow, {button.rect.x + 12, button.rect.y, 22, button.rect.h}, theme.on_accent);
+                chrome_canvas_.text({button.rect.x + 44, button.rect.y + 10, button.rect.w - 48, 22},
+                                    button.label, theme.on_accent);
+            }
+        chrome_canvas_.text({left + 12, content_y() + 336, std::max(0, width - 24), 24},
+                            browser_tr("Ctrl+L  输入网址       Ctrl+F  页面查找",
+                                       "Ctrl+L  Address       Ctrl+F  Find in page"), theme.secondary);
     }
+    chrome_canvas_.present(window_);
 }
 
 void BrowserApp::render_content()
 {
-    xapi_DrawRect(window_,
-                  content_x(),
-                  content_y(),
-                  content_x() + content_width() + BROWSER_SCROLLBAR_WIDTH,
-                  content_y() + content_height(),
-                  COLOR_PANEL,
-                  true);
-
-    if (document_) {
-        try {
+    if (window_height_ <= content_y() || window_width_ <= 0) return;
+    if (page_failed_ || (!document_ && text_lines_.empty())) { render_native_page(); return; }
+    xapi_DrawRect(window_, 0, content_y(), window_width_ - 1, window_height_ - 1, COLOR_PANEL, true);
+    if (document_)
+    {
+        try
+        {
             container_.set_viewport(content_width(), content_height());
-            litehtml::position clip(static_cast<float>(content_x()),
-                                    static_cast<float>(content_y()),
-                                    static_cast<float>(content_width()),
-                                    static_cast<float>(content_height()));
+            litehtml::position clip(content_x(), content_y(), content_width(), content_height());
             container_.begin_draw(clip);
-            struct DrawScope
-            {
-                BrowserContainer &container;
-                ~DrawScope() { container.end_draw(); }
-            } draw_scope {container_};
-            document_->draw(window_, static_cast<float>(content_x()), static_cast<float>(content_y() - scroll_y_), &clip);
+            struct Scope { BrowserContainer &container; ~Scope() { container.end_draw(); } } scope {container_};
+            document_->draw(window_, content_x(), content_y() - scroll_y_, &clip);
             draw_find_highlights();
-        } catch (const std::exception &ex) {
-            log_line(std::string(browser_tr("绘制异常：", "Draw exception: ")) + ex.what());
-            document_.reset();
-            set_status(browser_tr("绘制异常", "Draw exception"));
-        } catch (...) {
-            log_line(browser_tr("绘制未知异常", "Unknown draw exception"));
-            document_.reset();
-            set_status(browser_tr("绘制异常", "Draw exception"));
         }
-    } else if (!text_lines_.empty()) {
-        const int start_line = std::max(0, scroll_y_ / BROWSER_TEXT_LINE_HEIGHT);
-        const int visible_lines = content_height() / BROWSER_TEXT_LINE_HEIGHT + 2;
-        for (int i = 0; i < visible_lines; ++i) {
-            const int line_index = start_line + i;
-            if (line_index < 0 || line_index >= static_cast<int>(text_lines_.size())) {
-                break;
-            }
-            const int y = content_y() + 12 + i * BROWSER_TEXT_LINE_HEIGHT - (scroll_y_ % BROWSER_TEXT_LINE_HEIGHT);
-            if (y >= content_y() + content_height()) {
-                break;
-            }
-            xapi_DrawSWText(window_,
-                            content_x() + 12,
-                            static_cast<unsigned int>(y),
-                            const_cast<char *>(text_lines_[line_index].c_str()),
-                            COLOR_TEXT);
-        }
-    } else {
-        xapi_DrawSWText(window_,
-                        content_x() + 12,
-                        content_y() + 12,
-                        browser_tr("尚未加载页面。", "No page loaded."),
-                        COLOR_ERROR);
+        catch (const std::exception &error) { log_line(error.what()); set_status(browser_tr("绘制异常", "Draw exception")); }
+        catch (...) { log_line("Browser draw exception"); set_status(browser_tr("绘制异常", "Draw exception")); }
     }
-
+    else
+    {
+        const int start = std::max(0, scroll_y_ / BROWSER_TEXT_LINE_HEIGHT);
+        for (int i = start; i < static_cast<int>(text_lines_.size()); ++i)
+        {
+            const int y = content_y() + 12 + i * BROWSER_TEXT_LINE_HEIGHT - scroll_y_;
+            if (y + BROWSER_TEXT_LINE_HEIGHT > window_height_) break;
+            if (y < content_y()) continue;
+            xapi_DrawSWText(window_, 12, y, const_cast<char *>(text_lines_[i].c_str()), COLOR_TEXT);
+        }
+    }
     draw_scrollbar();
+}
+
+void BrowserApp::render_overlays(bool content_repainted)
+{
+    using browser_ui::Icon;
+    const auto l = chrome_layout();
+    const auto theme = chrome_theme();
+    if (content_repainted)
+    {
+        chrome_backdrop_.reset();
+        hint_backdrop_.reset();
+        notice_backdrop_.reset();
+    }
+    else
+    {
+        // Restore overlays in reverse painting order. Their geometry can change
+        // when a retry banner appears, including inside a fetch callback where
+        // entering the document renderer would be unsafe.
+        chrome_backdrop_.restore(window_);
+        hint_backdrop_.restore(window_);
+        notice_backdrop_.restore(window_);
+    }
+    notice_painted_ = false;
+    if (notice_visible())
+    {
+        const auto rect = l.banner.intersect(l.bounds);
+        notice_backdrop_.capture(window_, rect, true);
+        chrome_canvas_.begin(rect, theme.warning);
+        chrome_canvas_.icon(Icon::Alert, {12, l.banner.y + 9, 18, 22}, theme.warning_text, 16);
+        auto text = l.banner_text; text.h = 36;
+        draw_chrome_paragraph(text, network_notice_, theme.warning_text);
+        for (const auto &button : chrome_buttons())
+            if (button.rect == l.banner_action || button.rect == l.banner_close) draw_chrome_button(button);
+        chrome_canvas_.fill({0, l.banner.bottom() - 1, window_width_, 1}, theme.line);
+        chrome_canvas_.present(window_);
+        notice_painted_ = !rect.empty();
+    }
+    std::string hint = hovered_url_;
+    if (hint.empty())
+    {
+        switch (hovered_command_)
+        {
+        case BrowserCommand::Back: hint = browser_tr("后退  Alt+Left", "Back  Alt+Left"); break;
+        case BrowserCommand::Forward: hint = browser_tr("前进  Alt+Right", "Forward  Alt+Right"); break;
+        case BrowserCommand::Reload: hint = browser_tr("重新加载  F5", "Reload  F5"); break;
+        case BrowserCommand::Stop: hint = browser_tr("停止加载  Esc", "Stop loading  Esc"); break;
+        case BrowserCommand::FocusFind: hint = browser_tr("在页面中查找  Ctrl+F", "Find in page  Ctrl+F"); break;
+        default: break;
+        }
+    }
+    if (!hint.empty() && window_height_ > content_y() + 100)
+    {
+        const int width = std::min(window_width_, text_width_px(hint, 9) + 22);
+        const browser_ui::Rect rect {0, window_height_ - 26, width, 26};
+        hint_backdrop_.capture(window_, rect, true);
+        chrome_canvas_.begin(rect, theme.toolbar);
+        chrome_canvas_.fill({0, rect.y, rect.w, 1}, theme.line);
+        chrome_canvas_.text({8, rect.y + 5, std::max(0, width - 16), 20}, hint, theme.secondary, 9);
+        chrome_canvas_.present(window_);
+    }
+    const bool find = find_visible_ && !page_failed_ && popup_ == BrowserPopup::None;
+    if (!find && popup_ == BrowserPopup::None) return;
+    auto rect = (find ? l.find : l.popup).intersect(l.bounds);
+    if (rect.empty()) return;
+    chrome_backdrop_.capture(window_, rect, content_repainted);
+    chrome_canvas_.begin(rect, theme.surface, &chrome_backdrop_.pixels);
+    chrome_canvas_.round(rect, 9, theme.line);
+    chrome_canvas_.round(rect.inset(1), 8, theme.surface);
+    if (find)
+    {
+        draw_chrome_input(l.find_text, false);
+        char count[40];
+        if (!find_len_) count[0] = 0;
+        else if (find_match_count_ > 0)
+            std::snprintf(count, sizeof(count), "%d/%d", std::max(1, find_match_index_ + 1), find_match_count_);
+        else std::snprintf(count, sizeof(count), "0/0");
+        chrome_canvas_.text({l.find_count.x, l.find_count.y + 7, l.find_count.w, 22}, count, theme.secondary, 9);
+        for (const auto &button : chrome_buttons())
+            if (button.command == BrowserCommand::FindPrev || button.command == BrowserCommand::FindNext ||
+                button.command == BrowserCommand::CloseFind) draw_chrome_button(button);
+    }
+    else if (popup_ == BrowserPopup::Menu)
+    {
+        for (const auto &button : chrome_buttons())
+            if (l.popup.contains(button.rect.x, button.rect.y)) draw_chrome_button(button);
+    }
+    else if (popup_ == BrowserPopup::ResourceInfo)
+    {
+        chrome_canvas_.icon(Icon::Alert, {rect.x + 14, rect.y + 16, 24, 28}, theme.warning_text);
+        chrome_canvas_.text({rect.x + 46, rect.y + 21, rect.w - 60, 26},
+                            browser_tr("部分资源未能加载", "Some resources did not load"), theme.text, 11);
+        draw_chrome_paragraph({rect.x + 18, rect.y + 63, rect.w - 36, 70}, resource_error_, theme.secondary);
+        draw_chrome_paragraph({rect.x + 18, rect.y + 140, rect.w - 36, 60},
+            browser_tr("正文仍可查看。重新加载网页可以再次尝试。", "The page remains usable. Reload it to try again."), theme.secondary);
+    }
+    else
+    {
+        const bool secure = page_secure_ && !page_failed_ && !loading_ && !load_pending_;
+        const std::string title = secure ? browser_tr("连接已加密", "Connection is encrypted") :
+            page_failed_ || browser_busy() ? browser_tr("尚未建立可靠连接", "Connection is not ready") :
+            browser_tr("连接未加密", "Connection is not encrypted");
+        chrome_canvas_.icon(secure ? Icon::Shield : Icon::Info, {rect.x + 16, rect.y + 16, 24, 28}, theme.accent);
+        chrome_canvas_.text({rect.x + 48, rect.y + 20, rect.w - 64, 28}, title, theme.text, 11);
+        chrome_canvas_.text({rect.x + 18, rect.y + 62, rect.w - 36, 22}, page_host(), theme.secondary);
+        const std::string message = secure
+            ? browser_tr("此网站的证书已通过验证，数据通过 HTTPS 传输。", "The certificate was verified. Data is transferred over HTTPS.")
+            : browser_busy() || page_failed_
+                ? browser_tr("连接完成前，无法确认此网站的安全状态。", "The website cannot be verified before its connection completes.")
+                : browser_tr("此页面使用 HTTP，传输内容未经加密。", "This page uses HTTP. Its content is not encrypted.");
+        draw_chrome_paragraph({rect.x + 18, rect.y + 98, rect.w - 36, 90}, message, theme.secondary);
+    }
+    chrome_canvas_.present(window_);
+
 }
 
 void BrowserApp::refresh_content_view()
 {
     render_content();
-    xapi_RefreshPartWindow(window_,
-                           content_x(),
-                           content_y(),
-                           content_x() + content_width() + BROWSER_SCROLLBAR_WIDTH,
-                           content_y() + content_height());
+    render_overlays(true);
+    xapi_RefreshWindow(window_);
     content_dirty_ = false;
     need_redraw_ = header_dirty_ || frame_dirty_;
 }
 
 void BrowserApp::render()
 {
-    if (frame_dirty_) {
-        render_frame();
-        render_header();
-        render_content();
-        xapi_RefreshPartWindow(window_, 0, 0, window_width_, window_height_);
-        frame_dirty_ = false;
-        header_dirty_ = false;
-        content_dirty_ = false;
-        need_redraw_ = false;
-        return;
-    }
-
-    if (header_dirty_) {
-        render_header();
-        xapi_RefreshWindow(window_);
-        header_dirty_ = false;
-    }
-
-    if (content_dirty_) {
-        render_content();
-        xapi_RefreshPartWindow(window_,
-                               content_x(),
-                               content_y(),
-                               content_x() + content_width() + BROWSER_SCROLLBAR_WIDTH,
-                               content_y() + content_height());
-        content_dirty_ = false;
-    }
-
+    const bool frame = frame_dirty_, header = header_dirty_ || frame;
+    const bool content = content_dirty_ || frame || notice_painted_ != notice_visible();
+    // Clear entry flags before painting so invalidations raised by drawing
+    // are retained for the next turn.
+    frame_dirty_ = header_dirty_ = content_dirty_ = false;
+    if (frame) render_frame();
+    if (header) render_header();
+    if (content) render_content();
+    if (header || content) { render_overlays(content); xapi_RefreshWindow(window_); }
     need_redraw_ = frame_dirty_ || header_dirty_ || content_dirty_;
 }
 
@@ -3677,13 +3885,13 @@ void BrowserApp::initialize_window()
     g_app = this;
 
     XWINDOW window {};
-    window.title = browser_tr("浏览器", "Browser");
+    window.title = browser_tr("XJ380 浏览器", "XJ380 Browser");
     window.width = BROWSER_WIDTH;
     window.height = BROWSER_HEIGHT;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&window_, &window);
-    xapi_SetIcon(window_, const_cast<char *>("/system/resources/icon/terminal.png"));
+    xapi_SetIcon(window_, const_cast<char *>("/system/resources/icon/browser.png"));
     SetMsgPrcor(window_, [](unsigned long long type, unsigned long long hData, unsigned long long lData) {
         if (g_app != nullptr) {
             g_app->enqueue_message(type, hData, lData);

@@ -98,6 +98,10 @@ class BrowserPeer(http.server.BaseHTTPRequestHandler):
             status = 302
             headers["Location"] = "/page?via=redirect"
             body, content_type = b"", "text/plain"
+        elif self.path == "/partial":
+            body = (b"<html><body><h1>Partial resource page</h1><p>The text remains usable.</p>"
+                    b"<img src='/assets/picture.svg'><img src='/missing-image'></body></html>")
+            content_type = "text/html"
         elif self.path.startswith("/page"):
             self.server.versions += 1
             body = ("""<!doctype html><html><head><meta charset="utf-8"><title>Browser regression</title>
@@ -166,23 +170,43 @@ def read_ppm(source):
     return width, height, pixels
 
 
-def header_notice_pixels(source):
-    # Check the composed screen, not the client drawing buffer. XAPI partial
-    # refresh uses sheet coordinates while drawing uses client coordinates;
-    # a correct in-memory notice can otherwise remain invisible on screen.
+def theme_page_pixels(source):
     width, height, pixels = read_ppm(source)
-    background = bytes((22, 50, 79))  # Browser COLOR_HEADER.
-    rows = [row for row in range(height)
-            if pixels[row * width * 3:(row + 1) * width * 3].count(background) > width // 3]
-    assert rows, "Browser toolbar was not visible in " + str(source)
-    count = 0
-    for row in range(max(rows) - 20, max(rows) + 1):
-        line = pixels[row * width * 3:(row + 1) * width * 3]
-        for offset in range(0, len(line), 3):
-            red, green, blue = line[offset:offset + 3]
-            count += red > 80 and red > green * 1.8 and red > blue * 1.8
-    return count
+    ink = 0
+    # The real fixture has blue text in this region, away from toolbar,
+    # menu, dock and the kernel debug overlay. A blank frame must fail.
+    for y in range(160, min(height, 340)):
+        for x in range(44, min(width, 700)):
+            offset = (y * width + x) * 3
+            red, green, blue = pixels[offset:offset + 3]
+            ink += red < 100 and blue > red + 40 and blue > green + 20
+    return ink
 
+
+def header_notice_pixels(source):
+    # Verify the actual composed warning text / native error-page action,
+    # rather than just checking an offscreen client buffer.
+    width, height, pixels = read_ppm(source)
+    if source.stem == "retry-wait":
+        background = bytes((255, 247, 231))
+        rows = [row for row in range(height)
+                if pixels[row * width * 3:(row + 1) * width * 3].count(background) > width // 3]
+        assert rows, "Retry banner was not visible in " + str(source)
+        count = 0
+        for row in rows:
+            line = pixels[row * width * 3:(row + 1) * width * 3]
+            for offset in range(0, len(line), 3):
+                red, green, blue = line[offset:offset + 3]
+                count += 90 < red < 220 and 40 < green < 180 and blue < 100 and red > green
+        return count
+    # The dedicated error page has a blue primary retry button. Exclude the
+    # desktop dock and serial overlay by measuring the central content area.
+    count = 0
+    for row in range(180, min(height - 100, 570)):
+        line = pixels[row * width * 3:(row + 1) * width * 3]
+        for col in range(180, min(width - 200, 850)):
+            count += line[col * 3:col * 3 + 3] == bytes((37, 95, 219))
+    return count
 
 def ppm_to_png(source, destination):
     width, height, pixels = read_ppm(source)
@@ -248,6 +272,7 @@ def main():
         for module in sorted((ROOT / "out").glob("*.sys")):
             run("mcopy", "-o", "-i", image, module, "::/system/mod/" + module.name)
         run("mcopy", "-o", "-i", image, work / "probe.elf", "::/apps/system/login/login.elf")
+        run("mcopy", "-o", "-i", image, ROOT / "graphics/icon/browser.png", "::/system/resources/icon/browser.png")
         serial = work / "serial.log"
         command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4",
                    "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
@@ -261,6 +286,7 @@ def main():
             started = time.monotonic()
             entered = False
             snapshots = set()
+            shortcut_keys = set()
             try:
                 while process.poll() is None and time.monotonic() - started < 240:
                     content = serial.read_text(errors="replace") if serial.exists() else ""
@@ -270,11 +296,18 @@ def main():
                         process.stdin.write("sendkey ret\n")
                         process.stdin.flush()
                         entered = True
-                    for name in ("page-top", "page-bottom", "retry-wait", "retry-error", "progressive-first", "final-page"):
+                    for key in ("ctrl-l", "ctrl-f"):
+                        if key not in shortcut_keys and f"BROWSER_RUNTIME KEY {key}" in content:
+                            process.stdin.write(f"sendkey {key}\n")
+                            process.stdin.flush()
+                            shortcut_keys.add(key)
+                    for name in ("start-page", "chrome-find", "chrome-menu", "chrome-dark", "partial-page",
+                                 "page-top", "page-bottom", "retry-wait", "retry-error", "progressive-first", "final-page"):
                         if name not in snapshots and f"BROWSER_RUNTIME SNAPSHOT {name}" in content:
                             if name == "progressive-first":
                                 assert not any(item["path"].startswith("/progressive-image/")
                                                for item in server.requests), server.requests
+                            time.sleep(0.2)  # Wait for the queued compositor damage to reach the screen.
                             capture(process, work, name)
                             snapshots.add(name)
                     if "BROWSER_RUNTIME COMPLETE" in content:
@@ -288,10 +321,13 @@ def main():
                 assert "BROWSER_RUNTIME COMPLETE failures=0" in content, content[-20000:]
                 assert "BROWSER_RUNTIME FAIL" not in content, content[-20000:]
                 assert "Page fault virtual address (cr2)" not in content, content[-12000:]
-                assert len(snapshots) == 6, snapshots
+                assert len(snapshots) == 11, snapshots
+                assert shortcut_keys == {"ctrl-l", "ctrl-f"}, shortcut_keys
                 notice_pixels = {name: header_notice_pixels(work / (name + ".ppm"))
                                  for name in ("retry-wait", "retry-error")}
                 assert all(count > 50 for count in notice_pixels.values()), notice_pixels
+                theme_pixels = theme_page_pixels(work / "chrome-dark.ppm")
+                assert theme_pixels > 1000, "Dark theme lost visible page text: " + str(theme_pixels)
                 for path, expected in (("/retry-once", 2), ("/retry-exhaust", 4),
                                        ("/retry-stop", 1), ("/retry-switch", 1)):
                     assert sum(item["path"] == path for item in server.requests) == expected, server.requests
@@ -314,7 +350,8 @@ def main():
                     process.wait(timeout=5)
         result = {"result": "PASS", "passes": content.count("BROWSER_RUNTIME PASS"), "failures": 0,
                   "host_requests": len(server.requests), "serial": str(serial),
-                  "snapshots": sorted(snapshots), "notice_pixels": notice_pixels, "stopped_via_host_quit": True}
+                  "snapshots": sorted(snapshots), "notice_pixels": notice_pixels, "theme_page_pixels": theme_pixels,
+                  "stopped_via_host_quit": True}
         result["max_active_image_requests"] = server.max_active_images
         (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2), flush=True)

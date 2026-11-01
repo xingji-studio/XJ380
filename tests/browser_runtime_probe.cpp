@@ -52,8 +52,7 @@ __attribute__((noinline)) void throw_runtime_probe()
 
 void snapshot(BrowserApp &app, const char *name)
 {
-    app.invalidate_all();
-    app.render();
+    if (app.need_redraw_) app.render();
     char message[128];
     std::snprintf(message, sizeof(message), "BROWSER_RUNTIME SNAPSHOT %s\n", name);
     xapi_OutputSerial(message);
@@ -88,10 +87,65 @@ void load(BrowserApp &app, const std::string &url)
 
 void enter_address(BrowserApp &app, const std::string &url)
 {
-    app.enqueue_message(MSG_LBUTTON, BROWSER_INPUT_X + 20, 20);
+    const auto field = app.chrome_layout().address_text;
+    app.enqueue_message(MSG_LBUTTON, field.x + 12, field.y + 12);
     for (char ch : url) app.enqueue_message(MSG_CHAR, 0, static_cast<unsigned char>(ch));
     app.enqueue_message(MSG_SPCHAR, 0, '\n');
     app.drain_messages();
+}
+
+void wait_for_shortcut(BrowserApp &app, const char *name)
+{
+    char message[128];
+    std::snprintf(message, sizeof(message), "BROWSER_RUNTIME KEY %s\n", name);
+    xapi_OutputSerial(message);
+    const auto begin = browser_http_now_ms();
+    while (browser_http_now_ms() - begin < 1800) tick(app);
+}
+
+void check_modern_chrome(BrowserApp &app)
+{
+    using browser_ui::Rect;
+    const auto document = app.document_;
+    const auto text = app.page_text_;
+    app.input_mode_ = BrowserInputMode::None;
+    app.update_ime_context();
+    wait_for_shortcut(app, "ctrl-f");
+    check("native-ctrl-f-opens-find", app.find_visible_ && app.input_mode_ == BrowserInputMode::Find);
+    check("shortcut-does-not-type-f", app.find_len_ == 0);
+    std::strcpy(app.find_input_, "needle");
+    app.find_len_ = app.find_cursor_ = app.find_anchor_ = 6;
+    app.update_find_matches();
+    app.render();
+    check("find-overlay-uses-real-match-count", app.find_match_count_ == 4);
+    snapshot(app, "chrome-find");
+    const auto menu = app.chrome_layout().menu;
+    app.process_pointer_click(menu.x + 16, menu.y + 16);
+    check("menu-closes-find-overlay", !app.find_visible_ && app.popup_ == BrowserPopup::Menu);
+    snapshot(app, "chrome-menu");
+    constexpr int sample_width = 600, sample_height = 250;
+    std::vector<XCOLORA> before(sample_width * sample_height), after(before.size());
+    const auto read_page = [&](std::vector<XCOLORA> &pixels) {
+        xapi_ReadBufferA(app.window_, 0, app.content_y(), sample_width, sample_height, pixels.data());
+    };
+    read_page(before);
+    const auto ink = std::count_if(before.begin(), before.end(), [](const auto &p) {
+        return p.Red < 230 || p.Green < 230 || p.Blue < 230;
+    });
+    check("theme-sample-includes-visible-page-text", ink > 1000 && ink < sample_width * sample_height / 2);
+    const auto toggle = app.control_rect(BrowserCommand::ToggleTheme);
+    app.process_pointer_click(toggle.x + 30, toggle.y + 12);
+    app.render();
+    read_page(after);
+    check("theme-toggles-without-changing-document", app.dark_theme_ && app.document_ == document &&
+          app.page_text_ == text && std::memcmp(before.data(), after.data(), before.size() * sizeof(XCOLORA)) == 0);
+    app.invalidate_all(); app.render();
+    read_page(after);
+    check("full-repaint-retains-page-text-in-dark-theme",
+          std::memcmp(before.data(), after.data(), before.size() * sizeof(XCOLORA)) == 0);
+    snapshot(app, "chrome-dark");
+    app.execute_command(BrowserCommand::ToggleTheme);
+    app.render();
 }
 
 BrowserFetchResult cancel_retry(BrowserApp &app, bool switch_address)
@@ -115,7 +169,7 @@ BrowserFetchResult cancel_retry(BrowserApp &app, bool switch_address)
     if (switch_address) enter_address(app, origin() + "/retry-target");
     else
     {
-        app.enqueue_message(MSG_LBUTTON, 190, 25);
+        app.enqueue_message(MSG_LBUTTON, app.chrome_layout().reload.x + 16, app.chrome_layout().reload.y + 16);
         app.drain_messages();
     }
     BrowserFetchResult result;
@@ -183,7 +237,7 @@ void lazy_controls(BrowserApp &app, bool switch_address)
     if (switch_address) enter_address(app, origin() + "/retry-target");
     else
     {
-        app.enqueue_message(MSG_LBUTTON, 190, 25);
+        app.enqueue_message(MSG_LBUTTON, app.chrome_layout().reload.x + 16, app.chrome_layout().reload.y + 16);
         app.drain_messages();
     }
     check(switch_address ? "navigation-cancels-lazy-request" : "stop-cancels-native-request",
@@ -220,6 +274,13 @@ int probe()
     BrowserApp app;
     app.initialize_window();
     check("real-window-created", app.window_ != 0);
+    check("modern-toolbar-is-56-pixels", app.content_y() == 56 && !app.find_visible_);
+    check("start-page-does-not-request-a-website", app.current_url_.empty() && app.input_len_ == 0 && !app.load_pending_);
+    snapshot(app, "start-page");
+    app.input_mode_ = BrowserInputMode::None;
+    app.update_ime_context();
+    wait_for_shortcut(app, "ctrl-l");
+    check("native-ctrl-l-focuses-address", app.input_mode_ == BrowserInputMode::Url && app.input_len_ == 0);
     bool network_ready = false;
     for (unsigned int attempt = 0; attempt < 40 && !network_ready; ++attempt)
     {
@@ -245,6 +306,7 @@ int probe()
     check("parser-released-after-render", browser_parser_live_allocations() == 0);
     check("reload-version-one", app.page_text_.find("version-1") != std::string::npos);
     snapshot(app, "page-top");
+    check_modern_chrome(app);
 
     std::vector<XCOLORA> outside_before(64 * 8), outside_after(outside_before.size());
     std::vector<XCOLORA> inside_before(64 * 20), inside_after(inside_before.size());
@@ -329,6 +391,15 @@ int probe()
           app.page_text_.find("retry recovered page") != std::string::npos);
 
     progressive(app);
+    load(app, origin() + "/partial");
+    check("failed-image-keeps-real-page", app.document_ && !app.page_failed_ && app.resource_failed_ &&
+          app.notice_visible() && app.page_text_.find("text remains usable") != std::string::npos);
+    const auto details = app.control_rect(BrowserCommand::ResourceInfo);
+    app.process_pointer_click(details.x + 20, details.y + 12);
+    check("resource-failure-details-open", app.popup_ == BrowserPopup::ResourceInfo &&
+          app.resource_error_.find("404") != std::string::npos);
+    snapshot(app, "partial-page");
+    app.close_chrome_popup();
     lazy_controls(app, false);
     lazy_controls(app, true);
 

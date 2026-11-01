@@ -121,7 +121,8 @@ def main():
         image = str(disk) + "@@1048576"
         for source, target in ((ROOT / "out/kernel.krl", "::/system/kernel.krl"),
                                (work / "ca.pem", "::/etc/ssl/certs/ca-certificates.crt"),
-                               (work / "probe.elf", "::/apps/system/login/login.elf")):
+                               (work / "probe.elf", "::/apps/system/login/login.elf"),
+                               (ROOT / "graphics/icon/browser.png", "::/system/resources/icon/browser.png")):
             run("mcopy", "-o", "-i", image, source, target)
         for module in sorted((ROOT / "out").glob("*.sys")):
             run("mcopy", "-o", "-i", image, module, "::/system/mod/" + module.name)
