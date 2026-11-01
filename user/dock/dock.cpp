@@ -2,6 +2,9 @@
 #include <xlaunch.h>
 #include <xapi_json.h>
 #include <xj380_i18n.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static HDLE            g_handle = 0;
 static UINT64          g_width  = 0;
@@ -134,27 +137,38 @@ static bool read_hardware_usage_setting(bool *enabled)
     memset(path, 0, sizeof(path));
     snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
 
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL)
+    // XFILE is a mutable snapshot: CloseFile writes it back. Polling a setting
+    // must instead use a read-only descriptor, without rewriting the JSON.
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
     {
         *enabled = true;
         return true;
     }
-    if (file->buffer == NULL || file->length == 0 || file->length > 65535)
+    struct stat info = {};
+    if (fstat(fd, &info) < 0 || info.st_size <= 0 || info.st_size > 65535)
     {
-        xapi_CloseFile(file);
+        close(fd);
         return false;
     }
 
-    char *json_text = (char *)malloc((size_t)file->length + 1);
+    size_t length = (size_t)info.st_size;
+    char *json_text = (char *)malloc(length + 1);
     if (json_text == NULL)
     {
-        xapi_CloseFile(file);
+        close(fd);
         return false;
     }
-    memcpy(json_text, file->buffer, (size_t)file->length);
-    json_text[file->length] = '\0';
-    xapi_CloseFile(file);
+    size_t received = 0;
+    while (received < length)
+    {
+        ssize_t count = read(fd, json_text + received, length - received);
+        if (count <= 0) break;
+        received += (size_t)count;
+    }
+    close(fd);
+    if (received != length) { free(json_text); return false; }
+    json_text[length] = '\0';
 
     bool valid = false;
     xapi_JsonDocument document;

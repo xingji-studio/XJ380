@@ -22,6 +22,7 @@ class SettingsReadTests(unittest.TestCase):
     def test_readers_are_read_only_and_changes_still_require_consent(self):
         control = (ROOT / 'user/ctrlmenu/cm_graph.cpp').read_text()
         desktop = (ROOT / 'user/desktop/desktop.cpp').read_text()
+        dock = (ROOT / 'user/dock/dock.cpp').read_text()
         language = (ROOT / 'user/include/xj380_i18n.h').read_text()
         declarations = control[control.index('enum CmJsonSettingType'):control.index('static void make_settings_path(')]
         helpers = function(language, 'static inline int xj380_normalize_language(') + '\n'
@@ -42,6 +43,7 @@ class SettingsReadTests(unittest.TestCase):
             'static void load_desktop_settings(DesktopSettings *settings)\n{',
         ]:
             helpers += function(desktop, marker) + '\n'
+        helpers += function(dock, 'static bool read_hardware_usage_setting(') + '\n'
         program = r'''
 #include <algorithm>
 #include <cassert>
@@ -53,6 +55,7 @@ class SettingsReadTests(unittest.TestCase):
 #include <map>
 #include <string>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include "include/user/file_access.h"
 #include "include/user/permission_types.h"
 #include "include/user/settings.h"
@@ -116,6 +119,12 @@ static ssize_t mock_write(int fd, const void *buffer, size_t size)
 }
 static int mock_close(int fd) { descriptors.erase(fd); return 0; }
 static int mock_fsync(int) { return 0; }
+static int mock_fstat(int fd, struct stat *info)
+{
+    *info = {};
+    info->st_size = files.at(descriptors.at(fd).path).size();
+    return 0;
+}
 [[maybe_unused]] static UINT64 xapi_DeleteFile(const char *)
 { ++deletions; return 0; }
 static void xapi_SendAppMessage(const char *, const char *) {}
@@ -124,6 +133,7 @@ static void xapi_SendAppMessage(const char *, const char *) {}
 #define write mock_write
 #define close mock_close
 #define fsync mock_fsync
+#define fstat mock_fstat
 ''' + declarations + helpers + r'''
 static void reset()
 {
@@ -141,7 +151,7 @@ static void unchanged(const std::map<std::string, std::string> &before)
 int main()
 {
     reset();
-    files[json_path] = "{\"language\":1,\"timezone\":6,\"custom\":\"keep\"}";
+    files[json_path] = "{\"language\":1,\"timezone\":6,\"custom\":\"keep\",\"show_hardware_usage\":false}";
     auto before = files;
     assert(cm_json_get_number("language", 0) == 1);
     char value[64];
@@ -149,6 +159,9 @@ int main()
     DesktopSettings settings;
     load_desktop_settings(&settings);
     assert(settings.Language == 1 && settings.ClockHourOffset == 6);
+    bool enabled = true;
+    for (unsigned i = 0; i < 10; ++i)
+        assert(read_hardware_usage_setting(&enabled) && !enabled);
     unchanged(before);
     assert(!cm_json_set_number("timezone", 7));
     assert(consent_requests == 1 && files == before && cm_json_get_number("timezone", 8) == 6);

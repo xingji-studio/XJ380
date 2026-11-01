@@ -169,6 +169,28 @@ only when already authorized, and persistent migration/cleanup stays in the
 authenticated login service. Language and other preference readers therefore
 work for Visitor and empty Custom permission sets without a consent dialog.
 
+Successful application writes to `/users/<process owner>/settings.json` submit
+a trusted Highlight Bar `ALERT`: `系统设置被<application name>修改`. The name and
+PID come from the kernel process, captured with the resolved target before I/O;
+an app cannot evade attribution by changing its name or renaming the file while
+the write completes. Direct writes, partial writes, changed-size truncation and
+successful replacement by rename use the same VFS path. Failed/denied writes,
+zero-byte writes, unchanged-size truncation and read-only access do not notify.
+Authenticated profile initialization/migration is excluded from application notices.
+Dock polls settings through read-only descriptors, and SDK `fopen("r"/"rb")`
+uses a read-only buffered snapshot. Neither uses the legacy mutable XFILE close
+operation, which intentionally writes its snapshot back and therefore counts
+as a write. Buffered seek and pushback behavior remain available to readers.
+
+Consecutive mutations by the same PID/name within two seconds merge into one
+notice, so truncation and multiple chunks from one save do not flood the bar.
+The trusted kernel API emits ALERT even if the writer is Custom/Visitor with
+an explicitly granted CS bit. Existing Highlight Bar visibility and priority
+rules apply. Queue admission is advisory after the mutation: notification
+failure is logged and can be retried by the next write, without changing the
+completed write's result or errno. The standalone provider keeps VFS behavior
+when no product notification consumer is linked.
+
 `xapi_FileDialog` works without NV/SV/SR. The fixed picker service receives a
 kernel-issued metadata browsing capability covering every directory, including
 system and other-account paths. This capability permits directory enumeration

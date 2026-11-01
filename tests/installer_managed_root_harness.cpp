@@ -26,6 +26,9 @@ static thread_local tcb_t current_task = &boot_task;
 tcb_t get_current_task() { return current_task; }
 void permissions_set_file_error(int error) { permission_error = error; }
 static void permissions_clear_file_error() { permission_error = 0; }
+struct PermissionFileChange {};
+static PermissionFileChange permissions_file_change_begin(vfs_node_t, const char * = nullptr) { return {}; }
+static void permissions_file_changed(const PermissionFileChange &) {}
 static int permissions_file_error() { return permission_error; }
 static int vfs_last_error() { return permission_error ? permission_error : EIO; }
 static void host_irq_save(uint64_t *flags) { *flags = 0; ++held_locks; }

@@ -127,6 +127,51 @@ FILE *fopen(const char *filename, const char *mode)
         }
         mode++;
     }
+    if (CANREAD(flag) && !CANWRITE(flag))
+    {
+        // Keep the existing buffered FILE/seek/ungetc behavior, but never use
+        // XFILE for read-only streams: closing its mutable snapshot writes back.
+        int fd = open(filename, O_RDONLY);
+        if (fd < 0) { free(fp); return NULL; }
+        off_t length = lseek(fd, 0, SEEK_END);
+        if (length < 0 || (uint64_t)length > (unsigned int)-1 || lseek(fd, 0, SEEK_SET) < 0)
+        {
+            int error = length > (off_t)(unsigned int)-1 ? EFBIG : errno;
+            close(fd);
+            free(fp);
+            errno = error;
+            return NULL;
+        }
+        fp->bufferSize = length ? (unsigned int)length : 1;
+        fp->buffer = (unsigned char *)malloc(fp->bufferSize);
+        fp->name = (char *)malloc(strlen(filename) + 1);
+        if (!fp->buffer || !fp->name)
+        {
+            close(fd); free(fp->buffer); free(fp->name); free(fp);
+            errno = ENOMEM;
+            return NULL;
+        }
+        size_t received = 0;
+        while (received < (size_t)length)
+        {
+            ssize_t count = read(fd, fp->buffer + received, (size_t)length - received);
+            if (count < 0)
+            {
+                int error = errno;
+                close(fd); free(fp->buffer); free(fp->name); free(fp);
+                errno = error;
+                return NULL;
+            }
+            if (!count) break;
+            received += (size_t)count;
+        }
+        close(fd);
+        strcpy(fp->name, filename);
+        fp->fileSize = (unsigned int)received;
+        fp->fd = -1;
+        fp->mode = flag;
+        return fp;
+    }
     if (!CANREAD(flag) && CANWRITE(flag))
     {
         int flags = O_WRONLY | O_CREAT | ((flag & APPEND) ? O_APPEND : O_TRUNC);
@@ -227,6 +272,11 @@ int fgetc(FILE *stream)
         return read(0, &ch, 1) == 1 ? ch : EOF;
     }
     if (!CANREAD(stream->mode)) { errno = EBADF; return EOF; }
+    if (!CANWRITE(stream->mode) && stream->read_flag == 0 && stream->buffer)
+    {
+        if (stream->p >= stream->fileSize) { stream->eof = 1; return EOF; }
+        return stream->buffer[stream->p++];
+    }
     XFILE *xf = xapi_OpenFile(stream->name);
     if (!xf) { return EOF; }
     if (CANREAD(stream->mode))

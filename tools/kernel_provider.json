@@ -30,6 +30,7 @@
     "kernel/highlight_notice.cpp",
     "kernel/clipboard.cpp",
     "kernel/screen_capture_notice.cpp",
+    "kernel/settings_change_notice.cpp",
     "kernel/audio/audio.cpp"
   ],
   "product_sources": [

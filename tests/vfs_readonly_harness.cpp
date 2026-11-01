@@ -35,6 +35,9 @@ static int permissions_file_error() { return error; }
 static void permissions_set_file_error(int value) { error = value; }
 static bool permissions_file_link(vfs_node_t, const char *) { return true; }
 static bool permissions_file_move(vfs_node_t, const char *) { return true; }
+struct PermissionFileChange {};
+static PermissionFileChange permissions_file_change_begin(vfs_node_t, const char * = nullptr) { return {}; }
+static void permissions_file_changed(const PermissionFileChange &) {}
 struct spin_t { std::mutex mutex; };
 #define SPIN_INIT {}
 static spin_t vfs_child_list_lock;
