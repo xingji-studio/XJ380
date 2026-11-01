@@ -18,8 +18,9 @@
   有界等待和取消，可承载 HTTP 以外的 TCP 应用协议。
 - 流式 HTTP/HTTPS 1.0/1.1 客户端：二进制请求体、状态和重复响应头、Content-Length、
   chunked、关闭定界、有限重定向和响应大小限制。
+- 默认逻辑接口的 IPv4/DNS 启动配置、双快照校验和回退、修订冲突检查、CS 授权保存与重载。
 
-持久化配置、TLS 服务端、HTTP/2、WebSocket 和流式上传留待后续阶段。
+IPv6 传输、多接口持久策略、TLS 服务端、HTTP/2、WebSocket 和流式上传留待后续阶段。
 现有 `xapi_httpGet` 和 POSIX 调用继续保留。新 API 与 POSIX 共享同一个 netserver/lwIP
 后端，原有 `socket_provider_t` 布局不变；原生 provider 使用独立版本化注册入口。
 通用内核服务位于 OpenXJ380，当前原生 provider 由父项目的 netserver 提供；
@@ -123,7 +124,7 @@ ApplyInterfaceConfig 支持 DHCP 与静态 IPv4（地址、前缀和网关）；
 family=IPv4、全零字节的网关地址。ApplyDnsConfig 支持一个手动 IPv4 DNS 服务器，
 或在 DHCP 配置下选择 AUTO；自动 DNS 会重启 DHCP，取得新的 DNS 配置。
 Apply 成功表示配置操作已接受，不代表已经取得租约或恢复全部连接；失败后应重新
-读取实际状态。当前接口不保存配置，也不自动加载 /config/network 下的文件。
+读取实际状态。Apply 只改变运行状态；持久配置通过独立的保存/重载接口管理。
 
 普通应用可联网和读取状态，无须为 DNS 访问文件节点申请 NV。所有配置写入要求 CS；
 权限在提交应用身份上检查，工作线程的内核身份不会授权调用方。原有 socket_set_dns_server
@@ -131,6 +132,71 @@ Apply 成功表示配置操作已接受，不代表已经取得租约或恢复�
 
 WatchCreate 创建变化订阅；WaitMany 等待 CHANGED，WatchRead 取得代次。事件合并为
 最新代次，跨过多个变化时设置 CHANGE_RESYNC，应用应重新读取完整状态。
+
+## 启动配置持久化
+
+`XNET_CAP_SAVED_CONFIG` 表示内核包含持久配置服务，网络 provider 尚未注册时也可
+读取或保存策略。实际保存目前支持 FAT 与 ext4；易失性或不支持的文件系统返回
+EOPNOTSUPP，不宣称配置已经持久保存。存储位于当前根下的
+`/config/network/settings.0.conf` 和 `settings.1.conf`，不与 `/etc/resolv.conf`、
+`/system/config` 或旧 `/run/NetworkManager` 文件自动同步。
+
+| 接口 | 行为 |
+| --- | --- |
+| NetGetSavedConfig | 读取最新有效快照；无配置时返回禁用的 DHCP/自动 DNS 模板、revision=0 |
+| NetSaveConfig | CS 必需；复制并校验整个策略，保存到另一槽，不立即应用 |
+| NetReloadConfig | CS 必需；重新读取并校验，再应用已启用策略 |
+| NetGetConfigStatus | 查询启动/最近一次重载的修订、读取结果、应用结果与状态标志 |
+
+`XNetSavedConfig` 包含 size/version、flags、revision、嵌入的 `XNetInterfaceConfig`
+与 `XNetDnsConfig`。V1 支持默认逻辑接口 ID 0/1，保存后规范为 1。嵌入描述符也要
+填写准确的 size/version、清零保留字段。`XNET_SAVED_ENABLED` 启用启动恢复；
+`XNET_SAVED_RECOVERED` 表示发现损坏槽并选择了另一个有效快照，未必是较旧的快照；
+Save 接受并忽略此诊断位。
+
+DHCP 策略要求地址、网关、前缀全部清零；不能把本次租约地址写成固定配置。
+静态策略要求有效单播 IPv4、1..32 的前缀以及全零或同一子网的有效网关；拒绝
+环回接口地址、网络/广播主机地址和自身网关。/31 按双端点地址处理；/32 可无网关。
+手动 DNS 只支持一个有效 IPv4 单播地址，未使用的地址项清零；自动 DNS 只与 DHCP
+组合，server_count 及地址项为零。全体字段在任何运行状态变动前完整验证。
+
+普通 Save 要求 revision 与当前有效快照一致，冲突返回 ESTALE；应用应重新读取后
+重新决定修改。不要自动重试覆盖。`XNET_CONFIG_ANY_REVISION` 是 CS 调用者显式替换
+状态的选择，允许修复两槽均损坏的记录。修订耗尽返回 EOVERFLOW，不绕回零。
+
+禁用通过保存 flags 清除 ENABLED 的有效策略实现。先提交另一槽的禁用记录，再将
+相同修订镜像到原槽；只有两份均同步并回读成功才返回成功。这样单槽损坏不会重新
+选中旧启用策略。重启或重载时不覆盖后端默认/当前配置。禁用不等于
+立即启用 DHCP；需要改变当前连接时仍应显式 Apply。
+
+每次只覆盖另一槽，先使提交标记失效，再写包含 CRC32 的完整文本，最后提交标记并
+执行文件系统同步、关闭与回读校验。记录最长 1023 字节，采用固定字段顺序和格式；
+重复/未知字段、非法地址、校验不符、缺失提交标记或尾部多余数据均无效。较新槽损坏
+而旧槽有效时返回旧策略并设置 RECOVERED；两槽都无效返回 EBADMSG。显式 I/O、
+内存、命名空间错误不会被当作“文件不存在”。服务拒绝符号链接和非常规节点。
+
+Save 失败或被信号中断后，保存结果可能不确定，例如最终同步失败但新记录已写入。
+应重新读取确认。双槽保留旧记录，可处理验证失败与短写；它不替代文件系统的断电
+一致性机制，也不提供任意硬件故障下的原子性承诺。
+
+原生 worker 在网络栈具备 STACK_READY 后、处理首次运行配置请求之前执行一次启动
+恢复；不等待 DHCP 租约。配置缺失/禁用时保留 provider 默认行为。读取失败不会
+应用任何字段；后端应用失败可能已经改变部分运行状态，必须查询实际地址/DNS。
+当前组合应用不提供回滚事务，也不保证保留已有连接。
+
+`XNetConfigStatus` 的 DONE 表示上次恢复尝试已结束，包括失败；ENABLED/RECOVERED
+说明读取的快照，APPLIED 表示该次启用策略应用成功。load_result 非零时
+apply_result=XNET_CANCELLED 表示未尝试应用。状态记录不是当前网络状态的替代：
+后续 runtime Apply 和保存不会改写这份恢复历史。
+
+此目录由原生服务维护。普通应用即使拥有 NV/CS，也不能通过文件写入、删除、移动
+或硬链接修改/导出记录及其祖先目录；只读访问按普通文件策略检查。CS 在提交应用
+身份上检查，VFS 工作只由永久内核 worker 在无 registry 自旋锁时执行。保存输入
+在系统调用边界复制，进程退出不能把应用指针留给存储任务。
+
+`netcfg` 提供 `save / reload / forget`，并显示保存修订与最近恢复结果。保存操作
+仅请求 CS；原来的运行时命令保持其行为。基础镜像和安装器临时根都创建空的
+`/config/network`，不分发本机快照，不会在重建镜像时迁移已有安装。
 
 ## TLS/HTTP 的执行与生命周期
 
@@ -295,12 +361,14 @@ xapi_NetConnect(socket, &peer, &io);
 
 ```sh
 python3 -m unittest discover -s tests -p test_xnet.py
+python3 -m unittest discover -s tests -p test_xnet_settings.py
 python3 -m unittest discover -s tests -p test_xhttp.py
 python3 -m unittest discover -s tests -p test_xtls.py
 python3 -m unittest discover -s tests -p test_fd_lifetime.py
 python3 tools/gen_ninja.py --out build.ninja
 ninja -f build.ninja all
 python3 tests/run_xnet_qemu.py
+python3 tests/run_xnet_config_qemu.py
 python3 tests/run_xhttp_qemu.py
 ```
 
@@ -340,3 +408,16 @@ QEMU 脚本克隆当前普通 FAT XJ380.img，将新内核、模块和用户态�
   sigtest、libctest、posixdemo 正常退出；shell 和计算器创建窗口并由内核回收。
   进程退出后继续观察两秒，没有发现页错误；结果保存在
   `/tmp/xj380-xhttp-qemu-s01swld_/result.json`，该次测试同样由主机 monitor 停止。
+- 第三阶段的 21 项主机测试通过：XNet 4、持久存储 1、权限 3、特殊权限 2、镜像布局 3、
+  FD/退出各 1、启动 3、HTTP 2、真实 TLS 1。持久存储测试使用独立 Python/zlib
+  编码向量，逐字节截断/翻转并注入每个写入阶段的短写、同步、空间、读取和关闭错误；
+  FAT 写入分支与 ext4 同步分支均有适配器覆盖。
+- 第三阶段使用同一个 FAT 磁盘副本进行了 6 次四 CPU TCG 冷启动，通过 99 项检查：
+  存储与运行状态分离、静态/DHCP/DNS 恢复、过期修订拒绝、CS 边界、文件绕过拒绝、
+  新槽损坏回退、禁用后新槽再次损坏、两槽均损坏的诊断和显式恢复。每次实际连接
+  本机 TCP 回显服务器；各次退出后观察两秒。结果为
+  `/tmp/xj380-xnet-config-qemu-82crr536/result.json`。
+- 第三阶段重跑 HTTPS/应用 QEMU 回归，通过 97 项检查，增加了新 netcfg 窗口创建及
+  内核回收；结果为 `/tmp/xj380-xhttp-qemu-cy11_fs6/result.json`。这些测试使用主机
+  monitor 停止，不是干净关机或断电测试；持久化 QEMU 证据覆盖 FAT，ext4 同步路径
+  的新增逻辑由主机故障适配器验证。

@@ -48,6 +48,9 @@ class ImageLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image)
+            self.assertTrue((image / "config/network").is_dir())
+            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            self.assertFalse(list((image / "config/network").iterdir()))
             # Scan the runtime consumers rather than duplicating a staging list.
             for directory in ("user", "graphics", "special", "driver", "OpenXJ380/kernel"):
                 for source in (ROOT / directory).rglob("*"):
@@ -91,6 +94,8 @@ class ImageLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-installer-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image, installer=True)
+            self.assertTrue((image / "config/network").is_dir())
+            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
             for path in ("apps/installer/installer.elf", "apps/system/shell/shell.elf",
                          "apps/system/filedlg/filedlg.elf", "system/resources/font/XJ380F.ttf",
                          "system/resources/theme/skyglass/top.png", "system/resources/icon/folder.png"):

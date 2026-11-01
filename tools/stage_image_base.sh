@@ -20,6 +20,7 @@ stage_base_dirs()
         "$root/bin" \
         "$root/boot" \
         "$root/config" \
+        "$root/config/network" \
         "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \

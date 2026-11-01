@@ -311,6 +311,7 @@ extern "C" int main(int, char **, char **)
     run_finished((char *)"/apps/xhttp-probe/posixdemo.elf");
     run_window((char *)"/apps/system/shell/shell.elf");
     run_window((char *)"/apps/xhttp-probe/calc.elf");
+    run_window((char *)"/apps/xhttp-probe/netcfg.elf");
     char message[100];
     snprintf(message, sizeof(message), "XHTTP_RUNTIME COMPLETE failures=%u\n", failures);
     xapi_OutputSerial(message);

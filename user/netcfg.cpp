@@ -1,6 +1,8 @@
 #include <libsys.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
+#include <xnet_manager.h>
+#include <errno.h>
 
 static const int      NETCFG_WIDTH             = 760;
 static const int      NETCFG_HEIGHT            = 540;
@@ -342,6 +344,91 @@ static int netcfg_apply_dns_value(const char *value)
     return 0;
 }
 
+static void netcfg_saved_status(void)
+{
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = XNET_ABI_VERSION;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    char       text[160];
+    if (result < 0)
+        snprintf(text, sizeof(text), netcfg_tr("启动配置读取失败：%lld", "Saved config read failed: %lld"), result);
+    else
+        snprintf(text, sizeof(text), netcfg_tr("启动配置：%s，修订 %llu%s", "Startup config: %s, revision %llu%s"),
+                 saved.flags & XNET_SAVED_ENABLED ? netcfg_tr("已启用", "enabled") : netcfg_tr("未启用", "disabled"),
+                 saved.revision,
+                 saved.flags & XNET_SAVED_RECOVERED ? netcfg_tr("（已忽略损坏快照）", " (damaged snapshot ignored)") : "");
+    netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, text,
+                               result < 0 ? NETCFG_COLOR_ERROR : NETCFG_COLOR_TEXT);
+    XNetConfigStatus status = {};
+    status.size             = sizeof(status);
+    status.version          = XNET_ABI_VERSION;
+    if (xapi_NetGetConfigStatus(&status) == 0 && (status.flags & XNET_CONFIG_DONE))
+    {
+        snprintf(text, sizeof(text), netcfg_tr("上次恢复：读取 %lld，应用 %lld", "Last restore: read %lld, apply %lld"),
+                 status.load_result, status.apply_result);
+        netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, text,
+                                   status.load_result < 0 || status.apply_result < 0 ? NETCFG_COLOR_ERROR
+                                                                                     : NETCFG_COLOR_TEXT);
+    }
+}
+
+static XNetResult netcfg_save_live(void)
+{
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = XNET_ABI_VERSION;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    if (result) return result;
+    XNetInterfaceInfo info = {};
+    info.size              = sizeof(info);
+    info.version           = 1;
+    result                 = xapi_NetGetInterfaceInfo(0, &info);
+    if (result) return result;
+    saved.flags = XNET_SAVED_ENABLED;
+    saved.ipv4  = {sizeof(XNetInterfaceConfig), 1, 1, info.ipv4_method, {}, {}, 0, 0};
+    if (info.ipv4_method == XNET_CONFIG_STATIC)
+    {
+        XNetInterfaceAddress address;
+        uint32_t             count;
+        result = xapi_NetGetInterfaceAddresses(0, &address, 1, &count);
+        if (result) return result;
+        if (count != 1) return -EADDRNOTAVAIL;
+        saved.ipv4.address     = address.address;
+        saved.ipv4.prefix_bits = address.prefix_bits;
+        saved.ipv4.gateway     = info.gateway;
+    }
+    saved.dns         = {};
+    saved.dns.size    = sizeof(saved.dns);
+    saved.dns.version = 1;
+    result            = xapi_NetGetDnsConfig(&saved.dns);
+    if (result) return result;
+    // Automatic DNS is a policy, not the lease's current server address.
+    if (saved.dns.method == XNET_DNS_AUTO)
+    {
+        saved.dns.server_count = 0;
+        memset(saved.dns.servers, 0, sizeof(saved.dns.servers));
+    }
+    return xapi_NetSaveConfig(&saved);
+}
+
+static XNetResult netcfg_forget_saved(void)
+{
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = 1;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    if (result && result != -EBADMSG) return result;
+    if (result == -EBADMSG)
+    {
+        saved.revision = XNET_CONFIG_ANY_REVISION;
+        saved.ipv4     = {sizeof(XNetInterfaceConfig), 1, 1, XNET_CONFIG_DHCP, {}, {}, 0, 0};
+        saved.dns      = {sizeof(XNetDnsConfig), 1, 1, XNET_DNS_AUTO, 0, 0, {}};
+    }
+    saved.flags = 0; // Persist a tombstone, do not revive an older enabled slot.
+    return xapi_NetSaveConfig(&saved);
+}
+
 static void netcfg_refresh_status(void)
 {
     static char status_path[] = "/run/NetworkManager/status";
@@ -380,6 +467,7 @@ static void netcfg_refresh_status(void)
         }
     }
 
+    netcfg_saved_status();
     g_status_scroll_top = 0;
     netcfg_clamp_status_scroll();
     netcfg_set_status_tr("状态已刷新", "Status refreshed");
@@ -413,7 +501,7 @@ static void netcfg_render_window(void)
     xapi_DrawSWText(g_window, (UINT32)g_width - 204, 12, netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
 
     xapi_DrawSWText(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 118, 56, (char *)"auto", NETCFG_COLOR_TEXT);
+    xapi_DrawSWText(g_window, 118, 56, (char *)"auto  save  reload  forget", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 18, 88, (char *)"dns <ip|auto>    refresh", NETCFG_COLOR_TEXT);
     xapi_DrawSWText(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
@@ -464,8 +552,42 @@ static void netcfg_apply_command(void)
         return;
     }
 
-    if (strcmp(verb, "auto") == 0) {
-        if (netcfg_write_text_file(ipv4_path, "method=auto\n") < 0) {
+    if (!strcmp(verb, "save") || !strcmp(verb, "reload") || !strcmp(verb, "forget"))
+    {
+        int        permissions = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+        XNetResult result      = permissions               ? (permissions < 0 ? permissions : -EACCES)
+                                 : !strcmp(verb, "save")   ? netcfg_save_live()
+                                 : !strcmp(verb, "reload") ? xapi_NetReloadConfig()
+                                                           : netcfg_forget_saved();
+        netcfg_refresh_status();
+        if (result)
+        {
+            char message[160];
+            snprintf(message, sizeof(message),
+                     netcfg_tr("启动配置操作失败：%lld", "Startup config operation failed: %lld"), result);
+            netcfg_set_status_tr("启动配置操作失败", "Startup config operation failed");
+            netcfg_append_log(message, NETCFG_COLOR_ERROR);
+        }
+        else
+        {
+            const char *message =
+                !strcmp(verb, "save")
+                    ? netcfg_tr("已保存当前策略，重启后恢复。", "Saved current policy for the next boot.")
+                : !strcmp(verb, "reload")
+                    ? netcfg_tr("已重载启动配置；未启用的配置不覆盖当前连接。",
+                                "Reloaded startup config; disabled config leaves the live network unchanged.")
+                    : netcfg_tr("已取消启动恢复，当前连接保持。",
+                                "Disabled startup restore; live connections are unchanged.");
+            netcfg_set_status_tr("启动配置操作完成", "Startup config operation completed");
+            netcfg_append_log(message, NETCFG_COLOR_LOG);
+        }
+        return;
+    }
+
+    if (strcmp(verb, "auto") == 0)
+    {
+        if (netcfg_write_text_file(ipv4_path, "method=auto\n") < 0)
+        {
             netcfg_set_status_tr("应用失败", "Apply failed");
             netcfg_append_log(netcfg_tr("启用 DHCP 失败。", "Failed to enable DHCP."), NETCFG_COLOR_ERROR);
             return;

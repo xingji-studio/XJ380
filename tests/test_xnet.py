@@ -142,6 +142,8 @@ _Static_assert(sizeof(XNetIoOptions) == 24, "io");
 _Static_assert(sizeof(XNetOpenDesc) == 40, "open");
 _Static_assert(sizeof(XNetWaitItem) == 32, "wait");
 _Static_assert(sizeof(XNetCall) == 88, "call");
+_Static_assert(sizeof(XNetSavedConfig) == 184, "saved config");
+_Static_assert(sizeof(XNetConfigStatus) == 56, "config status");
 ''')
                 subprocess.run(["cc", "-std=c11", "-ffreestanding", "-nostdinc", "-fsyntax-only",
                                 "-I", str(ROOT / base), str(source)], check=True)

@@ -21,6 +21,36 @@ int              datagram_bytes = -1;
 uint64_t         connect_ready_at;
 XNetHandle       active_handle, active_cancel;
 uint32_t         interface_flags = XNET_STACK_READY | XNET_LINK_UP | XNET_ADDRESS_READY;
+XNetSavedConfig  saved_fixture;
+unsigned         settings_reads, settings_writes;
+int              settings_read_error, settings_apply_error;
+
+// The kernel boundary runs here with a storage adapter; the production VFS
+// store is independently exercised byte-for-byte by test_xnet_settings.py.
+int xnet_settings_read(XNetSavedConfig *out)
+{
+    assert(!spin_depth);
+    ++settings_reads;
+    if (settings_read_error) return settings_read_error;
+    *out = saved_fixture;
+    out->size = sizeof(*out); out->version = 1;
+    if (!out->ipv4.size) out->ipv4 = {sizeof(XNetInterfaceConfig), 1, 1, XNET_CONFIG_DHCP, {}, {}, 0, 0};
+    if (!out->dns.size) out->dns = {sizeof(XNetDnsConfig), 1, 1, XNET_DNS_AUTO, 0, 0, {}};
+    return 0;
+}
+int xnet_settings_validate(const XNetSavedConfig &value)
+{
+    return value.reserved || value.reserved64[0] || value.reserved64[1] ? -EINVAL : 0;
+}
+int xnet_settings_save(const XNetSavedConfig &value)
+{
+    assert(!spin_depth);
+    if (value.revision != saved_fixture.revision) return -ESTALE;
+    ++settings_writes;
+    saved_fixture = value;
+    ++saved_fixture.revision;
+    return 0;
+}
 
 tcb_t get_current_task()
 {
@@ -205,6 +235,7 @@ int mock_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addresses, uin
 int mock_apply(const XNetInterfaceConfig *)
 {
     ++config_calls;
+    if (settings_apply_error) return settings_apply_error;
     interface_flags ^= XNET_LINK_UP;
     return 0;
 }
@@ -212,6 +243,43 @@ int mock_apply_dns(const XNetDnsConfig *)
 {
     ++config_calls;
     return 0;
+}
+
+static void test_saved_boundary()
+{
+    XNetSavedConfig saved = {}; saved.size = sizeof(saved); saved.version = 1;
+    allow_settings = false;
+    assert(!xapi_NetGetSavedConfig(&saved) && saved.revision == 0);
+    unsigned writes = settings_writes;
+    assert(xapi_NetSaveConfig(&saved) == -EACCES && settings_writes == writes);
+    assert(xapi_NetReloadConfig() == -EACCES);
+    allow_settings = true;
+    saved.flags = XNET_SAVED_ENABLED;
+    assert(!xapi_NetSaveConfig(&saved) && settings_writes == writes + 1);
+    assert(xapi_NetSaveConfig(&saved) == -ESTALE);
+    assert(!xapi_NetGetSavedConfig(&saved) && saved.revision == 1);
+    saved.reserved64[1] = 1;
+    assert(xapi_NetSaveConfig(&saved) == -EINVAL && settings_writes == writes + 1);
+    saved.reserved64[1] = 0;
+    unsigned calls = config_calls;
+    assert(!xapi_NetReloadConfig() && config_calls == calls + 2);
+    XNetConfigStatus status = {}; status.size = sizeof(status); status.version = 1;
+    assert(!xapi_NetGetConfigStatus(&status) && status.revision == 1 &&
+           status.flags == (XNET_CONFIG_DONE | XNET_CONFIG_ENABLED | XNET_CONFIG_APPLIED));
+    settings_read_error = -EBADMSG; calls = config_calls;
+    assert(xapi_NetReloadConfig() == -EBADMSG && config_calls == calls);
+    assert(!xapi_NetGetConfigStatus(&status) && status.load_result == -EBADMSG &&
+           !(status.flags & XNET_CONFIG_APPLIED));
+    settings_read_error = 0; settings_apply_error = -ENETDOWN;
+    assert(xapi_NetReloadConfig() == -ENETDOWN && config_calls == calls + 1);
+    assert(!xapi_NetGetConfigStatus(&status) && status.apply_result == -ENETDOWN &&
+           !(status.flags & XNET_CONFIG_APPLIED));
+    settings_apply_error = 0;
+    saved.flags = 0;
+    assert(!xapi_NetSaveConfig(&saved)); calls = config_calls;
+    assert(!xapi_NetReloadConfig() && calls == config_calls);
+    allow_settings = false;
+    assert(!xapi_NetGetSavedConfig(&saved) && saved.revision == 2);
 }
 XNetProvider mock_provider = {sizeof(XNetProvider),
                               1,
@@ -436,6 +504,7 @@ int main()
     current = &other_task;
     assert(xapi_NetClose(h) == -EBADF);
     current = &application;
+    test_saved_boundary();
     xnet_process_release(&process);
     process.pagedir = &other_image;
     assert(xapi_NetClose(h) == -EBADF);

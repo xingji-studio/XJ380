@@ -374,6 +374,7 @@ def installer_root_stage() -> None:
         "apps/system",
         "apps/builtin",
         "config",
+        "config/network",
         "config/xingji-pinyin/users",
         "system/resources/font",
         "system/resources/theme/skyglass",

@@ -35,7 +35,7 @@ def main():
         run("cp", "--reflink=auto", "--sparse=always", "--", ROOT / "XJ380.img", disk)
         image = str(disk) + "@@1048576"
         run("mmd", "-i", image, "::/apps/xhttp-probe")
-        for name in ("sigtest", "libctest", "posixdemo", "calc"):
+        for name in ("sigtest", "libctest", "posixdemo", "calc", "netcfg"):
             run("mcopy", "-o", "-i", image, ROOT / f"out/{name}.elf", f"::/apps/xhttp-probe/{name}.elf")
         run("mcopy", "-o", "-i", image, ROOT / "out/shell.elf", "::/apps/system/shell/shell.elf")
         # This trust bundle belongs only to the disposable guest.
@@ -74,7 +74,7 @@ def main():
                 time.sleep(2)
                 content = serial.read_text(errors="replace")
                 assert "Page fault virtual address (cr2)" not in content, content[-12000:]
-                for name in ("shell", "calc"):
+                for name in ("shell", "calc", "netcfg"):
                     assert f"task: Freeing process {name} (PID:" in content, content[-12000:]
                 process.stdin.write("quit\n"); process.stdin.flush(); process.wait(timeout=10)
                 assert process.returncode == 0
