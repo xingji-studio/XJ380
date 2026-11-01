@@ -48,7 +48,7 @@ ninja -f build.ninja vdisk
 
 - **系统**：系统版本、内核版本、CPU 型号、CPU 核数、运行时间、内存和分辨率。
 - **网络**：当前 IP、网关、DNS、DHCP/静态配置、静态地址输入框、重新连接和运行状态。
-- **外观**：桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
+- **外观**：深色模式偏好开关、桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
 - **应用**：读取用户 `runfile.dat`，显示文件扩展名对应的默认应用并支持修改路径。
 - **时间与位置**：当前时间、整小时和半小时的时区调整。
 - **设备**：鼠标滚轮反转、指针速度、双击最大间隔，以及键盘布局、重复率、重复延迟和长按判定时间。
@@ -107,6 +107,7 @@ text|查看当前网络状态。^View the current network status.
 | `@language` | 当前语言 |
 | `@memory_mb` | 是否用 MB 显示内存的设置值 |
 | `@show_hardware_usage` | 是否显示桌面硬件利用率的设置值 |
+| `@dark_mode` | 深色模式偏好，默认关闭，目前仅保存设置 |
 | `@wheel_reverse` | 是否反转滚轮的设置值 |
 | `@keyboard_layout` | 当前键盘布局（US 或 Dvorak） |
 | `@keyboard_repeat_rate` | 键盘重复率（Hz） |
@@ -168,8 +169,11 @@ text|查看当前网络状态。^View the current network status.
 常用键包括 `background`、`ctrlmenu_background`、`timezone_minutes`、`language`、
 `memory_mb`、`show_hardware_usage`、`wheel_reverse`、`keyboard_layout`、
 `keyboard_repeat_rate`、`keyboard_repeat_delay`、`keyboard_long_press`、
-`mouse_pointer_speed` 和 `mouse_double_click`。缺少的键会在读取时使用代码中的
+`mouse_pointer_speed`、`mouse_double_click` 和 `dark_mode`。缺少的键会在读取时使用代码中的
 默认值。
+
+`dark_mode` 是布尔值，默认 `false`。外观页的开关通过通用开关逻辑保存该偏好，
+目前不改变桌面、窗口或应用的配色。
 
 `mouse_double_click` 以毫秒保存，缺省为 `500`，有效范围为 `100–2000`。数值越大，
 两次点击允许的间隔越长。图形输入层、桌面图标和文件管理器使用相同默认值和范围；

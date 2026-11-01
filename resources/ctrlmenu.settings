@@ -47,6 +47,8 @@ dynamic|network_status
 page|appearance|外观^Appearance
 h1|外观^Appearance
 text|调整桌面和控制中心的显示方式。^Adjust how the desktop and Control Center are displayed.
+h2|主题^Theme
+switch|深色模式^Dark mode|仅保存偏好，暂不改变界面外观。^Saves this preference; appearance is unchanged for now.|@dark_mode|toggle_dark_mode
 h2|桌面背景^Desktop Background
 h3|壁纸文件^Wallpaper File
 input|文件路径^File Path|@background|更改^Change|edit_background
