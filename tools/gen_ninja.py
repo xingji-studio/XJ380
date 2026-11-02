@@ -943,7 +943,12 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     for src in litehtml_sources:
         obj = Path("out/browser/litehtml") / src.name.replace(".cpp", ".o")
         rule = "litehtml_encodings_cxx" if src.name == "encodings.cpp" else "litehtml_cxx"
-        n.build(obj, rule, src)
+        if src.name == "background.cpp":
+            n.build(obj, rule, src, variables={"browser_hosted_cxxflags":
+                "$BROWSER_HOSTED_CXXFLAGS -include user/browser/browser_layout_math.h"},
+                implicit=[Path("user/browser/browser_layout_math.h"), Path("user/browser/browser_js_math.h")])
+        else:
+            n.build(obj, rule, src)
         litehtml_objs.append(obj)
 
     # Gumbo is vendored through litehtml and follows the same hosted-browser
@@ -1015,7 +1020,8 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # so the final link line reads from platform code toward dependencies.
     browser_objs: list[Path] = []
     for name in ("browser_app.cpp", "browser_js.cpp", "browser_js_native.cpp", "browser_fetch.cpp",
-                 "browser_content_encoding.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp", "browser_inline_svg.cpp",
+                 "browser_content_encoding.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp",
+                 "browser_inline_svg.cpp", "browser_gradients.cpp",
                  "browser_parser_memory.cpp"):
         src = Path("user/browser") / name
         obj = Path("out/browser") / name.replace(".cpp", ".o")

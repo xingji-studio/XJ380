@@ -60,6 +60,8 @@ namespace litehtml
 			vector<color_point>  color_points;
 			color_space_t        color_space       = color_space_none;
 			hue_interpolation_t  hue_interpolation = hue_interpolation_none;
+			// Keep one authored period; renderers repeat it without expanding stops.
+			bool                repeating = false;
 
 			void color_points_transparent_fix();
 			bool prepare_color_points(float len, string_id grad_type, const vector<gradient::color_stop>& colors);

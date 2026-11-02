@@ -43,6 +43,27 @@ static const size_t kLargeSize = 50;
 static void remove_whitespace_large(css_token_vector& tokens, keep_whitespace_fn keep_whitespace);
 static void remove_whitespace_small(css_token_vector& tokens, keep_whitespace_fn keep_whitespace);
 
+static bool is_math_function(const css_token& token)
+{
+	if (token.type != CV_FUNCTION) return false;
+	const auto name = lowcase(token.name);
+	return name == "calc" || name == "min" || name == "max" || name == "clamp";
+}
+
+// Binary + and - require whitespace on both sides in CSS math. Keep that
+// syntax until css_length parses it, but still normalize non-math functions
+// (notably var()) using their existing token grammar.
+static void normalize_math_tokens(css_token_vector& tokens, keep_whitespace_fn keep_whitespace)
+{
+	for (auto& token : tokens)
+	{
+		if (!token.is_component_value()) continue;
+		if (is_math_function(token) || token.type == ROUND_BLOCK)
+			normalize_math_tokens(token.value, keep_whitespace);
+		else remove_whitespace(token.value, keep_whitespace);
+	}
+}
+
 void remove_whitespace_large(css_token_vector& tokens, keep_whitespace_fn keep_whitespace)
 {
 	std::vector<int> keep_idx;
@@ -59,7 +80,8 @@ void remove_whitespace_large(css_token_vector& tokens, keep_whitespace_fn keep_w
 		}
 		else if (tok.is_component_value())
 		{
-			if (tok.value.size() > kLargeSize)
+			if (is_math_function(tok)) normalize_math_tokens(tok.value, keep_whitespace);
+			else if (tok.value.size() > kLargeSize)
 				remove_whitespace_large(tok.value, keep_whitespace);
 			else
 				remove_whitespace_small(tok.value, keep_whitespace);
@@ -95,7 +117,8 @@ void remove_whitespace_small(css_token_vector& tokens, keep_whitespace_fn keep_w
 		}
 		else if (tok.is_component_value())
 		{
-			if (tok.value.size() > kLargeSize)
+			if (is_math_function(tok)) normalize_math_tokens(tok.value, keep_whitespace);
+			else if (tok.value.size() > kLargeSize)
 				remove_whitespace_large(tok.value, keep_whitespace);
 			else
 				remove_whitespace_small(tok.value, keep_whitespace);

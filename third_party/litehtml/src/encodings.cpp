@@ -1917,7 +1917,7 @@ loop:
 
 	// 5.
 next_byte:
-	if (!increment(index, str)) return encoding::null;
+	if (index < 0 || !increment(index, str)) return encoding::null;
 	goto loop;
 }
 

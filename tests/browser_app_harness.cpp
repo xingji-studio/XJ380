@@ -1142,6 +1142,100 @@ static void test_indefinite_percentage_image_height()
     assert(box("#footer").y >= box("#caption").bottom());
 }
 
+static void test_logical_spacing()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear();
+    auto load_css = [&](const std::string &css) {
+        response_body = "<!doctype html><html><head><style>body{margin:0}"
+            "#parent{width:400px;padding:0}#box{width:100px;height:20px}" + css +
+            "</style></head><body><div id='parent'><div id='box'>Content</div></div></body></html>";
+        app.navigate_to("https://logical.test/" + std::to_string(css.size()));
+        app.load_current_url();
+        return app.document_->root()->select_one("#box");
+    };
+    auto value = [](const litehtml::css_length &length) { return length.calc_percent(400); };
+    auto node = load_css("#box{padding-block:10px 20px;padding-inline:12px 14px}");
+    auto padding = node->css().get_padding();
+    assert(value(padding.top) == 10 && value(padding.bottom) == 20);
+    assert(value(padding.left) == 12 && value(padding.right) == 14);
+    assert(node->get_placement().x == 12 && node->get_placement().y == 10);
+
+    node = load_css("#box{padding-inline:12px 14px;padding-left:9px;padding-block-start:7px;"
+                    "margin-inline:auto;margin-block:5px 8px}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 9 && value(padding.right) == 14 && value(padding.top) == 7);
+    const auto margins = node->css().get_margins();
+    assert(margins.left.is_predefined() && margins.right.is_predefined());
+    assert(value(margins.top) == 5 && value(margins.bottom) == 8);
+
+    node = load_css("#box{--pair:12px 14px;padding-inline:var(--pair);padding-left:9px;"
+                    "padding-block:var(--missing, 7px 11px)}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 9 && value(padding.right) == 14);
+    assert(value(padding.top) == 7 && value(padding.bottom) == 11);
+    node = load_css("#box{--gap:12px;padding-inline:var(--gap) var(--gap)}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 12 && value(padding.right) == 12);
+    node = load_css("#box{--a:var(--b);--b:var(--a);padding-inline:var(--a,5px)}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 5 && value(padding.right) == 5);
+    node = load_css("#box{--pair:12px 14px;padding-left:9px;padding-inline:var(--pair)!important;"
+                    "padding-right:8px}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 12 && value(padding.right) == 14);
+
+    // A two-value shorthand validates as a unit. Neither a bad second value
+    // nor a third token may partially replace the previous physical sides.
+    node = load_css("#box{padding-left:3px;padding-right:4px;padding-inline:10px -1px;"
+                    "padding-block:1px 2px 3px}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 3 && value(padding.right) == 4 && value(padding.top) == 0);
+    node = load_css("#box{--bad:10px -1px;padding-inline:var(--bad);padding-right:6px}");
+    padding = node->css().get_padding();
+    assert(value(padding.left) == 0 && value(padding.right) == 6);
+
+    node = load_css("#parent{padding:5px 6px 7px 8px}#box{padding-inline:inherit;padding-block:inherit}");
+    padding = node->css().get_padding();
+    assert(value(padding.top) == 5 && value(padding.right) == 6);
+    assert(value(padding.bottom) == 7 && value(padding.left) == 8);
+    node = load_css("#parent{position:relative;height:100px}"
+                    "#box{position:absolute;width:auto;height:auto;inset-inline:12px 14px;inset-block:7px 11px}");
+    const auto box = node->get_placement();
+    assert(box.x == 12 && box.y == 7 && box.width == 374 && box.height == 82);
+    node = load_css("#box{padding-inline:clamp(5px,6vw,100px);font-size:clamp(12px,4vw,60px)}");
+    assert(std::abs(value(node->css().get_padding().left) - app.content_width() * .06f) < .02f);
+    app.handle_message(MSG_RESIZE, 700, 600);
+    assert(app.document_->root()->select_one("#box") == node);
+    assert(std::abs(value(node->css().get_padding().left) - app.content_width() * .06f) < .02f);
+    assert(std::abs(node->css().get_font_size() - app.content_width() * .04f) < .02f);
+}
+
+static void test_gradient_compositing()
+{
+    BrowserApp app;
+    litehtml::background_layer layer;
+    layer.origin_box = layer.border_box = layer.clip_box = litehtml::position(10, 20, 2, 1);
+    layer.repeat = litehtml::background_repeat_no_repeat;
+    litehtml::background_layer::linear_gradient gradient;
+    gradient.start = {10, 20}; gradient.end = {12, 20};
+    gradient.color_space = litehtml::color_space_srgb;
+    gradient.color_points = {{0, litehtml::web_color(255, 0, 0, 0)},
+                             {1, litehtml::web_color(255, 0, 0, 255)}};
+    app.container_.begin_draw(layer.clip_box);
+    capture_image_pixels = true;
+    image_background = {0, 255, 0, 255};
+    app.container_.draw_linear_gradient(1, layer, gradient);
+    assert(uploaded_image_pixels.size() == 2);
+    const auto first = uploaded_image_pixels[0], second = uploaded_image_pixels[1];
+    assert(first.Red >= 63 && first.Red <= 65 && first.Green >= 190 && first.Green <= 192);
+    assert(second.Red >= 190 && second.Red <= 192 && second.Green >= 63 && second.Green <= 65);
+    assert(first.Alpha == 255 && second.Alpha == 255);
+    capture_image_pixels = false;
+    app.container_.end_draw();
+}
+
 int main()
 {
     BrowserApp app;
@@ -1166,5 +1260,7 @@ int main()
     test_flex_out_of_flow();
     test_inline_vector_with_full_transfer_queue();
     test_indefinite_percentage_image_height();
+    test_logical_spacing();
+    test_gradient_compositing();
     assert(browser_parser_live_allocations() == 0);
 }

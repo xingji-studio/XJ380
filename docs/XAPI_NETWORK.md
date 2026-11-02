@@ -644,13 +644,24 @@ MutationObserver 当前通过登记集合保留观察目标；调用 `disconnect
 支持 width/height、viewBox 比例及基础矢量属性。小型自包含矢量不占用网络传输队列。
 序列化上限为 128 KiB、4096 个节点、128 层；单次光栅化最大 4096 边长、400 万像素。
 外部图片、foreignObject、文字、滤镜及完整 SVG CSS 尚不支持；currentColor 当前使用 RGB
-分量，显式 fill-opacity 等透明度继续由已有解码器处理。CSS `calc()` 仍有缺口。
+分量，显式 fill-opacity 等透明度继续由已有解码器处理。
+CSS 长度支持有类型检查的 `calc()`、`min()`、`max()` 和 `clamp()`，包括标量乘除及混合
+百分比；百分比在实际布局基准确定后求值。表达式最多 256 个节点、32 层，拒绝除零和
+非有限值。`sv*`、`lv*`、`dv*` 单位在当前单一视口环境使用同一视口尺寸。
+逻辑 padding/margin/inset 的 block/inline 及 start/end 别名按当前 horizontal-tb、LTR
+布局映射，保留声明覆盖、important、继承和变量双值简写；RTL 和竖排映射尚未实现。
+既有物理 `padding`/`margin` 含变量的四侧简写，仍可能在延迟解析时覆盖后续长属性，
+这类混用的级联顺序尚未完整实现。
+窗口缩放重新计算样式，更新视口单位及媒体规则，同时保留真实 DOM 和控件状态。
+线性、径向和圆锥渐变使用有界光栅化及现有 Alpha 合成，支持 sRGB、linear-sRGB、Oklab、
+透明色标、中点、裁剪、圆角和重复采样；重复色标不展开为无界列表。
 `--live-layout` 验证原页面 SVG 下一页本身的可见布局和鼠标命中，不使用数字页码替代。
 
 ```sh
 XJ380_BROWSER_HOST_OBJECTS=/tmp/xj380-browser-host python3 -m unittest discover -s tests -p 'test_browser*.py'
 python3 tests/run_browser_forms_qemu.py --live-relay --require-live
 python3 tests/run_browser_forms_qemu.py --live-layout --live-relay --require-live --artifact-dir out/browser-verification/layout
+python3 tests/run_browser_forms_qemu.py --live-css --live-relay --require-live --artifact-dir out/browser-verification/css
 ```
 
 QEMU 回归另含由 JavaScript 创建的中文搜索表单、input/submit 监听器修改字段、委托点击
@@ -683,3 +694,18 @@ JavaScript 接入阶段（2026-11-02，QEMU 第 12/13 轮）：29 项主机回�
 该测试仍经上述测试专用 CONNECT 中转，guest 负责 TLS 验证；中转仅增加了原结果文章的
 精确公开主机 `game.zol.com.cn`。部分脚本/静态资源仍可能超时或达到预算，页面的间距、
 网格、渐变等布局仍有差异，本轮通过不代表完整 Web 平台兼容。
+
+CSS 基础补齐阶段（2026-11-02）的 CSS2 独立 QEMU 实测通过：32 项主机回归、62 项
+QEMU 本地检查通过，严格报告为 PASS、`target_complete=true`。原站首页在 1010×664
+内容视口下使用 41.41px 标题、60.60px 左右留白及 600px 首屏最小高度，两个主按钮与
+下方探索链接不再重叠；页脚逻辑间距和背景渐变的实际像素检查通过。
+同一轮再次从百度真实首页输入中文，通过可见按钮搜索，点击原 SVG 下一页箭头取得
+`pn=10` 的不同结果，并打开上述中关村在线文章，标题和正文可见。
+证据见 `out/browser-verification/css/README.md`。CSS1 因四个离线渐变断言错误地将
+默认 Oklab 插值当作 sRGB 而严格失败，原报告完整保留；CSS2 只修正测试色彩空间和
+几何日志格式，浏览器二进制与 CSS1 相同。未修改原站 HTML、CSS 或响应。
+
+当前仍未实现 CSS Grid 和 ES 模块加载，页脚/作品网格、部分文字裁剪及绝对定位盒宽度
+仍有差异，例如首页底部装饰盒可超出视口。RTL/竖排逻辑属性、完整变量简写级联也仍有
+上述限制。百度部分资源会达到数量预算或超时，文章第三方资源可能被测试中转的公开
+主机白名单拒绝；正文可读和导航成功不代表所有资源均已成功加载。

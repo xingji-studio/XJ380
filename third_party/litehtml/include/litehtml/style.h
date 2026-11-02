@@ -31,6 +31,10 @@ namespace litehtml
 	{
 		bool m_important = false;
 		bool m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+		// Pending two-sided logical shorthand, already cascaded under a physical
+		// key. Both values must validate after var() substitution before selection.
+		int m_logical_side = -1;
+		bool m_logical_padding = false;
 
 		property_value() {}
 		template<class T> property_value(const T& val, bool important, bool has_var = false)

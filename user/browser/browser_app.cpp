@@ -4,6 +4,7 @@
 #include "browser_http_bridge.h"
 #include "browser_image_decode.h"
 #include "browser_inline_svg.h"
+#include "browser_gradients.h"
 #include "browser_platform.h"
 #include "browser_events.h"
 #include "browser_parser_memory.h"
@@ -1533,27 +1534,27 @@ void BrowserContainer::draw_linear_gradient(litehtml::uint_ptr hdc,
                                             const litehtml::background_layer &layer,
                                             const litehtml::background_layer::linear_gradient &gradient)
 {
-    if (!gradient.color_points.empty()) {
-        draw_solid_fill(hdc, layer, gradient.color_points.front().color);
-    }
+    BrowserGradientRaster raster;
+    if (browser_raster_linear_gradient(layer, current_clip(), gradient, raster))
+        blit_image(static_cast<HDLE>(hdc), raster.image, raster.bounds, raster.bounds);
 }
 
 void BrowserContainer::draw_radial_gradient(litehtml::uint_ptr hdc,
                                             const litehtml::background_layer &layer,
                                             const litehtml::background_layer::radial_gradient &gradient)
 {
-    if (!gradient.color_points.empty()) {
-        draw_solid_fill(hdc, layer, gradient.color_points.front().color);
-    }
+    BrowserGradientRaster raster;
+    if (browser_raster_radial_gradient(layer, current_clip(), gradient, raster))
+        blit_image(static_cast<HDLE>(hdc), raster.image, raster.bounds, raster.bounds);
 }
 
 void BrowserContainer::draw_conic_gradient(litehtml::uint_ptr hdc,
                                            const litehtml::background_layer &layer,
                                            const litehtml::background_layer::conic_gradient &gradient)
 {
-    if (!gradient.color_points.empty()) {
-        draw_solid_fill(hdc, layer, gradient.color_points.front().color);
-    }
+    BrowserGradientRaster raster;
+    if (browser_raster_conic_gradient(layer, current_clip(), gradient, raster))
+        blit_image(static_cast<HDLE>(hdc), raster.image, raster.bounds, raster.bounds);
 }
 
 void BrowserContainer::draw_borders(litehtml::uint_ptr hdc,
@@ -3213,9 +3214,17 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         window_height_ = std::max(1, static_cast<int>(lData));
         if (document_) {
             container_.set_viewport(content_width(), content_height());
-            document_->render(static_cast<float>(content_width()));
-            page_text_.clear(); text_runs_.clear();
-            collect_text(document_->root()); update_find_matches();
+            // Viewport lengths and math expressions were resolved when styles
+            // were computed. Rebuild the render tree from the same DOM so they
+            // update even if no media-query breakpoint changes.
+            if (!prepared_html_.empty()) rebuild_resource_document(true);
+            else
+            {
+                document_->media_changed();
+                document_->render(static_cast<float>(content_width()));
+                page_text_.clear(); text_runs_.clear();
+                collect_text(document_->root()); update_find_matches();
+            }
         } else if (!page_text_.empty()) {
             text_lines_ = wrap_text_for_width(page_text_, std::max(120, content_width() - 24));
             text_content_height_ = static_cast<int>(text_lines_.size()) * BROWSER_TEXT_LINE_HEIGHT + 24;

@@ -567,7 +567,7 @@ namespace litehtml
 		clear_both
 	};
 
-#define  css_units_strings	"none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch"
+#define  css_units_strings	"none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;svw;svh;lvw;lvh;dvw;dvh"
 
 	enum css_units : byte // see css_length
 	{
@@ -587,6 +587,13 @@ namespace litehtml
 		css_units_vmax,
 		css_units_rem,
 		css_units_ch,
+		css_units_svw,
+		css_units_svh,
+		css_units_lvw,
+		css_units_lvh,
+		css_units_dvw,
+		css_units_dvh,
+		css_units_math, // internal expression; not a valid dimensional unit
 	};
 
 #define  background_attachment_strings	"scroll;fixed"

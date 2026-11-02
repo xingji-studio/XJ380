@@ -352,9 +352,11 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
 			font_size = sz.calc_percent(parent_sz);
 		} else
 		{
-			font_metrics fm;
-			fm.x_height = fm.font_size = parent_sz;
-			font_size = doc->to_pixels(sz, fm, 0);
+			font_metrics fm = el_parent ? el_parent->css().get_font_metrics() : font_metrics{};
+			fm.x_height = el_parent ? fm.x_height : parent_sz / 2;
+			fm.ch_width = el_parent ? fm.ch_width : parent_sz / 2;
+			fm.font_size = parent_sz;
+			font_size = doc->to_pixels(sz, fm, parent_sz);
 		}
 	}
 

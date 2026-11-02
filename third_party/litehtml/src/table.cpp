@@ -1,4 +1,5 @@
 #include "html.h"
+#include <cmath>
 #include "table.h"
 #include "element.h"
 #include "render_item.h"
@@ -349,26 +350,27 @@ litehtml::pixel_t litehtml::table_grid::calc_table_width(pixel_t block_width, bo
 	} else
 	{
 		pixel_t fixed_width = 0;
-		float percent = 0;
+		double percent_width = 0;
 		for(int col = 0; col < m_cols_count; col++)
 		{
 			if(!m_columns[col].css_width.is_predefined() && m_columns[col].css_width.units() == css_units_percentage)
 			{
-				percent += m_columns[col].css_width.val();
+				const double used_width = m_columns[col].css_width.calc_percent(block_width);
+				if (std::isfinite(used_width)) percent_width += std::max(0.0, used_width);
 			} else
 			{
 				fixed_width += m_columns[col].width;
 			}
 		}
-		auto scale = (float) (100.0 / percent);
+		const double available = std::max(0.0, double(block_width - fixed_width));
+		const double scale = percent_width > 0 ? available / percent_width : 0;
 		cur_width = 0;
 		for(int col = 0; col < m_cols_count; col++)
 		{
 			if(!m_columns[col].css_width.is_predefined() && m_columns[col].css_width.units() == css_units_percentage)
 			{
-				css_length w;
-				w.set_value(m_columns[col].css_width.val() * scale, css_units_percentage);
-				m_columns[col].width = w.calc_percent(block_width - fixed_width);
+				const double used_width = m_columns[col].css_width.calc_percent(block_width);
+				m_columns[col].width = std::isfinite(used_width) ? pixel_t(std::max(0.0, used_width) * scale) : 0;
 				if(m_columns[col].width < m_columns[col].min_width)
 				{
 					m_columns[col].width = m_columns[col].min_width;

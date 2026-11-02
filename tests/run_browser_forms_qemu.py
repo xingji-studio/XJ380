@@ -77,6 +77,25 @@ class SearchPeer(http.server.BaseHTTPRequestHandler):
             body = "<!doctype html><html><body><h1>Article opened</h1><p>Search result content.</p></body></html>"
         elif parsed.path == "/js":
             body = javascript_search_page()
+        elif parsed.path == "/css-paint":
+            body = '''<!doctype html><html><head><style>
+html,body{margin:0;min-height:480px;background:#0000ff}
+div{position:absolute;height:80px;width:320px}
+#paint-linear{left:32px;top:32px;background:linear-gradient(90deg in srgb,#ff0000,#0000ff)}
+#paint-alpha{left:32px;top:136px;background:linear-gradient(90deg,rgba(255,0,0,0),#ff0000)}
+#paint-radial{left:400px;top:32px;width:120px;height:120px;background:radial-gradient(in srgb circle at center,#ff0000,#0000ff)}
+#paint-conic{left:560px;top:32px;width:120px;height:120px;background:conic-gradient(from 0deg,#ff0000 0deg,#0000ff 180deg,#ff0000 360deg)}
+#paint-diagonal{left:32px;top:248px;width:120px;height:120px;background:linear-gradient(45deg in srgb,#ff0000,#0000ff)}
+#paint-ellipse{left:184px;top:248px;width:240px;height:120px;background:radial-gradient(in srgb ellipse 100px 40px at center,#ff0000,#0000ff)}
+#paint-large{left:456px;top:248px;width:120px;height:120px;background:linear-gradient(1e30deg,#ff0000,#0000ff)}
+#paint-reference{left:608px;top:248px;width:120px;height:120px;background:linear-gradient(120deg,#ff0000,#0000ff)}
+#paint-repeat-zero{left:32px;top:400px;width:160px;height:80px;background:repeating-linear-gradient(90deg,red 0px,white 0px,blue 0px)}
+#paint-repeat-tiny{left:224px;top:400px;width:160px;height:80px;background:repeating-linear-gradient(90deg,red 0px,white .1px,blue .2px)}
+#paint-repeat-negative{left:416px;top:400px;width:160px;height:80px;background:repeating-linear-gradient(90deg,red -8px,blue 0px)}
+</style></head><body><div id="paint-linear"></div><div id="paint-alpha"></div>
+<div id="paint-radial"></div><div id="paint-conic"></div><div id="paint-diagonal"></div>
+<div id="paint-ellipse"></div><div id="paint-large"></div><div id="paint-reference"></div>
+<div id="paint-repeat-zero"></div><div id="paint-repeat-tiny"></div><div id="paint-repeat-negative"></div></body></html>'''
         elif parsed.path == "/js/math":
             body = '''<!doctype html><html><body><p id="math-status">waiting</p><p id="clock-status">waiting</p>
 <p id="idle-status">waiting</p><p id="extended-math-status">waiting</p><script>
@@ -218,11 +237,14 @@ def main():
     parser.add_argument("--live-relay", action="store_true", help="use the Windows CONNECT transport for live Baidu")
     parser.add_argument("--live-layout", action="store_true",
                         help="also require real XINGJI body layout and clicking Baidu's actual SVG next arrow")
+    parser.add_argument("--live-css", action="store_true",
+                        help="also require native gradient pixels and real XINGJI sizes, logical spacing and CTA separation")
     parser.add_argument("--require-live", action="store_true", help="fail unless real Baidu input, results and pagination all complete")
     parser.add_argument("--skip-build", action="store_true", help="use already built browser dependencies")
     parser.add_argument("--artifact-dir", type=Path, default=ROOT / "out/browser-verification/js",
                         help="copy the result, requests, logs and screenshots into this directory")
     args = parser.parse_args()
+    args.live_layout = args.live_layout or args.live_css
     args.live = args.live or args.live_relay or args.live_http or args.require_live or args.live_layout
     work = Path(tempfile.mkdtemp(prefix="xj380-browser-forms-qemu-"))
     print("Browser forms QEMU workspace:", work, flush=True)
@@ -253,6 +275,7 @@ def main():
         defines = [f"-DBROWSER_FORMS_PORT={server.server_port}"] + (["-DBROWSER_FORMS_LIVE=1"] if args.live else [])
         if args.live_http: defines += ["-DBROWSER_FORMS_LIVE_HTTP=1"]
         if args.live_layout: defines += ["-DBROWSER_FORMS_LIVE_LAYOUT=1"]
+        if args.live_css: defines += ["-DBROWSER_FORMS_LIVE_CSS=1"]
         run(*command, *defines, cwd=ROOT)
         command = ninja_command("out/browser.elf")
         command[command.index("-o") + 1] = str(work / "probe.elf")
@@ -301,6 +324,7 @@ def main():
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=output, text=True,
                                        cwd=ROOT, env={**os.environ, "TMPDIR": str(work)})
             start, entered, math_started, gc_started, oom_started, microtask_started = time.monotonic(), False, None, None, None, None
+            css_paint_started = None
             try:
                 while process.poll() is None and time.monotonic() - start < (600 if args.live else 240):
                     content = serial.read_text(errors="replace") if serial.exists() else ""
@@ -343,6 +367,10 @@ def main():
                         if microtask_started is None:
                             microtask_started = time.monotonic()
                         assert time.monotonic() - microtask_started < 15, "Native JavaScript microtasks did not finish within 15 seconds"
+                    if "BROWSER_FORMS CSS PAINT begin" in content and "BROWSER_FORMS CSS PAINT end" not in content:
+                        if css_paint_started is None:
+                            css_paint_started = time.monotonic()
+                        assert time.monotonic() - css_paint_started < 30, "Native CSS gradient painting did not finish within 30 seconds"
                     if not entered and time.monotonic() - start > 8:
                         process.stdin.write("sendkey ret\n"); process.stdin.flush(); entered = True
                     for line in content.splitlines():
@@ -372,6 +400,10 @@ def main():
                     "BROWSER_FORMS XINGJI complete", "BROWSER_FORMS LIVE svg-next-visible",
                     "BROWSER_FORMS LIVE svg-next-clicked"))
                 assert not args.live_layout or layout_complete, "XINGJI body or SVG next-arrow checks did not complete"
+                css_complete = all(marker in content for marker in (
+                    "BROWSER_FORMS CSS fixture-complete", "BROWSER_FORMS CSS geometry-complete",
+                    "BROWSER_FORMS CSS hero-pixels-complete"))
+                assert not args.live_css or css_complete, "Native gradient pixels or XINGJI CSS geometry checks did not complete"
                 assert not args.require_live or live_complete, "Real Baidu interaction did not complete; see live_baidu.observations"
                 result["result"] = "PASS"
             finally:
@@ -406,6 +438,8 @@ def main():
                 if "BROWSER_FORMS LIVE " in line]
         xingji = [line.split("BROWSER_FORMS XINGJI ", 1)[1] for line in content.splitlines()
                   if "BROWSER_FORMS XINGJI " in line]
+        css = [line.split("BROWSER_FORMS CSS ", 1)[1] for line in content.splitlines()
+               if "BROWSER_FORMS CSS " in line]
         svg_visible = any(line.startswith("svg-next-visible ") for line in live)
         svg_clicked = "svg-next-clicked" in live
         layout_complete = "complete" in xingji and svg_visible and svg_clicked
@@ -423,7 +457,12 @@ def main():
                                            "svg_next_visible": svg_visible, "svg_next_clicked": svg_clicked,
                                            "successful_server_pagination": any(line.startswith("pagination-opened ")
                                                                                for line in live),
-                                           "xingji_observations": xingji})
+                                           "xingji_observations": xingji},
+                      css_verification={"requested": args.live_css,
+                                        "feature_result": ("PASS" if all(marker in css for marker in (
+                                            "fixture-complete", "geometry-complete", "hero-pixels-complete"))
+                                                           else "FAIL") if args.live_css else "not-requested",
+                                        "observations": css})
         (work / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         args.artifact_dir.mkdir(parents=True, exist_ok=True)
         for source in work.iterdir():

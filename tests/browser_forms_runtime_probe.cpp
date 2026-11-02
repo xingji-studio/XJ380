@@ -8,6 +8,7 @@
 #include "../user/xapi/heap_bins.h"
 #include <litehtml.h>
 #include <litehtml/url.h>
+#include <litehtml/render_item.h>
 #include "../include/xapi_json.h"
 #include <algorithm>
 #include <cctype>
@@ -623,6 +624,247 @@ bool xingji_check(const char *name, bool ok)
     return ok;
 }
 
+#ifdef BROWSER_FORMS_LIVE_CSS
+bool css_check(const char *name, bool ok)
+{
+    char message[240];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS CSS check-%s %s\n", ok ? "pass" : "fail", name);
+    xapi_OutputSerial(message);
+    return ok;
+}
+
+bool near_value(float actual, float expected, float tolerance = 1)
+{
+    return actual >= expected - tolerance && actual <= expected + tolerance;
+}
+
+int css_hundredths(float value)
+{
+    return static_cast<int>(value * 100 + (value < 0 ? -.5f : .5f));
+}
+
+litehtml::position native_border_box(const litehtml::element::ptr &node)
+{
+    if (!node) return {};
+    const auto render = node->get_render_item();
+    litehtml::position::vector boxes;
+    if (render) render->get_rendering_boxes(boxes);
+    if (boxes.empty()) return node->get_placement();
+    auto result = boxes.front();
+    for (const auto &box : boxes)
+    {
+        const float right = std::max(result.right(), box.right()), bottom = std::max(result.bottom(), box.bottom());
+        result.x = std::min(result.x, box.x);
+        result.y = std::min(result.y, box.y);
+        result.width = right - result.x;
+        result.height = bottom - result.y;
+    }
+    return result;
+}
+
+void css_geometry_log(BrowserApp &app, const char *selector)
+{
+    const auto node = element(app, selector);
+    if (!node) return;
+    const auto box = native_border_box(node), content = node->get_placement();
+    const auto &pad = node->css().get_padding();
+    char message[640];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS CSS geometry selector=%s units=1/100px border100=%d,%d,%d,%d content100=%d,%d,%d,%d padding100=%d,%d,%d,%d font100=%d min-height100=%d\n",
+                  selector, css_hundredths(box.x), css_hundredths(box.y), css_hundredths(box.width), css_hundredths(box.height),
+                  css_hundredths(content.x), css_hundredths(content.y), css_hundredths(content.width), css_hundredths(content.height),
+                  css_hundredths(pad.top.calc_percent(app.content_width())), css_hundredths(pad.right.calc_percent(app.content_width())),
+                  css_hundredths(pad.bottom.calc_percent(app.content_width())), css_hundredths(pad.left.calc_percent(app.content_width())),
+                  css_hundredths(node->css().get_font_size()),
+                  css_hundredths(node->css().get_min_height().calc_percent(app.content_height())));
+    xapi_OutputSerial(message);
+}
+
+XCOLORA native_page_pixel(BrowserApp &app, int x, int y)
+{
+    XCOLORA pixel {};
+    xapi_ReadBufferA(app.window_, app.content_x() + x, app.content_y() + y - app.scroll_y_, 1, 1, &pixel);
+    return pixel;
+}
+
+bool pixel_near(const XCOLORA &pixel, int red, int green, int blue, int tolerance = 15)
+{
+    return near_value(pixel.Red, red, tolerance) && near_value(pixel.Green, green, tolerance) &&
+        near_value(pixel.Blue, blue, tolerance);
+}
+
+XCOLORA fixture_pixel(BrowserApp &app, const char *selector, float x, float y)
+{
+    const auto node = element(app, selector);
+    if (!node) return {};
+    const auto box = node->get_placement();
+    const int document_x = static_cast<int>(box.x + box.width * x), document_y = static_cast<int>(box.y + box.height * y);
+    const auto pixel = native_page_pixel(app, document_x, document_y);
+    char message[240];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS CSS pixel selector=%s doc-at=%d,%d rgba=%u,%u,%u,%u\n",
+                  selector, document_x, document_y, pixel.Red, pixel.Green, pixel.Blue, pixel.Alpha);
+    xapi_OutputSerial(message);
+    return pixel;
+}
+
+void local_css_paint_probe(BrowserApp &app)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS PAINT begin\n"));
+    load(app, origin() + "/css-paint");
+    const bool dom = element(app, "#paint-linear") && element(app, "#paint-alpha") &&
+        element(app, "#paint-radial") && element(app, "#paint-conic");
+    check("css-gradient-fixture-dom", dom);
+    if (!dom)
+    {
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS PAINT end\n"));
+        return;
+    }
+    const bool linear = pixel_near(fixture_pixel(app, "#paint-linear", .25f, .5f), 191, 0, 64) &&
+        pixel_near(fixture_pixel(app, "#paint-linear", .75f, .5f), 64, 0, 191);
+    const bool alpha = pixel_near(fixture_pixel(app, "#paint-alpha", .25f, .5f), 64, 0, 191) &&
+        pixel_near(fixture_pixel(app, "#paint-alpha", .75f, .5f), 191, 0, 64);
+    const bool radial = pixel_near(fixture_pixel(app, "#paint-radial", .5f, .5f), 255, 0, 0, 20) &&
+        pixel_near(fixture_pixel(app, "#paint-radial", .05f, .05f), 26, 0, 229, 25);
+    const bool conic = pixel_near(fixture_pixel(app, "#paint-conic", .5f, .07f), 255, 0, 0, 20) &&
+        pixel_near(fixture_pixel(app, "#paint-conic", .5f, .93f), 0, 0, 255, 20);
+    const bool diagonal = pixel_near(fixture_pixel(app, "#paint-diagonal", .1f, .9f), 229, 0, 26, 20) &&
+        pixel_near(fixture_pixel(app, "#paint-diagonal", .9f, .1f), 26, 0, 229, 20);
+    const bool ellipse = pixel_near(fixture_pixel(app, "#paint-ellipse", .5f, .5f), 255, 0, 0, 20) &&
+        pixel_near(fixture_pixel(app, "#paint-ellipse", .5f, .25f), 64, 0, 191, 20) &&
+        pixel_near(fixture_pixel(app, "#paint-ellipse", .8125f, .5f), 64, 0, 191, 20);
+    // The existing angle representation is float: the finite 1e30f value
+    // normalizes to 120 degrees. Exercise the actual preprocessing TU math,
+    // then compare independently painted pixels with the ordinary CSS angle.
+    const auto large_a = fixture_pixel(app, "#paint-large", .1f, .1f);
+    const auto large_b = fixture_pixel(app, "#paint-large", .9f, .9f);
+    const auto reference_a = fixture_pixel(app, "#paint-reference", .1f, .1f);
+    const auto reference_b = fixture_pixel(app, "#paint-reference", .9f, .9f);
+    const bool large = pixel_near(large_a, reference_a.Red, reference_a.Green, reference_a.Blue, 5) &&
+        pixel_near(large_b, reference_b.Red, reference_b.Green, reference_b.Blue, 5) &&
+        large_a.Red > large_b.Red + 80 && large_b.Blue > large_a.Blue + 80;
+    const bool repeat_zero = pixel_near(fixture_pixel(app, "#paint-repeat-zero", .25f, .5f), 191, 128, 191, 5) &&
+        pixel_near(fixture_pixel(app, "#paint-repeat-zero", .75f, .5f), 191, 128, 191, 5);
+    const bool repeat_tiny = pixel_near(fixture_pixel(app, "#paint-repeat-tiny", .25f, .5f), 191, 128, 191, 5) &&
+        pixel_near(fixture_pixel(app, "#paint-repeat-tiny", .75f, .5f), 191, 128, 191, 5);
+    const auto negative_a = fixture_pixel(app, "#paint-repeat-negative", .0125f, .5f);
+    const auto negative_b = fixture_pixel(app, "#paint-repeat-negative", .0375f, .5f);
+    const auto negative_a_again = fixture_pixel(app, "#paint-repeat-negative", .0625f, .5f);
+    const auto negative_b_again = fixture_pixel(app, "#paint-repeat-negative", .0875f, .5f);
+    const bool repeat_negative = pixel_near(negative_a, negative_a_again.Red, negative_a_again.Green, negative_a_again.Blue, 5) &&
+        pixel_near(negative_b, negative_b_again.Red, negative_b_again.Green, negative_b_again.Blue, 5) &&
+        negative_a.Red > negative_b.Red + 80 && negative_b.Blue > negative_a.Blue + 80;
+    check("css-linear-gradient-native-pixels", linear);
+    check("css-alpha-gradient-native-source-over", alpha);
+    check("css-radial-gradient-native-pixels", radial);
+    check("css-conic-gradient-native-pixels", conic);
+    check("css-diagonal-gradient-native-pixels", diagonal);
+    check("css-elliptical-gradient-native-pixels", ellipse);
+    check("css-large-finite-angle-native-pixels", large);
+    check("css-zero-period-gradient-native-average", repeat_zero);
+    check("css-subpixel-period-gradient-native-average", repeat_tiny);
+    check("css-negative-stop-gradient-native-repeat", repeat_negative);
+    snapshot(app, "css-gradient-fixture");
+    if (linear && alpha && radial && conic && diagonal && ellipse && large && repeat_zero && repeat_tiny && repeat_negative)
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS fixture-complete\n"));
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS PAINT end\n"));
+}
+
+void xingji_css_probe(BrowserApp &app)
+{
+    for (const char *selector : {".home-hero", ".home-hero__content", "#home-title", ".home-hero .home-actions",
+             ".home-hero .home-button--primary", ".home-hero__bottom", ".home-hero__explore", ".home-hero__caption",
+             ".site-footer", ".site-footer__content", ".site-footer__brand", ".site-footer__bottom"})
+        css_geometry_log(app, selector);
+    const auto hero = element(app, ".home-hero"), content = element(app, ".home-hero__content");
+    const auto title = element(app, "#home-title"), explore = element(app, ".home-hero__explore");
+    const auto caption = element(app, ".home-hero__caption"), footer = element(app, ".site-footer");
+    const auto footer_content = element(app, ".site-footer__content"), brand = element(app, ".site-footer__brand");
+    const float inline_padding = std::clamp(app.content_width() * .06f, 24.f, 112.f);
+    bool lengths = false, spacing = false, separated = false, footer_spacing = false;
+    if (hero && title)
+        lengths = near_value(hero->css().get_min_height().calc_percent(app.content_height()), app.content_height() - 64) &&
+            native_border_box(hero).height >= app.content_height() - 65 &&
+            near_value(title->css().get_font_size(), std::clamp(app.content_width() * .041f, 40.f, 66.f));
+    if (content && title)
+    {
+        const auto &pad = content->css().get_padding();
+        spacing = near_value(pad.left.calc_percent(app.content_width()), inline_padding) &&
+            near_value(pad.right.calc_percent(app.content_width()), inline_padding) &&
+            near_value(pad.top.calc_percent(app.content_width()), 96) && near_value(pad.bottom.calc_percent(app.content_width()), 136) &&
+            title->get_placement().x >= inline_padding - 2;
+    }
+    if (explore && caption && browser_form_visible(explore) && browser_form_visible(caption))
+    {
+        const auto explore_box = native_border_box(explore), caption_box = native_border_box(caption);
+        const auto buttons = app.document_->root()->select_all(".home-hero .home-button");
+        separated = buttons.size() >= 2 && !explore_box.does_intersect(&caption_box);
+        for (const auto &button : buttons)
+        {
+            const auto box = native_border_box(button);
+            separated = separated && browser_form_visible(button) && box.width > 0 && box.height > 0 &&
+                !box.does_intersect(&explore_box) && !box.does_intersect(&caption_box);
+        }
+    }
+    if (footer && footer_content && brand)
+    {
+        const auto &pad = footer_content->css().get_padding();
+        footer_spacing = near_value(pad.left.calc_percent(app.content_width()), inline_padding) &&
+            near_value(pad.right.calc_percent(app.content_width()), inline_padding) &&
+            near_value(pad.top.calc_percent(app.content_width()), 56) && near_value(pad.bottom.calc_percent(app.content_width()), 28) &&
+            native_border_box(brand).x >= inline_padding - 2 &&
+            native_border_box(brand).y - native_border_box(footer).y >= 54;
+    }
+    css_check("real-hero-calc-and-title-clamp", lengths);
+    css_check("real-hero-logical-padding", spacing);
+    css_check("real-cta-explore-caption-do-not-overlap", separated);
+    css_check("real-footer-logical-padding", footer_spacing);
+    if (lengths && spacing && separated && footer_spacing)
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS geometry-complete\n"));
+    app.scroll_y_ = 0;
+    app.invalidate_content();
+    app.render();
+    std::set<unsigned> colors;
+    int minimum = 255, maximum = 0;
+    if (hero)
+    {
+        const auto box = native_border_box(hero);
+        const int top = std::max(90, static_cast<int>(box.y + 50));
+        const int bottom = std::min(app.content_height() - 70, static_cast<int>(box.y + box.height * .65f));
+        for (int row = 0; row < 5 && bottom > top; ++row)
+            for (int column = 0; column < 5; ++column)
+            {
+                const int x = app.content_width() * (76 + column * 4) / 100;
+                const int y = top + (bottom - top) * row / 4;
+                const auto pixel = native_page_pixel(app, x, y);
+                colors.insert((unsigned(pixel.Red / 8) << 10) | (unsigned(pixel.Green / 8) << 5) | unsigned(pixel.Blue / 8));
+                minimum = std::min(minimum, int(std::min({pixel.Red, pixel.Green, pixel.Blue})));
+                maximum = std::max(maximum, int(std::max({pixel.Red, pixel.Green, pixel.Blue})));
+            }
+    }
+    char pixels[240];
+    std::snprintf(pixels, sizeof(pixels), "BROWSER_FORMS CSS hero-pixels colors=%u min=%d max=%d\n",
+                  static_cast<unsigned>(colors.size()), minimum, maximum);
+    xapi_OutputSerial(pixels);
+    if (css_check("real-hero-background-is-not-solid-first-stop", colors.size() >= 4 && maximum - minimum >= 30))
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS CSS hero-pixels-complete\n"));
+    snapshot(app, "xingji-css-hero");
+    if (hero)
+    {
+        app.scroll_y_ = std::max(0, static_cast<int>(native_border_box(hero).bottom()) - app.content_height() + 30);
+        app.clamp_scroll();
+        app.invalidate_content();
+        snapshot(app, "xingji-css-cta");
+    }
+    if (footer)
+    {
+        app.scroll_y_ = std::max(0, static_cast<int>(native_border_box(footer).y) - 90);
+        app.clamp_scroll();
+        app.invalidate_content();
+        snapshot(app, "xingji-css-footer");
+    }
+}
+#endif
+
 bool xingji_body_text(BrowserApp &app, const char *selector, const char *expected, const char *screenshot)
 {
     const auto node = element(app, selector);
@@ -708,6 +950,9 @@ void xingji_body_probe(BrowserApp &app)
     snapshot(app, "xingji-home-top");
     if (!loaded) return;
     live_resource_diagnostics(app);
+#ifdef BROWSER_FORMS_LIVE_CSS
+    xingji_css_probe(app);
+#endif
     // SSR headings and prose must have native text layout. A loaded URL, a
     // logo or a DOM string by itself cannot establish that the body is drawn.
     const bool title = xingji_body_text(app, "#home-title", "XJ380 现在开源", "xingji-hero-title");
@@ -904,6 +1149,9 @@ extern "C" int browser_forms_probe(int, char **, char **)
         local_probe(app);
         local_script_probe(app);
         native_math_probe(app);
+#ifdef BROWSER_FORMS_LIVE_CSS
+        local_css_paint_probe(app);
+#endif
         char local_message[128];
         std::snprintf(local_message, sizeof(local_message), "BROWSER_FORMS LOCAL COMPLETE failures=%u\n", failures);
         xapi_OutputSerial(local_message);

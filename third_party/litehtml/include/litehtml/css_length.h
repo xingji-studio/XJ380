@@ -3,9 +3,13 @@
 
 #include "types.h"
 #include "css_tokenizer.h"
+#include <functional>
+#include <memory>
 
 namespace litehtml
 {
+	struct css_math_expression;
+
 	// from_token options (flags)
 	enum {
 		f_length     = 1, // <length> (includes unitless zero)
@@ -27,6 +31,8 @@ namespace litehtml
 		};
 		css_units	m_units;
 		bool		m_is_predefined;
+		std::shared_ptr<const css_math_expression> m_expression;
+		int m_math_options = 0;
 	public:
 		css_length();
 		css_length(float val, css_units units = css_units_px);
@@ -42,6 +48,14 @@ namespace litehtml
 		pixel_t		calc_percent(pixel_t width) const;
 		bool		from_token(const css_token& token, int options, const string& predefined_keywords = "");
 		string		to_string() const;
+
+		// Unit conversion happens at computed-value time; percentages remain in
+		// the expression until calc_percent receives the actual containing size.
+		using unit_converter = std::function<pixel_t(float, css_units)>;
+		bool is_expression() const { return bool(m_expression); }
+		bool has_percentage() const;
+		pixel_t evaluate(pixel_t percentage_base, const unit_converter& converter) const;
+		void resolve_units(const unit_converter& converter);
 	};
 
 	using length_vector = vector<css_length>;
@@ -65,6 +79,8 @@ namespace litehtml
 
 	inline css_length&	css_length::operator=(float val)
 	{
+		m_expression.reset();
+		m_math_options = 0;
 		m_value = val;
 		m_units = css_units_px;
 		m_is_predefined = false;
@@ -78,6 +94,8 @@ namespace litehtml
 
 	inline void css_length::predef(int val)		
 	{ 
+		m_expression.reset();
+		m_math_options = 0;
 		m_predef		= val; 
 		m_is_predefined = true;	
 	}
@@ -93,6 +111,8 @@ namespace litehtml
 
 	inline void css_length::set_value(float val, css_units units)
 	{ 
+		m_expression.reset();
+		m_math_options = 0;
 		m_value			= val; 
 		m_is_predefined = false;	
 		m_units			= units;
@@ -114,17 +134,9 @@ namespace litehtml
 
 	inline pixel_t css_length::calc_percent(pixel_t width) const
 	{
-		if(!is_predefined())
-		{
-			if(units() == css_units_percentage)
-			{
-				return (pixel_t) (width * m_value / 100.0);
-			} else
-			{
-				return (pixel_t) val();
-			}
-		}
-		return 0;
+		if (m_expression) return evaluate(width, {});
+		if (is_predefined()) return 0;
+		return units() == css_units_percentage ? width * m_value / 100.0f : val();
 	}
 }
 

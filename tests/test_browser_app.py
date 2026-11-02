@@ -20,6 +20,7 @@ class BrowserAppTests(unittest.TestCase):
             command += sanitizer_flags() + include_flags()
             command += [str(ROOT / "tests/browser_app_harness.cpp"),
                         str(ROOT / "user/browser/browser_inline_svg.cpp"), *(str(path) for path in objects)]
+            command += [str(ROOT / "user/browser/browser_gradients.cpp")]
             command += parser_link_flags() + ["-Wl,--gc-sections", "-o", str(executable)]
             build = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

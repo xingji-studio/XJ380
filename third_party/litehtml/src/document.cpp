@@ -580,6 +580,13 @@ pixel_t document::to_pixels( const css_length& val, const font_metrics& metrics,
 	{
 		return 0;
 	}
+	if (val.is_expression())
+	{
+		return val.evaluate(size, [&](float number, css_units unit)
+		{
+			return to_pixels(css_length(number, unit), metrics, size);
+		});
+	}
 	pixel_t ret;
 	switch(val.units())
 	{
@@ -607,9 +614,15 @@ pixel_t document::to_pixels( const css_length& val, const font_metrics& metrics,
 		ret = m_container->pt_to_px(val.val() * 72 / 2.54f / 10);
 		break;
 
+	case css_units_svw:
+	case css_units_lvw:
+	case css_units_dvw:
 	case css_units_vw:
 		ret = (pixel_t) (m_media.width * val.val() / 100.0);
 		break;
+	case css_units_svh:
+	case css_units_lvh:
+	case css_units_dvh:
 	case css_units_vh:
 		ret = (pixel_t) (m_media.height * val.val() / 100.0);
 		break;
@@ -639,6 +652,14 @@ void document::cvt_units( css_length& val, const font_metrics& metrics, pixel_t 
 {
 	if(val.is_predefined())
 	{
+		return;
+	}
+	if (val.is_expression())
+	{
+		val.resolve_units([&](float number, css_units unit)
+		{
+			return to_pixels(css_length(number, unit), metrics, size);
+		});
 		return;
 	}
 	if(val.units() != css_units_percentage)
