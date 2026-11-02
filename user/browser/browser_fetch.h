@@ -90,6 +90,8 @@ inline std::string browser_fetch_error_message(long long code, unsigned int tls_
 
 // Advances on cookie changes and expiry, for invalidating URL-only caches.
 unsigned long long browser_cookie_generation();
+std::string browser_document_cookie(const std::string &url);
+void browser_set_document_cookie(const std::string &url, const std::string &value);
 
 BrowserFetchResult browser_fetch_url(const std::string &input_url,
                                      const BrowserFetchOptions &options = BrowserFetchOptions());

@@ -72,6 +72,7 @@ static const std::string &browser_master_css()
 litehtml::element::ptr BrowserContainer::create_element(const char *tag, const litehtml::string_map &,
                                                        const std::shared_ptr<litehtml::document> &document)
 {
+    if (std::strcmp(tag, "svg") == 0) return std::make_shared<BrowserInlineSvgElement>(document);
     if (std::strcmp(tag, "input") == 0 || std::strcmp(tag, "textarea") == 0 ||
         std::strcmp(tag, "select") == 0 || std::strcmp(tag, "button") == 0)
         return std::make_shared<BrowserFormElement>(document, app_);
@@ -83,6 +84,22 @@ void BrowserApp::save_history_state()
     if (loading_ || history_index_ < 0 || history_index_ >= static_cast<int>(history_.size())) return;
     history_states_.resize(history_.size());
     history_states_[history_index_] = {forms_.save_state(), scroll_y_};
+}
+
+static void browser_preserve_form_defaults(const std::vector<browser_forms::Control> &previous,
+                                           browser_forms::Model &current)
+{
+    for (auto &control : current.controls)
+        for (const auto &old : previous)
+            if (old.element == control.element)
+            {
+                control.default_value = old.default_value;
+                control.default_checked = old.default_checked;
+                for (auto &option : control.options)
+                    for (const auto &old_option : old.options)
+                        if (old_option.element == option.element) option.default_selected = old_option.default_selected;
+                break;
+            }
 }
 
 static bool browser_form_visible(litehtml::element::const_ptr element)
@@ -98,7 +115,10 @@ void BrowserApp::focus_form(int index, bool select_all)
 {
     if (index < 0 || index >= static_cast<int>(forms_.controls.size()) ||
         !forms_.controls[index].focusable() || !browser_form_visible(forms_.controls[index].element)) return;
+    const auto previous = input_mode_ == BrowserInputMode::Page && focused_form_ >= 0 &&
+        focused_form_ < static_cast<int>(forms_.controls.size()) ? forms_.controls[focused_form_].element : nullptr;
     auto &control = forms_.controls[index];
+    const auto target = control.element;
     focused_form_ = index;
     input_mode_ = BrowserInputMode::Page;
     page_len_ = std::min(control.value.size(), sizeof(page_input_) - 1);
@@ -115,6 +135,11 @@ void BrowserApp::focus_form(int index, bool select_all)
     clamp_scroll();
     invalidate_content();
     update_ime_context();
+    if (previous != target)
+    {
+        if (previous) { dispatch_script(previous, "change"); dispatch_script(previous, "blur"); }
+        dispatch_script(target, "focus");
+    }
 }
 
 void BrowserApp::tab_form(int direction)
@@ -135,10 +160,20 @@ void BrowserApp::tab_form(int direction)
     focus_form(order[(start + direction + static_cast<int>(order.size())) % order.size()]);
 }
 
-void BrowserApp::submit_form(int index)
+void BrowserApp::submit_form(int index, bool dispatch_event)
 {
+    if (index < 0 || index >= static_cast<int>(forms_.controls.size())) return;
+    const auto target = forms_.controls[index].element, form = forms_.controls[index].form;
+    if (dispatch_event && form && dispatch_script(form, "submit")) return;
+    const auto updated = forms_.index_of(target);
+    if (updated >= forms_.controls.size()) return;
+    index = static_cast<int>(updated);
     const auto submission = forms_.submit(index, current_url_, base_url_);
-    if (submission.ok) request_navigation(submission.url);
+    if (submission.ok)
+    {
+        if (processing_scripts_ || loading_) { script_navigation_ = submission.url; script_replace_ = false; }
+        else request_navigation(submission.url);
+    }
     else
     {
         network_notice_ = submission.error;
@@ -151,11 +186,19 @@ void BrowserApp::activate_form(int index)
 {
     using browser_forms::Kind;
     if (index < 0 || index >= static_cast<int>(forms_.controls.size())) return;
-    auto &control = forms_.controls[index];
-    if (control.disabled) return;
+    const auto target = forms_.controls[index].element;
+    if (forms_.controls[index].disabled) return;
     focus_form(index);
-    if (control.kind == Kind::Submit) { submit_form(index); return; }
+    if (load_pending_) return;
+    if (dispatch_script(target, "click")) return;
+    const auto updated = forms_.index_of(target);
+    if (updated >= forms_.controls.size()) return;
+    index = static_cast<int>(updated);
+    const auto kind = forms_.controls[index].kind;
+    if (kind == Kind::Submit) { submit_form(index); return; }
     forms_.activate(index);
+    if (kind == Kind::Checkbox || kind == Kind::Radio || kind == Kind::Select)
+    { dispatch_script(target, "input"); dispatch_script(target, "change"); }
     // Model activation handles checkboxes/radios/reset; refresh displayed value.
     invalidate_content();
 }

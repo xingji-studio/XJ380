@@ -138,7 +138,7 @@ class Jar
     {
         std::string name, value, host, path;
         std::uint64_t expires = 0, order = 0;
-        bool secure = false;
+        bool secure = false, http_only = false;
         SameSite same_site = SameSite::Lax;
     };
     std::vector<Cookie> cookies_;
@@ -158,7 +158,8 @@ public:
     std::uint64_t generation(std::uint64_t now) { expire(now); return generation_; }
 
     bool store(const std::string &url, const std::string &header, std::uint64_t now,
-               const std::string &site = {}, bool top_level = true, bool redirected_cross_site = false)
+               const std::string &site = {}, bool top_level = true, bool redirected_cross_site = false,
+               bool script_access = false)
     {
         const Url origin(url);
         if (!origin.valid || header.empty() || header.size() > 4096) return false;
@@ -190,6 +191,7 @@ public:
             const auto name = lower(trim(attribute.substr(0, separator)));
             const auto value = separator == std::string::npos ? std::string() : trim(attribute.substr(separator + 1));
             if (name == "secure") cookie.secure = true;
+            else if (name == "httponly") cookie.http_only = true;
             else if (name == "path" && !value.empty() && value.front() == '/')
             { cookie.path = value; path_attribute = true; }
             else if (name == "domain")
@@ -233,6 +235,7 @@ public:
         // cookies must not silently become immortal or revive expired state.
         if (!now && cookie.expires && !delete_cookie) return false;
         if (cookie.secure && !origin.secure) return false;
+        if (script_access && cookie.http_only) return false;
         if (cookie.same_site == SameSite::None && !cookie.secure) return false;
         if (cookie.name.compare(0, 9, "__Secure-") == 0 && (!cookie.secure || !origin.secure)) return false;
         if (cookie.name.compare(0, 7, "__Host-") == 0 &&
@@ -243,16 +246,17 @@ public:
         for (const auto &existing : cookies_)
             if (!origin.secure && existing.secure && existing.host == cookie.host && existing.name == cookie.name &&
                 (path_matches(existing.path, cookie.path) || path_matches(cookie.path, existing.path))) return false;
-        ++generation_;
         auto existing = std::find_if(cookies_.begin(), cookies_.end(), [&](const Cookie &item) {
             return item.host == cookie.host && item.name == cookie.name && item.path == cookie.path;
         });
         if (existing != cookies_.end())
         {
+            if (script_access && existing->http_only) return false;
             cookie.order = existing->order;
             cookies_.erase(existing);
         }
         else cookie.order = ++order_;
+        ++generation_;
         if (delete_cookie || (cookie.expires && cookie.expires <= now)) return true;
         while (cookies_.size() >= 128) cookies_.erase(cookies_.begin());
         std::size_t count = 0;
@@ -269,7 +273,7 @@ public:
     }
 
     std::string header(const std::string &url, const std::string &site, bool top_level, std::uint64_t now,
-                       bool redirected_cross_site = false)
+                       bool redirected_cross_site = false, bool script_access = false)
     {
         const Url target(url);
         if (!target.valid) return {};
@@ -278,6 +282,7 @@ public:
         std::vector<const Cookie *> matching;
         for (const auto &cookie : cookies_)
             if (cookie.host == target.host && (!cookie.secure || target.secure) &&
+                (!script_access || !cookie.http_only) &&
                 (!cookie.expires || now) &&
                 path_matches(target.path, cookie.path) &&
                 (same || cookie.same_site == SameSite::None || (top_level && cookie.same_site == SameSite::Lax)))

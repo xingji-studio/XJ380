@@ -18,6 +18,7 @@ namespace litehtml
 		el_text(const char* text, const document::ptr& doc);
 
 		void				get_text(string& text) const override;
+		void set_data(const char* text) override { m_text = text ? text : ""; m_transformed_text = m_text; }
 		void				compute_styles(bool recursive) override;
 		bool				is_text() const override { return true; }
 

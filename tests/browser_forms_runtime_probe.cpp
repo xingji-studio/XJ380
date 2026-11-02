@@ -5,6 +5,7 @@
 #include "browser_platform.h"
 #include "browser_events.h"
 #include "browser_parser_memory.h"
+#include "../user/xapi/heap_bins.h"
 #include <litehtml.h>
 #include <litehtml/url.h>
 #include "../include/xapi_json.h"
@@ -33,6 +34,7 @@
 
 static XImeContext last_form_ime {};
 extern "C" unsigned long long xapi_UserLogin(char *username, char *password);
+extern "C" int xapi_browser_heap_stats(xapi_heap::Statistics *) __attribute__((weak));
 extern "C" XImeResult __real_xapi_ImeSetContext(const XImeContext *context);
 extern "C" XImeResult __wrap_xapi_ImeSetContext(const XImeContext *context)
 {
@@ -44,6 +46,27 @@ namespace
 {
 unsigned int failures;
 const std::string query = "星际工作室 +&";
+
+void sample_heap(BrowserApp &app, const char *stage, bool force = false)
+{
+    static unsigned long long last = 0;
+    const auto now = browser_http_now_ms();
+    if (!force && now >= last && now - last < 5000) return;
+    last = now;
+    xapi_heap::Statistics native {};
+    const bool available = xapi_browser_heap_stats && xapi_browser_heap_stats(&native) == 0;
+    const auto vm = app.script_runtime_ ? app.script_runtime_->memory_statistics() : BrowserScriptMemoryStatistics {};
+    char message[640];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS HEAP stage=%s native=%u committed=%llu live=%llu peak=%llu allocations=%llu vm=%llu vm-peak=%llu vm-failures=%llu collections=%llu gc-before=%llu gc-after=%llu\n",
+                  stage, available, static_cast<unsigned long long>(native.committed_bytes),
+                  static_cast<unsigned long long>(native.live_bytes), static_cast<unsigned long long>(native.peak_live_bytes),
+                  static_cast<unsigned long long>(native.live_allocations),
+                  static_cast<unsigned long long>(vm.used), static_cast<unsigned long long>(vm.peak),
+                  static_cast<unsigned long long>(vm.allocation_failures), static_cast<unsigned long long>(vm.collections),
+                  static_cast<unsigned long long>(vm.last_collection_before), static_cast<unsigned long long>(vm.last_collection_after));
+    xapi_OutputSerial(message);
+}
 
 void check(const char *name, bool ok)
 {
@@ -60,26 +83,45 @@ std::string origin()
 
 void tick(BrowserApp &app)
 {
+    sample_heap(app, "tick");
     app.drain_messages();
-    if (app.load_pending_) app.load_current_url();
+    if (app.load_pending_)
+    {
+        sample_heap(app, "native-load-begin", true);
+        app.load_current_url();
+        sample_heap(app, "native-load-end", true);
+    }
     app.pump_resources();
     if (app.need_redraw_) app.render();
     xapi_Sleep(1);
 }
 
-void settle(BrowserApp &app)
+void settle(BrowserApp &app, bool record_local = true)
 {
     const auto begin = browser_http_now_ms();
-    while ((app.load_pending_ || app.resources_pending()) && browser_http_now_ms() - begin < 15000) tick(app);
+    const unsigned long long budget = record_local ? 15000 : 120000;
+    while ((app.load_pending_ || app.resources_pending() ||
+            (!record_local && app.script_runtime_ && !app.script_dom_ready_)) &&
+           browser_http_now_ms() - begin < budget) tick(app);
     app.drain_messages();
     if (app.need_redraw_) app.render();
-    check("navigation-settled", !app.loading_ && !app.load_pending_ && !app.resources_pending());
+    const bool settled = !app.loading_ && !app.load_pending_ && !app.resources_pending();
+    if (record_local) check("navigation-settled", settled);
+    else
+    {
+        char message[160];
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE %s\n",
+                      settled ? "navigation-settled" : "resource-wait-timeout");
+        xapi_OutputSerial(message);
+    }
 }
 
-void load(BrowserApp &app, const std::string &url)
+void load(BrowserApp &app, const std::string &url, bool record_local = true)
 {
+    sample_heap(app, "load-begin", true);
     app.navigate_to(url);
-    settle(app);
+    settle(app, record_local);
+    sample_heap(app, "load-end", true);
 }
 
 void snapshot(BrowserApp &app, const char *name)
@@ -103,31 +145,72 @@ std::string value(BrowserApp &app, const char *selector = "#kw")
     return control ? control->get_attr("value", "") : std::string();
 }
 
-bool click_element(BrowserApp &app, const litehtml::element::ptr &control)
+std::string text(BrowserApp &app, const char *selector)
+{
+    std::string result;
+    if (const auto node = element(app, selector)) node->get_text(result);
+    return result;
+}
+
+bool visible_click_box(const litehtml::element::ptr &control, litehtml::position &box)
 {
     if (!control) return false;
-    auto box = control->get_placement();
     // Inline anchors can have no box of their own; their laid out text is the
     // actual hit target and still routes through the anchor's normal event path.
-    std::vector<litehtml::element::ptr> pending(control->children().begin(), control->children().end());
-    while ((box.width <= 0 || box.height <= 0) && !pending.empty())
+    std::vector<litehtml::element::ptr> pending {control};
+    while (!pending.empty())
     {
         const auto node = pending.back();
         pending.pop_back();
-        box = node->get_placement();
+        if (browser_form_visible(node)) { box = node->get_placement(); return true; }
         pending.insert(pending.end(), node->children().begin(), node->children().end());
     }
-    if (box.width <= 0 || box.height <= 0) { check("control-has-visible-layout", false); return false; }
-    if (box.y < app.scroll_y_ || box.bottom() >= app.scroll_y_ + app.content_height())
+    return false;
+}
+
+bool click_element(BrowserApp &app, const litehtml::element::ptr &control, const char *before_click_snapshot = nullptr,
+                   const litehtml::element::ptr &geometry = nullptr)
+{
+    litehtml::position box;
+    if (!visible_click_box(geometry ? geometry : control, box))
     {
-        app.scroll_y_ = std::max(0, static_cast<int>(box.y) - 20);
+        check("control-has-visible-layout", false);
+        return false;
+    }
+    // The native resource notice overlays the top of the page; content_y()
+    // deliberately stays at the toolbar edge. Keep the actual hit point below
+    // that overlay instead of scrolling an anchor under its dismiss button.
+    const auto chrome = app.chrome_layout();
+    const int obscured_top = app.notice_visible() ? std::max(0, chrome.banner.bottom() - app.content_y()) + 16 : 0;
+    if (box.y < app.scroll_y_ + obscured_top || box.bottom() >= app.scroll_y_ + app.content_height())
+    {
+        const int center = std::max(obscured_top + 20,
+                                    (app.content_height() + obscured_top - static_cast<int>(box.height)) / 2);
+        app.scroll_y_ = std::max(0, static_cast<int>(box.y) - center);
         app.clamp_scroll();
         app.invalidate_content();
         app.render();
     }
-    const int x = app.content_x() + static_cast<int>(box.x + std::min(12.0f, box.width / 2));
+    const int x = app.content_x() + static_cast<int>(box.x + box.width / 2);
     const int y = app.content_y() + static_cast<int>(box.y + box.height / 2) - app.scroll_y_;
+    if (app.notice_visible() && app.chrome_layout().banner.contains(x, y))
+    {
+        check("test-click-target-unobscured-by-native-notice", false);
+        return false;
+    }
     app.enqueue_message(MSG_MOVE, x, y);
+    app.drain_messages();
+    auto hit = app.document_ ? app.document_->get_over_element() : nullptr;
+    const auto actual = hit;
+    while (hit && hit != control) hit = hit->parent();
+    char hit_message[480];
+    std::snprintf(hit_message, sizeof(hit_message),
+                  "BROWSER_FORMS CLICK x=%d y=%d intended=%s actual=%s matched=%u href=%s\n", x, y,
+                  control->get_tagName(), actual && actual->get_tagName() ? actual->get_tagName() : "none", bool(hit),
+                  shorten_url_for_log(control->get_attr("href", "")).c_str());
+    xapi_OutputSerial(hit_message);
+    if (!hit) { check("test-click-hit-intended-native-element", false); return false; }
+    if (before_click_snapshot) snapshot(app, before_click_snapshot);
     app.enqueue_message(MSG_LBUTTON, x, y);
     app.drain_messages();
     return true;
@@ -261,26 +344,414 @@ void local_probe(BrowserApp &app)
     check("parser-allocations-released", browser_parser_live_allocations() == 0);
 }
 
-#ifdef BROWSER_FORMS_LIVE
-void live_probe(BrowserApp &app)
+void local_script_probe(BrowserApp &app)
 {
+    load(app, origin() + "/js");
+    const auto input = element(app, "#js-kw");
+    check("javascript-created-form-and-input", input && element(app, "#js-form") &&
+          element(app, "#js-su") && browser_form_visible(input));
+    check("javascript-dom-content-loaded", text(app, "#js-ready") == "DOM ready");
+    if (!input || !browser_form_visible(input)) return;
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MICROTASK begin\n"));
+    const bool microtasks_queued = app.script_runtime_ && app.script_runtime_->evaluate(
+        "(function(){const saved=globalThis.Promise,order=[],target=document.getElementById('js-ready');"
+        "function PagePromise(){throw Error('page Promise constructor must not drive native microtasks');}"
+        "PagePromise.resolve=function(){throw Error('page Promise.resolve must not drive native microtasks');};"
+        "globalThis.Promise=PagePromise;"
+        "const observer=new MutationObserver(function(){observer.disconnect();order.push('observer');});"
+        "observer.observe(target,{attributes:true});"
+        "queueMicrotask(function(){order.push('first');});target.setAttribute('data-microtask-trigger','yes');"
+        "queueMicrotask(function(){throw Error('expected fixture microtask error');});"
+        "queueMicrotask(function(){order.push('third');globalThis.Promise=saved;"
+        "target.setAttribute('data-microtask-result',order.join(','));});})();",
+        "<native-microtask-regression>");
+    const auto microtask_started = browser_http_now_ms();
+    while (microtasks_queued && text(app, "#js-ready") == "DOM ready" &&
+           std::string(element(app, "#js-ready")->get_attr("data-microtask-result", "")).empty() &&
+           browser_http_now_ms() - microtask_started < 1000) tick(app);
+    check("javascript-native-microtasks-survive-page-promise-and-errors", microtasks_queued &&
+          std::string(element(app, "#js-ready")->get_attr("data-microtask-result", "")) == "first,observer,third");
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MICROTASK end\n"));
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GC begin\n"));
+    const auto before_gc = app.script_runtime_ ? app.script_runtime_->live_nodes() : 0;
+    const bool allocated = app.script_runtime_ && app.script_runtime_->evaluate(
+        "(function(){for(let index=0;index<60000;++index){const node=document.createElement('div');"
+        "if(index%10===0)node.addEventListener('unused-fixture-event',function(){return node.id;});}})();",
+        "<native-dom-gc-regression>");
+    if (app.script_runtime_) app.script_runtime_->collect_garbage();
+    const auto after_gc = app.script_runtime_ ? app.script_runtime_->live_nodes() : 50000;
+    char gc_message[240];
+    std::snprintf(gc_message, sizeof(gc_message), "BROWSER_FORMS GC nodes before=%llu after=%llu\n",
+                  static_cast<unsigned long long>(before_gc), static_cast<unsigned long long>(after_gc));
+    xapi_OutputSerial(gc_message);
+    check("javascript-gc-allocates-sixty-thousand-transient-nodes", allocated);
+    check("javascript-gc-reclaims-detached-native-nodes", allocated && after_gc < 50000);
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GC end\n"));
+    sample_heap(app, "oom-begin", true);
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS OOM begin\n"));
+    const bool oom_evaluated = app.script_runtime_->evaluate(
+        "(function(){let chunks=[],caught=false,type='none';"
+        "try{for(let index=0;index<4096;++index)chunks.push(new Uint8Array(32768));}"
+        "catch(error){caught=true;type=error===null?'null':typeof error;}"
+        "chunks=null;console.log('expected fixture OOM caught: '+caught+' type='+type);"
+        "document.getElementById('js-ready').setAttribute('data-oom',caught?'caught':'not-caught');})();",
+        "<native-oom-recovery-regression>");
+    app.script_runtime_->collect_garbage();
+    const auto oom_ready = element(app, "#js-ready");
+    check("javascript-native-oom-is-caught-without-crash", oom_evaluated && oom_ready &&
+          std::string(oom_ready->get_attr("data-oom", "")) == "caught");
+    const bool oom_recovered = app.script_runtime_->evaluate(
+        "document.getElementById('js-ready').setAttribute('data-recovered','yes');",
+        "<native-oom-recovered-vm>");
+    check("javascript-native-oom-vm-remains-usable", oom_recovered && oom_ready &&
+          std::string(oom_ready->get_attr("data-recovered", "")) == "yes");
+    sample_heap(app, "oom-end", true);
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS OOM end\n"));
+    // All subsequent input, delegated click and submit listeners belong to the
+    // same attached form and VM, and must survive the explicit native GC.
+    click(app, "#js-cancel");
+    settle(app);
+    check("javascript-delegated-click-cancels-default", app.current_url_ == origin() + "/js" &&
+          text(app, "#js-echo") == "cancelled:1");
+    if (!click(app, "#js-kw")) return;
+    type_utf8(app, query);
+    check("javascript-created-control-accepts-chinese", value(app, "#js-kw") == query);
+    check("javascript-input-listener-sees-native-value", text(app, "#js-echo") == "input:" + query);
+    snapshot(app, "js-form");
+    app.enqueue_message(MSG_SPCHAR, 0, '\n');
+    app.drain_messages();
+    check("javascript-submit-listener-queues-navigation", app.load_pending_);
+    settle(app);
+    check("javascript-submit-listener-modifies-hidden-field", !app.page_failed_ &&
+          app.current_url_.find(origin() + "/js/search?") == 0 &&
+          app.current_url_.find("stamp=event%3A") != std::string::npos &&
+          text(app, "#js-result") == "JavaScript form submitted");
+    snapshot(app, "js-results");
+    if (click(app, "#js-open")) settle(app);
+    check("javascript-click-location-opens-result", app.current_url_ == origin() + "/js/article" &&
+          text(app, "#js-article") == "JavaScript result opened");
+}
+
+void native_math_probe(BrowserApp &app)
+{
+    // This must use the guest's linked shim. Host-only JS tests otherwise pick
+    // up the host libm and can miss a native infinite argument-reduction loop.
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MATH begin\n"));
+    load(app, origin() + "/js/math");
+    check("javascript-native-math-large-and-special-values", text(app, "#math-status") == "Math native bounded");
+    check("javascript-native-extended-math-and-number-abi", text(app, "#extended-math-status") == "Extended math valid");
+    check("javascript-performance-clock-progresses-within-script", text(app, "#clock-status") == "Clock advanced");
+    const auto idle_started = browser_http_now_ms();
+    while (text(app, "#idle-status") == "waiting" && browser_http_now_ms() - idle_started < 1500) tick(app);
+    check("javascript-idle-deadline-expires-within-callback", text(app, "#idle-status") == "Idle budget elapsed");
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MATH end\n"));
+}
+
+#ifdef BROWSER_FORMS_LIVE
+litehtml::element::ptr live_search_input(BrowserApp &app)
+{
+    // Modern Baidu can retain an inert, display:none #kw while JavaScript
+    // creates a different input. Only a real, visible editable control counts.
+    for (const auto &control : app.forms_.controls)
+    {
+        if (control.editable() && !control.disabled && !control.read_only &&
+            control.name == "wd" && browser_form_visible(control.element)) return control.element;
+    }
+    // The live page also serves a script-driven search box outside its inert
+    // form. This selector only discovers what to click; product behavior still
+    // depends on the page's handlers and cannot be replaced by a synthetic URL.
+    const auto chat = element(app, "#chat-textarea");
+    for (const auto &control : app.forms_.controls)
+        if (control.element == chat && control.editable() && !control.disabled && !control.read_only &&
+            browser_form_visible(control.element)) return control.element;
+    return nullptr;
+}
+
+litehtml::element::ptr live_search_button(BrowserApp &app)
+{
+    for (const char *selector : {"#chat-submit-button", "#su"})
+    {
+        const auto button = element(app, selector);
+        if (button && browser_form_visible(button)) return button;
+    }
+    return nullptr;
+}
+
+bool live_check(const char *name, bool ok)
+{
+    char message[240];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE check-%s %s\n", ok ? "pass" : "fail", name);
+    xapi_OutputSerial(message);
+    return ok;
+}
+
+bool in_real_pager(litehtml::element::const_ptr node)
+{
+    for (; node; node = node->parent())
+        if (std::strcmp(node->get_attr("id", ""), "page") == 0) return true;
+    return false;
+}
+
+void pager_node_diagnostic(const litehtml::element::ptr &node, const char *relation)
+{
+    const auto box = node->get_placement();
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS PAGER relation=%s tag=%s id=%s display=%d visibility=%d box=%d,%d,%d,%d css-width=%s css-height=%s attr-width=%s\n",
+                  relation, node->get_tagName(), node->get_attr("id", ""), static_cast<int>(node->css().get_display()),
+                  static_cast<int>(node->css().get_visibility()), static_cast<int>(box.x), static_cast<int>(box.y),
+                  static_cast<int>(box.width), static_cast<int>(box.height), node->css().get_width().to_string().c_str(),
+                  node->css().get_height().to_string().c_str(), node->get_attr("width", ""));
+    xapi_OutputSerial(message);
+}
+
+litehtml::element::ptr visible_pagination_control(BrowserApp &app, bool require_svg_next = false)
+{
+    litehtml::element::ptr next, second;
+    for (const auto &anchor : app.document_->root()->select_all("a"))
+    {
+        std::string label;
+        anchor->get_text(label);
+        label = trim_copy(label);
+        const bool is_next = label.find("下一页") != std::string::npos;
+        const bool in_pager = in_real_pager(anchor);
+        if (!is_next && !(in_pager && label == "2")) continue;
+        litehtml::position box;
+        const bool laid_out = visible_click_box(anchor, box);
+        const std::string href = anchor->get_attr("href", "");
+        char message[480];
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS PAGER label=%s in-page=%u laid-out=%u href=%s\n",
+                      label.c_str(), in_pager, laid_out, shorten_url_for_log(href).c_str());
+        xapi_OutputSerial(message);
+        pager_node_diagnostic(anchor, "anchor");
+        for (const auto &child : anchor->children()) pager_node_diagnostic(child, "child");
+        unsigned count = 0;
+        for (auto parent = anchor->parent(); parent && count < 6; parent = parent->parent(), ++count)
+            pager_node_diagnostic(parent, "ancestor");
+        if (!in_pager || !laid_out || href.empty() || href.find("pn=") == std::string::npos) continue;
+        if (is_next && !next) next = anchor;
+        if (label == "2" && !second) second = anchor;
+    }
+    // The site's next arrow is a zero-width inline SVG on this renderer.
+    // Its existing visible page-number link is a real alternative UI control.
+    return require_svg_next ? next : next ? next : second;
+}
+
+void live_memory_diagnostics(BrowserApp &app, const char *stage, bool failure = false)
+{
+    static bool failure_sampled = false;
+    if (!app.script_runtime_ || (failure && failure_sampled)) return;
+    if (failure) failure_sampled = true;
+    // This scan runs between VM executions, only once after the live load and
+    // once on failure. Ordinary tick samples above use cheap allocator counters.
+    const auto memory = app.script_runtime_->memory_breakdown();
+    const auto counters = app.script_runtime_->memory_statistics();
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS VMDETAIL stage=%s allocated=%llu accounted=%llu objects=%llu object-bytes=%llu strings=%llu string-bytes=%llu atoms=%llu atom-bytes=%llu\n",
+                  stage, static_cast<unsigned long long>(memory.allocated), static_cast<unsigned long long>(memory.accounted),
+                  static_cast<unsigned long long>(memory.objects), static_cast<unsigned long long>(memory.object_bytes),
+                  static_cast<unsigned long long>(memory.strings), static_cast<unsigned long long>(memory.string_bytes),
+                  static_cast<unsigned long long>(memory.atoms), static_cast<unsigned long long>(memory.atom_bytes));
+    xapi_OutputSerial(message);
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS VMDETAIL properties=%llu property-bytes=%llu shapes=%llu shape-bytes=%llu functions=%llu function-bytes=%llu bytecode=%llu arrays=%llu fast-elements=%llu binary=%llu binary-bytes=%llu\n",
+                  static_cast<unsigned long long>(memory.properties), static_cast<unsigned long long>(memory.property_bytes),
+                  static_cast<unsigned long long>(memory.shapes), static_cast<unsigned long long>(memory.shape_bytes),
+                  static_cast<unsigned long long>(memory.functions), static_cast<unsigned long long>(memory.function_bytes),
+                  static_cast<unsigned long long>(memory.bytecode_bytes), static_cast<unsigned long long>(memory.arrays),
+                  static_cast<unsigned long long>(memory.fast_array_elements), static_cast<unsigned long long>(memory.binary_objects),
+                  static_cast<unsigned long long>(memory.binary_object_bytes));
+    xapi_OutputSerial(message);
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS VMLARGE stage=%s live=%llu peak=%llu count=%llu largest-ok=%llu largest-request=%llu\n",
+                  stage, static_cast<unsigned long long>(counters.large_live_bytes),
+                  static_cast<unsigned long long>(counters.large_peak_bytes), static_cast<unsigned long long>(counters.large_live_count),
+                  static_cast<unsigned long long>(counters.largest_successful_allocation),
+                  static_cast<unsigned long long>(counters.largest_allocation_request));
+    xapi_OutputSerial(message);
+    for (unsigned index = 0; index < 8; ++index)
+    {
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS VMBUCKET index=%u bytes=%llu count=%llu\n", index,
+                      static_cast<unsigned long long>(counters.large_bucket_bytes[index]),
+                      static_cast<unsigned long long>(counters.large_bucket_counts[index]));
+        xapi_OutputSerial(message);
+    }
+}
+
+void live_resource_diagnostics(BrowserApp &app)
+{
+    char message[2048];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS LIVE script-state executed=%u bytes=%llu pending-dynamic=%llu dom-ready=%u load-ready=%u native-live=%llu\n",
+                  app.executed_scripts_, static_cast<unsigned long long>(app.script_bytes_),
+                  static_cast<unsigned long long>(app.dynamic_scripts_.size()), app.script_dom_ready_, app.script_load_ready_,
+                  static_cast<unsigned long long>(app.script_runtime_ ? app.script_runtime_->live_nodes() : 0));
+    xapi_OutputSerial(message);
+    for (const auto &script : app.deferred_scripts_)
+    {
+        const auto *job = app.resource_jobs_.find(script.url);
+        // Synchronous and inline programs have no resource-queue job.
+        if (script.applied && (!job || job->response.ok)) continue;
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS LIVE script-resource applied=%u queued=%u finished=%u status=%d error=%lld url=%s\n",
+                      script.applied, job != nullptr, job ? job->finished : false, job ? job->response.status_code : 0,
+                      job ? job->response.error_code : 0, shorten_url_for_log(script.url).c_str());
+        xapi_OutputSerial(message);
+    }
+    for (const auto &node : app.dynamic_scripts_)
+    {
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE pending-script url=%s\n",
+                      shorten_url_for_log(node->get_attr("src", "")).c_str());
+        xapi_OutputSerial(message);
+    }
+    for (const auto &entry : app.resource_cache_)
+    {
+        if (entry.result.ok && entry.result.status_code < 400) continue;
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE failed-resource status=%d error=%lld url=%s detail=%s\n",
+                      entry.result.status_code, entry.result.error_code, shorten_url_for_log(entry.url).c_str(),
+                      entry.result.error.c_str());
+        xapi_OutputSerial(message);
+    }
+}
+
+bool xingji_check(const char *name, bool ok)
+{
+    char message[240];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS XINGJI check-%s %s\n", ok ? "pass" : "fail", name);
+    xapi_OutputSerial(message);
+    return ok;
+}
+
+bool xingji_body_text(BrowserApp &app, const char *selector, const char *expected, const char *screenshot)
+{
+    const auto node = element(app, selector);
+    std::string content;
+    if (node) node->get_text(content);
+    std::vector<litehtml::element::ptr> text_nodes;
+    std::vector<litehtml::element::ptr> pending;
+    if (node) pending.push_back(node);
+    while (!pending.empty())
+    {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (current->is_text())
+        {
+            std::string text;
+            current->get_text(text);
+            if (!trim_copy(text).empty()) text_nodes.push_back(current);
+        }
+        // Keep document order so the first actual text, rather than an
+        // arbitrary last descendant, establishes where the reader starts.
+        pending.insert(pending.end(), current->children().rbegin(), current->children().rend());
+    }
+    const auto box = node ? node->get_placement() : litehtml::position();
+    const auto first_box = !text_nodes.empty() ? text_nodes.front()->get_placement() : litehtml::position();
+    bool horizontal = !text_nodes.empty();
+    for (const auto &text : text_nodes)
+    {
+        const auto text_box = text->get_placement();
+        // el_text draws using its parent's font. Its own css.font_size stays
+        // at the default zero even when the real glyphs are laid out normally.
+        const auto parent = text->parent();
+        const bool bounded = browser_form_visible(text) && parent && parent->css().get_font_size() >= 8 &&
+            text_box.x >= 0 && text_box.right() <= app.content_width();
+        if (!bounded)
+        {
+            char diagnostic[320];
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                          "BROWSER_FORMS XINGJI rejected-text selector=%s box=%d,%d,%d,%d parent-font=%d visible=%u\n",
+                          selector, static_cast<int>(text_box.x), static_cast<int>(text_box.y),
+                          static_cast<int>(text_box.width), static_cast<int>(text_box.height),
+                          parent ? static_cast<int>(parent->css().get_font_size()) : 0, browser_form_visible(text));
+            xapi_OutputSerial(diagnostic);
+        }
+        horizontal = horizontal && bounded;
+    }
+    if (!text_nodes.empty())
+    {
+        app.scroll_y_ = std::max(0, static_cast<int>(first_box.y) - app.content_height() / 3);
+        app.clamp_scroll();
+        app.invalidate_content();
+        app.render();
+    }
+    const auto chrome = app.chrome_layout();
+    const int obscured_top = app.notice_visible() ? std::max(0, chrome.banner.bottom() - app.content_y()) : 0;
+    const bool vertical = !text_nodes.empty() && first_box.y - app.scroll_y_ >= obscured_top &&
+        first_box.bottom() - app.scroll_y_ <= app.content_height();
+    char message[640];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS XINGJI body selector=%s present=%u text-match=%u text-nodes=%u horizontal=%u vertical=%u box=%d,%d,%d,%d first-text=%d,%d,%d,%d parent-font=%d scroll=%d viewport=%d,%d text=%s\n",
+                  selector, bool(node), content.find(expected) != std::string::npos,
+                  static_cast<unsigned>(text_nodes.size()), horizontal, vertical,
+                  static_cast<int>(box.x), static_cast<int>(box.y), static_cast<int>(box.width),
+                  static_cast<int>(box.height), static_cast<int>(first_box.x), static_cast<int>(first_box.y),
+                  static_cast<int>(first_box.width), static_cast<int>(first_box.height),
+                  !text_nodes.empty() && text_nodes.front()->parent() ?
+                      static_cast<int>(text_nodes.front()->parent()->css().get_font_size()) : 0, app.scroll_y_,
+                  app.content_width(), app.content_height(), content.substr(0, 180).c_str());
+    xapi_OutputSerial(message);
+    const bool ok = node && browser_form_visible(node) && horizontal && vertical &&
+        content.find(expected) != std::string::npos && box.width >= 40 && box.height >= 12;
+    xingji_check(selector, ok);
+    if (screenshot) snapshot(app, screenshot);
+    return ok;
+}
+
+void xingji_body_probe(BrowserApp &app)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS XINGJI begin\n"));
+    load(app, "https://www.xingjisoft.com/", false);
+    const bool loaded = app.document_ && !app.page_failed_ &&
+        app.current_url_.find("https://www.xingjisoft.com/") == 0;
+    xingji_check("real-home-loaded", loaded);
+    snapshot(app, "xingji-home-top");
+    if (!loaded) return;
+    live_resource_diagnostics(app);
+    // SSR headings and prose must have native text layout. A loaded URL, a
+    // logo or a DOM string by itself cannot establish that the body is drawn.
+    const bool title = xingji_body_text(app, "#home-title", "XJ380 现在开源", "xingji-hero-title");
+    const bool description = xingji_body_text(app, ".home-hero__description", "XJ380 正式开源", nullptr);
+    const bool products = xingji_body_text(app, "#products-title", "我们的作品及服务", "xingji-products");
+    const bool studio = xingji_body_text(app, "#studio-title", "为兴趣而聚，为爱发电", "xingji-studio");
+    if (title && description && products && studio)
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS XINGJI complete\n"));
+}
+
+void live_probe(BrowserApp &app, bool require_svg_next = false)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE begin\n"));
 #ifdef BROWSER_FORMS_LIVE_HTTP
-    load(app, "http://www.baidu.com/");
+    load(app, "http://www.baidu.com/", false);
 #else
-    load(app, "https://www.baidu.com/");
+    load(app, "https://www.baidu.com/", false);
 #endif
     char message[2048];
-    if (!app.document_ || !element(app, "#kw"))
+    live_resource_diagnostics(app);
+    live_memory_diagnostics(app, "live-load-end");
+    if (!app.document_ || !live_search_input(app))
     {
         const auto *response = app.find_cached_resource(app.current_url_);
         const bool script_required = response && find_case_insensitive(response->body, "<script") != std::string::npos;
+        const bool inert_controls = app.document_ && !app.forms_.controls.empty();
         std::snprintf(message, sizeof(message),
                       "BROWSER_FORMS LIVE %s url=%s status=%d bytes=%llu error=%lld tls=%u detail=%s\n",
-                      script_required ? "script-required" : "unavailable", app.current_url_.c_str(),
+                      inert_controls ? "script-dom-incomplete" : script_required ? "script-required" : "unavailable",
+                      app.current_url_.c_str(),
                       response ? response->status_code : 0,
                       static_cast<unsigned long long>(response ? response->body.size() : 0),
                       app.failure_code_, app.failure_tls_, app.failure_detail_.c_str());
         xapi_OutputSerial(message);
+        for (const auto &control : app.forms_.controls)
+        {
+            const auto box = control.element->get_placement();
+            std::snprintf(message, sizeof(message),
+                          "BROWSER_FORMS LIVE native-control id=%s name=%s type=%s visible=%u box=%d,%d,%d,%d\n",
+                          control.element->get_attr("id", ""), control.name.c_str(), control.type.c_str(),
+                          browser_form_visible(control.element), static_cast<int>(box.x), static_cast<int>(box.y),
+                          static_cast<int>(box.width), static_cast<int>(box.height));
+            xapi_OutputSerial(message);
+        }
         if (response && response->body.size() <= 768)
         {
             std::string diagnostic = response->body;
@@ -291,26 +762,40 @@ void live_probe(BrowserApp &app)
         snapshot(app, "baidu-unavailable");
         // Exercise the alternate URL supplied by the site's noscript markup as
         // an explicit navigation. Product HTTPS redirect policy stays intact.
-        const bool alternate = response && response->body.find("http://www.baidu.com/") != std::string::npos;
+        const bool alternate = app.current_url_.find("https://www.baidu.com/") == 0 && response &&
+            response->body.size() < 1024 && response->body.find("http://www.baidu.com/") != std::string::npos;
         if (!alternate) return;
         xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE explicit-http-alternate\n"));
-        load(app, "http://www.baidu.com/");
-        if (!app.document_ || !element(app, "#kw"))
+        load(app, "http://www.baidu.com/", false);
+        if (!app.document_ || !live_search_input(app))
         {
             xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE http-alternate-unavailable\n"));
             snapshot(app, "baidu-http-unavailable");
             return;
         }
     }
-    click(app, "#kw");
+    const auto input = live_search_input(app);
+    if (!live_check("visible-editable-search-control", bool(input)) || !click_element(app, input)) return;
     select_all(app);
     type_utf8(app, "星际工作室");
-    check("live-baidu-chinese-input", value(app) == "星际工作室");
+    if (!live_check("chinese-input", std::string(input->get_attr("value", "")) == "星际工作室")) return;
     snapshot(app, "baidu-input");
-    app.enqueue_message(MSG_SPCHAR, 0, '\n');
-    app.drain_messages();
-    check("live-baidu-get-submitted", app.load_pending_);
-    settle(app);
+    const auto search_url = app.current_url_;
+    if (const auto button = live_search_button(app)) click_element(app, button);
+    else
+    {
+        app.enqueue_message(MSG_SPCHAR, 0, '\n');
+        app.drain_messages();
+    }
+    const auto submit_started = browser_http_now_ms();
+    while (!app.load_pending_ && app.current_url_ == search_url &&
+           browser_http_now_ms() - submit_started < 3000) tick(app);
+    if (!live_check("search-submitted-by-control", app.load_pending_ || app.current_url_ != search_url))
+    {
+        live_memory_diagnostics(app, "search-submit-failed", true);
+        return;
+    }
+    settle(app, false);
     const auto url = app.current_url_;
     const auto text = app.page_text_;
     const bool challenge = url.find("wappass.baidu.com") != std::string::npos ||
@@ -324,48 +809,83 @@ void live_probe(BrowserApp &app)
                   url.c_str(), static_cast<unsigned long long>(text.size()), app.failure_code_);
     xapi_OutputSerial(message);
     snapshot(app, challenge ? "baidu-challenge" : "baidu-response");
-    if (!results) return;
-
-    auto first_result = element(app, "#content_left h3 a");
-    if (!first_result) first_result = element(app, ".result h3 a");
-    if (!first_result || !click_element(app, first_result))
+    if (!results)
     {
-        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE result-link-unavailable\n"));
+        live_memory_diagnostics(app, "results-unconfirmed", true);
         return;
     }
-    settle(app);
-    const bool opened_result = app.document_ && !app.page_failed_ && app.current_url_ != url;
-    std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE result-link-%s url=%s\n",
-                  opened_result ? "opened" : "failed", app.current_url_.c_str());
-    xapi_OutputSerial(message);
-    snapshot(app, "baidu-result-link");
-    app.execute_command(BrowserCommand::Back);
-    settle(app);
-    if (!app.document_) return;
-    litehtml::element::ptr next;
-    for (const auto &anchor : app.document_->root()->select_all("a"))
+    live_resource_diagnostics(app);
+    // Exercise the actual pager before leaving the results. Back reloads can
+    // independently receive a server security challenge, as QEMU12 recorded.
+    const auto next = visible_pagination_control(app, require_svg_next);
+    if (next)
     {
         std::string label;
-        anchor->get_text(label);
-        if (label.find("下一页") != std::string::npos && *anchor->get_attr("href", ""))
+        next->get_text(label);
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE pagination-control label=%s href=%s\n",
+                      trim_copy(label).c_str(), next->get_attr("href", ""));
+        xapi_OutputSerial(message);
+    }
+    bool clicked = false;
+    if (require_svg_next && next)
+    {
+        const auto svg = next->select_one("svg");
+        const bool visible = svg && browser_form_visible(svg);
+        if (live_check("svg-next-has-native-layout", visible))
         {
-            next = anchor;
-            break;
+            const auto box = svg->get_placement();
+            std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE svg-next-visible box=%d,%d,%d,%d\n",
+                          static_cast<int>(box.x), static_cast<int>(box.y),
+                          static_cast<int>(box.width), static_cast<int>(box.height));
+            xapi_OutputSerial(message);
+            // The SVG center must route to the actual next anchor, whether
+            // the renderer reports the SVG, one of its paths, or the anchor.
+            clicked = click_element(app, next, "baidu-svg-next-control", svg);
+            if (clicked) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE svg-next-clicked\n"));
         }
     }
-    if (!next || !click_element(app, next))
+    else if (next) clicked = click_element(app, next, "baidu-pagination-control");
+    if (!clicked)
     {
         xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE pagination-unavailable\n"));
+        live_memory_diagnostics(app, "pagination-unavailable", true);
         return;
     }
-    settle(app);
+    settle(app, false);
     const bool paged = app.document_ && !app.page_failed_ && app.current_url_ != url &&
-        app.current_url_.find("baidu.com/s?") != std::string::npos;
+        app.current_url_.find("baidu.com/s?") != std::string::npos &&
+        app.current_url_.find("pn=") != std::string::npos &&
+        (element(app, "#content_left") || element(app, ".result"));
     std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE pagination-%s url=%s\n",
                   paged ? "opened" : "failed", app.current_url_.c_str());
     xapi_OutputSerial(message);
     snapshot(app, "baidu-page-two");
-    if (opened_result && paged) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE complete\n"));
+    if (!paged)
+    {
+        live_memory_diagnostics(app, "pagination-failed", true);
+        return;
+    }
+    live_resource_diagnostics(app);
+    const auto page_two_url = app.current_url_;
+    auto first_result = element(app, "#content_left h3 a");
+    if (!first_result) first_result = element(app, ".result h3 a");
+    if (!first_result || !click_element(app, first_result, "baidu-page-two-result"))
+    {
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE result-link-unavailable\n"));
+        return;
+    }
+    settle(app, false);
+    const bool redirect_placeholder = app.current_url_.find("baidu.com/link?") != std::string::npos;
+    const bool result_challenge = app.page_text_.find("安全验证") != std::string::npos ||
+                                  app.current_url_.find("wappass.baidu.com") != std::string::npos;
+    const bool opened_result = app.document_ && !app.page_failed_ && app.current_url_ != page_two_url &&
+        !redirect_placeholder && !result_challenge && app.page_text_.size() >= 32;
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS LIVE result-link-%s url=%s\n",
+                  opened_result ? "opened" : "failed", app.current_url_.c_str());
+    xapi_OutputSerial(message);
+    snapshot(app, "baidu-result-link");
+    if (!opened_result) live_memory_diagnostics(app, "result-link-failed", true);
+    if (opened_result) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE complete\n"));
 }
 #endif
 } // namespace
@@ -382,8 +902,18 @@ extern "C" int browser_forms_probe(int, char **, char **)
         app.initialize_window();
         check("native-window-created", app.window_ != 0);
         local_probe(app);
+        local_script_probe(app);
+        native_math_probe(app);
+        char local_message[128];
+        std::snprintf(local_message, sizeof(local_message), "BROWSER_FORMS LOCAL COMPLETE failures=%u\n", failures);
+        xapi_OutputSerial(local_message);
 #ifdef BROWSER_FORMS_LIVE
+#ifdef BROWSER_FORMS_LIVE_LAYOUT
+        xingji_body_probe(app);
+        live_probe(app, true);
+#else
         live_probe(app);
+#endif
 #endif
         g_app = nullptr;
         browser_http_close_idle();

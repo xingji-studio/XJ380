@@ -139,6 +139,8 @@ extern "C" unsigned long long browser_http_now_ms()
 extern "C" void browser_http_close_idle() {}
 static unsigned long long cookie_generation = 0;
 unsigned long long browser_cookie_generation() { return cookie_generation; }
+std::string browser_document_cookie(const std::string &) { return {}; }
+void browser_set_document_cookie(const std::string &, const std::string &) { ++cookie_generation; }
 
 extern "C" void xapi_GetCurrentUser(BrowserUserInfo *user) { std::memset(user, 0, sizeof(*user)); }
 extern "C" int xapi_parseJson(const char *, xapi_JsonDocument *) { return XAPI_JSON_PARSE_SYNTAX_ERROR; }
@@ -218,16 +220,22 @@ extern "C" XClipResult xapi_ClipboardSetText(const char *text, XClipU64 bytes)
 
 static void test_scripts(BrowserApp &app)
 {
-    BrowserPreparedDocument comment, conditional, unicode, mixed;
-    assert(app.run_script_compat("// document.write('comment');", "https://example.test/page", comment).empty());
-    assert(app.run_script_compat("if(false){location.href='https://wrong.test/';}", "https://example.test/page", conditional).empty());
-    assert(conditional.redirect_url.empty());
-    assert(app.run_script_compat("document.write('\\u4e2d\\u6587\\ud83d\\ude00');", "https://example.test/page", unicode) == "中文😀");
-    assert(app.run_script_compat("document.write('partial'); unknown();", "https://example.test/page", mixed).empty());
-    assert(mixed.document_writes == 0);
-    BrowserPreparedDocument redirect;
-    app.run_script_compat("location.href='next';", "https://example.test/dir/page", redirect);
-    assert(redirect.redirect_url == "https://example.test/dir/next");
+    BrowserScriptRuntime runtime;
+    BrowserScriptHost host;
+    std::string redirect;
+    host.navigate = [&](const std::string &url, bool) { redirect = url; };
+    auto document = litehtml::document::createFromString("<html><body></body></html>", &app.container_);
+    runtime.attach(document, "https://example.test/dir/page", host);
+    assert(runtime.evaluate("// document.write('comment');"));
+    assert(runtime.evaluate("if(false){location.href='https://wrong.test/';}"));
+    assert(redirect.empty());
+    assert(runtime.evaluate("const words=['\\u4e2d','\\u6587','\\ud83d\\ude00'];document.write(words.join(''));"));
+    assert(runtime.written_html() == "中文😀");
+    // JavaScript effects before a ReferenceError are retained, per language semantics.
+    assert(!runtime.evaluate("document.write('partial'); unknown();"));
+    assert(runtime.written_html().find("partial") != std::string::npos);
+    assert(runtime.evaluate("location.href='next';"));
+    assert(redirect == "https://example.test/dir/next");
 
     for (const char *inert : {
              "<html><body><!-- <script>document.write('bad');</script> --></body></html>",
@@ -239,7 +247,7 @@ static void test_scripts(BrowserApp &app)
         response.content_type = "text/html";
         response.body = inert;
         const auto prepared = app.prepare_document_html(response);
-        assert(prepared.document_writes == 0 && prepared.redirect_url.empty());
+        assert(prepared.script_blocks == 0);
     }
     const auto narrow = wrap_text_for_width("中文", 1);
     assert(narrow.size() == 2 && narrow[0] == "中" && narrow[1] == "文");
@@ -500,7 +508,8 @@ static void test_progressive_resources(BrowserApp &app)
     routed_responses.clear(); request_urls.clear();
     response_body = "<html><head><link rel='stylesheet' href='/critical.css'>"
                     "<script type='module' src='/unsupported.js'></script>"
-                    "<script defer src='/deferred.js'></script></head><body><p>first screen</p>"
+                    "<script defer src='/deferred.js' onload=\"document.body.setAttribute('data-deferred','loaded')\">"
+                    "</script></head><body><p>first screen</p>"
                     "<img src='/slow-image.png' width='32' height='64'></body></html>";
     routed_responses[origin + "/critical.css"] = fixture_response(origin + "/critical.css", "text/css", "p{color:red}");
     routed_responses[origin + "/deferred.js"] = fixture_response(origin + "/deferred.js", "text/javascript",
@@ -517,6 +526,7 @@ static void test_progressive_resources(BrowserApp &app)
     app.render(); // Initial paint is complete before the slow image request.
     settle_resources(app);
     assert(app.page_text_.find("deferred literal") != std::string::npos);
+    assert(std::string(app.document_->root()->select_one("body")->get_attr("data-deferred", "")) == "loaded");
     const auto *image = app.find_cached_image(origin + "/slow-image.png");
     assert(image && !image->failed && image->image.width == 32 && image->image.height == 64);
     assert(!app.command_enabled(BrowserCommand::Stop));
@@ -786,9 +796,9 @@ static void test_form_rebuild_focus_and_clipboard()
     assert(old_context.flags == XIME_CONTEXT_ENABLED);
     // A deferred script/CSS rebuild can introduce an earlier control while
     // an IME composition or clipboard transfer still targets the old tree.
-    const auto marker = app.prepared_html_.find("<input id='kw'");
-    assert(marker != std::string::npos);
-    app.prepared_html_.insert(marker, "<input id='inserted' name='new' value='server'>");
+    assert(app.script_runtime_->evaluate("var added=document.createElement('input');added.id='inserted';"
+        "added.name='new';added.value='server';document.getElementById('search').insertBefore(added,"
+        "document.getElementById('kw'));"));
     offer_paste(1001, old_context, "stale clipboard");
     app.rebuild_resource_document(true);
     query = app.document_->root()->select_one("#kw");
@@ -797,6 +807,7 @@ static void test_form_rebuild_focus_and_clipboard()
     assert(app.input_mode_ == BrowserInputMode::Page && app.focused_form_ == static_cast<int>(rebuilt_index));
     assert(app.forms_.controls[rebuilt_index].key == key);
     assert(app.forms_.controls[rebuilt_index].value == "中文");
+    assert(app.forms_.controls[rebuilt_index].default_value.empty());
     assert(std::string(app.page_input_) == "中文" && app.page_len_ == 6);
     assert(app.page_cursor_ == 3 && app.page_anchor_ == 6);
     assert(std::string(query->get_attr("value")) == "中文");
@@ -812,10 +823,7 @@ static void test_form_rebuild_focus_and_clipboard()
 
     const auto active_context = last_ime;
     offer_paste(1003, active_context, "removed field");
-    const auto input_start = app.prepared_html_.find("<input id='kw'");
-    const auto input_end = app.prepared_html_.find('>', input_start);
-    assert(input_start != std::string::npos && input_end != std::string::npos);
-    app.prepared_html_.erase(input_start, input_end - input_start + 1);
+    query->parent()->removeChild(query);
     app.rebuild_resource_document(true);
     assert(app.focused_form_ == -1 && app.input_mode_ == BrowserInputMode::None && last_ime.flags == 0);
     assert(!app.document_->root()->select_one("#kw"));
@@ -851,18 +859,15 @@ static void test_form_rebuild_focus_and_clipboard()
     assert(app.forms_.controls[limited_index].value == "😀" && std::string(app.page_input_) == "😀");
     assert(app.page_len_ == 4 && app.page_cursor_ == 4 && app.page_anchor_ == 4);
 
-    // A refetch can reject the old edit under a tighter maxlength and supply
-    // a different UTF-8 default. Old byte offsets must not split that scalar.
+    // A script can tighten maxlength and supply a different UTF-8 value.
+    // Restoring native caret offsets during reflow must keep scalar boundaries.
     app.focus_form(static_cast<int>(limited_index), true);
     type_scalars(app, {"a", "b"});
     app.handle_message(MSG_KEYDOWN, 0, BROWSER_KEY_HOME);
     app.handle_message(MSG_KEYDOWN, 0, BROWSER_KEY_RIGHT);
     assert(app.page_cursor_ == 1 && app.page_anchor_ == 1);
-    const std::string old_field = "<input id='limited' name='limited' maxlength='2'>";
-    const auto field_offset = app.prepared_html_.find(old_field);
-    assert(field_offset != std::string::npos);
-    app.prepared_html_.replace(field_offset, old_field.size(),
-        "<input id='limited' name='limited' maxlength='1' value='星'>");
+    assert(app.script_runtime_->evaluate("document.getElementById('limited').setAttribute('maxlength','1');"
+        "document.getElementById('limited').setAttribute('value','星');"));
     app.rebuild_resource_document(true);
     assert(app.input_mode_ == BrowserInputMode::Page && app.forms_.controls[app.focused_form_].value == "星");
     assert(std::string(app.page_input_) == "星" && app.page_len_ == 3);
@@ -887,6 +892,256 @@ static void test_form_rebuild_focus_and_clipboard()
     assert(finished_pastes[finished] == 1006 && finished_pastes.back() == 1007);
 }
 
+static void test_script_native_submission()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    response_body = "<html><body><form id='form' action='/send'>"
+        "<input disabled name='disabled' value='no'><input id='query' name='original' value='ok'>"
+        "<button name='submitter' value='wrong' formaction='/wrong'>Send</button></form>"
+        "<script>var extra=document.createElement('input');extra.type='hidden';extra.name='added';"
+        "extra.value='中文';document.getElementById('form').appendChild(extra);"
+        "document.getElementById('query').focus();document.getElementById('form').submit();</script></body></html>";
+    app.navigate_to("https://submit.test/");
+    app.load_current_url();
+    assert(app.input_mode_ == BrowserInputMode::Page);
+    assert(app.script_navigation_ == "https://submit.test/send?original=ok&added=%E4%B8%AD%E6%96%87");
+    app.pump_resources();
+    assert(app.load_pending_ && app.pending_url_ == "https://submit.test/send?original=ok&added=%E4%B8%AD%E6%96%87");
+}
+
+static void test_dynamic_script_queue()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear(); request_urls.clear();
+    response_body = "<html><body><p id='state'>waiting</p><script>"
+        "var chunk=document.createElement('script');document.body.appendChild(chunk);"
+        "chunk.src='/chunk.js';chunk.onload=function(){document.getElementById('state').textContent=window.chunkValue};"
+        "</script></body></html>";
+    const std::string url = "https://modules.test/chunk.js";
+    routed_responses[url] = fixture_response(url, "text/javascript",
+        "/*" + std::string(300 * 1024, 'x') + "*/window.chunkValue='模块完成';");
+    app.navigate_to("https://modules.test/");
+    app.load_current_url();
+    assert(app.dynamic_scripts_.size() == 1); // append before src assignment is not two executions.
+    assert(std::find(request_urls.begin(), request_urls.end(), url) == request_urls.end());
+    assert(app.resources_pending()); // Inserting the script queues IO and never fetches inside the VM.
+    settle_resources(app);
+    assert(std::count(request_urls.begin(), request_urls.end(), url) == 1);
+    assert(app.page_text_.find("模块完成") != std::string::npos);
+}
+
+static void test_async_script_lifecycle()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear(); request_urls.clear();
+    const std::string origin = "https://lifecycle.test";
+    response_body = "<html><body><script async src='/slow-image-async.js'></script>"
+        "<script defer src='/defer.js'></script></body></html>";
+    routed_responses[origin + "/slow-image-async.js"] = fixture_response(origin + "/slow-image-async.js", "text/javascript",
+        "document.body.setAttribute('data-async','done');");
+    routed_responses[origin + "/defer.js"] = fixture_response(origin + "/defer.js", "text/javascript",
+        "document.addEventListener('DOMContentLoaded',()=>document.body.setAttribute('data-ready','done'));");
+    app.navigate_to(origin + "/first"); app.load_current_url(); app.pump_resources();
+    auto body = app.document_->root()->select_one("body");
+    assert(app.script_dom_ready_ && !app.script_load_ready_ && app.resources_pending());
+    assert(std::string(body->get_attr("data-ready", "")) == "done" && !body->get_attr("data-async"));
+    settle_resources(app);
+    assert(app.script_load_ready_ && std::string(body->get_attr("data-async", "")) == "done");
+
+    response_body = "<html><body><script defer src='/slow-image-defer.js'></script>"
+        "<script async src='/fast.js'></script></body></html>";
+    routed_responses[origin + "/slow-image-defer.js"] = fixture_response(origin + "/slow-image-defer.js", "text/javascript", "void 0;");
+    routed_responses[origin + "/fast.js"] = fixture_response(origin + "/fast.js", "text/javascript",
+        "document.body.setAttribute('data-fast','done');");
+    app.navigate_to(origin + "/second"); app.load_current_url(); app.pump_resources();
+    body = app.document_->root()->select_one("body");
+    assert(!app.script_dom_ready_ && std::string(body->get_attr("data-fast", "")) == "done");
+    settle_resources(app);
+    assert(app.script_dom_ready_ && app.script_load_ready_);
+}
+
+static void test_removed_script_load_handlers()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear(); request_urls.clear();
+    const std::string origin = "https://script-lifetime.test";
+    response_body = "<html><body><script>"
+        "(function(){var script=document.createElement('script');script.src='/first.js';"
+        "document.body.appendChild(script)})();</script></body></html>";
+    routed_responses[origin + "/first.js"] = fixture_response(origin + "/first.js", "text/javascript",
+        "(function(){var script=document.currentScript;script.remove();script.onload=function(){"
+        "document.body.setAttribute('data-first-load','done');this.onload=null;"
+        "this.src='/second.js';document.body.appendChild(this)}})();");
+    routed_responses[origin + "/second.js"] = fixture_response(origin + "/second.js", "text/javascript",
+        "(function(){var script=document.currentScript;script.remove();script.onload=function(){"
+        "document.body.setAttribute('data-second-load','done')}})();");
+    app.navigate_to(origin + "/"); app.load_current_url();
+    settle_resources(app);
+    const auto body = app.document_->root()->select_one("body");
+    assert(std::string(body->get_attr("data-first-load", "")) == "done");
+    assert(std::string(body->get_attr("data-second-load", "")) == "done");
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/first.js") == 1);
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/second.js") == 1);
+    assert(app.dynamic_scripts_.empty() && app.script_load_ready_);
+}
+
+static void test_native_mouse_gesture()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear(); request_urls.clear();
+    const std::string origin = "https://mouse.test";
+    const std::string link = "<html><body><a id='link' href='/wrong' "
+        "style='display:block;width:140px;height:30px'>Result</a><script>"
+        "var link=document.getElementById('link');var gesture=[];";
+    auto click = [&] {
+        const auto element = app.document_->root()->select_one("#link");
+        const auto box = element->get_placement();
+        assert(box.width > 10 && box.height > 10);
+        app.process_pointer_click(app.content_x() + box.x + 5, app.content_y() + box.y + 5);
+    };
+    response_body = link +
+        "link.addEventListener('mousedown',function(event){"
+        "if(event.button===0&&event.which===1&&event.buttons===1&&event.isTrusted){"
+        "gesture.push('down');this.href='/correct'}});"
+        "link.addEventListener('mouseup',function(event){"
+        "if(event.button===0&&event.which===1&&event.buttons===0)gesture.push('up')});"
+        "link.addEventListener('click',function(event){"
+        "gesture.push('click');"
+        "if(gesture.join(',')!=='down,up,click'||event.which!==1)event.preventDefault()});"
+        "</script></body></html>";
+    app.navigate_to(origin + "/first"); app.load_current_url();
+    click();
+    assert(app.load_pending_ && app.pending_url_ == origin + "/correct");
+
+    response_body = link +
+        "link.addEventListener('mousedown',function(){this.remove()});"
+        "link.addEventListener('mouseup',function(){"
+        "document.body.setAttribute('data-stale-up','wrong')});"
+        "</script></body></html>";
+    app.navigate_to(origin + "/removed"); app.load_current_url();
+    click();
+    assert(!app.load_pending_ && !app.document_->root()->select_one("#link"));
+    assert(!app.document_->root()->select_one("body")->get_attr("data-stale-up"));
+
+    response_body = link +
+        "link.addEventListener('mousedown',function(){location.href='/early'});"
+        "</script></body></html>";
+    app.navigate_to(origin + "/redirect"); app.load_current_url();
+    click();
+    assert(app.load_pending_ && app.pending_url_ == origin + "/early");
+}
+
+static void test_flex_out_of_flow()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear();
+    response_body = "<!doctype html><html><head><style>body{margin:0}"
+        "#hero{position:relative;display:flex;width:400px;height:180px}"
+        "#background{position:absolute;left:0;top:0;width:100%;height:100%;z-index:-1}"
+        "#content{display:flex;align-items:center;width:100%}"
+        "#bottom{position:absolute;left:0;bottom:0;width:100%;height:20px}"
+        "#fixed{position:fixed;left:0;top:0;width:2000px;height:10px}"
+        "#hidden{display:none;width:9000px;height:9000px}"
+        "</style></head><body><section id='hero'><div id='background'></div>"
+        "<div id='content'><p id='intro'>Visible server-rendered content</p></div>"
+        "<div id='bottom'>Bottom caption</div><div id='fixed'></div><div id='hidden'></div></section></body></html>";
+    app.navigate_to("https://layout.test/hero");
+    app.load_current_url();
+    auto box = [&](const char *selector) {
+        const auto node = app.document_->root()->select_one(selector);
+        assert(node);
+        return node->get_placement();
+    };
+    const auto hero = box("#hero"), content = box("#content"), intro = box("#intro");
+    // Positioned decoration and hidden children must not push the real text
+    // outside the flex container. Flex boxes also expose their actual geometry.
+    assert(hero.width == 400 && hero.height == 180);
+    assert(content.x == hero.x && content.width == hero.width);
+    assert(intro.x >= hero.x && intro.right() <= hero.right());
+    assert(intro.y >= hero.y && intro.bottom() <= hero.bottom());
+    assert(box("#background").width == 400 && box("#background").height == 180);
+    assert(box("#bottom").y == hero.bottom() - 20);
+
+    response_body = "<!doctype html><html><head><style>body{margin:0}"
+        "#row{position:relative;display:flex;justify-content:space-between;width:300px;height:40px}"
+        "#one{width:80px}#two{width:120px}"
+        "#overlay{position:absolute;left:0;top:0;width:1200px;height:10px;order:-1}"
+        "#floating{position:fixed;left:0;top:0;width:1600px;height:10px;order:5}"
+        "</style></head><body><div id='row'><div id='overlay'></div><div id='one'>One</div>"
+        "<div id='two'>Two</div><div id='floating'></div></div></body></html>";
+    app.navigate_to("https://layout.test/row");
+    app.load_current_url();
+    assert(box("#one").x == 0 && box("#two").x == 180);
+    assert(box("#one").width == 80 && box("#two").width == 120);
+}
+
+static void test_inline_vector_with_full_transfer_queue()
+{
+    BrowserApp app;
+    app.document_serial_ = app.navigation_serial_ = 1;
+    app.reset_resource_jobs();
+    for (unsigned i = 0; i < 64; ++i)
+        assert(app.enqueue_resource("https://queue.test/script-" + std::to_string(i), BrowserScript));
+    assert(!app.resource_jobs_.enqueue("https://queue.test/full", BrowserImage));
+    // The decoder fixture represents a successful local rasterization. Actual
+    // SVG pixels and live colors are checked separately with the real decoder.
+    const std::string uri = "data:image/svg+xml,image-fixture";
+    const unsigned before = requests;
+    const auto *image = app.load_image_resource(uri);
+    assert(image && image->width == 32 && image->height == 64);
+    assert(!app.resource_jobs_.find(uri) && requests == before);
+    assert(app.load_image_resource(uri) == image);
+}
+
+static void test_indefinite_percentage_image_height()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear();
+    const std::string origin = "https://sizing.test";
+    routed_responses[origin + "/poster.png"] = fixture_response(origin + "/poster.png", "image/png", "image-fixture");
+    auto box = [&](const char *selector) {
+        const auto node = app.document_->root()->select_one(selector);
+        assert(node);
+        return node->get_placement();
+    };
+    for (const std::string height : {"", "height:150px;", "min-height:600px;"})
+    {
+        response_body = "<!doctype html><html><head><style>body{margin:0}#media{width:200px;" + height +
+            "}img{display:block;width:100%;height:100%}</style></head><body>"
+            "<div id='media'><img id='poster' src='/poster.png'></div><p id='after'>After image</p></body></html>";
+        app.navigate_to(origin + "/plain-" + std::to_string(height.size()));
+        app.load_current_url();
+        settle_resources(app);
+        const auto image = box("#poster");
+        assert(image.width == 200);
+        // The decoder fixture has a 1:2 intrinsic ratio. An unresolved height
+        // percentage acts as auto; a definite parent height still resolves it.
+        assert(image.height == (height == "height:150px;" ? 150 : 400));
+        assert(box("#after").y >= box("#media").bottom());
+    }
+    response_body = "<!doctype html><html><head><style>body{margin:0}"
+        "#shell{display:flex;flex-direction:column;width:200px;min-height:200px}"
+        "main{flex:1;min-width:0}article{display:flex;flex-direction:column}"
+        "#media{display:flex}img{display:block;width:100%;height:100%}"
+        "#caption{padding:28px}footer{height:20px;flex-shrink:0}"
+        "</style></head><body><div id='shell'><main id='main'><section id='section'><article>"
+        "<div id='media'><img id='poster' src='/poster.png'></div><div id='caption'>Caption</div>"
+        "</article></section></main><footer id='footer'>Footer</footer></div></body></html>";
+    app.navigate_to(origin + "/column");
+    app.load_current_url();
+    settle_resources(app);
+    assert(box("#poster").width == 200 && box("#poster").height == 400);
+    assert(box("#main").bottom() >= box("#section").bottom());
+    assert(box("#footer").y >= box("#caption").bottom());
+}
+
 int main()
 {
     BrowserApp app;
@@ -903,5 +1158,13 @@ int main()
     test_modern_chrome();
     test_web_forms();
     test_form_rebuild_focus_and_clipboard();
+    test_script_native_submission();
+    test_dynamic_script_queue();
+    test_async_script_lifecycle();
+    test_removed_script_load_handlers();
+    test_native_mouse_gesture();
+    test_flex_out_of_flow();
+    test_inline_vector_with_full_transfer_queue();
+    test_indefinite_percentage_image_height();
     assert(browser_parser_live_allocations() == 0);
 }

@@ -2,6 +2,7 @@
 #include "browser_http_bridge.h"
 #include "browser_retry.h"
 #include "browser_cookies.h"
+#include "browser_content_encoding.h"
 
 #include <cctype>
 #include <cstdio>
@@ -184,6 +185,16 @@ unsigned long long browser_cookie_generation()
     return static_cast<unsigned long long>(cookie_jar.generation(browser_http_unix_seconds()));
 }
 
+std::string browser_document_cookie(const std::string &url)
+{
+    return cookie_jar.header(url, url, true, browser_http_unix_seconds(), false, true);
+}
+
+void browser_set_document_cookie(const std::string &url, const std::string &value)
+{
+    cookie_jar.store(url, value, browser_http_unix_seconds(), url, true, false, true);
+}
+
 struct BrowserFetchTask::Impl
 {
     enum class Phase { Start, Read, Backoff, Done };
@@ -361,10 +372,11 @@ struct BrowserFetchTask::Impl
             const unsigned int value = response.cache_age * 10 + static_cast<unsigned int>(ch - '0');
             response.cache_age = value > 3600 ? 3600 : value;
         }
-        if (!encoding.empty() && lower_copy(trim_copy(encoding)) != "identity")
+        std::string decoding_error;
+        if (!browser_decode_content(response.body, encoding, options.max_response_bytes, decoding_error))
         {
             finish_error(-95);
-            response.error = response.error_summary = "不支持的内容编码：" + encoding;
+            response.error = response.error_summary = "HTTP content decoding failed: " + decoding_error;
             return;
         }
         parse_content_type(content_type, response);

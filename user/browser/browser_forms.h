@@ -294,10 +294,13 @@ public:
             control.read_only = control.editable() && detail::has(node, "readonly");
             control.multiple = detail::has(node, "multiple");
             control.checked = control.default_checked = detail::has(node, "checked");
+            if (detail::has(node, "data-xj380-checked"))
+                control.checked = detail::attr(node, "data-xj380-checked") == "true";
             control.tab_index = detail::tab_index(detail::attr(node, "tabindex"));
             control.max_length = detail::unsigned_attribute(detail::attr(node, "maxlength"), control.max_length);
             if (control.kind == Kind::Textarea)
-                control.value = detail::line_endings(detail::text(node), true);
+                control.value = detail::line_endings(node->get_attr("data-xj380-value",
+                    detail::text(node).c_str()), true);
             else if (control.kind == Kind::Checkbox || control.kind == Kind::Radio)
                 control.value = detail::has(node, "value") ? detail::attr(node, "value") : "on";
             else control.value = detail::line_endings(detail::attr(node, "value"), false);
@@ -482,10 +485,19 @@ public:
             result.error = "This control has no enabled form.";
             return result;
         }
-        const auto &origin = controls[source];
-        auto owner = origin.form;
-        const Control *submitter = origin.kind == Kind::Submit ? &origin : nullptr;
-        if (!submitter && origin.editable())
+        return submit_owner(controls[source].form, document_url, base_url, source);
+    }
+
+    // form.submit() has no submitter and bypasses submit events. It must not
+    // inherit a button's name, formaction or disabled default-button state.
+    Submission submit_owner(const litehtml::element::ptr &owner, const std::string &document_url,
+                            const std::string &base_url, std::size_t source = npos) const
+    {
+        Submission result;
+        if (!owner) { result.error = "The form is detached."; return result; }
+        const Control *submitter = source < controls.size() && controls[source].kind == Kind::Submit ?
+            &controls[source] : nullptr;
+        if (!submitter && source < controls.size() && controls[source].editable())
         {
             for (const auto &control : controls)
             {
@@ -588,6 +600,8 @@ private:
     {
         if (control.kind == Kind::Select) sync_select(control);
         else control.element->set_attr("value", control.value.c_str());
+        if (control.kind == Kind::Textarea)
+            control.element->set_attr("data-xj380-value", control.value.c_str());
         // litehtml has no public attribute-removal API. Do not turn an unchecked
         // boolean attribute into checked="false" (which is still checked HTML).
         if (control.kind == Kind::Checkbox || control.kind == Kind::Radio)

@@ -566,7 +566,7 @@ python3 tests/run_browser_forms_qemu.py --live-relay
 QEMU 脚本使用磁盘副本及本地搜索服务器验证中文输入、真实系统剪贴板、GET 隐藏参数、
 重定向 Cookie、结果链接、翻页、返回和再次搜索，并保存截图与请求日志。`--live` 另行访问
 真实百度；其网络错误、验证码、结果页和实际结果/翻页操作单独记录，不能用本地回归通过
-代替真实网站成功。当前没有通用 JavaScript/DOM 执行能力，脚本验证页面仍可能阻止搜索。
+代替真实网站成功。该轮基线尚无通用 JavaScript/DOM 执行能力；新增运行时的支持范围见下文。
 
 `--live-relay` 仅在测试探针中转发公开百度域名的 HTTP/TLS 字节，经 Windows 本地
 `127.0.0.1:7890` CONNECT 代理出站。真实域名解析、SNI 和证书校验仍由 guest 完成；
@@ -575,10 +575,10 @@ QEMU 脚本使用磁盘副本及本地搜索服务器验证中文输入、真实
 `--live-http` 显式从 HTTP 首页开始真实站点测试，用于区分 HTTP 入口与 HTTPS 脚本跳转；
 它不会改变产品浏览器的 HTTPS 重定向策略。
 
-本轮实测（2026-11-01）：构建、浏览器主机回归及剪贴板专项通过；QEMU 本地搜索链
+接入 JavaScript 前的实测（2026-11-01）：构建、浏览器主机回归及剪贴板专项通过；QEMU 本地搜索链
 29 项检查通过。经测试专用宿主转发后，真实百度 HTTPS 首页返回 227 字节的脚本降级
 导航；显式 HTTP 首页返回约 740 KiB，可以显示页面，但 CSS 隐藏了原生
-`#form.virtual-form`，实际搜索交互依赖脚本生成的控件和 DOM 事件。因此本阶段尚未达到
+`#form.virtual-form`，实际搜索交互依赖脚本生成的控件和 DOM 事件。因此该轮尚未达到
 真实百度中文搜索、结果访问和翻页的验收目标。详细结果和截图位于构建目录
 `out/browser-verification/verification.json`，不能把其中的本地回归 PASS 当成实站通过。
 
@@ -588,3 +588,98 @@ QEMU 脚本使用磁盘副本及本地搜索服务器验证中文输入、真实
 完全透明像素保留目标、不透明图片保留直接上传路径；半透明目标的 Alpha 也参与计算。
 运行 `python3 tests/run_browser_alpha_qemu.py` 可在无网络的 QEMU 副本内验证真实 PNG、
 半透明颜色、缩放裁剪和目标 Alpha，并保存像素检查结果与截图。
+
+## 浏览器 JavaScript 与活动 DOM
+
+浏览器已接入 MIT 许可的 QuickJS 核心，来源、版本、归档校验值和本地集成差异见
+`third_party/quickjs/XJ380_INTEGRATION.md`。网页脚本在浏览器事件线程上执行；不链接
+QuickJS 的 shell、文件系统、进程或原生模块加载接口。每个文档使用独立运行时，设置
+64 MiB JS 堆、栈与执行工作量上限；浏览器还限制单段脚本、总脚本字节数、脚本个数和
+动态 DOM 节点数量。无限循环会中断并记录错误。
+
+QuickJS 的数学调用使用浏览器私有的 `xj380_js_*` 实现，避免继承现有用户运行时中
+不兼容的浮点调用约定和大参数三角函数循环；不改变内核、TLS 或其他应用的数学符号。
+其中的 musl 数学源码及许可证、来源校验值见 `third_party/musl_math/README.md` 和 `UPSTREAM.json`。
+主机回归包含极大参数、非整数、非有限值和原生函数导出检查，QEMU 探针另外验证实际
+用户态 ELF 中的执行结果。
+
+原先的字面量脚本兼容语法已替换为真实 JavaScript 执行。经典内联、外链、defer/async
+以及脚本插入的外链可以操作同一棵 litehtml DOM，保留节点和事件监听器身份。支持基础
+选择器、属性、文本、HTML 片段、节点创建/插入/移除/克隆、style/classList、表单值、
+DOMContentLoaded/load、捕获/冒泡与取消默认动作、定时器、Promise 微任务和基础
+MutationObserver。原生中文输入触发 input；点击和提交经过页面事件处理后才执行默认动作。
+原生左键输入派发 mousedown、mouseup、click；脚本元素的 load/error 不冒泡到 window。
+script/style 源码及 textarea/title 的文本按各自解析上下文保留，避免将模板和 CSS 拆成
+大量布局文本节点。DOM 相邻节点通过原生树查询，临时集合的方法共享函数，不形成数组自循环。
+浏览器旧式 RegExp 捕获属性和 Storage 原型也提供通用实现，供现有站点模块加载器使用。
+表单对象支持按 name/id 访问唯一所属控件，包含通过 form 属性关联的外部控件，并跟随
+改名和移动更新；尚未提供同名多控件的完整 RadioNodeList。链接对象提供 href 及基础
+URL 分量读写，供站点导航和同源检查使用。
+脚本发起的导航和 form.submit 在 VM 返回后处理，避免网络导航或重建文档重入运行时。
+
+DOM 包装对象的父子边和监听器状态接入 QuickJS 的循环垃圾回收，文档只保留当前根；
+已移除但仍被脚本引用的子树保留节点身份和监听器，待执行脚本由加载器暂时保留。
+DOM 按实际存活数量计入 50,000 个节点上限，初始解析、片段和深克隆都计入预算；反复创建后
+丢弃节点不会累加消耗永久配额。定时器批次在回调结束后检查真实经过时间，让资源队列
+有机会继续推进；单个脚本仍受执行工作量限制。
+
+`queueMicrotask` 和内部 MutationObserver 交付直接进入 QuickJS 原生任务队列，不依赖
+页面可替换的全局 Promise 或其原型方法。各微任务与观察回调独立报告异常，其他待执行
+任务继续推进；执行工作量上限仍保留。该边界避免 Promise 兼容层反向调用
+`queueMicrotask` 时形成递归并累积错误堆栈。
+
+XMLHttpRequest 通过原有 HTTP/TLS 通路执行同源 GET，保留实际响应状态和失败；初始 URL
+及重定向后的最终 URL 都检查同源。POST、额外请求头、跨源读取及未实现的响应类型明确
+失败。document.cookie 使用现有 Cookie jar，隐藏 HttpOnly Cookie，并拒绝脚本覆盖它们。
+HTTP 响应支持单个完整 gzip member，复用第一方归档解压器并校验头、CRC 和实际展开大小；
+编码数据与展开数据都受响应预算限制，损坏、超额或未实现的编码不会按成功响应处理。
+
+这是基础 DOM 集成，并非完整 Web 平台：当前先解析文档再执行初始脚本，document.write
+追加到 body；尚无完整 HTML 增量解析、ES 模块加载、Worker、Canvas 或完整浏览器布局 API。
+localStorage/sessionStorage 目前只在当前文档的运行时内保存。复杂网站的框架兼容性必须
+通过真实页面验证，不能从语法支持或本地示例成功推断实站可用。
+MutationObserver 当前通过登记集合保留观察目标；调用 `disconnect()` 会释放登记，尚未
+实现对孤立观察子树的弱登记回收。HTML 片段另有保守的标记数量预检。
+行内 SVG 通过第一方替换元素接入既有图片解码、缓存与 Alpha 合成路径，保留真实 DOM，
+支持 width/height、viewBox 比例及基础矢量属性。小型自包含矢量不占用网络传输队列。
+序列化上限为 128 KiB、4096 个节点、128 层；单次光栅化最大 4096 边长、400 万像素。
+外部图片、foreignObject、文字、滤镜及完整 SVG CSS 尚不支持；currentColor 当前使用 RGB
+分量，显式 fill-opacity 等透明度继续由已有解码器处理。CSS `calc()` 仍有缺口。
+`--live-layout` 验证原页面 SVG 下一页本身的可见布局和鼠标命中，不使用数字页码替代。
+
+```sh
+XJ380_BROWSER_HOST_OBJECTS=/tmp/xj380-browser-host python3 -m unittest discover -s tests -p 'test_browser*.py'
+python3 tests/run_browser_forms_qemu.py --live-relay --require-live
+python3 tests/run_browser_forms_qemu.py --live-layout --live-relay --require-live --artifact-dir out/browser-verification/layout
+```
+
+QEMU 回归另含由 JavaScript 创建的中文搜索表单、input/submit 监听器修改字段、委托点击
+取消默认动作、location 导航、6 万个临时节点与循环监听器回收，以及触及 64 MiB 上限后
+释放数据并继续操作 DOM。错误堆栈的内存不足路径另有逐次分配失败回归，验证对象保活
+及临时缓冲区清理。真实百度只操作页面实际可见的控件，结果访问与翻页必须
+实际成功；验证码、脚本异常和未完成的资源分别记录。默认报告、日志和截图保存在
+`out/browser-verification/js`，原始临时工作目录也记录在结果中。
+
+JavaScript 接入阶段（2026-11-02，QEMU 第 12/13 轮）：29 项主机回归和 50 项 QEMU 本地检查通过。真实入口为
+`https://www.baidu.com/`，执行原站脚本跳转后，在页面可见输入框输入“星际工作室”并
+通过页面按钮搜索，实际显示百度结果。QEMU 第 12 轮还通过结果链接打开了
+`https://www.xingjisoft.com/`，但返回结果页时收到百度安全验证。
+第 13 轮调整为先翻页：原生命中并点击原页面可见页码“2”，原链接包含中文查询和
+`pn=10`；服务器将该请求重定向到 `wappass.baidu.com`，未取得第二页结果，也未继续
+点击该页结果。因此严格实站验收仍为 FAIL，不能把不同轮次的单项成功合并为整链通过。
+分轮报告、源码校验、日志和截图见 `out/browser-verification/js/runs`。
+这两轮仍有裁剪和下一页 SVG 图标零宽问题，星际工作室正文当时也尚未完整显示。
+
+后续布局修复排除了 Flex 中绝对定位/固定定位装饰的占位，并修复了未定高度下百分比图片
+尺寸与列式 Flex 的高度确定性。星际工作室首页本来就包含完整 SSR 正文；先前正文被装饰
+挤到屏外，百分比图片又造成内容高度反馈和页脚提前覆盖，并非必须执行 ES 模块才能显示。
+
+布局修复阶段的 LAYOUT2 独立 QEMU 实测通过：30 项主机回归、50 项 QEMU 本地检查通过，
+真实首页标题、介绍、作品与工作室正文均有可见的原生文本盒及截图。随后从百度真实首页
+输入“星际工作室”搜索，点击原页面 15×15 的 SVG 下一页箭头中心，取得 `pn=10` 的第二页
+不同结果，再点击原结果链接打开 `https://game.zol.com.cn/1102/11021571.html`，实际显示文章
+标题和正文。该轮严格报告为 PASS、`target_complete=true`，详见
+`out/browser-verification/layout/README.md`；失败的 LAYOUT1 原始证据单独保留。
+该测试仍经上述测试专用 CONNECT 中转，guest 负责 TLS 验证；中转仅增加了原结果文章的
+精确公开主机 `game.zol.com.cn`。部分脚本/静态资源仍可能超时或达到预算，页面的间距、
+网格、渐变等布局仍有差异，本轮通过不代表完整 Web 平台兼容。

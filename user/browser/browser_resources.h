@@ -50,6 +50,16 @@ public:
                 job->priority = std::min(job->priority, priority);
                 return true;
             }
+        if (jobs_.size() >= 64 && (kind & BrowserScript))
+        {
+            // Decoded image pixels live in the embedding's image cache. Retire
+            // an already released transfer so late script modules can load
+            // without increasing the bounded queue or evicting stylesheets.
+            const auto retired = std::find_if(jobs_.begin(), jobs_.end(), [](const auto &job) {
+                return job->kind == BrowserImage && job->finished && job->delivered && job->response.body.empty();
+            });
+            if (retired != jobs_.end()) jobs_.erase(retired);
+        }
         if (jobs_.size() >= 64) return false;
         std::unique_ptr<Job> job(new Job);
         job->url = url;
@@ -131,14 +141,14 @@ public:
         }
     }
 
-    std::vector<const Job *> poll()
+    std::vector<const Job *> poll(unsigned int external_active = 0)
     {
         std::vector<Job *> order;
         for (auto &job : jobs_) if (!job->finished) order.push_back(job.get());
         std::stable_sort(order.begin(), order.end(), [](const Job *a, const Job *b) {
             return a->priority != b->priority ? a->priority < b->priority : a->turn < b->turn;
         });
-        auto count = active();
+        auto count = active() + external_active;
         const auto started = browser_http_now_ms();
         for (auto *job : order)
         {
@@ -158,7 +168,8 @@ public:
                     if ((job->kind & BrowserImage) && !(job->kind & BrowserStylesheet) &&
                         retained >= 16 * 1024 * 1024) continue;
                     auto options = options_;
-                    if (job->kind & (BrowserStylesheet | BrowserScript)) options.max_response_bytes = 256 * 1024;
+                    if (job->kind & BrowserStylesheet) options.max_response_bytes = 256 * 1024;
+                    if (job->kind & BrowserScript) options.max_response_bytes = 2 * 1024 * 1024;
                     job->task.reset(new BrowserFetchTask(job->url, options));
                 }
             }

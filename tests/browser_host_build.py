@@ -65,3 +65,46 @@ def build_litehtml(work, sanitize=True, jobs=4):
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return list(pool.map(compile_one, sources))
+
+
+def build_quickjs(work, sanitize=True, jobs=4):
+    """Build only the MIT engine core and the first-party DOM host binding."""
+    cache = os.environ.get("XJ380_BROWSER_HOST_OBJECTS")
+    work = Path(cache) / ("js-sanitized" if sanitize else "js-plain") if cache else Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    engine = ROOT / "third_party/quickjs"
+    sources = [engine / name for name in ("quickjs.c", "libregexp.c", "libunicode.c", "cutils.c", "dtoa.c")]
+    sources += [ROOT / "user/browser/browser_js.cpp"]
+    math_source = ROOT / "user/browser/browser_js_math.c"
+    sources += [math_source]
+    math_headers = [ROOT / "user/browser" / name for name in
+                    ("browser_js_math.h", "browser_js_math_redirect.h", "browser_js_math_extra.h")]
+    math_stamp = max(p.stat().st_mtime_ns for p in math_headers + list((ROOT / "third_party/musl_math").glob("*")))
+    core_stamp = max(p.stat().st_mtime_ns for p in engine.glob("*.h"))
+    core_stamp = max(core_stamp, *(p.stat().st_mtime_ns for p in math_headers))
+    binding_headers = [ROOT / "user/browser/browser_js.h", ROOT / "user/browser/browser_js_bootstrap.h"]
+    binding_headers += list(ENGINE.rglob("*.h"))
+    binding_stamp = max(core_stamp, *(p.stat().st_mtime_ns for p in binding_headers))
+    def compile_one(source):
+        output = work / (source.stem + ".o")
+        cpp = source.suffix == ".cpp"
+        stamp = binding_stamp if cpp else math_stamp if source == math_source else core_stamp
+        command = [os.environ.get("CXX", "g++") if cpp else os.environ.get("CC", "gcc"),
+                   "-std=c++17" if cpp else "-std=c11", "-O1", "-g", "-fno-pie",
+                   "-fwrapv", "-D_GNU_SOURCE", "-DCONFIG_XJ380_SINGLE_THREAD", '-DCONFIG_VERSION="2026-06-04"']
+        if source == math_source:
+            command += ["-fno-builtin", "-ffp-contract=off"]
+        elif not cpp:
+            command += ["-include", str(ROOT / "user/browser/browser_js_math_redirect.h")]
+        command += sanitizer_flags(sanitize) + include_flags() + ["-c", str(source), "-o", str(output)]
+        marker = output.with_suffix(".command")
+        signature = "\n".join(command)
+        if (output.exists() and marker.exists() and marker.read_text() == signature
+                and output.stat().st_mtime_ns >= max(stamp, source.stat().st_mtime_ns)):
+            return output
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode: raise RuntimeError(str(source) + "\n" + result.stderr)
+        marker.write_text(signature)
+        return output
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        return list(pool.map(compile_one, sources))

@@ -51,8 +51,8 @@ inline bool browser_html_has_stylesheet_rel(const char *rel)
 
 // Discover script and stylesheet metadata using HTML parsing rules, rather than
 // searching comments, attributes, textarea/title contents or inert templates.
-// The browser still decides which script MIME types its compatibility grammar
-// supports. Call this before removing any <noscript> markers.
+// The browser decides which script MIME types its JavaScript runtime supports.
+// Call this before removing any <noscript> markers.
 inline BrowserHtmlScripts browser_html_scripts(const std::string &html)
 {
     BrowserHtmlScripts result;

@@ -13,6 +13,14 @@ int main()
     assert(jar.generation(now) > initial_generation);
     assert(jar.store(origin, "local=2", now)); // Default path is /a.
     assert(jar.header(origin, origin, true, now) == "local=2; root=1");
+    assert(jar.header(origin, origin, true, now, false, true) == "local=2");
+    const auto protected_generation = jar.generation(now);
+    assert(!jar.store(origin, "root=stolen; Path=/; Secure", now, origin, true, false, true));
+    assert(!jar.store(origin, "hidden=1; HttpOnly", now, origin, true, false, true));
+    assert(jar.generation(now) == protected_generation);
+    assert(jar.store(origin, "visible=js; Path=/", now, origin, true, false, true));
+    assert(jar.header(origin, origin, true, now, false, true) == "local=2; visible=js");
+    assert(jar.store(origin, "visible=; Path=/; Max-Age=0", now, origin, true, false, true));
     assert(jar.header("https://www.example.test/another", origin, true, now) == "root=1");
     assert(jar.header("https://sibling.example.test/a/b", origin, true, now).empty());
     assert(jar.header("http://www.example.test/a/b", origin, true, now) == "local=2");

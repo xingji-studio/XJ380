@@ -360,7 +360,7 @@ int main()
         assert(completed.size() == 1 && completed[0]->url == image.final_url);
         assert(starts.size() == 2 && starts[0] == "https://a.test/critical.css" &&
                starts[1] == "https://a.test/app.js");
-        assert(limits["https://a.test/app.js"] == 256 * 1024);
+        assert(limits["https://a.test/app.js"] >= 600 * 1024 && limits["https://a.test/app.js"] <= 8 * 1024 * 1024);
         assert(!created["https://a.test/later.png"] && queue.pending(BrowserImage));
         queue.release_body(image.final_url);
         queue.poll();
@@ -493,5 +493,40 @@ int main()
         assert(queue.poll().empty() && starts.empty() && !queue.pending() && !queue.active());
     }
     assert(!live_tasks && !live_handles);
+    fixture();
+    {
+        BrowserResourceQueue queue;
+        queue.reset({}, nullptr);
+        for (unsigned i = 0; i < 64; ++i)
+            assert(queue.enqueue("https://a.test/decoded-" + std::to_string(i), BrowserImage));
+        drain(queue);
+        queue.release_body("https://a.test/decoded-0");
+        assert(queue.enqueue("https://a.test/large-module.js", BrowserScript));
+        assert(!queue.find("https://a.test/decoded-0"));
+        assert(!queue.enqueue("https://a.test/unbounded-image", BrowserImage));
+        drain(queue);
+        assert(limits["https://a.test/large-module.js"] >= 600 * 1024);
+        assert(limits["https://a.test/large-module.js"] <= 8 * 1024 * 1024);
+    }
+
+    fixture();
+    {
+        BrowserResourceQueue queue;
+        queue.reset({}, nullptr);
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            const auto url = "https://a.test/shared-slots-" + std::to_string(i);
+            plans[url].progress_to_finish = 100;
+            assert(queue.enqueue(url, BrowserScript));
+        }
+        queue.poll(3); // A parser-blocking fetch and other external work share the same four slots.
+        assert(queue.active() == 1 && starts.size() == 1);
+        queue.poll(3);
+        assert(queue.active() == 1 && starts.size() == 1);
+        queue.poll(0);
+        assert(queue.active() == 4 && starts.size() == 4);
+        queue.cancel();
+    }
+
     std::puts("browser resource queue: priority, four connections, dedup, backoff, cancel, reset and local data PASS");
 }

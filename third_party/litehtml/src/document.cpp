@@ -324,7 +324,8 @@ void document::create_node(void* gnode, elements_list& elements, bool parseTextN
 					ret = create_element(str.c_str(), attrs);
 				}
 			}
-			if (!strcmp(tag, "script"))
+			if (!strcmp(tag, "script") || !strcmp(tag, "style") ||
+				!strcmp(tag, "textarea") || !strcmp(tag, "title"))
 			{
 				parseTextNode = false;
 			}
@@ -383,6 +384,11 @@ void document::create_node(void* gnode, elements_list& elements, bool parseTextN
 	break;
 	case GUMBO_NODE_WHITESPACE:
 	{
+		if (!parseTextNode)
+		{
+			elements.push_back(std::make_shared<el_text>(node->v.text.text, shared_from_this()));
+			break;
+		}
 		string str = node->v.text.text;
 		for (size_t i = 0; i < str.length(); i++)
 		{
@@ -1121,13 +1127,16 @@ void document::append_children_from_string(element& parent, const char* str, boo
 	// This is require to prevent creating html, head, body tags around the fragment
 	// Although Gumbo always creates html tag anyway. We have to ignore it in create_node.
 	opts.fragment_context = GUMBO_TAG_BODY;
+	const bool rcdata = parent.tag() == _textarea_ || parent.tag() == _title_;
+	if (parent.tag() == _textarea_) opts.fragment_context = GUMBO_TAG_TEXTAREA;
+	else if (parent.tag() == _title_) opts.fragment_context = GUMBO_TAG_TITLE;
 	// parse document into GumboOutput
 	GumboOutput* output = gumbo_parse_with_options(&opts, str, strlen(str));
 
 	// Create litehtml::elements.
 	elements_list child_elements;
 	// Create elements excluding the root node
-	create_node(output->root, child_elements, true, false);
+	create_node(output->root, child_elements, !rcdata, false);
 
 	// Destroy GumboOutput
 #ifndef LITEHTML_KEEP_GUMBO_OUTPUT
@@ -1136,10 +1145,18 @@ void document::append_children_from_string(element& parent, const char* str, boo
 
 	auto parent_render = parent.get_render_item();
 
+    // A detached JavaScript-created parent has no computed inherited font yet.
+    // Initialize it before computing the newly parsed fragment descendants.
+    if (!parent_render)
+    {
+        parent.apply_stylesheet(m_master_css);
+        parent.compute_styles(false);
+    }
+
 	if (replace_existing)
 	{
 		parent.clearRecursive();
-		parent_render->children().clear();
+		if (parent_render) parent_render->children().clear();
 	}
 
 	// Let's process created elements tree
@@ -1189,3 +1206,40 @@ void document::dump(dumper& cout)
 }
 
 } // namespace litehtml
+
+// XJ380 browser live-DOM integration. Drop old selector references before replacing
+// stylesheets, and reparse style/link nodes exactly once per rebuild.
+void litehtml::document::rebuild()
+{
+    if (!m_root) return;
+    m_over_element.reset();
+    m_active_element.reset();
+    m_root_render.reset();
+    m_tabular_elements.clear();
+    m_fixed_boxes.clear();
+    m_root->reset_styles();
+    m_css.clear();
+    m_styles = css();
+    m_media_lists.clear();
+    container()->get_media_features(m_media);
+    m_root->apply_stylesheet(m_master_css);
+    m_root->parse_attributes();
+    for (const auto &sheet : m_css)
+    {
+        media_query_list_list::ptr media;
+        if (!sheet.media.empty())
+        {
+            media = make_shared<media_query_list_list>();
+            media->add(parse_media_query_list(sheet.media, shared_from_this()));
+        }
+        m_styles.parse_css_stylesheet(sheet.text, sheet.baseurl, shared_from_this(), media);
+    }
+    m_styles.sort_selectors();
+    update_media_lists(m_media);
+    m_root->apply_stylesheet(m_styles);
+    m_root->apply_stylesheet(m_user_css);
+    m_root->compute_styles();
+    m_root_render = m_root->create_render_item(nullptr);
+    fix_tables_layout();
+    if (m_root_render) m_root_render = m_root_render->init();
+}

@@ -1606,3 +1606,17 @@ void html_tag::map_to_dimension_property_ignoring_zero(string_id prop_name, stri
 }
 
 } // namespace litehtml
+
+void litehtml::html_tag::reset_styles()
+{
+    m_style.clear();
+    element::reset_styles();
+}
+
+void litehtml::html_tag::remove_attr(const char *name)
+{
+    if (!name) return;
+    const auto key = lowcase(name);
+    if (key == "id" || key == "class") set_attr(name, "");
+    m_attrs.erase(key);
+}

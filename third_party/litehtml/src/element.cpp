@@ -464,7 +464,15 @@ bool element::is_only_child(const element::ptr& /*el*/, bool /*of_type*/) const	
 void element::get_content_size( size& /*sz*/, pixel_t /*max_width*/ )				LITEHTML_EMPTY_FUNC
 bool element::appendChild(const ptr &/*el*/)										LITEHTML_RETURN_FUNC(false)
 bool element::removeChild(const ptr &/*el*/)										LITEHTML_RETURN_FUNC(false)
-void element::clearRecursive()														LITEHTML_EMPTY_FUNC
+void element::clearRecursive()
+{
+    for (const auto &child : m_children)
+    {
+        child->clearRecursive();
+        child->parent(nullptr);
+    }
+    m_children.clear();
+}
 string_id element::id() const														LITEHTML_RETURN_FUNC(empty_id)
 string_id element::tag() const														LITEHTML_RETURN_FUNC(empty_id)
 const char* element::get_tagName() const											LITEHTML_RETURN_FUNC("")
@@ -501,3 +509,15 @@ int element::select(const css_element_selector& /*selector*/, bool /*apply_pseud
 element::ptr element::find_ancestor(const css_selector& /*selector*/, bool /*apply_pseudo*/, bool* /*is_pseudo*/) LITEHTML_RETURN_FUNC(nullptr)
 
 } // namespace litehtml
+
+// XJ380: reset selector ownership before reparsing a mutated live DOM.
+void litehtml::element::reset_styles()
+{
+    m_renders.clear();
+    m_used_styles.clear();
+    for (const auto &child : m_children) child->reset_styles();
+}
+
+void litehtml::element::remove_attr(const char *)
+{
+}

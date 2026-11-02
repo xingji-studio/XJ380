@@ -1374,7 +1374,15 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
 			}
 			if(height)
 			{
-				calc_cb_length(*height, cb_context.height, ret.height);
+				// A positive numeric estimate does not make an auto containing
+				// block height a definite basis for percentage heights.
+				if (!height->is_predefined() && height->units() == css_units_percentage &&
+					cb_context.height.type == containing_block_context::cbc_value_type_auto)
+				{
+					ret.height.value = 0;
+					ret.height.type = containing_block_context::cbc_value_type_auto;
+				}
+				else calc_cb_length(*height, cb_context.height, ret.height);
 			}
 		}
 		if (ret.width.type != containing_block_context::cbc_value_type_auto && (src_el()->css().get_display() == display_table || src_el()->is_root()))

@@ -305,6 +305,29 @@ int main()
     result = browser_fetch_url("http://a.test/", limit);
     assert(!result.ok && result.error_code == -EMSGSIZE && result.body.empty() && objects.empty());
 
+    // Independent Python gzip output: the server can send compressed content
+    // despite Accept-Encoding: identity. Both wire and decoded sizes are bounded.
+    static const char gzip_body[] =
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\x4b\xaf\xca\x2c\x50\x48"
+        "\x49\x4d\xce\x4f\x49\x4d\x51\x28\x4a\x2d\x2e\xc8\xcf\x2b\x4e\x05"
+        "\x00\x68\x71\x9c\xcf\x15\x00\x00\x00";
+    const auto compressed_response = [](const char *body, std::size_t size) {
+        return "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: text/plain; charset=utf-8\r\n"
+               "Content-Length: " + std::to_string(size) + "\r\n\r\n" + std::string(body, size);
+    };
+    fixture({compressed_response(gzip_body, sizeof(gzip_body) - 1)});
+    result = browser_fetch_url("http://a.test/gzip");
+    assert(result.ok && result.body == "gzip decoded response" && result.charset == "utf-8" && objects.empty());
+
+    static const char gzip_expansion[] =
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\x73\x74\x1c\x05\xa3\x60"
+        "\x14\x8c\x54\x00\x00\x1a\xfb\x37\xb7\x00\x04\x00\x00";
+    fixture({compressed_response(gzip_expansion, sizeof(gzip_expansion) - 1)});
+    BrowserFetchOptions decoded_limit;
+    decoded_limit.max_response_bytes = 128;
+    result = browser_fetch_url("http://a.test/gzip-expansion", decoded_limit);
+    assert(!result.ok && result.body.empty() && objects.empty());
+
     fixture({"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing"});
     result = browser_fetch_url("http://a.test/");
     assert(result.ok && result.status_code == 404 && result.body == "missing" && objects.empty());

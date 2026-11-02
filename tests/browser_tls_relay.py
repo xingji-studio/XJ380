@@ -3,8 +3,9 @@
 This forwards TLS bytes unchanged, and plain HTTP for explicitly opened HTTP
 URLs. The guest/browser still negotiates TLS with and verifies the real public
 server. No CA injection, HTTPS interception or product networking changes are
-involved. Only allowlisted public Baidu hostnames in SNI or HTTP Host may be
-tunneled, to ports 443 and 80 respectively.
+involved. Only the public Baidu resources and xingjisoft.com result destination
+named in the browser verification scope may be tunneled, to ports 443 and 80
+respectively. SNI and HTTP Host must pass the same strict domain allowlist.
 """
 import argparse
 import base64
@@ -17,7 +18,10 @@ import threading
 import time
 
 
-ALLOWED_SUFFIXES = ("baidu.com", "bdstatic.com", "bcebos.com")
+ALLOWED_SUFFIXES = ("baidu.com", "bdstatic.com", "bcebos.com", "xingjisoft.com")
+# The real page-2 result selected in LAYOUT1 redirects to this public news host.
+# Keep it exact: unrelated hosts under zol.com.cn are not implicitly trusted.
+ALLOWED_HOSTS = ("game.zol.com.cn",)
 
 
 def allowed_host(host):
@@ -25,7 +29,7 @@ def allowed_host(host):
         return False
     if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") for label in host.split(".")):
         return False
-    return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_SUFFIXES)
+    return host in ALLOWED_HOSTS or any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_SUFFIXES)
 
 
 def client_hello_sni(connection):
@@ -95,7 +99,7 @@ def client_hello_sni(connection):
                     if name_type == 0:
                         host = extension[cursor:cursor + name_size].decode("ascii").lower()
                         if not allowed_host(host):
-                            raise ValueError("SNI is outside the public Baidu allowlist")
+                            raise ValueError("SNI is outside the browser verification allowlist")
                         return host, bytes(wire)
                     cursor += name_size
             position += size
@@ -118,7 +122,7 @@ def http_request_host(connection):
         raise ValueError("only public GET/HEAD requests may be relayed")
     hosts = [line.split(":", 1)[1].strip().lower() for line in lines[1:] if line.lower().startswith("host:")]
     if len(hosts) != 1 or not allowed_host(hosts[0]):
-        raise ValueError("HTTP Host is outside the public Baidu allowlist")
+        raise ValueError("HTTP Host is outside the browser verification allowlist")
     return hosts[0], bytes(wire)
 
 
@@ -301,7 +305,7 @@ def main():
     parser.add_argument("--probe", default="www.baidu.com", help="allowlisted SNI hostname to verify")
     args = parser.parse_args()
     if not allowed_host(args.probe):
-        parser.error("probe host is outside the public Baidu allowlist")
+        parser.error("probe host is outside the browser verification allowlist")
     with VerifiedTlsRelay() as relay:
         context = ssl.create_default_context()
         with socket.create_connection(("127.0.0.1", relay.port), timeout=20) as raw:

@@ -995,14 +995,36 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         n.build(obj, "browser_hosted_cc", src)
         webp_objs.append(obj)
 
+    # QuickJS core is MIT licensed. Do not link its OS/libc or module-loader bindings.
+    quickjs_objs: list[Path] = []
+    for name in ("quickjs.c", "libregexp.c", "libunicode.c", "cutils.c", "dtoa.c"):
+        src = Path("third_party/quickjs") / name
+        obj = Path("out/browser/quickjs") / name.replace(".c", ".o")
+        n.build(obj, "browser_hosted_cc", src, variables={"browser_hosted_cflags":
+            '$BROWSER_HOSTED_CFLAGS -fwrapv -D_GNU_SOURCE -DCONFIG_XJ380_SINGLE_THREAD '
+            '-include user/browser/browser_js_math_redirect.h -DCONFIG_VERSION=\\\"2026-06-04\\\"'},
+            implicit=[Path("user/browser/browser_js_math_redirect.h"), Path("user/browser/browser_js_math.h")])
+        quickjs_objs.append(obj)
+    browser_math = Path("out/browser/browser_js_math.o")
+    n.build(browser_math, "browser_hosted_cc", "user/browser/browser_js_math.c",
+            variables={"browser_hosted_cflags": "$BROWSER_HOSTED_CFLAGS -fno-builtin -ffp-contract=off"},
+            implicit=find_files("third_party/musl_math", (".c", ".h")))
+    quickjs_objs.append(browser_math)
+
     # First-party browser glue is compiled after the vendored parsers/decoders
     # so the final link line reads from platform code toward dependencies.
     browser_objs: list[Path] = []
-    for name in ("browser_app.cpp", "browser_fetch.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp", "browser_parser_memory.cpp"):
+    for name in ("browser_app.cpp", "browser_js.cpp", "browser_js_native.cpp", "browser_fetch.cpp",
+                 "browser_content_encoding.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp", "browser_inline_svg.cpp",
+                 "browser_parser_memory.cpp"):
         src = Path("user/browser") / name
         obj = Path("out/browser") / name.replace(".cpp", ".o")
         n.build(obj, "browser_hosted_cxx", src, implicit=xapi_headers + user_headers + browser_headers)
         browser_objs.append(obj)
+    browser_deflate = Path("out/browser/archive_deflate.o")
+    n.build(browser_deflate, "browser_hosted_cxx", "user/xarchive/deflate.cpp",
+            implicit=[Path("user/xarchive/deflate.h")])
+    browser_objs.append(browser_deflate)
     browser_start = Path("out/browser/browser_start.o")
     browser_bridge = Path("out/browser/browser_http_bridge.o")
     user_compile(n, browser_bridge, "user/browser/browser_http_bridge.cpp", "$user_cflags", common_implicit + browser_headers)
@@ -1020,7 +1042,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     n.build(
         "out/browser.elf",
         "link_browser",
-        browser_runtime + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
+        browser_runtime + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + quickjs_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
         implicit=[browser_builtins, Path("user/browser/browser_eh_frame.ld")],
     )
     targets.append(Path("out/browser.elf"))

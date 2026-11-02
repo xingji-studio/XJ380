@@ -3,12 +3,14 @@
 #include "browser_ui.h"
 #include "browser_http_bridge.h"
 #include "browser_image_decode.h"
+#include "browser_inline_svg.h"
 #include "browser_platform.h"
 #include "browser_events.h"
 #include "browser_parser_memory.h"
 #include "browser_html_scripts.h"
 #include "browser_url.h"
 #include "browser_forms.h"
+#include "browser_js.h"
 #include <litehtml.h>
 #include <litehtml/url.h>
 #include <litehtml/render_image.h>
@@ -47,7 +49,8 @@ constexpr unsigned char BROWSER_KEY_END             = 156;
 constexpr bool BROWSER_ENABLE_LITEHTML = true;
 constexpr const char *BROWSER_USER_CSS =
     "table{font-size:12px;line-height:16px;border-collapse:collapse;}"
-    "td,th{font-size:12px;line-height:16px;padding:2px 4px;}";
+    "td,th{font-size:12px;line-height:16px;padding:2px 4px;}"
+    "noscript{display:none!important;}";
 
 constexpr std::uint32_t COLOR_PANEL = 0xfafaf9ff;
 constexpr std::uint32_t COLOR_TEXT = 0x1f2933ff;
@@ -187,9 +190,23 @@ static std::string shorten_url_for_log(const std::string &url)
 
 static void log_line(const std::string &text)
 {
-    char buffer[512];
-    std::snprintf(buffer, sizeof(buffer), "browser: %s\n", text.c_str());
-    xapi_OutputSerial(buffer);
+    // Preserve JavaScript stack frames instead of silently truncating the
+    // entire diagnostic at the serial call's bounded buffer size.
+    std::size_t offset = 0;
+    do
+    {
+        auto length = std::min<std::size_t>(480, text.size() - offset);
+        const auto newline = text.find('\n', offset);
+        if (newline != std::string::npos && newline - offset < length) length = newline - offset;
+        while (length && offset + length < text.size() &&
+               (static_cast<unsigned char>(text[offset + length]) & 0xc0) == 0x80) --length;
+        if (!length && offset < text.size() && text[offset] != '\n') length = 1;
+        char buffer[512];
+        std::snprintf(buffer, sizeof(buffer), "browser: %.*s\n", static_cast<int>(length), text.data() + offset);
+        xapi_OutputSerial(buffer);
+        offset += length;
+        if (offset < text.size() && text[offset] == '\n') ++offset;
+    } while (offset < text.size());
 }
 
 static std::size_t find_case_insensitive(const std::string &text, const std::string &needle, std::size_t start = 0)
@@ -318,151 +335,6 @@ static int hex_value(char ch)
     return -1;
 }
 
-static std::size_t skip_js_space(const std::string &text, std::size_t pos)
-{
-    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
-        ++pos;
-    }
-    return pos;
-}
-
-static bool decode_js_string_literal(const std::string &text,
-                                     std::size_t start,
-                                     std::string &value,
-                                     std::size_t &next)
-{
-    value.clear();
-    if (start >= text.size()) {
-        return false;
-    }
-
-    const char quote = text[start];
-    if (quote != '"' && quote != '\'' && quote != '`') {
-        return false;
-    }
-
-    std::size_t pos = start + 1;
-    while (pos < text.size()) {
-        const char ch = text[pos++];
-        if (ch == quote) {
-            next = pos;
-            return true;
-        }
-        if (ch != '\\') {
-            if (quote == '`' && ch == '$' && pos < text.size() && text[pos] == '{') {
-                return false;
-            }
-            value.push_back(ch);
-            continue;
-        }
-        if (pos >= text.size()) {
-            return false;
-        }
-
-        const char escaped = text[pos++];
-        switch (escaped) {
-        case '\\':
-        case '\'':
-        case '"':
-        case '`':
-            value.push_back(escaped);
-            break;
-        case 'n':
-            value.push_back('\n');
-            break;
-        case 'r':
-            value.push_back('\r');
-            break;
-        case 't':
-            value.push_back('\t');
-            break;
-        case 'x':
-            if (text.size() - pos < 2)
-            {
-                return false;
-            } else {
-                const int hi = hex_value(text[pos]);
-                const int lo = hex_value(text[pos + 1]);
-                if (hi < 0 || lo < 0) {
-                    return false;
-                }
-                value.push_back(static_cast<char>((hi << 4) | lo));
-                pos += 2;
-            }
-            break;
-        case 'u': {
-            auto read_unit = [&](unsigned &unit) {
-                if (text.size() - pos < 4) return false;
-                unit = 0;
-                for (int i = 0; i < 4; ++i)
-                {
-                    int digit = hex_value(text[pos++]);
-                    if (digit < 0) return false;
-                    unit = (unit << 4) | static_cast<unsigned>(digit);
-                }
-                return true;
-            };
-            unsigned cp;
-            if (!read_unit(cp)) return false;
-            if (cp >= 0xd800 && cp <= 0xdbff)
-            {
-                if (text.size() - pos < 6 || text[pos] != '\\' || text[pos + 1] != 'u') return false;
-                pos += 2;
-                unsigned low;
-                if (!read_unit(low) || low < 0xdc00 || low > 0xdfff) return false;
-                cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
-            } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
-            if (cp <= 0x7f) value.push_back(static_cast<char>(cp));
-            else if (cp <= 0x7ff) {
-                value.push_back(static_cast<char>(0xc0 | (cp >> 6)));
-                value.push_back(static_cast<char>(0x80 | (cp & 63)));
-            } else {
-                if (cp > 0xffff) value.push_back(static_cast<char>(0xf0 | (cp >> 18)));
-                value.push_back(static_cast<char>((cp > 0xffff ? 0x80 : 0xe0) |
-                                                  ((cp >> 12) & (cp > 0xffff ? 63 : 15))));
-                value.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
-                value.push_back(static_cast<char>(0x80 | (cp & 63)));
-            }
-            break;
-        }
-        default:
-            value.push_back(escaped);
-            break;
-        }
-    }
-
-    return false;
-}
-
-static bool parse_js_string_expression(const std::string &text,
-                                       std::size_t start,
-                                       std::string &value,
-                                       std::size_t &next)
-{
-    value.clear();
-    std::size_t pos = skip_js_space(text, start);
-
-    std::string part;
-    std::size_t part_end = pos;
-    if (!decode_js_string_literal(text, pos, part, part_end)) {
-        return false;
-    }
-
-    value += part;
-    pos = skip_js_space(text, part_end);
-    while (pos < text.size() && text[pos] == '+') {
-        pos = skip_js_space(text, pos + 1);
-        if (!decode_js_string_literal(text, pos, part, part_end)) {
-            return false;
-        }
-        value += part;
-        pos = skip_js_space(text, part_end);
-    }
-
-    next = pos;
-    return true;
-}
-
 static bool is_executable_script_type(const std::string &type)
 {
     const std::string lowered = lower_copy(trim_copy(type));
@@ -474,41 +346,12 @@ static bool is_executable_script_type(const std::string &type)
            lowered == "text/jscript";
 }
 
-// The compatibility grammar is deliberately limited to complete, literal-only
-// programs. Unknown syntax rejects the whole program before any effect occurs.
-static bool skip_script_space(const std::string &source, std::size_t &pos)
-{
-    while (pos < source.size())
-    {
-        if (std::isspace(static_cast<unsigned char>(source[pos]))) { ++pos; continue; }
-        if (source.compare(pos, 2, "//") == 0)
-        {
-            pos = source.find('\n', pos + 2);
-            if (pos == std::string::npos) pos = source.size();
-            continue;
-        }
-        if (source.compare(pos, 2, "/*") == 0)
-        {
-            const auto end = source.find("*/", pos + 2);
-            if (end == std::string::npos) return false;
-            pos = end + 2;
-            continue;
-        }
-        break;
-    }
-    return true;
-}
-
+// Discovery is separate from execution so the VM observes the native DOM.
 struct BrowserPreparedDocument
 {
     bool        fallback_used = false;
     std::string html;
-    std::string redirect_url;
-    std::string title_override;
-    int         script_blocks = 0;
-    int         scripts_with_effect = 0;
-    int         document_writes = 0;
-    int         external_scripts = 0;
+    int script_blocks = 0;
 };
 
 enum class BrowserInputMode
@@ -524,6 +367,7 @@ enum class BrowserNavReason
     Normal,
     History,
     Reload,
+    Replace,
 };
 
 enum class BrowserCommand
@@ -557,36 +401,6 @@ struct BrowserButton
 };
 
 enum class BrowserPopup { None, Menu, SiteInfo, ResourceInfo };
-
-static void set_html_title(std::string &html, const std::string &title)
-{
-    if (title.empty()) {
-        return;
-    }
-
-    const std::string escaped = escape_html_text(title);
-    const std::size_t title_pos = find_case_insensitive(html, "<title");
-    if (title_pos != std::string::npos) {
-        const std::size_t title_open_end = html.find('>', title_pos);
-        const std::size_t title_close_pos = find_case_insensitive(html, "</title", title_open_end == std::string::npos ? title_pos : title_open_end + 1);
-        if (title_open_end != std::string::npos && title_close_pos != std::string::npos) {
-            html.replace(title_open_end + 1, title_close_pos - title_open_end - 1, escaped);
-            return;
-        }
-    }
-
-    const std::string title_tag = "<title>" + escaped + "</title>";
-    const std::size_t head_pos = find_case_insensitive(html, "<head");
-    if (head_pos != std::string::npos) {
-        const std::size_t head_end = html.find('>', head_pos);
-        if (head_end != std::string::npos) {
-            html.insert(head_end + 1, title_tag);
-            return;
-        }
-    }
-
-    html.insert(0, "<head>" + title_tag + "</head>");
-}
 
 static bool percent_decode(const std::string &input, std::string &output)
 {
@@ -1111,7 +925,7 @@ private:
     void focus_form(int index, bool select_all = false);
     void tab_form(int direction);
     void activate_form(int index);
-    void submit_form(int index);
+    void submit_form(int index, bool dispatch_event = true);
     void draw_form_control(HDLE hdc, const litehtml::element::ptr &element,
                            const litehtml::position &position, const litehtml::position *clip);
     unsigned long long form_control_id() const
@@ -1144,12 +958,22 @@ private:
 
     struct DeferredScript
     {
-        std::string url, base, marker;
+        std::string url, base, source;
+        litehtml::element::ptr node;
+        bool deferred = false, async = false;
         bool applied = false;
     };
     BrowserResourceQueue resource_jobs_;
     std::vector<std::string> image_decode_queue_;
     std::vector<DeferredScript> deferred_scripts_;
+    std::unique_ptr<BrowserScriptRuntime> script_runtime_;
+    std::vector<litehtml::element::ptr> dynamic_scripts_;
+    litehtml::element::ptr script_submission_;
+    std::string script_navigation_;
+    bool script_replace_ = false, script_dom_ready_ = false, script_load_ready_ = false;
+    bool processing_scripts_ = false;
+    unsigned int executed_scripts_ = 0;
+    std::size_t script_bytes_ = 0;
     std::string prepared_html_;
     unsigned int resource_serial_ = 0, document_serial_ = 0, css_import_count_ = 0;
     bool force_reload_ = false, resource_failed_ = false, processing_resources_ = false;
@@ -1243,9 +1067,13 @@ private:
     void update_retry_status(const BrowserFetchResult &failure, const BrowserRetryStatus &retry);
     void prepare_text_view(const BrowserFetchResult &response);
     BrowserPreparedDocument prepare_document_html(const BrowserFetchResult &response);
-    std::string run_script_compat(const std::string &script_source,
-                                  const std::string &script_base_url,
-                                  BrowserPreparedDocument &prepared);
+    void initialize_scripts(const std::string &url);
+    void pump_scripts();
+    void sync_script_document();
+    void flush_script_submission();
+    bool dispatch_script(const litehtml::element::ptr &target, const std::string &type,
+                         const std::string &key = "", int key_code = 0);
+    void execute_script(const std::string &source, const std::string &url);
     const BrowserFetchResult *find_cached_resource(const std::string &url) const;
     void store_cached_resource(const std::string &url, const BrowserFetchResult &result);
     const CachedImage *find_cached_image(const std::string &url) const;
@@ -1288,7 +1116,7 @@ private:
     bool command_enabled(BrowserCommand command) const;
     void execute_command(BrowserCommand command);
     void navigate_to(const std::string &url, BrowserNavReason reason = BrowserNavReason::Normal);
-    void record_history(const std::string &url);
+    void record_history(const std::string &url, bool replace = false);
     void go_history(int delta);
     void reload_current();
     void stop_loading();
@@ -1335,6 +1163,7 @@ private:
 static BrowserApp *g_app = nullptr;
 
 #include "browser_form_controls.h"
+#include "browser_scripting.h"
 
 void BrowserApp::enqueue_message(unsigned long long type, unsigned long long high, unsigned long long low)
 {
@@ -1395,6 +1224,9 @@ void BrowserApp::drain_messages(bool during_fetch)
 bool BrowserApp::continue_fetch()
 {
     drain_messages(true);
+    // Parser-blocking script IO can take several turns. Advance requests that
+    // the page already started without evaluating JavaScript from inside IO.
+    if (loading_ && !processing_resources_ && !cancelled_) pump_resources(false);
     if (header_dirty_)
     {
         header_dirty_ = false;
@@ -1865,55 +1697,6 @@ void BrowserApp::set_status(const std::string &text)
     invalidate_header();
 }
 
-std::string BrowserApp::run_script_compat(const std::string &source,
-                                          const std::string &document_base,
-                                          BrowserPreparedDocument &prepared)
-{
-    if (source.size() > 256 * 1024) return {};
-    struct Operation { int kind; std::string value; };
-    std::vector<Operation> operations;
-    std::size_t pos = 0, total = 0;
-    while (true)
-    {
-        if (!skip_script_space(source, pos)) return {};
-        if (pos == source.size()) break;
-        if (source[pos] == ';') { ++pos; continue; }
-        const char *names[] = {"document.writeln", "document.write", "document.title",
-                              "window.location.replace", "location.replace", "window.location.assign",
-                              "location.assign", "window.location.href", "location.href", "window.location"};
-        int found = -1;
-        for (int i = 0; i < 10; ++i)
-        {
-            const std::size_t n = std::strlen(names[i]);
-            if (source.compare(pos, n, names[i]) == 0) { found = i; pos += n; break; }
-        }
-        if (found < 0 || !skip_script_space(source, pos)) return {};
-        const bool call = found < 2 || (found >= 3 && found <= 6);
-        if (pos == source.size() || source[pos++] != (call ? '(' : '=')) return {};
-        std::string value;
-        if (!parse_js_string_expression(source, pos, value, pos)) return {};
-        if (!skip_script_space(source, pos)) return {};
-        if (call && (pos == source.size() || source[pos++] != ')')) return {};
-        if (!skip_script_space(source, pos)) return {};
-        if (pos < source.size() && source[pos] != ';') return {};
-        total += value.size();
-        if (total > 256 * 1024) return {};
-        operations.push_back({found, std::move(value)});
-    }
-    std::string output;
-    for (const auto &op : operations)
-    {
-        if (op.kind < 2)
-        {
-            output += op.value;
-            if (op.kind == 0) output += '\n';
-            ++prepared.document_writes;
-        } else if (op.kind == 2) prepared.title_override = op.value;
-        else { prepared.redirect_url = resolve_url(op.value, document_base); break; }
-    }
-    return output;
-}
-
 BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResult &response)
 {
     BrowserPreparedDocument prepared;
@@ -1933,80 +1716,23 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
         base_url_ = browser_resolve_url(page_base, discovered.base_href);
         base_url_set_ = true;
     }
-    std::string output;
-    output.reserve(html.size());
-    std::size_t cursor = 0;
+    // Discover executable scripts without treating comments, textarea or inert
+    // template contents as programs. Keep script nodes in the DOM for queries;
+    // evaluation begins only after the native document and controls exist.
+    deferred_scripts_.clear();
     for (const auto &script : discovered.scripts)
     {
-        if (script.begin < cursor) continue;
-        output.append(html, cursor, script.begin - cursor);
+        if (!is_executable_script_type(script.type)) continue;
+        DeferredScript program;
+        program.base = discovered.has_base && discovered.base_begin < script.begin ? base_url_ : page_base;
+        program.source = html.substr(script.content_begin, script.content_end - script.content_begin);
+        if (!script.src.empty()) program.url = resolve_url(script.src, program.base);
+        program.async = !script.src.empty() && script.async;
+        program.deferred = !script.src.empty() && script.defer && !script.async;
+        if ((program.deferred || program.async) && !program.url.empty()) enqueue_resource(program.url, BrowserScript, 1);
+        deferred_scripts_.push_back(std::move(program));
         ++prepared.script_blocks;
-        if (is_executable_script_type(script.type))
-        {
-            const std::string script_base_url =
-                discovered.has_base && discovered.base_begin < script.begin ? base_url_ : page_base;
-            std::string script_source = html.substr(script.content_begin, script.content_end - script.content_begin);
-            const std::string &src = script.src;
-            if (!src.empty() && (script.async || script.defer))
-            {
-                const std::string resolved = resolve_url(src, script_base_url);
-                if (!resolved.empty())
-                {
-                    DeferredScript pending;
-                    pending.url = resolved;
-                    pending.base = script_base_url;
-                    pending.marker = "<!--xj380-deferred-" + std::to_string(navigation_serial_) + "-" +
-                        std::to_string(deferred_scripts_.size()) + "-->";
-                    while (html.find(pending.marker) != std::string::npos) pending.marker.insert(4, "x");
-                    output += pending.marker;
-                    deferred_scripts_.push_back(std::move(pending));
-                    enqueue_resource(resolved, BrowserScript, 20);
-                }
-                cursor = script.end;
-                continue;
-            }
-            if (!src.empty()) {
-                const std::string resolved = resolve_url(src, script_base_url);
-                if (!resolved.empty()) {
-                    BrowserFetchResult script_response = fetch_resource(resolved);
-                    if (script_response.ok) {
-                        script_source = script_response.body;
-                        ++prepared.external_scripts;
-                    } else {
-                        log_line("脚本加载失败：" + shorten_url_for_log(resolved) + " 错误=" + script_response.error);
-                        script_source.clear();
-                    }
-                }
-            }
-
-            const int writes_before = prepared.document_writes;
-            const bool had_redirect = !prepared.redirect_url.empty();
-            const bool had_title = !prepared.title_override.empty();
-            std::string injected = run_script_compat(script_source, script_base_url, prepared);
-            if (!injected.empty() ||
-                prepared.document_writes != writes_before ||
-                (!had_redirect && !prepared.redirect_url.empty()) ||
-                (!had_title && !prepared.title_override.empty())) {
-                ++prepared.scripts_with_effect;
-            }
-            output += injected;
-        }
-
-        cursor = script.end;
     }
-    output.append(html, cursor, html.size() - cursor);
-    html.swap(output);
-    erase_tag_markers(html, "noscript");
-
-    if (html.size() > kMaxHtmlBytes) {
-        prepared.fallback_used = true;
-        return prepared;
-    }
-
-    if (!prepared.title_override.empty()) {
-        set_html_title(html, prepared.title_override);
-    }
-
     if (find_case_insensitive(html, "<html") == std::string::npos &&
         find_case_insensitive(html, "<body") == std::string::npos) {
         html = build_fallback_document(browser_tr("HTML 片段", "HTML Fragment"),
@@ -2290,6 +2016,7 @@ void BrowserApp::reset_resource_jobs()
 
 bool BrowserApp::resources_pending() const
 {
+    if (!dynamic_scripts_.empty() || !script_navigation_.empty() || script_submission_) return true;
     if (resource_serial_ != navigation_serial_) return false;
     if (resource_jobs_.pending() || !image_decode_queue_.empty() || rebuild_pending_) return true;
     for (const auto &script : deferred_scripts_) if (!script.applied) return true;
@@ -2372,16 +2099,10 @@ void BrowserApp::rebuild_resource_document(bool recreate)
     {
         css_import_count_ = 0;
         BrowserParserScope parser;
-        litehtml::estring html(prepared_html_);
-        html.encoding = litehtml::encoding::utf_8;
-        html.confidence = litehtml::confidence::certain;
-        auto candidate = litehtml::document::createFromString(html, &container_, browser_master_css(), BROWSER_USER_CSS);
-        if (resource_jobs_.pending(BrowserStylesheet)) { rebuild_pending_ = true; return; }
-        if (!candidate) return;
-        const auto state = forms_.save_state();
-        document_ = std::move(candidate);
+        const auto old_controls = forms_.controls;
+        document_->rebuild();
         forms_.collect(document_->root());
-        forms_.restore_state(state);
+        browser_preserve_form_defaults(old_controls, forms_);
         ++form_generation_;
         if (page_focused) { focused_form_ = -1; input_mode_ = BrowserInputMode::None; }
     }
@@ -2425,13 +2146,18 @@ void BrowserApp::rebuild_resource_document(bool recreate)
 
 void BrowserApp::pump_resources(bool update_document)
 {
-    if (processing_resources_ || cancelled_ || resource_serial_ != navigation_serial_) return;
+    if (processing_resources_) return;
+    if (cancelled_ || resource_serial_ != navigation_serial_)
+    {
+        if (update_document && !loading_ && !load_pending_) pump_scripts();
+        return;
+    }
     processing_resources_ = true;
     struct PumpScope { bool &flag; ~PumpScope() { flag = false; } } scope {processing_resources_};
     const auto serial = navigation_serial_;
     const bool was_pending = resources_pending();
     bool resized = false, recreate = false;
-    for (const auto *job : resource_jobs_.poll())
+    for (const auto *job : resource_jobs_.poll(active_fetches_))
     {
         if (serial != navigation_serial_ || cancelled_) return;
         const auto &response = job->response;
@@ -2476,25 +2202,9 @@ void BrowserApp::pump_resources(bool update_document)
         resized = current && current->width > 0 && (current->width != width || current->height != height);
         invalidate_content();
     }
-    // Deferred literal compatibility programs retain source order. Unknown
-    // programs still have no effects; module scripts were rejected before IO.
-    for (auto &script : deferred_scripts_)
-    {
-        if (script.applied) continue;
-        const auto *job = resource_jobs_.find(script.url);
-        if (!job) { script.applied = true; continue; }
-        if (!job->finished) break;
-        BrowserPreparedDocument effects;
-        const auto output = job->response.ok ? run_script_compat(job->response.body, script.base, effects) : std::string();
-        const auto marker = prepared_html_.find(script.marker);
-        if (marker != std::string::npos) prepared_html_.replace(marker, script.marker.size(), output);
-        script.applied = true;
-        if (!effects.title_override.empty()) set_html_title(prepared_html_, effects.title_override);
-        if (!output.empty() || !effects.title_override.empty()) recreate = true;
-        if (!effects.redirect_url.empty()) { navigate_to(effects.redirect_url); return; }
-    }
     if (rebuild_pending_ && !resource_jobs_.pending(BrowserStylesheet)) { recreate = true; rebuild_pending_ = false; }
     if ((resized || recreate) && document_) rebuild_resource_document(recreate);
+    pump_scripts();
     if (serial != navigation_serial_ || cancelled_) return;
     if (was_pending && !resources_pending())
     {
@@ -2509,6 +2219,20 @@ const BrowserDecodedImage *BrowserApp::load_image_resource(const std::string &ur
     if (const auto *known = find_image_size(url))
         if (known->failed_serial == navigation_serial_) return nullptr;
     if (const auto *cached = find_cached_image(url)) return cached->failed ? nullptr : &cached->image;
+    // Small self-contained vectors need no network transfer. Paint them through
+    // the same bounded decoded-image cache even when the transfer queue is full.
+    // Larger data images retain the normal cooperative decoding path.
+    constexpr std::size_t max_inline_vector_url = 512 * 1024;
+    if (url.size() <= max_inline_vector_url && lower_copy(url.substr(0, 19)) == "data:image/svg+xml,")
+    {
+        BrowserFetchResult response;
+        if (decode_data_url(url, response))
+        {
+            decode_image_resource(url, response);
+            const auto *cached = find_cached_image(url);
+            return cached && !cached->failed ? &cached->image : nullptr;
+        }
+    }
     enqueue_resource(url, BrowserImage);
     // Keep a previous decoded image visible while a reload validates its bytes.
     for (const auto &entry : image_cache_)
@@ -2604,11 +2328,12 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
     const std::size_t fragment = url.find('#');
     const std::string page = url.substr(0, fragment);
     const std::string current_page = current_url_.substr(0, current_url_.find('#'));
-    if (!loading_ && reason == BrowserNavReason::Normal && fragment != std::string::npos && page == current_page)
+    if (!loading_ && (reason == BrowserNavReason::Normal || reason == BrowserNavReason::Replace) &&
+        fragment != std::string::npos && page == current_page)
     {
         current_url_ = url;
         scroll_to_fragment(url);
-        record_history(url);
+        record_history(url, reason == BrowserNavReason::Replace);
         std::snprintf(url_input_, sizeof(url_input_), "%s", url.c_str());
         input_len_ = input_cursor_ = input_anchor_ = static_cast<int>(std::strlen(url_input_));
         invalidate_all();
@@ -2634,12 +2359,20 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
     invalidate_header();
 }
 
-void BrowserApp::record_history(const std::string &url)
+void BrowserApp::record_history(const std::string &url, bool replace)
 {
     if (url.empty()) {
         return;
     }
 
+    if (replace && history_index_ >= 0 && history_index_ < static_cast<int>(history_.size()))
+    {
+        history_[history_index_] = url;
+        history_states_.resize(history_.size());
+        history_states_[history_index_] = HistoryState {};
+        current_url_ = url;
+        return;
+    }
     if (history_index_ >= 0 &&
         history_index_ < static_cast<int>(history_.size()) &&
         history_[history_index_] == url) {
@@ -2684,6 +2417,19 @@ void BrowserApp::stop_loading()
     resource_jobs_.cancel();
     image_decode_queue_.clear();
     browser_http_close_idle();
+    if (script_runtime_)
+    {
+        for (const auto &node : dynamic_scripts_) script_runtime_->release_node(node);
+        for (auto &program : deferred_scripts_)
+            if (!program.applied)
+            {
+                script_runtime_->release_node(program.node);
+                program.applied = true;
+            }
+    }
+    dynamic_scripts_.clear();
+    script_navigation_.clear();
+    script_submission_.reset();
     load_pending_ = false;
     pending_url_.clear();
     ++navigation_serial_;
@@ -3018,6 +2764,8 @@ bool BrowserApp::replace_input(const char *text, size_t bytes)
     if (input_mode_ == BrowserInputMode::Page)
     {
         if (focused_form_ < 0 || !forms_.set_value(focused_form_, buffer)) return false;
+        const auto target = forms_.controls[focused_form_].element;
+        dispatch_script(target, "input");
         invalidate_content();
     }
     else if (!url) update_find_matches();
@@ -3236,14 +2984,37 @@ void BrowserApp::process_pointer_click(int x, int y)
     if ((find_visible_ && l.find.contains(x, y)) || (notice_visible() && l.banner.contains(x, y))) return;
     if (handle_scrollbar_click(x, y)) return;
     if (!hit_content_area(x, y)) return;
-    input_mode_ = BrowserInputMode::None;
-    update_ime_context(); invalidate_header();
-    if (!document_ || page_failed_) return;
+    if (!document_ || page_failed_)
+    {
+        input_mode_ = BrowserInputMode::None;
+        update_ime_context(); invalidate_header();
+        return;
+    }
     litehtml::position::vector redraw;
     const int client_x = x - content_x(), client_y = y - content_y();
-    document_->on_mouse_over(client_x, client_y + scroll_y_, client_x, client_y, redraw);
-    auto control_index = forms_.index_of(document_->get_over_element());
+    auto pointer_target = [&]() {
+        document_->on_mouse_over(client_x, client_y + scroll_y_, client_x, client_y, redraw);
+        auto target = std::const_pointer_cast<litehtml::element>(document_->get_over_element());
+        for (auto ancestor = target; ancestor; ancestor = ancestor->parent())
+            if (ancestor->tag() == litehtml::__tag_before_ || ancestor->tag() == litehtml::__tag_after_)
+                target = ancestor->parent();
+        while (target && target->is_text()) target = target->parent();
+        return target;
+    };
+    auto target = pointer_target();
+    if (!target) return;
+    const auto gesture_serial = navigation_serial_;
+    // The native input message represents a complete left-button gesture.
+    // Page handlers can update a link on mousedown before its click action.
+    dispatch_script(target, "mousedown");
+    if (load_pending_ || navigation_serial_ != gesture_serial || pointer_target() != target) return;
+    dispatch_script(target, "mouseup");
+    if (load_pending_ || navigation_serial_ != gesture_serial || pointer_target() != target) return;
+    auto control_index = forms_.index_of(target);
     if (control_index < forms_.controls.size()) { activate_form(control_index); return; }
+    input_mode_ = BrowserInputMode::None;
+    update_ime_context(); invalidate_header();
+    if (dispatch_script(target, "click")) return;
     const unsigned int before = navigation_serial_;
     document_->on_lbutton_down(client_x, client_y + scroll_y_, client_x, client_y, redraw);
     document_->on_lbutton_up(client_x, client_y + scroll_y_, client_x, client_y, redraw);
@@ -3384,6 +3155,15 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         }
         break;
     case MSG_SPCHAR:
+        if (input_mode_ == BrowserInputMode::Page && focused_form_ >= 0)
+        {
+            const auto target = forms_.controls[focused_form_].element;
+            const int code = static_cast<char>(lData) == '\n' ? 13 : static_cast<unsigned char>(lData);
+            const std::string key = code == 13 ? "Enter" : code == 8 ? "Backspace" : code == 9 ? "Tab" : "";
+            const bool prevented = dispatch_script(target, "keydown", key, code);
+            dispatch_script(target, "keyup", key, code);
+            if (prevented) break;
+        }
         if (static_cast<unsigned char>(lData) == 128) {
             if (popup_ != BrowserPopup::None) close_chrome_popup();
             else if (find_visible_) execute_command(BrowserCommand::CloseFind);
@@ -3465,22 +3245,33 @@ void BrowserApp::load_current_url()
         BrowserApp &app;
         litehtml::document::ptr document;
         browser_forms::Model forms;
+        std::unique_ptr<BrowserScriptRuntime> runtime;
+        std::vector<litehtml::element::ptr> dynamic_scripts;
+        litehtml::element::ptr script_submission;
         std::string current, base, title, text, html;
         unsigned int document_serial;
         std::vector<std::string> lines;
         std::vector<TextRun> runs;
         std::vector<std::size_t> matches;
         std::vector<DeferredScript> scripts;
+        std::string script_navigation;
+        bool dom_ready, load_ready, script_replace;
+        unsigned executed;
+        std::size_t script_bytes;
         int scroll, height, match_index, match_count;
         bool old_base_set;
         bool committed = false;
         explicit LoadScope(BrowserApp &owner) : app(owner), document(std::move(owner.document_)), forms(std::move(owner.forms_)),
+            runtime(std::move(owner.script_runtime_)), dynamic_scripts(std::move(owner.dynamic_scripts_)), script_submission(std::move(owner.script_submission_)),
             current(owner.current_url_), base(std::move(owner.base_url_)), title(std::move(owner.page_title_)),
             text(std::move(owner.page_text_)), html(std::move(owner.prepared_html_)),
             document_serial(owner.document_serial_),
             lines(std::move(owner.text_lines_)), runs(std::move(owner.text_runs_)),
             matches(std::move(owner.find_matches_)),
             scripts(std::move(owner.deferred_scripts_)),
+            script_navigation(std::move(owner.script_navigation_)), dom_ready(owner.script_dom_ready_),
+            load_ready(owner.script_load_ready_), script_replace(owner.script_replace_),
+            executed(owner.executed_scripts_), script_bytes(owner.script_bytes_),
             scroll(owner.scroll_y_), height(owner.text_content_height_), match_index(owner.find_match_index_),
             match_count(owner.find_match_count_), old_base_set(owner.base_url_set_) {}
         ~LoadScope()
@@ -3492,6 +3283,13 @@ void BrowserApp::load_current_url()
                 app.current_url_ = std::move(current);
                 app.document_ = std::move(document);
                 app.forms_ = std::move(forms);
+                app.script_runtime_ = std::move(runtime);
+                app.dynamic_scripts_ = std::move(dynamic_scripts);
+                app.script_submission_ = std::move(script_submission);
+                app.script_navigation_ = std::move(script_navigation);
+                app.script_dom_ready_ = dom_ready; app.script_load_ready_ = load_ready;
+                app.script_replace_ = script_replace; app.executed_scripts_ = executed;
+                app.script_bytes_ = script_bytes;
                 app.base_url_set_ = old_base_set;
                 app.base_url_ = std::move(base);
                 app.page_title_ = std::move(title);
@@ -3516,6 +3314,11 @@ void BrowserApp::load_current_url()
             app.invalidate_all();
         }
     } load_scope {*this};
+    script_navigation_.clear();
+    dynamic_scripts_.clear();
+    script_dom_ready_ = script_load_ready_ = false;
+    executed_scripts_ = 0;
+    script_bytes_ = 0;
     force_reload_ = reason == BrowserNavReason::Reload;
     if (force_reload_) browser_http_close_idle();
     resource_failed_ = false;
@@ -3532,9 +3335,7 @@ void BrowserApp::load_current_url()
         BrowserFetchResult response;
         BrowserPreparedDocument prepared;
 
-        constexpr int kMaxCompatRedirects = 3;
-        int compat_redirects = 0;
-        while (true) {
+        {
             log_line(std::string(browser_tr("开始获取 URL=", "Fetching URL=")) + target);
             response = fetch_resource(target, true);
             if (serial != navigation_serial_ || cancelled_ || response.cancelled) return;
@@ -3560,7 +3361,8 @@ void BrowserApp::load_current_url()
                 failure_url_ = target; failure_code_ = response.error_code; failure_tls_ = response.tls_failure;
                 failure_attempts_ = response.attempts; failure_detail_ = response.error;
                 input_mode_ = BrowserInputMode::None;
-                if (reason == BrowserNavReason::Normal) record_history(target);
+                if (reason == BrowserNavReason::Normal || reason == BrowserNavReason::Replace)
+                    record_history(target, reason == BrowserNavReason::Replace);
                 else if (reason == BrowserNavReason::History && history_target >= 0 &&
                          history_target < static_cast<int>(history_.size())) history_index_ = history_target;
                 BrowserFetchResult error_page;
@@ -3608,32 +3410,9 @@ void BrowserApp::load_current_url()
             prepared = BrowserPreparedDocument();
             if (BROWSER_ENABLE_LITEHTML) {
                 prepared = prepare_document_html(response);
-                if (prepared.script_blocks > 0) {
-                    char js_info[256];
-                    std::snprintf(js_info,
-                                  sizeof(js_info),
-                                  browser_tr("JS 兼容：脚本=%d 外部=%d 写入=%d 生效=%d",
-                                             "JS compat: scripts=%d external=%d writes=%d effects=%d"),
-                                  prepared.script_blocks,
-                                  prepared.external_scripts,
-                                  prepared.document_writes,
-                                  prepared.scripts_with_effect);
-                    log_line(js_info);
-                }
+                if (prepared.script_blocks > 0)
+                    log_line("JavaScript programs discovered: " + std::to_string(prepared.script_blocks));
             }
-
-            if (!prepared.redirect_url.empty() &&
-                prepared.redirect_url != target &&
-                compat_redirects < kMaxCompatRedirects) {
-                log_line(std::string(browser_tr("JS 重定向：", "JS redirect: ")) +
-                         shorten_url_for_log(target) + " -> " + shorten_url_for_log(prepared.redirect_url));
-                target = prepared.redirect_url;
-                deferred_scripts_.clear();
-                reset_resource_jobs();
-                ++compat_redirects;
-                continue;
-            }
-            break;
         }
 
         if (serial != navigation_serial_ || cancelled_) return;
@@ -3709,10 +3488,12 @@ void BrowserApp::load_current_url()
             scroll_y_ = history_states_[history_target].scroll;
         }
         current_url_ = candidate_url;
+        input_mode_ = BrowserInputMode::None;
+        initialize_scripts(current_url_);
+        if (serial != navigation_serial_ || cancelled_) return;
         page_failed_ = false;
         page_secure_ = lower_copy(candidate_url).rfind("https://", 0) == 0;
         failure_detail_.clear();
-        input_mode_ = BrowserInputMode::None;
         document_serial_ = serial;
         scroll_to_fragment(target);
         clamp_scroll();
@@ -3721,7 +3502,8 @@ void BrowserApp::load_current_url()
         prioritize_visible_images();
         set_status(resources_pending() ? browser_tr("正在加载资源", "Loading resources") :
                    resource_failed_ ? browser_tr("部分资源失败", "Partial load") : browser_tr("已加载", "Loaded"));
-        if (reason == BrowserNavReason::Normal) record_history(current_url_);
+        if (reason == BrowserNavReason::Normal || reason == BrowserNavReason::Replace)
+            record_history(current_url_, reason == BrowserNavReason::Replace);
         else if (reason == BrowserNavReason::History && history_target >= 0 &&
                  history_target < static_cast<int>(history_.size())) history_index_ = history_target;
         suppress_history_record_ = false;

@@ -91,6 +91,16 @@ void litehtml::flex_item::place(flex_line &ln, pixel_t main_pos,
 	}
 }
 
+bool litehtml::flex_item::has_definite_column_height(const containing_block_context &self_size) const
+{
+	if (self_size.height.type != containing_block_context::cbc_value_type_auto) return true;
+	const auto &basis = el->css().get_flex_basis();
+	const auto &height = el->css().get_height();
+	return (!basis.is_predefined() && basis.units() != css_units_percentage) ||
+		(basis.is_predefined() && basis.predef() == flex_basis_auto &&
+		 !height.is_predefined() && height.units() != css_units_percentage);
+}
+
 litehtml::pixel_t litehtml::flex_item::get_last_baseline(baseline::_baseline_type type) const
 {
 	if(type == baseline::baseline_type_top)
@@ -447,6 +457,10 @@ void litehtml::flex_item_column_direction::set_cross_position(pixel_t pos)
 void litehtml::flex_item_column_direction::align_stretch(flex_line &ln, const containing_block_context &self_size,
 														 formatting_context *fmt_ctx)
 {
+	// An auto main size must not become a percentage basis just because a
+	// previous layout pass produced a numeric estimate of its content height.
+	const auto height_mode = has_definite_column_height(self_size) ?
+		containing_block_context::size_mode_exact_height : 0;
 	/// MAIN:  Y
 	/// CROSS: X
 	if (!el->css().get_width().is_predefined())
@@ -455,7 +469,7 @@ void litehtml::flex_item_column_direction::align_stretch(flex_line &ln, const co
 				   el->pos().y - el->content_offset_top(),
 				   self_size.new_width_height(ln.cross_size - el->content_offset_width() + el->box_sizing_width(),
 											  main_size - el->content_offset_height() + el->box_sizing_height(),
-											  containing_block_context::size_mode_exact_height),
+											  height_mode),
 				   fmt_ctx, false);
 	} else
 	{
@@ -465,7 +479,7 @@ void litehtml::flex_item_column_direction::align_stretch(flex_line &ln, const co
 						   ln.cross_size - el->content_offset_width() + el->box_sizing_width(),
 						   main_size - el->content_offset_height() + el->box_sizing_height(),
 						   containing_block_context::size_mode_exact_width |
-						   containing_block_context::size_mode_exact_height),
+							   height_mode),
 				   fmt_ctx, false);
 	}
 	/// Apply auto margins after rendering

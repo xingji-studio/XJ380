@@ -106,6 +106,8 @@ namespace litehtml
 		std::shared_ptr<const element>	get_over_element() const { return m_over_element; }
 
 		void							append_children_from_string(element& parent, const char* str, bool replace_existing);
+		// XJ380: rebuild layout/styles after DOM mutation while preserving element identities.
+		void rebuild();
 		void							dump(dumper& cout);
 
 		// see doc/document_createFromString.txt

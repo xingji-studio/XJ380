@@ -31,6 +31,8 @@ class BrowserFetchTests(unittest.TestCase):
                 "-idirafter", str(work / "include"),
                 str(work / "network/support.cpp"), str(work / "network/xhttp.cpp"),
                 str(work / "browser/browser_http_bridge.cpp"),
+                str(ROOT / "user/browser/browser_content_encoding.cpp"),
+                str(ROOT / "user/xarchive/deflate.cpp"),
                 str(ROOT / "user/browser/browser_fetch.cpp"), str(ROOT / "tests/browser_fetch_harness.cpp"),
                 "-o", str(binary),
             ], check=True, timeout=90)

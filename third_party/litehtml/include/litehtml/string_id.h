@@ -7,7 +7,7 @@ namespace litehtml
 {
 
 #define STRING_ID(...)\
-	enum string_id { __VA_ARGS__ };\
+	enum string_id : int { __VA_ARGS__ };\
 	const auto initial_string_ids = #__VA_ARGS__;
 
 STRING_ID(
