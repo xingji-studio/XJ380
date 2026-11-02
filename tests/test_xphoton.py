@@ -1,4 +1,4 @@
-"""Exercise Photon's real rasterizer, transactions, codecs and GUI event logic."""
+"""Exercise xPhoton's real rasterizer, transactions, codecs and GUI event logic."""
 import importlib.util
 import os
 from pathlib import Path
@@ -11,10 +11,10 @@ from unittest import mock
 from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "user/photon"
+APP = ROOT / "user/xphoton"
 
 
-class PhotonTests(unittest.TestCase):
+class XphotonTests(unittest.TestCase):
     def compile_and_run(self, directory, harness, sources, flags=()):
         compiler = shutil.which("g++")
         if not compiler:
@@ -32,14 +32,14 @@ class PhotonTests(unittest.TestCase):
                             "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_raster_history_viewport_codec_and_failed_save(self):
-        with tempfile.TemporaryDirectory(prefix="xj380-photon-core-") as directory:
+        with tempfile.TemporaryDirectory(prefix="xj380-xphoton-core-") as directory:
             self.compile_and_run(
-                Path(directory), "photon_core_harness",
+                Path(directory), "xphoton_core_harness",
                 ["canvas.cpp", "tools.cpp", "history.cpp", "image_io.cpp", "png_codec.cpp"],
                 ["-Wl,--wrap=malloc", "-Wl,--wrap=rename", "-Wl,--wrap=write", "-Wl,--wrap=fsync"])
 
     def test_gui_input_dialogs_selection_and_message_queue(self):
-        with tempfile.TemporaryDirectory(prefix="xj380-photon-app-") as directory:
+        with tempfile.TemporaryDirectory(prefix="xj380-xphoton-app-") as directory:
             tmp = Path(directory)
             prepare_native_text_headers(tmp)
             (tmp / "xclipboard.h").write_text((ROOT / "include/xclipboard.h").read_text())
@@ -91,33 +91,33 @@ inline int xj380_read_language() { return 0; }
 inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cast<char *>(en); }
 ''')
             self.compile_and_run(
-                tmp, "photon_app_harness",
+                tmp, "xphoton_app_harness",
                 ["app.cpp", "ui.cpp", "canvas.cpp", "tools.cpp", "history.cpp", "image_io.cpp", "png_codec.cpp"])
 
     def test_build_startup_codec_dependencies_and_image_staging(self):
-        with tempfile.TemporaryDirectory(prefix="xj380-photon-graph-") as directory:
+        with tempfile.TemporaryDirectory(prefix="xj380-xphoton-graph-") as directory:
             tmp = Path(directory)
             graph = tmp / "build.ninja"
             subprocess.run(["python3", str(ROOT / "tools/gen_ninja.py"), "--out", str(graph)],
                            cwd=ROOT, check=True)
             text = graph.read_text()
-            edge = re.search(r"build out/photon\.elf: user_ld (.*?)(?=\n[^ ])", text, re.S).group(0)
+            edge = re.search(r"build out/xphoton\.elf: user_ld (.*?)(?=\n[^ ])", text, re.S).group(0)
             self.assertIn("out/xapi/start.cpp.o", edge)
             self.assertNotIn("out/xapi/constart.cpp.o", edge)
             for source in APP.glob("*.cpp"):
-                self.assertIn(f"user/photon/{source.name}", text)
-                self.assertIn(f"out/photon/{source.stem}.o", edge)
+                self.assertIn(f"user/xphoton/{source.name}", text)
+                self.assertIn(f"out/xphoton/{source.stem}.o", edge)
             self.assertIn("third_party/litehtml/containers/test/lodepng.cpp", text)
-            spec = importlib.util.spec_from_file_location("photon_staging", ROOT / "tools/ninja_build.py")
+            spec = importlib.util.spec_from_file_location("xphoton_staging", ROOT / "tools/ninja_build.py")
             staging = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(staging)
             with mock.patch.object(staging, "cp") as copy, mock.patch.object(staging, "cp_glob"):
                 staging.copy_system_apps(tmp)
                 staging.copy_common_assets(tmp)
-                copy.assert_any_call(ROOT / "out/photon.elf", tmp / "apps/builtin/photon/photon.elf")
-                copy.assert_any_call(APP / "assets/photon.png", tmp / "system/resources/icon")
-            self.assertTrue((APP / "assets/photon.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertIn('path: b"/apps/builtin/photon/photon.elf"',
+                copy.assert_any_call(ROOT / "out/xphoton.elf", tmp / "apps/builtin/xphoton/xphoton.elf")
+                copy.assert_any_call(APP / "assets/xphoton.png", tmp / "system/resources/icon")
+            self.assertTrue((APP / "assets/xphoton.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertIn('path: b"/apps/builtin/xphoton/xphoton.elf"',
                           (ROOT / "user/launcher/launcher.rs").read_text())
 
 

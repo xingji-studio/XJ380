@@ -5,7 +5,7 @@
 
 namespace gallery {
 
-using namespace photon;
+using namespace xphoton;
 
 static const UINT32 INK   = 0x243149ff;
 static const UINT32 MUTED = 0x68778dff;

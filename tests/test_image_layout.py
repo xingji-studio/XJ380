@@ -85,7 +85,7 @@ class ImageLayoutTests(unittest.TestCase):
             self.assertFalse((image / "mod").exists())
             self.assertTrue((image / "system/mod/graphics.sys").is_file())
             for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "foxland/peek.png",
-                         "icon/photon.png", "theme/skyglass/top.png", "xj380.png", "xingji.png"):
+                         "icon/xphoton.png", "theme/skyglass/top.png", "xj380.png", "xingji.png"):
                 self.assertTrue((image / "system/resources" / path).is_file(), path)
             for old in ("font", "icon", "theme", "foxland", "xj380.png", "xingji.png"):
                 self.assertFalse((image / "system" / old).exists(), old)

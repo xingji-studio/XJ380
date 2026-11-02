@@ -4,3 +4,6 @@
 [submodule "OpenXJ380"]
 	path = OpenXJ380
 	url = https://github.com/xingji-studio/OpenXJ380
+[submodule "user/xphoton"]
+	path = user/xphoton
+	url = https://github.com/xingji-studio/xPhoton.git

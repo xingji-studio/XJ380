@@ -727,26 +727,26 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "alarmclock", ["alarmclock/alarmclock.cpp"], "alarmclock", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "calendar", ["calendar/calendar.cpp"], "calendar", core_objs, liballoc, common_implicit))
-    photon_sources = [
-        "photon/main.cpp", "photon/app.cpp", "photon/ui.cpp",
-        "photon/canvas.cpp", "photon/tools.cpp", "photon/history.cpp",
-        "photon/image_io.cpp", "photon/png_codec.cpp",
+    xphoton_sources = [
+        "xphoton/main.cpp", "xphoton/app.cpp", "xphoton/ui.cpp",
+        "xphoton/canvas.cpp", "xphoton/tools.cpp", "xphoton/history.cpp",
+        "xphoton/image_io.cpp", "xphoton/png_codec.cpp",
     ]
     targets.append(grouped_cpp_app(
-        n, "photon", photon_sources, "photon", core_objs, liballoc, common_implicit,
-        extra_implicit=headers("user/photon") + [
+        n, "xphoton", xphoton_sources, "xphoton", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/xphoton") + [
             ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
             ROOT / "third_party/litehtml/containers/test/lodepng.h",
         ],
     ))
     gallery_sources = [
         "gallery/main.cpp", "gallery/app.cpp", "gallery/ui.cpp", "gallery/library.cpp",
-        "photon/canvas.cpp", "photon/tools.cpp", "photon/history.cpp",
-        "photon/image_io.cpp", "photon/png_codec.cpp",
+        "xphoton/canvas.cpp", "xphoton/tools.cpp", "xphoton/history.cpp",
+        "xphoton/image_io.cpp", "xphoton/png_codec.cpp",
     ]
     targets.append(grouped_cpp_app(
         n, "gallery", gallery_sources, "gallery", core_objs, liballoc, common_implicit,
-        extra_implicit=headers("user/gallery", "user/photon", "user/picturer") + [
+        extra_implicit=headers("user/gallery", "user/xphoton", "user/picturer") + [
             ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
             ROOT / "third_party/litehtml/containers/test/lodepng.h",
         ],

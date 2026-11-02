@@ -10,7 +10,7 @@ from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "user/gallery"
-PAINT = ROOT / "user/photon"
+PAINT = ROOT / "user/xphoton"
 
 
 class GalleryTests(unittest.TestCase):

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../picturer/picturer_view.h"
-#include "../photon/canvas.h"
-#include "../photon/history.h"
+#include "../xphoton/canvas.h"
+#include "../xphoton/history.h"
 #include "library.h"
 #include <x3api.h>
 
@@ -71,17 +71,17 @@ enum Modal
 
 struct Control
 {
-    int          command;
-    photon::Rect rect;
-    const char  *label;
-    bool         enabled, active;
+    int           command;
+    xphoton::Rect rect;
+    const char   *label;
+    bool          enabled, active;
 };
 
 struct Tile
 {
-    unsigned     index;
-    photon::Rect rect;
-    bool         heading;
+    unsigned      index;
+    xphoton::Rect rect;
+    bool          heading;
 };
 
 struct Thumbnail
@@ -111,15 +111,15 @@ class App {
     int      control_count;
     Tile    *tiles;
     unsigned tile_count, tile_capacity;
-    photon::Rect    body, search_box, crop_rect;
-    photon::Point   pointer, press_point, crop_start;
-    double          drag_x, drag_y;
-    PicturerView    view;
-    PicturerPixel  *pixels, *stripe;
-    size_t          stripe_capacity;
-    photon::Canvas  edited;
-    photon::History history;
-    Thumbnail       thumbnails[64];
+    xphoton::Rect    body, search_box, crop_rect;
+    xphoton::Point   pointer, press_point, crop_start;
+    double           drag_x, drag_y;
+    PicturerView     view;
+    PicturerPixel   *pixels, *stripe;
+    size_t           stripe_capacity;
+    xphoton::Canvas  edited;
+    xphoton::History history;
+    Thumbnail        thumbnails[64];
 
     App();
     ~App();
@@ -141,7 +141,7 @@ class App {
     const PicturerPixel *display_pixels() const;
     void                 reset_input();
     void                 update_ime();
-    void add_control(int command, photon::Rect rect, const char *label, bool enabled = true, bool active = false);
+    void add_control(int command, xphoton::Rect rect, const char *label, bool enabled = true, bool active = false);
     int  hit_control(int x, int y) const;
     Thumbnail *thumbnail(unsigned index);
 
@@ -164,7 +164,7 @@ class App {
     void              key(UINT64 code);
     void              character(UINT64 packed);
     void              move_pointer(int x, int y);
-    photon::Point image_point(int x, int y) const;
+    xphoton::Point image_point(int x, int y) const;
     App(const App &);
     App &operator=(const App &);
 };

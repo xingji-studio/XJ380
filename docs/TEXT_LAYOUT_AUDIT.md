@@ -47,7 +47,7 @@ image. Production fonts, accounts, permissions and disk contents are unchanged.
 | File picker | The input beginning at x84 erased the English File name label. Its x now follows the measured label (x119 in the observed English case); label/value/footer share their row geometry. | Open and Save, Chinese/English, including a prefilled filename. |
 | XML Viewer | Header/status and button labels used fixed offsets. Their actual rows/rectangles now determine placement. | Header, controls, status and 20px baseline body rows in both languages. |
 | Installer | Buttons used a fixed left inset and omitted the rectangle's last pixel in vertical centering. | Real session-unavailable page and its English switch. Installation/progress pages were not reached. |
-| Photon | New-canvas labels were truncated by a fixed column, modal buttons were left aligned, and English Image was shortened by a fixed menu width. | Blank and loaded image, Ctrl-N, Image menu and F1 About, Chinese/English. |
+| xPhoton | New-canvas labels were truncated by a fixed column, modal buttons were left aligned, and English Image was shortened by a fixed menu width. | Blank and loaded image, Ctrl-N, Image menu and F1 About, Chinese/English. |
 | Picturer | Zoom percentage and footer labels used independent fixed offsets. | Blank and loaded image, dimensions, zoom and filename. |
 | XArchive | F1 rows used irregular spacing; the last row touched the buttons. Full line height now determines dialog rows and height. | Toolbar, directory headers/footer and F1 in both languages. |
 | Gallery | Search/header/footer and rename input used independent offsets; filename and metadata spacing ignored their different line heights. | Two-image grid, Chinese album, selection, prefilled F2 rename and English image viewer. |
@@ -176,7 +176,7 @@ the final account-button and desktop-label changes are also rebuilt with
 Focused host checks cover the UI rectangle helpers,
 Login lifecycle (including two users and top-half button clicks), File Manager
 refresh/rename, Control Center transactions, native input/paint lifetime,
-notifications, input settings, Installer UI, XArchive, Gallery and Photon. Across
+notifications, input settings, Installer UI, XArchive, Gallery and xPhoton. Across
 these 15 test modules, 68 cases pass; the existing opt-in 4GiB XArchive test is
 skipped. GUI test adapters use the real text ABI declarations and keep their
 existing behavior assertions. Sanitizer-enabled harnesses retain ASan/UBSan.

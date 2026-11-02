@@ -1,7 +1,7 @@
-#include "../user/photon/canvas.h"
-#include "../user/photon/history.h"
-#include "../user/photon/image_io.h"
-#include "../user/photon/tools.h"
+#include "../user/xphoton/canvas.h"
+#include "../user/xphoton/history.h"
+#include "../user/xphoton/image_io.h"
+#include "../user/xphoton/tools.h"
 #include <cassert>
 #include <cerrno>
 #include <climits>
@@ -20,7 +20,7 @@
 #include "../graphics/image/stbi.h"
 #pragma GCC diagnostic pop
 
-using namespace photon;
+using namespace xphoton;
 
 static int         malloc_failure = -1;
 static int         rename_failure = 0, rename_count = 0;
@@ -326,5 +326,5 @@ int main(int argc, char **argv)
     selection_transform_tests();
     viewport_tests();
     io_tests(argv[1]);
-    puts("Photon raster/history/viewport/codec/save recovery checks passed");
+    puts("xPhoton raster/history/viewport/codec/save recovery checks passed");
 }

@@ -215,7 +215,7 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "photon", "picturer", "gallery", "browser", "nut"):
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
@@ -255,11 +255,11 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
     cp_glob("graphics/logo/*.png", root / "system/resources")
     cp_glob("graphics/icon/*.*", root / "system/resources/icon")
-    cp(ROOT / "user/photon/assets/photon.png", root / "system/resources/icon")
-    (root / "system/licenses/photon").mkdir(parents=True, exist_ok=True)
-    cp(ROOT / "user/photon/assets/LICENSE.LodePNG", root / "system/licenses/photon")
+    cp(ROOT / "user/xphoton/assets/xphoton.png", root / "system/resources/icon")
+    (root / "system/licenses/xphoton").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/xphoton")
     (root / "system/licenses/gallery").mkdir(parents=True, exist_ok=True)
-    cp(ROOT / "user/photon/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
+    cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
 
 
 def copy_modules(root: Path) -> None:
@@ -579,7 +579,7 @@ def size_report() -> None:
             Path("out/calc.elf"),
             Path("out/texter.elf"),
             Path("out/alarmclock.elf"),
-            Path("out/photon.elf"),
+            Path("out/xphoton.elf"),
             Path("out/picturer.elf"),
             Path("out/gallery.elf"),
             Path("out/permission-demo.elf"),
