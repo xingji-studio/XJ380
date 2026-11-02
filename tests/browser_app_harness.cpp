@@ -1236,6 +1236,79 @@ static void test_gradient_compositing()
     app.container_.end_draw();
 }
 
+static void test_grid_interaction_and_resize()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear();
+    response_body = "<!doctype html><html><head><style>body{margin:0}"
+        "#grid{display:grid;width:600px;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}"
+        "#grid>a{display:block;height:30px}form{grid-column:1 / -1;margin:0;height:40px}"
+        "@media(max-width:700px){#grid{width:400px;grid-template-columns:1fr}}"
+        "</style></head><body><div id='grid'><a id='first' href='/first'>First</a>"
+        "<a id='second' href='/second'>Second</a><form><input id='query' name='q'></form></div>"
+        "<script>var gridLoads=1;var savedGrid=document.getElementById('grid');"
+        "document.getElementById('second').addEventListener('click',function(){this.href='/clicked'})"
+        "</script></body></html>";
+    app.navigate_to("https://grid.test/wide");
+    app.load_current_url();
+    const auto root = app.document_->root();
+    const auto first = root->select_one("#first"), second = root->select_one("#second");
+    const auto input = root->select_one("#query");
+    assert(first && second && input);
+    const auto a = first->get_placement(), b = second->get_placement();
+    assert(std::abs(a.width - 290) < .1f && std::abs(b.width - 290) < .1f);
+    assert(std::abs(b.x - a.right() - 20) < .1f && std::abs(a.y - b.y) < .1f);
+    const auto field = input->get_placement();
+    app.process_pointer_click(app.content_x() + field.x + 5, app.content_y() + field.y + 5);
+    assert(app.input_mode_ == BrowserInputMode::Page);
+    type_scalars(app, {"中", "文"});
+    app.handle_message(MSG_RESIZE, 614, 600);
+    assert(app.document_->root()->select_one("#first") == first);
+    assert(app.document_->root()->select_one("#query") == input);
+    assert(std::string(input->get_attr("value")) == "中文");
+    assert(app.script_runtime_->evaluate("if(gridLoads!==1||savedGrid!==document.getElementById('grid'))"
+                                        "throw Error('grid resize replaced DOM or runtime')"));
+    const auto narrow_a = first->get_placement(), narrow_b = second->get_placement();
+    assert(std::abs(narrow_a.width - 400) < .1f && std::abs(narrow_b.width - 400) < .1f);
+    assert(std::abs(narrow_a.x - narrow_b.x) < .1f && narrow_b.y >= narrow_a.bottom() + 19.9f);
+    app.process_pointer_click(app.content_x() + narrow_b.x + 5, app.content_y() + narrow_b.y + 5);
+    assert(app.load_pending_ && app.pending_url_ == "https://grid.test/clicked");
+
+    // An inline grid is an atomic inline box, including its nested hit targets.
+    response_body = "<!doctype html><html><head><style>body{margin:0}"
+        "#inline{display:inline-grid;grid-template-columns:60px 80px;gap:10px;width:150px}"
+        "a{display:block;height:30px}</style></head><body>Before "
+        "<span id='inline'><a href='/unused'>One</a><a id='link' href='/inline'>Two</a></span> After</body></html>";
+    app.navigate_to("https://grid.test/inline-fixture");
+    app.load_current_url();
+    const auto link = app.document_->root()->select_one("#link");
+    const auto box = link->get_placement();
+    assert(std::abs(box.width - 80) < .1f && box.height >= 30);
+    app.process_pointer_click(app.content_x() + box.x + 5, app.content_y() + box.y + 5);
+    assert(app.load_pending_ && app.pending_url_ == "https://grid.test/inline");
+
+    // An overflowing descendant does not widen a stretched column-flex item.
+    // Its own explicit minimum still applies and may legitimately overflow.
+    for (const int minimum : {0, 400})
+    {
+        response_body = "<!doctype html><html><head><style>body{margin:0}"
+            "#shell{display:flex;flex-direction:column;width:300px}main{min-width:" +
+            std::to_string(minimum) + "px}#overflow{width:736px;height:10px}"
+            "#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}"
+            "#grid>*{height:20px}</style></head><body><div id='shell'><main id='main'>"
+            "<div id='overflow'></div><div id='grid'><div id='a'></div><div id='b'></div></div>"
+            "</main></div></body></html>";
+        app.navigate_to("https://grid.test/column-" + std::to_string(minimum));
+        app.load_current_url();
+        const auto tree = app.document_->root();
+        const float expected = std::max(300, minimum);
+        assert(std::abs(tree->select_one("#main")->get_placement().width - expected) < .1f);
+        assert(std::abs(tree->select_one("#a")->get_placement().width - (expected - 20) / 2) < .1f);
+        assert(std::abs(tree->select_one("#overflow")->get_placement().width - 736) < .1f);
+    }
+}
+
 int main()
 {
     BrowserApp app;
@@ -1262,5 +1335,6 @@ int main()
     test_indefinite_percentage_image_height();
     test_logical_spacing();
     test_gradient_compositing();
+    test_grid_interaction_and_resize();
     assert(browser_parser_live_allocations() == 0);
 }

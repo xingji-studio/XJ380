@@ -43,6 +43,24 @@ extern "C" XImeResult __wrap_xapi_ImeSetContext(const XImeContext *context)
     return __real_xapi_ImeSetContext(context);
 }
 
+#ifdef BROWSER_FORMS_LIVE_GRID
+static unsigned int grid_next_window_width;
+static unsigned int grid_next_window_height;
+extern "C" void __real_xapi_CreateWindow(HDLE *handle, XWINDOW *window);
+extern "C" void __wrap_xapi_CreateWindow(HDLE *handle, XWINDOW *window)
+{
+    if (window && grid_next_window_width)
+    {
+        XWINDOW actual = *window;
+        actual.width = grid_next_window_width;
+        actual.height = grid_next_window_height;
+        grid_next_window_width = grid_next_window_height = 0;
+        __real_xapi_CreateWindow(handle, &actual);
+    }
+    else __real_xapi_CreateWindow(handle, window);
+}
+#endif
+
 namespace
 {
 unsigned int failures;
@@ -963,6 +981,208 @@ void xingji_body_probe(BrowserApp &app)
         xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS XINGJI complete\n"));
 }
 
+#ifdef BROWSER_FORMS_LIVE_GRID
+bool grid_check(const char *name, bool ok)
+{
+    char message[240];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS GRID check-%s %s\n", ok ? "pass" : "fail", name);
+    xapi_OutputSerial(message);
+    return ok;
+}
+
+bool grid_actual_window(BrowserApp &app, const char *phase, int expected_content_width)
+{
+    unsigned long long width = 0, height = 0;
+    xapi_GetWindowSize(app.window_, &width, &height);
+    char message[320];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS GRID window phase=%s native=%llu,%llu app=%d,%d content=%d,%d\n",
+                  phase, static_cast<unsigned long long>(width), static_cast<unsigned long long>(height),
+                  app.window_width_, app.window_height_, app.content_width(), app.content_height());
+    xapi_OutputSerial(message);
+    const bool actual = width == static_cast<unsigned long long>(app.window_width_) &&
+        height == static_cast<unsigned long long>(app.window_height_) && height == BROWSER_HEIGHT &&
+        app.content_width() == expected_content_width;
+    grid_check(phase, actual);
+    if (actual && std::strcmp(phase, "narrow") == 0)
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID actual-narrow-window\n"));
+    return actual;
+}
+
+void grid_snapshot(BrowserApp &app, const litehtml::element::ptr &container, const std::string &name, bool bottom = false)
+{
+    if (container)
+    {
+        const auto box = native_border_box(container);
+        app.scroll_y_ = std::max(0, static_cast<int>(bottom ? box.bottom() - app.content_height() + 60 : box.y - 80));
+        app.clamp_scroll();
+        app.invalidate_content();
+    }
+    snapshot(app, name.c_str());
+}
+
+bool grid_section(BrowserApp &app, const char *phase, const char *selector, const char *tag,
+                  unsigned count, unsigned columns, float column_gap, float row_gap, const char *label,
+                  float expected_container_width = 0)
+{
+    const auto container = element(app, selector);
+    std::vector<litehtml::element::ptr> items;
+    if (container)
+        for (const auto &child : container->children())
+            if (child->get_tagName() && std::strcmp(child->get_tagName(), tag) == 0) items.push_back(child);
+    const auto content = container ? container->get_placement() : litehtml::position();
+    const float track = (content.width - (columns - 1) * column_gap) / columns;
+    bool correct = container && items.size() == count && track > 0 && content.x >= -2 &&
+        content.right() <= app.content_width() + 2 &&
+        (expected_container_width == 0 || near_value(content.width, expected_container_width, 2));
+    float previous_bottom = 0, row_y = 0, row_bottom = 0;
+    std::vector<litehtml::position> boxes;
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS GRID tracks phase=%s selector=%s items=%u columns=%u units=1/100px content100=%d,%d,%d,%d track100=%d gap100=%d,%d\n",
+                  phase, selector, static_cast<unsigned>(items.size()), columns, css_hundredths(content.x),
+                  css_hundredths(content.y), css_hundredths(content.width), css_hundredths(content.height),
+                  css_hundredths(track), css_hundredths(column_gap), css_hundredths(row_gap));
+    xapi_OutputSerial(message);
+    for (unsigned index = 0; index < items.size(); ++index)
+    {
+        const auto box = native_border_box(items[index]);
+        if (index % columns == 0)
+        {
+            if (index) previous_bottom = row_bottom;
+            row_y = box.y;
+            row_bottom = box.bottom();
+            if (index) correct = correct && near_value(row_y, previous_bottom + row_gap, 2);
+        }
+        row_bottom = std::max(row_bottom, box.bottom());
+        correct = correct && browser_form_visible(items[index]) && box.height > 0 &&
+            near_value(box.width, track, 2) && near_value(box.y, row_y, 2) &&
+            near_value(box.x, content.x + (index % columns) * (track + column_gap), 2) &&
+            box.x >= content.x - 2 && box.right() <= content.right() + 2 && box.right() <= app.content_width() + 2;
+        for (const auto &previous : boxes) correct = correct && !box.does_intersect(&previous);
+        boxes.push_back(box);
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS GRID item phase=%s selector=%s index=%u border100=%d,%d,%d,%d class=%s\n",
+                      phase, selector, index, css_hundredths(box.x), css_hundredths(box.y),
+                      css_hundredths(box.width), css_hundredths(box.height), items[index]->get_attr("class", ""));
+        xapi_OutputSerial(message);
+    }
+    const std::string check_name = std::string(phase) + ":" + selector;
+    grid_check(check_name.c_str(), correct);
+    const std::string screenshot = std::string("xingji-grid-") + phase + "-" + label;
+    grid_snapshot(app, container, screenshot);
+    if (container && native_border_box(container).height > app.content_height() - 120)
+        grid_snapshot(app, container, screenshot + "-bottom", true);
+    return correct;
+}
+
+bool xingji_grid_page(BrowserApp &app, const char *phase, int width)
+{
+    const bool actual = grid_actual_window(app, phase, width);
+    const bool narrow = width <= 640;
+    const float expected_content = width - 2 * std::clamp(width * .06f, 24.f, 112.f);
+    // These are the original page rules at 1010px and 600px. In particular,
+    // its 1024px media query already makes partners two columns on the wide
+    // test window; footer changes at 768px and products at 640px.
+    const bool products = grid_section(app, phase, ".home-products", "article", 4, narrow ? 1 : 2,
+                                       narrow ? 24 : 28, narrow ? 24 : 28, "products", expected_content);
+    const bool footer = grid_section(app, phase, ".site-footer__guides", "nav", 4, width <= 768 ? 2 : 4,
+                                     width <= 768 ? 24 : 36, width <= 768 ? 32 : 36, "footer", expected_content);
+    const bool highlights = grid_section(app, phase, ".home-studio__highlights", "div", 4, 2,
+                                         narrow ? 20 : 32, narrow ? 28 : 32, "highlights", expected_content);
+    const bool partners = grid_section(app, phase, ".home-partners", "a", 4, 2,
+                                       narrow ? 16 : 24, narrow ? 16 : 24, "partners", expected_content);
+    const bool complete = actual && products && footer && highlights && partners;
+    if (complete)
+    {
+        char message[160];
+        std::snprintf(message, sizeof(message), "BROWSER_FORMS GRID %s-complete\n", phase);
+        xapi_OutputSerial(message);
+    }
+    return complete;
+}
+
+void local_grid_probe(BrowserApp &app)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID FIXTURE begin\n"));
+    load(app, origin() + "/grid-layout");
+    const bool dom = element(app, "#grid-fr") && element(app, "#grid-span") && element(app, "#grid-full") &&
+        element(app, "#grid-fixed") && element(app, "#grid-double");
+    check("grid-native-fixture-dom", dom);
+    if (!dom)
+    {
+        xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID FIXTURE end\n"));
+        return;
+    }
+    const bool regular = grid_section(app, "fixture", "#grid-fr", "div", 4, 2, 12, 12, "repeat-fr");
+    check("grid-native-repeat-minmax-fr-and-gaps", regular);
+    const auto container = element(app, "#grid-span")->get_placement();
+    const auto full = native_border_box(element(app, "#grid-full"));
+    const auto fixed = native_border_box(element(app, "#grid-fixed"));
+    const auto two = native_border_box(element(app, "#grid-double"));
+    const bool span = near_value(full.x, container.x) && near_value(full.width, 400) &&
+        near_value(fixed.x, container.x) && near_value(fixed.width, 100) && near_value(two.width, 290) &&
+        near_value(two.x, fixed.right() + 10) && near_value(fixed.y, full.bottom() + 10) &&
+        near_value(two.y, fixed.y) && !two.does_intersect(&full) && !two.does_intersect(&fixed);
+    check("grid-native-full-line-and-span-placement", span);
+    const bool painted = pixel_near(fixture_pixel(app, "#grid-a", .5f, .5f), 255, 0, 0, 1) &&
+        pixel_near(fixture_pixel(app, "#grid-b", .5f, .5f), 0, 255, 0, 1) &&
+        pixel_near(fixture_pixel(app, "#grid-c", .5f, .5f), 0, 0, 255, 1) &&
+        pixel_near(fixture_pixel(app, "#grid-d", .5f, .5f), 204, 0, 255, 1);
+    check("grid-native-fixture-actual-pixels", painted);
+    snapshot(app, "grid-layout-fixture");
+    if (regular && span && painted) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID fixture-complete\n"));
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID FIXTURE end\n"));
+}
+
+void xingji_grid_probe(BrowserApp &wide)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID begin\n"));
+    const bool wide_ok = xingji_grid_page(wide, "wide", 1010);
+    bool narrow_ok = false;
+    {
+        BrowserApp narrow;
+        struct RestoreWide
+        {
+            BrowserApp &wide;
+            BrowserApp &narrow;
+            ~RestoreWide()
+            {
+                if (narrow.window_) xapi_CloseWindow(narrow.window_);
+                narrow.window_ = 0;
+                g_app = &wide;
+            }
+        } restore {wide, narrow};
+        // Create a real native 614px client surface, not a fake viewport in
+        // the still-wide window. The production resize handler then consumes
+        // the dimensions queried from that actual surface before navigation.
+        grid_next_window_width = 614;
+        grid_next_window_height = BROWSER_HEIGHT;
+        narrow.initialize_window();
+        unsigned long long width = 0, height = 0;
+        xapi_GetWindowSize(narrow.window_, &width, &height);
+        narrow.enqueue_message(MSG_RESIZE, width, height);
+        narrow.drain_messages();
+        if (narrow.window_ && width == 614 && height == BROWSER_HEIGHT)
+        {
+            load(narrow, "https://www.xingjisoft.com/", false);
+            xapi_SetWindowTitle(narrow.window_, const_cast<char *>("XINGJI Grid - actual 600px"));
+            const bool body = xingji_body_text(narrow, "#home-title", "XJ380 现在开源", "xingji-grid-narrow-body");
+            narrow_ok = xingji_grid_page(narrow, "narrow", 600) && body;
+        }
+        else grid_check("actual-native-narrow-window-created", false);
+    }
+    unsigned long long restored_width = 0, restored_height = 0;
+    xapi_GetWindowSize(wide.window_, &restored_width, &restored_height);
+    wide.enqueue_message(MSG_RESIZE, restored_width, restored_height);
+    wide.drain_messages();
+    wide.invalidate_all();
+    wide.render();
+    const bool restored = grid_actual_window(wide, "restored-wide", 1010);
+    if (wide_ok && narrow_ok && restored) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID complete\n"));
+}
+#endif
+
 void live_probe(BrowserApp &app, bool require_svg_next = false)
 {
     xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS LIVE begin\n"));
@@ -1152,12 +1372,18 @@ extern "C" int browser_forms_probe(int, char **, char **)
 #ifdef BROWSER_FORMS_LIVE_CSS
         local_css_paint_probe(app);
 #endif
+#ifdef BROWSER_FORMS_LIVE_GRID
+        local_grid_probe(app);
+#endif
         char local_message[128];
         std::snprintf(local_message, sizeof(local_message), "BROWSER_FORMS LOCAL COMPLETE failures=%u\n", failures);
         xapi_OutputSerial(local_message);
 #ifdef BROWSER_FORMS_LIVE
 #ifdef BROWSER_FORMS_LIVE_LAYOUT
         xingji_body_probe(app);
+#ifdef BROWSER_FORMS_LIVE_GRID
+        xingji_grid_probe(app);
+#endif
         live_probe(app, true);
 #else
         live_probe(app);

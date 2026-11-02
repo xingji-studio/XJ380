@@ -61,6 +61,28 @@ integration APIs rather than depending on private engine layouts:
   Linear/radial layers propagate their interpolation metadata to the container.
   The native browser compiles background geometry with a local private-math
   adapter; the shared XAPI math ABI is unchanged.
+- Grid has a local parser and render-item implementation, including `grid` and
+  `inline-grid`, bounded numeric/auto repetition, fixed and fractional tracks,
+  `minmax()`, row/column gaps, numeric lines and spans, implicit tracks and
+  row/column auto placement. Items keep the original DOM and use independently
+  contained boxes; inline grids participate in atomic painting and hit testing.
+  A used-size override separates item stretching from the grid area's percentage
+  basis, so percentage padding/margins still resolve against the area width.
+  See [Grid item sizing](https://www.w3.org/TR/css-grid-1/#grid-item-sizing) and
+  [Grid margins and padding](https://www.w3.org/TR/css-grid-1/#item-margins).
+  This is a horizontal LTR subset: named lines/areas, subgrid, the grid/template
+  shorthands and full intrinsic/baseline/alignment algorithms are not implemented.
+  Cyclic percentage rows use auto contributions during intrinsic sizing; the
+  full final percentage re-resolution pass is still missing. Grid-item static
+  z-index stacking is also outside this integration.
+  Parsing and layout cap tracks, items, occupancy work and nested measurement;
+  exhausted layout budgets fall back to ordinary content flow without removing
+  DOM nodes.
+- Single-line column Flex containers keep their definite used cross size when
+  descendants overflow, so stretched auto-width children and nested grids can
+  reflow to the viewport. Intrinsic probes retain their own measurement mode;
+  explicit item minimum widths still permit overflow. See
+  [Flex cross sizing](https://www.w3.org/TR/css-flexbox-1/#cross-sizing).
 
 First-party page execution and DOM bindings live in
 `user/browser/browser_js.cpp` and `browser_js_bootstrap.h`. They do not expose

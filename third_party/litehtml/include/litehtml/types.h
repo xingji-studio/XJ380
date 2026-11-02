@@ -360,6 +360,15 @@ namespace litehtml
 		typed_pixel min_height;
 		typed_pixel max_height;
 
+		// Grid items resolve percentages against the grid area even when a
+		// stretched used size is smaller because of padding, borders or margins.
+		// Keep those two sizes separate; legacy exact-size callers omit overrides.
+		typed_pixel exact_width_override;
+		typed_pixel exact_height_override;
+		// Cyclic percentage spacing contributes zero during a Grid intrinsic
+		// probe, independently of the available width used to measure text.
+		typed_pixel percentage_width_override;
+
 		int context_idx;
 		uint32_t size_mode;
 
@@ -371,6 +380,9 @@ namespace litehtml
 				height(0, cbc_value_type_auto),
 				min_height(0, cbc_value_type_none),
 				max_height(0, cbc_value_type_none),
+				exact_width_override(0, cbc_value_type_none),
+				exact_height_override(0, cbc_value_type_none),
+				percentage_width_override(0, cbc_value_type_none),
 				context_idx(0),
 				size_mode(size_mode_normal)
 		{}
@@ -381,6 +393,9 @@ namespace litehtml
 			ret.render_width = w - (ret.width - ret.render_width);
 			ret.width = w;
 			ret.size_mode = _size_mode;
+			ret.exact_width_override = typed_pixel(0, cbc_value_type_none);
+			ret.exact_height_override = typed_pixel(0, cbc_value_type_none);
+			ret.percentage_width_override = typed_pixel(0, cbc_value_type_none);
 			return ret;
 		}
 
@@ -391,11 +406,14 @@ namespace litehtml
 			ret.width = w;
 			ret.height = h;
 			ret.size_mode = _size_mode;
+			ret.exact_width_override = typed_pixel(0, cbc_value_type_none);
+			ret.exact_height_override = typed_pixel(0, cbc_value_type_none);
+			ret.percentage_width_override = typed_pixel(0, cbc_value_type_none);
 			return ret;
 		}
 	};
 
-#define  style_display_strings		"none;block;inline;inline-block;inline-table;list-item;table;table-caption;table-cell;table-column;table-column-group;table-footer-group;table-header-group;table-row;table-row-group;inline-text;flex;inline-flex"
+#define  style_display_strings		"none;block;inline;inline-block;inline-table;list-item;table;table-caption;table-cell;table-column;table-column-group;table-footer-group;table-header-group;table-row;table-row-group;inline-text;flex;inline-flex;grid;inline-grid"
 
 	enum style_display
 	{
@@ -417,6 +435,8 @@ namespace litehtml
 		display_inline_text,
 		display_flex,
 		display_inline_flex,
+		display_grid,
+		display_inline_grid,
 	};
 
 #define  font_size_strings		"xx-small;x-small;small;medium;large;x-large;xx-large;smaller;larger"

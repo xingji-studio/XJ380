@@ -31,7 +31,9 @@ litehtml::pixel_t litehtml::render_item::render(pixel_t x, pixel_t y, const cont
 {
 	pixel_t ret;
 
-	calc_outlines(containing_block_size.width);
+	const auto &spacing_basis = containing_block_size.percentage_width_override;
+	calc_outlines(spacing_basis.type == containing_block_context::cbc_value_type_none ?
+		containing_block_size.width.value : spacing_basis.value);
 
 	m_pos.clear();
 	m_pos.move_to(x, y);
@@ -77,7 +79,8 @@ void litehtml::render_item::calc_outlines( pixel_t parent_width )
 
 litehtml::pixel_t litehtml::render_item::calc_auto_margins(pixel_t parent_width)
 {
-    if ((src_el()->css().get_display() == display_block || src_el()->css().get_display() == display_table) &&
+    if ((src_el()->css().get_display() == display_block || src_el()->css().get_display() == display_table ||
+         src_el()->css().get_display() == display_grid) &&
             src_el()->css().get_position() != element_position_absolute &&
             src_el()->css().get_float() == float_none)
     {
@@ -880,7 +883,9 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                     if (el->src_el()->is_inline() && el->src_el()->css().get_float() == float_none && !el->src_el()->is_positioned())
                     {
                         el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
-                        if (el->src_el()->css().get_display() == display_inline_block || el->src_el()->css().get_display() == display_inline_flex)
+                        if (el->src_el()->css().get_display() == display_inline_block ||
+                            el->src_el()->css().get_display() == display_inline_flex ||
+                            el->src_el()->css().get_display() == display_inline_grid)
                         {
                             el->draw_stacking_context(hdc, pos.x, pos.y, clip, false);
                             process = false;
@@ -904,6 +909,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                 {
                     if (el->src_el()->css().get_float() == float_none &&
                         el->src_el()->css().get_display() != display_inline_block &&
+                        el->src_el()->css().get_display() != display_inline_grid &&
                         !el->src_el()->is_positioned())
                     {
                         el->draw_children(hdc, pos.x, pos.y, clip, flag, zindex);
@@ -1003,7 +1009,8 @@ std::shared_ptr<litehtml::element>  litehtml::render_item::get_child_by_point(pi
                     {
                         if(el->src_el()->css().get_display() == display_inline_block ||
                                 el->src_el()->css().get_display() == display_inline_table ||
-                                el->src_el()->css().get_display() == display_inline_flex)
+                                el->src_el()->css().get_display() == display_inline_flex ||
+                                el->src_el()->css().get_display() == display_inline_grid)
                         {
                             ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, check);
                             process = false;
@@ -1046,7 +1053,9 @@ std::shared_ptr<litehtml::element>  litehtml::render_item::get_child_by_point(pi
                 } else
                 {
                     if(	el->src_el()->css().get_float() == float_none &&
-                           el->src_el()->css().get_display() != display_inline_block && el->src_el()->css().get_display() != display_inline_flex)
+                           el->src_el()->css().get_display() != display_inline_block &&
+                           el->src_el()->css().get_display() != display_inline_flex &&
+                           el->src_el()->css().get_display() != display_inline_grid)
                     {
                         element::ptr child = el->get_child_by_point(el_pos.x, el_pos.y, client_x, client_y, flag, zindex, check);
 						if(child)
@@ -1332,6 +1341,8 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
 		if(cb_context.size_mode & containing_block_context::size_mode_exact_width)
 		{
 			ret.width.value = cb_context.width;
+			if (cb_context.exact_width_override.type != containing_block_context::cbc_value_type_none)
+				ret.width.value = cb_context.exact_width_override;
 			ret.width.type = containing_block_context::cbc_value_type_absolute;
 		} else
 		{
@@ -1356,6 +1367,8 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
 		if(cb_context.size_mode & containing_block_context::size_mode_exact_height)
 		{
 			ret.height.value = cb_context.height;
+			if (cb_context.exact_height_override.type != containing_block_context::cbc_value_type_none)
+				ret.height.value = cb_context.exact_height_override;
 			ret.height.type = containing_block_context::cbc_value_type_absolute;
 		} else
 		{

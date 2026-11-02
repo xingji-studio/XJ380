@@ -655,6 +655,13 @@ CSS 长度支持有类型检查的 `calc()`、`min()`、`max()` 和 `clamp()`，
 窗口缩放重新计算样式，更新视口单位及媒体规则，同时保留真实 DOM 和控件状态。
 线性、径向和圆锥渐变使用有界光栅化及现有 Alpha 合成，支持 sRGB、linear-sRGB、Oklab、
 透明色标、中点、裁剪、圆角和重复采样；重复色标不展开为无界列表。
+Grid 接入独立的解析和布局路径，支持 `grid`/`inline-grid`、固定及分数轨道、`minmax()`、
+有界 `repeat()`、固定最小轨道的 auto-fit/auto-fill、行列间距、数字网格线与跨度、隐式轨道
+和双轴自动放置。Grid 项目的百分比 padding/margin 以所在区域的宽度为基准，拉伸尺寸
+单独传递；保留真实 DOM、控件状态和行内网格的点击命中。每轴最多 256 轨道、4096 项目，
+另有限制占位扫描和嵌套测量的预算；超出布局预算时保留 DOM，回退到普通内容流。
+这仍是横向 LTR 的子集：命名网格线/区域、subgrid、grid/template 简写、完整 intrinsic
+尺寸、基线和内容对齐算法尚未实现，不能据此宣称完整 CSS Grid 兼容。
 `--live-layout` 验证原页面 SVG 下一页本身的可见布局和鼠标命中，不使用数字页码替代。
 
 ```sh
@@ -662,6 +669,7 @@ XJ380_BROWSER_HOST_OBJECTS=/tmp/xj380-browser-host python3 -m unittest discover 
 python3 tests/run_browser_forms_qemu.py --live-relay --require-live
 python3 tests/run_browser_forms_qemu.py --live-layout --live-relay --require-live --artifact-dir out/browser-verification/layout
 python3 tests/run_browser_forms_qemu.py --live-css --live-relay --require-live --artifact-dir out/browser-verification/css
+python3 tests/run_browser_forms_qemu.py --live-grid --live-relay --require-live --artifact-dir out/browser-verification/grid
 ```
 
 QEMU 回归另含由 JavaScript 创建的中文搜索表单、input/submit 监听器修改字段、委托点击
@@ -705,7 +713,22 @@ QEMU 本地检查通过，严格报告为 PASS、`target_complete=true`。原站
 默认 Oklab 插值当作 sRGB 而严格失败，原报告完整保留；CSS2 只修正测试色彩空间和
 几何日志格式，浏览器二进制与 CSS1 相同。未修改原站 HTML、CSS 或响应。
 
-当前仍未实现 CSS Grid 和 ES 模块加载，页脚/作品网格、部分文字裁剪及绝对定位盒宽度
+CSS2 验收时尚未实现 CSS Grid 和 ES 模块加载，页脚/作品网格、部分文字裁剪及绝对定位盒宽度
 仍有差异，例如首页底部装饰盒可超出视口。RTL/竖排逻辑属性、完整变量简写级联也仍有
 上述限制。百度部分资源会达到数量预算或超时，文章第三方资源可能被测试中转的公开
 主机白名单拒绝；正文可读和导航成功不代表所有资源均已成功加载。
+
+Grid 阶段的 GRID1 独立 QEMU 实测通过（2026-11-02）：最终源码的 34 项主机回归及
+67 项 QEMU 本地检查通过，严格报告为 PASS、`target_complete=true`。同一轮原站宽窗口
+内容视口为 1010px，作品区两列各 430.40px、间距 28px，页脚四列各 195.20px、间距 36px。
+测试另创建实际 614px 宽的原生窗口，核对 SDK 尺寸后以 600px 内容视口加载原站，
+内容区宽 528px，作品改为单列、页脚改为两列各 252px，列间距 24px、行间距 32px。
+工作室和合作方网格也检查了真实盒坐标、间距及不重叠，截图经目视复核。
+相关的单行列式 Flex 交叉尺寸修复使 auto-width 主内容随窗口收缩，显式 min-width
+仍可造成正常溢出；并未修改原站的 HTML/CSS 或响应。
+
+随后恢复实际 1024px 宽窗口，完成同一轮百度中文搜索、原 SVG 下一页点击、`pn=10`
+第二页及真实结果文章访问。日志、截图、675 份源文件校验和二进制校验见
+`out/browser-verification/grid/README.md`。这仍是基础 Grid 支持；循环百分比行轨的最终
+二次求值、Grid 静态项目 z-index 堆叠、命名区域、subgrid、完整 intrinsic/基线算法以及
+ES 模块加载仍未完整实现，原有文字裁剪和资源预算限制也仍存在。

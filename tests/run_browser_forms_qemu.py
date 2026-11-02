@@ -96,6 +96,18 @@ div{position:absolute;height:80px;width:320px}
 <div id="paint-radial"></div><div id="paint-conic"></div><div id="paint-diagonal"></div>
 <div id="paint-ellipse"></div><div id="paint-large"></div><div id="paint-reference"></div>
 <div id="paint-repeat-zero"></div><div id="paint-repeat-tiny"></div><div id="paint-repeat-negative"></div></body></html>'''
+        elif parsed.path == "/grid-layout":
+            body = '''<!doctype html><html><head><style>
+body{margin:0;background:white}.grid-fixture{display:grid;width:400px;margin:24px 32px}
+.grid-fixture>div{min-width:0;height:40px}
+#grid-fr{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#grid-a{background:#ff0000}#grid-b{background:#00ff00}#grid-c{background:#0000ff}#grid-d{background:#cc00ff}
+#grid-span{grid-template-columns:100px 1fr 2fr;gap:10px}
+#grid-full{grid-column:1/-1;background:#4488ff}#grid-fixed{background:#ffaa00}
+#grid-double{grid-column:span 2;background:#22bb88}
+</style></head><body><div id="grid-fr" class="grid-fixture"><div id="grid-a"></div><div id="grid-b"></div>
+<div id="grid-c"></div><div id="grid-d"></div></div><div id="grid-span" class="grid-fixture">
+<div id="grid-full"></div><div id="grid-fixed"></div><div id="grid-double"></div></div></body></html>'''
         elif parsed.path == "/js/math":
             body = '''<!doctype html><html><body><p id="math-status">waiting</p><p id="clock-status">waiting</p>
 <p id="idle-status">waiting</p><p id="extended-math-status">waiting</p><script>
@@ -239,11 +251,16 @@ def main():
                         help="also require real XINGJI body layout and clicking Baidu's actual SVG next arrow")
     parser.add_argument("--live-css", action="store_true",
                         help="also require native gradient pixels and real XINGJI sizes, logical spacing and CTA separation")
+    parser.add_argument("--live-grid", action="store_true",
+                        help="also require real XINGJI Grid tracks in actual wide and narrow native windows")
     parser.add_argument("--require-live", action="store_true", help="fail unless real Baidu input, results and pagination all complete")
     parser.add_argument("--skip-build", action="store_true", help="use already built browser dependencies")
-    parser.add_argument("--artifact-dir", type=Path, default=ROOT / "out/browser-verification/js",
-                        help="copy the result, requests, logs and screenshots into this directory")
+    parser.add_argument("--artifact-dir", type=Path,
+                        help="copy evidence here (default: browser-verification/grid with --live-grid, otherwise js)")
     args = parser.parse_args()
+    if args.artifact_dir is None:
+        args.artifact_dir = ROOT / "out/browser-verification" / ("grid" if args.live_grid else "js")
+    args.live_css = args.live_css or args.live_grid
     args.live_layout = args.live_layout or args.live_css
     args.live = args.live or args.live_relay or args.live_http or args.require_live or args.live_layout
     work = Path(tempfile.mkdtemp(prefix="xj380-browser-forms-qemu-"))
@@ -276,11 +293,13 @@ def main():
         if args.live_http: defines += ["-DBROWSER_FORMS_LIVE_HTTP=1"]
         if args.live_layout: defines += ["-DBROWSER_FORMS_LIVE_LAYOUT=1"]
         if args.live_css: defines += ["-DBROWSER_FORMS_LIVE_CSS=1"]
+        if args.live_grid: defines += ["-DBROWSER_FORMS_LIVE_GRID=1"]
         run(*command, *defines, cwd=ROOT)
         command = ninja_command("out/browser.elf")
         command[command.index("-o") + 1] = str(work / "probe.elf")
         command[command.index("out/browser/browser_app.o")] = str(work / "probe.o")
         command += ["--wrap=xapi_ImeSetContext"]
+        if args.live_grid: command += ["--wrap=xapi_CreateWindow"]
         if relay is not None:
             command += ["--wrap=xapi_NetConnect", str(work / "transport.o")]
         if "$(cat" in command:
@@ -325,6 +344,7 @@ def main():
                                        cwd=ROOT, env={**os.environ, "TMPDIR": str(work)})
             start, entered, math_started, gc_started, oom_started, microtask_started = time.monotonic(), False, None, None, None, None
             css_paint_started = None
+            grid_fixture_started = None
             try:
                 while process.poll() is None and time.monotonic() - start < (600 if args.live else 240):
                     content = serial.read_text(errors="replace") if serial.exists() else ""
@@ -371,6 +391,10 @@ def main():
                         if css_paint_started is None:
                             css_paint_started = time.monotonic()
                         assert time.monotonic() - css_paint_started < 30, "Native CSS gradient painting did not finish within 30 seconds"
+                    if "BROWSER_FORMS GRID FIXTURE begin" in content and "BROWSER_FORMS GRID FIXTURE end" not in content:
+                        if grid_fixture_started is None:
+                            grid_fixture_started = time.monotonic()
+                        assert time.monotonic() - grid_fixture_started < 30, "Native CSS Grid fixture did not finish within 30 seconds"
                     if not entered and time.monotonic() - start > 8:
                         process.stdin.write("sendkey ret\n"); process.stdin.flush(); entered = True
                     for line in content.splitlines():
@@ -404,6 +428,10 @@ def main():
                     "BROWSER_FORMS CSS fixture-complete", "BROWSER_FORMS CSS geometry-complete",
                     "BROWSER_FORMS CSS hero-pixels-complete"))
                 assert not args.live_css or css_complete, "Native gradient pixels or XINGJI CSS geometry checks did not complete"
+                grid_complete = all(marker in content for marker in (
+                    "BROWSER_FORMS GRID fixture-complete", "BROWSER_FORMS GRID wide-complete", "BROWSER_FORMS GRID narrow-complete",
+                    "BROWSER_FORMS GRID actual-narrow-window", "BROWSER_FORMS GRID complete"))
+                assert not args.live_grid or grid_complete, "Real XINGJI Grid tracks or actual narrow-window checks did not complete"
                 assert not args.require_live or live_complete, "Real Baidu interaction did not complete; see live_baidu.observations"
                 result["result"] = "PASS"
             finally:
@@ -440,6 +468,8 @@ def main():
                   if "BROWSER_FORMS XINGJI " in line]
         css = [line.split("BROWSER_FORMS CSS ", 1)[1] for line in content.splitlines()
                if "BROWSER_FORMS CSS " in line]
+        grid = [line.split("BROWSER_FORMS GRID ", 1)[1] for line in content.splitlines()
+                if "BROWSER_FORMS GRID " in line]
         svg_visible = any(line.startswith("svg-next-visible ") for line in live)
         svg_clicked = "svg-next-clicked" in live
         layout_complete = "complete" in xingji and svg_visible and svg_clicked
@@ -462,7 +492,12 @@ def main():
                                         "feature_result": ("PASS" if all(marker in css for marker in (
                                             "fixture-complete", "geometry-complete", "hero-pixels-complete"))
                                                            else "FAIL") if args.live_css else "not-requested",
-                                        "observations": css})
+                                        "observations": css},
+                      grid_verification={"requested": args.live_grid,
+                                         "feature_result": ("PASS" if all(marker in grid for marker in (
+                                             "fixture-complete", "wide-complete", "narrow-complete", "actual-narrow-window", "complete"))
+                                                            else "FAIL") if args.live_grid else "not-requested",
+                                         "observations": grid})
         (work / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         args.artifact_dir.mkdir(parents=True, exist_ok=True)
         for source in work.iterdir():

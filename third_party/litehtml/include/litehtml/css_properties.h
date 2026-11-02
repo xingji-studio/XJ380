@@ -7,6 +7,7 @@
 #include "borders.h"
 #include "css_offsets.h"
 #include "background.h"
+#include "css_grid.h"
 
 namespace litehtml
 {
@@ -90,6 +91,20 @@ namespace litehtml
 		flex_align_items		m_flex_align_self;
 		flex_align_content		m_flex_align_content;
 
+
+		grid_track_list m_grid_template_columns;
+		grid_track_list m_grid_template_rows;
+		grid_track_vector m_grid_auto_columns;
+		grid_track_vector m_grid_auto_rows;
+		css_length m_row_gap;
+		css_length m_column_gap;
+		grid_line m_grid_column_start, m_grid_column_end, m_grid_row_start, m_grid_row_end;
+		grid_auto_flow m_grid_auto_flow = grid_flow_row;
+		grid_alignment m_grid_align_items = grid_align_normal;
+		grid_alignment m_grid_justify_items = grid_align_normal;
+		grid_alignment m_grid_align_self = grid_align_auto;
+		grid_alignment m_grid_justify_self = grid_align_auto;
+
 		caption_side			m_caption_side;
 
 		int 					m_order;
@@ -98,6 +113,7 @@ namespace litehtml
 		void compute_font(const html_tag* el, const std::shared_ptr<document>& doc);
 		void compute_background(const html_tag* el, const std::shared_ptr<document>& doc);
 		void compute_flex(const html_tag* el, const std::shared_ptr<document>& doc);
+		void compute_grid(const html_tag* el, const std::shared_ptr<document>& doc);
 		web_color get_color_property(const html_tag* el, string_id name, bool inherited, web_color default_value, uint_ptr member_offset) const;
 		void snap_border_width(css_length& width, const std::shared_ptr<document>& doc);
 
@@ -168,6 +184,23 @@ namespace litehtml
 
 		visibility get_visibility() const;
 		void set_visibility(visibility mVisibility);
+
+
+		const grid_track_list& get_grid_template_columns() const { return m_grid_template_columns; }
+		const grid_track_list& get_grid_template_rows() const { return m_grid_template_rows; }
+		const grid_track_vector& get_grid_auto_columns() const { return m_grid_auto_columns; }
+		const grid_track_vector& get_grid_auto_rows() const { return m_grid_auto_rows; }
+		const css_length& get_row_gap() const { return m_row_gap; }
+		const css_length& get_column_gap() const { return m_column_gap; }
+		const grid_line& get_grid_column_start() const { return m_grid_column_start; }
+		const grid_line& get_grid_column_end() const { return m_grid_column_end; }
+		const grid_line& get_grid_row_start() const { return m_grid_row_start; }
+		const grid_line& get_grid_row_end() const { return m_grid_row_end; }
+		grid_auto_flow get_grid_auto_flow() const { return m_grid_auto_flow; }
+		grid_alignment get_grid_align_items() const { return m_grid_align_items; }
+		grid_alignment get_grid_justify_items() const { return m_grid_justify_items; }
+		grid_alignment get_grid_align_self() const { return m_grid_align_self; }
+		grid_alignment get_grid_justify_self() const { return m_grid_justify_self; }
 
 		appearance get_appearance() const;
 		void set_appearance(appearance mAppearance);

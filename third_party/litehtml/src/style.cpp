@@ -259,6 +259,47 @@ void style::add_property(string_id name, const css_token_vector& value, const st
 		return;
 	}
 
+    // Cascade new Grid shorthands under their longhand keys immediately,
+    // including pending var() values. Deferred expansion must not overwrite a
+    // later row/column-gap or placement declaration.
+    const bool grid_gap = name == _gap_;
+    const bool grid_placement = name == _grid_column_ || name == _grid_row_;
+    if (grid_gap || grid_placement)
+    {
+        string_id keys[2] = {_row_gap_, _column_gap_};
+        if (name == _grid_column_) { keys[0] = _grid_column_start_; keys[1] = _grid_column_end_; }
+        if (name == _grid_row_) { keys[0] = _grid_row_start_; keys[1] = _grid_row_end_; }
+        if (value.size() == 1 && value[0].ident() == "inherit")
+        {
+            inherit_property(keys[0], important);
+            return inherit_property(keys[1], important);
+        }
+        if (has_var(value))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                property_value pending(value, important, true);
+                pending.m_grid_pair_kind = grid_gap ? 1 : 2;
+                pending.m_grid_pair_side = i;
+                add_parsed_property(keys[i], pending);
+            }
+        }
+        else if (grid_gap)
+        {
+            css_length gaps[2];
+            if (parse_grid_gap(value, gaps))
+                for (int i = 0; i < 2; ++i) add_parsed_property(keys[i], property_value(gaps[i], important));
+        }
+        else
+        {
+            grid_line lines[2];
+            if (parse_grid_placement(value, lines))
+                for (int i = 0; i < 2; ++i) add_parsed_property(keys[i], property_value(lines[i], important));
+        }
+        return;
+    }
+
+
 	if (has_var(value))
 		return add_parsed_property(name, property_value(value, important, true));
 
@@ -316,6 +357,51 @@ void style::add_property(string_id name, const css_token_vector& value, const st
 		if (int index = value_index(ident, m_valid_values[name]); index >= 0)
 			add_parsed_property(name, property_value(index, important));
 		break;
+
+    case _grid_template_columns_:
+    case _grid_template_rows_:
+    {
+        grid_track_list tracks;
+        if (parse_grid_track_list(value, tracks)) add_parsed_property(name, property_value(tracks, important));
+        return;
+    }
+    case _grid_auto_columns_:
+    case _grid_auto_rows_:
+    {
+        grid_track_vector tracks;
+        if (parse_grid_auto_tracks(value, tracks)) add_parsed_property(name, property_value(tracks, important));
+        return;
+    }
+    case _grid_column_start_:
+    case _grid_column_end_:
+    case _grid_row_start_:
+    case _grid_row_end_:
+    {
+        grid_line line;
+        if (parse_grid_line(value, line)) add_parsed_property(name, property_value(line, important));
+        return;
+    }
+    case _row_gap_:
+    case _column_gap_:
+    {
+        css_length gaps[2];
+        if (value.size() == 1 && parse_grid_gap(value, gaps)) add_parsed_property(name, property_value(gaps[0], important));
+        return;
+    }
+    case _grid_auto_flow_:
+    {
+        grid_auto_flow flow;
+        if (parse_grid_flow(value, flow)) add_parsed_property(name, property_value(int(flow), important));
+        return;
+    }
+    case _justify_items_:
+    case _justify_self_:
+    {
+        grid_alignment alignment;
+        if (parse_grid_alignment(value, alignment, name == _justify_self_))
+            add_parsed_property(name, property_value(int(alignment), important));
+        return;
+    }
 
 	//  =============================  LENGTH  =============================
 
@@ -1748,6 +1834,24 @@ void style::subst_vars(const html_tag* el)
 	{
 		if (prop.second.m_has_var)
 		{
+            if (prop.second.m_grid_pair_kind)
+            {
+                auto value = prop.second.get<css_token_vector>();
+                subst_vars_(prop.first, value, el);
+                const bool important = prop.second.m_important;
+                const int side = prop.second.m_grid_pair_side;
+                if (prop.second.m_grid_pair_kind == 1)
+                {
+                    css_length gaps[2];
+                    prop.second = parse_grid_gap(value, gaps) ? property_value(gaps[side], important) : property_value(invalid(), important);
+                }
+                else
+                {
+                    grid_line lines[2];
+                    prop.second = parse_grid_placement(value, lines) ? property_value(lines[side], important) : property_value(invalid(), important);
+                }
+                continue;
+            }
 			if (prop.second.m_logical_side >= 0)
 			{
 				auto value = prop.second.get<css_token_vector>();
