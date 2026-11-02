@@ -148,16 +148,17 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
         ime_graphics = (ROOT / "graphics/ime.cpp").read_text(encoding="utf-8")
         self.assertIn("graphics_ime_poll();", graphics_module)
-        self.assertIn("keyboard_poll_gui_event(&event)", ime_graphics)
+        self.assertIn("graphics_ime_dispatch_key(key)", graphics_module)
+        self.assertIn("graphics_input_pop(&event)", graphics_module)
         self.assertIn("MSG_CHAR : MSG_SPCHAR", ime_graphics)
-        self.assertGreaterEqual(graphics_module.count("graphics_dispatch_keyboard_character();"), 2)
+        self.assertGreaterEqual(graphics_module.count("graphics_dispatch_input();"), 2)
 
     def test_product_input_is_initialized_synchronously_before_graphics_worker(self) -> None:
         graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
-        dlmain = graphics_module[graphics_module.index("int dlmain(void)") :]
-        self.assertLess(dlmain.index("fbc_addr = fbc"), dlmain.index("keyboard_init();"))
-        self.assertLess(dlmain.index("keyboard_init();"), dlmain.index("mouse_init();"))
-        self.assertLess(dlmain.index("mouse_init();"), dlmain.index("create_kernel_thread"))
+        startup = graphics_module[graphics_module.index("static int graphics_start(void *argument)") :]
+        self.assertLess(startup.index("fbc_addr = fbc"), startup.index("keyboard_init();"))
+        self.assertLess(startup.index("keyboard_init();"), startup.index("mouse_init();"))
+        self.assertLess(startup.index("mouse_init();"), startup.index("create_kernel_worker"))
 
     def test_unhandled_provider_ps2_irqs_drain_i8042(self) -> None:
         provider_keyboard = (ROOT / "OpenXJ380/driver/ps2/keyboard.cpp").read_text(encoding="utf-8")

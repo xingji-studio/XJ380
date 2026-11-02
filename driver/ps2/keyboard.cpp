@@ -448,11 +448,6 @@ uint8_t keyboard_translate_event_value(uint8_t make_code, bool extended,
     return keyboard_translate_base_make_code(make_code, shift, caps);
 }
 
-static spin_t gui_key_lock = SPIN_INIT;
-static ImeRawKey gui_keys[256];
-static size_t gui_key_head, gui_key_count;
-static bool gui_key_overflow;
-
 extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
 {
     if (!value || graphics_permissions_active()) return;
@@ -460,10 +455,7 @@ extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
         (uint32_t)((kb_fifo.shift ? XIME_MOD_SHIFT : 0) | (kb_fifo.ctrl ? XIME_MOD_CTRL : 0) |
                    (kb_fifo.alt ? XIME_MOD_ALT : 0) | (kb_fifo.win ? XIME_MOD_WIN : 0) |
                    (kb_fifo.caps ? XIME_MOD_CAPS : 0))};
-    spin_lock(&gui_key_lock);
-    if (gui_key_count < 256) gui_keys[(gui_key_head + gui_key_count++) % 256] = event;
-    else gui_key_overflow = true;
-    spin_unlock(&gui_key_lock);
+    graphics_input_publish_key(event);
 }
 
 extern "C" void keyboard_service_global_shortcuts()
@@ -472,21 +464,6 @@ extern "C" void keyboard_service_global_shortcuts()
     if (__atomic_exchange_n(&kb_control_center_requested, false, __ATOMIC_ACQ_REL) &&
         user_session_is_ready() && current_user != NULL && current_user->user_type != XUT_Root)
         xj380_launch_control_center(NULL, NULL);
-}
-
-bool keyboard_poll_gui_event(ImeRawKey *event)
-{
-    // Legacy FIFOs remain available to non-GUI callers. Drain their duplicate
-    // characters here; the GUI synthesizes characters from the same key event.
-    get_keyboard_input();
-    spin_lock(&gui_key_lock);
-    bool overflow = gui_key_overflow;
-    gui_key_overflow = false;
-    bool found = gui_key_count != 0;
-    if (found) { *event = gui_keys[gui_key_head]; gui_key_head = (gui_key_head + 1) % 256; --gui_key_count; }
-    spin_unlock(&gui_key_lock);
-    if (overflow) ime_reset_input();
-    return found;
 }
 
 static void keyboard_update_modifier_state(uint8_t make_code, bool extended,

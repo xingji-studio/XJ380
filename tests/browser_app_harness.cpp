@@ -36,7 +36,7 @@ static bool stop_on_fetch;
 static std::map<std::string, BrowserFetchResult> routed_responses;
 static std::vector<std::string> request_urls;
 static std::vector<std::string> serial_messages;
-enum class FetchAction { None, FindNext, Supersede, Stop, Throw };
+enum class FetchAction { None, FindNext, Supersede, SupersedeQueuedCtrlL, Stop, Escape, EnqueueCharacter, Throw };
 static FetchAction fetch_action;
 static std::string action_url;
 static const std::string successor_url = "https://example.test/successor";
@@ -67,14 +67,25 @@ BrowserFetchResult browser_fetch_url(const std::string &url, const BrowserFetchO
         fetch_action = FetchAction::None;
         if (action == FetchAction::Throw) throw std::runtime_error("injected resource failure");
         if (action == FetchAction::Stop) g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().reload.x + 16, g_app->chrome_layout().reload.y + 16);
+        if (action == FetchAction::Escape) g_app->enqueue_message(MSG_SPCHAR, 0, 128);
+        if (action == FetchAction::EnqueueCharacter) g_app->enqueue_message(MSG_CHAR, 0, 'c');
         if (action == FetchAction::FindNext)
         {
             g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().find_next.x + 14, g_app->chrome_layout().find_next.y + 16);
             g_app->enqueue_message(MSG_SPCHAR, 0, BROWSER_KEY_F3);
         }
-        if (action == FetchAction::Supersede)
+        if (action == FetchAction::Supersede || action == FetchAction::SupersedeQueuedCtrlL)
         {
-            g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().address_text.x + 10, g_app->chrome_layout().address_text.y + 5);
+            if (action == FetchAction::SupersedeQueuedCtrlL)
+            {
+                // Ctrl's keydown is already waiting behind the page barrier.
+                g_app->enqueue_message(MSG_KEYDOWN, 0, 'l');
+                g_app->enqueue_message(MSG_CHAR, 0, 'l');
+                g_app->enqueue_message(MSG_KEYUP, 0, 'l');
+                g_app->enqueue_message(MSG_KEYUP, 0, 134);
+            }
+            else
+                g_app->enqueue_message(MSG_LBUTTON, g_app->chrome_layout().address_text.x + 10, g_app->chrome_layout().address_text.y + 5);
             for (const unsigned char ch : successor_url) g_app->enqueue_message(MSG_CHAR, 0, ch);
             g_app->enqueue_message(MSG_SPCHAR, 0, '\n');
         }
@@ -921,13 +932,350 @@ static void test_form_rebuild_focus_and_clipboard()
     assert(std::string(app.page_input_) == app.forms_.controls[textarea_index].value);
 
     const auto finished = finished_pastes.size();
-    offer_paste(1006, last_ime, "ignored while parser owns document");
+    const auto before_deferred_paste = app.forms_.controls[textarea_index].value;
+    offer_paste(1006, last_ime, " retained while parser owns document");
     offer_paste(1007, last_ime, "");
     app.enqueue_message(MSG_PASTE, 1006, last_ime.control);
     app.enqueue_message(MSG_EDIT, XCLIP_EDIT_SELECT_ALL, 1007);
     app.drain_messages(true);
+    assert(paste_fixtures.count(1006) == 1 && paste_fixtures.count(1007) == 1);
+    assert(finished_pastes.size() == finished);
+    assert(app.forms_.controls[textarea_index].value == before_deferred_paste);
+    app.drain_messages();
     assert(paste_fixtures.empty() && finished_pastes.size() == finished + 2);
     assert(finished_pastes[finished] == 1006 && finished_pastes.back() == 1007);
+    assert(app.forms_.controls[textarea_index].value == before_deferred_paste + " retained while parser owns document");
+    assert(app.page_anchor_ == 0 && app.page_cursor_ == app.page_len_);
+}
+
+static void load_deferred_input_fixture(BrowserApp &app, const char *path, const char *initial = "")
+{
+    app.window_ = 1;
+    app.window_width_ = 1024;
+    app.window_height_ = 720;
+    response_body = std::string("<!doctype html><html><head><meta charset='utf-8'><style>body{margin:0}") +
+        "input{position:absolute;width:200px;height:36px}#word{left:20px;top:20px}"
+        "#other{left:20px;top:80px}@media(max-width:700px){#word{left:320px}}"
+        "button{position:absolute;left:20px;top:140px}</style></head><body>"
+        "<form id='form' action='/submitted'><input id='word' name='word' value='" + initial +
+        "'><input id='other' name='other'><input id='proof' name='proof' type='hidden' value='missing'>"
+        "<button>Send</button></form><script>var inputTrace=[],submitCount=0;"
+        "for(const id of ['word','other'])document.getElementById(id).addEventListener('input',"
+        "function(){inputTrace.push(this.id+':'+this.value)});"
+        "document.getElementById('form').addEventListener('submit',function(){submitCount++;"
+        "document.getElementById('proof').value='module-live'});</script></body></html>";
+    app.navigate_to(std::string("https://deferred.test/") + path);
+    app.load_current_url();
+    assert(app.document_ && app.script_runtime_ && app.input_mode_ == BrowserInputMode::None);
+}
+
+static litehtml::element::ptr deferred_input(BrowserApp &app, const char *id)
+{
+    auto input = app.document_->root()->select_one(std::string("#") + id);
+    assert(input && app.forms_.index_of(input) < app.forms_.controls.size());
+    return input;
+}
+
+static std::string deferred_value(BrowserApp &app, const char *id = "word")
+{
+    const auto input = deferred_input(app, id);
+    return app.forms_.controls[app.forms_.index_of(input)].value;
+}
+
+static void enqueue_input_click(BrowserApp &app, const char *id = "word")
+{
+    const auto box = deferred_input(app, id)->get_placement();
+    assert(box.width > 10 && box.height > 10);
+    app.enqueue_message(MSG_LBUTTON, app.content_x() + box.x + 5, app.content_y() + box.y + 5 - app.scroll_y_);
+}
+
+static void enqueue_input_text(BrowserApp &app, const std::string &text)
+{
+    for (const unsigned char ch : text)
+    {
+        assert(ch >= 32 && ch < 127);
+        app.enqueue_message(MSG_KEYDOWN, 0, ch);
+        app.enqueue_message(MSG_CHAR, 0, ch);
+        app.enqueue_message(MSG_KEYUP, 0, ch);
+    }
+}
+
+static void test_deferred_input_click_and_submit()
+{
+    BrowserApp app;
+    load_deferred_input_fixture(app, "click-submit", "中文");
+    const auto document = app.document_;
+    enqueue_input_click(app);
+    enqueue_input_text(app, "s");
+    g_app = &app;
+    const auto response = app.fetch_resource("https://deferred.test/while-parsing.css");
+    g_app = nullptr;
+    assert(response.ok && app.input_mode_ == BrowserInputMode::None);
+    assert(deferred_value(app) == "中文" && !app.load_pending_);
+    enqueue_input_text(app, "tock2");
+    app.enqueue_message(MSG_SPCHAR, 0, '\n');
+    app.drain_messages(true);
+    app.drain_messages(true);
+    assert(app.document_ == document && deferred_value(app) == "中文" && !app.load_pending_);
+    assert(app.script_runtime_->evaluate("if(inputTrace.length||submitCount)throw Error('DOM reentered from fetch input')"));
+    app.drain_messages();
+    assert(app.load_pending_ && deferred_value(app) == "中文stock2");
+    assert(app.pending_url_.find("word=%E4%B8%AD%E6%96%87stock2") != std::string::npos);
+    assert(app.pending_url_.find("proof=module-live") != std::string::npos);
+    assert(app.script_runtime_->evaluate("if(submitCount!==1||inputTrace.length!==6)throw Error('deferred input/submit order')"));
+}
+
+static void test_deferred_input_focus_and_resize_order()
+{
+    BrowserApp app;
+    load_deferred_input_fixture(app, "tab-modifiers");
+    enqueue_input_click(app);
+    enqueue_input_text(app, "a");
+    app.drain_messages(true);
+    app.enqueue_message(MSG_SPCHAR, 0, '\t');
+    app.enqueue_message(MSG_KEYDOWN, 0, BROWSER_KEY_SHIFT);
+    app.enqueue_message(MSG_SPCHAR, 0, '\t');
+    app.enqueue_message(MSG_KEYUP, 0, BROWSER_KEY_SHIFT);
+    enqueue_input_text(app, "b");
+    for (const auto *scalar : {"中", "😀"})
+    {
+        uint64_t packed = 0;
+        std::memcpy(&packed, scalar, std::strlen(scalar));
+        app.enqueue_message(MSG_CHAR, 0, packed);
+    }
+    app.enqueue_message(MSG_SPCHAR, 0, '\t');
+    app.enqueue_message(MSG_KEYDOWN, 0, 134);
+    app.enqueue_message(MSG_CHAR, 0, 'x'); // Ctrl suppresses this character.
+    app.enqueue_message(MSG_KEYUP, 0, 134);
+    enqueue_input_text(app, "cd");
+    app.drain_messages(true);
+    assert(deferred_value(app).empty() && deferred_value(app, "other").empty());
+    app.drain_messages();
+    assert(deferred_value(app) == "ab中😀" && deferred_value(app, "other") == "cd");
+    assert(!app.ctrl_down_ && !app.shift_down_);
+    assert(app.script_runtime_->evaluate("if(inputTrace.join('|')!=='word:a|word:ab|word:ab中|word:ab中😀|other:c|other:cd')throw Error('Tab/modifier/scalar order')"));
+
+    load_deferred_input_fixture(app, "resize-order");
+    const auto wide_content_x = deferred_input(app, "word")->get_placement().x;
+    enqueue_input_click(app); // Wide layout: input at x=20.
+    enqueue_input_text(app, "a");
+    app.enqueue_message(MSG_RESIZE, 614, 720);
+    // The same input moves to x=320 only after the preceding resize.
+    app.enqueue_message(MSG_LBUTTON, app.content_x() + 325, app.content_y() + 25);
+    enqueue_input_text(app, "b");
+    app.drain_messages(true);
+    assert(app.window_width_ == 1024 && deferred_value(app).empty());
+    app.drain_messages();
+    assert(app.window_width_ == 614 && deferred_value(app) == "ab");
+    // get_placement() exposes the content box, including the input's existing
+    // border/padding offset. The media rule moves both boxes by exactly 300px.
+    assert(std::abs(deferred_input(app, "word")->get_placement().x - wide_content_x - 300) < .1f);
+}
+
+static unsigned paste_finish_count(XClipU64 id)
+{
+    return static_cast<unsigned>(std::count(finished_pastes.begin(), finished_pastes.end(), id));
+}
+
+static void test_deferred_input_paste_ownership()
+{
+    BrowserApp app;
+    load_deferred_input_fixture(app, "stale-control", "中文");
+    app.focus_form(static_cast<int>(app.forms_.index_of(deferred_input(app, "word"))));
+    const auto old_context = last_ime;
+    offer_paste(2001, old_context, "must not retarget");
+    offer_paste(2002, old_context, "");
+    app.enqueue_message(MSG_PASTE, 2001, old_context.control);
+    app.enqueue_message(MSG_EDIT, XCLIP_EDIT_SELECT_ALL, 2002);
+    app.drain_messages(true);
+    assert(paste_finish_count(2001) == 0 && paste_finish_count(2002) == 0);
+    assert(app.script_runtime_->evaluate("const earlier=document.createElement('input');earlier.value='safe';"
+        "document.getElementById('form').insertBefore(earlier,document.getElementById('word'))"));
+    app.rebuild_resource_document(true);
+    assert(last_ime.control != old_context.control);
+    app.drain_messages();
+    assert(paste_finish_count(2001) == 1 && paste_finish_count(2002) == 1);
+    assert(deferred_value(app) == "中文");
+    assert(app.page_cursor_ == app.page_anchor_);
+
+    const auto old_document = app.document_; // Keep it alive: identity, not expiry, must reject the batch.
+    offer_paste(2003, last_ime, "old document");
+    app.enqueue_message(MSG_PASTE, 2003, last_ime.control);
+    enqueue_input_text(app, "old");
+    app.drain_messages(true);
+    assert(paste_finish_count(2003) == 0);
+    load_deferred_input_fixture(app, "new-document", "fresh");
+    assert(app.document_ != old_document);
+    app.focus_form(static_cast<int>(app.forms_.index_of(deferred_input(app, "word"))));
+    app.drain_messages();
+    assert(deferred_value(app) == "fresh" && paste_finish_count(2003) == 1);
+
+    {
+        BrowserApp discarded;
+        load_deferred_input_fixture(discarded, "destructor");
+        discarded.focus_form(static_cast<int>(discarded.forms_.index_of(deferred_input(discarded, "word"))));
+        offer_paste(2004, last_ime, "abandoned paste");
+        offer_paste(2005, last_ime, "");
+        discarded.enqueue_message(MSG_PASTE, 2004, last_ime.control);
+        discarded.enqueue_message(MSG_EDIT, XCLIP_EDIT_SELECT_ALL, 2005);
+        discarded.drain_messages(true);
+        assert(paste_finish_count(2004) == 0 && paste_finish_count(2005) == 0);
+    }
+    assert(paste_finish_count(2004) == 1 && paste_finish_count(2005) == 1);
+    assert(paste_fixtures.empty());
+}
+
+static void test_deferred_input_stop_and_nested_fetch()
+{
+    for (const auto action : {FetchAction::Stop, FetchAction::Escape})
+    {
+        BrowserApp app;
+        load_deferred_input_fixture(app, action == FetchAction::Stop ? "stop" : "escape");
+        const auto document = app.document_;
+        enqueue_input_click(app);
+        enqueue_input_text(app, "st");
+        app.drain_messages(true);
+        g_app = &app;
+        fetch_action = action;
+        action_url = "https://deferred.test/cancel-resource.css";
+        // Escape cancels foreground document loading; an unrelated background
+        // resource must leave the key available to the page's own handlers.
+        if (action == FetchAction::Escape) app.loading_ = true;
+        const auto response = app.fetch_resource(action_url);
+        if (action == FetchAction::Escape) app.loading_ = false;
+        g_app = nullptr;
+        assert(response.cancelled && app.cancelled_ && app.document_ == document);
+        assert(deferred_value(app).empty());
+        app.drain_messages();
+        assert(deferred_value(app) == "st"); // Stop retains the same document's pending input.
+    }
+
+    {
+        BrowserApp app;
+        load_deferred_input_fixture(app, "background-escape");
+        assert(app.script_runtime_->evaluate("var escapeCount=0;document.addEventListener('keydown',event=>{"
+            "if(event.key==='Escape')escapeCount++})"));
+        enqueue_input_click(app);
+        enqueue_input_text(app, "st");
+        app.drain_messages(true);
+        g_app = &app;
+        fetch_action = FetchAction::Escape;
+        action_url = "https://deferred.test/background-resource.css";
+        const auto response = app.fetch_resource(action_url);
+        g_app = nullptr;
+        assert(response.ok && !response.cancelled && !app.cancelled_);
+        assert(deferred_value(app).empty());
+        assert(app.script_runtime_->evaluate("if(escapeCount)throw Error('background Escape reentered DOM')"));
+        app.drain_messages();
+        assert(deferred_value(app) == "st");
+        assert(app.script_runtime_->evaluate("if(escapeCount!==1)throw Error('background Escape did not reach page')"));
+    }
+
+    BrowserApp app;
+    load_deferred_input_fixture(app, "nested-fetch");
+    assert(app.script_runtime_->evaluate("document.getElementById('word').addEventListener('input',function(){"
+        "if(this.value==='a'){const request=new XMLHttpRequest();request.open('GET','/nested-resource',false);"
+        "request.send();if(request.status!==200)throw Error('nested request failed')}})"));
+    enqueue_input_click(app);
+    enqueue_input_text(app, "ab");
+    app.drain_messages(true);
+    g_app = &app;
+    fetch_action = FetchAction::EnqueueCharacter;
+    action_url = "https://deferred.test/nested-resource";
+    app.drain_messages();
+    g_app = nullptr;
+    assert(fetch_action == FetchAction::None && deferred_value(app) == "abc");
+    assert(app.script_runtime_->evaluate("if(inputTrace.join('|')!=='word:a|word:ab|word:abc')throw Error('nested fetch reordered deferred input')"));
+}
+
+static void test_deferred_input_url_interrupt()
+{
+    for (const auto action : {FetchAction::Supersede, FetchAction::SupersedeQueuedCtrlL})
+    {
+        BrowserApp app;
+        load_deferred_input_fixture(app, action == FetchAction::Supersede ? "interrupt-click" : "interrupt-chord");
+        const auto old_document = app.document_;
+        enqueue_input_click(app);
+        enqueue_input_text(app, "old");
+        if (action == FetchAction::SupersedeQueuedCtrlL) app.enqueue_message(MSG_KEYDOWN, 0, 134);
+        app.drain_messages(true);
+        assert(app.input_mode_ == BrowserInputMode::None && deferred_value(app).empty() && !app.ctrl_down_);
+        g_app = &app;
+        fetch_action = action;
+        action_url = "https://deferred.test/interrupt-resource.css";
+        const auto response = app.fetch_resource(action_url);
+        g_app = nullptr;
+        assert(response.cancelled && app.load_pending_ && app.pending_url_ == successor_url);
+        assert(app.document_ == old_document && deferred_value(app).empty());
+        assert(std::string(app.url_input_) == successor_url && !app.ctrl_down_);
+        assert(app.script_runtime_->evaluate("if(inputTrace.length)throw Error('URL interrupt replayed old page input')"));
+        app.drain_messages();
+        assert(deferred_value(app).empty() && app.pending_url_ == successor_url);
+        response_body = "<!doctype html><html><body><form><input id='word' value='fresh'></form></body></html>";
+        app.load_current_url();
+        app.drain_messages();
+        assert(app.current_url_ == successor_url && app.document_ != old_document);
+        assert(deferred_value(app) == "fresh" && std::string(app.url_input_) == successor_url);
+    }
+
+    // A first load has no committed DOM. A queued resize must not prevent
+    // address-bar input from superseding its IO, and must survive that abort.
+    BrowserApp app;
+    app.window_ = 1;
+    app.navigate_to("https://deferred.test/first-load");
+    assert(!app.document_);
+    app.enqueue_message(MSG_RESIZE, 614, 640);
+    app.drain_messages(true);
+    assert(app.window_width_ == 1024 && !app.document_);
+    response_body = "<!doctype html><html><body>superseded response</body></html>";
+    g_app = &app;
+    fetch_action = FetchAction::Supersede;
+    action_url = "https://deferred.test/first-load";
+    app.load_current_url();
+    g_app = nullptr;
+    assert(fetch_action == FetchAction::None && !app.document_ && !app.loading_);
+    assert(app.load_pending_ && app.pending_url_ == successor_url && std::string(app.url_input_) == successor_url);
+    app.drain_messages();
+    assert(app.window_width_ == 614 && app.window_height_ == 640);
+    assert(!app.document_ && app.load_pending_ && app.pending_url_ == successor_url);
+    response_body = "<!doctype html><html><body>first committed successor</body></html>";
+    app.load_current_url();
+    app.drain_messages();
+    assert(app.current_url_ == successor_url && app.document_ && !app.load_pending_);
+    assert(app.window_width_ == 614 && app.window_height_ == 640);
+    assert(app.page_text_.find("first committed successor") != std::string::npos);
+}
+
+static void test_deferred_input_capacity()
+{
+    BrowserApp app;
+    load_deferred_input_fixture(app, "capacity");
+    app.focus_form(static_cast<int>(app.forms_.index_of(deferred_input(app, "word"))));
+    std::string expected;
+    for (unsigned index = 0; index < 2048; ++index) expected += static_cast<char>('a' + index % 26);
+    std::atomic<unsigned> produced {0};
+    std::thread producer([&]
+    {
+        for (unsigned index = 0; index < expected.size(); ++index)
+        {
+            app.enqueue_message(MSG_CHAR, 0, static_cast<unsigned char>(expected[index]));
+            produced.store(index + 1, std::memory_order_release);
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (produced.load(std::memory_order_acquire) < 1200 && std::chrono::steady_clock::now() < deadline)
+    {
+        app.drain_messages(true);
+        std::this_thread::yield();
+    }
+    // More than the deferred capacity fits only because the original SPSC
+    // retains its backlog. The producer may wait; no keyboard event is expendable.
+    assert(produced.load(std::memory_order_acquire) >= 1200 && deferred_value(app).empty());
+    while (produced.load(std::memory_order_acquire) != expected.size()) app.drain_messages();
+    producer.join();
+    for (unsigned turn = 0; turn < 16; ++turn) app.drain_messages();
+    assert(deferred_value(app) == expected);
+    assert(app.script_runtime_->evaluate("if(inputTrace.length!==2048)throw Error('bounded queues dropped input')"));
 }
 
 static void test_script_native_submission()
@@ -1715,6 +2063,12 @@ int main()
     test_modern_chrome();
     test_web_forms();
     test_form_rebuild_focus_and_clipboard();
+    test_deferred_input_click_and_submit();
+    test_deferred_input_focus_and_resize_order();
+    test_deferred_input_paste_ownership();
+    test_deferred_input_stop_and_nested_fetch();
+    test_deferred_input_url_interrupt();
+    test_deferred_input_capacity();
     test_script_native_submission();
     test_dynamic_script_queue();
     test_async_script_lifecycle();

@@ -6,6 +6,7 @@
 struct BrowserEvent
 {
     unsigned long long type, high, low;
+    unsigned int epoch = 0;
 };
 
 // One kernel window-message thread produces events; the browser main thread
@@ -21,6 +22,16 @@ public:
         if (next == tail_.load(std::memory_order_acquire)) return false;
         events_[head] = event;
         head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    // Only the consumer peeks. It can leave a full deferred-input backlog in
+    // place without consuming and losing the next event during resource IO.
+    bool peek(BrowserEvent &event) const
+    {
+        const unsigned tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_acquire)) return false;
+        event = events_[tail];
         return true;
     }
 

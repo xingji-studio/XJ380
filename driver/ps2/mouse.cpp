@@ -1503,13 +1503,7 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
     send_eoi();
     uint8_t data = inb(PS2_DATA_PORT);
-    int old_x = mouse_x;
-    int old_y = mouse_y;
     bool packet_complete = mousedecode(data);
-    if (packet_complete)
-    {
-        ms_dec.need_flush = true;
-    }
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380MouseInterruptInfo event = {};
     event.regs = regs_ptr;
@@ -1517,10 +1511,11 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
     event.source = OPENXJ380_INPUT_SOURCE_PS2;
     event.packet_byte = data;
     event.packet_complete = packet_complete ? 1 : 0;
-    event.buttons = (uint8_t)(ms_dec.btn & 0x07);
-    event.delta_x = (int16_t)(mouse_x - old_x);
-    event.delta_y = (int16_t)(mouse_y - old_y);
-    event.wheel = packet_complete ? (int16_t)ms_dec.scroll : 0;
+    event.buttons = ms_dec.buf[0] & 0x07;
+    event.delta_x = packet_complete ? (int16_t)ms_dec.x : 0;
+    event.delta_y = packet_complete ? (int16_t)ms_dec.y : 0;
+    event.wheel = packet_complete && (type == OnlyScroll || type == FiveButton) ?
+                      (int16_t)-(int8_t)ms_dec.buf[3] : 0;
     event.x = mouse_x;
     event.y = mouse_y;
     OpenXJ380Socket_MouseInterrupte(&event);
@@ -1766,15 +1761,12 @@ bool mousedecode(uint8_t data)
     {
         ms_dec.buf[2] = data;
         ms_dec.phase  = 1;
-        mouse_update_button_source(&g_ps2_mouse_buttons, ms_dec.buf[0] & 0x07);
         ms_dec.x      = ms_dec.buf[1];
         ms_dec.y      = ms_dec.buf[2];
 
         if ((ms_dec.buf[0] & 0x10) != 0) ms_dec.x |= 0xffffff00;
         if ((ms_dec.buf[0] & 0x20) != 0) ms_dec.y |= 0xffffff00;
         ms_dec.y = -ms_dec.y;
-        ms_dec.x = mouse_scale_delta(ms_dec.x, &g_mouse_scale_remainder_x);
-        ms_dec.y = mouse_scale_delta(ms_dec.y, &g_mouse_scale_remainder_y);
         if (type == OnlyScroll || type == FiveButton)
         {
             ms_dec.phase = 4;
@@ -1782,12 +1774,8 @@ bool mousedecode(uint8_t data)
         }
         else
         {
-            mouse_x += ms_dec.x;
-            mouse_y += ms_dec.y;
-            if (mouse_x < 0) mouse_x = 0;
-            if (mouse_y < 0) mouse_y = 0;
-            if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
-            if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
+            graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0, 0,
+                                         (uint64_t)ms_dec.sht_now);
             return true;
         }
     }
@@ -1798,14 +1786,8 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
-        ms_dec.scroll = mouse_transform_wheel_delta(-wheel_delta);
-        // 更新鼠标位置
-        mouse_x += ms_dec.x;
-        mouse_y += ms_dec.y;
-        if (mouse_x < 0) mouse_x = 0;
-        if (mouse_y < 0) mouse_y = 0;
-        if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
-        if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
+        graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -wheel_delta, 0,
+                                     (uint64_t)ms_dec.sht_now);
         return true;
     }
     return false;
@@ -1875,22 +1857,41 @@ int get_mouse_scroll()
 
 extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
-    dx = mouse_scale_delta(dx, &g_mouse_scale_remainder_x);
-    dy = mouse_scale_delta(dy, &g_mouse_scale_remainder_y);
-    mouse_update_button_source(&g_usb_mouse_buttons, buttons);
-    ms_dec.x   = dx;
-    ms_dec.y   = dy;
-    ms_dec.scroll += mouse_transform_wheel_delta(wheel);
+    graphics_input_publish_mouse(dx, dy, buttons, wheel, 1, (uint64_t)ms_dec.sht_now);
+}
 
+// Only the graphics worker mutates the GUI pointer state. IRQs publish complete
+// reports, so a later position or button edge cannot overwrite an earlier click.
+void mouse_apply_input(const GraphicsRawInput &event)
+{
+    if (event.kind == GraphicsRawInputKind::Resync)
+    {
+        g_ps2_mouse_buttons = event.source_buttons[0];
+        g_usb_mouse_buttons = event.source_buttons[1];
+        ms_dec.btn = g_ps2_mouse_buttons | g_usb_mouse_buttons;
+        ms_dec.last_btn = ms_dec.btn;
+        ms_dec.pending_btn_down = ms_dec.pending_btn_up = 0;
+        ms_dec.left = ms_dec.right = ms_dec.center = false;
+        ms_dec.left_release_pending = false;
+        ms_dec.left_press_window = ms_dec.left_release_window = NULL;
+        ms_dec.win_move_lock = ms_dec.win_resize_lock = false;
+        ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
+        ms_dec.scroll = 0;
+        hide_snap_preview();
+        return;
+    }
+    int dx = mouse_scale_delta(event.dx, &g_mouse_scale_remainder_x);
+    int dy = mouse_scale_delta(event.dy, &g_mouse_scale_remainder_y);
+    mouse_update_button_source(event.source == 0 ? &g_ps2_mouse_buttons : &g_usb_mouse_buttons, event.buttons);
+    ms_dec.scroll += mouse_transform_wheel_delta(event.wheel);
     mouse_x += dx;
     mouse_y += dy;
-
     if (mouse_x < 0) mouse_x = 0;
     if (mouse_y < 0) mouse_y = 0;
     if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
     if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
-
     ms_dec.need_flush = true;
+    process_mouse_info();
 }
 
 extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms)

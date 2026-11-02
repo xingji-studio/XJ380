@@ -52,8 +52,7 @@ void graphics_permissions_poll()
     uint64_t previous = __atomic_load_n(&displayed_token, __ATOMIC_ACQUIRE);
     if ((!pending && !previous) || (pending && previous == prompt.token)) return;
     // Discard queued application keystrokes when entering/leaving a secure dialog.
-    ImeRawKey key;
-    while (keyboard_poll_gui_event(&key)) {}
+    graphics_input_reset();
     size_t bytes = (size_t)sht_img->scrx * sht_img->scry * sizeof(SHEET_BUFFER);
     memset(permission_ct_sheet_img->buffer, 0, bytes);
     if (pending)

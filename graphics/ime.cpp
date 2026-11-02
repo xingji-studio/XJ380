@@ -340,27 +340,36 @@ void graphics_ime_poll()
     window_lifetime_lock();
     synchronize_focus();
     deliver_ready();
-    for (unsigned i = 0; i < 32; ++i)
-    {
-        ImeRawKey event;
-        if (!keyboard_poll_gui_event(&event)) break;
-        WINDOWLS *window = current_window();
-        // Discard keys captured for a different focus, including a closed window.
-        if (!window || !window->w_task || event.sheet != (uint64_t)window->w_sheet) continue;
-        ime_set_modifiers(event.modifiers);
-        if (graphics_clipboard_key(window, event)) continue;
-        do_message(event.type, 0, event.value, window->WinMPf, window->w_task);
-        deliver_ready();
-        if (event.type == MSG_KEYDOWN)
-        {
-            uint64_t value = event.value;
-            uint64_t type  = value >= ' ' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
-            if (value == KEY_ENTER) value = '\n';
-            if (value == KEY_BACKSPACE) value = '\b';
-            do_message(type, 0, value, window->WinMPf, window->w_task);
-        }
-        deliver_ready();
-    }
     render_panel();
+    window_lifetime_unlock();
+}
+
+// The graphics worker calls this once per ordered raw key, after earlier
+// pointer reports have established their window and control focus.
+void graphics_ime_dispatch_key(const ImeRawKey &event)
+{
+    if (!sht_img || !xwmii) return;
+    window_lifetime_lock();
+    synchronize_focus();
+    deliver_ready();
+    WINDOWLS *window = current_window();
+    if (window && window->w_task && event.sheet == (uint64_t)window->w_sheet)
+    {
+        ime_set_modifiers(event.modifiers);
+        if (!graphics_clipboard_key(window, event))
+        {
+            do_message(event.type, 0, event.value, window->WinMPf, window->w_task);
+            deliver_ready();
+            if (event.type == MSG_KEYDOWN)
+            {
+                uint64_t value = event.value;
+                uint64_t type = value >= ' ' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
+                if (value == KEY_ENTER) value = '\n';
+                if (value == KEY_BACKSPACE) value = '\b';
+                do_message(type, 0, value, window->WinMPf, window->w_task);
+            }
+            deliver_ready();
+        }
+    }
     window_lifetime_unlock();
 }

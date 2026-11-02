@@ -891,6 +891,8 @@ public:
         std::snprintf(status_, sizeof(status_), "%s", browser_tr("就绪", "Ready"));
     }
 
+    ~BrowserApp();
+
     int run();
     void initialize_window();
     void open_initial_url(const char *url) { if (url && *url) navigate_to(url); }
@@ -917,6 +919,22 @@ public:
 private:
     friend class BrowserContainer;
     friend class BrowserFormElement;
+    struct DeferredEvent
+    {
+        BrowserEvent event {};
+        litehtml::document::weak_ptr document;
+    };
+    static constexpr unsigned deferred_event_capacity = 1024;
+    DeferredEvent deferred_events_[deferred_event_capacity] {};
+    unsigned deferred_event_head_ = 0, deferred_event_count_ = 0;
+    // Published by the main thread; the message producer never reads the DOM.
+    std::atomic<unsigned> input_event_epoch_ {0};
+    bool draining_events_ = false;
+    bool deferred_resize_ = false;
+    unsigned long long resize_width_ = 0, resize_height_ = 0;
+    bool unsafe_input_event(const BrowserEvent &event) const;
+    void release_input_event(const BrowserEvent &event);
+    void clear_deferred_events(bool preserve_resize = false);
     browser_forms::Model forms_;
     int focused_form_ = -1;
     unsigned long long form_generation_ = 0;
@@ -1027,8 +1045,6 @@ private:
     unsigned int           active_fetches_ = 0;
     unsigned int           loading_serial_ = 0;
     int                    pending_history_index_ = -1;
-    bool                   deferred_resize_ = false;
-    unsigned long long     resize_width_ = 0, resize_height_ = 0;
     HDLE                   window_ = 0;
     BrowserContainer       container_;
     litehtml::document::ptr document_;
@@ -1214,9 +1230,83 @@ static BrowserApp *g_app = nullptr;
 #include "browser_form_controls.h"
 #include "browser_scripting.h"
 
+BrowserApp::~BrowserApp()
+{
+    clear_deferred_events();
+    BrowserEvent event;
+    while (events_.pop(event)) release_input_event(event);
+}
+
+void BrowserApp::release_input_event(const BrowserEvent &event)
+{
+    // Discarding input for an old document must still release paste ownership
+    // and remember physical modifier transitions, rather than leave Ctrl held.
+    if (event.type == MSG_PASTE) xapi_FinishPaste(event.high, 0);
+    if (event.type == MSG_EDIT) xapi_FinishPaste(event.low, 0);
+    if (event.type == MSG_KEYDOWN || event.type == MSG_KEYUP)
+    {
+        if (event.low == BROWSER_KEY_SHIFT) shift_down_ = event.type == MSG_KEYDOWN;
+        if (event.low == 134) ctrl_down_ = event.type == MSG_KEYDOWN;
+        if (event.low == 135) alt_down_ = event.type == MSG_KEYDOWN;
+    }
+}
+
+void BrowserApp::clear_deferred_events(bool preserve_resize)
+{
+    while (deferred_event_count_)
+    {
+        auto &entry = deferred_events_[deferred_event_head_];
+        if (preserve_resize && entry.event.type == MSG_RESIZE)
+        {
+            deferred_resize_ = true;
+            resize_width_ = entry.event.high;
+            resize_height_ = entry.event.low;
+        }
+        else release_input_event(entry.event);
+        entry = {};
+        deferred_event_head_ = (deferred_event_head_ + 1) % deferred_event_capacity;
+        --deferred_event_count_;
+    }
+}
+
+bool BrowserApp::unsafe_input_event(const BrowserEvent &event) const
+{
+    // Even an otherwise ignored window message refreshes the IME context in
+    // handle_message, which reads page geometry while a field is focused.
+    if (input_mode_ == BrowserInputMode::Page) return true;
+    if (event.type == MSG_RESIZE || event.type == MSG_ROLLER) return true;
+    if (event.type == MSG_LBUTTON)
+    {
+        const auto command = command_at(static_cast<int>(event.high), static_cast<int>(event.low));
+        if (command == BrowserCommand::Back || command == BrowserCommand::Forward ||
+            command == BrowserCommand::FocusFind || command == BrowserCommand::FindNext ||
+            command == BrowserCommand::FindPrev) return true;
+        return command == BrowserCommand::None && static_cast<int>(event.low) >= content_y() &&
+            !hit_find_input(static_cast<int>(event.high), static_cast<int>(event.low));
+    }
+    if (event.type == MSG_CHAR || event.type == MSG_SPCHAR || event.type == MSG_KEYDOWN ||
+        event.type == MSG_KEYUP || event.type == MSG_PASTE || event.type == MSG_EDIT)
+    {
+        if (input_mode_ == BrowserInputMode::Page || input_mode_ == BrowserInputMode::Find ||
+            (input_mode_ == BrowserInputMode::None && document_)) return true;
+        if (event.type == MSG_SPCHAR && (event.low == '\t' || event.low == BROWSER_KEY_F3)) return true;
+        if (event.type == MSG_KEYDOWN && alt_down_ &&
+            (event.low == BROWSER_KEY_LEFT || event.low == BROWSER_KEY_RIGHT)) return true;
+        // A URL fragment can scroll the current document rather than start IO.
+        if (event.type == MSG_SPCHAR && event.low == '\n' && input_mode_ == BrowserInputMode::Url)
+        {
+            const std::string target(url_input_);
+            const auto fragment = target.find('#');
+            if (fragment != std::string::npos &&
+                target.substr(0, fragment) == current_url_.substr(0, current_url_.find('#'))) return true;
+        }
+    }
+    return false;
+}
+
 void BrowserApp::enqueue_message(unsigned long long type, unsigned long long high, unsigned long long low)
 {
-    const BrowserEvent event {type, high, low};
+    const BrowserEvent event {type, high, low, input_event_epoch_.load(std::memory_order_acquire)};
     while (!events_.push(event))
     {
         if (type == MSG_MOVE) return; // Motion is disposable; keyboard/paste ownership is not.
@@ -1226,47 +1316,139 @@ void BrowserApp::enqueue_message(unsigned long long type, unsigned long long hig
 
 void BrowserApp::drain_messages(bool during_fetch)
 {
-    BrowserEvent event;
-    unsigned processed = 0;
-    while (processed++ < 256 && events_.pop(event))
+    if (!during_fetch && draining_events_) return;
+    during_fetch = during_fetch || processing_scripts_ || processing_resources_;
+    struct DrainScope
     {
-        if (during_fetch)
+        bool &flag;
+        bool previous;
+        DrainScope(bool &value, bool normal) : flag(value), previous(value) { if (normal) flag = true; }
+        ~DrainScope() { flag = previous; }
+    } scope(draining_events_, !during_fetch);
+
+    // Navigation invalidates the previous document's barrier immediately, so
+    // stale page input cannot block a new URL entered while loading. A window
+    // resize remains global even when its original document is gone.
+    while (deferred_event_count_)
+    {
+        auto &entry = deferred_events_[deferred_event_head_];
+        if (entry.event.epoch == input_event_epoch_.load(std::memory_order_relaxed)) break;
+        if (entry.event.type == MSG_RESIZE)
         {
-            if (input_mode_ == BrowserInputMode::Page &&
-                (event.type == MSG_CHAR || event.type == MSG_SPCHAR || event.type == MSG_KEYDOWN ||
-                 event.type == MSG_KEYUP || event.type == MSG_PASTE || event.type == MSG_EDIT))
-            {
-                if (event.type == MSG_PASTE) xapi_FinishPaste(event.high, 0);
-                if (event.type == MSG_EDIT) xapi_FinishPaste(event.low, 0);
-                continue;
-            }
-            const auto command = event.type == MSG_LBUTTON
-                                     ? command_at(static_cast<int>(event.high), static_cast<int>(event.low))
-                                     : BrowserCommand::None;
-            if (command == BrowserCommand::FindNext || command == BrowserCommand::FindPrev ||
-                (event.type == MSG_SPCHAR && (static_cast<unsigned char>(event.low) == BROWSER_KEY_F3 ||
-                 (static_cast<char>(event.low) == '\n' && input_mode_ == BrowserInputMode::Find)))) continue;
-            // Resource callbacks may run inside litehtml parsing/drawing. Never
-            // reenter the document while pumping input to cancel network I/O.
-            if (event.type == MSG_RESIZE)
-            {
-                deferred_resize_ = true;
-                resize_width_ = event.high;
-                resize_height_ = event.low;
-                continue;
-            }
-            if (event.type == MSG_SPCHAR && static_cast<char>(event.low) == '\t') continue;
-            if (event.type == MSG_MOVE || event.type == MSG_ROLLER ||
-                (event.type == MSG_LBUTTON && static_cast<int>(event.low) >= content_y() &&
-                 command == BrowserCommand::None &&
-                 !hit_find_input(static_cast<int>(event.high), static_cast<int>(event.low)))) continue;
+            deferred_resize_ = true;
+            resize_width_ = entry.event.high;
+            resize_height_ = entry.event.low;
         }
-        handle_message(event.type, event.high, event.low);
+        else release_input_event(entry.event);
+        entry = {};
+        deferred_event_head_ = (deferred_event_head_ + 1) % deferred_event_capacity;
+        --deferred_event_count_;
     }
     if (!during_fetch && deferred_resize_)
     {
         deferred_resize_ = false;
         handle_message(MSG_RESIZE, resize_width_, resize_height_);
+    }
+
+    unsigned processed = 0;
+    while (processed++ < 256)
+    {
+        BrowserEvent event;
+        if (!during_fetch && deferred_event_count_)
+        {
+            // Pop before dispatch: page handlers can perform nested HTTP IO
+            // and append more input, or initiate a new navigation.
+            auto entry = std::move(deferred_events_[deferred_event_head_]);
+            deferred_events_[deferred_event_head_] = {};
+            deferred_event_head_ = (deferred_event_head_ + 1) % deferred_event_capacity;
+            --deferred_event_count_;
+            event = entry.event;
+            if (event.type != MSG_RESIZE &&
+                (event.epoch != input_event_epoch_.load(std::memory_order_relaxed) ||
+                 !document_ || entry.document.lock() != document_))
+            {
+                release_input_event(event);
+                continue;
+            }
+        }
+        else
+        {
+            if (!events_.peek(event)) break;
+            if (event.type != MSG_RESIZE &&
+                event.epoch != input_event_epoch_.load(std::memory_order_relaxed))
+            {
+                events_.pop(event);
+                release_input_event(event);
+                continue;
+            }
+            if (during_fetch)
+            {
+                // Hover motion is expendable. Clicks, focus changes, scroll,
+                // resize and keys are not: a click establishes a FIFO barrier
+                // even if no page field has received focus yet.
+                if (event.type == MSG_MOVE)
+                {
+                    events_.pop(event);
+                    continue;
+                }
+                const auto command = event.type == MSG_LBUTTON ?
+                    command_at(static_cast<int>(event.high), static_cast<int>(event.low)) : BrowserCommand::None;
+                const bool escape = event.type == MSG_SPCHAR && event.low == 128 && (loading_ || load_pending_);
+                if (command == BrowserCommand::Stop || escape)
+                {
+                    events_.pop(event);
+                    // Do not dispatch page listeners or refresh page IME
+                    // geometry from inside IO. Background Escape stays queued.
+                    if (escape && popup_ != BrowserPopup::None) close_chrome_popup();
+                    else if (escape && find_visible_) execute_command(BrowserCommand::CloseFind);
+                    else stop_loading();
+                    continue;
+                }
+                bool control = ctrl_down_;
+                if (event.type == MSG_KEYDOWN && (event.low == 'l' || event.low == 'L'))
+                {
+                    for (unsigned offset = 0; offset < deferred_event_count_; ++offset)
+                    {
+                        const auto &pending = deferred_events_[(deferred_event_head_ + offset) %
+                                                              deferred_event_capacity].event;
+                        if (pending.low == 134 && (pending.type == MSG_KEYDOWN || pending.type == MSG_KEYUP))
+                            control = pending.type == MSG_KEYDOWN;
+                    }
+                }
+                const bool url_focus = event.type == MSG_LBUTTON &&
+                    (command == BrowserCommand::FocusUrl ||
+                     hit_url_input(static_cast<int>(event.high), static_cast<int>(event.low)));
+                const bool url_shortcut = event.type == MSG_KEYDOWN && control &&
+                    (event.low == 'l' || event.low == 'L');
+                if (url_focus || url_shortcut)
+                {
+                    // Explicit browser-chrome focus supersedes an unprocessed
+                    // page gesture. Keep native resize and modifier state, but
+                    // never replay the old page click over the new URL field.
+                    // Do not advance the epoch here: the URL characters may
+                    // already be published in the original SPSC queue.
+                    clear_deferred_events(true);
+                    events_.pop(event);
+                    if (url_shortcut) ctrl_down_ = true;
+                    handle_message(event.type, event.high, event.low);
+                    continue;
+                }
+                if (deferred_event_count_ || unsafe_input_event(event))
+                {
+                    // Leave the original SPSC head intact when full. The IO
+                    // operation can finish; the safe main loop then relieves
+                    // backpressure without silently losing keys or leases.
+                    if (deferred_event_count_ == deferred_event_capacity) break;
+                    events_.pop(event);
+                    const unsigned index = (deferred_event_head_ + deferred_event_count_) % deferred_event_capacity;
+                    deferred_events_[index] = {event, document_};
+                    ++deferred_event_count_;
+                    continue;
+                }
+            }
+            events_.pop(event);
+        }
+        handle_message(event.type, event.high, event.low);
     }
 }
 
@@ -2372,6 +2554,7 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
         invalidate_all();
         return;
     }
+    input_event_epoch_.fetch_add(1, std::memory_order_release);
     save_history_state();
     close_chrome_popup();
     resource_jobs_.cancel();

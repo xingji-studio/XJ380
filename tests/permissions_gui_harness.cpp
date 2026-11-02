@@ -47,8 +47,7 @@ void permissions_answer(uint64_t token, bool approved)
     ++prompt_index;
 }
 void permissions_set_backend(bool available) { backend = available; }
-struct ImeRawKey {};
-static bool keyboard_poll_gui_event(ImeRawKey *) { return false; }
+static void graphics_input_reset() {}
 static void create_sheet(SHEET_INFO *s, unsigned, unsigned, unsigned, unsigned, int, int, SHEET **out)
 {
     *out = new SHEET{calloc(s->scrx * s->scry, sizeof(SHEET_BUFFER))};

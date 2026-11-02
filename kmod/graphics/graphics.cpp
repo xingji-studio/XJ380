@@ -184,12 +184,52 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
     return true;
 }
 
-static void graphics_dispatch_keyboard_character()
+static void graphics_dispatch_input()
 {
+    static uint64_t pointer_epoch, pointer_capture, pointer_target;
     graphics_permissions_poll();
-    if (graphics_permissions_active()) return;
-    keyboard_service_global_shortcuts();
-    graphics_ime_poll();
+    if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
+    // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
+    get_keyboard_input();
+    GraphicsRawInput event;
+    for (unsigned i = 0; i < 64 && graphics_input_pop(&event); ++i)
+    {
+        if (event.kind == GraphicsRawInputKind::Resync)
+        {
+            pointer_epoch = pointer_capture = pointer_target = 0;
+            ime_reset_input();
+            mouse_apply_input(event);
+        }
+        else if (event.kind == GraphicsRawInputKind::Mouse)
+        {
+            int previous_buttons = ms_dec.btn;
+            mouse_apply_input(event);
+            if (previous_buttons != ms_dec.btn)
+            {
+                pointer_epoch = event.pointer_epoch;
+                pointer_capture = event.captured_sheet;
+                pointer_target = (uint64_t)ms_dec.sht_now;
+            }
+        }
+        else if (!graphics_permissions_active())
+        {
+            ImeRawKey key = event.key;
+            uint64_t target = (uint64_t)ms_dec.sht_now;
+            // A queued click may change focus after this key was captured.
+            // Retarget only through that exact earlier pointer transition;
+            // unrelated activation/closure still rejects stale window keys.
+            if (key.sheet != target && event.pointer_epoch == pointer_epoch &&
+                pointer_epoch && key.sheet == pointer_capture && target == pointer_target)
+                key.sheet = target;
+            graphics_ime_dispatch_key(key);
+        }
+    }
+    if (!graphics_permissions_active()) graphics_ime_poll();
+    GraphicsInputOverflow overflow = graphics_input_take_overflow();
+    if (overflow.motion_dropped || overflow.critical_overflows)
+        write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
+                         (unsigned long long)overflow.motion_dropped,
+                         (unsigned long long)overflow.critical_overflows);
 }
 
 uint64_t do_xapi_PowerAction(uint64_t action)
@@ -382,7 +422,7 @@ static void graphics_worker(void *argument)
         write_serial_fmt("graphics: installer launch result=%d\n", result);
         while (true)
         {
-            graphics_dispatch_keyboard_character();
+            graphics_dispatch_input();
             toast_manager_flush();
             if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
             flush_sheet_damage_queue(sht_img);
@@ -393,7 +433,7 @@ static void graphics_worker(void *argument)
     create_user_process_from_file((char *)"/apps/system/login/login.elf", NULL, NULL);
     while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
-        graphics_dispatch_keyboard_character();
+        graphics_dispatch_input();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue_now(sht_img);
         serial_show_screen_overlay_now();
@@ -435,7 +475,7 @@ static void graphics_worker(void *argument)
 
     while (true)
     {
-        graphics_dispatch_keyboard_character();
+        graphics_dispatch_input();
         toast_manager_flush();
         if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
         flush_sheet_damage_queue(sht_img);

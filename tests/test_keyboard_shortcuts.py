@@ -180,7 +180,7 @@ class KeyboardShortcutTests(unittest.TestCase):
         actual = (
             section("static bool kb_win_r_down", "static uint8_t kb_ps2_pressed_values")
             + section("#define KB_PS2_TAB_MAKE_CODE", "struct keyboard_usb_repeat_slot")
-            + section('extern "C" void keyboard_service_global_shortcuts()', "bool keyboard_poll_gui_event")
+            + section('extern "C" void keyboard_service_global_shortcuts()', "static void keyboard_update_modifier_state")
             + section("static void keyboard_launch_run_dialog()", 'extern "C" void xj380_graphics_keyboard_event')
         )
         with tempfile.TemporaryDirectory(prefix="xj380-keyboard-shortcuts-") as directory:
