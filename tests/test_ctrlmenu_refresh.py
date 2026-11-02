@@ -30,7 +30,7 @@ class CtrlmenuRefreshTests(unittest.TestCase):
         functions = "\n\n".join(function(graph, signature) for signature in (
             "HDLE ctrlmenu_draw_handle()", "void ctrlmenu_invalidate(", "void ctrlmenu_reset_controls()",
             "XPaintControl *ctrlmenu_control(", "UINT64 ctrlmenu_control_id(", "static bool restore_background(",
-            "void draw_background()", "void draw_background_body()", "void draw_background_time()",
+            "static XTextRect ctrlmenu_clock_rect()", "void draw_background()", "void draw_background_body()", "void draw_background_time()",
             "void ctrlmenu_render_pending()"))
         functions += "\n" + function(main, "void ctrlmenu_MessagePrcor(")
         functions += "\n" + function(settings, "void ctrlmenu_settings_scroll(")

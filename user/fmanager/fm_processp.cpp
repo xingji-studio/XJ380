@@ -63,12 +63,12 @@ static bool get_clicked_file_index(int x, int y, int *file_index, int *visible_i
 {
     int left = fm_sidebar_width() + 4;
     int right = need_duopage ? fmr_width - 22 : fmr_width - 1;
-    if (x < left || x > right || y < 148)
+    if (x < left || x > right || y < fm_list_top())
     {
         return false;
     }
 
-    int current_visible_index = (y - 148) / 24;
+    int current_visible_index = (y - fm_list_top()) / fm_row_height();
     int visible_count = file_count - file_count_base;
     int visible_rows = fm_visible_rows();
     if (visible_count > visible_rows)
@@ -88,10 +88,18 @@ static bool get_clicked_file_index(int x, int y, int *file_index, int *visible_i
 
 bool fm_handle_sidebar_click(int x, int y)
 {
-    int sidebar_w = fm_sidebar_width();
-    if (sidebar_w <= 0 || x < 0 || x > sidebar_w || y < 148) return false;
-    int index = (y - 148) / 34;
-    if (index < 0 || index >= fm_sidebar_path_count) return false;
+    int index = -1;
+    for (int item = 0; item < fm_sidebar_path_count; ++item)
+    {
+        XTextRect rectangle;
+        if (fm_sidebar_item_rect(item, &rectangle) && x >= rectangle.x && x < rectangle.x + rectangle.width &&
+            y >= rectangle.y && y < rectangle.y + rectangle.height)
+        {
+            index = item;
+            break;
+        }
+    }
+    if (index < 0) return false;
 
     record_current_path();
     strcpy(current_path, fm_sidebar_paths[index]);

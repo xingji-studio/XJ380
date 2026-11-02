@@ -130,6 +130,43 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
 
 void xapi_DrawSWText(HDLE, int, int, char *value, UINT32)
 { check_owner(); ++draw_calls; visible.emplace_back(value); }
+
+INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *value, XTextMetrics *output)
+{
+    check_owner();
+    assert(style && output && style->font == XTEXT_FONT_MONO && style->size == 10 &&
+           style->unit == XTEXT_SIZE_NATIVE && !style->reserved);
+    *output = {};
+    output->size = sizeof(*output);
+    output->version = XTEXT_VERSION;
+    output->ascent = 15;
+    output->descent = 5;
+    output->line_height = 20;
+    output->reference_top = -13;
+    output->ch_width = 9;
+    for (const unsigned char *p = (const unsigned char *)value; p && *p; ++p)
+        if ((*p & 0xc0) != 0x80) output->advance_x += *p < 0x80 ? 9 : 18;
+    output->ink_right = output->advance_x;
+    output->ink_bottom = value && *value ? 13 : 0;
+    return 0;
+}
+
+INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *value, const XTextStyle *style,
+                      UINT32 color, const XTextRect *clip)
+{
+    check_owner();
+    assert(style && style->font == XTEXT_FONT_MONO && style->anchor == XTEXT_ANCHOR_REFERENCE &&
+           style->unit == XTEXT_SIZE_NATIVE && !style->reserved);
+    assert(clip && clip->width > 0 && clip->height > 0 && x >= clip->x && y >= clip->y);
+    xapi_DrawSWText(handle, x, y, const_cast<char *>(value), color);
+    return 0;
+}
+
+void xapi_DrawMonoTextTop(HDLE handle, INT32 x, INT32 y, char *value, UINT32 color)
+{
+    xapi_DrawSWText(handle, x, y, value, color);
+}
+
 void xapi_DrawRect(HDLE, int, int, int, int, UINT32, bool) { check_owner(); ++draw_calls; }
 UINT64 xapi_GetCurrentPermissions(UserPermisson *output)
 { check_owner(); output->mask = permitted ? 127 : 0; return 0; }

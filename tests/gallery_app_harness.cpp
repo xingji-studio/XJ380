@@ -10,6 +10,7 @@
 #define main gallery_entry_main
 #include "../user/gallery/main.cpp"
 #undef main
+#include "native_text_host_adapter.h"
 
 using namespace gallery;
 

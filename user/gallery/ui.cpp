@@ -244,6 +244,10 @@ static void draw_controls(App &app)
 static void draw_grid(App &app)
 {
     if (app.body.empty()) return;
+    // Reserve complete font lines so filenames and metadata keep their own rows.
+    const int title_height   = xtext_metrics(XTEXT_FONT_UI, 10).line_height;
+    const int detail_height  = xtext_metrics(XTEXT_FONT_UI, 8).line_height;
+    const int caption_height = title_height + detail_height + 8;
     for (unsigned i = 0; i < app.tile_count; ++i)
     {
         const Tile &tile  = app.tiles[i];
@@ -257,12 +261,13 @@ static void draw_grid(App &app)
             char date[64];
             if (!format_date(entry.modified, date, sizeof(date)))
                 copy_text(date, sizeof(date), app.tr("日期未知", "Unknown date"));
-            label(app, app.body.x + 16, card.y - 25, app.body.w - 32, date, MUTED);
+            label(app, app.body.x + 16, xtext_reference_y(card.y - 32, 26, XTEXT_FONT_UI, 10),
+                  app.body.w - 32, date, MUTED);
         }
         Rect clipped = intersect(card, app.body);
         rectangle(app, clipped, entry.selected ? 0xdce9ffff : 0xffffffff);
         if (entry.selected) rectangle(app, clipped, BLUE, false);
-        Rect preview = {card.x + 6, card.y + 6, card.w - 12, card.h - 46};
+        Rect preview = {card.x + 6, card.y + 6, card.w - 12, card.h - caption_height - 6};
         rectangle(app, intersect(preview, app.body), entry.directory ? 0xe7efffff : 0xf0f3f8ff);
         if (entry.directory)
         {
@@ -289,15 +294,19 @@ static void draw_grid(App &app)
                 label(app, preview.x + 12, preview.y + preview.h / 2, preview.w - 24,
                       thumb && thumb->failed ? app.tr("无法预览", "No preview") : "...", MUTED);
         }
-        if (card.y + card.h - 34 >= app.body.y && card.y + card.h <= app.body.y + app.body.h)
+        int title_top = card.y + card.h - caption_height + 4;
+        if (title_top >= app.body.y && card.y + card.h <= app.body.y + app.body.h)
         {
-            label(app, card.x + 9, card.y + card.h - 34, card.w - 18, entry.name());
+            label(app, card.x + 9, xtext_reference_y(title_top, title_height, XTEXT_FONT_UI, 10),
+                  card.w - 18, entry.name());
             char detail[80];
             if (entry.directory)
                 copy_text(detail, sizeof(detail), app.tr("相册", "Album"));
             else
                 snprintf(detail, sizeof(detail), "%llu KB", (unsigned long long)((entry.bytes + 1023) / 1024));
-            label(app, card.x + 9, card.y + card.h - 17, card.w - 18, detail, MUTED, 8);
+            label(app, card.x + 9,
+                  xtext_reference_y(title_top + title_height, detail_height, XTEXT_FONT_UI, 8),
+                  card.w - 18, detail, MUTED, 8);
         }
         if ((app.multi || entry.selected) && card.y >= app.body.y)
         {
@@ -406,7 +415,7 @@ static void draw_modal(App &app)
             Rect field = app.controls[i].rect;
             rectangle(app, field, 0xf3f6fbff);
             rectangle(app, field, BLUE, false);
-            label(app, field.x + 10, field.y + 9, field.w - 20,
+            label(app, field.x + 10, xtext_reference_y(field.y, field.h, XTEXT_FONT_UI, 10), field.w - 20,
                   app.modal == MOVE_ITEMS && !app.input[0] ? app.tr("未分类", "Unfiled") : app.input,
                   app.replace_text ? BLUE : INK);
         }
@@ -418,13 +427,15 @@ void App::render()
     layout();
     rectangle(*this, {0, 0, width, height}, 0xf7f9fdff);
     rectangle(*this, {0, 0, width, 62}, 0xffffffff);
-    label(*this, 18, 22, viewing ? width - 36 : maximum(70, search_box.x - 30),
+    label(*this, 18, xtext_reference_y(0, 62, XTEXT_FONT_UI, 13),
+          viewing ? width - 36 : maximum(70, search_box.x - 30),
           viewing ? basename(current_path) : tr("相册", "Gallery"), INK, 13);
     if (ready && !viewing)
     {
         rectangle(*this, search_box, 0xf0f4faff);
         if (search_focus) rectangle(*this, search_box, BLUE, false);
-        label(*this, search_box.x + 12, search_box.y + 10, search_box.w - 24,
+        label(*this, search_box.x + 12,
+              xtext_reference_y(search_box.y, search_box.h, XTEXT_FONT_UI, 10), search_box.w - 24,
               query[0] ? query : tr("按照片文件名搜索…", "Search photo filenames..."), query[0] ? INK : MUTED);
     }
     if (sidebar && ready) rectangle(*this, {0, 63, sidebar, height - 63}, 0xeff4fbff);
@@ -446,8 +457,9 @@ void App::render()
             snprintf(count, sizeof(count), tr("%u 项 · 已选 %u", "%u items / %u selected"), tile_count,
                      selected_count());
         int count_width = (int)xapi_CalcTextWidth(count, 8) + 12;
-        label(*this, sidebar + 10, status_y + 7, maximum(0, width - sidebar - count_width - 26), status, MUTED, 8);
-        label(*this, maximum(sidebar + 10, width - count_width), status_y + 7, count_width, count, MUTED, 8);
+        int status_text_y = xtext_reference_y(status_y, 28, XTEXT_FONT_UI, 8);
+        label(*this, sidebar + 10, status_text_y, maximum(0, width - sidebar - count_width - 26), status, MUTED, 8);
+        label(*this, maximum(sidebar + 10, width - count_width), status_text_y, count_width, count, MUTED, 8);
     }
     else
     {

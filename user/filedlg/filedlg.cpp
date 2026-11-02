@@ -251,15 +251,14 @@ static void render_dialog()
         xtext_draw_mono_line(g_handle, 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
     }
 
-    xapi_DrawMonoTextTop(g_handle,
-                    16,
-                    (UINT32)g_height - 72,
-                    g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("文件名:", "File name:") : dlg_tr("已选:", "Selected:"),
-                    0x3d405bff);
-    xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xffffffff, true);
-    xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xc8c1b5ff, false);
-    xapi_DrawMonoTextTop(g_handle, 90, (UINT32)g_height - 72, g_name_input, 0x111111ff);
-    xapi_DrawMonoTextTop(g_handle, 16, (UINT32)g_height - 28, g_status, 0x5b5345ff);
+    char *name_label = g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("文件名:", "File name:") : dlg_tr("已选:", "Selected:");
+    const int input_left = 16 + xtext_metrics(XTEXT_FONT_MONO, 10, name_label).advance_x + 12;
+    const int input_top = (int)g_height - 76;
+    xtext_draw_mono_row(g_handle, 16, input_top, 25, name_label, 0x3d405bff);
+    xapi_DrawRect(g_handle, input_left, input_top, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xffffffff, true);
+    xapi_DrawRect(g_handle, input_left, input_top, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xc8c1b5ff, false);
+    xtext_draw_mono_row(g_handle, input_left + 6, input_top, 25, g_name_input, 0x111111ff);
+    xtext_draw_mono_row(g_handle, 16, (int)g_height - 44, 30, g_status, 0x5b5345ff);
 
     xapi_RefreshWindow(g_handle);
     g_need_redraw = false;

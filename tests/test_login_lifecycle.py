@@ -92,7 +92,7 @@ class LoginLifecycleTests(unittest.TestCase):
                             "-pthread", "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/login_lifecycle_harness.cpp"),
                             "-o", str(binary)], check=True)
             for mode in ("login", "oobe"):
-                for submit in ("enter", "special-enter", "mouse"):
+                for submit in ("enter", "special-enter", "mouse", "mouse-top"):
                     for failure in ("success", "retry"):
                         with self.subTest(mode=mode, submit=submit, failure=failure):
                             subprocess.run([str(binary), mode, submit, failure], check=True, timeout=15,

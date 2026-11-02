@@ -150,11 +150,21 @@ static void redraw_text_input_box_with_focus(text_input_box_regt_p box, bool ref
 
     XTextMetrics metrics = {};
     text_measure(visible_text, 10, false, &metrics);
-    int baseline = text_baseline_in_rect(metrics, box->y1 + 2, box->y2 - box->y1 - 3);
-    int line_top = baseline + metrics.reference_top - 1;
-    int line_bottom = baseline + metrics.reference_bottom;
-    if (line_top < box->y1 + 3) line_top = box->y1 + 3;
-    if (line_bottom > box->y2 - 3) line_bottom = box->y2 - 3;
+    int content_top = box->y1 + 2;
+    int content_bottom = box->y2 - 1; // Exclusive; identical to the text clip.
+    int baseline = text_baseline_in_rect(metrics, content_top, content_bottom - content_top);
+    // The reference positions the baseline; selection and the caret cover the
+    // full font extent so selected g/j tails keep their highlight background.
+    int line_top = baseline - metrics.ascent;
+    int line_bottom = baseline + metrics.descent;
+    if (line_top < content_top) line_top = content_top;
+    if (line_bottom > content_bottom) line_bottom = content_bottom;
+    if (line_bottom <= line_top)
+    {
+        line_top = content_top;
+        line_bottom = content_bottom;
+    }
+    --line_bottom; // Drawing primitives use an inclusive bottom edge.
 
     SHEET_BUFFER border = BGRAY;
     if (focused) border = WIN_BLUE;

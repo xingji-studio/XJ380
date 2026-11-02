@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,6 +17,7 @@ class InstallerNativeUiTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-installer-native-ui-") as temporary:
             work = Path(temporary)
+            prepare_native_text_headers(work)
             (work / "installer").mkdir()
             shutil.copyfile(ROOT / "user/xapi/include/installer_native.h", work / "installer_native.h")
             shutil.copyfile(ROOT / "include/installer/native_protocol.h", work / "installer/native_protocol.h")
@@ -35,6 +37,7 @@ using UINT64 = unsigned long long;
 using INT64 = long long;
 using UINT32 = unsigned int;
 using HDLE = unsigned long long;
+#include "native_text_host_api.h"
 enum UserType { XUT_Admin };
 struct UserPermisson { unsigned mask; };
 static inline unsigned user_type_permission_mask(UserType) { return 127; }
@@ -60,7 +63,8 @@ void xapi_CloseWindow(HDLE);
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             flags = ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
-                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work)]
+                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
+                     "-I", str(ROOT / "user/include")]
             sdk = work / "sdk.o"
             result = subprocess.run(flags + ["-c", str(ROOT / "user/xapi/installer_native.cpp"), "-o", str(sdk)],
                                     capture_output=True, text=True)

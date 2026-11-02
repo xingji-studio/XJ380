@@ -7,6 +7,7 @@
 #include <xpaint.h>
 using UINT64=uint64_t; using INT64=int64_t; using UINT32=uint32_t; using HDLE=uint64_t;
 using XCOLORA=uint32_t;
+struct XTextRect { int x, y, width, height; };
 enum { MSG_LBUTTON, MSG_ROLLER, MSG_CRL, MSG_RESIZE, MSG_MOVE };
 enum { CM_FULL=1, CM_BODY=2, CM_CLOCK=4, CM_CONTENT=8 };
 static void xapi_Sleep(int) { assert(false); }
@@ -75,7 +76,7 @@ int main()
 {
     reset(); draw_background_time(); ctrlmenu_render_pending();
     assert(begins==1 && commits==1 && pages==0 && control_batches==0 && clocks==1 && headers==0);
-    assert(copies.size()==1 && copies[0].x1==900 && copies[0].y1==18 && copies[0].x2==1272 && copies[0].y2==68);
+    assert(copies.size()==1 && copies[0].x1==690 && copies[0].y1==0 && copies[0].x2==1256 && copies[0].y2==116);
     assert(inputs_committed==0);
     reset();
     for(unsigned i=0;i<10;++i)ctrlmenu_MessagePrcor(MSG_ROLLER,(UINT64)-1,0);
@@ -104,7 +105,10 @@ int main()
     assert(g_scroll_y==54);
     reset(); dont_refresh=true; ctrlmenu_settings_scroll(-1); assert(!pending_damage); dont_refresh=false;
     reset(); win_width=800; draw_background_time(); ctrlmenu_render_pending();
-    assert(!pending_damage && begins==0); // No retry loop for an invisible clock.
+    assert(!pending_damage && begins==1 && clocks==1); // Narrow headers still paint the shortened time.
+    assert(copies.size()==1 && copies[0].x1==690 && copies[0].x2==776);
+    reset(); win_width=700; draw_background_time(); ctrlmenu_render_pending();
+    assert(!pending_damage && begins==0); // No retry loop when the clock rectangle is outside the window.
     free(ctrlmenu_background_cache); free(background_region_cache);
     std::puts("clock=local scroll=coalesced partial_damage=bounded failed_frames=retried reversal_order=passed");
 }

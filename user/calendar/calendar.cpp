@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
 #include <stdio.h>
@@ -10,6 +11,8 @@ static const int CELL_WIDTH = 83;
 static const int CELL_HEIGHT = 43;
 static const int BUTTON_Y = 52;
 static const int BUTTON_HEIGHT = 27;
+static const int HEADER_TITLE_HEIGHT = 44;
+static const int GRID_PANEL_BOTTOM = 390;
 static const unsigned QUEUE_SIZE = 16;
 
 enum
@@ -120,14 +123,6 @@ static void change_year(int amount)
     set_month(g_year + amount, g_month);
 }
 
-static void draw_centered(const char *text, int center_x, UINT32 y, UINT32 size, UINT32 color)
-{
-    int width = (int)xapi_CalcTextWidth((char *)text, size);
-    int x = center_x - width / 2;
-    if (x < 0) x = 0;
-    xapi_DrawTextTop(g_window, (UINT32)x, y, (char *)text, size, color);
-}
-
 static void draw_button(int index, const char *label)
 {
     int x1 = BUTTONS[index][0];
@@ -142,16 +137,17 @@ static void draw_calendar(void)
     char text[80];
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1, 0xf4f7fbff, true);
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, 91, BLUE, true);
-    xapi_DrawTextTop(g_window, 22, 14, tr("日历", "Calendar"), 14, 0xffffffff);
+    xtext_draw_ui_row(g_window, 22, 0, HEADER_TITLE_HEIGHT, tr("日历", "Calendar"), 14, 0xffffffff);
     snprintf(text, sizeof(text), tr("今天：%04d-%02d-%02d", "Today: %04d-%02d-%02d"),
              g_today_year, g_today_month, g_today_day);
-    xapi_DrawTextTop(g_window, 22, 47, text, 10, 0xdceaffff);
+    xtext_draw_ui_row(g_window, 22, BUTTON_Y, BUTTON_HEIGHT, text, 10, 0xdceaffff);
 
     if (g_language == XJ380_LANGUAGE_EN_US)
         snprintf(text, sizeof(text), "%s %d", MONTH_NAMES[g_month - 1], g_year);
     else
         snprintf(text, sizeof(text), "%04d年%02d月", g_year, g_month);
-    draw_centered(text, 462, 18, 17, 0xffffffff);
+    xapi_DrawTextInRect(g_window, BUTTONS[0][0], 0, BUTTONS[4][1] - BUTTONS[0][0], HEADER_TITLE_HEIGHT,
+                        text, 17, 0xffffffff);
 
     draw_button(0, tr("年−", "-Y"));
     draw_button(1, tr("月−", "<"));
@@ -159,13 +155,13 @@ static void draw_calendar(void)
     draw_button(3, tr("月+", ">"));
     draw_button(4, tr("年+", "+Y"));
 
-    xapi_DrawRect(g_window, 18, 101, 602, 390, 0xffffffff, true);
-    xapi_DrawRect(g_window, 18, 101, 602, 390, GRID_LINE, false);
+    xapi_DrawRect(g_window, 18, 101, 602, GRID_PANEL_BOTTOM, 0xffffffff, true);
+    xapi_DrawRect(g_window, 18, 101, 602, GRID_PANEL_BOTTOM, GRID_LINE, false);
     for (int column = 0; column < 7; column++)
     {
         const char *label = g_language == XJ380_LANGUAGE_EN_US ? WEEKDAYS_EN[column] : WEEKDAYS_ZH[column];
-        draw_centered(label, GRID_X + column * CELL_WIDTH + CELL_WIDTH / 2, 106, 10,
-                      (column == 0 || column == 6) ? 0xc55a5aff : 0x718096ff);
+        xapi_DrawTextInRect(g_window, GRID_X + column * CELL_WIDTH, 101, CELL_WIDTH, GRID_Y - 101,
+                            (char *)label, 10, (column == 0 || column == 6) ? 0xc55a5aff : 0x718096ff);
     }
 
     int start = weekday(g_year, g_month);
@@ -196,10 +192,10 @@ static void draw_calendar(void)
 
     snprintf(text, sizeof(text), tr("选中日期：%04d-%02d-%02d", "Selected: %04d-%02d-%02d"),
              g_year, g_month, g_selected_day);
-    xapi_DrawTextTop(g_window, 22, 414, text, 10, TEXT);
-    xapi_DrawTextTop(g_window, 300, 414,
-                  tr("方向键切换月份/年份，Home 回到今天", "Arrows: change month/year; Home: today"),
-                  9, 0x718096ff);
+    xtext_draw_ui_row(g_window, 22, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM, text, 10, TEXT);
+    xtext_draw_ui_row(g_window, 300, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM,
+                      tr("方向键切换月份/年份，Home 回到今天", "Arrows: change month/year; Home: today"),
+                      9, 0x718096ff);
     xapi_RefreshWindow(g_window);
     g_dirty = false;
 }

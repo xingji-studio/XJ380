@@ -48,7 +48,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-Wno-write-strings", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                            "-I", str(tmp), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
+                            "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
                             "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})

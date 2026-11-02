@@ -57,14 +57,15 @@ static RegionCache g_message_cache;
 static RegionCache g_login_input_cache;
 static RegionCache g_login_message_cache;
 
-static const Rect OOBE_INPUT_RECTS[3] = {
+static Rect OOBE_INPUT_RECTS[3] = {
     {224, 136, 321, 29},
     {224, 186, 321, 29},
     {224, 236, 321, 29},
 };
-static const Rect OOBE_MESSAGE_RECT = {64, 350, 620, 28};
-static const Rect LOGIN_INPUT_RECT = {128, 168, 301, 29};
-static const Rect LOGIN_MESSAGE_RECT = {64, 210, 520, 28};
+static Rect OOBE_MESSAGE_RECT = {64, 350, 620, 28};
+static Rect LOGIN_INPUT_RECT = {128, 168, 301, 29};
+static Rect LOGIN_MESSAGE_RECT = {64, 210, 520, 28};
+static Rect OOBE_SUBMIT_RECT = {224, 294, 151, 35};
 
 UINT32 g_message_color = RED;
 
@@ -214,38 +215,105 @@ static void capture_login_dynamic_regions()
     capture_region(&g_login_message_cache, LOGIN_MESSAGE_RECT);
 }
 
-static void draw_input_box(int x, int y, int width, const char *value, bool password, bool focused)
+static bool inside_rect(int x, int y, const Rect &rectangle)
 {
-    const int height = 28;
-    const int text_size = 12;
-    const int text_y = xtext_reference_y(y, height, XTEXT_FONT_UI, text_size);
-    const int cursor_top = y + 5;
-    const int cursor_bottom = y + height - 6;
-    UINT32 border = focused ? ACCENT : LIGHT_LINE;
-    xapi_DrawRect(g_handle, x, y, x + width, y + height, WHITE, true);
-    xapi_DrawRect(g_handle, x, y, x + width, y + 1, border, true);
-    xapi_DrawRect(g_handle, x, y + height - 2, x + width, y + height, border, true);
-    xapi_DrawRect(g_handle, x, y, x + 1, y + height, border, true);
-    xapi_DrawRect(g_handle, x + width - 1, y, x + width, y + height, border, true);
+    return x >= rectangle.x && y >= rectangle.y && x < rectangle.x + rectangle.w &&
+           y < rectangle.y + rectangle.h;
+}
 
-    char text[64];
-    memset(text, 0, sizeof(text));
+static int label_width(const char *text, UINT32 size)
+{
+    XTextMetrics metrics = xtext_metrics(XTEXT_FONT_UI, size, text);
+    return metrics.ink_right - metrics.ink_left;
+}
+
+static void layout_login_form()
+{
+    const char *oobe_labels[] = {login_tr("用户名：", "Username:"), login_tr("密码：", "Password:"),
+                                 login_tr("确认密码：", "Confirm password:")};
+    int oobe_label_width = 144;
+    for (const char *label : oobe_labels)
+    {
+        int width = label_width(label, 14);
+        if (width > oobe_label_width) oobe_label_width = width;
+    }
+    for (Rect &rectangle : OOBE_INPUT_RECTS)
+    {
+        rectangle.x = 64 + oobe_label_width + 16;
+        int available = (int)g_width - rectangle.x - 64;
+        rectangle.w = (available < 320 ? available : 320) + 1;
+    }
+    OOBE_SUBMIT_RECT.x = OOBE_INPUT_RECTS[0].x;
+    int submit_width = label_width(login_tr("创建账户", "Create Account"), 13) + 28;
+    if (submit_width < 151) submit_width = 151;
+    int submit_available = (int)g_width - OOBE_SUBMIT_RECT.x - 64;
+    OOBE_SUBMIT_RECT.w = submit_width < submit_available ? submit_width : submit_available;
+    int login_label_width = label_width(login_tr("密码：", "Password:"), 16);
+    int user_label_width = label_width(login_tr("用户：", "User:"), 16);
+    if (login_label_width < user_label_width) login_label_width = user_label_width;
+    if (login_label_width < 48) login_label_width = 48;
+    LOGIN_INPUT_RECT.x = 64 + login_label_width + 16;
+    int available = (int)g_width - LOGIN_INPUT_RECT.x - 112;
+    LOGIN_INPUT_RECT.w = (available < 300 ? available : 300) + 1;
+    OOBE_MESSAGE_RECT.w = LOGIN_MESSAGE_RECT.w = g_width > 128 ? (int)g_width - 128 : 1;
+}
+
+static void refresh_region(const Rect &rectangle)
+{
+    xapi_RefreshPartWindow(g_handle, rectangle.x, rectangle.y,
+                           rectangle.x + rectangle.w, rectangle.y + rectangle.h);
+}
+
+static Rect login_submit_rect()
+{
+    return {LOGIN_INPUT_RECT.x + LOGIN_INPUT_RECT.w + 7,
+            LOGIN_INPUT_RECT.y + (LOGIN_INPUT_RECT.h - 24) / 2, 24, 24};
+}
+
+static void draw_message(const Rect &rectangle, const char *text, UINT32 color)
+{
+    xtext_draw_ui_rect(g_handle, rectangle.x, rectangle.y, rectangle.w, rectangle.h, text, 12, color,
+                       XTEXT_ALIGN_LEFT, 10);
+}
+
+static void draw_input_box(const Rect &rectangle, const char *value, bool password, bool focused)
+{
+    const int text_size = 12;
+    int x = rectangle.x, y = rectangle.y;
+    int right = x + rectangle.w - 1, bottom = y + rectangle.h - 1;
+    UINT32 border = focused ? ACCENT : LIGHT_LINE;
+    xapi_DrawRect(g_handle, x, y, right, bottom, WHITE, true);
+    xapi_DrawRect(g_handle, x, y, right, y + 1, border, true);
+    xapi_DrawRect(g_handle, x, bottom - 1, right, bottom, border, true);
+    xapi_DrawRect(g_handle, x, y, x + 1, bottom, border, true);
+    xapi_DrawRect(g_handle, right - 1, y, right, bottom, border, true);
+
+    char text[64] = {};
     if (password)
     {
-        size_t len = strlen(value);
-        if (len >= sizeof(text)) len = sizeof(text) - 1;
-        for (size_t i = 0; i < len; i++) text[i] = '*';
+        size_t length = strlen(value);
+        if (length >= sizeof(text)) length = sizeof(text) - 1;
+        for (size_t i = 0; i < length; ++i) text[i] = '*';
     }
-    else
-    {
-        copy_cstr(text, sizeof(text), value);
-    }
-    xapi_DrawTextTop(g_handle, x + 8, text_y, text, text_size, BLACK);
+    else copy_cstr(text, sizeof(text), value);
+
+    XTextStyle style = xtext_style(XTEXT_FONT_UI, text_size, XTEXT_ANCHOR_BASELINE);
+    XTextMetrics metrics = xtext_metrics(XTEXT_FONT_UI, text_size, text);
+    int baseline = y + (rectangle.h - metrics.reference_bottom + metrics.reference_top) / 2 - metrics.reference_top;
+    XTextRect clip = {x + 8, y + 2, rectangle.w - 16, rectangle.h - 4};
+    INT32 position = 0;
+    xapi_GetTextPosition(&style, text, strlen(text), &position);
+    int pen_x = clip.x - metrics.ink_left;
+    if (pen_x + position > clip.x + clip.width - 2) pen_x = clip.x + clip.width - 2 - position;
+    xapi_DrawTextEx(g_handle, pen_x, baseline, text, &style, BLACK, &clip);
 
     if (focused)
     {
-        int cursor_x = x + 8 + xtext_reference_position(XTEXT_FONT_UI, text_size, text, strlen(text));
-        if (cursor_x > x + width - 12) cursor_x = x + width - 12;
+        int cursor_top = baseline - metrics.ascent;
+        int cursor_bottom = baseline + metrics.descent;
+        if (cursor_top < clip.y) cursor_top = clip.y;
+        if (cursor_bottom >= clip.y + clip.height) cursor_bottom = clip.y + clip.height - 1;
+        int cursor_x = pen_x + position;
         xapi_DrawRect(g_handle, cursor_x, cursor_top, cursor_x + 1, cursor_bottom, BLACK, true);
     }
 }
@@ -254,25 +322,33 @@ static void draw_oobe()
 {
     g_frame_drawn = true;
     draw_background();
-    xapi_DrawTextTop(g_handle, 64, 42, login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE);
-    xapi_DrawTextTop(g_handle, 64, 98, login_tr("创建第一个管理员账户", "Create the first administrator account"), 16,
-                  WHITE);
-    xtext_draw_ui_row(g_handle, 64, 136, 28, login_tr("用户名：", "Username:"), 14, WHITE);
-    xtext_draw_ui_row(g_handle, 64, 186, 28, login_tr("密码：", "Password:"), 14, WHITE);
-    xtext_draw_ui_row(g_handle, 64, 236, 28, login_tr("确认密码：", "Confirm password:"), 14, WHITE);
+    xtext_draw_ui_rect(g_handle, 64, 32, (int)g_width - 128, 64,
+                       login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE, XTEXT_ALIGN_LEFT, 24);
+    xtext_draw_ui_rect(g_handle, 64, 96, (int)g_width - 128, 28,
+                       login_tr("创建第一个管理员账户", "Create the first administrator account"), 16, WHITE,
+                       XTEXT_ALIGN_LEFT, 12);
+    xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[0].y, OOBE_INPUT_RECTS[0].x - 80,
+                       OOBE_INPUT_RECTS[0].h, login_tr("用户名：", "Username:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
+    xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[1].y, OOBE_INPUT_RECTS[1].x - 80,
+                       OOBE_INPUT_RECTS[1].h, login_tr("密码：", "Password:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
+    xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[2].y, OOBE_INPUT_RECTS[2].x - 80,
+                       OOBE_INPUT_RECTS[2].h, login_tr("确认密码：", "Confirm password:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
     capture_oobe_dynamic_regions();
 
-    draw_input_box(224, 136, 320, g_username, false, g_focus == 0);
-    draw_input_box(224, 186, 320, g_password, true, g_focus == 1);
-    draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
+    draw_input_box(OOBE_INPUT_RECTS[0], g_username, false, g_focus == 0);
+    draw_input_box(OOBE_INPUT_RECTS[1], g_password, true, g_focus == 1);
+    draw_input_box(OOBE_INPUT_RECTS[2], g_confirm, true, g_focus == 2);
 
-    xapi_DrawRect(g_handle, 224, 294, 374, 328, ACCENT, true);
-    xapi_DrawTextInRect(g_handle, 224, 294, 150, 34, login_tr("创建账户", "Create Account"), 13, WHITE);
-    xapi_DrawTextTop(g_handle, 64, 350,
+    xapi_DrawRect(g_handle, OOBE_SUBMIT_RECT.x, OOBE_SUBMIT_RECT.y,
+                   OOBE_SUBMIT_RECT.x + OOBE_SUBMIT_RECT.w - 1,
+                   OOBE_SUBMIT_RECT.y + OOBE_SUBMIT_RECT.h - 1, ACCENT, true);
+    xtext_draw_ui_rect(g_handle, OOBE_SUBMIT_RECT.x, OOBE_SUBMIT_RECT.y,
+                       OOBE_SUBMIT_RECT.w, OOBE_SUBMIT_RECT.h, login_tr("创建账户", "Create Account"),
+                       13, WHITE, XTEXT_ALIGN_CENTER, 9);
+    draw_message(OOBE_MESSAGE_RECT,
                   g_message[0] != '\0' ? g_message :
                                           login_tr("按制表键切换输入框，按回车键创建账户。",
                                                    "Press Tab to move between fields; Enter creates the account."),
-                  12,
                   g_message[0] != '\0' ? g_message_color : WHITE);
     xapi_RefreshWindow(g_handle);
 }
@@ -282,15 +358,21 @@ static void draw_login()
     g_frame_drawn = true;
     draw_background();
     const char *name = g_user_count > 0 ? g_users[g_selected_user].name : "";
-    xapi_DrawTextTop(g_handle, 64, 44, login_tr("登录", "Sign in"), 40, WHITE);
-    xapi_DrawTextTop(g_handle, 64, 130, login_tr("用户：", "User:"), 16, WHITE);
-    xapi_DrawTextTop(g_handle, 128, 130, (char *)name, 16, WHITE);
-    xtext_draw_ui_row(g_handle, 64, 168, 28, login_tr("密码：", "Password:"), 16, WHITE);
+    xtext_draw_ui_rect(g_handle, 64, 32, (int)g_width - 128, 72,
+                       login_tr("登录", "Sign in"), 40, WHITE, XTEXT_ALIGN_LEFT, 24);
+    xtext_draw_ui_rect(g_handle, 64, 124, LOGIN_INPUT_RECT.x - 80, 29, login_tr("用户：", "User:"), 16, WHITE,
+                       XTEXT_ALIGN_LEFT, 12);
+    xtext_draw_ui_rect(g_handle, LOGIN_INPUT_RECT.x, 124, (int)g_width - LOGIN_INPUT_RECT.x - 64, 29, name, 16, WHITE,
+                       XTEXT_ALIGN_LEFT, 10);
+    xtext_draw_ui_rect(g_handle, 64, LOGIN_INPUT_RECT.y, LOGIN_INPUT_RECT.x - 80, LOGIN_INPUT_RECT.h,
+                       login_tr("密码：", "Password:"), 16, WHITE, XTEXT_ALIGN_LEFT, 12);
     capture_login_dynamic_regions();
 
-    draw_input_box(128, 168, 300, g_password, true, true);
-    xapi_DrawPicture(g_handle, 436, 168, 24, 24, (char *)"/system/resources/icon/nextstep.png");
-    if (g_message[0] != '\0') xapi_DrawTextTop(g_handle, 64, 210, g_message, 12, RED);
+    draw_input_box(LOGIN_INPUT_RECT, g_password, true, true);
+    Rect submit = login_submit_rect();
+    xapi_DrawPicture(g_handle, submit.x, submit.y, submit.w, submit.h,
+                     (char *)"/system/resources/icon/nextstep.png");
+    if (g_message[0] != '\0') draw_message(LOGIN_MESSAGE_RECT, g_message, RED);
     xapi_RefreshWindow(g_handle);
 }
 
@@ -305,20 +387,17 @@ static void redraw_oobe_dynamic()
     for (int i = 0; i < 3; i++) restore_region(&g_input_cache[i]);
     restore_region(&g_message_cache);
 
-    draw_input_box(224, 136, 320, g_username, false, g_focus == 0);
-    draw_input_box(224, 186, 320, g_password, true, g_focus == 1);
-    draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
-    xapi_DrawTextTop(g_handle, 64, 350,
+    draw_input_box(OOBE_INPUT_RECTS[0], g_username, false, g_focus == 0);
+    draw_input_box(OOBE_INPUT_RECTS[1], g_password, true, g_focus == 1);
+    draw_input_box(OOBE_INPUT_RECTS[2], g_confirm, true, g_focus == 2);
+    draw_message(OOBE_MESSAGE_RECT,
                   g_message[0] != '\0' ? g_message :
                                           login_tr("按制表键切换输入框，按回车键创建账户。",
                                                    "Press Tab to move between fields; Enter creates the account."),
-                  12,
                   g_message[0] != '\0' ? g_message_color : WHITE);
 
-    xapi_RefreshPartWindow(g_handle, 224, 136, 545, 165);
-    xapi_RefreshPartWindow(g_handle, 224, 186, 545, 215);
-    xapi_RefreshPartWindow(g_handle, 224, 236, 545, 265);
-    xapi_RefreshPartWindow(g_handle, 64, 350, 684, 378);
+    for (const Rect &rectangle : OOBE_INPUT_RECTS) refresh_region(rectangle);
+    refresh_region(OOBE_MESSAGE_RECT);
 }
 
 static void redraw_login_dynamic()
@@ -331,11 +410,11 @@ static void redraw_login_dynamic()
 
     restore_region(&g_login_input_cache);
     restore_region(&g_login_message_cache);
-    draw_input_box(128, 168, 300, g_password, true, true);
-    if (g_message[0] != '\0') xapi_DrawTextTop(g_handle, 64, 210, g_message, 12, g_message_color);
+    draw_input_box(LOGIN_INPUT_RECT, g_password, true, true);
+    if (g_message[0] != '\0') draw_message(LOGIN_MESSAGE_RECT, g_message, g_message_color);
 
-    xapi_RefreshPartWindow(g_handle, 128, 168, 429, 197);
-    xapi_RefreshPartWindow(g_handle, 64, 210, 584, 238);
+    refresh_region(LOGIN_INPUT_RECT);
+    refresh_region(LOGIN_MESSAGE_RECT);
 }
 
 static const char *error_message(INT64 ret, bool create)
@@ -495,25 +574,25 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         int y = (int)lData;
         if (g_oobe)
         {
-            if (x >= 224 && x <= 544 && y >= 136 && y <= 164)
+            if (inside_rect(x, y, OOBE_INPUT_RECTS[0]))
             {
                 g_focus = 0;
                 redraw_oobe_dynamic();
                 return;
             }
-            else if (x >= 224 && x <= 544 && y >= 186 && y <= 214)
+            else if (inside_rect(x, y, OOBE_INPUT_RECTS[1]))
             {
                 g_focus = 1;
                 redraw_oobe_dynamic();
                 return;
             }
-            else if (x >= 224 && x <= 544 && y >= 236 && y <= 264)
+            else if (inside_rect(x, y, OOBE_INPUT_RECTS[2]))
             {
                 g_focus = 2;
                 redraw_oobe_dynamic();
                 return;
             }
-            else if (x >= 224 && x <= 374 && y >= 294 && y <= 328)
+            else if (inside_rect(x, y, OOBE_SUBMIT_RECT))
             {
                 if (submit_oobe())
                 {
@@ -525,19 +604,16 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             return;
         }
 
-        for (UINT64 i = 0; i < g_user_count; i++)
+        Rect user_row = {64, 124, (int)g_width - 128, 29};
+        if (inside_rect(x, y, user_row) && g_user_count > 1)
         {
-            int row_y = 130 + (int)i * 50;
-            if (x > 64 && y > row_y && y < row_y + 50)
-            {
-                g_selected_user = i;
-                memset(g_password, 0, sizeof(g_password));
-                g_message[0] = '\0';
-                draw_login();
-                return;
-            }
+            g_selected_user = (g_selected_user + 1) % g_user_count;
+            memset(g_password, 0, sizeof(g_password));
+            g_message[0] = '\0';
+            draw_login();
+            return;
         }
-        if (x > 436 && y > 168 && x < 460 && y < 192)
+        if (inside_rect(x, y, login_submit_rect()))
         {
             if (submit_login())
             {
@@ -565,6 +641,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     if (g_handle == 0) return 1;
 
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
+    layout_login_form();
 
     g_oobe = xapi_UserOobeRequired() != 0;
     if (g_oobe)

@@ -120,6 +120,16 @@ static Rect dialog_rect(const App &app)
     return {maximum(0, (app.width - w) / 2), maximum(0, (app.height - h) / 2), w, h};
 }
 
+static int modal_field_offset(const App &app)
+{
+    const char *first = app.modal == MODAL_COLOR ? "Hex RGB #" : app.tr("宽度（像素）", "Width (px)");
+    const char *second = app.tr("高度（像素）", "Height (px)");
+    int label_width = (int)xapi_CalcTextWidth((char *)first, 13);
+    if (app.modal != MODAL_COLOR)
+        label_width = maximum(label_width, (int)xapi_CalcTextWidth((char *)second, 13));
+    return minimum(maximum(128, label_width + 32), maximum(40, dialog_rect(app).w - 96));
+}
+
 struct MenuEntry
 {
     int         id;
@@ -189,6 +199,20 @@ static void menu_entries(int index, const MenuEntry **entries, int *count)
     }
 }
 
+static Rect menu_header_rect(const App &app, int index)
+{
+    const char *zh[] = {"文件", "编辑", "查看", "图像", "帮助"};
+    const char *en[] = {"File", "Edit", "View", "Image", "Help"};
+    int x = 8;
+    for (int i = 0; i <= index; ++i)
+    {
+        int width = maximum(60, (int)xapi_CalcTextWidth((char *)app.tr(zh[i], en[i]), 13) + 16);
+        if (i == index) return {x, 2, width, 26};
+        x += width + 4;
+    }
+    return {x, 2, 60, 26};
+}
+
 static void overlay_controls(App &app)
 {
     if (app.modal != MODAL_NONE)
@@ -209,9 +233,12 @@ static void overlay_controls(App &app)
         {
             if (app.modal != MODAL_ABOUT)
             {
-                control(app, CMD_FIELD_ONE, {box.x + 128, box.y + 80, maximum(1, box.w - 152), 32}, "", "");
+                const int field_offset = modal_field_offset(app);
+                control(app, CMD_FIELD_ONE, {box.x + field_offset, box.y + 80,
+                        maximum(1, box.w - field_offset - 24), 32}, "", "");
                 if (app.modal != MODAL_COLOR)
-                    control(app, CMD_FIELD_TWO, {box.x + 128, box.y + 124, maximum(1, box.w - 152), 32}, "", "");
+                    control(app, CMD_FIELD_TWO, {box.x + field_offset, box.y + 124,
+                            maximum(1, box.w - field_offset - 24), 32}, "", "");
                 control(app, CMD_MODAL_CANCEL, {box.x + box.w - 2 * bw - 22, y, bw, 30}, "取消", "Cancel");
             }
             control(app, CMD_MODAL_OK, {box.x + box.w - bw - 16, y, bw, 30}, "确定", "OK");
@@ -223,7 +250,7 @@ static void overlay_controls(App &app)
         int              count;
         menu_entries(app.menu, &entries, &count);
         int w = minimum(280, app.width - 8);
-        int x = clamp(8 + app.menu * 64, 4, maximum(4, app.width - w - 4));
+        int x = clamp(menu_header_rect(app, app.menu).x, 4, maximum(4, app.width - w - 4));
         for (int i = 0; i < count; ++i)
             control(app, entries[i].id, {x + 2, 32 + i * 30, w - 4, 30}, entries[i].zh, entries[i].en);
     }
@@ -235,7 +262,7 @@ void App::layout()
     const char *zh[] = {"文件", "编辑", "查看", "图像", "帮助"};
     const char *en[] = {"File", "Edit", "View", "Image", "Help"};
     for (int i = 0; i < 5; ++i)
-        control(*this, CMD_MENU + i, {8 + i * 64, 2, 60, 26}, zh[i], en[i]);
+        control(*this, CMD_MENU + i, menu_header_rect(*this, i), zh[i], en[i]);
     Flow quick = {*this, 8, 36, 30};
     quick.add(CMD_NEW, 76, "新建", "New", "file");
     quick.add(CMD_OPEN, 78, "打开", "Open", "folder-open");
@@ -416,7 +443,8 @@ static void draw_control(App &app, const Control &item, bool menu_item = false)
         outline(app, item.rect, field == app.field ? ACCENT : BORDER);
         if (field == app.field && app.replace_input)
             fill(app, {item.rect.x + 5, item.rect.y + 5, minimum(item.rect.w - 10, 90), item.rect.h - 10}, SELECTED);
-        text(app, item.rect.x + 10, item.rect.y + 8, app.input[field], TEXT, 14, item.rect.w - 20);
+        text(app, item.rect.x + 10, xtext_reference_y(item.rect.y, item.rect.h, XTEXT_FONT_UI, 14),
+             app.input[field], TEXT, 14, item.rect.w - 20);
         return;
     }
     bool menu_header = item.id >= CMD_MENU && item.id < CMD_MENU + 5;
@@ -458,7 +486,10 @@ static void draw_control(App &app, const Control &item, bool menu_item = false)
         tx = item.rect.x + maximum(3, (item.rect.w - (int)xapi_CalcTextWidth((char *)label, 12)) / 2);
         ty = xtext_reference_y(item.rect.y + 25, item.rect.h - 25, XTEXT_FONT_UI, 12);
     }
-    text(app, tx, ty, label, color, tool_button ? 12 : 13, item.rect.x + item.rect.w - tx - 5);
+    if (item.id >= CMD_MODAL_SAVE && item.id <= CMD_MODAL_OK)
+        xapi_DrawTextInRect(app.window, item.rect.x, item.rect.y, item.rect.w, item.rect.h, (char *)label, 13, color);
+    else
+        text(app, tx, ty, label, color, tool_button ? 12 : 13, item.rect.x + item.rect.w - tx - 5);
 }
 
 void draw_status(App &app)
@@ -476,7 +507,8 @@ void draw_status(App &app)
     else
         snprintf(label, sizeof(label), "%s | %d x %d px", tool_name(app, app.tool), app.canvas.width,
                  app.canvas.height);
-    text(app, 12, app.height - 20, label, MUTED, 12, maximum(0, app.width - 244));
+    text(app, 12, xtext_reference_y(app.height - 30, 30, XTEXT_FONT_UI, 12),
+         label, MUTED, 12, maximum(0, app.width - 244));
     for (int i = 0; i < app.control_count; ++i)
         if (app.controls[i].id >= CMD_ZOOM_OUT && app.controls[i].id <= CMD_FIT) draw_control(app, app.controls[i]);
 }
@@ -623,10 +655,12 @@ void draw_overlays(App &app)
         }
         else
         {
-            text(app, box.x + 20, box.y + 86,
-                 app.modal == MODAL_COLOR ? "Hex RGB #" : app.tr("宽度（像素）", "Width (px)"), TEXT, 13, 100);
+            const int label_width = maximum(0, modal_field_offset(app) - 32);
+            text(app, box.x + 20, xtext_reference_y(box.y + 80, 32, XTEXT_FONT_UI, 13),
+                 app.modal == MODAL_COLOR ? "Hex RGB #" : app.tr("宽度（像素）", "Width (px)"), TEXT, 13, label_width);
             if (app.modal != MODAL_COLOR)
-                text(app, box.x + 20, box.y + 130, app.tr("高度（像素）", "Height (px)"), TEXT, 13, 100);
+                text(app, box.x + 20, xtext_reference_y(box.y + 124, 32, XTEXT_FONT_UI, 13),
+                     app.tr("高度（像素）", "Height (px)"), TEXT, 13, label_width);
             const char *hint =
                 app.modal == MODAL_COLOR ? app.tr("输入六位颜色，例如 176BD6", "Six digits, for example 176BD6")
                 : app.modal == MODAL_IMAGE_SIZE
@@ -643,7 +677,7 @@ void draw_overlays(App &app)
         int              count;
         menu_entries(app.menu, &entries, &count);
         int w = minimum(280, app.width - 8);
-        int x = clamp(8 + app.menu * 64, 4, maximum(4, app.width - w - 4));
+        int x = clamp(menu_header_rect(app, app.menu).x, 4, maximum(4, app.width - w - 4));
         fill(app, {x + 4, 34, w, count * 30 + 4}, 0x9facbeff);
         fill(app, {x, 30, w, count * 30 + 4}, PANEL);
         outline(app, {x, 30, w, count * 30 + 4}, BORDER);

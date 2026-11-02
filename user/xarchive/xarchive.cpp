@@ -430,12 +430,23 @@ static void draw_button(int action)
          active ? TEXT : MUTED);
 }
 
+static int modal_help_row_height()
+{
+    int height = xtext_metrics(XTEXT_FONT_UI, 10).line_height + 4;
+    return height > 24 ? height : 24;
+}
+
+static int modal_height()
+{
+    return g_modal == MODAL_HELP ? 92 + 5 * modal_help_row_height() : 212;
+}
+
 static void modal_bounds(int *left, int *top, int *width)
 {
     *width = g_width - 32;
     if (*width > 650) *width = 650;
     *left = (g_width - *width) / 2;
-    *top = (g_height - 218) / 2;
+    *top = (g_height - modal_height() - 6) / 2;
     if (*top < 12) *top = 12;
 }
 
@@ -443,24 +454,29 @@ static void draw_modal()
 {
     int x, y, width;
     modal_bounds(&x, &y, &width);
-    rect(x + 5, y + 5, x + width + 5, y + 218, 0x9eabbaff);
-    rect(x, y, x + width, y + 212, WHITE);
+    rect(x + 5, y + 5, x + width + 5, y + modal_height() + 6, 0x9eabbaff);
+    rect(x, y, x + width, y + modal_height(), WHITE);
     rect(x, y, x + width, y + 32, ACCENT);
     text(x + 16, y + 10, width - 32,
          g_modal == MODAL_HELP ? tr("XArchive 使用帮助", "XArchive help") :
          g_modal == MODAL_EXTRACT ? tr("解压到目录", "Extract to directory") : tr("转到位置", "Go to location"), WHITE);
     if (g_modal == MODAL_HELP)
     {
-        text(x + 16, y + 48, width - 32, tr("选择文件 / 目录 → 添加 ZIP 或 TAR；Ctrl + 单击可多选",
-                                          "Select files / folders, then Add ZIP / TAR; "
-                                          "Ctrl-click for multiple selection"));
-        text(x + 16, y + 76, width - 32, tr("打开归档 → 双击目录浏览 → 解压全部 / 校验",
-                                          "Open an archive, browse folders, then Extract all / Test"));
-        text(x + 16, y + 104, width - 32, "xarchive -c backup.zip PATH...  |  -x backup.zip -C /users/out", MUTED);
-        text(x + 16, y + 132, width - 32, tr("F1 帮助 · F5 刷新 · Enter 打开 · Backspace 上级 · Esc 关闭",
-                                           "F1 Help · F5 Refresh · Enter Open · Backspace Up · Esc Close"), MUTED);
-        text(x + 16, y + 156, width - 32, tr("ZIP 支持 Store / Deflate；TAR 打包；不覆盖现有文件",
-                                           "ZIP Store / Deflate; TAR packing; existing files are preserved"), MUTED);
+        const int row_height = modal_help_row_height();
+        const char *lines[] = {
+            tr("选择文件 / 目录 → 添加 ZIP 或 TAR；Ctrl + 单击可多选",
+               "Select files / folders, then Add ZIP / TAR; Ctrl-click for multiple selection"),
+            tr("打开归档 → 双击目录浏览 → 解压全部 / 校验",
+               "Open an archive, browse folders, then Extract all / Test"),
+            "xarchive -c backup.zip PATH...  |  -x backup.zip -C /users/out",
+            tr("F1 帮助 · F5 刷新 · Enter 打开 · Backspace 上级 · Esc 关闭",
+               "F1 Help · F5 Refresh · Enter Open · Backspace Up · Esc Close"),
+            tr("ZIP 支持 Store / Deflate；TAR 打包；不覆盖现有文件",
+               "ZIP Store / Deflate; TAR packing; existing files are preserved")
+        };
+        for (int row = 0; row < 5; ++row)
+            text(x + 16, xtext_reference_y(y + 42 + row * row_height, row_height, XTEXT_FONT_UI, 10),
+                 width - 32, lines[row], row < 2 ? TEXT : MUTED);
     }
     else
     {
@@ -473,10 +489,11 @@ static void draw_modal()
         if (!g_input_box && width > 48 && y + 106 < g_height)
             g_input_box = xapi_PutTextInputBox(g_window, x + 16, y + 82, width - 32, g_edit);
     }
-    rect(x + width - 188, y + 170, x + width - 104, y + 199, ACCENT);
-    xapi_DrawTextInRect(g_window, x + width - 188, y + 170, 84, 29, (char *)tr("确定", "OK"), 10, WHITE);
-    rect(x + width - 94, y + 170, x + width - 16, y + 199, BG);
-    xapi_DrawTextInRect(g_window, x + width - 94, y + 170, 78, 29, (char *)tr("取消", "Cancel"), 10, TEXT);
+    const int buttons_top = y + modal_height() - 42;
+    rect(x + width - 188, buttons_top, x + width - 104, buttons_top + 29, ACCENT);
+    xapi_DrawTextInRect(g_window, x + width - 188, buttons_top, 85, 30, (char *)tr("确定", "OK"), 10, WHITE);
+    rect(x + width - 94, buttons_top, x + width - 16, buttons_top + 29, BG);
+    xapi_DrawTextInRect(g_window, x + width - 94, buttons_top, 79, 30, (char *)tr("取消", "Cancel"), 10, TEXT);
 }
 
 static void redraw()
@@ -799,7 +816,7 @@ static void handle_click(int x, int y, UINT64 time)
     {
         int left, top, width;
         modal_bounds(&left, &top, &width);
-        if (y >= top + 170 && y <= top + 199)
+        if (y >= top + modal_height() - 42 && y <= top + modal_height() - 13)
         {
             if (x >= left + width - 188 && x <= left + width - 104) accept_modal();
             else if (x >= left + width - 94 && x <= left + width - 16) close_modal();

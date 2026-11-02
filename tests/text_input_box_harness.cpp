@@ -86,6 +86,8 @@ bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics)
     assert(size == 10 && !mono);
     *metrics = {};
     metrics->advance_x = text ? (int)calc_ttf_length(const_cast<char *>(text), size) : 0;
+    metrics->ascent = 16;
+    metrics->descent = 4;
     metrics->reference_top = -13;
     metrics->reference_bottom = 3;
     metrics->line_height = 23;
@@ -135,7 +137,7 @@ static void expect(const std::string &text, size_t cursor)
         assert(rendered_request.x == box->x1 + 6 && rendered_request.y == baseline);
         assert(rendered_request.clip_x == box->x1 + 6 && rendered_request.clip_width == box->x2 - box->x1 - 11);
     }
-    assert(caret_top == baseline - 14 && caret_bottom == baseline + 3);
+    assert(caret_top == box->y1 + 2 && caret_bottom == baseline + 3);
     if (box->anchor != box->cursor)
         assert(selected_top == caret_top && selected_bottom == caret_bottom);
     int x = -1, y = -1;

@@ -345,23 +345,36 @@ static void toast_first_line(char *text)
 
 static void toast_draw_text_line(SHEET *sheet, int x, int y, int size, const char *text, SHEET_BUFFER color, int max_width)
 {
-    if (sheet == NULL || text == NULL) return;
+    if (sheet == NULL || text == NULL || max_width <= 0) return;
     char buffer[512];
     toast_copy_trunc(buffer, sizeof(buffer), text);
     toast_first_line(buffer);
-    uint64_t width = text_advance(buffer, size);
-    if ((int)width > max_width)
+    XTextMetrics metrics = {};
+    if (!text_measure(buffer, size, false, &metrics)) return;
+    size_t len = toast_strlen(buffer, sizeof(buffer) - 1);
+    while (len > 0 && metrics.ink_right - metrics.ink_left > max_width)
     {
-        size_t len = toast_strlen(buffer, sizeof(buffer) - 1);
-        while (len > 0)
-        {
-            len = toast_utf8_safe_len(buffer, len - 1);
-            buffer[len] = '\0';
-            width = text_advance(buffer, size);
-            if ((int)width <= max_width) break;
-        }
+        len = toast_utf8_safe_len(buffer, len - 1);
+        buffer[len] = '\0';
+        if (!text_measure(buffer, size, false, &metrics)) return;
     }
-    text_draw_label(sheet, buffer, color, x, y, size);
+
+    XTextRequest request = {};
+    request.size = sizeof(request);
+    request.version = XTEXT_VERSION;
+    request.operation = XTEXT_DRAW;
+    request.flags = XTEXT_CLIP | XTEXT_INK_LEFT;
+    request.style = text_ui_style(size);
+    request.style.anchor = XTEXT_ANCHOR_REFERENCE;
+    request.x = x;
+    request.y = y;
+    request.clip_x = x;
+    request.clip_y = 0;
+    request.clip_width = max_width;
+    request.clip_height = (int)sheet->height;
+    request.color = ((uint32_t)color.a << 24) | ((uint32_t)color.r << 16) |
+                    ((uint32_t)color.g << 8) | color.b;
+    ttf_text_draw(sheet, &request, buffer, NULL);
 }
 
 static size_t toast_fit_text(char *buffer, size_t buffer_size, int size, int max_width)
@@ -463,7 +476,9 @@ static void toast_draw_entry(ToastEntry *entry)
     draw_line(sht_img, sheet, entry->width - TOAST_CLOSE_SIZE - 6, 22, entry->width - 14, 14,
               {0x5c, 0x6b, 0x82, 0xff});
 
-    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, {0x17, 0x24, 0x35, 0xff}, entry->width - 78);
+    // Reserve the real close rectangle plus an 8 px gap, independently of body width.
+    int title_width = entry->width - TOAST_CLOSE_SIZE - 10 - 8 - TOAST_TEXT_X;
+    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, {0x17, 0x24, 0x35, 0xff}, title_width);
     toast_draw_text_block(sheet, TOAST_TEXT_X, toast_body_y(), 11, entry->text, {0x48, 0x59, 0x70, 0xff}, entry->width - 76);
 
     int button_y = entry->height - TOAST_BUTTON_H - 12;

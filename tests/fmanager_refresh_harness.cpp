@@ -14,6 +14,9 @@
 
 using UINT64 = uint64_t;
 using INT64 = int64_t;
+using INT32 = int32_t;
+#include "../user/xapi/include/xtext.h"
+struct XTextRect { INT32 x, y, width, height; };
 using UINT32 = uint32_t;
 using HDLE = uint64_t;
 struct XCOLOR { uint8_t r, g, b; };
@@ -111,7 +114,37 @@ static void drawing(HDLE surface) { assert(surface == 77); }
 static void xapi_DrawRect(HDLE surface, int, int, int, int, UINT32, bool) { drawing(surface); ++counts.rect; }
 static void xapi_DrawLine(HDLE surface, int, int, int, int, UINT32) { drawing(surface); ++counts.line; }
 static void xapi_DrawText(HDLE surface, int, int, char *, int, UINT32) { drawing(surface); ++counts.text; }
-static UINT64 xapi_CalcTextWidth(char *text, UINT32 size) { return strlen(text) * size; }
+static INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics)
+{
+    *metrics = {};
+    metrics->ascent = style->size;
+    metrics->descent = style->size / 3;
+    metrics->reference_top = -(INT32)style->size;
+    metrics->line_height = style->size * 2;
+    metrics->advance_x = text ? strlen(text) * style->size / 2 : 0;
+    metrics->ink_right = metrics->advance_x;
+    metrics->ink_bottom = style->size;
+    return 0;
+}
+static INT64 xapi_GetTextPosition(const XTextStyle *style, const char *, UINT32 offset, INT32 *position)
+{
+    *position = offset * style->size / 2;
+    return 0;
+}
+static INT64 xapi_DrawTextEx(HDLE surface, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                            UINT32 color, const XTextRect *)
+{
+    xapi_DrawText(surface, x, y, const_cast<char *>(text), style->size, color);
+    return 0;
+}
+static void xapi_DrawTextTop(HDLE surface, INT32 x, INT32 y, char *text, UINT32 size, UINT32 color)
+{
+    xapi_DrawText(surface, x, y, text, size, color);
+}
+static void xapi_DrawMonoTextTop(HDLE surface, INT32 x, INT32 y, char *text, UINT32 color)
+{
+    xapi_DrawText(surface, x, y, text, 10, color);
+}
 static int xapi_DrawFA(HDLE surface, int, int, int, char *) { drawing(surface); ++counts.fa; return 16; }
 static void xapi_DrawPNG(HDLE surface, int, int, int, int, char *) { drawing(surface); ++counts.png; }
 static void xapi_WriteBufferA(HDLE surface, int, int, int, int, XCOLORA *) { drawing(surface); }

@@ -77,6 +77,8 @@ bool text_measure(const char *text, int, bool, XTextMetrics *metrics)
     assert(!spin_depth);
     *metrics = {};
     metrics->advance_x = text ? (int)std::strlen(text) * 6 : 0;
+    metrics->ascent = 16;
+    metrics->descent = 4;
     metrics->reference_top = -13;
     metrics->reference_bottom = 3;
     metrics->line_height = 23;

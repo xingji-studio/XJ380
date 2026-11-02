@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xlaunch.h>
 #include <krlibc.h>
@@ -392,7 +393,7 @@ static bool fm_draw_modal_base(const char *title, int w, int h, int *out_x, int 
     xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0xf8fbffff, true);
     xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0x7aa7d9ff, false);
     xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + 30, 0x0f5fb8ff, true);
-    xapi_DrawTextTop(fm_draw_handle(), x + 12, y + 8, (char *)title, 10, 0xffffffff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 12, y, w - 24, 30, title, 10, 0xffffffff);
     if (out_x != NULL) *out_x = x;
     if (out_y != NULL) *out_y = y;
     return true;
@@ -409,8 +410,11 @@ void fm_show_error(const char *title, const char *detail)
 {
     int x, y;
     if (!fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y)) return;
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail), 10, 0x333333ff);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    xtext_draw_ui_wrapped_rect(fm_draw_handle(), x + 18, y + 36, 384, 40,
+                               detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail,
+                               10, 0x333333ff, 9);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 80, 384, 28,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -419,8 +423,11 @@ void fm_show_info(const char *title, const char *detail)
 {
     int x, y;
     if (!fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y)) return;
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail), 10, 0x333333ff);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    xtext_draw_ui_wrapped_rect(fm_draw_handle(), x + 18, y + 36, 384, 40,
+                               detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail,
+                               10, 0x333333ff, 9);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 80, 384, 28,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -431,7 +438,7 @@ static void fm_show_progress(const char *title, const char *path, UINT64 done, U
     if (!fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y)) return;
     char line[512];
     snprintf(line, sizeof(line), "%s", path == NULL ? "" : path);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 48, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 40, 464, 28, line, 10, 0x333333ff);
     UINT64 percent = total == 0 ? 0 : (done * 100ULL) / total;
     if (percent > 100) percent = 100;
     xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, x + 482, y + 104, 0xe5eef8ff, true);
@@ -439,7 +446,7 @@ static void fm_show_progress(const char *title, const char *path, UINT64 done, U
     int fill = x + 18 + (int)((464ULL * percent) / 100ULL);
     if (fill > x + 18) xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, fill, y + 104, 0x136fdcff, true);
     snprintf(line, sizeof(line), "%llu / %llu KB  %llu%%", done / 1024ULL, total / 1024ULL, percent);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 112, line, 10, 0x555555ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 108, 464, 24, line, 10, 0x555555ff);
     xapi_RefreshWindow(fm_draw_handle());
     fm_end_frame();
 }
@@ -490,9 +497,11 @@ static bool fm_start_inline_rename(const char *old_name)
     fm_render_pending();
     if (need_paint) return false; // A resize can reject the frame; retry after a completed repaint.
     fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), name);
-    int x = fm_item_name_x() - 2;
-    int y = fm_item_name_y(choosing_index) - 1;
-    int width = fm_item_name_width();
+    XTextMetrics metrics = xtext_metrics(XTEXT_FONT_UI, 10, name);
+    int inset = 6 + metrics.ink_left;
+    int x = fm_item_name_x() - inset;
+    int y = fm_item_name_y(choosing_index);
+    int width = fm_item_name_width() + inset;
     g_inline_rename_box = xapi_PutTextInputBox(handle, x, y, width, g_inline_rename_old_name);
     if (g_inline_rename_box == 0)
     {
@@ -849,21 +858,22 @@ void fm_show_properties()
     if (!fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y)) return;
     char line[640];
     snprintf(line, sizeof(line), fm_tr("名称：%s", "Name: %s"), selected_file.filename);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 46, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 40, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("路径：%s", "Path: %s"), path);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 70, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 64, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("类型：%s", "Type: %s"),
              S_ISDIR(st.st_mode) ? fm_tr("文件夹", "Folder") : fm_tr("文件", "File"));
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 94, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 88, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("大小：%lld 字节", "Size: %lld bytes"), (long long)st.st_size);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 118, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 112, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("权限：0%o", "Mode: 0%o"), st.st_mode & 0777);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 142, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 136, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("修改时间：%lld", "Modified: %lld"), (long long)st.st_mtime);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 166, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 160, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("创建/变更时间：%lld", "Created/Changed: %lld"), (long long)st.st_ctime);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 190, line, 10, 0x333333ff);
-    xapi_DrawTextTop(fm_draw_handle(), x + 18, y + 216, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 184, 484, 24, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 208, 484, 24,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }

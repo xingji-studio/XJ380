@@ -56,7 +56,7 @@ void SetMsgPrcor(HDLE handle, MsgPrcor callback)
 {
     // The callback must not see partially initialized state or race the first frame.
     assert(handle == WINDOW_HANDLE && g_frame_drawn && draw_calls && g_oobe == oobe_required);
-    assert(oobe_required || g_user_count == 1);
+    assert(oobe_required || g_user_count == 2);
     message_callback.store(callback, std::memory_order_release);
 }
 
@@ -94,9 +94,10 @@ UINT64 xapi_UserOobeRequired()
 
 UINT64 xapi_UserList(LoginUserInfo *users, UINT64 count)
 {
-    assert(!oobe_required && count >= 1);
+    assert(!oobe_required && count >= 2);
     strcpy(users[0].name, "residue-test");
-    return 1;
+    strcpy(users[1].name, "second-user");
+    return 2;
 }
 
 static UINT64 authenticate(const char *username, const char *password)
@@ -162,12 +163,29 @@ INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetric
     metrics->reference_top = -(INT32)style->size;
     metrics->ch_width = style->size / 2;
     metrics->advance_x = text ? strlen(text) * metrics->ch_width : 0;
+    metrics->ink_right = metrics->advance_x;
+    metrics->ink_bottom = style->size;
     return 0;
 }
 
 INT64 xapi_GetTextPosition(const XTextStyle *style, const char *, UINT32 offset, INT32 *position)
 {
     *position = offset * (style->size / 2);
+    return 0;
+}
+
+INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                      UINT32 color, const XTextRect *clip)
+{
+    if (style->anchor == XTEXT_ANCHOR_BASELINE) y -= style->size;
+    if (clip)
+    {
+        assert(clip->x >= 0 && clip->y >= 0 && clip->width > 0 && clip->height > 0);
+        assert(clip->x + clip->width <= (INT32)SCREEN_WIDTH && clip->y + clip->height <= (INT32)SCREEN_HEIGHT);
+        x = std::max(x, clip->x);
+        y = std::max(y, clip->y);
+    }
+    xapi_DrawTextTop(handle, x, y, const_cast<char *>(text), style->size, color);
     return 0;
 }
 
@@ -213,8 +231,12 @@ static void submit(MsgPrcor callback, const char *method)
 {
     if (strcmp(method, "enter") == 0) callback(MSG_CHAR, 0, '\n');
     else if (strcmp(method, "special-enter") == 0) callback(MSG_SPCHAR, 0, XKEY_ENTER);
-    else if (oobe_required) callback(MSG_LBUTTON, 300, 310);
-    else callback(MSG_LBUTTON, 448, 185);
+    else
+    {
+        Rect rectangle = oobe_required ? OOBE_SUBMIT_RECT : login_submit_rect();
+        int y = strcmp(method, "mouse-top") == 0 ? rectangle.y + 2 : rectangle.y + rectangle.h / 2;
+        callback(MSG_LBUTTON, rectangle.x + rectangle.w / 2, y);
+    }
 }
 
 int main(int argc, char **argv)

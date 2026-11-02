@@ -77,6 +77,9 @@ void fm_select_item_at(int x, int y);
 char *fm_tr(const char *zh_cn, const char *en_us);
 
 
+int fm_list_top();
+int fm_row_height();
+bool fm_sidebar_item_rect(int index, XTextRect *rectangle);
 int fm_visible_rows();
 int fm_sidebar_width();
 int fm_item_name_x();

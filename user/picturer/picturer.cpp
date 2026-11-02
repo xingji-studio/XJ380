@@ -186,7 +186,7 @@ static void draw_toolbar()
         char percent[32];
         if (g_image) snprintf(percent, sizeof(percent), "%d%%", (int)(g_view.scale * 100 + 0.5));
         else strcpy(percent, "--");
-        draw_text(g_width - 64, top + 18, percent, 0xf0f1f4ff);
+        draw_text(g_width - 64, xtext_reference_y(top + 9, 34, XTEXT_FONT_UI, 10), percent, 0xf0f1f4ff);
     }
     int status_y = top + TOOLBAR_HEIGHT;
     xapi_DrawLine(g_window, 0, status_y, g_width - 1, status_y, 0x383d46ff);
@@ -197,7 +197,8 @@ static void draw_toolbar()
     else if (g_file_index >= 0) snprintf(info, sizeof(info), "%d / %d", g_file_index + 1, g_file_count);
     else info[0] = '\0';
     int info_width = (int)xapi_CalcTextWidth(info, 10);
-    if (g_width >= info_width + 20) draw_text(g_width - info_width - 10, status_y + 7, info, 0xb6becaff);
+    const int status_label_y = xtext_reference_y(status_y, g_height - status_y, XTEXT_FONT_UI, 10);
+    if (g_width >= info_width + 20) draw_text(g_width - info_width - 10, status_label_y, info, 0xb6becaff);
     const char *left = g_status[0] ? g_status : (g_path[0] ? path_name(g_path) : viewer_tr("就绪", "Ready"));
     // Clip long UTF-8 names on character boundaries before drawing the status.
     char label[PATH_CAPACITY];
@@ -227,7 +228,7 @@ static void draw_toolbar()
         label[length] = '\0';
         if (available > 20 && length + 3 < (int)sizeof(label)) strcpy(label + length, "...");
     }
-    if (available > 0) draw_text(10, status_y + 7, label, 0xb6becaff);
+    if (available > 0) draw_text(10, status_label_y, label, 0xb6becaff);
 }
 
 static void redraw()

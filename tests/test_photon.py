@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "user/photon"
@@ -23,7 +24,7 @@ class PhotonTests(unittest.TestCase):
         subprocess.run(
             [compiler, "-std=c++11", "-O1", "-g", "-Wall", "-Wextra", "-pthread",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-             "-I", str(directory), str(ROOT / f"tests/{harness}.cpp"),
+             "-I", str(directory), "-I", str(ROOT / "user/include"), str(ROOT / f"tests/{harness}.cpp"),
              *[str(APP / source) for source in sources], *flags, "-o", str(binary)],
             check=True, timeout=180)
         subprocess.run([str(binary), str(directory)], check=True, timeout=60,
@@ -40,6 +41,7 @@ class PhotonTests(unittest.TestCase):
     def test_gui_input_dialogs_selection_and_message_queue(self):
         with tempfile.TemporaryDirectory(prefix="xj380-photon-app-") as directory:
             tmp = Path(directory)
+            prepare_native_text_headers(tmp)
             (tmp / "xclipboard.h").write_text((ROOT / "include/xclipboard.h").read_text())
             (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
             (tmp / "xpermissions.h").write_bytes((ROOT / "user/xapi/include/xpermissions.h").read_bytes())
@@ -54,6 +56,7 @@ using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
 using HDLE = uint64_t;
+#include "native_text_host_api.h"
 using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 struct XWINDOW { UINT32 width, height; char *title; unsigned char sets; };
 struct XCOLORA { unsigned char Red, Green, Blue, Alpha; };

@@ -46,6 +46,17 @@ static int clamp_int(int value, int min_value, int max_value)
     return value;
 }
 
+// Skyglass top.png is 27 px high: rows 0..4 are the outer shadow,
+// row 5 is the top stroke, and row 26 is the bottom stroke. Caption text
+// belongs to rows 6..25, rather than the full frame/client offset band.
+static constexpr int CAPTION_FRAME_HEIGHT = 27;
+static constexpr int CAPTION_CONTENT_TOP = 6;
+static constexpr int CAPTION_CONTENT_HEIGHT = 20;
+static constexpr int CAPTION_TEXT_LEFT = 12;
+// Native sizes request twice their value in pixel height. Derive the
+// size from the content band instead of retaining 11 from the full frame band.
+static constexpr int CAPTION_FONT_SIZE = CAPTION_CONTENT_HEIGHT / 2;
+
 static void blend_pixel_with_white(SHEET_BUFFER *pixel, uint8_t alpha)
 {
     pixel->r = (uint8_t)(pixel->r + (((int)0xff - pixel->r) * alpha) / 255);
@@ -59,12 +70,12 @@ static void draw_title_fog_background(SHEET *sheet, CHAR8 *title, uint32_t frame
     if (sheet == NULL || sheet->buffer == NULL || title == NULL || title[0] == '\0') return;
     if (!is_valid_gui_ptr(sheet->buffer)) return;
 
-    const int title_x = 12;
-    const int title_size = 11;
+    const int title_x = CAPTION_TEXT_LEFT;
+    const int title_size = CAPTION_FONT_SIZE;
     XTextMetrics metrics = {};
     text_measure(title, title_size, false, &metrics);
     const int reference_height = metrics.reference_bottom - metrics.reference_top;
-    const int title_y = (27 - reference_height) / 2;
+    const int title_y = CAPTION_CONTENT_TOP + (CAPTION_CONTENT_HEIGHT - reference_height) / 2;
     const int pad_x = 8;
     const int pad_y = 3;
     const int fog_h = reference_height + 2 * pad_y;
@@ -82,8 +93,8 @@ static void draw_title_fog_background(SHEET *sheet, CHAR8 *title, uint32_t frame
 
     left = clamp_int(left, 0, (int)sheet->width - 1);
     right = clamp_int(right, left, max_right);
-    top = clamp_int(top, 0, (int)sheet->height - 1);
-    bottom = clamp_int(bottom, top, (int)sheet->height - 1);
+    top = clamp_int(top, CAPTION_CONTENT_TOP, CAPTION_CONTENT_TOP + CAPTION_CONTENT_HEIGHT - 1);
+    bottom = clamp_int(bottom, top, CAPTION_CONTENT_TOP + CAPTION_CONTENT_HEIGHT - 1);
 
     SHEET_BUFFER *buffer = (SHEET_BUFFER *)sheet->buffer;
     for (int y = top; y <= bottom; y++)
@@ -118,7 +129,25 @@ static void draw_window_title(SHEET_INFO *sht, SHEET *sheet, CHAR8 *title, uint3
     draw_title_fog_background(sheet, title, frame_width);
     (void)sht;
     int available = (int)frame_width - 90;
-    text_draw_in_rect(sheet, title, BLACK, 12, 0, available, 27, 11);
+    XTextMetrics metrics = {};
+    if (available <= 0 || !text_measure(title, CAPTION_FONT_SIZE, false, &metrics)) return;
+
+    XTextRequest request = {};
+    request.size = sizeof(request);
+    request.version = XTEXT_VERSION;
+    request.operation = XTEXT_DRAW;
+    request.style = text_ui_style(CAPTION_FONT_SIZE);
+    // A caption is a label: align its visible left edge, including negative bearings.
+    // Input fields retain logical pen placement for caret/selection geometry.
+    request.flags = XTEXT_CLIP | XTEXT_INK_LEFT;
+    request.x = CAPTION_TEXT_LEFT;
+    request.y = text_baseline_in_rect(metrics, CAPTION_CONTENT_TOP, CAPTION_CONTENT_HEIGHT);
+    request.clip_x = CAPTION_TEXT_LEFT;
+    request.clip_y = CAPTION_CONTENT_TOP;
+    request.clip_width = available;
+    request.clip_height = CAPTION_CONTENT_HEIGHT;
+    request.color = 0xff000000;
+    ttf_text_draw(sheet, &request, title, nullptr);
 }
 
 static bool redraw_window_frame_with_buffers(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
@@ -735,9 +764,11 @@ void change_title(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *ti
     strncpy(windowls->title, title, sizeof(windowls->title) - 1);
     windowls->title[sizeof(windowls->title) - 1] = '\0';
     redraw_window_frame(xwmi, sht, windowls);
+    // The lower caption rows include descenders. Refresh the complete frame
+    // header rather than retaining the former 22 px text estimate.
     refresh_part_sheet(sht, getBX(sht, windowls->w_sheet), getBY(sht, windowls->w_sheet),
-                       getBX(sht, windowls->w_sheet) + getXsize(sht, windowls->w_sheet) + 10,
-                       getBY(sht, windowls->w_sheet) + 22);
+                       getBX(sht, windowls->w_sheet) + getXsize(sht, windowls->w_sheet),
+                       getBY(sht, windowls->w_sheet) + CAPTION_FRAME_HEIGHT);
 }
 
 bool toggle_window_maximized(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)

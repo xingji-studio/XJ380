@@ -13,6 +13,7 @@
 #define main photon_application_entry
 #include "../user/photon/main.cpp"
 #undef main
+#include "native_text_host_adapter.h"
 
 namespace photon {
 extern const Pixel PALETTE[24];

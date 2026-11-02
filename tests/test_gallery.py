@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "user/gallery"
@@ -22,7 +23,7 @@ class GalleryTests(unittest.TestCase):
         subprocess.run(
             [compiler, "-std=c++11", "-O1", "-g", "-Wall", "-Wextra", "-pthread",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-             "-I", str(directory), str(ROOT / f"tests/{harness}.cpp"),
+             "-I", str(directory), "-I", str(ROOT / "user/include"), str(ROOT / f"tests/{harness}.cpp"),
              *[str(source) for source in sources], *flags, "-o", str(binary)],
             check=True, timeout=180)
         subprocess.run(
@@ -40,6 +41,7 @@ class GalleryTests(unittest.TestCase):
     def test_native_app_consent_search_editing_and_input(self):
         with tempfile.TemporaryDirectory(prefix="xj380-gallery-app-") as temporary:
             directory = Path(temporary)
+            prepare_native_text_headers(directory)
             for name in ("permission_types.h", "file_access.h", "xpermissions.h", "ime_utf8.h", "xime.h"):
                 (directory / name).write_bytes((ROOT / "user/xapi/include" / name).read_bytes())
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
@@ -59,6 +61,7 @@ using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
 using HDLE = uint64_t;
+#include "native_text_host_api.h"
 using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 struct XWINDOW { UINT32 width, height; char *title; unsigned char sets; };
 struct XCOLORA { unsigned char Red, Green, Blue, Alpha; };

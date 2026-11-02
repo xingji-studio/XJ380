@@ -56,7 +56,13 @@ void rect(int left, int top, int right, int bottom, UINT32 color)
 void button(int left, int top, int right, int bottom, const char *value, bool enabled = true)
 {
     rect(left, top, right, bottom, enabled ? blue : gray);
-    xtext_draw_mono_row(window_handle, left + 12, top, bottom - top, (char *)value, white);
+    const XTextMetrics metrics = xtext_metrics(XTEXT_FONT_MONO, 10, value);
+    const int label_width = metrics.ink_right - metrics.ink_left;
+    const int x = left + (right - left + 1 - label_width) / 2;
+    const XTextStyle style = xtext_style(XTEXT_FONT_MONO, 10, XTEXT_ANCHOR_REFERENCE);
+    const XTextRect clip = {left, top, right - left + 1, bottom - top + 1};
+    xapi_DrawTextEx(window_handle, x, xtext_reference_y(top, clip.height, XTEXT_FONT_MONO, 10),
+                   value, &style, white, &clip);
 }
 
 void set_notice(const char *value)

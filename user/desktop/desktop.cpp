@@ -4,6 +4,7 @@
 #include <krlibc.h>
 #include <unistd.h>
 #include <xj380_i18n.h>
+#include <ime_utf8.h>
 
 static const char *DEFAULT_DESKTOP_BACKGROUND = "/system/resources/image/background2.png";
 static const char *FALLBACK_DESKTOP_BACKGROUND = "/system/resources/image/background3.png";
@@ -497,11 +498,36 @@ static int icon_image_x(int index)
 
 static void draw_centered_icon_text(const char *text, int index)
 {
-    int text_width = (int)xapi_CalcTextWidth((char *)text, 11);
-    int x = icon_x(index) + ICON_CELL_W / 2 - text_width / 2;
+    const XTextStyle style = {XTEXT_FONT_UI, 11, XTEXT_SIZE_NATIVE, XTEXT_ANCHOR_REFERENCE,
+                              XTEXT_REFERENCE_AUTO, 0};
+    XTextMetrics metrics = {};
+    if (xapi_GetTextMetrics(&style, text, &metrics) < 0) return;
+    const int available = ICON_CELL_W - 4;
+    char fitted[256];
+    if (metrics.ink_right - metrics.ink_left > available)
+    {
+        size_t length = strlen(text);
+        if (length > sizeof(fitted) - 4) length = sizeof(fitted) - 4;
+        while (length && ((unsigned char)text[length] & 0xc0) == 0x80) --length;
+        memcpy(fitted, text, length);
+        while (true)
+        {
+            memcpy(fitted + length, "...", 4);
+            if (xapi_GetTextMetrics(&style, fitted, &metrics) < 0) return;
+            if (metrics.ink_right - metrics.ink_left <= available) break;
+            if (!length) return;
+            length = ime_utf8_previous(fitted, length);
+        }
+        text = fitted;
+    }
+    const int text_width = metrics.ink_right - metrics.ink_left;
+    int x = icon_x(index) + (ICON_CELL_W - text_width) / 2;
     int y = icon_y(index) + ICON_SIZE + 1;
-    xapi_DrawTextTop(g_desktop_handle, x, y + 1, (char *)text, 11, 0x000000ff);
-    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)text, 11, 0xffffffff);
+    // Keep the shadow and label inside their own icon cell, including at the
+    // screen edges. The calibrated reference y and icon layout stay unchanged.
+    const XTextRect clip = {icon_x(index) + 2, icon_y(index), available, ICON_CELL_H};
+    xapi_DrawTextEx(g_desktop_handle, x, y + 1, text, &style, 0x000000ff, &clip);
+    xapi_DrawTextEx(g_desktop_handle, x, y, text, &style, 0xffffffff, &clip);
 }
 
 static void draw_desktop_icon(const char *label, const char *icon_path, int index)

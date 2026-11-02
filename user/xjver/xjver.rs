@@ -7,6 +7,9 @@ use core::panic::PanicInfo;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
 
+#[path = "../rust_text.rs"]
+mod rust_text;
+
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
 
@@ -146,24 +149,42 @@ fn draw_info(handle: Hdl) {
     copy_system_version(&mut system_version);
     copy_kernel_version(&mut kernel_version);
 
+    // The localized label column has a measured width. A fixed x=252 made
+    // English "System Type" touch the value even though the Chinese label fit.
+    let kernel_label = tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr());
+    let system_label = tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr());
+    let kernel_metrics = rust_text::metrics(0, 11, kernel_label);
+    let system_metrics = rust_text::metrics(0, 11, system_label);
+    let label_width = (kernel_metrics.ink_right - kernel_metrics.ink_left)
+        .max(system_metrics.ink_right - system_metrics.ink_left);
+    let value_x = 252.max(170 + label_width + 16);
+
+    let product_name = tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr());
+    let mut product_size = 22;
+    while product_size > 16 {
+        let measured = rust_text::metrics(0, product_size, product_name);
+        if measured.ink_right - measured.ink_left <= 486 - 168 { break; }
+        product_size -= 1;
+    }
+
     unsafe {
         xapi_DrawTextTop(
             handle,
             168,
             98,
-            tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr()),
-            22,
+            product_name,
+            product_size,
             COLOR_TEXT,
         );
         xapi_DrawTextTop(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
 
         xapi_DrawRect(handle, 168, 172, 476, 173, COLOR_LINE, true);
-        xapi_DrawTextTop(handle, 170, 194, tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr()), 11, COLOR_MUTED);
-        xapi_DrawTextTop(handle, 252, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
-        xapi_DrawTextTop(handle, 170, 222, tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr()), 11, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 170, 194, kernel_label, 11, COLOR_MUTED);
+        xapi_DrawTextTop(handle, value_x, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
+        xapi_DrawTextTop(handle, 170, 222, system_label, 11, COLOR_MUTED);
         xapi_DrawTextTop(
             handle,
-            252,
+            value_x,
             222,
             tr_cstr(c"x64 操作系统，基于 x86_64 处理器".as_ptr(), c"x64 OS, x86_64 processor".as_ptr()),
             11,

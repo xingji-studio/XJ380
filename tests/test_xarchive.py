@@ -16,6 +16,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "user/xarchive"
@@ -604,16 +605,21 @@ class XArchiveTests(unittest.TestCase):
 
     def test_gui_navigation_selection_dialogs_rendering_and_input_queue(self):
         tmp = self.root
+        prepare_native_text_headers(tmp)
+        (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
         messages = (ROOT / "user/xapi/include/libsys.h").read_text()
         gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
         keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
         (tmp / "x3api.h").write_text(r'''
 #pragma once
 #include <cstdint>
+#include "file_access.h"
+extern "C" int xj380_ensure_file_access(const char *, uint64_t);
 using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
 using HDLE = uint64_t;
+#include "native_text_host_api.h"
 using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 struct XWINDOW { UINT32 width, height; char *title; unsigned char sets; };
 #define XWIN_NORMAL 0
@@ -640,6 +646,7 @@ void xapi_DeleteTextInputBox(UINT64);
         (tmp / "xj380_i18n.h").write_text('#pragma once\n#define XJ380_LANGUAGE_EN_US 1\ninline int xj380_read_language() { return 0; }\n')
         binary = tmp / "gui-test"
         subprocess.run([self.compiler, *self.flags, "-pthread", "-I", str(tmp),
+                        "-I", str(ROOT / "user/include"),
                         str(ROOT / "tests/xarchive_gui_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
                         "-o", str(binary)], check=True, timeout=120)

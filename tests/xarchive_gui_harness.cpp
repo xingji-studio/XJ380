@@ -8,10 +8,13 @@
 #define main xarchive_app_entry
 #include "../user/xarchive/xarchive.cpp"
 #undef main
+#include "native_text_host_adapter.h"
 
 static std::string dialog_path, input_text;
 static UINT64 now = 1000000000ULL;
 static unsigned draws, refreshes, boxes;
+
+extern "C" int xj380_ensure_file_access(const char *, uint64_t) { return 0; }
 
 void xapi_CreateWindow(HDLE *handle, XWINDOW *) { *handle = 1; }
 void xapi_CloseWindow(HDLE) {}

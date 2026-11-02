@@ -1,5 +1,10 @@
 # Text positioning verification
 
+The subsequent application rectangle audit is recorded in
+[`TEXT_LAYOUT_AUDIT.md`](TEXT_LAYOUT_AUDIT.md). It corrects residual caller-side
+offsets found by reviewing real QEMU application pages after the initial font
+migration; the initial application captures below are not the final layout audit.
+
 The text change adds a versioned measurement/drawing syscall, reference-character calibration for native UI labels, and measured CSS font metrics for the browser. Existing native size units remain supported; browser CSS sizes use em pixels.
 
 ## Focused automated checks

@@ -6,6 +6,10 @@
 
 #define CLOCK_WIDTH 720
 #define CLOCK_HEIGHT 520
+#define CLOCK_HEADER_HEIGHT 62
+#define ALARM_TAB_LEFT 120
+#define ALARM_TAB_RIGHT 216
+#define STOPWATCH_TAB_RIGHT 322
 #define MAX_ALARMS 8
 #define MAX_LAPS 5
 #define EVENT_CAPACITY 64
@@ -385,7 +389,7 @@ static bool inside(int x, int y, int x1, int y1, int x2, int y2)
 static void draw_button(int x1, int y1, int x2, int y2, const char *label, UINT32 color)
 {
     xapi_DrawRect(g_window, x1, y1, x2, y2, color, true);
-    xtext_draw_mono_row(g_window, x1 + 8, y1, y2 - y1, (char *)label, 0xffffffff);
+    xtext_draw_mono_rect(g_window, x1, y1, x2 - x1 + 1, y2 - y1 + 1, label, 0xffffffff);
 }
 
 static void draw_panel(int x1, int y1, int x2, int y2)
@@ -399,14 +403,16 @@ static void draw_panel(int x1, int y1, int x2, int y2)
 
 static void render_header()
 {
-    xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 62, COLOR_HEADER, true);
-    xapi_DrawMonoTextTop(g_window, 24, 24, tr("闹钟", "Clock"), 0xffffffff);
-    xapi_DrawMonoTextTop(g_window, 132, 24, tr("闹钟", "Alarms"), g_tab == 0 ? 0x8bd4ffff : 0xc0ccd8ff);
-    xapi_DrawMonoTextTop(g_window, 232, 24, tr("秒表", "Stopwatch"), g_tab == 1 ? 0x8bd4ffff : 0xc0ccd8ff);
-    if (g_tab == 0)
-        xapi_DrawRect(g_window, 124, 55, 202, 58, g_tab == 0 ? COLOR_PRIMARY : COLOR_HEADER, true);
-    else
-        xapi_DrawRect(g_window, 224, 55, 306, 58, COLOR_PRIMARY, true);
+    xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, CLOCK_HEADER_HEIGHT - 1, COLOR_HEADER, true);
+    xtext_draw_mono_row(g_window, 24, 0, CLOCK_HEADER_HEIGHT, tr("闹钟", "Clock"), 0xffffffff);
+    xtext_draw_mono_rect(g_window, ALARM_TAB_LEFT, 0, ALARM_TAB_RIGHT - ALARM_TAB_LEFT,
+                          CLOCK_HEADER_HEIGHT, tr("闹钟", "Alarms"), g_tab == 0 ? 0x8bd4ffff : 0xc0ccd8ff);
+    xtext_draw_mono_rect(g_window, ALARM_TAB_RIGHT, 0, STOPWATCH_TAB_RIGHT - ALARM_TAB_RIGHT,
+                          CLOCK_HEADER_HEIGHT, tr("秒表", "Stopwatch"), g_tab == 1 ? 0x8bd4ffff : 0xc0ccd8ff);
+    int underline_left = g_tab == 0 ? ALARM_TAB_LEFT : ALARM_TAB_RIGHT;
+    int underline_right = g_tab == 0 ? ALARM_TAB_RIGHT : STOPWATCH_TAB_RIGHT;
+    xapi_DrawRect(g_window, underline_left + 4, CLOCK_HEADER_HEIGHT - 7,
+                  underline_right - 4, CLOCK_HEADER_HEIGHT - 4, COLOR_PRIMARY, true);
     if (g_alarm_ringing)
     {
         char label[48];
@@ -453,23 +459,24 @@ static void render_alarm_tab()
     xapi_GetTimeX(&tm);
     char current[8];
     format_hhmm(current, tm.tm_hour, tm.tm_min);
-    xapi_DrawTextTop(g_window, 30, 78, current, 38, COLOR_TEXT);
+    xtext_draw_ui_row(g_window, 30, 62, 74, current, 38, COLOR_TEXT);
     char now_info[96];
     snprintf(now_info, sizeof(now_info), "%s  %02d:%02d:%02d", tr("当前时间", "Current time"),
              tm.tm_hour, tm.tm_min, tm.tm_sec);
-    xapi_DrawMonoTextTop(g_window, 170, 101, now_info, COLOR_MUTED);
+    int info_x = 30 + xtext_metrics(XTEXT_FONT_UI, 38, current).advance_x + 16;
+    xtext_draw_mono_row(g_window, info_x, 62, 74, now_info, COLOR_MUTED);
 
     draw_panel(22, 136, 294, 480);
     xapi_DrawMonoTextTop(g_window, 40, 154,
                     g_edit_index >= 0 ? tr("修改闹钟", "Edit alarm") : tr("新建闹钟", "New alarm"), COLOR_TEXT);
     char edit_time[8];
     format_hhmm(edit_time, g_edit_hour, g_edit_minute);
-    xapi_DrawTextTop(g_window, 88, 184, edit_time, 34, COLOR_PRIMARY);
+    xapi_DrawTextInRect(g_window, 34, 180, 248, 44, edit_time, 34, COLOR_PRIMARY);
     draw_button(35, 232, 88, 260, "-H", COLOR_PRIMARY);
     draw_button(96, 232, 149, 260, "+H", COLOR_PRIMARY);
     draw_button(168, 232, 221, 260, "-M", COLOR_PRIMARY);
     draw_button(229, 232, 282, 260, "+M", COLOR_PRIMARY);
-    xapi_DrawMonoTextTop(g_window, 40, 279, tr("重复日期（不选表示仅一次）", "Repeat days (none = once)"), COLOR_MUTED);
+    xtext_draw_mono_row(g_window, 40, 260, 40, tr("重复日期（不选表示仅一次）", "Repeat days (none = once)"), COLOR_MUTED);
     for (int day = 0; day < 7; ++day)
     {
         int x = 34 + day * 36;
@@ -496,10 +503,14 @@ static void render_alarm_tab()
         if (g_alarm_ringing) xapi_DrawRect(g_window, 320, y, 688, y + 32, (i & 1) ? 0xfff7f4ff : 0xffefebff, true);
         char time_text[8];
         format_hhmm(time_text, g_alarms[i].hour, g_alarms[i].minute);
-        xapi_DrawTextTop(g_window, 328, y + 2, time_text, 20, COLOR_TEXT);
+        xtext_draw_ui_row(g_window, 328, y, 32, time_text, 20, COLOR_TEXT);
         char repeat[56];
         repeat_description(g_alarms[i].repeat_mask, repeat, sizeof(repeat));
-        xapi_DrawMonoTextTop(g_window, 394, y + 9, repeat, COLOR_MUTED);
+        XTextStyle repeat_style = xtext_style(XTEXT_FONT_MONO, 10, XTEXT_ANCHOR_REFERENCE);
+        int repeat_x = 328 + xtext_metrics(XTEXT_FONT_UI, 20, time_text).advance_x + 12;
+        XTextRect repeat_clip = {repeat_x, y, 520 - repeat_x, 32};
+        xapi_DrawTextEx(g_window, repeat_x, xtext_reference_y(y, 32, XTEXT_FONT_MONO, 10),
+                        repeat, &repeat_style, COLOR_MUTED, &repeat_clip);
         draw_button(528, y + 4, 600, y + 28, g_alarms[i].enabled ? tr("开", "On") : tr("关", "Off"),
                     g_alarms[i].enabled ? COLOR_SUCCESS : COLOR_MUTED);
         draw_button(610, y + 4, 686, y + 28, tr("删除", "Delete"), COLOR_DANGER);
@@ -522,9 +533,10 @@ static void render_stopwatch_tab()
     draw_panel(22, 78, 698, 480);
     char elapsed[48];
     format_elapsed(elapsed, sizeof(elapsed), stopwatch_ms());
-    xapi_DrawTextTop(g_window, 150, 118, elapsed, 42, COLOR_TEXT);
-    xapi_DrawMonoTextTop(g_window, 313, 183, g_stopwatch_running ? tr("正在计时", "Running") : tr("已暂停", "Paused"),
-                    g_stopwatch_running ? COLOR_SUCCESS : COLOR_MUTED);
+    xapi_DrawTextInRect(g_window, 42, 96, 636, 82, elapsed, 42, COLOR_TEXT);
+    xtext_draw_mono_rect(g_window, 42, 178, 636, 34,
+                          g_stopwatch_running ? tr("正在计时", "Running") : tr("已暂停", "Paused"),
+                          g_stopwatch_running ? COLOR_SUCCESS : COLOR_MUTED);
 
     draw_button(80, 224, 220, 262, g_stopwatch_running ? tr("暂停", "Pause") : tr("开始", "Start"), COLOR_PRIMARY);
     draw_button(290, 224, 430, 262, tr("计圈", "Lap"), COLOR_SUCCESS);
@@ -551,7 +563,7 @@ static void render()
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     render_header();
     if (g_tab == 0) render_alarm_tab(); else render_stopwatch_tab();
-    xapi_DrawMonoTextTop(g_window, 24, (UINT32)g_height - 22, g_status, COLOR_MUTED);
+    xtext_draw_mono_row(g_window, 24, 480, (int)g_height - 480, g_status, COLOR_MUTED);
     xapi_RefreshWindow(g_window);
     __atomic_store_n(&g_need_redraw, 0, __ATOMIC_RELEASE);
 }
@@ -640,8 +652,8 @@ static void add_lap()
 
 static void process_click(int x, int y)
 {
-    if (inside(x, y, 120, 0, 216, 62)) { g_tab = 0; redraw(); return; }
-    if (inside(x, y, 216, 0, 322, 62)) { g_tab = 1; redraw(); return; }
+    if (inside(x, y, ALARM_TAB_LEFT, 0, ALARM_TAB_RIGHT, CLOCK_HEADER_HEIGHT)) { g_tab = 0; redraw(); return; }
+    if (inside(x, y, ALARM_TAB_RIGHT, 0, STOPWATCH_TAB_RIGHT, CLOCK_HEADER_HEIGHT)) { g_tab = 1; redraw(); return; }
     if (g_alarm_ringing && inside(x, y, 560, 10, 700, 55)) { dismiss_alarm(); return; }
 
     if (g_tab == 0)
