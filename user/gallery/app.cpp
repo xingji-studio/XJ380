@@ -1,6 +1,6 @@
 #include "app.h"
-#include "../space-paint/image_io.h"
-#include "../space-paint/tools.h"
+#include "../photon/image_io.h"
+#include "../photon/tools.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <ime_utf8.h>
@@ -10,7 +10,7 @@
 
 namespace gallery {
 
-using namespace spacepaint;
+using namespace photon;
 
 static int album_access(void *context, unsigned access)
 {

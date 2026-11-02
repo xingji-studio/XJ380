@@ -10,14 +10,14 @@
 #include <unistd.h>
 
 // Include the real callback and queue as well as testing the GUI controller.
-#define main space_paint_application_entry
-#include "../user/space-paint/main.cpp"
+#define main photon_application_entry
+#include "../user/photon/main.cpp"
 #undef main
 
-namespace spacepaint {
+namespace photon {
 extern const Pixel PALETTE[24];
 }
-using namespace spacepaint;
+using namespace photon;
 static int                screen_width = 1024, screen_height = 720, uploads = 0, loads = 0, dialogs = 0;
 static UINT32             image_width = 20, image_height = 12;
 static bool               decode_ok = true, flood_dialog_queue = false;
@@ -320,7 +320,7 @@ static void dialog_and_save_tests(const std::string &directory)
     stroke(app, {4, 4}, {18, 18});
     dialog_path.clear();
     assert(!app.save(false) && app.history.dirty());
-    assert(dialog_initial_path[0] == '/' && dialog_initial_path.find("/SpacePaint.png") != std::string::npos);
+    assert(dialog_initial_path[0] == '/' && dialog_initial_path.find("/Photon.png") != std::string::npos);
     dialog_path        = directory + "/saved.png";
     permission_denied = true;
     auto refused_canvas = pixels(app.canvas);
@@ -443,5 +443,5 @@ int main(int argc, char **argv)
     drawing_selection_tests();
     dialog_and_save_tests(argv[1]);
     loading_rendering_and_input_tests();
-    puts("SpacePaint GUI gestures/dialogs/render bounds/queue recovery checks passed");
+    puts("Photon GUI gestures/dialogs/render bounds/queue recovery checks passed");
 }

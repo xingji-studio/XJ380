@@ -8,7 +8,7 @@
 #include <xj380_i18n.h>
 #include <xpermissions.h>
 
-namespace spacepaint {
+namespace photon {
 
 App::App()
     : window(0), tool(BRUSH), style(OUTLINE), primary(rgba(24, 34, 50)), secondary(rgba(255, 255, 255)), brush_size(4),
@@ -50,7 +50,7 @@ void App::update_title()
 {
     if (!window) return;
     char title[576];
-    snprintf(title, sizeof(title), "%s%s - SpacePaint", path[0] ? path : tr("未命名", "Untitled"),
+    snprintf(title, sizeof(title), "%s%s - Photon", path[0] ? path : tr("未命名", "Untitled"),
              history.dirty() ? " *" : "");
     xapi_SetWindowTitle(window, title);
 }
@@ -132,11 +132,11 @@ static void default_image_path(char *output, size_t capacity)
     snprintf(directory, sizeof(directory), "/users/%s/desktop", user.name[0] ? user.name : "Root");
     struct stat st;
     if (stat(directory, &st) == 0 && S_ISDIR(st.st_mode))
-        snprintf(output, capacity, "%s/SpacePaint.png", directory);
+        snprintf(output, capacity, "%s/Photon.png", directory);
     else if (stat("/users", &st) == 0 && S_ISDIR(st.st_mode))
-        snprintf(output, capacity, "/users/SpacePaint.png");
+        snprintf(output, capacity, "/users/Photon.png");
     else
-        snprintf(output, capacity, "/SpacePaint.png");
+        snprintf(output, capacity, "/Photon.png");
 }
 
 bool App::load(const char *filename)
@@ -1074,4 +1074,4 @@ void App::render()
     dirty_region                               = {0, 0, 0, 0};
 }
 
-} // namespace spacepaint
+} // namespace photon

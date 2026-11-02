@@ -1,7 +1,7 @@
 #include "app.h"
 #include "image_io.h"
 
-namespace spacepaint {
+namespace photon {
 
 struct Message
 {
@@ -58,24 +58,24 @@ static void process_messages(App &app)
     }
 }
 
-} // namespace spacepaint
+} // namespace photon
 
 extern "C" int main(int argc, char *argv[], char *envp[])
 {
     (void)envp;
-    spacepaint::App app;
+    photon::App app;
     if (!app.initialize()) return 1;
-    XWINDOW window       = {1024, 720, (char *)"SpacePaint", XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE};
+    XWINDOW window       = {1024, 720, (char *)"Photon", XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE};
     UINT32  screen_width = 0, screen_height = 0;
     // A metadata-only query returns dimensions without capturing any pixels.
     if (xapi_CaptureScreen(NULL, 0, &screen_width, &screen_height) == 0 && screen_width >= 320 && screen_height >= 240)
     {
-        window.width  = spacepaint::minimum(1024, (int)screen_width - 100);
-        window.height = spacepaint::minimum(720, (int)screen_height - 170);
+        window.width  = photon::minimum(1024, (int)screen_width - 100);
+        window.height = photon::minimum(720, (int)screen_height - 170);
     }
     xapi_CreateWindow(&app.window, &window);
     if (!app.window) return 1;
-    xapi_SetIcon(app.window, (char *)"/system/resources/icon/space-paint.png");
+    xapi_SetIcon(app.window, (char *)"/system/resources/icon/photon.png");
     UINT64 width = 0, height = 0;
     xapi_GetWindowSize(app.window, &width, &height);
     if (width && height)
@@ -85,7 +85,7 @@ extern "C" int main(int argc, char *argv[], char *envp[])
     }
     app.layout();
     app.view.fit(app.canvas);
-    SetMsgPrcor(app.window, spacepaint::receive_message);
+    SetMsgPrcor(app.window, photon::receive_message);
     xapi_ClipboardAttach(app.window, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_RGBA8));
     // Numeric/hexadecimal dialogs need physical keys, not an IME composition.
     XImeContext context = {};
@@ -95,12 +95,12 @@ extern "C" int main(int argc, char *argv[], char *envp[])
     context.control     = 1;
     xapi_ImeSetContext(&context);
     const char *filename = argc > 1 && argv ? argv[1] : argc == 1 && argv ? argv[0] : NULL;
-    if (filename && filename[0] && !spacepaint::has_extension(filename, ".elf")) app.load(filename);
+    if (filename && filename[0] && !photon::has_extension(filename, ".elf")) app.load(filename);
     app.update_title();
     app.invalidate_all();
     while (app.running)
     {
-        spacepaint::process_messages(app);
+        photon::process_messages(app);
         if (app.running) app.render();
         xapi_Sleep(12);
     }

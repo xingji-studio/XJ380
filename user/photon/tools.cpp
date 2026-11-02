@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-namespace spacepaint {
+namespace photon {
 
 static void stamp(Canvas &canvas, Point point, Pixel color, int size)
 {
@@ -226,4 +226,4 @@ bool transform_image(Canvas &canvas, Transform transform)
     return true;
 }
 
-} // namespace spacepaint
+} // namespace photon

@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-namespace spacepaint {
+namespace photon {
 
 extern const Pixel PALETTE[24] = {0xff000000, 0xff808080, 0xffc0c0c0, 0xffffffff, 0xff3636e0, 0xff286cff,
                                   0xff28b4ff, 0xff50e2ff, 0xff38ac28, 0xff91cf38, 0xffdedb22, 0xffdbb034,
@@ -485,7 +485,7 @@ void draw_ui(App &app)
     fill(app, {0, 0, app.width, app.height}, BG);
     fill(app, {0, 0, app.width, maximum(0, app.view.area.y - 8)}, PANEL);
     fill(app, {0, 29, app.width, 1}, BORDER);
-    if (app.width > 460) text(app, app.width - 126, 7, "SpacePaint", ACCENT, 16, 120);
+    if (app.width > 460) text(app, app.width - 126, 7, "Photon", ACCENT, 16, 120);
     for (int i = 0; i < app.control_count; ++i)
     {
         const Control &item = app.controls[i];
@@ -573,7 +573,7 @@ void draw_overlays(App &app)
         fill(app, box, BG);
         outline(app, box, BORDER);
         fill(app, {box.x, box.y, box.w, 3}, ACCENT);
-        const char *title = "SpacePaint";
+        const char *title = "Photon";
         switch (app.modal)
         {
         case MODAL_UNSAVED: title = app.tr("保存修改？", "Save changes?"); break;
@@ -582,7 +582,7 @@ void draw_overlays(App &app)
         case MODAL_CANVAS_SIZE: title = app.tr("调整画布尺寸", "Canvas size"); break;
         case MODAL_IMAGE_SIZE: title = app.tr("缩放图像", "Resize image"); break;
         case MODAL_COLOR: title = app.tr("自定义颜色", "Custom color"); break;
-        case MODAL_ABOUT: title = "SpacePaint"; break;
+        case MODAL_ABOUT: title = "Photon"; break;
         default: break;
         }
         text(app, box.x + 20, box.y + 22, title, ACCENT, 18, box.w - 40);
@@ -670,4 +670,4 @@ int hit_control(const App &app, int x, int y)
     return CMD_NONE;
 }
 
-} // namespace spacepaint
+} // namespace photon

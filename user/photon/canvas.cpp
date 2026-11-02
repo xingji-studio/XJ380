@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-namespace spacepaint {
+namespace photon {
 
 Rect intersect(Rect a, Rect b)
 {
@@ -154,4 +154,4 @@ void Viewport::fit(const Canvas &canvas)
     constrain(canvas);
 }
 
-} // namespace spacepaint
+} // namespace photon

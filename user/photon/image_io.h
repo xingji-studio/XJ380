@@ -2,7 +2,7 @@
 
 #include "canvas.h"
 
-namespace spacepaint {
+namespace photon {
 
 enum IoResult
 {
@@ -22,4 +22,4 @@ IoResult encode_image(const Canvas &canvas, bool bmp, unsigned char **bytes, siz
 // recovery_path identifies a retained original if replacement rollback fails.
 IoResult save_image(const Canvas &canvas, const char *path, char *recovery_path, size_t recovery_capacity);
 
-} // namespace spacepaint
+} // namespace photon

@@ -113,7 +113,7 @@ website clipboard API.
   selection. Paste preserves UTF-8 and normalizes CRLF to LF.
 - Browser integration covers its URL and Find input fields, including selection
   replacement. Web-page selection is a separate rendering-engine feature.
-- SpacePaint publishes selected RGBA pixels and imports snapshot data as one
+- Photon publishes selected RGBA pixels and imports snapshot data as one
   normal undoable edit. Its private canvas is a working buffer, not the source
   used for a later paste. Screenshots also publish selected pixels before the
   screenshot process exits.
@@ -145,13 +145,13 @@ allocation/user-copy faults, immutable snapshots, cross-process ticket ownership
 revocation, move exclusion, concurrent publishers/readers, invalid formats and
 UTF-8, input capacity, selection and protected controls. The routing test runs
 the actual shortcut router and verifies terminal Ctrl+C and repeat suppression.
-Existing screenshot and SpacePaint harnesses cover the new image exchange.
+Existing screenshot and Photon harnesses cover the new image exchange.
 
-Run the root Ninja build, the clipboard/text-control/screenshot/SpacePaint tests,
+Run the root Ninja build, the clipboard/text-control/screenshot/Photon tests,
 then boot through the GUI login in QEMU. `tests/clipboard_runtime_probe.cpp` is a
 manual GUI probe to link with the ordinary XAPI runtime, stage in a disposable
 image, and launch after login. Click its window once to start with a focused
 receiver. It reports `[clipboard-runtime]` results on serial
 for publisher exit, queued messages, frozen data, ownership, revocation, native
 selection replacement and failed-paste preservation. Follow with real mouse/
-keyboard copy and paste across native controls, Texter and SpacePaint instances.
+keyboard copy and paste across native controls, Texter and Photon instances.

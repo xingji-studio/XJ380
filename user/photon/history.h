@@ -2,7 +2,7 @@
 
 #include "canvas.h"
 
-namespace spacepaint {
+namespace photon {
 
 class History {
   public:
@@ -62,4 +62,4 @@ class History {
     History &operator=(const History &);
 };
 
-} // namespace spacepaint
+} // namespace photon

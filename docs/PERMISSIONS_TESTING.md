@@ -78,7 +78,7 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 | --- | --- | --- |
 | texter | 选中文件及保存目标 | 按路径申请 NV、CS 或 SR/SW；拒绝打开保留原文档，拒绝保存保留未保存标志及磁盘原文件。 |
 | picturer | 选中图片、同目录列表、共享图标 | 打开及上一张/下一张先授权，再释放旧图片；拒绝保留原图片。只有 SR 时可读指定图片，SV 负责系统目录列表。 |
-| space-paint | 图片输入、输出及同目录临时文件 | 先授权再打开或保存；拒绝保留画布、历史和未保存标志。原有临时文件/替换恢复逻辑继续处理存储错误。 |
+| photon | 图片输入、输出及同目录临时文件 | 先授权再打开或保存；拒绝保留画布、历史和未保存标志。原有临时文件/替换恢复逻辑继续处理存储错误。 |
 | xarchive（GUI/CLI） | 归档输入、源目录、输出及解压目录 | GUI 明确操作先申请，底层 SDK 检查递归中的真实路径；拒绝显示错误，不发布未完成的归档。递归提取遇到中途错误时可能保留已完成的输出，不能把错误报告成全部成功。 |
 | alarmclock | `/users/<当前用户>/alarmclock.dat`、音频设备 | 用户数据需要 NV，播放沿用音频服务校验；读取未获准时不以空列表覆盖旧闹钟；编辑/删除/切换前重试授权，保存失败回滚列表，秒表仍可使用。 |
 | snippingtool | 当前用户桌面及截图文件 | 输出需要 NV；拒绝后提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
@@ -121,7 +121,7 @@ python3 -m unittest discover -s tests -p test_permissions.py
 python3 -m unittest discover -s tests -p test_settings_reads.py
 python3 -m unittest discover -s tests -p test_permission_clients.py
 python3 -m unittest discover -s tests -p test_picturer.py
-python3 -m unittest discover -s tests -p test_space_paint.py
+python3 -m unittest discover -s tests -p test_photon.py
 python3 -m unittest discover -s tests -p test_fmanager_refresh.py
 python3 -m unittest discover -s tests -p test_process_launch.py
 python3 -m unittest discover -s tests -p test_image_layout.py

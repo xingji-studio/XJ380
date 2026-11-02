@@ -2,7 +2,7 @@
 
 #include "canvas.h"
 
-namespace spacepaint {
+namespace photon {
 
 enum Tool
 {
@@ -42,4 +42,4 @@ void  paste_region(Canvas &target, const Canvas &source, int x, int y);
 bool  resize_image(Canvas &canvas, int width, int height, bool scale, Pixel background);
 bool  transform_image(Canvas &canvas, Transform transform);
 
-} // namespace spacepaint
+} // namespace photon

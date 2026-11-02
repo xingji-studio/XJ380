@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-namespace spacepaint {
+namespace photon {
 
 // Pixels use the XAPI RGBA byte layout on x86_64, independently of UI colors.
 typedef uint32_t Pixel;
@@ -92,4 +92,4 @@ struct Viewport
     void  fit(const Canvas &canvas);
 };
 
-} // namespace spacepaint
+} // namespace photon

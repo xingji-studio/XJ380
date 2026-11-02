@@ -38,7 +38,7 @@ static void verify(unsigned expected)
     static const char *assets[] = {
         "/system/resources/icon/terminal.png", "/system/resources/icon/folder.png",
         "/system/resources/icon/calc.png", "/system/resources/icon/picviewer.png",
-        "/system/resources/icon/texter.png", "/system/resources/icon/space-paint.png",
+        "/system/resources/icon/texter.png", "/system/resources/icon/photon.png",
         "/system/resources/icon/xjver.png", "/system/resources/xj380.png",
         "/system/resources/image/background2.png", "/system/resources/image/fm_bg.png",
         "/system/resources/theme/skyglass/top.png", "/system/resources/foxland/peek.png",

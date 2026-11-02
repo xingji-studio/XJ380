@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace spacepaint {
+namespace photon {
 
 bool has_extension(const char *path, const char *extension)
 {
@@ -106,7 +106,7 @@ static int unique_sibling(const char *path, const char *suffix, char *output, si
     static unsigned sequence;
     for (int attempt = 0; attempt < 32; ++attempt)
     {
-        int n = snprintf(output, capacity, "%s.spacepaint-%u-%u.%s", path, (unsigned)getpid(), ++sequence, suffix);
+        int n = snprintf(output, capacity, "%s.photon-%u-%u.%s", path, (unsigned)getpid(), ++sequence, suffix);
         if (n < 0 || (size_t)n >= capacity)
         {
             errno = ENAMETOOLONG;
@@ -194,4 +194,4 @@ IoResult save_image(const Canvas &canvas, const char *path, char *recovery_path,
     return IO_OK;
 }
 
-} // namespace spacepaint
+} // namespace photon

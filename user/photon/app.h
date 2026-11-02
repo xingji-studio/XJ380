@@ -6,7 +6,7 @@
 #include <x3api.h>
 #include <xclipboard.h>
 
-namespace spacepaint {
+namespace photon {
 
 enum Command
 {
@@ -158,4 +158,4 @@ void        draw_canvas(App &app, Rect region);
 int         hit_control(const App &app, int x, int y);
 const char *tool_name(const App &app, Tool tool);
 
-} // namespace spacepaint
+} // namespace photon

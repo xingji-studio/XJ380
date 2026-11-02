@@ -68,13 +68,13 @@ fit (`0`) and actual pixels (`1`). Left/Right switch within the current results.
 Images that fail to load remain navigable. Use Back or Escape to return.
 
 Rotate, horizontal flip, and drag-to-select Crop are implemented in-process
-using SpacePaint's existing rasterizer. Apply crop commits the selection.
-Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) retain SpacePaint's bounded transactional history.
+using Photon's existing rasterizer. Apply crop commits the selection.
+Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) retain Photon's bounded transactional history.
 Save copy (`Ctrl+S`) writes a new PNG and never overwrites the original.
 Navigating away from unsaved edits asks to save a copy, discard, or cancel.
 
 The native window-frame close button currently terminates the process without
-a cancellable close notification, as with SpacePaint. Save edits before using
+a cancellable close notification, as with Photon. Save edits before using
 that button; the in-application navigation prompt cannot intercept it.
 
 ## Resource and storage bounds
@@ -107,7 +107,7 @@ their `origin` record. Directory renaming holds an exclusive hidden
 `.gallery-reserve-*.lock` marker until publication; other Gallery mutations
 respect that reservation. Failed cleanup reports retained markers for recovery.
 
-Gallery links unchanged repository-vendored LodePNG through SpacePaint's
+Gallery links unchanged repository-vendored LodePNG through Photon's
 encoder wrapper. Its license is staged under `/system/licenses/gallery/`.
 
 ## Validation

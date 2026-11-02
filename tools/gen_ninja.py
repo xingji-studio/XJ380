@@ -718,26 +718,26 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "alarmclock", ["alarmclock/alarmclock.cpp"], "alarmclock", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "calendar", ["calendar/calendar.cpp"], "calendar", core_objs, liballoc, common_implicit))
-    space_paint_sources = [
-        "space-paint/main.cpp", "space-paint/app.cpp", "space-paint/ui.cpp",
-        "space-paint/canvas.cpp", "space-paint/tools.cpp", "space-paint/history.cpp",
-        "space-paint/image_io.cpp", "space-paint/png_codec.cpp",
+    photon_sources = [
+        "photon/main.cpp", "photon/app.cpp", "photon/ui.cpp",
+        "photon/canvas.cpp", "photon/tools.cpp", "photon/history.cpp",
+        "photon/image_io.cpp", "photon/png_codec.cpp",
     ]
     targets.append(grouped_cpp_app(
-        n, "space-paint", space_paint_sources, "space-paint", core_objs, liballoc, common_implicit,
-        extra_implicit=headers("user/space-paint") + [
+        n, "photon", photon_sources, "photon", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/photon") + [
             ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
             ROOT / "third_party/litehtml/containers/test/lodepng.h",
         ],
     ))
     gallery_sources = [
         "gallery/main.cpp", "gallery/app.cpp", "gallery/ui.cpp", "gallery/library.cpp",
-        "space-paint/canvas.cpp", "space-paint/tools.cpp", "space-paint/history.cpp",
-        "space-paint/image_io.cpp", "space-paint/png_codec.cpp",
+        "photon/canvas.cpp", "photon/tools.cpp", "photon/history.cpp",
+        "photon/image_io.cpp", "photon/png_codec.cpp",
     ]
     targets.append(grouped_cpp_app(
         n, "gallery", gallery_sources, "gallery", core_objs, liballoc, common_implicit,
-        extra_implicit=headers("user/gallery", "user/space-paint", "user/picturer") + [
+        extra_implicit=headers("user/gallery", "user/photon", "user/picturer") + [
             ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
             ROOT / "third_party/litehtml/containers/test/lodepng.h",
         ],

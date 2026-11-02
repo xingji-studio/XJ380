@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-namespace spacepaint {
+namespace photon {
 
 static const size_t   HISTORY_BUDGET = 64ULL * 1024 * 1024;
 static const unsigned HISTORY_LIMIT  = 128;
@@ -191,4 +191,4 @@ bool History::redo(Canvas &canvas)
     return true;
 }
 
-} // namespace spacepaint
+} // namespace photon

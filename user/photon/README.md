@@ -1,6 +1,6 @@
-# SpacePaint
+# Photon
 
-SpacePaint is a native XAPI bitmap editor for XJ380. Source and app-specific
+Photon is a native XAPI bitmap editor for XJ380. Source and app-specific
 resources live in this directory. Each process owns one document; multiple
 instances can run independently.
 
@@ -8,12 +8,12 @@ instances can run independently.
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja out/space-paint.elf out/launcher.elf
+ninja -f build.ninja out/photon.elf out/launcher.elf
 ninja -f build.ninja vdisk
 ```
 
-The image contains `/apps/builtin/space-paint/space-paint.elf` and
-`/system/resources/icon/space-paint.png`. Search for `SpacePaint`, `paint`, `draw`, `huitu`,
+The image contains `/apps/builtin/photon/photon.elf` and
+`/system/resources/icon/photon.png`. Search for `Photon`, `paint`, `draw`, `huitu`,
 or `huatu` in the launcher. The app accepts an optional image path using both
 normal `argv[1]` and the legacy XAPI single-argument convention. The existing
 image viewer remains the default image-opening application.
@@ -97,21 +97,21 @@ saving across power loss.
 `png_codec.*` compiles the repository's existing, unchanged LodePNG source with
 its C++ wrappers, disk API, decoder and ancillary chunks disabled. File I/O uses
 XAPI's POSIX descriptors. LodePNG copyright and license are in
-`assets/LICENSE.LodePNG` and are staged under `/system/licenses/space-paint/`.
+`assets/LICENSE.LodePNG` and are staged under `/system/licenses/photon/`.
 
 ## Current platform limits
 
 Use **File > Exit** to receive the unsaved-change prompt. The native window
 frame's close button currently destroys a window and its last task directly;
-XAPI has no cancellable close notification. SpacePaint does not change that
-kernel/window-manager behavior. The system clipboard transfers RGBA selections between SpacePaint instances and
+XAPI has no cancellable close notification. Photon does not change that
+kernel/window-manager behavior. The system clipboard transfers RGBA selections between Photon instances and
 the screenshot tool through MSG_PASTE snapshots. Text rendering into the image,
 IME text editing and freeform selections are reserved for later work.
 
 ## Verification
 
 ```sh
-python3 -m unittest discover -s tests -p test_space_paint.py -v
+python3 -m unittest discover -s tests -p test_photon.py -v
 ```
 
 The host harnesses execute the actual rasterizer, history, viewport, codecs,
@@ -123,7 +123,7 @@ GUI tests use a small XAPI substitute to check event ordering, captured releases
 modal dialogs, selection movement, resize and bounded display uploads. This
 complements the freestanding ELF build; it does not replace an OS runtime test.
 
-For a QEMU check, launch SpacePaint from the launcher and exercise a fast brush
+For a QEMU check, launch Photon from the launcher and exercise a fast brush
 stroke across an edge, secondary-color drawing, shape cancellation, fill, an
 overlapping selection move and undo, PNG/BMP save/reopen, zoom/pan, a window
 resize during a drag, unsaved File > Exit and two simultaneous instances.
