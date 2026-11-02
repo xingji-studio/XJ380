@@ -1,4 +1,5 @@
-#include "../xapi/include/x3api.h"
+#include "browser_platform.h"
+#include <cstdio>
 
 extern "C" void __real_free(void *ptr);
 extern "C" void __real_abort(void);

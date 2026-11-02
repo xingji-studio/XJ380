@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -35,6 +37,12 @@
 
 static XImeContext last_form_ime {};
 extern "C" unsigned long long xapi_UserLogin(char *username, char *password);
+extern "C" std::uint64_t enter_syscall(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                      std::uint64_t, std::uint64_t, std::uint64_t);
+extern "C" std::uintptr_t __stack_chk_guard;
+// Exact public prototype from third_party/mbedtls-src/include/mbedtls/sha256.h.
+// The production browser link already supplies this implementation.
+extern "C" int mbedtls_sha256(const unsigned char *, std::size_t, unsigned char *, int);
 extern "C" int xapi_browser_heap_stats(xapi_heap::Statistics *) __attribute__((weak));
 extern "C" XImeResult __real_xapi_ImeSetContext(const XImeContext *context);
 extern "C" XImeResult __wrap_xapi_ImeSetContext(const XImeContext *context)
@@ -65,6 +73,39 @@ namespace
 {
 unsigned int failures;
 const std::string query = "星际工作室 +&";
+void check(const char *name, bool ok);
+
+struct ProbeTlsPod
+{
+    unsigned long long first, second;
+};
+alignas(64) thread_local volatile ProbeTlsPod probe_tls_initialized {0x584a544c53505242ULL, 0x123456789abcdef0ULL};
+alignas(64) thread_local volatile ProbeTlsPod probe_tls_zero {};
+
+void native_tls_probe()
+{
+    // Volatile POD reads test the final probe ELF's actual .tdata/.tbss image,
+    // rather than letting the compiler substitute the initializer constants.
+    unsigned long long self = 0, guard = 0;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(self));
+    __asm__ volatile("movq %%fs:0x28, %0" : "=r"(guard));
+    // SYS_ARCH_PRCTL / ARCH_GET_FS, matching the production startup's wrapper.
+    const auto actual_fs = enter_syscall(158, 0x1003, 0, 0, 0, 0, 0);
+    const auto data = reinterpret_cast<std::uintptr_t>(&probe_tls_initialized);
+    const auto zero = reinterpret_cast<std::uintptr_t>(&probe_tls_zero);
+    char message[400];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS TLS data=%llx zero=%llx FS=%llx self=%llx guard=%llx initialized=%llx,%llx tbss=%llx,%llx\n",
+                  static_cast<unsigned long long>(data), static_cast<unsigned long long>(zero),
+                  static_cast<unsigned long long>(actual_fs), self, guard, probe_tls_initialized.first,
+                  probe_tls_initialized.second, probe_tls_zero.first, probe_tls_zero.second);
+    xapi_OutputSerial(message);
+    const bool okay = probe_tls_initialized.first == 0x584a544c53505242ULL &&
+        probe_tls_initialized.second == 0x123456789abcdef0ULL && !probe_tls_zero.first && !probe_tls_zero.second &&
+        data % 64 == 0 && zero % 64 == 0 && self == actual_fs && self && guard == __stack_chk_guard &&
+        data < self && zero < self && self - data < 1024 * 1024 && self - zero < 1024 * 1024;
+    check("native-tls-initialized-zero-alignment-self-and-stack-guard", okay);
+}
 
 void sample_heap(BrowserApp &app, const char *stage, bool force = false)
 {
@@ -228,6 +269,13 @@ bool click_element(BrowserApp &app, const litehtml::element::ptr &control, const
                   control->get_tagName(), actual && actual->get_tagName() ? actual->get_tagName() : "none", bool(hit),
                   shorten_url_for_log(control->get_attr("href", "")).c_str());
     xapi_OutputSerial(hit_message);
+    const auto actual_box = actual ? actual->get_placement() : litehtml::position();
+    std::snprintf(hit_message, sizeof(hit_message),
+                  "BROWSER_FORMS CLICK_TARGET actual-id=%.48s class=%.80s box=%d,%d,%d,%d href=%s\n",
+                  actual ? actual->get_attr("id", "") : "", actual ? actual->get_attr("class", "") : "",
+                  static_cast<int>(actual_box.x), static_cast<int>(actual_box.y), static_cast<int>(actual_box.width),
+                  static_cast<int>(actual_box.height), actual ? shorten_url_for_log(actual->get_attr("href", "")).c_str() : "");
+    xapi_OutputSerial(hit_message);
     if (!hit) { check("test-click-hit-intended-native-element", false); return false; }
     if (before_click_snapshot) snapshot(app, before_click_snapshot);
     app.enqueue_message(MSG_LBUTTON, x, y);
@@ -265,6 +313,61 @@ void select_all(BrowserApp &app)
     app.enqueue_message(MSG_KEYUP, 0, BROWSER_KEY_SHIFT);
     app.drain_messages();
 }
+
+#ifdef BROWSER_FORMS_LIVE_MODULES
+bool modules_wait(BrowserApp &app, const char *phase, const std::function<bool()> &ready,
+                  unsigned long long budget = 15000)
+{
+    const auto started = browser_http_now_ms();
+    do
+    {
+        tick(app);
+        if (ready()) return true;
+    } while (browser_http_now_ms() - started < budget);
+    char message[320];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS MODULES wait-timeout phase=%s url=%s\n", phase,
+                  shorten_url_for_log(app.current_url_).c_str());
+    xapi_OutputSerial(message);
+    return false;
+}
+
+void local_module_probe(BrowserApp &app)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES FIXTURE begin\n"));
+    load(app, origin() + "/modules/");
+    const bool ready = modules_wait(app, "fixture-entry", [&] {
+        return text(app, "#module-ready") == "ES module ready:true:0:0:1";
+    });
+    check("module-native-static-import-reexport-and-strict-scope", ready);
+    snapshot(app, "modules-fixture");
+    if (ready)
+    {
+        // The actual native button invokes its original module listener. That
+        // listener waits for a real dynamic stylesheet before importing twice.
+        const auto original_document = app.document_;
+        const auto original_runtime = app.script_runtime_.get();
+        const auto original_serial = app.document_serial_;
+        const bool clicked = click(app, "#module-open");
+        const bool dynamic = clicked && modules_wait(app, "fixture-dynamic", [&] {
+            return text(app, "#module-result") == "Dynamic module:1:1:1:true:1";
+        });
+        check("module-native-click-dynamic-import-live-binding-and-cache", dynamic);
+        const auto card = element(app, "#module-card");
+        const auto box = card ? card->get_placement() : litehtml::position();
+        const auto *css = app.find_cached_resource(origin() + "/modules/route.css");
+        const bool stylesheet = css && css->ok && css->status_code == 200 && card &&
+            box.width >= 319 && box.width <= 321 && box.height >= 47 && box.height <= 49;
+        check("module-native-dynamic-stylesheet-applied-before-load", stylesheet);
+        const bool same_document = original_document == app.document_ && original_runtime == app.script_runtime_.get() &&
+            original_serial == app.document_serial_ && app.current_url_ == origin() + "/modules/";
+        check("module-native-dynamic-import-preserves-document", same_document);
+        snapshot(app, "modules-fixture-route");
+        if (dynamic && stylesheet && same_document)
+            xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES fixture-complete\n"));
+    }
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES FIXTURE end\n"));
+}
+#endif
 
 void edit_and_paste(BrowserApp &app)
 {
@@ -982,6 +1085,439 @@ void xingji_body_probe(BrowserApp &app)
 }
 
 #ifdef BROWSER_FORMS_LIVE_GRID
+void xingji_asset_diagnostics(BrowserApp &app, const char *phase);
+#endif
+
+#ifdef BROWSER_FORMS_LIVE_MODULES
+bool modules_check(const char *name, bool okay)
+{
+    char message[320];
+    std::snprintf(message, sizeof(message), "BROWSER_FORMS MODULES check-%s %s\n", okay ? "pass" : "fail", name);
+    xapi_OutputSerial(message);
+    return okay;
+}
+
+// These expressions only inspect the site's own framework and focus state.
+// All events and navigation below come from the native window-message path.
+bool modules_vue_readonly(BrowserApp &app, const char *route, bool focused_menu = false)
+{
+    if (!app.script_runtime_) return false;
+    std::string assertion =
+        "(()=>{const app=document.getElementById('app');const vue=app&&app.__vue_app__;"
+        "const router=vue&&vue.config.globalProperties.$router;"
+        "if(!router||router.currentRoute.value.path!=='" + std::string(route) +
+        "')throw new Error('native read-only probe: original Vue router is not ready');";
+    if (focused_menu)
+        assertion += "if(document.activeElement!==document.querySelector('.site-nav__toggle'))"
+                     "throw new Error('native read-only probe: menu focus was not restored');";
+    assertion += "})()";
+    return app.script_runtime_->evaluate(assertion, "<native-read-only-module-observation>");
+}
+
+std::map<std::string, std::string> modules_site_links(BrowserApp &app)
+{
+    std::map<std::string, std::string> result;
+    std::vector<litehtml::element::ptr> pending;
+    if (app.document_ && app.document_->root()) pending.push_back(app.document_->root());
+    while (!pending.empty())
+    {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (current->get_tagName() && std::strcmp(current->get_tagName(), "link") == 0)
+        {
+            const std::string rel = lower_copy(current->get_attr("rel", ""));
+            const auto url = app.resolve_url(current->get_attr("href", ""), app.base_url_);
+            if (browser_same_origin(app.current_url_, url) &&
+                (rel == "stylesheet" || rel == "modulepreload")) result[url] = rel;
+        }
+        pending.insert(pending.end(), current->children().begin(), current->children().end());
+    }
+    return result;
+}
+
+void modules_identity(BrowserApp &app, const char *phase, const litehtml::document::ptr &original_document,
+                      const BrowserScriptRuntime *original_runtime, unsigned original_serial)
+{
+    char message[640];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS MODULES identity phase=%s same-document=%u same-runtime=%u serial=%u original-serial=%u history-index=%d history-size=%u url=%s\n",
+                  phase, original_document == app.document_, original_runtime == app.script_runtime_.get(),
+                  app.document_serial_, original_serial, app.history_index_, static_cast<unsigned>(app.history_.size()),
+                  shorten_url_for_log(app.current_url_).c_str());
+    xapi_OutputSerial(message);
+}
+
+void modules_menu_observation(BrowserApp &app, const char *phase)
+{
+    const auto button = element(app, ".site-nav__toggle"), menu = element(app, "#site-mobile-menu");
+    const auto button_box = button ? native_border_box(button) : litehtml::position();
+    const auto menu_box = menu ? native_border_box(menu) : litehtml::position();
+    char message[640];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS MODULES menu phase=%s expanded=%s button-visible=%u button100=%d,%d,%d,%d menu-visible=%u menu100=%d,%d,%d,%d style=%s\n",
+                  phase, button ? button->get_attr("aria-expanded", "missing") : "missing", button && browser_form_visible(button),
+                  css_hundredths(button_box.x), css_hundredths(button_box.y), css_hundredths(button_box.width),
+                  css_hundredths(button_box.height), menu && browser_form_visible(menu), css_hundredths(menu_box.x),
+                  css_hundredths(menu_box.y), css_hundredths(menu_box.width), css_hundredths(menu_box.height),
+                  menu ? menu->get_attr("style", "") : "missing");
+    xapi_OutputSerial(message);
+}
+
+bool modules_new_route_resources(BrowserApp &app, const std::map<std::string, std::string> &before)
+{
+    xingji_asset_diagnostics(app, "route");
+    unsigned scripts = 0, styles = 0;
+    bool okay = true;
+    for (const auto &link : modules_site_links(app))
+    {
+        if (before.count(link.first)) continue;
+        const auto *response = app.find_cached_resource(link.first);
+        const bool fetched = response && response->ok && response->status_code >= 200 && response->status_code < 300;
+        const auto mime = response ? lower_copy(trim_copy(response->content_type.substr(0,
+            response->content_type.find(';')))) : std::string();
+        const bool valid = fetched && (link.second == "stylesheet" ? mime == "text/css" : browser_module_mime(mime));
+        okay = okay && valid;
+        if (valid && link.second == "stylesheet") ++styles;
+        if (valid && link.second == "modulepreload") ++scripts;
+        char message[640];
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS MODULES route-resource rel=%s fetched=%u valid-mime=%u status=%d bytes=%u url=%s\n",
+                      link.second.c_str(), fetched, valid, response ? response->status_code : 0,
+                      response ? static_cast<unsigned>(response->body.size()) : 0,
+                      shorten_url_for_log(link.first).c_str());
+        xapi_OutputSerial(message);
+    }
+    return modules_check("original-dynamic-route-modules-and-stylesheets", okay && scripts > 0 && styles > 0);
+}
+
+bool xingji_modules_probe(BrowserApp &app)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES begin\n"));
+    const bool settled = modules_wait(app, "original-entry", [&] {
+        return app.script_runtime_ && app.script_dom_ready_ && !app.load_pending_ && !app.resources_pending();
+    });
+    // Vue's original async bootstrap awaits the router before hydrating. Give
+    // the real queued jobs turns after resource completion, without injecting
+    // a bootstrap or dispatching any page event from JavaScript.
+    for (unsigned i = 0; settled && i < 16; ++i) tick(app);
+    const bool hydrated = modules_check("original-vue-app-and-router-hydrated", settled && modules_vue_readonly(app, "/"));
+    if (!hydrated) return false;
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES hydrated\n"));
+
+    const auto original_document = app.document_;
+    const auto *original_runtime = app.script_runtime_.get();
+    const auto original_serial = app.document_serial_;
+    const std::string home_url = app.current_url_;
+    const auto before_links = modules_site_links(app);
+    const auto same_document = [&] {
+        return original_document == app.document_ && original_runtime == app.script_runtime_.get() &&
+            original_serial == app.document_serial_;
+    };
+    modules_identity(app, "home", original_document, original_runtime, original_serial);
+    // The deliberately unsupported third-party analytics module can leave a
+    // native notice over the fixed site navigation. Preserve its diagnostics,
+    // then use the notice's real close button as a user would before the menu.
+    if (app.notice_visible())
+    {
+        live_resource_diagnostics(app);
+        const auto close = app.chrome_layout().banner_close;
+        app.enqueue_message(MSG_MOVE, close.x + close.w / 2, close.y + close.h / 2);
+        app.enqueue_message(MSG_LBUTTON, close.x + close.w / 2, close.y + close.h / 2);
+        app.drain_messages();
+        if (!modules_check("native-resource-notice-close-unobscures-site-navigation", !app.notice_visible())) return false;
+    }
+    app.scroll_y_ = 0;
+    app.invalidate_content();
+    app.render();
+    auto button = element(app, ".site-nav__toggle");
+    auto menu = element(app, "#site-mobile-menu");
+    const bool closed = modules_check("original-menu-initially-closed", button && menu &&
+        std::strcmp(button->get_attr("aria-expanded", ""), "false") == 0 && !browser_form_visible(menu));
+    modules_menu_observation(app, "closed");
+    snapshot(app, "xingji-modules-menu-closed");
+    if (!closed || !click_element(app, button)) return false;
+    const bool opened = modules_wait(app, "menu-open", [&] {
+        return std::strcmp(button->get_attr("aria-expanded", ""), "true") == 0 && browser_form_visible(menu) &&
+            native_border_box(menu).width > 0 && native_border_box(menu).height > 0;
+    });
+    modules_check("native-menu-click-changes-reactive-state-and-visible-layout", opened && same_document());
+    modules_menu_observation(app, "open");
+    snapshot(app, "xingji-modules-menu-open");
+    if (!opened) return false;
+
+    // 128 is the actual window-system Escape special-character code. The
+    // product translates it to DOM key=Escape/keyCode=27 before site listeners.
+    app.enqueue_message(MSG_SPCHAR, 0, 128);
+    app.drain_messages();
+    const bool escaped = modules_wait(app, "menu-escape", [&] {
+        return std::strcmp(button->get_attr("aria-expanded", ""), "false") == 0 && !browser_form_visible(menu);
+    });
+    const bool focus = escaped && modules_vue_readonly(app, "/", true);
+    modules_check("native-escape-closes-menu-and-restores-site-focus", escaped && focus && same_document());
+    modules_menu_observation(app, "escape");
+    snapshot(app, "xingji-modules-menu-escape");
+    if (!escaped || !focus || !click_element(app, button)) return false;
+    const bool reopened = modules_wait(app, "menu-reopen", [&] {
+        return std::strcmp(button->get_attr("aria-expanded", ""), "true") == 0 && browser_form_visible(menu);
+    });
+    if (!modules_check("native-menu-reopens", reopened)) return false;
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES menu-complete\n"));
+
+    // Select the page's own visible router-link. Native default full-page
+    // navigation is insufficient: the held shared_ptr prevents address reuse
+    // from disguising a replacement document as a successful SPA transition.
+    const auto about = element(app, "#site-mobile-menu a[href='/about']");
+    const std::string route_url = about ? app.resolve_url(about->get_attr("href", ""), home_url) : std::string();
+    if (!modules_check("original-visible-about-router-link", about && browser_form_visible(about)) ||
+        !click_element(app, about, "xingji-modules-original-route-control")) return false;
+    const bool route = modules_wait(app, "original-about-route", [&] {
+        return app.current_url_ == route_url && text(app, "#page-title").find("关于我们") != std::string::npos &&
+            text(app, "#history-title").find("辉煌之路") != std::string::npos && !app.load_pending_;
+    }, 120000);
+    settle(app, false);
+    modules_identity(app, "about", original_document, original_runtime, original_serial);
+    const bool route_identity = modules_check("native-router-click-preserves-document-runtime-and-serial", route && same_document());
+    const bool route_state = modules_check("original-vue-router-state-and-home-replacement", route &&
+        modules_vue_readonly(app, "/about") && !element(app, "#home-title"));
+    const bool route_resources = modules_new_route_resources(app, before_links);
+    const bool route_title = xingji_body_text(app, "#page-title", "关于我们", "xingji-modules-about-title");
+    const bool route_body = xingji_body_text(app, "#studio-history .site-copy", "在 2017 年的一个冬天",
+                                              "xingji-modules-about-body");
+    modules_check("original-route-title-and-prose-have-visible-native-layout", route_title && route_body);
+    const bool route_ok = route_identity && route_state && route_resources && route_title && route_body;
+    if (route_ok) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES route-complete\n"));
+    if (!route) return false;
+
+    const auto back = app.chrome_layout().back;
+    const bool back_enabled = modules_check("native-toolbar-back-enabled", app.command_enabled(BrowserCommand::Back));
+    if (!back_enabled) return false;
+    app.enqueue_message(MSG_MOVE, back.x + back.w / 2, back.y + back.h / 2);
+    app.enqueue_message(MSG_LBUTTON, back.x + back.w / 2, back.y + back.h / 2);
+    app.drain_messages();
+    const bool restored = modules_wait(app, "native-same-document-back", [&] {
+        return app.current_url_ == home_url && text(app, "#home-title").find("XJ380 现在开源") != std::string::npos &&
+            !element(app, "#history-title") && !app.load_pending_;
+    }, 30000);
+    settle(app, false);
+    modules_identity(app, "back", original_document, original_runtime, original_serial);
+    const bool back_identity = modules_check("native-back-restores-original-vue-home-in-same-document", restored &&
+        same_document() && modules_vue_readonly(app, "/"));
+    const bool home_body = xingji_body_text(app, "#home-title", "XJ380 现在开源", "xingji-modules-back-home");
+    if (back_identity && home_body) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES back-complete\n"));
+    const bool complete = closed && opened && escaped && focus && reopened && route_ok && back_identity && home_body;
+    if (complete) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS MODULES complete\n"));
+    return complete;
+}
+#endif
+
+#ifdef BROWSER_FORMS_LIVE_GRID
+void xingji_asset_diagnostics(BrowserApp &app, const char *phase)
+{
+    std::set<std::string> urls;
+    for (const auto &entry : app.resource_cache_)
+    {
+        const auto mime = lower_copy(entry.result.content_type);
+        if (browser_same_origin(app.current_url_, entry.url) &&
+            (mime.find("javascript") != std::string::npos || mime.find("ecmascript") != std::string::npos ||
+             mime.find("text/css") != std::string::npos)) urls.insert(entry.url);
+    }
+    if (app.document_ && app.document_->root())
+        for (const auto &node : app.document_->root()->select_all("script,link"))
+        {
+            const auto url = app.resolve_url(node->get_attr("src", node->get_attr("href", "")), app.base_url_);
+            if (browser_same_origin(app.current_url_, url)) urls.insert(url);
+        }
+    unsigned index = 0;
+    for (const auto &url : urls)
+    {
+        const auto *response = app.resource_response(url);
+        if (!response) continue;
+        unsigned char digest[32] {};
+        char hexadecimal[65] {};
+        const bool hashed = mbedtls_sha256(reinterpret_cast<const unsigned char *>(response->body.data()),
+                                           response->body.size(), digest, 0) == 0;
+        for (unsigned i = 0; hashed && i < 32; ++i) std::snprintf(hexadecimal + i * 2, 3, "%02x", digest[i]);
+        char message[400];
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS DIAG asset phase=%s index=%u status=%d mime=%.80s bytes=%llu sha256=%s",
+                      phase, index, response->status_code, response->content_type.c_str(),
+                      static_cast<unsigned long long>(response->body.size()), hashed ? hexadecimal : "unavailable");
+        log_line(message);
+        log_line("BROWSER_FORMS DIAG asset-url phase=" + std::string(phase) + " index=" +
+                     std::to_string(index++) + " url=" + url);
+    }
+}
+
+void diagnostic_length(BrowserApp &app, unsigned depth, const char *name, const litehtml::css_length &length,
+                       float percentage_base)
+{
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS DIAG length depth=%u name=%s predefined=%u predef=%d value100=%d units=%d expression=%u percentage=%u base100=%d resolved100=%d syntax=%.90s",
+                  depth, name, length.is_predefined(), length.predef(), css_hundredths(length.val()),
+                  static_cast<int>(length.units()), length.is_expression(), length.has_percentage(),
+                  css_hundredths(percentage_base), css_hundredths(length.calc_percent(percentage_base)),
+                  length.to_string().c_str());
+    log_line(message);
+}
+
+void diagnostic_tracks(BrowserApp &app, unsigned depth, const litehtml::grid_track_list &columns)
+{
+    const bool single_fr = columns.tracks.size() == 1 &&
+        columns.tracks.front().max.kind == litehtml::grid_breadth_flex &&
+        near_value(columns.tracks.front().max.factor, 1, .001f);
+    char message[400];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS DIAG columns depth=%u count=%u auto-repeat=%d single-1fr=%u",
+                  depth, static_cast<unsigned>(columns.tracks.size()), static_cast<int>(columns.auto_repeat), single_fr);
+    log_line(message);
+    for (unsigned i = 0; i < columns.tracks.size() && i < 16; ++i)
+    {
+        const auto &track = columns.tracks[i];
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS DIAG column depth=%u index=%u min-kind=%d max-kind=%d min-value100=%d min-units=%d max-value100=%d max-units=%d fr100=%d",
+                      depth, i, static_cast<int>(track.min.kind), static_cast<int>(track.max.kind),
+                      css_hundredths(track.min.value.val()), static_cast<int>(track.min.value.units()),
+                      css_hundredths(track.max.value.val()), static_cast<int>(track.max.value.units()),
+                      css_hundredths(track.max.factor));
+        log_line(message);
+    }
+}
+
+void diagnostic_intro_text(BrowserApp &app, const char *phase, const char *selector)
+{
+    const auto root = element(app, selector);
+    if (!root) return;
+    std::string full; root->get_text(full);
+    unsigned dom_text = 0, leaves = 0;
+    float maximum_line = 0;
+    std::vector<litehtml::element::ptr> nodes {root};
+    while (!nodes.empty())
+    {
+        const auto node = nodes.back(); nodes.pop_back();
+        if (node->is_text()) ++dom_text;
+        nodes.insert(nodes.end(), node->children().begin(), node->children().end());
+    }
+    std::vector<std::shared_ptr<litehtml::render_item>> renderers;
+    if (root->get_render_item()) renderers.push_back(root->get_render_item());
+    while (!renderers.empty())
+    {
+        const auto render = renderers.back(); renderers.pop_back();
+        if (render->src_el()->is_text() && render->children().empty())
+        {
+            ++leaves;
+            maximum_line = std::max(maximum_line, render->pos().width);
+        }
+        renderers.insert(renderers.end(), render->children().begin(), render->children().end());
+    }
+    const auto box = root->get_placement();
+    const auto &css = root->css();
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS DIAG intro phase=%s selector=%s class=%.70s display=%d white-space=%d width100=%d height100=%d font100=%d ch100=%d dom-text=%u render-text=%u maxline100=%d native-full100=%d bytes=%u",
+                  phase, selector, root->get_attr("class", ""), static_cast<int>(css.get_display()),
+                  static_cast<int>(css.get_white_space()), css_hundredths(box.width), css_hundredths(box.height),
+                  css_hundredths(css.get_font_size()), css_hundredths(css.get_font_metrics().ch_width), dom_text, leaves,
+                  css_hundredths(maximum_line), css_hundredths(app.container_.text_width(full.c_str(), css.get_font())),
+                  static_cast<unsigned>(full.size()));
+    log_line(message);
+}
+
+void xingji_readonly_diagnostics(BrowserApp &app, const char *phase)
+{
+    unsigned long long actual_width = 0, actual_height = 0;
+    xapi_GetWindowSize(app.window_, &actual_width, &actual_height);
+    litehtml::media_features media;
+    app.container_.get_media_features(media);
+    char message[480];
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS DIAG viewport phase=%s native=%llu,%llu app=%d,%d content=%d,%d media=%d,%d device=%d,%d scroll=%d",
+                  phase, actual_width, actual_height, app.window_width_, app.window_height_, app.content_width(),
+                  app.content_height(), static_cast<int>(media.width), static_cast<int>(media.height),
+                  static_cast<int>(media.device_width), static_cast<int>(media.device_height), app.scroll_y_);
+    log_line(message);
+    xingji_asset_diagnostics(app, phase);
+    auto highlight = element(app, ".home-studio__highlights");
+    for (auto node = highlight; node; node = node->parent())
+    {
+        unsigned depth = 0;
+        for (auto child = highlight; child && child != node; child = child->parent()) ++depth;
+        if (depth >= 16) break;
+        const auto &css = node->css();
+        const auto content = node->get_placement(), border = native_border_box(node);
+        const auto parent = node->parent();
+        const float base = parent ? parent->get_placement().width : app.content_width();
+        const auto &font = css.get_font_metrics();
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS DIAG ancestor phase=%s depth=%u tag=%s id=%.48s class=%.120s display=%d content100=%d,%d,%d,%d border100=%d,%d,%d,%d",
+                      phase, depth, node->get_tagName(), node->get_attr("id", ""), node->get_attr("class", ""),
+                      static_cast<int>(css.get_display()), css_hundredths(content.x), css_hundredths(content.y),
+                      css_hundredths(content.width), css_hundredths(content.height), css_hundredths(border.x),
+                      css_hundredths(border.y), css_hundredths(border.width), css_hundredths(border.height));
+        log_line(message);
+        diagnostic_length(app, depth, "width", css.get_width(), base);
+        diagnostic_length(app, depth, "min-width", css.get_min_width(), base);
+        diagnostic_length(app, depth, "max-width", css.get_max_width(), base);
+        diagnostic_length(app, depth, "flex-basis", css.get_flex_basis(), base);
+        const auto &margin = css.get_margins();
+        std::snprintf(message, sizeof(message),
+                      "BROWSER_FORMS DIAG metrics depth=%u font100=%d ch100=%d font-height100=%d ascent100=%d descent100=%d margin-predefined=%u,%u,%u,%u margin-predef=%d,%d,%d,%d flex-direction=%d align-items=%d align-self=%d",
+                      depth, css_hundredths(css.get_font_size()), css_hundredths(font.ch_width),
+                      css_hundredths(font.height), css_hundredths(font.ascent), css_hundredths(font.descent),
+                      margin.left.is_predefined(), margin.right.is_predefined(), margin.top.is_predefined(),
+                      margin.bottom.is_predefined(), margin.left.predef(), margin.right.predef(), margin.top.predef(),
+                      margin.bottom.predef(), static_cast<int>(css.get_flex_direction()),
+                      static_cast<int>(css.get_flex_align_items()), static_cast<int>(css.get_flex_align_self()));
+        log_line(message);
+        diagnostic_tracks(app, depth, css.get_grid_template_columns());
+    }
+    unsigned text_nodes = 0, render_text_leaves = 0;
+    float longest_native = 0, maximum_dom_box = 0, maximum_line = 0;
+    std::vector<litehtml::element::ptr> pending;
+    if (highlight) pending.push_back(highlight);
+    while (!pending.empty())
+    {
+        const auto node = pending.back(); pending.pop_back();
+        if (node->is_text())
+        {
+            ++text_nodes;
+            std::string value; node->get_text(value);
+            const auto owner = node->parent();
+            const float measured = owner ? app.container_.text_width(value.c_str(), owner->css().get_font()) : 0;
+            longest_native = std::max(longest_native, measured);
+            maximum_dom_box = std::max(maximum_dom_box, node->get_placement().width);
+            std::snprintf(message, sizeof(message),
+                          "BROWSER_FORMS DIAG text phase=%s index=%u bytes=%u native-width100=%d placement-width100=%d font100=%d sample=%.120s",
+                          phase, text_nodes, static_cast<unsigned>(value.size()), css_hundredths(measured),
+                          css_hundredths(node->get_placement().width), owner ? css_hundredths(owner->css().get_font_size()) : 0,
+                          value.c_str());
+            log_line(message);
+        }
+        pending.insert(pending.end(), node->children().begin(), node->children().end());
+    }
+    std::vector<std::shared_ptr<litehtml::render_item>> render_pending;
+    if (highlight && highlight->get_render_item()) render_pending.push_back(highlight->get_render_item());
+    while (!render_pending.empty())
+    {
+        const auto render = render_pending.back(); render_pending.pop_back();
+        if (render->src_el()->is_text() && render->children().empty())
+        {
+            ++render_text_leaves;
+            maximum_line = std::max(maximum_line, render->pos().width);
+        }
+        render_pending.insert(render_pending.end(), render->children().begin(), render->children().end());
+    }
+    std::snprintf(message, sizeof(message),
+                  "BROWSER_FORMS DIAG text-summary phase=%s dom-text-nodes=%u render-text-leaves=%u max-native-run100=%d max-dom-box100=%d max-render-line100=%d",
+                  phase, text_nodes, render_text_leaves, css_hundredths(longest_native), css_hundredths(maximum_dom_box),
+                  css_hundredths(maximum_line));
+    log_line(message);
+    diagnostic_intro_text(app, phase, ".home-studio__intro");
+    diagnostic_intro_text(app, phase, ".home-studio__description");
+    diagnostic_intro_text(app, phase, ".home-studio__intro .home-actions");
+    diagnostic_intro_text(app, phase, ".home-studio__intro .home-actions a");
+}
+
 bool grid_check(const char *name, bool ok)
 {
     char message[240];
@@ -1078,6 +1614,7 @@ bool grid_section(BrowserApp &app, const char *phase, const char *selector, cons
 
 bool xingji_grid_page(BrowserApp &app, const char *phase, int width)
 {
+    xingji_readonly_diagnostics(app, phase);
     const bool actual = grid_actual_window(app, phase, width);
     const bool narrow = width <= 640;
     const float expected_content = width - 2 * std::clamp(width * .06f, 24.f, 112.f);
@@ -1167,6 +1704,9 @@ void xingji_grid_probe(BrowserApp &wide)
         {
             load(narrow, "https://www.xingjisoft.com/", false);
             xapi_SetWindowTitle(narrow.window_, const_cast<char *>("XINGJI Grid - actual 600px"));
+#ifdef BROWSER_FORMS_LIVE_MODULES
+            xingji_modules_probe(narrow);
+#endif
             const bool body = xingji_body_text(narrow, "#home-title", "XJ380 现在开源", "xingji-grid-narrow-body");
             narrow_ok = xingji_grid_page(narrow, "narrow", 600) && body;
         }
@@ -1181,6 +1721,61 @@ void xingji_grid_probe(BrowserApp &wide)
     const bool restored = grid_actual_window(wide, "restored-wide", 1010);
     if (wide_ok && narrow_ok && restored) xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS GRID complete\n"));
 }
+
+#ifdef BROWSER_FORMS_DIAG_XINGJI
+void diagnostic_snapshot(const char *name)
+{
+    // Capture the frame already produced by the ordinary application loop.
+    // Diagnostics never force a reflow or draw to change the measured state.
+    const std::string message = "BROWSER_FORMS SNAPSHOT " + std::string(name) + "\n";
+    xapi_OutputSerial(const_cast<char *>(message.c_str()));
+    for (unsigned i = 0; i < 25; ++i) xapi_Sleep(100);
+}
+
+void xingji_diagnostic_probe(BrowserApp &wide)
+{
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS DIAG begin read-only collection; NOT milestone verification\n"));
+    bool ready = false;
+    for (unsigned attempt = 0; attempt < 60 && !ready; ++attempt)
+    {
+        ready = browser_fetch_url(origin() + "/ready").ok;
+        if (!ready) xapi_Sleep(250);
+    }
+    check("diagnostic-network-ready", ready);
+    if (!ready) return;
+    load(wide, "https://www.xingjisoft.com/", false);
+    xingji_readonly_diagnostics(wide, "diagnostic-wide");
+    diagnostic_snapshot("xingji-diagnostic-wide");
+    {
+        BrowserApp narrow;
+        struct Restore
+        {
+            BrowserApp &wide, &narrow;
+            ~Restore()
+            {
+                if (narrow.window_) xapi_CloseWindow(narrow.window_);
+                narrow.window_ = 0;
+                g_app = &wide;
+            }
+        } restore {wide, narrow};
+        grid_next_window_width = 614;
+        grid_next_window_height = BROWSER_HEIGHT;
+        narrow.initialize_window();
+        unsigned long long width = 0, height = 0;
+        xapi_GetWindowSize(narrow.window_, &width, &height);
+        narrow.enqueue_message(MSG_RESIZE, width, height);
+        narrow.drain_messages();
+        check("diagnostic-actual-narrow-window-created", width == 614 && height == BROWSER_HEIGHT);
+        if (width == 614 && height == BROWSER_HEIGHT)
+        {
+            load(narrow, "https://www.xingjisoft.com/", false);
+            xingji_readonly_diagnostics(narrow, "diagnostic-narrow");
+            diagnostic_snapshot("xingji-diagnostic-narrow");
+        }
+    }
+    xapi_OutputSerial(const_cast<char *>("BROWSER_FORMS DIAG complete\n"));
+}
+#endif
 #endif
 
 void live_probe(BrowserApp &app, bool require_svg_next = false)
@@ -1360,14 +1955,21 @@ extern "C" int browser_forms_probe(int, char **, char **)
 {
     try
     {
+        native_tls_probe();
         check("authenticate-disposable-user",
               static_cast<long long>(xapi_UserLogin(const_cast<char *>("browserprobe"),
                                                    const_cast<char *>("FormsProbe123"))) == 0);
         BrowserApp app;
         app.initialize_window();
         check("native-window-created", app.window_ != 0);
+#ifdef BROWSER_FORMS_DIAG_XINGJI
+        xingji_diagnostic_probe(app);
+#else
         local_probe(app);
         local_script_probe(app);
+#ifdef BROWSER_FORMS_LIVE_MODULES
+        local_module_probe(app);
+#endif
         native_math_probe(app);
 #ifdef BROWSER_FORMS_LIVE_CSS
         local_css_paint_probe(app);
@@ -1387,6 +1989,7 @@ extern "C" int browser_forms_probe(int, char **, char **)
         live_probe(app, true);
 #else
         live_probe(app);
+#endif
 #endif
 #endif
         g_app = nullptr;

@@ -9,7 +9,15 @@ public:
     BrowserFormElement(const litehtml::document::ptr &document, BrowserApp &app)
         : litehtml::html_tag(document), app_(app) {}
 
-    bool is_replaced() const override { return true; }
+    bool has_rich_button_content() const
+    {
+        if (std::strcmp(get_tagName(), "button") != 0) return false;
+        for (const auto &child : litehtml::element::children())
+            if (!child->is_text() && !child->is_comment()) return true;
+        return false;
+    }
+
+    bool is_replaced() const override { return !has_rich_button_content(); }
 
     void get_content_size(litehtml::size &size, litehtml::pixel_t) override
     {
@@ -35,16 +43,22 @@ public:
     {
         litehtml::html_tag::compute_styles(recursive);
         litehtml::size size;
-        get_content_size(size, 0);
-        // Native fields have independent intrinsic dimensions, unlike images.
-        if (css().get_width().is_predefined()) css_w().set_width(litehtml::css_length(size.width));
-        if (css().get_height().is_predefined()) css_w().set_height(litehtml::css_length(size.height));
+        if (!has_rich_button_content())
+        {
+            get_content_size(size, 0);
+            // Native fields have independent intrinsic dimensions, unlike images.
+            if (css().get_width().is_predefined()) css_w().set_width(litehtml::css_length(size.width));
+            if (css().get_height().is_predefined()) css_w().set_height(litehtml::css_length(size.height));
+        }
         if (lower_copy(get_attr("type", "")) == "hidden") css_w().set_display(litehtml::display_none);
     }
 
     std::shared_ptr<litehtml::render_item> create_render_item(
         const std::shared_ptr<litehtml::render_item> &parent) override
     {
+        // Icon/composite buttons lay out their real descendants. Their native
+        // activation still uses the same form model and ancestor hit lookup.
+        if (has_rich_button_content()) return litehtml::html_tag::create_render_item(parent);
         auto item = std::make_shared<litehtml::render_item_image>(shared_from_this());
         item->parent(parent);
         return item;
@@ -54,6 +68,7 @@ public:
               const litehtml::position *clip, const std::shared_ptr<litehtml::render_item> &item) override
     {
         litehtml::html_tag::draw(hdc, x, y, clip, item);
+        if (has_rich_button_content()) return;
         auto position = item->pos();
         position.x += x;
         position.y += y;
@@ -66,6 +81,7 @@ static const std::string &browser_master_css()
     static const std::string css = std::string(litehtml::master_css) +
         "input,textarea,select,button{padding:4px;border:1px solid #8793a5;background-color:white;"
         "color:#17202e;vertical-align:middle;}"
+        "button{display:inline-block;}"
         "input[type=submit],input[type=button],input[type=reset],button{background-color:#edf1f7;}";
     return css;
 }
@@ -84,7 +100,8 @@ void BrowserApp::save_history_state()
 {
     if (loading_ || history_index_ < 0 || history_index_ >= static_cast<int>(history_.size())) return;
     history_states_.resize(history_.size());
-    history_states_[history_index_] = {forms_.save_state(), scroll_y_};
+    history_states_[history_index_].forms = forms_.save_state();
+    history_states_[history_index_].scroll = scroll_y_;
 }
 
 static void browser_preserve_form_defaults(const std::vector<browser_forms::Control> &previous,

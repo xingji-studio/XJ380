@@ -344,7 +344,12 @@ static bool is_executable_script_type(const std::string &type)
     }
     return lowered.find("javascript") != std::string::npos ||
            lowered.find("ecmascript") != std::string::npos ||
-           lowered == "text/jscript";
+           lowered == "text/jscript" || lowered == "module";
+}
+
+static bool is_module_script_type(const std::string &type)
+{
+    return lower_copy(trim_copy(type)) == "module";
 }
 
 // Discovery is separate from execution so the VM observes the native DOM.
@@ -923,6 +928,8 @@ private:
     {
         std::vector<browser_forms::State> forms;
         int scroll = 0;
+        unsigned int document = 0;
+        std::string script_state = "null";
     };
     std::vector<HistoryState> history_states_;
     void save_history_state();
@@ -966,16 +973,46 @@ private:
         litehtml::element::ptr node;
         bool deferred = false, async = false;
         bool applied = false;
+        bool module = false, parser_inserted = true;
+        unsigned long long module_entry = 0;
+        std::string integrity;
+    };
+    struct ModuleTransfer
+    {
+        unsigned long long token = 0;
+        std::string url, referrer;
+    };
+    struct ScriptLink
+    {
+        litehtml::element::ptr node;
+        std::string url;
+        bool stylesheet = false;
+        unsigned long long module_entry = 0;
+    };
+    struct ScriptHistoryUpdate
+    {
+        std::string url, state;
+        bool replace = false;
     };
     BrowserResourceQueue resource_jobs_;
     std::vector<std::string> image_decode_queue_;
     std::vector<DeferredScript> deferred_scripts_;
     std::unique_ptr<BrowserScriptRuntime> script_runtime_;
     std::vector<litehtml::element::ptr> dynamic_scripts_;
+    std::vector<ModuleTransfer> module_transfers_;
+    std::vector<ScriptLink> script_links_;
+    std::vector<ScriptHistoryUpdate> script_history_updates_;
+    std::vector<std::weak_ptr<litehtml::element>> started_script_nodes_;
+    std::string script_history_base_;
+    std::string loading_history_state_ = "null";
+    int script_history_delta_ = 0;
+    bool script_history_go_pending_ = false, script_scroll_pending_ = false;
+    double script_scroll_x_ = 0, script_scroll_y_ = 0;
     litehtml::element::ptr script_submission_;
     std::string script_navigation_;
     bool script_replace_ = false, script_dom_ready_ = false, script_load_ready_ = false;
     bool processing_scripts_ = false;
+    bool module_fetch_cancelled_ = false;
     unsigned int executed_scripts_ = 0;
     std::size_t script_bytes_ = 0;
     std::string prepared_html_;
@@ -1078,6 +1115,14 @@ private:
     bool dispatch_script(const litehtml::element::ptr &target, const std::string &type,
                          const std::string &key = "", int key_code = 0);
     void execute_script(const std::string &source, const std::string &url);
+    bool start_module_script(DeferredScript &program);
+    void pump_module_requests();
+    void queue_script_link(const litehtml::element::ptr &node);
+    void pump_script_links();
+    bool update_script_history(const std::string &url, bool replace, const std::string &state);
+    void flush_script_history();
+    void flush_script_effects();
+    BrowserScriptViewport script_viewport() const;
     const BrowserFetchResult *find_cached_resource(const std::string &url) const;
     void store_cached_resource(const std::string &url, const BrowserFetchResult &result);
     const CachedImage *find_cached_image(const std::string &url) const;
@@ -1120,7 +1165,7 @@ private:
     bool command_enabled(BrowserCommand command) const;
     void execute_command(BrowserCommand command);
     void navigate_to(const std::string &url, BrowserNavReason reason = BrowserNavReason::Normal);
-    void record_history(const std::string &url, bool replace = false);
+    void record_history(const std::string &url, bool replace = false, bool force_entry = false);
     void go_history(int delta);
     void reload_current();
     void stop_loading();
@@ -1699,14 +1744,23 @@ BrowserPreparedDocument BrowserApp::prepare_document_html(const BrowserFetchResu
     deferred_scripts_.clear();
     for (const auto &script : discovered.scripts)
     {
-        if (!is_executable_script_type(script.type)) continue;
+        if (!is_executable_script_type(script.type) || (script.nomodule && !is_module_script_type(script.type))) continue;
+        if (deferred_scripts_.size() >= 128)
+        {
+            log_line("Script discovery budget exceeded");
+            break;
+        }
         DeferredScript program;
         program.base = discovered.has_base && discovered.base_begin < script.begin ? base_url_ : page_base;
         program.source = html.substr(script.content_begin, script.content_end - script.content_begin);
+        program.module = is_module_script_type(script.type);
+        program.integrity = script.integrity;
         if (!script.src.empty()) program.url = resolve_url(script.src, program.base);
-        program.async = !script.src.empty() && script.async;
-        program.deferred = !script.src.empty() && script.defer && !script.async;
-        if ((program.deferred || program.async) && !program.url.empty()) enqueue_resource(program.url, BrowserScript, 1);
+        program.async = (program.module || !script.src.empty()) && script.async;
+        program.deferred = !program.async && (program.module || (!script.src.empty() && script.defer));
+        if ((program.deferred || program.async) && !program.url.empty() &&
+            (!program.module || (program.integrity.empty() && browser_same_origin(page_base, program.url))))
+            enqueue_resource(program.url, BrowserScript, 1);
         deferred_scripts_.push_back(std::move(program));
         ++prepared.script_blocks;
     }
@@ -1993,7 +2047,9 @@ void BrowserApp::reset_resource_jobs()
 
 bool BrowserApp::resources_pending() const
 {
-    if (!dynamic_scripts_.empty() || !script_navigation_.empty() || script_submission_) return true;
+    if (!dynamic_scripts_.empty() || !module_transfers_.empty() || !script_links_.empty() ||
+        !script_navigation_.empty() || script_submission_ || script_history_go_pending_ || script_scroll_pending_) return true;
+    if (script_runtime_ && script_runtime_->module_work_pending()) return true;
     if (resource_serial_ != navigation_serial_) return false;
     if (resource_jobs_.pending() || !image_decode_queue_.empty() || rebuild_pending_) return true;
     for (const auto &script : deferred_scripts_) if (!script.applied) return true;
@@ -2336,7 +2392,7 @@ void BrowserApp::navigate_to(const std::string &url, BrowserNavReason reason)
     invalidate_header();
 }
 
-void BrowserApp::record_history(const std::string &url, bool replace)
+void BrowserApp::record_history(const std::string &url, bool replace, bool force_entry)
 {
     if (url.empty()) {
         return;
@@ -2346,11 +2402,13 @@ void BrowserApp::record_history(const std::string &url, bool replace)
     {
         history_[history_index_] = url;
         history_states_.resize(history_.size());
-        history_states_[history_index_] = HistoryState {};
+        if (!force_entry || history_states_[history_index_].document != document_serial_)
+            history_states_[history_index_] = HistoryState {};
+        history_states_[history_index_].document = document_serial_;
         current_url_ = url;
         return;
     }
-    if (history_index_ >= 0 &&
+    if (!force_entry && history_index_ >= 0 &&
         history_index_ < static_cast<int>(history_.size()) &&
         history_[history_index_] == url) {
         current_url_ = url;
@@ -2365,13 +2423,37 @@ void BrowserApp::record_history(const std::string &url, bool replace)
     history_.push_back(url);
     history_states_.resize(history_.size());
     history_index_ = static_cast<int>(history_.size()) - 1;
+    history_states_[history_index_].document = document_serial_;
     current_url_ = url;
 }
 
 void BrowserApp::go_history(int delta)
 {
-    const int next_index = history_index_ + delta;
-    if (next_index < 0 || next_index >= static_cast<int>(history_.size())) {
+    const auto next = static_cast<long long>(history_index_) + delta;
+    if (next < 0 || next >= static_cast<long long>(history_.size())) {
+        return;
+    }
+    const int next_index = static_cast<int>(next);
+    if (!loading_ && !load_pending_ && document_ && script_runtime_ && document_serial_ &&
+        next_index < static_cast<int>(history_states_.size()) &&
+        history_states_[next_index].document == document_serial_)
+    {
+        save_history_state();
+        history_index_ = next_index;
+        current_url_ = history_[next_index];
+        if (!base_url_set_) base_url_ = current_url_;
+        std::snprintf(url_input_, sizeof(url_input_), "%s", current_url_.c_str());
+        input_len_ = input_cursor_ = input_anchor_ = std::strlen(url_input_);
+        scroll_y_ = history_states_[next_index].scroll;
+        clamp_scroll();
+        {
+            BrowserScriptScope scope(processing_scripts_);
+            script_runtime_->history_changed(current_url_, history_states_[next_index].script_state);
+            pump_module_requests();
+        }
+        sync_script_document();
+        flush_script_submission();
+        invalidate_all();
         return;
     }
     pending_history_index_ = next_index;
@@ -2391,6 +2473,7 @@ void BrowserApp::stop_loading()
 {
     if (!loading_ && !load_pending_ && !active_fetches_ && !resources_pending()) return;
     cancelled_ = true;
+    module_fetch_cancelled_ = true;
     resource_jobs_.cancel();
     image_decode_queue_.clear();
     browser_http_close_idle();
@@ -3170,11 +3253,14 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         }
         break;
     case MSG_SPCHAR:
-        if (input_mode_ == BrowserInputMode::Page && focused_form_ >= 0)
+        if (script_runtime_ && (input_mode_ == BrowserInputMode::Page || input_mode_ == BrowserInputMode::None))
         {
-            const auto target = forms_.controls[focused_form_].element;
-            const int code = static_cast<char>(lData) == '\n' ? 13 : static_cast<unsigned char>(lData);
-            const std::string key = code == 13 ? "Enter" : code == 8 ? "Backspace" : code == 9 ? "Tab" : "";
+            const auto target = input_mode_ == BrowserInputMode::Page && focused_form_ >= 0 ?
+                forms_.controls[focused_form_].element : nullptr;
+            const int raw = static_cast<unsigned char>(lData);
+            const int code = raw == 128 ? 27 : static_cast<char>(lData) == '\n' ? 13 : raw;
+            const std::string key = code == 27 ? "Escape" : code == 13 ? "Enter" :
+                code == 8 ? "Backspace" : code == 9 ? "Tab" : "";
             const bool prevented = dispatch_script(target, "keydown", key, code);
             dispatch_script(target, "keyup", key, code);
             if (prevented) break;
@@ -3182,7 +3268,7 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
         if (static_cast<unsigned char>(lData) == 128) {
             if (popup_ != BrowserPopup::None) close_chrome_popup();
             else if (find_visible_) execute_command(BrowserCommand::CloseFind);
-            else stop_loading();
+            else if (loading_ || load_pending_) stop_loading();
         } else if (static_cast<char>(lData) == '\t') {
             tab_form(shift_down_ ? -1 : 1);
         } else if (input_mode_ == BrowserInputMode::None && static_cast<unsigned char>(lData) != BROWSER_KEY_F3) {
@@ -3220,6 +3306,11 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
             clamp_scroll();
             if (scroll_y_ != old_scroll) {
                 refresh_content_view();
+                if (script_runtime_ && !processing_scripts_)
+                {
+                    BrowserScriptScope scope(processing_scripts_);
+                    script_runtime_->view_changed("scroll");
+                }
             }
         }
         break;
@@ -3244,6 +3335,11 @@ void BrowserApp::handle_message(unsigned long long type, unsigned long long hDat
             text_content_height_ = static_cast<int>(text_lines_.size()) * BROWSER_TEXT_LINE_HEIGHT + 24;
         }
         clamp_scroll();
+        if (script_runtime_ && !processing_scripts_)
+        {
+            BrowserScriptScope scope(processing_scripts_);
+            script_runtime_->view_changed("resize");
+        }
         invalidate_all();
         break;
     default:
@@ -3270,6 +3366,14 @@ void BrowserApp::load_current_url()
         browser_forms::Model forms;
         std::unique_ptr<BrowserScriptRuntime> runtime;
         std::vector<litehtml::element::ptr> dynamic_scripts;
+        std::vector<ModuleTransfer> module_transfers;
+        std::vector<ScriptLink> script_links;
+        std::vector<std::weak_ptr<litehtml::element>> started_scripts;
+        std::vector<ScriptHistoryUpdate> history_updates;
+        std::string history_base, history_state;
+        int history_delta;
+        bool history_go_pending, scroll_pending, module_fetch_cancelled;
+        double scroll_x, scroll_y;
         litehtml::element::ptr script_submission;
         std::string current, base, title, text, html;
         unsigned int document_serial;
@@ -3296,7 +3400,20 @@ void BrowserApp::load_current_url()
             load_ready(owner.script_load_ready_), script_replace(owner.script_replace_),
             executed(owner.executed_scripts_), script_bytes(owner.script_bytes_),
             scroll(owner.scroll_y_), height(owner.text_content_height_), match_index(owner.find_match_index_),
-            match_count(owner.find_match_count_), old_base_set(owner.base_url_set_) {}
+            match_count(owner.find_match_count_), old_base_set(owner.base_url_set_)
+        {
+            module_transfers = std::move(owner.module_transfers_);
+            script_links = std::move(owner.script_links_);
+            started_scripts = std::move(owner.started_script_nodes_);
+            history_updates = std::move(owner.script_history_updates_);
+            history_base = std::move(owner.script_history_base_);
+            history_state = std::move(owner.loading_history_state_);
+            history_delta = owner.script_history_delta_;
+            history_go_pending = owner.script_history_go_pending_;
+            scroll_pending = owner.script_scroll_pending_;
+            scroll_x = owner.script_scroll_x_; scroll_y = owner.script_scroll_y_;
+            module_fetch_cancelled = owner.module_fetch_cancelled_;
+        }
         ~LoadScope()
         {
             app.loading_ = false;
@@ -3308,6 +3425,17 @@ void BrowserApp::load_current_url()
                 app.forms_ = std::move(forms);
                 app.script_runtime_ = std::move(runtime);
                 app.dynamic_scripts_ = std::move(dynamic_scripts);
+                app.module_transfers_ = std::move(module_transfers);
+                app.script_links_ = std::move(script_links);
+                app.started_script_nodes_ = std::move(started_scripts);
+                app.script_history_updates_ = std::move(history_updates);
+                app.script_history_base_ = std::move(history_base);
+                app.loading_history_state_ = std::move(history_state);
+                app.script_history_delta_ = history_delta;
+                app.script_history_go_pending_ = history_go_pending;
+                app.script_scroll_pending_ = scroll_pending;
+                app.script_scroll_x_ = scroll_x; app.script_scroll_y_ = scroll_y;
+                app.module_fetch_cancelled_ = module_fetch_cancelled;
                 app.script_submission_ = std::move(script_submission);
                 app.script_navigation_ = std::move(script_navigation);
                 app.script_dom_ready_ = dom_ready; app.script_load_ready_ = load_ready;
@@ -3339,6 +3467,13 @@ void BrowserApp::load_current_url()
     } load_scope {*this};
     script_navigation_.clear();
     dynamic_scripts_.clear();
+    module_transfers_.clear(); script_links_.clear(); started_script_nodes_.clear();
+    script_history_updates_.clear(); script_history_base_.clear();
+    script_history_go_pending_ = script_scroll_pending_ = false;
+    module_fetch_cancelled_ = false;
+    loading_history_state_ = reason == BrowserNavReason::History && history_target >= 0 &&
+        history_target < static_cast<int>(history_states_.size()) ?
+        history_states_[history_target].script_state : "null";
     script_dom_ready_ = script_load_ready_ = false;
     executed_scripts_ = 0;
     script_bytes_ = 0;
@@ -3526,9 +3661,13 @@ void BrowserApp::load_current_url()
         set_status(resources_pending() ? browser_tr("正在加载资源", "Loading resources") :
                    resource_failed_ ? browser_tr("部分资源失败", "Partial load") : browser_tr("已加载", "Loaded"));
         if (reason == BrowserNavReason::Normal || reason == BrowserNavReason::Replace)
-            record_history(current_url_, reason == BrowserNavReason::Replace);
+            record_history(script_history_base_.empty() ? current_url_ : script_history_base_,
+                           reason == BrowserNavReason::Replace);
         else if (reason == BrowserNavReason::History && history_target >= 0 &&
                  history_target < static_cast<int>(history_.size())) history_index_ = history_target;
+        if (history_index_ >= 0 && history_index_ < static_cast<int>(history_states_.size()))
+            history_states_[history_index_].document = document_serial_;
+        flush_script_history();
         suppress_history_record_ = false;
         pending_history_index_ = -1;
         load_scope.committed = true;
@@ -3754,7 +3893,8 @@ void BrowserApp::render_content()
             litehtml::position clip(content_x(), content_y(), content_width(), content_height());
             container_.begin_draw(clip);
             struct Scope { BrowserContainer &container; ~Scope() { container.end_draw(); } } scope {container_};
-            document_->draw(window_, content_x(), content_y() - scroll_y_, &clip);
+            // Fixed boxes share the page's screen origin, without its scroll offset.
+            document_->draw(window_, content_x(), content_y() - scroll_y_, &clip, content_x(), content_y());
             draw_find_highlights();
         }
         catch (const std::exception &error) { log_line(error.what()); set_status(browser_tr("绘制异常", "Draw exception")); }

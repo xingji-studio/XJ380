@@ -84,6 +84,22 @@ integration APIs rather than depending on private engine layouts:
   explicit item minimum widths still permit overflow. See
   [Flex cross sizing](https://www.w3.org/TR/css-flexbox-1/#cross-sizing).
 
+
+- Empty DOM Text anchors have no layout box. Composite normal/nowrap Text nodes
+  use render-only word/CJK/space tokens without changing their DOM identity or
+  child-node order. Geometry unions those token boxes, and hit testing returns
+  their real DOM parent. Preformatted/raw text retains its original semantics.
+  Per-document construction budgets limit tokens to 50,000 and input to 4 MiB;
+  an oversized node retains its complete single-leaf representation. Nested
+  builds of another document do not consume the current document's budget.
+- Inert template contents remain available to the DOM without participating in
+  rendering, resource discovery or stylesheet collection.
+- Pure 2D translate/translateX/translateY lists on absolute/fixed boxes use the
+  same resolved geometry for painting, hit testing and DOM bounds. Percentage
+  offsets use the border box. Other transform functions are unsupported; a
+  mixed unsupported list is rejected as a whole. A separate fixed paint origin
+  lets an embedder account for toolbar chrome independently of document scroll.
+
 First-party page execution and DOM bindings live in
 `user/browser/browser_js.cpp` and `browser_js_bootstrap.h`. They do not expose
 kernel pointers or OS modules to JavaScript.

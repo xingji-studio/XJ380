@@ -296,6 +296,7 @@ void document::create_node(void* gnode, elements_list& elements, bool parseTextN
 	switch (node->type)
 	{
 	case GUMBO_NODE_ELEMENT:
+	case GUMBO_NODE_TEMPLATE:
 	{
 		if(process_root)
 		{
@@ -565,8 +566,15 @@ pixel_t document::render( pixel_t max_width, render_type rt )
 	return ret;
 }
 
-void document::draw( uint_ptr hdc, pixel_t x, pixel_t y, const position* clip )
+void document::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, pixel_t fixed_x, pixel_t fixed_y)
 {
+    struct restore_origin
+    {
+        pointF& origin;
+        pointF previous;
+        ~restore_origin() { origin = previous; }
+    } restore {m_fixed_draw_origin, m_fixed_draw_origin};
+    m_fixed_draw_origin = {fixed_x, fixed_y};
 	if(m_root && m_root_render)
 	{
 		m_root->draw(hdc, x, y, clip, m_root_render);

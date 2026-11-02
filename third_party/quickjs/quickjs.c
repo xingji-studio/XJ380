@@ -373,6 +373,8 @@ struct JSRuntime {
     } u;
     JSModuleCheckSupportedImportAttributes *module_check_attrs;
     void *module_loader_opaque;
+    JSHostImportModuleFunc *host_import_module_func;
+    void *host_import_module_opaque;
     /* timestamp for internal use in module evaluation */
     int64_t module_async_evaluation_next_timestamp;
 
@@ -30794,6 +30796,31 @@ JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m)
     return JS_DupValue(ctx, obj);
 }
 
+int JS_GetModuleRequestCount(JSModuleDef *m)
+{
+    return m ? m->req_module_entries_count : 0;
+}
+
+JSAtom JS_GetModuleRequestName(JSContext *ctx, JSModuleDef *m, int index)
+{
+    if (!m || index < 0 || index >= m->req_module_entries_count)
+        return JS_ATOM_NULL;
+    return JS_DupAtom(ctx, m->req_module_entries[index].module_name);
+}
+
+JSValue JS_GetModuleRequestAttributes(JSContext *ctx, JSModuleDef *m, int index)
+{
+    if (!m || index < 0 || index >= m->req_module_entries_count)
+        return JS_ThrowRangeError(ctx, "invalid module request index");
+    return JS_DupValue(ctx, m->req_module_entries[index].attributes);
+}
+
+void JS_SetHostImportModuleFunc(JSRuntime *rt, JSHostImportModuleFunc *callback, void *opaque)
+{
+    rt->host_import_module_func = callback;
+    rt->host_import_module_opaque = opaque;
+}
+
 static JSValue js_import_meta(JSContext *ctx)
 {
     JSAtom filename;
@@ -30943,6 +30970,17 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
     filename = JS_ToCString(ctx, specifier);
     if (!filename)
         goto exception;
+
+    if (ctx->rt->host_import_module_func) {
+        int status = ctx->rt->host_import_module_func(ctx, basename, filename,
+                      resolving_funcs[0], resolving_funcs[1], attributes,
+                      ctx->rt->host_import_module_opaque);
+        JS_FreeCString(ctx, filename);
+        if (status < 0)
+            goto exception;
+        JS_FreeCString(ctx, basename);
+        return JS_UNDEFINED;
+    }
 
     JS_LoadModuleInternal(ctx, basename, filename,
                           resolving_funcs, attributes);
@@ -37172,7 +37210,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
-        if (js_resolve_module(ctx, m) < 0)
+        if (!(flags & JS_EVAL_FLAG_DEFER_MODULE_RESOLVE) && js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
@@ -37236,6 +37274,9 @@ JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
     int eval_type = eval_flags & JS_EVAL_TYPE_MASK;
     JSValue ret;
 
+    if ((eval_flags & JS_EVAL_FLAG_DEFER_MODULE_RESOLVE) &&
+        (eval_type != JS_EVAL_TYPE_MODULE || !(eval_flags & JS_EVAL_FLAG_COMPILE_ONLY)))
+        return JS_ThrowTypeError(ctx, "deferred module resolution requires module compile-only mode");
     assert(eval_type == JS_EVAL_TYPE_GLOBAL ||
            eval_type == JS_EVAL_TYPE_MODULE);
     ret = JS_EvalInternal(ctx, this_obj, input, input_len, filename,
@@ -37260,6 +37301,26 @@ int JS_ResolveModule(JSContext *ctx, JSValueConst obj)
         }
     }
     return 0;
+}
+
+int JS_InstantiateModule(JSContext *ctx, JSValueConst obj)
+{
+    JSModuleDef *m;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_MODULE) {
+        JS_ThrowTypeError(ctx, "module object expected");
+        return -1;
+    }
+    m = JS_VALUE_GET_PTR(obj);
+    if (js_resolve_module(ctx, m) < 0)
+        return -1;
+    if (js_create_module_function(ctx, m) < 0)
+        return -1;
+    return js_link_module(ctx, m);
+}
+
+int JS_IsModuleInstantiated(JSModuleDef *m)
+{
+    return m && m->status >= JS_MODULE_STATUS_LINKED;
 }
 
 /*******************************************************************/

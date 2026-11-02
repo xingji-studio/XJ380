@@ -17,6 +17,8 @@ struct BrowserHtmlScript
     std::string type, src;
     // Boolean attributes are true whenever present, even async="false".
     bool async = false, defer = false;
+    bool nomodule = false;
+    std::string integrity;
 };
 
 struct BrowserHtmlScripts
@@ -106,7 +108,10 @@ inline BrowserHtmlScripts browser_html_scripts(const std::string &html)
                                       type == nullptr ? std::string() : std::string(type->value),
                                       src == nullptr ? std::string() : std::string(src->value),
                                       gumbo_get_attribute(&element.attributes, "async") != nullptr,
-                                      gumbo_get_attribute(&element.attributes, "defer") != nullptr});
+                                      gumbo_get_attribute(&element.attributes, "defer") != nullptr,
+                                      gumbo_get_attribute(&element.attributes, "nomodule") != nullptr,
+                                      gumbo_get_attribute(&element.attributes, "integrity") == nullptr ? std::string() :
+                                          std::string(gumbo_get_attribute(&element.attributes, "integrity")->value)});
             continue;
         }
         if (html_element && element.tag == GUMBO_TAG_LINK &&

@@ -22,6 +22,9 @@ namespace litehtml
 		void				compute_styles(bool recursive) override;
 		bool				is_text() const override { return true; }
 
+		std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& parent_ri) override;
+		const string& data() const { return m_text; }
+
 		void draw(uint_ptr hdc, pixel_t x, pixel_t y, const position *clip, const std::shared_ptr<render_item> &ri) override;
 		string				dump_get_name() override;
 		std::vector<std::tuple<string, string>> dump_get_attrs() override;

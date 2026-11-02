@@ -36,6 +36,7 @@ litehtml::pixel_t litehtml::render_item::render(pixel_t x, pixel_t y, const cont
 		containing_block_size.width.value : spacing_basis.value);
 
 	m_pos.clear();
+    m_positioned_translation = {};
 	m_pos.move_to(x, y);
 
 	pixel_t content_left = content_offset_left();
@@ -274,6 +275,11 @@ void litehtml::render_item::render_positioned(render_type rt)
 
         if(process)
         {
+            // Fixed-only layout can run without a normal render pass. Undo the
+            // previous visual shift before deriving an auto static position.
+            el->m_pos.x -= el->m_positioned_translation.x;
+            el->m_pos.y -= el->m_positioned_translation.y;
+            el->m_positioned_translation = {};
 			containing_block_context containing_block_size;
             if(el_position == element_position_fixed || (is_root() && !src_el()->is_positioned()))
             {
@@ -648,6 +654,27 @@ void litehtml::render_item::render_positioned(render_type rt)
                 el->m_pos = pos;
             }
 
+            // Positioned translations affect visuals, not sibling flow. Their
+            // percentage reference is the final border box, excluding margins.
+            const auto& translation = el->css().get_positioned_translation();
+            const pixel_t reference_width = el->m_pos.width + el->m_padding.width() + el->m_borders.width();
+            const pixel_t reference_height = el->m_pos.height + el->m_padding.height() + el->m_borders.height();
+            double translate_x = 0, translate_y = 0;
+            for (std::size_t index = 0; index + 1 < translation.size(); index += 2)
+            {
+                translate_x += translation[index].calc_percent(reference_width);
+                translate_y += translation[index + 1].calc_percent(reference_height);
+            }
+            // Never publish invalid/overflowed coordinates to native painting.
+            if (translate_x == translate_x && translate_y == translate_y &&
+                translate_x >= -10000000 && translate_x <= 10000000 &&
+                translate_y >= -10000000 && translate_y <= 10000000)
+            {
+                el->m_positioned_translation = {static_cast<float>(translate_x), static_cast<float>(translate_y)};
+                el->m_pos.x += el->m_positioned_translation.x;
+                el->m_pos.y += el->m_positioned_translation.y;
+            }
+
             if(el_position == element_position_fixed)
             {
 				position fixed_pos = el->pos();
@@ -853,9 +880,10 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                     {
                         if (el->src_el()->css().get_position() == element_position_fixed)
 						{
-							// Fixed elements position is always relative to the (0,0)
-                            el->src_el()->draw(hdc, 0, 0, clip, el);
-                            el->draw_stacking_context(hdc, 0, 0, clip, true);
+							// Fixed geometry is viewport-relative; drawing has an explicit origin.
+                            const auto origin = doc->fixed_draw_origin();
+                            el->src_el()->draw(hdc, origin.x, origin.y, clip, el);
+                            el->draw_stacking_context(hdc, origin.x, origin.y, clip, true);
                         }
                         else
                         {
@@ -1088,6 +1116,11 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
 {
     if(!is_visible()) return nullptr;
 
+    auto element_target = [](element::ptr target)
+    {
+        while (target && target->is_text()) target = target->parent();
+        return target;
+    };
     element::ptr ret;
 
     std::map<int, bool> z_indexes;
@@ -1102,7 +1135,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
         if(iter->first > 0)
         {
             ret = get_child_by_point(x, y, client_x, client_y, draw_positioned, iter->first, check);
-			if(ret) return ret;
+			if(ret) return element_target(ret);
         }
     }
 
@@ -1111,18 +1144,18 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
         if(z_index.first == 0)
         {
             ret = get_child_by_point(x, y, client_x, client_y, draw_positioned, z_index.first, check);
-			if(ret) return ret;
+			if(ret) return element_target(ret);
         }
     }
 
     ret = get_child_by_point(x, y, client_x, client_y, draw_inlines, 0, check);
-    if(ret) return ret;
+    if(ret) return element_target(ret);
 
     ret = get_child_by_point(x, y, client_x, client_y, draw_floats, 0, check);
-    if(ret) return ret;
+    if(ret) return element_target(ret);
 
     ret = get_child_by_point(x, y, client_x, client_y, draw_block, 0,check);
-    if(ret) return ret;
+    if(ret) return element_target(ret);
 
 
 	for(auto iter = z_indexes.rbegin(); iter != z_indexes.rend(); ++iter)
@@ -1130,7 +1163,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
         if(iter->first < 0)
         {
             ret = get_child_by_point(x, y, client_x, client_y, draw_positioned, iter->first, check);
-			if(ret) return ret;
+			if(ret) return element_target(ret);
         }
     }
 
@@ -1155,7 +1188,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
         }
     }
 
-    return ret;
+    return element_target(ret);
 }
 
 bool litehtml::render_item::is_point_inside( pixel_t x, pixel_t y ) const

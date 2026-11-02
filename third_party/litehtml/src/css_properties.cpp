@@ -110,6 +110,8 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& 
 
 	compute_font(el, doc);
 	pixel_t font_size = get_font_size();
+	m_positioned_translation = el->get_property<length_vector>(_transform_, false, {}, offset(m_positioned_translation));
+	for (auto& term : m_positioned_translation) doc->cvt_units(term, m_font_metrics, 0);
 
 	const css_length _auto = css_length::predef_value(0);
 	const css_length none = _auto, normal = _auto;

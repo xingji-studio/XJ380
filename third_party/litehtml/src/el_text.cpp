@@ -14,6 +14,14 @@ litehtml::el_text::el_text(const char* text, const document::ptr& doc) : element
 	css_w().set_display(display_inline_text);
 }
 
+std::shared_ptr<litehtml::render_item> litehtml::el_text::create_render_item(
+    const std::shared_ptr<render_item>& parent_ri)
+{
+    // Framework fragment anchors remain real DOM Text nodes. An empty Text
+    // produces no inline box and must not become an anonymous Grid/Flex item.
+    return m_text.empty() ? nullptr : element::create_render_item(parent_ri);
+}
+
 void litehtml::el_text::get_content_size( size& sz, pixel_t /*max_width*/ )
 {
 	sz = m_size;

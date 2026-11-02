@@ -4,6 +4,7 @@
 #include "browser_events.h"
 #include "browser_parser_memory.h"
 #include <litehtml.h>
+#include <litehtml/el_text.h>
 #include <litehtml/url.h>
 #include "../include/xapi_json.h"
 #include <algorithm>
@@ -34,6 +35,7 @@ static unsigned requests;
 static bool stop_on_fetch;
 static std::map<std::string, BrowserFetchResult> routed_responses;
 static std::vector<std::string> request_urls;
+static std::vector<std::string> serial_messages;
 enum class FetchAction { None, FindNext, Supersede, Stop, Throw };
 static FetchAction fetch_action;
 static std::string action_url;
@@ -188,7 +190,7 @@ extern "C" long long xapi_BeginPaint(HDLE, unsigned, unsigned) { return 77; }
 extern "C" void xapi_CancelPaint(HDLE, HDLE) {}
 extern "C" void xapi_RefreshWindow(HDLE) {}
 extern "C" void xapi_RefreshPartWindow(HDLE, unsigned, unsigned, unsigned, unsigned) {}
-extern "C" void xapi_OutputSerial(WSTR) {}
+extern "C" void xapi_OutputSerial(WSTR message) { serial_messages.emplace_back(message); }
 extern "C" void xapi_Sleep(unsigned long long) { std::this_thread::yield(); }
 extern "C" void SetMsgPrcor(HDLE, MsgPrcor) {}
 extern "C" XImeResult xapi_ImeSetContext(const XImeContext *context) { last_ime = *context; return 0; }
@@ -530,7 +532,7 @@ static void test_progressive_resources(BrowserApp &app)
     g_app = &app;
     routed_responses.clear(); request_urls.clear();
     response_body = "<html><head><link rel='stylesheet' href='/critical.css'>"
-                    "<script type='module' src='/unsupported.js'></script>"
+                    "<script type='application/unsupported' src='/unsupported.js'></script>"
                     "<script defer src='/deferred.js' onload=\"document.body.setAttribute('data-deferred','loaded')\">"
                     "</script></head><body><p>first screen</p>"
                     "<img src='/slow-image.png' width='32' height='64'></body></html>";
@@ -1011,7 +1013,8 @@ static void test_removed_script_load_handlers()
     routed_responses[origin + "/first.js"] = fixture_response(origin + "/first.js", "text/javascript",
         "(function(){var script=document.currentScript;script.remove();script.onload=function(){"
         "document.body.setAttribute('data-first-load','done');this.onload=null;"
-        "this.src='/second.js';document.body.appendChild(this)}})();");
+        "this.src='/never.js';document.body.appendChild(this);"
+        "var next=document.createElement('script');next.src='/second.js';document.body.appendChild(next)}})();");
     routed_responses[origin + "/second.js"] = fixture_response(origin + "/second.js", "text/javascript",
         "(function(){var script=document.currentScript;script.remove();script.onload=function(){"
         "document.body.setAttribute('data-second-load','done')}})();");
@@ -1022,6 +1025,8 @@ static void test_removed_script_load_handlers()
     assert(std::string(body->get_attr("data-second-load", "")) == "done");
     assert(std::count(request_urls.begin(), request_urls.end(), origin + "/first.js") == 1);
     assert(std::count(request_urls.begin(), request_urls.end(), origin + "/second.js") == 1);
+    // An already started script stays inert when it is moved or its src changes.
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/never.js") == 0);
     assert(app.dynamic_scripts_.empty() && app.script_load_ready_);
 }
 
@@ -1272,6 +1277,114 @@ static void test_gradient_compositing()
     app.container_.end_draw();
 }
 
+static void test_module_loader_and_history()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    g_app = &app;
+    routed_responses.clear(); request_urls.clear();
+    const std::string origin = "https://esm.test";
+    serial_messages.clear();
+    response_body = "<!doctype html><html><head>"
+        "<script nomodule>document.body.setAttribute('data-old','wrong')</script>"
+        "<script type='module' src='/main.js'></script>"
+        "<script type='module'>await new Promise(r=>document.addEventListener('DOMContentLoaded',r,{once:true}));"
+        "document.body.setAttribute('data-tla','done')</script></head><body>"
+        "<a id='route' href='/about'>Open route</a><p id='view'>Home</p><div style='height:1200px'></div>"
+        "</body></html>";
+    routed_responses[origin + "/main.js"] = fixture_response(origin + "/main.js", "text/javascript", R"JS(
+        import {suffix} from './dep.js';
+        export const shared = 'Shared';
+        globalThis.entryRuns=(globalThis.entryRuns||0)+1;
+        history.replaceState({page:'home'},'',location.href);
+        document.getElementById('route').addEventListener('click',async event=>{
+            event.preventDefault();
+            const link=document.createElement('link');link.rel='stylesheet';link.href='/route.css';
+            const loaded=new Promise((resolve,reject)=>{link.onload=resolve;link.onerror=reject});
+            document.head.appendChild(link);await loaded;
+            const page=await import('./route.js');
+            history.pushState({page:'about'},'','/about');
+            document.getElementById('view').textContent=page.title+suffix;
+            scrollTo({top:100});
+        });
+        addEventListener('popstate',event=>{
+            document.getElementById('view').textContent=event.state.page==='home'?'Home':'About';
+        });
+        addEventListener('resize',()=>document.body.setAttribute('data-width',innerWidth));
+    )JS");
+    routed_responses[origin + "/dep.js"] = fixture_response(origin + "/dep.js", "application/javascript",
+        "globalThis.depRuns=(globalThis.depRuns||0)+1;export const suffix=' page';");
+    routed_responses[origin + "/route.js"] = fixture_response(origin + "/route.js", "text/javascript",
+        "import {shared} from './main.js';export const title=shared+' route';");
+    routed_responses[origin + "/route.css"] = fixture_response(origin + "/route.css", "text/css", "#view{color:red}");
+    app.navigate_to(origin + "/home");
+    app.load_current_url();
+    assert(app.script_runtime_->evaluate("if(typeof entryRuns!=='undefined')throw Error('module ran before deferred phase')"));
+    settle_resources(app);
+    const auto document = app.document_;
+    auto *runtime = app.script_runtime_.get();
+    const auto serial = app.document_serial_;
+    assert(std::string(document->root()->select_one("body")->get_attr("data-tla", "")) == "done");
+    assert(!document->root()->select_one("body")->get_attr("data-old"));
+    assert(runtime->evaluate("if(entryRuns!==1||depRuns!==1)throw Error('module singleton')"));
+    const auto target = document->root()->select_one("#route")->get_placement();
+    app.process_pointer_click(app.content_x() + target.x + 5, app.content_y() + target.y + 5);
+    assert(!app.load_pending_ && app.resources_pending());
+    settle_resources(app);
+    if (app.current_url_ != origin + "/about" || app.load_pending_)
+    {
+        std::fprintf(stderr, "Module route URL=%s error=%s body=%s\n", app.current_url_.c_str(),
+                     runtime->last_error().c_str(), app.page_text_.c_str());
+        for (const auto &message : serial_messages) std::fputs(message.c_str(), stderr);
+    }
+    assert(app.current_url_ == origin + "/about" && !app.load_pending_);
+    assert(app.document_ == document && app.script_runtime_.get() == runtime && app.document_serial_ == serial);
+    assert(app.page_text_.find("Shared route page") != std::string::npos);
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/main.js") == 1);
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/route.js") == 1);
+    assert(std::count(request_urls.begin(), request_urls.end(), origin + "/route.css") == 1);
+    assert(document->root()->select_one("#view")->css().get_color().red == 255);
+    assert(app.scroll_y_ == 100);
+    app.go_history(-1);
+    settle_resources(app);
+    assert(app.current_url_ == origin + "/home" && app.document_ == document && !app.load_pending_);
+    assert(app.page_text_.find("Home") != std::string::npos);
+    app.go_history(1);
+    settle_resources(app);
+    assert(app.current_url_ == origin + "/about" && app.script_runtime_.get() == runtime);
+    app.handle_message(MSG_RESIZE, 614, 720);
+    assert(std::string(document->root()->select_one("body")->get_attr("data-width", "")) == "600");
+    g_app = nullptr;
+}
+
+static void test_module_fetch_policy()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear(); request_urls.clear();
+    const std::string origin = "https://esm-policy.test";
+    response_body = "<!doctype html><html><head>"
+        "<script type='module' src='https://other.test/no.js' "
+        "onerror=\"document.body.setAttribute('data-cross','blocked')\"></script>"
+        "<script type='module' src='/integrity.js' integrity='unsupported' "
+        "onerror=\"document.body.setAttribute('data-integrity','blocked')\"></script>"
+        "<script type='module' src='/wrong-mime.js' "
+        "onerror=\"document.body.setAttribute('data-mime','blocked')\"></script>"
+        "<script type='module' src='/good.js'></script></head><body></body></html>";
+    routed_responses[origin + "/wrong-mime.js"] = fixture_response(origin + "/wrong-mime.js", "text/plain",
+        "document.body.setAttribute('data-unsafe','wrong')");
+    routed_responses[origin + "/good.js"] = fixture_response(origin + "/good.js", "text/javascript",
+        "document.body.setAttribute('data-good','done')");
+    app.navigate_to(origin + "/"); app.load_current_url(); settle_resources(app);
+    const auto body = app.document_->root()->select_one("body");
+    assert(std::string(body->get_attr("data-cross", "")) == "blocked");
+    assert(std::string(body->get_attr("data-integrity", "")) == "blocked");
+    assert(std::string(body->get_attr("data-mime", "")) == "blocked");
+    assert(std::string(body->get_attr("data-good", "")) == "done" && !body->get_attr("data-unsafe"));
+    assert(std::find(request_urls.begin(), request_urls.end(), "https://other.test/no.js") == request_urls.end());
+    assert(std::find(request_urls.begin(), request_urls.end(), origin + "/integrity.js") == request_urls.end());
+}
+
 static void test_grid_interaction_and_resize()
 {
     BrowserApp app;
@@ -1345,6 +1458,247 @@ static void test_grid_interaction_and_resize()
     }
 }
 
+// Reenter the real tokenizer through its documented container callback. All
+// other behavior comes from BrowserContainer, including native font metrics.
+class ReentrantTextContainer final : public litehtml::document_container
+{
+    BrowserContainer &delegate_;
+
+public:
+    std::function<void()> before_split;
+
+    explicit ReentrantTextContainer(BrowserContainer &delegate) : delegate_(delegate) {}
+    litehtml::uint_ptr create_font(const litehtml::font_description &description, const litehtml::document *document,
+                                   litehtml::font_metrics *metrics) override
+    { return delegate_.create_font(description, document, metrics); }
+    void delete_font(litehtml::uint_ptr font) override { delegate_.delete_font(font); }
+    litehtml::pixel_t text_width(const char *text, litehtml::uint_ptr font) override
+    { return delegate_.text_width(text, font); }
+    void draw_text(litehtml::uint_ptr hdc, const char *text, litehtml::uint_ptr font, litehtml::web_color color,
+                   const litehtml::position &position) override
+    { delegate_.draw_text(hdc, text, font, color, position); }
+    litehtml::pixel_t pt_to_px(float points) const override { return delegate_.pt_to_px(points); }
+    litehtml::pixel_t get_default_font_size() const override { return delegate_.get_default_font_size(); }
+    const char *get_default_font_name() const override { return delegate_.get_default_font_name(); }
+    void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &marker) override
+    { delegate_.draw_list_marker(hdc, marker); }
+    void load_image(const char *source, const char *base, bool redraw) override
+    { delegate_.load_image(source, base, redraw); }
+    void get_image_size(const char *source, const char *base, litehtml::size &size) override
+    { delegate_.get_image_size(source, base, size); }
+    void draw_image(litehtml::uint_ptr hdc, const litehtml::background_layer &layer, const std::string &url,
+                    const std::string &base) override { delegate_.draw_image(hdc, layer, url, base); }
+    void draw_solid_fill(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                         const litehtml::web_color &color) override { delegate_.draw_solid_fill(hdc, layer, color); }
+    void draw_linear_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                              const litehtml::background_layer::linear_gradient &gradient) override
+    { delegate_.draw_linear_gradient(hdc, layer, gradient); }
+    void draw_radial_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                              const litehtml::background_layer::radial_gradient &gradient) override
+    { delegate_.draw_radial_gradient(hdc, layer, gradient); }
+    void draw_conic_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                             const litehtml::background_layer::conic_gradient &gradient) override
+    { delegate_.draw_conic_gradient(hdc, layer, gradient); }
+    void draw_borders(litehtml::uint_ptr hdc, const litehtml::borders &borders, const litehtml::position &position,
+                      bool root) override { delegate_.draw_borders(hdc, borders, position, root); }
+    void set_caption(const char *caption) override { delegate_.set_caption(caption); }
+    void set_base_url(const char *base) override { delegate_.set_base_url(base); }
+    void link(const litehtml::document::ptr &document, const litehtml::element::ptr &element) override
+    { delegate_.link(document, element); }
+    void on_anchor_click(const char *url, const litehtml::element::ptr &element) override
+    { delegate_.on_anchor_click(url, element); }
+    void on_mouse_event(const litehtml::element::ptr &element, litehtml::mouse_event event) override
+    { delegate_.on_mouse_event(element, event); }
+    void set_cursor(const char *cursor) override { delegate_.set_cursor(cursor); }
+    void transform_text(litehtml::string &text, litehtml::text_transform transform) override
+    { delegate_.transform_text(text, transform); }
+    void import_css(litehtml::string &text, const litehtml::string &url, litehtml::string &base) override
+    { delegate_.import_css(text, url, base); }
+    void set_clip(const litehtml::position &position, const litehtml::border_radiuses &radii) override
+    { delegate_.set_clip(position, radii); }
+    void del_clip() override { delegate_.del_clip(); }
+    void get_viewport(litehtml::position &position) const override { delegate_.get_viewport(position); }
+    litehtml::element::ptr create_element(const char *name, const litehtml::string_map &attributes,
+                                          const litehtml::document::ptr &document) override
+    { return delegate_.create_element(name, attributes, document); }
+    void get_media_features(litehtml::media_features &features) const override
+    { delegate_.get_media_features(features); }
+    void get_language(litehtml::string &language, litehtml::string &culture) const override
+    { delegate_.get_language(language, culture); }
+    void split_text(const char *text, const std::function<void(const char *)> &on_word,
+                     const std::function<void(const char *)> &on_space) override
+    {
+        auto callback = std::move(before_split);
+        before_split = {};
+        if (callback) callback();
+        delegate_.split_text(text, on_word, on_space);
+    }
+};
+
+static void test_text_render_budget_isolation()
+{
+    BrowserApp app;
+    ReentrantTextContainer container(app.container_);
+    auto make_document = [&]
+    {
+        BrowserParserScope scope;
+        auto document = litehtml::document::createFromString(
+            "<!doctype html><html><body><div id='budget'></div><div id='probe'></div></body></html>", &container);
+        assert(document && document->root());
+        return document;
+    };
+    const auto document = make_document(), nested = make_document();
+    const auto budget = document->root()->select_one("#budget"), probe = document->root()->select_one("#probe");
+    const auto nested_budget = nested->root()->select_one("#budget");
+    const auto text = std::make_shared<litehtml::el_text>("alpha beta", document);
+    probe->appendChild(text);
+    auto renderers = [](const litehtml::element::ptr &element)
+    {
+        unsigned count = 0;
+        element->run_on_renderers([&](const std::shared_ptr<litehtml::render_item> &) { ++count; return true; });
+        return count;
+    };
+    auto check_probe = [&]
+    {
+        assert(probe->children().size() == 1 && probe->children().front() == text);
+        assert(text->data() == "alpha beta" && renderers(text) == 3);
+    };
+    document->rebuild();
+    check_probe();
+
+    // The nested build exhausts its own 50k-part allowance during the outer
+    // tokenizer call. A process/thread-global allowance would also exhaust A.
+    std::string many_words;
+    many_words.reserve(120000);
+    for (unsigned index = 0; index < 60000; ++index) many_words += "x ";
+    const auto nested_text = std::make_shared<litehtml::el_text>(many_words.c_str(), nested);
+    nested_budget->appendChild(nested_text);
+    unsigned nested_builds = 0;
+    container.before_split = [&] { ++nested_builds; nested->rebuild(); };
+    document->rebuild();
+    assert(nested_builds == 1 && renderers(nested_text) == 1 && nested_text->data() == many_words);
+    check_probe();
+
+    // Rebuilding the same DOM starts a fresh allowance after both kinds of
+    // exhaustion. Removing the large Text preserves the existing small Text.
+    for (const auto &large : {many_words, std::string(4 * 1024 * 1024 - 1, 'q') + " "})
+    {
+        const auto large_text = std::make_shared<litehtml::el_text>(large.c_str(), document);
+        budget->appendChild(large_text);
+        document->rebuild();
+        assert(renderers(text) == 1 && text->data() == "alpha beta");
+        assert(large_text->data() == large && budget->children().size() == 1);
+        budget->removeChild(large_text);
+        document->rebuild();
+        check_probe();
+        document->rebuild();
+        check_probe();
+    }
+
+    // A throwing embedder callback must unwind the render scope as well.
+    container.before_split = [] { throw std::runtime_error("injected tokenizer failure"); };
+    bool caught = false;
+    try { document->rebuild(); }
+    catch (const std::runtime_error &) { caught = true; }
+    assert(caught);
+    const std::string full_budget(4 * 1024 * 1024 - 1, 'q');
+    const auto after_failure = std::make_shared<litehtml::el_text>((full_budget + " ").c_str(), document);
+    budget->appendChild(after_failure);
+    document->rebuild();
+    assert(renderers(after_failure) == 2 && renderers(text) == 1);
+    budget->removeChild(after_failure);
+    document->rebuild();
+    check_probe();
+}
+
+static void test_dom_text_rendering()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    routed_responses.clear();
+    response_body = "<!doctype html><html><head><meta charset='utf-8'><style>body{margin:0}"
+        "#grid{display:grid;width:220px;grid-template-columns:100px 100px;gap:20px}"
+        "#grid>div{height:10px}#flex{display:flex;width:220px;justify-content:space-between}"
+        "#flex>div{width:50px;height:10px}#copy-grid{display:grid;width:220px;grid-template-columns:1fr 1fr;gap:20px}"
+        "#message{display:block;font-size:16px;line-height:20px}#literal{white-space:pre}"
+        "</style></head><body><div id='grid'><div id='grid-a'></div><div id='grid-b'></div></div>"
+        "<div id='flex'><div id='flex-a'></div><div id='flex-b'></div></div>"
+        "<div id='copy-grid'><div><a id='message' href='/text-hit'></a></div><div id='copy-b'>Other</div></div>"
+        "<div id='literal'></div><div id='bounded'></div><script>"
+        "var gridStart=document.createTextNode(''),gridEnd=document.createTextNode('');"
+        "var flexStart=document.createTextNode(''),flexEnd=document.createTextNode('');"
+        "var g=document.getElementById('grid'),f=document.getElementById('flex');"
+        "g.insertBefore(gridStart,g.firstChild);g.appendChild(gridEnd);"
+        "f.insertBefore(flexStart,f.firstChild);f.appendChild(flexEnd);"
+        "var originalMessage='这是由脚本创建的一个完整文本节点，它需要按照正常的中文换行规则排版，同时保持节点引用和DOM内容不变。 More words.';"
+        "var heldMessage=document.createTextNode(originalMessage);document.getElementById('message').appendChild(heldMessage);"
+        "var literalData='one\\t  two\\nthree';var heldLiteral=document.createTextNode(literalData);"
+        "document.getElementById('literal').appendChild(heldLiteral);"
+        "document.getElementById('message').addEventListener('click',function(event){window.realTextHit=event.target===this});"
+        "</script></body></html>";
+    app.navigate_to("https://text.test/anchors");
+    app.load_current_url();
+    auto node = [&](const char *selector) { auto result = app.document_->root()->select_one(selector); assert(result); return result; };
+    auto count_renderers = [](const litehtml::element::ptr &element) {
+        unsigned count = 0;
+        element->run_on_renderers([&](const std::shared_ptr<litehtml::render_item> &) { ++count; return true; });
+        return count;
+    };
+    auto check_empty = [&] {
+        const auto grid = node("#grid"), flex = node("#flex");
+        assert(grid->children().size() == 4 && flex->children().size() == 4);
+        assert(!grid->children().front()->get_render_item() && !grid->children().back()->get_render_item());
+        assert(!flex->children().front()->get_render_item() && !flex->children().back()->get_render_item());
+        const auto a = node("#grid-a")->get_placement(), b = node("#grid-b")->get_placement();
+        assert(std::abs(a.x - grid->get_placement().x) < .1f && std::abs(a.y - b.y) < .1f);
+        assert(std::abs(b.x - a.x - 120) < .1f && std::abs(grid->get_placement().height - 10) < .1f);
+        assert(std::abs(node("#flex-a")->get_placement().x - flex->get_placement().x) < .1f);
+        assert(std::abs(node("#flex-b")->get_placement().x - flex->get_placement().x - 170) < .1f);
+        assert(std::abs(flex->get_placement().height - 10) < .1f);
+    };
+    check_empty();
+    auto original_text = node("#message")->children().front();
+    const auto original_nodes = app.script_runtime_->live_nodes();
+    assert(node("#message")->children().size() == 1 && count_renderers(original_text) > 10);
+    const auto message = node("#message")->get_placement(), text = original_text->get_placement();
+    assert(message.width <= 100.1f && text.width <= 100.1f && text.height >= 40);
+    assert(text.x >= message.x - .1f && text.right() <= message.right() + .1f);
+    assert(text.y >= message.y - .1f && text.bottom() <= message.bottom() + .1f);
+    assert(std::abs(node("#copy-b")->get_placement().x - message.x - 120) < .1f);
+    assert(count_renderers(node("#literal")->children().front()) == 1);
+    assert(app.script_runtime_->evaluate(
+        "if(document.getElementById('message').childNodes.length!==1||heldMessage!==document.getElementById('message').firstChild||"
+        "heldMessage.data!==originalMessage||heldLiteral.data!==literalData||document.querySelectorAll('#message *').length!==0)"
+        "throw Error('render-only text escaped into DOM');"
+        "if(g.firstChild!==gridStart||g.lastChild!==gridEnd||f.firstChild!==flexStart||f.lastChild!==flexEnd)"
+        "throw Error('empty anchor identity changed')"));
+    // The original DOM Text owns geometry across all rendered lines; native hit
+    // testing must expose its real DOM parent rather than a layout-only word.
+    const auto hit = app.document_->root_render()->get_element_by_point(text.x + 2, text.y + 2, text.x + 2, text.y + 2, {});
+    assert(hit == node("#message"));
+    app.script_runtime_->dispatch(hit, "click");
+    assert(app.script_runtime_->evaluate("if(!realTextHit)throw Error('native text hit exposed a layout proxy')"));
+    app.script_runtime_->collect_garbage();
+    assert(app.script_runtime_->live_nodes() == original_nodes);
+    assert(app.script_runtime_->evaluate("gridStart.data='Label';flexStart.data='x';"));
+    app.sync_script_document();
+    assert(count_renderers(node("#grid")->children().front()) == 1);
+    assert(node("#grid-a")->get_placement().x > node("#grid")->get_placement().x + 100);
+    assert(node("#flex-a")->get_placement().x > node("#flex")->get_placement().x + 1);
+    assert(app.script_runtime_->evaluate("gridStart.data='';flexStart.data='';"));
+    app.sync_script_document();
+    check_empty();
+    assert(node("#message")->children().front() == original_text);
+    assert(app.script_runtime_->evaluate("if(g.firstChild!==gridStart||f.firstChild!==flexStart||heldMessage.data!==originalMessage)throw Error('Text mutation replaced DOM')"));
+    // Fragmentation has a bounded per-tree budget. Exhaustion preserves all
+    // DOM text using the previous single-leaf layout, rather than truncating it.
+    assert(app.script_runtime_->evaluate("var hugeText=document.createTextNode('x '.repeat(60000));document.getElementById('bounded').appendChild(hugeText)"));
+    app.sync_script_document();
+    assert(count_renderers(node("#bounded")->children().front()) == 1);
+    assert(app.script_runtime_->evaluate("if(hugeText.data.length!==120000||document.getElementById('bounded').childNodes.length!==1)throw Error('text budget truncated DOM')"));
+    test_text_render_budget_isolation();
+}
+
 int main()
 {
     BrowserApp app;
@@ -1372,5 +1726,8 @@ int main()
     test_logical_spacing();
     test_gradient_compositing();
     test_grid_interaction_and_resize();
+    test_module_loader_and_history();
+    test_module_fetch_policy();
+    test_dom_text_rendering();
     assert(browser_parser_live_allocations() == 0);
 }

@@ -345,6 +345,10 @@ static inline JSValue __JS_NewShortBigInt(JSContext *ctx, int64_t d)
 /* allow top-level await in normal script. JS_Eval() returns a
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
+/* XJ380: compile a module before its asynchronous dependency fetches complete.
+   Requires MODULE | COMPILE_ONLY. Resolution is explicit via JS_ResolveModule
+   or JS_InstantiateModule. */
+#define JS_EVAL_FLAG_DEFER_MODULE_RESOLVE (1 << 8)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -967,6 +971,16 @@ void JS_SetModuleLoaderFunc2(JSRuntime *rt,
 JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
 JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
+/* XJ380: readonly requested-module metadata; names/attributes are owned copies. */
+int JS_GetModuleRequestCount(JSModuleDef *m);
+JSAtom JS_GetModuleRequestName(JSContext *ctx, JSModuleDef *m, int index);
+JSValue JS_GetModuleRequestAttributes(JSContext *ctx, JSModuleDef *m, int index);
+/* The embedding queues import() without network work inside the VM loader.
+   A successful callback must retain resolve/reject until it settles the job. */
+typedef int JSHostImportModuleFunc(JSContext *ctx, const char *base_name,
+                                   const char *specifier, JSValueConst resolve,
+                                   JSValueConst reject, JSValueConst attributes, void *opaque);
+void JS_SetHostImportModuleFunc(JSRuntime *rt, JSHostImportModuleFunc *callback, void *opaque);
 
 /* JS Job support */
 
@@ -1000,6 +1014,10 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
 /* load the dependencies of the module 'obj'. Useful when JS_ReadObject()
    returns a module. */
 int JS_ResolveModule(JSContext *ctx, JSValueConst obj);
+/* XJ380: resolve and instantiate/link without evaluating or globally pruning
+   unrelated asynchronously compiled modules on failure. */
+int JS_InstantiateModule(JSContext *ctx, JSValueConst obj);
+int JS_IsModuleInstantiated(JSModuleDef *m);
 
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);

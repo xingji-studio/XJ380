@@ -353,7 +353,7 @@ void litehtml::html_tag::compute_styles(bool recursive)
 
 	m_css.compute(this, doc);
 
-	if (recursive)
+	if (recursive && strcmp(get_tagName(), "template") != 0)
 	{
 		for (const auto& el : m_children)
 		{
@@ -739,6 +739,9 @@ element::ptr html_tag::find_ancestor(const css_selector& selector, bool apply_ps
 
 void litehtml::html_tag::parse_attributes()
 {
+	// Template descendants belong to inert content until explicitly inserted.
+	// In particular, links/styles/images here must not start resource loads.
+	if (strcmp(get_tagName(), "template") == 0) return;
 	for(auto& el : m_children)
 	{
 		el->parse_attributes();

@@ -31,6 +31,10 @@ script {
 	display: none
 }
 
+template {
+	display: none
+}
+
 body {
 	display:block; 
 	margin:8px; 

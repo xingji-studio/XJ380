@@ -7,9 +7,79 @@
 #include "render_inline.h"
 #include "render_table.h"
 #include "el_before_after.h"
+#include "el_text.h"
+#include "el_space.h"
+#include "document_container.h"
 
 namespace litehtml
 {
+
+namespace
+{
+// Text content remains one DOM node. Only layout tokens are split, using the
+// same word/CJK/space policy as parsed HTML. Limits cover the whole render-tree
+// construction; oversized text falls back to its existing single-leaf layout.
+constexpr unsigned max_text_render_parts = 50000;
+constexpr size_t max_text_render_bytes = 4 * 1024 * 1024;
+
+struct text_render_scope
+{
+    unsigned& depth;
+    text_render_scope(unsigned& depth_, unsigned& parts, size_t& bytes) : depth(depth_)
+    {
+        if (!depth++) { parts = 0; bytes = 0; }
+    }
+    ~text_render_scope() { --depth; }
+};
+
+bool append_text_runs(const element::ptr& source, const std::shared_ptr<render_item>& parent,
+                      unsigned& text_render_parts, size_t& text_render_bytes)
+{
+    const auto text = std::dynamic_pointer_cast<el_text>(source);
+    if (!text || text->is_space() || text->data().empty()) return false;
+    // Preserved whitespace has separate tab/newline semantics. Keep its
+    // existing single-leaf representation; this path mirrors normal/nowrap
+    // HTML tokenization and does not normalize literal preformatted content.
+    if (text->css().get_white_space() != white_space_normal && text->css().get_white_space() != white_space_nowrap)
+        return false;
+    const auto& data = text->data();
+    const bool spacing = data.find_first_of(" \t\r\n\f") != string::npos;
+    const bool unicode = data.size() > 3 && std::any_of(data.begin(), data.end(),
+        [](unsigned char value) { return value >= 0x80; });
+    if ((!spacing && !unicode) || text_render_parts >= max_text_render_parts ||
+        data.size() > max_text_render_bytes - text_render_bytes) return false;
+    text_render_bytes += data.size();
+    struct part { string text; bool space; };
+    vector<part> parts;
+    bool overflow = false;
+    auto save = [&](const char* value, bool space)
+    {
+        if (!value || !*value) return;
+        if (parts.size() >= max_text_render_parts - text_render_parts) { overflow = true; return; }
+        parts.push_back({value, space});
+    };
+    source->get_document()->container()->split_text(data.c_str(),
+        [&](const char* word) { save(word, false); }, [&](const char* space) { save(space, true); });
+    if (overflow) { text_render_parts = max_text_render_parts; return false; }
+    if (parts.empty() || (parts.size() == 1 && !parts[0].space)) return false;
+    text_render_parts += static_cast<unsigned>(parts.size());
+    for (const auto& part : parts)
+    {
+        element::ptr token;
+        if (part.space) token = std::make_shared<el_space>(part.text.c_str(), source->get_document());
+        else token = std::make_shared<el_text>(part.text.c_str(), source->get_document());
+        token->parent(source->parent());
+        token->compute_styles(false);
+        auto run = token->create_render_item(parent);
+        if (run)
+        {
+            source->add_render(run);
+            parent->add_child(run);
+        }
+    }
+    return true;
+}
+}
 
 #define LITEHTML_EMPTY_FUNC			{}
 #define LITEHTML_RETURN_FUNC(ret)	{return ret;}
@@ -20,32 +90,24 @@ element::element(const document::ptr& doc) : m_doc(doc)
 
 position element::get_placement() const
 {
-	position pos;
-	bool is_first = true;
-	for(const auto& ri_el : m_renders)
-	{
-		auto ri = ri_el.lock();
-		if(ri)
-		{
-			position ri_pos = ri->get_placement();
-			if(is_first)
-			{
-				is_first = false;
-				pos = ri_pos;
-			} else
-			{
-				if(pos.x < ri_pos.x)
-				{
-					pos.x = ri_pos.x;
-				}
-				if(pos.y < ri_pos.y)
-				{
-					pos.y = ri_pos.y;
-				}
-			}
-		}
-	}
-	return pos;
+    position result;
+    bool first = true;
+    for (const auto& entry : m_renders)
+    {
+        const auto renderer = entry.lock();
+        if (!renderer || renderer->skip()) continue;
+        const auto box = renderer->get_placement();
+        if (first) { result = box; first = false; }
+        else
+        {
+            const auto left = std::min(result.left(), box.left());
+            const auto top = std::min(result.top(), box.top());
+            const auto right = std::max(result.right(), box.right());
+            const auto bottom = std::max(result.bottom(), box.bottom());
+            result = position(left, top, right - left, bottom - top);
+        }
+    }
+    return result;
 }
 
 bool element::is_inline() const
@@ -133,6 +195,8 @@ void element::dump(dumper& cout)
 
 std::shared_ptr<render_item> element::create_render_item(const std::shared_ptr<render_item>& parent_ri)
 {
+    const auto doc = get_document();
+    text_render_scope text_scope(doc->m_text_render_depth, doc->m_text_render_parts, doc->m_text_render_bytes);
 	std::shared_ptr<render_item> ret;
 
 	if(css().get_display() == display_table_column ||
@@ -181,9 +245,12 @@ std::shared_ptr<render_item> element::create_render_item(const std::shared_ptr<r
 			get_document()->add_tabular(ret);
 		}
 
-		ret->parent(parent_ri);
+        ret->parent(parent_ri);
+        const string tag = get_tagName();
+        const bool raw_text = tag == "script" || tag == "style" || tag == "textarea" || tag == "title";
 		for(const auto& el : m_children)
 		{
+            if (!raw_text && !is_replaced() && append_text_runs(el, ret, doc->m_text_render_parts, doc->m_text_render_bytes)) continue;
 			auto ri = el->create_render_item(ret);
 			if(ri)
 			{

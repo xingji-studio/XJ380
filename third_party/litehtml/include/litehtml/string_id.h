@@ -370,6 +370,8 @@ STRING_ID(
 	_column_gap_,
 	_justify_items_,
 	_justify_self_,
+	// Supported two-dimensional positioned translations.
+	_transform_,
 )
 #undef STRING_ID
 extern const string_id empty_id; // _id("")

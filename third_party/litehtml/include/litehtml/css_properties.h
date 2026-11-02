@@ -52,6 +52,8 @@ namespace litehtml
 		css_length				m_css_max_width;
 		css_length				m_css_max_height;
 		css_offsets				m_css_offsets;
+		// Alternating x/y terms; percentage bases are the used border-box sizes.
+		length_vector           m_positioned_translation;
 		css_length				m_css_text_indent;
 		css_length				m_css_line_height;
 		css_line_height_t		m_line_height {{}, 0};
@@ -166,6 +168,8 @@ namespace litehtml
 
 		void compute(const html_tag* el, const std::shared_ptr<document>& doc);
 		std::vector<std::tuple<string, string>> dump_get_attrs();
+
+		const length_vector& get_positioned_translation() const { return m_positioned_translation; }
 
 		element_position get_position() const;
 		void set_position(element_position mElPosition);

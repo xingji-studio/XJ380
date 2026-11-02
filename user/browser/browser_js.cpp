@@ -6,6 +6,8 @@
 #include <litehtml/el_comment.h>
 #include <litehtml/html_tag.h>
 #include <algorithm>
+#include <atomic>
+#include <set>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,12 @@
 
 namespace
 {
+unsigned long long module_token()
+{
+    static std::atomic<unsigned long long> next {1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Keep allocation sizes independent from the host malloc implementation. The
 // user-space heap does not expose glibc's malloc_usable_size ABI.
 struct alignas(16) Allocation { std::size_t size; };
@@ -173,10 +181,390 @@ struct BrowserScriptRuntime::Impl
     bool dirty = false, initialized = false;
     unsigned long long mutations = 0, time_origin = 0;
 
+    struct Module
+    {
+        std::string key, base, failure;
+        std::vector<std::string> dependencies;
+        JSValue compiled = JS_UNDEFINED, promise = JS_UNDEFINED, failure_value = JS_UNDEFINED;
+        BrowserScriptModuleState state = BrowserScriptModuleState::Loading;
+        bool has_source = false, linked = false, started = false;
+    };
+    struct DynamicModule
+    {
+        std::string key;
+        JSValue resolve = JS_UNDEFINED, reject = JS_UNDEFINED;
+    };
+    struct ModuleEntry { std::string key; bool preload = false; };
+    std::map<std::string, Module> modules;
+    std::map<unsigned long long, ModuleEntry> module_entries;
+    std::map<unsigned long long, std::string> module_fetches;
+    std::vector<BrowserScriptModuleRequest> module_requests;
+    std::vector<DynamicModule> dynamic_modules;
+    struct Rejection { JSValue promise, reason; };
+    std::vector<Rejection> unhandled_rejections;
+    std::size_t module_source_bytes = 0, module_edges = 0;
+    unsigned module_graph_work = 0;
+    bool processing_modules = false;
+
+    std::string module_url(const std::string &base, const std::string &specifier) const
+    {
+        if (specifier.empty() || specifier.size() > 16384 || specifier.find('\0') != std::string::npos) return {};
+        browser_url_detail::Parts explicit_url;
+        if (!browser_url_detail::parse(specifier, explicit_url)) return {};
+        if (explicit_url.scheme.empty() && specifier.compare(0, 2, "./") &&
+            specifier.compare(0, 3, "../") && specifier[0] != '/') return {};
+        auto parent = modules.find(base);
+        const auto &base_url = parent == modules.end() ? base : parent->second.base;
+        auto resolved = browser_resolve_url(base_url, specifier);
+        browser_url_detail::Parts parts;
+        if (!browser_url_detail::parse(resolved, parts) || !parts.has_authority || parts.authority.empty()) return {};
+        std::transform(parts.scheme.begin(), parts.scheme.end(), parts.scheme.begin(),
+            [](unsigned char c) { return std::tolower(c); });
+        if (parts.scheme != "http" && parts.scheme != "https") return {};
+        if (parts.authority.find('@') != std::string::npos) return {};
+        std::transform(parts.authority.begin(), parts.authority.end(), parts.authority.begin(),
+            [](unsigned char c) { return std::tolower(c); });
+        const auto suffix = parts.scheme == "https" ? std::string(":443") : std::string(":80");
+        if (parts.authority.size() > suffix.size() &&
+            parts.authority.compare(parts.authority.size() - suffix.size(), suffix.size(), suffix) == 0)
+            parts.authority.resize(parts.authority.size() - suffix.size());
+        return browser_url_detail::serialize(parts);
+    }
+    void module_failure(Module &module, const std::string &message)
+    {
+        module.failure = message;
+        module.state = BrowserScriptModuleState::Rejected;
+        if (!JS_IsUndefined(module.promise)) { JS_FreeValue(context, module.promise); module.promise = JS_UNDEFINED; }
+        if (host.log) host.log("JavaScript module: " + module.key + ": " + message);
+    }
+    void module_exception(Module &module)
+    {
+        const auto exception = JS_GetException(context);
+        JS_FreeValue(context, module.failure_value);
+        module.failure_value = JS_DupValue(context, exception);
+        JS_Throw(context, exception);
+        report();
+        module_failure(module, error);
+    }
+    bool request_module(const std::string &key, const std::string &referrer)
+    {
+        if (modules.find(key) != modules.end()) return true;
+        if (modules.size() >= 256 || module_fetches.size() >= 256) return false;
+        Module value;
+        value.key = value.base = key;
+        modules.emplace(key, std::move(value));
+        const auto token = module_token();
+        try
+        {
+            module_fetches.emplace(token, key);
+            module_requests.push_back({token, key, referrer});
+        }
+        catch (...)
+        {
+            module_fetches.erase(token); modules.erase(key); throw;
+        }
+        return true;
+    }
+    bool compile_module(Module &module, const std::string &source)
+    {
+        if (source.size() > 4 * 1024 * 1024 || source.size() > 16 * 1024 * 1024 - module_source_bytes)
+        { module_failure(module, "Module source budget exceeded"); return false; }
+        module_source_bytes += source.size();
+        module.has_source = true;
+        module.compiled = JS_Eval(context, source.c_str(), source.size(), module.key.c_str(),
+            JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_DEFER_MODULE_RESOLVE);
+        if (JS_IsException(module.compiled))
+        {
+            module.compiled = JS_UNDEFINED;
+            module_exception(module); return false;
+        }
+        auto *definition = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(module.compiled));
+        auto meta = JS_GetImportMeta(context, definition);
+        auto meta_url = JS_IsException(meta) ? JS_EXCEPTION : JS_NewStringLen(context, module.base.data(), module.base.size());
+        if (JS_IsException(meta_url) || JS_SetPropertyStr(context, meta, "url", meta_url) < 0)
+        {
+            JS_FreeValue(context, meta);
+            module_exception(module); return false;
+        }
+        JS_FreeValue(context, meta);
+        const int count = JS_GetModuleRequestCount(definition);
+        if (count > 1024 || size_t(count) > 4096 - module_edges)
+        { module_failure(module, "Module import budget exceeded"); return false; }
+        module_edges += count;
+        for (int i = 0; i < count; ++i)
+        {
+            const auto atom = JS_GetModuleRequestName(context, definition, i);
+            const char *name = JS_AtomToCString(context, atom);
+            JS_FreeAtom(context, atom);
+            if (!name) { module_exception(module); return false; }
+            const std::string specifier(name);
+            JS_FreeCString(context, name);
+            auto dependency = module_url(module.key, specifier);
+            if (dependency.empty()) { module_failure(module, "Unsupported module specifier: " + specifier); return false; }
+            if (!request_module(dependency, module.base))
+            { module_failure(module, "Module graph budget exceeded"); return false; }
+            module.dependencies.push_back(std::move(dependency));
+        }
+        return true;
+    }
+    // 1: complete graph, 0: awaiting fetch, -1: permanent graph failure.
+    int module_graph(const std::string &root, std::string &failure, const Module *&failed)
+    {
+        std::vector<std::string> pending {root};
+        std::set<std::string> visited;
+        bool waiting = false;
+        while (!pending.empty())
+        {
+            if (++module_graph_work > 8192) return 0;
+            auto key = std::move(pending.back()); pending.pop_back();
+            if (!visited.insert(key).second) continue;
+            if (visited.size() > 256) { failure = "Module graph budget exceeded"; return -1; }
+            const auto found = modules.find(key);
+            if (found == modules.end()) { waiting = true; continue; }
+            const auto &module = found->second;
+            if (module.state == BrowserScriptModuleState::Rejected) { failure = module.failure; failed = &module; return -1; }
+            if (!module.has_source) { waiting = true; continue; }
+            for (const auto &dependency : module.dependencies) pending.push_back(dependency);
+        }
+        return waiting ? 0 : 1;
+    }
+    void refresh_linked_modules()
+    {
+        for (auto &entry : modules)
+            if (!JS_IsUndefined(entry.second.compiled) &&
+                JS_IsModuleInstantiated(static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(entry.second.compiled))))
+                entry.second.linked = true;
+    }
+    void fail_unlinked_graph(Module &root)
+    {
+        refresh_linked_modules();
+        std::vector<std::string> pending {root.key};
+        std::set<std::string> visited;
+        while (!pending.empty())
+        {
+            auto key = std::move(pending.back()); pending.pop_back();
+            if (!visited.insert(key).second) continue;
+            auto &entry = modules.at(key);
+            for (const auto &dependency : entry.dependencies) pending.push_back(dependency);
+            if (entry.linked || &entry == &root) continue;
+            entry.failure_value = JS_DupValue(context, root.failure_value);
+            module_failure(entry, root.failure);
+        }
+    }
+    bool link_module(Module &module)
+    {
+        if (module.linked) return true;
+        if (module.state != BrowserScriptModuleState::Loading) return false;
+        std::string failure;
+        const Module *failed = nullptr;
+        const int ready = module_graph(module.key, failure, failed);
+        if (ready < 0)
+        {
+            if (failed) module.failure_value = JS_DupValue(context, failed->failure_value);
+            module_failure(module, failure); return false;
+        }
+        if (!ready || !budget) return false;
+        if (JS_InstantiateModule(context, module.compiled) < 0)
+        {
+            module_exception(module);
+            fail_unlinked_graph(module);
+            return false;
+        }
+        refresh_linked_modules();
+        module.linked = true;
+        return true;
+    }
+    void evaluate_module(Module &module)
+    {
+        if (module.state != BrowserScriptModuleState::Loading || !link_module(module)) return;
+        module.started = true;
+        module.promise = JS_EvalFunction(context, JS_DupValue(context, module.compiled));
+        if (JS_IsException(module.promise))
+        {
+            module.promise = JS_UNDEFINED;
+            module_exception(module); return;
+        }
+        module.state = BrowserScriptModuleState::Evaluating;
+    }
+    void forget_rejection(JSValueConst promise)
+    {
+        for (size_t i = 0; i < unhandled_rejections.size(); ++i)
+            if (JS_VALUE_GET_PTR(unhandled_rejections[i].promise) == JS_VALUE_GET_PTR(promise))
+            {
+                JS_FreeValue(context, unhandled_rejections[i].promise);
+                JS_FreeValue(context, unhandled_rejections[i].reason);
+                unhandled_rejections.erase(unhandled_rejections.begin() + i);
+                return;
+            }
+    }
+    static void promise_rejection(JSContext *context, JSValueConst promise, JSValueConst reason,
+                                  JS_BOOL handled, void *opaque)
+    {
+        auto &self = *static_cast<Impl *>(opaque);
+        if (handled) { self.forget_rejection(promise); return; }
+        if (self.unhandled_rejections.size() >= 64) return;
+        // A diagnostic must not throw C++ allocation errors across the engine.
+        try { self.unhandled_rejections.push_back({JS_UNDEFINED, JS_UNDEFINED}); }
+        catch (...) { return; }
+        auto &entry = self.unhandled_rejections.back();
+        entry.promise = JS_DupValue(context, promise);
+        entry.reason = JS_DupValue(context, reason);
+    }
+    void report_rejections()
+    {
+        if (JS_IsJobPending(runtime)) return;
+        auto pending = std::move(unhandled_rejections);
+        unhandled_rejections.clear();
+        for (const auto &entry : pending)
+        {
+            JS_Throw(context, JS_DupValue(context, entry.reason));
+            report();
+            JS_FreeValue(context, entry.reason); JS_FreeValue(context, entry.promise);
+        }
+    }
+    void poll_module(Module &module)
+    {
+        if (module.state != BrowserScriptModuleState::Evaluating) return;
+        const auto state = JS_PromiseState(context, module.promise);
+        if (state == JS_PROMISE_PENDING) return;
+        forget_rejection(module.promise);
+        if (state == JS_PROMISE_REJECTED)
+        {
+            JS_Throw(context, JS_PromiseResult(context, module.promise));
+            module_exception(module);
+        }
+        else
+        {
+            module.state = BrowserScriptModuleState::Fulfilled;
+            JS_FreeValue(context, module.promise); module.promise = JS_UNDEFINED;
+        }
+    }
+    void progress_modules()
+    {
+        if (processing_modules || !context) return;
+        processing_modules = true;
+        module_graph_work = 0;
+        struct Guard { bool &flag; ~Guard() { flag = false; } } guard {processing_modules};
+        for (const auto &entry : module_entries)
+        {
+            auto &module = modules.at(entry.second.key);
+            if (entry.second.preload) link_module(module);
+            else evaluate_module(module);
+            poll_module(module);
+        }
+        for (size_t i = 0; i < dynamic_modules.size();)
+        {
+            const auto key = dynamic_modules[i].key;
+            auto &module = modules.at(key);
+            evaluate_module(module);
+            poll_module(module);
+            if (module.state != BrowserScriptModuleState::Fulfilled && module.state != BrowserScriptModuleState::Rejected)
+            { ++i; continue; }
+            // Remove the native root before calling a resolver: jobs created by
+            // resolution may queue more imports at the next microtask checkpoint.
+            auto task = dynamic_modules[i];
+            dynamic_modules.erase(dynamic_modules.begin() + i);
+            JSValue value;
+            if (module.state == BrowserScriptModuleState::Fulfilled)
+                value = JS_GetModuleNamespace(context, static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(module.compiled)));
+            else if (!JS_IsUndefined(module.failure_value)) value = JS_DupValue(context, module.failure_value);
+            else
+            {
+                JS_ThrowTypeError(context, "Failed to load module: %s", module.failure.c_str());
+                value = JS_GetException(context);
+            }
+            const bool rejected = module.state == BrowserScriptModuleState::Rejected || JS_IsException(value);
+            if (JS_IsException(value)) value = JS_GetException(context);
+            const auto result = JS_Call(context, rejected ? task.reject : task.resolve, JS_UNDEFINED, 1, &value);
+            JS_FreeValue(context, value);
+            JS_FreeValue(context, task.resolve); JS_FreeValue(context, task.reject);
+            if (JS_IsException(result)) report();
+            JS_FreeValue(context, result);
+        }
+    }
+    void release_modules()
+    {
+        for (const auto &entry : unhandled_rejections)
+        { JS_FreeValue(context, entry.promise); JS_FreeValue(context, entry.reason); }
+        unhandled_rejections.clear();
+        for (const auto &task : dynamic_modules)
+        { JS_FreeValue(context, task.resolve); JS_FreeValue(context, task.reject); }
+        dynamic_modules.clear();
+        for (const auto &item : modules)
+        { JS_FreeValue(context, item.second.compiled); JS_FreeValue(context, item.second.promise);
+          JS_FreeValue(context, item.second.failure_value); }
+        modules.clear();
+    }
+    static char *normalize_module(JSContext *context, const char *base, const char *name, void *opaque)
+    {
+        try
+        {
+            auto &self = *static_cast<Impl *>(opaque);
+            const auto value = self.module_url(base, name);
+            if (value.empty()) { JS_ThrowTypeError(context, "Unsupported module specifier: %s", name); return nullptr; }
+            auto *result = static_cast<char *>(js_malloc(context, value.size() + 1));
+            if (result) std::memcpy(result, value.c_str(), value.size() + 1);
+            return result;
+        }
+        catch (const std::bad_alloc &) { JS_ThrowOutOfMemory(context); return nullptr; }
+        catch (...) { JS_ThrowInternalError(context, "Module normalization failed"); return nullptr; }
+    }
+    static JSModuleDef *load_cached_module(JSContext *context, const char *name, void *opaque, JSValueConst)
+    {
+        try
+        {
+            auto &self = *static_cast<Impl *>(opaque);
+            const auto found = self.modules.find(name);
+            if (found == self.modules.end() || JS_IsUndefined(found->second.compiled) ||
+                found->second.state == BrowserScriptModuleState::Rejected)
+            { JS_ThrowReferenceError(context, "Module is not available in the dependency cache: %s", name); return nullptr; }
+            return static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(found->second.compiled));
+        }
+        catch (const std::bad_alloc &) { JS_ThrowOutOfMemory(context); return nullptr; }
+        catch (...) { JS_ThrowInternalError(context, "Module cache lookup failed"); return nullptr; }
+    }
+    static int check_module_attributes(JSContext *context, void *, JSValueConst attributes)
+    {
+        if (JS_IsUndefined(attributes)) return 0;
+        JSPropertyEnum *properties = nullptr;
+        uint32_t count = 0;
+        if (JS_GetOwnPropertyNames(context, &properties, &count, attributes, JS_GPN_STRING_MASK) < 0) return -1;
+        JS_FreePropertyEnum(context, properties, count);
+        if (!count) return 0;
+        JS_ThrowTypeError(context, "Module import attributes are not supported"); return -1;
+    }
+    static int import_module(JSContext *context, const char *base, const char *specifier,
+                             JSValueConst resolve, JSValueConst reject, JSValueConst, void *opaque)
+    {
+        try
+        {
+            auto &self = *static_cast<Impl *>(opaque);
+            if (self.dynamic_modules.size() >= 256)
+            { JS_ThrowRangeError(context, "Pending dynamic import budget exceeded"); return -1; }
+            auto key = self.module_url(base, specifier);
+            if (key.empty()) key = self.module_url(self.url, specifier);
+            if (key.empty()) { JS_ThrowTypeError(context, "Unsupported module specifier: %s", specifier); return -1; }
+            const auto found = self.modules.find(base);
+            const auto classic_base = self.module_url(self.url, base);
+            const auto referrer = found == self.modules.end() ?
+                (classic_base.empty() ? self.url : classic_base) : found->second.base;
+            if (!self.request_module(key, referrer))
+            { JS_ThrowRangeError(context, "Module graph budget exceeded"); return -1; }
+            self.dynamic_modules.push_back({key, JS_UNDEFINED, JS_UNDEFINED});
+            auto &task = self.dynamic_modules.back();
+            task.resolve = JS_DupValue(context, resolve);
+            task.reject = JS_DupValue(context, reject);
+            return 0;
+        }
+        catch (const std::bad_alloc &) { JS_ThrowOutOfMemory(context); return -1; }
+        catch (...) { JS_ThrowInternalError(context, "Dynamic module request failed"); return -1; }
+    }
+
     ~Impl()
     {
         if (context)
         {
+            release_modules();
             release_external();
             const auto root = document_node; document_node = JS_UNDEFINED;
             JS_FreeValue(context, root);
@@ -652,13 +1040,15 @@ struct BrowserScriptRuntime::Impl
         JS_SetUncatchableException(context, false);
         auto global = JS_GetGlobalObject(context);
         const auto found = callbacks.find(name);
-        if (found == callbacks.end()) { JS_FreeValue(context, global); return JS_UNDEFINED; }
+        if (found == callbacks.end() || !JS_IsFunction(context, found->second))
+        { JS_FreeValue(context, global); return JS_UNDEFINED; }
         auto value = JS_Call(context, found->second, global, count, args);
         JS_FreeValue(context, global);
         return value;
     }
     void jobs()
     {
+        progress_modules();
         for (unsigned i = 0; i < 64; ++i)
         {
             JSContext *job_context = nullptr;
@@ -670,21 +1060,47 @@ struct BrowserScriptRuntime::Impl
                 if (!budget) break;
             }
         }
+        progress_modules();
+        report_rejections();
         discard_unwrapped();
         boundary_collection();
         report_memory_breakdown();
+    }
+    bool inert(litehtml::element::ptr element) const
+    {
+        unsigned remaining = 50001;
+        while (element && remaining--)
+        {
+            if (std::strcmp(element->get_tagName(), "template") == 0) return true;
+            element = element->parent();
+        }
+        return bool(element);
+    }
+    bool connected(litehtml::element::ptr element) const
+    {
+        unsigned remaining = 50000;
+        while (element && remaining--)
+        {
+            if (std::strcmp(element->get_tagName(), "template") == 0) return false;
+            if (element == document->root()) return true;
+            element = element->parent();
+        }
+        return false;
     }
     void added(const litehtml::element::ptr &element)
     {
         dirty = true;
         ++mutations;
+        if (inert(element)) return;
         std::vector<litehtml::element::ptr> pending;
         if (element) pending.push_back(element);
         unsigned remaining = 50000;
         while (!pending.empty() && remaining--)
         {
             auto current = pending.back(); pending.pop_back();
-            if (std::strcmp(current->get_tagName(), "script") == 0 && host.script_added) host.script_added(current);
+            if (std::strcmp(current->get_tagName(), "template") == 0) continue;
+            if (std::strcmp(current->get_tagName(), "script") == 0 && host.script_added && connected(current)) host.script_added(current);
+            if (std::strcmp(current->get_tagName(), "link") == 0 && host.link_added && connected(current)) host.link_added(current);
             for (const auto &child : current->children()) pending.push_back(child);
         }
     }
@@ -812,7 +1228,62 @@ struct BrowserScriptRuntime::Impl
         if (operation == "wrap") return self->wrap_node(number(1));
         if (operation == "root") return identifier(root);
         if (operation == "mutations") return JS_NewFloat64(context, self->mutations);
-        if (operation == "url") return string(self->url);
+        if (operation == "url") return string(self->host.current_url ? self->host.current_url() : self->url);
+        if (operation == "history-state") return string(self->host.history_state ? self->host.history_state() : "null");
+        if (operation == "history-length") return JS_NewUint32(context, self->host.history_length ? self->host.history_length() : 1);
+        if (operation == "history-update")
+        {
+            if (value.size() > 1024 * 1024) return JS_ThrowRangeError(context, "History state budget exceeded");
+            const auto next = browser_resolve_url(self->url, key);
+            const bool good = self->host.history_update && self->host.history_update(next, number(1) != 0, value);
+            if (good) self->url = next;
+            return JS_NewBool(context, good);
+        }
+        if (operation == "history-go")
+        {
+            int32_t delta = 0;
+            if (count > 2 && JS_ToInt32(context, &delta, args[2]) < 0) return JS_EXCEPTION;
+            if (self->host.history_go) self->host.history_go(delta);
+            return JS_UNDEFINED;
+        }
+        if (operation == "viewport")
+        {
+            BrowserScriptViewport viewport;
+            if (self->host.viewport) viewport = self->host.viewport();
+            else
+            {
+                litehtml::position box;
+                self->document->container()->get_viewport(box);
+                viewport.width = viewport.outer_width = box.width;
+                viewport.height = viewport.outer_height = box.height;
+                viewport.scroll_width = self->document->width(); viewport.scroll_height = self->document->height();
+            }
+            auto output = JS_NewObject(context);
+            if (JS_IsException(output)) return JS_EXCEPTION;
+            auto field = [&](const char *name, double value)
+            {
+                auto item = JS_NewFloat64(context, value);
+                return !JS_IsException(item) && JS_SetPropertyStr(context, output, name, item) >= 0;
+            };
+            if (!field("width", viewport.width) || !field("height", viewport.height) ||
+                !field("outerWidth", viewport.outer_width) || !field("outerHeight", viewport.outer_height) ||
+                !field("scrollX", viewport.scroll_x) || !field("scrollY", viewport.scroll_y) ||
+                !field("scrollWidth", viewport.scroll_width) || !field("scrollHeight", viewport.scroll_height))
+            { JS_FreeValue(context, output); return JS_EXCEPTION; }
+            return output;
+        }
+        if (operation == "scroll")
+        {
+            double x = 0, y = 0;
+            if ((count > 2 && JS_ToFloat64(context, &x, args[2]) < 0) ||
+                (count > 3 && JS_ToFloat64(context, &y, args[3]) < 0)) return JS_EXCEPTION;
+            if (x != x || y != y || x > 1e9 || x < -1e9 || y > 1e9 || y < -1e9)
+                return JS_ThrowRangeError(context, "Scroll coordinate outside supported range");
+            if (self->host.scroll_to) self->host.scroll_to(x, y);
+            return JS_UNDEFINED;
+        }
+        if (operation == "link-supports")
+            return JS_NewBool(context, self->host.link_added && (key == "stylesheet" || key == "modulepreload"));
         if (operation == "now")
         {
             const auto now = self->now_ms();
@@ -994,11 +1465,20 @@ struct BrowserScriptRuntime::Impl
         {
             element->set_attr(key.c_str(), value.c_str()); self->dirty = true; ++self->mutations;
             // src assignment to an already inserted script starts its fetch.
-            if (key == "src" && element->parent() && std::strcmp(element->get_tagName(), "script") == 0 && self->host.script_added)
+            if (key == "src" && self->connected(element) &&
+                std::strcmp(element->get_tagName(), "script") == 0 && self->host.script_added)
                 self->host.script_added(element);
+            if (std::strcmp(element->get_tagName(), "link") == 0 && self->host.link_added && self->connected(element))
+                self->host.link_added(element);
             return JS_UNDEFINED;
         }
-        if (operation == "attr-remove") { element->remove_attr(key.c_str()); self->dirty = true; ++self->mutations; return JS_UNDEFINED; }
+        if (operation == "attr-remove")
+        {
+            element->remove_attr(key.c_str()); self->dirty = true; ++self->mutations;
+            if (std::strcmp(element->get_tagName(), "link") == 0 && self->host.link_added && self->connected(element))
+                self->host.link_added(element);
+            return JS_UNDEFINED;
+        }
         if (operation == "text") return string(dom_text(element));
         if (operation == "text-set")
         {
@@ -1040,7 +1520,13 @@ struct BrowserScriptRuntime::Impl
         if (operation == "append" || operation == "insert")
         {
             auto child = self->node(number(2));
-            if (!child || child == element || element->is_ancestor(child)) return JS_ThrowTypeError(context, "Cyclic DOM insertion");
+            if (!child) return JS_ThrowTypeError(context, "Invalid DOM insertion node");
+            auto ancestor = element;
+            unsigned remaining = 50001;
+            for (; ancestor && remaining--; ancestor = ancestor->parent())
+                if (ancestor == child) return JS_ThrowTypeError(context, "Cyclic DOM insertion");
+            if (ancestor) return JS_ThrowRangeError(context, "DOM ancestry budget exceeded");
+            if (operation == "insert" && self->node(number(3)) == child) return JS_UNDEFINED;
             if (auto parent = child->parent()) parent->removeChild(child);
             if (operation == "append") element->appendChild(child);
             else
@@ -1089,8 +1575,9 @@ struct BrowserScriptRuntime::Impl
             const auto rect = element->get_placement();
             auto result = JS_NewObject(context);
             if (JS_IsException(result)) return JS_EXCEPTION;
-            if (JS_SetPropertyStr(context, result, "x", JS_NewFloat64(context, rect.x)) < 0 ||
-                JS_SetPropertyStr(context, result, "y", JS_NewFloat64(context, rect.y)) < 0 ||
+            const auto view = self->host.viewport ? self->host.viewport() : BrowserScriptViewport{};
+            if (JS_SetPropertyStr(context, result, "x", JS_NewFloat64(context, rect.x - view.scroll_x)) < 0 ||
+                JS_SetPropertyStr(context, result, "y", JS_NewFloat64(context, rect.y - view.scroll_y)) < 0 ||
                 JS_SetPropertyStr(context, result, "width", JS_NewFloat64(context, rect.width)) < 0 ||
                 JS_SetPropertyStr(context, result, "height", JS_NewFloat64(context, rect.height)) < 0)
             { JS_FreeValue(context, result); return JS_EXCEPTION; }
@@ -1115,6 +1602,9 @@ struct BrowserScriptRuntime::Impl
         context = JS_NewContext(runtime);
         if (!context) { error = "Could not create JavaScript context"; return false; }
         JS_SetContextOpaque(context, this);
+        JS_SetModuleLoaderFunc2(runtime, normalize_module, load_cached_module, check_module_attributes, this);
+        JS_SetHostImportModuleFunc(runtime, import_module, this);
+        JS_SetHostPromiseRejectionTracker(runtime, promise_rejection, this);
         if (!browser_dom_node_class) JS_NewClassID(&browser_dom_node_class);
         JSClassDef definition {};
         definition.class_name = "BrowserDOMNode";
@@ -1135,7 +1625,7 @@ struct BrowserScriptRuntime::Impl
         if (!result(JS_Eval(context, browser_js_bootstrap, sizeof(browser_js_bootstrap) - 1,
                             "xj380:web-platform", JS_EVAL_TYPE_GLOBAL))) return false;
         global = JS_GetGlobalObject(context);
-        for (const char *name : {"__dispatch", "__lifecycle", "__pump", "__currentScript", "__node"})
+        for (const char *name : {"__dispatch", "__lifecycle", "__pump", "__currentScript", "__node", "__historyChanged", "__viewChanged"})
         {
             callbacks.emplace(name, JS_GetPropertyStr(context, global, name));
             const auto atom = JS_NewAtom(context, name);
@@ -1160,6 +1650,155 @@ void BrowserScriptRuntime::attach(const litehtml::document::ptr &document, const
     impl_->time_origin = impl_->now_ms();
     if (document) impl_->initialized = impl_->initialize();
 }
+unsigned long long BrowserScriptRuntime::start_module(const std::string &source, const std::string &url,
+                                                       const std::string &base_url, bool inline_module)
+{
+    if (!active()) return 0;
+    auto &self = *impl_;
+    JS_UpdateStackTop(self.runtime);
+    self.budget = 4000;
+    JS_SetUncatchableException(self.context, false);
+    try
+    {
+        if (self.module_entries.size() >= 512) { self.error = "Module entry budget exceeded"; return 0; }
+        const auto entry = module_token();
+        const auto key = inline_module ? "browser:inline-module:" + std::to_string(entry) : self.module_url(self.url, url);
+        const auto base = self.module_url(self.url, base_url.empty() ? url : base_url);
+        if (key.empty() || base.empty()) { self.error = "Invalid module URL"; return 0; }
+        auto found = self.modules.find(key);
+        if (found == self.modules.end())
+        {
+            if (self.modules.size() >= 256) { self.error = "Module graph budget exceeded"; return 0; }
+            Impl::Module module; module.key = key; module.base = base;
+            found = self.modules.emplace(key, std::move(module)).first;
+        }
+        self.module_entries.emplace(entry, Impl::ModuleEntry{key, false});
+        if (!found->second.has_source && found->second.state != BrowserScriptModuleState::Rejected)
+        {
+            found->second.base = base;
+            self.compile_module(found->second, source);
+        }
+        self.jobs();
+        return entry;
+    }
+    catch (const std::exception &failure) { self.error = std::string("Native module error: ") + failure.what(); return 0; }
+    catch (...) { self.error = "Native module error"; return 0; }
+}
+unsigned long long BrowserScriptRuntime::preload_module(const std::string &source, const std::string &url,
+                                                         const std::string &base_url)
+{
+    if (!active()) return 0;
+    auto &self = *impl_;
+    JS_UpdateStackTop(self.runtime);
+    self.budget = 4000;
+    JS_SetUncatchableException(self.context, false);
+    try
+    {
+        if (self.module_entries.size() >= 512) { self.error = "Module entry budget exceeded"; return 0; }
+        const auto key = self.module_url(self.url, url);
+        const auto base = self.module_url(self.url, base_url.empty() ? url : base_url);
+        if (key.empty() || base.empty()) { self.error = "Invalid module URL"; return 0; }
+        auto found = self.modules.find(key);
+        if (found == self.modules.end())
+        {
+            if (self.modules.size() >= 256) { self.error = "Module graph budget exceeded"; return 0; }
+            Impl::Module module; module.key = key; module.base = base;
+            found = self.modules.emplace(key, std::move(module)).first;
+        }
+        const auto entry = module_token();
+        self.module_entries.emplace(entry, Impl::ModuleEntry{key, true});
+        if (!found->second.has_source && found->second.state != BrowserScriptModuleState::Rejected)
+        {
+            found->second.base = base;
+            self.compile_module(found->second, source);
+        }
+        self.jobs();
+        return entry;
+    }
+    catch (const std::exception &failure) { self.error = std::string("Native module error: ") + failure.what(); return 0; }
+    catch (...) { self.error = "Native module error"; return 0; }
+}
+std::vector<BrowserScriptModuleRequest> BrowserScriptRuntime::take_module_requests()
+{
+    if (!impl_) return {};
+    auto result = std::move(impl_->module_requests);
+    impl_->module_requests.clear();
+    return result;
+}
+void BrowserScriptRuntime::provide_module(unsigned long long token, const BrowserScriptResponse &response)
+{
+    if (!active()) return;
+    auto &self = *impl_;
+    const auto request = self.module_fetches.find(token);
+    if (request == self.module_fetches.end()) return;
+    const auto key = request->second;
+    self.module_fetches.erase(request);
+    auto &module = self.modules.at(key);
+    if (module.has_source || module.state == BrowserScriptModuleState::Rejected) return;
+    JS_UpdateStackTop(self.runtime);
+    self.budget = 4000;
+    JS_SetUncatchableException(self.context, false);
+    try
+    {
+        if (!response.error.empty() || response.status < 200 || response.status >= 300)
+            self.module_failure(module, response.error.empty() ? "Module HTTP status " + std::to_string(response.status) : response.error);
+        else
+        {
+            module.base = response.final_url.empty() ? key : self.module_url(key, response.final_url);
+            if (module.base.empty()) self.module_failure(module, "Invalid final module URL");
+            else self.compile_module(module, response.body);
+        }
+        self.jobs();
+    }
+    catch (const std::exception &failure) { self.module_failure(module, std::string("Native module error: ") + failure.what()); }
+    catch (...) { self.module_failure(module, "Native module error"); }
+}
+BrowserScriptModuleState BrowserScriptRuntime::module_state(unsigned long long entry) const
+{
+    if (!impl_) return BrowserScriptModuleState::Unknown;
+    const auto found = impl_->module_entries.find(entry);
+    if (found == impl_->module_entries.end()) return BrowserScriptModuleState::Unknown;
+    const auto &module = impl_->modules.at(found->second.key);
+    if (found->second.preload && module.linked) return BrowserScriptModuleState::Fulfilled;
+    return module.state;
+}
+bool BrowserScriptRuntime::module_evaluation_started(unsigned long long entry) const
+{
+    if (!impl_) return false;
+    const auto found = impl_->module_entries.find(entry);
+    return found != impl_->module_entries.end() && !found->second.preload && impl_->modules.at(found->second.key).started;
+}
+bool BrowserScriptRuntime::module_work_pending() const
+{
+    return active() && (!impl_->module_requests.empty() || !impl_->module_fetches.empty() ||
+        !impl_->dynamic_modules.empty() || JS_IsJobPending(impl_->runtime));
+}
+std::string BrowserScriptRuntime::module_error(unsigned long long entry) const
+{
+    if (!impl_) return {};
+    const auto found = impl_->module_entries.find(entry);
+    return found == impl_->module_entries.end() ? std::string() : impl_->modules.at(found->second.key).failure;
+}
+
+void BrowserScriptRuntime::history_changed(const std::string &url, const std::string &state_json)
+{
+    if (!active()) return;
+    impl_->url = url;
+    JSValue args[] {JS_NewStringLen(impl_->context, url.data(), url.size()),
+                    JS_NewStringLen(impl_->context, state_json.data(), state_json.size())};
+    impl_->result(impl_->call("__historyChanged", 2, args));
+    for (const auto value : args) JS_FreeValue(impl_->context, value);
+    impl_->jobs();
+}
+void BrowserScriptRuntime::view_changed(const std::string &type)
+{
+    if (!active()) return;
+    JSValue argument = JS_NewString(impl_->context, type.c_str());
+    impl_->result(impl_->call("__viewChanged", 1, &argument));
+    JS_FreeValue(impl_->context, argument);
+    impl_->jobs();
+}
+
 bool BrowserScriptRuntime::evaluate(const std::string &source, const std::string &url)
 {
     if (!active()) return false;

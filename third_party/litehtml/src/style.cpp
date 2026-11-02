@@ -23,6 +23,39 @@ bool parse_border_width(const css_token& tok, css_length& width);
 bool parse_font_family(const css_token_vector& tokens, string& font_family);
 bool parse_font_weight(const css_token& tok, css_length& weight);
 
+// Two-dimensional translations are implemented for out-of-flow positioned
+// boxes. Reject an unsupported function as a whole declaration: applying only
+// the translate prefix of a rotate/scale list would change its meaning.
+static bool parse_positioned_translation(const css_token_vector& tokens, length_vector& result)
+{
+    if (tokens.size() == 1 && tokens[0].ident() == "none") return true;
+    if (tokens.empty() || tokens.size() > 32) return false;
+    for (const auto& token : tokens)
+    {
+        if (token.type != CV_FUNCTION) return false;
+        const auto function = lowcase(token.name);
+        const auto& args = token.value;
+        css_length x(0), y(0);
+        if (function == "translatex" || function == "translatey")
+        {
+            css_length value;
+            if (args.size() != 1 || !value.from_token(args[0], f_length_percentage)) return false;
+            if (function == "translatex") x = value; else y = value;
+        }
+        else if (function == "translate")
+        {
+            if ((args.size() != 1 && args.size() != 3) ||
+                !x.from_token(args[0], f_length_percentage)) return false;
+            if (args.size() == 3 && (args[1].type != COMMA ||
+                !y.from_token(args[2], f_length_percentage))) return false;
+        }
+        else return false;
+        result.push_back(x);
+        result.push_back(y);
+    }
+    return true;
+}
+
 std::map<string_id, string> style::m_valid_values =
 {
 	{ _display_, style_display_strings },
@@ -318,6 +351,13 @@ void style::add_property(string_id name, const css_token_vector& value, const st
 
 	switch (name)
 	{
+    case _transform_:
+    {
+        length_vector translation;
+        if (parse_positioned_translation(value, translation))
+            add_parsed_property(name, property_value(translation, important));
+        return;
+    }
 	//  =============================  SINGLE KEYWORD  =============================
 
 	case _display_:

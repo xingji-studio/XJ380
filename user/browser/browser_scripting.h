@@ -27,6 +27,9 @@ static bool browser_same_origin(const std::string &left, const std::string &righ
     return origin(a) == origin(b);
 }
 
+#include "browser_modules.h"
+#include "browser_history.h"
+
 void BrowserApp::execute_script(const std::string &source, const std::string &url)
 {
     if (!script_runtime_ || source.empty() || source.size() > 2 * 1024 * 1024 ||
@@ -42,6 +45,23 @@ void BrowserApp::initialize_scripts(const std::string &url)
     if (!document_) return;
     BrowserScriptHost host;
     host.monotonic_ms = [] { return browser_http_now_ms(); };
+    host.current_url = [this] { return current_url_; };
+    host.history_update = [this](const std::string &target, bool replace, const std::string &state) {
+        return update_script_history(target, replace, state);
+    };
+    host.history_state = [this] {
+        if (loading_) return loading_history_state_;
+        return history_index_ >= 0 && history_index_ < static_cast<int>(history_states_.size()) ?
+            history_states_[history_index_].script_state : std::string("null");
+    };
+    host.history_length = [this] { return static_cast<unsigned>(history_.size()); };
+    host.history_go = [this](int delta) { script_history_delta_ = delta; script_history_go_pending_ = true; };
+    host.viewport = [this] { return script_viewport(); };
+    host.scroll_to = [this](double x, double y) {
+        if (!std::isfinite(x) || !std::isfinite(y)) return;
+        script_scroll_x_ = x; script_scroll_y_ = y; script_scroll_pending_ = true;
+    };
+    host.link_added = [this](const litehtml::element::ptr &node) { queue_script_link(node); };
     host.navigate = [this](const std::string &target, bool replace) {
         const auto resolved = resolve_url(target, base_url_);
         if (!resolved.empty())
@@ -123,10 +143,14 @@ void BrowserApp::initialize_scripts(const std::string &url)
         script_submission_ = node;
         script_navigation_.clear();
     };
-    host.get_cookie = [url] { return browser_document_cookie(url); };
-    host.set_cookie = [url](const std::string &value) { browser_set_document_cookie(url, value); };
+    host.get_cookie = [this] { return browser_document_cookie(current_url_); };
+    host.set_cookie = [this](const std::string &value) { browser_set_document_cookie(current_url_, value); };
     host.log = [this](const std::string &message) { log_line("JavaScript: " + message.substr(0, 2048)); };
     host.script_added = [this](const litehtml::element::ptr &node) {
+        if (!browser_connected_node(node, document_)) return;
+        started_script_nodes_.erase(std::remove_if(started_script_nodes_.begin(), started_script_nodes_.end(),
+            [](const auto &weak) { return weak.expired(); }), started_script_nodes_.end());
+        for (const auto &weak : started_script_nodes_) if (weak.lock() == node) return;
         if (std::find(dynamic_scripts_.begin(), dynamic_scripts_.end(), node) == dynamic_scripts_.end())
         {
             if (dynamic_scripts_.size() >= 128) return;
@@ -135,7 +159,11 @@ void BrowserApp::initialize_scripts(const std::string &url)
         }
         const std::string source = node->get_attr("src", "");
         if (!source.empty() && is_executable_script_type(node->get_attr("type", "")))
-            enqueue_resource(resolve_url(source, base_url_), BrowserScript, 1);
+        {
+            const auto target = resolve_url(source, base_url_);
+            if (!is_module_script_type(node->get_attr("type", "")) || browser_same_origin(current_url_, target))
+                enqueue_resource(target, BrowserScript, 1);
+        }
     };
     script_runtime_ = std::make_unique<BrowserScriptRuntime>();
     script_runtime_->attach(document_, url, std::move(host));
@@ -143,7 +171,8 @@ void BrowserApp::initialize_scripts(const std::string &url)
     std::vector<litehtml::element::ptr> script_nodes;
     for (const auto &node : document_->root()->select_all("script"))
     {
-        if (!is_executable_script_type(node->get_attr("type", ""))) continue;
+        if (!is_executable_script_type(node->get_attr("type", "")) ||
+            (node->get_attr("nomodule") && !is_module_script_type(node->get_attr("type", "")))) continue;
         bool inert = false;
         for (auto parent = node->parent(); parent; parent = parent->parent())
             if (std::strcmp(parent->get_tagName(), "template") == 0 ||
@@ -154,6 +183,7 @@ void BrowserApp::initialize_scripts(const std::string &url)
     {
         deferred_scripts_[i].node = script_nodes[i];
         script_runtime_->retain_node(script_nodes[i]);
+        started_script_nodes_.push_back(script_nodes[i]);
     }
     BrowserScriptScope script_scope(processing_scripts_);
     for (auto &program : deferred_scripts_)
@@ -184,6 +214,7 @@ void BrowserApp::initialize_scripts(const std::string &url)
     processing_scripts_ = false;
     sync_script_document();
     flush_script_submission();
+    flush_script_effects();
 }
 
 void BrowserApp::flush_script_submission()
@@ -244,12 +275,14 @@ void BrowserApp::sync_script_document()
 bool BrowserApp::dispatch_script(const litehtml::element::ptr &target, const std::string &type,
                                   const std::string &key, int key_code)
 {
-    if (!script_runtime_ || processing_scripts_ || !target) return false;
+    if (!script_runtime_ || processing_scripts_) return false;
     BrowserScriptScope script_scope(processing_scripts_);
     const bool prevented = script_runtime_->dispatch(target, type, key, key_code);
+    pump_module_requests();
     processing_scripts_ = false;
     sync_script_document();
     flush_script_submission();
+    flush_script_effects();
     const bool navigation = !script_navigation_.empty();
     if (navigation && !loading_)
     {
@@ -265,17 +298,42 @@ void BrowserApp::pump_scripts()
     if (!script_runtime_ || processing_scripts_ || loading_ || load_pending_) return;
     BrowserScriptScope script_scope(processing_scripts_);
     const unsigned serial = navigation_serial_;
+    pump_module_requests();
     bool waiting_defer = false;
     for (auto &program : deferred_scripts_)
     {
         if (program.applied) continue;
+        if (!program.async && waiting_defer) continue;
+        if (program.module)
+        {
+            if (!start_module_script(program))
+            {
+                if (!program.applied && !program.async) waiting_defer = true;
+                continue;
+            }
+            const auto state = script_runtime_->module_state(program.module_entry);
+            if (state == BrowserScriptModuleState::Loading)
+            {
+                if (!program.async) waiting_defer = true;
+                continue;
+            }
+            // Starting evaluation unblocks parser-deferred ordering and DCL.
+            // A top-level await continues through the native Promise queue.
+            program.applied = true;
+            const bool started = script_runtime_->module_evaluation_started(program.module_entry);
+            if (state == BrowserScriptModuleState::Rejected)
+                log_line("Module " + program.url + ": " + script_runtime_->module_error(program.module_entry));
+            if (!started || !program.url.empty()) script_runtime_->dispatch(program.node, started ? "load" : "error");
+            script_runtime_->release_node(program.node);
+            if (!script_navigation_.empty()) break;
+            continue;
+        }
         const auto *job = resource_jobs_.find(program.url);
         if (job && !job->finished)
         {
             if (!program.async) waiting_defer = true;
             continue;
         }
-        if (!program.async && waiting_defer) continue;
         program.applied = true;
         const bool fetched = job && job->response.ok && job->response.status_code >= 200 &&
                              job->response.status_code < 300;
@@ -301,6 +359,29 @@ void BrowserApp::pump_scripts()
             script_runtime_->release_node(node);
             continue;
         }
+        if (node->get_attr("nomodule") && !is_module_script_type(node->get_attr("type", "")))
+        {
+            dynamic_scripts_.erase(dynamic_scripts_.begin() + i);
+            script_runtime_->release_node(node);
+            continue;
+        }
+        if (is_module_script_type(node->get_attr("type", "")))
+        {
+            DeferredScript program;
+            program.node = node;
+            program.module = program.async = true;
+            program.parser_inserted = false;
+            program.base = base_url_;
+            program.integrity = node->get_attr("integrity", "");
+            const std::string src = node->get_attr("src", "");
+            if (!src.empty()) program.url = resolve_url(src, base_url_);
+            else node->get_text(program.source);
+            started_script_nodes_.push_back(node);
+            deferred_scripts_.push_back(std::move(program));
+            dynamic_scripts_.erase(dynamic_scripts_.begin() + i);
+            ++executed;
+            continue;
+        }
         const std::string src = node->get_attr("src", "");
         const auto url = src.empty() ? current_url_ : resolve_url(src, base_url_);
         std::string source;
@@ -323,6 +404,7 @@ void BrowserApp::pump_scripts()
             if (!fetched) log_line("Script load failed: " + url);
         }
         dynamic_scripts_.erase(dynamic_scripts_.begin() + i);
+        started_script_nodes_.push_back(node);
         ++executed;
         script_runtime_->set_current_script(node);
         if (fetched) execute_script(source, url);
@@ -331,16 +413,25 @@ void BrowserApp::pump_scripts()
         script_runtime_->release_node(node);
     }
     const bool dom_programs_done = std::all_of(deferred_scripts_.begin(), deferred_scripts_.end(),
-                                             [](const auto &script) { return script.applied || script.async; });
+        [](const auto &script) { return script.applied || script.async || !script.parser_inserted; });
     if (dom_programs_done && !script_dom_ready_ && script_navigation_.empty())
     { script_dom_ready_ = true; script_runtime_->lifecycle("DOMContentLoaded"); }
-    if (script_dom_ready_ && !script_load_ready_ && !resource_jobs_.pending() && dynamic_scripts_.empty())
-    { script_load_ready_ = true; script_runtime_->lifecycle("load"); }
     script_runtime_->pump(browser_http_now_ms());
+    pump_module_requests();
+    pump_script_links();
+    // A stylesheet load listener can queue import() (as Vite does for lazy
+    // routes). Publish that work before deciding whether the queue is idle.
+    pump_module_requests();
+    const bool all_programs_started = std::all_of(deferred_scripts_.begin(), deferred_scripts_.end(),
+        [](const auto &script) { return script.applied; });
+    if (script_dom_ready_ && !script_load_ready_ && all_programs_started && !resource_jobs_.pending() &&
+        dynamic_scripts_.empty() && script_links_.empty())
+    { script_load_ready_ = true; script_runtime_->lifecycle("load"); }
     processing_scripts_ = false;
     if (serial != navigation_serial_ || load_pending_) return;
     sync_script_document();
     flush_script_submission();
+    flush_script_effects();
     if (!script_navigation_.empty())
     {
         const auto target = std::move(script_navigation_);
