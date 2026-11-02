@@ -99,18 +99,27 @@ XJ380/
 ```bash
 git submodule update --init --recursive
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja all -j"$(nproc)"
-ninja -f build.ninja vdisk
-ninja -f build.ninja run
-ninja -f build.ninja justrun
-ninja -f build.ninja clean
-ninja -f build.ninja format
-ninja -f build.ninja check
-ninja -f build.ninja gen.clangd
-ninja -f build.ninja prepare
+./ninja -f build.ninja all -j"$(nproc)"
+./ninja -f build.ninja vdisk
+./ninja -f build.ninja run
+./ninja -f build.ninja justrun
+./ninja -f build.ninja clean
+./ninja -f build.ninja format
+./ninja -f build.ninja check
+./ninja -f build.ninja gen.clangd
+./ninja -f build.ninja prepare
 ```
 
 ## BUILD / RUN NOTES
+
+- Use the project `./ninja` entry point for build, clean, and Ninja tools. A root
+  `.dontclean` entry means the workspace is in use: stop new operations and do
+  not remove another user's marker automatically. The wrapper also blocks
+  built-in `-t clean`/`-t cleandead`, which bypass build graph rules. See
+  `docs/BUILD_LOCK.md` for the PATH setup and limits; the marker does not stop
+  commands already running.
+- Keep the root `ninja` wrapper executable in Git; use `git add --chmod=+x ninja`
+  when staging it on filesystems with `core.filemode=false`.
 - Defaults: `DEBUG=1`, `SMP=4`, `SUDO=1`, `KVM=1`.
 - `DEBUG=1` adds QEMU `-s -S`; `KVM=0` uses `-cpu max`; `SUDO=0` disables the QEMU sudo wrapper.
 - `DISPLAY_BACKEND` is the QEMU display backend (`gtk` by default), not X11 `$DISPLAY`.

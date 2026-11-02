@@ -16,6 +16,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+try:
+    from tools.build_guard import require_unlocked
+except ModuleNotFoundError:
+    from build_guard import require_unlocked
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build.ninja"
@@ -1283,6 +1291,7 @@ def write_if_changed(path: Path, content: str) -> bool:
 
 
 def main() -> None:
+    require_unlocked(ROOT)
     # Generation is deterministic for a given checkout/environment.  Toolchain
     # probes happen here so generated flags and Rust library paths are visible
     # at the top of build.ninja.
@@ -1514,7 +1523,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1527,7 +1536,8 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json", "always_refresh_manifest"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+         "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
     )

@@ -11,6 +11,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+try:
+    from tools.build_guard import require_unlocked
+except ModuleNotFoundError:
+    from build_guard import require_unlocked
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -449,6 +457,7 @@ def run_qemu() -> None:
 
 
 def clean() -> None:
+    require_unlocked(ROOT)
     for rel in ("out", "XJ380.img", "serial.log", "kernel/build_config.h"):
         rm_rf(ROOT / rel)
     print("Removed build files.")
@@ -786,6 +795,7 @@ def browser_builtins() -> None:
 
 
 def main() -> None:
+    require_unlocked(ROOT)
     parser = argparse.ArgumentParser()
     parser.add_argument("command")
     parser.add_argument("--fs", choices=("fat32", "ext4"), help="filesystem for vdisk/complete (or VDISK_FS)")

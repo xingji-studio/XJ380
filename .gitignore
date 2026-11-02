@@ -18,6 +18,7 @@ out/draw.o
 .config
 .ninja_deps
 .ninja_log
+/.dontclean
 __pycache__/
 *.py[cod]
 include/generated/
