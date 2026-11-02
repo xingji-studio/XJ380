@@ -59,6 +59,7 @@ static bool g_dragging_icon = false;
 static bool g_icon_drag_moved = false;
 static int  g_last_click_icon = -1;
 static UINT64 g_last_click_ns = 0;
+static UINT64 g_double_click_ns = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS * 1000000ULL;
 
 static const UINT32 WIDGET_GLASS       = 0x12324ae8;
 static const UINT32 WIDGET_GLASS_SOFT  = 0x1d4c69dd;
@@ -113,6 +114,14 @@ static void redraw_desktop();
 static const char *desktop_icon_key(int index);
 static void set_saved_icon_slot(const char *key, int slot);
 static void load_desktop_settings(DesktopSettings *settings);
+
+static void load_mouse_settings()
+{
+    UINT64 timeout = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    __atomic_store_n(&g_double_click_ns, timeout * 1000000ULL, __ATOMIC_RELEASE);
+}
 
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
@@ -1066,10 +1075,8 @@ static void open_desktop_icon_on_double_click(int x, int y)
     }
 
     UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
-    UINT64 double_click_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
-    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
-    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
-    UINT64 double_click_ns = double_click_ms * 1000000ULL;
+    // The message thread must not read/parse settings between the two clicks.
+    UINT64 double_click_ns = __atomic_load_n(&g_double_click_ns, __ATOMIC_ACQUIRE);
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
                            now_ns - g_last_click_ns <= double_click_ns;
     if (is_double_click)
@@ -1116,11 +1123,12 @@ static void move_icon_drag(int x, int y)
     }
 }
 
-static void end_icon_drag(int x, int y)
+static bool end_icon_drag(int x, int y)
 {
-    if (!g_dragging_icon) return;
+    if (!g_dragging_icon) return false;
     move_icon_drag(x, y);
-    if (g_icon_drag_moved)
+    bool icon_dragged = g_icon_drag_moved;
+    if (icon_dragged)
     {
         int target_slot = g_drag_preview_slot;
         int target_icon = -1;
@@ -1141,7 +1149,10 @@ static void end_icon_drag(int x, int y)
     g_dragging_icon = false;
     g_icon_drag_moved = false;
     g_drag_icon = -1;
-    g_needs_redraw = true;
+    // A click changes no pixels. Reloading the wallpaper here delays the next
+    // click; only an actual drag needs its preview/layout repainted.
+    if (icon_dragged) g_needs_redraw = true;
+    return icon_dragged;
 }
 
 static bool open_widget_app_at(int x, int y)
@@ -1224,8 +1235,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         int x = (int)hData;
         int y = (int)lData;
-        bool icon_dragged = g_dragging_icon && g_icon_drag_moved;
-        end_icon_drag(x, y);
+        bool icon_dragged = end_icon_drag(x, y);
         if (handle_context_menu_click(x, y))
         {
             reset_desktop_double_click();
@@ -1280,6 +1290,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     if (g_desktop_handle == 0) return 1;
 
     xapi_GetWindowSize(g_desktop_handle, &g_screen_width, &g_screen_height);
+    load_mouse_settings();
     SetMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
     load_widget_settings();
     load_icon_settings();
@@ -1305,11 +1316,11 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
         {
             refresh_widget_area();
         }
-        // if (++settings_poll_ticks >= 5)
-        // {
-        //     settings_poll_ticks = 0;
-        //     poll_desktop_settings();
-        // }
+        if (!g_dragging_icon && ++settings_poll_ticks >= 5)
+        {
+            settings_poll_ticks = 0;
+            load_mouse_settings();
+        }
         xapi_Sleep(g_dragging_icon ? 16 : 200);
     }
 
