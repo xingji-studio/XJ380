@@ -78,6 +78,11 @@ WINDOWLS *sht_found_win(XWM_INFO *, SHEET_INFO *, SHEET *);
 void draw_rect(SHEET_INFO *, SHEET *, int,int,int,int,const SHEET_BUFFER &);
 void draw_line(SHEET_INFO *, SHEET *, int,int,int,int,const SHEET_BUFFER &);
 void do_message(uint64_t,uint64_t,uint64_t,MsgPrcor,tcb_t);
+#include <xtext.h>
+bool text_measure(const char *, int, bool, XTextMetrics *);
+int text_prefix_advance(const char *, size_t, int, bool = false);
+bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);
+bool text_draw_centered(SHEET *, const char *, SHEET_BUFFER, int, int, int, int, int, bool = false);
 uint64_t calc_ttf_length(char *, int);
 void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *, SHEET_BUFFER, unsigned,unsigned,int,uint32_t *);
 bool LoadPicture(SHEET_BUFFER *, int,int,char *);
@@ -119,6 +124,8 @@ inline bool copy_from_user_pagedir(page_directory_t *, void *out, const void *in
 inline bool copy_to_user_pagedir(page_directory_t *, void *out, const void *in, size_t n)
 { if (!out) return false; std::memcpy(out,in,n); return true; }
 ''')
+            stub("xtext.h", (ROOT / "include/xtext.h").read_text())
+            stub("graphics/text_layout.h", (ROOT / "include/graphics/text_layout.h").read_text())
             binary = tmp / "paint-controls"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-write-strings", "-Wno-unused-parameter", "-pthread", "-fno-pie", "-no-pie",

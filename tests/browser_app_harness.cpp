@@ -166,6 +166,7 @@ extern "C" void xapi_DrawText(HDLE, unsigned, unsigned, WSTR text, unsigned, uns
     if (std::strstr(text, "marker")) ++marker_draws;
 }
 extern "C" void xapi_DrawSWText(HDLE, unsigned, unsigned, WSTR, unsigned) {}
+#include "browser_text_api_stubs.h"
 extern "C" unsigned long long xapi_CalcTextWidth(WSTR text, unsigned)
 {
     ++text_measurements;
@@ -319,11 +320,33 @@ static void test_clip(BrowserApp &app)
     description.size = 16;
     const auto font = app.container_.create_font(description, nullptr, nullptr);
     writes.clear();
+    text_draws.clear();
     app.container_.draw_text(1, "long text", font, {}, litehtml::position(-5, 15, 100, 20));
-    assert(!writes.empty());
-    for (const auto &write : writes)
-        assert(write.target == 1 && write.x >= 10 && write.y >= 10 && write.x + write.width <= 40 && write.y + write.height <= 40);
+    assert(writes.empty() && text_draws.size() == 1);
+    const auto &draw = text_draws.back();
+    assert(draw.target == 1 && draw.x == -5 && draw.y == 28 && draw.text == "long text");
+    assert(draw.style.unit == XTEXT_SIZE_EM_PIXELS && draw.style.anchor == XTEXT_ANCHOR_BASELINE);
+    assert(draw.clipped && draw.clip.x == 10 && draw.clip.y == 10 && draw.clip.width == 30 && draw.clip.height == 30);
     app.container_.delete_font(font);
+    for (const unsigned size : {8U, 16U, 31U})
+    {
+        description.size = static_cast<float>(size);
+        description.family = "monospace";
+        litehtml::font_metrics fm;
+        const auto mono = app.container_.create_font(description, nullptr, &fm);
+        assert(fm.ascent == static_cast<float>(size - 3) && fm.descent == 5.0f);
+        assert(fm.height == static_cast<float>(size + 2) && fm.x_height == static_cast<float>(size / 2));
+        assert(app.container_.text_width("AV", mono) == 14.0f);
+        for (const char *text : {"Agyp", "中英Agyp", "AV"})
+        {
+            text_draws.clear();
+            app.container_.draw_text(1, text, mono, {}, litehtml::position(-3, 11, 100, 20));
+            assert(text_draws.size() == 1 && text_draws[0].text == text);
+            assert(text_draws[0].x == -3 && text_draws[0].y == static_cast<int>(size + 8));
+            assert(text_draws[0].style.font == XTEXT_FONT_MONO && text_draws[0].style.size == size);
+        }
+        app.container_.delete_font(mono);
+    }
     app.container_.end_draw();
 }
 
@@ -697,6 +720,19 @@ static void test_modern_chrome()
     assert(text_measurements < 64);
     assert(!view.text.empty() && view.first > 0 && view.caret <= 200);
     assert(ime_utf8_valid(view.text.c_str(), view.text.size() + 1));
+    const auto av = browser_ui::input_view("AV", 2, 1, 100);
+    assert(av.text == "AV" && av.caret == 5); // A advance8 + AV kerning-2 - ink_left1.
+    assert(browser_ui::text_position("AV", 2) == 13);
+    assert(browser_ui::text_position("A", 1) == 7);
+    assert(text_positions.back().text == "A");
+    browser_ui::Canvas canvas;
+    canvas.begin({0, 0, 120, 40}, 0xffffffff);
+    text_draws.clear();
+    canvas.text_with_style({0, 0, 120, 40}, "AV", 0x000000ff,
+                            browser_ui::text_style(24, XTEXT_SIZE_EM_PIXELS));
+    canvas.present(1);
+    assert(text_draws.size() == 1 && text_draws[0].style.unit == XTEXT_SIZE_EM_PIXELS);
+    assert(text_draws[0].style.size == 24 && text_draws[0].style.anchor == XTEXT_ANCHOR_REFERENCE);
 }
 
 

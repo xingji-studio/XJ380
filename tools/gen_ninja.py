@@ -672,6 +672,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
                                    extra_flags="-mgeneral-regs-only -mno-red-zone"))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
+    rust_text = ROOT / "user/rust_text.rs"
     targets.append(
         rust_gui_app(
             n,
@@ -682,7 +683,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
         )
     )
     targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
@@ -699,7 +700,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n],
+            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n, rust_text],
         )
     )
     targets.append(
@@ -712,7 +713,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
         )
     )
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
@@ -783,7 +784,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
             link_inputs=libvterm_objs,
         )
     )
@@ -1503,6 +1504,7 @@ def main() -> None:
         "user/launcher/launcher.rs",
         "user/launcher/xapi_keys.rs",
         "user/rust_i18n.rs",
+        "user/rust_text.rs",
         "user/elfrun/elfrun.cpp",
         "user/msgtest.cpp",
     ]

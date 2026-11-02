@@ -70,6 +70,27 @@ void draw_line(SHEET_INFO *s, SHEET *target, int x1,int y1,int x2,int y2,const S
 { draw_rect(s,target,x1,y1,x2,y2,color); }
 void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *text, SHEET_BUFFER, unsigned,unsigned,int,uint32_t *w)
 { assert(!spin_depth); *w = (uint32_t)std::strlen(text) * 6; }
+int text_prefix_advance(const char *, size_t bytes, int, bool)
+{ assert(!spin_depth); return (int)bytes * 6; }
+bool text_measure(const char *text, int, bool, XTextMetrics *metrics)
+{
+    assert(!spin_depth);
+    *metrics = {};
+    metrics->advance_x = text ? (int)std::strlen(text) * 6 : 0;
+    metrics->reference_top = -13;
+    metrics->reference_bottom = 3;
+    metrics->line_height = 23;
+    return true;
+}
+bool ttf_text_draw(SHEET *target, const XTextRequest *request, const char *, XTextMetrics *)
+{
+    assert(!spin_depth && (!require_private_draw || target != &source));
+    assert(request->style.anchor == XTEXT_ANCHOR_BASELINE);
+    return true;
+}
+bool text_draw_centered(SHEET *target, const char *text, SHEET_BUFFER color,
+                        int x, int y, int width, int height, int size, bool mono)
+{ return text_draw_in_rect(target, text, color, x, y, width, height, size, mono, true); }
 bool LoadPicture(SHEET_BUFFER *p, int w,int h,char *)
 { assert(!spin_depth); ++decodes; std::memset(p, 220, w * h * sizeof(*p)); return true; }
 void LoadPictureOgM(SHEET_BUFFER **p, char *)

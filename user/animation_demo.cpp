@@ -122,9 +122,9 @@ static void paint_values(int linear, int ease_out)
 static void paint_labels()
 {
     xapi_DrawRect(demo_window, 0, 0, 419, 189, 0xffffffffU, true);
-    xapi_DrawText(demo_window, 20, 18, (char *)"Linear: 0 -> 300 in 1200 ms", 11, 0x202020ffU);
-    xapi_DrawText(demo_window, 20, 78, (char *)"Ease out cubic: same distance and time", 11, 0x202020ffU);
-    xapi_DrawText(demo_window, 20, 152, (char *)"Click to replay. Press M to move the window.", 11, 0x404040ffU);
+    xapi_DrawTextTop(demo_window, 20, 18, (char *)"Linear: 0 -> 300 in 1200 ms", 11, 0x202020ffU);
+    xapi_DrawTextTop(demo_window, 20, 78, (char *)"Ease out cubic: same distance and time", 11, 0x202020ffU);
+    xapi_DrawTextTop(demo_window, 20, 152, (char *)"Click to replay. Press M to move the window.", 11, 0x404040ffU);
     paint_values(0, 0);
     xapi_RefreshWindow(demo_window);
 }

@@ -72,7 +72,7 @@ inline void spin_unlock(spin_t *lock) {
 #pragma once
 #include <test_platform.h>
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
-struct SHEET {};
+struct SHEET { void *buffer; uint32_t width, height; };
 struct SHEET_INFO { uint32_t scrx, scry; };
 struct XWM_INFO {};
 struct WINDOWLS {};
@@ -83,9 +83,14 @@ void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
 """)
         stub("proto.hpp", "#pragma once\n#include <krlibc.h>\n#include <graphics/sheet.h>\n"
              "#define MIN(a,b) ((a)<(b)?(a):(b))\n#define MAX(a,b) ((a)>(b)?(a):(b))\n")
-        stub("ttf.h", "#pragma once\n#include <test_platform.h>\n"
+        stub("ttf.h", "#pragma once\n#include <test_platform.h>\n#include <graphics/sheet.h>\n"
+             "#include <xtext.h>\n"
+             "bool text_measure(const char *, int, bool, XTextMetrics *);\n"
+             "bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);\n"
              "void TTF_Measure(int *, unsigned *, unsigned *, int);\n"
              "unsigned char *TTF_Print(int *, unsigned *, unsigned *, int);\n")
+        stub("xtext.h", (ROOT / "include/xtext.h").read_text())
+        stub("graphics/text_layout.h", (ROOT / "include/graphics/text_layout.h").read_text())
         source = (ROOT / "special/syscall.cpp").read_text()
         start = source.index("    case XAPI_HIGHLIGHT_NOTICE:")
         cases = source[start:source.index("    case XAPI_CREATE_WINDOW:", start)]
@@ -134,6 +139,9 @@ void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
 
     def test_centering_text_fade_damage_and_raster_cache(self):
         self.scenario("render")
+
+    def test_signed_ink_overhangs_preserve_logical_center_and_reference_baseline(self):
+        self.scenario("bearings")
 
     def test_warning_preemption_full_replay_and_warning_fifo(self):
         self.scenario("replay")

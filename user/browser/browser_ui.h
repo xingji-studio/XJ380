@@ -4,6 +4,7 @@
 #include "../xapi/include/ime_utf8.h"
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -126,12 +127,44 @@ struct InputView
     int first = 0, caret = 0;
 };
 
-inline int text_width(const std::string &value, unsigned size = 10)
+inline XTextStyle text_style(unsigned size, unsigned unit = XTEXT_SIZE_NATIVE, const std::string &family = {})
 {
-    return value.empty() ? 0 : static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(value.c_str()), size));
+    std::string lower = family;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+    const bool mono = lower.find("monospace") != std::string::npos || lower.find("courier") != std::string::npos ||
+                      lower.find("consolas") != std::string::npos;
+    return {mono ? XTEXT_FONT_MONO : XTEXT_FONT_UI, size, unit, XTEXT_ANCHOR_REFERENCE, XTEXT_REFERENCE_AUTO, 0};
 }
 
-inline InputView input_view(const char *text, int length, int cursor, int width, unsigned size = 10)
+inline int text_width(const std::string &value, const XTextStyle &style)
+{
+    if (value.empty()) return 0;
+    XTextMetrics measured {};
+    return xapi_GetTextMetrics(&style, value.c_str(), &measured) < 0 ? 0 : measured.advance_x;
+}
+
+inline int text_width(const std::string &value, unsigned size = 10)
+{
+    return text_width(value, text_style(size));
+}
+
+inline int text_position(const std::string &value, unsigned byte_offset, const XTextStyle &style)
+{
+    int position = 0;
+    XTextMetrics measured {};
+    if (xapi_GetTextPosition(&style, value.c_str(), std::min<std::size_t>(byte_offset, value.size()), &position) < 0 ||
+        xapi_GetTextMetrics(&style, value.c_str(), &measured) < 0) return 0;
+    // Reference labels align their ink left edge. Keep the caret in that same
+    // full-run origin, including the kerning before the following character.
+    return std::max(0, position - (style.anchor == XTEXT_ANCHOR_REFERENCE ? measured.ink_left : 0));
+}
+
+inline int text_position(const std::string &value, unsigned byte_offset, unsigned size = 10)
+{
+    return text_position(value, byte_offset, text_style(size));
+}
+
+inline InputView input_view(const char *text, int length, int cursor, int width, const XTextStyle &style)
 {
     InputView result;
     if (width <= 0) return result;
@@ -152,7 +185,7 @@ inline InputView input_view(const char *text, int length, int cursor, int width,
     while (first < last)
     {
         const int middle = (first + last) / 2;
-        if (text_width(std::string(text + boundaries[middle], cursor - boundaries[middle]), size) > std::max(0, width - 3))
+        if (text_width(std::string(text + boundaries[middle], cursor - boundaries[middle]), style) > std::max(0, width - 3))
             first = middle + 1;
         else last = middle;
     }
@@ -161,13 +194,18 @@ inline InputView input_view(const char *text, int length, int cursor, int width,
     while (first < last)
     {
         const int middle = (first + last + 1) / 2;
-        if (text_width(std::string(text + result.first, boundaries[middle] - result.first), size) <= width) first = middle;
+        if (text_width(std::string(text + result.first, boundaries[middle] - result.first), style) <= width) first = middle;
         else last = middle - 1;
     }
     const int end = boundaries[first];
     result.text.assign(text + result.first, end - result.first);
-    result.caret = text_width(std::string(text + result.first, std::max(0, cursor - result.first)), size);
+    result.caret = text_position(result.text, std::max(0, cursor - result.first), style);
     return result;
+}
+
+inline InputView input_view(const char *text, int length, int cursor, int width, unsigned size = 10)
+{
+    return input_view(text, length, cursor, width, text_style(size));
 }
 
 // A single reusable UI raster surface avoids hundreds of drawing syscalls for
@@ -177,7 +215,8 @@ class Canvas
     struct Text
     {
         int x, y;
-        unsigned size;
+        XTextRect clip;
+        XTextStyle style;
         uint32_t color;
         std::string value;
     };
@@ -316,14 +355,25 @@ public:
         }
     }
 
+    void text_with_style(Rect rect, const std::string &value, uint32_t color, const XTextStyle &style)
+    {
+        const Rect layout = rect;
+        rect = rect.intersect(area_);
+        if (rect.empty() || value.empty()) return;
+        XTextMetrics measured {};
+        if (xapi_GetTextMetrics(&style, nullptr, &measured) < 0) return;
+        const int reference_height = measured.reference_bottom - measured.reference_top;
+        std::string clipped = value;
+        while (!clipped.empty() && text_width(clipped, style) > layout.w)
+            clipped.resize(ime_utf8_previous(clipped.c_str(), clipped.size()));
+        if (!clipped.empty())
+            texts_.push_back({layout.x, layout.y + (layout.h - reference_height) / 2,
+                              {rect.x, rect.y, rect.w, rect.h}, style, color, std::move(clipped)});
+    }
+
     void text(Rect rect, const std::string &value, uint32_t color, unsigned size = 10)
     {
-        rect = rect.intersect(area_);
-        if (rect.empty() || value.empty() || rect.h < static_cast<int>(size) + 2) return;
-        std::string clipped = value;
-        while (!clipped.empty() && text_width(clipped, size) > rect.w)
-            clipped.resize(ime_utf8_previous(clipped.c_str(), clipped.size()));
-        if (!clipped.empty()) texts_.push_back({rect.x, rect.y, size, color, std::move(clipped)});
+        text_with_style(rect, value, color, text_style(size));
     }
 
     void present(HDLE window)
@@ -331,7 +381,9 @@ public:
         if (area_.empty()) return;
         xapi_WriteBufferA(window, area_.x, area_.y, area_.w, area_.h, pixels_.data());
         for (const auto &text : texts_)
-            xapi_DrawText(window, text.x, text.y, const_cast<char *>(text.value.c_str()), text.size, text.color);
+        {
+            xapi_DrawTextEx(window, text.x, text.y, text.value.c_str(), &text.style, text.color, &text.clip);
+        }
     }
 };
 

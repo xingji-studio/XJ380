@@ -32,6 +32,7 @@
 #include <syscall/syscall.h>
 #include <task/pcb.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 
 void init_dock(SHEET_INFO *sht, SHEET *csheet)
 {
@@ -63,11 +64,11 @@ void init_shortcut_dock(SHEET_INFO *sht, SHEET *csheet)
 
     draw_studio_logo(sht, csheet, x1 + 8, 4);
 
-    print_box_ttf(sht, csheet, (char *)"文件", BLACK, x1 + 32, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"设置", BLACK, x1 + 32 + 25 + 8, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"终端", BLACK, x1 + 32 + 25 + 8 + 25 + 9, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"进程", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 1, 10);
-    print_box_ttf(sht, csheet, (char *)"关于", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 1, 10);
+    text_draw_in_rect(csheet, "文件", BLACK, x1 + 32, 0, 30, 24, 10, false, true);
+    text_draw_in_rect(csheet, "设置", BLACK, x1 + 32 + 25 + 8, 0, 30, 24, 10, false, true);
+    text_draw_in_rect(csheet, "终端", BLACK, x1 + 32 + 25 + 8 + 25 + 9, 0, 30, 24, 10, false, true);
+    text_draw_in_rect(csheet, "进程", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 0, 30, 24, 10, false, true);
+    text_draw_in_rect(csheet, "关于", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 0, 30, 24, 10, false, true);
     // PrintString(sht, ct_sheet, x1 + 32, 4, "Files", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8, 4, "Settings", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8 + 64 + 8, 4, "Terminal", BLACK);
@@ -76,7 +77,9 @@ void init_shortcut_dock(SHEET_INFO *sht, SHEET *csheet)
     tm time;
     time_read(&time);
     draw_rect(sht, csheet, x2 - 40, 0, x2 - 3, 23, DOCK_COL);
-    print_fmt_box_ttf(sht, csheet, BLACK, x2 - 40, 1, 10, "%02u:%02u", time.tm_hour % 24, time.tm_min);
+    char clock[8];
+    snprintf(clock, sizeof(clock), "%02u:%02u", time.tm_hour % 24, time.tm_min);
+    text_draw_in_rect(csheet, clock, BLACK, x2 - 44, 0, 42, 24, 10, true, true);
 }
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
@@ -439,8 +442,8 @@ void draw_app_message_box(char *title, char *text)
     int scdx = fbc_addr->horizontal_resolution * 13 / 16 - 1;
     draw_rect(sht_img, dock_ct_sheet, scdx - 300, 28, scdx, 128, DOCK_COL);
 
-    print_box_ttf(sht_img, dock_ct_sheet, title, BLACK, scdx - 300 + 8, 28, 16);
-    print_box_ttf(sht_img, dock_ct_sheet, text, BLACK, scdx - 300 + 8, 60, 10);
+    text_draw_in_rect(dock_ct_sheet, title, BLACK, scdx - 292, 32, 284, 30, 16);
+    text_draw_in_rect(dock_ct_sheet, text, BLACK, scdx - 292, 66, 284, 24, 10);
     refresh_part_sheet(sht_img, scdx - 300, 28, scdx, 128);
 
     delay_s_hp(5);
@@ -458,9 +461,9 @@ void draw_logo_menu()
     if (have_full_screen_app) return;
     int x1 = sht_img->scrx * 0.1875;
     draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 93, DOCK_COL);
-    print_box_ttf(sht_img, dock_ct_sheet, "重启", {0,0,0,255}, x1 + 8, 28, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, "关机", {0,0,0,255}, x1 + 8, 50, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, "刷新", {0,0,0,255}, x1 + 8, 72, 10);
+    text_draw_in_rect(dock_ct_sheet, "重启", {0, 0, 0, 255}, x1 + 8, 28, 84, 22, 10);
+    text_draw_in_rect(dock_ct_sheet, "关机", {0, 0, 0, 255}, x1 + 8, 50, 84, 22, 10);
+    text_draw_in_rect(dock_ct_sheet, "刷新", {0, 0, 0, 255}, x1 + 8, 72, 84, 22, 10);
     refresh_part_sheet(sht_img, x1, 28, x1 + 100, 94);
     logo_menu_just_born = true;
     logo_menu_is_open = true;

@@ -500,8 +500,8 @@ static void draw_centered_icon_text(const char *text, int index)
     int text_width = (int)xapi_CalcTextWidth((char *)text, 11);
     int x = icon_x(index) + ICON_CELL_W / 2 - text_width / 2;
     int y = icon_y(index) + ICON_SIZE + 1;
-    xapi_DrawText(g_desktop_handle, x, y + 1, (char *)text, 11, 0x000000ff);
-    xapi_DrawText(g_desktop_handle, x, y, (char *)text, 11, 0xffffffff);
+    xapi_DrawTextTop(g_desktop_handle, x, y + 1, (char *)text, 11, 0x000000ff);
+    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)text, 11, 0xffffffff);
 }
 
 static void draw_desktop_icon(const char *label, const char *icon_path, int index)
@@ -642,13 +642,13 @@ static void draw_widget_card(int x, int y, int w, int h, const char *title, cons
     xapi_DrawRect(g_desktop_handle, x, y, x + w, y + 3, WIDGET_BLUE, true);
     xapi_DrawRect(g_desktop_handle, x + 14, y + 16, x + 43, y + 45, WIDGET_GLASS_SOFT, true);
     if (icon != NULL) xapi_DrawFA(g_desktop_handle, x + 22, y + 22, 15, (char *)icon);
-    if (title != NULL) xapi_DrawText(g_desktop_handle, x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
+    if (title != NULL) xapi_DrawTextTop(g_desktop_handle, x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
 }
 
 static void draw_widget_status_text(int x, int y, const char *name, const char *value)
 {
-    xapi_DrawText(g_desktop_handle, x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
-    xapi_DrawText(g_desktop_handle, x + 82, y, (char *)value, 11, WIDGET_WHITE);
+    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
+    xapi_DrawTextTop(g_desktop_handle, x + 82, y, (char *)value, 11, WIDGET_WHITE);
 }
 
 static void format_memory_text(char *buffer, size_t size)
@@ -688,8 +688,8 @@ static void draw_clock_widget(int x, int y, int w)
         snprintf(date_text, sizeof(date_text), "%d 年 %d 月 %d 日", tm.tm_year, tm.tm_mon, tm.tm_mday);
     }
 
-    xapi_DrawText(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
-    xapi_DrawText(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
+    xapi_DrawTextTop(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_system_widget(int x, int y, int w)
@@ -755,7 +755,7 @@ static void draw_apps_widget(int x, int y, int w)
         xapi_DrawRect(g_desktop_handle, x1, y1, x2, y2, WIDGET_GLASS_SOFT, true);
         xapi_DrawRect(g_desktop_handle, x1, y1, x1 + 3, y2, WIDGET_BLUE_SOFT, true);
         xapi_DrawFA(g_desktop_handle, x1 + 14, y1 + 15, 16, (char *)g_widget_apps[i].icon);
-        xapi_DrawText(g_desktop_handle, x1 + 42, y1 + 16,
+        xapi_DrawTextTop(g_desktop_handle, x1 + 42, y1 + 16,
                       xj380_tr_lang(g_desktop_language, g_widget_apps[i].title_zh, g_widget_apps[i].title_en), 12,
                       WIDGET_WHITE);
     }
@@ -764,7 +764,7 @@ static void draw_apps_widget(int x, int y, int w)
 static void draw_note_line(const char *line, int x, int y)
 {
     if (line == NULL || line[0] == '\0') return;
-    xapi_DrawText(g_desktop_handle, x, y, (char *)line, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)line, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_note_widget(int x, int y, int w)
@@ -870,7 +870,7 @@ static void draw_context_menu()
     for (int i = 0; i < DESKTOP_MENU_COUNT; i++)
     {
         int item_y = y + i * DESKTOP_MENU_ITEM_H;
-        xapi_DrawText(g_desktop_handle, x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
+        xapi_DrawTextTop(g_desktop_handle, x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
         if (i + 1 < DESKTOP_MENU_COUNT) {
             xapi_DrawRect(g_desktop_handle, x + 8, item_y + DESKTOP_MENU_ITEM_H - 1,
                           x + DESKTOP_MENU_W - 8, item_y + DESKTOP_MENU_ITEM_H - 1,

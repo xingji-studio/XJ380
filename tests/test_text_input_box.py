@@ -36,7 +36,11 @@ class TextInputBoxTests(unittest.TestCase):
 #include <cstdint>
 struct SHEET { int bx, by; };
 struct SHEET_INFO {};
-using SHEET_BUFFER = uint32_t;
+struct SHEET_BUFFER {
+    uint8_t r, g, b, a;
+    SHEET_BUFFER(uint32_t value = 0) : r(value), g(0), b(0), a(255) {}
+    bool operator==(uint32_t value) const { return r == value; }
+};
 extern SHEET_INFO *sht_img;
 uint32_t getBX(SHEET_INFO *, SHEET *);
 uint32_t getBY(SHEET_INFO *, SHEET *);
@@ -55,9 +59,16 @@ void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
             stub("syscall/pxapi.h", "\n".join(re.findall(r"^#define\s+MSG_\w+\s+\d+.*$", messages, re.M)))
             stub("ttf.h", """
 #pragma once
+#include <xtext.h>
+bool text_measure(const char *, int, bool, XTextMetrics *);
+int text_prefix_advance(const char *, size_t, int, bool = false);
+bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);
+bool text_draw_centered(SHEET *, const char *, SHEET_BUFFER, int, int, int, int, int, bool = false);
 uint64_t calc_ttf_length(char *, int);
 void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *, SHEET_BUFFER, unsigned, unsigned, int, uint32_t *);
 """)
+            stub("xtext.h", (ROOT / "include/xtext.h").read_text())
+            stub("graphics/text_layout.h", (ROOT / "include/graphics/text_layout.h").read_text())
             binary = tmp / "text-input-test"
             subprocess.run(
                 [compiler, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",

@@ -43,6 +43,7 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/syscall.h>
 #include "../kernel/build_settings.h"
 #include <user/ctrlmenu.h>
@@ -60,8 +61,8 @@ extern mouse_dec ms_dec;
 
 static constexpr uint32_t POWER_CONFIRM_WIDTH  = 420;
 static constexpr uint32_t POWER_CONFIRM_HEIGHT = 142;
-static constexpr uint32_t POWER_CONFIRM_OK_X1  = 238;
-static constexpr uint32_t POWER_CONFIRM_OK_X2  = 328;
+static constexpr uint32_t POWER_CONFIRM_OK_X1  = 204;
+static constexpr uint32_t POWER_CONFIRM_OK_X2  = 294;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y1 = 100;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y2 = 126;
 static constexpr uint64_t XAPI_WAIT_POLL_NS     = 1000000ULL;
@@ -1373,19 +1374,20 @@ static void xapi_draw_power_confirm(SHEET *sheet, uint64_t action)
     draw_rect(sht_img, sheet, POWER_CONFIRM_WIDTH - 1, 0, POWER_CONFIRM_WIDTH - 1, POWER_CONFIRM_HEIGHT - 1,
               {0xd8, 0xe0, 0xeb, 0xff});
 
-    print_box_ttf(sht_img, sheet, (char *)title, {0x15, 0x22, 0x35, 0xff}, 24, 20, 16);
-    print_box_ttf(sht_img, sheet, (char *)body, {0x60, 0x70, 0x85, 0xff}, 24, 54, 11);
-    print_box_ttf(sht_img, sheet, (char *)"按 Enter 确认，Esc 取消", {0x60, 0x70, 0x85, 0xff}, 24, 80, 10);
+    text_draw_in_rect(sheet, title, {0x15, 0x22, 0x35, 0xff}, 24, 16, 372, 34, 16);
+    text_draw_in_rect(sheet, body, {0x60, 0x70, 0x85, 0xff}, 24, 52, 372, 24, 11);
+    text_draw_in_rect(sheet, "按 Enter 确认，Esc 取消", {0x60, 0x70, 0x85, 0xff}, 24, 78, 372, 20, 10);
 
     draw_rect(sht_img, sheet, POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y1, POWER_CONFIRM_OK_X2, POWER_CONFIRM_BTN_Y2,
               {0x28, 0x78, 0xf0, 0xff});
-    print_box_ttf(sht_img, sheet, (char *)"确认", {0xff, 0xff, 0xff, 0xff}, POWER_CONFIRM_OK_X1 + 28,
-                  POWER_CONFIRM_BTN_Y1 + 6, 10);
+    text_draw_in_rect(sheet, "确认", {0xff, 0xff, 0xff, 0xff}, POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y1,
+                      POWER_CONFIRM_OK_X2 - POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y2 - POWER_CONFIRM_BTN_Y1,
+                      10, false, true);
 
     draw_rect(sht_img, sheet, POWER_CONFIRM_OK_X2 + 12, POWER_CONFIRM_BTN_Y1, POWER_CONFIRM_OK_X2 + 102,
               POWER_CONFIRM_BTN_Y2, {0xee, 0xf2, 0xf7, 0xff});
-    print_box_ttf(sht_img, sheet, (char *)"取消", {0x15, 0x22, 0x35, 0xff}, POWER_CONFIRM_OK_X2 + 40,
-                  POWER_CONFIRM_BTN_Y1 + 6, 10);
+    text_draw_in_rect(sheet, "取消", {0x15, 0x22, 0x35, 0xff}, POWER_CONFIRM_OK_X2 + 12,
+                      POWER_CONFIRM_BTN_Y1, 90, POWER_CONFIRM_BTN_Y2 - POWER_CONFIRM_BTN_Y1, 10, false, true);
 }
 
 static bool xapi_confirm_power_action(uint64_t action)

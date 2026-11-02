@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 // SPDX-License-Identifier: Apache-2.0
 // Original native installer UI. Window callbacks only enqueue input; the main
 // user TCB owns all versioned service requests and opaque handles.
@@ -44,7 +45,7 @@ bool inside(UINT64 x, UINT64 y, int left, int top, int right, int bottom)
 
 void label(int x, int y, const char *value, UINT32 color = text)
 {
-    xapi_DrawSWText(window_handle, x, y, (char *)value, color);
+    xapi_DrawMonoTextTop(window_handle, x, y, (char *)value, color);
 }
 
 void rect(int left, int top, int right, int bottom, UINT32 color)
@@ -55,7 +56,7 @@ void rect(int left, int top, int right, int bottom, UINT32 color)
 void button(int left, int top, int right, int bottom, const char *value, bool enabled = true)
 {
     rect(left, top, right, bottom, enabled ? blue : gray);
-    label(left + 12, top + 10, value, white);
+    xtext_draw_mono_row(window_handle, left + 12, top, bottom - top, (char *)value, white);
 }
 
 void set_notice(const char *value)

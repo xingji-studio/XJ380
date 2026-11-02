@@ -254,40 +254,6 @@ static void xapi_mark_window_full_dirty(WINDOW_HANDLE *handle)
     handle->dirty_y2 = (int)sheet->height;
 }
 
-static void xapi_mark_text_dirty(WINDOW_HANDLE *handle, int x, int y, uint32_t width, uint32_t size,
-                                 const char *text)
-{
-    SHEET *sheet = xapi_get_window_sheet(handle);
-    if (sheet == NULL || text == NULL) return;
-
-    for (const char *p = text; *p != '\0'; ++p)
-    {
-        if (*p == '\n')
-        {
-            xapi_mark_window_full_dirty(handle);
-            return;
-        }
-    }
-
-    int x1 = x < 0 ? 0 : x;
-    int y1 = y < 0 ? 0 : y;
-    int text_height = size > 256 ? 1 : (int)size * 2 + 4;
-    int x2 = x1 + (int)width;
-    int y2 = y1 + text_height;
-    if (x2 <= x1) x2 = x1 + 1;
-    if (y2 <= y1) y2 = y1 + 1;
-    if (x1 >= (int)sheet->width || y1 >= (int)sheet->height) return;
-    if (x2 > (int)sheet->width) x2 = (int)sheet->width;
-    if (y2 > (int)sheet->height) y2 = (int)sheet->height;
-    xapi_mark_window_dirty(handle, x1, y1, x2, y2);
-}
-
-/*
- *
- *  @param handle 指向HDLE的指针，HDLE存储WINDOW_HANDLE的地址，即handle=**WH
- *  @param xwin 窗口参数
- *
- */
 int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
 {
     page_directory_t *pagedir = xapi_current_pagedir();
@@ -538,91 +504,160 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
 //     draw_circle(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 5, y + 22, radius, false, {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF), (uint8_t)((color) & 0xFF)});
 // }
 
-int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint32_t size, uint32_t color)
+static int xapi_draw_text_request(XTextRequest *request, const char *text, XTextMetrics *metrics)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return false;
-    char          *TextString   = NULL;
-    if (xapi_copy_gui_string(&TextString, str) < 0) return false;
-    SHEET *sheet = NULL;
-    int base_x = 0;
-    int base_y = 0;
-    int content_w = 0;
-    int content_h = 0;
-    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h))
+    // Keep the window and its sheet alive while measuring and rasterizing;
+    // font work is outside the compositor's short spin-locked sections.
+    WindowPaintCall paint_call(XAPI_DRAW_TEXT, request->handle);
+    if (!paint_call.valid)
     {
-        free(TextString);
-        return false;
+        return -EBADF;
     }
-    x %= (uint32_t)content_w;
-    y %= (uint32_t)content_h;
-    uint32_t text_width = 0;
-    draw_textl(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
-               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                (uint8_t)((color) & 0xFF)},
-               &text_width);
-    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
-    free(TextString);
+    TextControlGuard lifetime;
+    WINDOW_HANDLE *handle = xapi_get_window_handle(request->handle);
+    tcb_t task = get_current_task();
+    tcb_t owner = handle ? handle->WindowNodePtr->w_task : NULL;
+    if (!handle || !task || !owner || task->parent_group != owner->parent_group)
+    {
+        return -EBADF;
+    }
+    SHEET *sheet = NULL;
+    int base_x = 0, base_y = 0, width = 0, height = 0;
+    if (!xapi_window_content_bounds(handle, &sheet, &base_x, &base_y, &width, &height))
+    {
+        return -EBADF;
+    }
+    int64_t anchor_x = (int64_t)request->x + base_x;
+    int64_t anchor_y = (int64_t)request->y + base_y;
+    if (anchor_x < (-2147483647LL - 1) || anchor_x > 2147483647LL ||
+        anchor_y < (-2147483647LL - 1) || anchor_y > 2147483647LL)
+    {
+        return -EINVAL;
+    }
+    int64_t left = 0, top = 0, right = width, bottom = height;
+    if (request->flags & XTEXT_CLIP)
+    {
+        if (request->clip_x > left) left = request->clip_x;
+        if (request->clip_y > top) top = request->clip_y;
+        int64_t clip_right = (int64_t)request->clip_x + request->clip_width;
+        int64_t clip_bottom = (int64_t)request->clip_y + request->clip_height;
+        if (clip_right < right) right = clip_right;
+        if (clip_bottom < bottom) bottom = clip_bottom;
+    }
+    if (left > width) left = width;
+    if (top > height) top = height;
+    if (right < left) right = left;
+    if (bottom < top) bottom = top;
+    request->x = (int32_t)anchor_x;
+    request->y = (int32_t)anchor_y;
+    request->flags |= XTEXT_CLIP;
+    request->clip_x = (int32_t)left + base_x;
+    request->clip_y = (int32_t)top + base_y;
+    request->clip_width = (int32_t)(right - left);
+    request->clip_height = (int32_t)(bottom - top);
+    bool success = ttf_text_draw(sheet, request, text, metrics);
+    if (success && metrics->ink_right > metrics->ink_left && metrics->ink_bottom > metrics->ink_top)
+    {
+        int64_t x1 = anchor_x + metrics->ink_left, y1 = anchor_y + metrics->ink_top;
+        int64_t x2 = anchor_x + metrics->ink_right, y2 = anchor_y + metrics->ink_bottom;
+        if (x1 < request->clip_x) x1 = request->clip_x;
+        if (y1 < request->clip_y) y1 = request->clip_y;
+        if (x2 > request->clip_x + request->clip_width) x2 = request->clip_x + request->clip_width;
+        if (y2 > request->clip_y + request->clip_height) y2 = request->clip_y + request->clip_height;
+        if (x2 > x1 && y2 > y1) xapi_mark_window_dirty(handle, (int)x1, (int)y1, (int)x2, (int)y2);
+    }
+    return success ? 0 : -EINVAL;
+}
+
+int64_t do_xapi_TextLayout(uint64_t user_request)
+{
+    page_directory_t *pagedir = xapi_current_pagedir();
+    XTextRequest request = {};
+    if (!copy_from_user_pagedir(pagedir, &request, (const void *)user_request, sizeof(request))) return -EFAULT;
+    if (request.size != sizeof(request) || request.version != XTEXT_VERSION ||
+        (request.operation != XTEXT_CARET && request.byte_offset != 0) ||
+        request.operation > XTEXT_CARET || (request.flags & ~(XTEXT_CLIP | XTEXT_INK_LEFT)) != 0 ||
+        request.style.reserved != 0 || request.style.font > XTEXT_FONT_MONO ||
+        request.style.unit > XTEXT_SIZE_EM_PIXELS || request.style.anchor > XTEXT_ANCHOR_LINE_TOP ||
+        request.style.reference > XTEXT_REFERENCE_HAN || request.style.size == 0 || request.style.size > 256 ||
+        ((request.flags & XTEXT_CLIP) && (request.clip_width < 0 || request.clip_height < 0)))
+        return -EINVAL;
+    if ((request.operation != XTEXT_DRAW && request.result == 0) ||
+        (request.result != 0 && !user_range_mapped(pagedir, (void *)request.result, sizeof(XTextMetrics))))
+        return -EFAULT;
+
+    char *text = NULL;
+    if (request.operation != XTEXT_GET_FONT)
+    {
+        int result = xapi_copy_gui_string(&text, request.text);
+        if (result < 0) return result;
+    }
+    XTextMetrics metrics = {};
+    bool success = false;
+    if (request.operation == XTEXT_CARET)
+    {
+        success = ttf_text_position(&request.style, text, request.byte_offset, &metrics);
+    }
+    else if (request.operation != XTEXT_DRAW)
+    {
+        success = ttf_text_metrics(&request.style, text, &metrics);
+    }
+    else
+    {
+        int result = xapi_draw_text_request(&request, text, &metrics);
+        if (result < 0)
+        {
+            free(text);
+            return result;
+        }
+        success = true;
+    }
+    free(text);
+    if (!success) return -EINVAL;
+    if (request.result != 0 && !copy_to_user_pagedir(pagedir, (void *)request.result, &metrics, sizeof(metrics)))
+        return -EFAULT;
+    return 0;
+}
+
+static int xapi_draw_legacy_text(uint64_t handle, uint32_t x, uint32_t y, uint64_t user_text, uint32_t size,
+                                 uint32_t color, bool mono, uint64_t user_width)
+{
+    char *text = NULL;
+    if (xapi_copy_gui_string(&text, user_text) < 0) return false;
+    XTextRequest request = {};
+    request.flags = XTEXT_INK_LEFT;
+    request.handle = handle;
+    request.style = {mono ? XTEXT_FONT_MONO : XTEXT_FONT_UI, size, XTEXT_SIZE_NATIVE,
+                      XTEXT_ANCHOR_LINE_TOP, XTEXT_REFERENCE_AUTO, 0};
+    // Legacy registers are unsigned, but a clipped offscreen origin is signed.
+    request.x = (int32_t)x;
+    request.y = (int32_t)y;
+    request.color = (color >> 8) | (color << 24);
+    XTextMetrics metrics = {};
+    int result = xapi_draw_text_request(&request, text, &metrics);
+    free(text);
+    if (result < 0) return false;
+    if (user_width != 0)
+    {
+        uint32_t width = metrics.advance_x > 0 ? (uint32_t)metrics.advance_x : 0;
+        if (!copy_to_user_pagedir(xapi_current_pagedir(), (void *)user_width, &width, sizeof(width))) return false;
+    }
     return true;
 }
 
-int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t size, uint32_t color, uint64_t i_width)
+int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint32_t size, uint32_t color)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return false;
-    char          *TextString   = NULL;
-    if (xapi_copy_gui_string(&TextString, str) < 0) return false;
-    uint32_t       input_width  = 0;
-    uint32_t       x            = place & 0xffffffff00000000;
-    uint32_t       y            = place & 0x00000000ffffffff;
-    SHEET *sheet = NULL;
-    int base_x = 0;
-    int base_y = 0;
-    int content_w = 0;
-    int content_h = 0;
-    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h))
-    {
-        free(TextString);
-        return false;
-    }
-    x %= (uint32_t)content_w;
-    y %= (uint32_t)content_h;
-    draw_textl(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
-               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                (uint8_t)((color) & 0xFF)},
-               &input_width);
-    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, input_width, size, TextString);
-    if (i_width != 0) copy_to_user_pagedir(xapi_current_pagedir(), (void *)i_width, &input_width, sizeof(input_width));
-    free(TextString);
-    return true;
+    return xapi_draw_legacy_text(handle, x, y, str, size, color, false, 0);
+}
+
+int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t size, uint32_t color, uint64_t width)
+{
+    return xapi_draw_legacy_text(handle, (uint32_t)(place >> 32), (uint32_t)place, str, size, color, false, width);
 }
 
 int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint32_t size, uint32_t color)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return false;
-    char          *TextString   = NULL;
-    if (xapi_copy_gui_string(&TextString, str) < 0) return false;
-    SHEET *sheet = NULL;
-    int base_x = 0;
-    int base_y = 0;
-    int content_w = 0;
-    int content_h = 0;
-    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h))
-    {
-        free(TextString);
-        return false;
-    }
-    x %= (uint32_t)content_w;
-    y %= (uint32_t)content_h;
-    uint32_t text_width = 0;
-    draw_text_sw(xwmii, sht_img, WindowHandle->WindowNodePtr, TextString, x + base_x, y + base_y, size,
-                 {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                  (uint8_t)((color) & 0xFF)},
-                 &text_width);
-    xapi_mark_text_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, text_width, size, TextString);
-    free(TextString);
-    return true;
+    return xapi_draw_legacy_text(handle, x, y, str, size, color, true, 0);
 }
 
 void do_xapi_ReadBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
@@ -1069,6 +1104,7 @@ void do_xapi_ButtonEmp(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, 
     {
         put_button_theme(WindowHandle->WindowNodePtr, x, y, button_text, CRLid, true);
     }
+    xapi_mark_window_full_dirty(WindowHandle);
     free(button_text);
 }
 
@@ -1253,7 +1289,7 @@ void do_xapi_Broken(char *info)
     char *kinfo = NULL;
     if (xapi_copy_string_from_user(&kinfo, info, 48) < 0) kinfo = strdup("");
     WINDOWLS *BrokenNoticeWindow;
-    if (!create_window(xwmii, sht_img, &BrokenNoticeWindow, "Oops!", 400, 100))
+    if (!create_window(xwmii, sht_img, &BrokenNoticeWindow, "Oops!", 400, 136))
     {
         free(kinfo);
         return;
@@ -1266,11 +1302,12 @@ void do_xapi_Broken(char *info)
     memset(einfo, 0, sizeof(char) * 64);
     strncpy(einfo, "崩溃信息：", sizeof(einfo) - 1);
     xgui_append_cstr(einfo, sizeof(einfo), kinfo);
-    print_box_ttf(sht_img, BrokenNoticeWindow->w_sheet, title, BLACK, 20, 0 + 27, 16);
-    print_box_ttf(sht_img, BrokenNoticeWindow->w_sheet, einfo, BGRAY, 20, 32 + 27, 10);
-    print_box_ttf(sht_img, BrokenNoticeWindow->w_sheet, "您可以尝试向应用程序开发者提供本窗口的信息进行求助。", BGRAY, 20, 48 + 27, 10);
-
-    draw_rect(sht_img, BrokenNoticeWindow->w_sheet, 12, 70 + 27, 411, 126, GRAY);
+    SHEET *notice = BrokenNoticeWindow->w_sheet;
+    text_draw_centered(notice, title, BLACK, 20, 31, 384, 32, 16);
+    text_draw_centered(notice, einfo, BGRAY, 20, 65, 384, 22, 10);
+    text_draw_centered(notice, "您可以向应用程序开发者提供本窗口信息，", BGRAY, 20, 89, 384, 22, 10);
+    text_draw_centered(notice, "以便协助定位问题。", BGRAY, 20, 113, 384, 22, 10);
+    draw_rect(sht_img, notice, 12, 147, 411, 162, GRAY);
     free(kinfo);
 }
 

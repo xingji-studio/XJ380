@@ -9,7 +9,9 @@ static SHEET_INFO sheet_info;
 SHEET_INFO       *sht_img = &sheet_info;
 static SHEET      sheet = {100, 200}, other_sheet = {300, 400};
 static std::string rendered;
-static int         caret_x, refreshes;
+static int         caret_x, caret_top, caret_bottom, refreshes;
+static int         selected_top, selected_bottom;
+static XTextRequest rendered_request;
 static std::string clipboard_text;
 static bool        fail_copy;
 
@@ -35,16 +37,21 @@ SHEET *found_sheet_byid(SHEET_INFO *, SHEET *target)
     return target;
 }
 
-void draw_rect(SHEET_INFO *, SHEET *, int, int, int, int, const SHEET_BUFFER &)
+void draw_rect(SHEET_INFO *, SHEET *, int, int top, int, int bottom, const SHEET_BUFFER &color)
 {
-    rendered.clear();
+    if (color == SKY_BLUE) { selected_top = top; selected_bottom = bottom; }
+    else rendered.clear();
 }
 
 void draw_line(SHEET_INFO *, SHEET *, int x1, int y1, int x2, int y2, const SHEET_BUFFER &color)
 {
-    if (active_text_input_box && color == WIN_BLUE && x1 == x2 && y1 == active_text_input_box->y1 + 4 &&
-        y2 == active_text_input_box->y2 - 4)
+    if (active_text_input_box && color == WIN_BLUE && x1 == x2 && y1 > active_text_input_box->y1 &&
+        y2 < active_text_input_box->y2)
+    {
         caret_x = x1;
+        caret_top = y1;
+        caret_bottom = y2;
+    }
 }
 
 void refresh_part_sheet(SHEET_INFO *, int, int, int, int)
@@ -60,16 +67,37 @@ uint64_t calc_ttf_length(char *text, int)
         size_t count = ime_utf8_scalar_bytes(text + position, length - position);
         assert(count);
         width += count == 4 ? 14 : count > 1 ? 12 : text[position] == 'W' ? 9 : text[position] == 'i' ? 3 : 6;
+        if (position && text[position - 1] == 'A' && text[position] == 'V') width -= 2;
         position += count;
     }
     return width;
 }
 
-void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *text, SHEET_BUFFER, unsigned, unsigned, int,
-                             uint32_t *width)
+int text_prefix_advance(const char *text, size_t bytes, int, bool)
+{
+    std::string prefix(text, bytes);
+    int width = (int)calc_ttf_length(&prefix[0], 10);
+    if (bytes && text[bytes - 1] == 'A' && text[bytes] == 'V') width -= 2;
+    return width;
+}
+
+bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics)
+{
+    assert(size == 10 && !mono);
+    *metrics = {};
+    metrics->advance_x = text ? (int)calc_ttf_length(const_cast<char *>(text), size) : 0;
+    metrics->reference_top = -13;
+    metrics->reference_bottom = 3;
+    metrics->line_height = 23;
+    return true;
+}
+
+bool ttf_text_draw(SHEET *, const XTextRequest *request, const char *text, XTextMetrics *)
 {
     rendered = text;
-    *width = (uint32_t)calc_ttf_length(text, 10);
+    rendered_request = *request;
+    assert(request->style.anchor == XTEXT_ANCHOR_BASELINE && request->flags == XTEXT_CLIP);
+    return true;
 }
 
 static bool key(uint64_t value)
@@ -97,9 +125,19 @@ static void expect(const std::string &text, size_t cursor)
     assert(calc_ttf_length(const_cast<char *>(rendered.c_str()), 10) <= (uint64_t)(box->x2 - box->x1 - 11));
     if (calc_ttf_length(const_cast<char *>(text.c_str()), 10) <= (uint64_t)(box->x2 - box->x1 - 11))
         assert(box->view_start == 0 && rendered == text);
-    std::string prefix = text.substr(box->view_start, cursor - box->view_start);
-    assert(caret_x == box->x1 + 6 + (int)calc_ttf_length(&prefix[0], 10));
+    assert(caret_x == box->x1 + 6 + text_prefix_advance(rendered.c_str(), cursor - box->view_start, 10));
     assert(caret_x >= box->x1 + 6 && caret_x <= box->x2 - 5);
+    XTextMetrics metrics = {};
+    text_measure(nullptr, 10, false, &metrics);
+    int baseline = text_baseline_in_rect(metrics, box->y1 + 2, box->y2 - box->y1 - 3);
+    if (!rendered.empty())
+    {
+        assert(rendered_request.x == box->x1 + 6 && rendered_request.y == baseline);
+        assert(rendered_request.clip_x == box->x1 + 6 && rendered_request.clip_width == box->x2 - box->x1 - 11);
+    }
+    assert(caret_top == baseline - 14 && caret_bottom == baseline + 3);
+    if (box->anchor != box->cursor)
+        assert(selected_top == caret_top && selected_bottom == caret_bottom);
     int x = -1, y = -1;
     assert(text_input_box_ime_context(&sheet, &x, &y) == box->id && x == caret_x && y == box->y2 + 4);
     assert(text_input_box_ime_context(&other_sheet, &x, &y) == 0);
@@ -249,6 +287,12 @@ static void mixed_navigation()
 int main()
 {
     editing();
+    register_text_input_box_components(&sheet, 20, 30, 180, "AV");
+    assert(key(KEY_LEFT));
+    expect("AV", 1);
+    assert(caret_x == 30 && character_at_x(active_text_input_box, 29) == 1);
+    assert(character_at_x(active_text_input_box, 27) == 0);
+    unregister_text_input_box_components(&sheet);
     limits();
     mixed_navigation();
     uint64_t id = register_text_input_box_components(&sheet, 20, 30, 180, "a中😀z");

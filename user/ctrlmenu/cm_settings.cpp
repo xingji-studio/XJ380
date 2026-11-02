@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <xime.h>
 #include <x3api.h>
 #include <krlibc.h>
@@ -490,7 +491,7 @@ static void cm_draw_default_apps(int y)
     if (!cached_apps_available)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y,
+            xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left(), y,
                           cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."), 11,
                           0xffffffff);
         return;
@@ -509,9 +510,9 @@ static void cm_draw_default_apps(int y)
         memcpy(runpath, cached_apps[i].runpath, sizeof(runpath));
         describe[sizeof(describe) - 1] = '\0';
         runpath[sizeof(runpath) - 1] = '\0';
-        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 7, extension, 11, 0xffffffff);
-        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 112, row_y + 7, describe, 11, 0xc8f7ffff);
-        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 28, runpath, 9, 0xb8d8e8ff);
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 7, extension, 11, 0xffffffff);
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left() + 112, row_y + 7, describe, 11, 0xc8f7ffff);
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left() + 14, row_y + 28, runpath, 9, 0xb8d8e8ff);
         UINT64 id = CM_APP_BUTTON_BASE + i;
         ctrlmenu_control(XPAINT_BUTTON, id, cm_content_right() - 82, row_y + 11, cm_text((char *)"更改^Change"));
     }
@@ -525,7 +526,7 @@ static void cm_draw_network_status(int y)
     if (!cached_network_available)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y,
+            xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left(), y,
                           cm_text((char *)"网络运行态不可用。^Network runtime status is unavailable."), 11,
                           0xffffffff);
         return;
@@ -534,7 +535,7 @@ static void cm_draw_network_status(int y)
     if (got <= 0)
     {
         if (cm_fully_visible(y, 30))
-            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), y, cm_text((char *)"状态文件为空。^Status file is empty."), 11,
+            xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left(), y, cm_text((char *)"状态文件为空。^Status file is empty."), 11,
                           0xffffffff);
         return;
     }
@@ -550,7 +551,7 @@ static void cm_draw_network_status(int y)
         if (*text != '\0' && cm_fully_visible(row_y, 24))
         {
             UINT32 color = text[0] == '[' ? 0x00a2e8ff : 0xffffffff;
-            xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left() + 10, row_y, text, 11, color);
+            xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left() + 10, row_y, text, 11, color);
         }
         line_index++;
         line = next;
@@ -587,27 +588,27 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     switch (item->type)
     {
     case CM_ITEM_H1:
-        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 4, cm_text(item->fields[0]), 22, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left, y, height, cm_text(item->fields[0]), 22, 0xffffffff);
         break;
     case CM_ITEM_H2:
-        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 10, cm_text(item->fields[0]), 16, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left, y, height, cm_text(item->fields[0]), 16, 0xffffffff);
         break;
     case CM_ITEM_H3:
-        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 8, cm_text(item->fields[0]), 12, 0x00a2e8ff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left, y, height, cm_text(item->fields[0]), 12, 0x00a2e8ff);
         break;
     case CM_ITEM_TEXT:
-        xapi_DrawText(ctrlmenu_draw_handle(), left, y + 8, cm_text(item->fields[0]), 11, 0xb8d8e8ff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left, y, height, cm_text(item->fields[0]), 11, 0xb8d8e8ff);
         break;
     case CM_ITEM_VALUE:
         cm_draw_card(y, height);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 12, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 220, y + 12, cm_text(value), 11, 0xc8f7ffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left + 14, y, height, cm_text(item->fields[0]), 11, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left + 220, y, height, cm_text(value), 11, 0xc8f7ffff);
         break;
     case CM_ITEM_BUTTON:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 9, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 220, y + 9, cm_text(value), 11, 0xc8f7ffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left + 14, y, height, cm_text(item->fields[0]), 11, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left + 220, y, height, cm_text(value), 11, 0xc8f7ffff);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
         cm_draw_button_control(id, right - 96, y + 14, cm_text(item->fields[2]));
         break;
@@ -615,7 +616,7 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     case CM_ITEM_INPUT:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 17, cm_text(item->fields[0]), 11, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), left + 14, y, height, cm_text(item->fields[0]), 11, 0xffffffff);
         int input_left = left + 180;
         bool wallpaper_input = cm_wallpaper_input(item);
         int input_right = right - (wallpaper_input ? 210 : 112);
@@ -645,8 +646,8 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     case CM_ITEM_SWITCH:
     {
         cm_draw_card(y, height);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
-        xapi_DrawText(ctrlmenu_draw_handle(), left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), left + 14, y + 8, cm_text(item->fields[0]), 11, 0xffffffff);
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), left + 14, y + 30, cm_text(item->fields[1]), 9, 0xb8d8e8ff);
         UINT64 id = CM_ITEM_SWITCH_BASE + item_index;
         XPaintControl *toggle = ctrlmenu_control(XPAINT_SWITCH, id, right - 82, y + 16);
         if (toggle) toggle->value = cm_value_is_true(item->fields[2]) ? 1 : 0;
@@ -687,7 +688,7 @@ static void cm_draw_sidebar()
         int y = 132 + i * 44;
         UINT32 color = i + 1 == setting_cindex ? 0x00a2e8ff : 0x173c58e8;
         xapi_DrawRect(ctrlmenu_draw_handle(), 8, y, sidebar_right, y + 34, color, true);
-        xapi_DrawText(ctrlmenu_draw_handle(), 18, y + 4, cm_text(g_pages[i].title), 14, 0xffffffff);
+        xtext_draw_ui_row(ctrlmenu_draw_handle(), 18, y, 34, cm_text(g_pages[i].title), 14, 0xffffffff);
         if (i + 1 == setting_cindex)
         {
             xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right, y, sidebar_right + 8, y + 34, 0x00a2e8ff, true);
@@ -715,7 +716,7 @@ void draw_setting(bool sidebar)
     if (sidebar) cm_draw_sidebar();
     if (g_page_count == 0)
     {
-        xapi_DrawText(ctrlmenu_draw_handle(), cm_content_left(), CM_CONTENT_TOP,
+        xapi_DrawTextTop(ctrlmenu_draw_handle(), cm_content_left(), CM_CONTENT_TOP,
                       cm_text((char *)"无法读取控制中心配置文件。^Unable to read Control Center configuration."),
                       16, 0xffffffff);
         return;

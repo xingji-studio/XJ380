@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "rust_i18n.rs"]
 mod rust_i18n;
+#[path = "rust_text.rs"]
+mod rust_text;
 
 type SizeT = usize;
 type SSizeT = isize;
@@ -20,8 +22,8 @@ const TERM_LEFT_X: i32 = 8;
 const TERM_TOP_Y: i32 = 4;
 const TERM_RIGHT_PAD: i32 = 8;
 const TERM_BOTTOM_PAD: i32 = 16;
-const CELL_W: i32 = 9;
-const CELL_H: i32 = 16;
+fn cell_width() -> i32 { rust_text::mono_cell().width }
+fn cell_height() -> i32 { rust_text::mono_cell().height }
 const COLOR_BG: u32 = 0x0b0f14ff;
 const COLOR_FG: u32 = 0xe6edf3ff;
 const PTY_CHUNK: usize = 1024;
@@ -243,8 +245,8 @@ static mut G_SPAWN_STAGE: *const c_char = c"start".as_ptr();
 static mut G_CTRL_DOWN: bool = false;
 static mut G_WIN_WIDTH: i32 = BUSY_WIDTH;
 static mut G_WIN_HEIGHT: i32 = BUSY_HEIGHT;
-static mut G_TERM_COLS: i32 = (BUSY_WIDTH - TERM_LEFT_X - TERM_RIGHT_PAD) / CELL_W;
-static mut G_TERM_ROWS: i32 = (BUSY_HEIGHT - TERM_TOP_Y - TERM_BOTTOM_PAD) / CELL_H;
+static mut G_TERM_COLS: i32 = (BUSY_WIDTH - TERM_LEFT_X - TERM_RIGHT_PAD) / 9;
+static mut G_TERM_ROWS: i32 = (BUSY_HEIGHT - TERM_TOP_Y - TERM_BOTTOM_PAD) / 20;
 static mut G_VTERM: *mut VTerm = ptr::null_mut();
 static mut G_VSCREEN: *mut VTermScreen = ptr::null_mut();
 static mut G_CURSOR: VTermPos = VTermPos { row: 0, col: 0 };
@@ -305,7 +307,7 @@ unsafe extern "C" {
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawSWText(handle: Hdl, x: u32, y: u32, text: *mut c_char, color: u32);
+    fn xapi_DrawMonoTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, color: u32);
     fn xapi_ReadBuffer(handle: Hdl, x: u32, y: u32, width: u32, height: u32, buffer: *mut XColor);
     fn xapi_WriteBuffer(handle: Hdl, x: u32, y: u32, width: u32, height: u32, buffer: *mut XColor);
     fn xapi_RefreshWindow(handle: Hdl);
@@ -634,12 +636,12 @@ fn ensure_scroll_buffer(width: i32, height: i32) -> bool {
 }
 
 fn calculate_terminal_geometry(width: i32, height: i32) -> (i32, i32) {
-    let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + CELL_W;
-    let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + CELL_H;
+    let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + cell_width();
+    let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + cell_height();
     let width = if width < min_width { min_width } else { width };
     let height = if height < min_height { min_height } else { height };
-    let cols = ((width - TERM_LEFT_X - TERM_RIGHT_PAD) / CELL_W).max(1);
-    let rows = ((height - TERM_TOP_Y - TERM_BOTTOM_PAD) / CELL_H).max(1);
+    let cols = ((width - TERM_LEFT_X - TERM_RIGHT_PAD) / cell_width()).max(1);
+    let rows = ((height - TERM_TOP_Y - TERM_BOTTOM_PAD) / cell_height()).max(1);
     (cols, rows)
 }
 
@@ -651,8 +653,8 @@ fn sync_pty_window_size() {
         let mut ws = Winsize {
             ws_row: G_TERM_ROWS as u16,
             ws_col: G_TERM_COLS as u16,
-            ws_xpixel: (G_TERM_COLS * CELL_W) as u16,
-            ws_ypixel: (G_TERM_ROWS * CELL_H) as u16,
+            ws_xpixel: (G_TERM_COLS * cell_width()) as u16,
+            ws_ypixel: (G_TERM_ROWS * cell_height()) as u16,
         };
         ioctl(G_PTY_MASTER, TIOCSWINSZ, &mut ws);
     }
@@ -745,6 +747,15 @@ fn draw_vterm_cell(row: i32, col: i32) {
         if vterm_screen_get_cell(G_VSCREEN, pos, &mut cell) == 0 {
             return;
         }
+        // libvterm stores the second column of a wide glyph as a sentinel.
+        // Repaint its leader so damage beginning in this column also restores
+        // the whole glyph; painting this column's background would erase it.
+        if cell.chars[0] == u32::MAX {
+            if col > 0 {
+                draw_vterm_cell(row, col - 1);
+            }
+            return;
+        }
 
         let mut fg = vterm_color_to_xcolor(cell.fg, COLOR_FG);
         let mut bg = vterm_color_to_xcolor(cell.bg, COLOR_BG);
@@ -759,15 +770,16 @@ fn draw_vterm_cell(row: i32, col: i32) {
             fg = xterm_256_color(cell.fg.indexed.idx as i32 + 8);
         }
 
+        let width_cells = if cell.width > 1 { cell.width as i32 } else { 1 };
         let index = row * G_TERM_COLS + col;
-        if SELECT_ANCHOR >= 0 && index >= SELECT_ANCHOR.min(SELECT_END) && index < SELECT_ANCHOR.max(SELECT_END) {
+        if SELECT_ANCHOR >= 0 && index + width_cells > SELECT_ANCHOR.min(SELECT_END)
+            && index < SELECT_ANCHOR.max(SELECT_END) {
             bg = 0x285c85ff;
         }
-        let x = TERM_LEFT_X + col * CELL_W;
-        let y = TERM_TOP_Y + row * CELL_H;
-        let width_cells = if cell.width > 1 { cell.width as i32 } else { 1 };
-        let w = width_cells * CELL_W;
-        fill_rect(x, y, x + w - 1, y + CELL_H - 1, bg);
+        let x = TERM_LEFT_X + col * cell_width();
+        let y = TERM_TOP_Y + row * cell_height();
+        let w = width_cells * cell_width();
+        fill_rect(x, y, x + w - 1, y + cell_height() - 1, bg);
 
         if !conceal && cell.chars[0] != 0 {
             let mut text = [0u8; VTERM_MAX_CHARS_PER_CELL * 4 + 1];
@@ -788,12 +800,13 @@ fn draw_vterm_cell(row: i32, col: i32) {
                 }
             }
             if out > 0 {
-                xapi_DrawSWText(G_WINDOW, x as u32, y as u32, text.as_mut_ptr() as *mut c_char, fg);
+                rust_text::draw_mono_line(G_WINDOW, x, y, text.as_ptr() as *const c_char, fg);
             }
         }
 
-        if G_CURSOR_VISIBLE && row == G_CURSOR.row && col == G_CURSOR.col {
-            fill_rect(x, y + CELL_H - 2, x + CELL_W - 1, y + CELL_H - 1, fg);
+        if G_CURSOR_VISIBLE && row == G_CURSOR.row && G_CURSOR.col >= col && G_CURSOR.col < col + width_cells {
+            let cursor_x = x + (G_CURSOR.col - col) * cell_width();
+            fill_rect(cursor_x, y + cell_height() - 2, cursor_x + cell_width() - 1, y + cell_height() - 1, fg);
         }
     }
 }
@@ -823,12 +836,12 @@ extern "C" fn vterm_damage(rect: VTermRect, _user: *mut c_void) -> c_int {
 
 extern "C" fn vterm_moverect(dest: VTermRect, src: VTermRect, _user: *mut c_void) -> c_int {
     unsafe {
-        let src_x = TERM_LEFT_X + src.start_col * CELL_W;
-        let src_y = TERM_TOP_Y + src.start_row * CELL_H;
-        let dst_x = TERM_LEFT_X + dest.start_col * CELL_W;
-        let dst_y = TERM_TOP_Y + dest.start_row * CELL_H;
-        let width = (src.end_col - src.start_col) * CELL_W;
-        let height = (src.end_row - src.start_row) * CELL_H;
+        let src_x = TERM_LEFT_X + src.start_col * cell_width();
+        let src_y = TERM_TOP_Y + src.start_row * cell_height();
+        let dst_x = TERM_LEFT_X + dest.start_col * cell_width();
+        let dst_y = TERM_TOP_Y + dest.start_row * cell_height();
+        let width = (src.end_col - src.start_col) * cell_width();
+        let height = (src.end_row - src.start_row) * cell_height();
         if width <= 0 || height <= 0 {
             return 0;
         }
@@ -872,6 +885,13 @@ extern "C" fn vterm_movecursor(pos: VTermPos, oldpos: VTermPos, visible: c_int, 
         let previous = G_CURSOR;
         G_CURSOR = pos;
         G_CURSOR_VISIBLE = visible != 0;
+        let ime = XImeContext {
+            size: core::mem::size_of::<XImeContext>() as u32, version: 1,
+            window: G_WINDOW, control: 1, flags: 1, reserved: 0,
+            caret_x: TERM_LEFT_X + pos.col * cell_width(),
+            caret_y: TERM_TOP_Y + (pos.row + 1) * cell_height(),
+        };
+        xapi_ImeSetContext(&ime);
         draw_vterm_cell(oldpos.row, oldpos.col);
         draw_vterm_cell(previous.row, previous.col);
         draw_vterm_cell(G_CURSOR.row, G_CURSOR.col);
@@ -943,8 +963,8 @@ fn terminal_resize(width: i32, height: i32) {
 
         G_WIN_WIDTH = width;
         G_WIN_HEIGHT = height;
-        let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + CELL_W;
-        let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + CELL_H;
+        let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + cell_width();
+        let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + cell_height();
         if G_WIN_WIDTH < min_width {
             G_WIN_WIDTH = min_width;
         }
@@ -993,10 +1013,10 @@ fn terminal_write_chunk(buf: *const c_char, len: i32, flush_damage: bool) -> boo
             terminal_init();
         }
         if G_VTERM.is_null() {
-            xapi_DrawSWText(
+            xapi_DrawMonoTextTop(
                 G_WINDOW,
-                TERM_LEFT_X as u32,
-                TERM_TOP_Y as u32,
+                TERM_LEFT_X,
+                TERM_TOP_Y,
                 tr_cstr(
                     c"busyterm：libvterm 初始化失败".as_ptr(),
                     c"busyterm: libvterm initialization failed".as_ptr(),
@@ -1131,8 +1151,8 @@ fn queue_terminal_event(kind: u64, high: u64, low: u64) {
 
 fn selection_position(x: i32, y: i32) -> i32 {
     unsafe {
-        let row = clamp_i((y - TERM_TOP_Y) / CELL_H, 0, G_TERM_ROWS - 1);
-        let col = clamp_i((x - TERM_LEFT_X + CELL_W / 2) / CELL_W, 0, G_TERM_COLS);
+        let row = clamp_i((y - TERM_TOP_Y) / cell_height(), 0, G_TERM_ROWS - 1);
+        let col = clamp_i((x - TERM_LEFT_X + cell_width() / 2) / cell_width(), 0, G_TERM_COLS);
         row * G_TERM_COLS + col
     }
 }
@@ -1142,8 +1162,21 @@ fn copy_terminal_selection() {
         if SELECT_ANCHOR < 0 || SELECT_ANCHOR == SELECT_END || G_VSCREEN.is_null() {
             return;
         }
-        let start = SELECT_ANCHOR.min(SELECT_END);
-        let end = SELECT_ANCHOR.max(SELECT_END);
+        let mut start = SELECT_ANCHOR.min(SELECT_END);
+        let mut end = SELECT_ANCHOR.max(SELECT_END);
+        let mut boundary = core::mem::MaybeUninit::<VTermScreenCell>::zeroed().assume_init();
+        if start % G_TERM_COLS > 0
+            && vterm_screen_get_cell(G_VSCREEN,
+                VTermPos { row: start / G_TERM_COLS, col: start % G_TERM_COLS }, &mut boundary) != 0
+            && boundary.chars[0] == u32::MAX {
+            start -= 1;
+        }
+        if end < G_TERM_ROWS * G_TERM_COLS && end % G_TERM_COLS > 0
+            && vterm_screen_get_cell(G_VSCREEN,
+                VTermPos { row: end / G_TERM_COLS, col: end % G_TERM_COLS }, &mut boundary) != 0
+            && boundary.chars[0] == u32::MAX {
+            end += 1;
+        }
         let capacity = (end - start) as usize * 25 + G_TERM_ROWS as usize;
         if capacity > 1_048_576 {
             return;
@@ -1496,6 +1529,7 @@ fn write_spawn_error() {
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int {
     unsafe {
         G_LANGUAGE = rust_i18n::read_language();
+        rust_text::init_mono_cell();
         let mut win = XWindow {
             width: BUSY_WIDTH as u32,
             height: BUSY_HEIGHT as u32,

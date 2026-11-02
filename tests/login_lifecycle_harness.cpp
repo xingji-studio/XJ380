@@ -145,12 +145,36 @@ void xapi_DrawRect(HDLE handle, UINT32 x1, UINT32 y1, UINT32 x2, UINT32 y2, UINT
         std::fill(pixels.begin() + y * SCREEN_WIDTH + x1, pixels.begin() + y * SCREEN_WIDTH + x2 + 1, pixel);
 }
 
-void xapi_DrawText(HDLE handle, UINT32 x, UINT32 y, char *, UINT32, UINT32 color)
+void xapi_DrawTextTop(HDLE handle, INT32 x, INT32 y, char *, UINT32, UINT32 color)
 {
     record_drawing(handle);
-    assert(x < SCREEN_WIDTH && y < SCREEN_HEIGHT);
+    assert(x >= 0 && y >= 0 && (UINT32)x < SCREEN_WIDTH && (UINT32)y < SCREEN_HEIGHT);
     pixels[y * SCREEN_WIDTH + x] = {(uint8_t)(color >> 24), (uint8_t)(color >> 16), (uint8_t)(color >> 8),
                                   (uint8_t)color};
+}
+
+INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics)
+{
+    *metrics = {};
+    metrics->ascent = style->size;
+    metrics->descent = style->size / 3;
+    metrics->line_height = metrics->ascent + metrics->descent;
+    metrics->reference_top = -(INT32)style->size;
+    metrics->ch_width = style->size / 2;
+    metrics->advance_x = text ? strlen(text) * metrics->ch_width : 0;
+    return 0;
+}
+
+INT64 xapi_GetTextPosition(const XTextStyle *style, const char *, UINT32 offset, INT32 *position)
+{
+    *position = offset * (style->size / 2);
+    return 0;
+}
+
+void xapi_DrawTextInRect(HDLE handle, INT32 x, INT32 y, INT32 width, INT32 height,
+                        char *text, UINT32 size, UINT32 color)
+{
+    xapi_DrawTextTop(handle, x + width / 2, y + (height - size) / 2, text, size, color);
 }
 
 void xapi_ReadBufferA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, UINT32 height, XCOLOR *buffer)

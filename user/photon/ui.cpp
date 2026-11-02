@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "app.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ static void text(App &app, int x, int y, const char *value, UINT32 color = TEXT,
     if (available <= 0) return;
     if ((int)xapi_CalcTextWidth((char *)value, size) <= available)
     {
-        xapi_DrawText(app.window, x, y, (char *)value, size, color);
+        xapi_DrawTextTop(app.window, x, y, (char *)value, size, color);
         return;
     }
     char   shortened[256];
@@ -54,7 +55,7 @@ static void text(App &app, int x, int y, const char *value, UINT32 color = TEXT,
         memcpy(shortened + length, "...", 4);
         if ((int)xapi_CalcTextWidth(shortened, size) <= available)
         {
-            xapi_DrawText(app.window, x, y, shortened, size, color);
+            xapi_DrawTextTop(app.window, x, y, shortened, size, color);
             return;
         }
     }
@@ -443,7 +444,7 @@ static void draw_control(App &app, const Control &item, bool menu_item = false)
     }
     UINT32 color       = !item.enabled ? 0xa6b0bfff : active ? ACCENT : TEXT;
     bool   tool_button = item.id >= CMD_TOOL && item.id < CMD_TOOL + TOOL_COUNT;
-    int    tx = item.rect.x + 8, ty = item.rect.y + (item.rect.h - 13) / 2;
+    int    tx = item.rect.x + 8, ty = xtext_reference_y(item.rect.y, item.rect.h, XTEXT_FONT_UI, 13);
     if (item.icon && item.enabled)
     {
         int ix = tool_button ? item.rect.x + item.rect.w / 2 - 10 : item.rect.x + 6;
@@ -455,7 +456,7 @@ static void draw_control(App &app, const Control &item, bool menu_item = false)
     if (tool_button)
     {
         tx = item.rect.x + maximum(3, (item.rect.w - (int)xapi_CalcTextWidth((char *)label, 12)) / 2);
-        ty = item.rect.y + 26;
+        ty = xtext_reference_y(item.rect.y + 25, item.rect.h - 25, XTEXT_FONT_UI, 12);
     }
     text(app, tx, ty, label, color, tool_button ? 12 : 13, item.rect.x + item.rect.w - tx - 5);
 }

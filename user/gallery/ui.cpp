@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "app.h"
 #include <errno.h>
 #include <string.h>
@@ -46,7 +47,7 @@ static void label(App &app, int x, int y, int available, const char *text, UINT3
             --cut;
         if (cut < length && cut + 4 < (int)sizeof(fitted)) strcpy(fitted + cut, "...");
     }
-    xapi_DrawText(app.window, x, y, fitted, size, color);
+    xapi_DrawTextTop(app.window, x, y, fitted, size, color);
 }
 
 void App::add_control(int action, Rect area, const char *text, bool enabled, bool active)
@@ -235,7 +236,7 @@ static void draw_controls(App &app)
         if (!control.enabled) rectangle(app, control.rect, 0xf0f2f6ff);
         int text_width = (int)xapi_CalcTextWidth((char *)control.label, 10);
         int inset      = maximum(6, (control.rect.w - text_width) / 2);
-        label(app, control.rect.x + inset, control.rect.y + 8, control.rect.w - inset - 4, control.label,
+        label(app, control.rect.x + inset, xtext_reference_y(control.rect.y, control.rect.h, XTEXT_FONT_UI, 10), control.rect.w - inset - 4, control.label,
               !control.enabled ? 0x9ba6b6ff : (control.active ? 0xffffffff : INK));
     }
 }

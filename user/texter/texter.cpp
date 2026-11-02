@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <ime_utf8.h>
 #include <x3api.h>
 #include <fcntl.h>
@@ -16,8 +17,8 @@ static const int TXR_EDITOR_PAD_X = 10;
 static const int TXR_EDITOR_PAD_Y = 8;
 static const int TXR_GUTTER_W = 54;
 static const int TXR_SCROLLBAR_W = 10;
-static const int TXR_LINE_H = 18;
-static const int TXR_CHAR_W = 8;
+#define TXR_LINE_H (xtext_mono_cell().height)
+#define TXR_CHAR_W (xtext_mono_cell().width)
 static const int TXR_MAX_PATH = 256;
 static const int TXR_GROW_STEP = 4096;
 static const UINT64 TXR_KEY_HOME = 151;
@@ -507,7 +508,7 @@ static void draw_command_button(const TexterButton &button)
     xapi_DrawLine(g_handle, button.x, y + button.h, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x, y, button.x, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x + button.w, y, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
-    xapi_DrawSWText(g_handle, button.x + 15, y + 7,
+    xtext_draw_mono_row(g_handle, button.x + 15, y, button.h,
                     xj380_tr_lang(g_language, button.label_zh, button.label_en), TXR_COLOR_BUTTON_TEXT);
 }
 
@@ -540,13 +541,13 @@ static void render_layout()
     xapi_DrawRect(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - 1, TXR_COLOR_STATUS, true);
     xapi_DrawLine(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - TXR_STATUS_H, TXR_COLOR_BORDER);
 
-    xapi_DrawSWText(g_handle, 20, 12, txr_tr("文本编辑器", "Text Editor"), TXR_COLOR_WHITE);
-    xapi_DrawSWText(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)txr_untitled_document(), 0xd8ecffff);
+    xapi_DrawMonoTextTop(g_handle, 20, 12, txr_tr("文本编辑器", "Text Editor"), TXR_COLOR_WHITE);
+    xapi_DrawMonoTextTop(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)txr_untitled_document(), 0xd8ecffff);
 
     for (int i = 0; i < txr_button_count(); ++i) {
         draw_command_button(g_buttons[i]);
     }
-    xapi_DrawSWText(g_handle, 350, command_top() + 13, txr_tr("UTF-8 纯文本", "UTF-8 Plain Text"), TXR_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_handle, 350, command_top() + 13, txr_tr("UTF-8 纯文本", "UTF-8 Plain Text"), TXR_COLOR_MUTED);
 
     g_need_layout_redraw = false;
     g_need_text_redraw = true;
@@ -579,7 +580,7 @@ static void render_text_area()
         if (y + TXR_LINE_H > text_area_bottom()) break;
         char line_label[16];
         snprintf(line_label, sizeof(line_label), "%d", line_number + row);
-        xapi_DrawSWText(g_handle, gutter_left() + 10, y, line_label, TXR_COLOR_MUTED);
+        xtext_draw_mono_line(g_handle, gutter_left() + 10, y, line_label, TXR_COLOR_MUTED);
     }
 
     for (int i = 0; i <= g_length;) {
@@ -599,7 +600,7 @@ static void render_text_area()
                 }
                 char buf[5] = {};
                 memcpy(buf, g_text + i, count);
-                xapi_DrawSWText(g_handle, x, y, buf, TXR_COLOR_TEXT);
+                xtext_draw_mono_line(g_handle, x, y, buf, TXR_COLOR_TEXT);
             }
             if (i == g_cursor && !cursor_drawn) {
                 int cursor_x = text_area_left() + (col - g_scroll_x) * TXR_CHAR_W;
@@ -666,7 +667,7 @@ static void render_status_bar()
              g_length,
              g_dirty ? txr_tr("未保存 | ", "Unsaved | ") : "",
              g_status);
-    xapi_DrawSWText(g_handle, 14, g_height - 22, info, TXR_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_handle, 14, g_height - 22, info, TXR_COLOR_MUTED);
     g_need_status_redraw = false;
     xapi_RefreshPartWindow(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - 1);
 }

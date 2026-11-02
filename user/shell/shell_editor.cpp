@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "st_proto.h"
 
 // 文本编辑器全局变量
@@ -186,7 +187,7 @@ void text_editor(char *filename)
         char prompt[32];
         int  current_line = editor_count_lines(editor_buffer) - editor_count_lines(editor_buffer + editor_cursor) + 1;
         snprintf(prompt, sizeof(prompt), "EDIT[%d]:", current_line);
-        xapi_DrawSWText(handle, 8, cur_y, prompt, TERMINAL_TEXT_COLOR);
+        xtext_draw_mono_line(handle, 8, cur_y, prompt, TERMINAL_TEXT_COLOR);
 
         p_inbuf = 0;
         while (p_inbuf == 0) {

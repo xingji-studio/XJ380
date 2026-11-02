@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <ime_utf8.h>
 #include "../xapi/include/krlibc.h"
 #include "../xapi/include/x3api.h"
@@ -110,7 +111,7 @@ void terminal_child_backspace()
     if (p_input_buffer <= 0) return;
 
     int previous = (int)ime_utf8_previous(app_input_buffer, p_input_buffer);
-    int width = p_input_buffer - previous > 1 ? 18 : 9;
+    int width = (p_input_buffer - previous > 1 ? 2 : 1) * xtext_mono_cell().width;
     p_input_buffer = previous;
     app_input_buffer[p_input_buffer] = '\0';
 
@@ -119,9 +120,9 @@ void terminal_child_backspace()
     else
     {
         cur_x  = TML_X - 17;
-        cur_y -= 16;
+        cur_y -= xtext_mono_cell().height;
     }
-    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + 16, BACKGROUND_COLOR, true);
+    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + xtext_mono_cell().height - 1, BACKGROUND_COLOR, true);
     reset_terminal_cursor_blink();
     show_terminal_cursor(false);
     xapi_RefreshWindow(handle);
@@ -184,8 +185,8 @@ void tam_flush_buffer()
 #define TERM_TOP_Y       4
 #define TERM_RIGHT_X     (TML_X - 8)
 #define TERM_BOTTOM_Y    (TML_Y - 32)
-#define TERM_CELL_WIDTH  9
-#define TERM_CELL_HEIGHT 16
+#define TERM_CELL_WIDTH  (xtext_mono_cell().width)
+#define TERM_CELL_HEIGHT (xtext_mono_cell().height)
 #define TERM_COLS        ((TERM_RIGHT_X - TERM_LEFT_X) / TERM_CELL_WIDTH)
 #define TERM_ROWS        ((TERM_BOTTOM_Y - TERM_TOP_Y) / TERM_CELL_HEIGHT)
 #define TERM_SEQ_MAX     256
@@ -223,7 +224,7 @@ static TerminalStyle terminal_style = {
 static int  terminal_saved_x = TERM_LEFT_X;
 static int  terminal_saved_y = TERM_TOP_Y;
 static int  terminal_scroll_top = 0;
-static int  terminal_scroll_bottom = TERM_ROWS - 1;
+static int  terminal_scroll_bottom = -1;
 static bool terminal_wrap_mode = true;
 static bool terminal_origin_mode = false;
 static bool terminal_insert_mode = false;
@@ -463,7 +464,7 @@ static void terminal_draw_char(const char *text, int len, int width_cells)
 
     char temp[5] = {0};
     for (int i = 0; i < len && i < 4; i++) temp[i] = text[i];
-    xapi_DrawSWText(handle, cur_x, cur_y, temp, terminal_effective_fg());
+    xtext_draw_mono_line(handle, cur_x, cur_y, temp, terminal_effective_fg());
 
     if (terminal_style.underline)
         terminal_fill_rect(cur_x, row_y + TERM_CELL_HEIGHT - 2, cur_x + cell_w - 1, row_y + TERM_CELL_HEIGHT - 2,
@@ -872,6 +873,7 @@ static void terminal_process_byte(unsigned char ch)
 
 void ptt_console_sp(char *str)
 {
+    if (terminal_scroll_bottom < 0) terminal_scroll_bottom = TERM_ROWS - 1;
     hide_terminal_cursor(false);
     char *p = str;
     while (*p != '\0')
@@ -891,7 +893,8 @@ void ptt_console_sp(char *str)
 }
 void tam_main_loop()
 {
-    cur_y += 2;
+    terminal_scroll_top = 0;
+    terminal_scroll_bottom = TERM_ROWS - 1;
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
     while (true)
@@ -906,7 +909,7 @@ void tam_main_loop()
         char output_stream[1024];
         memset(output_stream, 0, sizeof(output_stream));
         read_xttp_buffer(output_stream);
-        if (output_stream[0] != '\0') 
+        if (output_stream[0] != '\0')
         {
             ptt_console_sp(output_stream);
             reset_terminal_cursor_blink();

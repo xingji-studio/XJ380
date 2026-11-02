@@ -1,6 +1,7 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <xtext.h>
 #include "../graphics/window/paint.cpp"
 #undef malloc
 #undef calloc
@@ -57,31 +58,10 @@ void refresh_part_sheet(SHEET_INFO *sht, int x1, int y1, int x2, int y2)
     ++refreshes;
 }
 
-// Exercise the production text compositor and flush path on a private sheet.
-using Rune = uint32_t;
-struct FbTTFWriterData
-{
-    SHEET_INFO *sht;
-    SHEET *ct_sheet;
-    char *buf;
-    Rune *rune_buf;
-    size_t idx, rune_buf_size;
-    unsigned x, y;
-    int size, flush;
-    uint32_t *i_width;
-    SHEET_BUFFER color{201, 90, 30, 255};
-};
-static size_t utflen(const char *text) { return std::strlen(text); }
-static int chartorune(Rune *rune, const char *text) { *rune = (unsigned char)*text; return 1; }
-static void write_serial_fmt(const char *) { assert(false); }
-static unsigned char *TTF_Print(Rune *text, unsigned *w, unsigned *h, int size)
-{
-    assert(text[0] == 'A' && !text[1] && size == 10);
-    *w = *h = 2;
-    auto *bitmap = (unsigned char *)test_allocate(4);
-    std::memset(bitmap, 255, 4);
-    return bitmap;
-}
+// Exercise the production text compositor and legacy adapter on a private sheet.
+static int getBX(SHEET_INFO *, SHEET *sheet) { return sheet->bx; }
+static int getBY(SHEET_INFO *, SHEET *sheet) { return sheet->by; }
+static bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define malloc test_allocate
@@ -89,6 +69,20 @@ static unsigned char *TTF_Print(Rune *text, unsigned *w, unsigned *h, int size)
 #include <paint_text.inc>
 #undef malloc
 #undef free
+
+static bool ttf_text_draw(SHEET *target, const XTextRequest *request, const char *text, XTextMetrics *metrics)
+{
+    assert(!spin_depth && std::strcmp(text, "A") == 0 && request->style.size == 10);
+    assert(request->style.anchor == XTEXT_ANCHOR_LINE_TOP && request->flags == XTEXT_INK_LEFT);
+    unsigned char bitmap[4] = {255, 255, 255, 255};
+    SHEET_BUFFER color = {(uint8_t)(request->color >> 16), (uint8_t)(request->color >> 8),
+                          (uint8_t)request->color, (uint8_t)(request->color >> 24)};
+    put_bitmap(&screen, target, bitmap, request->x, request->y, 2, 2, 2, color);
+    *metrics = {};
+    metrics->advance_x = 2;
+    metrics->ink_right = metrics->ink_bottom = 2;
+    return true;
+}
 
 static constexpr uint64_t window_id = 0xffff800001234000ULL;
 static constexpr unsigned width = 64, height = 48, sw = width + 24, sh = height + 47;
@@ -173,12 +167,10 @@ int main()
         SHEET *target = window_paint_resolve(token)->WindowNodePtr->w_sheet;
         assert(screen.start != target);
         char text[] = "A";
-        Rune runes[2] = {};
         uint32_t text_width = 0;
-        FbTTFWriterData writer{&screen, target, text, runes, 1, 2, 12, 27, 10, 1, &text_width};
         unsigned before = refreshes;
-        flush_ttf_buffer(&writer);
-        assert(writer.idx == 0 && writer.x == 14 && text_width == 2 && refreshes == before);
+        ttf_draw_legacy(&screen, target, text, {201, 90, 30, 255}, 12, 27, 10, false, false, &text_width);
+        assert(text_width == 2 && refreshes == before);
         assert(((SHEET_BUFFER *)target->buffer)[27 * sw + 12].r == 201);
         assert_pixels(7, 3);
         assert(window_paint_refresh(window_paint_resolve(token), 12, 27, 14, 29));

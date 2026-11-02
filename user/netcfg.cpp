@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <libsys.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
@@ -15,7 +16,7 @@ static const int      NETCFG_HEADER_TEXT_MAX   = 52;
 static const int      NETCFG_INPUT_TEXT_MAX    = 72;
 static const int      NETCFG_SCROLL_STEP       = 3;
 static const int      NETCFG_STATUS_TOP        = 138;
-static const int      NETCFG_LINE_HEIGHT       = 16;
+#define NETCFG_LINE_HEIGHT (xtext_mono_cell().height)
 static const int      NETCFG_STATUS_PANEL_TOP  = 132;
 static const uint32_t NETCFG_COLOR_BG          = 0xf4f1ebff;
 static const uint32_t NETCFG_COLOR_PANEL       = 0xfffcf6ff;
@@ -492,36 +493,36 @@ static void netcfg_render_window(void)
     xapi_DrawRect(g_window, 12, log_top, (UINT32)g_width - 13, log_bottom, 0xd3d8deff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd9d9d9ff, false);
 
-    xapi_DrawSWText(g_window, 16, 12, netcfg_tr("网络配置", "Network Config"), 0xffffffff);
-    xapi_DrawSWText(g_window, 164, 12, header_status, NETCFG_COLOR_STATUS);
-    xapi_DrawSWText(g_window, (UINT32)g_width - 204, 12, netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
+    xapi_DrawMonoTextTop(g_window, 16, 12, netcfg_tr("网络配置", "Network Config"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_window, 164, 12, header_status, NETCFG_COLOR_STATUS);
+    xapi_DrawMonoTextTop(g_window, (UINT32)g_width - 204, 12, netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
 
-    xapi_DrawSWText(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 118, 56, (char *)"auto  save  reload  forget", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 88, (char *)"dns <IPv4|IPv6|auto> [server2]", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 470, 72, (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 116, netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 18, log_top - 16, netcfg_tr("最近操作", "Recent Activity"), NETCFG_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 118, 56, (char *)"auto  save  reload  forget", NETCFG_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 18, 88, (char *)"dns <IPv4|IPv6|auto> [server2]", NETCFG_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 470, 72, (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 18, 116, netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 18, log_top - 16, netcfg_tr("最近操作", "Recent Activity"), NETCFG_COLOR_MUTED);
 
     netcfg_clamp_status_scroll();
     netcfg_clamp_log_scroll();
 
     int status_end = MIN(g_status_line_count, g_status_scroll_top + netcfg_status_visible());
     for (int i = g_status_scroll_top; i < status_end; ++i) {
-        xapi_DrawSWText(g_window, 20, NETCFG_STATUS_TOP + (i - g_status_scroll_top) * NETCFG_LINE_HEIGHT,
+        xtext_draw_mono_line(g_window, 20, NETCFG_STATUS_TOP + (i - g_status_scroll_top) * NETCFG_LINE_HEIGHT,
                         g_status_lines[i].text, g_status_lines[i].color);
     }
 
     int log_end = MIN(g_log_line_count, g_log_scroll_top + netcfg_log_visible());
     for (int i = g_log_scroll_top; i < log_end; ++i) {
-        xapi_DrawSWText(g_window, 20, netcfg_log_top() + (i - g_log_scroll_top) * NETCFG_LINE_HEIGHT,
+        xtext_draw_mono_line(g_window, 20, netcfg_log_top() + (i - g_log_scroll_top) * NETCFG_LINE_HEIGHT,
                         g_log_lines[i].text, g_log_lines[i].color);
     }
 
-    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, netcfg_tr("输入:", "Input:"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 74, (UINT32)g_height - 56, input_view, NETCFG_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 18, (UINT32)g_height - 56, netcfg_tr("输入:", "Input:"), NETCFG_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 74, (UINT32)g_height - 56, input_view, NETCFG_COLOR_TEXT);
     xapi_RefreshWindow(g_window);
     g_need_redraw = false;
 }

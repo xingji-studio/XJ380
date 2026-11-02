@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
 #include "picturer_view.h"
@@ -141,7 +142,7 @@ static bool hit_slider(int x, int y)
 static void draw_text(int x, int y, const char *text, UINT32 color)
 {
     if (x >= 0 && y >= 0 && x < g_width && y < g_height)
-        xapi_DrawText(g_window, x, y, (char *)text, 10, color);
+        xapi_DrawTextTop(g_window, x, y, (char *)text, 10, color);
 }
 
 static void draw_centered_text(int y, const char *text, UINT32 color)
@@ -165,7 +166,7 @@ static void draw_toolbar()
         UINT32 fill = selected ? 0x285077ff : (g_hover_button == button.command ? 0x444b57ff : 0x30343cff);
         xapi_DrawRect(g_window, button.x, top + 9, button.x + button.width - 1, top + 42, fill, true);
         int width = (int)xapi_CalcTextWidth((char *)button.label, 10);
-        draw_text(button.x + (button.width - width) / 2, top + 18, button.label,
+        draw_text(button.x + (button.width - width) / 2, xtext_reference_y(top + 9, 34, XTEXT_FONT_UI, 10), button.label,
                   button.enabled ? 0xf0f1f4ff : 0x777d87ff);
     }
     if (g_slider_width > 0)

@@ -241,6 +241,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_DRAW_RECT_FILL:
         regs->rax = (uint64_t)do_xapi_DrawRect_fill(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
+    case XAPI_TEXT_LAYOUT: regs->rax = (uint64_t)do_xapi_TextLayout(regs->rdi); break;
     case XAPI_DRAW_TEXT:
         regs->rax = (uint64_t)do_xapi_DrawText(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;

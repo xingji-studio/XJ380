@@ -24,7 +24,8 @@ public:
             std::string label = get_attr("value", "");
             if (tag == "button") get_text(label);
             if (label.empty()) label = type == "reset" ? "Reset" : "Submit";
-            size.width = std::max(64.0f, static_cast<float>(app_.text_width_px(label, font)) + 16);
+            const auto style = app_.container_.font_style(css().get_font());
+            size.width = std::max(64.0f, static_cast<float>(browser_ui::text_width(label, style)) + 16);
         }
         else size.width = std::clamp(std::atoi(get_attr(tag == "textarea" ? "cols" : "size", "20")), 1, 200) *
                           std::max(8.0f, css().get_font_metrics().ch_width);
@@ -223,7 +224,10 @@ void BrowserApp::draw_form_control(HDLE hdc, const litehtml::element::ptr &eleme
     if (clipped.empty()) return;
     const bool focused = input_mode_ == BrowserInputMode::Page && focused_form_ == static_cast<int>(index);
     const bool editable = control.editable();
-    const unsigned size = std::clamp(static_cast<int>(element->css().get_font_size()), 10, 64);
+    const auto style = container_.font_style(element->css().get_font());
+    XTextMetrics font_metrics {};
+    if (xapi_GetTextMetrics(&style, nullptr, &font_metrics) < 0) return;
+    const int line_height = std::max(1, font_metrics.line_height);
     const auto color = control.disabled ? 0x87909fff : litehtml_color(element->css().get_color());
     form_background_.resize(static_cast<std::size_t>(clipped.w) * clipped.h);
     xapi_ReadBufferA(hdc, clipped.x, clipped.y, clipped.w, clipped.h, form_background_.data());
@@ -261,35 +265,54 @@ void BrowserApp::draw_form_control(HDLE hdc, const litehtml::element::ptr &eleme
     int caret = 0;
     if (editable && control.kind != Kind::Textarea)
     {
-        const int cursor = focused ? page_cursor_ : 0;
-        const auto view = browser_ui::input_view(label.c_str(), label.size(),
-            control.kind == Kind::Password ? static_cast<int>(label.size()) : cursor, std::max(0, box.w - 8), size);
+        int cursor = focused ? page_cursor_ : 0;
+        if (control.kind == Kind::Password)
+        {
+            int masked_cursor = 0;
+            for (std::size_t offset = 0; offset < control.value.size() && static_cast<int>(offset) < cursor;)
+            {
+                offset += std::max<std::size_t>(1, ime_utf8_scalar_bytes(control.value.data() + offset,
+                                                                        control.value.size() - offset));
+                ++masked_cursor;
+            }
+            cursor = masked_cursor;
+        }
+        const auto view = browser_ui::input_view(label.c_str(), label.size(), cursor, std::max(0, box.w - 8), style);
         if (focused && page_cursor_ != page_anchor_ && control.kind != Kind::Password)
         {
             const int start = std::clamp(std::min(page_cursor_, page_anchor_) - view.first, 0, static_cast<int>(view.text.size()));
             const int end = std::clamp(std::max(page_cursor_, page_anchor_) - view.first, start, static_cast<int>(view.text.size()));
-            const int left = text_width_px(view.text.substr(0, start), size);
-            form_canvas_.fill({box.x + 4 + left, box.y + 2, text_width_px(view.text.substr(start, end - start), size), box.h - 4}, 0xcfe0ffff);
+            const int left = browser_ui::text_position(view.text, start, style);
+            const int right = browser_ui::text_position(view.text, end, style);
+            form_canvas_.fill({box.x + 4 + left, box.y + 2, right - left, box.h - 4}, 0xcfe0ffff);
         }
         label = view.text;
         caret = view.caret;
     }
     if (label.empty() && editable && !focused) label = element->get_attr("placeholder", "");
+    int caret_y = box.y + 3;
     if (control.kind == Kind::Textarea)
     {
         std::size_t offset = 0;
-        for (int y = box.y + 3; offset < label.size() && y + static_cast<int>(size) + 2 <= box.bottom(); y += size + 4)
+        for (int y = box.y + 3; offset <= label.size() && y < box.bottom(); y += line_height)
         {
             const auto end = label.find('\n', offset);
-            form_canvas_.text({box.x + 4, y, std::max(0, box.w - 8), static_cast<int>(size) + 3},
-                              label.substr(offset, end - offset), color, size);
+            const auto line_end = end == std::string::npos ? label.size() : end;
+            const auto line = label.substr(offset, line_end - offset);
+            if (focused && page_cursor_ >= static_cast<int>(offset) && page_cursor_ <= static_cast<int>(line_end))
+            {
+                caret = browser_ui::text_position(line, page_cursor_ - offset, style);
+                caret_y = y;
+            }
+            form_canvas_.text_with_style({box.x + 4, y, std::max(0, box.w - 8), line_height}, line, color, style);
             if (end == std::string::npos) break;
             offset = end + 1;
         }
     }
-    else form_canvas_.text({box.x + 4, box.y + std::max(1, (box.h - static_cast<int>(size) - 4) / 2),
-                           std::max(0, box.w - 8), static_cast<int>(size) + 3}, label, color, size);
+    else form_canvas_.text_with_style({box.x + 4, box.y + 2, std::max(0, box.w - 8), std::max(0, box.h - 4)},
+                                      label, color, style);
     if (focused && editable)
-        form_canvas_.fill({box.x + 4 + caret, box.y + 3, 1, std::max(0, box.h - 6)}, 0x255fdbff);
+        form_canvas_.fill({box.x + 4 + std::min(std::max(0, box.w - 9), caret), caret_y, 1,
+                            std::max(0, std::min(line_height, box.bottom() - caret_y - 3))}, 0x255fdbff);
     form_canvas_.present(hdc);
 }

@@ -93,8 +93,8 @@ static void switch_language()
 
 static void row(int y, const char *title, const char *description, unsigned id, unsigned flag)
 {
-    xapi_DrawSWText(window, 24, y, (char *)title, 0x172a3aff);
-    xapi_DrawSWText(window, 24, y + 23, (char *)description, 0x667583ff);
+    xapi_DrawMonoTextTop(window, 24, y, (char *)title, 0x172a3aff);
+    xapi_DrawMonoTextTop(window, 24, y + 23, (char *)description, 0x667583ff);
     xapi_DeleteButton(window, id);
     xapi_Button(window, id, 520, y + 5, options & flag ? tr("已开启", "On") : tr("已关闭", "Off"));
 }
@@ -103,8 +103,8 @@ static void draw()
 {
     xapi_DrawRect(window, 0, 0, 639, 419, 0xf7f9fcff, true);
     xapi_DrawRect(window, 0, 0, 639, 71, 0x2474c6ff, true);
-    xapi_DrawText(window, 24, 12, tr("星际拼音设置", "Xingji Pinyin Settings"), 18, 0xffffffff);
-    xapi_DrawSWText(window, 24, 50, tr("当前账户的输入偏好", "Input preferences for the current account"), 0xffffffff);
+    xapi_DrawTextTop(window, 24, 12, tr("星际拼音设置", "Xingji Pinyin Settings"), 18, 0xffffffff);
+    xapi_DrawMonoTextTop(window, 24, 50, tr("当前账户的输入偏好", "Input preferences for the current account"), 0xffffffff);
     row(92, tr("后续联想", "Next-word suggestions"),
         tr("默认关闭；开启后，在词语上屏后显示联想词", "Off by default. Suggest the next word after a commit."),
         1001, XIME_DATA_PREDICTION);
@@ -125,10 +125,10 @@ static void draw()
     xapi_ButtonEmp(window, 1005, 210, 284, mode_label);
     xapi_ButtonEmp(window, 1006, 450, 284, tr("刷新", "Refresh"));
     xapi_Button(window, 1007, 538, 368, tr("关闭", "Close"));
-    xapi_DrawSWText(window, 24, 332,
+    xapi_DrawMonoTextTop(window, 24, 332,
                    tr("单按 Shift 切换语言；大写锁定直接输入", "Tap Shift to switch languages. Caps Lock types directly."),
                    0x667583ff);
-    xapi_DrawSWText(window, 24, 374, status, 0x172a3aff);
+    xapi_DrawMonoTextTop(window, 24, 374, status, 0x172a3aff);
     xapi_RefreshWindow(window);
 }
 

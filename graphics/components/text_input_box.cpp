@@ -5,6 +5,7 @@
 #include <proto.hpp>
 #include <syscall/pxapi.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <clipboard.h>
 #include <errno.h>
 #include <xime.h>
@@ -49,10 +50,8 @@ static size_t next_text_input_box_character(text_input_box_regt_p box, size_t po
     return position + (count ? count : 1);
 }
 
-static uint64_t text_input_box_span_width(text_input_box_regt_p box, size_t start, size_t end)
+static size_t copy_text_input_box_span(text_input_box_regt_p box, size_t start, size_t end, char *text)
 {
-    if (start == end) return 0;
-    char text[TEXT_INPUT_BOX_MAX + 1];
     size_t used = 0;
     if (box->flags & XTEXT_PASSWORD)
     {
@@ -68,7 +67,31 @@ static uint64_t text_input_box_span_width(text_input_box_regt_p box, size_t star
         memcpy(text, box->text + start, used);
     }
     text[used] = '\0';
-    return calc_ttf_length(text, 10);
+    return used;
+}
+
+static uint64_t text_input_box_span_width(text_input_box_regt_p box, size_t start, size_t end)
+{
+    if (start == end) return 0;
+    char text[TEXT_INPUT_BOX_MAX + 1];
+    copy_text_input_box_span(box, start, end, text);
+    return text_advance(text, 10);
+}
+
+static int text_input_box_prefix_width(text_input_box_regt_p box, size_t start, size_t end, size_t visible_end)
+{
+    char text[TEXT_INPUT_BOX_MAX + 1];
+    copy_text_input_box_span(box, start, visible_end, text);
+    size_t prefix_bytes = end - start;
+    if (box->flags & XTEXT_PASSWORD)
+    {
+        prefix_bytes = 0;
+        for (size_t position = start; position < end; position = next_text_input_box_character(box, position))
+            ++prefix_bytes;
+    }
+    // Include the pair adjustment before the next glyph, then round the full
+    // pen once. Measuring isolated characters/prefixes loses that context.
+    return text_prefix_advance(text, prefix_bytes, 10);
 }
 
 static int layout_text_input_box(text_input_box_regt_p box, char *visible_text)
@@ -114,7 +137,7 @@ static int layout_text_input_box(text_input_box_regt_p box, char *visible_text)
     size_t visible_length = positions[low] - box->view_start;
     memcpy(visible_text, box->text + box->view_start, visible_length);
     visible_text[visible_length] = '\0';
-    box->cursor_x = box->x1 + 6 + (int)text_input_box_span_width(box, box->view_start, box->cursor);
+    box->cursor_x = box->x1 + 6 + text_input_box_prefix_width(box, box->view_start, box->cursor, positions[low]);
     return box->cursor_x;
 }
 
@@ -124,6 +147,14 @@ static void redraw_text_input_box_with_focus(text_input_box_regt_p box, bool ref
 
     char visible_text[TEXT_INPUT_BOX_MAX + 1];
     int  cursor_x = layout_text_input_box(box, visible_text);
+
+    XTextMetrics metrics = {};
+    text_measure(visible_text, 10, false, &metrics);
+    int baseline = text_baseline_in_rect(metrics, box->y1 + 2, box->y2 - box->y1 - 3);
+    int line_top = baseline + metrics.reference_top - 1;
+    int line_bottom = baseline + metrics.reference_bottom;
+    if (line_top < box->y1 + 3) line_top = box->y1 + 3;
+    if (line_bottom > box->y2 - 3) line_bottom = box->y2 - 3;
 
     SHEET_BUFFER border = BGRAY;
     if (focused) border = WIN_BLUE;
@@ -142,11 +173,10 @@ static void redraw_text_input_box_with_focus(text_input_box_regt_p box, bool ref
         if (end > visible_end) end = visible_end;
         if (start < end)
         {
-            int left  = box->x1 + 6 + (int)text_input_box_span_width(box, box->view_start, start);
-            int right = box->x1 + 6 + (int)text_input_box_span_width(box, box->view_start, end);
-            draw_rect(sht_img, box->obj_sheet, left, box->y1 + 3, right - 1, box->y2 - 3, SKY_BLUE);
+            int left  = box->x1 + 6 + text_input_box_prefix_width(box, box->view_start, start, visible_end);
+            int right = box->x1 + 6 + text_input_box_prefix_width(box, box->view_start, end, visible_end);
+            draw_rect(sht_img, box->obj_sheet, left, line_top, right - 1, line_bottom, SKY_BLUE);
         }
-        uint32_t ignored_width = 0;
         if (box->flags & XTEXT_PASSWORD)
         {
             size_t used = 0;
@@ -154,13 +184,13 @@ static void redraw_text_input_box_with_focus(text_input_box_regt_p box, bool ref
                 visible_text[used++] = '*';
             visible_text[used] = '\0';
         }
-        print_box_ttfl_deferred(sht_img, box->obj_sheet, visible_text, BLACK, box->x1 + 6, box->y1 + 2, 10,
-                                &ignored_width);
+        text_draw_in_rect(box->obj_sheet, visible_text, BLACK, box->x1 + 6, box->y1 + 2,
+                          box->x2 - box->x1 - 11, box->y2 - box->y1 - 3, 10);
     }
 
     if (focused)
     {
-        draw_line(sht_img, box->obj_sheet, cursor_x, box->y1 + 4, cursor_x, box->y2 - 4, WIN_BLUE);
+        draw_line(sht_img, box->obj_sheet, cursor_x, line_top, cursor_x, line_bottom, WIN_BLUE);
     }
 
     if (refresh)
@@ -426,17 +456,29 @@ bool process_text_input_box_key_event(SHEET *sheet, uint64_t type, uint64_t valu
 
 static size_t character_at_x(text_input_box_regt_p box, int x)
 {
-    size_t position = box->view_start;
-    int    left     = box->x1 + 6;
-    if (x < left && position) return ime_utf8_previous(box->text, position);
-    while (position < box->length)
+    size_t visible_end = box->view_start;
+    int available = box->x2 - box->x1 - 11;
+    while (visible_end < box->length)
     {
-        size_t next  = next_text_input_box_character(box, position);
-        int    width = (int)text_input_box_span_width(box, position, next);
-        if (x < left + (width + 1) / 2) break;
-        left     += width;
-        position  = next;
+        size_t next = next_text_input_box_character(box, visible_end);
+        if ((int)text_input_box_span_width(box, box->view_start, next) > available) break;
+        visible_end = next;
     }
+    size_t position = box->view_start;
+    int left = box->x1 + 6;
+    if (x < left && position) return ime_utf8_previous(box->text, position);
+    while (position < visible_end)
+    {
+        size_t next = next_text_input_box_character(box, position);
+        int right = box->x1 + 6 + text_input_box_prefix_width(box, box->view_start, next, visible_end);
+        if (x < left + (right - left + 1) / 2) break;
+        left = right;
+        position = next;
+    }
+    // Continue dragging beyond the visible edge one complete character at a
+    // time; redraw then scrolls the viewport to keep that caret visible.
+    if (x >= box->x2 - 5 && position == visible_end && visible_end < box->length)
+        position = next_text_input_box_character(box, visible_end);
     return position;
 }
 

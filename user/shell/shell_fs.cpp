@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "st_proto.h"
 #include <xposix/errno.h>
 
@@ -29,15 +30,15 @@ void print_dir()
     }
     for (int i = 0; i < count; i++)
     {
-        xapi_DrawSWText(handle, *ab_x, *ab_y, fdir[i].filename, TERMINAL_TEXT_COLOR);
-        xapi_DrawSWText(handle,
-                        *ab_x + 17 * 9,
+        xtext_draw_mono_line(handle, *ab_x, *ab_y, fdir[i].filename, TERMINAL_TEXT_COLOR);
+        xtext_draw_mono_line(handle,
+                        *ab_x + 17 * xtext_mono_cell().width,
                         *ab_y,
                         fdir[i].filetype ? shell_tr("文件夹", "Folder") : shell_tr("文件", "File"),
                         TERMINAL_TEXT_COLOR);
         if (fdir[i].filetype == 0)
         {
-            xapi_DrawSWText(handle, *ab_x + 24 * 9, *ab_y, xcr_int2char(fdir[i].length), TERMINAL_TEXT_COLOR);
+            xtext_draw_mono_line(handle, *ab_x + 24 * xtext_mono_cell().width, *ab_y, xcr_int2char(fdir[i].length), TERMINAL_TEXT_COLOR);
         }
         newline();
     }

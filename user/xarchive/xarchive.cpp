@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "archive.h"
 #include "cli.h"
 #include <xj380_i18n.h>
@@ -347,7 +348,7 @@ static void text(int x, int y, int width, const char *value, UINT32 color = TEXT
             memcpy(buffer + length, "...", 4);
         }
     }
-    if (xapi_CalcTextWidth(buffer, 10) <= (UINT32)width) xapi_DrawText(g_window, x, y, buffer, 10, color);
+    if (xapi_CalcTextWidth(buffer, 10) <= (UINT32)width) xapi_DrawTextTop(g_window, x, y, buffer, 10, color);
 }
 
 static void format_size(uint64_t size, char out[32])
@@ -473,9 +474,9 @@ static void draw_modal()
             g_input_box = xapi_PutTextInputBox(g_window, x + 16, y + 82, width - 32, g_edit);
     }
     rect(x + width - 188, y + 170, x + width - 104, y + 199, ACCENT);
-    text(x + width - 172, y + 178, 70, tr("确定", "OK"), WHITE);
+    xapi_DrawTextInRect(g_window, x + width - 188, y + 170, 84, 29, (char *)tr("确定", "OK"), 10, WHITE);
     rect(x + width - 94, y + 170, x + width - 16, y + 199, BG);
-    text(x + width - 80, y + 178, 62, tr("取消", "Cancel"));
+    xapi_DrawTextInRect(g_window, x + width - 94, y + 170, 78, 29, (char *)tr("取消", "Cancel"), 10, TEXT);
 }
 
 static void redraw()
@@ -511,13 +512,13 @@ static void redraw()
         }
         else if (item.archive) archive_icon(18, y + 3, 16);
         else { rect(20, y + 5, 31, y + 20, 0xc7d5e5ff); rect(23, y + 9, 28, y + 10, WHITE); }
-        text(42, y + 6, size_x - 50, item.name);
+        text(42, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), size_x - 50, item.name);
         char size[32];
         format_size(item.size, size);
-        text(size_x, y + 6, 102, item.directory && !g_archive[0] ? "--" : size, MUTED);
+        text(size_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, item.directory && !g_archive[0] ? "--" : size, MUTED);
         format_size(item.packed_size, size);
-        text(packed_x, y + 6, 102, g_archive[0] ? size : "--", MUTED);
-        text(type_x, y + 6, 78, item.directory ? tr("文件夹", "Folder") :
+        text(packed_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, g_archive[0] ? size : "--", MUTED);
+        text(type_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 78, item.directory ? tr("文件夹", "Folder") :
              item.archive ? tr("压缩包", "Archive") : tr("文件", "File"), MUTED);
         if (index == g_focus) rect(8, y, g_width - 22, y + ROW_HEIGHT - 1, LINE, false);
     }

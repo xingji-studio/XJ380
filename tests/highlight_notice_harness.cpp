@@ -12,12 +12,13 @@
 #include <graphics/highlight_timeline.h>
 #include <highlight_notice.h>
 #include <ime_utf8.h>
+#include <ttf.h>
 
 thread_local unsigned test_spin_depth;
 static thread_local tcb_t caller;
 static thread_local const char *readable;
 static thread_local size_t readable_size;
-static bool reset_during_copy, fail_raster;
+static bool reset_during_copy, fail_raster, signed_ink;
 static std::atomic<bool> fail_allocation;
 static std::atomic<int> allocated;
 static page_directory_t directory;
@@ -91,16 +92,42 @@ void TTF_Measure(int *runes, unsigned *width, unsigned *height, int)
     *height = 12;
 }
 
-unsigned char *TTF_Print(int *runes, unsigned *width, unsigned *height, int size)
+bool text_measure(const char *text, int size, bool, XTextMetrics *metrics)
 {
+    int runes[XHIGHLIGHT_TEXT_MAX + 4];
+    unsigned i = 0;
+    for (const char *p = text; p && *p;) p += chartorune(&runes[i++], p);
+    runes[i] = 0;
+    unsigned width, height;
+    TTF_Measure(runes, &width, &height, size);
+    *metrics = {};
+    metrics->advance_x = width;
+    metrics->reference_top = -10;
+    metrics->reference_bottom = 2;
+    metrics->ink_left = signed_ink ? -3 : 0;
+    metrics->ink_top = signed_ink ? -2 : 0;
+    metrics->ink_right = width + (signed_ink ? 3 : 0);
+    metrics->ink_bottom = height + (signed_ink ? 2 : 0);
+    return true;
+}
+
+bool ttf_text_draw(SHEET *target, const XTextRequest *request, const char *text, XTextMetrics *)
+{
+    assert(!test_spin_depth && !window_lock_depth);
     ++raster_count;
     rasterized.clear();
-    for (unsigned i = 0; runes[i]; ++i) rasterized.push_back(runes[i]);
-    TTF_Measure(runes, width, height, size);
-    if (fail_raster) return nullptr;
-    auto *mask = (unsigned char *)test_allocate(*width * *height);
-    if (mask) memset(mask, 255, *width * *height);
-    return mask;
+    for (const char *p = text; *p;)
+    {
+        Rune rune;
+        p += chartorune(&rune, p);
+        rasterized.push_back(rune);
+    }
+    assert(request->style.anchor == XTEXT_ANCHOR_REFERENCE);
+    assert(request->x == (signed_ink ? 3 : 0) && request->y == (signed_ink ? 2 : 0));
+    if (fail_raster) return false;
+    auto *pixels = (SHEET_BUFFER *)target->buffer;
+    for (size_t i = 0; i < (size_t)target->width * target->height; ++i) pixels[i] = {255, 255, 255, 255};
+    return true;
 }
 
 void window_lifetime_lock()
@@ -382,6 +409,24 @@ static void rendering()
     assert(bounds(pixels()).x2 == 0);
 }
 
+static void bearing_rendering()
+{
+    signed_ink = true;
+    graphics_highlight_initialize();
+    assert(user_post(1, "AAAA") == 0);
+    tick(0);
+    tick(750000000);
+    auto image = pixels();
+    auto rect = bounds(image);
+    // Logical advance is 32; ink extends 3 px on both sides and 2 px vertically.
+    assert(rect.x2 - rect.x1 == 62);
+    assert(same(image[44 * 640 + 301], {255, 255, 255, 255}));
+    assert(same(image[59 * 640 + 338], {255, 255, 255, 255}));
+    assert(!same(image[43 * 640 + 301], {255, 255, 255, 255}));
+    assert(!same(image[44 * 640 + 300], {255, 255, 255, 255}));
+    assert(raster_count == 1);
+}
+
 static std::string last_text()
 {
     return std::string(rasterized.begin(), rasterized.end());
@@ -540,6 +585,7 @@ int main(int argc, char **argv)
     else if (name == "concurrency") concurrency();
     else if (name == "timeline") timing();
     else if (name == "render") rendering();
+    else if (name == "bearings") bearing_rendering();
     else if (name == "replay") replay();
     else if (name == "dock") dock();
     else if (name == "lifecycle") lifecycle();

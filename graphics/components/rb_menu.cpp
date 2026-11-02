@@ -2,6 +2,7 @@
 #include <graphics/components/rb_menu.h>
 #include <proto.hpp>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/syscall.h>
 #include <ps2/mouse.h>
 
@@ -130,8 +131,8 @@ void place_menu(rb_menu_regt_p regt)
 
     for (int i = 0; i < regt->count; i++)
     {
-        print_box_ttf(sht_img, dock_ct_sheet, regt->items[i].text, {0,0,0,255}, 
-                      regt->x + 8, regt->y + 30 * i + 4, 11);
+        text_draw_in_rect(dock_ct_sheet, regt->items[i].text, {0, 0, 0, 255},
+                          regt->x + 8, regt->y + 30 * i, 184, 30, 11);
     }
 
     refresh_part_sheet(sht_img, regt->x, regt->y, 

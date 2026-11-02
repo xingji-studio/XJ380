@@ -2,6 +2,7 @@
 #include <graphics/components/button.h>
 #include <proto.hpp>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/syscall.h>
 #include <graphics/window/paint.h>
 
@@ -215,7 +216,7 @@ void process_click_event(SHEET *current_sht, int x, int y)
 
 void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bool underline)
 {
-    uint64_t width = calc_ttf_length(str, 10);
+    int width = text_advance(str, 10);
     SHEET_BUFFER *mtl;
     SHEET_BUFFER *dst = (SHEET_BUFFER *)malloc((width + 22) * 24 * 4);
     if (dst == NULL) return;
@@ -226,18 +227,9 @@ void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bo
     register_button_components(found_sheet_byid(sht_img, windowls->w_sheet), 
                                x, y, x + width + 22, y + 24, CRLid);
 
-    uint32_t ignored_width = 0;
-    if (!underline)
-    {
-        print_box_ttfl_deferred(sht_img, windowls->w_sheet, str, {0x00, 0x00, 0x00, 0xff}, x + 11, y + 1, 10,
-                                 &ignored_width);
-    }
-    else
-    {
-        print_box_ttfl_deferred(sht_img, windowls->w_sheet, str, {0xff, 0xff, 0xff, 0xff}, x + 11, y + 1, 10,
-                                 &ignored_width);
-    }
-    
+    SHEET_BUFFER color = underline ? SHEET_BUFFER{255, 255, 255, 255} : SHEET_BUFFER{0, 0, 0, 255};
+    text_draw_centered(windowls->w_sheet, str, color, x, y, width + 22, 24, 10);
+
     free(mtl);
     free(dst);
 }
@@ -297,9 +289,7 @@ bool draw_paint_button(SHEET *sheet, button_regt *button, const char *label)
         resize_theme_width(pixels, theme, width, 52, 24);
         copy_buffer_blend_by_id(sht_img, sheet, pixels, button->x1, button->y1, width, 24);
         free(pixels);
-        uint32_t ignored = 0;
-        print_box_ttfl_deferred(sht_img, sheet, (char *)label, {0, 0, 0, 255}, button->x1 + 11,
-                                 button->y1 + 1, 10, &ignored);
+        text_draw_in_rect(sheet, label, {0, 0, 0, 255}, button->x1, button->y1, width, 24, 10, false, true);
     }
     return true;
 }

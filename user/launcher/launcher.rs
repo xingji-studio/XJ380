@@ -7,6 +7,8 @@ use core::panic::PanicInfo;
 mod xapi_keys;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
+#[path = "../rust_text.rs"]
+mod rust_text;
 
 use crate::xapi_keys::{XKEY_DOWN, XKEY_ENTER, XKEY_ESC, XKEY_UP, XPOWER_REBOOT, XPOWER_SHUTDOWN, XWIN_FRAME_OFF};
 
@@ -177,7 +179,7 @@ unsafe extern "C" {
     fn xapi_CloseWindow(handle: Hdl);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
     fn xapi_DrawFA(handle: Hdl, x: u32, y: u32, width: u32, name: *mut c_char, enable_trans: bool) -> i32;
     fn xapi_RefreshWindow(handle: Hdl);
     fn xapi_SearchFile(path: *mut c_char, count: *mut i32, dir: *mut *mut DirNode);
@@ -1337,10 +1339,10 @@ fn draw_window(handle: Hdl) {
         xapi_DrawRect(handle, 16, 66, WINDOW_WIDTH - 17, 66, COLOR_LINE, true);
         xapi_DrawFA(handle, 34, 33, 16, c"file".as_ptr() as *mut c_char, false);
         if STATE.query_len == 0 {
-            xapi_DrawText(
+            xapi_DrawTextTop(
                 handle,
                 66,
-                31,
+                rust_text::reference_y(16, 50, 15) as i32,
                 tr_cstr(
                     c"\xe8\xbe\x93\xe5\x85\xa5\xe5\xba\x94\xe7\x94\xa8\xe5\x90\x8d\xe3\x80\x81\xe6\x96\x87\xe4\xbb\xb6\xe5\x90\x8d\xe3\x80\x81\xe8\xae\xbe\xe7\xbd\xae\xe3\x80\x81\xe9\x87\x8d\xe5\x90\xaf".as_ptr(),
                     c"Search apps, files, settings, commands".as_ptr(),
@@ -1349,7 +1351,7 @@ fn draw_window(handle: Hdl) {
                 COLOR_MUTED,
             );
         } else {
-            xapi_DrawText(handle, 66, 31, STATE.query.as_mut_ptr() as *mut c_char, 15, COLOR_TEXT);
+            xapi_DrawTextTop(handle, 66, rust_text::reference_y(16, 50, 15) as i32, STATE.query.as_mut_ptr() as *mut c_char, 15, COLOR_TEXT);
         }
 
         let mut i = 0;
@@ -1359,9 +1361,9 @@ fn draw_window(handle: Hdl) {
         }
 
         if STATE.result_count == 0 {
-            xapi_DrawText(handle, 34, 110, STATE.status.as_mut_ptr() as *mut c_char, 12, COLOR_ERROR);
+            xapi_DrawTextTop(handle, 34, 110, STATE.status.as_mut_ptr() as *mut c_char, 12, COLOR_ERROR);
         } else {
-            xapi_DrawText(handle, 28, WINDOW_HEIGHT - 30, STATE.status.as_mut_ptr() as *mut c_char, 10, COLOR_MUTED);
+            xapi_DrawTextTop(handle, 28, (WINDOW_HEIGHT - 30) as i32, STATE.status.as_mut_ptr() as *mut c_char, 10, COLOR_MUTED);
         }
 
         xapi_RefreshWindow(handle);
@@ -1381,9 +1383,9 @@ fn draw_result_row(handle: Hdl, index: usize) {
 
         let item = STATE.results[index];
         xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
-        xapi_DrawText(handle, 64, (y + 5) as u32, result_title(&mut STATE, item), 11, COLOR_TEXT);
-        xapi_DrawText(handle, 250, (y + 6) as u32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
-        xapi_DrawText(handle, 632, (y + 6) as u32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 64, rust_text::reference_y(y, ROW_HEIGHT - 2, 11) as i32, result_title(&mut STATE, item), 11, COLOR_TEXT);
+        xapi_DrawTextTop(handle, 250, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 632, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
         xapi_DrawRect(handle, 28, (y + ROW_HEIGHT - 1) as u32, WINDOW_WIDTH - 28, (y + ROW_HEIGHT - 1) as u32, COLOR_LINE, true);
     }
 }

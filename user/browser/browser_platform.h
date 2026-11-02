@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "../xapi/include/xtext.h"
 
 using HDLE = unsigned long long;
 using WSTR = char *;
@@ -141,7 +142,18 @@ constexpr int EALREADY = 114;
 constexpr int EINPROGRESS = 115;
 #endif
 
+struct XTextRect
+{
+    int x, y, width, height;
+};
+
 extern "C" {
+long long xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+long long xapi_GetTextPosition(const XTextStyle *style, const char *text, unsigned int byte_offset, int *position_x);
+long long xapi_DrawTextEx(HDLE handle, int x, int y, const char *text, const XTextStyle *style,
+                         unsigned int color, const XTextRect *clip);
+void xapi_DrawTextTop(HDLE handle, int x, int y, WSTR text, unsigned int size, unsigned int color);
+void xapi_DrawMonoTextTop(HDLE handle, int x, int y, WSTR text, unsigned int color);
 long long xapi_BeginPaint(HDLE handle, unsigned int width, unsigned int height);
 void xapi_CancelPaint(HDLE handle, HDLE surface);
 void xapi_ReadBufferA(HDLE handle, unsigned int x, unsigned int y, unsigned int width, unsigned int height, XCOLORA *buffer);

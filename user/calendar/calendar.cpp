@@ -125,7 +125,7 @@ static void draw_centered(const char *text, int center_x, UINT32 y, UINT32 size,
     int width = (int)xapi_CalcTextWidth((char *)text, size);
     int x = center_x - width / 2;
     if (x < 0) x = 0;
-    xapi_DrawText(g_window, (UINT32)x, y, (char *)text, size, color);
+    xapi_DrawTextTop(g_window, (UINT32)x, y, (char *)text, size, color);
 }
 
 static void draw_button(int index, const char *label)
@@ -134,7 +134,7 @@ static void draw_button(int index, const char *label)
     int x2 = BUTTONS[index][1];
     xapi_DrawRect(g_window, x1, BUTTON_Y, x2, BUTTON_Y + BUTTON_HEIGHT, 0x1e548eff, true);
     xapi_DrawRect(g_window, x1, BUTTON_Y, x2, BUTTON_Y + BUTTON_HEIGHT, 0x8ab4dcff, false);
-    draw_centered(label, (x1 + x2) / 2, BUTTON_Y + 8, 10, 0xffffffff);
+    xapi_DrawTextInRect(g_window, x1, BUTTON_Y, x2 - x1, BUTTON_HEIGHT, (char *)label, 10, 0xffffffff);
 }
 
 static void draw_calendar(void)
@@ -142,10 +142,10 @@ static void draw_calendar(void)
     char text[80];
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1, 0xf4f7fbff, true);
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, 91, BLUE, true);
-    xapi_DrawText(g_window, 22, 14, tr("日历", "Calendar"), 14, 0xffffffff);
+    xapi_DrawTextTop(g_window, 22, 14, tr("日历", "Calendar"), 14, 0xffffffff);
     snprintf(text, sizeof(text), tr("今天：%04d-%02d-%02d", "Today: %04d-%02d-%02d"),
              g_today_year, g_today_month, g_today_day);
-    xapi_DrawText(g_window, 22, 47, text, 10, 0xdceaffff);
+    xapi_DrawTextTop(g_window, 22, 47, text, 10, 0xdceaffff);
 
     if (g_language == XJ380_LANGUAGE_EN_US)
         snprintf(text, sizeof(text), "%s %d", MONTH_NAMES[g_month - 1], g_year);
@@ -190,14 +190,14 @@ static void draw_calendar(void)
         if (valid)
         {
             snprintf(text, sizeof(text), "%d", day);
-            draw_centered(text, (x1 + x2) / 2, y1 + 11, 12, color);
+            xapi_DrawTextInRect(g_window, x1, y1, x2 - x1, y2 - y1, text, 12, color);
         }
     }
 
     snprintf(text, sizeof(text), tr("选中日期：%04d-%02d-%02d", "Selected: %04d-%02d-%02d"),
              g_year, g_month, g_selected_day);
-    xapi_DrawText(g_window, 22, 414, text, 10, TEXT);
-    xapi_DrawText(g_window, 300, 414,
+    xapi_DrawTextTop(g_window, 22, 414, text, 10, TEXT);
+    xapi_DrawTextTop(g_window, 300, 414,
                   tr("方向键切换月份/年份，Home 回到今天", "Arrows: change month/year; Home: today"),
                   9, 0x718096ff);
     xapi_RefreshWindow(g_window);

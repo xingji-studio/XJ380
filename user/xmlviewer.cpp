@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "./xapi/include/x3api.h"
 #include <xj380_i18n.h>
 
@@ -5,7 +6,7 @@
 #define XMLV_WINDOW_HEIGHT  620
 
 #define XMLV_PADDING        8
-#define XMLV_LINE_HEIGHT    16
+#define XMLV_LINE_HEIGHT    (xtext_mono_cell().height)
 
 #define XMLV_INPUT_MAX      4096
 #define XMLV_STATUS_MAX     128
@@ -439,8 +440,8 @@ static void xmlv_drawUi()
     xapi_DrawRect(g_handle, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, 0xf6f8faff, true);
 
     xapi_DrawRect(g_handle, 0, XMLV_HEADER_Y1, (UINT32)g_width - 1, XMLV_HEADER_Y2, 0xe4e9efff, true);
-    xapi_DrawText(g_handle, XMLV_PADDING, 2, xmlv_tr("XML 浏览器", "XML Viewer"), 11, 0x0a1929ff);
-    xapi_DrawText(g_handle, 150, 2,
+    xapi_DrawTextTop(g_handle, XMLV_PADDING, 2, xmlv_tr("XML 浏览器", "XML Viewer"), 11, 0x0a1929ff);
+    xapi_DrawTextTop(g_handle, 150, 2,
                   xmlv_tr("输入 XML 后按 Enter 或解析。点击 [+]/[-] 行可折叠。",
                            "Enter XML, then press Enter or Parse. Click [+]/[-] to fold."),
                   10,
@@ -451,23 +452,23 @@ static void xmlv_drawUi()
                   true);
 
     xapi_DrawRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1, xmlv_parseBtnX2(), XMLV_INPUT_Y2, 0x2d8cf0ff, true);
-    xapi_DrawText(g_handle, xmlv_parseBtnX1() + 15, XMLV_INPUT_Y1 + 2, xmlv_tr("解析", "Parse"), 11, 0xffffffff);
+    xapi_DrawTextTop(g_handle, xmlv_parseBtnX1() + 15, xtext_reference_y(XMLV_INPUT_Y1, XMLV_INPUT_Y2 - XMLV_INPUT_Y1, XTEXT_FONT_UI, 11), xmlv_tr("解析", "Parse"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1, xmlv_clearBtnX2(), XMLV_INPUT_Y2, 0x6c757dff, true);
-    xapi_DrawText(g_handle, xmlv_clearBtnX1() + 15, XMLV_INPUT_Y1 + 2, xmlv_tr("清空", "Clear"), 11, 0xffffffff);
+    xapi_DrawTextTop(g_handle, xmlv_clearBtnX1() + 15, xtext_reference_y(XMLV_INPUT_Y1, XMLV_INPUT_Y2 - XMLV_INPUT_Y1, XTEXT_FONT_UI, 11), xmlv_tr("清空", "Clear"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, XMLV_PADDING, XMLV_STATUS_Y1, (UINT32)g_width - XMLV_PADDING, XMLV_STATUS_Y2, 0xffffffff,
                   true);
-    xapi_DrawText(g_handle, XMLV_PADDING + 4, XMLV_STATUS_Y1 + 1, g_status, 10, 0x203040ff);
+    xapi_DrawTextTop(g_handle, XMLV_PADDING + 4, XMLV_STATUS_Y1 + 1, g_status, 10, 0x203040ff);
 
     char inputTail[XMLV_INPUT_MAX];
     xmlv_getInputTail(inputTail, sizeof(inputTail));
-    xapi_DrawSWText(g_handle, xmlv_inputX1() + 5, XMLV_INPUT_Y1 + 6, inputTail, 0x101820ff);
+    xtext_draw_mono_row(g_handle, xmlv_inputX1() + 5, XMLV_INPUT_Y1, XMLV_INPUT_Y2 - XMLV_INPUT_Y1, inputTail, 0x101820ff);
 
     if (g_inputFocus)
     {
-        int tailLen = (int)strlen(inputTail);
-        int cx      = xmlv_inputX1() + 5 + tailLen * 9;
+        int tailWidth = xtext_reference_position(XTEXT_FONT_MONO, 10, inputTail, strlen(inputTail));
+        int cx      = xmlv_inputX1() + 5 + tailWidth;
         if (cx > xmlv_inputX2() - 3) { cx = xmlv_inputX2() - 3; }
         xapi_DrawLine(g_handle, cx, XMLV_INPUT_Y1 + 5, cx, XMLV_INPUT_Y2 - 4, 0x2d8cf0ff);
     }
@@ -478,8 +479,8 @@ static void xmlv_drawUi()
 
     xapi_DrawRect(g_handle, xmlv_scrollUpX1(), xmlv_scrollBtnY1(), xmlv_scrollUpX2(), xmlv_scrollBtnY2(), 0xe4e9efff, true);
     xapi_DrawRect(g_handle, xmlv_scrollDownX1(), xmlv_scrollBtnY1(), xmlv_scrollDownX2(), xmlv_scrollBtnY2(), 0xe4e9efff, true);
-    xapi_DrawText(g_handle, xmlv_scrollUpX1() + 6, xmlv_scrollBtnY1() - 1, (char *)"<", 10, 0x243444ff);
-    xapi_DrawText(g_handle, xmlv_scrollDownX1() + 6, xmlv_scrollBtnY1() - 1, (char *)">", 10, 0x243444ff);
+    xapi_DrawTextTop(g_handle, xmlv_scrollUpX1() + 6, xtext_reference_y(xmlv_scrollBtnY1(), xmlv_scrollBtnY2() - xmlv_scrollBtnY1(), XTEXT_FONT_UI, 10), (char *)"<", 10, 0x243444ff);
+    xapi_DrawTextTop(g_handle, xmlv_scrollDownX1() + 6, xtext_reference_y(xmlv_scrollBtnY1(), xmlv_scrollBtnY2() - xmlv_scrollBtnY1(), XTEXT_FONT_UI, 10), (char *)">", 10, 0x243444ff);
 
     int rows  = xmlv_visibleRows();
     int start = g_scrollTop;
@@ -488,7 +489,7 @@ static void xmlv_drawUi()
     for (int i = start; i < end; i++)
     {
         int y = xmlv_treeContentY1() + (i - start) * XMLV_LINE_HEIGHT;
-        xapi_DrawSWText(g_handle, xmlv_treeInnerX1() + 2, y, g_lines[i].text, g_lines[i].canToggle ? 0x1a4f8bff : 0x152433ff);
+        xtext_draw_mono_line(g_handle, xmlv_treeInnerX1() + 2, y, g_lines[i].text, g_lines[i].canToggle ? 0x1a4f8bff : 0x152433ff);
     }
 
     xapi_RefreshWindow(g_handle);

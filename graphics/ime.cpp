@@ -9,6 +9,7 @@
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <clipboard.h>
 #include <graphics/clipboard.h>
 
@@ -128,7 +129,7 @@ static void fit_label(char *out, size_t capacity, const char *text, int pixels)
     memcpy(out, text, used);
     out[used] = 0;
     if (pixels <= 0) { out[0] = 0; return; }
-    if ((int)calc_ttf_length(out, 10) <= pixels) return;
+    if (text_advance(out, 10) <= pixels) return;
     size_t low = 0, high = count;
     while (low + 1 < high)
     {
@@ -136,13 +137,13 @@ static void fit_label(char *out, size_t capacity, const char *text, int pixels)
         size_t bytes = positions[middle];
         memcpy(out, text, bytes);
         memcpy(out + bytes, "...", 4);
-        if ((int)calc_ttf_length(out, 10) <= pixels) low = middle;
+        if (text_advance(out, 10) <= pixels) low = middle;
         else high = middle;
     }
     used = positions[low];
     memcpy(out, text, used);
     memcpy(out + used, "...", 4);
-    if ((int)calc_ttf_length(out, 10) > pixels) out[0] = 0;
+    if (text_advance(out, 10) > pixels) out[0] = 0;
 }
 
 static void rounded_box(int left, int top, int width, int height, int radius, const SHEET_BUFFER &color)
@@ -166,10 +167,7 @@ static void render_mode_bubble(uint32_t mode)
     rounded_box(0, 0, panel_width, 24, 12, SHEET_BUFFER WHITE);
     char label[8];
     strcpy(label, mode == XIME_MODE_CHINESE ? "中" : "ABC");
-    uint32_t width = 0;
-    int text_width = (int)calc_ttf_length(label, 8);
-    print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, label, BLACK, (panel_width - text_width) / 2,
-                           4, 8, &width);
+    text_draw_in_rect(ime_ct_sheet_img, label, BLACK, 0, 0, panel_width, 24, 8, false, true);
 }
 
 static void render_panel()
@@ -192,7 +190,7 @@ static void render_panel()
     int wanted = 24 + ARROWS_WIDTH;
     for (unsigned i = 0; i < visible; ++i)
     {
-        int width = (int)calc_ttf_length(next.candidates[i], 10) + 28;
+        int width = text_advance(next.candidates[i], 10) + 28;
         if (width < 72) width = 72;
         if (width > 190) width = 190;
         wanted += width;
@@ -201,7 +199,7 @@ static void render_panel()
     panel_width = wanted < backing_width ? wanted : backing_width;
     if (show_notice)
     {
-        int width = (int)calc_ttf_length(notice.mode == XIME_MODE_CHINESE ? (char *)"中" : (char *)"ABC", 8) + 16;
+        int width = text_advance(notice.mode == XIME_MODE_CHINESE ? (char *)"中" : (char *)"ABC", 8) + 16;
         if (width < 32) width = 32;
         panel_width = width < backing_width ? width : backing_width;
         x = notice.x;
@@ -224,9 +222,8 @@ static void render_panel()
         draw_rect(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, panel_height - 1, WHITE);
         draw_line(sht_img, ime_ct_sheet_img, 0, 0, panel_width - 1, 0, WIN_BLUE);
         char text[XIME_COMMIT_BYTES + 8];
-        uint32_t width = 0;
         fit_label(text, sizeof(text), next.preedit, panel_width - 20);
-        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, BLACK, 10, 5, 10, &width);
+        text_draw_in_rect(ime_ct_sheet_img, text, BLACK, 10, 2, panel_width - 20, 25, 10);
         int available = panel_width - ARROWS_WIDTH - 20;
         for (uint32_t i = 0; i < visible; ++i)
         {
@@ -240,19 +237,19 @@ static void render_panel()
             char label[XIME_LABEL_BYTES + 8];
             sprintf(label, "%u.%s", i + 1, next.candidates[i]);
             fit_label(text, sizeof(text), label, right - left - 8);
-            print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, BLACK, left + 3,
-                                   CANDIDATE_TOP + 3, 10, &width);
+            text_draw_in_rect(ime_ct_sheet_img, text, BLACK, left + 3, CANDIDATE_TOP,
+                              right - left - 8, CANDIDATE_HEIGHT - 2, 10);
         }
         int arrow_x = panel_width - ARROWS_WIDTH;
         char previous[] = "<", following[] = ">";
-        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, previous,
-                               next.flags & XIME_UI_PREVIOUS ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
-                               arrow_x + 5, CANDIDATE_TOP + 3, 10, &width);
-        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, following,
-                               next.flags & XIME_UI_NEXT ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
-                               arrow_x + 33, CANDIDATE_TOP + 3, 10, &width);
+        text_draw_in_rect(ime_ct_sheet_img, previous,
+                          next.flags & XIME_UI_PREVIOUS ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
+                          arrow_x, CANDIDATE_TOP, 28, CANDIDATE_HEIGHT - 2, 10, false, true);
+        text_draw_in_rect(ime_ct_sheet_img, following,
+                          next.flags & XIME_UI_NEXT ? SHEET_BUFFER BLACK : SHEET_BUFFER GRAY,
+                          arrow_x + 28, CANDIDATE_TOP, 28, CANDIDATE_HEIGHT - 2, 10, false, true);
         fit_label(text, sizeof(text), next.preview, panel_width - 20);
-        print_box_ttfl_deferred(sht_img, ime_ct_sheet_img, text, WIN_BLUE, 10, 62, 10, &width);
+        text_draw_in_rect(ime_ct_sheet_img, text, WIN_BLUE, 10, 59, panel_width - 20, 26, 10);
         if (next.version == XIME_ABI_V2 && next.page_size != (uint32_t)layout_size &&
             next.revision != layout_revision)
         {

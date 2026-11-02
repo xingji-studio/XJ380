@@ -12,6 +12,7 @@
 #include <proto.hpp>
 #include <ps2/mouse.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/pxapi.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
@@ -59,14 +60,17 @@ static void draw_title_fog_background(SHEET *sheet, CHAR8 *title, uint32_t frame
     if (!is_valid_gui_ptr(sheet->buffer)) return;
 
     const int title_x = 12;
-    const int title_y = 8;
     const int title_size = 11;
+    XTextMetrics metrics = {};
+    text_measure(title, title_size, false, &metrics);
+    const int reference_height = metrics.reference_bottom - metrics.reference_top;
+    const int title_y = (27 - reference_height) / 2;
     const int pad_x = 8;
     const int pad_y = 3;
-    const int fog_h = 19;
+    const int fog_h = reference_height + 2 * pad_y;
     const int feather = 10;
 
-    uint32_t title_width = (uint32_t)calc_ttf_length(title, title_size);
+    uint32_t title_width = (uint32_t)metrics.advance_x;
     if (title_width < 12) title_width = 12;
 
     int left = title_x - pad_x;
@@ -112,7 +116,9 @@ static void draw_title_fog_background(SHEET *sheet, CHAR8 *title, uint32_t frame
 static void draw_window_title(SHEET_INFO *sht, SHEET *sheet, CHAR8 *title, uint32_t frame_width)
 {
     draw_title_fog_background(sheet, title, frame_width);
-    print_box_ttf(sht, sheet, title, BLACK, 12, 4, 11);
+    (void)sht;
+    int available = (int)frame_width - 90;
+    text_draw_in_rect(sheet, title, BLACK, 12, 0, available, 27, 11);
 }
 
 static bool redraw_window_frame_with_buffers(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
@@ -1152,10 +1158,12 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
 
     SHEET *sheet = g_alt_tab.sheet;
     draw_rect(sht, sheet, 0, 0, (int)sheet->width - 1, (int)sheet->height - 1, {0x10, 0x1a, 0x2b, 0xd8});
-    print_box_ttf(sht, sheet, (char *)"切换窗口", {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 12, 12);
+    text_draw_in_rect(sheet, "切换窗口", {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 0,
+                      (int)sheet->width - ALT_TAB_MARGIN - 90, ALT_TAB_HEADER_HEIGHT, 12);
     char counter[32];
     snprintf(counter, sizeof(counter), "%d / %d", g_alt_tab.selected + 1, g_alt_tab.count);
-    print_box_ttf(sht, sheet, counter, {0xd8, 0xe5, 0xff, 0xff}, (unsigned)sheet->width - 72, 12, 10);
+    text_draw_in_rect(sheet, counter, {0xd8, 0xe5, 0xff, 0xff}, (int)sheet->width - 90, 0,
+                      72, ALT_TAB_HEADER_HEIGHT, 10, false, true);
 
     int max_visible = ((int)sheet->width - ALT_TAB_MARGIN * 2 + ALT_TAB_GAP) / (ALT_TAB_ITEM_WIDTH + ALT_TAB_GAP);
     if (max_visible < 1) max_visible = 1;
@@ -1183,7 +1191,8 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
                             {0x7c, 0x8a, 0x99, 0xff});
 
         char *title = (win != NULL && win->title[0] != '\0') ? win->title : (char *)"窗口";
-        print_box_ttf(sht, sheet, title, {0x11, 0x18, 0x27, 0xff}, item_x + 10, y + 58, 9);
+        text_draw_in_rect(sheet, title, {0x11, 0x18, 0x27, 0xff}, item_x + 10, y + 54,
+                          ALT_TAB_ITEM_WIDTH - 20, ALT_TAB_ITEM_HEIGHT - 58, 9);
     }
 
     refresh_part_sheet(sht, sheet->bx, sheet->by, sheet->bx + (int)sheet->width, sheet->by + (int)sheet->height);

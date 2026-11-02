@@ -65,9 +65,9 @@ int main(int argc, char **argv, char **)
     if (!window) return 1;
     SetMsgPrcor(window, receive);
     xapi_DrawRect(window, 0, 0, 479, 179, 0xf6f7faffU, true);
-    xapi_DrawText(window, 16, 14, (char *)"按 A / B / C / D / E 发送对应通知，Q 退出。", 10, 0x182638ffU);
-    xapi_DrawText(window, 16, 48, (char *)"普通用户只能使用 A、B、E。", 10, 0x182638ffU);
-    xapi_DrawText(window, 16, 78, (char *)"C、D 需要 Root / System；Admin 属于普通用户。", 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 14, (char *)"按 A / B / C / D / E 发送对应通知，Q 退出。", 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 48, (char *)"普通用户只能使用 A、B、E。", 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 78, (char *)"C、D 需要 Root / System；Admin 属于普通用户。", 10, 0x182638ffU);
     xapi_RefreshWindow(window);
     while (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE))
     {
@@ -78,7 +78,7 @@ int main(int argc, char **argv, char **)
             char status[96];
             snprintf(status, sizeof(status), "Style %c: result=%d (0=queued)", 'A' + style - 1, result);
             xapi_DrawRect(window, 16, 120, 463, 151, 0xf6f7faffU, true);
-            xapi_DrawText(window, 16, 120, status, 10, 0x182638ffU);
+            xapi_DrawTextTop(window, 16, 120, status, 10, 0x182638ffU);
             xapi_RefreshWindow(window);
         }
         xapi_Sleep(16);

@@ -790,6 +790,7 @@ public:
                                    const litehtml::document *,
                                    litehtml::font_metrics *fm) override;
     void delete_font(litehtml::uint_ptr hFont) override;
+    XTextStyle font_style(litehtml::uint_ptr hFont) const;
     litehtml::pixel_t text_width(const char *text, litehtml::uint_ptr hFont) override;
     void draw_text(litehtml::uint_ptr hdc,
                    const char *text,
@@ -849,6 +850,8 @@ private:
     struct FontHandle
     {
         int                    size = 16;
+        XTextStyle             style {};
+        XTextMetrics           native_metrics {};
         litehtml::font_metrics metrics {};
     };
 
@@ -1149,7 +1152,7 @@ private:
     }
     void update_find_matches();
     void find_next(int direction);
-    struct TextRun { std::size_t offset, bytes; litehtml::position box; unsigned font_size; };
+    struct TextRun { std::size_t offset, bytes; litehtml::position box; XTextStyle style; };
     std::vector<TextRun> text_runs_;
     std::vector<std::size_t> find_matches_;
     void collect_text(const litehtml::element::ptr &element);
@@ -1291,21 +1294,42 @@ litehtml::uint_ptr BrowserContainer::create_font(const litehtml::font_descriptio
                                                  litehtml::font_metrics *fm)
 {
     FontHandle *font = new FontHandle();
-    font->size = static_cast<int>(std::clamp(descr.size, 10.0f, 256.0f));
+    font->size = static_cast<int>(std::clamp(descr.size, 1.0f, 256.0f) + 0.5f);
+    std::string family = descr.family;
+    std::transform(family.begin(), family.end(), family.begin(), [](unsigned char c) { return std::tolower(c); });
+    const bool mono = family.find("monospace") != std::string::npos || family.find("courier") != std::string::npos ||
+                      family.find("consolas") != std::string::npos;
+    font->style = {mono ? XTEXT_FONT_MONO : XTEXT_FONT_UI, static_cast<std::uint32_t>(font->size),
+                   XTEXT_SIZE_EM_PIXELS, XTEXT_ANCHOR_BASELINE, XTEXT_REFERENCE_AUTO, 0};
+    if (xapi_GetTextMetrics(&font->style, nullptr, &font->native_metrics) < 0)
+    {
+        delete font;
+        if (fm) *fm = {};
+        return 0;
+    }
+    const auto &measured = font->native_metrics;
     font->metrics.font_size = static_cast<float>(font->size);
-    font->metrics.height = static_cast<float>(font->size + 4);
-    font->metrics.ascent = static_cast<float>(font->size);
-    font->metrics.descent = 4.0f;
-    font->metrics.x_height = static_cast<float>(font->size * 2 / 3);
-    font->metrics.ch_width = static_cast<float>(xapi_CalcTextWidth(const_cast<char *>("0"), static_cast<std::uint32_t>(font->size)));
+    font->metrics.height = static_cast<float>(measured.ascent + measured.descent);
+    font->metrics.ascent = static_cast<float>(measured.ascent);
+    font->metrics.descent = static_cast<float>(measured.descent);
+    font->metrics.x_height = static_cast<float>(measured.x_height);
+    font->metrics.ch_width = static_cast<float>(measured.ch_width);
     font->metrics.draw_spaces = true;
-    font->metrics.sub_shift = 2.0f;
-    font->metrics.super_shift = 2.0f;
+    font->metrics.sub_shift = static_cast<float>(std::max(1, measured.descent / 2));
+    font->metrics.super_shift = static_cast<float>(std::max(1, measured.x_height / 3));
 
     if (fm != nullptr) {
         *fm = font->metrics;
     }
     return reinterpret_cast<litehtml::uint_ptr>(font);
+}
+
+XTextStyle BrowserContainer::font_style(litehtml::uint_ptr hFont) const
+{
+    const auto *font = reinterpret_cast<const FontHandle *>(hFont);
+    XTextStyle style = font ? font->style : browser_ui::text_style(16, XTEXT_SIZE_EM_PIXELS);
+    style.anchor = XTEXT_ANCHOR_REFERENCE;
+    return style;
 }
 
 void BrowserContainer::delete_font(litehtml::uint_ptr hFont)
@@ -1319,7 +1343,8 @@ litehtml::pixel_t BrowserContainer::text_width(const char *text, litehtml::uint_
     if (text == nullptr || font == nullptr) {
         return 0;
     }
-    return static_cast<float>(xapi_CalcTextWidth(const_cast<char *>(text), static_cast<std::uint32_t>(font->size)));
+    XTextMetrics measured {};
+    return xapi_GetTextMetrics(&font->style, text, &measured) < 0 ? 0.0f : static_cast<float>(measured.advance_x);
 }
 
 void BrowserContainer::draw_text(litehtml::uint_ptr hdc,
@@ -1333,67 +1358,18 @@ void BrowserContainer::draw_text(litehtml::uint_ptr hdc,
         return;
     }
 
-    litehtml::position clip = current_clip();
-    if (!clip.does_intersect(&pos)) {
-        return;
-    }
-
+    const litehtml::position clip = current_clip();
     const int left = static_cast<int>(std::ceil(clip.x));
     const int top = static_cast<int>(std::ceil(clip.y));
     const int right = static_cast<int>(std::floor(clip.right()));
     const int bottom = static_cast<int>(std::floor(clip.bottom()));
-    const int x = static_cast<int>(std::floor(pos.x)), y = static_cast<int>(std::floor(pos.y));
-    const int width = static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(text), font->size));
-    const int height = font->size + 4;
-    if (x >= left && y >= top && x + width <= right && y + height <= bottom)
-    {
-        xapi_DrawText(hdc, x, y, const_cast<char *>(text), font->size, litehtml_color(color));
-        return;
-    }
-    unsigned long long window_width = 0, window_height = 0;
-    xapi_GetWindowSize(hdc, &window_width, &window_height);
-    if (window_width == 0 || window_height == 0) return;
-    const long long token =
-        xapi_BeginPaint(hdc, static_cast<unsigned>(window_width), static_cast<unsigned>(window_height));
-    if (token < 0) return; // A missing scratch surface must never draw outside the clip.
-    struct ScratchScope
-    {
-        HDLE window, surface;
-        ~ScratchScope() { xapi_CancelPaint(window, surface); }
-    } scratch {hdc, static_cast<HDLE>(token)};
-    int cursor = x;
-    const std::string value(text);
-    for (std::size_t offset = 0; offset < value.size() && cursor < right;)
-    {
-        const auto bytes = ime_utf8_scalar_bytes(value.data() + offset, value.size() - offset);
-        if (!bytes) break;
-        const std::string glyph = value.substr(offset, bytes);
-        const int advance = static_cast<int>(xapi_CalcTextWidth(const_cast<char *>(glyph.c_str()), font->size));
-        const int gx = std::max(left, cursor), gy = std::max(top, y);
-        const int gw = std::min(right, cursor + advance) - gx;
-        const int gh = std::min(bottom, y + height) - gy;
-        if (gw > 0 && gh > 0 && advance > 0 && static_cast<unsigned>(advance) < window_width &&
-            static_cast<unsigned>(height) < window_height) {
-            xapi_DrawRect(scratch.surface, 0, 0, advance, height, 0, true);
-            xapi_DrawText(scratch.surface, 0, 0, const_cast<char *>(glyph.c_str()), font->size, litehtml_color(color));
-            std::vector<XCOLORA> pixels(static_cast<std::size_t>(gw) * gh), background(pixels.size());
-            xapi_ReadBufferA(scratch.surface, gx - cursor, gy - y, gw, gh, pixels.data());
-            xapi_ReadBufferA(hdc, gx, gy, gw, gh, background.data());
-            for (std::size_t i = 0; i < pixels.size(); ++i)
-            {
-                const unsigned alpha = pixels[i].Alpha;
-                auto blend = [&](unsigned foreground, unsigned back) {
-                    return static_cast<unsigned char>((foreground * alpha + back * (255 - alpha) + 127) / 255);
-                };
-                background[i].Red = blend(pixels[i].Red, background[i].Red);
-                background[i].Green = blend(pixels[i].Green, background[i].Green);
-                background[i].Blue = blend(pixels[i].Blue, background[i].Blue);
-            }
-            xapi_WriteBufferA(hdc, gx, gy, gw, gh, background.data());
-        }
-        cursor += advance;
-        offset += bytes;
-    }
+    if (right <= left || bottom <= top) return;
+    const XTextRect native_clip {left, top, right - left, bottom - top};
+    const int x = static_cast<int>(std::floor(pos.x));
+    const int baseline = static_cast<int>(std::floor(pos.y)) + font->native_metrics.ascent;
+    // Keep the entire UTF-8 run and its pen advances intact when it crosses a
+    // clip boundary. The renderer applies the clip while drawing the baseline.
+    xapi_DrawTextEx(hdc, x, baseline, text, &font->style, litehtml_color(color), &native_clip);
 }
 
 void BrowserContainer::draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &marker)
@@ -2693,11 +2669,47 @@ void BrowserApp::update_ime_context()
         ime.control = form_control_id();
         if (control.editable() && !control.read_only && box.bottom() >= scroll_y_ && box.y < scroll_y_ + content_height())
         {
-            const auto view = browser_ui::input_view(page_input_, page_len_, page_cursor_,
-                std::max(0, static_cast<int>(box.width) - 8), static_cast<unsigned>(control.element->css().get_font_size()));
+            const auto style = container_.font_style(control.element->css().get_font());
+            std::string caret_text(page_input_, page_len_);
+            int cursor = page_cursor_;
+            if (control.kind == browser_forms::Kind::Password)
+            {
+                int masked_cursor = 0;
+                std::string masked;
+                for (std::size_t offset = 0; offset < caret_text.size();)
+                {
+                    if (static_cast<int>(offset) < cursor) ++masked_cursor;
+                    masked += '*';
+                    offset += std::max<std::size_t>(1, ime_utf8_scalar_bytes(caret_text.data() + offset,
+                                                                            caret_text.size() - offset));
+                }
+                caret_text = std::move(masked);
+                cursor = masked_cursor;
+            }
+            int caret_y = static_cast<int>(box.bottom());
+            int caret_x = 0;
+            if (control.kind == browser_forms::Kind::Textarea)
+            {
+                const auto start = cursor > 0 ? caret_text.rfind('\n', cursor - 1) : std::string::npos;
+                const auto first = start == std::string::npos ? 0 : start + 1;
+                const auto end = caret_text.find('\n', first);
+                const auto line = caret_text.substr(first, end - first);
+                caret_x = browser_ui::text_position(line, cursor - first, style);
+                XTextMetrics metrics {};
+                xapi_GetTextMetrics(&style, nullptr, &metrics);
+                const int row = std::count(caret_text.begin(), caret_text.begin() + cursor, '\n');
+                caret_y = std::min(caret_y, static_cast<int>(box.y) + 3 + (row + 1) * metrics.line_height);
+                caret_x = std::min(caret_x, std::max(0, static_cast<int>(box.width) - 9));
+            }
+            else
+            {
+                const auto view = browser_ui::input_view(caret_text.c_str(), caret_text.size(), cursor,
+                    std::max(0, static_cast<int>(box.width) - 8), style);
+                caret_x = view.caret;
+            }
             ime.flags = XIME_CONTEXT_ENABLED | (control.kind == browser_forms::Kind::Password ? XIME_CONTEXT_PASSWORD : 0);
-            ime.caret_x = std::clamp(static_cast<int>(box.x) + 4 + view.caret, 0, std::max(0, window_width_ - 1));
-            ime.caret_y = std::clamp(static_cast<int>(box.bottom()) + content_y() - scroll_y_, 0, std::max(0, window_height_ - 1));
+            ime.caret_x = std::clamp(static_cast<int>(box.x) + 4 + caret_x, 0, std::max(0, window_width_ - 1));
+            ime.caret_y = std::clamp(caret_y + content_y() - scroll_y_, 0, std::max(0, window_height_ - 1));
         }
         xapi_ImeSetContext(&ime);
         return;
@@ -2801,8 +2813,9 @@ void BrowserApp::collect_text(const litehtml::element::ptr &element)
         const auto box = element->get_placement();
         if (box.width > 0 && box.height > 0 && !text.empty())
         {
-            text_runs_.push_back({page_text_.size(), text.size(), box,
-                                  static_cast<unsigned>(std::clamp(element->css().get_font_size(), 10.0f, 256.0f))});
+            auto style = container_.font_style(element->css().get_font());
+            style.anchor = XTEXT_ANCHOR_BASELINE;
+            text_runs_.push_back({page_text_.size(), text.size(), box, style});
             page_text_ += text;
         }
     }
@@ -2911,8 +2924,9 @@ void BrowserApp::draw_find_highlights()
         // within one text run, without painting over the glyphs.
         const auto first = std::max(start, run.offset);
         const auto last = std::min(end, run.offset + run.bytes);
-        const int prefix = text_width_px(page_text_.substr(run.offset, first - run.offset), run.font_size);
-        const int extent = text_width_px(page_text_.substr(first, last - first), run.font_size);
+        const auto value = page_text_.substr(run.offset, run.bytes);
+        const int prefix = browser_ui::text_position(value, first - run.offset, run.style);
+        const int extent = browser_ui::text_position(value, last - run.offset, run.style) - prefix;
         const int x = std::max(content_x(), content_x() + static_cast<int>(run.box.x) + prefix);
         const int y = content_y() + static_cast<int>(run.box.bottom()) - scroll_y_;
         const int right = std::min(scrollbar_x() - 1, content_x() + static_cast<int>(run.box.x) + prefix + extent - 1);
@@ -3596,8 +3610,8 @@ void BrowserApp::draw_chrome_input(browser_ui::Rect field, bool url)
         const int end = std::min(view.first + static_cast<int>(view.text.size()), std::max(anchor, cursor));
         if (end > start)
         {
-            const int x1 = field.x + text_width_px(std::string(buffer + view.first, start - view.first), 10);
-            const int x2 = field.x + text_width_px(std::string(buffer + view.first, end - view.first), 10);
+            const int x1 = field.x + browser_ui::text_position(view.text, start - view.first, 10);
+            const int x2 = field.x + browser_ui::text_position(view.text, end - view.first, 10);
             chrome_canvas_.fill({x1, field.y + 2, x2 - x1, 20}, theme.selection);
         }
     }
@@ -3754,7 +3768,7 @@ void BrowserApp::render_content()
             const int y = content_y() + 12 + i * BROWSER_TEXT_LINE_HEIGHT - scroll_y_;
             if (y + BROWSER_TEXT_LINE_HEIGHT > window_height_) break;
             if (y < content_y()) continue;
-            xapi_DrawSWText(window_, 12, y, const_cast<char *>(text_lines_[i].c_str()), COLOR_TEXT);
+            xapi_DrawMonoTextTop(window_, 12, y, const_cast<char *>(text_lines_[i].c_str()), COLOR_TEXT);
         }
     }
     draw_scrollbar();

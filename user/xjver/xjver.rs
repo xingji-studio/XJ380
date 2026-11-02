@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
     fn xapi_DrawPicture(handle: Hdl, x: u32, y: u32, width: u32, height: u32, path: *mut c_char);
     fn xapi_Button(handle: Hdl, id: u64, x: u64, y: u64, text: *mut c_char);
     fn xapi_GetSystemVersion(version: *mut c_char);
@@ -68,8 +68,8 @@ fn draw_header(handle: Hdl) {
     unsafe {
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, 72, COLOR_BLUE, true);
         xapi_DrawRect(handle, 0, 68, WINDOW_WIDTH - 1, 72, COLOR_BLUE_DARK, true);
-        xapi_DrawText(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
-        xapi_DrawText(
+        xapi_DrawTextTop(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
+        xapi_DrawTextTop(
             handle,
             26,
             50,
@@ -147,7 +147,7 @@ fn draw_info(handle: Hdl) {
     copy_kernel_version(&mut kernel_version);
 
     unsafe {
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             168,
             98,
@@ -155,13 +155,13 @@ fn draw_info(handle: Hdl) {
             22,
             COLOR_TEXT,
         );
-        xapi_DrawText(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
 
         xapi_DrawRect(handle, 168, 172, 476, 173, COLOR_LINE, true);
-        xapi_DrawText(handle, 170, 194, tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr()), 11, COLOR_MUTED);
-        xapi_DrawText(handle, 252, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
-        xapi_DrawText(handle, 170, 222, tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr()), 11, COLOR_MUTED);
-        xapi_DrawText(
+        xapi_DrawTextTop(handle, 170, 194, tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr()), 11, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 252, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
+        xapi_DrawTextTop(handle, 170, 222, tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr()), 11, COLOR_MUTED);
+        xapi_DrawTextTop(
             handle,
             252,
             222,
@@ -170,7 +170,7 @@ fn draw_info(handle: Hdl) {
             COLOR_TEXT,
         );
 
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             30,
             250,
@@ -178,7 +178,7 @@ fn draw_info(handle: Hdl) {
             10,
             COLOR_MUTED,
         );
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             30,
             272,

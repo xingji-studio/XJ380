@@ -88,7 +88,7 @@ static void poll_external_command_prompt()
     shell_running_external_pid = -1;
     shell_prompt_pending = false;
     if (cur_x != 8) { newline(); }
-    paint_arrow_sign(2, cur_y + 4);
+    paint_arrow_sign(2, cur_y);
 }
 
 static int shell_main_impl(int argc, char *argv[], char *envp[])
@@ -130,7 +130,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     print_to_console_zh("XINGJI SpaceTerminal for XJ380");
     print_to_console_zh(shell_tr("版权所有(C) XINGJI Interactive Software 2017-2026。保留所有权利。",
                                  "Copyright (C) XINGJI Interactive Software 2017-2026. All rights reserved."));
-    paint_arrow_sign(2, 40);
+    paint_arrow_sign(2, cur_y);
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
     xapi_RefreshWindow(handle);

@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xapi_json.h>
 #include <xj380_i18n.h>
@@ -217,7 +218,7 @@ static void draw_input_box(int x, int y, int width, const char *value, bool pass
 {
     const int height = 28;
     const int text_size = 12;
-    const int text_y = y + (height - text_size) / 2 - 2;
+    const int text_y = xtext_reference_y(y, height, XTEXT_FONT_UI, text_size);
     const int cursor_top = y + 5;
     const int cursor_bottom = y + height - 6;
     UINT32 border = focused ? ACCENT : LIGHT_LINE;
@@ -239,11 +240,11 @@ static void draw_input_box(int x, int y, int width, const char *value, bool pass
     {
         copy_cstr(text, sizeof(text), value);
     }
-    xapi_DrawText(g_handle, x + 8, text_y, text, text_size, BLACK);
+    xapi_DrawTextTop(g_handle, x + 8, text_y, text, text_size, BLACK);
 
     if (focused)
     {
-        int cursor_x = x + 8 + (int)strlen(value) * 8;
+        int cursor_x = x + 8 + xtext_reference_position(XTEXT_FONT_UI, text_size, text, strlen(text));
         if (cursor_x > x + width - 12) cursor_x = x + width - 12;
         xapi_DrawRect(g_handle, cursor_x, cursor_top, cursor_x + 1, cursor_bottom, BLACK, true);
     }
@@ -253,12 +254,12 @@ static void draw_oobe()
 {
     g_frame_drawn = true;
     draw_background();
-    xapi_DrawText(g_handle, 64, 42, login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE);
-    xapi_DrawText(g_handle, 64, 98, login_tr("创建第一个管理员账户", "Create the first administrator account"), 16,
+    xapi_DrawTextTop(g_handle, 64, 42, login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE);
+    xapi_DrawTextTop(g_handle, 64, 98, login_tr("创建第一个管理员账户", "Create the first administrator account"), 16,
                   WHITE);
-    xapi_DrawText(g_handle, 64, 142, login_tr("用户名：", "Username:"), 14, WHITE);
-    xapi_DrawText(g_handle, 64, 192, login_tr("密码：", "Password:"), 14, WHITE);
-    xapi_DrawText(g_handle, 64, 242, login_tr("确认密码：", "Confirm password:"), 14, WHITE);
+    xtext_draw_ui_row(g_handle, 64, 136, 28, login_tr("用户名：", "Username:"), 14, WHITE);
+    xtext_draw_ui_row(g_handle, 64, 186, 28, login_tr("密码：", "Password:"), 14, WHITE);
+    xtext_draw_ui_row(g_handle, 64, 236, 28, login_tr("确认密码：", "Confirm password:"), 14, WHITE);
     capture_oobe_dynamic_regions();
 
     draw_input_box(224, 136, 320, g_username, false, g_focus == 0);
@@ -266,8 +267,8 @@ static void draw_oobe()
     draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
 
     xapi_DrawRect(g_handle, 224, 294, 374, 328, ACCENT, true);
-    xapi_DrawText(g_handle, 258, 302, login_tr("创建账户", "Create Account"), 13, WHITE);
-    xapi_DrawText(g_handle, 64, 350,
+    xapi_DrawTextInRect(g_handle, 224, 294, 150, 34, login_tr("创建账户", "Create Account"), 13, WHITE);
+    xapi_DrawTextTop(g_handle, 64, 350,
                   g_message[0] != '\0' ? g_message :
                                           login_tr("按制表键切换输入框，按回车键创建账户。",
                                                    "Press Tab to move between fields; Enter creates the account."),
@@ -281,15 +282,15 @@ static void draw_login()
     g_frame_drawn = true;
     draw_background();
     const char *name = g_user_count > 0 ? g_users[g_selected_user].name : "";
-    xapi_DrawText(g_handle, 64, 44, login_tr("登录", "Sign in"), 40, WHITE);
-    xapi_DrawText(g_handle, 64, 130, login_tr("用户：", "User:"), 16, WHITE);
-    xapi_DrawText(g_handle, 128, 130, (char *)name, 16, WHITE);
-    xapi_DrawText(g_handle, 64, 164, login_tr("密码：", "Password:"), 16, WHITE);
+    xapi_DrawTextTop(g_handle, 64, 44, login_tr("登录", "Sign in"), 40, WHITE);
+    xapi_DrawTextTop(g_handle, 64, 130, login_tr("用户：", "User:"), 16, WHITE);
+    xapi_DrawTextTop(g_handle, 128, 130, (char *)name, 16, WHITE);
+    xtext_draw_ui_row(g_handle, 64, 168, 28, login_tr("密码：", "Password:"), 16, WHITE);
     capture_login_dynamic_regions();
 
     draw_input_box(128, 168, 300, g_password, true, true);
     xapi_DrawPicture(g_handle, 436, 168, 24, 24, (char *)"/system/resources/icon/nextstep.png");
-    if (g_message[0] != '\0') xapi_DrawText(g_handle, 64, 210, g_message, 12, RED);
+    if (g_message[0] != '\0') xapi_DrawTextTop(g_handle, 64, 210, g_message, 12, RED);
     xapi_RefreshWindow(g_handle);
 }
 
@@ -307,7 +308,7 @@ static void redraw_oobe_dynamic()
     draw_input_box(224, 136, 320, g_username, false, g_focus == 0);
     draw_input_box(224, 186, 320, g_password, true, g_focus == 1);
     draw_input_box(224, 236, 320, g_confirm, true, g_focus == 2);
-    xapi_DrawText(g_handle, 64, 350,
+    xapi_DrawTextTop(g_handle, 64, 350,
                   g_message[0] != '\0' ? g_message :
                                           login_tr("按制表键切换输入框，按回车键创建账户。",
                                                    "Press Tab to move between fields; Enter creates the account."),
@@ -331,7 +332,7 @@ static void redraw_login_dynamic()
     restore_region(&g_login_input_cache);
     restore_region(&g_login_message_cache);
     draw_input_box(128, 168, 300, g_password, true, true);
-    if (g_message[0] != '\0') xapi_DrawText(g_handle, 64, 210, g_message, 12, g_message_color);
+    if (g_message[0] != '\0') xapi_DrawTextTop(g_handle, 64, 210, g_message, 12, g_message_color);
 
     xapi_RefreshPartWindow(g_handle, 128, 168, 429, 197);
     xapi_RefreshPartWindow(g_handle, 64, 210, 584, 238);

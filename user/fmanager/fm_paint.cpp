@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <krlibc.h>
 #include "fm_proto.h"
@@ -319,7 +320,7 @@ static void paint_sidebar_item(int index, const char *label, const char *target)
     bool selected = strcmp(target, "/") == 0 ? strcmp(current_path, "/") == 0 : path_is_prefix(current_path, target);
     xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + 28, selected ? 0xe5f3ffff : 0xf8f8f8ff, true);
     xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + 28, selected ? 0x9cc7f4ff : 0xe4e4e4ff, false);
-    xapi_DrawText(fm_draw_handle(), x + 10, y + 7, (char *)label, 10, selected ? 0x005a9eff : 0x333333ff);
+    xtext_draw_ui_row(fm_draw_handle(), x + 10, y, 28, (char *)label, 10, selected ? 0x005a9eff : 0x333333ff);
 }
 
 static void paint_sidebar()
@@ -328,7 +329,7 @@ static void paint_sidebar()
     if (width <= 0) return;
     xapi_DrawRect(fm_draw_handle(), 0, 120, width, fmr_height - 1, 0xf8f8f8ff, true);
     xapi_DrawLine(fm_draw_handle(), width, 120, width, fmr_height - 1, 0xd6d6d6ff);
-    xapi_DrawText(fm_draw_handle(), 12, 124, fm_tr("常用位置", "Locations"), 10, 0x333333ff);
+    xapi_DrawTextTop(fm_draw_handle(), 12, 124, fm_tr("常用位置", "Locations"), 10, 0x333333ff);
     paint_sidebar_item(0, fm_tr("根目录", "Root"), "/");
     paint_sidebar_item(1, fm_tr("用户", "Users"), "/users");
     paint_sidebar_item(2, fm_tr("应用", "Apps"), "/apps");
@@ -343,7 +344,7 @@ void paint_fm_back()
     fm_draw_background();
     fm_draw_icon(7, 6, 8, "chevron-left", 0xeaeaeaff);
     fm_draw_icon(31, 6, 8, "chevron-right", 0xeaeaeaff);
-    xapi_DrawText(fm_draw_handle(), 56, 2, current_path, 11, 0x000000ff);
+    xapi_DrawTextTop(fm_draw_handle(), 56, 2, current_path, 11, 0x000000ff);
 }
 
 static void paint_scrollbar()
@@ -360,15 +361,16 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
     int left = fm_list_left();
     int y = FM_CONTENT_TOP + FM_ROW_HEIGHT * index;
     int right = fm_list_right();
+    int text_y = xtext_reference_y(y - 4, FM_ROW_HEIGHT, XTEXT_FONT_UI, 10);
     xapi_DrawRect(fm_draw_handle(), left, y - 4, right, y + FM_ROW_HEIGHT - 4, 0xffffffff, true);
     if (is_choosing) xapi_DrawRect(fm_draw_handle(), left, y - 4, right, y + FM_ROW_HEIGHT - 4, 0xe5f3ffff, true);
 
-    xapi_DrawText(fm_draw_handle(), fm_name_x(), y - 3, name, 10, 0x000000ff);
+    xapi_DrawTextTop(fm_draw_handle(), fm_name_x(), text_y, name, 10, 0x000000ff);
     if (is_folder)
     {
         fm_draw_icon(left + 4, y + 2, 16, "folder-open", is_choosing ? 0xe5f3ffff : 0xffffffff);
         // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/folder.png");
-        xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("文件夹", "Folder"), 10, 0x6d6d6dff);
+        xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("文件夹", "Folder"), 10, 0x6d6d6dff);
     }
     else
     {
@@ -378,37 +380,37 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
         {
             if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("可执行文件", "Executable"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("可执行文件", "Executable"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "gear", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("txt", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("文本文件", "Text File"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("文本文件", "Text File"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file-lines", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("png", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("PNG 图片文件", "PNG Image"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("PNG 图片文件", "PNG Image"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file-image", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("jpg", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("JPEG 图片文件", "JPEG Image"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("JPEG 图片文件", "JPEG Image"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file-image", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("bmp", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("位图文件", "Bitmap Image"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("位图文件", "Bitmap Image"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file-image", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("svg", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("矢量图文件", "Vector Image"), 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("矢量图文件", "Vector Image"), 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file-image", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("md", file_type) == 0)
             {
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, "Markdown", 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, "Markdown", 10, 0x6d6d6dff);
                 fm_draw_icon(left + 4, y, 16, "markdown", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else
@@ -418,19 +420,19 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
                     if (strcmp(file_type, file_ti_index[i].file_type) == 0)
                     {
                         // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/folder.png");
-                        xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, file_ti_index[i].file_type_name, 10, 0x6d6d6dff);
+                        xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, file_ti_index[i].file_type_name, 10, 0x6d6d6dff);
                         goto type_is_found;
                     }
                 }
                 char description[64];
                 snprintf(description, sizeof(description), "%s%s", file_type, fm_tr(" 文件", " file"));
-                xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, description, 10, 0x6d6d6dff);
+                xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, description, 10, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + 2, 12, "file", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
         }
-        else 
+        else
         {
-            xapi_DrawText(fm_draw_handle(), fm_type_x(), y - 3, fm_tr("未知类型文件", "Unknown File"), 10, 0x6d6d6dff);
+            xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), text_y, fm_tr("未知类型文件", "Unknown File"), 10, 0x6d6d6dff);
             fm_draw_icon(left + 6, y + 2, 12, "file", is_choosing ? 0xe5f3ffff : 0xffffffff);
             // xapi_DrawPNG(handle, 8, 148 + 24 * index, 16, 16, "/system/resources/icon/unknowfile.png");
         }
@@ -438,7 +440,7 @@ type_is_found:
         char file_size_str[32];
         snprintf(file_size_str, sizeof(file_size_str), "%llu KB",
                  (unsigned long long)(size / 1024 + (size % 1024 != 0)));
-        xapi_DrawText(fm_draw_handle(), fm_size_x(), y - 3, file_size_str, 10, 0x6d6d6dff);
+        xapi_DrawTextTop(fm_draw_handle(), fm_size_x(), text_y, file_size_str, 10, 0x6d6d6dff);
     }
 }
 
@@ -527,9 +529,9 @@ void fm_render_pending()
         paint_fm_back();
         paint_sidebar();
         xapi_DrawLine(fm_draw_handle(), 0, 141, fmr_width - 1, 141, 0xc4c4c4ff);
-        xapi_DrawText(fm_draw_handle(), fm_list_left() + 12, 120, fm_tr("文件名称", "Name"), 10, 0x000000ff);
-        xapi_DrawText(fm_draw_handle(), fm_type_x(), 120, fm_tr("类型", "Type"), 10, 0x000000ff);
-        xapi_DrawText(fm_draw_handle(), fm_size_x(), 120, fm_tr("大小", "Size"), 10, 0x000000ff);
+        xapi_DrawTextTop(fm_draw_handle(), fm_list_left() + 12, 120, fm_tr("文件名称", "Name"), 10, 0x000000ff);
+        xapi_DrawTextTop(fm_draw_handle(), fm_type_x(), 120, fm_tr("类型", "Type"), 10, 0x000000ff);
+        xapi_DrawTextTop(fm_draw_handle(), fm_size_x(), 120, fm_tr("大小", "Size"), 10, 0x000000ff);
     }
     if (damage & (FM_LAYOUT | FM_LIST))
     {
@@ -547,7 +549,7 @@ void fm_render_pending()
             int y = top + (fmr_height - top - font_size * 2) / 2;
             if (x < left) x = left;
             if (y < top) y = top;
-            xapi_DrawText(fm_draw_handle(), x, y, message, font_size, 0x6d6d6dff);
+            xapi_DrawTextTop(fm_draw_handle(), x, y, message, font_size, 0x6d6d6dff);
         }
         for (int i = 0; i < fm_visible_rows() && i + file_count_base < file_count; ++i)
             paint_item(i, file_dir_cache[i + file_count_base].filename,

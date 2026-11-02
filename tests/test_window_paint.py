@@ -32,7 +32,7 @@ class WindowPaintTests(unittest.TestCase):
         begin = graphics.index("    case XAPI_WINDOW_PAINT:")
         operation = graphics[begin:graphics.index("        break;", begin) + len("        break;")]
         headers = "\n".join((ROOT / name).read_text() for name in (
-            "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h"))
+            "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h", "include/xtext.h"))
         definitions = dict(re.findall(r"^#define\s+(XAPI_\w+)\s+(\d+)\b", headers, re.M))
         constants = "\n".join(f"#define {name} {definitions[name]}" for name in
                               sorted(set(re.findall(r"\bXAPI_\w+", route)) - {"XAPI_WINDOW_PAINT"}))
@@ -186,9 +186,10 @@ inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->m
 ''')
             stub("krlibc.h", "#pragma once\n#include <syscall/pxapi.h>\n"
                  "#define malloc test_allocate\n#define calloc test_callocate\n#define free test_free\n")
+            stub("xtext.h", (ROOT / "include/xtext.h").read_text())
             font = (ROOT / "font/ttf/ttf.cpp").read_text()
             stub("paint_text.inc", "\n\n".join(function(font, name) for name in
-                 ("void put_bitmap(", "static void flush_ttf_buffer(")))
+                 ("void put_bitmap(", "void ttf_draw_legacy(")))
             binary = tmp / "paint-test"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",

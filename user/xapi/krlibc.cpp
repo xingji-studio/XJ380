@@ -758,6 +758,108 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap)
 
     return (int)result;
 }
+// Fixed decimal output uses the exact binary64 significand. Integer decimal
+// digits avoid overflow for large values and preserve subnormals and rounding
+// ties without requiring a hosted floating-point conversion library.
+static size_t wfixed(Writer *writer, double value, size_t width, size_t precision, num_fmt_type flags, bool uppercase)
+{
+    union
+    {
+        double value;
+        uint64_t bits;
+    } binary = {value};
+    const bool negative = (binary.bits >> 63) != 0;
+    const unsigned exponent_bits = (unsigned)((binary.bits >> 52) & 0x7ff);
+    uint64_t significand = binary.bits & 0xfffffffffffffULL;
+    const char sign = negative ? '-' : flags.plus ? '+' : flags.space ? ' ' : 0;
+    if (exponent_bits == 0x7ff)
+    {
+        const char *word = significand ? (uppercase ? "NAN" : "nan") : (uppercase ? "INF" : "inf");
+        const size_t length = 3 + (sign != 0);
+        const size_t padding = width > length ? width - length : 0;
+        if (!flags.left) buf_writer_repeat(writer, ' ', padding);
+        if (sign) writer->handler(writer, sign);
+        buf_writer_write(writer, word, 3);
+        if (flags.left) buf_writer_repeat(writer, ' ', padding);
+        return length + padding;
+    }
+
+    int exponent = exponent_bits ? (int)exponent_bits - 1023 - 52 : -1074;
+    if (exponent_bits) significand |= 1ULL << 52;
+    if (significand == 0) exponent = 0;
+    while (exponent < 0 && (significand & 1) == 0)
+    {
+        significand >>= 1;
+        ++exponent;
+    }
+    // A binary64 value needs at most 1074 fractional decimal places. The
+    // exact significand * 5^1074 fits comfortably in this fixed-size buffer.
+    unsigned char digits[1100];
+    size_t count = 0;
+    do
+    {
+        digits[count++] = (unsigned char)(significand % 10);
+        significand /= 10;
+    } while (significand);
+    const unsigned multiplier = exponent < 0 ? 5 : 2;
+    const int shifts = exponent < 0 ? -exponent : exponent;
+    for (int shift = 0; shift < shifts; ++shift)
+    {
+        unsigned carry = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            unsigned product = digits[i] * multiplier + carry;
+            digits[i] = (unsigned char)(product % 10);
+            carry = product / 10;
+        }
+        if (carry) digits[count++] = (unsigned char)carry;
+    }
+    size_t fractional = exponent < 0 ? (size_t)-exponent : 0;
+    if (precision < fractional)
+    {
+        const size_t drop = fractional - precision;
+        const unsigned halfway = drop <= count ? digits[drop - 1] : 0;
+        bool sticky = false;
+        for (size_t i = 0; i + 1 < drop && i < count; ++i) sticky |= digits[i] != 0;
+        const unsigned last = drop < count ? digits[drop] : 0;
+        const bool round_up = halfway > 5 || (halfway == 5 && (sticky || (last & 1)));
+        size_t kept = count > drop ? count - drop : 1;
+        for (size_t i = 0; i < kept; ++i) digits[i] = i + drop < count ? digits[i + drop] : 0;
+        count = kept;
+        if (round_up)
+        {
+            size_t i = 0;
+            while (i < count && digits[i] == 9) digits[i++] = 0;
+            if (i == count) digits[count++] = 1;
+            else ++digits[i];
+        }
+        fractional = precision;
+    }
+    const size_t whole = count > fractional ? count - fractional : 1;
+    const size_t point = precision != 0 || flags.special;
+    if (precision > (size_t)-1 - whole - point - (sign != 0)) return 0;
+    const size_t length = whole + point + precision + (sign != 0);
+    const size_t padding = width > length ? width - length : 0;
+    if (!flags.left && !flags.zeropad) buf_writer_repeat(writer, ' ', padding);
+    if (sign) writer->handler(writer, sign);
+    if (!flags.left && flags.zeropad) buf_writer_repeat(writer, '0', padding);
+    for (size_t i = whole; i > 0; --i)
+    {
+        const size_t index = fractional + i - 1;
+        writer->handler(writer, index < count ? (char)('0' + digits[index]) : '0');
+    }
+    if (point) writer->handler(writer, '.');
+    const size_t exact = precision < fractional ? precision : fractional;
+    for (size_t i = 0; i < exact; ++i)
+    {
+        const size_t index = fractional - i - 1;
+        writer->handler(writer, index < count ? (char)('0' + digits[index]) : '0');
+    }
+    buf_writer_repeat(writer, '0', precision - exact);
+    if (flags.left) buf_writer_repeat(writer, ' ', padding);
+    return length + padding;
+}
+
 size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // `fmt_ptr` is a pointer to `fmt`
 {
     char        *str           = 0; // for `%s`
@@ -766,6 +868,8 @@ size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // 
     size_t       result        = 0; // Same as write_counter?
     WriteHandler write         = writer->handler;
     bool         precision_set = false;
+    bool         floating_long_double = false;
+    double       floating_value = 0;
 
     num_formatter_t num_fmter = {};
     num_fmt_type    num_flag  = {};
@@ -821,6 +925,7 @@ size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // 
             if (size_cnt < HALF_2) size_cnt = HALF_2; // hh
             continue;
         case 'L':       // += 2
+            floating_long_double = true;
             size_cnt++; // fallthrough
         case 'l':
             size_cnt++;
@@ -835,6 +940,10 @@ size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // 
         /* Read argument */
         switch (**fmt_ptr)
         {
+        case 'f':
+        case 'F':
+            floating_value = floating_long_double ? (double)va_arg(args, long double) : va_arg(args, double);
+            break;
         case 'c': num_fmter.num = va_arg(args, int); break;
         case 's':
             str                    = va_arg(args, char *);
@@ -880,6 +989,8 @@ size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // 
         /* Calc length of `%s` and set num_flag */
         switch (**fmt_ptr)
         {
+        case 'f':
+        case 'F': break;
         case 'c': break;
         case 's':
             str_len = precision_set ? bounded_strlen(str, num_fmter.precision) : strlen(str);
@@ -908,6 +1019,11 @@ size_t wfmt_arg(Writer *writer, const char **fmt_ptr, va_list args) //NOLINT // 
         /* Write to arg space */
         switch (**fmt_ptr)
         {
+        case 'f':
+        case 'F':
+            write_counter += wfixed(writer, floating_value, num_fmter.size,
+                                    precision_set ? num_fmter.precision : 6, num_flag, **fmt_ptr == 'F');
+            break;
         case 'c':
         {
             size_t char_pad = num_fmter.size > 1 ? (num_fmter.size - 1) : 0;

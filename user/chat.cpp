@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "./xapi/include/x3api.h"
 #include <xj380_i18n.h>
 
@@ -11,7 +12,7 @@ static const int      CHAT_HEADER_TEXT_MAX  = 52;
 static const int      CHAT_INPUT_TEXT_MAX   = 68;
 static const int      CHAT_SCROLL_STEP      = 3;
 static const int      CHAT_LINES_TOP        = 60;
-static const int      CHAT_LINE_HEIGHT      = 16;
+#define CHAT_LINE_HEIGHT (xtext_mono_cell().height)
 
 typedef struct chat_line {
     char     text[CHAT_LINE_LENGTH];
@@ -223,11 +224,11 @@ static void render_chat_window()
     xapi_DrawRect(g_window, 12, 52, (UINT32)g_width - 13, (UINT32)g_height - 84, 0xded6caff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 60, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd0c4b4ff, false);
 
-    xapi_DrawSWText(g_window, 16, 12, chat_tr("XJ380 聊天", "XJ380 Chat"), 0xffffffff);
-    xapi_DrawSWText(g_window, 150, 12, header_status, 0xd8f3dcff);
-    xapi_DrawSWText(g_window, (UINT32)g_width - 184, 12, chat_tr("滚轮：滚动历史", "Wheel: history"), 0xcfe8e6ff);
-    xapi_DrawSWText(g_window, 16, (UINT32)g_height - 54, chat_tr("输入:", "Input:"), 0x3d405bff);
-    xapi_DrawSWText(g_window, 72, (UINT32)g_height - 54, input_view, 0x111111ff);
+    xapi_DrawMonoTextTop(g_window, 16, 12, chat_tr("XJ380 聊天", "XJ380 Chat"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_window, 150, 12, header_status, 0xd8f3dcff);
+    xapi_DrawMonoTextTop(g_window, (UINT32)g_width - 184, 12, chat_tr("滚轮：滚动历史", "Wheel: history"), 0xcfe8e6ff);
+    xapi_DrawMonoTextTop(g_window, 16, (UINT32)g_height - 54, chat_tr("输入:", "Input:"), 0x3d405bff);
+    xapi_DrawMonoTextTop(g_window, 72, (UINT32)g_height - 54, input_view, 0x111111ff);
 
     chat_clamp_scroll();
     int visible_lines = chat_visible_lines();
@@ -235,7 +236,7 @@ static void render_chat_window()
     int start     = MAX(0, max_start - g_scroll_offset);
     int end       = MIN(g_line_count, start + visible_lines);
     for (int i = start; i < end; ++i) {
-        xapi_DrawSWText(g_window, 20, CHAT_LINES_TOP + (i - start) * CHAT_LINE_HEIGHT, g_lines[i].text, g_lines[i].color);
+        xtext_draw_mono_line(g_window, 20, CHAT_LINES_TOP + (i - start) * CHAT_LINE_HEIGHT, g_lines[i].text, g_lines[i].color);
     }
 
     xapi_RefreshWindow(g_window);

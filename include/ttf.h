@@ -1,5 +1,18 @@
 #pragma once
 #include <proto.hpp>
+#include <xtext.h>
+
+// Reference bounds are baseline-relative; ink bounds use the selected anchor.
+bool ttf_text_metrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_offset, XTextMetrics *metrics);
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics);
+bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics);
+int text_measure_advance(const char *text, int size, bool mono = false);
+int text_prefix_advance(const char *text, size_t bytes, int size, bool mono = false);
+bool text_draw_label(SHEET *sheet, const char *text, SHEET_BUFFER color, int x, int y, int size,
+                     bool mono = false);
+bool text_draw_centered(SHEET *sheet, const char *text, SHEET_BUFFER color, int x, int y, int width,
+                        int height, int size, bool mono = false);
 
 // font/ttf/ttf.cpp
 void print_box_ttf(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y, int size);

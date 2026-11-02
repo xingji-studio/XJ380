@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xlaunch.h>
 #include <xapi_json.h>
@@ -328,17 +329,17 @@ static void draw_system_stats()
     int cursor = x1 + 2;
     if (cursor + cpu_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, cpu_text, 10, CPU_COLOR);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, cpu_text, 10, CPU_COLOR);
         cursor += cpu_width + 12;
     }
     if (cursor + memory_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, memory_text, 10, MEMORY_COLOR);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, memory_text, 10, MEMORY_COLOR);
         cursor += memory_width + 12;
     }
     if (cursor + network_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, network_text, 10, network_color);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, network_text, 10, network_color);
     }
 }
 
@@ -374,7 +375,7 @@ static void draw_topbar()
         int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
         if (cursor + label_w >= system_stats_x1() - 8) break;
-        xapi_DrawText(g_handle, cursor, 1, label, 10, BLACK);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, label, 10, BLACK);
         cursor += label_w + 12;
     }
 }
@@ -391,7 +392,7 @@ static void draw_time()
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
     xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x1 + 4, 1, text, 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 4, 0, 24, text, 10, BLACK);
 }
 
 static void draw_topbar_status()
@@ -428,9 +429,9 @@ static void show_logo_menu()
     int language = xj380_read_language();
     int x1       = topbar_x1();
     xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x1 + 8, 28, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 50, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 72, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 28, 22, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 50, 22, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 72, 22, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
     xapi_RefreshPartWindow(g_handle, x1, 28, x1 + 100, 94);
 }
 

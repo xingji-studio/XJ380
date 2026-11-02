@@ -24,6 +24,7 @@
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <efi/boot.h>
 #include <dlinker.h>
 #include <power.h>
@@ -918,13 +919,10 @@ static void draw_dock_window_menu(WINDOWLSP window, int x, int y)
     draw_rect(sht_img, dock_ct_sheet, x, y, x, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
     draw_rect(sht_img, dock_ct_sheet, x + menu_w - 1, y, x + menu_w - 1, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
 
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"还原", BLACK, x + 12, y + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"最小化", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"最大化", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT * 2 + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"关闭", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT * 3 + 6, 10);
+    const char *labels[] = {"还原", "最小化", "最大化", "关闭"};
+    for (unsigned i = 0; i < DOCK_WINDOW_MENU_ITEM_COUNT; ++i)
+        text_draw_in_rect(dock_ct_sheet, labels[i], BLACK, x + 12, y + DOCK_WINDOW_MENU_ITEM_HEIGHT * i,
+                          menu_w - 24, DOCK_WINDOW_MENU_ITEM_HEIGHT, 10);
 
     refresh_part_sheet_deferred_or_now(sht_img, x, y, x + menu_w, y + menu_h);
 }

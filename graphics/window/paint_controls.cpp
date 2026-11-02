@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <krlibc.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/pxapi.h>
 
 void destroy_paint_controls(PaintControls *controls)
@@ -45,7 +46,7 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
         for (unsigned j = 0; j < i; ++j) if (items[j].key == item.key) return -EINVAL;
         item.text[sizeof(item.text) - 1] = '\0';
         int width = item.width, height = 24;
-        if (item.type == XPAINT_BUTTON) width = (int)calc_ttf_length(item.text, 10) + 22;
+        if (item.type == XPAINT_BUTTON) width = text_advance(item.text, 10) + 22;
         if (item.type == XPAINT_SWITCH) width = 52;
         if (item.type == XPAINT_SCROLLBAR) { width = SCROLL_BAR_SIZE; height = item.height; }
         if (item.x < 0 || item.y < 0 || width < 1 || height < 1 ||

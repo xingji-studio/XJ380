@@ -4,6 +4,7 @@
 #include <ime_utf8.h>
 #include <proto.hpp>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <user/user.h>
 
 extern SHEET_INFO *sht_img;
@@ -51,6 +52,7 @@ uint64_t rendered_session;
 uint32_t rendered_style;
 unsigned char *glyph;
 unsigned glyph_width, glyph_height;
+int glyph_left, glyph_top, text_width, reference_height;
 int final_width;
 int prepared_screen_width;
 uint64_t retry_after_ns;
@@ -64,27 +66,21 @@ static void clear_cache()
     final_width = 0;
 }
 
-static unsigned measure(char *text, Rune *runes)
+static unsigned measure(const char *text)
 {
-    size_t i = 0;
-    for (char *p = text; *p;) p += chartorune(&runes[i++], p);
-    runes[i] = 0;
-    unsigned width = 0, height = 0;
-    TTF_Measure(runes, &width, &height, kFontSize);
-    return width;
+    int width = text_advance(text, kFontSize);
+    return width > 0 ? (unsigned)width : 0;
 }
 
 static bool prepare(HighlightNotice *notice)
 {
     int max_width = (int)sht_img->scrx - 64;
-    // The existing font rasterizer caps a line at 2560px. Stay below that
-    // cap so its truncated measurement can never hide the need for ellipsis.
+    // Bound the transient coverage cache on unusually wide displays.
     if (max_width > 2430) max_width = 2430;
     int text_limit = max_width - 2 * (kBorder + kPadding);
     if (text_limit < 20) return false;
 
     char label[XHIGHLIGHT_TEXT_MAX + 4];
-    Rune runes[XHIGHLIGHT_TEXT_MAX + 4];
     uint16_t boundaries[XHIGHLIGHT_TEXT_MAX + 1];
     size_t count = 1, bytes = 0;
     boundaries[0] = 0;
@@ -96,7 +92,7 @@ static bool prepare(HighlightNotice *notice)
         boundaries[count++] = (uint16_t)bytes;
     }
     memcpy(label, notice->text, bytes + 1);
-    unsigned width = measure(label, runes);
+    unsigned width = measure(label);
     if (width > (unsigned)text_limit)
     {
         size_t low = 0, high = count;
@@ -106,19 +102,51 @@ static bool prepare(HighlightNotice *notice)
             bytes = boundaries[middle];
             memcpy(label, notice->text, bytes);
             memcpy(label + bytes, "...", 4);
-            if (measure(label, runes) <= (unsigned)text_limit) low = middle;
+            if (measure(label) <= (unsigned)text_limit) low = middle;
             else high = middle;
         }
         bytes = boundaries[low];
         memcpy(label, notice->text, bytes);
         memcpy(label + bytes, "...", 4);
-        width = measure(label, runes);
+        width = measure(label);
     }
     if (!width || width > (unsigned)text_limit) return false;
-    unsigned bitmap_width = 0, bitmap_height = 0;
-    unsigned char *bitmap = TTF_Print(runes, &bitmap_width, &bitmap_height, kFontSize);
-    if (!bitmap) return false;
-    if (bitmap_width != width || bitmap_height == 0)
+    XTextMetrics metrics = {};
+    if (!text_measure(label, kFontSize, false, &metrics)) return false;
+    int bitmap_width = metrics.ink_right - metrics.ink_left;
+    int bitmap_height = metrics.ink_bottom - metrics.ink_top;
+    if (bitmap_width <= 0 || bitmap_height <= 0) return false;
+
+    // Cache only coverage, retaining its signed offset from the logical pen.
+    // Rendering is outside sheet/dock spin locks, just like the old mask cache.
+    size_t pixels = (size_t)bitmap_width * bitmap_height;
+    SHEET_BUFFER *rgba = (SHEET_BUFFER *)malloc(pixels * sizeof(SHEET_BUFFER));
+    unsigned char *bitmap = (unsigned char *)malloc(pixels);
+    if (!rgba || !bitmap)
+    {
+        free(rgba);
+        free(bitmap);
+        return false;
+    }
+    memset(rgba, 0, pixels * sizeof(SHEET_BUFFER));
+    SHEET target = {};
+    target.buffer = rgba;
+    target.width = bitmap_width;
+    target.height = bitmap_height;
+    XTextRequest request = {};
+    request.size = sizeof(request);
+    request.version = XTEXT_VERSION;
+    request.operation = XTEXT_DRAW;
+    request.style = text_ui_style(kFontSize);
+    request.style.anchor = XTEXT_ANCHOR_REFERENCE;
+    request.x = -metrics.ink_left;
+    request.y = -metrics.ink_top;
+    request.color = 0xffffffff;
+    bool drawn = ttf_text_draw(&target, &request, label, NULL);
+    if (drawn)
+        for (size_t i = 0; i < pixels; ++i) bitmap[i] = rgba[i].a;
+    free(rgba);
+    if (!drawn)
     {
         free(bitmap);
         return false;
@@ -127,6 +155,10 @@ static bool prepare(HighlightNotice *notice)
     glyph = bitmap;
     glyph_width = bitmap_width;
     glyph_height = bitmap_height;
+    glyph_left = metrics.ink_left;
+    glyph_top = metrics.ink_top;
+    text_width = metrics.advance_x;
+    reference_height = metrics.reference_bottom - metrics.reference_top;
     final_width = (int)width + 2 * (kBorder + kPadding);
     // Equal width/screen parity keeps the center exact at every integer step.
     if ((final_width ^ (int)sht_img->scrx) & 1) ++final_width;
@@ -273,8 +305,8 @@ void graphics_highlight_compose(SHEET_BUFFER *pixels, int x, int y, int width, i
     int top = MAX(y, shown.y), bottom = MIN(y + height, shown.y + kHeight);
     if (left >= right || top >= bottom) return;
     const Palette &palette = palettes[shown.style - 1];
-    int text_left = shown.x + (shown.width - (int)glyph_width) / 2;
-    int text_top = shown.y + (kHeight - (int)glyph_height) / 2;
+    int text_left = shown.x + (shown.width - text_width) / 2 + glyph_left;
+    int text_top = shown.y + (kHeight - reference_height) / 2 + glyph_top;
     for (int py = top; py < bottom; ++py)
     {
         for (int px = left; px < right; ++px)

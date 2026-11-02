@@ -20,6 +20,9 @@ using HDLE = uint64_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
 using UINT32 = uint32_t;
+using INT32 = int32_t;
+#include "xtext.h"
+struct XTextRect { INT32 x, y, width, height; };
 using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 struct XCOLOR { uint8_t Red, Green, Blue; };
 struct XCOLORA { uint8_t Red, Green, Blue, Alpha; };
@@ -42,7 +45,12 @@ void xapi_CloseFile(XFILE *);
 void xapi_GetPicSize(UINT32 *, UINT32 *, const char *);
 void xapi_DrawPicture(HDLE, UINT32, UINT32, UINT32, UINT32, char *);
 void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool);
-void xapi_DrawText(HDLE, UINT32, UINT32, char *, UINT32, UINT32);
+void xapi_DrawTextTop(HDLE, INT32, INT32, char *, UINT32, UINT32);
+void xapi_DrawTextInRect(HDLE, INT32, INT32, INT32, INT32, char *, UINT32, UINT32);
+void xapi_DrawMonoTextTop(HDLE, INT32, INT32, char *, UINT32);
+INT64 xapi_GetTextMetrics(const XTextStyle *, const char *, XTextMetrics *);
+INT64 xapi_GetTextPosition(const XTextStyle *, const char *, UINT32, INT32 *);
+INT64 xapi_DrawTextEx(HDLE, INT32, INT32, const char *, const XTextStyle *, UINT32, const XTextRect *);
 void xapi_ReadBufferA(HDLE, UINT32, UINT32, UINT32, UINT32, XCOLOR *);
 void xapi_WriteBufferA(HDLE, UINT32, UINT32, UINT32, UINT32, XCOLORA *);
 void xapi_RefreshWindow(HDLE);
@@ -77,10 +85,11 @@ class LoginLifecycleTests(unittest.TestCase):
             for name, content in (("x3api.h", XAPI_STUB), ("xapi_json.h", JSON_STUB),
                                   ("xj380_i18n.h", I18N_STUB)):
                 (tmp / name).write_text(content)
+            (tmp / "xtext.h").write_bytes((ROOT / "user/xapi/include/xtext.h").read_bytes())
             binary = tmp / "login-test"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                            "-pthread", "-I", str(tmp), str(ROOT / "tests/login_lifecycle_harness.cpp"),
+                            "-pthread", "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/login_lifecycle_harness.cpp"),
                             "-o", str(binary)], check=True)
             for mode in ("login", "oobe"):
                 for submit in ("enter", "special-enter", "mouse"):

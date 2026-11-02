@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -269,13 +270,13 @@ static void draw_size_label(int x1, int y1, int x2, int y2)
                   (UINT32)(label_y + box_height), 0x172033ee, true);
     xapi_DrawRect(g_window, (UINT32)label_x, (UINT32)label_y, (UINT32)(label_x + box_width),
                   (UINT32)(label_y + box_height), 0x91a4b7ff, false);
-    xapi_DrawSWText(g_window, (UINT32)(label_x + 8), (UINT32)(label_y + 5), label, 0xffffffff);
+    xtext_draw_mono_row(g_window, label_x + 8, label_y, box_height, label, 0xffffffff);
 }
 
 static void draw_overlay()
 {
     xapi_DrawRect(g_window, 0, 0, g_screen_width - 1, g_screen_height - 1, 0x17203388, true);
-    xapi_DrawSWText(g_window, 16, 16,
+    xapi_DrawMonoTextTop(g_window, 16, 16,
                    xj380_tr("拖选区域 | Enter：保存全屏 | Esc：取消",
                             "Drag to select | Enter: save full screen | Esc: cancel"),
                    0xffffffff);

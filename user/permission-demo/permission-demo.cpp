@@ -319,7 +319,7 @@ static const char *buttons[] = {
 
 static void draw_text(int x, int y, const char *text, UINT32 color = 0x233247ff)
 {
-    xapi_DrawText(window, x, y, (char *)text, 16, color);
+    xapi_DrawTextTop(window, x, y, (char *)text, 16, color);
 }
 
 static void paint()

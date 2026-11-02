@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <xpermissions.h>
 #include <xj380_i18n.h>
@@ -11,7 +12,7 @@
 static const int DLG_WIDTH = 760;
 static const int DLG_HEIGHT = 540;
 static const int DLG_MAX_ITEMS = 256;
-static const int DLG_ROW_H = 18;
+#define DLG_ROW_H (xtext_mono_cell().height)
 static const int DLG_HEADER_H = 92;
 static const int DLG_FOOTER_H = 84;
 static const int DLG_PATH_MAX = 256;
@@ -233,8 +234,8 @@ static void render_dialog()
                 g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("保存", "Save") : dlg_tr("打开", "Open"));
     xapi_ButtonEmp(g_handle, DLG_BTN_CANCEL, (UINT64)g_width - 92, (UINT64)g_height - 44, dlg_tr("取消", "Cancel"));
 
-    xapi_DrawSWText(g_handle, 16, 46, g_title, 0xffffffff);
-    xapi_DrawSWText(g_handle, 16, 68, g_current_path, 0xdcefefff);
+    xapi_DrawMonoTextTop(g_handle, 16, 46, g_title, 0xffffffff);
+    xapi_DrawMonoTextTop(g_handle, 16, 68, g_current_path, 0xdcefefff);
 
     xapi_DrawRect(g_handle, 12, DLG_HEADER_H + 4, (UINT32)g_width - 13, (UINT32)g_height - DLG_FOOTER_H - 8, 0xd6d0c4ff, false);
 
@@ -247,18 +248,18 @@ static void render_dialog()
         if (i == g_selected) xapi_DrawRect(g_handle, 16, y - 1, (UINT32)g_width - 18, y + DLG_ROW_H - 2, 0xc7e0f4ff, true);
         char line[300];
         snprintf(line, sizeof(line), "%s %s", g_items[i].is_dir ? dlg_tr("[目录]", "[DIR]") : "      ", g_items[i].name);
-        xapi_DrawSWText(g_handle, 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
+        xtext_draw_mono_line(g_handle, 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
     }
 
-    xapi_DrawSWText(g_handle,
+    xapi_DrawMonoTextTop(g_handle,
                     16,
                     (UINT32)g_height - 72,
                     g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("文件名:", "File name:") : dlg_tr("已选:", "Selected:"),
                     0x3d405bff);
     xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xffffffff, true);
     xapi_DrawRect(g_handle, 84, (UINT32)g_height - 76, (UINT32)g_width - 204, (UINT32)g_height - 52, 0xc8c1b5ff, false);
-    xapi_DrawSWText(g_handle, 90, (UINT32)g_height - 72, g_name_input, 0x111111ff);
-    xapi_DrawSWText(g_handle, 16, (UINT32)g_height - 28, g_status, 0x5b5345ff);
+    xapi_DrawMonoTextTop(g_handle, 90, (UINT32)g_height - 72, g_name_input, 0x111111ff);
+    xapi_DrawMonoTextTop(g_handle, 16, (UINT32)g_height - 28, g_status, 0x5b5345ff);
 
     xapi_RefreshWindow(g_handle);
     g_need_redraw = false;

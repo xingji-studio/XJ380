@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include <x3api.h>
 #include <krlibc.h>
 #include <xj380_i18n.h>
@@ -237,7 +238,7 @@ static void draw_button(int x1, int y1, int x2, int y2, const char *text, UINT32
 {
     xapi_DrawRect(g_window, x1, y1, x2, y2, color, true);
     xapi_DrawRect(g_window, x1, y1, x2, y2, 0x00000024, false);
-    xapi_DrawSWText(g_window, x1 + 12, y1 + 8, (char *)text, 0xffffffff);
+    xtext_draw_mono_row(g_window, x1 + 12, y1, y2 - y1, (char *)text, 0xffffffff);
 }
 
 static UINT64 clamp_percent(UINT64 value)
@@ -325,8 +326,8 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
     const int right = x + width - 10;
     const int top = y + 24;
     const int bottom = y + height - 20;
-    xapi_DrawSWText(g_window, x + 10, y + 7, (char *)title, COLOR_TEXT);
-    xapi_DrawSWText(g_window, right - 32, y + 7, (char *)unit, COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, x + 10, y + 7, (char *)title, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, right - 32, y + 7, (char *)unit, COLOR_MUTED);
     xapi_DrawRect(g_window, left, top, right, bottom, COLOR_PANEL, true);
     if (g_stats_valid && g_history_count > 0)
     {
@@ -347,9 +348,9 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
         int gy = top + (bottom - top) * level / 2;
         xapi_DrawLine(g_window, left + 1, gy, right - 1, gy, COLOR_GRID);
     }
-    xapi_DrawSWText(g_window, x + 5, top - 4, (char *)"100", COLOR_MUTED);
-    xapi_DrawSWText(g_window, x + 12, (top + bottom) / 2 - 4, (char *)"50", COLOR_MUTED);
-    xapi_DrawSWText(g_window, x + 18, bottom - 4, (char *)"0", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, x + 5, xtext_reference_y(top - 10, 20, XTEXT_FONT_MONO, 10), (char *)"100", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, x + 12, xtext_reference_y((top + bottom) / 2 - 10, 20, XTEXT_FONT_MONO, 10), (char *)"50", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, x + 18, xtext_reference_y(bottom - 10, 20, XTEXT_FONT_MONO, 10), (char *)"0", COLOR_MUTED);
     if (!g_stats_valid || g_history_count == 0) return;
 
     if (g_history_count >= 2)
@@ -379,11 +380,11 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
     if (right - left >= 160)
     {
         if (g_history_count == TASKMGR_HISTORY)
-            xapi_DrawSWText(g_window, left, bottom + 7, taskmgr_tr("60 秒前", "60s ago"), COLOR_MUTED);
+            xapi_DrawMonoTextTop(g_window, left, bottom + 7, taskmgr_tr("60 秒前", "60s ago"), COLOR_MUTED);
         int now_x = latest_x - 8;
         if (now_x < left) now_x = left;
         if (now_x > right - 28) now_x = right - 28;
-        xapi_DrawSWText(g_window, now_x, bottom + 7, taskmgr_tr("现在", "Now"), COLOR_MUTED);
+        xapi_DrawMonoTextTop(g_window, now_x, bottom + 7, taskmgr_tr("现在", "Now"), COLOR_MUTED);
     }
 }
 
@@ -394,9 +395,9 @@ static void draw_tabs()
     xapi_DrawRect(g_window, g_tab == TASKS_TAB ? 19 : 99, TASKMGR_TAB_Y + 1,
                   g_tab == TASKS_TAB ? 98 : 177, TASKMGR_TAB_Y + TASKMGR_TAB_H - 1,
                   COLOR_PRIMARY, true);
-    xapi_DrawSWText(g_window, 38, TASKMGR_TAB_Y + 8, taskmgr_tr("任务", "Tasks"),
+    xapi_DrawMonoTextTop(g_window, 38, xtext_reference_y(TASKMGR_TAB_Y, TASKMGR_TAB_H, XTEXT_FONT_MONO, 10), taskmgr_tr("任务", "Tasks"),
                     g_tab == TASKS_TAB ? 0xffffffff : COLOR_TEXT);
-    xapi_DrawSWText(g_window, 116, TASKMGR_TAB_Y + 8, taskmgr_tr("性能", "Performance"),
+    xapi_DrawMonoTextTop(g_window, 116, xtext_reference_y(TASKMGR_TAB_Y, TASKMGR_TAB_H, XTEXT_FONT_MONO, 10), taskmgr_tr("性能", "Performance"),
                     g_tab == PERFORMANCE_TAB ? 0xffffffff : COLOR_TEXT);
 }
 
@@ -406,7 +407,7 @@ static void render_performance()
     xapi_DrawRect(g_window, 18, 102, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_LINE, false);
     if (!g_stats_valid)
     {
-        xapi_DrawSWText(g_window, 34, 122, taskmgr_tr("性能数据不可用", "Performance data unavailable"), COLOR_DANGER);
+        xapi_DrawMonoTextTop(g_window, 34, 122, taskmgr_tr("性能数据不可用", "Performance data unavailable"), COLOR_DANGER);
         return;
     }
 
@@ -427,14 +428,14 @@ static void render_performance()
     uint64_to_string(g_last_memory_percent, value, sizeof(value));
     strcat(memory, value);
     strcat(memory, "%)");
-    xapi_DrawSWText(g_window, 34, 114, cpu, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 250, 114, memory, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 34, 114, cpu, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 250, 114, memory, COLOR_TEXT);
 
     int chart_width = (int)g_width - 56;
     int chart_height = ((int)g_height - 214) / 2;
     if (chart_width < 100 || chart_height < 64)
     {
-        xapi_DrawSWText(g_window, 34, 146, taskmgr_tr("窗口过小，无法显示图表。", "Window is too small for charts."),
+        xapi_DrawMonoTextTop(g_window, 34, 146, taskmgr_tr("窗口过小，无法显示图表。", "Window is too small for charts."),
                         COLOR_MUTED);
         return;
     }
@@ -478,17 +479,17 @@ static void draw_task_row(int row, int task_index)
     draw_usage_bar(746, 804, y, memory_percent, COLOR_MEMORY_BAR);
     draw_usage_bar(806, 840, y, g_task_cpu_percent[task_index], COLOR_CPU_BAR);
 
-    xapi_DrawSWText(g_window, 26, y + 5, pid, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 72, y + 5, tid, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 122, y + 5, task->process_name, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 266, y + 5, task->thread_name, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 410, y + 5, (char *)status_name(task->process_status), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 494, y + 5, (char *)status_name(task->thread_status), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 578, y + 5, (char *)level_name(task->task_level), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 642, y + 5, threads, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 702, y + 5, wins, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 754, y + 5, mem, COLOR_TEXT);
-    xapi_DrawSWText(g_window, 808, y + 5, cpu, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 26, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), pid, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 72, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), tid, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 122, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), task->process_name, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 266, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), task->thread_name, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 410, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), (char *)status_name(task->process_status), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 494, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), (char *)status_name(task->thread_status), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 578, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), (char *)level_name(task->task_level), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 642, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), threads, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 702, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), wins, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 754, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), mem, COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 808, xtext_reference_y(y, TASKMGR_ROW_H, XTEXT_FONT_MONO, 10), cpu, COLOR_TEXT);
 
     xapi_DrawLine(g_window, 18, y + TASKMGR_ROW_H - 1, (UINT32)g_width - 18, y + TASKMGR_ROW_H - 1, COLOR_LINE);
 }
@@ -500,7 +501,7 @@ static void render()
     clamp_scroll();
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 56, COLOR_HEADER, true);
-    xapi_DrawSWText(g_window, 20, 18, taskmgr_tr("任务管理器", "Task Manager"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_window, 20, 18, taskmgr_tr("任务管理器", "Task Manager"), 0xffffffff);
 
     char summary[96];
     char count_text[24];
@@ -515,7 +516,7 @@ static void render()
     {
         strcpy(summary, taskmgr_tr("系统性能监控", "System performance"));
     }
-    xapi_DrawSWText(g_window, 160, 18, summary, 0xdce6f2ff);
+    xapi_DrawMonoTextTop(g_window, 160, 18, summary, 0xdce6f2ff);
 
     if (g_tab == TASKS_TAB)
     {
@@ -528,7 +529,7 @@ static void render()
     if (g_tab == PERFORMANCE_TAB)
     {
         render_performance();
-        xapi_DrawSWText(g_window, 20, (UINT32)g_height - 34, g_status, COLOR_MUTED);
+        xapi_DrawMonoTextTop(g_window, 20, (UINT32)g_height - 34, g_status, COLOR_MUTED);
         xapi_RefreshWindow(g_window);
         g_need_redraw = false;
         return;
@@ -537,22 +538,22 @@ static void render()
     xapi_DrawRect(g_window, 18, 102, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_PANEL, true);
     xapi_DrawRect(g_window, 18, 102, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_LINE, false);
 
-    xapi_DrawSWText(g_window, 26, 110, (char *)"PID", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 72, 110, (char *)"TID", COLOR_MUTED);
-    xapi_DrawSWText(g_window, 122, 110, taskmgr_tr("进程", "Process"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 266, 110, taskmgr_tr("线程", "Thread"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 410, 110, taskmgr_tr("进程态", "P-State"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 494, 110, taskmgr_tr("线程态", "T-State"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 578, 110, taskmgr_tr("层级", "Level"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 642, 110, taskmgr_tr("线程", "Th"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 702, 110, taskmgr_tr("窗口", "Win"), COLOR_MUTED);
-    xapi_DrawSWText(g_window, 746, 110, taskmgr_tr("内存", "Memory"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 26, 110, (char *)"PID", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 72, 110, (char *)"TID", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 122, 110, taskmgr_tr("进程", "Process"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 266, 110, taskmgr_tr("线程", "Thread"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 410, 110, taskmgr_tr("进程态", "P-State"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 494, 110, taskmgr_tr("线程态", "T-State"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 578, 110, taskmgr_tr("层级", "Level"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 642, 110, taskmgr_tr("线程", "Th"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 702, 110, taskmgr_tr("窗口", "Win"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 746, 110, taskmgr_tr("内存", "Memory"), COLOR_MUTED);
     if (g_sort_mode == TASK_SORT_MEMORY_DESC || g_sort_mode == TASK_SORT_MEMORY_ASC)
-        xapi_DrawSWText(g_window, 796, 110,
+        xapi_DrawMonoTextTop(g_window, 796, 110,
                         g_sort_mode == TASK_SORT_MEMORY_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);
-    xapi_DrawSWText(g_window, 808, 110, (char *)"CPU%", COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 808, 110, (char *)"CPU%", COLOR_MUTED);
     if (g_sort_mode == TASK_SORT_CPU_DESC || g_sort_mode == TASK_SORT_CPU_ASC)
-        xapi_DrawSWText(g_window, 798, 110,
+        xapi_DrawMonoTextTop(g_window, 798, 110,
                         g_sort_mode == TASK_SORT_CPU_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);
     xapi_DrawLine(g_window, 18, 125, (UINT32)g_width - 18, 125, COLOR_LINE);
 
@@ -566,7 +567,7 @@ static void render()
         draw_task_row(row, g_scroll_top + row);
     }
 
-    xapi_DrawSWText(g_window, 20, (UINT32)g_height - 34, g_status, COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 20, (UINT32)g_height - 34, g_status, COLOR_MUTED);
     xapi_RefreshWindow(g_window);
     g_need_redraw = false;
 }

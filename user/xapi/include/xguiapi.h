@@ -13,6 +13,7 @@
 #pragma once
 
 #include "stdint.h"
+#include "xtext.h"
 #include "./liballoc/alloc.h"
 
 #ifdef __cplusplus
@@ -174,6 +175,23 @@ void xapi_DrawSWText(
 	WSTR 	str,
 	UINT32  color
 );
+
+// Signed client coordinates; all right/bottom edges are exclusive.
+typedef struct XTextRect
+{
+    INT32 x, y, width, height;
+} XTextRect;
+
+INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+INT64 xapi_GetTextPosition(const XTextStyle *style, const char *text, UINT32 byte_offset, INT32 *position_x);
+INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                     UINT32 color, const XTextRect *clip);
+INT64 xapi_DrawTextBaseline(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                           UINT32 color, const XTextRect *clip);
+void xapi_DrawTextTop(HDLE handle, INT32 x, INT32 y, WSTR text, UINT32 size, UINT32 color);
+void xapi_DrawMonoTextTop(HDLE handle, INT32 x, INT32 y, WSTR text, UINT32 color);
+void xapi_DrawTextInRect(HDLE handle, INT32 x, INT32 y, INT32 width, INT32 height, WSTR text,
+                        UINT32 size, UINT32 color);
 
 UINT64 xapi_CalcTextWidth(WSTR str, UINT32 size);
 
