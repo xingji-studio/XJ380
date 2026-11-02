@@ -7,3 +7,6 @@
 [submodule "user/xphoton"]
 	path = user/xphoton
 	url = https://github.com/xingji-studio/xPhoton.git
+[submodule "user/browser"]
+	path = user/browser
+	url = https://github.com/xingji-studio/xMuon.git
