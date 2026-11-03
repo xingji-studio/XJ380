@@ -22,6 +22,7 @@ class SettingsReadTests(unittest.TestCase):
     def test_readers_are_read_only_and_changes_still_require_consent(self):
         control = (ROOT / 'user/ctrlmenu/cm_graph.cpp').read_text()
         desktop = (ROOT / 'user/desktop/desktop.cpp').read_text()
+        actions = (ROOT / 'user/ctrlmenu/cm_settings.cpp').read_text()
         dock = (ROOT / 'user/dock/dock.cpp').read_text()
         language = (ROOT / 'user/include/xj380_i18n.h').read_text()
         declarations = control[control.index('enum CmJsonSettingType'):control.index('static void make_settings_path(')]
@@ -35,8 +36,13 @@ class SettingsReadTests(unittest.TestCase):
             'static void cm_settings_save_failed(', 'static int cm_json_ensure_setting(',
             'bool read_settings_dynamic_value(', 'static double cm_json_get_number(',
             'static bool cm_json_set_number(',
+            'bool read_settings_bool(', 'bool change_settings_bool(', 'bool change_settings_number(',
+            'void change_clock_offset_minutes(', 'void change_clock_hour_offset(',
         ]:
             helpers += function(control, marker) + '\n'
+        for marker in ['static void cm_set_wheel_reverse(', 'static int cm_clamp_device_number(',
+                       'static void cm_apply_device_settings(']:
+            helpers += function(actions, marker) + '\n'
         for marker in [
             'static void copy_cstr(', 'static void set_default_desktop_settings(',
             'static char *read_desktop_settings_file(', 'static bool load_legacy_desktop_settings(',
@@ -68,6 +74,7 @@ static std::map<std::string, std::string> files;
 struct Reader { std::string path; size_t position; };
 static std::map<int, Reader> descriptors;
 static int next_fd = 3, consent_requests, writes, deletions;
+static int clock_updates, device_updates, redraws;
 static bool grant_write, legacy_authorized = true, deny_json;
 static const char *json_path = "/users/test/settings.json";
 static const char *legacy_path = "/users/test/settings.dat";
@@ -128,6 +135,12 @@ static int mock_fstat(int fd, struct stat *info)
 [[maybe_unused]] static UINT64 xapi_DeleteFile(const char *)
 { ++deletions; return 0; }
 static void xapi_SendAppMessage(const char *, const char *) {}
+static void xapi_FlushTime() { ++clock_updates; }
+static void draw_background_body() { ++redraws; }
+static const unsigned SXAH_SET_MOUSE_WHEEL_REVERSE = 1, SXAH_SET_INPUT_SETTINGS = 2;
+static uint64_t enter_syscall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{ ++device_updates; return 0; }
+static const char *cm_device_input_value(const char *) { return "100"; }
 #define open mock_open
 #define read mock_read
 #define write mock_write
@@ -139,6 +152,7 @@ static void reset()
 {
     files.clear(); descriptors.clear();
     consent_requests = writes = deletions = 0;
+    clock_updates = device_updates = redraws = 0;
     grant_write = deny_json = false;
     legacy_authorized = true;
     g_json_settings_loaded = false;
@@ -169,6 +183,28 @@ int main()
     assert(cm_json_set_number("timezone", 7) && writes == 1 && cm_json_get_number("timezone", 8) == 7);
     assert(files[json_path].find("\"custom\":\"keep\"") != std::string::npos);
     assert(files[json_path].find("\"timezone\":7") != std::string::npos);
+
+    // Refusing a composite action asks once, leaves the document untouched,
+    // and never reaches the CS-protected runtime update after the failed save.
+    reset();
+    files[json_path] = "{\"timezone\":6,\"timezone_minutes\":360,\"wheel_reverse\":false}";
+    before = files;
+    change_clock_offset_minutes(30);
+    assert(consent_requests == 1 && files == before && !clock_updates && !redraws);
+    change_clock_hour_offset(1);
+    assert(consent_requests == 2 && files == before && !clock_updates && !redraws);
+    cm_set_wheel_reverse(true);
+    assert(consent_requests == 3 && files == before && !device_updates);
+    cm_apply_device_settings();
+    assert(consent_requests == 4 && files == before && !device_updates);
+    assert(!writes && descriptors.empty());
+    grant_write = true;
+    change_clock_offset_minutes(30);
+    assert(clock_updates == 1 && cm_json_get_number("timezone_minutes", 0) == 390);
+    cm_set_wheel_reverse(true);
+    assert(device_updates == 1 && read_settings_bool("wheel_reverse", false));
+    cm_apply_device_settings();
+    assert(device_updates == 2);
 
     reset();
     SettingsDataFileFormat legacy = {};

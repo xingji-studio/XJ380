@@ -1122,7 +1122,11 @@ static bool cm_json_save()
         return false;
     }
 
-    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return false;
+    if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        free(text);
+        return false;
+    }
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0)
     {
@@ -1195,15 +1199,18 @@ bool read_settings_bool(const char *name, bool default_value)
     return strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0;
 }
 
-void change_settings_bool(const char *name, bool value)
+bool change_settings_bool(const char *name, bool value)
 {
-    if (!cm_prepare_settings_write()) return;
+    if (!cm_prepare_settings_write()) return false;
     int index = cm_json_ensure_setting(name);
-    if (index < 0) return;
+    if (index < 0) return false;
     CmJsonSetting previous = g_json_settings[index];
     g_json_settings[index].type = CM_JSON_BOOL;
     g_json_settings[index].bool_value = value;
-    if (!cm_json_save()) { g_json_settings[index] = previous; cm_settings_save_failed(); }
+    if (cm_json_save()) return true;
+    g_json_settings[index] = previous;
+    cm_settings_save_failed();
+    return false;
 }
 
 static void cm_json_set_string(const char *name, const char *value)
@@ -1243,9 +1250,9 @@ static bool cm_json_set_number(const char *name, double value)
     return false;
 }
 
-void change_settings_number(const char *name, int value)
+bool change_settings_number(const char *name, int value)
 {
-    cm_json_set_number(name, value);
+    return cm_json_set_number(name, value);
 }
 
 void change_setting_apps(int id)
@@ -1308,8 +1315,8 @@ void change_clock_offset_minutes(int value)
     offset += value;
     while (offset < -12 * 60) offset += 24 * 60;
     while (offset >= 14 * 60) offset -= 24 * 60;
-    cm_json_set_number("timezone_minutes", offset);
-    cm_json_set_number("timezone", offset / 60);
+    if (!cm_json_set_number("timezone_minutes", offset)) return;
+    if (!cm_json_set_number("timezone", offset / 60)) return;
     xapi_FlushTime();
     draw_background_body();
 }
@@ -1319,7 +1326,7 @@ void change_clock_hour_offset(int value)
     int offset = (int)cm_json_get_number("timezone", 8);
     offset = (offset + value) % 24;
     if (offset < 0) offset += 24;
-    cm_json_set_number("timezone", offset);
+    if (!cm_json_set_number("timezone", offset)) return;
 
     xapi_FlushTime();
     draw_background_body();

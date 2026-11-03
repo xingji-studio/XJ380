@@ -73,6 +73,7 @@ inline UserInfo *task_effective_user() { return &test_user; }
 #define HDA_AUDIO_PERIODS 8U
 bool hda_audio_available();
 int hda_audio_start();
+void hda_audio_stop();
 int hda_audio_progress(uint64_t *);
 int hda_audio_refill(uint64_t, const int16_t *);
 void hda_audio_abort();

@@ -242,6 +242,114 @@ int main()
             self.compile_run(tmp, cpp, 'alarm-consent')
 
 
+    def test_desktop_widget_refusal_does_not_replace_unread_settings(self):
+        source = (ROOT / 'user/desktop/desktop.cpp').read_text()
+        declarations = source[source.index('enum DesktopWidgetFlags'):source.index('static int g_widget_area_x1')]
+        functions = '\n'.join(function(source, marker) for marker in (
+            'static void set_default_widget_settings(', 'static bool save_widget_settings(',
+            'static bool load_widget_settings(', 'static bool desktop_widgets_visible(',
+            'static void handle_widget_command(',
+        ))
+        program = r'''
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include "file_access.h"
+using UINT64 = uint64_t; using UINT32 = uint32_t;
+static char storage_path[256];
+static bool grant, fail_read, fail_write, g_needs_redraw;
+static unsigned requests, writes, notices;
+static int xj380_read_language() { return 0; }
+static const char *xj380_tr_lang(int, const char *, const char *en) { return en; }
+static void current_widget_settings_path(char *path, size_t size) { snprintf(path, size, "%s", storage_path); }
+static void xapi_SendAppMessage(const char *, const char *) { ++notices; }
+static int xj380_ensure_file_access(const char *path, uint64_t access)
+{
+    assert(!strcmp(path, storage_path) && access == (XFA_READ | XFA_WRITE | XFA_CREATE));
+    ++requests;
+    if (grant) return 0;
+    errno = EACCES;
+    return -1;
+}
+static int mock_open(const char *path, int flags, int mode = 0)
+{
+    if (!grant) { errno = EACCES; return -1; }
+    if (flags & O_WRONLY)
+    {
+        if (fail_write) { errno = EIO; return -1; }
+        ++writes;
+    }
+    return ::open(path, flags, mode);
+}
+static ssize_t mock_read(int fd, void *data, size_t size)
+{
+    if (fail_read) { errno = EIO; return -1; }
+    return ::read(fd, data, size);
+}
+#define open mock_open
+#define read mock_read
+''' + declarations + functions + r'''
+#undef open
+#undef read
+static DesktopWidgetSettings disk()
+{
+    DesktopWidgetSettings value = {};
+    int fd = open(storage_path, O_RDONLY);
+    assert(fd >= 0 && read(fd, &value, sizeof(value)) == sizeof(value));
+    close(fd);
+    return value;
+}
+int main()
+{
+    char directory[] = "/tmp/xj380-widget-permissions-XXXXXX";
+    assert(mkdtemp(directory));
+    snprintf(storage_path, sizeof(storage_path), "%s/widgets.dat", directory);
+    DesktopWidgetSettings original = {DESKTOP_WIDGET_MAGIC, DESKTOP_WIDGET_VERSION,
+                                     DESKTOP_WIDGET_NOTE, 2, "preserve this note"};
+    int fd = open(storage_path, O_CREAT | O_WRONLY | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, &original, sizeof(original)) == sizeof(original));
+    close(fd);
+    assert(!load_widget_settings());
+    auto stored = disk();
+    assert(!memcmp(&stored, &original, sizeof(stored)) && !writes && !requests);
+    auto displayed = g_widget_settings;
+    handle_widget_command(DESKTOP_CMD_NEXT_WIDGET_LAYOUT);
+    assert(requests == 1 && !writes && !g_needs_redraw && notices == 1);
+    assert(!memcmp(&displayed, &g_widget_settings, sizeof(displayed)));
+    grant = true;
+    handle_widget_command(DESKTOP_CMD_NEXT_WIDGET_LAYOUT);
+    stored = disk();
+    assert(requests == 2 && writes == 1 && stored.layout == 0 && g_needs_redraw);
+    assert(stored.enabled_flags == DESKTOP_WIDGET_NOTE && !strcmp(stored.note, original.note));
+    displayed = g_widget_settings;
+    fail_read = true;
+    handle_widget_command(DESKTOP_CMD_TOGGLE_WIDGETS);
+    assert(requests == 3 && writes == 1 && !memcmp(&displayed, &g_widget_settings, sizeof(displayed)));
+    fail_read = false; fail_write = true;
+    handle_widget_command(DESKTOP_CMD_TOGGLE_WIDGETS);
+    assert(requests == 4 && writes == 1 && !memcmp(&displayed, &g_widget_settings, sizeof(displayed)));
+    stored = disk();
+    assert(stored.enabled_flags == DESKTOP_WIDGET_NOTE && !strcmp(stored.note, original.note));
+    handle_widget_command(DESKTOP_CMD_REFRESH_WIDGETS);
+    assert(requests == 4 && writes == 1);
+    unlink(storage_path);
+    assert(load_widget_settings() && writes == 1);
+    assert(access(storage_path, F_OK) == -1); // Defaults remain in memory until an explicit edit.
+    rmdir(directory);
+    puts("Desktop widget refusal preserves unread data; explicit edits reload after a later grant");
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='xj380-widget-permissions-') as directory:
+            tmp = Path(directory)
+            (tmp / 'file_access.h').write_bytes((ROOT / 'include/user/file_access.h').read_bytes())
+            cpp = tmp / 'widgets.cpp'; cpp.write_text(program)
+            self.compile_run(tmp, cpp, 'widget-consent')
+
     def test_xapi_errno_and_global_settings_consent(self):
         source = (ROOT / 'user/xapi/xtuiapi.cpp').read_text()
         wrappers = function(source, 'extern "C" UINT64 xapi_RenameFile(')

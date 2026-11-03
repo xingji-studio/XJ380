@@ -4,7 +4,7 @@
 
 extern "C" int main(int argc, char **argv)
 {
-    const char *path = argc > 1 ? argv[1] : "/xmp3-test.mp3";
+    const char *path = argc > 1 ? argv[1] : "/xaudio-test.mp3";
     XMp3Handle decoder;
     XMp3Result result = xapi_Mp3DecoderOpenFile(path, &decoder);
     char message[160];

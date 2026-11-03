@@ -84,12 +84,12 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 | snippingtool | 当前用户桌面及截图文件 | 输出需要 NV；拒绝后提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
 | calendar、calc | 所属用户语言设置 | 读取免申请；文件缺失或解析失败时使用默认语言，计算和日历逻辑不依赖额外文件授权。 |
 | xjver、animation-demo、highlight-demo | 可选语言、共享图标/图片 | `/system/resources` 图片免申请；其他图片按真实路径申请。可选语言拒绝不终止文字/动画主功能。 |
-| audio-demo、mp3-decode | 音频设备和指定音频文件 | 音频文件按路径申请；全局设备设置按需申请 CS，普通流音量使用原服务接口。拒绝返回 EACCES，停止本次操作并显示错误。 |
+| audio-demo、mp3-decode | 音频设备和指定音频文件 | 音频文件直接通过播放器/解码器按路径申请读取，不先申请元数据权限。默认 MP3 均为 `/xaudio-test.mp3`。拒绝返回 EACCES 并判失败；audio-demo 仅对未安装的可选默认样本（ENOENT）显示 SKIP，指定文件缺失和其他错误均不算成功。全局设备设置按需申请 CS，普通流音量使用原服务接口。 |
 | browser、httpget、chat、nut | 共享图标、DNS 节点、CA 证书及包安装目录 | 共享图标和 `/etc` 中的 CA 证书免读取申请；其他 CA 路径和文件按实际类别检查。拒绝按原网络/TLS错误路径退出本次操作，不能退回不校验证书。新导航/命令可重试；nut 在下载前申请目标写入，拒绝取消安装。browser 当前只支持 HTTP/HTTPS，没有本地 file:// 打开功能。 |
 | busyterm | PTY、用户目录、BusyBox ELF 及其库 | 使用 SDK 申请 NV；拒绝时终端初始化/命令失败，不借助内核身份。fork/exec 子进程继承已获权限。 |
 | shell | 当前目录、命令文件、编辑/复制目标 | 每次明确提交命令可重试；SDK 统一检查列举、读写、创建和删除；编辑拒绝时不清空原缓冲。控制台启动器只对固定 shell ELF 有只读加载例外，不给任意文件授权。 |
 | fmanager | 目录、复制/移动/删除目标 | 目录访问拒绝保留原列表；递归复制/删除先预查授权，再执行；失败显示错误，不误报成功或剪切已完成。每次实际 I/O 仍由 VFS 重查。 |
-| ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 读取设置免申请；显示缺失项时仅使用内存默认值，不自动保存或删除旧设置。保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。网络写入拒绝显示错误并停止该操作。 |
+| ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 读取设置免申请；显示缺失项时仅使用内存默认值，不自动保存或删除旧设置。保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。输入设备或时区保存失败即停止后续运行时更新，一次拒绝不连续重复申请；内存单位切换仅在保存成功后更新。网络写入拒绝显示错误并停止该操作。 |
 | desktop、dock、login、launcher、elfrun、taskmgr、netcfg | 用户目录、图标、首选项、启动目标、运行状态 | 共享图标和背景免申请，其余路径由 SDK 按需申请；正常桌面链按已有规则继承登录身份。直接通过普通 XAPI 启动它们仍是 Visitor，拒绝对应数据时使用默认界面或显示错误；启动器电源操作按需申请 CS，拒绝保持界面并显示错误。 |
 | inmeth_pinyin、pinyin settings | 同一 `/apps/xingji-pinyin/` 中两个 ELF、输入法服务 | 两个 ELF 同应用目录；词库已编入程序，配置/学习使用原服务 API 的身份校验和错误返回，不能用 NV 绕过私有存储。 |
 | filedlg | 目录元数据、固定共享界面资源 | 仅由 xapi_FileDialog 启动的服务拥有浏览例外；关闭 SDK 自动申请，避免浏览时替调用者申请 CS/NV。结果路径不附带数据权限。 |
@@ -98,6 +98,8 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 | dyn-hello 与 Linux/POSIX 外部软件 | 外部 ELF、依赖、数据 | 外部二进制不链接原生 SDK，不能保证自行弹原生申请框；沿用父进程已获权限并由 VFS 检查，拒绝返回系统调用错误。此项不宣称完成所有第三方包的运行兼容验证。 |
 
 共享 TTF 字体由内核在启动时初始化，普通文字绘制无需应用重新读取字体；应用主动读取 `/system/resources/font/*` 也无需申请。已核对原生应用的图标、主题、背景、共享图片和静态配置路径，均使用统一 VFS 放行规则；共享资源的写入、创建和删除继续检查 W/NV。路径匹配保留原有不区分大小写的字面前缀规则；解析后的链接目标及 `..` 路径仍按最终位置检查。
+
+桌面小组件设置加载使用只读描述符，读取被拒绝或文件缺失时仅显示内存默认值，不创建或写回文件。明确切换小组件或布局时才重新申请读写权限，先重读此前不可访问的设置，再修改并保存，保留原便笺及其他字段；拒绝或保存失败时显示错误。audio-demo 播放长音频时按播放位置是否持续前进判断停滞，十秒内没有进展才判超时，不再把正常播放超过十秒误判为权限或播放失败。
 
 ## 开发接口与回归
 
@@ -120,6 +122,8 @@ SDK 覆盖原生 POSIX open/stat/目录与常用写入操作、XAPI 文件及图
 python3 -m unittest discover -s tests -p test_permissions.py
 python3 -m unittest discover -s tests -p test_settings_reads.py
 python3 -m unittest discover -s tests -p test_permission_clients.py
+python3 -m unittest discover -s tests -p test_audio_demo.py
+python3 -m unittest discover -s tests -p test_audio_player.py
 python3 -m unittest discover -s tests -p test_picturer.py
 python3 -m unittest discover -s tests -p test_xphoton.py
 python3 -m unittest discover -s tests -p test_fmanager_refresh.py
@@ -139,6 +143,9 @@ ninja -f build.ninja all
 
 ## 本次验证记录
 
+- 2026-11-03 补充核对：修复 audio-demo 拒绝被跳过、长音频误超时、控制中心拒绝后继续应用及桌面小组件默认值覆盖风险，统一 mp3-decode 默认样本路径。37 项相关主机回归及 `ninja all` 通过；播放器和解码器专项确认仅申请读取、拒绝不打开文件、错误码区分及后续重试。本轮未启动 QEMU，未新增实际弹窗或硬件音频交互验证。
+- 2026-11-03 后续音频实测完成普通登录、Visitor 启动及文件读取批准。使用 SDL dummy 隔离宿主故障后，整首 MP3 和同一会话再次启动 WAV 均正常完成，第二个进程重新等待文件批准。实际 SDL/PulseAudio 宿主回调仍会停顿，不能将此记录作为扬声器出声验证；详细证据和独立宿主探针见 [XAPI_AUDIO.md](XAPI_AUDIO.md)。
+- 2026-11-03 经授权重启 WSL/WSLg 后，真实 PulseAudio 的五分钟独立回调检测通过；默认 SDL/HDA 的整首 MP3、跳转、关闭和再次启动 WAV 均通过，两次文件授权和进程正常退出已验证。用户确认实际听到正常播放；详情及证据见 [XAPI_AUDIO.md](XAPI_AUDIO.md)。
 - 主机回归覆盖权限引擎、SDK、文件选择通道、进程启动、输入法、编辑器/画图/看图/文件管理器拒绝处理、安装服务授权边界，以及 XAPI 错误码和全局设置申请。
 - 隔离文件系统基线的 `ninja all` 通过；提交前又在合入 ext4 的当前工作区重新生成构建图并运行 `ninja all`，全部通过。创建路径及原生重命名授权测试也已通过。
 - QEMU 专用探针 42 项断言通过，末行为 `VISITOR_PROBE COMPLETE failures=0 mask=105`。另外实测了 demo 的 NV/SR 拒绝后重试、文件选择不授权、两个进程的 FIFO 弹窗和报告导出。

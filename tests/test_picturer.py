@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +41,7 @@ class PicturerTests(unittest.TestCase):
     def test_application_navigation_loading_and_message_queue(self):
         with tempfile.TemporaryDirectory(prefix="xj380-picturer-app-") as directory:
             tmp = Path(directory)
+            prepare_native_text_headers(tmp)
             for name in ("1.png", "2.JPG", "10.jpg", "bad.jpg", "照片.png", "notes.txt"):
                 (tmp / name).write_bytes(b"mock image")
             (tmp / "sub.png").mkdir()
@@ -67,6 +69,7 @@ using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
 using HDLE = uint64_t;
+#include "native_text_host_api.h"
 using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 struct XWINDOW { UINT32 width, height; char *title; unsigned char sets; };
 struct XCOLORA { unsigned char Red, Green, Blue, Alpha; };
@@ -100,7 +103,7 @@ inline int xj380_read_language() { return 0; }
 inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cast<char *>(en); }
 inline UINT64 xj380_read_setting_number(const char *, UINT64 fallback) { return fallback; }
 ''')
-            self.run_cpp(tmp, ROOT / "tests/picturer_app_harness.cpp", "app-test", (tmp,))
+            self.run_cpp(tmp, ROOT / "tests/picturer_app_harness.cpp", "app-test", (tmp, ROOT / "user/include"))
 
     def test_mouse_release_outside_client_and_closed_owner(self):
         text = (ROOT / "driver/ps2/mouse.cpp").read_text()

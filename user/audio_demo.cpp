@@ -3,7 +3,6 @@
 #include <xtuiapi.h>
 #include <stdio.h>
 #include <errno.h>
-#include <unistd.h>
 
 static bool check(bool condition, const char *name)
 {
@@ -11,6 +10,16 @@ static bool check(bool condition, const char *name)
     snprintf(text, sizeof(text), "XAudio: %s %s\n", condition ? "PASS" : "FAIL", name);
     xapi_OutputSerial(text);
     return condition;
+}
+
+static bool check_result(XAudioResult result, const char *name)
+{
+    if (result == 0) return check(true, name);
+    char text[256];
+    snprintf(text, sizeof(text), "XAudio: FAIL %s: %lld%s\n", name, result,
+             result == -EACCES ? " (permission denied)" : "");
+    xapi_OutputSerial(text);
+    return false;
 }
 
 static XAudioDesc description(unsigned rate, unsigned channels)
@@ -37,25 +46,57 @@ static bool write_all(XAudioHandle stream, const int16_t *pcm, unsigned channels
     return true;
 }
 
-static bool player_test(const char *path)
+static bool player_test(const char *path, bool optional = false)
 {
     XAudioPlayer p;
-    if (!check(xapi_AudioPlayerOpen(path, &p) == 0, path)) return false;
-    bool ok = check(xapi_AudioPlayerSetVolume(p, 32768) == 0, "player volume");
-    ok &= check(xapi_AudioPlayerPlay(p) == 0, "player start");
+    // Open requests only the read access needed for this path. An access()
+    // probe would also require metadata rights and could hide a refusal.
+    XAudioResult result = xapi_AudioPlayerOpen(path, &p);
+    if (optional && result == -ENOENT)
+    {
+        char text[256];
+        snprintf(text, sizeof(text), "XAudio: SKIP %s (sample not installed)\n", path);
+        xapi_OutputSerial(text);
+        return true;
+    }
+    if (!check_result(result, path)) return false;
+    bool ok = check_result(xapi_AudioPlayerSetVolume(p, 32768), "player volume");
+    if (ok) ok = check_result(xapi_AudioPlayerPlay(p), "player start");
     XAudioPlayerStatus status = {};
     status.size = sizeof(status);
     status.version = XAUDIO_ABI_VERSION;
     bool done = false;
-    for (unsigned i = 0; i < 1000; ++i)
+    XAudioU64 position = 0;
+    XAudioU64 reported = 0;
+    // Long MP3s have an unknown duration. Time out only if playback stalls,
+    // rather than treating every track longer than ten seconds as a failure.
+    for (unsigned idle = 0; ok && idle < 1000; ++idle)
     {
-        if (xapi_AudioPlayerQuery(p, &status) < 0 || status.state == XAUDIO_PLAYER_ERROR) break;
+        result = xapi_AudioPlayerQuery(p, &status);
+        if (result == 0 && status.state == XAUDIO_PLAYER_ERROR) result = status.error ? status.error : -EIO;
+        if (result < 0)
+        {
+            ok = check_result(result, "player query");
+            break;
+        }
         if (status.state == XAUDIO_PLAYER_COMPLETED) { done = true; break; }
+        if (status.position_ns > position)
+        {
+            position = status.position_ns;
+            idle = 0;
+        }
+        if (status.position_ns - reported >= 5000000000ULL)
+        {
+            char text[160];
+            snprintf(text, sizeof(text), "XAudio: playing %llu ms\n", status.position_ns / 1000000ULL);
+            xapi_OutputSerial(text);
+            reported = status.position_ns;
+        }
         xapi_Sleep(10);
     }
     ok &= check(done && status.position_ns > 0, "player hardware completion");
-    ok &= check(xapi_AudioPlayerSeek(p, 0) == 0, "player seek");
-    ok &= check(xapi_AudioPlayerClose(p) == 0, "player join/close");
+    if (ok) ok = check_result(xapi_AudioPlayerSeek(p, 0), "player seek");
+    ok &= check_result(xapi_AudioPlayerClose(p), "player join/close");
     return ok;
 }
 
@@ -64,8 +105,12 @@ extern "C" int main(int argc, char **argv)
     xapi_OutputSerial((char *)"XAudio: smoke begin\n");
     XAudioHandle a = 0, b = 0;
     XAudioDesc da = description(48000, 2), db = description(44100, 1);
-    if (!check(xapi_AudioOpen(&da, &a) == 0, "open stereo") ||
-        !check(xapi_AudioOpen(&db, &b) == 0, "open concurrent mono")) return 1;
+    if (!check_result(xapi_AudioOpen(&da, &a), "open stereo")) return 1;
+    if (!check_result(xapi_AudioOpen(&db, &b), "open concurrent mono"))
+    {
+        check_result(xapi_AudioClose(a), "close stereo");
+        return 1;
+    }
     int16_t stereo[512], mono[256];
     bool ok = true;
     for (unsigned block = 0; block < 32; ++block)
@@ -92,12 +137,13 @@ extern "C" int main(int argc, char **argv)
     status.size = sizeof(status); status.version = 1;
     ok &= check(xapi_AudioQuery(a, &status) == 0 && status.played_frames == 8192 && !status.pending_frames,
                 "hardware frame accounting");
-    ok &= check(xapi_AudioClose(a) == 0 && xapi_AudioClose(b) == 0, "close streams");
+    ok &= check_result(xapi_AudioClose(a), "close stereo");
+    ok &= check_result(xapi_AudioClose(b), "close mono");
     if (argc > 1) ok &= player_test(argv[1]);
     else
     {
-        if (access("/xaudio-test.wav", R_OK) == 0) ok &= player_test("/xaudio-test.wav");
-        if (access("/xaudio-test.mp3", R_OK) == 0) ok &= player_test("/xaudio-test.mp3");
+        ok &= player_test("/xaudio-test.wav", true);
+        ok &= player_test("/xaudio-test.mp3", true);
     }
     xapi_OutputSerial((char *)(ok ? "XAudio: ALL PASS\n" : "XAudio: FAILED\n"));
     return ok ? 0 : 1;

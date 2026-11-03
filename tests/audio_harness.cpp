@@ -12,15 +12,19 @@ static std::atomic<uint64_t> clock_ns{1};
 bool bad_copy;
 void (*copy_hook)();
 static bool signal_pending;
+static unsigned dma_starts, dma_stops, dma_aborts;
+static uint64_t dma_completed;
+static int dma_error, start_error;
 tcb_t get_current_task() { return &task; }
 uint64_t nanoTime() { return clock_ns.load(); }
 void scheduler_sleep_ns(uint64_t n) { assert(!spin_depth); clock_ns += n; std::this_thread::yield(); }
 bool signals_pending_quick(tcb_t) { return signal_pending; }
 bool hda_audio_available() { return true; }
-int hda_audio_start() { return 0; }
-int hda_audio_progress(uint64_t *n) { *n = 0; return 0; }
+int hda_audio_start() { assert(!spin_depth); ++dma_starts; dma_completed = 0; return start_error; }
+void hda_audio_stop() { assert(!spin_depth); ++dma_stops; }
+int hda_audio_progress(uint64_t *n) { *n = dma_completed; return dma_error; }
 int hda_audio_refill(uint64_t, const int16_t *) { assert(!spin_depth); return 0; }
-void hda_audio_abort() { assert(!spin_depth); }
+void hda_audio_abort() { assert(!spin_depth); ++dma_aborts; }
 
 static XAudioHandle open(uint32_t rate = 48000, uint32_t channels = 2)
 {
@@ -128,5 +132,83 @@ int main()
     auto failed = open(); fail_backend();
     assert(query(failed).state == XAUDIO_ERROR);
     assert(audio_syscall(XAUDIO_OP_WRITE, failed, (uint64_t)pcm, 1, 0) == -EIO);
+    audio_process_exit(&owner);
+
+    // Boot, stopped streams and a long permission dialog must never run DMA
+    // or turn an otherwise healthy device into a permanent -EIO.
+    Backend backend = {};
+    clock_ns += 35000000000ULL;
+    service_backend(backend);
+    assert(!dma_starts && !backend.running);
+    auto first = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, first, (uint64_t)pcm, 13, 0) == 13);
+    service_backend(backend);
+    assert(!dma_starts); // Queued but not started by the application.
+    control(first, XAUDIO_DRAIN);
+    service_backend(backend);
+    assert(dma_starts == 1 && backend.running);
+    // A receipt stays live for the entire eight-period hardware ring.
+    for (dma_completed = 1; dma_completed <= HDA_AUDIO_PERIODS; ++dma_completed)
+    {
+        service_backend(backend);
+        assert(backend.running && query(first).played_frames == 0);
+    }
+    service_backend(backend);
+    assert(query(first).played_frames == 13 && query(first).events & XAUDIO_DRAINED);
+    service_backend(backend);
+    assert(!backend.running && dma_stops == 1);
+    clock_ns += 60000000000ULL;
+    service_backend(backend);
+    assert(!backend.running && dma_starts == 1);
+
+    auto second = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, second, (uint64_t)pcm, 13, 0) == 13);
+    control(second, XAUDIO_START);
+    service_backend(backend);
+    assert(dma_starts == 2 && backend.running);
+    dma_error = -EIO;
+    service_backend(backend);
+    assert(!backend.running && query(second).state == XAUDIO_ERROR && backend_state == 0);
+    assert(audio_syscall(XAUDIO_OP_WRITE, second, (uint64_t)pcm, 1, 0) == -EIO);
+    unsigned aborted = dma_aborts;
+    service_backend(backend);
+    assert(dma_starts == 2 && dma_aborts == aborted); // Never replay a failed stream.
+    dma_error = 0;
+    auto retry = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, retry, (uint64_t)pcm, 13, 0) == 13);
+    control(retry, XAUDIO_START);
+    service_backend(backend);
+    assert(dma_starts == 3 && backend.running && query(retry).state == XAUDIO_RUNNING);
+    // A real active-playback deadline is still fatal to its handles.
+    dma_completed = HDA_AUDIO_PERIODS;
+    service_backend(backend);
+    assert(!backend.running && query(retry).state == XAUDIO_ERROR);
+    // The legacy sound interface may own the controller before XAudio's
+    // first start. A refused start must not stop that owner's active DMA.
+    auto busy_device = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, busy_device, (uint64_t)pcm, 13, 0) == 13);
+    control(busy_device, XAUDIO_START);
+    start_error = -EBUSY;
+    aborted = dma_aborts;
+    unsigned stopped = dma_stops;
+    service_backend(backend);
+    assert(!backend.running && query(busy_device).state == XAUDIO_ERROR && backend_state == 0);
+    assert(dma_aborts == aborted && dma_stops == stopped);
+    auto cannot_start = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, cannot_start, (uint64_t)pcm, 13, 0) == 13);
+    control(cannot_start, XAUDIO_START);
+    start_error = -EIO;
+    service_backend(backend);
+    assert(!backend.running && query(cannot_start).state == XAUDIO_ERROR && backend_state == 0);
+    assert(dma_aborts == aborted && dma_stops == stopped);
+    start_error = 0;
+    auto after_start_failure = open();
+    assert(audio_syscall(XAUDIO_OP_WRITE, after_start_failure, (uint64_t)pcm, 13, 0) == 13);
+    control(after_start_failure, XAUDIO_START);
+    service_backend(backend);
+    assert(backend.running && query(after_start_failure).state == XAUDIO_RUNNING);
+    audio_process_exit(&owner);
+    service_backend(backend);
+    assert(!backend.running);
     std::puts("XAudio core: PASS");
 }

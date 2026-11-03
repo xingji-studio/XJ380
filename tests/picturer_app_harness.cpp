@@ -4,6 +4,7 @@
 #include <string>
 #include <thread>
 #include "../user/picturer/picturer.cpp"
+#include "native_text_host_adapter.h"
 
 struct StopViewer {};
 static bool mock_permission_denied;

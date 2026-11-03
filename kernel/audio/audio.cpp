@@ -68,14 +68,20 @@ static void finish(State &s)
     }
 }
 
-static void fail_backend()
+static void fail_streams()
 {
-    hda_audio_abort();
-    __atomic_store_n(&backend_state, -EIO, __ATOMIC_RELEASE);
     spin_lock(&lock);
     for (Stream &stream : streams)
         if (stream.s.id) stream.s.state = XAUDIO_ERROR;
     spin_unlock(&lock);
+}
+
+static void fail_backend()
+{
+    hda_audio_abort();
+    // A lost DMA deadline invalidates these handles, not the device for the
+    // rest of the boot. A new stream can start a fresh, zero-filled DMA ring.
+    fail_streams();
 }
 
 static void render(unsigned slot)
@@ -122,6 +128,7 @@ static void render(unsigned slot)
                 }
             }
             spin_unlock(&lock);
+            if (!n) break;
             // Interpolation and gain/mixing run with interrupts and scheduling available.
             for (unsigned j = 0; j < n; ++j)
             {
@@ -157,42 +164,94 @@ static void complete(unsigned slot)
     spin_unlock(&lock);
 }
 
-static void worker(void *)
+struct Backend
 {
-    int result = hda_audio_start();
-    __atomic_store_n(&backend_state, result, __ATOMIC_RELEASE);
-    if (result)
+    bool running;
+    uint64_t completed, last_progress;
+};
+
+static bool playback_pending()
+{
+    bool pending = false;
+    spin_lock(&lock);
+    for (Stream &stream : streams)
     {
-        write_serial_fmt("audio: HDA start failed: %d\n", result);
+        State &s = stream.s;
+        if (s.id && s.directory != s.owner->pagedir) s = {};
+        if (s.id && s.state != XAUDIO_ERROR &&
+            (s.inflight || (s.count && (s.state == XAUDIO_RUNNING || s.state == XAUDIO_DRAINING))))
+            pending = true;
+    }
+    spin_unlock(&lock);
+    return pending;
+}
+
+static void service_backend(Backend &backend)
+{
+    if (!playback_pending())
+    {
+        if (backend.running)
+        {
+            // Every live receipt has retired. Stop before an idle GUI, file
+            // picker or permission dialog can turn silence into a DMA fault.
+            hda_audio_stop();
+            backend = {};
+        }
         return;
     }
-    write_serial_string("audio: shared HDA output ready (48000 Hz, 8 x 1024 frames)\n");
-    uint64_t done = 0, last_progress = nanoTime();
-    for (;;)
+    if (!backend.running)
     {
-        uint64_t now = 0;
-        if (hda_audio_progress(&now) < 0 || now >= done + HDA_AUDIO_PERIODS ||
-            nanoTime() - last_progress > 160000000ULL)
+        memset(receipts, 0, sizeof(receipts));
+        int result = hda_audio_start();
+        if (result)
         {
-            write_serial_fmt("audio: DMA progress stalled/lost (completed=%llu previous=%llu)\n",
-                             (unsigned long long)now, (unsigned long long)done);
-            fail_backend();
+            write_serial_fmt("audio: HDA start failed: %d\n", result);
+            // A busy device still belongs to its previous user. The driver
+            // handles its own failed initialization; do not abort unowned DMA.
+            fail_streams();
             return;
         }
-        while (now != done)
+        backend = {true, 0, nanoTime()};
+        write_serial_string("audio: shared HDA output started (48000 Hz, 8 x 1024 frames)\n");
+    }
+    uint64_t now = 0;
+    int progress = hda_audio_progress(&now);
+    uint64_t elapsed = nanoTime() - backend.last_progress;
+    if (progress < 0 || now >= backend.completed + HDA_AUDIO_PERIODS)
+    {
+        write_serial_fmt("audio: DMA progress stalled/lost (completed=%llu previous=%llu result=%d elapsed_ns=%llu)\n",
+                         (unsigned long long)now, (unsigned long long)backend.completed, progress,
+                         (unsigned long long)elapsed);
+        fail_backend();
+        backend = {};
+        return;
+    }
+    while (now != backend.completed)
+    {
+        unsigned slot = backend.completed % HDA_AUDIO_PERIODS;
+        complete(slot);
+        render(slot);
+        if (hda_audio_refill(backend.completed + 1, output) < 0)
         {
-            unsigned slot = done % HDA_AUDIO_PERIODS;
-            complete(slot);
-            render(slot);
-            if (hda_audio_refill(done + 1, output) < 0)
-            {
-                write_serial_string("audio: DMA refill deadline missed\n");
-                fail_backend();
-                return;
-            }
-            ++done;
-            last_progress = nanoTime();
+            write_serial_string("audio: DMA refill deadline missed\n");
+            fail_backend();
+            backend = {};
+            return;
         }
+        ++backend.completed;
+        backend.last_progress = nanoTime();
+    }
+}
+
+static void worker(void *)
+{
+    Backend backend = {};
+    // Open may allocate a software stream without starting hardware. DMA is
+    // needed only for queued playback or receipts still in flight.
+    __atomic_store_n(&backend_state, 0, __ATOMIC_RELEASE);
+    for (;;)
+    {
+        service_backend(backend);
         scheduler_sleep_ns(1000000);
     }
 }

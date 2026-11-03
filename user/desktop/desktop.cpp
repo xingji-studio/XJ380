@@ -1,5 +1,7 @@
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xpermissions.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <krlibc.h>
 #include <unistd.h>
@@ -399,33 +401,50 @@ static void set_default_widget_settings(DesktopWidgetSettings *settings)
                          "Welcome to XJ380\nRight-click the desktop to change widget layout."));
 }
 
-static void save_widget_settings()
+static bool save_widget_settings()
 {
     char path[256];
     current_widget_settings_path(path, sizeof(path));
-    xapi_CreateFile(path);
-    xapi_WriteFile(path, (char *)&g_widget_settings, sizeof(g_widget_settings), 0);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t position = 0;
+    while (position < sizeof(g_widget_settings))
+    {
+        ssize_t wrote = write(fd, (char *)&g_widget_settings + position, sizeof(g_widget_settings) - position);
+        if (wrote <= 0)
+        {
+            close(fd);
+            return false;
+        }
+        position += (size_t)wrote;
+    }
+    return close(fd) == 0;
 }
 
-static void load_widget_settings()
+static bool load_widget_settings()
 {
     set_default_widget_settings(&g_widget_settings);
 
     char path[256];
     current_widget_settings_path(path, sizeof(path));
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL || file->buffer == NULL)
-    {
-        if (file != NULL) xapi_CloseFile(file);
-        save_widget_settings();
-        return;
-    }
+    int fd = open(path, O_RDONLY);
+    // A refused read must never trigger creation or overwrite unread data.
+    if (fd < 0) return errno == ENOENT;
 
-    DesktopWidgetSettings loaded;
-    memset(&loaded, 0, sizeof(loaded));
-    size_t copy_size = file->length < sizeof(loaded) ? (size_t)file->length : sizeof(loaded);
-    if (copy_size > 0) memcpy(&loaded, file->buffer, copy_size);
-    xapi_CloseFile(file);
+    DesktopWidgetSettings loaded = {};
+    size_t copy_size = 0;
+    while (copy_size < sizeof(loaded))
+    {
+        ssize_t got = read(fd, (char *)&loaded + copy_size, sizeof(loaded) - copy_size);
+        if (got < 0)
+        {
+            close(fd);
+            return false;
+        }
+        if (got == 0) break;
+        copy_size += (size_t)got;
+    }
+    if (close(fd) != 0) return false;
 
     if (copy_size >= 16 && loaded.magic == DESKTOP_WIDGET_MAGIC)
     {
@@ -436,6 +455,7 @@ static void load_widget_settings()
             g_widget_settings.layout = 0;
         }
     }
+    return true;
 }
 
 static bool draw_background_image(const char *path)
@@ -1207,6 +1227,22 @@ static bool open_widget_app_at(int x, int y)
 
 static void handle_widget_command(UINT64 command)
 {
+    DesktopWidgetSettings previous = g_widget_settings;
+    if (command == DESKTOP_CMD_TOGGLE_WIDGETS || command == DESKTOP_CMD_NEXT_WIDGET_LAYOUT)
+    {
+        char path[256];
+        current_widget_settings_path(path, sizeof(path));
+        // Retry only for an explicit edit, and reload data hidden by an earlier
+        // refusal before changing it. Startup defaults remain display-only.
+        if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0 || !load_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop",
+                                "无法访问小组件设置，修改未保存 / Cannot access widget settings; changes were not saved");
+            return;
+        }
+    }
+    previous = g_widget_settings;
     if (command == DESKTOP_CMD_TOGGLE_WIDGETS)
     {
         if (desktop_widgets_visible())
@@ -1217,13 +1253,21 @@ static void handle_widget_command(UINT64 command)
         {
             g_widget_settings.enabled_flags = DESKTOP_WIDGET_ALL;
         }
-        save_widget_settings();
+        if (!save_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+        }
         g_needs_redraw = true;
     }
     else if (command == DESKTOP_CMD_NEXT_WIDGET_LAYOUT)
     {
         g_widget_settings.layout = (g_widget_settings.layout + 1) % 3;
-        save_widget_settings();
+        if (!save_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+        }
         g_needs_redraw = true;
     }
     else if (command == DESKTOP_CMD_REFRESH_WIDGETS)

@@ -238,22 +238,33 @@ static void worker(void *context)
         acquire(&p->busy);
         if (p->state == XAUDIO_PLAYER_PLAYING)
         {
-            if (p->offset == p->frames)
+            // AudioWrite accepts at most 256 frames. Fill the available queue
+            // before yielding; one partial write per scheduler wake cannot
+            // sustain 44.1/48 kHz when wakeups are coarser than a few ms.
+            for (unsigned packet = 0; packet < 32 && !p->error; ++packet)
             {
-                p->frames = decode(p);
-                p->offset = 0;
-                if (!p->frames && !p->error)
+                if (p->offset == p->frames)
                 {
-                    p->error = (int)xapi_AudioControl(p->stream, XAUDIO_DRAIN);
-                    p->state = XAUDIO_PLAYER_DRAINING;
+                    p->frames = decode(p);
+                    p->offset = 0;
+                    if (!p->frames && !p->error)
+                    {
+                        p->error = (int)xapi_AudioControl(p->stream, XAUDIO_DRAIN);
+                        p->state = XAUDIO_PLAYER_DRAINING;
+                        break;
+                    }
                 }
-            }
-            if (p->offset < p->frames && !p->error)
-            {
-                XAudioResult n = xapi_AudioWrite(p->stream, p->pcm + p->offset * p->channels,
-                                               p->frames - p->offset, 0);
-                if (n > 0) p->offset += (unsigned)n;
-                else if (n != -EAGAIN) p->error = n < 0 ? (int)n : -EIO;
+                if (p->offset < p->frames && !p->error)
+                {
+                    XAudioResult n = xapi_AudioWrite(p->stream, p->pcm + p->offset * p->channels,
+                                                   p->frames - p->offset, 0);
+                    if (n > 0) p->offset += (unsigned)n;
+                    else
+                    {
+                        if (n != -EAGAIN) p->error = n < 0 ? (int)n : -EIO;
+                        break;
+                    }
+                }
             }
         }
         else if (p->state == XAUDIO_PLAYER_DRAINING)
@@ -310,6 +321,7 @@ extern "C" XAudioResult xapi_AudioPlayerOpen(const char *path, XAudioPlayer *id)
     desc.format = XAUDIO_S16_LE;
     desc.channels = p->channels;
     desc.sample_rate = p->rate;
+    desc.buffer_frames = XAUDIO_MAX_BUFFER_FRAMES;
     XAudioResult result = xapi_AudioOpen(&desc, &p->stream);
     if (result < 0) { destroy(p); return result; }
     p->stack = mmap(NULL, stack_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

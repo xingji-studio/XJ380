@@ -27,7 +27,8 @@ class AudioPlayerTests(unittest.TestCase):
                             "-o", str(mp3)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             binary = tmp / "player-test"
             subprocess.run(["g++", "-std=c++17", "-pthread", "-fsanitize=address,undefined", "-g",
-                            str(ROOT / "tests/audio_player_harness.cpp"), str(decoder), str(mp3), "-o", str(binary)], check=True)
+                            str(ROOT / "tests/audio_player_harness.cpp"), str(decoder), str(mp3),
+                            "-Wl,--wrap=usleep", "-o", str(binary)], check=True)
             good = tmp / "sound.wav"
             bad = tmp / "bad.wav"
             bad.write_bytes(b"RIFF\xff\xff\xff\xffWAVE" + bytes(20))

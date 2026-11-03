@@ -1,5 +1,7 @@
 #include "../user/xapi/include/xaudio_player.h"
+#include "../user/xapi/include/file_access.h"
 #include <cassert>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -13,18 +15,42 @@ static XAudioDesc description;
 static uint64_t stream_id, accepted, peak, total;
 static uint32_t state, volume;
 static bool drained;
-static bool permission_denied;
-extern "C" long long xapi_RequestFileAccess(const char *, unsigned long long) { return permission_denied ? 8 : 0; }
+static long long access_result;
+static unsigned file_opens;
+static thread_local bool player_worker;
+static thread_local unsigned packets;
+static std::atomic<unsigned> maximum_packets;
+extern "C" int __real_usleep(useconds_t);
+extern "C" int __wrap_usleep(useconds_t delay)
+{
+    if (player_worker)
+    {
+        unsigned old = maximum_packets.load();
+        while (packets > old && !maximum_packets.compare_exchange_weak(old, packets)) {}
+        packets = 0;
+        // Model a coarse scheduler wake. One partial write per wake would
+        // starve the stream; batching must sustain playback without busy-waiting.
+        return __real_usleep(20000);
+    }
+    return __real_usleep(delay);
+}
+extern "C" long long xapi_RequestFileAccess(const char *, unsigned long long access)
+{
+    assert(access == XFA_READ); // Reading a system track must not also request SV/metadata.
+    return access_result;
+}
 extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned long long a,
     unsigned long long b, unsigned long long c, unsigned long long d, unsigned long long e, unsigned long long f)
 {
+    if (number == 2) ++file_opens; // SYS_OPEN; no file I/O before consent.
     long result = syscall(number, a, b, c, d, e, f);
     return result < 0 ? (unsigned long long)-errno : (unsigned long long)result;
 }
 extern "C" long long xapi_audio_spawn(void *, void (*entry)(void *), void *p, int *tid)
 {
     __atomic_store_n(tid, 123, __ATOMIC_RELEASE);
-    std::thread([=] { entry(p); __atomic_store_n(tid, 0, __ATOMIC_RELEASE); }).detach();
+    std::thread([=] { player_worker = true; entry(p); player_worker = false;
+                     __atomic_store_n(tid, 0, __ATOMIC_RELEASE); }).detach();
     return 123;
 }
 extern "C" XAudioResult xapi_AudioOpen(const XAudioDesc *d, XAudioHandle *id)
@@ -46,6 +72,7 @@ extern "C" XAudioResult xapi_AudioWrite(XAudioHandle id, const void *data, XAudi
         if (amplitude > peak) peak = amplitude;
     }
     accepted += n; total += n;
+    ++packets;
     return n;
 }
 extern "C" XAudioResult xapi_AudioControl(XAudioHandle, XAudioU32 command)
@@ -77,9 +104,15 @@ int main(int argc, char **argv)
 {
     assert(argc == 3);
     XAudioPlayer player;
-    permission_denied = true;
-    assert(xapi_AudioPlayerOpen(argv[1], &player) == -EACCES);
-    permission_denied = false;
+    const long long denied_results[] = {8, 2, -EACCES};
+    for (long long denied : denied_results)
+    {
+        access_result = denied;
+        assert(xapi_AudioPlayerOpen(argv[1], &player) == -EACCES && !file_opens && !stream_id);
+    }
+    access_result = -ENOENT;
+    assert(xapi_AudioPlayerOpen(argv[1], &player) == -ENOENT && !file_opens && !stream_id);
+    access_result = 0;
     assert(xapi_AudioPlayerOpen(argv[2], &player) < 0); // Malformed WAV is rejected before opening a stream.
     assert(xapi_AudioPlayerOpen(argv[1], &player) == 0);
     XAudioPlayerStatus status{}; status.size = sizeof(status); status.version = 1;
@@ -95,6 +128,7 @@ int main(int argc, char **argv)
         usleep(1000);
     }
     assert(done && accepted == 11025 && peak > 5000 && status.position_ns == 250000000);
+    assert(maximum_packets > 1);
     assert(xapi_AudioPlayerSeek(player, 500000000) == -EINVAL);
     assert(xapi_AudioPlayerSeek(player, 100000000) == 0);
     assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.position_ns == 100000000);

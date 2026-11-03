@@ -775,7 +775,7 @@ void draw_setting(bool sidebar)
 
 static void cm_set_wheel_reverse(bool enabled)
 {
-    change_settings_bool("wheel_reverse", enabled);
+    if (!change_settings_bool("wheel_reverse", enabled)) return;
     enter_syscall(SXAH_SET_MOUSE_WHEEL_REVERSE, enabled ? 1 : 0, 0, 0, 0, 0, 0);
 }
 
@@ -813,12 +813,12 @@ static void cm_apply_device_settings()
                                              XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS, XJ380_MOUSE_DOUBLE_CLICK_MIN_MS,
                                              XJ380_MOUSE_DOUBLE_CLICK_MAX_MS);
 
-    change_settings_number("keyboard_layout", layout);
-    change_settings_number("keyboard_repeat_rate", repeat_rate);
-    change_settings_number("keyboard_repeat_delay", repeat_delay);
-    change_settings_number("keyboard_long_press", long_press);
-    change_settings_number("mouse_pointer_speed", pointer_speed);
-    change_settings_number("mouse_double_click", double_click);
+    if (!change_settings_number("keyboard_layout", layout) ||
+        !change_settings_number("keyboard_repeat_rate", repeat_rate) ||
+        !change_settings_number("keyboard_repeat_delay", repeat_delay) ||
+        !change_settings_number("keyboard_long_press", long_press) ||
+        !change_settings_number("mouse_pointer_speed", pointer_speed) ||
+        !change_settings_number("mouse_double_click", double_click)) return;
     enter_syscall(SXAH_SET_INPUT_SETTINGS, layout, repeat_rate, repeat_delay, long_press, pointer_speed,
                   double_click);
 }
@@ -862,8 +862,8 @@ static void cm_run_action(char *action)
     if (action == NULL) return;
     if (strcmp(action, "toggle_memory_unit") == 0)
     {
-        about_memory_show_mb = !read_settings_bool("memory_mb", about_memory_show_mb);
-        change_settings_bool("memory_mb", about_memory_show_mb);
+        bool value = !read_settings_bool("memory_mb", about_memory_show_mb);
+        if (change_settings_bool("memory_mb", value)) about_memory_show_mb = value;
     }
     else if (strcmp(action, "edit_background") == 0)
     {
@@ -909,8 +909,7 @@ static void cm_run_action(char *action)
     {
         char value[32];
         read_settings_dynamic_value("keyboard_layout", value, sizeof(value));
-        change_settings_number("keyboard_layout", atoi(value) == 1 ? 0 : 1);
-        cm_apply_device_settings();
+        if (change_settings_number("keyboard_layout", atoi(value) == 1 ? 0 : 1)) cm_apply_device_settings();
     }
     else if (strcmp(action, "apply_keyboard_repeat_rate") == 0 ||
              strcmp(action, "apply_keyboard_repeat_delay") == 0 ||
@@ -996,8 +995,7 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
         if (strcmp(name, "wheel_reverse") == 0) cm_set_wheel_reverse(value);
         else
         {
-            change_settings_bool(name, value);
-            if (strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
+            if (change_settings_bool(name, value) && strcmp(name, "memory_mb") == 0) about_memory_show_mb = value;
         }
         draw_background_body();
         return true;
