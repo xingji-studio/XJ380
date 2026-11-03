@@ -12,13 +12,13 @@
 
 SHEET *permission_ct_sheet_img;
 static uint64_t displayed_token;
-static int panel_x, panel_y, panel_w, button_y;
+static int panel_x, panel_y, panel_w, button_y, button_height;
 static bool armed;
 static int pressed_button;
 extern mouse_dec ms_dec;
 extern SHEET *mouse_ct_sheet_img;
 static int dialog_language;
-static constexpr int kTextSize = 9, kRowHeight = 20;
+static int text_size = 14, row_height = 30;
 
 static const char *tr(const char *zh, const char *en)
 {
@@ -117,7 +117,7 @@ static void sanitize(char *out, size_t capacity, const char *value)
     out[used] = 0;
 }
 
-static size_t fitting_prefix(const char *value, int width)
+static size_t fitting_prefix(const char *value, int width, int size)
 {
     uint16_t boundaries[512];
     size_t count = 1, bytes = 0;
@@ -134,18 +134,21 @@ static size_t fitting_prefix(const char *value, int width)
         size_t middle = (low + high) / 2;
         memcpy(candidate, value, boundaries[middle]);
         candidate[boundaries[middle]] = 0;
-        if (text_advance(candidate, kTextSize) <= width) low = middle;
+        if (text_advance(candidate, size) <= width) low = middle;
         else high = middle;
     }
     return boundaries[low];
 }
 
-static void text(int x, int y, const char *value, int width = 0, bool center = false, bool tail = false)
+static void text(int x, int y, const char *value, int width = 0, bool center = false, bool tail = false,
+                 int size = 0, int height = 0)
 {
     char safe[512], fitted[512];
     sanitize(safe, sizeof(safe), value);
+    if (!size) size = text_size;
+    if (!height) height = row_height;
     if (!width) width = panel_x + panel_w - 20 - x;
-    if (text_advance(safe, kTextSize) > width)
+    if (text_advance(safe, size) > width)
     {
         if (tail)
         {
@@ -154,18 +157,18 @@ static void text(int x, int y, const char *value, int width = 0, bool center = f
             {
                 suffix += ime_utf8_scalar_bytes(suffix, strlen(suffix));
                 snprintf(fitted, sizeof(fitted), "...%s", suffix);
-            } while (*suffix && text_advance(fitted, kTextSize) > width);
+            } while (*suffix && text_advance(fitted, size) > width);
         }
         else
         {
-            size_t bytes = fitting_prefix(safe, width - text_advance("...", kTextSize));
+            size_t bytes = fitting_prefix(safe, width - text_advance("...", size), size);
             memcpy(fitted, safe, bytes);
             memcpy(fitted + bytes, "...", 4);
         }
     }
     else strcpy(fitted, safe);
     text_draw_in_rect(permission_ct_sheet_img, fitted, {235, 240, 248, 255},
-                      x, y, width, kRowHeight, kTextSize, false, center);
+                      x, y, width, height, size, false, center);
 }
 
 static void path_text(int y, const char *label, const char *path)
@@ -174,11 +177,11 @@ static void path_text(int y, const char *label, const char *path)
     snprintf(value, sizeof(value), "%s %s", label, path);
     sanitize(safe, sizeof(safe), value);
     int width = panel_w - 40;
-    size_t bytes = fitting_prefix(safe, width);
+    size_t bytes = fitting_prefix(safe, width, text_size);
     memcpy(first, safe, bytes);
     first[bytes] = 0;
     text(panel_x + 20, y, first);
-    if (safe[bytes]) text(panel_x + 20, y + kRowHeight, safe + bytes, width, false, true);
+    if (safe[bytes]) text(panel_x + 20, y + row_height, safe + bytes, width, false, true);
 }
 
 void graphics_permissions_initialize()
@@ -203,29 +206,42 @@ void graphics_permissions_poll()
     if (pending)
     {
         dialog_language = read_language();
-        panel_w = sht_img->scrx > 760 ? 720 : sht_img->scrx - 32;
+        // Grow content bands and hit regions with the larger UI font. Retain
+        // a readable compact layout for the minimum 480x440 display.
+        bool regular = sht_img->scrx >= 640 && sht_img->scry >= 650;
+        bool medium = !regular && sht_img->scrx >= 640 && sht_img->scry >= 570;
+        text_size = regular ? 14 : medium ? 12 : 10;
+        row_height = regular ? 30 : medium ? 26 : 20;
+        button_height = regular ? 46 : medium ? 42 : 34;
+        int metadata_top = regular ? 64 : medium ? 54 : 44;
+        int permission_top = metadata_top + 8 * row_height + 10;
+        int button_top = permission_top + 7 * row_height + (regular ? 20 : medium ? 16 : 12);
+        int panel_height = button_top + button_height + 20;
+        panel_w = sht_img->scrx > 992 ? 960 : sht_img->scrx - 32;
         panel_x = (sht_img->scrx - panel_w) / 2;
-        panel_y = (sht_img->scry - 420) / 2;
-        button_y = panel_y + 366;
+        panel_y = (sht_img->scry - panel_height) / 2;
+        button_y = panel_y + button_top;
         draw_rect(sht_img, permission_ct_sheet_img, 0, 0, sht_img->scrx - 1, sht_img->scry - 1,
                   {8, 12, 24, 180});
-        draw_rect(sht_img, permission_ct_sheet_img, panel_x, panel_y, panel_x + panel_w, panel_y + 420,
+        draw_rect(sht_img, permission_ct_sheet_img, panel_x, panel_y, panel_x + panel_w, panel_y + panel_height,
                   {28, 36, 54, 255});
-        text(panel_x + 20, panel_y + 14, tr("XJ380 - 权限申请", "XJ380 - Permission approval"));
+        text(panel_x + 20, panel_y + 12, tr("XJ380 - 权限申请", "XJ380 - Permission approval"),
+             0, false, false, text_size + 4, row_height + 8);
         char line[512];
         snprintf(line, sizeof(line), tr("程序：%s", "Program: %s"), prompt.name);
-        text(panel_x + 20, panel_y + 44, line);
+        text(panel_x + 20, panel_y + metadata_top, line);
         snprintf(line, sizeof(line), "PID: %llu   PPID: %llu   TID: %llu",
                  (unsigned long long)prompt.pid, (unsigned long long)prompt.ppid, (unsigned long long)prompt.tid);
-        text(panel_x + 20, panel_y + 64, line);
+        text(panel_x + 20, panel_y + metadata_top + row_height, line);
         snprintf(line, sizeof(line), tr("所属用户：%s", "Owner: %s"), prompt.user);
-        text(panel_x + 20, panel_y + 84, line);
+        text(panel_x + 20, panel_y + metadata_top + 2 * row_height, line);
         snprintf(line, sizeof(line), tr("当前类别：%s   目标类别：%s", "Current: %s   Target: %s"),
                  type_name(prompt.current_type), type_name(prompt.target_type));
-        text(panel_x + 20, panel_y + 104, line);
-        path_text(panel_y + 124, tr("可执行文件：", "Executable:"), prompt.path);
+        text(panel_x + 20, panel_y + metadata_top + 3 * row_height, line);
+        path_text(panel_y + metadata_top + 4 * row_height, tr("可执行文件：", "Executable:"), prompt.path);
         if (prompt.resource[0])
-            path_text(panel_y + 164, tr("请求的文件或目录：", "Requested file / directory:"), prompt.resource);
+            path_text(panel_y + metadata_top + 6 * row_height,
+                      tr("请求的文件或目录：", "Requested file / directory:"), prompt.resource);
         if (prompt.special_id)
         {
             const char *description = prompt.special_id == XSPT_ReadPicture ?
@@ -234,14 +250,15 @@ void graphics_permissions_poll()
                 tr("删除你的相册内容", "Delete your pictures");
             snprintf(line, sizeof(line), tr("特殊权限 #%llu：%s", "Special permission #%llu: %s"),
                      (unsigned long long)prompt.special_id, description);
-            text(panel_x + 20, panel_y + 214, line);
-            text(panel_x + 20, panel_y + 254,
+            text(panel_x + 20, panel_y + permission_top, line);
+            int explanation_y = panel_y + permission_top + row_height + 20;
+            text(panel_x + 20, explanation_y,
                  tr("此选择将按用户和可执行文件保存。", "Your choice is remembered for this user and executable."));
-            text(panel_x + 20, panel_y + 278,
+            text(panel_x + 20, explanation_y + row_height + 4,
                  tr("批准和拒绝均会用于今后的启动。", "Approval and denial both apply to future launches."));
-            text(panel_x + 20, panel_y + 302,
+            text(panel_x + 20, explanation_y + 2 * (row_height + 4),
                  tr("不包含其他用户的相册。", "Other users' albums are never included."));
-            text(panel_x + 20, panel_y + 326,
+            text(panel_x + 20, explanation_y + 3 * (row_height + 4),
                  tr("普通文件权限不能覆盖此决定。", "Ordinary file grants cannot override this decision."));
         }
         else
@@ -257,15 +274,17 @@ void graphics_permissions_poll()
                 snprintf(line, sizeof(line), "%s  [%c -> %c] %s", tr(zh[i], en[i]),
                          prompt.current & bit ? 'Y' : 'N', (prompt.current | prompt.asking) & bit ? 'Y' : 'N',
                          prompt.asking & bit ? tr("正在申请", "REQUESTING") : "");
-                text(panel_x + 20, panel_y + 214 + i * kRowHeight, line);
+                text(panel_x + 20, panel_y + permission_top + i * row_height, line);
             }
         }
         draw_rect(sht_img, permission_ct_sheet_img, panel_x + 20, button_y, panel_x + panel_w / 2 - 10,
-                  button_y + 34, {45, 112, 76, 255});
+                  button_y + button_height, {45, 112, 76, 255});
         draw_rect(sht_img, permission_ct_sheet_img, panel_x + panel_w / 2 + 10, button_y,
-                  panel_x + panel_w - 20, button_y + 34, {132, 57, 64, 255});
-        text(panel_x + 20, button_y + 7, tr("批准", "Approve"), panel_w / 2 - 30, true);
-        text(panel_x + panel_w / 2 + 10, button_y + 7, tr("拒绝", "Deny"), panel_w / 2 - 30, true);
+                  panel_x + panel_w - 20, button_y + button_height, {132, 57, 64, 255});
+        text(panel_x + 20, button_y, tr("批准", "Approve"), panel_w / 2 - 30,
+             true, false, text_size, button_height);
+        text(panel_x + panel_w / 2 + 10, button_y, tr("拒绝", "Deny"), panel_w / 2 - 30,
+             true, false, text_size, button_height);
         // A released pointer can begin a fresh click immediately, even when it
         // stays over the same button for the next permission. Pending/held
         // presses belong to the previous view and must be released first.
@@ -284,7 +303,7 @@ bool graphics_permissions_mouse()
     int x = get_mouse_x(), y = get_mouse_y();
     uint8_t down = __atomic_exchange_n(&ms_dec.pending_btn_down, 0, __ATOMIC_ACQ_REL);
     uint8_t up = __atomic_exchange_n(&ms_dec.pending_btn_up, 0, __ATOMIC_ACQ_REL);
-    int button = y >= button_y && y <= button_y + 34 ?
+    int button = y >= button_y && y <= button_y + button_height ?
         (x >= panel_x + 20 && x <= panel_x + panel_w / 2 - 10 ? 1 :
          x >= panel_x + panel_w / 2 + 10 && x <= panel_x + panel_w - 20 ? 2 : 0) : 0;
     // A prompt never accepts a click already held when it appeared.

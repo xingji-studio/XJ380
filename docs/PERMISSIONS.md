@@ -63,6 +63,9 @@ displayed request reloads that preference; missing or invalid settings use Chine
 Titles, user types, ordinary and special permission explanations, and both buttons
 are localized. Program names and paths retain their original text; path wrapping
 and ellipsis use measured glyph advances and complete UTF-8 characters.
+Regular displays use size 14 body text and size 18 headings with larger line
+spacing and buttons. Medium and compact displays use sizes 12/16 and 10/14
+respectively, keeping the entire dialog usable down to 480x440.
 
 Every process owns a credential snapshot. Threads share it; fork copies it; exec
 retains permissions but invalidates pending consent for the previous image.

@@ -71,14 +71,15 @@ struct Drawn { std::string text; XTextRequest request; };
 static std::vector<Drawn> drawn;
 bool text_measure(const char *value, int size, bool mono, XTextMetrics *out)
 {
-    assert(!mono && size == 9 && ime_utf8_valid(value, strlen(value) + 1));
+    assert(!mono && size >= 10 && size <= 18 && ime_utf8_valid(value, strlen(value) + 1));
     *out = {};
-    out->reference_top = -14;
+    out->reference_top = -size * 14 / 9;
     out->reference_bottom = 2;
     for (size_t i = 0; value[i];)
     {
         size_t bytes = ime_utf8_scalar_bytes(value + i, strlen(value + i));
-        out->advance_x += bytes > 1 ? 18 : value[i] == 'i' ? 3 : value[i] == 'W' ? 12 : 7;
+        int advance = bytes > 1 ? 18 : value[i] == 'i' ? 3 : value[i] == 'W' ? 12 : 7;
+        out->advance_x += advance * size / 9;
         i += bytes;
     }
     return true;
@@ -90,6 +91,7 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *value,
     XTextMetrics metrics;
     text_measure(value, request->style.size, false, &metrics);
     assert(metrics.advance_x <= request->clip_width);
+    assert(metrics.reference_bottom - metrics.reference_top <= request->clip_height);
     assert(request->clip_x >= 0 && request->clip_x + request->clip_width <= (int)sht_img->scrx);
     assert(request->clip_y >= 0 && request->clip_y + request->clip_height <= (int)sht_img->scry);
     drawn.push_back({value, *request});
@@ -161,10 +163,10 @@ static void locale_and_layout()
     const std::string path = "/users/approval-user/settings.json";
     const char *descriptions[] = {"列出和读取", "创建和写入", "删除你的相册内容"};
     uint64_t token = 10;
-    for (unsigned width : {1280U, 480U})
+    for (unsigned width : {1280U, 800U, 480U})
     {
         manager.scrx = width;
-        manager.scry = width == 480 ? 440 : 768;
+        manager.scry = width == 480 ? 440 : width == 800 ? 600 : 768;
         for (int language : {XJ380_LANGUAGE_ZH_CN, XJ380_LANGUAGE_EN_US})
         {
             files[path].data = "{\"language\":" + std::to_string(language) + ",\"nested\":{\"language\":0}}";
@@ -267,6 +269,7 @@ int main()
     event(0, 0, 1);
     assert(answers.size() == 4);
     mouse_x = panel_x + 100;
+    mouse_y = button_y + button_height - 2; // The enlarged button's lower area must remain clickable.
     click();
     graphics_permissions_poll();
     assert(answers.size() == 5 && !graphics_permissions_active());
