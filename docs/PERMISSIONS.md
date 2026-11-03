@@ -57,6 +57,13 @@ mouse press and release inside the same button; Enter never implicitly approves.
 Without an available graphics backend, requests return unfulfilled bits without
 waiting indefinitely.
 
+All consent dialogs use the default UI vector font and the approving session's
+`/users/<username>/settings.json` language (`0` Chinese, `1` English). Each newly
+displayed request reloads that preference; missing or invalid settings use Chinese.
+Titles, user types, ordinary and special permission explanations, and both buttons
+are localized. Program names and paths retain their original text; path wrapping
+and ellipsis use measured glyph advances and complete UTF-8 characters.
+
 Every process owns a credential snapshot. Threads share it; fork copies it; exec
 retains permissions but invalidates pending consent for the previous image.
 Ordinary `xapi_Run` and `xapi_RunArgs`, including file associations, create a new

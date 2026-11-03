@@ -142,6 +142,12 @@ static void test_launch_credentials_and_picker()
     custom(login_user, XPERM_CS);
     strcpy(login_user.name, "new-owner");
     strcpy(login_user.password, "session-secret");
+    char session_name[64];
+    assert(permissions_session_name(session_name, sizeof(session_name)) && !strcmp(session_name, "new-owner"));
+    assert(!permissions_session_name(nullptr, sizeof(session_name)) && !permissions_session_name(session_name, 0));
+    session_ready = false;
+    assert(!permissions_session_name(session_name, sizeof(session_name)) && !session_name[0]);
+    session_ready = true;
     permissions_process_init(&child, &parent, XPCS_SESSION);
     assert(child.permission_user.user_type == XUT_Custom && mask_of(&child.permission_user) == XPERM_CS);
     assert(!strcmp(child.permission_user.name, "new-owner") && !child.permission_user.password[0]);

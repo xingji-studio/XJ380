@@ -137,6 +137,7 @@ EXPORT_SYMBOL(ime_snapshot_mode_notice);
 EXPORT_SYMBOL(ime_ui_action);
 
 EXPORT_SYMBOL(permissions_prompt);
+EXPORT_SYMBOL(permissions_session_name);
 EXPORT_SYMBOL(permissions_answer);
 EXPORT_SYMBOL(permissions_set_backend);
 

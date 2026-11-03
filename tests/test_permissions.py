@@ -36,6 +36,9 @@ class PermissionTests(unittest.TestCase):
             tmp = Path(directory)
             (tmp / 'permissions_gui_production.inc').write_text(re.sub(r'^#include.*$', '', source, flags=re.M))
             (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
+            (tmp / 'ttf.h').write_text(
+                'bool text_measure(const char *, int, bool, XTextMetrics *);\n'
+                'bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);\n')
             binary = tmp / 'permissions-gui-test'
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-I', str(tmp),
