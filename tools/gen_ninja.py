@@ -1597,21 +1597,21 @@ def main() -> None:
         ["vdisk", "XJ380.img"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk", f"{provider_base}/tools/make_disk_image.py"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
     n.build(
         "complete",
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk", f"{provider_base}/tools/make_disk_image.py"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
         ["installer.system.stage", "out/system-payload.pak"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )
@@ -1619,7 +1619,7 @@ def main() -> None:
         ["installer.root.stage", "out/installer-root.pak"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
     n.build(

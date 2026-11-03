@@ -227,6 +227,7 @@ def copy_system_apps(root: Path) -> None:
 
 
 def copy_common_assets(root: Path) -> None:
+    cp(ROOT / "resources/星星点灯.mp3", root / "xaudio-test.mp3")
     (root / "system/docs").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
