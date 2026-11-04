@@ -3,6 +3,7 @@ extern "C" {
 #include "../../include/errno.h"
 #include "../../include/krlibc.h"
 #include "../../include/net/socket.h"
+#include "../../include/net/xnet_provider.h"
 #include "../../include/netdev.h"
 #include "../../include/task/pcb.h"
 #include "../../include/task/poll.h"
@@ -13,17 +14,18 @@ extern "C" {
 #include "lwip/dns.h"
 #include "lwip/etharp.h"
 #include "lwip/ethip6.h"
+#include "lwip/ip.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/ip6_addr.h"
-#include "lwip/ip.h"
 #include "lwip/netbuf.h"
 #include "lwip/netif.h"
 #include "lwip/netifapi.h"
 #include "lwip/pbuf.h"
+#include "lwip/priv/nd6_priv.h"
 #include "lwip/prot/dhcp.h"
+#include "lwip/sockets.h"
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
-#include "lwip/sockets.h"
 #include "netif/ethernet.h"
 }
 
@@ -55,16 +57,18 @@ static uint32_t     g_read_log_count      = 0;
 static uint32_t     g_poll_log_count      = 0;
 static uint32_t     g_getsockopt_log_count = 0;
 static uint32_t     g_dns_manual_addr     = kDefaultDnsServer;
+static ip_addr_t    g_dns_manual_servers[2];
+static uint32_t     g_dns_manual_count    = 1;
 static uint32_t     g_manual_ipv4_addr    = 0;
 static uint32_t     g_manual_ipv4_netmask = 0;
 static uint32_t     g_manual_ipv4_gateway = 0;
 static uint8_t      g_last_dhcp_state     = 0xff;
 
-typedef struct xj380_dns_query {
-    volatile int done;
-    volatile int status;
-    ip_addr_t     addr;
-} xj380_dns_query_t;
+static int native_dns_start(const char *, uint32_t, void **);
+static int native_dns_poll(void *, XNetAddress *);
+static void native_dns_release(void *);
+static bool native_network_ready(void);
+static int  native_endpoint_ip(const XNetEndpoint *, ip_addr_t *, u16_t *);
 
 static void xj380_update_net_state(void);
 
@@ -84,6 +88,10 @@ static void xj380_apply_dns_server(uint32_t addr)
     ip_addr_t dns_addr;
     ip_addr_copy_from_ip4(dns_addr, ip4);
     dns_setserver(0, &dns_addr);
+    dns_setserver(1, NULL);
+    g_dns_manual_servers[0] = dns_addr;
+    g_dns_manual_servers[1] = {};
+    g_dns_manual_count      = 1;
 }
 
 static int xj380_apply_manual_ipv4_config(uint32_t addr, uint32_t netmask, uint32_t gateway)
@@ -285,6 +293,8 @@ static int xj380_sockaddr_to_ip(const struct sockaddr *addr, socklen_t addrlen, 
         ip6_addr_p_t               packed;
         memcpy(&packed, sin6->sin6_addr.s6_addr, sizeof(packed));
         ip_addr_copy_from_ip6_packed(*ip, packed);
+        if (sin6->sin6_scope_id > 1) return -ENODEV;
+        if (sin6->sin6_scope_id && !ip6_addr_has_scope(ip_2_ip6(ip), IP6_UNKNOWN)) return -EINVAL;
         ip6_addr_assign_zone(ip_2_ip6(ip), IP6_UNKNOWN, &g_netif);
         *port = lwip_ntohs(sin6->sin6_port);
         return 0;
@@ -325,11 +335,7 @@ static void xj380_ip_to_sockaddr(const ip_addr_t *ip, u16_t port, struct sockadd
         out6.sin6_family = AF_INET6;
         out6.sin6_port   = lwip_htons(port);
         xj380_copy_ip6_to_bytes(ip_2_ip6(ip), out6.sin6_addr.s6_addr);
-#if LWIP_IPV6_SCOPES
-        out6.sin6_scope_id = ip6_addr_zone(ip_2_ip6(ip));
-#else
-        out6.sin6_scope_id = ip6_addr_islinklocal(ip_2_ip6(ip)) ? g_netif.num : 0;
-#endif
+        out6.sin6_scope_id = ip6_addr_has_scope(ip_2_ip6(ip), IP6_UNKNOWN) ? 1U : 0U;
 
         memcpy(addr, &out6, sizeof(out6));
         *addrlen = sizeof(out6);
@@ -385,29 +391,6 @@ static bool xj380_socket_is_udp(const xj380_lwip_socket_t *socket)
 {
     return socket != NULL && socket->conn != NULL &&
            NETCONNTYPE_GROUP(netconn_type(socket->conn)) == NETCONN_UDP;
-}
-
-static void xj380_dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *arg)
-{
-    xj380_dns_query_t *query = (xj380_dns_query_t *)arg;
-    if (query == NULL) {
-        return;
-    }
-
-    if (ipaddr == NULL) {
-        query->status = -EHOSTUNREACH;
-        query->done   = 1;
-        printk("netserver: dns callback name=%s status=not-found\n", name ? name : "(null)");
-        return;
-    }
-
-    query->addr = *ipaddr;
-    query->status = 0;
-    query->done   = 1;
-    char ipbuf[64];
-    printk("netserver: dns callback name=%s addr=%s\n",
-           name ? name : "(null)",
-           ipaddr_ntoa_r(ipaddr, ipbuf, sizeof(ipbuf)));
 }
 
 static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer, size_t size, uint64_t flags)
@@ -574,14 +557,14 @@ static int xj380_provider_create(int domain, int type, int protocol, void **out_
     if (out_socket == NULL) {
         return -EINVAL;
     }
-    if (!g_stack_ready) {
-        for (int retry = 0; retry < 1000 && !g_stack_ready; ++retry) {
+    if (!native_network_ready())
+    {
+        for (int retry = 0; retry < 1000 && !native_network_ready(); ++retry)
+        {
             xj380_update_net_state();
             delay_ms_hp(10);
         }
-        if (!g_stack_ready) {
-            return -ENETDOWN;
-        }
+        if (!native_network_ready()) { return -ENETDOWN; }
     }
     if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return -EAFNOSUPPORT;
@@ -1028,83 +1011,32 @@ static int xj380_provider_set_flags(void *socket_ptr, uint64_t flags)
 
 static int xj380_resolve_host(const char *hostname, uint8_t family, ip_addr_t *out_addr)
 {
-    if (hostname == NULL || out_addr == NULL || hostname[0] == '\0') {
-        return -EINVAL;
+    if (!hostname || !hostname[0] || !out_addr) return -EINVAL;
+    if (family != AF_INET && family != AF_INET6) return -EAFNOSUPPORT;
+    // Legacy callers share the native resolver's lifetime handling. Readiness
+    // must include IPv6 so an IPv6-only LAN does not wait for an IPv4 lease.
+    for (unsigned retry = 0; !native_network_ready() && retry < 1000; ++retry)
+        delay_ms_hp(10);
+    if (!native_network_ready()) return -ENETDOWN;
+    void *query = NULL;
+    int   result = native_dns_start(hostname, family == AF_INET6 ? XNET_IPV6 : XNET_IPV4, &query);
+    if (result) return result;
+    XNetAddress address = {};
+    uint32_t start = sys_now();
+    while ((result = native_dns_poll(query, &address)) == -EINPROGRESS)
+    {
+        if (uint32_t(sys_now() - start) >= 5000U) { result = -ETIMEDOUT; break; }
+        scheduler_sleep_ns(1000000ULL);
     }
-#if !LWIP_IPV6
-    if (family == AF_INET6) {
-        return -EAFNOSUPPORT;
+    if (!result)
+    {
+        XNetEndpoint endpoint = {};
+        endpoint.address      = address;
+        u16_t ignored;
+        result = native_endpoint_ip(&endpoint, out_addr, &ignored);
     }
-#endif
-    if (!g_stack_ready) {
-        for (int retry = 0; retry < 1000 && !g_stack_ready; ++retry) {
-            xj380_update_net_state();
-            delay_ms_hp(10);
-        }
-        if (!g_stack_ready) {
-            return -ENETDOWN;
-        }
-    }
-
-    ip_addr_t resolved_addr;
-    if (ipaddr_aton(hostname, &resolved_addr)) {
-        if ((family == AF_INET && !IP_IS_V4(&resolved_addr)) ||
-            (family == AF_INET6 && !IP_IS_V6(&resolved_addr))) {
-            return -EAFNOSUPPORT;
-        }
-        *out_addr = resolved_addr;
-        return 0;
-    }
-
-    printk("netserver: dns resolve start host=%s family=%u\n",
-           hostname, (unsigned int)family);
-
-    xj380_dns_query_t query;
-    memset(&query, 0, sizeof(query));
-
-    LOCK_TCPIP_CORE();
-    u8_t dns_addrtype = LWIP_DNS_ADDRTYPE_IPV4;
-#if LWIP_IPV6
-    if (family == AF_INET6) {
-        dns_addrtype = LWIP_DNS_ADDRTYPE_IPV6;
-    }
-#endif
-    err_t err = dns_gethostbyname_addrtype(hostname, &resolved_addr, xj380_dns_found_cb, &query, dns_addrtype);
-    UNLOCK_TCPIP_CORE();
-
-    if (err != ERR_OK) {
-        if (err != ERR_INPROGRESS) {
-            printk("netserver: dns resolve host=%s err=%d\n", hostname, (int)err);
-            return xj380_err_to_errno(err);
-        }
-
-        uint32_t start_ms = sys_now();
-        while (!query.done) {
-            if ((uint32_t)(sys_now() - start_ms) >= 5000U) {
-                printk("netserver: dns resolve timeout host=%s\n", hostname);
-                return -ETIMEDOUT;
-            }
-            scheduler_yield();
-        }
-
-        if (query.status < 0) {
-            printk("netserver: dns resolve failed host=%s status=%d\n", hostname, query.status);
-            return query.status;
-        }
-        resolved_addr = query.addr;
-    }
-
-    if ((family == AF_INET && !IP_IS_V4(&resolved_addr)) ||
-        (family == AF_INET6 && !IP_IS_V6(&resolved_addr))) {
-        return -EAFNOSUPPORT;
-    }
-
-    *out_addr = resolved_addr;
-    char ipbuf[64];
-    printk("netserver: dns resolve done host=%s addr=%s\n",
-           hostname,
-           ipaddr_ntoa_r(&resolved_addr, ipbuf, sizeof(ipbuf)));
-    return 0;
+    native_dns_release(query);
+    return result;
 }
 
 static int xj380_provider_resolve_ipv4(const char *hostname, uint32_t *out_addr)
@@ -1147,15 +1079,38 @@ static int xj380_provider_resolve_ipv6(const char *hostname, uint8_t out_addr[16
 
 static int xj380_provider_set_dns_server(uint32_t addr)
 {
-    if (addr == 0) {
+    if (!g_stack_initialized) return -EAGAIN;
+    LOCK_TCPIP_CORE();
+    if (!addr)
+    {
+        if (g_ipv4_method != SOCKET_IPV4_METHOD_DHCP)
+        {
+            UNLOCK_TCPIP_CORE();
+            return -EOPNOTSUPP;
+        }
+        bool previous_override = g_dns_manual_override;
+        uint32_t previous_manual = g_dns_manual_addr;
+        ip_addr_t previous_server = *dns_getserver(0), previous_second = *dns_getserver(1);
         g_dns_manual_override = false;
-        g_dns_manual_addr     = 0;
-        return 0;
+        g_dns_manual_addr = 0;
+        dns_setserver(0, NULL);
+        dns_setserver(1, NULL);
+        int result = xj380_apply_dhcp_ipv4_config();
+        if (result)
+        {
+            g_dns_manual_override = previous_override;
+            g_dns_manual_addr = previous_manual;
+            dns_setserver(0, &previous_server);
+            dns_setserver(1, &previous_second);
+        }
+        if (!result) g_netif.rs_count = LWIP_ND6_MAX_MULTICAST_SOLICIT;
+        UNLOCK_TCPIP_CORE();
+        return result;
     }
-
     xj380_apply_dns_server(addr);
     g_dns_manual_override = true;
-    g_dns_manual_addr     = addr;
+    g_dns_manual_addr = addr;
+    UNLOCK_TCPIP_CORE();
     return 0;
 }
 
@@ -1210,12 +1165,10 @@ static int xj380_provider_get_netinfo(socket_netinfo_t *out_info)
     out_info->ifname[0] = 'e';
     out_info->ifname[1] = '0';
     out_info->ifname[2] = '\0';
-    out_info->stack_ready = g_stack_ready ? 1 : 0;
+    out_info->stack_ready = native_network_ready() ? 1 : 0;
     out_info->ipv4_method = g_ipv4_method;
 
-    if (!g_stack_ready) {
-        return 0;
-    }
+    if (!out_info->stack_ready) { return 0; }
 
     out_info->link_up = (netif_is_up(&g_netif) && netif_is_link_up(&g_netif)) ? 1 : 0;
     out_info->mtu     = g_netif.mtu;
@@ -1264,6 +1217,8 @@ static int xj380_provider_get_netinfo(socket_netinfo_t *out_info)
     return 0;
 }
 
+#include "xnet_native.inc"
+
 static socket_provider_t g_socket_provider = {
     .create    = xj380_provider_create,
     .close     = xj380_provider_close,
@@ -1306,16 +1261,16 @@ static void xj380_update_net_state(void)
         }
     }
 
-    if (g_dns_manual_override) {
-        const ip_addr_t *dns_addr = dns_getserver(0);
-        uint32_t current_dns = 0;
-        if (dns_addr != NULL && IP_IS_V4(dns_addr)) {
-            current_dns = ip_2_ip4(dns_addr)->addr;
-        }
-        if (current_dns != g_dns_manual_addr) {
-            xj380_apply_dns_server(g_dns_manual_addr);
-        }
+    LOCK_TCPIP_CORE();
+    if (g_dns_manual_override)
+    {
+        for (unsigned i = 0; i < 2; ++i)
+            if (i < g_dns_manual_count)
+                dns_setserver(i, &g_dns_manual_servers[i]);
+            else
+                dns_setserver(i, NULL);
     }
+    UNLOCK_TCPIP_CORE();
 
     const ip4_addr_t *ip = netif_ip4_addr(&g_netif);
     if (!g_stack_ready && xj380_ipv4_ready()) {
@@ -1379,7 +1334,7 @@ static int xj380_setup_stack(void)
 
     tcpip_init([](void *arg) { *(bool *)arg = true; }, &tcpip_ready);
     while (!tcpip_ready) {
-        scheduler_yield();
+        scheduler_sleep_ns(1000000ULL);
     }
 
     LOCK_TCPIP_CORE();
@@ -1459,7 +1414,7 @@ static void netserver_thread(uint64_t arg)
     while (g_netdev == NULL) {
         g_netdev = get_default_netdev();
         if (g_netdev == NULL) {
-            delay_ms_hp(100);
+            scheduler_sleep_ns(100000000ULL);
         }
     }
 
@@ -1476,7 +1431,7 @@ static void netserver_thread(uint64_t arg)
     while (true) {
         xj380_poll_input();
         xj380_update_net_state();
-        delay_ms_hp(1);
+        scheduler_sleep_ns(1000000ULL);
     }
 }
 
@@ -1493,6 +1448,11 @@ __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
         int ret = socket_provider_register(&g_socket_provider);
         if (ret < 0) {
             printk("netserver: provider register failed: %d\n", ret);
+            return ret;
+        }
+        ret = xnet_register_provider(&native_provider);
+        if (ret < 0) {
+            printk("netserver: native provider register failed: %d\n", ret);
             return ret;
         }
         g_provider_registered = true;

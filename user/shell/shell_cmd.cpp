@@ -134,6 +134,7 @@ void check_command()
         return;
     }
 
+    xj380_reset_permission_prompts();
     command_ck_lock = true;
 
     input_buf[p_inbuf] = '\0';
@@ -171,7 +172,7 @@ void check_command()
     else if (strncmp("fork", cmd, 4) == 0)
     {
         uint64_t pid = xapi_Fork();
-        xapi_Execve("/apps/system/shell.elf", NULL, NULL);
+        xapi_Execve("/apps/system/shell/shell.elf", NULL, NULL);
     }
     else if (strncmp("mkdir", cmd, 5) == 0)
     {
@@ -290,6 +291,17 @@ void check_command()
     }
     else if (strncmp("pwd", cmd, 3) == 0) { print_working_directory(); }
     else if (strncmp("clear", cmd, 5) == 0) { clear_screen(); }
+    else if (strcmp(cmd, "xarchive") == 0 || strcmp(cmd, "xarchive.elf") == 0 ||
+             strcmp(cmd, "/apps/system/xarchive/xarchive.elf") == 0)
+    {
+        int pid = run_external_command((char *)"/apps/system/xarchive/xarchive.elf", args);
+        if (pid > 0)
+        {
+            should_paint_prompt = false;
+            shell_running_external_pid = pid;
+            shell_prompt_pending = true;
+        }
+    }
     else if (strncmp("taskmgr", cmd, 7) == 0)
     {
         should_paint_prompt = false;
@@ -302,8 +314,8 @@ void check_command()
         }
         else if (pid == 0)
         {
-            char *taskmgr_argv[] = {(char *)"/apps/system/taskmgr.elf", NULL};
-            xapi_Execve("/apps/system/taskmgr.elf", taskmgr_argv, NULL);
+            char *taskmgr_argv[] = {(char *)"/apps/system/taskmgr/taskmgr.elf", NULL};
+            xapi_Execve("/apps/system/taskmgr/taskmgr.elf", taskmgr_argv, NULL);
             exit(127);
         }
         else
@@ -316,7 +328,7 @@ void check_command()
         char *nut_argv[16] = {0};
         int   nut_argc = 1;
 
-        nut_argv[0] = (char *)"/apps/builtin/nut.elf";
+        nut_argv[0] = (char *)"/apps/builtin/nut/nut.elf";
 
         if (args != NULL && *args != '\0')
         {
@@ -354,23 +366,11 @@ void check_command()
 
         should_paint_prompt = false;
         int status = 0;
-        uint64_t pid = fork();
+        uint64_t pid = xapi_RunArgs(nut_argv[0], nut_argv);
         if ((int64_t)pid < 0)
         {
             should_paint_prompt = true;
             print_to_console_zh(shell_tr("nut：启动进程失败", "nut: failed to start process"));
-        }
-        else if (pid == 0)
-        {
-            uint64_t exec_ret = xapi_Execve("/apps/builtin/nut.elf", nut_argv, NULL);
-            char     nut_log[128];
-            snprintf(nut_log,
-                     sizeof(nut_log),
-                     shell_tr("nut：execve 失败 ret=%d", "nut: execve failed ret=%d"),
-                     (int)((int64_t)exec_ret));
-            xapi_OutputSerial(nut_log);
-            print_to_console(nut_log);
-            exit(127);
         }
         else
         {
@@ -383,6 +383,7 @@ void check_command()
         print_to_console_zh(shell_tr("可用命令：", "Available commands:"));
         print_to_console_zh(shell_tr("  ls, dir     - 列出目录内容", "  ls, dir     - List directory contents"));
         print_to_console_zh(shell_tr("  cd          - 切换目录", "  cd          - Change directory"));
+        print_to_console_zh(shell_tr("  xarchive    - ZIP / TAR 压缩文件管理器（--help 查看参数）", "  xarchive    - ZIP / TAR archive manager (--help for arguments)"));
         print_to_console_zh(shell_tr("  pwd         - 显示当前目录", "  pwd         - Show current directory"));
         print_to_console_zh(shell_tr("  mkdir       - 创建目录", "  mkdir       - Create a directory"));
         print_to_console_zh(shell_tr("  touch       - 创建空文件", "  touch       - Create an empty file"));
@@ -401,7 +402,7 @@ void check_command()
     else if (strncmp("../", cmd, 3) == 0) { change_directory(cmd); }
     else if (strncmp("edit", cmd, 4) == 0)
     {
-        // xapi_Execve("/system/shell.elf",NULL,NULL);
+        // xapi_Execve("/apps/system/shell/shell.elf",NULL,NULL);
     }
     else if (strncmp("info", cmd, 4) == 0)
     {

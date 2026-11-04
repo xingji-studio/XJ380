@@ -15,9 +15,13 @@ stage_base_dirs()
         "$root/EFI/BOOT" \
         "$root/apps/builtin" \
         "$root/apps/system" \
+        "$root/apps/xingji-pinyin" \
         "$root/apps/thirdparty" \
         "$root/bin" \
         "$root/boot" \
+        "$root/config" \
+        "$root/config/network" \
+        "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \
         "$root/etc/ssl/certs" \
@@ -27,7 +31,7 @@ stage_base_dirs()
         "$root/lib64" \
         "$root/media" \
         "$root/mnt" \
-        "$root/mod" \
+        "$root/system/mod" \
         "$root/opt" \
         "$root/proc" \
         "$root/root" \
@@ -35,11 +39,11 @@ stage_base_dirs()
         "$root/sbin" \
         "$root/sys" \
         "$root/system/config" \
-        "$root/system/font" \
-        "$root/system/foxland" \
-        "$root/system/icon" \
+        "$root/system/resources/font" \
+        "$root/system/resources/foxland" \
+        "$root/system/resources/icon" \
         "$root/system/resources/image" \
-        "$root/system/theme/skyglass" \
+        "$root/system/resources/theme/skyglass" \
         "$root/tmp" \
         "$root/usr/bin" \
         "$root/usr/include" \
@@ -79,6 +83,8 @@ stage_base_dirs()
 
 stage_base_files()
 {
+    # Keep the installed directory guide identical to the project documentation.
+    cp docs/CONFIG.md "$root/config/README.md"
     printf "nameserver 223.5.5.5\n" > "$root/etc/resolv.conf"
 
     sh tools/stage_os_release.sh "$root"

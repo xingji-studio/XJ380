@@ -5,13 +5,30 @@ import argparse
 import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+try:
+    from tools.build_guard import require_unlocked
+except ModuleNotFoundError:
+    from build_guard import require_unlocked
+
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The codec's independent timer can drop its 8 KiB FIFO when display work
+# delays audio delivery. Pull DMA on backend demand instead; retain an
+# explicit HDA_CODEC override for other hosts/codecs.
+DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
+
+# Queue eight SDL callbacks to cover observed display-mainloop delays.
+DEFAULT_AUDIO_BACKEND = "sdl,out.buffer-count=8"
 
 # The kernel/driver/lib sources live inside the provider repository recorded in
 # tools/kernel_provider.json.  Resolve these paths from the manifest instead of
@@ -147,10 +164,12 @@ def stage_linux_compat(root: Path) -> None:
         cp(f"/lib/{triple}/libc.so.6", root / "lib64/libc.so.6")
 
     if env_bool("IMAGE_BUSYBOX", "1"):
-        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox")
+        mkdir(root / "apps/busybox")
+        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox/busybox")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
-    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch")
+    mkdir(root / "apps/fastfetch")
+    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch/fastfetch")
     cp(ROOT / "1.c", root / "apps/1.c")
 
     stage_env = {
@@ -190,42 +209,81 @@ def stage_linux_compat(root: Path) -> None:
         raise SystemExit(1)
 
 
+def copy_app(root: Path, source: str, directory: str, executable: str | None = None) -> None:
+    """Every application has its own permission boundary, including small demos."""
+    destination = root / directory
+    destination.mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "out" / source, destination / (executable or source))
+
+
 def copy_system_apps(root: Path) -> None:
-    system = root / "apps/system"
-    builtin = root / "apps/builtin"
-    apps = root / "apps"
-    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr", "ctrlmenu", "xjver", "elfrun", "launcher", "filedlg"):
-        cp(ROOT / f"out/{name}.elf", system)
-    for name in ("calc", "texter", "picturer", "browser", "nut"):
-        cp(ROOT / f"out/{name}.elf", builtin)
-    for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest"):
-        cp(ROOT / f"out/{name}.elf", apps)
-    cp(ROOT / "out/dyn-hello", apps)
+    for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
+                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
+        copy_app(root, f"{name}.elf", f"apps/system/{name}")
+    (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
+    copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
+    copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut"):
+        copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
+    cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
+    for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo"):
+        copy_app(root, f"{name}.elf", f"apps/{name}")
+    copy_app(root, "dyn-hello", "apps/dyn-hello")
+    cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "apps/permission-demo/README.md")
 
 
 def copy_common_assets(root: Path) -> None:
-    cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/font")
-    cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/font")
-    cp_glob("graphics/window/theme/skyglass/*.*", root / "system/theme/skyglass")
-    cp(ROOT / "graphics/peek.png", root / "system/foxland")
-    cp_glob("graphics/logo/*.*", root / "system")
-    cp_glob("graphics/icon/*.*", root / "system/icon")
+    cp(ROOT / "resources/星星点灯.mp3", root / "xaudio-test.mp3")
+    (root / "system/docs").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
+    cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
+    cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
+    cp(ROOT / "docs/GALLERY.md", root / "system/docs")
+    cp(ROOT / "docs/EXT4.md", root / "system/docs")
+    cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
+    ext4_notices = root / "system/licenses/native-ext4"
+    mkdir(ext4_notices)
+    cp(provider_path("LICENSE"), ext4_notices / "LICENSE")
+    cp(provider_path("driver/fs/ext4/PROVENANCE.md"), ext4_notices)
+    cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
+    cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
+    cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    mp3_licenses = root / "system/licenses/dr_mp3"
+    mp3_licenses.mkdir(parents=True, exist_ok=True)
+    for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
+        cp(ROOT / "third_party/dr_mp3" / name, mp3_licenses)
+    (root / "system/licenses/inmeth_pinyin").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/inmeth_pinyin/data/LICENSE.pinyin-data", root / "system/licenses/inmeth_pinyin")
+    for name in ("LICENSE.phrase-pinyin-data", "LICENSE.jieba", "SOURCES.json"):
+        cp(ROOT / "user/inmeth_pinyin/data" / name, root / "system/licenses/inmeth_pinyin")
+    cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/resources/font")
+    cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/resources/font")
+    cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
+    cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
+    cp_glob("graphics/logo/*.png", root / "system/resources")
+    cp_glob("graphics/icon/*.*", root / "system/resources/icon")
+    cp(ROOT / "user/xphoton/assets/xphoton.png", root / "system/resources/icon")
+    (root / "system/licenses/xphoton").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/xphoton")
+    (root / "system/licenses/gallery").mkdir(parents=True, exist_ok=True)
+    cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
 
 
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = ["e1000.sys", "netserver.sys", "graphics.sys"]
+    module_names = ["e1000.sys", "rtl8139.sys", "virtio-net.sys", "netserver.sys", "graphics.sys"]
     if not builtin_xhci:
         module_names.append("xhci.sys")
     for module_name in module_names:
-        cp(ROOT / "out" / module_name, root / "mod")
+        cp(ROOT / "out" / module_name, root / "system/mod")
 
 
 def copy_stardust_examples(root: Path) -> None:
-    cp(ROOT / "out/helloworld.elf", root / "apps/builtin")
-    cp(ROOT / "out/layout.elf", root / "apps/builtin")
-    if (ROOT / "frameworks/StardustUI/examples/duckchat").is_dir() and (ROOT / "out/duckchat.elf").is_file():
-        cp(ROOT / "out/duckchat.elf", root / "apps/builtin")
+    for name in ("helloworld", "layout", "duckchat"):
+        if (ROOT / f"out/{name}.elf").is_file():
+            copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
 
 
 def fix_links(root: Path) -> None:
@@ -237,10 +295,12 @@ def fix_links(root: Path) -> None:
     )
 
 
-def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
+def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "fat32") -> None:
+    if filesystem not in ("fat32", "ext4"):
+        raise ValueError("filesystem must be fat32 or ext4")
     stage_base(root)
     cp(ROOT / "user/fmanager/fm_bg.png", root / "system/resources/image")
-    cp(ROOT / "out/BOOTX64.efi", root / "EFI/BOOT")
+    cp(ROOT / "out/BOOTX64.efi", root / "EFI/BOOT/BOOTX64.EFI")
     cp(ROOT / "out/kernel.krl", root / "system")
     copy_system_apps(root)
     if include_linux_compat:
@@ -249,7 +309,8 @@ def stage_full_system(root: Path, *, include_linux_compat: bool) -> None:
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
-    fix_links(root)
+    if filesystem == "fat32":
+        fix_links(root)
     # Package roots contain their own distro identity; the final image is XJ380.
     run(["sh", "tools/stage_os_release.sh", str(root)])
 
@@ -285,29 +346,41 @@ def installer_prepare() -> None:
     prepare()
 
 
-def vdisk(*, complete: bool) -> None:
-    image = ROOT / "XJ380.img"
-    image.unlink(missing_ok=True)
+def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | None = None) -> None:
+    filesystem = filesystem or env("VDISK_FS", "fat32")
+    if filesystem not in ("fat32", "ext4"):
+        raise SystemExit("VDISK_FS must be fat32 or ext4")
+    image = ROOT / (image_path or Path(env("VDISK_IMAGE", "XJ380.img")))
     vdisk_root = Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))
+    if image.resolve().is_relative_to(vdisk_root.resolve()):
+        raise SystemExit("VDISK_IMAGE must be outside VDISK_ROOT")
     reset_dir(vdisk_root, explain_fix=True)
-    run(["dd", "if=/dev/zero", f"of={image}", "bs=1M", f"count={env('VDISK_SIZE_MIB', '3072')}"])
-    sudo = env("VDISK_SUDO", "").strip()
-    shell(f'{sudo + " " if sudo else ""}sgdisk XJ380.img -n 1:2048 -t 1:ef00')
-    shell(
-        f'{sudo + " " if sudo else ""}mkfs.vfat -F 32 --offset 2048 -S 512 '
-        f'XJ380.img $(( {env("VDISK_FAT_MIB", "3072")} * 1024 ))'
-    )
-    stage_full_system(vdisk_root, include_linux_compat=complete)
-    shell(f'mcopy -o -s -i XJ380.img@@$((2048*512)) "{vdisk_root}"/* ::')
+    stage_full_system(vdisk_root, include_linux_compat=complete, filesystem=filesystem)
+    command = [sys.executable, str(provider_path("tools", "make_disk_image.py")),
+               "--root", str(vdisk_root), "--image", str(image), "--fs", filesystem,
+               "--size-mib", env("VDISK_SIZE_MIB", "3072"), "--esp-mib", env("VDISK_ESP_MIB", "64"),
+               "--sudo", env("VDISK_SUDO", "")]
+    if filesystem == "fat32" and os.environ.get("VDISK_FAT_MIB"):
+        command += ["--fat-mib", os.environ["VDISK_FAT_MIB"]]
+    run(command)
     reset_dir(vdisk_root, explain_fix=True)
 
 
-def installer_system_stage() -> None:
+def installer_system_stage(*, filesystem: str | None = None) -> None:
+    filesystem = env("INSTALLER_FS", "fat32") if filesystem is None else filesystem
+    if filesystem not in ("fat32", "ext4"):
+        raise SystemExit("INSTALLER_FS must be fat32 or ext4")
     installer_prepare()
     root = Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
-    stage_full_system(root, include_linux_compat=True)
-    run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")])
+    stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
+    command = ["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root),
+               env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")]
+    # PAK2 retains the links and metadata preserved by the ext4 staging profile.
+    # Keep the legacy two-positional-argument PAK1 invocation for FAT media.
+    if filesystem == "ext4":
+        command += ["--format", "pak2"]
+    run(command)
 
 
 def installer_root_stage() -> None:
@@ -317,16 +390,22 @@ def installer_root_stage() -> None:
         "apps",
         "apps/system",
         "apps/builtin",
-        "system/font",
-        "system/theme/skyglass",
-        "system/icon",
+        "config",
+        "config/network",
+        "config/xingji-pinyin/users",
+        "system/resources/font",
+        "system/resources/theme/skyglass",
+        "system/resources/icon",
         "system/resources/image",
         "tmp",
     ):
         mkdir(root / rel)
-    cp(ROOT / "out/installer.elf", root / "apps/installer.elf")
-    cp(ROOT / "out/shell.elf", root / "apps/system/shell.elf")
-    cp(ROOT / "out/filedlg.elf", root / "apps/system/filedlg.elf")
+    cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
+    mkdir(root / "system/mod")
+    cp(ROOT / "out/graphics.sys", root / "system/mod/graphics.sys")
+    copy_app(root, "installer.elf", "apps/installer")
+    copy_app(root, "shell.elf", "apps/system/shell")
+    copy_app(root, "filedlg.elf", "apps/system/filedlg")
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])
@@ -349,7 +428,7 @@ def installer_iso() -> None:
 
 def vmdk() -> None:
     (ROOT / "XJ380.vmdk").unlink(missing_ok=True)
-    run(["qemu-img", "convert", "-O", "vmdk", "XJ380.img", "XJ380.vmdk"])
+    run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
 def qemu_cmd() -> str:
@@ -358,14 +437,15 @@ def qemu_cmd() -> str:
     if env_bool("SUDO", "1"):
         sudo_cmd = f"sudo -E env DISPLAY={os.environ.get('DISPLAY', '')} XAUTHORITY={os.environ.get('XAUTHORITY', '')} "
     kvm_flag = "--enable-kvm -cpu host" if env_bool("KVM", "1") else "-cpu max"
+    image = shlex.quote(env("VDISK_IMAGE", "XJ380.img").replace(",", ",,"))
     if env_bool("USB_BOOT", "0"):
         storage = (
-            "-drive if=none,id=usbdisk,file=XJ380.img,index=0,format=raw "
+            f"-drive if=none,id=usbdisk,file={image},index=0,format=raw "
             "-device usb-storage,bus=xhci.0,port=3,drive=usbdisk,bootindex=0"
         )
     else:
         storage = (
-            "-drive if=none,id=harddisk,file=XJ380.img,index=0,format=raw "
+            f"-drive if=none,id=harddisk,file={image},index=0,format=raw "
             "-device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=harddisk,bootindex=0"
         )
     return (
@@ -373,8 +453,8 @@ def qemu_cmd() -> str:
         f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
-        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', 'sdl')},id=snd0 "
-        f"-device ich9-intel-hda -device {env('HDA_CODEC', 'hda-output')},audiodev=snd0 "
+        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
+        f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
     )
@@ -386,6 +466,7 @@ def run_qemu() -> None:
 
 
 def clean() -> None:
+    require_unlocked(ROOT)
     for rel in ("out", "XJ380.img", "serial.log", "kernel/build_config.h"):
         rm_rf(ROOT / rel)
     print("Removed build files.")
@@ -497,6 +578,7 @@ def size_report() -> None:
             Path("out/shell.elf"),
             Path("out/fmanager.elf"),
             Path("out/ctrlmenu.elf"),
+            Path("out/xarchive.elf"),
             Path("out/xjver.elf"),
             Path("out/elfrun.elf"),
             Path("out/launcher.elf"),
@@ -505,7 +587,11 @@ def size_report() -> None:
             Path("out/installer.elf"),
             Path("out/calc.elf"),
             Path("out/texter.elf"),
+            Path("out/alarmclock.elf"),
+            Path("out/xphoton.elf"),
             Path("out/picturer.elf"),
+            Path("out/gallery.elf"),
+            Path("out/permission-demo.elf"),
             Path("out/browser.elf"),
             Path("out/httpget.elf"),
             Path("out/nut.elf"),
@@ -581,18 +667,33 @@ def find_browser_builtins(clang: str | None = None) -> tuple[str | None, str]:
             return override, "BROWSER_BUILTINS"
         return None, f"BROWSER_BUILTINS points to a missing file: {override}"
 
+    filename = "libclang_rt.builtins-x86_64.a"
     clang_bin = clang or find_tool(["clang"])
     if clang_bin:
+        # Ask the selected driver first instead of assuming its installation layout.
+        library = capture([clang_bin, "--rtlib=compiler-rt", "--print-libgcc-file-name"])
+        candidate = Path(library)
+        if candidate.name == filename and candidate.is_file():
+            return str(candidate), "clang compiler-rt runtime"
+
         runtime_dir = capture([clang_bin, "--print-runtime-dir"])
-        candidate = Path(runtime_dir) / "libclang_rt.builtins-x86_64.a" if runtime_dir else Path()
-        if candidate.is_file():
+        candidate = Path(runtime_dir) / filename
+        if runtime_dir and candidate.is_file():
             return str(candidate), "clang runtime dir"
 
-    matches = sorted(Path("/usr/lib/clang").glob("**/libclang_rt.builtins-x86_64.a"))
-    if matches:
-        return str(matches[-1]), "/usr/lib/clang"
+        resource_dir = capture([clang_bin, "--print-resource-dir"])
+        candidate = Path(resource_dir) / "lib/linux" / filename
+        if resource_dir and candidate.is_file():
+            return str(candidate), "clang resource dir"
 
-    return None, "libclang_rt.builtins-x86_64.a not found"
+    # Debian/Ubuntu may install runtimes only below a versioned LLVM prefix.
+    # Explicit path segments also follow version-directory symlinks.
+    for pattern in ("/usr/lib/clang/*/lib/linux", "/usr/lib/llvm-*/lib/clang/*/lib/linux"):
+        matches = sorted(path for path in glob.glob(f"{pattern}/{filename}") if Path(path).is_file())
+        if matches:
+            return matches[-1], pattern
+
+    return None, f"{filename} not found; install libclang-rt-dev or set BROWSER_BUILTINS"
 
 
 def check_tools() -> None:
@@ -627,6 +728,10 @@ def check_tools() -> None:
     check_required_tool(missing, "sgdisk", ["sgdisk"], "创建 GPT/EFI 分区", "sudo apt install gdisk")
     check_required_tool(missing, "mkfs.vfat", ["mkfs.vfat"], "格式化 FAT32 EFI 分区",
                         "sudo apt install dosfstools")
+    if env("VDISK_FS", "fat32") == "ext4":
+        check_required_tool(missing, "mke2fs", ["mke2fs"], "创建并填充 ext4 系统分区", "sudo apt install e2fsprogs")
+        check_required_tool(missing, "e2fsck", ["e2fsck"], "校验 ext4 系统分区", "sudo apt install e2fsprogs")
+        check_required_tool(missing, "debugfs", ["debugfs"], "核对 ext4 根分区内核与引导绑定", "sudo apt install e2fsprogs")
     check_required_tool(missing, "qemu-system-x86_64", ["qemu-system-x86_64"], "运行 XJ380 / installer",
                         "sudo apt install qemu-system-x86")
     check_required_tool(missing, "qemu-img", ["qemu-img"], "生成 VMDK 镜像", "sudo apt install qemu-utils")
@@ -653,7 +758,8 @@ def check_tools() -> None:
     else:
         print(f"[缺失] libclang_rt.builtins       浏览器/httpget/nut 链接需要 compiler-rt builtins")
         missing.append(("libclang_rt.builtins-x86_64.a", builtins_source,
-                        "sudo apt install clang；或设置 BROWSER_BUILTINS=/path/to/libclang_rt.builtins-x86_64.a"))
+                        "sudo apt install clang libclang-rt-dev；或设置 "
+                        "BROWSER_BUILTINS=/path/to/libclang_rt.builtins-x86_64.a"))
 
     if missing:
         print("\n缺失工具和建议安装命令：")
@@ -698,18 +804,27 @@ def browser_builtins() -> None:
 
 
 def main() -> None:
+    require_unlocked(ROOT)
     parser = argparse.ArgumentParser()
     parser.add_argument("command")
+    parser.add_argument("--fs", choices=("fat32", "ext4"), help="filesystem for vdisk/complete (or VDISK_FS)")
+    parser.add_argument("--image", type=Path, help="output for vdisk/complete (or VDISK_IMAGE)")
+    parser.add_argument("--installer-fs", choices=("fat32", "ext4"),
+                        help="filesystem for installer-system-stage (or INSTALLER_FS)")
     args = parser.parse_args()
+    if (args.fs or args.image) and args.command not in ("vdisk", "complete"):
+        parser.error("--fs and --image apply only to vdisk and complete")
+    if args.installer_fs and args.command != "installer-system-stage":
+        parser.error("--installer-fs applies only to installer-system-stage")
 
     commands = {
         "prepare": prepare,
         "installer-prepare": installer_prepare,
         "stage-selfhost-user": lambda: stage_selfhost_user(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "stage-linux-compat": lambda: stage_linux_compat(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
-        "vdisk": lambda: vdisk(complete=False),
-        "complete": lambda: vdisk(complete=True),
-        "installer-system-stage": installer_system_stage,
+        "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
+        "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,
         "installer-iso": installer_iso,
         "vmdk": vmdk,

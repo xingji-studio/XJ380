@@ -1,11 +1,15 @@
 #include "./include/xposix.h"
 #include "./include/libsys.h"
+#ifdef XAPI_HEAP_BINS
+#include "heap_bins.h"
+#endif
 
 extern "C" char **environ;
 
 namespace
 {
 
+#ifndef XAPI_HEAP_BINS
 static const size_t HEAP_ALIGN = 16;
 static const size_t HEAP_CHUNK_SIZE = 64 * 1024;
 static const size_t PAGE_SIZE = 4096;
@@ -24,7 +28,6 @@ static heap_block *g_heap_head = NULL;
 static heap_block *g_heap_tail = NULL;
 static uint8_t *g_heap_base = NULL;
 static uint8_t *g_heap_end = NULL;
-static bool g_environ_owned = false;
 
 static size_t align_up(size_t value, size_t alignment)
 {
@@ -124,6 +127,27 @@ static heap_block *request_block(size_t size)
 
     return block;
 }
+
+#else
+
+static void *browser_heap_grow(size_t bytes)
+{
+    if (bytes > ((size_t)-1 >> 1)) return (void *)-1;
+    return sbrk((intptr_t)bytes);
+}
+
+static void browser_heap_wait()
+{
+    enter_syscall(XAPI_SLEEP, 0, 0, 0, 0, 0, 0);
+}
+
+// Constant initialization is required: TLS startup and C++ constructors can
+// allocate before main. Every browser library shares this allocator instance.
+static xapi_heap::Heap g_browser_heap(browser_heap_grow, browser_heap_wait);
+
+#endif
+
+static bool g_environ_owned = false;
 
 // 计算环境变量名长度；遇到 '=' 或字符串结尾停止，便于匹配 NAME=value。
 static size_t env_name_len(const char *name)
@@ -268,6 +292,15 @@ static void swap_bytes(unsigned char *a, unsigned char *b, size_t size)
 
 extern "C" char **environ = NULL;
 
+#ifdef XAPI_HEAP_BINS
+extern "C" int xapi_browser_heap_stats(xapi_heap::Statistics *out)
+{
+    if (!out) return -EINVAL;
+    *out = g_browser_heap.statistics();
+    return 0;
+}
+#endif
+
 extern "C" void exit(int status)
 {
     enter_syscall(SYS_EXIT_GROUP, status, 0, 0, 0, 0, 0);
@@ -319,6 +352,11 @@ extern "C" void *sbrk(intptr_t increment)
 
 extern "C" void *malloc(size_t size)
 {
+#ifdef XAPI_HEAP_BINS
+    void *result = g_browser_heap.allocate(size);
+    if (!result) errno = ENOMEM;
+    return result;
+#else
     if (size == 0) {
         size = 1;
     }
@@ -341,6 +379,7 @@ extern "C" void *malloc(size_t size)
     split_block(block, size);
     block->free = false;
     return block + 1;
+#endif
 }
 
 extern "C" void *calloc(size_t nmemb, size_t size)
@@ -360,6 +399,9 @@ extern "C" void *calloc(size_t nmemb, size_t size)
 
 extern "C" void free(void *ptr)
 {
+#ifdef XAPI_HEAP_BINS
+    g_browser_heap.deallocate(ptr);
+#else
     if (!ptr) {
         return;
     }
@@ -375,10 +417,21 @@ extern "C" void free(void *ptr)
 
     block->free = true;
     coalesce(block);
+#endif
 }
 
 extern "C" void *realloc(void *ptr, size_t size)
 {
+#ifdef XAPI_HEAP_BINS
+    if (ptr && !g_browser_heap.owns(ptr))
+    {
+        errno = EINVAL;
+        return NULL;
+    }
+    void *result = g_browser_heap.reallocate(ptr, size);
+    if (!result && (size || !ptr)) errno = ENOMEM;
+    return result;
+#else
     if (!ptr) {
         return malloc(size);
     }
@@ -413,6 +466,7 @@ extern "C" void *realloc(void *ptr, size_t size)
     memcpy(new_ptr, ptr, block->size);
     free(ptr);
     return new_ptr;
+#endif
 }
 
 extern "C" int abs(int value)

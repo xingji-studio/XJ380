@@ -2,7 +2,7 @@
 #include "document.h"
 
 
-litehtml::el_style::el_style(const std::shared_ptr<document>& doc) : element(doc)
+litehtml::el_style::el_style(const std::shared_ptr<document>& doc) : html_tag(doc)
 {
 
 }
@@ -18,18 +18,18 @@ void litehtml::el_style::parse_attributes()
 	get_document()->add_stylesheet( text.c_str(), nullptr, get_attr("media") );
 }
 
-bool litehtml::el_style::appendChild(const ptr &el)
+bool litehtml::el_style::appendChild(const element::ptr &el)
 {
 	if(el && el->is_text())
 	{
-		m_children.push_back(el);
-		return true;
+		return html_tag::appendChild(el);
 	}
 	return false;
 }
 
-void litehtml::el_style::compute_styles(bool /* recursive */)
+void litehtml::el_style::compute_styles(bool recursive)
 {
+    html_tag::compute_styles(recursive);
 	css_w().set_display(display_none);
 }
 

@@ -13,7 +13,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+try:
+    from tools.build_guard import require_unlocked
+except ModuleNotFoundError:
+    from build_guard import require_unlocked
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -438,14 +447,23 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
         p
         for p in find_files("user/xapi", (".cpp", ".S"))
         if p.name not in ("start.cpp", "constart.cpp")
+        and "network" not in p.relative_to(ROOT / "user/xapi").parts
     )
     core_objs: list[Path] = []
+    media_objs: list[Path] = []
     for src in srcs:
         rel_src = src.relative_to(ROOT / "user/xapi")
         obj = Path("out/xapi") / Path(str(rel_src) + ".o")
         rule = "xapi_as" if src.suffix == ".S" else "xapi_cxx"
-        n.build(obj, rule, src, implicit=xapi_headers + impl_includes)
-        core_objs.append(obj)
+        media = src.name in ("xmp3.cpp", "xaudio_player.cpp", "audio_worker.S")
+        extra = [Path("third_party/dr_mp3/dr_mp3.h")] if src.name == "xmp3.cpp" else []
+        n.build(obj, rule, src, implicit=xapi_headers + impl_includes + extra)
+        (media_objs if media else core_objs).append(obj)
+    media_archive = Path("out/xapi/libxmedia.a")
+    n.rule("xapi_media_ar", "rm -f $out && ar rcs $out $in", log_desc("LD", "$out"))
+    n.build(media_archive, "xapi_media_ar", media_objs)
+    core_objs.append(media_archive)
+    core_objs.append(Path("out/xapi/libxnet.a"))
     start_obj = Path("out/xapi/start.cpp.o")
     constart_obj = Path("out/xapi/constart.cpp.o")
     n.build(start_obj, "xapi_head", "user/xapi/start.cpp", implicit=xapi_headers)
@@ -510,6 +528,7 @@ def grouped_cpp_app(
     implicit: list[Path],
     *,
     extra_implicit: list[Path] | None = None,
+    extra_flags: str = "",
 ) -> Path:
     """Emit a multi-source C++ GUI app and keep its objects grouped."""
     # Multi-file GUI apps keep object files under out/<obj_prefix>/ so files
@@ -518,7 +537,8 @@ def grouped_cpp_app(
     for src in sources:
         src_path = Path(src)
         obj = Path("out") / obj_prefix / src_path.name.replace(".cpp", ".o")
-        user_compile(n, obj, f"user/{src}", "$user_cflags", implicit + (extra_implicit or []))
+        user_compile(n, obj, f"user/{src}", "$user_cflags" + (" " + extra_flags if extra_flags else ""),
+                     implicit + (extra_implicit or []))
         objs.append(obj)
     target = Path(f"out/{name}.elf")
     n.build(target, "user_ld", core_objs + [Path("out/xapi/start.cpp.o"), liballoc] + objs, variables={"message": log_desc("LD", target.as_posix())})
@@ -582,8 +602,13 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("libctest.elf", "user/libctest.cpp"),
         ("fbtest.elf", "user/fbtest.cpp"),
         ("msgtest.elf", "user/msgtest.cpp"),
+        ("animation-demo.elf", "user/animation_demo.cpp"),
+        ("audio-demo.elf", "user/audio_demo.cpp"),
+        ("mp3-decode.elf", "user/mp3_decode.cpp"),
+        ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
         ("picturer.elf", "user/picturer/picturer.cpp"),
+        ("permission-demo.elf", "user/permission-demo/permission-demo.cpp"),
         ("chat.elf", "user/chat.cpp"),
         ("netcfg.elf", "user/netcfg.cpp"),
     ):
@@ -622,6 +647,19 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ctrlmenu/cm_processp.cpp",
         "ctrlmenu/cm_settings.cpp",
     ]
+    pinyin_index = Path("out/inmeth_pinyin/lexicon.generated.h")
+    n.rule("pinyin_lexicon", "python3 user/inmeth_pinyin/generate_lexicon.py --out $out",
+           log_desc("GEN", "offline pinyin lexicon"))
+    pinyin_data = [Path("user/inmeth_pinyin/data") / name for name in
+                   ("pinyin.txt", "phrases.txt", "frequency.txt", "platform_words.tsv", "SOURCES.json")]
+    n.build(pinyin_index, "pinyin_lexicon", Path("user/inmeth_pinyin/generate_lexicon.py"), implicit=pinyin_data)
+    targets.append(grouped_cpp_app(n, "inmeth_pinyin",
+                                   ["inmeth_pinyin/main.cpp", "inmeth_pinyin/engine.cpp",
+                                    "inmeth_pinyin/lexicon.cpp", "inmeth_pinyin/user_model.cpp"],
+                                   "inmeth_pinyin", core_objs, liballoc, common_implicit + [pinyin_index],
+                                   extra_flags="-I./out/inmeth_pinyin"))
+    targets.append(grouped_cpp_app(n, "pinyin_settings", ["inmeth_pinyin/settings.cpp"],
+                                   "pinyin_settings", core_objs, liballoc, common_implicit))
     installer_sources = ["installer/installer.cpp", "installer/installer_hidden.cpp"]
 
     n.comment("USER APPS: desktop shell, login, dock, desktop, file manager, control menu")
@@ -633,8 +671,16 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "desktop", desktop_sources, "desktop", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
+    # The codec is integer-only. Keep its state out of SIMD registers and the
+    # red zone across native syscall/interrupt entry.
+    targets.append(grouped_cpp_app(n, "xarchive",
+                                   ["xarchive/archive.cpp", "xarchive/deflate.cpp", "xarchive/cli.cpp",
+                                    "xarchive/xarchive.cpp"],
+                                   "xarchive", core_objs, liballoc, common_implicit,
+                                   extra_flags="-mgeneral-regs-only -mno-red-zone"))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
+    rust_text = ROOT / "user/rust_text.rs"
     targets.append(
         rust_gui_app(
             n,
@@ -645,7 +691,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
         )
     )
     targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
@@ -662,7 +708,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n],
+            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n, rust_text],
         )
     )
     targets.append(
@@ -675,10 +721,36 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
         )
     )
     targets.append(grouped_cpp_app(n, "texter", ["texter/texter.cpp"], "texter", core_objs, liballoc, common_implicit))
+    targets.append(grouped_cpp_app(n, "alarmclock", ["alarmclock/alarmclock.cpp"], "alarmclock", core_objs, liballoc, common_implicit))
+    targets.append(grouped_cpp_app(n, "calendar", ["calendar/calendar.cpp"], "calendar", core_objs, liballoc, common_implicit))
+    xphoton_sources = [
+        "xphoton/main.cpp", "xphoton/app.cpp", "xphoton/ui.cpp",
+        "xphoton/canvas.cpp", "xphoton/tools.cpp", "xphoton/history.cpp",
+        "xphoton/image_io.cpp", "xphoton/png_codec.cpp",
+    ]
+    targets.append(grouped_cpp_app(
+        n, "xphoton", xphoton_sources, "xphoton", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/xphoton") + [
+            ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
+            ROOT / "third_party/litehtml/containers/test/lodepng.h",
+        ],
+    ))
+    gallery_sources = [
+        "gallery/main.cpp", "gallery/app.cpp", "gallery/ui.cpp", "gallery/library.cpp",
+        "xphoton/canvas.cpp", "xphoton/tools.cpp", "xphoton/history.cpp",
+        "xphoton/image_io.cpp", "xphoton/png_codec.cpp",
+    ]
+    targets.append(grouped_cpp_app(
+        n, "gallery", gallery_sources, "gallery", core_objs, liballoc, common_implicit,
+        extra_implicit=headers("user/gallery", "user/xphoton", "user/picturer") + [
+            ROOT / "third_party/litehtml/containers/test/lodepng.cpp",
+            ROOT / "third_party/litehtml/containers/test/lodepng.h",
+        ],
+    ))
     targets.append(grouped_cpp_app(n, "taskmgr", ["taskmgr/taskmgr.cpp"], "taskmgr", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "filedlg", ["filedlg/filedlg.cpp"], "filedlg", core_objs, liballoc, common_implicit))
     targets.append(
@@ -720,7 +792,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[rust_i18n],
+            extra_inputs=[rust_i18n, rust_text],
             link_inputs=libvterm_objs,
         )
     )
@@ -806,6 +878,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ssl_tls13_client.c",
         "ssl_tls13_generic.c",
         "ssl_tls13_keys.c",
+        "threading.c",
         "version.c",
         "version_features.c",
         "x509.c",
@@ -832,6 +905,16 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         obj = Path("out/httpget") / name.replace(".cpp", ".o")
         user_compile(n, obj, f"user/{name}", "$mbedtls_cflags $user_cflags", common_implicit)
         httpget_objs.append(obj)
+    network_objs: list[Path] = []
+    for source in find_files("user/xapi/network", (".cpp",)):
+        obj = Path("out/xapi/network") / (source.name + ".o")
+        user_compile(n, obj, source, "$mbedtls_cflags $user_cflags", common_implicit)
+        network_objs.append(obj)
+    n.rule("xapi_net_ar", "python3 tools/build_xnet_library.py --output $out --builtins-file out/browser-builtins.path $in",
+           log_desc("LD", "$out"))
+    n.build("out/xapi/libxnet.a", "xapi_net_ar",
+            network_objs + mbedtls_objs,
+            implicit=[Path("out/browser-builtins.path"), Path("tools/build_xnet_library.py")])
     browser_builtins = Path("out/browser-builtins.path")
     n.build(browser_builtins, "browser_builtins")
     n.build(
@@ -869,7 +952,12 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     for src in litehtml_sources:
         obj = Path("out/browser/litehtml") / src.name.replace(".cpp", ".o")
         rule = "litehtml_encodings_cxx" if src.name == "encodings.cpp" else "litehtml_cxx"
-        n.build(obj, rule, src)
+        if src.name == "background.cpp":
+            n.build(obj, rule, src, variables={"browser_hosted_cxxflags":
+                "$BROWSER_HOSTED_CXXFLAGS -include user/browser/browser_layout_math.h"},
+                implicit=[Path("user/browser/browser_layout_math.h"), Path("user/browser/browser_js_math.h")])
+        else:
+            n.build(obj, rule, src)
         litehtml_objs.append(obj)
 
     # Gumbo is vendored through litehtml and follows the same hosted-browser
@@ -921,21 +1009,56 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         n.build(obj, "browser_hosted_cc", src)
         webp_objs.append(obj)
 
+    # QuickJS core is MIT licensed. Do not link its OS/libc or module-loader bindings.
+    quickjs_objs: list[Path] = []
+    for name in ("quickjs.c", "libregexp.c", "libunicode.c", "cutils.c", "dtoa.c"):
+        src = Path("third_party/quickjs") / name
+        obj = Path("out/browser/quickjs") / name.replace(".c", ".o")
+        n.build(obj, "browser_hosted_cc", src, variables={"browser_hosted_cflags":
+            '$BROWSER_HOSTED_CFLAGS -fwrapv -D_GNU_SOURCE -DCONFIG_XJ380_SINGLE_THREAD '
+            '-include user/browser/browser_js_math_redirect.h -DCONFIG_VERSION=\\\"2026-06-04\\\"'},
+            implicit=[Path("user/browser/browser_js_math_redirect.h"), Path("user/browser/browser_js_math.h")])
+        quickjs_objs.append(obj)
+    browser_math = Path("out/browser/browser_js_math.o")
+    n.build(browser_math, "browser_hosted_cc", "user/browser/browser_js_math.c",
+            variables={"browser_hosted_cflags": "$BROWSER_HOSTED_CFLAGS -fno-builtin -ffp-contract=off"},
+            implicit=find_files("third_party/musl_math", (".c", ".h")))
+    quickjs_objs.append(browser_math)
+
     # First-party browser glue is compiled after the vendored parsers/decoders
     # so the final link line reads from platform code toward dependencies.
     browser_objs: list[Path] = []
-    for name in ("browser_app.cpp", "browser_fetch.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp"):
+    for name in ("browser_app.cpp", "browser_js.cpp", "browser_js_native.cpp", "browser_fetch.cpp",
+                 "browser_content_encoding.cpp", "browser_alloc_guard.cpp", "browser_image_decode.cpp",
+                 "browser_inline_svg.cpp", "browser_gradients.cpp",
+                 "browser_parser_memory.cpp"):
         src = Path("user/browser") / name
         obj = Path("out/browser") / name.replace(".cpp", ".o")
         n.build(obj, "browser_hosted_cxx", src, implicit=xapi_headers + user_headers + browser_headers)
         browser_objs.append(obj)
+    browser_deflate = Path("out/browser/archive_deflate.o")
+    n.build(browser_deflate, "browser_hosted_cxx", "user/xarchive/deflate.cpp",
+            implicit=[Path("user/xarchive/deflate.h")])
+    browser_objs.append(browser_deflate)
     browser_start = Path("out/browser/browser_start.o")
+    browser_bridge = Path("out/browser/browser_http_bridge.o")
+    user_compile(n, browser_bridge, "user/browser/browser_http_bridge.cpp", "$user_cflags", common_implicit + browser_headers)
+    browser_objs.append(browser_bridge)
     user_compile(n, browser_start, "user/browser/browser_start.cpp", "$user_cflags", common_implicit + browser_headers)
+    # Keep the optimized heap local to the browser process. Its TLS startup,
+    # hosted libraries and XAPI callbacks must all use the same malloc family.
+    # BROWSER_HEAP_BINS=0 restores the ordinary runtime for comparison/rollback.
+    browser_runtime = browser_core
+    browser_stdlib = Path("out/browser/stdlib_bins.o")
+    user_compile(n, browser_stdlib, "user/xapi/stdlib.cpp", "$user_cflags -DXAPI_HEAP_BINS=1",
+                 common_implicit + [Path("user/xapi/heap_bins.h")])
+    if os.environ.get("BROWSER_HEAP_BINS", "1") != "0":
+        browser_runtime = [browser_stdlib if obj == Path("out/xapi/stdlib.cpp.o") else obj for obj in browser_core]
     n.build(
         "out/browser.elf",
         "link_browser",
-        browser_core + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
-        implicit=[browser_builtins],
+        browser_runtime + [liballoc, browser_start] + browser_objs + litehtml_objs + gumbo_objs + webp_objs + quickjs_objs + [Path("out/httpget/https_client.o"), Path("out/httpget/http_tls_compat.o")] + mbedtls_objs,
+        implicit=[browser_builtins, Path("user/browser/browser_eh_frame.ld")],
     )
     targets.append(Path("out/browser.elf"))
 
@@ -958,6 +1081,24 @@ def kmods(n: Ninja) -> list[Path]:
         e1000_objs.append(obj)
     n.build("out/e1000.sys", "kmod_link", e1000_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
     targets.append(Path("out/e1000.sys"))
+
+    n.comment("KMOD: RTL8139 PCI network driver")
+    rtl8139_objs: list[Path] = []
+    for src in find_files("kmod/rtl8139", (".cpp",), max_depth=1):
+        obj = Path("out/kmod/rtl8139") / src.name.replace(".cpp", ".o")
+        n.build(obj, "kmod_rtl8139_cxx", src)
+        rtl8139_objs.append(obj)
+    n.build("out/rtl8139.sys", "kmod_link", rtl8139_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
+    targets.append(Path("out/rtl8139.sys"))
+
+    n.comment("KMOD: legacy/transitional VirtIO network driver")
+    virtio_net_objs: list[Path] = []
+    for src in find_files("kmod/virtio-net", (".cpp",), max_depth=1):
+        obj = Path("out/kmod/virtio-net") / src.name.replace(".cpp", ".o")
+        n.build(obj, "kmod_virtio_net_cxx", src)
+        virtio_net_objs.append(obj)
+    n.build("out/virtio-net.sys", "kmod_link", virtio_net_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
+    targets.append(Path("out/virtio-net.sys"))
 
     # Netserver vendors lwIP, but this OS glue supports only the subset below.
     # Avoid enabling extra lwIP files accidentally because some depend on PPP or
@@ -985,6 +1126,12 @@ def kmods(n: Ninja) -> list[Path]:
         "lwip/core/ipv4/icmp.c",
         "lwip/core/ipv4/ip4.c",
         "lwip/core/ipv4/ip4_addr.c",
+        "lwip/core/ipv6/icmp6.c",
+        "lwip/core/ipv6/ethip6.c",
+        "lwip/core/ipv6/ip6.c",
+        "lwip/core/ipv6/ip6_addr.c",
+        "lwip/core/ipv6/nd6.c",
+        "lwip/core/ipv6/mld6.c",
         "lwip/netif/ethernet.c",
         "lwip/api/api_lib.c",
         "lwip/api/api_msg.c",
@@ -1144,6 +1291,7 @@ def write_if_changed(path: Path, content: str) -> bool:
 
 
 def main() -> None:
+    require_unlocked(ROOT)
     # Generation is deterministic for a given checkout/environment.  Toolchain
     # probes happen here so generated flags and Rust library paths are visible
     # at the top of build.ninja.
@@ -1155,6 +1303,10 @@ def main() -> None:
         help="write the manifest, then fail if it changed so Ninja can be rerun with the fresh graph",
     )
     args = parser.parse_args()
+
+    installer_fs = os.environ.get("INSTALLER_FS", "fat32")
+    if installer_fs not in ("fat32", "ext4"):
+        parser.error("INSTALLER_FS must be fat32 or ext4")
 
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
@@ -1169,6 +1321,7 @@ def main() -> None:
     n.comment("Generated by tools/gen_ninja.py. Run `ninja reconfigure` after changing the build graph.")
     n.comment("Edit tools/gen_ninja.py, not this generated build.ninja file.")
     n.var("ninja_required_version", "1.10")
+    n.var("installer_fs", installer_fs)
     n.var("cc", os.environ.get("CC", os.environ.get("COMPILER_PREFIX", "") + "clang"))
     n.var("cxx", os.environ.get("CPP", os.environ.get("COMPILER_PREFIX", "") + "clang++"))
     n.var("nasm", os.environ.get("NASM", os.environ.get("COMPILER_PREFIX", "") + "nasm"))
@@ -1188,6 +1341,12 @@ def main() -> None:
     # root_objects(); one scan owns both display and build behavior.
     provider_config = load_kernel_provider_config()
     provider_base = str(provider_config.get("provider_base", "OpenXJ380")).strip("/")
+    # Check the selected provider's reviewed native driver inputs before
+    # emitting compile/link edges. This is a scoped source drift guard.
+    ext4_provider = ROOT / provider_base
+    if (ext4_provider / "driver/fs/ext4").is_dir():
+        subprocess.run([sys.executable, str(ext4_provider / "tools/check_ext4_sources.py"),
+                        "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
     root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
     root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
     nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()
@@ -1199,6 +1358,7 @@ def main() -> None:
         p
         for p in find_files("user/xapi", (".cpp", ".S"))
         if p.name not in ("start.cpp", "constart.cpp")
+        and "network" not in p.relative_to(ROOT / "user/xapi").parts
     )
     n.var("BUILTIN_XHCI", "1" if builtin_xhci else "0")
     n.var("KERNEL_PROVIDER", "OpenXJ380")
@@ -1213,11 +1373,13 @@ def main() -> None:
     n.var_list("XAPI_HEADERS", headers("user/xapi/include"))
     n.var_list("USER_HEADERS", headers("user/include"))
     n.var_list("BROWSER_HEADERS", headers("user/browser"))
-    n.var_list("BOOT_HEADERS", find_files("boot/include", (".h", ".hpp")))
+    n.var_list("BOOT_HEADERS", find_files("boot/include", (".h", ".hpp")) + [Path("include/efi/root_binding.h")])
     n.var_list("LIBVTERM_SOURCES", find_files("third_party/libvterm/src", (".c",), max_depth=1))
     n.var_list("LITEHTML_SOURCES", find_files("third_party/litehtml/src", (".cpp",), max_depth=1))
     n.var_list("GUMBO_SOURCES", find_files("third_party/litehtml/src/gumbo", (".c",), max_depth=1))
     n.var_list("KMOD_E1000_SOURCES", find_files("kmod/e1000", (".cpp",), max_depth=1))
+    n.var_list("KMOD_RTL8139_SOURCES", find_files("kmod/rtl8139", (".cpp",), max_depth=1))
+    n.var_list("KMOD_VIRTIO_NET_SOURCES", find_files("kmod/virtio-net", (".cpp",), max_depth=1))
     n.line()
     # Emit uppercase canonical flag variables first, then lowercase aliases for
     # older generated rule bodies.  That makes the build options readable while
@@ -1242,12 +1404,12 @@ def main() -> None:
     n.var("MBEDTLS_CCFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/include/mbed_compat -I ./user/xapi/include -I ./user/include -I ./include -I ./third_party/mbedtls-src/include -DMBEDTLS_USER_CONFIG_FILE='\"mbed_compat/xj380_mbedtls_user_config.h\"' -DMBEDTLS_NO_UDBL_DIVISION -MMD -MP")
     n.var("LITEHTML_INCLUDE_DIRS", "-I ./third_party/litehtml/include -I ./third_party/litehtml/include/litehtml -I ./third_party/litehtml/src -I ./third_party/litehtml/src/gumbo -I ./third_party/litehtml/src/gumbo/include -I ./third_party/litehtml/src/gumbo/include/gumbo")
     n.var("WEBP_INCLUDE_DIRS", "-I ./user/browser/third_party/libwebp")
-    n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -DLITEHTML_KEEP_GUMBO_OUTPUT -MMD -MP")
+    n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -MMD -MP")
     n.var("BROWSER_HOSTED_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c11 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DNDEBUG -DHAVE_CONFIG_H -MMD -MP")
     n.var("LIBVTERM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c99 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./third_party/libvterm/include -I ./third_party/libvterm/src -MMD -MP")
     n.var("KMOD_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -Wno-writable-strings -Wno-c++11-narrowing -fPIC -fvisibility=hidden -MMD -MP")
-    n.var("NETSERVER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 -fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP -I./include -I./kmod/netserver/lwip/include -I./kmod/netserver")
-    n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS -MMD -MP -I./include -I./kmod/netserver/lwip/include -I./kmod/netserver")
+    n.var("NETSERVER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 -fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP -I./include -I./kmod/netserver -I./kmod/netserver/lwip/include")
+    n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS -MMD -MP -I./include -I./kmod/netserver -I./kmod/netserver/lwip/include")
     n.var("opt", "$OPT_FLAG")
     n.var("rust_opt", "$RUST_OPT_FLAG")
     n.var("diagnostic_color", "$DIAGNOSTIC_COLOR")
@@ -1319,18 +1481,20 @@ def main() -> None:
     n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
     n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
     n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
-    n.rule("user_ld", "$user_ld -Ttext=0x200000 $in -o $out", log_desc("LD", "$out"))
+    n.rule("user_ld", "$user_ld -Ttext=0x200000 --start-group $in --end-group -o $out", log_desc("LD", "$out"))
     n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color -O0 -g -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
     n.rule("mbedtls_cc", "mkdir -p $$(dirname $out) && $user_cc $mbedtls_ccflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("browser_builtins", "mkdir -p $$(dirname $out) && python3 tools/ninja_build.py browser-builtins > $out", log_desc("FIND", "browser builtins"))
-    n.rule("link_with_builtins", "$user_ld $ldflags $in $$(cat out/browser-builtins.path) -o $out", log_desc("LD", "$out"))
+    n.rule("link_with_builtins", "$user_ld $ldflags --start-group $in $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("browser_hosted_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
-    n.rule("litehtml_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fno-exceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
+    n.rule("litehtml_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_encodings_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("link_browser", "$user_ld -Ttext=0x200000 --gc-sections --wrap=free $in --start-group $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
+    n.rule("link_browser", "$user_ld -Ttext=0x200000 -T user/browser/browser_eh_frame.ld --gc-sections --wrap=free --wrap=gumbo_parse_with_options --wrap=gumbo_destroy_output --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("kmod_e1000_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("kmod_rtl8139_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("kmod_virtio_net_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("kmod_xhci_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./kmod/xhci -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("netserver_cc", "mkdir -p $$(dirname $out) && $cc $netserver_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in"), depfile="$out.d")
@@ -1349,6 +1513,7 @@ def main() -> None:
         "user/launcher/launcher.rs",
         "user/launcher/xapi_keys.rs",
         "user/rust_i18n.rs",
+        "user/rust_text.rs",
         "user/elfrun/elfrun.cpp",
         "user/msgtest.cpp",
     ]
@@ -1358,7 +1523,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1371,7 +1536,8 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/kernel_provider.json", "always_refresh_manifest"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+         "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
     )
@@ -1380,7 +1546,8 @@ def main() -> None:
     n.build("kernel/build_config.h", "gen_config")
 
     kernel_objs = root_objects(n, nasm_files, asm_files, c_files, cpp_files)
-    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=find_files("boot/include", (".h",)))
+    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
+            implicit=find_files("boot/include", (".h",)) + [Path("include/efi/root_binding.h")])
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1430,24 +1597,29 @@ def main() -> None:
         ["vdisk", "XJ380.img"],
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
     n.build(
         "complete",
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py"],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
         ["installer.system.stage", "out/system-payload.pak"],
         "python_cmd",
         all_deps,
-        variables={"cmd": "installer-system-stage", "desc": log_desc("STAGE", "installer system")},
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
+        variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
+                   "desc": log_desc("STAGE", "installer system")},
     )
     n.build(
         ["installer.root.stage", "out/installer-root.pak"],
         "python_cmd",
         all_deps,
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
     n.build(
@@ -1456,7 +1628,7 @@ def main() -> None:
         ["installer.system.stage", "installer.root.stage"],
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
-    n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["vdisk"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
+    n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
     n.build("run", "python_cmd", ["vdisk"], variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})
     n.build("run-complete", "python_cmd", ["complete"], variables={"cmd": "run", "desc": log_desc("RUN", "complete QEMU"), "pool": "console"})
     n.build("justrun", "python_cmd", variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})

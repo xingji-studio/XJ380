@@ -28,10 +28,51 @@ sudo apt install qemu-system -y
 
 ```bash
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja check.tools
-ninja -f build.ninja all
+./ninja -f build.ninja check.tools
+./ninja -f build.ninja all
 ```
+
+根目录存在 `.dontclean` 时，项目正在使用，构建、清理及其他操作会被拒绝。
+需要暂停操作时执行 `touch .dontclean`，使用结束后手动 `rm .dontclean`。
+统一使用 `./ninja`，以同时保护 `-t clean` 等系统 Ninja 内置操作；保留 `ninja` 写法的
+PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUILD_LOCK.md)。
+
+## 打包磁盘镜像
+
+`./ninja -f build.ninja vdisk` 生成 FAT32 系统镜像。`VDISK_SIZE_MIB` 设置整盘容量，默认
+3072 MiB；`VDISK_IMAGE` 可指定输出及运行镜像：
+
+```bash
+VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja justrun
+```
+
+原生 Apache-2.0 ext4 驱动已接入普通 VFS，支持日志读写、创建、删除、增长、
+截断、重命名及 xattr。可生成 ext4 系统根分区＋FAT32 EFI 引导分区：
+
+```bash
+VDISK_FS=ext4 VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja justrun
+# 对已编译的产物直接打包：
+python3 tools/ninja_build.py vdisk --fs ext4 --image out/XJ380-ext4.img
+```
+
+默认打包仍为 FAT32。原生安装器支持全新安装 ext4＋FAT32 双分区，旧安装路径保留 FAT32。
+ext4 镜像通过 GUID、文件系统 UUID 和
+内核校验绑定引导分区与系统分区；单独替换其中一份内核会被拒绝启动，应重新打包
+完整镜像。支持范围、掉电恢复测试和许可证审查见 [ext4 文档](docs/EXT4.md)。
 
 ## 更新版本信息
 
 需要手动更改 ``stage_image_base.sh`` 和 ``build_settings.h`` 。
+
+## 系统配置目录 `/config`
+
+系统根目录规定包含 `/config`，用于集中保存 XJ380 原生组件、服务及应用的系统级配置，
+职责类似 Linux 的 `/etc`。新建原生全局配置应按组件划分子目录；用户个人设置、日志和缓存
+应存放在各自的目录。`/etc` 继续用于 Linux/POSIX 兼容程序和软件包，已有 `/system/config`
+路径保留，现有配置不会自动迁移。
+
+用途、目录分工及维护约定见 [配置目录说明](docs/CONFIG.md)。该文档在构建时同步安装为
+系统中的 `/config/README.md`，磁盘镜像、安装器目标系统及安装器临时根文件系统均包含它。
+修改后需重新制作对应镜像，例如运行 `./ninja -f build.ninja vdisk`。

@@ -29,6 +29,9 @@ typedef struct WINDOWLS
     uint32_t  restore_height;
     bool      can_maximize;
     bool      can_resize;
+    uint64_t  ime_user_handle, ime_control;
+    uint32_t  ime_context_flags;
+    int32_t   ime_caret_x, ime_caret_y;
 } WINDOWLS;
 
 typedef struct WIN_THEME
@@ -92,5 +95,29 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
 void resize_theme_width(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t swidth, uint32_t height);
 void resize_theme_height(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);
 void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);
+
+// The gate pins WINDOWLS/sheet lifetime across a GUI call. It is recursive
+// only for the owning TCB; spin-locked metadata never covers slow GUI work.
+void window_lifetime_lock();
+void window_lifetime_unlock();
+
+class WindowLifetimeGuard
+{
+    bool locked;
+
+public:
+    explicit WindowLifetimeGuard(bool enabled = true) : locked(enabled)
+    {
+        if (locked) window_lifetime_lock();
+    }
+
+    ~WindowLifetimeGuard()
+    {
+        if (locked) window_lifetime_unlock();
+    }
+
+    WindowLifetimeGuard(const WindowLifetimeGuard &) = delete;
+    WindowLifetimeGuard &operator=(const WindowLifetimeGuard &) = delete;
+};
 
 #endif

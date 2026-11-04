@@ -427,12 +427,14 @@ void litehtml::flex_line::init(pixel_t container_main_size, bool fit_container, 
 			pixel_t el_ret_width = item->el->render(0,
 												0,
 												self_size, fmt_ctx, false);
+			const auto height_mode = item->has_definite_column_height(self_size) ?
+				containing_block_context::size_mode_exact_height : 0;
 			item->el->render(0,
 							 0,
 							 self_size.new_width_height(el_ret_width - item->el->content_offset_width(),
 														item->main_size - item->el->content_offset_height(),
 														containing_block_context::size_mode_exact_width |
-														containing_block_context::size_mode_exact_height),
+														height_mode),
 							 fmt_ctx, false);
 			main_size += item->el->height();
 			cross_size = std::max(cross_size, item->el->width());

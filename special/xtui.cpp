@@ -1,3 +1,9 @@
+#include <highlight_notice.h>
+#include <input_method.h>
+#include <user/permissions.h>
+#include <user/process_launch.h>
+#include <pipe.h>
+#include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -37,6 +43,7 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/syscall.h>
 #include "../kernel/build_settings.h"
 #include <user/ctrlmenu.h>
@@ -54,8 +61,8 @@ extern mouse_dec ms_dec;
 
 static constexpr uint32_t POWER_CONFIRM_WIDTH  = 420;
 static constexpr uint32_t POWER_CONFIRM_HEIGHT = 142;
-static constexpr uint32_t POWER_CONFIRM_OK_X1  = 238;
-static constexpr uint32_t POWER_CONFIRM_OK_X2  = 328;
+static constexpr uint32_t POWER_CONFIRM_OK_X1  = 204;
+static constexpr uint32_t POWER_CONFIRM_OK_X2  = 294;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y1 = 100;
 static constexpr uint32_t POWER_CONFIRM_BTN_Y2 = 126;
 static constexpr uint64_t XAPI_WAIT_POLL_NS     = 1000000ULL;
@@ -186,11 +193,12 @@ void do_xapi_GetSystemVersion(uint64_t str)
 
 void do_xapi_GetCurrentUser(uint64_t dst)
 {
-    if (dst == 0 || current_user == NULL) return;
+    UserInfo *user = task_effective_user();
+    if (dst == 0 || user == NULL) return;
     xapi_type_UserInfo info;
     memset(&info, 0, sizeof(info));
-    strncpy(info.name, current_user->name, sizeof(info.name) - 1);
-    info.user_type = current_user->user_type;
+    strncpy(info.name, user->name, sizeof(info.name) - 1);
+    info.user_type = user->user_type;
     copy_to_user_pagedir(xapi_current_pagedir(), (void *)dst, &info, sizeof(info));
 }
 
@@ -241,6 +249,8 @@ uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password)
     ret = user_session_login(kusername, kpassword);
     if (ret == 0 && current_user != NULL)
     {
+        highlight_notice_reset_session();
+        clipboard_reset_session();
         migrate_user_settings_after_login(current_user->name);
         user_session_set_ready(true);
     }
@@ -265,6 +275,8 @@ uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password)
     ret = user_session_create_first(kusername, kpassword);
     if (ret == 0 && current_user != NULL)
     {
+        highlight_notice_reset_session();
+        clipboard_reset_session();
         migrate_user_settings_after_login(current_user->name);
         user_session_set_ready(true);
     }
@@ -371,15 +383,12 @@ char do_xapi_Getch()
         }
         if (front_p->xtttp_stc->is_shell)
         {
-            // 等待命令行输入
-            front_p->xtttp_stc->wait_for_getch = true;
             while (true)
             {
-                if (!front_p->xtttp_stc->wait_for_getch) break;
+                int value = message_getch_try(front_p->xtttp_stc);
+                if (value >= 0) return (char)value;
                 scheduler_sleep_ns(XAPI_WAIT_POLL_NS);
             }
-            // found it!
-            return front_p->xtttp_stc->char_for_getch;
         }
         front_p = front_p->parent_task;
     }
@@ -474,6 +483,11 @@ static uint32_t control_center_launch_in_progress = 0;
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
+    return xj380_launch_control_center_with_credentials(parent, argv, XPCS_SESSION);
+}
+
+int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
+{
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
     uint32_t expected = 0;
@@ -490,7 +504,8 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
             pcb_t process = (pcb_t)node->data;
             if (process == NULL || process->exe_path == NULL) continue;
             if (process->status == DEATH || process->status == OUT || process->status == ZOMBIE) continue;
-            if (strcmp(process->exe_path, XJ380_CTRLMENU_PATH) == 0)
+            if (strcmp(process->exe_path, XJ380_CTRLMENU_PATH) == 0 &&
+                permissions_launch_matches(process, parent, source))
             {
                 // Copy the PID while locked; the process may exit after unlock.
                 pid = (int)process->pid;
@@ -500,7 +515,7 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0) pid = create_user_process_from_file((char *)XJ380_CTRLMENU_PATH, parent, argv);
+    if (pid < 0) pid = ime_launch_manager(parent, argv, source);
     // The process table protects the running instance. Release this reservation
     // after both successful and failed launches so a later request can retry.
     __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);
@@ -509,23 +524,20 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
 
 void do_xapi_Run(char *path)
 {
-    page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *upath = NULL;
     if (xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX) < 0) return;
     char  *fpath = vfs_cwd_path_build(upath);
     free(upath);
     if (fpath == NULL) return;
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        xj380_launch_control_center(get_current_task()->parent_group, NULL);
+        xj380_launch_control_center_with_credentials(get_current_task()->parent_group, NULL, XPCS_VISITOR);
     else
-        runfile(fpath);
-    switch_page_directory(caller_pagedir);
+        runfile(fpath, XPCS_VISITOR);
     free(fpath);
 }
 
-uint64_t do_xapi_RunArgs(char *path, char **argv)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source)
 {
-    page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
     if (ret < 0) return (uint64_t)ret;
@@ -551,13 +563,26 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = xj380_launch_control_center(get_current_task()->parent_group, kargv);
+        ret = xj380_launch_control_center_with_credentials(get_current_task()->parent_group, kargv, source);
     else
-        ret = create_user_process_from_file(fpath, get_current_task()->parent_group, kargv);
-    switch_page_directory(caller_pagedir);
+    {
+        ProcessLaunchOptions options;
+        options.credentials = source;
+        ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
+    }
     p_xapi_free_argv(kargv);
     free(fpath);
     return (uint64_t)ret;
+}
+
+uint64_t do_xapi_RunArgs(char *path, char **argv)
+{
+    return spawn_from_user(path, argv, XPCS_VISITOR);
+}
+
+uint64_t do_xapi_SpawnInherited(char *path, char **argv)
+{
+    return spawn_from_user(path, argv, XPCS_INHERIT);
 }
 
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
@@ -580,8 +605,9 @@ uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
 uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path, uint64_t out_path, uint64_t out_size)
 {
     if (out_path == 0 || out_size == 0) return (uint64_t)-EINVAL;
-
     page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
+    if (!user_range_mapped(caller_pagedir, (void *)out_path, MIN((size_t)out_size, (size_t)256)))
+        return (uint64_t)-EFAULT;
     char *dialog_title = NULL;
     char *dialog_path = NULL;
 
@@ -602,14 +628,34 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
 
     char mode_buf[16];
     snprintf(mode_buf, sizeof(mode_buf), "%llu", (unsigned long long)mode);
-    char *argv[5];
-    argv[0] = (char *)"/apps/system/filedlg.elf";
+    char result_fd[16];
+    snprintf(result_fd, sizeof(result_fd), "%d", XJ380_FILE_DIALOG_RESULT_FD);
+    char *argv[6];
+    argv[0] = (char *)XJ380_FILE_DIALOG_PATH;
     argv[1] = mode_buf;
     argv[2] = dialog_title != NULL ? dialog_title : (char *)"";
     argv[3] = dialog_path != NULL ? dialog_path : (char *)"";
-    argv[4] = NULL;
+    argv[4] = result_fd;
+    argv[5] = NULL;
 
-    int pid = create_user_process_from_file((char *)"/apps/system/filedlg.elf", get_current_task()->parent_group, argv);
+    vfs_node_t reader, writer;
+    int pid = pipefs_create_pair(&reader, &writer);
+    if (pid < 0)
+    {
+        free(dialog_title);
+        free(dialog_path);
+        return (uint64_t)pid;
+    }
+    PermissionDialogReaderScope result(reader);
+    ProcessLaunchOptions options;
+    options.credentials = XPCS_VISITOR;
+    options.file_dialog = true;
+    options.result_writer = writer;
+    {
+        PermissionDialogLaunchScope scope;
+        pid = create_user_process_with_options((char *)XJ380_FILE_DIALOG_PATH, get_current_task()->parent_group,
+                                               argv, options);
+    }
     switch_page_directory(caller_pagedir);
     free(dialog_title);
     free(dialog_path);
@@ -619,30 +665,15 @@ uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path
     switch_page_directory(caller_pagedir);
     if ((int64_t)wait_ret < 0) return wait_ret;
 
-    char result_path[256];
-    memset(result_path, 0, sizeof(result_path));
-    snprintf(result_path, sizeof(result_path), "/tmp/filedlg_%d.out", pid);
-
-    vfs_node_t node = vfs_open(result_path);
-    if (node == NULL) return (uint64_t)-ENOENT;
-
-    size_t copy_bytes = MIN((size_t)out_size, (size_t)node->size + 1);
-    char *buffer = (char *)calloc(copy_bytes, 1);
-    if (buffer == NULL)
-    {
-        vfs_close(node);
-        return (uint64_t)-ENOMEM;
-    }
-
-    if (copy_bytes > 1) vfs_read(node, buffer, 0, copy_bytes - 1);
+    // The fixed picker writes at most 255 bytes, smaller than the private pipe
+    // buffer. Waiting before reading therefore cannot block its result writer.
+    char buffer[256] = {};
+    size_t bytes = vfs_read(reader, buffer, 0, sizeof(buffer) - 1);
+    if ((int64_t)bytes < 0) return (uint64_t)-(vfs_last_error() ? vfs_last_error() : EIO);
+    if (bytes >= sizeof(buffer)) return (uint64_t)-EIO;
+    size_t copy_bytes = MIN((size_t)out_size, bytes + 1);
     buffer[copy_bytes - 1] = '\0';
-    vfs_close(node);
-
-    bool ok = copy_to_user_pagedir(xapi_current_pagedir(), (void *)out_path, buffer, copy_bytes);
-    free(buffer);
-    vfs_node_t cleanup_node = vfs_open_no_follow(result_path);
-    if (cleanup_node != NULL) vfs_delete(cleanup_node);
-    if (!ok) return (uint64_t)-EFAULT;
+    if (!copy_to_user_pagedir(caller_pagedir, (void *)out_path, buffer, copy_bytes)) return (uint64_t)-EFAULT;
     return 0;
 }
 
@@ -651,6 +682,40 @@ extern int clock_hour_offset;
 static int settings_json_normalize_language(int language)
 {
     return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+}
+
+static bool migrate_settings_resource_path(char *path, size_t capacity)
+{
+    if (strncmp(path, "/system/", 8)) return false;
+    const char *relative = path + 8;
+    const char *directories[] = {"font", "icon", "theme", "foxland"};
+    bool legacy = false;
+    for (const char *directory : directories)
+    {
+        size_t length = strlen(directory);
+        if (!strncmp(relative, directory, length) && (!relative[length] || relative[length] == '/')) legacy = true;
+    }
+    size_t length = strlen(relative);
+    if (!strchr(relative, '/') && length > 4 && !strcmp(relative + length - 4, ".png")) legacy = true;
+    if (!legacy || strlen(path) + 10 >= capacity) return false;
+    memmove(path + 18, relative, length + 1);
+    memcpy(path, "/system/resources/", 18);
+    return true;
+}
+
+static bool settings_resources_need_migration(const xapi_JsonValue *root)
+{
+    const char *keys[] = {"background", "ctrlmenu_background"};
+    for (const char *key : keys)
+    {
+        const xapi_JsonValue *value = xapi_jsonObjectGet(root, key);
+        if (!value || value->type != XAPI_JSON_VALUE_STRING || !value->as.stringValue) continue;
+        char path[256];
+        if (strlen(value->as.stringValue) >= sizeof(path)) continue;
+        strcpy(path, value->as.stringValue);
+        if (migrate_settings_resource_path(path, sizeof(path))) return true;
+    }
+    return false;
 }
 
 static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
@@ -880,6 +945,9 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
         if (!has_language) language = settings_json_normalize_language(legacy->Language);
     }
 
+    migrate_settings_resource_path(background, sizeof(background));
+    migrate_settings_resource_path(ctrlmenu_background, sizeof(ctrlmenu_background));
+
     // Keep arbitrary JSON settings intact while replacing or adding the
     // migrated settings and the independent Control Center/login background.
     const size_t json_capacity = 131072;
@@ -984,7 +1052,7 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
         return false;
     }
 
-    vfs_node_t node = vfs_open(path);
+    vfs_node_t node = vfs_open_no_follow(path);
     if (node == NULL)
     {
         if (vfs_mkfile(path) != EOK)
@@ -992,9 +1060,9 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
             free(json);
             return false;
         }
-        node = vfs_open(path);
+        node = vfs_open_no_follow(path);
     }
-    if (node == NULL || (node->type & file_dir))
+    if (node == NULL || (node->type & (file_dir | file_symlink)))
     {
         if (node != NULL) vfs_close(node);
         free(json);
@@ -1009,6 +1077,8 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
 
 static void migrate_user_settings_after_login(const char *username)
 {
+    PermissionProfileScope scope(username);
+
     if (username == NULL || username[0] == '\0') return;
 
     set_mouse_wheel_reverse(false);
@@ -1022,7 +1092,13 @@ static void migrate_user_settings_after_login(const char *username)
     memset(&existing_document, 0, sizeof(existing_document));
     bool json_valid = false;
     bool json_complete = false;
-    vfs_node_t json_node = vfs_open(json_path);
+    vfs_node_t json_node = vfs_open_no_follow(json_path);
+    if (json_node && (json_node->type & file_symlink))
+    {
+        vfs_close(json_node);
+        settings_apply_input_settings(NULL);
+        return;
+    }
     if (json_node != NULL && !(json_node->type & file_dir) && json_node->size > 0 && json_node->size <= 65535)
     {
         char *text = (char *)malloc((size_t)json_node->size + 1);
@@ -1058,9 +1134,9 @@ static void migrate_user_settings_after_login(const char *username)
     // Missing or invalid input keys use defaults without replacing valid values.
     settings_apply_input_settings(json_valid ? existing_document.root : NULL);
 
-    if (json_valid && json_complete)
+    if (json_valid && json_complete && !settings_resources_need_migration(existing_document.root))
     {
-        vfs_node_t stale = vfs_open(legacy_path);
+        vfs_node_t stale = vfs_open_no_follow(legacy_path);
         if (stale != NULL)
         {
             vfs_delete(stale);
@@ -1073,8 +1149,8 @@ static void migrate_user_settings_after_login(const char *username)
     SettingsDataFileFormat legacy;
     memset(&legacy, 0, sizeof(legacy));
     bool have_legacy = false;
-    vfs_node_t legacy_node = vfs_open(legacy_path);
-    if (legacy_node != NULL && !(legacy_node->type & file_dir) && legacy_node->size >= sizeof(legacy) &&
+    vfs_node_t legacy_node = vfs_open_no_follow(legacy_path);
+    if (legacy_node != NULL && !(legacy_node->type & (file_dir | file_symlink)) && legacy_node->size >= sizeof(legacy) &&
         vfs_read(legacy_node, &legacy, 0, sizeof(legacy)) == sizeof(legacy))
         have_legacy = true;
     if (legacy_node != NULL) vfs_close(legacy_node);
@@ -1082,7 +1158,7 @@ static void migrate_user_settings_after_login(const char *username)
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
     {
-        legacy_node = vfs_open(legacy_path);
+        legacy_node = vfs_open_no_follow(legacy_path);
         if (legacy_node != NULL) vfs_delete(legacy_node);
     }
     xapi_freeJsonDocument(&existing_document);
@@ -1090,13 +1166,14 @@ static void migrate_user_settings_after_login(const char *username)
 
 void do_xapi_FlushTime()
 {
-    if (current_user == NULL) return;
+    const UserInfo *owner = task_effective_user();
+    if (owner == NULL) return;
     clock_hour_offset = 8;
 
     char setfile_path[256];
     memset(setfile_path, 0, 256);
     strcat(setfile_path, "/users/");
-    strcat(setfile_path, current_user->name);
+    strcat(setfile_path, owner->name);
     strcat(setfile_path, "/settings.json");
     vfs_node_t v = vfs_open(setfile_path);
     if (!v) return;
@@ -1293,19 +1370,20 @@ static void xapi_draw_power_confirm(SHEET *sheet, uint64_t action)
     draw_rect(sht_img, sheet, POWER_CONFIRM_WIDTH - 1, 0, POWER_CONFIRM_WIDTH - 1, POWER_CONFIRM_HEIGHT - 1,
               {0xd8, 0xe0, 0xeb, 0xff});
 
-    print_box_ttf(sht_img, sheet, (char *)title, {0x15, 0x22, 0x35, 0xff}, 24, 20, 16);
-    print_box_ttf(sht_img, sheet, (char *)body, {0x60, 0x70, 0x85, 0xff}, 24, 54, 11);
-    print_box_ttf(sht_img, sheet, (char *)"按 Enter 确认，Esc 取消", {0x60, 0x70, 0x85, 0xff}, 24, 80, 10);
+    text_draw_in_rect(sheet, title, {0x15, 0x22, 0x35, 0xff}, 24, 16, 372, 34, 16);
+    text_draw_in_rect(sheet, body, {0x60, 0x70, 0x85, 0xff}, 24, 52, 372, 24, 11);
+    text_draw_in_rect(sheet, "按 Enter 确认，Esc 取消", {0x60, 0x70, 0x85, 0xff}, 24, 78, 372, 20, 10);
 
     draw_rect(sht_img, sheet, POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y1, POWER_CONFIRM_OK_X2, POWER_CONFIRM_BTN_Y2,
               {0x28, 0x78, 0xf0, 0xff});
-    print_box_ttf(sht_img, sheet, (char *)"确认", {0xff, 0xff, 0xff, 0xff}, POWER_CONFIRM_OK_X1 + 28,
-                  POWER_CONFIRM_BTN_Y1 + 6, 10);
+    text_draw_in_rect(sheet, "确认", {0xff, 0xff, 0xff, 0xff}, POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y1,
+                      POWER_CONFIRM_OK_X2 - POWER_CONFIRM_OK_X1, POWER_CONFIRM_BTN_Y2 - POWER_CONFIRM_BTN_Y1,
+                      10, false, true);
 
     draw_rect(sht_img, sheet, POWER_CONFIRM_OK_X2 + 12, POWER_CONFIRM_BTN_Y1, POWER_CONFIRM_OK_X2 + 102,
               POWER_CONFIRM_BTN_Y2, {0xee, 0xf2, 0xf7, 0xff});
-    print_box_ttf(sht_img, sheet, (char *)"取消", {0x15, 0x22, 0x35, 0xff}, POWER_CONFIRM_OK_X2 + 40,
-                  POWER_CONFIRM_BTN_Y1 + 6, 10);
+    text_draw_in_rect(sheet, "取消", {0x15, 0x22, 0x35, 0xff}, POWER_CONFIRM_OK_X2 + 12,
+                      POWER_CONFIRM_BTN_Y1, 90, POWER_CONFIRM_BTN_Y2 - POWER_CONFIRM_BTN_Y1, 10, false, true);
 }
 
 static bool xapi_confirm_power_action(uint64_t action)

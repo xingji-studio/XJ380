@@ -1,4 +1,5 @@
 #pragma once
+#include "xclipboard.h"
 
 #include "./stdint.h"
 #include "./krlibc.h"
@@ -131,6 +132,7 @@
 #define SYS_NEWFSTATAT 262
 #define SYS_UNLINKAT 263
 #define SYS_RENAMEAT 264
+#define SYS_UTIMENSAT 280
 #define SYS_LINKAT 265
 #define SYS_SYMLINKAT 266
 #define SYS_READLINKAT 267
@@ -382,3 +384,39 @@ uint64_t enter_syscall(uint64_t syscall_number, uint64_t arg1, uint64_t arg2, ui
 #ifdef __cplusplus
 }
 #endif
+
+// Input method ABI v1. MSG_CHAR continues to carry one packed UTF-8 character.
+#define XAPI_IME_REGISTER         7474
+#define XAPI_IME_ENUM             7475
+#define XAPI_IME_GET_STATE        7476
+#define XAPI_IME_SET_ACTIVE       7477
+#define XAPI_IME_UNREGISTER       7478
+#define XAPI_IME_ATTACH           7479
+#define XAPI_IME_GET_EVENT        7480
+#define XAPI_IME_REPLY_EVENT      7481
+#define XAPI_IME_UPDATE_UI        7482
+#define XAPI_IME_SET_MODE         7483
+#define XAPI_IME_SET_CONTEXT      7484
+#define XAPI_IME_USER_DATA        7485
+
+// Process-lifetime global screen capture protection.
+#define XAPI_SET_SECRET           7486
+
+// GUI animation ABI v1.
+#define XAPI_ANIMATION_START   7487
+#define XAPI_ANIMATION_CONTROL 7488
+#define XAPI_ANIMATION_QUERY   7489
+#define XAPI_ANIMATION_RELEASE 7490
+
+#include "xhighlight.h"
+
+#include "xaudio.h"
+
+#define XAPI_LIFT_PERMISSIONS 7496
+#define XAPI_GET_CURRENT_PERMISSIONS 7497
+#define XAPI_REQUEST_PERMISSIONS 7498
+#define XAPI_SPAWN_INHERITED 7499
+#define XAPI_QUERY_FILE_ACCESS 7500
+#define XAPI_REQUEST_FILE_ACCESS 7501
+
+#define XAPI_REQUEST_SPECIAL_PERMISSION 7502

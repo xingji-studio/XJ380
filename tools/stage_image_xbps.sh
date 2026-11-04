@@ -57,7 +57,7 @@ install_busybox_applet()
 
     {
         printf '%s\n' '#!/bin/sh'
-        printf 'exec /apps/busybox %s "$@"\n' "$app"
+        printf 'exec /apps/busybox/busybox %s "$@"\n' "$app"
     } > "$root$dst"
     chmod 755 "$root$dst"
 }
@@ -185,7 +185,7 @@ stage_busybox_links()
     fi
 
     if [ -e "$busybox" ]; then
-        copy_to "$busybox" "$root/apps/busybox"
+        copy_to "$busybox" "$root/apps/busybox/busybox"
         for app in \
             sh ash cat chmod chown chgrp cp date echo env false grep install ln ls mkdir mv printf pwd \
             readlink rm rmdir sed sort stat sync test touch tr true uname uniq xargs awk

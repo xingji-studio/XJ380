@@ -73,7 +73,7 @@ extern "C" __attribute__((force_align_arg_pointer)) void xapi_start(int argc, ch
     }
 
     char *execve_argv[2] = {"-xj380sys-terminal-app-mode"};
-    xapi_Execve("/apps/system/shell.elf", execve_argv, NULL);
+    xapi_Execve("/apps/system/shell/shell.elf", execve_argv, NULL);
 
     if (main != NULL)
     {

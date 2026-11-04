@@ -1,3 +1,4 @@
+#include <ime_utf8.h>
 #include "../xapi/include/krlibc.h"
 #include "../xapi/include/x3api.h"
 #include "convert.h"
@@ -56,7 +57,7 @@ void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         switch (Type)
         {
-        case MSG_CHAR: terminal_child_putchar((char)lData); break;
+        case MSG_CHAR: terminal_child_putchar(lData); break;
         case MSG_SPCHAR:
             if (lData == '\n') { terminal_child_submit_line(); }
             if (lData == '\b') { terminal_child_backspace(); }
@@ -87,7 +88,7 @@ static void poll_external_command_prompt()
     shell_running_external_pid = -1;
     shell_prompt_pending = false;
     if (cur_x != 8) { newline(); }
-    paint_arrow_sign(2, cur_y + 4);
+    paint_arrow_sign(2, cur_y);
 }
 
 static int shell_main_impl(int argc, char *argv[], char *envp[])
@@ -100,8 +101,11 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     Winfo.height = TML_Y;
     Winfo.sets   = XWIN_NORMAL;
     xapi_CreateWindow(&handle, &Winfo);
-    xapi_SetIcon(handle, "/system/icon/terminal.png");
+    xapi_SetIcon(handle, "/system/resources/icon/terminal.png");
     SetMsgPrcor(handle, shell_MessagePrcor);
+    XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
+    ime.window = handle; ime.control = 1; ime.flags = XIME_CONTEXT_ENABLED; ime.caret_x = 10; ime.caret_y = 30;
+    xapi_ImeSetContext(&ime);
 
     mark_terminal();
 
@@ -126,7 +130,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     print_to_console_zh("XINGJI SpaceTerminal for XJ380");
     print_to_console_zh(shell_tr("版权所有(C) XINGJI Interactive Software 2017-2026。保留所有权利。",
                                  "Copyright (C) XINGJI Interactive Software 2017-2026. All rights reserved."));
-    paint_arrow_sign(2, 40);
+    paint_arrow_sign(2, cur_y);
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
     xapi_RefreshWindow(handle);

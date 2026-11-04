@@ -1,11 +1,14 @@
 #pragma once
 
 #include <proto.hpp>
+#include <xtext.h>
+#include <installer/native_protocol.h>
 
 struct WINDOW_HANDLE
 {
     WINDOWLS *WindowNodePtr;
     bool      dirty;
+    bool      is_paint_surface;
     int       dirty_x1;
     int       dirty_y1;
     int       dirty_x2;
@@ -58,6 +61,7 @@ typedef struct {
 #define SXAH_INSTALLER_LOG              128956723895689226
 #define SXAH_INSTALLER_START_OPTIONS    128956723895689227
 #define SXAH_INSTALLER_PRECHECK_OPTIONS 128956723895689228
+#define SXAH_INSTALLER_NATIVE XJ_INST_NATIVE_SYSCALL
 
 #define SXAH_CHECK_TERMINAL_INIT_STATUS  3801    // 查询终端初始化状态
 
@@ -278,7 +282,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_TYPE_MASK          0x0f
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7472
+// 当前最大号：7495（音频）
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -329,6 +333,7 @@ int do_xapi_DrawRect_fill(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2
 int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color);
 // int do_xapi_DrawCircle_fill(uint64_t handle, uint32_t x, uint32_t y, uint32_t radius, uint32_t color);
 // int do_xapi_DrawCircle(uint64_t handle, uint32_t x, uint32_t y, uint32_t radius, uint32_t color);
+int64_t do_xapi_TextLayout(uint64_t request);
 int do_xapi_DrawText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint32_t size, uint32_t color);
 int do_xapi_DrawTextl(uint64_t handle, uint64_t place, uint64_t str, uint32_t size, uint32_t color, uint64_t i_width);
 int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, uint32_t size, uint32_t color);
@@ -378,6 +383,10 @@ void do_xapi_DeleteRightButtonMenu(uint64_t handle);
 int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
 void do_xapi_Run(char *path);
 uint64_t do_xapi_RunArgs(char *path, char **argv);
+uint64_t do_xapi_SpawnInherited(char *path, char **argv);
+uint64_t do_xapi_QueryFileAccess(uint64_t path, uint64_t access);
+uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64_t offered);
+uint64_t do_xapi_RequestSpecialPermission(uint64_t spid);
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags);
 void do_xapi_FlushTime();
 uint64_t do_xapi_GetTaskList(uint64_t buffer, uint64_t max_count);
@@ -400,6 +409,8 @@ uint64_t do_xapi_InstallerPrecheckOptions(uint64_t options, uint64_t out);
 uint64_t do_xapi_InstallerProgress(uint64_t progress);
 uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out);
 uint64_t do_xapi_InstallerLog(uint64_t out);
+uint64_t do_xapi_InstallerNative(uint64_t operation, uint64_t request, uint64_t request_bytes,
+                                uint64_t response, uint64_t response_bytes);
 
 
 
@@ -412,3 +423,39 @@ void init_window_message(WINDOWLSP window, MsgPrcor func);
 bool init_notify_message(pcb_t process, uint64_t func);
 void message_thread(uint64_t arg);
 uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldatap, uint64_t funcp, uint64_t taskp);
+
+// Input method ABI v1. MSG_CHAR continues to carry one packed UTF-8 character.
+#define XAPI_IME_REGISTER         7474
+#define XAPI_IME_ENUM             7475
+#define XAPI_IME_GET_STATE        7476
+#define XAPI_IME_SET_ACTIVE       7477
+#define XAPI_IME_UNREGISTER       7478
+#define XAPI_IME_ATTACH           7479
+#define XAPI_IME_GET_EVENT        7480
+#define XAPI_IME_REPLY_EVENT      7481
+#define XAPI_IME_UPDATE_UI        7482
+#define XAPI_IME_SET_MODE         7483
+#define XAPI_IME_SET_CONTEXT      7484
+#define XAPI_IME_USER_DATA        7485
+
+// Process-lifetime global screen capture protection.
+#define XAPI_SET_SECRET           7486
+
+// GUI animation ABI v1.
+#define XAPI_ANIMATION_START   7487
+#define XAPI_ANIMATION_CONTROL 7488
+#define XAPI_ANIMATION_QUERY   7489
+#define XAPI_ANIMATION_RELEASE 7490
+
+#include "xhighlight.h"
+
+#include <xaudio.h>
+
+#define XAPI_LIFT_PERMISSIONS 7496
+#define XAPI_GET_CURRENT_PERMISSIONS 7497
+#define XAPI_REQUEST_PERMISSIONS 7498
+#define XAPI_SPAWN_INHERITED 7499
+#define XAPI_QUERY_FILE_ACCESS 7500
+#define XAPI_REQUEST_FILE_ACCESS 7501
+
+#define XAPI_REQUEST_SPECIAL_PERMISSION 7502

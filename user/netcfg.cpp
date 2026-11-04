@@ -1,6 +1,9 @@
+#include <xtext_layout.h>
 #include <libsys.h>
 #include <x3api.h>
 #include <xj380_i18n.h>
+#include <xnet_manager.h>
+#include <errno.h>
 
 static const int      NETCFG_WIDTH             = 760;
 static const int      NETCFG_HEIGHT            = 540;
@@ -12,9 +15,11 @@ static const int      NETCFG_LINE_LENGTH       = 96;
 static const int      NETCFG_HEADER_TEXT_MAX   = 52;
 static const int      NETCFG_INPUT_TEXT_MAX    = 72;
 static const int      NETCFG_SCROLL_STEP       = 3;
-static const int      NETCFG_STATUS_TOP        = 138;
-static const int      NETCFG_LINE_HEIGHT       = 16;
-static const int      NETCFG_STATUS_PANEL_TOP  = 132;
+#define NETCFG_LINE_HEIGHT (xtext_mono_cell().height)
+static const int      NETCFG_HELP_TOP          = 52;
+#define NETCFG_HELP_BOTTOM (NETCFG_HELP_TOP + 3 * NETCFG_LINE_HEIGHT + 12)
+#define NETCFG_STATUS_PANEL_TOP (NETCFG_HELP_BOTTOM + NETCFG_LINE_HEIGHT + 8)
+#define NETCFG_STATUS_TOP (NETCFG_STATUS_PANEL_TOP + 6)
 static const uint32_t NETCFG_COLOR_BG          = 0xf4f1ebff;
 static const uint32_t NETCFG_COLOR_PANEL       = 0xfffcf6ff;
 static const uint32_t NETCFG_COLOR_HEADER      = 0x264653ff;
@@ -253,7 +258,7 @@ static int netcfg_open_file(const char *path)
     if (path == NULL) {
         return -1;
     }
-    return (int)enter_syscall(SYS_OPEN, (uint64_t)path, 0, 0, 0, 0, 0);
+    return open(path, O_RDONLY);
 }
 
 static int netcfg_read_text_file(const char *path, char *buffer, size_t size)
@@ -294,52 +299,117 @@ static int netcfg_write_text_file(const char *path, const char *text)
     return wrote == expected ? 0 : -1;
 }
 
-static bool netcfg_text_contains(const char *text, const char *needle)
+static int netcfg_apply_dns_value(const char *value, const char *second = NULL)
 {
-    if (text == NULL || needle == NULL || needle[0] == '\0') {
-        return false;
+    if (!value || !value[0]) return -EINVAL;
+    XNetDnsConfig config   = {sizeof(config), 1, 1, XNET_DNS_MANUAL, second ? 2U : 1U, 0, {}};
+    const char   *resolved = netcfg_resolve_dns_alias(value);
+    if (!strcmp(resolved, "auto") || !strcmp(resolved, "dhcp"))
+    {
+        if (second) return -EINVAL;
+        config.method       = XNET_DNS_AUTO;
+        config.server_count = 0;
     }
-    return strstr(text, needle) != NULL;
+    else
+    {
+        if (xapi_NetParseAddress(resolved, &config.servers[0])) return -EINVAL;
+        if (second && xapi_NetParseAddress(netcfg_resolve_dns_alias(second), &config.servers[1])) return -EINVAL;
+    }
+    int permission = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+    if (permission) return permission < 0 ? permission : -EACCES;
+    return int(xapi_NetApplyDnsConfig(&config));
 }
 
-static int netcfg_apply_dns_value(const char *value)
+static void netcfg_saved_status(void)
 {
-    static char dns_path[] = "/run/dns/server";
-
-    if (value == NULL || value[0] == '\0') {
-        return -1;
-    }
-
-    const char *resolved = netcfg_resolve_dns_alias(value);
-    char        dns_text[64];
-    snprintf(dns_text, sizeof(dns_text), "%s\n", resolved);
-
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = XNET_ABI_VERSION;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    char       text[160];
+    if (result < 0)
+        snprintf(text, sizeof(text), netcfg_tr("启动配置读取失败：%lld", "Saved config read failed: %lld"), result);
+    else
+        snprintf(text, sizeof(text), netcfg_tr("启动配置：%s，修订 %llu%s", "Startup config: %s, revision %llu%s"),
+                 saved.flags & XNET_SAVED_ENABLED ? netcfg_tr("已启用", "enabled") : netcfg_tr("未启用", "disabled"),
+                 saved.revision,
+                 saved.flags & XNET_SAVED_RECOVERED ? netcfg_tr("（已忽略损坏快照）", " (damaged snapshot ignored)") : "");
+    netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, text,
+                               result < 0 ? NETCFG_COLOR_ERROR : NETCFG_COLOR_TEXT);
+    XNetConfigStatus status = {};
+    status.size             = sizeof(status);
+    status.version          = XNET_ABI_VERSION;
+    if (xapi_NetGetConfigStatus(&status) == 0 && (status.flags & XNET_CONFIG_DONE))
     {
-        char logbuf[96];
-        snprintf(logbuf, sizeof(logbuf), "netcfg: apply dns value=%s resolved=%s\n", value, resolved);
-        netcfg_log_serial(logbuf);
+        snprintf(text, sizeof(text), netcfg_tr("上次恢复：读取 %lld，应用 %lld", "Last restore: read %lld, apply %lld"),
+                 status.load_result, status.apply_result);
+        netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, text,
+                                   status.load_result < 0 || status.apply_result < 0 ? NETCFG_COLOR_ERROR
+                                                                                     : NETCFG_COLOR_TEXT);
     }
+}
 
-    if (netcfg_write_text_file(dns_path, dns_text) < 0) {
-        netcfg_log_serial((char *)"netcfg: dns write failed\n");
-        return -1;
+static XNetResult netcfg_save_live(void)
+{
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = XNET_ABI_VERSION;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    if (result) return result;
+    XNetInterfaceInfo info = {};
+    info.size              = sizeof(info);
+    info.version           = 1;
+    result                 = xapi_NetGetInterfaceInfo(0, &info);
+    if (result) return result;
+    saved.flags = XNET_SAVED_ENABLED;
+    saved.ipv4  = {sizeof(XNetInterfaceConfig), 1, 1, info.ipv4_method, {}, {}, 0, 0};
+    if (info.ipv4_method == XNET_CONFIG_STATIC)
+    {
+        XNetInterfaceAddress addresses[XNET_MAX_INTERFACE_ADDRESSES];
+        uint32_t             count;
+        result = xapi_NetGetInterfaceAddresses(0, addresses, XNET_MAX_INTERFACE_ADDRESSES, &count);
+        if (result) return result;
+        bool found = false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (addresses[i].address.family != XNET_IPV4) continue;
+            saved.ipv4.address     = addresses[i].address;
+            saved.ipv4.prefix_bits = addresses[i].prefix_bits;
+            found                  = true;
+            break;
+        }
+        if (!found) return -EADDRNOTAVAIL;
+        saved.ipv4.gateway = info.gateway;
     }
+    saved.dns         = {};
+    saved.dns.size    = sizeof(saved.dns);
+    saved.dns.version = 1;
+    result            = xapi_NetGetDnsConfig(&saved.dns);
+    if (result) return result;
+    // Automatic DNS is a policy, not the lease's current server address.
+    if (saved.dns.method == XNET_DNS_AUTO)
+    {
+        saved.dns.server_count = 0;
+        memset(saved.dns.servers, 0, sizeof(saved.dns.servers));
+    }
+    return xapi_NetSaveConfig(&saved);
+}
 
-    char verify[128];
-    memset(verify, 0, sizeof(verify));
-    if (netcfg_read_text_file(dns_path, verify, sizeof(verify)) <= 0) {
-        netcfg_log_serial((char *)"netcfg: dns verify read failed\n");
-        return -1;
+static XNetResult netcfg_forget_saved(void)
+{
+    XNetSavedConfig saved = {};
+    saved.size            = sizeof(saved);
+    saved.version         = 1;
+    XNetResult result     = xapi_NetGetSavedConfig(&saved);
+    if (result && result != -EBADMSG) return result;
+    if (result == -EBADMSG)
+    {
+        saved.revision = XNET_CONFIG_ANY_REVISION;
+        saved.ipv4     = {sizeof(XNetInterfaceConfig), 1, 1, XNET_CONFIG_DHCP, {}, {}, 0, 0};
+        saved.dns      = {sizeof(XNetDnsConfig), 1, 1, XNET_DNS_AUTO, 0, 0, {}};
     }
-
-    if ((strcmp(resolved, "auto") == 0 || strcmp(resolved, "dhcp") == 0)) {
-        return 0;
-    }
-    if (!netcfg_text_contains(verify, resolved)) {
-        netcfg_log_serial((char *)"netcfg: dns verify mismatch\n");
-        return -1;
-    }
-    return 0;
+    saved.flags = 0; // Persist a tombstone, do not revive an older enabled slot.
+    return xapi_NetSaveConfig(&saved);
 }
 
 static void netcfg_refresh_status(void)
@@ -380,6 +450,23 @@ static void netcfg_refresh_status(void)
         }
     }
 
+    XNetDnsConfig dns = {};
+    dns.size          = sizeof(dns);
+    dns.version       = 1;
+    if (!xapi_NetGetDnsConfig(&dns))
+    {
+        for (uint32_t i = 0; i < dns.server_count; ++i)
+        {
+            char address[80], line[110];
+            if (!xapi_NetFormatAddress(&dns.servers[i], address, sizeof(address)))
+            {
+                snprintf(line, sizeof(line), "DNS %u: %s", i + 1, address);
+                netcfg_append_wrapped_line(g_status_lines, &g_status_line_count, NETCFG_MAX_STATUS_LINES, line,
+                                           NETCFG_COLOR_TEXT);
+            }
+        }
+    }
+    netcfg_saved_status();
     g_status_scroll_top = 0;
     netcfg_clamp_status_scroll();
     netcfg_set_status_tr("状态已刷新", "Status refreshed");
@@ -400,7 +487,7 @@ static void netcfg_render_window(void)
 
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, NETCFG_COLOR_BG, true);
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 39, NETCFG_COLOR_HEADER, true);
-    xapi_DrawRect(g_window, 12, 52, (UINT32)g_width - 13, 104, 0xf2ebe2ff, true);
+    xapi_DrawRect(g_window, 12, NETCFG_HELP_TOP, (UINT32)g_width - 13, NETCFG_HELP_BOTTOM, 0xf2ebe2ff, true);
     xapi_DrawRect(g_window, 12, NETCFG_STATUS_PANEL_TOP, (UINT32)g_width - 13, status_bottom, NETCFG_COLOR_PANEL, true);
     xapi_DrawRect(g_window, 12, log_top, (UINT32)g_width - 13, log_bottom, 0xf8f9faff, true);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xffffffff, true);
@@ -408,42 +495,54 @@ static void netcfg_render_window(void)
     xapi_DrawRect(g_window, 12, log_top, (UINT32)g_width - 13, log_bottom, 0xd3d8deff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd9d9d9ff, false);
 
-    xapi_DrawSWText(g_window, 16, 12, netcfg_tr("网络配置", "Network Config"), 0xffffffff);
-    xapi_DrawSWText(g_window, 164, 12, header_status, NETCFG_COLOR_STATUS);
-    xapi_DrawSWText(g_window, (UINT32)g_width - 204, 12, netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
+    xtext_draw_mono_row(g_window, 16, 0, 40,
+                        netcfg_tr("网络配置", "Network Config"), 0xffffffff);
+    xtext_draw_mono_row(g_window, 164, 0, 40, header_status, NETCFG_COLOR_STATUS);
+    xtext_draw_mono_row(g_window, (UINT32)g_width - 204, 0, 40,
+                        netcfg_tr("滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
 
-    xapi_DrawSWText(g_window, 18, 56, netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 118, 56, (char *)"auto", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 72, (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 88, (char *)"dns <ip|auto>    refresh", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 470, 56, netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 470, 72, (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
-    xapi_DrawSWText(g_window, 18, 116, netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 18, log_top - 16, netcfg_tr("最近操作", "Recent Activity"), NETCFG_COLOR_MUTED);
-
+    xtext_draw_mono_row(g_window, 18, NETCFG_HELP_TOP + 4, NETCFG_LINE_HEIGHT,
+                        netcfg_tr("命令:", "Command:"), NETCFG_COLOR_MUTED);
+    xtext_draw_mono_row(g_window, 118, NETCFG_HELP_TOP + 4, NETCFG_LINE_HEIGHT,
+                        (char *)"auto  save  reload  forget", NETCFG_COLOR_TEXT);
+    xtext_draw_mono_row(g_window, 18, NETCFG_HELP_TOP + 4 + NETCFG_LINE_HEIGHT, NETCFG_LINE_HEIGHT,
+                        (char *)"manual <ip> <mask> <gateway> [dns]", NETCFG_COLOR_TEXT);
+    xtext_draw_mono_row(g_window, 18, NETCFG_HELP_TOP + 4 + 2 * NETCFG_LINE_HEIGHT, NETCFG_LINE_HEIGHT,
+                        (char *)"dns <IPv4|IPv6|auto> [server2]", NETCFG_COLOR_TEXT);
+    xtext_draw_mono_row(g_window, 470, NETCFG_HELP_TOP + 4, NETCFG_LINE_HEIGHT,
+                        netcfg_tr("状态文件", "Status File"), NETCFG_COLOR_MUTED);
+    xtext_draw_mono_row(g_window, 470, NETCFG_HELP_TOP + 4 + NETCFG_LINE_HEIGHT, NETCFG_LINE_HEIGHT,
+                        (char *)"/run/NetworkManager/status", NETCFG_COLOR_TEXT);
+    xtext_draw_mono_row(g_window, 18, NETCFG_HELP_BOTTOM + 4, NETCFG_LINE_HEIGHT,
+                        netcfg_tr("实时网络状态", "Live Network Status"), NETCFG_COLOR_MUTED);
+    xtext_draw_mono_row(g_window, 18, log_top - NETCFG_LINE_HEIGHT - 4, NETCFG_LINE_HEIGHT,
+                        netcfg_tr("最近操作", "Recent Activity"), NETCFG_COLOR_MUTED);
     netcfg_clamp_status_scroll();
     netcfg_clamp_log_scroll();
 
     int status_end = MIN(g_status_line_count, g_status_scroll_top + netcfg_status_visible());
     for (int i = g_status_scroll_top; i < status_end; ++i) {
-        xapi_DrawSWText(g_window, 20, NETCFG_STATUS_TOP + (i - g_status_scroll_top) * NETCFG_LINE_HEIGHT,
+        xtext_draw_mono_line(g_window, 20, NETCFG_STATUS_TOP + (i - g_status_scroll_top) * NETCFG_LINE_HEIGHT,
                         g_status_lines[i].text, g_status_lines[i].color);
     }
 
     int log_end = MIN(g_log_line_count, g_log_scroll_top + netcfg_log_visible());
     for (int i = g_log_scroll_top; i < log_end; ++i) {
-        xapi_DrawSWText(g_window, 20, netcfg_log_top() + (i - g_log_scroll_top) * NETCFG_LINE_HEIGHT,
+        xtext_draw_mono_line(g_window, 20, netcfg_log_top() + (i - g_log_scroll_top) * NETCFG_LINE_HEIGHT,
                         g_log_lines[i].text, g_log_lines[i].color);
     }
 
-    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, netcfg_tr("输入:", "Input:"), NETCFG_COLOR_MUTED);
-    xapi_DrawSWText(g_window, 74, (UINT32)g_height - 56, input_view, NETCFG_COLOR_TEXT);
+    char *input_label = netcfg_tr("输入:", "Input:");
+    const int input_x = 18 + xtext_metrics(XTEXT_FONT_MONO, 10, input_label).advance_x + 12;
+    xtext_draw_mono_row(g_window, 18, (int)g_height - 64, 49, input_label, NETCFG_COLOR_MUTED);
+    xtext_draw_mono_row(g_window, input_x, (int)g_height - 64, 49, input_view, NETCFG_COLOR_TEXT);
     xapi_RefreshWindow(g_window);
     g_need_redraw = false;
 }
 
 static void netcfg_apply_command(void)
 {
+    xj380_reset_permission_prompts(); // A fresh user command may retry a denial.
     static char ipv4_path[] = "/run/NetworkManager/ipv4";
 
     char command[sizeof(g_input)];
@@ -463,8 +562,42 @@ static void netcfg_apply_command(void)
         return;
     }
 
-    if (strcmp(verb, "auto") == 0) {
-        if (netcfg_write_text_file(ipv4_path, "method=auto\n") < 0) {
+    if (!strcmp(verb, "save") || !strcmp(verb, "reload") || !strcmp(verb, "forget"))
+    {
+        int        permissions = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+        XNetResult result      = permissions               ? (permissions < 0 ? permissions : -EACCES)
+                                 : !strcmp(verb, "save")   ? netcfg_save_live()
+                                 : !strcmp(verb, "reload") ? xapi_NetReloadConfig()
+                                                           : netcfg_forget_saved();
+        netcfg_refresh_status();
+        if (result)
+        {
+            char message[160];
+            snprintf(message, sizeof(message),
+                     netcfg_tr("启动配置操作失败：%lld", "Startup config operation failed: %lld"), result);
+            netcfg_set_status_tr("启动配置操作失败", "Startup config operation failed");
+            netcfg_append_log(message, NETCFG_COLOR_ERROR);
+        }
+        else
+        {
+            const char *message =
+                !strcmp(verb, "save")
+                    ? netcfg_tr("已保存当前策略，重启后恢复。", "Saved current policy for the next boot.")
+                : !strcmp(verb, "reload")
+                    ? netcfg_tr("已重载启动配置；未启用的配置不覆盖当前连接。",
+                                "Reloaded startup config; disabled config leaves the live network unchanged.")
+                    : netcfg_tr("已取消启动恢复，当前连接保持。",
+                                "Disabled startup restore; live connections are unchanged.");
+            netcfg_set_status_tr("启动配置操作完成", "Startup config operation completed");
+            netcfg_append_log(message, NETCFG_COLOR_LOG);
+        }
+        return;
+    }
+
+    if (strcmp(verb, "auto") == 0)
+    {
+        if (netcfg_write_text_file(ipv4_path, "method=auto\n") < 0)
+        {
             netcfg_set_status_tr("应用失败", "Apply failed");
             netcfg_append_log(netcfg_tr("启用 DHCP 失败。", "Failed to enable DHCP."), NETCFG_COLOR_ERROR);
             return;
@@ -477,12 +610,15 @@ static void netcfg_apply_command(void)
 
     if (strcmp(verb, "dns") == 0) {
         char *dns = strtok(NULL, " ");
-        if (dns == NULL) {
+        char *second = strtok(NULL, " ");
+        if (dns == NULL || strtok(NULL, " ") != NULL)
+        {
             netcfg_set_status_tr("DNS 命令无效", "Invalid DNS command");
-            netcfg_append_log("用法: dns <ip|auto|ali|ali2>", NETCFG_COLOR_ERROR);
+            netcfg_append_log("用法: dns <IPv4|IPv6|auto|ali|ali2> [server2]", NETCFG_COLOR_ERROR);
             return;
         }
-        if (netcfg_apply_dns_value(dns) < 0) {
+        if (netcfg_apply_dns_value(dns, second) < 0)
+        {
             netcfg_set_status_tr("DNS 应用失败", "DNS apply failed");
             netcfg_append_log(netcfg_tr("更新 DNS 服务器失败。可尝试：dns ali",
                                         "Failed to update DNS server. Try: dns ali"),
@@ -603,7 +739,7 @@ static int netcfg_main_impl(int argc, char *argv[], char *envp[])
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
 
     xapi_CreateWindow(&g_window, &window);
-    xapi_SetIcon(g_window, "/system/icon/terminal.png");
+    xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     SetMsgPrcor(g_window, netcfg_message_proc);
     netcfg_log_serial((char *)"netcfg: window created\n");
 

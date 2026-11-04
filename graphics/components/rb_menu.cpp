@@ -2,9 +2,37 @@
 #include <graphics/components/rb_menu.h>
 #include <proto.hpp>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <syscall/syscall.h>
+#include <ps2/mouse.h>
 
 rb_menu_regt_p first_rb_menu;
+extern mouse_dec ms_dec;
+extern SHEET *dock_ct_sheet;
+extern bool   user_dock_owns_dock_sheet;
+
+static WINDOWLSP find_menu_owner(rb_menu_regt_p menu)
+{
+    if (menu == NULL || xwmii == NULL) return NULL;
+
+    WINDOWLSP window = xwmii->start;
+    while (window != NULL)
+    {
+        if (window->w_menu == menu) return window;
+        window = window->next;
+    }
+    return NULL;
+}
+
+static void erase_menu_pixels(rb_menu_regt_p menu)
+{
+    if (menu == NULL || !menu->can_r || user_dock_owns_dock_sheet || sht_img == NULL || dock_ct_sheet == NULL)
+        return;
+
+    draw_rect(sht_img, dock_ct_sheet, menu->x, menu->y, menu->x + 199,
+              menu->y + 30 * menu->count - 1, {0, 0, 0, 0});
+    refresh_part_sheet(sht_img, menu->x, menu->y, menu->x + 200, menu->y + 30 * menu->count);
+}
 
 static void copy_menu_text(char *dst, size_t dst_size, const char *src)
 {
@@ -79,6 +107,7 @@ void unregister_right_rb_button_menu_components(WINDOWLSP win)
         }
         else if (front_p == win->w_menu)
         {
+            erase_menu_pixels(front_p);
             if (front_p->prev == NULL) first_rb_menu = front_p->next;
             if (front_p->prev != NULL) front_p->prev->next = front_p->next;
             if (front_p->next != NULL) front_p->next->prev = front_p->prev;
@@ -91,9 +120,6 @@ void unregister_right_rb_button_menu_components(WINDOWLSP win)
     }
 }
 
-extern SHEET *dock_ct_sheet;
-extern bool   user_dock_owns_dock_sheet;
-
 void place_menu(rb_menu_regt_p regt)
 {
     if (user_dock_owns_dock_sheet) return;
@@ -105,8 +131,8 @@ void place_menu(rb_menu_regt_p regt)
 
     for (int i = 0; i < regt->count; i++)
     {
-        print_box_ttf(sht_img, dock_ct_sheet, regt->items[i].text, {0,0,0,255}, 
-                      regt->x + 8, regt->y + 30 * i + 4, 11);
+        text_draw_in_rect(dock_ct_sheet, regt->items[i].text, {0, 0, 0, 255},
+                          regt->x + 8, regt->y + 30 * i, 184, 30, 11);
     }
 
     refresh_part_sheet(sht_img, regt->x, regt->y, 
@@ -115,7 +141,6 @@ void place_menu(rb_menu_regt_p regt)
 
 void close_menu(WINDOWLSP win, int x, int y)
 {
-    if (win == NULL) return;
     if (user_dock_owns_dock_sheet)
     {
         rb_menu_regt_p front_p = first_rb_menu;
@@ -139,21 +164,22 @@ void close_menu(WINDOWLSP win, int x, int y)
         {
             int px = x - front_p->x;
             int py = y - front_p->y;
+            WINDOWLSP owner = find_menu_owner(front_p);
+            if (owner == NULL && win != NULL && win->w_menu == front_p) owner = win;
 
-            if (px >= 0 && px <= 200)
+            if (owner != NULL && px >= 0 && px < 200)
             {
-                if (py >= 0 && py <= 30 * front_p->count)
+                if (py >= 0 && py < 30 * front_p->count)
                 {
-                    do_message(MSG_CRL, front_p->items[py / 30].CRLid, NULL, win->WinMPf, win->w_task);
+                    // Clicking the overlay temporarily clears the mouse's active
+                    // sheet. Return keyboard input to the command's window.
+                    ms_dec.sht_now = owner->w_sheet;
+                    focus_window_dock(owner);
+                    do_message(MSG_CRL, front_p->items[py / 30].CRLid, NULL, owner->WinMPf, owner->w_task);
                 }
             }
 
-            draw_rect(sht_img, dock_ct_sheet, 
-                      front_p->x, front_p->y, 
-                      front_p->x + 199, front_p->y + 30 * front_p->count - 1, 
-                      {0,0,0,0});
-            refresh_part_sheet(sht_img, front_p->x, front_p->y, 
-                      front_p->x + 200, front_p->y + 30 * front_p->count);
+            erase_menu_pixels(front_p);
             WINDOWLSP dock_win = sht_found_win_by_type(xwmii, sht_img, dock_ct_sheet, XWIN_DOCK);
             if (dock_win != NULL) do_message(MSG_CRL, 0, 0, dock_win->WinMPf, dock_win->w_task);
             front_p->x = 0;

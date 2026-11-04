@@ -1,4 +1,5 @@
 #include "./include/fcntl.h"
+#include "./include/xpermissions.h"
 #include "./include/dirent.h"
 #include "./include/unistd.h"
 #include "./include/sys/stat.h"
@@ -12,6 +13,19 @@
 #define TIOCGPTN   0x80045430
 #define TIOCSPTLCK 0x40045431
 
+static uint64_t file_open_access(int flags)
+{
+    uint64_t access = (flags & O_PATH) ? XFA_STAT :
+        (flags & O_ACCMODE) == O_WRONLY ? XFA_WRITE :
+        (flags & O_ACCMODE) == O_RDWR ? XFA_READ | XFA_WRITE : XFA_READ;
+    if (flags & O_DIRECTORY) access |= XFA_LIST;
+    if (flags & O_CREAT) access |= XFA_CREATE | XFA_WRITE;
+    if (flags & O_TRUNC) access |= XFA_WRITE;
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) access |= XFA_EXCLUSIVE;
+    if (flags & O_NOFOLLOW) access |= XFA_NOFOLLOW;
+    return access;
+}
+
 extern "C" int open(const char *path, int flags, ...)
 {
     mode_t mode = 0644;
@@ -21,6 +35,7 @@ extern "C" int open(const char *path, int flags, ...)
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (xj380_auto_file_access(path, file_open_access(flags)) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_OPEN, (uint64_t)path, flags, mode, 0, 0, 0));
 }
 
@@ -33,6 +48,8 @@ extern "C" int openat(int dirfd, const char *path, int flags, ...)
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if ((path && path[0] == '/') || dirfd == AT_FDCWD)
+        if (xj380_auto_file_access(path, file_open_access(flags)) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_OPENAT, dirfd, (uint64_t)path, flags, mode, 0, 0));
 }
 
@@ -72,11 +89,13 @@ extern "C" char *ptsname(int fd)
 
 extern "C" int stat(const char *path, struct stat *buf)
 {
+    if (xj380_auto_file_access(path, XFA_STAT) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_STAT, (uint64_t)path, (uint64_t)buf, 0, 0, 0, 0));
 }
 
 extern "C" int lstat(const char *path, struct stat *buf)
 {
+    if (xj380_auto_file_access(path, XFA_STAT | XFA_NOFOLLOW) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_LSTAT, (uint64_t)path, (uint64_t)buf, 0, 0, 0, 0));
 }
 
@@ -87,23 +106,28 @@ extern "C" int fstat(int fd, struct stat *buf)
 
 extern "C" int fstatat(int dirfd, const char *path, struct stat *buf, int flags)
 {
-    // fstatat 是 stat/openat 系工具的公共入口；内核暂不完整解释 flags，用户态原样转发。
+    if ((path && path[0] == '/') || dirfd == AT_FDCWD)
+        if (xj380_auto_file_access(path, XFA_STAT | ((flags & AT_SYMLINK_NOFOLLOW) ? XFA_NOFOLLOW : 0)) < 0)
+            return -1;
     return (int)__xposix_ret(enter_syscall(SYS_NEWFSTATAT, dirfd, (uint64_t)path, (uint64_t)buf, flags, 0, 0));
 }
 
 extern "C" int mkdir(const char *path, mode_t mode)
 {
+    if (xj380_auto_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_MKDIR, (uint64_t)path, mode, 0, 0, 0, 0));
 }
 
 extern "C" int mkdirat(int dirfd, const char *path, mode_t mode)
 {
+    if ((path && path[0] == '/') || dirfd == AT_FDCWD)
+        if (xj380_auto_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_MKDIRAT, dirfd, (uint64_t)path, mode, 0, 0, 0));
 }
 
 extern "C" int chmod(const char *path, mode_t mode)
 {
-    // chmod 先接到内核 syscall；若文件系统忽略权限位，也应由内核保持兼容返回。
+    if (xj380_auto_file_access(path, XFA_WRITE) < 0) return -1;
     return (int)__xposix_ret(enter_syscall(SYS_CHMOD, (uint64_t)path, mode, 0, 0, 0, 0));
 }
 
@@ -161,12 +185,8 @@ extern "C" int ftruncate(int fd, off_t length)
 
 extern "C" int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags)
 {
-    // FAT/当前 VFS 时间戳写入尚不完整；先作为成功空操作兼容 cp -p/touch 的普通路径。
-    (void)dirfd;
-    (void)path;
-    (void)times;
-    (void)flags;
-    return 0;
+    return (int)__xposix_ret(enter_syscall(SYS_UTIMENSAT, dirfd, (uint64_t)path, (uint64_t)times,
+                                         (uint64_t)flags, 0, 0));
 }
 
 extern "C" int getdents(int fd, struct dirent *dents, size_t size)

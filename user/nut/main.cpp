@@ -424,8 +424,24 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
+    // Package filenames must not escape their private installation directory.
+    const char *extension = strrchr(selected_filename, '.');
+    size_t stem_length = extension ? (size_t)(extension - selected_filename) : strlen(selected_filename);
+    if (!stem_length || stem_length > 128 || strchr(selected_filename, '/') ||
+        strchr(selected_filename, '\\') || selected_filename[0] == '.') {
+        xapi_freeJsonDocument(&document);
+        free(index_body);
+        return -1;
+    }
+    char install_directory[256];
+    snprintf(install_directory, sizeof(install_directory), "/apps/thirdparty/%.*s", (int)stem_length, selected_filename);
+    if ((INT64)xapi_Mkdir(install_directory) < 0) {
+        xapi_freeJsonDocument(&document);
+        free(index_body);
+        return -1;
+    }
     char target_path[512];
-    int  path_len = snprintf(target_path, sizeof(target_path), "/apps/thirdparty/%s", selected_filename);
+    int path_len = snprintf(target_path, sizeof(target_path), "%s/%s", install_directory, selected_filename);
     if (path_len <= 0 || (size_t)path_len >= sizeof(target_path)) {
         xapi_Printf((char *)"错误：目标路径过长\n");
         xapi_freeJsonDocument(&document);
@@ -433,6 +449,13 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
+    if (xj380_ensure_file_access(target_path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        xapi_Printf((char *)"未获得安装目录写入权限，安装已取消\n");
+        xapi_freeJsonDocument(&document);
+        free(index_body);
+        return -1;
+    }
     xapi_Printf((char *)"正在下载 https://ftp.xingjisoft.com%s\n", download_path);
     char   *file_body       = NULL;
     size_t  file_size       = 0;

@@ -6,6 +6,7 @@
 #include <fs/vfs/vfs.h>
 #include <installer_mode.h>
 #include <installer_protocol.h>
+#include <installer/session.h>
 #include <ioctl.h>
 #include <krlibc.h>
 #include <mm/uaccess.h>
@@ -15,11 +16,25 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <user/settings.h>
+#include <user/permissions.h>
+#include <user/process_launch.h>
 #include <xapi_json.h>
 
 extern device_t device_ctl[256];
 
 static const uint8_t *installer_payload_virt(const BOOT_CONFIG *config, size_t *out_size);
+
+static int installer_legacy_write_policy(installer::EntryOperation operation, uint32_t mode,
+                                         uint64_t components, uint32_t language)
+{
+    installer::WritePolicyRequest request{};
+    request.operation = operation;
+    request.mode = mode;
+    request.components = components;
+    request.language = language;
+    // Legacy disk IDs and boot flags cannot supply a native session handle.
+    return installer::session_write_policy(request);
+}
 
 typedef struct {
     uint8_t status;
@@ -250,10 +265,10 @@ static void installer_fill_guid(uint8_t guid[16], uint64_t seed)
 static bool installer_write_gpt(size_t disk_id, uint64_t first_lba, uint64_t last_lba)
 {
     device_t *disk = get_device(disk_id);
-    if (disk == NULL || disk->sector_size < 512 || disk->size == 0) return false;
+    if (disk == NULL || disk->sector_size != 512 || disk->size == 0 || disk->size % 512) return false;
 
     uint64_t total_lba = disk->size / disk->sector_size;
-    if (total_lba < 4096 || first_lba >= last_lba || last_lba >= total_lba - 33) return false;
+    if (total_lba < 4096 || first_lba < 34 || first_lba >= last_lba || last_lba >= total_lba - 33) return false;
 
     uint8_t *sector = (uint8_t *)calloc(disk->sector_size, 1);
     if (sector == NULL) return false;
@@ -315,16 +330,20 @@ static bool installer_write_gpt(size_t disk_id, uint64_t first_lba, uint64_t las
     primary->header_crc32 = 0;
     primary->header_crc32 = installer_crc32((const uint8_t *)primary, primary->header_size);
     ok = installer_write_sectors(disk_id, 1, sector, 1);
+    if (!ok) { free(sector); return false; }
 
+    // Both headers reuse this sector buffer. Retain the complete primary
+    // value before clearing its storage to construct the backup header.
+    GPT_DPT primary_value = *primary;
     memset(sector, 0, disk->sector_size);
     GPT_DPT *backup = (GPT_DPT *)sector;
-    *backup = *primary;
+    *backup = primary_value;
     backup->my_lba = total_lba - 1;
     backup->alternate_lba = 1;
     backup->partition_entry_lba = total_lba - 1 - entries_sectors;
     backup->header_crc32 = 0;
     backup->header_crc32 = installer_crc32((const uint8_t *)backup, backup->header_size);
-    if (ok) ok = installer_write_sectors(disk_id, total_lba - 1, sector, 1);
+    ok = installer_write_sectors(disk_id, total_lba - 1, sector, 1);
     free(sector);
     return ok;
 }
@@ -470,7 +489,9 @@ static int installer_collect_file_list(const uint8_t *pak, size_t pak_size, inst
                                        uint32_t mode, uint64_t components)
 {
     if (pak == NULL || pak_size < sizeof(xj380_pak_header) || list == NULL) return -EINVAL;
-    const xj380_pak_header *header = (const xj380_pak_header *)pak;
+    xj380_pak_header header_value;
+    memcpy(&header_value, pak, sizeof(header_value));
+    const xj380_pak_header *header = &header_value;
     if (memcmp(header->magic, XJ380_INSTALLER_PAK_MAGIC, XJ380_INSTALLER_PAK_MAGIC_SIZE) != 0) return -EINVAL;
     if (list->count == 0) return EOK;
     if (list->items == NULL) return -ENOMEM;
@@ -480,7 +501,10 @@ static int installer_collect_file_list(const uint8_t *pak, size_t pak_size, inst
     for (uint64_t i = 0; i < header->entry_count; i++)
     {
         if (off > pak_size || pak_size - off < sizeof(xj380_pak_entry_header)) return -EINVAL;
-        const xj380_pak_entry_header *entry = (const xj380_pak_entry_header *)(pak + off);
+        // Wire records have no alignment padding. Copy into aligned storage.
+        xj380_pak_entry_header entry_value;
+        memcpy(&entry_value, pak + off, sizeof(entry_value));
+        const xj380_pak_entry_header *entry = &entry_value;
         off += sizeof(*entry);
         if (entry->path_len == 0 || entry->path_len >= 512 || off > pak_size || pak_size - off < entry->path_len)
             return -EINVAL;
@@ -724,8 +748,14 @@ static int installer_payload_required_space_ex(const uint8_t *pak, size_t pak_si
     if (out_file_count != NULL) *out_file_count = 0;
     if (out_small_file_count != NULL) *out_small_file_count = 0;
     if (out_large_file_count != NULL) *out_large_file_count = 0;
-    if (pak == NULL || pak_size < sizeof(xj380_pak_header)) return -EINVAL;
-    const xj380_pak_header *header = (const xj380_pak_header *)pak;
+    // Precheck, whole-package copy and repair all share the same full tree
+    // validation. Size/path checks inside the old copy loops are insufficient:
+    // malformed late records must be rejected before formatting or any writes.
+    int validation = installer_validate_legacy_pak(pak, pak_size);
+    if (validation < 0) return validation;
+    xj380_pak_header header_value;
+    memcpy(&header_value, pak, sizeof(header_value));
+    const xj380_pak_header *header = &header_value;
     if (memcmp(header->magic, XJ380_INSTALLER_PAK_MAGIC, XJ380_INSTALLER_PAK_MAGIC_SIZE) != 0) return -EINVAL;
 
     static const uint64_t FAT32_CLUSTER_ESTIMATE = 32768;
@@ -736,7 +766,10 @@ static int installer_payload_required_space_ex(const uint8_t *pak, size_t pak_si
     for (uint64_t i = 0; i < header->entry_count; i++)
     {
         if (off > pak_size || pak_size - off < sizeof(xj380_pak_entry_header)) return -EINVAL;
-        const xj380_pak_entry_header *entry = (const xj380_pak_entry_header *)(pak + off);
+        // Wire records have no alignment padding. Copy into aligned storage.
+        xj380_pak_entry_header entry_value;
+        memcpy(&entry_value, pak + off, sizeof(entry_value));
+        const xj380_pak_entry_header *entry = &entry_value;
         off += sizeof(*entry);
         if (entry->path_len == 0 || entry->path_len >= 512 || off > pak_size || pak_size - off < entry->path_len)
             return -EINVAL;
@@ -967,8 +1000,10 @@ static int installer_build_precheck(size_t disk_id, uint32_t mode, uint64_t comp
         installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
                                installer_tr(language, "仅修复引导", "Repair boot only"),
                                installer_tr(language,
-                                            "该模式需要已有 EFI 分区，只会重写 EFI/BOOT/BOOTX64.efi 和 /system/kernel.krl。",
-                                            "This mode requires an existing EFI partition and rewrites only EFI/BOOT/BOOTX64.efi and /system/kernel.krl."));
+                                            "该模式需要已有 EFI 分区，会重写 EFI 引导文件、系统内核及 "
+                                            "/system/activept.cfk。",
+                                            "This mode requires an existing EFI partition and rewrites the EFI "
+                                            "bootloader, system kernel, and /system/activept.cfk."));
     else if (mode == XJ380_INSTALLER_MODE_KEEP_USERS)
         installer_precheck_add(check, XJ380_INSTALLER_CHECK_WARN, 0,
                                installer_tr(language, "保留用户目录", "Keep user directories"),
@@ -1039,9 +1074,9 @@ static bool installer_should_skip_linux_compat_path(const char *rel)
     if (installer_path_is_or_under(rel, "/var")) return true;
     if (installer_path_is_or_under(rel, "/opt")) return true;
     if (installer_path_is_or_under(rel, "/root")) return true;
-    if (installer_path_is_or_under(rel, "/apps/busybox")) return true;
-    if (installer_path_is_or_under(rel, "/apps/fastfetch")) return true;
-    if (installer_path_is_or_under(rel, "/apps/dyn-hello")) return true;
+    if (installer_path_is_or_under(rel, "/apps/busybox/busybox")) return true;
+    if (installer_path_is_or_under(rel, "/apps/fastfetch/fastfetch")) return true;
+    if (installer_path_is_or_under(rel, "/apps/dyn-hello/dyn-hello")) return true;
     if (installer_path_is_or_under(rel, "/apps/lolcat.deb")) return true;
     if (installer_path_is_or_under(rel, "/apps/1.c")) return true;
     if (installer_path_is_or_under(rel, "/lib/ld-linux-x86-64.so.2")) return true;
@@ -1131,7 +1166,9 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
                                           uint32_t mode, uint64_t components)
 {
     if (pak == NULL || pak_size < sizeof(xj380_pak_header) || target_prefix == NULL) return -EINVAL;
-    const xj380_pak_header *header = (const xj380_pak_header *)pak;
+    xj380_pak_header header_value;
+    memcpy(&header_value, pak, sizeof(header_value));
+    const xj380_pak_header *header = &header_value;
     if (memcmp(header->magic, XJ380_INSTALLER_PAK_MAGIC, XJ380_INSTALLER_PAK_MAGIC_SIZE) != 0) return -EINVAL;
     components = installer_normalize_components(components);
 
@@ -1189,7 +1226,10 @@ static int installer_unpack_pak_to_target(const uint8_t *pak, size_t pak_size, c
             installer_file_list_free(&ctx.files);
             return -EINVAL;
         }
-        const xj380_pak_entry_header *entry = (const xj380_pak_entry_header *)(pak + off);
+        // Wire records have no alignment padding. Copy into aligned storage.
+        xj380_pak_entry_header entry_value;
+        memcpy(&entry_value, pak + off, sizeof(entry_value));
+        const xj380_pak_entry_header *entry = &entry_value;
         off += sizeof(*entry);
         if (entry->path_len == 0 || entry->path_len >= 512 || off > pak_size || pak_size - off < entry->path_len)
         {
@@ -1636,7 +1676,11 @@ static int installer_apply_language_to_target(const char *target_prefix, uint32_
 static int installer_copy_payload_file_by_rel(const uint8_t *pak, size_t pak_size, const char *rel, const char *target_prefix)
 {
     if (pak == NULL || rel == NULL || target_prefix == NULL || pak_size < sizeof(xj380_pak_header)) return -EINVAL;
-    const xj380_pak_header *header = (const xj380_pak_header *)pak;
+    int validation = installer_validate_legacy_pak(pak, pak_size);
+    if (validation < 0) return validation;
+    xj380_pak_header header_value;
+    memcpy(&header_value, pak, sizeof(header_value));
+    const xj380_pak_header *header = &header_value;
     if (memcmp(header->magic, XJ380_INSTALLER_PAK_MAGIC, XJ380_INSTALLER_PAK_MAGIC_SIZE) != 0) return -EINVAL;
 
     installer_copy_context ctx;
@@ -1655,7 +1699,10 @@ static int installer_copy_payload_file_by_rel(const uint8_t *pak, size_t pak_siz
             installer_dir_cache_free(&ctx.dirs);
             return -EINVAL;
         }
-        const xj380_pak_entry_header *entry = (const xj380_pak_entry_header *)(pak + off);
+        // Wire records have no alignment padding. Copy into aligned storage.
+        xj380_pak_entry_header entry_value;
+        memcpy(&entry_value, pak + off, sizeof(entry_value));
+        const xj380_pak_entry_header *entry = &entry_value;
         off += sizeof(*entry);
         if (entry->path_len == 0 || entry->path_len >= 512 || off > pak_size || pak_size - off < entry->path_len)
         {
@@ -1702,6 +1749,9 @@ static const uint8_t *installer_payload_virt(const BOOT_CONFIG *config, size_t *
 {
     if (out_size == NULL || config == NULL || config->system_payload_pak == 0 || config->system_payload_pak_size == 0)
         return NULL;
+    const uint64_t hhdm_limit = 0x0000800000000000ULL;
+    if (config->system_payload_pak >= hhdm_limit ||
+        config->system_payload_pak_size > hhdm_limit - config->system_payload_pak) return NULL;
     *out_size = (size_t)config->system_payload_pak_size;
     return (const uint8_t *)(config->system_payload_pak + 0xffff800000000000ULL);
 }
@@ -1754,6 +1804,8 @@ static int installer_repair_boot_on_mounted_target(const uint8_t *payload, size_
                            installer_tr_current("正在修复引导", "Repairing boot"),
                            installer_tr_current("正在写入系统内核。", "Writing the system kernel."));
     ret = installer_copy_payload_file_by_rel(payload, payload_size, "/system/kernel.krl", "/target");
+    if (ret < 0) return ret;
+    ret = installer_copy_payload_file_by_rel(payload, payload_size, "/system/activept.cfk", "/target");
     if (ret < 0) return ret;
     installer_set_progress(XJ380_INSTALLER_RUNNING, 92, 0,
                            installer_tr_current("正在修复引导", "Repairing boot"),
@@ -2038,7 +2090,8 @@ static void installer_worker(void *arg)
     uint32_t language = args != NULL ? args->language : XJ380_LANGUAGE_ZH_CN;
     uint64_t components = args != NULL ? args->components : XJ380_INSTALLER_COMPONENT_DEFAULT;
     if (args != NULL) free(args);
-    int ret = installer_install_to_disk(disk_id, mode, components, language);
+    int ret = installer_legacy_write_policy(installer::EntryOperation::legacy_start, mode, components, language);
+    if (ret >= 0) ret = installer_install_to_disk(disk_id, mode, components, language);
     if (ret < 0)
     {
         if (g_installer_progress.state != XJ380_INSTALLER_FAILED)
@@ -2084,8 +2137,12 @@ uint64_t do_xapi_InstallerStart(uint64_t disk_id)
 
 static uint64_t installer_start_internal(uint64_t disk_id, uint64_t mode, uint64_t components, uint64_t language)
 {
-    const BOOT_CONFIG *config = installer_current_boot_config();
-    if (config == NULL || !installer_boot_active(*config)) return (uint64_t)-ENOSYS;
+    // This service publishes a privileged kernel worker. File grants alone do
+    // not authorize starting it: require the complete Admin capability set.
+    if (!permissions_have(user_type_permission_mask(XUT_Admin))) return (uint64_t)-EACCES;
+    int policy = installer_legacy_write_policy(installer::EntryOperation::legacy_start, (uint32_t)mode,
+                                               components, (uint32_t)language);
+    if (policy < 0) return (uint64_t)policy;
     if (disk_id >= 256) return (uint64_t)-EINVAL;
     if (mode > XJ380_INSTALLER_MODE_DEVELOPER) return (uint64_t)-EINVAL;
     components = installer_normalize_components(components);
@@ -2216,6 +2273,14 @@ static void installer_rescue_add(xj380_installer_rescue_result *result, uint32_t
 
 uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out)
 {
+    if (action == XJ380_INSTALLER_RESCUE_REBUILD_BOOT)
+    {
+        if (!permissions_have(user_type_permission_mask(XUT_Admin))) return (uint64_t)-EACCES;
+        int policy = installer_legacy_write_policy(installer::EntryOperation::legacy_rescue_boot,
+                                                   XJ380_INSTALLER_MODE_REPAIR_BOOT,
+                                                   XJ380_INSTALLER_COMPONENT_DEFAULT, g_installer_language);
+        if (policy < 0) return (uint64_t)policy;
+    }
     if (out == 0) return (uint64_t)-EINVAL;
     page_directory_t *pagedir = xapi_current_pagedir();
     if (pagedir == NULL) return (uint64_t)-EFAULT;
@@ -2226,14 +2291,17 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
 
     if (action == XJ380_INSTALLER_RESCUE_OPEN_TERM)
     {
-        int pid = create_user_process_from_file((char *)"/apps/system/shell.elf", NULL, NULL);
+        ProcessLaunchOptions options;
+        options.credentials = XPCS_INHERIT;
+        int pid = create_user_process_with_options((char *)"/apps/system/shell/shell.elf",
+                                                    get_current_task()->parent_group, NULL, options);
         switch_page_directory(pagedir);
         result.result = pid < 0 ? pid : 0;
         if (pid < 0)
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_ERROR, (uint32_t)-pid,
                                   installer_tr_current("终端启动失败", "Terminal launch failed"),
-                                  installer_tr_current("无法启动 /apps/system/shell.elf。",
-                                                       "Could not launch /apps/system/shell.elf."));
+                                  installer_tr_current("无法启动 /apps/system/shell/shell.elf。",
+                                                       "Could not launch /apps/system/shell/shell.elf."));
         else
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
                                   installer_tr_current("终端已打开", "Terminal opened"),
@@ -2320,8 +2388,9 @@ uint64_t do_xapi_InstallerRescue(uint64_t action, uint64_t disk_id, uint64_t out
         else
             installer_rescue_add(&result, XJ380_INSTALLER_CHECK_OK, 0,
                                   installer_tr_current("重建引导完成", "Boot rebuild completed"),
-                                  installer_tr_current("EFI/BOOT/BOOTX64.efi 和系统内核已写入。",
-                                                       "EFI/BOOT/BOOTX64.efi and the system kernel have been written."));
+                                  installer_tr_current("EFI 引导文件、系统内核和系统分区标记已写入。",
+                                                       "The EFI bootloader, system kernel, and system partition "
+                                                       "marker have been written."));
         break;
     }
     default:

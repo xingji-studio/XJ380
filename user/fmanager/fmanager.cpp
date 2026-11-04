@@ -1,9 +1,12 @@
+#include <xtext_layout.h>
 #include <x3api.h>
+#include <xlaunch.h>
 #include <krlibc.h>
 #include "fm_proto.h"
 #include <libsys.h>
 #include <xposix/errno.h>
 #include <xposix/sys/stat.h>
+#include "fm_events.h"
 
 char current_path[1024] = "/";
 char path_his[20][1024];
@@ -14,11 +17,24 @@ HDLE handle;
 int fmr_width = FMR_X;
 int fmr_height = FMR_Y;
 
-static void fm_cancel_inline_rename();
+static FmEventQueue events;
+static int cached_language = XJ380_LANGUAGE_ZH_CN;
+static UINT64 double_click_timeout;
+
+UINT64 fm_double_click_timeout_ns() { return double_click_timeout; }
+
+static void load_preferences()
+{
+    cached_language = xj380_read_language();
+    UINT64 timeout = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    double_click_timeout = timeout * 1000000ULL;
+}
 
 char *fm_tr(const char *zh_cn, const char *en_us)
 {
-    return xj380_tr(zh_cn, en_us);
+    return xj380_tr_lang(cached_language, zh_cn, en_us);
 }
 
 static void register_fmanager_context_menu()
@@ -48,13 +64,39 @@ static void refresh_fmanager_language()
     need_paint = true;
 }
 
-void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
+void fmanager_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
+    if (type != MSG_PASTE && type != MSG_EDIT && type != MSG_LBUTTON && type != MSG_ROLLER &&
+        type != MSG_RBUTTON && type != MSG_CRL && type != MSG_SPCHAR && type != MSG_KEYDOWN &&
+        type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP && type != MSG_MOVE) return;
+    FmEvent event = {type, high, low, type == MSG_LBUTTON ? fm_clock_ns() : 0};
+    while (!events.push(event)) xapi_Sleep(1); // Backpressure preserves clicks and commands.
+}
+
+static void process_event(const FmEvent &event)
+{
+    UINT64 Type = event.type, hData = event.high, lData = event.low;
     switch (Type)
     {
-    case MSG_LBUTTON:
-        register_click(hData, lData);
+    case MSG_PASTE: fm_receive_paste(hData); break;
+    case MSG_EDIT: {
+        XClipInfo request;
+        if (xapi_GetPasteInfo(lData, &request) < 0 || request.window != handle)
+        {
+            xapi_FinishPaste(lData, 0);
+            break;
+        }
+        if (hData == XCLIP_EDIT_COPY) fm_copy_selected(false);
+        if (hData == XCLIP_EDIT_CUT) fm_copy_selected(true);
+        xapi_FinishPaste(lData, 0);
         break;
+    }
+    case MSG_LBUTTON:
+        register_click((int)hData, (int)lData, event.timestamp);
+        break;
+    case MSG_LBUTTON_PRESS: fm_scrollbar_press((int)hData, (int)lData); break;
+    case MSG_LBUTTONUP: fm_scrollbar_release(); break;
+    case MSG_MOVE: fm_scrollbar_move((int)hData, (int)lData); break;
     case MSG_ROLLER:
         register_scroll_wheel((int)hData);
         break;
@@ -69,35 +111,103 @@ void fmanager_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         if ((char)(lData) == '\n') { fm_finish_inline_rename(); }
         break;
     case MSG_KEYDOWN:
-        // xapi_OutputSerial("KEY DOWN:");
-        // xapi_OutputSerial((char *)&lData);
-        // xapi_OutputSerial("\n");
-        if (lData == XKEY_ENTER || lData == '\n') { fm_finish_inline_rename(); }
+        if (lData == XKEY_ENTER || lData == '\n') fm_finish_inline_rename();
+        else if (lData == XKEY_F5)
+        {
+            load_preferences();
+            refresh_fmanager_language();
+            fm_cancel_inline_rename();
+            fm_invalidate(FM_RELOAD | FM_LAYOUT);
+        }
         break;
-    // case MSG_KEYUP:
-    //     xapi_OutputSerial("KEY UP:");
-    //     xapi_OutputSerial((char *)(uint64_t)(&lData));
-    //     xapi_OutputSerial("\n");
-    //     break;
     case MSG_RESIZE:
         fm_cancel_inline_rename();
+        fm_scrollbar_release();
         fmr_width = (int)hData;
         fmr_height = (int)lData;
         fm_clamp_scroll_base();
+        need_duopage = file_count > fm_visible_rows();
         need_paint = true;
         break;
     }
     return;
 }
 
+static void fm_process_pending_events()
+{
+    FmEvent event;
+    // Bound one batch so a continuous input stream cannot starve rendering.
+    for (unsigned i = 0; i < FmEventQueue::Capacity && events.pop(&event); ++i)
+    {
+        // Navigation from the preceding event must be reflected before
+        // this event resolves a row index or a file-operation target.
+        fm_sync_directory();
+        process_event(event);
+        // Open immediately after the matching second click, before later
+        // navigation events can change the directory behind its index.
+        if (double_click)
+        {
+            double_click = false;
+            int index = double_click_file_index;
+            double_click_file_index = -1;
+            if (index < 0 || index >= file_count) continue;
+            if (file_dir_cache[index].filetype == 1)
+            {
+                record_current_path();
+                if (!cat_path(file_dir_cache[index].filename))
+                    fm_show_error(fm_tr("路径错误", "Path Error"), fm_tr("路径太长。", "The path is too long."));
+                file_count_base = 0;
+                fm_invalidate(FM_RELOAD | FM_LAYOUT);
+                // Later clicks belong to the newly opened directory.
+                fm_reload_directory();
+            }
+            else
+            {
+                char file_path[1024];
+                int length = snprintf(file_path, sizeof(file_path), "%s%s%s", current_path,
+                                      strcmp(current_path, "/") == 0 ? "" : "/", file_dir_cache[index].filename);
+                if (length > 0 && (size_t)length < sizeof(file_path))
+                {
+                    char extension[32];
+                    if (get_file_type(file_path, extension, sizeof(extension)) &&
+                        (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
+                    {
+                        char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", file_path, NULL};
+                        if ((INT64)xj380_launch_desktop_entry(args[0], args) < 0)
+                            fm_show_error(fm_tr("打开失败", "Open failed"),
+                                          fm_tr("无法启动压缩文件管理器。", "Cannot start the archive manager."));
+                    }
+                    else xj380_launch_desktop_entry(file_path, NULL);
+                }
+            }
+        }
+    }
+}
+
+static void fm_set_initial_path(int argc, char *argv[])
+{
+    strcpy(current_path, "/");
+    if (argc <= 0 || argv == NULL) return;
+
+    // Shell launches include the executable in argv[0]; desktop directory
+    // launches use the older XAPI convention of passing only the directory.
+    const char *initial_path = argc > 1 ? argv[1] : argv[0];
+    if (initial_path == NULL || initial_path[0] == '\0' || strlen(initial_path) >= sizeof(current_path)) return;
+    if (argc == 1)
+    {
+        // A no-argument launch may supply the executable itself as argv[0].
+        struct stat info = {};
+        if (stat(initial_path, &info) < 0 || !S_ISDIR(info.st_mode)) return;
+    }
+    strcpy(current_path, initial_path);
+}
+
 static int fmanager_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
-    if (argc == 1)
-    {
-        strcpy(current_path, argv[0]);
-    }
+    load_preferences();
+    fm_set_initial_path(argc, argv);
 
     XWINDOW Winfo;
     Winfo.title  = fm_tr("文件管理器", "File Manager");
@@ -105,8 +215,9 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     Winfo.height = FMR_Y;
     Winfo.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&handle, &Winfo);
-    xapi_SetIcon(handle, "/system/icon/folder.png");
+    xapi_SetIcon(handle, "/system/resources/icon/folder.png");
     SetMsgPrcor(handle, fmanager_MessagePrcor);
+    xapi_ClipboardAttach(handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_FILES));
     memset(file_ti_index, 0, 2048 * sizeof(FILE_TYPEINFO_INDEX));
 
     paint_dir(current_path);
@@ -123,45 +234,8 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
 
     while (1)
     {
-        if (double_click && !register_lock)
-        {
-            double_click = false;
-            need_paint = false;
-
-            int click_index = double_click_file_index;
-            double_click_file_index = -1;
-            if (file_count <= 0)
-            {
-                continue;
-            }
-            if (click_index < 0 || click_index >= file_count)
-            {
-                continue;
-            }
-            if (file_dir_cache[click_index].filetype == 1)
-            {
-                // 是文件夹
-                record_current_path();
-                cat_path(file_dir_cache[click_index].filename);
-                paint_dir(current_path);
-            }
-            else
-            {
-                // 是文件
-                char file_path[1024];
-                memset(file_path, 0, 1024);
-                strcat(file_path, current_path);
-                strcat(file_path, "/");
-                strcat(file_path, file_dir_cache[click_index].filename);
-                xapi_Run(file_path);
-            }
-        }
-        if (need_paint && !register_lock)
-        {
-            fm_cancel_inline_rename();
-            paint_dir(current_path);
-            need_paint = false;
-        }
+        fm_process_pending_events();
+        fm_render_pending();
         xapi_Sleep(1);
     }
 }
@@ -172,10 +246,7 @@ extern "C" int fmanager_main_cpp(int argc, char *argv[], char *envp[])
     return fmanager_main_impl(argc, argv, envp);
 }
 
-static char g_clipboard_path[1024];
-static char g_clipboard_name[256];
-static bool g_clipboard_is_dir = false;
-static bool g_clipboard_cut = false;
+static bool   g_transfer_cut         = false;
 static bool g_inline_rename_active = false;
 static UINT64 g_inline_rename_box = 0;
 static char g_inline_rename_old_name[256];
@@ -244,11 +315,12 @@ static bool fm_path_exists(const char *path)
     return stat(path, &st) == 0;
 }
 
-static void fm_cancel_inline_rename()
+void fm_cancel_inline_rename()
 {
     if (g_inline_rename_box != 0)
     {
         xapi_DeleteTextInputBox(g_inline_rename_box);
+        fm_invalidate(FM_LIST); // Remove the native editor's pixels in the next completed frame.
     }
     g_inline_rename_box = 0;
     g_inline_rename_old_name[0] = '\0';
@@ -307,32 +379,42 @@ bool fm_selected_path(char *out, int out_size, DirNode *out_node)
     return fm_make_selected_path(out, out_size, out_node);
 }
 
-static void fm_draw_modal_base(const char *title, int w, int h, int *out_x, int *out_y)
+static bool fm_draw_modal_base(const char *title, int w, int h, int *out_x, int *out_y)
 {
+    if (!fm_begin_frame())
+    {
+        fm_invalidate(FM_LAYOUT);
+        return false;
+    }
     int x = fmr_width / 2 - w / 2;
     int y = fmr_height / 2 - h / 2;
     if (x < 16) x = 16;
     if (y < 40) y = 40;
-    xapi_DrawRect(handle, x, y, x + w, y + h, 0xf8fbffff, true);
-    xapi_DrawRect(handle, x, y, x + w, y + h, 0x7aa7d9ff, false);
-    xapi_DrawRect(handle, x, y, x + w, y + 30, 0x0f5fb8ff, true);
-    xapi_DrawText(handle, x + 12, y + 8, (char *)title, 10, 0xffffffff);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0xf8fbffff, true);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + h, 0x7aa7d9ff, false);
+    xapi_DrawRect(fm_draw_handle(), x, y, x + w, y + 30, 0x0f5fb8ff, true);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 12, y, w - 24, 30, title, 10, 0xffffffff);
     if (out_x != NULL) *out_x = x;
     if (out_y != NULL) *out_y = y;
+    return true;
 }
 
 static void fm_wait_modal()
 {
-    xapi_RefreshWindow(handle);
+    xapi_RefreshWindow(fm_draw_handle());
+    fm_end_frame();
     xapi_Sleep(1200);
 }
 
 void fm_show_error(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("错误", "Error") : title, 420, 126, &x, &y)) return;
+    xtext_draw_ui_wrapped_rect(fm_draw_handle(), x + 18, y + 36, 384, 40,
+                               detail == NULL ? fm_tr("操作失败。", "Operation failed.") : detail,
+                               10, 0x333333ff, 9);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 80, 384, 28,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -340,9 +422,12 @@ void fm_show_error(const char *title, const char *detail)
 void fm_show_info(const char *title, const char *detail)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y);
-    xapi_DrawText(handle, x + 18, y + 48, (char *)(detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail), 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 84, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("提示", "Info") : title, 420, 126, &x, &y)) return;
+    xtext_draw_ui_wrapped_rect(fm_draw_handle(), x + 18, y + 36, 384, 40,
+                               detail == NULL ? fm_tr("操作完成。", "Operation completed.") : detail,
+                               10, 0x333333ff, 9);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 80, 384, 28,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -350,24 +435,25 @@ void fm_show_info(const char *title, const char *detail)
 static void fm_show_progress(const char *title, const char *path, UINT64 done, UINT64 total)
 {
     int x, y;
-    fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y);
+    if (!fm_draw_modal_base(title == NULL ? fm_tr("正在处理", "Processing") : title, 500, 140, &x, &y)) return;
     char line[512];
     snprintf(line, sizeof(line), "%s", path == NULL ? "" : path);
-    xapi_DrawText(handle, x + 18, y + 48, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 40, 464, 28, line, 10, 0x333333ff);
     UINT64 percent = total == 0 ? 0 : (done * 100ULL) / total;
     if (percent > 100) percent = 100;
-    xapi_DrawRect(handle, x + 18, y + 82, x + 482, y + 104, 0xe5eef8ff, true);
-    xapi_DrawRect(handle, x + 18, y + 82, x + 482, y + 104, 0x9cc7f4ff, false);
+    xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, x + 482, y + 104, 0xe5eef8ff, true);
+    xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, x + 482, y + 104, 0x9cc7f4ff, false);
     int fill = x + 18 + (int)((464ULL * percent) / 100ULL);
-    if (fill > x + 18) xapi_DrawRect(handle, x + 18, y + 82, fill, y + 104, 0x136fdcff, true);
+    if (fill > x + 18) xapi_DrawRect(fm_draw_handle(), x + 18, y + 82, fill, y + 104, 0x136fdcff, true);
     snprintf(line, sizeof(line), "%llu / %llu KB  %llu%%", done / 1024ULL, total / 1024ULL, percent);
-    xapi_DrawText(handle, x + 18, y + 112, line, 10, 0x555555ff);
-    xapi_RefreshWindow(handle);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 108, 464, 24, line, 10, 0x555555ff);
+    xapi_RefreshWindow(fm_draw_handle());
+    fm_end_frame();
 }
 
 static void fm_show_copy_progress(const char *path, UINT64 done, UINT64 total)
 {
-    fm_show_progress(g_clipboard_cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), path, done, total);
+    fm_show_progress(g_transfer_cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), path, done, total);
 }
 
 static bool fm_select_file_by_name(const char *name)
@@ -397,17 +483,25 @@ static bool fm_start_inline_rename(const char *old_name)
 {
     if (old_name == NULL || old_name[0] == '\0') return false;
 
-    fm_cancel_inline_rename();
-
-    if (!fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), old_name))
+    char name[sizeof(g_inline_rename_old_name)];
+    if (!fm_copy_string(name, sizeof(name), old_name))
     {
         fm_show_error(fm_tr("重命名失败", "Rename Failed"), fm_tr("文件名太长。", "The file name is too long."));
         return false;
     }
 
-    int x = fm_item_name_x() - 2;
-    int y = fm_item_name_y(choosing_index) - 1;
-    int width = fm_item_name_width();
+    fm_cancel_inline_rename();
+    // A queued selection may still need painting before the native edit
+    // control is installed. Rendering cancels the old editor and clears its
+    // original name, so publish the new name only after the frame completes.
+    fm_render_pending();
+    if (need_paint) return false; // A resize can reject the frame; retry after a completed repaint.
+    fm_copy_string(g_inline_rename_old_name, sizeof(g_inline_rename_old_name), name);
+    XTextMetrics metrics = xtext_metrics(XTEXT_FONT_UI, 10, name);
+    int inset = 6 + metrics.ink_left;
+    int x = fm_item_name_x() - inset;
+    int y = fm_item_name_y(choosing_index);
+    int width = fm_item_name_width() + inset;
     g_inline_rename_box = xapi_PutTextInputBox(handle, x, y, width, g_inline_rename_old_name);
     if (g_inline_rename_box == 0)
     {
@@ -417,6 +511,7 @@ static bool fm_start_inline_rename(const char *old_name)
     }
 
     g_inline_rename_active = true;
+    xapi_RefreshWindow(handle); // Native controls draw outside the application's paint transaction.
     return true;
 }
 
@@ -445,6 +540,11 @@ static void fm_new_folder()
             fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("路径太长或名称无效。", "The path is too long or invalid."));
             return;
         }
+        if (xj380_ensure_file_access(folder_path, XFA_WRITE | XFA_CREATE) < 0)
+        {
+            fm_show_error(fm_tr("新建失败", "Create failed"), fm_tr("写入权限被拒绝。", "Write permission denied."));
+            return;
+        }
         if (fm_path_exists(folder_path)) continue;
 
         INT64 ret = (INT64)xapi_Mkdir(folder_path);
@@ -459,13 +559,41 @@ static void fm_new_folder()
         paint_dir(current_path);
         if (fm_select_file_by_name(folder_name))
         {
-            paint_dir(current_path);
+            fm_invalidate(FM_LIST);
             fm_start_inline_rename(folder_name);
         }
         return;
     }
 
     fm_show_error(fm_tr("新建文件夹失败", "New Folder Failed"), fm_tr("可用的默认文件夹名称已用完。", "No default folder name is available."));
+}
+
+static INT64 fm_authorize_tree(const char *source, const char *destination, bool removing, unsigned depth = 0)
+{
+    if (depth >= 64) return -ELOOP;
+    if (xj380_ensure_file_access(source, XFA_STAT | (removing ? XFA_REMOVE : XFA_READ)) < 0) return -errno;
+    if (destination && xj380_ensure_file_access(destination, XFA_WRITE | XFA_CREATE) < 0) return -errno;
+    struct stat st;
+    if (stat(source, &st) < 0) return -errno;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (xj380_ensure_file_access(source, XFA_LIST) < 0) return -errno;
+    DirNode *entries = NULL;
+    int32_t count = 0;
+    xapi_SearchFile((char *)source, &count, &entries);
+    if (count < 0) return count;
+    if (count && !entries) return -ENOMEM;
+    INT64 result = 0;
+    for (int32_t i = 0; i < count && result == 0; ++i)
+    {
+        if (!strcmp(entries[i].filename, ".") || !strcmp(entries[i].filename, "..")) continue;
+        char child_source[1024], child_destination[1024];
+        if (!fm_join_path_checked(child_source, sizeof(child_source), source, entries[i].filename) ||
+            (destination && !fm_join_path_checked(child_destination, sizeof(child_destination), destination,
+                                                  entries[i].filename))) result = -ENAMETOOLONG;
+        else result = fm_authorize_tree(child_source, destination ? child_destination : NULL, removing, depth + 1);
+    }
+    xapi_SearchFile_freem(entries, count);
+    return result;
 }
 
 static INT64 fm_copy_file(const char *src, const char *dst, UINT64 *done, UINT64 total)
@@ -601,90 +729,116 @@ static INT64 fm_delete_tree(const char *path)
 
 void fm_copy_selected(bool cut)
 {
-    DirNode selected_file;
     char path[1024];
-    if (!fm_make_selected_path(path, sizeof(path), &selected_file)) return;
-    if (!fm_copy_string(g_clipboard_path, sizeof(g_clipboard_path), path) ||
-        !fm_copy_string(g_clipboard_name, sizeof(g_clipboard_name), selected_file.filename))
-    {
-        fm_show_error(fm_tr("无法记录剪贴板", "Clipboard Failed"), fm_tr("文件路径或名称过长。", "The file path or name is too long."));
-        return;
-    }
-    g_clipboard_is_dir = selected_file.filetype == 1;
-    g_clipboard_cut = cut;
-    fm_show_info(cut ? fm_tr("已剪切", "Cut") : fm_tr("已复制", "Copied"),
-                 cut ? fm_tr("已记录剪切项目，请到目标文件夹粘贴。", "Cut item recorded. Paste it in the target folder.")
-                     : fm_tr("已记录复制项目，请到目标文件夹粘贴。", "Copied item recorded. Paste it in the target folder."));
+    if (!fm_make_selected_path(path, sizeof(path), NULL)) return;
+    size_t      path_bytes = strlen(path) + 1;
+    size_t      bytes      = sizeof(XClipFiles) + sizeof(XClipPath) + path_bytes;
+    XClipFiles *files      = (XClipFiles *)malloc(bytes);
+    if (!files) return;
+    *files          = {sizeof(*files), XCLIP_ABI_VERSION, 1, cut ? XCLIP_FILE_MOVE : XCLIP_FILE_COPY};
+    XClipPath entry = {(XClipU32)(sizeof(*files) + sizeof(XClipPath)), (XClipU32)path_bytes};
+    memcpy(files + 1, &entry, sizeof(entry));
+    memcpy((char *)files + entry.offset, path, path_bytes);
+    XClipOffer offer   = {};
+    offer.size         = sizeof(offer);
+    offer.version      = XCLIP_ABI_VERSION;
+    offer.count        = 2;
+    offer.entries[0]   = {XCLIP_FILES, 0, (XClipU64)files, bytes};
+    offer.entries[1]   = {XCLIP_TEXT, 0, (XClipU64)path, path_bytes - 1};
+    XClipResult result = xapi_ClipboardSetData(&offer);
+    free(files);
+    if (result < 0)
+        fm_show_error(fm_tr("无法记录剪贴板", "Clipboard Failed"),
+                      fm_tr("系统剪贴板暂不可用。", "The system clipboard is unavailable."));
 }
 
 void fm_paste_clipboard()
 {
-    if (g_clipboard_path[0] == '\0')
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("剪贴板中没有文件或文件夹。", "The clipboard has no file or folder."));
-        return;
-    }
-
-    char dst[1024];
-    if (!fm_join_path_checked(dst, sizeof(dst), current_path, g_clipboard_name))
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标路径过长或名称无效。", "The target path is too long or invalid."));
-        return;
-    }
-    if (strcmp(g_clipboard_path, dst) == 0)
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("源路径和目标路径相同。", "Source and target paths are the same."));
-        return;
-    }
-    if (g_clipboard_is_dir && fm_is_path_prefix(current_path, g_clipboard_path))
-    {
+    if (xapi_RequestPaste(handle, 0) < 0)
         fm_show_error(fm_tr("无法粘贴", "Paste Failed"),
-                      fm_tr("不能把文件夹复制或移动到它自己的内部。", "A folder cannot be copied or moved inside itself."));
-        return;
-    }
-    if (fm_path_exists(dst))
-    {
-        fm_show_error(fm_tr("无法粘贴", "Paste Failed"), fm_tr("目标位置已经存在同名项目。", "An item with the same name already exists."));
-        return;
-    }
+                      fm_tr("剪贴板中没有文件或文件夹。", "The clipboard has no file or folder."));
+}
 
-    INT64 ret = 0;
-    if (g_clipboard_cut)
+void fm_receive_paste(UINT64 paste_id)
+{
+    xj380_reset_permission_prompts(); // A fresh explicit transfer can retry a refusal.
+    XClipInfo info;
+    XClipU64  bytes = 0;
+    INT64     ret   = (INT64)xapi_GetPasteInfo(paste_id, &info);
+    if (ret >= 0 && info.window != handle) ret = -EACCES;
+    if (ret >= 0)
+        for (unsigned i = 0; i < info.count; ++i)
+            if (info.entries[i].format == XCLIP_FILES) bytes = info.entries[i].bytes;
+    XClipFiles *files =
+        bytes >= sizeof(XClipFiles) && bytes <= XCLIP_TEXT_LIMIT ? (XClipFiles *)malloc((size_t)bytes) : NULL;
+    char source[1024] = {}, name[256] = {}, destination[1024] = {};
+    bool cut = false;
+    if (!files)
     {
-        ret = (INT64)xapi_RenameFile(g_clipboard_path, dst);
-        if (ret < 0)
-        {
-            UINT64 total = fm_tree_size(g_clipboard_path);
-            UINT64 done = 0;
-            fm_show_progress(fm_tr("正在移动", "Moving"), g_clipboard_path, 0, total);
-            ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
-            if (ret >= 0) ret = fm_delete_tree(g_clipboard_path);
-        }
-        if (ret >= 0)
-        {
-            g_clipboard_path[0] = '\0';
-            g_clipboard_name[0] = '\0';
-            g_clipboard_cut = false;
-        }
+        if (ret >= 0) ret = bytes ? -ENOMEM : -ENODATA;
     }
+    else if (xapi_ReadPaste(paste_id, XCLIP_FILES, files, bytes) != (XClipResult)bytes)
+        ret = -ESTALE;
+    else if (files->count != 1)
+        ret = -EOPNOTSUPP; // The current file manager selects one entry at a time.
     else
     {
-        UINT64 total = fm_tree_size(g_clipboard_path);
-        UINT64 done = 0;
-        fm_show_progress(fm_tr("正在复制", "Copying"), g_clipboard_path, 0, total);
-        ret = fm_copy_tree(g_clipboard_path, dst, &done, total);
+        XClipPath path;
+        memcpy(&path, files + 1, sizeof(path));
+        if (path.offset > bytes || path.bytes > bytes - path.offset || path.bytes > sizeof(source))
+            ret = -ENAMETOOLONG;
+        else
+        {
+            memcpy(source, (char *)files + path.offset, path.bytes);
+            const char *base = strrchr(source, '/');
+            if (!base || !fm_copy_string(name, sizeof(name), base + 1) ||
+                !fm_join_path_checked(destination, sizeof(destination), current_path, name))
+                ret = -ENAMETOOLONG;
+            else
+                ret = 0;
+            cut = files->operation == XCLIP_FILE_MOVE;
+        }
     }
-
+    free(files);
+    struct stat source_stat;
+    if (ret >= 0 && (xj380_ensure_file_access(source, XFA_STAT | (cut ? XFA_REMOVE : XFA_READ)) < 0 ||
+                     xj380_ensure_file_access(destination, XFA_WRITE | XFA_CREATE) < 0)) ret = -errno;
+    if (ret >= 0 && stat(source, &source_stat) < 0) ret = -errno;
+    if (ret >= 0 &&
+        (!strcmp(source, destination) || (S_ISDIR(source_stat.st_mode) && fm_is_path_prefix(current_path, source))))
+        ret = -EINVAL;
+    if (ret >= 0 && fm_path_exists(destination)) ret = -EEXIST;
+    if (ret >= 0 && cut) ret = (INT64)xapi_ClipboardClaimMove(paste_id);
+    if (ret >= 0)
+    {
+        g_transfer_cut = cut;
+        if (cut) ret = (INT64)xapi_RenameFile(source, destination);
+        if (!cut || ret == -EXDEV)
+        {
+            ret = fm_authorize_tree(source, destination, false);
+            if (ret >= 0 && cut) ret = fm_authorize_tree(source, NULL, true);
+            if (ret < 0)
+            {
+                xapi_FinishPaste(paste_id, 0);
+                fm_show_error(fm_tr("粘贴已取消", "Paste cancelled"),
+                              fm_tr("未获得所需权限，文件未复制或删除。", "Permission denied; files were not copied or deleted."));
+                return;
+            }
+            UINT64 total = fm_tree_size(source), done = 0;
+            fm_show_progress(cut ? fm_tr("正在移动", "Moving") : fm_tr("正在复制", "Copying"), source, 0, total);
+            ret = fm_copy_tree(source, destination, &done, total);
+            if (ret >= 0 && cut) ret = fm_delete_tree(source);
+        }
+    }
+    xapi_FinishPaste(paste_id, ret >= 0 && cut ? XCLIP_FINISH_MOVED : 0);
     if (ret < 0)
     {
         char detail[256];
         snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
         fm_show_error(fm_tr("粘贴失败", "Paste Failed"), detail);
     }
-    else
-    {
-        need_paint = true;
-    }
+    // Failed recursive copies can also leave newly created entries.
+    fm_invalidate(FM_RELOAD | FM_LAYOUT);
 }
 
 void fm_show_properties()
@@ -701,24 +855,25 @@ void fm_show_properties()
     }
 
     int x, y;
-    fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y);
+    if (!fm_draw_modal_base(fm_tr("属性", "Properties"), 520, 246, &x, &y)) return;
     char line[640];
     snprintf(line, sizeof(line), fm_tr("名称：%s", "Name: %s"), selected_file.filename);
-    xapi_DrawText(handle, x + 18, y + 46, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 40, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("路径：%s", "Path: %s"), path);
-    xapi_DrawText(handle, x + 18, y + 70, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 64, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("类型：%s", "Type: %s"),
              S_ISDIR(st.st_mode) ? fm_tr("文件夹", "Folder") : fm_tr("文件", "File"));
-    xapi_DrawText(handle, x + 18, y + 94, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 88, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("大小：%lld 字节", "Size: %lld bytes"), (long long)st.st_size);
-    xapi_DrawText(handle, x + 18, y + 118, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 112, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("权限：0%o", "Mode: 0%o"), st.st_mode & 0777);
-    xapi_DrawText(handle, x + 18, y + 142, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 136, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("修改时间：%lld", "Modified: %lld"), (long long)st.st_mtime);
-    xapi_DrawText(handle, x + 18, y + 166, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 160, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("创建/变更时间：%lld", "Created/Changed: %lld"), (long long)st.st_ctime);
-    xapi_DrawText(handle, x + 18, y + 190, line, 10, 0x333333ff);
-    xapi_DrawText(handle, x + 18, y + 216, fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 184, 484, 24, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 208, 484, 24,
+                       fm_tr("窗口会自动关闭。", "This window will close automatically."), 10, 0x777777ff);
     fm_wait_modal();
     need_paint = true;
 }
@@ -733,12 +888,14 @@ void process_crl(int CRLid, UINT64 data)
         char filepath[1024];
         if (!fm_make_selected_path(filepath, sizeof(filepath), &selected_file)) return;
 
-        INT64 ret = fm_delete_tree(filepath);
+        INT64 ret = fm_authorize_tree(filepath, NULL, true);
+        if (ret >= 0) ret = fm_delete_tree(filepath);
         if (ret < 0)
         {
             char detail[256];
             snprintf(detail, sizeof(detail), fm_tr("%s 错误码：%lld", "%s Error code: %lld"), fm_error_text(ret), (long long)ret);
             fm_show_error(fm_tr("删除失败", "Delete Failed"), detail);
+            fm_invalidate(FM_RELOAD | FM_LAYOUT);
             return;
         }
 
@@ -753,6 +910,7 @@ void process_crl(int CRLid, UINT64 data)
 
 void fm_finish_inline_rename()
 {
+    xj380_reset_permission_prompts(); // A fresh explicit transfer can retry a refusal.
     if (!g_inline_rename_active || g_inline_rename_box == 0) return;
 
     char new_name[XAPI_TEXT_INPUT_BOX_BUFFER_SIZE];
@@ -789,6 +947,12 @@ void fm_finish_inline_rename()
         return;
     }
 
+    if (xj380_ensure_file_access(old_path, XFA_REMOVE) < 0 ||
+        xj380_ensure_file_access(new_path, XFA_WRITE | XFA_CREATE) < 0)
+    {
+        fm_show_error(fm_tr("重命名已取消", "Rename cancelled"), fm_tr("写入权限被拒绝。", "Write permission denied."));
+        return;
+    }
     INT64 ret = (INT64)xapi_RenameFile(old_path, new_path);
     fm_cancel_inline_rename();
     if (ret < 0)

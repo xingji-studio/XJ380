@@ -1,3 +1,4 @@
+#include <syscall/message_queue.h>
 #include <errno.h>
 #include <cpu/lock.h>
 #include <mutex.h>
@@ -13,6 +14,7 @@
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 
 extern bool have_full_screen_app;
 extern bool desktop_done;
@@ -80,8 +82,11 @@ typedef struct ToastManager
 static ToastManager g_toast_mgr;
 static mutex_t      g_toast_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
+// Snapshot only presence under the window gate. Never call while holding the
+// toast mutex: input and exit already use window gate -> toast mutex order.
 static bool toast_visible_desktop_ready()
 {
+    WindowLifetimeGuard lifetime;
     if (!allow_to_flush || sht_img == NULL || top_ct_sheet == NULL || xwmii == NULL || desktop_done == false)
     {
         return false;
@@ -90,8 +95,8 @@ static bool toast_visible_desktop_ready()
     if (have_full_screen_app) return false;
     if (current_user == NULL) return false;
 
-    WINDOWLS *desktop_win = find_window_by_exe_path(xwmii, "/apps/system/desktop.elf");
-    WINDOWLS *dock_win    = find_window_by_exe_path(xwmii, "/apps/system/dock.elf");
+    WINDOWLS *desktop_win = find_window_by_exe_path(xwmii, "/apps/system/desktop/desktop.elf");
+    WINDOWLS *dock_win    = find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf");
     return desktop_win != NULL && dock_win != NULL;
 }
 
@@ -306,24 +311,74 @@ static void toast_render_builtin_icon(SHEET *sheet, int x, int y, uint64_t icon)
     }
 }
 
+// Reference height places the title; full line height keeps descenders and
+// accented/CJK glyphs on adjacent body lines from overlapping.
+static int toast_reference_height(int size)
+{
+    XTextMetrics metrics = {};
+    text_measure(NULL, size, false, &metrics);
+    return metrics.reference_bottom - metrics.reference_top;
+}
+
+static int toast_line_step(int size)
+{
+    XTextMetrics metrics = {};
+    text_measure(NULL, size, false, &metrics);
+    int minimum = metrics.reference_bottom - metrics.reference_top + 3;
+    return metrics.line_height > minimum ? metrics.line_height : minimum;
+}
+
+static int toast_body_y()
+{
+    return 12 + toast_reference_height(14) + 8;
+}
+
+static int toast_content_height(bool actions)
+{
+    int height = toast_body_y() + toast_line_step(11) + toast_reference_height(11) + TOAST_PADDING;
+    if (actions) height += TOAST_BUTTON_H + 10;
+    int minimum = actions ? TOAST_HEIGHT_WITH_ACTIONS : TOAST_HEIGHT_NO_ACTIONS;
+    return height > minimum ? height : minimum;
+}
+
+static void toast_first_line(char *text)
+{
+    while (*text && *text != '\r' && *text != '\n') ++text;
+    *text = '\0';
+}
+
 static void toast_draw_text_line(SHEET *sheet, int x, int y, int size, const char *text, SHEET_BUFFER color, int max_width)
 {
-    if (sheet == NULL || text == NULL) return;
+    if (sheet == NULL || text == NULL || max_width <= 0) return;
     char buffer[512];
     toast_copy_trunc(buffer, sizeof(buffer), text);
-    uint64_t width = calc_ttf_length(buffer, size);
-    if ((int)width > max_width)
+    toast_first_line(buffer);
+    XTextMetrics metrics = {};
+    if (!text_measure(buffer, size, false, &metrics)) return;
+    size_t len = toast_strlen(buffer, sizeof(buffer) - 1);
+    while (len > 0 && metrics.ink_right - metrics.ink_left > max_width)
     {
-        size_t len = toast_strlen(buffer, sizeof(buffer) - 1);
-        while (len > 0)
-        {
-            len = toast_utf8_safe_len(buffer, len - 1);
-            buffer[len] = '\0';
-            width = calc_ttf_length(buffer, size);
-            if ((int)width <= max_width) break;
-        }
+        len = toast_utf8_safe_len(buffer, len - 1);
+        buffer[len] = '\0';
+        if (!text_measure(buffer, size, false, &metrics)) return;
     }
-    print_box_ttf(sht_img, sheet, buffer, color, x, y, size);
+
+    XTextRequest request = {};
+    request.size = sizeof(request);
+    request.version = XTEXT_VERSION;
+    request.operation = XTEXT_DRAW;
+    request.flags = XTEXT_CLIP | XTEXT_INK_LEFT;
+    request.style = text_ui_style(size);
+    request.style.anchor = XTEXT_ANCHOR_REFERENCE;
+    request.x = x;
+    request.y = y;
+    request.clip_x = x;
+    request.clip_y = 0;
+    request.clip_width = max_width;
+    request.clip_height = (int)sheet->height;
+    request.color = ((uint32_t)color.a << 24) | ((uint32_t)color.r << 16) |
+                    ((uint32_t)color.g << 8) | color.b;
+    ttf_text_draw(sheet, &request, buffer, NULL);
 }
 
 static size_t toast_fit_text(char *buffer, size_t buffer_size, int size, int max_width)
@@ -331,21 +386,20 @@ static size_t toast_fit_text(char *buffer, size_t buffer_size, int size, int max
     if (buffer == NULL || buffer_size == 0) return 0;
 
     size_t len = toast_strlen(buffer, buffer_size - 1);
-    uint64_t width = calc_ttf_length(buffer, size);
+    uint64_t width = text_advance(buffer, size);
     while (len > 0 && (int)width > max_width)
     {
         len = toast_utf8_safe_len(buffer, len - 1);
         buffer[len] = '\0';
-        width = calc_ttf_length(buffer, size);
+        width = text_advance(buffer, size);
     }
     return len;
 }
 
-static const char *toast_next_word_or_space(const char *text)
+static const char *toast_skip_line_space(const char *text)
 {
     if (text == NULL) return NULL;
-    while (*text != '\0' && *text != ' ' && *text != '\n' && *text != '\t') text++;
-    while (*text == ' ' || *text == '\n' || *text == '\t') text++;
+    while (*text == ' ' || *text == '\r' || *text == '\n' || *text == '\t') text++;
     return text;
 }
 
@@ -356,16 +410,18 @@ static void toast_draw_text_block(SHEET *sheet, int x, int y, int size, const ch
 
     char line0[256];
     toast_copy_trunc(line0, sizeof(line0), text);
+    toast_first_line(line0);
     size_t line0_len = toast_fit_text(line0, sizeof(line0), size, max_width);
-    print_box_ttf(sht_img, sheet, line0, color, x, y, size);
+    text_draw_label(sheet, line0, color, x, y, size);
 
-    const char *rest = toast_next_word_or_space(text + line0_len);
+    const char *rest = toast_skip_line_space(text + line0_len);
     if (rest == NULL || *rest == '\0') return;
 
     char line1[256];
     toast_copy_trunc(line1, sizeof(line1), rest);
+    toast_first_line(line1);
     toast_fit_text(line1, sizeof(line1), size, max_width);
-    print_box_ttf(sht_img, sheet, line1, color, x, y + 16, size);
+    text_draw_label(sheet, line1, color, x, y + toast_line_step(size), size);
 }
 
 static void toast_draw_border(SHEET *sheet, SHEET_BUFFER color)
@@ -379,7 +435,7 @@ static void toast_draw_border(SHEET *sheet, SHEET_BUFFER color)
 
 static int toast_button_width(const char *label)
 {
-    int text_w = label != NULL ? (int)calc_ttf_length((char *)label, 10) : 0;
+    int text_w = label != NULL ? text_advance(label, 10) : 0;
     int width = text_w + 18;
     if (width < TOAST_BUTTON_MIN_WIDTH) width = TOAST_BUTTON_MIN_WIDTH;
     if (width > TOAST_BUTTON_MAX_WIDTH) width = TOAST_BUTTON_MAX_WIDTH;
@@ -391,7 +447,8 @@ static void toast_draw_button_label(SHEET *sheet, const char *label, int x, int 
     char buffer[128];
     toast_copy_trunc(buffer, sizeof(buffer), label != NULL ? label : "");
     toast_fit_text(buffer, sizeof(buffer), 10, width - 18);
-    print_box_ttf(sht_img, sheet, buffer, {0x1b, 0x27, 0x39, 0xff}, x + 9, y + 5, 10);
+    text_draw_in_rect(sheet, buffer, {0x1b, 0x27, 0x39, 0xff}, x + 4, y, width - 8,
+                      TOAST_BUTTON_H, 10, false, true);
 }
 
 static void toast_draw_entry(ToastEntry *entry)
@@ -423,8 +480,10 @@ static void toast_draw_entry(ToastEntry *entry)
     draw_line(sht_img, sheet, entry->width - TOAST_CLOSE_SIZE - 6, 22, entry->width - 14, 14,
               {0x5c, 0x6b, 0x82, 0xff});
 
-    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, {0x17, 0x24, 0x35, 0xff}, entry->width - 78);
-    toast_draw_text_block(sheet, TOAST_TEXT_X, 34, 11, entry->text, {0x48, 0x59, 0x70, 0xff}, entry->width - 76);
+    // Reserve the real close rectangle plus an 8 px gap, independently of body width.
+    int title_width = entry->width - TOAST_CLOSE_SIZE - 10 - 8 - TOAST_TEXT_X;
+    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, {0x17, 0x24, 0x35, 0xff}, title_width);
+    toast_draw_text_block(sheet, TOAST_TEXT_X, toast_body_y(), 11, entry->text, {0x48, 0x59, 0x70, 0xff}, entry->width - 76);
 
     int button_y = entry->height - TOAST_BUTTON_H - 12;
     int button_x = entry->width - 12;
@@ -454,7 +513,10 @@ static void toast_layout_entry(ToastEntry *entry, int slot)
     int screen_h = (int)sht_img->scry;
     int stack_bottom = screen_h - 87;
     int x = screen_w - TOAST_WIDTH - TOAST_PADDING;
-    int y = stack_bottom - (entry->height + TOAST_GAP) * (slot + 1) + TOAST_GAP;
+    int y = stack_bottom;
+    for (int i = 0; i <= slot && i < TOAST_MAX_VISIBLE; ++i)
+        if (g_toast_mgr.entries[i].used) y -= g_toast_mgr.entries[i].height + TOAST_GAP;
+    y += TOAST_GAP;
     if (y < 28) y = 28;
 
     entry->bx = x;
@@ -606,7 +668,7 @@ static void toast_update_from_request(ToastEntry *entry, const XApiNotificationR
         }
     }
 
-    entry->height = entry->action_count > 0 ? TOAST_HEIGHT_WITH_ACTIONS : TOAST_HEIGHT_NO_ACTIONS;
+    entry->height = toast_content_height(entry->action_count > 0);
 }
 
 static uint64_t toast_allocate_id()
@@ -683,11 +745,6 @@ static uint64_t toast_show_request(const XApiNotificationRequest *req, uint64_t 
     }
 
     if (mutex_lock(&g_toast_lock) < 0) return (uint64_t)-EBUSY;
-    if (!toast_visible_desktop_ready())
-    {
-        mutex_unlock(&g_toast_lock);
-        return 0;
-    }
 
     int slot = toast_find_key_slot(owner_pid, req->key);
     if (slot < 0) slot = toast_make_bottom_slot();
@@ -758,8 +815,9 @@ static void toast_tick()
 
 void toast_manager_flush()
 {
+    bool desktop_ready = toast_visible_desktop_ready();
     if (mutex_lock(&g_toast_lock) < 0) return;
-    if (!toast_visible_desktop_ready())
+    if (!desktop_ready)
     {
         toast_clear_all_entries();
         mutex_unlock(&g_toast_lock);
@@ -826,28 +884,17 @@ static void toast_dispatch_action(uint64_t owner_pid, uint64_t notification_id, 
 {
     if (owner_pid == 0 || notification_id == 0 || action_id == 0) return;
 
-    pcb_t owner = found_pcb((int)owner_pid);
-    if (owner == NULL || !owner->notify_pcor_registered || owner->notify_pcor_pipe_write_fd < 0) return;
     if (!toast_visible_desktop_ready()) return;
-
-    fd_file_handle *handle =
-        (fd_file_handle *)queue_get(owner->file_open, (size_t)owner->notify_pcor_pipe_write_fd);
-    if (handle == NULL || handle->node == NULL) return;
-
-    MessageInfoFormat mif;
-    memset(&mif, 0, sizeof(mif));
-    mif.WinMpf   = (MsgPrcor)owner->notify_pcor_func;
-    mif.msg_type = notification_id;
-    mif.hData    = action_id;
-    mif.lData    = 0;
-
-    vfs_write(handle->node, &mif, 0, sizeof(mif));
+    // PID lookup and descriptor pinning occur together in the kernel; no bare
+    // PCB/FD pointer crosses this publication or survives asynchronous delivery.
+    (void)message_post_notification(owner_pid, notification_id, action_id);
 }
 
 bool toast_manager_handle_mouse_click(int x, int y)
 {
+    bool desktop_ready = toast_visible_desktop_ready();
     if (mutex_lock(&g_toast_lock) < 0) return false;
-    if (!toast_visible_desktop_ready())
+    if (!desktop_ready)
     {
         mutex_unlock(&g_toast_lock);
         return false;

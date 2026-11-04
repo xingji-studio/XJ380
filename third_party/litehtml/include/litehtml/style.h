@@ -6,6 +6,7 @@
 #include "css_position.h"
 #include "css_tokenizer.h"
 #include "gradient.h"
+#include "css_grid.h"
 #include "web_color.h"
 
 namespace litehtml
@@ -26,11 +27,20 @@ namespace litehtml
 		string,
 		string_vector,
 		size_vector,
-		css_token_vector
+		css_token_vector,
+		grid_track_list,
+		grid_track_vector,
+		grid_line
 	>
 	{
 		bool m_important = false;
 		bool m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+		// Pending two-sided logical shorthand, already cascaded under a physical
+		// key. Both values must validate after var() substitution before selection.
+		int m_logical_side = -1;
+		bool m_logical_padding = false;
+		int m_grid_pair_kind = 0; // 1: gap, 2: placement; already cascaded to a longhand
+		int m_grid_pair_side = -1;
 
 		property_value() {}
 		template<class T> property_value(const T& val, bool important, bool has_var = false)

@@ -270,7 +270,9 @@ uint32_t sys_arch_sem_wait(sys_sem_t *sem, uint32_t timeout)
             return SYS_ARCH_TIMEOUT;
         }
 
-        scheduler_yield();
+        // Empty blocking wait: the object guard and TCP/IP core lock
+        // are released before polling again; timeout==0 still means forever.
+        scheduler_sleep_ns(1000000ULL);
     }
 }
 
@@ -344,11 +346,12 @@ void sys_mbox_free(sys_mbox_t *mbox)
 
     spin_lock(&mbox->lock);
     mbox->invalid = true;
-    free(mbox->msges);
+    void **messages = mbox->msges;
     mbox->msges = nullptr;
     mbox->ptrRead = 0;
     mbox->ptrWrite = 0;
     spin_unlock(&mbox->lock);
+    free(messages);
 }
 
 void sys_mbox_set_invalid(sys_mbox_t *mbox)
@@ -467,7 +470,9 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **msg, u32_t timeout)
             return SYS_ARCH_TIMEOUT;
         }
 
-        scheduler_yield();
+        // Empty blocking wait: the object guard and TCP/IP core lock
+        // are released before polling again; timeout==0 still means forever.
+        scheduler_sleep_ns(1000000ULL);
     }
 }
 

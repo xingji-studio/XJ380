@@ -60,14 +60,14 @@ static int cp537_main_impl(int argc, char *argv[], char *envp[])
     xapi_Button(handle, 0, 0, 0, "测试");
 
     // 以下颜色用的都是ARGB，不知道用不用调
-    xapi_DrawText(handle, 10, 27, (char *)"山地奥斯卡537 2023/8/14 20:35:14", 10, 0x45459eff);
+    xapi_DrawTextTop(handle, 10, 27, (char *)"山地奥斯卡537 2023/8/14 20:35:14", 10, 0x45459eff);
     xapi_DrawRect(handle, 26, 48, 382, 106, 0xc6c6c6ff, true);
-    xapi_DrawText(handle, 34, 47, (char *)"Hmtc 2023/8/14 20:34:37", 10, 0x000000ff);
-    xapi_DrawText(handle, 34, 65, (char *)"@山地奥斯卡537 另外，不是", 10, 0x000000ff);
-    xapi_DrawText(handle, 34, 83, (char *)"utf-8吗？", 10, 0x000000ff);
+    xapi_DrawTextTop(handle, 34, 47, (char *)"Hmtc 2023/8/14 20:34:37", 10, 0x000000ff);
+    xapi_DrawTextTop(handle, 34, 65, (char *)"@山地奥斯卡537 另外，不是", 10, 0x000000ff);
+    xapi_DrawTextTop(handle, 34, 83, (char *)"utf-8吗？", 10, 0x000000ff);
     xapi_DrawRect(handle, 26, 107, 76, 126, 0x92bbffff, true); // @Hmtc长度5*8=40，此处沿用旧设定，如果不对需要改
-    xapi_DrawText(handle, 28, 106, (char *)"@Hmtc", 10, 0x000000ff);
-    xapi_DrawText(handle, 80, 106, (char *)"老兄，中文不支持UTF-8，因为中文是双字符", 10, 0x000000ff);
+    xapi_DrawTextTop(handle, 28, 106, (char *)"@Hmtc", 10, 0x000000ff);
+    xapi_DrawTextTop(handle, 80, 106, (char *)"老兄，中文不支持UTF-8，因为中文是双字符", 10, 0x000000ff);
     draw_uparrow(handle, 365, 50);
     xapi_RefreshWindow(handle);
     // xapi_CloseWindow(handle);

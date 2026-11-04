@@ -66,6 +66,7 @@ struct SHEET
     // uint16_t index;
     bool     is_change;
     SHEETP   next;
+    uint64_t buffer_generation; // Backing storage version; moves do not invalidate paint surfaces.
 };
 
 typedef struct
@@ -86,6 +87,7 @@ typedef struct TASK_DOCK_BLOCK *TDB_t;
 struct TASK_DOCK_BLOCK
 {
     char        path[256]; // icon path
+    uint64_t    icon; // Immutable task-dock cache generation, 0 is a placeholder.
     int         mcount;
     WINDOWLSP   windowls;
     bool        in_focus;
@@ -120,6 +122,8 @@ void      refresh_sheet(SHEET_INFO *sht);
 void      refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2);
 void      flush_sheet_damage_queue(SHEET_INFO *sht);
 void      flush_sheet_damage_queue_now(SHEET_INFO *sht);
+// Copies a stable composed frame, or returns false when the compositor is busy.
+bool      copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity);
 void      get_sheet_damage_stats(SheetDamageStats *stats);
 uint32_t  get_hor();
 uint32_t  get_ver();

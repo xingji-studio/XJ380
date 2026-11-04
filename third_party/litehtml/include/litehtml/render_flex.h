@@ -10,6 +10,10 @@ namespace litehtml
 	class render_item_flex : public render_item_block
 	{
 		std::list<flex_line> m_lines;
+		bool m_intrinsic_probe = false;
+
+		pixel_t _render(pixel_t x, pixel_t y, const containing_block_context &containing_block_size,
+			formatting_context *fmt_ctx, bool second_pass) override;
 
 		std::list<flex_line> get_lines(const containing_block_context &self_size, formatting_context *fmt_ctx, bool is_row_direction,
 									   pixel_t container_main_size, bool single_line);

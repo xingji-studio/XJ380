@@ -38,7 +38,6 @@ extern int choosing_index;
 
 extern bool need_paint;
 
-extern volatile bool register_lock;
 extern bool yicixing_lock;
 
 enum FmCommandId
@@ -57,26 +56,30 @@ void paint_fm_back();
 void paint_dir(char *path);
 void refresh_fm_part(int x1, int y1, int x2, int y2);
 void refresh_choose_change(int old_visible_index, int new_visible_index);
-bool get_file_type(char *name, char *type);
-void register_click(int x, int y);
+bool get_file_type(const char *name, char *type, size_t capacity);
+void register_click(int x, int y, UINT64 timestamp);
 bool fm_handle_sidebar_click(int x, int y);
-void cat_path(char *folder_name);
+bool cat_path(const char *folder_name);
 void revert_path(char *path);
 void record_current_path();
 void process_crl(int CRLid, UINT64 data);
 void fm_finish_inline_rename();
+void fm_cancel_inline_rename();
+void fm_reset_click();
 void fm_show_error(const char *title, const char *detail);
 void fm_show_info(const char *title, const char *detail);
 void fm_show_properties();
 void fm_copy_selected(bool cut);
 void fm_paste_clipboard();
+void  fm_receive_paste(UINT64 paste_id);
 bool fm_selected_path(char *out, int out_size, DirNode *out_node);
 void fm_select_item_at(int x, int y);
 char *fm_tr(const char *zh_cn, const char *en_us);
 
-void reg_lock();
-void reg_unlock();
 
+int fm_list_top();
+int fm_row_height();
+bool fm_sidebar_item_rect(int index, XTextRect *rectangle);
 int fm_visible_rows();
 int fm_sidebar_width();
 int fm_item_name_x();
@@ -90,3 +93,21 @@ bool fm_get_selected_file(DirNode *node);
 void register_scrollbar_click(int x, int y);
 void register_scrollbar_position(int position);
 void register_scroll_wheel(int delta);
+
+// UI state and paint invalidation belong exclusively to the main thread.
+enum FmDamage { FM_SELECTION = 1, FM_LIST = 2, FM_LAYOUT = 4, FM_RELOAD = 8 };
+void fm_invalidate(unsigned damage);
+void fm_render_pending();
+void fm_reload_directory();
+void fm_sync_directory();
+HDLE fm_draw_handle();
+bool fm_begin_frame();
+bool fm_end_frame();
+void fm_draw_icon(int x, int y, int width, const char *name, UINT32 background);
+void fm_draw_background();
+UINT64 fm_clock_ns();
+UINT64 fm_double_click_timeout_ns();
+void fm_scrollbar_press(int x, int y);
+void fm_scrollbar_move(int x, int y);
+void fm_scrollbar_release();
+bool fm_scrollbar_consumed_click();

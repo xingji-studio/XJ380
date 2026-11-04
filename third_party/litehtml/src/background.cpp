@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 
 #include "background.h"
 #include "render_item.h"
@@ -290,6 +291,8 @@ std::unique_ptr<litehtml::background_layer::linear_gradient> litehtml::backgroun
 		m_image[idx].m_gradient.m_type != _repeating_linear_gradient_) return {};
 
 	auto ret = std::make_unique<background_layer::linear_gradient>();
+	ret->color_space = m_image[idx].m_gradient.color_space;
+	ret->hue_interpolation = m_image[idx].m_gradient.hue_interpolation;
 	float angle;
 	if(m_image[idx].m_gradient.m_side == 0)
 	{
@@ -402,6 +405,8 @@ std::unique_ptr<litehtml::background_layer::radial_gradient> litehtml::backgroun
 		m_image[idx].m_gradient.m_type != _repeating_radial_gradient_) return {};
 
 	auto ret = std::make_unique<background_layer::radial_gradient>();
+	ret->color_space = m_image[idx].m_gradient.color_space;
+	ret->hue_interpolation = m_image[idx].m_gradient.hue_interpolation;
 
 	ret->position.x = (float) layer.origin_box.x + (float) layer.origin_box.width / 2.0f;
 	ret->position.y = (float) layer.origin_box.y + (float) layer.origin_box.height / 2.0f;
@@ -709,41 +714,6 @@ void litehtml::background::draw_layer(uint_ptr hdc, int idx, const background_la
 	}
 }
 
-static void repeat_color_points(std::vector<litehtml::background_layer::color_point>& color_points)
-{
-	auto old_points = color_points;
-	if(color_points.back().offset < 1)
-	{
-		float gd_size = color_points.back().offset - old_points.front().offset;
-		auto iter = old_points.begin();
-		while (color_points.back().offset < 1)
-		{
-			color_points.emplace_back(iter->offset + gd_size, iter->color);
-			std::advance(iter, 1);
-			if (iter == old_points.end())
-			{
-				iter = old_points.begin();
-				gd_size = color_points.back().offset - old_points.front().offset;
-			}
-		}
-	}
-	if(color_points.front().offset > 0)
-	{
-		float gd_size = color_points.front().offset;
-		auto iter = old_points.rbegin();
-		while (color_points.front().offset > 0)
-		{
-			color_points.emplace(color_points.begin(), gd_size - (old_points.back().offset - iter->offset), iter->color);
-			std::advance(iter, 1);
-			if (iter == old_points.rend())
-			{
-				iter = old_points.rbegin();
-				gd_size = color_points.front().offset;
-			}
-		}
-	}
-}
-
 void litehtml::background_layer::gradient_base::color_points_transparent_fix()
 {
 	for(int i = 0; i < (int) color_points.size(); i++)
@@ -782,135 +752,92 @@ void litehtml::background_layer::gradient_base::color_points_transparent_fix()
 // normalize length into value between 0 and 1
 float normalize_length(css_length length, float line_len)
 {
-	if (length.units() == css_units_percentage)
+	if (!std::isfinite(line_len)) return 0;
+	if (line_len != 0)
 	{
-		return length.val() / 100.0f;
+		const double value = double(length.calc_percent(line_len)) / line_len;
+		if (!std::isfinite(value)) return 0;
+		const double limit = std::numeric_limits<float>::max();
+		return float(std::max(-limit, std::min(value, limit)));
 	}
-	else if (line_len != 0)
-	{
-		return length.val() / line_len;
-	}
-	return length.val();
+	// A zero-length gradient has no meaningful length coordinate. Pure
+	// percentages still retain their normalized position without division.
+	if (length.units() == css_units_percentage && !length.is_expression()) return length.val() / 100.0f;
+	return 0;
 }
 
 bool litehtml::background_layer::gradient_base::prepare_color_points(float line_len, string_id g_type, const std::vector<gradient::color_stop> &colors)
 {
-	bool repeating;
-	if(g_type == _linear_gradient_ || g_type == _radial_gradient_ || g_type == _conic_gradient_)
-	{
-		repeating = false;
-	} else if(g_type == _repeating_linear_gradient_ || g_type == _repeating_radial_gradient_ || g_type == _repeating_conic_gradient_)
-	{
-		repeating = true;
-	} else
+	color_points.clear();
+	repeating = g_type == _repeating_linear_gradient_ || g_type == _repeating_radial_gradient_ ||
+		g_type == _repeating_conic_gradient_;
+	if (!repeating && g_type != _linear_gradient_ && g_type != _radial_gradient_ && g_type != _conic_gradient_)
 	{
 		return false;
 	}
-	int none_units = 0;
-	bool has_transparent = false;
-	for(const auto& item : colors)
+	// Bound work before allocating or resolving any stops. In particular, a
+	// zero or subpixel repeating period must never expand an unbounded list.
+	if (colors.empty() || colors.size() > 4096 || !(line_len >= 0 && line_len <= 1e12f)) return false;
+	struct resolved_stop
 	{
-		if (item.is_color_hint)
-		{
-			if (!color_points.empty())
-			{
-				color_points.back().hint = item.length ?
-					normalize_length(*item.length, line_len) :
-					*item.angle / 360;
-			}
-			continue;
-		}
-		if (item.color.alpha == 0)
-		{
-			has_transparent = true;
-		}
-		if (item.length)
-		{
-			color_points.emplace_back(normalize_length(*item.length, line_len), item.color);
-		}
-		else if (item.angle)
-		{
-			color_points.emplace_back(*item.angle / 360, item.color);
-		}
-		else
-		{
-			if (!color_points.empty())
-			{
-				none_units++;
-			}
-			color_points.emplace_back(0.0f, item.color);
-		}
-	}
-	if(color_points.empty())
+		float offset;
+		bool specified;
+		bool hint;
+		web_color color;
+	};
+	std::vector<resolved_stop> stops;
+	stops.reserve(colors.size());
+	for (const auto &item : colors)
 	{
-		return false;
+		const bool specified = item.length || item.angle;
+		if (item.length && !item.length->is_expression() &&
+			!(item.length->val() >= -1e12f && item.length->val() <= 1e12f)) return false;
+		if (item.is_color_hint && (!specified || stops.empty() || stops.back().hint)) return false;
+		const float offset = item.length ? normalize_length(*item.length, line_len) :
+			item.angle ? *item.angle / 360 : 0;
+		if (!(offset >= -1e12f && offset <= 1e12f)) return false;
+		stops.push_back({offset, specified, item.is_color_hint, item.color});
 	}
+	if (stops.back().hint) return false;
 
-	if(!repeating)
+	// CSS Images 3, color-stop fixup. An explicit zero is a positioned stop;
+	// keep missing-position state separate instead of using zero as a sentinel.
+	if (!stops.front().specified)
 	{
-		// Add color point with offset 0 if not exists
-		if(color_points[0].offset != 0)
-		{
-			color_points.emplace(color_points.begin(), 0.0f, color_points[0].color);
-		}
-		// Add color point with offset 1.0 if not exists
-		if (color_points.back().offset < 1)
-		{
-			if (color_points.back().offset == 0)
-			{
-				color_points.back().offset = 1;
-				none_units--;
-			} else
-			{
-				color_points.emplace_back(1.0f, color_points.back().color);
-			}
-		}
-	} else
-	{
-		// Add color point with offset 1.0 if not exists
-		if (color_points.back().offset == 0)
-		{
-			color_points.back().offset = 1;
-			none_units--;
-		}
+		stops.front().offset = 0;
+		stops.front().specified = true;
 	}
-
-	if(none_units > 0)
+	if (!stops.back().specified)
 	{
-		size_t i = 1;
-		while(i < color_points.size())
+		stops.back().offset = 1;
+		stops.back().specified = true;
+	}
+	float largest = stops.front().offset;
+	for (auto &stop : stops)
+	{
+		if (!stop.specified) continue;
+		stop.offset = std::max(stop.offset, largest);
+		largest = stop.offset;
+	}
+	for (std::size_t previous = 0, next = 1; next < stops.size(); ++next)
+	{
+		if (!stops[next].specified) continue;
+		const double step = (static_cast<double>(stops[next].offset) - stops[previous].offset) / (next - previous);
+		for (std::size_t i = previous + 1; i < next; ++i)
 		{
-			if(color_points[i].offset != 0)
-			{
-				i++;
-				continue;
-			}
-			// Find next defined offset
-			size_t j = i + 1;
-			while (color_points[j].offset == 0) j++;
-			size_t num = j - i;
-			float sum = color_points[i - 1].offset + color_points[j].offset;
-			float offset = sum / (float) (num + 1);
-			while(i < j)
-			{
-				color_points[i].offset = color_points[i - 1].offset + offset;
-				i++;
-			}
+			stops[i].offset = static_cast<float>(stops[previous].offset + step * (i - previous));
 		}
+		previous = next;
 	}
-
-	// process transparent
-	if(has_transparent)
+	color_points.reserve(stops.size());
+	for (const auto &stop : stops)
 	{
-		color_points_transparent_fix();
+		if (stop.hint) color_points.back().hint = stop.offset;
+		else color_points.emplace_back(stop.offset, stop.color);
 	}
-
-	if(repeating)
-	{
-		repeat_color_points(color_points);
-	}
-
-	return true;
+	// Preserve authored colors, including transparent ones: the renderer uses
+	// premultiplied interpolation and needs them intact for repeat averaging.
+	return !color_points.empty();
 }
 
 } // namespace litehtml

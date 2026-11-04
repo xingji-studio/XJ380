@@ -2,7 +2,7 @@
 #include "document.h"
 
 
-litehtml::el_script::el_script(const std::shared_ptr<document>& doc) : element(doc)
+litehtml::el_script::el_script(const std::shared_ptr<document>& doc) : html_tag(doc)
 {
 
 }
@@ -12,10 +12,10 @@ void litehtml::el_script::parse_attributes()
 	//TODO: pass script text to document container
 }
 
-bool litehtml::el_script::appendChild(const ptr &el)
+bool litehtml::el_script::appendChild(const element::ptr &el)
 {
-	el->get_text(m_text);
-	return true;
+	if (!el) return false;
+	return html_tag::appendChild(el);
 }
 
 litehtml::string_id litehtml::el_script::tag() const

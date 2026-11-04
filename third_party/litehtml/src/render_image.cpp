@@ -6,6 +6,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y, con
 {
     pixel_t parent_width = containing_block_size.width;
 	containing_block_context self_size = calculate_containing_block_context(containing_block_size);
+    const bool auto_height = self_size.height.type == containing_block_context::cbc_value_type_auto;
 
     calc_outlines(parent_width);
 
@@ -21,7 +22,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y, con
 
     src_el()->css_w().line_height_w().computed_value = height();
 
-    if(src_el()->css().get_height().is_predefined() && src_el()->css().get_width().is_predefined())
+    if(auto_height && src_el()->css().get_width().is_predefined())
     {
         m_pos.height	= sz.height;
         m_pos.width		= sz.width;
@@ -59,7 +60,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y, con
                 m_pos.width = sz.width;
             }
         }
-    } else if(!src_el()->css().get_height().is_predefined() && src_el()->css().get_width().is_predefined())
+    } else if(!auto_height && src_el()->css().get_width().is_predefined())
     {
 		if(self_size.height.type != containing_block_context::cbc_value_type_auto && self_size.height > 0)
 		{
@@ -83,7 +84,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y, con
         {
             m_pos.width = sz.width;
         }
-    } else if(src_el()->css().get_height().is_predefined() && !src_el()->css().get_width().is_predefined())
+    } else if(auto_height && !src_el()->css().get_width().is_predefined())
     {
         m_pos.width = src_el()->css().get_width().calc_percent(parent_width);
 

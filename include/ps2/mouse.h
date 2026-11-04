@@ -61,6 +61,8 @@ typedef struct
     WINDOWLSP left_release_window;
 
     int       scroll;
+    // Append-only: retain the offsets of the existing mouse state.
+    WINDOWLSP left_press_window;
 } mouse_dec;
 
 typedef enum mouse_type {
@@ -73,6 +75,9 @@ typedef enum mouse_type {
 #    define MOUSE_EN      0xf4
 
 #    define KB_EN_MOUSE_INTFACE 0xa8
+
+struct GraphicsRawInput;
+void mouse_apply_input(const GraphicsRawInput &event);
 
 extern "C" int mouse_transform_wheel_delta(int wheel);
 extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms);

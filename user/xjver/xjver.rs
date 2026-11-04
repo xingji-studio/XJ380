@@ -7,6 +7,9 @@ use core::panic::PanicInfo;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
 
+#[path = "../rust_text.rs"]
+mod rust_text;
+
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
 
@@ -40,7 +43,7 @@ unsafe extern "C" {
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
     fn xapi_DrawPicture(handle: Hdl, x: u32, y: u32, width: u32, height: u32, path: *mut c_char);
     fn xapi_Button(handle: Hdl, id: u64, x: u64, y: u64, text: *mut c_char);
     fn xapi_GetSystemVersion(version: *mut c_char);
@@ -68,8 +71,8 @@ fn draw_header(handle: Hdl) {
     unsafe {
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, 72, COLOR_BLUE, true);
         xapi_DrawRect(handle, 0, 68, WINDOW_WIDTH - 1, 72, COLOR_BLUE_DARK, true);
-        xapi_DrawText(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
-        xapi_DrawText(
+        xapi_DrawTextTop(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
+        xapi_DrawTextTop(
             handle,
             26,
             50,
@@ -85,7 +88,7 @@ fn draw_logo(handle: Hdl) {
         xapi_DrawRect(handle, 30, 100, 137, 207, COLOR_LOGO_BG, true);
         xapi_DrawRect(handle, 30, 100, 137, 103, COLOR_BLUE, true);
         xapi_DrawRect(handle, 30, 204, 137, 207, COLOR_BLUE, true);
-        xapi_DrawPicture(handle, 46, 124, 76, 58, c"/system/xj380.png".as_ptr() as *mut c_char);
+        xapi_DrawPicture(handle, 46, 124, 76, 58, c"/system/resources/xj380.png".as_ptr() as *mut c_char);
     }
 }
 
@@ -146,31 +149,49 @@ fn draw_info(handle: Hdl) {
     copy_system_version(&mut system_version);
     copy_kernel_version(&mut kernel_version);
 
+    // The localized label column has a measured width. A fixed x=252 made
+    // English "System Type" touch the value even though the Chinese label fit.
+    let kernel_label = tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr());
+    let system_label = tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr());
+    let kernel_metrics = rust_text::metrics(0, 11, kernel_label);
+    let system_metrics = rust_text::metrics(0, 11, system_label);
+    let label_width = (kernel_metrics.ink_right - kernel_metrics.ink_left)
+        .max(system_metrics.ink_right - system_metrics.ink_left);
+    let value_x = 252.max(170 + label_width + 16);
+
+    let product_name = tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr());
+    let mut product_size = 22;
+    while product_size > 16 {
+        let measured = rust_text::metrics(0, product_size, product_name);
+        if measured.ink_right - measured.ink_left <= 486 - 168 { break; }
+        product_size -= 1;
+    }
+
     unsafe {
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             168,
             98,
-            tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr()),
-            22,
+            product_name,
+            product_size,
             COLOR_TEXT,
         );
-        xapi_DrawText(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 170, 134, system_version.as_mut_ptr() as *mut c_char, 12, COLOR_MUTED);
 
         xapi_DrawRect(handle, 168, 172, 476, 173, COLOR_LINE, true);
-        xapi_DrawText(handle, 170, 194, tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr()), 11, COLOR_MUTED);
-        xapi_DrawText(handle, 252, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
-        xapi_DrawText(handle, 170, 222, tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr()), 11, COLOR_MUTED);
-        xapi_DrawText(
+        xapi_DrawTextTop(handle, 170, 194, kernel_label, 11, COLOR_MUTED);
+        xapi_DrawTextTop(handle, value_x, 194, kernel_version.as_mut_ptr() as *mut c_char, 11, COLOR_TEXT);
+        xapi_DrawTextTop(handle, 170, 222, system_label, 11, COLOR_MUTED);
+        xapi_DrawTextTop(
             handle,
-            252,
+            value_x,
             222,
             tr_cstr(c"x64 操作系统，基于 x86_64 处理器".as_ptr(), c"x64 OS, x86_64 processor".as_ptr()),
             11,
             COLOR_TEXT,
         );
 
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             30,
             250,
@@ -178,7 +199,7 @@ fn draw_info(handle: Hdl) {
             10,
             COLOR_MUTED,
         );
-        xapi_DrawText(
+        xapi_DrawTextTop(
             handle,
             30,
             272,
@@ -228,7 +249,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         };
 
         xapi_CreateWindow(&raw mut WINDOW_HANDLE, &mut window);
-        xapi_SetIcon(WINDOW_HANDLE, c"/system/icon/xjver.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(WINDOW_HANDLE, c"/system/resources/icon/xjver.png".as_ptr() as *mut c_char);
         SetMsgPrcor(WINDOW_HANDLE, message_handler);
         draw_window(WINDOW_HANDLE);
 

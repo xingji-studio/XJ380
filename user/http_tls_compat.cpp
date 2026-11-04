@@ -1,10 +1,13 @@
 #include "krlibc.h"
+#include "xnet_runtime.h"
 #include "libsys.h"
 #include "xposix/stdio.h"
 #include "liballoc/alloc.h"
 #include "mbed_compat/time.h"
 #include <psa/crypto.h>
 #include <psa/crypto_platform.h>
+
+extern "C" void xapi_OutputSerial(char *text);
 
 struct tls_timespec
 {
@@ -228,8 +231,12 @@ extern "C" __attribute__((weak)) void abort(void)
     for (;;) {}
 }
 
-extern "C" void __assert_fail(const char *, const char *, unsigned int, const char *)
+extern "C" void __assert_fail(const char *expression, const char *file, unsigned int line, const char *function)
 {
+    char message[512];
+    snprintf(message, sizeof(message), "browser runtime assertion: %s at %s:%u (%s)\n",
+             expression ? expression : "?", file ? file : "?", line, function ? function : "?");
+    xapi_OutputSerial(message);
     abort();
 }
 
@@ -957,14 +964,7 @@ extern "C" int iconv_close(iconv_t)
 
 extern "C" int getentropy(void *buffer, size_t length)
 {
-    if (buffer == NULL) return -1;
-
-    uint8_t *out = (uint8_t *)buffer;
-    uint64_t state = tls_rdtsc() ^ (uint64_t)(uintptr_t)buffer;
-    for (size_t i = 0; i < length; ++i) {
-        state = tls_mix64(state + 0x9e3779b97f4a7c15ULL + i);
-        out[i] = (uint8_t)(state >> ((i & 7U) * 8U));
-    }
+    if (length > 256 || xapi_secure_random(buffer, (uint32_t)length) != 0) return -1;
     return 0;
 }
 
@@ -972,40 +972,6 @@ extern "C" unsigned int arc4random(void)
 {
     return (unsigned int)tls_mix64(tls_rdtsc());
 }
-
-#if defined(MBEDTLS_PSA_CRYPTO_C)
-extern "C" psa_status_t mbedtls_psa_external_get_random(
-    mbedtls_psa_external_random_context_t *context,
-    uint8_t *output, size_t output_size, size_t *output_length)
-{
-    if (context == NULL || output == NULL || output_length == NULL) {
-        return PSA_ERROR_INVALID_ARGUMENT;
-    }
-
-    uint64_t *state = (uint64_t *)context;
-    if (state[0] == 0 && state[1] == 0) {
-        state[0] = tls_rdtsc() ^ (uint64_t)(uintptr_t)context ^ 0x5858333830475541ULL;
-        state[1] = tls_mix64((uint64_t)(uintptr_t)output ^ 0x9e3779b97f4a7c15ULL);
-    }
-
-    for (size_t i = 0; i < output_size; ++i) {
-        state[0] ^= tls_rdtsc() + ((uint64_t)(uintptr_t)&output[i] << 7);
-        state[0] = tls_mix64(state[0] + state[1]);
-        state[1] = tls_mix64(state[1] + 0x9e3779b97f4a7c15ULL + i);
-        output[i] = (uint8_t)(state[(i & 1U)] >> ((i & 7U) * 8U));
-    }
-
-    *output_length = output_size;
-    return PSA_SUCCESS;
-}
-
-extern "C" void psa_reset_key_attributes(psa_key_attributes_t *attributes)
-{
-    if (attributes != NULL) {
-        memset(attributes, 0, sizeof(*attributes));
-    }
-}
-#endif
 
 extern "C" long syscall(long, ...)
 {

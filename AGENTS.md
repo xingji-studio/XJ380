@@ -22,6 +22,7 @@ XJ380/
 ├── user/browser/third_party/ # Browser-local vendored libwebp
 ├── frameworks/StardustUI/    # Git submodule; examples copied into image
 ├── Bf/                   # Host-independent staging resources for image/xbps
+├── docs/                 # Project documentation; CONFIG.md is installed as /config/README.md
 ├── tools/                # Image/rootfs/toolchain/xbps staging scripts
 └── resources/            # Files copied into /system/resources
 ```
@@ -41,6 +42,7 @@ XJ380/
 | User runtime/API | `user/xapi/`, `user/xapi/include/` | Startup shims, libc/POSIX-like wrappers. |
 | Browser | `user/browser/`, `user/https_client.cpp`, `user/http_tls_compat.cpp` | litehtml/libwebp/mbedtls integration. |
 | Image layout | `tools/ninja_build.py`, `tools/stage_image_base.sh`, `resources/`, `Bf/` | `ninja vdisk` stages the rootfs. |
+| System configuration directory | `docs/CONFIG.md`, `tools/stage_image_base.sh`, `tools/ninja_build.py` | Create image `/config` and install the guide as `/config/README.md`, including installer roots. |
 | CI reality | `.github/workflows/pr-build.yml` | PR CI generates Ninja and runs `ninja all`; no QEMU smoke test. |
 
 ## CODE MAP
@@ -75,7 +77,15 @@ XJ380/
 - Do not impose single-instance or launch-rate limits on user applications to mask kernel scheduling or locking failures. GUI login and normal app launching are regression requirements.
 - User app link rules depend on the generated Ninja XAPI runtime objects under `out/xapi/`.
 
+## SYSTEM CONFIGURATION DIRECTORY
+
+- `/config` is a required directory in the mounted system root, analogous to Linux `/etc`, for native XJ380 system-wide configuration. It is an ordinary directory on the root filesystem, not a separate mount.
+- Place new native global settings in component-specific subdirectories under `/config`. Keep user preferences in the appropriate user directory and runtime data, logs, and caches outside `/config`.
+- Preserve `/etc` for Linux/POSIX compatibility and package configuration. Existing `/system/config` consumers retain their paths until an explicit migration updates readers, staging, and documentation together; no automatic aliasing or fallback exists.
+- `docs/CONFIG.md` is the single source for the directory guide, copied to image `/config/README.md`. Keep base image staging and the separate installer temporary root staging consistent. Rebuilding an image does not migrate an existing installation.
+
 ## ANTI-PATTERNS (THIS PROJECT)
+- The parent XJ380 project is closed source; OpenXJ380 is Apache-2.0. Review exact per-file licenses, provenance, build features, and transitive dependencies before importing or linking new third-party code. New linked dependencies must preserve both projects' licensing goals; GPL code must not be linked into the kernel or proprietary applications. A permissive wrapper or top-level license does not override copyleft source files. Host tools invoked as separate processes and existing explicit license exceptions require their own review; do not treat them as permission to link GPL implementations.
 - Do not leak source or non-official images; `README.md` marks the project confidential.
 - Do not push directly to `main`; create a separate branch, open a PR, and merge only after review.
 - Do not edit generated Mbed TLS files marked `DO NOT EDIT`; regenerate or update wrappers instead.
@@ -89,18 +99,27 @@ XJ380/
 ```bash
 git submodule update --init --recursive
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja all -j"$(nproc)"
-ninja -f build.ninja vdisk
-ninja -f build.ninja run
-ninja -f build.ninja justrun
-ninja -f build.ninja clean
-ninja -f build.ninja format
-ninja -f build.ninja check
-ninja -f build.ninja gen.clangd
-ninja -f build.ninja prepare
+./ninja -f build.ninja all -j"$(nproc)"
+./ninja -f build.ninja vdisk
+./ninja -f build.ninja run
+./ninja -f build.ninja justrun
+./ninja -f build.ninja clean
+./ninja -f build.ninja format
+./ninja -f build.ninja check
+./ninja -f build.ninja gen.clangd
+./ninja -f build.ninja prepare
 ```
 
 ## BUILD / RUN NOTES
+
+- Use the project `./ninja` entry point for build, clean, and Ninja tools. A root
+  `.dontclean` entry means the workspace is in use: stop new operations and do
+  not remove another user's marker automatically. The wrapper also blocks
+  built-in `-t clean`/`-t cleandead`, which bypass build graph rules. See
+  `docs/BUILD_LOCK.md` for the PATH setup and limits; the marker does not stop
+  commands already running.
+- Keep the root `ninja` wrapper executable in Git; use `git add --chmod=+x ninja`
+  when staging it on filesystems with `core.filemode=false`.
 - Defaults: `DEBUG=1`, `SMP=4`, `SUDO=1`, `KVM=1`.
 - `DEBUG=1` adds QEMU `-s -S`; `KVM=0` uses `-cpu max`; `SUDO=0` disables the QEMU sudo wrapper.
 - `DISPLAY_BACKEND` is the QEMU display backend (`gtk` by default), not X11 `$DISPLAY`.

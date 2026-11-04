@@ -1,4 +1,5 @@
 #include "./include/xguiapi.h"
+#include "./include/xpermissions.h"
 #include "./include/libsys.h"
 
 // 4-1
@@ -15,6 +16,7 @@ extern "C" void xapi_CloseWindow(HDLE handle) {
 }
 
 extern "C" void xapi_SetIcon(HDLE handle, WSTR path) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_SET_ICON, handle, (UINT64)(path), 0, 0, 0, 0);
 }
 
@@ -128,6 +130,7 @@ extern "C" void xapi_DrawBMP(
 	UINT32	height,
 	WSTR    path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_BMP, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -139,6 +142,7 @@ extern "C" void xapi_DrawPNG(
 	UINT32	height,
 	WSTR  	path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_PNG, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -150,6 +154,7 @@ extern "C" void xapi_DrawPicture(
 	UINT32	height,
 	WSTR  	path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_DRAW_PICTURE, handle, x, y, width, height, (UINT64)(path));
 }
 
@@ -159,6 +164,7 @@ extern "C" bool xapi_LoadPicture(
 	UINT32   height,
 	WSTR     path
 ) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return false;
 	return enter_syscall(XAPI_LOAD_PICTURE, (UINT64)(buffer), width, height, (UINT64)(path), 0, 0) != 0;
 }
 
@@ -167,6 +173,9 @@ extern "C" void xapi_GetPicSize(
 	UINT32	*height,
 	WSTR  	 path
 ) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_GET_PIC_SIZE, (UINT64)(width), (UINT64)(height), (UINT64)(path), 0, 0, 0);
 }
 
@@ -362,4 +371,27 @@ extern "C" void xapi_RegisterRightButtonMenu(
 
 extern "C" void xapi_DeleteRightButtonMenu(HDLE handle) {
 	enter_syscall(XAPI_URG_RB_MENU, handle, 0, 0, 0, 0, 0);
+}
+
+#include "./include/xpaint.h"
+
+extern "C" INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_BEGIN, window, width, height, 0, 0);
+}
+
+extern "C" INT64 xapi_EndPaint(HDLE window, HDLE surface)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_COMMIT, window, surface, 0, 0, 0);
+}
+
+extern "C" void xapi_CancelPaint(HDLE window, HDLE surface)
+{
+    enter_syscall(XAPI_WINDOW_PAINT, XPAINT_CANCEL, window, surface, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count)
+{
+    XPaintControls request = {sizeof(XPaintControls), XPAINT_CONTROLS_VERSION, count, 0, (UINT64)items};
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_CONTROLS, window, surface, (UINT64)&request, 0, 0);
 }

@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <thread>
+#include <cstdio>
+
+struct spin_t { unsigned held; };
+struct lock_node { void *data; lock_node *next, *prev; size_t index; };
+struct lock_queue { lock_node *head, *tail, *rr_cursor; spin_t lock; size_t size, next_index; };
+struct process { lock_queue *thread_queue; };
+using pcb_t = process *;
+struct UserInfo { int value; };
+struct vfs_node {};
+enum TaskStatus { CREATE, START, DEATH };
+constexpr int TASK_KERNEL_LEVEL = 2;
+constexpr size_t PAGE_SIZE = 4096, KERNEL_STACK_SIZE = 16384;
+constexpr size_t MAX_CPU_NUM = 2;
+struct alignas(16) fpu_context_t { uint64_t words[4]; };
+struct Context { uint64_t rflags, rip, rsp, cs, ss, ds, es, rdi; };
+struct thread_control_block
+{
+    int message_pipe_read_fd, message_pipe_write_fd, task_level;
+    pcb_t parent_group;
+    TaskStatus status;
+    UserInfo *user_info;
+    char name[32];
+    uint64_t kernel_stack, fs, main, fs_base;
+    Context context0;
+    const char *str_cwd;
+    vfs_node *cwd;
+    fpu_context_t fpu_context;
+    size_t tid, group_index, queue_index, cpu_id;
+    lock_node *sched_node;
+};
+using tcb_t = thread_control_block *;
+struct PROCESSOR_INFO { lock_queue *scheduler_queue; unsigned lapic_id; };
+#define SPIN_INIT spin_t{0}
+#define EXPORT_SYMBOL(name)
+extern pcb_t kernel_group;
+extern vfs_node *rootdir;
+extern UserInfo root_user;
+extern size_t now_tid;
+void spin_lock(spin_t *);
+void spin_unlock(spin_t *);
+void *worker_malloc(size_t);
+void *worker_aligned_alloc(size_t, size_t);
+void worker_free(void *);
+uint64_t alloc_frames(size_t);
+void free_frames(uint64_t, size_t);
+void *phys_to_virt(uint64_t);
+void save_fpu_context(fpu_context_t *);
+void process_exit();
+uint64_t scheduler_disable_depth();
+PROCESSOR_INFO *get_current_cpu();
+size_t get_cpu_num();
+PROCESSOR_INFO *get_cpu(size_t);
+size_t scheduler_cpu_index(PROCESSOR_INFO *);
+size_t scheduler_queue_size(lock_queue *);
+uint64_t nanoTime();
+uint64_t queue_average_vruntime(lock_queue *, void *, uint64_t, void *, void *);
+void init_task_eevdf_entity(tcb_t, uint64_t, uint64_t);
+void write_serial_fmt(const char *, ...);
+size_t queue_enqueue_ref(lock_queue *, void *, lock_node **);
+size_t queue_enqueue_preallocated(lock_queue *, void *, lock_node *, lock_node **, size_t *);
+bool queue_detach_preallocated(lock_queue *, lock_node *);
+size_t create_kernel_worker(void *, void *, const char *);
+#define malloc worker_malloc
+#define aligned_alloc worker_aligned_alloc
+#define free worker_free
+// HOST_IMPLEMENTATION
+#undef malloc
+#undef aligned_alloc
+#undef free
+static thread_local unsigned lock_depth;
+static spin_t scheduler_lock;
+static lock_queue group_queue, ready_queue;
+static process group{&group_queue};
+pcb_t kernel_group = &group;
+static vfs_node root;
+vfs_node *rootdir = &root;
+UserInfo root_user{1};
+size_t now_tid;
+static PROCESSOR_INFO cpu{&ready_queue, 0};
+static bool have_cpu = true, consume_on_unlock;
+static unsigned preemption_depth, allocation_index, fail_allocation, consumed;
+static std::map<void *, size_t> live;
+void *worker_malloc(size_t bytes)
+{
+    assert(!lock_depth && !preemption_depth);
+    if (++allocation_index == fail_allocation) return nullptr;
+    void *p = std::malloc(bytes); assert(p); live[p] = bytes; return p;
+}
+void *worker_aligned_alloc(size_t alignment, size_t bytes)
+{
+    assert(!lock_depth && !preemption_depth && alignment == 16);
+    if (++allocation_index == fail_allocation) return nullptr;
+    void *p = std::aligned_alloc(alignment, bytes); assert(p); live[p] = bytes; return p;
+}
+void worker_free(void *p)
+{
+    assert(!lock_depth && !preemption_depth);
+    if (p) { assert(live.erase(p) == 1); std::free(p); }
+}
+void spin_lock(spin_t *p) { assert(!p->held); p->held = 1; ++lock_depth; }
+static void consume();
+void spin_unlock(spin_t *p)
+{
+    assert(p->held && lock_depth); p->held = 0; --lock_depth;
+    if (p == &scheduler_lock && consume_on_unlock && ready_queue.head)
+    {
+        consume_on_unlock = false;
+        // Another CPU can collect a completed worker immediately after the
+        // publisher unlocks. Neither scheduler nor caller may then read TCB.
+        std::thread collector(consume); collector.join();
+    }
+}
+uint64_t alloc_frames(size_t pages) { assert(pages == 4); return reinterpret_cast<uintptr_t>(worker_malloc(pages * PAGE_SIZE)); }
+void free_frames(uint64_t p, size_t pages) { assert(pages == 4); worker_free(reinterpret_cast<void *>(p)); }
+void *phys_to_virt(uint64_t p) { return reinterpret_cast<void *>(p); }
+void save_fpu_context(fpu_context_t *p) { assert(!(reinterpret_cast<uintptr_t>(p) & 15)); p->words[0] = 42; }
+void process_exit() {}
+uint64_t scheduler_disable_depth() { return preemption_depth; }
+PROCESSOR_INFO *get_current_cpu() { return have_cpu ? &cpu : nullptr; }
+size_t get_cpu_num() { return have_cpu ? 1 : 0; }
+PROCESSOR_INFO *get_cpu(size_t i) { return i == 0 && have_cpu ? &cpu : nullptr; }
+size_t scheduler_cpu_index(PROCESSOR_INFO *p) { return p == &cpu ? 0 : size_t(-1); }
+size_t scheduler_queue_size(lock_queue *q) { return q->size; }
+uint64_t nanoTime() { return 500; }
+uint64_t queue_average_vruntime(lock_queue *, void *, uint64_t, void *, void *) { return 7; }
+void init_task_eevdf_entity(tcb_t p, uint64_t base, uint64_t now) { assert(p && base == 7 && now == 500); }
+void write_serial_fmt(const char *, ...) {}
+size_t queue_enqueue_ref(lock_queue *, void *, lock_node **) { std::abort(); }
+#include "queue.inc"
+#include "scheduler.inc"
+static void consume()
+{
+    auto *schedule = ready_queue.head;
+    assert(schedule);
+    auto *task = static_cast<tcb_t>(schedule->data);
+    assert(task->queue_index == schedule->index && task->sched_node == schedule);
+    assert(task->group_index == group_queue.head->index && task->parent_group == kernel_group);
+    assert(task->user_info == &root_user && task->task_level == TASK_KERNEL_LEVEL && task->status == START);
+    assert(task->message_pipe_read_fd == -1 && task->message_pipe_write_fd == -1);
+    assert(task->cwd == rootdir && task->context0.rdi == 0x123456 && task->context0.rflags == 0x202);
+    assert(*reinterpret_cast<uint64_t *>(task->context0.rsp) == reinterpret_cast<uintptr_t>(process_exit));
+    uint64_t stack = task->kernel_stack - KERNEL_STACK_SIZE;
+    auto *group_node = group_queue.head;
+    assert(queue_detach_preallocated(&ready_queue, schedule));
+    assert(queue_detach_preallocated(&group_queue, group_node));
+    free_frames(stack, 4); worker_free(schedule); worker_free(group_node); worker_free(task); ++consumed;
+}
+static void reset()
+{
+    assert(live.empty() && !lock_depth && !group_queue.head && !ready_queue.head);
+    group_queue = {}; ready_queue = {}; scheduler_lock = {};
+    have_cpu = true; now_tid = 0; allocation_index = fail_allocation = preemption_depth = 0;
+}
+int main()
+{
+    reset(); assert(int64_t(create_kernel_worker(nullptr, nullptr, "x")) == -EINVAL && !allocation_index);
+    preemption_depth = 1;
+    assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -EWOULDBLOCK);
+    preemption_depth = 0;
+    for (unsigned failure = 1; failure <= 4; ++failure)
+    {
+        reset(); fail_allocation = failure;
+        assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -ENOMEM);
+        assert(live.empty() && !group_queue.head && !ready_queue.head);
+    }
+    reset(); now_tid = size_t(-1);
+    assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -EOVERFLOW);
+    reset(); group_queue.next_index = size_t(-1);
+    assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -EOVERFLOW);
+    reset(); ready_queue.next_index = size_t(-1);
+    assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -EAGAIN);
+    reset(); have_cpu = false;
+    assert(int64_t(create_kernel_worker(reinterpret_cast<void *>(1), nullptr, "x")) == -EAGAIN);
+    for (unsigned i = 0; i < 200; ++i)
+    {
+        reset(); consume_on_unlock = true;
+        assert(create_kernel_worker(reinterpret_cast<void *>(1), reinterpret_cast<void *>(0x123456), "worker") == 0);
+        assert(consumed == i + 1 && live.empty());
+    }
+    reset(); std::puts("prepared kernel worker scenarios passed");
+}

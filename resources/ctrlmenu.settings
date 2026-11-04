@@ -47,6 +47,8 @@ dynamic|network_status
 page|appearance|外观^Appearance
 h1|外观^Appearance
 text|调整桌面和控制中心的显示方式。^Adjust how the desktop and Control Center are displayed.
+h2|主题^Theme
+switch|深色模式^Dark mode|仅保存偏好，暂不改变界面外观。^Saves this preference; appearance is unchanged for now.|@dark_mode|toggle_dark_mode
 h2|桌面背景^Desktop Background
 h3|壁纸文件^Wallpaper File
 input|文件路径^File Path|@background|更改^Change|edit_background
@@ -95,8 +97,14 @@ text|默认使用美式键码表；布局和输入参数会保存到当前用户
 
 page|language|语言^Language
 h1|语言^Language
-text|切换系统显示语言。^Switch the system display language.
+text|调整系统显示语言和当前输入法。^Choose the system display language and active input method.
 h2|显示语言^Display Language
 value|当前语言^Current Language|@language
 button|中文^Chinese|@language|设为中文^Use Chinese|language_zh
 button|English^English|@language|Use English^Use English|language_en
+divider
+h2|输入法^Input methods
+value|当前输入法^Active input method|@ime_active
+button|选择已安装的输入法^Select installed input method|@ime_active|下一个^Next|ime_next
+button|直接输入^Direct input||启用^Enable|ime_direct
+text|输入法偏好由各输入法自己的设置程序管理。^Manage input preferences in each input method's own settings app.

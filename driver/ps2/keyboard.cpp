@@ -1,3 +1,7 @@
+#include <graphics/permissions.h>
+#include <graphics/ime.h>
+#include <input_method.h>
+#include <xime.h>
 #include <proto.hpp>
 #include <atom_queue.h>
 #include <dlinker.h>
@@ -5,6 +9,7 @@
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
 #include <syscall/syscall.h>
+#include <user/ctrlmenu.h>
 extern mouse_dec ms_dec;
 
 struct keyboard_buf kb_fifo;
@@ -20,6 +25,9 @@ static bool kb_win_d_down = false;
 static bool kb_win_space_down = false;
 static bool kb_win_shift_s_down = false;
 static bool kb_alt_tab_down = false;
+static uint8_t kb_win_keys_down = 0;
+static bool kb_win_tap_pending = false;
+static bool kb_control_center_requested = false;
 static uint8_t kb_ps2_pressed_values[2][128];
 static uint8_t kb_usb_pressed_values[256];
 extern uint8_t keyboard_code[256];
@@ -99,6 +107,7 @@ enum keyboard_global_shortcut_key
     KeyboardGlobalShortcutLauncher,
     KeyboardGlobalShortcutScreenshot,
     KeyboardGlobalShortcutWin,
+    KeyboardGlobalShortcutRightWin,
 };
 
 enum keyboard_global_shortcut_action
@@ -252,7 +261,7 @@ static uint8_t keyboard_translate_usb_usage(uint8_t usage, bool shift, bool caps
 
 static void kb_synth_enqueue_locked(uint8_t value)
 {
-    if (value == 0) return;
+    if (value == 0 || graphics_permissions_active()) return;
 
     uint8_t *next = kb_synth_head + 1;
     if (next == kb_synth_buf + KB_BUF_SIZE) { next = kb_synth_buf; }
@@ -313,7 +322,7 @@ static uint8_t kb_synth_dequeue()
 
 static void keyboard_long_press_event(uint16_t key_id, uint8_t value, bool pressed)
 {
-    if (value == 0) return;
+    if (value == 0 || graphics_permissions_active()) return;
     uint64_t now = nanoTime();
     if (pressed)
     {
@@ -372,6 +381,7 @@ static void kb_usb_repeat_service()
         if (!slot->active || now < slot->next_repeat_ns) { continue; }
 
         kb_synth_enqueue_locked(slot->value);
+        keyboard_dispatch_key_message(MSG_KEYDOWN, slot->value);
         uint64_t rate = __atomic_load_n(&kb_repeat_rate_hz, __ATOMIC_RELAXED);
         if (rate == 0) rate = 1;
         slot->next_repeat_ns = now + 1000000000ULL / rate;
@@ -438,24 +448,22 @@ uint8_t keyboard_translate_event_value(uint8_t make_code, bool extended,
     return keyboard_translate_base_make_code(make_code, shift, caps);
 }
 
-static WINDOWLSP keyboard_target_window()
+extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
 {
-    return sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (!value || graphics_permissions_active()) return;
+    ImeRawKey event = {type, value, (uint64_t)ms_dec.sht_now,
+        (uint32_t)((kb_fifo.shift ? XIME_MOD_SHIFT : 0) | (kb_fifo.ctrl ? XIME_MOD_CTRL : 0) |
+                   (kb_fifo.alt ? XIME_MOD_ALT : 0) | (kb_fifo.win ? XIME_MOD_WIN : 0) |
+                   (kb_fifo.caps ? XIME_MOD_CAPS : 0))};
+    graphics_input_publish_key(event);
 }
 
-extern "C" void keyboard_dispatch_key_message(uint64_t msg_type, uint8_t value)
+extern "C" void keyboard_service_global_shortcuts()
 {
-    if (value == 0) {
-        return;
-    }
-
-    WINDOWLSP current_window = keyboard_target_window();
-    if (current_window == NULL) {
-        return;
-    }
-
-    process_text_input_box_key_event(ms_dec.sht_now, msg_type, value);
-    do_message(msg_type, NULL, value, current_window->WinMPf, current_window->w_task);
+    // Process launch may allocate and wait for I/O; keep it out of keyboard IRQs.
+    if (__atomic_exchange_n(&kb_control_center_requested, false, __ATOMIC_ACQ_REL) &&
+        user_session_is_ready() && current_user != NULL && current_user->user_type != XUT_Root)
+        xj380_launch_control_center(NULL, NULL);
 }
 
 static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
@@ -521,21 +529,21 @@ static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
 
 static void keyboard_launch_run_dialog()
 {
-    create_user_process_from_file((char *)"/apps/system/elfrun.elf", NULL, NULL);
+    create_user_process_from_file((char *)"/apps/system/elfrun/elfrun.elf", NULL, NULL);
 }
 
 static void keyboard_launch_launcher()
 {
-    if (focus_window_by_exe_path(xwmii, sht_img, "/apps/system/launcher.elf"))
+    if (focus_window_by_exe_path(xwmii, sht_img, "/apps/system/launcher/launcher.elf"))
     {
         return;
     }
-    create_user_process_singleton_from_file((char *)"/apps/system/launcher.elf", NULL, NULL);
+    create_user_process_singleton_from_file((char *)"/apps/system/launcher/launcher.elf", NULL, NULL);
 }
 
 static void keyboard_launch_snipping_tool()
 {
-    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool.elf", NULL, NULL);
+    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool/snippingtool.elf", NULL, NULL);
 }
 
 static void keyboard_switch_window()
@@ -624,6 +632,39 @@ static bool keyboard_handle_screenshot_shortcut(bool pressed)
 
 static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key, bool pressed)
 {
+    if (graphics_permissions_active())
+    {
+        kb_fifo.shift = kb_fifo.ctrl = kb_fifo.alt = kb_fifo.win = false;
+        kb_win_tap_pending = false;
+        return true;
+    }
+    if (key == KeyboardGlobalShortcutWin || key == KeyboardGlobalShortcutRightWin)
+    {
+        uint8_t mask = key == KeyboardGlobalShortcutWin ? 1 : 2;
+        if (pressed)
+        {
+            if (kb_win_keys_down == 0)
+                kb_win_tap_pending = !kb_fifo.shift && !kb_fifo.ctrl && !kb_fifo.alt;
+            kb_win_keys_down |= mask;
+        }
+        else if ((kb_win_keys_down & mask) != 0)
+        {
+            kb_win_keys_down &= (uint8_t)~mask;
+            if (kb_win_keys_down == 0)
+            {
+                // Wait for release so Win combinations never open the control center.
+                if (kb_win_tap_pending)
+                    __atomic_store_n(&kb_control_center_requested, true, __ATOMIC_RELEASE);
+                kb_win_tap_pending = false;
+                keyboard_reset_win_shortcut_latches();
+            }
+        }
+        kb_fifo.win = kb_win_keys_down != 0;
+        return true;
+    }
+
+    if (pressed && kb_win_keys_down != 0) kb_win_tap_pending = false;
+
     switch (key)
     {
     case KeyboardGlobalShortcutTab:
@@ -636,10 +677,6 @@ static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key
         return keyboard_handle_win_shortcut(pressed, &kb_win_space_down, KeyboardGlobalActionLauncher);
     case KeyboardGlobalShortcutScreenshot:
         return keyboard_handle_screenshot_shortcut(pressed);
-    case KeyboardGlobalShortcutWin:
-        kb_fifo.win = pressed;
-        if (!pressed) keyboard_reset_win_shortcut_latches();
-        return true;
     default:
         return false;
     }
@@ -652,8 +689,9 @@ static keyboard_global_shortcut_key keyboard_ps2_global_shortcut_key(uint8_t mak
         switch (make_code)
         {
         case KB_PS2_LEFT_WIN_MAKE_CODE:
-        case KB_PS2_RIGHT_WIN_MAKE_CODE:
             return KeyboardGlobalShortcutWin;
+        case KB_PS2_RIGHT_WIN_MAKE_CODE:
+            return KeyboardGlobalShortcutRightWin;
         default:
             return KeyboardGlobalShortcutNone;
         }
@@ -691,8 +729,9 @@ static keyboard_global_shortcut_key keyboard_usb_global_shortcut_key(uint8_t usa
     case KB_USB_SPACE_USAGE:
         return KeyboardGlobalShortcutLauncher;
     case KB_USB_LEFT_GUI_USAGE:
-    case KB_USB_RIGHT_GUI_USAGE:
         return KeyboardGlobalShortcutWin;
+    case KB_USB_RIGHT_GUI_USAGE:
+        return KeyboardGlobalShortcutRightWin;
     default:
         return KeyboardGlobalShortcutNone;
     }
@@ -803,13 +842,12 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
         }
     }
 
+    keyboard_update_modifier_state(make_code, extended, pressed);
     keyboard_dispatch_key_message(
         pressed ? MSG_KEYDOWN : MSG_KEYUP,
         event_value
     );
     keyboard_long_press_event((uint16_t)(make_code | (extended ? 0x100 : 0)), event_value, pressed);
-
-    keyboard_update_modifier_state(make_code, extended, pressed);
 
     keyboard_emit_openxj380_socket(regs_ptr, error_code, x, make_code, event_value, extended, pressed);
 
@@ -939,6 +977,7 @@ extern "C" uint64_t keyboard_get_long_press_ms()
 extern "C" void keyboard_push_input(uint8_t value)
 {
     kb_synth_enqueue(value);
+    keyboard_dispatch_key_message(MSG_KEYDOWN, value);
 }
 
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed)
@@ -947,7 +986,7 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
     bool key_pressed = pressed != 0;
     keyboard_global_shortcut_key shortcut_key = keyboard_usb_global_shortcut_key(usage);
 
-    if (shortcut_key == KeyboardGlobalShortcutWin)
+    if (shortcut_key == KeyboardGlobalShortcutWin || shortcut_key == KeyboardGlobalShortcutRightWin)
     {
         keyboard_handle_global_shortcut_key(shortcut_key, key_pressed);
         return;

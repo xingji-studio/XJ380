@@ -146,16 +146,19 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
 
     def test_graphics_worker_dispatches_keyboard_characters_to_user_windows(self) -> None:
         graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
-        self.assertIn("uint8_t value = get_keyboard_input()", graphics_module)
-        self.assertIn("MSG_CHAR : MSG_SPCHAR", graphics_module)
-        self.assertGreaterEqual(graphics_module.count("graphics_dispatch_keyboard_character();"), 2)
+        ime_graphics = (ROOT / "graphics/ime.cpp").read_text(encoding="utf-8")
+        self.assertIn("graphics_ime_poll();", graphics_module)
+        self.assertIn("graphics_ime_dispatch_key(key)", graphics_module)
+        self.assertIn("graphics_input_pop(&event)", graphics_module)
+        self.assertIn("MSG_CHAR : MSG_SPCHAR", ime_graphics)
+        self.assertGreaterEqual(graphics_module.count("graphics_dispatch_input();"), 2)
 
     def test_product_input_is_initialized_synchronously_before_graphics_worker(self) -> None:
         graphics_module = (ROOT / "kmod/graphics/graphics.cpp").read_text(encoding="utf-8")
-        dlmain = graphics_module[graphics_module.index("int dlmain(void)") :]
-        self.assertLess(dlmain.index("fbc_addr = fbc"), dlmain.index("keyboard_init();"))
-        self.assertLess(dlmain.index("keyboard_init();"), dlmain.index("mouse_init();"))
-        self.assertLess(dlmain.index("mouse_init();"), dlmain.index("create_kernel_thread"))
+        startup = graphics_module[graphics_module.index("static int graphics_start(void *argument)") :]
+        self.assertLess(startup.index("fbc_addr = fbc"), startup.index("keyboard_init();"))
+        self.assertLess(startup.index("keyboard_init();"), startup.index("mouse_init();"))
+        self.assertLess(startup.index("mouse_init();"), startup.index("create_kernel_worker"))
 
     def test_unhandled_provider_ps2_irqs_drain_i8042(self) -> None:
         provider_keyboard = (ROOT / "OpenXJ380/driver/ps2/keyboard.cpp").read_text(encoding="utf-8")
@@ -176,6 +179,10 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("graphics/graphics/window/windowm.o", self.text)
         self.assertIn("graphics/driver/ps2/keyboard.o", self.text)
         self.assertIn("graphics/driver/ps2/mouse.o", self.text)
+        self.assertIn(
+            "build out/kmod/graphics/graphics/ime/platform.o: graphics_kmod_cxx graphics/ime/platform.cpp",
+            self.text,
+        )
 
     def test_product_xapi_is_outside_provider_clear_run(self) -> None:
         kernel_link = next(line for line in self.text.splitlines() if line.startswith("build out/kernel.krl:"))
@@ -284,7 +291,7 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("xapi_CalcTextWidth(cpu_text, 10)", dock)
         self.assertIn("xapi_CalcTextWidth(memory_text, 10)", dock)
         self.assertIn('"/run/NetworkManager/status"', dock)
-        self.assertIn('"/apps/system/netcfg.elf"', dock)
+        self.assertIn('"/apps/system/netcfg/netcfg.elf"', dock)
         self.assertIn("stats_tick >= 2", dock)
         self.assertIn("xapi_RefreshPartWindow(g_handle, system_stats_x1()", dock)
 
@@ -308,7 +315,7 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("make_capture_path", snipping)
         self.assertIn("header[0]", snipping)
         self.assertIn("header[1]", snipping)
-        self.assertIn('fopen(path, "wb")', snipping)
+        self.assertIn('open(path, O_WRONLY | O_CREAT | O_EXCL, 0644)', snipping)
         self.assertIn('"snippingtool/snippingtool.cpp"', (ROOT / "tools/gen_ninja.py").read_text(encoding="utf-8"))
         self.assertIn('"snippingtool"', (ROOT / "tools/ninja_build.py").read_text(encoding="utf-8"))
 

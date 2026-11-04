@@ -7,6 +7,7 @@
 
 #include <fs/vfs/vfs.h>
 #include <mutex.h>
+#include <graphics/task_dock.h>
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
@@ -75,7 +76,7 @@ struct image_decode_guard
 {
     bool locked;
 
-    image_decode_guard() : locked(mutex_lock(&PPlk) == 0) {}
+    image_decode_guard() : locked(mutex_lock_recoverable(&PPlk) == 0) {}
 
     ~image_decode_guard()
     {
@@ -90,6 +91,24 @@ void abort_image_decode_for_process(pcb_t process)
         write_serial_fmt("graphics: recovered image decode lock for process %s pid=%u\n",
                          process->name, (unsigned)process->pid);
     }
+}
+
+// A bounded task-bar thumbnail is decoded once from bytes already read with
+// the requesting application's rights. The decoder thread never reopens paths.
+bool decode_task_dock_icon(const uint8_t *encoded, size_t length, SHEET_BUFFER *pixels)
+{
+    if (!encoded || !pixels || !length || length > 2 * 1024 * 1024) return false;
+    image_decode_guard guard;
+    if (!guard.locked) return false;
+    int width, height, channels;
+    if (!stbi_info_from_memory(encoded, (int)length, &width, &height, &channels) ||
+        width <= 0 || height <= 0 || width > 2048 || height > 2048)
+        return false;
+    stbi_uc *source = stbi_load_from_memory(encoded, (int)length, &width, &height, &channels, 4);
+    if (!source) return false;
+    bool resized = stbir_resize_uint8(source, width, height, 0, (uint8_t *)pixels, 64, 64, 0, 4) != 0;
+    stbi_image_free(source);
+    return resized;
 }
 
 void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
@@ -264,7 +283,11 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
         vfs_close(v);
         return false;
     }
-    int ok = stbir_resize_uint8(b, w, h, 0, (uint8_t *)(buffer), ow, oh, 0, 4);
+    // The viewer caches native-resolution RGBA; preserve those pixels exactly
+    // and avoid running a resampling pass when no scaling is requested.
+    int ok = 1;
+    if (w == ow && h == oh) memcpy(buffer, b, (size_t)w * h * 4);
+    else ok = stbir_resize_uint8(b, w, h, 0, (uint8_t *)(buffer), ow, oh, 0, 4);
     stbi_image_free(b);
     vfs_close(v);
     return ok != 0;
@@ -321,13 +344,22 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
 
 void GetPictureSize(int *w, int *h, char *path)
 {
+    if (w == NULL || h == NULL) return;
+    *w = 0;
+    *h = 0;
+    if (path == NULL) return;
+
     image_decode_guard guard;
     if (!guard.locked) return;
-    int        bpp;
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
         write_serial_fmt("GetPictureSize: cannot open '%s'\n", path);
+        return;
+    }
+    if (v->size == 0 || v->size > 0x7fffffff)
+    {
+        vfs_close(v);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
@@ -337,16 +369,21 @@ void GetPictureSize(int *w, int *h, char *path)
         vfs_close(v);
         return;
     }
-    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    if (vfs_read(v, (uint8_t *)bf, 0, v->size) == v->size)
+    {
+        // Query the header without allocating/decompressing the full image.
+        // Applications can reject unreasonable dimensions before decoding.
+        int width = 0, height = 0, components = 0;
+        if (stbi_info_from_memory(bf, (int)v->size, &width, &height, &components) && width > 0 && height > 0)
+        {
+            *w = width;
+            *h = height;
+        }
+    }
+    else
     {
         write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-        free(bf);
-        vfs_close(v);
-        return;
     }
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, w, h, &bpp, 0);
-    /* source memory no longer needed after load */
     free(bf);
-    stbi_image_free(b);
     vfs_close(v);
 }

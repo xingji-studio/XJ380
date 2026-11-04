@@ -1,8 +1,12 @@
 #include <x3api.h>
+#include <xlaunch.h>
+#include <xpermissions.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <krlibc.h>
 #include <unistd.h>
 #include <xj380_i18n.h>
+#include <ime_utf8.h>
 
 static const char *DEFAULT_DESKTOP_BACKGROUND = "/system/resources/image/background2.png";
 static const char *FALLBACK_DESKTOP_BACKGROUND = "/system/resources/image/background3.png";
@@ -58,6 +62,7 @@ static bool g_dragging_icon = false;
 static bool g_icon_drag_moved = false;
 static int  g_last_click_icon = -1;
 static UINT64 g_last_click_ns = 0;
+static UINT64 g_double_click_ns = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS * 1000000ULL;
 
 static const UINT32 WIDGET_GLASS       = 0x12324ae8;
 static const UINT32 WIDGET_GLASS_SOFT  = 0x1d4c69dd;
@@ -112,6 +117,14 @@ static void redraw_desktop();
 static const char *desktop_icon_key(int index);
 static void set_saved_icon_slot(const char *key, int slot);
 static void load_desktop_settings(DesktopSettings *settings);
+
+static void load_mouse_settings()
+{
+    UINT64 timeout = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (timeout < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (timeout > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) timeout = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    __atomic_store_n(&g_double_click_ns, timeout * 1000000ULL, __ATOMIC_RELEASE);
+}
 
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
@@ -176,96 +189,6 @@ static void set_default_desktop_settings(DesktopSettings *settings)
     settings->Language = XJ380_LANGUAGE_ZH_CN;
 }
 
-static bool desktop_json_append(char *buffer, size_t capacity, size_t *position, const char *value)
-{
-    if (buffer == NULL || position == NULL || value == NULL || *position >= capacity) return false;
-    size_t length = strlen(value);
-    if (length >= capacity - *position) return false;
-    memcpy(buffer + *position, value, length);
-    *position += length;
-    buffer[*position] = '\0';
-    return true;
-}
-
-static void desktop_json_escape(const char *value, char *buffer, size_t capacity)
-{
-    size_t position = 0;
-    if (buffer == NULL || capacity == 0) return;
-    buffer[0] = '\0';
-    for (const char *cursor = value != NULL ? value : ""; *cursor != '\0' && position + 1 < capacity; cursor++)
-    {
-        const char *escaped = NULL;
-        char one[2] = {*cursor, '\0'};
-        switch (*cursor)
-        {
-        case '\\': escaped = "\\\\"; break;
-        case '"': escaped = "\\\""; break;
-        case '\n': escaped = "\\n"; break;
-        case '\r': escaped = "\\r"; break;
-        case '\t': escaped = "\\t"; break;
-        default: escaped = one; break;
-        }
-        size_t length = strlen(escaped);
-        if (position + length >= capacity) break;
-        memcpy(buffer + position, escaped, length);
-        position += length;
-        buffer[position] = '\0';
-    }
-}
-
-static bool save_desktop_settings_json(const UserInfo *user, const DesktopSettings *settings)
-{
-    if (user == NULL || settings == NULL || user->name[0] == '\0') return false;
-
-    char path[256];
-    snprintf(path, sizeof(path), "/users/%s/settings.json", user->name);
-    char escaped_background[768];
-    desktop_json_escape(settings->BackgroundFilePath, escaped_background, sizeof(escaped_background));
-    const char *ctrlmenu_background = "/system/resources/image/background3.png";
-
-    char json[1280];
-    size_t length = 0;
-    json[0] = '\0';
-    bool ok = desktop_json_append(json, sizeof(json), &length, "{\"background\":\"") &&
-              desktop_json_append(json, sizeof(json), &length, escaped_background) &&
-              desktop_json_append(json, sizeof(json), &length, "\",\"timezone\":");
-    if (ok)
-    {
-        char number[32];
-        int_to_string(settings->ClockHourOffset, number, sizeof(number));
-        ok = desktop_json_append(json, sizeof(json), &length, number);
-    }
-    if (ok)
-    {
-        char number[32];
-        int_to_string(xj380_normalize_language(settings->Language), number, sizeof(number));
-        ok = desktop_json_append(json, sizeof(json), &length, ",\"language\":") &&
-             desktop_json_append(json, sizeof(json), &length, number) &&
-             desktop_json_append(json, sizeof(json), &length, ",\"ctrlmenu_background\":\"") &&
-             desktop_json_append(json, sizeof(json), &length, ctrlmenu_background) &&
-             desktop_json_append(json, sizeof(json), &length, "\"") &&
-             desktop_json_append(json, sizeof(json), &length, "}");
-    }
-    if (!ok) return false;
-
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) return false;
-    size_t written_total = 0;
-    while (written_total < length)
-    {
-        ssize_t written = write(fd, json + written_total, length - written_total);
-        if (written <= 0)
-        {
-            close(fd);
-            return false;
-        }
-        written_total += (size_t)written;
-    }
-    bool success = fsync(fd) == 0;
-    if (close(fd) != 0) success = false;
-    return success;
-}
-
 static char *read_desktop_settings_file(const char *path, size_t *length_out)
 {
     if (path == NULL || length_out == NULL) return NULL;
@@ -301,6 +224,9 @@ static bool load_legacy_desktop_settings(const UserInfo *user, DesktopSettings *
 
     char path[256];
     snprintf(path, sizeof(path), "/users/%s/settings.dat", user->name);
+    // Login handles persistent migration. A display-only fallback must neither
+    // request extra permissions nor save/delete settings behind the reader.
+    if (xapi_QueryFileAccess(path, XFA_READ) != 0) return false;
     size_t legacy_length = 0;
     char *legacy_buffer = read_desktop_settings_file(path, &legacy_length);
     if (legacy_buffer == NULL)
@@ -321,7 +247,6 @@ static bool load_legacy_desktop_settings(const UserInfo *user, DesktopSettings *
         settings->ClockHourOffset = legacy.ClockHourOffset;
         settings->Language = xj380_normalize_language(legacy.Language);
     }
-    if (save_desktop_settings_json(user, settings)) xapi_DeleteFile(path);
     return true;
 }
 
@@ -370,12 +295,7 @@ static void load_desktop_settings(DesktopSettings *settings)
     xapi_freeJsonDocument(&document);
     free(json_text);
 
-    // The unmodified legacy login path may recreate settings.dat. Once JSON is
-    // valid, remove that stale copy so both desktop and control center use one
-    // persistent settings source.
-    char legacy_path[256];
-    snprintf(legacy_path, sizeof(legacy_path), "/users/%s/settings.dat", user.name);
-    xapi_DeleteFile(legacy_path);
+    // Persistent legacy cleanup belongs to authenticated login initialization.
 }
 
 static void current_user_base_path(char *path, size_t path_size)
@@ -481,33 +401,50 @@ static void set_default_widget_settings(DesktopWidgetSettings *settings)
                          "Welcome to XJ380\nRight-click the desktop to change widget layout."));
 }
 
-static void save_widget_settings()
+static bool save_widget_settings()
 {
     char path[256];
     current_widget_settings_path(path, sizeof(path));
-    xapi_CreateFile(path);
-    xapi_WriteFile(path, (char *)&g_widget_settings, sizeof(g_widget_settings), 0);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t position = 0;
+    while (position < sizeof(g_widget_settings))
+    {
+        ssize_t wrote = write(fd, (char *)&g_widget_settings + position, sizeof(g_widget_settings) - position);
+        if (wrote <= 0)
+        {
+            close(fd);
+            return false;
+        }
+        position += (size_t)wrote;
+    }
+    return close(fd) == 0;
 }
 
-static void load_widget_settings()
+static bool load_widget_settings()
 {
     set_default_widget_settings(&g_widget_settings);
 
     char path[256];
     current_widget_settings_path(path, sizeof(path));
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL || file->buffer == NULL)
-    {
-        if (file != NULL) xapi_CloseFile(file);
-        save_widget_settings();
-        return;
-    }
+    int fd = open(path, O_RDONLY);
+    // A refused read must never trigger creation or overwrite unread data.
+    if (fd < 0) return errno == ENOENT;
 
-    DesktopWidgetSettings loaded;
-    memset(&loaded, 0, sizeof(loaded));
-    size_t copy_size = file->length < sizeof(loaded) ? (size_t)file->length : sizeof(loaded);
-    if (copy_size > 0) memcpy(&loaded, file->buffer, copy_size);
-    xapi_CloseFile(file);
+    DesktopWidgetSettings loaded = {};
+    size_t copy_size = 0;
+    while (copy_size < sizeof(loaded))
+    {
+        ssize_t got = read(fd, (char *)&loaded + copy_size, sizeof(loaded) - copy_size);
+        if (got < 0)
+        {
+            close(fd);
+            return false;
+        }
+        if (got == 0) break;
+        copy_size += (size_t)got;
+    }
+    if (close(fd) != 0) return false;
 
     if (copy_size >= 16 && loaded.magic == DESKTOP_WIDGET_MAGIC)
     {
@@ -518,6 +455,7 @@ static void load_widget_settings()
             g_widget_settings.layout = 0;
         }
     }
+    return true;
 }
 
 static bool draw_background_image(const char *path)
@@ -580,11 +518,36 @@ static int icon_image_x(int index)
 
 static void draw_centered_icon_text(const char *text, int index)
 {
-    int text_width = (int)xapi_CalcTextWidth((char *)text, 11);
-    int x = icon_x(index) + ICON_CELL_W / 2 - text_width / 2;
+    const XTextStyle style = {XTEXT_FONT_UI, 11, XTEXT_SIZE_NATIVE, XTEXT_ANCHOR_REFERENCE,
+                              XTEXT_REFERENCE_AUTO, 0};
+    XTextMetrics metrics = {};
+    if (xapi_GetTextMetrics(&style, text, &metrics) < 0) return;
+    const int available = ICON_CELL_W - 4;
+    char fitted[256];
+    if (metrics.ink_right - metrics.ink_left > available)
+    {
+        size_t length = strlen(text);
+        if (length > sizeof(fitted) - 4) length = sizeof(fitted) - 4;
+        while (length && ((unsigned char)text[length] & 0xc0) == 0x80) --length;
+        memcpy(fitted, text, length);
+        while (true)
+        {
+            memcpy(fitted + length, "...", 4);
+            if (xapi_GetTextMetrics(&style, fitted, &metrics) < 0) return;
+            if (metrics.ink_right - metrics.ink_left <= available) break;
+            if (!length) return;
+            length = ime_utf8_previous(fitted, length);
+        }
+        text = fitted;
+    }
+    const int text_width = metrics.ink_right - metrics.ink_left;
+    int x = icon_x(index) + (ICON_CELL_W - text_width) / 2;
     int y = icon_y(index) + ICON_SIZE + 1;
-    xapi_DrawText(g_desktop_handle, x, y + 1, (char *)text, 11, 0x000000ff);
-    xapi_DrawText(g_desktop_handle, x, y, (char *)text, 11, 0xffffffff);
+    // Keep the shadow and label inside their own icon cell, including at the
+    // screen edges. The calibrated reference y and icon layout stay unchanged.
+    const XTextRect clip = {icon_x(index) + 2, icon_y(index), available, ICON_CELL_H};
+    xapi_DrawTextEx(g_desktop_handle, x, y + 1, text, &style, 0x000000ff, &clip);
+    xapi_DrawTextEx(g_desktop_handle, x, y, text, &style, 0xffffffff, &clip);
 }
 
 static void draw_desktop_icon(const char *label, const char *icon_path, int index)
@@ -725,13 +688,13 @@ static void draw_widget_card(int x, int y, int w, int h, const char *title, cons
     xapi_DrawRect(g_desktop_handle, x, y, x + w, y + 3, WIDGET_BLUE, true);
     xapi_DrawRect(g_desktop_handle, x + 14, y + 16, x + 43, y + 45, WIDGET_GLASS_SOFT, true);
     if (icon != NULL) xapi_DrawFA(g_desktop_handle, x + 22, y + 22, 15, (char *)icon);
-    if (title != NULL) xapi_DrawText(g_desktop_handle, x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
+    if (title != NULL) xapi_DrawTextTop(g_desktop_handle, x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
 }
 
 static void draw_widget_status_text(int x, int y, const char *name, const char *value)
 {
-    xapi_DrawText(g_desktop_handle, x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
-    xapi_DrawText(g_desktop_handle, x + 82, y, (char *)value, 11, WIDGET_WHITE);
+    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
+    xapi_DrawTextTop(g_desktop_handle, x + 82, y, (char *)value, 11, WIDGET_WHITE);
 }
 
 static void format_memory_text(char *buffer, size_t size)
@@ -771,8 +734,8 @@ static void draw_clock_widget(int x, int y, int w)
         snprintf(date_text, sizeof(date_text), "%d 年 %d 月 %d 日", tm.tm_year, tm.tm_mon, tm.tm_mday);
     }
 
-    xapi_DrawText(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
-    xapi_DrawText(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
+    xapi_DrawTextTop(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_system_widget(int x, int y, int w)
@@ -804,10 +767,10 @@ struct WidgetAppShortcut
 };
 
 static const WidgetAppShortcut g_widget_apps[] = {
-    {"文件", "Files", "/apps/system/fmanager.elf", "folder-open"},
-    {"终端", "Terminal", "/apps/system/shell.elf", "file-lines"},
-    {"设置", "Settings", "/apps/system/ctrlmenu.elf", "gear"},
-    {"文本", "Text", "/apps/builtin/texter.elf", "markdown"},
+    {"文件", "Files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
+    {"终端", "Terminal", "/apps/system/shell/shell.elf", "file-lines"},
+    {"设置", "Settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
+    {"文本", "Text", "/apps/builtin/texter/texter.elf", "markdown"},
 };
 
 static int widget_app_count()
@@ -838,7 +801,7 @@ static void draw_apps_widget(int x, int y, int w)
         xapi_DrawRect(g_desktop_handle, x1, y1, x2, y2, WIDGET_GLASS_SOFT, true);
         xapi_DrawRect(g_desktop_handle, x1, y1, x1 + 3, y2, WIDGET_BLUE_SOFT, true);
         xapi_DrawFA(g_desktop_handle, x1 + 14, y1 + 15, 16, (char *)g_widget_apps[i].icon);
-        xapi_DrawText(g_desktop_handle, x1 + 42, y1 + 16,
+        xapi_DrawTextTop(g_desktop_handle, x1 + 42, y1 + 16,
                       xj380_tr_lang(g_desktop_language, g_widget_apps[i].title_zh, g_widget_apps[i].title_en), 12,
                       WIDGET_WHITE);
     }
@@ -847,7 +810,7 @@ static void draw_apps_widget(int x, int y, int w)
 static void draw_note_line(const char *line, int x, int y)
 {
     if (line == NULL || line[0] == '\0') return;
-    xapi_DrawText(g_desktop_handle, x, y, (char *)line, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)line, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_note_widget(int x, int y, int w)
@@ -953,7 +916,7 @@ static void draw_context_menu()
     for (int i = 0; i < DESKTOP_MENU_COUNT; i++)
     {
         int item_y = y + i * DESKTOP_MENU_ITEM_H;
-        xapi_DrawText(g_desktop_handle, x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
+        xapi_DrawTextTop(g_desktop_handle, x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
         if (i + 1 < DESKTOP_MENU_COUNT) {
             xapi_DrawRect(g_desktop_handle, x + 8, item_y + DESKTOP_MENU_ITEM_H - 1,
                           x + DESKTOP_MENU_W - 8, item_y + DESKTOP_MENU_ITEM_H - 1,
@@ -999,15 +962,15 @@ static void draw_desktop_icons()
     arrange_icon_slots();
 
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 0))
-        draw_desktop_icon(desktop_tr("系统", "System"), "/system/icon/d_system.png", g_icon_slots[0]);
+        draw_desktop_icon(desktop_tr("系统", "System"), "/system/resources/icon/d_system.png", g_icon_slots[0]);
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 1))
-        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/icon/bin.png", g_icon_slots[1]);
+        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/resources/icon/bin.png", g_icon_slots[1]);
 
     for (UINT32 i = 0; i < g_entry_count; i++)
     {
         int index = (int)i + 2;
         if (g_dragging_icon && g_icon_drag_moved && g_drag_icon == index) continue;
-        const char *icon_path = g_entries[i].filetype == 1 ? "/system/icon/folder.png" : "/system/icon/texter.png";
+        const char *icon_path = g_entries[i].filetype == 1 ? "/system/resources/icon/folder.png" : "/system/resources/icon/texter.png";
         draw_desktop_icon(g_entries[i].filename, icon_path, g_icon_slots[index]);
     }
 
@@ -1017,10 +980,10 @@ static void draw_desktop_icons()
         const char *label = g_drag_icon == 0 ? desktop_tr("系统", "System") :
                             g_drag_icon == 1 ? desktop_tr("垃圾桶", "Trash") :
                             g_entries[g_drag_icon - 2].filename;
-        const char *icon_path = g_drag_icon == 0 ? "/system/icon/d_system.png" :
-                                g_drag_icon == 1 ? "/system/icon/bin.png" :
-                                g_entries[g_drag_icon - 2].filetype == 1 ? "/system/icon/folder.png" :
-                                                                        "/system/icon/texter.png";
+        const char *icon_path = g_drag_icon == 0 ? "/system/resources/icon/d_system.png" :
+                                g_drag_icon == 1 ? "/system/resources/icon/bin.png" :
+                                g_entries[g_drag_icon - 2].filetype == 1 ? "/system/resources/icon/folder.png" :
+                                                                        "/system/resources/icon/texter.png";
         draw_desktop_icon(label, icon_path, g_drag_preview_slot);
     }
 }
@@ -1080,7 +1043,7 @@ static void run_with_one_arg(const char *path, const char *arg)
     char *argv[2];
     argv[0] = (char *)arg;
     argv[1] = NULL;
-    xapi_RunArgs((char *)path, argv);
+    xj380_launch_desktop_entry((char *)path, argv);
 }
 
 static void open_desktop_file(const char *path)
@@ -1088,26 +1051,31 @@ static void open_desktop_file(const char *path)
     const char *dot = strrchr(path, '.');
     if (dot != NULL && (strcmp(dot, ".elf") == 0 || strcmp(dot, ".epf") == 0))
     {
-        xapi_Run((char *)path);
+        xj380_launch_desktop_entry((char *)path, NULL);
         return;
     }
 
     if (dot != NULL)
     {
+        if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)
+        {
+            run_with_one_arg("/apps/system/xarchive/xarchive.elf", path);
+            return;
+        }
         if (strcmp(dot, ".png") == 0 || strcmp(dot, ".jpg") == 0 || strcmp(dot, ".jpeg") == 0 ||
             strcmp(dot, ".bmp") == 0)
         {
-            run_with_one_arg("/apps/builtin/picturer.elf", path);
+            run_with_one_arg("/apps/builtin/picturer/picturer.elf", path);
             return;
         }
         if (strcmp(dot, ".txt") == 0 || strcmp(dot, ".inf") == 0 || strcmp(dot, ".xtb") == 0)
         {
-            run_with_one_arg("/apps/builtin/texter.elf", path);
+            run_with_one_arg("/apps/builtin/texter/texter.elf", path);
             return;
         }
     }
 
-    run_with_one_arg("/apps/builtin/texter.elf", path);
+    run_with_one_arg("/apps/builtin/texter/texter.elf", path);
 }
 
 static void open_desktop_icon_at(int x, int y)
@@ -1119,14 +1087,14 @@ static void open_desktop_icon_at(int x, int y)
     if (icon < 0) return;
     if (icon < 2)
     {
-        if (icon == 0) xapi_Run("/apps/system/fmanager.elf");
+        if (icon == 0) xj380_launch_desktop_entry("/apps/system/fmanager/fmanager.elf", NULL);
         return;
     }
 
     UINT32 entry = (UINT32)(icon - 2);
     char run_path[512];
     path_join(run_path, sizeof(run_path), desktop_path, g_entries[entry].filename);
-    if (g_entries[entry].filetype == 1) run_with_one_arg("/apps/system/fmanager.elf", run_path);
+    if (g_entries[entry].filetype == 1) run_with_one_arg("/apps/system/fmanager/fmanager.elf", run_path);
     else open_desktop_file(run_path);
 }
 
@@ -1153,10 +1121,8 @@ static void open_desktop_icon_on_double_click(int x, int y)
     }
 
     UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
-    UINT64 double_click_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
-    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
-    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
-    UINT64 double_click_ns = double_click_ms * 1000000ULL;
+    // The message thread must not read/parse settings between the two clicks.
+    UINT64 double_click_ns = __atomic_load_n(&g_double_click_ns, __ATOMIC_ACQUIRE);
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
                            now_ns - g_last_click_ns <= double_click_ns;
     if (is_double_click)
@@ -1203,11 +1169,12 @@ static void move_icon_drag(int x, int y)
     }
 }
 
-static void end_icon_drag(int x, int y)
+static bool end_icon_drag(int x, int y)
 {
-    if (!g_dragging_icon) return;
+    if (!g_dragging_icon) return false;
     move_icon_drag(x, y);
-    if (g_icon_drag_moved)
+    bool icon_dragged = g_icon_drag_moved;
+    if (icon_dragged)
     {
         int target_slot = g_drag_preview_slot;
         int target_icon = -1;
@@ -1228,7 +1195,10 @@ static void end_icon_drag(int x, int y)
     g_dragging_icon = false;
     g_icon_drag_moved = false;
     g_drag_icon = -1;
-    g_needs_redraw = true;
+    // A click changes no pixels. Reloading the wallpaper here delays the next
+    // click; only an actual drag needs its preview/layout repainted.
+    if (icon_dragged) g_needs_redraw = true;
+    return icon_dragged;
 }
 
 static bool open_widget_app_at(int x, int y)
@@ -1248,7 +1218,7 @@ static bool open_widget_app_at(int x, int y)
         widget_app_rect(widget_x, widget_y, i, &x1, &y1, &x2, &y2);
         if (x >= x1 && x <= x2 && y >= y1 && y <= y2)
         {
-            xapi_Run((char *)g_widget_apps[i].path);
+            xj380_launch_desktop_entry((char *)g_widget_apps[i].path, NULL);
             return true;
         }
     }
@@ -1257,6 +1227,22 @@ static bool open_widget_app_at(int x, int y)
 
 static void handle_widget_command(UINT64 command)
 {
+    DesktopWidgetSettings previous = g_widget_settings;
+    if (command == DESKTOP_CMD_TOGGLE_WIDGETS || command == DESKTOP_CMD_NEXT_WIDGET_LAYOUT)
+    {
+        char path[256];
+        current_widget_settings_path(path, sizeof(path));
+        // Retry only for an explicit edit, and reload data hidden by an earlier
+        // refusal before changing it. Startup defaults remain display-only.
+        if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0 || !load_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop",
+                                "无法访问小组件设置，修改未保存 / Cannot access widget settings; changes were not saved");
+            return;
+        }
+    }
+    previous = g_widget_settings;
     if (command == DESKTOP_CMD_TOGGLE_WIDGETS)
     {
         if (desktop_widgets_visible())
@@ -1267,13 +1253,21 @@ static void handle_widget_command(UINT64 command)
         {
             g_widget_settings.enabled_flags = DESKTOP_WIDGET_ALL;
         }
-        save_widget_settings();
+        if (!save_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+        }
         g_needs_redraw = true;
     }
     else if (command == DESKTOP_CMD_NEXT_WIDGET_LAYOUT)
     {
         g_widget_settings.layout = (g_widget_settings.layout + 1) % 3;
-        save_widget_settings();
+        if (!save_widget_settings())
+        {
+            g_widget_settings = previous;
+            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+        }
         g_needs_redraw = true;
     }
     else if (command == DESKTOP_CMD_REFRESH_WIDGETS)
@@ -1311,8 +1305,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
         int x = (int)hData;
         int y = (int)lData;
-        bool icon_dragged = g_dragging_icon && g_icon_drag_moved;
-        end_icon_drag(x, y);
+        bool icon_dragged = end_icon_drag(x, y);
         if (handle_context_menu_click(x, y))
         {
             reset_desktop_double_click();
@@ -1367,6 +1360,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     if (g_desktop_handle == 0) return 1;
 
     xapi_GetWindowSize(g_desktop_handle, &g_screen_width, &g_screen_height);
+    load_mouse_settings();
     SetMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
     load_widget_settings();
     load_icon_settings();
@@ -1392,11 +1386,11 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
         {
             refresh_widget_area();
         }
-        // if (++settings_poll_ticks >= 5)
-        // {
-        //     settings_poll_ticks = 0;
-        //     poll_desktop_settings();
-        // }
+        if (!g_dragging_icon && ++settings_poll_ticks >= 5)
+        {
+            settings_poll_ticks = 0;
+            load_mouse_settings();
+        }
         xapi_Sleep(g_dragging_icon ? 16 : 200);
     }
 

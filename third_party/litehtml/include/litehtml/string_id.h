@@ -7,7 +7,7 @@ namespace litehtml
 {
 
 #define STRING_ID(...)\
-	enum string_id { __VA_ARGS__ };\
+	enum string_id : int { __VA_ARGS__ };\
 	const auto initial_string_ids = #__VA_ARGS__;
 
 STRING_ID(
@@ -352,6 +352,26 @@ STRING_ID(
 	_device_aspect_ratio_,
 	_color_index_,
 	_monochrome_,
+
+	// Grid layout property IDs append without changing existing numeric IDs.
+	_grid_template_columns_,
+	_grid_template_rows_,
+	_grid_auto_columns_,
+	_grid_auto_rows_,
+	_grid_auto_flow_,
+	_grid_column_,
+	_grid_column_start_,
+	_grid_column_end_,
+	_grid_row_,
+	_grid_row_start_,
+	_grid_row_end_,
+	_gap_,
+	_row_gap_,
+	_column_gap_,
+	_justify_items_,
+	_justify_self_,
+	// Supported two-dimensional positioned translations.
+	_transform_,
 )
 #undef STRING_ID
 extern const string_id empty_id; // _id("")

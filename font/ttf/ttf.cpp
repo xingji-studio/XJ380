@@ -597,16 +597,12 @@ unsigned char *TTF_PrintFont(stbtt_fontinfo *font_info, int *buf, unsigned *widt
 void put_bitmap(SHEET_INFO *sht, SHEET *csheet, unsigned char *bitmap, unsigned x, unsigned y, unsigned width,
                 unsigned heigh, unsigned bitmap_xsize, SHEET_BUFFER fc)
 {
-    // 查找图层
-    SHEET *front_p = sht->start;
-    while (true)
-    {
-        if (front_p == csheet) { break; }
-        else if (front_p->next == NULL) { return; }
-        front_p = front_p->next;
-    }
-
-    if (bitmap == NULL || x >= (unsigned)front_p->width || y >= (unsigned)front_p->height) { return; }
+    // The caller pins the target, which may be an unpublished paint surface.
+    // Rendering must not require membership in the compositor's sheet list.
+    (void)sht;
+    SHEET *front_p = csheet;
+    if (front_p == NULL || front_p->buffer == NULL || bitmap == NULL ||
+        x >= front_p->width || y >= front_p->height) return;
 
     unsigned clipped_width  = MIN(width, (unsigned)front_p->width - x);
     unsigned clipped_height = MIN(heigh, (unsigned)front_p->height - y);
@@ -646,287 +642,114 @@ void put_bitmap(SHEET_INFO *sht, SHEET *csheet, unsigned char *bitmap, unsigned 
     }
 }
 
-void print_box_ttf(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc,
-                   /*unsigned bc, */ unsigned x, unsigned y, int size)
+// Legacy entry points retain line-top anchoring; layout and clipping share the
+// calibrated engine. Format a whole run before painting so UTF-8, fractional
+// advances and kerning survive the former 127-byte writer boundary.
+void ttf_draw_legacy(SHEET_INFO *sht, SHEET *sheet, const char *text, SHEET_BUFFER color,
+                     int x, int y, int size, bool mono, bool refresh, uint32_t *width)
 {
-    uint32_t temp_i_width;
-    print_fmt_box_ttf(sht, csheet, fc, (int)x, (int)y, size, &temp_i_width, "%s", buf);
+    if (width) { *width = 0; }
+    if (!sht || !sheet || !text) { return; }
+    XTextRequest request = {};
+    request.style = {mono ? XTEXT_FONT_MONO : XTEXT_FONT_UI, (uint32_t)size, XTEXT_SIZE_NATIVE,
+                     XTEXT_ANCHOR_LINE_TOP, XTEXT_REFERENCE_AUTO, 0};
+    request.flags = XTEXT_INK_LEFT;
+    request.x = x; request.y = y;
+    request.color = ((uint32_t)color.a << 24) | ((uint32_t)color.r << 16) | ((uint32_t)color.g << 8) | color.b;
+    XTextMetrics metrics;
+    if (!ttf_text_draw(sheet, &request, text, &metrics)) { return; }
+    if (width) { *width = (uint32_t)MAX(0, metrics.advance_x); }
+    if (refresh && metrics.ink_right > metrics.ink_left && metrics.ink_bottom > metrics.ink_top) {
+        int bx = getBX(sht, sheet), by = getBY(sht, sheet);
+        refresh_part_sheet(sht, bx + x + metrics.ink_left, by + y + metrics.ink_top,
+                           bx + x + metrics.ink_right, by + y + metrics.ink_bottom);
+    }
 }
 
-void print_box_ttfl(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc,
-                    /*unsigned bc, */ unsigned x, unsigned y, int size, uint32_t *i_width)
+struct TTFFormatBuffer
 {
-    print_fmt_box_ttf(sht, csheet, fc, (int)x, (int)y, size, i_width, "%s", buf);
-}
+    char *text;
+    size_t length, capacity;
+    bool failed;
+};
 
-extern SHEET
-    *zhe_shi_yi_ge_sha_bi_dao_ji_zhi_de_cao_zuo_da_jia_bu_yao_xue___GuoqiFish_is_shabi_and_this_var_is_cao_gao_zhi;
-
-uint64_t calc_ttf_length(char *str, int size)
+static uint8_t ttf_format_character(Writer *writer, char ch)
 {
-    if (str == NULL) return 0;
-    size_t rune_count = utflen(str);
-    Rune *runes = (Rune *)malloc((rune_count + 1) * sizeof(Rune));
-    if (runes == NULL) return 0;
-
-    size_t i = 0;
-    const char *p = str;
-    while (*p != '\0' && i < rune_count) p += chartorune(&runes[i++], p);
-    runes[i] = 0;
-
-    unsigned width = 0;
-    unsigned height = 0;
-    TTF_Measure(runes, &width, &height, size);
-    free(runes);
-    return width;
-}
-
-#define TTF_BUF_SIZE 128
-
-// 辅助函数：计算UTF-8字符的字节数
-static int utf8_char_len(unsigned char c)
-{
-    if ((c & 0x80) == 0x00) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
-    return 1; // 无效UTF-8 / 非前缀，按单字节处理
-}
-
-// 刷新缓冲区内容到屏幕
-static void flush_ttf_buffer(FbTTFWriterData *data)
-{
-    if (data->idx == 0) return;
-
-    // 确保缓冲区以'\0'结尾
-    data->buf[data->idx] = '\0';
-
-    // 转换UTF-8字符串到Rune数组
-    size_t  utf_len   = utflen(data->buf);
-    Rune   *r         = NULL;
-    uint8_t free_rune = 0;
-    if (utf_len > data->rune_buf_size)
-    {
-        r         = (Rune *)malloc((utf_len + 1) * sizeof(Rune));
-        if (r == NULL) { return; }
-        free_rune = 1;
+    TTFFormatBuffer *buffer = (TTFFormatBuffer *)writer->data;
+    if (buffer->failed) { return 0; }
+    if (buffer->length + 1 >= buffer->capacity) {
+        size_t capacity = buffer->capacity ? buffer->capacity * 2 : 256;
+        if (capacity > 262144) { buffer->failed = true; return 0; }
+        char *text = (char *)realloc(buffer->text, capacity);
+        if (!text) { buffer->failed = true; return 0; }
+        buffer->text = text; buffer->capacity = capacity;
     }
-    else
-    {
-        r = data->rune_buf;
-    }
-    r[utf_len] = 0;
-    int   i    = 0;
-    char *p    = data->buf;
-    while (*p != '\0')
-    {
-        p += chartorune(&r[i++], p);
-    }
-
-    // 渲染文本
-    unsigned int   width  = 0;
-    unsigned int   height = 0;
-    unsigned char *bitmap = TTF_Print(r, &width, &height, data->size);
-
-    if (bitmap == NULL)
-    {
-        write_serial_fmt("TTF Print Failed. Reason: Memory Allocate Failed.\n");
-        if (free_rune) { free(r); }
-        return;
-    }
-
-    if (data->i_width != NULL) { *data->i_width = width; }
-
-    // 查找图层
-    SHEET *front_p = data->sht->start;
-    while (front_p != NULL)
-    {
-        if (front_p == data->ct_sheet) break;
-        front_p = front_p->next;
-    }
-    if (front_p == NULL)
-    {
-        if (free_rune) { free(r); }
-        free(bitmap);
-        return;
-    }
-
-    put_bitmap(data->sht, data->ct_sheet, bitmap, data->x, data->y, width, height, MAX(1u, width), data->color);
-    if (data->flush == 0)
-    {
-        refresh_part_sheet(data->sht, data->x, data->y, data->x + (int)width, data->y + (int)height);
-    }
-
-    if (data->i_width != NULL) { *data->i_width = width; }
-
-    // 更新光标位置
-    data->x += (int)width;
-
-    free(bitmap);
-    if (free_rune) { free(r); }
-    data->idx = 0; // 重置缓冲区
-}
-
-uint8_t fb_ttf_writer_handler(Writer *writer, char ch)
-{
-    FbTTFWriterData *fbttf = (FbTTFWriterData *)writer->data;
-
-    // 处理缓冲区溢出
-    if (fbttf->idx + utf8_char_len(ch) > fbttf->buf_size - 1) { flush_ttf_buffer(fbttf); }
-
-    // 将字符添加到缓冲区
-    fbttf->buf[fbttf->idx++] = ch;
-
-    // 如果是换行符，立即刷新
-    if (ch == '\n')
-    {
-        flush_ttf_buffer(fbttf);
-        fbttf->y += fbttf->size + 4;
-        fbttf->x  = fbttf->start_x;
-    }
-
+    buffer->text[buffer->length++] = ch;
     return 1;
 }
 
-void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, int y, int size, const char *fmt, ...)
+void ttf_vformat_legacy(SHEET_INFO *sht, SHEET *sheet, SHEET_BUFFER color, int x, int y, int size,
+                        bool mono, uint32_t *width, const char *fmt, va_list args)
 {
-    uint32_t temp_i_width;
-    char *buf   = (char *)malloc(TTF_BUF_SIZE * sizeof(char));
-    Rune *rune_buf = (Rune *)malloc(TTF_BUF_SIZE * sizeof(Rune));
-    if (buf == NULL || rune_buf == NULL)
-    {
-        free(buf);
-        free(rune_buf);
-        write_serial_string("print_fmt_box_ttf: buffer allocation failed\n");
-        return;
+    TTFFormatBuffer buffer = {};
+    Writer writer = {.data = &buffer, .handler = ttf_format_character};
+    vwprintf(&writer, fmt, args);
+    if (!buffer.failed && buffer.text) {
+        buffer.text[buffer.length] = 0;
+        ttf_draw_legacy(sht, sheet, buffer.text, color, x, y, size, mono, true, width);
     }
-    buf[0] = '\0';
-
-    // 初始化写入器数据
-    FbTTFWriterData fb_ttf_writer_data = {
-        .sht           = sht,
-        .ct_sheet      = csheet,
-        .color         = fc,
-        .start_x       = x,
-        .start_y       = y,
-        .x             = x,
-        .y             = y,
-        .size          = size,
-        .i_width       = &temp_i_width,
-        .rune_buf      = rune_buf,
-        .rune_buf_size = TTF_BUF_SIZE,
-        .buf           = buf,
-        .idx           = 0,
-        .buf_size      = TTF_BUF_SIZE,
-        .flush         = 0,
-    };
-
-    Writer fb_ttf_writer = {.data = &fb_ttf_writer_data, .handler = fb_ttf_writer_handler};
-
-    va_list args;
-    va_start(args, fmt);
-    vwprintf(&fb_ttf_writer, fmt, args);
-    va_end(args);
-
-    // 刷新剩余内容
-    flush_ttf_buffer(&fb_ttf_writer_data);
-
-    free(buf);
-    free(rune_buf);
+    free(buffer.text);
 }
 
-void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *csheet, SHEET_BUFFER fc, int x, int y, int size, uint32_t *i_width,
+void print_box_ttf(SHEET_INFO *sht, SHEET *sheet, char *text, SHEET_BUFFER color,
+                   unsigned x, unsigned y, int size)
+{
+    ttf_draw_legacy(sht, sheet, text, color, (int)x, (int)y, size, false, true, NULL);
+}
+
+void print_box_ttfl(SHEET_INFO *sht, SHEET *sheet, char *text, SHEET_BUFFER color,
+                    unsigned x, unsigned y, int size, uint32_t *width)
+{
+    ttf_draw_legacy(sht, sheet, text, color, (int)x, (int)y, size, false, true, width);
+}
+
+uint64_t calc_ttf_length(char *text, int size)
+{
+    return (uint64_t)text_measure_advance(text, size);
+}
+
+void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *sheet, SHEET_BUFFER color, int x, int y, int size,
                        const char *fmt, ...)
 {
-    char *buf   = (char *)malloc(TTF_BUF_SIZE * sizeof(char));
-    Rune *rune_buf = (Rune *)malloc(TTF_BUF_SIZE * sizeof(Rune));
-    if (buf == NULL || rune_buf == NULL)
-    {
-        free(buf);
-        free(rune_buf);
-        write_serial_string("print_fmt_box_ttf: buffer allocation failed\n");
-        return;
-    }
-    buf[0] = '\0';
-
-    // 初始化写入器数据
-    FbTTFWriterData fb_ttf_writer_data = {
-        .sht           = sht,
-        .ct_sheet      = csheet,
-        .color         = fc,
-        .start_x       = x,
-        .start_y       = y,
-        .x             = x,
-        .y             = y,
-        .size          = size,
-        .i_width       = i_width,
-        .rune_buf      = rune_buf,
-        .rune_buf_size = TTF_BUF_SIZE,
-        .buf           = buf,
-        .idx           = 0,
-        .buf_size      = TTF_BUF_SIZE,
-        .flush         = 0,
-    };
-
-    Writer fb_ttf_writer = {.data = &fb_ttf_writer_data, .handler = fb_ttf_writer_handler};
-
     va_list args;
     va_start(args, fmt);
-    vwprintf(&fb_ttf_writer, fmt, args);
+    ttf_vformat_legacy(sht, sheet, color, x, y, size, false, NULL, fmt, args);
     va_end(args);
-
-    // 刷新剩余内容
-    flush_ttf_buffer(&fb_ttf_writer_data);
-
-    free(buf);
-    free(rune_buf);
 }
 
-void print_box_ttfl_deferred(SHEET_INFO *sht, SHEET *csheet, char *buf, SHEET_BUFFER fc, unsigned x, unsigned y,
-                             int size, uint32_t *i_width)
+void print_fmt_box_ttf(SHEET_INFO *sht, SHEET *sheet, SHEET_BUFFER color, int x, int y, int size,
+                       uint32_t *width, const char *fmt, ...)
 {
-    if (sht == NULL || csheet == NULL || buf == NULL) return;
-
-    char text_buffer[TTF_BUF_SIZE] = {};
-    Rune rune_buffer[TTF_BUF_SIZE] = {};
-    FbTTFWriterData writer_data = {
-        .sht           = sht,
-        .ct_sheet      = csheet,
-        .color         = fc,
-        .start_x       = (int)x,
-        .start_y       = (int)y,
-        .x             = (int)x,
-        .y             = (int)y,
-        .size          = size,
-        .i_width       = i_width,
-        .rune_buf      = rune_buffer,
-        .rune_buf_size = TTF_BUF_SIZE,
-        .buf           = text_buffer,
-        .idx           = 0,
-        .buf_size      = TTF_BUF_SIZE,
-        .flush         = 1,
-    };
-    Writer writer = {.data = &writer_data, .handler = fb_ttf_writer_handler};
-    for (const char *p = buf; *p != '\0'; ++p) fb_ttf_writer_handler(&writer, *p);
-    flush_ttf_buffer(&writer_data);
-    if (i_width != NULL) *i_width = (uint32_t)MAX(0, writer_data.x - writer_data.start_x);
+    va_list args;
+    va_start(args, fmt);
+    ttf_vformat_legacy(sht, sheet, color, x, y, size, false, width, fmt, args);
+    va_end(args);
 }
 
-// void draw_text(SHEET_INFO *sht, WINDOWLS* wls, char *buf, SHEET_BUFFER fc,
-// 				/*unsigned bc, */ unsigned x, unsigned y, int size)
-// {
-// 	print_box_ttf(sht, &(wls->w_sheet), buf, fc,
-// 				  /*bc, */ x, y, size);
-// }
+void print_box_ttfl_deferred(SHEET_INFO *sht, SHEET *sheet, char *text, SHEET_BUFFER color,
+                             unsigned x, unsigned y, int size, uint32_t *width)
+{
+    ttf_draw_legacy(sht, sheet, text, color, (int)x, (int)y, size, false, false, width);
+}
 
 void init_ttf()
 {
     write_serial_string("Initializing Font...\n");
-    if (!ttf_load_font_file("/system/font/XJ380F.ttf", &ttf_buffer, &font)) {
+    if (!ttf_load_font_file("/system/resources/font/XJ380F.ttf", &ttf_buffer, &font)) {
         return;
     }
     set_size(16);
-    if (!ttf_load_font_file("/system/font/XJ380C.ttf", &ttf_buffer_c, &font_c)) {
+    if (!ttf_load_font_file("/system/resources/font/XJ380C.ttf", &ttf_buffer_c, &font_c)) {
         return;
     }
     set_size(16);

@@ -27,3 +27,5 @@ void set_switch_components(SHEET *sheet, int CRLid, int status);
 void process_click_event(SHEET *current_sht, int x, int y);
 void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bool underline);
 void put_switch_theme(WINDOWLS *windowls, int x, int y, int status, int CRLid);
+bool draw_paint_button(SHEET *sheet, button_regt *button, const char *label);
+button_regt *replace_paint_buttons(SHEET *sheet, button_regt *replacement);

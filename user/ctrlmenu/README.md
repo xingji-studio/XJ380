@@ -1,7 +1,7 @@
 # XJ380 控制中心
 
 `ctrlmenu` 是 XJ380 的全屏控制中心应用，程序路径为
-`/apps/system/ctrlmenu.elf`。它提供主页、应用陈列柜和控制台三个顶层区域；
+`/apps/system/ctrlmenu/ctrlmenu.elf`。它提供主页、应用陈列柜和控制台三个顶层区域；
 控制台中的页面和大部分行项目由 `resources/ctrlmenu.settings` 驱动。
 
 ## 目录与职责
@@ -19,7 +19,7 @@
 
 ## 启动方式
 
-桌面 Dock 通常直接运行 `/apps/system/ctrlmenu.elf`。程序也接受以下启动参数：
+桌面 Dock 通常直接运行 `/apps/system/ctrlmenu/ctrlmenu.elf`。程序也接受以下启动参数：
 
 | 参数 | 启动后行为 |
 | --- | --- |
@@ -48,7 +48,7 @@ ninja -f build.ninja vdisk
 
 - **系统**：系统版本、内核版本、CPU 型号、CPU 核数、运行时间、内存和分辨率。
 - **网络**：当前 IP、网关、DNS、DHCP/静态配置、静态地址输入框、重新连接和运行状态。
-- **外观**：桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
+- **外观**：深色模式偏好开关、桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
 - **应用**：读取用户 `runfile.dat`，显示文件扩展名对应的默认应用并支持修改路径。
 - **时间与位置**：当前时间、整小时和半小时的时区调整。
 - **设备**：鼠标滚轮反转、指针速度、双击最大间隔，以及键盘布局、重复率、重复延迟和长按判定时间。
@@ -107,6 +107,7 @@ text|查看当前网络状态。^View the current network status.
 | `@language` | 当前语言 |
 | `@memory_mb` | 是否用 MB 显示内存的设置值 |
 | `@show_hardware_usage` | 是否显示桌面硬件利用率的设置值 |
+| `@dark_mode` | 深色模式偏好，默认关闭，目前仅保存设置 |
 | `@wheel_reverse` | 是否反转滚轮的设置值 |
 | `@keyboard_layout` | 当前键盘布局（US 或 Dvorak） |
 | `@keyboard_repeat_rate` | 键盘重复率（Hz） |
@@ -168,8 +169,11 @@ text|查看当前网络状态。^View the current network status.
 常用键包括 `background`、`ctrlmenu_background`、`timezone_minutes`、`language`、
 `memory_mb`、`show_hardware_usage`、`wheel_reverse`、`keyboard_layout`、
 `keyboard_repeat_rate`、`keyboard_repeat_delay`、`keyboard_long_press`、
-`mouse_pointer_speed` 和 `mouse_double_click`。缺少的键会在读取时使用代码中的
+`mouse_pointer_speed`、`mouse_double_click` 和 `dark_mode`。缺少的键会在读取时使用代码中的
 默认值。
+
+`dark_mode` 是布尔值，默认 `false`。外观页的开关通过通用开关逻辑保存该偏好，
+目前不改变桌面、窗口或应用的配色。
 
 `mouse_double_click` 以毫秒保存，缺省为 `500`，有效范围为 `100–2000`。数值越大，
 两次点击允许的间隔越长。图形输入层、桌面图标和文件管理器使用相同默认值和范围；
@@ -191,11 +195,21 @@ text|查看当前网络状态。^View the current network status.
 
 ## 刷新与控件生命周期
 
-XAPI 文本框直接绘制在窗口 sheet 上。控制台重绘背景或切换时间时，已有输入框会被重新绘制，
-而不是重新创建。这样可以保持输入框内容和当前焦点，避免焦点自动跳到最后一个输入框。
+消息线程只向有界事件队列发布事件，主线程处理 UI 状态和绘制。相邻同方向滚轮事件合并，
+反向滚动保持顺序，避免在列表边界处错误抵消。每批输入处理完后最多提交一帧。
 
-切换页面或滚动位置时，控制中心会删除旧页面控件，再按新页面位置创建控件。修改页面布局、
-控件数量或输入项时，应同时检查 `cm_clear_controls()`、页面滚动状态和输入框 action 的读取逻辑。
+所有页面内容通过 `xapi_BeginPaint` 在私有 surface 上绘制，调用 `xapi_PaintControls` 准备完整
+原生控件列表，最后由 `xapi_EndPaint` 一并发布像素和控件布局。提交失败保留待刷新状态重试，
+不能退回直接绘制窗口 sheet。时钟仅重画时钟区域，滚动仅重画右侧内容和滚动条。
+
+控件使用窗口内稳定的 key。原生输入框在仍然可见时保留 ID、文本、光标、选择和焦点；显式
+更新配置字段时使用 `XPAINT_CONTROL_RESET_TEXT`。输入或原生拖动在绘制期间改变状态会使该帧
+失效重试，避免旧画面覆盖新输入。原生键入、开关和拖动也先在小区域私有画布中绘制，
+再原子发布该控件的像素。页面切换或移出视口前，应用保存输入框文本。
+
+`cm_clear_controls()` 只同步编辑数据；实际控件的移除和替换随下一帧一起发布。滚动条不会
+重复注册，开关在每个内容帧中都会重新绘制。默认应用列表和网络状态按页面更新时读取一次，
+滚动复用该快照；按钮、开关主题在图形模块中缓存解码结果。
 
 ## 扩展控制中心
 

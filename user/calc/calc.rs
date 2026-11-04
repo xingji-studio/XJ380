@@ -6,6 +6,8 @@ use core::panic::PanicInfo;
 
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
+#[path = "../rust_text.rs"]
+mod rust_text;
 
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
@@ -41,7 +43,7 @@ unsafe extern "C" {
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
     fn xapi_RefreshWindow(handle: Hdl);
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
@@ -276,7 +278,7 @@ fn calc_origin_y() -> i32 {
 
 fn draw_text(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32) {
     unsafe {
-        xapi_DrawText(handle, x.max(0) as u32, y.max(0) as u32, text, size, color);
+        xapi_DrawTextTop(handle, x.max(0) as i32, y.max(0) as i32, text, size, color);
     }
 }
 
@@ -297,16 +299,16 @@ fn draw_rect(handle: Hdl, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, fill: 
 fn update_display(handle: Hdl) {
     let ox = calc_origin_x();
     let oy = calc_origin_y();
-    draw_rect(handle, ox + 20, oy + 20, ox + 340, oy + 90, COLOR_DISPLAY_BG, true);
-    draw_rect(handle, ox + 20, oy + 20, ox + 340, oy + 90, COLOR_DISPLAY_BORDER, false);
+    draw_rect(handle, ox + 20, oy + 44, ox + 340, oy + 100, COLOR_DISPLAY_BG, true);
+    draw_rect(handle, ox + 20, oy + 44, ox + 340, oy + 100, COLOR_DISPLAY_BORDER, false);
 
     unsafe {
-        let text_len = STATE.display_len() as i32;
-        let mut text_x = ox + 340 - text_len * 18;
+        let width = rust_text::metrics(0, 24, STATE.display_ptr()).advance_x;
+        let mut text_x = ox + 330 - width;
         if text_x < ox + 30 {
             text_x = ox + 30;
         }
-        draw_text(handle, text_x, oy + 20 + (70 - 24) / 2 - 10, STATE.display_ptr(), 24, COLOR_TEXT_DARK);
+        draw_text(handle, text_x, rust_text::reference_y(oy + 44, 56, 24), STATE.display_ptr(), 24, COLOR_TEXT_DARK);
     }
 }
 
@@ -324,21 +326,9 @@ fn draw_button_sized(handle: Hdl, x: i32, y: i32, width: i32, height: i32, text:
     draw_rect(handle, x, y, x + width, y + height, bg_color, true);
     draw_rect(handle, x, y, x + width, y + height, COLOR_DISPLAY_BORDER, false);
 
-    let text_len = unsafe { c_char_len(text) as i32 };
-    let mut text_x = x + (width - text_len * 12) / 2;
-    if text_x < x + 5 {
-        text_x = x + 5;
-    }
-    draw_text(handle, text_x, y + (height - 20) / 2 - 10, text, 20, text_color);
+    rust_text::draw_in_rect(handle, x, y, width, height, text, 20, text_color);
 }
 
-unsafe fn c_char_len(text: *const c_char) -> usize {
-    let mut len = 0usize;
-    while unsafe { *text.add(len) } != 0 {
-        len += 1;
-    }
-    len
-}
 
 fn draw_calculator_interface(handle: Hdl) {
     let ox = calc_origin_x();
@@ -499,7 +489,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         };
 
         xapi_CreateWindow(&raw mut WINDOW_HANDLE, &mut window);
-        xapi_SetIcon(WINDOW_HANDLE, c"/system/icon/calc.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(WINDOW_HANDLE, c"/system/resources/icon/calc.png".as_ptr() as *mut c_char);
         SetMsgPrcor(WINDOW_HANDLE, message_handler);
         draw_calculator_interface(WINDOW_HANDLE);
         xapi_RefreshWindow(WINDOW_HANDLE);

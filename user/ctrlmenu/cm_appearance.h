@@ -27,6 +27,7 @@ static void cm_apply_wallpaper(bool control_center, const char *path)
         strncpy(item->input_buffer, selected_path, sizeof(item->input_buffer) - 1);
         item->input_buffer[sizeof(item->input_buffer) - 1] = '\0';
         item->input_initialized = true;
+        item->input_reset = true;
     }
     if (control_center) set_ctrlmenu_background_file_path(selected_path);
     else set_background_file_path(selected_path);

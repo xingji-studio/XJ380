@@ -2,6 +2,18 @@
 #include "render_flex.h"
 #include "html_tag.h"
 
+litehtml::pixel_t litehtml::render_item_flex::_render(pixel_t x, pixel_t y,
+    const containing_block_context &containing_block_size, formatting_context *fmt_ctx, bool second_pass)
+{
+    // calculate_containing_block_context creates a fresh child context. Keep
+    // the current box's intrinsic-measurement state separately from that context.
+    const bool previous = m_intrinsic_probe;
+    m_intrinsic_probe = (containing_block_size.size_mode & containing_block_context::size_mode_content) != 0;
+    const pixel_t result = render_item_block::_render(x, y, containing_block_size, fmt_ctx, second_pass);
+    m_intrinsic_probe = previous;
+    return result;
+}
+
 litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t y, bool /*second_pass*/, const containing_block_context &self_size, formatting_context* fmt_ctx)
 {
 	bool is_row_direction = true;
@@ -74,6 +86,14 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
 			ret_width += ln.base_size;
 		}
 		ln.init(container_main_size, fit_container, is_row_direction, self_size, fmt_ctx);
+        // A single column-flex line uses the container's definite used width.
+        // Overflowing descendants must not widen an auto-width stretched item
+        // and prevent its nested grids from reaching the viewport media width.
+        const bool normal_block = css().get_display() == display_flex && css().get_float() == float_none &&
+            css().get_position() != element_position_absolute && css().get_position() != element_position_fixed;
+        if (!is_row_direction && single_line && !m_intrinsic_probe &&
+            (normal_block || self_size.width.type != containing_block_context::cbc_value_type_auto))
+            ln.cross_size = std::max<pixel_t>(0, self_size.render_width);
 		sum_cross_size += ln.cross_size;
 		sum_main_size = std::max(sum_main_size, ln.main_size);
 		if(reverse)
@@ -255,6 +275,15 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(const liteh
 
 	for( auto& el : m_children)
 	{
+		if (el->css().get_display() == display_none) continue;
+		const auto position = el->css().get_position();
+		if (position == element_position_absolute || position == element_position_fixed)
+		{
+			// Out-of-flow children retain a render box for positioned layout,
+			// but must not consume flex space or enlarge a flex line.
+			el->render(0, 0, self_size, fmt_ctx);
+			continue;
+		}
 		std::shared_ptr<flex_item> item = nullptr;
 		if(is_row_direction)
 		{
@@ -314,6 +343,7 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(const liteh
 
 std::shared_ptr<litehtml::render_item> litehtml::render_item_flex::init()
 {
+    src_el()->add_render(shared_from_this());
     auto doc = src_el()->get_document();
     decltype(m_children) new_children;
     decltype(m_children) inlines;

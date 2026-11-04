@@ -1,6 +1,7 @@
 #include "./include/x3api.h"
 #include "./include/libsys.h"
 #include "./include/xposix/syscall_ret.h"
+#include "./include/fcntl.h"
 
 extern "C" ssize_t read(int fd, void *buf, size_t len)
 {
@@ -72,9 +73,17 @@ int ferror(FILE *stream)
 int fseek(FILE *fp, int offset, int whence)
 {
     // 文件流采用内存缓冲指针模拟 seek；标准流/空流不支持随机定位。
-    if (fp == NULL || fp->name == NULL) {
+    if (fp == NULL || (fp->name == NULL && fp->fd < 0)) {
         errno = ESPIPE;
         return -1;
+    }
+    if (fp->fd >= 0)
+    {
+        off_t position = lseek(fp->fd, offset, whence);
+        if (position < 0) return -1;
+        fp->p = (unsigned int)position;
+        fp->eof = 0;
+        return 0;
     }
     if (whence == 0) { fp->p = offset; }
     else if (whence == 1) { fp->p += offset; }
@@ -89,17 +98,18 @@ int fseek(FILE *fp, int offset, int whence)
 long ftell(FILE *stream)
 {
     // ftell 返回当前逻辑读写位置；标准流没有可报告位置，按错误处理。
-    if (stream == NULL || stream->name == NULL) {
+    if (stream == NULL || (stream->name == NULL && stream->fd < 0)) {
         errno = ESPIPE;
         return -1;
     }
-    return stream->p;
+    return stream->fd >= 0 ? lseek(stream->fd, 0, SEEK_CUR) : stream->p;
 }
 
 FILE *fopen(const char *filename, const char *mode)
 {
     // 解析 fopen 模式，并用现有 XAPI 文件接口建立一个轻量 FILE 包装。
-    XFILE *xf = xapi_OpenFile((char *)filename);
+    if (!filename || !mode) { errno = EINVAL; return NULL; }
+    XFILE *xf = NULL;
     unsigned int flag = 0;
     FILE        *fp   = (FILE *)calloc(1, sizeof(FILE));
     if (fp == NULL) return NULL;
@@ -117,6 +127,66 @@ FILE *fopen(const char *filename, const char *mode)
         }
         mode++;
     }
+    if (CANREAD(flag) && !CANWRITE(flag))
+    {
+        // Keep the existing buffered FILE/seek/ungetc behavior, but never use
+        // XFILE for read-only streams: closing its mutable snapshot writes back.
+        int fd = open(filename, O_RDONLY);
+        if (fd < 0) { free(fp); return NULL; }
+        off_t length = lseek(fd, 0, SEEK_END);
+        if (length < 0 || (uint64_t)length > (unsigned int)-1 || lseek(fd, 0, SEEK_SET) < 0)
+        {
+            int error = length > (off_t)(unsigned int)-1 ? EFBIG : errno;
+            close(fd);
+            free(fp);
+            errno = error;
+            return NULL;
+        }
+        fp->bufferSize = length ? (unsigned int)length : 1;
+        fp->buffer = (unsigned char *)malloc(fp->bufferSize);
+        fp->name = (char *)malloc(strlen(filename) + 1);
+        if (!fp->buffer || !fp->name)
+        {
+            close(fd); free(fp->buffer); free(fp->name); free(fp);
+            errno = ENOMEM;
+            return NULL;
+        }
+        size_t received = 0;
+        while (received < (size_t)length)
+        {
+            ssize_t count = read(fd, fp->buffer + received, (size_t)length - received);
+            if (count < 0)
+            {
+                int error = errno;
+                close(fd); free(fp->buffer); free(fp->name); free(fp);
+                errno = error;
+                return NULL;
+            }
+            if (!count) break;
+            received += (size_t)count;
+        }
+        close(fd);
+        strcpy(fp->name, filename);
+        fp->fileSize = (unsigned int)received;
+        fp->fd = -1;
+        fp->mode = flag;
+        return fp;
+    }
+    if (!CANREAD(flag) && CANWRITE(flag))
+    {
+        int flags = O_WRONLY | O_CREAT | ((flag & APPEND) ? O_APPEND : O_TRUNC);
+        int fd = open(filename, flags, 0644);
+        if (fd < 0) { free(fp); return NULL; }
+        fp->fd = fd;
+        fp->mode = flag;
+        return fp;
+    }
+    if (CANWRITE(flag) && xj380_auto_file_access(filename, XFA_READ | XFA_WRITE | XFA_CREATE) < 0)
+    {
+        free(fp);
+        return NULL;
+    }
+    xf = xapi_OpenFile((char *)filename);
     if (xf == NULL)
     {
         if (flag & (WRITE | APPEND | PLUS)) {
@@ -183,10 +253,11 @@ int fclose(FILE *fp)
     // 标准流不能被真正释放；文件流只释放用户态包装和缓冲。
     if (fp == NULL) { return EOF; }
     if (fp == stdin || fp == stdout || fp == stderr) { return 0; }
+    int result = fp->fd >= 0 ? close(fp->fd) : 0;
     free(fp->buffer);
     free(fp->name);
     free(fp);
-    return 0;
+    return result;
 }
 
 int fgetc(FILE *stream)
@@ -199,6 +270,12 @@ int fgetc(FILE *stream)
     if (stream == stdin) {
         unsigned char ch = 0;
         return read(0, &ch, 1) == 1 ? ch : EOF;
+    }
+    if (!CANREAD(stream->mode)) { errno = EBADF; return EOF; }
+    if (!CANWRITE(stream->mode) && stream->read_flag == 0 && stream->buffer)
+    {
+        if (stream->p >= stream->fileSize) { stream->eof = 1; return EOF; }
+        return stream->buffer[stream->p++];
     }
     XFILE *xf = xapi_OpenFile(stream->name);
     if (!xf) { return EOF; }
@@ -336,7 +413,7 @@ int fileno(FILE *stream)
 int ungetc(int c, FILE *fp)
 {
     // 仅支持把一个字符推回到普通文件缓冲；标准输入暂不做独立回退缓冲。
-    if (fp == NULL || fp->p == 0) { return EOF; }
+    if (fp == NULL || !CANREAD(fp->mode) || !fp->buffer || fp->p == 0) { return EOF; }
     else
     {
         fp->p             -= 1;

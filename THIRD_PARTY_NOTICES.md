@@ -62,3 +62,13 @@ provenance and are intended to be treated as project-local implementations:
 - `driver/dma.cpp`
 - `system/kmod/netserver/arch/sys_arch.cpp`
 - `system/kmod/netserver/arch/utils.cpp`
+
+## Native ext4 BSD design references
+
+The native ext4 cache/block-I/O/journal design review consults three lwext4
+files bearing BSD-3-Clause notices. No lwext4 implementation code or library is
+copied, translated or linked. The observed upstream copyrights, conditions and
+disclaimer are retained in `driver/fs/ext4/LWEXT4_BSD_NOTICE.txt` in OpenXJ380;
+`driver/fs/ext4/REFERENCES.json` records the consulted views and retrieval limits.
+Both are distributed under `/system/licenses/native-ext4`. The native source
+remains Apache-2.0; upstream GPL extent/xattr implementations remain excluded.

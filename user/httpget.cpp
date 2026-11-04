@@ -1,3 +1,4 @@
+#include <xtext_layout.h>
 #include "httpclient.h"
 #include "https_client.h"
 #include <xj380_i18n.h>
@@ -52,7 +53,7 @@ static char *httpget_tr(const char *zh_cn, const char *en_us)
 
 static int httpget_visible_lines()
 {
-    int visible = ((int)g_height - 120 - 84) / 16;
+    int visible = ((int)g_height - 120 - 84) / xtext_mono_cell().height;
     return visible < 1 ? 1 : visible;
 }
 
@@ -189,27 +190,27 @@ static void render_window()
     xapi_DrawRect(g_window, 12, 52, (UINT32)g_width - 13, (UINT32)g_height - 84, HTTPGET_COLOR_PANEL, true);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xffffffff, true);
 
-    xapi_DrawSWText(g_window, 16, 12, httpget_tr("HTTP 客户端", "HTTP Client"), 0xffffffff);
-    xapi_DrawSWText(g_window, 170, 12, g_status, HTTPGET_COLOR_STATUS);
-    xapi_DrawSWText(g_window, 18, 56,
+    xapi_DrawMonoTextTop(g_window, 16, 12, httpget_tr("HTTP 客户端", "HTTP Client"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_window, 170, 12, g_status, HTTPGET_COLOR_STATUS);
+    xapi_DrawMonoTextTop(g_window, 18, 56,
                     httpget_tr("语法: METHOD URL [BODY] 或 METHOD HOST PORT PATH [BODY]",
                                "Syntax: METHOD URL [BODY] or METHOD HOST PORT PATH [BODY]"),
                     HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, 72,
+    xapi_DrawMonoTextTop(g_window, 18, 72,
                     httpget_tr("方法: GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT",
                                "Methods: GET POST PUT PATCH DELETE HEAD OPTIONS TRACE CONNECT"),
                     HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, 88,
+    xapi_DrawMonoTextTop(g_window, 18, 88,
                     httpget_tr("示例: GET https://example.com/  或  POST 10.0.2.2 80 /api hi",
                                "Example: GET https://example.com/  or  POST 10.0.2.2 80 /api hi"),
                     HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 18, (UINT32)g_height - 56, httpget_tr("请求:", "Request:"), HTTPGET_COLOR_INFO);
-    xapi_DrawSWText(g_window, 90, (UINT32)g_height - 56, g_input, HTTPGET_COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 18, (UINT32)g_height - 56, httpget_tr("请求:", "Request:"), HTTPGET_COLOR_INFO);
+    xapi_DrawMonoTextTop(g_window, 90, (UINT32)g_height - 56, g_input, HTTPGET_COLOR_TEXT);
 
     int visible_lines = httpget_visible_lines();
     int start = g_line_count > visible_lines ? g_line_count - visible_lines : 0;
     for (int i = start; i < g_line_count; ++i) {
-        xapi_DrawSWText(g_window, 20, 120 + (i - start) * 16, g_lines[i].text, g_lines[i].color);
+        xtext_draw_mono_line(g_window, 20, 120 + (i - start) * xtext_mono_cell().height, g_lines[i].text, g_lines[i].color);
     }
 
     xapi_RefreshWindow(g_window);
@@ -483,7 +484,7 @@ static int httpget_main_impl(int argc, char *argv[], char *envp[])
 
     xapi_CreateWindow(&g_window, &window);
     xapi_OutputSerial((char *)"httpget：窗口已创建\n");
-    xapi_SetIcon(g_window, "/system/icon/terminal.png");
+    xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     xapi_OutputSerial((char *)"httpget：图标已设置\n");
     SetMsgPrcor(g_window, httpget_message_proc);
     xapi_OutputSerial((char *)"httpget：消息处理器已设置\n");

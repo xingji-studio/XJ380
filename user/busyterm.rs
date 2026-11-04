@@ -4,9 +4,12 @@
 use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use core::panic::PanicInfo;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "rust_i18n.rs"]
 mod rust_i18n;
+#[path = "rust_text.rs"]
+mod rust_text;
 
 type SizeT = usize;
 type SSizeT = isize;
@@ -19,18 +22,25 @@ const TERM_LEFT_X: i32 = 8;
 const TERM_TOP_Y: i32 = 4;
 const TERM_RIGHT_PAD: i32 = 8;
 const TERM_BOTTOM_PAD: i32 = 16;
-const CELL_W: i32 = 9;
-const CELL_H: i32 = 16;
+fn cell_width() -> i32 { rust_text::mono_cell().width }
+fn cell_height() -> i32 { rust_text::mono_cell().height }
 const COLOR_BG: u32 = 0x0b0f14ff;
 const COLOR_FG: u32 = 0xe6edf3ff;
 const PTY_CHUNK: usize = 1024;
 const DEFAULT_SHELL: *const c_char = c"/usr/bin/bash".as_ptr();
-const BUSYBOX_PATH: *const c_char = c"/apps/busybox".as_ptr();
+const BUSYBOX_PATH: *const c_char = c"/apps/busybox/busybox".as_ptr();
 const RESIZE_DEBOUNCE_NS: u64 = 30_000_000;
 
 const MSG_CHAR: u64 = 0;
+const MSG_MOVE: u64 = 1;
+const MSG_LBUTTONUP: u64 = 12;
+const MSG_LBUTTON_PRESS: u64 = 13;
 const MSG_SPCHAR: u64 = 7;
 const MSG_RESIZE: u64 = 8;
+const MSG_KEYUP: u64 = 9;
+const MSG_KEYDOWN: u64 = 10;
+const MSG_PASTE: u64 = 17;
+const MSG_EDIT: u64 = 18;
 
 const XWIN_NORMAL: u8 = 0;
 const XWIN_SUPPORT_RESIZEABLE: u8 = 0x80;
@@ -49,29 +59,28 @@ const TERM_KEY_TAB: u64 = 130;
 const TERM_KEY_SHIFT: u64 = 133;
 const TERM_KEY_CTRL: u64 = 134;
 const TERM_KEY_ALT: u64 = 135;
-const TERM_KEY_F1: u64 = 136;
-const TERM_KEY_F2: u64 = 137;
-const TERM_KEY_F3: u64 = 138;
-const TERM_KEY_F4: u64 = 139;
-const TERM_KEY_F5: u64 = 140;
-const TERM_KEY_F6: u64 = 141;
-const TERM_KEY_F7: u64 = 142;
-const TERM_KEY_F8: u64 = 143;
-const TERM_KEY_F9: u64 = 144;
-const TERM_KEY_F10: u64 = 145;
-const TERM_KEY_F11: u64 = 146;
-const TERM_KEY_F12: u64 = 147;
-const TERM_KEY_HOME: u64 = 150;
-const TERM_KEY_UP: u64 = 151;
-const TERM_KEY_PAGE_UP: u64 = 152;
-const TERM_KEY_LEFT: u64 = 153;
-const TERM_KEY_RIGHT: u64 = 154;
-const TERM_KEY_END: u64 = 155;
-const TERM_KEY_DOWN: u64 = 156;
-const TERM_KEY_PAGE_DOWN: u64 = 157;
-const TERM_KEY_INSERT: u64 = 158;
-const TERM_KEY_DELETE: u64 = 159;
-const TERM_KEY_CTRL_RELEASE: u64 = 0x9d;
+const TERM_KEY_F1: u64 = 137;
+const TERM_KEY_F2: u64 = 138;
+const TERM_KEY_F3: u64 = 139;
+const TERM_KEY_F4: u64 = 140;
+const TERM_KEY_F5: u64 = 141;
+const TERM_KEY_F6: u64 = 142;
+const TERM_KEY_F7: u64 = 143;
+const TERM_KEY_F8: u64 = 144;
+const TERM_KEY_F9: u64 = 145;
+const TERM_KEY_F10: u64 = 146;
+const TERM_KEY_F11: u64 = 147;
+const TERM_KEY_F12: u64 = 148;
+const TERM_KEY_HOME: u64 = 151;
+const TERM_KEY_UP: u64 = 152;
+const TERM_KEY_PAGE_UP: u64 = 153;
+const TERM_KEY_LEFT: u64 = 154;
+const TERM_KEY_RIGHT: u64 = 155;
+const TERM_KEY_END: u64 = 156;
+const TERM_KEY_DOWN: u64 = 157;
+const TERM_KEY_PAGE_DOWN: u64 = 158;
+const TERM_KEY_INSERT: u64 = 159;
+const TERM_KEY_DELETE: u64 = 160;
 
 const VTERM_MAX_CHARS_PER_CELL: usize = 6;
 const VTERM_PROP_CURSORVISIBLE: c_int = 1;
@@ -236,8 +245,8 @@ static mut G_SPAWN_STAGE: *const c_char = c"start".as_ptr();
 static mut G_CTRL_DOWN: bool = false;
 static mut G_WIN_WIDTH: i32 = BUSY_WIDTH;
 static mut G_WIN_HEIGHT: i32 = BUSY_HEIGHT;
-static mut G_TERM_COLS: i32 = (BUSY_WIDTH - TERM_LEFT_X - TERM_RIGHT_PAD) / CELL_W;
-static mut G_TERM_ROWS: i32 = (BUSY_HEIGHT - TERM_TOP_Y - TERM_BOTTOM_PAD) / CELL_H;
+static mut G_TERM_COLS: i32 = (BUSY_WIDTH - TERM_LEFT_X - TERM_RIGHT_PAD) / 9;
+static mut G_TERM_ROWS: i32 = (BUSY_HEIGHT - TERM_TOP_Y - TERM_BOTTOM_PAD) / 20;
 static mut G_VTERM: *mut VTerm = ptr::null_mut();
 static mut G_VSCREEN: *mut VTermScreen = ptr::null_mut();
 static mut G_CURSOR: VTermPos = VTermPos { row: 0, col: 0 };
@@ -263,13 +272,42 @@ static PALETTE: [u32; 16] = [
     0x79c0ffff, 0xd2a8ffff, 0x56d4ddff, 0xf0f6fcff,
 ];
 
+#[repr(C)]
+struct XImeContext {
+    size: u32, version: u32, window: u64, control: u64,
+    flags: u32, reserved: u32, caret_x: i32, caret_y: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ClipFormat { format: u32, reserved: u32, bytes: u64 }
+#[repr(C)]
+struct ClipInfo {
+    size: u32, version: u32, count: u32, reserved: u32,
+    revision: u64, window: u64, control: u64, entries: [ClipFormat; 8],
+}
+#[derive(Copy, Clone)]
+struct TerminalEvent { kind: u64, high: u64, low: u64 }
+static EVENT_READ: AtomicUsize = AtomicUsize::new(0);
+static EVENT_WRITE: AtomicUsize = AtomicUsize::new(0);
+static EVENT_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static mut TERMINAL_EVENTS: [TerminalEvent; 1024] = [TerminalEvent { kind: 0, high: 0, low: 0 }; 1024];
+static mut SELECT_ANCHOR: i32 = -1;
+static mut SELECT_END: i32 = -1;
+static mut SELECT_DRAG: bool = false;
 unsafe extern "C" {
+    fn xapi_ClipboardAttach(window: u64, profile: u32, formats: u32) -> i64;
+    fn xapi_ClipboardSetText(text: *const c_char, bytes: u64) -> i64;
+    fn xapi_GetPasteInfo(paste: u64, info: *mut ClipInfo) -> i64;
+    fn xapi_ReadPaste(paste: u64, format: u32, buffer: *mut c_void, capacity: u64) -> i64;
+    fn xapi_FinishPaste(paste: u64, result: u32) -> i64;
+    fn free(buffer: *mut c_void);
+    fn xapi_ImeSetContext(context: *const XImeContext) -> i64;
     static mut errno: c_int;
     fn xapi_CreateWindow(handle: *mut Hdl, window: *mut XWindow);
     fn xapi_SetWindowTitle(handle: Hdl, title: *mut c_char);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawSWText(handle: Hdl, x: u32, y: u32, text: *mut c_char, color: u32);
+    fn xapi_DrawMonoTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, color: u32);
     fn xapi_ReadBuffer(handle: Hdl, x: u32, y: u32, width: u32, height: u32, buffer: *mut XColor);
     fn xapi_WriteBuffer(handle: Hdl, x: u32, y: u32, width: u32, height: u32, buffer: *mut XColor);
     fn xapi_RefreshWindow(handle: Hdl);
@@ -598,12 +636,12 @@ fn ensure_scroll_buffer(width: i32, height: i32) -> bool {
 }
 
 fn calculate_terminal_geometry(width: i32, height: i32) -> (i32, i32) {
-    let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + CELL_W;
-    let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + CELL_H;
+    let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + cell_width();
+    let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + cell_height();
     let width = if width < min_width { min_width } else { width };
     let height = if height < min_height { min_height } else { height };
-    let cols = ((width - TERM_LEFT_X - TERM_RIGHT_PAD) / CELL_W).max(1);
-    let rows = ((height - TERM_TOP_Y - TERM_BOTTOM_PAD) / CELL_H).max(1);
+    let cols = ((width - TERM_LEFT_X - TERM_RIGHT_PAD) / cell_width()).max(1);
+    let rows = ((height - TERM_TOP_Y - TERM_BOTTOM_PAD) / cell_height()).max(1);
     (cols, rows)
 }
 
@@ -615,8 +653,8 @@ fn sync_pty_window_size() {
         let mut ws = Winsize {
             ws_row: G_TERM_ROWS as u16,
             ws_col: G_TERM_COLS as u16,
-            ws_xpixel: (G_TERM_COLS * CELL_W) as u16,
-            ws_ypixel: (G_TERM_ROWS * CELL_H) as u16,
+            ws_xpixel: (G_TERM_COLS * cell_width()) as u16,
+            ws_ypixel: (G_TERM_ROWS * cell_height()) as u16,
         };
         ioctl(G_PTY_MASTER, TIOCSWINSZ, &mut ws);
     }
@@ -709,6 +747,15 @@ fn draw_vterm_cell(row: i32, col: i32) {
         if vterm_screen_get_cell(G_VSCREEN, pos, &mut cell) == 0 {
             return;
         }
+        // libvterm stores the second column of a wide glyph as a sentinel.
+        // Repaint its leader so damage beginning in this column also restores
+        // the whole glyph; painting this column's background would erase it.
+        if cell.chars[0] == u32::MAX {
+            if col > 0 {
+                draw_vterm_cell(row, col - 1);
+            }
+            return;
+        }
 
         let mut fg = vterm_color_to_xcolor(cell.fg, COLOR_FG);
         let mut bg = vterm_color_to_xcolor(cell.bg, COLOR_BG);
@@ -723,11 +770,16 @@ fn draw_vterm_cell(row: i32, col: i32) {
             fg = xterm_256_color(cell.fg.indexed.idx as i32 + 8);
         }
 
-        let x = TERM_LEFT_X + col * CELL_W;
-        let y = TERM_TOP_Y + row * CELL_H;
         let width_cells = if cell.width > 1 { cell.width as i32 } else { 1 };
-        let w = width_cells * CELL_W;
-        fill_rect(x, y, x + w - 1, y + CELL_H - 1, bg);
+        let index = row * G_TERM_COLS + col;
+        if SELECT_ANCHOR >= 0 && index + width_cells > SELECT_ANCHOR.min(SELECT_END)
+            && index < SELECT_ANCHOR.max(SELECT_END) {
+            bg = 0x285c85ff;
+        }
+        let x = TERM_LEFT_X + col * cell_width();
+        let y = TERM_TOP_Y + row * cell_height();
+        let w = width_cells * cell_width();
+        fill_rect(x, y, x + w - 1, y + cell_height() - 1, bg);
 
         if !conceal && cell.chars[0] != 0 {
             let mut text = [0u8; VTERM_MAX_CHARS_PER_CELL * 4 + 1];
@@ -748,12 +800,13 @@ fn draw_vterm_cell(row: i32, col: i32) {
                 }
             }
             if out > 0 {
-                xapi_DrawSWText(G_WINDOW, x as u32, y as u32, text.as_mut_ptr() as *mut c_char, fg);
+                rust_text::draw_mono_line(G_WINDOW, x, y, text.as_ptr() as *const c_char, fg);
             }
         }
 
-        if G_CURSOR_VISIBLE && row == G_CURSOR.row && col == G_CURSOR.col {
-            fill_rect(x, y + CELL_H - 2, x + CELL_W - 1, y + CELL_H - 1, fg);
+        if G_CURSOR_VISIBLE && row == G_CURSOR.row && G_CURSOR.col >= col && G_CURSOR.col < col + width_cells {
+            let cursor_x = x + (G_CURSOR.col - col) * cell_width();
+            fill_rect(cursor_x, y + cell_height() - 2, cursor_x + cell_width() - 1, y + cell_height() - 1, fg);
         }
     }
 }
@@ -783,12 +836,12 @@ extern "C" fn vterm_damage(rect: VTermRect, _user: *mut c_void) -> c_int {
 
 extern "C" fn vterm_moverect(dest: VTermRect, src: VTermRect, _user: *mut c_void) -> c_int {
     unsafe {
-        let src_x = TERM_LEFT_X + src.start_col * CELL_W;
-        let src_y = TERM_TOP_Y + src.start_row * CELL_H;
-        let dst_x = TERM_LEFT_X + dest.start_col * CELL_W;
-        let dst_y = TERM_TOP_Y + dest.start_row * CELL_H;
-        let width = (src.end_col - src.start_col) * CELL_W;
-        let height = (src.end_row - src.start_row) * CELL_H;
+        let src_x = TERM_LEFT_X + src.start_col * cell_width();
+        let src_y = TERM_TOP_Y + src.start_row * cell_height();
+        let dst_x = TERM_LEFT_X + dest.start_col * cell_width();
+        let dst_y = TERM_TOP_Y + dest.start_row * cell_height();
+        let width = (src.end_col - src.start_col) * cell_width();
+        let height = (src.end_row - src.start_row) * cell_height();
         if width <= 0 || height <= 0 {
             return 0;
         }
@@ -832,6 +885,13 @@ extern "C" fn vterm_movecursor(pos: VTermPos, oldpos: VTermPos, visible: c_int, 
         let previous = G_CURSOR;
         G_CURSOR = pos;
         G_CURSOR_VISIBLE = visible != 0;
+        let ime = XImeContext {
+            size: core::mem::size_of::<XImeContext>() as u32, version: 1,
+            window: G_WINDOW, control: 1, flags: 1, reserved: 0,
+            caret_x: TERM_LEFT_X + pos.col * cell_width(),
+            caret_y: TERM_TOP_Y + (pos.row + 1) * cell_height(),
+        };
+        xapi_ImeSetContext(&ime);
         draw_vterm_cell(oldpos.row, oldpos.col);
         draw_vterm_cell(previous.row, previous.col);
         draw_vterm_cell(G_CURSOR.row, G_CURSOR.col);
@@ -898,12 +958,13 @@ fn terminal_resize(width: i32, height: i32) {
         let old_height = G_WIN_HEIGHT;
         let old_cols = G_TERM_COLS;
         let old_rows = G_TERM_ROWS;
+        SELECT_ANCHOR = -1; SELECT_END = -1; SELECT_DRAG = false;
         let (new_cols, new_rows) = calculate_terminal_geometry(width, height);
 
         G_WIN_WIDTH = width;
         G_WIN_HEIGHT = height;
-        let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + CELL_W;
-        let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + CELL_H;
+        let min_width = TERM_LEFT_X + TERM_RIGHT_PAD + cell_width();
+        let min_height = TERM_TOP_Y + TERM_BOTTOM_PAD + cell_height();
         if G_WIN_WIDTH < min_width {
             G_WIN_WIDTH = min_width;
         }
@@ -952,10 +1013,10 @@ fn terminal_write_chunk(buf: *const c_char, len: i32, flush_damage: bool) -> boo
             terminal_init();
         }
         if G_VTERM.is_null() {
-            xapi_DrawSWText(
+            xapi_DrawMonoTextTop(
                 G_WINDOW,
-                TERM_LEFT_X as u32,
-                TERM_TOP_Y as u32,
+                TERM_LEFT_X,
+                TERM_TOP_Y,
                 tr_cstr(
                     c"busyterm：libvterm 初始化失败".as_ptr(),
                     c"busyterm: libvterm initialization failed".as_ptr(),
@@ -964,7 +1025,12 @@ fn terminal_write_chunk(buf: *const c_char, len: i32, flush_damage: bool) -> boo
             );
             return true;
         }
+        let had_selection = SELECT_ANCHOR >= 0;
+        SELECT_ANCHOR = -1; SELECT_END = -1; SELECT_DRAG = false;
         vterm_input_write(G_VTERM, buf, len as usize);
+        if had_selection && !G_VSCREEN.is_null() {
+            redraw_vterm_rect(VTermRect { start_row: 0, end_row: G_TERM_ROWS, start_col: 0, end_col: G_TERM_COLS });
+        }
         if flush_damage && !G_VSCREEN.is_null() {
             vterm_screen_flush_damage(G_VSCREEN);
         }
@@ -1058,31 +1124,243 @@ fn ctrl_char(input: u8) -> Option<u8> {
     }
 }
 
-extern "C" fn busyterm_msg(type_: u64, h_data: u64, l_data: u64) {
-    let _ = h_data;
+// The callback only publishes these events. All libvterm selection reads,
+// highlighting and paste I/O execute on the same main thread as terminal output.
+fn queue_terminal_event(kind: u64, high: u64, low: u64) {
+    let write = EVENT_WRITE.load(Ordering::Relaxed);
+    let next = (write + 1) % 1024;
+    if next == EVENT_READ.load(Ordering::Acquire) {
+        EVENT_OVERFLOW.store(true, Ordering::Release);
+        if kind == MSG_PASTE {
+            unsafe {
+                xapi_FinishPaste(high, 0);
+            }
+        }
+        if kind == MSG_EDIT {
+            unsafe {
+                xapi_FinishPaste(low, 0);
+            }
+        }
+        return;
+    }
     unsafe {
+        TERMINAL_EVENTS[write] = TerminalEvent { kind, high, low };
+    }
+    EVENT_WRITE.store(next, Ordering::Release);
+}
+
+fn selection_position(x: i32, y: i32) -> i32 {
+    unsafe {
+        let row = clamp_i((y - TERM_TOP_Y) / cell_height(), 0, G_TERM_ROWS - 1);
+        let col = clamp_i((x - TERM_LEFT_X + cell_width() / 2) / cell_width(), 0, G_TERM_COLS);
+        row * G_TERM_COLS + col
+    }
+}
+
+fn copy_terminal_selection() {
+    unsafe {
+        if SELECT_ANCHOR < 0 || SELECT_ANCHOR == SELECT_END || G_VSCREEN.is_null() {
+            return;
+        }
+        let mut start = SELECT_ANCHOR.min(SELECT_END);
+        let mut end = SELECT_ANCHOR.max(SELECT_END);
+        let mut boundary = core::mem::MaybeUninit::<VTermScreenCell>::zeroed().assume_init();
+        if start % G_TERM_COLS > 0
+            && vterm_screen_get_cell(G_VSCREEN,
+                VTermPos { row: start / G_TERM_COLS, col: start % G_TERM_COLS }, &mut boundary) != 0
+            && boundary.chars[0] == u32::MAX {
+            start -= 1;
+        }
+        if end < G_TERM_ROWS * G_TERM_COLS && end % G_TERM_COLS > 0
+            && vterm_screen_get_cell(G_VSCREEN,
+                VTermPos { row: end / G_TERM_COLS, col: end % G_TERM_COLS }, &mut boundary) != 0
+            && boundary.chars[0] == u32::MAX {
+            end += 1;
+        }
+        let capacity = (end - start) as usize * 25 + G_TERM_ROWS as usize;
+        if capacity > 1_048_576 {
+            return;
+        }
+        let buffer = malloc(capacity) as *mut u8;
+        if buffer.is_null() {
+            return;
+        }
+        let mut used = 0usize;
+        let mut line_end = 0usize;
+        for index in start..end {
+            if index > start && index % G_TERM_COLS == 0 {
+                used = line_end;
+                *buffer.add(used) = b'\n';
+                used += 1;
+                line_end = used;
+            }
+            let mut cell = core::mem::MaybeUninit::<VTermScreenCell>::zeroed().assume_init();
+            if vterm_screen_get_cell(
+                G_VSCREEN,
+                VTermPos {
+                    row: index / G_TERM_COLS,
+                    col: index % G_TERM_COLS,
+                },
+                &mut cell,
+            ) == 0
+            {
+                continue;
+            }
+            if cell.chars[0] == u32::MAX {
+                continue;
+            } // The continuation of a wide cell.
+            if cell.chars[0] == 0 || (cell.attrs & (1 << 6)) != 0 {
+                *buffer.add(used) = b' ';
+                used += 1;
+                continue;
+            }
+            for scalar in cell.chars {
+                if scalar == 0 {
+                    break;
+                }
+                let mut encoded = [0u8; 5];
+                utf8_encode(scalar, &mut encoded);
+                for byte in encoded {
+                    if byte == 0 {
+                        break;
+                    }
+                    *buffer.add(used) = byte;
+                    used += 1;
+                }
+                if scalar != b' ' as u32 {
+                    line_end = used;
+                }
+            }
+        }
+        xapi_ClipboardSetText(buffer as *const c_char, line_end as u64);
+        free(buffer as *mut c_void);
+    }
+}
+
+fn service_terminal_events() {
+    unsafe {
+        let mut redraw = false;
+        let overflow = EVENT_OVERFLOW.swap(false, Ordering::AcqRel);
+        loop {
+            let read = EVENT_READ.load(Ordering::Relaxed);
+            if read == EVENT_WRITE.load(Ordering::Acquire) {
+                break;
+            }
+            let event = TERMINAL_EVENTS[read];
+            EVENT_READ.store((read + 1) % 1024, Ordering::Release);
+            match event.kind {
+                MSG_PASTE => {
+                    let mut info = core::mem::MaybeUninit::<ClipInfo>::zeroed().assume_init();
+                    if xapi_GetPasteInfo(event.high, &mut info) == 0 {
+                        let bytes = info.entries[..info.count.min(8) as usize]
+                            .iter()
+                            .find(|format| format.format == 1)
+                            .map(|format| format.bytes)
+                            .unwrap_or(0);
+                        if bytes > 0 && bytes <= 1_048_576 {
+                            let buffer = malloc(bytes as usize);
+                            if !buffer.is_null() {
+                                if xapi_ReadPaste(event.high, 1, buffer, bytes) == bytes as i64 {
+                                    // Preserve the byte stream; never synthesize an extra Enter.
+                                    let mut done = 0usize;
+                                    while done < bytes as usize && G_PTY_MASTER >= 0 {
+                                        let result = write(
+                                            G_PTY_MASTER,
+                                            (buffer as *const u8).add(done) as *const c_void,
+                                            bytes as usize - done,
+                                        );
+                                        if result <= 0 {
+                                            break;
+                                        }
+                                        done += result as usize;
+                                    }
+                                }
+                                free(buffer);
+                            }
+                        }
+                    }
+                    xapi_FinishPaste(event.high, 0);
+                }
+                MSG_EDIT => {
+                    let mut info = core::mem::MaybeUninit::<ClipInfo>::zeroed().assume_init();
+                    if event.high == 1 && xapi_GetPasteInfo(event.low, &mut info) == 0 && info.window == G_WINDOW {
+                        copy_terminal_selection();
+                    }
+                    xapi_FinishPaste(event.low, 0);
+                }
+                MSG_LBUTTON_PRESS => {
+                    // MSG_LBUTTON_PRESS
+                    SELECT_ANCHOR = selection_position(event.high as i32, event.low as i32);
+                    SELECT_END = SELECT_ANCHOR;
+                    SELECT_DRAG = true;
+                    redraw = true;
+                }
+                MSG_MOVE if SELECT_DRAG => {
+                    SELECT_END = selection_position(event.high as i32, event.low as i32);
+                    redraw = true;
+                }
+                MSG_LBUTTONUP => {
+                    SELECT_DRAG = false;
+                }
+                _ => handle_terminal_input(event.kind, event.high, event.low),
+            }
+        }
+        if overflow || EVENT_OVERFLOW.swap(false, Ordering::AcqRel) {
+            G_CTRL_DOWN = false;
+            SELECT_DRAG = false;
+            SELECT_ANCHOR = -1;
+            SELECT_END = -1;
+            redraw = true;
+        }
+        if redraw && !G_VSCREEN.is_null() {
+            redraw_vterm_rect(VTermRect {
+                start_row: 0,
+                end_row: G_TERM_ROWS,
+                start_col: 0,
+                end_col: G_TERM_COLS,
+            });
+            xapi_RefreshWindow(G_WINDOW);
+        }
+    }
+}
+
+extern "C" fn busyterm_msg(type_: u64, h_data: u64, l_data: u64) {
+    if type_ == MSG_CHAR
+        || type_ == MSG_KEYDOWN
+        || type_ == MSG_KEYUP
+        || type_ == MSG_SPCHAR
+        || type_ == MSG_RESIZE
+        || type_ == MSG_PASTE
+        || type_ == MSG_EDIT
+        || type_ == MSG_LBUTTON_PRESS
+        || type_ == MSG_LBUTTONUP
+        || type_ == MSG_MOVE
+    {
+        queue_terminal_event(type_, h_data, l_data);
+    }
+}
+
+fn handle_terminal_input(type_: u64, h_data: u64, l_data: u64) {
+    unsafe {
+        if type_ == MSG_KEYDOWN || type_ == MSG_KEYUP {
+            if l_data == TERM_KEY_CTRL { G_CTRL_DOWN = type_ == MSG_KEYDOWN; }
+            return;
+        }
         if type_ == MSG_CHAR {
             let c = l_data as u8;
             if G_CTRL_DOWN {
                 if let Some(ctrl) = ctrl_char(c) {
                     let one = [ctrl];
                     send_child(one.as_ptr() as *const c_char, 1);
-                    G_CTRL_DOWN = false;
                     return;
                 }
             }
-            let one = [c];
-            send_child(one.as_ptr() as *const c_char, 1);
+            let bytes = l_data.to_le_bytes();
+            let count = if c < 0x80 { 1 } else if c >= 0xc2 && c <= 0xdf { 2 }
+                else if c >= 0xe0 && c <= 0xef { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 };
+            if count > 0 { send_child(bytes.as_ptr() as *const c_char, count); }
         } else if type_ == MSG_SPCHAR {
-            if l_data == TERM_KEY_CTRL {
-                G_CTRL_DOWN = true;
-                return;
-            }
-            if l_data == TERM_KEY_CTRL_RELEASE {
-                G_CTRL_DOWN = false;
-                return;
-            }
-            if l_data == TERM_KEY_SHIFT || l_data == TERM_KEY_ALT {
+            if l_data == TERM_KEY_CTRL || l_data == TERM_KEY_SHIFT || l_data == TERM_KEY_ALT {
                 return;
             }
             if l_data == b'\n' as u64 {
@@ -1163,7 +1441,7 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             let bash_error = errno;
             for i in 0..env_count(child_env) {
                 if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
-                    *child_env.add(i) = c"SHELL=/apps/busybox".as_ptr() as *mut c_char;
+                    *child_env.add(i) = c"SHELL=/apps/busybox/busybox".as_ptr() as *mut c_char;
                 }
             }
             let mut ash_argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
@@ -1173,7 +1451,7 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             let mut pos = 0usize;
             append_bytes(&mut message, &mut pos, b"busyterm: exec /usr/bin/bash failed, errno=");
             append_i32(&mut message, &mut pos, bash_error);
-            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox sh failed, errno=");
+            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox/busybox sh failed, errno=");
             append_i32(&mut message, &mut pos, busybox_error);
             append_bytes(&mut message, &mut pos, b"\n");
             write(2, message.as_ptr() as *const c_void, pos);
@@ -1251,6 +1529,7 @@ fn write_spawn_error() {
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int {
     unsafe {
         G_LANGUAGE = rust_i18n::read_language();
+        rust_text::init_mono_cell();
         let mut win = XWindow {
             width: BUSY_WIDTH as u32,
             height: BUSY_HEIGHT as u32,
@@ -1258,8 +1537,12 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
         xapi_CreateWindow(&raw mut G_WINDOW, &mut win);
-        xapi_SetIcon(G_WINDOW, c"/system/icon/terminal.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(G_WINDOW, c"/system/resources/icon/terminal.png".as_ptr() as *mut c_char);
         SetMsgPrcor(G_WINDOW, busyterm_msg);
+        xapi_ClipboardAttach(G_WINDOW, 2, 1);
+        let ime = XImeContext { size: core::mem::size_of::<XImeContext>() as u32, version: 1,
+            window: G_WINDOW, control: 1, flags: 1, reserved: 0, caret_x: 10, caret_y: 30 };
+        xapi_ImeSetContext(&ime);
         let (cols, rows) = calculate_terminal_geometry(BUSY_WIDTH, BUSY_HEIGHT);
         G_TERM_COLS = cols;
         G_TERM_ROWS = rows;
@@ -1274,6 +1557,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
 
         loop {
             service_pending_resize(false);
+            service_terminal_events();
             drain_pty_output();
             if G_CHILD_PID > 0 {
                 let mut status = 0;

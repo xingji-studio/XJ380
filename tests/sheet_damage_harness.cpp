@@ -1,0 +1,435 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <vector>
+#include <functional>
+#include <algorithm>
+
+struct SHEET_BUFFER { uint8_t r, g, b, a; };
+struct SHEET
+{
+    SHEET *front;
+    void *buffer;
+    uint32_t width, height, type;
+    int bx, by;
+    SHEET *next;
+};
+enum class PixelFormat { kRGBR, kBGRR };
+struct FrameBufferConfig { void *frame_buffer; uint32_t pixels_per_scan_line; PixelFormat pixel_format; };
+struct FoxLandPeek { SHEET_BUFFER *fl_peek_buffer; uint8_t *peek_sign; bool enabled; };
+struct SHEET_INFO
+{
+    SHEET *start;
+    void *temp_buffer;
+    uint32_t scrx, scry;
+    FoxLandPeek foxland;
+    FrameBufferConfig *fbc;
+    uint16_t sheet_num;
+};
+struct SheetDamageStats
+{
+    uint64_t queued_rects, merged_rects, flushed_rects, flushed_pixels, last_flush_ns, max_flush_ns;
+    uint8_t max_queue_depth;
+};
+struct spin_t { bool held; };
+#define SPIN_INIT {false}
+static unsigned spin_depth, allocations, injected_mutations;
+static bool fail_allocation, irq_enabled = true;
+static size_t manager_copy_bytes, maximum_manager_copy_bytes, copied_total;
+static unsigned copy_unlocks, free_calls;
+static std::function<void()> after_copy_unlock, deferred_window_writer;
+static unsigned lifetime_depth;
+class WindowLifetimeGuard
+{
+public:
+    WindowLifetimeGuard()
+    {
+        assert(!spin_depth && irq_enabled);
+        ++lifetime_depth;
+    }
+    ~WindowLifetimeGuard()
+    {
+        assert(!spin_depth && irq_enabled && lifetime_depth != 0);
+        if (--lifetime_depth == 0 && deferred_window_writer)
+        {
+            auto action = deferred_window_writer;
+            deferred_window_writer = {};
+            action();
+        }
+    }
+};
+static spin_t *manager_lock;
+static volatile uint64_t *generation;
+static bool SheetIsRefreshing, SheetIsCreating, allow_to_flush = true;
+static SHEET *ime_ct_sheet_img, *mouse_ct_sheet_img, *dock_ct_sheet, *permission_ct_sheet_img;
+static constexpr int FixedSheetType = 0;
+static std::vector<SHEET_BUFFER> framebuffer;
+struct PresentedRect { int x1, y1, x2, y2; };
+static std::vector<PresentedRect> presented;
+
+static void spin_lock(spin_t *lock)
+{
+    assert(!lock->held && spin_depth == 0 && irq_enabled);
+    irq_enabled = false;
+    manager_copy_bytes = 0;
+    lock->held = true;
+    ++spin_depth;
+}
+
+static void spin_unlock(spin_t *lock)
+{
+    assert(lock->held && spin_depth == 1);
+    lock->held = false;
+    --spin_depth;
+    irq_enabled = true;
+    if (lock == manager_lock && manager_copy_bytes != 0)
+    {
+        ++copy_unlocks;
+        if (after_copy_unlock)
+        {
+            auto action = after_copy_unlock;
+            after_copy_unlock = {};
+            action();
+        }
+    }
+    // Deterministically simulate geometry changing between measurement and capture.
+    if (lock == manager_lock && injected_mutations)
+    {
+        --injected_mutations;
+        ++*generation;
+    }
+}
+
+static void *test_malloc(size_t bytes)
+{
+    assert(spin_depth == 0);
+    if (fail_allocation) return nullptr;
+    ++allocations;
+    return std::malloc(bytes);
+}
+
+static void test_free(void *buffer)
+{
+    assert(spin_depth == 0 && irq_enabled);
+    ++free_calls;
+    std::free(buffer);
+}
+
+static void *test_memcpy(void *destination, const void *source, size_t bytes)
+{
+    if (manager_lock && manager_lock->held)
+    {
+        assert(spin_depth == 1 && !irq_enabled);
+        manager_copy_bytes += bytes;
+        copied_total += bytes;
+        maximum_manager_copy_bytes = std::max(maximum_manager_copy_bytes, manager_copy_bytes);
+        assert(manager_copy_bytes <= 64 * 1024);
+    }
+    return std::memcpy(destination, source, bytes);
+}
+
+static uint64_t nanoTime()
+{
+    static uint64_t now;
+    return now += 20000000;
+}
+
+static bool fbdev_ready() { return true; }
+static uint8_t *fbdev_kernel_framebuffer() { return reinterpret_cast<uint8_t *>(framebuffer.data()); }
+static bool is_valid_sheet_buffer(void *buffer) { return buffer != nullptr; }
+static void write_serial_string(const char *) { assert(spin_depth == 0); }
+static void graphics_animation_tick(uint64_t) { assert(spin_depth == 0); }
+static void graphics_highlight_tick(uint64_t) { assert(spin_depth == 0); }
+static void graphics_highlight_compose(SHEET_BUFFER *, int, int, int, int) { assert(spin_depth == 0 && lifetime_depth == 0); }
+static void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+    assert(spin_depth == 0 && lifetime_depth == 0);
+    presented.push_back({int(x1), int(y1), int(x2), int(y2)});
+}
+static void serial_redraw_screen_overlay_part(int, int, int, int) { assert(false); }
+static void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
+#define malloc test_malloc
+#define free test_free
+#define memcpy test_memcpy
+#include <sheet_damage_production.inc>
+#undef malloc
+#undef free
+#undef memcpy
+
+static SHEET *make_sheet(uint32_t width, uint32_t height, uint8_t value)
+{
+    auto *sheet = static_cast<SHEET *>(std::calloc(1, sizeof(SHEET)));
+    sheet->width = width;
+    sheet->height = height;
+    sheet->buffer = std::malloc(size_t(width) * height * sizeof(SHEET_BUFFER));
+    auto *buffer = static_cast<SHEET_BUFFER *>(sheet->buffer);
+    for (size_t index = 0; index < size_t(width) * height; ++index) buffer[index] = {value, value, value, 255};
+    return sheet;
+}
+
+static void test_chunked_snapshot_and_reclamation()
+{
+    constexpr uint32_t width = 1280, height = 768;
+    SHEET *first = make_sheet(width, height, 10);
+    SHEET *second = make_sheet(width, height, 20);
+    SHEET *third = make_sheet(width, height, 30);
+    first->next = second;
+    second->front = first;
+    second->next = third;
+    third->front = second;
+    SHEET_INFO manager = {first, nullptr, width, height, {}, nullptr, 2};
+    size_t count, bytes, captured;
+    uint64_t planned_generation;
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &planned_generation));
+    assert(count == 3 && bytes > 10 * 1024 * 1024);
+    std::vector<compose_entry> entries(count);
+    std::vector<SHEET_BUFFER> pixels(bytes / sizeof(SHEET_BUFFER));
+    size_t copy_before = copied_total;
+    unsigned unlocks_before = copy_unlocks;
+    assert(capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == count && copied_total - copy_before == bytes);
+    assert(copy_unlocks - unlocks_before >= (bytes + 65535) / 65536);
+    assert(maximum_manager_copy_bytes == 65536);
+    for (size_t index = 0; index < count; ++index)
+    {
+        assert(entries[index].buffer == pixels.data() + index * size_t(width) * height);
+        assert(entries[index].buffer[0].r == (index + 1) * 10);
+        assert(entries[index].buffer[size_t(width) * height - 1].r == (index + 1) * 10);
+    }
+
+    // A real delete frees the current source immediately between two chunks.
+    // The next chunk must reject the generation before traversing freed memory.
+    unsigned frees_before = free_calls;
+    after_copy_unlock = [&] { delete_sheet(&manager, first); };
+    assert(!capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 0 && manager.start == second && second->front == nullptr);
+    assert(free_calls == frees_before + 2 && manager.sheet_num == 1);
+    // Passing the detached identity again never dereferences or frees it.
+    delete_sheet(&manager, first);
+    assert(free_calls == frees_before + 2);
+
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &planned_generation));
+    assert(capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 2 && entries[0].buffer[0].r == 20 && entries[1].buffer[0].r == 30);
+
+    // A complete pixel commit without a geometry change also invalidates an
+    // in-progress capture. A successful retry contains only the new pixels.
+    after_copy_unlock = [&] {
+        lock_sheet_manager();
+        auto *buffer = static_cast<SHEET_BUFFER *>(second->buffer);
+        for (size_t index = 0; index < size_t(width) * height; ++index) buffer[index] = {44, 44, 44, 255};
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+    };
+    assert(!capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 0);
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &planned_generation));
+    assert(capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    assert(entries[0].buffer[0].r == 44 && entries[0].buffer[size_t(width) * height - 1].r == 44);
+
+    // Replacing the source buffer and freeing it is safe for the same reason.
+    after_copy_unlock = [&] {
+        void *replacement = std::calloc(size_t(width) * height, sizeof(SHEET_BUFFER));
+        lock_sheet_manager();
+        void *retired = second->buffer;
+        second->buffer = replacement;
+        second->width = width / 2;
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+        test_free(retired);
+    };
+    assert(!capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 0);
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &planned_generation));
+    assert(capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    assert(entries[0].width == width / 2 && entries[0].buffer[0].r == 0);
+
+    // List order changes cannot silently apply an old ordinal to another sheet.
+    after_copy_unlock = [&] {
+        lock_sheet_manager();
+        manager.start = third;
+        third->front = nullptr;
+        third->next = second;
+        second->front = third;
+        second->next = nullptr;
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+    };
+    assert(!capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 0);
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &planned_generation));
+    assert(capture_sheet_snapshot(&manager, 0, 0, width, height, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    assert(entries[0].buffer[0].r == 30 && entries[1].buffer[0].r == 0);
+    delete_sheet(&manager, second); // tail
+    delete_sheet(&manager, third);  // only remaining node
+    assert(manager.start == nullptr && manager.sheet_num == uint16_t(-1));
+
+    // One row can exceed the byte budget; it must be split horizontally too.
+    SHEET *wide = make_sheet(20000, 3, 77);
+    auto *wide_source = static_cast<SHEET_BUFFER *>(wide->buffer);
+    for (size_t index = 0; index < 60000; ++index)
+        wide_source[index] = {uint8_t(index % 251), uint8_t(index / 251), 55, 255};
+    manager = {wide, nullptr, 20000, 3, {}, nullptr, 0};
+    assert(calculate_sheet_snapshot_size(&manager, 5, 1, 19998, 3, &count, &bytes, &planned_generation));
+    entries.resize(count);
+    pixels.resize(bytes / sizeof(SHEET_BUFFER));
+    assert(capture_sheet_snapshot(&manager, 5, 1, 19998, 3, planned_generation,
+                                  entries.data(), count, pixels.data(), bytes, &captured));
+    for (size_t row = 0; row < 2; ++row)
+        for (size_t column = 0; column < 19993; ++column)
+        {
+            const auto &pixel = pixels[row * 19993 + column];
+            size_t source_index = (row + 1) * 20000 + column + 5;
+            assert(pixel.r == source_index % 251 && pixel.g == uint8_t(source_index / 251));
+        }
+
+    // A publication after the only/last chunk is caught by the final whole
+    // snapshot validation, even though no next chunk will acquire the lock.
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, 1, 1, &count, &bytes, &planned_generation));
+    after_copy_unlock = [] {
+        lock_sheet_manager();
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+    };
+    assert(!capture_sheet_snapshot(&manager, 0, 0, 1, 1, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes, &captured));
+    assert(captured == 0);
+    delete_sheet(&manager, wide);
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, 20000, 3, &count, &bytes, &planned_generation));
+    assert(count == 0 && bytes == 0);
+    assert(capture_sheet_snapshot(&manager, 0, 0, 20000, 3, planned_generation,
+                                  nullptr, 0, nullptr, 0, &captured) && captured == 0);
+
+    SHEET *small = make_sheet(4, 1, 9);
+    manager = {small, nullptr, 4, 1, {}, nullptr, 0};
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, 4, 1, &count, &bytes, &planned_generation));
+    size_t copied_before_capacity_failure = copied_total;
+    assert(!capture_sheet_snapshot(&manager, 0, 0, 4, 1, planned_generation,
+                                   entries.data(), count, pixels.data(), bytes - sizeof(SHEET_BUFFER), &captured));
+    assert(!captured && copied_total == copied_before_capacity_failure);
+    delete_sheet(&manager, small);
+
+    SHEET *left = make_sheet(1, 1, 1), *middle = make_sheet(1, 1, 2), *right = make_sheet(1, 1, 3);
+    left->next = middle;
+    middle->front = left;
+    middle->next = right;
+    right->front = middle;
+    manager = {left, nullptr, 1, 1, {}, nullptr, 2};
+    delete_sheet(&manager, middle);
+    assert(left->next == right && right->front == left && manager.sheet_num == 1);
+    delete_sheet(&manager, left);
+    delete_sheet(&manager, right);
+    assert(!manager.start && !spin_depth && irq_enabled && !SheetIsCreating);
+}
+
+int main()
+{
+    manager_lock = &g_sheet_manager_lock;
+    generation = &g_sheet_generation;
+    constexpr uint32_t width = 1280, height = 768;
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    std::vector<SHEET_BUFFER> source(width * height, {16, 32, 48, 255});
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config = {framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET sheet = {nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    SHEET_INFO manager = {&sheet, composition.data(), width, height, {}, &config, 0};
+
+    // Distant cursor and window damage must stay separate through presentation.
+    refresh_part_sheet(&manager, 8, 8, 24, 24);
+    refresh_part_sheet(&manager, 1256, 744, 1272, 760);
+    flush_sheet_damage_queue_now(&manager);
+    assert(presented.size() == 2 && g_sheet_damage_stats.flushed_pixels == 512);
+    assert(framebuffer[8 * width + 8].r == 16);
+    assert(framebuffer[744 * width + 1256].g == 32);
+    assert(framebuffer[400 * width + 500].r == 0xdd);
+    unsigned warm_allocations = allocations;
+    assert(warm_allocations == 2);
+    refresh_part_sheet(&manager, 8, 8, 24, 24);
+    flush_sheet_damage_queue_now(&manager);
+    assert(allocations == warm_allocations && presented.size() == 3);
+
+    // Intersecting thin rectangles must not expand into a large bounding box.
+    SheetDamageRect vertical = {100, 100, 101, 700}, horizontal = {100, 100, 1100, 101};
+    assert(!sheet_damage_should_merge(&vertical, &horizontal));
+    SheetDamageRect adjacent = {24, 8, 40, 24};
+    SheetDamageRect original = {8, 8, 24, 24};
+    assert(sheet_damage_should_merge(&original, &adjacent));
+
+    // A single intervening mutation is retried and publishes the fresh capture.
+    source[10 * width + 10] = {77, 88, 99, 255};
+    injected_mutations = 1;
+    refresh_part_sheet(&manager, 8, 8, 24, 24);
+    flush_sheet_damage_queue_now(&manager);
+    assert(framebuffer[10 * width + 10].r == 77 && presented.size() == 4);
+
+    // Repeated invalidation preserves both the previous frame and pending damage.
+    source[10 * width + 10] = {111, 112, 113, 255};
+    injected_mutations = 100;
+    refresh_part_sheet(&manager, 8, 8, 24, 24);
+    flush_sheet_damage_queue_now(&manager);
+    assert(framebuffer[10 * width + 10].r == 77 && presented.size() == 4);
+    assert(g_sheet_damage_queue.pending && !SheetIsRefreshing);
+    injected_mutations = 0;
+    flush_sheet_damage_queue_now(&manager);
+    assert(framebuffer[10 * width + 10].r == 111 && presented.size() == 5);
+    assert(!g_sheet_damage_queue.pending && allocations == warm_allocations);
+
+    // Allocation failure must retain pending damage and recover on the next frame.
+    fail_allocation = true;
+    refresh_part_sheet(&manager, 100, 100, 228, 228);
+    flush_sheet_damage_queue_now(&manager);
+    assert(presented.size() == 5 && g_sheet_damage_queue.pending);
+    assert(framebuffer[100 * width + 100].r == 0xdd);
+    fail_allocation = false;
+    flush_sheet_damage_queue_now(&manager);
+    assert(presented.size() == 6 && !g_sheet_damage_queue.pending);
+    assert(framebuffer[100 * width + 100].r == 16);
+    assert(spin_depth == 0 && !SheetIsRefreshing && !SheetIsCreating);
+    // A writer requests a new frame after every manager-lock chunk. The
+    // production capture's preemptible lifetime gate delays those commits,
+    // lets this frame finish, then permits the fresh pixels on the next frame.
+    unsigned writer_attempts = 0, committed_writes = 0;
+    std::function<void()> writer_attempt;
+    writer_attempt = [&] {
+        ++writer_attempts;
+        assert(lifetime_depth != 0 && !spin_depth && irq_enabled);
+        deferred_window_writer = [&] {
+            assert(!lifetime_depth && !spin_depth && irq_enabled);
+            lock_sheet_manager();
+            for (auto &pixel : source) pixel = {222, 223, 224, 255};
+            sheet_manager_note_mutation();
+            unlock_sheet_manager();
+            ++committed_writes;
+        };
+        after_copy_unlock = writer_attempt;
+    };
+    after_copy_unlock = writer_attempt;
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue_now(&manager);
+    after_copy_unlock = {};
+    assert(writer_attempts > 2 && committed_writes == 1 && !deferred_window_writer);
+    assert(presented.size() == 7 && !g_sheet_damage_queue.pending);
+    assert(framebuffer[400 * width + 500].r == 16 && source[400 * width + 500].r == 222);
+    assert(framebuffer[10 * width + 10].r == 111);
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue_now(&manager);
+    assert(presented.size() == 8 && framebuffer[400 * width + 500].r == 222);
+    assert(framebuffer[10 * width + 10].r == 222 && !g_sheet_damage_queue.pending);
+    assert(!lifetime_depth && irq_enabled);
+
+    test_chunked_snapshot_and_reclamation();
+    std::free(g_compose_entries);
+    std::free(g_compose_pixels);
+    std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");
+}

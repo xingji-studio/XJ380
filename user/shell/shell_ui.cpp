@@ -1,10 +1,12 @@
+#include <xtext_layout.h>
+#include <ime_utf8.h>
 #include "st_proto.h"
 #include "convert.h"
 #include "gh_sign.h"
 
-#define CALC_FONT_WIDTH(str) ((strlen(str) - 1) * 10)
-#define TERMINAL_CURSOR_WIDTH 8
-#define TERMINAL_CURSOR_HEIGHT 16
+#define CALC_FONT_WIDTH(str) (xtext_metrics(XTEXT_FONT_MONO, 10, str).advance_x)
+#define TERMINAL_CURSOR_WIDTH (xtext_mono_cell().width - 1)
+#define TERMINAL_CURSOR_HEIGHT (xtext_mono_cell().height - 1)
 #define TERMINAL_CURSOR_BLINK_MS 500
 
 char arrow_head[19][12] = {
@@ -30,11 +32,11 @@ char arrow_head[19][12] = {
 };
 
 /*
- __  __   _ _____  ___   ___     ___  ____  
- \ \/ /  | |___ / ( _ ) / _ \   / _ \/ ___| 
-  \  /_  | | |_ \ / _ \| | | | | | | \___ \ 
+ __  __   _ _____  ___   ___     ___  ____
+ \ \/ /  | |___ / ( _ ) / _ \   / _ \/ ___|
+  \  /_  | | |_ \ / _ \| | | | | | | \___ \
   /  \ |_| |___) | (_) | |_| | | |_| |___) |
- /_/\_\___/|____/ \___/ \___/   \___/|____/ 
+ /_/\_\___/|____/ \___/ \___/   \___/|____/
 
  */
 char info_logo[6][45] = {
@@ -68,6 +70,15 @@ void show_terminal_cursor(bool refresh)
     xapi_DrawRect(handle, cur_x, cur_y, cur_x + TERMINAL_CURSOR_WIDTH, cur_y + TERMINAL_CURSOR_HEIGHT,
                   TERMINAL_TEXT_COLOR, true);
     terminal_cursor_visible = true;
+    XImeContext ime = {};
+    ime.size = sizeof(ime);
+    ime.version = XIME_ABI_VERSION;
+    ime.window = handle;
+    ime.control = 1;
+    ime.flags = XIME_CONTEXT_ENABLED;
+    ime.caret_x = cur_x;
+    ime.caret_y = cur_y + xtext_mono_cell().height;
+    xapi_ImeSetContext(&ime);
 
     if (refresh) { xapi_RefreshWindow(handle); }
 }
@@ -109,12 +120,12 @@ void paint_arrow_sign(int sx, int sy)
     front_line_is_arrow = true;
     UserInfo current_user;
     xapi_GetCurrentUser(&current_user);
-    
-    xapi_DrawRect(handle, sx, sy, sx + CALC_FONT_WIDTH(current_path) + 13 + 2, sy + 18, 0x00a2e8ff, true);
+
+    xapi_DrawRect(handle, sx, sy, sx + CALC_FONT_WIDTH(current_path) + 13 + 2, sy + xtext_mono_cell().height - 1, 0x00a2e8ff, true);
     xapi_DrawRect(handle, sx + CALC_FONT_WIDTH(current_path) + 27 + 2, sy,
                   sx + CALC_FONT_WIDTH(current_path) + 27 + 2 +
                       CALC_FONT_WIDTH(user_type_convert_table[current_user.user_type]) + 13,
-                  sy + 18, 0xfff200ff, true);
+                  sy + xtext_mono_cell().height - 1, 0xfff200ff, true);
 
     for (int y = 0; y < 19; y++)
     {
@@ -152,12 +163,13 @@ void paint_arrow_sign(int sx, int sy)
         }
     }
 
-    xapi_DrawSWText(handle, sx + 5, sy + 2, current_path, 0xffffffff);
-    xapi_DrawSWText(handle, sx + CALC_FONT_WIDTH(current_path) + 34, sy + 2,
+    xtext_draw_mono_line(handle, sx + 5, sy, current_path, 0xffffffff);
+    xtext_draw_mono_line(handle, sx + CALC_FONT_WIDTH(current_path) + 34, sy,
                     user_type_convert_table[current_user.user_type], 0x000000ff);
 
     cur_x = sx + CALC_FONT_WIDTH(current_path) + 27 + CALC_FONT_WIDTH(user_type_convert_table[current_user.user_type]) + 29;
-    cur_y = sy + 4;
+    cur_x = 8 + ((cur_x - 8 + xtext_mono_cell().width - 1) / xtext_mono_cell().width) * xtext_mono_cell().width;
+    cur_y = sy;
 
     if (cur_y >= TML_Y - 32) scroll();
 
@@ -178,27 +190,26 @@ void clear_screen()
 void print_to_console(char *str)
 {
     hide_terminal_cursor(false);
-    xapi_DrawSWText(handle, *ab_x, *ab_y, str, TERMINAL_TEXT_COLOR);
+    xtext_draw_mono_line(handle, *ab_x, *ab_y, str, TERMINAL_TEXT_COLOR);
     newline();
 }
 
 void print_to_console_zh(char *str)
 {
     hide_terminal_cursor(false);
-    xapi_DrawSWText(handle, *ab_x, *ab_y, str, TERMINAL_TEXT_COLOR);
+    xtext_draw_mono_line(handle, *ab_x, *ab_y, str, TERMINAL_TEXT_COLOR);
     newline();
 }
 
 void putchar_at_cur(char *ch)
 {
-    if (p_chbuffer < 255)
+    size_t count = ime_utf8_scalar_bytes(ch, 4);
+    if (!count) return;
+    if (p_chbuffer + count >= sizeof(char_buffer)) flush_buffer();
+    if (p_chbuffer + count < sizeof(char_buffer))
     {
-        char_buffer[p_chbuffer++] = *ch;
-    }
-    else
-    {
-        flush_buffer();
-        if (p_chbuffer < 255) { char_buffer[p_chbuffer++] = *ch; }
+        memcpy(char_buffer + p_chbuffer, ch, count);
+        p_chbuffer += count; char_buffer[p_chbuffer] = 0;
     }
 }
 
@@ -206,7 +217,7 @@ void newline()
 {
     hide_terminal_cursor(false);
     cur_x                = 8;
-    cur_y               += front_line_is_arrow ? 20 : 16;
+    cur_y               += xtext_mono_cell().height;
     front_line_is_arrow  = false;
     if (cur_y >= TML_Y - 32) scroll();
 }
@@ -214,18 +225,21 @@ void newline()
 void backspace()
 {
     if (p_inbuf == 0) return;
+    int previous = (int)ime_utf8_previous(input_buf, p_inbuf);
+    int width = (p_inbuf - previous > 1 ? 2 : 1) * xtext_mono_cell().width;
     hide_terminal_cursor(false);
-    if (cur_x != 8) { cur_x -= 9; }
+    if (cur_x != 8) { cur_x -= width; }
     else
     {
         cur_x  = TML_X - 17;
-        cur_y -= 16;
+        cur_y -= xtext_mono_cell().height;
     }
-    xapi_DrawRect(handle, cur_x, cur_y, cur_x + 9, cur_y + 16, BACKGROUND_COLOR, true);
+    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + xtext_mono_cell().height - 1, BACKGROUND_COLOR, true);
     reset_terminal_cursor_blink();
     show_terminal_cursor(false);
     xapi_RefreshWindow(handle);
-    p_inbuf--;
+    p_inbuf = previous;
+    input_buf[p_inbuf] = 0;
 }
 
 void flush_buffer()
@@ -240,17 +254,12 @@ void flush_buffer()
         char_buffer[p_chbuffer] = '\0';
         char temp[256];
         strcpy(temp, char_buffer);
-        int temp_pchb = p_chbuffer;
-
-        hide_terminal_cursor(false);
-        if (cur_x + temp_pchb * 9 >= TML_X - 8) { newline(); }
-
         p_chbuffer = 0;
-        xapi_DrawSWText(handle, cur_x, cur_y, temp, TERMINAL_TEXT_COLOR);
-
-        strcpy(&input_buf[p_inbuf], char_buffer);
-        p_inbuf += strlen(char_buffer);
-        cur_x += temp_pchb * 9;
+        size_t count = strlen(temp);
+        if (p_inbuf + count >= sizeof(input_buf)) return;
+        memcpy(input_buf + p_inbuf, temp, count + 1);
+        p_inbuf += count;
+        ptt_console_sp(temp);
         reset_terminal_cursor_blink();
         show_terminal_cursor(false);
         xapi_RefreshWindow(handle);
@@ -263,6 +272,6 @@ void scroll()
     XCOLOR winbuf[TML_X * TML_Y];
     xapi_ReadBuffer(handle, 0, 0, TML_X, TML_Y, winbuf);
     xapi_DrawRect(handle, 0, 0, TML_X - 1, TML_Y - 1, BACKGROUND_COLOR, true);
-    xapi_WriteBuffer(handle, 0, 0, TML_X, TML_Y - 16, winbuf + TML_X * 16);
-    cur_y -= 16;
+    xapi_WriteBuffer(handle, 0, 0, TML_X, TML_Y - xtext_mono_cell().height, winbuf + TML_X * xtext_mono_cell().height);
+    cur_y -= xtext_mono_cell().height;
 }

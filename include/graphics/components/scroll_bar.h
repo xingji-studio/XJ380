@@ -44,3 +44,5 @@ void process_scroll_bar_mouse_up_event();
 void process_scroll_bar_click_event(SHEET *current_sht, int x, int y);
 void put_scroll_bar_theme(WINDOWLS *windowls, int x, int y, int length, int thumb_length, int CRLid,
                           ScrollBarDirection direction);
+void draw_scroll_bar(scroll_bar_regt_p bar);
+scroll_bar_regt *replace_paint_scroll_bars(SHEET *sheet, scroll_bar_regt *replacement);

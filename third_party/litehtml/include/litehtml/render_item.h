@@ -27,6 +27,7 @@ namespace litehtml
         margins						                m_borders;
         position					                m_pos;
         bool                                        m_skip;
+        pointF                                      m_positioned_translation;
         std::vector<std::shared_ptr<render_item>>   m_positioned;
     	std::shared_ptr<scroll_view>				m_scroll_view;
 
@@ -402,6 +403,8 @@ namespace litehtml
                    m_element->css().get_float() == float_none &&
                    m_margins.top >= 0 &&
 				   !is_flex_item() &&
+                   !is_grid_item() &&
+                   css().get_display() != display_grid && css().get_display() != display_inline_grid &&
                    !is_root() &&
                    !is_one_of(css().get_overflow(), overflow_hidden, overflow_scroll, overflow_auto);
         }
@@ -413,6 +416,8 @@ namespace litehtml
                    m_element->in_normal_flow() &&
                    m_element->css().get_float() == float_none &&
                    m_margins.bottom >= 0 &&
+                   !is_grid_item() &&
+                   css().get_display() != display_grid && css().get_display() != display_inline_grid &&
                    !is_root() &&
                    !is_one_of(css().get_overflow(), overflow_hidden, overflow_scroll, overflow_auto);
         }
@@ -431,6 +436,13 @@ namespace litehtml
 			}
 			return false;
 		}
+
+        bool is_grid_item() const
+        {
+            const auto par = parent();
+            return par && (par->css().get_display() == display_grid ||
+                           par->css().get_display() == display_inline_grid) && src_el()->in_normal_flow();
+        }
 
 		pixel_t render(pixel_t x, pixel_t y, const containing_block_context& containing_block_size, formatting_context* fmt_ctx, bool second_pass = false);
         void apply_relative_shift(const containing_block_context &containing_block_size);

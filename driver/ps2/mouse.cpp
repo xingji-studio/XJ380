@@ -1,3 +1,6 @@
+#include <graphics/permissions.h>
+#include <graphics/animation.h>
+#include <graphics/ime.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -21,10 +24,12 @@
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <ttf.h>
+#include <graphics/text_layout.h>
 #include <efi/boot.h>
 #include <dlinker.h>
 #include <power.h>
 #include <cpu/lock.h>
+#include <graphics/clipboard.h>
 
 mouse_dec ms_dec;
 int       mouse_x = 0;
@@ -67,7 +72,8 @@ enum WindowResizeEdge
     WindowResizeBottom = 8,
 };
 
-static const int WINDOW_RESIZE_HOTZONE = 10;
+static const int WINDOW_RESIZE_HOTZONE = 7;
+static const int WINDOW_TOP_RESIZE_INSET = 4;
 static const int WINDOW_SNAP_HOTZONE = 8;
 static const int WINDOW_DRAG_THRESHOLD = 6;
 static const int WINDOW_SNAP_PREVIEW_INSET = 8;
@@ -445,7 +451,8 @@ static uint8_t get_window_resize_edges(WINDOWLS *window, int x, int y)
     if (x <= right + WINDOW_RESIZE_HOTZONE &&
         (x >= right - WINDOW_RESIZE_HOTZONE || (x >= right - 12 && y >= content_top && y <= content_bottom)))
         edges |= WindowResizeRight;
-    if (y >= top - WINDOW_RESIZE_HOTZONE && y <= top + WINDOW_RESIZE_HOTZONE) edges |= WindowResizeTop;
+    // Leave most of the title bar available for dragging the window.
+    if (y >= top - WINDOW_RESIZE_HOTZONE && y <= top + WINDOW_TOP_RESIZE_INSET) edges |= WindowResizeTop;
     if (y <= bottom + WINDOW_RESIZE_HOTZONE && y >= bottom - 20) edges |= WindowResizeBottom;
 
     return edges;
@@ -912,13 +919,10 @@ static void draw_dock_window_menu(WINDOWLSP window, int x, int y)
     draw_rect(sht_img, dock_ct_sheet, x, y, x, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
     draw_rect(sht_img, dock_ct_sheet, x + menu_w - 1, y, x + menu_w - 1, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
 
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"还原", BLACK, x + 12, y + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"最小化", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"最大化", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT * 2 + 6, 10);
-    print_box_ttf(sht_img, dock_ct_sheet, (char *)"关闭", BLACK, x + 12,
-                  y + DOCK_WINDOW_MENU_ITEM_HEIGHT * 3 + 6, 10);
+    const char *labels[] = {"还原", "最小化", "最大化", "关闭"};
+    for (unsigned i = 0; i < DOCK_WINDOW_MENU_ITEM_COUNT; ++i)
+        text_draw_in_rect(dock_ct_sheet, labels[i], BLACK, x + 12, y + DOCK_WINDOW_MENU_ITEM_HEIGHT * i,
+                          menu_w - 24, DOCK_WINDOW_MENU_ITEM_HEIGHT, 10);
 
     refresh_part_sheet_deferred_or_now(sht_img, x, y, x + menu_w, y + menu_h);
 }
@@ -1013,7 +1017,7 @@ static void process_left_button_down(int x, int y)
 {
     if (!ms_dec.left)
     {
-        WINDOWLS *launcher_window = find_window_by_exe_path(xwmii, "/apps/system/launcher.elf");
+        WINDOWLS *launcher_window = find_window_by_exe_path(xwmii, "/apps/system/launcher/launcher.elf");
         if (launcher_window != NULL && launcher_window->w_sheet != NULL &&
             !is_point_in_window(launcher_window, x, y))
         {
@@ -1048,6 +1052,8 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
 static void process_left_button_press(int x, int y)
 {
     process_left_button_down(x, y);
+    graphics_clipboard_pointer(0, x, y);
+    ms_dec.left_press_window = NULL;
 
     g_desktop_left_pressed = desktop_mouse_area_at(x, y);
     g_desktop_left_dragged = false;
@@ -1061,14 +1067,19 @@ static void process_left_button_press(int x, int y)
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
     if (current_window != NULL && current_window->w_sheet != NULL)
     {
-        send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y);
-        process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
-                                            y - current_window->w_sheet->by);
+        if (send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y))
+            ms_dec.left_press_window = current_window;
+        window_lifetime_lock();
+        if (window_contains(xwmii, current_window))
+            process_scroll_bar_mouse_down_event(current_window->w_sheet, x - current_window->w_sheet->bx,
+                                                y - current_window->w_sheet->by);
+        window_lifetime_unlock();
     }
 }
 
 static void process_right_button_press(int x, int y)
 {
+    if (graphics_ime_hit(x, y)) return;
     if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
     ms_dec.right = true;
 
@@ -1156,6 +1167,22 @@ static void process_window_resize_drag()
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 
+// Release is an edge, not a click: deliver it to the pressed window even when
+// the pointer left its client area. MSG_LBUTTON keeps its existing hit-tested
+// click behavior. Keep the press owner across focus changes; delete_window
+// clears it before freeing a window, just like the existing release owner.
+static void send_window_left_release(int x, int y)
+{
+    graphics_clipboard_pointer(2, x, y);
+    WINDOWLSP window = ms_dec.left_press_window;
+    ms_dec.left_press_window = NULL;
+    if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL) return;
+    int origin_x = window->w_sheet->bx + (window->type == XWIN_NORMAL ? 12 : 0);
+    int origin_y = window->w_sheet->by + (window->type == XWIN_NORMAL ? 27 : 0);
+    do_message(MSG_LBUTTONUP, (uint64_t)(int64_t)(x - origin_x), (uint64_t)(int64_t)(y - origin_y),
+               window->WinMPf, window->w_task);
+}
+
 void process_mouse_button()
 {
     if (sht_img == NULL) return;
@@ -1165,8 +1192,12 @@ void process_mouse_button()
     tby = get_mouse_y();
     uint8_t pending_down = __atomic_exchange_n(&ms_dec.pending_btn_down, 0, __ATOMIC_ACQ_REL);
     uint8_t pending_up = __atomic_exchange_n(&ms_dec.pending_btn_up, 0, __ATOMIC_ACQ_REL);
+    if ((pending_up & 1) && ms_dec.left) send_window_left_release(tbx, tby);
+    if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
+    if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
     bool button_changed = pending_down != 0 || pending_up != 0 || ms_dec.btn != ms_dec.last_btn;
     bool mouse_moved = tbx != ms_dec.last_mouse_x || tby != ms_dec.last_mouse_y;
+    if (mouse_moved && ms_dec.left) graphics_clipboard_pointer(1, tbx, tby);
     bool left_down_after_up = (pending_down & 0x01) && (pending_up & 0x01) && (ms_dec.btn & 0x01);
     bool right_down_after_up = (pending_down & 0x02) && (pending_up & 0x02) && (ms_dec.btn & 0x02);
     bool center_down_after_up = (pending_down & 0x04) && (pending_up & 0x04) && (ms_dec.btn & 0x04);
@@ -1264,12 +1295,17 @@ void process_mouse_button()
                                current_window->w_task);
                 }
 
-                process_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                             tby - current_window->w_sheet->by);
-                process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                               tby - current_window->w_sheet->by);
-                process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                window_lifetime_lock();
+                if (window_contains(xwmii, current_window))
+                {
+                    process_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                                         tby - current_window->w_sheet->by);
+                    process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
                                                    tby - current_window->w_sheet->by);
+                    process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
+                                                       tby - current_window->w_sheet->by);
+                }
+                window_lifetime_unlock();
             }
             if (current_window->type == XWIN_NORMAL &&
                 tbx > current_window->w_sheet->bx + current_window->w_sheet->width - 12 - 21 &&
@@ -1327,7 +1363,9 @@ void process_mouse_button()
         ms_dec.left_release_pending = !was_resizing && !window_release_consumed;
 
         ms_dec.left          = false;
+        window_lifetime_lock();
         process_scroll_bar_mouse_up_event();
+        window_lifetime_unlock();
         ms_dec.win_move_lock = false;
         ms_dec.win_resize_lock = false;
         ms_dec.win_move_dragged = false;
@@ -1414,7 +1452,9 @@ void process_mouse_button()
                 g_desktop_left_dragged = true;
             send_desktop_mouse_message(MSG_MOVE, tbx, tby);
         }
+        window_lifetime_lock();
         process_scroll_bar_drag_event(tbx, tby);
+        window_lifetime_unlock();
     }
 
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
@@ -1463,13 +1503,7 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
     send_eoi();
     uint8_t data = inb(PS2_DATA_PORT);
-    int old_x = mouse_x;
-    int old_y = mouse_y;
     bool packet_complete = mousedecode(data);
-    if (packet_complete)
-    {
-        ms_dec.need_flush = true;
-    }
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380MouseInterruptInfo event = {};
     event.regs = regs_ptr;
@@ -1477,10 +1511,11 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
     event.source = OPENXJ380_INPUT_SOURCE_PS2;
     event.packet_byte = data;
     event.packet_complete = packet_complete ? 1 : 0;
-    event.buttons = (uint8_t)(ms_dec.btn & 0x07);
-    event.delta_x = (int16_t)(mouse_x - old_x);
-    event.delta_y = (int16_t)(mouse_y - old_y);
-    event.wheel = packet_complete ? (int16_t)ms_dec.scroll : 0;
+    event.buttons = ms_dec.buf[0] & 0x07;
+    event.delta_x = packet_complete ? (int16_t)ms_dec.x : 0;
+    event.delta_y = packet_complete ? (int16_t)ms_dec.y : 0;
+    event.wheel = packet_complete && (type == OnlyScroll || type == FiveButton) ?
+                      (int16_t)-(int8_t)ms_dec.buf[3] : 0;
     event.x = mouse_x;
     event.y = mouse_y;
     OpenXJ380Socket_MouseInterrupte(&event);
@@ -1499,6 +1534,7 @@ void process_mouse_info()
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
+    if (graphics_permissions_mouse()) return;
     process_mouse_button();
 
     if (ms_dec.left_release_pending)
@@ -1641,6 +1677,7 @@ void process_mouse_info()
                 }
                 else
                 {
+                    graphics_animation_cancel_position(ms_dec.sht_now);
                     ms_dec.win_x_offset = mouse_x - ms_dec.sht_now->bx;
                     ms_dec.win_y_offset = mouse_y - ms_dec.sht_now->by;
                     ms_dec.move_start_mouse_x = mouse_x;
@@ -1724,15 +1761,12 @@ bool mousedecode(uint8_t data)
     {
         ms_dec.buf[2] = data;
         ms_dec.phase  = 1;
-        mouse_update_button_source(&g_ps2_mouse_buttons, ms_dec.buf[0] & 0x07);
         ms_dec.x      = ms_dec.buf[1];
         ms_dec.y      = ms_dec.buf[2];
 
         if ((ms_dec.buf[0] & 0x10) != 0) ms_dec.x |= 0xffffff00;
         if ((ms_dec.buf[0] & 0x20) != 0) ms_dec.y |= 0xffffff00;
         ms_dec.y = -ms_dec.y;
-        ms_dec.x = mouse_scale_delta(ms_dec.x, &g_mouse_scale_remainder_x);
-        ms_dec.y = mouse_scale_delta(ms_dec.y, &g_mouse_scale_remainder_y);
         if (type == OnlyScroll || type == FiveButton)
         {
             ms_dec.phase = 4;
@@ -1740,12 +1774,8 @@ bool mousedecode(uint8_t data)
         }
         else
         {
-            mouse_x += ms_dec.x;
-            mouse_y += ms_dec.y;
-            if (mouse_x < 0) mouse_x = 0;
-            if (mouse_y < 0) mouse_y = 0;
-            if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
-            if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
+            graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0, 0,
+                                         (uint64_t)ms_dec.sht_now);
             return true;
         }
     }
@@ -1756,14 +1786,8 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
-        ms_dec.scroll = mouse_transform_wheel_delta(-wheel_delta);
-        // 更新鼠标位置
-        mouse_x += ms_dec.x;
-        mouse_y += ms_dec.y;
-        if (mouse_x < 0) mouse_x = 0;
-        if (mouse_y < 0) mouse_y = 0;
-        if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
-        if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
+        graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -wheel_delta, 0,
+                                     (uint64_t)ms_dec.sht_now);
         return true;
     }
     return false;
@@ -1833,22 +1857,41 @@ int get_mouse_scroll()
 
 extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
-    dx = mouse_scale_delta(dx, &g_mouse_scale_remainder_x);
-    dy = mouse_scale_delta(dy, &g_mouse_scale_remainder_y);
-    mouse_update_button_source(&g_usb_mouse_buttons, buttons);
-    ms_dec.x   = dx;
-    ms_dec.y   = dy;
-    ms_dec.scroll += mouse_transform_wheel_delta(wheel);
+    graphics_input_publish_mouse(dx, dy, buttons, wheel, 1, (uint64_t)ms_dec.sht_now);
+}
 
+// Only the graphics worker mutates the GUI pointer state. IRQs publish complete
+// reports, so a later position or button edge cannot overwrite an earlier click.
+void mouse_apply_input(const GraphicsRawInput &event)
+{
+    if (event.kind == GraphicsRawInputKind::Resync)
+    {
+        g_ps2_mouse_buttons = event.source_buttons[0];
+        g_usb_mouse_buttons = event.source_buttons[1];
+        ms_dec.btn = g_ps2_mouse_buttons | g_usb_mouse_buttons;
+        ms_dec.last_btn = ms_dec.btn;
+        ms_dec.pending_btn_down = ms_dec.pending_btn_up = 0;
+        ms_dec.left = ms_dec.right = ms_dec.center = false;
+        ms_dec.left_release_pending = false;
+        ms_dec.left_press_window = ms_dec.left_release_window = NULL;
+        ms_dec.win_move_lock = ms_dec.win_resize_lock = false;
+        ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
+        ms_dec.scroll = 0;
+        hide_snap_preview();
+        return;
+    }
+    int dx = mouse_scale_delta(event.dx, &g_mouse_scale_remainder_x);
+    int dy = mouse_scale_delta(event.dy, &g_mouse_scale_remainder_y);
+    mouse_update_button_source(event.source == 0 ? &g_ps2_mouse_buttons : &g_usb_mouse_buttons, event.buttons);
+    ms_dec.scroll += mouse_transform_wheel_delta(event.wheel);
     mouse_x += dx;
     mouse_y += dy;
-
     if (mouse_x < 0) mouse_x = 0;
     if (mouse_y < 0) mouse_y = 0;
     if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
     if (mouse_y > get_ver() - 1) mouse_y = get_ver() - 1;
-
     ms_dec.need_flush = true;
+    process_mouse_info();
 }
 
 extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms)
@@ -2091,6 +2134,7 @@ void mouse_init()
     ms_dec.left_release_pending = false;
     ms_dec.left          = false;
     ms_dec.left_release_window  = NULL;
+    ms_dec.left_press_window = NULL;
     ms_dec.right         = false;
     ms_dec.center        = false;
     ms_dec.scroll        = 0;

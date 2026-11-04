@@ -1,3 +1,12 @@
+#include <net/xnet_provider.h>
+#include <user/permissions.h>
+#include <mm/uaccess.h>
+#include <screen_capture.h>
+#include <xtext.h>
+#include <input_method.h>
+#include <highlight_notice.h>
+#include "../include/xanimation.h"
+#include "../include/xpaint.h"
 #include "../OpenXJ380/kernel/build_settings.h"
 #include <cpu/fsgsbase.h>
 #include <cpu/msr.h>
@@ -18,7 +27,11 @@
 #include <rtc.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
+#include <syscall/file_io_scope.h>
 #include <task/poll.h>
+#include <clipboard.h>
+#include <audio.h>
+#include "graphics_syscall_scope.h"
 
 extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
                                    uint64_t out_path, uint64_t out_size);
@@ -87,6 +100,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_UNAME: return "uname";
     case SYS_FCNTL: return "fcntl";
     case SYS_FLOCK: return "flock";
+    case SYS_UMOUNT2: return "umount2";
     case SYS_SYNC: return "sync";
     case SYS_FSYNC: return "fsync";
     case SYS_FDATASYNC: return "fdatasync";
@@ -151,7 +165,18 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_PRCTL: return "prctl";
     case SYS_ARCH_PRCTL: return "arch_prctl";
     case SYS_CHROOT: return "chroot";
+    case SYS_SETXATTR: return "setxattr";
+    case SYS_LSETXATTR: return "lsetxattr";
+    case SYS_FSETXATTR: return "fsetxattr";
+    case SYS_GETXATTR: return "getxattr";
+    case SYS_LGETXATTR: return "lgetxattr";
+    case SYS_FGETXATTR: return "fgetxattr";
+    case SYS_LISTXATTR: return "listxattr";
+    case SYS_LLISTXATTR: return "llistxattr";
     case SYS_FLISTXATTR: return "flistxattr";
+    case SYS_REMOVEXATTR: return "removexattr";
+    case SYS_LREMOVEXATTR: return "lremovexattr";
+    case SYS_FREMOVEXATTR: return "fremovexattr";
     case SYS_SET_TID_ADDRESS: return "set_tid_address";
     case SYS_FADVISE64: return "fadvise64";
     case SYS_COPY_FILE_RANGE: return "copy_file_range";
@@ -219,6 +244,12 @@ void init_syscall()
     wrmsr(MSR_EFER, efer);
 }
 
+static bool dispatch_preemptible_graphics(uint64_t number, X64_REGS *regs)
+{
+    GraphicsSyscallScope scope;
+    return OpenXJ380Socket_DispatchSyscall(number, regs);
+}
+
 // regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9
 extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 {
@@ -239,6 +270,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     }
 
     uint64_t syscall_number = regs->rax;
+    FileIoSyscallScope file_io(syscall_number);
     bool trace_grep = debug_trace_grep_task();
     if (trace_grep)
     {
@@ -254,7 +286,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                          regs->rip);
     }
 
-    switch (syscall_number)
+    if ((syscall_number == SXAH_SET_INPUT_SETTINGS || syscall_number == SXAH_SET_MOUSE_WHEEL_REVERSE ||
+         syscall_number == XAPI_POWER_ACTION || syscall_number == XAPI_FLUSH_TIME) &&
+        !permissions_have(XPERM_CS))
+    {
+        regs->rax = (uint64_t)-EACCES;
+    }
+    else switch (syscall_number)
     {
 
     case SYS_WRITE: regs->rax = (uint64_t)sys_write(regs->rdi, (uint8_t *)regs->rsi, regs->rdx, 0, 0, 0, regs); break;
@@ -352,6 +390,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_FCNTL: regs->rax = (uint64_t)sys_fcntl(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_FLOCK: regs->rax = (uint64_t)sys_flock(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
+    case SYS_UMOUNT2: regs->rax = (uint64_t)sys_umount2(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_SYNC: regs->rax = (uint64_t)sys_sync(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_FSYNC: regs->rax = (uint64_t)sys_fsync(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_FDATASYNC: regs->rax = (uint64_t)sys_fdatasync(regs->rdi, 0, 0, 0, 0, 0, regs); break;
@@ -428,8 +467,41 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_GETPID: regs->rax = get_current_task()->parent_group->pid; break;
     case SYS_GETTID: regs->rax = get_current_task()->tid; break;
     case SYS_TIME: regs->rax = (uint64_t)sys_time((int64_t *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
+    case SYS_SETXATTR:
+        regs->rax = sys_setxattr((const char *)regs->rdi, (const char *)regs->rsi, (const void *)regs->rdx, regs->r10, (int)regs->r8, 0, regs);
+        break;
+    case SYS_LSETXATTR:
+        regs->rax = sys_lsetxattr((const char *)regs->rdi, (const char *)regs->rsi, (const void *)regs->rdx, regs->r10, (int)regs->r8, 0, regs);
+        break;
+    case SYS_FSETXATTR:
+        regs->rax = sys_fsetxattr((int)regs->rdi, (const char *)regs->rsi, (const void *)regs->rdx, regs->r10, (int)regs->r8, 0, regs);
+        break;
+    case SYS_GETXATTR:
+        regs->rax = sys_getxattr((const char *)regs->rdi, (const char *)regs->rsi, (void *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
+    case SYS_LGETXATTR:
+        regs->rax = sys_lgetxattr((const char *)regs->rdi, (const char *)regs->rsi, (void *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
+    case SYS_FGETXATTR:
+        regs->rax = sys_fgetxattr((int)regs->rdi, (const char *)regs->rsi, (void *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
+    case SYS_LISTXATTR:
+        regs->rax = sys_listxattr((const char *)regs->rdi, (char *)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_LLISTXATTR:
+        regs->rax = sys_llistxattr((const char *)regs->rdi, (char *)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
     case SYS_FLISTXATTR:
-        regs->rax = (uint64_t)sys_flistxattr(regs->rdi, (char *)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        regs->rax = sys_flistxattr((int)regs->rdi, (char *)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_REMOVEXATTR:
+        regs->rax = sys_removexattr((const char *)regs->rdi, (const char *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_LREMOVEXATTR:
+        regs->rax = sys_lremovexattr((const char *)regs->rdi, (const char *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_FREMOVEXATTR:
+        regs->rax = sys_fremovexattr((int)regs->rdi, (const char *)regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_GETTIMEOFDAY:
         regs->rax = (uint64_t)sys_gettimeofday((struct timeval *)regs->rdi, (void *)regs->rsi, 0, 0, 0, 0, regs);
@@ -626,6 +698,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 
 
     /* XJ380API XAPI Edition */
+    case XAPI_NET:
+        regs->rax = (uint64_t)xnet_syscall(regs->rdi);
+        break;
     case XAPI_OUTPUT: do_xapi_Output((char *)regs->rdi); break;
     case XAPI_INPUT:
         regs->rax = (uint64_t)do_xapi_Input((char *)regs->rdi, 1024, 0);
@@ -654,23 +729,63 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_EXECVE:
         regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
         break;
+    case XAPI_AUDIO:
+        regs->rax = (uint64_t)audio_syscall(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
+    case XAPI_CLIPBOARD:
+        regs->rax = (uint64_t)clipboard_syscall(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
+    case XAPI_CLIPBOARD_GUI:
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
+    case XAPI_HIGHLIGHT_NOTICE:
+        regs->rax = (uint64_t)highlight_notice_post_user(regs->rdi, regs->rsi);
+        break;
     case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
+    case XAPI_TEXT_LAYOUT:
     case XAPI_DRAW_RECT_FILL: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L: case XAPI_DRAW_TEXT_SW:
     case XAPI_DRAW_BMP: case XAPI_DRAW_PNG: case XAPI_DRAW_PICTURE: case XAPI_LOAD_PICTURE:
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR: case XAPI_READBUFFER:
     case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA: case XAPI_CAPTURE_SCREEN:
-    case XAPI_REFRESH_WINDOW:
+    case XAPI_REFRESH_WINDOW: case XAPI_WINDOW_PAINT:
+    case XAPI_ANIMATION_START: case XAPI_ANIMATION_CONTROL:
+    case XAPI_ANIMATION_QUERY: case XAPI_ANIMATION_RELEASE:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
-        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
+    case XAPI_IME_REGISTER: case XAPI_IME_ENUM: case XAPI_IME_GET_STATE:
+    case XAPI_IME_SET_ACTIVE: case XAPI_IME_UNREGISTER: case XAPI_IME_ATTACH:
+    case XAPI_IME_GET_EVENT: case XAPI_IME_REPLY_EVENT: case XAPI_IME_UPDATE_UI: case XAPI_IME_SET_MODE: case XAPI_IME_USER_DATA:
+        regs->rax = (uint64_t)ime_syscall(syscall_number, regs->rdi); break;
+    case XAPI_IME_SET_CONTEXT:
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
+    case XAPI_SET_SECRET:
+        regs->rax = (uint64_t)screen_capture_set_secret();
         break;
     case XAPI_GET_VERSION: do_xapi_GetSystemVersion(regs->rdi); break;
     case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;
+    case XAPI_LIFT_PERMISSIONS:
+        regs->rax = (uint64_t)(int64_t)(regs->rdi > XUT_Custom ? -EINVAL : permissions_lift((UserType)regs->rdi));
+        break;
+    case XAPI_GET_CURRENT_PERMISSIONS:
+    {
+        UserPermisson value = user_permissions_from_mask(permissions_current_mask());
+        tcb_t caller = get_current_task();
+        regs->rax = caller && caller->parent_group &&
+            copy_to_user_pagedir(caller->parent_group->pagedir, (void *)regs->rdi, &value, sizeof(value)) ?
+                0 : (uint64_t)-EFAULT;
+        break;
+    }
+    case XAPI_REQUEST_PERMISSIONS:
+        regs->rax = (uint64_t)(int64_t)(regs->rdi > XPERM_ALL ? -EINVAL : permissions_request(regs->rdi));
+        break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
@@ -680,11 +795,27 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_BROKEN:
     case XAPI_NOTIFY_SEND:
     case XAPI_NOTIFY_SET_PROCOR:
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        break;
     case XAPI_POWER_ACTION:
         if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
-    case XAPI_RUN: do_xapi_Run((char *)regs->rdi); break;
-    case XAPI_RUN_ARGS: regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi); break;
+    case XAPI_RUN:
+    case XAPI_RUN_ARGS:
+    case XAPI_SPAWN_INHERITED:
+    {
+        // The loader writes through the target page directory's physical
+        // mappings, so a preemption always resumes in the caller's CR3.
+        GraphicsSyscallScope scope;
+        if (syscall_number == XAPI_RUN) do_xapi_Run((char *)regs->rdi);
+        else if (syscall_number == XAPI_RUN_ARGS)
+            regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi);
+        else regs->rax = do_xapi_SpawnInherited((char *)regs->rdi, (char **)regs->rsi);
+        break;
+    }
+    case XAPI_QUERY_FILE_ACCESS: regs->rax = do_xapi_QueryFileAccess(regs->rdi, regs->rsi); break;
+    case XAPI_REQUEST_SPECIAL_PERMISSION: regs->rax = do_xapi_RequestSpecialPermission(regs->rdi); break;
+    case XAPI_REQUEST_FILE_ACCESS: regs->rax = do_xapi_RequestFileAccess(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
@@ -731,6 +862,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SXAH_INSTALLER_PROGRESS: regs->rax = do_xapi_InstallerProgress(regs->rdi); break;
     case SXAH_INSTALLER_RESCUE: regs->rax = do_xapi_InstallerRescue(regs->rdi, regs->rsi, regs->rdx); break;
     case SXAH_INSTALLER_LOG: regs->rax = do_xapi_InstallerLog(regs->rdi); break;
+    case SXAH_INSTALLER_NATIVE:
+        regs->rax = do_xapi_InstallerNative(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8);
+        break;
 
     default:
         regs->rax = (uint64_t)-ENOSYS;
@@ -739,6 +873,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         write_serial_string("\n");
         break;
     }
+    // Restore the syscall entry IRQ state before signal/TLS return bookkeeping.
+    file_io.finish();
     if (debug_trace_xbps_task() && (int64_t)regs->rax < 0)
     {
         tcb_t task = get_current_task();

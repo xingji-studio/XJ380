@@ -1,5 +1,8 @@
 #include "./include/xtuiapi.h"
+#include "./include/xpermissions.h"
+#include "./include/unistd.h"
 #include "./include/libsys.h"
+#include "./include/xposix/errno.h"
 
 // 3-1
 extern "C" void xapi_Output(WSTR str) {
@@ -64,6 +67,7 @@ extern "C" void xapi_Printf(WSTR fmt, ...)
 
 // 3-2
 extern "C" XFILE *xapi_OpenFile(WSTR path) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return NULL;
     return (XFILE *)enter_syscall(XAPI_OPEN_FILE, (UINT64)(path), 0, 0, 0, 0, 0);
 }
 
@@ -76,6 +80,13 @@ extern "C" void  xapi_SearchFile(
 	INT32	 *count,
 	DirNode	 **dir
 ) {
+    if (count) *count = 0;
+    if (dir) *dir = NULL;
+    if (xj380_auto_file_access(path, XFA_LIST) < 0)
+    {
+        if (count) *count = -errno;
+        return;
+    }
 	enter_syscall(XAPI_SEARCH_FILE, (UINT64)(path), (UINT64)(count), (UINT64)(dir), 0, 0, 0);
 }
 
@@ -86,36 +97,43 @@ extern "C" void xapi_SearchFile_freem(DirNode *dir, INT32 count)
 
 extern "C" UINT64 xapi_Mkdir(WSTR path)
 {
+    if (xj380_auto_file_access(path, XFA_WRITE | XFA_CREATE) < 0) return (UINT64)-errno;
 	return enter_syscall(XAPI_MAKEDIR, (uint64_t)path, 0, 0, 0, 0, 0);
 }
 
 extern "C" UINT64 xapi_CreateFile(WSTR filename)
 {
+    if (xj380_auto_file_access(filename, XFA_WRITE | XFA_CREATE) < 0) return (UINT64)-errno;
     return enter_syscall(XAPI_CREATE_FILE, (uint64_t)filename, 0, 0, 0, 0, 0);
 }
 
 extern "C" UINT64 xapi_DeleteFile(WSTR path)
 {
+    if (xj380_auto_file_access(path, XFA_REMOVE) < 0) return (UINT64)-errno;
     return enter_syscall(XAPI_DELETE_FILE, (uint64_t)path, 0, 0, 0, 0, 0);
 }
 
 extern "C" UINT64 xapi_RenameFile(WSTR old_path, WSTR new_path)
 {
-    return enter_syscall(XAPI_RENAME_FILE, (uint64_t)old_path, (uint64_t)new_path, 0, 0, 0, 0);
+    int result = rename(old_path, new_path);
+    return result < 0 ? (UINT64)-errno : (UINT64)result;
 }
 
 extern "C" UINT64 xapi_ReadFile(WSTR filename, char *buffer, UINT64 size, UINT64 offset)
 {
+    if (xj380_auto_file_access(filename, XFA_READ) < 0) return (UINT64)-errno;
     return enter_syscall(XAPI_READ_FILE, (uint64_t)filename, (uint64_t)buffer, size, offset, 0, 0);
 }
 
 extern "C" UINT64 xapi_WriteFile(WSTR filename, char *buffer, UINT64 size, UINT64 offset)
 {
+    if (xj380_auto_file_access(filename, XFA_WRITE | XFA_CREATE) < 0) return (UINT64)-errno;
     return enter_syscall(XAPI_WRITE_FILE, (uint64_t)filename, (uint64_t)buffer, size, offset, 0, 0);
 }
 
 extern "C" UINT64 xapi_Rmdir(WSTR path)
 {
+    if (xj380_auto_file_access(path, XFA_REMOVE) < 0) return (UINT64)-errno;
 	return enter_syscall(XAPI_REMOVEDIR, (uint64_t)path, 0, 0, 0, 0, 0);
 }
 
@@ -238,10 +256,12 @@ extern "C" UINT64  xapi_Fork(void) {
 }
 
 extern "C" UINT64  xapi_Execve(WSTR filename, WSTR argv[], WSTR envp[]) {
-	return enter_syscall(XAPI_EXECVE, (uint64_t)filename, (uint64_t)argv, (uint64_t)envp, 0, 0, 0);
+    int result = execve(filename, argv, envp);
+    return result < 0 ? (UINT64)-errno : (UINT64)result;
 }
 
 extern "C" UINT64  xapi_RunArgs(WSTR path, WSTR argv[]) {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return (UINT64)-errno;
 	return enter_syscall(XAPI_RUN_ARGS, (uint64_t)path, (uint64_t)argv, 0, 0, 0, 0);
 }
 
@@ -324,11 +344,15 @@ extern "C" void 	xapi_Sleep(UINT64 ms)
 
 extern "C" void 	xapi_Run(WSTR path)
 {
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return;
 	enter_syscall(XAPI_RUN, (uint64_t)path, 0, 0, 0, 0, 0);
 }
 
 extern "C" UINT64 xapi_PowerAction(UINT64 action)
 {
+    if (action != XPOWER_REBOOT && action != XPOWER_SHUTDOWN) return (UINT64)-EINVAL;
+    int result = xapiRequestPermissions(user_permissions_from_mask(XPERM_CS));
+    if (result != 0) return result > 0 ? (UINT64)-EACCES : (UINT64)result;
     return enter_syscall(XAPI_POWER_ACTION, action, 0, 0, 0, 0, 0);
 }
 
@@ -366,4 +390,19 @@ extern "C" void    xapi_FreeMemory(void *ptr)
 extern "C" void   *xapi_MapMemory(void *ptr, uint64_t size, uint32_t flags)
 {
 	return (void *)enter_syscall(XAPI_MAP_MEMORY, (uint64_t)ptr, size, flags, 0, 0, 0);
+}
+
+extern "C" int xapi_LiftPermissions(UserType ut)
+{
+    return (int)enter_syscall(XAPI_LIFT_PERMISSIONS, (UINT64)ut, 0, 0, 0, 0, 0);
+}
+
+extern "C" int xapi_GetCurrentPermissions(UserPermisson *up)
+{
+    return (int)enter_syscall(XAPI_GET_CURRENT_PERMISSIONS, (UINT64)up, 0, 0, 0, 0, 0);
+}
+
+extern "C" int xapiRequestPermissions(UserPermisson up)
+{
+    return (int)enter_syscall(XAPI_REQUEST_PERMISSIONS, user_permission_mask(up), 0, 0, 0, 0, 0);
 }

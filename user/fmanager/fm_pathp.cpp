@@ -2,68 +2,49 @@
 #include <krlibc.h>
 #include "fm_proto.h"
 
-bool get_file_type(char *name, char *type)
+bool get_file_type(const char *name, char *type, size_t capacity)
 {
-    char *p = name;
-    char *q = type;
-    bool have_type;
-    while (*p)
+    if (type == NULL || capacity == 0) return false;
+    type[0] = '\0';
+    if (name == NULL) return false;
+    const char *base = name, *dot = NULL;
+    for (const char *p = name; *p; ++p)
     {
-        p++;
-        if (*p == '.')
-            have_type = true;
+        if (*p == '/' || *p == '\\') { base = p + 1; dot = NULL; }
+        else if (*p == '.') dot = p;
     }
-
-    if (!have_type)
-        return false;
-    
-    while (*p != '.')
-        p--;
-
-    p++;
-
-    while (*p)
+    if (dot == NULL || dot == base || dot[1] == '\0') return false;
+    size_t length = strlen(dot + 1);
+    if (length >= capacity) return false;
+    for (size_t i = 0; i < length; ++i)
     {
-        *q = *p;
-        p++; q++;
+        char ch = dot[i + 1];
+        type[i] = ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
     }
-    
+    type[length] = '\0';
     return true;
 }
 
-void cat_path(char *folder_name)
+bool cat_path(const char *folder_name)
 {
-    char *p = current_path;
-
-    while (*p) p++;
-
-    p--;
-
-    if (*p == '/')
-    {
-        strcat(current_path, folder_name);
-    }
-    else
-    {
-        strcat(current_path, "/");
-        strcat(current_path, folder_name);
-    }
+    if (folder_name == NULL) return false;
+    size_t used = strlen(current_path), length = strlen(folder_name);
+    bool separator = used != 0 && current_path[used - 1] != '/';
+    if (used + separator + length >= sizeof(current_path)) return false;
+    if (separator) current_path[used++] = '/';
+    memcpy(current_path + used, folder_name, length + 1);
+    return true;
 }
 
 void revert_path(char *path)
 {
+    if (path == NULL || path[0] == '\0') return;
     record_current_path();
-
-    char *s = path;
-    while (*s)
-        s++;
-
-    while (*s != '/')
-        s--;
-
-    if (s == path) s++;
-
-    *s = '\0';
+    size_t length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') --length;
+    while (length > 1 && path[length - 1] != '/') --length;
+    if (length > 1) --length;
+    path[length] = '\0';
 }
 
 void record_current_path()

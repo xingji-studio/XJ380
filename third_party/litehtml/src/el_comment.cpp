@@ -19,6 +19,6 @@ void litehtml::el_comment::set_data( const char* data )
 {
 	if(data)
 	{
-		m_text += data;
+		m_text = data;
 	}
 }

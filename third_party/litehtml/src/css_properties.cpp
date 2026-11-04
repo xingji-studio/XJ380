@@ -110,6 +110,8 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& 
 
 	compute_font(el, doc);
 	pixel_t font_size = get_font_size();
+	m_positioned_translation = el->get_property<length_vector>(_transform_, false, {}, offset(m_positioned_translation));
+	for (auto& term : m_positioned_translation) doc->cvt_units(term, m_font_metrics, 0);
 
 	const css_length _auto = css_length::predef_value(0);
 	const css_length none = _auto, normal = _auto;
@@ -254,6 +256,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& 
 
 	compute_background(el, doc);
 	compute_flex(el, doc);
+	compute_grid(el, doc);
 }
 
 // used for all color properties except `color` (color:currentcolor is converted to color:inherit during parsing)
@@ -352,9 +355,11 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
 			font_size = sz.calc_percent(parent_sz);
 		} else
 		{
-			font_metrics fm;
-			fm.x_height = fm.font_size = parent_sz;
-			font_size = doc->to_pixels(sz, fm, 0);
+			font_metrics fm = el_parent ? el_parent->css().get_font_metrics() : font_metrics{};
+			fm.x_height = el_parent ? fm.x_height : parent_sz / 2;
+			fm.ch_width = el_parent ? fm.ch_width : parent_sz / 2;
+			fm.font_size = parent_sz;
+			font_size = doc->to_pixels(sz, fm, parent_sz);
 		}
 	}
 
@@ -364,7 +369,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
 	m_font_family		=              el->get_property<string>(    _font_family_,		true, doc->container()->get_default_font_name(),	offset(m_font_family));
 	m_font_weight		=              el->get_property<css_length>(_font_weight_,		true, css_length::predef_value(font_weight_normal), offset(m_font_weight));
 	m_font_style		= (font_style) el->get_property<int>(       _font_style_,		true, font_style_normal,							offset(m_font_style));
-	bool propagate_decoration = !is_one_of(m_display, display_inline_block, display_inline_table, display_inline_flex) &&
+	bool propagate_decoration = !is_one_of(m_display, display_inline_block, display_inline_table, display_inline_flex, display_inline_grid) &&
 								m_float == float_none && !is_one_of(m_el_position, element_position_absolute, element_position_fixed);
 
 	m_text_decoration_line = el->get_property<int>(_text_decoration_line_, propagate_decoration, text_decoration_line_none, offset(m_text_decoration_line));
@@ -500,7 +505,8 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
 
 void litehtml::css_properties::compute_flex(const html_tag* el, const document::ptr& doc)
 {
-	if (m_display == display_flex || m_display == display_inline_flex)
+	if (m_display == display_flex || m_display == display_inline_flex ||
+		m_display == display_grid || m_display == display_inline_grid)
 	{
 		m_flex_direction = (flex_direction) el->get_property<int>(_flex_direction_, false, flex_direction_row, offset(m_flex_direction));
 		m_flex_wrap = (flex_wrap) el->get_property<int>(_flex_wrap_, false, flex_wrap_nowrap, offset(m_flex_wrap));
@@ -533,6 +539,89 @@ void litehtml::css_properties::compute_flex(const html_tag* el, const document::
 			m_display = display_flex;
 		}
 	}
+}
+
+namespace
+{
+litehtml::grid_alignment grid_alignment_from_flex(litehtml::flex_align_items value)
+{
+    using namespace litehtml;
+    switch (int(value) & 0xff)
+    {
+    case flex_align_items_auto: return grid_align_auto;
+    case flex_align_items_stretch: return grid_align_stretch;
+    case flex_align_items_center: return grid_align_center;
+    case flex_align_items_start:
+    case flex_align_items_self_start:
+    case flex_align_items_flex_start: return grid_align_start;
+    case flex_align_items_end:
+    case flex_align_items_self_end:
+    case flex_align_items_flex_end: return grid_align_end;
+    default: return grid_align_normal; // Baseline alignment is outside this subset.
+    }
+}
+}
+
+void litehtml::css_properties::compute_grid(const html_tag* el, const document::ptr& doc)
+{
+    m_grid_template_columns = el->get_property<grid_track_list>(_grid_template_columns_, false, {}, offset(m_grid_template_columns));
+    m_grid_template_rows = el->get_property<grid_track_list>(_grid_template_rows_, false, {}, offset(m_grid_template_rows));
+    m_grid_auto_columns = el->get_property<grid_track_vector>(_grid_auto_columns_, false, {}, offset(m_grid_auto_columns));
+    m_grid_auto_rows = el->get_property<grid_track_vector>(_grid_auto_rows_, false, {}, offset(m_grid_auto_rows));
+    auto convert = [&](grid_track_vector& tracks)
+    {
+        for (auto& track : tracks)
+        {
+            if (track.min.kind == grid_breadth_length) doc->cvt_units(track.min.value, m_font_metrics, 0);
+            if (track.max.kind == grid_breadth_length) doc->cvt_units(track.max.value, m_font_metrics, 0);
+        }
+    };
+    convert(m_grid_template_columns.tracks);
+    convert(m_grid_template_rows.tracks);
+    convert(m_grid_auto_columns);
+    convert(m_grid_auto_rows);
+    m_row_gap = el->get_property<css_length>(_row_gap_, false, 0, offset(m_row_gap));
+    m_column_gap = el->get_property<css_length>(_column_gap_, false, 0, offset(m_column_gap));
+    doc->cvt_units(m_row_gap, m_font_metrics, 0);
+    doc->cvt_units(m_column_gap, m_font_metrics, 0);
+    m_grid_column_start = el->get_property<grid_line>(_grid_column_start_, false, {}, offset(m_grid_column_start));
+    m_grid_column_end = el->get_property<grid_line>(_grid_column_end_, false, {}, offset(m_grid_column_end));
+    m_grid_row_start = el->get_property<grid_line>(_grid_row_start_, false, {}, offset(m_grid_row_start));
+    m_grid_row_end = el->get_property<grid_line>(_grid_row_end_, false, {}, offset(m_grid_row_end));
+    m_grid_auto_flow = grid_auto_flow(el->get_property<int>(_grid_auto_flow_, false, grid_flow_row, offset(m_grid_auto_flow)));
+    m_grid_align_items = grid_alignment_from_flex(m_flex_align_items);
+    m_grid_align_self = grid_alignment_from_flex(m_flex_align_self);
+    m_grid_justify_items = grid_alignment(el->get_property<int>(_justify_items_, false, grid_align_normal, offset(m_grid_justify_items)));
+    m_grid_justify_self = grid_alignment(el->get_property<int>(_justify_self_, false, grid_align_auto, offset(m_grid_justify_self)));
+
+    const auto parent = el->parent();
+    const bool grid_item = parent && (parent->css().get_display() == display_grid || parent->css().get_display() == display_inline_grid);
+    if (grid_item)
+    {
+        m_float = float_none;
+        switch (m_display)
+        {
+        case display_inline_table: m_display = display_table; break;
+        case display_inline_flex: m_display = display_flex; break;
+        case display_inline_grid: m_display = display_grid; break;
+        case display_inline:
+        case display_inline_block:
+        case display_inline_text:
+        case display_table_caption:
+        case display_table_cell:
+        case display_table_column:
+        case display_table_column_group:
+        case display_table_header_group:
+        case display_table_footer_group:
+        case display_table_row_group:
+        case display_table_row: m_display = display_block; break;
+        default: break;
+        }
+    }
+    else if (m_display == display_inline_grid && (el->is_root() ||
+        (parent && (parent->css().get_display() == display_flex || parent->css().get_display() == display_inline_flex)) ||
+        m_float != float_none ||
+        m_el_position == element_position_absolute || m_el_position == element_position_fixed)) m_display = display_grid;
 }
 
 // https://www.w3.org/TR/css-values-4/#snap-a-length-as-a-border-width

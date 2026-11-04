@@ -23,6 +23,39 @@ bool parse_border_width(const css_token& tok, css_length& width);
 bool parse_font_family(const css_token_vector& tokens, string& font_family);
 bool parse_font_weight(const css_token& tok, css_length& weight);
 
+// Two-dimensional translations are implemented for out-of-flow positioned
+// boxes. Reject an unsupported function as a whole declaration: applying only
+// the translate prefix of a rotate/scale list would change its meaning.
+static bool parse_positioned_translation(const css_token_vector& tokens, length_vector& result)
+{
+    if (tokens.size() == 1 && tokens[0].ident() == "none") return true;
+    if (tokens.empty() || tokens.size() > 32) return false;
+    for (const auto& token : tokens)
+    {
+        if (token.type != CV_FUNCTION) return false;
+        const auto function = lowcase(token.name);
+        const auto& args = token.value;
+        css_length x(0), y(0);
+        if (function == "translatex" || function == "translatey")
+        {
+            css_length value;
+            if (args.size() != 1 || !value.from_token(args[0], f_length_percentage)) return false;
+            if (function == "translatex") x = value; else y = value;
+        }
+        else if (function == "translate")
+        {
+            if ((args.size() != 1 && args.size() != 3) ||
+                !x.from_token(args[0], f_length_percentage)) return false;
+            if (args.size() == 3 && (args[1].type != COMMA ||
+                !y.from_token(args[2], f_length_percentage))) return false;
+        }
+        else return false;
+        result.push_back(x);
+        result.push_back(y);
+    }
+    return true;
+}
+
 std::map<string_id, string> style::m_valid_values =
 {
 	{ _display_, style_display_strings },
@@ -171,12 +204,134 @@ void style::add_length_property(string_id name, css_token val, string keywords, 
 		add_parsed_property(name, property_value(length, important));
 }
 
+// The current layout engine uses horizontal-tb, left-to-right flow. Map its
+// logical spacing at declaration time so physical/logical order and !important
+// share the same cascade keys. Vertical writing and RTL flow need a later
+// computed-style mapping when those writing modes are implemented.
+static int logical_spacing(string_id name, string_id sides[2], bool &padding)
+{
+	const auto &property = _s(name);
+	string suffix;
+	string_id block_start, block_end, inline_start, inline_end;
+	padding = property.compare(0, 8, "padding-") == 0;
+	if (padding)
+	{
+		suffix = property.substr(8);
+		block_start = _padding_top_; block_end = _padding_bottom_;
+		inline_start = _padding_left_; inline_end = _padding_right_;
+	}
+	else if (property.compare(0, 7, "margin-") == 0)
+	{
+		suffix = property.substr(7);
+		block_start = _margin_top_; block_end = _margin_bottom_;
+		inline_start = _margin_left_; inline_end = _margin_right_;
+	}
+	else if (property.compare(0, 6, "inset-") == 0)
+	{
+		suffix = property.substr(6);
+		block_start = _top_; block_end = _bottom_;
+		inline_start = _left_; inline_end = _right_;
+	}
+	else return 0;
+	if (suffix == "block") { sides[0] = block_start; sides[1] = block_end; return 2; }
+	if (suffix == "inline") { sides[0] = inline_start; sides[1] = inline_end; return 2; }
+	if (suffix == "block-start") sides[0] = block_start;
+	else if (suffix == "block-end") sides[0] = block_end;
+	else if (suffix == "inline-start") sides[0] = inline_start;
+	else if (suffix == "inline-end") sides[0] = inline_end;
+	else return 0;
+	return 1;
+}
+
+static bool logical_lengths(const css_token_vector &tokens, css_length values[2], bool padding)
+{
+	if (tokens.empty() || tokens.size() > 2) return false;
+	const int options = f_length_percentage | (padding ? f_positive : 0);
+	const string keywords = padding ? "" : "auto";
+	if (!values[0].from_token(tokens[0], options, keywords)) return false;
+	if (tokens.size() == 1) values[1] = values[0];
+	else if (!values[1].from_token(tokens[1], options, keywords)) return false;
+	return true;
+}
+
 // `value` is a list of component values with all whitespace tokens removed, including those inside component values
 void style::add_property(string_id name, const css_token_vector& value, const string& baseurl, bool important, document_container* container)
 {
 	// Note: empty value is a valid value for a custom property.
 	if (value.empty() && _s(name).substr(0, 2) != "--")
 		return;
+	string_id sides[2];
+	bool logical_padding = false;
+	const int side_count = logical_spacing(name, sides, logical_padding);
+	if (side_count == 1)
+		return add_property(sides[0], value, baseurl, important, container);
+	if (side_count == 2)
+	{
+		if (value.size() == 1 && value[0].ident() == "inherit")
+		{
+			inherit_property(sides[0], important);
+			return inherit_property(sides[1], important);
+		}
+		if (has_var(value))
+		{
+			for (int i = 0; i < 2; ++i)
+			{
+				property_value pending(value, important, true);
+				pending.m_logical_side = i;
+				pending.m_logical_padding = logical_padding;
+				add_parsed_property(sides[i], pending);
+			}
+		}
+		else
+		{
+			css_length lengths[2];
+			if (logical_lengths(value, lengths, logical_padding))
+				for (int i = 0; i < 2; ++i)
+					add_parsed_property(sides[i], property_value(lengths[i], important));
+		}
+		return;
+	}
+
+    // Cascade new Grid shorthands under their longhand keys immediately,
+    // including pending var() values. Deferred expansion must not overwrite a
+    // later row/column-gap or placement declaration.
+    const bool grid_gap = name == _gap_;
+    const bool grid_placement = name == _grid_column_ || name == _grid_row_;
+    if (grid_gap || grid_placement)
+    {
+        string_id keys[2] = {_row_gap_, _column_gap_};
+        if (name == _grid_column_) { keys[0] = _grid_column_start_; keys[1] = _grid_column_end_; }
+        if (name == _grid_row_) { keys[0] = _grid_row_start_; keys[1] = _grid_row_end_; }
+        if (value.size() == 1 && value[0].ident() == "inherit")
+        {
+            inherit_property(keys[0], important);
+            return inherit_property(keys[1], important);
+        }
+        if (has_var(value))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                property_value pending(value, important, true);
+                pending.m_grid_pair_kind = grid_gap ? 1 : 2;
+                pending.m_grid_pair_side = i;
+                add_parsed_property(keys[i], pending);
+            }
+        }
+        else if (grid_gap)
+        {
+            css_length gaps[2];
+            if (parse_grid_gap(value, gaps))
+                for (int i = 0; i < 2; ++i) add_parsed_property(keys[i], property_value(gaps[i], important));
+        }
+        else
+        {
+            grid_line lines[2];
+            if (parse_grid_placement(value, lines))
+                for (int i = 0; i < 2; ++i) add_parsed_property(keys[i], property_value(lines[i], important));
+        }
+        return;
+    }
+
 
 	if (has_var(value))
 		return add_parsed_property(name, property_value(value, important, true));
@@ -196,6 +351,13 @@ void style::add_property(string_id name, const css_token_vector& value, const st
 
 	switch (name)
 	{
+    case _transform_:
+    {
+        length_vector translation;
+        if (parse_positioned_translation(value, translation))
+            add_parsed_property(name, property_value(translation, important));
+        return;
+    }
 	//  =============================  SINGLE KEYWORD  =============================
 
 	case _display_:
@@ -235,6 +397,51 @@ void style::add_property(string_id name, const css_token_vector& value, const st
 		if (int index = value_index(ident, m_valid_values[name]); index >= 0)
 			add_parsed_property(name, property_value(index, important));
 		break;
+
+    case _grid_template_columns_:
+    case _grid_template_rows_:
+    {
+        grid_track_list tracks;
+        if (parse_grid_track_list(value, tracks)) add_parsed_property(name, property_value(tracks, important));
+        return;
+    }
+    case _grid_auto_columns_:
+    case _grid_auto_rows_:
+    {
+        grid_track_vector tracks;
+        if (parse_grid_auto_tracks(value, tracks)) add_parsed_property(name, property_value(tracks, important));
+        return;
+    }
+    case _grid_column_start_:
+    case _grid_column_end_:
+    case _grid_row_start_:
+    case _grid_row_end_:
+    {
+        grid_line line;
+        if (parse_grid_line(value, line)) add_parsed_property(name, property_value(line, important));
+        return;
+    }
+    case _row_gap_:
+    case _column_gap_:
+    {
+        css_length gaps[2];
+        if (value.size() == 1 && parse_grid_gap(value, gaps)) add_parsed_property(name, property_value(gaps[0], important));
+        return;
+    }
+    case _grid_auto_flow_:
+    {
+        grid_auto_flow flow;
+        if (parse_grid_flow(value, flow)) add_parsed_property(name, property_value(int(flow), important));
+        return;
+    }
+    case _justify_items_:
+    case _justify_self_:
+    {
+        grid_alignment alignment;
+        if (parse_grid_alignment(value, alignment, name == _justify_self_))
+            add_parsed_property(name, property_value(int(alignment), important));
+        return;
+    }
 
 	//  =============================  LENGTH  =============================
 
@@ -1330,7 +1537,7 @@ void style::parse_text_decoration_line(const css_token_vector& tokens, bool impo
 		if(token.type == IDENT)
 		{
 			int idx = value_index(token.ident(), style_text_decoration_line_strings);
-			if(idx >= 0)
+			if(idx > 0)
 			{
 				val |= 1 << (idx - 1);
 			}
@@ -1611,47 +1818,54 @@ bool check_var_syntax(const css_token_vector& args)
 
 // https://drafts.csswg.org/css-variables/#using-variables
 // var( <custom-property-name> , <declaration-value>? )
-// returns true if one var() was substituted
-// returns true if there was error or var() was not found
-bool subst_var(css_token_vector& tokens, const html_tag* el, std::set<string_id>& used_vars)
+// Resolve each replacement on its own dependency path. Reusing a variable in
+// sibling tokens is valid; a repeated name on the active path is a cycle.
+static bool resolve_variables(css_token_vector &tokens, const html_tag *el,
+                              std::set<string_id> &path, unsigned depth, std::size_t &work)
 {
-	for (int i = 0; i < (int)tokens.size(); i++)
-	{
-		auto& tok = tokens[i];
-		if (tok.type == CV_FUNCTION && lowcase(tok.name) == "var")
-		{
-			auto args = tok.value; // copy is intentional
-			if (!check_var_syntax(args)) return false;
-
-			auto name = _id(args[0].name);
-			if (name in used_vars) return false; // dependency cycle  https://drafts.csswg.org/css-variables/#cycles
-			used_vars.insert(name);
-
-			css_token_vector value;
-			if (el->get_custom_property(name, value))
-			{
-				remove(tokens, i);
-				insert(tokens, i, value);
-			}
-			else // custom property not defined
-			{
-				if (args.size() == 1) return false; // default value not provided
-				remove(args, 0, 2);
-				remove(tokens, i);
-				insert(tokens, i, args);
-			}
-			return true;
-		}
-		if (tok.is_component_value() && subst_var(tok.value, el, used_vars))
-			return true;
-	}
-	return false;
+    if (depth > 64) return false;
+    css_token_vector result;
+    for (const auto &original : tokens)
+    {
+        if (++work > 8192 || original.type == 0) return false;
+        if (original.type == CV_FUNCTION && lowcase(original.name) == "var")
+        {
+            const auto &args = original.value;
+            if (!check_var_syntax(args)) return false;
+            const auto name = _id(args[0].name);
+            if (path.count(name)) return false;
+            css_token_vector replacement;
+            path.insert(name);
+            bool valid = el->get_custom_property(name, replacement) &&
+                         resolve_variables(replacement, el, path, depth + 1, work);
+            path.erase(name);
+            if (!valid)
+            {
+                if (args.size() < 2) return false;
+                replacement.assign(args.begin() + 2, args.end());
+                if (!resolve_variables(replacement, el, path, depth + 1, work)) return false;
+            }
+            if (replacement.size() > 8192 - result.size()) return false;
+            result.insert(result.end(), replacement.begin(), replacement.end());
+        }
+        else
+        {
+            auto token = original;
+            if (token.is_component_value() &&
+                !resolve_variables(token.value, el, path, depth + 1, work)) return false;
+            if (result.size() == 8192) return false;
+            result.push_back(std::move(token));
+        }
+    }
+    tokens = std::move(result);
+    return true;
 }
 
 void subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
 {
-	std::set<string_id> used_vars = {name};
-	while (subst_var(tokens, el, used_vars));
+    std::set<string_id> path = {name};
+    std::size_t work = 0;
+    if (!resolve_variables(tokens, el, path, 0, work)) tokens = {css_token()};
 }
 
 void style::subst_vars(const html_tag* el)
@@ -1660,6 +1874,35 @@ void style::subst_vars(const html_tag* el)
 	{
 		if (prop.second.m_has_var)
 		{
+            if (prop.second.m_grid_pair_kind)
+            {
+                auto value = prop.second.get<css_token_vector>();
+                subst_vars_(prop.first, value, el);
+                const bool important = prop.second.m_important;
+                const int side = prop.second.m_grid_pair_side;
+                if (prop.second.m_grid_pair_kind == 1)
+                {
+                    css_length gaps[2];
+                    prop.second = parse_grid_gap(value, gaps) ? property_value(gaps[side], important) : property_value(invalid(), important);
+                }
+                else
+                {
+                    grid_line lines[2];
+                    prop.second = parse_grid_placement(value, lines) ? property_value(lines[side], important) : property_value(invalid(), important);
+                }
+                continue;
+            }
+			if (prop.second.m_logical_side >= 0)
+			{
+				auto value = prop.second.get<css_token_vector>();
+				subst_vars_(prop.first, value, el);
+				css_length lengths[2];
+				const bool important = prop.second.m_important;
+				if (logical_lengths(value, lengths, prop.second.m_logical_padding))
+					prop.second = property_value(lengths[prop.second.m_logical_side], important);
+				else prop.second = property_value(invalid(), important);
+				continue;
+			}
 			auto& value = prop.second.get<css_token_vector>();
 			subst_vars_(prop.first, value, el);
 			// re-adding the same property

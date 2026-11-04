@@ -77,6 +77,7 @@ namespace litehtml
 		}
 		void init(const litehtml::containing_block_context &self_size,
 				  litehtml::formatting_context *fmt_ctx, flex_align_items align_items);
+		bool has_definite_column_height(const containing_block_context &self_size) const;
 		virtual void apply_main_auto_margins() = 0;
 		virtual bool apply_cross_auto_margins(pixel_t cross_size) = 0;
 		virtual void set_main_position(pixel_t pos) = 0;

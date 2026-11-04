@@ -1,6 +1,11 @@
+#include <xtext_layout.h>
 #include <x3api.h>
+#include <xlaunch.h>
 #include <xapi_json.h>
 #include <xj380_i18n.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static HDLE            g_handle = 0;
 static UINT64          g_width  = 0;
@@ -73,7 +78,7 @@ static void run_with_one_arg(const char *path, const char *arg)
     char *argv[2];
     argv[0] = (char *)arg;
     argv[1] = NULL;
-    xapi_RunArgs((char *)path, argv);
+    xj380_launch_desktop_entry((char *)path, argv);
 }
 
 static int topbar_x1()
@@ -84,6 +89,12 @@ static int topbar_x2()
 
 static int system_stats_x2()
 { return topbar_x2() - 48; }
+
+static int clock_x1()
+{ return topbar_x2() - 44; }
+
+static int clock_x2()
+{ return topbar_x2(); }
 
 static int maximum_text_width(const char *first, const char *second)
 {
@@ -127,27 +138,38 @@ static bool read_hardware_usage_setting(bool *enabled)
     memset(path, 0, sizeof(path));
     snprintf(path, sizeof(path), "/users/%s/settings.json", user.name);
 
-    XFILE *file = xapi_OpenFile(path);
-    if (file == NULL)
+    // XFILE is a mutable snapshot: CloseFile writes it back. Polling a setting
+    // must instead use a read-only descriptor, without rewriting the JSON.
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
     {
         *enabled = true;
         return true;
     }
-    if (file->buffer == NULL || file->length == 0 || file->length > 65535)
+    struct stat info = {};
+    if (fstat(fd, &info) < 0 || info.st_size <= 0 || info.st_size > 65535)
     {
-        xapi_CloseFile(file);
+        close(fd);
         return false;
     }
 
-    char *json_text = (char *)malloc((size_t)file->length + 1);
+    size_t length = (size_t)info.st_size;
+    char *json_text = (char *)malloc(length + 1);
     if (json_text == NULL)
     {
-        xapi_CloseFile(file);
+        close(fd);
         return false;
     }
-    memcpy(json_text, file->buffer, (size_t)file->length);
-    json_text[file->length] = '\0';
-    xapi_CloseFile(file);
+    size_t received = 0;
+    while (received < length)
+    {
+        ssize_t count = read(fd, json_text + received, length - received);
+        if (count <= 0) break;
+        received += (size_t)count;
+    }
+    close(fd);
+    if (received != length) { free(json_text); return false; }
+    json_text[length] = '\0';
 
     bool valid = false;
     xapi_JsonDocument document;
@@ -307,17 +329,17 @@ static void draw_system_stats()
     int cursor = x1 + 2;
     if (cursor + cpu_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, cpu_text, 10, CPU_COLOR);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, cpu_text, 10, CPU_COLOR);
         cursor += cpu_width + 12;
     }
     if (cursor + memory_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, memory_text, 10, MEMORY_COLOR);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, memory_text, 10, MEMORY_COLOR);
         cursor += memory_width + 12;
     }
     if (cursor + network_width <= x2 - 4)
     {
-        xapi_DrawText(g_handle, (UINT32)cursor, 1, network_text, 10, network_color);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, network_text, 10, network_color);
     }
 }
 
@@ -335,7 +357,7 @@ static void draw_bottom_dock()
         }
     }
 
-    xapi_DrawPicture(g_handle, 24, (UINT32)g_height - 24 - 63, 84, 64, (char *)"/system/xj380.png");
+    xapi_DrawPicture(g_handle, 24, (UINT32)g_height - 24 - 63, 84, 64, (char *)"/system/resources/xj380.png");
 }
 
 static void draw_topbar()
@@ -344,7 +366,7 @@ static void draw_topbar()
     int x1       = topbar_x1();
     int x2       = topbar_x2();
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
-    xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/xingji.png");
+    xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/resources/xingji.png");
 
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
@@ -353,7 +375,7 @@ static void draw_topbar()
         int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
         if (cursor + label_w >= system_stats_x1() - 8) break;
-        xapi_DrawText(g_handle, cursor, 1, label, 10, BLACK);
+        xtext_draw_ui_row(g_handle, cursor, 0, 24, label, 10, BLACK);
         cursor += label_w + 12;
     }
 }
@@ -364,12 +386,13 @@ static void draw_time()
     memset(&tm, 0, sizeof(tm));
     xapi_GetTimeX(&tm);
 
-    int  x2 = topbar_x2();
+    int  x1 = clock_x1();
+    int  x2 = clock_x2();
     char text[16];
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
-    xapi_DrawRect(g_handle, x2 - 44, 0, x2 - 3, 23, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x2 - 40, 1, text, 10, BLACK);
+    xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, DOCK_GLASS, true);
+    xtext_draw_ui_row(g_handle, x1 + 4, 0, 24, text, 10, BLACK);
 }
 
 static void draw_topbar_status()
@@ -406,22 +429,22 @@ static void show_logo_menu()
     int language = xj380_read_language();
     int x1       = topbar_x1();
     xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
-    xapi_DrawText(g_handle, x1 + 8, 28, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 50, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
-    xapi_DrawText(g_handle, x1 + 8, 72, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 28, 22, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 50, 22, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 72, 22, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
     xapi_RefreshPartWindow(g_handle, x1, 28, x1 + 100, 94);
 }
 
 static void run_topbar_action(DockTopbarAction action)
 {
-    if (action == DOCK_TOPBAR_FILES) { xapi_Run((char *)"/apps/system/fmanager.elf"); }
+    if (action == DOCK_TOPBAR_FILES) { xj380_launch_desktop_entry((char *)"/apps/system/fmanager/fmanager.elf", NULL); }
     else if (action == DOCK_TOPBAR_SETTINGS)
     {
-        run_with_one_arg("/apps/system/ctrlmenu.elf", "shortdock-open-settings");
+        run_with_one_arg("/apps/system/ctrlmenu/ctrlmenu.elf", "shortdock-open-settings");
     }
-    else if (action == DOCK_TOPBAR_TERMINAL) { xapi_Run((char *)"/apps/system/shell.elf"); }
-    else if (action == DOCK_TOPBAR_TASKS) { xapi_Run((char *)"/apps/system/taskmgr.elf"); }
-    else if (action == DOCK_TOPBAR_ABOUT) { xapi_Run((char *)"/apps/system/xjver.elf"); }
+    else if (action == DOCK_TOPBAR_TERMINAL) { xj380_launch_desktop_entry((char *)"/apps/system/shell/shell.elf", NULL); }
+    else if (action == DOCK_TOPBAR_TASKS) { xj380_launch_desktop_entry((char *)"/apps/system/taskmgr/taskmgr.elf", NULL); }
+    else if (action == DOCK_TOPBAR_ABOUT) { xj380_launch_desktop_entry((char *)"/apps/system/xjver/xjver.elf", NULL); }
 }
 
 static void handle_topbar_click(int x, int y)
@@ -436,9 +459,15 @@ static void handle_topbar_click(int x, int y)
         return;
     }
 
+    if (x >= clock_x1() && x < clock_x2())
+    {
+        xj380_launch_desktop_entry((char *)"/apps/system/calendar/calendar.elf", NULL);
+        return;
+    }
+
     if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
     {
-        xapi_Run((char *)"/apps/system/netcfg.elf");
+        xj380_launch_desktop_entry((char *)"/apps/system/netcfg/netcfg.elf", NULL);
         return;
     }
 
@@ -461,7 +490,7 @@ static void handle_topbar_click(int x, int y)
 
 static void handle_bottom_dock_click(int x, int y)
 {
-    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xapi_Run((char *)"/apps/system/ctrlmenu.elf"); }
+    if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xj380_launch_desktop_entry((char *)"/apps/system/ctrlmenu/ctrlmenu.elf", NULL); }
 }
 
 static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
@@ -522,7 +551,7 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
         {
             last_min = tm.tm_min;
             draw_time();
-            xapi_RefreshPartWindow(g_handle, topbar_x2() - 44, 0, topbar_x2(), 24);
+            xapi_RefreshPartWindow(g_handle, clock_x1(), 0, clock_x2(), 24);
         }
         xapi_Sleep(500);
         stats_tick++;

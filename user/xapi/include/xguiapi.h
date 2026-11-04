@@ -13,6 +13,7 @@
 #pragma once
 
 #include "stdint.h"
+#include "xtext.h"
 #include "./liballoc/alloc.h"
 
 #ifdef __cplusplus
@@ -175,6 +176,23 @@ void xapi_DrawSWText(
 	UINT32  color
 );
 
+// Signed client coordinates; all right/bottom edges are exclusive.
+typedef struct XTextRect
+{
+    INT32 x, y, width, height;
+} XTextRect;
+
+INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+INT64 xapi_GetTextPosition(const XTextStyle *style, const char *text, UINT32 byte_offset, INT32 *position_x);
+INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                     UINT32 color, const XTextRect *clip);
+INT64 xapi_DrawTextBaseline(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
+                           UINT32 color, const XTextRect *clip);
+void xapi_DrawTextTop(HDLE handle, INT32 x, INT32 y, WSTR text, UINT32 size, UINT32 color);
+void xapi_DrawMonoTextTop(HDLE handle, INT32 x, INT32 y, WSTR text, UINT32 color);
+void xapi_DrawTextInRect(HDLE handle, INT32 x, INT32 y, INT32 width, INT32 height, WSTR text,
+                        UINT32 size, UINT32 color);
+
 UINT64 xapi_CalcTextWidth(WSTR str, UINT32 size);
 
 // 4-3
@@ -296,12 +314,23 @@ void xapi_WriteBufferA(
 	XCOLORA*  	buffer
 );
 
+// NULL buffer queries dimensions only. Capacity is in tightly packed RGBA pixels.
+// Returns 0 on success, otherwise a negative errno encoded as UINT64.
+// -EAGAIN: compositor busy; -ENOSPC: query dimensions again and resize the buffer.
+// Actual pixel reads post a kernel ALERT and fail with -EACCES while a secret process exists.
+// Notice-queue errors fail capture without delivering pixels; dimension-only queries stay available.
 UINT64 xapi_CaptureScreen(
     XCOLORA *buffer,
     UINT64   pixel_capacity,
     UINT32  *width,
     UINT32  *height
 );
+
+// A successful Begin returns an opaque drawing surface; negative values are errno.
+// End consumes the surface even if a concurrent resize makes it return -EAGAIN.
+INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height);
+INT64 xapi_EndPaint(HDLE window, HDLE surface);
+void xapi_CancelPaint(HDLE window, HDLE surface);
 
 void xapi_RefreshWindow(
 	HDLE		handle
@@ -421,5 +450,18 @@ inline INT32 xapi_DrawSvg(HDLE handle, UINT32 x, UINT32 y, UINT32 width, WSTR sv
 inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *name)
 {
 	return xapi_DrawFA(handle, x, y, width, name, false);
+}
+#endif
+
+#include "xanimation.h"
+
+#include "xhighlight.h"
+
+#include "xpaint.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count);
+#ifdef __cplusplus
 }
 #endif

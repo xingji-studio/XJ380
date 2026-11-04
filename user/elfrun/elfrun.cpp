@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xlaunch.h>
 #include <xj380_i18n.h>
 #include <string.h>
 
@@ -25,7 +26,7 @@ static char *run_tr(const char *zh_cn, const char *en_us)
 static void draw_status()
 {
     xapi_DrawRect(g_handle, 16, 150, 310, 177, 0xffffffff, true);
-    xapi_DrawSWText(g_handle, 18, 154, g_status, 0x4b5563ff);
+    xapi_DrawMonoTextTop(g_handle, 18, 154, g_status, 0x4b5563ff);
     xapi_RefreshPartWindow(g_handle, 16, 150, 310, 177);
 }
 
@@ -104,7 +105,7 @@ static void run_command()
         return;
     }
 
-    INT64 pid = (INT64)xapi_RunArgs(argv[0], argv);
+    INT64 pid = (INT64)xj380_launch_desktop_entry(argv[0], argv);
     if (pid <= 0)
     {
         set_status_text("启动失败，请检查路径是否正确", "Launch failed. Check the path.");
@@ -119,11 +120,11 @@ static void draw_run_dialog()
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xf4f8ffff, true);
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, 58, 0x2474c6ff, true);
     xapi_DrawRect(g_handle, 0, 58, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xffffffff, true);
-    xapi_DrawSWText(g_handle, 18, 18, run_tr("运行", "Run"), 0xffffffff);
-    xapi_DrawSWText(g_handle, 18, 78, run_tr("输入 ELF 文件路径，按 Enter 或“确定”运行。",
+    xapi_DrawMonoTextTop(g_handle, 18, 18, run_tr("运行", "Run"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_handle, 18, 78, run_tr("输入 ELF 文件路径，按 Enter 或“确定”运行。",
                                              "Enter an ELF path, then press Enter or OK."),
                     0x1d3557ff);
-    xapi_DrawSWText(g_handle, 18, 116, run_tr("路径:", "Path:"), 0x111111ff);
+    xapi_DrawMonoTextTop(g_handle, 18, 116, run_tr("路径:", "Path:"), 0x111111ff);
     draw_status();
 
     xapi_DeleteButton(g_handle, RUN_BTN_OK);
@@ -164,7 +165,7 @@ static int elfrun_main_impl(int argc, char *argv[], char *envp[])
     window.height = RUN_HEIGHT;
     window.sets = XWIN_NORMAL;
     xapi_CreateWindow(&g_handle, &window);
-    xapi_SetIcon(g_handle, (char *)"/system/icon/unknowexe.png");
+    xapi_SetIcon(g_handle, (char *)"/system/resources/icon/unknowexe.png");
     SetMsgPrcor(g_handle, run_message);
 
     draw_run_dialog();

@@ -7,6 +7,8 @@ use core::panic::PanicInfo;
 mod xapi_keys;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
+#[path = "../rust_text.rs"]
+mod rust_text;
 
 use crate::xapi_keys::{XKEY_DOWN, XKEY_ENTER, XKEY_ESC, XKEY_UP, XPOWER_REBOOT, XPOWER_SHUTDOWN, XWIN_FRAME_OFF};
 
@@ -177,7 +179,7 @@ unsafe extern "C" {
     fn xapi_CloseWindow(handle: Hdl);
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
-    fn xapi_DrawText(handle: Hdl, x: u32, y: u32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
     fn xapi_DrawFA(handle: Hdl, x: u32, y: u32, width: u32, name: *mut c_char, enable_trans: bool) -> i32;
     fn xapi_RefreshWindow(handle: Hdl);
     fn xapi_SearchFile(path: *mut c_char, count: *mut i32, dir: *mut *mut DirNode);
@@ -185,8 +187,7 @@ unsafe extern "C" {
     fn xapi_OpenFile(path: *mut c_char) -> *mut XFile;
     fn xapi_CloseFile(file: *mut XFile);
     fn xapi_WriteFile(filename: *mut c_char, buffer: *mut c_char, size: u64, offset: u64) -> u64;
-    fn xapi_Run(path: *mut c_char);
-    fn xapi_RunArgs(path: *mut c_char, argv: *mut *mut c_char) -> u64;
+    fn xj380_launch_desktop_entry(path: *mut c_char, argv: *mut *mut c_char) -> i64;
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
@@ -195,22 +196,32 @@ unsafe extern "C" {
 
 static ENTRIES: &[StaticEntry] = &[
     StaticEntry {
+        title_zh: "压缩文件管理器\0".as_bytes(),
+        title_en: b"XArchive\0",
+        subtitle_zh: "创建、浏览和解压 ZIP / TAR 归档\0".as_bytes(),
+        subtitle_en: b"Create, browse and extract ZIP / TAR archives\0",
+        kind: EntryKind::App,
+        path: b"/apps/system/xarchive/xarchive.elf",
+        arg: b"",
+        keywords: b"archive xarchive zip tar compress extract winrar yasuo jieya guanliqi",
+    },
+    StaticEntry {
         title_zh: b"\xe6\x96\x87\xe4\xbb\xb6\xe8\xb5\x84\xe6\xba\x90\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8\0",
         title_en: b"File Manager\0",
-        subtitle_zh: b"/apps/system/fmanager.elf\0",
-        subtitle_en: b"/apps/system/fmanager.elf\0",
+        subtitle_zh: b"/apps/system/fmanager/fmanager.elf\0",
+        subtitle_en: b"/apps/system/fmanager/fmanager.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/system/fmanager.elf",
+        path: b"/apps/system/fmanager/fmanager.elf",
         arg: b"",
         keywords: b"file fmanager explorer wenjian ziyuan guanli qi",
     },
     StaticEntry {
         title_zh: b"\xe7\xbb\x88\xe7\xab\xaf\0",
         title_en: b"Terminal\0",
-        subtitle_zh: b"/apps/system/shell.elf\0",
-        subtitle_en: b"/apps/system/shell.elf\0",
+        subtitle_zh: b"/apps/system/shell/shell.elf\0",
+        subtitle_en: b"/apps/system/shell/shell.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/system/shell.elf",
+        path: b"/apps/system/shell/shell.elf",
         arg: b"",
         keywords: b"terminal shell zhongduan mingling",
     },
@@ -220,7 +231,7 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe6\x89\x93\xe5\xbc\x80\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\xbb\xe9\xa1\xb5\0",
         subtitle_en: b"Open settings home\0",
         kind: EntryKind::Setting,
-        path: b"/apps/system/ctrlmenu.elf",
+        path: b"/apps/system/ctrlmenu/ctrlmenu.elf",
         arg: b"shortdock-open-settings",
         keywords: b"settings control system shezhi xitong ctrlmenu",
     },
@@ -230,7 +241,7 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe5\x8d\x93\xe9\x9d\xa2\xe3\x80\x81\xe4\xb8\xbb\xe9\xa2\x98\xe5\x92\x8c\xe6\x98\xbe\xe7\xa4\xba\0",
         subtitle_en: b"Desktop, theme, and display\0",
         kind: EntryKind::Setting,
-        path: b"/apps/system/ctrlmenu.elf",
+        path: b"/apps/system/ctrlmenu/ctrlmenu.elf",
         arg: b"shortdock-open-graphics",
         keywords: b"theme display graphics waiguan zhuti zhuomian xianshi",
     },
@@ -240,7 +251,7 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe6\x9f\xa5\xe7\x9c\x8b\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x89\x88\xe6\x9c\xac\0",
         subtitle_en: b"View system version\0",
         kind: EntryKind::Setting,
-        path: b"/apps/system/xjver.elf",
+        path: b"/apps/system/xjver/xjver.elf",
         arg: b"",
         keywords: b"about xjver version guanyu banben",
     },
@@ -270,7 +281,7 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe8\xbe\x93\xe5\x85\xa5 ELF \xe8\xb7\xaf\xe5\xbe\x84\xe6\x88\x96\xe5\x91\xbd\xe4\xbb\xa4\0",
         subtitle_en: b"Enter an ELF path or command\0",
         kind: EntryKind::Command,
-        path: b"/apps/system/elfrun.elf",
+        path: b"/apps/system/elfrun/elfrun.elf",
         arg: b"",
         keywords: b"run elfrun command yunxing mingling",
     },
@@ -280,47 +291,87 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe6\x9f\xa5\xe7\x9c\x8b\xe8\xbf\x9b\xe7\xa8\x8b\xe5\x92\x8c\xe6\x80\xa7\xe8\x83\xbd\0",
         subtitle_en: b"View processes and performance\0",
         kind: EntryKind::App,
-        path: b"/apps/system/taskmgr.elf",
+        path: b"/apps/system/taskmgr/taskmgr.elf",
         arg: b"",
         keywords: b"task manager process renwu jincheng xingneng",
     },
     StaticEntry {
         title_zh: b"\xe8\xae\xa1\xe7\xae\x97\xe5\x99\xa8\0",
         title_en: b"Calculator\0",
-        subtitle_zh: b"/apps/builtin/calc.elf\0",
-        subtitle_en: b"/apps/builtin/calc.elf\0",
+        subtitle_zh: b"/apps/builtin/calc/calc.elf\0",
+        subtitle_en: b"/apps/builtin/calc/calc.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/builtin/calc.elf",
+        path: b"/apps/builtin/calc/calc.elf",
         arg: b"",
         keywords: b"calc calculator jisuanqi",
     },
     StaticEntry {
+        title_zh: b"\xe6\x9d\x83\xe9\x99\x90\xe6\xb5\x8b\xe8\xaf\x95\0",
+        title_en: b"Permission Demo\0",
+        subtitle_zh: b"Visitor / R W CS NV SV SR SW\0",
+        subtitle_en: b"Test file access, consent, denial and process inheritance\0",
+        kind: EntryKind::App,
+        path: b"/apps/permission-demo/permission-demo.elf",
+        arg: b"",
+        keywords: b"permission permissions demo visitor test quanxian ceshi",
+    },
+    StaticEntry {
+        title_zh: b"\xe9\x97\xb9\xe9\x92\x9f\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
+        title_en: b"Clock & Stopwatch\0",
+        subtitle_zh: b"\xe9\x97\xe9\x92\x9f\xe3\x80\x81\xe9\x87\x8d\xe5\xa4\x8d\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
+        subtitle_en: b"Alarms, repeat schedules, and stopwatch\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/alarmclock/alarmclock.elf",
+        arg: b"",
+        keywords: b"clock alarm stopwatch timer shijian naozhong miaobiao",
+    },
+    StaticEntry {
         title_zh: b"\xe6\x96\x87\xe6\x9c\xac\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8\0",
         title_en: b"Text Editor\0",
-        subtitle_zh: b"/apps/builtin/texter.elf\0",
-        subtitle_en: b"/apps/builtin/texter.elf\0",
+        subtitle_zh: b"/apps/builtin/texter/texter.elf\0",
+        subtitle_en: b"/apps/builtin/texter/texter.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/builtin/texter.elf",
+        path: b"/apps/builtin/texter/texter.elf",
         arg: b"",
         keywords: b"text editor texter wenben bianji",
     },
     StaticEntry {
+        title_zh: b"xPhoton \xe7\xbb\x98\xe5\x9b\xbe\0",
+        title_en: b"xPhoton\0",
+        subtitle_zh: b"/apps/builtin/xphoton/xphoton.elf\0",
+        subtitle_en: b"/apps/builtin/xphoton/xphoton.elf\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/xphoton/xphoton.elf",
+        arg: b"",
+        keywords: b"xphoton paint draw drawing bitmap huitu huatu",
+    },
+    StaticEntry {
         title_zh: b"\xe5\x9b\xbe\xe7\x89\x87\xe6\x9f\xa5\xe7\x9c\x8b\xe5\x99\xa8\0",
         title_en: b"Image Viewer\0",
-        subtitle_zh: b"/apps/builtin/picturer.elf\0",
-        subtitle_en: b"/apps/builtin/picturer.elf\0",
+        subtitle_zh: b"/apps/builtin/picturer/picturer.elf\0",
+        subtitle_en: b"/apps/builtin/picturer/picturer.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/builtin/picturer.elf",
+        path: b"/apps/builtin/picturer/picturer.elf",
         arg: b"",
         keywords: b"picture image viewer picturer tupian chakankan",
     },
     StaticEntry {
+        title_zh: b"\xe7\x9b\xb8\xe5\x86\x8c\0",
+        title_en: b"Gallery\0",
+        subtitle_zh: b"\xe6\xb5\x8f\xe8\xa7\x88\xe3\x80\x81\xe6\x90\x9c\xe7\xb4\xa2\xe5\x92\x8c\xe7\xae\xa1\xe7\x90\x86\xe7\x85\xa7\xe7\x89\x87\0",
+        subtitle_en: b"Browse, search and manage photos\0",
+        kind: EntryKind::App,
+        path: b"/apps/builtin/gallery/gallery.elf",
+        arg: b"",
+        keywords: b"gallery album photos photo pictures xiangce zhaopian tupian",
+    },
+    StaticEntry {
         title_zh: b"\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\0",
         title_en: b"Browser\0",
-        subtitle_zh: b"/apps/builtin/browser.elf\0",
-        subtitle_en: b"/apps/builtin/browser.elf\0",
+        subtitle_zh: b"/apps/builtin/browser/browser.elf\0",
+        subtitle_en: b"/apps/builtin/browser/browser.elf\0",
         kind: EntryKind::App,
-        path: b"/apps/builtin/browser.elf",
+        path: b"/apps/builtin/browser/browser.elf",
         arg: b"",
         keywords: b"browser web liulanqi wangye",
     },
@@ -330,13 +381,13 @@ static ENTRIES: &[StaticEntry] = &[
         subtitle_zh: b"\xe6\x89\x93\xe5\xbc\x80\xe6\x96\x87\xe4\xbb\xb6\xe8\xb5\x84\xe6\xba\x90\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8\0",
         subtitle_en: b"Open File Manager\0",
         kind: EntryKind::Setting,
-        path: b"/apps/system/fmanager.elf",
+        path: b"/apps/system/fmanager/fmanager.elf",
         arg: b"/",
         keywords: b"disk partition root cipan fenqu genmulu",
     },
 ];
 
-static APP_DIRS: &[&[u8]] = &[b"/apps/system", b"/apps/builtin"];
+static APP_DIRS: &[&[u8]] = &[b"/apps/system", b"/apps/builtin", b"/apps/thirdparty", b"/apps/xingji-pinyin", b"/apps"];
 static FILE_SEARCH_DIRS: &[&[u8]] = &[b"/system", b"/system/resources"];
 
 static mut WINDOW_HANDLE: Hdl = 0;
@@ -1074,6 +1125,40 @@ fn commit_best_results(state: &mut LauncherState, candidates: &[Candidate; MAX_C
     }
 }
 
+// Snapshot package directories before scanning their contents: the inner scan
+// reuses DIR_BUFFER, so retaining references into it would lose outer entries.
+fn scan_app_packages(
+    state: &mut LauncherState,
+    root: &[u8],
+    query: &[u8],
+    candidates: &mut [Candidate; MAX_CANDIDATES],
+    candidate_count: &mut usize,
+) {
+    let mut directories = [[0u8; PATH_CAP]; DIRNODE_COUNT];
+    let mut directory_count = 0usize;
+    let mut path = [0u8; PATH_CAP];
+    copy_bytes(&mut path, root);
+    unsafe {
+        let mut count = 0i32;
+        let mut entries: *mut DirNode = core::ptr::null_mut();
+        xapi_SearchFile(path.as_mut_ptr() as *mut c_char, &mut count, &mut entries);
+        if count > 0 && !entries.is_null() {
+            let available = core::cmp::min(count as usize, DIRNODE_COUNT);
+            for i in 0..available {
+                let entry = &*entries.add(i);
+                if entry.filetype == 1 && entry.filename[0] != b'.' {
+                    path_join(&mut directories[directory_count], root, &entry.filename);
+                    directory_count += 1;
+                }
+            }
+        }
+        if count >= 0 { xapi_SearchFile_freem(entries, count); }
+    }
+    for i in 0..directory_count {
+        scan_dir_candidates(state, &directories[i], query, true, candidates, candidate_count);
+    }
+}
+
 fn build_results(state: &mut LauncherState) {
     if !state.recents_loaded {
         load_recent_items(state);
@@ -1096,7 +1181,7 @@ fn build_results(state: &mut LauncherState) {
 
     let mut d = 0usize;
     while d < APP_DIRS.len() {
-        scan_dir_candidates(state, APP_DIRS[d], &query, true, &mut candidates, &mut candidate_count);
+        scan_app_packages(state, APP_DIRS[d], &query, &mut candidates, &mut candidate_count);
         d += 1;
     }
 
@@ -1254,10 +1339,10 @@ fn draw_window(handle: Hdl) {
         xapi_DrawRect(handle, 16, 66, WINDOW_WIDTH - 17, 66, COLOR_LINE, true);
         xapi_DrawFA(handle, 34, 33, 16, c"file".as_ptr() as *mut c_char, false);
         if STATE.query_len == 0 {
-            xapi_DrawText(
+            xapi_DrawTextTop(
                 handle,
                 66,
-                31,
+                rust_text::reference_y(16, 50, 15) as i32,
                 tr_cstr(
                     c"\xe8\xbe\x93\xe5\x85\xa5\xe5\xba\x94\xe7\x94\xa8\xe5\x90\x8d\xe3\x80\x81\xe6\x96\x87\xe4\xbb\xb6\xe5\x90\x8d\xe3\x80\x81\xe8\xae\xbe\xe7\xbd\xae\xe3\x80\x81\xe9\x87\x8d\xe5\x90\xaf".as_ptr(),
                     c"Search apps, files, settings, commands".as_ptr(),
@@ -1266,7 +1351,7 @@ fn draw_window(handle: Hdl) {
                 COLOR_MUTED,
             );
         } else {
-            xapi_DrawText(handle, 66, 31, STATE.query.as_mut_ptr() as *mut c_char, 15, COLOR_TEXT);
+            xapi_DrawTextTop(handle, 66, rust_text::reference_y(16, 50, 15) as i32, STATE.query.as_mut_ptr() as *mut c_char, 15, COLOR_TEXT);
         }
 
         let mut i = 0;
@@ -1276,9 +1361,9 @@ fn draw_window(handle: Hdl) {
         }
 
         if STATE.result_count == 0 {
-            xapi_DrawText(handle, 34, 110, STATE.status.as_mut_ptr() as *mut c_char, 12, COLOR_ERROR);
+            xapi_DrawTextTop(handle, 34, 110, STATE.status.as_mut_ptr() as *mut c_char, 12, COLOR_ERROR);
         } else {
-            xapi_DrawText(handle, 28, WINDOW_HEIGHT - 30, STATE.status.as_mut_ptr() as *mut c_char, 10, COLOR_MUTED);
+            xapi_DrawTextTop(handle, 28, (WINDOW_HEIGHT - 30) as i32, STATE.status.as_mut_ptr() as *mut c_char, 10, COLOR_MUTED);
         }
 
         xapi_RefreshWindow(handle);
@@ -1298,9 +1383,9 @@ fn draw_result_row(handle: Hdl, index: usize) {
 
         let item = STATE.results[index];
         xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
-        xapi_DrawText(handle, 64, (y + 5) as u32, result_title(&mut STATE, item), 11, COLOR_TEXT);
-        xapi_DrawText(handle, 250, (y + 6) as u32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
-        xapi_DrawText(handle, 632, (y + 6) as u32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 64, rust_text::reference_y(y, ROW_HEIGHT - 2, 11) as i32, result_title(&mut STATE, item), 11, COLOR_TEXT);
+        xapi_DrawTextTop(handle, 250, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
+        xapi_DrawTextTop(handle, 632, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
         xapi_DrawRect(handle, 28, (y + ROW_HEIGHT - 1) as u32, WINDOW_WIDTH - 28, (y + ROW_HEIGHT - 1) as u32, COLOR_LINE, true);
     }
 }
@@ -1368,11 +1453,10 @@ fn close_launcher() {
 fn run_with_optional_arg(path: &mut [u8], arg: &mut [u8]) -> bool {
     unsafe {
         if cstr_len(arg) == 0 {
-            xapi_Run(path.as_mut_ptr() as *mut c_char);
-            return true;
+            return xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0;
         }
         let mut argv = [arg.as_mut_ptr() as *mut c_char, core::ptr::null_mut()];
-        xapi_RunArgs(path.as_mut_ptr() as *mut c_char, argv.as_mut_ptr()) > 0
+        xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, argv.as_mut_ptr()) >= 0
     }
 }
 
@@ -1397,22 +1481,25 @@ fn run_file(index: usize) -> bool {
         let mut arg = result.path;
         let ok = if result.filetype == 1 {
             let mut fmanager = [0u8; PATH_CAP];
-            copy_bytes(&mut fmanager, b"/apps/system/fmanager.elf");
+            copy_bytes(&mut fmanager, b"/apps/system/fmanager/fmanager.elf");
             run_with_optional_arg(&mut fmanager, &mut arg)
         } else if is_executable_path(&path) {
-            xapi_Run(path.as_mut_ptr() as *mut c_char);
-            true
+            xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
+        } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
+            let mut archiver = [0u8; PATH_CAP];
+            copy_bytes(&mut archiver, b"/apps/system/xarchive/xarchive.elf");
+            run_with_optional_arg(&mut archiver, &mut arg)
         } else if has_suffix(&path, b".png")
             || has_suffix(&path, b".jpg")
             || has_suffix(&path, b".jpeg")
             || has_suffix(&path, b".bmp")
         {
             let mut viewer = [0u8; PATH_CAP];
-            copy_bytes(&mut viewer, b"/apps/builtin/picturer.elf");
+            copy_bytes(&mut viewer, b"/apps/builtin/picturer/picturer.elf");
             run_with_optional_arg(&mut viewer, &mut arg)
         } else {
             let mut editor = [0u8; PATH_CAP];
-            copy_bytes(&mut editor, b"/apps/builtin/texter.elf");
+            copy_bytes(&mut editor, b"/apps/builtin/texter/texter.elf");
             run_with_optional_arg(&mut editor, &mut arg)
         };
 
@@ -1430,7 +1517,9 @@ fn run_direct_path() -> bool {
         }
         let mut path = [0u8; PATH_CAP];
         copy_bytes(&mut path, &STATE.query);
-        xapi_Run(path.as_mut_ptr() as *mut c_char);
+        if xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) < 0 {
+            return false;
+        }
         record_recent_path(&path, 0);
         true
     }
@@ -1444,8 +1533,18 @@ fn run_selected() {
         let item = STATE.results[STATE.selected];
         let power_action = power_action_for_item(item);
         if power_action != 0 {
-            xapi_PowerAction(power_action);
-            close_launcher();
+            if (xapi_PowerAction(power_action) as i64) < 0 {
+                copy_bytes(
+                    &mut STATE.status,
+                    tr_bytes(
+                        b"\xe6\x9d\x83\xe9\x99\x90\xe8\xa2\xab\xe6\x8b\x92\xe7\xbb\x9d\xe6\x88\x96\xe7\x94\xb5\xe6\xba\x90\xe6\x93\x8d\xe4\xbd\x9c\xe5\xa4\xb1\xe8\xb4\xa5",
+                        b"Permission denied or power action failed",
+                    ),
+                );
+                STATE.redraw = true;
+            } else {
+                close_launcher();
+            }
             return;
         }
 
@@ -1541,7 +1640,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         };
 
         xapi_CreateWindow(&raw mut WINDOW_HANDLE, &mut window);
-        xapi_SetIcon(WINDOW_HANDLE, c"/system/icon/settings.png".as_ptr() as *mut c_char);
+        xapi_SetIcon(WINDOW_HANDLE, c"/system/resources/icon/settings.png".as_ptr() as *mut c_char);
         SetMsgPrcor(WINDOW_HANDLE, message_handler);
         draw_window(WINDOW_HANDLE);
 

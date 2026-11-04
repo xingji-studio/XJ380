@@ -50,7 +50,14 @@ namespace litehtml
 		typedef std::shared_ptr<document>	ptr;
 		typedef std::weak_ptr<document>		weak_ptr;
 	private:
+        friend class element;
+        // Render-token limits belong to this document. Keep them independent
+        // across nested document builds and freestanding runtimes without TLS.
+        unsigned m_text_render_depth = 0;
+        unsigned m_text_render_parts = 0;
+        size_t m_text_render_bytes = 0;
 		std::shared_ptr<element>			m_root;
+        pointF                                  m_fixed_draw_origin;
 		std::shared_ptr<render_item>		m_root_render;
 		document_container*					m_container;
 		fonts_map							m_fonts;
@@ -78,7 +85,11 @@ namespace litehtml
 		document_mode					mode() const { return m_mode; }
 		uint_ptr						get_font(const font_description& descr, font_metrics* fm);
 		pixel_t							render(pixel_t max_width, render_type rt = render_all);
-		void							draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip);
+        // Fixed boxes use logical viewport coordinates. Embedders with toolbar
+        // chrome supply its paint origin independently from document scroll.
+        void draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip,
+                  pixel_t fixed_x = 0, pixel_t fixed_y = 0);
+        pointF fixed_draw_origin() const { return m_fixed_draw_origin; }
 		web_color						get_def_color()	{ return m_def_color; }
 		void 							cvt_units(css_length& val, const font_metrics& metrics, pixel_t size) const;
 		pixel_t							to_pixels(const css_length& val, const font_metrics& metrics, pixel_t size) const;
@@ -106,6 +117,8 @@ namespace litehtml
 		std::shared_ptr<const element>	get_over_element() const { return m_over_element; }
 
 		void							append_children_from_string(element& parent, const char* str, bool replace_existing);
+		// XJ380: rebuild layout/styles after DOM mutation while preserving element identities.
+		void rebuild();
 		void							dump(dumper& cout);
 
 		// see doc/document_createFromString.txt
