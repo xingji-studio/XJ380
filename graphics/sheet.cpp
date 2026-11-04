@@ -722,31 +722,40 @@ void setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num)
 
 void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
 {
-    if (!csheet) return;
+    if (sht == NULL || csheet == NULL) return;
     lock_sheet_manager();
-    SheetIsCreating = true;
-    
-    if (csheet->front == NULL) {
-        sht->start = csheet->next;
-        if (csheet->next) {
-            csheet->next->front = NULL;
-        }
-    } else if (csheet->next == NULL) {
-        csheet->front->next = NULL;
-    } else {
-        csheet->front->next = csheet->next;
-        csheet->next->front = csheet->front;
+    // A second removal may arrive after the first detached this identity. Do
+    // not dereference it unless this manager still owns the node.
+    if (!sheet_contains(sht, csheet))
+    {
+        unlock_sheet_manager();
+        return;
     }
-    
-    // 释放内存
-    free(csheet->buffer);
-    memset(csheet, 0, sizeof(SHEET));
-    free((void *)(csheet));
-    sht->sheet_num--;
+    SheetIsCreating = true;
 
+    if (csheet->front == NULL)
+    {
+        sht->start = csheet->next;
+        if (csheet->next) csheet->next->front = NULL;
+    }
+    else
+    {
+        csheet->front->next = csheet->next;
+        if (csheet->next) csheet->next->front = csheet->front;
+    }
+    void *buffer = csheet->buffer;
+    sht->sheet_num--;
     sheet_manager_note_mutation();
     SheetIsCreating = false;
     unlock_sheet_manager();
+
+    // All compositor source references are scoped to a manager-locked chunk.
+    // Detachment and generation publication retire both resources before any
+    // later chunk can rediscover them. Allocation cleanup can then run with
+    // the caller's IRQ state restored, without holding this metadata lock.
+    free(buffer);
+    memset(csheet, 0, sizeof(SHEET));
+    free(csheet);
 }
 
 static bool is_raiseable_window_sheet(const SHEET *sheet)
@@ -925,77 +934,113 @@ static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, i
     return true;
 }
 
-static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
-                                   uint64_t expected_generation, compose_entry *entries, size_t expected_entries,
-                                   SHEET_BUFFER *pixels, size_t expected_pixel_bytes, size_t *captured_entries)
+static constexpr size_t SHEET_SNAPSHOT_LOCK_BYTES = 64 * 1024;
+
+static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
+                                         uint64_t expected_generation, size_t ordinal, compose_entry *entry,
+                                         SHEET_BUFFER *pixels, size_t pixel_capacity, size_t *copied_pixels,
+                                         size_t *entry_bytes)
 {
-    if (sht == NULL || captured_entries == NULL) return false;
-
-    *captured_entries = 0;
     lock_sheet_manager();
-
-    // Copy pixels while the manager lock pins the sheet and backing buffer,
-    // but never allocate, decode images, or perform composition under it.
+    // Check before touching the list: a previous chunk may have been followed
+    // by deletion, buffer replacement, or reordering. Only scalar ordinals and
+    // offsets survive between chunks; source pointers never leave this lock.
     if (__atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE) != expected_generation)
     {
         unlock_sheet_manager();
         return false;
     }
 
-    size_t pixel_offset = 0;
-    size_t entry_index = 0;
-    bool valid = true;
+    size_t eligible_index = 0;
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
-        int vx0;
-        int vy0;
-        int vx1;
-        int vy1;
+        int vx0, vy0, vx1, vy1;
         if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
             !is_valid_sheet_buffer(st->buffer))
-        {
             continue;
-        }
+        if (eligible_index++ != ordinal) continue;
 
-        size_t copy_pixels;
-        size_t copy_bytes;
-        if (entry_index >= expected_entries ||
-            !checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
+        size_t copy_pixels, copy_bytes;
+        if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
             !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
-            pixel_offset > expected_pixel_bytes || copy_bytes > expected_pixel_bytes - pixel_offset)
+            copy_bytes > pixel_capacity || *copied_pixels >= copy_pixels)
         {
-            valid = false;
-            break;
+            unlock_sheet_manager();
+            return false;
         }
 
         int copy_x = vx0 - st->bx;
         int copy_y = vy0 - st->by;
         int copy_width = vx1 - vx0;
         int copy_height = vy1 - vy0;
-        SHEET_BUFFER *copy = pixels + pixel_offset / sizeof(SHEET_BUFFER);
+        *entry = {st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height,
+                  pixels, st == dock_ct_sheet};
+        *entry_bytes = copy_bytes;
+        size_t offset = *copied_pixels;
+        size_t budget = SHEET_SNAPSHOT_LOCK_BYTES / sizeof(SHEET_BUFFER);
         SHEET_BUFFER *source = (SHEET_BUFFER *)st->buffer;
-        for (int row = 0; row < copy_height; row++)
+        while (offset < copy_pixels && budget != 0)
         {
-            memcpy(copy + (size_t)row * copy_width,
-                   source + (size_t)(copy_y + row) * st->width + copy_x,
-                   (size_t)copy_width * sizeof(SHEET_BUFFER));
+            size_t row = offset / (size_t)copy_width;
+            size_t column = offset % (size_t)copy_width;
+            size_t count = (size_t)copy_width - column;
+            if (count > copy_pixels - offset) count = copy_pixels - offset;
+            if (count > budget) count = budget;
+            memcpy(pixels + offset,
+                   source + ((size_t)copy_y + row) * st->width + (size_t)copy_x + column,
+                   count * sizeof(SHEET_BUFFER));
+            offset += count;
+            budget -= count;
         }
-
-        entries[entry_index++] = {
-            st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height, copy,
-            st == dock_ct_sheet};
-        pixel_offset += copy_bytes;
+        *copied_pixels = offset;
+        unlock_sheet_manager();
+        return true;
     }
-
-    if (__atomic_load_n(&g_sheet_generation, __ATOMIC_ACQUIRE) != expected_generation ||
-        entry_index != expected_entries || pixel_offset != expected_pixel_bytes)
-    {
-        valid = false;
-    }
-
-    if (valid) *captured_entries = entry_index;
     unlock_sheet_manager();
-    return valid;
+    return false;
+}
+
+static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
+                                   uint64_t expected_generation, compose_entry *entries, size_t expected_entries,
+                                   SHEET_BUFFER *pixels, size_t expected_pixel_bytes, size_t *captured_entries)
+{
+    if (sht == NULL || captured_entries == NULL) return false;
+    *captured_entries = 0;
+    if ((expected_entries != 0 && (entries == NULL || pixels == NULL)) ||
+        expected_pixel_bytes % sizeof(SHEET_BUFFER) != 0)
+        return false;
+
+    // Transactional writers commit their pixels and generation under the same
+    // manager lock (EndPaint, native controls, resize, dock). Legacy drawing
+    // that already writes without that lock remains nontransactional; this
+    // snapshot does not add an atomic-frame guarantee for those old writers.
+    size_t pixel_offset = 0;
+    for (size_t index = 0; index < expected_entries; ++index)
+    {
+        size_t copied_pixels = 0, entry_bytes = 0;
+        do
+        {
+            if (!capture_sheet_snapshot_chunk(sht, bex1, bey1, bex2, bey2, expected_generation, index,
+                                              &entries[index], pixels + pixel_offset / sizeof(SHEET_BUFFER),
+                                              expected_pixel_bytes - pixel_offset, &copied_pixels, &entry_bytes))
+                return false;
+        } while (copied_pixels < entry_bytes / sizeof(SHEET_BUFFER));
+        pixel_offset += entry_bytes;
+    }
+
+    // Validate the entire private capture before composition or presentation.
+    // A failed attempt leaves only disposable scratch bytes; the caller retries
+    // and never combines chunks from different published generations.
+    size_t final_entries, final_bytes;
+    uint64_t final_generation;
+    if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2,
+                                       &final_entries, &final_bytes, &final_generation) ||
+        final_generation != expected_generation || final_entries != expected_entries ||
+        final_bytes != expected_pixel_bytes || pixel_offset != expected_pixel_bytes)
+        return false;
+
+    *captured_entries = expected_entries;
+    return true;
 }
 
 static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
@@ -1014,31 +1059,38 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     bool snapshot_ready = false;
     constexpr int kSnapshotAttempts = 3;
 
-    for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
     {
-        size_t planned_entries = 0;
-        size_t planned_pixel_bytes = 0;
-        uint64_t generation = 0;
-        if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries,
-                                           &planned_pixel_bytes, &generation))
+        // A complete capture must finish even while another CPU continuously
+        // publishes EndPaint frames. This lifetime gate is a preemptible,
+        // recursive owner gate, not a spin lock; every pixel chunk below still
+        // restores IRQs. Release it before composition/presentation.
+        WindowLifetimeGuard snapshot_lifetime;
+        for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
         {
-            write_serial_string("Sheet snapshot size calculation overflowed.\n");
-            break;
-        }
+            size_t planned_entries = 0;
+            size_t planned_pixel_bytes = 0;
+            uint64_t generation = 0;
+            if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries,
+                                               &planned_pixel_bytes, &generation))
+            {
+                write_serial_string("Sheet snapshot size calculation overflowed.\n");
+                break;
+            }
 
-        if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
-        {
-            write_serial_string("Sheet snapshot allocation failed.\n");
-            break;
-        }
+            if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
+            {
+                write_serial_string("Sheet snapshot allocation failed.\n");
+                break;
+            }
 
-        size_t captured_entries = 0;
-        if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
-                                   g_compose_pixels, planned_pixel_bytes, &captured_entries))
-        {
-            entries = g_compose_entries;
-            entry_count = captured_entries;
-            snapshot_ready = true;
+            size_t captured_entries = 0;
+            if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
+                                       g_compose_pixels, planned_pixel_bytes, &captured_entries))
+            {
+                entries = g_compose_entries;
+                entry_count = captured_entries;
+                snapshot_ready = true;
+            }
         }
     }
 

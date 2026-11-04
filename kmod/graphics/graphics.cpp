@@ -28,10 +28,12 @@
 #include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
+#include <syscall/message_queue.h>
 #include <task/pcb.h>
 #include <task/kernel_worker.h>
 #include <ttf.h>
 #include <user/user.h>
+#include <graphics/task_dock.h>
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
@@ -95,18 +97,15 @@ void serial_redraw_screen_overlay()
 
 void serial_show_screen_overlay_now()
 {
+    // Only this worker renders the overlay; a displayed trusted dialog also
+    // suppresses it while its underlying permission request is being retired.
+    if (graphics_permissions_active()) return;
     serial_overlay_show_now();
 }
 
 static bool graphics_message_pipe_valid(tcb_t task)
 {
-    if (task == NULL || task->parent_group == NULL || task->message_pipe_write_fd < 0) return false;
-    fd_file_handle *handle =
-        (fd_file_handle *)queue_get(task->parent_group->file_open, (size_t)task->message_pipe_write_fd);
-    if (handle == NULL || handle->node == NULL || !(handle->node->type & file_pipe) || handle->node->handle == NULL)
-        return false;
-    pipe_specific_t *pipe = (pipe_specific_t *)handle->node->handle;
-    return pipe != NULL && pipe->write && pipe->info != NULL;
+    return message_window_channel_valid(task);
 }
 
 void init_window_message(WINDOWLSP window, MsgPrcor func)
@@ -122,7 +121,7 @@ void init_window_message(WINDOWLSP window, MsgPrcor func)
     current->message_pipe_read_fd = -1;
     current->message_pipe_write_fd = -1;
     int pipefd[2] = {-1, -1};
-    if ((int64_t)sys_pipe2(pipefd, 0, 0, 0, 0, 0, NULL) < 0)
+    if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
     {
         write_serial_string("graphics: window message pipe create failed\n");
         return;
@@ -184,7 +183,7 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
     return true;
 }
 
-static void graphics_dispatch_input()
+static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
     graphics_permissions_poll();
@@ -192,8 +191,12 @@ static void graphics_dispatch_input()
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
     get_keyboard_input();
     GraphicsRawInput event;
-    for (unsigned i = 0; i < 64 && graphics_input_pop(&event); ++i)
+    unsigned handled = 0;
+    for (; handled < 64 && graphics_input_pop(&event); ++handled)
     {
+        // Hit testing and delivery must refer to the same live window. The
+        // outer polls below may wait for services, so they stay outside it.
+        WindowLifetimeGuard input_lifetime;
         if (event.kind == GraphicsRawInputKind::Resync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
@@ -230,11 +233,58 @@ static void graphics_dispatch_input()
         write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
                          (unsigned long long)overflow.motion_dropped,
                          (unsigned long long)overflow.critical_overflows);
+    return handled == 64;
+}
+
+static void graphics_worker_poll_wait(bool input_batch_full)
+{
+    // A full batch may leave ordered input queued: service it again immediately.
+    // Otherwise this permanent service worker is idle. All window/metadata
+    // guards and the compositor gate have returned before this poll interval.
+    if (input_batch_full) scheduler_yield();
+    else scheduler_sleep_ns(1000000ULL);
 }
 
 uint64_t do_xapi_PowerAction(uint64_t action)
 {
     return OpenXJ380Socket_PowerAction(action);
+}
+
+static void graphics_process_pending_mouse()
+{
+    if (!ms_dec.need_flush && !ms_dec.win_move_pending && !ms_dec.win_resize_pending) return;
+    // Deferred drag/resize and hover work also follows window/sheet pointers.
+    // Message publication is nonblocking; its pipe worker runs outside this gate.
+    WindowLifetimeGuard lifetime;
+    process_mouse_info();
+}
+
+static bool graphics_window_present(const char *path)
+{
+    WindowLifetimeGuard lifetime;
+    return find_window_by_exe_path(xwmii, path) != NULL;
+}
+
+static bool graphics_window_lifetime_call(uint64_t number)
+{
+    switch (number)
+    {
+    case XAPI_WINDOW_PAINT:
+    case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
+    case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
+    case XAPI_DRAW_RECT_FILL: case XAPI_TEXT_LAYOUT: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L:
+    case XAPI_DRAW_TEXT_SW: case XAPI_DRAW_BMP: case XAPI_DRAW_PNG: case XAPI_DRAW_PICTURE:
+    case XAPI_LOAD_PICTURE: case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR:
+    case XAPI_READBUFFER: case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA:
+    case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
+    case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
+    case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
+    case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
+    case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
+    case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU:
+        return true;
+    default: return false;
+    }
 }
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
@@ -243,6 +293,10 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     uint64_t started_ns = nanoTime();
 #endif
     if (regs == NULL) return false;
+    // Do not pin a half-initialized window manager while waiting for startup.
+    if (syscall_number == XAPI_CREATE_WINDOW)
+        while (!winRD_lock) scheduler_yield();
+    WindowLifetimeGuard lifetime(graphics_window_lifetime_call(syscall_number));
     WindowPaintCall paint_call(syscall_number, regs->rdi);
     if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
     switch (syscall_number)
@@ -413,6 +467,7 @@ static void graphics_worker(void *argument)
 
     user_session_use_root();
     init_xuls();
+    task_dock_service_init();
     if (installer_boot)
     {
         // The normal credential launcher gives an explicit bootstrap Admin
@@ -422,22 +477,24 @@ static void graphics_worker(void *argument)
         write_serial_fmt("graphics: installer launch result=%d\n", result);
         while (true)
         {
-            graphics_dispatch_input();
+            bool input_batch_full = graphics_dispatch_input();
             toast_manager_flush();
-            if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+            service_task_dock();
+            graphics_process_pending_mouse();
             flush_sheet_damage_queue(sht_img);
             serial_show_screen_overlay_now();
-            scheduler_yield();
+            graphics_worker_poll_wait(input_batch_full);
         }
     }
     create_user_process_from_file((char *)"/apps/system/login/login.elf", NULL, NULL);
     while (!user_session_is_ready() || current_user == NULL || current_user->user_type == XUT_Root)
     {
-        graphics_dispatch_input();
-        if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+        bool input_batch_full = graphics_dispatch_input();
+        service_task_dock();
+        graphics_process_pending_mouse();
         flush_sheet_damage_queue_now(sht_img);
         serial_show_screen_overlay_now();
-        scheduler_yield();
+        graphics_worker_poll_wait(input_batch_full);
     }
     ime_enable();
     ime_service();
@@ -447,12 +504,13 @@ static void graphics_worker(void *argument)
 
     constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
     uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
-    while (find_window_by_exe_path(xwmii, desktop_path) == NULL && nanoTime() < desktop_deadline)
+    while (!graphics_window_present(desktop_path) && nanoTime() < desktop_deadline)
     {
+        service_task_dock();
         flush_sheet_damage_queue_now(sht_img);
-        scheduler_yield();
+        graphics_worker_poll_wait(false);
     }
-    if (find_window_by_exe_path(xwmii, desktop_path) == NULL)
+    if (!graphics_window_present(desktop_path))
         write_serial_fmt("graphics: desktop window startup timed out\n");
 
     const char *dock_path = "/apps/system/dock/dock.elf";
@@ -464,23 +522,25 @@ static void graphics_worker(void *argument)
         dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
         write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
         uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
-        while (find_window_by_exe_path(xwmii, dock_path) == NULL && nanoTime() < dock_deadline)
+        while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
         {
+            service_task_dock();
             flush_sheet_damage_queue_now(sht_img);
-            scheduler_yield();
+            graphics_worker_poll_wait(false);
         }
-        if (find_window_by_exe_path(xwmii, dock_path) != NULL) break;
+        if (graphics_window_present(dock_path)) break;
         write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
     }
 
     while (true)
     {
-        graphics_dispatch_input();
+        bool input_batch_full = graphics_dispatch_input();
         toast_manager_flush();
-        if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending) process_mouse_info();
+        service_task_dock();
+        graphics_process_pending_mouse();
         flush_sheet_damage_queue(sht_img);
         serial_show_screen_overlay_now();
-        scheduler_yield();
+        graphics_worker_poll_wait(input_batch_full);
     }
 }
 

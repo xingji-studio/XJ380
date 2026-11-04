@@ -19,8 +19,10 @@
 #include <serial_overlay.h>
 #include <stdio.h>
 #include <syscall/pxapi.h>
+#include <syscall/message_queue.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
+#include <task/scheduler.h>
 #include <user/ctrlmenu.h>
 #include <user/user.h>
 #include <xapi_xml.h>
@@ -62,11 +64,16 @@ EXPORT_SYMBOL(create_user_process_singleton_from_file);
 EXPORT_SYMBOL(xj380_launch_control_center);
 EXPORT_SYMBOL(delay_ms);
 EXPORT_SYMBOL(delay_s_hp);
+EXPORT_SYMBOL(scheduler_task_referenced);
 EXPORT_SYMBOL(do_message);
+EXPORT_SYMBOL(message_window_channel_valid);
+EXPORT_SYMBOL(message_post_window);
+EXPORT_SYMBOL(message_post_notification);
 EXPORT_SYMBOL(mutex_lock);
 EXPORT_SYMBOL(mutex_lock_recoverable);
 EXPORT_SYMBOL(mutex_unlock);
 EXPORT_SYMBOL(mutex_abort_for_process);
+EXPORT_SYMBOL(process_close_window_thread);
 EXPORT_SYMBOL(kill_thread);
 EXPORT_SYMBOL(lazy_tryalloc);
 EXPORT_SYMBOL(translate_address);

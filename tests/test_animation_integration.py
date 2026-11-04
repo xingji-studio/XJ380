@@ -59,9 +59,11 @@ class AnimationIntegrationTests(unittest.TestCase):
                                "    case XAPI_IME_SET_CONTEXT:")
         kernel_cases = section("special/syscall.cpp", "    case XAPI_CREATE_WINDOW:",
                                "    case XAPI_IME_REGISTER:")
+        definitions = "\n".join((ROOT / path).read_text() for path in
+                                ("include/syscall/pxapi.h", "include/xtext.h", "include/xpaint.h"))
         macros = "\n".join(
             f"#define {key} {value}" for key, value in re.findall(
-                r"^#define\s+(XAPI_\w+)\s+(\d+)\b", (ROOT / "include/syscall/pxapi.h").read_text(), re.M
+                r"^#define\s+(XAPI_\w+)\s+(\d+)\b", definitions, re.M
             ) if not key.startswith("XAPI_ANIMATION_")
         )
         source = r"""
@@ -88,7 +90,7 @@ MODULE_CASES
     }
     return true;
 }
-static bool OpenXJ380Socket_DispatchSyscall(uint64_t number, X64_REGS *regs)
+static bool dispatch_preemptible_graphics(uint64_t number, X64_REGS *regs)
 { return module_present && module_dispatch(number, regs); }
 static void kernel_dispatch(uint64_t syscall_number, X64_REGS *regs)
 {

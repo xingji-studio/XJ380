@@ -1,3 +1,4 @@
+#include <syscall/message_queue.h>
 #include <errno.h>
 #include <cpu/lock.h>
 #include <mutex.h>
@@ -81,8 +82,11 @@ typedef struct ToastManager
 static ToastManager g_toast_mgr;
 static mutex_t      g_toast_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
+// Snapshot only presence under the window gate. Never call while holding the
+// toast mutex: input and exit already use window gate -> toast mutex order.
 static bool toast_visible_desktop_ready()
 {
+    WindowLifetimeGuard lifetime;
     if (!allow_to_flush || sht_img == NULL || top_ct_sheet == NULL || xwmii == NULL || desktop_done == false)
     {
         return false;
@@ -741,11 +745,6 @@ static uint64_t toast_show_request(const XApiNotificationRequest *req, uint64_t 
     }
 
     if (mutex_lock(&g_toast_lock) < 0) return (uint64_t)-EBUSY;
-    if (!toast_visible_desktop_ready())
-    {
-        mutex_unlock(&g_toast_lock);
-        return 0;
-    }
 
     int slot = toast_find_key_slot(owner_pid, req->key);
     if (slot < 0) slot = toast_make_bottom_slot();
@@ -816,8 +815,9 @@ static void toast_tick()
 
 void toast_manager_flush()
 {
+    bool desktop_ready = toast_visible_desktop_ready();
     if (mutex_lock(&g_toast_lock) < 0) return;
-    if (!toast_visible_desktop_ready())
+    if (!desktop_ready)
     {
         toast_clear_all_entries();
         mutex_unlock(&g_toast_lock);
@@ -884,28 +884,17 @@ static void toast_dispatch_action(uint64_t owner_pid, uint64_t notification_id, 
 {
     if (owner_pid == 0 || notification_id == 0 || action_id == 0) return;
 
-    pcb_t owner = found_pcb((int)owner_pid);
-    if (owner == NULL || !owner->notify_pcor_registered || owner->notify_pcor_pipe_write_fd < 0) return;
     if (!toast_visible_desktop_ready()) return;
-
-    fd_file_handle *handle =
-        (fd_file_handle *)queue_get(owner->file_open, (size_t)owner->notify_pcor_pipe_write_fd);
-    if (handle == NULL || handle->node == NULL) return;
-
-    MessageInfoFormat mif;
-    memset(&mif, 0, sizeof(mif));
-    mif.WinMpf   = (MsgPrcor)owner->notify_pcor_func;
-    mif.msg_type = notification_id;
-    mif.hData    = action_id;
-    mif.lData    = 0;
-
-    vfs_write(handle->node, &mif, 0, sizeof(mif));
+    // PID lookup and descriptor pinning occur together in the kernel; no bare
+    // PCB/FD pointer crosses this publication or survives asynchronous delivery.
+    (void)message_post_notification(owner_pid, notification_id, action_id);
 }
 
 bool toast_manager_handle_mouse_click(int x, int y)
 {
+    bool desktop_ready = toast_visible_desktop_ready();
     if (mutex_lock(&g_toast_lock) < 0) return false;
-    if (!toast_visible_desktop_ready())
+    if (!desktop_ready)
     {
         mutex_unlock(&g_toast_lock);
         return false;

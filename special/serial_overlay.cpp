@@ -35,6 +35,7 @@ static size_t                   g_log_head = 0;
 static size_t                   g_log_size = 0;
 static uint64_t                 g_generation = 0;
 static uint64_t                 g_rendered_generation = ~(uint64_t)0;
+static bool                     g_rendering = false;
 
 static bool overlay_enabled()
 {
@@ -159,25 +160,27 @@ static void append_char(char lines[kOverlayRows][kOverlayColumns], int rows, int
     if (*column == columns) advance_line(lines, rows, columns, line, column);
 }
 
-static void redraw_locked()
+static bool redraw_snapshot(const char *log, size_t count)
 {
     // The secure approval surface must also outrank this direct framebuffer diagnostic overlay.
-    if (!overlay_enabled() || permissions_modal_active()) return;
+    if (!overlay_enabled() || permissions_modal_active()) return false;
 
     OverlayBounds bounds{};
-    if (!overlay_bounds(&bounds)) return;
+    if (!overlay_bounds(&bounds)) return false;
 
     char lines[kOverlayRows][kOverlayColumns] = {};
     for (int y = 0; y < bounds.rows; ++y) clear_line(lines[y], bounds.columns);
 
-    size_t count = g_log_size;
-    size_t start = (g_log_head + kOverlayLogBytes - g_log_size) % kOverlayLogBytes;
     int line = 0;
     int column = 0;
     for (size_t i = 0; i < count; ++i)
         append_char(lines, bounds.rows, bounds.columns, &line, &column,
-                    g_log[(start + i) % kOverlayLogBytes]);
+                    log[i]);
 
+    // Approval publication may change while formatting this private snapshot.
+    // The only runtime renderer is the graphics worker, which also paints the
+    // trusted permission surface; never paint over an outstanding request.
+    if (permissions_modal_active()) return false;
     fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y2, 0x00121822);
     fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y1 + 1, 0x0066bbd4);
     fill_rect(bounds.x1, bounds.y2 - 1, bounds.x2, bounds.y2, 0x0066bbd4);
@@ -188,7 +191,7 @@ static void redraw_locked()
         for (int x = 0; x < bounds.columns; ++x)
             draw_char(bounds.x1 + kOverlayPadding + x * kOverlayCharWidth,
                       bounds.y1 + kOverlayPadding + y * kOverlayCharHeight, lines[y][x], 0x00e8f4fa);
-    g_rendered_generation = g_generation;
+    return true;
 }
 }
 
@@ -197,54 +200,91 @@ extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
     g_framebuffer = &fbc;
     spin_init(&g_overlay_lock);
     g_rendered_generation = ~(uint64_t)0;
-    serial_overlay_show_now();
+    g_rendering = false;
+    // Boot may still have IRQs/scheduling disabled. The graphics worker paints
+    // the retained log after its runtime service point becomes available.
 }
 
 extern "C" void serial_overlay_redraw()
 {
     if (!overlay_enabled()) return;
     spin_lock(&g_overlay_lock);
-    redraw_locked();
+    ++g_generation;
     spin_unlock(&g_overlay_lock);
 }
 
 extern "C" void serial_overlay_redraw_part(int x1, int y1, int x2, int y2)
 {
     if (!overlay_enabled()) return;
-    spin_lock(&g_overlay_lock);
     OverlayBounds bounds{};
-    if (overlay_bounds(&bounds) && overlay_intersects(bounds, x1, y1, x2, y2)) redraw_locked();
+    if (!overlay_bounds(&bounds) || !overlay_intersects(bounds, x1, y1, x2, y2)) return;
+    spin_lock(&g_overlay_lock);
+    ++g_generation;
     spin_unlock(&g_overlay_lock);
 }
 
 extern "C" void serial_overlay_show_now()
 {
-    if (!overlay_enabled()) return;
+    // Runtime service belongs to the graphics worker, outside serial/fmt,
+    // sheet and overlay metadata locks. An inherited IRQ/preemption scope is
+    // a reason to defer, never a reason to paint with those scopes disabled.
+    if (!overlay_enabled() || !are_interrupts_enabled() || !scheduler_is_enabled() ||
+        scheduler_disable_depth() != 0 || permissions_modal_active())
+        return;
+
+    char snapshot[kOverlayLogBytes];
+    size_t count;
+    uint64_t generation;
     spin_lock(&g_overlay_lock);
-    if (g_rendered_generation != g_generation) redraw_locked();
+    if (g_rendering || g_rendered_generation == g_generation)
+    {
+        spin_unlock(&g_overlay_lock);
+        return;
+    }
+    g_rendering = true;
+    generation = g_generation;
+    count = g_log_size;
+    size_t start = (g_log_head + kOverlayLogBytes - count) % kOverlayLogBytes;
+    size_t first = count < kOverlayLogBytes - start ? count : kOverlayLogBytes - start;
+    if (first) memcpy(snapshot, g_log + start, first);
+    if (count > first) memcpy(snapshot + first, g_log, count - first);
+    spin_unlock(&g_overlay_lock);
+
+    bool painted = redraw_snapshot(snapshot, count);
+
+    spin_lock(&g_overlay_lock);
+    if (painted) g_rendered_generation = generation;
+    // A producer may have advanced g_generation during rendering. Publishing
+    // only our captured generation leaves that newer append/damage pending.
+    g_rendering = false;
     spin_unlock(&g_overlay_lock);
 }
 
-/* Optional hook used by the generic serial driver.  A null string means that
- * serial output is no longer being assembled under serial_lock and may be painted. */
+/* Serial contexts append only. In particular the null/end-of-record hook may
+ * still run under fmt_lock, so it must never touch the framebuffer. */
 extern "C" void serial_output_observer(const char *str)
 {
-    if (!overlay_enabled()) return;
+    if (!overlay_enabled() || str == nullptr) return;
+    size_t length = strlen(str);
+    if (!length) return;
 
+    // Inspect the caller's stable string outside our lock, then copy no more
+    // than the fixed ring capacity even for a much larger serial record.
     spin_lock(&g_overlay_lock);
-    if (str != nullptr)
+    if (length >= kOverlayLogBytes)
     {
-        while (*str != '\0')
-        {
-            g_log[g_log_head] = *str++;
-            g_log_head = (g_log_head + 1) % kOverlayLogBytes;
-            if (g_log_size < kOverlayLogBytes) ++g_log_size;
-        }
-        ++g_generation;
+        memcpy(g_log, str + length - kOverlayLogBytes, kOverlayLogBytes);
+        g_log_head = 0;
+        g_log_size = kOverlayLogBytes;
     }
-    else if (g_rendered_generation != g_generation)
+    else
     {
-        redraw_locked();
+        size_t first = length < kOverlayLogBytes - g_log_head ? length : kOverlayLogBytes - g_log_head;
+        memcpy(g_log + g_log_head, str, first);
+        if (length > first) memcpy(g_log, str + first, length - first);
+        g_log_head = (g_log_head + length) % kOverlayLogBytes;
+        g_log_size = g_log_size + length < kOverlayLogBytes ? g_log_size + length : kOverlayLogBytes;
     }
+    ++g_generation;
     spin_unlock(&g_overlay_lock);
 }

@@ -1334,7 +1334,7 @@ static int xj380_setup_stack(void)
 
     tcpip_init([](void *arg) { *(bool *)arg = true; }, &tcpip_ready);
     while (!tcpip_ready) {
-        scheduler_yield();
+        scheduler_sleep_ns(1000000ULL);
     }
 
     LOCK_TCPIP_CORE();
@@ -1414,7 +1414,7 @@ static void netserver_thread(uint64_t arg)
     while (g_netdev == NULL) {
         g_netdev = get_default_netdev();
         if (g_netdev == NULL) {
-            delay_ms_hp(100);
+            scheduler_sleep_ns(100000000ULL);
         }
     }
 
@@ -1431,7 +1431,7 @@ static void netserver_thread(uint64_t arg)
     while (true) {
         xj380_poll_input();
         xj380_update_net_state();
-        delay_ms_hp(1);
+        scheduler_sleep_ns(1000000ULL);
     }
 }
 

@@ -25,6 +25,7 @@ static spin_t window_create_state_lock = SPIN_INIT;
 static bool window_create_lock = false;
 static tcb_t window_create_owner = NULL;
 static uint64_t window_create_started_ns = 0;
+static size_t window_create_depth = 0;
 
 static void begin_window_creation();
 static void clear_window_creation_state(WINDOWLS **windowls);
@@ -329,6 +330,7 @@ extern bool user_dock_owns_dock_sheet;
 extern TDB_t first_dock_block;
 
 static void show_desktop_remove_window(WINDOWLS *window);
+static void alt_tab_forget_window(WINDOWLS *window);
 
 static void append_window_node(XWM_INFO *xwmi, WINDOWLS *new_window)
 {
@@ -362,7 +364,10 @@ static bool window_owner_is_reclaimable_locked()
     if (!window_create_lock || window_create_owner == NULL) return false;
 
     tcb_t owner = window_create_owner;
-    return owner->status == DEATH || owner->status == OUT;
+    // Terminal status can precede the last IRQ/stack handoff on another CPU.
+    // The state lock pins this pointer against the process-exit hook until the
+    // bounded scheduler reference scan proves that the owner is quiescent.
+    return (owner->status == DEATH || owner->status == OUT) && !scheduler_task_referenced(owner);
 }
 
 static void release_window_creation_state_locked()
@@ -370,6 +375,7 @@ static void release_window_creation_state_locked()
     WindowIsCreating = false;
     window_create_owner = NULL;
     window_create_started_ns = 0;
+    window_create_depth = 0;
     window_create_lock = false;
 }
 
@@ -378,19 +384,33 @@ static void clear_window_creation_state(WINDOWLS **windowls)
     if (windowls != NULL) *windowls = NULL;
 
     tcb_t current = get_current_task();
+    uint64_t started_ns = 0;
+    unsigned tid = 0;
+    char name[32] = {};
     spin_lock(&window_create_state_lock);
     if (window_create_lock && window_create_owner == current)
     {
-        uint64_t held_ns = window_create_started_ns != 0 ? nanoTime() - window_create_started_ns : 0;
-        if (held_ns >= 100000000ULL)
+        if (window_create_depth > 1)
         {
-            write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
-                             (unsigned long long)(held_ns / 1000000ULL),
-                             current ? current->name : "<unknown>", current ? (unsigned)current->tid : 0);
+            --window_create_depth;
+            spin_unlock(&window_create_state_lock);
+            return;
+        }
+        started_ns = window_create_started_ns;
+        if (current != NULL)
+        {
+            strncpy(name, current->name, sizeof(name) - 1);
+            tid = (unsigned)current->tid;
         }
         release_window_creation_state_locked();
     }
     spin_unlock(&window_create_state_lock);
+    // HPET reads and diagnostics must not extend this IRQ-masked metadata
+    // transaction. The saved timestamp no longer needs the owner to remain live.
+    uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
+    if (held_ns >= 100000000ULL)
+        write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
+                         (unsigned long long)(held_ns / 1000000ULL), name[0] ? name : "<unknown>", tid);
 }
 
 static void begin_window_creation()
@@ -400,42 +420,60 @@ static void begin_window_creation()
     tcb_t current = get_current_task();
     while (true)
     {
+        uint64_t now = nanoTime();
         spin_lock(&window_create_state_lock);
         if (!window_create_lock)
         {
             window_create_lock = true;
             window_create_owner = current;
-            window_create_started_ns = nanoTime();
+            window_create_started_ns = now;
+            window_create_depth = 1;
             WindowIsCreating = true;
+            spin_unlock(&window_create_state_lock);
+            return;
+        }
+        // A syscall pins its window before lookup and retains that lifetime
+        // across allocation/rendering. Helpers may nest the same gate, but
+        // only this exact thread may recurse and only its outer release wins.
+        if (current != NULL && window_create_owner == current)
+        {
+            ++window_create_depth;
             spin_unlock(&window_create_state_lock);
             return;
         }
 
         if (window_owner_is_reclaimable_locked())
         {
-            tcb_t stale_owner = window_create_owner;
-            uint64_t held_ns =
-                window_create_started_ns != 0 ? nanoTime() - window_create_started_ns : 0;
+            char name[32] = {};
+            strncpy(name, window_create_owner->name, sizeof(name) - 1);
+            unsigned tid = (unsigned)window_create_owner->tid;
+            uint64_t started_ns = window_create_started_ns;
             release_window_creation_state_locked();
             spin_unlock(&window_create_state_lock);
+            uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
             write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n",
-                             stale_owner ? stale_owner->name : "<unknown>",
-                             stale_owner ? (unsigned)stale_owner->tid : 0,
-                             (unsigned long long)(held_ns / 1000000ULL));
+                             name, tid, (unsigned long long)(held_ns / 1000000ULL));
             continue;
         }
 
-        uint64_t waited_ns = nanoTime() - wait_started_ns;
-        if (!wait_reported && waited_ns >= 100000000ULL)
+        uint64_t waited_ns = now - wait_started_ns;
+        bool report = !wait_reported && waited_ns >= 100000000ULL;
+        char owner_name[32] = {};
+        unsigned owner_tid = 0;
+        if (report && window_create_owner != NULL)
         {
-            tcb_t owner = window_create_owner;
-            write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
-                             (unsigned long long)(waited_ns / 1000000ULL), owner ? owner->name : "<unknown>",
-                             owner ? (unsigned)owner->tid : 0, current ? current->name : "<unknown>",
-                             current ? (unsigned)current->tid : 0);
-            wait_reported = true;
+            strncpy(owner_name, window_create_owner->name, sizeof(owner_name) - 1);
+            owner_tid = (unsigned)window_create_owner->tid;
         }
         spin_unlock(&window_create_state_lock);
+        if (report)
+        {
+            write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
+                             (unsigned long long)(waited_ns / 1000000ULL),
+                             owner_name[0] ? owner_name : "<unknown>", owner_tid,
+                             current ? current->name : "<unknown>", current ? (unsigned)current->tid : 0);
+            wait_reported = true;
+        }
         scheduler_yield();
     }
 }
@@ -444,16 +482,22 @@ void abort_window_creation_for_process(pcb_t process)
 {
     if (process == NULL) return;
 
+    bool recovered = false;
+    unsigned pid = 0;
+    char name[32] = {};
     spin_lock(&window_create_state_lock);
     tcb_t owner = window_create_owner;
     if (window_create_lock && owner != NULL && owner->parent_group == process &&
-        (owner->status == DEATH || owner->status == OUT))
+        window_owner_is_reclaimable_locked())
     {
-        write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n",
-                         process->name, (unsigned)process->pid);
+        strncpy(name, process->name, sizeof(name) - 1);
+        pid = (unsigned)process->pid;
         release_window_creation_state_locked();
+        recovered = true;
     }
     spin_unlock(&window_create_state_lock);
+    if (recovered)
+        write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n", name, pid);
 }
 
 static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
@@ -773,7 +817,9 @@ void change_title(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *ti
 
 bool toggle_window_maximized(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 {
-    if (!is_valid_gui_ptr(xwmi) || sht == NULL || !is_valid_gui_ptr(windowls) || windowls->type != XWIN_NORMAL ||
+    WindowLifetimeGuard lifetime;
+    if (!is_valid_gui_ptr(xwmi) || sht == NULL || !is_valid_gui_ptr(windowls) ||
+        !window_contains(xwmi, windowls) || windowls->type != XWIN_NORMAL ||
         windowls->w_sheet == NULL || !windowls->can_maximize)
     {
         return false;
@@ -902,6 +948,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
     show_desktop_remove_window(windowls);
 
+    alt_tab_forget_window(windowls);
     graphics_animation_forget_window(windowls);
     graphics_clipboard_forget_window(windowls);
     window_paint_forget_window(windowls);
@@ -980,6 +1027,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 
 void delete_process_windows(XWM_INFO *xwmi, SHEET_INFO *sht, pcb_t process)
 {
+    WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || process == NULL) return;
 
     while (true)
@@ -1247,6 +1295,20 @@ static void alt_tab_close_preview(SHEET_INFO *sht)
     alt_tab_reset_items();
 }
 
+static void alt_tab_forget_window(WINDOWLS *window)
+{
+    // The preview spans several key events. Cancel it before a referenced
+    // window is reclaimed so the next Alt-Tab cannot render a dangling title.
+    for (int i = 0; i < g_alt_tab.count; ++i)
+    {
+        if (g_alt_tab.items[i] == window)
+        {
+            alt_tab_close_preview(sht_img);
+            return;
+        }
+    }
+}
+
 static bool alt_tab_create_preview_sheet(SHEET_INFO *sht)
 {
     if (sht == NULL || g_alt_tab.count <= 0) return false;
@@ -1338,7 +1400,8 @@ static void mark_dock_window_restored(WINDOWLS *window)
 
 static bool switch_to_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *target)
 {
-    if (!is_valid_gui_ptr(xwmi) || sht == NULL || target == NULL || target->w_sheet == NULL ||
+    if (!is_valid_gui_ptr(xwmi) || sht == NULL || target == NULL || !window_contains(xwmi, target) ||
+        target->w_sheet == NULL ||
         (target->type != XWIN_NORMAL && target->type != XWIN_FRAME_OFF) ||
         !sheet_contains(sht, target->w_sheet))
     {
@@ -1386,7 +1449,9 @@ static void restore_minimized_window(WINDOWLS *window)
 
 bool minimize_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 {
-    if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL || windowls->type != XWIN_NORMAL ||
+    WindowLifetimeGuard lifetime;
+    if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL ||
+        !window_contains(xwmi, windowls) || windowls->type != XWIN_NORMAL ||
         windowls->w_sheet == NULL || !sheet_contains(sht, windowls->w_sheet))
     {
         return false;
@@ -1409,7 +1474,9 @@ bool minimize_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 
 bool restore_and_focus_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 {
-    if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL || windowls->type != XWIN_NORMAL ||
+    WindowLifetimeGuard lifetime;
+    if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL ||
+        !window_contains(xwmi, windowls) || windowls->type != XWIN_NORMAL ||
         windowls->w_sheet == NULL || !sheet_contains(sht, windowls->w_sheet))
     {
         return false;
@@ -1421,6 +1488,7 @@ bool restore_and_focus_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowl
 
 bool focus_window_by_exe_path(XWM_INFO *xwmi, SHEET_INFO *sht, const char *exe_path)
 {
+    WindowLifetimeGuard lifetime;
     WINDOWLS *window = find_window_by_exe_path(xwmi, exe_path);
     if (window == NULL || window->w_sheet == NULL || !sheet_contains(sht, window->w_sheet)) return false;
 
@@ -1430,17 +1498,22 @@ bool focus_window_by_exe_path(XWM_INFO *xwmi, SHEET_INFO *sht, const char *exe_p
 
 bool close_window_and_task(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 {
+    WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL || !window_contains(xwmi, windowls)) return false;
 
     show_desktop_remove_window(windowls);
     tcb_t current_win_task = windowls->w_task;
     delete_window(xwmi, sht, windowls);
-    if (current_win_task != NULL && current_win_task->window_count == 0) { kill_thread(current_win_task); }
+    if (current_win_task != NULL && current_win_task->window_count == 0)
+    {
+        process_close_window_thread(current_win_task);
+    }
     return true;
 }
 
 bool close_window_by_exe_path(XWM_INFO *xwmi, SHEET_INFO *sht, const char *exe_path)
 {
+    WindowLifetimeGuard lifetime;
     WINDOWLS *window = find_window_by_exe_path(xwmi, exe_path);
     if (window == NULL) return false;
     return close_window_and_task(xwmi, sht, window);
@@ -1448,6 +1521,7 @@ bool close_window_by_exe_path(XWM_INFO *xwmi, SHEET_INFO *sht, const char *exe_p
 
 bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
 {
+    WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || have_full_screen_app) return false;
 
     if (g_show_desktop.active)
@@ -1455,7 +1529,7 @@ bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
         for (int i = 0; i < g_show_desktop.count; ++i)
         {
             WINDOWLS *window = g_show_desktop.items[i];
-            if (window == NULL || window->w_sheet == NULL || !window_contains(xwmi, window) ||
+            if (window == NULL || !window_contains(xwmi, window) || window->w_sheet == NULL ||
                 !sheet_contains(sht, window->w_sheet))
             {
                 continue;
@@ -1518,6 +1592,7 @@ bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
 
 bool alt_tab_preview_begin(XWM_INFO *xwmi, SHEET_INFO *sht)
 {
+    WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || have_full_screen_app) return false;
     if (g_alt_tab.active) return alt_tab_preview_next(xwmi, sht);
     if (alt_tab_collect_windows(xwmi) <= 0) return false;
@@ -1536,6 +1611,7 @@ bool alt_tab_preview_begin(XWM_INFO *xwmi, SHEET_INFO *sht)
 
 bool alt_tab_preview_next(XWM_INFO *xwmi, SHEET_INFO *sht)
 {
+    WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || have_full_screen_app) return false;
     if (!g_alt_tab.active) return alt_tab_preview_begin(xwmi, sht);
     if (g_alt_tab.count <= 0) return false;
@@ -1547,6 +1623,7 @@ bool alt_tab_preview_next(XWM_INFO *xwmi, SHEET_INFO *sht)
 
 bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
 {
+    WindowLifetimeGuard lifetime;
     if (!g_alt_tab.active)
     {
         return false;

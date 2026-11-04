@@ -96,7 +96,28 @@ void resize_theme_width(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, ui
 void resize_theme_height(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);
 void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);
 
-#endif
-
+// The gate pins WINDOWLS/sheet lifetime across a GUI call. It is recursive
+// only for the owning TCB; spin-locked metadata never covers slow GUI work.
 void window_lifetime_lock();
 void window_lifetime_unlock();
+
+class WindowLifetimeGuard
+{
+    bool locked;
+
+public:
+    explicit WindowLifetimeGuard(bool enabled = true) : locked(enabled)
+    {
+        if (locked) window_lifetime_lock();
+    }
+
+    ~WindowLifetimeGuard()
+    {
+        if (locked) window_lifetime_unlock();
+    }
+
+    WindowLifetimeGuard(const WindowLifetimeGuard &) = delete;
+    WindowLifetimeGuard &operator=(const WindowLifetimeGuard &) = delete;
+};
+
+#endif

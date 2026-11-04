@@ -87,6 +87,7 @@ typedef struct TASK_DOCK_BLOCK *TDB_t;
 struct TASK_DOCK_BLOCK
 {
     char        path[256]; // icon path
+    uint64_t    icon; // Immutable task-dock cache generation, 0 is a placeholder.
     int         mcount;
     WINDOWLSP   windowls;
     bool        in_focus;

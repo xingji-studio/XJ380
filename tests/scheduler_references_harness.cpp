@@ -55,9 +55,9 @@ struct PROCESSOR_INFO
 };
 constexpr size_t MAX_CPU_NUM = 4;
 constexpr int TASK_IDLE_LEVEL = 0;
-constexpr uint64_t TIME_SLICE = 4, EEVDF_TICK_NS = 1000000, EEVDF_BASE_SLICE_NS = 4000000;
+constexpr uint64_t TIME_SLICE = 4, EEVDF_BASE_SLICE_NS = 4000000;
 constexpr uint64_t EEVDF_MIN_SLICE_NS = 1000000, EEVDF_WAKEUP_CREDIT = 4000000;
-constexpr uint64_t EEVDF_SLEEPER_CREDIT = 8000000, EEVDF_DEFAULT_WEIGHT = 1024;
+constexpr uint64_t EEVDF_SLEEPER_CREDIT = 8000000;
 static PROCESSOR_INFO cpus[MAX_CPU_NUM];
 static uint64_t scheduler_disabled_diag_count, system_cpu_total_ticks, system_cpu_busy_ticks;
 static bool scheduler_boot_ready = true;
@@ -106,6 +106,7 @@ static void reset()
         queues[i] = {};
         cpus[i] = {100 + i * 19, 200 + i * 11, nullptr, &queues[i], TIME_SLICE, 0};
         scheduler_references[i] = {};
+        scheduler_runtime[i] = {};
     }
     for (size_t i = 0; i < 3; i++)
     {

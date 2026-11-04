@@ -524,7 +524,6 @@ int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], Pro
 
 void do_xapi_Run(char *path)
 {
-    page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *upath = NULL;
     if (xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX) < 0) return;
     char  *fpath = vfs_cwd_path_build(upath);
@@ -534,13 +533,11 @@ void do_xapi_Run(char *path)
         xj380_launch_control_center_with_credentials(get_current_task()->parent_group, NULL, XPCS_VISITOR);
     else
         runfile(fpath, XPCS_VISITOR);
-    switch_page_directory(caller_pagedir);
     free(fpath);
 }
 
 static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source)
 {
-    page_directory_t *caller_pagedir = get_current_task()->parent_group->pagedir;
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
     if (ret < 0) return (uint64_t)ret;
@@ -573,7 +570,6 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
         options.credentials = source;
         ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
     }
-    switch_page_directory(caller_pagedir);
     p_xapi_free_argv(kargv);
     free(fpath);
     return (uint64_t)ret;

@@ -41,6 +41,7 @@ static uint32_t master_volume = XAUDIO_VOLUME_ONE, master_muted;
 static int backend_state = -EAGAIN;
 static int64_t mixed[audio_pcm::period * 2];
 static int16_t output[audio_pcm::period * 2];
+static uint64_t render_underruns;
 
 static State *find(pcb_t owner, uint64_t id)
 {
@@ -121,7 +122,7 @@ static void render(unsigned slot)
                         ++receipt.frames;
                     }
                 }
-                if (!s.count && s.state == XAUDIO_RUNNING && !underrun)
+                if (!s.count && n < 64 && s.state == XAUDIO_RUNNING && !underrun)
                 {
                     ++s.underruns;
                     underrun = true;
@@ -138,6 +139,7 @@ static void render(unsigned slot)
                 mixed[offset + 1] += (int64_t)audio_pcm::interpolate(p.right, p.next_right, p.phase) * gain / 65536;
             }
         }
+        if (underrun) ++render_underruns;
         receipts[slot][index] = receipt;
     }
     spin_lock(&lock);
@@ -168,6 +170,7 @@ struct Backend
 {
     bool running;
     uint64_t completed, last_progress;
+    uint64_t last_service, max_service_gap;
 };
 
 static bool playback_pending()
@@ -188,6 +191,14 @@ static bool playback_pending()
 
 static void service_backend(Backend &backend)
 {
+    uint64_t service_gap = 0;
+    if (backend.running)
+    {
+        uint64_t now = nanoTime();
+        service_gap = now - backend.last_service;
+        if (service_gap > backend.max_service_gap) backend.max_service_gap = service_gap;
+        backend.last_service = now;
+    }
     if (!playback_pending())
     {
         if (backend.running)
@@ -195,6 +206,14 @@ static void service_backend(Backend &backend)
             // Every live receipt has retired. Stop before an idle GUI, file
             // picker or permission dialog can turn silence into a DMA fault.
             hda_audio_stop();
+            // Log only after playback has drained, outside all IRQ/spin locks.
+            // This exposes scheduler latency without adding per-period I/O.
+            write_serial_fmt("audio: playback drained periods=%llu max_service_gap_ns=%llu "
+                             "underrun_periods=%llu irqs=%llu\n",
+                             (unsigned long long)backend.completed,
+                             (unsigned long long)backend.max_service_gap,
+                             (unsigned long long)render_underruns,
+                             (unsigned long long)hda_audio_interrupt_count());
             backend = {};
         }
         return;
@@ -202,6 +221,7 @@ static void service_backend(Backend &backend)
     if (!backend.running)
     {
         memset(receipts, 0, sizeof(receipts));
+        render_underruns = 0;
         int result = hda_audio_start();
         if (result)
         {
@@ -211,17 +231,31 @@ static void service_backend(Backend &backend)
             fail_streams();
             return;
         }
-        backend = {true, 0, nanoTime()};
+        uint64_t started = nanoTime();
+        backend = {true, 0, started, started, 0};
         write_serial_string("audio: shared HDA output started (48000 Hz, 8 x 1024 frames)\n");
     }
     uint64_t now = 0;
     int progress = hda_audio_progress(&now);
-    uint64_t elapsed = nanoTime() - backend.last_progress;
+    uint64_t observed = nanoTime();
+    uint64_t elapsed = observed - backend.last_progress;
     if (progress < 0 || now >= backend.completed + HDA_AUDIO_PERIODS)
     {
-        write_serial_fmt("audio: DMA progress stalled/lost (completed=%llu previous=%llu result=%d elapsed_ns=%llu)\n",
+        tcb_t task = get_current_task();
+        PROCESSOR_INFO *cpu = get_current_cpu();
+        // A long time since the last refill can also mean DMA paused while
+        // this worker kept polling. Preserve the entry-to-entry service gap
+        // separately; the progress call may itself print a deferred failure.
+        write_serial_fmt("audio: DMA progress stalled/lost (completed=%llu previous=%llu result=%d elapsed_ns=%llu "
+                         "service_gap_ns=%llu max_service_gap_ns=%llu last_service_age_ns=%llu "
+                         "last_progress_age_ns=%llu worker_tid=%llu worker_cpu=%llu current_cpu=%llu)\n",
                          (unsigned long long)now, (unsigned long long)backend.completed, progress,
-                         (unsigned long long)elapsed);
+                         (unsigned long long)elapsed, (unsigned long long)service_gap,
+                         (unsigned long long)backend.max_service_gap,
+                         (unsigned long long)(observed - backend.last_service), (unsigned long long)elapsed,
+                         task ? (unsigned long long)task->tid : (unsigned long long)-1,
+                         task ? (unsigned long long)task->cpu_id : (unsigned long long)-1,
+                         cpu ? (unsigned long long)cpu->processor_id : (unsigned long long)-1);
         fail_backend();
         backend = {};
         return;
@@ -246,6 +280,7 @@ static void service_backend(Backend &backend)
 static void worker(void *)
 {
     Backend backend = {};
+    hda_audio_set_worker(get_current_task());
     // Open may allocate a software stream without starting hardware. DMA is
     // needed only for queued playback or receipts still in flight.
     __atomic_store_n(&backend_state, 0, __ATOMIC_RELEASE);

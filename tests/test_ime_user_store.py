@@ -70,11 +70,21 @@ inline void spin_lock(spin_t *s) { assert(!*s); *s = 1; }
 inline void spin_unlock(spin_t *s) { assert(*s); *s = 0; }
 struct mutex_t { bool held; };
 inline void mutex_create(mutex_t *m, bool) { m->held = false; }
-inline int mutex_lock_recoverable(mutex_t *m) { assert(!m->held); m->held = true; return 0; }
+extern bool store_call_active, expected_store_irq, test_irq_enabled;
+inline int mutex_lock_recoverable(mutex_t *m) {
+    if (store_call_active) assert(test_irq_enabled == expected_store_irq);
+    assert(!m->held); m->held = true; return 0;
+}
 inline void mutex_unlock(mutex_t *m) { assert(m->held); m->held = false; }
 inline bool mutex_abort_for_process(mutex_t *, pcb_t) { return false; }
 ''')
-            stub('task/scheduler.h', '#pragma once\ninline void scheduler_sleep_ns(uint64_t) {}\n')
+            stub('task/scheduler.h', '#pragma once\nextern bool test_scheduler_ready;\n'
+                 'extern unsigned test_scheduler_depth;\n'
+                 'inline bool scheduler_is_enabled() { return test_scheduler_ready && !test_scheduler_depth; }\n'
+                 'inline void scheduler_sleep_ns(uint64_t) {}\n')
+            stub('proto.hpp', '#pragma once\nextern bool test_irq_enabled;\n'
+                 'inline void enable_intr() { test_irq_enabled = true; }\n'
+                 'inline void disable_intr() { test_irq_enabled = false; }\n')
             stub('syscall/xapi_user.h', r'''
 #pragma once
 #include <cstring>
@@ -89,7 +99,9 @@ inline bool copy_to_user_pagedir(void *, void *to, const void *from, size_t n) {
 }
 ''')
             stub('graphics/ime_platform.h', '#pragma once\nint xj380_ime_install_platform();\n')
-            stub('krlibc.h', '#include <cctype>\n#include <cstdlib>\n#include <cstring>\n#include <cstdio>\n')
+            stub('krlibc.h', '#pragma once\n#include <cctype>\n#include <cstdlib>\n#include <cstring>\n#include <cstdio>\n'
+                 'extern bool test_irq_enabled;\n'
+                 'inline bool are_interrupts_enabled() { return test_irq_enabled; }\n')
             stub('mm/alloc/alloc.h', '#include <cstdlib>\n')
             for name in ['xime.h', 'input_method_platform.h', 'ime_utf8.h', 'xapi_json.h']:
                 shutil.copy(ROOT / 'OpenXJ380/include' / name, tmp / name)
@@ -98,6 +110,9 @@ inline bool copy_to_user_pagedir(void *, void *to, const void *from, size_t n) {
 #include "tests/ime_config_harness.cpp"
 #undef main
 #include "OpenXJ380/kernel/ime_user_store.cpp"
+bool test_irq_enabled, no_interrupt, store_call_active, expected_store_irq;
+bool test_scheduler_ready = true;
+unsigned test_scheduler_depth;
 static unsigned role = 1, resets;
 static const char *account = "alice";
 static const char *engine_id = "vendor.pinyin";
@@ -105,11 +120,13 @@ static size_t worker_tid = 1;
 size_t create_kernel_thread(void *, void *, char *, pcb_t) { return worker_tid; }
 void ime_reset_input() { ++resets; }
 int vfs_mkdir(const char *path) {
+    if (store_call_active) assert(test_irq_enabled == expected_store_irq);
     int result = vfs_mkfile(path);
     if (!result) nodes[path]->type = file_dir;
     return result;
 }
 int ime_user_authorize(const XImeUserData *r, ImeUserIdentity *out) {
+    if (store_call_active) assert(test_irq_enabled == expected_store_irq);
     if (!role || (role == 1 && (r->session != 10 || r->operation == XIME_DATA_CLEAR || r->operation == XIME_DATA_SET_ENABLED || r->operation == XIME_DATA_SET_OPTIONS))) return -EPERM;
     if (role == 3 && r->operation != XIME_DATA_INFO && r->operation != XIME_DATA_CLEAR &&
         r->operation != XIME_DATA_SET_ENABLED && r->operation != XIME_DATA_SET_OPTIONS) return -EPERM;
@@ -146,7 +163,32 @@ int main(int argc, char **) {
         XImeUserData r = {}; r.size = sizeof(r); r.version = 2; r.session = 10;
         r.operation = operation; r.buffer = (uint64_t)data; r.capacity = sizeof(data); return r;
     };
-    auto call = [&](XImeUserData &r) { return ime_user_store_syscall((uint64_t)&r); };
+    auto call = [&](XImeUserData &r) {
+        bool entry = test_irq_enabled;
+        expected_store_irq = !no_interrupt && scheduler_is_enabled() ? true : entry;
+        store_call_active = true;
+        int64_t result = ime_user_store_syscall((uint64_t)&r);
+        store_call_active = false;
+        assert(test_irq_enabled == (entry && !no_interrupt));
+        return result;
+    };
+    // The real service enters with IF clear from either syscall dispatcher.
+    // Authorization and the transaction's blocking mutex/VFS work must run
+    // with IRQs available, preserving entry IF and the boot/nested-depth gates.
+    auto denied = request(XIME_DATA_LOAD);
+    role = 0;
+    for (unsigned gates = 0; gates < 16; ++gates) {
+        test_irq_enabled = (gates & 1) != 0;
+        no_interrupt = (gates & 2) != 0;
+        test_scheduler_ready = (gates & 4) == 0;
+        test_scheduler_depth = gates & 8 ? 2 : 0;
+        assert(call(denied) == -EPERM);
+    }
+    test_irq_enabled = no_interrupt = false;
+    test_scheduler_ready = true;
+    test_scheduler_depth = 0;
+    assert(ime_user_store_syscall(0) == -EFAULT && !test_irq_enabled);
+    role = 1;
     auto load = request(XIME_DATA_LOAD);
     role = 0; assert(call(load) == -EPERM && nodes.empty()); role = 1;
     assert(call(load) == 0 && load.generation == 1 && !load.length && (load.flags & XIME_DATA_ENABLED));

@@ -20,6 +20,7 @@
 #include <krlibc.h>
 #include <mm/frame.h>
 #include <mutex.h>
+#include <graphics/task_dock.h>
 #include <nvme/nvme.h>
 #include <pci/pci.h>
 #include <pipe.h>
@@ -156,113 +157,94 @@ static mutex_t task_dock_render_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0
 
 struct TASK_DOCK_RENDER_ITEM
 {
-    char path[256];
+    TaskDockIcon icon;
     bool in_focus;
 };
+
+static volatile bool task_dock_dirty;
+static volatile uint64_t task_dock_generation;
+static bool icon_worker_started;
 
 static int snapshot_task_dock(TASK_DOCK_RENDER_ITEM **items_out)
 {
     if (items_out == NULL) return -1;
     *items_out = NULL;
-
     for (int attempt = 0; attempt < 3; attempt++)
     {
         size_t count = 0;
         spin_lock(&task_dock_lock);
-        for (TDB_t front_p = first_dock_block; front_p != NULL; front_p = front_p->next)
-        {
-            if (front_p->mcount) count++;
-        }
+        for (TDB_t item = first_dock_block; item != NULL; item = item->next)
+            if (item->mcount) ++count;
         spin_unlock(&task_dock_lock);
-
-        if (count == 0) return 0;
-
-        TASK_DOCK_RENDER_ITEM *items =
-            (TASK_DOCK_RENDER_ITEM *)malloc(count * sizeof(TASK_DOCK_RENDER_ITEM));
-        if (items == NULL) return -1;
-
+        if (!count) return 0;
+        TASK_DOCK_RENDER_ITEM *items = (TASK_DOCK_RENDER_ITEM *)malloc(count * sizeof(*items));
+        if (!items) return -1;
         spin_lock(&task_dock_lock);
-        size_t current_count = 0;
-        for (TDB_t front_p = first_dock_block; front_p != NULL; front_p = front_p->next)
-        {
-            if (front_p->mcount) current_count++;
-        }
-        if (current_count > count)
+        size_t current = 0;
+        for (TDB_t item = first_dock_block; item != NULL; item = item->next)
+            if (item->mcount) ++current;
+        if (current > count)
         {
             spin_unlock(&task_dock_lock);
             free(items);
             continue;
         }
-
         size_t index = 0;
-        for (TDB_t front_p = first_dock_block; front_p != NULL && index < current_count;
-             front_p = front_p->next)
+        for (TDB_t item = first_dock_block; item != NULL && index < current; item = item->next)
         {
-            if (!front_p->mcount) continue;
-            memcpy(items[index].path, front_p->path, sizeof(items[index].path));
-            items[index].path[sizeof(items[index].path) - 1] = '\0';
-            items[index].in_focus = front_p->in_focus;
-            index++;
+            if (!item->mcount) continue;
+            retain_task_dock_icon(item->icon);
+            items[index++] = {item->icon, item->in_focus};
         }
         spin_unlock(&task_dock_lock);
-
         *items_out = items;
         return (int)index;
     }
-
-    return 0;
+    return -1;
 }
 
-static void clear_task_dock_item(int count)
+static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, int index)
 {
-    int x = task_dock_index_bx + 80 * count;
-    draw_rect(sht_img, dock_ct_sheet, x, sht_img->scry - 48, x + 64, sht_img->scry - 1, DOCK_COL);
-    draw_rect(sht_img, dock_ct_sheet, x, sht_img->scry - 24 - 63, x + 64, sht_img->scry - 49,
-              {0, 0, 0, 0});
-    refresh_part_sheet(sht_img, x, sht_img->scry - 24 - 63, x + 64, sht_img->scry);
-}
-
-static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, int count)
-{
-    draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 48,
-              task_dock_index_bx + 80 * count + 64, sht_img->scry - 1, DOCK_COL);
-    draw_rect(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-              task_dock_index_bx + 80 * count + 64, sht_img->scry - 49, {0, 0, 0, 0});
-
-    PrintPicture_blend(sht_img, dock_ct_sheet, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63, 64, 64,
-                       (char *)item->path);
-
-    if (item->in_focus)
+    constexpr int height = 87;
+    SHEET_BUFFER tile[64 * height] = {};
+    for (int y = 39; y < height; ++y)
+        for (int x = 0; x < 64; ++x) tile[y * 64 + x] = DOCK_COL;
+    const SHEET_BUFFER *pixels = item ? task_dock_icon_pixels(item->icon) : NULL;
+    if (pixels)
+        for (int offset = 0; offset < 64 * 64; ++offset)
+            tile[offset] = LCD_AlphaBlend(pixels[offset], tile[offset], pixels[offset].a);
+    else if (item)
+        for (int y = 12; y < 52; ++y)
+            for (int x = 12; x < 52; ++x) tile[y * 64 + x] = {80, 132, 190, 255};
+    if (item)
     {
-        for (int y = 0; y < 4; y++)
-        {
-            for (int x = 0; x < 16; x++)
-            {
-                if (in_focus_window_dock_ball_bitmap[y][x] == '#')
-                {
-                    draw_point(sht_img, dock_ct_sheet, x + task_dock_index_bx + 80 * count + 24,
-                               y + sht_img->scry - 16, WIN_BLUE);
-                }
-            }
-        }
+        int width = item->in_focus ? 16 : 4;
+        int left = item->in_focus ? 24 : 30;
+        SHEET_BUFFER focused_color = WIN_BLUE;
+        SHEET_BUFFER inactive_color = BGRAY;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < width; ++x)
+                if ((item->in_focus ? in_focus_window_dock_ball_bitmap[y][x] :
+                                     out_focus_window_dock_ball_bitmap[y][x]) == '#')
+                    tile[(y + 71) * 64 + x + left] = item->in_focus ? focused_color : inactive_color;
     }
-    else
+    int x = task_dock_index_bx + 80 * index;
+    int y = (int)sht_img->scry - height;
+    // The fixed dock sheet outlives application windows. Publish a small tile
+    // under its lifetime/geometry lock; decoding and blending happened above.
+    lock_sheet_manager();
+    SHEET *sheet = dock_ct_sheet;
+    if (sheet && sheet->buffer && x >= 0 && y >= 0 && x < (int)sheet->width && y < (int)sheet->height)
     {
-        for (int y = 0; y < 4; y++)
-        {
-            for (int x = 0; x < 4; x++)
-            {
-                if (out_focus_window_dock_ball_bitmap[y][x] == '#')
-                {
-                    draw_point(sht_img, dock_ct_sheet, x + task_dock_index_bx + 80 * count + 30,
-                               y + sht_img->scry - 16, BGRAY);
-                }
-            }
-        }
+        int width = (int)sheet->width - x < 64 ? (int)sheet->width - x : 64;
+        int rows = (int)sheet->height - y < height ? (int)sheet->height - y : height;
+        for (int row = 0; row < rows; ++row)
+            memcpy((SHEET_BUFFER *)sheet->buffer + (size_t)(y + row) * sheet->width + x,
+                   tile + row * 64, (size_t)width * sizeof(SHEET_BUFFER));
+        sheet_manager_note_mutation();
     }
-
-    refresh_part_sheet(sht_img, task_dock_index_bx + 80 * count, sht_img->scry - 24 - 63,
-                       task_dock_index_bx + 80 * count + 64, sht_img->scry);
+    unlock_sheet_manager();
+    refresh_part_sheet(sht_img, x, y, x + 64, y + height);
 }
 
 extern bool have_full_screen_app;
@@ -270,154 +252,152 @@ bool user_dock_owns_dock_sheet = false;
 
 void flush_task_dock()
 {
-    if (user_dock_owns_dock_sheet) return;
-    if (have_full_screen_app) return;
-    // Keep the metadata spin lock out of image decoding, allocation, and
-    // compositor refresh. Those operations may yield or wait on other locks.
-    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
+    // GUI callers publish only an invalidation. No VFS, decode, allocation or
+    // rendering remains in a window-create/focus/close lifetime transaction.
+    __atomic_add_fetch(&task_dock_generation, 1ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
+}
 
+static void task_dock_icon_worker(void *)
+{
+    for (;;)
+    {
+        if (process_task_dock_icon()) flush_task_dock();
+        else scheduler_sleep_ns(10000000ULL);
+    }
+}
+
+void task_dock_service_init()
+{
+    if (icon_worker_started) return;
+    int64_t result = (int64_t)create_kernel_thread((void *)task_dock_icon_worker, NULL,
+                                                   (char *)"dock-icons", NULL);
+    icon_worker_started = result >= 0;
+}
+
+void service_task_dock()
+{
+    if (user_dock_owns_dock_sheet || have_full_screen_app || !sht_img || !dock_ct_sheet) return;
+    if (!icon_worker_started && process_task_dock_icon()) flush_task_dock();
+    if (!__atomic_exchange_n(&task_dock_dirty, false, __ATOMIC_ACQ_REL)) return;
+    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
+    uint64_t generation = __atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE);
     TASK_DOCK_RENDER_ITEM *items = NULL;
     int count = snapshot_task_dock(&items);
-    if (count < 0)
+    if (count >= 0)
     {
-        mutex_unlock(&task_dock_render_lock);
-        return;
+        int capacity = sht_img->scrx > (uint32_t)task_dock_index_bx ?
+                       ((int)sht_img->scrx - task_dock_index_bx + 79) / 80 : 0;
+        int rendered = count < capacity ? count : capacity;
+        for (int index = 0; index < capacity; ++index)
+        {
+            if (__atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE) != generation)
+            {
+                __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
+                break;
+            }
+            paint_task_dock_item(index < rendered ? &items[index] : NULL, index);
+        }
+        for (int index = 0; index < count; ++index) release_task_dock_icon(items[index].icon);
     }
-
-    int capacity = 0;
-    if (sht_img != NULL && sht_img->scrx > (uint32_t)task_dock_index_bx)
-        capacity = ((int)sht_img->scrx - task_dock_index_bx + 79) / 80;
-
-    int rendered = count < capacity ? count : capacity;
-    for (int i = 0; i < rendered; i++) paint_task_dock_item(&items[i], i);
-    for (int i = rendered; i < capacity; i++) clear_task_dock_item(i);
-
-    if (items != NULL) free(items);
+    else __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
+    free(items);
     mutex_unlock(&task_dock_render_lock);
 }
 
 void abort_task_dock_render_for_process(pcb_t process)
 {
-    if (process == NULL) return;
-    if (mutex_abort_for_process(&task_dock_render_lock, process))
-    {
-        write_serial_fmt("graphics: recovered task dock render lock for process %s pid=%u\n",
-                         process->name, (unsigned)process->pid);
-    }
+    if (process && mutex_abort_for_process(&task_dock_render_lock, process)) flush_task_dock();
 }
 
 void register_task_dock(WINDOWLSP window)
 {
-    if (user_dock_owns_dock_sheet || window == NULL) return;
-    TDB_t new_win = (TDB_t)malloc(sizeof(TASK_DOCK_BLOCK));
-    if (new_win == NULL) return;
-    memset(new_win, 0, sizeof(TASK_DOCK_BLOCK));
-    strcpy(new_win->path, "/system/resources/icon/unknowexe.png");
-    new_win->mcount   = 1;
-    new_win->windowls = window;
-    new_win->next     = NULL;
-    new_win->in_focus = false;
-    new_win->min_mode = false;
-
+    if (user_dock_owns_dock_sheet || !window) return;
+    TDB_t item = (TDB_t)calloc(1, sizeof(TASK_DOCK_BLOCK));
+    if (!item) return;
+    strcpy(item->path, "/system/resources/icon/unknowexe.png");
+    item->icon = prepare_task_dock_icon(item->path);
+    item->mcount = 1;
+    item->windowls = window;
     spin_lock(&task_dock_lock);
-    TDB_t front_p = first_dock_block;
-    while (true)
-    {
-        if (front_p->next == NULL)
-        {
-            front_p->next = new_win;
-            break;
-        }
-        front_p = front_p->next;
-    }
-
+    TDB_t tail = first_dock_block;
+    while (tail->next) tail = tail->next;
+    tail->next = item;
     spin_unlock(&task_dock_lock);
+    flush_task_dock();
 }
 
 void unregister_task_dock(WINDOWLSP window)
 {
-    if (user_dock_owns_dock_sheet || window == NULL) return;
+    if (user_dock_owns_dock_sheet || !window) return;
     TDB_t removed = NULL;
     spin_lock(&task_dock_lock);
-    TDB_t front_p = first_dock_block;
-    TDB_t front_p2 = NULL;
-    while (front_p != NULL)
+    TDB_t previous = first_dock_block;
+    for (TDB_t item = previous->next; item; item = item->next)
     {
-        if (front_p->mcount && front_p->windowls == window)
+        if (item->windowls == window)
         {
-            if (front_p2 != NULL) front_p2->next = front_p->next;
-            else first_dock_block->next = front_p->next;
-            removed = front_p;
+            previous->next = item->next;
+            removed = item;
             break;
         }
-        front_p2 = front_p;
-        front_p  = front_p->next;
+        previous = item;
     }
-
     spin_unlock(&task_dock_lock);
-    if (removed != NULL) free(removed);
+    if (removed)
+    {
+        release_task_dock_icon(removed->icon);
+        free(removed);
+    }
+    flush_task_dock();
 }
 
-void focus_window_dock(WINDOWLSP win)
+void focus_window_dock(WINDOWLSP window)
 {
     if (user_dock_owns_dock_sheet) return;
     spin_lock(&task_dock_lock);
-    TDB_t front_p = first_dock_block;
-    while (front_p != NULL)
-    {
-        front_p->in_focus = false;
-        if (win != NULL && front_p->windowls == win) { front_p->in_focus = true; }
-        front_p = front_p->next;
-    }
-
+    for (TDB_t item = first_dock_block; item; item = item->next)
+        item->in_focus = window && item->windowls == window;
     spin_unlock(&task_dock_lock);
     flush_task_dock();
 }
 
-void change_task_dock_icon(WINDOWLSP win, char *path)
+void change_task_dock_icon(WINDOWLSP window, char *path)
 {
-    if (user_dock_owns_dock_sheet) return;
+    if (user_dock_owns_dock_sheet || !window) return;
+    TaskDockIcon icon = prepare_task_dock_icon(path);
+    TaskDockIcon retired = 0;
+    bool found = false;
     spin_lock(&task_dock_lock);
-    TDB_t front_p = first_dock_block;
-    while (true)
-    {
-        front_p->in_focus = false;
-        if (front_p->windowls == win)
+    for (TDB_t item = first_dock_block; item; item = item->next)
+        if (item->windowls == window)
         {
-            memset(front_p->path, 0, sizeof(front_p->path));
-            if (path != NULL)
-            {
-                strncpy(front_p->path, path, sizeof(front_p->path) - 1);
-                front_p->path[sizeof(front_p->path) - 1] = '\0';
-            }
+            retired = item->icon;
+            item->icon = icon;
+            item->in_focus = false;
+            item->path[0] = '\0';
+            if (path) strncpy(item->path, path, sizeof(item->path) - 1);
+            found = true;
+            break;
         }
-        if (front_p->next == NULL) { break; }
-        front_p = front_p->next;
-    }
-
     spin_unlock(&task_dock_lock);
+    release_task_dock_icon(found ? retired : icon);
     flush_task_dock();
 }
 
-void save_window_xy(WINDOWLSP win)
+void save_window_xy(WINDOWLSP window)
 {
-    if (user_dock_owns_dock_sheet) return;
+    if (user_dock_owns_dock_sheet || !window) return;
     spin_lock(&task_dock_lock);
-    TDB_t front_p = first_dock_block;
-    while (true)
-    {
-        front_p->in_focus = false;
-        if (front_p->windowls == win)
+    for (TDB_t item = first_dock_block; item; item = item->next)
+        if (item->windowls == window)
         {
-            front_p->bmx = win->w_sheet->bx;
-            front_p->bmy = win->w_sheet->by;
-            front_p->in_focus = false;
-            front_p->min_mode = true;
+            item->bmx = window->w_sheet->bx;
+            item->bmy = window->w_sheet->by;
+            item->in_focus = false;
+            item->min_mode = true;
+            break;
         }
-        if (front_p->next == NULL) { break; }
-        front_p = front_p->next;
-    }
-
     spin_unlock(&task_dock_lock);
     flush_task_dock();
 }

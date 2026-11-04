@@ -57,7 +57,8 @@ static void mem_set8(uintptr_t address, uint8_t value)
 { assert(address == hda_output_base + 3); status &= ~value; }
 static void hda_stop() { control = 0; }
 static bool hda_audio_available() { return available; }
-static void write_serial_fmt(const char *, ...) {}
+static unsigned serial_messages;
+static void write_serial_fmt(const char *, ...) { assert(!spin_depth); ++serial_messages; }
 ''' + fields + r'''
 static void *hda_alloc_dma32(size_t size, uint64_t *physical)
 {
@@ -138,7 +139,11 @@ int main()
     assert(hda_audio_progress(&completed) == -EIO && audio_failed);
     assert(hda_audio_start() == 0);
     status = 0x10;
-    assert(hda_audio_progress(&completed) == -EIO && audio_failed);
+    unsigned before = serial_messages;
+    hda_audio_interrupt();
+    assert(audio_failed && serial_messages == before); // IRQ only records the failure.
+    assert(hda_audio_progress(&completed) == -EIO && serial_messages == before + 1);
+    assert(hda_audio_progress(&completed) == -EIO && serial_messages == before + 1);
     assert(hda_audio_start() == 0);
     hda_audio_abort();
     fail_program = true;

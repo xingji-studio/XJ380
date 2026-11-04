@@ -7,6 +7,7 @@
 
 #include <fs/vfs/vfs.h>
 #include <mutex.h>
+#include <graphics/task_dock.h>
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
@@ -90,6 +91,24 @@ void abort_image_decode_for_process(pcb_t process)
         write_serial_fmt("graphics: recovered image decode lock for process %s pid=%u\n",
                          process->name, (unsigned)process->pid);
     }
+}
+
+// A bounded task-bar thumbnail is decoded once from bytes already read with
+// the requesting application's rights. The decoder thread never reopens paths.
+bool decode_task_dock_icon(const uint8_t *encoded, size_t length, SHEET_BUFFER *pixels)
+{
+    if (!encoded || !pixels || !length || length > 2 * 1024 * 1024) return false;
+    image_decode_guard guard;
+    if (!guard.locked) return false;
+    int width, height, channels;
+    if (!stbi_info_from_memory(encoded, (int)length, &width, &height, &channels) ||
+        width <= 0 || height <= 0 || width > 2048 || height > 2048)
+        return false;
+    stbi_uc *source = stbi_load_from_memory(encoded, (int)length, &width, &height, &channels, 4);
+    if (!source) return false;
+    bool resized = stbir_resize_uint8(source, width, height, 0, (uint8_t *)pixels, 64, 64, 0, 4) != 0;
+    stbi_image_free(source);
+    return resized;
 }
 
 void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)

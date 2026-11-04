@@ -1,5 +1,7 @@
 #include "../kernel/audio/audio.cpp"
 #include <atomic>
+#include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <thread>
 
@@ -8,7 +10,10 @@ thread_local unsigned spin_depth;
 static page_directory_t directory;
 static Process owner{&directory}, outsider{&directory};
 static thread_local Task task{&owner};
+static PROCESSOR_INFO cpu;
 static std::atomic<uint64_t> clock_ns{1};
+static uint64_t progress_delay_ns;
+static char failure_log[1024];
 bool bad_copy;
 void (*copy_hook)();
 static bool signal_pending;
@@ -16,19 +21,35 @@ static unsigned dma_starts, dma_stops, dma_aborts;
 static uint64_t dma_completed;
 static int dma_error, start_error;
 tcb_t get_current_task() { return &task; }
+PROCESSOR_INFO *get_current_cpu() { return &cpu; }
+void write_serial_fmt(const char *format, ...)
+{
+    assert(!spin_depth);
+    if (std::strncmp(format, "audio: DMA progress stalled/lost", 31) != 0) return;
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(failure_log, sizeof(failure_log), format, args);
+    va_end(args);
+}
+static uint64_t failure_value(const char *name)
+{
+    const char *value = std::strstr(failure_log, name);
+    assert(value);
+    return std::strtoull(value + std::strlen(name), nullptr, 10);
+}
 uint64_t nanoTime() { return clock_ns.load(); }
 void scheduler_sleep_ns(uint64_t n) { assert(!spin_depth); clock_ns += n; std::this_thread::yield(); }
 bool signals_pending_quick(tcb_t) { return signal_pending; }
 bool hda_audio_available() { return true; }
 int hda_audio_start() { assert(!spin_depth); ++dma_starts; dma_completed = 0; return start_error; }
 void hda_audio_stop() { assert(!spin_depth); ++dma_stops; }
-int hda_audio_progress(uint64_t *n) { *n = dma_completed; return dma_error; }
+int hda_audio_progress(uint64_t *n) { *n = dma_completed; clock_ns += progress_delay_ns; return dma_error; }
 int hda_audio_refill(uint64_t, const int16_t *) { assert(!spin_depth); return 0; }
 void hda_audio_abort() { assert(!spin_depth); ++dma_aborts; }
 
-static XAudioHandle open(uint32_t rate = 48000, uint32_t channels = 2)
+static XAudioHandle open(uint32_t rate = 48000, uint32_t channels = 2, uint32_t capacity = 256)
 {
-    XAudioDesc d{sizeof(d), 1, 0, XAUDIO_PLAYBACK, XAUDIO_S16_LE, rate, channels, 256, 1, {0, 0}};
+    XAudioDesc d{sizeof(d), 1, 0, XAUDIO_PLAYBACK, XAUDIO_S16_LE, rate, channels, capacity, 1, {0, 0}};
     XAudioHandle id = 0;
     assert(audio_syscall(XAUDIO_OP_OPEN, (uint64_t)&d, (uint64_t)&id, 0, 0) == 0);
     return id;
@@ -100,6 +121,18 @@ int main()
     assert(audio_syscall(XAUDIO_OP_WRITE, reused, (uint64_t)pcm, 1, 0) == -EINTR);
     audio_process_exit(&owner);
     assert(audio_syscall(XAUDIO_OP_CLOSE, reused, 0, 0, 0) == -EBADF);
+    // Exhausting a queue exactly at a DMA boundary is not an underrun; only
+    // a subsequent period that actually lacks running PCM must count one.
+    auto exact_period = open(48000, 2, audio_pcm::period);
+    for (unsigned i = 0; i < audio_pcm::period / 256; ++i)
+        assert(audio_syscall(XAUDIO_OP_WRITE, exact_period, (uint64_t)pcm, 256, 0) == 256);
+    control(exact_period, XAUDIO_START);
+    uint64_t prior_underruns = render_underruns;
+    render(0);
+    assert(render_underruns == prior_underruns);
+    render(1);
+    assert(render_underruns == prior_underruns + 1);
+    audio_process_exit(&owner);
     // Every accepted source frame, including the final short period, drains at all rates.
     for (auto rate : audio_pcm::rates)
     {
@@ -166,8 +199,25 @@ int main()
     control(second, XAUDIO_START);
     service_backend(backend);
     assert(dma_starts == 2 && backend.running);
+    // A paused LPIB need not imply the worker was starved: keep servicing at
+    // 1ms while no period completes, then include deferred driver-log delay.
+    for (unsigned i = 0; i < 240; ++i)
+    {
+        clock_ns += 1000000;
+        service_backend(backend);
+    }
+    clock_ns += 1000000;
+    progress_delay_ns = 7000000;
     dma_error = -EIO;
     service_backend(backend);
+    progress_delay_ns = 0;
+    assert(failure_value(" service_gap_ns=") == 1000000);
+    assert(failure_value(" max_service_gap_ns=") == 1000000);
+    assert(failure_value(" last_service_age_ns=") == 7000000);
+    assert(failure_value(" last_progress_age_ns=") == 248000000);
+    assert(failure_value(" elapsed_ns=") == 248000000);
+    assert(failure_value(" worker_tid=") == 77 && failure_value(" worker_cpu=") == 2);
+    assert(failure_value(" current_cpu=") == 2);
     assert(!backend.running && query(second).state == XAUDIO_ERROR && backend_state == 0);
     assert(audio_syscall(XAUDIO_OP_WRITE, second, (uint64_t)pcm, 1, 0) == -EIO);
     unsigned aborted = dma_aborts;
@@ -180,8 +230,13 @@ int main()
     service_backend(backend);
     assert(dma_starts == 3 && backend.running && query(retry).state == XAUDIO_RUNNING);
     // A real active-playback deadline is still fatal to its handles.
+    clock_ns += 239000000;
     dma_completed = HDA_AUDIO_PERIODS;
     service_backend(backend);
+    assert(failure_value(" service_gap_ns=") == 239000000);
+    assert(failure_value(" max_service_gap_ns=") == 239000000);
+    assert(failure_value(" last_service_age_ns=") == 0);
+    assert(failure_value(" last_progress_age_ns=") == 239000000);
     assert(!backend.running && query(retry).state == XAUDIO_ERROR);
     // The legacy sound interface may own the controller before XAudio's
     // first start. A refused start must not stop that owner's active DMA.

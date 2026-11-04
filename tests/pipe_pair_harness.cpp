@@ -52,7 +52,9 @@ static int pipefs_id = 7;
 #define SPIN_INIT 0
 static void spin_lock(int *) { assert(!locked); ++locked; }
 static void spin_unlock(int *) { assert(locked == 1); --locked; }
-static void pipe_wake_waiters(task_block_list_t *waiters) { assert(!waiters->next); }
+static task_block_list_t *pipe_detach_waiters(task_block_list_t *head)
+{ auto *list = head->next; head->next = nullptr; return list; }
+static void pipe_wake_waiters(task_block_list_t *waiters) { assert(!locked && !waiters); }
 static Node *vfs_node_alloc(Node *parent, const char *name)
 {
     assert(!parent);

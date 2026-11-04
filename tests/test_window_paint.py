@@ -29,37 +29,64 @@ class WindowPaintTests(unittest.TestCase):
         begin = source.index("    case XAPI_CREATE_WINDOW:")
         route = source[begin:source.index("    case XAPI_IME_REGISTER:", begin)]
         graphics = (ROOT / "kmod/graphics/graphics.cpp").read_text()
-        begin = graphics.index("    case XAPI_WINDOW_PAINT:")
-        operation = graphics[begin:graphics.index("        break;", begin) + len("        break;")]
+        lifetime = function(graphics, "static bool graphics_window_lifetime_call(")
+        graphics_route = function(graphics, "static bool graphics_syscall(")
+        begin = graphics_route.index("    case XAPI_WINDOW_PAINT:")
+        operation = graphics_route[begin:graphics_route.index("        break;", begin) + len("        break;")]
+        prelude = graphics_route[graphics_route.index("    if (regs == NULL)"):
+                                 graphics_route.index("    switch (syscall_number)")]
         headers = "\n".join((ROOT / name).read_text() for name in (
             "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h", "include/xtext.h"))
         definitions = dict(re.findall(r"^#define\s+(XAPI_\w+)\s+(\d+)\b", headers, re.M))
         constants = "\n".join(f"#define {name} {definitions[name]}" for name in
-                              sorted(set(re.findall(r"\bXAPI_\w+", route)) - {"XAPI_WINDOW_PAINT"}))
+                              sorted(set(re.findall(r"\bXAPI_\w+", route + lifetime)) - {"XAPI_WINDOW_PAINT"}))
         harness = r'''
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
+#include <cstddef>
 #include <xpaint.h>
+''' + constants + r'''
 struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
 static bool available = true;
-static unsigned calls;
+static unsigned calls, lifetime_depth, paint_entries;
+static bool paint_valid = true, winRD_lock = true;
+struct WindowLifetimeGuard
+{
+    bool enabled;
+    explicit WindowLifetimeGuard(bool enabled) : enabled(enabled) { if (enabled) ++lifetime_depth; }
+    ~WindowLifetimeGuard() { if (enabled) { assert(lifetime_depth == 1); --lifetime_depth; } }
+};
+struct WindowPaintCall
+{
+    bool valid;
+    WindowPaintCall(uint64_t, uint64_t) : valid(paint_valid)
+    { assert(lifetime_depth == 1); ++paint_entries; }
+    ~WindowPaintCall() { assert(lifetime_depth == 1); }
+};
+static void scheduler_yield() { assert(false); }
+''' + lifetime + r'''
 static int64_t window_paint_control(uint64_t op, uint64_t window, uint64_t first, uint64_t second)
 {
     ++calls;
+    assert(lifetime_depth == 1);
     assert(window == 42 && first == 800 && second == 450);
     return op == XPAINT_BEGIN ? 123 : op == XPAINT_COMMIT ? -EAGAIN : 0;
 }
-static bool OpenXJ380Socket_DispatchSyscall(uint64_t number, X64_REGS *regs)
+static bool graphics_route(uint64_t syscall_number, X64_REGS *regs)
 {
-    if (!available) return false;
-    switch (number) {
+''' + prelude + r'''
+    switch (syscall_number) {
 ''' + operation + r'''
     default: return false;
     }
     return true;
 }
-''' + constants + r'''
+''' + r'''
+static bool dispatch_preemptible_graphics(uint64_t number, X64_REGS *regs)
+{
+    return available && graphics_route(number, regs);
+}
 static void dispatch(uint64_t syscall_number, X64_REGS *regs)
 {
     switch (syscall_number) {
@@ -77,7 +104,11 @@ int main()
     assert((int64_t)regs.rax == -EAGAIN && calls == 2);
     regs.rdi = XPAINT_CANCEL;
     dispatch(XAPI_WINDOW_PAINT, &regs);
-    assert(regs.rax == 0 && calls == 3);
+    assert(regs.rax == 0 && calls == 3 && lifetime_depth == 0 && paint_entries == 3);
+    paint_valid = false;
+    dispatch(XAPI_WINDOW_PAINT, &regs);
+    assert((int64_t)regs.rax == -EBADF && calls == 3 && lifetime_depth == 0 && paint_entries == 4);
+    paint_valid = true;
     available = false;
     dispatch(XAPI_WINDOW_PAINT, &regs);
     assert((int64_t)regs.rax == -ENOSYS && calls == 3);

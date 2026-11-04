@@ -26,18 +26,37 @@ static unsigned mode;
 static bool refuse_bus_master_disable;
 static char timeout_diagnostic[512];
 struct DmaOwnershipHalt {};
-enum { Success, TaskError, DeviceFault, TransportError, Timeout, ShortTransfer, ReadyBusy, FinalError };
+enum { Success, TaskError, DeviceFault, TransportError, Timeout, ShortTransfer, ReadyBusy, FinalError,
+       CompletionAfterDeadline, ErrorAfterDeadline, ReadyAfterDeadline, ActiveAfterDeadline };
 
 uint64_t nanoTime()
 {
     if (!freeze_clock) ticks += 1000000000ULL;
+    if (mode == ReadyAfterDeadline && !issued && ticks >= 2000000000ULL &&
+        (active->regs[HBA_RPxTFD] & HBA_PxTFD_BSY))
+    {
+        // The initial busy observation preceded a long scheduling lapse.
+        ticks += 60000000000ULL;
+        active->regs[HBA_RPxTFD] &= ~HBA_PxTFD_BSY;
+    }
+    if (active && issued && active->regs[HBA_RPxCI] &&
+        (mode == CompletionAfterDeadline || mode == ErrorAfterDeadline || mode == ActiveAfterDeadline))
+    {
+        // The loop already saw PxCI set, then hardware completed while the
+        // caller was descheduled. A final device error must still fail.
+        ticks += 60000000000ULL;
+        headers[0].transferred_size = headers[0].prdt_len ? tables[0].entries[0].byte_count + 1 : 0;
+        active->regs[HBA_RPxCI] = 0;
+        if (mode == ErrorAfterDeadline) active->regs[HBA_RPxTFD] |= HBA_PxTFD_DF;
+        if (mode == ActiveAfterDeadline) active->regs[HBA_RPxSACT] = 1;
+    }
     if (active && active->regs[HBA_RPxCI] && !issued)
     {
         ++issued;
         observed_command = tables[0].command_fis[2];
         observed_prdt = headers[0].prdt_len;
         observed_options = headers[0].options;
-        if (mode == Success || mode == ShortTransfer)
+        if (mode == Success || mode == ShortTransfer || mode == ReadyAfterDeadline)
         {
             headers[0].transferred_size = headers[0].prdt_len ? tables[0].entries[0].byte_count + 1 : 0;
             if (mode == ShortTransfer && headers[0].transferred_size) --headers[0].transferred_size;
@@ -202,6 +221,15 @@ int main()
     assert(sata_flush(&disk) == -ETIMEDOUT && issued == 0);
     setup(FinalError);
     assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
+    setup(CompletionAfterDeadline);
+    assert(sata_flush(&disk) == 0 && !port.io_error && issued == 1 && !timeout_diagnostic[0]);
+    setup(ErrorAfterDeadline);
+    assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
+    setup(ActiveAfterDeadline);
+    assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
+    setup(ReadyAfterDeadline);
+    registers[HBA_RPxTFD] |= HBA_PxTFD_BSY;
+    assert(sata_flush(&disk) == 0 && !port.io_error && issued == 1 && !timeout_diagnostic[0]);
     setup();
     registers[HBA_RPxSSTS] = 0;
     assert(sata_flush(&disk) == -ENODEV && issued == 0);
@@ -229,6 +257,10 @@ int main()
     request = {(uintptr_t)buffer, 16, 512, BLKIO_WRITE, -1};
     sata_submit(&disk, &request);
     assert(request.status == 0 && observed_command == ATA_WRITE_DMA_EXT);
+    setup(CompletionAfterDeadline);
+    request = {(uintptr_t)buffer, 16, 512, BLKIO_WRITE, -1};
+    sata_submit(&disk, &request);
+    assert(request.status == 0 && !port.io_error && headers[0].transferred_size == 512);
     setup();
     request = {(uintptr_t)buffer, 0, 0, BLKIO_WRITE, -1};
     sata_submit(&disk, &request);

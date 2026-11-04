@@ -62,6 +62,9 @@ struct process
     process *parent_task = nullptr;
     lock_queue *child_pcb = nullptr;
     size_t pid = 1, ppid = 0, child_index = 0;
+    bool notify_pcor_registered = false;
+    uint64_t notify_pcor_func = 0;
+    int notify_pcor_pipe_write_fd = -1;
     int exit_code = 0;
     char name[8] = "process";
 };
@@ -96,6 +99,8 @@ static void jobs_abandon_worker(const void *owner, uint64_t tid)
     ++job_abandons;
 }
 }
+static bool process_has_preparation(pcb_t) { return false; }
+static void abandon_process_preparations(tcb_t) {}
 static bool scheduler_process_referenced(pcb_t process)
 { return cpu.current_task && cpu.current_task->parent_group==process; }
 static unsigned closes[4096];
@@ -115,6 +120,8 @@ static int vfs_close(vfs_node_t node)
     if (!--node->refs) delete node;
     return close_error;
 }
+static lock_queue processes;
+lock_queue *pcb_group_queue = &processes;
 #define malloc checked_malloc
 #define free checked_free
 #include "fd_api.inc"
@@ -134,8 +141,6 @@ static fd_file_handle *fd_dup(fd_file_handle *source)
 static lock_queue table;
 static process process_state{&table};
 static task owner{&process_state};
-static lock_queue processes;
-static lock_queue *pcb_group_queue = &processes;
 static process kernel_process{nullptr};
 static pcb_t kernel_group=&kernel_process;
 static lock_queue adopted_children;

@@ -34,7 +34,7 @@ class ProcessLaunchTests(unittest.TestCase):
 
     def test_pipe_allocation_and_ownership(self):
         source = (ROOT / 'OpenXJ380/driver/fs/vfs/pipefs.cpp').read_text()
-        pair = source[source.index('int pipefs_create_pair('):source.index('static bool pipe_waiter_contains(')]
+        pair = source[source.index('int pipefs_create_pair('):source.index('// A detached wake list')]
         close = source[source.index('bool pipefs_close('):source.index('int pipefs_poll(')]
         self.compile_and_run(pair + close, 'pipe_pair_harness.cpp')
 

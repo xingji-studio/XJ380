@@ -22,6 +22,14 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The codec's independent timer can drop its 8 KiB FIFO when display work
+# delays audio delivery. Pull DMA on backend demand instead; retain an
+# explicit HDA_CODEC override for other hosts/codecs.
+DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
+
+# Queue eight SDL callbacks to cover observed display-mainloop delays.
+DEFAULT_AUDIO_BACKEND = "sdl,out.buffer-count=8"
+
 # The kernel/driver/lib sources live inside the provider repository recorded in
 # tools/kernel_provider.json.  Resolve these paths from the manifest instead of
 # hard-coding directory names so a provider move cannot break staging again.
@@ -445,8 +453,8 @@ def qemu_cmd() -> str:
         f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
-        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', 'sdl')},id=snd0 "
-        f"-device ich9-intel-hda -device {env('HDA_CODEC', 'hda-output')},audiodev=snd0 "
+        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
+        f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
     )

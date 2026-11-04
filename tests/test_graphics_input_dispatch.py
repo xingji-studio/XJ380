@@ -12,14 +12,20 @@ ROOT = Path(__file__).resolve().parents[1]
 class GraphicsInputDispatchTests(unittest.TestCase):
     def test_ordered_focus_security_and_resync(self):
         source = (ROOT / "kmod/graphics/graphics.cpp").read_text()
-        start = source.index("static void graphics_dispatch_input()")
-        opening = source.index("{", start)
-        depth = 1
-        end = opening + 1
-        while depth:
-            depth += (source[end] == "{") - (source[end] == "}")
-            end += 1
-        dispatch = source[start:end]
+        def extract(signature):
+            start = source.index(signature)
+            opening = source.index("{", start)
+            depth = 1
+            end = opening + 1
+            while depth:
+                depth += (source[end] == "{") - (source[end] == "}")
+                end += 1
+            return source[start:end]
+
+        dispatch = extract("static bool graphics_dispatch_input()")
+        poll_wait = extract("static void graphics_worker_poll_wait(bool input_batch_full)")
+        pending_mouse = extract("static void graphics_process_pending_mouse()")
+        window_present = extract("static bool graphics_window_present(const char *path)")
         with tempfile.TemporaryDirectory(prefix="xj380-graphics-dispatch-") as directory:
             work = Path(directory)
             (work / "include/graphics").mkdir(parents=True)
@@ -27,42 +33,78 @@ class GraphicsInputDispatchTests(unittest.TestCase):
             (work / "include/cpu").mkdir()
             (work / "include/cpu/lock.h").write_text("""#pragma once
 #include <mutex>
+#include <cassert>
+inline unsigned mock_spin_depth;
+inline bool mock_irq_enabled = true;
 struct spin_t { std::mutex gate; };
 #define SPIN_INIT {}
-inline void spin_lock(spin_t *lock) { lock->gate.lock(); }
-inline void spin_unlock(spin_t *lock) { lock->gate.unlock(); }
+inline void spin_lock(spin_t *lock)
+{
+    assert(!mock_spin_depth && mock_irq_enabled);
+    lock->gate.lock();
+    ++mock_spin_depth;
+    mock_irq_enabled = false;
+}
+inline void spin_unlock(spin_t *lock)
+{
+    assert(mock_spin_depth == 1 && !mock_irq_enabled);
+    --mock_spin_depth;
+    mock_irq_enabled = true;
+    lock->gate.unlock();
+}
 """)
             harness = work / "dispatch.cpp"
             harness.write_text(r'''#include <graphics/raw_input.h>
+#include <cpu/lock.h>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 #include <string>
-struct MouseState { int btn; void *sht_now; } ms_dec {};
+struct MouseState { int btn; void *sht_now; bool need_flush, win_move_pending, win_resize_pending; } ms_dec {};
 struct Delivery { uint64_t value, sheet; };
 static std::vector<Delivery> attempts, delivered;
 static std::vector<std::string> trace;
 static uint8_t buttons[2];
 static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
+static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
+static bool interrupts_enabled = true;
+static void scheduler_yield()
+{
+    assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
+    ++yields;
+}
+static void scheduler_sleep_ns(uint64_t nanoseconds)
+{
+    assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth &&
+           mock_irq_enabled && nanoseconds == 1000000ULL);
+    ++sleeps;
+}
+struct WindowLifetimeGuard
+{
+    WindowLifetimeGuard() { ++lifetime_depth; }
+    ~WindowLifetimeGuard() { assert(lifetime_depth == 1); --lifetime_depth; }
+};
 static uint64_t sheet() { return reinterpret_cast<uintptr_t>(ms_dec.sht_now); }
 static void focus(uint64_t id) { ms_dec.sht_now = reinterpret_cast<void *>(static_cast<uintptr_t>(id)); }
 static void graphics_permissions_poll()
 {
+    assert(lifetime_depth == 0);
     if (permission_transition) { graphics_input_reset(); permission_transition = false; }
 }
 static bool graphics_permissions_active() { return permission_active; }
-static void keyboard_service_global_shortcuts() { ++shortcut_services; }
+static void keyboard_service_global_shortcuts() { assert(lifetime_depth == 0); ++shortcut_services; }
 static unsigned char get_keyboard_input() { return 0; }
-static void ime_reset_input() { ++ime_resets; }
-static void graphics_ime_poll() { ++ime_polls; }
+static void ime_reset_input() { assert(lifetime_depth == 1); ++ime_resets; }
+static void graphics_ime_poll() { assert(lifetime_depth == 0); ++ime_polls; }
 static void write_serial_fmt(const char *, ...) {}
 
 // Hit testing and UI effects are dependencies of the worker, not part of this
 // test. A mouse x value names its resolved sheet; modal UI consumes its clicks.
 static void mouse_apply_input(const GraphicsRawInput &event)
 {
+    assert(lifetime_depth == 1);
     if (event.kind == GraphicsRawInputKind::Resync)
     {
         ++resyncs;
@@ -83,6 +125,7 @@ static void mouse_apply_input(const GraphicsRawInput &event)
 // rejection cannot be mistaken for a silently retargeted delivery.
 static void graphics_ime_dispatch_key(const ImeRawKey &key)
 {
+    assert(lifetime_depth == 1);
     attempts.push_back({key.value, key.sheet});
     if (!permission_active && key.sheet == sheet())
     {
@@ -90,7 +133,19 @@ static void graphics_ime_dispatch_key(const ImeRawKey &key)
         trace.push_back("key:" + std::to_string(key.value) + ":" + std::to_string(key.sheet));
     }
 }
-''' + dispatch + r'''
+static unsigned pending_mouse_calls;
+static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
+static int manager;
+static int *xwmii = &manager;
+static unsigned presence_queries;
+static void *find_window_by_exe_path(int *owner, const char *path)
+{
+    assert(lifetime_depth == 1 && owner == xwmii);
+    ++presence_queries;
+    assert(std::string(path) == "present" || std::string(path) == "missing");
+    return std::string(path) == "present" ? owner : nullptr;
+}
+''' + dispatch + poll_wait + pending_mouse + window_present + r'''
 static void reset(uint64_t initial)
 {
     permission_active = false; permission_transition = false;
@@ -170,7 +225,38 @@ int main()
     graphics_input_publish_mouse(0, 0, 0, 0, 1, 10);
     key('m', 10); graphics_dispatch_input();
     assert(delivered.size() == 2 && delivered[0].sheet == 20 && delivered[1].sheet == 20);
-    std::puts("Ordered worker focus mapping, stale gating, resync and modal isolation PASS");
+    graphics_process_pending_mouse(); assert(pending_mouse_calls == 0 && lifetime_depth == 0);
+    ms_dec.need_flush = true;
+    graphics_process_pending_mouse(); assert(pending_mouse_calls == 1 && lifetime_depth == 0);
+    ms_dec.need_flush = false; ms_dec.win_move_pending = true;
+    graphics_process_pending_mouse(); assert(pending_mouse_calls == 2 && lifetime_depth == 0);
+    ms_dec.win_move_pending = false; ms_dec.win_resize_pending = true;
+    graphics_process_pending_mouse(); assert(pending_mouse_calls == 3 && lifetime_depth == 0);
+    assert(graphics_window_present("present"));
+    assert(presence_queries == 1 && lifetime_depth == 0);
+    assert(!graphics_window_present("missing"));
+    assert(presence_queries == 2 && lifetime_depth == 0);
+    // Full batches retain all ordered input and immediately continue; a
+    // drained batch is the only point at which this worker may sleep.
+    reset(10);
+    for (unsigned index = 0; index < 130; ++index) key(1000 + index, 10);
+    bool full = graphics_dispatch_input();
+    assert(full && delivered.size() == 64 && delivered.back().value == 1063);
+    graphics_worker_poll_wait(full);
+    assert(yields == 1 && sleeps == 0);
+    full = graphics_dispatch_input();
+    assert(full && delivered.size() == 128 && delivered.back().value == 1127);
+    graphics_worker_poll_wait(full);
+    assert(yields == 2 && sleeps == 0);
+    full = graphics_dispatch_input();
+    assert(!full && delivered.size() == 130 && delivered.back().value == 1129);
+    graphics_worker_poll_wait(full);
+    assert(yields == 2 && sleeps == 1 && !lifetime_depth);
+    for (unsigned index = 0; index < 130; ++index) assert(delivered[index].value == 1000 + index);
+    assert(!graphics_dispatch_input());
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 2);
+    std::puts("Ordered worker focus mapping, stale gating, resync, modal isolation and idle/backlog polling PASS");
 }
 ''')
             executable = work / "dispatch"

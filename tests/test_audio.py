@@ -31,16 +31,18 @@ class AudioTests(unittest.TestCase):
 struct page_directory_t {};
 struct Process { page_directory_t *pagedir; };
 using pcb_t = Process *;
-struct Task { pcb_t parent_group; };
+struct Task { pcb_t parent_group; uint64_t tid = 77, cpu_id = 2; };
 using tcb_t = Task *;
+struct PROCESSOR_INFO { uint64_t processor_id = 2; };
 struct spin_t { std::mutex mutex; };
 #define SPIN_INIT {}
 extern thread_local unsigned spin_depth;
 inline void spin_lock(spin_t *p) { p->mutex.lock(); ++spin_depth; }
 inline void spin_unlock(spin_t *p) { --spin_depth; p->mutex.unlock(); }
 inline void write_serial_string(const char *) {}
-inline void write_serial_fmt(const char *, ...) {}
+void write_serial_fmt(const char *, ...);
 tcb_t get_current_task();
+PROCESSOR_INFO *get_current_cpu();
 uint64_t nanoTime();
 void scheduler_sleep_ns(uint64_t);
 bool signals_pending_quick(tcb_t);
@@ -77,6 +79,8 @@ void hda_audio_stop();
 int hda_audio_progress(uint64_t *);
 int hda_audio_refill(uint64_t, const int16_t *);
 void hda_audio_abort();
+inline void hda_audio_set_worker(tcb_t) {}
+inline uint64_t hda_audio_interrupt_count() { return 0; }
 ''')
             executable = root / "audio-test"
             subprocess.run(["g++", "-std=c++17", "-pthread", "-g", "-fsanitize=address,undefined",
