@@ -11,6 +11,17 @@ is duplicated in `include/xclipboard.h` and `user/xapi/include/xclipboard.h`;
 the clipboard tests require these files to remain identical. This header defines
 the new clipboard message kinds and input-control selection API.
 
+Window message IDs share one namespace: `MSG_ANIMATION` is 17, `MSG_EDIT` is 18,
+and `MSG_PASTE` is 19. Animation and clipboard notifications can therefore share
+one window callback without inspecting or guessing the payload's meaning.
+
+Earlier clipboard headers incorrectly assigned 17 to `MSG_PASTE`, colliding with
+the existing animation notification. Rebuild the graphics module and clipboard
+applications (including Busyterm) together with the corrected headers. There is
+no legacy alias for paste message 17 because it cannot be distinguished from an
+animation notification. Clipboard structure versions and syscall numbers are
+unchanged.
+
 1. Create a window, install its message callback, then call
    `xapi_ClipboardAttach(window, XCLIP_STANDARD, format_mask)`.
 2. Copy with `xapi_ClipboardSetText(text, bytes)` or

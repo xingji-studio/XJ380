@@ -16,12 +16,13 @@ class AnimationNotificationTests(unittest.TestCase):
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
+#include "xanimation.h"
+#include "xclipboard.h"
 using MsgPrcor = void (*)(uint64_t, uint64_t, uint64_t);
 struct Task {};
 using tcb_t = Task *;
 struct WINDOWLS { MsgPrcor WinMPf; tcb_t w_task; };
 struct MessageInfoFormat { MsgPrcor WinMpf; uint64_t msg_type, lData, hData; };
-constexpr uint64_t MSG_ANIMATION = 0x44;
 static bool channel_valid;
 static int post_error;
 static unsigned posts;
@@ -41,7 +42,18 @@ static int message_post_window(tcb_t task, const MessageInfoFormat &message, uin
     last = message;
     return post_error;
 }
-static void callback(uint64_t, uint64_t, uint64_t) {}
+static unsigned animation_calls, paste_calls, edit_calls;
+static void callback(uint64_t type, uint64_t high, uint64_t low)
+{
+    assert(high == 0x123456789ULL && low == 0x987654321ULL);
+    switch (type)
+    {
+    case MSG_ANIMATION: ++animation_calls; break;
+    case MSG_PASTE: ++paste_calls; break;
+    case MSG_EDIT: ++edit_calls; break;
+    default: assert(false);
+    }
+}
 ''' + source + r'''
 int main()
 {
@@ -58,6 +70,13 @@ int main()
     assert(animation_try_notify(&window, 0x123456789ULL, 0x987654321ULL, inode));
     assert(posts == 1 && last.WinMpf == callback && last.msg_type == MSG_ANIMATION);
     assert(last.hData == 0x123456789ULL && last.lData == 0x987654321ULL);
+    last.WinMpf(last.msg_type, last.hData, last.lData);
+    assert(animation_calls == 1 && paste_calls == 0 && edit_calls == 0);
+    // The payload values may overlap; only the message kind distinguishes them.
+    callback(MSG_PASTE, last.hData, last.lData);
+    assert(animation_calls == 1 && paste_calls == 1 && edit_calls == 0);
+    callback(MSG_EDIT, last.hData, last.lData);
+    assert(animation_calls == 1 && paste_calls == 1 && edit_calls == 1);
     // Capacity failure leaves the completion pending for a later tick; stale
     // channel failure never changes the saved original pipe identity.
     for (int error : {-EAGAIN, -ENOBUFS, -EBADF, -EPIPE})
@@ -72,6 +91,8 @@ int main()
 '''
         with tempfile.TemporaryDirectory(prefix='xj380-animation-notify-') as directory:
             path = Path(directory)
+            for name in ('xanimation.h', 'xclipboard.h'):
+                (path / name).write_bytes((ROOT / 'include' / name).read_bytes())
             (path / 'test.cpp').write_text(harness.replace('#include <cstdint>', '#include <cstdint>\n#include <initializer_list>'))
             binary = path / 'test'
             subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',

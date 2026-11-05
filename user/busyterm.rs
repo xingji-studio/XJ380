@@ -39,7 +39,8 @@ const MSG_SPCHAR: u64 = 7;
 const MSG_RESIZE: u64 = 8;
 const MSG_KEYUP: u64 = 9;
 const MSG_KEYDOWN: u64 = 10;
-const MSG_PASTE: u64 = 17;
+// Keep clipboard message IDs in sync with xapi/include/xclipboard.h.
+const MSG_PASTE: u64 = 19;
 const MSG_EDIT: u64 = 18;
 
 const XWIN_NORMAL: u8 = 0;
