@@ -13,6 +13,11 @@ extern "C" void xapi_Input(WSTR str) {
     enter_syscall(XAPI_INPUT, (UINT64)(str), 0, 0, 0, 0, 0);
 }
 
+extern "C" void xapi_Getline(WSTR str)
+{
+    enter_syscall(XAPI_GETLINE, (UINT64)str, 0, 0, 0, 0, 0);
+}
+
 extern "C" char xapi_Getch(void) {
    return (char)(enter_syscall(XAPI_GETCH, 0, 0, 0, 0, 0, 0));
 }

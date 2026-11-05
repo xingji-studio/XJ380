@@ -705,6 +705,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case XAPI_OUTPUT: do_xapi_Output((char *)regs->rdi); break;
     case XAPI_INPUT:
+    // Both legacy entry points share the bounded, line-oriented reader.
+    case XAPI_GETLINE:
         regs->rax = (uint64_t)do_xapi_Input((char *)regs->rdi, 1024, 0);
         break;
     case XAPI_GETCH: regs->rax = (uint64_t)do_xapi_Getch(); break;
