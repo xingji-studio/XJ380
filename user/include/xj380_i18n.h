@@ -40,12 +40,12 @@ static inline int xj380_read_language()
         json_text[json_length] = '\0';
         if (json_length > 0)
         {
-            xapi_JsonDocument document;
+            XJsonDocument document;
             memset(&document, 0, sizeof(document));
             if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
                 document.root->type == XAPI_JSON_VALUE_OBJECT)
             {
-                xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "language");
+                XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
                 if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
                     language = (int)value->as.numberValue;
             }
@@ -87,12 +87,12 @@ static inline UINT64 xj380_read_setting_number(const char *name, UINT64 fallback
         json_text[json_length] = '\0';
         if (json_length > 0)
         {
-            xapi_JsonDocument document;
+            XJsonDocument document;
             memset(&document, 0, sizeof(document));
             if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
                 document.root->type == XAPI_JSON_VALUE_OBJECT)
             {
-                xapi_JsonValue *value = xapi_jsonObjectGet(document.root, name);
+                XJsonValue *value = xapi_jsonObjectGet(document.root, name);
                 if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER && value->as.numberValue >= 0)
                     result = (UINT64)value->as.numberValue;
             }

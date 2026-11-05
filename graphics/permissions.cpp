@@ -67,11 +67,11 @@ static int read_language()
         else if (c == '}' || c == ']') valid = --depth >= 0;
     }
     int language = XJ380_LANGUAGE_ZH_CN;
-    xapi_JsonDocument document = {};
+    XJsonDocument document = {};
     if (valid && !depth && !quoted && xapi_parseJson(json, &document) == XAPI_JSON_PARSE_OK &&
         document.root && document.root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "language");
+        XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
         if (value && value->type == XAPI_JSON_VALUE_NUMBER && value->as.numberValue == XJ380_LANGUAGE_EN_US)
             language = XJ380_LANGUAGE_EN_US;
     }

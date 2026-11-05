@@ -169,12 +169,12 @@ static void draw_background()
             {
                 memcpy(json_text, file->buffer, (size_t)file->length);
                 json_text[file->length] = '\0';
-                xapi_JsonDocument document;
+                XJsonDocument document;
                 memset(&document, 0, sizeof(document));
                 if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
                     document.root->type == XAPI_JSON_VALUE_OBJECT)
                 {
-                    xapi_JsonValue *background = xapi_jsonObjectGet(document.root, "ctrlmenu_background");
+                    XJsonValue *background = xapi_jsonObjectGet(document.root, "ctrlmenu_background");
                     if (background != NULL && background->type == XAPI_JSON_VALUE_STRING &&
                         background->as.stringValue != NULL && background->as.stringValue[0] != '\0')
                         copy_cstr(configured_path, sizeof(configured_path), background->as.stringValue);

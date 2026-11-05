@@ -914,18 +914,18 @@ static bool cm_json_load()
 
     if (text != NULL)
     {
-        xapi_JsonDocument document;
+        XJsonDocument document;
         memset(&document, 0, sizeof(document));
         if (xapi_parseJson(text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
             document.root->type == XAPI_JSON_VALUE_OBJECT)
         {
-            for (xapi_JsonObjectEntry *entry = document.root->as.objectValue; entry != NULL; entry = entry->next)
+            for (XJsonObjectEntry *entry = document.root->as.objectValue; entry != NULL; entry = entry->next)
             {
                 if (entry->key == NULL || entry->value == NULL || cm_json_find_setting(entry->key) >= 0) continue;
                 int index = cm_json_add_setting(entry->key);
                 if (index < 0) break;
                 CmJsonSetting *setting = &g_json_settings[index];
-                xapi_JsonValue *value = entry->value;
+                XJsonValue *value = entry->value;
                 if (value->type == XAPI_JSON_VALUE_STRING && value->as.stringValue != NULL)
                 {
                     setting->type = CM_JSON_STRING;

@@ -113,14 +113,14 @@ static int nut_download_binary_body(const char *host,
     return 0;
 }
 
-static int print_package_metadata(const xapi_JsonValue *item, int index)
+static int print_package_metadata(const XJsonValue *item, int index)
 {
     if (item == NULL || item->type != XAPI_JSON_VALUE_OBJECT) {
         xapi_Printf((char *)"%d. <无效的软件包对象>\n", index + 1);
         return -1;
     }
 
-    xapi_JsonValue *name = xapi_jsonObjectGet(item, "name");
+    XJsonValue *name = xapi_jsonObjectGet(item, "name");
     if (name == NULL || name->type != XAPI_JSON_VALUE_STRING || name->as.stringValue == NULL) {
         xapi_Printf((char *)"%d. <无效的软件包名称>\n", index + 1);
         return -1;
@@ -128,24 +128,24 @@ static int print_package_metadata(const xapi_JsonValue *item, int index)
 
     xapi_Printf((char *)"%d. %s\n", index + 1, name->as.stringValue);
 
-    xapi_JsonValue *description = xapi_jsonObjectGet(item, "description");
+    XJsonValue *description = xapi_jsonObjectGet(item, "description");
     if (description != NULL && description->type == XAPI_JSON_VALUE_STRING && description->as.stringValue != NULL) {
         xapi_Printf((char *)"  描述: %s\n", description->as.stringValue);
     }
 
-    xapi_JsonValue *author = xapi_jsonObjectGet(item, "author");
+    XJsonValue *author = xapi_jsonObjectGet(item, "author");
     if (author != NULL && author->type == XAPI_JSON_VALUE_STRING && author->as.stringValue != NULL) {
         xapi_Printf((char *)"  作者: %s\n", author->as.stringValue);
     }
 
-    xapi_JsonValue *latest = xapi_jsonObjectGet(item, "latest");
+    XJsonValue *latest = xapi_jsonObjectGet(item, "latest");
     const char     *latest_version = NULL;
     if (latest != NULL && latest->type == XAPI_JSON_VALUE_STRING && latest->as.stringValue != NULL) {
         latest_version = latest->as.stringValue;
         xapi_Printf((char *)"  最新版本: %s\n", latest_version);
     }
 
-    xapi_JsonValue *versions = xapi_jsonObjectGet(item, "versions");
+    XJsonValue *versions = xapi_jsonObjectGet(item, "versions");
     if (versions == NULL || versions->type != XAPI_JSON_VALUE_ARRAY) {
         xapi_Printf((char *)"  错误：versions 不是数组。\n");
         return -1;
@@ -153,13 +153,13 @@ static int print_package_metadata(const xapi_JsonValue *item, int index)
 
     int versions_count = xapi_jsonArraySize(versions);
     for (int i = 0; i < versions_count; ++i) {
-        xapi_JsonValue *version_item = xapi_jsonArrayAt(versions, i);
+        XJsonValue *version_item = xapi_jsonArrayAt(versions, i);
         if (version_item == NULL || version_item->type != XAPI_JSON_VALUE_OBJECT) {
             continue;
         }
 
-        xapi_JsonValue *version = xapi_jsonObjectGet(version_item, "version");
-        xapi_JsonValue *files   = xapi_jsonObjectGet(version_item, "files");
+        XJsonValue *version = xapi_jsonObjectGet(version_item, "version");
+        XJsonValue *files   = xapi_jsonObjectGet(version_item, "files");
 
         if (version == NULL || version->type != XAPI_JSON_VALUE_STRING || version->as.stringValue == NULL ||
             files == NULL || files->type != XAPI_JSON_VALUE_ARRAY) {
@@ -167,7 +167,7 @@ static int print_package_metadata(const xapi_JsonValue *item, int index)
         }
 
         if (latest_version != NULL && strcmp(version->as.stringValue, latest_version) != 0) {
-            xapi_JsonValue *is_latest = xapi_jsonObjectGet(version_item, "isLatest");
+            XJsonValue *is_latest = xapi_jsonObjectGet(version_item, "isLatest");
             if (is_latest == NULL || is_latest->type != XAPI_JSON_VALUE_BOOL || is_latest->as.boolValue == 0) {
                 continue;
             }
@@ -175,15 +175,15 @@ static int print_package_metadata(const xapi_JsonValue *item, int index)
 
         int file_count = xapi_jsonArraySize(files);
         for (int j = 0; j < file_count; ++j) {
-            xapi_JsonValue *file_item = xapi_jsonArrayAt(files, j);
+            XJsonValue *file_item = xapi_jsonArrayAt(files, j);
             if (file_item == NULL || file_item->type != XAPI_JSON_VALUE_OBJECT) {
                 xapi_Printf((char *)"  错误：第 %d 个文件项无效。\n", j);
                 return -1;
             }
 
-            xapi_JsonValue *arch = xapi_jsonObjectGet(file_item, "arch");
-            xapi_JsonValue *filename = xapi_jsonObjectGet(file_item, "name");
-            xapi_JsonValue *type = xapi_jsonObjectGet(file_item, "type");
+            XJsonValue *arch = xapi_jsonObjectGet(file_item, "arch");
+            XJsonValue *filename = xapi_jsonObjectGet(file_item, "name");
+            XJsonValue *type = xapi_jsonObjectGet(file_item, "type");
             if (arch == NULL || arch->type != XAPI_JSON_VALUE_STRING || arch->as.stringValue == NULL ||
                 filename == NULL || filename->type != XAPI_JSON_VALUE_STRING || filename->as.stringValue == NULL) {
                 xapi_Printf((char *)"  错误：第 %d 个文件元数据无效。\n", j);
@@ -207,7 +207,7 @@ static int print_package_metadata(const xapi_JsonValue *item, int index)
 
 static int nut_print_packages_json(const char *json_text)
 {
-    xapi_JsonDocument document;
+    XJsonDocument document;
     memset(&document, 0, sizeof(document));
 
     int parse_result = xapi_parseJson(json_text, &document);
@@ -216,14 +216,14 @@ static int nut_print_packages_json(const char *json_text)
         return -1;
     }
 
-    xapi_JsonValue *root = document.root;
+    XJsonValue *root = document.root;
     if (root == NULL || root->type != XAPI_JSON_VALUE_OBJECT) {
         xapi_Printf((char *)"错误：根节点不是对象\n");
         xapi_freeJsonDocument(&document);
         return -1;
     }
 
-    xapi_JsonValue *packages = xapi_jsonObjectGet(root, "packages");
+    XJsonValue *packages = xapi_jsonObjectGet(root, "packages");
     if (packages == NULL || packages->type != XAPI_JSON_VALUE_ARRAY) {
         xapi_Printf((char *)"错误：packages 不是数组\n");
         xapi_freeJsonDocument(&document);
@@ -233,7 +233,7 @@ static int nut_print_packages_json(const char *json_text)
     xapi_Printf((char *)"软件包:\n");
     int count = xapi_jsonArraySize(packages);
     for (int i = 0; i < count; ++i) {
-        xapi_JsonValue *item = xapi_jsonArrayAt(packages, i);
+        XJsonValue *item = xapi_jsonArrayAt(packages, i);
         print_package_metadata(item, i);
     }
 
@@ -255,7 +255,7 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonDocument document;
+    XJsonDocument document;
     memset(&document, 0, sizeof(document));
 
     int parse_result = xapi_parseJson(index_body, &document);
@@ -265,7 +265,7 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *root = document.root;
+    XJsonValue *root = document.root;
     if (root == NULL || root->type != XAPI_JSON_VALUE_OBJECT) {
         xapi_Printf((char *)"错误：根节点不是对象\n");
         xapi_freeJsonDocument(&document);
@@ -273,7 +273,7 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *packages = xapi_jsonObjectGet(root, "packages");
+    XJsonValue *packages = xapi_jsonObjectGet(root, "packages");
     if (packages == NULL || packages->type != XAPI_JSON_VALUE_ARRAY) {
         xapi_Printf((char *)"错误：packages 不是数组\n");
         xapi_freeJsonDocument(&document);
@@ -281,15 +281,15 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *selected_package = NULL;
+    XJsonValue *selected_package = NULL;
     int             package_count    = xapi_jsonArraySize(packages);
     for (int i = 0; i < package_count; ++i) {
-        xapi_JsonValue *item = xapi_jsonArrayAt(packages, i);
+        XJsonValue *item = xapi_jsonArrayAt(packages, i);
         if (item == NULL || item->type != XAPI_JSON_VALUE_OBJECT) {
             continue;
         }
 
-        xapi_JsonValue *name = xapi_jsonObjectGet(item, "name");
+        XJsonValue *name = xapi_jsonObjectGet(item, "name");
         if (name == NULL || name->type != XAPI_JSON_VALUE_STRING || name->as.stringValue == NULL) {
             continue;
         }
@@ -307,13 +307,13 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *latest = xapi_jsonObjectGet(selected_package, "latest");
+    XJsonValue *latest = xapi_jsonObjectGet(selected_package, "latest");
     const char     *latest_version = NULL;
     if (latest != NULL && latest->type == XAPI_JSON_VALUE_STRING && latest->as.stringValue != NULL) {
         latest_version = latest->as.stringValue;
     }
 
-    xapi_JsonValue *versions = xapi_jsonObjectGet(selected_package, "versions");
+    XJsonValue *versions = xapi_jsonObjectGet(selected_package, "versions");
     if (versions == NULL || versions->type != XAPI_JSON_VALUE_ARRAY) {
         xapi_Printf((char *)"错误：versions 不是数组\n");
         xapi_freeJsonDocument(&document);
@@ -321,16 +321,16 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *selected_version = NULL;
+    XJsonValue *selected_version = NULL;
     int             versions_count   = xapi_jsonArraySize(versions);
     for (int i = 0; i < versions_count; ++i) {
-        xapi_JsonValue *version_item = xapi_jsonArrayAt(versions, i);
+        XJsonValue *version_item = xapi_jsonArrayAt(versions, i);
         if (version_item == NULL || version_item->type != XAPI_JSON_VALUE_OBJECT) {
             continue;
         }
 
-        xapi_JsonValue *version = xapi_jsonObjectGet(version_item, "version");
-        xapi_JsonValue *files   = xapi_jsonObjectGet(version_item, "files");
+        XJsonValue *version = xapi_jsonObjectGet(version_item, "version");
+        XJsonValue *files   = xapi_jsonObjectGet(version_item, "files");
         if (version == NULL || version->type != XAPI_JSON_VALUE_STRING || version->as.stringValue == NULL ||
             files == NULL || files->type != XAPI_JSON_VALUE_ARRAY) {
             continue;
@@ -344,17 +344,17 @@ static int nut_install_package(const char *package_name)
 
     if (selected_version == NULL) {
         for (int i = 0; i < versions_count; ++i) {
-            xapi_JsonValue *version_item = xapi_jsonArrayAt(versions, i);
+            XJsonValue *version_item = xapi_jsonArrayAt(versions, i);
             if (version_item == NULL || version_item->type != XAPI_JSON_VALUE_OBJECT) {
                 continue;
             }
 
-            xapi_JsonValue *files = xapi_jsonObjectGet(version_item, "files");
+            XJsonValue *files = xapi_jsonObjectGet(version_item, "files");
             if (files == NULL || files->type != XAPI_JSON_VALUE_ARRAY) {
                 continue;
             }
 
-            xapi_JsonValue *is_latest = xapi_jsonObjectGet(version_item, "isLatest");
+            XJsonValue *is_latest = xapi_jsonObjectGet(version_item, "isLatest");
             if (is_latest != NULL && is_latest->type == XAPI_JSON_VALUE_BOOL && is_latest->as.boolValue != 0) {
                 selected_version = version_item;
                 break;
@@ -369,8 +369,8 @@ static int nut_install_package(const char *package_name)
         return -1;
     }
 
-    xapi_JsonValue *version_name = xapi_jsonObjectGet(selected_version, "version");
-    xapi_JsonValue *files        = xapi_jsonObjectGet(selected_version, "files");
+    XJsonValue *version_name = xapi_jsonObjectGet(selected_version, "version");
+    XJsonValue *files        = xapi_jsonObjectGet(selected_version, "files");
     if (version_name == NULL || version_name->type != XAPI_JSON_VALUE_STRING || version_name->as.stringValue == NULL ||
         files == NULL || files->type != XAPI_JSON_VALUE_ARRAY) {
         xapi_Printf((char *)"错误：选中的版本元数据无效\n");
@@ -382,12 +382,12 @@ static int nut_install_package(const char *package_name)
     const char *selected_filename = NULL;
     int         files_count        = xapi_jsonArraySize(files);
     for (int i = 0; i < files_count; ++i) {
-        xapi_JsonValue *file_item = xapi_jsonArrayAt(files, i);
+        XJsonValue *file_item = xapi_jsonArrayAt(files, i);
         if (file_item == NULL || file_item->type != XAPI_JSON_VALUE_OBJECT) {
             continue;
         }
 
-        xapi_JsonValue *file_name = xapi_jsonObjectGet(file_item, "name");
+        XJsonValue *file_name = xapi_jsonObjectGet(file_item, "name");
         if (file_name == NULL || file_name->type != XAPI_JSON_VALUE_STRING || file_name->as.stringValue == NULL) {
             continue;
         }
@@ -396,7 +396,7 @@ static int nut_install_package(const char *package_name)
             selected_filename = file_name->as.stringValue;
         }
 
-        xapi_JsonValue *arch = xapi_jsonObjectGet(file_item, "arch");
+        XJsonValue *arch = xapi_jsonObjectGet(file_item, "arch");
         if (arch != NULL && arch->type == XAPI_JSON_VALUE_STRING && arch->as.stringValue != NULL &&
             strcmp(arch->as.stringValue, "x86_64") == 0) {
             selected_filename = file_name->as.stringValue;

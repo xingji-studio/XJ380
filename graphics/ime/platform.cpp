@@ -42,7 +42,7 @@ static char *read_config(const char *path)
     return text;
 }
 
-static bool valid_document(const char *text, xapi_JsonDocument *doc)
+static bool valid_document(const char *text, XJsonDocument *doc)
 {
     // Bound recursion before handing data to the existing JSON parser.
     int  depth  = 0;
@@ -78,30 +78,30 @@ static bool valid_document(const char *text, xapi_JsonDocument *doc)
     return true;
 }
 
-static const char *json_string(const xapi_JsonValue *obj, const char *key)
+static const char *json_string(const XJsonValue *obj, const char *key)
 {
-    xapi_JsonValue *v = xapi_jsonObjectGet(obj, key);
+    XJsonValue *v = xapi_jsonObjectGet(obj, key);
     return v && v->type == XAPI_JSON_VALUE_STRING ? v->as.stringValue : NULL;
 }
 
 static bool parse_registry(const char *text, ImeRegistry *out)
 {
-    xapi_JsonDocument doc = {};
+    XJsonDocument doc = {};
     if (!valid_document(text, &doc)) return false;
     memset(out, 0, sizeof(*out));
     out->mode                   = XIME_MODE_CHINESE;
-    xapi_JsonValue *ime         = xapi_jsonObjectGet(doc.root, "input_method");
-    bool            ok          = true;
-    unsigned        occurrences = 0;
-    for (xapi_JsonObjectEntry *e = doc.root->as.objectValue; e; e = e->next)
+    XJsonValue *ime         = xapi_jsonObjectGet(doc.root, "input_method");
+    bool        ok          = true;
+    unsigned    occurrences = 0;
+    for (XJsonObjectEntry *e = doc.root->as.objectValue; e; e = e->next)
         if (!strcmp(e->key, "input_method")) ++occurrences;
     if (occurrences > 1) ok = false;
     if (ime && ok)
     {
         out->provisioned          = true;
-        xapi_JsonValue *version   = xapi_jsonObjectGet(ime, "version");
-        xapi_JsonValue *installed = xapi_jsonObjectGet(ime, "installed");
-        const char     *active = json_string(ime, "active"), *mode = json_string(ime, "mode");
+        XJsonValue *version   = xapi_jsonObjectGet(ime, "version");
+        XJsonValue *installed = xapi_jsonObjectGet(ime, "installed");
+        const char *active    = json_string(ime, "active"), *mode = json_string(ime, "mode");
         if (ime->type != XAPI_JSON_VALUE_OBJECT || !version || version->type != XAPI_JSON_VALUE_NUMBER ||
             version->as.numberValue != 1 || !installed || installed->type != XAPI_JSON_VALUE_ARRAY)
             ok = false;
@@ -110,7 +110,7 @@ static bool parse_registry(const char *text, ImeRegistry *out)
         {
             if (active) strcpy(out->active, active);
             if (mode && !strcmp(mode, "en")) out->mode = XIME_MODE_ENGLISH;
-            for (xapi_JsonValue *v = installed->as.arrayValue; v; v = v->next)
+            for (XJsonValue *v = installed->as.arrayValue; v; v = v->next)
             {
                 const char *id = json_string(v, "id"), *name = json_string(v, "name"),
                            *exe = json_string(v, "executable");
@@ -285,7 +285,7 @@ static int save_registry(const ImeRegistry *registry)
 {
     char       *old = read_config(CONFIG_PATH);
     if (!old) old = strdup("{}");
-    xapi_JsonDocument doc = {};
+    XJsonDocument doc = {};
     if (!old || !valid_document(old, &doc))
     {
         free(old);
@@ -303,7 +303,7 @@ static int save_registry(const ImeRegistry *registry)
     const char *p = skip_space(old) + 1;
     // Copy unrelated members byte for byte, preserving numeric precision and
     // application settings unknown to this service.
-    for (xapi_JsonObjectEntry *e = doc.root->as.objectValue; e; e = e->next)
+    for (XJsonObjectEntry *e = doc.root->as.objectValue; e; e = e->next)
     {
         p               = skip_space(p);
         const char *end = skip_value(p);

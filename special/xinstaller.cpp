@@ -1458,19 +1458,19 @@ static int installer_write_user_settings_file(const char *path, uint32_t languag
             if (json_text != NULL && vfs_read(node, json_text, 0, (size_t)node->size) == (ssize_t)node->size)
             {
                 json_text[node->size] = '\0';
-                xapi_JsonDocument document;
+                XJsonDocument document;
                 memset(&document, 0, sizeof(document));
                 if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
                     document.root->type == XAPI_JSON_VALUE_OBJECT)
                 {
-                    xapi_JsonValue *existing_background = xapi_jsonObjectGet(document.root, "background");
+                    XJsonValue *existing_background = xapi_jsonObjectGet(document.root, "background");
                     if (existing_background != NULL && existing_background->type == XAPI_JSON_VALUE_STRING &&
                         existing_background->as.stringValue != NULL)
                     {
                         strncpy(background, existing_background->as.stringValue, sizeof(background) - 1);
                         has_background = true;
                     }
-                    xapi_JsonValue *existing_ctrlmenu_background =
+                    XJsonValue *existing_ctrlmenu_background =
                         xapi_jsonObjectGet(document.root, "ctrlmenu_background");
                     if (existing_ctrlmenu_background != NULL &&
                         existing_ctrlmenu_background->type == XAPI_JSON_VALUE_STRING &&
@@ -1480,19 +1480,19 @@ static int installer_write_user_settings_file(const char *path, uint32_t languag
                                 sizeof(ctrlmenu_background) - 1);
                         ctrlmenu_background[sizeof(ctrlmenu_background) - 1] = '\0';
                     }
-                    xapi_JsonValue *existing_timezone = xapi_jsonObjectGet(document.root, "timezone");
+                    XJsonValue *existing_timezone = xapi_jsonObjectGet(document.root, "timezone");
                     if (existing_timezone != NULL && existing_timezone->type == XAPI_JSON_VALUE_NUMBER)
                     {
                         timezone = (int)existing_timezone->as.numberValue;
                         has_timezone = true;
                     }
-                    xapi_JsonValue *existing_memory_mb = xapi_jsonObjectGet(document.root, "memory_mb");
+                    XJsonValue *existing_memory_mb = xapi_jsonObjectGet(document.root, "memory_mb");
                     if (existing_memory_mb != NULL && existing_memory_mb->type == XAPI_JSON_VALUE_BOOL)
                     {
                         memory_mb = existing_memory_mb->as.boolValue != 0;
                         has_memory_mb = true;
                     }
-                    xapi_JsonValue *existing_wheel_reverse = xapi_jsonObjectGet(document.root, "wheel_reverse");
+                    XJsonValue *existing_wheel_reverse = xapi_jsonObjectGet(document.root, "wheel_reverse");
                     if (existing_wheel_reverse != NULL && existing_wheel_reverse->type == XAPI_JSON_VALUE_BOOL)
                     {
                         wheel_reverse = existing_wheel_reverse->as.boolValue != 0;

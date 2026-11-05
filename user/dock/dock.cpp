@@ -172,12 +172,12 @@ static bool read_hardware_usage_setting(bool *enabled)
     json_text[length] = '\0';
 
     bool valid = false;
-    xapi_JsonDocument document;
+    XJsonDocument document;
     memset(&document, 0, sizeof(document));
     if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
         document.root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        xapi_JsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
+        XJsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
         if (value == NULL)
         {
             *enabled = true;

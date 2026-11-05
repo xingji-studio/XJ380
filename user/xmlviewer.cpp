@@ -32,15 +32,15 @@
 
 typedef struct xmlv_NodeState
 {
-    const xapi_XmlNode *node;
-    bool                expanded;
+    const XXmlNode *node;
+    bool            expanded;
 } xmlv_NodeState;
 
 typedef struct xmlv_Line
 {
-    const xapi_XmlNode *node;
-    bool                canToggle;
-    char                text[XMLV_LINE_TEXT_MAX];
+    const XXmlNode *node;
+    bool            canToggle;
+    char            text[XMLV_LINE_TEXT_MAX];
 } xmlv_Line;
 
 static HDLE         g_handle = 0;
@@ -52,8 +52,8 @@ static char         g_input[XMLV_INPUT_MAX];
 static int          g_inputLen = 0;
 static char         g_status[XMLV_STATUS_MAX];
 
-static xapi_XmlTree g_tree;
-static bool         g_treeValid = false;
+static XXmlTree g_tree;
+static bool     g_treeValid = false;
 
 static xmlv_NodeState g_states[XMLV_STATE_MAX];
 static int            g_stateCount = 0;
@@ -220,7 +220,7 @@ static void xmlv_freeTree()
     }
 }
 
-static int xmlv_stateIndex(const xapi_XmlNode *node, bool createIfMissing)
+static int xmlv_stateIndex(const XXmlNode *node, bool createIfMissing)
 {
     for (int i = 0; i < g_stateCount; i++)
     {
@@ -235,21 +235,21 @@ static int xmlv_stateIndex(const xapi_XmlNode *node, bool createIfMissing)
     return g_stateCount - 1;
 }
 
-static bool xmlv_isExpanded(const xapi_XmlNode *node)
+static bool xmlv_isExpanded(const XXmlNode *node)
 {
     int idx = xmlv_stateIndex(node, true);
     if (idx < 0) { return true; }
     return g_states[idx].expanded;
 }
 
-static void xmlv_toggleExpanded(const xapi_XmlNode *node)
+static void xmlv_toggleExpanded(const XXmlNode *node)
 {
     int idx = xmlv_stateIndex(node, true);
     if (idx < 0) { return; }
     g_states[idx].expanded = !g_states[idx].expanded;
 }
 
-static bool xmlv_linePush(const xapi_XmlNode *node, bool canToggle, const char *text)
+static bool xmlv_linePush(const XXmlNode *node, bool canToggle, const char *text)
 {
     if (g_lineCount >= XMLV_LINES_MAX) { return false; }
 
@@ -261,7 +261,7 @@ static bool xmlv_linePush(const xapi_XmlNode *node, bool canToggle, const char *
     return true;
 }
 
-static void xmlv_formatElementLine(const xapi_XmlNode *node, int depth, bool canToggle, bool expanded, char *out)
+static void xmlv_formatElementLine(const XXmlNode *node, int depth, bool canToggle, bool expanded, char *out)
 {
     int pos = 0;
     out[0]  = '\0';
@@ -283,7 +283,7 @@ static void xmlv_formatElementLine(const xapi_XmlNode *node, int depth, bool can
     pos = xmlv_appendChar(out, pos, XMLV_LINE_TEXT_MAX, '<');
     pos = xmlv_appendString(out, pos, XMLV_LINE_TEXT_MAX, node->name ? node->name : "");
 
-    const xapi_XmlAttribute *attr = node->attributes;
+    const XXmlAttribute *attr = node->attributes;
     while (attr)
     {
         pos = xmlv_appendChar(out, pos, XMLV_LINE_TEXT_MAX, ' ');
@@ -297,7 +297,7 @@ static void xmlv_formatElementLine(const xapi_XmlNode *node, int depth, bool can
     xmlv_appendChar(out, pos, XMLV_LINE_TEXT_MAX, '>');
 }
 
-static void xmlv_formatTextLine(const xapi_XmlNode *node, int depth, char *out)
+static void xmlv_formatTextLine(const XXmlNode *node, int depth, char *out)
 {
     int pos = 0;
     out[0]  = '\0';
@@ -311,9 +311,9 @@ static void xmlv_formatTextLine(const xapi_XmlNode *node, int depth, char *out)
     xmlv_appendChar(out, pos, XMLV_LINE_TEXT_MAX, '"');
 }
 
-static void xmlv_buildLinesFromNode(const xapi_XmlNode *node, int depth)
+static void xmlv_buildLinesFromNode(const XXmlNode *node, int depth)
 {
-    const xapi_XmlNode *current = node;
+    const XXmlNode *current = node;
 
     while (current && g_lineCount < XMLV_LINES_MAX)
     {
