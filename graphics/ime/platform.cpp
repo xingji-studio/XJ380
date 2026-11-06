@@ -366,6 +366,9 @@ static const ImeProviderPolicy providers[] = {
 };
 
 static const ImePathRule protected_paths[] = {
+    {"/system/config/usereg.dat", IME_PATH_PRIVATE},
+    {"/system/config/usereg.dat.pending", IME_PATH_PRIVATE},
+    {"/system/config/usereg.dat.commit", IME_PATH_PRIVATE},
     {"/settings.json", IME_PATH_PRIVATE},
     {"/settings.json.ime-new", IME_PATH_PRIVATE},
     {"/settings.json.ime-backup", IME_PATH_PRIVATE},

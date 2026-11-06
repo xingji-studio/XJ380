@@ -109,6 +109,7 @@ static void *checked_calloc(size_t n, size_t size) { assert(!locked); return cal
 static void checked_free(void *p) { assert(!locked); free(p); }
 #define calloc checked_calloc
 #define free checked_free
+static void user_auth_process_exit(pcb_t) {}
 // These tests exercise the ordinary engine; special persistence has a
 // separate harness running its real implementation and filesystem adapter.
 static int special_permissions_access(pcb_t, const char *, const char *, int) { return 0; }
@@ -602,5 +603,14 @@ int main()
     test_launch_credentials_and_picker();
     tests();
     test_path_preflights();
+    process_control_block account_process;
+    thread_control_block account_task{&account_process};
+    active_task = &account_task;
+    custom(account_process.permission_user, XPERM_ALL);
+    for (const char *path : {"/system/config/usereg.dat", "/system/config/usereg.dat.pending",
+                             "/system/config/usereg.dat.commit"})
+        for (int operation : {IME_FILE_READ, IME_FILE_WRITE, IME_FILE_READ_WRITE, IME_FILE_REMOVE, IME_FILE_STAT})
+            assert(!path_access(path, false, operation, XPERM_ALL, "tester", "/", &account_process));
+    assert(!path_access("/system/config", true, IME_FILE_REMOVE, XPERM_ALL, "tester", "/", &account_process));
     puts("permission origins, picker isolation, policy, FIFO, consent and lifecycle tests passed");
 }

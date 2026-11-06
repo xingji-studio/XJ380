@@ -77,3 +77,15 @@ UINT64 ctrlmenu_control_id(UINT64 key);
 void ctrlmenu_settings_sync_inputs();
 void ctrlmenu_settings_controls_committed();
 void ctrlmenu_settings_prepare_data(bool reload);
+
+// Password input lives only in this application's masked modal, not native
+// text-control buffers or the general settings editor.
+void cm_account_refresh();
+bool cm_account_resolve(const char *key, char *buffer, size_t capacity);
+bool cm_account_modal_active();
+bool cm_account_stale_event(UINT64 timestamp);
+void cm_account_open();
+void cm_account_close();
+void cm_account_tick(UINT64 now);
+bool cm_account_event(UINT64 type, UINT64 high, UINT64 low);
+void cm_account_paint();

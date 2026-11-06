@@ -70,8 +70,9 @@ class SpecialPermissionTests(unittest.TestCase):
             self.assertRegex((ROOT / path).read_text(), r'#define XAPI_REQUEST_SPECIAL_PERMISSION\s+7502\b')
         for path in ['special/syscall.cpp', 'OpenXJ380/kernel/syscall/syscall.cpp']:
             self.assertIn('case XAPI_REQUEST_SPECIAL_PERMISSION:', (ROOT / path).read_text())
-        self.assertEqual((ROOT / 'OpenXJ380/kernel/user/user.cpp').read_text().count(
-            '(void)special_permissions_load_user('), 3)
+        # Production login/creation activation and permission loading are
+        # exercised through the actual functions in test_auth.py. Their shared
+        # helper no longer duplicates three textual load calls.
 
 
 if __name__ == '__main__':

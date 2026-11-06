@@ -8,7 +8,7 @@
 using UINT64=uint64_t; using INT64=int64_t; using UINT32=uint32_t; using HDLE=uint64_t;
 using XCOLORA=uint32_t;
 struct XTextRect { int x, y, width, height; };
-enum { MSG_LBUTTON, MSG_ROLLER, MSG_CRL, MSG_RESIZE, MSG_MOVE };
+enum { MSG_LBUTTON, MSG_ROLLER, MSG_CRL, MSG_RESIZE, MSG_MOVE, MSG_CHAR, MSG_SPCHAR };
 enum { CM_FULL=1, CM_BODY=2, CM_CLOCK=4, CM_CONTENT=8 };
 static void xapi_Sleep(int) { assert(false); }
 #include <cm_events.h>
@@ -63,6 +63,9 @@ static void ctrlmenu_settings_sync_inputs() {}
 static void ctrlmenu_settings_prepare_data(bool) {}
 static void ctrlmenu_settings_controls_committed() { ++inputs_committed; }
 static void paint_input_dialog() {}
+static bool cm_account_modal_active() { return false; }
+static void cm_account_paint() {}
+static UINT64 ctrlmenu_clock_ns() { return 1234; }
 static INT64 xapi_PaintControls(HDLE window,HDLE surface,XPaintControl *,unsigned)
 { assert(window==handle && surface==77); ++control_batches; return fail_controls?-12:0; }
 static void cm_clamp_scroll() { if(g_scroll_y<0)g_scroll_y=0; if(g_scroll_y>1000)g_scroll_y=1000; }

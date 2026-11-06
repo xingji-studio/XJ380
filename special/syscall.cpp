@@ -833,6 +833,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;
+    case XAPI_AUTH_BEGIN:
+        regs->rax = do_xapi_AuthBegin(regs->rdi, regs->rsi);
+        break;
+    case XAPI_AUTH_FINISH:
+        regs->rax = do_xapi_AuthFinish(regs->rdi, regs->rsi);
+        break;
+    case XAPI_ACCOUNT_INFO:
+        regs->rax = do_xapi_AccountInfo(regs->rdi);
+        break;
     case XAPI_USER_OOBE_REQUIRED: regs->rax = do_xapi_UserOobeRequired(); break;
     case XAPI_USER_LIST: regs->rax = do_xapi_UserList(regs->rdi, regs->rsi); break;
     case XAPI_USER_LOGIN: regs->rax = do_xapi_UserLogin(regs->rdi, regs->rsi); break;

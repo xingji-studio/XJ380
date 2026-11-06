@@ -108,3 +108,19 @@ value|当前输入法^Active input method|@ime_active
 button|选择已安装的输入法^Select installed input method|@ime_active|下一个^Next|ime_next
 button|直接输入^Direct input||启用^Enable|ime_direct
 text|输入法偏好由各输入法自己的设置程序管理。^Manage input preferences in each input method's own settings app.
+
+page|user|用户^User
+h1|用户^User
+h2|当前账户^Current Account
+value|用户名^Username|@account_name
+value|账户类型^Account Type|@account_role
+h2|账户权限^Account Permissions
+value|读取文件^Read Files|@account_r
+value|写入文件^Write Files|@account_w
+value|更改设置^Change Settings|@account_cs
+value|访问其他目录^Visit Other Directories|@account_nv
+value|访问系统目录^Visit System Directories|@account_sv
+value|读取系统文件^Read System Files|@account_sr
+value|写入系统文件^Write System Files|@account_sw
+h2|账户安全^Account Security
+button|登录密码^Sign-in Password||修改密码^Change Password|change_password

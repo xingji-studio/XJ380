@@ -1395,6 +1395,7 @@ void ctrlmenu_render_pending()
 {
     if (!pending_damage) return;
     unsigned damage = pending_damage;
+    if (cm_account_modal_active()) damage |= CM_BODY;
     pending_damage = 0;
     // The fixed header has no clock area on narrow displays. Consume that
     // invalidation without repeatedly retrying an empty/out-of-bounds frame.
@@ -1426,6 +1427,7 @@ void ctrlmenu_render_pending()
             draw_setting(x1 == 0);
         }
         if (dont_refresh) paint_input_dialog();
+        if (cm_account_modal_active()) cm_account_paint();
         okay = okay && frame_controls_valid &&
                xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count) == 0;
     }
