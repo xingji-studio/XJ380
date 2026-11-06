@@ -60,11 +60,11 @@ void xapi_RefreshPartWindow(HDLE, UINT32, UINT32, UINT32, UINT32);
 JSON_STUB = r"""
 #pragma once
 enum { XAPI_JSON_PARSE_OK, XAPI_JSON_VALUE_OBJECT, XAPI_JSON_VALUE_STRING };
-struct xapi_JsonValue { int type; union { char *stringValue; } as; };
-struct xapi_JsonDocument { xapi_JsonValue *root; };
-inline int xapi_parseJson(const char *, xapi_JsonDocument *) { return -1; }
-inline xapi_JsonValue *xapi_jsonObjectGet(xapi_JsonValue *, const char *) { return nullptr; }
-inline void xapi_freeJsonDocument(xapi_JsonDocument *) {}
+struct XJsonValue { int type; union { char *stringValue; } as; };
+struct XJsonDocument { XJsonValue *root; };
+inline int xapi_parseJson(const char *, XJsonDocument *) { return -1; }
+inline XJsonValue *xapi_jsonObjectGet(XJsonValue *, const char *) { return nullptr; }
+inline void xapi_freeJsonDocument(XJsonDocument *) {}
 """
 
 I18N_STUB = r"""

@@ -275,6 +275,8 @@ void ctrlmenu_settings_prepare_data(bool reload)
 {
     if (!reload && cached_data_page == setting_cindex) return;
     cached_data_page = setting_cindex;
+    if (setting_cindex >= 1 && setting_cindex <= g_page_count &&
+        !strcmp(g_pages[setting_cindex - 1].id, "user")) cm_account_refresh();
     if (setting_cindex == 4)
     {
         UserInfo user;
@@ -311,6 +313,7 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     if (value[0] != '@') return value;
 
     memset(buffer, 0, size);
+    if (cm_account_resolve(value, buffer, size)) return buffer;
     if (strcmp(value, "@os_version") == 0) return (char *)OS_VERSION;
     if (strcmp(value, "@kernel_version") == 0) return (char *)KN_VERSION;
     if (strcmp(value, "@system_version") == 0)
@@ -860,6 +863,11 @@ static const char *cm_network_input_value(const char *action)
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
+    if (strcmp(action, "change_password") == 0)
+    {
+        cm_account_open();
+        return;
+    }
     if (strcmp(action, "toggle_memory_unit") == 0)
     {
         bool value = !read_settings_bool("memory_mb", about_memory_show_mb);

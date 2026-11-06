@@ -273,7 +273,7 @@ static void load_desktop_settings(DesktopSettings *settings)
         return;
     }
 
-    xapi_JsonDocument document;
+    XJsonDocument document;
     memset(&document, 0, sizeof(document));
     if (xapi_parseJson(json_text, &document) != XAPI_JSON_PARSE_OK || document.root == NULL ||
         document.root->type != XAPI_JSON_VALUE_OBJECT)
@@ -283,13 +283,13 @@ static void load_desktop_settings(DesktopSettings *settings)
         load_legacy_desktop_settings(&user, settings);
         return;
     }
-    xapi_JsonValue *background = xapi_jsonObjectGet(document.root, "background");
+    XJsonValue *background = xapi_jsonObjectGet(document.root, "background");
     if (background != NULL && background->type == XAPI_JSON_VALUE_STRING && background->as.stringValue != NULL)
         copy_cstr(settings->BackgroundFilePath, sizeof(settings->BackgroundFilePath), background->as.stringValue);
-    xapi_JsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
+    XJsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
     if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
         settings->ClockHourOffset = (int)timezone->as.numberValue;
-    xapi_JsonValue *language = xapi_jsonObjectGet(document.root, "language");
+    XJsonValue *language = xapi_jsonObjectGet(document.root, "language");
     if (language != NULL && language->type == XAPI_JSON_VALUE_NUMBER)
         settings->Language = xj380_normalize_language((int)language->as.numberValue);
     xapi_freeJsonDocument(&document);

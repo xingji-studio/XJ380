@@ -73,6 +73,10 @@ typedef struct
 // 3-1
 void xapi_Output(WSTR str);
 void xapi_Input(WSTR str);
+// Reads through Enter, keeps spaces, and omits the line ending. The caller
+// must supply at least XAPI_GETLINE_BUFFER_SIZE bytes, including the NUL.
+#define XAPI_GETLINE_BUFFER_SIZE 1024U
+void xapi_Getline(WSTR str);
 char xapi_Getch(void);
 void xapi_EndLine(void);
 void xapi_PrintLine(WSTR str);

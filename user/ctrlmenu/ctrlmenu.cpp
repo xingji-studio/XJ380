@@ -22,13 +22,16 @@ UINT64 ctrlmenu_clock_ns()
 
 void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
-    if (type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_CRL && type != MSG_RESIZE) return;
-    CmEvent event = {type, high, low, 0};
+    if (type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_CRL && type != MSG_RESIZE &&
+        type != MSG_CHAR && type != MSG_SPCHAR) return;
+    CmEvent event = {type, high, low, ctrlmenu_clock_ns()};
     while (!events.push(event)) xapi_Sleep(1);
 }
 
-static void process_event(UINT64 Type, UINT64 hData, UINT64 lData)
+static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timestamp)
 {
+    if (Type != MSG_RESIZE && cm_account_stale_event(timestamp)) return;
+    if (cm_account_event(Type, hData, lData)) return;
     if (dont_refresh)
     {
         if (Type == MSG_CRL && hData == 114514) delete_input_box(false);
@@ -117,8 +120,9 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         CmEvent event;
         // Bound each batch so continuous input cannot starve presentation.
         for (unsigned i = 0; i < CmEventQueue::Capacity && !exit_cm && events.pop(&event); ++i)
-            process_event(event.type, event.high, event.low);
+            process_event(event.type, event.high, event.low, event.timestamp);
         UINT64 now = ctrlmenu_clock_ns();
+        cm_account_tick(now);
         if (now >= next_clock_check)
         {
             next_clock_check = now + 1000000000ULL;
@@ -134,6 +138,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         if (!exit_cm) ctrlmenu_render_pending();
         xapi_Sleep(1);
     }
+    cm_account_close();
     return 0;
 }
 

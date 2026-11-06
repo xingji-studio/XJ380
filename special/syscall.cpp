@@ -31,10 +31,12 @@
 #include <task/poll.h>
 #include <clipboard.h>
 #include <audio.h>
+#include <xmount.h>
 #include "graphics_syscall_scope.h"
 
 extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
                                    uint64_t out_path, uint64_t out_size);
+extern uint64_t do_xapi_QueryMountInfo(uint64_t path, uint64_t info);
 
 // MSR寄存器地址定义
 #define MSR_EFER         0xC0000080 // EFER MSR寄存器
@@ -703,6 +705,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case XAPI_OUTPUT: do_xapi_Output((char *)regs->rdi); break;
     case XAPI_INPUT:
+    // Both legacy entry points share the bounded, line-oriented reader.
+    case XAPI_GETLINE:
         regs->rax = (uint64_t)do_xapi_Input((char *)regs->rdi, 1024, 0);
         break;
     case XAPI_GETCH: regs->rax = (uint64_t)do_xapi_Getch(); break;
@@ -814,6 +818,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     }
     case XAPI_QUERY_FILE_ACCESS: regs->rax = do_xapi_QueryFileAccess(regs->rdi, regs->rsi); break;
+    case XAPI_QUERY_MOUNT_INFO:
+    {
+        // Backend capacity queries use the same preemptible I/O boundary as statfs.
+        FileIoSyscallScope scope(SYS_STATFS);
+        regs->rax = do_xapi_QueryMountInfo(regs->rdi, regs->rsi);
+        break;
+    }
     case XAPI_REQUEST_SPECIAL_PERMISSION: regs->rax = do_xapi_RequestSpecialPermission(regs->rdi); break;
     case XAPI_REQUEST_FILE_ACCESS: regs->rax = do_xapi_RequestFileAccess(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
@@ -822,6 +833,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;
+    case XAPI_AUTH_BEGIN:
+        regs->rax = do_xapi_AuthBegin(regs->rdi, regs->rsi);
+        break;
+    case XAPI_AUTH_FINISH:
+        regs->rax = do_xapi_AuthFinish(regs->rdi, regs->rsi);
+        break;
+    case XAPI_ACCOUNT_INFO:
+        regs->rax = do_xapi_AccountInfo(regs->rdi);
+        break;
     case XAPI_USER_OOBE_REQUIRED: regs->rax = do_xapi_UserOobeRequired(); break;
     case XAPI_USER_LIST: regs->rax = do_xapi_UserList(regs->rdi, regs->rsi); break;
     case XAPI_USER_LOGIN: regs->rax = do_xapi_UserLogin(regs->rdi, regs->rsi); break;

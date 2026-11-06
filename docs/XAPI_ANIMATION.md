@@ -82,7 +82,9 @@ For automatic updates, first register the window's existing message procedure
 with `SetMsgPrcor`, then set `XANIM_NOTIFY` in the description. Start rejects
 notification requests without a usable message procedure and channel.
 
-The existing user-mode window message thread receives `MSG_ANIMATION`:
+The existing user-mode window message thread receives `MSG_ANIMATION` (17).
+Window message IDs share one namespace: clipboard uses `MSG_EDIT` (18) and
+`MSG_PASTE` (19). An animation notification carries:
 
 - `hData` is the animation handle.
 - `lData` is the description's unchanged application-defined `tag`.

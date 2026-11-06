@@ -8,7 +8,8 @@ typedef long long          XClipResult;
 #define XCLIP_ABI_VERSION  1U
 #define XAPI_CLIPBOARD     7492
 #define XAPI_CLIPBOARD_GUI 7493
-#define MSG_PASTE          17
+// Window message IDs share one namespace; 17 is MSG_ANIMATION in xanimation.h.
+#define MSG_PASTE          19
 #define MSG_EDIT           18 // hData = XCLIP_EDIT_*, lData = request ID; inspect/finish as for MSG_PASTE.
 
 #define XCLIP_TEXT               1U

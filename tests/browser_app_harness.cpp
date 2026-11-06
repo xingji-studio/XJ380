@@ -156,9 +156,9 @@ std::string browser_document_cookie(const std::string &) { return {}; }
 void browser_set_document_cookie(const std::string &, const std::string &) { ++cookie_generation; }
 
 extern "C" void xapi_GetCurrentUser(BrowserUserInfo *user) { std::memset(user, 0, sizeof(*user)); }
-extern "C" int xapi_parseJson(const char *, xapi_JsonDocument *) { return XAPI_JSON_PARSE_SYNTAX_ERROR; }
-extern "C" void xapi_freeJsonDocument(xapi_JsonDocument *) {}
-extern "C" xapi_JsonValue *xapi_jsonObjectGet(const xapi_JsonValue *, const char *) { return nullptr; }
+extern "C" int xapi_parseJson(const char *, XJsonDocument *) { return XAPI_JSON_PARSE_SYNTAX_ERROR; }
+extern "C" void xapi_freeJsonDocument(XJsonDocument *) {}
+extern "C" XJsonValue *xapi_jsonObjectGet(const XJsonValue *, const char *) { return nullptr; }
 extern "C" void xj380_reset_permission_prompts() {}
 extern "C" void xapi_CreateWindow(HDLE *window, XWINDOW *) { *window = 1; }
 extern "C" void xapi_SetWindowTitle(HDLE, WSTR) {}

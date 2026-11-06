@@ -369,10 +369,10 @@ static bool xapi_parseDouble(const char **cursor, double *outValue)
     return true;
 }
 
-static const char *xapi_findAttribute(const xapi_XmlNode *node, const char *name)
+static const char *xapi_findAttribute(const XXmlNode *node, const char *name)
 {
     if (!node || !name) { return NULL; }
-    const xapi_XmlAttribute *attr = node->attributes;
+    const XXmlAttribute *attr = node->attributes;
     while (attr)
     {
         if (attr->name && strcmp(attr->name, name) == 0) { return attr->value; }
@@ -381,7 +381,7 @@ static const char *xapi_findAttribute(const xapi_XmlNode *node, const char *name
     return NULL;
 }
 
-static bool xapi_parseOptionalDouble(const xapi_XmlNode *node, const char *name, double *outValue)
+static bool xapi_parseOptionalDouble(const XXmlNode *node, const char *name, double *outValue)
 {
     const char *text = xapi_findAttribute(node, name);
     if (!text) { return false; }
@@ -632,7 +632,7 @@ static void xapi_applyInlineStyle(
 }
 
 static void xapi_applyPresentationAttributes(
-    const xapi_XmlNode            *node,
+    const XXmlNode            *node,
     xapi_style *style)
 {
     const char *styleText = xapi_findAttribute(node, "style");
@@ -708,7 +708,7 @@ static void xapi_fillScreenRect(
 
 static void xapi_renderRect(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *style)
 {
     double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
@@ -740,7 +740,7 @@ static void xapi_renderRect(
 
 static void xapi_renderCircle(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *style)
 {
     double cx = 0.0, cy = 0.0, r = 0.0;
@@ -926,7 +926,7 @@ static void xapi_fillPolygon(
 
 static void xapi_renderPolyline(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *style,
     bool                                   closed)
 {
@@ -1576,7 +1576,7 @@ static bool xapi_renderArcToPath(
 
 static void xapi_renderPath(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *style)
 {
     const char *d = xapi_findAttribute(node, "d");
@@ -2066,7 +2066,7 @@ static void xapi_renderPath(
 
 static void xapi_renderLineElement(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *style)
 {
     double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
@@ -2093,7 +2093,7 @@ static void xapi_renderLineElement(
 
 static void xapi_renderNode(
     xapi_renderContext *ctx,
-    const xapi_XmlNode                    *node,
+    const XXmlNode                    *node,
     const xapi_style   *parentStyle)
 {
     if (!node || node->type != XAPI_XML_NODE_ELEMENT || !node->name) { return; }
@@ -2126,7 +2126,7 @@ static void xapi_renderNode(
         xapi_renderPath(ctx, node, &style);
     }
 
-    const xapi_XmlNode *child = node->firstChild;
+    const XXmlNode *child = node->firstChild;
     while (child)
     {
         xapi_renderNode(ctx, child, &style);
@@ -2135,7 +2135,7 @@ static void xapi_renderNode(
 }
 
 static bool xapi_parseViewBox(
-    const xapi_XmlNode *svgNode,
+    const XXmlNode *svgNode,
     double             *outMinX,
     double             *outMinY,
     double             *outWidth,
@@ -2166,7 +2166,7 @@ static bool xapi_parseViewBox(
 }
 
 static bool xapi_resolveViewMetrics(
-    const xapi_XmlNode *svgNode,
+    const XXmlNode *svgNode,
     int                 targetWidth,
     double             *outMinX,
     double             *outMinY,
@@ -2213,7 +2213,7 @@ static void xapi_initBaseStyle(xapi_style *baseStyle)
     baseStyle->strokeWidth   = 1;
 }
 
-static void xapi_renderSvgRoot(xapi_renderContext *ctx, const xapi_XmlNode *svgNode)
+static void xapi_renderSvgRoot(xapi_renderContext *ctx, const XXmlNode *svgNode)
 {
     xapi_style baseStyle;
     xapi_initBaseStyle(&baseStyle);
@@ -2315,7 +2315,7 @@ int xapi_drawSvgBySheet(
 {
     if (!sheetInfo || !sheet || !svgText || width <= 0) { return -1; }
 
-    xapi_XmlTree tree;
+    XXmlTree tree;
     memset(&tree, 0, sizeof(tree));
 
     int parseRet = xapi_parseXml(svgText, &tree);
@@ -2325,7 +2325,7 @@ int xapi_drawSvgBySheet(
         return -1;
     }
 
-    const xapi_XmlNode *svgNode = tree.root;
+    const XXmlNode *svgNode = tree.root;
     if (!svgNode->name || strcmp(svgNode->name, "svg") != 0)
     {
         xapi_freeXmlTree(&tree);

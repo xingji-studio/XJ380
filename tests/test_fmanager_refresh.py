@@ -31,11 +31,14 @@ class FmanagerRefreshTests(unittest.TestCase):
                 path = tmp / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("#pragma once\n")
+            (tmp / "xposix/errno.h").write_text("#pragma once\n#include <cerrno>\n")
+            (tmp / "xmount.h").write_text((ROOT / "user/xapi/include/xmount.h").read_text())
             main = (ROOT / "user/fmanager/fmanager.cpp").read_text()
             selected = [
                 "UINT64 fm_double_click_timeout_ns()", "static void load_preferences()",
                 "static void fm_set_initial_path(",
-                "char *fm_tr(", "void fmanager_MessagePrcor(", "static void process_event(",
+                "char *fm_tr(", "void fm_refresh_context_menu()", "void fmanager_MessagePrcor(",
+                "static void process_event(",
                 "static void fm_process_pending_events()", "static bool fm_copy_string(",
                 "static bool fm_append_string(", "static bool fm_join_path_checked(",
                 "void fm_cancel_inline_rename()", "static bool fm_select_file_by_name(",

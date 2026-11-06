@@ -43,7 +43,7 @@ bool yicixing_lock = false;
 
 bool need_paint = false;
 
-static const char *fm_sidebar_paths[] = {"/", "/users", "/apps", "/system", "/dev"};
+static const char *fm_sidebar_paths[] = {"/", "/users", "/apps", "/system", "/mnt"};
 static const int fm_sidebar_path_count = sizeof(fm_sidebar_paths) / sizeof(fm_sidebar_paths[0]);
 
 static void set_scroll_base(int base)
@@ -61,6 +61,14 @@ static void set_scroll_base(int base)
 
 static bool get_clicked_file_index(int x, int y, int *file_index, int *visible_index)
 {
+    if (fm_is_mount_view())
+    {
+        int index = fm_mount_item_at(x, y);
+        if (index < 0) return false;
+        *visible_index = index;
+        *file_index = file_count_base + index;
+        return true;
+    }
     int left = fm_sidebar_width() + 4;
     int right = need_duopage ? fmr_width - 22 : fmr_width - 1;
     if (x < left || x > right || y < fm_list_top())
@@ -176,7 +184,8 @@ void register_scroll_wheel(int delta)
     // Coalesced wheel input may span many events; avoid signed overflow.
     if (delta > 1024) delta = 1024;
     if (delta < -1024) delta = -1024;
-    set_scroll_base(file_count_base - delta * 3);
+    int step = fm_is_mount_view() ? fm_tile_columns() : 3;
+    set_scroll_base(file_count_base - delta * step);
 }
 
 void fm_select_item_at(int x, int y)

@@ -1,3 +1,4 @@
+#include <user/auth.h>
 #include <highlight_notice.h>
 #include <input_method.h>
 #include <user/permissions.h>
@@ -204,7 +205,7 @@ void do_xapi_GetCurrentUser(uint64_t dst)
 
 uint64_t do_xapi_UserOobeRequired()
 {
-    return user_session_needs_oobe() ? 1 : 0;
+    return (uint64_t)(int64_t)user_auth_oobe_state();
 }
 
 uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count)
@@ -233,56 +234,14 @@ uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count)
     return (uint64_t)count;
 }
 
-uint64_t do_xapi_UserLogin(uint64_t username, uint64_t password)
+uint64_t do_xapi_UserLogin(uint64_t, uint64_t)
 {
-    char *kusername = NULL;
-    char *kpassword = NULL;
-    int ret = xapi_copy_string_from_user(&kusername, (const char *)username, sizeof(((UserInfo *)0)->name));
-    if (ret < 0) return (uint64_t)ret;
-    ret = xapi_copy_string_from_user(&kpassword, (const char *)password, sizeof(((UserInfo *)0)->password));
-    if (ret < 0)
-    {
-        free(kusername);
-        return (uint64_t)ret;
-    }
-
-    ret = user_session_login(kusername, kpassword);
-    if (ret == 0 && current_user != NULL)
-    {
-        highlight_notice_reset_session();
-        clipboard_reset_session();
-        migrate_user_settings_after_login(current_user->name);
-        user_session_set_ready(true);
-    }
-    free(kusername);
-    free(kpassword);
-    return (uint64_t)ret;
+    return (uint64_t)-ENOSYS;
 }
 
-uint64_t do_xapi_UserCreateFirst(uint64_t username, uint64_t password)
+uint64_t do_xapi_UserCreateFirst(uint64_t, uint64_t)
 {
-    char *kusername = NULL;
-    char *kpassword = NULL;
-    int ret = xapi_copy_string_from_user(&kusername, (const char *)username, sizeof(((UserInfo *)0)->name));
-    if (ret < 0) return (uint64_t)ret;
-    ret = xapi_copy_string_from_user(&kpassword, (const char *)password, sizeof(((UserInfo *)0)->password));
-    if (ret < 0)
-    {
-        free(kusername);
-        return (uint64_t)ret;
-    }
-
-    ret = user_session_create_first(kusername, kpassword);
-    if (ret == 0 && current_user != NULL)
-    {
-        highlight_notice_reset_session();
-        clipboard_reset_session();
-        migrate_user_settings_after_login(current_user->name);
-        user_session_set_ready(true);
-    }
-    free(kusername);
-    free(kpassword);
-    return (uint64_t)ret;
+    return (uint64_t)-ENOSYS;
 }
 
 void do_xapi_Output(char *str)
@@ -703,12 +662,12 @@ static bool migrate_settings_resource_path(char *path, size_t capacity)
     return true;
 }
 
-static bool settings_resources_need_migration(const xapi_JsonValue *root)
+static bool settings_resources_need_migration(const XJsonValue *root)
 {
     const char *keys[] = {"background", "ctrlmenu_background"};
     for (const char *key : keys)
     {
-        const xapi_JsonValue *value = xapi_jsonObjectGet(root, key);
+        const XJsonValue *value = xapi_jsonObjectGet(root, key);
         if (!value || value->type != XAPI_JSON_VALUE_STRING || !value->as.stringValue) continue;
         char path[256];
         if (strlen(value->as.stringValue) >= sizeof(path)) continue;
@@ -718,27 +677,27 @@ static bool settings_resources_need_migration(const xapi_JsonValue *root)
     return false;
 }
 
-static void settings_apply_wheel_reverse(const xapi_JsonValue *root)
+static void settings_apply_wheel_reverse(const XJsonValue *root)
 {
     bool enabled = false;
     if (root != NULL && root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        xapi_JsonValue *value = xapi_jsonObjectGet(root, "wheel_reverse");
+        XJsonValue *value = xapi_jsonObjectGet(root, "wheel_reverse");
         enabled = value != NULL && value->type == XAPI_JSON_VALUE_BOOL && value->as.boolValue;
     }
     set_mouse_wheel_reverse(enabled);
 }
 
-static uint64_t settings_json_number(const xapi_JsonValue *root, const char *key, uint64_t fallback)
+static uint64_t settings_json_number(const XJsonValue *root, const char *key, uint64_t fallback)
 {
     if (root == NULL || root->type != XAPI_JSON_VALUE_OBJECT || key == NULL) return fallback;
-    xapi_JsonValue *value = xapi_jsonObjectGet(root, key);
+    XJsonValue *value = xapi_jsonObjectGet(root, key);
     if (value == NULL || value->type != XAPI_JSON_VALUE_NUMBER || value->as.numberValue < 0)
         return fallback;
     return (uint64_t)value->as.numberValue;
 }
 
-static void settings_apply_input_settings(const xapi_JsonValue *root)
+static void settings_apply_input_settings(const XJsonValue *root)
 {
     uint64_t layout = settings_json_number(root, "keyboard_layout", KEYBOARD_LAYOUT_US);
     uint64_t repeat_rate = settings_json_number(root, "keyboard_repeat_rate", 40);
@@ -839,7 +798,7 @@ static bool settings_json_append_quoted(char *buffer, size_t capacity, size_t *p
 }
 
 static bool settings_json_append_value(char *buffer, size_t capacity, size_t *position,
-                                       const xapi_JsonValue *value)
+                                       const XJsonValue *value)
 {
     if (value == NULL) return settings_json_append(buffer, capacity, position, "null");
 
@@ -855,7 +814,7 @@ static bool settings_json_append_value(char *buffer, size_t capacity, size_t *po
     {
         if (!settings_json_append(buffer, capacity, position, "[")) return false;
         bool first = true;
-        for (const xapi_JsonValue *item = value->as.arrayValue; item != NULL; item = item->next)
+        for (const XJsonValue *item = value->as.arrayValue; item != NULL; item = item->next)
         {
             if (!first && !settings_json_append(buffer, capacity, position, ",")) return false;
             if (!settings_json_append_value(buffer, capacity, position, item)) return false;
@@ -867,7 +826,7 @@ static bool settings_json_append_value(char *buffer, size_t capacity, size_t *po
     {
         if (!settings_json_append(buffer, capacity, position, "{")) return false;
         bool first = true;
-        for (const xapi_JsonObjectEntry *entry = value->as.objectValue; entry != NULL; entry = entry->next)
+        for (const XJsonObjectEntry *entry = value->as.objectValue; entry != NULL; entry = entry->next)
         {
             if (!first && !settings_json_append(buffer, capacity, position, ",")) return false;
             if (!settings_json_append_quoted(buffer, capacity, position, entry->key) ||
@@ -881,7 +840,7 @@ static bool settings_json_append_value(char *buffer, size_t capacity, size_t *po
     return false;
 }
 
-static bool settings_json_write_defaults(const char *username, const xapi_JsonValue *existing_root,
+static bool settings_json_write_defaults(const char *username, const XJsonValue *existing_root,
                                          const SettingsDataFileFormat *legacy)
 {
     if (username == NULL || username[0] == '\0') return false;
@@ -903,7 +862,7 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
     bool has_language = false;
     if (existing_root != NULL && existing_root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        xapi_JsonValue *value = xapi_jsonObjectGet(existing_root, "background");
+        XJsonValue *value = xapi_jsonObjectGet(existing_root, "background");
         if (value != NULL && value->type == XAPI_JSON_VALUE_STRING && value->as.stringValue != NULL)
         {
             strncpy(background, value->as.stringValue, sizeof(background) - 1);
@@ -963,7 +922,7 @@ static bool settings_json_write_defaults(const char *username, const xapi_JsonVa
     bool ok = settings_json_append(json, json_capacity, &position, "{");
     if (ok && existing_root != NULL && existing_root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        for (const xapi_JsonObjectEntry *entry = existing_root->as.objectValue; entry != NULL; entry = entry->next)
+        for (const XJsonObjectEntry *entry = existing_root->as.objectValue; entry != NULL; entry = entry->next)
         {
             const char *key = entry->key != NULL ? entry->key : "";
             bool is_background = strcmp(key, "background") == 0;
@@ -1088,7 +1047,7 @@ static void migrate_user_settings_after_login(const char *username)
     snprintf(json_path, sizeof(json_path), "/users/%s/settings.json", username);
     snprintf(legacy_path, sizeof(legacy_path), "/users/%s/settings.dat", username);
 
-    xapi_JsonDocument existing_document;
+    XJsonDocument existing_document;
     memset(&existing_document, 0, sizeof(existing_document));
     bool json_valid = false;
     bool json_complete = false;
@@ -1109,11 +1068,11 @@ static void migrate_user_settings_after_login(const char *username)
                 existing_document.root->type == XAPI_JSON_VALUE_OBJECT)
             {
                 json_valid = true;
-                xapi_JsonValue *background = xapi_jsonObjectGet(existing_document.root, "background");
-                xapi_JsonValue *ctrlmenu_background =
+                XJsonValue *background = xapi_jsonObjectGet(existing_document.root, "background");
+                XJsonValue *ctrlmenu_background =
                     xapi_jsonObjectGet(existing_document.root, "ctrlmenu_background");
-                xapi_JsonValue *timezone = xapi_jsonObjectGet(existing_document.root, "timezone");
-                xapi_JsonValue *language = xapi_jsonObjectGet(existing_document.root, "language");
+                XJsonValue *timezone = xapi_jsonObjectGet(existing_document.root, "timezone");
+                XJsonValue *language = xapi_jsonObjectGet(existing_document.root, "language");
                 json_complete = background != NULL && background->type == XAPI_JSON_VALUE_STRING &&
                                 ctrlmenu_background != NULL && ctrlmenu_background->type == XAPI_JSON_VALUE_STRING &&
                                 timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER &&
@@ -1194,12 +1153,12 @@ void do_xapi_FlushTime()
     json_text[v->size] = '\0';
     vfs_close(v);
 
-    xapi_JsonDocument document;
+    XJsonDocument document;
     memset(&document, 0, sizeof(document));
     if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
         document.root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        xapi_JsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
+        XJsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
         if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
             clock_hour_offset = (int)timezone->as.numberValue;
     }
@@ -1450,3 +1409,10 @@ uint64_t do_xapi_PowerAction(uint64_t action)
     return (uint64_t)-EINVAL;
 }
 #endif
+
+void user_auth_session_started()
+{
+    highlight_notice_reset_session();
+    clipboard_reset_session();
+    if (current_user) migrate_user_settings_after_login(current_user->name);
+}

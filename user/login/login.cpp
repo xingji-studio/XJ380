@@ -17,8 +17,8 @@ static const UINT32 GREEN      = 0x02e16eff;
 static const UINT32 LIGHT_LINE = 0xe6e6e6ff;
 
 static char g_username[64];
-static char g_password[64];
-static char g_confirm[64];
+static char g_password[128];
+static char g_confirm[128];
 static int  g_focus = 0;
 static bool g_oobe = false;
 static LoginUserInfo g_users[128];
@@ -80,6 +80,14 @@ static void copy_cstr(char *dst, size_t dst_size, const char *src)
     memset(dst, 0, dst_size);
     if (src == NULL) return;
     strncpy(dst, src, dst_size - 1);
+}
+
+static void clear_passwords()
+{
+    volatile char *password = g_password;
+    volatile char *confirm = g_confirm;
+    for (size_t i = 0; i < sizeof(g_password); ++i) password[i] = 0;
+    for (size_t i = 0; i < sizeof(g_confirm); ++i) confirm[i] = 0;
 }
 
 static bool username_char_ok(char ch)
@@ -169,12 +177,12 @@ static void draw_background()
             {
                 memcpy(json_text, file->buffer, (size_t)file->length);
                 json_text[file->length] = '\0';
-                xapi_JsonDocument document;
+                XJsonDocument document;
                 memset(&document, 0, sizeof(document));
                 if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
                     document.root->type == XAPI_JSON_VALUE_OBJECT)
                 {
-                    xapi_JsonValue *background = xapi_jsonObjectGet(document.root, "ctrlmenu_background");
+                    XJsonValue *background = xapi_jsonObjectGet(document.root, "ctrlmenu_background");
                     if (background != NULL && background->type == XAPI_JSON_VALUE_STRING &&
                         background->as.stringValue != NULL && background->as.stringValue[0] != '\0')
                         copy_cstr(configured_path, sizeof(configured_path), background->as.stringValue);
@@ -288,7 +296,7 @@ static void draw_input_box(const Rect &rectangle, const char *value, bool passwo
     xapi_DrawRect(g_handle, x, y, x + 1, bottom, border, true);
     xapi_DrawRect(g_handle, right - 1, y, right, bottom, border, true);
 
-    char text[64] = {};
+    char text[sizeof(g_password)] = {};
     if (password)
     {
         size_t length = strlen(value);
@@ -419,6 +427,7 @@ static void redraw_login_dynamic()
 
 static const char *error_message(INT64 ret, bool create)
 {
+    if (ret == -11) return login_tr("尝试过于频繁，请稍后重试。", "Too many attempts. Try again later.");
     if (ret == -13) return login_tr("密码错误，请重试。", "Incorrect password. Try again.");
     if (ret == -17) return login_tr("系统中已经存在账户。", "An account already exists on this system.");
     if (ret == -22)
@@ -427,7 +436,7 @@ static const char *error_message(INT64 ret, bool create)
                         login_tr("请输入用户名和密码。", "Enter a username and password.");
     }
     if (ret == -2) return login_tr("没有找到这个用户。", "This user was not found.");
-    if (ret == -5) return login_tr("写入账户信息失败，请检查磁盘。", "Failed to write account data. Check the disk.");
+    if (ret == -5) return login_tr("账户数据或安全随机源不可用，请检查系统。", "Account storage or secure randomness is unavailable.");
     return create ? login_tr("创建账户失败。", "Failed to create the account.") :
                     login_tr("登录失败。", "Sign-in failed.");
 }
@@ -461,6 +470,7 @@ static bool submit_oobe()
     redraw_oobe_dynamic();
 
     INT64 ret = (INT64)xapi_UserCreateFirst(g_username, g_password);
+    clear_passwords();
     if (ret == 0) return true;
     g_oobe_submitting = false;
     g_message_color = RED;
@@ -476,6 +486,7 @@ static bool submit_login()
         return false;
     }
     INT64 ret = (INT64)xapi_UserLogin(g_users[g_selected_user].name, g_password);
+    clear_passwords();
     if (ret == 0) return true;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, false));
     return false;
@@ -483,6 +494,7 @@ static bool submit_login()
 
 static void finish_login()
 {
+    clear_passwords();
     // The message thread owns both painting and closing. Publish CLOSED only
     // after the kernel has cleared the persistent login sheet, so the main
     // thread cannot exit the process while a drawing syscall is still running.
@@ -643,15 +655,26 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     layout_login_form();
 
-    g_oobe = xapi_UserOobeRequired() != 0;
+    INT64 oobe = (INT64)xapi_UserOobeRequired();
+    g_oobe = oobe == 1;
+    if (oobe < 0)
+    {
+        copy_cstr(g_message, sizeof(g_message),
+                  login_tr("无法读取或升级账户数据，请检查磁盘；不会重新创建账户。",
+                           "Cannot read or upgrade accounts. Check the disk; existing accounts are preserved."));
+    }
     if (g_oobe)
     {
         draw_oobe();
     }
     else
     {
-        g_user_count = xapi_UserList(g_users, 128);
-        if ((INT64)g_user_count < 0) g_user_count = 0;
+        if (oobe >= 0) g_user_count = xapi_UserList(g_users, 128);
+        if ((INT64)g_user_count < 0)
+        {
+            copy_cstr(g_message, sizeof(g_message), error_message((INT64)g_user_count, false));
+            g_user_count = 0;
+        }
         draw_login();
     }
 

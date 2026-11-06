@@ -37,9 +37,18 @@ char *fm_tr(const char *zh_cn, const char *en_us)
     return xj380_tr_lang(cached_language, zh_cn, en_us);
 }
 
-static void register_fmanager_context_menu()
+void fm_refresh_context_menu()
 {
     RightMenuItem rmi[7];
+    if (fm_is_mount_view())
+    {
+        rmi[0].text = fm_tr("刷新", "Refresh");
+        rmi[0].CRLid = FM_CMD_REFRESH;
+        rmi[1].text = fm_tr("属性", "Properties");
+        rmi[1].CRLid = FM_CMD_PROPERTIES;
+        xapi_RegisterRightButtonMenu(handle, rmi, 2);
+        return;
+    }
     rmi[0].text = fm_tr("新建文件夹", "New Folder");
     rmi[0].CRLid = FM_CMD_NEW_FOLDER;
     rmi[1].text = fm_tr("重命名", "Rename");
@@ -60,7 +69,7 @@ static void register_fmanager_context_menu()
 static void refresh_fmanager_language()
 {
     xapi_SetWindowTitle(handle, fm_tr("文件管理器", "File Manager"));
-    register_fmanager_context_menu();
+    fm_refresh_context_menu();
     need_paint = true;
 }
 
@@ -123,11 +132,13 @@ static void process_event(const FmEvent &event)
     case MSG_RESIZE:
         fm_cancel_inline_rename();
         fm_scrollbar_release();
+        fm_reset_click();
+        if (fm_is_mount_view()) choosing_index = -1;
         fmr_width = (int)hData;
         fmr_height = (int)lData;
         fm_clamp_scroll_base();
         need_duopage = file_count > fm_visible_rows();
-        need_paint = true;
+        fm_invalidate(FM_LAYOUT);
         break;
     }
     return;
@@ -230,7 +241,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     path_p = 0;  // 当前位置指针
     path_r = 0;  // 最早位置指针
 
-    register_fmanager_context_menu();
+    fm_refresh_context_menu();
 
     while (1)
     {
@@ -471,6 +482,11 @@ static bool fm_select_file_by_name(const char *name)
         else if (i >= file_count_base + visible_rows)
         {
             file_count_base = i - visible_rows + 1;
+            if (fm_is_mount_view())
+            {
+                int columns = fm_tile_columns();
+                file_count_base = ((file_count_base + columns - 1) / columns) * columns;
+            }
         }
         fm_clamp_scroll_base();
         choosing_index = i - file_count_base;
@@ -729,6 +745,7 @@ static INT64 fm_delete_tree(const char *path)
 
 void fm_copy_selected(bool cut)
 {
+    if (cut && fm_is_mount_view()) return;
     char path[1024];
     if (!fm_make_selected_path(path, sizeof(path), NULL)) return;
     size_t      path_bytes = strlen(path) + 1;
@@ -761,6 +778,11 @@ void fm_paste_clipboard()
 
 void fm_receive_paste(UINT64 paste_id)
 {
+    if (fm_is_mount_view())
+    {
+        xapi_FinishPaste(paste_id, 0);
+        return;
+    }
     xj380_reset_permission_prompts(); // A fresh explicit transfer can retry a refusal.
     XClipInfo info;
     XClipU64  bytes = 0;
@@ -880,6 +902,11 @@ void fm_show_properties()
 
 void process_crl(int CRLid, UINT64 data)
 {
+    // The drive overview operates on mounts. File mutations belong inside an
+    // opened filesystem, where the ordinary directory menu is restored.
+    if (fm_is_mount_view() && CRLid != FM_CMD_REFRESH && CRLid != FM_CMD_PROPERTIES &&
+        CRLid != FM_CMD_SCROLLBAR) return;
+    if (CRLid == FM_CMD_REFRESH) { fm_invalidate(FM_RELOAD | FM_LAYOUT); return; }
     if (CRLid == FM_CMD_NEW_FOLDER) fm_new_folder();
     else if (CRLid == FM_CMD_RENAME) fm_rename_selected();
     else if (CRLid == FM_CMD_DELETE)

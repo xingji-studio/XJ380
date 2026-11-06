@@ -10,6 +10,7 @@
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <xmount.h>
 #include "../include/user/file_access.h"
 
 using UINT64 = uint64_t;
@@ -21,6 +22,7 @@ using UINT32 = uint32_t;
 using HDLE = uint64_t;
 struct XCOLOR { uint8_t r, g, b; };
 struct XCOLORA { uint8_t r, g, b, a; };
+struct RightMenuItem { char *text; UINT64 CRLid; };
 struct DirNode { char filename[256]; uint64_t length; uint8_t filetype; };
 enum { MSG_MOVE, MSG_RESIZE, MSG_ROLLER, MSG_LBUTTON, MSG_PASTE, MSG_EDIT, MSG_RBUTTON, MSG_CRL,
        MSG_SPCHAR, MSG_KEYDOWN, MSG_LBUTTON_PRESS, MSG_LBUTTONUP, XKEY_ENTER = 13, XKEY_F5 = 0x105 };
@@ -54,6 +56,11 @@ static bool g_inline_rename_active;
 static UINT64 g_inline_rename_box;
 static char g_inline_rename_old_name[256];
 static std::map<std::string, std::vector<DirNode>> directories;
+static std::map<std::string, XMountInfo> mounted_filesystems;
+static std::map<std::string, int> mount_errors;
+static std::vector<std::string> drawn_text;
+struct PaintedRect { int x1, y1, x2, y2; UINT32 color; bool fill; };
+static std::vector<PaintedRect> painted_rects;
 static UINT64 now_ns;
 static unsigned window_width = FMR_X, window_height = FMR_Y;
 static bool inject_scroll, reject_begin, reject_commit;
@@ -62,12 +69,23 @@ static bool native_visible;
 static std::string native_text, renamed_from, renamed_to;
 static std::string launched_path;
 static std::vector<std::string> launched_args;
-struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit; };
+static std::vector<unsigned> context_commands;
+struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount; };
 static Counters counts;
 
 static void xapi_Sleep(unsigned) { std::this_thread::yield(); }
-static UINT64 enter_syscall(UINT64, UINT64, UINT64 address, UINT64, UINT64, UINT64, UINT64)
+static UINT64 enter_syscall(UINT64 number, UINT64 path, UINT64 address, UINT64, UINT64, UINT64, UINT64)
 {
+    if (number == XAPI_QUERY_MOUNT_INFO)
+    {
+        ++counts.mount;
+        const char *name = (const char *)path;
+        if (mount_errors.count(name)) return (UINT64)mount_errors[name];
+        if (!mounted_filesystems.count(name)) return (UINT64)-ENODEV;
+        *(XMountInfo *)address = mounted_filesystems[name];
+        return 0;
+    }
+    assert(number == SYS_CLOCK_GETTIME);
     UINT64 *time = (UINT64 *)address;
     time[0] = now_ns / 1000000000;
     time[1] = now_ns % 1000000000;
@@ -98,6 +116,12 @@ static void xapi_GetWindowSize(HDLE window, UINT64 *w, UINT64 *h)
     assert(window == handle);
     *w = window_width; *h = window_height;
 }
+static void xapi_RegisterRightButtonMenu(HDLE window, RightMenuItem *items, int count)
+{
+    assert(window == handle);
+    context_commands.clear();
+    for (int i = 0; i < count; ++i) context_commands.push_back(items[i].CRLid);
+}
 static INT64 xapi_BeginPaint(HDLE window, UINT32 w, UINT32 h)
 {
     ++counts.begin;
@@ -111,9 +135,16 @@ static INT64 xapi_EndPaint(HDLE window, HDLE surface)
     return reject_commit ? -EAGAIN : 0;
 }
 static void drawing(HDLE surface) { assert(surface == 77); }
-static void xapi_DrawRect(HDLE surface, int, int, int, int, UINT32, bool) { drawing(surface); ++counts.rect; }
+static void xapi_DrawRect(HDLE surface, int x1, int y1, int x2, int y2, UINT32 color, bool fill)
+{
+    drawing(surface); ++counts.rect;
+    painted_rects.push_back({x1, y1, x2, y2, color, fill});
+}
 static void xapi_DrawLine(HDLE surface, int, int, int, int, UINT32) { drawing(surface); ++counts.line; }
-static void xapi_DrawText(HDLE surface, int, int, char *, int, UINT32) { drawing(surface); ++counts.text; }
+static void xapi_DrawText(HDLE surface, int, int, char *text, int, UINT32)
+{
+    drawing(surface); ++counts.text; drawn_text.emplace_back(text);
+}
 static INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics)
 {
     *metrics = {};
@@ -341,6 +372,136 @@ static void click(int x, int y)
     fmanager_MessagePrcor(MSG_LBUTTON, x, y);
 }
 
+static bool has_text(const char *text)
+{
+    for (const auto &item : drawn_text) if (item == text) return true;
+    return false;
+}
+
+static void test_mount_view()
+{
+    for (const char *path : {"/mnt", "/mnt/", "/mnt///"})
+    {
+        strcpy(current_path, path);
+        assert(fm_is_mount_view());
+    }
+    for (const char *path : {"/", "/mnt/data", "/mnt-other", "/other/mnt"})
+    {
+        strcpy(current_path, path);
+        assert(!fm_is_mount_view());
+    }
+    constexpr UINT64 gib = 1024ULL * 1024 * 1024;
+    directories["/mnt"] = {entry("unmounted", true), entry("notes.txt", false)};
+    for (int i = 0; i < 9; ++i)
+    {
+        char name[32], path[64];
+        snprintf(name, sizeof(name), "disk%d", i);
+        snprintf(path, sizeof(path), "/mnt/%s", name);
+        directories["/mnt"].push_back(entry(name, true));
+        XMountInfo mount{};
+        strcpy(mount.name, name);
+        strcpy(mount.filesystem, i ? "fatfs" : "ext4");
+        mount.flags = XMOUNT_CAPACITY_VALID;
+        mount.total_bytes = 64 * gib;
+        mount.free_bytes = mount.available_bytes = 16 * gib;
+        mounted_filesystems[path] = mount;
+    }
+    mounted_filesystems["/mnt/disk1"].flags |= XMOUNT_READ_ONLY;
+    strcpy(mounted_filesystems["/mnt/disk1"].filesystem, "ext4ro");
+    mounted_filesystems["/mnt/disk1"].free_bytes = 32 * gib;
+    mounted_filesystems["/mnt/disk1"].available_bytes = 0;
+    mounted_filesystems["/mnt/disk2"].total_bytes = 0;
+    mounted_filesystems["/mnt/disk2"].free_bytes = mounted_filesystems["/mnt/disk2"].available_bytes = 0;
+    mounted_filesystems["/mnt/disk3"].free_bytes = mounted_filesystems["/mnt/disk3"].available_bytes = gib;
+    mounted_filesystems["/mnt/disk4"].flags = 0;
+    mount_errors["/mnt/disk5"] = -EACCES;
+    mounted_filesystems["/mnt/disk6"].total_bytes = UINT64_MAX;
+    mounted_filesystems["/mnt/disk6"].free_bytes = mounted_filesystems["/mnt/disk6"].available_bytes = UINT64_MAX / 2;
+    mounted_filesystems["/mnt/disk7"].free_bytes = mounted_filesystems["/mnt/disk7"].available_bytes = 0;
+    mounted_filesystems["/mnt/disk8"].free_bytes = mounted_filesystems["/mnt/disk8"].available_bytes = 64 * gib;
+    directories["/mnt/disk1"] = {entry("inside.txt", false)};
+
+    strcpy(current_path, "/mnt");
+    drawn_text.clear(); painted_rects.clear(); counts = {};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(file_count == 9 && counts.mount == 10 && fm_tile_columns() == 2 && fm_visible_rows() == 4);
+    assert(need_duopage && fm_max_scroll_base() == 6);
+    assert(context_commands == std::vector<unsigned>({FM_CMD_REFRESH, FM_CMD_PROPERTIES}));
+    assert(!strcmp(file_dir_cache[0].filename, "disk0") && !strcmp(mount_cache[0].filesystem, "ext4"));
+    assert(!strcmp(file_dir_cache[5].filename, "disk5") && !mount_cache[5].flags);
+    assert(has_text("Devices and drives (9)") && has_text("Mount: /mnt/disk0"));
+    assert(has_text("16.0 GiB free of 64.0 GiB") && has_text("File system: ext4 (read-only)"));
+    XTextRect first{}, second{}, third{};
+    assert(fm_mount_item_rect(0, &first) && fm_mount_item_rect(1, &second) && fm_mount_item_rect(3, &third));
+    assert(second.y == first.y && second.x > first.x + first.width);
+    assert(fm_mount_item_at(first.x + 2, first.y + 2) == 0);
+    assert(fm_mount_item_at(first.x + first.width + 1, first.y + 2) == -1);
+    assert(fm_mount_item_at(first.x + 2, first.y + first.height + 1) == -1);
+    assert(fm_mount_item_at(20, first.y + 2) == -1 && fm_mount_item_at(first.x + 2, fm_list_top() - 1) == -1);
+    bool normal_bar = false, low_space_bar = false;
+    for (const auto &rect : painted_rects)
+    {
+        if (!rect.fill) continue;
+        if (rect.color == 0x2488d8ff && rect.y1 == first.y + 83 && rect.x1 == first.x + 13)
+        {
+            assert(rect.x2 - rect.x1 + 1 == (first.width - 26) * 3 / 4);
+            normal_bar = true;
+        }
+        if (rect.color == 0xd83b3bff && rect.y1 == third.y + 83) low_space_bar = true;
+    }
+    assert(normal_bar && low_space_bar);
+
+    counts = {};
+    click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
+    assert(choosing_index == 1 && !counts.search && !counts.mount);
+    assert(fm_item_name_x() == second.x + 58 && fm_item_name_y(1) == second.y + 8);
+    click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/mnt/disk1") && !fm_is_mount_view() && file_count == 1);
+    assert(fm_row_height() == 24 && !strcmp(file_dir_cache[0].filename, "inside.txt"));
+    assert(context_commands.size() == 7 && context_commands[0] == FM_CMD_NEW_FOLDER);
+    click(12, 12); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
+
+    counts = {}; drawn_text.clear();
+    fmanager_MessagePrcor(MSG_ROLLER, (UINT64)-1, 0); fm_process_pending_events(); fm_render_pending();
+    assert(file_count_base == 2 && !counts.search && !counts.mount);
+    assert(has_text("Capacity unavailable"));
+    register_scrollbar_position(100000); fm_render_pending();
+    assert(file_count_base == 6);
+    assert(fm_mount_item_rect(3, &third) && fm_mount_item_at(third.x + 1, third.y + 1) == -1);
+    file_count_base = 0;
+    assert(fm_select_file_by_name("disk8") && file_count_base == 6 && choosing_index == 2);
+
+    window_width = 460;
+    fmanager_MessagePrcor(MSG_RESIZE, window_width, window_height); fm_process_pending_events(); fm_render_pending();
+    assert(fm_tile_columns() == 1 && fm_visible_rows() == 2 && choosing_index == -1);
+    assert(file_count_base % fm_tile_columns() == 0);
+    window_width = 1100; window_height = 620;
+    fmanager_MessagePrcor(MSG_RESIZE, window_width, window_height); fm_process_pending_events(); fm_render_pending();
+    assert(fm_tile_columns() == 3 && fm_visible_rows() == 9 && file_count_base == 0 && !need_duopage);
+
+    mounted_filesystems["/mnt/disk0"].available_bytes = 8 * gib;
+    mounted_filesystems.erase("/mnt/disk8");
+    counts = {}; drawn_text.clear();
+    fmanager_MessagePrcor(MSG_KEYDOWN, 0, XKEY_F5); fm_process_pending_events(); fm_render_pending();
+    assert(counts.search == 1 && counts.mount == 10 && file_count == 8);
+    assert(has_text("8.0 GiB free of 64.0 GiB") && has_text("Devices and drives (8)"));
+    for (UINT64 total : {0ULL, 1ULL, 100ULL, (unsigned long long)UINT64_MAX})
+        for (UINT64 free : {UINT64(0), total / 2, total})
+            for (unsigned width : {0U, 1U, 100U, 10000U})
+                assert(fm_usage_scaled(total - free, total, width) <= width);
+    assert(fm_usage_scaled(UINT64_MAX / 2, UINT64_MAX, 100) == 49);
+    assert(fm_usage_scaled(0, 100, 100) == 0 && fm_usage_scaled(100, 100, 100) == 100);
+    char size[32];
+    fm_format_capacity(UINT64_MAX, size, sizeof(size)); assert(!strcmp(size, "15.9 EiB"));
+
+    directories["/mnt"].clear(); drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(!file_count && !need_duopage && has_text("No mounted filesystems"));
+    puts("mount_view: metadata, real mounts, navigation, grid hit testing, resize, scroll, refresh, "
+         "capacity edges PASS");
+}
+
 int main()
 {
     test_paths();
@@ -439,5 +600,6 @@ int main()
     fm_render_pending();
     assert(permission_errors == 1); // A rejected reload must not prompt every frame.
     permission_denied = false;
+    test_mount_view();
     puts("event_fifo=100000 paths=passed startup_paths=passed deferred_input=passed navigation=passed rename=passed");
 }

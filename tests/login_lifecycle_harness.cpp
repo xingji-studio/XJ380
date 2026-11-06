@@ -273,6 +273,17 @@ int main(int argc, char **argv)
             assert(authentication_calls == 1 && !close_calls && window_open && !authenticated);
             assert(draw_calls > before && g_message[0] && !g_oobe_submitting);
         }
+        if (retry)
+        {
+            assert(!g_password[0] && !g_confirm[0]);
+            if (oobe_required)
+            {
+                g_focus = 1;
+                type_text(callback, "test");
+                callback(MSG_SPCHAR, 0, XKEY_TAB);
+            }
+            type_text(callback, "test");
+        }
         authentication_result = 0;
         submit(callback, argv[2]);
         assert(!window_open && g_handle == 0 && close_calls == 1);

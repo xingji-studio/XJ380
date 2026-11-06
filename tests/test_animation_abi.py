@@ -37,6 +37,26 @@ class AnimationAbiTests(unittest.TestCase):
             if not name.endswith("xanimation.h"):
                 self.assertEqual(macros["XAPI_SET_SECRET"], "7486", name)
 
+    def test_window_message_ids_are_unique_and_match_rust_consumers(self):
+        rust = dict(re.findall(
+            r"^const (MSG_\w+): u64 = (\d+);", (ROOT / "user/busyterm.rs").read_text(), re.M
+        ))
+        for base, core in (("include", "syscall/pxapi.h"), ("user/xapi/include", "libsys.h")):
+            with self.subTest(headers=base):
+                definitions = []
+                for name in (core, "xanimation.h", "xclipboard.h"):
+                    definitions.extend(re.findall(
+                        r"^#define\s+(MSG_\w+)\s+(\d+)(?:U)?\b", (ROOT / base / name).read_text(), re.M
+                    ))
+                messages = dict(definitions)
+                self.assertTrue({"MSG_ANIMATION", "MSG_PASTE", "MSG_EDIT"} <= messages.keys())
+                occupied = {}
+                for name, number in definitions:
+                    self.assertNotIn(number, occupied, f"{name} collides with {occupied.get(number)} at {number}")
+                    occupied[number] = name
+                for name, number in rust.items():
+                    self.assertEqual(number, messages[name], f"busyterm {name} differs from {base}")
+
     def test_layout_is_standalone_and_identical_in_c_and_cpp(self):
         declarations = r"""
 #include <stddef.h>
