@@ -1604,6 +1604,7 @@ def main() -> None:
     rtld_spec.loader.exec_module(rtld_module)
     native_rtld_targets = rtld_module.emit(n, provider_base)
     native_rtld_targets += rtld_module.emit_debug_demo(n)
+    native_rtld_targets += rtld_module.emit_xapi(n, provider_base, product=True)
     kmod_targets = kmods(n)
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
 

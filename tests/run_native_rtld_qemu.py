@@ -18,6 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = "RTLD_QEMU PASS concurrent=2 native_exec=1 missing=127 static_elf=1 epf=1 failed_exec=1\n"
 CHILD = "RTLD_DEMO PASS initial=41 relocations=ok bss=ok private=ok\nRTLD_DEMO FINI\n"
+SHARED_EXPECTED = "XAPI_QEMU PASS concurrent=2 exec=1 exit=23 raw_exit=24 missing=127 failed_exec=1\n"
 
 
 def run(*arguments, **options):
@@ -28,26 +29,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img")
     parser.add_argument("--timeout", type=float, default=180)
-    parser.add_argument("--user-demo", action="store_true",
-                        help="verify the product /user demo and its $ORIGIN library")
+    example = parser.add_mutually_exclusive_group()
+    example.add_argument("--user-demo", action="store_true",
+                         help="verify the product /user demo and its $ORIGIN library")
+    example.add_argument("--shared-xapi", action="store_true", help="verify shared XAPI/libc and exit lifecycle")
     parser.add_argument("--no-epf", action="store_true", help="run the ELF milestone without the optional EPF regression")
     parser.add_argument("--trace-loader", action="store_true",
                         help="compile a diagnostic interpreter only in the clone")
     parser.add_argument("--monitor-input", action="store_true", help="forward stdin to this test's QEMU monitor")
     arguments = parser.parse_args()
     converter = ROOT / "OpenXJ380/tools/elf_to_epf.py"
-    verify_epf = converter.is_file() and not arguments.no_epf
-    expected_report = EXPECTED.replace("epf=1", "epf=" + str(int(verify_epf)))
+    verify_epf = converter.is_file() and not arguments.no_epf and not arguments.shared_xapi
+    expected_report = SHARED_EXPECTED if arguments.shared_xapi else EXPECTED.replace("epf=1", "epf=" + str(int(verify_epf)))
+    marker_prefix = "XAPI_QEMU" if arguments.shared_xapi else "RTLD_QEMU"
     image = arguments.image.resolve(strict=True)
     source_stat = image.stat()
     work = Path(tempfile.mkdtemp(prefix="xj380-native-rtld-qemu-"))
     print("Native rtld QEMU workspace:", work, flush=True)
     interpreter = ROOT / "out/ld-xj380-x86_64.so.1"
-    program = ROOT / "out" / ("rtld-demo.elf" if arguments.user_demo else "native-dynamic-demo.elf")
-    library = ROOT / "out" / ("librtld-demo.so.1" if arguments.user_demo else "libnative-demo.so.1")
-    guest_directory = "user" if arguments.user_demo else "apps/native-dynamic-demo"
+    program = ROOT / "out" / ("xapi-demo.elf" if arguments.shared_xapi else
+                               "rtld-demo.elf" if arguments.user_demo else "native-dynamic-demo.elf")
+    library = ROOT / "out" / ("libxapi-demo.so.1" if arguments.shared_xapi else
+                               "librtld-demo.so.1" if arguments.user_demo else "libnative-demo.so.1")
+    guest_directory = "user" if arguments.user_demo or arguments.shared_xapi else "apps/native-dynamic-demo"
     guest_program = f"::/{guest_directory}/{program.name}"
-    guest_library = f"::/user/{library.name}" if arguments.user_demo else f"::/system/lib/{library.name}"
+    guest_library = f"::/user/{library.name}" if guest_directory == "user" else f"::/system/lib/{library.name}"
     if arguments.trace_loader:
         objects = []
         for name in ("rtld.c", "start.S", "abi_note.S"):
@@ -65,15 +71,17 @@ def main():
         "-I", ROOT / "user/xapi/include", "-I", ROOT / "include", "-c",
         *(["-DRTLD_USER_DEMO=1"] if arguments.user_demo else []),
         *(["-DRTLD_VERIFY_EPF=1"] if verify_epf else []),
-        ROOT / "tests/native_rtld_runtime_probe.cpp", "-o", work / "probe.o")
+        ROOT / "tests" / ("shared_xapi_runtime_probe.cpp" if arguments.shared_xapi else "native_rtld_runtime_probe.cpp"),
+        "-o", work / "probe.o")
     run("ld", "-Ttext=0x400000", "-e", "_start", "--build-id=none", "-z", "noexecstack",
         work / "probe.o", "-o", work / "probe.elf")
     if verify_epf:
         run("python3", converter, work / "probe.elf", "--output", work / "probe.epf")
     elf = program.read_bytes()
-    needed = library.name.encode() + b"\0"
+    needed = b"libxapi.so.1\0" if arguments.shared_xapi else library.name.encode() + b"\0"
     assert needed in elf
-    (work / "missing.elf").write_bytes(elf.replace(needed, needed.replace(b"-demo", b"-gone")))
+    missing = b"libgone.so.1\0" if arguments.shared_xapi else needed.replace(b"-demo", b"-gone")
+    (work / "missing.elf").write_bytes(elf.replace(needed, missing))
     bad = bytearray(elf)
     table = struct.unpack_from("<Q", bad, 32)[0]
     stride, count = struct.unpack_from("<HH", bad, 54)
@@ -99,10 +107,15 @@ def main():
              (interpreter, "::/system/lib/ld-xj380-x86_64.so.1")]
     if verify_epf:
         files.append((work / "probe.epf", "::/rtld-probe.epf"))
+    if arguments.shared_xapi:
+        files.append((ROOT / "out/libxapi.so.1", "::/system/lib/libxapi.so.1"))
     files += [(module, "::/system/mod/" + module.name) for module in sorted((ROOT / "out").glob("*.sys"))]
     for source, destination in files:
         run("mcopy", "-o", "-i", volume, source, destination)
-    for name in ("rtld-a.txt", "rtld-b.txt", "rtld-c.txt", "rtld-result.txt"):
+    names = ["rtld-a.txt", "rtld-b.txt", "rtld-c.txt", "rtld-result.txt"]
+    if arguments.shared_xapi:
+        names += ["xapi-" + tag + ".txt" for tag in "abcde"]
+    for name in names:
         directory = "::/" if name == "rtld-result.txt" else f"::/{guest_directory}/"
         subprocess.run(["mdel", "-i", volume, directory + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     serial = work / "serial.log"
@@ -128,7 +141,8 @@ def main():
         try:
             while process.poll() is None and time.monotonic() - started < arguments.timeout:
                 content = serial.read_text(errors="replace") if serial.exists() else ""
-                for failure in ("RTLD_QEMU FAIL", "Page fault virtual address (cr2)", "Unknown syscall index:"):
+                for failure in ("RTLD_QEMU FAIL", "XAPI_QEMU FAIL", "XAPI_DEMO FAIL",
+                                "Page fault virtual address (cr2)", "Unknown syscall index:"):
                     assert failure not in content, content[-18000:]
                 if not entered and time.monotonic() - started > 8:
                     process.stdin.write("sendkey ret\n")
@@ -141,7 +155,7 @@ def main():
                 # Serial records can be dropped during the launch burst. A
                 # successful coordinator exit plus the four durable files
                 # below proves completion independently of its final marker.
-                if "RTLD_QEMU BEGIN" in content and "Process login exit with code 0." in content:
+                if marker_prefix + " BEGIN" in content and "Process login exit with code 0." in content:
                     break
                 # Read-only polling tolerates bounded serial drops. The marker
                 # is fsynced only after all child waits and data checks succeed;
@@ -155,6 +169,11 @@ def main():
                         marker = None
                     if marker and marker.returncode == 0 and marker.stdout == expected_report.encode():
                         break
+                    if arguments.shared_xapi:
+                        for tag in "abcde":
+                            report = subprocess.run(["mtype", "-i", volume, "::/user/xapi-" + tag + ".txt"],
+                                                    capture_output=True, timeout=3)
+                            assert b"XAPI_DEMO FAIL" not in report.stdout, report.stdout.decode(errors="replace")
                 time.sleep(0.15)
             else:
                 raise AssertionError("Native rtld probe did not complete: " + str(serial))
@@ -166,10 +185,27 @@ def main():
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
-    for name, expected in [("rtld-result.txt", expected_report)] + [
-            (guest_directory + "/rtld-" + tag + ".txt", CHILD) for tag in "abc"]:
+    reports = [("rtld-result.txt", expected_report)] + [
+        (guest_directory + "/rtld-" + tag + ".txt", CHILD) for tag in "abc"]
+    if arguments.shared_xapi:
+        reports = [("rtld-result.txt", expected_report)] + [("user/xapi-" + tag + ".txt", "") for tag in "abcde"]
+    private_pids = []
+    for name, expected in reports:
         actual = run("mtype", "-i", volume, "::/" + name, capture_output=True).stdout.decode()
-        if arguments.user_demo and name != "rtld-result.txt":
+        if arguments.shared_xapi and name != "rtld-result.txt":
+            for marker in ("[PASS] argv / envp / preinit / constructor\n",
+                           "[PASS] shared errno / environ / POSIX errors\n",
+                           "[PASS] cross-library malloc / realloc / free\n",
+                           "[PASS] process-private runtime pid=", "XAPI_DEMO PASS\n"):
+                assert marker in actual, (name, actual)
+            assert "FAIL" not in actual
+            if name.endswith("xapi-e.txt"):
+                assert "FINI" not in actual, actual
+            else:
+                assert actual.endswith("XAPI_DEMO MAIN_FINI\nXAPI_DEMO LIB_FINI\n"), actual
+                assert actual.count("XAPI_DEMO MAIN_FINI") == actual.count("XAPI_DEMO LIB_FINI") == 1
+            private_pids.append(actual.split("runtime pid=")[1].split()[0])
+        elif arguments.user_demo and name != "rtld-result.txt":
             for marker in ("[PASS] constructor and BSS\n", "[PASS] RELATIVE / GLOB_DAT / 64 relocations\n",
                            "[PASS] JUMP_SLOT: demo_add(1) = 56\n", "[PASS] process-private data across scheduling\n",
                            "RTLD_USER_DEMO PASS\nRTLD_USER_DEMO FINI\n"):
@@ -183,7 +219,16 @@ def main():
               "static_elf": True, "epf": verify_epf, "failed_exec_preserves_image": True,
               "relocations": ["RELATIVE", "64", "GLOB_DAT", "JUMP_SLOT"],
               "constructors_and_finalizers": True, "serial": str(serial), "source_image_unchanged": True}
-    result.update({"program": guest_program[2:], "origin_library": arguments.user_demo})
+    result.update({"program": guest_program[2:], "origin_library": guest_directory == "user"})
+    if arguments.shared_xapi:
+        assert len(set(private_pids)) == 5, private_pids
+        result.update({"shared_xapi": True, "runtime": "/system/lib/libxapi.so.1", "file_roundtrip": True,
+                       "shared_heap_errno_environ": True, "preinit_environment": True,
+                       "explicit_exit": 23, "raw_exit": 24})
+        # This coordinator tests static-to-dynamic exec directly; the optional
+        # EPF/static-ELF launch regressions belong to the original probe mode.
+        result.pop("static_elf")
+        result.pop("relocations")
     (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2), flush=True)
 

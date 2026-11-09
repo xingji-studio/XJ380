@@ -218,14 +218,15 @@ def copy_app(root: Path, source: str, directory: str, executable: str | None = N
 
 def copy_native_rtld(root: Path) -> None:
     mkdir(root / "system/lib")
-    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1"):
+    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1", "libxapi.so.1"):
         cp(ROOT / "out" / name, root / "system/lib" / name)
     copy_app(root, "native-dynamic-demo.elf", "apps/native-dynamic-demo")
     cp(provider_path("docs/ELF_DYNAMIC_LINKING.md"), root / "apps/native-dynamic-demo/README.md")
     mkdir(root / "user")
-    for name in ("rtld-demo.elf", "librtld-demo.so.1"):
+    for name in ("rtld-demo.elf", "librtld-demo.so.1", "xapi-demo.elf", "libxapi-demo.so.1"):
         cp(ROOT / "out" / name, root / "user" / name)
     cp(ROOT / "user/rtld_demo/README.md", root / "user/README-rtld-demo.md")
+    cp(ROOT / "user/xapi_demo/README.md", root / "user/README-xapi-demo.md")
 
 
 def copy_system_apps(root: Path) -> None:
