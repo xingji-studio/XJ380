@@ -9,6 +9,7 @@ instead of hand-editing build.ninja, because build.ninja is regenerated.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -1523,6 +1524,7 @@ def main() -> None:
 
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
+        f"{provider_base}/tools/native_rtld.py",
         "user/calc/calc.rs",
         "user/busyterm.rs",
         "user/xjver/xjver.rs",
@@ -1539,7 +1541,8 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json"],
+        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+         f"{provider_base}/tools/native_rtld.py"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1596,11 +1599,17 @@ def main() -> None:
     n.comment("USERLAND, KMODS, AND STARDUSTUI - first-class ELF/module outputs")
     core_objs, start_obj, constart_obj, xapi_liballoc = xapi(n)
     user_targets = user_apps(n, core_objs, start_obj, constart_obj, xapi_liballoc, rust_libs)
+    rtld_spec = importlib.util.spec_from_file_location("native_rtld", ROOT / provider_base / "tools/native_rtld.py")
+    rtld_module = importlib.util.module_from_spec(rtld_spec)
+    rtld_spec.loader.exec_module(rtld_module)
+    native_rtld_targets = rtld_module.emit(n, provider_base)
+    native_rtld_targets += rtld_module.emit_debug_demo(n)
     kmod_targets = kmods(n)
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
 
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
-    all_deps = [Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + kmod_targets + stardust_targets
+    all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets +
+                kmod_targets + stardust_targets)
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])
     phony(n, "stardustui.examples.copy", stardust_targets)

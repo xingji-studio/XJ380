@@ -216,7 +216,20 @@ def copy_app(root: Path, source: str, directory: str, executable: str | None = N
     cp(ROOT / "out" / source, destination / (executable or source))
 
 
+def copy_native_rtld(root: Path) -> None:
+    mkdir(root / "system/lib")
+    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1"):
+        cp(ROOT / "out" / name, root / "system/lib" / name)
+    copy_app(root, "native-dynamic-demo.elf", "apps/native-dynamic-demo")
+    cp(provider_path("docs/ELF_DYNAMIC_LINKING.md"), root / "apps/native-dynamic-demo/README.md")
+    mkdir(root / "user")
+    for name in ("rtld-demo.elf", "librtld-demo.so.1"):
+        cp(ROOT / "out" / name, root / "user" / name)
+    cp(ROOT / "user/rtld_demo/README.md", root / "user/README-rtld-demo.md")
+
+
 def copy_system_apps(root: Path) -> None:
+    copy_native_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
@@ -406,6 +419,7 @@ def installer_root_stage() -> None:
     copy_app(root, "installer.elf", "apps/installer")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
+    copy_native_rtld(root)
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])

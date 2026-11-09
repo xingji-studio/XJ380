@@ -166,8 +166,10 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("(void)inb(PORT_KB_DATA);\n        send_eoi();", provider_keyboard)
         self.assertIn("(void)inb(PS2_DATA_PORT);\n        send_eoi();", provider_mouse)
 
-    def test_provider_userland_is_excluded_and_product_userland_remains(self) -> None:
-        self.assertNotIn("OpenXJ380/user/", self.text)
+    def test_provider_applications_are_excluded_and_shared_rtld_is_explicit(self) -> None:
+        self.assertNotRegex(self.text, r"OpenXJ380/user/(?!rtld(?:/|\s|$))")
+        self.assertIn("build out/rtld/rtld.c.o: native_rtld_cc OpenXJ380/user/rtld/rtld.c", self.text)
+        self.assertIn("build out/rtld_demo/main.c.o: native_rtld_cc user/rtld_demo/main.c", self.text)
         self.assertIn("build out/init.elf.o: user_cxx_custom user/init.cpp", self.text)
         self.assertIn("build out/init.elf: user_ld", self.text)
 
