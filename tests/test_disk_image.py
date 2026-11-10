@@ -56,6 +56,33 @@ def gpt_partitions(image):
     return partitions
 
 
+class StagedUsageTests(unittest.TestCase):
+    def test_logical_sparse_sizes_and_filesystem_link_semantics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = root / "payload"
+            images.create_file(payload, 60 * images.MIB)
+            os.link(payload, root / "hard-link")
+            (root / "symbolic-link").symlink_to("payload")
+            self.assertEqual(images.staged_usage(root, "fat32").content_bytes, 180 * images.MIB)
+            self.assertEqual(images.staged_usage(root, "ext4").content_bytes, 60 * images.MIB + len("payload"))
+
+    def test_directory_symlinks_are_preserved_by_ext4_and_fat_cycles_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cycle").symlink_to(".", target_is_directory=True)
+            self.assertEqual(images.staged_usage(root, "ext4").content_bytes, 1)
+            with self.assertRaisesRegex(ValueError, "directory link cycle"):
+                images.staged_usage(root, "fat32")
+
+    def test_fat32_rejects_a_single_file_above_its_size_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images.create_file(root / "too-large", 1 << 32)
+            with self.assertRaisesRegex(ValueError, "FAT32 4 GiB limit"):
+                images.staged_usage(root, "fat32")
+
+
 class DiskImageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -143,6 +170,124 @@ class DiskImageTests(unittest.TestCase):
         self.assertEqual((partition[2] - partition[1] + 1) * 512, 64 * images.MIB)
         self.assertEqual(self.image.stat().st_size, 128 * images.MIB)
 
+    def test_explicit_partition_sizes_are_kept_with_automatic_total_capacity(self):
+        for filesystem, options, expected_size, expected_partition in (
+                ("fat32", {"fat_mib": 80}, 82, 80), ("ext4", {"esp_mib": 96}, 130, 96)):
+            with self.subTest(filesystem=filesystem):
+                images.build_image(self.root, self.image, filesystem=filesystem, **options)
+                partition = gpt_partitions(self.image)[-1]
+                self.assertEqual((partition[2] - partition[1] + 1) * 512, expected_partition * images.MIB)
+                self.assertEqual(self.image.stat().st_size, expected_size * images.MIB)
+
+    def test_automatic_images_reserve_twenty_percent_and_shrink_after_removal(self):
+        for filesystem in ("fat32", "ext4"):
+            with self.subTest(filesystem=filesystem):
+                payload = self.root / "apps/private/large.dat"
+                with payload.open("wb") as stream:
+                    for _ in range(60):
+                        stream.write(b"x" * images.MIB)
+                    stream.write(b"end")
+                    stream.seek(0)
+                    stream.write(b"begin")
+                content_bytes = sum(len(data) for data in self.content.values()) + payload.stat().st_size
+                images.build_image(self.root, self.image, filesystem=filesystem)
+                large_size = self.image.stat().st_size
+                self.assertEqual(large_size % images.MIB, 0)
+                self.assertGreaterEqual(large_size, (content_bytes * 6 + 4) // 5 + 2 * images.MIB)
+                self.assertLess(large_size, 256 * images.MIB)
+                partitions = gpt_partitions(self.image)
+                target = self.work / "payload-readback"
+                with self.image.open("rb") as stream:
+                    stream.seek(partitions[0][1] * 512 + (0 if filesystem == "fat32" else 1024))
+                    metadata = stream.read(512 if filesystem == "fat32" else 1024)
+                    if filesystem == "fat32":
+                        unit = metadata[13] * 512
+                        reserved = struct.unpack_from("<H", metadata, 14)[0]
+                        fat_sectors = struct.unpack_from("<I", metadata, 36)[0]
+                        sectors = struct.unpack_from("<I", metadata, 32)[0]
+                        clusters = (sectors - reserved - metadata[16] * fat_sectors) // metadata[13]
+                        stream.seek((partitions[0][1] + reserved) * 512)
+                        table = stream.read((clusters + 2) * 4)
+                        free = sum((struct.unpack_from("<I", table, index * 4)[0] & 0x0fffffff) == 0
+                                   for index in range(2, clusters + 2)) * unit
+                    else:
+                        free = (struct.unpack_from("<I", metadata, 12)[0] -
+                                struct.unpack_from("<I", metadata, 8)[0]) * 4096
+                self.assertGreaterEqual(free, (content_bytes + 4) // 5)
+                if filesystem == "fat32":
+                    subprocess.run(["mcopy", "-o", "-i", f"{self.image}@@{partitions[0][1] * 512}",
+                                    "::/apps/private/large.dat", str(target)], check=True, capture_output=True)
+                else:
+                    partition = self.work / "root-readback.img"
+                    with self.image.open("rb") as incoming, partition.open("wb") as outgoing:
+                        incoming.seek(partitions[0][1] * 512)
+                        outgoing.write(incoming.read((partitions[0][2] - partitions[0][1] + 1) * 512))
+                    subprocess.run(["debugfs", "-R", f'dump /apps/private/large.dat "{target}"', str(partition)],
+                                   check=True, capture_output=True)
+                self.assertEqual(target.stat().st_size, payload.stat().st_size)
+                with target.open("rb") as stream:
+                    self.assertEqual(stream.read(5), b"begin")
+                    stream.seek(-3, os.SEEK_END)
+                    self.assertEqual(stream.read(), b"end")
+                payload.unlink()
+                images.build_image(self.root, self.image, filesystem=filesystem)
+                self.assertLess(self.image.stat().st_size, large_size)
+                self.assertEqual(self.image.stat().st_size, (66 if filesystem == "fat32" else 98) * images.MIB)
+
+    def test_auto_ext4_has_space_and_inodes_for_many_small_files(self):
+        for group in range(100):
+            directory = self.root / f"tiny/{group}"
+            directory.mkdir(parents=True)
+            for index in range(100):
+                (directory / f"长文件名-{index}.txt").write_bytes(b"x")
+        images.build_image(self.root, self.image, filesystem="ext4")
+        self.assertLess(self.image.stat().st_size, 160 * images.MIB)
+        root_partition = gpt_partitions(self.image)[0]
+        partition = self.work / "many-small-files.img"
+        with self.image.open("rb") as incoming, partition.open("wb") as outgoing:
+            incoming.seek(root_partition[1] * 512)
+            outgoing.write(incoming.read((root_partition[2] - root_partition[1] + 1) * 512))
+        subprocess.run(["e2fsck", "-fn", str(partition)], check=True, capture_output=True)
+        result = subprocess.run(["debugfs", "-R", 'cat "tiny/99/长文件名-99.txt"', str(partition)],
+                                check=True, capture_output=True)
+        self.assertEqual(result.stdout, b"x")
+
+    def test_auto_images_preserve_the_counted_link_contents(self):
+        shared = self.root / "apps/private/shared.dat"
+        shared.write_bytes(b"linked contents\n")
+        os.link(shared, self.root / "apps/private/hard-link.dat")
+        (self.root / "apps/private/symbolic-link.dat").symlink_to("shared.dat")
+        for filesystem in ("fat32", "ext4"):
+            with self.subTest(filesystem=filesystem):
+                images.build_image(self.root, self.image, filesystem=filesystem)
+                part = gpt_partitions(self.image)[0]
+                if filesystem == "fat32":
+                    for name in ("shared.dat", "hard-link.dat", "symbolic-link.dat"):
+                        self.assertEqual(self.fat_file(self.image, part[1], f"apps/private/{name}"),
+                                         shared.read_bytes())
+                else:
+                    partition = self.work / "links.img"
+                    with self.image.open("rb") as incoming, partition.open("wb") as outgoing:
+                        incoming.seek(part[1] * 512)
+                        outgoing.write(incoming.read((part[2] - part[1] + 1) * 512))
+                    stats = []
+                    for name in ("shared.dat", "hard-link.dat", "symbolic-link.dat"):
+                        result = subprocess.run(["debugfs", "-R", f"stat apps/private/{name}", str(partition)],
+                                                check=True, capture_output=True)
+                        stats.append(result.stdout)
+                    self.assertEqual(stats[0].splitlines()[0], stats[1].splitlines()[0])
+                    self.assertIn(b'Fast link dest: "shared.dat"', stats[2])
+
+    def test_insufficient_explicit_partitions_preserve_previous_image(self):
+        images.create_file(self.root / "apps/private/large.dat", 80 * images.MIB)
+        self.image.write_bytes(b"previous working image")
+        for options in ({"filesystem": "fat32", "size_mib": 66}, {"fat_mib": 64},
+                        {"filesystem": "ext4", "size_mib": 98}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "too small"):
+                images.build_image(self.root, self.image, **options)
+            self.assertEqual(self.image.read_bytes(), b"previous working image")
+            self.assertEqual(list(self.work.glob(".my OS.img-*")), [])
+
     def test_format_failure_preserves_previous_image(self):
         self.image.write_bytes(b"previous working image")
         execute = images.run
@@ -174,6 +319,19 @@ class DiskImageTests(unittest.TestCase):
 
 
 class ImageBuildOptionTests(unittest.TestCase):
+    def test_both_wrappers_leave_unset_capacities_to_the_formatter(self):
+        for prefix in (ROOT, ROOT / "OpenXJ380"):
+            build = load("automatic_staging_" + prefix.name, prefix / "tools/ninja_build.py")
+            for complete in (False, True):
+                with self.subTest(prefix=prefix, complete=complete), \
+                     mock.patch.dict(os.environ, {}, clear=True), \
+                     mock.patch.object(build, "stage_full_system"), mock.patch.object(build, "reset_dir"), \
+                     mock.patch.object(build, "run") as execute:
+                    build.vdisk(complete=complete)
+                    command = execute.call_args.args[0]
+                    self.assertNotIn("--size-mib", command)
+                    self.assertNotIn("--esp-mib", command)
+
     def test_product_and_provider_forward_filesystem_and_output_options(self):
         for prefix in (ROOT, ROOT / "OpenXJ380"):
             build = load("staging_" + prefix.name, prefix / "tools/ninja_build.py")

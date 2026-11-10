@@ -39,8 +39,11 @@ PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUI
 
 ## 打包磁盘镜像
 
-`./ninja -f build.ninja vdisk` 生成 FAT32 系统镜像。`VDISK_SIZE_MIB` 设置整盘容量，默认
-3072 MiB；`VDISK_IMAGE` 可指定输出及运行镜像：
+`./ninja -f build.ninja vdisk` 生成 FAT32 系统镜像。默认按最终暂存内容的逻辑大小增加
+20% 余量，并计入文件系统开销、分区最小容量和 MiB 对齐，自动计算 RAW 镜像容量；
+内容减少后重新打包，镜像也会缩小。`VDISK_SIZE_MIB` 可显式指定整盘容量（MiB），
+`VDISK_FAT_MIB` 可指定 FAT32 分区容量；显式容量不足时打包失败并保留原镜像。
+`VDISK_IMAGE` 可指定输出及运行镜像：
 
 ```bash
 VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja vdisk
@@ -58,6 +61,8 @@ python3 tools/ninja_build.py vdisk --fs ext4 --image out/XJ380-ext4.img
 ```
 
 默认打包仍为 FAT32。原生安装器支持全新安装 ext4＋FAT32 双分区，旧安装路径保留 FAT32。
+ext4 自动模式分别计算系统根分区和 EFI 分区的容量，EFI 分区至少为 64 MiB；
+`VDISK_ESP_MIB` 可显式指定 EFI 分区容量。显式设置整盘容量时，EFI 分区默认使用 64 MiB。
 ext4 镜像通过 GUID、文件系统 UUID 和
 内核校验绑定引导分区与系统分区；单独替换其中一份内核会被拒绝启动，应重新打包
 完整镜像。支持范围、掉电恢复测试和许可证审查见 [ext4 文档](docs/EXT4.md)。
