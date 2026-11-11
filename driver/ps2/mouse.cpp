@@ -13,6 +13,7 @@
 #include <graphics/components/text_input_box.h>
 #include <graphics/mouse.hpp>
 #include <graphics/sheet.h>
+#include <graphics/task_dock.h>
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
 #include <proto.hpp>
@@ -1195,6 +1196,34 @@ void process_mouse_button()
     if ((pending_up & 1) && ms_dec.left) send_window_left_release(tbx, tby);
     if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
     if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
+    // Capture the whole dock gesture before activating or messaging any window
+    // beneath the overlay. A dismissed popup also consumes its outside click.
+    bool dock_press = false;
+    WINDOWLSP dock_menu_target = NULL;
+    for (unsigned button = 1; button <= 2; ++button)
+    {
+        unsigned mask = 1U << (button - 1);
+        if ((pending_down & mask) && task_dock_pointer(tbx, tby, button, true, NULL))
+        {
+            pending_down &= ~mask;
+            dock_press = true;
+        }
+        if ((pending_up & mask) && task_dock_pointer(tbx, tby, button, false, &dock_menu_target))
+            pending_up &= ~mask;
+    }
+    if (dock_press)
+    {
+        close_dock_window_menu();
+        close_menu(NULL, -1, -1);
+        delete_logo_menu();
+    }
+    if (dock_menu_target)
+    {
+        int anchor_y = (int)sht_img->scry - 87;
+        if (anchor_y > tby) anchor_y = tby;
+        draw_dock_window_menu(dock_menu_target, tbx,
+                              anchor_y - DOCK_WINDOW_MENU_ITEM_HEIGHT * DOCK_WINDOW_MENU_ITEM_COUNT - 8);
+    }
     bool button_changed = pending_down != 0 || pending_up != 0 || ms_dec.btn != ms_dec.last_btn;
     bool mouse_moved = tbx != ms_dec.last_mouse_x || tby != ms_dec.last_mouse_y;
     if (mouse_moved && ms_dec.left) graphics_clipboard_pointer(1, tbx, tby);
@@ -1380,17 +1409,6 @@ void process_mouse_button()
     if ((pending_up & 0x02) && ms_dec.right)
     {
         bool handled_right = false;
-        if (!have_full_screen_app && tby > sht_img->scry - 24 - 63 && tbx > 132)
-        {
-            TDB_t tdb = find_dock_icon((tbx - 132) / 80);
-            if (tdb != NULL && tdb->windowls != NULL && window_contains(xwmii, tdb->windowls))
-            {
-                draw_dock_window_menu(tdb->windowls, tbx,
-                                      tby - DOCK_WINDOW_MENU_ITEM_HEIGHT * DOCK_WINDOW_MENU_ITEM_COUNT);
-                handled_right = true;
-            }
-        }
-
         WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
         if (!handled_right && current_window != NULL)
         {
@@ -1487,7 +1505,7 @@ void process_mouse_button()
 
     // 处理滚轮事件
     int scroll = get_mouse_scroll();
-    if (scroll != 0 && current_window != NULL)
+    if (scroll != 0 && !task_dock_scroll(tbx, tby, scroll) && current_window != NULL)
     {
         // 发送滚轮消息到当前窗口
         // MSG_ROLLER 消息格式：参数1 = 滚轮方向（正=向上，负=向下）
@@ -1567,7 +1585,7 @@ void process_mouse_info()
             handled = true;
         }
 
-        if (!have_full_screen_app)
+        if (!handled && !have_full_screen_app)
         {
             // 底栏和快捷栏点击优先，不依赖 ms_dec.sht_now，避免被错误命中窗口吞掉事件。
             if (click_x > 24 && click_y > sht_img->scry - 24 - 63 && click_x < 24 + 84)
@@ -1575,14 +1593,6 @@ void process_mouse_info()
                 handled = send_dock_mouse_message(MSG_LBUTTON, click_x, click_y);
                 if (!handled) xj380_launch_control_center(NULL, NULL);
                 handled = true;
-            }
-            else if (click_x > 132 && click_y > sht_img->scry - 24 - 63)
-            {
-                TDB_t tdb = find_dock_icon((click_x - 132) / 80);
-                if (tdb != NULL && tdb->windowls != NULL && sheet_contains(sht_img, tdb->windowls->w_sheet))
-                {
-                    handled = restore_and_focus_window(xwmii, sht_img, tdb->windowls);
-                }
             }
             else if (click_y < 24)
             {

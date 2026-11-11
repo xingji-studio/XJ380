@@ -831,6 +831,11 @@ int do_xapi_RefreshWindow(uint64_t handle)
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
     if (sheet == NULL) return false;
+    // The user Dock paints the background in this shared overlay. Repaint its
+    // kernel-managed icons/popup after a full clear or a bottom-bar update.
+    if (WindowHandle->WindowNodePtr && WindowHandle->WindowNodePtr->type == XWIN_DOCK &&
+        (!WindowHandle->dirty || (int64_t)WindowHandle->dirty_y2 > (int64_t)sht_img->scry - 87))
+        flush_task_dock();
     if (WindowHandle->is_paint_surface)
         return window_paint_refresh(WindowHandle, WindowHandle->dirty ? WindowHandle->dirty_x1 : 0,
                                     WindowHandle->dirty ? WindowHandle->dirty_y1 : 0,
@@ -866,6 +871,9 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
     if (sheet == NULL) return false;
+    if (WindowHandle->WindowNodePtr && WindowHandle->WindowNodePtr->type == XWIN_DOCK &&
+        (int64_t)y2 > (int64_t)sht_img->scry - 87)
+        flush_task_dock();
     if (window_paint_refresh(WindowHandle, x1, y1, x2, y2)) return true;
     int            bx           = getBX(sht_img, sheet) + x1;
     int            by           = getBY(sht_img, sheet) + y1;

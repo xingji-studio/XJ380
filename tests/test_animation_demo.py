@@ -40,6 +40,10 @@ struct WINDOW_HANDLE {
     bool is_paint_surface = false;
 };
 constexpr int XWIN_NORMAL = 0;
+constexpr int XWIN_DOCK = 1;
+struct TextControlGuard { TextControlGuard() {} ~TextControlGuard() {} };
+static unsigned dock_invalidations;
+static void flush_task_dock() { ++dock_invalidations; }
 constexpr int screen_width = 800, screen_height = 480;
 constexpr int sheet_width = 444, sheet_height = 237;
 constexpr uint32_t untouched = 0x12345678;
@@ -139,6 +143,16 @@ int main(int argc, char **argv)
             assert(last_x2 == sheet.bx + 12 + 320 && last_y2 == sheet.by + 27 + 132);
         }
     }
+    assert(dock_invalidations == 0);
+    window.type = XWIN_DOCK;
+    window_handle.dirty = false;
+    xapi_RefreshWindow(demo_window);
+    assert(dock_invalidations == 1);
+    info.scry = 240;
+    xapi_RefreshPartWindow(demo_window, 0, 0, 100, 24);
+    assert(dock_invalidations == 1); // Topbar-only refreshes leave task icons alone.
+    xapi_RefreshPartWindow(demo_window, 0, 160, 100, 200);
+    assert(dock_invalidations == 2);
 }
 """
         gui = "\n".join((

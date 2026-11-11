@@ -95,6 +95,7 @@ struct TASK_DOCK_BLOCK
     int         bmx;
     int         bmy;
     TDB_t       next;
+    uint64_t    dock_id; // Stable identity across layout snapshots and pointer captures.
 };
 
 

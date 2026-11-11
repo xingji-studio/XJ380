@@ -200,6 +200,7 @@ static bool graphics_dispatch_input()
         if (event.kind == GraphicsRawInputKind::Resync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
+            reset_task_dock_pointer();
             ime_reset_input();
             mouse_apply_input(event);
         }
