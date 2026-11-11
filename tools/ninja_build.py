@@ -216,11 +216,31 @@ def copy_app(root: Path, source: str, directory: str, executable: str | None = N
     cp(ROOT / "out" / source, destination / (executable or source))
 
 
+def copy_epf_rtld(root: Path) -> None:
+    mkdir(root / "system/lib/epf")
+    mkdir(root / "apps/epf-dynamic-demo")
+    cp(ROOT / "out/ld-epf-x86_64.epf", root / "system/lib/ld-epf-x86_64.epf")
+    cp(ROOT / "out/libepf-demo.eps", root / "system/lib/epf/libepf-demo.eps")
+    for name in ("libepf-runtime.eps", "libepf-tls.eps", "libepf-tls-ie.eps", "libepf-cxx-tls.eps"):
+        cp(ROOT / "out" / name, root / "system/lib/epf" / name)
+    cp(ROOT / "out/epf-tls-demo.epf", root / "apps/epf-dynamic-demo/epf-tls-demo.epf")
+    cp(ROOT / "out/epf-cxx-tls-demo.epf", root / "apps/epf-dynamic-demo/epf-cxx-tls-demo.epf")
+    mkdir(root / "system/include")
+    cp(provider_path("include/epf_runtime.h"), root / "system/include/epf_runtime.h")
+    cp(ROOT / "out/epf-dynamic-demo.epf", root / "apps/epf-dynamic-demo/epf-dynamic-demo.epf")
+    cp(provider_path("docs/EPF.md"), root / "apps/epf-dynamic-demo/README.md")
+
+
 def copy_native_rtld(root: Path) -> None:
     mkdir(root / "system/lib")
-    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1", "libxapi.so.1"):
+    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1", "libxapi.so.1",
+                 "libnative-runtime.so.1", "libnative-tls.so.1", "libnative-tls-ie.so.1", "libnative-cxx-tls.so.1"):
         cp(ROOT / "out" / name, root / "system/lib" / name)
     copy_app(root, "native-dynamic-demo.elf", "apps/native-dynamic-demo")
+    for name in ("native-tls-demo.elf", "native-cxx-tls-demo.elf"):
+        copy_app(root, name, "apps/native-dynamic-demo")
+    mkdir(root / "system/include")
+    cp(provider_path("include/native_runtime.h"), root / "system/include/native_runtime.h")
     cp(provider_path("docs/ELF_DYNAMIC_LINKING.md"), root / "apps/native-dynamic-demo/README.md")
     mkdir(root / "user")
     for name in ("rtld-demo.elf", "librtld-demo.so.1", "xapi-demo.elf", "libxapi-demo.so.1"):
@@ -231,6 +251,7 @@ def copy_native_rtld(root: Path) -> None:
 
 def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
+    copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
@@ -423,6 +444,7 @@ def installer_root_stage() -> None:
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
     copy_native_rtld(root)
+    copy_epf_rtld(root)
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])

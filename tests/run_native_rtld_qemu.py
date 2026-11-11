@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -33,6 +34,8 @@ def main():
     example.add_argument("--user-demo", action="store_true",
                          help="verify the product /user demo and its $ORIGIN library")
     example.add_argument("--shared-xapi", action="store_true", help="verify shared XAPI/libc and exit lifecycle")
+    example.add_argument("--tls", action="store_true", help="verify native ELF GD/IE/LE TLS and eight workers")
+    example.add_argument("--cxx-tls", action="store_true", help="verify native C++ thread_local construction/destruction")
     parser.add_argument("--no-epf", action="store_true", help="run the ELF milestone without the optional EPF regression")
     parser.add_argument("--trace-loader", action="store_true",
                         help="compile a diagnostic interpreter only in the clone")
@@ -47,20 +50,26 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="xj380-native-rtld-qemu-"))
     print("Native rtld QEMU workspace:", work, flush=True)
     interpreter = ROOT / "out/ld-xj380-x86_64.so.1"
-    program = ROOT / "out" / ("xapi-demo.elf" if arguments.shared_xapi else
+    child_report = ("NATIVE_CXX_TLS PASS threads=8 lazy=1 dtors=1 reverse=1 reentrant=1 private=1\n"
+                    "NATIVE_CXX_TLS FINI\n" if arguments.cxx_tls else
+                    "NATIVE_TLS PASS threads=8 gd=1 ie=1 le=1 init=1 zero=1 isolation=1\nNATIVE_TLS FINI\n"
+                    if arguments.tls else CHILD)
+    program = ROOT / "out" / ("native-cxx-tls-demo.elf" if arguments.cxx_tls else
+                               "native-tls-demo.elf" if arguments.tls else "xapi-demo.elf" if arguments.shared_xapi else
                                "rtld-demo.elf" if arguments.user_demo else "native-dynamic-demo.elf")
-    library = ROOT / "out" / ("libxapi-demo.so.1" if arguments.shared_xapi else
+    library = ROOT / "out" / ("libnative-cxx-tls.so.1" if arguments.cxx_tls else
+                               "libnative-tls.so.1" if arguments.tls else "libxapi-demo.so.1" if arguments.shared_xapi else
                                "librtld-demo.so.1" if arguments.user_demo else "libnative-demo.so.1")
     guest_directory = "user" if arguments.user_demo or arguments.shared_xapi else "apps/native-dynamic-demo"
     guest_program = f"::/{guest_directory}/{program.name}"
     guest_library = f"::/user/{library.name}" if guest_directory == "user" else f"::/system/lib/{library.name}"
     if arguments.trace_loader:
         objects = []
-        for name in ("rtld.c", "start.S", "abi_note.S"):
+        for name in ("rtld.c", "tls.c", "thread.S", "start.S", "abi_note.S"):
             obj = work / (name + ".o")
             run("clang", "-O2", "-g", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
                 "-fno-asynchronous-unwind-tables", "-mno-red-zone", "-fPIC", "-fvisibility=hidden",
-                "-DXJ380_RTLD_TRACE", "-I", ROOT / "OpenXJ380/include", "-c", ROOT / "OpenXJ380/user/rtld" / name,
+                "-DXJ380_RTLD_TRACE", "-DXJ380_NATIVE_ABI=3", "-I", ROOT / "OpenXJ380/include", "-c", ROOT / "OpenXJ380/user/rtld" / name,
                 "-o", obj)
             objects.append(obj)
         interpreter = work / "ld-xj380-x86_64.so.1"
@@ -70,6 +79,8 @@ def main():
         "-fno-exceptions", "-fno-rtti", "-fno-asynchronous-unwind-tables", "-mno-red-zone", "-nostdinc",
         "-I", ROOT / "user/xapi/include", "-I", ROOT / "include", "-c",
         *(["-DRTLD_USER_DEMO=1"] if arguments.user_demo else []),
+        *(["-DRTLD_TLS=1"] if arguments.tls else []),
+        *(["-DRTLD_CXX_TLS=1"] if arguments.cxx_tls else []),
         *(["-DRTLD_VERIFY_EPF=1"] if verify_epf else []),
         ROOT / "tests" / ("shared_xapi_runtime_probe.cpp" if arguments.shared_xapi else "native_rtld_runtime_probe.cpp"),
         "-o", work / "probe.o")
@@ -80,7 +91,7 @@ def main():
     elf = program.read_bytes()
     needed = b"libxapi.so.1\0" if arguments.shared_xapi else library.name.encode() + b"\0"
     assert needed in elf
-    missing = b"libgone.so.1\0" if arguments.shared_xapi else needed.replace(b"-demo", b"-gone")
+    missing = b"libgone.so.1\0" if arguments.shared_xapi else b"!" * (len(needed) - 1) + b"\0"
     (work / "missing.elf").write_bytes(elf.replace(needed, missing))
     bad = bytearray(elf)
     table = struct.unpack_from("<Q", bad, 32)[0]
@@ -109,6 +120,10 @@ def main():
         files.append((work / "probe.epf", "::/rtld-probe.epf"))
     if arguments.shared_xapi:
         files.append((ROOT / "out/libxapi.so.1", "::/system/lib/libxapi.so.1"))
+    if arguments.tls or arguments.cxx_tls:
+        files.append((ROOT / "out/libnative-runtime.so.1", "::/system/lib/libnative-runtime.so.1"))
+        if arguments.tls:
+            files.append((ROOT / "out/libnative-tls-ie.so.1", "::/system/lib/libnative-tls-ie.so.1"))
     files += [(module, "::/system/mod/" + module.name) for module in sorted((ROOT / "out").glob("*.sys"))]
     for source, destination in files:
         run("mcopy", "-o", "-i", volume, source, destination)
@@ -169,6 +184,8 @@ def main():
                         marker = None
                     if marker and marker.returncode == 0 and marker.stdout == expected_report.encode():
                         break
+                    if marker:
+                        assert b"RTLD_QEMU FAIL" not in marker.stdout, marker.stdout.decode(errors="replace")
                     if arguments.shared_xapi:
                         for tag in "abcde":
                             report = subprocess.run(["mtype", "-i", volume, "::/user/xapi-" + tag + ".txt"],
@@ -186,7 +203,7 @@ def main():
                 process.kill()
                 process.wait(timeout=5)
     reports = [("rtld-result.txt", expected_report)] + [
-        (guest_directory + "/rtld-" + tag + ".txt", CHILD) for tag in "abc"]
+        (guest_directory + "/rtld-" + tag + ".txt", child_report) for tag in "abc"]
     if arguments.shared_xapi:
         reports = [("rtld-result.txt", expected_report)] + [("user/xapi-" + tag + ".txt", "") for tag in "abcde"]
     private_pids = []
@@ -217,9 +234,20 @@ def main():
     result = {"result": "PASS", "concurrent_processes": 2, "native_exec": True, "empty_argv": True,
               "missing_library_exit": 127,
               "static_elf": True, "epf": verify_epf, "failed_exec_preserves_image": True,
-              "relocations": ["RELATIVE", "64", "GLOB_DAT", "JUMP_SLOT"],
               "constructors_and_finalizers": True, "serial": str(serial), "source_image_unchanged": True}
     result.update({"program": guest_program[2:], "origin_library": guest_directory == "user"})
+    if not arguments.shared_xapi:
+        inspected = [program, library, interpreter]
+        if arguments.tls or arguments.cxx_tls:
+            inspected.append(ROOT / "out/libnative-runtime.so.1")
+        if arguments.tls:
+            inspected.append(ROOT / "out/libnative-tls-ie.so.1")
+        metadata = subprocess.check_output(["readelf", "-rW", *map(str, inspected)], text=True)
+        result["relocations"] = sorted(set(re.findall(r"\bR_X86_64_([A-Z0-9_]+)\b", metadata)))
+        if arguments.tls:
+            assert {"DTPMOD64", "DTPOFF64", "TPOFF64"} <= set(result["relocations"]), metadata
+    if arguments.tls or arguments.cxx_tls:
+        result.update({"tls": True, "worker_threads_per_process": 8, "cxx_thread_local": arguments.cxx_tls})
     if arguments.shared_xapi:
         assert len(set(private_pids)) == 5, private_pids
         result.update({"shared_xapi": True, "runtime": "/system/lib/libxapi.so.1", "file_roundtrip": True,
@@ -228,7 +256,6 @@ def main():
         # This coordinator tests static-to-dynamic exec directly; the optional
         # EPF/static-ELF launch regressions belong to the original probe mode.
         result.pop("static_elf")
-        result.pop("relocations")
     (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2), flush=True)
 

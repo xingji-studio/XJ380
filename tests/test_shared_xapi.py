@@ -32,9 +32,9 @@ class SharedXapiTests(unittest.TestCase):
         cls.link_flags = ["--hash-style=both", "--build-id=none", "--no-undefined", "-z", "max-page-size=0x1000",
                           "-z", "separate-code", "-z", "now", "-z", "relro", "-z", "noexecstack"]
         cls.objects = {}
-        for name in ("rtld.c", "abi_note.S", "start.S", "xapi_crt0.S", "xapi_runtime.c"):
+        for name in ("rtld.c", "tls.c", "thread.S", "abi_note.S", "start.S", "xapi_crt0.S", "xapi_runtime.c"):
             obj = cls.work / (name + ".o")
-            if name == "rtld.c":
+            if name in ("rtld.c", "tls.c"):
                 command = cls.cc + ["-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fPIC",
                                     "-fvisibility=hidden", "-mno-red-zone", "-I", str(ROOT / "OpenXJ380/include")]
             elif name.endswith(".S"):
@@ -45,7 +45,7 @@ class SharedXapiTests(unittest.TestCase):
             cls.objects[name] = obj
         cls.interpreter = cls.work / "ld-xj380.so.1"
         subprocess.run(["ld", *cls.link_flags, "-shared", "-Bsymbolic", "-e", "_start",
-                        *[str(cls.objects[name]) for name in ("rtld.c", "abi_note.S", "start.S")],
+                        *[str(cls.objects[name]) for name in ("rtld.c", "tls.c", "thread.S", "abi_note.S", "start.S")],
                         "-o", str(cls.interpreter)], check=True)
         sources = []
         for name in BUILD.PRODUCT_XAPI_SOURCES:

@@ -75,7 +75,12 @@ struct process_control_block
 };
 using pcb_t = process *;
 using xtttp_dtt = uint64_t;
-struct Context { uint64_t rflags, rip, rsp, cs, ss, es, ds, rdi; };
+struct Context
+{
+    uint64_t rflags, rip, rsp, cs, ss, es, ds, rdi, rsi, rdx, rax, rbx, rcx, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+};
+using X64_REGS = Context;
 struct thread_control_block
 {
     pcb_t parent_group;
@@ -86,7 +91,8 @@ struct thread_control_block
     uint64_t kernel_stack, syscall_stack, user_stack, user_stack_top, fs, fs_base, main, eevdf_slice;
     bool owns_user_stack;
     Context context0;
-    uint64_t fpu_context;
+    uint64_t fpu_context, actions[4], blocked, clear_child_tid;
+    page_directory_t *tid_directory;
     UserInfo *user_info;
     char *str_cwd, **argv;
     vfs_node_t cwd;
@@ -106,7 +112,11 @@ static thread_control_block creator{};
 static tcb_t current = &creator;
 static bool owner_referenced = true;
 static tcb_t get_current_task() { return current; }
-static bool scheduler_task_referenced(tcb_t task) { return task == &creator && owner_referenced; }
+static tcb_t active_task_reference;
+static bool scheduler_task_referenced(tcb_t task)
+{
+    return task == active_task_reference || (task == &creator && owner_referenced);
+}
 static bool scheduler_process_referenced(pcb_t process)
 { return owner_referenced && creator.parent_group == process; }
 static uint64_t scheduler_disable_depth() { return depth; }
@@ -189,12 +199,23 @@ static size_t add_task_preallocated(tcb_t task, lock_node *node)
 #define strdup checked_strdup
 #include "queue.inc"
 #include "registry.inc"
+static bool fail_tid_copy;
+static bool copy_to_user_pagedir(page_directory_t *, void *, const void *, size_t);
 #include "production.inc"
 #undef malloc
 #undef calloc
 #undef aligned_alloc
 #undef free
 #undef strdup
+static bool copy_to_user_pagedir(page_directory_t *directory, void *out, const void *in, size_t size)
+{
+    runtime();
+    assert(directory == initial.pagedir);
+    if (fail_tid_copy) return false;
+    std::memcpy(out, in, size);
+    return true;
+}
+
 static void consume_ready()
 {
     runtime();
@@ -259,6 +280,58 @@ static void test_threads_and_every_preparation_failure()
     task = static_cast<tcb_t>(ready_queue.head->data);
     assert(task->fs == 7 && task->fs_base == 0x12345 && !task->eevdf_slice && task->context0.rdi == 50);
     consume_ready();
+    // Clone uses the same preemptible allocation and publication transaction,
+    // but resumes its supplied stack with a distinct user FS base.
+    int parent_tid = -1, child_tid = -1;
+    ThreadCloneState clone{};
+    clone.registers.rcx = (uint64_t)entry;
+    clone.registers.r11 = 0x202;
+    clone.registers.rbx = 0xabc;
+    clone.flags = CLONE_SETTLS_FLAG | CLONE_PARENT_SETTID_FLAG | CLONE_CHILD_SETTID_FLAG |
+                  CLONE_CHILD_CLEARTID_FLAG;
+    clone.stack = 0x28000; clone.tls = 0x21000;
+    clone.parent_tid = &parent_tid; clone.child_tid = &child_tid;
+    size_t cloned = prepare_application_thread((void *)entry, nullptr, 0, (char *)"clone", &initial,
+                                                owned_cwd(), false, 0, &clone);
+    assert(int64_t(cloned) >= 0 && parent_tid == int(cloned) && child_tid == int(cloned));
+    task = static_cast<tcb_t>(ready_queue.head->data);
+    assert(task->fs == 0 && task->fs_base == clone.tls && !task->owns_user_stack);
+    assert(task->context0.rip == uint64_t(entry) && task->context0.rsp == clone.stack && task->context0.rbx == 0xabc);
+    assert(task->clear_child_tid == uint64_t(&child_tid) && task->tid_directory == initial.pagedir);
+    task->status = DEATH;
+    // A dead worker can still be retained by a CPU. Reaper publication of TID
+    // zero must wait, while keeping the live process and all its VMAs pinned.
+    active_task_reference = task;
+    reap_quiesced_thread_tids();
+    assert(child_tid == int(cloned) && task->clear_child_tid && !process_preparations);
+    active_task_reference = nullptr;
+    fail_allocation = allocation_index + 1;
+    reap_quiesced_thread_tids();
+    fail_allocation = 0;
+    assert(child_tid == int(cloned) && !process_preparations);
+    auto *held_pin = process_preparation_acquire(&initial);
+    assert(held_pin);
+    reap_quiesced_thread_tids();
+    assert(child_tid == int(cloned) && held_pin->depth == 1);
+    process_preparation_release(held_pin);
+    initial.fd_cleanup_state = 4;
+    reap_quiesced_thread_tids();
+    assert(child_tid == int(cloned) && !process_preparations);
+    initial.fd_cleanup_state = 0;
+    reap_quiesced_thread_tids();
+    assert(child_tid == 0 && !task->clear_child_tid && !task->tid_directory && !process_preparations);
+    consume_ready();
+    assert(live.size() == baseline);
+    fail_tid_copy = true;
+    assert(int64_t(prepare_application_thread((void *)entry, nullptr, 0, (char *)"clone-copy-fail", &initial,
+                                              owned_cwd(), false, 0, &clone)) == -EFAULT);
+    fail_tid_copy = false;
+    assert(live.size() == baseline && !ready_queue.head && !process_preparations);
+    scheduler_fail = true; parent_tid = child_tid = -1;
+    assert(int64_t(prepare_application_thread((void *)entry, nullptr, 0, (char *)"clone-publish-fail", &initial,
+                                              owned_cwd(), false, 0, &clone)) == -EAGAIN);
+    scheduler_fail = false;
+    assert(parent_tid == 0 && child_tid == 0 && live.size() == baseline && !process_preparations);
     // Another CPU may finish and reap the new task immediately at publication.
     after_unlock = [](spin_t *lock)
     {

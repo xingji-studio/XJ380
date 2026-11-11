@@ -1525,6 +1525,7 @@ def main() -> None:
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
         f"{provider_base}/tools/native_rtld.py",
+        f"{provider_base}/tools/epf_rtld.py",
         "user/calc/calc.rs",
         "user/busyterm.rs",
         "user/xjver/xjver.rs",
@@ -1542,7 +1543,7 @@ def main() -> None:
         "build.ninja",
         "regen",
         ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
-         f"{provider_base}/tools/native_rtld.py"],
+         f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1605,11 +1606,23 @@ def main() -> None:
     native_rtld_targets = rtld_module.emit(n, provider_base)
     native_rtld_targets += rtld_module.emit_debug_demo(n)
     native_rtld_targets += rtld_module.emit_xapi(n, provider_base, product=True)
+    epf_rtld_spec = importlib.util.spec_from_file_location("epf_rtld", ROOT / provider_base / "tools/epf_rtld.py")
+    epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)
+    epf_rtld_spec.loader.exec_module(epf_rtld_module)
+    epf_rtld_targets = epf_rtld_module.emit(n, provider_base)
     kmod_targets = kmods(n)
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
 
+    n.comment("EPF - explicit native companion outputs; normal all/image targets retain their ELF paths")
+    epf_converter = Path(provider_base) / "tools/elf_to_epf.py"
+    n.rule("elf_to_epf", f"python3 {epf_converter.as_posix()} $in --output $out", log_desc("GEN", "$out"))
+    for target in user_targets:
+        if target.suffix == ".elf":
+            n.build(target.with_suffix(".epf"), "elf_to_epf", target, implicit=[epf_converter])
+    phony(n, "epf", [Path("out/shell.epf")])
+
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
-    all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets +
+    all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets + epf_rtld_targets +
                 kmod_targets + stardust_targets)
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])

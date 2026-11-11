@@ -11,7 +11,13 @@ static volatile Word initialized = 0x123456789abcdef0ULL;
 #define RTLD_DEMO_PROGRAM "/user/rtld-demo.elf"
 #define RTLD_DEMO_RESULTS "/user/"
 #else
+#if defined(RTLD_CXX_TLS)
+#define RTLD_DEMO_PROGRAM "/apps/native-dynamic-demo/native-cxx-tls-demo.elf"
+#elif defined(RTLD_TLS)
+#define RTLD_DEMO_PROGRAM "/apps/native-dynamic-demo/native-tls-demo.elf"
+#else
 #define RTLD_DEMO_PROGRAM "/apps/native-dynamic-demo/native-dynamic-demo.elf"
+#endif
 #define RTLD_DEMO_RESULTS "/apps/native-dynamic-demo/"
 #endif
 
@@ -43,6 +49,17 @@ static bool equal(const char *a, const char *b)
 
 [[noreturn]] static void fail(const char *reason)
 {
+    long fd = call(SYS_OPEN, (Word)"/rtld-result.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0)
+    {
+        constexpr char prefix[] = "RTLD_QEMU FAIL ";
+        unsigned length = 0;
+        while (reason[length]) ++length;
+        call(SYS_WRITE, fd, (Word)prefix, sizeof(prefix) - 1);
+        call(SYS_WRITE, fd, (Word)reason, length);
+        call(SYS_FSYNC, fd);
+        call(SYS_CLOSE, fd);
+    }
     call(XAPI_OUTPUT_SERIAL, (Word)"RTLD_QEMU FAIL ");
     call(XAPI_OUTPUT_SERIAL, (Word)reason);
     call(XAPI_OUTPUT_SERIAL, (Word)"\n");
@@ -59,8 +76,14 @@ static long launch(const char *path, char **arguments)
 static void wait(long pid, bool failed = false)
 {
     int status = -1;
-    if (call(SYS_WAIT4, pid, (Word)&status, 0, 0) != pid || (failed ? status != 127 * 256 : status != 0))
-        fail(failed ? "missing library exit" : "child exit");
+    if (call(SYS_WAIT4, pid, (Word)&status, 0, 0) != pid) fail("waitpid");
+    if (failed ? status != 127 * 256 : status != 0)
+    {
+        char message[] = "child exit status=00000000";
+        for (unsigned i = 0; i < 8; ++i)
+            message[sizeof(message) - 2 - i] = "0123456789abcdef"[(unsigned(status) >> (i * 4)) & 15];
+        fail(message);
+    }
 }
 
 static void check_result(const char *path)
@@ -88,7 +111,15 @@ static void check_result(const char *path)
         !contains("RTLD_USER_DEMO PASS\nRTLD_USER_DEMO FINI\n") || contains("FAIL"))
         fail("user demo diagnostics");
 #else
+#if defined(RTLD_CXX_TLS)
+    constexpr char expected[] = "NATIVE_CXX_TLS PASS threads=8 lazy=1 dtors=1 reverse=1 reentrant=1 private=1\n"
+                                "NATIVE_CXX_TLS FINI\n";
+#elif defined(RTLD_TLS)
+    constexpr char expected[] =
+        "NATIVE_TLS PASS threads=8 gd=1 ie=1 le=1 init=1 zero=1 isolation=1\nNATIVE_TLS FINI\n";
+#else
     constexpr char expected[] = "RTLD_DEMO PASS initial=41 relocations=ok bss=ok private=ok\nRTLD_DEMO FINI\n";
+#endif
     char buffer[sizeof(expected)] = {};
     long fd = call(SYS_OPEN, (Word)path, O_RDONLY);
     if (fd < 0 || call(SYS_READ, fd, (Word)buffer, sizeof(buffer)) != sizeof(expected) - 1 ||

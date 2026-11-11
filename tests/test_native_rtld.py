@@ -50,9 +50,9 @@ class NativeRtldTests(unittest.TestCase):
         flags = ["-O2", "-g", "-std=c11", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
                  "-fno-asynchronous-unwind-tables", "-mno-red-zone", "-fPIC", "-Wall", "-Wextra", "-Werror",
                  "-I", str(ROOT / "OpenXJ380/include")]
-        for name in ("rtld.c", "start.S", "abi_note.S", "crt0.S", "demo.c", "demo_library.c"):
+        for name in ("rtld.c", "tls.c", "thread.S", "start.S", "abi_note.S", "crt0.S", "demo.c", "demo_library.c"):
             obj = cls.work / (name + ".o")
-            extra = ["-fvisibility=hidden"] if name == "rtld.c" else []
+            extra = ["-fvisibility=hidden"] if name in ("rtld.c", "tls.c") else []
             subprocess.run(["clang", *flags, *extra, "-c", str(SOURCE / name), "-o", str(obj)], check=True)
             objects[name] = obj
         cls.objects = objects
@@ -60,7 +60,7 @@ class NativeRtldTests(unittest.TestCase):
                           "-z", "now", "-z", "relro", "-z", "noexecstack"]
         cls.interpreter = cls.work / "ld-xj380.so.1"
         subprocess.run(["ld", *cls.link_flags, "--hash-style=both", "-shared", "-Bsymbolic", "-e", "_start",
-                        *[str(objects[name]) for name in ("rtld.c", "start.S", "abi_note.S")],
+                        *[str(objects[name]) for name in ("rtld.c", "tls.c", "thread.S", "start.S", "abi_note.S")],
                         "-o", str(cls.interpreter)], check=True)
 
     def setUp(self):
@@ -189,7 +189,7 @@ class NativeRtldTests(unittest.TestCase):
     def test_native_abi_version_is_checked(self):
         data = bytearray(self.library.read_bytes())
         offset = data.index(b"XJ380\0")
-        struct.pack_into("<I", data, offset + 8, 2)
+        struct.pack_into("<I", data, offset + 8, 4)
         self.library.write_bytes(data)
         self.assertIn(b"unsupported native ABI version", self.execute(127).stderr)
 

@@ -154,6 +154,7 @@ struct Fixture
         if (!target) return;
         assert(target == &process && process.status == WAIT && !scheduler_reference);
         ++collection_count;
+        queue_foreach(&threads, node) clear_child_tid_if_requested(static_cast<tcb_t>(node->data));
         descriptor_closes += 2;
         ++pagedir_frees;
         tcb_frees += threads.size;
@@ -169,7 +170,7 @@ struct Fixture
     void assert_collected(unsigned expected_threads)
     {
         assert(collection_count == 1 && descriptor_closes == 2 && pagedir_frees == 1 &&
-               tcb_frees == expected_threads && pcb_frees == 1);
+               tcb_frees == expected_threads && pcb_frees == 1 && clear_tids == expected_threads);
     }
 };
 int main()
@@ -179,7 +180,7 @@ int main()
         WINDOWLS window{&f.main, true};
         scheduler_reference = &f.process;
         assert(close_window_and_task(&manager, &sheets, &window));
-        assert(!window.present && f.main.window_count == 0 && deletions == 1 && clear_tids == 1);
+        assert(!window.present && f.main.window_count == 0 && deletions == 1 && clear_tids == 0);
         assert(f.main.status == DEATH && f.message.status == DEATH && f.process.status == DEATH);
         assert(f.process.parent_task == &f.kernel && f.parent_children.size == 0 && f.root_children.size == 1);
         assert(deferred_commits == 1 && spin_depth == 0 && window_gate_depth == 0);
@@ -218,9 +219,9 @@ int main()
         assert(f.main.status == START && f.main.window_count == 1 && clear_tids == 0);
         f.collect(); f.assert_no_collection();
         assert(close_window_and_task(&manager, &sheets, &second));
-        assert(f.process.status == DEATH && clear_tids == 1);
+        assert(f.process.status == DEATH && clear_tids == 0);
         assert(!close_window_and_task(&manager, &sheets, &second));
-        assert(deletions == 2 && clear_tids == 1);
+        assert(deletions == 2 && clear_tids == 0);
         f.collect(); f.assert_collected(2);
     }
     {
