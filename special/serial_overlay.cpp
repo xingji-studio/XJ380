@@ -36,6 +36,8 @@ static size_t                   g_log_size = 0;
 static uint64_t                 g_generation = 0;
 static uint64_t                 g_rendered_generation = ~(uint64_t)0;
 static bool                     g_rendering = false;
+static bool                     g_visible = true;
+static unsigned                 g_toggle_pending = 0;
 
 static bool overlay_enabled()
 {
@@ -201,6 +203,8 @@ extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
     spin_init(&g_overlay_lock);
     g_rendered_generation = ~(uint64_t)0;
     g_rendering = false;
+    g_visible = true;
+    __atomic_store_n(&g_toggle_pending, 0, __ATOMIC_RELAXED);
     // Boot may still have IRQs/scheduling disabled. The graphics worker paints
     // the retained log after its runtime service point becomes available.
 }
@@ -223,6 +227,42 @@ extern "C" void serial_overlay_redraw_part(int x1, int y1, int x2, int y2)
     spin_unlock(&g_overlay_lock);
 }
 
+extern "C" bool serial_overlay_request_toggle()
+{
+    if (!overlay_enabled()) return false;
+    // Preserve the parity of rapid presses without touching visibility or
+    // pixels in the keyboard interrupt. Only the graphics worker applies it.
+    __atomic_fetch_xor(&g_toggle_pending, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+extern "C" bool serial_overlay_service_visibility(SerialOverlayRect *restore)
+{
+    if (!overlay_enabled() || restore == nullptr || !are_interrupts_enabled() || !scheduler_is_enabled() ||
+        scheduler_disable_depth() != 0 || !__atomic_load_n(&g_toggle_pending, __ATOMIC_ACQUIRE))
+        return false;
+    if (permissions_modal_active()) return false;
+
+    OverlayBounds bounds{};
+    if (!overlay_bounds(&bounds)) return false;
+
+    spin_lock(&g_overlay_lock);
+    // Even an overlapping service call must let an in-flight frame finish
+    // before hiding it. Keep its request pending until the next worker pass.
+    if (g_rendering || !__atomic_exchange_n(&g_toggle_pending, 0, __ATOMIC_ACQ_REL))
+    {
+        spin_unlock(&g_overlay_lock);
+        return false;
+    }
+    g_visible = !g_visible;
+    bool hidden = !g_visible;
+    ++g_generation;
+    spin_unlock(&g_overlay_lock);
+
+    if (hidden) *restore = {bounds.x1, bounds.y1, bounds.x2, bounds.y2};
+    return hidden;
+}
+
 extern "C" void serial_overlay_show_now()
 {
     // Runtime service belongs to the graphics worker, outside serial/fmt,
@@ -236,7 +276,7 @@ extern "C" void serial_overlay_show_now()
     size_t count;
     uint64_t generation;
     spin_lock(&g_overlay_lock);
-    if (g_rendering || g_rendered_generation == g_generation)
+    if (!g_visible || g_rendering || g_rendered_generation == g_generation)
     {
         spin_unlock(&g_overlay_lock);
         return;

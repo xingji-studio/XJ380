@@ -16,6 +16,7 @@
 #include <mutex.h>
 #include <cpu/longm.h>
 #include <efi/fbc.h>
+#include <fbdev.h>
 #include <fs/vfs/vfs.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
@@ -105,6 +106,21 @@ void serial_show_screen_overlay_now()
     // Only this worker renders the overlay; a displayed trusted dialog also
     // suppresses it while its underlying permission request is being retired.
     if (graphics_permissions_active()) return;
+    SerialOverlayRect restore{};
+    if (serial_overlay_service_visibility(&restore))
+    {
+        // The diagnostic overlay only touches GOP, never the backing pages.
+        // Restore the active fbdev page, including a fullscreen application's
+        // page; otherwise ask the compositor to repaint the covered rectangle.
+        if (fbdev_ready())
+            fbdev_present_region((uint32_t)restore.x1, (uint32_t)restore.y1,
+                                 (uint32_t)restore.x2, (uint32_t)restore.y2);
+        else if (sht_img != NULL)
+        {
+            refresh_part_sheet(sht_img, restore.x1, restore.y1, restore.x2, restore.y2);
+            flush_sheet_damage_queue_now(sht_img);
+        }
+    }
     serial_overlay_show_now();
 }
 
@@ -533,6 +549,7 @@ static void graphics_worker(void *argument)
     {
         service_task_dock();
         flush_sheet_damage_queue_now(sht_img);
+        serial_show_screen_overlay_now();
         graphics_worker_poll_wait(false);
     }
     if (!graphics_window_present(desktop_path))
@@ -551,6 +568,7 @@ static void graphics_worker(void *argument)
         {
             service_task_dock();
             flush_sheet_damage_queue_now(sht_img);
+            serial_show_screen_overlay_now();
             graphics_worker_poll_wait(false);
         }
         if (graphics_window_present(dock_path)) break;

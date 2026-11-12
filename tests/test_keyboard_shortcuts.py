@@ -25,6 +25,14 @@ static bool permission_modal;
 static bool graphics_permissions_active() { return permission_modal; }
 static void *xwmii, *sht_img;
 static int launches, run_dialogs, desktops, launchers, screenshots, switches;
+static bool overlay_available = true;
+static unsigned overlay_requests;
+static bool serial_overlay_request_toggle()
+{
+    if (!overlay_available) return false;
+    ++overlay_requests;
+    return true;
+}
 static int xj380_launch_control_center(void *parent, char **argv)
 {
     assert(parent == nullptr && argv == nullptr);
@@ -49,10 +57,89 @@ static bool key(bool usb, uint8_t code, bool pressed, bool extended = false)
     return keyboard_handle_global_shortcut_key(shortcut, pressed);
 }
 
+static void check_overlay_shortcut(bool usb)
+{
+    uint8_t letter = usb ? KB_USB_L_USAGE : KB_PS2_L_MAKE_CODE;
+    unsigned before = overlay_requests;
+    // Ordinary L and incomplete combinations keep their normal down/up events.
+    for (unsigned modifiers = 0; modifiers < 3; ++modifiers)
+    {
+        kb_fifo.ctrl = (modifiers & 1) != 0;
+        kb_fifo.alt = (modifiers & 2) != 0;
+        assert(!key(usb, letter, true));
+        assert(!key(usb, letter, false));
+    }
+    kb_fifo.ctrl = kb_fifo.alt = false;
+    assert(!key(usb, letter, true));
+    kb_fifo.ctrl = kb_fifo.alt = true;
+    assert(!key(usb, letter, true)); // Adding modifiers to a held L is not a press.
+    assert(!key(usb, letter, false));
+    assert(overlay_requests == before);
+
+    assert(key(usb, letter, true));
+    for (unsigned i = 0; i < 20; ++i) assert(key(usb, letter, true));
+    assert(overlay_requests == before + 1);
+    // Releasing modifiers first must not leak L repeats or an orphan key-up.
+    kb_fifo.ctrl = kb_fifo.alt = false;
+    assert(key(usb, letter, true));
+    assert(key(usb, letter, false));
+    assert(!key(usb, letter, true));
+    assert(!key(usb, letter, false));
+    assert(overlay_requests == before + 1);
+
+    kb_fifo.ctrl = kb_fifo.alt = true;
+    for (bool *extra : {&kb_fifo.shift, &kb_fifo.win})
+    {
+        *extra = true;
+        assert(!key(usb, letter, true));
+        assert(!key(usb, letter, false));
+        *extra = false;
+    }
+    assert(overlay_requests == before + 1);
+
+    // Separate presses remain separate requests even before the worker polls.
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        assert(key(usb, letter, true));
+        assert(key(usb, letter, false));
+    }
+    assert(overlay_requests == before + 3);
+
+    overlay_available = false;
+    assert(!key(usb, letter, true));
+    assert(!key(usb, letter, true));
+    assert(!key(usb, letter, false));
+    assert(overlay_requests == before + 3);
+    overlay_available = true;
+
+    // The diagnostic switch is also available on the login/installer surface.
+    session_ready = false;
+    user.user_type = XUT_Root;
+    assert(key(usb, letter, true));
+    assert(key(usb, letter, false));
+    session_ready = true;
+    user.user_type = XUT_User;
+    assert(overlay_requests == before + 4);
+
+    permission_modal = true;
+    assert(key(usb, letter, true));
+    assert(overlay_requests == before + 4);
+    permission_modal = false;
+    kb_fifo.ctrl = kb_fifo.alt = true;
+    assert(key(usb, letter, true)); // Held across the dialog: consume, never replay.
+    assert(key(usb, letter, false));
+    assert(overlay_requests == before + 4);
+    assert(key(usb, letter, true));
+    assert(key(usb, letter, false));
+    assert(overlay_requests == before + 5);
+    kb_fifo.ctrl = kb_fifo.alt = false;
+}
+
 int main()
 {
     for (bool usb : {false, true})
     {
+        check_overlay_shortcut(usb);
         uint8_t left = usb ? KB_USB_LEFT_GUI_USAGE : KB_PS2_LEFT_WIN_MAKE_CODE;
         uint8_t right = usb ? KB_USB_RIGHT_GUI_USAGE : KB_PS2_RIGHT_WIN_MAKE_CODE;
         auto win = [&](uint8_t code, bool pressed) { assert(key(usb, code, pressed, true)); };

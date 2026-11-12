@@ -22,6 +22,7 @@ class SerialOverlayTests(unittest.TestCase):
     def test_rendering_is_preemptible_and_concurrent_damage_survives(self):
         source = (ROOT / "special/serial_overlay.cpp").read_text()
         production = source[source.index("namespace\n{"):]
+        rectangle = function((ROOT / "include/serial_overlay.h").read_text(), "struct SerialOverlayRect") + ";\n"
         wrapper = function((ROOT / "kmod/graphics/graphics.cpp").read_text(),
                            "void serial_show_screen_overlay_now()")
         harness = r'''
@@ -113,15 +114,74 @@ struct FrameBufferConfig
 };
 using std::strlen;
 #define memcpy checked_memcpy
-''' + production + "\n" + wrapper + r'''
+''' + rectangle + production + r'''
 #undef memcpy
+static bool backing_ready = true;
+static unsigned backing_restores, composite_restores, composite_flushes;
+static std::array<uint8_t, 640 * 480 * 4> background{};
+static SerialOverlayRect restored_bounds;
+static void *sht_img = reinterpret_cast<void *>(1);
+static void restore_pixels(int x1, int y1, int x2, int y2)
+{
+    assert(!spin_depth && irq_enabled && !preemption_depth && scheduling_ready);
+    assert(!fmt_held && !serial_held);
+    assert(0 <= x1 && x1 < x2 && x2 <= 640 && 0 <= y1 && y1 < y2 && y2 <= 480);
+    restored_bounds = {x1, y1, x2, y2};
+    for (int y = y1; y < y2; ++y)
+        std::memcpy(video.data() + (y * 640 + x1) * 4, background.data() + (y * 640 + x1) * 4,
+                    (size_t)(x2 - x1) * 4);
+}
+static bool fbdev_ready() { return backing_ready; }
+static void fbdev_present_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+    ++backing_restores;
+    restore_pixels(x1, y1, x2, y2);
+    serial_overlay_redraw_part(x1, y1, x2, y2);
+}
+static void refresh_part_sheet(void *sheet, int x1, int y1, int x2, int y2)
+{
+    assert(sheet == sht_img);
+    ++composite_restores;
+    restored_bounds = {x1, y1, x2, y2};
+}
+static void flush_sheet_damage_queue_now(void *sheet)
+{
+    assert(sheet == sht_img && composite_restores > composite_flushes);
+    ++composite_flushes;
+    restore_pixels(restored_bounds.x1, restored_bounds.y1, restored_bounds.x2, restored_bounds.y2);
+}
+static void check_restored()
+{
+    OverlayBounds bounds{};
+    assert(overlay_bounds(&bounds));
+    assert(restored_bounds.x1 == bounds.x1 && restored_bounds.y1 == bounds.y1 &&
+           restored_bounds.x2 == bounds.x2 && restored_bounds.y2 == bounds.y2);
+    assert(video == background); // Includes the border and unchanged pixels outside the overlay.
+}
+''' + wrapper + r'''
 int main()
 {
     FrameBufferConfig framebuffer{{}, 640, 640, 480, PixelFormat::kRGBR};
     std::memset(font_bytes, 0xff, sizeof(font_bytes));
+    background.fill(0x53);
+    video = background;
     irq_enabled = false;
     scheduling_ready = false;
     serial_overlay_init(framebuffer);
+    if (!overlay_enabled())
+    {
+        assert(!serial_overlay_request_toggle());
+        serial_output_observer("disabled diagnostics\n");
+        serial_overlay_redraw();
+        serial_overlay_redraw_part(0, 0, 640, 480);
+        serial_show_screen_overlay_now();
+        irq_enabled = scheduling_ready = true;
+        serial_show_screen_overlay_now();
+        assert(!pixel_writes && !backing_restores && !composite_restores && !g_log_size && !g_toggle_pending);
+        assert(video == background);
+        std::puts("Disabled serial overlay neither captures nor consumes toggle requests PASS");
+        return 0;
+    }
     fmt_held = serial_held = true;
     serial_output_observer("boot retained\n");
     serial_output_observer(nullptr);
@@ -212,19 +272,109 @@ int main()
     assert(std::memcmp(g_log + kOverlayLogBytes - 4, "TAIL", 4) == 0);
     serial_show_screen_overlay_now();
     assert(g_rendered_generation == g_generation && spin_depth == 0 && irq_enabled);
-    std::puts("Real overlay pixels are IRQ-enabled/lock-free; serial append and concurrent dirty state PASS");
+
+    clean = pixel_writes;
+    irq_enabled = false; fmt_held = serial_held = true;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending && pixel_writes == clean && !backing_restores);
+    fmt_held = serial_held = false; irq_enabled = true;
+    preemption_depth = 1;
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending && !backing_restores);
+    preemption_depth = 0; scheduling_ready = false;
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending);
+    scheduling_ready = true; displayed = true;
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending);
+    displayed = false; modal = true;
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending);
+    modal = false;
+    serial_show_screen_overlay_now();
+    assert(!g_visible && !g_toggle_pending && backing_restores == 1 && pixel_writes == clean);
+    check_restored(); // Hiding needs no mouse movement or application redraw to erase the overlay.
+
+    irq_enabled = false; fmt_held = true;
+    const char hidden[] = "HIDDEN-LATEST\n";
+    serial_output_observer(hidden);
+    serial_overlay_redraw_part(0, 0, 640, 480);
+    serial_overlay_redraw();
+    assert(g_log_size == kOverlayLogBytes && std::memcmp(g_log, hidden, sizeof(hidden) - 1) == 0);
+    fmt_held = false; irq_enabled = true;
+    serial_show_screen_overlay_now();
+    assert(pixel_writes == clean && g_rendered_generation != g_generation);
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(g_visible && pixel_writes > clean && g_rendered_generation == g_generation && backing_restores == 1);
+
+    // Even rapid presses cancel; an odd number still performs one transition.
+    clean = pixel_writes;
+    assert(serial_overlay_request_toggle() && serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(g_visible && pixel_writes == clean && backing_restores == 1);
+    assert(serial_overlay_request_toggle() && serial_overlay_request_toggle() && serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(!g_visible && pixel_writes == clean && backing_restores == 2);
+    check_restored();
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now(); // Force a new frame even without a new serial record.
+    assert(g_visible && pixel_writes > clean && g_rendered_generation == g_generation);
+
+    backing_ready = false;
+    clean = pixel_writes;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(!g_visible && pixel_writes == clean && backing_restores == 2 &&
+           composite_restores == 1 && composite_flushes == 1);
+    check_restored();
+    backing_ready = true;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+
+    // A toggle arriving while a frame is in flight stays pending until its
+    // pixels finish; restoration cannot race that frame and leave a ghost.
+    serial_output_observer("in-flight visibility change\n");
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex);
+        render_paused = continue_render = false;
+    }
+    pause_first_pixel = true;
+    std::thread toggled_renderer([] { serial_show_screen_overlay_now(); });
+    {
+        std::unique_lock<std::mutex> lock(pause_mutex);
+        pause_condition.wait(lock, [] { return render_paused; });
+    }
+    clean = pixel_writes;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(g_visible && g_toggle_pending && pixel_writes == clean && backing_restores == 2);
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex);
+        continue_render = true;
+    }
+    pause_condition.notify_all();
+    toggled_renderer.join();
+    serial_show_screen_overlay_now();
+    assert(!g_visible && !g_toggle_pending && backing_restores == 3);
+    check_restored();
+    std::puts("Overlay visibility, retained logs, restoration, IRQ scopes and concurrent damage PASS");
 }
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-serial-overlay-") as temporary:
             work = Path(temporary)
-            (work / "overlay.cpp").write_text(harness)
-            binary = work / "overlay"
-            subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                            "-pthread", "-fno-pie", "-no-pie", "-fsanitize=address,undefined",
-                            "-fno-omit-frame-pointer", str(work / "overlay.cpp"), "-o", str(binary)], check=True)
-            subprocess.run([str(binary)], check=True, timeout=15,
-                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
-                                "UBSAN_OPTIONS": "halt_on_error=1"})
+            for enabled in (1, 0):
+                with self.subTest(enabled=enabled):
+                    (work / "overlay.cpp").write_text(harness.replace(
+                        "#define DEVELOP_MODE_SERIAL_OUTPUT 1", f"#define DEVELOP_MODE_SERIAL_OUTPUT {enabled}"))
+                    binary = work / "overlay"
+                    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                                    "-pthread", "-fno-pie", "-no-pie", "-fsanitize=address,undefined",
+                                    "-fno-omit-frame-pointer", str(work / "overlay.cpp"), "-o", str(binary)], check=True)
+                    subprocess.run([str(binary)], check=True, timeout=15,
+                                   env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+                                        "UBSAN_OPTIONS": "halt_on_error=1"})
 
 
 if __name__ == "__main__":
