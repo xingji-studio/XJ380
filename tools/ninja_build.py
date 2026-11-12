@@ -285,6 +285,7 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
@@ -487,13 +488,21 @@ def qemu_cmd() -> str:
             f"-drive if=none,id=harddisk,file={image},index=0,format=raw "
             "-device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=harddisk,bootindex=0"
         )
+    audio_device = env("AUDIO_DEVICE", "hda").lower()
+    if audio_device == "hda":
+        audio = f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+    elif audio_device in ("sb16", "ac97"):
+        model = "sb16" if audio_device == "sb16" else "AC97"
+        audio = f"-device {model},audiodev=snd0 "
+    else:
+        raise ValueError("AUDIO_DEVICE must be hda, sb16 or ac97")
     return (
         f"{sudo_cmd}qemu-system-x86_64 --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
         f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
         f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
-        f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+        f"{audio}"
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
     )

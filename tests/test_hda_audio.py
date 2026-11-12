@@ -19,6 +19,50 @@ def function(source, marker):
 
 
 class HdaAudioTests(unittest.TestCase):
+    def test_unused_pins_and_connection_bounds(self):
+        source = (ROOT / "OpenXJ380/driver/hda/hda.cpp").read_text()
+        program = r'''
+#include <cassert>
+#include <cstdint>
+static uint32_t capabilities = 0x10, config, connections = 1, list = 2;
+static unsigned reads;
+static void write_serial_fmt(const char *, ...) {}
+static uint32_t hda_verb(uint32_t, uint32_t node, uint32_t verb, uint32_t parameter)
+{
+    assert(node != 0);
+    if (verb == 0xf02) { ++reads; return list; }
+    if (verb == 0xf1c) return config;
+    assert(verb == 0xf00);
+    return parameter == 0x0c ? capabilities : connections;
+}
+''' + function(source, "static bool hda_output_pin_usable(") + "\n" + function(
+            source, "uint16_t hda_get_connection_list_entry(") + r'''
+int main()
+{
+    assert(hda_output_pin_usable(0, 20));
+    connections = 0; // VMware exposes unused pins with default config zero.
+    assert(!hda_output_pin_usable(0, 31));
+    assert(hda_get_connection_list_entry(0, 31, 0) == 0 && !reads);
+    connections = 1; config = 1U << 30;
+    assert(!hda_output_pin_usable(0, 20)); // Explicitly disconnected jack.
+    config = 0; capabilities = 1U << 5;
+    assert(!hda_output_pin_usable(0, 24)); // Input-only pin.
+    capabilities = 0xffffffff;
+    assert(!hda_output_pin_usable(0, 20));
+    capabilities = 0x10; connections = 1;
+    assert(hda_get_connection_list_entry(0, 20, 0) == 2 && reads == 1);
+    assert(hda_get_connection_list_entry(0, 20, 1) == 0 && reads == 1);
+    connections = 0x82; list = 0x00030002;
+    assert(hda_get_connection_list_entry(0, 20, 1) == 3);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="xj380-hda-pins-") as directory:
+            work = Path(directory)
+            (work / "pins.cpp").write_text(program)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(work / "pins.cpp"),
+                            "-o", str(work / "pins")], check=True)
+            subprocess.run([str(work / "pins")], check=True)
+
     def test_idle_fault_restart_and_dma_lifetime(self):
         source = (ROOT / "OpenXJ380/driver/hda/hda.cpp").read_text()
         fields = source[source.index("static spin_t audio_dma_lock"):source.index("static constexpr uint32_t HDA_WAIT_STEP_US")]
@@ -118,6 +162,20 @@ int main()
     int16_t pcm[HDA_BUF_SIZE / 2];
     for (auto &sample : pcm) sample = 777;
     assert(hda_audio_refill(1, pcm) == 0 && audio_ready[0]);
+    hda_audio_stop();
+    assert(hda_audio_start() == 0);
+    for (unsigned i = 1; i <= HDA_AUDIO_PERIODS; ++i)
+    {
+        clock_ns += 22000000ULL;
+        position = HDA_BUF_SIZE * i; // Last snapshot is CBL, as VMware reports.
+        status = 4;
+        assert(hda_audio_progress(&completed) == 0 && completed == i);
+        assert(hda_audio_refill(i, pcm) == 0);
+    }
+    clock_ns += 1000000ULL; position = 0; status = 4;
+    assert(hda_audio_progress(&completed) == 0 && completed == HDA_AUDIO_PERIODS);
+    clock_ns += 1000000ULL; position = sizeof(dma) + 4;
+    assert(hda_audio_progress(&completed) == -EIO); // Still reject invalid positions.
     hda_audio_stop();
     assert(!audio_running && !control && hda_audio_progress(&completed) == -EIO);
     assert(hda_audio_refill(1, pcm) == -EIO);

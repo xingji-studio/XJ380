@@ -1,5 +1,5 @@
 #include <audio.h>
-#include <hda/hda.h>
+#include <audio_backend.h>
 #include <syscall/xapi_user.h>
 #include <syscall/signal.h>
 #include <user/user.h>
@@ -35,13 +35,14 @@ struct Pair
 };
 static spin_t lock = SPIN_INIT;
 static Stream streams[XAUDIO_MAX_STREAMS];
-static Receipt receipts[HDA_AUDIO_PERIODS][XAUDIO_MAX_STREAMS];
+static Receipt receipts[AUDIO_OUTPUT_PERIODS][XAUDIO_MAX_STREAMS];
 static uint64_t next_id;
 static uint32_t master_volume = XAUDIO_VOLUME_ONE, master_muted;
 static int backend_state = -EAGAIN;
 static int64_t mixed[audio_pcm::period * 2];
 static int16_t output[audio_pcm::period * 2];
 static uint64_t render_underruns;
+static uint32_t output_rate = 48000;
 
 static State *find(pcb_t owner, uint64_t id)
 {
@@ -79,7 +80,7 @@ static void fail_streams()
 
 static void fail_backend()
 {
-    hda_audio_abort();
+    audio_backend()->abort();
     // A lost DMA deadline invalidates these handles, not the device for the
     // rest of the boot. A new stream can start a fresh, zero-filled DMA ring.
     fail_streams();
@@ -113,14 +114,17 @@ static void render(unsigned slot)
                     pairs[n] = {stream.pcm[current], stream.pcm[current + 1],
                                 stream.pcm[next], stream.pcm[next + 1], s.phase};
                     s.phase += s.rate;
-                    if (s.phase >= audio_pcm::rate)
+                    while (s.phase >= output_rate && s.count)
                     {
-                        s.phase -= audio_pcm::rate;
+                        s.phase -= output_rate;
                         s.head = (s.head + 1) % s.capacity;
                         --s.count;
                         ++s.inflight;
                         ++receipt.frames;
                     }
+                    // An underrun has no further source frame to skip. Keep
+                    // interpolation fractional when new PCM is queued later.
+                    if (!s.count && s.phase >= output_rate) s.phase %= output_rate;
                 }
                 if (!s.count && n < 64 && s.state == XAUDIO_RUNNING && !underrun)
                 {
@@ -135,8 +139,9 @@ static void render(unsigned slot)
             {
                 const Pair &p = pairs[j];
                 unsigned offset = (base + j) * 2;
-                mixed[offset] += (int64_t)audio_pcm::interpolate(p.left, p.next_left, p.phase) * gain / 65536;
-                mixed[offset + 1] += (int64_t)audio_pcm::interpolate(p.right, p.next_right, p.phase) * gain / 65536;
+                mixed[offset] += (int64_t)audio_pcm::interpolate(p.left, p.next_left, p.phase, output_rate) * gain / 65536;
+                mixed[offset + 1] +=
+                    (int64_t)audio_pcm::interpolate(p.right, p.next_right, p.phase, output_rate) * gain / 65536;
             }
         }
         if (underrun) ++render_underruns;
@@ -205,7 +210,7 @@ static void service_backend(Backend &backend)
         {
             // Every live receipt has retired. Stop before an idle GUI, file
             // picker or permission dialog can turn silence into a DMA fault.
-            hda_audio_stop();
+            audio_backend()->stop();
             // Log only after playback has drained, outside all IRQ/spin locks.
             // This exposes scheduler latency without adding per-period I/O.
             write_serial_fmt("audio: playback drained periods=%llu max_service_gap_ns=%llu "
@@ -213,7 +218,7 @@ static void service_backend(Backend &backend)
                              (unsigned long long)backend.completed,
                              (unsigned long long)backend.max_service_gap,
                              (unsigned long long)render_underruns,
-                             (unsigned long long)hda_audio_interrupt_count());
+                             (unsigned long long)audio_backend()->interrupt_count());
             backend = {};
         }
         return;
@@ -222,10 +227,14 @@ static void service_backend(Backend &backend)
     {
         memset(receipts, 0, sizeof(receipts));
         render_underruns = 0;
-        int result = hda_audio_start();
+        // Serial I/O may stall on a virtual UART. Describe the session while
+        // DMA is still stopped, so logging cannot consume its first ring.
+        write_serial_fmt("audio: starting shared %s (%u Hz, %u x %u frames)\n", audio_backend()->name,
+                         output_rate, AUDIO_OUTPUT_PERIODS, AUDIO_OUTPUT_FRAMES);
+        int result = audio_backend()->start();
         if (result)
         {
-            write_serial_fmt("audio: HDA start failed: %d\n", result);
+            write_serial_fmt("audio: output start failed: %d\n", result);
             // A busy device still belongs to its previous user. The driver
             // handles its own failed initialization; do not abort unowned DMA.
             fail_streams();
@@ -233,13 +242,12 @@ static void service_backend(Backend &backend)
         }
         uint64_t started = nanoTime();
         backend = {true, 0, started, started, 0};
-        write_serial_string("audio: shared HDA output started (48000 Hz, 8 x 1024 frames)\n");
     }
     uint64_t now = 0;
-    int progress = hda_audio_progress(&now);
+    int progress = audio_backend()->progress(&now);
     uint64_t observed = nanoTime();
     uint64_t elapsed = observed - backend.last_progress;
-    if (progress < 0 || now >= backend.completed + HDA_AUDIO_PERIODS)
+    if (progress < 0 || now >= backend.completed + AUDIO_OUTPUT_PERIODS)
     {
         tcb_t task = get_current_task();
         PROCESSOR_INFO *cpu = get_current_cpu();
@@ -262,10 +270,10 @@ static void service_backend(Backend &backend)
     }
     while (now != backend.completed)
     {
-        unsigned slot = backend.completed % HDA_AUDIO_PERIODS;
+        unsigned slot = backend.completed % AUDIO_OUTPUT_PERIODS;
         complete(slot);
         render(slot);
-        if (hda_audio_refill(backend.completed + 1, output) < 0)
+        if (audio_backend()->refill(backend.completed + 1, output) < 0)
         {
             write_serial_string("audio: DMA refill deadline missed\n");
             fail_backend();
@@ -280,7 +288,7 @@ static void service_backend(Backend &backend)
 static void worker(void *)
 {
     Backend backend = {};
-    hda_audio_set_worker(get_current_task());
+    audio_backend()->set_worker(get_current_task());
     // Open may allocate a software stream without starting hardware. DMA is
     // needed only for queued playback or receipts still in flight.
     __atomic_store_n(&backend_state, 0, __ATOMIC_RELEASE);
@@ -314,7 +322,7 @@ static int open_stream(pcb_t owner, const XAudioDesc &d, uint64_t *id)
     int result;
     while ((result = __atomic_load_n(&backend_state, __ATOMIC_ACQUIRE)) == -EAGAIN)
     {
-        if (!hda_audio_available()) return -ENODEV;
+        if (!audio_backend()) return -ENODEV;
         int error = wait_step(start, 5000);
         if (error) return error;
     }
@@ -346,7 +354,8 @@ static int open_stream(pcb_t owner, const XAudioDesc &d, uint64_t *id)
 
 void audio_init()
 {
-    if (!hda_audio_available())
+    if (audio_backend()) output_rate = audio_backend()->rate;
+    if (!audio_backend())
     {
         __atomic_store_n(&backend_state, -ENODEV, __ATOMIC_RELEASE);
         return;
@@ -376,7 +385,7 @@ XAudioResult audio_syscall(uint64_t operation, uint64_t a, uint64_t b, uint64_t 
     if (!owner || !directory) return -EFAULT;
     if (operation == XAUDIO_OP_ENUM)
     {
-        if (!hda_audio_available()) return 0;
+        if (!audio_backend()) return 0;
         uint64_t id = 1;
         if (!a && !b) return 1;
         if (!b) return -ENOSPC;
@@ -384,7 +393,7 @@ XAudioResult audio_syscall(uint64_t operation, uint64_t a, uint64_t b, uint64_t 
     }
     if (operation == XAUDIO_OP_DEVICE)
     {
-        if (a > 1 || !hda_audio_available()) return -ENODEV;
+        if (a > 1 || !audio_backend()) return -ENODEV;
         XAudioDeviceInfo info = {};
         uint32_t header[2];
         if (!copy_from_user_pagedir(directory, header, (void *)b, sizeof(header))) return -EFAULT;
@@ -394,15 +403,15 @@ XAudioResult audio_syscall(uint64_t operation, uint64_t a, uint64_t b, uint64_t 
         info.device = 1;
         info.directions = XAUDIO_PLAYBACK;
         info.format = XAUDIO_S16_LE;
-        info.native_rate = 48000;
+        info.native_rate = output_rate;
         info.native_channels = 2;
         info.period_frames = 1024;
-        info.hardware_buffer_frames = 1024 * HDA_AUDIO_PERIODS;
+        info.hardware_buffer_frames = 1024 * AUDIO_OUTPUT_PERIODS;
         info.max_streams = XAUDIO_MAX_STREAMS;
         info.max_buffer_frames = XAUDIO_MAX_BUFFER_FRAMES;
         info.rate_count = 8;
         memcpy(info.rates, audio_pcm::rates, sizeof(info.rates));
-        strcpy(info.name, "Intel HDA shared output");
+        strncpy(info.name, audio_backend()->name, sizeof(info.name) - 1);
         return copy_to_user_pagedir(directory, (void *)b, &info, sizeof(info)) ? 0 : -EFAULT;
     }
     if (operation == XAUDIO_OP_GET_SETTINGS || operation == XAUDIO_OP_SET_SETTINGS)
@@ -412,7 +421,7 @@ XAudioResult audio_syscall(uint64_t operation, uint64_t a, uint64_t b, uint64_t 
         uint64_t address = write ? a : b;
         if (!copy_from_user_pagedir(directory, &settings, (void *)address, sizeof(settings))) return -EFAULT;
         if (settings.size != sizeof(settings) || settings.version != XAUDIO_ABI_VERSION) return -EINVAL;
-        if ((write ? settings.device : a) > 1 || !hda_audio_available()) return -ENODEV;
+        if ((write ? settings.device : a) > 1 || !audio_backend()) return -ENODEV;
         if (write)
         {
             UserInfo *user = task_effective_user();
@@ -553,9 +562,11 @@ XAudioResult audio_syscall(uint64_t operation, uint64_t a, uint64_t b, uint64_t 
         status.dropped_frames = s->dropped;
         status.pending_frames = s->count + s->inflight;
         status.underrun_count = s->underruns;
-        status.latency_ns = (uint64_t)s->count * 1000000000ULL / s->rate + (uint64_t)HDA_AUDIO_PERIODS * 21333334ULL;
+        uint64_t hardware_ns =
+            ((uint64_t)AUDIO_OUTPUT_PERIODS * AUDIO_OUTPUT_FRAMES * 1000000000ULL + output_rate - 1) / output_rate;
+        status.latency_ns = (uint64_t)s->count * 1000000000ULL / s->rate + hardware_ns;
         status.timestamp_ns = nanoTime();
-        status.accuracy_ns = (uint64_t)HDA_AUDIO_PERIODS * 21333334ULL;
+        status.accuracy_ns = hardware_ns;
         status.position_flags = XAUDIO_POSITION_PERIOD;
         spin_unlock(&lock);
         return copy_to_user_pagedir(directory, (void *)b, &status, sizeof(status)) ? 0 : -EFAULT;

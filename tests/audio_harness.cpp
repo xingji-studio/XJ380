@@ -12,7 +12,7 @@ static Process owner{&directory}, outsider{&directory};
 static thread_local Task task{&owner};
 static PROCESSOR_INFO cpu;
 static std::atomic<uint64_t> clock_ns{1};
-static uint64_t progress_delay_ns;
+static uint64_t progress_delay_ns, startup_log_delay_ns;
 static char failure_log[1024];
 bool bad_copy;
 void (*copy_hook)();
@@ -25,6 +25,8 @@ PROCESSOR_INFO *get_current_cpu() { return &cpu; }
 void write_serial_fmt(const char *format, ...)
 {
     assert(!spin_depth);
+    if (std::strstr(format, "audio: starting shared") || std::strstr(format, "audio: shared"))
+        clock_ns += startup_log_delay_ns;
     if (std::strncmp(format, "audio: DMA progress stalled/lost", 31) != 0) return;
     va_list args;
     va_start(args, format);
@@ -145,6 +147,36 @@ int main()
         assert(query(id).events & XAUDIO_DRAINED);
         audio_process_exit(&owner);
     }
+    // SB16's 44.1k output must retire all 48k source frames, including a
+    // two-frame downsampling step and a short final DMA period.
+    output_rate = 44100;
+    for (auto rate : audio_pcm::rates)
+    {
+        auto id = open(rate, 1, 4096);
+        for (unsigned i = 0; i < 12; ++i)
+            assert(audio_syscall(XAUDIO_OP_WRITE, id, (uint64_t)pcm, 256, 0) == 256);
+        control(id, XAUDIO_DRAIN);
+        for (unsigned i = 0; i < 20 && query(id).state == XAUDIO_DRAINING; ++i)
+        {
+            render(i % AUDIO_OUTPUT_PERIODS);
+            complete(i % AUDIO_OUTPUT_PERIODS);
+        }
+        assert(query(id).played_frames == 3072 && query(id).pending_frames == 0);
+        assert(query(id).events & XAUDIO_DRAINED);
+        audio_process_exit(&owner);
+    }
+    auto starved = open(48000, 1);
+    control(starved, XAUDIO_START);
+    for (unsigned i = 0; i < 100; ++i)
+    {
+        assert(audio_syscall(XAUDIO_OP_WRITE, starved, (uint64_t)pcm, 1, 0) == 1);
+        render(0);
+        assert(find(&owner, starved)->phase < output_rate);
+        complete(0);
+    }
+    assert(query(starved).played_frames == 100);
+    audio_process_exit(&owner);
+    output_rate = 48000;
     XAudioDeviceSettings settings{sizeof(settings), 1, 32768, 0, 0, 0};
     test_user.user_type = XUT_Visitor;
     assert(audio_syscall(XAUDIO_OP_SET_SETTINGS, (uint64_t)&settings, 0, 0, 0) == -EACCES);
@@ -178,10 +210,13 @@ int main()
     service_backend(backend);
     assert(!dma_starts); // Queued but not started by the application.
     control(first, XAUDIO_DRAIN);
+    startup_log_delay_ns = 300000000; // A slow VMware UART must precede DMA.
     service_backend(backend);
+    startup_log_delay_ns = 0;
+    assert(backend.last_progress == nanoTime());
     assert(dma_starts == 1 && backend.running);
     // A receipt stays live for the entire eight-period hardware ring.
-    for (dma_completed = 1; dma_completed <= HDA_AUDIO_PERIODS; ++dma_completed)
+    for (dma_completed = 1; dma_completed <= AUDIO_OUTPUT_PERIODS; ++dma_completed)
     {
         service_backend(backend);
         assert(backend.running && query(first).played_frames == 0);
@@ -231,7 +266,7 @@ int main()
     assert(dma_starts == 3 && backend.running && query(retry).state == XAUDIO_RUNNING);
     // A real active-playback deadline is still fatal to its handles.
     clock_ns += 239000000;
-    dma_completed = HDA_AUDIO_PERIODS;
+    dma_completed = AUDIO_OUTPUT_PERIODS;
     service_backend(backend);
     assert(failure_value(" service_gap_ns=") == 239000000);
     assert(failure_value(" max_service_gap_ns=") == 239000000);

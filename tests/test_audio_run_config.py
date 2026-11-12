@@ -47,6 +47,14 @@ class AudioRunConfigTests(unittest.TestCase):
         self.assertIn("--enable-kvm", arguments)
         self.assertIn("-S", arguments)
 
+    def test_legacy_output_models(self):
+        for choice, model in (("sb16", "sb16"), ("ac97", "AC97")):
+            arguments = self.command(AUDIO_DEVICE=choice)
+            self.assertIn(model + ",audiodev=snd0", arguments)
+            self.assertNotIn("ich9-intel-hda", arguments)
+        with self.assertRaises(ValueError):
+            self.command(AUDIO_DEVICE="unsupported")
+
     def test_explicit_sdl_queue_override_is_passed_through(self):
         arguments = self.command(AUDIO_BACKEND="sdl,out.buffer-count=4")
         self.assertEqual(self.value(arguments, "-audiodev"), "sdl,out.buffer-count=4,id=snd0")

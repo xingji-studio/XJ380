@@ -38,6 +38,7 @@
 #include <rtc.h>
 #include <serial_overlay.h>
 #include <sb16.h>
+#include <audio_backend.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
@@ -649,10 +650,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     // enable_intr();
 
     // disable_intr();
-    // HDA 驱动现在会在初始化阶段自行完成注册，这里只需要启动探测即可。
-    hda_init();
-    hda_regist();
-    // sb16_init();
+    // Probe one shared audio output: HDA, ICH AC97, ES1371, then ISA SB16.
+    audio_backend_init();
 
     keyboard_init();
     mouse_init();

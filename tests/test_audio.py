@@ -31,7 +31,8 @@ class AudioTests(unittest.TestCase):
 struct page_directory_t {};
 struct Process { page_directory_t *pagedir; };
 using pcb_t = Process *;
-struct Task { pcb_t parent_group; uint64_t tid = 77, cpu_id = 2; };
+struct thread_control_block { pcb_t parent_group; uint64_t tid = 77, cpu_id = 2; };
+using Task = thread_control_block;
 using tcb_t = Task *;
 struct PROCESSOR_INFO { uint64_t processor_id = 2; };
 struct spin_t { std::mutex mutex; };
@@ -82,6 +83,16 @@ void hda_audio_abort();
 inline void hda_audio_set_worker(tcb_t) {}
 inline uint64_t hda_audio_interrupt_count() { return 0; }
 ''')
+            stub("audio_backend.h", (ROOT / "include/audio_backend.h").read_text() + r'''
+#include <hda/hda.h>
+inline const AudioBackend *audio_backend()
+{
+    static const AudioBackend b = {"Test HDA", 48000, hda_audio_start, hda_audio_stop,
+        hda_audio_progress, hda_audio_refill, hda_audio_abort, hda_audio_set_worker,
+        hda_audio_interrupt_count};
+    return &b;
+}
+''')
             executable = root / "audio-test"
             subprocess.run(["g++", "-std=c++17", "-pthread", "-g", "-fsanitize=address,undefined",
                             "-I", str(root), str(ROOT / "tests/audio_harness.cpp"), "-o", str(executable)], check=True)
@@ -96,6 +107,8 @@ inline uint64_t hda_audio_interrupt_count() { return 0; }
         self.assertEqual(set(definitions), {"XAPI_AUDIO"})
 
     def test_public_c_abi_and_mirrors(self):
+        self.assertEqual((ROOT / "include/audio_backend.h").read_bytes(),
+                         (ROOT / "OpenXJ380/include/audio_backend.h").read_bytes())
         self.assertEqual((ROOT / "include/xaudio.h").read_bytes(),
                          (ROOT / "user/xapi/include/xaudio.h").read_bytes())
         with tempfile.TemporaryDirectory(prefix="xj380-audio-abi-") as directory:

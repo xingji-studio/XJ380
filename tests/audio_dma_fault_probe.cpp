@@ -1,12 +1,16 @@
-#include <proto.hpp>
+#include <audio_backend.h>
 #include <errno.h>
+#include <proto.hpp>
 
-extern "C" int __real__Z18hda_audio_progressPy(uint64_t *completed);
+extern "C" const AudioBackend *__real__Z13audio_backendv();
 
-extern "C" int __wrap__Z18hda_audio_progressPy(uint64_t *completed)
+namespace {
+const AudioBackend *device;
+spin_t              wrapper_lock = SPIN_INIT;
+int                 progress(uint64_t *completed)
 {
     static bool injected;
-    int result = __real__Z18hda_audio_progressPy(completed);
+    int         result = device->progress(completed);
     if (!result && !injected && *completed >= 2)
     {
         injected = true;
@@ -14,4 +18,21 @@ extern "C" int __wrap__Z18hda_audio_progressPy(uint64_t *completed)
         return -EIO;
     }
     return result;
+}
+} // namespace
+
+extern "C" const AudioBackend *__wrap__Z13audio_backendv()
+{
+    static AudioBackend wrapped;
+    const AudioBackend *selected = __real__Z13audio_backendv();
+    if (!selected) return nullptr;
+    spin_lock(&wrapper_lock);
+    if (!device)
+    {
+        device           = selected;
+        wrapped          = *device;
+        wrapped.progress = progress;
+    }
+    spin_unlock(&wrapper_lock);
+    return &wrapped;
 }
