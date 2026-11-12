@@ -9,6 +9,7 @@ Only sizes and format headers are inspected here; the kernel validates records.
 import argparse
 from pathlib import Path
 import re
+import struct
 import sys
 
 
@@ -56,8 +57,24 @@ def check_payloads(root, system, header=LIMITS_HEADER):
             minimum = 16
         elif index == 1 and magic == b"XJPAK20\0":
             minimum = 64
+        elif index == 1 and magic == b"XJDUAL01":
+            minimum = 64
+            with path.open("rb") as stream:
+                header_bytes = stream.read(64)
+                if len(header_bytes) != 64:
+                    raise ValueError(f"truncated dual payload header: {path}")
+                _, version, offset, ext4_bytes, fat_offset, fat_bytes, reserved = \
+                    struct.unpack("<8sQQQQQ16s", header_bytes)
+                if (version != 1 or offset != 64 or ext4_bytes < 64 or fat_bytes < 16 or
+                        fat_offset != 64 + ext4_bytes or fat_offset + fat_bytes != sizes[index] or any(reserved)):
+                    raise ValueError(f"invalid dual payload spans: {path}")
+                if stream.read(8) != b"XJPAK20\0":
+                    raise ValueError(f"dual ext4 payload is not PAK2: {path}")
+                stream.seek(fat_offset)
+                if stream.read(8) != b"XJPAK10\0":
+                    raise ValueError(f"dual FAT32 payload is not PAK1: {path}")
         else:
-            expected = "PAK1" if index == 0 else "PAK1 or PAK2"
+            expected = "PAK1" if index == 0 else "PAK1, PAK2 or dual payload"
             raise ValueError(f"unsupported installer package header: {path}; expected {expected}")
         if sizes[index] < minimum:
             raise ValueError(f"truncated installer package header: {path}: {sizes[index]} bytes; "

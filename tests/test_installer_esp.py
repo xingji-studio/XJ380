@@ -31,7 +31,7 @@ class InstallerEspTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / 'OpenXJ380/include' / name, path)
         for name in ['fs/fatfs/ff.h', 'fs/fatfs/ffconf.h', 'fs/fatfs/types.h', 'fs/fatfs/diskio.h',
-                     'fs/fatfs/private.h', 'installer/esp.h', 'block_access.h', 'mutex.h']:
+                     'fs/fatfs/private.h', 'installer/esp.h', 'installer/fat32.h', 'installer/progress.h', 'installer/package.h', 'block_access.h', 'mutex.h']:
             copy(name)
         write('cpu/lock.h', '''#pragma once
 struct spin_t { unsigned unused; };
@@ -100,7 +100,7 @@ void write_serial_fmt(const char *, ...);
         source = (ROOT / 'OpenXJ380/driver/fs/fatfs/fatfs.cpp').read_text()
         start = source.index('static mutex_t fatfs_operate_lock')
         write('fat_guard.inc', source[start:source.index('int fatfs_format_node(', start)])
-        write('esp_production.inc', source[source.index('// Original Apache-2.0 private factory ESP session.'):])
+        write('esp_production.inc', '#include <installer/fat32.h>\n' + source[source.index('// Original Apache-2.0 private factory ESP session.'):])
         command = ['clang++', '-std=c++17', '-O1', '-g', '-pthread', '-fsanitize=address,undefined',
                    '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                    '-Wno-unused-parameter', '-I', str(work)]
@@ -118,6 +118,7 @@ void write_serial_fmt(const char *, ...);
             objects.append(str(output))
         cls.binary = work / 'esp'
         result = subprocess.run(command + [str(ROOT / 'tests/installer_esp_harness.cpp'),
+                                str(ROOT / 'OpenXJ380/kernel/installer/package.cpp'),
                                 str(ROOT / 'OpenXJ380/kernel/task/mutex.cpp'), *objects,
                                 '-Wl,--wrap=f_sync', '-Wl,--wrap=f_close', '-Wl,--wrap=f_closedir',
                                 '-Wl,--wrap=f_mount', '-Wl,--wrap=f_write', '-Wl,--wrap=f_read',

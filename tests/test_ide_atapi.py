@@ -13,6 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class IdeAtapiTests(unittest.TestCase):
+    def test_production_string_io_primitive(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-insw-") as temporary:
+            work = Path(temporary)
+            source = (ROOT / "OpenXJ380/kernel/cpu/common.cpp").read_text()
+            body = function(source, "void insw(")
+            self.assertIn(': "memory"', body)
+            (work / "insw.cpp").write_text("#include <stdint.h>\n" + body)
+            subprocess.run(["clang++", "-std=c++17", "-O2", "-ffreestanding", "-fno-builtin", "-c",
+                            str(work / "insw.cpp"), "-o", str(work / "insw.o")], check=True)
+            code = subprocess.check_output(["objdump", "-d", str(work / "insw.o")], text=True)
+            self.assertIn("cld", code)
+            self.assertRegex(code, r"rep\s+insw")
+
     def test_production_transport(self):
         with tempfile.TemporaryDirectory(prefix="xj380-ide-atapi-") as temporary:
             work = Path(temporary)

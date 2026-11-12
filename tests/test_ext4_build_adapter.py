@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Actual factory-build adapter, native import/format, guard and physical leases."""
 import importlib.util
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import struct
 import unittest
 
 import test_ext4_format_adapter as format_fixture
@@ -21,7 +23,7 @@ class Ext4BuildAdapterTests(unittest.TestCase):
     def setUpClass(cls):
         format_fixture.Ext4FormatAdapterTests.setUpClass.__func__(cls)
         work = cls.work
-        for name in ("installer/package.h", "installer/ext4_import.h"):
+        for name in ("installer/package.h", "installer/ext4_import.h", "installer/progress.h"):
             target = work / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "OpenXJ380/include" / name, target)
@@ -47,6 +49,18 @@ class Ext4BuildAdapterTests(unittest.TestCase):
         ]
         cls.package = work / "input.pak"
         cls.package.write_bytes(encoder.encode(entries))
+        cls.indexed = work / "indexed.pak"
+        cls.source_data = work / "source.data"
+        external, indexed = bytearray(), []
+        for entry in entries:
+            if entry.kind == encoder.REGULAR:
+                descriptor = struct.pack("<QQII", len(external), len(entry.payload), encoder.crc32c(entry.payload), 0)
+                external.extend(entry.payload)
+                indexed.append(replace(entry, payload=descriptor))
+            else:
+                indexed.append(entry)
+        cls.indexed.write_bytes(encoder.encode(indexed))
+        cls.source_data.write_bytes(external)
         budget_entries = [encoder.Entry(b"/", encoder.DIRECTORY, mode=0o755)]
         budget_entries += [encoder.Entry(f"/file-{i:04}".encode(), encoder.REGULAR) for i in range(3500)]
         cls.budget_package = work / "budget.pak"
@@ -74,13 +88,21 @@ class Ext4BuildAdapterTests(unittest.TestCase):
         environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                            UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
         package = self.budget_package if name.endswith("budget") else self.package
-        result = subprocess.run([str(self.binary), name, str(package)], capture_output=True, text=True,
+        arguments = [str(self.binary), name, str(package)]
+        if "stream" in name:
+            arguments = [str(self.binary), name, str(self.indexed), str(self.source_data)]
+        result = subprocess.run(arguments, capture_output=True, text=True,
                                 env=environment, timeout=40)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS actual build adapter", result.stdout)
 
     def test_success_metadata_links_and_reference_lease_release(self):
         self.scenario("success")
+
+    def test_indexed_node_and_window_keep_source_context_published_and_poison_on_source_error(self):
+        for mode in ("stream_success", "window_stream_success", "stream_fault", "window_stream_fault"):
+            with self.subTest(mode=mode):
+                self.scenario(mode)
 
     def test_invalid_package_permissions_geometry_and_identity_zero_io(self):
         self.scenario("reject")

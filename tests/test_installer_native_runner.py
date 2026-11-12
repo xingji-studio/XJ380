@@ -156,12 +156,13 @@ class InstallerNativeRunnerTests(unittest.TestCase):
         for phase in (None, 0, 11, 13):
             content = "" if phase is None else f"FACTORY: phase={phase} records=97 data=20392459\n"
             with self.subTest(phase=phase):
-                with mock.patch.object(RUNNER, "screenshot") as capture:
+                with mock.patch.object(RUNNER, "screenshot", return_value={"png": "progress.png",
+                                       "progress_bar_pixels": 100, "success_title_green_pixels": 0}) as capture:
                     self.write_serial(content)
                     with mock.patch.object(RUNNER, "wait_for", one_attempt):
                         with self.assertRaises(Pending):
                             RUNNER.wait_success(self.case, {"records": 97, "package_data_bytes": 20392459}, 10)
-                    capture.assert_not_called()
+                    self.assertEqual(capture.call_count, 0 if phase is None else 1)
         durable = "FACTORY: phase=12 records=97 data=20392459 raw-read=1 raw-written=2\n"
         for green in (0, 1, 11):
             with self.subTest(green=green):
@@ -182,6 +183,17 @@ class InstallerNativeRunnerTests(unittest.TestCase):
                     self.attempt_success(f"FACTORY: phase=12 records={records} data={data}\n", 999)
         with self.assertRaisesRegex(AssertionError, "guest fault"):
             self.attempt_success("FACTORY: phase=12 records=97 data=20392459\nno system-root fallback\n", 999)
+
+    def test_native_error_heading_preserves_evidence_and_fails_without_waiting_for_success(self):
+        self.write_serial("FACTORY: phase=8 records=97 data=20392459\n")
+        image = {"png": "native-error.png", "failure_title_red_pixels": 100,
+                 "success_title_green_pixels": 0, "progress_bar_pixels": 0}
+        with mock.patch.object(RUNNER, "wait_for", one_attempt), \
+                mock.patch.object(RUNNER, "screenshot", return_value=image):
+            with self.assertRaisesRegex(AssertionError, "native installer reported an error"):
+                RUNNER.wait_success(self.case, {"records": 97, "package_data_bytes": 20392459}, 10)
+        self.assertEqual(json.loads((self.case / "failure-screen.json").read_text()), image)
+        self.assertFalse((self.case / "success-screen.json").exists())
         self.assertFalse((self.case / "success-screen.json").exists())
 
     def test_shutdown_needs_guest_event_zero_exit_and_unchanged_source(self):

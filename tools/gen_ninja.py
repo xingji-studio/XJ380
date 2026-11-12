@@ -1321,9 +1321,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    installer_fs = os.environ.get("INSTALLER_FS", "ext4")
-    if installer_fs not in ("fat32", "ext4"):
-        parser.error("INSTALLER_FS must be fat32 or ext4")
+    installer_fs = os.environ.get("INSTALLER_FS", "both")
+    if installer_fs not in ("fat32", "ext4", "both"):
+        parser.error("INSTALLER_FS must be fat32, ext4 or both")
 
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
@@ -1390,7 +1390,8 @@ def main() -> None:
     n.var_list("XAPI_HEADERS", headers("user/xapi/include"))
     n.var_list("USER_HEADERS", headers("user/include"))
     n.var_list("BROWSER_HEADERS", headers("user/browser"))
-    n.var_list("BOOT_HEADERS", find_files("boot/include", (".h", ".hpp")) + [Path("include/efi/root_binding.h")])
+    n.var_list("BOOT_HEADERS", find_files("boot/include", (".h", ".hpp")) +
+               [Path("include/efi/root_binding.h"), Path("include/installer/payloads.h")])
     n.var_list("LIBVTERM_SOURCES", find_files("third_party/libvterm/src", (".c",), max_depth=1))
     n.var_list("LITEHTML_SOURCES", find_files("third_party/litehtml/src", (".cpp",), max_depth=1))
     n.var_list("GUMBO_SOURCES", find_files("third_party/litehtml/src/gumbo", (".c",), max_depth=1))
@@ -1569,7 +1570,8 @@ def main() -> None:
     kernel_objs += auth_crypto_objects(n)
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
             implicit=find_files("boot/include", (".h",)) +
-                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h")])
+                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+                      Path("include/installer/payloads.h")])
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1652,7 +1654,8 @@ def main() -> None:
         ["installer.system.stage", "out/system-payload.pak"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "tools/bundle_installer_payloads.py",
+                  "tools/prepare_fat32_headers.py"],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )
@@ -1668,7 +1671,8 @@ def main() -> None:
         "python_cmd",
         ["installer.system.stage", "installer.root.stage"],
         implicit=["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
-                  "include/efi/installer_handoff.h"],
+                  "tools/make_installer_stream_index.py", "tools/make_pak.py",
+                  "include/efi/installer_handoff.h", "include/installer/stream_index.h"],
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
     n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})

@@ -158,7 +158,7 @@ struct MemoryDisk
     {
         xjext4::JournalDevice result = {this, read, write, flush, map,
             high ? (1ULL << 32) + 512 : 512, uint64_t(length) * block_size, block_size, length,
-            {}, nullptr, nullptr, nullptr, 0};
+            {}, nullptr, nullptr, nullptr, 0, 0};
         for (unsigned i = 0; i < 16; ++i) result.uuid[i] = uint8_t(31 + i);
         return result;
     }
@@ -292,7 +292,7 @@ static void cache_test()
 {
     struct Disk
     {
-        Bytes bytes = Bytes(64 * 4096 + 3);
+        Bytes bytes = Bytes((xjext4::ReadCache::kEntries + 32) * 4096 + 3);
         unsigned reads = 0;
         bool fail = false;
         static bool read(void *opaque, uint64_t offset, void *out, xjext4::Size length)
@@ -328,14 +328,14 @@ static void cache_test()
             assert(read(size) && read(2 * size) && disk.reads == before + 2);
         }
         cache->reset();
-        for (unsigned i = 0; i < 32; ++i) assert(read(i * size));
+        for (unsigned i = 0; i < xjext4::ReadCache::kEntries; ++i) assert(read(i * size));
         before = disk.reads;
-        assert(read(0) && read(32 * size) && read(0) && disk.reads == before + 1);
+        assert(read(0) && read(xjext4::ReadCache::kEntries * size) && read(0) && disk.reads == before + 1);
         assert(read(size) && disk.reads == before + 2); // Actual LRU eviction, not FIFO.
-        bool ranks[33] = {};
-        for (unsigned i = 0; i < 32; ++i)
+        bool ranks[xjext4::ReadCache::kEntries + 1] = {};
+        for (unsigned i = 0; i < xjext4::ReadCache::kEntries; ++i)
         {
-            assert(cache->rank[i] && cache->rank[i] <= 32 && !ranks[cache->rank[i]]);
+            assert(cache->rank[i] && cache->rank[i] <= xjext4::ReadCache::kEntries && !ranks[cache->rank[i]]);
             ranks[cache->rank[i]] = true;
         }
         before = disk.reads;
@@ -850,9 +850,10 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && std::string(argv[1]) == "selftest") { self_test(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "batchtest") { batch_test(); return 0; }
-    assert(argc == 11);
+    assert(argc == 11 || argc == 12);
     FileDisk disk = {open(argv[2], O_RDWR), uint32_t(std::stoul(argv[3])), std::stoull(argv[4]),
-                     uint32_t(std::stoul(argv[5])), std::string(argv[1]) == "pending", {}};
+                     uint32_t(std::stoul(argv[5])), std::string(argv[1]) == "pending" ||
+                     std::string(argv[1]) == "pending-extended", {}};
     assert(disk.descriptor >= 0);
     std::ifstream mapping(argv[10]);
     uint64_t physical;
@@ -861,8 +862,13 @@ int main(int argc, char **argv)
     auto workspace = std::make_unique<xjext4::JournalWorkspace>();
     xjext4::JournalDevice parameters = {&disk, FileDisk::read, FileDisk::write, FileDisk::flush, FileDisk::map,
         std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
-        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16};
+        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16, 0};
     std::string mode = argv[1];
+    if (mode == "commit-extended" || mode == "pending-extended")
+    {
+        assert(argc == 12);
+        parameters.maximum_updates = xjext4::Journal::kExtendedUpdates;
+    }
     if (mode == "recover-large" || mode == "reject-large-policy")
     {
         parameters.validate_transaction = FileDisk::validate_large;
@@ -897,6 +903,26 @@ int main(int argc, char **argv)
     }
     else
     {
+        if (mode == "commit-extended" || mode == "pending-extended")
+        {
+            std::ifstream targets(argv[11]);
+            std::vector<Bytes> images;
+            std::vector<uint64_t> blocks;
+            uint64_t block;
+            while (targets >> block) blocks.push_back(block);
+            assert(blocks.size() > 16 && blocks.size() <= 64);
+            std::vector<xjext4::BlockUpdate> updates;
+            for (unsigned i = 0; i < blocks.size(); ++i)
+            {
+                images.emplace_back(disk.block_size, uint8_t(0x40 + i));
+                if (!i) put32(images.back().data(), kMagic);
+            }
+            for (unsigned i = 0; i < blocks.size(); ++i) updates.push_back({blocks[i], images[i].data()});
+            int result = journal.commit(updates.data(), unsigned(updates.size()));
+            assert(disk.stop_home ? result == -EIO && journal.failed() : result == 0);
+            close(disk.descriptor);
+            return 0;
+        }
         Bytes first(disk.block_size, 0x77), second(disk.block_size, 0x88);
         put32(first.data(), kMagic);
         xjext4::BlockUpdate updates[] = {{std::stoull(argv[8]), first.data()}, {std::stoull(argv[9]), second.data()}};

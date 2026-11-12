@@ -13,7 +13,9 @@ SCENARIOS = ('source_hd', 'source_cd2048', 'source_sata_zero', 'source_duplicate
              'pages', 'empty', 'per_package_budget', 'total_budget', 'size_error', 'read_error',
              'short_read', 'close_error', 'allocate_error', 'allocate_high', 'magic', 'numbers',
              'missing', 'open_error', 'chunked', 'chunked_short', 'zero_read', 'invalid_read',
-             'late_read_error', 'large_package', 'limit_boundary', 'total_overflow')
+             'late_read_error', 'large_package', 'limit_boundary', 'total_overflow',
+             'fallback_any', 'fallback_address', 'fallback_growing', 'fallback_bad_stride',
+             'fallback_reserved', 'fallback_overflow', 'fallback_pool_error')
 
 
 class InstallerLoaderTest(unittest.TestCase):
@@ -48,6 +50,7 @@ class InstallerLoaderTest(unittest.TestCase):
                                 '-Werror', '-O1', '-I', str(ROOT / include), '-I', str(work),
                                 str(ROOT / 'tests/installer_loader_harness.c'), '-o', str(high_binary)], check=True)
                 subprocess.run([str(high_binary), 'above_4g'], check=True)
+                subprocess.run([str(high_binary), 'fallback_above_4g'], check=True)
 
 
 if __name__ == '__main__':

@@ -164,7 +164,7 @@ void unavailable()
 
 void draw_home()
 {
-    header(tr("全新安装：ext4 系统分区 + FAT32 引导分区", "Fresh installation: ext4 system + FAT32 boot partition"));
+    header(tr("全新安装：选择主分区文件系统", "Fresh installation: choose the system filesystem"));
     rect(24, 112, (int)width - 24, (int)height - 142, panel);
     if (!model.ready()) unavailable();
     else
@@ -187,12 +187,20 @@ void draw_home()
             label(44, 176, tr("没有通过检查的可安装目标。", "No eligible installation target was found."), muted);
         int x = left + 24;
         label(x, 132, tr("全新安装完整安装包", "Fresh install of the complete package"), blue);
-        label(x, 178, tr("系统文件: ext4", "System files: ext4"));
-        label(x, 214, tr("UEFI 引导: FAT32", "UEFI boot: FAT32"));
-        label(x, 250, tr("目标语言保持安装包设置。", "Keep the package's target language."));
-        label(x, 286, tr("上方语言按钮只切换此界面。", "Language buttons change this UI only."), muted);
-        label(x, 332, tr("不支持修复、保留用户或部分组件。", "Repair, keep-users and partial installs are unavailable."), muted);
-        label(x, 368, tr("开始后将重新检查容量和磁盘状态。", "Capacity and disk state are rechecked at start."), muted);
+        label(x, 166, tr("主分区文件系统 (F3 切换)", "System filesystem (F3 to switch)"));
+        button(x, 198, x + 108, 236,
+               model.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 ? "[ext4]" : "ext4",
+               model.supports_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4));
+        button(x + 120, 198, x + 232, 236,
+               model.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32 ? "[FAT32]" : "FAT32",
+               model.supports_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32));
+        label(x, 250, tr("UEFI 引导分区: FAT32", "UEFI boot partition: FAT32"));
+        if (height >= 600)
+        {
+            label(x, 290, tr("目标语言保持安装包设置。", "Keep the package's target language."));
+            label(x, 330, tr("全新安装；会删除原有用户和文件。", "Fresh install; existing users and files are erased."), muted);
+            label(x, 370, tr("开始前将复核容量和磁盘状态。", "Capacity and disk state are rechecked at start."), muted);
+        }
         int controls = (int)height - 194;
         button(40, controls, 124, controls + 36, tr("上页", "Prev"), first_row != 0);
         button(136, controls, 220, controls + 36, tr("下页", "Next"), first_row + rows < model.targets.count);
@@ -219,17 +227,41 @@ void draw_confirm()
         label(44, 148, value, blue);
         label(44, 202, tr("此目标上的全部分区和现有数据都会被删除。",
                          "All partitions and existing data on this target will be removed."), red);
-        label(44, 254, tr("建立 ext4 系统分区与 FAT32 UEFI 引导分区。",
-                         "Create an ext4 system partition and a FAT32 UEFI boot partition."));
+        snprintf(value, sizeof(value), "%s: %s   /   %s: FAT32",
+                 tr("主分区", "System partition"),
+                 model.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32 ? "FAT32" : "ext4",
+                 tr("引导分区", "Boot partition"));
+        label(44, 254, value);
         label(44, 300, tr("安装完整包；目标语言保持包内设置。",
                          "Install the complete package and keep its target-language setting."));
-        label(44, 346, tr("这是全新安装，不是修复或保留用户重装。",
-                         "This is a fresh installation. It does not preserve existing users."), muted);
+        if (height >= 600)
+            label(44, 346, tr("这是全新安装，会删除原有用户。",
+                             "Fresh installation erases existing users."), muted);
     }
     button(24, (int)height - 60, 174, (int)height - 20, tr("返回", "Back"));
     button((int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20,
            tr("清空并安装 (F8)", "Erase and install (F8)"), model.can_confirm());
     footer();
+}
+
+const char *progress_stage_text(unsigned stage)
+{
+    switch (stage)
+    {
+        case XJ_INST_NATIVE_STAGE_PREFLIGHT: return tr("检查目标与安装包", "Checking target and packages");
+        case XJ_INST_NATIVE_STAGE_PARTITIONING: return tr("建立和校验分区表", "Building and verifying the partition table");
+        case XJ_INST_NATIVE_STAGE_FORMATTING: return tr("格式化主分区", "Formatting the system partition");
+        case XJ_INST_NATIVE_STAGE_DIRECTORIES: return tr("创建系统目录", "Creating system directories");
+        case XJ_INST_NATIVE_STAGE_COPYING: return tr("写入系统文件", "Writing system files");
+        case XJ_INST_NATIVE_STAGE_LINKS: return tr("建立文件链接", "Creating file links");
+        case XJ_INST_NATIVE_STAGE_METADATA: return tr("写入文件属性", "Writing file attributes");
+        case XJ_INST_NATIVE_STAGE_BUILDING_ESP: return tr("建立引导分区", "Building the boot partition");
+        case XJ_INST_NATIVE_STAGE_VERIFYING_ROOT: return tr("完整读回校验系统分区", "Verifying the complete system partition");
+        case XJ_INST_NATIVE_STAGE_VERIFYING_ESP: return tr("校验引导分区", "Verifying the boot partition");
+        case XJ_INST_NATIVE_STAGE_ACTIVATING: return tr("同步并发布启动配置", "Syncing and publishing boot configuration");
+        case XJ_INST_NATIVE_STAGE_COMPLETE: return tr("安装完成", "Installation complete");
+        default: return tr("等待安装任务", "Waiting for the installation job");
+    }
 }
 
 void draw_progress()
@@ -241,13 +273,13 @@ void draw_progress()
     if (model.query_failed)
     {
         title = tr("无法查询状态；任务可能仍在运行。请勿断电。",
-                   "Status is unavailable; the job may still be running. Keep power on.");
+            "Status is unavailable; the job may still be running. Keep power on.");
         color = red;
     }
     else if (model.uncertain())
     {
         title = tr("写入结果未知，任务已隔离；不要自动重试。",
-                   "The write outcome is unknown or quarantined. Do not retry automatically.");
+            "The write outcome is unknown or quarantined. Do not retry automatically.");
         color = red;
     }
     else if (model.succeeded())
@@ -266,28 +298,54 @@ void draw_progress()
         else if (model.job.state == XJ_INST_NATIVE_JOB_FAILED)
         {
             title = tr("安装未完成。请检查错误后重新选择目标。",
-                       "Installation did not complete. Review the error before selecting again.");
+                "Installation did not complete. Review the error before selecting again.");
             color = red;
         }
     }
     label(44, 152, title, color);
+    unsigned progress = model.have_job ? model.job.progress_permille : 0;
+    if (!model.succeeded() && progress >= 1000) progress = 999;
+    if (model.succeeded()) progress = 1000;
+    const int bar_left = 44, bar_right = (int)width - 44;
+    rect(bar_left, 200, bar_right, 226, 0xD7EAFFFF);
+    int fill = (bar_right - bar_left - 2) * (int)progress / 1000;
+    if (fill) rect(bar_left + 1, 201, bar_left + fill, 225, color);
+    char percentage[32];
+    snprintf(percentage, sizeof(percentage), "%u.%u%%", progress / 10, progress % 10);
+    label((int)width - 150, 174, percentage, color);
+    label(44, 246, progress_stage_text(model.succeeded() ? XJ_INST_NATIVE_STAGE_COMPLETE :
+        model.job.progress_stage), color);
     if (model.have_job && model.job.error)
     {
         char value[96];
         snprintf(value, sizeof(value), "%s %lld", tr("任务错误:", "Job error:"), (long long)model.job.error);
-        label(44, 202, value, red);
+        label(44, 282, value, red);
+    }
+    else if (model.have_job && model.job.total_units && !model.succeeded())
+    {
+        char value[160];
+        if (model.job.progress_stage == XJ_INST_NATIVE_STAGE_COPYING)
+        {
+            char completed[48], total[48];
+            bytes_text(model.job.completed_units, completed, sizeof(completed));
+            bytes_text(model.job.total_units, total, sizeof(total));
+            snprintf(value, sizeof(value), "%s / %s", completed, total);
+        }
+        else snprintf(value, sizeof(value), "%s: %llu / %llu", tr("本步骤完成量", "Step work completed"),
+            (unsigned long long)model.job.completed_units, (unsigned long long)model.job.total_units);
+        label(44, 282, value, muted);
     }
     if (model.succeeded())
     {
-        label(44, 254, tr("请关机，移除安装介质，再从目标硬盘启动。",
-                         "Shut down, remove the installation media, then boot from the target disk."));
+        label(44, 282, tr("请关机，移除安装介质，再从目标硬盘启动。",
+            "Shut down, remove the installation media, then boot from the target disk."));
         char size[48], value[160];
         bytes_text(model.job.package_data_bytes, size, sizeof(size));
         snprintf(value, sizeof(value), "%s %llu / %s", tr("完整包记录与数据:", "Complete package records/data:"),
-                 (unsigned long long)model.job.package_records, size);
-        label(44, 300, value, muted);
+            (unsigned long long)model.job.package_records, size);
+        if (height >= 600) label(44, 324, value, muted);
         button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-               tr("关闭计算机", "Shut down"));
+            tr("关闭计算机", "Shut down"));
     }
     else if (model.terminal() && !model.uncertain() && !model.query_failed)
         button(24, (int)height - 60, 174, (int)height - 20, tr("返回目标", "Back to targets"));
@@ -295,11 +353,12 @@ void draw_progress()
         button(24, (int)height - 60, 194, (int)height - 20, tr("取消排队任务", "Cancel queued job"));
     if (model.query_failed)
         button(24, (int)height - 60, 194, (int)height - 20, tr("重新查询", "Retry status"));
-    label(44, 350, tr("只有最后完整校验成功后才报告安装完成。",
-                     "Completion is reported only after final verification succeeds."), muted);
+    if (height >= 600)
+        label(44, 376, tr("只有完整校验和最终同步成功后才报告完成。",
+        "Completion requires full verification and final sync."), muted);
     if (model.cleanup_error)
-        label(44, 392, tr("闲置目标引用清理失败；已启动任务仍由内核保留。",
-                         "Unused-target cleanup failed; the submitted job remains kernel-owned."), red);
+        label(44, (int)height - 166, tr("闲置目标引用清理失败；已启动任务仍由内核保留。",
+        "Unused-target cleanup failed; the submitted job remains kernel-owned."), red);
     footer();
 }
 
@@ -370,6 +429,12 @@ void key_down(UINT64 key)
     if (page == Home)
     {
         if (key == XKEY_F5) refresh_targets();
+        else if (key == XKEY_F3)
+        {
+            model.choose_filesystem(model.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 ?
+                XJ_INST_NATIVE_FILESYSTEM_FAT32 : XJ_INST_NATIVE_FILESYSTEM_EXT4);
+            dirty = true;
+        }
         // PS/2 and USB currently publish Enter as LF; retain the public enum
         // value for callers that supply canonical special-key events.
         else if ((key == '\n' || key == XKEY_ENTER) && model.can_confirm()) { page = Confirm; dirty = true; }
@@ -399,6 +464,19 @@ void click(UINT64 x, UINT64 y)
     else if (small_window()) return;
     else if (page == Home)
     {
+        int filesystem_x = left_width() + 24;
+        if (inside(x, y, filesystem_x, 198, filesystem_x + 108, 236))
+        {
+            model.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4);
+            dirty = true;
+            return;
+        }
+        if (inside(x, y, filesystem_x + 120, 198, filesystem_x + 232, 236))
+        {
+            model.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32);
+            dirty = true;
+            return;
+        }
         unsigned rows = visible_rows();
         int left = left_width();
         for (unsigned row = 0; row < rows && first_row + row < model.targets.count; ++row)

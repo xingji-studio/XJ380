@@ -53,6 +53,28 @@ class NativeJournalTests(unittest.TestCase):
         result = command(self.harness, "selftest", env=self.environment)
         self.assertIn(b"journal atomic crash prefixes", result.stdout)
 
+    def test_extended_commits_recover_in_linux_and_ordinary_native_sessions(self):
+        for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended")):
+            with self.subTest(count=count):
+                image, options, block = self.make_fixture(version=3, data_blocks=count, label=str(count))
+                physical = [int(value) for value in command("debugfs", "-R", "blocks /target", image).stdout.split()]
+                targets = image.parent / "data-map.txt"
+                targets.write_text("".join(f"{value}\n" for value in physical))
+                command(self.harness, mode, *options, targets, env=self.environment)
+                if mode.startswith("pending"):
+                    native = image.with_name("native.img")
+                    shutil.copyfile(image, native)
+                    command(self.harness, "recover", native, *options[1:], env=self.environment)
+                    command("e2fsck", "-fn", native)
+                    native_data = command("debugfs", "-R", "cat /target", native).stdout
+                command("e2fsck", "-fy", image)
+                actual = command("debugfs", "-R", "cat /target", image).stdout
+                expected = b"".join(bytes([0x40 + i]) * block for i in range(count))
+                expected = struct.pack(">I", 0xc03b3998) + expected[4:]
+                self.assertEqual(actual, expected)
+                if mode.startswith("pending"):
+                    self.assertEqual(native_data, expected)
+
     def test_clean_cache_and_batched_io_preserve_crash_semantics(self):
         result = command(self.harness, "batchtest", env=self.environment, timeout=120)
         self.assertIn(b"clean cache:", result.stdout)

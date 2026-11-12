@@ -8,7 +8,8 @@
 #include <ide/ide.h>
 
 enum Mode { Optical12, Optical16, UnitAttention, NoMedium, BadCapacity, BadPacketSize,
-            SplitPhase, ShortData, OversizedPhase, WrongDirection, BusyTimeout, CommandError, Ata };
+            SplitPhase, OddPhase, ShortData, OversizedPhase, WrongDirection, BusyTimeout,
+            CommandError, LateCommandError, Ata };
 enum Phase { Idle, Identify, Command, Data, AtaWrite };
 static Mode mode;
 static Phase phase;
@@ -20,6 +21,8 @@ static unsigned packets;
 static unsigned reads;
 static unsigned writes;
 static unsigned delays;
+static unsigned bulk_calls, scalar_data_words;
+static bool inside_bulk;
 static bool attention_seen;
 static bool irq_disabled;
 static std::vector<uint8_t> command;
@@ -59,7 +62,8 @@ static void begin_packet()
     const uint8_t opcode = command[0];
     reply.clear(); cursor = 0;
     if ((mode == UnitAttention && !attention_seen && opcode == 0x25) ||
-        (mode == NoMedium && opcode == 0x25) || mode == CommandError)
+        (mode == NoMedium && opcode == 0x25) || mode == CommandError ||
+        (mode == LateCommandError && opcode == 0xa8 && reads))
     {
         attention_seen = true; phase = Idle; status = 0x41; return;
     }
@@ -75,15 +79,19 @@ static void begin_packet()
     }
     else if (opcode == 0xa8)
     {
-        assert(command[6] == 0 && command[7] == 0 && command[8] == 0 && command[9] == 1);
+        uint32_t blocks = (uint32_t(command[6]) << 24) | (uint32_t(command[7]) << 16) |
+                          (uint32_t(command[8]) << 8) | command[9];
+        assert(blocks && blocks <= 31 && blocks * 2048 <= 65534);
         ++reads;
         uint32_t lba = (uint32_t(command[2]) << 24) | (uint32_t(command[3]) << 16) |
                        (uint32_t(command[4]) << 8) | command[5];
-        reply.assign(mode == ShortData ? 1024 : 2048, uint8_t(lba));
+        reply.resize(mode == ShortData ? 1024 : blocks * 2048);
+        for (size_t i = 0; i < reply.size(); ++i) reply[i] = uint8_t(lba + i / 2048);
     }
     else assert(false);
     phase = Data; status = mode == BusyTimeout ? 0x80 : 0x48;
     phase_end = mode == SplitPhase && reply.size() == 2048 ? 512 : reply.size();
+    if (mode == OddPhase && reply.size() == 2048) phase_end = 513;
 }
 
 static void outb(uint16_t port, uint8_t value)
@@ -134,6 +142,7 @@ static uint16_t inw(uint16_t port)
         return result;
     }
     assert(phase == Data && cursor < phase_end);
+    if (!inside_bulk) ++scalar_data_words;
     uint16_t word = reply[cursor++];
     if (cursor < phase_end) word |= uint16_t(reply[cursor++]) << 8;
     if (cursor == phase_end)
@@ -142,6 +151,19 @@ static uint16_t inw(uint16_t port)
         else { phase = Idle; status = 0x40; reason = 3; }
     }
     return word;
+}
+
+static void insw(uint16_t port, void *output, unsigned long count)
+{
+    assert(port == base && count && phase == Data && count <= (phase_end - cursor) / 2);
+    ++bulk_calls; inside_bulk = true;
+    auto *bytes = static_cast<uint8_t *>(output);
+    for (unsigned long i = 0; i < count; ++i)
+    {
+        uint16_t word = inw(port);
+        bytes[i * 2] = uint8_t(word); bytes[i * 2 + 1] = uint8_t(word >> 8);
+    }
+    inside_bulk = false;
 }
 
 static void outw(uint16_t port, uint16_t value)
@@ -165,6 +187,7 @@ static void reset(Mode next)
 {
     mode = next; phase = Idle; status = 0x40; reason = 0;
     words = packets = reads = writes = delays = 0;
+    bulk_calls = scalar_data_words = 0; inside_bulk = false;
     attention_seen = irq_disabled = false;
     memset(registers, 0, sizeof(registers)); memset(ide_devices, 0, sizeof(ide_devices));
     command.clear(); reply.clear(); cursor = phase_end = 0;
@@ -182,7 +205,9 @@ int main()
         assert(ide_devices[2].packet_bytes == (value == Optical16 ? 16 : 12));
         assert(packets == (value == UnitAttention ? 3U : 1U) && irq_disabled && delays);
         uint8_t buffer[4096];
-        assert(ide_read(2, buffer, 2, 3) == 0 && reads == 2);
+        unsigned before_bulk = bulk_calls;
+        assert(ide_read(2, buffer, 2, 3) == 0 && reads == 1);
+        assert(bulk_calls == before_bulk + 1 && !scalar_data_words);
         for (size_t i = 0; i < sizeof(buffer); ++i) assert(buffer[i] == (i < 2048 ? 3 : 4));
         unsigned before = packets;
         assert(ide_write(2, buffer, 1, 0) < 0 && !writes && packets == before);
@@ -196,14 +221,36 @@ int main()
         assert(ide_detect_device(1, 0) < 0 && !ide_devices[2].exists);
         ++checks;
     }
-    for (Mode value : {SplitPhase, ShortData, OversizedPhase, WrongDirection, BusyTimeout, CommandError})
+    for (Mode value : {SplitPhase, OddPhase, ShortData, OversizedPhase, WrongDirection, BusyTimeout, CommandError})
     {
         reset(Optical12); assert(ide_detect_device(1, 0) == 0);
         mode = value;
         uint8_t buffer[2048 + 2]; memset(buffer, 0xcc, sizeof(buffer));
         int result = ide_read(2, buffer + 1, 1, 5);
-        assert(value == SplitPhase ? result == 0 : result < 0);
+        assert(value == SplitPhase || value == OddPhase ? result == 0 : result < 0);
         assert(buffer[0] == 0xcc && buffer[2049] == 0xcc && !writes);
+        if (value == OddPhase) assert(scalar_data_words == 2);
+        ++checks;
+    }
+    for (Mode value : {Optical12, Optical16, LateCommandError})
+    {
+        reset(value == Optical16 ? Optical16 : Optical12);
+        assert(ide_detect_device(1, 0) == 0);
+        mode = value;
+        std::vector<uint8_t> buffer(63 * 2048 + 2, 0xcc);
+        unsigned before = packets;
+        int result = ide_read(2, buffer.data() + 1, 63, 7);
+        if (value == LateCommandError)
+            assert(result < 0 && reads == 1 && packets == before + 2);
+        else
+        {
+            assert(result == 0 && reads == 3 && packets == before + 3);
+            for (size_t i = 0; i < 63 * 2048; ++i) assert(buffer[i + 1] == uint8_t(7 + i / 2048));
+            assert(!scalar_data_words);
+        }
+        assert(buffer.front() == 0xcc && buffer.back() == 0xcc && !writes);
+        before = packets;
+        assert(ide_read(2, nullptr, 0, 65536) == 0 && packets == before);
         ++checks;
     }
     reset(Ata);

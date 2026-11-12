@@ -17,7 +17,7 @@ class InstallerNativeServiceTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-native-service-") as temporary:
             work = Path(temporary)
-            for name in ("installer/jobs.h", "installer/factory.h", "installer/disk_layout.h", "block_access.h",
+            for name in ("installer/jobs.h", "installer/factory.h", "installer/package.h", "installer/progress.h", "installer/payloads.h", "installer/disk_layout.h", "block_access.h",
                          "efi/installer_handoff.h", "installer_protocol.h", "user/permission_types.h",
                          "fs/vfs/devfs.h", "installer/native_protocol.h", "installer/service.h", "rng.h"):
                 target = work / name

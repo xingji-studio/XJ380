@@ -40,11 +40,20 @@ fi
 rm -rf "$iso_root"
 mkdir -p "$iso_root/EFI/BOOT"
 cp -a "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
+index_metadata="$iso_root/system-index.metadata"
+stream_index="$iso_root/system-index.pak"
+python3 "$(dirname "$0")/make_installer_stream_index.py" prepare \
+    --source "$system_payload" --output "$index_metadata"
 
 payload_bytes=$(wc -c < "$boot_efi")
 for f in "$kernel" "$installer_root" "$system_payload"; do
     payload_bytes=$((payload_bytes + $(wc -c < "$f")))
 done
+if [ -f "$index_metadata" ]; then
+    # Include metadata plus a bounded worst-case source-extent table before
+    # formatting; binding the index never moves the already copied data file.
+    payload_bytes=$((payload_bytes + $(wc -c < "$index_metadata") + 65536 * 24))
+fi
 # Size by logical bytes, including sparse files. FAT tables grow with volume
 # size, so reserve 2% plus 8 MiB rather than a fixed allowance for large media.
 payload_mib=$(( (payload_bytes + 1048575) / 1048576 ))
@@ -60,6 +69,12 @@ mcopy -i "$esp_img" "$iso_root/EFI/BOOT/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI
 mcopy -i "$esp_img" "$kernel" ::installer/installer-kernel.elf
 mcopy -i "$esp_img" "$installer_root" ::installer/installer-root.pak
 mcopy -i "$esp_img" "$system_payload" ::installer/system-payload.pak
+if [ -f "$index_metadata" ]; then
+    python3 "$(dirname "$0")/make_installer_stream_index.py" bind \
+        --source "$index_metadata" --image "$esp_img" --output "$stream_index"
+    mcopy -i "$esp_img" "$stream_index" ::installer/system-index.pak
+    rm -f "$index_metadata" "$stream_index"
+fi
 
 tmp_iso="${out_iso}.tmp.$$"
 trap 'rm -f "$tmp_iso"' EXIT

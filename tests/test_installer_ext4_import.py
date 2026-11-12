@@ -97,7 +97,7 @@ class InstallerExt4ImportTests(unittest.TestCase):
         host_include = cls.work / "include/installer"
         host_include.mkdir(parents=True)
         # Keep hosted C++ headers independent from this kernel's libc shims.
-        for header in ("package.h", "ext4_import.h"):
+        for header in ("package.h", "ext4_import.h", "progress.h"):
             shutil.copyfile(ROOT / "OpenXJ380/include/installer" / header, host_include / header)
         units = ("native", "journal", "write", "directory_index", "directory_hash", "mapping", "orphan",
                  "xattr", "attributes", "namespace", "format")

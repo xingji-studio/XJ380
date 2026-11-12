@@ -404,16 +404,43 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     reset_dir(vdisk_root, explain_fix=True)
 
 
-def installer_system_stage(*, filesystem: str | None = None) -> None:
+def prepare_fat32_installer_boot(root: Path) -> None:
+    # Firmware can expose both FAT volumes. Only the ESP should carry the
+    # default EFI entry; keep the coordinator's source bytes elsewhere on root.
+    source = root / "EFI/BOOT/BOOTX64.EFI"
+    destination = root / "system/boot/BOOTX64.EFI"
+    if not source.is_file() or source.is_symlink() or destination.exists():
+        raise ValueError("expected one regular FAT32 installer boot payload")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(destination)
+
+
+def installer_system_stage(*, filesystem: str | None = None, root_path: Path | None = None,
+                           output_path: Path | None = None) -> None:
     filesystem = env("INSTALLER_FS", "ext4") if filesystem is None else filesystem
+    if filesystem == "both":
+        # Keep each staging tree and PAK immutable while its sibling is built.
+        base = Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
+        output = Path(env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak"))
+        profiles = []
+        for profile in ("ext4", "fat32"):
+            package = output.with_name(output.stem + "-" + profile + output.suffix)
+            installer_system_stage(filesystem=profile, root_path=base.with_name(base.name + "-" + profile),
+                                   output_path=package)
+            profiles.append(str(package))
+        run(["python3", "tools/bundle_installer_payloads.py", *profiles, str(output)])
+        return
     if filesystem not in ("fat32", "ext4"):
         raise SystemExit("INSTALLER_FS must be fat32 or ext4")
     installer_prepare()
-    root = Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
+    root = root_path or Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
     stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
+    if filesystem == "fat32":
+        prepare_fat32_installer_boot(root)
+        run(["python3", str(ROOT / "tools/prepare_fat32_headers.py"), str(root)])
     command = ["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root),
-               env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")]
+               str(output_path or Path(env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")))]
     # PAK2 retains the links and metadata preserved by the ext4 staging profile.
     # Keep the legacy two-positional-argument PAK1 invocation for FAT media.
     if filesystem == "ext4":
@@ -856,7 +883,7 @@ def main() -> None:
     parser.add_argument("command")
     parser.add_argument("--fs", choices=("fat32", "ext4"), help="filesystem for vdisk/complete (or VDISK_FS)")
     parser.add_argument("--image", type=Path, help="output for vdisk/complete (or VDISK_IMAGE)")
-    parser.add_argument("--installer-fs", choices=("fat32", "ext4"),
+    parser.add_argument("--installer-fs", choices=("fat32", "ext4", "both"),
                         help="filesystem for installer-system-stage (or INSTALLER_FS)")
     args = parser.parse_args()
     if (args.fs or args.image) and args.command not in ("vdisk", "complete"):

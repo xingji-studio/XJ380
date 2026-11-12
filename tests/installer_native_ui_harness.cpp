@@ -21,6 +21,8 @@ static int inject_operation, inject_error;
 static bool malformed_header, malformed_count, malformed_handle;
 static unsigned kernel_state = XJ_INST_NATIVE_JOB_QUEUED;
 static unsigned long long kernel_flags;
+static unsigned kernel_permille, kernel_stage;
+static unsigned long long kernel_done, kernel_total;
 static long long kernel_error;
 static xj_inst_native_submit last_submit;
 static MsgPrcor notify;
@@ -38,7 +40,7 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
     assert(number == XJ_INST_NATIVE_SYSCALL && operation >= 1 && operation <= 7 && !sixth);
     ++operations[operation];
     auto *header = reinterpret_cast<const xj_inst_native_header *>(request_pointer);
-    assert(header && header->version == 1 && header->bytes == request_bytes &&
+    assert(header && header->version == XJ_INST_NATIVE_VERSION && header->bytes == request_bytes &&
            !header->reserved[0] && !header->reserved[1]);
     if (inject_operation == (int)operation) return (unsigned long long)inject_error;
     if (operation != XJ_INST_NATIVE_INFO && operation != XJ_INST_NATIVE_RELEASE_TARGETS &&
@@ -55,7 +57,7 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
         info->language = XJ_INST_NATIVE_LANGUAGE_PACKAGE;
         info->filesystem = ext4_profile ? XJ_INST_NATIVE_FILESYSTEM_EXT4 : 1;
         info->flags = XJ_INST_NATIVE_INFO_SESSION | (session_ready ? XJ_INST_NATIVE_INFO_READY : 0) |
-                      (ext4_profile ? XJ_INST_NATIVE_INFO_EXT4 : 0);
+                      (ext4_profile ? XJ_INST_NATIVE_INFO_EXT4 | XJ_INST_NATIVE_INFO_FAT32 : 0);
     }
     else if (operation == XJ_INST_NATIVE_ENUMERATE)
     {
@@ -86,7 +88,8 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
         assert(request_bytes == sizeof(xj_inst_native_submit) && output_bytes == sizeof(xj_inst_native_handle));
         last_submit = *reinterpret_cast<const xj_inst_native_submit *>(header);
         assert(last_submit.session_epoch == 17 && last_submit.target_handle >= (1ULL << 32));
-        assert(last_submit.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 &&
+        assert((last_submit.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 ||
+                last_submit.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32) &&
                last_submit.mode == XJ_INST_NATIVE_MODE_FRESH &&
                last_submit.language == XJ_INST_NATIVE_LANGUAGE_PACKAGE &&
                last_submit.components == XJ_INST_NATIVE_COMPONENTS_FULL && !last_submit.reserved);
@@ -110,6 +113,10 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
             job->state = kernel_state;
             job->flags = kernel_flags;
             job->error = kernel_error;
+            job->progress_stage = kernel_stage;
+            job->progress_permille = kernel_permille;
+            job->completed_units = kernel_done;
+            job->total_units = kernel_total;
             job->package_records = 5;
             job->package_data_bytes = 123456;
         }
@@ -304,7 +311,12 @@ static installer_ui::NativeModel active_model()
     kernel_error = 0;
     installer_ui::NativeModel state = {};
     state.initialize();
+    assert(state.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4);
     assert(!state.refresh_info() && state.ready() && !state.enumerate() && state.can_confirm());
+    assert(state.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32));
+    assert(state.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32);
+    assert(!state.choose_filesystem(99));
+    assert(state.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4));
     assert(!state.submit() && state.has_job() && !state.targets.count);
     return state;
 }
@@ -332,7 +344,12 @@ static void model_tests()
     assert(!state.cancel_queued() && state.terminal() && !state.uncertain());
     assert(!state.release_terminal() && !state.has_job());
     state = active_model(); kernel_state = XJ_INST_NATIVE_JOB_RUNNING;
-    assert(!state.poll());
+    kernel_permille = 420; kernel_stage = XJ_INST_NATIVE_STAGE_COPYING; kernel_done = 51; kernel_total = 100;
+    assert(!state.poll() && state.job.progress_permille == 420 && state.job.completed_units == 51);
+    kernel_permille = 1001;
+    assert(state.poll() == -5 && state.job.progress_permille == 420 && state.query_failed);
+    kernel_permille = 420;
+    assert(!state.poll() && !state.query_failed);
     unsigned releases = operations[XJ_INST_NATIVE_RELEASE_JOB], cancels = operations[XJ_INST_NATIVE_CANCEL];
     assert(!state.close() && state.has_job());
     assert(operations[XJ_INST_NATIVE_RELEASE_JOB] == releases && operations[XJ_INST_NATIVE_CANCEL] == cancels);

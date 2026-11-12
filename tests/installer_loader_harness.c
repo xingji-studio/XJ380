@@ -1,3 +1,4 @@
+#include "../include/installer/payloads.h"
 // SPDX-License-Identifier: Apache-2.0
 // Real loader helper extraction; host substitutes only firmware/file services.
 #define size_t BOOT_SIZE_T
@@ -120,6 +121,8 @@ static UINTN file_bytes = 4097;
 static EFI_STATUS open_status, size_status, read_status, close_status, allocate_status;
 static unsigned short_read_call, read_error_call;
 static int zero_read, invalid_read, bad_allocation, high_allocation;
+static unsigned fallback_mode, map_calls, pool_calls, pool_frees;
+static int map_bad_stride, map_reserved, map_overflow, map_growing, map_pool_error;
 static unsigned alloc_calls, free_calls, close_calls, read_calls;
 static UINTN file_offset;
 static void *allocation;
@@ -128,15 +131,46 @@ static EFI_STATUS EFIAPI host_allocate(enum EFI_ALLOCATE_TYPE type, enum EFI_MEM
                                       UINTN pages, EFI_PHYSICAL_ADDRESS *address)
 {
     ++alloc_calls;
-    assert(type == AllocateMaxAddress && memory == EfiLoaderData && *address == BOOT_PACKAGE_ADDRESS_MAX);
+    assert(memory == EfiLoaderData);
+    if (type == AllocateMaxAddress) assert(*address == BOOT_PACKAGE_ADDRESS_MAX);
+    else assert(type == AllocateAnyPages || type == AllocateAddress);
     assert(pages == (file_bytes + 4095) / 4096);
+    if (fallback_mode && (type == AllocateMaxAddress || (fallback_mode == 2 && type == AllocateAnyPages)))
+        return EFI_OUT_OF_RESOURCES;
     if (EFI_ERROR(allocate_status)) return allocate_status;
     if (bad_allocation) { *address = BOOT_PACKAGE_ADDRESS_MAX + 1; return EFI_SUCCESS; }
     allocation_bytes = pages * 4096;
-    void *hint = high_allocation ? (void *)0x140000000ULL : NULL;
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS | (high_allocation ? MAP_FIXED_NOREPLACE : MAP_32BIT);
+    void *hint = type == AllocateAddress ? (void *)*address : high_allocation ? (void *)0x140000000ULL : NULL;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | (hint ? MAP_FIXED_NOREPLACE : MAP_32BIT);
     allocation = mmap(hint, allocation_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
     assert(allocation != MAP_FAILED); *address = (UINT64)allocation; memset(allocation, 0xa5, allocation_bytes);
+    return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI host_allocate_pool(enum EFI_MEMORY_TYPE memory, UINTN bytes, void **out)
+{
+    assert(memory == EfiLoaderData && bytes <= 1024U * 1024U + 4096);
+    if (map_pool_error) return EFI_OUT_OF_RESOURCES;
+    ++pool_calls; *out = malloc(bytes); assert(*out); return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI host_map_free(void *buffer)
+{
+    ++pool_frees; free(buffer); return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI host_memory_map(UINTN *bytes, EFI_MEMORY_DESCRIPTOR *map, UINTN *key,
+                                       UINTN *stride, UINT32 *version)
+{
+    ++map_calls; *key = 1; *stride = map_bad_stride ? 39 : 40; *version = 1;
+    if (!map || (map_growing && map_calls == 2))
+    {
+        *bytes = map ? *bytes + 40 : 80; return EFI_BUFFER_TOO_SMALL;
+    }
+    assert(*bytes >= 80); *bytes = 80;
+    // A non-conventional entry precedes a valid 40-byte (unaligned) entry.
+    UINT8 *raw = (UINT8 *)map; memset(raw, 0, 80);
+    store32(raw, EfiReservedMemoryType); store64(raw + 8, 0x1000); store64(raw + 24, 4096);
+    store32(raw + 40, map_reserved ? EfiReservedMemoryType : EfiConventionalMemory);
+    store64(raw + 48, high_allocation ? 0x140000000ULL : 0x31000000ULL);
+    store64(raw + 64, map_overflow ? ~(UINT64)0 : (file_bytes + 4095) / 4096);
     return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI host_free_pages(EFI_PHYSICAL_ADDRESS address, UINTN pages)
@@ -238,6 +272,18 @@ int main(int argc, char **argv)
     if (!strcmp(which, "allocate_error")) allocate_status = EFI_OUT_OF_RESOURCES;
     if (!strcmp(which, "allocate_high")) bad_allocation = 1;
     if (!strcmp(which, "above_4g")) high_allocation = 1;
+    if (!strncmp(which, "fallback_", 9))
+    {
+        fallback_mode = !strcmp(which, "fallback_any") ? 1 : 2;
+        services.GetMemoryMap = host_memory_map; services.AllocatePool = host_allocate_pool;
+        services.FreePool = host_map_free;
+        high_allocation = !strcmp(which, "fallback_above_4g");
+        map_bad_stride = !strcmp(which, "fallback_bad_stride");
+        map_reserved = !strcmp(which, "fallback_reserved");
+        map_overflow = !strcmp(which, "fallback_overflow");
+        map_growing = !strcmp(which, "fallback_growing");
+        map_pool_error = !strcmp(which, "fallback_pool_error");
+    }
     if (!strcmp(which, "chunked") || !strcmp(which, "chunked_short") || !strcmp(which, "late_read_error"))
         file_bytes = 2 * BOOT_PACKAGE_READ_CHUNK + 17;
     if (!strcmp(which, "chunked_short")) short_read_call = 2;
@@ -255,7 +301,9 @@ int main(int argc, char **argv)
     void *buffer = (void *)1; UINTN bytes = 1;
     CHAR16 path[] = {'p', 0};
     EFI_STATUS result = read_boot_package(&file, path, &buffer, &bytes, &span, already, &diagnostic);
-    if (!strcmp(which, "pages") || !strcmp(which, "chunked") || !strcmp(which, "above_4g"))
+    if (!strcmp(which, "pages") || !strcmp(which, "chunked") || !strcmp(which, "above_4g") ||
+        !strcmp(which, "fallback_any") || !strcmp(which, "fallback_address") ||
+        !strcmp(which, "fallback_above_4g") || !strcmp(which, "fallback_growing"))
     {
         assert(result == EFI_SUCCESS && bytes == file_bytes && span.bytes == bytes &&
                span.pages == (file_bytes + 4095) / 4096);
@@ -265,7 +313,8 @@ int main(int argc, char **argv)
         assert(read_calls == (file_bytes + BOOT_PACKAGE_READ_CHUNK - 1) / BOOT_PACKAGE_READ_CHUNK);
         for (UINTN i = 0; i < bytes; ++i) assert(((UINT8 *)buffer)[i] == 0x31);
         for (UINTN i = bytes; i < span.pages * 4096; ++i) assert(!((UINT8 *)buffer)[i]);
-        assert(alloc_calls == 1 && free_calls == 0 && close_calls == 1);
+        assert(alloc_calls == (fallback_mode ? fallback_mode + 1 : 1) && free_calls == 0 && close_calls == 1);
+        assert(pool_calls == pool_frees);
         if (high_allocation) assert(span.physical > 0xffffffffULL);
         host_free_pages(span.physical, span.pages);
     }
@@ -288,8 +337,14 @@ int main(int argc, char **argv)
         if (!strcmp(which, "allocate_error") || !strcmp(which, "large_package") || !strcmp(which, "limit_boundary"))
         {
             code = "PACKAGE_MEMORY_UNAVAILABLE";
-            assert(result == EFI_OUT_OF_RESOURCES && alloc_calls == 1 && !free_calls);
+            assert(result == EFI_OUT_OF_RESOURCES && alloc_calls == 2 && !free_calls);
             assert(diagnostic.file_bytes == file_bytes && !read_calls);
+        }
+        if (fallback_mode)
+        {
+            code = "PACKAGE_MEMORY_UNAVAILABLE";
+            assert(result == EFI_OUT_OF_RESOURCES && alloc_calls == 2 && !free_calls && !read_calls);
+            assert(pool_calls == pool_frees);
         }
         if (!strcmp(which, "allocate_high")) code = "PACKAGE_BAD_ALLOCATION";
         assert(!strcmp(diagnostic.code, code) && diagnostic.message && *diagnostic.message);

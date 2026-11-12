@@ -193,7 +193,7 @@ int main(int argc, char **argv)
         assert(call(XJ_INST_NATIVE_INFO, header, sizeof(*header) - 1, info, sizeof(*info)) == -EINVAL && !read_copies);
     else if (!strcmp(name, "bad-version"))
     {
-        header->version = 2;
+        header->version = XJ_INST_NATIVE_VERSION + 1;
         assert(call(XJ_INST_NATIVE_INFO, header, sizeof(*header), info, sizeof(*info)) == -EPROTONOSUPPORT);
     }
     else if (!strcmp(name, "reserved"))

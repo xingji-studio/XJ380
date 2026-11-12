@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the real session staging with controlled firmware/CPU/address adapters."""
 import os
+import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -28,7 +29,8 @@ class InstallerSessionRuntimeTests(unittest.TestCase):
                                   (PROVIDER / "include" / relative).read_text())
 
             for relative in ("installer/package.h", "installer/session.h", "installer/context.h",
-                             "installer/source_lifetime.h", "installer/jobs.h", "installer/factory.h",
+                             "installer/source_lifetime.h", "installer/jobs.h", "installer/factory.h", "installer/progress.h", "installer/payloads.h",
+                             "installer/source_reader.h", "installer/stream_index.h",
                              "installer/disk_layout.h", "installer_protocol.h", "mm/boot_memory.h",
                              "efi/installer_handoff.h", "efi/root_binding.h", "efi/boot.h", "block_access.h"):
                 header(relative)
@@ -100,11 +102,12 @@ tcb_t get_current_task();
                        "get_current_task(", "kernel_group", "scheduler_is_enabled(",
                        "installer_root_is_tmpfs_ready(",
                        "installer::retain_source(", "installer::publish_source(",
+                       "installer::read_stream_source(", "xjinstaller::stream_index_validate(",
                        "installer::quarantine_source(", "installer::validate_source(", "installer::source_node(",
                        "boot_memory::descriptor_at(", "boot_memory::validate_map(",
                        "installer::resolve_mapping(", "installer::packages_overlap(",
                        "installer::prove_boot_packages(", "installer::verify_table_closure(",
-                       "xjpak2::inspect_header(", "xjpak2::validate(")
+                       "xjpak2::inspect_header(", "xjpak2::validate(", "xjpak2::validate_indexed(")
             for line in symbols.splitlines():
                 imported = line.strip().split(" ", 1)[1]
                 self.assertTrue(imported.startswith(allowed), "unexpected runtime dependency: " + imported)
@@ -115,6 +118,7 @@ tcb_t get_current_task();
                 str(PROVIDER / "kernel/installer/session_policy.cpp"),
                 str(PROVIDER / "kernel/installer/boot_proof.cpp"),
                 str(PROVIDER / "kernel/installer/package.cpp"),
+                str(PROVIDER / "kernel/installer/stream_index.cpp"),
                 str(PROVIDER / "kernel/memory/boot_memory.cpp"),
                 "-Wl,--defsym,_kernel_start=0x20000000", "-Wl,--defsym,__ksymtab_end=0x20008000",
                 "-o", str(binary)], capture_output=True, text=True)
@@ -134,6 +138,20 @@ tcb_t get_current_task();
                                            (system, work / "legacy.pak", "pak1")):
                 subprocess.run([sys.executable, str(PROVIDER / "tools/make_pak.py"), str(folder), str(output),
                                 "--format", format], check=True, capture_output=True)
+            spec = importlib.util.spec_from_file_location('session_stream_index', ROOT/'tools/make_installer_stream_index.py')
+            index_tool = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(index_tool)
+            crc = index_tool.CRC()
+            try:
+                with (work/'system.pak').open('rb') as stream:
+                    rich = index_tool.metadata(stream, 0, (work/'system.pak').stat().st_size, False, crc)
+                with (work/'legacy.pak').open('rb') as stream:
+                    flat = index_tool.metadata(stream, 0, (work/'legacy.pak').stat().st_size, True, crc)
+                length = max((work/'system.pak').stat().st_size, (work/'legacy.pak').stat().st_size)
+                (work/'system.pak.index').write_bytes(index_tool.encode_catalog(rich, flat, length,
+                                                                               [(0, 4096, length)], crc))
+            finally:
+                crc.close()
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             scenarios = ("normal", "legacy", "bad-profile", "package-alias", "legacy-span-mismatch", "bad-map",
@@ -142,7 +160,8 @@ tcb_t get_current_task();
                          "missing-page", "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
                          "oom-root", "oom-system", "arena-budget", "source-unsupported", "source-stale",
                          "source-missing", "source-publish-failure", "retained-source-invalidated",
-                         "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
+                         "dual-ready", "dual-header", "dual-fat32-corrupt", "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
+                         "stream-ready", "stream-header", "stream-metadata",
                          "activation-user-task", "activation-null-group", "activation-scheduler-disabled",
                          "activation-root-notready", "activation-source-invalid", "activation-root-lost",
                          "activation-source-lost", "activation-revoke-active", "activation-revoke-before",

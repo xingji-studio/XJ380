@@ -114,9 +114,9 @@ bytes, depth 128, and 32 xattrs per inode. These are format/profile limits, not 
 claim that an 8 GiB resident package fits a real kernel's memory budget. The
 caller must lower them to actual staging memory, free inodes and storage.
 
-The arena is caller-owned, non-overlapping storage for 96-byte Records on the
+The arena is caller-owned, non-overlapping storage for 112-byte Records on the
 x86_64 host tested here; it has no kernel allocation dependency. A 262144-record
-arena requires approximately 24 MiB. All pointers are borrowed. The caller must
+arena requires approximately 28 MiB. All pointers are borrowed. The caller must
 pin immutable, mapped, non-user-writable package memory and arena until apply
 completes; copying a Plan does not establish those lifetimes or a device lease.
 
@@ -284,9 +284,10 @@ final write/flush may already have persisted a valid binding; error status does
 not promise nonactivation. Destructive fresh construction provides no old-or-new
 upgrade availability or package-wide rollback.
 
-The product native user installer supports a fresh full-package ext4 root
-with a FAT32 ESP. Installer intent uses the verified managed RAM root and its
-graphical entry; validation/bootstrap failures stop without another system root
+The product native user installer supports a fresh full-package ext4 or FAT32
+root with a separate FAT32 ESP. The UI defaults to ext4. Installer intent uses
+the verified managed RAM root and its graphical entry;
+validation/bootstrap failures stop without another system root
 or shell. The provider build has no product graphical entry and keeps native
 admission closed. Start/StartEx/Options, the old
 worker and rescue REBUILD_BOOT share a write policy that refuses the legacy
@@ -294,7 +295,8 @@ writers even for a Ready native session. Administrative permission alone and
 legacy disk slot numbers never authorize the native factory.
 
 The versioned opt-in boot tail preserves the legacy prefix and 96-byte root
-binding. Both packages use page-exclusive EFI LoaderData allocations. Before
+binding. The GUI package and system metadata index use page-exclusive EFI
+LoaderData allocations; regular system data stays on the source ISO. Before
 reading package bytes, kernel staging checks the complete final EFI map,
 page-rounded ownership, disjoint map/loader/kernel/boot storage and actual
 supervisor HHDM translations. The walker uses the CPU's physical-address width,
@@ -314,22 +316,24 @@ generations. A unique matching source registration is required, including its
 geometry and bridge path. Read-only 2048-byte source media are distinct from
 the factory's 512-byte target profile. Unknown transports, ambiguous/stale
 identities and unsupported paths fail closed. Source staging now retains the
-real devfs node by registration generation and an exclusive whole-source lease
-owned by the boot TCB. Publication of this source lifetime retains it to reboot;
-it does not publish a Ready installer session. Cross-TCB checks may validate
-the source lease but cannot use or transfer its I/O authority.
+real devfs node by registration generation and a whole-source exclusion lease.
+Streaming uses an authenticated hardware read-only source and bounded kernel
+worker reads. Older resident media keeps its exclusive lease owned by the boot
+TCB. Publication retains this source lifetime to reboot; it does not publish a
+Ready installer session or transfer the boot TCB's exclusive I/O authority.
 
 The native target/job service issues monotonic opaque handles bound to
 the issuing TCB cookie/TID/PID, with Admin checked before queueing. A temporary
 exclusive probe is advisory; the actual factory lease is acquired by its worker
 TCB. The service excludes the source physical disk and aliases, stale geometry,
 non-512 targets, missing flush support and conflicting leases. Requests support
-only fresh/full-package ext4, with the packaged locale unchanged. Running status
-does not read a concurrently modified factory result; final snapshots are
-published under a short lock. Failed ambiguous I/O or quiescent worker death
+fresh/full-package installation, with the packaged locale unchanged. Running
+progress is published as bounded value snapshots under the job registry lock;
+queries never read a concurrently modified factory output. Final status is
+published separately after the complete factory returns. Failed ambiguous I/O or quiescent worker death
 marks the result unknown and quarantines pins until reboot. The periodic reaper
 covers workers in a still-live kernel process as well as before-free hooks.
-The version 1 native ABI copies fixed-width requests and replies; it exposes
+The version 2 native ABI copies fixed-width requests and replies; it exposes
 opaque handles and display metadata, never kernel pointers or raw target IDs.
 The UI owns every request on its main TCB. Original-caller Admin admission,
 strict effective user-page permissions and same-owner release apply. Worker
@@ -348,14 +352,16 @@ the complete tree atomically, retaining root/cwd and `/dev` identity; boot-owned
 handoffs prepare `/pipe`, `/sock` and `/proc`. The verified root package includes
 `/system/mod/graphics.sys` in the product. Only its initialized graphics worker
 can activate the native session, followed by the standard user-process launcher.
-The unsupported FAT32/PAK1 system profile never becomes Ready.
+An old standalone FAT32/PAK1 system profile never becomes Ready. A validated
+dual-profile container enables the native FAT32 path described below.
 
-Installer packaging accepts `INSTALLER_FS=fat32|ext4`, default `ext4` in both
-Ninja generators and staging entry points. The default system payload keeps
-links and rich metadata in PAK2 for the native fresh/full-package ext4 service.
-The installer GUI root always stays PAK1. The explicit `fat32` system profile
-remains available for legacy packaging diagnostics; the native GUI refuses it
-before admitting any target writes. Build the normal supported ISO with:
+Product installer packaging accepts `INSTALLER_FS=both|fat32|ext4`, with `both`
+as the product Ninja generator default. Its ext4 payload keeps links and rich
+metadata in PAK2; its FAT32 payload uses the regular-file/directory PAK1 profile.
+The installer GUI root always stays PAK1. Single-profile overrides remain
+available for integration consumers; standalone FAT32 media retains closed
+native admission. The provider generator and direct staging helper retain
+their ext4 default. Build the normal supported dual-profile ISO with:
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
@@ -367,13 +373,15 @@ dependencies and revalidate the selected plan; skipping validated records is
 unsupported. Existing-target repair, keep-users and in-place updates need their
 own conflict/recovery policies; their legacy write paths remain refused.
 
-The resident UEFI handoff permits **4 GiB per package, 8 GiB combined**. The
+The older resident UEFI handoff permits **4 GiB per package, 8 GiB combined**. The
 product and OpenXJ380 headers share these limits without changing the handoff
 ABI. These are admission ceilings, not a promise that every VM has enough RAM.
 Packages use page-exclusive contiguous firmware allocations, including RAM
 above 4 GiB, within the bootloader's first-512-GiB direct-map alias. Firmware
-reads are bounded to 1 MiB per request. A VM must have enough contiguous RAM
-for the packages as well as firmware, the kernel and the installer itself.
+reads are bounded to 1 MiB per request. A VM using this compatibility path must
+have enough contiguous RAM for the packages, firmware, kernel and installer.
+Current product media uses the bounded streaming index described below, so the
+multi-gigabyte system data file needs no corresponding RAM allocation.
 
 The ISO embeds its packages in a FAT32 EFI image even when the installation
 target is ext4. FAT32 limits each file to **4 GiB minus one byte**; a package
@@ -573,7 +581,7 @@ allow screenshots and individual controls; a host stop never counts as a clean
 guest shutdown or successful installation.
 
 
-Current production user-facing acceptance passed on AHCI and NVMe, each with a
+Earlier production user-facing acceptance passed on AHCI and NVMe, each with a
 complete 268-record / 125,144,042-data-byte native payload, real kernel worker,
 durable GUI success, actual guest shutdown and Linux manifest/GPT/ext4/FAT/binding
 readback. Both use the final kernel prefix `6f832c33`; source ISOs remain unchanged.
@@ -586,3 +594,187 @@ launches, Control Center and two UI guest shutdowns. Linux checking after normal
 use returned zero with clean journal/orphan state and persistent account/profile
 files. This is fresh installation and normal persistence evidence, separate
 from arbitrary interrupted-upgrade or installation power-cut recovery.
+
+
+## One ISO, two target filesystem profiles
+
+The product generator defaults `INSTALLER_FS` to `both`. The installer-system
+stage builds separate immutable ext4 PAK2 and FAT32 PAK1 staging trees, then
+streams them into `out/system-payload.pak`. Its 64-byte `XJDUAL01` header contains
+six little-endian fields: 8-byte magic, u64 version (1), u64 ext4 offset (64),
+u64 ext4 bytes, u64 FAT32 offset, u64 FAT32 bytes, followed by sixteen zero bytes.
+Both packages are contiguous and exhaust the containing file exactly. The
+contained formats must be PAK2 and PAK1 respectively. The boot-file FAT32 size
+limit applies to the complete container, not just its individual payloads.
+Single-profile build overrides remain available for integration consumers.
+The complete dual data file is approximately 3.7 GB and stays on the source
+media. Current product ISOs add `system-index.pak`, bounded to 64 MiB, and the
+loader reads only that index and the small GUI package. Profile 4 retains the
+existing 880-byte handoff/BOOT_CONFIG layout. Profile 3 remains a resident
+compatibility format for older media; it is not the product's default path.
+
+The stream index's 128-byte header contains magic `XJSTRM01`, u32 version 1,
+u32 header size 128, then u64 index bytes, on-media data-file bytes, extent
+count, ext4 metadata offset/bytes, FAT32 metadata offset/bytes and extent-table
+offset. Bytes 80..119 are zero; CRC32C of the body is at 120 and CRC32C of the
+first 124 header bytes is at 124. Both metadata PAK2s precede a bounded table
+of 24-byte `{logical offset, EFI-volume byte offset, length}` extents. Logical
+extents exhaust the source file; physical extents increase without overlap
+and stay inside the authenticated loaded EFI volume.
+
+Each metadata PAK2 uses the existing namespace, parent, inode identity, link,
+mode, owner, timestamp and xattr validator. Regular data is replaced by a
+24-byte `{u64 source offset, u64 real length, u32 CRC32C, u32 zero}` descriptor.
+Real per-file and total data budgets are checked after descriptor expansion.
+Symlink text, paths and xattrs stay in the metadata allocation. The FAT32
+metadata profile explicitly includes the logical root and remains limited to
+regular files/directories. No target data is allocated during metadata checks.
+
+The source keeps a whole-device exclusion lease and a real devfs reference.
+Streaming additionally requires independently authenticated hardware read-only
+media and an unwritable node. A nonexclusive exclusion lease permits trusted
+kernel workers' source reads while still blocking overlapping filesystem leases,
+deletion and re-registration. The older resident path retains its exclusive
+boot-TCB I/O policy. A separate bounded reader uses a 64 KiB aligned bounce
+buffer for 512/2048-byte source devices; consumers use at most 128 KiB per
+chunk. No firmware handles survive ExitBootServices.
+
+After context/pin publication and before the first target request, the factory
+reads and checks all selected-profile data CRCs. Copying and independent
+readback check each file CRC again and compare complete target contents. Source
+failures stop further callbacks and preserve quarantine/lifetime rules. Only
+the small loader/kernel payload needed for the 64 MiB ESP is retained; resident
+memory does not grow with the on-media system data. The low-RAM acceptance
+configuration is 2 GiB, with separate 3 GiB boot coverage.
+
+Eight existing Linux UAPI netfilter header pairs differ only in filename case.
+FAT32 staging preserves their unmodified originals and notices under
+`/usr/share/xj380/fat32-uapi-originals`, and makes the FAT32 alias expose both
+match and target APIs in that include order. The two shared include guards
+receive distinct local target guards. The mapping and include-semantics caveat
+are recorded beside the originals; ext4 keeps the original separate headers.
+No packaged UAPI header becomes a linked kernel dependency.
+
+On older resident media, the EFI system allocation owns the entire container.
+Handoff profile 3 identifies that dual profile without changing BOOT_CONFIG or
+package-page ownership. After proving the parent span, the kernel validates both
+complete packages and retains their record arenas. Current profile 4 instead
+proves the small index span and validates both metadata plans, with regular data
+checked by the bounded source reader. A Ready dual session advertises both
+filesystem capabilities. Filesystem selection is a separate native request
+field and is rechecked by the kernel worker. Neither selection invokes legacy
+installer writes. Old single FAT32 media retains its closed legacy admission.
+
+Both target layouts have a system root first and a separate 64 MiB FAT32 ESP
+last. FAT32 roots use the GPT Basic Data type; ext4 roots retain the Linux type.
+The FAT32 profile stores the coordinator's loader source at
+`/system/boot/BOOTX64.EFI`. The default `/EFI/BOOT/BOOTX64.EFI` entry is present
+only on the ESP, whose binding is activated after verification. This avoids a
+second default EFI entry on the FAT32 root. Ordinary legacy `vdisk` staging
+retains its existing boot path.
+The FAT32 importer refuses unsupported or colliding Unicode-folded names,
+trailing dots/spaces, files above 4 GiB minus one, unsupported geometry and its
+conservative space budget before destructive I/O. It uses the existing private
+FatFs window, an exclusive whole-disk lease and caller-owned retained storage.
+It installs the FAT32 staging profile's regular files/directories, whose links
+were handled during staging. It never promises ext4 ownership, link or xattr
+semantics on FAT32.
+
+After closing and syncing the FAT32 writer, a fresh private mount checks both
+BPBs and mirrored FATs, reads every file byte back, enumerates each manifest
+directory and rejects extra, missing, duplicate or differently typed names.
+Each private root context has a fixed 1 MiB sector cache to avoid repeating
+physical reads while FatFs scans dense directories. Every request still checks
+the exclusive lease, device generation and bounds before a cache hit. Writes
+always reach the backend immediately and update the cache only after complete
+success; short I/O poisons the context. The independently allocated verifier
+starts with empty tags and shares no cached bytes with the writer. Ordinary
+mounted FAT32 filesystems and the private ESP path do not use this cache.
+The root and ESP must pass complete verification before the valid boot binding
+is published. The 96-byte root binding keeps version 1 for ext4. Version 2
+identifies FAT32: bytes 64..67 contain the nonzero volume serial and bytes
+68..79 are zero; GUID and kernel integrity fields retain their offsets. The
+loader accepts either checked version. Kernel root selection matches the GPT
+identities/type, FAT32 volume serial and root kernel before launching userspace;
+a failed bound root never falls back to another disk.
+
+## Native installation progress
+
+Native ABI version 2 extends QUERY with a stage, completed/total work units and
+an overall fraction in thousandths. `installer/progress.h` defines the shared
+kernel callback and phase weights. Formatting counts completed metadata work;
+copying counts accepted/committed data; directory, link and metadata phases
+count scanned/completed manifest work; verification counts real readback work.
+Long operations report from the worker's private state. The callback only
+publishes a small value snapshot, with no allocation, VFS call, rendering or
+wait under the registry spin lock. UI callbacks still enqueue input, and the
+main UI thread owns every request/handle.
+
+The GUI polls approximately every 500 ms and displays a bar, stage and completed
+work. Weighted percentages describe phase work, not elapsed-time estimates.
+Progress is monotonic per job and remains below 100% until terminal success
+and durable activation. A query failure retains the last valid snapshot and
+shows the existing unknown-running warning; a failed or quarantined job never
+becomes a successful 100% display.
+
+Validation entry points include `test_installer_dual_payload.py`, the dual
+session scenarios in `test_installer_session_runtime.py`, FAT32 cases in the
+actual `test_installer_factory.py` integration harness, and UI/service/job
+regressions. `tests/run_installer_native_qemu.py` accepts `--source-iso`,
+`--filesystem ext4|fat32`, `--target-mib`, `--memory-mib` (default 2048), and frozen `--kernel`/`--efi` inputs
+for separate installs from the same built ISO. The offline verifier compares
+the complete supported namespace/content profile and runs Linux filesystem
+checks on partition snapshots after guest shutdown.
+
+For a complete built ISO, prepare one fresh owned directory per filesystem,
+then keep the runner in the foreground for the entire VM lifetime:
+
+```sh
+python3 tests/run_installer_native_qemu.py prepare --work /tmp/owned-fat32-validation \
+  --root-pak out/installer-root.pak --system-pak out/system-payload.pak \
+  --source-iso XJ380-installer.iso --filesystem fat32 --target-mib 8192 --buses ahci --keyboard
+python3 tests/run_installer_native_qemu.py run --work /tmp/owned-fat32-validation --bus ahci
+python3 tests/run_installed_gui_qemu.py --install-work /tmp/owned-fat32-validation \
+  --work /tmp/owned-fat32-cold-boot
+```
+
+Use `--filesystem ext4` and a different fresh directory to test the default
+profile from the same ISO. Optional `--kernel` and `--efi` arguments pin matching
+frozen production inputs. The cold-boot runner clones the verified installed
+disk, attaches no ISO, verifies bound-root startup and uses ordinary first-user
+creation/login, desktop/dock and file-manager input. Its final host QMP quit is
+recorded explicitly and does not claim guest shutdown. Credentials remain in a
+private disposable file, outside the exported validation report.
+Use `--memory-mib 3072` on the cold-boot runner for separate 3 GiB coverage.
+
+The complete 2026-11-12 product ISO passed both filesystem paths in VMware
+Workstation with 2048 MiB RAM, four CPUs, an IDE optical source and separate
+initially zero 8 GiB SATA target disks. The exact ISO SHA-256 is
+`2584f3b81147f9dcfb704f4b581d541023f3fb30a22324841a2cd532a9254415`.
+Both runs used the production EFI/kernel, ordinary filesystem selection and
+F8 submission, actual green durable success, guest F12 shutdown, then independent
+Linux GPT/filesystem/ESP/binding and complete manifest readback.
+
+| Root filesystem | Complete manifest records | 2 GiB disk-only first boot | 3 GiB disk-only reboot |
+| --- | ---: | --- | --- |
+| FAT32 | 22,879 including logical root | Account creation, desktop, calculator and file manager | Existing-account password login and desktop |
+| ext4 | 17,231 | Account creation, desktop, calculator and file manager | Existing-account password login, desktop and concurrent calculators |
+
+Both installed disks booted with the ISO removed. FAT32 also completed normal
+guest shutdown after both desktop sessions; the ext4 desktop checks ended with
+an explicitly recorded host stop. All filesystem checks returned zero. These
+are fresh installation and ordinary GUI/persistence checks on the stated virtual
+hardware; they do not establish arbitrary interrupted-upgrade recovery.
+
+The loader read only the 34,778,533-byte GUI package and 5,164,967-byte index;
+the 3,666,484,176-byte dual system data file stayed on the ISO. FAT32 installed
+and read back 2,384,225,201 regular-file bytes on the 2 GiB guest. The IDE reader
+uses bounded bulk PIO, including odd-phase and multi-packet checks, and the
+private FAT root cache has separate writer/verifier lifetimes. Earlier loading,
+interrupted-host and pre-cache diagnostics are not final acceptance results.
+
+The FAT32 Linux export oracle explicitly selects `LC_ALL=C.UTF-8` for mtools;
+the generic command oracle's C locale otherwise substitutes underscores for
+valid Unicode long filenames. The Unicode export regression checks actual FAT
+names and contents. The complete final disk was rechecked against the unchanged
+original manifest after this host-tool correction, without repairing the disk.

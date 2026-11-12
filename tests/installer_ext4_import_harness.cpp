@@ -20,6 +20,22 @@
 using Bytes = std::vector<uint8_t>;
 using xjinstaller::Ext4ImportPhase;
 
+struct ProgressCheck
+{
+    xjinstaller::InstallProgress previous = {};
+    unsigned calls = 0;
+    static void update(void *opaque, const xjinstaller::InstallProgress &value)
+    {
+        auto &check = *static_cast<ProgressCheck *>(opaque);
+        assert(value.total && value.completed <= value.total);
+        assert(unsigned(value.stage) >= unsigned(check.previous.stage));
+        if (value.stage == check.previous.stage)
+            assert(value.total == check.previous.total && value.completed >= check.previous.completed);
+        check.previous = value;
+        ++check.calls;
+    }
+};
+
 struct Event
 {
     char kind;
@@ -415,7 +431,9 @@ int main(int argc, char **argv)
     else assert(command == "apply" && argc == 5);
     memory.status = &import->workspace->status;
     xjinstaller::Ext4ImportStatus status{};
-    result = xjinstaller::ext4_import_apply_fresh(io, 1730000010, *import->workspace, status);
+    ProgressCheck progress;
+    xjinstaller::ProgressObserver observer{ProgressCheck::update, &progress};
+    result = xjinstaller::ext4_import_apply_fresh(io, 1730000010, *import->workspace, status, nullptr, &observer);
     if (fault)
     {
         if (result != -EIO) std::cerr << "fault result " << result << " at " << memory.cut << '\n';
@@ -433,6 +451,8 @@ int main(int argc, char **argv)
     if (result) std::cerr << "apply result " << result << " phase " << unsigned(status.phase)
                           << " record " << status.last_record << '\n';
     assert(result == 0 && status.complete && !status.writer_open && !status.io_failed);
+    assert(progress.calls && progress.previous.stage == xjinstaller::InstallStage::Metadata &&
+            progress.previous.completed == progress.previous.total);
     assert(status.data_bytes_committed == import->workspace->plan.data_bytes);
     memory.status = nullptr;
     const size_t import_calls = memory.events.size();

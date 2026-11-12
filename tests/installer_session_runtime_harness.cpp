@@ -20,6 +20,7 @@
 #include <installer/session.h>
 #include <installer/context.h>
 #include <installer/source_lifetime.h>
+#include <installer/source_reader.h>
 #include <installer/jobs.h>
 #include <installer_mode.h>
 #include <installer_protocol.h>
@@ -83,7 +84,7 @@ void asm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a, uint32_t *b, uint32
     else assert(false);
 }
 
-int installer::retain_source(const XJ_INSTALLER_SOURCE &source, SourceLifetime *output)
+int installer::retain_source(const XJ_INSTALLER_SOURCE &source, SourceLifetime *output, bool read_only_stream)
 {
     ++source_calls;
     assert(output);
@@ -92,11 +93,18 @@ int installer::retain_source(const XJ_INSTALLER_SOURCE &source, SourceLifetime *
     *output = {};
     if (source_result) return source_result;
     output->identity = source;
+    output->read_only_stream = read_only_stream;
     output->reference.extent = {3, 3, 9, 9, 0, source.physical_bytes};
     output->reference.node = reinterpret_cast<vfs_node *>(0x123000);
     output->lease = 57;
     output->state = 1;
     return 0;
+}
+
+int installer::read_stream_source(void *, uint64_t, void *, size_t)
+{
+    assert(false && "boot/session publication must never read bulk source data");
+    return -EIO;
 }
 
 int installer::publish_source(SourceLifetime *source)
@@ -436,7 +444,35 @@ int main(int argc, char **argv)
     if (scenario == "ext4-pak1" || scenario == "fat32-valid" || scenario == "activation-fat32") system = legacy;
     if (scenario == "root-malformed") root.pop_back();
     if (scenario == "late-crc") system.back() ^= 0x80;
+    const bool dual = scenario.rfind("dual-", 0) == 0;
+    const bool streaming = scenario.rfind("stream-", 0) == 0;
+    if (streaming)
+    {
+        system = read_file((std::string(argv[3]) + ".index").c_str());
+        if (scenario == "stream-header") system[80] = 1;
+        if (scenario == "stream-metadata") system[130] ^= 0x80;
+    }
+    if (dual)
+    {
+        auto ext4 = system;
+        system.assign(64, 0);
+        std::memcpy(system.data(), "XJDUAL01", 8);
+        auto field = [&](size_t offset, uint64_t value)
+        { for (unsigned i = 0; i < 8; ++i) system[offset + i] = uint8_t(value >> (8 * i)); };
+        field(8, 1); field(16, 64); field(24, ext4.size());
+        field(32, 64 + ext4.size()); field(40, legacy.size());
+        system.insert(system.end(), ext4.begin(), ext4.end());
+        system.insert(system.end(), legacy.begin(), legacy.end());
+        if (scenario == "dual-header") system[48] = 1;
+        if (scenario == "dual-fat32-corrupt") system[64 + ext4.size()] = 'Y';
+    }
     BOOT_CONFIG config = configuration(root, system);
+    if (dual) config.installer_handoff.system_profile = XJ_INSTALLER_PROFILE_DUAL;
+    if (streaming)
+    {
+        config.installer_handoff.system_profile = XJ_INSTALLER_PROFILE_STREAM_INDEX;
+        config.installer_handoff.source.flags |= XJ_INSTALLER_SOURCE_READ_ONLY;
+    }
     if (scenario == "fat32-pak2" || scenario == "fat32-valid" || scenario == "activation-fat32")
         config.installer_handoff.system_profile = XJ_INSTALLER_PROFILE_FAT32_PAK1;
     std::memcpy(reinterpret_cast<void *>(installer::direct_map_base + root_physical), root.data(), root.size());
@@ -527,7 +563,8 @@ int main(int argc, char **argv)
     if (scenario == "source-publish-failure") source_publish_result = -5;
     if (scenario == "root-pak2" || scenario == "ext4-pak1" || scenario == "fat32-pak2") expected_package = -95;
     if (scenario == "root-malformed") expected_package = -7; // Declared payload exceeds the available span.
-    if (scenario == "late-crc") expected_package = -22;
+    if (scenario == "late-crc" || scenario == "dual-header" || scenario == "dual-fat32-corrupt") expected_package = -22;
+    if (scenario == "stream-header" || scenario == "stream-metadata") expected_package = -22;
     if (scenario == "oom-root") { fail_allocation = 1; expected_package = -12; }
     if (scenario == "oom-system") { fail_allocation = 2; expected_package = -12; }
     if (scenario == "arena-budget") expected_package = -12;
@@ -560,7 +597,7 @@ int main(int argc, char **argv)
         }
         else
         {
-            assert(live_allocations.size() == 2);
+            assert(live_allocations.size() == (dual || streaming ? 3U : 2U));
             installer::SessionSnapshot snapshot = {};
             assert(installer::session_snapshot(&snapshot) && snapshot.epoch == 1 && !snapshot.ready);
             assert(snapshot.profile == config.installer_handoff.system_profile);
@@ -583,6 +620,30 @@ int main(int argc, char **argv)
                        job_view.language == uint32_t(-1) && job_view.components == XJ380_INSTALLER_COMPONENT_ALL);
                 job_view.ready = true;
                 assert(installer::session_validate_job_view(job_view) == -19);
+                if (scenario == "dual-ready")
+                {
+                    assert(job_view.fat32_package && job_view.fat32_package_bytes == legacy.size());
+                    assert(job_view.package_bytes < system.size());
+                    assert(installer::session_activate_native() == 0);
+                    assert(installer::session_job_view(&job_view) && job_view.ready);
+                    assert(installer::session_validate_job_view(job_view) == 0);
+                    auto changed = job_view; ++changed.fat32_package_bytes;
+                    assert(installer::session_validate_job_view(changed) == -116);
+                    installer::session_revoke_native();
+                }
+                if (scenario == "stream-ready")
+                {
+                    assert(job_view.fat32_package && job_view.source_reader.read && job_view.source_reader.context);
+                    assert(job_view.source_reader.bytes > 0 && job_view.package_bytes < system.size());
+                    assert(installer::session_activate_native() == 0);
+                    assert(installer::session_job_view(&job_view) && job_view.ready);
+                    assert(installer::session_validate_job_view(job_view) == 0);
+                    auto changed = job_view; ++changed.source_reader.bytes;
+                    assert(installer::session_validate_job_view(changed) == -116);
+                    changed = job_view; changed.source_reader.context = nullptr;
+                    assert(installer::session_validate_job_view(changed) == -116);
+                    installer::session_revoke_native();
+                }
                 if (scenario == "retained-source-invalidated")
                 {
                     source_validation_result = -116;
@@ -604,7 +665,7 @@ int main(int argc, char **argv)
             if (source_publish_result) assert(source_publishes == 1 && source_quarantines == 1);
             assert(installer::session_source_prepare() == -19 && source_calls == 1);
             // Successful immutable arenas intentionally remain boot-lived.
-            assert(live_allocations.size() == 2);
+            assert(live_allocations.size() == (dual || streaming ? 3U : 2U));
         }
     }
     assert_unavailable();

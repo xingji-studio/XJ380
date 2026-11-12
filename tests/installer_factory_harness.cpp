@@ -49,6 +49,9 @@ static char cut_kind;
 static std::string activation_failure;
 static bool persisted, activation_written, factory_stopped, reuse_guard;
 static unsigned factory_stop_requests;
+static std::vector<uint8_t> source_data;
+static unsigned source_reads, source_failure, source_corruption, source_stop_requests;
+static bool source_stopped;
 static uint64_t activation_offset, prior_binding_offset;
 static uint8_t pending_activation[512];
 
@@ -58,7 +61,24 @@ static void observe_factory_io(vfs_node_t selected)
     assert(contexts && contexts->published && contexts->target == &node && contexts->source == &source_node);
     assert(live.count(contexts) && contexts->pinned && node.refcount >= 2 && source_node.refcount == 2);
     assert(live.count(contexts->gpt) && live.count(contexts->readback) && live.count(contexts->format));
-    assert(!factory_stopped);
+    assert(!factory_stopped && !source_stopped);
+}
+
+static int factory_source_read(void *opaque, uint64_t offset, void *output, size_t bytes)
+{
+    assert(opaque == &source_data && offset <= source_data.size() && bytes <= source_data.size() - offset);
+    assert(!spin_depth && !host_lock_depth && scheduler_enabled && interrupts_enabled);
+    assert(!factory_stopped && !source_stopped && bytes <= 131072);
+    assert(contexts && contexts->published && contexts->pinned && live.count(contexts));
+    ++source_reads;
+    if (source_reads == source_failure)
+    {
+        source_stopped = true; source_stop_requests = requests();
+        return -EIO;
+    }
+    std::memcpy(output, source_data.data() + offset, bytes);
+    if (source_reads == source_corruption && bytes) static_cast<uint8_t *>(output)[0] ^= 1;
+    return 0;
 }
 static void factory_stop()
 {
@@ -134,7 +154,7 @@ static void factory_setup(uint64_t logical_bytes = FactoryBytes)
     assert(block_access_publish_device(0,node.generation)==0);
     assert(block_access_publish_device(1,source_node.generation)==0);
     physical_device.size=logical_bytes;
-    storage.resize(FactoryBytes,0x5a);
+    storage.resize(logical_bytes < 512 * MiB ? logical_bytes : FactoryBytes,0x5a);
     for (unsigned i=0;i<16;++i)
     {
         factory_options.identities.disk[i]=uint8_t(0x10+i);
@@ -174,7 +194,7 @@ static void factory_save(const std::string &work,const std::string &tag)
 {
     assert(contexts || factory_status.complete);
     xjinstaller::DiskLayoutOptions options;
-    options.disk_bytes=FactoryBytes;options.esp_bytes=factory_options.esp_bytes;options.identities=factory_options.identities;
+    options.disk_bytes=node.size;options.filesystem=factory_options.filesystem;options.esp_bytes=factory_options.esp_bytes;options.identities=factory_options.identities;
     xjinstaller::DiskLayout layout;
     assert(xjinstaller::disk_layout_plan(options,layout)==0);
     auto export_file=[&](const std::string &suffix,uint64_t offset,uint64_t count)
@@ -199,11 +219,63 @@ int main(int argc,char **argv)
 {
     assert(argc>=4);std::string scenario=argv[1],work=argv[2];
     std::ifstream package(argv[3],std::ios::binary);input.assign(std::istreambuf_iterator<char>(package),{});assert(!input.empty());
-    factory_setup(scenario=="huge_esp" ? 131ULL*1024*MiB : FactoryBytes);
-    if (scenario=="success")
+    factory_setup(scenario=="huge_esp" ? 131ULL*1024*MiB :
+                  scenario.rfind("fat32", 0) == 0 ? 160 * MiB : FactoryBytes);
+    if (scenario.rfind("fat32", 0) == 0)
+    {
+        factory_options.filesystem = 1;
+        std::ifstream fat_package(work + "/fat32.pak", std::ios::binary);
+        input.assign(std::istreambuf_iterator<char>(fat_package), {});
+    }
+    unsigned source_preflight_reads = 0;
+    if (scenario.rfind("fat32-stream-", 0) == 0)
+    {
+        source_data = input;
+        std::ifstream metadata(work + "/fat32-indexed.pak", std::ios::binary);
+        input.assign(std::istreambuf_iterator<char>(metadata), {});
+        factory_options.source_reader = {factory_source_read, &source_data, source_data.size()};
+        xjpak2::HeaderInfo header; xjpak2::Limits limits; xjpak2::Plan plan;
+        assert(!xjpak2::inspect_header(input.data(), input.size(), limits, header));
+        std::vector<xjpak2::Record> records(header.record_count);
+        assert(!xjpak2::validate_indexed(input.data(), input.size(), limits,
+                                       {records.data(), records.size()}, plan, factory_options.source_reader));
+        for (const auto &record : records)
+            if (record.payload_external)
+                source_preflight_reads += unsigned((record.payload.size + 131071) / 131072);
+        if (scenario == "fat32-stream-preflight-error") source_failure = 1;
+        if (scenario == "fat32-stream-preflight-corrupt") source_corruption = 1;
+        if (scenario == "fat32-stream-copy-error") source_failure = source_preflight_reads + 1;
+        if (scenario == "fat32-stream-copy-corrupt") source_corruption = source_preflight_reads + 1;
+        assert(!source_reads);
+    }
+    if (scenario=="success" || scenario=="fat32-success" || scenario=="fat32-stream-success")
     {
         assert(factory_build()==0 && factory_status.complete && factory_status.activation_durable);
-        factory_clean();factory_save(work,"success");
+        factory_clean();factory_save(work,scenario);
+    }
+    else if (scenario.rfind("fat32-stream-", 0) == 0)
+    {
+        int result = factory_build();
+        assert(result == (source_failure ? -EIO : -EUCLEAN));
+        assert(factory_status.quarantined && !factory_status.activation_attempted && !activation_written);
+        if (scenario.find("preflight") != std::string::npos)
+        {
+            assert(!requests() && !factory_status.io_started);
+            assert(std::all_of(storage.begin(),storage.end(),[](uint8_t c) { return c == 0x5a; }));
+        }
+        else assert(requests() && factory_status.io_started && source_reads == source_preflight_reads + 1);
+        if (source_stopped) assert(requests() == source_stop_requests);
+    }
+    else if (scenario == "fat32-refuse")
+    {
+        for (const char *name : {"fat32-collision.pak", "fat32-invalid.pak"})
+        {
+            std::ifstream bad(work + "/" + name, std::ios::binary);
+            input.assign(std::istreambuf_iterator<char>(bad), {});
+            int result = factory_build();
+            assert((result == -EEXIST || result == -EOPNOTSUPP) && !requests());
+            factory_clean();
+        }
     }
     else if (scenario=="preflight")
     {

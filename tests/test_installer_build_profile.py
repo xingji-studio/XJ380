@@ -69,6 +69,8 @@ class InstallerBuildProfileTests(unittest.TestCase):
                         except OSError:
                             attribute_supported.append(False)
                         if filesystem == "fat32":
+                            (destination / "EFI/BOOT").mkdir(parents=True)
+                            (destination / "EFI/BOOT/BOOTX64.EFI").write_bytes(b"MZ boot payload")
                             build.fix_links(destination)
 
                     execute = build.run
@@ -110,6 +112,9 @@ class InstallerBuildProfileTests(unittest.TestCase):
                             self.assertIn(b"opaque\0\xff", records[b"/file"][9])
                     else:
                         self.assertEqual(output.read_bytes()[:8], b"XJPAK10\0")
+                        if base == ROOT:
+                            self.assertFalse((root / "EFI/BOOT/BOOTX64.EFI").exists())
+                            self.assertEqual((root / "system/boot/BOOTX64.EFI").read_bytes(), b"MZ boot payload")
                         self.assertFalse((root / "symlink").is_symlink())
                         self.assertFalse((root / "dangling").exists() or (root / "dangling").is_symlink())
                     self.assertEqual(calls[1], ("pack", arguments))
@@ -122,6 +127,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
                 with self.subTest(base=base.name, environment=environment, argument=argument), \
                      mock.patch.dict(os.environ, {"INSTALLER_FS": environment}), \
                      mock.patch.object(build, "installer_prepare"), mock.patch.object(build, "reset_dir"), \
+                     mock.patch.object(build, "prepare_fat32_installer_boot", create=True), \
                      mock.patch.object(build, "stage_full_system") as stage, mock.patch.object(build, "run"):
                     build.installer_system_stage(filesystem=argument)
                     self.assertEqual(stage.call_args.kwargs["filesystem"], expected)
@@ -193,7 +199,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     graph = output.read_text()
-                    self.assertIn("installer_fs = " + (profile or "ext4") + "\n", graph)
+                    self.assertIn("installer_fs = " + (profile or ("both" if base == ROOT else "ext4")) + "\n", graph)
                     self.assertIn("cmd = installer-system-stage --installer-fs $installer_fs\n", graph)
                     self.assertIn("cmd = installer-root-stage\n", graph)
                     for name in ("malloc", "calloc", "free", "realloc", "aligned_alloc"):
