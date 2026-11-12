@@ -1,0 +1,31 @@
+"""Exercise the actual checked page mapper and high-bit permission helpers."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_elf_loader import ROOT, function
+
+
+class EpfPageTests(unittest.TestCase):
+    def test_new_user_pages_preserve_nx_ownership_and_rollback_table_oom(self):
+        source = (ROOT / "OpenXJ380/kernel/memory/page.cpp").read_text()
+        signatures = ("void page_table_clear(", "bool page_table_get_flags(",
+                      "bool page_table_update_flags(", "bool page_map_new_user_page(")
+        with tempfile.TemporaryDirectory(prefix="xj380-epf-pages-") as directory:
+            work = Path(directory)
+            (work / "production.inc").write_text("\n\n".join(function(source, item) for item in signatures))
+            binary = work / "pages"
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-no-pie",
+                            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
+                            str(ROOT / "tests/epf_page_harness.cpp"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30,
+                           # LeakSanitizer cannot inspect threads under the
+                           # sandbox's ptrace. The harness accounts every frame.
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+                                "UBSAN_OPTIONS": "halt_on_error=1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -54,8 +54,8 @@ class Fat32GeometryTests(unittest.TestCase):
                     remaining -= len(chunk)
         return target
 
-    def test_public_cli_512_and_default_3072_linux_fsck_and_mcopy_roundtrip(self):
-        for size, arguments in ((512, ["--size-mib", "512"]), (3072, [])):
+    def test_public_cli_auto_and_explicit_sizes_linux_fsck_and_mcopy_roundtrip(self):
+        for size, arguments in ((66, []), (512, ["--size-mib", "512"]), (3072, ["--size-mib", "3072"])):
             with self.subTest(size=size):
                 image = self.work / f"fat32-{size}.img"
                 result = subprocess.run([sys.executable, str(ROOT / "OpenXJ380/tools/make_disk_image.py"),

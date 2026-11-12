@@ -216,7 +216,42 @@ def copy_app(root: Path, source: str, directory: str, executable: str | None = N
     cp(ROOT / "out" / source, destination / (executable or source))
 
 
+def copy_epf_rtld(root: Path) -> None:
+    mkdir(root / "system/lib/epf")
+    mkdir(root / "apps/epf-dynamic-demo")
+    cp(ROOT / "out/ld-epf-x86_64.epf", root / "system/lib/ld-epf-x86_64.epf")
+    cp(ROOT / "out/libepf-demo.eps", root / "system/lib/epf/libepf-demo.eps")
+    for name in ("libepf-runtime.eps", "libepf-tls.eps", "libepf-tls-ie.eps", "libepf-cxx-tls.eps"):
+        cp(ROOT / "out" / name, root / "system/lib/epf" / name)
+    cp(ROOT / "out/epf-tls-demo.epf", root / "apps/epf-dynamic-demo/epf-tls-demo.epf")
+    cp(ROOT / "out/epf-cxx-tls-demo.epf", root / "apps/epf-dynamic-demo/epf-cxx-tls-demo.epf")
+    mkdir(root / "system/include")
+    cp(provider_path("include/epf_runtime.h"), root / "system/include/epf_runtime.h")
+    cp(ROOT / "out/epf-dynamic-demo.epf", root / "apps/epf-dynamic-demo/epf-dynamic-demo.epf")
+    cp(provider_path("docs/EPF.md"), root / "apps/epf-dynamic-demo/README.md")
+
+
+def copy_native_rtld(root: Path) -> None:
+    mkdir(root / "system/lib")
+    for name in ("ld-xj380-x86_64.so.1", "libnative-demo.so.1", "libxapi.so.1",
+                 "libnative-runtime.so.1", "libnative-tls.so.1", "libnative-tls-ie.so.1", "libnative-cxx-tls.so.1"):
+        cp(ROOT / "out" / name, root / "system/lib" / name)
+    copy_app(root, "native-dynamic-demo.elf", "apps/native-dynamic-demo")
+    for name in ("native-tls-demo.elf", "native-cxx-tls-demo.elf"):
+        copy_app(root, name, "apps/native-dynamic-demo")
+    mkdir(root / "system/include")
+    cp(provider_path("include/native_runtime.h"), root / "system/include/native_runtime.h")
+    cp(provider_path("docs/ELF_DYNAMIC_LINKING.md"), root / "apps/native-dynamic-demo/README.md")
+    mkdir(root / "user")
+    for name in ("rtld-demo.elf", "librtld-demo.so.1", "xapi-demo.elf", "libxapi-demo.so.1"):
+        cp(ROOT / "out" / name, root / "user" / name)
+    cp(ROOT / "user/rtld_demo/README.md", root / "user/README-rtld-demo.md")
+    cp(ROOT / "user/xapi_demo/README.md", root / "user/README-xapi-demo.md")
+
+
 def copy_system_apps(root: Path) -> None:
+    copy_native_rtld(root)
+    copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
@@ -250,6 +285,7 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
@@ -358,8 +394,10 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     stage_full_system(vdisk_root, include_linux_compat=complete, filesystem=filesystem)
     command = [sys.executable, str(provider_path("tools", "make_disk_image.py")),
                "--root", str(vdisk_root), "--image", str(image), "--fs", filesystem,
-               "--size-mib", env("VDISK_SIZE_MIB", "3072"), "--esp-mib", env("VDISK_ESP_MIB", "64"),
                "--sudo", env("VDISK_SUDO", "")]
+    for variable, option in (("VDISK_SIZE_MIB", "--size-mib"), ("VDISK_ESP_MIB", "--esp-mib")):
+        if variable in os.environ:
+            command += [option, os.environ[variable]]
     if filesystem == "fat32" and os.environ.get("VDISK_FAT_MIB"):
         command += ["--fat-mib", os.environ["VDISK_FAT_MIB"]]
     run(command)
@@ -406,6 +444,8 @@ def installer_root_stage() -> None:
     copy_app(root, "installer.elf", "apps/installer")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
+    copy_native_rtld(root)
+    copy_epf_rtld(root)
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])
@@ -448,13 +488,21 @@ def qemu_cmd() -> str:
             f"-drive if=none,id=harddisk,file={image},index=0,format=raw "
             "-device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=harddisk,bootindex=0"
         )
+    audio_device = env("AUDIO_DEVICE", "hda").lower()
+    if audio_device == "hda":
+        audio = f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+    elif audio_device in ("sb16", "ac97"):
+        model = "sb16" if audio_device == "sb16" else "AC97"
+        audio = f"-device {model},audiodev=snd0 "
+    else:
+        raise ValueError("AUDIO_DEVICE must be hda, sb16 or ac97")
     return (
         f"{sudo_cmd}qemu-system-x86_64 --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
         f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
         f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
-        f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+        f"{audio}"
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
     )

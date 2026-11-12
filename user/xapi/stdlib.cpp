@@ -5,6 +5,9 @@
 #endif
 
 extern "C" char **environ;
+#ifdef XAPI_SHARED_RUNTIME
+extern "C" void __xapi_shared_finalize(void) __attribute__((visibility("hidden")));
+#endif
 
 namespace
 {
@@ -303,6 +306,11 @@ extern "C" int xapi_browser_heap_stats(xapi_heap::Statistics *out)
 
 extern "C" void exit(int status)
 {
+#ifdef XAPI_SHARED_RUNTIME
+    // Only shared-runtime objects carry the interpreter callback. Ordinary
+    // static XAPI links retain their established startup and exit behavior.
+    __xapi_shared_finalize();
+#endif
     enter_syscall(SYS_EXIT_GROUP, status, 0, 0, 0, 0, 0);
 }
 

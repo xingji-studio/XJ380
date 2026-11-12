@@ -341,7 +341,7 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
         window_lifetime_lock();
         WINDOWLS *window = owned_window(handle, state->owner);
         spin_lock(&paint_lock);
-        bool controls_current = state->controls_generation == state->frame_controls_generation;
+        bool controls_current = !state->retired && state->controls_generation == state->frame_controls_generation;
         spin_unlock(&paint_lock);
         if (window == state->window && window->w_sheet == state->source && controls_current)
         {

@@ -8,6 +8,7 @@
 #include <graphics/components/text_input_box.h>
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
+#include <serial_overlay.h>
 #include <syscall/syscall.h>
 #include <user/ctrlmenu.h>
 extern mouse_dec ms_dec;
@@ -25,6 +26,8 @@ static bool kb_win_d_down = false;
 static bool kb_win_space_down = false;
 static bool kb_win_shift_s_down = false;
 static bool kb_alt_tab_down = false;
+static bool kb_serial_overlay_l_down = false;
+static bool kb_serial_overlay_l_consumed = false;
 static uint8_t kb_win_keys_down = 0;
 static bool kb_win_tap_pending = false;
 static bool kb_control_center_requested = false;
@@ -87,6 +90,7 @@ static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, 
 #define KB_PS2_R_MAKE_CODE 0x13
 #define KB_PS2_D_MAKE_CODE 0x20
 #define KB_PS2_S_MAKE_CODE 0x1f
+#define KB_PS2_L_MAKE_CODE 0x26
 #define KB_PS2_SPACE_MAKE_CODE 0x39
 #define KB_PS2_LEFT_WIN_MAKE_CODE 0x5b
 #define KB_PS2_RIGHT_WIN_MAKE_CODE 0x5c
@@ -94,6 +98,7 @@ static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, 
 #define KB_USB_R_USAGE 0x15
 #define KB_USB_D_USAGE 0x07
 #define KB_USB_S_USAGE 0x16
+#define KB_USB_L_USAGE 0x0f
 #define KB_USB_SPACE_USAGE 0x2c
 #define KB_USB_LEFT_GUI_USAGE 0xe3
 #define KB_USB_RIGHT_GUI_USAGE 0xe7
@@ -106,6 +111,7 @@ enum keyboard_global_shortcut_key
     KeyboardGlobalShortcutShowDesktop,
     KeyboardGlobalShortcutLauncher,
     KeyboardGlobalShortcutScreenshot,
+    KeyboardGlobalShortcutSerialOverlay,
     KeyboardGlobalShortcutWin,
     KeyboardGlobalShortcutRightWin,
 };
@@ -630,12 +636,37 @@ static bool keyboard_handle_screenshot_shortcut(bool pressed)
     return kb_fifo.win && kb_fifo.shift;
 }
 
+static bool keyboard_handle_serial_overlay_shortcut(bool pressed)
+{
+    if (!pressed)
+    {
+        bool consumed = kb_serial_overlay_l_consumed;
+        kb_serial_overlay_l_down = false;
+        kb_serial_overlay_l_consumed = false;
+        return consumed;
+    }
+
+    if (kb_serial_overlay_l_down) return kb_serial_overlay_l_consumed;
+    kb_serial_overlay_l_down = true;
+    // Track the physical press even without modifiers: typematic repeats must
+    // not turn an already-held L into a new shortcut after Ctrl/Alt changes.
+    if (!kb_fifo.ctrl || !kb_fifo.alt || kb_fifo.shift || kb_fifo.win) return false;
+    kb_serial_overlay_l_consumed = serial_overlay_request_toggle();
+    return kb_serial_overlay_l_consumed;
+}
+
 static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key, bool pressed)
 {
     if (graphics_permissions_active())
     {
         kb_fifo.shift = kb_fifo.ctrl = kb_fifo.alt = kb_fifo.win = false;
         kb_win_tap_pending = false;
+        if (key == KeyboardGlobalShortcutSerialOverlay)
+        {
+            // A key held through a trusted dialog stays consumed until release.
+            kb_serial_overlay_l_down = pressed;
+            kb_serial_overlay_l_consumed = pressed;
+        }
         return true;
     }
     if (key == KeyboardGlobalShortcutWin || key == KeyboardGlobalShortcutRightWin)
@@ -677,6 +708,8 @@ static bool keyboard_handle_global_shortcut_key(keyboard_global_shortcut_key key
         return keyboard_handle_win_shortcut(pressed, &kb_win_space_down, KeyboardGlobalActionLauncher);
     case KeyboardGlobalShortcutScreenshot:
         return keyboard_handle_screenshot_shortcut(pressed);
+    case KeyboardGlobalShortcutSerialOverlay:
+        return keyboard_handle_serial_overlay_shortcut(pressed);
     default:
         return false;
     }
@@ -707,6 +740,8 @@ static keyboard_global_shortcut_key keyboard_ps2_global_shortcut_key(uint8_t mak
         return KeyboardGlobalShortcutShowDesktop;
     case KB_PS2_S_MAKE_CODE:
         return KeyboardGlobalShortcutScreenshot;
+    case KB_PS2_L_MAKE_CODE:
+        return KeyboardGlobalShortcutSerialOverlay;
     case KB_PS2_SPACE_MAKE_CODE:
         return KeyboardGlobalShortcutLauncher;
     default:
@@ -726,6 +761,8 @@ static keyboard_global_shortcut_key keyboard_usb_global_shortcut_key(uint8_t usa
         return KeyboardGlobalShortcutShowDesktop;
     case KB_USB_S_USAGE:
         return KeyboardGlobalShortcutScreenshot;
+    case KB_USB_L_USAGE:
+        return KeyboardGlobalShortcutSerialOverlay;
     case KB_USB_SPACE_USAGE:
         return KeyboardGlobalShortcutLauncher;
     case KB_USB_LEFT_GUI_USAGE:

@@ -125,7 +125,7 @@ static void check_services()
 {
     quiescent();
     if (phase == Desktop || phase == Dock)
-        assert((services == std::vector<std::string>{"dock", "flush"}));
+        assert((services == std::vector<std::string>{"dock", "flush", "overlay"}));
     else if (phase == Login)
         assert((services == std::vector<std::string>{"input", "dock", "mouse", "flush", "overlay"}));
     else

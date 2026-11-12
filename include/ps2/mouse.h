@@ -78,6 +78,7 @@ typedef enum mouse_type {
 
 struct GraphicsRawInput;
 void mouse_apply_input(const GraphicsRawInput &event);
+void flush_mouse_cursor_frame_if_due(SHEET_INFO *sht);
 
 extern "C" int mouse_transform_wheel_delta(int wheel);
 extern "C" void mouse_set_settings(uint64_t pointer_speed_percent, uint64_t double_click_ms);

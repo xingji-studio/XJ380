@@ -97,6 +97,7 @@ static bool graphics_permissions_active() { return permission_active; }
 static void keyboard_service_global_shortcuts() { assert(lifetime_depth == 0); ++shortcut_services; }
 static unsigned char get_keyboard_input() { return 0; }
 static void ime_reset_input() { assert(lifetime_depth == 1); ++ime_resets; }
+static void reset_task_dock_pointer() { assert(lifetime_depth == 1); }
 static void graphics_ime_poll() { assert(lifetime_depth == 0); ++ime_polls; }
 static void write_serial_fmt(const char *, ...) {}
 
@@ -134,6 +135,8 @@ static void graphics_ime_dispatch_key(const ImeRawKey &key)
     }
 }
 static unsigned pending_mouse_calls;
+static int *sht_img;
+static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
 static int manager;
 static int *xwmii = &manager;

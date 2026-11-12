@@ -14,9 +14,9 @@ inline bool supported(uint32_t value)
     return false;
 }
 
-inline int32_t interpolate(int16_t a, int16_t b, uint32_t phase)
+inline int32_t interpolate(int16_t a, int16_t b, uint32_t phase, uint32_t output_rate = rate)
 {
-    return (int32_t)a + ((int64_t)((int32_t)b - a) * phase) / rate;
+    return (int32_t)a + ((int64_t)((int32_t)b - a) * phase) / output_rate;
 }
 
 inline int16_t saturate(int64_t value)

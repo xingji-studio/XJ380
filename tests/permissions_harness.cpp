@@ -238,6 +238,19 @@ static void test_launch_credentials_and_picker()
         permissions_thread_exit(&task);
     }
     assert(closed_nodes == before + 2 && !task.permission_dialog_reader);
+
+    // Native runtime loading must work for a Custom account with no SR/NV.
+    // This read-only category does not authorize writes or neighboring paths.
+    custom(parent.permission_user, 0);
+    Node runtime{nullptr, 0, "/system/lib/ld-xj380-x86_64.so.1"};
+    Node sibling{nullptr, 0, "/system/library/private.dat"};
+    for (int operation : {IME_FILE_READ, IME_FILE_STAT, IME_FILE_LIST})
+        assert(permissions_file_access(&runtime, nullptr, operation));
+    for (int operation : {IME_FILE_WRITE, IME_FILE_READ_WRITE, IME_FILE_REMOVE})
+        assert(!permissions_file_access(&runtime, nullptr, operation));
+    assert(!permissions_file_access(&sibling, nullptr, IME_FILE_READ));
+    runtime.linkto = &system_data;
+    assert(!permissions_file_access(&runtime, nullptr, IME_FILE_READ));
 }
 
 static PermissionPrompt await_prompt()

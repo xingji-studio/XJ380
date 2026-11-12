@@ -21,6 +21,7 @@
 #include <mm/frame.h>
 #include <mutex.h>
 #include <graphics/task_dock.h>
+#include <graphics/task_dock_layout.h>
 #include <nvme/nvme.h>
 #include <pci/pci.h>
 #include <pipe.h>
@@ -158,12 +159,36 @@ static mutex_t task_dock_render_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0
 struct TASK_DOCK_RENDER_ITEM
 {
     TaskDockIcon icon;
+    uint64_t dock_id;
     bool in_focus;
 };
 
 static volatile bool task_dock_dirty;
 static volatile uint64_t task_dock_generation;
 static bool icon_worker_started;
+static uint64_t task_dock_sequence;
+
+// Presentation state belongs to the graphics worker and is serialized with
+// painting. Snapshots retain icons, never application window/node pointers.
+static TASK_DOCK_RENDER_ITEM *shown_dock_items;
+static int shown_dock_count;
+static TaskDockLayout shown_dock_layout;
+static TaskDockPanel shown_dock_panel;
+static TaskDockRect painted_dock_panel;
+static TaskDockRect painted_dock_overflow;
+static int painted_dock_slots;
+static int shown_dock_width, shown_dock_height;
+static bool dock_panel_open;
+static int dock_panel_page;
+
+struct TASK_DOCK_POINTER_CAPTURE
+{
+    bool active;
+    TaskDockHitType type;
+    uint64_t dock_id;
+};
+
+static TASK_DOCK_POINTER_CAPTURE dock_pointer_capture[2];
 
 static int snapshot_task_dock(TASK_DOCK_RENDER_ITEM **items_out)
 {
@@ -194,7 +219,7 @@ static int snapshot_task_dock(TASK_DOCK_RENDER_ITEM **items_out)
         {
             if (!item->mcount) continue;
             retain_task_dock_icon(item->icon);
-            items[index++] = {item->icon, item->in_focus};
+            items[index++] = {item->icon, item->dock_id, item->in_focus};
         }
         spin_unlock(&task_dock_lock);
         *items_out = items;
@@ -203,48 +228,172 @@ static int snapshot_task_dock(TASK_DOCK_RENDER_ITEM **items_out)
     return -1;
 }
 
-static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, int index)
+static void release_task_dock_snapshot(TASK_DOCK_RENDER_ITEM *items, int count)
 {
-    constexpr int height = 87;
-    SHEET_BUFFER tile[64 * height] = {};
-    for (int y = 39; y < height; ++y)
-        for (int x = 0; x < 64; ++x) tile[y * 64 + x] = DOCK_COL;
+    for (int index = 0; index < count; ++index) release_task_dock_icon(items[index].icon);
+    free(items);
+}
+
+static void publish_task_dock_pixels(const TaskDockRect &rect, const SHEET_BUFFER *pixels)
+{
+    SHEET_BUFFER transparent[64 * 64] = {};
+    // Copy bounded tiles under the sheet lifetime/geometry lock. Preparing,
+    // blending, allocating and compositor refresh all remain outside it.
+    for (int cy = 0; cy < rect.height; cy += 64)
+    {
+        for (int cx = 0; cx < rect.width; cx += 64)
+        {
+            int width = rect.width - cx < 64 ? rect.width - cx : 64;
+            int height = rect.height - cy < 64 ? rect.height - cy : 64;
+            lock_sheet_manager();
+            SHEET *sheet = dock_ct_sheet;
+            if (sheet && sheet->buffer)
+            {
+                int left = rect.x + cx < 0 ? 0 : rect.x + cx;
+                int top = rect.y + cy < 0 ? 0 : rect.y + cy;
+                int right = rect.x + cx + width;
+                int bottom = rect.y + cy + height;
+                if (right > (int)sheet->width) right = (int)sheet->width;
+                if (bottom > (int)sheet->height) bottom = (int)sheet->height;
+                if (left < right && top < bottom)
+                {
+                    for (int row = top; row < bottom; ++row)
+                    {
+                        const SHEET_BUFFER *source = pixels ?
+                            pixels + (size_t)(row - rect.y) * rect.width + left - rect.x : transparent;
+                        memcpy((SHEET_BUFFER *)sheet->buffer + (size_t)row * sheet->width + left,
+                               source, (size_t)(right - left) * sizeof(SHEET_BUFFER));
+                    }
+                    sheet_manager_note_mutation();
+                }
+            }
+            unlock_sheet_manager();
+        }
+    }
+    refresh_part_sheet(sht_img, rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+}
+
+static void compose_task_dock_icon(SHEET_BUFFER *tile, int stride, int left, int top,
+                                   const TASK_DOCK_RENDER_ITEM *item)
+{
     const SHEET_BUFFER *pixels = item ? task_dock_icon_pixels(item->icon) : NULL;
     if (pixels)
-        for (int offset = 0; offset < 64 * 64; ++offset)
-            tile[offset] = LCD_AlphaBlend(pixels[offset], tile[offset], pixels[offset].a);
+    {
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+            {
+                SHEET_BUFFER &destination = tile[(top + y) * stride + left + x];
+                const SHEET_BUFFER &source = pixels[y * 64 + x];
+                destination = LCD_AlphaBlend(source, destination, source.a);
+            }
+    }
     else if (item)
         for (int y = 12; y < 52; ++y)
-            for (int x = 12; x < 52; ++x) tile[y * 64 + x] = {80, 132, 190, 255};
+            for (int x = 12; x < 52; ++x) tile[(top + y) * stride + left + x] = {80, 132, 190, 255};
     if (item)
     {
         int width = item->in_focus ? 16 : 4;
-        int left = item->in_focus ? 24 : 30;
+        int ball_left = item->in_focus ? 24 : 30;
         SHEET_BUFFER focused_color = WIN_BLUE;
         SHEET_BUFFER inactive_color = BGRAY;
         for (int y = 0; y < 4; ++y)
             for (int x = 0; x < width; ++x)
                 if ((item->in_focus ? in_focus_window_dock_ball_bitmap[y][x] :
                                      out_focus_window_dock_ball_bitmap[y][x]) == '#')
-                    tile[(y + 71) * 64 + x + left] = item->in_focus ? focused_color : inactive_color;
+                    tile[(top + y + 71) * stride + left + x + ball_left] =
+                        item->in_focus ? focused_color : inactive_color;
     }
-    int x = task_dock_index_bx + 80 * index;
-    int y = (int)sht_img->scry - height;
-    // The fixed dock sheet outlives application windows. Publish a small tile
-    // under its lifetime/geometry lock; decoding and blending happened above.
-    lock_sheet_manager();
-    SHEET *sheet = dock_ct_sheet;
-    if (sheet && sheet->buffer && x >= 0 && y >= 0 && x < (int)sheet->width && y < (int)sheet->height)
+}
+
+static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, const TaskDockRect &rect,
+                                 bool overflow = false)
+{
+    SHEET_BUFFER tile[64 * TASK_DOCK_HEIGHT] = {};
+    int right = (int)((uint64_t)sht_img->scrx * 3 / 4);
+    for (int y = 0; y < rect.height; ++y)
     {
-        int width = (int)sheet->width - x < 64 ? (int)sheet->width - x : 64;
-        int rows = (int)sheet->height - y < height ? (int)sheet->height - y : height;
-        for (int row = 0; row < rows; ++row)
-            memcpy((SHEET_BUFFER *)sheet->buffer + (size_t)(y + row) * sheet->width + x,
-                   tile + row * 64, (size_t)width * sizeof(SHEET_BUFFER));
-        sheet_manager_note_mutation();
+        int bar_y = rect.y + y - ((int)sht_img->scry - 48);
+        for (int x = 0; x < rect.width; ++x)
+            if (bar_y >= 0 && (rect.x + x < right || rect.x + x - right <= bar_y))
+                tile[y * rect.width + x] = DOCK_COL;
     }
-    unlock_sheet_manager();
-    refresh_part_sheet(sht_img, x, y, x + 64, y + height);
+    if (overflow)
+    {
+        SHEET_BUFFER background = dock_panel_open ? SHEET_BUFFER{210, 230, 255, 255} :
+                                                    SHEET_BUFFER{237, 244, 255, 242};
+        SHEET_BUFFER dots = WIN_BLUE;
+        for (int y = 8; y < 56; ++y)
+            for (int x = 2; x < rect.width - 2; ++x) tile[y * rect.width + x] = background;
+        int dot_size = rect.width >= 40 ? 6 : 2;
+        for (int dot = -1; dot <= 1; ++dot)
+        {
+            int left = rect.width / 2 + dot * (dot_size + 6) - dot_size / 2;
+            for (int y = 29; y < 29 + dot_size; ++y)
+                for (int x = left; x < left + dot_size; ++x)
+                    if (x >= 0 && x < rect.width) tile[y * rect.width + x] = dots;
+        }
+        int ball_width = item && item->in_focus ? 16 : 4;
+        if (ball_width > rect.width) ball_width = rect.width;
+        for (int y = 71; y < 75; ++y)
+            for (int x = 0; x < ball_width; ++x)
+                tile[y * rect.width + (rect.width - ball_width) / 2 + x] =
+                    item && item->in_focus ? dots : SHEET_BUFFER{128, 128, 128, 255};
+    }
+    else if (item) compose_task_dock_icon(tile, rect.width, 0, 0, item);
+    publish_task_dock_pixels(rect, tile);
+}
+
+static void erase_task_dock_panel()
+{
+    if (painted_dock_panel.width > 0) publish_task_dock_pixels(painted_dock_panel, NULL);
+    painted_dock_panel = {};
+}
+
+static void close_task_dock_panel()
+{
+    // Erase synchronously before another menu is placed in the same overlay.
+    // A deferred erase could otherwise destroy that menu on the next repaint.
+    erase_task_dock_panel();
+    dock_panel_open = false;
+    dock_panel_page = 0;
+    shown_dock_panel = {};
+    flush_task_dock();
+}
+
+static bool paint_task_dock_panel(const TaskDockPanel &panel, const TASK_DOCK_RENDER_ITEM *items)
+{
+    const TaskDockRect &rect = panel.rect;
+    SHEET_BUFFER *pixels = (SHEET_BUFFER *)malloc((size_t)rect.width * rect.height * sizeof(*pixels));
+    if (!pixels) return false;
+    SHEET target = {};
+    target.buffer = pixels;
+    target.width = rect.width;
+    target.height = rect.height;
+    SHEET_BUFFER edge = WIN_BLUE;
+    for (int y = 0; y < rect.height; ++y)
+        for (int x = 0; x < rect.width; ++x)
+            pixels[y * rect.width + x] = x == 0 || y == 0 || x == rect.width - 1 || y == rect.height - 1 ?
+                                         edge : SHEET_BUFFER{237, 244, 255, 242};
+    for (int index = 0; index < panel.count; ++index)
+    {
+        int left = TASK_DOCK_PANEL_PADDING + (index % panel.columns) * TASK_DOCK_STEP + 8;
+        int top = TASK_DOCK_PANEL_PADDING + (index / panel.columns) * TASK_DOCK_STEP;
+        compose_task_dock_icon(pixels, rect.width, left, top, &items[panel.first + index]);
+    }
+    int footer_y = rect.height - TASK_DOCK_PANEL_FOOTER;
+    char position[48];
+    snprintf(position, sizeof(position), "%d / %d", panel.page + 1, panel.pages);
+    text_draw_in_rect(&target, position, BLACK, 40, footer_y, rect.width - 80,
+                      TASK_DOCK_PANEL_FOOTER, 10, false, true);
+    SHEET_BUFFER disabled = BGRAY;
+    text_draw_in_rect(&target, "<", panel.page > 0 ? edge : disabled,
+                      0, footer_y, 40, TASK_DOCK_PANEL_FOOTER, 10, false, true);
+    text_draw_in_rect(&target, ">", panel.page + 1 < panel.pages ? edge : disabled,
+                      rect.width - 40, footer_y, 40, TASK_DOCK_PANEL_FOOTER, 10, false, true);
+    publish_task_dock_pixels(rect, pixels);
+    free(pixels);
+    painted_dock_panel = rect;
+    return true;
 }
 
 extern bool have_full_screen_app;
@@ -277,8 +426,14 @@ void task_dock_service_init()
 
 void service_task_dock()
 {
-    if (user_dock_owns_dock_sheet || have_full_screen_app || !sht_img || !dock_ct_sheet) return;
+    if (user_dock_owns_dock_sheet || !sht_img || !dock_ct_sheet) return;
+    if (have_full_screen_app)
+    {
+        if (dock_panel_open) reset_task_dock_pointer();
+        return;
+    }
     if (!icon_worker_started && process_task_dock_icon()) flush_task_dock();
+    if (shown_dock_width != (int)sht_img->scrx || shown_dock_height != (int)sht_img->scry) flush_task_dock();
     if (!__atomic_exchange_n(&task_dock_dirty, false, __ATOMIC_ACQ_REL)) return;
     if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
     uint64_t generation = __atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE);
@@ -286,22 +441,155 @@ void service_task_dock()
     int count = snapshot_task_dock(&items);
     if (count >= 0)
     {
-        int capacity = sht_img->scrx > (uint32_t)task_dock_index_bx ?
-                       ((int)sht_img->scrx - task_dock_index_bx + 79) / 80 : 0;
-        int rendered = count < capacity ? count : capacity;
-        for (int index = 0; index < capacity; ++index)
+        TaskDockLayout layout = task_dock_layout(sht_img->scrx, sht_img->scry, count, task_dock_index_bx);
+        TaskDockPanel panel = task_dock_panel(layout, sht_img->scrx, dock_panel_page);
+        if (!layout.hidden || !panel.pages) dock_panel_open = false;
+        dock_panel_page = panel.page;
+        erase_task_dock_panel();
+        if (painted_dock_overflow.width > 0) paint_task_dock_item(NULL, painted_dock_overflow);
+        painted_dock_overflow = {};
+        int slots = layout.visible;
+        int clear_slots = painted_dock_slots > slots ? painted_dock_slots : slots;
+        for (int index = 0; index < clear_slots; ++index)
         {
-            if (__atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE) != generation)
-            {
-                __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
-                break;
-            }
-            paint_task_dock_item(index < rendered ? &items[index] : NULL, index);
+            TaskDockRect rect = {task_dock_index_bx + TASK_DOCK_STEP * index, layout.top, 64, TASK_DOCK_HEIGHT};
+            paint_task_dock_item(index < slots ? &items[index] : NULL, rect);
         }
-        for (int index = 0; index < count; ++index) release_task_dock_icon(items[index].icon);
+        painted_dock_slots = slots;
+        if (layout.hidden)
+        {
+            TASK_DOCK_RENDER_ITEM folded = {};
+            for (int index = layout.visible; index < count; ++index)
+                folded.in_focus = folded.in_focus || items[index].in_focus;
+            paint_task_dock_item(&folded, layout.overflow, true);
+            painted_dock_overflow = layout.overflow;
+        }
+        bool painted = !dock_panel_open || paint_task_dock_panel(panel, items);
+        if (painted && __atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE) == generation)
+        {
+            // Hit testing needs identities only. Do not pin decoded images for
+            // closed windows while a fullscreen application suspends painting.
+            for (int index = 0; index < count; ++index)
+            {
+                release_task_dock_icon(items[index].icon);
+                items[index].icon = 0;
+            }
+            release_task_dock_snapshot(shown_dock_items, shown_dock_count);
+            shown_dock_items = items;
+            shown_dock_count = count;
+            shown_dock_layout = layout;
+            shown_dock_panel = dock_panel_open ? panel : TaskDockPanel{};
+            shown_dock_width = sht_img->scrx;
+            shown_dock_height = sht_img->scry;
+            items = NULL;
+        }
+        else
+        {
+            __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
+            // Partial/stale painting must never activate an icon from the old
+            // layout. The next successful render publishes matching hit data.
+            release_task_dock_snapshot(shown_dock_items, shown_dock_count);
+            shown_dock_items = NULL;
+            shown_dock_count = 0;
+            shown_dock_layout = {};
+            shown_dock_panel = {};
+        }
     }
     else __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
-    free(items);
+    if (items) release_task_dock_snapshot(items, count);
+    mutex_unlock(&task_dock_render_lock);
+}
+
+bool task_dock_pointer(int x, int y, unsigned button, bool pressed, WINDOWLSP *menu_target)
+{
+    if (menu_target) *menu_target = NULL;
+    if (button < 1 || button > 2 || !sht_img || have_full_screen_app || user_dock_owns_dock_sheet) return false;
+    service_task_dock();
+    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return false;
+    TaskDockHit hit = task_dock_hit(shown_dock_layout, shown_dock_panel, dock_panel_open, x, y,
+                                   task_dock_index_bx);
+    uint64_t id = hit.type == TaskDockHitType::Icon && hit.index < shown_dock_count ?
+                      shown_dock_items[hit.index].dock_id : 0;
+    TASK_DOCK_POINTER_CAPTURE &capture = dock_pointer_capture[button - 1];
+    if (pressed)
+    {
+        bool consumed = hit.type != TaskDockHitType::None || dock_panel_open;
+        capture = {consumed, hit.type, id};
+        if (dock_panel_open && hit.type == TaskDockHitType::None) close_task_dock_panel();
+        mutex_unlock(&task_dock_render_lock);
+        return consumed;
+    }
+    TASK_DOCK_POINTER_CAPTURE saved = capture;
+    capture = {};
+    if (!saved.active)
+    {
+        mutex_unlock(&task_dock_render_lock);
+        return false;
+    }
+    WINDOWLSP target = NULL;
+    if (saved.type == hit.type && saved.dock_id == id)
+    {
+        if (hit.type == TaskDockHitType::Icon && id)
+        {
+            // The caller holds the window lifetime guard. Resolve the retained
+            // dock identity under the metadata lock, then act after unlocking.
+            spin_lock(&task_dock_lock);
+            for (TDB_t item = first_dock_block; item; item = item->next)
+                if (item->dock_id == id) { target = item->windowls; break; }
+            spin_unlock(&task_dock_lock);
+            if (dock_panel_open) close_task_dock_panel();
+        }
+        else if (button == 1 && hit.type == TaskDockHitType::Overflow)
+        {
+            if (dock_panel_open) close_task_dock_panel();
+            else { dock_panel_open = true; dock_panel_page = 0; flush_task_dock(); }
+        }
+        else if (button == 1 && hit.type == TaskDockHitType::PreviousPage && dock_panel_page > 0)
+        {
+            --dock_panel_page;
+            flush_task_dock();
+        }
+        else if (button == 1 && hit.type == TaskDockHitType::NextPage &&
+                 dock_panel_page + 1 < shown_dock_panel.pages)
+        {
+            ++dock_panel_page;
+            flush_task_dock();
+        }
+    }
+    mutex_unlock(&task_dock_render_lock);
+    if (target && window_contains(xwmii, target))
+    {
+        if (button == 1) restore_and_focus_window(xwmii, sht_img, target);
+        else if (menu_target) *menu_target = target;
+    }
+    return true;
+}
+
+bool task_dock_scroll(int x, int y, int delta)
+{
+    if (!delta || !sht_img || have_full_screen_app || user_dock_owns_dock_sheet) return false;
+    service_task_dock();
+    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return false;
+    bool consumed = dock_panel_open && shown_dock_panel.rect.contains(x, y);
+    if (consumed)
+    {
+        int page = dock_panel_page + (delta > 0 ? -1 : 1);
+        if (page >= 0 && page < shown_dock_panel.pages)
+        {
+            dock_panel_page = page;
+            flush_task_dock();
+        }
+    }
+    mutex_unlock(&task_dock_render_lock);
+    return consumed;
+}
+
+void reset_task_dock_pointer()
+{
+    if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
+    dock_pointer_capture[0] = {};
+    dock_pointer_capture[1] = {};
+    if (dock_panel_open) close_task_dock_panel();
     mutex_unlock(&task_dock_render_lock);
 }
 
@@ -310,16 +598,28 @@ void abort_task_dock_render_for_process(pcb_t process)
     if (process && mutex_abort_for_process(&task_dock_render_lock, process)) flush_task_dock();
 }
 
-void register_task_dock(WINDOWLSP window)
+TDB_t prepare_task_dock_entry()
 {
-    if (user_dock_owns_dock_sheet || !window) return;
     TDB_t item = (TDB_t)calloc(1, sizeof(TASK_DOCK_BLOCK));
-    if (!item) return;
+    if (!item) return NULL;
     strcpy(item->path, "/system/resources/icon/unknowexe.png");
     item->icon = prepare_task_dock_icon(item->path);
     item->mcount = 1;
+    return item;
+}
+
+void register_task_dock(WINDOWLSP window, TDB_t item)
+{
+    if (!item) return;
+    if (user_dock_owns_dock_sheet || !window)
+    {
+        release_task_dock_icon(item->icon);
+        free(item);
+        return;
+    }
     item->windowls = window;
     spin_lock(&task_dock_lock);
+    item->dock_id = ++task_dock_sequence;
     TDB_t tail = first_dock_block;
     while (tail->next) tail = tail->next;
     tail->next = item;
@@ -362,10 +662,13 @@ void focus_window_dock(WINDOWLSP window)
     flush_task_dock();
 }
 
-void change_task_dock_icon(WINDOWLSP window, char *path)
+void change_task_dock_icon(WINDOWLSP window, const char *path, TaskDockIcon icon)
 {
-    if (user_dock_owns_dock_sheet || !window) return;
-    TaskDockIcon icon = prepare_task_dock_icon(path);
+    if (user_dock_owns_dock_sheet || !window)
+    {
+        release_task_dock_icon(icon);
+        return;
+    }
     TaskDockIcon retired = 0;
     bool found = false;
     spin_lock(&task_dock_lock);

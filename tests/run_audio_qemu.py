@@ -19,6 +19,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.ninja_build import qemu_cmd
+from audio_capture_check import check_capture
 
 
 def run(command):
@@ -47,6 +48,8 @@ def main():
     parser.add_argument("--memory", type=int, default=2048)
     parser.add_argument("--mp3-seconds", type=int, default=1)
     parser.add_argument("--no-fault", action="store_true", help="exercise normal playback without fault injection")
+    parser.add_argument("--device", choices=("hda", "sb16", "ac97"), default="hda")
+    parser.add_argument("--device-only", action="store_true", help="prepare the disposable disk without starting QEMU")
     parser.add_argument("--codec", help="Override the project's HDA_CODEC setting")
     parser.add_argument("--audio-source", type=Path,
                         help="optional previous kernel/audio/audio.cpp for reproducing the regression")
@@ -72,7 +75,7 @@ def main():
                        ["-I" + str(ROOT / "kernel/audio")])
         command[command.index("out/kernel/audio/audio.o")] = str(work / "old-audio.o")
     if not args.no_fault:
-        command += ["--wrap=_Z18hda_audio_progressPy", str(work / "fault.o")]
+        command += ["--wrap=_Z13audio_backendv", str(work / "fault.o")]
     run(command)
     disk = work / "system.img"
     run(["cp", "--reflink=auto", "--sparse=always", "--", image, disk])
@@ -85,12 +88,15 @@ def main():
                                 (work / "tone.wav", "::/audio-probe.wav"),
                                 (ROOT / "resources/星星点灯.mp3", "::/xaudio-test.mp3")):
         run(["mcopy", "-o", "-i", str(disk) + "@@1048576", source, destination])
+    run(["mcopy", "-o", "-i", str(disk) + "@@1048576",
+         ROOT / "OpenXJ380/resources/licenses/es1371.txt", "::/system/licenses/es1371.txt"])
     for module in sorted((ROOT / "out").glob("*.sys")):
         run(["mcopy", "-o", "-i", str(disk) + "@@1048576", module, "::/system/mod/" + module.name])
     serial = work / "serial.log"
     defaults = shlex.split(qemu_cmd())
     backend = defaults[defaults.index("-audiodev") + 1] if args.backend == "sdl" else args.backend + ",id=snd0"
-    codec = next(value for value in defaults if value.startswith("hda-") and ",audiodev=" in value)
+    codec = "hda-output,use-timer=off,audiodev=snd0"
+    codec = next((value for value in defaults if value.startswith("hda-") and ",audiodev=" in value), codec)
     if args.codec is not None:
         codec = args.codec + ",audiodev=snd0"
     if args.backend == "wav":
@@ -102,7 +108,12 @@ def main():
                "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
                "-audiodev", backend,
                "-device", "ich9-intel-hda", "-device", codec]
+    if args.device != "hda":
+        command = command[:-4] + ["-device", ("sb16" if args.device == "sb16" else "AC97") + ",audiodev=snd0"]
     (work / "command.json").write_text(json.dumps(command, indent=2) + "\n")
+    if args.device_only:
+        print("Prepared disk:", disk, flush=True)
+        return
     content = ""
     with (work / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=log, stderr=log,
@@ -116,7 +127,7 @@ def main():
                     process.stdin.write("sendkey ret\n")
                     process.stdin.flush()
                     entered = True
-                if "AUDIO_RUNTIME COMPLETE" in content:
+                if "AUDIO_RUNTIME COMPLETE failures=0\n" in content or "AUDIO_RUNTIME COMPLETE failures=1\n" in content:
                     break
                 time.sleep(.1)
             if process.poll() is None:
@@ -129,7 +140,7 @@ def main():
                 process.wait(timeout=5)
     print("\n".join(line for line in content.splitlines()
                     if "audio:" in line or "XAudio:" in line or "AUDIO_RUNTIME" in line), flush=True)
-    result = {"serial": str(serial), "backend": backend, "codec": codec, "mp3_seconds": args.mp3_seconds,
+    result = {"serial": str(serial), "device": args.device, "backend": backend, "codec": codec if args.device == "hda" else None, "mp3_seconds": args.mp3_seconds,
               "fault_injection": not args.no_fault, "stopped_via_host_quit": True,
               "clean_guest_shutdown_claim": False}
     result["passed"] = "AUDIO_RUNTIME COMPLETE failures=0" in content
@@ -138,10 +149,8 @@ def main():
     else:
         result["passed"] &= "audio: DMA" not in content and "audio: HDA loss" not in content
     if args.backend == "wav":
-        with wave.open(str(work / "capture.wav"), "rb") as captured:
-            samples = struct.iter_unpack("<h", captured.readframes(captured.getnframes()))
-            result["peak"] = max((abs(value[0]) for value in samples), default=0)
-        result["passed"] &= result["peak"] > 0
+        result["capture"] = check_capture(work / "capture.wav")
+        result["passed"] &= result["capture"]["passed"]
     result["passed"] &= "Page fault virtual address (cr2)" not in content
     (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2), flush=True)

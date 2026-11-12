@@ -1,4 +1,4 @@
-"""Exercise the production ELF mapper without borrowing the target CR3."""
+"""Exercise production ELF/EPF loading without borrowing the target CR3."""
 from pathlib import Path
 import os
 import subprocess
@@ -32,6 +32,11 @@ class ElfLoaderTests(unittest.TestCase):
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("#pragma once\n")
             (work / "mm/uaccess.h").write_text((ROOT / "OpenXJ380/include/mm/uaccess.h").read_text())
+            (work / "epf.h").write_text((ROOT / "OpenXJ380/include/epf.h").read_text())
+            (work / "epf_format.h").write_text((ROOT / "OpenXJ380/include/epf_format.h").read_text())
+            epf = (ROOT / "OpenXJ380/kernel/user/epf.cpp").read_text()
+            (work / "epf.production.inc").write_text("\n".join(
+                line for line in epf.splitlines() if not line.startswith("#include")))
             structure = source[source.index("typedef struct loaded_user_elf"):
                                source.index("} loaded_user_elf_t;") + len("} loaded_user_elf_t;")]
             (work / "production.inc").write_text(structure + "\n" +
