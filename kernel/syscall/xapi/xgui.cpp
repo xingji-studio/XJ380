@@ -15,6 +15,7 @@
 #include <graphics/sheet.h>
 #include <graphics/svg.h>
 #include <graphics/window/window.h>
+#include <graphics/task_dock.h>
 #include <graphics/window/paint.h>
 #include <krlibc.h>
 #include <mm/frame.h>
@@ -282,11 +283,20 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     }
     memset(WindowHandle, 0, sizeof(WINDOW_HANDLE));
     uint8_t        window_type  = window_info.sets & XWIN_TYPE_MASK;
-    bool           created      = false;
+    WINDOWLS *prepared = NULL;
+    TDB_t dock_entry = NULL;
     if (window_type == XWIN_NORMAL)
     {
-        created = create_window(xwmii, sht_img, &WindowHandle->WindowNodePtr, title ? title : (char *)"",
-                                window_info.width, window_info.height);
+        prepared = prepare_normal_window(xwmii, sht_img, title ? title : "", window_info.width,
+                                         window_info.height, (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0);
+        if (prepared) dock_entry = prepare_task_dock_entry();
+    }
+    WindowLifetimeGuard lifetime;
+    bool created = false;
+    if (window_type == XWIN_NORMAL)
+    {
+        created = prepared && publish_normal_window(xwmii, sht_img, prepared, dock_entry);
+        if (created) WindowHandle->WindowNodePtr = prepared;
     }
     else if (window_type == XWIN_FRAME_OFF)
     {
@@ -321,12 +331,6 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
         free(WindowHandle);
         free(title);
         return false;
-    }
-
-    if (WindowHandle->WindowNodePtr != NULL)
-    {
-        set_window_maximize_support(xwmii, sht_img, WindowHandle->WindowNodePtr,
-                                    (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0);
     }
 
     uint64_t user_handle = (uint64_t)WindowHandle;
@@ -367,17 +371,26 @@ int do_xapi_CloseWindow(uint64_t handle)
 
 int do_xapi_SetIcon(uint64_t handle, uint64_t path)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL || path == 0) return false;
-
-    char          *NewPath      = vfs_cwd_path_build((char *)path);
-    if (NewPath == NULL) return false;
-
-    change_task_dock_icon(WindowHandle->WindowNodePtr, NewPath);
-
-    free(NewPath);
-
-    return true;
+    if (!xwmii || !handle || !path) return false;
+    char *icon_path = xapi_build_gui_path(path);
+    if (!icon_path) return false;
+    TaskDockIcon icon = prepare_task_dock_icon(icon_path);
+    bool updated = false;
+    {
+        WindowLifetimeGuard lifetime;
+        // The target may have closed during the file read. Resolve the published
+        // handle here so a recycled window node cannot receive the old icon.
+        for (WINDOWLS *window = xwmii->start; window; window = window->next)
+        {
+            if (window->ime_user_handle != handle) continue;
+            change_task_dock_icon(window, icon_path, icon);
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) release_task_dock_icon(icon);
+    free(icon_path);
+    return updated;
 }
 
 int do_xapi_GetWindowSize(uint64_t handle, uint64_t w, uint64_t h)
@@ -513,7 +526,7 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
     {
         return -EBADF;
     }
-    TextControlGuard lifetime;
+    WindowLifetimeGuard lifetime(!paint_call.state);
     WINDOW_HANDLE *handle = xapi_get_window_handle(request->handle);
     tcb_t task = get_current_task();
     tcb_t owner = handle ? handle->WindowNodePtr->w_task : NULL;
@@ -826,7 +839,6 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
 
 int do_xapi_RefreshWindow(uint64_t handle)
 {
-    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
@@ -866,7 +878,6 @@ int do_xapi_RefreshWindow(uint64_t handle)
 
 int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
-    TextControlGuard guard;
     WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
     SHEET *sheet = xapi_get_window_sheet(WindowHandle);
@@ -967,15 +978,6 @@ int xapi_doDrawFA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint6
     xapi_mark_window_full_dirty(window_handle);
     free(fa_name);
     return ret;
-}
-
-int do_xapi_SetMsgProc(uint64_t handle, uint64_t func)
-{
-    WINDOW_HANDLE *WindowHandle         = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return false;
-    init_window_message(WindowHandle->WindowNodePtr, (MsgPrcor)(func));
-
-    return true;
 }
 
 void do_xapi_DrawBMP(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
@@ -1296,8 +1298,8 @@ void do_xapi_Broken(char *info)
 {
     char *kinfo = NULL;
     if (xapi_copy_string_from_user(&kinfo, info, 48) < 0) kinfo = strdup("");
-    WINDOWLS *BrokenNoticeWindow;
-    if (!create_window(xwmii, sht_img, &BrokenNoticeWindow, "Oops!", 400, 136))
+    WINDOWLS *BrokenNoticeWindow = prepare_normal_window(xwmii, sht_img, "Oops!", 400, 136, false);
+    if (!BrokenNoticeWindow)
     {
         free(kinfo);
         return;
@@ -1316,6 +1318,9 @@ void do_xapi_Broken(char *info)
     text_draw_centered(notice, "您可以向应用程序开发者提供本窗口信息，", BGRAY, 20, 89, 384, 22, 10);
     text_draw_centered(notice, "以便协助定位问题。", BGRAY, 20, 113, 384, 22, 10);
     draw_rect(sht_img, notice, 12, 147, 411, 162, GRAY);
+    TDB_t dock_entry = prepare_task_dock_entry();
+    WindowLifetimeGuard lifetime;
+    publish_normal_window(xwmii, sht_img, BrokenNoticeWindow, dock_entry);
     free(kinfo);
 }
 

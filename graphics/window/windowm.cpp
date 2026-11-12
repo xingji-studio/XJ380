@@ -16,6 +16,7 @@
 #include <syscall/pxapi.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
+#include <graphics/task_dock.h>
 
 bool WindowIsCreating = false;
 extern mouse_dec ms_dec;
@@ -189,25 +190,26 @@ static bool redraw_window_frame_with_buffers(XWM_INFO *xwmi, SHEET_INFO *sht, WI
     return true;
 }
 
-static void redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
+static bool redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 {
-    if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL) return;
+    if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL) return false;
 
     uint32_t width = windowls->width;
     uint32_t height = windowls->height;
 
-    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((width + 24) * 27 * sizeof(SHEET_BUFFER));
-    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc(height * 12 * sizeof(SHEET_BUFFER));
+    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((size_t)(width + 24) * 27 * sizeof(SHEET_BUFFER));
+    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc((size_t)height * 12 * sizeof(SHEET_BUFFER));
     if (top == NULL || lft == NULL)
     {
         if (top != NULL) free(top);
         if (lft != NULL) free(lft);
-        return;
+        return false;
     }
 
-    redraw_window_frame_with_buffers(xwmi, sht, windowls, top, lft);
+    bool rendered = redraw_window_frame_with_buffers(xwmi, sht, windowls, top, lft);
     free(top);
     free(lft);
+    return rendered;
 }
 
 bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
@@ -706,98 +708,62 @@ bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
 }
 
 
-bool create_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, CHAR8 *title, uint32_t width, uint32_t height)
+// Prepare the entire frame on an unlinked sheet. Neither hit testing nor the
+// compositor can reach it while the client and caption pixels are being drawn.
+WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
+                                uint32_t width, uint32_t height, bool resizable)
 {
-    begin_window_creation();
+    if (width > INT_MAX - 24 || height > INT_MAX - 47) return NULL;
+    WINDOWLS *window = alloc_window_node(NULL);
+    if (!window) return NULL;
 
-    WINDOWLS *new_window = alloc_window_node(windowls);
-    if (new_window == NULL)
+    window->type = XWIN_NORMAL;
+    window->width = width;
+    window->height = height;
+    window->can_maximize = window->can_resize = resizable;
+    window->w_task = get_current_task();
+    strncpy(window->title, title, sizeof(window->title) - 1);
+    window->w_sheet = allocate_sheet(width + 24, height + 47, MovableSheetType);
+    if (!window->w_sheet)
     {
-        clear_window_creation_state(windowls);
+        free(window);
+        return NULL;
+    }
+    draw_rect(sht, window->w_sheet, 12, 27, width + 11, height + 26, {0xff, 0xff, 0xff, 0xff});
+    if (!redraw_window_frame(xwmi, sht, window))
+    {
+        free(window->w_sheet->buffer);
+        free(window->w_sheet);
+        free(window);
+        return NULL;
+    }
+    return window;
+}
+
+// The caller holds the lifetime gate through publication and handle installation.
+bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, TDB_t dock_entry)
+{
+    tcb_t owner = window->w_task;
+    if (owner->status == DEATH || owner->status == OUT ||
+        owner->parent_group->status == DEATH || owner->parent_group->status == OUT)
+    {
+        if (dock_entry)
+        {
+            release_task_dock_icon(dock_entry->icon);
+            free(dock_entry);
+        }
+        free(window->w_sheet->buffer);
+        free(window->w_sheet);
+        free(window);
         return false;
     }
-
-    new_window->WinMPf = NULL;
-    new_window->type   = XWIN_NORMAL;
-
-    new_window->width  = width;
-    new_window->height = height;
-
-    strncpy(new_window->title, title, sizeof(new_window->title) - 1);
-    new_window->title[sizeof(new_window->title) - 1] = '\0';
-
-    new_window->w_task = get_current_task();
-    get_current_task()->window_count++;
-
-    if (!create_sheet(sht, window_create_offest_xy, window_create_offest_xy,
-                      width + 24, height + 47, MovableSheetType, -1, &new_window->w_sheet))
-    {
-        write_serial_string("Create Window Failed. Reason: Cannot create window sheet.\n");
-        if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
-        free(new_window);
-        clear_window_creation_state(windowls);
-        return false;
-    }
-    draw_rect(sht, new_window->w_sheet, 12, 27, width + 12, height + 26, {0xff, 0xff, 0xff, 0xff});
-    int refresh_bx = getBX(sht, new_window->w_sheet);
-    int refresh_by = getBY(sht, new_window->w_sheet);
-
-    window_create_offest_xy %= sht_img->fbc->vertical_resolution / 2;
-    window_create_offest_xy += 32;
-
-    SHEET_BUFFER *top = (SHEET_BUFFER *)malloc((width + 24) * 27 * 4);
-    SHEET_BUFFER *lft = (SHEET_BUFFER *)malloc(height * 12 * 4);
-    if (top == NULL || lft == NULL)
-    {
-        write_serial_string("Create Window Failed. Reason: Cannot allocate window frame buffer.\n");
-        free(top);
-        free(lft);
-        if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
-        SHEET *failed_sheet = new_window->w_sheet;
-        free(new_window);
-        clear_window_creation_state(windowls);
-        delete_sheet(sht, failed_sheet);
-        return false;
-    }
-
-    // 标题栏
-    resize_theme_width(top, xwmi->theme.top, width + 24, 336, 27);
-    copy_buffer_by_id(sht, new_window->w_sheet, top, 0, 0, width + 24, 27);
-    // 底部
-    resize_theme_width(top, xwmi->theme.bottom, width + 24, 181, 20);
-    copy_buffer_by_id(sht, new_window->w_sheet, top, 0, height + 27, width + 24, 20);
-    // 左侧
-    resize_theme_height(lft, xwmi->theme.left, 12, height, 600);
-    copy_buffer_by_id(sht, new_window->w_sheet, lft, 0, 27, 12, height);
-    // 右侧
-    resize_theme_height(lft, xwmi->theme.right, 12, height, 600);
-    copy_buffer_by_id(sht, new_window->w_sheet, lft, width + 12, 27, 12, height);
-    // 按钮
-    copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.close, width - 21, 5, 41, 18);
-    if (new_window->can_maximize)
-    {
-        copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.max, width - 48, 5, 26, 18);
-        copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.min, width - 74, 5, 26, 18);
-    }
-    else
-    {
-        copy_buffer_by_id_without_alpha(sht, new_window->w_sheet, xwmi->theme.min, width - 48, 5, 26, 18);
-    }
-
-    // print_box_ttf(sht, new_window->w_sheet, title, {0xd7, 0xd7, 0xd7, 0xff}, 11, 3, 12);
-    draw_window_title(sht, new_window->w_sheet, title, width);
-
-    free(top);
-    free(lft);
-
-    refresh_part_sheet(sht, refresh_bx, refresh_by, refresh_bx + width + 24, refresh_by + height + 47);
-
-    register_task_dock(new_window);
-    publish_window_node(xwmi, new_window, windowls);
-
-    // Activate the completed window before releasing its lifetime gate.
-    restore_and_focus_window(xwmi, sht, new_window);
-    clear_window_creation_state(NULL);
+    int offset = window_create_offest_xy;
+    window_create_offest_xy = offset % (sht->fbc->vertical_resolution / 2) + 32;
+    publish_sheet(sht, window->w_sheet, offset, offset, -1, &window->w_sheet);
+    ++owner->window_count;
+    publish_window_node(xwmi, window, NULL);
+    register_task_dock(window, dock_entry);
+    restore_and_focus_window(xwmi, sht, window);
     return true;
 }
 

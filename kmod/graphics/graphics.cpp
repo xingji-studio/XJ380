@@ -13,6 +13,7 @@
 #endif
 #include <dlinker.h>
 #include <errno.h>
+#include <mutex.h>
 #include <cpu/longm.h>
 #include <efi/fbc.h>
 #include <fs/vfs/vfs.h>
@@ -65,10 +66,14 @@ static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
+// Only callback registration uses this mutex. Input and presentation never wait on it.
+static mutex_t message_registration_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
+
 static void graphics_process_exit(void *process)
 {
     if (process == NULL) return;
     pcb_t exiting_process = (pcb_t)process;
+    mutex_abort_for_process(&message_registration_lock, exiting_process);
     graphics_animation_process_exit(exiting_process);
     window_paint_process_exit(exiting_process);
     abort_image_decode_for_process(exiting_process);
@@ -103,43 +108,59 @@ void serial_show_screen_overlay_now()
     serial_overlay_show_now();
 }
 
-static bool graphics_message_pipe_valid(tcb_t task)
+static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
 {
-    return message_window_channel_valid(task);
+    size_t tid = create_message_thread((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST),
+                                       "Window Message Thread", owner->parent_group, strdup(owner->str_cwd),
+                                       (uint64_t)pipefd[0]);
+    if ((int64_t)tid >= 0) return true;
+    {
+        WindowLifetimeGuard lifetime;
+        owner->message_pipe_read_fd = owner->message_pipe_write_fd = -1;
+    }
+    sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
+    sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
+    write_serial_string("graphics: window message thread create failed\n");
+    return false;
 }
 
-void init_window_message(WINDOWLSP window, MsgPrcor func)
+static bool register_window_message(uint64_t handle, MsgPrcor func)
 {
-    if (window == NULL || window->w_task == NULL) return;
-
-    tcb_t current = window->w_task;
-    window->WinMPf = func;
-    if (current->message_pipe_read_fd >= 0 && current->message_pipe_write_fd >= 0 &&
-        graphics_message_pipe_valid(current))
-        return;
-
-    current->message_pipe_read_fd = -1;
-    current->message_pipe_write_fd = -1;
+    tcb_t caller = get_current_task();
+    if (!caller || !xwmii || !handle) return false;
     int pipefd[2] = {-1, -1};
-    if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
     {
-        write_serial_string("graphics: window message pipe create failed\n");
-        return;
+        WindowLifetimeGuard lifetime;
+        WINDOWLS *window = xwmii->start;
+        while (window && window->ime_user_handle != handle) window = window->next;
+        if (!window || !window->w_task || window->w_task->parent_group != caller->parent_group) return false;
+        tcb_t owner = window->w_task;
+        window->WinMPf = func;
+        if (message_window_channel_valid(owner)) return true;
+        owner->message_pipe_read_fd = owner->message_pipe_write_fd = -1;
+        if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
+        {
+            write_serial_string("graphics: window message pipe create failed\n");
+            return false;
+        }
+        // Input can already enqueue to this pipe while its reader is being started.
+        owner->message_pipe_read_fd = pipefd[0];
+        owner->message_pipe_write_fd = pipefd[1];
+        // A sibling may register for another thread's window. Its TCB needs
+        // the live window pin, while the calling TCB is pinned by this syscall.
+        if (owner != caller) return start_window_message_channel(owner, pipefd);
     }
+    // No live window pointer escapes. Closing the window during setup is safe:
+    // the channel belongs to the caller and is reused by its other windows.
+    return start_window_message_channel(caller, pipefd);
+}
 
-    current->message_pipe_read_fd = pipefd[0];
-    current->message_pipe_write_fd = pipefd[1];
-    size_t tid = create_message_thread((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST),
-                                       "Window Message Thread", current->parent_group, strdup(current->str_cwd),
-                                       (uint64_t)pipefd[0]);
-    if ((int64_t)tid < 0)
-    {
-        sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
-        sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
-        current->message_pipe_read_fd = -1;
-        current->message_pipe_write_fd = -1;
-        write_serial_string("graphics: window message thread create failed\n");
-    }
+int do_xapi_SetMsgProc(uint64_t handle, uint64_t func)
+{
+    if (mutex_lock_recoverable(&message_registration_lock) < 0) return false;
+    bool installed = register_window_message(handle, (MsgPrcor)func);
+    mutex_unlock(&message_registration_lock);
+    return installed;
 }
 
 static bool graphics_mouse_event(const OpenXJ380MouseInterruptInfo *event)
@@ -253,11 +274,13 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static void graphics_process_pending_mouse()
 {
-    if (!ms_dec.need_flush && !ms_dec.win_move_pending && !ms_dec.win_resize_pending) return;
-    // Deferred drag/resize and hover work also follows window/sheet pointers.
-    // Message publication is nonblocking; its pipe worker runs outside this gate.
-    WindowLifetimeGuard lifetime;
-    process_mouse_info();
+    if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending)
+    {
+        WindowLifetimeGuard lifetime;
+        process_mouse_info();
+    }
+    // Present the latest cursor position after all input guards have been released.
+    flush_mouse_cursor_frame_if_due(sht_img);
 }
 
 static bool graphics_window_present(const char *path)
@@ -270,12 +293,11 @@ static bool graphics_window_lifetime_call(uint64_t number)
 {
     switch (number)
     {
-    case XAPI_WINDOW_PAINT:
-    case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
+    case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
-    case XAPI_DRAW_RECT_FILL: case XAPI_TEXT_LAYOUT: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L:
+    case XAPI_DRAW_RECT_FILL: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L:
     case XAPI_DRAW_TEXT_SW: case XAPI_DRAW_BMP: case XAPI_DRAW_PNG: case XAPI_DRAW_PICTURE:
-    case XAPI_LOAD_PICTURE: case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR:
+    case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
     case XAPI_READBUFFER: case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA:
     case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
@@ -297,9 +319,11 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     // Do not pin a half-initialized window manager while waiting for startup.
     if (syscall_number == XAPI_CREATE_WINDOW)
         while (!winRD_lock) scheduler_yield();
-    WindowLifetimeGuard lifetime(graphics_window_lifetime_call(syscall_number));
     WindowPaintCall paint_call(syscall_number, regs->rdi);
     if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
+    // An active surface owns its unpublished pixels until this call releases its reference.
+    // Only calls that access a live window need to serialize with input and composition.
+    WindowLifetimeGuard lifetime(!paint_call.state && graphics_window_lifetime_call(syscall_number));
     switch (syscall_number)
     {
     case XAPI_WINDOW_PAINT:

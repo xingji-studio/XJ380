@@ -40,6 +40,77 @@ class MessageQueueTests(unittest.TestCase):
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:abort_on_error=1',
                                 'UBSAN_OPTIONS': 'halt_on_error=1'})
 
+    def test_window_channel_start_allows_input_and_close(self):
+        graphics = (ROOT / 'kmod/graphics/graphics.cpp').read_text()
+        body = '\n'.join(function(graphics, name) for name in (
+            'static bool start_window_message_channel(', 'static bool register_window_message(',
+            'int do_xapi_SetMsgProc('))
+        harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+using MsgPrcor = void (*)();
+struct Task { int message_pipe_read_fd, message_pipe_write_fd; char *str_cwd; void *parent_group; };
+using tcb_t = Task *;
+struct WINDOWLS { uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next; };
+struct Manager { WINDOWLS *start; } manager, *xwmii = &manager;
+static int process, message_registration_lock, window_depth, registrations, starts, closes;
+static Task caller{-1, -1, (char *)"/apps", &process};
+static bool fail, close_during_start;
+static Task *get_current_task() { return &caller; }
+struct WindowLifetimeGuard {
+    WindowLifetimeGuard() { ++window_depth; }
+    ~WindowLifetimeGuard() { --window_depth; }
+};
+static int mutex_lock_recoverable(int *) { assert(!window_depth && !registrations); ++registrations; return 0; }
+static void mutex_unlock(int *) { assert(!window_depth && registrations == 1); --registrations; }
+static bool message_window_channel_valid(Task *t)
+{ assert(window_depth); return t->message_pipe_read_fd >= 0 && t->message_pipe_write_fd >= 0; }
+static int sys_pipe2(int *fd, int flags, int, int, int, int, void *)
+{ assert(flags == O_CLOEXEC); fd[0] = 7; fd[1] = 8; return 0; }
+static void sys_close(int, int, int, int, int, int, void *) { ++closes; }
+static void write_serial_string(const char *) {}
+constexpr int XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS = 4096, XPSR_OFFEST = 10;
+static size_t create_message_thread(void *, const char *, void *group, char *cwd, uint64_t fd)
+{
+    assert(!window_depth && registrations == 1 && group == &process && fd == 7);
+    assert(caller.message_pipe_read_fd == 7 && caller.message_pipe_write_fd == 8);
+    assert(xwmii->start->WinMPf); // Input can enqueue before the reader is scheduled.
+    if (close_during_start) {
+        WindowLifetimeGuard input;
+        delete xwmii->start;
+        xwmii->start = nullptr;
+    }
+    std::free(cwd);
+    ++starts;
+    return fail ? (size_t)-1 : starts;
+}
+''' + body + r'''
+int main()
+{
+    xwmii->start = new WINDOWLS{42, &caller, nullptr, nullptr};
+    assert(!do_xapi_SetMsgProc(17, 123) && !starts);
+    fail = true;
+    assert(!do_xapi_SetMsgProc(42, 123) && closes == 2 && !registrations);
+    assert(caller.message_pipe_read_fd == -1 && caller.message_pipe_write_fd == -1);
+    fail = false; close_during_start = true;
+    assert(do_xapi_SetMsgProc(42, 123) && starts == 2 && !xwmii->start);
+    xwmii->start = new WINDOWLS{43, &caller, nullptr, nullptr};
+    assert(do_xapi_SetMsgProc(43, 456) && starts == 2 && !registrations && !window_depth);
+    delete xwmii->start;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='xj380-callback-start-') as directory:
+            work = Path(directory)
+            source, binary = work / 'setup.cpp', work / 'setup'
+            source.write_text(harness)
+            subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=15,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+
     def test_all_gui_producers_share_queue_and_toast_lock_order(self):
         message = (ROOT / 'OpenXJ380/kernel/syscall/message.cpp').read_text()
         self.assertNotIn('vfs_write(', function(message, 'void do_message_unfiltered('))

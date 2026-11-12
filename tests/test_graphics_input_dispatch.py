@@ -135,6 +135,8 @@ static void graphics_ime_dispatch_key(const ImeRawKey &key)
     }
 }
 static unsigned pending_mouse_calls;
+static int *sht_img;
+static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
 static int manager;
 static int *xwmii = &manager;

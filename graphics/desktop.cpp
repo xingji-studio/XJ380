@@ -598,14 +598,25 @@ void abort_task_dock_render_for_process(pcb_t process)
     if (process && mutex_abort_for_process(&task_dock_render_lock, process)) flush_task_dock();
 }
 
-void register_task_dock(WINDOWLSP window)
+TDB_t prepare_task_dock_entry()
 {
-    if (user_dock_owns_dock_sheet || !window) return;
     TDB_t item = (TDB_t)calloc(1, sizeof(TASK_DOCK_BLOCK));
-    if (!item) return;
+    if (!item) return NULL;
     strcpy(item->path, "/system/resources/icon/unknowexe.png");
     item->icon = prepare_task_dock_icon(item->path);
     item->mcount = 1;
+    return item;
+}
+
+void register_task_dock(WINDOWLSP window, TDB_t item)
+{
+    if (!item) return;
+    if (user_dock_owns_dock_sheet || !window)
+    {
+        release_task_dock_icon(item->icon);
+        free(item);
+        return;
+    }
     item->windowls = window;
     spin_lock(&task_dock_lock);
     item->dock_id = ++task_dock_sequence;
@@ -651,10 +662,13 @@ void focus_window_dock(WINDOWLSP window)
     flush_task_dock();
 }
 
-void change_task_dock_icon(WINDOWLSP window, char *path)
+void change_task_dock_icon(WINDOWLSP window, const char *path, TaskDockIcon icon)
 {
-    if (user_dock_owns_dock_sheet || !window) return;
-    TaskDockIcon icon = prepare_task_dock_icon(path);
+    if (user_dock_owns_dock_sheet || !window)
+    {
+        release_task_dock_icon(icon);
+        return;
+    }
     TaskDockIcon retired = 0;
     bool found = false;
     spin_lock(&task_dock_lock);

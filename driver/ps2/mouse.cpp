@@ -123,6 +123,7 @@ static const int DOCK_WINDOW_MENU_ITEM_HEIGHT = 28;
 static const int DOCK_WINDOW_MENU_ITEM_COUNT = 4;
 
 static uint64_t g_last_mouse_cursor_flush_ns = 0;
+static bool g_cursor_frame_pending;
 
 static void clamp_drag_window_position(SHEET_INFO *sht, SHEET *sheet, int *x, int *y);
 static void update_snap_preview(WINDOWLS *window);
@@ -306,9 +307,9 @@ static void refresh_two_rects_deferred_or_now(SHEET_INFO *sht, int x1, int y1, i
     refresh_two_rects_now(sht, x1, y1, x2, y2, other_x1, other_y1, other_x2, other_y2);
 }
 
-static void flush_mouse_cursor_frame_if_due(SHEET_INFO *sht)
+void flush_mouse_cursor_frame_if_due(SHEET_INFO *sht)
 {
-    if (sht == NULL || !desktop_done) return;
+    if (sht == NULL || !desktop_done || !__atomic_load_n(&g_cursor_frame_pending, __ATOMIC_ACQUIRE)) return;
 
     uint64_t now = nanoTime();
     if (g_last_mouse_cursor_flush_ns != 0 && now - g_last_mouse_cursor_flush_ns < MOUSE_CURSOR_FRAME_INTERVAL_NS)
@@ -316,6 +317,7 @@ static void flush_mouse_cursor_frame_if_due(SHEET_INFO *sht)
         return;
     }
 
+    __atomic_exchange_n(&g_cursor_frame_pending, false, __ATOMIC_ACQ_REL);
     g_last_mouse_cursor_flush_ns = now;
     flush_sheet_damage_queue_now(sht);
 }
@@ -1459,7 +1461,7 @@ void process_mouse_button()
                                           getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                           getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
         update_hover_resize_cursor();
-        flush_mouse_cursor_frame_if_due(sht_img);
+        __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
     }
 
     if (mouse_moved && ms_dec.left)
@@ -1850,7 +1852,7 @@ void set_mouse_position(int x, int y)
                                       getBX(sht_img, mouse_ct_sheet_img), getBY(sht_img, mouse_ct_sheet_img),
                                       getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                       getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
-    flush_mouse_cursor_frame_if_due(sht_img);
+    __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
 }
 
 void center_mouse_cursor()

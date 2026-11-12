@@ -173,10 +173,10 @@ int main()
     SHEET window_sheets[150] = {};
     WINDOWLS windows[150] = {};
     for (int index = 0; index < 150; ++index) windows[index] = {&window_sheets[index], true};
-    for (int index = 0; index < 6; ++index) register_task_dock(&windows[index]);
+    for (int index = 0; index < 6; ++index) register_task_dock(&windows[index], prepare_task_dock_entry());
     service_task_dock();
     assert(shown_dock_layout.visible == 6 && !shown_dock_layout.hidden);
-    register_task_dock(&windows[6]);
+    register_task_dock(&windows[6], prepare_task_dock_entry());
     focus_window_dock(&windows[6]);
     service_task_dock();
     assert(shown_dock_layout.visible == 5 && shown_dock_layout.hidden == 2);
@@ -216,7 +216,7 @@ int main()
     panel_icon_position(0, x, y);
     assert(task_dock_pointer(x, y, 1, true, nullptr));
     unregister_task_dock(&windows[5]);
-    register_task_dock(&windows[5]);
+    register_task_dock(&windows[5], prepare_task_dock_entry());
     assert(task_dock_pointer(x, y, 1, false, nullptr));
     assert(!restored);
     reset_task_dock_pointer();
@@ -230,8 +230,8 @@ int main()
     service_task_dock();
     assert(!dock_panel_open && !shown_dock_layout.hidden && shown_dock_layout.visible == 6);
     check_border();
-    register_task_dock(&windows[6]);
-    for (int index = 7; index < 140; ++index) register_task_dock(&windows[index]);
+    register_task_dock(&windows[6], prepare_task_dock_entry());
+    for (int index = 7; index < 140; ++index) register_task_dock(&windows[index], prepare_task_dock_entry());
     open_panel();
     assert(shown_dock_panel.pages > 1);
     int pages = shown_dock_panel.pages;

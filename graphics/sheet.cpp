@@ -383,16 +383,13 @@ void init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht)
     write_serial_string("Sheet Manager Initialize Success.\n");
 }
 
-bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_t y, uint32_t type, int16_t index,
-                  SHEET **sheet)
+SHEET *allocate_sheet(uint32_t x, uint32_t y, uint32_t type)
 {
-    if (sheet != NULL) *sheet = NULL;
-    if (sht == NULL || sheet == NULL || x == 0 || y == 0) return false;
-
+    if (!x || !y || (size_t)x * y > (size_t)-1 / sizeof(SHEET_BUFFER)) return NULL;
     SHEET *new_sheet = (SHEET *)(malloc(sizeof(SHEET))); // 开辟内存空间
     if (new_sheet == NULL)
     {
-        return false;
+        return NULL;
     }
     memset(new_sheet, 0, sizeof(SHEET));
     size_t buffer_bytes = sheet_buffer_bytes(x, y);
@@ -400,128 +397,67 @@ bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_
     if (new_sheet->buffer == NULL)
     {
         free(new_sheet);
-        return false;
+        return NULL;
     }
 
-    new_sheet->bx        = bx;
-    new_sheet->by        = by;
     new_sheet->width     = x;
     new_sheet->height    = y;
     new_sheet->type      = type;
     new_sheet->is_change = true;
     new_sheet->buffer_generation = 1;
 
+    return new_sheet;
+}
+
+void publish_sheet(SHEET_INFO *sht, SHEET *new_sheet, uint32_t bx, uint32_t by, int16_t index, SHEET **sheet)
+{
+    new_sheet->bx = bx;
+    new_sheet->by = by;
     lock_sheet_manager();
     SheetIsCreating = true;
 
-    SHEET *front_p = sht->start;
-    if (index > 0)
+    SHEET *previous = sht->start;
+    if (previous)
     {
-        // 指定图层高度
-        if (front_p != NULL)
+        // With no explicit height, insert below the reserved desktop overlay sheets.
+        int reserved = 4 + (ime_ct_sheet_img ? 1 : 0) + (permission_ct_sheet_img ? 1 : 0);
+        int steps = index > 0 ? index - 1 : sht->sheet_num - reserved;
+        for (int i = 0; i < steps && previous->next; ++i)
         {
-            SHEET *record = front_p;
-            int count = -1;
-            while (true)
+            if (previous->next == previous || previous->next == sht->start)
             {
-                count++;
-                if (front_p->next == NULL) { break; }
-                else if (count + 1 >= index) { break; }
-                else if (record == front_p->next || front_p == front_p->next)
-                {
-                    front_p->next = NULL;
-                    break;
-                }
-                front_p = front_p->next;
+                previous->next = NULL;
+                break;
             }
-
-            if (front_p->next != NULL)
-            {
-                // 后继有人，给他踢出去换成自己
-                new_sheet->next      = front_p->next;   // 把自己的下一个标记为曾经的
-                new_sheet->front     = front_p;         // 把自己的上一个标记为上一个
-                front_p->next->front = new_sheet;       // 把曾经的上一个标记为自己
-                front_p->next        = new_sheet;       // 把自己的上一个的下一个标记为自己
-                front_p              = new_sheet->next; // 指针指向自己的下一个（曾经的）
-                record               = front_p;
-                // // 给后面的全++
-                // while (true)
-                // {
-                //     front_p->index++;
-                //     if (front_p->next == NULL) { break; }
-                //     else if (record == front_p->next || front_p == front_p->next)
-                //     {
-                //         front_p->next = NULL;
-                //         break;
-                //     }
-                //     front_p = front_p->next;
-                // }
-
-                // 分配
-                *sheet = new_sheet;
-                sht->sheet_num++;
-            }
-            else
-            {
-                // 哦亲爱的孩子你是第一个分配的
-                new_sheet->front = front_p;
-                front_p->next    = new_sheet;
-
-                // 分配
-                *sheet = new_sheet;
-                sht->sheet_num++;
-            }
+            previous = previous->next;
         }
-        else
-        {
-            sht->start = new_sheet;
-
-            *sheet = new_sheet;
-            sht->sheet_num++;
-        }
+        new_sheet->next = previous->next;
+        new_sheet->front = previous;
+        if (new_sheet->next) new_sheet->next->front = new_sheet;
+        previous->next = new_sheet;
     }
     else
     {
-        // 随便分配
-        // 直接分配下一个
-        if (front_p != NULL)
-        {
-            int reserved = 4 + (ime_ct_sheet_img ? 1 : 0) + (permission_ct_sheet_img ? 1 : 0);
-            for (int i = 0; i < sht->sheet_num - reserved; i++)
-            {
-                front_p = front_p->next;
-            }
-
-            if (front_p->next == NULL)
-            {
-                front_p->next    = new_sheet;
-                new_sheet->front = front_p;
-            }
-            else
-            {
-                new_sheet->next      = front_p->next;
-                front_p->next->front = new_sheet;
-                front_p->next        = new_sheet;
-                new_sheet->front     = front_p;
-            }
-
-            *sheet = new_sheet;
-            sht->sheet_num++;
-        }
-        else
-        {
-            sht->start = new_sheet;
-
-            *sheet = new_sheet;
-            sht->sheet_num++;
-        }
+        sht->start = new_sheet;
     }
-    // write_serial_fmt("Sheet Create Success. SheetID: %d\n", *ct_sheet);
+    *sheet = new_sheet;
+    ++sht->sheet_num;
     keep_mouse_sheet_on_top_locked(sht, new_sheet);
     sheet_manager_note_mutation();
     SheetIsCreating = false;
     unlock_sheet_manager();
-    return *sheet != NULL;
+}
+
+bool create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_t y, uint32_t type, int16_t index,
+                  SHEET **sheet)
+{
+    if (sheet != NULL) *sheet = NULL;
+    if (sht == NULL || sheet == NULL || x == 0 || y == 0) return false;
+
+    SHEET *prepared = allocate_sheet(x, y, type);
+    if (!prepared) return false;
+    publish_sheet(sht, prepared, bx, by, index, sheet);
+    return true;
 }
 
 uint32_t getBX(SHEET_INFO *sht, SHEET *csheet)

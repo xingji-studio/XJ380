@@ -51,6 +51,7 @@ struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
 static bool available = true;
 static unsigned calls, lifetime_depth, paint_entries;
 static bool paint_valid = true, winRD_lock = true;
+static constexpr uint64_t surface = XPAINT_HANDLE_TAG | 123;
 struct WindowLifetimeGuard
 {
     bool enabled;
@@ -60,16 +61,17 @@ struct WindowLifetimeGuard
 struct WindowPaintCall
 {
     bool valid;
-    WindowPaintCall(uint64_t, uint64_t) : valid(paint_valid)
-    { assert(lifetime_depth == 1); ++paint_entries; }
-    ~WindowPaintCall() { assert(lifetime_depth == 1); }
+    bool state;
+    WindowPaintCall(uint64_t, uint64_t handle) : valid(paint_valid), state(paint_valid && handle == surface)
+    { assert(lifetime_depth == 0); ++paint_entries; }
+    ~WindowPaintCall() { assert(lifetime_depth == 0); }
 };
 static void scheduler_yield() { assert(false); }
 ''' + lifetime + r'''
 static int64_t window_paint_control(uint64_t op, uint64_t window, uint64_t first, uint64_t second)
 {
     ++calls;
-    assert(lifetime_depth == 1);
+    assert(lifetime_depth == 0);
     assert(window == 42 && first == 800 && second == 450);
     return op == XPAINT_BEGIN ? 123 : op == XPAINT_COMMIT ? -EAGAIN : 0;
 }
@@ -78,6 +80,10 @@ static bool graphics_route(uint64_t syscall_number, X64_REGS *regs)
 ''' + prelude + r'''
     switch (syscall_number) {
 ''' + operation + r'''
+    case XAPI_DRAW_PNG:
+        assert(lifetime_depth == (regs->rdi == surface ? 0u : 1u));
+        regs->rax = 1;
+        break;
     default: return false;
     }
     return true;
@@ -109,6 +115,14 @@ int main()
     dispatch(XAPI_WINDOW_PAINT, &regs);
     assert((int64_t)regs.rax == -EBADF && calls == 3 && lifetime_depth == 0 && paint_entries == 4);
     paint_valid = true;
+    regs.rdi = surface;
+    dispatch(XAPI_DRAW_PNG, &regs);
+    assert(regs.rax == 1 && !lifetime_depth);
+    regs.rdi = 42;
+    regs.rax = 0;
+    dispatch(XAPI_DRAW_PNG, &regs);
+    assert(regs.rax == 1 && !lifetime_depth);
+    assert(!graphics_window_lifetime_call(XAPI_TEXT_LAYOUT)); // The request carries its target.
     available = false;
     dispatch(XAPI_WINDOW_PAINT, &regs);
     assert((int64_t)regs.rax == -ENOSYS && calls == 3);

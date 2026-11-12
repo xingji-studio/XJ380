@@ -100,6 +100,8 @@ struct TASK_DOCK_BLOCK
 
 
 void      init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht);
+SHEET    *allocate_sheet(uint32_t width, uint32_t height, uint32_t type);
+void      publish_sheet(SHEET_INFO *sht, SHEET *sheet, uint32_t bx, uint32_t by, int16_t index, SHEET **result);
 bool      create_sheet(SHEET_INFO *sht, uint32_t bx, uint32_t by, uint32_t x, uint32_t y, uint32_t type, int16_t index,
                        SHEET **csheet);
 uint32_t  getBX(SHEET_INFO *sht, SHEET *csheet);
@@ -152,10 +154,11 @@ void draw_studio_logo(SHEET_INFO *sht, SHEET *csheet, int xi, int yi);
 
 void flush_task_dock();
 void abort_task_dock_render_for_process(pcb_t process);
-void register_task_dock(WINDOWLSP window);
+TDB_t prepare_task_dock_entry();
+void register_task_dock(WINDOWLSP window, TDB_t entry);
 void unregister_task_dock(WINDOWLSP window);
 void focus_window_dock(WINDOWLSP win);
-void change_task_dock_icon(WINDOWLSP win, char *path);
+void change_task_dock_icon(WINDOWLSP win, const char *path, uint64_t icon);
 void save_window_xy(WINDOWLSP win);
 TDB_t find_dock_icon(int index);
 
