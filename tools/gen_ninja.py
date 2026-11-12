@@ -1321,9 +1321,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    installer_fs = os.environ.get("INSTALLER_FS", "both")
-    if installer_fs not in ("fat32", "ext4", "both"):
-        parser.error("INSTALLER_FS must be fat32, ext4 or both")
+    installer_fs = os.environ.get("INSTALLER_FS", "ext4")
+    if installer_fs != "ext4":
+        parser.error("INSTALLER_FS must be ext4")
 
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
@@ -1654,8 +1654,7 @@ def main() -> None:
         ["installer.system.stage", "out/system-payload.pak"],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "tools/bundle_installer_payloads.py",
-                  "tools/prepare_fat32_headers.py"],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )

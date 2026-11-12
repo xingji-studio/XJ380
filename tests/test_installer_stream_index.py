@@ -47,7 +47,13 @@ class InstallerStreamIndexTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'geometry'):
                 index.FatVolume(image)
 
-    def test_actual_fat_extent_binding_and_bounded_indexed_reads(self):
+    def test_ext4_only_extent_binding_and_bounded_indexed_reads(self):
+        self.check_extent_binding_and_bounded_indexed_reads(dual=False)
+
+    def test_legacy_dual_extent_binding_and_bounded_indexed_reads(self):
+        self.check_extent_binding_and_bounded_indexed_reads(dual=True)
+
+    def check_extent_binding_and_bounded_indexed_reads(self, *, dual):
         for name in ('clang++', 'mkfs.vfat', 'mmd', 'mcopy'):
             if not shutil.which(name):
                 self.skipTest(name + ' required')
@@ -70,7 +76,10 @@ class InstallerStreamIndexTests(unittest.TestCase):
                    E('/config/中文文件.txt'.encode(), F, data), E(b'/empty', F, b'')]
             (work/'ext4.pak').write_bytes(encoder.encode(ext4))
             (work/'fat.pak').write_bytes(encoder.encode_legacy(fat))
-            bundle.bundle(work/'ext4.pak', work/'fat.pak', work/'system.pak')
+            if dual:
+                bundle.bundle(work/'ext4.pak', work/'fat.pak', work/'system.pak')
+            else:
+                shutil.copyfile(work/'ext4.pak', work/'system.pak')
             self.assertTrue(index.prepare(work/'system.pak', work/'metadata', crc))
             self.assertLess((work/'metadata').stat().st_size, 4096)
             image = work/'source.img'
@@ -83,6 +92,7 @@ class InstallerStreamIndexTests(unittest.TestCase):
             index.bind(work/'metadata', image, work/'index', crc)
             catalog = (work/'index').read_bytes()
             self.assertEqual(struct.unpack_from('<Q', catalog, 24)[0], (work/'system.pak').stat().st_size)
+            self.assertEqual(bool(struct.unpack_from('<Q', catalog, 64)[0]), dual)
             # Corrupt the physical source map while repairing both CRCs: bounds
             # checking, rather than checksum failure alone, must refuse it.
             bad = bytearray(catalog)
@@ -125,10 +135,12 @@ std::vector<uint8_t> load(const char *name)
 }
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 5);
     auto bytes = load(argv[1]), bad = load(argv[3]);
     Source source; source.file.open(argv[2], std::ios::binary);
     assert(stream_index_validate(bytes.data(), bytes.size(), 64ULL << 20, source.map) == 0);
+    assert(bool(source.map.fat32.data) == (argv[4][0] == '1'));
+    assert(bool(source.map.fat32.size) == bool(source.map.fat32.data));
     StreamIndex refused;
     assert(stream_index_validate(bad.data(), bad.size(), 64ULL << 20, refused) < 0 && !refused.extents.data);
     for (unsigned i = 0; i < 128; ++i)
@@ -140,6 +152,7 @@ int main(int argc, char **argv)
     DataReader reader{read_source, &source, source.map.data_bytes};
     for (Span metadata : {source.map.ext4, source.map.fat32})
     {
+        if (!metadata.size) continue;
         Record records[32]; Plan plan; Limits limits;
         unsigned before = source.calls;
         assert(validate_indexed(metadata.data, metadata.size, limits, {records, 32}, plan, reader) == 0);
@@ -174,7 +187,7 @@ int main(int argc, char **argv)
                        str(ROOT/'OpenXJ380/kernel/installer/package.cpp'),
                        str(ROOT/'OpenXJ380/kernel/installer/stream_index.cpp'), '-o', str(binary)]
             subprocess.run(command, check=True)
-            subprocess.run([str(binary), str(work/'index'), str(image), str(work/'bad-index')], check=True,
+            subprocess.run([str(binary), str(work/'index'), str(image), str(work/'bad-index'), '1' if dual else '0'], check=True,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
 
 

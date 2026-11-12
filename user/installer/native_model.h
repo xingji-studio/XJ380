@@ -43,8 +43,7 @@ struct NativeModel
 
     bool supports_filesystem(xj_inst_native_u32 value) const
     {
-        return have_info && ((value == XJ_INST_NATIVE_FILESYSTEM_EXT4 && (info.flags & XJ_INST_NATIVE_INFO_EXT4)) ||
-               (value == XJ_INST_NATIVE_FILESYSTEM_FAT32 && (info.flags & XJ_INST_NATIVE_INFO_FAT32)));
+        return have_info && value == XJ_INST_NATIVE_FILESYSTEM_EXT4 && (info.flags & XJ_INST_NATIVE_INFO_EXT4);
     }
 
     bool choose_filesystem(xj_inst_native_u32 value)

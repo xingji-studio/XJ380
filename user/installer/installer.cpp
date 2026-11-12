@@ -152,8 +152,7 @@ void unavailable()
              !(model.info.flags & XJ_INST_NATIVE_INFO_EXT4))
     {
         label(44, 158, tr("当前介质不支持新的 ext4 安装路径。", "This media does not support native ext4 installation."), red);
-        label(44, 198, tr("请使用支持 ext4 的安装介质；旧 FAT32 写入不会被启用。",
-                         "Use ext4 installation media. Legacy FAT32 writes remain disabled."), muted);
+        label(44, 198, tr("请使用支持 ext4 的安装介质。", "Use ext4 installation media."), muted);
     }
     else
     {
@@ -164,7 +163,7 @@ void unavailable()
 
 void draw_home()
 {
-    header(tr("全新安装：选择主分区文件系统", "Fresh installation: choose the system filesystem"));
+    header(tr("全新安装：选择目标硬盘", "Fresh installation: choose the target disk"));
     rect(24, 112, (int)width - 24, (int)height - 142, panel);
     if (!model.ready()) unavailable();
     else
@@ -187,14 +186,8 @@ void draw_home()
             label(44, 176, tr("没有通过检查的可安装目标。", "No eligible installation target was found."), muted);
         int x = left + 24;
         label(x, 132, tr("全新安装完整安装包", "Fresh install of the complete package"), blue);
-        label(x, 166, tr("主分区文件系统 (F3 切换)", "System filesystem (F3 to switch)"));
-        button(x, 198, x + 108, 236,
-               model.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 ? "[ext4]" : "ext4",
-               model.supports_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4));
-        button(x + 120, 198, x + 232, 236,
-               model.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32 ? "[FAT32]" : "FAT32",
-               model.supports_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32));
-        label(x, 250, tr("UEFI 引导分区: FAT32", "UEFI boot partition: FAT32"));
+        label(x, 180, tr("主分区文件系统: ext4", "System filesystem: ext4"));
+        label(x, 230, tr("UEFI 引导分区: FAT32", "UEFI boot partition: FAT32"));
         if (height >= 600)
         {
             label(x, 290, tr("目标语言保持安装包设置。", "Keep the package's target language."));
@@ -229,7 +222,7 @@ void draw_confirm()
                          "All partitions and existing data on this target will be removed."), red);
         snprintf(value, sizeof(value), "%s: %s   /   %s: FAT32",
                  tr("主分区", "System partition"),
-                 model.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32 ? "FAT32" : "ext4",
+                 "ext4",
                  tr("引导分区", "Boot partition"));
         label(44, 254, value);
         label(44, 300, tr("安装完整包；目标语言保持包内设置。",
@@ -429,12 +422,6 @@ void key_down(UINT64 key)
     if (page == Home)
     {
         if (key == XKEY_F5) refresh_targets();
-        else if (key == XKEY_F3)
-        {
-            model.choose_filesystem(model.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4 ?
-                XJ_INST_NATIVE_FILESYSTEM_FAT32 : XJ_INST_NATIVE_FILESYSTEM_EXT4);
-            dirty = true;
-        }
         // PS/2 and USB currently publish Enter as LF; retain the public enum
         // value for callers that supply canonical special-key events.
         else if ((key == '\n' || key == XKEY_ENTER) && model.can_confirm()) { page = Confirm; dirty = true; }
@@ -464,19 +451,6 @@ void click(UINT64 x, UINT64 y)
     else if (small_window()) return;
     else if (page == Home)
     {
-        int filesystem_x = left_width() + 24;
-        if (inside(x, y, filesystem_x, 198, filesystem_x + 108, 236))
-        {
-            model.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4);
-            dirty = true;
-            return;
-        }
-        if (inside(x, y, filesystem_x + 120, 198, filesystem_x + 232, 236))
-        {
-            model.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32);
-            dirty = true;
-            return;
-        }
         unsigned rows = visible_rows();
         int left = left_width();
         for (unsigned row = 0; row < rows && first_row + row < model.targets.count; ++row)

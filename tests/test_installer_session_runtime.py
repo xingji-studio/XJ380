@@ -145,10 +145,8 @@ tcb_t get_current_task();
             try:
                 with (work/'system.pak').open('rb') as stream:
                     rich = index_tool.metadata(stream, 0, (work/'system.pak').stat().st_size, False, crc)
-                with (work/'legacy.pak').open('rb') as stream:
-                    flat = index_tool.metadata(stream, 0, (work/'legacy.pak').stat().st_size, True, crc)
-                length = max((work/'system.pak').stat().st_size, (work/'legacy.pak').stat().st_size)
-                (work/'system.pak.index').write_bytes(index_tool.encode_catalog(rich, flat, length,
+                length = (work/'system.pak').stat().st_size
+                (work/'system.pak.index').write_bytes(index_tool.encode_catalog(rich, b'', length,
                                                                                [(0, 4096, length)], crc))
             finally:
                 crc.close()

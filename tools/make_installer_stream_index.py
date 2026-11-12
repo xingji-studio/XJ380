@@ -197,18 +197,24 @@ def atomic(path, data):
 def prepare(source, output, crc):
     with source.open("rb") as stream:
         header = stream.read(64)
-        if header[:8] != b"XJDUAL01":
-            if header[:8] not in (encoder.MAGIC, encoder.LEGACY_MAGIC):
-                raise ValueError("unknown system payload")
-            return False  # Compatibility media keeps its resident handoff.
-        if len(header) != 64:
-            raise ValueError("truncated dual package header")
-        _, version, start, ext4_bytes, fat_start, fat_bytes = struct.unpack("<8sQQQQQ16x", header)
         size = source.stat().st_size
-        if version != 1 or start != 64 or fat_start != 64 + ext4_bytes or fat_start + fat_bytes != size or any(header[48:]):
-            raise ValueError("invalid dual package")
-        ext4 = metadata(stream, start, ext4_bytes, False, crc)
-        fat32 = metadata(stream, fat_start, fat_bytes, True, crc)
+        if header[:8] == encoder.MAGIC:
+            # Single ext4 media keeps only metadata resident, just like older
+            # dual media. Payload offsets address the original file directly.
+            ext4 = metadata(stream, 0, size, False, crc)
+            fat32 = b""
+        elif header[:8] == encoder.LEGACY_MAGIC:
+            return False  # Compatibility media keeps its resident handoff.
+        elif header[:8] == b"XJDUAL01":
+            if len(header) != 64:
+                raise ValueError("truncated dual package header")
+            _, version, start, ext4_bytes, fat_start, fat_bytes = struct.unpack("<8sQQQQQ16x", header)
+            if version != 1 or start != 64 or fat_start != 64 + ext4_bytes or fat_start + fat_bytes != size or any(header[48:]):
+                raise ValueError("invalid dual package")
+            ext4 = metadata(stream, start, ext4_bytes, False, crc)
+            fat32 = metadata(stream, fat_start, fat_bytes, True, crc)
+        else:
+            raise ValueError("unknown system payload")
     atomic(output, encode_catalog(ext4, fat32, size, [], crc))
     return True
 

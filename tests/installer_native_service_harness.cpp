@@ -275,6 +275,7 @@ int main(int argc, char **argv)
         int expected = 0;
         if (!strcmp(name, "submit-reserved")) { in->reserved = 1; expected = -EINVAL; }
         if (!strcmp(name, "submit-options")) { in->language = 0; expected = -EOPNOTSUPP; }
+        if (!strcmp(name, "submit-fat32")) { in->filesystem = XJ_INST_NATIVE_FILESYSTEM_FAT32; expected = -EOPNOTSUPP; }
         if (!strcmp(name, "submit-epoch")) { ++in->session_epoch; expected = -ESTALE; }
         if (!strcmp(name, "rng-unavailable")) { entropy_missing = true; expected = -EOPNOTSUPP; }
         if (!strcmp(name, "rng-repeat")) { entropy_repeated = true; expected = -EIO; }

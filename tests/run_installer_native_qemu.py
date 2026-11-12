@@ -243,6 +243,7 @@ def prepare(args, work):
     streaming = False
     with selected.open("rb") as stream:
         header = stream.read(64)
+        streaming = header[:8] in (encoder.MAGIC, b"XJDUAL01")
         if header[:8] == b"XJDUAL01":
             streaming = True
             _, version, offset, ext4_bytes, fat_offset, fat_bytes = struct.unpack("<8sQQQQQ16x", header)
@@ -886,7 +887,7 @@ def main():
     parser.add_argument("--kernel", type=Path, help="frozen production kernel matching the packages")
     parser.add_argument("--efi", type=Path, help="frozen production EFI loader matching the packages")
     parser.add_argument("--system-pak", type=Path)
-    parser.add_argument("--filesystem", choices=("ext4", "fat32"), default="ext4")
+    parser.add_argument("--filesystem", choices=("ext4",), default="ext4")
     parser.add_argument("--target-mib", type=int, default=768)
     parser.add_argument("--memory-mib", type=int, default=2048, help="guest RAM; default validates a 2 GiB machine")
     parser.add_argument("--keyboard", action="store_true", help="use the real F2/Enter/F8/F12 UI controls")

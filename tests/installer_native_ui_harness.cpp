@@ -313,8 +313,8 @@ static installer_ui::NativeModel active_model()
     state.initialize();
     assert(state.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4);
     assert(!state.refresh_info() && state.ready() && !state.enumerate() && state.can_confirm());
-    assert(state.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32));
-    assert(state.filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32);
+    assert(!state.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_FAT32));
+    assert(state.filesystem == XJ_INST_NATIVE_FILESYSTEM_EXT4);
     assert(!state.choose_filesystem(99));
     assert(state.choose_filesystem(XJ_INST_NATIVE_FILESYSTEM_EXT4));
     assert(!state.submit() && state.has_job() && !state.targets.count);

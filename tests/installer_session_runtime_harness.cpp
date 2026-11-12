@@ -597,7 +597,7 @@ int main(int argc, char **argv)
         }
         else
         {
-            assert(live_allocations.size() == (dual || streaming ? 3U : 2U));
+        assert(live_allocations.size() == 2U);
             installer::SessionSnapshot snapshot = {};
             assert(installer::session_snapshot(&snapshot) && snapshot.epoch == 1 && !snapshot.ready);
             assert(snapshot.profile == config.installer_handoff.system_profile);
@@ -622,7 +622,7 @@ int main(int argc, char **argv)
                 assert(installer::session_validate_job_view(job_view) == -19);
                 if (scenario == "dual-ready")
                 {
-                    assert(job_view.fat32_package && job_view.fat32_package_bytes == legacy.size());
+                    assert(!job_view.fat32_package && !job_view.fat32_package_bytes);
                     assert(job_view.package_bytes < system.size());
                     assert(installer::session_activate_native() == 0);
                     assert(installer::session_job_view(&job_view) && job_view.ready);
@@ -633,7 +633,8 @@ int main(int argc, char **argv)
                 }
                 if (scenario == "stream-ready")
                 {
-                    assert(job_view.fat32_package && job_view.source_reader.read && job_view.source_reader.context);
+                    assert(!job_view.fat32_package && !job_view.fat32_package_bytes &&
+                           job_view.source_reader.read && job_view.source_reader.context);
                     assert(job_view.source_reader.bytes > 0 && job_view.package_bytes < system.size());
                     assert(installer::session_activate_native() == 0);
                     assert(installer::session_job_view(&job_view) && job_view.ready);
@@ -665,7 +666,7 @@ int main(int argc, char **argv)
             if (source_publish_result) assert(source_publishes == 1 && source_quarantines == 1);
             assert(installer::session_source_prepare() == -19 && source_calls == 1);
             // Successful immutable arenas intentionally remain boot-lived.
-            assert(live_allocations.size() == (dual || streaming ? 3U : 2U));
+            assert(live_allocations.size() == 2U);
         }
     }
     assert_unavailable();
