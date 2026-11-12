@@ -22,6 +22,12 @@ static struct EFI_LOADED_IMAGE_PROTOCOL *LIP = &loaded;
 static EFI_HANDLE IM = (void *)1;
 static EFI_STATUS open_boot_file(struct EFI_FILE_PROTOCOL *, CHAR16 *, struct EFI_FILE_PROTOCOL **);
 static EFI_STATUS boot_file_size(struct EFI_FILE_PROTOCOL *, UINTN *);
+static char source_log[8192];
+static void write_serial_string(char *text)
+{
+    assert(strlen(source_log) + strlen(text) < sizeof(source_log));
+    strcat(source_log, text);
+}
 #include "installer_loader_helpers.inc"
 
 struct HostHandle
@@ -111,20 +117,25 @@ static EFI_STATUS EFIAPI host_free_pool(void *buffer) { free(buffer); return EFI
 
 static struct EFI_FILE_PROTOCOL file;
 static UINTN file_bytes = 4097;
-static EFI_STATUS size_status, read_status, close_status, allocate_status;
-static int short_read, bad_allocation;
-static unsigned alloc_calls, free_calls, close_calls;
+static EFI_STATUS open_status, size_status, read_status, close_status, allocate_status;
+static unsigned short_read_call, read_error_call;
+static int zero_read, invalid_read, bad_allocation, high_allocation;
+static unsigned alloc_calls, free_calls, close_calls, read_calls;
+static UINTN file_offset;
 static void *allocation;
 static UINTN allocation_bytes;
 static EFI_STATUS EFIAPI host_allocate(enum EFI_ALLOCATE_TYPE type, enum EFI_MEMORY_TYPE memory,
                                       UINTN pages, EFI_PHYSICAL_ADDRESS *address)
 {
     ++alloc_calls;
-    assert(type == AllocateMaxAddress && memory == EfiLoaderData && *address == 0xffffffffULL);
+    assert(type == AllocateMaxAddress && memory == EfiLoaderData && *address == BOOT_PACKAGE_ADDRESS_MAX);
+    assert(pages == (file_bytes + 4095) / 4096);
     if (EFI_ERROR(allocate_status)) return allocate_status;
-    if (bad_allocation) { *address = 0x100000000ULL; return EFI_SUCCESS; }
+    if (bad_allocation) { *address = BOOT_PACKAGE_ADDRESS_MAX + 1; return EFI_SUCCESS; }
     allocation_bytes = pages * 4096;
-    allocation = mmap(NULL, allocation_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    void *hint = high_allocation ? (void *)0x140000000ULL : NULL;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | (high_allocation ? MAP_FIXED_NOREPLACE : MAP_32BIT);
+    allocation = mmap(hint, allocation_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
     assert(allocation != MAP_FAILED); *address = (UINT64)allocation; memset(allocation, 0xa5, allocation_bytes);
     return EFI_SUCCESS;
 }
@@ -136,8 +147,18 @@ static EFI_STATUS EFIAPI host_free_pages(EFI_PHYSICAL_ADDRESS address, UINTN pag
 }
 static EFI_STATUS EFIAPI host_read(struct EFI_FILE_PROTOCOL *self, UINTN *bytes, void *buffer)
 {
-    assert(self == &file && *bytes == file_bytes && (UINT64)buffer == (UINT64)allocation);
-    memset(buffer, 0x31, short_read ? --*bytes : *bytes); return read_status;
+    assert(self == &file && *bytes <= BOOT_PACKAGE_READ_CHUNK);
+    assert(*bytes == (file_bytes - file_offset < BOOT_PACKAGE_READ_CHUNK ?
+                     file_bytes - file_offset : BOOT_PACKAGE_READ_CHUNK));
+    assert((UINT64)buffer == (UINT64)allocation + file_offset);
+    ++read_calls;
+    if (EFI_ERROR(read_status) || read_calls == read_error_call) return EFI_DEVICE_ERROR;
+    if (invalid_read) { ++*bytes; return EFI_SUCCESS; }
+    if (zero_read) *bytes = 0;
+    else if (read_calls == short_read_call) --*bytes;
+    memset(buffer, 0x31, *bytes);
+    file_offset += *bytes;
+    return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI host_close(struct EFI_FILE_PROTOCOL *self)
 {
@@ -145,7 +166,7 @@ static EFI_STATUS EFIAPI host_close(struct EFI_FILE_PROTOCOL *self)
 }
 static EFI_STATUS open_boot_file(struct EFI_FILE_PROTOCOL *root, CHAR16 *path, struct EFI_FILE_PROTOCOL **out)
 {
-    assert(root == &file && path); *out = &file; return EFI_SUCCESS;
+    assert(root == &file && path); *out = &file; return open_status;
 }
 static EFI_STATUS boot_file_size(struct EFI_FILE_PROTOCOL *self, UINTN *bytes)
 {
@@ -160,6 +181,8 @@ int main(int argc, char **argv)
     if (!strncmp(which, "source_", 7))
     {
         setup_source(!strcmp(which, "source_cd2048"));
+        if (!strcmp(which, "source_sata_zero"))
+        { store16(handles[1].path + 24, 0); store16(handles[2].path + 24, 0); }
         if (!strcmp(which, "source_duplicate")) { handles[3] = handles[1]; handle_count = 4; }
         if (!strcmp(which, "source_wrong_pci")) pci_bad_location = 1;
         if (!strcmp(which, "source_wrong_class")) host_class = 0x010400;
@@ -169,7 +192,7 @@ int main(int argc, char **argv)
         if (!strcmp(which, "source_relative")) loaded.DeviceHandle = NULL;
         XJ_INSTALLER_SOURCE source;
         boot_installer_capture_source(&source);
-        if (!strcmp(which, "source_hd") || !strcmp(which, "source_cd2048"))
+        if (!strcmp(which, "source_hd") || !strcmp(which, "source_cd2048") || !strcmp(which, "source_sata_zero"))
         {
             assert(xj_installer_source_valid(&source));
             if (!strcmp(which, "source_cd2048")) assert(source.physical_block_size == 2048 && source.flags == 1);
@@ -190,36 +213,93 @@ int main(int argc, char **argv)
         assert(!boot_installer_package_magic("XJPAK20\0", 7));
         assert(!boot_installer_package_magic("XJPAK30\0", 8)); return 0;
     }
+    if (!strcmp(which, "numbers"))
+    {
+        char text[32];
+        boot_package_number(text, 0, 10); assert(!strcmp(text, "0"));
+        boot_package_number(text, 4294967296ULL, 10); assert(!strcmp(text, "4294967296"));
+        boot_package_number(text, ~(UINT64)0, 10); assert(!strcmp(text, "18446744073709551615"));
+        boot_package_number(text, EFI_OUT_OF_RESOURCES, 16); assert(!strcmp(text, "0x8000000000000009"));
+        return 0;
+    }
     UINT64 already = 0;
+    if (!strcmp(which, "missing")) open_status = EFI_NOT_FOUND;
+    if (!strcmp(which, "open_error")) open_status = EFI_DEVICE_ERROR;
     if (!strcmp(which, "empty")) file_bytes = 0;
     if (!strcmp(which, "per_package_budget")) file_bytes = XJ_INSTALLER_PACKAGE_MAX + 1;
     if (!strcmp(which, "total_budget")) already = XJ_INSTALLER_PACKAGES_MAX;
+    if (!strcmp(which, "total_overflow")) already = ~(UINT64)0;
     if (!strcmp(which, "size_error")) size_status = EFI_DEVICE_ERROR;
     if (!strcmp(which, "read_error")) read_status = EFI_DEVICE_ERROR;
-    if (!strcmp(which, "short_read")) short_read = 1;
+    if (!strcmp(which, "short_read")) short_read_call = 1;
+    if (!strcmp(which, "zero_read")) zero_read = 1;
+    if (!strcmp(which, "invalid_read")) invalid_read = 1;
     if (!strcmp(which, "close_error")) close_status = EFI_DEVICE_ERROR;
     if (!strcmp(which, "allocate_error")) allocate_status = EFI_OUT_OF_RESOURCES;
     if (!strcmp(which, "allocate_high")) bad_allocation = 1;
+    if (!strcmp(which, "above_4g")) high_allocation = 1;
+    if (!strcmp(which, "chunked") || !strcmp(which, "chunked_short") || !strcmp(which, "late_read_error"))
+        file_bytes = 2 * BOOT_PACKAGE_READ_CHUNK + 17;
+    if (!strcmp(which, "chunked_short")) short_read_call = 2;
+    if (!strcmp(which, "late_read_error")) read_error_call = 2;
+    // Size-only admission checks deliberately fail allocation. They prove the
+    // real loader reaches AllocatePages without reserving multiple GiB here.
+    if (!strcmp(which, "large_package") || !strcmp(which, "limit_boundary"))
+    {
+        file_bytes = !strcmp(which, "large_package") ? 2385356109ULL : XJ_INSTALLER_PACKAGE_MAX;
+        already = XJ_INSTALLER_PACKAGES_MAX - file_bytes;
+        allocate_status = EFI_OUT_OF_RESOURCES;
+    }
     XJ_INSTALLER_PACKAGE_SPAN span;
+    BOOT_PACKAGE_DIAGNOSTIC diagnostic;
     void *buffer = (void *)1; UINTN bytes = 1;
     CHAR16 path[] = {'p', 0};
-    EFI_STATUS result = read_boot_package(&file, path, &buffer, &bytes, &span, already);
-    if (!strcmp(which, "pages"))
+    EFI_STATUS result = read_boot_package(&file, path, &buffer, &bytes, &span, already, &diagnostic);
+    if (!strcmp(which, "pages") || !strcmp(which, "chunked") || !strcmp(which, "above_4g"))
     {
-        assert(result == EFI_SUCCESS && bytes == 4097 && span.bytes == bytes && span.pages == 2);
+        assert(result == EFI_SUCCESS && bytes == file_bytes && span.bytes == bytes &&
+               span.pages == (file_bytes + 4095) / 4096);
         assert(span.physical == (UINT64)buffer && !(span.physical & 4095));
+        assert(diagnostic.physical == span.physical && diagnostic.file_bytes == bytes && diagnostic.read_bytes == bytes);
+        assert(!strcmp(diagnostic.code, "OK"));
+        assert(read_calls == (file_bytes + BOOT_PACKAGE_READ_CHUNK - 1) / BOOT_PACKAGE_READ_CHUNK);
+        for (UINTN i = 0; i < bytes; ++i) assert(((UINT8 *)buffer)[i] == 0x31);
         for (UINTN i = bytes; i < span.pages * 4096; ++i) assert(!((UINT8 *)buffer)[i]);
         assert(alloc_calls == 1 && free_calls == 0 && close_calls == 1);
+        if (high_allocation) assert(span.physical > 0xffffffffULL);
         host_free_pages(span.physical, span.pages);
     }
     else
     {
         assert(EFI_ERROR(result) && !buffer && !bytes && xj_installer_bytes_zero(&span, sizeof(span)));
-        assert(close_calls == 1);
+        assert(close_calls == (EFI_ERROR(open_status) ? 0U : 1U));
+        const char *code = "";
+        if (!strcmp(which, "missing")) code = "PACKAGE_NOT_FOUND";
+        if (!strcmp(which, "open_error")) code = "PACKAGE_OPEN_FAILED";
+        if (!strcmp(which, "empty")) code = "PACKAGE_EMPTY";
+        if (!strcmp(which, "per_package_budget")) code = "PACKAGE_TOO_LARGE";
+        if (!strcmp(which, "total_budget") || !strcmp(which, "total_overflow")) code = "PACKAGES_TOO_LARGE";
+        if (!strcmp(which, "size_error")) code = "PACKAGE_SIZE_FAILED";
+        if (!strcmp(which, "read_error") || !strcmp(which, "late_read_error")) code = "PACKAGE_READ_FAILED";
+        if (!strcmp(which, "short_read") || !strcmp(which, "chunked_short") || !strcmp(which, "zero_read"))
+            code = "PACKAGE_TRUNCATED";
+        if (!strcmp(which, "invalid_read")) code = "PACKAGE_INVALID_READ";
+        if (!strcmp(which, "close_error")) code = "PACKAGE_CLOSE_FAILED";
+        if (!strcmp(which, "allocate_error") || !strcmp(which, "large_package") || !strcmp(which, "limit_boundary"))
+        {
+            code = "PACKAGE_MEMORY_UNAVAILABLE";
+            assert(result == EFI_OUT_OF_RESOURCES && alloc_calls == 1 && !free_calls);
+            assert(diagnostic.file_bytes == file_bytes && !read_calls);
+        }
+        if (!strcmp(which, "allocate_high")) code = "PACKAGE_BAD_ALLOCATION";
+        assert(!strcmp(diagnostic.code, code) && diagnostic.message && *diagnostic.message);
         if (!strcmp(which, "read_error") || !strcmp(which, "short_read") || !strcmp(which, "close_error") ||
-            !strcmp(which, "allocate_high")) assert(alloc_calls == 1 && free_calls == 1);
+            !strcmp(which, "allocate_high") || !strcmp(which, "chunked_short") || !strcmp(which, "zero_read") ||
+            !strcmp(which, "invalid_read") || !strcmp(which, "late_read_error"))
+            assert(alloc_calls == 1 && free_calls == 1);
         if (!strcmp(which, "empty") || !strcmp(which, "per_package_budget") || !strcmp(which, "total_budget") ||
-            !strcmp(which, "size_error")) assert(!alloc_calls && !free_calls);
+            !strcmp(which, "total_overflow") || !strcmp(which, "size_error") || EFI_ERROR(open_status))
+            assert(!alloc_calls && !free_calls);
     }
     assert(!allocation);
 }

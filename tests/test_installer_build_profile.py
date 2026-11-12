@@ -91,7 +91,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
                         os.environ.pop("INSTALLER_FS", None)
                         build.installer_system_stage(filesystem=profile)
                     prepare.assert_called_once_with()
-                    expected = profile or "fat32"
+                    expected = profile or "ext4"
                     self.assertEqual(calls[0], ("stage", expected))
                     arguments = [str(root), str(output)]
                     if expected == "ext4":
@@ -193,7 +193,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     graph = output.read_text()
-                    self.assertIn("installer_fs = " + (profile or "fat32") + "\n", graph)
+                    self.assertIn("installer_fs = " + (profile or "ext4") + "\n", graph)
                     self.assertIn("cmd = installer-system-stage --installer-fs $installer_fs\n", graph)
                     self.assertIn("cmd = installer-root-stage\n", graph)
                     for name in ("malloc", "calloc", "free", "realloc", "aligned_alloc"):

@@ -47,6 +47,7 @@ using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 #define XWIN_FULL_SCR 1
 #define MSG_LBUTTON 2
 #define MSG_RESIZE 8
+#define MSG_KEYDOWN 10
 #define XPOWER_SHUTDOWN 2
 void xapi_DrawSWText(HDLE,int,int,char *,UINT32);
 void xapi_DrawRect(HDLE,int,int,int,int,UINT32,bool);
@@ -60,6 +61,11 @@ void SetMsgPrcor(HDLE,MsgPrcor);
 void xapi_Sleep(UINT64);
 void xapi_CloseWindow(HDLE);
 """)
+            keys = (ROOT / "user/xapi/include/xguiapi.h").read_text()
+            begin = keys.index("XKEY_ESC = 128")
+            end = keys.index("};", begin)
+            with (work / "x3api.h").open("a") as header:
+                header.write("enum {" + keys[begin:end] + "};\n")
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             flags = ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
@@ -73,7 +79,7 @@ void xapi_CloseWindow(HDLE);
             result = subprocess.run(flags + [str(ROOT / "tests/installer_native_ui_harness.cpp"), str(sdk),
                                              "-o", str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for scenario in ("sdk", "model", "input", "ui", "unavailable", "denied", "query-failure", "unknown"):
+            for scenario in ("sdk", "model", "input", "ui", "keyboard", "unavailable", "denied", "query-failure", "unknown"):
                 with self.subTest(scenario=scenario):
                     result = subprocess.run([str(binary), scenario], env=environment,
                                             capture_output=True, text=True, timeout=30)

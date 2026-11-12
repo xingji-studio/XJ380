@@ -186,11 +186,48 @@ static void send_click(unsigned x, unsigned y, unsigned count = 1)
     assert(operations[XJ_INST_NATIVE_SUBMIT] == calls);
 }
 
+static void send_key(unsigned value)
+{
+    unsigned calls = operations[XJ_INST_NATIVE_SUBMIT];
+    std::thread callback([=] { notify(MSG_KEYDOWN, 0, value); });
+    callback.join();
+    assert(operations[XJ_INST_NATIVE_SUBMIT] == calls);
+}
+
 void xapi_Sleep(UINT64)
 {
     check_owner();
     unsigned tick = sleeps++;
     assert(sleeps < 40);
+    if (scenario_name == "keyboard")
+    {
+        if (tick == 0) send_key(XKEY_DOWN);
+        if (tick == 1) { send_key('\n'); send_key(XKEY_F8); }
+        if (tick == 2)
+        {
+            // The queued F8 belonged to Home and must not confirm the newly
+            // rendered review page. It also cannot invoke a service on callback.
+            assert(page == Confirm && !operations[XJ_INST_NATIVE_SUBMIT] && model.selected == 1);
+            send_key(XKEY_F2);
+        }
+        if (tick == 3) send_key(XKEY_F8);
+        if (tick == 4)
+        {
+            assert(operations[XJ_INST_NATIVE_SUBMIT] == 1 && model.has_job());
+            assert(last_submit.target_handle == (1ULL << 32) + 11);
+            kernel_state = XJ_INST_NATIVE_JOB_RUNNING;
+        }
+        if (tick == 8) { assert(!model.succeeded()); send_key(XKEY_F12); }
+        if (tick == 10)
+        {
+            assert(!powers);
+            kernel_state = XJ_INST_NATIVE_JOB_SUCCEEDED;
+            kernel_flags = XJ_INST_NATIVE_JOB_ACTIVATION_DURABLE;
+        }
+        if (tick == 13) { assert(model.succeeded() && !powers); send_key(XKEY_F12); }
+        if (tick == 14) { assert(powers == 1); send_click(970, 40); }
+        return;
+    }
     if (scenario_name == "unavailable" || scenario_name == "denied")
     {
         assert(!operations[XJ_INST_NATIVE_ENUMERATE] && !operations[XJ_INST_NATIVE_SUBMIT]);

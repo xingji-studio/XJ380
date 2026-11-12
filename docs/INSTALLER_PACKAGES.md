@@ -21,9 +21,9 @@ It preserves regular files, directories, opaque symlink bytes, direct hardlink
 identity, mode/owner/mtime and permitted extended attributes. This option does
 **not** enable PAK2 extraction in the legacy installer. Existing extraction and
 repair paths validate PAK1 completely and explicitly reject PAK2. The separate
-trusted `installer_build_ext4_disk` kernel factory already consumes PAK2 through
-the fresh-volume importer described below; the installer boot route remains
-disabled. Metadata represented in a package is distinct from metadata actually
+trusted `installer_build_ext4_disk` kernel factory consumes PAK2 through
+the fresh-volume importer and native installer service described below.
+Metadata represented in a package is distinct from metadata actually
 applied by the old PAK1 installer.
 
 The staging tree must be frozen. The encoder rejects output within that tree,
@@ -350,21 +350,117 @@ handoffs prepare `/pipe`, `/sock` and `/proc`. The verified root package include
 can activate the native session, followed by the standard user-process launcher.
 The unsupported FAT32/PAK1 system profile never becomes Ready.
 
-Installer packaging now accepts `INSTALLER_FS=fat32|ext4`, default `fat32`.
-The default system payload remains FAT32-compatible PAK1; explicit ext4 keeps
-links and rich metadata in PAK2. The installer GUI root always stays PAK1.
-For example, use the same environment when generating and running Ninja:
+Installer packaging accepts `INSTALLER_FS=fat32|ext4`, default `ext4` in both
+Ninja generators and staging entry points. The default system payload keeps
+links and rich metadata in PAK2 for the native fresh/full-package ext4 service.
+The installer GUI root always stays PAK1. The explicit `fat32` system profile
+remains available for legacy packaging diagnostics; the native GUI refuses it
+before admitting any target writes. Build the normal supported ISO with:
 
 ```sh
-INSTALLER_FS=ext4 python3 tools/gen_ninja.py --out build.ninja
-INSTALLER_FS=ext4 ninja -f build.ninja installer.iso
+python3 tools/gen_ninja.py --out build.ninja
+./ninja -f build.ninja installer.iso
 ```
 
-This creates an installer package profile, not an enabled user installation
-service. Component selection must close over directory ancestors and hardlink
+Component selection must close over directory ancestors and hardlink
 dependencies and revalidate the selected plan; skipping validated records is
 unsupported. Existing-target repair, keep-users and in-place updates need their
 own conflict/recovery policies; their legacy write paths remain refused.
+
+The resident UEFI handoff permits **4 GiB per package, 8 GiB combined**. The
+product and OpenXJ380 headers share these limits without changing the handoff
+ABI. These are admission ceilings, not a promise that every VM has enough RAM.
+Packages use page-exclusive contiguous firmware allocations, including RAM
+above 4 GiB, within the bootloader's first-512-GiB direct-map alias. Firmware
+reads are bounded to 1 MiB per request. A VM must have enough contiguous RAM
+for the packages as well as firmware, the kernel and the installer itself.
+
+The ISO embeds its packages in a FAT32 EFI image even when the installation
+target is ext4. FAT32 limits each file to **4 GiB minus one byte**; a package
+of exactly 4 GiB is therefore refused at ISO preflight. The preflight reads
+the actual byte ceilings from `include/efi/installer_handoff.h`, checks file
+sizes, their combined budget and PAK headers before modifying staging, and
+reports the path, actual size and applicable limit. Image sizing uses logical
+file lengths with space for growing FAT tables. A failed build preserves the
+previous ISO; a completed temporary ISO replaces it atomically.
+
+Boot errors identify the failing package and distinguish missing/open, size,
+budget, allocation, truncated read, I/O and close failures. The screen includes
+byte counts, limits and the original EFI status. The serial log also records
+the successfully loaded byte count and physical address, preserving all 64
+bits. Unsupported package formats and invalid handoffs have visible errors.
+
+The initial 2026-11-12 loader regression rebuilt `installer.iso` with a 2,385,364,019-byte
+system package. VMware with 4 GiB (IDE CD-ROM) and 8 GiB (SATA CD-ROM) read
+every byte and passed both kernel memory ownership proof and complete package
+validation. A 2 GiB VMware fixture correctly reported
+`PACKAGE_MEMORY_UNAVAILABLE` with EFI status `0x8000000000000009`, rather than
+a missing file. The same read-only ISO booted in QEMU/OVMF with 8 GiB, loading
+the system package at physical `0x1F1D23000`, retaining the source, publishing
+the private root and launching the real installer (PID 1). Host tests covered
+64 loader cases, 452 boot-proof checks, six ISO admission tests, six build
+profile tests and two session runtime tests.
+
+That initial regression verified package loading and installer entry, not disk
+installation. It exposed two later VMware failures: the old IDE driver skipped
+ATAPI optical media (`-ENODEV`), and the SATA device-path parser refused the
+firmware's direct-port multiplier value zero (`-EOPNOTSUPP`). Those fixtures had
+no target disk and were stopped by the host. The old default PAK1 system profile
+also displayed the unsupported-ext4 message.
+
+The IDE driver now identifies read-only ATAPI CD/DVD media, obtains real block
+geometry with READ CAPACITY, and performs bounded PIO packet reads. It registers
+the optical device with its PCI/channel/drive provenance and no write callback.
+SATA source parsing preserves both direct-port encodings (zero and `0xffff`).
+The zero form matches the AHCI direct-port identity only when the trusted
+controller capability says port multipliers are unsupported. Actual multipliers
+remain refused; PCI path, geometry, generation and unique source lifetime checks
+still apply.
+
+These source errors previously reached the installer's protective `cli; hlt`,
+which VMware reports as a guest-disabled CPU after the splash. The fatal gate
+now also displays its stage and errno on the framebuffer before halting; the
+serial log retains the detailed source-capture stage, EFI status and device path.
+The gate is retained for unsafe initialization failures.
+
+The native GUI supports keyboard operation: arrows select targets, Enter opens
+review, Escape returns, and F8 submits only from the review page. Enter alone
+cannot erase a disk. F2 changes only the displayed locale; F5 refreshes targets.
+After verified durable success, F12 requests normal shutdown. Callback events
+remain queued for the owning main TCB, and input from an older displayed frame
+cannot submit a new confirmation page.
+
+AHCI completion also waits for the final task-file BSY/DRQ bits to clear after
+PxCI clears, under the original command deadline. This retains DMA ownership
+while a virtual controller finishes publishing status. Device/transport errors,
+unexpected active tags, short transfers and expired deadlines still fail closed;
+the driver never replays an ambiguous write. Diagnostics record the sampled
+pending task-file value, with bounded serial output during large imports.
+
+The completed 2026-11-12 VMware regression rebuilt the default ISO with a
+1,280,698,845-byte PAK2 system package (17,226 records, 1,278,879,402 data bytes).
+VMware Workstation 17.6.4, UEFI, 4 GiB RAM and four vCPUs completed both IDE
+ATAPI and SATA optical-source installations onto separate new 16 GiB SATA disks.
+Both real GUI jobs reached durable activation and displayed success; F12 then
+powered off the guests normally. No guest-disabled-CPU event occurred.
+
+Independent readback after that shutdown passed GPT/binding checks, `e2fsck -fn`
+and `fsck.fat -n`. Linux `debugfs` verified every record's namespace, file hash,
+mode, owner, mtime, link identity/target and xattrs against the frozen package;
+the installed EFI and kernel matched their build inputs byte for byte. Neither
+root needed journal recovery. After removing the ISO, both installed disks
+cold-booted through bound-root verification and mounted ext4 successfully.
+First-admin creation, desktop/dock login and a normal calculator launch through
+Win+R also passed. These final desktop smoke guests were stopped by the host
+after evidence capture; the earlier installation shutdowns were guest initiated.
+The same final ISO reached the native installer in QEMU/OVMF with 4 GiB/four
+vCPUs, and a separate ordinary FAT32 `vdisk` build passed.
+
+The tested ISO was 1,362,573,312 bytes, SHA-256
+`bdc2b8d73ac684ae040a90a1c42656840b1cfdc30d5abc02dc05c898df569302`.
+All destructive tests used newly created disposable disks; no existing user VM
+disk was used. These are bounded controller/configuration tests, not a claim of
+support for arbitrary VMware controllers, port multipliers or all hardware.
 
 ## Verification
 
@@ -376,6 +472,13 @@ python3 -m unittest discover -s tests -p test_installer_esp.py -v
 python3 -m unittest discover -s tests -p test_installer_esp_verify.py -v
 python3 -m unittest discover -s tests -p test_installer_ext4_verify.py -v
 python3 -m unittest discover -s tests -p test_installer_factory.py -v
+python3 tests/test_ide_atapi.py
+python3 tests/test_ahci_flush.py
+python3 tests/test_block_source.py
+python3 tests/test_installer_loader.py
+python3 tests/test_installer_iso_preflight.py
+python3 -m unittest discover -s tests -p test_installer_build_profile.py -v
+python3 tests/test_installer_native_ui.py
 # After a completed product build, on disposable targets:
 python3 tests/run_native_installer_window_qemu.py --boot-image /tmp/production-fixture/fat32.img --profile smoke
 python3 tests/run_native_installer_window_qemu.py --boot-image /tmp/production-fixture/fat32.img --profile full --boot-smoke
@@ -434,6 +537,7 @@ python3 -m unittest discover -s tests -p test_installer_boot_proof.py -v
 python3 -m unittest discover -s tests -p test_block_source.py -v
 python3 -m unittest discover -s tests -p test_installer_loader.py -v
 python3 -m unittest discover -s tests -p test_installer_build_profile.py -v
+python3 -m unittest discover -s tests -p test_installer_iso_preflight.py -v
 python3 -m unittest discover -s tests -p test_installer_entry_gates.py -v
 python3 -m unittest discover -s tests -p test_installer_session_runtime.py -v
 python3 -m unittest discover -s tests -p test_ahci_capacity.py -v

@@ -529,6 +529,20 @@ static void installer_boot_require(int result, const char *phase)
 {
     if (result >= 0) return;
     write_serial_fmt("installer: %s failed=%d; no system-root fallback\n", phase, result);
+    // A CLI/HLT safety stop is reported by VMware as a disabled guest CPU.
+    // Replace the splash first so the actual failure remains visible. This
+    // bootstrap framebuffer path uses the built-in ASCII font, without VFS,
+    // allocation or compositor locks; the normal graphics worker is not live.
+    if (fbc_addr && fbc_addr->horizontal_resolution >= 640 && fbc_addr->vertical_resolution >= 240)
+    {
+        rect(*fbc_addr, 0, 80, int(fbc_addr->horizontal_resolution), 144, {0x74, 0x1b, 0x25});
+        WriteString(*fbc_addr, 24, 100, "Installer startup failed", {0xff, 0xff, 0xff});
+        char detail[160];
+        sprintf(detail, "Stage: %.80s   error: %d", phase, result);
+        WriteString(*fbc_addr, 24, 132, detail, {0xff, 0xff, 0xff});
+        WriteString(*fbc_addr, 24, 164, "Startup stopped safely. See the serial log for details.",
+                    {0xff, 0xff, 0xff});
+    }
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");
 }
 

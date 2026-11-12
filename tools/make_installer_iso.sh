@@ -21,6 +21,9 @@ for f in "$boot_efi" "$kernel" "$installer_root" "$system_payload"; do
     fi
 done
 
+# Reject unbootable packages before touching staging or an existing ISO.
+python3 "$(dirname "$0")/check_installer_payloads.py" "$installer_root" "$system_payload"
+
 if ! command -v xorriso >/dev/null 2>&1; then
     echo "xorriso is required to build the UEFI installer ISO" >&2
     exit 1
@@ -38,10 +41,16 @@ rm -rf "$iso_root"
 mkdir -p "$iso_root/EFI/BOOT"
 cp -a "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
 
-payload_kib=$(du -sk "$boot_efi" "$kernel" "$installer_root" "$system_payload" | awk '{s += $1} END {print s + 8192}')
-esp_mib=$(( (payload_kib + 1023) / 1024 ))
-if [ "$esp_mib" -lt 32 ]; then
-    esp_mib=32
+payload_bytes=$(wc -c < "$boot_efi")
+for f in "$kernel" "$installer_root" "$system_payload"; do
+    payload_bytes=$((payload_bytes + $(wc -c < "$f")))
+done
+# Size by logical bytes, including sparse files. FAT tables grow with volume
+# size, so reserve 2% plus 8 MiB rather than a fixed allowance for large media.
+payload_mib=$(( (payload_bytes + 1048575) / 1048576 ))
+esp_mib=$(( payload_mib + (payload_mib + 49) / 50 + 8 ))
+if [ "$esp_mib" -lt 64 ]; then
+    esp_mib=64
 fi
 
 dd if=/dev/zero of="$esp_img" bs=1M count="$esp_mib" status=none
@@ -52,13 +61,17 @@ mcopy -i "$esp_img" "$kernel" ::installer/installer-kernel.elf
 mcopy -i "$esp_img" "$installer_root" ::installer/installer-root.pak
 mcopy -i "$esp_img" "$system_payload" ::installer/system-payload.pak
 
+tmp_iso="${out_iso}.tmp.$$"
+trap 'rm -f "$tmp_iso"' EXIT
+trap 'exit 1' HUP INT TERM
 xorriso -as mkisofs \
     -iso-level 3 \
     -V XJ380_INSTALLER \
     -eltorito-alt-boot \
     -e EFI/BOOT/efiboot.img \
     -no-emul-boot \
-    -o "$out_iso" \
+    -o "$tmp_iso" \
     "$iso_root" >/dev/null
+mv -f "$tmp_iso" "$out_iso"
 
 echo "$out_iso"

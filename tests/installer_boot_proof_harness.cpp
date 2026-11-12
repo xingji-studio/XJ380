@@ -479,6 +479,32 @@ static void test_package_proofs()
     }
 }
 
+static void test_large_package_above_4g()
+{
+    // Large leaves let the real proof walk multi-GiB spans without allocating
+    // package contents. Exercise the current image and both sides of 4 GiB.
+    for (uint64_t bytes : {2385356109ULL, (4ULL << 30) - 1, 4ULL << 30})
+    {
+        auto handoff = valid_handoff();
+        handoff.system = {6ULL << 30, bytes, (bytes + page - 1) / page};
+        Map map({{2, handoff.root.physical, handoff.root.pages},
+                 {2, handoff.system.physical, handoff.system.pages}, {2, 0x80000, 1}}, 48);
+        Tables tables;
+        tables.map_direct(handoff.root.physical, handoff.root.pages * page);
+        for (uint64_t offset = 0; offset < handoff.system.pages * page; offset += 1ULL << 30)
+            tables.map(installer::direct_map_base + handoff.system.physical + offset,
+                       handoff.system.physical + offset, 3);
+        installer::BootPackageProof proof = {};
+        expect(installer::prove_boot_packages(handoff, map.view(), 0x80003,
+                                              tables.reader(), tables.root, &proof) == 0);
+        expect(proof.valid && proof.system.start == handoff.system.physical);
+        expect(proof.system.end == handoff.system.physical + handoff.system.pages * page);
+    }
+    auto oversized = valid_handoff();
+    oversized.system = {6ULL << 30, (4ULL << 30) + 1, ((4ULL << 30) / page) + 1};
+    expect(!xj_installer_handoff_valid(&oversized));
+}
+
 static installer::TableWorkspace closure_workspace;
 
 static void expect_bad_closure(Tables &tables, installer::TableReader reader)
@@ -684,6 +710,7 @@ int main()
     test_bad_tables_and_addresses();
     test_hardware_profiles();
     test_package_proofs();
+    test_large_package_above_4g();
     test_table_closure_sharing_and_package_alias();
     test_table_closure_cycles_faults_and_profiles();
     test_table_closure_workspace_boundary();

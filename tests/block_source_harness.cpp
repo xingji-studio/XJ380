@@ -138,6 +138,7 @@ static void path_case(const std::string &which)
     else if (which == "path_raid_vendor") p[18] = 1, p[19] = 4;
     else if (which == "path_network") p[19] = 11;
     else if (which == "path_pmp") put16(p, 24, 1);
+    else if (which == "path_sata_zero") put16(p, 24, 0);
     else if (which == "path_lun") put16(p, 26, 1);
     else if (which == "path_bad_function") p[16] = 8;
     else if (which == "path_bad_device") p[17] = 32;
@@ -154,7 +155,9 @@ static void path_case(const std::string &which)
     else assert(false);
     XJ_INSTALLER_PATH_INFO info;
     auto result = xj_installer_parse_device_path(p.data(), p.size(), &info);
-    if (which == "path_root_uid_is_not_segment") assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && !info.identity.pci[0].segment);
+    if (which == "path_sata_zero")
+        assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && info.identity.sata_multiplier == 0);
+    else if (which == "path_root_uid_is_not_segment") assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && !info.identity.pci[0].segment);
     else assert(result != XJ_INSTALLER_SOURCE_SUPPORTED);
 }
 int main(int argc, char **argv)
@@ -188,9 +191,18 @@ int main(int argc, char **argv)
     auto s = source(transport, which == "cd2048" ? XJ_INSTALLER_VOLUME_CD : XJ_INSTALLER_VOLUME_HD,
                     which == "bridge" || which == "bad_bridge");
     auto h = hardware(s);
+    if (which == "sata_zero_direct" || which == "sata_zero_pmp_capable")
+    {
+        s.sata_multiplier = 0;
+        s.path[24] = s.path[25] = 0;
+        h.sata_direct_zero = which == "sata_zero_direct";
+        assert(xj_installer_source_valid(&s));
+    }
     whole(5, h.bytes);
     if (which == "none") { BlockExtent out; assert(block_source_match(s, &out) == -ENODEV); return 0; }
     if (which == "bad_register") { h.bytes -= 512; assert(block_source_register(5, h) == -EINVAL); return 0; }
+    if (which == "bad_register_sata_zero")
+    { h.sata_multiplier = 0; assert(block_source_register(5, h) == -EINVAL); return 0; }
     if (which == "slice_register")
     {
         assert(block_access_register_slice(6, 5, 4096, 4096) == 0);
@@ -206,6 +218,7 @@ int main(int argc, char **argv)
     assert(block_source_register(5, h) == 0);
     BlockExtent out;
     if (which == "same_registration") { assert(block_source_register(5, h) == -EEXIST); return 0; }
+    if (which == "sata_zero_pmp_capable") { assert(block_source_match(s, &out) == -ENODEV); return 0; }
     if (which == "stale")
     { assert(block_access_unregister(5) == 0); whole(5, h.bytes); assert(block_source_match(s, &out) == -ESTALE); }
     else if (which == "duplicate")

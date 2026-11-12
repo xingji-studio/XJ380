@@ -125,6 +125,14 @@ void header(const char *subtitle)
 void footer()
 {
     if (notice[0]) label(24, (int)height - 94, notice, 0xFFE3ADFF);
+    else if (page == Home)
+        label(24, (int)height - 94, tr("方向键选择；Enter 核对；F2 语言；F5 刷新。",
+                                      "Arrows: select; Enter: review; F2: language; F5: refresh."), white);
+    else if (page == Confirm)
+        label(24, (int)height - 94, tr("Esc 返回；F8 确认清空所选磁盘并安装。",
+                                      "Esc: back; F8: erase the selected disk and install."), white);
+    else if (model.succeeded())
+        label(24, (int)height - 94, tr("F12 关闭计算机。", "F12: shut down."), white);
     if (model.error)
     {
         char value[96];
@@ -194,7 +202,7 @@ void draw_home()
     }
     button(24, (int)height - 60, 174, (int)height - 20, tr("刷新目标", "Refresh targets"));
     button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-           tr("下一步", "Continue"), model.can_confirm());
+           tr("下一步 (Enter)", "Review (Enter)"), model.can_confirm());
     footer();
 }
 
@@ -220,7 +228,7 @@ void draw_confirm()
     }
     button(24, (int)height - 60, 174, (int)height - 20, tr("返回", "Back"));
     button((int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20,
-           tr("确认清空并安装", "Erase and install"), model.can_confirm());
+           tr("清空并安装 (F8)", "Erase and install (F8)"), model.can_confirm());
     footer();
 }
 
@@ -322,6 +330,67 @@ void close_ui()
     leave_requested = true;
 }
 
+// Mouse and keyboard activations share the same owner-thread submission path.
+// Enter only opens review; a different key (F8) is required to erase the disk.
+void submit_installation()
+{
+    if (!model.can_confirm() || !authorize()) return;
+    if (!model.submit())
+    {
+        notice[0] = 0;
+        page = Progress;
+        poll_ticks = 0;
+    }
+    else
+    {
+        page = Home;
+        set_notice(tr("请求被拒绝；请刷新目标后重新确认。", "Request refused; refresh targets and confirm again."));
+    }
+    dirty = true;
+}
+
+void shutdown_after_success()
+{
+    if (!model.succeeded()) return;
+    INT64 result = (INT64)xapi_PowerAction(XPOWER_SHUTDOWN);
+    if (result < 0)
+        set_notice(tr("关机请求被拒绝，安装结果仍保留。",
+                      "Shutdown was refused; the verified result is retained."));
+}
+
+void key_down(UINT64 key)
+{
+    if (key == XKEY_F2)
+    {
+        language = language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_ZH_CN : XJ380_LANGUAGE_EN_US;
+        dirty = true;
+        return;
+    }
+    if (small_window()) return;
+    if (page == Home)
+    {
+        if (key == XKEY_F5) refresh_targets();
+        // PS/2 and USB currently publish Enter as LF; retain the public enum
+        // value for callers that supply canonical special-key events.
+        else if ((key == '\n' || key == XKEY_ENTER) && model.can_confirm()) { page = Confirm; dirty = true; }
+        else if ((key == XKEY_UP || key == XKEY_DOWN) && model.targets.count)
+        {
+            int selected = model.selected + (key == XKEY_UP ? -1 : 1);
+            if (selected >= 0 && model.choose((unsigned)selected))
+            {
+                first_row = (unsigned)selected / visible_rows() * visible_rows();
+                dirty = true;
+            }
+        }
+    }
+    else if (page == Confirm)
+    {
+        if (key == XKEY_ESC) { page = Home; dirty = true; }
+        else if (key == XKEY_F8) submit_installation();
+    }
+    else if (key == XKEY_F12) shutdown_after_success();
+}
+
 void click(UINT64 x, UINT64 y)
 {
     if (inside(x, y, (int)width - 292, 20, (int)width - 202, 60)) language = XJ380_LANGUAGE_ZH_CN;
@@ -352,31 +421,13 @@ void click(UINT64 x, UINT64 y)
     {
         if (inside(x, y, 24, (int)height - 60, 174, (int)height - 20)) page = Home;
         else if (inside(x, y, (int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20) &&
-                 model.can_confirm() && authorize())
-        {
-            if (!model.submit())
-            {
-                notice[0] = 0;
-                page = Progress;
-                poll_ticks = 0;
-            }
-            else
-            {
-                page = Home;
-                set_notice(tr("请求被拒绝；请刷新目标后重新确认。", "Request refused; refresh targets and confirm again."));
-            }
-        }
+                 model.can_confirm()) submit_installation();
     }
     else
     {
         if (model.succeeded() &&
             inside(x, y, (int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20))
-        {
-            INT64 result = (INT64)xapi_PowerAction(XPOWER_SHUTDOWN);
-            if (result < 0)
-                set_notice(tr("关机请求被拒绝，安装结果仍保留。",
-                              "Shutdown was refused; the verified result is retained."));
-        }
+            shutdown_after_success();
         else if (inside(x, y, 24, (int)height - 60, 194, (int)height - 20))
         {
             if (model.query_failed) { if (authorize()) model.poll(); }
@@ -392,7 +443,7 @@ void click(UINT64 x, UINT64 y)
 
 void message_handler(UINT64 type, UINT64 h_data, UINT64 l_data)
 {
-    if (type != MSG_LBUTTON && type != MSG_RESIZE) return;
+    if (type != MSG_LBUTTON && type != MSG_RESIZE && type != MSG_KEYDOWN) return;
     inputs.push({type, h_data, l_data, __atomic_load_n(&display_frame, __ATOMIC_ACQUIRE)});
 }
 
@@ -423,7 +474,8 @@ int run(int argc, char *argv[], char *envp[])
                 break;
             }
             if (event.frame != __atomic_load_n(&display_frame, __ATOMIC_ACQUIRE)) continue;
-            click(event.first, event.second);
+            if (event.type == MSG_KEYDOWN) key_down(event.second);
+            else click(event.first, event.second);
             break;
         }
         if (model.has_job() && !model.query_failed && ++poll_ticks >= 5)

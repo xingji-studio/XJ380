@@ -1321,7 +1321,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    installer_fs = os.environ.get("INSTALLER_FS", "fat32")
+    installer_fs = os.environ.get("INSTALLER_FS", "ext4")
     if installer_fs not in ("fat32", "ext4"):
         parser.error("INSTALLER_FS must be fat32 or ext4")
 
@@ -1568,7 +1568,8 @@ def main() -> None:
     kernel_objs = root_objects(n, nasm_files, asm_files, c_files, cpp_files)
     kernel_objs += auth_crypto_objects(n)
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
-            implicit=find_files("boot/include", (".h",)) + [Path("include/efi/root_binding.h")])
+            implicit=find_files("boot/include", (".h",)) +
+                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h")])
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1666,6 +1667,8 @@ def main() -> None:
         ["installer.iso", "XJ380-installer.iso"],
         "python_cmd",
         ["installer.system.stage", "installer.root.stage"],
+        implicit=["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
+                  "include/efi/installer_handoff.h"],
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
     n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
