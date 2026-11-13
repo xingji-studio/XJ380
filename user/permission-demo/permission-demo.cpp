@@ -1,4 +1,5 @@
 #include <x3api.h>
+#include <xtext_layout.h>
 #include <xpermissions.h>
 #include <xi18n.h>
 #include <fcntl.h>
@@ -347,7 +348,7 @@ static const char *button_keys[] = {
 
 static void draw_text(int x, int y, const char *text, UINT32 color = 0x233247ff)
 {
-    xapi_DrawTextTop(window, x, y, (char *)text, 16, color);
+    xtext_draw_ui_rect(window, x, y, 944 - x, 18, text, 11, color, XTEXT_ALIGN_LEFT, 9);
 }
 
 static void paint()
@@ -360,26 +361,26 @@ static void paint()
     snprintf(header, sizeof(header), tr("permission_demo.identity"), getpid(), getppid(),
              user.name, role(user.user_type), bits, current_mask());
     draw_text(20, 42, header);
-    draw_text(20, 68, tr("permission_demo.bits_help"));
+    xtext_draw_ui_wrapped_rect(window, 20, 64, 920, 30, tr("permission_demo.bits_help"), 10, 0x233247ff, 8);
     static const char *names[] = {"permission_demo.bit.0", "permission_demo.bit.1", "permission_demo.bit.2", "permission_demo.bit.3", "permission_demo.bit.4", "permission_demo.bit.5", "permission_demo.bit.6"};
     for (unsigned i = 0; i < 7; ++i)
     {
         int x = 20 + i * 132;
         xapi_DrawRect(window, x, 98, x + 120, 132, current_mask() & (XPERM_R >> i) ? 0xd6edddff : 0xe2e7efff, true);
-        draw_text(x + 12, 106, tr(names[i]));
+        xtext_draw_ui_wrapped_rect(window, x + 4, 98, 112, 34, tr(names[i]), 11, 0x233247ff, 9);
     }
     for (unsigned i = 0; i < sizeof(button_keys) / sizeof(button_keys[0]); ++i)
     {
         int x = 20 + (i % 4) * 230, y = 150 + (i / 4) * 40;
         xapi_DrawRect(window, x, y, x + 218, y + 32, 0xdde7f6ff, true);
-        draw_text(x + 10, y + 7, tr(button_keys[i]));
+        xtext_draw_ui_wrapped_rect(window, x + 6, y, 206, 32, tr(button_keys[i]), 11, 0x233247ff, 8);
     }
     snprintf(header, sizeof(header), tr("permission_demo.selected"), selected[0] ? selected : tr("permission_demo.none"));
     draw_text(20, 398, header);
     xapi_DrawRect(window, 16, 422, 944, 546, 0xffffffff, true);
     unsigned first = line_count > 6 ? line_count - 6 : 0;
     for (unsigned i = first; i < line_count; ++i) draw_text(24, 430 + (i - first) * 18, display_lines[i % 64]);
-    draw_text(20, 554, tr("permission_demo.footer"), 0x596b82ff);
+    xtext_draw_ui_wrapped_rect(window, 20, 548, 920, 30, tr("permission_demo.footer"), 10, 0x596b82ff, 8);
     xapi_RefreshWindow(window);
     redraw = false;
 }

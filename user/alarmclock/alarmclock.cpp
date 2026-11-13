@@ -389,7 +389,8 @@ static bool inside(int x, int y, int x1, int y1, int x2, int y2)
 static void draw_button(int x1, int y1, int x2, int y2, const char *label, UINT32 color)
 {
     xapi_DrawRect(g_window, x1, y1, x2, y2, color, true);
-    xtext_draw_mono_rect(g_window, x1, y1, x2 - x1 + 1, y2 - y1 + 1, label, 0xffffffff);
+    xtext_draw_ui_rect(g_window, x1 + 4, y1, x2 - x1 - 7, y2 - y1 + 1,
+                       label, 11, 0xffffffff, XTEXT_ALIGN_CENTER, 9);
 }
 
 static void draw_panel(int x1, int y1, int x2, int y2)
@@ -478,7 +479,8 @@ static void render_alarm_tab()
     draw_button(96, 232, 149, 260, tr("alarmclock.hour_increase"), COLOR_PRIMARY);
     draw_button(168, 232, 221, 260, tr("alarmclock.minute_decrease"), COLOR_PRIMARY);
     draw_button(229, 232, 282, 260, tr("alarmclock.minute_increase"), COLOR_PRIMARY);
-    xtext_draw_mono_row(g_window, 40, 260, 40, tr("alarmclock.repeat_days_none_once"), COLOR_MUTED);
+    xtext_draw_ui_wrapped_rect(g_window, 40, 262, 240, 36,
+                               tr("alarmclock.repeat_days_none_once"), 10, COLOR_MUTED, 8);
     for (int day = 0; day < 7; ++day)
     {
         int x = 34 + day * 36;
@@ -492,7 +494,8 @@ static void render_alarm_tab()
     }
     else
         draw_button(38, 352, 278, 390, tr("alarmclock.add_alarm"), COLOR_SUCCESS);
-    xapi_DrawMonoTextTop(g_window, 40, 414, tr("alarmclock.up_to_8_alarms_are_saved"), COLOR_MUTED);
+    xtext_draw_ui_wrapped_rect(g_window, 40, 404, 240, 64,
+                               tr("alarmclock.up_to_8_alarms_are_saved"), 10, COLOR_MUTED, 9);
 
     draw_panel(310, 136, 698, 480);
     xapi_DrawMonoTextTop(g_window, 328, 154, tr("alarmclock.saved_alarms"), COLOR_TEXT);
@@ -562,7 +565,8 @@ static void render()
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     render_header();
     if (g_tab == 0) render_alarm_tab(); else render_stopwatch_tab();
-    xtext_draw_mono_row(g_window, 24, 480, (int)g_height - 480, g_status, COLOR_MUTED);
+    xtext_draw_ui_wrapped_rect(g_window, 24, 480, (int)g_width - 48, (int)g_height - 480,
+                               g_status, 10, COLOR_MUTED, 8);
     xapi_RefreshWindow(g_window);
     __atomic_store_n(&g_need_redraw, 0, __ATOMIC_RELEASE);
 }

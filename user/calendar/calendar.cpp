@@ -133,7 +133,8 @@ static void draw_button(int index, const char *label)
     int x2 = BUTTONS[index][1];
     xapi_DrawRect(g_window, x1, BUTTON_Y, x2, BUTTON_Y + BUTTON_HEIGHT, 0x1e548eff, true);
     xapi_DrawRect(g_window, x1, BUTTON_Y, x2, BUTTON_Y + BUTTON_HEIGHT, 0x8ab4dcff, false);
-    xapi_DrawTextInRect(g_window, x1, BUTTON_Y, x2 - x1, BUTTON_HEIGHT, (char *)label, 10, 0xffffffff);
+    xtext_draw_ui_rect(g_window, x1 + 3, BUTTON_Y, x2 - x1 - 6, BUTTON_HEIGHT,
+                       label, 10, 0xffffffff, XTEXT_ALIGN_CENTER, 8);
 }
 
 static void draw_calendar(void)
@@ -194,9 +195,9 @@ static void draw_calendar(void)
     snprintf(text, sizeof(text), tr("calendar.selected_04d_02d_02d"),
              g_year, g_month, g_selected_day);
     xtext_draw_ui_row(g_window, 22, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM, text, 10, TEXT);
-    xtext_draw_ui_row(g_window, 300, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM,
-                      tr("calendar.arrows_change_month_year_home_today"),
-                      9, 0x718096ff);
+    xtext_draw_ui_wrapped_rect(g_window, 300, GRID_PANEL_BOTTOM, WINDOW_WIDTH - 322,
+                               WINDOW_HEIGHT - GRID_PANEL_BOTTOM,
+                               tr("calendar.arrows_change_month_year_home_today"), 9, 0x718096ff, 8);
     xapi_RefreshWindow(g_window);
     g_dirty = false;
 }

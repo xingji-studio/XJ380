@@ -572,6 +572,12 @@ static void cm_draw_button_control(UINT64 id, int x, int y, char *label)
     ctrlmenu_control(XPAINT_BUTTON, id, x, y, label);
 }
 
+static int cm_button_width(const char *label)
+{
+    // Native paint buttons use UI size 10 and add 22 pixels of padding.
+    return xtext_metrics(XTEXT_FONT_UI, 10, label).advance_x + 22;
+}
+
 // Every input in a page shares a label column. Translated labels determine
 // its width, so a long English label cannot run underneath the native field.
 static int cm_input_column_left()
@@ -636,12 +642,14 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     {
         cm_draw_card(y, height);
         int control_y = y + (height - 6 - 24) / 2;
-        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 14, control_y, 192, 24,
-                           cm_text(item->fields[0]), 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
+        char *button_label = cm_text(item->fields[2]);
+        int button_x = right - cm_button_width(button_label) - 4;
+        xtext_draw_ui_wrapped_rect(ctrlmenu_draw_handle(), left + 14, y, 192, height - 6,
+                                   cm_text(item->fields[0]), 11, 0xffffffff, 9);
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 220, control_y,
-                           right - left - 330, 24, cm_text(value), 11, 0xc8f7ffff, XTEXT_ALIGN_LEFT, 9);
+                           button_x - left - 232, 24, cm_text(value), 11, 0xc8f7ffff, XTEXT_ALIGN_LEFT, 9);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        cm_draw_button_control(id, right - 96, control_y, cm_text(item->fields[2]));
+        cm_draw_button_control(id, button_x, control_y, button_label);
         break;
     }
     case CM_ITEM_INPUT:
@@ -652,7 +660,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 14, control_y, input_left - left - 22, 24,
                            cm_text(item->fields[0]), 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
         bool wallpaper_input = cm_wallpaper_input(item);
-        int input_right = right - (wallpaper_input ? 210 : 112);
+        char *button_label = cm_text(item->fields[2]);
+        char *browse_label = cm_text((char *)"tr:ctrlmenu.settings.browse");
+        int button_x = right - cm_button_width(button_label) - 4;
+        int browse_x = button_x - cm_button_width(browse_label) - 12;
+        int input_right = (wallpaper_input ? browse_x : button_x) - 12;
         if (!item->input_initialized)
         {
             strncpy(item->input_buffer, value, sizeof(item->input_buffer) - 1);
@@ -668,11 +680,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
             if (item->input_reset) input->flags = XPAINT_CONTROL_RESET_TEXT;
         }
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        cm_draw_button_control(id, right - 96, control_y, cm_text(item->fields[2]));
+        cm_draw_button_control(id, button_x, control_y, button_label);
         if (wallpaper_input)
         {
             UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
-            cm_draw_button_control(browse_id, right - 202, control_y, cm_text((char *)"tr:ctrlmenu.settings.browse"));
+            cm_draw_button_control(browse_id, browse_x, control_y, browse_label);
         }
         break;
     }

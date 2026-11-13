@@ -1,7 +1,9 @@
 import os
+import importlib.util
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -47,6 +49,22 @@ class GenNinjaDependencyTests(unittest.TestCase):
         self.assertIn("rule browser_hosted_cxx\n", self.text)
         self.assertIn("out/ccompat-demo.elf.o", self.text)
         self.assertIn("-std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -MMD -MP", self.text)
+
+    def test_xml_viewer_is_built_and_installed(self) -> None:
+        self.assertIn("build out/xmlviewer.elf.o:", self.text)
+        self.assertIn("build out/xmlviewer.elf: user_ld", self.text)
+        all_target = next(line for line in self.text.splitlines() if line.startswith("build all: phony"))
+        self.assertIn("out/xmlviewer.elf", all_target)
+        spec = importlib.util.spec_from_file_location("i18n_image_staging", ROOT / "tools/ninja_build.py")
+        staging = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(staging)
+        with tempfile.TemporaryDirectory(prefix="xj380-xml-staging-") as directory:
+            destination = Path(directory)
+            with mock.patch.object(staging, "copy_app") as copy, \
+                 mock.patch.object(staging, "copy_native_rtld"), \
+                 mock.patch.object(staging, "copy_epf_rtld"), mock.patch.object(staging, "cp"):
+                staging.copy_system_apps(destination)
+            copy.assert_any_call(destination, "xmlviewer.elf", "apps/builtin/xmlviewer")
 
     def test_stardust_objects_keep_compiler_depfile_flags(self) -> None:
         self.assertIn("rule stardust_cxx\n", self.text)

@@ -158,14 +158,27 @@ class Guest:
                                         stderr=self.output, text=True, env={**os.environ, "TMPDIR": str(work)})
 
     def serial(self):
-        return self.serial_path.read_text(errors="replace") if self.serial_path.exists() else ""
+        text = self.serial_path.read_text(errors="replace") if self.serial_path.exists() else ""
+        if getattr(self, "audit_logfile", None):
+            result = subprocess.run(["mtype", "-i", self.audit_image_spec, self.audit_logfile], capture_output=True)
+            if result.returncode == 0:
+                text += "\n" + result.stdout.decode("utf-8", errors="replace")
+        assert "APP_TEXT_AUDIT_DROPPED" not in text and "APP_TEXT_AUDIT_LOG_FAILED" not in text
+        return text
 
     @staticmethod
     def draws(text):
         # A UART write can be in progress during the host poll. Only complete
         # lines are records; accepting the last partial line loses page handshakes.
-        return [json.loads(line.split("APP_TEXT_DRAW ", 1)[1]) for line in text.split("\n")[:-1]
-                if "APP_TEXT_DRAW " in line]
+        rows = []
+        for line in text.split("\n")[:-1]:
+            if "APP_TEXT_DRAW " not in line:
+                continue
+            try:
+                rows.append(json.loads(line.split("APP_TEXT_DRAW ", 1)[1]))
+            except json.JSONDecodeError:
+                continue
+        return rows
 
     def hmp(self, command):
         assert self.process.poll() is None, self.serial()[-4000:]
@@ -214,6 +227,35 @@ class Guest:
         time.sleep(.15)
         self.hmp("mouse_button 0")
 
+    def screenshot(self, name):
+        path = self.work / "capture.ppm"
+        path.unlink(missing_ok=True)
+        self.hmp("screendump " + str(path))
+        for _ in range(150):
+            if path.exists():
+                try:
+                    width, height, pixels = read_ppm(path)
+                    ppm_to_png(path, self.evidence / (name + ".png"))
+                    return width, height, pixels
+                except (OSError, ValueError):
+                    pass
+            time.sleep(.04)
+        raise AssertionError("incomplete screenshot")
+
+    def permission(self):
+        width, height, pixels = self.screenshot("latest")
+        def pixel(x, y):
+            return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+        if width != 1280 or height != 768:
+            return False
+        green, red = pixel(300, 640), pixel(800, 640)
+        visible = green[1] > green[0] + 30 and green[1] > green[2] + 15 and red[0] > red[1] + 30
+        if visible:
+            # Approve the real file access dialog in this disposable fixture.
+            self.click(400, 646)
+            time.sleep(.5)
+        return visible
+
     def calibrate_mouse(self, normal):
         requested = (500, 200) if normal else (100, 100)
         previous = self.serial().count("APP_TEXT_CLICK")
@@ -239,7 +281,12 @@ class Guest:
             matches = [row for row in rows if row["sequence"] > self.page_start_sequence and
                        (expected_text is None or expected_text in row["text"]) ]
             completed = [int(value) for value in re.findall(r"APP_TEXT_PRESENT (?:endpaint|refresh) (\d+)", text)]
-            return matches and completed and max(completed) >= min(row["sequence"] for row in matches)
+            if matches and completed and max(completed) >= min(row["sequence"] for row in matches):
+                return True
+            # Network and appearance pages can request native file access
+            # before their first frame. Exercise that prompt rather than time out.
+            self.permission()
+            return False
         text = self.wait(presented)
         matches = [row for row in self.draws(text) if row["sequence"] > self.page_start_sequence and
                    (expected_text is None or expected_text in row["text"])]
@@ -316,7 +363,8 @@ def stage(image, work, application, case, language, kernel, graphics, font, samp
         run("mcopy", "-o", "-i", spec, source, "::" + destination,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def directory(path):
-        subprocess.run(["mmd", "-i", spec, "::" + path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["mmd", "-i", spec, "::" + path], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     copy(kernel, "/system/kernel.krl")
     for module in (ROOT / "out").glob("*.sys"):
         copy(module, "/system/mod/" + module.name)
@@ -364,7 +412,7 @@ def stage(image, work, application, case, language, kernel, graphics, font, samp
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=("fmanager", "ctrlmenu", "login", "oobe"), required=True)
-    parser.add_argument("--language", choices=("zh", "en"), default="zh")
+    parser.add_argument("--language", choices=("zh", "en", "zh_CN", "en_US", "zh_MS", "zh_TW", "ja_JP", "fr", "de"), default="zh")
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img", help="FAT32 fixture copied before use")
     parser.add_argument("--app-build-dir", type=Path)
@@ -377,6 +425,11 @@ def main():
     parser.add_argument("--file-actions", action="store_true")
     parser.add_argument("--stress-path", action="store_true")
     args = parser.parse_args()
+    language = {"zh": "zh_CN", "en": "en_US"}.get(args.language, args.language)
+    catalog = {}
+    for path in [ROOT / "translations" / (language + ".json"),
+                 *sorted((ROOT / "translations" / language).glob("*.json"))]:
+        catalog.update(json.loads(path.read_text(encoding="utf-8")))
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="xj380-app-layout-") as temporary:
@@ -392,26 +445,28 @@ def main():
                   "graphics_sha256": hashlib.sha256((args.graphics or ROOT / "out/graphics.sys").read_bytes()).hexdigest()}
         (evidence / "fixture.json").write_text(json.dumps(report, indent=2))
         guest = Guest(image, work, evidence)
+        guest.audit_image_spec = str(image) + "@@1048576"
+        app = "login" if args.case in ("login", "oobe") else args.case
+        guest.audit_logfile = "::/apps/system/" + app + "/app-text-audit.log"
         try:
-            guest.wait(lambda text: re.search(r"APP_TEXT_PRESENT (?:endpaint|refresh) [1-9]", text))
+            guest.wait(lambda text: re.search(r"APP_TEXT_PRESENT (?:endpaint|refresh) [1-9]", text), timeout=300)
             guest.capture("initial", args.case == "fmanager")
             guest.calibrate_mouse(args.case == "fmanager")
             if args.case == "ctrlmenu":
-                guest.click_and_present(460, 88, "App Showcase" if args.language == "en" else "选择分类或直接启动应用")
+                guest.click_and_present(460, 88, catalog["ctrlmenu.ui.app_showcase"])
                 guest.capture("apps")
-                guest.click_and_present(600, 88, "System" if args.language == "en" else "查看 XJ380")
+                guest.click_and_present(600, 88, catalog["ctrlmenu.config_system.system"])
                 guest.capture("settings-0")
                 if args.scroll_settings:
                     guest.scroll_and_present()
                     guest.capture("settings-0-scrolled")
                 if args.all_settings:
-                    for page in range(1, 7):
-                        titles = ("System", "Network", "Appearance", "Apps", "Time & Region", "Devices", "Language")
-                        chinese = ("系统", "网络", "外观", "应用", "时间与位置", "设备", "语言")
-                        guest.click_and_present(110, 149 + page * 44,
-                                                titles[page] if args.language == "en" else chinese[page])
+                    pages = [line.split("|")[2][3:] for line in
+                             (ROOT / "resources/ctrlmenu.settings").read_text().splitlines() if line.startswith("page|")]
+                    for page in range(1, len(pages)):
+                        guest.click_and_present(110, 149 + page * 44, catalog[pages[page]])
                         guest.capture("settings-" + str(page))
-                        if args.scroll_settings and page in (2, 5):
+                        if args.scroll_settings and page in (2, 5, 7):
                             guest.scroll_and_present()
                             guest.capture("settings-" + str(page) + "-scrolled")
             elif args.case == "fmanager":
@@ -440,7 +495,7 @@ def main():
                     time.sleep(.12)
                     guest.hmp("mouse_button 0")
                     time.sleep(.12)
-                expected = "Empty Folder" if args.language == "en" else "空文件夹"
+                expected = catalog["fmanager.ui.empty_folder"]
                 guest.wait(lambda text: any(row["sequence"] > guest.page_start_sequence and expected in row["text"]
                                            for row in guest.draws(text)))
                 guest.capture("empty-folder", True)
@@ -463,7 +518,7 @@ def main():
             elif args.case == "oobe":
                 if args.error_paths:
                     guest.key("ret")
-                    expected = "Usernames can only" if args.language == "en" else "用户名只能"
+                    expected = catalog["login.ui.usernames_can_only_use_letters_numbers_spaces_underscores_and_hyp"][:12]
                     guest.wait(lambda text: any(expected in row["text"] for row in guest.draws(text)))
                     guest.capture("invalid-username")
                 guest.type("auditfirst")

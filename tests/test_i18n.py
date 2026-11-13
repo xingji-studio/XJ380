@@ -16,6 +16,36 @@ SPEC.loader.exec_module(GEN)
 
 
 class I18nTests(unittest.TestCase):
+    def test_complete_locale_files_preserve_formats_and_concatenation(self):
+        for source in GEN.translation_directories(ROOT / "translations"):
+            reference_files = GEN.language_files(source, "en_US")
+            for reference_file in reference_files:
+                reference = json.loads(reference_file.read_text(encoding="utf-8"),
+                                       object_pairs_hook=GEN.unique_object)
+                for language in GEN.LANGUAGES:
+                    translated_file = (source / (language + ".json") if reference_file.parent == source else
+                                       source / language / reference_file.name)
+                    with self.subTest(file=str(translated_file)):
+                        translated = json.loads(translated_file.read_text(encoding="utf-8"),
+                                                object_pairs_hook=GEN.unique_object)
+                        self.assertEqual(set(reference), set(translated))
+                        for key, value in translated.items():
+                            self.assertIsInstance(value, str)
+                            self.assertTrue(value)
+                            self.assertNotIn("\0", value)
+                            if language in ("zh_CN", "en_US"):
+                                continue
+                            self.assertEqual(value.count("\n"), reference[key].count("\n"), key)
+                            edges = lambda text: (re.match(r"^\s*", text)[0], re.search(r"\s*$", text)[0])
+                            self.assertEqual(edges(value), edges(reference[key]), key)
+                            # The user's protected desktop sample deliberately
+                            # changes date padding while retaining all argument types.
+                            if language == "zh_MS" and key == "desktop.date.format":
+                                self.assertEqual(GEN.signature(value), GEN.signature(reference[key]), key)
+                            else:
+                                formats = lambda text: [match[0] for match in GEN.FORMAT.finditer(text)]
+                                self.assertEqual(formats(value), formats(reference[key]), key)
+
     def test_repository_owned_catalogs_merge_and_reject_cross_repository_duplicates(self):
         for name, repository in (("xphoton", "user/xphoton"), ("browser", "user/browser")):
             for language in GEN.LANGUAGES:
@@ -24,7 +54,7 @@ class I18nTests(unittest.TestCase):
         sources = GEN.translation_files(ROOT / "translations")
         self.assertIn(ROOT / "user/xphoton/translations/zh_CN.json", sources)
         self.assertIn(ROOT / "user/browser/translations/en_US.json", sources)
-        combined = GEN.generate(ROOT / "translations")
+        combined = GEN.generate(ROOT / "translations", strict=True)
         self.assertIn('"xphoton.', combined)
         self.assertIn('"browser.', combined)
         with tempfile.TemporaryDirectory(prefix="xj380-owned-catalog-") as directory:
@@ -101,7 +131,8 @@ int main()
 int main(void)
 {
     assert(!strcmp(xj380_translate(1, "common.cancel", 0), "Cancel"));
-    assert(!strcmp(xj380_translate(6, "common.cancel", 0), "取消"));
+    assert(!strcmp(xj380_translate(6, "common.cancel", 0), "Abbrechen"));
+    assert(!strcmp(xj380_translate(6, "missing.message", "fallback"), "fallback"));
 }
 ''')
             subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(work / "main.c"),

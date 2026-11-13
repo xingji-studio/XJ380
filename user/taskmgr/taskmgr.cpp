@@ -240,7 +240,8 @@ static void draw_button(int x1, int y1, int x2, int y2, const char *text, UINT32
 {
     xapi_DrawRect(g_window, x1, y1, x2, y2, color, true);
     xapi_DrawRect(g_window, x1, y1, x2, y2, 0x00000024, false);
-    xtext_draw_mono_rect(g_window, x1, y1, x2 - x1 + 1, y2 - y1 + 1, text, 0xffffffff);
+    xtext_draw_ui_rect(g_window, x1 + 4, y1, x2 - x1 - 7, y2 - y1 + 1,
+                       text, 10, 0xffffffff, XTEXT_ALIGN_CENTER, 8);
 }
 
 static UINT64 clamp_percent(UINT64 value)
@@ -550,9 +551,12 @@ static void render()
     clamp_scroll();
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 56, COLOR_HEADER, true);
-    xtext_draw_mono_row(g_window, 20, 16, 27, taskmgr_tr("taskmgr.task_manager"), 0xffffffff);
+    const char *title = taskmgr_tr("taskmgr.task_manager");
+    int title_width = xtext_metrics(XTEXT_FONT_UI, 12, title).advance_x;
+    if (title_width > 230) title_width = 230;
+    xtext_draw_ui_rect(g_window, 20, 8, title_width, 40, title, 12, 0xffffffff, XTEXT_ALIGN_LEFT, 10);
 
-    char summary[96];
+    char summary[256];
     char count_text[24];
     uint64_to_string(g_task_count, count_text, sizeof(count_text));
     if (g_tab == TASKS_TAB)
@@ -564,7 +568,10 @@ static void render()
     {
         snprintf(summary, sizeof(summary), "%s", taskmgr_tr("taskmgr.system_performance"));
     }
-    xtext_draw_mono_row(g_window, 160, 16, 27, summary, 0xdce6f2ff);
+    int summary_x = 20 + title_width + 20;
+    int summary_right = g_tab == TASKS_TAB ? (int)g_width - 252 : (int)g_width - 20;
+    xtext_draw_ui_wrapped_rect(g_window, summary_x, 4, summary_right - summary_x, 48,
+                               summary, 10, 0xdce6f2ff, 8);
 
     if (g_tab == TASKS_TAB)
     {
@@ -595,7 +602,8 @@ static void render()
     xapi_DrawMonoTextTop(g_window, 578, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.level"), COLOR_MUTED);
     xapi_DrawMonoTextTop(g_window, 642, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.th"), COLOR_MUTED);
     xapi_DrawMonoTextTop(g_window, 702, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.win"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 754, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.mem"), COLOR_MUTED);
+    xtext_draw_ui_rect(g_window, 754, 102, 42, 24, taskmgr_tr("taskmgr.mem"), 10, COLOR_MUTED,
+                       XTEXT_ALIGN_LEFT, 8);
     if (g_sort_mode == TASK_SORT_MEMORY_DESC || g_sort_mode == TASK_SORT_MEMORY_ASC)
         xapi_DrawMonoTextTop(g_window, 796, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10),
                         g_sort_mode == TASK_SORT_MEMORY_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);

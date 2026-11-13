@@ -11,38 +11,9 @@ import tempfile
 import time
 
 from run_app_text_audit import Guest, ROOT, run
-from run_browser_qemu import read_ppm, ppm_to_png
 
 
 class GuiGuest(Guest):
-    def screenshot(self, name):
-        path = self.work / "capture.ppm"
-        path.unlink(missing_ok=True)
-        self.hmp("screendump " + str(path))
-        for _ in range(150):
-            if path.exists():
-                try:
-                    width, height, pixels = read_ppm(path)
-                    ppm_to_png(path, self.evidence / (name + ".png"))
-                    return width, height, pixels
-                except (OSError, ValueError):
-                    pass
-            time.sleep(.04)
-        raise AssertionError("incomplete screenshot")
-
-    def permission(self):
-        width, height, pixels = self.screenshot("latest")
-        def pixel(x, y):
-            return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        if width != 1280 or height != 768:
-            return False
-        green, red = pixel(300, 640), pixel(800, 640)
-        visible = green[1] > green[0] + 30 and green[1] > green[2] + 15 and red[0] > red[1] + 30
-        if visible:
-            self.click(400, 646)
-            time.sleep(.5)
-        return visible
-
     def desktop(self):
         self.wait(lambda text: re.search(r"graphics: desktop launch pid=[0-9]+", text) and
                   re.search(r"graphics: dock launch attempt=[0-9]+ pid=[0-9]+", text), timeout=150)

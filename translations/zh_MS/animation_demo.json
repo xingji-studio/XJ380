@@ -1,6 +1,6 @@
 {
-  "animation_demo.linear": "Linear: 0 -> 300 in 1200 ms",
-  "animation_demo.ease_out": "Ease out cubic: same distance and time",
-  "animation_demo.instructions": "Click to replay. Press M to move the window.",
-  "animation_demo.title": "XAPI animation demo"
+  "animation_demo.linear": "线的：0 -> 300 在 1200 ms 中",
+  "animation_demo.ease_out": "缓和出立方：相同的距离和次数",
+  "animation_demo.instructions": "点击以重新播放。按 M 以搬动窗户。",
+  "animation_demo.title": "XAPI 动画的示威"
 }

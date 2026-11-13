@@ -453,12 +453,14 @@ static void xmlv_drawUi()
                   true);
 
     xapi_DrawRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1, xmlv_parseBtnX2(), XMLV_INPUT_Y2, 0x2d8cf0ff, true);
-    xapi_DrawTextInRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1,
-                        xmlv_parseBtnX2() - xmlv_parseBtnX1() + 1, input_height, xmlv_tr("xmlviewer.ui.parse", "解析"), 11, 0xffffffff);
+    xtext_draw_ui_rect(g_handle, xmlv_parseBtnX1() + 3, XMLV_INPUT_Y1,
+                       xmlv_parseBtnX2() - xmlv_parseBtnX1() - 5, input_height,
+                       xmlv_tr("xmlviewer.ui.parse", "解析"), 11, 0xffffffff, XTEXT_ALIGN_CENTER, 8);
 
     xapi_DrawRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1, xmlv_clearBtnX2(), XMLV_INPUT_Y2, 0x6c757dff, true);
-    xapi_DrawTextInRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1,
-                        xmlv_clearBtnX2() - xmlv_clearBtnX1() + 1, input_height, xmlv_tr("xmlviewer.ui.clear", "清空"), 11, 0xffffffff);
+    xtext_draw_ui_rect(g_handle, xmlv_clearBtnX1() + 3, XMLV_INPUT_Y1,
+                       xmlv_clearBtnX2() - xmlv_clearBtnX1() - 5, input_height,
+                       xmlv_tr("xmlviewer.ui.clear", "清空"), 11, 0xffffffff, XTEXT_ALIGN_CENTER, 8);
 
     xapi_DrawRect(g_handle, XMLV_PADDING, XMLV_STATUS_Y1, (UINT32)g_width - XMLV_PADDING, XMLV_STATUS_Y2, 0xffffffff,
                   true);

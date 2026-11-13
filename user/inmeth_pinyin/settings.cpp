@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <x3api.h>
+#include <xtext_layout.h>
 #include <xj380_i18n.h>
 
 static HDLE window;
@@ -93,8 +94,8 @@ static void switch_language()
 
 static void row(int y, const char *title, const char *description, unsigned id, unsigned flag)
 {
-    xapi_DrawMonoTextTop(window, 24, y, (char *)title, 0x172a3aff);
-    xapi_DrawMonoTextTop(window, 24, y + 23, (char *)description, 0x667583ff);
+    xtext_draw_ui_rect(window, 24, y, 480, 20, title, 11, 0x172a3aff, XTEXT_ALIGN_LEFT, 9);
+    xtext_draw_ui_wrapped_rect(window, 24, y + 20, 480, 38, description, 10, 0x667583ff, 8);
     xapi_DeleteButton(window, id);
     xapi_Button(window, id, 520, y + 5, options & flag ? tr("pinyin_settings.on") : tr("pinyin_settings.off"));
 }
@@ -103,8 +104,10 @@ static void draw()
 {
     xapi_DrawRect(window, 0, 0, 639, 419, 0xf7f9fcff, true);
     xapi_DrawRect(window, 0, 0, 639, 71, 0x2474c6ff, true);
-    xapi_DrawTextTop(window, 24, 12, tr("pinyin_settings.xingji_pinyin_settings"), 18, 0xffffffff);
-    xapi_DrawMonoTextTop(window, 24, 50, tr("pinyin_settings.input_preferences_for_the_current_account"), 0xffffffff);
+    xtext_draw_ui_rect(window, 24, 8, 592, 34, tr("pinyin_settings.xingji_pinyin_settings"),
+                       18, 0xffffffff, XTEXT_ALIGN_LEFT, 14);
+    xtext_draw_ui_rect(window, 24, 44, 592, 24, tr("pinyin_settings.input_preferences_for_the_current_account"),
+                       11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
     row(92, tr("pinyin_settings.next_word_suggestions"),
         tr("pinyin_settings.off_by_default_suggest_the_next_word_after_a_commit"),
         1001, XIME_DATA_PREDICTION);
@@ -125,10 +128,10 @@ static void draw()
     xapi_ButtonEmp(window, 1005, 210, 284, mode_label);
     xapi_ButtonEmp(window, 1006, 450, 284, tr("pinyin_settings.refresh"));
     xapi_Button(window, 1007, 538, 368, tr("pinyin_settings.close"));
-    xapi_DrawMonoTextTop(window, 24, 332,
-                   tr("pinyin_settings.tap_shift_to_switch_languages_caps_lock_types_directly"),
-                   0x667583ff);
-    xapi_DrawMonoTextTop(window, 24, 374, status, 0x172a3aff);
+    xtext_draw_ui_wrapped_rect(window, 24, 320, 592, 42,
+                               tr("pinyin_settings.tap_shift_to_switch_languages_caps_lock_types_directly"),
+                               10, 0x667583ff, 8);
+    xtext_draw_ui_wrapped_rect(window, 24, 366, 496, 46, status, 10, 0x172a3aff, 8);
     xapi_RefreshWindow(window);
 }
 

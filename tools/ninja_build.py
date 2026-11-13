@@ -258,7 +258,7 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut"):
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut", "xmlviewer"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")

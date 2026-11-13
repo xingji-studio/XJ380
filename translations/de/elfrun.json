@@ -1,0 +1,10 @@
+{
+  "elfrun.status.enter_an_elf_path": "ELF-Pfad eingeben",
+  "elfrun.status.enter_the_elf_path_to_run": "Geben Sie den auszuführenden ELF-Pfad ein",
+  "elfrun.status.launch_failed_check_the_path": "Start fehlgeschlagen. Prüfen Sie den Pfad.",
+  "elfrun.ui.cancel": "Abbrechen",
+  "elfrun.ui.enter_an_elf_path_then_press_enter_or_ok": "Geben Sie einen ELF-Pfad ein und drücken Sie Enter oder OK.",
+  "elfrun.ui.ok": "OK",
+  "elfrun.ui.path": "Pfad:",
+  "elfrun.ui.run": "Ausführen"
+}

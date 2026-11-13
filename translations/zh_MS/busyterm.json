@@ -1,10 +1,10 @@
 {
-  "busyterm.error.busyterm_failed_to_start_shell_at_st_8ac65534": "busyterm：启动 Shell 失败，阶段 ",
-  "busyterm.error.busyterm_libvterm_initialization_fai_3afd6e3a": "busyterm：libvterm 初始化失败",
-  "busyterm.error.error_9ded5bc5": " 错误码=",
-  "busyterm.status.shell_exited_8842f8b1": "\n[Shell 已退出]\n",
-  "busyterm.window.terminal_1f8e3739": "终端",
-  "busyterm.error.shell_environment": "busyterm: cannot allocate shell environment\n",
-  "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash failed, errno=",
-  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh failed, errno="
+  "busyterm.error.busyterm_failed_to_start_shell_at_st_8ac65534": "busyterm: 外壳的启动在阶段遭遇失败 ",
+  "busyterm.error.busyterm_libvterm_initialization_fai_3afd6e3a": "busyterm: libvterm 初始化遭遇失败",
+  "busyterm.error.error_9ded5bc5": " error=",
+  "busyterm.status.shell_exited_8842f8b1": "\n[外壳已经退出]\n",
+  "busyterm.window.terminal_1f8e3739": "航站楼",
+  "busyterm.error.shell_environment": "busyterm: 外壳环境不能被分配\n",
+  "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash 遭遇失败, errno=",
+  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh 遭遇失败, errno="
 }

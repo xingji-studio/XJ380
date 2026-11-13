@@ -198,6 +198,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--image", type=Path, help="existing FAT32 image; otherwise build an isolated FAT32 fixture")
+    parser.add_argument("--skip-build", action="store_true", help="use already verified artifacts with --image")
     args = parser.parse_args()
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
@@ -205,7 +206,8 @@ def main():
         work = Path(temporary)
         image = work / "system.img"
         if args.image:
-            run(ROOT / "ninja", "-f", "build.ninja", "all", "-j6")
+            if not args.skip_build:
+                run(ROOT / "ninja", "-f", "build.ninja", "all", "-j6")
             run("cp", "--reflink=auto", "--sparse=always", args.image, image)
         else:
             run(ROOT / "ninja", "-f", "build.ninja", "vdisk", "-j6", env={
@@ -220,7 +222,7 @@ def main():
         guest = DropdownGuest(image, work, evidence)
         report = {"events": []}
         try:
-            guest.wait(lambda text: records(text, "DROPDOWN_FRAME "))
+            guest.wait(lambda text: records(text, "DROPDOWN_FRAME "), timeout=300)
             guest.calibrate_mouse(False)
             guest.navigate(600, 88, 1)
             field = guest.navigate(110, 413, 2)

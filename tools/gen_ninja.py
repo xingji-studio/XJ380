@@ -649,6 +649,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("permission-demo.elf", "user/permission-demo/permission-demo.cpp"),
         ("chat.elf", "user/chat.cpp"),
         ("netcfg.elf", "user/netcfg.cpp"),
+        ("xmlviewer.elf", "user/xmlviewer.cpp"),
     ):
         targets.append(user_simple_app(n, name, src, core_objs, liballoc, common_implicit))
 

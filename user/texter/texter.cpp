@@ -507,8 +507,8 @@ static void draw_command_button(const TexterButton &button)
     xapi_DrawLine(g_handle, button.x, y + button.h, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x, y, button.x, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x + button.w, y, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
-    xtext_draw_mono_row(g_handle, button.x + 15, y, button.h,
-                    txr_tr(button.label_key), TXR_COLOR_BUTTON_TEXT);
+    xtext_draw_ui_rect(g_handle, button.x + 6, y, button.w - 12, button.h,
+                       txr_tr(button.label_key), 11, TXR_COLOR_BUTTON_TEXT, XTEXT_ALIGN_CENTER, 9);
 }
 
 static UINT64 hit_command_button(int x, int y)
@@ -543,10 +543,16 @@ static void render_layout()
     xapi_DrawMonoTextTop(g_handle, 20, 12, txr_tr("texter.text_editor"), TXR_COLOR_WHITE);
     xapi_DrawMonoTextTop(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)txr_untitled_document(), 0xd8ecffff);
 
+    int button_x = 20;
     for (int i = 0; i < txr_button_count(); ++i) {
+        // The same measured rectangles are used for painting and hit testing.
+        g_buttons[i].x = button_x;
+        g_buttons[i].w = txr_max(66, xtext_metrics(XTEXT_FONT_UI, 11, txr_tr(g_buttons[i].label_key)).advance_x + 24);
         draw_command_button(g_buttons[i]);
+        button_x += g_buttons[i].w + 8;
     }
-    xapi_DrawMonoTextTop(g_handle, 350, command_top() + 13, txr_tr("texter.utf_8_plain_text"), TXR_COLOR_MUTED);
+    xtext_draw_ui_rect(g_handle, button_x + 14, command_top(), g_width - button_x - 32, TXR_COMMAND_H,
+                       txr_tr("texter.utf_8_plain_text"), 10, TXR_COLOR_MUTED, XTEXT_ALIGN_LEFT, 9);
 
     g_need_layout_redraw = false;
     g_need_text_redraw = true;

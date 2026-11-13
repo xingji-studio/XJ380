@@ -495,11 +495,19 @@ static void netcfg_render_window(void)
     xapi_DrawRect(g_window, 12, log_top, (UINT32)g_width - 13, log_bottom, 0xd3d8deff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 64, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd9d9d9ff, false);
 
-    xtext_draw_mono_row(g_window, 16, 0, 40,
-                        netcfg_tr("netcfg.netcfg.network_config_82085106", "网络配置", "Network Config"), 0xffffffff);
-    xtext_draw_mono_row(g_window, 164, 0, 40, header_status, NETCFG_COLOR_STATUS);
-    xtext_draw_mono_row(g_window, (UINT32)g_width - 204, 0, 40,
-                        netcfg_tr("netcfg.netcfg.wheel_scroll_panels_d31985dc", "滚轮：滚动面板", "Wheel: scroll panels"), 0xcfe8e6ff);
+    const char *title = netcfg_tr("netcfg.netcfg.network_config_82085106", "网络配置", "Network Config");
+    int title_width = xtext_metrics(XTEXT_FONT_UI, 11, title).advance_x;
+    if (title_width > 220) title_width = 220;
+    int hint_width = (int)g_width / 3;
+    if (hint_width > 240) hint_width = 240;
+    int hint_x = (int)g_width - hint_width - 16;
+    int status_x = 16 + title_width + 16;
+    xtext_draw_ui_rect(g_window, 16, 0, title_width, 40, title, 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
+    xtext_draw_ui_wrapped_rect(g_window, status_x, 0, hint_x - status_x - 12, 40,
+                               header_status, 10, NETCFG_COLOR_STATUS, 8);
+    xtext_draw_ui_wrapped_rect(g_window, hint_x, 0, hint_width, 40,
+                               netcfg_tr("netcfg.netcfg.wheel_scroll_panels_d31985dc", "滚轮：滚动面板", "Wheel: scroll panels"),
+                               9, 0xcfe8e6ff, 8);
 
     xtext_draw_mono_row(g_window, 18, NETCFG_HELP_TOP + 4, NETCFG_LINE_HEIGHT,
                         netcfg_tr("netcfg.netcfg.command_a9f1e124", "命令:", "Command:"), NETCFG_COLOR_MUTED);
