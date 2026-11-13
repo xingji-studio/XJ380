@@ -712,7 +712,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         )
     )
     targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
-    # launcher.rs imports xapi_keys.rs as a Rust module.  Rustc discovers it at
+    # launcher.rs imports its input queue and key constants. Rustc discovers them at
     # compile time, but Ninja still needs it as an implicit input so key/window
     # constant edits rebuild out/launcher.elf.
     targets.append(
@@ -725,7 +725,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             start_obj,
             liballoc,
             rust_libs,
-            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", rust_i18n, rust_text],
+            extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", ROOT / "user/launcher/input.rs", rust_i18n, rust_text],
         )
     )
     targets.append(

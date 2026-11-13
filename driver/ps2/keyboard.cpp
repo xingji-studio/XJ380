@@ -11,6 +11,7 @@
 #include <serial_overlay.h>
 #include <syscall/syscall.h>
 #include <user/ctrlmenu.h>
+#include <cpu/lock.h>
 extern mouse_dec ms_dec;
 
 struct keyboard_buf kb_fifo;
@@ -123,6 +124,40 @@ enum keyboard_global_shortcut_action
     KeyboardGlobalActionLauncher,
     KeyboardGlobalActionScreenshot,
 };
+
+static constexpr unsigned kb_action_capacity = 32;
+static spin_t kb_action_lock = SPIN_INIT;
+static keyboard_global_shortcut_action kb_actions[kb_action_capacity];
+static unsigned kb_action_head, kb_action_count;
+
+static void keyboard_request_global_action(keyboard_global_shortcut_action action)
+{
+    // IRQ producers only publish a bounded value. In particular, an IRQ may
+    // interrupt an application with restricted credentials or active VFS I/O.
+    spin_lock(&kb_action_lock);
+    if (kb_action_count < kb_action_capacity)
+    {
+        kb_actions[(kb_action_head + kb_action_count) % kb_action_capacity] = action;
+        ++kb_action_count;
+    }
+    spin_unlock(&kb_action_lock);
+}
+
+static bool keyboard_take_global_action(keyboard_global_shortcut_action *action)
+{
+    spin_lock(&kb_action_lock);
+    bool available = kb_action_count != 0;
+    if (available)
+    {
+        *action = kb_actions[kb_action_head];
+        kb_action_head = (kb_action_head + 1) % kb_action_capacity;
+        --kb_action_count;
+    }
+    spin_unlock(&kb_action_lock);
+    return available;
+}
+
+static void keyboard_run_global_action(keyboard_global_shortcut_action action);
 
 struct keyboard_usb_repeat_slot
 {
@@ -470,6 +505,14 @@ extern "C" void keyboard_service_global_shortcuts()
     if (__atomic_exchange_n(&kb_control_center_requested, false, __ATOMIC_ACQ_REL) &&
         user_session_is_ready() && current_user != NULL && current_user->user_type != XUT_Root)
         xj380_launch_control_center(NULL, NULL);
+
+    // The graphics worker owns execution and its kernel credentials. Pop before
+    // doing any launch/window work, and bound each pass so input keeps flowing.
+    keyboard_global_shortcut_action action;
+    for (unsigned handled = 0; handled < kb_action_capacity && keyboard_take_global_action(&action); ++handled)
+    {
+        if (!graphics_permissions_active()) keyboard_run_global_action(action);
+    }
 }
 
 static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
@@ -610,7 +653,7 @@ static bool keyboard_handle_win_shortcut(bool pressed, bool *down_flag,
     if (pressed && kb_fifo.win && !*down_flag)
     {
         *down_flag = true;
-        keyboard_run_global_action(action);
+        keyboard_request_global_action(action);
         return true;
     }
 
@@ -623,7 +666,7 @@ static bool keyboard_handle_screenshot_shortcut(bool pressed)
     if (pressed && kb_fifo.win && kb_fifo.shift && !kb_win_shift_s_down)
     {
         kb_win_shift_s_down = true;
-        keyboard_run_global_action(KeyboardGlobalActionScreenshot);
+        keyboard_request_global_action(KeyboardGlobalActionScreenshot);
         return true;
     }
 

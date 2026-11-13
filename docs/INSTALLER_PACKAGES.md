@@ -688,7 +688,7 @@ launching. Its final host QMP quit is recorded explicitly, not as guest
 shutdown. Credentials stay in private disposable files outside exported
 reports. Use `--memory-mib 3072` for separate 3 GiB boot coverage.
 
-## Current ext4-only ISO identity
+## 2026-11-12 ext4-only ISO before Launcher repair
 
 The 2026-11-12 ext4-only ISO is 1,366,771,712 bytes (1.273 GiB), compared with
 3,802,613,760 bytes for the preceding dual image: a 64.1% reduction. SHA-256:
@@ -734,6 +734,76 @@ followed by host hard-stop, and does not validate this failing Launcher path.
 The current ISO's installer/boot results must not be presented as passing that
 additional application check. Logs and the suspended fixture are retained in
 `installer-ext4-only-validation/vmware-ext4-only-2g` beside the frozen inputs.
+
+## 2026-11-13 Launcher and global shortcut repair
+
+The follow-up fixes two independent runtime paths exposed by repeated application
+launches. The Launcher previously activated both the Enter key notification and
+its paired text notification. It also performed launch/history I/O in a callback
+TCB while main could exit. Callbacks now only publish input to a fixed 32-entry
+queue. Main owns query updates, search, launch, history writes, power actions and
+window close. Only the key notification activates an entry. Main finishes that
+operation before closing its window and returning through normal XAPI exit.
+Overflow cancels the transient Launcher rather than activate after lost navigation.
+
+The first follow-up ISO, SHA-256
+`1efca68cc50cb98f689e4048453aed0fcf370bbb6ad6d1d57127d4cbefa14fe4`,
+passed full native installation and pristine manifest readback, but **failed**
+the additional repeat-launch runtime check. Its suspended memory showed intact
+ext4 I/O/error latches and inode mappings. A separate diagnostic clone identified
+actual VFS `EACCES`, previously discarded by the ELF loader and reported as `EIO`.
+Win+Space, Win+R and related actions loaded applications directly in the keyboard
+IRQ, inheriting whichever application's task/permission context was interrupted.
+They now only enqueue bounded action values under a short IRQ-saving spin lock.
+The existing graphics worker pops those actions before executing launch/window
+operations, outside the queue lock. Keyboard code belongs to `graphics.sys`, so
+validation verifies that installed module as well as the kernel and Launcher.
+The ELF loader now preserves the VFS errno and reports an incomplete-read diagnostic.
+
+Neither repair weakens application permissions or the native ext4 abandonment
+rules. There is no application single-instance rule or launch-rate limit. The
+bounded shortcut queue preserves separate presses until full; overflow never
+executes work in an IRQ. PS/2 and USB share this path.
+
+All 47 selected hosted tests passed, including production Rust callback/main-loop
+concurrency, paired Enter, failed-launch retry, fresh Launcher instances, overflow,
+queue wraparound, the production PS/2/USB shortcut state machine, worker-only
+launch/window execution outside locks, and ELF denied/short-read cleanup with
+ASan/UBSan. Installer streaming, UI, service, loading, build profile and permission
+regressions are included. Final ISO/native acceptance details follow below.
+
+The final rebuilt ISO is 1,366,771,712 bytes (about 1.27 GiB), SHA-256
+`101bc4c32851311c8b3eae6c5e376ddf94b674496e66d03d6ea174a11a15484a`.
+Its sole system PAK2 is 1,280,907,904 bytes. The resident stream index is
+2,188,371 bytes with one on-media extent and zero FAT32 system metadata.
+Independent extraction verifies the ISO carrier's EFI/kernel/GUI/system payload
+identities and the exact Launcher and graphics module bytes in the system PAK2.
+The GUI package is 34,775,553 bytes; the system payload remains on the medium.
+
+Final native acceptance uses a new initially zero 8 GiB SATA disk, VMware UEFI,
+four CPUs and 2048 MiB RAM. The production installer reached green 100%/phase12
+for all 17,231 records and 1,279,087,965 data bytes, followed by guest F12 S5.
+An independent Linux readback verifies exact namespace, content, mode, owner,
+mtime, hardlinks, symlinks and xattrs, GPT CRCs/identities, ESP and root binding,
+and exact EFI/kernel bytes. Both filesystem checks returned zero, with no
+journal recovery requirement or orphan. No host ext4 formatter, Ready override
+or probe kernel was used on the acceptance installation.
+
+The same installed disk then passed both ordinary ISO-free boot sessions:
+
+| Guest RAM | Account and desktop | Application checks | Shutdown |
+| --- | --- | --- | --- |
+| 2 GiB | First administrator creation and desktop | Five simultaneous calculators, two file managers, task manager, Win+R and a subsequent Launcher | Guest menu S5 |
+| 3 GiB | Existing-account password login and retained recent items | The same repeated application checks | Guest menu S5 |
+
+Each calculator Enter produced exactly one process and one user thread. Every
+listed application had the expected successful-start count and no unexpected
+exit; later Launcher loads continued to succeed. After both sessions, another
+independent Linux readback passed GPT/root binding, ext4/ESP fsck (both zero),
+no recovery/orphans, and exact frozen Launcher, graphics module and kernel
+hashes. The original failure fixtures remain preserved separately. Acceptance
+reports and screenshots are in `installer-launcher-final-validation` under the
+local validation artifact directory; no test VM was shared with the other chat.
 
 ## Historical dual-filesystem ISO validation (superseded)
 

@@ -22,6 +22,11 @@ static auto *current_user = &user;
 static bool session_ready = true;
 static bool user_session_is_ready() { return session_ready; }
 static bool permission_modal;
+static bool in_worker;
+struct spin_t { bool held; };
+#define SPIN_INIT spin_t{}
+static void spin_lock(spin_t *lock) { assert(!lock->held); lock->held = true; }
+static void spin_unlock(spin_t *lock) { assert(lock->held); lock->held = false; }
 static bool graphics_permissions_active() { return permission_modal; }
 static void *xwmii, *sht_img;
 static int launches, run_dialogs, desktops, launchers, screenshots, switches;
@@ -38,15 +43,24 @@ static int xj380_launch_control_center(void *parent, char **argv)
     assert(parent == nullptr && argv == nullptr);
     return ++launches;
 }
-static void create_user_process_from_file(char *, void *, char **) { ++run_dialogs; }
-static bool focus_window_by_exe_path(void *, void *, const char *) { return false; }
+static void create_user_process_from_file(char *, void *, char **);
+static bool focus_window_by_exe_path(void *, void *, const char *);
+static void create_user_process_singleton_from_file(char *, void *, char **);
+static void alt_tab_preview_next(void *, void *) { ++switches; }
+static void toggle_show_desktop(void *, void *);
+"""
+
+WORKER_STUBS = r"""
+static void worker_only() { assert(in_worker && !kb_action_lock.held); }
+static void create_user_process_from_file(char *, void *, char **) { worker_only(); ++run_dialogs; }
+static bool focus_window_by_exe_path(void *, void *, const char *) { worker_only(); return false; }
 static void create_user_process_singleton_from_file(char *path, void *, char **)
 {
+    worker_only();
     if (strstr(path, "launcher")) ++launchers;
     else { assert(strstr(path, "snippingtool")); ++screenshots; }
 }
-static void alt_tab_preview_next(void *, void *) { ++switches; }
-static void toggle_show_desktop(void *, void *) { ++desktops; }
+static void toggle_show_desktop(void *, void *) { worker_only(); ++desktops; }
 """
 
 SCENARIOS = r"""
@@ -143,7 +157,7 @@ int main()
         uint8_t left = usb ? KB_USB_LEFT_GUI_USAGE : KB_PS2_LEFT_WIN_MAKE_CODE;
         uint8_t right = usb ? KB_USB_RIGHT_GUI_USAGE : KB_PS2_RIGHT_WIN_MAKE_CODE;
         auto win = [&](uint8_t code, bool pressed) { assert(key(usb, code, pressed, true)); };
-        auto poll = [] { keyboard_service_global_shortcuts(); };
+        auto poll = [] { in_worker = true; keyboard_service_global_shortcuts(); in_worker = false; };
 
         for (uint8_t code : {left, right})
         {
@@ -186,14 +200,30 @@ int main()
             kb_fifo.shift = i == 3;
             assert(key(usb, codes[i], true));
             assert(key(usb, codes[i], true));
-            assert(*counts[i] == actions + 1);
+            assert(*counts[i] == actions); // IRQ context cannot launch or touch windows.
             // Releasing Win first must still suppress the standalone action.
             win(left, false);
             key(usb, codes[i], false);
             kb_fifo.shift = false;
             poll();
+            assert(*counts[i] == actions + 1);
             assert(launches == before);
         }
+
+        // Distinct presses are retained even when the worker has not polled.
+        int runs = run_dialogs;
+        for (unsigned i = 0; i < kb_action_capacity + 2; ++i)
+        {
+            win(left, true);
+            assert(key(usb, codes[0], true));
+            key(usb, codes[0], false);
+            win(left, false);
+        }
+        assert(run_dialogs == runs);
+        poll();
+        assert(run_dialogs == runs + int(kb_action_capacity));
+        poll();
+        assert(run_dialogs == runs + int(kb_action_capacity));
 
         // Any other key cancels a bare Win tap, even an unassigned combination.
         before = launches;
@@ -274,7 +304,7 @@ class KeyboardShortcutTests(unittest.TestCase):
             harness = Path(directory) / "keyboard_shortcuts.cpp"
             binary = Path(directory) / "keyboard_shortcuts"
             harness.write_text(
-                "#include <initializer_list>\n" + HARNESS + actual + SCENARIOS,
+                "#include <initializer_list>\n" + HARNESS + actual + WORKER_STUBS + SCENARIOS,
                 encoding="utf-8",
             )
             subprocess.run(

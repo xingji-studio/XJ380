@@ -1,9 +1,11 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![allow(static_mut_refs)]
 
 use core::ffi::{c_char, c_int};
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
+mod input;
 mod xapi_keys;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
@@ -31,9 +33,10 @@ const ROW_HEIGHT: i32 = 30;
 
 const MSG_CHAR: u64 = 0;
 const MSG_LBUTTON: u64 = 2;
-const MSG_CRL: u64 = 6;
 const MSG_SPCHAR: u64 = 7;
 const MSG_KEYDOWN: u64 = 10;
+
+static INPUTS: input::Queue = input::Queue::new();
 
 const COLOR_BG: u32 = 0xf7f9fcff;
 const COLOR_PANEL: u32 = 0xffffffff;
@@ -191,7 +194,6 @@ unsafe extern "C" {
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
-    fn xapi_Exit(value: u64);
 }
 
 static ENTRIES: &[StaticEntry] = &[
@@ -1445,8 +1447,8 @@ fn select_prev() {
 
 fn close_launcher() {
     unsafe {
+        // Main closes the window only after the current operation returns.
         STATE.exit = true;
-        xapi_CloseWindow(WINDOW_HANDLE);
     }
 }
 
@@ -1585,7 +1587,7 @@ fn row_at(x: i32, y: i32) -> i32 {
     }
 }
 
-extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
+fn handle_message(msg_type: u64, h_data: u64, l_data: u64) {
     match msg_type {
         MSG_CHAR => {
             let ch = l_data as u8;
@@ -1596,8 +1598,6 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
         MSG_SPCHAR => {
             if l_data == b'\x08' as u64 {
                 query_backspace();
-            } else if l_data == b'\n' as u64 {
-                run_selected();
             }
         }
         MSG_KEYDOWN => {
@@ -1621,11 +1621,37 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
                 run_selected();
             }
         }
-        MSG_CRL => {}
         _ => {}
     }
 }
 
+extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
+    if matches!(msg_type, MSG_CHAR | MSG_SPCHAR | MSG_KEYDOWN | MSG_LBUTTON) {
+        INPUTS.push(input::Event { kind: msg_type, first: h_data, second: l_data });
+    }
+}
+
+fn process_pending_inputs() {
+    for _ in 0..input::CAPACITY {
+        if unsafe { STATE.exit } {
+            break;
+        }
+        match INPUTS.next() {
+            input::Pending::Empty => break,
+            input::Pending::Overflow => {
+                close_launcher();
+                break;
+            }
+            input::Pending::Event(event) => {
+                // Enter's paired MSG_SPCHAR is text delivery, not a second
+                // activation. Only MSG_KEYDOWN activates the selected item.
+                handle_message(event.kind, event.first, event.second);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c_char) -> c_int {
     unsafe {
@@ -1645,21 +1671,30 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         draw_window(WINDOW_HANDLE);
 
         loop {
+            process_pending_inputs();
             if STATE.exit {
-                xapi_Exit(0);
+                break;
             }
             if STATE.redraw {
                 draw_window(WINDOW_HANDLE);
             }
             xapi_Sleep(8);
         }
+        xapi_CloseWindow(WINDOW_HANDLE);
+        0
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     loop {}
 }
 
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_eh_personality() {}
+
+#[cfg(test)]
+#[path = "../../tests/launcher_ui_harness.rs"]
+mod tests;
