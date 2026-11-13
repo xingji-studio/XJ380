@@ -442,6 +442,8 @@ class StagingSymlinkPolicyTests(unittest.TestCase):
                         stack.enter_context(mock.patch.object(staging, name))
                 flatten = stack.enter_context(mock.patch.object(staging, "fix_links"))
                 target = Path("/tmp/only-mocked-stage")
+                staging.stage_full_system(target, include_linux_compat=True)
+                flatten.assert_not_called()
                 staging.stage_full_system(target, include_linux_compat=True, filesystem="ext4")
                 flatten.assert_not_called()
                 staging.stage_full_system(target, include_linux_compat=False, filesystem="fat32")
