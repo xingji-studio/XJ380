@@ -58,6 +58,8 @@ static char g_inline_rename_old_name[256];
 static std::map<std::string, std::vector<DirNode>> directories;
 static std::map<std::string, XMountInfo> mounted_filesystems;
 static std::map<std::string, int> mount_errors;
+static std::vector<std::string> mount_inventory;
+static int enumeration_error;
 static std::vector<std::string> drawn_text;
 struct PaintedRect { int x1, y1, x2, y2; UINT32 color; bool fill; };
 static std::vector<PaintedRect> painted_rects;
@@ -70,12 +72,21 @@ static std::string native_text, renamed_from, renamed_to;
 static std::string launched_path;
 static std::vector<std::string> launched_args;
 static std::vector<unsigned> context_commands;
-struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount; };
+struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount, enumeration; };
 static Counters counts;
 
 static void xapi_Sleep(unsigned) { std::this_thread::yield(); }
 static UINT64 enter_syscall(UINT64 number, UINT64 path, UINT64 address, UINT64, UINT64, UINT64, UINT64)
 {
+    if (number == XAPI_ENUM_MOUNT_POINTS)
+    {
+        ++counts.enumeration;
+        if (enumeration_error) return (UINT64)enumeration_error;
+        assert(address == XMOUNT_MAX_POINTS && mount_inventory.size() <= address);
+        XMountPoint *points = (XMountPoint *)path;
+        for (size_t i = 0; i < mount_inventory.size(); ++i) strcpy(points[i].path, mount_inventory[i].c_str());
+        return mount_inventory.size();
+    }
     if (number == XAPI_QUERY_MOUNT_INFO)
     {
         ++counts.mount;
@@ -391,13 +402,15 @@ static void test_mount_view()
         assert(!fm_is_mount_view());
     }
     constexpr UINT64 gib = 1024ULL * 1024 * 1024;
-    directories["/mnt"] = {entry("unmounted", true), entry("notes.txt", false)};
+    // The overview must work when the physical /mnt directory is empty.
+    directories["/mnt"].clear();
     for (int i = 0; i < 9; ++i)
     {
         char name[32], path[64];
         snprintf(name, sizeof(name), "disk%d", i);
         snprintf(path, sizeof(path), "/mnt/%s", name);
-        directories["/mnt"].push_back(entry(name, true));
+        if (i == 0) { strcpy(path, "/"); strcpy(name, "/"); }
+        if (i == 1) { strcpy(path, "/media/data"); strcpy(name, "data"); }
         XMountInfo mount{};
         strcpy(mount.name, name);
         strcpy(mount.filesystem, i ? "fatfs" : "ext4");
@@ -405,11 +418,13 @@ static void test_mount_view()
         mount.total_bytes = 64 * gib;
         mount.free_bytes = mount.available_bytes = 16 * gib;
         mounted_filesystems[path] = mount;
+        mount_inventory.insert(mount_inventory.begin(), path); // Exercise unsorted snapshots.
     }
-    mounted_filesystems["/mnt/disk1"].flags |= XMOUNT_READ_ONLY;
-    strcpy(mounted_filesystems["/mnt/disk1"].filesystem, "ext4ro");
-    mounted_filesystems["/mnt/disk1"].free_bytes = 32 * gib;
-    mounted_filesystems["/mnt/disk1"].available_bytes = 0;
+    mounted_filesystems["/media/data"].flags |= XMOUNT_READ_ONLY;
+    strcpy(mounted_filesystems["/media/data"].filesystem, "ext4ro");
+    mounted_filesystems["/media/data"].free_bytes = 32 * gib;
+    mounted_filesystems["/media/data"].available_bytes = 0;
+    strcpy(mounted_filesystems["/mnt/disk2"].name, "data"); // Duplicate display names have distinct paths.
     mounted_filesystems["/mnt/disk2"].total_bytes = 0;
     mounted_filesystems["/mnt/disk2"].free_bytes = mounted_filesystems["/mnt/disk2"].available_bytes = 0;
     mounted_filesystems["/mnt/disk3"].free_bytes = mounted_filesystems["/mnt/disk3"].available_bytes = gib;
@@ -419,17 +434,21 @@ static void test_mount_view()
     mounted_filesystems["/mnt/disk6"].free_bytes = mounted_filesystems["/mnt/disk6"].available_bytes = UINT64_MAX / 2;
     mounted_filesystems["/mnt/disk7"].free_bytes = mounted_filesystems["/mnt/disk7"].available_bytes = 0;
     mounted_filesystems["/mnt/disk8"].free_bytes = mounted_filesystems["/mnt/disk8"].available_bytes = 64 * gib;
-    directories["/mnt/disk1"] = {entry("inside.txt", false)};
+    directories["/media/data"] = {entry("inside.txt", false)};
+    mount_inventory.push_back("/vanished"); mount_errors["/vanished"] = -ENOENT;
+    mount_inventory.push_back("/not-mounted"); mount_errors["/not-mounted"] = -ENODEV;
 
     strcpy(current_path, "/mnt");
     drawn_text.clear(); painted_rects.clear(); counts = {};
     fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
-    assert(file_count == 9 && counts.mount == 10 && fm_tile_columns() == 2 && fm_visible_rows() == 4);
+    assert(file_count == 9 && counts.mount == 11 && counts.enumeration == 1 && !counts.search);
+    assert(fm_tile_columns() == 2 && fm_visible_rows() == 4);
     assert(need_duopage && fm_max_scroll_base() == 6);
     assert(context_commands == std::vector<unsigned>({FM_CMD_REFRESH, FM_CMD_PROPERTIES}));
-    assert(!strcmp(file_dir_cache[0].filename, "disk0") && !strcmp(mount_cache[0].filesystem, "ext4"));
+    assert(!strcmp(file_dir_cache[0].filename, "/") && !strcmp(mount_cache[0].filesystem, "ext4"));
     assert(!strcmp(file_dir_cache[5].filename, "disk5") && !mount_cache[5].flags);
-    assert(has_text("Devices and drives (9)") && has_text("Mount: /mnt/disk0"));
+    assert(has_text("Devices and drives (9)") && has_text("System drive") && has_text("Mount: /"));
+    assert(has_text("Mount: /media/data"));
     assert(has_text("16.0 GiB free of 64.0 GiB") && has_text("File system: ext4 (read-only)"));
     XTextRect first{}, second{}, third{};
     assert(fm_mount_item_rect(0, &first) && fm_mount_item_rect(1, &second) && fm_mount_item_rect(3, &third));
@@ -451,20 +470,30 @@ static void test_mount_view()
     }
     assert(normal_bar && low_space_bar);
 
+    // Opening the system disk uses /, never /mnt/ or a synthesized /mnt/name.
+    click(first.x + 10, first.y + 10); fm_process_pending_events(); fm_render_pending();
+    char selected_path[1024];
+    assert(fm_selected_path(selected_path, sizeof(selected_path), nullptr) && !strcmp(selected_path, "/"));
+    click(first.x + 10, first.y + 10); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/") && !fm_is_mount_view() && file_count > 0);
+    click(37, 12); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
+
     counts = {};
     click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
-    assert(choosing_index == 1 && !counts.search && !counts.mount);
+    assert(choosing_index == 1 && !counts.search && !counts.mount && !counts.enumeration);
     assert(fm_item_name_x() == second.x + 58 && fm_item_name_y(1) == second.y + 8);
+    assert(fm_selected_path(selected_path, sizeof(selected_path), nullptr) && !strcmp(selected_path, "/media/data"));
     click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
-    assert(!strcmp(current_path, "/mnt/disk1") && !fm_is_mount_view() && file_count == 1);
+    assert(!strcmp(current_path, "/media/data") && !fm_is_mount_view() && file_count == 1);
     assert(fm_row_height() == 24 && !strcmp(file_dir_cache[0].filename, "inside.txt"));
     assert(context_commands.size() == 7 && context_commands[0] == FM_CMD_NEW_FOLDER);
-    click(12, 12); fm_process_pending_events(); fm_render_pending();
+    click(37, 12); fm_process_pending_events(); fm_render_pending();
     assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
 
     counts = {}; drawn_text.clear();
     fmanager_MessagePrcor(MSG_ROLLER, (UINT64)-1, 0); fm_process_pending_events(); fm_render_pending();
-    assert(file_count_base == 2 && !counts.search && !counts.mount);
+    assert(file_count_base == 2 && !counts.search && !counts.mount && !counts.enumeration);
     assert(has_text("Capacity unavailable"));
     register_scrollbar_position(100000); fm_render_pending();
     assert(file_count_base == 6);
@@ -480,12 +509,16 @@ static void test_mount_view()
     fmanager_MessagePrcor(MSG_RESIZE, window_width, window_height); fm_process_pending_events(); fm_render_pending();
     assert(fm_tile_columns() == 3 && fm_visible_rows() == 9 && file_count_base == 0 && !need_duopage);
 
-    mounted_filesystems["/mnt/disk0"].available_bytes = 8 * gib;
+    mounted_filesystems["/"].available_bytes = 8 * gib;
     mounted_filesystems.erase("/mnt/disk8");
+    // Keep the selected path when several cards share the same display name.
+    assert(fm_select_file_by_name("data"));
+    assert(!strcmp(fm_mount_path(choosing_index + file_count_base), "/media/data"));
     counts = {}; drawn_text.clear();
     fmanager_MessagePrcor(MSG_KEYDOWN, 0, XKEY_F5); fm_process_pending_events(); fm_render_pending();
-    assert(counts.search == 1 && counts.mount == 10 && file_count == 8);
+    assert(!counts.search && counts.enumeration == 1 && counts.mount == 11 && file_count == 8);
     assert(has_text("8.0 GiB free of 64.0 GiB") && has_text("Devices and drives (8)"));
+    assert(!strcmp(fm_mount_path(choosing_index + file_count_base), "/media/data"));
     for (UINT64 total : {0ULL, 1ULL, 100ULL, (unsigned long long)UINT64_MAX})
         for (UINT64 free : {UINT64(0), total / 2, total})
             for (unsigned width : {0U, 1U, 100U, 10000U})
@@ -495,7 +528,15 @@ static void test_mount_view()
     char size[32];
     fm_format_capacity(UINT64_MAX, size, sizeof(size)); assert(!strcmp(size, "15.9 EiB"));
 
-    directories["/mnt"].clear(); drawn_text.clear();
+    enumeration_error = -EIO; drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(!file_count && has_text("Cannot read mounted filesystems. Refresh to retry."));
+    assert(!has_text("No mounted filesystems"));
+    enumeration_error = 0;
+    mount_inventory = {"/"}; drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(file_count == 1 && has_text("System drive") && !strcmp(fm_mount_path(0), "/"));
+    mount_inventory.clear(); drawn_text.clear();
     fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
     assert(!file_count && !need_duopage && has_text("No mounted filesystems"));
     puts("mount_view: metadata, real mounts, navigation, grid hit testing, resize, scroll, refresh, "

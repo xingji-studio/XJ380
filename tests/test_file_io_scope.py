@@ -70,6 +70,7 @@ class FileIoScopeTests(unittest.TestCase):
                                 if re.match(r"#define (?:SYS_|XAPI_)[A-Z0-9_]+\s", line)]
             (work / "syscall/syscall.h").write_text("#pragma once\n" + "\n".join(definitions) + "\n")
             (work / "syscall/file_io_scope.h").write_bytes((ROOT / HEADER).read_bytes())
+            (work / "xauth.h").write_bytes((ROOT / "include/xauth.h").read_bytes())
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             signatures = {
                 "sys_(openat)": ("uint64_t sys_openat(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, "

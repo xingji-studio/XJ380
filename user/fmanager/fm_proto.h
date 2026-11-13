@@ -82,6 +82,7 @@ char *fm_tr(const char *zh_cn, const char *en_us);
 int fm_list_top();
 int fm_row_height();
 bool fm_is_mount_view();
+const char *fm_mount_path(int file_index);
 int fm_tile_columns();
 bool fm_mount_item_rect(int visible_index, XTextRect *rectangle);
 int fm_mount_item_at(int x, int y);

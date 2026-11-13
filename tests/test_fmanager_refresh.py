@@ -41,6 +41,7 @@ class FmanagerRefreshTests(unittest.TestCase):
                 "static void process_event(",
                 "static void fm_process_pending_events()", "static bool fm_copy_string(",
                 "static bool fm_append_string(", "static bool fm_join_path_checked(",
+                "static bool fm_make_selected_path(", "bool fm_selected_path(",
                 "void fm_cancel_inline_rename()", "static bool fm_select_file_by_name(",
                 "static bool fm_start_inline_rename(", "static void fm_rename_selected()",
                 "static const char *fm_error_text(", "static void fm_new_folder()",

@@ -37,6 +37,7 @@
 extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
                                    uint64_t out_path, uint64_t out_size);
 extern uint64_t do_xapi_QueryMountInfo(uint64_t path, uint64_t info);
+extern uint64_t do_xapi_EnumMountPoints(uint64_t points, uint64_t capacity);
 
 // MSR寄存器地址定义
 #define MSR_EFER         0xC0000080 // EFER MSR寄存器
@@ -824,6 +825,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         // Backend capacity queries use the same preemptible I/O boundary as statfs.
         FileIoSyscallScope scope(SYS_STATFS);
         regs->rax = do_xapi_QueryMountInfo(regs->rdi, regs->rsi);
+        break;
+    }
+    case XAPI_ENUM_MOUNT_POINTS:
+    {
+        FileIoSyscallScope scope(SYS_STATFS);
+        regs->rax = do_xapi_EnumMountPoints(regs->rdi, regs->rsi);
         break;
     }
     case XAPI_REQUEST_SPECIAL_PERMISSION: regs->rax = do_xapi_RequestSpecialPermission(regs->rdi); break;

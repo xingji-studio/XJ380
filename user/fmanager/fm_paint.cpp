@@ -29,6 +29,8 @@ static const int FM_TILE_GAP = 12;
 static const int FM_TILE_STEP = FM_TILE_HEIGHT + FM_TILE_GAP;
 
 static XMountInfo mount_cache[256];
+static XMountPoint mount_points[XMOUNT_MAX_POINTS];
+static INT64 mount_list_error;
 
 static unsigned pending_damage = FM_RELOAD | FM_LAYOUT;
 static bool dirty_rows[256];
@@ -135,6 +137,12 @@ bool fm_is_mount_view()
     const char *suffix = current_path + 4;
     while (*suffix == '/') ++suffix;
     return *suffix == '\0';
+}
+
+const char *fm_mount_path(int file_index)
+{
+    if (!fm_is_mount_view() || file_index < 0 || file_index >= file_count) return NULL;
+    return mount_points[file_index].path;
 }
 
 int fm_tile_columns()
@@ -482,7 +490,9 @@ static void paint_mount_item(int visible_index)
     xapi_DrawRect(fm_draw_handle(), x, y, x + width - 1, y + FM_TILE_HEIGHT - 1,
                   selected ? 0x9cc7f4ff : 0xe1e5eaff, false);
     fm_draw_icon(x + 12, y + 14, 32, "hard-drive", background);
-    xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 6, width - 70, 26, mount.name, 12, 0x202b38ff);
+    const char *mount_path = mount_points[file_count_base + visible_index].path;
+    const char *name = !strcmp(mount_path, "/") ? fm_tr("系统盘", "System drive") : mount.name;
+    xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 6, width - 70, 26, name, 12, 0x202b38ff);
 
     char text[384];
     const char *filesystem = !strcmp(mount.filesystem, "fatfs") ? "FAT" : mount.filesystem;
@@ -491,8 +501,7 @@ static void paint_mount_item(int visible_index)
     snprintf(text, sizeof(text), "%s: %s%s", fm_tr("文件系统", "File system"), filesystem,
              mount.flags & XMOUNT_READ_ONLY ? fm_tr(" (只读)", " (read-only)") : "");
     xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 32, width - 70, 20, text, 10, 0x667381ff);
-    snprintf(text, sizeof(text), "%s: /mnt/%s", fm_tr("挂载点", "Mount"),
-             file_dir_cache[file_count_base + visible_index].filename);
+    snprintf(text, sizeof(text), "%s: %s", fm_tr("挂载点", "Mount"), mount_path);
     xtext_draw_ui_rect(fm_draw_handle(), x + 12, y + 56, width - 24, 20, text, 10, 0x526171ff);
 
     int bar_width = width - 24;
@@ -520,22 +529,37 @@ static void paint_mount_item(int visible_index)
     xtext_draw_ui_rect(fm_draw_handle(), x + 12, y + 102, width - 24, 22, text, 10, 0x526171ff);
 }
 
+static int fm_compare_mount_point(const void *left, const void *right)
+{
+    return fm_compare_filename(((const XMountPoint *)left)->path, ((const XMountPoint *)right)->path);
+}
+
 static void fm_load_mounts()
 {
-    int mounts = 0;
-    for (int i = 0; i < file_count; ++i)
+    file_count = 0;
+    mount_list_error = 0;
+    INT64 count = (INT64)enter_syscall(XAPI_ENUM_MOUNT_POINTS, (UINT64)mount_points, XMOUNT_MAX_POINTS, 0, 0, 0, 0);
+    if (count < 0 || count > XMOUNT_MAX_POINTS)
     {
-        if (file_dir_cache[i].filetype != 1) continue;
-        char mount_path[sizeof(current_path)];
-        snprintf(mount_path, sizeof(mount_path), "/mnt/%s", file_dir_cache[i].filename);
+        mount_list_error = count < 0 ? count : -EOVERFLOW;
+        return;
+    }
+    qsort(mount_points, (size_t)count, sizeof(mount_points[0]), fm_compare_mount_point);
+    int mounts = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const char *mount_path = mount_points[i].path;
         XMountInfo info = {};
         INT64 status = (INT64)enter_syscall(XAPI_QUERY_MOUNT_INFO, (UINT64)mount_path, (UINT64)&info, 0, 0, 0, 0);
-        // Failed automounts leave ordinary directories behind. They are not
-        // drives; keep inaccessible mounts visible with unavailable metadata.
+        // Mounts can disappear between enumeration and the capacity query.
         if (status == -ENODEV || status == -ENOENT) continue;
         if (status < 0) memset(&info, 0, sizeof(info));
-        if (!info.name[0]) strncpy(info.name, file_dir_cache[i].filename, sizeof(info.name) - 1);
-        file_dir_cache[mounts] = file_dir_cache[i];
+        const char *base = strrchr(mount_path, '/');
+        if (!info.name[0]) strncpy(info.name, base && base[1] ? base + 1 : mount_path, sizeof(info.name) - 1);
+        file_dir_cache[mounts] = {};
+        strncpy(file_dir_cache[mounts].filename, info.name, sizeof(file_dir_cache[mounts].filename) - 1);
+        file_dir_cache[mounts].filetype = 1;
+        mount_points[mounts] = mount_points[i];
         mount_cache[mounts++] = info;
     }
     file_count = mounts;
@@ -666,7 +690,7 @@ void refresh_choose_change(int old_visible_index, int new_visible_index)
 
 void fm_reload_directory()
 {
-    if (xj380_ensure_file_access(current_path, XFA_LIST) < 0)
+    if (!fm_is_mount_view() && xj380_ensure_file_access(current_path, XFA_LIST) < 0)
     {
         if (cached_path[0]) strcpy(current_path, cached_path);
         else { strcpy(cached_path, current_path); file_count = 0; }
@@ -676,28 +700,32 @@ void fm_reload_directory()
                       fm_tr("未获得目录访问权限，原列表已保留。", "Directory access denied; the current list was kept."));
         return;
     }
-    char selected_name[sizeof(file_dir_cache[0].filename)] = {};
+    char selected_name[sizeof(current_path)] = {};
     int selected = file_count_base + choosing_index;
     bool same_path = strcmp(cached_path, current_path) == 0;
     if (same_path && choosing_index >= 0 && selected >= 0 && selected < file_count)
-        strcpy(selected_name, file_dir_cache[selected].filename);
+        strcpy(selected_name, fm_is_mount_view() ? fm_mount_path(selected) : file_dir_cache[selected].filename);
     choosing_index = -1;
     fm_reset_click();
     if (!same_path) file_count_base = 0;
-    int32_t count = 0;
-    DirNode *entries = NULL;
-    xapi_SearchFile(current_path, &count, &entries);
-    file_count = count <= 0 || !entries ? 0 : (count > 255 ? 255 : count);
-    if (file_count) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
-    xapi_SearchFile_freem(entries, count);
-    fm_sort_file_cache();
     if (fm_is_mount_view()) fm_load_mounts();
+    else
+    {
+        int32_t count = 0;
+        DirNode *entries = NULL;
+        xapi_SearchFile(current_path, &count, &entries);
+        file_count = count <= 0 || !entries ? 0 : (count > 255 ? 255 : count);
+        if (file_count) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
+        xapi_SearchFile_freem(entries, count);
+        fm_sort_file_cache();
+    }
     strcpy(cached_path, current_path);
     fm_refresh_context_menu();
     fm_clamp_scroll_base();
     need_duopage = file_count > fm_visible_rows();
     for (int i = file_count_base; selected_name[0] && i < file_count && i < file_count_base + fm_visible_rows(); ++i)
-        if (strcmp(selected_name, file_dir_cache[i].filename) == 0) choosing_index = i - file_count_base;
+        if (strcmp(selected_name, fm_is_mount_view() ? fm_mount_path(i) : file_dir_cache[i].filename) == 0)
+            choosing_index = i - file_count_base;
     pending_damage &= ~FM_RELOAD;
     fm_invalidate(FM_LAYOUT);
 }
@@ -752,6 +780,8 @@ void fm_render_pending()
         {
             char *message = fm_is_mount_view() ? fm_tr("没有已挂载的文件系统", "No mounted filesystems") :
                                                fm_tr("空文件夹", "Empty Folder");
+            if (fm_is_mount_view() && mount_list_error)
+                message = fm_tr("无法读取挂载列表，请刷新重试", "Cannot read mounted filesystems. Refresh to retry.");
             const int font_size = 10;
             int left = fm_list_left();
             xtext_draw_ui_rect(fm_draw_handle(), left, FM_LIST_TOP, fmr_width - left,

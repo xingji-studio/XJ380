@@ -164,8 +164,10 @@ static void fm_process_pending_events()
             if (index < 0 || index >= file_count) continue;
             if (file_dir_cache[index].filetype == 1)
             {
+                const char *mount_path = fm_mount_path(index);
                 record_current_path();
-                if (!cat_path(file_dir_cache[index].filename))
+                if (mount_path) strcpy(current_path, mount_path);
+                else if (!cat_path(file_dir_cache[index].filename))
                     fm_show_error(fm_tr("路径错误", "Path Error"), fm_tr("路径太长。", "The path is too long."));
                 file_count_base = 0;
                 fm_invalidate(FM_RELOAD | FM_LAYOUT);
@@ -376,7 +378,9 @@ static bool fm_make_selected_path(char *out, int out_size, DirNode *out_node)
         fm_show_error(fm_tr("未选择项目", "No Item Selected"), fm_tr("请先选择一个文件或文件夹。", "Select a file or folder first."));
         return false;
     }
-    if (!fm_join_path_checked(out, out_size, current_path, selected_file.filename))
+    const char *mount_path = fm_mount_path(file_count_base + choosing_index);
+    if (mount_path ? !fm_copy_string(out, out_size, mount_path) :
+                     !fm_join_path_checked(out, out_size, current_path, selected_file.filename))
     {
         fm_show_error(fm_tr("路径错误", "Path Error"), fm_tr("文件路径过长或名称无效。", "The file path is too long or invalid."));
         return false;
