@@ -189,19 +189,20 @@ static void scan(unsigned expected)
 static void block_access_reap_abandoned() { scan(0); }
 namespace installer { static void jobs_reap_abandoned() { scan(1); } }
 static void process_reap_wait_claims() { scan(2); }
-static void reap_quiesced_file_descriptors() { scan(3); }
-static void fd_reap_abandoned_operations() { scan(4); }
-static void procfs_reap_retired() { scan(5); }
+static void reap_quiesced_thread_tids() { scan(3); }
+static void reap_quiesced_file_descriptors() { scan(4); }
+static void fd_reap_abandoned_operations() { scan(5); }
+static void procfs_reap_retired() { scan(6); }
 static pcb_t find_reapable_child(pcb_t parent)
 {
     assert(parent == kernel_group);
-    scan(6);
+    scan(7);
     return ++scans <= 2 ? reinterpret_cast<void *>(2) : nullptr;
 }
 static void process_complete_wait(pcb_t target)
 {
     quiescent();
-    assert(target == reinterpret_cast<void *>(2) && stage == 7 && !sleeps);
+    assert(target == reinterpret_cast<void *>(2) && stage == 8 && !sleeps);
     ++locks;
     ++completed;
     --locks;
@@ -209,14 +210,14 @@ static void process_complete_wait(pcb_t target)
 static void scheduler_yield()
 {
     quiescent();
-    assert(completed == scans && scans <= 2 && stage == 7 && !sleeps);
+    assert(completed == scans && scans <= 2 && stage == 8 && !sleeps);
     ++yields;
     stage = 0;
 }
 static void scheduler_sleep_ns(uint64_t interval)
 {
     quiescent();
-    assert(interval == 10000000ULL && scans == 3 && completed == 2 && yields == 2 && stage == 7);
+    assert(interval == 10000000ULL && scans == 3 && completed == 2 && yields == 2 && stage == 8);
     ++sleeps;
     throw Stop{};
 }

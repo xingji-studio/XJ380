@@ -841,9 +841,12 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
 
     rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7, {0x00, 0xa2, 0xe8}); // 全都好了来一下
+
+    // Publish runtime IRQ policy before any CPU can dispatch a worker. A
+    // pending timer can preempt immediately after STI, before the next store.
+    no_interrupt = false;
     scheduler_start();
     open_interrupt;
-    no_interrupt = false;
 
     // no_interrupt = true;
     // close_interrupt;
