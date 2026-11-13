@@ -89,6 +89,18 @@ def host_supervisor(work, fake):
 
 
 class InstallerNativeRunnerTests(unittest.TestCase):
+    def test_cpu_selection_applies_to_installer_and_installed_boot(self):
+        for installed in (False, True):
+            for model in ("default", "qemu64", "max", "qemu64,+rdrand"):
+                with self.subTest(installed=installed, model=model):
+                    plan = {"cpu": model, "boot_installed": installed,
+                            "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+                    command = RUNNER.qemu_command(Path("/tmp/cpu-selection"), plan, "ahci")
+                    if model == "default":
+                        self.assertNotIn("-cpu", command)
+                    else:
+                        self.assertEqual(command[command.index("-cpu") + 1], model)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="xj380-native-runner-test-")
         self.addCleanup(temporary.cleanup)

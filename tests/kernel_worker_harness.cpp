@@ -9,7 +9,7 @@
 #include <thread>
 #include <cstdio>
 
-struct spin_t { unsigned held; };
+struct spin_t { unsigned held; bool saved_irq; };
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head, *tail, *rr_cursor; spin_t lock; size_t size, next_index; };
 struct process { lock_queue *thread_queue; };
@@ -39,7 +39,7 @@ struct thread_control_block
 };
 using tcb_t = thread_control_block *;
 struct PROCESSOR_INFO { lock_queue *scheduler_queue; unsigned lapic_id; };
-#define SPIN_INIT spin_t{0}
+#define SPIN_INIT spin_t{0, false}
 #define EXPORT_SYMBOL(name)
 extern pcb_t kernel_group;
 extern vfs_node *rootdir;
@@ -77,6 +77,7 @@ size_t create_kernel_worker(void *, void *, const char *);
 #undef aligned_alloc
 #undef free
 static thread_local unsigned lock_depth;
+static thread_local bool irq_enabled = true;
 static spin_t scheduler_lock;
 static lock_queue group_queue, ready_queue;
 static process group{&group_queue};
@@ -88,6 +89,7 @@ size_t now_tid;
 static PROCESSOR_INFO cpu{&ready_queue, 0};
 static bool have_cpu = true, consume_on_unlock;
 static unsigned preemption_depth, allocation_index, fail_allocation, consumed;
+static uint64_t expected_argument = 0x123456;
 static std::map<void *, size_t> live;
 void *worker_malloc(size_t bytes)
 {
@@ -106,11 +108,22 @@ void worker_free(void *p)
     assert(!lock_depth && !preemption_depth);
     if (p) { assert(live.erase(p) == 1); std::free(p); }
 }
-void spin_lock(spin_t *p) { assert(!p->held); p->held = 1; ++lock_depth; }
+void spin_lock(spin_t *p)
+{
+    assert(!p->held);
+    p->saved_irq = irq_enabled;
+    irq_enabled = false;
+    p->held = 1;
+    ++lock_depth;
+}
 static void consume();
 void spin_unlock(spin_t *p)
 {
-    assert(p->held && lock_depth); p->held = 0; --lock_depth;
+    assert(p->held && lock_depth);
+    bool flags = p->saved_irq;
+    p->held = 0;
+    --lock_depth;
+    irq_enabled = flags;
     if (p == &scheduler_lock && consume_on_unlock && ready_queue.head)
     {
         consume_on_unlock = false;
@@ -146,7 +159,7 @@ static void consume()
     assert(task->group_index == group_queue.head->index && task->parent_group == kernel_group);
     assert(task->user_info == &root_user && task->task_level == TASK_KERNEL_LEVEL && task->status == START);
     assert(task->message_pipe_read_fd == -1 && task->message_pipe_write_fd == -1);
-    assert(task->cwd == rootdir && task->context0.rdi == 0x123456 && task->context0.rflags == 0x202);
+    assert(task->cwd == rootdir && task->context0.rdi == expected_argument && task->context0.rflags == 0x202);
     assert(*reinterpret_cast<uint64_t *>(task->context0.rsp) == reinterpret_cast<uintptr_t>(process_exit));
     uint64_t stack = task->kernel_stack - KERNEL_STACK_SIZE;
     auto *group_node = group_queue.head;
@@ -159,6 +172,41 @@ static void reset()
     assert(live.empty() && !lock_depth && !group_queue.head && !ready_queue.head);
     group_queue = {}; ready_queue = {}; scheduler_lock = {};
     have_cpu = true; now_tid = 0; allocation_index = fail_allocation = preemption_depth = 0;
+    irq_enabled = true;
+    expected_argument = 0x123456;
+}
+
+static bool icon_worker_started;
+static void task_dock_icon_worker(void *) { std::abort(); }
+#include "dock_startup.inc"
+
+static void dock_startup()
+{
+    for (unsigned failure = 1; failure <= 4; ++failure)
+    {
+        reset();
+        icon_worker_started = false;
+        fail_allocation = failure;
+        task_dock_service_init();
+        assert(!icon_worker_started && live.empty() && !ready_queue.head && !group_queue.head);
+        assert(irq_enabled && !preemption_depth && !lock_depth);
+
+        // Retry after a failed allocation. TID zero is a successful worker;
+        // repeated service initialization must not publish another one.
+        fail_allocation = 0;
+        expected_argument = 0;
+        task_dock_service_init();
+        assert(icon_worker_started && irq_enabled && !preemption_depth && !lock_depth);
+        assert(ready_queue.size == 1 && group_queue.size == 1);
+        auto *task = static_cast<tcb_t>(ready_queue.head->data);
+        assert(task->tid == 0 && !std::strcmp(task->name, "dock-icons"));
+        assert(task->context0.rip == reinterpret_cast<uintptr_t>(task_dock_icon_worker));
+        unsigned allocations = allocation_index;
+        task_dock_service_init();
+        assert(allocation_index == allocations && ready_queue.size == 1 && group_queue.size == 1);
+        assert(irq_enabled && !preemption_depth && !lock_depth);
+        consume();
+    }
 }
 int main()
 {
@@ -186,5 +234,6 @@ int main()
         assert(create_kernel_worker(reinterpret_cast<void *>(1), reinterpret_cast<void *>(0x123456), "worker") == 0);
         assert(consumed == i + 1 && live.empty());
     }
-    reset(); std::puts("prepared kernel worker scenarios passed");
+    dock_startup();
+    reset(); std::puts("prepared kernel worker scenarios passed; dock startup preserves IRQ/preemption state");
 }

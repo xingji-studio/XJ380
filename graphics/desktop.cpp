@@ -32,6 +32,7 @@
 #include <sb16.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
+#include <task/kernel_worker.h>
 #include <task/pcb.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
@@ -423,8 +424,9 @@ static void task_dock_icon_worker(void *)
 void task_dock_service_init()
 {
     if (icon_worker_started) return;
-    int64_t result = (int64_t)create_kernel_thread((void *)task_dock_icon_worker, NULL,
-                                                   (char *)"dock-icons", NULL);
+    // Dock startup runs in the graphics worker. Prepared publication keeps
+    // allocation outside IRQ/preemption scopes and preserves the caller state.
+    int64_t result = (int64_t)create_kernel_worker((void *)task_dock_icon_worker, NULL, "dock-icons");
     icon_worker_started = result >= 0;
 }
 

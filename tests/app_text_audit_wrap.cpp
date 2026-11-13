@@ -169,6 +169,15 @@ extern "C" void __wrap_xapi_RefreshWindow(HDLE handle)
     audit_present("refresh");
 }
 
+extern "C" void __real_xapi_RefreshPartWindow(HDLE, UINT32, UINT32, UINT32, UINT32);
+extern "C" void __wrap_xapi_RefreshPartWindow(HDLE handle, UINT32 x1, UINT32 y1, UINT32 x2, UINT32 y2)
+{
+    __real_xapi_RefreshPartWindow(handle, x1, y1, x2, y2);
+    // Flush dynamic input/error rows too. A paint surface may still be private,
+    // so this marker deliberately does not assert an EndPaint/full-frame commit.
+    audit_present("partial");
+}
+
 extern "C" void __real_SetMsgPrcor(HDLE, MsgPrcor);
 static MsgPrcor audit_callback;
 

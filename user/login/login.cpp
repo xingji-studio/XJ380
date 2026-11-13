@@ -134,7 +134,11 @@ static void free_region_cache(RegionCache *cache)
 static bool alloc_region_cache(RegionCache *cache, Rect rect)
 {
     if (cache == NULL || rect.w <= 0 || rect.h <= 0) return false;
-    if (cache->pixels != NULL && cache->rect.w == rect.w && cache->rect.h == rect.h) return true;
+    if (cache->pixels != NULL && cache->rect.w == rect.w && cache->rect.h == rect.h)
+    {
+        cache->rect = rect;
+        return true;
+    }
 
     free_region_cache(cache);
     cache->pixels = (XCOLORA *)malloc((size_t)rect.w * (size_t)rect.h * sizeof(XCOLORA));
@@ -259,6 +263,15 @@ static void layout_login_form()
     int available = (int)g_width - LOGIN_INPUT_RECT.x - 112;
     LOGIN_INPUT_RECT.w = (available < 300 ? available : 300) + 1;
     OOBE_MESSAGE_RECT.w = LOGIN_MESSAGE_RECT.w = g_width > 128 ? (int)g_width - 128 : 1;
+}
+
+static void reload_login_language()
+{
+    const char *username = !g_oobe && g_user_count > 0 && g_selected_user < g_user_count ?
+                           g_users[g_selected_user].name : NULL;
+    g_language = xapi_GetLoginLanguage(username);
+    layout_login_form();
+    xapi_SetWindowTitle(g_handle, (char *)xj380_tr_key_lang(g_language, "login.ui.sign_in"));
 }
 
 static void refresh_region(const Rect &rectangle)
@@ -613,6 +626,7 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             g_selected_user = (g_selected_user + 1) % g_user_count;
             memset(g_password, 0, sizeof(g_password));
             g_message[0] = '\0';
+            reload_login_language();
             draw_login();
             return;
         }
@@ -634,7 +648,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
-    g_language = xj380_read_language();
+    g_language = xapi_GetLoginLanguage(NULL);
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
@@ -665,6 +679,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
             copy_cstr(g_message, sizeof(g_message), error_message((INT64)g_user_count, false));
             g_user_count = 0;
         }
+        reload_login_language();
         draw_login();
     }
 

@@ -92,6 +92,7 @@ bool copy_from_user_pagedir(page_directory_t *,void *,const void *,size_t);
 bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
 ''')
             (work / "rtc.h").write_text('#pragma once\n#include <stdint.h>\nuint64_t realtime_ns();\n')
+            (work / "proto.hpp").write_text('#pragma once\nint write_serial_fmt(const char *, ...);\n')
             shutil.copyfile(ROOT / "include/task/kernel_worker.h", work / "task/kernel_worker.h")
             base = (ROOT / "tests/installer_jobs_harness.cpp").read_text()
             marker = '    std::puts("actual installer job scenario passed");\n}'
@@ -112,7 +113,7 @@ bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
                      "enum-copy-fault","enum-cleanup-quarantine","enum-repeat","release-reserved","release-owner",
                      "release-sibling","job-owner","job-sibling",
                      "submit-reserved","submit-options", "submit-fat32",
-                     "submit-epoch","rng-unavailable","rng-repeat","rng-collapsed","submit-copy-fault",
+                     "submit-epoch","rng-unavailable","rng-failure","rng-repeat","rng-collapsed","submit-copy-fault",
                      "worker-create-failure","mutated-user-request","query-copy-fault","cleanup-epoch",
                      "revoked-cleanup","cancel-before-worker","factory-quarantine")
             for case in cases:

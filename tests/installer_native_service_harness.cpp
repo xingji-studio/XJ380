@@ -7,6 +7,7 @@
 #include <installer/service.h>
 #include <installer/native_protocol.h>
 #include <cstdlib>
+#include <cstdarg>
 #include <vector>
 
 static page_directory_t directory;
@@ -15,6 +16,8 @@ static std::vector<void *> page_tables;
 static unsigned read_copies, write_copies, entropy_calls, spawn_calls;
 static unsigned fail_write_at;
 static bool read_fault, entropy_missing, entropy_repeated, entropy_collapsed, defer_worker;
+static bool identity_failure, identity_software_logged;
+static unsigned identity_source_logs;
 static int64_t spawn_result = 100;
 static void *worker_argument;
 static void (*worker_entry)(void *);
@@ -57,6 +60,34 @@ bool get_hardware_random_bytes(void *out, size_t bytes)
     }
     return true;
 }
+bool get_identifier_random_bytes(void *out, size_t bytes, bool *hardware)
+{
+    *hardware = false;
+    if (identity_failure) return false;
+    if (get_hardware_random_bytes(out, bytes))
+    {
+        *hardware = true;
+        return true;
+    }
+    // The real software/CPUID implementation is exercised by test_rng.py.
+    auto *p = static_cast<uint8_t *>(out);
+    for (size_t i = 0; i < bytes; ++i) p[i] = uint8_t(i + entropy_calls + 0x50);
+    return true;
+}
+
+int write_serial_fmt(const char *format, ...)
+{
+    assert(!host_lock_depth && !strcmp(format, "installer: identity random source=%s\n"));
+    va_list arguments;
+    va_start(arguments, format);
+    const char *source = va_arg(arguments, const char *);
+    identity_software_logged = !strcmp(source, "software");
+    assert(identity_software_logged || !strcmp(source, "hardware"));
+    ++identity_source_logs;
+    va_end(arguments);
+    return 0;
+}
+
 device_t *get_device(size_t device)
 {
     assert(!host_lock_depth);
@@ -277,7 +308,8 @@ int main(int argc, char **argv)
         if (!strcmp(name, "submit-options")) { in->language = 0; expected = -EOPNOTSUPP; }
         if (!strcmp(name, "submit-fat32")) { in->filesystem = XJ_INST_NATIVE_FILESYSTEM_FAT32; expected = -EOPNOTSUPP; }
         if (!strcmp(name, "submit-epoch")) { ++in->session_epoch; expected = -ESTALE; }
-        if (!strcmp(name, "rng-unavailable")) { entropy_missing = true; expected = -EOPNOTSUPP; }
+        if (!strcmp(name, "rng-unavailable")) entropy_missing = true;
+        if (!strcmp(name, "rng-failure")) { identity_failure = true; expected = -EIO; }
         if (!strcmp(name, "rng-repeat")) { entropy_repeated = true; expected = -EIO; }
         if (!strcmp(name, "rng-collapsed")) { entropy_collapsed = true; expected = -EIO; }
         if (!strcmp(name, "submit-copy-fault")) { fail_write_at = write_copies + 1; expected = -EFAULT; }
@@ -287,6 +319,8 @@ int main(int argc, char **argv)
         if (!strcmp(name, "factory-quarantine")) { factory_error = -EIO; factory_quarantine = true; }
         defer_worker = !strcmp(name, "deferred-worker") || !strcmp(name, "cancel-before-worker");
         assert(call(XJ_INST_NATIVE_SUBMIT, in, sizeof(*in), out, sizeof(*out)) == expected);
+        if (!strcmp(name, "rng-unavailable")) assert(identity_source_logs == 1 && identity_software_logged);
+        if (!strcmp(name, "rng-failure")) assert(!identity_source_logs);
         if (expected)
         {
             assert(!factory_calls);

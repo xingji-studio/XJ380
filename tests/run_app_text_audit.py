@@ -19,7 +19,8 @@ from run_native_ext4_qemu import ROOT, ninja_command
 from run_browser_qemu import ppm_to_png, read_ppm
 
 WRAPS = ["xapi_DrawTextTop", "xapi_DrawMonoTextTop", "xapi_DrawTextInRect", "xapi_DrawTextEx",
-         "xapi_EndPaint", "xapi_RefreshWindow", "SetMsgPrcor", "xapi_UserLogin", "xapi_DrawPicture", "xapi_UserCreateFirst", "xapi_PutTextInputBox"]
+         "xapi_EndPaint", "xapi_RefreshWindow", "xapi_RefreshPartWindow", "SetMsgPrcor", "xapi_UserLogin",
+         "xapi_DrawPicture", "xapi_UserCreateFirst", "xapi_PutTextInputBox"]
 
 
 def run(*args, **kwargs):
@@ -55,7 +56,11 @@ def build_observed_app(case, work, app_build_dir):
     compile_object(ROOT / "tests/app_text_audit_wrap.cpp", work / "observe.o")
     command = list(command)
     command[command.index("-o") + 1] = str(work / "application.elf")
-    run(*command, str(work / "observe.o"), *["--wrap=" + name for name in WRAPS])
+    # Keep observer references in the archive group: sealed authentication
+    # entry points can live in a runtime archive, rather than a direct object.
+    position = command.index("--start-group") + 1 if "--start-group" in command else 1
+    command.insert(position, str(work / "observe.o"))
+    run(*command, *["--wrap=" + name for name in WRAPS])
     return work / "application.elf"
 
 
@@ -401,6 +406,9 @@ def stage(image, work, application, case, language, kernel, graphics, font, samp
     copy(work / "Alpha.txt", sample_path + "/中文文件.txt")
     copy(work / "Alpha.txt", sample_path + "/Agyp ÁÉÅ 中文.txt")
     if case in ("login", "oobe"):
+        seed = work / "language.dat"
+        seed.write_text({"zh": "zh_CN", "en": "en_US"}.get(language, language))
+        copy(seed, "/system/config/language.dat")
         copy(application, "/apps/system/login/login.elf")
         if case == "oobe":
             run("mdel", "-i", spec, "::/system/config/usereg.dat", stdout=subprocess.DEVNULL)

@@ -1,5 +1,5 @@
 {
-  "ctrlmenu.account.administrator": "广告输入",
+  "ctrlmenu.account.administrator": "广告最小",
   "ctrlmenu.account.allowed": "每只手套（允许）",
   "ctrlmenu.account.cancel": "取消",
   "ctrlmenu.account.cannot_protect_password_input_reopen_control_center": "通行单词的输入不能被保护。重新打开控制中心。",
@@ -197,7 +197,7 @@
   "ctrlmenu.showcase_title.terminal": "航站楼",
   "ctrlmenu.showcase_title.text_editor": "短消息编辑者",
   "ctrlmenu.ui.app_showcase": "使用杯子",
-  "ctrlmenu.ui.apps": "应用",
+  "ctrlmenu.ui.apps": "使用杯子",
   "ctrlmenu.ui.back_to_desktop": "-> 桌子的后背",
   "ctrlmenu.ui.cancel": "取消",
   "ctrlmenu.ui.choose_a_category_or_launch_an_app_directly": "选择类别或直接发射应用",

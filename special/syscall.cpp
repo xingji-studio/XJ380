@@ -796,6 +796,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
     case XJ380_GET_UI_LANGUAGE_SYSCALL: regs->rax = (uint64_t)ui_language_snapshot(); break;
+    case XJ380_GET_LOGIN_LANGUAGE_SYSCALL: regs->rax = do_xapi_GetLoginLanguage(regs->rdi); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
     case XAPI_GET_CPU_MODEL: get_cpu_name((char *)regs->rdi); break;

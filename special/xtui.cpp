@@ -251,6 +251,132 @@ uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count)
     return (uint64_t)count;
 }
 
+static bool login_language_file(vfs_node_t node)
+{
+    return node && !(node->type & (file_dir | file_symlink | file_block | file_stream | file_pipe | file_socket));
+}
+
+static int login_default_language()
+{
+    int language = XJ380_LANGUAGE_ZH_CN;
+    vfs_node_t node = vfs_open_no_follow(XJ380_LANGUAGE_SEED_PATH);
+    if (login_language_file(node))
+    {
+        char seed[16] = {};
+        uint64_t bytes = node->size;
+        size_t count = bytes < sizeof(seed) - 1 ? (size_t)bytes : sizeof(seed) - 1;
+        if (count && vfs_read(node, seed, 0, count) == count) language = xj380_language_from_code(seed);
+    }
+    if (node) vfs_close(node);
+    return language;
+}
+
+static bool login_language_json_bounded(const char *text)
+{
+    // The shared JSON parser is recursive. Account-owned files must not drive
+    // unbounded kernel-stack recursion before authentication.
+    unsigned depth = 0;
+    bool quoted = false, escaped = false;
+    for (; *text; ++text)
+    {
+        if (quoted)
+        {
+            if (escaped) escaped = false;
+            else if (*text == '\\') escaped = true;
+            else if (*text == '"') quoted = false;
+        }
+        else if (*text == '"') quoted = true;
+        else if (*text == '{' || *text == '[')
+        {
+            if (++depth > 32) return false;
+        }
+        else if (*text == '}' || *text == ']')
+        {
+            if (!depth) return false;
+            --depth;
+        }
+    }
+    return !quoted && !depth;
+}
+
+static int login_account_language(const char *username, int fallback)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "/users/%s/settings.json", username);
+    int language = -1;
+    vfs_node_t node = vfs_open_no_follow(path);
+    uint64_t bytes = node ? node->size : 0;
+    if (login_language_file(node) && bytes > 0 && bytes <= 65535)
+    {
+        size_t length = (size_t)bytes;
+        char *text = (char *)malloc(length + 1);
+        if (text && vfs_read(node, text, 0, length) == length)
+        {
+            text[length] = 0;
+            XJsonDocument document = {};
+            if (!memchr(text, 0, length) && login_language_json_bounded(text) &&
+                xapi_parseJson(text, &document) == XAPI_JSON_PARSE_OK && document.root &&
+                document.root->type == XAPI_JSON_VALUE_OBJECT)
+            {
+                XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
+                if (value && value->type == XAPI_JSON_VALUE_NUMBER)
+                    language = xj380_language_from_number(&value->as.numberValue);
+            }
+            xapi_freeJsonDocument(&document);
+        }
+        free(text);
+    }
+    if (node) vfs_close(node);
+    if (language >= 0) return language;
+
+    snprintf(path, sizeof(path), "/users/%s/settings.dat", username);
+    SettingsDataFileFormat legacy = {};
+    node = vfs_open_no_follow(path);
+    bool valid = login_language_file(node) && node->size >= sizeof(legacy) &&
+                 vfs_read(node, &legacy, 0, sizeof(legacy)) == sizeof(legacy);
+    if (node) vfs_close(node);
+    return valid ? xj380_language_normalize(legacy.Language) : fallback;
+}
+
+uint64_t do_xapi_GetLoginLanguage(uint64_t user_name)
+{
+    if (user_session_is_ready()) return (uint64_t)-EACCES;
+    char *username = NULL;
+    if (user_name)
+    {
+        int error = xapi_copy_string_from_user(&username, (const char *)user_name, 64);
+        if (error < 0) return (uint64_t)(int64_t)error;
+    }
+    if (username && username[0])
+    {
+        // Accept only identities already exposed by UserList. The scoped VFS
+        // policy also checks resolved paths, so links cannot escape the profile.
+        UserInfo *users = (UserInfo *)calloc(128, sizeof(UserInfo));
+        if (!users) { free(username); return (uint64_t)-ENOMEM; }
+        int count = user_session_list(users, 128);
+        bool found = false;
+        for (int i = 0; i < count && i < 128; ++i)
+            if (!strcmp(username, users[i].name)) found = true;
+        free(users);
+        if (!found)
+        {
+            free(username);
+            return (uint64_t)(int64_t)(count < 0 ? count : -ENOENT);
+        }
+    }
+
+    int language;
+    {
+        // The Login scope is used only to read the fixed installation seed
+        // when no account exists. Only the resulting 0..6 ID leaves the kernel.
+        PermissionProfileScope scope(username && username[0] ? username : "Login");
+        language = login_default_language();
+        if (username && username[0]) language = login_account_language(username, language);
+    }
+    free(username);
+    return user_session_is_ready() ? (uint64_t)-EACCES : (uint64_t)language;
+}
+
 uint64_t do_xapi_UserLogin(uint64_t, uint64_t)
 {
     return (uint64_t)-ENOSYS;

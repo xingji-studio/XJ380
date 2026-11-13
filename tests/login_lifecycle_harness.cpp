@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -19,6 +20,8 @@ static std::thread::id app_thread;
 static bool oobe_required, window_open, authenticated;
 static INT64 authentication_result;
 static unsigned draw_calls, close_calls, authentication_calls;
+static int first_language, second_language;
+static std::string window_title, painted_heading;
 
 template <typename Predicate> static void wait_for(Predicate ready)
 {
@@ -42,7 +45,21 @@ void xapi_CreateWindow(HDLE *handle, XWINDOW *window)
     assert(window->sets == XWIN_LOGIN);
     app_thread = std::this_thread::get_id();
     window_open = true;
+    window_title = window->title;
     *handle = WINDOW_HANDLE;
+}
+
+void xapi_SetWindowTitle(HDLE handle, char *title)
+{
+    assert(handle == WINDOW_HANDLE && window_open && !authenticated);
+    window_title = title;
+}
+
+int xapi_GetLoginLanguage(const char *username)
+{
+    if (!username || !*username) return first_language;
+    assert(!strcmp(username, "residue-test") || !strcmp(username, "second-user"));
+    return !strcmp(username, "second-user") ? second_language : first_language;
 }
 
 void xapi_GetWindowSize(HDLE handle, UINT64 *width, UINT64 *height)
@@ -162,7 +179,10 @@ INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetric
     metrics->line_height = metrics->ascent + metrics->descent;
     metrics->reference_top = -(INT32)style->size;
     metrics->ch_width = style->size / 2;
-    metrics->advance_x = text ? strlen(text) * metrics->ch_width : 0;
+    unsigned glyphs = 0;
+    for (const unsigned char *p = (const unsigned char *)text; p && *p; ++p)
+        if ((*p & 0xc0) != 0x80) ++glyphs;
+    metrics->advance_x = glyphs * metrics->ch_width;
     metrics->ink_right = metrics->advance_x;
     metrics->ink_bottom = style->size;
     return 0;
@@ -177,6 +197,7 @@ INT64 xapi_GetTextPosition(const XTextStyle *style, const char *, UINT32 offset,
 INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
                       UINT32 color, const XTextRect *clip)
 {
+    if (style->size >= 24) painted_heading = text;
     if (style->anchor == XTEXT_ANCHOR_BASELINE) y -= style->size;
     if (clip)
     {
@@ -241,8 +262,10 @@ static void submit(MsgPrcor callback, const char *method)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 5);
     oobe_required = strcmp(argv[1], "oobe") == 0;
+    first_language = atoi(argv[4]);
+    second_language = (first_language + 1) % XJ380_LANGUAGE_COUNT;
     const bool retry = strcmp(argv[3], "retry") == 0;
     std::thread app([] {
         assert(login_main_impl(0, nullptr, nullptr) == 0);
@@ -251,6 +274,26 @@ int main(int argc, char **argv)
     wait_for([] { return message_callback.load(std::memory_order_acquire) != nullptr; });
     std::thread message([&] {
         MsgPrcor callback = message_callback.load(std::memory_order_acquire);
+        assert(g_language == first_language);
+        assert(window_title == xj380_tr_key_lang(first_language, "login.ui.sign_in"));
+        const char *heading = oobe_required ? "login.ui.welcome_to_xj380" : "login.ui.sign_in";
+        assert(painted_heading == xj380_tr_key_lang(first_language, heading));
+        if (!oobe_required)
+        {
+            type_text(callback, "old-password");
+            strcpy(g_message, "old account error");
+            callback(MSG_LBUTTON, 100, 135);
+            assert(g_selected_user == 1 && g_language == second_language);
+            assert(!g_password[0] && !g_message[0]);
+            assert(g_login_input_cache.rect.x == LOGIN_INPUT_RECT.x);
+            assert(window_title == xj380_tr_key_lang(second_language, "login.ui.sign_in"));
+            assert(painted_heading == window_title);
+            type_text(callback, "other-password");
+            callback(MSG_LBUTTON, 100, 135);
+            assert(g_selected_user == 0 && g_language == first_language);
+            assert(!g_password[0] && g_login_input_cache.rect.x == LOGIN_INPUT_RECT.x);
+            assert(painted_heading == xj380_tr_key_lang(first_language, "login.ui.sign_in"));
+        }
         if (oobe_required)
         {
             // Invalid first-account input must leave the UI active and usable.
