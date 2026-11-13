@@ -1,3 +1,5 @@
+#include <user/i18n.h>
+#include <user/ui_language.h>
 #include <graphics/permissions.h>
 #include <graphics/animation.h>
 #include <graphics/ime.h>
@@ -9,6 +11,7 @@
 #include <global_color.h>
 #include <graphics/GOP.hpp>
 #include <graphics/components/button.h>
+#include <graphics/components/dropdown.h>
 #include <graphics/components/scroll_bar.h>
 #include <graphics/components/text_input_box.h>
 #include <graphics/mouse.hpp>
@@ -922,7 +925,11 @@ static void draw_dock_window_menu(WINDOWLSP window, int x, int y)
     draw_rect(sht_img, dock_ct_sheet, x, y, x, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
     draw_rect(sht_img, dock_ct_sheet, x + menu_w - 1, y, x + menu_w - 1, y + menu_h - 1, {0x3a, 0x8d, 0xe8, 0xff});
 
-    const char *labels[] = {"还原", "最小化", "最大化", "关闭"};
+    int language = ui_language_snapshot();
+    const char *labels[] = {xj380_translate(language, "system_ui.restore", NULL),
+                           xj380_translate(language, "system_ui.minimize", NULL),
+                           xj380_translate(language, "system_ui.maximize", NULL),
+                           xj380_translate(language, "system_ui.close", NULL)};
     for (unsigned i = 0; i < DOCK_WINDOW_MENU_ITEM_COUNT; ++i)
         text_draw_in_rect(dock_ct_sheet, labels[i], BLACK, x + 12, y + DOCK_WINDOW_MENU_ITEM_HEIGHT * i,
                           menu_w - 24, DOCK_WINDOW_MENU_ITEM_HEIGHT, 10);
@@ -1195,6 +1202,18 @@ void process_mouse_button()
     tby = get_mouse_y();
     uint8_t pending_down = __atomic_exchange_n(&ms_dec.pending_btn_down, 0, __ATOMIC_ACQ_REL);
     uint8_t pending_up = __atomic_exchange_n(&ms_dec.pending_btn_up, 0, __ATOMIC_ACQ_REL);
+    bool dropdown_consumed = false;
+    if (dropdown_intercepts_input())
+    {
+        window_lifetime_lock();
+        dropdown_consumed = dropdown_pointer(tbx, tby, pending_down, pending_up, ms_dec.btn);
+        window_lifetime_unlock();
+    }
+    if (dropdown_consumed)
+    {
+        pending_down = pending_up = 0;
+        ms_dec.first_click = ms_dec.double_click = false;
+    }
     if ((pending_up & 1) && ms_dec.left) send_window_left_release(tbx, tby);
     if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
     if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
@@ -1507,7 +1526,14 @@ void process_mouse_button()
 
     // 处理滚轮事件
     int scroll = get_mouse_scroll();
-    if (scroll != 0 && !task_dock_scroll(tbx, tby, scroll) && current_window != NULL)
+    bool dropdown_scrolled = false;
+    if (scroll != 0 && dropdown_intercepts_input())
+    {
+        window_lifetime_lock();
+        dropdown_scrolled = dropdown_scroll(scroll);
+        window_lifetime_unlock();
+    }
+    if (scroll != 0 && !dropdown_scrolled && !task_dock_scroll(tbx, tby, scroll) && current_window != NULL)
     {
         // 发送滚轮消息到当前窗口
         // MSG_ROLLER 消息格式：参数1 = 滚轮方向（正=向上，负=向下）

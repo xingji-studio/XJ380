@@ -76,7 +76,7 @@ void fm_paste_clipboard();
 void  fm_receive_paste(UINT64 paste_id);
 bool fm_selected_path(char *out, int out_size, DirNode *out_node);
 void fm_select_item_at(int x, int y);
-char *fm_tr(const char *zh_cn, const char *en_us);
+char *fm_tr(const char *key, const char *fallback);
 
 
 int fm_list_top();

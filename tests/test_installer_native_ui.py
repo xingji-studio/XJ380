@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ class InstallerNativeUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-installer-native-ui-") as temporary:
             work = Path(temporary)
             prepare_native_text_headers(work)
+            prepare_i18n(work)
             (work / "installer").mkdir()
             shutil.copyfile(ROOT / "user/xapi/include/installer_native.h", work / "installer_native.h")
             shutil.copyfile(ROOT / "include/installer/native_protocol.h", work / "installer/native_protocol.h")
@@ -27,8 +29,8 @@ class InstallerNativeUiTests(unittest.TestCase):
 #include <cstdint>
 """)
             (work / "xj380_i18n.h").write_text("""#pragma once
-#define XJ380_LANGUAGE_ZH_CN 0
-#define XJ380_LANGUAGE_EN_US 1
+#include "host_i18n.h"
+static inline int xj380_read_language() { return 1; }
 static inline char *xj380_tr_lang(int language, const char *zh, const char *en)
 { return const_cast<char *>(language == 1 ? en : zh); }
 """)

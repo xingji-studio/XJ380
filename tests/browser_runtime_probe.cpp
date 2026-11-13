@@ -158,7 +158,7 @@ BrowserFetchResult cancel_retry(BrowserApp &app, bool switch_address)
     while (app.network_notice_.find("2/3") == std::string::npos && browser_http_now_ms() - began < 5000) tick(app);
     const bool visible = app.network_notice_.find("2/3") != std::string::npos &&
         app.network_notice_.find(browser_fetch_error_message(-104, 0,
-            g_browser_language == XJ380_LANGUAGE_EN_US)) != std::string::npos;
+            g_browser_language)) != std::string::npos;
     if (!switch_address)
     {
         app.render();
@@ -371,7 +371,7 @@ int probe()
     load(app, origin() + "/retry-exhaust");
     check("retry-limit-visible-error", !app.document_ && !app.text_lines_.empty() &&
           app.page_text_.find(g_browser_language == XJ380_LANGUAGE_EN_US ? "Attempts: 3" : "尝试次数：3") != std::string::npos &&
-          app.page_text_.find(browser_fetch_error_message(-104, 0, g_browser_language == XJ380_LANGUAGE_EN_US)) != std::string::npos);
+          app.page_text_.find(browser_fetch_error_message(-104, 0, g_browser_language)) != std::string::npos);
     check("retry-error-full-width-notice", !app.network_notice_.empty() &&
           app.network_notice_.find('3') != std::string::npos);
     snapshot(app, "retry-error");

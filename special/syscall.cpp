@@ -1,5 +1,7 @@
 #include <net/xnet_provider.h>
 #include <user/permissions.h>
+#include <user/ui_language.h>
+#include <xi18n.h>
 #include <mm/uaccess.h>
 #include <screen_capture.h>
 #include <xtext.h>
@@ -793,6 +795,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)(int64_t)(regs->rdi > XPERM_ALL ? -EINVAL : permissions_request(regs->rdi));
         break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
+    case XJ380_GET_UI_LANGUAGE_SYSCALL: regs->rax = (uint64_t)ui_language_snapshot(); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
     case XAPI_GET_CPU_MODEL: get_cpu_name((char *)regs->rdi); break;
@@ -837,7 +840,14 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_REQUEST_FILE_ACCESS: regs->rax = do_xapi_RequestFileAccess(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
-    case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
+    case XAPI_FLUSH_TIME:
+    {
+        // Reloading the authenticated user's persisted preferences may block
+        // in VFS. Match the existing native-file syscall IRQ boundary.
+        FileIoSyscallScope scope(SYS_OPEN);
+        do_xapi_FlushTime();
+        break;
+    }
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;

@@ -59,8 +59,7 @@ enum {
 struct TexterButton
 {
     UINT64 id;
-    const char *label_zh;
-    const char *label_en;
+    const char *label_key;
     int x;
     int y;
     int w;
@@ -68,10 +67,10 @@ struct TexterButton
 };
 
 static TexterButton g_buttons[] = {
-    {BTN_NEW, "新建", "New", 20, 0, 66, 28},
-    {BTN_OPEN, "打开", "Open", 94, 0, 66, 28},
-    {BTN_SAVE, "保存", "Save", 168, 0, 66, 28},
-    {BTN_SAVE_AS, "另存为", "Save As", 242, 0, 78, 28},
+    {BTN_NEW, "texter.new", 20, 0, 66, 28},
+    {BTN_OPEN, "texter.open", 94, 0, 66, 28},
+    {BTN_SAVE, "texter.save", 168, 0, 66, 28},
+    {BTN_SAVE_AS, "texter.save_as", 242, 0, 78, 28},
 };
 
 static HDLE g_handle = 0;
@@ -100,19 +99,19 @@ static char g_status[160] = "就绪";
 static int txr_min(int a, int b) { return a < b ? a : b; }
 static int txr_max(int a, int b) { return a > b ? a : b; }
 
-static char *txr_tr(const char *zh_cn, const char *en_us)
+static char *txr_tr(const char *key)
 {
-    return xj380_tr_lang(g_language, zh_cn, en_us);
+    return (char *)xapi_Translate(g_language, key, NULL);
 }
 
 static const char *txr_untitled()
 {
-    return txr_tr("未命名", "Untitled");
+    return txr_tr("texter.untitled");
 }
 
 static const char *txr_untitled_document()
 {
-    return txr_tr("未命名文档", "Untitled Document");
+    return txr_tr("texter.untitled_document");
 }
 
 static int txr_button_count()
@@ -135,7 +134,7 @@ static void update_title()
     if (g_handle == 0) return;
     char title[320];
     const char *path = g_file_path[0] ? g_file_path : txr_untitled();
-    snprintf(title, sizeof(title), "%s%s - %s", path, g_dirty ? " *" : "", txr_tr("文本编辑器", "Text Editor"));
+    snprintf(title, sizeof(title), "%s%s - %s", path, g_dirty ? " *" : "", txr_tr("texter.text_editor"));
     xapi_SetWindowTitle(g_handle, title);
 }
 
@@ -146,7 +145,7 @@ static bool ensure_capacity(int need)
     while (new_cap < need) new_cap += TXR_GROW_STEP;
     char *new_buf = (char *)realloc(g_text, (size_t)new_cap);
     if (new_buf == NULL) {
-        set_status(txr_tr("内存不足", "Not enough memory"));
+        set_status(txr_tr("texter.not_enough_memory"));
         return false;
     }
     g_text = new_buf;
@@ -180,18 +179,18 @@ static void clear_document()
 static bool save_to_path(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
-        set_status(txr_tr("保存路径为空", "Save path is empty"));
+        set_status(txr_tr("texter.save_path_is_empty"));
         return false;
     }
 
     if (xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
     {
-        set_status(txr_tr("未获得保存权限，修改仍保留", "Save permission denied; edits were kept"));
+        set_status(txr_tr("texter.save_permission_denied_edits_were_kept"));
         return false;
     }
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) {
-        set_status(txr_tr("无法打开文件保存", "Cannot open file for saving"));
+        set_status(txr_tr("texter.cannot_open_file_for_saving"));
         return false;
     }
 
@@ -200,7 +199,7 @@ static bool save_to_path(const char *path)
         int ret = write(fd, g_text + wrote, (size_t)(g_length - wrote));
         if (ret <= 0) {
             close(fd);
-            set_status(txr_tr("写入失败", "Write failed"));
+            set_status(txr_tr("texter.write_failed"));
             return false;
         }
         wrote += ret;
@@ -210,25 +209,25 @@ static bool save_to_path(const char *path)
     strncpy(g_file_path, path, sizeof(g_file_path) - 1);
     g_file_path[sizeof(g_file_path) - 1] = '\0';
     mark_dirty(false);
-    set_status(txr_tr("已保存", "Saved"));
+    set_status(txr_tr("texter.saved"));
     return true;
 }
 
 static bool load_from_path(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
-        set_status(txr_tr("打开路径为空", "Open path is empty"));
+        set_status(txr_tr("texter.open_path_is_empty"));
         return false;
     }
 
     if (xj380_ensure_file_access(path, XFA_READ) < 0)
     {
-        set_status(txr_tr("未获得读取权限，原文档已保留", "Read permission denied; the current document was kept"));
+        set_status(txr_tr("texter.read_permission_denied_the_current_document_was_kept"));
         return false;
     }
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        set_status(txr_tr("无法打开文件", "Cannot open file"));
+        set_status(txr_tr("texter.cannot_open_file"));
         return false;
     }
 
@@ -249,7 +248,7 @@ static bool load_from_path(const char *path)
         int got = read(fd, g_text + total, (size_t)(g_capacity - total - 1));
         if (got < 0) {
             close(fd);
-            set_status(txr_tr("读取失败", "Read failed"));
+            set_status(txr_tr("texter.read_failed"));
             return false;
         }
         if (got == 0) break;
@@ -276,7 +275,7 @@ static bool load_from_path(const char *path)
     strncpy(g_file_path, path, sizeof(g_file_path) - 1);
     g_file_path[sizeof(g_file_path) - 1] = '\0';
     mark_dirty(false);
-    set_status(txr_tr("已打开文件", "File opened"));
+    set_status(txr_tr("texter.file_opened"));
     g_need_text_redraw = true;
     return true;
 }
@@ -287,11 +286,11 @@ static bool run_file_dialog(UINT64 mode, const char *title, char *path, int path
     memset(result, 0, sizeof(result));
     UINT64 ret = xapi_FileDialog(mode, (char *)title, path != NULL ? path : (char *)"", result, sizeof(result));
     if ((INT64)ret < 0) {
-        set_status(txr_tr("文件对话框调用失败", "File dialog failed"));
+        set_status(txr_tr("texter.file_dialog_failed"));
         return false;
     }
     if (result[0] == '\0') {
-        set_status(txr_tr("已取消", "Canceled"));
+        set_status(txr_tr("texter.canceled"));
         return false;
     }
 
@@ -308,7 +307,7 @@ static bool do_save(bool save_as)
         strncpy(path, g_file_path, sizeof(path) - 1);
     } else {
         strncpy(path, g_file_path[0] ? g_file_path : "/users", sizeof(path) - 1);
-        if (!run_file_dialog(XAPI_FILE_DIALOG_SAVE, txr_tr("另存为", "Save As"), path, sizeof(path))) return false;
+        if (!run_file_dialog(XAPI_FILE_DIALOG_SAVE, txr_tr("texter.save_as"), path, sizeof(path))) return false;
     }
     return save_to_path(path);
 }
@@ -318,7 +317,7 @@ static bool do_open()
     char path[TXR_MAX_PATH];
     strncpy(path, g_file_path[0] ? g_file_path : "/users", sizeof(path) - 1);
     path[sizeof(path) - 1] = '\0';
-    if (!run_file_dialog(XAPI_FILE_DIALOG_OPEN, txr_tr("打开文件", "Open File"), path, sizeof(path))) return false;
+    if (!run_file_dialog(XAPI_FILE_DIALOG_OPEN, txr_tr("texter.open_file"), path, sizeof(path))) return false;
     return load_from_path(path);
 }
 
@@ -326,7 +325,7 @@ static void do_new()
 {
     g_file_path[0] = '\0';
     clear_document();
-    set_status(txr_tr("新建文件", "New file"));
+    set_status(txr_tr("texter.new_file"));
 }
 
 static int visible_rows()
@@ -509,7 +508,7 @@ static void draw_command_button(const TexterButton &button)
     xapi_DrawLine(g_handle, button.x, y, button.x, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xapi_DrawLine(g_handle, button.x + button.w, y, button.x + button.w, y + button.h, TXR_COLOR_BUTTON_BORDER);
     xtext_draw_mono_row(g_handle, button.x + 15, y, button.h,
-                    xj380_tr_lang(g_language, button.label_zh, button.label_en), TXR_COLOR_BUTTON_TEXT);
+                    txr_tr(button.label_key), TXR_COLOR_BUTTON_TEXT);
 }
 
 static UINT64 hit_command_button(int x, int y)
@@ -541,13 +540,13 @@ static void render_layout()
     xapi_DrawRect(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - 1, TXR_COLOR_STATUS, true);
     xapi_DrawLine(g_handle, 0, g_height - TXR_STATUS_H, g_width - 1, g_height - TXR_STATUS_H, TXR_COLOR_BORDER);
 
-    xapi_DrawMonoTextTop(g_handle, 20, 12, txr_tr("文本编辑器", "Text Editor"), TXR_COLOR_WHITE);
+    xapi_DrawMonoTextTop(g_handle, 20, 12, txr_tr("texter.text_editor"), TXR_COLOR_WHITE);
     xapi_DrawMonoTextTop(g_handle, 20, 34, g_file_path[0] ? g_file_path : (char *)txr_untitled_document(), 0xd8ecffff);
 
     for (int i = 0; i < txr_button_count(); ++i) {
         draw_command_button(g_buttons[i]);
     }
-    xapi_DrawMonoTextTop(g_handle, 350, command_top() + 13, txr_tr("UTF-8 纯文本", "UTF-8 Plain Text"), TXR_COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_handle, 350, command_top() + 13, txr_tr("texter.utf_8_plain_text"), TXR_COLOR_MUTED);
 
     g_need_layout_redraw = false;
     g_need_text_redraw = true;
@@ -659,13 +658,12 @@ static void render_status_bar()
     int cursor_line;
     int cursor_col;
     cursor_line_col(g_cursor, &cursor_line, &cursor_col);
-    snprintf(info, sizeof(info), txr_tr("%s | 行 %d，列 %d | %d 字节 | %s%s",
-                                       "%s | Line %d, Col %d | %d bytes | %s%s"),
+    snprintf(info, sizeof(info), txr_tr("texter.s_line_d_col_d_d_bytes_s_s"),
              g_file_path[0] ? g_file_path : txr_untitled(),
              cursor_line + 1,
              cursor_col + 1,
              g_length,
-             g_dirty ? txr_tr("未保存 | ", "Unsaved | ") : "",
+             g_dirty ? txr_tr("texter.unsaved") : "",
              g_status);
     xapi_DrawMonoTextTop(g_handle, 14, g_height - 22, info, TXR_COLOR_MUTED);
     g_need_status_redraw = false;
@@ -1004,7 +1002,7 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
     (void)envp;
 
     g_language = xj380_read_language();
-    set_status(txr_tr("就绪", "Ready"));
+    set_status(txr_tr("texter.ready"));
     if (!ensure_capacity(TXR_GROW_STEP)) return -1;
     clear_document();
 
@@ -1016,7 +1014,7 @@ static int texter_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     g_language = xj380_read_language();
-    window.title = txr_tr("文本编辑器", "Text Editor");
+    window.title = txr_tr("texter.text_editor");
     window.width = TXR_X;
     window.height = TXR_Y;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

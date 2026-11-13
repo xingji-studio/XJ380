@@ -2,6 +2,7 @@
 #include <unordered_set>
 #include "../graphics/window/paint.cpp"
 #include "../graphics/components/button.cpp"
+#include "../graphics/components/dropdown.cpp"
 #include "../graphics/components/scroll_bar.cpp"
 #include "../graphics/components/text_input_box.cpp"
 #include "../graphics/window/paint_controls.cpp"
@@ -21,6 +22,7 @@ static std::unordered_set<void *> allocations;
 static bool fail_allocation;
 static bool require_private_draw;
 static unsigned refreshes, messages, decodes;
+static uint64_t last_control, last_value;
 static SHEET source{};
 static WINDOWLS window{};
 static constexpr uint64_t window_id = 0xffff800001234000ULL;
@@ -56,7 +58,21 @@ int getBY(SHEET_INFO *, SHEET *s) { return s->by; }
 SHEET *found_sheet_byid(SHEET_INFO *, SHEET *s) { return s; }
 WINDOWLS *sht_found_win(XWM_INFO *, SHEET_INFO *, SHEET *s) { return s == &source ? &window : nullptr; }
 void refresh_part_sheet(SHEET_INFO *, int,int,int,int) { assert(!spin_depth); ++refreshes; }
-void do_message(uint64_t type, uint64_t, uint64_t, MsgPrcor, tcb_t) { assert(type == MSG_CRL); ++messages; }
+void do_message(uint64_t type, uint64_t key, uint64_t value, MsgPrcor, tcb_t)
+{ assert(type == MSG_CRL); ++messages; last_control = key; last_value = value; }
+SHEET *allocate_sheet(uint32_t width, uint32_t height, uint32_t)
+{
+    auto *sheet = (SHEET *)test_callocate(1, sizeof(SHEET));
+    if (!sheet) return nullptr;
+    sheet->buffer = test_callocate(width * height, sizeof(SHEET_BUFFER));
+    if (!sheet->buffer) { test_free(sheet); return nullptr; }
+    sheet->width = width; sheet->height = height;
+    return sheet;
+}
+void publish_sheet(SHEET_INFO *, SHEET *sheet, uint32_t x, uint32_t y, int16_t, SHEET **out)
+{ assert(!spin_depth); sheet->bx = x; sheet->by = y; *out = sheet; }
+void delete_sheet(SHEET_INFO *, SHEET *sheet)
+{ assert(!spin_depth); test_free(sheet->buffer); test_free(sheet); }
 uint64_t calc_ttf_length(char *text, int) { assert(!spin_depth); return std::strlen(text) * 6; }
 void draw_rect(SHEET_INFO *, SHEET *s, int x1,int y1,int x2,int y2,const SHEET_BUFFER &color)
 {
@@ -127,6 +143,7 @@ static void dirty(uint64_t token)
 
 int main()
 {
+    screen.scrx = 640; screen.scry = 480;
     source.width=344; source.height=287; source.buffer_generation=1;
     source.buffer=test_callocate(source.width*source.height,sizeof(SHEET_BUFFER));
     window.width=320; window.height=240; window.w_sheet=&source; window.w_task=&task;
@@ -195,6 +212,98 @@ int main()
     assert(finish(token,false)==0);
     token=begin(); dirty(token); assert(attach(token,nullptr,0)==0); assert(finish(token)==0);
     assert(!first_button && !first_scroll_bar && !first_text_input_box && !active_text_input_box);
+
+    XPaintControl dropdown{};
+    dropdown.key = 80; dropdown.type = XPAINT_DROPDOWN;
+    dropdown.x = 10; dropdown.y = 50; dropdown.width = 180;
+    dropdown.extent = 3; dropdown.value = 0;
+    std::strcpy(dropdown.text, "Chinese\nEnglish\nJapanese");
+    token = begin(); assert(attach(token, &dropdown, 1) == 0);
+    assert(!first_dropdown); assert(finish(token) == 0 && first_dropdown);
+    messages = 0;
+    assert(!dropdown_intercepts_input());
+    assert(process_dropdown_click_event(&source, 30, 80) && dropdown_popup);
+    assert(dropdown_intercepts_input());
+    assert(dropdown_popup->bx >= 0 && dropdown_popup->by >= 0);
+    // A normal repaint preserves the open popup and transfers its live node.
+    auto *popup = dropdown_popup;
+    token = begin(); assert(attach(token, &dropdown, 1) == 0); assert(finish(token) == 0);
+    assert(dropdown_popup == popup && active_dropdown == first_dropdown);
+    assert(dropdown_pointer(630, 470, 1, 0, 1));
+    assert(dropdown_intercepts_input());
+    assert(dropdown_pointer(630, 470, 0, 1, 0));
+    assert(!dropdown_intercepts_input());
+    assert(!dropdown_popup && last_control == 80 && last_value == 0 && messages == 1);
+    assert(!dropdown_pointer(630, 470, 0, 0, 0)); // Outside click has no later release leak.
+    assert(process_dropdown_click_event(&source, 30, 80) && dropdown_popup);
+    token = begin(); assert(attach(token, &dropdown, 1) == 0);
+    int px = dropdown_popup->bx + 30, py = dropdown_popup->by + 2 + DROPDOWN_ROW;
+    assert(dropdown_pointer(px, py, 1, 0, 1));
+    assert(dropdown_pointer(px, py, 0, 1, 0));
+    assert(!dropdown_popup && first_dropdown->selected == 1 && last_value == 1);
+    assert(finish(token) == -EAGAIN); // A prepared old selection cannot overwrite the native update.
+    dropdown.value = 1;
+    token = begin(); assert(attach(token, &dropdown, 1) == 0); assert(finish(token) == 0);
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(dropdown_key(MSG_KEYDOWN, KEY_END));
+    assert(dropdown_key(MSG_KEYUP, KEY_END));
+    assert(dropdown_key(MSG_KEYDOWN, KEY_ENTER));
+    assert(dropdown_key(MSG_KEYUP, KEY_ENTER));
+    assert(!dropdown_popup && last_value == 2 && first_dropdown->selected == 2);
+    dropdown.value = 2;
+    token = begin(); assert(attach(token, &dropdown, 1) == 0); assert(finish(token) == 0);
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(dropdown_key(MSG_KEYDOWN, KEY_ESC));
+    assert(dropdown_key(MSG_KEYDOWN, KEY_ESC)); // A held dismissal key cannot repeat into the parent.
+    assert(dropdown_key(MSG_KEYUP, KEY_ESC));
+    assert(!dropdown_popup && last_value == 2);
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(dropdown_key(MSG_KEYDOWN, KEY_HOME));
+    assert(dropdown_key(MSG_KEYUP, KEY_HOME));
+    assert(dropdown_key(MSG_KEYDOWN, '\n'));
+    assert(dropdown_key(MSG_KEYUP, '\n'));
+    assert(!dropdown_popup && last_value == 0 && first_dropdown->selected == 0);
+    dropdown.value = 0;
+    token = begin(); assert(attach(token, &dropdown, 1) == 0); assert(finish(token) == 0);
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(dropdown_key(MSG_KEYDOWN, '\t'));
+    assert(dropdown_key(MSG_KEYUP, '\t'));
+    assert(!dropdown_popup && last_value == 0);
+    assert(process_dropdown_click_event(&source, 30, 80));
+    SHEET other_window{};
+    dropdown_check_focus(&other_window);
+    assert(!dropdown_popup && !dropdown_intercepts_input() && last_value == 0);
+    // Invalid counts, unterminated payloads and blank labels fail atomically.
+    for (const char *invalid : {"Chinese\n", "Chinese\n\nJapanese", "Chinese"})
+    {
+        std::strcpy(dropdown.text, invalid);
+        token = begin(); assert(attach(token, &dropdown, 1) == -EINVAL); assert(finish(token, false) == 0);
+    }
+    std::memset(dropdown.text, 'x', sizeof(dropdown.text));
+    token = begin(); assert(attach(token, &dropdown, 1) == -EINVAL); assert(finish(token, false) == 0);
+    std::strcpy(dropdown.text, "Chinese\nEnglish\nJapanese");
+    assert(process_dropdown_click_event(&source, 30, 80));
+    token = begin(); assert(attach(token, nullptr, 0) == 0); assert(finish(token) == 0);
+    assert(!first_dropdown && !dropdown_popup && !active_dropdown);
+    dropdown.extent = 10; dropdown.value = 9;
+    std::strcpy(dropdown.text, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
+    token = begin(); assert(attach(token, &dropdown, 1) == 0); assert(finish(token) == 0);
+    fail_allocation = true;
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(!dropdown_popup && !active_dropdown && last_value == 9);
+    fail_allocation = false;
+    source.bx = 560; source.by = 200; screen.scry = 120;
+    assert(process_dropdown_click_event(&source, 30, 80));
+    assert(dropdown_popup && popup_rows < 10 && popup_first > 0);
+    assert(dropdown_popup->bx + dropdown_popup->width <= screen.scrx);
+    assert(dropdown_popup->by + dropdown_popup->height <= screen.scry);
+    assert(dropdown_scroll(0x7fffffff) && popup_first == 0);
+    assert(dropdown_scroll(-0x7fffffff) && popup_first == 10 - popup_rows);
+    window_paint_forget_window(&window);
+    assert(!dropdown_popup && !active_dropdown && !first_dropdown);
+    assert(!dropdown_intercepts_input());
+    source.bx = source.by = 0; screen.scry = 480;
+
     token=begin(); dirty(token); assert(attach(token,items,4)==0);
     {
         WindowPaintCall call(XAPI_DRAW_TEXT,token);

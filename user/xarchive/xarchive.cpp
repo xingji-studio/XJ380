@@ -59,9 +59,9 @@ static char g_edit[XAPI_TEXT_INPUT_BOX_BUFFER_SIZE];
 static const UINT32 BG = 0xf4f6f9ff, WHITE = 0xffffffff, LINE = 0xd5dce5ff;
 static const UINT32 TEXT = 0x202d40ff, MUTED = 0x63748aff, ACCENT = 0x225fa8ff, SELECTED = 0xdbeaffff;
 
-static char *tr(const char *zh, const char *en)
+static char *tr(const char *key, const char *fallback)
 {
-    return (char *)(g_language == XJ380_LANGUAGE_EN_US ? en : zh);
+    return (char *)xapi_Translate(g_language, key, fallback);
 }
 
 static void copy_text(char *out, size_t capacity, const char *source)
@@ -170,15 +170,15 @@ static unsigned saved_percentage(uint64_t size, uint64_t packed)
 static bool load_directory(const char *path)
 {
     char directory[XA_PATH_MAX];
-    if (strlen(path) >= sizeof(directory)) { status(tr("目录路径过长", "Directory path is too long")); return false; }
+    if (strlen(path) >= sizeof(directory)) { status(tr("xarchive.ui.directory_path_is_too_long", "目录路径过长")); return false; }
     copy_text(directory, sizeof(directory), path);
     if (xj380_ensure_file_access(directory, XFA_LIST | XFA_STAT) < 0)
     {
-        status(tr("未获得目录访问权限，原列表已保留", "Directory access denied; the current list was kept"));
+        status(tr("xarchive.ui.directory_access_denied_the_current_list_was_kept", "未获得目录访问权限，原列表已保留"));
         return false;
     }
     DIR *dir = opendir(directory);
-    if (dir == NULL) { status(tr("无法打开目录", "Cannot open directory")); return false; }
+    if (dir == NULL) { status(tr("xarchive.ui.cannot_open_directory", "无法打开目录")); return false; }
     copy_text(g_directory, sizeof(g_directory), directory);
     g_archive[0] = g_prefix[0] = '\0';
     free(g_entries);
@@ -203,10 +203,8 @@ static bool load_directory(const char *path)
     }
     closedir(dir);
     reset_list();
-    status(truncated ? tr("仅显示前 2048 项；可通过地址栏进入子目录",
-                          "Showing the first 2048 items; enter a subfolder in the address bar") :
-                       tr("选择文件或目录，然后创建 ZIP / TAR；按住 Ctrl 可多选",
-                          "Select files or folders to create ZIP / TAR; Ctrl-click to select multiple items"));
+    status(truncated ? tr("xarchive.ui.showing_the_first_2048_items_enter_a_subfolder_in_the_a", "仅显示前 2048 项；可通过地址栏进入子目录") :
+                       tr("xarchive.ui.select_files_or_folders_to_create_zip_tar_ctrl_click_to", "选择文件或目录，然后创建 ZIP / TAR；按住 Ctrl 可多选"));
     return true;
 }
 
@@ -245,22 +243,21 @@ static void archive_view()
         g_items[index].packed_size = add_size(g_items[index].packed_size, entry.packed_size);
     }
     reset_list();
-    status(tr("双击文件夹浏览；“解压全部”将完整归档保存到指定目录",
-              "Double-click folders to browse; Extract all saves the entire archive to a chosen directory"));
+    status(tr("xarchive.ui.double_click_folders_to_browse_extract_all_saves_the_en", "双击文件夹浏览；“解压全部”将完整归档保存到指定目录"));
 }
 
 static bool load_archive(const char *path)
 {
     char archive[XA_PATH_MAX];
-    if (strlen(path) >= sizeof(archive)) { status(tr("归档路径过长", "Archive path is too long")); return false; }
+    if (strlen(path) >= sizeof(archive)) { status(tr("xarchive.ui.archive_path_is_too_long", "归档路径过长")); return false; }
     copy_text(archive, sizeof(archive), path);
     if (xj380_ensure_file_access(archive, XFA_READ | XFA_STAT) < 0)
     {
-        status(tr("未获得归档读取权限，原列表已保留", "Archive read denied; the current list was kept"));
+        status(tr("xarchive.ui.archive_read_denied_the_current_list_was_kept", "未获得归档读取权限，原列表已保留"));
         return false;
     }
     XaEntry *entries = (XaEntry *)calloc(XA_MAX_ENTRIES, sizeof(XaEntry));
-    if (entries == NULL) { status(tr("内存不足", "Out of memory")); return false; }
+    if (entries == NULL) { status(tr("xarchive.ui.out_of_memory", "内存不足")); return false; }
     char error[256] = {};
     size_t count = 0;
     if (xa_list_archive(archive, entries, XA_MAX_ENTRIES, &count, error, sizeof(error)) != 0)
@@ -374,14 +371,14 @@ static const char *button_label(int action)
 {
     switch (action)
     {
-    case OPEN: return tr("打开归档", "Open");
-    case CREATE_ZIP: return tr("添加 ZIP", "Add ZIP");
-    case CREATE_TAR: return tr("添加 TAR", "Add TAR");
-    case EXTRACT: return tr("解压全部", "Extract all");
-    case TEST: return tr("校验", "Test");
-    case SELECT_ALL: return tr("全选", "Select all");
-    case REFRESH: return tr("刷新", "Refresh");
-    default: return tr("帮助", "Help");
+    case OPEN: return tr("xarchive.ui.open", "打开归档");
+    case CREATE_ZIP: return tr("xarchive.ui.add_zip", "添加 ZIP");
+    case CREATE_TAR: return tr("xarchive.ui.add_tar", "添加 TAR");
+    case EXTRACT: return tr("xarchive.ui.extract_all", "解压全部");
+    case TEST: return tr("xarchive.ui.test", "校验");
+    case SELECT_ALL: return tr("xarchive.ui.select_all", "全选");
+    case REFRESH: return tr("xarchive.ui.refresh", "刷新");
+    default: return tr("xarchive.ui.help", "帮助");
     }
 }
 
@@ -458,21 +455,17 @@ static void draw_modal()
     rect(x, y, x + width, y + modal_height(), WHITE);
     rect(x, y, x + width, y + 32, ACCENT);
     text(x + 16, y + 10, width - 32,
-         g_modal == MODAL_HELP ? tr("XArchive 使用帮助", "XArchive help") :
-         g_modal == MODAL_EXTRACT ? tr("解压到目录", "Extract to directory") : tr("转到位置", "Go to location"), WHITE);
+         g_modal == MODAL_HELP ? tr("xarchive.ui.xarchive_help", "XArchive 使用帮助") :
+         g_modal == MODAL_EXTRACT ? tr("xarchive.ui.extract_to_directory", "解压到目录") : tr("xarchive.ui.go_to_location", "转到位置"), WHITE);
     if (g_modal == MODAL_HELP)
     {
         const int row_height = modal_help_row_height();
         const char *lines[] = {
-            tr("选择文件 / 目录 → 添加 ZIP 或 TAR；Ctrl + 单击可多选",
-               "Select files / folders, then Add ZIP / TAR; Ctrl-click for multiple selection"),
-            tr("打开归档 → 双击目录浏览 → 解压全部 / 校验",
-               "Open an archive, browse folders, then Extract all / Test"),
+            tr("xarchive.ui.select_files_folders_then_add_zip_tar_ctrl_click_for_mu", "选择文件 / 目录 → 添加 ZIP 或 TAR；Ctrl + 单击可多选"),
+            tr("xarchive.ui.open_an_archive_browse_folders_then_extract_all_test", "打开归档 → 双击目录浏览 → 解压全部 / 校验"),
             "xarchive -c backup.zip PATH...  |  -x backup.zip -C /users/out",
-            tr("F1 帮助 · F5 刷新 · Enter 打开 · Backspace 上级 · Esc 关闭",
-               "F1 Help · F5 Refresh · Enter Open · Backspace Up · Esc Close"),
-            tr("ZIP 支持 Store / Deflate；TAR 打包；不覆盖现有文件",
-               "ZIP Store / Deflate; TAR packing; existing files are preserved")
+            tr("xarchive.ui.f1_help_f5_refresh_enter_open_backspace_up_esc_close", "F1 帮助 · F5 刷新 · Enter 打开 · Backspace 上级 · Esc 关闭"),
+            tr("xarchive.ui.zip_store_deflate_tar_packing_existing_files_are_preser", "ZIP 支持 Store / Deflate；TAR 打包；不覆盖现有文件")
         };
         for (int row = 0; row < 5; ++row)
             text(x + 16, xtext_reference_y(y + 42 + row * row_height, row_height, XTEXT_FONT_UI, 10),
@@ -481,26 +474,24 @@ static void draw_modal()
     else
     {
         text(x + 16, y + 50, width - 32, g_modal == MODAL_EXTRACT ?
-             tr("输入目标目录；缺少的目录会自动创建，已有文件不覆盖。",
-                "Enter a destination; missing folders are created, existing files are preserved.") :
-             tr("输入文件夹路径或 ZIP / TAR 归档路径。", "Enter a folder path or a ZIP / TAR archive path."), MUTED);
-        text(x + 16, y + 119, width - 32, tr("单击输入框编辑，按 Enter 确定或 Esc 取消",
-                                           "Click the input to edit; Enter accepts and Esc cancels"), MUTED);
+             tr("xarchive.ui.enter_a_destination_missing_folders_are_created_existin", "输入目标目录；缺少的目录会自动创建，已有文件不覆盖。") :
+             tr("xarchive.ui.enter_a_folder_path_or_a_zip_tar_archive_path", "输入文件夹路径或 ZIP / TAR 归档路径。"), MUTED);
+        text(x + 16, y + 119, width - 32, tr("xarchive.ui.click_the_input_to_edit_enter_accepts_and_esc_cancels", "单击输入框编辑，按 Enter 确定或 Esc 取消"), MUTED);
         if (!g_input_box && width > 48 && y + 106 < g_height)
             g_input_box = xapi_PutTextInputBox(g_window, x + 16, y + 82, width - 32, g_edit);
     }
     const int buttons_top = y + modal_height() - 42;
     rect(x + width - 188, buttons_top, x + width - 104, buttons_top + 29, ACCENT);
-    xapi_DrawTextInRect(g_window, x + width - 188, buttons_top, 85, 30, (char *)tr("确定", "OK"), 10, WHITE);
+    xapi_DrawTextInRect(g_window, x + width - 188, buttons_top, 85, 30, (char *)tr("xarchive.ui.ok", "确定"), 10, WHITE);
     rect(x + width - 94, buttons_top, x + width - 16, buttons_top + 29, BG);
-    xapi_DrawTextInRect(g_window, x + width - 94, buttons_top, 79, 30, (char *)tr("取消", "Cancel"), 10, TEXT);
+    xapi_DrawTextInRect(g_window, x + width - 94, buttons_top, 79, 30, (char *)tr("xarchive.ui.cancel", "取消"), 10, TEXT);
 }
 
 static void redraw()
 {
     rect(0, 0, g_width - 1, g_height - 1, WHITE);
     rect(0, 0, g_width - 1, 104, BG);
-    text(16, 6, g_width - 32, tr("XArchive 压缩文件管理器  ·  ZIP / TAR", "XArchive archive manager  ·  ZIP / TAR"), MUTED);
+    text(16, 6, g_width - 32, tr("xarchive.ui.xarchive_archive_manager_zip_tar", "XArchive 压缩文件管理器  ·  ZIP / TAR"), MUTED);
     for (int i = 0; i < ACTION_COUNT; ++i) draw_button(i);
     rect(12, 112, 43, 140, BG);
     text(20, 119, 20, "^", ACCENT);
@@ -512,10 +503,10 @@ static void redraw()
     text(62, 120, g_width - 88, location);
     rect(0, 150, g_width - 1, 178, 0xeaf0f7ff);
     int size_x = g_width - 325, packed_x = g_width - 215, type_x = g_width - 105;
-    text(42, 158, size_x - 50, tr("名称", "Name"), MUTED);
-    text(size_x, 158, 102, tr("大小", "Size"), MUTED);
-    text(packed_x, 158, 102, tr("压缩后", "Packed"), MUTED);
-    text(type_x, 158, 95, tr("类型", "Type"), MUTED);
+    text(42, 158, size_x - 50, tr("xarchive.ui.name", "名称"), MUTED);
+    text(size_x, 158, 102, tr("xarchive.ui.size", "大小"), MUTED);
+    text(packed_x, 158, 102, tr("xarchive.ui.packed", "压缩后"), MUTED);
+    text(type_x, 158, 95, tr("xarchive.ui.type", "类型"), MUTED);
     for (int row = 0; row < visible_rows() && row + g_scroll < g_item_count; ++row)
     {
         int index = row + g_scroll, y = LIST_TOP + row * ROW_HEIGHT;
@@ -535,11 +526,11 @@ static void redraw()
         text(size_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, item.directory && !g_archive[0] ? "--" : size, MUTED);
         format_size(item.packed_size, size);
         text(packed_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, g_archive[0] ? size : "--", MUTED);
-        text(type_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 78, item.directory ? tr("文件夹", "Folder") :
-             item.archive ? tr("压缩包", "Archive") : tr("文件", "File"), MUTED);
+        text(type_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 78, item.directory ? tr("xarchive.ui.folder", "文件夹") :
+             item.archive ? tr("xarchive.ui.archive", "压缩包") : tr("xarchive.ui.file", "文件"), MUTED);
         if (index == g_focus) rect(8, y, g_width - 22, y + ROW_HEIGHT - 1, LINE, false);
     }
-    if (!g_item_count) text(42, LIST_TOP + 24, g_width - 64, tr("此目录为空", "This folder is empty"), MUTED);
+    if (!g_item_count) text(42, LIST_TOP + 24, g_width - 64, tr("xarchive.ui.this_folder_is_empty", "此目录为空"), MUTED);
     if (g_item_count > visible_rows())
     {
         int track = visible_rows() * ROW_HEIGHT;
@@ -562,12 +553,12 @@ static void redraw()
     char size[32];
     format_size(bytes, size);
     unsigned ratio = saved_percentage(bytes, packed);
-    snprintf(summary, sizeof(summary), tr("%d 项 · 已选 %d 项 · %s", "%d items · %d selected · %s"),
+    snprintf(summary, sizeof(summary), tr("xarchive.ui.items_selected", "%d 项 · 已选 %d 项 · %s"),
              g_item_count, selected_count(), size);
     if (g_archive[0])
     {
         size_t used = strlen(summary);
-        snprintf(summary + used, sizeof(summary) - used, tr(" · 节省 %u%%", " · %u%% saved"), ratio);
+        snprintf(summary + used, sizeof(summary) - used, tr("xarchive.ui.saved", " · 节省 %u%%"), ratio);
     }
     text(14, footer + 6, g_width - 28, summary);
     text(14, footer + 29, g_width - 28, g_status, MUTED);
@@ -588,8 +579,7 @@ static void open_modal(Modal modal, const char *initial = "")
 {
     if (strlen(initial) >= sizeof(g_edit))
     {
-        status(tr("输入框最多支持 255 字节路径，请使用命令行处理更长路径",
-                  "Use the command line for paths longer than the 255-byte dialog limit"));
+        status(tr("xarchive.ui.use_the_command_line_for_paths_longer_than_the_255_byte", "输入框最多支持 255 字节路径，请使用命令行处理更长路径"));
         return;
     }
     close_modal();
@@ -632,16 +622,16 @@ static void accept_modal()
     if (xj380_ensure_file_access(g_archive, XFA_READ) < 0 ||
         xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
     {
-        status(tr("未获得解压权限，操作已取消", "Extraction permission denied; operation cancelled"));
+        status(tr("xarchive.ui.extraction_permission_denied_operation_cancelled", "未获得解压权限，操作已取消"));
         return;
     }
-    begin_work(tr("正在解压归档，请稍候...", "Extracting archive, please wait..."));
+    begin_work(tr("xarchive.ui.extracting_archive_please_wait", "正在解压归档，请稍候..."));
     char error[256] = {};
     if (xa_extract_archive(g_archive, path, error, sizeof(error)) != 0) status(error);
     else
     {
         char message[XA_PATH_MAX + 96];
-        snprintf(message, sizeof(message), tr("解压完成：%s", "Extracted to: %s"), path);
+        snprintf(message, sizeof(message), tr("xarchive.ui.extracted_to", "解压完成：%s"), path);
         status(message);
     }
     discard_pending_input();
@@ -650,9 +640,9 @@ static void accept_modal()
 static void open_dialog()
 {
     char path[XA_PATH_MAX] = {};
-    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, tr("打开 ZIP / TAR 归档", "Open ZIP / TAR archive"),
+    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, tr("xarchive.ui.open_zip_tar_archive", "打开 ZIP / TAR 归档"),
                               g_archive[0] ? g_archive : g_directory, path, sizeof(path)) < 0)
-        status(tr("无法打开文件对话框", "Cannot open file dialog"));
+        status(tr("xarchive.ui.cannot_open_file_dialog", "无法打开文件对话框"));
     else if (path[0]) load_archive(path);
     discard_pending_input();
 }
@@ -667,13 +657,13 @@ static void create_archive(int format)
     char initial[XA_PATH_MAX], output[XA_PATH_MAX] = {};
     if (!join_path(initial, sizeof(initial), g_directory, format == XA_FORMAT_ZIP ? "archive.zip" : "archive.tar"))
     {
-        status(tr("输出路径过长", "Output path is too long"));
+        status(tr("xarchive.ui.output_path_is_too_long", "输出路径过长"));
         return;
     }
-    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_SAVE, tr("创建归档", "Create archive"), initial,
+    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_SAVE, tr("xarchive.ui.create_archive", "创建归档"), initial,
                               output, sizeof(output)) < 0)
     {
-        status(tr("无法打开保存对话框", "Cannot open save dialog"));
+        status(tr("xarchive.ui.cannot_open_save_dialog", "无法打开保存对话框"));
         return;
     }
     discard_pending_input();
@@ -681,25 +671,25 @@ static void create_archive(int format)
     size_t length = strlen(output);
     if (length < 4 || strcasecmp(output + length - 4, extension) != 0)
     {
-        if (length + 4 >= sizeof(output)) { status(tr("输出路径过长", "Output path is too long")); return; }
+        if (length + 4 >= sizeof(output)) { status(tr("xarchive.ui.output_path_is_too_long", "输出路径过长")); return; }
         memcpy(output + length, extension, 5);
     }
     if (xj380_ensure_file_access(output, XFA_WRITE | XFA_CREATE) < 0)
     {
-        status(tr("未获得归档保存权限，操作已取消", "Archive save denied; operation cancelled"));
+        status(tr("xarchive.ui.archive_save_denied_operation_cancelled", "未获得归档保存权限，操作已取消"));
         return;
     }
     for (size_t i = 0; i < count; ++i)
         if (xj380_ensure_file_access(paths[i], XFA_READ | XFA_STAT) < 0)
         {
-            status(tr("未获得源文件读取权限，操作已取消", "Source read denied; operation cancelled"));
+            status(tr("xarchive.ui.source_read_denied_operation_cancelled", "未获得源文件读取权限，操作已取消"));
             return;
         }
-    begin_work(tr("正在创建归档，请稍候...", "Creating archive, please wait..."));
+    begin_work(tr("xarchive.ui.creating_archive_please_wait", "正在创建归档，请稍候..."));
     char error[256] = {};
     if (xa_create_archive(output, format, paths, count, error, sizeof(error)) != 0) status(error);
     else if (load_archive(output))
-        status(tr("归档已创建；可以浏览、校验或解压", "Archive created; browse, test or extract its contents"));
+        status(tr("xarchive.ui.archive_created_browse_test_or_extract_its_contents", "归档已创建；可以浏览、校验或解压"));
     discard_pending_input();
 }
 
@@ -723,7 +713,7 @@ static void extract_dialog()
         int size = snprintf(candidate, sizeof(candidate), "%s_%u", destination, suffix);
         if (size < 0 || (size_t)size >= sizeof(candidate) || suffix > 9999)
         {
-            status(tr("无法生成解压目录", "Cannot choose an extraction directory"));
+            status(tr("xarchive.ui.cannot_choose_an_extraction_directory", "无法生成解压目录"));
             return;
         }
     }
@@ -741,11 +731,10 @@ static void action(int command)
     case EXTRACT: extract_dialog(); break;
     case TEST:
     {
-        begin_work(tr("正在校验归档，请稍候...", "Testing archive, please wait..."));
+        begin_work(tr("xarchive.ui.testing_archive_please_wait", "正在校验归档，请稍候..."));
         char error[256] = {};
         status(xa_test_archive(g_archive, error, sizeof(error)) == 0 ?
-               tr("校验通过；ZIP 文件内容与 CRC 一致，TAR 文件头和边界有效",
-                  "Test passed: ZIP contents and CRCs, or TAR headers and bounds, are valid") : error);
+               tr("xarchive.ui.test_passed_zip_contents_and_crcs_or_tar_headers_and_bo", "校验通过；ZIP 文件内容与 CRC 一致，TAR 文件头和边界有效") : error);
         discard_pending_input();
         break;
     }
@@ -775,7 +764,7 @@ static void activate(int index)
             size_t length = strlen(item.path);
             if (length + 1 >= sizeof(g_prefix))
             {
-                status(tr("归档目录路径过长", "Archive folder path is too long"));
+                status(tr("xarchive.ui.archive_folder_path_is_too_long", "归档目录路径过长"));
                 return;
             }
             copy_text(g_prefix, sizeof(g_prefix), item.path);
@@ -783,7 +772,7 @@ static void activate(int index)
             g_prefix[length] = '\0';
             archive_view();
         }
-        else status(tr("点击“解压全部”可将归档内容保存到目录", "Use Extract all to save the archive contents to a directory"));
+        else status(tr("xarchive.ui.use_extract_all_to_save_the_archive_contents_to_a_direc", "点击“解压全部”可将归档内容保存到目录"));
     }
     else if (item.directory) load_directory(item.path);
     else if (item.archive) load_archive(item.path);
@@ -936,9 +925,8 @@ static void process_events()
 
 static int graphical_main(const char *path)
 {
-    g_language = xj380_read_language();
     XWINDOW window = {};
-    window.title = tr("XArchive 压缩文件管理器", "XArchive archive manager");
+    window.title = tr("xarchive.ui.xarchive_archive_manager", "XArchive 压缩文件管理器");
     window.width = g_width;
     window.height = g_height;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -965,6 +953,8 @@ static int graphical_main(const char *path)
 extern "C" int main(int argc, char **argv, char **envp)
 {
     (void)envp;
+    g_language = xj380_read_language();
+    xa_set_language(g_language);
     if (argc > 1 && argv && argv[1])
     {
         if (!strcmp(argv[1], "--gui"))

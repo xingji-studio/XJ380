@@ -141,6 +141,29 @@ int main(int argc, char **argv)
             }
         }
     }
+    assert(files.size() >= 2);
+    assert(stbtt_InitFont(&font, files[0].data(), stbtt_GetFontOffsetForIndex(files[0].data(), 0)));
+    assert(stbtt_InitFont(&font_c, files[1].data(), stbtt_GetFontOffsetForIndex(files[1].data(), 0)));
+    XTextStyle mono = {XTEXT_FONT_MONO, 12, XTEXT_SIZE_NATIVE, XTEXT_ANCHOR_BASELINE, XTEXT_REFERENCE_AUTO, 0};
+    XTextStyle ui = mono; ui.font = XTEXT_FONT_UI;
+    for (const char *sample : {"é", "ß", "ç", "體", "灣", "ひ", "カ"})
+    {
+        Rune rune; int bytes = chartorune(&rune, sample);
+        assert(!stbtt_FindGlyphIndex(&font_c, rune) && stbtt_FindGlyphIndex(&font, rune));
+        auto metrics = measure(mono, sample);
+        assert(metrics.advance_x == metrics.ch_width * (rune >= 0x2e80 ? 2 : 1));
+        Canvas fallback, reference;
+        draw(fallback, mono, sample, 100, 100);
+        draw(reference, ui, sample, 100, 100);
+        assert(!std::memcmp(fallback.pixels.data(), reference.pixels.data(),
+                            fallback.pixels.size() * sizeof(SHEET_BUFFER)));
+        std::string pair = std::string(sample) + "A";
+        XTextMetrics caret;
+        assert(ttf_text_position(&mono, pair.c_str(), bytes, &caret));
+        assert(caret.advance_x == metrics.advance_x);
+        assert(ttf_text_position(&mono, pair.c_str(), pair.size(), &caret));
+        assert(caret.advance_x == measure(mono, pair.c_str()).advance_x);
+    }
     XTextStyle bad = {0, 0, 0, 0, 0, 0}; XTextMetrics result;
     assert(!ttf_text_metrics(&bad, "bad", &result));
     std::printf("TEXT_LAYOUT PASS %u real-font configurations; anchors, coverage, clip, advances, long UTF8\n", cases);

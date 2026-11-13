@@ -1,3 +1,5 @@
+#include <user/i18n.h>
+#include <user/ui_language.h>
 /*
  *
  *      XJ380 Window Manager
@@ -1203,7 +1205,8 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
 
     SHEET *sheet = g_alt_tab.sheet;
     draw_rect(sht, sheet, 0, 0, (int)sheet->width - 1, (int)sheet->height - 1, {0x10, 0x1a, 0x2b, 0xd8});
-    text_draw_in_rect(sheet, "切换窗口", {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 0,
+    int language = ui_language_snapshot();
+    text_draw_in_rect(sheet, xj380_translate(language, "system_ui.switch_window", NULL), {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 0,
                       (int)sheet->width - ALT_TAB_MARGIN - 90, ALT_TAB_HEADER_HEIGHT, 12);
     char counter[32];
     snprintf(counter, sizeof(counter), "%d / %d", g_alt_tab.selected + 1, g_alt_tab.count);
@@ -1235,7 +1238,8 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
         alt_tab_draw_border(sht, sheet, item_x + 12, y + 12, item_x + ALT_TAB_ITEM_WIDTH - 12, y + 48,
                             {0x7c, 0x8a, 0x99, 0xff});
 
-        char *title = (win != NULL && win->title[0] != '\0') ? win->title : (char *)"窗口";
+        const char *title = (win != NULL && win->title[0] != '\0') ? win->title :
+                           xj380_translate(language, "system_ui.untitled_window", NULL);
         text_draw_in_rect(sheet, title, {0x11, 0x18, 0x27, 0xff}, item_x + 10, y + 54,
                           ALT_TAB_ITEM_WIDTH - 20, ALT_TAB_ITEM_HEIGHT - 58, 9);
     }

@@ -4,123 +4,122 @@
 # button|文字|值|按钮文字|action
 # input|文字|值|按钮文字|action
 # switch|文字|说明|状态值|action
+# dropdown|文字|@设置键|数值=文字;数值=文字|action（language 或 number）
 # divider；space|像素；dynamic|default_apps 或 network_status
 # 以 @ 开头的值先由 ctrlmenu 的动态值注册表解析；设置项未命中时从 /users/<用户名>/settings.json 读取同名键。
-# 可显示文字支持 中文^English 双语格式。
+# 可显示文字支持 tr:稳定标识，并兼容 中文^English 双语格式。
 
-page|system|系统^System
-h1|系统^System
-text|查看 XJ380、硬件和当前显示环境的基本信息。^View basic information about XJ380, hardware, and the current display environment.
-h2|系统信息^System Information
-value|产品^Product|XJ380 操作系统^XJ380 Operating System
-value|发行版本^Release Version|@os_version
-value|系统版本^System Version|@system_version
-value|内核版本^Kernel Version|@kernel_version
-h2|设备规格^Device Specifications
-value|处理器^Processor|@cpu
-value|CPU 核数^CPU Cores|@cpu_count
-value|运行时间^Uptime|@uptime
-value|运行内存^Memory|@memory
-value|系统类型^System Type|x64 操作系统，基于 x86_64 处理器^x64 operating system, based on x86_64 processors
-h3|显示^Display
-value|当前分辨率^Current Resolution|@resolution
-switch|显示硬件利用率^Show hardware usage|在桌面顶部显示 CPU、内存和网络状态。^Show CPU, memory, and network status in the desktop top bar.|@show_hardware_usage|toggle_hardware_usage
-switch|以 MB 显示内存^Show memory in MB|关闭时以 GB 显示^Shows GB when disabled|@memory_mb|toggle_memory_unit
+page|system|tr:ctrlmenu.config_system.system
+h1|tr:ctrlmenu.config_system.system
+text|tr:ctrlmenu.config_system.view_basic_information_about_xj380_hardware_and_the_current_displ
+h2|tr:ctrlmenu.config_system.system_information
+value|tr:ctrlmenu.config_system.product|tr:ctrlmenu.config_system.xj380_operating_system
+value|tr:ctrlmenu.config_system.release_version|@os_version
+value|tr:ctrlmenu.config_system.system_version|@system_version
+value|tr:ctrlmenu.config_system.kernel_version|@kernel_version
+h2|tr:ctrlmenu.config_system.device_specifications
+value|tr:ctrlmenu.config_system.processor|@cpu
+value|tr:ctrlmenu.config_system.cpu_cores|@cpu_count
+value|tr:ctrlmenu.config_system.uptime|@uptime
+value|tr:ctrlmenu.config_system.memory|@memory
+value|tr:ctrlmenu.config_system.system_type|tr:ctrlmenu.config_system.x64_operating_system_based_on_x86_64_processors
+h3|tr:ctrlmenu.config_system.display
+value|tr:ctrlmenu.config_system.current_resolution|@resolution
+switch|tr:ctrlmenu.config_system.show_hardware_usage|tr:ctrlmenu.config_system.show_cpu_memory_and_network_status_in_the_desktop_top_bar|@show_hardware_usage|toggle_hardware_usage
+switch|tr:ctrlmenu.config_system.show_memory_in_mb|tr:ctrlmenu.config_system.shows_gb_when_disabled|@memory_mb|toggle_memory_unit
 
-page|network|网络^Network
-h1|网络^Network
-text|查看 NetworkManager 当前导出的连接状态。^View the connection status currently exported by NetworkManager.
-h2|运行状态^Runtime Status
-value|状态文件^Status File|/run/NetworkManager/status
-value|当前 IP^Current IP|@network_address
-value|网关^Gateway|@network_gateway
-value|DNS^DNS|@network_dns
-button|网络模式^Network Mode|自动 (DHCP)^Automatic (DHCP)|切换^Use|network_dhcp
-input|静态 IP^Static IP|@network_address|编辑^Edit|network_address_input
-input|子网掩码^Netmask|@network_netmask|编辑^Edit|network_netmask_input
-input|网关^Gateway|@network_gateway|编辑^Edit|network_gateway_input
-input|DNS^DNS|@network_dns|编辑^Edit|network_dns_input
-button|应用静态配置^Apply static configuration||应用^Apply|network_static_apply
-button|重新连接^Reconnect|重新启动 DHCP^Restart DHCP|执行^Run|network_reconnect
+page|network|tr:ctrlmenu.config_network.network
+h1|tr:ctrlmenu.config_network.network
+text|tr:ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager
+h2|tr:ctrlmenu.config_network.runtime_status
+value|tr:ctrlmenu.config_network.status_file|/run/NetworkManager/status
+value|tr:ctrlmenu.config_network.current_ip|@network_address
+value|tr:ctrlmenu.config_network.gateway|@network_gateway
+value|tr:ctrlmenu.config_network.dns|@network_dns
+button|tr:ctrlmenu.config_network.network_mode|tr:ctrlmenu.config_network.automatic_dhcp|tr:ctrlmenu.config_network.use|network_dhcp
+input|tr:ctrlmenu.config_network.static_ip|@network_address|tr:ctrlmenu.config_network.edit|network_address_input
+input|tr:ctrlmenu.config_network.netmask|@network_netmask|tr:ctrlmenu.config_network.edit|network_netmask_input
+input|tr:ctrlmenu.config_network.gateway|@network_gateway|tr:ctrlmenu.config_network.edit|network_gateway_input
+input|tr:ctrlmenu.config_network.dns|@network_dns|tr:ctrlmenu.config_network.edit|network_dns_input
+button|tr:ctrlmenu.config_network.apply_static_configuration||tr:ctrlmenu.config_network.apply|network_static_apply
+button|tr:ctrlmenu.config_network.reconnect|tr:ctrlmenu.config_network.restart_dhcp|tr:ctrlmenu.config_network.run|network_reconnect
 dynamic|network_status
 
-page|appearance|外观^Appearance
-h1|外观^Appearance
-text|调整桌面和控制中心的显示方式。^Adjust how the desktop and Control Center are displayed.
-h2|主题^Theme
-switch|深色模式^Dark mode|仅保存偏好，暂不改变界面外观。^Saves this preference; appearance is unchanged for now.|@dark_mode|toggle_dark_mode
-h2|桌面背景^Desktop Background
-h3|壁纸文件^Wallpaper File
-input|文件路径^File Path|@background|更改^Change|edit_background
-text|输入系统内可读取的图片绝对路径，确认后桌面会使用新壁纸。^Enter an absolute path to a readable image. The desktop will use it after confirmation.
-h2|控制中心和登录背景^Control Center and Login Background
-h3|背景文件^Background File
-input|文件路径^File Path|@ctrlmenu_background|更改^Change|edit_ctrlmenu_background
-button|默认壁纸 1^Wallpaper 1||选择^Use|ctrl_wallpaper_1
-button|默认壁纸 2^Wallpaper 2||选择^Use|ctrl_wallpaper_2
-button|恢复默认^Restore default||恢复^Restore|ctrl_wallpaper_default
-text|输入系统内可读取的图片绝对路径，确认后控制中心和登录界面会使用新背景。^Enter an absolute path to a readable image. The Control Center and login screen will use it after confirmation.
+page|appearance|tr:ctrlmenu.config_appearance.appearance
+h1|tr:ctrlmenu.config_appearance.appearance
+text|tr:ctrlmenu.config_appearance.adjust_how_the_desktop_and_control_center_are_displayed
+h2|tr:ctrlmenu.config_appearance.theme
+switch|tr:ctrlmenu.config_appearance.dark_mode|tr:ctrlmenu.config_appearance.saves_this_preference_appearance_is_unchanged_for_now|@dark_mode|toggle_dark_mode
+h2|tr:ctrlmenu.config_appearance.desktop_background
+h3|tr:ctrlmenu.config_appearance.wallpaper_file
+input|tr:ctrlmenu.config_appearance.file_path|@background|tr:ctrlmenu.config_appearance.change|edit_background
+text|tr:ctrlmenu.config_appearance.enter_an_absolute_path_to_a_readable_image_the_desktop_will_use_i
+h2|tr:ctrlmenu.config_appearance.control_center_and_login_background
+h3|tr:ctrlmenu.config_appearance.background_file
+input|tr:ctrlmenu.config_appearance.file_path|@ctrlmenu_background|tr:ctrlmenu.config_appearance.change|edit_ctrlmenu_background
+button|tr:ctrlmenu.config_appearance.wallpaper_1||tr:ctrlmenu.config_appearance.use|ctrl_wallpaper_1
+button|tr:ctrlmenu.config_appearance.wallpaper_2||tr:ctrlmenu.config_appearance.use|ctrl_wallpaper_2
+button|tr:ctrlmenu.config_appearance.restore_default||tr:ctrlmenu.config_appearance.restore|ctrl_wallpaper_default
+text|tr:ctrlmenu.config_appearance.enter_an_absolute_path_to_a_readable_image_the_control_center_and
 
-page|apps|应用^Apps
-h1|应用^Apps
-text|为不同文件扩展名选择默认打开程序。^Choose default programs for file extensions.
-h2|默认应用^Default Apps
+page|apps|tr:ctrlmenu.config_apps.apps
+h1|tr:ctrlmenu.config_apps.apps
+text|tr:ctrlmenu.config_apps.choose_default_programs_for_file_extensions
+h2|tr:ctrlmenu.config_apps.default_apps
 dynamic|default_apps
 
-page|time|时间与位置^Time & Region
-h1|时间与位置^Time & Region
-text|查看当前时间并调整本地时区偏移。^View the current time and adjust the local time zone offset.
-h2|当前时间^Current Time
-value|本地时间^Local Time|@current_time
-h3|时区偏移^Time Zone Offset
-button|向东调整一小时^Move one hour east|@timezone|+1 小时^+1 Hour|timezone_plus
-button|向西调整一小时^Move one hour west|@timezone|-1 小时^-1 Hour|timezone_minus
-button|向东调整半小时^Move 30 minutes east|@timezone|+30 分钟^+30 Minutes|timezone_plus30
-button|向西调整半小时^Move 30 minutes west|@timezone|-30 分钟^-30 Minutes|timezone_minus30
+page|time|tr:ctrlmenu.config_time.time_region
+h1|tr:ctrlmenu.config_time.time_region
+text|tr:ctrlmenu.config_time.view_the_current_time_and_adjust_the_local_time_zone_offset
+h2|tr:ctrlmenu.config_time.current_time
+value|tr:ctrlmenu.config_time.local_time|@current_time
+h3|tr:ctrlmenu.config_time.time_zone_offset
+button|tr:ctrlmenu.config_time.move_one_hour_east|@timezone|tr:ctrlmenu.config_time.1_hour|timezone_plus
+button|tr:ctrlmenu.config_time.move_one_hour_west|@timezone|tr:ctrlmenu.config_time.1_hour_2|timezone_minus
+button|tr:ctrlmenu.config_time.move_30_minutes_east|@timezone|tr:ctrlmenu.config_time.30_minutes|timezone_plus30
+button|tr:ctrlmenu.config_time.move_30_minutes_west|@timezone|tr:ctrlmenu.config_time.30_minutes_2|timezone_minus30
 
-page|device|设备^Devices
-h1|设备^Devices
-text|管理输入设备及其他硬件相关选项。^Manage input devices and other hardware-related options.
-h2|鼠标^Mouse
-h3|滚轮^Scroll Wheel
-switch|全局滚轮反转^Reverse scrolling|反转所有应用和窗口中的鼠标滚轮方向。^Reverse mouse wheel direction in all apps and windows.|@wheel_reverse|toggle_wheel_reverse
-input|指针速度 (%)^Pointer speed (%)|@mouse_pointer_speed|应用^Apply|apply_mouse_pointer_speed
-input|双击最大间隔 (ms)^Double-click interval (ms)|@mouse_double_click|应用^Apply|apply_mouse_double_click
-text|默认 500 ms，范围 100–2000 ms。数值越大，两次点击允许的间隔越长。^Default: 500 ms. Range: 100–2000 ms. Larger values allow more time between clicks.
+page|device|tr:ctrlmenu.config_device.devices
+h1|tr:ctrlmenu.config_device.devices
+text|tr:ctrlmenu.config_device.manage_input_devices_and_other_hardware_related_options
+h2|tr:ctrlmenu.config_device.mouse
+h3|tr:ctrlmenu.config_device.scroll_wheel
+switch|tr:ctrlmenu.config_device.reverse_scrolling|tr:ctrlmenu.config_device.reverse_mouse_wheel_direction_in_all_apps_and_windows|@wheel_reverse|toggle_wheel_reverse
+input|tr:ctrlmenu.config_device.pointer_speed|@mouse_pointer_speed|tr:ctrlmenu.config_device.apply|apply_mouse_pointer_speed
+input|tr:ctrlmenu.config_device.double_click_interval_ms|@mouse_double_click|tr:ctrlmenu.config_device.apply|apply_mouse_double_click
+text|tr:ctrlmenu.config_device.default_500_ms_range_100_2000_ms_larger_values_allow_more_time_be
 divider
-h2|键盘^Keyboard
-button|布局^Layout|@keyboard_layout|切换^Switch|toggle_keyboard_layout
-input|重复率 (Hz)^Repeat rate (Hz)|@keyboard_repeat_rate|应用^Apply|apply_keyboard_repeat_rate
-input|重复延迟 (ms)^Repeat delay (ms)|@keyboard_repeat_delay|应用^Apply|apply_keyboard_repeat_delay
-input|长按判定时间 (ms)^Long-press time (ms)|@keyboard_long_press|应用^Apply|apply_keyboard_long_press
-text|默认使用美式键码表；布局和输入参数会保存到当前用户设置，并在下次登录时由内核恢复。^US key mapping is used by default. Layout and input values are saved for the current user and restored by the kernel at the next login.
+h2|tr:ctrlmenu.config_device.keyboard
+button|tr:ctrlmenu.config_device.layout|@keyboard_layout|tr:ctrlmenu.config_device.switch|toggle_keyboard_layout
+input|tr:ctrlmenu.config_device.repeat_rate_hz|@keyboard_repeat_rate|tr:ctrlmenu.config_device.apply|apply_keyboard_repeat_rate
+input|tr:ctrlmenu.config_device.repeat_delay_ms|@keyboard_repeat_delay|tr:ctrlmenu.config_device.apply|apply_keyboard_repeat_delay
+input|tr:ctrlmenu.config_device.long_press_time_ms|@keyboard_long_press|tr:ctrlmenu.config_device.apply|apply_keyboard_long_press
+text|tr:ctrlmenu.config_device.us_key_mapping_is_used_by_default_layout_and_input_values_are_sav
 
-page|language|语言^Language
-h1|语言^Language
-text|调整系统显示语言和当前输入法。^Choose the system display language and active input method.
-h2|显示语言^Display Language
-value|当前语言^Current Language|@language
-button|中文^Chinese|@language|设为中文^Use Chinese|language_zh
-button|English^English|@language|Use English^Use English|language_en
+page|language|tr:ctrlmenu.config_language.language
+h1|tr:ctrlmenu.config_language.language
+text|tr:ctrlmenu.config_language.choose_the_system_display_language_and_active_input_method
+h2|tr:ctrlmenu.config_language.display_language
+dropdown|tr:settings.language|@language|0=简体中文;1=English (United States);2=微软式中文;3=繁體中文（中國台灣）;4=日本語;5=Français;6=Deutsch|language
 divider
-h2|输入法^Input methods
-value|当前输入法^Active input method|@ime_active
-button|选择已安装的输入法^Select installed input method|@ime_active|下一个^Next|ime_next
-button|直接输入^Direct input||启用^Enable|ime_direct
-text|输入法偏好由各输入法自己的设置程序管理。^Manage input preferences in each input method's own settings app.
+h2|tr:ctrlmenu.config_language.input_methods
+value|tr:ctrlmenu.config_language.active_input_method|@ime_active
+button|tr:ctrlmenu.config_language.select_installed_input_method|@ime_active|tr:ctrlmenu.config_language.next|ime_next
+button|tr:ctrlmenu.config_language.direct_input||tr:ctrlmenu.config_language.enable|ime_direct
+text|tr:ctrlmenu.config_language.manage_input_preferences_in_each_input_method_s_own_settings_app
 
-page|user|用户^User
-h1|用户^User
-h2|当前账户^Current Account
-value|用户名^Username|@account_name
-value|账户类型^Account Type|@account_role
-h2|账户权限^Account Permissions
-value|读取文件^Read Files|@account_r
-value|写入文件^Write Files|@account_w
-value|更改设置^Change Settings|@account_cs
-value|访问其他目录^Visit Other Directories|@account_nv
-value|访问系统目录^Visit System Directories|@account_sv
-value|读取系统文件^Read System Files|@account_sr
-value|写入系统文件^Write System Files|@account_sw
-h2|账户安全^Account Security
-button|登录密码^Sign-in Password||修改密码^Change Password|change_password
+page|user|tr:ctrlmenu.config_user.user
+h1|tr:ctrlmenu.config_user.user
+h2|tr:ctrlmenu.config_user.current_account
+value|tr:ctrlmenu.config_user.username|@account_name
+value|tr:ctrlmenu.config_user.account_type|@account_role
+h2|tr:ctrlmenu.config_user.account_permissions
+value|tr:ctrlmenu.config_user.read_files|@account_r
+value|tr:ctrlmenu.config_user.write_files|@account_w
+value|tr:ctrlmenu.config_user.change_settings|@account_cs
+value|tr:ctrlmenu.config_user.visit_other_directories|@account_nv
+value|tr:ctrlmenu.config_user.visit_system_directories|@account_sv
+value|tr:ctrlmenu.config_user.read_system_files|@account_sr
+value|tr:ctrlmenu.config_user.write_system_files|@account_sw
+h2|tr:ctrlmenu.config_user.account_security
+button|tr:ctrlmenu.config_user.sign_in_password||tr:ctrlmenu.config_user.change_password|change_password

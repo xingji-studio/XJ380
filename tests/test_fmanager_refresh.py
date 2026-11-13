@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,6 +27,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         with tempfile.TemporaryDirectory(prefix="xj380-fmanager-test-") as directory:
             tmp = Path(directory)
+            prepare_i18n(tmp)
             for name in ("x3api.h", "krlibc.h", "xguiapi.h", "libsys.h", "user/settings.h",
                          "xj380_i18n.h", "xposix/stdlib.h"):
                 path = tmp / name
@@ -52,7 +54,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-Wno-write-strings", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                            "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
+                            "-include", str(tmp / "host_i18n.h"), "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
                             "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})

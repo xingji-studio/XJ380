@@ -88,7 +88,7 @@ int xapi_ImeSetContext(const XImeContext *);
             (tmp / "xj380_i18n.h").write_text(r'''
 #pragma once
 inline int xj380_read_language() { return 0; }
-inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cast<char *>(en); }
+inline const char *xj380_tr_key_lang(int, const char *, const char *fallback) { return fallback; }
 ''')
             self.compile_and_run(
                 tmp, "xphoton_app_harness",

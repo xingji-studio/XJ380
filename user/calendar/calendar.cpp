@@ -44,12 +44,16 @@ static const int BUTTONS[BUTTON_COUNT][2] = {
 static const UINT32 BLUE = 0x2868aaff;
 static const UINT32 TEXT = 0x26374aff;
 static const UINT32 GRID_LINE = 0xdce4efff;
-static const char *MONTH_NAMES[12] = {
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December"
+static const char *MONTH_FORMAT_KEYS[12] = {
+    "calendar.month_format_01", "calendar.month_format_02", "calendar.month_format_03",
+    "calendar.month_format_04", "calendar.month_format_05", "calendar.month_format_06",
+    "calendar.month_format_07", "calendar.month_format_08", "calendar.month_format_09",
+    "calendar.month_format_10", "calendar.month_format_11", "calendar.month_format_12"
 };
-static const char *WEEKDAYS_EN[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-static const char *WEEKDAYS_ZH[7] = {"日", "一", "二", "三", "四", "五", "六"};
+static const char *WEEKDAY_KEYS[7] = {
+    "calendar.weekday_sun", "calendar.weekday_mon", "calendar.weekday_tue", "calendar.weekday_wed",
+    "calendar.weekday_thu", "calendar.weekday_fri", "calendar.weekday_sat"
+};
 
 static HDLE g_window;
 static bool g_running = true;
@@ -60,9 +64,9 @@ static int g_today_year, g_today_month, g_today_day;
 static Message g_queue[QUEUE_SIZE];
 static unsigned g_read, g_write;
 
-static char *tr(const char *zh, const char *en)
+static char *tr(const char *key)
 {
-    return xj380_tr_lang(g_language, zh, en);
+    return (char *)xapi_Translate(g_language, key, NULL);
 }
 
 static bool leap_year(int year)
@@ -137,29 +141,26 @@ static void draw_calendar(void)
     char text[80];
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1, 0xf4f7fbff, true);
     xapi_DrawRect(g_window, 0, 0, WINDOW_WIDTH - 1, 91, BLUE, true);
-    xtext_draw_ui_row(g_window, 22, 0, HEADER_TITLE_HEIGHT, tr("日历", "Calendar"), 14, 0xffffffff);
-    snprintf(text, sizeof(text), tr("今天：%04d-%02d-%02d", "Today: %04d-%02d-%02d"),
+    xtext_draw_ui_row(g_window, 22, 0, HEADER_TITLE_HEIGHT, tr("calendar.calendar"), 14, 0xffffffff);
+    snprintf(text, sizeof(text), tr("calendar.today_04d_02d_02d"),
              g_today_year, g_today_month, g_today_day);
     xtext_draw_ui_row(g_window, 22, BUTTON_Y, BUTTON_HEIGHT, text, 10, 0xdceaffff);
 
-    if (g_language == XJ380_LANGUAGE_EN_US)
-        snprintf(text, sizeof(text), "%s %d", MONTH_NAMES[g_month - 1], g_year);
-    else
-        snprintf(text, sizeof(text), "%04d年%02d月", g_year, g_month);
+    snprintf(text, sizeof(text), tr(MONTH_FORMAT_KEYS[g_month - 1]), g_year);
     xapi_DrawTextInRect(g_window, BUTTONS[0][0], 0, BUTTONS[4][1] - BUTTONS[0][0], HEADER_TITLE_HEIGHT,
                         text, 17, 0xffffffff);
 
-    draw_button(0, tr("年−", "-Y"));
-    draw_button(1, tr("月−", "<"));
-    draw_button(2, tr("今天", "Today"));
-    draw_button(3, tr("月+", ">"));
-    draw_button(4, tr("年+", "+Y"));
+    draw_button(0, tr("calendar.previous_year"));
+    draw_button(1, tr("calendar.previous_month"));
+    draw_button(2, tr("calendar.today"));
+    draw_button(3, tr("calendar.next_month"));
+    draw_button(4, tr("calendar.next_year"));
 
     xapi_DrawRect(g_window, 18, 101, 602, GRID_PANEL_BOTTOM, 0xffffffff, true);
     xapi_DrawRect(g_window, 18, 101, 602, GRID_PANEL_BOTTOM, GRID_LINE, false);
     for (int column = 0; column < 7; column++)
     {
-        const char *label = g_language == XJ380_LANGUAGE_EN_US ? WEEKDAYS_EN[column] : WEEKDAYS_ZH[column];
+        const char *label = tr(WEEKDAY_KEYS[column]);
         xapi_DrawTextInRect(g_window, GRID_X + column * CELL_WIDTH, 101, CELL_WIDTH, GRID_Y - 101,
                             (char *)label, 10, (column == 0 || column == 6) ? 0xc55a5aff : 0x718096ff);
     }
@@ -190,11 +191,11 @@ static void draw_calendar(void)
         }
     }
 
-    snprintf(text, sizeof(text), tr("选中日期：%04d-%02d-%02d", "Selected: %04d-%02d-%02d"),
+    snprintf(text, sizeof(text), tr("calendar.selected_04d_02d_02d"),
              g_year, g_month, g_selected_day);
     xtext_draw_ui_row(g_window, 22, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM, text, 10, TEXT);
     xtext_draw_ui_row(g_window, 300, GRID_PANEL_BOTTOM, WINDOW_HEIGHT - GRID_PANEL_BOTTOM,
-                      tr("方向键切换月份/年份，Home 回到今天", "Arrows: change month/year; Home: today"),
+                      tr("calendar.arrows_change_month_year_home_today"),
                       9, 0x718096ff);
     xapi_RefreshWindow(g_window);
     g_dirty = false;
@@ -258,7 +259,7 @@ int main(int argc, char *argv[], char *envp[])
     g_month = g_today_month;
     g_selected_day = g_today_day;
 
-    XWINDOW window = {WINDOW_WIDTH, WINDOW_HEIGHT, tr("日历", "Calendar"), XWIN_NORMAL};
+    XWINDOW window = {WINDOW_WIDTH, WINDOW_HEIGHT, tr("calendar.calendar"), XWIN_NORMAL};
     xapi_CreateWindow(&g_window, &window);
     if (g_window == 0) return 1;
     SetMsgPrcor(g_window, receive_message);

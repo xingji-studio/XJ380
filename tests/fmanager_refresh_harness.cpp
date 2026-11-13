@@ -27,7 +27,7 @@ struct DirNode { char filename[256]; uint64_t length; uint8_t filetype; };
 enum { MSG_MOVE, MSG_RESIZE, MSG_ROLLER, MSG_LBUTTON, MSG_PASTE, MSG_EDIT, MSG_RBUTTON, MSG_CRL,
        MSG_SPCHAR, MSG_KEYDOWN, MSG_LBUTTON_PRESS, MSG_LBUTTONUP, XKEY_ENTER = 13, XKEY_F5 = 0x105 };
 constexpr int SYS_CLOCK_GETTIME = 1;
-constexpr int XJ380_LANGUAGE_ZH_CN = 0;
+
 constexpr int XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS = 500, XJ380_MOUSE_DOUBLE_CLICK_MIN_MS = 100,
               XJ380_MOUSE_DOUBLE_CLICK_MAX_MS = 1000;
 constexpr int XCLIP_EDIT_COPY = 1, XCLIP_EDIT_CUT = 2;
@@ -50,7 +50,7 @@ static int xj380_ensure_file_access(const char *, uint64_t)
     errno = EACCES;
     return -1;
 }
-static int cached_language;
+static int cached_language = 1;
 static UINT64 double_click_timeout;
 static bool g_inline_rename_active;
 static UINT64 g_inline_rename_box;
@@ -102,9 +102,9 @@ static UINT64 enter_syscall(UINT64 number, UINT64 path, UINT64 address, UINT64, 
     time[1] = now_ns % 1000000000;
     return 0;
 }
-static int xj380_read_language() { ++counts.reads; return 0; }
+static int xj380_read_language() { ++counts.reads; return 1; }
 static UINT64 xj380_read_setting_number(const char *, unsigned value) { ++counts.reads; return value; }
-static char *xj380_tr_lang(int, const char *, const char *en) { return (char *)en; }
+
 int xapi_GetPasteInfo(UINT64, XClipInfo *) { return -EBADF; }
 void xapi_FinishPaste(UINT64, UINT64) {}
 void fm_receive_paste(UINT64) {}

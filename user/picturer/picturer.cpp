@@ -58,9 +58,9 @@ static int g_last_click_x, g_last_click_y;
 static PicturerMessage g_messages[256];
 static unsigned g_message_read, g_message_write;
 
-static char *viewer_tr(const char *zh, const char *en)
+static char *viewer_tr(const char *key, const char *fallback)
 {
-    return xj380_tr_lang(g_language, zh, en);
+    return (char *)xj380_tr_key_lang(g_language, key, fallback);
 }
 
 static const char *path_name(const char *path)
@@ -105,11 +105,11 @@ static void layout_toolbar()
     g_slider_width = 0;
     int x = 10;
     bool wide = g_width >= 720;
-    add_button(CommandOpen, &x, wide ? 76 : 44, viewer_tr("打开", "Open"), true);
+    add_button(CommandOpen, &x, wide ? 76 : 44, viewer_tr("picturer.text.open", "打开"), true);
     add_button(CommandPrevious, &x, 32, "<", can_navigate(-1));
     add_button(CommandNext, &x, 32, ">", can_navigate(1));
     x += 6;
-    add_button(CommandFit, &x, wide ? 84 : 52, viewer_tr("适应窗口", "Fit"), g_image != NULL);
+    add_button(CommandFit, &x, wide ? 84 : 52, viewer_tr("picturer.text.fit", "适应窗口"), g_image != NULL);
     add_button(CommandActual, &x, 52, "100%", g_image != NULL);
     x += 6;
     add_button(CommandZoomOut, &x, 30, "-", g_image != NULL);
@@ -199,7 +199,7 @@ static void draw_toolbar()
     int info_width = (int)xapi_CalcTextWidth(info, 10);
     const int status_label_y = xtext_reference_y(status_y, g_height - status_y, XTEXT_FONT_UI, 10);
     if (g_width >= info_width + 20) draw_text(g_width - info_width - 10, status_label_y, info, 0xb6becaff);
-    const char *left = g_status[0] ? g_status : (g_path[0] ? path_name(g_path) : viewer_tr("就绪", "Ready"));
+    const char *left = g_status[0] ? g_status : (g_path[0] ? path_name(g_path) : viewer_tr("picturer.text.ready", "就绪"));
     // Clip long UTF-8 names on character boundaries before drawing the status.
     char label[PATH_CAPACITY];
     picturer_copy_path(label, sizeof(label), left);
@@ -252,17 +252,17 @@ static void redraw()
         else
         {
             xapi_DrawRect(g_window, 0, 0, g_width - 1, g_view.height - 1, 0x1c1e23ff, true);
-            set_status(viewer_tr("内存不足，无法绘制图片", "Not enough memory to draw the image"));
+            set_status(viewer_tr("picturer.text.not_enough_memory_to_draw_the_image", "内存不足，无法绘制图片"));
         }
         if (!g_image)
         {
             int middle = g_view.height / 2;
-            draw_centered_text(middle - 18, g_loading ? viewer_tr("正在加载图片...", "Loading image...") :
-                               g_path[0] ? viewer_tr("无法显示图片", "Image unavailable") :
-                                                     viewer_tr("打开图片，开始浏览", "Open an image to get started"),
+            draw_centered_text(middle - 18, g_loading ? viewer_tr("picturer.text.loading_image", "正在加载图片...") :
+                               g_path[0] ? viewer_tr("picturer.text.image_unavailable", "无法显示图片") :
+                                                     viewer_tr("picturer.text.open_an_image_to_get_started", "打开图片，开始浏览"),
                                0xeeeeeeff);
             draw_centered_text(middle + 14, g_loading ? path_name(g_path) : g_path[0] ? g_status :
-                               viewer_tr("点击打开或按 Ctrl+O", "Click Open or press Ctrl+O"), 0xaab4c3ff);
+                               viewer_tr("picturer.text.click_open_or_press_ctrl_o", "点击打开或按 Ctrl+O"), 0xaab4c3ff);
         }
         g_canvas_dirty = false;
     }
@@ -365,12 +365,12 @@ static void request_open(const char *path)
     }
     if (!copied)
     {
-        set_status(viewer_tr("路径过长或无效", "The path is too long or invalid"));
+        set_status(viewer_tr("picturer.text.the_path_is_too_long_or_invalid", "路径过长或无效"));
         return;
     }
     if (xj380_ensure_file_access(absolute, XFA_READ) < 0)
     {
-        set_status(viewer_tr("未获得读取权限，原图片已保留", "Read permission denied; the current image was kept"));
+        set_status(viewer_tr("picturer.text.read_permission_denied_the_current_image_was_kept", "未获得读取权限，原图片已保留"));
         return;
     }
     picturer_copy_path(g_path, sizeof(g_path), absolute);
@@ -392,9 +392,9 @@ static void load_requested_image()
         scan_directory();
     }
     char title[PATH_CAPACITY + 80];
-    snprintf(title, sizeof(title), "%s - %s", path_name(g_path), viewer_tr("图片查看器", "Image Viewer"));
+    snprintf(title, sizeof(title), "%s - %s", path_name(g_path), viewer_tr("picturer.text.image_viewer", "图片查看器"));
     xapi_SetWindowTitle(g_window, title);
-    set_status(viewer_tr("正在加载图片...", "Loading image..."));
+    set_status(viewer_tr("picturer.text.loading_image", "正在加载图片..."));
     g_loading = true;
     invalidate_view();
     redraw();
@@ -413,11 +413,11 @@ static void load_requested_image()
     }
     UINT32 width = 0, height = 0;
     if (!picturer_image_path(g_path))
-        set_status(viewer_tr("支持 PNG、JPEG 和 BMP 图片", "Supported images: PNG, JPEG and BMP"));
+        set_status(viewer_tr("picturer.text.supported_images_png_jpeg_and_bmp", "支持 PNG、JPEG 和 BMP 图片"));
     else if (file_size < 0)
-        set_status(viewer_tr("图片不存在或无法读取", "The image is missing or unreadable"));
+        set_status(viewer_tr("picturer.text.the_image_is_missing_or_unreadable", "图片不存在或无法读取"));
     else if (file_size == 0 || (UINT64)file_size > FILE_BYTE_LIMIT)
-        set_status(viewer_tr("图片文件为空或超过 64 MiB", "The image file is empty or exceeds 64 MiB"));
+        set_status(viewer_tr("picturer.text.the_image_file_is_empty_or_exceeds_64_mib", "图片文件为空或超过 64 MiB"));
     else
     {
         xapi_GetPicSize(&width, &height, g_path);
@@ -428,28 +428,27 @@ static void load_requested_image()
         // in addition to the application's cache and the compressed input.
         UINT64 required = bytes <= IMAGE_BYTE_LIMIT ? bytes * 3 + (UINT64)file_size + 16 * 1024 * 1024 : 0;
         if (!width || !height)
-            set_status(viewer_tr("图片损坏或格式不受支持", "The image is corrupt or unsupported"));
+            set_status(viewer_tr("picturer.text.the_image_is_corrupt_or_unsupported", "图片损坏或格式不受支持"));
         else if (width > 32768 || height > 32768 || bytes > IMAGE_BYTE_LIMIT)
-            set_status(viewer_tr("图片尺寸过大，解码缓存上限为 128 MiB", "Image too large: decoded cache limit is 128 MiB"));
+            set_status(viewer_tr("picturer.text.image_too_large_decoded_cache_limit_is_128_mib", "图片尺寸过大，解码缓存上限为 128 MiB"));
         else if (have_stats && required > stats.memory_free_bytes)
-            set_status(viewer_tr("可用内存不足，无法加载这张图片", "Not enough available memory to load this image"));
+            set_status(viewer_tr("picturer.text.not_enough_available_memory_to_load_this_image", "可用内存不足，无法加载这张图片"));
         else
         {
             g_image = (PicturerPixel *)malloc(bytes);
-            if (!g_image) set_status(viewer_tr("图片缓存分配失败", "Image cache allocation failed"));
+            if (!g_image) set_status(viewer_tr("picturer.text.image_cache_allocation_failed", "图片缓存分配失败"));
             else if (!xapi_LoadPicture((XCOLORA *)g_image, width, height, g_path))
             {
                 free(g_image);
                 g_image = NULL;
-                set_status(viewer_tr("图片解码失败", "Image decoding failed"));
+                set_status(viewer_tr("picturer.text.image_decoding_failed", "图片解码失败"));
             }
             else
             {
                 g_view.image_width = width;
                 g_view.image_height = height;
                 picturer_fit(g_view);
-                set_status(g_list_incomplete ? viewer_tr("目录列表不完整，仍可查看当前图片",
-                                                       "Folder list incomplete; image is available") : "");
+                set_status(g_list_incomplete ? viewer_tr("picturer.text.folder_list_incomplete_image_is_available", "目录列表不完整，仍可查看当前图片") : "");
             }
         }
     }
@@ -482,10 +481,10 @@ static void execute_command(PicturerCommand command)
     if (command == CommandOpen)
     {
         char result[PATH_CAPACITY] = {};
-        UINT64 ret = xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, viewer_tr("打开图片", "Open Image"),
+        UINT64 ret = xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, viewer_tr("picturer.text.open_image", "打开图片"),
                                      g_path[0] ? g_path : (char *)"/users", result, sizeof(result));
         g_ctrl = false;
-        if ((INT64)ret < 0) set_status(viewer_tr("打开文件对话框失败", "Could not open the file dialog"));
+        if ((INT64)ret < 0) set_status(viewer_tr("picturer.text.could_not_open_the_file_dialog", "打开文件对话框失败"));
         else if (result[0]) request_open(result);
     }
     else if (command == CommandPrevious || command == CommandNext)
@@ -498,7 +497,7 @@ static void execute_command(PicturerCommand command)
             if (picturer_join_path(path, sizeof(path), g_directory, g_files[next]))
             {
                 if (xj380_ensure_file_access(path, XFA_READ) < 0)
-                    set_status(viewer_tr("无法读取图片，原图片已保留", "Cannot read image; the current image was kept"));
+                    set_status(viewer_tr("picturer.text.cannot_read_image_the_current_image_was_kept", "无法读取图片，原图片已保留"));
                 else
                 {
                     g_file_index = next;
@@ -691,7 +690,7 @@ static int picturer_main_impl(int argc, char *argv[], char *envp[])
     if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
     g_double_click_ns = double_click_ms * 1000000ULL;
     XWINDOW window = {};
-    window.title = viewer_tr("图片查看器", "Image Viewer");
+    window.title = viewer_tr("picturer.text.image_viewer", "图片查看器");
     window.width = g_width;
     window.height = g_height;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

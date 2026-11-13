@@ -25,6 +25,7 @@
 #include <task/scheduler.h>
 #include <user/ctrlmenu.h>
 #include <user/user.h>
+#include <user/ui_language.h>
 #include <xapi_xml.h>
 #include <xapi_json.h>
 #include <clipboard.h>
@@ -32,6 +33,7 @@
 extern UserInfo *current_user;
 
 EXPORT_SYMBOL(screen_capture_begin);
+EXPORT_SYMBOL(ui_language_snapshot);
 EXPORT_SYMBOL(screen_capture_end);
 EXPORT_SYMBOL(screen_capture_register_mapping);
 EXPORT_SYMBOL(screen_capture_post_notice);

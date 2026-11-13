@@ -17,6 +17,12 @@ static char notice_text[1025];
 tcb_t get_current_task() { return current; }
 uint64_t get_cpu_num() { return MAX_CPU_NUM; }
 PROCESSOR_INFO *get_cpu(uint64_t index) { return &cpus[index]; }
+bool scheduler_task_referenced(tcb_t task)
+{
+    for (unsigned i = 0; i < MAX_CPU_NUM; ++i)
+        if (__atomic_load_n(&cpus[i].current_task, __ATOMIC_ACQUIRE) == task) return true;
+    return false;
+}
 void scheduler_yield() { assert(!test_spin_depth); std::this_thread::yield(); }
 int highlight_notice_post(uint32_t style, const char *text)
 {

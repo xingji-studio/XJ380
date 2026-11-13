@@ -26,6 +26,7 @@ class PaintControlsTests(unittest.TestCase):
             for name in ("xpaint.h", "ime_utf8.h", "xime.h", "xclipboard.h",
                          "graphics/window/paint.h", "graphics/window/paint_controls.h",
                          "graphics/components/button.h", "graphics/components/scroll_bar.h",
+                         "graphics/components/dropdown.h",
                          "graphics/components/text_input_box.h"):
                 stub(name, (ROOT / "include" / name).read_text())
             stub("base.h", r'''
@@ -42,6 +43,7 @@ using pcb_t = Process *;
 struct Task { pcb_t parent_group; int status; };
 using tcb_t = Task *;
 constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 0;
+constexpr int TopSheetType = 4;
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 constexpr SHEET_BUFFER WHITE={255,255,255,255}, BGRAY={128,128,128,255}, WIN_BLUE={0,80,220,255},
     BLACK={0,0,0,255}, SKY_BLUE={0,180,255,255};
@@ -57,7 +59,7 @@ struct WINDOW_HANDLE {
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;
 };
 struct XWM_INFO { WINDOWLS *start; };
-struct SHEET_INFO { SHEET *start; };
+struct SHEET_INFO { SHEET *start; unsigned scrx, scry; };
 extern XWM_INFO *xwmii;
 extern SHEET_INFO *sht_img;
 extern unsigned spin_depth;
@@ -83,6 +85,9 @@ bool text_measure(const char *, int, bool, XTextMetrics *);
 int text_prefix_advance(const char *, size_t, int, bool = false);
 bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);
 bool text_draw_centered(SHEET *, const char *, SHEET_BUFFER, int, int, int, int, int, bool = false);
+SHEET *allocate_sheet(uint32_t, uint32_t, uint32_t);
+void publish_sheet(SHEET_INFO *, SHEET *, uint32_t, uint32_t, int16_t, SHEET **);
+void delete_sheet(SHEET_INFO *, SHEET *);
 uint64_t calc_ttf_length(char *, int);
 void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *, SHEET_BUFFER, unsigned,unsigned,int,uint32_t *);
 bool LoadPicture(SHEET_BUFFER *, int,int,char *);
@@ -95,6 +100,7 @@ void resize_theme_width(SHEET_BUFFER *, SHEET_BUFFER *,uint32_t,uint32_t,uint32_
             keys = re.search(r"enum special_key_code\s*\{.*?\};",
                              (ROOT / "include/ps2/keyboard.h").read_text(), re.S).group(0)
             stub("proto.hpp", '#pragma once\n#include <base.h>\n' + keys)
+            stub("ps2/keyboard.h", '#pragma once\n#include <proto.hpp>\n')
             messages = "\n".join(re.findall(r"^#define\s+MSG_\w+\s+\d+.*$",
                                            (ROOT / "include/syscall/pxapi.h").read_text(), re.M))
             source = (ROOT / "graphics/window/paint.cpp").read_text()

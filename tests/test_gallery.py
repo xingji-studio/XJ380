@@ -97,8 +97,12 @@ INT64 xapi_RequestSpecialPermission(uint64_t);
 #pragma once
 #include "x3api.h"
 inline int xj380_read_language() { return 1; }
-inline char *xj380_tr_lang(int language, const char *zh, const char *en)
-{ return const_cast<char *>(language ? en : zh); }
+inline const char *xj380_tr_key_lang(int, const char *key, const char *fallback)
+{
+    if (!strcmp(key, "gallery.text.required_permission_was_not_granted"))
+        return "Required permission was not granted";
+    return fallback;
+}
 ''')
             self.compile_and_run(
                 directory, "gallery_app_harness",

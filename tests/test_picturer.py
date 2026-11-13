@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,7 @@ class PicturerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-picturer-app-") as directory:
             tmp = Path(directory)
             prepare_native_text_headers(tmp)
+            prepare_i18n(tmp)
             for name in ("1.png", "2.JPG", "10.jpg", "bad.jpg", "照片.png", "notes.txt"):
                 (tmp / name).write_bytes(b"mock image")
             (tmp / "sub.png").mkdir()
@@ -99,7 +101,8 @@ UINT64 xapi_FileDialog(UINT64, char *, char *, char *, UINT64);
 #define XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS 500
 #define XJ380_MOUSE_DOUBLE_CLICK_MIN_MS 100
 #define XJ380_MOUSE_DOUBLE_CLICK_MAX_MS 1000
-inline int xj380_read_language() { return 0; }
+#include "host_i18n.h"
+inline int xj380_read_language() { return 1; }
 inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cast<char *>(en); }
 inline UINT64 xj380_read_setting_number(const char *, UINT64 fallback) { return fallback; }
 ''')

@@ -25,6 +25,11 @@ try:
 except ModuleNotFoundError:
     from build_guard import require_unlocked
 
+try:
+    from tools.gen_i18n import translation_files
+except ModuleNotFoundError:
+    from gen_i18n import translation_files
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build.ninja"
@@ -403,6 +408,13 @@ class Ninja:
         self.line()
 
 
+NATIVE_I18N_SOURCES = {
+    "special/xinstaller.cpp", "graphics/permissions.cpp", "graphics/desktop.cpp",
+    "driver/ps2/mouse.cpp", "graphics/window/windowm.cpp",
+    "kernel/settings_change_notice.cpp", "kernel/screen_capture_notice.cpp",
+}
+
+
 def root_objects(
     n: Ninja,
     nasm_files: list[Path],
@@ -433,7 +445,10 @@ def root_objects(
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
         rule = "special_cxx" if src.relative_to(ROOT).parts[0] == "special" else "root_cxx"
         auth_flags = {"cpp_flags": "$CPP_FLAGS -I./OpenXJ380/include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
-        n.build(obj, rule, src, implicit=[settings, config], variables=auth_flags)
+        implicit = [settings, config]
+        if src.relative_to(ROOT).as_posix() in NATIVE_I18N_SOURCES:
+            implicit.append(Path("out/i18n/catalog.h"))
+        n.build(obj, rule, src, implicit=implicit, variables=auth_flags)
         objs.append(obj)
     return objs
 
@@ -457,6 +472,11 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
     # XAPI is split into common runtime objects plus two mutually exclusive
     # entry shims: start.cpp for GUI apps and constart.cpp for console apps.
     n.comment("XAPI RUNTIME - common runtime objects and GUI/console startup shims")
+    i18n_catalog = Path("out/i18n/catalog.h")
+    i18n_sources = translation_files(ROOT / "translations")
+    n.rule("i18n_catalog", "python3 tools/gen_i18n.py --out $out", log_desc("GEN", "language catalogs"), restat=True)
+    n.build(i18n_catalog, "i18n_catalog", "tools/gen_i18n.py", implicit=i18n_sources)
+    n.build("i18n", "phony", i18n_catalog)
     xapi_headers = headers("user/xapi/include")
     impl_includes = find_files("user/xapi", (".inc",))
     srcs = sorted(
@@ -473,6 +493,8 @@ def xapi(n: Ninja) -> tuple[list[Path], Path, Path, Path]:
         rule = "xapi_as" if src.suffix == ".S" else "xapi_cxx"
         media = src.name in ("xmp3.cpp", "xaudio_player.cpp", "audio_worker.S")
         extra = [Path("third_party/dr_mp3/dr_mp3.h")] if src.name == "xmp3.cpp" else []
+        if src.name == "xi18n.cpp":
+            extra.append(i18n_catalog)
         n.build(obj, rule, src, implicit=xapi_headers + impl_includes + extra)
         (media_objs if media else core_objs).append(obj)
     media_archive = Path("out/xapi/libxmedia.a")
@@ -1188,7 +1210,8 @@ def kmods(n: Ninja) -> list[Path]:
     graphics_objs: list[Path] = []
     for source in sorted(graphics_sources):
         obj = Path("out/kmod/graphics") / source.relative_to(ROOT).with_suffix(".o")
-        n.build(obj, "graphics_kmod_cxx", source)
+        implicit = [Path("out/i18n/catalog.h")] if source.relative_to(ROOT).as_posix() in NATIVE_I18N_SOURCES else []
+        n.build(obj, "graphics_kmod_cxx", source, implicit=implicit)
         graphics_objs.append(obj)
     graphics_font = Path("out/kmod/graphics/hankaku.o")
     n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
@@ -1224,7 +1247,8 @@ def stardust_example(
         app_obj,
         "stardust_cxx",
         base / f"{name}.cpp",
-        variables={"cflags": cxxflags},
+        implicit=headers("user/xapi/include") + [Path("frameworks/StardustUI/examples/i18n.hpp")],
+        variables={"cflags": cxxflags + " -DSTARDUSTUI_PRODUCT_I18N -Iuser/xapi/include"},
     )
     objs.append(app_obj)
     for item in framework_sources + ["src/platforms/xj380.cpp"]:
@@ -1543,7 +1567,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py"],
         use_default_order_only=False,
     )
@@ -1557,7 +1581,7 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
@@ -1607,8 +1631,10 @@ def main() -> None:
     rtld_module = importlib.util.module_from_spec(rtld_spec)
     rtld_spec.loader.exec_module(rtld_module)
     native_rtld_targets = rtld_module.emit(n, provider_base)
-    native_rtld_targets += rtld_module.emit_debug_demo(n)
-    native_rtld_targets += rtld_module.emit_xapi(n, provider_base, product=True)
+    native_rtld_targets += rtld_module.emit_debug_demo(n, dependencies=[Path("out/i18n/catalog.h")])
+    native_rtld_targets += rtld_module.emit_xapi(
+        n, provider_base, product=True, extra_sources=("xi18n", "xlanguage", "xdropdown"),
+        extra_dependencies=[Path("out/i18n/catalog.h")])
     epf_rtld_spec = importlib.util.spec_from_file_location("epf_rtld", ROOT / provider_base / "tools/epf_rtld.py")
     epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)
     epf_rtld_spec.loader.exec_module(epf_rtld_module)

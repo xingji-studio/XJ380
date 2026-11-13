@@ -1,5 +1,6 @@
 #include <graphics/sheet.h>
 #include <graphics/components/button.h>
+#include <graphics/components/dropdown.h>
 #include <proto.hpp>
 #include <ttf.h>
 #include <graphics/text_layout.h>
@@ -176,6 +177,7 @@ void set_switch_components(SHEET *sheet, int CRLid, int status)
 
 void process_click_event(SHEET *current_sht, int x, int y)
 {
+    if (process_dropdown_click_event(current_sht, x, y)) return;
     button_regt_p front_p = first_button;
     while (true)
     {

@@ -53,24 +53,10 @@ UINT64 ctrlmenu_control_id(UINT64 key)
 static const char *CTRLMENU_CONFIG_BACKGROUND = "/system/resources/image/background3.png";
 static const char *CTRLMENU_FALLBACK_BACKGROUND = "/system/resources/image/background3.png";
 
-static const char *wdaystr_table_zh[7] = {
-    "星期日",
-    "星期一",
-    "星期二",
-    "星期三",
-    "星期四",
-    "星期五",
-    "星期六",
-};
-
-static const char *wdaystr_table_en[7] = {
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
+static const char *wday_keys[7] = {
+    "ctrlmenu.weekday.sunday", "ctrlmenu.weekday.monday", "ctrlmenu.weekday.tuesday",
+    "ctrlmenu.weekday.wednesday", "ctrlmenu.weekday.thursday", "ctrlmenu.weekday.friday",
+    "ctrlmenu.weekday.saturday",
 };
 
 void init_ctrlmenu_background_cache();
@@ -100,11 +86,6 @@ static bool restore_background(int x1, int y1, int x2, int y2)
     }
     xapi_WriteBufferA(drawing_surface, x1, y1, width, height, pixels);
     return true;
-}
-
-static char *cm_tr(const char *zh_cn, const char *en_us)
-{
-    return xj380_tr_lang(g_ctrlmenu_language, zh_cn, en_us);
 }
 
 void init_ctrlmenu_background_cache()
@@ -183,8 +164,10 @@ struct CtrlmenuAppEntry
 {
     char   *title_zh;
     char   *title_en;
+    const char *title_key;
     char   *desc_zh;
     char   *desc_en;
+    const char *desc_key;
     char   *path;
     char   *icon;
     UINT32  categories;
@@ -195,59 +178,52 @@ struct CtrlmenuAppCategoryEntry
 {
     char  *title_zh;
     char  *title_en;
+    const char *title_key;
     UINT32 category;
 };
 
 static CtrlmenuAppEntry g_ctrlmenu_apps[] = {
-    {(char *)"文件管理器", (char *)"File Manager", (char *)"浏览磁盘、用户目录和系统文件",
-     (char *)"Browse disks, user folders and system files", (char *)"/apps/system/fmanager/fmanager.elf",
+    {(char *)"文件管理器", (char *)"File Manager", "ctrlmenu.showcase_title.file_manager", (char *)"浏览磁盘、用户目录和系统文件", (char *)"Browse disks, user folders and system files", "ctrlmenu.showcase_description.browse_disks_user_folders_and_system_files", (char *)"/apps/system/fmanager/fmanager.elf",
      (char *)"folder-open", CM_APP_FAVORITE | CM_APP_SYSTEM, 0},
-    {(char *)"终端", (char *)"Terminal", (char *)"打开原生命令行 Shell", (char *)"Open the native command shell",
+    {(char *)"终端", (char *)"Terminal", "ctrlmenu.showcase_title.terminal", (char *)"打开原生命令行 Shell", (char *)"Open the native command shell", "ctrlmenu.showcase_description.open_the_native_command_shell",
      (char *)"/apps/system/shell/shell.elf", (char *)"file-lines",
      CM_APP_FAVORITE | CM_APP_SYSTEM | CM_APP_DEV, 0},
-    {(char *)"任务管理器", (char *)"Task Manager", (char *)"查看进程、窗口和系统任务",
-     (char *)"View processes, windows and system tasks", (char *)"/apps/system/taskmgr/taskmgr.elf", (char *)"gear",
+    {(char *)"任务管理器", (char *)"Task Manager", "ctrlmenu.showcase_title.task_manager", (char *)"查看进程、窗口和系统任务", (char *)"View processes, windows and system tasks", "ctrlmenu.showcase_description.view_processes_windows_and_system_tasks", (char *)"/apps/system/taskmgr/taskmgr.elf", (char *)"gear",
      CM_APP_FAVORITE | CM_APP_SYSTEM, 0},
-    {(char *)"控制面板", (char *)"Control Panel", (char *)"账户、外观、网络、时间与设备",
-     (char *)"Accounts, appearance, network, time and devices", NULL, (char *)"gear",
+    {(char *)"控制面板", (char *)"Control Panel", "ctrlmenu.showcase_title.control_panel", (char *)"账户、外观、网络、时间与设备", (char *)"Accounts, appearance, network, time and devices", "ctrlmenu.showcase_description.accounts_appearance_network_time_and_devices", NULL, (char *)"gear",
      CM_APP_FAVORITE | CM_APP_SYSTEM, 1},
-    {(char *)"关于 XJ380", (char *)"About XJ380", (char *)"查看系统版本和版权信息",
-     (char *)"View system version and copyright", (char *)"/apps/system/xjver/xjver.elf", (char *)"user",
+    {(char *)"关于 XJ380", (char *)"About XJ380", "ctrlmenu.showcase_title.about_xj380", (char *)"查看系统版本和版权信息", (char *)"View system version and copyright", "ctrlmenu.showcase_description.view_system_version_and_copyright", (char *)"/apps/system/xjver/xjver.elf", (char *)"user",
      CM_APP_FAVORITE | CM_APP_SYSTEM, 0},
-    {(char *)"计算器", (char *)"Calculator", (char *)"基础计算工具", (char *)"Basic calculator",
+    {(char *)"计算器", (char *)"Calculator", "ctrlmenu.showcase_title.calculator", (char *)"基础计算工具", (char *)"Basic calculator", "ctrlmenu.showcase_description.basic_calculator",
      (char *)"/apps/builtin/calc/calc.elf", (char *)"file",
      CM_APP_FAVORITE, 0},
-    {(char *)"权限测试", (char *)"Permission Demo", (char *)"测试权限申请、拒绝与文件读写",
-     (char *)"Test permissions, consent and file access", (char *)"/apps/permission-demo/permission-demo.elf",
+    {(char *)"权限测试", (char *)"Permission Demo", "ctrlmenu.showcase_title.permission_demo", (char *)"测试权限申请、拒绝与文件读写", (char *)"Test permissions, consent and file access", "ctrlmenu.showcase_description.test_permissions_consent_and_file_access", (char *)"/apps/permission-demo/permission-demo.elf",
      (char *)"gear", CM_APP_DEV, 0},
-    {(char *)"文本编辑器", (char *)"Text Editor", (char *)"编辑文本和配置文件",
-     (char *)"Edit text and configuration files", (char *)"/apps/builtin/texter/texter.elf", (char *)"markdown",
+    {(char *)"文本编辑器", (char *)"Text Editor", "ctrlmenu.showcase_title.text_editor", (char *)"编辑文本和配置文件", (char *)"Edit text and configuration files", "ctrlmenu.showcase_description.edit_text_and_configuration_files", (char *)"/apps/builtin/texter/texter.elf", (char *)"markdown",
      CM_APP_FAVORITE | CM_APP_CREATE | CM_APP_DEV, 0},
-    {(char *)"图片查看器", (char *)"Image Viewer", (char *)"查看图片文件", (char *)"View image files",
+    {(char *)"图片查看器", (char *)"Image Viewer", "ctrlmenu.showcase_title.image_viewer", (char *)"查看图片文件", (char *)"View image files", "ctrlmenu.showcase_description.view_image_files",
      (char *)"/apps/builtin/picturer/picturer.elf", (char *)"file-image",
      CM_APP_CREATE | CM_APP_MEDIA, 0},
-    {(char *)"相册", (char *)"Gallery", (char *)"浏览、搜索和管理照片", (char *)"Browse, search and manage photos",
+    {(char *)"相册", (char *)"Gallery", "ctrlmenu.showcase_title.gallery", (char *)"浏览、搜索和管理照片", (char *)"Browse, search and manage photos", "ctrlmenu.showcase_description.browse_search_and_manage_photos",
      (char *)"/apps/builtin/gallery/gallery.elf", (char *)"file-image",
      CM_APP_CREATE | CM_APP_MEDIA, 0},
-    {(char *)"浏览器", (char *)"Browser", (char *)"浏览网页和 HTTP 内容",
-     (char *)"Browse web pages and HTTP content", (char *)"/apps/builtin/browser/browser.elf", (char *)"file",
+    {(char *)"浏览器", (char *)"Browser", "ctrlmenu.showcase_title.browser", (char *)"浏览网页和 HTTP 内容", (char *)"Browse web pages and HTTP content", "ctrlmenu.showcase_description.browse_web_pages_and_http_content", (char *)"/apps/builtin/browser/browser.elf", (char *)"file",
      CM_APP_NETWORK, 0},
-    {(char *)"Nut", (char *)"Nut", (char *)"脚本和自动化运行环境", (char *)"Script and automation runtime",
+    {(char *)"Nut", (char *)"Nut", "ctrlmenu.showcase_title.nut", (char *)"脚本和自动化运行环境", (char *)"Script and automation runtime", "ctrlmenu.showcase_description.script_and_automation_runtime",
      (char *)"/apps/builtin/nut/nut.elf", (char *)"file-lines",
      CM_APP_DEV, 0},
-    {(char *)"兼容终端", (char *)"Compat Terminal", (char *)"Linux 兼容层终端",
-     (char *)"Linux compatibility terminal", (char *)"/apps/busyterm/busyterm.elf", (char *)"file-lines",
+    {(char *)"兼容终端", (char *)"Compat Terminal", "ctrlmenu.showcase_title.compat_terminal", (char *)"Linux 兼容层终端", (char *)"Linux compatibility terminal", "ctrlmenu.showcase_description.linux_compatibility_terminal", (char *)"/apps/busyterm/busyterm.elf", (char *)"file-lines",
      CM_APP_DEV, 0},
 };
 
 static CtrlmenuAppCategoryEntry g_ctrlmenu_categories[] = {
-    {(char *)"全部", (char *)"All", 0},
-    {(char *)"常用", (char *)"Favorites", CM_APP_FAVORITE},
-    {(char *)"系统", (char *)"System", CM_APP_SYSTEM},
-    {(char *)"创作", (char *)"Create", CM_APP_CREATE},
-    {(char *)"网络", (char *)"Network", CM_APP_NETWORK},
-    {(char *)"开发", (char *)"Development", CM_APP_DEV},
-    {(char *)"媒体", (char *)"Media", CM_APP_MEDIA},
+    {(char *)"全部", (char *)"All", "ctrlmenu.category.all", 0},
+    {(char *)"常用", (char *)"Favorites", "ctrlmenu.category.favorites", CM_APP_FAVORITE},
+    {(char *)"系统", (char *)"System", "ctrlmenu.category.system", CM_APP_SYSTEM},
+    {(char *)"创作", (char *)"Create", "ctrlmenu.category.create", CM_APP_CREATE},
+    {(char *)"网络", (char *)"Network", "ctrlmenu.category.network", CM_APP_NETWORK},
+    {(char *)"开发", (char *)"Development", "ctrlmenu.category.development", CM_APP_DEV},
+    {(char *)"媒体", (char *)"Media", "ctrlmenu.category.media", CM_APP_MEDIA},
 };
 
 static int g_app_showcase_category = 0;
@@ -266,17 +242,17 @@ static int ctrlmenu_category_count()
 
 static char *ctrlmenu_app_title(const CtrlmenuAppEntry *app)
 {
-    return xj380_tr_lang(g_ctrlmenu_language, app->title_zh, app->title_en);
+    return (char *)xj380_tr_key_lang(g_ctrlmenu_language, app->title_key);
 }
 
 static char *ctrlmenu_app_desc(const CtrlmenuAppEntry *app)
 {
-    return xj380_tr_lang(g_ctrlmenu_language, app->desc_zh, app->desc_en);
+    return (char *)xj380_tr_key_lang(g_ctrlmenu_language, app->desc_key);
 }
 
 static char *ctrlmenu_category_title(const CtrlmenuAppCategoryEntry *category)
 {
-    return xj380_tr_lang(g_ctrlmenu_language, category->title_zh, category->title_en);
+    return (char *)xj380_tr_key_lang(g_ctrlmenu_language, category->title_key);
 }
 
 static bool ctrlmenu_point_in_rect(int x, int y, int x1, int y1, int x2, int y2)
@@ -431,15 +407,15 @@ void draw_background_time() { ctrlmenu_invalidate(CM_CLOCK); }
 
 static void paint_header()
 {
-    xtext_draw_ui_rect(drawing_surface, 30, 0, 226, 116, cm_tr("控制中心", "Control Center"),
+    xtext_draw_ui_rect(drawing_surface, 30, 0, 226, 116, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.control_center"),
                        40, 0xffffffff, XTEXT_ALIGN_LEFT, 16);
     xapi_DrawRect(drawing_surface, 0, 116, win_width - 1, 120, 0x00a2e8ff, true);
     if (cindex == 1) xapi_DrawRect(drawing_surface, 280, 60, 386, 120, 0x00a2e8ff, true);
     else if (cindex == 2) xapi_DrawRect(drawing_surface, 386, 60, 544, 120, 0x00a2e8ff, true);
     else xapi_DrawRect(drawing_surface, 544, 60, 670, 120, 0x00a2e8ff, true);
-    xapi_DrawTextInRect(drawing_surface, 280, 60, 106, 56, cm_tr("主页", "Home"), 16, 0xffffffff);
-    xapi_DrawTextInRect(drawing_surface, 386, 60, 158, 56, cm_tr("应用陈列柜", "Apps"), 16, 0xffffffff);
-    xapi_DrawTextInRect(drawing_surface, 544, 60, 126, 56, cm_tr("控制台", "Panel"), 16, 0xffffffff);
+    xapi_DrawTextInRect(drawing_surface, 280, 60, 106, 56, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.home"), 16, 0xffffffff);
+    xapi_DrawTextInRect(drawing_surface, 386, 60, 158, 56, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.apps"), 16, 0xffffffff);
+    xapi_DrawTextInRect(drawing_surface, 544, 60, 126, 56, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.panel"), 16, 0xffffffff);
 }
 
 static XTextRect ctrlmenu_clock_rect()
@@ -462,16 +438,9 @@ static void paint_clock()
 
     int wday_index = tm.tm_wday > 0 ? tm.tm_wday - 1 : 0;
     if (wday_index < 0 || wday_index > 6) wday_index = 0;
-    if (g_ctrlmenu_language == XJ380_LANGUAGE_EN_US)
-    {
-        sprintf(time_str_buffer, "%04d-%02u-%02u %s %02u:%02u", tm.tm_year, tm.tm_mon, tm.tm_mday,
-                wdaystr_table_en[wday_index], tm.tm_hour, tm.tm_min);
-    }
-    else
-    {
-        sprintf(time_str_buffer, "%d 年 %d 月 %d 日 %s %02u:%02u", tm.tm_year, tm.tm_mon, tm.tm_mday,
-                wdaystr_table_zh[wday_index], tm.tm_hour, tm.tm_min);
-    }
+    snprintf(time_str_buffer, sizeof(time_str_buffer), xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.clock.format"),
+             (int)tm.tm_year, (int)tm.tm_mon, (int)tm.tm_mday,
+             xj380_tr_key_lang(g_ctrlmenu_language, wday_keys[wday_index]), tm.tm_hour, tm.tm_min);
     XTextRect rectangle = ctrlmenu_clock_rect();
     if (rectangle.width < 200)
         snprintf(time_str_buffer, sizeof(time_str_buffer), "%02u:%02u", tm.tm_hour, tm.tm_min);
@@ -503,7 +472,7 @@ void draw_mainpage()
     ctrlmenu_draw_card(user_x1, user_y1, user_x2, user_y2, CTRLMENU_PANEL);
     ctrlmenu_draw_app_icon(user_x1 + 18, user_y1 + (user_y2 - user_y1 - 40) / 2, (char *)"user");
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), user_x1 + 76, user_y1 + 30, user_x2 - user_x1 - 92, 24,
-                       cm_tr("当前账户", "Current Account"), 11, CTRLMENU_TEXT_DIM);
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.current_account"), 11, CTRLMENU_TEXT_DIM);
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), user_x1 + 76, user_y1 + 54, user_x2 - user_x1 - 92, 36,
                        user_info.name, 18, CTRLMENU_WHITE, XTEXT_ALIGN_LEFT, 12);
 
@@ -513,17 +482,17 @@ void draw_mainpage()
     int system_y2 = 260;
     ctrlmenu_draw_card(system_x1, system_y1, system_x2, system_y2, CTRLMENU_PANEL);
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), system_x1 + 18, system_y1 + 12, system_x2 - system_x1 - 36, 32,
-                       cm_tr("XJ380 操作系统", "XJ380 Operating System"), 18, CTRLMENU_WHITE);
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.xj380_operating_system"), 18, CTRLMENU_WHITE);
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), system_x1 + 18, system_y1 + 44, system_x2 - system_x1 - 36, 32,
                        OS_VERSION, 11, CTRLMENU_TEXT_DIM);
     int status_width = (system_x2 - system_x1 - 36) / 2;
     ctrlmenu_draw_status_row(system_x1 + 18, system_y1 + 76, status_width, 32,
-                             cm_tr("系统版本", "System Version"), system_version);
+                             (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.system_version"), system_version);
     ctrlmenu_draw_status_row((system_x1 + system_x2) / 2, system_y1 + 76, status_width, 32,
-                             cm_tr("内核版本", "Kernel Version"), (char *)KN_VERSION);
+                             (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.kernel_version"), (char *)KN_VERSION);
 
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), 24, 272, (int)win_width - 48, 32,
-                       cm_tr("常用入口", "Quick Access"), 16, CTRLMENU_WHITE);
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.quick_access"), 16, CTRLMENU_WHITE);
     int home_apps[] = {0, 1, 2, 3, 4, 5};
     for (int i = 0; i < (int)(sizeof(home_apps) / sizeof(home_apps[0])); i++)
     {
@@ -539,29 +508,29 @@ void draw_mainpage()
     {
         ctrlmenu_draw_card(info_x1, info_y, info_x2, info_y + 86, CTRLMENU_PANEL);
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), info_x1 + 16, info_y + 6, info_x2 - info_x1 - 32, 32,
-                           cm_tr("系统状态", "System Status"), 16, CTRLMENU_WHITE);
+                           (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.system_status"), 16, CTRLMENU_WHITE);
         int slot_width = (info_x2 - info_x1 - 32) / 3;
         ctrlmenu_draw_status_row(info_x1 + 16, info_y + 44, slot_width, 30,
-                                 cm_tr("运行内存", "Memory"), memory_size);
+                                 (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.memory"), memory_size);
         ctrlmenu_draw_status_row(info_x1 + 16 + slot_width, info_y + 44, slot_width, 30,
-                                 cm_tr("分辨率", "Resolution"), resolution);
+                                 (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.resolution"), resolution);
         ctrlmenu_draw_status_row(info_x1 + 16 + slot_width * 2, info_y + 44, slot_width, 30,
-                                 cm_tr("当前时间", "Current Time"), datetime);
+                                 (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.current_time"), datetime);
     }
 
     XTextRect back = ctrlmenu_back_rect();
     xapi_DrawRect(ctrlmenu_draw_handle(), back.x, back.y, back.x + back.width - 1,
                    back.y + back.height - 1, 0x00a2e8ff, true);
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), back.x + 8, back.y, back.width - 16, back.height,
-                       cm_tr("→ 返回桌面", "-> Back to Desktop"), 16, 0xffffffff);
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.back_to_desktop"), 16, 0xffffffff);
 }
 
 void draw_app_showcase()
 {
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), 24, 132, 164, 44,
-                       cm_tr("应用陈列柜", "App Showcase"), 24, CTRLMENU_WHITE, XTEXT_ALIGN_LEFT, 16);
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.app_showcase"), 24, CTRLMENU_WHITE, XTEXT_ALIGN_LEFT, 16);
     xtext_draw_ui_wrapped_rect(ctrlmenu_draw_handle(), 24, 176, 164, 44,
-                               cm_tr("选择分类或直接启动应用", "Choose a category or launch an app directly"),
+                               (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.choose_a_category_or_launch_an_app_directly"),
                                11, CTRLMENU_TEXT_DIM, 9);
 
     int category_x1 = 24;
@@ -586,8 +555,7 @@ void draw_app_showcase()
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), panel_x1 + 16, panel_y1 + 8, panel_x2 - panel_x1 - 32, 36,
                   ctrlmenu_category_title(&g_ctrlmenu_categories[g_app_showcase_category]), 18, CTRLMENU_WHITE);
     xtext_draw_ui_rect(ctrlmenu_draw_handle(), panel_x1 + 16, panel_y1 + 44, panel_x2 - panel_x1 - 32, 28,
-                  cm_tr("点击卡片启动应用；控制面板会在当前控制中心内打开。",
-                        "Click a card to launch an app; Control Panel opens here."),
+                  (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.click_a_card_to_launch_an_app_control_panel_opens_here"),
                   11, CTRLMENU_TEXT_DIM);
 
     int visible_index = 0;
@@ -1158,7 +1126,7 @@ static bool cm_prepare_settings_write()
     make_settings_path(path, sizeof(path));
     if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0)
     {
-        xapi_SendAppMessage("设置 / Settings", "未获得设置权限，修改未保存 / Settings access denied; changes were not saved");
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.settings"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.settings_access_denied_changes_were_not_saved"));
         return false;
     }
     return cm_json_load();
@@ -1166,7 +1134,7 @@ static bool cm_prepare_settings_write()
 
 static void cm_settings_save_failed()
 {
-    xapi_SendAppMessage("设置 / Settings", "设置保存失败，原值已保留 / Save failed; the previous value was kept");
+    xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.settings"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.save_failed_the_previous_value_was_kept"));
 }
 
 static int cm_json_ensure_setting(const char *name)
@@ -1252,7 +1220,11 @@ static bool cm_json_set_number(const char *name, double value)
 
 bool change_settings_number(const char *name, int value)
 {
-    return cm_json_set_number(name, value);
+    if (!cm_json_set_number(name, value)) return false;
+    // Publish only after a successful authorized write; cancellation and failed
+    // saves must leave the trusted display-session preference unchanged.
+    if (!strcmp(name, "language")) xapi_FlushTime();
+    return true;
 }
 
 void change_setting_apps(int id)
@@ -1334,13 +1306,14 @@ void change_clock_hour_offset(int value)
 
 int read_settings_language()
 {
-    return xj380_normalize_language((int)cm_json_get_number("language", XJ380_LANGUAGE_ZH_CN));
+    double number = cm_json_get_number("language", XJ380_LANGUAGE_ZH_CN);
+    return xj380_language_from_number(&number);
 }
 
 void change_settings_language(int language)
 {
     int normalized = xj380_normalize_language(language);
-    if (!cm_json_set_number("language", normalized)) return;
+    if (!change_settings_number("language", normalized)) return;
     g_ctrlmenu_language = normalized;
     draw_background();
 }
@@ -1384,9 +1357,9 @@ static void paint_input_dialog()
     int x = (int)win_width / 2 - 300, y = (int)win_height / 2 - 50;
     xapi_DrawRect(drawing_surface, x, y, x + 600, y + 100, 0x007accff, true);
     xtext_draw_ui_rect(drawing_surface, x + 8, y, 584, 32,
-                       cm_tr("输入新的值：", "Enter a new value:"), 11, 0xffffffff);
-    ctrlmenu_control(XPAINT_BUTTON, 114514, x + 542, y + 68, cm_tr("取消", "Cancel"));
-    ctrlmenu_control(XPAINT_BUTTON, 114515, x + 484, y + 68, cm_tr("确定", "OK"));
+                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.enter_a_new_value"), 11, 0xffffffff);
+    ctrlmenu_control(XPAINT_BUTTON, 114514, x + 542, y + 68, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.cancel"));
+    ctrlmenu_control(XPAINT_BUTTON, 114515, x + 484, y + 68, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.ok"));
     XPaintControl *input = ctrlmenu_control(XPAINT_TEXT_INPUT, 1400000, x + 8, y + 38, charbox_buffer);
     if (input) { input->width = 584; input->flags = XPAINT_CONTROL_FOCUS; }
 }

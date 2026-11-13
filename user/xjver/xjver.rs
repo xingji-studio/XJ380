@@ -63,20 +63,20 @@ fn current_language() -> c_int {
     unsafe { LANGUAGE }
 }
 
-fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
-    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
+fn tr_cstr(key: &'static core::ffi::CStr) -> *mut c_char {
+    rust_i18n::tr_key_lang(current_language(), key).as_ptr() as *mut c_char
 }
 
 fn draw_header(handle: Hdl) {
     unsafe {
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, 72, COLOR_BLUE, true);
         xapi_DrawRect(handle, 0, 68, WINDOW_WIDTH - 1, 72, COLOR_BLUE_DARK, true);
-        xapi_DrawTextTop(handle, 24, 18, tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()), 24, 0xffffffff);
+        xapi_DrawTextTop(handle, 24, 18, tr_cstr(c"xjver.about_xj380"), 24, 0xffffffff);
         xapi_DrawTextTop(
             handle,
             26,
             50,
-            tr_cstr(c"XINGJI 桌面系统".as_ptr(), c"XINGJI Desktop System".as_ptr()),
+            tr_cstr(c"xjver.xingji_desktop_system"),
             11,
             0xeaf6ffff,
         );
@@ -151,15 +151,15 @@ fn draw_info(handle: Hdl) {
 
     // The localized label column has a measured width. A fixed x=252 made
     // English "System Type" touch the value even though the Chinese label fit.
-    let kernel_label = tr_cstr(c"内核版本".as_ptr(), c"Kernel".as_ptr());
-    let system_label = tr_cstr(c"系统类型".as_ptr(), c"System Type".as_ptr());
+    let kernel_label = tr_cstr(c"xjver.kernel");
+    let system_label = tr_cstr(c"xjver.system_type");
     let kernel_metrics = rust_text::metrics(0, 11, kernel_label);
     let system_metrics = rust_text::metrics(0, 11, system_label);
     let label_width = (kernel_metrics.ink_right - kernel_metrics.ink_left)
         .max(system_metrics.ink_right - system_metrics.ink_left);
     let value_x = 252.max(170 + label_width + 16);
 
-    let product_name = tr_cstr(c"XJ380 操作系统".as_ptr(), c"XJ380 Operating System".as_ptr());
+    let product_name = tr_cstr(c"xjver.xj380_operating_system");
     let mut product_size = 22;
     while product_size > 16 {
         let measured = rust_text::metrics(0, product_size, product_name);
@@ -186,7 +186,7 @@ fn draw_info(handle: Hdl) {
             handle,
             value_x,
             222,
-            tr_cstr(c"x64 操作系统，基于 x86_64 处理器".as_ptr(), c"x64 OS, x86_64 processor".as_ptr()),
+            tr_cstr(c"xjver.x64_os_x86_64_processor"),
             11,
             COLOR_TEXT,
         );
@@ -203,15 +203,12 @@ fn draw_info(handle: Hdl) {
             handle,
             30,
             272,
-            tr_cstr(
-                c"本产品按原样提供，适用于 XJ380 桌面环境。".as_ptr(),
-                c"Provided as-is for the XJ380 desktop environment.".as_ptr(),
-            ),
+            tr_cstr(c"xjver.provided_as_is_for_the_xj380_desktop_environment"),
             10,
             COLOR_MUTED,
         );
 
-        xapi_Button(handle, BUTTON_OK, 426, 312, tr_cstr(c"确定".as_ptr(), c"OK".as_ptr()));
+        xapi_Button(handle, BUTTON_OK, 426, 312, tr_cstr(c"xjver.ok"));
     }
 }
 
@@ -244,7 +241,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         let mut window = XWindow {
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,
-            title: tr_cstr(c"关于 XJ380".as_ptr(), c"About XJ380".as_ptr()),
+            title: tr_cstr(c"xjver.about_xj380"),
             sets: XWIN_NORMAL,
         };
 

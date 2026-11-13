@@ -34,6 +34,13 @@ class GenNinjaDependencyTests(unittest.TestCase):
         self.assertIn("depfile = $out.d\n", self.text)
         self.assertIn("deps = gcc\n", self.text)
 
+    def test_product_shared_xapi_exports_language_and_dropdown_helpers(self) -> None:
+        for name in ("xi18n", "xlanguage", "xdropdown"):
+            self.assertIn(f"build out/xapi-shared/{name}.cpp.o: xapi_shared_cxx user/xapi/{name}.cpp", self.text)
+        catalog = self.text.split("build out/i18n/catalog.h:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("user/xphoton/translations/zh_CN.json", catalog)
+        self.assertIn("user/browser/translations/en_US.json", catalog)
+
     def test_user_objects_use_compiler_depfiles(self) -> None:
         self.assertIn("rule user_cxx_custom\n", self.text)
         self.assertIn("rule user_cc_custom\n", self.text)
@@ -274,9 +281,9 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("draw_usage_bar", taskmgr)
         self.assertIn("COLOR_CPU_FILL", taskmgr)
         self.assertIn("COLOR_MEMORY_FILL", taskmgr)
-        self.assertIn('taskmgr_tr("现在", "Now")', taskmgr)
-        self.assertIn("Sorted by CPU usage descending.", taskmgr)
-        self.assertIn("Sorted by memory usage descending.", taskmgr)
+        self.assertIn('taskmgr_tr("taskmgr.now")', taskmgr)
+        self.assertIn('"taskmgr.sorted_by_cpu_usage_descending"', taskmgr)
+        self.assertIn('"taskmgr.sorted_by_memory_usage_descending"', taskmgr)
 
     def test_dock_displays_live_cpu_and_memory_percentages(self) -> None:
         dock = (ROOT / "user/dock/dock.cpp").read_text(encoding="utf-8")

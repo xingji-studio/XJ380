@@ -462,6 +462,11 @@ inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *na
 extern "C" {
 #endif
 INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count);
+// Fill a dropdown in a PaintControls layout. width/x/y/key are supplied by the
+// caller. Labels must be nonempty, single-line UTF-8 and fit together in 255 bytes.
+// Completion uses MSG_CONTROL: hData=key, lData=index; outside click/Escape
+// returns the previous index. Drawing/registration happens with the paint commit.
+INT64 xapi_SetDropDownItems(XPaintControl *control, const char *const *options, UINT32 count, INT32 selected);
 #ifdef __cplusplus
 }
 #endif

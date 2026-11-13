@@ -69,11 +69,6 @@ static Rect OOBE_SUBMIT_RECT = {224, 294, 151, 35};
 
 UINT32 g_message_color = RED;
 
-static char *login_tr(const char *zh_cn, const char *en_us)
-{
-    return xj380_tr_lang(g_language, zh_cn, en_us);
-}
-
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
     if (dst == NULL || dst_size == 0) return;
@@ -237,8 +232,8 @@ static int label_width(const char *text, UINT32 size)
 
 static void layout_login_form()
 {
-    const char *oobe_labels[] = {login_tr("用户名：", "Username:"), login_tr("密码：", "Password:"),
-                                 login_tr("确认密码：", "Confirm password:")};
+    const char *oobe_labels[] = {(char *)xj380_tr_key_lang(g_language, "login.ui.username"), (char *)xj380_tr_key_lang(g_language, "login.ui.password"),
+                                 (char *)xj380_tr_key_lang(g_language, "login.ui.confirm_password")};
     int oobe_label_width = 144;
     for (const char *label : oobe_labels)
     {
@@ -252,12 +247,12 @@ static void layout_login_form()
         rectangle.w = (available < 320 ? available : 320) + 1;
     }
     OOBE_SUBMIT_RECT.x = OOBE_INPUT_RECTS[0].x;
-    int submit_width = label_width(login_tr("创建账户", "Create Account"), 13) + 28;
+    int submit_width = label_width((char *)xj380_tr_key_lang(g_language, "login.ui.create_account"), 13) + 28;
     if (submit_width < 151) submit_width = 151;
     int submit_available = (int)g_width - OOBE_SUBMIT_RECT.x - 64;
     OOBE_SUBMIT_RECT.w = submit_width < submit_available ? submit_width : submit_available;
-    int login_label_width = label_width(login_tr("密码：", "Password:"), 16);
-    int user_label_width = label_width(login_tr("用户：", "User:"), 16);
+    int login_label_width = label_width((char *)xj380_tr_key_lang(g_language, "login.ui.password"), 16);
+    int user_label_width = label_width((char *)xj380_tr_key_lang(g_language, "login.ui.user"), 16);
     if (login_label_width < user_label_width) login_label_width = user_label_width;
     if (login_label_width < 48) login_label_width = 48;
     LOGIN_INPUT_RECT.x = 64 + login_label_width + 16;
@@ -331,16 +326,16 @@ static void draw_oobe()
     g_frame_drawn = true;
     draw_background();
     xtext_draw_ui_rect(g_handle, 64, 32, (int)g_width - 128, 64,
-                       login_tr("欢迎使用 XJ380", "Welcome to XJ380"), 36, WHITE, XTEXT_ALIGN_LEFT, 24);
+                       (char *)xj380_tr_key_lang(g_language, "login.ui.welcome_to_xj380"), 36, WHITE, XTEXT_ALIGN_LEFT, 24);
     xtext_draw_ui_rect(g_handle, 64, 96, (int)g_width - 128, 28,
-                       login_tr("创建第一个管理员账户", "Create the first administrator account"), 16, WHITE,
+                       (char *)xj380_tr_key_lang(g_language, "login.ui.create_the_first_administrator_account"), 16, WHITE,
                        XTEXT_ALIGN_LEFT, 12);
     xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[0].y, OOBE_INPUT_RECTS[0].x - 80,
-                       OOBE_INPUT_RECTS[0].h, login_tr("用户名：", "Username:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
+                       OOBE_INPUT_RECTS[0].h, (char *)xj380_tr_key_lang(g_language, "login.ui.username"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
     xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[1].y, OOBE_INPUT_RECTS[1].x - 80,
-                       OOBE_INPUT_RECTS[1].h, login_tr("密码：", "Password:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
+                       OOBE_INPUT_RECTS[1].h, (char *)xj380_tr_key_lang(g_language, "login.ui.password"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
     xtext_draw_ui_rect(g_handle, 64, OOBE_INPUT_RECTS[2].y, OOBE_INPUT_RECTS[2].x - 80,
-                       OOBE_INPUT_RECTS[2].h, login_tr("确认密码：", "Confirm password:"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
+                       OOBE_INPUT_RECTS[2].h, (char *)xj380_tr_key_lang(g_language, "login.ui.confirm_password"), 14, WHITE, XTEXT_ALIGN_LEFT, 10);
     capture_oobe_dynamic_regions();
 
     draw_input_box(OOBE_INPUT_RECTS[0], g_username, false, g_focus == 0);
@@ -351,12 +346,11 @@ static void draw_oobe()
                    OOBE_SUBMIT_RECT.x + OOBE_SUBMIT_RECT.w - 1,
                    OOBE_SUBMIT_RECT.y + OOBE_SUBMIT_RECT.h - 1, ACCENT, true);
     xtext_draw_ui_rect(g_handle, OOBE_SUBMIT_RECT.x, OOBE_SUBMIT_RECT.y,
-                       OOBE_SUBMIT_RECT.w, OOBE_SUBMIT_RECT.h, login_tr("创建账户", "Create Account"),
+                       OOBE_SUBMIT_RECT.w, OOBE_SUBMIT_RECT.h, (char *)xj380_tr_key_lang(g_language, "login.ui.create_account"),
                        13, WHITE, XTEXT_ALIGN_CENTER, 9);
     draw_message(OOBE_MESSAGE_RECT,
                   g_message[0] != '\0' ? g_message :
-                                          login_tr("按制表键切换输入框，按回车键创建账户。",
-                                                   "Press Tab to move between fields; Enter creates the account."),
+                                          (char *)xj380_tr_key_lang(g_language, "login.ui.press_tab_to_move_between_fields_enter_creates_the_account"),
                   g_message[0] != '\0' ? g_message_color : WHITE);
     xapi_RefreshWindow(g_handle);
 }
@@ -367,13 +361,13 @@ static void draw_login()
     draw_background();
     const char *name = g_user_count > 0 ? g_users[g_selected_user].name : "";
     xtext_draw_ui_rect(g_handle, 64, 32, (int)g_width - 128, 72,
-                       login_tr("登录", "Sign in"), 40, WHITE, XTEXT_ALIGN_LEFT, 24);
-    xtext_draw_ui_rect(g_handle, 64, 124, LOGIN_INPUT_RECT.x - 80, 29, login_tr("用户：", "User:"), 16, WHITE,
+                       (char *)xj380_tr_key_lang(g_language, "login.ui.sign_in"), 40, WHITE, XTEXT_ALIGN_LEFT, 24);
+    xtext_draw_ui_rect(g_handle, 64, 124, LOGIN_INPUT_RECT.x - 80, 29, (char *)xj380_tr_key_lang(g_language, "login.ui.user"), 16, WHITE,
                        XTEXT_ALIGN_LEFT, 12);
     xtext_draw_ui_rect(g_handle, LOGIN_INPUT_RECT.x, 124, (int)g_width - LOGIN_INPUT_RECT.x - 64, 29, name, 16, WHITE,
                        XTEXT_ALIGN_LEFT, 10);
     xtext_draw_ui_rect(g_handle, 64, LOGIN_INPUT_RECT.y, LOGIN_INPUT_RECT.x - 80, LOGIN_INPUT_RECT.h,
-                       login_tr("密码：", "Password:"), 16, WHITE, XTEXT_ALIGN_LEFT, 12);
+                       (char *)xj380_tr_key_lang(g_language, "login.ui.password"), 16, WHITE, XTEXT_ALIGN_LEFT, 12);
     capture_login_dynamic_regions();
 
     draw_input_box(LOGIN_INPUT_RECT, g_password, true, true);
@@ -400,8 +394,7 @@ static void redraw_oobe_dynamic()
     draw_input_box(OOBE_INPUT_RECTS[2], g_confirm, true, g_focus == 2);
     draw_message(OOBE_MESSAGE_RECT,
                   g_message[0] != '\0' ? g_message :
-                                          login_tr("按制表键切换输入框，按回车键创建账户。",
-                                                   "Press Tab to move between fields; Enter creates the account."),
+                                          (char *)xj380_tr_key_lang(g_language, "login.ui.press_tab_to_move_between_fields_enter_creates_the_account"),
                   g_message[0] != '\0' ? g_message_color : WHITE);
 
     for (const Rect &rectangle : OOBE_INPUT_RECTS) refresh_region(rectangle);
@@ -427,18 +420,18 @@ static void redraw_login_dynamic()
 
 static const char *error_message(INT64 ret, bool create)
 {
-    if (ret == -11) return login_tr("尝试过于频繁，请稍后重试。", "Too many attempts. Try again later.");
-    if (ret == -13) return login_tr("密码错误，请重试。", "Incorrect password. Try again.");
-    if (ret == -17) return login_tr("系统中已经存在账户。", "An account already exists on this system.");
+    if (ret == -11) return (char *)xj380_tr_key_lang(g_language, "login.ui.too_many_attempts_try_again_later");
+    if (ret == -13) return (char *)xj380_tr_key_lang(g_language, "login.ui.incorrect_password_try_again");
+    if (ret == -17) return (char *)xj380_tr_key_lang(g_language, "login.ui.an_account_already_exists_on_this_system");
     if (ret == -22)
     {
-        return create ? login_tr("用户名或密码不符合要求。", "The username or password is invalid.") :
-                        login_tr("请输入用户名和密码。", "Enter a username and password.");
+        return create ? (char *)xj380_tr_key_lang(g_language, "login.ui.the_username_or_password_is_invalid") :
+                        (char *)xj380_tr_key_lang(g_language, "login.ui.enter_a_username_and_password");
     }
-    if (ret == -2) return login_tr("没有找到这个用户。", "This user was not found.");
-    if (ret == -5) return login_tr("账户数据或安全随机源不可用，请检查系统。", "Account storage or secure randomness is unavailable.");
-    return create ? login_tr("创建账户失败。", "Failed to create the account.") :
-                    login_tr("登录失败。", "Sign-in failed.");
+    if (ret == -2) return (char *)xj380_tr_key_lang(g_language, "login.ui.this_user_was_not_found");
+    if (ret == -5) return (char *)xj380_tr_key_lang(g_language, "login.ui.account_storage_or_secure_randomness_is_unavailable");
+    return create ? (char *)xj380_tr_key_lang(g_language, "login.ui.failed_to_create_the_account") :
+                    (char *)xj380_tr_key_lang(g_language, "login.ui.sign_in_failed");
 }
 
 static bool submit_oobe()
@@ -448,25 +441,24 @@ static bool submit_oobe()
     if (!username_ok(g_username))
     {
         copy_cstr(g_message, sizeof(g_message),
-                  login_tr("用户名只能使用英文、数字、空格、下划线和短横线。",
-                           "Usernames can only use letters, numbers, spaces, underscores, and hyphens."));
+                  (char *)xj380_tr_key_lang(g_language, "login.ui.usernames_can_only_use_letters_numbers_spaces_underscores_and_hyp"));
         return false;
     }
     if (g_password[0] == '\0')
     {
-        copy_cstr(g_message, sizeof(g_message), login_tr("请输入密码。", "Enter a password."));
+        copy_cstr(g_message, sizeof(g_message), (char *)xj380_tr_key_lang(g_language, "login.ui.enter_a_password"));
         return false;
     }
     if (strcmp(g_password, g_confirm) != 0)
     {
-        copy_cstr(g_message, sizeof(g_message), login_tr("两次输入的密码不一致。", "The passwords do not match."));
+        copy_cstr(g_message, sizeof(g_message), (char *)xj380_tr_key_lang(g_language, "login.ui.the_passwords_do_not_match"));
         return false;
     }
 
     g_oobe_submitting = true;
 
     g_message_color = GREEN;
-    copy_cstr(g_message, sizeof(g_message), login_tr("正在创建账户...", "Creating account..."));
+    copy_cstr(g_message, sizeof(g_message), (char *)xj380_tr_key_lang(g_language, "login.ui.creating_account"));
     redraw_oobe_dynamic();
 
     INT64 ret = (INT64)xapi_UserCreateFirst(g_username, g_password);
@@ -482,7 +474,7 @@ static bool submit_login()
 {
     if (g_user_count == 0)
     {
-        copy_cstr(g_message, sizeof(g_message), login_tr("没有可登录的用户。", "No users are available to sign in."));
+        copy_cstr(g_message, sizeof(g_message), (char *)xj380_tr_key_lang(g_language, "login.ui.no_users_are_available_to_sign_in"));
         return false;
     }
     INT64 ret = (INT64)xapi_UserLogin(g_users[g_selected_user].name, g_password);
@@ -534,8 +526,7 @@ static void handle_oobe_key(UINT64 ch)
             else
             {
                 copy_cstr(g_message, sizeof(g_message),
-                          login_tr("用户名只能使用英文、数字、空格、下划线和短横线。",
-                                   "Usernames can only use letters, numbers, spaces, underscores, and hyphens."));
+                          (char *)xj380_tr_key_lang(g_language, "login.ui.usernames_can_only_use_letters_numbers_spaces_underscores_and_hyp"));
             }
         }
         else if (g_focus == 1) append_char(g_password, sizeof(g_password), (char)ch);
@@ -647,7 +638,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = login_tr("登录", "Sign in");
+    window.title = (char *)xj380_tr_key_lang(g_language, "login.ui.sign_in");
     window.sets = XWIN_LOGIN;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return 1;
@@ -660,8 +651,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     if (oobe < 0)
     {
         copy_cstr(g_message, sizeof(g_message),
-                  login_tr("无法读取或升级账户数据，请检查磁盘；不会重新创建账户。",
-                           "Cannot read or upgrade accounts. Check the disk; existing accounts are preserved."));
+                  (char *)xj380_tr_key_lang(g_language, "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_"));
     }
     if (g_oobe)
     {

@@ -133,9 +133,9 @@ class App {
     void                 layout();
     void                 rebuild_tiles();
     void                 rescan();
-    void                 set_status(const char *zh, const char *en);
-    void                 report(int result, const char *zh, const char *en);
-    const char          *tr(const char *zh, const char *en) const;
+    void                 set_status(const char *text);
+    void                 report(int result, const char *text);
+    const char          *tr(const char *key, const char *fallback) const;
     unsigned             selected_count() const;
     int                  selected_item() const;
     const PicturerPixel *display_pixels() const;

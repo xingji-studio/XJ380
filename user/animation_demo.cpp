@@ -1,3 +1,4 @@
+#include <xj380_i18n.h>
 #include <stdbool.h>
 #include <string.h>
 #include <xguiapi.h>
@@ -5,6 +6,12 @@
 
 namespace
 {
+static int g_language;
+static const char *tr(const char *key, const char *fallback)
+{
+    return xapi_Translate(g_language, key, fallback);
+}
+
 
 struct AnimationPair
 {
@@ -122,9 +129,9 @@ static void paint_values(int linear, int ease_out)
 static void paint_labels()
 {
     xapi_DrawRect(demo_window, 0, 0, 419, 189, 0xffffffffU, true);
-    xapi_DrawTextTop(demo_window, 20, 18, (char *)"Linear: 0 -> 300 in 1200 ms", 11, 0x202020ffU);
-    xapi_DrawTextTop(demo_window, 20, 78, (char *)"Ease out cubic: same distance and time", 11, 0x202020ffU);
-    xapi_DrawTextTop(demo_window, 20, 152, (char *)"Click to replay. Press M to move the window.", 11, 0x404040ffU);
+    xapi_DrawTextTop(demo_window, 20, 18, (char *)tr("animation_demo.linear", "Linear: 0 -> 300 in 1200 ms"), 11, 0x202020ffU);
+    xapi_DrawTextTop(demo_window, 20, 78, (char *)tr("animation_demo.ease_out", "Ease out cubic: same distance and time"), 11, 0x202020ffU);
+    xapi_DrawTextTop(demo_window, 20, 152, (char *)tr("animation_demo.instructions", "Click to replay. Press M to move the window."), 11, 0x404040ffU);
     paint_values(0, 0);
     xapi_RefreshWindow(demo_window);
 }
@@ -277,13 +284,14 @@ static int run_interactive()
 extern "C" int main(int argc, char *argv[], char *envp[])
 {
     (void)envp;
+    g_language = xj380_read_language();
     bool smoke = false;
     for (int i = 0; i < argc; ++i)
     {
         if (argv && argv[i] && strcmp(argv[i], "--smoke") == 0) smoke = true;
     }
     if (smoke) serial("ANIMATION_SMOKE BEGIN\n");
-    XWINDOW window = {420, 190, (char *)"XAPI animation demo", XWIN_NORMAL};
+    XWINDOW window = {420, 190, (char *)tr("animation_demo.title", "XAPI animation demo"), XWIN_NORMAL};
     xapi_CreateWindow(&demo_window, &window);
     if (!demo_window)
     {

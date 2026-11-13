@@ -28,14 +28,9 @@ void erase(void *data, size_t bytes)
     while (bytes--) *cursor++ = 0;
 }
 
-char *tr(const char *zh, const char *en)
+void message(const char *key)
 {
-    return xj380_tr_lang(read_settings_language(), zh, en);
-}
-
-void message(const char *zh, const char *en)
-{
-    snprintf(status, sizeof(status), "%s", tr(zh, en));
+    snprintf(status, sizeof(status), "%s", xj380_tr_key_lang(read_settings_language(), key));
 }
 
 void clear_secrets()
@@ -71,13 +66,13 @@ void failed(INT64 error)
     dialog = CURRENT_PASSWORD;
     deadline = ctrlmenu_clock_ns() + 120000000000ULL;
     if (error == -EAGAIN)
-        message("尝试过于频繁，请稍后重新验证当前密码。", "Too many attempts. Wait before verifying again.");
+        message("ctrlmenu.account.too_many_attempts_wait_before_verifying_again");
     else if (error == -EACCES)
-        message("当前密码错误或验证已过期，请重新输入。", "Incorrect password or expired verification. Try again.");
+        message("ctrlmenu.account.incorrect_password_or_expired_verification_try_again");
     else if (error == -ESTALE)
-        message("账户密码已变化，请重新验证。", "The account password changed. Verify again.");
+        message("ctrlmenu.account.the_account_password_changed_verify_again");
     else
-        message("无法完成操作，请检查账户存储后重试。", "Unable to complete the operation. Check account storage.");
+        message("ctrlmenu.account.unable_to_complete_the_operation_check_account_storage");
 }
 
 void submit()
@@ -87,7 +82,7 @@ void submit()
     {
         // Legacy accounts may have an empty password; the kernel decides.
         submitting = true;
-        message("正在验证当前密码，请稍候……", "Verifying the current password. Please wait...");
+        message("ctrlmenu.account.verifying_the_current_password_please_wait");
         ctrlmenu_invalidate(CM_BODY);
         ctrlmenu_render_pending();
         INT64 error = xapi_UserVerifyPassword(passwords[0], grant);
@@ -100,22 +95,22 @@ void submit()
             dialog = NEW_PASSWORD;
             focused = 0;
             deadline = ctrlmenu_clock_ns() + 55000000000ULL;
-            message("当前密码验证成功，请输入并确认新密码。", "Password verified. Enter and confirm a new password.");
+            message("ctrlmenu.account.password_verified_enter_and_confirm_a_new_password");
         }
     }
     else if (dialog == NEW_PASSWORD)
     {
-        if (!passwords[0][0]) message("新密码不能为空。", "The new password cannot be empty.");
+        if (!passwords[0][0]) message("ctrlmenu.account.the_new_password_cannot_be_empty");
         else if (strcmp(passwords[0], passwords[1]))
         {
             erase(passwords[1], sizeof(passwords[1]));
             focused = 1;
-            message("两次输入的密码不一致，请再次确认。", "The passwords do not match. Confirm again.");
+            message("ctrlmenu.account.the_passwords_do_not_match_confirm_again");
         }
         else
         {
             submitting = true;
-            message("正在保存新密码，请稍候……", "Saving the new password. Please wait...");
+            message("ctrlmenu.account.saving_the_new_password_please_wait");
             ctrlmenu_invalidate(CM_BODY);
             ctrlmenu_render_pending();
             INT64 error = xapi_UserChangePassword(passwords[0], grant);
@@ -126,14 +121,13 @@ void submit()
             {
                 failed(error);
                 if (error == -EIO)
-                    message("保存结果未确认，请检查磁盘，并尝试用新密码重新验证。",
-                            "Save was not confirmed. Check the disk and try verifying with the new password.");
+                    message("ctrlmenu.account.save_was_not_confirmed_check_the_disk_and_try_verifying_with_the_");
             }
             else
             {
                 dialog = COMPLETE;
                 cm_account_refresh();
-                message("密码修改成功，下次登录请使用新密码。", "Password changed. Use the new password next time.");
+                message("ctrlmenu.account.password_changed_use_the_new_password_next_time");
             }
         }
     }
@@ -149,7 +143,7 @@ void cm_account_refresh()
 bool cm_account_resolve(const char *key, char *buffer, size_t capacity)
 {
     if (strncmp(key, "@account_", 9)) return false;
-    const char *value = tr("不可用", "Unavailable");
+    const char *value = (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.unavailable");
     if (!account_error)
     {
         if (!strcmp(key, "@account_name")) value = account.username;
@@ -157,9 +151,9 @@ bool cm_account_resolve(const char *key, char *buffer, size_t capacity)
         {
             switch (account.user_type)
             {
-            case XUT_Admin: value = tr("管理员", "Administrator"); break;
-            case XUT_Visitor: value = tr("访客", "Visitor"); break;
-            case XUT_Custom: value = tr("自定义", "Custom"); break;
+            case XUT_Admin: value = (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.administrator"); break;
+            case XUT_Visitor: value = (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.visitor"); break;
+            case XUT_Custom: value = (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.custom"); break;
             default: break;
             }
         }
@@ -170,7 +164,7 @@ bool cm_account_resolve(const char *key, char *buffer, size_t capacity)
             const unsigned bits[] = {XPERM_R, XPERM_W, XPERM_CS, XPERM_NV, XPERM_SV, XPERM_SR, XPERM_SW};
             for (unsigned i = 0; i < 7; ++i)
                 if (!strcmp(key, keys[i]))
-                    value = account.permissions & bits[i] ? tr("允许", "Allowed") : tr("未授予", "Not granted");
+                    value = account.permissions & bits[i] ? (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.allowed") : (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.not_granted");
         }
     }
     snprintf(buffer, capacity, "%s", value);
@@ -190,14 +184,13 @@ void cm_account_open()
     cm_account_refresh();
     if (account_error)
     {
-        xapi_SendAppMessage(tr("用户", "User"), tr("无法读取当前账户，请重新登录。", "Cannot read the current account. Sign in again."));
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.user"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.cannot_read_the_current_account_sign_in_again"));
         return;
     }
     if (!password_input_context(true))
     {
-        xapi_SendAppMessage(tr("用户", "User"),
-                             tr("无法启用密码输入保护，请重新打开控制中心。",
-                                "Cannot protect password input. Reopen Control Center."));
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.user"),
+                             (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.cannot_protect_password_input_reopen_control_center"));
         return;
     }
     dialog = CURRENT_PASSWORD;
@@ -225,7 +218,7 @@ void cm_account_tick(UINT64 now)
         clear_secrets();
         dialog = CURRENT_PASSWORD;
         deadline = now + 120000000000ULL;
-        message("验证已超时，请重新输入当前密码。", "Verification timed out. Enter the current password again.");
+        message("ctrlmenu.account.verification_timed_out_enter_the_current_password_again");
         ctrlmenu_invalidate(CM_BODY);
     }
 }
@@ -279,14 +272,14 @@ void cm_account_paint()
     HDLE surface = ctrlmenu_draw_handle();
     xapi_DrawRect(surface, x, y, x + width, y + height, 0x12324aff, true);
     xtext_draw_ui_rect(surface, x + 20, y + 10, width - 40, 38,
-                       tr("修改密码", "Change Password"), 20, 0xffffffff);
+                       (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.change_password"), 20, 0xffffffff);
     xtext_draw_ui_rect(surface, x + 20, y + 48, width - 40, 26, account.username, 14, 0xc8f7ffff);
     if (dialog != COMPLETE)
         for (int i = 0; i < (dialog == NEW_PASSWORD ? 2 : 1); ++i)
         {
             int top = y + 74 + i * 58;
-            char *label = dialog == CURRENT_PASSWORD ? tr("当前密码", "Current password") :
-                          i == 0 ? tr("新密码", "New password") : tr("确认新密码", "Confirm new password");
+            char *label = dialog == CURRENT_PASSWORD ? (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.current_password") :
+                          i == 0 ? (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.new_password") : (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.confirm_new_password");
             xtext_draw_ui_rect(surface, x + 20, top, width - 40, 20, label, 11, 0xffffffff);
             xapi_DrawRect(surface, x + 20, top + 21, x + width - 20, top + 53,
                            focused == i ? 0x1d4c69ff : 0x173c58ff, true);
@@ -296,12 +289,12 @@ void cm_account_paint()
             xtext_draw_ui_rect(surface, x + 28, top + 21, width - 56, 32, masked, 14, 0xffffffff);
         }
     xtext_draw_ui_wrapped_rect(surface, x + 20, y + 200, width - 40, 56,
-                               status[0] ? status : tr("请输入当前密码以继续。", "Enter the current password to continue."),
+                               status[0] ? status : (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.enter_the_current_password_to_continue"),
                                11, 0xc8f7ffff, 10);
     if (submitting) return;
     ctrlmenu_control(XPAINT_BUTTON, cancel_id, x + width - 82, y + height - 40,
-                     dialog == COMPLETE ? tr("关闭", "Close") : tr("取消", "Cancel"));
+                     dialog == COMPLETE ? (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.close") : (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.cancel"));
     if (dialog != COMPLETE)
         ctrlmenu_control(XPAINT_BUTTON, submit_id, x + width - 164, y + height - 40,
-                         dialog == CURRENT_PASSWORD ? tr("验证", "Verify") : tr("保存", "Save"));
+                         dialog == CURRENT_PASSWORD ? (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.verify") : (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.account.save"));
 }

@@ -381,6 +381,9 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
                 spin_lock(&paint_lock);
                 state->manages_controls = true;
                 spin_unlock(&paint_lock);
+                // A removed/moved dropdown retires its popup after publication,
+                // outside the sheet/paint metadata locks. Identical layouts keep it open.
+                reconcile_dropdown_popup();
             }
         }
         window_lifetime_unlock();
@@ -489,5 +492,9 @@ static void forget_states(WINDOWLS *window, pcb_t process)
     }
 }
 
-void window_paint_forget_window(WINDOWLS *window) { forget_states(window, NULL); }
+void window_paint_forget_window(WINDOWLS *window)
+{
+    if (window) unregister_dropdowns(window->w_sheet);
+    forget_states(window, NULL);
+}
 void window_paint_process_exit(pcb_t process) { forget_states(NULL, process); }

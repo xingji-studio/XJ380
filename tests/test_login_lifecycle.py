@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,7 +70,7 @@ inline void xapi_freeJsonDocument(XJsonDocument *) {}
 
 I18N_STUB = r"""
 #pragma once
-enum { XJ380_LANGUAGE_ZH_CN };
+#include "host_i18n.h"
 inline int xj380_read_language() { return XJ380_LANGUAGE_ZH_CN; }
 inline char *xj380_tr_lang(int, const char *zh, const char *) { return const_cast<char *>(zh); }
 """
@@ -82,6 +83,7 @@ class LoginLifecycleTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         with tempfile.TemporaryDirectory(prefix="xj380-login-lifecycle-") as directory:
             tmp = Path(directory)
+            prepare_i18n(tmp)
             for name, content in (("x3api.h", XAPI_STUB), ("xapi_json.h", JSON_STUB),
                                   ("xj380_i18n.h", I18N_STUB)):
                 (tmp / name).write_text(content)

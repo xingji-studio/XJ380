@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from i18n_test_support import build_i18n_object
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,7 +19,9 @@ class LauncherUiTests(unittest.TestCase):
             self.skipTest("rustc is required")
         with tempfile.TemporaryDirectory(prefix="xj380-launcher-ui-") as temporary:
             binary = Path(temporary) / "launcher-tests"
+            i18n = build_i18n_object(temporary)
             result = subprocess.run([rustc, "--edition=2024", "--test", "-A", "dead_code", "-O",
+                                     "-C", "link-arg=" + str(i18n),
                                      str(ROOT / "user/launcher/launcher.rs"), "-o", str(binary)],
                                     capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -36,7 +36,7 @@ void print_dir();
 
 void print_to_console(char *str);
 void print_to_console_zh(char *str);
-char *shell_tr(const char *zh_cn, const char *en_us);
+char *shell_tr(const char *key, const char *zh_cn, const char *en_us);
 void shell_init_language();
 void putchar_at_cur(char *ch);
 void paint_arrow_sign(int sx, int sy);

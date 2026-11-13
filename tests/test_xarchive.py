@@ -1,6 +1,7 @@
 """Exercise the real CLI, codecs, filesystem safety and GUI on the host."""
 
 import io
+import json
 import hashlib
 import resource
 import signal
@@ -32,11 +33,27 @@ class XArchiveTests(unittest.TestCase):
         cls.build = tempfile.TemporaryDirectory(prefix="xj380-xarchive-build-")
         cls.addClassCleanup(cls.build.cleanup)
         cls.binary = Path(cls.build.name) / "xarchive"
+        support = Path(cls.build.name)
+        (support / "xi18n.h").write_text(
+            '#pragma once\nextern "C" const char *xapi_Translate(int, const char *, const char *);\n')
+        (support / "xj380_i18n.h").write_text(
+            '#pragma once\n#include <xi18n.h>\n#define XJ380_LANGUAGE_EN_US 1\n'
+            'inline int xj380_read_language() { return 0; }\n')
+        english = json.loads((ROOT / "translations/en_US/xarchive.json").read_text())
+        entries = "\n".join(
+            "    if (!strcmp(key, %s)) return %s;" % (json.dumps(key), json.dumps(value, ensure_ascii=False))
+            for key, value in english.items())
+        cls.i18n_stub = support / "i18n_stub.cpp"
+        cls.i18n_stub.write_text(
+            '#include <cstring>\nextern "C" const char *xapi_Translate(int language, const char *key, '
+            'const char *fallback) {\n    if (language == 1) {\n' + entries +
+            '\n    }\n    return fallback;\n}\n')
         cls.flags = ["-std=c++11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie"]
+                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                     "-I", str(support)]
         subprocess.run([cls.compiler, *cls.flags, str(ROOT / "tests/xarchive_host_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        "-o", str(cls.binary)], check=True, timeout=120)
+                        str(cls.i18n_stub), "-o", str(cls.binary)], check=True, timeout=120)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="xj380-xarchive-")
@@ -408,7 +425,7 @@ class XArchiveTests(unittest.TestCase):
     def test_stream_callbacks_and_zip64_writer_offsets(self):
         binary = self.root / "stream-test"
         subprocess.run([self.compiler, *self.flags, str(ROOT / "tests/xarchive_stream_harness.cpp"),
-                        str(APP / "deflate.cpp"), "-o", str(binary)], check=True, timeout=120)
+                        str(APP / "deflate.cpp"), str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
         subprocess.run([str(binary), str(self.root)], check=True, timeout=45, env=ENV)
         plain = (self.root / "plain.bin").read_bytes()
         self.assertEqual(zlib.decompress((self.root / "coded.deflate").read_bytes(), -15), plain)
@@ -547,9 +564,9 @@ class XArchiveTests(unittest.TestCase):
     def test_zip64_large_round_trip_with_64_mib_address_space(self):
         binary = self.root / "xarchive-bounded"
         subprocess.run([self.compiler, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-fno-pie", "-no-pie", str(ROOT / "tests/xarchive_host_harness.cpp"),
+                        "-fno-pie", "-no-pie", "-I", self.build.name, str(ROOT / "tests/xarchive_host_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        "-o", str(binary)], check=True, timeout=120)
+                        str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
         def bounded_memory():
             resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024, 64 * 1024 * 1024))
         def run(*args):
@@ -643,13 +660,12 @@ void xapi_GetTextInputBox(UINT64, char *);
 void xapi_DeleteTextInputBox(UINT64);
 ''' + "\n".join(re.findall(r"^#define\s+MSG_\w+\s+\d+.*$", messages, re.M)) + "\n" + keys)
         (tmp / "xtuiapi.h").write_text('#pragma once\n#include "x3api.h"\n')
-        (tmp / "xj380_i18n.h").write_text('#pragma once\n#define XJ380_LANGUAGE_EN_US 1\ninline int xj380_read_language() { return 0; }\n')
         binary = tmp / "gui-test"
         subprocess.run([self.compiler, *self.flags, "-pthread", "-I", str(tmp),
                         "-I", str(ROOT / "user/include"),
                         str(ROOT / "tests/xarchive_gui_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        "-o", str(binary)], check=True, timeout=120)
+                        str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
         subprocess.run([str(binary), str(tmp)], check=True, timeout=45, env=ENV)
 
 

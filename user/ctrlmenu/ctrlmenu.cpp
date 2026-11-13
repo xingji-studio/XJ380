@@ -89,7 +89,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
     }
 
     XWINDOW Winfo;
-    Winfo.title = xj380_tr("控制中心", "Control Center");
+    Winfo.title = (char *)xj380_tr_key_lang(xj380_read_language(), "ctrlmenu.ui.control_center");
     Winfo.sets  = XWIN_FULL_SCR;
     handle = 0;
     for (int attempt = 0; attempt < 20 && handle == 0; attempt++)

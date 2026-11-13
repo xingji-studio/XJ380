@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xj380_i18n.h>
 
 static XImeUserData data_request(uint32_t operation, uint64_t session)
 {
@@ -49,7 +50,7 @@ int main(int argc, char **argv)
     registration.size = sizeof(registration);
     registration.version = XIME_ABI_VERSION;
     strcpy(registration.id, "xingji.pinyin");
-    strcpy(registration.name, "星际拼音");
+    strncpy(registration.name, xapi_Translate(xj380_read_language(), "pinyin_ui.name", NULL), sizeof(registration.name) - 1);
     if (xapi_ImeRegister(&registration) < 0) return 1;
     if (argc > 1 && !strcmp(argv[1], "--register")) return 0;
     XImeSessionV2 session = {};

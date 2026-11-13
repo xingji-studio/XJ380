@@ -244,6 +244,7 @@ static void xapi_WriteBufferA(HDLE, UINT32, UINT32, UINT32, UINT32, XCOLORA *) {
 static UINT64 xapi_CalcTextWidth(char *, int) { return 20; }
 static void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool) {}
 static void xapi_DrawSWText(HDLE, UINT32, UINT32, char *, UINT32) {}
+static void xapi_DrawMonoTextTop(HDLE, UINT32, UINT32, char *, UINT32) {}
 static void xapi_RefreshWindow(HDLE) {}
 static void xapi_Sleep(int) { ++sleeps; }
 static void xapi_CreateWindow(HDLE *handle, XWINDOW *) { *handle = 1; ++windows; }
@@ -262,7 +263,8 @@ extern "C" XClipResult xapi_ClipboardSetData(const XClipOffer *offer)
     return 1;
 }
 """
-        i18n = '#pragma once\nstatic char *xj380_tr(const char *zh, const char *) { return const_cast<char *>(zh); }\n'
+        i18n = ('#pragma once\nstatic int xj380_read_language() { return 0; }\n'
+                'static const char *xj380_tr_key_lang(int, const char *, const char *fallback) { return fallback; }\n')
         source = r"""
 #include <cassert>
 #include <cerrno>
@@ -347,7 +349,10 @@ int main()
 }
 """
         self.run_harness(source, {"x3api.h": api, "xj380_i18n.h": i18n,
-                                  "xclipboard.h": (ROOT / "include/xclipboard.h").read_text()})
+                                  "xclipboard.h": (ROOT / "include/xclipboard.h").read_text(),
+                                  "xtext_layout.h": '#pragma once\n#include "x3api.h"\n'
+                                  'static void xtext_draw_mono_row(HDLE w, int x, int y, int, const char *s, UINT32 c) '
+                                  '{ xapi_DrawSWText(w, x, y, (char *)s, c); }\n'})
 
 
 if __name__ == "__main__":

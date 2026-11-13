@@ -72,7 +72,7 @@ int main(int, char **, char **)
     xapi_OutputSerial(log);
     xapi_Sleep(3500);
     char *arguments[] = {(char *)"''' + path + '"' + argument + ''', NULL};
-    INT64 pid = (INT64)xapi_SpawnInherited((char *)"''' + path + '''", arguments);
+    INT64 pid = (INT64)xapi_RunArgs((char *)"''' + path + '''", arguments);
     snprintf(log, sizeof(log), "APP_AUDIT_LAUNCH %lld\\n", (long long)pid);
     xapi_OutputSerial(log);
     while (true) xapi_Sleep(100);
@@ -338,7 +338,9 @@ def stage(image, work, application, case, language, kernel, graphics, font, samp
                          bytes(168 * 125))
     copy(registry, "/system/config/usereg.dat")
     settings = work / "settings.json"
-    settings.write_text(json.dumps({"language": 1 if language == "en" else 0,
+    languages = {"zh": 0, "en": 1, "zh_CN": 0, "en_US": 1, "zh_MS": 2, "zh_TW": 3,
+                 "ja_JP": 4, "fr": 5, "de": 6}
+    settings.write_text(json.dumps({"language": languages[language],
                                     "mouse_pointer_speed": 100, "mouse_double_click": 500}))
     for user in ("Root", "audituser", "seconduser"):
         directory("/users/" + user)
@@ -364,6 +366,7 @@ def main():
     parser.add_argument("--case", choices=("fmanager", "ctrlmenu", "login", "oobe"), required=True)
     parser.add_argument("--language", choices=("zh", "en"), default="zh")
     parser.add_argument("--artifact-dir", type=Path, required=True)
+    parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img", help="FAT32 fixture copied before use")
     parser.add_argument("--app-build-dir", type=Path)
     parser.add_argument("--kernel", type=Path, default=ROOT / "out/kernel.krl")
     parser.add_argument("--graphics", type=Path)
@@ -380,7 +383,7 @@ def main():
         work = Path(temporary)
         application = build_observed_app(args.case, work, args.app_build_dir)
         image = work / "system.img"
-        run("cp", "--reflink=auto", "--sparse=always", ROOT / "XJ380.img", image)
+        run("cp", "--reflink=auto", "--sparse=always", args.image, image)
         sample_path = "/users/audituser/desktop/" + ("Agyp ÁÉÅ 中文 audit" if args.stress_path else "Text audit")
         stage(image, work, application, args.case, args.language, args.kernel, args.graphics, args.font, sample_path)
         report = {"case": args.case, "language": args.language, "font": args.font,

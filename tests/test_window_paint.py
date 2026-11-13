@@ -166,6 +166,8 @@ inline int prepare_paint_controls(WINDOWLS *, SHEET *, XPaintControl *, unsigned
 }
 inline bool render_paint_controls(PaintControls *, const XPaintControl *, unsigned) { return true; }
 inline void publish_paint_controls(SHEET *, PaintControls *) {}
+inline void reconcile_dropdown_popup() {}
+inline void unregister_dropdowns(SHEET *) {}
 inline void destroy_paint_controls(PaintControls *p) { test_free(p); }
 ''')
             stub("syscall/xapi_user.h", r'''

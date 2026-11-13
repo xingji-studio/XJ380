@@ -83,9 +83,9 @@ static bool g_tone_started = false;
 static UINT64 g_next_audio_write = 0;
 static int16_t g_tone_samples[4096];
 
-static char *tr(const char *zh, const char *en)
+static char *tr(const char *key)
 {
-    return xj380_tr_lang(g_language, zh, en);
+    return (char *)xapi_Translate(g_language, key, NULL);
 }
 
 static void redraw()
@@ -93,9 +93,9 @@ static void redraw()
     __atomic_store_n(&g_need_redraw, 1, __ATOMIC_RELEASE);
 }
 
-static void status(const char *zh, const char *en)
+static void status(const char *key)
 {
-    strncpy(g_status, tr(zh, en), sizeof(g_status) - 1);
+    strncpy(g_status, tr(key), sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
     redraw();
 }
@@ -141,7 +141,7 @@ static bool save_alarms()
 {
     if (!g_storage_loaded)
     {
-        status("未能读取已有闹钟，已阻止覆盖保存。", "Existing alarms are unavailable; overwriting was prevented.");
+        status("alarmclock.existing_alarms_are_unavailable_overwriting_was_prevented");
         return false;
     }
     char path[256];
@@ -156,7 +156,7 @@ static bool save_alarms()
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0)
     {
-        status("无法保存闹钟，请检查用户目录访问权限（NV）。", "Cannot save alarms; check user directory access (NV).");
+        status("alarmclock.cannot_save_alarms_check_user_directory_access_nv");
         return false;
     }
     size_t written = 0;
@@ -170,7 +170,7 @@ static bool save_alarms()
     close(fd);
     if (written != sizeof(data))
     {
-        status("闹钟写入失败。", "Could not write alarms.");
+        status("alarmclock.could_not_write_alarms");
         return false;
     }
     return true;
@@ -187,7 +187,7 @@ static void load_alarms()
     {
         g_storage_loaded = errno == ENOENT;
         if (!g_storage_loaded)
-            status("未能读取已有闹钟；再次保存时可以申请访问。", "Cannot load saved alarms; saving can retry access.");
+            status("alarmclock.cannot_load_saved_alarms_saving_can_retry_access");
         return;
     }
 
@@ -214,14 +214,14 @@ static bool prepare_alarm_edit()
     current_user_path(path, sizeof(path));
     if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0)
     {
-        status("未获得保存权限，已有闹钟未修改。", "Save permission denied; existing alarms were kept.");
+        status("alarmclock.save_permission_denied_existing_alarms_were_kept");
         return false;
     }
     // If startup access was denied, load the old list before applying an edit.
     // Granting access later must never replace unread alarms with an empty list.
     if (!g_storage_loaded) load_alarms();
     if (!g_storage_loaded)
-        status("已有闹钟无法读取，操作已取消。", "Saved alarms cannot be read; operation cancelled.");
+        status("alarmclock.saved_alarms_cannot_be_read_operation_cancelled");
     return g_storage_loaded;
 }
 
@@ -321,18 +321,18 @@ static void notify_alarm()
 {
     char text[128];
     if (g_ringing_count > 1)
-        snprintf(text, sizeof(text), "%s %s  (%d)", tr("闹钟时间到了", "Alarm time reached"), g_ringing_time,
+        snprintf(text, sizeof(text), "%s %s  (%d)", tr("alarmclock.alarm_time_reached"), g_ringing_time,
                  g_ringing_count);
     else
-        snprintf(text, sizeof(text), "%s %s", tr("闹钟时间到了", "Alarm time reached"), g_ringing_time);
+        snprintf(text, sizeof(text), "%s %s", tr("alarmclock.alarm_time_reached"), g_ringing_time);
 
     XApiNotificationRequest req;
     memset(&req, 0, sizeof(req));
     req.key = 0x414c41524d000001ULL;
-    req.title = tr("闹钟", "Alarm");
+    req.title = tr("alarmclock.alarm");
     req.text = text;
     req.builtin_icon = XNOTIFY_ICON_WARNING;
-    req.action0_text = tr("停止", "Dismiss");
+    req.action0_text = tr("alarmclock.dismiss");
     req.action0_id = 1;
     xapi_SendNotification(&req);
 }
@@ -404,11 +404,11 @@ static void draw_panel(int x1, int y1, int x2, int y2)
 static void render_header()
 {
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, CLOCK_HEADER_HEIGHT - 1, COLOR_HEADER, true);
-    xtext_draw_mono_row(g_window, 24, 0, CLOCK_HEADER_HEIGHT, tr("闹钟", "Clock"), 0xffffffff);
+    xtext_draw_mono_row(g_window, 24, 0, CLOCK_HEADER_HEIGHT, tr("alarmclock.clock"), 0xffffffff);
     xtext_draw_mono_rect(g_window, ALARM_TAB_LEFT, 0, ALARM_TAB_RIGHT - ALARM_TAB_LEFT,
-                          CLOCK_HEADER_HEIGHT, tr("闹钟", "Alarms"), g_tab == 0 ? 0x8bd4ffff : 0xc0ccd8ff);
+                          CLOCK_HEADER_HEIGHT, tr("alarmclock.alarms"), g_tab == 0 ? 0x8bd4ffff : 0xc0ccd8ff);
     xtext_draw_mono_rect(g_window, ALARM_TAB_RIGHT, 0, STOPWATCH_TAB_RIGHT - ALARM_TAB_RIGHT,
-                          CLOCK_HEADER_HEIGHT, tr("秒表", "Stopwatch"), g_tab == 1 ? 0x8bd4ffff : 0xc0ccd8ff);
+                          CLOCK_HEADER_HEIGHT, tr("alarmclock.stopwatch"), g_tab == 1 ? 0x8bd4ffff : 0xc0ccd8ff);
     int underline_left = g_tab == 0 ? ALARM_TAB_LEFT : ALARM_TAB_RIGHT;
     int underline_right = g_tab == 0 ? ALARM_TAB_RIGHT : STOPWATCH_TAB_RIGHT;
     xapi_DrawRect(g_window, underline_left + 4, CLOCK_HEADER_HEIGHT - 7,
@@ -416,17 +416,19 @@ static void render_header()
     if (g_alarm_ringing)
     {
         char label[48];
-        snprintf(label, sizeof(label), "%s  %s", tr("响铃", "Ringing"), g_ringing_time);
+        snprintf(label, sizeof(label), "%s  %s", tr("alarmclock.ringing"), g_ringing_time);
         xapi_DrawMonoTextTop(g_window, 410, 24, label, 0xffd39cff);
-        draw_button(566, 14, 696, 48, tr("停止", "Dismiss"), COLOR_DANGER);
+        draw_button(566, 14, 696, 48, tr("alarmclock.dismiss"), COLOR_DANGER);
     }
 }
 
 static const char *weekday_label(int day)
 {
-    static const char *zh[] = {"日", "一", "二", "三", "四", "五", "六"};
-    static const char *en[] = {"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"};
-    return g_language == XJ380_LANGUAGE_EN_US ? en[day] : zh[day];
+    static const char *keys[] = {
+        "alarmclock.weekday_su", "alarmclock.weekday_mo", "alarmclock.weekday_tu", "alarmclock.weekday_we",
+        "alarmclock.weekday_th", "alarmclock.weekday_fr", "alarmclock.weekday_sa"
+    };
+    return tr(keys[day]);
 }
 
 static void repeat_description(UINT8 mask, char *out, size_t capacity)
@@ -434,20 +436,20 @@ static void repeat_description(UINT8 mask, char *out, size_t capacity)
     out[0] = '\0';
     if (!mask)
     {
-        strncpy(out, tr("仅一次", "Once"), capacity - 1);
+        strncpy(out, tr("alarmclock.once"), capacity - 1);
         out[capacity - 1] = '\0';
         return;
     }
     if (mask == 0x7f)
     {
-        strncpy(out, tr("每天", "Every day"), capacity - 1);
+        strncpy(out, tr("alarmclock.every_day"), capacity - 1);
         out[capacity - 1] = '\0';
         return;
     }
     for (int day = 0; day < 7; ++day)
     {
         if (!(mask & (1U << day))) continue;
-        if (out[0]) append_text(out, capacity, " ");
+        if (out[0]) append_text(out, capacity, tr("alarmclock.repeat_separator"));
         append_text(out, capacity, weekday_label(day));
     }
 }
@@ -461,22 +463,22 @@ static void render_alarm_tab()
     format_hhmm(current, tm.tm_hour, tm.tm_min);
     xtext_draw_ui_row(g_window, 30, 62, 74, current, 38, COLOR_TEXT);
     char now_info[96];
-    snprintf(now_info, sizeof(now_info), "%s  %02d:%02d:%02d", tr("当前时间", "Current time"),
+    snprintf(now_info, sizeof(now_info), "%s  %02d:%02d:%02d", tr("alarmclock.current_time"),
              tm.tm_hour, tm.tm_min, tm.tm_sec);
     int info_x = 30 + xtext_metrics(XTEXT_FONT_UI, 38, current).advance_x + 16;
     xtext_draw_mono_row(g_window, info_x, 62, 74, now_info, COLOR_MUTED);
 
     draw_panel(22, 136, 294, 480);
     xapi_DrawMonoTextTop(g_window, 40, 154,
-                    g_edit_index >= 0 ? tr("修改闹钟", "Edit alarm") : tr("新建闹钟", "New alarm"), COLOR_TEXT);
+                    g_edit_index >= 0 ? tr("alarmclock.edit_alarm") : tr("alarmclock.new_alarm"), COLOR_TEXT);
     char edit_time[8];
     format_hhmm(edit_time, g_edit_hour, g_edit_minute);
     xapi_DrawTextInRect(g_window, 34, 180, 248, 44, edit_time, 34, COLOR_PRIMARY);
-    draw_button(35, 232, 88, 260, "-H", COLOR_PRIMARY);
-    draw_button(96, 232, 149, 260, "+H", COLOR_PRIMARY);
-    draw_button(168, 232, 221, 260, "-M", COLOR_PRIMARY);
-    draw_button(229, 232, 282, 260, "+M", COLOR_PRIMARY);
-    xtext_draw_mono_row(g_window, 40, 260, 40, tr("重复日期（不选表示仅一次）", "Repeat days (none = once)"), COLOR_MUTED);
+    draw_button(35, 232, 88, 260, tr("alarmclock.hour_decrease"), COLOR_PRIMARY);
+    draw_button(96, 232, 149, 260, tr("alarmclock.hour_increase"), COLOR_PRIMARY);
+    draw_button(168, 232, 221, 260, tr("alarmclock.minute_decrease"), COLOR_PRIMARY);
+    draw_button(229, 232, 282, 260, tr("alarmclock.minute_increase"), COLOR_PRIMARY);
+    xtext_draw_mono_row(g_window, 40, 260, 40, tr("alarmclock.repeat_days_none_once"), COLOR_MUTED);
     for (int day = 0; day < 7; ++day)
     {
         int x = 34 + day * 36;
@@ -485,17 +487,17 @@ static void render_alarm_tab()
     }
     if (g_edit_index >= 0)
     {
-        draw_button(38, 352, 184, 390, tr("保存修改", "Save changes"), COLOR_SUCCESS);
-        draw_button(192, 352, 278, 390, tr("取消", "Cancel"), COLOR_MUTED);
+        draw_button(38, 352, 184, 390, tr("alarmclock.save_changes"), COLOR_SUCCESS);
+        draw_button(192, 352, 278, 390, tr("alarmclock.cancel"), COLOR_MUTED);
     }
     else
-        draw_button(38, 352, 278, 390, tr("添加闹钟", "Add alarm"), COLOR_SUCCESS);
-    xapi_DrawMonoTextTop(g_window, 40, 414, tr("最多保存 8 个闹钟。", "Up to 8 alarms are saved."), COLOR_MUTED);
+        draw_button(38, 352, 278, 390, tr("alarmclock.add_alarm"), COLOR_SUCCESS);
+    xapi_DrawMonoTextTop(g_window, 40, 414, tr("alarmclock.up_to_8_alarms_are_saved"), COLOR_MUTED);
 
     draw_panel(310, 136, 698, 480);
-    xapi_DrawMonoTextTop(g_window, 328, 154, tr("已保存的闹钟", "Saved alarms"), COLOR_TEXT);
+    xapi_DrawMonoTextTop(g_window, 328, 154, tr("alarmclock.saved_alarms"), COLOR_TEXT);
     if (g_alarm_count == 0)
-        xapi_DrawMonoTextTop(g_window, 328, 190, tr("还没有闹钟。", "No alarms yet."), COLOR_MUTED);
+        xapi_DrawMonoTextTop(g_window, 328, 190, tr("alarmclock.no_alarms_yet"), COLOR_MUTED);
     for (int i = 0; i < g_alarm_count; ++i)
     {
         int y = 180 + i * 36;
@@ -511,9 +513,9 @@ static void render_alarm_tab()
         XTextRect repeat_clip = {repeat_x, y, 520 - repeat_x, 32};
         xapi_DrawTextEx(g_window, repeat_x, xtext_reference_y(y, 32, XTEXT_FONT_MONO, 10),
                         repeat, &repeat_style, COLOR_MUTED, &repeat_clip);
-        draw_button(528, y + 4, 600, y + 28, g_alarms[i].enabled ? tr("开", "On") : tr("关", "Off"),
+        draw_button(528, y + 4, 600, y + 28, g_alarms[i].enabled ? tr("alarmclock.on") : tr("alarmclock.off"),
                     g_alarms[i].enabled ? COLOR_SUCCESS : COLOR_MUTED);
-        draw_button(610, y + 4, 686, y + 28, tr("删除", "Delete"), COLOR_DANGER);
+        draw_button(610, y + 4, 686, y + 28, tr("alarmclock.delete"), COLOR_DANGER);
         xapi_DrawLine(g_window, 322, y + 32, 686, y + 32, COLOR_LINE);
     }
 }
@@ -524,7 +526,7 @@ static void format_elapsed(char *out, size_t capacity, UINT64 milliseconds)
     UINT64 minutes = (milliseconds / 60000ULL) % 60ULL;
     UINT64 seconds = (milliseconds / 1000ULL) % 60ULL;
     UINT64 centiseconds = (milliseconds / 10ULL) % 100ULL;
-    snprintf(out, capacity, "%02llu:%02llu:%02llu.%02llu", (unsigned long long)hours,
+    snprintf(out, capacity, tr("alarmclock.elapsed_format"), (unsigned long long)hours,
              (unsigned long long)minutes, (unsigned long long)seconds, (unsigned long long)centiseconds);
 }
 
@@ -535,23 +537,20 @@ static void render_stopwatch_tab()
     format_elapsed(elapsed, sizeof(elapsed), stopwatch_ms());
     xapi_DrawTextInRect(g_window, 42, 96, 636, 82, elapsed, 42, COLOR_TEXT);
     xtext_draw_mono_rect(g_window, 42, 178, 636, 34,
-                          g_stopwatch_running ? tr("正在计时", "Running") : tr("已暂停", "Paused"),
+                          g_stopwatch_running ? tr("alarmclock.running") : tr("alarmclock.paused"),
                           g_stopwatch_running ? COLOR_SUCCESS : COLOR_MUTED);
 
-    draw_button(80, 224, 220, 262, g_stopwatch_running ? tr("暂停", "Pause") : tr("开始", "Start"), COLOR_PRIMARY);
-    draw_button(290, 224, 430, 262, tr("计圈", "Lap"), COLOR_SUCCESS);
-    draw_button(500, 224, 640, 262, tr("复位", "Reset"), COLOR_DANGER);
-    xapi_DrawMonoTextTop(g_window, 42, 296, tr("圈次", "Laps"), COLOR_TEXT);
+    draw_button(80, 224, 220, 262, g_stopwatch_running ? tr("alarmclock.pause") : tr("alarmclock.start"), COLOR_PRIMARY);
+    draw_button(290, 224, 430, 262, tr("alarmclock.lap"), COLOR_SUCCESS);
+    draw_button(500, 224, 640, 262, tr("alarmclock.reset"), COLOR_DANGER);
+    xapi_DrawMonoTextTop(g_window, 42, 296, tr("alarmclock.laps"), COLOR_TEXT);
     for (int i = 0; i < g_lap_count; ++i)
     {
         int source = g_lap_count - 1 - i;
         char total[48], split[48], row[112];
         format_elapsed(total, sizeof(total), g_lap_total[source]);
         format_elapsed(split, sizeof(split), g_lap_split[source]);
-        if (g_language == XJ380_LANGUAGE_EN_US)
-            snprintf(row, sizeof(row), "Lap %d  %s    +%s", g_lap_count - i, total, split);
-        else
-            snprintf(row, sizeof(row), "第%d圈  %s    +%s", g_lap_count - i, total, split);
+        snprintf(row, sizeof(row), tr("alarmclock.lap_format"), g_lap_count - i, total, split);
         xapi_DrawMonoTextTop(g_window, 42, 326 + i * 26, row, COLOR_MUTED);
     }
 }
@@ -576,7 +575,7 @@ static void save_alarm_form()
     int previous_count = g_alarm_count, previous_edit = g_edit_index;
     if (g_edit_index < 0 && g_alarm_count >= MAX_ALARMS)
     {
-        status("闹钟数量已达到上限。", "The alarm limit has been reached.");
+        status("alarmclock.the_alarm_limit_has_been_reached");
         return;
     }
     Alarm *alarm;
@@ -597,7 +596,7 @@ static void save_alarm_form()
     char time_text[8], message[96];
     format_hhmm(time_text, alarm->hour, alarm->minute);
     snprintf(message, sizeof(message), "%s %s",
-             tr("闹钟已保存", "Alarm saved for"), time_text);
+             tr("alarmclock.alarm_saved_for"), time_text);
     strncpy(g_status, message, sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
     redraw();
@@ -613,7 +612,7 @@ static void delete_alarm(int index)
     else if (g_edit_index > index) --g_edit_index;
     for (int i = index; i + 1 < g_alarm_count; ++i) g_alarms[i] = g_alarms[i + 1];
     memset(&g_alarms[--g_alarm_count], 0, sizeof(Alarm));
-    if (save_alarms()) status("闹钟已删除。", "Alarm deleted.");
+    if (save_alarms()) status("alarmclock.alarm_deleted");
     else
     {
         memcpy(g_alarms, previous, sizeof(previous));
@@ -628,7 +627,7 @@ static void dismiss_alarm()
     g_alarm_ringing = false;
     g_ringing_count = 0;
     stop_alarm_audio();
-    status("闹钟已停止。", "Alarm dismissed.");
+    status("alarmclock.alarm_dismissed");
 }
 
 static void add_lap()
@@ -671,7 +670,7 @@ static void process_click(int x, int y)
         else if (inside(x, y, 190, 350, 282, 394) && g_edit_index >= 0)
         {
             g_edit_index = -1;
-            status("已取消修改。", "Edit cancelled.");
+            status("alarmclock.edit_cancelled");
             return;
         }
         else if (inside(x, y, 34, 350, 282, 394) && g_edit_index < 0) { save_alarm_form(); return; }
@@ -686,8 +685,7 @@ static void process_click(int x, int y)
                     if (!prepare_alarm_edit() || i >= g_alarm_count) return;
                     g_alarms[i].enabled = !g_alarms[i].enabled;
                     if (save_alarms())
-                        status(g_alarms[i].enabled ? "闹钟已启用。" : "闹钟已停用。",
-                               g_alarms[i].enabled ? "Alarm enabled." : "Alarm disabled.");
+                        status(g_alarms[i].enabled ? "alarmclock.alarm_enabled" : "alarmclock.alarm_disabled");
                     else g_alarms[i].enabled = !g_alarms[i].enabled;
                 }
                 else if (inside(x, y, 604, row, 692, row + 34)) delete_alarm(i);
@@ -697,7 +695,7 @@ static void process_click(int x, int y)
                     g_edit_hour = g_alarms[i].hour;
                     g_edit_minute = g_alarms[i].minute;
                     g_edit_repeat_mask = g_alarms[i].repeat_mask;
-                    status("已载入闹钟，可调整时间和重复日期。", "Alarm loaded; edit its time and repeat days.");
+                    status("alarmclock.alarm_loaded_edit_its_time_and_repeat_days");
                 }
                 return;
             }
@@ -713,13 +711,13 @@ static void process_click(int x, int y)
                 UINT64 now = monotonic_ns();
                 if (now >= g_stopwatch_started) g_stopwatch_accumulated += (now - g_stopwatch_started) / 1000000ULL;
                 g_stopwatch_running = false;
-                status("秒表已暂停。", "Stopwatch paused.");
+                status("alarmclock.stopwatch_paused");
             }
             else
             {
                 g_stopwatch_started = monotonic_ns();
                 g_stopwatch_running = true;
-                status("秒表开始计时。", "Stopwatch started.");
+                status("alarmclock.stopwatch_started");
             }
             redraw();
         }
@@ -731,7 +729,7 @@ static void process_click(int x, int y)
             g_stopwatch_started = 0;
             g_lap_count = 0;
             g_last_lap_ms = 0;
-            status("秒表已复位。", "Stopwatch reset.");
+            status("alarmclock.stopwatch_reset");
         }
     }
 }
@@ -772,7 +770,7 @@ extern "C" int alarmclock_main_cpp(int argc, char *argv[], char *envp[])
 {
     (void)argc; (void)argv; (void)envp;
     g_language = xj380_read_language();
-    strncpy(g_status, tr("就绪。", "Ready."), sizeof(g_status) - 1);
+    strncpy(g_status, tr("alarmclock.ready"), sizeof(g_status) - 1);
     load_alarms();
     TimeType tm;
     memset(&tm, 0, sizeof(tm));
@@ -787,7 +785,7 @@ extern "C" int alarmclock_main_cpp(int argc, char *argv[], char *envp[])
     XWINDOW window = {};
     window.width = CLOCK_WIDTH;
     window.height = CLOCK_HEIGHT;
-    window.title = tr("闹钟与秒表", "Clock & Stopwatch");
+    window.title = tr("alarmclock.clock_stopwatch");
     window.sets = XWIN_NORMAL;
     xapi_CreateWindow(&g_window, &window);
     if (g_window == 0) return 1;

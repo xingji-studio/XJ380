@@ -1,5 +1,6 @@
 #include <x3api.h>
 #include <xpermissions.h>
+#include <xi18n.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -13,6 +14,13 @@ static const char *SYSTEM_DATA = "/system/activept.cfk";
 static HDLE window;
 static char selected[512];
 static char lines[64][144];
+static char display_lines[64][144];
+static int language;
+
+static const char *tr(const char *key, const char *fallback = NULL)
+{
+    return xapi_Translate(language, key, fallback);
+}
 static unsigned line_count;
 static unsigned event_read, event_write;
 struct Click { int x, y; };
@@ -37,9 +45,11 @@ static const char *role(UserType type)
     return type >= XUT_Root && type <= XUT_Custom ? names[type] : "Invalid";
 }
 
-static void log(const char *message)
+static void log(const char *message, const char *display = NULL)
 {
-    snprintf(lines[line_count++ % 64], sizeof(lines[0]), "%s", message);
+    unsigned slot = line_count++ % 64;
+    snprintf(lines[slot], sizeof(lines[0]), "%s", message);
+    snprintf(display_lines[slot], sizeof(display_lines[0]), "%s", display ? display : message);
     char serial[208];
     snprintf(serial, sizeof(serial), "PERMISSION_DEMO pid=%d mask=%u %s\n", getpid(), current_mask(), message);
     xapi_OutputSerial(serial);
@@ -86,7 +96,7 @@ static void probe_read(const char *name, const char *path)
 
 static void create_probe(const char *path, bool remove_after)
 {
-    log("Write probe: exclusive creation; an existing file will never be replaced.");
+    log("Write probe: exclusive creation; an existing file will never be replaced.", tr("permission_demo.history.exclusive_creation"));
     INT64 access = xapi_RequestFileAccess(path, XFA_WRITE | XFA_CREATE | XFA_EXCLUSIVE);
     result("authorize new file", access);
     if (access != 0) return;
@@ -107,7 +117,7 @@ static void baseline()
     char path[256];
     snprintf(path, sizeof(path), "/apps/permission-demo/baseline-%d-%llu.txt", getpid(),
              (unsigned long long)xapi_GetTimeNano());
-    log("Baseline performs raw I/O without permission prompts.");
+    log("Baseline performs raw I/O without permission prompts.", tr("permission_demo.history.baseline_raw"));
     int fd = raw_open(path, O_CREAT | O_EXCL | O_RDWR);
     bool own = fd >= 0;
     if (own)
@@ -152,7 +162,7 @@ static void export_report()
              (unsigned long long)xapi_GetTimeNano());
     INT64 access = xapi_RequestFileAccess(path, XFA_WRITE | XFA_CREATE | XFA_EXCLUSIVE);
     if (access != 0) { result("report access", access); return; }
-    log("Exporting the visible history plus earlier entries (up to 64); no file contents are included.");
+    log("Exporting the visible history plus earlier entries (up to 64); no file contents are included.", tr("permission_demo.history.exporting"));
     int fd = raw_open(path, O_CREAT | O_EXCL | O_WRONLY);
     if (fd < 0) { result("report create", fd); return; }
     UserInfo user = {};
@@ -219,21 +229,21 @@ static void action(unsigned id)
     {
         unsigned before = current_mask();
         path[0] = 0;
-        INT64 value = (INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, (char *)"选择文件（只选择，不读取）",
+        INT64 value = (INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, (char *)tr("permission_demo.picker_open"),
                                            selected[0] ? selected : (char *)SYSTEM_DATA, path, sizeof(path));
         if (value < 0) result("picker", value);
         else if (path[0])
         {
             snprintf(selected, sizeof(selected), "%s", path);
-            log("Selected a path; no file data has been read.");
+            log("Selected a path; no file data has been read.", tr("permission_demo.history.path_selected"));
             result("selected read query", xapi_QueryFileAccess(selected, XFA_READ));
         }
-        else log("Picker cancelled; the previous selection was kept.");
+        else log("Picker cancelled; the previous selection was kept.", tr("permission_demo.history.picker_cancelled"));
         log(before == current_mask() ? "PASS: picker did not grant any permission" : "FAIL: picker changed the mask");
         break;
     }
     case 7:
-        if (!selected[0]) log("Choose a file first.");
+        if (!selected[0]) log("Choose a file first.", tr("permission_demo.history.choose_first"));
         else probe_read("selected file read", selected);
         break;
     case 8:
@@ -242,11 +252,11 @@ static void action(unsigned id)
         snprintf(initial, sizeof(initial), "/apps/permission-demo/save-%d-%llu.txt", getpid(),
                  (unsigned long long)xapi_GetTimeNano());
         path[0] = 0;
-        INT64 value = (INT64)xapi_FileDialog(XAPI_FILE_DIALOG_SAVE, (char *)"新建测试文件（不覆盖）", initial,
+        INT64 value = (INT64)xapi_FileDialog(XAPI_FILE_DIALOG_SAVE, (char *)tr("permission_demo.picker_save"), initial,
                                            path, sizeof(path));
         if (value < 0) result("save picker", value);
         else if (path[0]) create_probe(path, false);
-        else log("Save picker cancelled; no file was created.");
+        else log("Save picker cancelled; no file was created.", tr("permission_demo.history.save_cancelled"));
         break;
     }
     case 9:
@@ -261,7 +271,7 @@ static void action(unsigned id)
     case 13:
         spawn("--queue-cs", false);
         spawn("--queue-nv", false);
-        log("Two children request independently; compare PID and the single visible dialog.");
+        log("Two children request independently; compare PID and the single visible dialog.", tr("permission_demo.history.queue_children"));
         break;
     case 14:
     {
@@ -277,7 +287,7 @@ static void action(unsigned id)
     }
     case 15: export_report(); break;
     case 16:
-        if (!selected[0]) log("Choose a file first.");
+        if (!selected[0]) log("Choose a file first.", tr("permission_demo.history.choose_first"));
         else result("query only; no consent", xapi_QueryFileAccess(selected, XFA_READ));
         break;
     case 17: spawn("--inherit-spawn", true); break;
@@ -289,17 +299,17 @@ static void action(unsigned id)
         UserInfo user = {};
         xapi_GetCurrentUser(&user);
         snprintf(path, sizeof(path), "/users/%s/picture", user.name);
-        log("Album queries do not request permissions; expected 0 or -13 for each independent operation.");
+        log("Album queries do not request permissions; expected 0 or -13 for each independent operation.", tr("permission_demo.history.album_queries"));
         result("album read/list query", xapi_QueryFileAccess(path, XFA_READ | XFA_LIST));
         result("album write query", xapi_QueryFileAccess(path, XFA_WRITE));
         result("album delete query", xapi_QueryFileAccess(path, XFA_REMOVE));
-        log("Ordinary Visitor/Root masks do not override album decisions. Picker selection never grants them.");
+        log("Ordinary Visitor/Root masks do not override album decisions. Picker selection never grants them.", tr("permission_demo.history.album_policy"));
         break;
     }
     case 22:
         spawn("--queue-special-read", false);
         spawn("--queue-special-write", false);
-        log("Special children share this executable's persisted decisions; only undecided items display.");
+        log("Special children share this executable's persisted decisions; only undecided items display.", tr("permission_demo.history.special_children"));
         break;
     case 23: spawn("--recheck-special", false); break;
     }
@@ -308,13 +318,31 @@ static void action(unsigned id)
     __atomic_store_n(&event_read, __atomic_load_n(&event_write, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
 
-static const char *buttons[] = {
-    "原始 R/W 测试", "共享资源免申请", "读取设置免申请", "列举系统目录 SV",
-    "读取系统文件 SR", "系统新文件 SW", "选择文件（不读写）", "读取已选文件",
-    "另存测试新文件", "逐项申请全部权限", "切换 Admin", "恢复 Visitor",
-    "新 Visitor 子进程", "两个进程排队申请", "fork / exec 继承", "导出测试报告",
-    "仅查询已选文件", "SpawnInherited 继承", "相册读取特殊权限", "相册写入特殊权限",
-    "相册删除特殊权限", "相册权限探针", "两个特殊申请排队", "新进程复用特殊权限"
+static const char *button_keys[] = {
+    "permission_demo.button.baseline",
+    "permission_demo.button.shared",
+    "permission_demo.button.settings",
+    "permission_demo.button.list_system",
+    "permission_demo.button.read_system",
+    "permission_demo.button.write_system",
+    "permission_demo.button.choose_file",
+    "permission_demo.button.read_selected",
+    "permission_demo.button.save_new",
+    "permission_demo.button.request_all",
+    "permission_demo.button.admin",
+    "permission_demo.button.visitor",
+    "permission_demo.button.new_child",
+    "permission_demo.button.queue_children",
+    "permission_demo.button.fork_exec",
+    "permission_demo.button.export_report",
+    "permission_demo.button.query_selected",
+    "permission_demo.button.spawn_inherited",
+    "permission_demo.button.album_read",
+    "permission_demo.button.album_write",
+    "permission_demo.button.album_delete",
+    "permission_demo.button.album_probe",
+    "permission_demo.button.queue_special",
+    "permission_demo.button.reuse_special",
 };
 
 static void draw_text(int x, int y, const char *text, UINT32 color = 0x233247ff)
@@ -329,29 +357,29 @@ static void paint()
     xapi_GetCurrentUser(&user);
     char header[256], bits[8];
     binary(current_mask(), bits);
-    snprintf(header, sizeof(header), "PID=%d  PPID=%d  Owner=%s  Type=%s  Mask=%s (%u)", getpid(), getppid(),
+    snprintf(header, sizeof(header), tr("permission_demo.identity"), getpid(), getppid(),
              user.name, role(user.user_type), bits, current_mask());
     draw_text(20, 42, header);
-    draw_text(20, 68, "位顺序：R W CS NV SV SR SW。缺失位为 1；用户拒绝和登录用户未拥有的位都会返回。 ");
-    static const char *names[] = {"申请 R", "申请 W", "申请 CS", "申请 NV", "申请 SV", "申请 SR", "申请 SW"};
+    draw_text(20, 68, tr("permission_demo.bits_help"));
+    static const char *names[] = {"permission_demo.bit.0", "permission_demo.bit.1", "permission_demo.bit.2", "permission_demo.bit.3", "permission_demo.bit.4", "permission_demo.bit.5", "permission_demo.bit.6"};
     for (unsigned i = 0; i < 7; ++i)
     {
         int x = 20 + i * 132;
         xapi_DrawRect(window, x, 98, x + 120, 132, current_mask() & (XPERM_R >> i) ? 0xd6edddff : 0xe2e7efff, true);
-        draw_text(x + 12, 106, names[i]);
+        draw_text(x + 12, 106, tr(names[i]));
     }
-    for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
+    for (unsigned i = 0; i < sizeof(button_keys) / sizeof(button_keys[0]); ++i)
     {
         int x = 20 + (i % 4) * 230, y = 150 + (i / 4) * 40;
         xapi_DrawRect(window, x, y, x + 218, y + 32, 0xdde7f6ff, true);
-        draw_text(x + 10, y + 7, buttons[i]);
+        draw_text(x + 10, y + 7, tr(button_keys[i]));
     }
-    snprintf(header, sizeof(header), "Selected: %.105s", selected[0] ? selected : "(none)");
+    snprintf(header, sizeof(header), tr("permission_demo.selected"), selected[0] ? selected : tr("permission_demo.none"));
     draw_text(20, 398, header);
     xapi_DrawRect(window, 16, 422, 944, 546, 0xffffffff, true);
     unsigned first = line_count > 6 ? line_count - 6 : 0;
-    for (unsigned i = first; i < line_count; ++i) draw_text(24, 430 + (i - first) * 18, lines[i % 64]);
-    draw_text(20, 554, "普通权限可重试；特殊权限会记住批准和拒绝。测试写入只新建文件，报告保存在本程序目录。", 0x596b82ff);
+    for (unsigned i = first; i < line_count; ++i) draw_text(24, 430 + (i - first) * 18, display_lines[i % 64]);
+    draw_text(20, 554, tr("permission_demo.footer"), 0x596b82ff);
     xapi_RefreshWindow(window);
     redraw = false;
 }
@@ -367,14 +395,15 @@ static void on_message(UINT64 type, UINT64 high, UINT64 low)
 
 extern "C" int main(int argc, char **argv, char **)
 {
-    // Do not load locale/settings/icons: a freshly launched test must still
+    // The language snapshot performs no I/O; do not load settings/icons. A fresh test must still
     // expose the exact Visitor baseline before its first user action.
     xj380_set_automatic_permissions(false);
+    language = xapi_GetLanguage();
     const char *mode = argc > 1 && argv[1] ? argv[1] : "";
     XWINDOW info = {};
     info.width = 960;
     info.height = 580;
-    info.title = (char *)"XJ380 权限测试 / Permission Demo";
+    info.title = (char *)tr("permission_demo.title");
     info.sets = XWIN_NORMAL;
     xapi_CreateWindow(&window, &info);
     if (!window) return 1;
@@ -389,7 +418,7 @@ extern "C" int main(int argc, char **argv, char **)
     if (!strcmp(mode, "--queue-cs") || !strcmp(mode, "--queue-nv"))
     {
         unsigned bit = !strcmp(mode, "--queue-cs") ? XPERM_CS : XPERM_NV;
-        log("Queue child: sending one request now. See PID in the trusted prompt.");
+        log("Queue child: sending one request now. See PID in the trusted prompt.", tr("permission_demo.history.queue_child"));
         result("queue child request", xapiRequestPermissions(user_permissions_from_mask(bit)));
     }
     if (!strcmp(mode, "--queue-special-read") || !strcmp(mode, "--queue-special-write"))
@@ -415,7 +444,7 @@ extern "C" int main(int argc, char **argv, char **)
                 unsigned column = (click.x - 20) / 230, row = (click.y - 150) / 40;
                 unsigned index = row * 4 + column;
                 if (column < 4 && (click.x - 20) % 230 <= 218 && (click.y - 150) % 40 <= 32 &&
-                    index < sizeof(buttons) / sizeof(buttons[0])) action(7 + index);
+                    index < sizeof(button_keys) / sizeof(button_keys[0])) action(7 + index);
             }
         }
         if (redraw) paint();

@@ -2,6 +2,7 @@
 #include <x3api.h>
 #include <ime_utf8.h>
 #include <krlibc.h>
+#include <stdio.h>
 #include <xj380_i18n.h>
 
 #define TASKMGR_WIDTH  860
@@ -80,29 +81,29 @@ static UINT64         g_last_memory_percent = 0;
 static UINT64 clamp_percent(UINT64 value);
 static void update_task_cpu_usage(UINT64 total_ticks);
 
-static char *taskmgr_tr(const char *zh_cn, const char *en_us)
+static char *taskmgr_tr(const char *key)
 {
-    return xj380_tr_lang(g_language, zh_cn, en_us);
+    return (char *)xapi_Translate(g_language, key, NULL);
 }
 
-static void set_status_text(const char *zh_cn, const char *en_us)
+static void set_status_text(const char *key)
 {
     memset(g_status, 0, sizeof(g_status));
-    strncpy(g_status, taskmgr_tr(zh_cn, en_us), sizeof(g_status) - 1);
+    strncpy(g_status, taskmgr_tr(key), sizeof(g_status) - 1);
 }
 
 static const char *status_name(UINT32 status)
 {
     switch (status)
     {
-    case 0: return taskmgr_tr("创建", "Created");
-    case 1: return taskmgr_tr("运行", "Running");
-    case 2: return taskmgr_tr("等待", "Waiting");
-    case 3: return taskmgr_tr("结束", "Ended");
-    case 4: return taskmgr_tr("启动", "Starting");
-    case 5: return taskmgr_tr("互斥", "Mutex");
-    case 6: return taskmgr_tr("退出", "Exited");
-    case 7: return taskmgr_tr("僵尸", "Zombie");
+    case 0: return taskmgr_tr("taskmgr.created");
+    case 1: return taskmgr_tr("taskmgr.running");
+    case 2: return taskmgr_tr("taskmgr.waiting");
+    case 3: return taskmgr_tr("taskmgr.ended");
+    case 4: return taskmgr_tr("taskmgr.starting");
+    case 5: return taskmgr_tr("taskmgr.mutex");
+    case 6: return taskmgr_tr("taskmgr.exited");
+    case 7: return taskmgr_tr("taskmgr.zombie");
     default: return "?";
     }
 }
@@ -111,9 +112,9 @@ static const char *level_name(UINT64 level)
 {
     switch (level)
     {
-    case 0: return taskmgr_tr("内核", "Kernel");
-    case 1: return taskmgr_tr("空闲", "Idle");
-    case 2: return taskmgr_tr("应用", "App");
+    case 0: return taskmgr_tr("taskmgr.kernel");
+    case 1: return taskmgr_tr("taskmgr.idle");
+    case 2: return taskmgr_tr("taskmgr.app");
     default: return "?";
     }
 }
@@ -393,8 +394,8 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
     if (right - left >= 160)
     {
         if (g_history_count == TASKMGR_HISTORY)
-            xtext_draw_mono_row(g_window, left, bottom, line_height, taskmgr_tr("60 秒前", "60s ago"), COLOR_MUTED);
-        char *now_label = taskmgr_tr("现在", "Now");
+            xtext_draw_mono_row(g_window, left, bottom, line_height, taskmgr_tr("taskmgr.60s_ago"), COLOR_MUTED);
+        char *now_label = taskmgr_tr("taskmgr.now");
         XTextMetrics now_metrics = xtext_metrics(XTEXT_FONT_MONO, 10, now_label);
         int now_width = now_metrics.ink_right - now_metrics.ink_left;
         int now_x = latest_x - now_width / 2;
@@ -406,7 +407,7 @@ static void draw_metric_chart(int x, int y, int width, int height, const char *t
 
 static int taskmgr_tab_width(int tab)
 {
-    const char *label = tab == TASKS_TAB ? taskmgr_tr("任务", "Tasks") : taskmgr_tr("性能", "Performance");
+    const char *label = tab == TASKS_TAB ? taskmgr_tr("taskmgr.tasks") : taskmgr_tr("taskmgr.performance");
     int width = xtext_metrics(XTEXT_FONT_MONO, 10, label).advance_x + 28;
     return width < 80 ? 80 : width;
 }
@@ -422,9 +423,9 @@ static void draw_tabs()
                   COLOR_PRIMARY, true);
     xapi_DrawLine(g_window, first_right, TASKMGR_TAB_Y, first_right, TASKMGR_TAB_Y + TASKMGR_TAB_H, COLOR_LINE);
     xtext_draw_mono_rect(g_window, 18, TASKMGR_TAB_Y, first_right - 18, TASKMGR_TAB_H,
-                          taskmgr_tr("任务", "Tasks"), g_tab == TASKS_TAB ? 0xffffffff : COLOR_TEXT);
+                          taskmgr_tr("taskmgr.tasks"), g_tab == TASKS_TAB ? 0xffffffff : COLOR_TEXT);
     xtext_draw_mono_rect(g_window, first_right, TASKMGR_TAB_Y, right - first_right, TASKMGR_TAB_H,
-                          taskmgr_tr("性能", "Performance"), g_tab == PERFORMANCE_TAB ? 0xffffffff : COLOR_TEXT);
+                          taskmgr_tr("taskmgr.performance"), g_tab == PERFORMANCE_TAB ? 0xffffffff : COLOR_TEXT);
 }
 
 static void render_performance()
@@ -433,27 +434,23 @@ static void render_performance()
     xapi_DrawRect(g_window, 18, 102, (UINT32)g_width - 18, (UINT32)g_height - 48, COLOR_LINE, false);
     if (!g_stats_valid)
     {
-        xapi_DrawMonoTextTop(g_window, 34, 122, taskmgr_tr("性能数据不可用", "Performance data unavailable"), COLOR_DANGER);
+        xapi_DrawMonoTextTop(g_window, 34, 122, taskmgr_tr("taskmgr.performance_data_unavailable"), COLOR_DANGER);
         return;
     }
 
     char cpu[32], memory[64], value[24];
     uint64_to_string(g_last_cpu_percent, value, sizeof(value));
-    strcpy(cpu, taskmgr_tr("CPU 利用率: ", "CPU usage: "));
-    strcat(cpu, value);
-    strcat(cpu, "%");
+    snprintf(cpu, sizeof(cpu), "%s%s%%", taskmgr_tr("taskmgr.cpu_usage"), value);
     UINT64 used_bytes = g_stats.memory_total_bytes > g_stats.memory_free_bytes
                             ? g_stats.memory_total_bytes - g_stats.memory_free_bytes : 0;
     uint64_to_string(used_bytes / (1024 * 1024), value, sizeof(value));
-    strcpy(memory, taskmgr_tr("内存占用: ", "Memory: "));
-    strcat(memory, value);
-    strcat(memory, "M / ");
+    snprintf(memory, sizeof(memory), "%s%sM / ", taskmgr_tr("taskmgr.memory"), value);
     uint64_to_string(g_stats.memory_total_bytes / (1024 * 1024), value, sizeof(value));
-    strcat(memory, value);
-    strcat(memory, "M ( ");
+    size_t memory_length = strlen(memory);
+    snprintf(memory + memory_length, sizeof(memory) - memory_length, "%sM ( ", value);
     uint64_to_string(g_last_memory_percent, value, sizeof(value));
-    strcat(memory, value);
-    strcat(memory, "%)");
+    memory_length = strlen(memory);
+    snprintf(memory + memory_length, sizeof(memory) - memory_length, "%s%%)", value);
     xapi_DrawMonoTextTop(g_window, 34, 114, cpu, COLOR_TEXT);
     xapi_DrawMonoTextTop(g_window, 250, 114, memory, COLOR_TEXT);
 
@@ -461,13 +458,13 @@ static void render_performance()
     int chart_height = ((int)g_height - 214) / 2;
     if (chart_width < 100 || chart_height < 64)
     {
-        xapi_DrawMonoTextTop(g_window, 34, 146, taskmgr_tr("窗口过小，无法显示图表。", "Window is too small for charts."),
+        xapi_DrawMonoTextTop(g_window, 34, 146, taskmgr_tr("taskmgr.window_is_too_small_for_charts"),
                         COLOR_MUTED);
         return;
     }
-    draw_metric_chart(28, 146, chart_width, chart_height, taskmgr_tr("CPU", "CPU"), "%", g_cpu_history, COLOR_CPU,
+    draw_metric_chart(28, 146, chart_width, chart_height, taskmgr_tr("taskmgr.cpu"), "%", g_cpu_history, COLOR_CPU,
                       COLOR_CPU_FILL);
-    draw_metric_chart(28, 156 + chart_height, chart_width, chart_height, taskmgr_tr("内存", "Memory"), "%",
+    draw_metric_chart(28, 156 + chart_height, chart_width, chart_height, taskmgr_tr("taskmgr.memory_2"), "%",
                       g_memory_history, COLOR_MEMORY, COLOR_MEMORY_FILL);
 }
 
@@ -553,27 +550,26 @@ static void render()
     clamp_scroll();
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, COLOR_BG, true);
     xapi_DrawRect(g_window, 0, 0, (UINT32)g_width - 1, 56, COLOR_HEADER, true);
-    xtext_draw_mono_row(g_window, 20, 16, 27, taskmgr_tr("任务管理器", "Task Manager"), 0xffffffff);
+    xtext_draw_mono_row(g_window, 20, 16, 27, taskmgr_tr("taskmgr.task_manager"), 0xffffffff);
 
     char summary[96];
     char count_text[24];
     uint64_to_string(g_task_count, count_text, sizeof(count_text));
     if (g_tab == TASKS_TAB)
     {
-        strcpy(summary, taskmgr_tr("线程数: ", "Threads: "));
-        strcat(summary, count_text);
-        strcat(summary, taskmgr_tr("    单击一行后可结束应用进程。", "    Select an app row to end it."));
+        snprintf(summary, sizeof(summary), "%s%s%s", taskmgr_tr("taskmgr.threads"), count_text,
+                 taskmgr_tr("taskmgr.select_an_app_row_to_end_it"));
     }
     else
     {
-        strcpy(summary, taskmgr_tr("系统性能监控", "System performance"));
+        snprintf(summary, sizeof(summary), "%s", taskmgr_tr("taskmgr.system_performance"));
     }
     xtext_draw_mono_row(g_window, 160, 16, 27, summary, 0xdce6f2ff);
 
     if (g_tab == TASKS_TAB)
     {
-        draw_button((int)g_width - 240, 16, (int)g_width - 156, 42, taskmgr_tr("刷新", "Refresh"), COLOR_PRIMARY);
-        draw_button((int)g_width - 144, 16, (int)g_width - 24, 42, taskmgr_tr("结束进程", "End Process"),
+        draw_button((int)g_width - 240, 16, (int)g_width - 156, 42, taskmgr_tr("taskmgr.refresh"), COLOR_PRIMARY);
+        draw_button((int)g_width - 144, 16, (int)g_width - 24, 42, taskmgr_tr("taskmgr.end_process"),
                     selected_process_can_end() ? COLOR_DANGER : COLOR_DISABLED);
     }
 
@@ -592,14 +588,14 @@ static void render()
 
     xapi_DrawMonoTextTop(g_window, 26, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), (char *)"PID", COLOR_MUTED);
     xapi_DrawMonoTextTop(g_window, 72, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), (char *)"TID", COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 122, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("进程", "Process"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 266, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("线程", "Thread"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 410, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("进程态", "P-State"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 494, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("线程态", "T-State"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 578, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("层级", "Level"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 642, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("线程", "Th"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 702, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("窗口", "Win"), COLOR_MUTED);
-    xapi_DrawMonoTextTop(g_window, 754, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("内存", "Mem"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 122, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.process"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 266, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.thread"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 410, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.p_state"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 494, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.t_state"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 578, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.level"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 642, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.th"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 702, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.win"), COLOR_MUTED);
+    xapi_DrawMonoTextTop(g_window, 754, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10), taskmgr_tr("taskmgr.mem"), COLOR_MUTED);
     if (g_sort_mode == TASK_SORT_MEMORY_DESC || g_sort_mode == TASK_SORT_MEMORY_ASC)
         xapi_DrawMonoTextTop(g_window, 796, xtext_reference_y(102, 24, XTEXT_FONT_MONO, 10),
                         g_sort_mode == TASK_SORT_MEMORY_DESC ? (char *)"v" : (char *)"^", COLOR_PRIMARY);
@@ -634,7 +630,7 @@ static void end_selected_process()
     if (!selected_process_can_end())
     {
         g_language = xj380_read_language();
-        set_status_text("请先选择一个应用进程。", "Select an app process first.");
+        set_status_text("taskmgr.select_an_app_process_first");
         g_need_redraw = true;
         return;
     }
@@ -646,18 +642,14 @@ static void end_selected_process()
 
     if (ret == 0)
     {
-        strcpy(g_status, taskmgr_tr("已结束 PID ", "Ended PID "));
-        strcat(g_status, pid_text);
-        strcat(g_status, ".");
+        snprintf(g_status, sizeof(g_status), "%s%s.", taskmgr_tr("taskmgr.ended_pid"), pid_text);
         g_selected_index = -1;
         g_selected_pid = 0;
         g_selected_tid = 0;
     }
     else
     {
-        strcpy(g_status, taskmgr_tr("结束 PID 失败 ", "Failed to end PID "));
-        strcat(g_status, pid_text);
-        strcat(g_status, ".");
+        snprintf(g_status, sizeof(g_status), "%s%s.", taskmgr_tr("taskmgr.failed_to_end_pid"), pid_text);
     }
     load_tasks();
     g_need_redraw = true;
@@ -685,7 +677,7 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         else if (g_tab == TASKS_TAB && in_rect(hData, lData, (int)g_width - 240, 16, (int)g_width - 156, 42))
         {
             load_tasks();
-            set_status_text("已刷新。", "Refreshed.");
+            set_status_text("taskmgr.refreshed");
             g_need_redraw = true;
         }
         else if (g_tab == TASKS_TAB && in_rect(hData, lData, (int)g_width - 144, 16, (int)g_width - 24, 42))
@@ -699,11 +691,11 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             else g_sort_mode = TASK_SORT_MEMORY_DESC;
             load_tasks();
             if (g_sort_mode == TASK_SORT_MEMORY_DESC)
-                set_status_text("已按内存占用降序排列。", "Sorted by memory usage descending.");
+                set_status_text("taskmgr.sorted_by_memory_usage_descending");
             else if (g_sort_mode == TASK_SORT_MEMORY_ASC)
-                set_status_text("已按内存占用升序排列。", "Sorted by memory usage ascending.");
+                set_status_text("taskmgr.sorted_by_memory_usage_ascending");
             else
-                set_status_text("已恢复任务顺序。", "Restored task order.");
+                set_status_text("taskmgr.restored_task_order");
             g_need_redraw = true;
         }
         else if (g_tab == TASKS_TAB && in_rect(hData, lData, 806, 102, (int)g_width - 18, 125))
@@ -713,11 +705,11 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             else g_sort_mode = TASK_SORT_CPU_DESC;
             load_tasks();
             if (g_sort_mode == TASK_SORT_CPU_DESC)
-                set_status_text("已按 CPU 占用降序排列。", "Sorted by CPU usage descending.");
+                set_status_text("taskmgr.sorted_by_cpu_usage_descending");
             else if (g_sort_mode == TASK_SORT_CPU_ASC)
-                set_status_text("已按 CPU 占用升序排列。", "Sorted by CPU usage ascending.");
+                set_status_text("taskmgr.sorted_by_cpu_usage_ascending");
             else
-                set_status_text("已恢复任务顺序。", "Restored task order.");
+                set_status_text("taskmgr.restored_task_order");
             g_need_redraw = true;
         }
         else if (g_tab == TASKS_TAB && lData >= TASKMGR_TABLE_Y && lData < g_height - 48)
@@ -729,11 +721,9 @@ static void taskmgr_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
                 g_selected_index = index;
                 g_selected_pid = g_tasks[index].pid;
                 g_selected_tid = g_tasks[index].tid;
-                strcpy(g_status, taskmgr_tr("已选择 PID ", "Selected PID "));
                 char pid_text[24];
                 uint64_to_string(g_selected_pid, pid_text, sizeof(pid_text));
-                strcat(g_status, pid_text);
-                strcat(g_status, ".");
+                snprintf(g_status, sizeof(g_status), "%s%s.", taskmgr_tr("taskmgr.selected_pid"), pid_text);
                 g_need_redraw = true;
             }
         }
@@ -766,8 +756,8 @@ static int taskmgr_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     g_language = xj380_read_language();
-    set_status_text("就绪。", "Ready.");
-    window.title = taskmgr_tr("任务管理器", "Task Manager");
+    set_status_text("taskmgr.ready");
+    window.title = taskmgr_tr("taskmgr.task_manager");
     window.width = TASKMGR_WIDTH;
     window.height = TASKMGR_HEIGHT;
     window.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;

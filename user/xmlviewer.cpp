@@ -68,9 +68,9 @@ static int            g_language = XJ380_LANGUAGE_ZH_CN;
 static const char *g_defaultXml =
     "<node1><node2 attribute=\"3\"></node2><node3><node4>something</node4><node4>something</node4></node3></node1>";
 
-static char *xmlv_tr(const char *zh_cn, const char *en_us)
+static char *xmlv_tr(const char *key, const char *fallback)
 {
-    return xj380_tr_lang(g_language, zh_cn, en_us);
+    return (char *)xapi_Translate(g_language, key, fallback);
 }
 
 static int xmlv_min(int a, int b)
@@ -361,7 +361,7 @@ static void xmlv_parseInput()
 
     if (g_inputLen == 0)
     {
-        xmlv_setStatus(xmlv_tr("输入为空", "Input is empty"));
+        xmlv_setStatus(xmlv_tr("xmlviewer.ui.input_is_empty", "输入为空"));
         g_needRedraw = true;
         return;
     }
@@ -371,12 +371,12 @@ static void xmlv_parseInput()
     {
         g_treeValid = true;
         xmlv_rebuildLines();
-        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("解析成功，行数=%d", "Parse OK, lines=%d"), g_lineCount);
+        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("xmlviewer.ui.parse_ok_lines", "解析成功，行数=%d"), g_lineCount);
     }
     else
     {
         g_treeValid = false;
-        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("解析失败，代码=%d", "Parse failed, code=%d"), ret);
+        snprintf(g_status, XMLV_STATUS_MAX, xmlv_tr("xmlviewer.ui.parse_failed_code", "解析失败，代码=%d"), ret);
     }
     g_needRedraw = true;
 }
@@ -406,7 +406,7 @@ static void xmlv_clearInput()
 {
     g_inputLen = 0;
     g_input[0] = '\0';
-    xmlv_setStatus(xmlv_tr("输入已清空", "Input cleared"));
+    xmlv_setStatus(xmlv_tr("xmlviewer.ui.input_cleared", "输入已清空"));
     g_needRedraw = true;
 }
 
@@ -442,10 +442,9 @@ static void xmlv_drawUi()
     xapi_DrawRect(g_handle, 0, 0, (UINT32)g_width - 1, (UINT32)g_height - 1, 0xf6f8faff, true);
 
     xapi_DrawRect(g_handle, 0, XMLV_HEADER_Y1, (UINT32)g_width - 1, XMLV_HEADER_Y2, 0xe4e9efff, true);
-    xtext_draw_ui_row(g_handle, XMLV_PADDING, XMLV_HEADER_Y1, header_height, xmlv_tr("XML 浏览器", "XML Viewer"), 11, 0x0a1929ff);
+    xtext_draw_ui_row(g_handle, XMLV_PADDING, XMLV_HEADER_Y1, header_height, xmlv_tr("xmlviewer.ui.xml_viewer", "XML 浏览器"), 11, 0x0a1929ff);
     xtext_draw_ui_row(g_handle, 150, XMLV_HEADER_Y1, header_height,
-                  xmlv_tr("输入 XML 后按 Enter 或解析。点击 [+]/[-] 行可折叠。",
-                           "Enter XML, then press Enter or Parse. Click [+]/[-] to fold."),
+                  xmlv_tr("xmlviewer.ui.enter_xml_then_press_enter_or_parse_click_to_fold", "输入 XML 后按 Enter 或解析。点击 [+]/[-] 行可折叠。"),
                   10,
                   0x2b3a49ff);
 
@@ -455,11 +454,11 @@ static void xmlv_drawUi()
 
     xapi_DrawRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1, xmlv_parseBtnX2(), XMLV_INPUT_Y2, 0x2d8cf0ff, true);
     xapi_DrawTextInRect(g_handle, xmlv_parseBtnX1(), XMLV_INPUT_Y1,
-                        xmlv_parseBtnX2() - xmlv_parseBtnX1() + 1, input_height, xmlv_tr("解析", "Parse"), 11, 0xffffffff);
+                        xmlv_parseBtnX2() - xmlv_parseBtnX1() + 1, input_height, xmlv_tr("xmlviewer.ui.parse", "解析"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1, xmlv_clearBtnX2(), XMLV_INPUT_Y2, 0x6c757dff, true);
     xapi_DrawTextInRect(g_handle, xmlv_clearBtnX1(), XMLV_INPUT_Y1,
-                        xmlv_clearBtnX2() - xmlv_clearBtnX1() + 1, input_height, xmlv_tr("清空", "Clear"), 11, 0xffffffff);
+                        xmlv_clearBtnX2() - xmlv_clearBtnX1() + 1, input_height, xmlv_tr("xmlviewer.ui.clear", "清空"), 11, 0xffffffff);
 
     xapi_DrawRect(g_handle, XMLV_PADDING, XMLV_STATUS_Y1, (UINT32)g_width - XMLV_PADDING, XMLV_STATUS_Y2, 0xffffffff,
                   true);
@@ -651,7 +650,7 @@ int main(int argc, char *argv[], char *envp[])
 
     XWINDOW win;
     g_language = xj380_read_language();
-    win.title  = xmlv_tr("XML 浏览器", "XML Viewer");
+    win.title  = xmlv_tr("xmlviewer.ui.xml_viewer", "XML 浏览器");
     win.width  = XMLV_WINDOW_WIDTH;
     win.height = XMLV_WINDOW_HEIGHT;
     win.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -661,7 +660,7 @@ int main(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_handle, xmlv_messagePrcor);
 
     xmlv_setDefaultInput();
-    xmlv_setStatus(xmlv_tr("就绪", "Ready"));
+    xmlv_setStatus(xmlv_tr("xmlviewer.ui.ready", "就绪"));
     xmlv_parseInput();
     g_needRedraw = true;
 

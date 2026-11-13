@@ -35,7 +35,6 @@ installer_ui::NativeModel model;
 char notice[192];
 unsigned poll_ticks;
 
-char *tr(const char *zh, const char *en) { return xj380_tr_lang(language, zh, en); }
 
 bool inside(UINT64 x, UINT64 y, int left, int top, int right, int bottom)
 {
@@ -78,7 +77,7 @@ bool authorize()
     if (xapi_GetCurrentPermissions(&permissions) == 0 &&
         (user_permission_mask(permissions) & required) == required) return true;
     if (xapi_LiftPermissions(XUT_Admin) == 0) return true;
-    set_notice(tr("未获得 Admin 权限；没有提交安装请求。", "Admin access was denied; no install was submitted."));
+    set_notice(xapi_Translate(language, "installer.admin_access_was_denied_no_install_was_submitted", NULL));
     return false;
 }
 
@@ -115,28 +114,26 @@ void header(const char *subtitle)
 {
     rect(0, 0, (int)width - 1, (int)height - 1, background);
     rect(0, 0, (int)width - 1, 92, 0x0F5FB8FF);
-    label(24, 20, tr("XJ380 安装程序", "XJ380 Installer"), white);
+    label(24, 20, xapi_Translate(language, "installer.xj380_installer", NULL), white);
     label(24, 56, subtitle, 0xE7F3FFFF);
     button((int)width - 292, 20, (int)width - 202, 60, "中文");
     button((int)width - 192, 20, (int)width - 102, 60, "English");
-    button((int)width - 92, 20, (int)width - 16, 60, tr("关闭", "Close"));
+    button((int)width - 92, 20, (int)width - 16, 60, xapi_Translate(language, "installer.close", NULL));
 }
 
 void footer()
 {
     if (notice[0]) label(24, (int)height - 94, notice, 0xFFE3ADFF);
     else if (page == Home)
-        label(24, (int)height - 94, tr("方向键选择；Enter 核对；F2 语言；F5 刷新。",
-                                      "Arrows: select; Enter: review; F2: language; F5: refresh."), white);
+        label(24, (int)height - 94, xapi_Translate(language, "installer.arrows_select_enter_review_f2_language_f5_refresh", NULL), white);
     else if (page == Confirm)
-        label(24, (int)height - 94, tr("Esc 返回；F8 确认清空所选磁盘并安装。",
-                                      "Esc: back; F8: erase the selected disk and install."), white);
+        label(24, (int)height - 94, xapi_Translate(language, "installer.esc_back_f8_erase_the_selected_disk_and_install", NULL), white);
     else if (model.succeeded())
-        label(24, (int)height - 94, tr("F12 关闭计算机。", "F12: shut down."), white);
+        label(24, (int)height - 94, xapi_Translate(language, "installer.f12_shut_down", NULL), white);
     if (model.error)
     {
         char value[96];
-        snprintf(value, sizeof(value), "%s %lld", tr("服务状态:", "Service status:"), (long long)model.error);
+        snprintf(value, sizeof(value), "%s %lld", xapi_Translate(language, "installer.service_status", NULL), (long long)model.error);
         label(24, (int)height - 120, value, 0xFFE3ADFF);
     }
 }
@@ -145,31 +142,30 @@ void unavailable()
 {
     if (!model.have_info)
     {
-        label(44, 158, tr("当前系统未提供可用的原生安装会话。", "No native installer session is available."), red);
-        label(44, 198, tr("没有调用旧安装写入路径。", "No legacy installation write path was invoked."), muted);
+        label(44, 158, xapi_Translate(language, "installer.no_native_installer_session_is_available", NULL), red);
+        label(44, 198, xapi_Translate(language, "installer.no_legacy_installation_write_path_was_invoked", NULL), muted);
     }
     else if (model.info.filesystem != XJ_INST_NATIVE_FILESYSTEM_EXT4 ||
              !(model.info.flags & XJ_INST_NATIVE_INFO_EXT4))
     {
-        label(44, 158, tr("当前介质不支持新的 ext4 安装路径。", "This media does not support native ext4 installation."), red);
-        label(44, 198, tr("请使用支持 ext4 的安装介质。", "Use ext4 installation media."), muted);
+        label(44, 158, xapi_Translate(language, "installer.this_media_does_not_support_native_ext4_installation", NULL), red);
+        label(44, 198, xapi_Translate(language, "installer.use_ext4_installation_media", NULL), muted);
     }
     else
     {
-        label(44, 158, tr("启动验证或安装配置尚未就绪，磁盘写入已禁用。",
-                         "Boot validation or the installation profile is not ready; writes are disabled."), red);
+        label(44, 158, xapi_Translate(language, "installer.boot_validation_or_the_installation_profile_is_not_ready_writes_a", NULL), red);
     }
 }
 
 void draw_home()
 {
-    header(tr("全新安装：选择目标硬盘", "Fresh installation: choose the target disk"));
+    header(xapi_Translate(language, "installer.fresh_installation_choose_the_target_disk", NULL));
     rect(24, 112, (int)width - 24, (int)height - 142, panel);
     if (!model.ready()) unavailable();
     else
     {
         int left = left_width();
-        label(40, 128, tr("选择将被清空的目标硬盘", "Choose the target disk to erase"));
+        label(40, 128, xapi_Translate(language, "installer.choose_the_target_disk_to_erase", NULL));
         unsigned rows = visible_rows();
         for (unsigned row = 0; row < rows && first_row + row < model.targets.count; ++row)
         {
@@ -183,57 +179,54 @@ void draw_home()
             label(50, y + 12, value);
         }
         if (!model.targets.count)
-            label(44, 176, tr("没有通过检查的可安装目标。", "No eligible installation target was found."), muted);
+            label(44, 176, xapi_Translate(language, "installer.no_eligible_installation_target_was_found", NULL), muted);
         int x = left + 24;
-        label(x, 132, tr("全新安装完整安装包", "Fresh install of the complete package"), blue);
-        label(x, 180, tr("主分区文件系统: ext4", "System filesystem: ext4"));
-        label(x, 230, tr("UEFI 引导分区: FAT32", "UEFI boot partition: FAT32"));
+        label(x, 132, xapi_Translate(language, "installer.fresh_install_of_the_complete_package", NULL), blue);
+        label(x, 180, xapi_Translate(language, "installer.system_filesystem_ext4", NULL));
+        label(x, 230, xapi_Translate(language, "installer.uefi_boot_partition_fat32", NULL));
         if (height >= 600)
         {
-            label(x, 290, tr("目标语言保持安装包设置。", "Keep the package's target language."));
-            label(x, 330, tr("全新安装；会删除原有用户和文件。", "Fresh install; existing users and files are erased."), muted);
-            label(x, 370, tr("开始前将复核容量和磁盘状态。", "Capacity and disk state are rechecked at start."), muted);
+            label(x, 290, xapi_Translate(language, "installer.keep_the_package_s_target_language", NULL));
+            label(x, 330, xapi_Translate(language, "installer.fresh_install_existing_users_and_files_are_erased", NULL), muted);
+            label(x, 370, xapi_Translate(language, "installer.capacity_and_disk_state_are_rechecked_at_start", NULL), muted);
         }
         int controls = (int)height - 194;
-        button(40, controls, 124, controls + 36, tr("上页", "Prev"), first_row != 0);
-        button(136, controls, 220, controls + 36, tr("下页", "Next"), first_row + rows < model.targets.count);
+        button(40, controls, 124, controls + 36, xapi_Translate(language, "installer.prev", NULL), first_row != 0);
+        button(136, controls, 220, controls + 36, xapi_Translate(language, "installer.next", NULL), first_row + rows < model.targets.count);
         char count[80];
-        snprintf(count, sizeof(count), "%u %s", model.targets.count, tr("个候选目标", "eligible targets"));
+        snprintf(count, sizeof(count), "%u %s", model.targets.count, xapi_Translate(language, "installer.eligible_targets", NULL));
         label(238, controls + 8, count, muted);
     }
-    button(24, (int)height - 60, 174, (int)height - 20, tr("刷新目标", "Refresh targets"));
+    button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.refresh_targets", NULL));
     button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-           tr("下一步 (Enter)", "Review (Enter)"), model.can_confirm());
+           xapi_Translate(language, "installer.review_enter", NULL), model.can_confirm());
     footer();
 }
 
 void draw_confirm()
 {
-    header(tr("请核对目标；确认后将清空整块硬盘。", "Verify the target; confirmation erases the entire disk."));
+    header(xapi_Translate(language, "installer.verify_the_target_confirmation_erases_the_entire_disk", NULL));
     rect(24, 112, (int)width - 24, (int)height - 142, panel);
     if (model.can_confirm())
     {
         const auto &target = model.targets.targets[model.selected];
         char capacity[48], value[192];
         bytes_text(target.bytes, capacity, sizeof(capacity));
-        snprintf(value, sizeof(value), "%s: %s  %s", tr("目标", "Target"), target.name, capacity);
+        snprintf(value, sizeof(value), "%s: %s  %s", xapi_Translate(language, "installer.target", NULL), target.name, capacity);
         label(44, 148, value, blue);
-        label(44, 202, tr("此目标上的全部分区和现有数据都会被删除。",
-                         "All partitions and existing data on this target will be removed."), red);
+        label(44, 202, xapi_Translate(language, "installer.all_partitions_and_existing_data_on_this_target_will_be_removed", NULL), red);
         snprintf(value, sizeof(value), "%s: %s   /   %s: FAT32",
-                 tr("主分区", "System partition"),
+                 xapi_Translate(language, "installer.system_partition", NULL),
                  "ext4",
-                 tr("引导分区", "Boot partition"));
+                 xapi_Translate(language, "installer.boot_partition", NULL));
         label(44, 254, value);
-        label(44, 300, tr("安装完整包；目标语言保持包内设置。",
-                         "Install the complete package and keep its target-language setting."));
+        label(44, 300, xapi_Translate(language, "installer.install_the_complete_package_and_keep_its_target_language_setting", NULL));
         if (height >= 600)
-            label(44, 346, tr("这是全新安装，会删除原有用户。",
-                             "Fresh installation erases existing users."), muted);
+            label(44, 346, xapi_Translate(language, "installer.fresh_installation_erases_existing_users", NULL), muted);
     }
-    button(24, (int)height - 60, 174, (int)height - 20, tr("返回", "Back"));
+    button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.back", NULL));
     button((int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20,
-           tr("清空并安装 (F8)", "Erase and install (F8)"), model.can_confirm());
+           xapi_Translate(language, "installer.erase_and_install_f8", NULL), model.can_confirm());
     footer();
 }
 
@@ -241,57 +234,54 @@ const char *progress_stage_text(unsigned stage)
 {
     switch (stage)
     {
-        case XJ_INST_NATIVE_STAGE_PREFLIGHT: return tr("检查目标与安装包", "Checking target and packages");
-        case XJ_INST_NATIVE_STAGE_PARTITIONING: return tr("建立和校验分区表", "Building and verifying the partition table");
-        case XJ_INST_NATIVE_STAGE_FORMATTING: return tr("格式化主分区", "Formatting the system partition");
-        case XJ_INST_NATIVE_STAGE_DIRECTORIES: return tr("创建系统目录", "Creating system directories");
-        case XJ_INST_NATIVE_STAGE_COPYING: return tr("写入系统文件", "Writing system files");
-        case XJ_INST_NATIVE_STAGE_LINKS: return tr("建立文件链接", "Creating file links");
-        case XJ_INST_NATIVE_STAGE_METADATA: return tr("写入文件属性", "Writing file attributes");
-        case XJ_INST_NATIVE_STAGE_BUILDING_ESP: return tr("建立引导分区", "Building the boot partition");
-        case XJ_INST_NATIVE_STAGE_VERIFYING_ROOT: return tr("完整读回校验系统分区", "Verifying the complete system partition");
-        case XJ_INST_NATIVE_STAGE_VERIFYING_ESP: return tr("校验引导分区", "Verifying the boot partition");
-        case XJ_INST_NATIVE_STAGE_ACTIVATING: return tr("同步并发布启动配置", "Syncing and publishing boot configuration");
-        case XJ_INST_NATIVE_STAGE_COMPLETE: return tr("安装完成", "Installation complete");
-        default: return tr("等待安装任务", "Waiting for the installation job");
+        case XJ_INST_NATIVE_STAGE_PREFLIGHT: return xapi_Translate(language, "installer.checking_target_and_packages", NULL);
+        case XJ_INST_NATIVE_STAGE_PARTITIONING: return xapi_Translate(language, "installer.building_and_verifying_the_partition_table", NULL);
+        case XJ_INST_NATIVE_STAGE_FORMATTING: return xapi_Translate(language, "installer.formatting_the_system_partition", NULL);
+        case XJ_INST_NATIVE_STAGE_DIRECTORIES: return xapi_Translate(language, "installer.creating_system_directories", NULL);
+        case XJ_INST_NATIVE_STAGE_COPYING: return xapi_Translate(language, "installer.writing_system_files", NULL);
+        case XJ_INST_NATIVE_STAGE_LINKS: return xapi_Translate(language, "installer.creating_file_links", NULL);
+        case XJ_INST_NATIVE_STAGE_METADATA: return xapi_Translate(language, "installer.writing_file_attributes", NULL);
+        case XJ_INST_NATIVE_STAGE_BUILDING_ESP: return xapi_Translate(language, "installer.building_the_boot_partition", NULL);
+        case XJ_INST_NATIVE_STAGE_VERIFYING_ROOT: return xapi_Translate(language, "installer.verifying_the_complete_system_partition", NULL);
+        case XJ_INST_NATIVE_STAGE_VERIFYING_ESP: return xapi_Translate(language, "installer.verifying_the_boot_partition", NULL);
+        case XJ_INST_NATIVE_STAGE_ACTIVATING: return xapi_Translate(language, "installer.syncing_and_publishing_boot_configuration", NULL);
+        case XJ_INST_NATIVE_STAGE_COMPLETE: return xapi_Translate(language, "installer.installation_complete", NULL);
+        default: return xapi_Translate(language, "installer.waiting_for_the_installation_job", NULL);
     }
 }
 
 void draw_progress()
 {
-    header(tr("关闭此界面不会取消已提交的内核任务。", "Closing this UI does not cancel a submitted kernel job."));
+    header(xapi_Translate(language, "installer.closing_this_ui_does_not_cancel_a_submitted_kernel_job", NULL));
     rect(24, 112, (int)width - 24, (int)height - 142, panel);
-    const char *title = tr("请求已提交，等待任务状态。", "Request submitted; waiting for job status.");
+    const char *title = xapi_Translate(language, "installer.request_submitted_waiting_for_job_status", NULL);
     UINT32 color = blue;
     if (model.query_failed)
     {
-        title = tr("无法查询状态；任务可能仍在运行。请勿断电。",
-            "Status is unavailable; the job may still be running. Keep power on.");
+        title = xapi_Translate(language, "installer.status_is_unavailable_the_job_may_still_be_running_keep_power_on", NULL);
         color = red;
     }
     else if (model.uncertain())
     {
-        title = tr("写入结果未知，任务已隔离；不要自动重试。",
-            "The write outcome is unknown or quarantined. Do not retry automatically.");
+        title = xapi_Translate(language, "installer.the_write_outcome_is_unknown_or_quarantined_do_not_retry_automati", NULL);
         color = red;
     }
     else if (model.succeeded())
     {
-        title = tr("安装已完成并持久化验证。", "Installation completed and passed durable verification.");
+        title = xapi_Translate(language, "installer.installation_completed_and_passed_durable_verification", NULL);
         color = green;
     }
     else if (model.have_job)
     {
         if (model.job.state == XJ_INST_NATIVE_JOB_QUEUED)
-            title = tr("任务已排队；开始前仍会复核目标。", "Job queued; the target will be revalidated before writes.");
+            title = xapi_Translate(language, "installer.job_queued_the_target_will_be_revalidated_before_writes", NULL);
         else if (model.job.state == XJ_INST_NATIVE_JOB_RUNNING)
-            title = tr("正在建立和校验分区，请保持电源。", "Building and verifying partitions. Keep power on.");
+            title = xapi_Translate(language, "installer.building_and_verifying_partitions_keep_power_on", NULL);
         else if (model.job.state == XJ_INST_NATIVE_JOB_CANCELLED)
-            title = tr("排队任务已取消。", "The queued job was cancelled.");
+            title = xapi_Translate(language, "installer.the_queued_job_was_cancelled", NULL);
         else if (model.job.state == XJ_INST_NATIVE_JOB_FAILED)
         {
-            title = tr("安装未完成。请检查错误后重新选择目标。",
-                "Installation did not complete. Review the error before selecting again.");
+            title = xapi_Translate(language, "installer.installation_did_not_complete_review_the_error_before_selecting_a", NULL);
             color = red;
         }
     }
@@ -311,7 +301,7 @@ void draw_progress()
     if (model.have_job && model.job.error)
     {
         char value[96];
-        snprintf(value, sizeof(value), "%s %lld", tr("任务错误:", "Job error:"), (long long)model.job.error);
+        snprintf(value, sizeof(value), "%s %lld", xapi_Translate(language, "installer.job_error", NULL), (long long)model.job.error);
         label(44, 282, value, red);
     }
     else if (model.have_job && model.job.total_units && !model.succeeded())
@@ -324,34 +314,31 @@ void draw_progress()
             bytes_text(model.job.total_units, total, sizeof(total));
             snprintf(value, sizeof(value), "%s / %s", completed, total);
         }
-        else snprintf(value, sizeof(value), "%s: %llu / %llu", tr("本步骤完成量", "Step work completed"),
+        else snprintf(value, sizeof(value), "%s: %llu / %llu", xapi_Translate(language, "installer.step_work_completed", NULL),
             (unsigned long long)model.job.completed_units, (unsigned long long)model.job.total_units);
         label(44, 282, value, muted);
     }
     if (model.succeeded())
     {
-        label(44, 282, tr("请关机，移除安装介质，再从目标硬盘启动。",
-            "Shut down, remove the installation media, then boot from the target disk."));
+        label(44, 282, xapi_Translate(language, "installer.shut_down_remove_the_installation_media_then_boot_from_the_target", NULL));
         char size[48], value[160];
         bytes_text(model.job.package_data_bytes, size, sizeof(size));
-        snprintf(value, sizeof(value), "%s %llu / %s", tr("完整包记录与数据:", "Complete package records/data:"),
+        snprintf(value, sizeof(value), "%s %llu / %s", xapi_Translate(language, "installer.complete_package_records_data", NULL),
             (unsigned long long)model.job.package_records, size);
         if (height >= 600) label(44, 324, value, muted);
         button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-            tr("关闭计算机", "Shut down"));
+            xapi_Translate(language, "installer.shut_down", NULL));
     }
     else if (model.terminal() && !model.uncertain() && !model.query_failed)
-        button(24, (int)height - 60, 174, (int)height - 20, tr("返回目标", "Back to targets"));
+        button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.back_to_targets", NULL));
     else if (model.have_job && model.job.state == XJ_INST_NATIVE_JOB_QUEUED && !model.query_failed)
-        button(24, (int)height - 60, 194, (int)height - 20, tr("取消排队任务", "Cancel queued job"));
+        button(24, (int)height - 60, 194, (int)height - 20, xapi_Translate(language, "installer.cancel_queued_job", NULL));
     if (model.query_failed)
-        button(24, (int)height - 60, 194, (int)height - 20, tr("重新查询", "Retry status"));
+        button(24, (int)height - 60, 194, (int)height - 20, xapi_Translate(language, "installer.retry_status", NULL));
     if (height >= 600)
-        label(44, 376, tr("只有完整校验和最终同步成功后才报告完成。",
-        "Completion requires full verification and final sync."), muted);
+        label(44, 376, xapi_Translate(language, "installer.completion_requires_full_verification_and_final_sync", NULL), muted);
     if (model.cleanup_error)
-        label(44, (int)height - 166, tr("闲置目标引用清理失败；已启动任务仍由内核保留。",
-        "Unused-target cleanup failed; the submitted job remains kernel-owned."), red);
+        label(44, (int)height - 166, xapi_Translate(language, "installer.unused_target_cleanup_failed_the_submitted_job_remains_kernel_own", NULL), red);
     footer();
 }
 
@@ -359,8 +346,8 @@ void render()
 {
     if (small_window())
     {
-        header(tr("窗口过小，安装操作已禁用。", "Window too small; install actions are disabled."));
-        label(24, 140, tr("请使用至少 640 × 480 的显示区域。", "Use a display area of at least 640 × 480."), white);
+        header(xapi_Translate(language, "installer.window_too_small_install_actions_are_disabled", NULL));
+        label(24, 140, xapi_Translate(language, "installer.use_a_display_area_of_at_least_640_480", NULL), white);
     }
     else if (page == Confirm) draw_confirm();
     else if (page == Progress) draw_progress();
@@ -376,7 +363,7 @@ void close_ui()
     xj_inst_native_i64 result = model.close();
     if (result < 0)
     {
-        set_notice(tr("无法释放闲置引用；界面仍保留任务状态。", "Unable to release idle references; job tracking is retained."));
+        set_notice(xapi_Translate(language, "installer.unable_to_release_idle_references_job_tracking_is_retained", NULL));
         return;
     }
     leave_requested = true;
@@ -396,7 +383,7 @@ void submit_installation()
     else
     {
         page = Home;
-        set_notice(tr("请求被拒绝；请刷新目标后重新确认。", "Request refused; refresh targets and confirm again."));
+        set_notice(xapi_Translate(language, "installer.request_refused_refresh_targets_and_confirm_again", NULL));
     }
     dirty = true;
 }
@@ -406,15 +393,14 @@ void shutdown_after_success()
     if (!model.succeeded()) return;
     INT64 result = (INT64)xapi_PowerAction(XPOWER_SHUTDOWN);
     if (result < 0)
-        set_notice(tr("关机请求被拒绝，安装结果仍保留。",
-                      "Shutdown was refused; the verified result is retained."));
+        set_notice(xapi_Translate(language, "installer.shutdown_was_refused_the_verified_result_is_retained", NULL));
 }
 
 void key_down(UINT64 key)
 {
     if (key == XKEY_F2)
     {
-        language = language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_ZH_CN : XJ380_LANGUAGE_EN_US;
+        language = (language + 1) % XJ380_LANGUAGE_COUNT;
         dirty = true;
         return;
     }
@@ -502,9 +488,10 @@ void message_handler(UINT64 type, UINT64 h_data, UINT64 l_data)
 int run(int argc, char *argv[], char *envp[])
 {
     (void)argc; (void)argv; (void)envp;
+    language = xj380_read_language();
     model.initialize();
     XWINDOW window = {};
-    window.title = tr("XJ380 安装程序", "XJ380 Installer");
+    window.title = (char *)xapi_Translate(language, "installer.xj380_installer", NULL);
     window.sets = XWIN_FULL_SCR;
     xapi_CreateWindow(&window_handle, &window);
     if (!window_handle) return 1;
@@ -513,7 +500,7 @@ int run(int argc, char *argv[], char *envp[])
     refresh_targets();
     while (!leave_requested)
     {
-        if (inputs.take_overflow()) set_notice(tr("输入过多，请重新操作。", "Input queue full; repeat the action."));
+        if (inputs.take_overflow()) set_notice(xapi_Translate(language, "installer.input_queue_full_repeat_the_action", NULL));
         if (dirty) render();
         installer_ui::InputEvent event;
         while (inputs.pop(&event))

@@ -10,9 +10,9 @@ static char status[160];
 static UINT64 actions[32];
 static unsigned action_read, action_write;
 
-static char *tr(const char *zh, const char *en)
+static char *tr(const char *key)
 {
-    return xj380_tr_lang(language, zh, en);
+    return (char *)xapi_Translate(language, key, NULL);
 }
 
 static XImeUserData request(unsigned operation)
@@ -32,7 +32,7 @@ static bool preferences(XImeUserData *value)
     if (result < 0)
     {
         snprintf(status, sizeof(status), "%s (%lld)",
-                 tr("无法读取星际拼音设置", "Unable to load Pinyin settings"), result);
+                 tr("pinyin_settings.unable_to_load_pinyin_settings"), result);
         return false;
     }
     options = value->flags & XIME_DATA_OPTIONS;
@@ -49,10 +49,10 @@ static void toggle(unsigned flag)
     if (result == 0)
     {
         options = value.flags & XIME_DATA_OPTIONS;
-        strcpy(status, tr("设置已保存，立即生效", "Saved. Changes take effect immediately."));
+        snprintf(status, sizeof(status), "%s", tr("pinyin_settings.saved_changes_take_effect_immediately"));
     }
     else
-        snprintf(status, sizeof(status), "%s (%lld)", tr("保存失败，请刷新后重试", "Save failed. Refresh and retry."), result);
+        snprintf(status, sizeof(status), "%s (%lld)", tr("pinyin_settings.save_failed_refresh_and_retry"), result);
 }
 
 static void clear_learning()
@@ -60,7 +60,7 @@ static void clear_learning()
     if (!confirm_clear)
     {
         confirm_clear = true;
-        strcpy(status, tr("再次点击清除按钮以删除学习记录；设置开关会保留", "Click Clear again to erase learned words. Options stay."));
+        snprintf(status, sizeof(status), "%s", tr("pinyin_settings.click_clear_again_to_erase_learned_words_options_stay"));
         return;
     }
     XImeUserData value;
@@ -68,8 +68,8 @@ static void clear_learning()
     {
         value.operation = XIME_DATA_CLEAR;
         INT64 result = xapi_ImeUserData(&value);
-        if (result == 0) strcpy(status, tr("学习记录已清除", "Learned words have been cleared."));
-        else snprintf(status, sizeof(status), "%s (%lld)", tr("清除失败", "Unable to clear learned words"), result);
+        if (result == 0) snprintf(status, sizeof(status), "%s", tr("pinyin_settings.learned_words_have_been_cleared"));
+        else snprintf(status, sizeof(status), "%s (%lld)", tr("pinyin_settings.unable_to_clear_learned_words"), result);
     }
     confirm_clear = false;
 }
@@ -80,15 +80,15 @@ static void switch_language()
     state.size = sizeof(state); state.version = XIME_ABI_VERSION;
     if (xapi_ImeGetState(&state) < 0 || strcmp(state.active, "xingji.pinyin"))
     {
-        strcpy(status, tr("请先在控制中心切换到星际拼音", "Select Xingji Pinyin in Control Center first."));
+        snprintf(status, sizeof(status), "%s", tr("pinyin_settings.select_xingji_pinyin_in_control_center_first"));
         return;
     }
     XImeMode mode = {};
     mode.size = sizeof(mode); mode.version = XIME_ABI_VERSION;
     mode.mode = state.mode == XIME_MODE_CHINESE ? XIME_MODE_ENGLISH : XIME_MODE_CHINESE;
     INT64 result = xapi_ImeSetMode(&mode);
-    if (result == 0) strcpy(status, tr("输入语言已切换，也可单按 Shift 切换", "Language switched. You can also tap Shift."));
-    else snprintf(status, sizeof(status), "%s (%lld)", tr("无法切换输入语言", "Unable to switch input language"), result);
+    if (result == 0) snprintf(status, sizeof(status), "%s", tr("pinyin_settings.language_switched_you_can_also_tap_shift"));
+    else snprintf(status, sizeof(status), "%s (%lld)", tr("pinyin_settings.unable_to_switch_input_language"), result);
 }
 
 static void row(int y, const char *title, const char *description, unsigned id, unsigned flag)
@@ -96,37 +96,37 @@ static void row(int y, const char *title, const char *description, unsigned id, 
     xapi_DrawMonoTextTop(window, 24, y, (char *)title, 0x172a3aff);
     xapi_DrawMonoTextTop(window, 24, y + 23, (char *)description, 0x667583ff);
     xapi_DeleteButton(window, id);
-    xapi_Button(window, id, 520, y + 5, options & flag ? tr("已开启", "On") : tr("已关闭", "Off"));
+    xapi_Button(window, id, 520, y + 5, options & flag ? tr("pinyin_settings.on") : tr("pinyin_settings.off"));
 }
 
 static void draw()
 {
     xapi_DrawRect(window, 0, 0, 639, 419, 0xf7f9fcff, true);
     xapi_DrawRect(window, 0, 0, 639, 71, 0x2474c6ff, true);
-    xapi_DrawTextTop(window, 24, 12, tr("星际拼音设置", "Xingji Pinyin Settings"), 18, 0xffffffff);
-    xapi_DrawMonoTextTop(window, 24, 50, tr("当前账户的输入偏好", "Input preferences for the current account"), 0xffffffff);
-    row(92, tr("后续联想", "Next-word suggestions"),
-        tr("默认关闭；开启后，在词语上屏后显示联想词", "Off by default. Suggest the next word after a commit."),
+    xapi_DrawTextTop(window, 24, 12, tr("pinyin_settings.xingji_pinyin_settings"), 18, 0xffffffff);
+    xapi_DrawMonoTextTop(window, 24, 50, tr("pinyin_settings.input_preferences_for_the_current_account"), 0xffffffff);
+    row(92, tr("pinyin_settings.next_word_suggestions"),
+        tr("pinyin_settings.off_by_default_suggest_the_next_word_after_a_commit"),
         1001, XIME_DATA_PREDICTION);
-    row(154, tr("用户习惯学习", "Personal learning"),
-        tr("根据选词调整排序；关闭后保留已有记录", "Adapt ranking to your choices. Off keeps learned words."), 1002, XIME_DATA_ENABLED);
-    row(216, tr("中文标点", "Chinese punctuation"),
-        tr("中文模式使用中文标点；英文模式始终直接输入", "Use Chinese punctuation in Chinese mode."), 1003, XIME_DATA_PUNCTUATION);
+    row(154, tr("pinyin_settings.personal_learning"),
+        tr("pinyin_settings.adapt_ranking_to_your_choices_off_keeps_learned_words"), 1002, XIME_DATA_ENABLED);
+    row(216, tr("pinyin_settings.chinese_punctuation"),
+        tr("pinyin_settings.use_chinese_punctuation_in_chinese_mode"), 1003, XIME_DATA_PUNCTUATION);
     const unsigned ids[] = {1004, 1005, 1006, 1007};
     for (unsigned id : ids) xapi_DeleteButton(window, id);
     xapi_ButtonEmp(window, 1004, 24, 284,
-                   confirm_clear ? tr("确认清除", "Confirm clear") : tr("清除学习记录", "Clear learned words"));
+                   confirm_clear ? tr("pinyin_settings.confirm_clear") : tr("pinyin_settings.clear_learned_words"));
     XImeState state = {};
     state.size = sizeof(state); state.version = XIME_ABI_VERSION;
-    char *mode_label = tr("切换中 / 英", "Switch Chinese / English");
+    char *mode_label = tr("pinyin_settings.switch_chinese_english");
     if (xapi_ImeGetState(&state) == 0 && !strcmp(state.active, "xingji.pinyin"))
-        mode_label = state.mode == XIME_MODE_CHINESE ? tr("中文 → English", "Chinese > English") :
-                                                     tr("English → 中文", "English > Chinese");
+        mode_label = state.mode == XIME_MODE_CHINESE ? tr("pinyin_settings.chinese_english") :
+                                                     tr("pinyin_settings.english_chinese");
     xapi_ButtonEmp(window, 1005, 210, 284, mode_label);
-    xapi_ButtonEmp(window, 1006, 450, 284, tr("刷新", "Refresh"));
-    xapi_Button(window, 1007, 538, 368, tr("关闭", "Close"));
+    xapi_ButtonEmp(window, 1006, 450, 284, tr("pinyin_settings.refresh"));
+    xapi_Button(window, 1007, 538, 368, tr("pinyin_settings.close"));
     xapi_DrawMonoTextTop(window, 24, 332,
-                   tr("单按 Shift 切换语言；大写锁定直接输入", "Tap Shift to switch languages. Caps Lock types directly."),
+                   tr("pinyin_settings.tap_shift_to_switch_languages_caps_lock_types_directly"),
                    0x667583ff);
     xapi_DrawMonoTextTop(window, 24, 374, status, 0x172a3aff);
     xapi_RefreshWindow(window);
@@ -143,7 +143,7 @@ static void action(UINT64 high)
     else if (high == 1006)
     {
         XImeUserData value;
-        if (preferences(&value)) strcpy(status, tr("已刷新", "Refreshed."));
+        if (preferences(&value)) snprintf(status, sizeof(status), "%s", tr("pinyin_settings.refreshed"));
     }
     else if (high == 1007) { running = false; xapi_CloseWindow(window); return; }
     redraw = true;
@@ -170,9 +170,9 @@ int main()
     list.size = sizeof(list); list.version = XIME_ABI_VERSION;
     xapi_ImeEnum(&list);
     XImeUserData value;
-    if (preferences(&value)) strcpy(status, tr("就绪", "Ready."));
+    if (preferences(&value)) snprintf(status, sizeof(status), "%s", tr("pinyin_settings.ready"));
     XWINDOW definition = {};
-    definition.title = tr("星际拼音设置", "Xingji Pinyin Settings");
+    definition.title = tr("pinyin_settings.xingji_pinyin_settings");
     definition.width = 640; definition.height = 420; definition.sets = XWIN_NORMAL;
     xapi_CreateWindow(&window, &definition);
     SetMsgPrcor(window, message);

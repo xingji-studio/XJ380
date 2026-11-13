@@ -35,6 +35,45 @@ float font_scale(const XTextStyle &style, const stbtt_fontinfo *info)
                                             : stbtt_ScaleForPixelHeight(info, (float)style.size * 2.0f);
 }
 
+struct LayoutGlyph
+{
+    stbtt_fontinfo *info;
+    int index;
+    float scale, advance;
+    bool fallback;
+};
+
+LayoutGlyph layout_glyph(const XTextStyle &style, stbtt_fontinfo *primary, int rune, int cell_width)
+{
+    LayoutGlyph result = {primary, stbtt_FindGlyphIndex(primary, rune), font_scale(style, primary), 0, false};
+    // The bundled mono face covers only a subset of CJK and Latin. Reuse the
+    // trusted UI face for missing translated glyphs, retaining terminal cells.
+    if (!result.index && style.font == XTEXT_FONT_MONO && font.data && font.numGlyphs > 0)
+    {
+        int alternate = stbtt_FindGlyphIndex(&font, rune);
+        if (alternate)
+        {
+            result.info = &font;
+            result.index = alternate;
+            result.scale = font_scale(style, &font);
+            result.fallback = true;
+            bool wide = (rune >= 0x1100 && rune <= 0x115f) || (rune >= 0x2e80 && rune <= 0xa4cf) ||
+                        (rune >= 0xac00 && rune <= 0xd7a3) || (rune >= 0xf900 && rune <= 0xfaff) ||
+                        (rune >= 0xff01 && rune <= 0xff60) || (rune >= 0xffe0 && rune <= 0xffe6) ||
+                        (rune >= 0x20000 && rune <= 0x3fffd);
+            result.advance = (float)(cell_width * (wide ? 2 : 1));
+            int alternate_advance, bearing;
+            stbtt_GetGlyphHMetrics(&font, alternate, &alternate_advance, &bearing);
+            if (alternate_advance == 0) result.advance = 0; // Combining marks retain their zero advance.
+            return result;
+        }
+    }
+    int advance, bearing;
+    stbtt_GetGlyphHMetrics(primary, result.index, &advance, &bearing);
+    result.advance = advance * result.scale;
+    return result;
+}
+
 struct CachedMetrics
 {
     const unsigned char *data;
@@ -214,7 +253,8 @@ bool layout(const XTextStyle &style, const char *text, XTextMetrics *metrics, Pa
 {
     if (!text) { return true; }
     stbtt_fontinfo *info = face(style);
-    float scale = font_scale(style, info), pen = 0;
+    float pen = 0;
+    stbtt_fontinfo *previous_face = nullptr;
     int previous = 0, line_y = anchor_baseline(style, *metrics), advance = 0;
     Bounds bounds = {};
     unsigned bytes = 0;
@@ -238,18 +278,18 @@ bool layout(const XTextStyle &style, const char *text, XTextMetrics *metrics, Pa
             continue;
         }
         if (rune < 32 || rune == 127) { continue; }
-        int glyph = stbtt_FindGlyphIndex(info, rune);
-        if (previous) { pen += stbtt_GetGlyphKernAdvance(info, previous, glyph) * scale; }
+        LayoutGlyph glyph = layout_glyph(style, info, rune, metrics->ch_width);
+        if (previous && previous_face == glyph.info && !glyph.fallback)
+            pen += stbtt_GetGlyphKernAdvance(glyph.info, previous, glyph.index) * glyph.scale;
         int x0, y0, x1, y1;
-        stbtt_GetGlyphBitmapBox(info, glyph, scale, scale, &x0, &y0, &x1, &y1);
+        stbtt_GetGlyphBitmapBox(glyph.info, glyph.index, glyph.scale, glyph.scale, &x0, &y0, &x1, &y1);
         int px = pixel_round(pen);
         bounds.add(px + x0, line_y + y0, px + x1, line_y + y1);
         if (paint && x1 > x0 && y1 > y0 &&
-            !paint_glyph(*paint, info, scale, glyph, px, line_y, x0, y0, x1, y1)) { return false; }
-        int glyph_advance, bearing;
-        stbtt_GetGlyphHMetrics(info, glyph, &glyph_advance, &bearing);
-        pen += glyph_advance * scale;
-        previous = glyph;
+            !paint_glyph(*paint, glyph.info, glyph.scale, glyph.index, px, line_y, x0, y0, x1, y1)) { return false; }
+        pen += glyph.advance;
+        previous = glyph.index;
+        previous_face = glyph.fallback ? nullptr : glyph.info;
         if (pen < -16777216.0f || pen > 16777216.0f || line_y > 16777216) { return false; }
     }
     metrics->advance_x = maximum(advance, pixel_round(pen));
@@ -280,7 +320,8 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
     if (!text || !valid_style(style) || !metrics || byte_offset > 262144 ||
         !get_font_metrics(*style, metrics)) { return false; }
     stbtt_fontinfo *info = face(*style);
-    float scale = font_scale(*style, info), pen = 0;
+    float pen = 0;
+    stbtt_fontinfo *previous_face = nullptr;
     unsigned offset = 0, glyphs = 0;
     int previous = 0;
     while (*text) {
@@ -288,8 +329,13 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
         Rune rune;
         int count = chartorune(&rune, text);
         if (count <= 0 || count > 4 || offset > byte_offset) { return false; }
-        int glyph = rune >= 32 && rune != 127 ? stbtt_FindGlyphIndex(info, rune) : 0;
-        if (rune >= 32 && rune != 127 && previous) { pen += stbtt_GetGlyphKernAdvance(info, previous, glyph) * scale; }
+        LayoutGlyph glyph = {};
+        if (rune >= 32 && rune != 127)
+        {
+            glyph = layout_glyph(*style, info, rune, metrics->ch_width);
+            if (previous && previous_face == glyph.info && !glyph.fallback)
+                pen += stbtt_GetGlyphKernAdvance(glyph.info, previous, glyph.index) * glyph.scale;
+        }
         // Include the pair's adjustment before reporting the next glyph origin.
         if (offset == byte_offset) { metrics->advance_x = pixel_round(pen); return true; }
         if (offset + count > byte_offset) { return false; }
@@ -299,9 +345,9 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
             pen = (float)(((int)pen / tab + 1) * tab); previous = 0;
         }
         else if (rune >= 32 && rune != 127) {
-            int advance, bearing;
-            stbtt_GetGlyphHMetrics(info, glyph, &advance, &bearing);
-            pen += advance * scale; previous = glyph;
+            pen += glyph.advance;
+            previous = glyph.index;
+            previous_face = glyph.fallback ? nullptr : glyph.info;
         }
         text += count; offset += count;
         if (pen < -16777216.0f || pen > 16777216.0f) { return false; }

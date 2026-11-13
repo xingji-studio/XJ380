@@ -15,11 +15,16 @@
 #define XPAINT_SWITCH           2U
 #define XPAINT_TEXT_INPUT       3U
 #define XPAINT_SCROLLBAR        4U
+#define XPAINT_DROPDOWN         5U
+#define XPAINT_DROPDOWN_MAX_ITEMS 32U
 #define XPAINT_CONTROL_FOCUS    1U
 #define XPAINT_CONTROL_RESET_TEXT 2U
 
 // A complete desired control layout. key is stable within one window;
 // native_id is returned for text-input APIs only after a successful commit.
+// Dropdown: width is explicit, value is the selected zero-based index (-1 for
+// none), extent is the option count, and text contains newline-separated labels.
+// MSG_CONTROL returns key/index on selection or dismissal (unchanged on cancel).
 typedef struct XPaintControl
 {
     uint64_t key, native_id;

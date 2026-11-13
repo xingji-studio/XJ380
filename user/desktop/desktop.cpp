@@ -154,11 +154,6 @@ static void poll_desktop_settings()
     }
 }
 
-static char *desktop_tr(const char *zh_cn, const char *en_us)
-{
-    return xj380_tr_lang(g_desktop_language, zh_cn, en_us);
-}
-
 static void path_join(char *out, size_t out_size, const char *base, const char *name)
 {
     if (out == NULL || out_size == 0) return;
@@ -291,7 +286,7 @@ static void load_desktop_settings(DesktopSettings *settings)
         settings->ClockHourOffset = (int)timezone->as.numberValue;
     XJsonValue *language = xapi_jsonObjectGet(document.root, "language");
     if (language != NULL && language->type == XAPI_JSON_VALUE_NUMBER)
-        settings->Language = xj380_normalize_language((int)language->as.numberValue);
+        settings->Language = xj380_language_from_number(&language->as.numberValue);
     xapi_freeJsonDocument(&document);
     free(json_text);
 
@@ -397,8 +392,7 @@ static void set_default_widget_settings(DesktopWidgetSettings *settings)
     settings->layout = 0;
     int language = xj380_read_language();
     strcpy(settings->note,
-           xj380_tr_lang(language, "欢迎使用 XJ380\n右键桌面可切换小组件布局。",
-                         "Welcome to XJ380\nRight-click the desktop to change widget layout."));
+           (char *)xj380_tr_key_lang(language, "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout"));
 }
 
 static bool save_widget_settings()
@@ -718,21 +712,15 @@ static void draw_clock_widget(int x, int y, int w)
     memset(&tm, 0, sizeof(tm));
     xapi_GetTimeX(&tm);
 
-    draw_widget_card(x, y, w, 136, desktop_tr("时间", "Time"), "user");
+    draw_widget_card(x, y, w, 136, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.time"), "user");
 
     char time_text[24];
     char date_text[64];
     memset(time_text, 0, sizeof(time_text));
     memset(date_text, 0, sizeof(date_text));
     snprintf(time_text, sizeof(time_text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
-    if (g_desktop_language == XJ380_LANGUAGE_EN_US)
-    {
-        snprintf(date_text, sizeof(date_text), "%04d-%02d-%02d", tm.tm_year, tm.tm_mon, tm.tm_mday);
-    }
-    else
-    {
-        snprintf(date_text, sizeof(date_text), "%d 年 %d 月 %d 日", tm.tm_year, tm.tm_mon, tm.tm_mday);
-    }
+    snprintf(date_text, sizeof(date_text), xj380_tr_key_lang(g_desktop_language, "desktop.date.format"),
+             (int)tm.tm_year, (int)tm.tm_mon, (int)tm.tm_mday);
 
     xapi_DrawTextTop(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
     xapi_DrawTextTop(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
@@ -740,7 +728,7 @@ static void draw_clock_widget(int x, int y, int w)
 
 static void draw_system_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 132, desktop_tr("系统状态", "System Status"), "gear");
+    draw_widget_card(x, y, w, 132, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system_status"), "gear");
 
     char memory_text[64];
     char resolution_text[64];
@@ -753,24 +741,25 @@ static void draw_system_widget(int x, int y, int w)
     snprintf(resolution_text, sizeof(resolution_text), "%llux%llu", g_screen_width, g_screen_height);
     xapi_GetSystemVersion(version_text);
 
-    draw_widget_status_text(x + 20, y + 58, desktop_tr("系统", "System"), version_text);
-    draw_widget_status_text(x + 20, y + 82, desktop_tr("内存", "Memory"), memory_text);
-    draw_widget_status_text(x + 20, y + 106, desktop_tr("分辨率", "Resolution"), resolution_text);
+    draw_widget_status_text(x + 20, y + 58, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system"), version_text);
+    draw_widget_status_text(x + 20, y + 82, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.memory"), memory_text);
+    draw_widget_status_text(x + 20, y + 106, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.resolution"), resolution_text);
 }
 
 struct WidgetAppShortcut
 {
     const char *title_zh;
     const char *title_en;
+    const char *title_key;
     const char *path;
     const char *icon;
 };
 
 static const WidgetAppShortcut g_widget_apps[] = {
-    {"文件", "Files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
-    {"终端", "Terminal", "/apps/system/shell/shell.elf", "file-lines"},
-    {"设置", "Settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
-    {"文本", "Text", "/apps/builtin/texter/texter.elf", "markdown"},
+    {"文件", "Files", "desktop.shortcut.files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
+    {"终端", "Terminal", "desktop.shortcut.terminal", "/apps/system/shell/shell.elf", "file-lines"},
+    {"设置", "Settings", "desktop.shortcut.settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
+    {"文本", "Text", "desktop.shortcut.text", "/apps/builtin/texter/texter.elf", "markdown"},
 };
 
 static int widget_app_count()
@@ -792,7 +781,7 @@ static void widget_app_rect(int widget_x, int widget_y, int index, int *x1, int 
 
 static void draw_apps_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 176, desktop_tr("快捷启动", "Quick Launch"), "folder-open");
+    draw_widget_card(x, y, w, 176, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.quick_launch"), "folder-open");
 
     for (int i = 0; i < widget_app_count(); i++)
     {
@@ -802,7 +791,7 @@ static void draw_apps_widget(int x, int y, int w)
         xapi_DrawRect(g_desktop_handle, x1, y1, x1 + 3, y2, WIDGET_BLUE_SOFT, true);
         xapi_DrawFA(g_desktop_handle, x1 + 14, y1 + 15, 16, (char *)g_widget_apps[i].icon);
         xapi_DrawTextTop(g_desktop_handle, x1 + 42, y1 + 16,
-                      xj380_tr_lang(g_desktop_language, g_widget_apps[i].title_zh, g_widget_apps[i].title_en), 12,
+                      (char *)xj380_tr_key_lang(g_desktop_language, g_widget_apps[i].title_key), 12,
                       WIDGET_WHITE);
     }
 }
@@ -815,7 +804,7 @@ static void draw_note_line(const char *line, int x, int y)
 
 static void draw_note_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 132, desktop_tr("便签", "Notes"), "file-lines");
+    draw_widget_card(x, y, w, 132, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.notes"), "file-lines");
 
     char line[96];
     int line_y = y + 56;
@@ -909,9 +898,9 @@ static void draw_context_menu()
     xapi_DrawRect(g_desktop_handle, x, y, x + DESKTOP_MENU_W, y + 2, WIDGET_BLUE, true);
 
     const char *labels[DESKTOP_MENU_COUNT] = {
-        desktop_tr("显示/隐藏小组件", "Show/Hide Widgets"),
-        desktop_tr("切换小组件位置", "Move Widgets"),
-        desktop_tr("刷新桌面", "Refresh Desktop"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.show_hide_widgets"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.move_widgets"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.refresh_desktop"),
     };
     for (int i = 0; i < DESKTOP_MENU_COUNT; i++)
     {
@@ -962,9 +951,9 @@ static void draw_desktop_icons()
     arrange_icon_slots();
 
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 0))
-        draw_desktop_icon(desktop_tr("系统", "System"), "/system/resources/icon/d_system.png", g_icon_slots[0]);
+        draw_desktop_icon((char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system"), "/system/resources/icon/d_system.png", g_icon_slots[0]);
     if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 1))
-        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/resources/icon/bin.png", g_icon_slots[1]);
+        draw_desktop_icon((char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.trash"), "/system/resources/icon/bin.png", g_icon_slots[1]);
 
     for (UINT32 i = 0; i < g_entry_count; i++)
     {
@@ -977,8 +966,8 @@ static void draw_desktop_icons()
     if (g_dragging_icon && g_icon_drag_moved && g_drag_icon >= 0 && g_drag_icon < g_icon_count)
     {
         draw_drag_selection_box();
-        const char *label = g_drag_icon == 0 ? desktop_tr("系统", "System") :
-                            g_drag_icon == 1 ? desktop_tr("垃圾桶", "Trash") :
+        const char *label = g_drag_icon == 0 ? (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system") :
+                            g_drag_icon == 1 ? (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.trash") :
                             g_entries[g_drag_icon - 2].filename;
         const char *icon_path = g_drag_icon == 0 ? "/system/resources/icon/d_system.png" :
                                 g_drag_icon == 1 ? "/system/resources/icon/bin.png" :
@@ -1237,8 +1226,8 @@ static void handle_widget_command(UINT64 command)
         if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0 || !load_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop",
-                                "无法访问小组件设置，修改未保存 / Cannot access widget settings; changes were not saved");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"),
+                                (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_access_widget_settings_changes_were_not_saved"));
             return;
         }
     }
@@ -1256,7 +1245,7 @@ static void handle_widget_command(UINT64 command)
         if (!save_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"), (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_save_widget_settings"));
         }
         g_needs_redraw = true;
     }
@@ -1266,7 +1255,7 @@ static void handle_widget_command(UINT64 command)
         if (!save_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"), (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_save_widget_settings"));
         }
         g_needs_redraw = true;
     }
@@ -1354,7 +1343,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = xj380_tr("桌面", "Desktop");
+    window.title = (char *)xj380_tr_key_lang(xj380_read_language(), "desktop.ui.desktop");
     window.sets = XWIN_DESKTOP;
     xapi_CreateWindow(&g_desktop_handle, &window);
     if (g_desktop_handle == 0) return 1;

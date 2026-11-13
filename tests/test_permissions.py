@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,6 +35,7 @@ class PermissionTests(unittest.TestCase):
         api = (ROOT / 'include/user/permissions.h').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-permission-ui-') as directory:
             tmp = Path(directory)
+            prepare_i18n(tmp)
             (tmp / 'permissions_gui_production.inc').write_text(re.sub(r'^#include.*$', '', source, flags=re.M))
             (tmp / 'permissions_api.inc').write_text(re.sub(r'^#(?:include|pragma).*$', '', api, flags=re.M))
             (tmp / 'ttf.h').write_text(
@@ -41,7 +43,7 @@ class PermissionTests(unittest.TestCase):
                 'bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);\n')
             binary = tmp / 'permissions-gui-test'
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-I', str(tmp),
+                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-include', str(tmp / 'host_i18n.h'), '-I', str(tmp),
                             str(ROOT / 'tests/permissions_gui_harness.cpp'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ class ScreenCaptureSecurityTests(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory(prefix="xj380-capture-security-")
         cls.addClassCleanup(cls.directory.cleanup)
         tmp = Path(cls.directory.name)
+        prepare_i18n(tmp, snapshot=True)
 
         def stub(name, text):
             path = tmp / name
@@ -79,7 +81,9 @@ struct lock_queue { lock_node *head = nullptr; spin_t lock; };
 inline lock_queue *queue_init() { assert(!test_spin_depth); return new lock_queue; }
 inline void queue_destroy(lock_queue *queue) { assert(!test_spin_depth); delete queue; }
 ''')
-        stub("task/scheduler.h", "#pragma once\nvoid scheduler_yield();\n")
+        stub("task/scheduler.h", "#pragma once\n#include <test_platform.h>\nvoid scheduler_yield();\nbool scheduler_task_referenced(tcb_t);\n")
+        stub("user/i18n.h", '#pragma once\n#include "host_i18n.h"\n')
+        stub("user/ui_language.h", '#pragma once\n#include "host_i18n.h"\n')
         stub("smp/smp.h", r'''
 #pragma once
 #include <test_platform.h>

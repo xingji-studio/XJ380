@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import subprocess
+from i18n_test_support import build_i18n_object
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +65,8 @@ def build_litehtml(work, sanitize=True, jobs=4):
         return output
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        return list(pool.map(compile_one, sources))
+        objects = list(pool.map(compile_one, sources))
+    return objects + [build_i18n_object(work)]
 
 
 def build_quickjs(work, sanitize=True, jobs=4):

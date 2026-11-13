@@ -51,6 +51,7 @@
 #include <user/runfile.h>
 #include <user/settings.h>
 #include <user/user.h>
+#include <user/ui_language.h>
 #include <errno.h>
 
 extern UserInfo *current_user;
@@ -59,6 +60,22 @@ extern lock_queue *pcb_group_queue;
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 extern mouse_dec ms_dec;
+
+static int display_session_language = XJ380_LANGUAGE_ZH_CN;
+
+int ui_language_snapshot()
+{
+    // The provider's readiness flag is atomic. It hides the previous account's
+    // preference throughout login/logout, including the migration transaction.
+    if (!user_session_is_ready()) return XJ380_LANGUAGE_ZH_CN;
+    int language = __atomic_load_n(&display_session_language, __ATOMIC_ACQUIRE);
+    return user_session_is_ready() ? language : XJ380_LANGUAGE_ZH_CN;
+}
+
+static void publish_ui_language(int language)
+{
+    __atomic_store_n(&display_session_language, xj380_language_normalize(language), __ATOMIC_RELEASE);
+}
 
 static constexpr uint32_t POWER_CONFIRM_WIDTH  = 420;
 static constexpr uint32_t POWER_CONFIRM_HEIGHT = 142;
@@ -640,7 +657,7 @@ extern int clock_hour_offset;
 
 static int settings_json_normalize_language(int language)
 {
-    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+    return xj380_language_normalize(language);
 }
 
 static bool migrate_settings_resource_path(char *path, size_t capacity)
@@ -884,7 +901,7 @@ static bool settings_json_write_defaults(const char *username, const XJsonValue 
         value = xapi_jsonObjectGet(existing_root, "language");
         if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
         {
-            language = settings_json_normalize_language((int)value->as.numberValue);
+            language = xj380_language_from_number(&value->as.numberValue);
             has_language = true;
         }
     }
@@ -1038,6 +1055,8 @@ static void migrate_user_settings_after_login(const char *username)
 {
     PermissionProfileScope scope(username);
 
+    publish_ui_language(XJ380_LANGUAGE_ZH_CN);
+
     if (username == NULL || username[0] == '\0') return;
 
     set_mouse_wheel_reverse(false);
@@ -1087,7 +1106,13 @@ static void migrate_user_settings_after_login(const char *username)
     }
     if (json_node != NULL) vfs_close(json_node);
 
-    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
+    if (json_valid)
+    {
+        settings_apply_wheel_reverse(existing_document.root);
+        XJsonValue *value = xapi_jsonObjectGet(existing_document.root, "language");
+        if (value && value->type == XAPI_JSON_VALUE_NUMBER)
+            publish_ui_language(xj380_language_from_number(&value->as.numberValue));
+    }
 
     // Apply once per login, independent of metadata migration and write success.
     // Missing or invalid input keys use defaults without replacing valid values.
@@ -1113,6 +1138,10 @@ static void migrate_user_settings_after_login(const char *username)
         vfs_read(legacy_node, &legacy, 0, sizeof(legacy)) == sizeof(legacy))
         have_legacy = true;
     if (legacy_node != NULL) vfs_close(legacy_node);
+
+    XJsonValue *language = json_valid ? xapi_jsonObjectGet(existing_document.root, "language") : NULL;
+    if (have_legacy && (!language || language->type != XAPI_JSON_VALUE_NUMBER))
+        publish_ui_language(legacy.Language);
 
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
@@ -1161,6 +1190,13 @@ void do_xapi_FlushTime()
         XJsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
         if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
             clock_hour_offset = (int)timezone->as.numberValue;
+        char session_name[64];
+        if (permissions_session_name(session_name, sizeof(session_name)) && !strcmp(session_name, owner->name))
+        {
+            XJsonValue *language = xapi_jsonObjectGet(document.root, "language");
+            publish_ui_language(language && language->type == XAPI_JSON_VALUE_NUMBER ?
+                                xj380_language_from_number(&language->as.numberValue) : XJ380_LANGUAGE_ZH_CN);
+        }
     }
     xapi_freeJsonDocument(&document);
     free(json_text);

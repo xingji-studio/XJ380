@@ -3,6 +3,7 @@
 #include <graphics/components/button.h>
 #include <graphics/components/scroll_bar.h>
 #include <graphics/components/text_input_box.h>
+#include <graphics/components/dropdown.h>
 #include <xpaint.h>
 
 // These lists are private until publication. All access to the live control
@@ -12,6 +13,7 @@ struct PaintControls
     button_regt *buttons;
     scroll_bar_regt *bars;
     text_input_box_regt *inputs;
+    dropdown_regt *dropdowns;
     uint64_t focus;
 };
 

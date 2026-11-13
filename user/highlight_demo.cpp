@@ -1,3 +1,4 @@
+#include <xj380_i18n.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -5,6 +6,12 @@
 
 namespace
 {
+static int g_language;
+static const char *tr(const char *key, const char *fallback)
+{
+    return xapi_Translate(g_language, key, fallback);
+}
+
 
 HDLE window;
 unsigned requested;
@@ -37,6 +44,12 @@ static void receive(UINT64 type, UINT64, UINT64 low)
 
 int main(int argc, char **argv, char **)
 {
+    g_language = xj380_read_language();
+    messages[0] = tr("highlight_demo.message_0", "重点：请留意这条信息");
+    messages[1] = tr("highlight_demo.message_1", "提醒：有一项任务等待处理");
+    messages[2] = tr("highlight_demo.message_2", "告警：请检查系统状态");
+    messages[3] = tr("highlight_demo.message_3", "警告：需要立即处理");
+    messages[4] = tr("highlight_demo.message_4", "成功：操作已完成");
     // Direct submission deliberately creates no window and exits immediately:
     // accepted requests must keep playing after the application has exited.
     if (argc > 1 && strlen(argv[1]) == 1 && argv[1][0] >= 'A' && argv[1][0] <= 'E')
@@ -59,15 +72,15 @@ int main(int argc, char **argv, char **)
     XWINDOW configuration = {};
     configuration.width = 480;
     configuration.height = 180;
-    configuration.title = (char *)"重点栏 / Highlight notices";
+    configuration.title = (char *)tr("highlight_demo.title", "重点栏 / Highlight notices");
     configuration.sets = XWIN_NORMAL;
     xapi_CreateWindow(&window, &configuration);
     if (!window) return 1;
     SetMsgPrcor(window, receive);
     xapi_DrawRect(window, 0, 0, 479, 179, 0xf6f7faffU, true);
-    xapi_DrawTextTop(window, 16, 14, (char *)"按 A / B / C / D / E 发送对应通知，Q 退出。", 10, 0x182638ffU);
-    xapi_DrawTextTop(window, 16, 48, (char *)"普通用户只能使用 A、B、E。", 10, 0x182638ffU);
-    xapi_DrawTextTop(window, 16, 78, (char *)"C、D 需要 Root / System；Admin 属于普通用户。", 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 14, (char *)tr("highlight_demo.instructions", "按 A / B / C / D / E 发送对应通知，Q 退出。"), 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 48, (char *)tr("highlight_demo.ordinary", "普通用户只能使用 A、B、E。"), 10, 0x182638ffU);
+    xapi_DrawTextTop(window, 16, 78, (char *)tr("highlight_demo.restricted", "C、D 需要 Root / System；Admin 属于普通用户。"), 10, 0x182638ffU);
     xapi_RefreshWindow(window);
     while (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE))
     {
@@ -76,7 +89,7 @@ int main(int argc, char **argv, char **)
         {
             int result = send(style, messages[style - 1]);
             char status[96];
-            snprintf(status, sizeof(status), "Style %c: result=%d (0=queued)", 'A' + style - 1, result);
+            snprintf(status, sizeof(status), tr("highlight_demo.status", "Style %c: result=%d (0=queued)"), 'A' + style - 1, result);
             xapi_DrawRect(window, 16, 120, 463, 151, 0xf6f7faffU, true);
             xapi_DrawTextTop(window, 16, 120, status, 10, 0x182638ffU);
             xapi_RefreshWindow(window);

@@ -4,6 +4,7 @@
 #include "convert.h"
 #include "gh_sign.h"
 #include "st_proto.h"
+#include <xi18n.h>
 
 char* user_type_convert_table[5] = {
     "root",
@@ -41,9 +42,9 @@ HDLE handle;
 
 int blkc = 0, cf = 0;
 
-char *shell_tr(const char *zh_cn, const char *en_us)
+char *shell_tr(const char *key, const char *zh_cn, const char *en_us)
 {
-    return xj380_tr_lang(shell_language, zh_cn, en_us);
+    return (char *)xapi_Translate(shell_language, key, shell_language == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
 }
 
 void shell_init_language()
@@ -96,7 +97,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     shell_init_language();
 
     XWINDOW Winfo;
-    Winfo.title  = shell_tr("终端", "Terminal");
+    Winfo.title  = shell_tr("shell.main.terminal_1f8e3739", "终端", "Terminal");
     Winfo.width  = TML_X;
     Winfo.height = TML_Y;
     Winfo.sets   = XWIN_NORMAL;
@@ -128,8 +129,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
 
     if (getcwd(current_path, sizeof(current_path)) == NULL) { strcpy(current_path, "/"); }
     print_to_console_zh("XINGJI SpaceTerminal for XJ380");
-    print_to_console_zh(shell_tr("版权所有(C) XINGJI Interactive Software 2017-2026。保留所有权利。",
-                                 "Copyright (C) XINGJI Interactive Software 2017-2026. All rights reserved."));
+    print_to_console_zh(shell_tr("shell.main.copyright_c_xingji_interactive_softw_13650537", "版权所有(C) XINGJI Interactive Software 2017-2026。保留所有权利。", "Copyright (C) XINGJI Interactive Software 2017-2026. All rights reserved."));
     paint_arrow_sign(2, cur_y);
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
