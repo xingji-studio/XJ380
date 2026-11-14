@@ -1,5 +1,5 @@
 {
-  "login.ui.account_storage_or_secure_randomness_is_unavailable": "账户数据或安全随机源不可用，请检查系统。",
+  "login.ui.account_storage_or_secure_randomness_is_unavailable": "账户数据不可用，请检查系统存储。",
   "login.ui.an_account_already_exists_on_this_system": "系统中已经存在账户。",
   "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_": "无法读取或升级账户数据，请检查磁盘；不会重新创建账户。",
   "login.ui.confirm_password": "确认密码：",
@@ -13,6 +13,7 @@
   "login.ui.no_users_are_available_to_sign_in": "没有可登录的用户。",
   "login.ui.password": "密码：",
   "login.ui.press_tab_to_move_between_fields_enter_creates_the_account": "按制表键切换输入框，按回车键创建账户。",
+  "login.ui.secure_randomness_is_unavailable": "安全随机源尚未就绪，请配置 virtio-rng 或启用 CPU 随机指令。",
   "login.ui.sign_in": "登录",
   "login.ui.sign_in_failed": "登录失败。",
   "login.ui.the_passwords_do_not_match": "两次输入的密码不一致。",

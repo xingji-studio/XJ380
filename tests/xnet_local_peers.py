@@ -14,9 +14,11 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
 class LocalPeers:
-    def __init__(self, work, ipv6=False):
+    def __init__(self, work, ipv6=False, connection_timeout=3):
         self.work = work
         self.ipv6 = ipv6
+        self.connection_timeout = connection_timeout
+        self.disconnects = []
         self.stop = threading.Event()
         self.requests = []
         self.errors = []
@@ -91,8 +93,9 @@ class LocalPeers:
         thread.start()
 
     def _serve(self, kind, context, connection):
+        started = time.monotonic()
         try:
-            connection.settimeout(3)
+            connection.settimeout(self.connection_timeout)
             if kind == "drop":
                 connection.recv(4096)
                 return
@@ -138,10 +141,11 @@ class LocalPeers:
                 connection.sendall(reply[start:start + 7])
             if context and path not in (b"/raw-close", b"/truncated"):
                 connection.unwrap().close()
-        except (ssl.SSLError, ConnectionError, TimeoutError, OSError):
+        except (ssl.SSLError, ConnectionError, TimeoutError, OSError) as error:
             # Cert rejection, cancellation, Close and HTTP message completion
             # intentionally terminate some peers before their reciprocal alert.
-            pass
+            self.disconnects.append({"kind": kind, "error": repr(error),
+                                     "seconds": time.monotonic() - started})
         except Exception as error:
             self.errors.append(repr(error))
         finally:

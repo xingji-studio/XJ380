@@ -215,7 +215,7 @@ static size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
 static void write_serial_fmt(const char *, ...) { preempt(); }
 static int permissions_file_error() { return file_read_error; }
 static void pr_warn(const char *) { preempt(); }
-static bool get_hardware_random_bytes(void *buffer, size_t size)
+static bool get_secure_random_bytes(void *buffer, size_t size)
 {
     preempt();
     assert(size == sizeof(random_value));

@@ -22,3 +22,16 @@
 #define LWIP_IPV6_FRAG                 0
 #define LWIP_IPV6_REASS                0
 #define LWIP_ND6_RDNSS_MAX_DNS_SERVERS 2
+
+// First-party random policy; keep protocol source and vendored defaults intact.
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint32_t kernel_random_u32(void);
+#ifdef __cplusplus
+}
+#endif
+#undef LWIP_RAND
+#define LWIP_RAND() kernel_random_u32()
+#define LWIP_HOOK_TCP_ISN(local_ip, local_port, remote_ip, remote_port) kernel_random_u32()

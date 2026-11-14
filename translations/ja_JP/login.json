@@ -1,5 +1,5 @@
 {
-  "login.ui.account_storage_or_secure_randomness_is_unavailable": "アカウントの保存先または安全な乱数を利用できません。",
+  "login.ui.account_storage_or_secure_randomness_is_unavailable": "アカウントデータを利用できません。システムストレージを確認してください。",
   "login.ui.an_account_already_exists_on_this_system": "このシステムには既にアカウントがあります。",
   "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_": "アカウントを読み取るか更新できません。ディスクを確認してください。既存のアカウントは保持されます。",
   "login.ui.confirm_password": "パスワードの確認：",
@@ -13,6 +13,7 @@
   "login.ui.no_users_are_available_to_sign_in": "サインインできるユーザーがいません。",
   "login.ui.password": "パスワード：",
   "login.ui.press_tab_to_move_between_fields_enter_creates_the_account": "Tabで入力欄を移動し、Enterでアカウントを作成します。",
+  "login.ui.secure_randomness_is_unavailable": "安全な乱数源が準備できていません。virtio-rng または CPU の乱数命令を有効にしてください。",
   "login.ui.sign_in": "サインイン",
   "login.ui.sign_in_failed": "サインインできませんでした。",
   "login.ui.the_passwords_do_not_match": "パスワードが一致しません。",

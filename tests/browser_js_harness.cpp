@@ -472,6 +472,7 @@ int main()
     assert(runtime.active());
     evaluate(runtime, R"JS(
       function check(ok, message){if(!ok)throw Error(message)}
+      const samples=Array.from({length:64},()=>Math.random());check(samples.every(x=>x>=0&&x<1)&&new Set(samples).size===64,'kernel random adapter range and independent samples');
       check(typeof globalThis.__dispatch==='undefined','native dispatcher is private');
       check(new Event('click').isTrusted===false&&!new Event('click').bubbles&&!new Event('click').cancelable,'standard Event defaults are untrusted and nonbubbling/noncancelable');
       check(atob('aGVsbG8=')==='hello'&&btoa('hello')==='aGVsbG8=','base64 web APIs');

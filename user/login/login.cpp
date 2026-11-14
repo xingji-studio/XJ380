@@ -442,6 +442,7 @@ static const char *error_message(INT64 ret, bool create)
                         (char *)xj380_tr_key_lang(g_language, "login.ui.enter_a_username_and_password");
     }
     if (ret == -2) return (char *)xj380_tr_key_lang(g_language, "login.ui.this_user_was_not_found");
+    if (ret == -61) return xj380_tr_key_lang(g_language, "login.ui.secure_randomness_is_unavailable");
     if (ret == -5) return (char *)xj380_tr_key_lang(g_language, "login.ui.account_storage_or_secure_randomness_is_unavailable");
     return create ? (char *)xj380_tr_key_lang(g_language, "login.ui.failed_to_create_the_account") :
                     (char *)xj380_tr_key_lang(g_language, "login.ui.sign_in_failed");

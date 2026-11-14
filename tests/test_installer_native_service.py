@@ -127,22 +127,26 @@ bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
         source=(ROOT / "OpenXJ380/kernel/rng.cpp").read_text()
         with tempfile.TemporaryDirectory(prefix="xj380-native-rng-") as temporary:
             work=Path(temporary)
-            (work/"checked.inc").write_text(function(source,"static inline void secure_zero(")+"\n"+
+            (work/"checked.inc").write_text(function(source,"static void secure_zero(")+"\n"+
                                             function(source,"bool get_hardware_random_bytes("))
             (work/"probe.cpp").write_text('''#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
-static unsigned calls, fail_at;
-static bool hardware_random64(uint64_t *out)
-{ ++calls; if(calls==fail_at)return false;*out=0x1122334455667788ULL;return true; }
+static bool seed_ok, rand_ok;
+static unsigned calls;
+static bool cpu_random(void *out, size_t bytes, bool seed)
+{ ++calls; memset(out, seed ? 0xaa : 0xbb, bytes); return seed ? seed_ok : rand_ok; }
 #include "checked.inc"
 int main(){
- for(unsigned failure=1;failure<=3;++failure){unsigned char b[17];memset(b,0xcc,17);calls=0;fail_at=failure;
- assert(!get_hardware_random_bytes(b,17));for(auto v:b)assert(v==0);assert(calls==failure);}
- unsigned char b[17];calls=0;fail_at=0;assert(get_hardware_random_bytes(b,17)&&calls==3);
- assert(b[0]==0x88&&b[8]==0x88&&b[16]==0x88);assert(!get_hardware_random_bytes(nullptr,17));
- assert(!get_hardware_random_bytes(b,0));puts("checked hardware entropy failure/partial wipe passed");}
+ unsigned char b[17];memset(b,0xcc,17);calls=0;seed_ok=rand_ok=false;
+ assert(!get_hardware_random_bytes(b,17)&&calls==2);for(auto v:b)assert(v==0);
+ rand_ok=true;calls=0;assert(get_hardware_random_bytes(b,17)&&calls==2);
+ for(auto v:b)assert(v==0xbb);
+ seed_ok=true;calls=0;assert(get_hardware_random_bytes(b,17)&&calls==1);
+ for(auto v:b)assert(v==0xaa);
+ assert(!get_hardware_random_bytes(nullptr,17));assert(!get_hardware_random_bytes(b,0));
+ puts("checked CPU entropy failure/partial wipe and fallback passed");}
 ''')
             binary=work/"rng"
             subprocess.run(["clang++","-std=c++17","-Wall","-Wextra","-Werror","-O1","-g",

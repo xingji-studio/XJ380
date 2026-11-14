@@ -5,6 +5,7 @@
 #include "base_jobs.inc"
 #undef main
 #include <installer/service.h>
+#include <rng.h>
 #include <installer/native_protocol.h>
 #include <cstdlib>
 #include <cstdarg>
@@ -60,19 +61,26 @@ bool get_hardware_random_bytes(void *out, size_t bytes)
     }
     return true;
 }
-bool get_identifier_random_bytes(void *out, size_t bytes, bool *hardware)
+bool get_identifier_random_bytes(void *out, size_t bytes, bool *hardware, RandomSource *source)
 {
-    *hardware = false;
+    if (hardware) *hardware = false;
+    if (source) *source = RandomSource::Software;
     if (identity_failure) return false;
     if (get_hardware_random_bytes(out, bytes))
     {
-        *hardware = true;
+        if (hardware) *hardware = true;
+        if (source) *source = RandomSource::Rdseed;
         return true;
     }
     // The real software/CPUID implementation is exercised by test_rng.py.
     auto *p = static_cast<uint8_t *>(out);
     for (size_t i = 0; i < bytes; ++i) p[i] = uint8_t(i + entropy_calls + 0x50);
     return true;
+}
+
+const char *rng_source_name(RandomSource source)
+{
+    return source == RandomSource::Rdseed ? "rdseed" : "software";
 }
 
 int write_serial_fmt(const char *format, ...)
@@ -82,7 +90,7 @@ int write_serial_fmt(const char *format, ...)
     va_start(arguments, format);
     const char *source = va_arg(arguments, const char *);
     identity_software_logged = !strcmp(source, "software");
-    assert(identity_software_logged || !strcmp(source, "hardware"));
+    assert(identity_software_logged || !strcmp(source, "rdseed"));
     ++identity_source_logs;
     va_end(arguments);
     return 0;

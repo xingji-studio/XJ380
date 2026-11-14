@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def prepare_sdk(work):
-    for name in ("xnet.h", "xnet_dns.h", "xtls.h", "xhttp.h", "xnet_runtime.h"):
+    for name in ("xnet.h", "xnet_dns.h", "xtls.h", "xhttp.h", "xnet_runtime.h", "xauth.h"):
         path = work / "include" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ROOT / "user/xapi/include" / name).read_bytes())
@@ -28,6 +28,7 @@ def prepare_sdk(work):
 #define SYS_GETPID 39
 extern "C" uint64_t enter_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 ''')
+    (work / "include/xtuiapi.h").write_text('#pragma once\n#include <stdint.h>\n#include "libsys.h"\n#include "xauth.h"\nusing UINT64 = uint64_t;\nusing WSTR = char *;\n#define XAPI_AUTH_BEGIN 7506\n#define XAPI_AUTH_FINISH 7507\n#define XAPI_ACCOUNT_INFO 7508\n')
     (work / "network").mkdir(exist_ok=True)
     for path in (ROOT / "user/xapi/network").glob("*"):
         if path.is_file():
@@ -64,7 +65,7 @@ class XHttpTests(unittest.TestCase):
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_public_c_abi(self):
-        for name in ("xtls.h", "xhttp.h", "xnet_runtime.h"):
+        for name in ("xtls.h", "xhttp.h", "xnet_runtime.h", "xauth.h"):
             expected = (ROOT / "user/xapi/include" / name).read_bytes()
             for base in ("include", "OpenXJ380/include", "OpenXJ380/user/xapi/include"):
                 self.assertEqual(expected, (ROOT / base / name).read_bytes())

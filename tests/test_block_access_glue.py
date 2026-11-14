@@ -29,7 +29,7 @@ class BlockGlueTest(unittest.TestCase):
             (work / "fat_gate_helpers.inc").write_text("\n".join(function(fat, marker) for marker in
                 ("static bool fatfs_has_failed(", "static void fatfs_poison(")))
             (work / "fat_glue.inc").write_text("\n".join(function(fat, marker) for marker in
-                ("int fatfs_format_node(", "errno_t fatfs_mount(", "int fatfs_unmount_checked(", "void fatfs_unmount(",
+                ("int fatfs_set_serial(unsigned drive", "int fatfs_format_node(", "errno_t fatfs_mount(", "int fatfs_unmount_checked(", "void fatfs_unmount(",
                  "bool fatfs_close(", "static int fatfs_prepare_unmount(")))
             binary = work / "harness"
             subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",

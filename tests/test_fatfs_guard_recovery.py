@@ -78,7 +78,7 @@ inline void queue_destroy(lock_queue *) {}
         begin = source.index("void fatfs_init()")
         write("fat_init.inc", source[begin:source.index("    fatfs_id = vfs_regist(", begin)] + "}\n")
         write("fat_full_callbacks.inc", "\n".join(function(source, marker) for marker in (
-            "int fatfs_format_node(", "errno_t fatfs_mount(", "int fatfs_unmount_checked(", "void fatfs_unmount(",
+            "int fatfs_set_serial(unsigned drive", "int fatfs_format_node(", "errno_t fatfs_mount(", "int fatfs_unmount_checked(", "void fatfs_unmount(",
             "bool fatfs_close(",
             "static int fatfs_prepare_unmount(")))
         # Full FatFs API bodies are unnecessary to prove fail-stop entry

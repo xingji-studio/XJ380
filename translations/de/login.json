@@ -1,5 +1,5 @@
 {
-  "login.ui.account_storage_or_secure_randomness_is_unavailable": "Kontospeicher oder sichere Zufallsquelle ist nicht verfügbar.",
+  "login.ui.account_storage_or_secure_randomness_is_unavailable": "Kontospeicher nicht verfügbar. Prüfen Sie das Systemlaufwerk.",
   "login.ui.an_account_already_exists_on_this_system": "Auf diesem System existiert bereits ein Konto.",
   "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_": "Konten können nicht gelesen oder aktualisiert werden. Prüfen Sie den Datenträger; vorhandene Konten bleiben erhalten.",
   "login.ui.confirm_password": "Passwort bestätigen:",
@@ -13,6 +13,7 @@
   "login.ui.no_users_are_available_to_sign_in": "Es stehen keine Benutzer zur Anmeldung zur Verfügung.",
   "login.ui.password": "Passwort:",
   "login.ui.press_tab_to_move_between_fields_enter_creates_the_account": "Drücken Sie Tab, um zwischen den Feldern zu wechseln; Enter erstellt das Konto.",
+  "login.ui.secure_randomness_is_unavailable": "Sichere Zufallsquelle nicht bereit. Konfigurieren Sie virtio-rng oder aktivieren Sie CPU-Zufallsbefehle.",
   "login.ui.sign_in": "Anmelden",
   "login.ui.sign_in_failed": "Anmeldung fehlgeschlagen.",
   "login.ui.the_passwords_do_not_match": "Die Passwörter stimmen nicht überein.",

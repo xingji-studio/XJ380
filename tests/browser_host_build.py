@@ -76,7 +76,7 @@ def build_quickjs(work, sanitize=True, jobs=4):
     work.mkdir(parents=True, exist_ok=True)
     engine = ROOT / "third_party/quickjs"
     sources = [engine / name for name in ("quickjs.c", "libregexp.c", "libunicode.c", "cutils.c", "dtoa.c")]
-    sources += [ROOT / "user/browser/browser_js.cpp"]
+    sources += [ROOT / "user/browser/browser_js.cpp", ROOT / "tests/browser_random_adapter.cpp"]
     math_source = ROOT / "user/browser/browser_js_math.c"
     sources += [math_source]
     math_headers = [ROOT / "user/browser" / name for name in

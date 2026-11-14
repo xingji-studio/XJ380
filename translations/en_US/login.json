@@ -1,5 +1,5 @@
 {
-  "login.ui.account_storage_or_secure_randomness_is_unavailable": "Account storage or secure randomness is unavailable.",
+  "login.ui.account_storage_or_secure_randomness_is_unavailable": "Account storage is unavailable. Check the system disk.",
   "login.ui.an_account_already_exists_on_this_system": "An account already exists on this system.",
   "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_": "Cannot read or upgrade accounts. Check the disk; existing accounts are preserved.",
   "login.ui.confirm_password": "Confirm password:",
@@ -13,6 +13,7 @@
   "login.ui.no_users_are_available_to_sign_in": "No users are available to sign in.",
   "login.ui.password": "Password:",
   "login.ui.press_tab_to_move_between_fields_enter_creates_the_account": "Press Tab to move between fields; Enter creates the account.",
+  "login.ui.secure_randomness_is_unavailable": "Secure randomness is not ready. Configure virtio-rng or enable CPU random instructions.",
   "login.ui.sign_in": "Sign in",
   "login.ui.sign_in_failed": "Sign-in failed.",
   "login.ui.the_passwords_do_not_match": "The passwords do not match.",

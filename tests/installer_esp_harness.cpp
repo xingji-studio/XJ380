@@ -156,6 +156,11 @@ extern "C" void esp_observe_free(void *pointer) noexcept { std::free(pointer); }
 #include "fat_guard.inc"
 #define calloc observe_calloc
 #define free observe_free
+static bool get_identifier_random_bytes(void *out, size_t bytes)
+{
+    memset(out, 0x4b, bytes);
+    return true;
+}
 #include "esp_production.inc"
 #undef calloc
 #undef free

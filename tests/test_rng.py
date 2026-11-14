@@ -35,6 +35,9 @@ class RngTests(unittest.TestCase):
             (work / "rng_production.inc").write_text(source)
             shutil.copyfile(ROOT / "OpenXJ380/include/rng.h", work / "rng.h")
             self.assertEqual((ROOT / "include/rng.h").read_bytes(), (work / "rng.h").read_bytes())
+            (work / "virtio").mkdir()
+            shutil.copyfile(ROOT / "OpenXJ380/include/virtio/rng.h", work / "virtio/rng.h")
+            (work / "dlinker.h").write_text("#pragma once\n#define EXPORT_SYMBOL(name)\n")
             (work / "cpu").mkdir()
             (work / "cpu/lock.h").write_text("""#pragma once
 #include <mutex>
@@ -48,6 +51,7 @@ inline void spin_unlock(spin_t *lock) { --host_lock_depth; lock->value.unlock();
             (work / "proto.hpp").write_text("""#pragma once
 #include <cstdint>
 uint64_t nanoTime();
+void write_serial_fmt(const char *, ...);
 void asm_cpuid(uint32_t, uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
 """)
             (work / "rtc.h").write_text("#pragma once\n#include <cstdint>\nuint64_t realtime_ns();\n")
@@ -64,7 +68,7 @@ void asm_cpuid(uint32_t, uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t 
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             result = subprocess.run([str(binary)], env=environment, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("CPUID, retries, strict entropy and identifier fallback passed", result.stdout)
+            self.assertIn("CPUID, source priority, secure readiness, reseed and identifier fallback passed", result.stdout)
             print(result.stdout, end="", flush=True)
 
 

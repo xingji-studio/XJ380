@@ -279,6 +279,7 @@ def prepare(args, work):
             "target_bytes": getattr(args, "target_mib", 768) * MIB, "filesystem": filesystem,
             "memory_mib": getattr(args, "memory_mib", 2048),
             "cpu": getattr(args, "cpu", "max"),
+            "virtio_rng": bool(getattr(args, "virtio_rng", False)),
             "streaming_source": streaming,
             "keyboard_control": getattr(args, "keyboard", False), "cases": []}
     budget = sum(inputs[key]["bytes"] for key in ("kernel", "efi", "root_pak", "system_pak"))
@@ -331,14 +332,15 @@ def prepare(args, work):
 def qemu_command(case, plan, bus):
     model = plan.get("cpu", "max")
     cpu = [] if model == "default" else ["-cpu", model]
+    rng = ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"] if plan.get("virtio_rng") else []
     if plan.get("boot_installed"):
-        return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+        return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
                 "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
                 "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
                 "-no-reboot", "-device", "ahci,id=installbus",
                 "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
                 "-device", "ide-hd,bus=installbus.0,drive=target,bootindex=0"]
-    return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+    return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
             "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
             "-no-reboot", "-device", "ahci,id=installbus",
@@ -894,6 +896,7 @@ def main():
     parser.add_argument("--target-mib", type=int, default=768)
     parser.add_argument("--memory-mib", type=int, default=2048, help="guest RAM; default validates a 2 GiB machine")
     parser.add_argument("--cpu", default="max", help="QEMU CPU model, or default to omit -cpu")
+    parser.add_argument("--virtio-rng", action="store_true", help="test CPU-independent host entropy in the real installer")
     parser.add_argument("--keyboard", action="store_true", help="use the real F2/Enter/F8/F12 UI controls")
     parser.add_argument("--bios", type=Path, default=ROOT / "OVMF.fd")
     parser.add_argument("--esp-mib", type=int, default=0,

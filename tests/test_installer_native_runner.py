@@ -101,6 +101,14 @@ class InstallerNativeRunnerTests(unittest.TestCase):
                     else:
                         self.assertEqual(command[command.index("-cpu") + 1], model)
 
+    def test_virtio_rng_is_present_in_installer_and_installed_boot(self):
+        for installed in (False, True):
+            plan = {"cpu": "qemu64", "boot_installed": installed, "virtio_rng": True,
+                    "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+            command = RUNNER.qemu_command(Path("/tmp/rng-selection"), plan, "ahci")
+            self.assertIn("rng-builtin,id=rng0", command)
+            self.assertIn("virtio-rng-pci,rng=rng0", command)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="xj380-native-runner-test-")
         self.addCleanup(temporary.cleanup)

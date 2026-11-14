@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_block_access import host_core
+from test_block_access import host_core, function
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,7 +100,7 @@ void write_serial_fmt(const char *, ...);
         source = (ROOT / 'OpenXJ380/driver/fs/fatfs/fatfs.cpp').read_text()
         start = source.index('static mutex_t fatfs_operate_lock')
         write('fat_guard.inc', source[start:source.index('int fatfs_format_node(', start)])
-        write('esp_production.inc', '#include <installer/fat32.h>\n' + source[source.index('// Original Apache-2.0 private factory ESP session.'):])
+        write('esp_production.inc', '#include <installer/fat32.h>\n#include <fs/fatfs/diskio.h>\n' + function(source, 'int fatfs_set_serial(unsigned drive') + '\n' + source[source.index('// Original Apache-2.0 private factory ESP session.'):])
         command = ['clang++', '-std=c++17', '-O1', '-g', '-pthread', '-fsanitize=address,undefined',
                    '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                    '-Wno-unused-parameter', '-I', str(work)]

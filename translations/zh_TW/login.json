@@ -1,5 +1,5 @@
 {
-  "login.ui.account_storage_or_secure_randomness_is_unavailable": "帳戶資料或安全隨機來源無法使用，請檢查系統。",
+  "login.ui.account_storage_or_secure_randomness_is_unavailable": "帳戶資料無法使用，請檢查系統儲存裝置。",
   "login.ui.an_account_already_exists_on_this_system": "此系統已有帳戶。",
   "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_": "無法讀取或升級帳戶資料，請檢查磁碟；不會重新建立帳戶。",
   "login.ui.confirm_password": "確認密碼：",
@@ -13,6 +13,7 @@
   "login.ui.no_users_are_available_to_sign_in": "沒有可登入的使用者。",
   "login.ui.password": "密碼：",
   "login.ui.press_tab_to_move_between_fields_enter_creates_the_account": "按 Tab 切換輸入欄位，按 Enter 建立帳戶。",
+  "login.ui.secure_randomness_is_unavailable": "安全隨機來源尚未就緒，請設定 virtio-rng 或啟用 CPU 隨機指令。",
   "login.ui.sign_in": "登入",
   "login.ui.sign_in_failed": "登入失敗。",
   "login.ui.the_passwords_do_not_match": "兩次輸入的密碼不相符。",

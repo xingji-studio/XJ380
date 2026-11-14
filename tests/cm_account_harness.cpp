@@ -28,7 +28,7 @@ static int verify_calls, change_calls;
 static std::vector<std::string> painted;
 static std::vector<XPaintControl> controls;
 static int read_settings_language() { return 0; }
-static char *xj380_tr_lang(int, const char *zh, const char *) { return const_cast<char *>(zh); }
+#include "cm_catalog.inc"
 static UINT64 ctrlmenu_clock_ns() { return now; }
 static void ctrlmenu_invalidate(unsigned) {}
 static void ctrlmenu_render_pending() {}
