@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "Terminal",
   "busyterm.error.shell_environment": "busyterm : impossible d’allouer l’environnement du shell\n",
   "busyterm.error.exec_bash": "busyterm : échec de exec /usr/bin/bash, errno=",
-  "busyterm.error.exec_busybox": "; échec de exec /apps/busybox/busybox sh, errno="
+  "busyterm.error.exec_busybox": "; échec de exec /apps/busybox/busybox sh, errno=",
+  "busyterm.status.rescue_shell": "\n[Échec du démarrage de Bash ; utilisation du shell de secours BusyBox]\n"
 }

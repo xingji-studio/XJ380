@@ -154,18 +154,10 @@ def stage_selfhost_user(root: Path) -> None:
 
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
-    triple = host_gcc_triple()
-    cp("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
     cp(ROOT / "resources/musl/ld-musl-x86_64.so.1", root / "lib/ld-musl-x86_64.so.1")
     cp(ROOT / "resources/musl/libc.so", root / "lib/libc.so")
     cp(ROOT / "resources/musl/libc.musl-x86_64.so.1", root / "lib/libc.musl-x86_64.so.1")
     cp(ROOT / "resources/musl/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
-    if triple:
-        cp(f"/lib/{triple}/libc.so.6", root / "lib64/libc.so.6")
-
-    if env_bool("IMAGE_BUSYBOX", "1"):
-        mkdir(root / "apps/busybox")
-        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox/busybox")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
     mkdir(root / "apps/fastfetch")
@@ -345,13 +337,34 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
+    # busyterm is included even in the native image. Its shell is mandatory,
+    # independent of optional host toolchains and the prepared XBPS overlay.
+    # Apply the locked runtime LAST so no host/package copy can replace it.
+    stage_terminal_runtime(root)
     if filesystem == "fat32":
         fix_links(root)
     # Package roots contain their own distro identity; the final image is XJ380.
     run(["sh", "tools/stage_os_release.sh", str(root)])
+    verify_terminal_runtime(root)
+
+
+def stage_terminal_runtime(root: Path) -> None:
+    run([sys.executable, "tools/terminal_runtime.py", "stage", str(root)])
+
+
+def verify_terminal_runtime(root: Path) -> None:
+    run([sys.executable, "tools/terminal_runtime.py", "verify", str(root)])
+
+
+def stage_linux_runtime(root: Path) -> None:
+    """The standalone staging command must finalize the same locked runtime."""
+    stage_linux_compat(root)
+    stage_terminal_runtime(root)
+    verify_terminal_runtime(root)
 
 
 def prepare() -> None:
+    run([sys.executable, "tools/terminal_runtime.py", "fetch"])
     if env("IMAGE_PACKAGE_MANAGER", "xbps") == "xbps" and env("XBPS_BOOTSTRAP", XBPS_BOOTSTRAP_BASE):
         root = Path(env("XBPS_PREPARE_ROOT", "Bf/xbps-root"))
         marker = root / ".xj380-bootstrap-complete"
@@ -685,6 +698,7 @@ def find_tool(names: list[str]) -> str | None:
         Path("/sbin"),
         Path("/usr/local/sbin"),
         Path.home() / ".cargo/bin",
+        Path.home() / ".local/bin",
         Path("/snap/bin"),
         Path("/home/leon/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"),
     ]
@@ -780,6 +794,8 @@ def check_tools() -> None:
                         "打包内置二进制资源", "sudo apt install binutils")
     check_required_tool(missing, "nasm", [env_tool("NASM", prefix + "nasm"), "nasm"], "编译 NASM 汇编",
                         "sudo apt install nasm")
+    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 Bash/glibc 运行时包",
+                        "sudo apt install zstd")
     rustc = check_required_tool(missing, "rustc", [env_tool("RUSTC", "rustc"), "rustc"],
                                 "编译 Rust no_std 用户态应用", "rustup toolchain install stable")
     check_required_tool(missing, "x86_64-w64-mingw32-gcc", ["x86_64-w64-mingw32-gcc"], "编译 UEFI bootloader",
@@ -886,7 +902,7 @@ def main() -> None:
         "prepare": prepare,
         "installer-prepare": installer_prepare,
         "stage-selfhost-user": lambda: stage_selfhost_user(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
-        "stage-linux-compat": lambda: stage_linux_compat(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
+        "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),

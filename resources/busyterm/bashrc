@@ -1,0 +1,7 @@
+# Report successful Bash/loader startup before running user initialization.
+# Descriptor 9 is a private busyterm handshake pipe and is closed immediately.
+printf R >&9
+exec 9>&-
+if [ -f "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi

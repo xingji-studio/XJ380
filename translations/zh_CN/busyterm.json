@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "终端",
   "busyterm.error.shell_environment": "busyterm: cannot allocate shell environment\n",
   "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash failed, errno=",
-  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh failed, errno="
+  "busyterm.error.exec_busybox": "busyterm: exec /apps/busybox/busybox sh failed, errno=",
+  "busyterm.status.rescue_shell": "\n[Bash 启动失败，已切换至 BusyBox 救援终端]\n"
 }

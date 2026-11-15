@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "Terminal",
   "busyterm.error.shell_environment": "busyterm: Shell-Umgebung kann nicht angelegt werden\n",
   "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash fehlgeschlagen, errno=",
-  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh fehlgeschlagen, errno="
+  "busyterm.error.exec_busybox": "busyterm: exec /apps/busybox/busybox sh fehlgeschlagen, errno=",
+  "busyterm.status.rescue_shell": "\n[Bash konnte nicht starten; die BusyBox-Rettungsshell wird verwendet]\n"
 }

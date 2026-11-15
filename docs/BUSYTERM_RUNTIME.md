@@ -1,0 +1,115 @@
+# Busyterm runtime and reproducible image checks
+
+Every system image containing busyterm includes Bash and its complete glibc
+runtime, including the native `vdisk` profile. The optional `complete` profile
+adds tools and packages; it no longer supplies the terminal's basic dependencies.
+
+`tools/terminal_runtime.lock.json` pins the existing Void Bash and glibc package
+versions and archive SHA-256 values. These programs run as separate user
+processes. No Bash/glibc implementation is linked into XJ380 or its kernel.
+The package metadata, glibc notices, GPL-3 and LGPL-2.1 texts are installed under
+`/system/licenses/terminal-runtime` and `/usr/share/licenses/glibc`. Source
+revisions are the Void package revisions recorded in the lock; distributors
+must retain the corresponding source and fulfill the packages' existing
+redistribution obligations when distributing their binaries.
+
+## A fresh or reinstalled WSL environment
+
+Restore the existing `Bf/xbps-cache` or provision the exact locked packages:
+
+```sh
+sudo apt install zstd
+python3 tools/terminal_runtime.py fetch
+python3 tools/gen_ninja.py --out build.ninja
+./ninja -f build.ninja check.tools
+./ninja -f build.ninja all
+./ninja -f build.ninja vdisk
+```
+
+The regular project dependencies are still required; `check.tools` lists them.
+The fetch command verifies downloads before replacing cached archives. Regular
+image builds do not download an unpinned replacement or fall back to the host
+libc. If a pinned package is unavailable at its upstream URL, restore its
+verified archive from the project's retained cache or explicitly review an
+update to the lock. Keep that cache outside the WSL distribution's private
+filesystem when reinstalling WSL. `XBPS_CACHEDIR` selects its location.
+
+`./ninja prepare` also provisions the locked packages before the optional full
+XBPS root. Updating that root does not update the terminal lock implicitly.
+Review Bash and the complete glibc package together, verify the upstream package
+identity, archive checksums, source revisions and notices, then run the tests
+below before changing the lock. Host Ubuntu versions are not runtime profiles.
+
+## Staging and validation
+
+The common `stage_full_system` path is used by native/full images and the
+installer system payload. After all optional toolchain and package overlays,
+the locked runtime replaces active glibc aliases. Additional host toolchain
+libraries are exposed to the selected loader only when the package root does
+not already supply their SONAME. The default `/usr/lib64` resolves to `/usr/lib`;
+`/lib64/ld-linux-x86-64.so.2` selects that same glibc build. Musl remains separate.
+
+After FAT link flattening and final staging, the required validator checks
+locked content hashes, interpreter paths, recursive `DT_NEEDED`, search paths
+and required symbol versions. It resolves absolute symlinks inside the image,
+never against the host, and does not execute an ELF or use host `ldd`/cache to
+validate image contents. Distribution loader caches are removed during staging;
+later cache overlays and active global preloads are rejected so the loader's
+actual lookup agrees with the validated paths. The standalone
+`stage-linux-compat` command also applies and verifies the locked runtime.
+Failure stops before formatting/publishing a new disk
+image or encoding a new installer payload. Existing output publication remains
+atomic through the image/PAK builders.
+
+The manifest is `/system/licenses/terminal-runtime/MANIFEST.json`. To verify an
+existing staging tree:
+
+```sh
+python3 tools/terminal_runtime.py verify /path/to/staged-root
+```
+
+This is a dependency and version check, not a complete implementation of a
+Linux dynamic loader or proof of every program's Linux syscall compatibility.
+The production terminal boot test supplies that separate runtime coverage.
+
+## Kernel ABI and terminal recovery
+
+`newfstatat(fd, "", ..., AT_EMPTY_PATH)` uses the descriptor's retained node,
+including regular files, O_PATH and unlinked files. Empty paths without the
+flag return ENOENT, invalid descriptors return EBADF, and bad user pointers
+return EFAULT. AT_FDCWD with an empty path queries the current directory.
+AT_NO_AUTOMOUNT is accepted as a no-op. This covers the fstat implementation
+used by the Ubuntu 22.04 glibc 2.35 loader.
+
+Bash runs a private rcfile that reports readiness through descriptor 9 before
+sourcing the normal user `.bashrc`. If Bash exits 127 before readiness,
+busyterm starts the existing static BusyBox rescue shell once. After readiness,
+ordinary `exit 127` closes the session. Rescue is a response to startup failure,
+not a replacement for the required packaging validation.
+
+## Regression and boot verification
+
+```sh
+python3 -m unittest discover -s tests -p test_newfstatat.py -v
+python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
+python3 -m unittest discover -s tests -p test_busyterm_shell.py -v
+python3 tests/run_busyterm_qemu.py --artifact-dir out/busyterm-regression
+# Verify a copy of an already built complete image, retaining its system files:
+python3 tests/run_busyterm_qemu.py --base-image XJ380.img --artifact-dir out/busyterm-full-regression
+```
+
+The boot runner stages disposable ext4 images, uses production login, desktop,
+kernel and busyterm, launches two unchanged terminal ELFs through the normal
+desktop, and verifies actual Bash output by reading guest-created files after
+QEMU stops. A separate private program executes the build host's glibc loader
+and AT_EMPTY_PATH syscall. A deliberately damaged second image verifies static
+rescue and that `exit 127` does not restart either established session. Logs,
+screenshots and `result.json` stay in the selected local artifact directory.
+Shared `XJ380.img` and `serial.log` are not test inputs or outputs.
+`--base-image` checks a copy of a built ext4 image and verifies that its kernel
+and busyterm match the current build before adding test accounts and data.
+The original image and the copied image's system binaries are preserved.
+
+PR CI runs the focused regressions and QEMU terminal test on Ubuntu 22.04 and
+24.04. Local success on one WSL distribution does not substitute for those
+matrix runs; each CI job uses the same locked terminal packages.

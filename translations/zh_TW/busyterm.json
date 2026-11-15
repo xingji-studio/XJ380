@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "終端機",
   "busyterm.error.shell_environment": "busyterm: 無法配置 shell 環境\n",
   "busyterm.error.exec_bash": "busyterm: 執行 /usr/bin/bash 失敗，errno=",
-  "busyterm.error.exec_busybox": "; 執行 /apps/busybox/busybox sh 失敗，errno="
+  "busyterm.error.exec_busybox": "; 執行 /apps/busybox/busybox sh 失敗，errno=",
+  "busyterm.status.rescue_shell": "\n[Bash 啟動失敗，已切換至 BusyBox 救援終端]\n"
 }

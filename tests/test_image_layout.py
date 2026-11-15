@@ -29,6 +29,8 @@ class ImageLayoutTests(unittest.TestCase):
                 copy(source, target)
 
         with mock.patch.object(build, "cp", side_effect=copy_artifact), \
+             mock.patch.object(build, "stage_terminal_runtime"), \
+             mock.patch.object(build, "verify_terminal_runtime"), \
              mock.patch.dict(os.environ, {"BF_DIR": str(destination / "no-bf")}):
             if installer:
                 run = build.run
@@ -75,6 +77,11 @@ class ImageLayoutTests(unittest.TestCase):
                 if executable.parent == image / "apps/xingji-pinyin":
                     self.assertEqual({p.name for p in executable.parent.glob("*.elf")},
                                      {"inmeth_pinyin.elf", "settings.elf"})
+                elif executable.parent == image / "apps/native-dynamic-demo":
+                    # The three existing native loader/TLS demos deliberately
+                    # share their documented application boundary.
+                    self.assertEqual({p.name for p in executable.parent.glob("*.elf")},
+                                     {"native-dynamic-demo.elf", "native-tls-demo.elf", "native-cxx-tls-demo.elf"})
                 else:
                     self.assertEqual(len(list(executable.parent.glob("*.elf"))), 1)
             self.assertFalse((image / "apps/xingji-pinyin/inmeth_pinyin").exists())

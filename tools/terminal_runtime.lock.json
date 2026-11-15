@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "architecture": "x86_64",
+  "repository": "https://mirrors.tuna.tsinghua.edu.cn/voidlinux/current",
+  "packages": [
+    {
+      "name": "glibc",
+      "version": "2.41_1",
+      "archive": "glibc-2.41_1.x86_64.xbps",
+      "sha256": "c3b7599f11edf98708ff7cbe7520aef8c1948606b467622b267c71a60034d5c5",
+      "source_revision": "glibc:417134f6776",
+      "license": "GPL-2.0-or-later, LGPL-2.1-or-later, BSD-3-Clause"
+    },
+    {
+      "name": "bash",
+      "version": "5.3_2",
+      "archive": "bash-5.3_2.x86_64.xbps",
+      "sha256": "183daa83e5d31b93796d3dcd56722ef6f28edd2bcc87b474f2c587e185500458",
+      "source_revision": "bash:7a00a4ef168",
+      "license": "GPL-3.0-or-later"
+    }
+  ]
+}

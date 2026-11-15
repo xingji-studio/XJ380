@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "端末",
   "busyterm.error.shell_environment": "busyterm: シェル環境を確保できません\n",
   "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash に失敗、errno=",
-  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh に失敗、errno="
+  "busyterm.error.exec_busybox": "busyterm: exec /apps/busybox/busybox sh に失敗、errno=",
+  "busyterm.status.rescue_shell": "\n[Bash を起動できないため、BusyBox の復旧シェルを使用します]\n"
 }

@@ -6,5 +6,6 @@
   "busyterm.window.terminal_1f8e3739": "航站楼",
   "busyterm.error.shell_environment": "busyterm: 外壳环境不能被分配\n",
   "busyterm.error.exec_bash": "busyterm: exec /usr/bin/bash 遭遇失败, errno=",
-  "busyterm.error.exec_busybox": "; exec /apps/busybox/busybox sh 遭遇失败, errno="
+  "busyterm.error.exec_busybox": "busyterm: exec /apps/busybox/busybox sh 遭遇失败, errno=",
+  "busyterm.status.rescue_shell": "\n[Bash 启动失败，已切换至 BusyBox 救援终端]\n"
 }
