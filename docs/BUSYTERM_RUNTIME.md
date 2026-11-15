@@ -87,12 +87,24 @@ busyterm starts the existing static BusyBox rescue shell once. After readiness,
 ordinary `exit 127` closes the session. Rescue is a response to startup failure,
 not a replacement for the required packaging validation.
 
+Normal stderr is delivered to the application's selected descriptor. It is not
+automatically copied to the serial port: Readline uses stderr for prompts and
+individual key echoes, and serial backpressure must not delay PTY delivery.
+Package-manager stdout/stderr tracing retains its existing dedicated path.
+Verbose Linux ABI argv and path traces require compiler flag
+`-DCONFIG_TRACE_LINUX_ABI=1`; normal startup and failure diagnostics remain enabled.
+Busyterm sleeps for one millisecond between service passes instead of consuming
+a CPU at an idle prompt. Actual wake timing depends on the scheduler timer.
+
 ## Regression and boot verification
 
 ```sh
 python3 -m unittest discover -s tests -p test_newfstatat.py -v
 python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
 python3 -m unittest discover -s tests -p test_busyterm_shell.py -v
+python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
+python3 -m unittest discover -s tests -p test_pci_exports.py -v
+python3 -m unittest discover -s tests -p test_linux_trace.py -v
 python3 tests/run_busyterm_qemu.py --artifact-dir out/busyterm-regression
 # Verify a copy of an already built complete image, retaining its system files:
 python3 tests/run_busyterm_qemu.py --base-image XJ380.img --artifact-dir out/busyterm-full-regression
@@ -109,6 +121,19 @@ Shared `XJ380.img` and `serial.log` are not test inputs or outputs.
 `--base-image` checks a copy of a built ext4 image and verifies that its kernel
 and busyterm match the current build before adding test accounts and data.
 The original image and the copied image's system binaries are preserved.
+Only disposable account and IME fixtures have their associated recovery journals
+reset together, so an existing snapshot cannot overwrite the test preferences.
+
+The guest PTY probe measures a 256-character echo burst, 256 individual stderr
+writes and eight Bash launches. Its completion markers distinguish actual
+command output from an earlier Readline redraw. The default TCG smoke budgets
+are respectively 2, 2 and 15 seconds; these are regression bounds, not interactive
+latency guarantees. `--latency-only` runs this probe in one ordinary GUI session.
+The runner also rejects unresolved module exports and shell-output mirroring,
+and uses the guest's fsynced timing report as its result channel. Optional UART
+messages may be dropped at diagnostic queue capacity and do not determine the
+probe result. The PCI accessor regression checks
+the actual exports required by `virtio-net`.
 
 PR CI runs the focused regressions and QEMU terminal test on Ubuntu 22.04 and
 24.04. Local success on one WSL distribution does not substitute for those

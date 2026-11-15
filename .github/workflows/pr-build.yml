@@ -87,6 +87,11 @@ jobs:
           python3 -m unittest discover -s tests -p test_newfstatat.py -v
           python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
           python3 -m unittest discover -s tests -p test_busyterm_shell.py -v
+          python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_pci_exports.py -v
+          python3 -m unittest discover -s tests -p test_linux_trace.py -v
+          python3 -m unittest discover -s tests -p test_disk_image.py -v
+          python3 -m unittest discover -s user/browser/tests -p test_static_unwind.py -v
 
       - name: Verify native ext4 source policy and storage behavior
         if: github.event_name == 'workflow_dispatch' && inputs.run_tests

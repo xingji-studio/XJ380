@@ -25,6 +25,8 @@ def load(name, path):
 
 
 images = load("disk_image", ROOT / "OpenXJ380/tools/make_disk_image.py")
+with mock.patch.dict(sys.modules, {"make_disk_image": images}):
+    verifier = load("verify_disk_image", ROOT / "OpenXJ380/tools/verify_disk_image.py")
 
 
 def gpt_partitions(image):
@@ -156,6 +158,37 @@ class DiskImageTests(unittest.TestCase):
         missing = subprocess.run(["mcopy", "-i", f"{self.image}@@{esp[1] * 512}",
                                   "::/config/README.md", str(self.work / "must-not-exist")], capture_output=True)
         self.assertNotEqual(missing.returncode, 0)
+
+    def test_verifier_rejects_stale_binding_after_both_kernel_copies_change(self):
+        for name in verifier.ROOT_FILES:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(b"required system fixture")
+        images.build_image(self.root, self.image, size_mib=128)
+        verifier.verify_image(self.image)
+        partitions = verifier.read_partitions(self.image)
+        root = self.work / "updated-root.img"
+        verifier.extract_partition(self.image, partitions["root"], root)
+        kernel = self.work / "updated-kernel"
+        kernel.write_bytes(self.content["system/kernel.krl"] + b" updated")
+        subprocess.run(["debugfs", "-w", "-R", "rm /system/kernel.krl", str(root)], check=True, capture_output=True)
+        subprocess.run(["debugfs", "-w", "-R", f"write {kernel} /system/kernel.krl", str(root)],
+                       check=True, capture_output=True)
+        with self.image.open("r+b") as target, root.open("rb") as source:
+            target.seek(partitions["root"][0] * 512)
+            shutil.copyfileobj(source, target)
+        volume = f"{self.image}@@{partitions['esp'][0] * 512}"
+        subprocess.run(["mcopy", "-o", "-i", volume, str(kernel), "::/system/kernel.krl"], check=True)
+        with self.assertRaisesRegex(ValueError, "kernel does not match root binding"):
+            verifier.verify_image(self.image)
+        descriptor = self.work / "updated-binding"
+        fields = images.parse_root_binding(self.fat_file(self.image, partitions["esp"][0], images.ROOT_BINDING_PATH))
+        size, checksum = images.file_fingerprint(kernel)
+        descriptor.write_bytes(images.root_binding(fields["disk_guid"], fields["root_guid"], fields["esp_guid"],
+                                                  fields["filesystem_uuid"], size, checksum))
+        subprocess.run(["mcopy", "-o", "-i", volume, str(descriptor), "::/" + images.ROOT_BINDING_PATH], check=True)
+        verifier.verify_image(self.image)
 
     def test_explicit_fat32_contains_the_complete_staged_root(self):
         images.build_image(self.root, self.image, filesystem="fat32", size_mib=128)

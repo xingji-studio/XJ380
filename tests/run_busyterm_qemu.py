@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -32,6 +33,10 @@ class TerminalVM(StockVM):
         assert self.process.poll() is None, "QEMU exited before terminal verification completed"
         assert "Page fault virtual address (cr2)" not in content, "terminal guest page fault"
         assert "Kernel Panic" not in content, "terminal guest kernel panic"
+        for failure in ("Undefined symbol:", "Failed to process relocations:", "Failed to load kernel module:",
+                        "ROOT_KERNEL_MISMATCH", "ROOT_BINDING_INVALID"):
+            assert failure not in content, failure
+        assert "[stderr bash]" not in content, "ordinary shell output was mirrored into diagnostics"
         return content
 
     def approve_permission(self):
@@ -54,8 +59,10 @@ class TerminalVM(StockVM):
         def ready():
             nonlocal next_check
             content = self.serial()
-            if content.count(marker) >= instance and (not rescue or
-                    "execve request path=/apps/busybox/busybox" in content):
+            # Recovery creates another child and may need its own ordinary
+            # PTY permission approval before exec. A parent's "starting"
+            # message alone does not mean that child is ready for keyboard IO.
+            if content.count(marker) >= instance and (not rescue or "execve process name :busybox " in content):
                 return True
             if time.monotonic() >= next_check:
                 self.approve_permission()
@@ -84,6 +91,11 @@ def prepare_stage(stage, work):
     # layout belongs to the user home, rather than to the desktop directory.
     (desktop.parent / "desktop_icons.dat").write_bytes(
         struct.pack("<III256si", 0x49434f4e, 1, 1, b"busyterm.elf", 62))
+    (desktop.parent / ".bashrc").write_text(
+        "if [ ! -f /users/runtimeprobe/.latency-tested ]; then\n"
+        "  /apps/glibc-host/latency\n"
+        "  : > /users/runtimeprobe/.latency-tested\n"
+        "fi\n")
     def account(name, kind, password):
         return struct.pack("<64si7?5xQQi64s4x", name.encode(), kind, *([True] * 7), 0, 0, 0, password.encode())
     (stage / "system/config/usereg.dat").write_bytes(
@@ -118,6 +130,12 @@ int main(void)
     libc = Path(subprocess.check_output(["cc", "-print-file-name=libc.so.6"], text=True).strip()).resolve()
     shutil.copy2(loader, probe / "ld-linux-x86-64.so.2")
     shutil.copy2(libc, probe / "libc.so.6")
+    serial_number = re.search(r"^#define XAPI_OUTPUT_SERIAL\s+(\d+)$",
+                             (ROOT / "user/xapi/include/libsys.h").read_text(), re.M).group(1)
+    run("cc", ROOT / "tests/terminal_latency_probe.c", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-DXAPI_OUTPUT_SERIAL=" + serial_number,
+        "-Wl,--dynamic-linker,/apps/glibc-host/ld-linux-x86-64.so.2",
+        "-Wl,-rpath,/apps/glibc-host", "-o", probe / "latency")
     terminal_runtime.validate(stage, terminal_runtime.load_lock())
 
 
@@ -160,6 +178,13 @@ def seed_existing_image(image, stage, work):
                          ("/system/kernel.krl", "out/kernel.krl")):
         if debug("cat " + guest).stdout != (ROOT / built).read_bytes():
             raise ValueError("base-image does not match the current production build: " + guest)
+    # The authentication journal is one transaction. An existing committed
+    # snapshot would recover the original accounts over our legacy fixture.
+    # These removals apply only to this disposable clone, never the base image.
+    for name in ("usereg.dat.pending", "usereg.dat.commit"):
+        debug("rm /system/config/" + name)
+    for name in ("settings.json.ime-new", "settings.json.ime-backup"):
+        debug("rm /" + name)
     def directory(relative):
         if relative == Path("."):
             return
@@ -200,7 +225,7 @@ def read_result(root, name):
     return result.stdout.strip()
 
 
-def boot_case(image, folder, rescue):
+def boot_case(image, folder, rescue, latency_only=False):
     folder.mkdir()
     vm = TerminalVM(folder)
     command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", "4",
@@ -229,6 +254,19 @@ def boot_case(image, folder, rescue):
                 marker = "busyterm: starting static BusyBox rescue shell" if rescue else "busyterm: bash ready"
                 vm.wait_shell(marker, instance, rescue)
                 time.sleep(2)
+                if not rescue and instance == 1:
+                    # UART diagnostics intentionally permit bounded loss at
+                    # capacity. The fsynced guest file is the result channel;
+                    # these logs only let an ordinary run finish waiting early.
+                    deadline = time.monotonic() + 45
+                    while time.monotonic() < deadline:
+                        content = vm.healthy()
+                        if "TERMINAL_LATENCY PASS" in content or "task: Freeing process latency " in content:
+                            break
+                        time.sleep(.1)
+                    if latency_only:
+                        vm.screenshot("latency-complete")
+                        break
                 if rescue:
                     vm.line("echo rescue-ok > /users/runtimeprobe/rescue.txt")
                 else:
@@ -237,15 +275,17 @@ def boot_case(image, folder, rescue):
                     if instance == 1:
                         vm.line("/apps/glibc-host/probe > /users/runtimeprobe/stat.txt")
                 vm.screenshot("session-" + str(instance))
-            assert "busyterm: shell exited" not in vm.serial(), "a shell exited before the explicit exit command"
-            vm.line("exit 127")
-            vm.wait(lambda: "busyterm: shell exited" in vm.serial(), 30, "normal-exit-127")
-            time.sleep(2)
-            assert vm.serial().count("busyterm: shell exited") == 1
-            assert vm.serial().count("busyterm: starting static BusyBox rescue shell") == int(rescue)
-            assert vm.serial().count("busyterm: bash ready") == (0 if rescue else 2)
-            vm.screenshot("after-exit-127")
+            if not latency_only:
+                assert "busyterm: shell exited" not in vm.serial(), "a shell exited before the explicit exit command"
+                vm.line("exit 127")
+                vm.wait(lambda: "busyterm: shell exited" in vm.serial(), 30, "normal-exit-127")
+                time.sleep(2)
+                assert vm.serial().count("busyterm: shell exited") == 1
+                assert vm.serial().count("busyterm: starting static BusyBox rescue shell") == int(rescue)
+                assert vm.serial().count("busyterm: bash ready") == (0 if rescue else 2)
+                vm.screenshot("after-exit-127")
             vm.healthy()
+            assert "Loaded kernel module: virtio-net" in vm.serial(), "virtio-net was not loaded"
         except Exception:
             if vm.process.poll() is None:
                 vm.screenshot("failure")
@@ -268,13 +308,16 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--base-image", type=Path,
                         help="verify a copy of an existing GPT ext4 image; its system files and original remain unchanged")
+    parser.add_argument("--latency-only", action="store_true",
+                        help="measure the PTY probe in one ordinary GUI session without the recovery case")
     args = parser.parse_args()
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     result = {"status": "FAIL", "production_login": True, "production_busyterm": True,
               "replaced_kernel_or_application": False}
     try:
-        with tempfile.TemporaryDirectory(prefix="xj380-busyterm-qemu-") as temporary:
+        # HMP uses Unix sockets, which WSL's /mnt/c filesystem cannot bind.
+        with tempfile.TemporaryDirectory(prefix="xj380-busyterm-qemu-", dir="/tmp") as temporary:
             work = Path(temporary)
             stage = work / "root"
             prepare_stage(stage, work)
@@ -289,11 +332,9 @@ def main():
                 result["base_image_sha256"] = before
             else:
                 images.build_image(stage, image, filesystem="ext4")
-            broken = work / "broken.img"
-            shutil.copyfile(image, broken)
             def verify_boot(disk, label, rescue):
                 try:
-                    boot_case(disk, work / label, rescue)
+                    boot_case(disk, work / label, rescue, args.latency_only)
                 finally:
                     destination = evidence / label
                     destination.mkdir(exist_ok=True)
@@ -303,10 +344,34 @@ def main():
             verify_boot(image, "normal", False)
             extracted = work / "normal-root.img"
             partition(image, extracted)
+            latency_report = read_result(extracted, "latency.txt")
+            latency = re.search(r"TERMINAL_LATENCY PASS echo_256_ms=(\d+) stderr_256_ms=(\d+) launch_8_ms=(\d+)",
+                                latency_report)
+            assert latency, "missing PTY latency measurements"
+            result["latency_result_channel"] = "fsynced guest file"
+            result["latency_ms"] = dict(zip(("echo_256", "stderr_256", "launch_8"), map(int, latency.groups())))
+            budgets = {"echo_256": 2000, "stderr_256": 2000, "launch_8": 15000}
+            for name, limit in budgets.items():
+                assert result["latency_ms"][name] < limit, ("PTY latency regression", name, result["latency_ms"])
+            if args.latency_only:
+                if args.base_image:
+                    assert terminal_runtime.digest(args.base_image) == before, "base image changed during regression"
+                    result["base_image_unchanged"] = True
+                result.update(status="PASS", latency_only=True)
+                print(json.dumps(result, indent=2), flush=True)
+                return
             versions = [read_result(extracted, "bash" + str(i) + ".txt") for i in (1, 2)]
             assert all(version.startswith("5.3") for version in versions), versions
             host_probe = read_result(extracted, "stat.txt")
             assert host_probe.startswith("fstatat-host-ok "), host_probe
+            broken = work / "broken.img"
+            # Recovery starts with the same prepared fixture, before test
+            # output from normal login could change its startup conditions.
+            if args.base_image:
+                shutil.copyfile(args.base_image, broken)
+                seed_existing_image(broken, stage, work)
+            else:
+                images.build_image(stage, broken, filesystem="ext4")
             damaged_root = work / "broken-root.img"
             offset = partition(broken, damaged_root)
             run("debugfs", "-w", "-R", "rm /usr/lib/libc.so.6", damaged_root)

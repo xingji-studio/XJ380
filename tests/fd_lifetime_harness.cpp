@@ -180,8 +180,14 @@ struct pipe_info_t { unsigned write_fds; };
 struct pipe_specific_t { pipe_info_t *info; };
 static bool checked_mul_size(size_t a,size_t b,size_t *out) { if (b && a > size_t(-1)/b) return false; *out=a*b;return true; }
 static bool checked_add_size(size_t a,size_t b,size_t *out) { if(a>size_t(-1)-b)return false;*out=a+b;return true; }
-static bool trace_xbps_task() { return false; }
-static void mirror_linux_output_to_serial(const char *,const void *,size_t) {}
+static bool trace_stdio, serial_stalled;
+static unsigned mirrored_writes;
+static bool trace_xbps_task() { return trace_stdio; }
+static void mirror_linux_output_to_serial(const char *,const void *,size_t)
+{
+    assert(!serial_stalled && "ordinary terminal IO waited for the diagnostic UART");
+    ++mirrored_writes;
+}
 static void *current_user_pagedir() { return nullptr; }
 static bool user_range_mapped(void *,const void *,size_t) { return true; }
 static bool copy_from_user_pagedir(void *,void *out,const void *in,size_t bytes) { assert(!locks); memcpy(out,in,bytes);return true; }
@@ -524,6 +530,27 @@ static void two_file_operations_keep_both_original_handles()
     assert(sys_lseek(7,5,SEEK_SET)==5 && !sys_flock(7,1) && !sys_fadvise64(7,0,0,0));
     close_in_io=true;statfs info;assert(!sys_fstatfs(7,&info) && closes[1410]==1);drain();
 }
+
+static void terminal_stderr_does_not_wait_for_serial()
+{
+    assert(fd_install_handle(&process_state, handle(1500), 1, true) == 1);
+    assert(fd_install_handle(&process_state, handle(1501), 2, true) == 2);
+    process_state.linux_abi = true;
+    serial_stalled = true;
+    uint8_t byte = 'x';
+    for (unsigned i = 0; i < 1024; ++i)
+        assert(sys_write(2, &byte, 1) == 1);
+    assert(sys_write(1, &byte, 1) == 1 && mirrored_writes == 0);
+    assert(observed.back() == 1500);
+    serial_stalled = false;
+    trace_stdio = true;
+    assert(sys_write(1, &byte, 1) == 1 && sys_write(2, &byte, 1) == 1);
+    assert(mirrored_writes == 2); // Package-manager tracing remains available.
+    trace_stdio = false;
+    process_state.linux_abi = false;
+    drain();
+    assert(closes[1500] == 1 && closes[1501] == 1);
+}
 int main()
 {
     kernel_process.child_pcb=&adopted_children;kernel_process.pid=0;
@@ -533,5 +560,6 @@ int main()
     close_and_duplicate_handlers();
     exclusive_waiters_and_abandoned_claims();collection_reparents_existing_nodes();
     two_file_operations_keep_both_original_handles();
+    terminal_stderr_does_not_wait_for_serial();
     assert(!allocations && !locks);puts("FD operation lifetimes: IO close/reuse, vector identity, endpoint accounting, OOM and quiescent task cleanup passed");
 }

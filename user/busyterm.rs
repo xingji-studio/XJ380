@@ -319,6 +319,7 @@ unsafe extern "C" {
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_GetCurrentUser(user_info: *mut UserInfo);
     fn xapi_OutputSerial(message: *mut c_char);
+    fn xapi_Sleep(milliseconds: u64);
 
     fn malloc(size: SizeT) -> *mut c_void;
     fn realloc(ptr: *mut c_void, size: SizeT) -> *mut c_void;
@@ -1623,7 +1624,10 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
                     xapi_RefreshWindow(G_WINDOW);
                 }
             }
-            core::arch::asm!("pause");
+            // Polling the PTY and child status without blocking burns a CPU
+            // even at an idle prompt. Keep GUI input latency bounded while
+            // allowing the shell, message delivery and serial worker to run.
+            xapi_Sleep(1);
         }
     }
 }
