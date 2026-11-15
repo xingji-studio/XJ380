@@ -1085,6 +1085,11 @@ static void process_left_button_press(int x, int y)
                                                 y - current_window->w_sheet->by);
         window_lifetime_unlock();
     }
+
+    // Only a fresh press may start resizing; a held drag crossing a border must not capture it.
+    uint8_t resize_edges = 0;
+    WINDOWLS *resize_window = find_resize_window_at(x, y, &resize_edges);
+    if (resize_window != NULL) begin_window_resize_drag(resize_window, resize_edges);
 }
 
 static void process_right_button_press(int x, int y)
@@ -1679,13 +1684,6 @@ void process_mouse_info()
         }
         else if (!ms_dec.win_move_lock)
         {
-            uint8_t resize_edges = 0;
-            WINDOWLS *resize_window = find_resize_window_at(mouse_x, mouse_y, &resize_edges);
-            if (resize_window != NULL && begin_window_resize_drag(resize_window, resize_edges))
-            {
-                return;
-            }
-
             SHEET *movable_sheet = found_sheet_movable(sht_img, mouse_x, mouse_y);
             if (movable_sheet == NULL || have_full_screen_app)
             {
