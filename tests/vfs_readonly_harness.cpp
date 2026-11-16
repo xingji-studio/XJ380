@@ -134,6 +134,15 @@ struct epoll_watch_t {};
 struct epoll_file_t { void *watches; };
 static void *queue_dequeue(void *) { return nullptr; }
 static void queue_destroy(void *) {}
+// Shared-position ownership is executed by the production FD harness. These
+// VFS-only cases isolate managed node references and filesystem callbacks.
+static int fd_position_share(fd_file_handle *source, fd_file_handle *copy)
+{
+    assert(!held_locks);
+    copy->offset = source->offset;
+    return 0;
+}
+static void fd_position_forget(fd_file_handle *) { assert(!held_locks); }
 extern vfs_node_t rootdir;
 static vfs_callback_t fs_callbacks[256];
 static int fs_nextid = 2;

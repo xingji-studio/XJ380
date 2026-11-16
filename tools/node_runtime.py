@@ -138,8 +138,10 @@ def stage(root: Path, cache: Path, packages: Path, lock: dict) -> None:
     guest = GuestRoot(root)
     for name in links:
         files[name] = digest(guest.resolve(name)[1])
-    for source in sorted((ROOT / "resources/nodejs24").glob("*.js")):
-        install("apps/nodejs24/" + source.name, source.read_bytes(), 0o644)
+    samples = ROOT / "resources/nodejs24"
+    for source in sorted(samples.rglob("*")):
+        if source.is_file() and not source.is_symlink():
+            install("apps/nodejs24/" + source.relative_to(samples).as_posix(), source.read_bytes(), 0o644)
     manifest = {"schema": 1, "runtime": lock, "files": files}
     replace_file(root, MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
@@ -152,10 +154,11 @@ def validate(root: Path, lock: dict) -> dict:
     for name, expected in manifest["files"].items():
         if digest(guest.resolve(name)[1]) != expected:
             raise ValueError("Node.js content mismatch: " + name)
-    for name in ("usr/bin/node", lock["home"] + "/bin/node", lock["home"] + "/LICENSE"):
+    for name in ("usr/bin/node", "usr/bin/npm", "usr/bin/npx", lock["home"] + "/bin/node",
+                 lock["home"] + "/lib/node_modules/npm/bin/npm-cli.js", lock["home"] + "/LICENSE"):
         if name not in manifest["files"]:
             raise ValueError("missing required Node.js manifest member: " + name)
-    return validate_closure(root, ["/usr/bin/node", "/usr/bin/node24"], ("/usr/lib64",))
+    return validate_closure(root, ["/usr/bin/node", "/usr/bin/node24", "/usr/bin/env", "/bin/sh"], ("/usr/lib64",))
 
 
 def main() -> None:

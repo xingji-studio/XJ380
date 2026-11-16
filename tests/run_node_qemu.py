@@ -25,7 +25,7 @@ from tools import node_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
-def prepare(stage, run_id, reuse):
+def prepare(stage, run_id, reuse, before_http=""):
     if not reuse:
         build.stage_full_system(stage, include_linux_compat=False)
     shutil.copy2(ROOT / "out/kernel.krl", stage / "system/kernel.krl")
@@ -61,6 +61,7 @@ def prepare(stage, run_id, reuse):
         "    node --trace-opt --trace-deopt /apps/nodejs24/smoke.js /users/runtimeprobe "
         "> /users/runtimeprobe/jit.txt 2> /users/runtimeprobe/jit.stderr\n"
         "    printf '%s\\n' $? > /users/runtimeprobe/jit.status\n"
+        + before_http +
         f"    node /apps/nodejs24/http.js /users/runtimeprobe {run_id} "
         "> /users/runtimeprobe/http.txt 2> /users/runtimeprobe/http.stderr\n"
         "    printf '%s\\n' $? > /users/runtimeprobe/http.status\n"

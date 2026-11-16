@@ -65,6 +65,13 @@ static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
 static tcb_t referenced;
 static bool scheduler_task_referenced(tcb_t task) { return task == referenced; }
+// Message channels are pipes; they never acquire a seekable-file position or
+// clone a process FD table. The FD harness executes those production paths.
+static void fd_position_forget(fd_file_handle *) {}
+static void fd_position_abandon(tcb_t) {}
+static lock_queue *queue_init() { assert(false); return nullptr; }
+static void queue_destroy(lock_queue *) { assert(false); }
+static fd_file_handle *fd_dup(fd_file_handle *) { assert(false); return nullptr; }
 static constexpr unsigned TASK_IDLE_LEVEL = 0, file_pipe = 256;
 static void scheduler_sleep_ns(uint64_t) { assert(!locks); std::this_thread::yield(); }
 static void (*yield_action)();

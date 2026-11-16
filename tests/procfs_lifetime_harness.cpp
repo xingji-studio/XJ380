@@ -47,6 +47,8 @@ static std::atomic<bool> scheduling{true};
 static tcb_t get_current_task() { return current; }
 static bool scheduler_is_enabled() { return scheduling; }
 static bool scheduler_task_referenced(tcb_t owner) { return owner->referenced.load(); }
+static void fd_position_abandon(tcb_t) {}
+static lock_queue *queue_init() { assert(false); return nullptr; }
 static void scheduler_yield() { assert(!held_locks && scheduling); std::this_thread::yield(); }
 static uint64_t get_rflags() { return irq_enabled ? 1ULL << 9 : 0; }
 static void test_irq_disable() { irq_enabled = false; }

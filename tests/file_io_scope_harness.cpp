@@ -74,6 +74,15 @@ static bool copy_to_user_pagedir(page_directory_t *value, void *to, const void *
     if (directory_copies == failed_directory_copy) return false;
     memcpy(to, from, length); return true;
 }
+// Position serialization has its own production FD/concurrency harness; this
+// adapter checks the dispatcher IRQ boundary surrounding these operations.
+class FdPositionScope
+{
+public:
+    explicit FdPositionScope(fd_file_handle *) {}
+    int error() const { return 0; }
+};
+
 class FdOperation
 {
     bool pinned = false;

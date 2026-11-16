@@ -29,6 +29,7 @@ class LinuxAbiTests(unittest.TestCase):
             (work / "futex.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             (work / "syscalls.inc").write_text(function(source, "sys_(getcpu,") + "\n" +
+                                                 function(source, "sys_(uname,") + "\n" +
                                                  function(source, "sys_(clone3,") + "\n" +
                                                  function(source, "sys_(sched_getaffinity,"))
             executable = work / "linux-abi"

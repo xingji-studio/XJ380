@@ -191,6 +191,16 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
             raise ValueError("busyterm rescue BusyBox must be a static x86_64 ELF")
         replace_file(root, "apps/busybox/busybox", busybox.read_bytes(), 0o755)
         installed.add("apps/busybox/busybox")
+        # Upstream scripts use #!/usr/bin/env; npm lifecycle scripts use /bin/sh.
+        # Keep existing package-provided commands, and supply the minimal native
+        # image with the already installed, independent userspace executables.
+        for name, target in (("usr/bin/env", "../../apps/busybox/busybox"),
+                             ("bin/sh", "../usr/bin/bash")):
+            make_directory(root, str(PurePosixPath(name).parent))
+            path = root / name
+            if not path.exists() and not path.is_symlink():
+                path.symlink_to(target)
+                installed.add(name)
     replace_file(root, "system/resources/busyterm/bashrc",
                  (ROOT / "resources/busyterm/bashrc").read_bytes(), 0o644)
     installed.add("system/resources/busyterm/bashrc")

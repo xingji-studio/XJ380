@@ -29,6 +29,8 @@ class FdLifetimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='xj380-fd-lifetime-') as directory:
             work = Path(directory)
             (work/'fd_api.inc').write_text(strip((ROOT/'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
+            (work/'position_api.inc').write_text(strip((ROOT/'OpenXJ380/include/syscall/fd_position.h').read_text()))
+            (work/'position_production.inc').write_text(strip((ROOT/'OpenXJ380/kernel/syscall/fd_position.cpp').read_text()))
             (work/'fd_production.inc').write_text(strip((ROOT/'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
             (work/'fd_handlers.inc').write_text('\n'.join(function(marker) for marker in markers))
             source = (ROOT / 'OpenXJ380/kernel/task/pcb.cpp').read_text()

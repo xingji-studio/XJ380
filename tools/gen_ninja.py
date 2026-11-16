@@ -1670,6 +1670,8 @@ def main() -> None:
     terminal_runtime_inputs = [
         "tools/node_runtime.py", "tools/node_runtime.lock.json",
         "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",
+        "resources/nodejs24/npm-network.js", "resources/nodejs24/npm/package.json",
+        "resources/nodejs24/npm/verify.js", "resources/nodejs24/npm/lifecycle.js",
         "tools/terminal_runtime.py", "tools/elf_runtime.py", "tools/terminal_runtime.lock.json",
         "resources/busyterm/bashrc", "resources/apps/busybox",
         "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17", "resources/jdk17/javac17",
