@@ -39,6 +39,11 @@ class SchedulerSleepWakeTests(unittest.TestCase):
                      "    test_hook(SleepWaitPublished, current);\n    spin_unlock(&queue->lock);")
         sleep = once(sleep, "    expected = START;",
                      "    test_hook(SleepResumeReady, current);\n    expected = START;")
+        start = source.index("void scheduler_wait_event(")
+        end = source.index("static uint64_t wakeup_base_vruntime_locked(", start)
+        event = source[start:end]
+        event = once(event, "        current->wakeup_time = deadline;",
+                     "        test_hook(EventConditionChecked, current);\n        current->wakeup_time = deadline;")
         start = source.index("void scheduler_wake_task(")
         end = source.index("EXPORT_SYMBOL(scheduler_wake_task);", start)
         wake = source[start:end]
@@ -48,7 +53,7 @@ class SchedulerSleepWakeTests(unittest.TestCase):
                       source.index("void scheduler_wake_task(")]
         with tempfile.TemporaryDirectory(prefix="xj380-scheduler-sleep-wake-") as temporary:
             work = Path(temporary)
-            (work / "scheduler_production.inc").write_text(runnable + helpers + sleep + base + wake)
+            (work / "scheduler_production.inc").write_text(runnable + helpers + sleep + event + base + wake)
             executable = work / "sleep-wake"
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-pthread", "-g", "-Wall", "-Wextra",
                             "-Werror", "-fno-pie", "-no-pie", "-fsanitize=address,undefined",

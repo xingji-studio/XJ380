@@ -1671,7 +1671,9 @@ def main() -> None:
         "tools/terminal_runtime.py", "tools/elf_runtime.py", "tools/terminal_runtime.lock.json",
         "resources/busyterm/bashrc", "resources/apps/busybox",
         "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17", "resources/jdk17/javac17",
-        "resources/jdk17/HelloWorld.java", "resources/jdk17/jar17",
+        "resources/jdk17/HelloWorld.java", "resources/jdk17/jar17", "resources/jdk17/jdk17-regression",
+        *sorted(path.relative_to(ROOT).as_posix()
+                for path in (ROOT / "resources/jdk17/regression").rglob("*") if path.is_file()),
     ]
     n.comment("VDISK_FS is read at packaging time: ext4 root + FAT32 ESP by default; FAT32 selects all-FAT32.")
     # Image creation, QEMU launch, formatting, and graph reporting stay in the

@@ -122,6 +122,7 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
             (ROOT / "resources/jdk17/java17", "usr/bin/java17", 0o755),
             (ROOT / "resources/jdk17/javac17", "usr/bin/javac17", 0o755),
             (ROOT / "resources/jdk17/jar17", "usr/bin/jar17", 0o755),
+            (ROOT / "resources/jdk17/jdk17-regression", "usr/bin/jdk17-regression", 0o755),
         ):
             replace_file(root, name, source.read_bytes(), mode)
             files["/" + name] = digest(root / name)
@@ -137,6 +138,14 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
                        check=True, env=compiler_environment)
         for name in ("HelloWorld.java", "HelloWorld.class"):
             files["/apps/java/" + name] = digest(sample / name)
+        # Ship only regression sources and resources. All of their classes and
+        # JARs must be built by javac17/jar17 inside the running guest.
+        regression = ROOT / "resources/jdk17/regression"
+        for source in sorted(regression.rglob("*")):
+            if source.is_file():
+                name = "apps/java/regression/" + source.relative_to(regression).as_posix()
+                replace_file(root, name, source.read_bytes(), 0o644)
+                files["/" + name] = digest(root / name)
     manifest = {"schema": 1, "runtime": lock, "profile": with_profile, "files": files}
     replace_file(root, MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 

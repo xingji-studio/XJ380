@@ -17,14 +17,16 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from run_busyterm_qemu import TerminalVM, partition, read_result
+from run_browser_qemu import read_ppm
 from run_native_ext4_qemu import ROOT, run
+import jdk_regression
 
 sys.path.insert(0, str(ROOT))
 from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
-def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe):
+def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe, regression_probe=False):
     build.stage_full_system(stage, include_linux_compat=False)
     lock = jdk_runtime.load_lock()
     jdk_runtime.stage(stage, jdk_runtime.cache_path(), lock)
@@ -43,7 +45,11 @@ def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe):
     prepare_compile_output(home, javac_probe)
     if jar_probe:
         prepare_empty_output(home, "jar-out")
-    write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe)
+    if regression_probe:
+        prepare_empty_output(home, "regression-out")
+        prepare_empty_output(home, "regression-jit-data")
+        jdk_regression.build_signal_probe(ROOT / "tests/linux_signal_roundtrip.S", home / "linux-signal-roundtrip")
+    write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe, regression_probe)
     return run_id
 
 
@@ -59,13 +65,14 @@ def prepare_empty_output(home, name):
         raise ValueError("guest output must be an empty directory before boot: " + name)
 
 
-def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe=False):
+def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe=False, regression_probe=False):
     options = "-XX:ErrorFile=/users/runtimeprobe/hs_err_pid%p.log"
     if execution_mode == "int":
         options += " -Xint"
     script = (
         "if [ ! -f /users/runtimeprobe/.jdk-started ]; then\n"
         "  : > /users/runtimeprobe/.jdk-started\n"
+        "printf 'Running OpenJDK 17 checks; results: /users/runtimeprobe\\n'\n"
         "export JAVA_HOME=/usr/lib/jvm/jdk-17\n"
         "export PATH=$JAVA_HOME/bin:/usr/bin:/bin\n"
         f"JDK_SMOKE_OPTIONS='{options}'\n"
@@ -111,6 +118,23 @@ def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar
             "> /users/runtimeprobe/compiled-hello.txt 2>&1\n"
             "printf '%s\\n' $? > /users/runtimeprobe/compiled-hello.status\n"
         )
+    if regression_probe:
+        script += (
+            "/users/runtimeprobe/linux-signal-roundtrip > /users/runtimeprobe/signal-roundtrip.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/signal-roundtrip.status\n"
+            "jdk17-regression /users/runtimeprobe/regression-out $JDK_SMOKE_OPTIONS "
+            "> /users/runtimeprobe/regression.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/regression.status\n"
+        )
+        if jit_probe:
+            script += (
+                "java17 $JDK_SMOKE_OPTIONS -Xcomp -Xbatch -XX:+UnlockDiagnosticVMOptions -XX:+LogCompilation "
+                "-XX:LogFile=/users/runtimeprobe/regression-jit.xml -XX:CompileCommand=quiet "
+                "'-XX:CompileCommand=compileonly,xj380.regression.*::*' "
+                "-jar /users/runtimeprobe/regression-out/regression.jar /users/runtimeprobe/regression-jit-data "
+                "> /users/runtimeprobe/regression-jit.txt 2>&1\n"
+                "printf '%s\\n' $? > /users/runtimeprobe/regression-jit.status\n"
+            )
     script += f"printf 'JDK_%s %s\\n' DONE {run_id} > /users/runtimeprobe/done.txt\nfi\n"
     (home / ".bashrc").write_text(script)
 
@@ -151,12 +175,12 @@ def inspect_guest_jar(path, expected_class):
                 "class_compression": archive.getinfo("HelloWorld.class").compress_type}
 
 
-def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
+def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qemu-system-x86_64", tcg_thread="multi"):
     folder.mkdir(exist_ok=True)
     for name in ("serial.log", "hmp.sock", "gdb.sock"):
         (folder / name).unlink(missing_ok=True)
     vm = TerminalVM(folder)
-    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", str(cpus),
+    command = [qemu, "-accel", "tcg,thread=" + tcg_thread, "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", str(cpus),
                "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
                f"unix:{folder}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
                "-gdb", f"unix:{folder}/gdb.sock,server=on,wait=off", "-nic", "none",
@@ -172,10 +196,22 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
             if "Root Dir Open Success." not in vm.serial():
                 vm.key("ret")
             vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
-            time.sleep(3)
+            def login_form_visible():
+                width, height, pixels = read_ppm(vm.screenshot("login-ready"))
+                if (width, height) != (1280, 768):
+                    return False
+                def pixel(x, y):
+                    return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+                # Process creation precedes window publication and painting.
+                # Wait for the password field before sending real UI input.
+                return (pixel(132, 168) == bytes((0, 162, 232)) and
+                        all(pixel(x, y) == b"\xff\xff\xff" for x, y in
+                            ((160, 175), (400, 175), (400, 190))))
+            vm.wait(login_form_visible, 60, "login-form")
+            before_click = len(vm.serial())
             vm.click(210, 180)
-            # Click delivery and user-window focus are asynchronous.
-            time.sleep(2)
+            vm.wait(lambda: "mouse: click release pos=210,180 handled=1" in vm.serial()[before_click:],
+                    15, "password-focus")
             vm.screenshot("password-focused")
             # Allow each emulated PS/2 key and release to reach the GUI even
             # when four TCG CPUs are competing with other host builds.
@@ -243,17 +279,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
-    parser.add_argument("--timeout", type=int, help="guest timeout in seconds (180; javac 600; jar 900)")
+    parser.add_argument("--qemu", default="qemu-system-x86_64", help="QEMU system emulator executable")
+    parser.add_argument("--tcg-thread", choices=("multi", "single"), default="multi", help="TCG host threading mode")
+    parser.add_argument("--timeout", type=int, help="guest timeout in seconds (180; javac 600; jar 900; regression 1800)")
     parser.add_argument("--execution-mode", choices=("mixed", "int"), default="mixed")
     parser.add_argument("--jit-probe", action="store_true", help="compile and execute HelloWorld.main synchronously")
     parser.add_argument("--javac-probe", action="store_true", help="compile HelloWorld.java inside the guest before executing")
     parser.add_argument("--jar-probe", action="store_true", help="create and run a guest executable JAR; implies --javac-probe")
+    parser.add_argument("--regression-probe", action="store_true", help="compile and run the multi-file Java regression suite")
     parser.add_argument("--gui-regression", action="store_true", help="launch another terminal and use Control Center")
     parser.add_argument("--reuse-stage", action="store_true", help="rebuild the owned image from its existing stage")
     args = parser.parse_args()
     args.javac_probe = args.javac_probe or args.jar_probe
     if args.timeout is None:
-        args.timeout = 900 if args.jar_probe else 600 if args.javac_probe else 180
+        args.timeout = 1800 if args.regression_probe else 900 if args.jar_probe else 600 if args.javac_probe else 180
     if args.jit_probe and args.execution_mode != "mixed":
         parser.error("--jit-probe requires --execution-mode mixed")
     evidence = args.artifact_dir.resolve()
@@ -264,8 +303,11 @@ def main():
               "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
               "javac_probe_requested": args.javac_probe,
               "jar_probe_requested": args.jar_probe,
+              "regression_probe_requested": args.regression_probe,
               "archive_sha256": lock["sha256"]}
     try:
+        result["qemu_version"] = subprocess.check_output([args.qemu, "--version"], text=True).splitlines()[0]
+        result["tcg_thread"] = args.tcg_thread
         if args.reuse_stage:
             shutil.copy2(ROOT / "out/kernel.krl", stage / "system/kernel.krl")
             run_id = (evidence / "run-id").read_text().strip()
@@ -274,10 +316,16 @@ def main():
             prepare_compile_output(stage / "users/runtimeprobe", args.javac_probe)
             if args.jar_probe:
                 prepare_empty_output(stage / "users/runtimeprobe", "jar-out")
+            if args.regression_probe:
+                prepare_empty_output(stage / "users/runtimeprobe", "regression-out")
+                prepare_empty_output(stage / "users/runtimeprobe", "regression-jit-data")
+                jdk_regression.build_signal_probe(ROOT / "tests/linux_signal_roundtrip.S",
+                                                  stage / "users/runtimeprobe/linux-signal-roundtrip")
             write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode,
-                               args.jit_probe, args.javac_probe, args.jar_probe)
+                               args.jit_probe, args.javac_probe, args.jar_probe, args.regression_probe)
         else:
-            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe, args.javac_probe, args.jar_probe)
+            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe,
+                             args.javac_probe, args.jar_probe, args.regression_probe)
             (evidence / "run-id").write_text(run_id + "\n")
         result["kernel_sha256"] = jdk_runtime.digest(stage / "system/kernel.krl")
         result["compat_sha256"] = jdk_runtime.digest(stage / lock["home"] / "xj380/libxj380jdk17.so")
@@ -290,6 +338,12 @@ def main():
         if args.jar_probe:
             result["jar_profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/jar17")
             result["jar_output_empty_before_boot"] = True
+        if args.regression_probe:
+            result["regression_output_empty_before_boot"] = True
+            result["regression_sources_sha256"] = {
+                path.relative_to(stage).as_posix(): jdk_runtime.digest(path)
+                for path in sorted((stage / "apps/java/regression").rglob("*")) if path.is_file()}
+            result["regression_launcher_sha256"] = jdk_runtime.digest(stage / "usr/bin/jdk17-regression")
         spec = importlib.util.spec_from_file_location("jdk_images", ROOT / "OpenXJ380/tools/make_disk_image.py")
         images = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(images)
@@ -297,7 +351,8 @@ def main():
         # trimming a tiny final group. Leave ample room for the complete JDK.
         images.build_image(stage, image, filesystem="ext4", size_mib=1090, esp_mib=64)
         try:
-            boot(image, evidence / "boot", run_id, args.cpus, args.timeout, args.gui_regression)
+            boot(image, evidence / "boot", run_id, args.cpus, args.timeout, args.gui_regression,
+                 qemu=args.qemu, tcg_thread=args.tcg_thread)
         finally:
             root = evidence / "root.img"
             partition(image, root)
@@ -350,6 +405,21 @@ def main():
             assert result["compiled_hello_status"] == "0", result
             assert "HelloWorld on XJ380" in compiled_hello.splitlines(), result
             assert result["hello_compilations"], "HelloWorld.main did not produce JIT compilation evidence"
+        if args.regression_probe:
+            result["signal_roundtrip_status"] = read_result(root, "signal-roundtrip.status")
+            result["signal_roundtrip_output"] = read_result(root, "signal-roundtrip.txt")
+            assert result["signal_roundtrip_status"] == "0", result["signal_roundtrip_output"]
+            result["regression_status"] = read_result(root, "regression.status")
+            result["regression_output"] = read_result(root, "regression.txt")
+            assert result["regression_status"] == "0", \
+                "Java regression exit " + result["regression_status"] + ": " + result["regression_output"]
+            jdk_regression.check_steps(result["regression_output"])
+            result["regression"] = jdk_regression.inspect_outputs(evidence / "runtimeprobe/regression-out")
+            if args.jit_probe:
+                result["regression_jit_status"] = read_result(root, "regression-jit.status")
+                assert result["regression_jit_status"] == "0", result
+                result["regression_jit_cases"] = jdk_regression.check_output(read_result(root, "regression-jit.txt"))
+                result["regression_compilations"] = jdk_regression.compiled_methods(read_result(root, "regression-jit.xml"))
         result["status"] = "PASS"
         result["terminal_sessions"] = 2 if args.gui_regression else 1
         result["control_center"] = args.gui_regression

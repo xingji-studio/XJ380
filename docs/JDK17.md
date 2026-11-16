@@ -19,10 +19,14 @@ IMAGE_JDK17=1 ./ninja -f build.ninja vdisk
 若需要保留现有主镜像，可指定独立输出和 staging 目录：
 
 ```sh
-IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17-jar.img \
+IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17-regression.img \
     VDISK_ROOT=/tmp/xj380-jdk17-root ./ninja -f build.ninja vdisk
-DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17-jar.img ./ninja -f build.ninja justrun
+DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17-regression.img ./ninja -f build.ninja justrun
 ```
+
+四核复杂 JIT 回归使用 QEMU 10.2.4 的多线程 TCG；请将该版本的可执行文件目录加入 `PATH`。
+本机原有 QEMU 6.2 的四核多线程 TCG 曾出现 JIT 指令更新异常，具体对照见下文；
+单核结果与四核结果分别记录模拟器版本，不能混作同一环境。
 
 下载缓存默认为 `Bf/jdk-cache`，可用 `JDK_CACHEDIR` 指定；普通镜像构建不自动下载 JDK。
 `IMAGE_JDK17=1 ./ninja prepare` 也会准备固定包。`IMAGE_JDK17` 默认关闭，开启后原生镜像、
@@ -65,6 +69,40 @@ HelloWorld 的源码和 class 安装在 `/apps/java`。打包时用已校验的�
 `/users/runtimeprobe/javac-out`；未启用 `--jar-probe` 时，以该目录作为后续运行的完整 classpath。
 安装清单为 `/system/licenses/jdk17/MANIFEST.json`，包括 JDK、兼容库、启动脚本和示例的哈希。
 
+## 系统内 Java 回归
+
+在兼容终端运行：
+
+```sh
+jdk17-regression /tmp/java17-regression-01
+```
+
+入口使用 `/apps/java/regression` 中安装的源码，依次执行依赖库编译、依赖 JAR 打包、
+主程序多文件编译、可执行 JAR 打包及 `java17 -jar` 执行。主程序通过 manifest 中的
+`Class-Path: dependency.jar` 加载独立依赖；依赖类不会合并进主程序 JAR。
+镜像仅安装这套回归的源码和资源，回归 class 与两个 JAR 均在运行系统中生成。
+
+输出目录必须为空且不能为符号链接；每次运行换一个目录即可保留先前证据。
+目录中保存两个 JAR、全部 class、每一步的日志和退出状态，以及文件测试产物。
+成功时输出六条 `CASE_PASS` 和 `JAVA_REGRESSION_PASS cases=6`，失败时返回非零，保留错误堆栈。
+
+| 测试项 | 检查内容 |
+| --- | --- |
+| `packages` | 多文件与跨 package 调用、UTF-8 源码字符串 |
+| `dependency_jar` | manifest 依赖解析、独立 JAR 类来源、压缩资源读取 |
+| `threads` | 四个线程的同步计数、ThreadLocal、CountDownLatch、wait/notifyAll、中断、join、未捕获异常回调 |
+| `exceptions` | 除零、空指针、数组越界、cause、suppressed、try-with-resources、finally、堆栈 |
+| `files` | 中文路径、UTF-8 读写与追加、跨页 FileChannel 定位写入与截断、force、复制/移动、目录遍历、删除与 errno 翻译 |
+| `reflection` | 按名称加载类、私有构造器及字段、方法调用、InvocationTargetException |
+
+入口的后续参数传给最终的 `java17`，例如 `jdk17-regression /tmp/java17-int -Xint`。
+默认执行保持 JIT 开启。文件回归检查关闭后重新读取的内容；没有验证断电持久性或共享文件映射。
+线程等待和 join 有超时，工作线程失败会传回主线程；这些限制仅属于测试程序。
+汇总日志由同一 Bash 进程的内建命令逐行输出。现有 `dup` / `fork` 复制文件偏移，
+外部 `cat` 与父 shell 交替写入同一个重定向日志时曾覆盖开头内容；此处调整只修复回归报告，
+没有实现通用的跨进程 open-file-description 共享。主机还会检查汇总日志中的步骤顺序和全部用例，
+不能仅凭独立用例日志或退出码将残缺的报告判为通过。
+
 ## 显式兼容配置及边界
 
 `/usr/bin/java17` 显式加载 `/usr/lib/jvm/jdk-17/xj380/libxj380jdk17.so`，随后执行
@@ -89,21 +127,42 @@ JDK 17 的本地文件名编码来自 libc locale；缺少这些数据时会退�
 本适配没有提供共享映射一致性或写回功能。不要在全局 `ld.so.preload` 或系统环境中启用此库。
 直接执行原版 `JAVA_HOME/bin/java` 时，需要自行显式设置同一兼容库和参数。
 
-验收范围为默认 mixed mode 的版本查询、客体内 javac 编译 HelloWorld、jar 创建可执行 JAR，
-以及通过 `-jar` 加载新生成示例的 C1/C2 编译与执行。
+验收范围包括默认 mixed mode 的版本查询、客体内 javac 编译、jar 创建可执行 JAR，
+以及多文件、独立依赖 JAR、线程、异常、文件和反射回归的 C1/C2 编译与执行。
 其他 GC、AWT/Swing、JNI、网络框架、向量化和长期多线程负载需要分别扩展验收。
 用户程序没有设置单实例或启动频率限制。
+
+本轮回归修复了以下兼容问题：
+
+- 唤醒函数在目标线程仍为 RUNNING 时提前返回，会与等待状态的发布竞争而丢失通知。
+  现在先取得目标队列锁，再检查 WAIT；确定性交错测试也能使旧实现稳定失败。
+- Linux ABI 的 `uname` 现在返回 `Linux` / `3.2.0-xj380`，让镜像中要求 Linux 3.2 的静态 glibc
+  工具通过启动版本检查。此值是兼容身份，原生调用仍返回产品版本，不代表全部 Linux 3.2 接口已实现。
+- Linux `mkdir` / `mkdirat` 对元数据可访问的已有路径返回 `EEXIST`，让 `mkdir -p` 能遍历已有根目录。
+  新建路径继续接受原有权限检查，原生递归 VFS 接口保留原行为。
+- 信号返回需要恢复独立的 RCX/R11，`SYSRET` 会将它们用于返回地址和标志而覆盖原值。
+  现在按保存的寄存器状态选择完整 `IRET` 返回，复用现有寄存器帧，检查用户段并清理特权标志。
+  相关架构约束参见 [Linux x86 syscall 返回检查](https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscall_64.c)。
+
+修复前，同一多文件源码在解释器、仅 C1 编译模式下通过，在默认 mixed mode 下触发 javac 内部
+`HashMap.getNode` 空指针异常。独立的无 libc 汇编探针也能在旧内核中复现信号返回的寄存器损坏。
+生产入口继续使用默认 mixed mode；解释器和 C1 配置仅用于故障对照。
 
 ## 回归
 
 ```sh
 python3 -m unittest discover -s tests -p test_linux_abi.py -v
+python3 -m unittest discover -s tests -p test_linux_mkdir.py -v
 python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
 python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
+python3 -m unittest discover -s tests -p test_jdk_regression.py -v
 python3 -m unittest discover -s tests -p test_thread_preparation.py -v
 python3 -m unittest discover -s tests -p test_scheduler_sleep_wake.py -v
 python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
     --execution-mode mixed --jar-probe --jit-probe --gui-regression --timeout 900
+python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-java-regression --cpus 4 \
+    --qemu /path/to/qemu-10.2.4/build/qemu-system-x86_64 \
+    --tcg-thread multi --regression-probe --jit-probe --gui-regression
 ```
 
 客体测试通过生产登录、桌面和 busyterm 启动 Java，使用独立 ext4 镜像；不会覆盖共享
@@ -116,6 +175,23 @@ python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
 普通执行和强制 JIT 执行均改用 `-jar`；读回 JAR 后验证 CRC、主 manifest 入口、内嵌 class
 与客体编译产物一致，并检查没有外部 `Class-Path`。JAR 的入口和内容不由主机打包工具生成。
 未指定 `--timeout` 时，普通测试、javac 测试和 JAR 测试的上限分别为 180、600 和 900 秒。
+`--regression-probe` 的默认上限为 1800 秒；其构建输出在启动前为空。客体回归成功后，
+主机读回核对各步骤状态、六项用例、两个 JAR 的 CRC、全部 class 与客体编译产物一致、
+manifest 依赖关系，以及实际文件内容。配合 `--jit-probe`，还会从同一可执行 JAR 强制编译并
+重跑整套回归，在独立数据目录执行文件测试，并要求 `RegressionMain.main` 的 C1/C2 机器码记录。
+强制编译仅选择 `xj380.regression.*` 中的方法，避免无关 JDK 方法的编译开销。
+此模式还运行 `tests/linux_signal_roundtrip.S` 生成的独立 Linux ELF，验证实际信号返回保留
+RCX、R11、R12、RAX、算术标志及 XMM0/XMM15。这个探针在主机 Linux 上校验测试逻辑，
+并在客体中重新验收；旧内核的反例保存在 `/tmp/xj380-jdk17-signal-before`。
+
+`--qemu` 指定系统模拟器，`--tcg-thread` 指定 TCG 主机线程模式；默认值为 PATH 中的
+`qemu-system-x86_64` 和 `multi`，实际版本、线程模式及完整启动命令均保存在证据中。
+修复信号返回后，QEMU 6.2.0 四核多线程 TCG 仍曾在 javac 的 C1 方法入口执行出混合的新旧
+机器码。独立的并发机器码更新探针在相同内核上也失败，在主机 Linux、QEMU 6.2 用户态模拟
+以及 QEMU 10.2.4 四核系统模拟中通过；后者累计执行约 58 亿次。这个对照将最终四核验收环境
+限定为 QEMU 10.2.4 多线程 TCG，没有用关闭 C2 或串行模拟替代。QEMU 10.2.4 作为独立主机
+工具构建，源码来自 [QEMU 官方下载](https://www.qemu.org/download/)，没有链接或安装进客体。
+这些结果没有验证 KVM 或实机，也不推断其他模拟器版本必然通过。
 
 `--jit-probe` 额外以 `-Xcomp -Xbatch` 同步编译并执行 `HelloWorld.main`，用
 `-XX:+LogCompilation` 保存 XML。验收同时要求示例输出正确、退出码为零，以及带有实际入口
@@ -125,6 +201,39 @@ python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
 
 旧探针使用 `PrintCompilation`，会输出大量被排除的方法；单核 TCG 下曾因逐行磁盘日志超时。
 当前探针使用 XML 记录并保留原始输出，减少日志 I/O，未改变编译或执行条件。
+
+## Java 功能回归阶段记录（2026-11-16）
+
+隔离构建更新到父仓库 `2595452c` 和内核子模块 `3a91d38` 的已提交安装器基线，
+再加入本轮内核修复 `0f5378b`；未纳入其他任务尚未提交的改动。
+经过正常密码登录、桌面和原版 busyterm，使用同一份内核、JDK 与兼容入口完成验收：
+
+| 配置 | QEMU | 默认 mixed mode | 强制 C1/C2 执行 | Java 退出后的 GUI |
+| --- | --- | --- | --- | --- |
+| 1 核 | 6.2.0，多线程 TCG | 6/6，退出码 0 | 6/6，82 条方法记录 | 未扩展 |
+| 4 核 | 10.2.4，多线程 TCG | 6/6，退出码 0 | 6/6，85 条方法记录 | 第二终端、控制中心正常 |
+
+每轮从空输出目录现场编译依赖库及六个主程序源码，生成独立 `dependency.jar` 和
+可执行 `regression.jar`。读回检查依赖 class、九个主程序 class、两个压缩 JAR 的 CRC、
+manifest 依赖关系及实际中文文本和二进制文件；强制编译运行的文件也从磁盘独立复核。
+`RegressionMain.main` 均有非零入口的 C1、C2 记录，六项用例和有序汇总日志完整通过。
+无 libc 的 Linux 信号寄存器探针在两种 CPU 配置下均退出 0。
+
+初始全量构建 830/830、合并最新已提交基线后的增量构建 50/50、21 项 JDK 主机检查，
+以及 11 项 Linux ABI、mkdir、调度、线程准备和 GUI 作用域检查通过。
+交付镜像 `out/XJ380-jdk17-regression.img` 为 962 MiB，不包含测试账户；
+镜像读回验证了 GPT/引导绑定、完整 JDK 和终端清单、locale、回归源码，且内核及配置哈希
+与两轮实际客体记录一致。
+
+最终汇总为 `out/jdk17/regression-acceptance.json`，镜像清单为
+`out/jdk17/regression-image.json`；全部客体 class/JAR、原始日志、编译 XML 和桌面截图保存在
+`out/jdk17/regression-{1,4}cpu`。原始镜像和记录位于
+`/tmp/xj380-jdk17-regression-final-{1,4}cpu`。修复前的信号、编译模式对照、旧模拟器机器码
+更新失败、汇总日志覆盖，以及登录/静默启动重试保存在 `out/jdk17/regression-diagnostics`。
+测试启动脚本增加可见开始消息并等待登录框和实际焦点事件；未替换终端或桌面 ELF。
+
+本轮未覆盖通用跨进程文件偏移共享、其他 GC、网络/构建工具、长期压力或实机运行；
+模拟器差异和 Bash 日志适配的范围见上文。
 
 ## 客体 JAR 阶段记录（2026-11-16）
 

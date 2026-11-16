@@ -28,8 +28,10 @@ struct lock_queue { spin_t lock; lock_node *head = nullptr; };
 struct PROCESSOR_INFO { lock_queue *scheduler_queue; tcb_t current_task = nullptr; };
 static lock_queue queues[2];
 static PROCESSOR_INFO cpus[2]{{&queues[0]}, {&queues[1]}};
-enum Pause { WakeObservedWait, SleepDeadlineStored, SleepWaitPublished, ExpiredDeadlineCleared, SleepResumeReady };
-enum Scenario { NormalSleep, DelayedOldWake, SleepKeepsTerminal, ExpiryKeepsTerminal, ResumeKeepsTerminal };
+enum Pause { WakeObservedWait, SleepDeadlineStored, SleepWaitPublished, ExpiredDeadlineCleared, SleepResumeReady,
+             EventConditionChecked };
+enum Scenario { NormalSleep, DelayedOldWake, SleepKeepsTerminal, ExpiryKeepsTerminal, ResumeKeepsTerminal,
+                EventWakeBeforeWait };
 enum Role { TargetCPU, RemoteIRQ };
 static Scenario scenario;
 static thread_local Role role = TargetCPU;
@@ -38,6 +40,7 @@ static thread_local unsigned queue_lock_depth;
 static Task target, irq_task;
 static uint64_t clock_ns = 100000000;
 static bool old_wait_observed, new_deadline_stored, remote_lock_attempted, remote_finished, published_deadline;
+static uint32_t notification;
 static TaskStatus terminal = DEATH;
 static std::mutex handoff;
 static std::condition_variable changed;
@@ -46,6 +49,7 @@ static size_t get_cpu_num() { return 2; }
 static PROCESSOR_INFO *get_cpu(size_t index) { return index < 2 ? &cpus[index] : nullptr; }
 static PROCESSOR_INFO *get_current_cpu() { return &cpus[role == TargetCPU ? 0 : 1]; }
 static bool scheduler_is_enabled() { return true; }
+static bool signals_pending_quick(tcb_t) { return false; }
 static tcb_t get_current_task() { return current; }
 static uint64_t nanoTime() { assert(!queue_lock_depth); return clock_ns; }
 static void scheduler_yield();
@@ -53,7 +57,7 @@ static void test_hook(Pause point, tcb_t task);
 static void spin_lock(spin_t *lock)
 {
     assert(!queue_lock_depth); // Expiry may not recursively lock its queue.
-    if (scenario == DelayedOldWake && role == RemoteIRQ)
+    if ((scenario == DelayedOldWake || scenario == EventWakeBeforeWait) && role == RemoteIRQ)
     {
         std::lock_guard<std::mutex> guard(handoff);
         remote_lock_attempted = true;
@@ -102,6 +106,15 @@ static void test_hook(Pause point, tcb_t task)
             published_deadline = target.status == WAIT && target.wakeup_time == clock_ns + 1000000;
         }
     }
+    else if (scenario == EventWakeBeforeWait && role == TargetCPU && point == EventConditionChecked)
+    {
+        assert(queue_lock_depth == 1 && target.status == RUNNING);
+        std::unique_lock<std::mutex> guard(handoff);
+        new_deadline_stored = true;
+        changed.notify_all();
+        changed.wait(guard, [] { return remote_lock_attempted || remote_finished; });
+        assert(__atomic_load_n(&notification, __ATOMIC_ACQUIRE) == 1);
+    }
     else if (scenario == SleepKeepsTerminal && point == SleepDeadlineStored)
     {
         __atomic_store_n(&target.status, terminal, __ATOMIC_RELEASE);
@@ -124,7 +137,13 @@ static void test_hook(Pause point, tcb_t task)
 static void scheduler_yield()
 {
     assert(!queue_lock_depth && current == &target && role == TargetCPU);
-    if (scenario == DelayedOldWake)
+    if (scenario == EventWakeBeforeWait)
+    {
+        std::unique_lock<std::mutex> guard(handoff);
+        changed.wait(guard, [] { return remote_finished; });
+        assert(target.status == START && target.wakeup_time == 0);
+    }
+    else if (scenario == DelayedOldWake)
     {
         std::unique_lock<std::mutex> guard(handoff);
         changed.wait(guard, [] { return remote_finished; });
@@ -154,6 +173,7 @@ static void reset(Scenario next)
     cpus[1].current_task = &irq_task;
     role = TargetCPU;
     old_wait_observed = new_deadline_stored = remote_lock_attempted = remote_finished = published_deadline = false;
+    notification = 0;
 }
 
 int main()
@@ -188,6 +208,25 @@ int main()
     remote.join();
     assert(published_deadline && target.status == RUNNING);
     std::puts("PASS: delayed old WAIT wake cannot erase a new sleep deadline before WAIT publication");
+
+    reset(EventWakeBeforeWait);
+    std::thread notifier([] {
+        role = RemoteIRQ;
+        current = &irq_task;
+        {
+            std::unique_lock<std::mutex> guard(handoff);
+            changed.wait(guard, [] { return new_deadline_stored; });
+        }
+        __atomic_store_n(&notification, 1, __ATOMIC_RELEASE);
+        scheduler_wake_task(&target);
+        std::lock_guard<std::mutex> guard(handoff);
+        remote_finished = true;
+        changed.notify_all();
+    });
+    scheduler_wait_event(&notification, ~0ULL);
+    notifier.join();
+    assert(target.status == RUNNING && notification == 1);
+    std::puts("PASS: notification between event check and WAIT publication cannot be lost");
 
     const TaskStatus terminal_states[] = {DEATH, OUT};
     for (TaskStatus state : terminal_states)

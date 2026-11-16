@@ -138,6 +138,10 @@ static uint64_t thread_clone(X64_REGS *, uint64_t flags, uint64_t stack, int *, 
 { clone_stack = stack; clone_flags = flags; return 99; }
 static page_directory_t *current_user_pagedir() { return current->parent_group->pagedir; }
 static size_t get_cpu_num() { return 4; }
+struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+#define KN_NAME "XSK"
+#define OS_VERSION "native-test-version"
+#define unlikely(value) (value)
 #define sys_(name, ...) static uint64_t sys_##name(__VA_ARGS__, [[maybe_unused]] X64_REGS *regs)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #include "syscalls.inc"
@@ -221,6 +225,20 @@ int main()
     alignas(16) uint8_t entry[1024] = {};
     X64_REGS *regs = (X64_REGS *)(entry + 512);
     regs->cs = 0x23; regs->ss = 0x1b; regs->rip = 0x401000; regs->rax = 1234; regs->rflags = 0x202;
+    utsname identity;
+    user_region(&identity, sizeof(identity));
+    assert(sys_uname(&identity, regs) == 0);
+    unsigned major, minor, patch;
+    assert(sscanf(identity.release, "%u.%u.%u", &major, &minor, &patch) == 3);
+    assert(major > 3 || (major == 3 && minor >= 2)); // The staged static glibc requires Linux 3.2.
+    assert(strcmp(identity.sysname, "Linux") == 0 && strcmp(identity.machine, "x86_64") == 0);
+    process.linux_abi = false;
+    assert(sys_uname(&identity, regs) == 0);
+    assert(strcmp(identity.sysname, KN_NAME) == 0 && strcmp(identity.release, "2.1.0") == 0);
+    assert(strcmp(identity.version, OS_VERSION) == 0);
+    process.linux_abi = true;
+    assert(int64_t(sys_uname(nullptr, regs)) == -EINVAL);
+    assert(int64_t(sys_uname((utsname *)1, regs)) == -EFAULT);
     uint8_t user_stack[16384], alternate_stack[8192];
     memset(user_stack, 0xa5, sizeof(user_stack));
     user_region(user_stack, sizeof(user_stack)); user_region(alternate_stack, sizeof(alternate_stack));
