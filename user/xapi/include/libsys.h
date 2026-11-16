@@ -210,6 +210,8 @@
 
 #define XAPI_RUN            7439
 #define XAPI_RUN_ARGS       7451
+#define XAPI_RUN_ENV        7520
+#define XAPI_ENVIRONMENT    7521
 #define XAPI_USER_OOBE_REQUIRED 7452
 #define XAPI_USER_LIST          7453
 #define XAPI_USER_LOGIN         7454

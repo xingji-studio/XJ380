@@ -50,6 +50,7 @@ enum FmCommandId
     FM_CMD_PASTE = 6,
     FM_CMD_PROPERTIES = 7,
     FM_CMD_REFRESH = 8,
+    FM_CMD_CREATE_SHORTCUT = 9,
     FM_CMD_SCROLLBAR = 1000,
 };
 

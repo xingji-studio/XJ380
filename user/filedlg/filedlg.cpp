@@ -1,6 +1,7 @@
 #include <xtext_layout.h>
 #include <x3api.h>
 #include <xpermissions.h>
+#include <xshortcut.h>
 #include <xj380_i18n.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -153,6 +154,7 @@ static void reload_dir()
         g_item_count++;
     }
     closedir(dir);
+    xj380_clear_shortcut_icons();
     sort_items();
     if (g_mode == XAPI_FILE_DIALOG_SAVE) {
         set_status_tr("filedlg.status.choose_a_location_then_enter_a_file_name_to_save", "选择位置后可输入文件名保存");
@@ -247,8 +249,17 @@ static void render_dialog()
         int y = DLG_HEADER_H + 10 + (i - start) * DLG_ROW_H;
         if (i == g_selected) xapi_DrawRect(g_handle, 16, y - 1, (UINT32)g_width - 18, y + DLG_ROW_H - 2, 0xc7e0f4ff, true);
         char line[300];
-        snprintf(line, sizeof(line), "%s %s", g_items[i].is_dir ? dlg_tr("filedlg.ui.dir", "[目录]") : "      ", g_items[i].name);
-        xtext_draw_mono_line(g_handle, 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
+        bool shortcut = !g_items[i].is_dir && xj380_is_shortcut(g_items[i].name);
+        if (shortcut)
+        {
+            char path[XJ380_SHORTCUT_PATH_MAX];
+            join_path(path, sizeof(path), g_current_path, g_items[i].name);
+            int size = dlg_min(16, DLG_ROW_H);
+            xj380_draw_shortcut_icon(g_handle, 20, y, (UINT32)size, path);
+        }
+        snprintf(line, sizeof(line), "%s %s", g_items[i].is_dir ? dlg_tr("filedlg.ui.dir", "[目录]") :
+                                             shortcut ? "" : "      ", g_items[i].name);
+        xtext_draw_mono_line(g_handle, shortcut ? 42 : 20, y, line, g_items[i].is_dir ? 0x1d3557ff : 0x111111ff);
     }
 
     char *name_label = g_mode == XAPI_FILE_DIALOG_SAVE ? dlg_tr("filedlg.ui.file_name", "文件名:") : dlg_tr("filedlg.ui.selected", "已选:");

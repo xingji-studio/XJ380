@@ -266,6 +266,8 @@ static mut G_TERMINAL_PAINTED: bool = false;
 static mut G_LANGUAGE: c_int = rust_i18n::XJ380_LANGUAGE_ZH_CN;
 static mut ENV_USERNAME: [u8; 64] = [0; 64];
 static mut ENV_HOME: [u8; 104] = [0; 104];
+static mut ENV_SYNC_HOME: [u8; 112] = [0; 112];
+static mut ENV_NATIVE_KEYS: [u8; 65560] = [0; 65560];
 static mut ENV_USER: [u8; 80] = [0; 80];
 static mut ENV_LOGNAME: [u8; 88] = [0; 88];
 static mut ENV_PS1: [u8; 180] = [0; 180];
@@ -531,6 +533,26 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
         let username_ptr = ENV_USERNAME.as_ptr() as *const c_char;
 
         ENV_HOME = build_kv::<104>(b"HOME=/users/", username_ptr);
+        ENV_SYNC_HOME = build_kv::<112>(b"XJ380_ENV_HOME=/users/", username_ptr);
+        // Record native provenance separately from Linux bootstrap defaults.
+        // Bash can then preserve later Linux overrides even if the worker has
+        // not published its first complete data slot at shell startup.
+        ENV_NATIVE_KEYS.fill(0);
+        let mut key_pos = 0usize;
+        append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, b"XJ380_NATIVE_KEYS=");
+        for i in 0..env_count(envp) {
+            let entry = *envp.add(i);
+            let mut length = 0usize;
+            while *entry.add(length) != 0 && *entry.add(length) != b'=' as c_char {
+                length += 1;
+            }
+            if *entry.add(length) == b'=' as c_char {
+                for j in 0..length {
+                    append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, &[*entry.add(j) as u8]);
+                }
+                append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, b":");
+            }
+        }
         ENV_USER = build_kv::<80>(b"USER=", username_ptr);
         ENV_LOGNAME = build_kv::<88>(b"LOGNAME=", username_ptr);
         ENV_PS1.fill(0);
@@ -543,9 +565,11 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
             b"@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\\\$ ",
         );
 
-        let extras: [(&[u8], *mut c_char); 9] = [
+        let extras: [(&[u8], *mut c_char); 11] = [
             (b"TERM", c"TERM=xterm-256color".as_ptr() as *mut c_char),
             (b"HOME", ENV_HOME.as_mut_ptr() as *mut c_char),
+            (b"XJ380_ENV_HOME", ENV_SYNC_HOME.as_mut_ptr() as *mut c_char),
+            (b"XJ380_NATIVE_KEYS", ENV_NATIVE_KEYS.as_mut_ptr() as *mut c_char),
             (b"USER", ENV_USER.as_mut_ptr() as *mut c_char),
             (b"LOGNAME", ENV_LOGNAME.as_mut_ptr() as *mut c_char),
             (b"HOSTNAME", c"HOSTNAME=localhost".as_ptr() as *mut c_char),
@@ -574,6 +598,10 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
             // SHELL describes the program we launch, even when inherited from another shell.
             *child_env.add(out) = if c_starts_with_env_key(*envp.add(i), b"SHELL") {
                 c"SHELL=/usr/bin/bash".as_ptr() as *mut c_char
+            } else if c_starts_with_env_key(*envp.add(i), b"XJ380_ENV_HOME") {
+                ENV_SYNC_HOME.as_mut_ptr() as *mut c_char
+            } else if c_starts_with_env_key(*envp.add(i), b"XJ380_NATIVE_KEYS") {
+                ENV_NATIVE_KEYS.as_mut_ptr() as *mut c_char
             } else {
                 *envp.add(i)
             };

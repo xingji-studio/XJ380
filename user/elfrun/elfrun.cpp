@@ -1,5 +1,6 @@
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xshortcut.h>
 #include <xj380_i18n.h>
 #include <string.h>
 
@@ -106,9 +107,10 @@ static void run_command()
     }
 
     INT64 pid = (INT64)xj380_launch_desktop_entry(argv[0], argv);
-    if (pid <= 0)
+    if (pid < 0)
     {
-        set_status_text("elfrun.status.launch_failed_check_the_path", "启动失败，请检查路径是否正确");
+        if (xj380_is_shortcut(argv[0])) set_status_text(xj380_shortcut_error((int)pid), "快捷方式无效。");
+        else set_status_text("elfrun.status.launch_failed_check_the_path", "启动失败，请检查路径是否正确");
         return;
     }
 

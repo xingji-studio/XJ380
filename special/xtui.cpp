@@ -3,6 +3,7 @@
 #include <input_method.h>
 #include <user/permissions.h>
 #include <user/process_launch.h>
+#include <user/environment.h>
 #include <pipe.h>
 #include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
@@ -158,7 +159,8 @@ static void p_xapi_free_argv(char **argv)
     free(argv);
 }
 
-static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
+static int p_xapi_copy_argv_from_user(char **user_argv, char ***out, size_t maximum = XAPI_RUN_ARG_MAX,
+                                      size_t byte_limit = 0)
 {
     if (out == NULL) return -EINVAL;
     *out = NULL;
@@ -167,10 +169,11 @@ static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
     page_directory_t *pagedir = xapi_current_pagedir();
     if (pagedir == NULL) return -EFAULT;
 
-    char **argv = (char **)calloc(XAPI_RUN_ARG_MAX + 1, sizeof(char *));
+    char **argv = (char **)calloc(maximum + 1, sizeof(char *));
     if (argv == NULL) return -ENOMEM;
 
-    for (size_t i = 0; i < XAPI_RUN_ARG_MAX; i++)
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < maximum; i++)
     {
         char *user_arg = NULL;
         if (!copy_from_user_pagedir(pagedir, &user_arg, &user_argv[i], sizeof(user_arg)))
@@ -184,6 +187,11 @@ static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
             return 0;
         }
         int ret = xapi_copy_string_from_user(&argv[i], user_arg, XAPI_USER_STRING_MAX);
+        if (!ret)
+        {
+            total_bytes += strlen(argv[i]) + 1;
+            if (byte_limit && total_bytes > byte_limit) ret = -E2BIG;
+        }
         if (ret < 0)
         {
             p_xapi_free_argv(argv);
@@ -582,6 +590,8 @@ uint64_t do_xapi_GetSystemStats(uint64_t buffer)
 }
 
 static uint32_t control_center_launch_in_progress = 0;
+static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
+                                              char *const *envp);
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
@@ -589,6 +599,12 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
 }
 
 int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
+{
+    return launch_control_center_environment(parent, argv, source, NULL);
+}
+
+static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
+                                              char *const *envp)
 {
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
@@ -617,7 +633,22 @@ int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], Pro
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0) pid = ime_launch_manager(parent, argv, source);
+    if (pid < 0 && !envp) pid = ime_launch_manager(parent, argv, source);
+    else if (pid < 0)
+    {
+        tcb_t task = get_current_task();
+        if (!task) pid = -ESRCH;
+        else
+        {
+            auto previous_role = task->ime_launch_role;
+            task->ime_launch_role = 2;
+            ProcessLaunchOptions options;
+            options.credentials = source;
+            options.envp = envp;
+            pid = create_user_process_with_options((char *)XJ380_CTRLMENU_PATH, parent, argv, options);
+            task->ime_launch_role = previous_role;
+        }
+    }
     // The process table protects the running instance. Release this reservation
     // after both successful and failed launches so a later request can retry.
     __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);
@@ -638,7 +669,7 @@ void do_xapi_Run(char *path)
     free(fpath);
 }
 
-static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL)
 {
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
@@ -655,6 +686,26 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
         free(fpath);
         return (uint64_t)ret;
     }
+    char **kenvp = NULL;
+    ret = p_xapi_copy_argv_from_user(envp, &kenvp, ENVIRONMENT_COUNT_MAX + 1, ENVIRONMENT_FILE_MAX);
+    if (ret < 0)
+    {
+        p_xapi_free_argv(kargv);
+        free(fpath);
+        return (uint64_t)ret;
+    }
+    // Validate limits and syntax before creating a child, including empty envp.
+    EnvironmentTable validated = {};
+    for (size_t i = 0; kenvp && kenvp[i] && !ret; ++i)
+        ret = environment_set(&validated, kenvp[i]);
+    environment_free(validated.values);
+    if (ret < 0)
+    {
+        p_xapi_free_argv(kargv);
+        p_xapi_free_argv(kenvp);
+        free(fpath);
+        return (uint64_t)ret;
+    }
     write_serial_fmt("[busybox-debug] do_xapi_RunArgs fpath=%s\n", fpath);
     if (kargv != NULL)
     {
@@ -665,14 +716,16 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = xj380_launch_control_center_with_credentials(get_current_task()->parent_group, kargv, source);
+        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp);
     else
     {
         ProcessLaunchOptions options;
         options.credentials = source;
+        options.envp = kenvp;
         ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
     }
     p_xapi_free_argv(kargv);
+    p_xapi_free_argv(kenvp);
     free(fpath);
     return (uint64_t)ret;
 }
@@ -685,6 +738,41 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
 uint64_t do_xapi_SpawnInherited(char *path, char **argv)
 {
     return spawn_from_user(path, argv, XPCS_INHERIT);
+}
+
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp)
+{
+    return spawn_from_user(path, argv, XPCS_VISITOR, envp);
+}
+
+uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload)
+{
+    UserInfo *user = task_effective_user();
+    char username[64];
+    memcpy(username, user->name, sizeof(username));
+    username[sizeof(username) - 1] = 0;
+    int error = reload ? environment_reload(username) : 0;
+    if (error) return (uint64_t)(int64_t)error;
+    size_t count = 0;
+    char **values = environment_for_user(username, &count);
+    if (!values) return (uint64_t)-ENOMEM;
+    size_t length = 1;
+    for (size_t i = 0; i < count; ++i) length += strlen(values[i]) + 1;
+    if (!buffer) { environment_free(values); return length; }
+    if (capacity < length) { environment_free(values); return (uint64_t)-ERANGE; }
+    char *packed = (char *)calloc(length, 1);
+    if (!packed) { environment_free(values); return (uint64_t)-ENOMEM; }
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        size_t size = strlen(values[i]) + 1;
+        memcpy(packed + offset, values[i], size);
+        offset += size;
+    }
+    bool ok = copy_to_user_pagedir(xapi_current_pagedir(), (void *)buffer, packed, length);
+    free(packed);
+    environment_free(values);
+    return ok ? length : (uint64_t)-EFAULT;
 }
 
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)

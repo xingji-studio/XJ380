@@ -7,6 +7,7 @@
 #include <xposix/errno.h>
 #include <libsys.h>
 #include <xmount.h>
+#include <xshortcut.h>
 
 char path[1024] = "/";
 
@@ -585,7 +586,25 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
         memset(file_type, 0, sizeof(char) * 32);
         if (get_file_type(name, file_type, sizeof(file_type)))
         {
-            if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
+            if (strcmp("jlo", file_type) == 0)
+            {
+                char shortcut_path[XJ380_SHORTCUT_PATH_MAX];
+                size_t directory_length = strlen(current_path), name_length = strlen(name);
+                bool separator = strcmp(current_path, "/") != 0;
+                bool fits = directory_length + separator + name_length < sizeof(shortcut_path);
+                if (fits)
+                {
+                    memcpy(shortcut_path, current_path, directory_length);
+                    if (separator) shortcut_path[directory_length++] = '/';
+                    memcpy(shortcut_path + directory_length, name, name_length + 1);
+                }
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("shortcut.ui.type", "快捷方式"), 0x6d6d6dff);
+                if (!fits || !xj380_draw_shortcut_icon(fm_draw_handle(), left + 4, y + (FM_ROW_HEIGHT - 16) / 2,
+                                                     16, shortcut_path))
+                    fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file",
+                                 is_choosing ? 0xe5f3ffff : 0xffffffff);
+            }
+            else if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
             {
                 fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.executable", "可执行文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "gear", is_choosing ? 0xe5f3ffff : 0xffffffff);
@@ -707,6 +726,7 @@ void fm_reload_directory()
         strcpy(selected_name, fm_is_mount_view() ? fm_mount_path(selected) : file_dir_cache[selected].filename);
     choosing_index = -1;
     fm_reset_click();
+    xj380_clear_shortcut_icons();
     if (!same_path) file_count_base = 0;
     if (fm_is_mount_view()) fm_load_mounts();
     else

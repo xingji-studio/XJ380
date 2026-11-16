@@ -950,6 +950,23 @@ static void cm_run_action(char *action)
     }
     else if (strcmp(action, "network_dhcp") == 0)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
+    else if (strcmp(action, "apply_linux_env_interval") == 0)
+    {
+        const char *text = cm_device_input_value(action);
+        unsigned seconds = 0;
+        bool valid = text && *text;
+        for (const char *p = text; valid && *p; ++p)
+        {
+            if (*p < '0' || *p > '9' || seconds > 86400U / 10U) valid = false;
+            else seconds = seconds * 10U + (unsigned)(*p - '0');
+        }
+        if (!valid || seconds < 1 || seconds > 86400)
+        {
+            xapi_SendAppMessage((char *)"Console", (char *)"Enter a whole number of seconds from 1 to 86400.");
+            return;
+        }
+        if (!change_settings_number("linux_env_sync_interval_seconds", (int)seconds)) return;
+    }
     else if (strcmp(action, "network_reconnect") == 0)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
     else if (strcmp(action, "network_dns_auto") == 0)

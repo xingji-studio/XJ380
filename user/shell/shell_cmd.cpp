@@ -1,129 +1,150 @@
 #include "st_proto.h"
 #include "gh_sign.h"
 #include <stdint.h>
+#include <xposix/sys/stat.h>
+#include <xposix/stdlib.h>
+#include "command_parse.h"
 
 uint64_t rp = 0;
 
 extern bool input_is_enter; // shell_tam.cpp
 extern bool server_mode; // shell_main.cpp
 
-static int build_external_argv(char *exe_path, char *args, char *argv[], int max_argc)
+static char shell_word_storage[8192];
+static char *shell_words[32];
+
+static const char *shell_variable(const char *name)
 {
-    int argc = 0;
-    if (max_argc <= 1) return 0;
-
-    argv[argc++] = exe_path;
-    while (args != NULL && *args != '\0' && argc < max_argc - 1)
-    {
-        while (*args == ' ')
-            args++;
-        if (*args == '\0') break;
-
-        char quote = 0;
-        if (*args == '\'' || *args == '"')
-        {
-            quote = *args;
-            args++;
-        }
-
-        argv[argc++] = args;
-        char *out = args;
-        while (*args != '\0')
-        {
-            if (quote)
-            {
-                if (*args == quote)
-                {
-                    args++;
-                    break;
-                }
-            }
-            else if (*args == ' ')
-            {
-                break;
-            }
-
-            if (*args == '\\' && args[1] != '\0') args++;
-            *out++ = *args++;
-        }
-        bool has_more = *args != '\0';
-        *out = '\0';
-        if (!has_more) break;
-        args++;
-    }
-    argv[argc] = NULL;
-    return argc;
+    return getenv(name);
 }
 
-static bool append_to_buffer(char *out, size_t out_size, const char *suffix)
+static bool shell_file_exists(const char *path, void *)
 {
-    size_t used = strlen(out);
-    size_t add  = strlen(suffix);
-    if (used + add + 1 > out_size) return false;
-    strcat(out, suffix);
-    return true;
+    struct stat info = {};
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode);
 }
 
 static bool resolve_external_command_path(char *cmd, char *out, size_t out_size)
 {
-    if (cmd == NULL || *cmd == '\0' || out == NULL || out_size == 0) return false;
-
-    out[0] = '\0';
-    if (cmd[0] == '/')
-    {
-        strncpy(out, cmd, out_size - 1);
-        out[out_size - 1] = '\0';
-        normalize_path(out);
+    if (shell_resolve_command(cmd, getenv("PATH"), current_path, out, out_size, shell_file_exists, NULL))
         return true;
-    }
-
-    if (strchr(cmd, '/') != NULL)
+    // Older installations may not yet have a system.env with the per-app
+    // directories. Preserve the three historical aliases after PATH lookup.
+    const char *aliases[][2] = {
+        {"xarchive", "/apps/system/xarchive/xarchive.elf"},
+        {"taskmgr", "/apps/system/taskmgr/taskmgr.elf"},
+        {"nut", "/apps/builtin/nut/nut.elf"},
+    };
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i)
     {
-        strncpy(out, current_path, out_size - 1);
-        out[out_size - 1] = '\0';
-        if (out[strlen(out) - 1] != '/' && !append_to_buffer(out, out_size, "/")) return false;
-        if (!append_to_buffer(out, out_size, cmd)) return false;
-        normalize_path(out);
-        return true;
+        if (!strcmp(cmd, aliases[i][0]) && strlen(aliases[i][1]) < out_size &&
+            shell_file_exists(aliases[i][1], NULL))
+        {
+            strcpy(out, aliases[i][1]);
+            return true;
+        }
     }
-
-    if (check_dir_com(cmd) != 1) return false;
-    strncpy(out, current_path, out_size - 1);
-    out[out_size - 1] = '\0';
-    if (out[strlen(out) - 1] != '/' && !append_to_buffer(out, out_size, "/")) return false;
-    if (!append_to_buffer(out, out_size, cmd)) return false;
-    normalize_path(out);
-    return true;
+    return false;
 }
 
-static int run_external_command(char *cmd, char *args)
+static int run_external_command(char *cmd, char *)
 {
-    char runfile_path[512];
-    if (!resolve_external_command_path(cmd, runfile_path, sizeof(runfile_path))) return 0;
-
-    char *argv[32];
-    build_external_argv(runfile_path, args, argv, 32);
-    // xapi_OutputSerial((char *)"[busybox-debug] shell run_external path=");
-    // xapi_OutputSerial(runfile_path);
-    // xapi_OutputSerial((char *)"\n");
-    // for (int i = 0; argv[i] != NULL; i++)
-    // {
-    //     xapi_OutputSerial((char *)"[busybox-debug] shell argv[");
-    //     char idx[16];
-    //     snprintf(idx, sizeof(idx), "%d", i);
-    //     xapi_OutputSerial(idx);
-    //     xapi_OutputSerial((char *)"]=");
-    //     xapi_OutputSerial(argv[i]);
-    //     xapi_OutputSerial((char *)"\n");
-    // }
-
-    int64_t pid = (int64_t)xapi_RunArgs(runfile_path, argv);
+    char path[4096];
+    if (!resolve_external_command_path(cmd, path, sizeof(path))) return 0;
+    char *argv[34] = {};
+    size_t count = 1;
+    argv[0] = path;
+    for (size_t i = 1; shell_words[i]; ++i) argv[count++] = shell_words[i];
+    argv[count] = NULL;
+    int64_t pid = (int64_t)xapi_RunEnv(argv[0], argv, environ);
     if (pid < 0)
     {
-        print_to_console_zh(shell_tr("shell.cmd.run_failed_7b7800e7", "运行失败", "Run failed"));
+        char error[128];
+        snprintf(error, sizeof(error), "Cannot run %s (error %d)", cmd, (int)pid);
+        print_to_console(error);
         return -1;
     }
     return (int)pid;
+}
+
+static bool shell_reload_environment()
+{
+    char *packed = (char *)malloc(65537);
+    if (!packed) return false;
+    int64_t size = xapi_GetEnvironment(packed, 65537, 1);
+    if (size < 0) { free(packed); return false; }
+    // Runtime APIs own the resulting writable table; never point environ at
+    // this temporary packed buffer or at a kernel allocation.
+    while (environ && environ[0])
+    {
+        char *name = strdup(environ[0]);
+        if (!name) { free(packed); return false; }
+        char *equal = strchr(name, '=');
+        if (!equal) { free(name); free(packed); return false; }
+        *equal = 0;
+        int error = unsetenv(name);
+        free(name);
+        if (error) { free(packed); return false; }
+    }
+    bool ok = true;
+    for (char *p = packed; *p;)
+    {
+        size_t length = strlen(p);
+        char *equal = strchr(p, '=');
+        if (equal)
+        {
+            *equal = 0;
+            if (setenv(p, equal + 1, 1)) ok = false;
+        }
+        p += length + 1;
+    }
+    free(packed);
+    return ok;
+}
+
+static bool shell_environment_command(const char *command)
+{
+    if (!strcmp(command, "env") || (!strcmp(command, "export") && !shell_words[1]))
+    {
+        if (shell_words[1] && !strcmp(shell_words[1], "reload"))
+            print_to_console((char *)(shell_reload_environment() ? "Environment reloaded." : "Environment reload failed."));
+        else for (size_t i = 0; environ && environ[i]; ++i) print_to_console(environ[i]);
+        return true;
+    }
+    if (!strcmp(command, "export"))
+    {
+        for (size_t i = 1; shell_words[i]; ++i)
+        {
+            char *equal = strchr(shell_words[i], '=');
+            if (!equal) continue;
+            *equal = 0;
+            if (setenv(shell_words[i], equal + 1, 1)) print_to_console((char *)"export: invalid variable or no memory");
+            *equal = '=';
+        }
+        return true;
+    }
+    if (!strcmp(command, "unset"))
+    {
+        for (size_t i = 1; shell_words[i]; ++i)
+            if (unsetenv(shell_words[i])) print_to_console((char *)"unset: invalid variable");
+        return true;
+    }
+    if (!strcmp(command, "echo"))
+    {
+        char text[8192];
+        size_t length = 0;
+        for (size_t i = 1; shell_words[i]; ++i)
+        {
+            if (i > 1) text[length++] = ' ';
+            size_t add = strlen(shell_words[i]);
+            memcpy(text + length, shell_words[i], add);
+            length += add;
+        }
+        text[length] = 0;
+        print_to_console(text);
+        return true;
+    }
+    return false;
 }
 
 void check_command()
@@ -140,38 +161,56 @@ void check_command()
     input_buf[p_inbuf] = '\0';
     newline();
 
-    char *cmd  = input_buf;
-    char *args = NULL;
+    if (!shell_parse_words(input_buf, shell_word_storage, sizeof(shell_word_storage), shell_words,
+                           sizeof(shell_words) / sizeof(shell_words[0]), shell_variable))
+    {
+        print_to_console((char *)"Invalid quoting, too many arguments, or expanded command too long.");
+        command_ck_lock = false;
+        p_inbuf = 0;
+        input_buf[0] = 0;
+        paint_arrow_sign(2, cur_y);
+        return;
+    }
+    if (!shell_words[0])
+    {
+        command_ck_lock = false;
+        p_inbuf = 0;
+        input_buf[0] = 0;
+        paint_arrow_sign(2, cur_y);
+        return;
+    }
+    char *cmd = shell_words[0];
+    char argument_text[8192];
+    size_t argument_length = 0;
+    for (size_t i = 1; shell_words[i]; ++i)
+    {
+        if (i > 1) argument_text[argument_length++] = ' ';
+        size_t add = strlen(shell_words[i]);
+        memcpy(argument_text + argument_length, shell_words[i], add);
+        argument_length += add;
+    }
+    argument_text[argument_length] = 0;
+    char *args = argument_length ? argument_text : NULL;
     bool should_paint_prompt = true;
 
-    // 分割命令和参数
-    for (int i = 0; i < p_inbuf; i++)
-    {
-        if (input_buf[i] == ' ')
-        {
-            input_buf[i] = '\0';
-            args         = input_buf + i + 1;
-            while (*args == ' ')
-                args++;
-            break;
-        }
-    }
-
-    bool paint_prompt = true;
-
-    if (strncmp("version", cmd, 7) == 0)
+    if (shell_environment_command(cmd)) {}
+    else if (strcmp("version", cmd) == 0)
     {
         print_to_console_zh(shell_tr("shell.cmd.xingji_spaceterminal_for_xj380_relea_45c671f6", "XINGJI SpaceTerminal for XJ380 [正式版]", "XINGJI SpaceTerminal for XJ380 [Release]"));
         print_to_console_zh(shell_tr("shell.cmd.version_1_0_0_2026_10_4_platform_xj3_aa361b9b", "版本 1.0.0 - 2026/10/4   平台：仅适用于 XJ380", "Version 1.0.0 - 2026/10/4   Platform: XJ380 only"));
         print_to_console_zh(shell_tr("shell.cmd.copyright_c_xingji_interactive_softw_f51712d0", "版权所有(C) XINGJI Interactive Software 2017-2025。保留所有权利。", "Copyright (C) XINGJI Interactive Software 2017-2025. All rights reserved."));
     }
-    else if (strncmp("dir", cmd, 3) == 0 || strncmp("ls", cmd, 2) == 0) { print_dir(); }
-    else if (strncmp("fork", cmd, 4) == 0)
+    else if (strcmp("dir", cmd) == 0 || strcmp("ls", cmd) == 0) { print_dir(); }
+    else if (strcmp("fork", cmd) == 0)
     {
         uint64_t pid = xapi_Fork();
-        xapi_Execve("/apps/system/shell/shell.elf", NULL, NULL);
+        if (pid == 0)
+        {
+            xapi_Execve("/apps/system/shell/shell.elf", NULL, environ);
+            exit(127);
+        }
     }
-    else if (strncmp("mkdir", cmd, 5) == 0)
+    else if (strcmp("mkdir", cmd) == 0)
     {
         if (args == NULL || *args == '\0')
         {
@@ -183,7 +222,7 @@ void check_command()
             create_directory(args);
         }
     }
-    else if (strncmp("cd", cmd, 2) == 0)
+    else if (strcmp("cd", cmd) == 0)
     {
         if (args == NULL || *args == '\0') { change_directory((char *)"/"); }
         else
@@ -191,7 +230,7 @@ void check_command()
             change_directory(args);
         }
     }
-    else if (strncmp("cat", cmd, 3) == 0)
+    else if (strcmp("cat", cmd) == 0)
     {
         if (args == NULL || *args == '\0')
         {
@@ -203,7 +242,7 @@ void check_command()
             print_file_content(args);
         }
     }
-    else if (strncmp("touch", cmd, 5) == 0)
+    else if (strcmp("touch", cmd) == 0)
     {
         if (args == NULL || *args == '\0')
         {
@@ -215,7 +254,7 @@ void check_command()
             create_file(args);
         }
     }
-    else if (strncmp("rm", cmd, 2) == 0)
+    else if (strcmp("rm", cmd) == 0)
     {
         if (args == NULL || *args == '\0')
         {
@@ -227,7 +266,7 @@ void check_command()
             remove_file_or_directory(args);
         }
     }
-    else if (strncmp("cp", cmd, 2) == 0)
+    else if (strcmp("cp", cmd) == 0)
     {
         char *src = args;
         char *dst = NULL;
@@ -256,7 +295,7 @@ void check_command()
             copy_file(src, dst);
         }
     }
-    else if (strncmp("mv", cmd, 2) == 0)
+    else if (strcmp("mv", cmd) == 0)
     {
         //会PF
         // char *src = args;
@@ -286,96 +325,9 @@ void check_command()
         //     move_file(src, dst);
         // }
     }
-    else if (strncmp("pwd", cmd, 3) == 0) { print_working_directory(); }
-    else if (strncmp("clear", cmd, 5) == 0) { clear_screen(); }
-    else if (strcmp(cmd, "xarchive") == 0 || strcmp(cmd, "xarchive.elf") == 0 ||
-             strcmp(cmd, "/apps/system/xarchive/xarchive.elf") == 0)
-    {
-        int pid = run_external_command((char *)"/apps/system/xarchive/xarchive.elf", args);
-        if (pid > 0)
-        {
-            should_paint_prompt = false;
-            shell_running_external_pid = pid;
-            shell_prompt_pending = true;
-        }
-    }
-    else if (strncmp("taskmgr", cmd, 7) == 0)
-    {
-        should_paint_prompt = false;
-        int status = 0;
-        uint64_t pid = fork();
-        if ((int64_t)pid < 0)
-        {
-            should_paint_prompt = true;
-            print_to_console_zh(shell_tr("shell.cmd.taskmgr_failed_to_start_process_925ed915", "taskmgr：启动进程失败", "taskmgr: failed to start process"));
-        }
-        else if (pid == 0)
-        {
-            char *taskmgr_argv[] = {(char *)"/apps/system/taskmgr/taskmgr.elf", NULL};
-            xapi_Execve("/apps/system/taskmgr/taskmgr.elf", taskmgr_argv, NULL);
-            exit(127);
-        }
-        else
-        {
-            waitpid((int)pid, &status, 0);
-        }
-    }
-    else if (strcmp(cmd, "nut") == 0)
-    {
-        char *nut_argv[16] = {0};
-        int   nut_argc = 1;
-
-        nut_argv[0] = (char *)"/apps/builtin/nut/nut.elf";
-
-        if (args != NULL && *args != '\0')
-        {
-            char *p = args;
-            while (*p != '\0' && nut_argc < 15)
-            {
-                while (*p == ' ')
-                {
-                    p++;
-                }
-
-                if (*p == '\0')
-                {
-                    break;
-                }
-
-                nut_argv[nut_argc++] = p;
-
-                while (*p != '\0' && *p != ' ')
-                {
-                    p++;
-                }
-
-                if (*p == '\0')
-                {
-                    break;
-                }
-
-                *p = '\0';
-                p++;
-            }
-        }
-
-        nut_argv[nut_argc] = NULL;
-
-        should_paint_prompt = false;
-        int status = 0;
-        uint64_t pid = xapi_RunArgs(nut_argv[0], nut_argv);
-        if ((int64_t)pid < 0)
-        {
-            should_paint_prompt = true;
-            print_to_console_zh(shell_tr("shell.cmd.nut_failed_to_start_process_222176e1", "nut：启动进程失败", "nut: failed to start process"));
-        }
-        else
-        {
-            waitpid((int)pid, &status, 0);
-            should_paint_prompt = true;
-        }
-    }
-    else if (strncmp("help", cmd, 4) == 0)
+    else if (strcmp("pwd", cmd) == 0) { print_working_directory(); }
+    else if (strcmp("clear", cmd) == 0) { clear_screen(); }
+    else if (strcmp("help", cmd) == 0)
     {
         print_to_console_zh(shell_tr("shell.cmd.available_commands_6a1bdd3e", "可用命令：", "Available commands:"));
         print_to_console_zh(shell_tr("shell.cmd.ls_dir_list_directory_contents_6c18ab97", "  ls, dir     - 列出目录内容", "  ls, dir     - List directory contents"));
@@ -395,12 +347,11 @@ void check_command()
         print_to_console_zh(shell_tr("shell.cmd.taskmgr_open_task_manager_5ffe0b55", "  taskmgr     - 打开任务管理器", "  taskmgr     - Open Task Manager"));
         print_to_console_zh(shell_tr("shell.cmd.program_args_run_an_executable_with__48a8e717", "  <程序> [参数...] - 带参数运行可执行文件", "  <program> [args...] - Run an executable with arguments"));
     }
-    else if (strncmp("../", cmd, 3) == 0) { change_directory(cmd); }
-    else if (strncmp("edit", cmd, 4) == 0)
+    else if (strcmp("edit", cmd) == 0)
     {
         // xapi_Execve("/apps/system/shell/shell.elf",NULL,NULL);
     }
-    else if (strncmp("info", cmd, 4) == 0)
+    else if (strcmp("info", cmd) == 0)
     {
         char version_info[100];
         xapi_GetSystemVersion(version_info);
@@ -422,29 +373,20 @@ void check_command()
     }
     else
     {
-        if (check_dir_com(input_buf) == 1)
+        int pid = run_external_command(cmd, args);
+        if (pid > 0)
         {
             should_paint_prompt = false;
-            int pid = run_external_command(cmd, args);
-            if (pid <= 0)
-            {
-                should_paint_prompt = true;
-            }
-            else
-            {
-                shell_running_external_pid = pid;
-                shell_prompt_pending = true;
-            }
+            shell_running_external_pid = pid;
+            shell_prompt_pending = true;
         }
-        else if (check_dir_com(cmd) == 2)
+        else if (!pid)
         {
-            strcat(current_path, "/");
-            strcat(current_path, cmd);
-        }
-        else if (p_inbuf > 0)
-        {
-            print_to_console_zh(shell_tr("shell.cmd.no_such_command_or_path_check_your_i_a90ba772", "不存在的命令或路径。请检查您的输入是否有误并再试一次。", "No such command or path. Check your input and try again."));
-            print_to_console_zh(shell_tr("shell.cmd.invalid_command_check_it_and_try_aga_adbf042b", "错误命令。请检查后重试。", "Invalid command. Check it and try again."));
+            struct stat info = {};
+            bool directory = check_dir_com(cmd) == 2 ||
+                (strchr(cmd, '/') && stat(cmd, &info) == 0 && S_ISDIR(info.st_mode));
+            if (directory) change_directory(cmd);
+            else print_to_console((char *)"Command not found in PATH.");
         }
     }
 

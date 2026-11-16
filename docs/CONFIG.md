@@ -1,5 +1,9 @@
 # /config：XJ380 系统配置目录
 
+原生环境变量按产品指定路径存放于 `/system/system.env` 和
+`/users/<用户名>/user.env`，账户变量优先。此专用路径不改变其他新增全局配置的
+`/config` 约定。格式、应用传参、PATH 查找及 Linux 同步见 [ENVIRONMENT.md](ENVIRONMENT.md)。
+
 ## 定位与用途
 
 `/config` 是 XJ380 根文件系统中规定的系统级配置目录，承担类似 Linux `/etc`

@@ -39,7 +39,10 @@ class ElfLoaderTests(unittest.TestCase):
                 line for line in epf.splitlines() if not line.startswith("#include")))
             structure = source[source.index("typedef struct loaded_user_elf"):
                                source.index("} loaded_user_elf_t;") + len("} loaded_user_elf_t;")]
-            (work / "production.inc").write_text(structure + "\n" +
+            environment_abi = (ROOT / "OpenXJ380/kernel/user/environment_elf.cpp").read_text()
+            environment_abi = "\n".join(line for line in environment_abi.splitlines()
+                                          if not line.startswith("#include"))
+            (work / "production.inc").write_text(environment_abi + "\n" + structure + "\n" +
                                                 "\n\n".join(function(source, item) for item in signatures))
             binary = work / "loader"
             command = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-conversion-null",

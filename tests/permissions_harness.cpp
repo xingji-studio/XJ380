@@ -409,7 +409,9 @@ static void tests()
     {
         for (const char *path : {"/system/resources", "/SYSTEM/RESOURCES/icon/folder.png",
                                  "/system/resources/font/XJ380F.ttf", "/system/resources-extra/a",
-                                 "/etc", "/ETC/ssl/certs/ca-certificates.crt", "/etc/nested/settings.conf"})
+                                 "/etc", "/ETC/ssl/certs/ca-certificates.crt", "/etc/nested/settings.conf",
+                                 "/lib", "/lib64/ld-linux-x86-64.so.2", "/usr/lib/libc.so.6",
+                                 "/usr/lib64/glibc-hwcaps/libm.so.6"})
         {
             for (int operation : {IME_FILE_READ, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_EXPORT})
                 assert(allowed(nullptr, path, operation, bits));
@@ -421,6 +423,8 @@ static void tests()
     assert(!allowed(nullptr, "/system/resource/icon/folder.png", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/etc/../config/README.md", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/etcetera/settings.conf", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/library/private", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/usr/library/private", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/system/resources/icon/folder.png", IME_FILE_MOUNT, XPERM_ALL));
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));

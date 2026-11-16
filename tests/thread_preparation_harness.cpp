@@ -46,7 +46,7 @@ struct lock_queue
     size_t size = 0, next_index = 0;
 };
 struct page_directory_t { unsigned identity = 1; };
-struct UserInfo { char **envp = nullptr; size_t envc = 0; };
+struct UserInfo { char **envp = nullptr; size_t envc = 0; char name[64] = "Root"; };
 struct vfs_node {};
 using vfs_node_t = vfs_node *;
 enum TaskStatus { RUNNING, START, CREATE, DEATH, OUT, ZOMBIE, WAIT };
@@ -161,6 +161,18 @@ static char **copy_envp(char **source)
 {
     (void)source;
     return static_cast<char **>(checked_calloc(1, sizeof(char *)));
+}
+static size_t envp_length(char **source)
+{
+    size_t count = 0;
+    while (source && source[count]) ++count;
+    return count;
+}
+static char **environment_for_user(const char *, size_t *count)
+{
+    runtime();
+    *count = current_user->envc;
+    return copy_envp(current_user->envp);
 }
 static char *checked_strdup(const char *source)
 { auto *out = static_cast<char *>(checked_malloc(strlen(source) + 1)); if (out) strcpy(out, source); return out; }

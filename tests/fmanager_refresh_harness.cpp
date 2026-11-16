@@ -12,6 +12,43 @@
 #include <unistd.h>
 #include <xmount.h>
 #include "../include/user/file_access.h"
+#include <xshortcut.h>
+
+static std::string shortcut_target;
+static std::vector<std::string> shortcut_paints;
+static bool shortcut_error_expected;
+static unsigned shortcut_errors;
+static std::map<std::string, std::pair<std::string, std::string>> created_shortcuts;
+static std::string picker_result, picker_initial_path, created_directory;
+static bool valid_shortcut_icon = true;
+static int create_shortcut_error, picker_error;
+
+extern "C" int xj380_is_shortcut(const char *path)
+{
+    size_t length = strlen(path);
+    return length > 4 && !strcasecmp(path + length - 4, ".jlo");
+}
+extern "C" int xj380_resolve_shortcut(const char *, char *out, size_t capacity)
+{
+    if (shortcut_target.empty()) return -ENOENT;
+    assert(shortcut_target.size() < capacity);
+    strcpy(out, shortcut_target.c_str());
+    return 0;
+}
+extern "C" const char *xj380_shortcut_error(int) { return "shortcut.error.invalid"; }
+extern "C" int xj380_create_shortcut(const char *path, const char *target, const char *icon)
+{
+    if (create_shortcut_error) return create_shortcut_error;
+    if (created_shortcuts.count(path)) return -EEXIST;
+    created_shortcuts[path] = {target, icon};
+    return 0;
+}
+extern "C" void xj380_clear_shortcut_icons() { shortcut_paints.clear(); }
+extern "C" int xj380_draw_shortcut_icon(uint64_t, int32_t, int32_t, uint32_t, const char *path)
+{
+    shortcut_paints.emplace_back(path);
+    return 1;
+}
 
 using UINT64 = uint64_t;
 using INT64 = int64_t;
@@ -24,6 +61,18 @@ struct XCOLOR { uint8_t r, g, b; };
 struct XCOLORA { uint8_t r, g, b, a; };
 struct RightMenuItem { char *text; UINT64 CRLid; };
 struct DirNode { char filename[256]; uint64_t length; uint8_t filetype; };
+struct UserInfo { char name[64]; int user_type; };
+constexpr UINT64 XAPI_FILE_DIALOG_OPEN = 1;
+static void xapi_GetCurrentUser(UserInfo *user) { memset(user, 0, sizeof(*user)); strcpy(user->name, "test"); }
+static UINT64 xapi_FileDialog(UINT64 mode, char *, char *initial, char *result, UINT64 capacity)
+{
+    assert(mode == XAPI_FILE_DIALOG_OPEN && picker_result.size() < capacity);
+    picker_initial_path = initial;
+    strcpy(result, picker_result.c_str());
+    return (UINT64)picker_error;
+}
+static bool xapi_LoadPicture(XCOLORA *, unsigned, unsigned, char *) { return valid_shortcut_icon; }
+static int fm_test_mkdir(const char *path, unsigned) { created_directory = path; return 0; }
 enum { MSG_MOVE, MSG_RESIZE, MSG_ROLLER, MSG_LBUTTON, MSG_PASTE, MSG_EDIT, MSG_RBUTTON, MSG_CRL,
        MSG_SPCHAR, MSG_KEYDOWN, MSG_LBUTTON_PRESS, MSG_LBUTTONUP, XKEY_ENTER = 13, XKEY_F5 = 0x105 };
 constexpr int SYS_CLOCK_GETTIME = 1;
@@ -112,9 +161,12 @@ void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
 void fm_show_error(const char *, const char *)
 {
+    if (shortcut_error_expected) { ++shortcut_errors; return; }
     assert(permission_denied && "Unexpected file-operation error");
     ++permission_errors;
 }
+static unsigned shortcut_notices;
+void fm_show_info(const char *, const char *) { ++shortcut_notices; }
 static INT64 xj380_launch_desktop_entry(char *path, char **args)
 {
     launched_path = path;
@@ -262,11 +314,14 @@ static INT64 xapi_Mkdir(char *path)
 #include "../user/fmanager/fm_pathp.cpp"
 #include "../user/fmanager/fm_processp.cpp"
 #include "../user/fmanager/fm_paint.cpp"
+#define mkdir(...) fm_test_mkdir(__VA_ARGS__)
 #include <fmanager_functions.inc>
+#undef mkdir
 void process_crl(int id, UINT64)
 {
     if (id == FM_CMD_NEW_FOLDER) fm_new_folder();
     else if (id == FM_CMD_RENAME) fm_rename_selected();
+    else if (id == FM_CMD_CREATE_SHORTCUT) fm_create_shortcut();
 }
 
 static void test_paths()
@@ -487,7 +542,8 @@ static void test_mount_view()
     click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
     assert(!strcmp(current_path, "/media/data") && !fm_is_mount_view() && file_count == 1);
     assert(fm_row_height() == 24 && !strcmp(file_dir_cache[0].filename, "inside.txt"));
-    assert(context_commands.size() == 7 && context_commands[0] == FM_CMD_NEW_FOLDER);
+    assert(context_commands.size() == 8 && context_commands[0] == FM_CMD_NEW_FOLDER);
+    assert(context_commands[6] == FM_CMD_CREATE_SHORTCUT);
     click(37, 12); fm_process_pending_events(); fm_render_pending();
     assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
 
@@ -642,5 +698,66 @@ int main()
     assert(permission_errors == 1); // A rejected reload must not prompt every frame.
     permission_denied = false;
     test_mount_view();
+    // Shortcut rows retain their actual filename; a directory target navigates
+    // this window, while a failed resolution must leave the directory intact.
+    strcpy(current_path, "/shortcut-tests");
+    directories[current_path] = {entry("folder.JLO", false)};
+    directories["/tmp"] = {entry("reached.txt", false)};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(shortcut_paints.size() == 1 && shortcut_paints[0] == "/shortcut-tests/folder.JLO");
+    assert(has_text("folder.JLO") && has_text("Shortcut"));
+    shortcut_target = "/tmp";
+    std::string previous_launch = launched_path;
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/tmp") && file_count == 1 && launched_path == previous_launch);
+    strcpy(current_path, "/shortcut-tests");
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    shortcut_target.clear(); shortcut_error_expected = true;
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    fm_process_pending_events(); fm_render_pending();
+    assert(shortcut_errors == 1 && !strcmp(current_path, "/shortcut-tests") && launched_path == previous_launch);
+    shortcut_error_expected = false;
+    puts("shortcut rows: custom icon, full filename, directory navigation and failed resolution PASS");
+    strcpy(current_path, "/shortcut-create");
+    directories[current_path] = {entry("Folder", true), entry("my app.elf", false)};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(fm_select_file_by_name("my app.elf"));
+    picker_result = "/icons/selected.png";
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(picker_initial_path == "/system/resources/icon");
+    assert(created_directory == "/users/test/desktop" && shortcut_notices == 1);
+    assert(created_shortcuts.at("/users/test/desktop/my app.jlo").first == "/shortcut-create/my app.elf");
+    assert(created_shortcuts.at("/users/test/desktop/my app.jlo").second == picker_result);
+    fm_render_pending(); assert(fm_select_file_by_name("my app.elf"));
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.count("/users/test/desktop/my app (1).jlo") == 1);
+    fm_render_pending(); assert(fm_select_file_by_name("Folder"));
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.at("/users/test/desktop/Folder.jlo").first == "/shortcut-create/Folder");
+    fm_render_pending(); assert(fm_select_file_by_name("my app.elf"));
+    size_t before_creation = created_shortcuts.size();
+    picker_result.clear();
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.size() == before_creation);
+    picker_result = "/icons/corrupt.png"; valid_shortcut_icon = false; shortcut_error_expected = true;
+    unsigned previous_errors = shortcut_errors;
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(shortcut_errors == previous_errors + 1 && created_shortcuts.size() == before_creation);
+    valid_shortcut_icon = true; create_shortcut_error = -ENOSPC;
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(shortcut_errors == previous_errors + 2 && created_shortcuts.size() == before_creation);
+    create_shortcut_error = 0; shortcut_error_expected = false;
+    puts("shortcut creation: menu, files/folders, selected icon, collisions, cancel and failures PASS");
+    yicixing_lock = first_click = double_click = true;
+    double_click_file_index = 0;
+    char property_path[] = "/users/alice/desktop/浏览器.JLO";
+    fm_open_shortcut_properties(property_path);
+    assert(!yicixing_lock && !first_click && !double_click && double_click_file_index == -1);
+    assert(launched_path == "/apps/system/shortcutprops/shortcutprops.elf");
+    assert(launched_args.size() == 1 && launched_args[0] == property_path);
+    puts("shortcut properties: captured path, inherited editor and clean click state PASS");
     puts("event_fifo=100000 paths=passed startup_paths=passed deferred_input=passed navigation=passed rename=passed");
 }

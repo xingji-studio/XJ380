@@ -26,6 +26,22 @@ fn owner() {
     assert_eq!(BACKEND.lock().unwrap().owner, Some(thread::current().id()));
 }
 
+#[unsafe(export_name = "xj380_clear_shortcut_icons")]
+extern "C" fn clear_shortcut_icons() {
+    owner();
+}
+
+#[unsafe(export_name = "xj380_shortcut_error")]
+extern "C" fn shortcut_error(_error: c_int) -> *const c_char {
+    c"shortcut.error.invalid".as_ptr()
+}
+
+#[unsafe(export_name = "xj380_draw_shortcut_icon")]
+extern "C" fn draw_shortcut_icon(_handle: Hdl, _x: i32, _y: i32, _size: u32, _path: *const c_char) -> c_int {
+    owner();
+    0
+}
+
 fn callback(events: &[(u64, u64, u64)]) {
     thread::scope(|scope| {
         scope
@@ -153,6 +169,16 @@ fn real_callback_dispatch_exit_and_retry_stay_on_main() {
     process_pending_inputs();
     assert_eq!(BACKEND.lock().unwrap().launches, 2);
     assert!(unsafe { STATE.exit });
+
+    reset();
+    unsafe {
+        STATE.shortcut_error = -2;
+        build_results(&mut STATE);
+        let expected = rust_i18n::tr_key_lang(current_language(), c"shortcut.error.invalid");
+        assert!(STATE.status.starts_with(expected.to_bytes()));
+    }
+    query_push(b'x');
+    assert_eq!(unsafe { STATE.shortcut_error }, 0);
 
     // Fresh launchers may start the same application repeatedly, without a
     // single-instance restriction or a time-based launch gate.

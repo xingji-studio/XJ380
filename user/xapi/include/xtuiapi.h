@@ -116,6 +116,10 @@ UINT32 	toRGBA(UINT32 color);
 // 3-4
 UINT64  xapi_Fork(void);
 UINT64  xapi_Execve(WSTR filename, WSTR argv[], WSTR envp[]);
+// Explicit environment, same Visitor policy as xapi_RunArgs. NULL uses account defaults.
+UINT64 xapi_RunEnv(WSTR path, WSTR argv[], WSTR envp[]);
+// Packed NAME=VALUE strings terminated by an extra NUL. Returns byte count or -errno.
+INT64 xapi_GetEnvironment(char *buffer, UINT64 capacity, UINT64 reload);
 void	xapi_Exit(UINT64 value);
 UINT64  xapi_GetTaskList(XapiTaskInfo *buffer, UINT64 max_count);
 UINT64  xapi_KillProcess(UINT64 pid);

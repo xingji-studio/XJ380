@@ -190,6 +190,9 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
     replace_file(root, "system/resources/busyterm/bashrc",
                  (ROOT / "resources/busyterm/bashrc").read_bytes(), 0o644)
     installed.add("system/resources/busyterm/bashrc")
+    replace_file(root, "system/resources/environment/bash.sh",
+                 (ROOT / "resources/environment/bash.sh").read_bytes(), 0o644)
+    installed.add("system/resources/environment/bash.sh")
     for license_name in ("GPL-3", "LGPL-2.1"):
         destination = "system/licenses/terminal-runtime/" + license_name
         replace_file(root, destination, (ROOT / "resources/licenses/terminal-runtime" / license_name).read_bytes(), 0o644)

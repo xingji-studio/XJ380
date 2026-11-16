@@ -108,6 +108,13 @@ button|tr:ctrlmenu.config_language.select_installed_input_method|@ime_active|tr:
 button|tr:ctrlmenu.config_language.direct_input||tr:ctrlmenu.config_language.enable|ime_direct
 text|tr:ctrlmenu.config_language.manage_input_preferences_in_each_input_method_s_own_settings_app
 
+page|console|控制台^Console
+h1|控制台^Console
+h2|Linux 环境变量同步^Linux environment synchronization
+input|检查间隔（秒）^Check interval (seconds)|@linux_env_sync_interval_seconds|应用^Apply|apply_linux_env_interval
+text|默认 120 秒（2 分钟），范围 1–86400 秒。保存后自动生效。^Default: 120 seconds (2 minutes). Range: 1–86400 seconds. Changes take effect automatically.
+text|账户变量覆盖系统变量；Linux 自定义变量优先。^Account variables override system variables; Linux custom variables take priority.
+
 page|user|tr:ctrlmenu.config_user.user
 h1|tr:ctrlmenu.config_user.user
 h2|tr:ctrlmenu.config_user.current_account

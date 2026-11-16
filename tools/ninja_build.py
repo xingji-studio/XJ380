@@ -245,7 +245,8 @@ def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
-                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
+                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
+                 "shortcutprops"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
@@ -268,6 +269,7 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
     cp(ROOT / "docs/GALLERY.md", root / "system/docs")
+    cp(ROOT / "docs/SHORTCUTS.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
@@ -323,6 +325,25 @@ def fix_links(root: Path) -> None:
     )
 
 
+def stage_native_environment(root: Path) -> None:
+    """Use actual executable directories: /apps itself is not searched recursively."""
+    path = root / "system/system.env"
+    template = (ROOT / "resources/environment/system.env").read_text()
+    if path.exists() and path.read_text() != template:
+        return
+    directories = ["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/bin", "/bin"]
+    native = sorted({"/" + executable.parent.relative_to(root).as_posix()
+                     for suffix in ("*.elf", "*.epf", "*.sh")
+                     for executable in (root / "apps").rglob(suffix) if executable.is_file()})
+    for directory in native + ["/apps", "/system"]:
+        if directory not in directories:
+            directories.append(directory)
+    entry = "PATH=" + ":".join(directories)
+    if len(entry.encode()) + 1 > 4096:
+        raise ValueError("installed application PATH exceeds the native environment entry limit")
+    path.write_text(template[:template.index("PATH=")] + entry + "\n")
+
+
 def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "ext4") -> None:
     if filesystem not in ("fat32", "ext4"):
         raise ValueError("filesystem must be fat32 or ext4")
@@ -341,6 +362,7 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     # independent of optional host toolchains and the prepared XBPS overlay.
     # Apply the locked runtime LAST so no host/package copy can replace it.
     stage_terminal_runtime(root)
+    stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
     # Package roots contain their own distro identity; the final image is XJ380.
@@ -468,6 +490,8 @@ def installer_root_stage() -> None:
     ):
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
+    cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
+    cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
     cp(ROOT / "out/graphics.sys", root / "system/mod/graphics.sys")
     copy_app(root, "installer.elf", "apps/installer")
@@ -477,6 +501,8 @@ def installer_root_stage() -> None:
     copy_epf_rtld(root)
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
+    cp(ROOT / "resources/environment", root / "system/resources/environment")
+    stage_native_environment(root)
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])
 
 

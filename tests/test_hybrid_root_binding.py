@@ -437,7 +437,8 @@ class StagingSymlinkPolicyTests(unittest.TestCase):
             staging = load("symlink_staging_" + prefix.name, prefix / "tools/ninja_build.py")
             with ExitStack() as stack:
                 for name in ("stage_base", "cp", "copy_system_apps", "stage_linux_compat", "copy_common_assets",
-                             "copy_modules", "copy_license_material", "mkdir", "cp_glob", "copy_stardust_examples", "run"):
+                             "copy_modules", "copy_license_material", "mkdir", "cp_glob", "copy_stardust_examples", "run",
+                             "stage_native_environment"):
                     if hasattr(staging, name):
                         stack.enter_context(mock.patch.object(staging, name))
                 flatten = stack.enter_context(mock.patch.object(staging, "fix_links"))

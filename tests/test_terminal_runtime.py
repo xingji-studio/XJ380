@@ -307,10 +307,12 @@ class TerminalRuntimeTests(unittest.TestCase):
         with ExitStack() as stack:
             for name in ignored:
                 stack.enter_context(mock.patch.object(build, name))
-            for name in ("stage_linux_compat", "stage_terminal_runtime", "fix_links", "verify_terminal_runtime"):
+            for name in ("stage_linux_compat", "stage_terminal_runtime", "stage_native_environment",
+                         "fix_links", "verify_terminal_runtime"):
                 stack.enter_context(mock.patch.object(build, name, side_effect=lambda *_, n=name: events.append(n)))
             build.stage_full_system(self.root, include_linux_compat=True, filesystem="fat32")
-        self.assertEqual(events, ["stage_linux_compat", "stage_terminal_runtime", "fix_links", "verify_terminal_runtime"])
+        self.assertEqual(events, ["stage_linux_compat", "stage_terminal_runtime", "stage_native_environment",
+                                  "fix_links", "verify_terminal_runtime"])
 
     def test_standalone_compat_command_cannot_bypass_runtime_validation(self):
         from tools import ninja_build as build

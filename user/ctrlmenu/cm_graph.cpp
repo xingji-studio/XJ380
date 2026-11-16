@@ -811,6 +811,11 @@ static void cm_json_set_default(CmJsonSetting *setting, const char *name)
         setting->type = CM_JSON_NUMBER;
         setting->number_value = 100;
     }
+    else if (strcmp(name, "linux_env_sync_interval_seconds") == 0)
+    {
+        setting->type = CM_JSON_NUMBER;
+        setting->number_value = 120;
+    }
     else if (strcmp(name, "mouse_double_click") == 0)
     {
         setting->type = CM_JSON_NUMBER;

@@ -132,6 +132,7 @@ struct LauncherState {
     recents_loaded: bool,
     recents: [RecentItem; MAX_RECENTS],
     status: [u8; LABEL_CAP],
+    shortcut_error: c_int,
     redraw: bool,
     exit: bool,
 }
@@ -150,6 +151,7 @@ impl LauncherState {
             recents_loaded: false,
             recents: [EMPTY_RECENT_ITEM; MAX_RECENTS],
             status: [0; LABEL_CAP],
+            shortcut_error: 0,
             redraw: true,
             exit: false,
         }
@@ -193,6 +195,9 @@ unsafe extern "C" {
     fn xapi_CloseFile(file: *mut XFile);
     fn xapi_WriteFile(filename: *mut c_char, buffer: *mut c_char, size: u64, offset: u64) -> u64;
     fn xj380_launch_desktop_entry(path: *mut c_char, argv: *mut *mut c_char) -> i64;
+    fn xj380_draw_shortcut_icon(handle: Hdl, x: i32, y: i32, size: u32, path: *const c_char) -> c_int;
+    fn xj380_clear_shortcut_icons();
+    fn xj380_shortcut_error(error: c_int) -> *const c_char;
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
@@ -778,7 +783,7 @@ fn label_from_filename(out: &mut [u8], filename: &[u8]) {
     let len = cstr_len(filename);
     let mut copy_len = len;
     if len > 4
-        && (has_suffix(filename, b".elf") || has_suffix(filename, b".epf"))
+        && (has_suffix(filename, b".elf") || has_suffix(filename, b".epf") || has_suffix(filename, b".jlo"))
     {
         copy_len = len - 4;
     }
@@ -835,7 +840,8 @@ fn scan_dir_candidates(
             path_join(&mut full_path, dir, &node.filename);
 
             let executable = is_executable_path(&full_path);
-            if only_apps && !executable {
+            let shortcut = node.filetype != 1 && has_suffix(&full_path, b".jlo");
+            if only_apps && !executable && !shortcut {
                 i += 1;
                 continue;
             }
@@ -845,7 +851,7 @@ fn scan_dir_candidates(
             }
 
             let mut label = [0u8; LABEL_CAP];
-            if executable {
+            if executable || shortcut {
                 label_from_filename(&mut label, &node.filename);
             } else {
                 copy_bytes(&mut label, &node.filename);
@@ -1200,6 +1206,7 @@ fn scan_app_packages(
 }
 
 fn build_results(state: &mut LauncherState) {
+    unsafe { xj380_clear_shortcut_icons(); }
     if !state.recents_loaded {
         load_recent_items(state);
     }
@@ -1239,7 +1246,11 @@ fn build_results(state: &mut LauncherState) {
 
     commit_best_results(state, &candidates, candidate_count);
 
-    if state.result_count == 0 {
+    if state.shortcut_error < 0 {
+        // Rebuilding search results must not erase the last launch failure.
+        let key = unsafe { core::ffi::CStr::from_ptr(xj380_shortcut_error(state.shortcut_error)) };
+        copy_bytes(&mut state.status, rust_i18n::tr_key_lang(current_language(), key).to_bytes_with_nul());
+    } else if state.result_count == 0 {
         copy_bytes(
             &mut state.status,
             rust_i18n::tr_key_lang(current_language(), c"launcher.ui.no_matches_found").to_bytes_with_nul(),
@@ -1407,7 +1418,16 @@ fn draw_result_row(handle: Hdl, index: usize) {
         }
 
         let item = STATE.results[index];
-        xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
+        let shortcut_drawn = match item {
+            EntryRef::File(file) if STATE.file_results[file].filetype != 1 => {
+                xj380_draw_shortcut_icon(handle, 36, y + 7, 16,
+                                        STATE.file_results[file].path.as_ptr() as *const c_char) != 0
+            }
+            _ => false,
+        };
+        if !shortcut_drawn {
+            xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
+        }
         xapi_DrawTextTop(handle, 64, rust_text::reference_y(y, ROW_HEIGHT - 2, 11) as i32, result_title(&mut STATE, item), 11, COLOR_TEXT);
         xapi_DrawTextTop(handle, 250, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
         xapi_DrawTextTop(handle, 632, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
@@ -1423,6 +1443,7 @@ fn query_push(ch: u8) {
         STATE.query[STATE.query_len] = ch;
         STATE.query_len += 1;
         STATE.query[STATE.query_len] = 0;
+        STATE.shortcut_error = 0;
         STATE.selected = 0;
         STATE.redraw = true;
     }
@@ -1435,6 +1456,7 @@ fn query_backspace() {
         }
         STATE.query_len -= 1;
         STATE.query[STATE.query_len] = 0;
+        STATE.shortcut_error = 0;
         STATE.selected = 0;
         STATE.redraw = true;
     }
@@ -1442,6 +1464,7 @@ fn query_backspace() {
 
 fn select_next() {
     unsafe {
+        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1456,6 +1479,7 @@ fn select_next() {
 
 fn select_prev() {
     unsafe {
+        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1508,6 +1532,10 @@ fn run_file(index: usize) -> bool {
             let mut fmanager = [0u8; PATH_CAP];
             copy_bytes(&mut fmanager, b"/apps/system/fmanager/fmanager.elf");
             run_with_optional_arg(&mut fmanager, &mut arg)
+        } else if has_suffix(&path, b".jlo") {
+            let result = xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut());
+            if result < 0 { STATE.shortcut_error = result as c_int; }
+            result >= 0
         } else if is_executable_path(&path) {
             xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
         } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
@@ -1542,7 +1570,9 @@ fn run_direct_path() -> bool {
         }
         let mut path = [0u8; PATH_CAP];
         copy_bytes(&mut path, &STATE.query);
-        if xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) < 0 {
+        let result = xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut());
+        if result < 0 {
+            if has_suffix(&path, b".jlo") { STATE.shortcut_error = result as c_int; }
             return false;
         }
         record_recent_path(&path, 0);
@@ -1570,6 +1600,7 @@ fn run_selected() {
             return;
         }
 
+        STATE.shortcut_error = 0;
         let ok = match item {
             EntryRef::Static(index) => run_static(index),
             EntryRef::File(index) => run_file(index),
@@ -1578,9 +1609,15 @@ fn run_selected() {
         if ok {
             close_launcher();
         } else {
+            let message = if STATE.shortcut_error < 0 {
+                let key = core::ffi::CStr::from_ptr(xj380_shortcut_error(STATE.shortcut_error));
+                rust_i18n::tr_key_lang(current_language(), key)
+            } else {
+                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.launch_failed_check_the_path")
+            };
             copy_bytes(
                 &mut STATE.status,
-                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.launch_failed_check_the_path").to_bytes_with_nul(),
+                message.to_bytes_with_nul(),
             );
             STATE.redraw = true;
         }

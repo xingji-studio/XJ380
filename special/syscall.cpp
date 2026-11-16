@@ -812,6 +812,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case XAPI_RUN:
     case XAPI_RUN_ARGS:
+    case XAPI_RUN_ENV:
+    case XAPI_ENVIRONMENT:
     case XAPI_SPAWN_INHERITED:
     {
         // The loader writes through the target page directory's physical
@@ -820,6 +822,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         if (syscall_number == XAPI_RUN) do_xapi_Run((char *)regs->rdi);
         else if (syscall_number == XAPI_RUN_ARGS)
             regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi);
+        else if (syscall_number == XAPI_RUN_ENV)
+            regs->rax = do_xapi_RunEnv((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
+        else if (syscall_number == XAPI_ENVIRONMENT)
+            regs->rax = do_xapi_Environment(regs->rdi, regs->rsi, regs->rdx);
         else regs->rax = do_xapi_SpawnInherited((char *)regs->rdi, (char **)regs->rsi);
         break;
     }

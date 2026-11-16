@@ -124,6 +124,7 @@ ordered; permissions for one category do not substitute for another:
 | Any other account's `settings.json` | denied | denied | denied |
 | Shared resource prefix `/system/resources` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/etc` and its descendants | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
+| Linux runtime directories `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/system`, `/EFI`, and their descendants, except the resource prefix above | SV | SR | SW |
 | The executable's own directory and descendants | R | R | W |
 | Every other path, including `/config` and user data | NV | NV | NV |

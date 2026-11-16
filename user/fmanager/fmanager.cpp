@@ -1,6 +1,8 @@
 #include <xtext_layout.h>
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xshortcut.h>
+#include <xpermissions.h>
 #include <krlibc.h>
 #include "fm_proto.h"
 #include <libsys.h>
@@ -39,7 +41,7 @@ char *fm_tr(const char *key, const char *fallback)
 
 void fm_refresh_context_menu()
 {
-    RightMenuItem rmi[7];
+    RightMenuItem rmi[8];
     if (fm_is_mount_view())
     {
         rmi[0].text = fm_tr("fmanager.ui.refresh", "刷新");
@@ -61,9 +63,11 @@ void fm_refresh_context_menu()
     rmi[4].CRLid = FM_CMD_CUT;
     rmi[5].text = fm_tr("fmanager.ui.paste", "粘贴");
     rmi[5].CRLid = FM_CMD_PASTE;
-    rmi[6].text = fm_tr("fmanager.ui.properties", "属性");
-    rmi[6].CRLid = FM_CMD_PROPERTIES;
-    xapi_RegisterRightButtonMenu(handle, rmi, 7);
+    rmi[6].text = fm_tr("shortcut.ui.create", "创建快捷方式");
+    rmi[6].CRLid = FM_CMD_CREATE_SHORTCUT;
+    rmi[7].text = fm_tr("fmanager.ui.properties", "属性");
+    rmi[7].CRLid = FM_CMD_PROPERTIES;
+    xapi_RegisterRightButtonMenu(handle, rmi, 8);
 }
 
 static void refresh_fmanager_language()
@@ -181,6 +185,33 @@ static void fm_process_pending_events()
                                       strcmp(current_path, "/") == 0 ? "" : "/", file_dir_cache[index].filename);
                 if (length > 0 && (size_t)length < sizeof(file_path))
                 {
+                    if (xj380_is_shortcut(file_path))
+                    {
+                        char target[XJ380_SHORTCUT_PATH_MAX];
+                        int status = xj380_resolve_shortcut(file_path, target, sizeof(target));
+                        struct stat info = {};
+                        if (!status && stat(target, &info) < 0) status = -errno;
+                        if (status < 0)
+                        {
+                            fm_show_error(fm_tr("shortcut.ui.open_failed", "无法打开快捷方式"),
+                                          fm_tr(xj380_shortcut_error(status), "快捷方式无效。"));
+                            continue;
+                        }
+                        if (S_ISDIR(info.st_mode))
+                        {
+                            record_current_path();
+                            strcpy(current_path, target);
+                            file_count_base = 0;
+                            fm_invalidate(FM_RELOAD | FM_LAYOUT);
+                            fm_reload_directory();
+                            continue;
+                        }
+                        INT64 result = xj380_launch_desktop_entry(file_path, NULL);
+                        if (result < 0)
+                            fm_show_error(fm_tr("shortcut.ui.open_failed", "无法打开快捷方式"),
+                                          fm_tr(xj380_shortcut_error((int)result), "快捷方式无效。"));
+                        continue;
+                    }
                     char extension[32];
                     if (get_file_type(file_path, extension, sizeof(extension)) &&
                         (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
@@ -213,6 +244,20 @@ static void fm_set_initial_path(int argc, char *argv[])
         if (stat(initial_path, &info) < 0 || !S_ISDIR(info.st_mode)) return;
     }
     strcpy(current_path, initial_path);
+}
+
+static void fm_poll_shortcut_updates()
+{
+    static UINT64 next_poll;
+    UINT64 now = fm_clock_ns();
+    if (now < next_poll) return;
+    next_poll = now + 1000000000ULL;
+    if (fm_is_mount_view()) return;
+    if (xj380_shortcut_icons_changed())
+    {
+        xj380_clear_shortcut_icons();
+        fm_invalidate(FM_RELOAD | FM_LAYOUT);
+    }
 }
 
 static int fmanager_main_impl(int argc, char *argv[], char *envp[])
@@ -248,6 +293,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     while (1)
     {
         fm_process_pending_events();
+        fm_poll_shortcut_updates();
         fm_render_pending();
         xapi_Sleep(1);
     }
@@ -392,6 +438,73 @@ static bool fm_make_selected_path(char *out, int out_size, DirNode *out_node)
 bool fm_selected_path(char *out, int out_size, DirNode *out_node)
 {
     return fm_make_selected_path(out, out_size, out_node);
+}
+
+static int fm_save_desktop_shortcut(const DirNode &node, const char *target, const char *icon)
+{
+    UserInfo user = {};
+    xapi_GetCurrentUser(&user);
+    user.name[sizeof(user.name) - 1] = '\0';
+    char desktop[256];
+    snprintf(desktop, sizeof(desktop), "/users/%s/desktop", user.name[0] ? user.name : "Root");
+    if (xj380_ensure_file_access(desktop, XFA_WRITE | XFA_CREATE) < 0) return -errno;
+    if (mkdir(desktop, 0755) < 0 && errno != EEXIST) return -errno;
+
+    size_t base_length = strlen(node.filename);
+    const char *extension = strrchr(node.filename, '.');
+    if (node.filetype != 1 && extension && extension != node.filename &&
+        (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf") || !strcasecmp(extension, ".jlo")))
+        base_length = (size_t)(extension - node.filename);
+    for (unsigned attempt = 0; attempt < 1000; ++attempt)
+    {
+        char name[256], suffix[32], path[XJ380_SHORTCUT_PATH_MAX];
+        if (!attempt) strcpy(suffix, ".jlo");
+        else snprintf(suffix, sizeof(suffix), " (%u).jlo", attempt);
+        size_t length = base_length, suffix_length = strlen(suffix);
+        if (length + suffix_length >= sizeof(name)) length = sizeof(name) - suffix_length - 1;
+        // A long translated/Unicode filename must be shortened at a UTF-8 boundary.
+        while (length && ((unsigned char)node.filename[length] & 0xc0) == 0x80) --length;
+        memcpy(name, node.filename, length);
+        memcpy(name + length, suffix, suffix_length + 1);
+        if (!fm_join_path_checked(path, sizeof(path), desktop, name)) return -ENAMETOOLONG;
+        int result = xj380_create_shortcut(path, target, icon);
+        if (result != -EEXIST) return result;
+    }
+    return -EEXIST;
+}
+
+static void fm_create_shortcut()
+{
+    char target[XJ380_SHORTCUT_PATH_MAX], icon[XJ380_SHORTCUT_PATH_MAX] = {};
+    DirNode node;
+    if (!fm_selected_path(target, sizeof(target), &node)) return;
+    fm_cancel_inline_rename();
+    fm_reset_click();
+    fm_render_pending();
+    INT64 result = (INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN,
+                                        fm_tr("shortcut.ui.choose_icon", "选择快捷方式图标"),
+                                        (char *)"/system/resources/icon", icon, sizeof(icon));
+    if (result >= 0 && !icon[0]) return; // Cancel leaves the desktop untouched.
+    if (result >= 0 && xj380_ensure_file_access(icon, XFA_READ | XFA_STAT) < 0) result = -errno;
+    if (result >= 0)
+    {
+        XCOLORA preview[16 * 16];
+        if (!xapi_LoadPicture(preview, 16, 16, icon))
+        {
+            fm_show_error(fm_tr("shortcut.ui.create_failed", "无法创建快捷方式"),
+                          fm_tr("shortcut.ui.invalid_icon", "请选择可读取的 PNG、JPEG 或 BMP 图片。"));
+            return;
+        }
+        result = fm_save_desktop_shortcut(node, target, icon);
+    }
+    if (result < 0)
+        fm_show_error(fm_tr("shortcut.ui.create_failed", "无法创建快捷方式"), fm_error_text(result));
+    else
+    {
+        fm_invalidate(FM_RELOAD | FM_LAYOUT);
+        fm_show_info(fm_tr("shortcut.ui.create", "创建快捷方式"),
+                     fm_tr("shortcut.ui.created_on_desktop", "快捷方式已保存到桌面。"));
+    }
 }
 
 static bool fm_draw_modal_base(const char *title, int w, int h, int *out_x, int *out_y)
@@ -867,11 +980,29 @@ void fm_receive_paste(UINT64 paste_id)
     fm_invalidate(FM_RELOAD | FM_LAYOUT);
 }
 
+static void fm_open_shortcut_properties(char *path)
+{
+    fm_cancel_inline_rename();
+    fm_reset_click();
+    // The editor is a separate window. The context-menu click must not leave
+    // suppression armed for the user's first click after returning to the list.
+    yicixing_lock = false;
+    char *args[] = {path, NULL};
+    INT64 result = xj380_launch_desktop_entry((char *)"/apps/system/shortcutprops/shortcutprops.elf", args);
+    if (result < 0)
+        fm_show_error(fm_tr("fmanager.ui.properties_failed", "无法读取属性"), fm_error_text(result));
+}
+
 void fm_show_properties()
 {
     DirNode selected_file;
     char path[1024];
     if (!fm_make_selected_path(path, sizeof(path), &selected_file)) return;
+    if (selected_file.filetype != 1 && xj380_is_shortcut(path))
+    {
+        fm_open_shortcut_properties(path);
+        return;
+    }
     struct stat st;
     memset(&st, 0, sizeof(st));
     if (stat(path, &st) != 0)
@@ -935,6 +1066,7 @@ void process_crl(int CRLid, UINT64 data)
     else if (CRLid == FM_CMD_COPY) fm_copy_selected(false);
     else if (CRLid == FM_CMD_CUT) fm_copy_selected(true);
     else if (CRLid == FM_CMD_PASTE) fm_paste_clipboard();
+    else if (CRLid == FM_CMD_CREATE_SHORTCUT) fm_create_shortcut();
     else if (CRLid == FM_CMD_PROPERTIES) fm_show_properties();
     else if (CRLid == FM_CMD_SCROLLBAR) register_scrollbar_position((int)data);
 }

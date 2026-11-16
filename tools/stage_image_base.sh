@@ -24,6 +24,7 @@ stage_base_dirs()
         "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \
+        "$root/etc/profile.d" \
         "$root/etc/ssl/certs" \
         "$root/etc/xbps.d" \
         "$root/home" \
@@ -85,6 +86,11 @@ stage_base_files()
 {
     # Keep the installed directory guide identical to the project documentation.
     cp docs/CONFIG.md "$root/config/README.md"
+    cp docs/ENVIRONMENT.md "$root/config/ENVIRONMENT.md"
+    if [ ! -e "$root/system/system.env" ]; then
+        cp resources/environment/system.env "$root/system/system.env"
+    fi
+    cp resources/environment/profile.sh "$root/etc/profile.d/xj380-env.sh"
     printf "nameserver 223.5.5.5\n" > "$root/etc/resolv.conf"
 
     sh tools/stage_os_release.sh "$root"

@@ -857,6 +857,7 @@ static bool g_desktop_context_menu_open = false;
 static bool g_desktop_left_pressed = false;
 static bool g_desktop_left_dragged = false;
 static bool g_desktop_middle_pressed = false;
+static bool g_desktop_hovered = false;
 static int  g_desktop_press_x = 0;
 static int  g_desktop_press_y = 0;
 
@@ -864,6 +865,25 @@ static bool desktop_mouse_area_at(int x, int y)
 {
     if (have_full_screen_app || y < 24 || y >= (int)sht_img->scry - 87) return false;
     return found_sheetmb(sht_img, x, y) == NULL;
+}
+
+static void send_desktop_pointer_move(int x, int y)
+{
+    bool hovered = desktop_mouse_area_at(x, y);
+    if (ms_dec.left && g_desktop_left_pressed)
+    {
+        if (abs_int(x - g_desktop_press_x) >= 5 || abs_int(y - g_desktop_press_y) >= 5) g_desktop_left_dragged = true;
+        // A desktop drag retains pointer capture when it crosses a window.
+        send_desktop_mouse_message(MSG_MOVE, x, y);
+    }
+    else if (hovered || g_desktop_hovered)
+    {
+        // The existing MOVE message also carries an off-desktop position on
+        // leave, so the desktop can clear a stale weak highlight.
+        send_desktop_mouse_message(MSG_MOVE, hovered ? (uint64_t)x : (uint64_t)-1,
+                                   hovered ? (uint64_t)y : (uint64_t)-1);
+    }
+    g_desktop_hovered = hovered;
 }
 
 static bool open_desktop_context_menu(int x, int y)
@@ -1488,14 +1508,9 @@ void process_mouse_button()
         __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
     }
 
+    if (mouse_moved) send_desktop_pointer_move(tbx, tby);
     if (mouse_moved && ms_dec.left)
     {
-        if (g_desktop_left_pressed)
-        {
-            if (abs_int(tbx - g_desktop_press_x) >= 5 || abs_int(tby - g_desktop_press_y) >= 5)
-                g_desktop_left_dragged = true;
-            send_desktop_mouse_message(MSG_MOVE, tbx, tby);
-        }
         window_lifetime_lock();
         process_scroll_bar_drag_event(tbx, tby);
         window_lifetime_unlock();
