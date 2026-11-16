@@ -370,12 +370,16 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     if env("IMAGE_JDK17", "0") == "1":
         run([sys.executable, "tools/jdk_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/jdk_runtime.py", "verify", str(root)])
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "stage", str(root)])
     stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
     # Package roots contain their own distro identity; the final image is XJ380.
     run(["sh", "tools/stage_os_release.sh", str(root)])
     verify_terminal_runtime(root)
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "verify", str(root)])
 
 
 def stage_terminal_runtime(root: Path) -> None:
@@ -394,6 +398,8 @@ def stage_linux_runtime(root: Path) -> None:
 
 
 def prepare() -> None:
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "fetch"])
     run([sys.executable, "tools/terminal_runtime.py", "fetch"])
     if env("IMAGE_JDK17", "0") == "1":
         run([sys.executable, "tools/jdk_runtime.py", "fetch"])

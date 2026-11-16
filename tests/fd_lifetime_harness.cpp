@@ -45,6 +45,10 @@ static void *checked_calloc(size_t count,size_t size)
 struct vfs_node { unsigned id, refs = 1; uint32_t type = 0; uint64_t size = 128; void *handle = nullptr; uint64_t flags = 0; };
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
+// Event counters have a separate production concurrency harness. These
+// ordinary-file/pipe cases must never enter their specialized user copy.
+static bool eventfd_is_node(vfs_node_t) { return false; }
+static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; };
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };

@@ -1668,6 +1668,8 @@ def main() -> None:
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
     terminal_runtime_inputs = [
+        "tools/node_runtime.py", "tools/node_runtime.lock.json",
+        "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",
         "tools/terminal_runtime.py", "tools/elf_runtime.py", "tools/terminal_runtime.lock.json",
         "resources/busyterm/bashrc", "resources/apps/busybox",
         "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17", "resources/jdk17/javac17",
