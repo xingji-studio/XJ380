@@ -4,6 +4,9 @@
 // First-party feature policy. Keep the vendored port's base profile intact.
 #include "lwip/include/lwipopts.h"
 
+// Linux listeners set SO_REUSEADDR before binding, including after a restart.
+#define SO_REUSE 1
+
 #undef LWIP_IPV6
 #define LWIP_IPV6           1
 #define LWIP_IPV6_SCOPES    1

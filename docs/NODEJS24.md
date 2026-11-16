@@ -75,6 +75,60 @@ export HTTP_PROXY="$HTTPS_PROXY"
 
 ## 客体验收
 
+### Express 项目
+
+`/apps/nodejs24/express` 是固定 **Express 5.3.0** 的可复制示例，包含完整 lockfile，
+不预装 `node_modules` 或 npm 缓存。锁定图有 65 个纯 JavaScript 依赖，均来自官方 HTTPS
+registry，并带 SHA-512 SRI；60 个采用 MIT、4 个采用 ISC、1 个采用 BSD-3-Clause。
+安装后的各包许可证随包保留，没有将这些依赖链接进内核或原生应用。
+包身份可查 [Express 官方元数据](https://registry.npmjs.org/express/5.3.0)。
+
+在兼容终端的可写用户目录执行：
+
+```sh
+busybox cp -R /apps/nodejs24/express "$HOME/express-demo"
+cd "$HOME/express-demo"
+export XJ380_EXPRESS_TOKEN=manual-express
+export XJ380_EXPRESS_OUTPUT="$PWD" PORT=18080
+npm install --no-audit --no-fund
+npm run verify
+npm run start
+```
+
+`npm run start` 依次执行 `prestart`、Express 服务和 `poststart`。服务保持默认 JIT，监听
+TCP 18080。`GET /health` 返回版本及本次标记；`/api/items/:id?q=...` 演示异步路由，
+`POST /api/echo` 处理 JSON 并异步写入、重命名文件，`/assets/` 提供静态文件。
+发送 `POST /shutdown` 并设置 `X-XJ380-Probe: manual-express` 可正常关闭，随后运行 `poststart`。
+上节的代理配置同样适用，证书校验保持开启。
+
+完整验收命令如下，证据目录必须尚未使用：
+
+```sh
+python3 tests/run_express_qemu.py --artifact-dir /tmp/xj380-express24-check-1cpu \
+    --cpus 1 --timeout 2400 --gui-regression
+python3 tests/run_express_qemu.py --artifact-dir /tmp/xj380-express24-check-4cpu \
+    --cpus 4 --timeout 1200 --gui-regression
+```
+
+需要代理时增加 `--proxy-url http://10.0.2.2:7890`。每轮在客体的全新项目和独立空缓存中
+运行真实 `npm install`，检查全部 65 个 tarball 的 `GET 200 ... (cache miss)`、安装版本、
+lockfile/SRI、许可证和生命周期日志。主机只生成固定 lockfile，不预装或注入依赖。
+19 次真实 Express HTTP 请求覆盖并发路由、中文 JSON、HEAD、ETag/304、Range/206、
+139264 字节静态文件、异步错误、无效 JSON、404 和正常关闭。主客体记录必须逐请求吻合。
+随后在同一端口立即启动原有 Node HTTP 示例，再运行九次请求和桌面回归；同时复验原有的
+两包联网安装、DNS/HTTPS、npm 生命周期和已实际执行的 TurboFan 优化记录。
+
+本轮兼容修复包括 Linux `mkdir/mkdirat` 只创建末级目录并准确返回缺父目录的 `ENOENT`，
+初始参数/环境字符串按地址正序连续排列，防止 npm 设置进程标题时覆盖环境；以及实际应用
+`SO_REUSEADDR`，供服务关闭后立即重新监听。
+零字节 `write/writev` 接受空指针并保留 FD 校验，供 Node 流发送最后的空写入；
+eventfd 的最小写入长度校验保持独立。网络提供者通过独立的可选注册入口扩展，旧的
+模块结构布局保持不变；其他 socket 选项仍沿用原有兼容行为。用户指针复制、PCB 选项修改
+及网络核心锁分别受测试约束，不在自旋锁或关闭调度时阻塞。
+
+FD 后端使用与 Java 会话统一的生命周期注册表，共享偏移和 `F_SETFL` 状态，
+`FD_CLOEXEC` 保持描述符独立；原有独立 `fd_position` 模块已替换。历史 Node/npm 分支保留。
+
 ```sh
 python3 tests/run_node_qemu.py --artifact-dir /tmp/xj380-node24-check-1cpu \
     --cpus 1 --timeout 300 --gui-regression
@@ -142,7 +196,7 @@ copy_file_range 使用可抢占的偏移事务；pwrite 保留原偏移。双文
 fork 在短锁内捕获一组 FD 操作引用，再在创建者自旋锁外复制描述符，失败时回收所有准备对象。
 
 这不是完整 Linux ABI 或完整 npm 生态验收。io_uring、pwritev 仍允许 libuv 使用 ENOSYS 回退；
-inotify/fs.watch、临时 epoll 信号掩码、完整边沿触发语义、共享文件状态标志、第三方安装钩子、
+inotify/fs.watch、临时 epoll 信号掩码、完整边沿触发语义、第三方包安装钩子、
 原生扩展、大型工程和长期内存压力需要后续分别验证。
 现有 madvise 尚未提供完整页面丢弃/回收语义，本轮没有扩大其能力。
 
@@ -203,3 +257,32 @@ fork 快照、FD 关闭/复用、分配失败、遗留所有者清理和子进�
 `895a40042acd862298371fb8e2a7cb13710a6fc001618d6fefec560aa341bbc5`，
 证据保存在 `out/npm24/integrated-4cpu`。该构建包含主工作区已有的并行修改，独立发布镜像仍使用
 上面单核、四核共同验收的固定分支内核。
+
+### Express 验收补充（2026-11-17）
+
+Express 5.3.0 的 65 个包全部在客体内从空缓存联网安装，逐个读取 npm 缓存中的实际
+tarball 核对 SHA-512，与 lockfile 的 SRI 全部一致。安装、依赖核对、prestart/start/poststart
+及 19 次 Express HTTP 请求均通过，服务保持默认 JIT；随后验证原有 Node HTTP 和桌面功能。
+
+四核在一次启动中通过全部流程，包括关闭 Express 后同端口立即启动 Node HTTP、九次请求、
+第二终端和控制中心。单核冷安装成功但耗时约 15 分钟，初轮整体验收触及时限；保留原始
+失败记录和同一客体磁盘，分三次启动完成安装、Express 生命周期与 19 次请求、基础 HTTP
+与桌面回归。分段过程中未在主机安装或注入依赖，安装日志与缓存保持原样。单核 TCG 建议
+给完整脚本至少 2400 秒；本次单核记录属于分段验收。
+
+修复末级 mkdir/ENOENT、参数字符串布局、SO_REUSEADDR 和零字节 write/writev；
+大静态响应的 finish 事件已由缺失变为完整的 19 次。HTTP 客户端保留连接至服务端 EOF，
+登录自动化等待实际密码控件出现，服务只在真实 listening 事件后报告就绪。
+统一 FD 后端另通过四核独立 npm 生命周期、完整 stdout、JIT、HTTP 和桌面交叉验收。
+
+主工作区完整构建通过，相关主机检查通过 24 项，VFS/卸载/procfs 通过 20 项；
+隔离代码快照通过 68 项主机回归，包含生产实现的 ASan/UBSan 检查。另一个 ext4 根挂接
+提取式测试的旧 mock 缺少 WriteStorage/storage_size；所测 VFS 函数与 Express 修改前
+逐字节相同，该既有夹具问题单独记录在汇总证据中。
+
+发布镜像 out/XJ380-node24-express.img 由主工作区构建，包含工作区已有的其他独立改动；
+内核 SHA-256 为 `798528e7f7988af18047b86abb6eba466769a7a437e0c1cc5ce6bc29a70dd3b0`，
+网络模块 SHA-256 为 `6114ddb32e3ffcb313febc0a277bb2901ee375c0a500ff9fe298855d3f08d698`，
+两者与单核、四核验收一致。原版 Node/npm 保持不变，镜像不含测试账户、预装 Express
+依赖或 npm 缓存。GPT、ext4、运行库及镜像读回检查通过，汇总在 out/express24/acceptance.json。
+联网验收使用现有 HTTP CONNECT 代理，TLS 证书验证保持开启。

@@ -46,12 +46,13 @@ static void *checked_calloc(size_t count,size_t size)
 struct vfs_node { unsigned id, refs = 1; uint32_t type = 0; uint64_t size = 128; void *handle = nullptr; uint64_t flags = 0; };
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
+#include "fd_types.inc"
 // Event counters have a separate production concurrency harness. These
 // ordinary-file/pipe cases must never enter their specialized user copy.
 static bool eventfd_is_node(vfs_node_t) { return false; }
 static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
-struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; };
+struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; bool owned = false; };
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
 struct page_directory_t {};
 struct process
@@ -81,12 +82,6 @@ static void xnet_process_release(pcb_t) { assert(!locks); }
 static void xnet_thread_release(tcb_t) { assert(!locks); }
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
-static void scheduler_yield();
-static fd_file_handle *fd_dup(fd_file_handle *source);
-static lock_queue *queue_init();
-static void queue_destroy(lock_queue *queue);
-constexpr int file_socket = 0x10, file_pipe = 0x100, file_dir = 0x8;
-constexpr int file_stream = 0x20, file_ptmx = 0x800, file_pts = 0x1000;
 struct PROCESSOR_INFO { tcb_t current_task = nullptr; };
 static PROCESSOR_INFO cpu;
 [[maybe_unused]] static size_t get_cpu_num() { return 1; }
@@ -133,32 +128,41 @@ static int vfs_close(vfs_node_t node)
 }
 static lock_queue processes;
 lock_queue *pcb_group_queue = &processes;
+static fd_file_handle *fd_dup(fd_file_handle *source);
+static std::atomic<bool> pause_duplicate{false}, duplicate_entered{false}, duplicate_continue{false};
+static lock_queue *queue_init()
+{
+    void *memory = checked_malloc(sizeof(lock_queue));
+    if (!memory) return nullptr;
+    auto *queue = new (memory) lock_queue;
+    queue->owned = true;
+    return queue;
+}
+static void queue_destroy(lock_queue *queue);
+static void scheduler_yield() { assert(!locks); std::this_thread::yield(); }
 #define malloc checked_malloc
-#define calloc checked_calloc
 #define free checked_free
-#include "position_api.inc"
-#include "position_production.inc"
 #include "fd_api.inc"
 #include "fd_production.inc"
 #undef malloc
-#undef calloc
 #undef free
 static fd_file_handle *handle(unsigned id, uint32_t kind = 0)
 {
     auto *result = static_cast<fd_file_handle *>(checked_malloc(sizeof(fd_file_handle)));
     assert(result); *result = {new vfs_node{id, 1, kind},0,0,O_RDWR}; return result;
 }
-static void (*duplicate_hook)();
 static fd_file_handle *fd_dup(fd_file_handle *source)
 {
-    if (duplicate_hook) { auto hook = duplicate_hook; duplicate_hook = nullptr; hook(); }
-    auto *copy=static_cast<fd_file_handle *>(checked_malloc(sizeof(fd_file_handle)));
-    if(copy)
+    assert(!locks);
+    if (pause_duplicate.exchange(false))
     {
-        *copy=*source;
-        if(fd_position_share(source,copy)){checked_free(copy);return nullptr;}
-        ++copy->node->refs;
+        duplicate_entered = true;
+        while (!duplicate_continue.load()) std::this_thread::yield();
     }
+    auto *copy=static_cast<fd_file_handle *>(checked_malloc(sizeof(fd_file_handle)));
+    if (!copy) return nullptr;
+    *copy=*source;++copy->node->refs;
+    if (fd_share_description(source, copy)) { fd_retire_handle(copy); return nullptr; }
     return copy;
 }
 static lock_queue table;
@@ -178,21 +182,13 @@ static void collect_quiesced_process(pcb_t process)
     if(actual_collection){assert(detach_process_child(process));delete process;}
 }
 static void ext4fs_quiescent_exit() { assert(!locks); }
+[[maybe_unused]] static void ntfsfs_quiescent_exit() { assert(!locks); }
 static void fatfs_quiescent_exit() { assert(!locks); }
-static std::vector<lock_queue *> owned_queues;
-static lock_queue *queue_init()
-{
-    assert(!locks);
-    auto *queue = new lock_queue;
-    owned_queues.push_back(queue);
-    return queue;
-}
 static void queue_destroy(lock_queue *queue)
 {
     assert(!locks && !queue->head);
     queue->size = 0;
-    for (auto it = owned_queues.begin(); it != owned_queues.end(); ++it)
-        if (*it == queue) { owned_queues.erase(it); delete queue; break; }
+    if (queue->owned) { queue->~lock_queue(); checked_free(queue); }
 }
 #define free checked_free
 #include "fd_cleanup.inc"
@@ -249,7 +245,6 @@ static bool copy_to_user_pagedir(void *,void *out,const void *in,size_t bytes)
     if(copy_fault)return false;memcpy(out,in,bytes);return true;
 }
 static void vfs_update(vfs_node_t) { assert(!locks); }
-static void scheduler_yield() { std::this_thread::yield(); }
 static bool close_in_io, close_both_in_io;
 static std::vector<unsigned> observed;
 static void observe(fd_file_handle *value)
@@ -275,8 +270,10 @@ static int64_t read_to_user_buffer(fd_file_handle *value,void *out,size_t bytes,
     observe(value); if (bytes) memset(out,value->node->id,bytes); if (advance) value->offset += bytes; return int64_t(bytes);
 }
 static int64_t pipe_read_to_user_buffer(fd_file_handle *value,void *out,size_t bytes) { return read_to_user_buffer(value,out,bytes,false,0,true); }
-static int64_t write_from_user_buffer(fd_file_handle *value,const void *,size_t bytes,bool)
-{ observe(value);value->offset+=bytes;return int64_t(bytes); }
+static int64_t write_from_user_buffer(fd_file_handle *value,const void *,size_t bytes,bool,
+                                      size_t = 0, bool positioned = false)
+{ observe(value);if (!positioned) value->offset+=bytes;return int64_t(bytes); }
+static int socket_apply_flags(vfs_node_t, uint64_t) { return 0; }
 static void observe_node(vfs_node_t node)
 {
     // A temporary fake handle only routes the simulated concurrent close.
@@ -285,8 +282,14 @@ static void observe_node(vfs_node_t node)
 static int vfs_resize(vfs_node_t node,uint64_t size) { observe_node(node);node->size=size;return 0; }
 static size_t vfs_read(vfs_node_t node,void *out,size_t,size_t bytes)
 { observe_node(node);memset(out,node->id,bytes);return bytes; }
+static int writes_before_error = -1;
 static size_t vfs_write(vfs_node_t node,void *,size_t,size_t bytes)
-{ observe_node(node);return bytes; }
+{
+    observe_node(node);
+    if (writes_before_error == 0) { last_error = EIO; return size_t(VFS_STATUS_FAILED); }
+    if (writes_before_error > 0) --writes_before_error;
+    return bytes;
+}
 static bool ext4fs_owns_node(vfs_node_t) { return true; }
 static int ext4fs_sync(vfs_node_t node) { observe_node(node);return 0; }
 static uint64_t fill_stat_from_node(vfs_node_t node,struct stat *out) { observe_node(node); memset(out,0,sizeof(*out));return 0; }
@@ -583,94 +586,164 @@ static void terminal_stderr_does_not_wait_for_serial()
     drain();
     assert(closes[1500] == 1 && closes[1501] == 1);
 }
-static void shared_positions_and_positional_io()
+static void shared_positions_and_flags()
 {
-    uint8_t bytes[8] = {};
-    assert(fd_install_handle(&process_state, handle(1600), 7, true) == 7);
-    assert(sys_write(7, bytes, 3) == 3 && sys_dup2(7, 8) == 8);
-    assert(sys_write(8, bytes, 4) == 4 && sys_lseek(7, 0, SEEK_CUR) == 7);
-    assert(sys_pwrite(8, bytes, 2, 35) == 2 && sys_lseek(7, 0, SEEK_CUR) == 7);
-    assert(sys_pread(8, bytes, 2, 35) == 2 && sys_lseek(7, 0, SEEK_CUR) == 7);
-    assert(sys_lseek(8, 2, SEEK_SET) == 2 && sys_lseek(7, 0, SEEK_CUR) == 2);
-    task writer{&process_state};
-    std::thread first([&] { current = &owner; for (unsigned i = 0; i < 500; ++i) assert(sys_write(7, bytes, 1) == 1); });
-    std::thread second([&] { current = &writer; for (unsigned i = 0; i < 500; ++i) assert(sys_write(8, bytes, 1) == 1); });
-    first.join(); second.join();
-    assert(sys_lseek(7, 0, SEEK_CUR) == 1002 && sys_lseek(8, 0, SEEK_CUR) == 1002);
-    assert(!sys_close(7));
-    assert(sys_write(8, bytes, 3) == 3 && sys_lseek(8, 0, SEEK_CUR) == 1005);
+    static_assert(sizeof(fd_file_handle) == 32 && offsetof(fd_file_handle, flags) == 24, "FD ABI changed");
+    auto *original = handle(3000);
+    assert(fd_install_handle(&process_state, original, 7, true) == 7);
+    uint8_t bytes[8]{};
+    assert(sys_write(7, bytes, 2) == 2);
+    assert(sys_dup2(7, 8) == 8 && sys_dup3(7, 9, O_CLOEXEC) == 9);
+    assert(sys_fcntl(7, F_DUPFD, 12) == 12 && sys_fcntl(7, F_DUPFD_CLOEXEC, 13) == 13);
+    assert(sys_write(8, bytes, 3) == 3 && sys_lseek(7, 0, SEEK_CUR) == 5);
+    assert(sys_lseek(9, 1, SEEK_SET) == 1 && sys_lseek(12, 0, SEEK_CUR) == 1);
+    assert(sys_read(13, bytes, 2) == 2 && sys_lseek(8, 0, SEEK_CUR) == 3);
+    iovec vectors[] = {{bytes, 2}, {bytes + 2, 2}};
+    assert(sys_writev(12, vectors, 2) == 4 && sys_lseek(7, 0, SEEK_CUR) == 7);
+    assert(sys_pread(8, bytes, 2, 30) == 2 && sys_pwrite(9, bytes, 2, 40) == 2);
+    assert(sys_lseek(13, 0, SEEK_CUR) == 7);
+    assert(!sys_fcntl(8, F_SETFL, O_NONBLOCK));
+    assert((sys_fcntl(7, F_GETFL, 0) & (O_NONBLOCK | O_CLOEXEC)) == O_NONBLOCK);
+    assert(sys_fcntl(9, F_GETFD, 0) == FD_CLOEXEC && sys_fcntl(7, F_GETFD, 0) == 0);
+    assert(!sys_fcntl(8, F_SETFD, FD_CLOEXEC) && sys_fcntl(7, F_GETFD, 0) == 0);
+    auto *independent = static_cast<fd_file_handle *>(checked_malloc(sizeof(fd_file_handle)));
+    *independent = {original->node, 0, 15, O_RDWR};
+    ++independent->node->refs;
+    assert(fd_install_handle(&process_state, independent, 15, true) == 15);
+    assert(sys_lseek(15, 0, SEEK_CUR) == 0 && !(sys_fcntl(15, F_GETFL, 0) & O_NONBLOCK));
+    assert(!sys_close(7) && sys_write(8, bytes, 1) == 1 && sys_lseek(9, 0, SEEK_CUR) == 8);
     drain();
 }
 
-static void fork_snapshot_offsets_close_reuse_and_oom()
+static void fork_table_snapshot_and_oom()
 {
-    assert(fd_install_handle(&process_state, handle(1610), 7, true) == 7);
-    assert(fd_install_handle(&process_state, handle(1611), 19, true) == 19);
-    assert(sys_lseek(7, 10, SEEK_SET) == 10 && sys_lseek(19, 20, SEEK_SET) == 20);
-    fd_mark_cloexec(&process_state, 7, 7);
-    int baseline = allocations;
-    for (int failure = 0; failure < 14; ++failure)
+    assert(fd_install_handle(&process_state, handle(3010), 7, true) == 7);
+    assert(sys_dup2(7, 12) == 12);
+    assert(fd_install_handle(&process_state, handle(3011), 15, true) == 15);
+    assert(sys_fcntl(15, F_GETFL, 0) == O_RDWR);
+    assert(!sys_fcntl(12, F_SETFD, FD_CLOEXEC));
+    bool copied = false;
+    for (int fail = 0; fail < 64 && !copied; ++fail)
     {
-        allocation_fail = failure;
-        lock_queue *copy = fd_clone_process_table(&process_state);
+        int before = allocations.load();
+        lock_queue *copy = nullptr;
+        allocation_fail = fail;
+        int error = fd_clone_file_table(&process_state, &copy);
         allocation_fail = -1;
-        if (copy)
+        if (error) assert(error == -ENOMEM && !copy);
+        else
         {
-            assert(copy->size == 2 && copy->head->index == 7 && copy->tail->index == 19);
-            while (auto *value = fd_detach_first(copy)) fd_retire_handle(value);
-            queue_destroy(copy);
+            copied = true;
+            process child{copy}; task child_task{&child};
+            current = &child_task;
+            uint8_t byte = 'x';
+            assert(sys_write(7, &byte, 1) == 1);
+            assert(sys_fcntl(12, F_GETFD, 0) == FD_CLOEXEC);
+            assert(!sys_fcntl(12, F_SETFD, 0));
+            assert(!sys_fcntl(7, F_SETFL, O_NONBLOCK));
+            current = &owner;
+            assert(sys_lseek(7, 0, SEEK_CUR) == 1 && sys_lseek(12, 0, SEEK_CUR) == 1);
+            assert(sys_fcntl(12, F_GETFD, 0) == FD_CLOEXEC);
+            assert(sys_fcntl(7, F_GETFL, 0) & O_NONBLOCK);
+            assert(sys_lseek(15, 0, SEEK_CUR) == 0);
+            fd_discard_file_table(copy);
         }
-        assert(allocations == baseline && owned_queues.empty());
+        assert(allocations == before);
     }
-    duplicate_hook = [] {
-        assert(!locks);
-        assert(!fd_retire_handle(fd_detach_descriptor(&process_state, 7)));
-        assert(fd_install_handle(&process_state, handle(1612), 7, true) == 7);
-    };
-    lock_queue *copy = fd_clone_process_table(&process_state);
-    assert(copy && copy->size == 2);
-    process child{copy};
-    {
-        FdOperation pin;
-        assert(!pin.acquire_process(&child, 7) && pin.get()->node->id == 1610 && (pin.get()->flags & O_CLOEXEC));
-    }
-    task child_task{&child};
-    current = &child_task;
-    uint8_t bytes[4] = {};
-    assert(sys_write(19, bytes, 4) == 4);
-    current = &owner;
-    assert(sys_lseek(19, 0, SEEK_CUR) == 24 && sys_lseek(7, 0, SEEK_CUR) == 0);
-    while (auto *value = fd_detach_first(copy)) fd_retire_handle(value);
-    queue_destroy(copy);
+    assert(copied);
     drain();
 }
 
-static void abandoned_position_owner_is_cleared_before_free()
+static void concurrent_positions_and_pairs()
 {
-    assert(fd_install_handle(&process_state, handle(1620), 7, true) == 7 && sys_dup2(7, 8) == 8);
-    auto *dead = new task{&process_state};
-    current = dead;
-    int error;
-    auto *ticket = fd_operation_acquire(7, error);
-    assert(ticket && !error);
-    auto *value = fd_operation_handle(ticket);
-    void *stack = checked_malloc(sizeof(FdPositionScope));
-    auto *scope = new (stack) FdPositionScope(value);
-    assert(!scope->error());
-    value->offset = 42;
-    assert(!fd_retire_handle(fd_detach_descriptor(&process_state, 7)));
-    dead->status = DEATH; cpu.current_task = dead;
-    assert(!fd_operation_thread_exit(dead));
-    cpu.current_task = nullptr;
-    assert(fd_operation_thread_exit(dead));
-    delete dead;
-    // A killed kernel stack never unwinds its RAII objects.
-    checked_free(stack);
-    current = &owner;
-    assert(sys_lseek(8, 0, SEEK_CUR) == 42);
-    uint8_t byte = 0;
-    assert(sys_write(8, &byte, 1) == 1 && sys_lseek(8, 0, SEEK_CUR) == 43);
+    assert(fd_install_handle(&process_state, handle(3020), 7, true) == 7);
+    assert(sys_dup2(7, 8) == 8);
+    observed.clear();
+    std::vector<std::thread> workers;
+    for (unsigned worker = 0; worker < 4; ++worker)
+        workers.emplace_back([worker] {
+            task local{&process_state}; current = &local;
+            uint8_t byte = 'x';
+            for (unsigned index = 0; index < 200; ++index) assert(sys_write(7 + worker % 2, &byte, 1) == 1);
+        });
+    for (auto &worker : workers) worker.join();
+    assert(sys_lseek(7, 0, SEEK_CUR) == 800 && sys_lseek(8, 0, SEEK_CUR) == 800);
+    assert(sys_lseek(7, 1, SEEK_SET) == 1);
+    uint64_t input = 40, output = 60;
+    assert(sys_copy_file_range(7, &input, 8, nullptr, 3, 0) == 3 && input == 43);
+    assert(sys_lseek(7, 0, SEEK_CUR) == 4);
+    assert(sys_copy_file_range(7, nullptr, 8, &output, 3, 0) == 3 && output == 63);
+    assert(sys_lseek(8, 0, SEEK_CUR) == 7);
+    assert(fd_install_handle(&process_state, handle(3021), 9, true) == 9);
+    { FdOperation pin; assert(!pin.acquire(7)); pin.get()->node->size = 8192; }
+    { FdOperation pin; assert(!pin.acquire(9)); pin.get()->node->size = 8192; }
+    workers.clear();
+    for (unsigned worker = 0; worker < 2; ++worker)
+        workers.emplace_back([worker] {
+            task local{&process_state}; current = &local;
+            for (unsigned index = 0; index < 100; ++index)
+                assert(sys_copy_file_range(worker ? 9 : 7, nullptr, worker ? 7 : 9, nullptr, 1, 0) == 1);
+        });
+    for (auto &worker : workers) worker.join();
+    assert(sys_lseek(7, 0, SEEK_CUR) == 207 && sys_lseek(9, 0, SEEK_CUR) == 200);
+    assert(sys_lseek(7, 0, SEEK_SET) == 0 && sys_lseek(9, 0, SEEK_SET) == 0);
+    writes_before_error = 1;
+    assert(sys_copy_file_range(7, nullptr, 9, nullptr, 6000, 0) == SENDFILE_BUF_SIZE);
+    writes_before_error = -1;
+    assert(sys_lseek(7, 0, SEEK_CUR) == SENDFILE_BUF_SIZE);
+    assert(sys_lseek(9, 0, SEEK_CUR) == SENDFILE_BUF_SIZE);
     drain();
+}
+
+static void fork_snapshot_survives_close_and_reuse()
+{
+    assert(fd_install_handle(&process_state, handle(3040), 7, true) == 7 && sys_dup2(7, 8) == 8);
+    lock_queue *copy = nullptr;
+    duplicate_entered = false; duplicate_continue = false; pause_duplicate = true;
+    std::thread forker([&] {
+        task local{&process_state}; current = &local;
+        assert(!fd_clone_file_table(&process_state, &copy));
+    });
+    while (!duplicate_entered.load()) std::this_thread::yield();
+    assert(!sys_close(7) && fd_install_handle(&process_state, handle(3041), 7, true) == 7);
+    duplicate_continue = true;
+    forker.join();
+    process child{copy}; task child_task{&child}; current = &child_task;
+    { FdOperation pin; assert(!pin.acquire(7) && pin.get()->node->id == 3040); }
+    uint8_t byte = 'x'; assert(sys_write(7, &byte, 1) == 1);
+    current = &owner;
+    assert(sys_lseek(8, 0, SEEK_CUR) == 1 && sys_lseek(7, 0, SEEK_CUR) == 0);
+    fd_discard_file_table(copy);
+    drain();
+}
+
+static void abandoned_position_owner()
+{
+    assert(fd_install_handle(&process_state, handle(3030), 7, true) == 7 && sys_dup2(7, 8) == 8);
+    int error;
+    FdOperationRecord *record = fd_operation_acquire(7, error);
+    assert(record && !error && !fd_position_begin(record, nullptr, true, true));
+    fd_operation_handle(record)->offset = 99;
+    owner.status = DEATH; cpu.current_task = &owner;
+    assert(!fd_operation_thread_exit(&owner));
+    cpu.current_task = nullptr;
+    assert(fd_operation_thread_exit(&owner));
+    owner.status = RUNNING;
+    assert(int64_t(sys_lseek(8, 0, SEEK_CUR)) == -EIO);
+    drain();
+    assert(fd_install_handle(&process_state, handle(3031), 7, true) == 7);
+    assert(fd_install_handle(&process_state, handle(3032), 8, true) == 8);
+    FdOperationRecord *first = fd_operation_acquire(7, error);
+    FdOperationRecord *second = fd_operation_acquire(8, error);
+    assert(first && second && !error && !fd_position_begin(first, second, true, true));
+    assert(!fd_retire_handle(fd_detach_descriptor(&process_state, 7)));
+    assert(!fd_retire_handle(fd_detach_descriptor(&process_state, 8)));
+    // Cleanup can reach the second ticket first. Its description must remain
+    // alive through the first ticket's pair lease, without reading a freed FD.
+    fd_operation_release(second);
+    owner.status = DEATH;
+    assert(fd_operation_thread_exit(&owner));
+    owner.status = RUNNING;
 }
 
 int main()
@@ -683,8 +756,7 @@ int main()
     exclusive_waiters_and_abandoned_claims();collection_reparents_existing_nodes();
     two_file_operations_keep_both_original_handles();
     terminal_stderr_does_not_wait_for_serial();
-    shared_positions_and_positional_io();
-    fork_snapshot_offsets_close_reuse_and_oom();
-    abandoned_position_owner_is_cleared_before_free();
+    shared_positions_and_flags();fork_table_snapshot_and_oom();concurrent_positions_and_pairs();
+    fork_snapshot_survives_close_and_reuse();abandoned_position_owner();
     assert(!allocations && !locks);puts("FD operation lifetimes: IO close/reuse, vector identity, endpoint accounting, OOM and quiescent task cleanup passed");
 }

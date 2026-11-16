@@ -25,6 +25,9 @@ class MessageQueueTests(unittest.TestCase):
         pipe = (ROOT / 'OpenXJ380/driver/fs/vfs/pipefs.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-message-queue-') as directory:
             work = Path(directory)
+            types = (ROOT / 'OpenXJ380/include/fs/vfs/vfs.h').read_text()
+            start = types.index('enum {\n    file_none')
+            (work / 'vfs_types.inc').write_text(types[start:types.index('};', start) + 2])
             (work / 'fd_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
             (work / 'fd.inc').write_text(strip((ROOT / 'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
             (work / 'pipe_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/pipe.h').read_text()))
@@ -71,7 +74,8 @@ static bool message_window_channel_valid(Task *t)
 static int sys_pipe2(int *fd, int flags, int, int, int, int, void *)
 { assert(flags == O_CLOEXEC); fd[0] = 7; fd[1] = 8; return 0; }
 static void sys_close(int, int, int, int, int, int, void *) { ++closes; }
-static void write_serial_string(const char *) {}
+[[maybe_unused]] static bool try_write_serial_fmt(const char *, ...) { return true; }
+[[maybe_unused]] static void write_serial_string(const char *) {}
 constexpr int XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS = 4096, XPSR_OFFEST = 10;
 static size_t create_message_thread(void *, const char *, void *group, char *cwd, uint64_t fd)
 {

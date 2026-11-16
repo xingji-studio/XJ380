@@ -19,7 +19,8 @@ class FdLifetimeTests(unittest.TestCase):
                 end += 1
             return source[start:end]
         markers = ['sys_(close,', 'sys_(close_range,', 'static int duplicate_descriptor(',
-                   'sys_(dup2,', 'sys_(dup3,', 'sys_(dup,', 'static bool wait4_pid_matches(',
+                   'sys_(dup2,', 'sys_(dup3,', 'sys_(dup,', 'static int fd_dup_from(', 'sys_(fcntl,',
+                   'static bool wait4_pid_matches(',
                    'static bool wait4_has_child(', 'static pcb_t wait4_find_zombie_child(',
                    'static uint64_t wait4_reap_child(', 'sys_(write,', 'static uint64_t read_from_handle(', 'sys_(read,', 'sys_(writev,',
                    'sys_(readv,', 'sys_(fstat,', 'sys_(pread,', 'sys_(pwrite,', 'sys_(ftruncate,', 'sys_(fsync,', 'sys_(pipe2,', 'static bool add_u64_i64(',
@@ -28,9 +29,10 @@ class FdLifetimeTests(unittest.TestCase):
         strip = lambda code: '\n'.join(line for line in code.splitlines() if not line.startswith('#include'))
         with tempfile.TemporaryDirectory(prefix='xj380-fd-lifetime-') as directory:
             work = Path(directory)
+            types = (ROOT/'OpenXJ380/include/fs/vfs/vfs.h').read_text()
+            start = types.index('enum {\n    file_none')
+            (work/'fd_types.inc').write_text(types[start:types.index('};', start)+2])
             (work/'fd_api.inc').write_text(strip((ROOT/'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
-            (work/'position_api.inc').write_text(strip((ROOT/'OpenXJ380/include/syscall/fd_position.h').read_text()))
-            (work/'position_production.inc').write_text(strip((ROOT/'OpenXJ380/kernel/syscall/fd_position.cpp').read_text()))
             (work/'fd_production.inc').write_text(strip((ROOT/'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
             (work/'fd_handlers.inc').write_text('\n'.join(function(marker) for marker in markers))
             source = (ROOT / 'OpenXJ380/kernel/task/pcb.cpp').read_text()

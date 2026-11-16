@@ -18,6 +18,7 @@ import time
 import uuid
 
 from run_busyterm_qemu import TerminalVM, partition, read_result
+from run_browser_qemu import read_ppm
 from run_native_ext4_qemu import ROOT
 
 sys.path.insert(0, str(ROOT))
@@ -84,7 +85,7 @@ def request(port, path, token):
         connection.close()
 
 
-def boot(image, folder, run_id, cpus, timeout, gui):
+def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
     folder.mkdir()
     vm = TerminalVM(folder)
     with socket.socket() as reservation:
@@ -109,7 +110,20 @@ def boot(image, folder, run_id, cpus, timeout, gui):
             if "Root Dir Open Success." not in vm.serial():
                 vm.key("ret")
             vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
-            time.sleep(3)
+            next_login_check = 0.0
+            def login_ready():
+                nonlocal next_login_check
+                if time.monotonic() < next_login_check:
+                    return False
+                next_login_check = time.monotonic() + 2
+                width, height, pixels = read_ppm(vm.screenshot("login-ready"))
+                if (width, height) != (1280, 768):
+                    return False
+                # Wait for the real password control to be drawn. Process
+                # publication can precede window creation on a busy TCG guest.
+                return all(min(pixels[(182 * width + x) * 3:(182 * width + x) * 3 + 3]) > 220
+                           for x in (155, 380))
+            vm.wait(login_ready, 120, "login-password-control")
             vm.click(210, 180)
             time.sleep(2)
             for character in "node123":
@@ -120,6 +134,8 @@ def boot(image, folder, run_id, cpus, timeout, gui):
             time.sleep(3)
             vm.click(1175, 287, double=True)
             vm.wait_shell("busyterm: bash ready", 1, False)
+            if service_probe:
+                service_probe(vm, disk, port, run_id, timeout)
             done = f"NODE_DONE {run_id}\n".encode()
             ready = f"NODE_HTTP_READY {run_id}\n".encode()
             vm.wait(lambda: disk.find(ready) >= 0 or disk.find(done) >= 0, timeout, "node-script-and-http-start")
@@ -156,8 +172,11 @@ def boot(image, folder, run_id, cpus, timeout, gui):
                 diagnostic = ""
                 for cpu in range(cpus):
                     diagnostic += vm.monitor("cpu " + str(cpu))
-                    diagnostic += vm.monitor("info registers")
-                    diagnostic += vm.monitor("x/64gx $rsp")
+                    registers = vm.monitor("info registers")
+                    diagnostic += registers
+                    stack = re.search(r"RSP=([0-9a-fA-F]+)", registers)
+                    if stack:
+                        diagnostic += vm.monitor("x/64gx 0x" + stack[1])
                 (folder / "failure-stacks.log").write_text(diagnostic)
             raise
         finally:

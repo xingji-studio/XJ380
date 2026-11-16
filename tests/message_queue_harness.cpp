@@ -29,7 +29,8 @@ static void *checked_calloc(size_t count, size_t size)
 { void *result = checked_malloc(count * size); if (result) std::memset(result, 0, count * size); return result; }
 static void checked_free(void *value)
 { assert(!locks); if (value) --allocations; std::free(value); }
-struct vfs_node { unsigned type; void *handle; uint64_t inode, dev; };
+#include "vfs_types.inc"
+struct vfs_node { unsigned type; void *handle; uint64_t inode, dev; uint64_t size = uint64_t(-1); };
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
@@ -67,12 +68,10 @@ static tcb_t referenced;
 static bool scheduler_task_referenced(tcb_t task) { return task == referenced; }
 // Message channels are pipes; they never acquire a seekable-file position or
 // clone a process FD table. The FD harness executes those production paths.
-static void fd_position_forget(fd_file_handle *) {}
-static void fd_position_abandon(tcb_t) {}
 static lock_queue *queue_init() { assert(false); return nullptr; }
 static void queue_destroy(lock_queue *) { assert(false); }
 static fd_file_handle *fd_dup(fd_file_handle *) { assert(false); return nullptr; }
-static constexpr unsigned TASK_IDLE_LEVEL = 0, file_pipe = 256;
+static constexpr unsigned TASK_IDLE_LEVEL = 0;
 static void scheduler_sleep_ns(uint64_t) { assert(!locks); std::this_thread::yield(); }
 static void (*yield_action)();
 static void scheduler_yield()
@@ -91,8 +90,9 @@ static int vfs_close(vfs_node_t);
 using MsgPrcor = void (*)(uint64_t, uint64_t, uint64_t);
 struct MessageInfoFormat { MsgPrcor WinMpf; uint64_t msg_type, lData, hData; };
 static unsigned diagnostics;
-static void write_serial_string(const char *) { assert(!locks); ++diagnostics; }
-static void write_serial_fmt(const char *, ...) { assert(!locks); ++diagnostics; }
+[[maybe_unused]] static bool try_write_serial_fmt(const char *, ...) { assert(!locks); ++diagnostics; return true; }
+[[maybe_unused]] static void write_serial_string(const char *) { assert(!locks); ++diagnostics; }
+[[maybe_unused]] static void write_serial_fmt(const char *, ...) { assert(!locks); ++diagnostics; }
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define malloc checked_malloc
 #define calloc checked_calloc

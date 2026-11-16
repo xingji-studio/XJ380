@@ -19,7 +19,7 @@ PACKAGES = {
 }
 
 
-def prepare(stage, token, reuse, proxy_url=None):
+def prepare(stage, token, reuse, proxy_url=None, before_http=""):
     home = '/users/runtimeprobe'
     proxy = (f'    export HTTPS_PROXY={shlex.quote(proxy_url)} HTTP_PROXY={shlex.quote(proxy_url)}\n'
              if proxy_url else '')
@@ -42,7 +42,7 @@ def prepare(stage, token, reuse, proxy_url=None):
         f'    printf \'%s\\n\' $? > {home}/npm-run.status\n'
         f'    cd {home}\n'
     )
-    node.prepare(stage, token, reuse, before_http=script)
+    node.prepare(stage, token, reuse, before_http=script + before_http)
     guest_home = stage / 'users/runtimeprobe'
     assert not (guest_home / 'npm-cache').exists(), 'network test requires an empty cache'
     project = guest_home / 'npm-project'
