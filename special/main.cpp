@@ -1,4 +1,5 @@
 #include <net/xnet_provider.h>
+#include <wsod_product.h>
 #include <input_method.h>
 #include "../OpenXJ380/kernel/build_settings.h"
 #include "../kernel/build_config.h"
@@ -1054,6 +1055,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     if (!serial_runtime_start()) write_serial_string("Serial TX worker initialization failed.\n");
     boot_debug::returned(fbc, BootStep::SerialRuntime);
     write_serial_string("Process Reaper is ready\n");
+    if (!xj380_wsod_start()) write_serial_string("WSOD preparation worker failed\n");
 
     // 运行时工作线程初始化完成
     rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 7,

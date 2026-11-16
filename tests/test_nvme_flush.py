@@ -18,7 +18,7 @@ class NvmeFlushTests(unittest.TestCase):
             (work / "nvme").mkdir()
             (work / "efi").mkdir()
             (work / "pci").mkdir()
-            for header in ("block_source.h", "block_access.h", "efi/installer_handoff.h"):
+            for header in ("block_source.h", "block_access.h", "wsod_storage.h", "efi/installer_handoff.h"):
                 (work / header).write_bytes((ROOT / "OpenXJ380/include" / header).read_bytes())
             (work / "pci/pci.h").write_text("""#pragma once
 #include <cstdint>
@@ -73,6 +73,7 @@ char drive_name[32];
 };
 #define DEVICE_BLOCK 1
 int regist_durable_block_device(void *,device_t);
+device_t *get_device(size_t);
 static inline void empty() {}
 """)
             (work / "ioctl.h").write_text("#pragma once\n#define IOBLKSYNC 100\n")

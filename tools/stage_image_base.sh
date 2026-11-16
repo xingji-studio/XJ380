@@ -40,6 +40,7 @@ stage_base_dirs()
         "$root/sbin" \
         "$root/sys" \
         "$root/system/config" \
+        "$root/system/wsod" \
         "$root/system/resources/font" \
         "$root/system/resources/foxland" \
         "$root/system/resources/icon" \

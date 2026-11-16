@@ -31,7 +31,8 @@
     "kernel/clipboard.cpp",
     "kernel/screen_capture_notice.cpp",
     "kernel/settings_change_notice.cpp",
-    "kernel/audio/audio.cpp"
+    "kernel/audio/audio.cpp",
+    "kernel/wsod/wsod.cpp"
   ],
   "product_sources": [
     "driver/fbdev.cpp",

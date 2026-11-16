@@ -492,6 +492,7 @@ def installer_root_stage() -> None:
         "config",
         "config/network",
         "config/xingji-pinyin/users",
+        "system/wsod",
         "system/resources/font",
         "system/resources/theme/skyglass",
         "system/resources/icon",
