@@ -159,6 +159,20 @@ class DiskImageTests(unittest.TestCase):
                                   "::/config/README.md", str(self.work / "must-not-exist")], capture_output=True)
         self.assertNotEqual(missing.returncode, 0)
 
+    def test_large_automatic_root_preserves_complete_ext4_geometry(self):
+        # The formatter trims a one-MiB tail at 769 MiB. Exercise its actual
+        # superblock geometry without writing a large payload into the image.
+        usage = images.StagedUsage()
+        usage.content_bytes = (769 * images.MIB * 5) // 6
+        usage.inodes = 1
+        usage.allocations = [usage.content_bytes]
+        partition = self.work / "jdk-sized-root.img"
+        identity = uuid.uuid4()
+        capacity, _ = images.prepare_partition(partition, usage, filesystem="ext4", size_mib=None,
+                                               filesystem_uuid=identity, sudo=[])
+        self.assertEqual(capacity % 128, 0)
+        images.verify_ext4(partition, identity, images.journal_size_mib(capacity))
+
     def test_verifier_rejects_stale_binding_after_both_kernel_copies_change(self):
         for name in verifier.ROOT_FILES:
             path = self.root / name

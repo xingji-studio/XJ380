@@ -1643,6 +1643,12 @@ def main() -> None:
     epf_rtld_targets = epf_rtld_module.emit(n, provider_base)
     kmod_targets = kmods(n)
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
+    # A deliberately Linux/glibc userspace DSO for the optional stock JDK.
+    # It is never linked into the freestanding kernel or XAPI applications.
+    n.rule("jdk17_compat", "mkdir -p $$(dirname $out) && $cc -shared -fPIC -O2 -Wall -Wextra -Werror "
+           "-Wl,-z,relro,-z,now -o $out $in", log_desc("CC", "$out"))
+    jdk_compat = Path("out/jdk17/libxj380jdk17.so")
+    n.build(jdk_compat, "jdk17_compat", "user/jdk17/compat.c")
 
     n.comment("EPF - explicit native companion outputs; normal all/image targets retain their ELF paths")
     epf_converter = Path(provider_base) / "tools/elf_to_epf.py"
@@ -1654,7 +1660,7 @@ def main() -> None:
 
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
     all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets + epf_rtld_targets +
-                kmod_targets + stardust_targets)
+                kmod_targets + stardust_targets + [jdk_compat])
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])
     phony(n, "stardustui.examples.copy", stardust_targets)
@@ -1664,6 +1670,8 @@ def main() -> None:
     terminal_runtime_inputs = [
         "tools/terminal_runtime.py", "tools/elf_runtime.py", "tools/terminal_runtime.lock.json",
         "resources/busyterm/bashrc", "resources/apps/busybox",
+        "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17",
+        "resources/jdk17/HelloWorld.java",
     ]
     n.comment("VDISK_FS is read at packaging time: ext4 root + FAT32 ESP by default; FAT32 selects all-FAT32.")
     # Image creation, QEMU launch, formatting, and graph reporting stay in the

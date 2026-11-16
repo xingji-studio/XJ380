@@ -40,6 +40,7 @@ bash-*
 Bf/usr/
 Bf/var/
 Bf/xbps-cache/
+Bf/jdk-cache/
 Bf/xbps-root/
 2.txt
 out.txt

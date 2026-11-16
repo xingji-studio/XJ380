@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Run the pinned Linux OpenJDK on the production desktop in an owned ext4 image."""
+import argparse
+import importlib.util
+import json
+import mmap
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import uuid
+
+from run_busyterm_qemu import TerminalVM, partition, read_result
+from run_native_ext4_qemu import ROOT, run
+
+sys.path.insert(0, str(ROOT))
+from tools import jdk_runtime, ninja_build as build
+from tools.build_guard import require_unlocked
+
+
+def prepare(stage, work):
+    build.stage_full_system(stage, include_linux_compat=False)
+    lock = jdk_runtime.load_lock()
+    jdk_runtime.stage(stage, jdk_runtime.cache_path(), lock)
+    jdk_runtime.validate(stage, lock)
+    home = stage / "users/runtimeprobe"
+    (home / "desktop").mkdir(parents=True)
+    shutil.copy2(ROOT / "out/busyterm.elf", home / "desktop/busyterm.elf")
+    (home / "desktop_icons.dat").write_bytes(
+        struct.pack("<III256si", 0x49434f4e, 1, 1, b"busyterm.elf", 62))
+    def account(name, kind, password):
+        return struct.pack("<64si7?5xQQi64s4x", name.encode(), kind, *([True] * 7), 0, 0, 0, password.encode())
+    (stage / "system/config/usereg.dat").write_bytes(
+        struct.pack("<i4x", 2) + account("Root", 0, "") + account("runtimeprobe", 2, "jdk123") + bytes(168 * 126))
+    (stage / "settings.json").write_text(json.dumps({"input_method": {"mode": "en"}}))
+    run_id = uuid.uuid4().hex
+    write_guest_script(home, run_id)
+    return run_id
+
+
+def write_guest_script(home, run_id):
+    options = "-XX:ErrorFile=/users/runtimeprobe/hs_err_pid%p.log"
+    (home / ".bashrc").write_text(
+        "if [ ! -f /users/runtimeprobe/.jdk-started ]; then\n"
+        "  : > /users/runtimeprobe/.jdk-started\n"
+        "export JAVA_HOME=/usr/lib/jvm/jdk-17\n"
+        "export PATH=$JAVA_HOME/bin:/usr/bin:/bin\n"
+        f"JDK_SMOKE_OPTIONS='{options}'\n"
+        "java17 $JDK_SMOKE_OPTIONS -version > /users/runtimeprobe/version.txt 2>&1\n"
+        "printf '%s\\n' $? > /users/runtimeprobe/version.status\n"
+        "java17 $JDK_SMOKE_OPTIONS -cp /apps/java HelloWorld > /users/runtimeprobe/hello.txt 2>&1\n"
+        "printf '%s\\n' $? > /users/runtimeprobe/hello.status\n"
+        f"printf 'JDK_%s %s\\n' DONE {run_id} > /users/runtimeprobe/done.txt\n"
+        "fi\n")
+
+
+def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
+    folder.mkdir(exist_ok=True)
+    for name in ("serial.log", "hmp.sock", "gdb.sock"):
+        (folder / name).unlink(missing_ok=True)
+    vm = TerminalVM(folder)
+    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", str(cpus),
+               "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
+               f"unix:{folder}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
+               "-gdb", f"unix:{folder}/gdb.sock,server=on,wait=off", "-nic", "none",
+               "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
+               "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
+    (folder / "command.json").write_text(json.dumps(command, indent=2) + "\n")
+    with image.open("rb") as backing, mmap.mmap(backing.fileno(), 0, access=mmap.ACCESS_READ) as disk, \
+            (folder / "qemu.log").open("wb") as output:
+        vm.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                      cwd=ROOT, env={**os.environ, "TMPDIR": str(folder)})
+        try:
+            vm.wait(lambda: "XJ380 Boot Manager" in vm.serial(), 60, "boot-menu")
+            if "Root Dir Open Success." not in vm.serial():
+                vm.key("ret")
+            vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
+            time.sleep(3)
+            vm.click(210, 180)
+            # Click delivery and user-window focus are asynchronous.
+            time.sleep(2)
+            vm.screenshot("password-focused")
+            # Allow each emulated PS/2 key and release to reach the GUI even
+            # when four TCG CPUs are competing with other host builds.
+            for character in "jdk123":
+                vm.key(character)
+                time.sleep(.8)
+            vm.screenshot("password-entered")
+            vm.key("ret")
+            vm.wait(lambda: "Process login exit" in vm.serial(), 90, "password-login")
+            time.sleep(3)
+            vm.click(1175, 287, double=True)
+            vm.wait_shell("busyterm: bash ready", 1, False)
+            next_permission = 0.0
+            def complete():
+                nonlocal next_permission
+                if time.monotonic() >= next_permission:
+                    vm.approve_permission()
+                    next_permission = time.monotonic() + 2
+                # The exact completion token does not occur in a staged file:
+                # Bash assembles it from separate printf arguments at runtime.
+                return disk.find(f"JDK_DONE {run_id}\n".encode()) >= 0
+            vm.wait(complete, timeout, "jdk-complete")
+            vm.screenshot("jdk-complete")
+            if gui_regression:
+                # A second unchanged terminal must still launch after both
+                # JVMs exit. Only the first session owns the result files.
+                vm.click(1175, 287, double=True)
+                vm.wait_shell("busyterm: bash ready", 2, False)
+                vm.screenshot("second-terminal")
+                vm.click(335, 10)
+                vm.wait(lambda: "Process Name: ctrlmenu" in vm.serial(), 40, "control-center")
+                time.sleep(2)
+                vm.click(110, 456)
+                time.sleep(1)
+                vm.screenshot("control-center-after-java")
+            vm.healthy()
+        except Exception:
+            if vm.process.poll() is None:
+                time.sleep(2)  # Drain asynchronous fault diagnostics before stopping QEMU.
+                vm.screenshot("jdk-failure")
+            raise
+        finally:
+            if vm.process.poll() is None:
+                vm.monitor("quit")
+                vm.process.wait(timeout=15)
+        assert vm.process.returncode == 0, "QEMU did not exit normally"
+
+
+def main():
+    require_unlocked(ROOT)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifact-dir", type=Path, required=True)
+    parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--gui-regression", action="store_true", help="launch another terminal and use Control Center")
+    parser.add_argument("--reuse-stage", action="store_true", help="rebuild the owned image from its existing stage")
+    args = parser.parse_args()
+    evidence = args.artifact_dir.resolve()
+    evidence.mkdir(parents=True, exist_ok=True)
+    stage, image = evidence / "stage", evidence / "jdk.img"
+    lock = jdk_runtime.load_lock()
+    result = {"status": "FAIL", "cpus": args.cpus, "jdk": lock["version"], "profile": "/usr/bin/java17",
+              "archive_sha256": lock["sha256"]}
+    try:
+        if args.reuse_stage:
+            shutil.copy2(ROOT / "out/kernel.krl", stage / "system/kernel.krl")
+            run_id = (evidence / "run-id").read_text().strip()
+            jdk_runtime.stage(stage, jdk_runtime.cache_path(), jdk_runtime.load_lock())
+            jdk_runtime.validate(stage, jdk_runtime.load_lock())
+            write_guest_script(stage / "users/runtimeprobe", run_id)
+        else:
+            run_id = prepare(stage, evidence)
+            (evidence / "run-id").write_text(run_id + "\n")
+        result["kernel_sha256"] = jdk_runtime.digest(stage / "system/kernel.krl")
+        result["compat_sha256"] = jdk_runtime.digest(stage / lock["home"] / "xj380/libxj380jdk17.so")
+        spec = importlib.util.spec_from_file_location("jdk_images", ROOT / "OpenXJ380/tools/make_disk_image.py")
+        images = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(images)
+        # A whole 128 MiB ext4 block-group boundary keeps host mke2fs from
+        # trimming a tiny final group. Leave ample room for the complete JDK.
+        images.build_image(stage, image, filesystem="ext4", size_mib=1090, esp_mib=64)
+        try:
+            boot(image, evidence / "boot", run_id, args.cpus, args.timeout, args.gui_regression)
+        finally:
+            root = evidence / "root.img"
+            partition(image, root)
+            subprocess.run(["debugfs", "-R", "rdump /users/runtimeprobe " + str(evidence), str(root)],
+                           check=True, capture_output=True)
+        result["version"] = read_result(root, "version.txt")
+        result["hello"] = read_result(root, "hello.txt")
+        result["version_status"] = read_result(root, "version.status")
+        result["hello_status"] = read_result(root, "hello.status")
+        assert result["version_status"] == result["hello_status"] == "0", result
+        assert 'openjdk version "17.' in result["version"], result
+        assert result["hello"] == "HelloWorld on XJ380", result
+        result["status"] = "PASS"
+        result["terminal_sessions"] = 2 if args.gui_regression else 1
+        result["control_center"] = args.gui_regression
+    except Exception as error:
+        result["error"] = str(error)
+        raise
+    finally:
+        (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+#!/usr/bin/bash
+# Explicit first-milestone profile. The vendor's JAVA_HOME/bin/java is intact.
+export JAVA_HOME=/usr/lib/jvm/jdk-17
+profile_library=$JAVA_HOME/xj380/libxj380jdk17.so
+export LD_PRELOAD=$profile_library${LD_PRELOAD:+:$LD_PRELOAD}
+exec "$JAVA_HOME/bin/java" \
+    -Xint -Xshare:off -Xms16m -Xmx128m \
+    -XX:+UseSerialGC -XX:-UsePerfData \
+    -XX:-UseCompressedOops -XX:-UseCompressedClassPointers \
+    -XX:-UseContainerSupport -Djava.awt.headless=true "$@"
