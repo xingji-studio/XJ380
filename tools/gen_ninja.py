@@ -1635,7 +1635,7 @@ def main() -> None:
     native_rtld_targets = rtld_module.emit(n, provider_base)
     native_rtld_targets += rtld_module.emit_debug_demo(n, dependencies=[Path("out/i18n/catalog.h")])
     native_rtld_targets += rtld_module.emit_xapi(
-        n, provider_base, product=True, extra_sources=("xi18n", "xlanguage", "xdropdown"),
+        n, provider_base, product=True, extra_sources=("xi18n", "xlanguage", "xdropdown", "xtext"),
         extra_dependencies=[Path("out/i18n/catalog.h")])
     epf_rtld_spec = importlib.util.spec_from_file_location("epf_rtld", ROOT / provider_base / "tools/epf_rtld.py")
     epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)

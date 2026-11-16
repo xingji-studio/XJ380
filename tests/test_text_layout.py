@@ -24,12 +24,17 @@ class TextLayoutTests(unittest.TestCase):
             stub("krlibc.h", "#pragma once\n#include <proto.hpp>\n")
             stub("cpu/lock.h", "#pragma once\n#include <mutex>\nusing spin_t=std::mutex;\n#define SPIN_INIT {}\ninline void spin_lock(spin_t*p){p->lock();}\ninline void spin_unlock(spin_t*p){p->unlock();}\n")
             stub("xtext.h", (ROOT / "include/xtext.h").read_text())
-            stub("ttf.h", "#pragma once\n#include <xtext.h>\nstruct SHEET_BUFFER{unsigned char r,g,b,a;};\nstruct SHEET{void*buffer;unsigned width,height;};\n")
+            stub("ttf_font.h", (ROOT / "include/ttf_font.h").read_text())
+            api = (ROOT / "include/ttf.h").read_text().split("// Reference bounds", 1)[1].split("// font/ttf/", 1)[0]
+            stub("ttf.h", "#pragma once\n#include <xtext.h>\n#include <ttf_font.h>\n"
+                 "struct SHEET_BUFFER{unsigned char r,g,b,a;};\n"
+                 "struct SHEET{void*buffer;unsigned width,height;};\n// Reference bounds" + api)
             binary = tmp / "text-layout"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer", "-I", str(tmp),
                             str(ROOT / "tests/text_layout_harness.cpp"), "-o", str(binary)], check=True)
             fonts = [ROOT / "font/ttf/XJ380F.ttf", ROOT / "font/ttf/XJ380C.ttf",
+                     ROOT / "font/ttf/XJ380L.ttf", ROOT / "font/ttf/XJ380B.ttf",
                      ROOT / "frameworks/StardustUI/fonts/xiaolai.ttf",
                      Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")]
             subprocess.run([str(binary), *map(str, filter(Path.exists, fonts))], check=True, timeout=120,

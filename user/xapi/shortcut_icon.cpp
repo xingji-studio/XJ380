@@ -56,6 +56,22 @@ struct ShortcutArrowPoint
     float x, y;
 };
 
+static constexpr ShortcutArrowPoint shortcut_arrow_tip         = {26.5f, 5.0f};
+static constexpr ShortcutArrowPoint shortcut_arrow_shaft_start = {7.5f, 15.8f};
+static constexpr ShortcutArrowPoint shortcut_arrow_axis        = {
+    (shortcut_arrow_tip.x - shortcut_arrow_shaft_start.x) / 3,
+    (shortcut_arrow_tip.y - shortcut_arrow_shaft_start.y) / 3,
+};
+static constexpr ShortcutArrowPoint shortcut_arrow_control = {shortcut_arrow_tip.x - shortcut_arrow_axis.x,
+                                                              shortcut_arrow_tip.y - shortcut_arrow_axis.y};
+// Derive the straight shaft and the head's bisector from one axis. The tail's
+// final control point uses that axis too, making the curved join smooth.
+static constexpr ShortcutArrowPoint shortcut_arrow_head[] = {
+    {shortcut_arrow_control.x + shortcut_arrow_axis.y, shortcut_arrow_control.y - shortcut_arrow_axis.x},
+    shortcut_arrow_tip,
+    {shortcut_arrow_control.x - shortcut_arrow_axis.y, shortcut_arrow_control.y + shortcut_arrow_axis.x},
+};
+
 static float shortcut_arrow_segment(ShortcutArrowPoint point, ShortcutArrowPoint from, ShortcutArrowPoint to)
 {
     float dx = to.x - from.x, dy = to.y - from.y;
@@ -70,36 +86,30 @@ static float shortcut_arrow_segment(ShortcutArrowPoint point, ShortcutArrowPoint
 static bool shortcut_arrow_contains(ShortcutArrowPoint point, const ShortcutArrowPoint *points, unsigned count,
                                     float radius, float padding)
 {
-    static const ShortcutArrowPoint head[] = {
-        {26.5f, 4.5f },
-        {26,    15.5f},
-        {15.5f, 5.5f }
-    };
-    bool positive = false, negative = false;
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        const ShortcutArrowPoint &from = head[i], &to = head[(i + 1) % 3];
-        float                     cross = (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x);
-        positive                        = positive || cross > 0;
-        negative                        = negative || cross < 0;
-        if (shortcut_arrow_segment(point, from, to) <= padding * padding) return true;
-    }
-    if (!positive || !negative) return true;
     float stroke = (radius + padding) * (radius + padding);
+    for (unsigned i = 1; i < 3; ++i)
+        if (shortcut_arrow_segment(point, shortcut_arrow_head[i - 1], shortcut_arrow_head[i]) <= stroke) return true;
     for (unsigned i = 1; i < count; ++i)
         if (shortcut_arrow_segment(point, points[i - 1], points[i]) <= stroke) return true;
     return false;
 }
 
-static void shortcut_make_badge(XCOLORA *pixels, uint32_t size)
+static void shortcut_make_badge(XCOLORA *pixels, uint32_t size, uint32_t design_size = 0)
 {
-    // A flowing, round-capped tail joins a filled northeast arrowhead. The
+    if (!design_size) design_size = size;
+    // A flowing, round-capped tail joins an open, right-angled arrowhead. The
     // white contour and soft shadow follow only this silhouette; the rest of
     // the badge stays transparent so it belongs to the underlying file icon.
     static const ShortcutArrowPoint curves[][4] = {
-        {{19, 23},      {16, 24.6f},    {10, 24.8f},   {8, 23.3f}   },
-        {{8, 23.3f},    {4.9f, 21.4f},  {5.3f, 17.7f}, {7.5f, 15.8f}},
-        {{7.5f, 15.8f}, {11.5f, 13.2f}, {18.5f, 9.7f}, {22.3f, 9.0f}},
+        {{19, 23},                   {16, 24.6f},                                                                      {10, 24.8f}, {8, 23.3f}        },
+        {{8, 23.3f},
+         {4.9f, 21.4f},
+         {shortcut_arrow_shaft_start.x - shortcut_arrow_axis.x * 0.4f,
+          shortcut_arrow_shaft_start.y - shortcut_arrow_axis.y * 0.4f},
+         shortcut_arrow_shaft_start                                                                                                                   },
+        {shortcut_arrow_shaft_start,
+         {shortcut_arrow_shaft_start.x + shortcut_arrow_axis.x, shortcut_arrow_shaft_start.y + shortcut_arrow_axis.y},
+         shortcut_arrow_control,                                                                                                    shortcut_arrow_tip},
     };
     ShortcutArrowPoint points[37];
     points[0]     = curves[0][0];
@@ -113,8 +123,12 @@ static void shortcut_make_badge(XCOLORA *pixels, uint32_t size)
                               u * u * u * p[0].y + 3 * u * u * t * p[1].y + 3 * u * t * t * p[2].y +
                                   t * t * t * p[3].y};
         }
-    float pixel = 32.0f / size, contour = 0.2f + pixel * 0.8f, radius = 1.55f;
-    if (radius < 20.0f / size) radius = 20.0f / size;
+    // Keep the contour, stroke and shadow proportional when reducing a badge.
+    float pixel = 32.0f / design_size, contour = 0.2f + pixel * 0.8f, radius = 1.55f;
+    if (radius < 20.0f / design_size) radius = 20.0f / design_size;
+    // Leave room for the rotated upper arm's white contour at list sizes.
+    float y_offset = radius + contour - shortcut_arrow_head[0].y;
+    if (y_offset < 0) y_offset = 0;
     for (uint32_t row = 0; row < size; ++row)
         for (uint32_t column = 0; column < size; ++column)
         {
@@ -125,7 +139,7 @@ static void shortcut_make_badge(XCOLORA *pixels, uint32_t size)
                 for (unsigned sx = 0; sx < 4; ++sx)
                 {
                     ShortcutArrowPoint point = {(column + (sx + 0.5f) / 4) * 32 / size,
-                                                (row + (sy + 0.5f) / 4) * 32 / size};
+                                                (row + (sy + 0.5f) / 4) * 32 / size - y_offset};
                     XCOLORA            color = {};
                     if (shortcut_arrow_contains(point, points, used, radius, 0.2f))
                     {
@@ -158,15 +172,17 @@ static void shortcut_make_badge(XCOLORA *pixels, uint32_t size)
 static void shortcut_overlay_arrow(XCOLORA *pixels, uint32_t size)
 {
     static XCOLORA  cached[32 * 32];
-    static uint32_t cached_size;
-    uint32_t        badge = size / 3;
-    if (badge < 10) badge = 10;
-    if (badge > 32) badge = 32;
-    if (badge > size) badge = size;
-    if (badge != cached_size)
+    static uint32_t cached_design_size;
+    uint32_t        design_size = size / 3;
+    if (design_size < 10) design_size = 10;
+    if (design_size > 32) design_size = 32;
+    if (design_size > size) design_size = size;
+    uint32_t badge = (design_size * 3 + 2) / 5;
+    if (!badge) badge = 1;
+    if (design_size != cached_design_size)
     {
-        shortcut_make_badge(cached, badge);
-        cached_size = badge;
+        shortcut_make_badge(cached, badge, design_size);
+        cached_design_size = design_size;
     }
     uint32_t top = size - badge;
     for (uint32_t row = 0; row < badge; ++row)

@@ -26,6 +26,7 @@
 #include <syscall/xapi_user.h>
 #include <task/pcb.h>
 #include <ttf.h>
+#include <ttf_font.h>
 #include <graphics/components/button.h>
 #include <graphics/components/scroll_bar.h>
 #include <graphics/components/text_input_box.h>
@@ -517,7 +518,8 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
 //     draw_circle(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 5, y + 22, radius, false, {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF), (uint8_t)((color) & 0xFF)});
 // }
 
-static int xapi_draw_text_request(XTextRequest *request, const char *text, XTextMetrics *metrics)
+static int xapi_draw_text_request(XTextRequest *request, const char *text, XTextMetrics *metrics,
+                                   const TTFFontFace *face = nullptr)
 {
     // Keep the window and its sheet alive while measuring and rasterizing;
     // font work is outside the compositor's short spin-locked sections.
@@ -568,7 +570,8 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
     request->clip_y = (int32_t)top + base_y;
     request->clip_width = (int32_t)(right - left);
     request->clip_height = (int32_t)(bottom - top);
-    bool success = ttf_text_draw(sheet, request, text, metrics);
+    bool success = face ? ttf_text_draw(sheet, request, text, metrics, face)
+                        : ttf_text_draw(sheet, request, text, metrics);
     if (success && metrics->ink_right > metrics->ink_left && metrics->ink_bottom > metrics->ink_top)
     {
         int64_t x1 = anchor_x + metrics->ink_left, y1 = anchor_y + metrics->ink_top;
@@ -585,12 +588,26 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
 int64_t do_xapi_TextLayout(uint64_t user_request)
 {
     page_directory_t *pagedir = xapi_current_pagedir();
-    XTextRequest request = {};
-    if (!copy_from_user_pagedir(pagedir, &request, (const void *)user_request, sizeof(request))) return -EFAULT;
-    if (request.size != sizeof(request) || request.version != XTEXT_VERSION ||
+    uint32_t header[2];
+    if (!copy_from_user_pagedir(pagedir, header, (const void *)user_request, sizeof(header))) return -EFAULT;
+    XTextRequestV2 extended = {};
+    bool version2 = header[0] == sizeof(extended) && header[1] == XTEXT_VERSION_SPECIFY;
+    if (!version2 && (header[0] != sizeof(XTextRequest) || header[1] != XTEXT_VERSION)) return -EINVAL;
+    size_t bytes = version2 ? sizeof(extended) : sizeof(XTextRequest);
+    if (!copy_from_user_pagedir(pagedir, &extended, (const void *)user_request, bytes)) return -EFAULT;
+    // Recheck the copied header: another thread may modify user memory between copies.
+    if (extended.base.size != header[0] || extended.base.version != header[1]) return -EINVAL;
+    XTextRequest &request = extended.base;
+    if (request.operation >= XTEXT_LOAD_FONT)
+    {
+        if (!version2 || request.operation > XTEXT_UNLOAD_FONT) return -EINVAL;
+        return ttf_font_lifecycle_user(&extended);
+    }
+    bool specified = version2 && request.style.font == XTEXT_FONT_SPECIFY && extended.font_handle != 0;
+    if ((!specified && (extended.font_handle || request.style.font > XTEXT_FONT_BOLD)) ||
         (request.operation != XTEXT_CARET && request.byte_offset != 0) ||
         request.operation > XTEXT_CARET || (request.flags & ~(XTEXT_CLIP | XTEXT_INK_LEFT)) != 0 ||
-        request.style.reserved != 0 || request.style.font > XTEXT_FONT_MONO ||
+        request.style.reserved != 0 ||
         request.style.unit > XTEXT_SIZE_EM_PIXELS || request.style.anchor > XTEXT_ANCHOR_LINE_TOP ||
         request.style.reference > XTEXT_REFERENCE_HAN || request.style.size == 0 || request.style.size > 256 ||
         ((request.flags & XTEXT_CLIP) && (request.clip_width < 0 || request.clip_height < 0)))
@@ -598,6 +615,17 @@ int64_t do_xapi_TextLayout(uint64_t user_request)
     if ((request.operation != XTEXT_DRAW && request.result == 0) ||
         (request.result != 0 && !user_range_mapped(pagedir, (void *)request.result, sizeof(XTextMetrics))))
         return -EFAULT;
+
+    struct FontLease
+    {
+        TTFFontFace face = {};
+        ~FontLease() { ttf_font_release(&face); }
+    } lease;
+    tcb_t task = get_current_task();
+    pcb_t owner = task ? task->parent_group : nullptr;
+    int acquired = specified ? ttf_font_acquire_specified(owner, pagedir, extended.font_handle, &lease.face)
+                             : ttf_font_acquire(request.style.font, &lease.face);
+    if (acquired < 0) return acquired;
 
     char *text = NULL;
     if (request.operation != XTEXT_GET_FONT)
@@ -609,15 +637,15 @@ int64_t do_xapi_TextLayout(uint64_t user_request)
     bool success = false;
     if (request.operation == XTEXT_CARET)
     {
-        success = ttf_text_position(&request.style, text, request.byte_offset, &metrics);
+        success = ttf_text_position(&request.style, text, request.byte_offset, &metrics, &lease.face);
     }
     else if (request.operation != XTEXT_DRAW)
     {
-        success = ttf_text_metrics(&request.style, text, &metrics);
+        success = ttf_text_metrics(&request.style, text, &metrics, &lease.face);
     }
     else
     {
-        int result = xapi_draw_text_request(&request, text, &metrics);
+        int result = xapi_draw_text_request(&request, text, &metrics, &lease.face);
         if (result < 0)
         {
             free(text);

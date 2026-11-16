@@ -13,6 +13,17 @@
 #include <ttf.h>
 
 stbtt_fontinfo font = {}, font_c = {};
+static stbtt_fontinfo font_light = {}, font_bold = {};
+
+int ttf_font_acquire(uint32_t role, TTFFontFace *face)
+{
+    if (role > XTEXT_FONT_BOLD) return -22;
+    stbtt_fontinfo *faces[] = {&font, &font_c, &font_light, &font_bold};
+    *face = {faces[role], 1, role, nullptr};
+    return 0;
+}
+
+void ttf_font_release(TTFFontFace *) {}
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER fg, SHEET_BUFFER bg, uint8_t coverage)
 {
     unsigned alpha = (unsigned(fg.a) * coverage + 127) / 255;
@@ -74,8 +85,9 @@ int main(int argc, char **argv)
     for (const auto &data : files) {
         assert(stbtt_InitFont(&font, data.data(), stbtt_GetFontOffsetForIndex(data.data(), 0)));
         font_c = font;
+        font_light = font_bold = font;
         for (unsigned unit : {XTEXT_SIZE_NATIVE, XTEXT_SIZE_EM_PIXELS}) {
-            for (unsigned role : {XTEXT_FONT_UI, XTEXT_FONT_MONO}) {
+            for (unsigned role : {XTEXT_FONT_UI, XTEXT_FONT_MONO, XTEXT_FONT_LIGHT, XTEXT_FONT_BOLD}) {
                 for (unsigned size : {8U, 9U, 10U, 11U, 12U, 14U, 16U, 20U, 24U, 32U, 36U, 40U}) {
                     XTextStyle style = {role, size, unit, XTEXT_ANCHOR_REFERENCE, XTEXT_REFERENCE_AUTO, 0};
                     auto metrics = measure(style, "AV To 中文 Agj É");
@@ -83,7 +95,7 @@ int main(int argc, char **argv)
                     assert(metrics.reference_top < metrics.reference_bottom);
                     Canvas reference;
                     auto dirty = draw(reference, style, "H田", 100, 100);
-                    if (role == XTEXT_FONT_UI && stbtt_FindGlyphIndex(&font, 0x7530)) {
+                    if (role != XTEXT_FONT_MONO && stbtt_FindGlyphIndex(&font, 0x7530)) {
                         assert(dirty.ink_top == 0); // actual H+田 calibration, not font ascender
                     }
                     Canvas baseline;

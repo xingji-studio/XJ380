@@ -70,6 +70,7 @@ static OpenXJ380MouseInterruptHook g_openxj380_mouse_hook = NULL;
 static OpenXJ380KeyboardInterruptHook g_openxj380_keyboard_hook = NULL;
 static OpenXJ380SyscallHook g_openxj380_syscall_hook = NULL;
 static OpenXJ380ProcessExitHook g_openxj380_process_exit_hook = NULL;
+static OpenXJ380ProcessImageHook g_openxj380_process_image_hook = NULL;
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 
@@ -178,6 +179,30 @@ extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
     if (hook != NULL && process != NULL) hook(process);
 }
+
+extern "C" int OpenXJ380Socket_RegisterProcessImageHook(OpenXJ380ProcessImageHook hook)
+{
+    if (hook == NULL) return -EINVAL;
+    OpenXJ380ProcessImageHook expected = NULL;
+    return __atomic_compare_exchange_n(&g_openxj380_process_image_hook, &expected, hook, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED) ? 0 : -EBUSY;
+}
+
+extern "C" void OpenXJ380Socket_UnregisterProcessImageHook(OpenXJ380ProcessImageHook hook)
+{
+    OpenXJ380ProcessImageHook expected = hook;
+    __atomic_compare_exchange_n(&g_openxj380_process_image_hook, &expected, NULL, false, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+}
+
+extern "C" int OpenXJ380Socket_NotifyProcessImage(uint32_t operation, void *process, void *other)
+{
+    OpenXJ380ProcessImageHook hook = __atomic_load_n(&g_openxj380_process_image_hook, __ATOMIC_ACQUIRE);
+    return hook && process ? hook(operation, process, other) : 0;
+}
+
+EXPORT_SYMBOL(OpenXJ380Socket_RegisterProcessImageHook);
+EXPORT_SYMBOL(OpenXJ380Socket_UnregisterProcessImageHook);
 
 EXPORT_SYMBOL(OpenXJ380Socket_RegisterMouseHook);
 EXPORT_SYMBOL(OpenXJ380Socket_RegisterKeyboardHook);

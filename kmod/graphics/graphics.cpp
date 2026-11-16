@@ -34,6 +34,7 @@
 #include <task/pcb.h>
 #include <task/kernel_worker.h>
 #include <ttf.h>
+#include <ttf_font.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
 
@@ -74,6 +75,7 @@ static void graphics_process_exit(void *process)
 {
     if (process == NULL) return;
     pcb_t exiting_process = (pcb_t)process;
+    ttf_font_process_exit(process);
     mutex_abort_for_process(&message_registration_lock, exiting_process);
     graphics_animation_process_exit(exiting_process);
     window_paint_process_exit(exiting_process);
@@ -84,6 +86,17 @@ static void graphics_process_exit(void *process)
     if (xwmii == NULL || sht_img == NULL) return;
     toast_manager_mark_process_exit(exiting_process);
     delete_process_windows(xwmii, sht_img, exiting_process);
+}
+
+static int graphics_process_image(uint32_t operation, void *process, void *other)
+{
+    if (operation == OPENXJ380_PROCESS_FORK)
+        return ttf_font_process_fork(process, other, ((pcb_t)other)->pagedir);
+    if (operation == OPENXJ380_PROCESS_EXEC)
+        ttf_font_process_exec(process, other);
+    if (operation == OPENXJ380_PROCESS_FORK_ABORT)
+        ttf_font_process_exec(process, ((pcb_t)process)->pagedir);
+    return 0;
 }
 
 #if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
@@ -613,8 +626,18 @@ static int graphics_start(void *argument)
         return -1;
     }
 
+    if (OpenXJ380Socket_RegisterProcessImageHook(graphics_process_image) != 0)
+    {
+        OpenXJ380Socket_UnregisterProcessExitHook(graphics_process_exit);
+        OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
+        OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
+        OpenXJ380Socket_UnregisterMouseHook(graphics_mouse_event);
+        return -1;
+    }
+
     if (xj380_ime_install_platform() != 0)
     {
+        OpenXJ380Socket_UnregisterProcessImageHook(graphics_process_image);
         OpenXJ380Socket_UnregisterProcessExitHook(graphics_process_exit);
         OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
         OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);
@@ -630,6 +653,7 @@ static int graphics_start(void *argument)
     size_t tid = create_kernel_worker((void *)graphics_worker, argument, "graphics");
     if ((int64_t)tid < 0)
     {
+        OpenXJ380Socket_UnregisterProcessImageHook(graphics_process_image);
         OpenXJ380Socket_UnregisterProcessExitHook(graphics_process_exit);
         OpenXJ380Socket_UnregisterSyscallHook(graphics_syscall);
         OpenXJ380Socket_UnregisterKeyboardHook(graphics_keyboard_event);

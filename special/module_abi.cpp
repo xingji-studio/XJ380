@@ -32,6 +32,13 @@
 
 extern UserInfo *current_user;
 
+// Authentication already links this pure, reentrant SHA-256 implementation.
+// Graphics verifies cataloged font bytes before passing them to stb.
+extern "C" int mbedtls_sha256(const unsigned char *input, size_t length, unsigned char output[32], int is224);
+EXPORT_SYMBOL(mbedtls_sha256);
+EXPORT_SYMBOL(memmove);
+EXPORT_SYMBOL(scheduler_is_enabled);
+
 EXPORT_SYMBOL(screen_capture_begin);
 EXPORT_SYMBOL(ui_language_snapshot);
 EXPORT_SYMBOL(screen_capture_end);

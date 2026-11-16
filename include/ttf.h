@@ -2,10 +2,17 @@
 #include <proto.hpp>
 #include <xtext.h>
 
+struct TTFFontFace;
+
 // Reference bounds are baseline-relative; ink bounds use the selected anchor.
 bool ttf_text_metrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+bool ttf_text_metrics(const XTextStyle *style, const char *text, XTextMetrics *metrics, const TTFFontFace *face);
 bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_offset, XTextMetrics *metrics);
+bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_offset, XTextMetrics *metrics,
+                       const TTFFontFace *face);
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics);
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
+                   const TTFFontFace *face);
 bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics);
 int text_measure_advance(const char *text, int size, bool mono = false);
 int text_prefix_advance(const char *text, size_t bytes, int size, bool mono = false);

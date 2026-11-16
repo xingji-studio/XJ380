@@ -48,7 +48,7 @@ class SharedXapiTests(unittest.TestCase):
                         *[str(cls.objects[name]) for name in ("rtld.c", "tls.c", "thread.S", "abi_note.S", "start.S")],
                         "-o", str(cls.interpreter)], check=True)
         sources = []
-        for name in BUILD.PRODUCT_XAPI_SOURCES:
+        for name in (*BUILD.PRODUCT_XAPI_SOURCES, "xtext"):
             obj = cls.work / (name + ".o")
             subprocess.run(["g++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti", *cls.flags,
                             "-c", str(ROOT / "user/xapi" / (name + ".cpp")), "-o", str(obj)],
@@ -70,6 +70,15 @@ class SharedXapiTests(unittest.TestCase):
                         "{ (void)path; (void)access; return 0; }\n")
         cls.shim = cls.work / "permissions.o"
         subprocess.run([*cls.cc, *cls.flags, "-c", str(shim), "-o", str(cls.shim)], check=True)
+
+    def test_text_symbols_are_exported(self):
+        symbols = subprocess.check_output(["nm", "-D", "--defined-only", str(self.library_template)], text=True)
+        exported = {line.split()[-1] for line in symbols.splitlines()}
+        for name in ("xapi_DrawText", "xapi_DrawTextl", "xapi_DrawSWText", "xapi_DrawTextEx",
+                     "xapi_GetTextMetrics", "xapi_GetTextPosition", "xapi_DrawTextLight", "xapi_DrawTextBold",
+                     "xapi_LoadTextSpecify", "xapi_DrawTextSpecify", "xapi_UninstallTextSpecify",
+                     "xapi_GetTextMetricsSpecify", "xapi_CalcTextWidthSpecify"):
+            self.assertIn(name, exported)
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(dir=self.work)

@@ -183,6 +183,30 @@ typedef struct XTextRect
 } XTextRect;
 
 INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+// New convenience calls keep DrawText's line-top anchor, native size and RGBA color.
+INT64 xapi_DrawTextLight(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color);
+INT64 xapi_DrawTextBold(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color);
+INT64 xapi_DrawTextLightl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                          UINT32 *width);
+INT64 xapi_DrawTextBoldl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                         UINT32 *width);
+INT64 xapi_CalcTextWidthLight(const char *text, UINT32 size);
+INT64 xapi_CalcTextWidthBold(const char *text, UINT32 size);
+// name is a registered trusted filename in /system/resources/font (for example XJ380L.ttf).
+// The caller retains the XTTF storage; a successful uninstall releases the handle and zeroes *font.
+INT64 xapi_LoadTextSpecify(const char *name, XTTF *font);
+INT64 xapi_UninstallTextSpecify(XTTF *font);
+INT64 xapi_DrawTextSpecify(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                           const XTTF *font);
+INT64 xapi_DrawTextSpecifyl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                            const XTTF *font, UINT32 *width);
+INT64 xapi_DrawTextSpecifyEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTTF *font,
+                             const XTextStyle *style, UINT32 color, const XTextRect *clip);
+INT64 xapi_GetTextMetricsSpecify(const XTTF *font, const XTextStyle *style, const char *text,
+                                 XTextMetrics *metrics);
+INT64 xapi_GetTextPositionSpecify(const XTTF *font, const XTextStyle *style, const char *text,
+                                  UINT32 byte_offset, INT32 *position_x);
+INT64 xapi_CalcTextWidthSpecify(const char *text, UINT32 size, const XTTF *font);
 INT64 xapi_GetTextPosition(const XTextStyle *style, const char *text, UINT32 byte_offset, INT32 *position_x);
 INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
                      UINT32 color, const XTextRect *clip);
