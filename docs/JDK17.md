@@ -1,4 +1,4 @@
-# OpenJDK 17 首轮运行配置
+# OpenJDK 17 Linux 兼容运行配置
 
 本配置用于在 XJ380 的 Linux 兼容层中运行命令行 Java。固定包为 Eclipse Temurin
 OpenJDK **17.0.21+9 / Linux x64 / HotSpot / glibc**，下载地址、源码版本及 SHA-256
@@ -19,9 +19,9 @@ IMAGE_JDK17=1 ./ninja -f build.ninja vdisk
 若需要保留现有主镜像，可指定独立输出和 staging 目录：
 
 ```sh
-IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17.img \
+IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17-jit.img \
     VDISK_ROOT=/tmp/xj380-jdk17-root ./ninja -f build.ninja vdisk
-DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17.img ./ninja -f build.ninja justrun
+DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17-jit.img ./ninja -f build.ninja justrun
 ```
 
 下载缓存默认为 `Bf/jdk-cache`，可用 `JDK_CACHEDIR` 指定；普通镜像构建不自动下载 JDK。
@@ -42,9 +42,11 @@ HelloWorld 的源码和 class 安装在 `/apps/java`。打包时用已校验的�
 ## 显式兼容配置及边界
 
 `/usr/bin/java17` 显式加载 `/usr/lib/jvm/jdk-17/xj380/libxj380jdk17.so`，随后执行
-未经修改的 `/usr/lib/jvm/jdk-17/bin/java`。它使用解释执行、Serial GC、16–128 MiB 堆，
+未经修改的 `/usr/lib/jvm/jdk-17/bin/java`。它不再传入 `-Xint`，使用 HotSpot 默认 mixed mode、
+Serial GC 和 16–128 MiB 堆，
 关闭 CDS、性能数据、压缩对象/类指针、容器探测，并启用 headless 模式。
-这些是首轮诊断和运行参数，不代表其他配置已获得验证。
+这些是当前已验收的运行参数，不代表其他配置已获得验证。需要解释器回归时可显式执行
+`java17 -Xint -version` 或 `java17 -Xint -cp /apps/java HelloWorld`。
 
 当前 ext4 不支持通用 `MAP_SHARED`。JDK 的 libjimage 对 `lib/modules` 使用只读共享映射，
 因此兼容库在内核返回 `EOPNOTSUPP` 时，仅对以下请求改用 `MAP_PRIVATE`：
@@ -56,26 +58,61 @@ HelloWorld 的源码和 class 安装在 `/apps/java`。打包时用已校验的�
 本适配没有提供共享映射一致性或写回功能。不要在全局 `ld.so.preload` 或系统环境中启用此库。
 直接执行原版 `JAVA_HOME/bin/java` 时，需要自行显式设置同一兼容库和参数。
 
-首轮范围为 `java -version` 和 HelloWorld；JIT、其他 GC、AWT/Swing、JNI、网络框架和长期
-多线程负载需要分别扩展验收。用户程序没有设置单实例或启动频率限制。
+验收范围为默认 mixed mode 的版本查询、HelloWorld，以及该示例方法的 C1/C2 编译与执行。
+其他 GC、AWT/Swing、JNI、网络框架、向量化和长期多线程负载需要分别扩展验收。
+用户程序没有设置单实例或启动频率限制。
 
 ## 回归
 
 ```sh
 python3 -m unittest discover -s tests -p test_linux_abi.py -v
 python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
+python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
 python3 -m unittest discover -s tests -p test_thread_preparation.py -v
 python3 -m unittest discover -s tests -p test_scheduler_sleep_wake.py -v
-python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 --gui-regression
+python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
+    --execution-mode mixed --jit-probe --gui-regression --timeout 240
 ```
 
 客体测试通过生产登录、桌面和 busyterm 启动 Java，使用独立 ext4 镜像；不会覆盖共享
 `XJ380.img` 或 `serial.log`。结束后读取客体产生的版本输出、HelloWorld 输出和退出状态，
 并保留 `result.json`、串口日志、截图及镜像。`--cpus 1` 可用于单核复核。
+`--execution-mode int` 可复核解释器配置；`--jit-probe` 仅接受 mixed mode。
 
-## 本轮验收记录（2026-11-16）
+`--jit-probe` 额外以 `-Xcomp -Xbatch` 同步编译并执行 `HelloWorld.main`，用
+`-XX:+LogCompilation` 保存 XML。验收同时要求示例输出正确、退出码为零，以及带有实际入口
+地址和代码大小的 `nmethod` 记录。仅排队、编译失败、其他方法或未闭合日志均不能作为通过依据。
+这些选项仅用于测试，不会进入默认启动脚本。选项格式参见
+[Java 17 命令文档](https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html)。
 
-QEMU TCG、2 GiB 内存、ext4 系统分区，经过正常密码登录和 busyterm 启动原版 JVM：
+旧探针使用 `PrintCompilation`，会输出大量被排除的方法；单核 TCG 下曾因逐行磁盘日志超时。
+当前探针使用 XML 记录并保留原始输出，减少日志 I/O，未改变编译或执行条件。
+
+## JIT 阶段记录（2026-11-16）
+
+在独立工作区 `/tmp/xj380-jdk17-jit-clean`，以父仓库 `24108e2e`、内核子模块 `b09b1d3`
+加上本轮启动配置和测试修改完成全量构建。该构建不包含原工作区仍在开发中的 NTFS/WSOD 改动。
+随后使用同一份新构建的内核和未修改的 Temurin JDK，通过正常登录、桌面和 busyterm 验收：
+
+| 配置 | 版本查询 | 普通 HelloWorld | 强制编译后的 HelloWorld | 桌面回归 |
+| --- | --- | --- | --- | --- |
+| 单核 | mixed mode，退出码 0 | 正常，退出码 0 | C1 level 3、C2 level 4，退出码 0 | 未扩展 |
+| 四核 | mixed mode，退出码 0 | 正常，退出码 0 | C1 level 3、C2 level 4，退出码 0 | 第二个终端和控制中心正常 |
+
+XML 记录的 C1 方法代码为 1032 字节，C2 为 512 字节，均带有非零机器码入口。
+编译后的程序输出同样为 `HelloWorld on XJ380`。普通命令未传入 `-Xint`、`-Xcomp` 或
+`-Xmixed`，保留 JVM 默认编译策略；强制编译选项只用于单独的证据采集。
+
+原始记录位于 `/tmp/xj380-jdk17-jit-clean-1cpu` 和 `/tmp/xj380-jdk17-jit-clean-4cpu`。
+可交付镜像为 `out/XJ380-jdk17-jit.img`（834 MiB），由相同的隔离构建生成；
+验收汇总位于 `out/jdk17/jit-acceptance.json`，镜像读回与哈希记录位于 `out/jdk17/jit-image.json`。
+8 项 JDK 安装/适配/编译证据测试及 Linux ABI 的 ASan/UBSan 回归通过。
+该结果未测量 JIT 加速比，也不代表已覆盖复杂应用、其他 GC 或完整 Linux 兼容性。
+
+## 解释器阶段记录（2026-11-16）
+
+QEMU TCG、2 GiB 内存、ext4 系统分区，经过正常密码登录和 busyterm，以显式 `-Xint`
+配置启动原版 JVM：
 
 | 配置 | `java17 -version` | HelloWorld | Java 退出后的桌面回归 |
 | --- | --- | --- | --- |

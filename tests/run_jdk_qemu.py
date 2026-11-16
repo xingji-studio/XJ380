@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 from run_busyterm_qemu import TerminalVM, partition, read_result
 from run_native_ext4_qemu import ROOT, run
@@ -21,7 +22,7 @@ from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
-def prepare(stage, work):
+def prepare(stage, work, execution_mode, jit_probe):
     build.stage_full_system(stage, include_linux_compat=False)
     lock = jdk_runtime.load_lock()
     jdk_runtime.stage(stage, jdk_runtime.cache_path(), lock)
@@ -37,13 +38,15 @@ def prepare(stage, work):
         struct.pack("<i4x", 2) + account("Root", 0, "") + account("runtimeprobe", 2, "jdk123") + bytes(168 * 126))
     (stage / "settings.json").write_text(json.dumps({"input_method": {"mode": "en"}}))
     run_id = uuid.uuid4().hex
-    write_guest_script(home, run_id)
+    write_guest_script(home, run_id, execution_mode, jit_probe)
     return run_id
 
 
-def write_guest_script(home, run_id):
+def write_guest_script(home, run_id, execution_mode, jit_probe):
     options = "-XX:ErrorFile=/users/runtimeprobe/hs_err_pid%p.log"
-    (home / ".bashrc").write_text(
+    if execution_mode == "int":
+        options += " -Xint"
+    script = (
         "if [ ! -f /users/runtimeprobe/.jdk-started ]; then\n"
         "  : > /users/runtimeprobe/.jdk-started\n"
         "export JAVA_HOME=/usr/lib/jvm/jdk-17\n"
@@ -53,8 +56,33 @@ def write_guest_script(home, run_id):
         "printf '%s\\n' $? > /users/runtimeprobe/version.status\n"
         "java17 $JDK_SMOKE_OPTIONS -cp /apps/java HelloWorld > /users/runtimeprobe/hello.txt 2>&1\n"
         "printf '%s\\n' $? > /users/runtimeprobe/hello.status\n"
-        f"printf 'JDK_%s %s\\n' DONE {run_id} > /users/runtimeprobe/done.txt\n"
-        "fi\n")
+    )
+    if jit_probe:
+        # Compile this same entry point synchronously, then execute it. XML
+        # nmethod records prove code installation without the slow per-method
+        # exclusion messages emitted by PrintCompilation under TCG.
+        script += (
+            "java17 $JDK_SMOKE_OPTIONS -Xcomp -Xbatch -XX:+UnlockDiagnosticVMOptions -XX:+LogCompilation "
+            "-XX:LogFile=/users/runtimeprobe/compiled-hello.xml -XX:CompileCommand=quiet "
+            "-XX:CompileCommand=compileonly,HelloWorld::main -cp /apps/java HelloWorld "
+            "> /users/runtimeprobe/compiled-hello.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/compiled-hello.status\n"
+        )
+    script += f"printf 'JDK_%s %s\\n' DONE {run_id} > /users/runtimeprobe/done.txt\nfi\n"
+    (home / ".bashrc").write_text(script)
+
+
+def compiled_hello_methods(log):
+    records = []
+    for method in ET.fromstring(log).iter("nmethod"):
+        if (method.get("method") != "HelloWorld main ([Ljava/lang/String;)V" or
+                method.get("compiler") not in ("c1", "c2")):
+            continue
+        if not int(method.get("entry", "0"), 16) or not int(method.get("size", "0")):
+            continue
+        fields = ("compile_id", "compiler", "level", "entry", "size", "method")
+        records.append({name: method.get(name) for name in fields})
+    return records
 
 
 def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
@@ -136,14 +164,19 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--execution-mode", choices=("mixed", "int"), default="mixed")
+    parser.add_argument("--jit-probe", action="store_true", help="compile and execute HelloWorld.main synchronously")
     parser.add_argument("--gui-regression", action="store_true", help="launch another terminal and use Control Center")
     parser.add_argument("--reuse-stage", action="store_true", help="rebuild the owned image from its existing stage")
     args = parser.parse_args()
+    if args.jit_probe and args.execution_mode != "mixed":
+        parser.error("--jit-probe requires --execution-mode mixed")
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     stage, image = evidence / "stage", evidence / "jdk.img"
     lock = jdk_runtime.load_lock()
     result = {"status": "FAIL", "cpus": args.cpus, "jdk": lock["version"], "profile": "/usr/bin/java17",
+              "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
               "archive_sha256": lock["sha256"]}
     try:
         if args.reuse_stage:
@@ -151,12 +184,13 @@ def main():
             run_id = (evidence / "run-id").read_text().strip()
             jdk_runtime.stage(stage, jdk_runtime.cache_path(), jdk_runtime.load_lock())
             jdk_runtime.validate(stage, jdk_runtime.load_lock())
-            write_guest_script(stage / "users/runtimeprobe", run_id)
+            write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode, args.jit_probe)
         else:
-            run_id = prepare(stage, evidence)
+            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe)
             (evidence / "run-id").write_text(run_id + "\n")
         result["kernel_sha256"] = jdk_runtime.digest(stage / "system/kernel.krl")
         result["compat_sha256"] = jdk_runtime.digest(stage / lock["home"] / "xj380/libxj380jdk17.so")
+        result["profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/java17")
         spec = importlib.util.spec_from_file_location("jdk_images", ROOT / "OpenXJ380/tools/make_disk_image.py")
         images = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(images)
@@ -176,7 +210,17 @@ def main():
         result["hello_status"] = read_result(root, "hello.status")
         assert result["version_status"] == result["hello_status"] == "0", result
         assert 'openjdk version "17.' in result["version"], result
+        assert ("mixed mode" if args.execution_mode == "mixed" else "interpreted mode") in result["version"], result
         assert result["hello"] == "HelloWorld on XJ380", result
+        if args.jit_probe:
+            compiled_hello = read_result(root, "compiled-hello.txt")
+            result["compiled_hello_output"] = compiled_hello
+            result["compiled_hello_log"] = "runtimeprobe/compiled-hello.xml"
+            result["compiled_hello_status"] = read_result(root, "compiled-hello.status")
+            result["hello_compilations"] = compiled_hello_methods(read_result(root, "compiled-hello.xml"))
+            assert result["compiled_hello_status"] == "0", result
+            assert "HelloWorld on XJ380" in compiled_hello.splitlines(), result
+            assert result["hello_compilations"], "HelloWorld.main did not produce JIT compilation evidence"
         result["status"] = "PASS"
         result["terminal_sessions"] = 2 if args.gui_regression else 1
         result["control_center"] = args.gui_regression

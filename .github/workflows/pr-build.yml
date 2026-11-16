@@ -88,6 +88,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
           python3 -m unittest discover -s tests -p test_linux_abi.py -v
           python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
+          python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
           python3 -m unittest discover -s tests -p test_busyterm_shell.py -v
           python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
           python3 -m unittest discover -s tests -p test_pci_exports.py -v
