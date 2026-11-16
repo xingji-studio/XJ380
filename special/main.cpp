@@ -6,6 +6,7 @@
 #include "../OpenXJ380/kernel/boot_debug_color.h"
 #include <ahci/ahci.h>
 #include <block_source.h>
+#include <usb_boot_diagnostics.h>
 #include <cpu/regio.h>
 #include <cpu/idle.h>
 #include <device.h>
@@ -572,6 +573,24 @@ static void installer_boot_require(int result, const char *phase)
                                   usb.disconnected, unsigned(usb.expected_port), unsigned(usb.expected_interface),
                                   unsigned(usb.expected_depth), unsigned(usb.observed_port),
                                   unsigned(usb.observed_interface), unsigned(usb.observed_depth));
+    UsbBootDiagnostics trace = {};
+    bool have_trace = false;
+#if CONFIG_KERNEL_BUILTIN_XHCI
+    have_trace = xhci_boot_diagnostics(&trace);
+#endif
+    const auto &probe = trace.expected.port ? trace.expected : trace.last;
+    if (have_trace)
+        write_serial_fmt_heapless("installer: USB probe port=%u stage=%s rc=%d cc=%u timeout=%u "
+                                  "portsc=0x%x cmd=0x%x sts=0x%x connected=%u mask=0x%llx VID=%04x PID=%04x "
+                                  "iface=%02x/%02x/%02x req=%x type=%x cdb=%x csw=%x\n",
+                                  probe.port, usb_boot_stage_name(probe.first_error ? probe.failed_stage : probe.stage),
+                                  probe.first_error ? probe.first_error : probe.result,
+                                  probe.completion_code, probe.timed_out, trace.expected_portsc, trace.command, trace.status,
+                                  trace.connected,
+                                  (unsigned long long)trace.connected_mask, unsigned(probe.vendor), unsigned(probe.product),
+                                  unsigned(probe.interface_class), unsigned(probe.interface_subclass),
+                                  unsigned(probe.interface_protocol), probe.request, probe.request_type,
+                                  probe.opcode, probe.scsi_status);
     // A CLI/HLT safety stop is reported by VMware as a disabled guest CPU.
     // Replace the splash first so the actual failure remains visible. This
     // bootstrap framebuffer path uses the built-in ASCII font, without VFS,
@@ -602,6 +621,22 @@ static void installer_boot_require(int result, const char *phase)
                 sprintf(detail, "UEFI root-port/iface/depth=%u/%u/%u; native boot USB not registered",
                         unsigned(usb.expected_port), unsigned(usb.expected_interface), unsigned(usb.expected_depth));
             WriteString(*fbc_addr, 24, error_top + 132, detail, {0xff, 0xe8, 0x90});
+            if (have_trace && int(fbc_addr->vertical_resolution) >= error_top + 228)
+            {
+                sprintf(detail, "xHCI port=%u PSC=%08x CMD=%x STS=%x n=%u mask=%llx", trace.expected_port,
+                        trace.expected_portsc, trace.command, trace.status, trace.connected, (unsigned long long)trace.connected_mask);
+                WriteString(*fbc_addr, 24, error_top + 156, detail, {0xff, 0xe8, 0x90});
+                sprintf(detail, "Probe port=%u %s rc=%d cc=%u timeout=%u", probe.port,
+                        usb_boot_stage_name(probe.first_error ? probe.failed_stage : probe.stage),
+                        probe.first_error ? probe.first_error : probe.result,
+                        probe.completion_code, probe.timed_out);
+                WriteString(*fbc_addr, 24, error_top + 180, detail, {0xff, 0xe8, 0x90});
+                sprintf(detail, "VID/PID=%04x/%04x iface=%02x/%02x/%02x cdb=%02x csw=%x req=%02x/%02x",
+                        unsigned(probe.vendor), unsigned(probe.product), unsigned(probe.interface_class),
+                        unsigned(probe.interface_subclass), unsigned(probe.interface_protocol), probe.opcode,
+                        probe.scsi_status, probe.request_type, probe.request);
+                WriteString(*fbc_addr, 24, error_top + 204, detail, {0xff, 0xe8, 0x90});
+            }
         }
     }
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");

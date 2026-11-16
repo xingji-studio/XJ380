@@ -64,7 +64,11 @@ def main():
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--disconnect", action="store_true", help="also unplug a USB source after GUI entry")
+    parser.add_argument("--late-source", action="store_true",
+                        help="remove USB after EFI loading, then reconnect during the bootstrap rescan")
     args = parser.parse_args()
+    if args.install and args.late_source:
+        parser.error("--late-source exercises GUI entry and cannot be combined with --install")
     # Reuse the package builder's bounded host-only CRC accelerator. The
     # independent decoder/re-encoder still checks every byte of the real PAK.
     index_tools = native.imported("usb_runner_index_tools", native.ROOT / "tools/make_installer_stream_index.py")
@@ -92,6 +96,25 @@ def main():
         case = directory / "ahci"
         native.launch(directory, plan, "ahci")
         try:
+            if args.late_source and mode != "optical":
+                # Poll quickly enough to remove the source before native USB
+                # enumeration, after EFI has finished all package reads.
+                deadline = time.monotonic() + args.timeout
+                while "Kernel Read Success." not in native.serial(case):
+                    assert time.monotonic() < deadline, "timeout waiting for EFI kernel load"
+                    assert not (case / "vm-result.json").exists(), "VM exited during EFI load"
+                    time.sleep(0.002)
+                native.monitor(case, "device_del installer-source")
+                native.wait_for(case, lambda: "xhci: waiting for installer USB source" in native.serial(case),
+                                args.timeout, "bootstrap wait for missing USB")
+                time.sleep(0.2)
+                # QEMU auto-deletes a legacy -drive backend with its device.
+                # Reopen only this case's owned writable clone for reconnect.
+                native.monitor(case, "drive_add 0 if=none,id=source-late,format=raw,cache=writeback," +
+                               "readonly=off,file=" + str(case / "source.iso"))
+                port = "1.2" if mode == "usb-hub" else "1"
+                native.monitor(case, "device_add usb-storage,id=installer-source,bus=sourceusb.0," +
+                               f"port={port},drive=source-late,bootindex=0")
             image = native.wait_ready(case, args.timeout)
             content = native.serial(case)
             assert "Installer package system-index.pak: OK" in content
@@ -101,6 +124,9 @@ def main():
                 assert "hardware_read_only=0" in content, "ordinary writable USB must be covered"
             result = {"mode": mode, "pass": True, "screenshot": image,
                       "kernel_packages_and_source_validated": True, "bulk_payload_resident": False}
+            if args.late_source and mode != "optical":
+                assert "xhci: installer USB rescan result=0 attempts=" in content
+                result["delayed_bootstrap_source_recovered"] = True
             if args.disconnect and mode != "optical":
                 native.monitor(case, "device_del installer-source")
                 native.wait_for(case, lambda: "usb: installer source disconnected" in native.serial(case),

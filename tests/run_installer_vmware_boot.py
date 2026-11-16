@@ -26,10 +26,22 @@ def windows(path):
 
 def digest(path):
     value = hashlib.sha256()
-    with path.open("rb") as stream:
-        while data := stream.read(1 << 20):
-            value.update(data)
-    return value.hexdigest()
+    try:
+        with path.open("rb") as stream:
+            while data := stream.read(1 << 20):
+                value.update(data)
+        return value.hexdigest()
+    except OSError as error:
+        if error.errno != 12:
+            raise
+        # WSL's mounted Windows drive can reject buffered reads with ENOMEM
+        # despite reclaimable guest RAM. Hash the same file through Windows.
+        literal = "'" + windows(path).replace("'", "''") + "'"
+        result = subprocess.check_output([
+            "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-NonInteractive",
+            "-Command", "(Get-FileHash -LiteralPath " + literal + " -Algorithm SHA256).Hash"], text=True).strip().lower()
+        assert re.fullmatch(r"[0-9a-f]{64}", result)
+        return result
 
 
 def main():

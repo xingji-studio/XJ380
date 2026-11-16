@@ -401,6 +401,20 @@ Later discovery can wait up to 15 seconds in a sleepable context. Installer-mode
 hotplug scans publish partition aliases without automounting them, and source
 provenance is published only after the discovery lease has been released.
 
+If a boot USB source is still absent, native bootstrap performs synchronous hub
+rescans before the scheduler opens. It checks identity after each scan, with
+100-ms spacing, a 1.5-second elapsed-time guard between probes and at most 15
+rescans if the clock is broken. Individual USB operations retain their own
+timeouts. Stale or ambiguous identities stop retries immediately; optical boot
+does not enter this path.
+
+The boot probe trace records the expected native port's PORTSC, connected-port
+mask, first failed phase, completion/timeout information, VID/PID, interface
+protocol and latest SCSI status. The installer fatal screen shows these details
+without a serial cable. Probe capture stops before workers run; it neither
+changes device matching nor grants I/O access. Native probe port numbers are
+one-based, while the separately displayed UEFI path remains zero-based.
+
 The selected USB source is software-protected before devfs/partition publication:
 its whole-device node has no write callback, and the BOT command path rejects
 writes independently, including writes through partition aliases. Hardware
@@ -566,8 +580,11 @@ python3 tests/test_installer_iso_preflight.py
 python3 tests/test_installer_iso_hybrid.py
 python3 tests/test_usb_installer_guard.py
 python3 tests/test_xhci_legacy_handoff.py
+python3 tests/test_usb_boot_probe.py
 # Boot one exact product ISO through writable USB clones and optical media:
 python3 tests/run_installer_usb_qemu.py --source-iso out/XJ380-installer-usb.iso --disconnect
+# Delay native USB arrival until the bootstrap rescan, then verify GUI entry:
+python3 tests/run_installer_usb_qemu.py --source-iso out/XJ380-installer-usb.iso --late-source --disconnect
 # Check the same ISO in a new VMware UEFI CD/DVD VM (Windows/WSL with vmrun):
 python3 tests/run_installer_vmware_boot.py --iso out/XJ380-installer-usb.iso
 python3 -m unittest discover -s tests -p test_installer_build_profile.py -v
