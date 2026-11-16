@@ -42,6 +42,19 @@ HDLE handle;
 
 int blkc = 0, cf = 0;
 
+struct ShellMessage
+{
+    UINT64 type, high, low;
+};
+
+// XAPI invokes the callback on a message thread. The main thread owns the
+// screen, parser and input buffers, including when a resize reallocates them.
+static ShellMessage shell_messages[256];
+static unsigned shell_message_read, shell_message_write;
+
+extern bool editor_running;
+bool editor_line_ready = false;
+
 char *shell_tr(const char *key, const char *zh_cn, const char *en_us)
 {
     return (char *)xapi_Translate(shell_language, key, shell_language == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
@@ -54,7 +67,27 @@ void shell_init_language()
 
 void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
-    if (shell_prompt_pending)
+    if (Type != MSG_CHAR && Type != MSG_SPCHAR && Type != MSG_RESIZE) return;
+    unsigned write = __atomic_load_n(&shell_message_write, __ATOMIC_RELAXED);
+    unsigned next = (write + 1) % 256;
+    while (next == __atomic_load_n(&shell_message_read, __ATOMIC_ACQUIRE)) xapi_Sleep(1);
+    shell_messages[write] = {Type, hData, lData};
+    __atomic_store_n(&shell_message_write, next, __ATOMIC_RELEASE);
+}
+
+static void shell_handle_message(const ShellMessage &message)
+{
+    UINT64 Type = message.type, lData = message.low;
+    if (Type == MSG_RESIZE)
+    {
+        UINT64 width = 0, height = 0;
+        // Queued drag events may already be older than the actual window.
+        xapi_GetWindowSize(handle, &width, &height);
+        if (width > 0 && width <= 0x7fffffff && height > 0 && height <= 0x7fffffff)
+            terminal_resize((int)width, (int)height);
+        return;
+    }
+    if (server_mode || shell_prompt_pending)
     {
         switch (Type)
         {
@@ -71,11 +104,35 @@ void shell_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     {
     case MSG_CHAR: putchar_at_cur((char *)&lData); break;
     case MSG_SPCHAR:
-        if (lData == '\n') { check_command(); }
-        if (lData == '\b') { backspace(); }
+        if (p_chbuffer) flush_buffer();
+        if (lData == '\n')
+        {
+            if (editor_running)
+            {
+                newline();
+                editor_line_ready = true;
+            }
+            else check_command();
+        }
+        if (lData == '\b') backspace();
         break;
     }
     return;
+}
+
+void shell_process_messages()
+{
+    for (unsigned processed = 0; processed < 256; ++processed)
+    {
+        unsigned read = __atomic_load_n(&shell_message_read, __ATOMIC_RELAXED);
+        if (read == __atomic_load_n(&shell_message_write, __ATOMIC_ACQUIRE)) break;
+        ShellMessage message = shell_messages[read];
+        read = (read + 1) % 256;
+        __atomic_store_n(&shell_message_read, read, __ATOMIC_RELEASE);
+        shell_handle_message(message);
+        // The built-in line editor pumps this same queue while reading input.
+        if (editor_line_ready) break;
+    }
 }
 
 static void poll_external_command_prompt()
@@ -100,8 +157,9 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     Winfo.title  = shell_tr("shell.main.terminal_1f8e3739", "终端", "Terminal");
     Winfo.width  = TML_X;
     Winfo.height = TML_Y;
-    Winfo.sets   = XWIN_NORMAL;
+    Winfo.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&handle, &Winfo);
+    if (!handle || !terminal_resize(TML_X, TML_Y)) return -1;
     xapi_SetIcon(handle, "/system/resources/icon/terminal.png");
     SetMsgPrcor(handle, shell_MessagePrcor);
     XImeContext ime = {}; ime.size = sizeof(ime); ime.version = XIME_ABI_VERSION;
@@ -111,9 +169,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     mark_terminal();
 
     // 初始绘制
-    *ab_x = 8;
-    *ab_y = 4;
-    xapi_DrawRect(handle, 0, 0, TML_X - 1, TML_Y - 1, BACKGROUND_COLOR, true);
+    clear_screen();
 
     if (argv != NULL && argv[0] != NULL)
     {
@@ -136,6 +192,7 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     xapi_RefreshWindow(handle);
     while (1)
     {
+        shell_process_messages();
         if (shell_prompt_pending) { terminal_child_flush_input_if_requested(); }
 
         // 主循环中检查并刷新缓冲区

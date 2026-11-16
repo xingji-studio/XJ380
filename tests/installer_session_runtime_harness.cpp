@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // The production runtime, map/PTE proof, parser and policy are linked unchanged.
 // Firmware/CPU/allocator/source adapters and the HHDM base are host seams only.
-#include <cassert>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <installer/boot_proof.h>
+#include <installer/context.h>
+#include <installer/jobs.h>
+#include <installer/package.h>
+#include <installer/session.h>
+#include <installer/source_lifetime.h>
+#include <installer/source_reader.h>
+#include <installer_mode.h>
+#include <installer_protocol.h>
 #include <iterator>
 #include <map>
 #include <string>
+#include <sys/mman.h>
+#include <task/pcb.h>
 #include <thread>
 #include <vector>
-#include <sys/mman.h>
-#include <installer/boot_proof.h>
-#include <installer/package.h>
-#include <installer/session.h>
-#include <installer/context.h>
-#include <installer/source_lifetime.h>
-#include <installer/source_reader.h>
-#include <installer/jobs.h>
-#include <installer_mode.h>
-#include <installer_protocol.h>
-#include <task/pcb.h>
 
 static constexpr uint64_t page = 4096, map_physical = 0x100000, root_physical = 0x400000;
 static constexpr uint64_t system_physical = 0x500000, kernel_virtual = 0x20000000;
@@ -41,6 +42,18 @@ static thread_control_block trusted_task = {&trusted_process}, user_task = {&use
 pcb_t kernel_group = &trusted_process;
 static tcb_t current_task = &trusted_task;
 static bool scheduler_enabled = true, root_ready = true;
+static std::string              serial_log;
+
+void write_serial_fmt_heapless(const char *format, ...)
+{
+    char    line[512];
+    va_list args;
+    va_start(args, format);
+    int bytes = std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    assert(bytes >= 0 && size_t(bytes) < sizeof(line));
+    serial_log.append(line, size_t(bytes));
+}
 
 tcb_t get_current_task() { return current_task; }
 bool scheduler_is_enabled() { return scheduler_enabled; }
@@ -534,6 +547,26 @@ int main(int argc, char **argv)
                         config.installer_handoff.root.pages * page, PROT_NONE) == 0);
         expected_boot = -14;
     }
+    if (scenario == "table-efi-type")
+    {
+        // Isolate the root table's EFI ownership from otherwise valid package
+        // spans. Rejection and diagnostics must not dereference that table.
+        put_descriptor(map, 2, map_physical, (root_table - map_physical) / page);
+        put_descriptor(map + 56, 9, root_table, 1);
+        put_descriptor(map + 112, 2, root_table + page, (0x1100000 - root_table - page) / page);
+        put_descriptor(map + 168, 7, 0x2000000, 32768);
+        config.MemoryMap.MapSize = 224;
+        assert(mprotect(table(root_table), page, PROT_NONE) == 0);
+        expected_boot = -14;
+    }
+    if (scenario == "map-dump-limit")
+    {
+        for (unsigned i = 1; i <= 300; ++i)
+            put_descriptor(map + i * 56, 7, 0x2000000 + (i - 1) * page, 1);
+        config.MemoryMap.MapSize = 301 * 56;
+        map_page(kernel_virtual, root_physical);
+        expected_boot = -14;
+    }
     if (scenario == "shared-table-branch")
     {
         // Firmware's low and HHDM aliases may legitimately share one PDPT.
@@ -572,9 +605,59 @@ int main(int argc, char **argv)
     int result = installer::session_boot_prepare(config, reinterpret_cast<void *>(config_virtual));
     assert(result == expected_boot);
     assert(!allocations && !source_calls);
+    if (expected_boot)
+    {
+        assert(serial_log.find("installer: memory proof failed stage=") != std::string::npos);
+        assert(serial_log.find("installer: memory proof passed") == std::string::npos);
+        const std::pair<const char *, const char *> stages[] = {
+            {"bad-profile",          "handoff-invalid"              },
+            {"package-alias",        "handoff-invalid"              },
+            {"legacy-span-mismatch", "legacy-span-mismatch"         },
+            {"bad-map",              "memory-map-invalid"           },
+            {"loader-alias",         "package-ownership-and-mapping"},
+            {"kernel-alias",         "kernel-mapping"               },
+            {"config-alias",         "boot-config-mapping"          },
+            {"stack-alias",          "ap-stack-mapping"             },
+            {"mtrr-alias",           "mtrr-mapping"                 },
+            {"mtrr-outside-map",     "mtrr-bounds"                  },
+            {"table-alias",          "package-ownership-and-mapping"},
+            {"hidden-table-alias",   "table-closure"                },
+            {"missing-page",         "package-ownership-and-mapping"},
+            {"table-efi-type",       "package-ownership-and-mapping"},
+            {"map-dump-limit",       "kernel-mapping"               },
+        };
+        for (const auto &stage : stages)
+            if (scenario == stage.first)
+                assert(serial_log.find(std::string("failed stage=") + stage.second +
+                                       " error=" + std::to_string(expected_boot)) != std::string::npos);
+        if (scenario == "missing-page")
+        {
+            assert(serial_log.find("reason=entry-not-present") != std::string::npos);
+            assert(serial_log.find("level=1") != std::string::npos);
+        }
+        if (scenario == "table-efi-type")
+        {
+            assert(serial_log.find("table owner found=1 type=9 start=0x200000") != std::string::npos);
+            assert(serial_log.find("reason=efi-ownership table=0x200000 index=") != std::string::npos);
+            assert(serial_log.find("reason=table-read-failed") != std::string::npos);
+            assert(serial_log.find("EFI[1] type=9 physical=0x200000") != std::string::npos);
+        }
+        if (scenario == "map-dump-limit")
+        {
+            assert(serial_log.find("EFI[255]") != std::string::npos);
+            assert(serial_log.find("EFI[256]") == std::string::npos);
+            assert(serial_log.find("dump truncated shown=256 total=301") != std::string::npos);
+        }
+    }
+    else
+    {
+        assert(serial_log.find("installer: memory proof passed tables=") != std::string::npos);
+        assert(serial_log.find("installer: memory proof failed") == std::string::npos);
+    }
     assert_unavailable();
     assert(installer::session_activate_native() == -19);
     assert(installer::session_boot_prepare(config, reinterpret_cast<void *>(config_virtual)) == -16);
+    assert(serial_log.find("failed stage=session-state error=-16") != std::string::npos);
     if (expected_boot)
     {
         assert(installer::session_packages_prepare() == -19);

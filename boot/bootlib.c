@@ -189,7 +189,8 @@ UINT64 part_strcmp(char *from_str, char *cmp_str, UINT64 size)
 char *Hex2Char(unsigned long long hex)
 {
     // 输出16进制
-    char  buf[32];
+    // The single-threaded bootloader consumes this string before the next call.
+    static char buf[32];
     char *p  = buf;
     char *re = buf;
     char  ch;

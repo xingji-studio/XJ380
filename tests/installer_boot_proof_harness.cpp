@@ -352,7 +352,11 @@ static void expect_bad_proof(const XJ_INSTALLER_HANDOFF &handoff, const boot_mem
                              Tables &tables, uint64_t map_physical = 0x80003, int error = -14)
 {
     installer::BootPackageProof proof = {{1, 1}, {1, 1}, 1, true};
-    expect(installer::prove_boot_packages(handoff, map, map_physical, tables.reader(), tables.root, &proof) == error);
+    installer::BootProofDiagnostic diagnostic = {};
+    auto                           reader     = tables.reader();
+    reader.diagnostic                         = &diagnostic;
+    expect(installer::prove_boot_packages(handoff, map, map_physical, reader, tables.root, &proof) == error);
+    expect(diagnostic.reason != nullptr);
     expect(!proof.valid && !proof.root.start && !proof.root.end && !proof.system.start && !proof.profile);
 }
 
@@ -509,9 +513,12 @@ static installer::TableWorkspace closure_workspace;
 
 static void expect_bad_closure(Tables &tables, installer::TableReader reader)
 {
+    installer::BootProofDiagnostic diagnostic = {};
+    reader.diagnostic                         = &diagnostic;
     closure_workspace.count = 42;
     expect(!installer::verify_table_closure(reader, tables.root, &closure_workspace));
     expect(closure_workspace.count == 0);
+    expect(diagnostic.reason != nullptr);
 }
 
 struct ClosurePackageReader
@@ -703,6 +710,45 @@ static void test_table_closure_workspace_boundary()
     expect(closure_workspace.count == 1);
 }
 
+static void test_failure_diagnostics()
+{
+    constexpr uint64_t physical = 0x80000000;
+    constexpr uint64_t address  = installer::direct_map_base + physical + 37;
+    Tables             tables;
+    tables.map(address, physical, 3);
+    auto reader                = tables.reader();
+    reader.gigabyte_pages      = false;
+    installer::Mapping mapping = {};
+    expect(!installer::resolve_mapping(reader, tables.root, address, &mapping));
+    unsigned reads_without_diagnostics        = tables.reads;
+    tables.reads                              = 0;
+    installer::BootProofDiagnostic diagnostic = {};
+    reader.diagnostic                         = &diagnostic;
+    expect(!installer::resolve_mapping(reader, tables.root, address, &mapping));
+    expect(tables.reads == reads_without_diagnostics);
+    expect(!mapping.physical && !mapping.remaining);
+    expect(strcmp(diagnostic.reason, "gigabyte-pages-unsupported") == 0);
+    expect(diagnostic.address == address && diagnostic.level == 3);
+    expect(diagnostic.index == unsigned((address >> 30) & 511));
+    expect(diagnostic.entry == tables.entry(address, 3));
+    expect(diagnostic.table != 0);
+
+    diagnostic            = {};
+    reader.gigabyte_pages = true;
+    expect(installer::resolve_mapping(reader, tables.root, address, &mapping));
+    expect(!diagnostic.reason);
+
+    Tables             wrong_physical;
+    constexpr uint64_t small_physical = 0x200000;
+    wrong_physical.map(installer::direct_map_base + small_physical, small_physical + page);
+    reader            = wrong_physical.reader();
+    reader.diagnostic = &diagnostic;
+    expect(!installer::verify_direct_span(reader, wrong_physical.root, small_physical, page));
+    expect(strcmp(diagnostic.reason, "direct-span-wrong-physical") == 0);
+    expect(diagnostic.address == installer::direct_map_base + small_physical && diagnostic.bytes == page);
+    expect(diagnostic.physical == small_physical + page);
+}
+
 int main()
 {
     test_leaf_sizes_and_boundaries();
@@ -714,5 +760,6 @@ int main()
     test_table_closure_sharing_and_package_alias();
     test_table_closure_cycles_faults_and_profiles();
     test_table_closure_workspace_boundary();
+    test_failure_diagnostics();
     printf("installer_boot_proof: %u checks passed; actual boot_memory/boot_proof, ASan/UBSan\n", checks);
 }

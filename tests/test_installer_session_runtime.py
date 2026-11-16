@@ -71,8 +71,8 @@ tcb_t get_current_task();
             header("cpu/regio.h", "#pragma once\n#include <stdint.h>\nuint64_t get_cr3();\nuint64_t get_rsp();\n")
             header("cpu/msr.h", "#pragma once\n#include <stdint.h>\nuint64_t rdmsr(uint32_t);\n")
             header("proto.hpp", "#pragma once\n#include <stdint.h>\nvoid asm_cpuid(uint32_t,uint32_t,uint32_t *,"
-                   "uint32_t *,uint32_t *,uint32_t *);\n")
-            header("krlibc.h", "#pragma once\n#include <cstdlib>\nvoid *runtime_malloc(size_t);\n"
+                   "uint32_t *,uint32_t *,uint32_t *);\nvoid write_serial_fmt_heapless(const char *, ...);\n")
+            header("krlibc.h", "#pragma once\n#include <cstdlib>\n#include <cstring>\nvoid *runtime_malloc(size_t);\n"
                    "void runtime_free(void *);\n#define malloc runtime_malloc\n#define free runtime_free\n")
             devfs = (PROVIDER / "include/fs/vfs/devfs.h").read_text()
             reference = re.search(r"struct DevfsBlockReference\s*\{.*?\};", devfs, re.S).group(0)
@@ -99,6 +99,7 @@ tcb_t get_current_task();
             allowed = ("__asan_", "__ubsan_", "__start_asan_globals", "__stop_asan_globals",
                        "_kernel_start", "__ksymtab_end", "memcpy", "memset",
                        "asm_cpuid(", "get_cr3(", "get_rsp(", "rdmsr(", "runtime_malloc(", "runtime_free(",
+                       "write_serial_fmt_heapless(",
                        "get_current_task(", "kernel_group", "scheduler_is_enabled(",
                        "installer_root_is_tmpfs_ready(",
                        "installer::retain_source(", "installer::publish_source(",
@@ -155,7 +156,8 @@ tcb_t get_current_task();
             scenarios = ("normal", "legacy", "bad-profile", "package-alias", "legacy-span-mismatch", "bad-map",
                          "loader-alias", "kernel-alias", "config-alias", "stack-alias", "mtrr-alias",
                          "mtrr-outside-map", "table-alias", "hidden-table-alias", "shared-table-branch",
-                         "missing-page", "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
+                         "missing-page", "table-efi-type", "map-dump-limit",
+                         "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
                          "oom-root", "oom-system", "arena-budget", "source-unsupported", "source-stale",
                          "source-missing", "source-publish-failure", "retained-source-invalidated",
                          "dual-ready", "dual-header", "dual-fat32-corrupt", "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
@@ -223,8 +225,11 @@ tcb_t get_current_task();
         login, _ = block(product, "else", close)
         self.assertIn("user_session_use_login();", login)
         provider = (PROVIDER / "kernel/main.cpp").read_text()
-        unavailable = provider.index('if (installer_mode) installer_boot_require(-EOPNOTSUPP,')
-        self.assertLess(unavailable, provider.index("user_session_use_login();", unavailable))
+        login = provider.index("user_session_use_login();")
+        unavailable = provider.rindex("if (installer_mode)", 0, login)
+        unavailable_block, closing = block(provider, "if (installer_mode)", unavailable)
+        self.assertIn("installer_boot_require(-EOPNOTSUPP,", unavailable_block)
+        self.assertLess(closing, login)
         self.assertNotIn("session_activate_native()", provider)
 
 

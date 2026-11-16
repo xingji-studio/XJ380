@@ -30,15 +30,19 @@ void print_dir()
     }
     for (int i = 0; i < count; i++)
     {
-        xtext_draw_mono_line(handle, *ab_x, *ab_y, fdir[i].filename, TERMINAL_TEXT_COLOR);
-        xtext_draw_mono_line(handle,
-                        *ab_x + 17 * xtext_mono_cell().width,
-                        *ab_y,
-                        fdir[i].filetype ? shell_tr("shell.fs.folder_c0dae5c3", "文件夹", "Folder") : shell_tr("shell.fs.file_873b4b0f", "文件", "File"),
-                        TERMINAL_TEXT_COLOR);
+        char *type = fdir[i].filetype ? shell_tr("shell.fs.folder_c0dae5c3", "文件夹", "Folder")
+                                     : shell_tr("shell.fs.file_873b4b0f", "文件", "File");
+        ptt_console_sp(fdir[i].filename);
+        int columns = xtext_metrics(XTEXT_FONT_MONO, 10, fdir[i].filename).advance_x / xtext_mono_cell().width;
+        int padding = columns < 17 ? 17 - columns : 1;
+        for (int space = 0; space < padding; ++space) ptt_console_sp((char *)" ");
+        ptt_console_sp(type);
         if (fdir[i].filetype == 0)
         {
-            xtext_draw_mono_line(handle, *ab_x + 24 * xtext_mono_cell().width, *ab_y, xcr_int2char(fdir[i].length), TERMINAL_TEXT_COLOR);
+            columns = xtext_metrics(XTEXT_FONT_MONO, 10, type).advance_x / xtext_mono_cell().width;
+            padding = columns < 7 ? 7 - columns : 1;
+            for (int space = 0; space < padding; ++space) ptt_console_sp((char *)" ");
+            ptt_console_sp(xcr_int2char(fdir[i].length));
         }
         newline();
     }

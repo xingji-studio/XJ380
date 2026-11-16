@@ -5,6 +5,7 @@
 char editor_buffer[8192];
 int  editor_cursor  = 0;
 bool editor_running = false;
+extern bool editor_line_ready;
 
 char *editor_read_file(char *filename)
 {
@@ -185,14 +186,22 @@ void text_editor(char *filename)
         char prompt[32];
         int  current_line = editor_count_lines(editor_buffer) - editor_count_lines(editor_buffer + editor_cursor) + 1;
         snprintf(prompt, sizeof(prompt), "EDIT[%d]:", current_line);
-        xtext_draw_mono_line(handle, 8, cur_y, prompt, TERMINAL_TEXT_COLOR);
+        ptt_console_sp(prompt);
 
         p_inbuf = 0;
-        while (p_inbuf == 0) {
-            __asm__ __volatile__("pause");
+        input_buf[0] = 0;
+        editor_line_ready = false;
+        while (!editor_line_ready)
+        {
+            shell_process_messages();
+            if (p_chbuffer) flush_buffer();
+            update_terminal_cursor_blink(16);
+            xapi_Sleep(16);
         }
+        editor_line_ready = false;
         input_buf[p_inbuf] = '\0';
-        strcpy(edit_cmd, input_buf);
+        strncpy(edit_cmd, input_buf, sizeof(edit_cmd) - 1);
+        edit_cmd[sizeof(edit_cmd) - 1] = 0;
 
         char  command = edit_cmd[0];
         char *args    = edit_cmd + 1;
