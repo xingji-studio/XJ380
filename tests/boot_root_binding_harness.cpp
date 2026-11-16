@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../OpenXJ380/include/efi/root_binding.h"
 #include "../OpenXJ380/include/efi/installer_handoff.h"
+#include "../OpenXJ380/include/installer/payloads.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -115,8 +116,10 @@ static EFI_STATUS read_boot_file(EFI_FILE_PROTOCOL *, const CHAR16 *path, void *
 // File/provenance service doubles for the binding-selection policy test.
 // Actual page allocation and protocol matching are covered independently by
 // test_installer_loader.py, which extracts both production loader helper blocks.
+struct BOOT_PACKAGE_DIAGNOSTIC {};
+static void boot_package_report(const char *, EFI_STATUS, const BOOT_PACKAGE_DIAGNOSTIC *) {}
 static EFI_STATUS read_boot_package(EFI_FILE_PROTOCOL *root, const CHAR16 *path, void **buffer, UINTN *size,
-                                     XJ_INSTALLER_PACKAGE_SPAN *span, UINT64 already)
+                                     XJ_INSTALLER_PACKAGE_SPAN *span, UINT64 already, BOOT_PACKAGE_DIAGNOSTIC *)
 {
     EFI_STATUS status = read_boot_file(root, path, buffer, size);
     if (!EFI_ERROR(status))

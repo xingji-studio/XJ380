@@ -79,12 +79,16 @@ fi
 tmp_iso="${out_iso}.tmp.$$"
 trap 'rm -f "$tmp_iso"' EXIT
 trap 'exit 1' HUP INT TERM
+# Share the FAT volume between El Torito optical boot and a GPT EFI System
+# Partition for raw USB writes. Keep its bytes intact: the streaming index
+# contains offsets relative to this volume, not to the outer ISO filesystem.
 xorriso -as mkisofs \
     -iso-level 3 \
     -V XJ380_INSTALLER \
     -eltorito-alt-boot \
     -e EFI/BOOT/efiboot.img \
     -no-emul-boot \
+    -efi-boot-part --efi-boot-image \
     -o "$tmp_iso" \
     "$iso_root" >/dev/null
 mv -f "$tmp_iso" "$out_iso"

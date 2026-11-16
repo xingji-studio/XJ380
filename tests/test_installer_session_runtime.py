@@ -67,7 +67,10 @@ using tcb_t = thread_control_block *;
 extern pcb_t kernel_group;
 tcb_t get_current_task();
 """)
-            header("task/scheduler.h", "#pragma once\nbool scheduler_is_enabled();\n")
+            header("task/scheduler.h", "#pragma once\n#include <stdint.h>\nbool scheduler_is_enabled();\n"
+                                       "void scheduler_sleep_ns(uint64_t);\n")
+            header("block_source.h", "#pragma once\n#include <efi/installer_handoff.h>\n#include <block_access.h>\n"
+                                     "int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *);\n")
             header("cpu/regio.h", "#pragma once\n#include <stdint.h>\nuint64_t get_cr3();\nuint64_t get_rsp();\n")
             header("cpu/msr.h", "#pragma once\n#include <stdint.h>\nuint64_t rdmsr(uint32_t);\n")
             header("proto.hpp", "#pragma once\n#include <stdint.h>\nvoid asm_cpuid(uint32_t,uint32_t,uint32_t *,"
@@ -100,7 +103,8 @@ tcb_t get_current_task();
                        "_kernel_start", "__ksymtab_end", "memcpy", "memset",
                        "asm_cpuid(", "get_cr3(", "get_rsp(", "rdmsr(", "runtime_malloc(", "runtime_free(",
                        "write_serial_fmt_heapless(",
-                       "get_current_task(", "kernel_group", "scheduler_is_enabled(",
+                       "get_current_task(", "kernel_group", "scheduler_is_enabled(", "scheduler_sleep_ns(",
+                       "block_source_match(",
                        "installer_root_is_tmpfs_ready(",
                        "installer::retain_source(", "installer::publish_source(",
                        "installer::read_stream_source(", "xjinstaller::stream_index_validate(",

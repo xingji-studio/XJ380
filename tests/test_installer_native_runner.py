@@ -89,6 +89,20 @@ def host_supervisor(work, fake):
 
 
 class InstallerNativeRunnerTests(unittest.TestCase):
+    def test_usb_sources_are_writable_clones_and_optical_source_stays_read_only(self):
+        for transport in ("optical", "usb", "usb2", "usb-hub"):
+            with self.subTest(transport=transport):
+                plan = {"source_transport": transport, "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+                command = RUNNER.qemu_command(Path("/tmp/usb-installer"), plan, "ahci")
+                source = next(arg for arg in command if arg.startswith("if=none,id=source,"))
+                if transport == "optical":
+                    self.assertIn("media=cdrom,readonly=on", source)
+                else:
+                    self.assertIn("readonly=off", source)
+                    self.assertNotIn("media=cdrom", source)
+                    self.assertTrue(any("usb-storage,id=installer-source" in arg for arg in command))
+                    self.assertEqual(any("usb-hub,id=sourcehub" in arg for arg in command), transport == "usb-hub")
+
     def test_cpu_selection_applies_to_installer_and_installed_boot(self):
         for installed in (False, True):
             for model in ("default", "qemu64", "max", "qemu64,+rdrand"):

@@ -73,6 +73,14 @@ static uint64_t whole_generation;
 static uint64_t source_bytes = 64ULL << 20;
 static uint32_t sector_bytes = 512;
 static bool source_read_fault;
+static bool usb_guard = true;
+static bool usb_disconnect_during_read;
+
+int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExtent &)
+{
+    assert_unlocked();
+    return usb_guard ? 0 : -EOPNOTSUPP;
+}
 
 size_t vfs_read(vfs_node_t selected, void *output, uint64_t offset, size_t bytes)
 {
@@ -85,6 +93,7 @@ size_t vfs_read(vfs_node_t selected, void *output, uint64_t offset, size_t bytes
     auto *data = static_cast<uint8_t *>(output);
     for (size_t i = 0; i < bytes; ++i) data[i] = uint8_t(((offset + i) / 512) ^ (offset + i));
     block_access_io_end(ticket);
+    if (usb_disconnect_during_read) usb_guard = false;
     return source_read_fault ? bytes - 1 : bytes;
 }
 
@@ -129,7 +138,8 @@ int main(int argc, char **argv)
     assert(argc == 2);
     const char *scenario = argv[1];
     bool streaming = !std::strcmp(scenario, "readonly_stream") ||
-                     !std::strcmp(scenario, "readonly_source_fault") || !std::strcmp(scenario, "stream_writable");
+                     !std::strcmp(scenario, "readonly_source_fault") || !std::strcmp(scenario, "stream_writable") ||
+                     !std::strncmp(scenario, "usb_", 4);
     if (!std::strcmp(scenario, "optical")) sector_bytes = 2048;
     if (streaming) sector_bytes = 2048;
     setup();
@@ -138,8 +148,20 @@ int main(int argc, char **argv)
     if (streaming)
     {
         input.flags = XJ_INSTALLER_SOURCE_READ_ONLY;
+        if (!std::strncmp(scenario, "usb_", 4))
+        {
+            input.transport = XJ_INSTALLER_SOURCE_USB;
+            input.flags = 0;
+            usb_guard = std::strcmp(scenario, "usb_unguarded");
+        }
         if (std::strcmp(scenario, "stream_writable")) device_ctl[1].write = nullptr;
         int result = installer::retain_source(input, &source, true);
+        if (!std::strcmp(scenario, "usb_unguarded"))
+        {
+            assert(result == -EOPNOTSUPP && !source.lease && !backend_io);
+            assert_idle();
+            return 0;
+        }
         if (!std::strcmp(scenario, "stream_writable"))
         {
             assert(result == -ESTALE && !backend_io && !source.lease);
@@ -148,6 +170,13 @@ int main(int argc, char **argv)
         }
         assert(!result && !source.reference.writable && source.read_only_stream);
         assert(installer::publish_source(&source) == 0);
+        if (!std::strcmp(scenario, "usb_disconnected"))
+        {
+            usb_guard = false;
+            assert(installer::validate_source(source) == -EOPNOTSUPP);
+            assert(!backend_io);
+            return 0;
+        }
         assert(block_access_unregister(1) == -EBUSY);
         uint64_t extents[] = {0, 4096, 4096, 4096, 16384, 4096};
         xjinstaller::StreamIndex index;
@@ -158,11 +187,14 @@ int main(int argc, char **argv)
         current = &worker;
         uint8_t data[4096];
         source_read_fault = !std::strcmp(scenario, "readonly_source_fault");
+        usb_disconnect_during_read = !std::strcmp(scenario, "usb_midread_disconnect");
+        if (usb_disconnect_during_read) std::memset(data, 0x5a, sizeof(data));
         result = installer::read_stream_source(&reader, 3072, data, sizeof(data));
         assert(!reader.busy && current->ime_storage_depth == 0);
-        if (source_read_fault)
+        if (source_read_fault || usb_disconnect_during_read)
         {
-            assert(result == -EIO && backend_io == 1);
+            assert(result == (source_read_fault ? -EIO : -EOPNOTSUPP) && backend_io == 1);
+            if (usb_disconnect_during_read) assert(data[0] == 0x5a);
             assert(installer::read_stream_source(&reader, 0, data, 1) == -EIO && backend_io == 1);
             assert(installer::validate_source(source) == -EIO);
         }

@@ -311,15 +311,15 @@ descriptor stride and excludes complete loader and bitmap storage.
 
 Complete PAK1/PAK2 validation uses bounded, retained kernel arenas. The actual
 LoadedImage DeviceHandle supplies a bounded device path and real PCI locations;
-built-in AHCI/NVMe/IDE registration supplies independent controller and device
-generations. A unique matching source registration is required, including its
+built-in AHCI/NVMe/IDE/xHCI-BOT registration supplies independent controller and
+device generations. A unique matching source registration is required, including its
 geometry and bridge path. Read-only 2048-byte source media are distinct from
 the factory's 512-byte target profile. Unknown transports, ambiguous/stale
 identities and unsupported paths fail closed. Source staging now retains the
 real devfs node by registration generation and a whole-source exclusion lease.
-Streaming uses an authenticated hardware read-only source and bounded kernel
-worker reads. Older resident media keeps its exclusive lease owned by the boot
-TCB. Publication retains this source lifetime to reboot; it does not publish a
+Streaming uses authenticated hardware read-only media or a native USB source
+guard and bounded kernel worker reads. Older resident media keeps its exclusive
+lease owned by the boot TCB. Publication retains this source lifetime to reboot; it does not publish a
 Ready installer session or transfer the boot TCB's exclusive I/O authority.
 
 The native target/job service issues monotonic opaque handles bound to
@@ -374,6 +374,54 @@ Build the supported ext4 installer ISO with:
 python3 tools/gen_ninja.py --out build.ninja
 ./ninja -f build.ninja installer.iso
 ```
+
+The ISO supports both UEFI optical boot (including a VMware virtual CD/DVD)
+and raw USB boot. Its GPT EFI System Partition and El Torito boot catalog
+reference the same FAT32 image, `EFI/BOOT/efiboot.img`, containing the EFI loader
+and `/installer` packages. The streaming index's volume-relative offsets remain
+valid through both boot paths; the FAT image is stored only once.
+
+Write the ISO to the whole USB device using raw/DD mode. ISO extraction or
+file-copy mode is not supported: copying the outer `EFI/BOOT/BOOTX64.EFI` leaves
+the installer packages inside `efiboot.img`, where that loader cannot find them.
+Repacking its contents into a different FAT filesystem also invalidates the
+streaming index's physical extents. In VMware, attach the same ISO as a virtual
+CD/DVD and use UEFI firmware as before.
+
+Native USB sources use the built-in xHCI/BOT driver and logical unit zero.
+The loader captures the complete PCI/USB/Hub/interface path and the actual
+physical disk and EFI-volume geometry. The native driver independently matches
+the controller and bounded port/interface chain before exposing partition nodes.
+UEFI zero-based port numbers are normalized from native one-based hub ports;
+temporary USB addresses and xHCI slot IDs do not identify the source.
+
+The initial bounded hub scan visits newly registered child hubs before returning,
+so installer bootstrap does not depend on workers before the scheduler opens.
+Later discovery can wait up to 15 seconds in a sleepable context. Installer-mode
+hotplug scans publish partition aliases without automounting them, and source
+provenance is published only after the discovery lease has been released.
+
+The selected USB source is software-protected before devfs/partition publication:
+its whole-device node has no write callback, and the BOT command path rejects
+writes independently, including writes through partition aliases. Hardware
+write-protection comes from SCSI MODE SENSE and remains separate from this source
+guard. Every retained source read reauthenticates the registered generation and
+guard, including after I/O. Disconnect invalidates that identity and quarantines
+source/DMA storage until reboot; reinserting a device at the same port cannot
+replace the old session. Unknown paths and ambiguous identities remain refused.
+
+The 2026-11-16 production ISO (1,469,569,024 bytes, SHA-256
+`67063449c71ee3ee0056a46a35786b5f9fba675c4108c4ff3eee9dc9614661c3`)
+entered the real installer GUI through writable USB 2.0, USB 3.0 and USB-hub
+clones, plus optical media, in QEMU/OVMF with 2 GiB RAM. All three USB cases
+also passed source-disconnect invalidation. The same exact ISO passed native
+installer root publication and user/graphics launch in VMware UEFI with a SATA
+CD/DVD and HPET enabled. VMware's screenshot API required guest login, so its
+evidence is serial output; QEMU GUI screenshots were inspected. Primary/backup
+GPT CRCs, the shared optical/USB FAT volume and all payload stream extents were
+independently checked. A separate smaller valid system package completed an
+actual USB streaming installation, guest-requested shutdown and independent
+Linux readback. Physical ThinkPad boot remains a hardware acceptance check.
 
 Component selection must close over directory ancestors and hardlink
 dependencies and revalidate the selected plan; skipping validated records is
@@ -492,12 +540,28 @@ python3 tests/test_ahci_flush.py
 python3 tests/test_block_source.py
 python3 tests/test_installer_loader.py
 python3 tests/test_installer_iso_preflight.py
+python3 tests/test_installer_iso_hybrid.py
+python3 tests/test_usb_installer_guard.py
+# Boot one exact product ISO through writable USB clones and optical media:
+python3 tests/run_installer_usb_qemu.py --source-iso out/XJ380-installer-usb.iso --disconnect
+# Check the same ISO in a new VMware UEFI CD/DVD VM (Windows/WSL with vmrun):
+python3 tests/run_installer_vmware_boot.py --iso out/XJ380-installer-usb.iso
 python3 -m unittest discover -s tests -p test_installer_build_profile.py -v
 python3 tests/test_installer_native_ui.py
 # After a completed product build, on disposable targets:
 python3 tests/run_native_installer_window_qemu.py --boot-image /tmp/production-fixture/fat32.img --profile smoke
 python3 tests/run_native_installer_window_qemu.py --boot-image /tmp/production-fixture/fat32.img --profile full --boot-smoke
 ```
+
+The USB runner freezes the ISO and extracts that image's own EFI, kernel and
+packages. It uses ordinary writable USB 2.0, USB 3.0 and hub-connected clones,
+checks native GUI entry, and can check disconnect invalidation. Its default
+scope ends at the GUI; `--install` additionally uses the real installation
+worker, guest-requested shutdown and independent Linux target readback. The
+VMware runner creates its own disposable VM/target, checks native GUI entry,
+attempts a screenshot and stops only that VM. Neither runner writes a physical
+USB drive or an existing VM disk. Emulator results do not establish physical
+ThinkPad compatibility.
 
 `python3 tests/test_installer_package.py -v` compiles the actual production
 validator with ASan/UBSan. It checks malformed/truncated fields, repaired-CRC
@@ -633,8 +697,9 @@ ext4 subspan shares the proven parent allocation and lifetime; the kernel
 allocates no second FAT32 record arena.
 
 The source keeps a whole-device exclusion lease and a real devfs reference.
-Streaming requires authenticated hardware read-only media and an unwritable
-node. A nonexclusive exclusion lease permits trusted kernel workers' reads
+Streaming requires authenticated hardware read-only media or the built-in USB
+source guard, together with an unwritable node. A nonexclusive exclusion lease
+permits trusted kernel workers' reads
 while blocking overlapping filesystem leases, deletion and re-registration.
 A bounded reader uses a 64 KiB aligned bounce buffer for 512/2048-byte devices;
 consumers use at most 128 KiB per chunk. No firmware handles survive

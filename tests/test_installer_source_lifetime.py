@@ -74,6 +74,7 @@ tcb_t get_current_task();
 #include <block_access.h>
 #include <efi/installer_handoff.h>
 int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *);
+int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExtent &);
 """)
             registry = (ROOT / "OpenXJ380/driver/block_access.cpp").read_text()
             (work / "registry.inc").write_text(host_core(registry))
@@ -103,7 +104,8 @@ int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *);
                      "rollback", "rollback_close_error", "rollback_release_error", "published", "quarantine",
                      "owner_death", "owner_reuse", "foreign_token", "shared_lease", "scan_lease", "registration",
                      "management_busy", "existing_shared", "existing_exclusive", "no_current_task",
-                     "registration_stream", "readonly_stream", "readonly_source_fault", "stream_writable")
+                     "registration_stream", "readonly_stream", "readonly_source_fault", "stream_writable",
+                     "usb_stream", "usb_unguarded", "usb_disconnected", "usb_midread_disconnect")
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             for case in cases:

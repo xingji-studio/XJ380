@@ -57,6 +57,8 @@ void write_serial_fmt_heapless(const char *format, ...)
 
 tcb_t get_current_task() { return current_task; }
 bool scheduler_is_enabled() { return scheduler_enabled; }
+void scheduler_sleep_ns(uint64_t) { assert(false); }
+int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *) { return -ENODEV; }
 bool installer_root_is_tmpfs_ready() { return root_ready; }
 
 void *runtime_malloc(size_t size)

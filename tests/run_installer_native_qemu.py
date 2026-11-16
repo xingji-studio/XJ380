@@ -281,6 +281,7 @@ def prepare(args, work):
             "cpu": getattr(args, "cpu", "max"),
             "virtio_rng": bool(getattr(args, "virtio_rng", False)),
             "streaming_source": streaming,
+            "source_transport": getattr(args, "source_transport", "optical"),
             "keyboard_control": getattr(args, "keyboard", False), "cases": []}
     budget = sum(inputs[key]["bytes"] for key in ("kernel", "efi", "root_pak", "system_pak"))
     automatic_mib = max(64, ((budget + 16 * MIB + 16 * MIB - 1) // (16 * MIB)) * 16)
@@ -313,11 +314,17 @@ def prepare(args, work):
         case.mkdir()
         iso = case / "source.iso"
         if source_iso is not None:
-            iso.symlink_to(source_iso.resolve())
+            if plan["source_transport"] == "optical":
+                iso.symlink_to(source_iso.resolve())
+            else:
+                shutil.copyfile(source_iso, iso)
+                with iso.open("r+b") as stream:
+                    stream.truncate(max(iso.stat().st_size, getattr(args, "usb_mib", 8192) * MIB))
         else:
             run("xorriso", "-as", "mkisofs", "-iso-level", "3", "-V", "XJ380_NATIVE_INSTALLER",
-                "-eltorito-alt-boot", "-e", "EFI/BOOT/efiboot.img", "-no-emul-boot", "-o", iso, iso_tree)
-            iso.chmod(0o444)
+                "-eltorito-alt-boot", "-e", "EFI/BOOT/efiboot.img", "-no-emul-boot",
+                "-efi-boot-part", "--efi-boot-image", "-o", iso, iso_tree)
+            iso.chmod(0o444 if plan["source_transport"] == "optical" else 0o600)
         target = case / "data.img"
         with target.open("xb") as stream:
             stream.truncate(plan["target_bytes"])
@@ -340,12 +347,22 @@ def qemu_command(case, plan, bus):
                 "-no-reboot", "-device", "ahci,id=installbus",
                 "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
                 "-device", "ide-hd,bus=installbus.0,drive=target,bootindex=0"]
+    transport = plan.get("source_transport", "optical")
+    if transport == "optical":
+        source = ["-drive", f"if=none,id=source,format=raw,media=cdrom,readonly=on,file={case / 'source.iso'}",
+                  "-device", "ide-cd,bus=installbus.0,drive=source,bootindex=0"]
+    else:
+        source = ["-drive", f"if=none,id=source,format=raw,cache=writeback,readonly=off,file={case / 'source.iso'}",
+                  "-device", "qemu-xhci,id=sourceusb" + (",p2=8,p3=0" if transport != "usb" else "")]
+        if transport == "usb-hub":
+            source += ["-device", "usb-hub,id=sourcehub,bus=sourceusb.0,port=1"]
+        port = "1.2" if transport == "usb-hub" else "1"
+        source += ["-device", f"usb-storage,id=installer-source,bus=sourceusb.0,port={port},drive=source,bootindex=0"]
     return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
             "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
             "-no-reboot", "-device", "ahci,id=installbus",
-            "-drive", f"if=none,id=source,format=raw,media=cdrom,readonly=on,file={case / 'source.iso'}",
-            "-device", "ide-cd,bus=installbus.0,drive=source,bootindex=0",
+            *source,
             "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
             "-device", "ide-hd,bus=installbus.1,drive=target" if bus == "ahci" else
             "nvme,drive=target,serial=XJ380-NATIVE-GUI"]
@@ -889,6 +906,8 @@ def main():
     parser.add_argument("--work", type=Path)
     parser.add_argument("--root-pak", type=Path)
     parser.add_argument("--source-iso", type=Path, help="test this exact built ISO instead of creating a carrier")
+    parser.add_argument("--source-transport", choices=("optical", "usb", "usb2", "usb-hub"), default="optical")
+    parser.add_argument("--usb-mib", type=int, default=8192, help="writable USB clone capacity; input ISO is unchanged")
     parser.add_argument("--kernel", type=Path, help="frozen production kernel matching the packages")
     parser.add_argument("--efi", type=Path, help="frozen production EFI loader matching the packages")
     parser.add_argument("--system-pak", type=Path)
