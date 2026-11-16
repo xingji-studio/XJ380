@@ -24,6 +24,19 @@ enum { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT,
        IME_FILE_LOOKUP, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE };
 using ImeFileOperation = int;
 static thread_local int error, held_locks;
+struct process;
+using pcb_t = process *;
+enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
+struct task
+{
+    pcb_t parent_group = nullptr;
+    TaskStatus status = RUNNING;
+    std::atomic<bool> referenced{false};
+    uint64_t tid = 1;
+};
+using tcb_t = task *;
+static thread_local tcb_t current;
+static tcb_t get_current_task() { return current; }
 static std::atomic<bool> policy_allows{true};
 static std::atomic<bool> deny_remove{false};
 static bool ime_vfs_access(vfs_node_t, const char *, ImeFileOperation operation)
@@ -139,6 +152,28 @@ static vfs_callback_t fs_callbacks[256];
 static int fs_nextid = 2;
 vfs_node_t vfs_node_alloc(vfs_node_t, const char *);
 errno_t vfs_close(vfs_node_t);
+void vfs_child_lock();
+void vfs_child_unlock();
+#ifdef VFS_TEST_REAL_FD_STATE
+int fd_share_description(fd_file_handle *, fd_file_handle *);
+int fd_retire_handle(fd_file_handle *);
+#else
+// Open-file state itself is covered by the FD production harness. This
+// fixture keeps the real VFS duplicate/reference-count boundary unchanged.
+static int fd_share_description(fd_file_handle *source, fd_file_handle *copy)
+{
+    assert(!held_locks);
+    copy->offset = source->offset;
+    copy->flags = source->flags;
+    return 0;
+}
+static int fd_retire_handle(fd_file_handle *handle)
+{
+    int error = vfs_close(handle->node);
+    checked_free(handle);
+    return error;
+}
+#endif
 vfs_node_t vfs_open(const char *);
 vfs_node_t vfs_open_no_follow(const char *);
 char *normalize_path(const char *);

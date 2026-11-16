@@ -98,10 +98,19 @@ jdk17-regression /tmp/java17-regression-01
 入口的后续参数传给最终的 `java17`，例如 `jdk17-regression /tmp/java17-int -Xint`。
 默认执行保持 JIT 开启。文件回归检查关闭后重新读取的内容；没有验证断电持久性或共享文件映射。
 线程等待和 join 有超时，工作线程失败会传回主线程；这些限制仅属于测试程序。
-汇总日志由同一 Bash 进程的内建命令逐行输出。现有 `dup` / `fork` 复制文件偏移，
-外部 `cat` 与父 shell 交替写入同一个重定向日志时曾覆盖开头内容；此处调整只修复回归报告，
-没有实现通用的跨进程 open-file-description 共享。主机还会检查汇总日志中的步骤顺序和全部用例，
-不能仅凭独立用例日志或退出码将残缺的报告判为通过。
+汇总日志通过普通的外部 `cat` 输出。内核为 `dup` / `fork` 得到的描述符保留共享的
+open file description，父 shell 和子进程交替写入重定向日志时继续使用同一个文件偏移。
+主机同时检查汇总日志中的步骤顺序和全部用例，不能仅凭独立用例日志或退出码
+将残缺的报告判为通过。
+
+共享状态包括文件偏移和 `F_SETFL` 状态标志，`FD_CLOEXEC` 仍属于单个描述符；
+对同一路径分别 `open` 不会共享偏移。常规读写、向量读写、目录遍历及定位操作按共享描述
+协调游标，双文件复制同时取得两个游标；`pread` / `pwrite` 使用显式偏移且不推进共享游标。
+fork 在调度门外准备文件表快照并保留句柄身份，关闭、复用 FD 或分配失败不会留下悬空引用。
+公开的 `fd_file_handle` 布局保持不变。语义参见
+[dup](https://man7.org/linux/man-pages/man2/dup.2.html)、
+[fork](https://man7.org/linux/man-pages/man2/fork.2.html) 和
+[pread/pwrite](https://man7.org/linux/man-pages/man2/pread.2.html)。
 
 ## 显式兼容配置及边界
 
@@ -151,6 +160,11 @@ JDK 17 的本地文件名编码来自 libc locale；缺少这些数据时会退�
 ## 回归
 
 ```sh
+python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
+python3 -m unittest discover -s tests -p test_fd_offsets.py -v
+python3 -m unittest discover -s tests -p test_file_io_scope.py -v
+python3 -m unittest discover -s tests -p test_vfs_readonly.py -v
+python3 -m unittest discover -s tests -p test_procfs_lifetime.py -v
 python3 -m unittest discover -s tests -p test_linux_abi.py -v
 python3 -m unittest discover -s tests -p test_linux_mkdir.py -v
 python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
@@ -184,6 +198,12 @@ manifest 依赖关系，以及实际文件内容。配合 `--jit-probe`，还会
 RCX、R11、R12、RAX、算术标志及 XMM0/XMM15。这个探针在主机 Linux 上校验测试逻辑，
 并在客体中重新验收；旧内核的反例保存在 `/tmp/xj380-jdk17-signal-before`。
 
+`--regression-probe` 也会运行 `tests/linux_fd_offsets.c` 生成的独立、无 libc 的 Linux ELF。
+六项测试覆盖 dup 家族和 fcntl、独立 open、定位 I/O、fork/exec 标准输出与错误重定向、
+三个进程并发写入和父子共享读取。并发测试不用 `O_APPEND`，逐条核对 300 条定长记录，
+不要求进程间的固定顺序。另以普通 Bash 和外部 `cat` 复现父子日志交替写入，
+读回核对全部六行内容；任一记录丢失、覆盖、撕裂或重复均不能通过。
+
 `--qemu` 指定系统模拟器，`--tcg-thread` 指定 TCG 主机线程模式；默认值为 PATH 中的
 `qemu-system-x86_64` 和 `multi`，实际版本、线程模式及完整启动命令均保存在证据中。
 修复信号返回后，QEMU 6.2.0 四核多线程 TCG 仍曾在 javac 的 C1 方法入口执行出混合的新旧
@@ -202,7 +222,41 @@ RCX、R11、R12、RAX、算术标志及 XMM0/XMM15。这个探针在主机 Linux
 旧探针使用 `PrintCompilation`，会输出大量被排除的方法；单核 TCG 下曾因逐行磁盘日志超时。
 当前探针使用 XML 记录并保留原始输出，减少日志 I/O，未改变编译或执行条件。
 
-## Java 功能回归阶段记录（2026-11-16）
+## 共享文件偏移修复与 Java 复验（2026-11-16）
+
+隔离构建以父仓库 `50db67f0`、内核子模块 `b5257b0` 的已提交 USB 安装器基线为基础，
+加入共享描述状态、fork 快照和 I/O 修复提交 `f026301`。未纳入其他任务尚未提交的改动。
+同一份内核、JDK 和入口通过正常登录、桌面及 busyterm 验收：
+
+| 配置 | QEMU | 文件偏移与日志 | Java 默认 mixed mode | 强制 JIT | Java 退出后的 GUI |
+| --- | --- | --- | --- | --- | --- |
+| 1 核 | 6.2.0，多线程 TCG | 6/6，300 条记录，日志完整 | 6/6，退出码 0 | 6/6，主方法 C1/C2 | 未扩展 |
+| 4 核 | 10.2.4，多线程 TCG | 6/6，300 条记录，日志完整 | 6/6，退出码 0 | 6/6，主方法 C1/C2 | 第二终端、控制中心正常 |
+
+每轮从空目录在系统内编译依赖和主程序、打包两个 JAR，再执行六项 Java 回归；
+主机独立读回 class、JAR、文本与二进制文件和编译 XML。默认执行保留 JIT，
+汇总日志恢复普通 `cat`，未用追加模式或父子串行写日志的适配绕开共享偏移问题。
+同一探针在旧内核的 dup 用例失败，普通 shell 重定向也出现开头内容被覆盖；
+反例与修复后的原始日志均保留。
+
+初始全量构建 830/830、两次更新已提交 USB 基线后的增量构建 21/21、12/12，
+以及 48 项相关主机测试通过。
+主机生命周期测试另覆盖 fork 分配失败回滚、关闭与 FD 复用、并发游标、反向双文件复制、
+部分复制失败，以及操作中止后的回收；使用 ASan/UBSan 检查内存与未定义行为。
+活动游标的持有线程被强制终止时，该共享描述后续游标操作返回 `EIO`，避免猜测部分写入的位置；
+详细锁和生命周期约束见 `OpenXJ380/docs/SCHEDULER_AND_LOCKING.md`。
+
+交付镜像为 `out/XJ380-jdk17-fd-offset.img`（962 MiB），不包含测试账户或预编译回归 JAR。
+读回核对 GPT/引导绑定、JDK 与终端清单、locale 和回归源码，内核及运行配置与客体验收一致。
+汇总为 `out/jdk17/fd-offset-acceptance.json`，镜像校验为 `out/jdk17/fd-offset-image.json`；
+客体产物、日志、XML 和桌面截图保存在 `out/jdk17/fd-offset-{1,4}cpu`，
+旧内核反例及主机检查日志保存在 `out/jdk17/fd-offset-diagnostics`。
+原始测试镜像与记录位于 `/tmp/xj380-fd-offset-{1,4}cpu`。
+
+本次覆盖共享描述的文件游标和所列 Java 用例；未扩展到实机、KVM、其他 GC、长期压力、
+不同 open 之间的原子追加或通用共享映射。四核模拟器要求和显式模块映射适配仍如上文。
+
+## Java 功能回归阶段记录（2026-11-16，共享偏移修复前）
 
 隔离构建更新到父仓库 `2595452c` 和内核子模块 `3a91d38` 的已提交安装器基线，
 再加入本轮内核修复 `0f5378b`；未纳入其他任务尚未提交的改动。
@@ -232,8 +286,8 @@ manifest 依赖关系及实际中文文本和二进制文件；强制编译运�
 更新失败、汇总日志覆盖，以及登录/静默启动重试保存在 `out/jdk17/regression-diagnostics`。
 测试启动脚本增加可见开始消息并等待登录框和实际焦点事件；未替换终端或桌面 ELF。
 
-本轮未覆盖通用跨进程文件偏移共享、其他 GC、网络/构建工具、长期压力或实机运行；
-模拟器差异和 Bash 日志适配的范围见上文。
+该阶段未覆盖通用跨进程文件偏移共享，曾使用 Bash 内建日志输出适配；
+后续共享偏移修复和普通 `cat` 复验见上一节。其他 GC、网络/构建工具、长期压力和实机仍需扩展。
 
 ## 客体 JAR 阶段记录（2026-11-16）
 

@@ -25,6 +25,9 @@ class MessageQueueTests(unittest.TestCase):
         pipe = (ROOT / 'OpenXJ380/driver/fs/vfs/pipefs.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-message-queue-') as directory:
             work = Path(directory)
+            types = (ROOT / 'OpenXJ380/include/fs/vfs/vfs.h').read_text()
+            start = types.index('enum {\n    file_none')
+            (work / 'vfs_types.inc').write_text(types[start:types.index('};', start) + 2])
             (work / 'fd_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
             (work / 'fd.inc').write_text(strip((ROOT / 'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
             (work / 'pipe_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/pipe.h').read_text()))

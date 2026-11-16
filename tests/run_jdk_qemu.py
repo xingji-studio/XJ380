@@ -20,6 +20,7 @@ from run_busyterm_qemu import TerminalVM, partition, read_result
 from run_browser_qemu import read_ppm
 from run_native_ext4_qemu import ROOT, run
 import jdk_regression
+import fd_offsets
 
 sys.path.insert(0, str(ROOT))
 from tools import jdk_runtime, ninja_build as build
@@ -48,6 +49,7 @@ def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe, regr
     if regression_probe:
         prepare_empty_output(home, "regression-out")
         prepare_empty_output(home, "regression-jit-data")
+        prepare_fd_offsets(home)
         jdk_regression.build_signal_probe(ROOT / "tests/linux_signal_roundtrip.S", home / "linux-signal-roundtrip")
     write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe, regression_probe)
     return run_id
@@ -56,6 +58,12 @@ def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe, regr
 def prepare_compile_output(home, enabled):
     if enabled:
         prepare_empty_output(home, "javac-out")
+
+
+def prepare_fd_offsets(home):
+    prepare_empty_output(home, "fd-offset-out")
+    (home / "fd-fragment.txt").write_text(fd_offsets.FRAGMENT)
+    fd_offsets.build_probe(ROOT / "tests/linux_fd_offsets.c", home / "linux-fd-offsets")
 
 
 def prepare_empty_output(home, name):
@@ -119,6 +127,7 @@ def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar
             "printf '%s\\n' $? > /users/runtimeprobe/compiled-hello.status\n"
         )
     if regression_probe:
+        script += fd_offsets.guest_checks()
         script += (
             "/users/runtimeprobe/linux-signal-roundtrip > /users/runtimeprobe/signal-roundtrip.txt 2>&1\n"
             "printf '%s\\n' $? > /users/runtimeprobe/signal-roundtrip.status\n"
@@ -319,6 +328,7 @@ def main():
             if args.regression_probe:
                 prepare_empty_output(stage / "users/runtimeprobe", "regression-out")
                 prepare_empty_output(stage / "users/runtimeprobe", "regression-jit-data")
+                prepare_fd_offsets(stage / "users/runtimeprobe")
                 jdk_regression.build_signal_probe(ROOT / "tests/linux_signal_roundtrip.S",
                                                   stage / "users/runtimeprobe/linux-signal-roundtrip")
             write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode,
@@ -340,6 +350,9 @@ def main():
             result["jar_output_empty_before_boot"] = True
         if args.regression_probe:
             result["regression_output_empty_before_boot"] = True
+            result["fd_output_empty_before_boot"] = True
+            result["fd_probe_sha256"] = jdk_runtime.digest(stage / "users/runtimeprobe/linux-fd-offsets")
+            result["fd_probe_source_sha256"] = jdk_runtime.digest(ROOT / "tests/linux_fd_offsets.c")
             result["regression_sources_sha256"] = {
                 path.relative_to(stage).as_posix(): jdk_runtime.digest(path)
                 for path in sorted((stage / "apps/java/regression").rglob("*")) if path.is_file()}
@@ -406,6 +419,7 @@ def main():
             assert "HelloWorld on XJ380" in compiled_hello.splitlines(), result
             assert result["hello_compilations"], "HelloWorld.main did not produce JIT compilation evidence"
         if args.regression_probe:
+            result["fd_offsets"] = fd_offsets.inspect_outputs(evidence / "runtimeprobe")
             result["signal_roundtrip_status"] = read_result(root, "signal-roundtrip.status")
             result["signal_roundtrip_output"] = read_result(root, "signal-roundtrip.txt")
             assert result["signal_roundtrip_status"] == "0", result["signal_roundtrip_output"]

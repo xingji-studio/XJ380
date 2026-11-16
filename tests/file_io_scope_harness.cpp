@@ -87,6 +87,18 @@ public:
     fd_file_handle *get() { assert(pinned); return &handle; }
     ~FdOperation() { if (pinned) { assert(pins == 1); --pins; } }
 };
+class FdPositionScope
+{
+    bool acquired = false;
+public:
+    int acquire(FdOperation &)
+    {
+        assert(irq == expected_irq && !child_locked && pins == 1);
+        acquired = true;
+        return 0;
+    }
+    ~FdPositionScope() { if (acquired) assert(irq == expected_irq && !child_locked && pins == 1); }
+};
 #define unlikely(value) (value)
 #define SYSCALL_FAULT_(error) ((uint64_t)-(error))
 constexpr size_t USER_PATH_MAX = 4096;

@@ -16,26 +16,18 @@ if [ "${#contents[@]}" -ne 0 ]; then
     exit 1
 fi
 mkdir "$work/dependency-classes" "$work/app-classes" "$work/data"
-emit_log() {
-    local line
-    # Keep reporting in this shell: duplicated/forked file handles currently
-    # copy their offsets, so an external cat can overwrite a redirected log.
-    while IFS= read -r line || [ -n "$line" ]; do
-        printf '%s\n' "$line"
-    done < "$1"
-}
 run_step() {
     local name=$1
     shift
     printf 'STEP_START %s\n' "$name"
     if "$@" > "$work/$name.txt" 2>&1; then
         printf '0\n' > "$work/$name.status"
-        emit_log "$work/$name.txt"
+        cat "$work/$name.txt"
         printf 'STEP_PASS %s\n' "$name"
     else
         local status=$?
         printf '%s\n' "$status" > "$work/$name.status"
-        emit_log "$work/$name.txt" >&2
+        cat "$work/$name.txt" >&2
         printf 'STEP_FAIL %s status=%s\n' "$name" "$status" >&2
         return "$status"
     fi

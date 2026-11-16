@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Actual VFS, FD registry and procfs lifecycle bodies; platform/metrics seams.
+#define VFS_TEST_REAL_FD_STATE 1
 #include "vfs_fixture.inc"
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -17,7 +18,6 @@ struct lock_queue
     spin_t lock;
     size_t size = 0, next_index = 0;
 };
-enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
 struct process
 {
     uint64_t pid = 0;
@@ -31,23 +31,17 @@ struct process
     size_t argc = 0;
     char *exe_path = nullptr;
     uint32_t uid = 1000, gid = 1000;
+    bool notify_pcor_registered = false;
+    uint64_t notify_pcor_func = 0;
+    int notify_pcor_pipe_write_fd = -1;
 };
-using pcb_t = process *;
-struct task
-{
-    pcb_t parent_group = nullptr;
-    TaskStatus status = RUNNING;
-    std::atomic<bool> referenced{false};
-    uint64_t tid = 1;
-};
-using tcb_t = task *;
-static thread_local tcb_t current;
 static thread_local bool irq_enabled = true;
 static std::atomic<bool> scheduling{true};
-static tcb_t get_current_task() { return current; }
 static bool scheduler_is_enabled() { return scheduling; }
 static bool scheduler_task_referenced(tcb_t owner) { return owner->referenced.load(); }
 static void scheduler_yield() { assert(!held_locks && scheduling); std::this_thread::yield(); }
+// Fork table construction is exercised by the separate FD harness.
+static lock_queue *queue_init() { return nullptr; }
 static uint64_t get_rflags() { return irq_enabled ? 1ULL << 9 : 0; }
 static void test_irq_disable() { irq_enabled = false; }
 static void test_irq_enable() { irq_enabled = true; }
@@ -279,13 +273,12 @@ static void retired()
     auto *handle = static_cast<proc_handle_t *>(comm->handle);
     assert(!handle->task && handle->process);
     assert(vfs_uses_managed_lifetime(comm));
-    fd_file_handle source = {};
-    source.node = comm;
-    source.flags = O_RDONLY;
-    fd_file_handle *duplicate = fd_dup(&source);
+    auto *source = static_cast<fd_file_handle *>(checked_calloc(1, sizeof(fd_file_handle)));
+    source->node = comm;
+    source->flags = O_RDONLY;
+    fd_file_handle *duplicate = fd_dup(source);
     assert(duplicate && duplicate->node == comm && comm->refcount == 3);
-    assert(vfs_close(duplicate->node) == 0);
-    checked_free(duplicate);
+    assert(fd_retire_handle(duplicate) == 0);
     assert(comm->refcount == 2);
     assert(vfs_mkfile("/proc/42/forbidden") == -1 && vfs_last_error() == EROFS);
     assert(vfs_rename(comm, "/proc/42/renamed") == -1 && vfs_last_error() == EROFS);
@@ -295,7 +288,7 @@ static void retired()
     assert(!vfs_open_metadata("/proc/42/comm", false));
     assert_retired(comm); // The PCB has already been deleted under ASan.
     assert(retired_contexts && procfs_root->refcount > 1);
-    assert(vfs_close(comm) == 0);
+    assert(fd_retire_handle(source) == 0);
     finish();
 }
 
