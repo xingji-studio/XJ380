@@ -1670,7 +1670,7 @@ def main() -> None:
     terminal_runtime_inputs = [
         "tools/terminal_runtime.py", "tools/elf_runtime.py", "tools/terminal_runtime.lock.json",
         "resources/busyterm/bashrc", "resources/apps/busybox",
-        "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17",
+        "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17", "resources/jdk17/javac17",
         "resources/jdk17/HelloWorld.java",
     ]
     n.comment("VDISK_FS is read at packaging time: ext4 root + FAT32 ESP by default; FAT32 selects all-FAT32.")

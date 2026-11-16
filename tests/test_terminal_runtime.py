@@ -77,6 +77,18 @@ class TerminalRuntimeTests(unittest.TestCase):
         self.assertEqual((self.root / "lib/x86_64-linux-gnu/libc.so.6").read_bytes(),
                          self.packages["glibc"]["usr/lib/libc.so.6"])
 
+    def test_pinned_utf8_locale_is_installed_and_integrity_checked(self):
+        locale_name = 'usr/lib/locale/C.utf8/LC_CTYPE'
+        files = {**self.packages['glibc'], locale_name: b'pinned UTF-8 locale data'}
+        self.lock['packages'][0] = self.package('glibc', files)
+        self.stage()
+        locale = self.root / locale_name
+        self.assertEqual(locale.read_bytes(), files[locale_name])
+        runtime.validate(self.root, self.lock)
+        locale.write_bytes(b'changed locale data')
+        with self.assertRaisesRegex(ValueError, 'changed after locked staging'):
+            runtime.validate(self.root, self.lock)
+
     def test_musl_and_development_linker_scripts_are_preserved(self):
         for name, content in {"lib/libc.so": b"musl runtime", "usr/lib/libc.so": b"existing development script"}.items():
             path = self.root / name

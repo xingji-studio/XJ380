@@ -22,7 +22,7 @@ from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
-def prepare(stage, work, execution_mode, jit_probe):
+def prepare(stage, work, execution_mode, jit_probe, javac_probe):
     build.stage_full_system(stage, include_linux_compat=False)
     lock = jdk_runtime.load_lock()
     jdk_runtime.stage(stage, jdk_runtime.cache_path(), lock)
@@ -38,11 +38,20 @@ def prepare(stage, work, execution_mode, jit_probe):
         struct.pack("<i4x", 2) + account("Root", 0, "") + account("runtimeprobe", 2, "jdk123") + bytes(168 * 126))
     (stage / "settings.json").write_text(json.dumps({"input_method": {"mode": "en"}}))
     run_id = uuid.uuid4().hex
-    write_guest_script(home, run_id, execution_mode, jit_probe)
+    prepare_compile_output(home, javac_probe)
+    write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe)
     return run_id
 
 
-def write_guest_script(home, run_id, execution_mode, jit_probe):
+def prepare_compile_output(home, enabled):
+    if enabled:
+        destination = home / "javac-out"
+        destination.mkdir(exist_ok=True)
+        if destination.is_symlink() or any(destination.iterdir()):
+            raise ValueError("guest javac output must be an empty directory before boot")
+
+
+def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe):
     options = "-XX:ErrorFile=/users/runtimeprobe/hs_err_pid%p.log"
     if execution_mode == "int":
         options += " -Xint"
@@ -54,7 +63,21 @@ def write_guest_script(home, run_id, execution_mode, jit_probe):
         f"JDK_SMOKE_OPTIONS='{options}'\n"
         "java17 $JDK_SMOKE_OPTIONS -version > /users/runtimeprobe/version.txt 2>&1\n"
         "printf '%s\\n' $? > /users/runtimeprobe/version.status\n"
-        "java17 $JDK_SMOKE_OPTIONS -cp /apps/java HelloWorld > /users/runtimeprobe/hello.txt 2>&1\n"
+    )
+    classpath = "/apps/java"
+    if javac_probe:
+        classpath = "/users/runtimeprobe/javac-out"
+        compiler_options = " ".join("-J" + option for option in options.split())
+        script += (
+            f"javac17 {compiler_options} -J-XshowSettings:properties -version "
+            "> /users/runtimeprobe/javac-version.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/javac-version.status\n"
+            f"javac17 {compiler_options} -d {classpath} /apps/java/HelloWorld.java "
+            "> /users/runtimeprobe/javac.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/javac.status\n"
+        )
+    script += (
+        f"java17 $JDK_SMOKE_OPTIONS -cp {classpath} HelloWorld > /users/runtimeprobe/hello.txt 2>&1\n"
         "printf '%s\\n' $? > /users/runtimeprobe/hello.status\n"
     )
     if jit_probe:
@@ -64,7 +87,7 @@ def write_guest_script(home, run_id, execution_mode, jit_probe):
         script += (
             "java17 $JDK_SMOKE_OPTIONS -Xcomp -Xbatch -XX:+UnlockDiagnosticVMOptions -XX:+LogCompilation "
             "-XX:LogFile=/users/runtimeprobe/compiled-hello.xml -XX:CompileCommand=quiet "
-            "-XX:CompileCommand=compileonly,HelloWorld::main -cp /apps/java HelloWorld "
+            f"-XX:CompileCommand=compileonly,HelloWorld::main -cp {classpath} HelloWorld "
             "> /users/runtimeprobe/compiled-hello.txt 2>&1\n"
             "printf '%s\\n' $? > /users/runtimeprobe/compiled-hello.status\n"
         )
@@ -83,6 +106,11 @@ def compiled_hello_methods(log):
         fields = ("compile_id", "compiler", "level", "entry", "size", "method")
         records.append({name: method.get(name) for name in fields})
     return records
+
+
+def runtime_properties(log):
+    return {name.strip(): value.strip() for name, value in
+            (line.split(" = ", 1) for line in log.splitlines() if " = " in line)}
 
 
 def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
@@ -150,6 +178,20 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
             if vm.process.poll() is None:
                 time.sleep(2)  # Drain asynchronous fault diagnostics before stopping QEMU.
                 vm.screenshot("jdk-failure")
+                try:
+                    vm.monitor("stop")
+                    try:
+                        diagnostic = ""
+                        for cpu in range(cpus):
+                            diagnostic += vm.monitor("cpu " + str(cpu))
+                            diagnostic += vm.monitor("info registers")
+                            diagnostic += vm.monitor("x/80gx $rsp")
+                        (folder / "failure-stacks.log").write_text(diagnostic)
+                    finally:
+                        vm.monitor("cpu 0")
+                        vm.monitor("cont")
+                except Exception as error:
+                    (folder / "diagnostic-error.txt").write_text(str(error))
             raise
         finally:
             if vm.process.poll() is None:
@@ -166,6 +208,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--execution-mode", choices=("mixed", "int"), default="mixed")
     parser.add_argument("--jit-probe", action="store_true", help="compile and execute HelloWorld.main synchronously")
+    parser.add_argument("--javac-probe", action="store_true", help="compile HelloWorld.java inside the guest before executing")
     parser.add_argument("--gui-regression", action="store_true", help="launch another terminal and use Control Center")
     parser.add_argument("--reuse-stage", action="store_true", help="rebuild the owned image from its existing stage")
     args = parser.parse_args()
@@ -177,6 +220,7 @@ def main():
     lock = jdk_runtime.load_lock()
     result = {"status": "FAIL", "cpus": args.cpus, "jdk": lock["version"], "profile": "/usr/bin/java17",
               "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
+              "javac_probe_requested": args.javac_probe,
               "archive_sha256": lock["sha256"]}
     try:
         if args.reuse_stage:
@@ -184,13 +228,18 @@ def main():
             run_id = (evidence / "run-id").read_text().strip()
             jdk_runtime.stage(stage, jdk_runtime.cache_path(), jdk_runtime.load_lock())
             jdk_runtime.validate(stage, jdk_runtime.load_lock())
-            write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode, args.jit_probe)
+            prepare_compile_output(stage / "users/runtimeprobe", args.javac_probe)
+            write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode, args.jit_probe, args.javac_probe)
         else:
-            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe)
+            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe, args.javac_probe)
             (evidence / "run-id").write_text(run_id + "\n")
         result["kernel_sha256"] = jdk_runtime.digest(stage / "system/kernel.krl")
         result["compat_sha256"] = jdk_runtime.digest(stage / lock["home"] / "xj380/libxj380jdk17.so")
         result["profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/java17")
+        if args.javac_probe:
+            result["javac_profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/javac17")
+            result["javac_output_empty_before_boot"] = True
+            result["hello_source_sha256"] = jdk_runtime.digest(stage / "apps/java/HelloWorld.java")
         spec = importlib.util.spec_from_file_location("jdk_images", ROOT / "OpenXJ380/tools/make_disk_image.py")
         images = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(images)
@@ -208,6 +257,25 @@ def main():
         result["hello"] = read_result(root, "hello.txt")
         result["version_status"] = read_result(root, "version.status")
         result["hello_status"] = read_result(root, "hello.status")
+        if args.javac_probe:
+            compiler_settings = read_result(root, "javac-version.txt")
+            result["javac_version"] = next(
+                (line for line in compiler_settings.splitlines() if line.startswith("javac 17.")), "")
+            properties = runtime_properties(compiler_settings)
+            result["filename_encoding"] = properties.get("sun.jnu.encoding")
+            result["javac_version_status"] = read_result(root, "javac-version.status")
+            result["javac_status"] = read_result(root, "javac.status")
+            result["javac_output"] = read_result(root, "javac.txt")
+            assert result["javac_version_status"] == result["javac_status"] == "0", result
+            assert result["javac_version"].startswith("javac 17."), result
+            assert result["filename_encoding"] == "UTF-8", result
+            generated = evidence / "runtimeprobe/javac-out/HelloWorld.class"
+            bytecode = generated.read_bytes()
+            assert len(bytecode) >= 10 and bytecode[:4] == b"\xca\xfe\xba\xbe", "invalid guest-produced class file"
+            result["guest_class_major"] = struct.unpack_from(">H", bytecode, 6)[0]
+            assert result["guest_class_major"] == 61, "guest javac did not produce Java 17 bytecode"
+            result["guest_class_sha256"] = jdk_runtime.digest(generated)
+            result["guest_classpath"] = "/users/runtimeprobe/javac-out"
         assert result["version_status"] == result["hello_status"] == "0", result
         assert 'openjdk version "17.' in result["version"], result
         assert ("mixed mode" if args.execution_mode == "mixed" else "interpreted mode") in result["version"], result

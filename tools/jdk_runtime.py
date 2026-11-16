@@ -120,6 +120,7 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
         for source, name, mode in (
             (ROOT / "out/jdk17/libxj380jdk17.so", lock["home"] + "/xj380/libxj380jdk17.so", 0o755),
             (ROOT / "resources/jdk17/java17", "usr/bin/java17", 0o755),
+            (ROOT / "resources/jdk17/javac17", "usr/bin/javac17", 0o755),
         ):
             replace_file(root, name, source.read_bytes(), mode)
             files["/" + name] = digest(root / name)

@@ -128,7 +128,11 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
                     if member.name.startswith("/") or ".." in parts:
                         raise ValueError(f"unsafe package member: {member.name}")
                     library = package["name"] == "glibc" and len(parts) == 3 and parts[:2] == ("usr", "lib")
-                    selected = (library or name == "usr/bin/bash" or name.startswith("usr/share/licenses/")
+                    # JDK 17 derives native filename encoding from libc's
+                    # locale; C.UTF-8 data belongs to this same pinned glibc.
+                    utf8_locale = package["name"] == "glibc" and name.startswith("usr/lib/locale/C.utf8/")
+                    selected = (library or utf8_locale or name == "usr/bin/bash"
+                                or name.startswith("usr/share/licenses/")
                                 or (package["name"] == "bash" and name.startswith("etc/bash/")))
                     if name == "props.plist":
                         name = f"system/licenses/terminal-runtime/{package['name']}.plist"
