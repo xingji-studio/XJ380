@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the pinned Linux OpenJDK on the production desktop in an owned ext4 image."""
 import argparse
+import hashlib
 import importlib.util
 import json
 import mmap
@@ -13,6 +14,7 @@ import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 
 from run_busyterm_qemu import TerminalVM, partition, read_result
 from run_native_ext4_qemu import ROOT, run
@@ -22,7 +24,7 @@ from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
-def prepare(stage, work, execution_mode, jit_probe, javac_probe):
+def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe):
     build.stage_full_system(stage, include_linux_compat=False)
     lock = jdk_runtime.load_lock()
     jdk_runtime.stage(stage, jdk_runtime.cache_path(), lock)
@@ -39,19 +41,25 @@ def prepare(stage, work, execution_mode, jit_probe, javac_probe):
     (stage / "settings.json").write_text(json.dumps({"input_method": {"mode": "en"}}))
     run_id = uuid.uuid4().hex
     prepare_compile_output(home, javac_probe)
-    write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe)
+    if jar_probe:
+        prepare_empty_output(home, "jar-out")
+    write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe)
     return run_id
 
 
 def prepare_compile_output(home, enabled):
     if enabled:
-        destination = home / "javac-out"
-        destination.mkdir(exist_ok=True)
-        if destination.is_symlink() or any(destination.iterdir()):
-            raise ValueError("guest javac output must be an empty directory before boot")
+        prepare_empty_output(home, "javac-out")
 
 
-def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe):
+def prepare_empty_output(home, name):
+    destination = home / name
+    destination.mkdir(exist_ok=True)
+    if destination.is_symlink() or any(destination.iterdir()):
+        raise ValueError("guest output must be an empty directory before boot: " + name)
+
+
+def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe, jar_probe=False):
     options = "-XX:ErrorFile=/users/runtimeprobe/hs_err_pid%p.log"
     if execution_mode == "int":
         options += " -Xint"
@@ -76,8 +84,20 @@ def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe):
             "> /users/runtimeprobe/javac.txt 2>&1\n"
             "printf '%s\\n' $? > /users/runtimeprobe/javac.status\n"
         )
+    launch = f"-cp {classpath} HelloWorld"
+    if jar_probe:
+        archive = "/users/runtimeprobe/jar-out/HelloWorld.jar"
+        tool_options = " ".join("-J" + option for option in options.split())
+        script += (
+            f"jar17 {tool_options} --version > /users/runtimeprobe/jar-version.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/jar-version.status\n"
+            f"jar17 {tool_options} --create --file {archive} --main-class HelloWorld "
+            f"-C {classpath} HelloWorld.class > /users/runtimeprobe/jar.txt 2>&1\n"
+            "printf '%s\\n' $? > /users/runtimeprobe/jar.status\n"
+        )
+        launch = f"-jar {archive}"
     script += (
-        f"java17 $JDK_SMOKE_OPTIONS -cp {classpath} HelloWorld > /users/runtimeprobe/hello.txt 2>&1\n"
+        f"java17 $JDK_SMOKE_OPTIONS {launch} > /users/runtimeprobe/hello.txt 2>&1\n"
         "printf '%s\\n' $? > /users/runtimeprobe/hello.status\n"
     )
     if jit_probe:
@@ -87,7 +107,7 @@ def write_guest_script(home, run_id, execution_mode, jit_probe, javac_probe):
         script += (
             "java17 $JDK_SMOKE_OPTIONS -Xcomp -Xbatch -XX:+UnlockDiagnosticVMOptions -XX:+LogCompilation "
             "-XX:LogFile=/users/runtimeprobe/compiled-hello.xml -XX:CompileCommand=quiet "
-            f"-XX:CompileCommand=compileonly,HelloWorld::main -cp {classpath} HelloWorld "
+            f"-XX:CompileCommand=compileonly,HelloWorld::main {launch} "
             "> /users/runtimeprobe/compiled-hello.txt 2>&1\n"
             "printf '%s\\n' $? > /users/runtimeprobe/compiled-hello.status\n"
         )
@@ -111,6 +131,24 @@ def compiled_hello_methods(log):
 def runtime_properties(log):
     return {name.strip(): value.strip() for name, value in
             (line.split(" = ", 1) for line in log.splitlines() if " = " in line)}
+
+
+def inspect_guest_jar(path, expected_class):
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        assert names.count("META-INF/MANIFEST.MF") == names.count("HelloWorld.class") == 1, "missing or duplicate JAR entry"
+        assert archive.testzip() is None, "corrupt guest JAR"
+        manifest = archive.read("META-INF/MANIFEST.MF").decode("utf-8").replace("\r\n", "\n")
+        main_section = manifest.split("\n\n", 1)[0].replace("\n ", "")
+        attributes = {name.lower(): value.strip() for name, value in
+                      (line.split(":", 1) for line in main_section.splitlines() if ":" in line)}
+        assert attributes.get("main-class") == "HelloWorld", "JAR has no HelloWorld main entry"
+        assert not attributes.get("class-path"), "guest JAR must run without an external classpath"
+        payload = archive.read("HelloWorld.class")
+        assert payload == expected_class, "JAR does not contain the guest-compiled class"
+        return {"main_class": attributes["main-class"], "entries": names,
+                "class_sha256": hashlib.sha256(payload).hexdigest(),
+                "class_compression": archive.getinfo("HelloWorld.class").compress_type}
 
 
 def boot(image, folder, run_id, cpus, timeout, gui_regression=False):
@@ -205,13 +243,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--timeout", type=int, help="guest timeout in seconds (180; javac 600; jar 900)")
     parser.add_argument("--execution-mode", choices=("mixed", "int"), default="mixed")
     parser.add_argument("--jit-probe", action="store_true", help="compile and execute HelloWorld.main synchronously")
     parser.add_argument("--javac-probe", action="store_true", help="compile HelloWorld.java inside the guest before executing")
+    parser.add_argument("--jar-probe", action="store_true", help="create and run a guest executable JAR; implies --javac-probe")
     parser.add_argument("--gui-regression", action="store_true", help="launch another terminal and use Control Center")
     parser.add_argument("--reuse-stage", action="store_true", help="rebuild the owned image from its existing stage")
     args = parser.parse_args()
+    args.javac_probe = args.javac_probe or args.jar_probe
+    if args.timeout is None:
+        args.timeout = 900 if args.jar_probe else 600 if args.javac_probe else 180
     if args.jit_probe and args.execution_mode != "mixed":
         parser.error("--jit-probe requires --execution-mode mixed")
     evidence = args.artifact_dir.resolve()
@@ -221,6 +263,7 @@ def main():
     result = {"status": "FAIL", "cpus": args.cpus, "jdk": lock["version"], "profile": "/usr/bin/java17",
               "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
               "javac_probe_requested": args.javac_probe,
+              "jar_probe_requested": args.jar_probe,
               "archive_sha256": lock["sha256"]}
     try:
         if args.reuse_stage:
@@ -229,9 +272,12 @@ def main():
             jdk_runtime.stage(stage, jdk_runtime.cache_path(), jdk_runtime.load_lock())
             jdk_runtime.validate(stage, jdk_runtime.load_lock())
             prepare_compile_output(stage / "users/runtimeprobe", args.javac_probe)
-            write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode, args.jit_probe, args.javac_probe)
+            if args.jar_probe:
+                prepare_empty_output(stage / "users/runtimeprobe", "jar-out")
+            write_guest_script(stage / "users/runtimeprobe", run_id, args.execution_mode,
+                               args.jit_probe, args.javac_probe, args.jar_probe)
         else:
-            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe, args.javac_probe)
+            run_id = prepare(stage, evidence, args.execution_mode, args.jit_probe, args.javac_probe, args.jar_probe)
             (evidence / "run-id").write_text(run_id + "\n")
         result["kernel_sha256"] = jdk_runtime.digest(stage / "system/kernel.krl")
         result["compat_sha256"] = jdk_runtime.digest(stage / lock["home"] / "xj380/libxj380jdk17.so")
@@ -240,6 +286,10 @@ def main():
             result["javac_profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/javac17")
             result["javac_output_empty_before_boot"] = True
             result["hello_source_sha256"] = jdk_runtime.digest(stage / "apps/java/HelloWorld.java")
+        result["hello_launch_mode"] = "jar" if args.jar_probe else "classpath"
+        if args.jar_probe:
+            result["jar_profile_sha256"] = jdk_runtime.digest(stage / "usr/bin/jar17")
+            result["jar_output_empty_before_boot"] = True
         spec = importlib.util.spec_from_file_location("jdk_images", ROOT / "OpenXJ380/tools/make_disk_image.py")
         images = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(images)
@@ -276,6 +326,17 @@ def main():
             assert result["guest_class_major"] == 61, "guest javac did not produce Java 17 bytecode"
             result["guest_class_sha256"] = jdk_runtime.digest(generated)
             result["guest_classpath"] = "/users/runtimeprobe/javac-out"
+        if args.jar_probe:
+            result["jar_version"] = read_result(root, "jar-version.txt")
+            result["jar_version_status"] = read_result(root, "jar-version.status")
+            result["jar_status"] = read_result(root, "jar.status")
+            result["jar_output"] = read_result(root, "jar.txt")
+            assert result["jar_version_status"] == result["jar_status"] == "0", result
+            assert result["jar_version"].startswith("jar 17."), result
+            guest_jar = evidence / "runtimeprobe/jar-out/HelloWorld.jar"
+            result["jar_content"] = inspect_guest_jar(guest_jar, bytecode)
+            result["guest_jar_sha256"] = jdk_runtime.digest(guest_jar)
+            result["guest_jar_path"] = "/users/runtimeprobe/jar-out/HelloWorld.jar"
         assert result["version_status"] == result["hello_status"] == "0", result
         assert 'openjdk version "17.' in result["version"], result
         assert ("mixed mode" if args.execution_mode == "mixed" else "interpreted mode") in result["version"], result

@@ -121,6 +121,7 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
             (ROOT / "out/jdk17/libxj380jdk17.so", lock["home"] + "/xj380/libxj380jdk17.so", 0o755),
             (ROOT / "resources/jdk17/java17", "usr/bin/java17", 0o755),
             (ROOT / "resources/jdk17/javac17", "usr/bin/javac17", 0o755),
+            (ROOT / "resources/jdk17/jar17", "usr/bin/jar17", 0o755),
         ):
             replace_file(root, name, source.read_bytes(), mode)
             files["/" + name] = digest(root / name)
@@ -151,7 +152,7 @@ def validate(root: Path, lock: dict) -> dict:
     home = "/" + lock["home"]
     # libjvm and core JNI libraries are loaded with dlopen and cannot be
     # discovered from the launcher's DT_NEEDED entries alone.
-    programs = [home + "/bin/java", home + "/bin/javac"]
+    programs = [home + "/bin/java", home + "/bin/javac", home + "/bin/jar"]
     if manifest.get("profile"):
         programs.append(home + "/xj380/libxj380jdk17.so")
     programs += [home + "/lib/" + name for name in (

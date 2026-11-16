@@ -19,9 +19,9 @@ IMAGE_JDK17=1 ./ninja -f build.ninja vdisk
 若需要保留现有主镜像，可指定独立输出和 staging 目录：
 
 ```sh
-IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17-javac.img \
+IMAGE_JDK17=1 VDISK_IMAGE=out/XJ380-jdk17-jar.img \
     VDISK_ROOT=/tmp/xj380-jdk17-root ./ninja -f build.ninja vdisk
-DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17-javac.img ./ninja -f build.ninja justrun
+DEBUG=0 KVM=0 SUDO=0 VDISK_IMAGE=out/XJ380-jdk17-jar.img ./ninja -f build.ninja justrun
 ```
 
 下载缓存默认为 `Bf/jdk-cache`，可用 `JDK_CACHEDIR` 指定；普通镜像构建不自动下载 JDK。
@@ -43,6 +43,18 @@ javac17 -d /tmp/hello-classes /apps/java/HelloWorld.java
 java17 -cp /tmp/hello-classes HelloWorld
 ```
 
+将现场编译的 class 打包成可执行 JAR，再以默认 JIT 的 `-jar` 方式运行：
+
+```sh
+jar17 --create --file /tmp/HelloWorld.jar --main-class HelloWorld \
+    -C /tmp/hello-classes HelloWorld.class
+java17 -jar /tmp/HelloWorld.jar
+```
+
+`jar17` 通过原版 `JAVA_HOME/bin/jar` 创建默认压缩的 JAR，使用 `--main-class` 写入
+manifest 的 `Main-Class` 入口。JVM 参数仍通过 `-J` 传递，运行配置与 `javac17` 相同。
+参见 [Java 17 jar 文档](https://docs.oracle.com/en/java/javase/17/docs/specs/man/jar.html)。
+
 `javac17` 执行未经修改的 `JAVA_HOME/bin/javac`，通过 `-J` 传入同一套 JVM 参数，
 编译器自身及生成 class 的执行均使用默认 mixed mode。参见
 [Java 17 javac 文档](https://docs.oracle.com/en/java/javase/17/docs/specs/man/javac.html)。
@@ -50,7 +62,7 @@ java17 -cp /tmp/hello-classes HelloWorld
 HelloWorld 的源码和 class 安装在 `/apps/java`。打包时用已校验的同一份 JDK 在构建主机上
 编译 class；客体测试在 XJ380 内启动 JVM 执行它，主机 Java 的输出不计入运行验收。
 启用 `--javac-probe` 后，测试改为在客体内将源码编译到启动前为空的
-`/users/runtimeprobe/javac-out`，并以该目录作为后续运行的完整 classpath。
+`/users/runtimeprobe/javac-out`；未启用 `--jar-probe` 时，以该目录作为后续运行的完整 classpath。
 安装清单为 `/system/licenses/jdk17/MANIFEST.json`，包括 JDK、兼容库、启动脚本和示例的哈希。
 
 ## 显式兼容配置及边界
@@ -62,7 +74,7 @@ Serial GC 和 16–128 MiB 堆，
 这些是当前已验收的运行参数，不代表其他配置已获得验证。需要解释器回归时可显式执行
 `java17 -Xint -version` 或 `java17 -Xint -cp /apps/java HelloWorld`。
 
-两个入口都显式设置 `LC_ALL=C.UTF-8`。基础运行时保留同一个已锁定 glibc 包中的
+三个入口都显式设置 `LC_ALL=C.UTF-8`。基础运行时保留同一个已锁定 glibc 包中的
 `/usr/lib/locale/C.utf8` 数据，并将其纳入终端运行时文件清单的哈希校验。
 JDK 17 的本地文件名编码来自 libc locale；缺少这些数据时会退回 ASCII，导致 javac
 扫描中文桌面快捷方式时报 `InvalidPathException`。此修复保留普通的默认 classpath 行为。
@@ -77,8 +89,8 @@ JDK 17 的本地文件名编码来自 libc locale；缺少这些数据时会退�
 本适配没有提供共享映射一致性或写回功能。不要在全局 `ld.so.preload` 或系统环境中启用此库。
 直接执行原版 `JAVA_HOME/bin/java` 时，需要自行显式设置同一兼容库和参数。
 
-验收范围为默认 mixed mode 的版本查询、客体内 javac 编译 HelloWorld，以及新生成示例的
-C1/C2 编译与执行。
+验收范围为默认 mixed mode 的版本查询、客体内 javac 编译 HelloWorld、jar 创建可执行 JAR，
+以及通过 `-jar` 加载新生成示例的 C1/C2 编译与执行。
 其他 GC、AWT/Swing、JNI、网络框架、向量化和长期多线程负载需要分别扩展验收。
 用户程序没有设置单实例或启动频率限制。
 
@@ -91,7 +103,7 @@ python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
 python3 -m unittest discover -s tests -p test_thread_preparation.py -v
 python3 -m unittest discover -s tests -p test_scheduler_sleep_wake.py -v
 python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
-    --execution-mode mixed --javac-probe --jit-probe --gui-regression --timeout 600
+    --execution-mode mixed --jar-probe --jit-probe --gui-regression --timeout 900
 ```
 
 客体测试通过生产登录、桌面和 busyterm 启动 Java，使用独立 ext4 镜像；不会覆盖共享
@@ -100,6 +112,10 @@ python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
 `--execution-mode int` 可复核解释器配置；`--jit-probe` 仅接受 mixed mode。
 `--javac-probe` 同时检查 javac 版本、UTF-8 文件名编码、编译退出码，以及客体生成的 class
 的 SHA-256 和 Java 17 格式（major 61）。输出目录中已有文件或为符号链接时，测试会在启动前拒绝。
+`--jar-probe` 自动启用客体编译，再通过 `jar17` 将该 class 写入启动前为空的 `jar-out`。
+普通执行和强制 JIT 执行均改用 `-jar`；读回 JAR 后验证 CRC、主 manifest 入口、内嵌 class
+与客体编译产物一致，并检查没有外部 `Class-Path`。JAR 的入口和内容不由主机打包工具生成。
+未指定 `--timeout` 时，普通测试、javac 测试和 JAR 测试的上限分别为 180、600 和 900 秒。
 
 `--jit-probe` 额外以 `-Xcomp -Xbatch` 同步编译并执行 `HelloWorld.main`，用
 `-XX:+LogCompilation` 保存 XML。验收同时要求示例输出正确、退出码为零，以及带有实际入口
@@ -109,6 +125,32 @@ python3 tests/run_jdk_qemu.py --artifact-dir /tmp/xj380-jdk17-smoke --cpus 4 \
 
 旧探针使用 `PrintCompilation`，会输出大量被排除的方法；单核 TCG 下曾因逐行磁盘日志超时。
 当前探针使用 XML 记录并保留原始输出，减少日志 I/O，未改变编译或执行条件。
+
+## 客体 JAR 阶段记录（2026-11-16）
+
+在 `/tmp/xj380-jdk17-jar-clean`，以父仓库 `d00a2547` 和内核子模块 `90e0da9`
+为基线完成隔离全量构建。本轮增加 `jar17` 入口和 JAR 验收流程，无新增内核或兼容库修改。
+测试通过正常登录和 busyterm，依次在系统内编译源码、创建带 `Main-Class: HelloWorld`
+的默认压缩 JAR，再以开启 JIT 的 `java17 -jar` 运行：
+
+| 配置 | javac 与 jar | 普通 `-jar` 执行 | 从 JAR 加载的主方法 JIT 证据 | 桌面回归 |
+| --- | --- | --- | --- | --- |
+| 单核 | 17.0.21，编译、打包退出码均为 0 | mixed mode，输出正确，退出码 0 | C1 level 3、C2 level 4，退出码 0 | 未扩展 |
+| 四核 | 17.0.21，编译、打包退出码均为 0 | mixed mode，输出正确，退出码 0 | C1 level 3、C2 level 4，退出码 0 | 第二个终端和控制中心正常 |
+
+两轮的 `javac-out` 和 `jar-out` 均在启动前为空。读回 JAR 的 CRC 正常，manifest 主节的
+入口为 `HelloWorld`，没有外部 `Class-Path`；内嵌 class 使用 DEFLATE 压缩，与各自客体
+现场编译的 major 61 class 逐字节一致。普通与强制 JIT 执行均使用 `-jar`，输出均为
+`HelloWorld on XJ380`。普通执行没有传入 `-Xint` 或强制编译参数。
+
+全量构建（830/830）与 15 项 JDK 安装、适配和验收证据回归通过。
+原始成功记录位于 `/tmp/xj380-jdk17-jar-{1,4}cpu`；汇总与保留的 JAR、class、编译 XML、
+串口日志和截图位于 `out/jdk17/jar-acceptance.json` 与 `out/jdk17/jar-{1,4}cpu`。
+交付镜像为 `out/XJ380-jdk17-jar.img`（962 MiB），读回校验为 `out/jdk17/jar-image.json`。
+镜像的 GPT、启动绑定、JDK/终端运行时文件清单均通过校验；内核、兼容库及三个入口脚本
+与两轮验收一致，镜像不包含测试专用账户。
+
+本阶段验证可执行 JAR 的创建和运行，未扩展到签名、多版本 JAR、Maven/Gradle 或性能测量。
 
 ## 客体 javac 阶段记录（2026-11-16）
 
