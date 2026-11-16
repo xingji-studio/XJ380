@@ -413,8 +413,8 @@ static void clear_window_creation_state(WINDOWLS **windowls)
     // transaction. The saved timestamp no longer needs the owner to remain live.
     uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
     if (held_ns >= 100000000ULL)
-        write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
-                         (unsigned long long)(held_ns / 1000000ULL), name[0] ? name : "<unknown>", tid);
+        try_write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
+                             (unsigned long long)(held_ns / 1000000ULL), name[0] ? name : "<unknown>", tid);
 }
 
 static void begin_window_creation()
@@ -455,8 +455,8 @@ static void begin_window_creation()
             release_window_creation_state_locked();
             spin_unlock(&window_create_state_lock);
             uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
-            write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n",
-                             name, tid, (unsigned long long)(held_ns / 1000000ULL));
+            try_write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n", name, tid,
+                                 (unsigned long long)(held_ns / 1000000ULL));
             continue;
         }
 
@@ -472,10 +472,10 @@ static void begin_window_creation()
         spin_unlock(&window_create_state_lock);
         if (report)
         {
-            write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
-                             (unsigned long long)(waited_ns / 1000000ULL),
-                             owner_name[0] ? owner_name : "<unknown>", owner_tid,
-                             current ? current->name : "<unknown>", current ? (unsigned)current->tid : 0);
+            try_write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
+                                 (unsigned long long)(waited_ns / 1000000ULL), owner_name[0] ? owner_name : "<unknown>",
+                                 owner_tid, current ? current->name : "<unknown>",
+                                 current ? (unsigned)current->tid : 0);
             wait_reported = true;
         }
         scheduler_yield();
@@ -500,8 +500,7 @@ void abort_window_creation_for_process(pcb_t process)
         recovered = true;
     }
     spin_unlock(&window_create_state_lock);
-    if (recovered)
-        write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n", name, pid);
+    if (recovered) try_write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n", name, pid);
 }
 
 static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
@@ -510,7 +509,7 @@ static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
     WINDOWLS *new_window = (WINDOWLS *)(malloc(sizeof(WINDOWLS)));
     if (new_window == NULL)
     {
-        write_serial_string("Create Window Failed. Reason: Cannot allocate window node.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot allocate window node.\n");
         return NULL;
     }
 
@@ -564,7 +563,7 @@ bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls)
     if (!create_sheet(sht, 0, 0, sht_img->fbc->horizontal_resolution, sht_img->fbc->vertical_resolution,
                       TopWindowSheetType, full_screen_sheet_index, &new_window->w_sheet))
     {
-        write_serial_string("Create Window Failed. Reason: Cannot create full screen sheet.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot create full screen sheet.\n");
         get_current_task()->hasfscr = false;
         if (new_window->w_task != NULL && new_window->w_task->winnum > 0) new_window->w_task->winnum--;
         if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
@@ -691,7 +690,7 @@ bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
 
     if (!create_sheet(sht, bx, by, width, height, NoEdgeWindowSheetType, -1, &new_window->w_sheet))
     {
-        write_serial_string("Create Window Failed. Reason: Cannot create frame-off sheet.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot create frame-off sheet.\n");
         if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
         free(new_window);
         clear_window_creation_state(windowls);
@@ -983,7 +982,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 
     if (front_p == NULL)
     {
-        write_serial_string("Window Delete Faild. (Cannot found window)\n");
+        try_write_serial_fmt("Window Delete Faild. (Cannot found window)\n");
         clear_window_creation_state(NULL);
         return;
     }

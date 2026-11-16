@@ -140,6 +140,7 @@ static bool fbdev_ready() { return true; }
 static uint8_t *fbdev_kernel_framebuffer() { return reinterpret_cast<uint8_t *>(framebuffer.data()); }
 static bool is_valid_sheet_buffer(void *buffer) { return buffer != nullptr; }
 static void write_serial_string(const char *) { assert(spin_depth == 0); }
+static bool try_write_serial_fmt(const char *, ...) { assert(spin_depth == 0); return true; }
 static void graphics_animation_tick(uint64_t) { assert(spin_depth == 0); }
 static void graphics_highlight_tick(uint64_t) { assert(spin_depth == 0); }
 static void graphics_highlight_compose(SHEET_BUFFER *, int, int, int, int) { assert(spin_depth == 0 && lifetime_depth == 0); }

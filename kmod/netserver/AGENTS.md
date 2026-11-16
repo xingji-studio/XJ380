@@ -27,6 +27,7 @@ kmod/netserver/
 - The network device path depends on `netdev_t` callbacks and E1000/module registration order.
 - `arch/sys_arch.cpp` is the correct layer for lwIP mutex/protect/scheduler semantics; do not scatter OS-port behavior through lwIP core files.
 - Document lwIP integration boundaries here, not inside `lwip/` child docs.
+- Routine socket/lwIP tracing is disabled by default. Define `CONFIG_NETSERVER_DEBUG_TRACE=1` in module compiler flags to enable the shared one-event-per-second trace gate and retry summaries. Genuine failures retain bounded diagnostics; logging never waits for UART/queue capacity. Policy lives in `log_policy.h`, `netserver.cpp`, and the first-party `lwipopts.h` override.
 
 ## ANTI-PATTERNS
 - Do not edit `lwip/**` for project policy when `netserver.cpp`, `arch/`, or config can carry the change.

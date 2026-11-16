@@ -149,7 +149,7 @@ static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
     }
     sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
     sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
-    write_serial_string("graphics: window message thread create failed\n");
+    try_write_serial_fmt("graphics: window message thread create failed\n");
     return false;
 }
 
@@ -169,7 +169,7 @@ static bool register_window_message(uint64_t handle, MsgPrcor func)
         owner->message_pipe_read_fd = owner->message_pipe_write_fd = -1;
         if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
         {
-            write_serial_string("graphics: window message pipe create failed\n");
+            try_write_serial_fmt("graphics: window message pipe create failed\n");
             return false;
         }
         // Input can already enqueue to this pipe while its reader is being started.
@@ -281,9 +281,9 @@ static bool graphics_dispatch_input()
     if (!graphics_permissions_active()) graphics_ime_poll();
     GraphicsInputOverflow overflow = graphics_input_take_overflow();
     if (overflow.motion_dropped || overflow.critical_overflows)
-        write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
-                         (unsigned long long)overflow.motion_dropped,
-                         (unsigned long long)overflow.critical_overflows);
+        try_write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
+                             (unsigned long long)overflow.motion_dropped,
+                             (unsigned long long)overflow.critical_overflows);
     return handled == 64;
 }
 
@@ -463,7 +463,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     uint64_t elapsed_ns = nanoTime() - started_ns;
     if (elapsed_ns >= GRAPHICS_SYSCALL_LOG_THRESHOLD_NS)
     {
-        write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
+        try_write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
     }
 #endif
     return true;
@@ -528,7 +528,7 @@ static void graphics_worker(void *argument)
         // process before a login session exists. No synthetic Root user is
         // created, and the native service still checks that original process.
         int result = installer_boot_launch ? installer_boot_launch() : -ENODEV;
-        write_serial_fmt("graphics: installer launch result=%d\n", result);
+        try_write_serial_fmt("graphics: installer launch result=%d\n", result);
         while (true)
         {
             bool input_batch_full = graphics_dispatch_input();
@@ -554,7 +554,7 @@ static void graphics_worker(void *argument)
     ime_service();
     const char *desktop_path = "/apps/system/desktop/desktop.elf";
     int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
-    write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
+    try_write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
 
     constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
     uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
@@ -565,8 +565,7 @@ static void graphics_worker(void *argument)
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(false);
     }
-    if (!graphics_window_present(desktop_path))
-        write_serial_fmt("graphics: desktop window startup timed out\n");
+    if (!graphics_window_present(desktop_path)) try_write_serial_fmt("graphics: desktop window startup timed out\n");
 
     const char *dock_path = "/apps/system/dock/dock.elf";
     int dock_pid = -1;
@@ -575,7 +574,7 @@ static void graphics_worker(void *argument)
     for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
     {
         dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
-        write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
+        try_write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
         uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
         while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
         {
@@ -585,7 +584,7 @@ static void graphics_worker(void *argument)
             graphics_worker_poll_wait(false);
         }
         if (graphics_window_present(dock_path)) break;
-        write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
+        try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
     }
 
     while (true)

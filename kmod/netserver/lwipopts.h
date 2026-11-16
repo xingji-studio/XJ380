@@ -4,6 +4,15 @@
 // First-party feature policy. Keep the vendored port's base profile intact.
 #include "lwip/include/lwipopts.h"
 
+// Linux listeners set SO_REUSEADDR before binding, including after a restart.
+#define SO_REUSE 1
+
+// Route platform diagnostics through first-party policy. Assertions retain
+// their original fatal path; routine netconn tracing is opt-in and bounded.
+#include "log_policy.h"
+#undef LWIP_PLATFORM_DIAG
+#define LWIP_PLATFORM_DIAG(arguments) do { netserver_lwip_diag arguments; } while (0)
+
 #undef LWIP_IPV6
 #define LWIP_IPV6           1
 #define LWIP_IPV6_SCOPES    1

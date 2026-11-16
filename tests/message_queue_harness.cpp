@@ -89,8 +89,7 @@ static int vfs_close(vfs_node_t);
 using MsgPrcor = void (*)(uint64_t, uint64_t, uint64_t);
 struct MessageInfoFormat { MsgPrcor WinMpf; uint64_t msg_type, lData, hData; };
 static unsigned diagnostics;
-static void write_serial_string(const char *) { assert(!locks); ++diagnostics; }
-static void write_serial_fmt(const char *, ...) { assert(!locks); ++diagnostics; }
+static bool try_write_serial_fmt(const char *, ...) { assert(!locks); ++diagnostics; return true; }
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define malloc checked_malloc
 #define calloc checked_calloc

@@ -131,12 +131,13 @@ static bool scheduler_task_referenced(tcb_t owner)
     ++reference_scans;
     return owner->referenced;
 }
-static void write_serial_fmt(const char *, ...)
+static bool try_write_serial_fmt(const char *, ...)
 {
-    // The real logger can allocate/render its overlay. Every diagnostic must
-    // happen after dropping the metadata spin lock and restoring IRQ state.
+    // Queue publication is bounded, but still belongs outside the window
+    // metadata spin lock with its caller IRQ state restored.
     assert(!spin_depth);
     ++logs;
+    return true;
 }
 static void scheduler_yield()
 {

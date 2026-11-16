@@ -1687,8 +1687,8 @@ void process_mouse_info()
         delete_logo_menu();
         ms_dec.left_release_window  = NULL;
         ms_dec.left_release_pending = false;
-        write_serial_fmt("mouse: click release pos=%d,%d handled=%d window=%p\n",
-                         click_x, click_y, handled ? 1 : 0, (void *)current_window);
+        try_write_serial_fmt("mouse: click release pos=%d,%d handled=%d window=%p\n", click_x, click_y, handled ? 1 : 0,
+                             (void *)current_window);
     }
 
     if (!consumed_left_click && ms_dec.left)
@@ -1778,8 +1778,8 @@ void process_mouse_info()
     if (now - last_mouse_trace_ns >= 1000000000ULL &&
         (buttons != last_trace_buttons || ms_dec.left_release_pending))
     {
-        write_serial_fmt("mouse: loop pos=%d,%d btn=0x%x pending=%d,%d\n",
-                         tbx, tby, buttons, ms_dec.pending_btn_down, ms_dec.pending_btn_up);
+        try_write_serial_fmt("mouse: loop pos=%d,%d btn=0x%x pending=%d,%d\n", tbx, tby, buttons,
+                             ms_dec.pending_btn_down, ms_dec.pending_btn_up);
         last_mouse_trace_ns = now;
         last_trace_buttons = buttons;
     }

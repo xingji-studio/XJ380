@@ -99,7 +99,7 @@ static unsigned char get_keyboard_input() { return 0; }
 static void ime_reset_input() { assert(lifetime_depth == 1); ++ime_resets; }
 static void reset_task_dock_pointer() { assert(lifetime_depth == 1); }
 static void graphics_ime_poll() { assert(lifetime_depth == 0); ++ime_polls; }
-static void write_serial_fmt(const char *, ...) {}
+static bool try_write_serial_fmt(const char *, ...) { return true; }
 
 // Hit testing and UI effects are dependencies of the worker, not part of this
 // test. A mouse x value names its resolved sheet; modal UI consumes its clicks.

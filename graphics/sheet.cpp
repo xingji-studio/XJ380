@@ -273,9 +273,8 @@ static void *alloc_shared_sheet_buffer(size_t bytes)
     void *buffer = calloc(1, bytes);
     if (buffer != NULL) return buffer;
 
-    write_serial_string("Cannot allocate memory for shared sheet buffer. Requested bytes: ");
-    write_serial_dec(bytes);
-    write_serial_string("\n");
+    try_write_serial_fmt("Cannot allocate memory for shared sheet buffer. Requested bytes: %llu\n",
+                         (unsigned long long)bytes);
     return NULL;
 }
 
@@ -1009,13 +1008,13 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries,
                                                &planned_pixel_bytes, &generation))
             {
-                write_serial_string("Sheet snapshot size calculation overflowed.\n");
+                try_write_serial_fmt("Sheet snapshot size calculation overflowed.\n");
                 break;
             }
 
             if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
             {
-                write_serial_string("Sheet snapshot allocation failed.\n");
+                try_write_serial_fmt("Sheet snapshot allocation failed.\n");
                 break;
             }
 
@@ -1032,7 +1031,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
 
     if (!snapshot_ready)
     {
-        write_serial_string("Sheet snapshot was invalidated before capture.\n");
+        try_write_serial_fmt("Sheet snapshot was invalidated before capture.\n");
         SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;

@@ -88,8 +88,8 @@ void abort_image_decode_for_process(pcb_t process)
 {
     if (mutex_abort_for_process(&PPlk, process))
     {
-        write_serial_fmt("graphics: recovered image decode lock for process %s pid=%u\n",
-                         process->name, (unsigned)process->pid);
+        try_write_serial_fmt("graphics: recovered image decode lock for process %s pid=%u\n", process->name,
+                             (unsigned)process->pid);
     }
 }
 
@@ -119,19 +119,19 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
-        write_serial_fmt("PrintPic: cannot open '%s'\n", path);
+        try_write_serial_fmt("PrintPic: cannot open '%s'\n", path);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
-        write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        try_write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
         return;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
     {
-        write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
         return;
@@ -141,16 +141,16 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
     free(bf);
     if (!b)
     {
-        write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-        write_serial_fmt("STBI Failure Reason: %s\n", stbi_failure_reason());
+        try_write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("STBI Failure Reason: %s\n", stbi_failure_reason());
         vfs_close(v);
         return;
     }
     uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
     if (!b1)
     {
-        write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
-                         (unsigned)(ow * oh * 4), path, ow, oh);
+        try_write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
+                             (unsigned)(ow * oh * 4), path, ow, oh);
         stbi_image_free(b);
         vfs_close(v);
         return;
@@ -196,19 +196,19 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
-        write_serial_fmt("PrintPicture: cannot open '%s'\n", path);
+        try_write_serial_fmt("PrintPicture: cannot open '%s'\n", path);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
-        write_serial_fmt("PrintPicture: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        try_write_serial_fmt("PrintPicture: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
         return;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
     {
-        write_serial_fmt("PrintPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("PrintPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
         return;
@@ -217,15 +217,15 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
     free(bf);
     if (!b)
     {
-        write_serial_fmt("PrintPic_PNG: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("PrintPic_PNG: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         vfs_close(v);
         return;
     }
     uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
     if (!b1)
     {
-        write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
-                         (unsigned)(ow * oh * 4), path, ow, oh);
+        try_write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
+                             (unsigned)(ow * oh * 4), path, ow, oh);
         stbi_image_free(b);
         vfs_close(v);
         return;
@@ -258,19 +258,19 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
-        write_serial_fmt("LoadPicture: cannot open '%s'\n", path);
+        try_write_serial_fmt("LoadPicture: cannot open '%s'\n", path);
         return false;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
-        write_serial_fmt("LoadPicture: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        try_write_serial_fmt("LoadPicture: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
         return false;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
     {
-        write_serial_fmt("LoadPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("LoadPicture: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
         return false;
@@ -279,7 +279,7 @@ bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path)
     free(bf);
     if (!b)
     {
-        write_serial_fmt("LoadPicture: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("LoadPicture: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         vfs_close(v);
         return false;
     }
@@ -301,19 +301,19 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
-        write_serial_fmt("LoadPictureOgM: cannot open '%s'\n", path);
+        try_write_serial_fmt("LoadPictureOgM: cannot open '%s'\n", path);
         return;
     }
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
-        write_serial_fmt("LoadPictureOgM: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        try_write_serial_fmt("LoadPictureOgM: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
         return;
     }
     if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
     {
-        write_serial_fmt("LoadPictureOgM: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("LoadPictureOgM: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
         return;
@@ -321,7 +321,7 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
     stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
     if (!b)
     {
-        write_serial_fmt("LoadPictureOgM: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("LoadPictureOgM: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
         free(bf);
         vfs_close(v);
         return;
@@ -329,8 +329,8 @@ void LoadPictureOgM(SHEET_BUFFER **buffer, char *path)
     *buffer = (SHEET_BUFFER *)malloc((size_t)w * h * 4);
     if (!*buffer)
     {
-        write_serial_fmt("LoadPictureOgM: output buffer alloc failed (%u bytes) for '%s'\n",
-                         (unsigned)((size_t)w * h * 4), path);
+        try_write_serial_fmt("LoadPictureOgM: output buffer alloc failed (%u bytes) for '%s'\n",
+                             (unsigned)((size_t)w * h * 4), path);
         stbi_image_free(b);
         free(bf);
         vfs_close(v);
@@ -354,7 +354,7 @@ void GetPictureSize(int *w, int *h, char *path)
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
-        write_serial_fmt("GetPictureSize: cannot open '%s'\n", path);
+        try_write_serial_fmt("GetPictureSize: cannot open '%s'\n", path);
         return;
     }
     if (v->size == 0 || v->size > 0x7fffffff)
@@ -365,7 +365,7 @@ void GetPictureSize(int *w, int *h, char *path)
     unsigned char *bf = (unsigned char *)malloc(v->size);
     if (!bf)
     {
-        write_serial_fmt("GetPictureSize: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
+        try_write_serial_fmt("GetPictureSize: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
         vfs_close(v);
         return;
     }
@@ -380,10 +380,7 @@ void GetPictureSize(int *w, int *h, char *path)
             *h = height;
         }
     }
-    else
-    {
-        write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-    }
+    else { try_write_serial_fmt("GetPictureSize: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size); }
     free(bf);
     vfs_close(v);
 }
