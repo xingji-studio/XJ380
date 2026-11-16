@@ -196,7 +196,7 @@ tcb_t get_current_task();
             installer, closing = block(source, "if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)", route)
             operations = ("installer::session_packages_prepare()", "installer::session_source_prepare()",
                           "installer::root_prepare_private()", "installer::root_publish_private()",
-                          'installer_boot_require(installer_boot_status, "root preparation")',
+                          "installer_boot_require(installer_boot_status, installer_failure_phase)",
                           "installer_mode = true;")
             indices = [installer.index(operation) for operation in operations]
             self.assertEqual(indices, sorted(indices))

@@ -410,6 +410,29 @@ guard, including after I/O. Disconnect invalidates that identity and quarantines
 source/DMA storage until reboot; reinserting a device at the same port cannot
 replace the old session. Unknown paths and ambiguous identities remain refused.
 
+For physical-machine failures, a full boot-color cell means that a call returned;
+it does not establish that a USB controller or storage device initialized. The
+fatal screen now identifies package validation, installation source, private-root
+creation and publication separately. USB failures also show the xHCI setup
+result, registered storage sources, controller/path match counts and the expected
+and first observed port/interface/depth. These are diagnostic snapshots and never
+authorize source access or relax identity matching.
+
+The xHCI firmware handoff uses USBLEGSUP at the legacy capability's own address
+and USBLEGCTLSTS at offset +4, as specified in xHCI section 7.1. The OS-owned
+semaphore is set with a byte access independently of the BIOS-owned semaphore.
+An MMIO regression covers absent/chained capabilities, already released firmware,
+delayed release, bounded timeout and adjacent-register preservation.
+
+The follow-up `XJ380-installer-usb-fix19.iso` (1,469,569,024 bytes, SHA-256
+`e35e5418dab8814876b1a158be91385be727a397ece42010f2db3a4836482949`)
+passed the same four QEMU source transports and VMware UEFI optical startup.
+Removing the USB source after EFI completed its reads reproduced `-19` with the
+real kernel and verified the new on-screen `installation source` stage and zero
+registration/match counts. Memory-limit headers were preserved byte for byte.
+The physical ThinkPad report established the failed source stage; whether the
+firmware-handoff correction resolves that particular machine still needs retesting.
+
 The 2026-11-16 production ISO (1,469,569,024 bytes, SHA-256
 `67063449c71ee3ee0056a46a35786b5f9fba675c4108c4ff3eee9dc9614661c3`)
 entered the real installer GUI through writable USB 2.0, USB 3.0 and USB-hub
@@ -542,6 +565,7 @@ python3 tests/test_installer_loader.py
 python3 tests/test_installer_iso_preflight.py
 python3 tests/test_installer_iso_hybrid.py
 python3 tests/test_usb_installer_guard.py
+python3 tests/test_xhci_legacy_handoff.py
 # Boot one exact product ISO through writable USB clones and optical media:
 python3 tests/run_installer_usb_qemu.py --source-iso out/XJ380-installer-usb.iso --disconnect
 # Check the same ISO in a new VMware UEFI CD/DVD VM (Windows/WSL with vmrun):

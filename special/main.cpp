@@ -5,6 +5,7 @@
 #include "../kernel/build_config.h"
 #include "../OpenXJ380/kernel/boot_debug_color.h"
 #include <ahci/ahci.h>
+#include <block_source.h>
 #include <cpu/regio.h>
 #include <cpu/idle.h>
 #include <device.h>
@@ -59,6 +60,7 @@
 #include <audio.h>
 
 const FrameBufferConfig *fbc_addr;
+static int g_boot_xhci_status = -EOPNOTSUPP;
 
 extern volatile int  scheduler_is_ready;
 extern XSK_SMP_INFO *xsi;
@@ -560,6 +562,16 @@ static void installer_boot_require(int result, const char *phase)
 {
     if (result >= 0) return;
     write_serial_fmt("installer: %s failed=%d; no system-root fallback\n", phase, result);
+    BlockSourceUsbDiagnostics usb = {};
+    bool have_usb = EFI_BC && (EFI_BC->boot_flags & BOOT_FLAG_INSTALLER_HANDOFF) &&
+                    block_source_usb_diagnostics(EFI_BC->installer_handoff.source, &usb);
+    if (have_usb)
+        write_serial_fmt_heapless("installer: USB source xhci=%d registered=%u pci_match=%u path_match=%u "
+                                  "disconnected=%u expected=%u/%u/%u observed=%u/%u/%u\n",
+                                  g_boot_xhci_status, usb.registrations, usb.controller_matches, usb.topology_matches,
+                                  usb.disconnected, unsigned(usb.expected_port), unsigned(usb.expected_interface),
+                                  unsigned(usb.expected_depth), unsigned(usb.observed_port),
+                                  unsigned(usb.observed_interface), unsigned(usb.observed_depth));
     // A CLI/HLT safety stop is reported by VMware as a disabled guest CPU.
     // Replace the splash first so the actual failure remains visible. This
     // bootstrap framebuffer path uses the built-in ASCII font, without VFS,
@@ -576,6 +588,21 @@ static void installer_boot_require(int result, const char *phase)
         WriteString(*fbc_addr, 24, error_top + 52, detail, {0xff, 0xff, 0xff});
         WriteString(*fbc_addr, 24, error_top + 84, "Startup stopped safely. See the serial log for details.",
                     {0xff, 0xff, 0xff});
+        if (have_usb && int(fbc_addr->vertical_resolution) >= error_top + 156)
+        {
+            sprintf(detail, "USB: xhci=%d registered=%u pci-match=%u path-match=%u disconnected=%u",
+                    g_boot_xhci_status, usb.registrations, usb.controller_matches, usb.topology_matches,
+                    usb.disconnected);
+            WriteString(*fbc_addr, 24, error_top + 108, detail, {0xff, 0xe8, 0x90});
+            if (usb.controller_matches)
+                sprintf(detail, "UEFI root-port/iface/depth=%u/%u/%u; native=%u/%u/%u",
+                        unsigned(usb.expected_port), unsigned(usb.expected_interface), unsigned(usb.expected_depth),
+                        unsigned(usb.observed_port), unsigned(usb.observed_interface), unsigned(usb.observed_depth));
+            else
+                sprintf(detail, "UEFI root-port/iface/depth=%u/%u/%u; native boot USB not registered",
+                        unsigned(usb.expected_port), unsigned(usb.expected_interface), unsigned(usb.expected_depth));
+            WriteString(*fbc_addr, 24, error_top + 132, detail, {0xff, 0xe8, 0x90});
+        }
     }
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");
 }
@@ -748,7 +775,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 #if CONFIG_KERNEL_BUILTIN_XHCI
     write_serial_string("BOOT: xhci_setup begin\n");
     boot_debug::begin(fbc, BootStep::Xhci);
-    xhci_setup();
+    g_boot_xhci_status = xhci_setup();
+    write_serial_fmt("BOOT: xhci_setup result=%d\n", g_boot_xhci_status);
     boot_debug::returned(fbc, BootStep::Xhci);
     write_serial_string("BOOT: xhci_setup done\n");
 #else
@@ -838,23 +866,27 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 20 * 11,
          boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
+    const char *installer_failure_phase = "boot memory proof";
     bool installer_mode = false;
     if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)
     {
         if (installer_boot_status == 0)
         {
+            installer_failure_phase = "package validation";
             boot_debug::begin(fbc, BootStep::InstallerPackages);
             installer_boot_status = installer::session_packages_prepare();
             boot_debug::returned(fbc, BootStep::InstallerPackages);
             write_serial_fmt("installer: complete package validation result=%d\n", installer_boot_status);
             if (installer_boot_status == 0)
             {
+                installer_failure_phase = "installation source";
                 boot_debug::begin(fbc, BootStep::InstallerSource);
                 installer_boot_status = installer::session_source_prepare();
                 boot_debug::returned(fbc, BootStep::InstallerSource);
                 write_serial_fmt("installer: retained source lifetime result=%d\n", installer_boot_status);
                 if (installer_boot_status == 0)
                 {
+                    installer_failure_phase = "private root creation";
                     boot_debug::begin(fbc, BootStep::InstallerRootPrepare);
                     installer_boot_status = installer::root_prepare_private();
                     boot_debug::returned(fbc, BootStep::InstallerRootPrepare);
@@ -865,6 +897,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
                                      unsigned(root_stage.published));
                     if (installer_boot_status == 0)
                     {
+                        installer_failure_phase = "root publication";
                         boot_debug::begin(fbc, BootStep::InstallerRootPublish);
                         installer_boot_status = installer::root_publish_private();
                         boot_debug::returned(fbc, BootStep::InstallerRootPublish);
@@ -884,7 +917,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         else
             boot_debug::skip(fbc, BootStep::InstallerPackages, BootStep::InstallerRootPublish);
         boot_debug::begin(fbc, BootStep::InstallerRootCheck);
-        installer_boot_require(installer_boot_status, "root preparation");
+        installer_boot_require(installer_boot_status, installer_failure_phase);
         boot_debug::returned(fbc, BootStep::InstallerRootCheck);
         installer_mode = true;
     }

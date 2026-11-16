@@ -239,9 +239,45 @@ static void usb_case(const std::string &which)
     }
 }
 
+static void usb_diagnostics_case()
+{
+    auto s = source(XJ_INSTALLER_SOURCE_USB);
+    BlockSourceUsbDiagnostics diagnostics;
+    assert(!block_source_usb_diagnostics(s, nullptr));
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(!diagnostics.registrations && !diagnostics.controller_matches && !diagnostics.topology_matches);
+    assert(diagnostics.expected_port == 2 && diagnostics.expected_interface == 1 && diagnostics.expected_depth == 1);
+    auto h = hardware(s);
+    whole(5, h.bytes);
+    assert(block_source_register(5, h) == 0);
+    auto other_controller = controller;
+    ++other_controller.slot;
+    auto other = h;
+    other.controller = &other_controller;
+    whole(6, h.bytes);
+    assert(block_source_register(6, other) == 0);
+    ++h.usb_ports[0];
+    whole(7, h.bytes);
+    assert(block_source_register(7, h) == 0);
+    unsigned before = config_reads;
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(config_reads == before && !host_lock_depth);
+    assert(diagnostics.registrations == 3 && diagnostics.controller_matches == 2 && diagnostics.topology_matches == 1);
+    assert(!diagnostics.disconnected && diagnostics.observed_port == 2 && diagnostics.observed_interface == 1 &&
+           diagnostics.observed_depth == 1);
+    block_source_disconnect(5, block_access_generation(5));
+    assert(block_source_usb_diagnostics(s, &diagnostics) && diagnostics.disconnected == 1);
+    s.path[22] += 5;
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(diagnostics.expected_port == 7 && diagnostics.controller_matches == 2 && !diagnostics.topology_matches);
+    s.status = XJ_INSTALLER_SOURCE_UNSUPPORTED;
+    assert(!block_source_usb_diagnostics(s, &diagnostics) && !diagnostics.registrations);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2); std::string which = argv[1];
+    if (which == "usb_diagnostics") { usb_diagnostics_case(); return 0; }
     if (which.rfind("usb", 0) == 0) { usb_case(which); return 0; }
     if (which.rfind("path_", 0) == 0) { path_case(which); return 0; }
     if (which.rfind("handoff_", 0) == 0)
