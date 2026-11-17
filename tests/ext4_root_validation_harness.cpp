@@ -198,14 +198,16 @@ int main(int argc, char **argv)
     device.bytes = original;
     device.guarded = mode != "legacy-api";
     Validation validation{{&binding, {}}, &device};
+    validation.check.kernel_on_esp = mode == "esp-boot" || mode == "esp-reject";
     auto session = std::make_unique<xjext4::WriteSession>();
     xjext4::WriteDevice io{read_device, write_device, flush_device, &device, device.bytes.size()};
     int error = mode == "legacy-api" ? session->open(io, *workspace) :
                 session->open(io, *workspace, checked_validator, &validation);
     if (error) std::cerr << "open error " << error << " validation calls " << validation.calls << " writes " << device.writes << " flushes " << device.flushes << '\n';
-    if (mode == "reject" || mode == "reject-structural")
+    if (mode == "reject" || mode == "reject-structural" || mode == "esp-reject" || mode == "missing-kernel")
     {
-        assert(error < 0 && session->failed() && validation.calls == (mode == "reject" ? 1U : 0U));
+        assert(error < 0 && (mode == "missing-kernel" ? error == -ENOENT : session->failed()) &&
+               validation.calls == (mode == "reject-structural" ? 0U : 1U));
         assert(!device.writes && !device.flushes && device.bytes == original);
         assert(session->sync() < 0 && session->close() < 0);
         assert(!device.writes && !device.flushes);
@@ -229,7 +231,9 @@ int main(int argc, char **argv)
     assert(validation.calls == (mode == "legacy-api" ? 0U : 1U));
     if (mode == "read-cuts")
     {
-        assert(validation_reads);
+        // A committed two-block kernel can be entirely in the recovered
+        // overlay/cache. There is then no backing read to inject here. The
+        // clean fixture independently requires and tests real device reads.
         for (unsigned cut = 0; cut < validation_reads; ++cut)
         {
             device = Device{}; device.bytes = original;

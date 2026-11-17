@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -31,7 +32,7 @@ class InstallerEspTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / 'OpenXJ380/include' / name, path)
         for name in ['fs/fatfs/ff.h', 'fs/fatfs/ffconf.h', 'fs/fatfs/types.h', 'fs/fatfs/diskio.h',
-                     'fs/fatfs/private.h', 'installer/esp.h', 'installer/fat32.h', 'installer/progress.h', 'installer/package.h', 'block_access.h', 'mutex.h']:
+                     'fs/fatfs/private.h', 'efi/root_binding.h', 'installer/esp_verify.h', 'installer/esp.h', 'installer/fat32.h', 'installer/progress.h', 'installer/package.h', 'block_access.h', 'mutex.h']:
             copy(name)
         write('cpu/lock.h', '''#pragma once
 struct spin_t { unsigned unused; };
@@ -100,7 +101,7 @@ void write_serial_fmt(const char *, ...);
         source = (ROOT / 'OpenXJ380/driver/fs/fatfs/fatfs.cpp').read_text()
         start = source.index('static mutex_t fatfs_operate_lock')
         write('fat_guard.inc', source[start:source.index('int fatfs_format_node(', start)])
-        write('esp_production.inc', '#include <installer/fat32.h>\n#include <fs/fatfs/diskio.h>\n' + function(source, 'int fatfs_set_serial(unsigned drive') + '\n' + source[source.index('// Original Apache-2.0 private factory ESP session.'):])
+        write('esp_production.inc', '#include <installer/fat32.h>\n#include <installer/esp_verify.h>\n#include <fs/fatfs/diskio.h>\n' + function(source, 'int fatfs_set_serial(unsigned drive') + '\n' + source[source.index('// Original Apache-2.0 private factory ESP session.'):].split('int fatfs_wsod_map(', 1)[0])
         command = ['clang++', '-std=c++17', '-O1', '-g', '-pthread', '-fsanitize=address,undefined',
                    '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                    '-Wno-unused-parameter', '-I', str(work)]
@@ -168,6 +169,72 @@ void write_serial_fmt(const char *, ...);
                                 'kernel_sha256': hashlib.sha256((self.work/'kernel.bin').read_bytes()).hexdigest()}
         self.save_report()
         self.scenario('reentry')
+
+    def test_vendor_esp_reuse_preserves_windows_and_fallback_files(self):
+        self.scenario('vendor_fresh')
+        image = self.work / 'vendor.img'
+        foreign = self.work / 'windows-boot.efi'
+        foreign.write_bytes(bytes(range(256)) * 333)
+        fallback = self.work / 'original-fallback.efi'
+        fallback.write_bytes(b'existing fallback loader must survive' * 151)
+        subprocess.run(['mmd', '-i', str(image), '::EFI/Microsoft', '::EFI/Microsoft/Boot'],
+                       check=True, capture_output=True)
+        subprocess.run(['mcopy', '-i', str(image), str(foreign), '::EFI/Microsoft/Boot/bootmgfw.efi'],
+                       check=True, capture_output=True)
+        subprocess.run(['mcopy', '-o', '-i', str(image), str(fallback), '::EFI/BOOT/BOOTX64.EFI'],
+                       check=True, capture_output=True)
+        self.scenario('vendor_reuse')
+        result = subprocess.run(['fsck.fat', '-n', str(image)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for source, path in ((foreign, 'EFI/Microsoft/Boot/bootmgfw.efi'),
+                             (fallback, 'EFI/BOOT/BOOTX64.EFI'),
+                             (self.work / 'vendor-loader.bin', 'EFI/XJ380/BOOTX64.EFI'),
+                             (self.work / 'vendor-kernel.bin', 'EFI/XJ380/kernel.krl')):
+            result = subprocess.run(['mtype', '-i', str(image), '::' + path], check=True, capture_output=True)
+            self.assertEqual(result.stdout, source.read_bytes())
+
+    def test_exfat_format_independent_boot_region_and_metadata_checks(self):
+        self.scenario('format_exfat')
+        with (self.work / 'exfat.img').open('rb') as stream:
+            boot = stream.read(24 * 512)
+            self.assertEqual(boot[3:11], b'EXFAT   ')
+            self.assertEqual(boot[11:64], bytes(53))
+            self.assertEqual(boot[108], 9)
+            self.assertEqual(boot[510:512], b'\x55\xaa')
+            self.assertEqual(boot[:12 * 512], boot[12 * 512:])
+            checksum = 0
+            for i, byte in enumerate(boot[:11 * 512]):
+                if i not in (106, 107, 112):
+                    checksum = (((checksum & 1) << 31) | (checksum >> 1)) + byte
+                    checksum &= 0xffffffff
+            self.assertEqual(boot[11 * 512:12 * 512], struct.pack('<I', checksum) * 128)
+            sectors, = struct.unpack_from('<Q', boot, 72)
+            fat, fat_length, heap, clusters, root = struct.unpack_from('<IIIII', boot, 80)
+            cluster_sectors = 1 << boot[109]
+            self.assertEqual(sectors * 512, 64 << 20)
+            self.assertGreaterEqual(fat, 24)
+            self.assertGreaterEqual(heap, fat + fat_length)
+            self.assertLessEqual(heap + clusters * cluster_sectors, sectors)
+            stream.seek((heap + (root - 2) * cluster_sectors) * 512)
+            directory = stream.read(cluster_sectors * 512)
+            entries = [directory[i:i + 32] for i in range(0, len(directory), 32) if directory[i]]
+            bitmap = [e for e in entries if e[0] == 0x81]
+            upcase = [e for e in entries if e[0] == 0x82]
+            self.assertEqual(len(bitmap), 1)
+            self.assertEqual(len(upcase), 1)
+            bitmap_cluster, bitmap_bytes = struct.unpack_from('<IQ', bitmap[0], 20)
+            self.assertGreaterEqual(bitmap_bytes * 8, clusters)
+            stream.seek((heap + (bitmap_cluster - 2) * cluster_sectors) * 512)
+            allocation = stream.read(bitmap_bytes)
+            self.assertTrue(all(allocation[(c - 2) // 8] & (1 << ((c - 2) % 8))
+                                for c in (bitmap_cluster, root, struct.unpack_from('<I', upcase[0], 20)[0])))
+            table_cluster, table_bytes = struct.unpack_from('<IQ', upcase[0], 20)
+            stream.seek((heap + (table_cluster - 2) * cluster_sectors) * 512)
+            table = stream.read(table_bytes)
+            checksum = 0
+            for byte in table:
+                checksum = ((((checksum & 1) << 31) | (checksum >> 1)) + byte) & 0xffffffff
+            self.assertEqual(checksum, struct.unpack_from('<I', upcase[0], 4)[0])
 
     def test_preflight_and_resource_refusals_issue_no_io(self):
         for scenario in ['plan','factory_not_ready','factory_poisoned','refusals','allocation','unknown_flush','slots','recursive_guard','postpin_death','postpin_geometry']:

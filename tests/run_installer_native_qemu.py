@@ -267,10 +267,18 @@ def prepare(args, work):
     loader_path = b"/system/boot/BOOTX64.EFI" if filesystem == "fat32" else b"/EFI/BOOT/BOOTX64.EFI"
     if filesystem == "fat32":
         assert b"/EFI/BOOT/BOOTX64.EFI" not in paths, "the ESP must be the only default EFI entry"
-    for name, key in ((b"/system/kernel.krl", "kernel"), (loader_path, "efi")):
-        assert name in paths and paths[name]["kind"] == encoder.REGULAR
-        assert paths[name]["sha256"] == inputs[key]["sha256"], \
-            "system package must contain the unchanged current production " + key
+    partitioned = filesystem == "ext4" and loader_path not in paths and b"/system/kernel.krl" not in paths
+    if partitioned:
+        boot_root = Path(getattr(args, "boot_root", None) or ROOT / "out/installer-boot")
+        for name, key in (("kernel.krl", "kernel"), ("BOOTX64.EFI", "efi")):
+            proof = input_proof(boot_root / "EFI/XJ380" / name)
+            assert proof["sha256"] == inputs[key]["sha256"], "independent boot files must match the production build"
+            inputs["boot_" + key] = proof
+    else:
+        for name, key in ((b"/system/kernel.krl", "kernel"), (loader_path, "efi")):
+            assert name in paths and paths[name]["kind"] == encoder.REGULAR
+            assert paths[name]["sha256"] == inputs[key]["sha256"], \
+                "system package must contain the unchanged current production " + key
     save(work / "manifest.json", manifest)
     plan = {"version": 1, "work": str(work), "runner_sha256": sha(Path(__file__)), "inputs": inputs,
             "manifest_sha256": sha(work / "manifest.json"), "records": len(manifest),
@@ -280,10 +288,12 @@ def prepare(args, work):
             "memory_mib": getattr(args, "memory_mib", 2048),
             "cpu": getattr(args, "cpu", "max"),
             "virtio_rng": bool(getattr(args, "virtio_rng", False)),
-            "streaming_source": streaming,
+            "streaming_source": streaming, "partitioned": partitioned,
             "source_transport": getattr(args, "source_transport", "optical"),
             "keyboard_control": getattr(args, "keyboard", False), "cases": []}
     budget = sum(inputs[key]["bytes"] for key in ("kernel", "efi", "root_pak", "system_pak"))
+    if partitioned:
+        budget += inputs["boot_kernel"]["bytes"] + inputs["boot_efi"]["bytes"]
     automatic_mib = max(64, ((budget + 16 * MIB + 16 * MIB - 1) // (16 * MIB)) * 16)
     esp_mib = args.esp_mib or automatic_mib
     assert 64 <= esp_mib <= 4096 and esp_mib % 16 == 0, "boot FAT must be 64..4096 MiB in 16 MiB units"
@@ -303,15 +313,22 @@ def prepare(args, work):
         for key, destination in destinations.items():
             run("mcopy", "-i", boot, inputs[key]["path"], destination)
             assert hashlib.sha256(run("mtype", "-i", boot, destination).stdout).hexdigest() == inputs[key]["sha256"]
+        if partitioned:
+            run("mmd", "-i", boot, "::installer/boot-files", "::installer/boot-files/EFI", "::installer/boot-files/EFI/XJ380")
+            for key, name in (("boot_efi", "BOOTX64.EFI"), ("boot_kernel", "kernel.krl")):
+                run("mcopy", "-i", boot, inputs[key]["path"], "::installer/boot-files/EFI/XJ380/" + name)
         if streaming:
             metadata, catalog = work / "system-index.metadata", work / "system-index.pak"
             index_tool = ROOT / "tools/make_installer_stream_index.py"
             run(sys.executable, index_tool, "prepare", "--source", inputs["system_pak"]["path"], "--output", metadata)
-            run(sys.executable, index_tool, "bind", "--source", metadata, "--image", boot, "--output", catalog)
+            run(sys.executable, index_tool, "bind", "--source", metadata, "--image", boot, "--output", catalog,
+                *(["--boot-files"] if partitioned else []))
             run("mcopy", "-i", boot, catalog, "::/installer/system-index.pak")
     for bus in args.buses:
         case = work / bus
         case.mkdir()
+        if partitioned:
+            shutil.copyfile(inputs["bios"]["path"], case / "firmware.fd")
         iso = case / "source.iso"
         if source_iso is not None:
             if plan["source_transport"] == "optical":
@@ -339,14 +356,17 @@ def prepare(args, work):
 def qemu_command(case, plan, bus):
     model = plan.get("cpu", "max")
     cpu = [] if model == "default" else ["-cpu", model]
+    firmware = (["-drive", f"if=pflash,format=raw,file={case / 'firmware.fd'}"] if plan.get("partitioned") else
+                ["-bios", plan["inputs"]["bios"]["path"]])
     rng = ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"] if plan.get("virtio_rng") else []
     if plan.get("boot_installed"):
         return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
-                "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
+                *firmware, "-display", "none", "-vga", "std", "-nic", "none",
                 "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
                 "-no-reboot", "-device", "ahci,id=installbus",
                 "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
-                "-device", "ide-hd,bus=installbus.0,drive=target,bootindex=0"]
+                "-device", "ide-hd,bus=installbus.0,drive=target" +
+                ("" if plan.get("boot_entry_only") else ",bootindex=0")]
     transport = plan.get("source_transport", "optical")
     if transport == "optical":
         source = ["-drive", f"if=none,id=source,format=raw,media=cdrom,readonly=on,file={case / 'source.iso'}",
@@ -358,14 +378,18 @@ def qemu_command(case, plan, bus):
             source += ["-device", "usb-hub,id=sourcehub,bus=sourceusb.0,port=1"]
         port = "1.2" if transport == "usb-hub" else "1"
         source += ["-device", f"usb-storage,id=installer-source,bus=sourceusb.0,port={port},drive=source,bootindex=0"]
+    extra = []
+    if plan.get("partition_fixture") and plan.get("esp_disk"):
+        extra = ["-drive", f"if=none,id=sharedesp,format=raw,cache=writeback,file={case / 'esp-disk.img'}",
+                 "-device", "ide-hd,bus=installbus.2,drive=sharedesp"]
     return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
-            "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
+            *firmware, "-display", "none", "-vga", "std", "-nic", "none",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
             "-no-reboot", "-device", "ahci,id=installbus",
             *source,
             "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
             "-device", "ide-hd,bus=installbus.1,drive=target" if bus == "ahci" else
-            "nvme,drive=target,serial=XJ380-NATIVE-GUI"]
+            "nvme,drive=target,serial=XJ380-NATIVE-GUI", *extra]
 
 
 def mailbox(case):
@@ -417,7 +441,7 @@ def supervise(work, bus):
     # Preparation and the final audit hash every input byte. The supervisor
     # must reach QMP promptly instead of rehashing several GiB before launch.
     plan = load(work, full=False)
-    case, _ = case_for(work, plan, bus)
+    case, record = case_for(work, plan, bus)
     command = qemu_command(case, plan, bus)
     save(case / "qemu-command.json", command)
     directory = mailbox(case)
@@ -499,10 +523,16 @@ def supervise(work, bus):
 
 def launch(work, plan, bus):
     required("qemu-system-x86_64")
-    case, _ = case_for(work, plan, bus)
+    case, record = case_for(work, plan, bus)
     assert not (case / "supervisor.json").exists() and not (case / "serial.log").exists(), "case was already attempted"
     if not plan.get("boot_installed"):
-        assert sha(case / "data.img") == checks.base.zero_digest(plan["target_bytes"]), "target must still be entirely zero"
+        if plan.get("partition_fixture"):
+            assert not record["target_initially_zero"]
+            assert sha(case / "data.img") == record["target_initial_sha256"], "seeded fixture changed"
+            if plan.get("esp_disk"):
+                assert sha(case / "esp-disk.img") == plan["esp_disk"]["sha256"], "ESP fixture changed"
+        else:
+            assert sha(case / "data.img") == checks.base.zero_digest(plan["target_bytes"]), "target must still be entirely zero"
     for item in plan["cases"]:
         other = work / item["bus"]
         assert not (other / "supervisor.json").exists() or (other / "vm-result.json").exists(), "only one VM at a time"
@@ -584,6 +614,7 @@ def screenshot(case, name="screen"):
 def serial(case):
     content = (case / "serial.log").read_text(errors="replace") if (case / "serial.log").exists() else ""
     for marker in ("Page fault virtual address (cr2)", "NATIVE_INSTALLER_WINDOW", "KERNEL PANIC", "Assertion failed",
+                   "WSOD HALTED",
                    "no system-root fallback", "installer: native user launch result=-",
                    "graphics: installer launch result=-"):
         assert marker not in content, "guest fault or forbidden probe: " + marker
@@ -828,6 +859,16 @@ def verify_disk_after_shutdown(work, plan, bus, shutdown):
     disk = case / "data.img"
     assert disk.stat().st_size == plan["target_bytes"] and sha(disk) != record["target_initial_sha256"]
     layout = images.partition_layout("ext4", plan["target_bytes"] // MIB, 64)
+    if plan.get("partitioned"):
+        _, entries = checks.base.gpt(disk)
+        assert len(entries) == 2 and entries[0]["type"] == str(images.ROOT_TYPE_GUID)
+        assert entries[1]["type"] == str(images.ESP_TYPE_GUID)
+        assert entries[1]["offset"] == MIB and entries[1]["size"] == 100 * MIB
+        assert entries[0]["offset"] == 101 * MIB
+        layout = [("XJ380", entries[0]["offset"] // 512,
+                   (entries[0]["offset"] + entries[0]["size"]) // 512 - 1, "8300"),
+                  ("EFI System Partition", entries[1]["offset"] // 512,
+                   (entries[1]["offset"] + entries[1]["size"]) // 512 - 1, "ef00")]
     fat32 = plan.get("filesystem") == "fat32"
     if fat32:
         name, first, last, _ = layout[0]
@@ -879,8 +920,8 @@ def verify_disk_after_shutdown(work, plan, bus, shutdown):
         assert struct.unpack_from("<I", superblock, 232)[0] == 0, "orphan chain remains set"
         assert uuid.UUID(bytes=superblock[104:120]) == expected["filesystem"]
         tree = checks.verify_tree(root, manifest, case)
-    kernel = run("mtype", "-i", esp, "::/system/kernel.krl").stdout
-    loader = run("mtype", "-i", esp, "::/EFI/BOOT/BOOTX64.EFI").stdout
+    kernel = run("mtype", "-i", esp, "::/EFI/XJ380/kernel.krl" if plan.get("partitioned") else "::/system/kernel.krl").stdout
+    loader = run("mtype", "-i", esp, "::/EFI/XJ380/BOOTX64.EFI" if plan.get("partitioned") else "::/EFI/BOOT/BOOTX64.EFI").stdout
     assert hashlib.sha256(kernel).hexdigest() == plan["inputs"]["kernel"]["sha256"]
     assert hashlib.sha256(loader).hexdigest() == plan["inputs"]["efi"]["sha256"]
     assert (binding["kernel_size"], binding["kernel_crc32c"]) == (len(kernel), encoder.crc32c(kernel))
@@ -900,9 +941,58 @@ def verify_disk_after_shutdown(work, plan, bus, shutdown):
     return result
 
 
+def cold_boot(work, plan, bus, timeout):
+    """Boot an owned installed clone using its actual registered vendor entry.
+
+    No installer source is attached and the generic fallback is renamed only
+    in the clone. Host quit after observing login is a smoke-test stop, not a
+    fabricated guest-shutdown result; the audited installation is untouched.
+    """
+    original, _ = case_for(work, plan, bus)
+    assert plan.get("partitioned") and (original / "offline-result.json").exists()
+    destination = work / "installed-boot"
+    assert not destination.exists(), "cold boot was already attempted"
+    destination = owned_work(destination)
+    case = destination / "ahci"
+    case.mkdir()
+    run("cp", "--reflink=auto", "--sparse=always", original / "data.img", case / "data.img")
+    shutil.copyfile(original / "firmware.fd", case / "firmware.fd")
+    _, entries = checks.base.gpt(case / "data.img")
+    esp = next(e for e in entries if e["type"] == str(images.ESP_TYPE_GUID))
+    run("mren", "-i", str(case / "data.img") + "@@" + str(esp["offset"]),
+        "::/EFI/BOOT/BOOTX64.EFI", "::/EFI/BOOT/ORIGINAL.EFI")
+    (case / "source.iso").symlink_to((original / "source.iso").resolve())
+    shutil.copyfile(work / "manifest.json", destination / "manifest.json")
+    boot_plan = json.loads(json.dumps(plan))
+    boot_plan.update(work=str(destination), boot_installed=True, boot_entry_only=True,
+                     cases=[{"bus": "ahci", "source_iso": str(case / "source.iso"),
+                             "source_iso_sha256": sha(case / "source.iso")}])
+    save(destination / "plan.json", boot_plan)
+    launch(destination, boot_plan, "ahci")
+    try:
+        def logged_in():
+            content = serial(case)
+            return ("Bound root descriptor and ESP kernel verified." in content and
+                    "Mount bound ext4 root OK" in content and
+                    "Creating User Process. Process Name: login" in content)
+        wait_for(case, logged_in, timeout, "registered EFI entry, bound root and normal login launch")
+        time.sleep(2)
+        result = {"result": "PASS", "installer_source_attached": False, "fallback_loader_renamed": True,
+                  "registered_vendor_entry_booted": True, "bound_root_mounted": True,
+                  "login_launched": True, "screen": screenshot(case, "installed-login")}
+        save(destination / "result.json", result)
+        print("Installed cold boot PASS:", destination / "result.json", flush=True)
+        return result
+    finally:
+        if not (case / "vm-result.json").exists():
+            save(case / "stop-requested.json", {"host_stop_after_boot_smoke": True})
+            monitor(case, "quit")
+            wait_for(case, lambda: (case / "vm-result.json").exists(), 30, "cold-boot host stop")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("phase", choices=("prepare", "launch", "interact", "verify", "run", "all", "_supervise"))
+    parser.add_argument("phase", choices=("prepare", "launch", "interact", "verify", "cold-boot", "run", "all", "_supervise"))
     parser.add_argument("--work", type=Path)
     parser.add_argument("--root-pak", type=Path)
     parser.add_argument("--source-iso", type=Path, help="test this exact built ISO instead of creating a carrier")
@@ -911,6 +1001,7 @@ def main():
     parser.add_argument("--kernel", type=Path, help="frozen production kernel matching the packages")
     parser.add_argument("--efi", type=Path, help="frozen production EFI loader matching the packages")
     parser.add_argument("--system-pak", type=Path)
+    parser.add_argument("--boot-root", type=Path, help="independent EFI/XJ380 files for partition media")
     parser.add_argument("--filesystem", choices=("ext4",), default="ext4")
     parser.add_argument("--target-mib", type=int, default=768)
     parser.add_argument("--memory-mib", type=int, default=2048, help="guest RAM; default validates a 2 GiB machine")
@@ -919,7 +1010,7 @@ def main():
     parser.add_argument("--keyboard", action="store_true", help="use the real F2/Enter/F8/F12 UI controls")
     parser.add_argument("--bios", type=Path, default=ROOT / "OVMF.fd")
     parser.add_argument("--esp-mib", type=int, default=0,
-                        help="El Torito source FAT size; default auto 64..512 MiB, target ESP remains 64 MiB")
+                        help="El Torito source FAT size; partition installer creates a 100 MiB target ESP")
     parser.add_argument("--buses", choices=("ahci", "nvme"), nargs="+", default=["ahci", "nvme"])
     parser.add_argument("--bus", choices=("ahci", "nvme"), default="ahci")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -952,6 +1043,8 @@ def main():
             interact(work, plan, args.bus, args.action, args.timeout, args.mouse_scale, args.x, args.y)
         elif args.phase == "verify":
             verify(work, plan, args.bus)
+        elif args.phase == "cold-boot":
+            cold_boot(work, plan, args.bus, args.timeout)
         elif args.phase == "run":
             # Keep the initiating process alive in sandboxed PID namespaces;
             # detached launch/interact phases may otherwise lose their child VM.

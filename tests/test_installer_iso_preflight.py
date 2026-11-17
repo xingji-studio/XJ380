@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
 
@@ -34,6 +35,64 @@ class InstallerIsoPreflightTests(unittest.TestCase):
         provider = ROOT / "OpenXJ380/include/efi/installer_handoff.h"
         self.assertEqual(product.read_bytes(), provider.read_bytes())
         self.assertEqual(preflight.read_limits(product), (4 << 30, 8 << 30))
+        root_product = ROOT / "include/installer/root_limits.h"
+        root_provider = ROOT / "OpenXJ380/include/installer/root_limits.h"
+        self.assertEqual(root_product.read_bytes(), root_provider.read_bytes())
+        self.assertEqual(preflight.read_root_limits(root_product), (32768, 256 << 20, 1024, 4096))
+
+    def sparse_root(self, payload_bytes):
+        path = b"/file"
+        with self.root.open("wb") as stream:
+            stream.write(struct.pack("<8sQ", b"XJPAK10\0", 1))
+            stream.write(struct.pack("<HHIQ", len(path), 1, 0o644, payload_bytes))
+            stream.write(path)
+            stream.truncate(stream.tell() + payload_bytes)
+        return self.root
+
+    def test_root_budget_counts_payload_metadata_and_implicit_root(self):
+        maximum_data = (256 << 20) - 4096 - 2 * 1024
+        self.sparse_root(maximum_data)
+        self.assertEqual(preflight.check_root_memory_budget(self.root), (2, maximum_data, 256 << 20))
+        self.sparse_root(maximum_data + 1)
+        with self.assertRaisesRegex(ValueError, "root memory budget exceeded.*estimated=268435457"):
+            preflight.check_payloads(self.root, self.system)
+        # The reported 71-MiB bootstrap root now fits without removing resources.
+        self.sparse_root(74485624)
+        self.assertEqual(preflight.check_root_memory_budget(self.root), (2, 74485624, 74491768))
+
+    def test_root_record_lengths_and_entry_limit_are_bounded(self):
+        self.root.write_bytes(struct.pack("<8sQ", b"XJPAK10\0", 32768))
+        with self.assertRaisesRegex(ValueError, "root entry limit exceeded"):
+            preflight.check_root_memory_budget(self.root)
+        self.sparse_root(10)
+        with self.root.open("r+b") as stream:
+            stream.truncate(self.root.stat().st_size - 1)
+        with self.assertRaisesRegex(ValueError, "truncated installer root payload"):
+            preflight.check_root_memory_budget(self.root)
+        self.sparse_root(0)
+        with self.root.open("ab") as stream:
+            stream.write(b"trailing")
+        with self.assertRaisesRegex(ValueError, "trailing installer root bytes"):
+            preflight.check_root_memory_budget(self.root)
+
+    def test_oversized_ram_root_preserves_existing_iso_and_stage(self):
+        efi, kernel = self.work / "BOOTX64.efi", self.work / "kernel.krl"
+        efi.write_bytes(b"fixture")
+        kernel.write_bytes(b"fixture")
+        stage = self.work / "iso-root"
+        stage.mkdir()
+        sentinel = stage / "sentinel"
+        sentinel.write_bytes(b"existing stage")
+        iso = self.work / "XJ380-installer.iso"
+        iso.write_bytes(b"existing ISO")
+        self.sparse_root(256 << 20)
+        result = subprocess.run(["sh", str(ROOT / "tools/make_installer_iso.sh"), str(stage),
+                                 str(efi), str(kernel), str(self.root), str(self.system)],
+                                cwd=self.work, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("root memory budget exceeded", result.stderr)
+        self.assertEqual(sentinel.read_bytes(), b"existing stage")
+        self.assertEqual(iso.read_bytes(), b"existing ISO")
 
     def test_current_size_and_largest_fat32_file_are_admitted(self):
         for size in (2385356109, (4 << 30) - 1):

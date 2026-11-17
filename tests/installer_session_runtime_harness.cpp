@@ -32,6 +32,7 @@ static constexpr uint64_t system_physical = 0x500000, kernel_virtual = 0x2000000
 static constexpr uint64_t config_virtual = 0x21000000, stack_virtual = 0x22000000;
 static uint64_t root_table, next_table = 0x200000;
 static unsigned allocations, frees, source_calls, cpu_calls;
+static uint32_t                 cpu_max_extended_leaf = 0x80000008, cpu_physical_bits = 48;
 static unsigned fail_allocation;
 static int source_result;
 static int source_publish_result, source_validation_result;
@@ -93,8 +94,13 @@ void asm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a, uint32_t *b, uint32
     ++cpu_calls;
     assert(!subleaf);
     *a = *b = *c = *d = 0;
-    if (leaf == 0x80000000) *a = 0x80000008;
-    else if (leaf == 0x80000008) *a = 48;
+    if (leaf == 0x80000000)
+        *a = cpu_max_extended_leaf;
+    else if (leaf == 0x80000008)
+    {
+        assert(cpu_max_extended_leaf >= leaf);
+        *a = cpu_physical_bits;
+    }
     else if (leaf == 0x80000001) *d = 1U << 26;
     else assert(false);
 }
@@ -444,6 +450,10 @@ int main(int argc, char **argv)
 {
     assert(argc == 5);
     std::string scenario = argv[1];
+    const bool  fallback = scenario.rfind("fallback-", 0) == 0;
+    if (fallback) cpu_max_extended_leaf = 0x80000001;
+    if (scenario == "cpuid36-wide") cpu_physical_bits = 36;
+    if (scenario == "cpuid40-wide") cpu_physical_bits = 40;
     if (scenario == "legacy" || scenario == "normal")
     {
         legacy_guard(scenario == "legacy");
@@ -494,7 +504,12 @@ int main(int argc, char **argv)
     std::memcpy(reinterpret_cast<void *>(installer::direct_map_base + system_physical), system.data(), system.size());
     auto *map = reinterpret_cast<uint8_t *>(installer::direct_map_base + map_physical);
     put_descriptor(map, 2, map_physical, 4096);
-    put_descriptor(map + 56, 7, 0x2000000, scenario == "arena-budget" ? 1 : 32768);
+    uint64_t allocatable_pages = 32768;
+    if (scenario == "arena-budget") allocatable_pages = 1;
+    if (scenario == "root-view-budget") allocatable_pages = 8;
+    if (scenario == "root-budget-above64") allocatable_pages = (1ULL << 30) / 4096;
+    if (scenario == "root-budget-cap") allocatable_pages = (8ULL << 30) / 4096;
+    put_descriptor(map + 56, 7, 0x2000000, allocatable_pages);
     map_span(installer::direct_map_base + root_physical, root_physical, config.installer_handoff.root.pages * page);
     map_span(installer::direct_map_base + system_physical, system_physical,
              config.installer_handoff.system.pages * page);
@@ -505,6 +520,53 @@ int main(int argc, char **argv)
     map_span(installer::direct_map_base + 0xc00000, 0xc00000, page);
 
     int expected_boot = 0, expected_package = 0;
+    constexpr uint64_t high_physical = 1ULL << 36;
+    if (scenario == "fallback-wide-leaf" || scenario == "cpuid36-wide" || scenario == "cpuid40-wide")
+    {
+        // The exact reported leaf is in a branch unused by every required
+        // package/kernel/config/stack lookup. Only closure must tolerate it.
+        uint64_t pdpt = allocate_table();
+        assert(!table(root_table)[1]);
+        table(root_table)[1] = pdpt | 3;
+        table(pdpt)[64]      = 0x1000000083ULL;
+        if (scenario == "cpuid36-wide") expected_boot = -14;
+    }
+    if (scenario == "fallback-package-high")
+    {
+        map_page(installer::direct_map_base + root_physical, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-kernel-high")
+    {
+        map_page(kernel_virtual, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-config-high")
+    {
+        map_page(config_virtual, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-bsp-stack-high")
+    {
+        map_page(config_virtual + 0x10000, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-ap-stack-high")
+    {
+        map_page(stack_virtual, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-mtrr-high")
+    {
+        map_page(installer::direct_map_base + 0xc00000, high_physical);
+        expected_boot = -14;
+    }
+    if (scenario == "fallback-high-table")
+    {
+        assert(!table(root_table)[1]);
+        table(root_table)[1] = high_physical | 3;
+        expected_boot        = -14;
+    }
     if (scenario == "bad-profile") { config.installer_handoff.system_profile = 99; expected_boot = -95; }
     if (scenario == "package-alias")
     {
@@ -537,7 +599,7 @@ int main(int argc, char **argv)
         config.installer_handoff.root.physical = config.installer_root_pak = root_table;
         expected_boot = -14;
     }
-    if (scenario == "hidden-table-alias")
+    if (scenario == "hidden-table-alias" || scenario == "fallback-hidden-table-alias")
     {
         // Every queried virtual address lives in PML4[0]. This other active
         // branch is never visited by any package/kernel/config/stack lookup.
@@ -549,7 +611,7 @@ int main(int argc, char **argv)
                         config.installer_handoff.root.pages * page, PROT_NONE) == 0);
         expected_boot = -14;
     }
-    if (scenario == "table-efi-type")
+    if (scenario == "table-efi-type" || scenario == "fallback-table-efi-type")
     {
         // Isolate the root table's EFI ownership from otherwise valid package
         // spans. Rejection and diagnostics must not dereference that table.
@@ -607,26 +669,50 @@ int main(int argc, char **argv)
     int result = installer::session_boot_prepare(config, reinterpret_cast<void *>(config_virtual));
     assert(result == expected_boot);
     assert(!allocations && !source_calls);
+    if (fallback)
+        assert(serial_log.find("physical_bits=36 width_source=fallback") != std::string::npos);
+    else if (scenario == "cpuid36-wide")
+        assert(serial_log.find("physical_bits=36 width_source=cpuid") != std::string::npos);
+    else if (scenario == "cpuid40-wide")
+        assert(serial_log.find("physical_bits=40 width_source=cpuid") != std::string::npos);
+    if (scenario == "fallback-wide-leaf")
+    {
+        assert(serial_log.find("fallback high leaves count=1 first_table=0x") != std::string::npos);
+        assert(serial_log.find("level=3 index=64 entry=0x1000000083") != std::string::npos);
+        assert(serial_log.find("ownership only, translations remain strict") != std::string::npos);
+    }
+    else
+        assert(serial_log.find("fallback high leaves count=") == std::string::npos);
     if (expected_boot)
     {
         assert(serial_log.find("installer: memory proof failed stage=") != std::string::npos);
         assert(serial_log.find("installer: memory proof passed") == std::string::npos);
         const std::pair<const char *, const char *> stages[] = {
-            {"bad-profile",          "handoff-invalid"              },
-            {"package-alias",        "handoff-invalid"              },
-            {"legacy-span-mismatch", "legacy-span-mismatch"         },
-            {"bad-map",              "memory-map-invalid"           },
-            {"loader-alias",         "package-ownership-and-mapping"},
-            {"kernel-alias",         "kernel-mapping"               },
-            {"config-alias",         "boot-config-mapping"          },
-            {"stack-alias",          "ap-stack-mapping"             },
-            {"mtrr-alias",           "mtrr-mapping"                 },
-            {"mtrr-outside-map",     "mtrr-bounds"                  },
-            {"table-alias",          "package-ownership-and-mapping"},
-            {"hidden-table-alias",   "table-closure"                },
-            {"missing-page",         "package-ownership-and-mapping"},
-            {"table-efi-type",       "package-ownership-and-mapping"},
-            {"map-dump-limit",       "kernel-mapping"               },
+            {"bad-profile",                 "handoff-invalid"              },
+            {"package-alias",               "handoff-invalid"              },
+            {"legacy-span-mismatch",        "legacy-span-mismatch"         },
+            {"bad-map",                     "memory-map-invalid"           },
+            {"loader-alias",                "package-ownership-and-mapping"},
+            {"kernel-alias",                "kernel-mapping"               },
+            {"config-alias",                "boot-config-mapping"          },
+            {"stack-alias",                 "ap-stack-mapping"             },
+            {"mtrr-alias",                  "mtrr-mapping"                 },
+            {"mtrr-outside-map",            "mtrr-bounds"                  },
+            {"table-alias",                 "package-ownership-and-mapping"},
+            {"hidden-table-alias",          "table-closure"                },
+            {"missing-page",                "package-ownership-and-mapping"},
+            {"table-efi-type",              "package-ownership-and-mapping"},
+            {"map-dump-limit",              "kernel-mapping"               },
+            {"cpuid36-wide",                "table-closure"                },
+            {"fallback-package-high",       "package-ownership-and-mapping"},
+            {"fallback-kernel-high",        "kernel-mapping"               },
+            {"fallback-config-high",        "boot-config-mapping"          },
+            {"fallback-bsp-stack-high",     "bsp-stack-mapping"            },
+            {"fallback-ap-stack-high",      "ap-stack-mapping"             },
+            {"fallback-mtrr-high",          "mtrr-mapping"                 },
+            {"fallback-high-table",         "table-closure"                },
+            {"fallback-hidden-table-alias", "table-closure"                },
+            {"fallback-table-efi-type",     "package-ownership-and-mapping"},
         };
         for (const auto &stage : stages)
             if (scenario == stage.first)
@@ -637,13 +723,20 @@ int main(int argc, char **argv)
             assert(serial_log.find("reason=entry-not-present") != std::string::npos);
             assert(serial_log.find("level=1") != std::string::npos);
         }
-        if (scenario == "table-efi-type")
+        if (scenario == "table-efi-type" || scenario == "fallback-table-efi-type")
         {
             assert(serial_log.find("table owner found=1 type=9 start=0x200000") != std::string::npos);
             assert(serial_log.find("reason=efi-ownership table=0x200000 index=") != std::string::npos);
             assert(serial_log.find("reason=table-read-failed") != std::string::npos);
             assert(serial_log.find("EFI[1] type=9 physical=0x200000") != std::string::npos);
         }
+        if (scenario == "fallback-high-table")
+        {
+            assert(serial_log.find("reason=entry-physical-width") != std::string::npos);
+            assert(serial_log.find("table-read failed") == std::string::npos);
+        }
+        if (scenario == "fallback-hidden-table-alias")
+            assert(serial_log.find("reason=package-overlap") != std::string::npos);
         if (scenario == "map-dump-limit")
         {
             assert(serial_log.find("EFI[255]") != std::string::npos);
@@ -655,6 +748,10 @@ int main(int argc, char **argv)
     {
         assert(serial_log.find("installer: memory proof passed tables=") != std::string::npos);
         assert(serial_log.find("installer: memory proof failed") == std::string::npos);
+        if (scenario == "root-budget-above64")
+            assert(serial_log.find("arena_budget=0x4000000 root_budget=0x8000000\n") != std::string::npos);
+        if (scenario == "root-budget-cap")
+            assert(serial_log.find("arena_budget=0x4000000 root_budget=0x10000000\n") != std::string::npos);
     }
     assert_unavailable();
     assert(installer::session_activate_native() == -19);
@@ -697,6 +794,16 @@ int main(int argc, char **argv)
                 assert(installer::session_snapshot(&snapshot) && !snapshot.ready);
                 xjpak2::Plan root_view;
                 uint64_t epoch = 0;
+                if (scenario == "root-view-budget")
+                {
+                    unsigned before_view = allocations;
+                    assert(installer::session_root_package_view(&root_view, &epoch) == -12);
+                    assert(!root_view.validated && !root_view.records && !epoch && allocations == before_view);
+                    assert(serial_log.find("installer: root memory budget failed entries=2") != std::string::npos);
+                    assert(serial_log.find("budget_bytes=4096 error=-12") != std::string::npos);
+                    std::printf("runtime %s passed\n", argv[1]);
+                    return 0;
+                }
                 assert(!installer::session_root_package_view(&root_view, &epoch) && epoch == 1);
                 assert(root_view.validated && root_view.legacy_v1 && root_view.count == 1);
                 installer::JobSessionView job_view = {};

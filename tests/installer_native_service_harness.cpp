@@ -343,7 +343,7 @@ int main(int argc, char **argv)
             uint64_t job = out->handle;
             assert(job && spawn_calls == 1);
             auto *stored = installer::find_job(job);
-            assert(stored && stored->request.factory.journal_mib == 6 && stored->request.factory.esp_bytes == 64ULL << 20);
+            assert(stored && stored->request.factory.journal_mib == 6 && stored->request.factory.esp_bytes == 100ULL << 20);
             const auto &options = stored->request.factory;
             assert((options.identities.disk[7] & 0xf0) == 0x40 &&
                    (options.identities.root[7] & 0xf0) == 0x40 &&

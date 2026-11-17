@@ -46,6 +46,19 @@ def freeze_inputs(iso, work):
     for key, name in files.items():
         paths[key] = directory / Path(name).name
         subprocess.run(["mcopy", "-i", f"{frozen}@@{first * 512}", "::/" + name, str(paths[key])], check=True)
+    # Version 2 sources carry independent boot files. Freeze their exact bytes
+    # as well, so later workspace rebuilds cannot invalidate a completed run.
+    boot = directory / "boot-files/EFI/XJ380"
+    boot.mkdir(parents=True)
+    copied = []
+    for name in ("BOOTX64.EFI", "kernel.krl"):
+        result = subprocess.run(["mcopy", "-i", f"{frozen}@@{first * 512}",
+                                 "::/installer/boot-files/EFI/XJ380/" + name, str(boot / name)],
+                                capture_output=True)
+        copied.append(result.returncode == 0)
+    assert all(copied) or not any(copied), "incomplete independent boot tree"
+    if all(copied):
+        paths["boot_root"] = directory / "boot-files"
     return frozen, paths
 
 
@@ -59,6 +72,7 @@ def main():
     parser.add_argument("--system-pak", type=Path)
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--efi", type=Path)
+    parser.add_argument("--boot-root", type=Path)
     parser.add_argument("--target-mib", type=int, default=8192)
     parser.add_argument("--usb-mib", type=int, default=8192)
     parser.add_argument("--timeout", type=int, default=180)
@@ -85,7 +99,7 @@ def main():
         print("Preparing", mode, flush=True)
         directory = native.owned_work(work / mode)
         settings = SimpleNamespace(root_pak=args.root_pak, system_pak=args.system_pak,
-                                   kernel=args.kernel, efi=args.efi, bios=native.ROOT / "OVMF.fd",
+                                   kernel=args.kernel, efi=args.efi, boot_root=args.boot_root, bios=native.ROOT / "OVMF.fd",
                                    filesystem="ext4", source_iso=args.source_iso, source_transport=mode,
                                    usb_mib=args.usb_mib, target_mib=args.target_mib, memory_mib=2048,
                                    cpu="max", virtio_rng=True, keyboard=True, esp_mib=0, buses=["ahci"])

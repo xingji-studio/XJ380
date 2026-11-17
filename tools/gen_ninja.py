@@ -1390,6 +1390,9 @@ def main() -> None:
     if (ext4_provider / "driver/fs/ext4").is_dir():
         subprocess.run([sys.executable, str(ext4_provider / "tools/check_ext4_sources.py"),
                         "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
+    if (ext4_provider / "driver/fs/ntfs").is_dir():
+        subprocess.run([sys.executable, str(ext4_provider / "tools/check_ntfs_sources.py"),
+                        "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
     root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
     root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
     nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()
@@ -1696,7 +1699,9 @@ def main() -> None:
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
-        ["installer.system.stage", "out/system-payload.pak"],
+        ["installer.system.stage", "out/system-payload.pak",
+         str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/BOOTX64.EFI"),
+         str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/kernel.krl")],
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", *terminal_runtime_inputs],
@@ -1716,7 +1721,8 @@ def main() -> None:
         ["installer.system.stage", "installer.root.stage"],
         implicit=["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
                   "tools/make_installer_stream_index.py", "tools/make_pak.py",
-                  "include/efi/installer_handoff.h", "include/installer/stream_index.h"],
+                  "include/efi/installer_handoff.h", "include/installer/stream_index.h",
+                  "include/installer/root_limits.h"],
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
     n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})

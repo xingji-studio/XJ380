@@ -50,7 +50,7 @@ int factory_backend_flush(vfs_node_t, size_t, void *);
         (work/'factory_esp_platform.inc').write_text(platform)
         for name in ['installer/package.h','installer/ext4_import.h','installer/ext4_verify.h',
                      'installer/esp_verify.h','installer/disk_layout.h','installer/factory.h','installer/progress.h','installer/fat32.h',
-                     'fs/ext4/ext4.h','efi/root_binding.h']:
+                     'fs/ext4/ext4.h','efi/root_binding.h','installer/partition_install.h','installer/partition_table.h']:
             p = work/name
             p.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(ROOT/'OpenXJ380/include'/name,p)
@@ -109,7 +109,7 @@ int factory_backend_flush(vfs_node_t, size_t, void *);
         units=['native.cpp','journal.cpp','write.cpp','directory_index.cpp','directory_hash.cpp','mapping.cpp',
                'orphan.cpp','xattr.cpp','attributes.cpp','namespace.cpp','format.cpp']
         installed=ROOT/'OpenXJ380/kernel/installer'
-        components=[installed/name for name in ['package.cpp','ext4_import.cpp','ext4_verify.cpp','disk_layout.cpp','esp_verify.cpp','fat32_import.cpp']]
+        components=[installed/name for name in ['package.cpp','ext4_import.cpp','ext4_verify.cpp','disk_layout.cpp','esp_verify.cpp','fat32_import.cpp','partition_table.cpp']]
         cls.binary=work/'factory'
         cmd=['clang++','-std=c++17','-O1','-g','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer',
              '-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-unused-variable',
@@ -138,6 +138,21 @@ int factory_backend_flush(vfs_node_t, size_t, void *);
             self.report['factory_extracted_sha256']==self.report['source_sha256']['OpenXJ380/kernel/installer/factory.cpp'])
         (self.work/'factory-results.json').write_text(json.dumps(self.report,indent=2)+'\n')
         return r
+
+    def test_partition_install_preserves_unselected_data_and_reuses_esp(self):
+        for scenario in ('partition-fresh', 'partition-reuse', 'partition-stale', 'partition-boot-entry-failure'):
+            with self.subTest(scenario=scenario):
+                self.scenario(scenario)
+                if scenario in ('partition-fresh', 'partition-reuse'):
+                    for suffix, command in (('root', ['e2fsck', '-fn']), ('esp', ['fsck.fat', '-n'])):
+                        checked = subprocess.run([*command, str(self.work / (scenario + '-' + suffix + '.img'))],
+                                                 capture_output=True)
+                        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+                    esp = self.work / (scenario + '-esp.img')
+                    for source, target in (('loader.bin', 'EFI/XJ380/BOOTX64.EFI'), ('kernel.bin', 'EFI/XJ380/kernel.krl'),
+                                            (scenario + '-binding.bin', 'EFI/XJ380/root.bin')):
+                        checked = subprocess.run(['mtype', '-i', str(esp), '::/' + target], check=True, capture_output=True)
+                        self.assertEqual(checked.stdout, (self.work / source).read_bytes())
 
     def linux(self,tag,activated):
         for name,tool in [('root','e2fsck'),('esp','fsck.fat')]:

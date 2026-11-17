@@ -166,12 +166,12 @@ def metadata(stream, offset, length, legacy, crc):
     return encoder.encode(entries)
 
 
-def encode_catalog(ext4, fat32, data_bytes, extents, crc):
+def encode_catalog(ext4, fat32, data_bytes, extents, crc, version=1):
     body = ext4 + fat32 + b"".join(struct.pack("<QQQ", *extent) for extent in extents)
     if len(body) + 128 > MAX_INDEX or len(extents) > MAX_EXTENTS:
         raise ValueError("stream metadata exceeds 64 MiB or extent budget")
     header = bytearray(128)
-    struct.pack_into("<8sIIQQQQQQQQ", header, 0, MAGIC, 1, 128, 128 + len(body), data_bytes, len(extents),
+    struct.pack_into("<8sIIQQQQQQQQ", header, 0, MAGIC, version, 128, 128 + len(body), data_bytes, len(extents),
                      128, len(ext4), 128 + len(ext4), len(fat32), 128 + len(ext4) + len(fat32))
     struct.pack_into("<I", header, 120, crc.digest(body))
     struct.pack_into("<I", header, 124, crc.digest(header[:124]))
@@ -308,9 +308,12 @@ class FatVolume:
                     return first, struct.unpack_from("<I", entry, 28)[0]
         raise ValueError("source path not found: " + wanted)
 
-    def extents(self):
-        directory, _ = self.find(self.root, "installer", True)
-        first, size = self.find(directory, "system-payload.pak", False)
+    def file_extents(self, path):
+        components = path.strip("/").split("/")
+        directory = self.root
+        for component in components[:-1]:
+            directory, _ = self.find(directory, component, True)
+        first, size = self.find(directory, components[-1], False)
         logical, result = 0, []
         for cluster in self.chain(first):
             if logical >= size:
@@ -326,8 +329,38 @@ class FatVolume:
             raise ValueError("source extent length/budget mismatch")
         return size, result
 
+    def extents(self):
+        return self.file_extents("installer/system-payload.pak")
 
-def bind(metadata_path, image, output, crc):
+    def indexed_boot(self, logical, crc):
+        entries = [encoder.Entry(path, encoder.DIRECTORY, mode=0o755)
+                   for path in (b"/", b"/EFI", b"/EFI/XJ380")]
+        result = []
+        for name in ("BOOTX64.EFI", "kernel.krl"):
+            source = "installer/boot-files/EFI/XJ380/" + name
+            size, extents = self.file_extents(source)
+            if size < 64 or size > 100 * 1024 * 1024:
+                raise ValueError("invalid independent boot file budget")
+            state = 0xffffffff
+            for _, physical, amount in extents:
+                self.stream.seek(physical)
+                remaining = amount
+                while remaining:
+                    value = exact(self.stream, min(remaining, 65536))
+                    state = crc.update(state, value)
+                    remaining -= len(value)
+            descriptor = struct.pack("<QQII", logical, size, state ^ 0xffffffff, 0)
+            entries.append(encoder.Entry(("/EFI/XJ380/" + name).encode(), encoder.REGULAR, descriptor, mode=0o644))
+            rounded = (size + 511) // 512 * 512
+            for i, (start, physical, amount) in enumerate(extents):
+                if i + 1 == len(extents):
+                    amount += rounded - size
+                result.append((logical + start, physical, amount))
+            logical += rounded
+        return encoder.encode(entries), result, logical
+
+
+def bind(metadata_path, image, output, crc, boot_files=False):
     data = metadata_path.read_bytes()
     if len(data) < 128 or len(data) > MAX_INDEX or data[:8] != MAGIC or \
             crc.digest(data[:124]) != struct.unpack_from("<I", data, 124)[0] or \
@@ -339,11 +372,21 @@ def bind(metadata_path, image, output, crc):
     volume = FatVolume(image)
     try:
         size, extents = volume.extents()
+        original_size = size
+        boot = data[fat32:end]
+        if boot_files:
+            if boot:
+                raise ValueError("independent boot media requires a single ext4 system package")
+            padded = (size + 511) // 512 * 512
+            logical, physical, amount = extents[-1]
+            extents[-1] = logical, physical, amount + padded - size
+            boot, boot_extents, size = volume.indexed_boot(padded, crc)
+            extents.extend(boot_extents)
     finally:
         volume.stream.close()
-    if size != struct.unpack_from("<Q", data, 24)[0]:
+    if original_size != struct.unpack_from("<Q", data, 24)[0]:
         raise ValueError("source file changed before extent binding")
-    atomic(output, encode_catalog(data[ext4:fat32], data[fat32:end], size, extents, crc))
+    atomic(output, encode_catalog(data[ext4:fat32], boot, size, extents, crc, version=2 if boot_files else 1))
     print(f"stream index: {output.stat().st_size} resident bytes, {len(extents)} source extents, {size} on-media bytes")
 
 
@@ -353,6 +396,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--boot-files", action="store_true", help="index the independent EFI/XJ380 file tree")
     args = parser.parse_args()
     crc = CRC()
     try:
@@ -360,7 +404,7 @@ def main():
             prepare(args.source, args.output, crc)
         else:
             assert args.image, "--image is required for binding source extents"
-            bind(args.source, args.image, args.output, crc)
+            bind(args.source, args.image, args.output, crc, args.boot_files)
     finally:
         crc.close()
 

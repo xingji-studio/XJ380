@@ -33,7 +33,7 @@ class InstallerManagedRootTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-installer-managed-root-") as directory:
             work = Path(directory)
-            for name in ("fs/vfs", "task", "user"):
+            for name in ("fs/vfs", "task", "user", "installer"):
                 (work / name).mkdir(parents=True)
             header = (ROOT / "OpenXJ380/include/fs/vfs/vfs.h").read_text()
             api = header[header.index("typedef struct vfs_node *vfs_node_t;"):header.index("struct fd {")]
@@ -49,6 +49,7 @@ using list_t = list *;
 struct llist_header { llist_header *next, *prev; };
 ''' + api + "\n" + list_first + "\n")
             shutil.copyfile(ROOT / "OpenXJ380/include/fs/vfs/tmpfs.h", work / "fs/vfs/tmpfs.h")
+            shutil.copyfile(ROOT / "OpenXJ380/include/installer/root_limits.h", work / "installer/root_limits.h")
             (work / "task/pcb.h").write_text('''#pragma once
 struct thread_control_block { unsigned long long tid; };
 using tcb_t = thread_control_block *;

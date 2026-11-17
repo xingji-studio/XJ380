@@ -284,6 +284,74 @@ final write/flush may already have persisted a valid binding; error status does
 not promise nonactivation. Destructive fresh construction provides no old-or-new
 upgrade availability or package-wide rollback.
 
+## Partition-aware product installation
+
+The native GUI enumerates GPT partitions and MiB-aligned unallocated extents,
+using `Disk 0 Partition 1` / `硬盘 0 分区 1` names. Disk numbers are the current
+enumeration order; partition numbers remain the actual GPT entry slots.
+New and Delete edit only the selected GPT entry. New creates an unformatted
+partition; Format independently offers ext4 (default), FAT32, exFAT and NTFS.
+These are quick formats, not secure erasure. The installation root stays ext4,
+and an ESP stays FAT32. The writable profile is GPT, 512-byte logical sectors,
+128 entries of 128 bytes or fewer entries with the same entry size. MBR primary
+partitions are display-only; extended/logical editing, conversion, resizing and
+moving existing filesystem contents are outside this profile. Unsupported or
+damaged disks remain unavailable without hiding other usable disks.
+
+The review page identifies the selected partition and requires Apply/F8 before
+any queued change. F3 opens New, Delete opens Delete, F6 opens Format (and cycles
+formats on its review page), and F7 cycles eligible ESPs. Enter reviews an
+installation. New/unallocated-region size is in MiB; typing replaces the initial
+full-size value. Editing the partition list requires a fresh kernel-issued disk
+handle and a complete partition-table fingerprint, rechecked by the worker.
+GPT commit preserves unrelated entries/header extensions, writes the backup
+first, flushes/readbacks, then publishes and verifies the primary. This ordering
+does not provide transactional recovery from power loss. A failed/short backend
+request stops further I/O and quarantines its lifetime to reboot.
+
+An eligible FAT32 ESP on the selected disk is preferred. Other disks' ESPs are
+used only after the user explicitly chooses one; the review page identifies the
+cross-disk boot dependency. With reuse, the entire selected partition becomes
+the root. Without reuse, 100 MiB at the beginning of the selected partition or
+unallocated extent becomes a new ESP and the remainder becomes the root. No
+neighboring partition is moved or resized. Existing ESP free capacity is checked
+before target mutation; corrupt/unusable or insufficient ESPs cause refusal.
+This precheck is not a complete filesystem repair/crosslink audit.
+
+Reuse mounts the existing ESP without formatting it. Only
+`/EFI/XJ380/BOOTX64.EFI`, `/EFI/XJ380/kernel.krl` and `/EFI/XJ380/root.bin` are
+created/replaced. Other vendors' files and `/EFI/BOOT/BOOTX64.EFI` are preserved.
+A fresh ESP also receives the fallback `/EFI/BOOT/BOOTX64.EFI`. The root and our
+boot files are read back before the valid 96-byte root binding is published.
+UEFI registration then creates/reuses an exact XJ380 Boot#### option and prepends
+it to BootOrder while preserving every other entry. Firmware-variable failure
+is reported separately; files may already be durable, and installation does not
+claim success in this case. Secure Boot signing and arbitrary firmware NVRAM
+implementations are not covered by the host checks.
+
+The root package is still streamed PAK2 with complete metadata and link handling.
+Its staging root excludes `/EFI` and `/system/kernel.krl`. The separate
+`out/installer-boot/EFI/XJ380/` tree holds the loader and kernel as ordinary files;
+the ISO puts that tree under `/installer/boot-files/`. Streaming-index version 2
+contains the main PAK2 metadata plus a small boot-file catalog and source extents
+for those independent files. Native validation/CRC checks cover both streams
+before the first target write. Version 1 indexes and the legacy five-argument
+ISO script remain supported for older factory fixtures. Editing/repacking the
+ISO still requires regenerating the physical-extent index.
+
+After verifying a vendor ESP kernel's size/CRC against the binding, the loader
+sets `BOOT_FLAG_ESP_KERNEL_VERIFIED` in the existing boot-flags prefix. This
+trusted boot-only signal selects the ext4 validator that checks root UUID and
+`/system` structure before replay, without requiring a duplicate kernel on the
+root partition. Legacy boots keep the original root-kernel content comparison.
+Neither the boot-configuration prefix layout nor the 96-byte binding changes.
+
+The original NTFS 3.1 formatter creates bounded, empty 512-byte-sector volumes
+with 4-KiB clusters and 1-KiB MFT records (32 MiB through approximately 16 TiB).
+It adds no linked NTFS library. Source provenance and host-oracle limitations
+are recorded in `driver/fs/ntfs/PROVENANCE.md` in the provider. Host NTFS utility
+read/write acceptance does not replace Windows/chkdsk acceptance.
+
 The product native user installer supports a fresh full-package ext4 root
 with a separate FAT32 ESP. The system filesystem is fixed to ext4. Installer intent uses
 the verified managed RAM root and its graphical entry;
@@ -308,6 +376,26 @@ storage are refused. Boot config, final map and the current four-level paging
 tree remain trusted architecture bootstrap storage; this is not validation of
 arbitrary hostile page-table pointer graphs. Frame allocation honors firmware
 descriptor stride and excludes complete loader and bitmap storage.
+
+When CPUID omits the address-width leaf, actual translations retain a conservative
+36-bit limit. Only the ownership closure may tolerate otherwise valid leaf targets
+beyond that fallback limit: it never reads those target addresses, and every
+non-leaf table pointer still needs strict width, EFI ownership and package-overlap
+checks. An explicitly reported CPU width remains strict for leaves as well. NX,
+page-size capabilities and reserved-bit checks are unchanged. Serial diagnostics
+identify `width_source=cpuid/fallback` and summarize tolerated high leaves with
+the first table, level, index and entry; this report does not authorize mappings.
+
+The managed installer RAM root has a 256-MiB admission ceiling: file data plus
+1024 bytes per inode (including the implicit PAK1 root) and 4096 base bytes.
+The session additionally bounds this by one eighth of allocatable boot RAM.
+Retained package record arenas keep their separate 64-MiB ceiling.
+These are conservative admission estimates, not allocator reservations. The old
+64-MiB ceiling could not admit the 71-MiB GUI root; all existing resources remain
+included. ISO preflight reads the shared `installer/root_limits.h` profile and
+counts PAK1 records/payload lengths before replacing staging or an existing ISO.
+Oversized roots fail with their data, inode estimate and limit; runtime rejection
+also logs the actual RAM-derived budget before copying or publishing any root.
 
 Complete PAK1/PAK2 validation uses bounded, retained kernel arenas. The actual
 LoadedImage DeviceHandle supplies a bounded device path and real PCI locations;
@@ -350,7 +438,7 @@ path supplied the identifiers without logging their seed material.
 
 A private RAM-tree builder copies the validated PAK1 root, verifies its contents
 and required installer executable/config guide, then seals it without mounting
-or changing rootdir, /dev or cwd. It admits at most 32768 inodes and 64 MiB of
+or changing rootdir, /dev or cwd. It admits at most 32768 inodes and 256 MiB of
 conservative copied-data/metadata budget, also capped by the session RAM budget;
 allocation failures roll back the private tree. Unexpected references fail
 closed with retention. It never enters the ordinary tmpfs callbacks. The old
@@ -398,7 +486,8 @@ temporary USB addresses and xHCI slot IDs do not identify the source.
 The initial bounded hub scan visits newly registered child hubs before returning,
 so installer bootstrap does not depend on workers before the scheduler opens.
 Later discovery can wait up to 15 seconds in a sleepable context. Installer-mode
-hotplug scans publish partition aliases without automounting them, and source
+scans retain whole-disk registrations without writable partition aliases, so
+GPT edits cannot leave stale partition aliases. Source
 provenance is published only after the discovery lease has been released.
 
 If a boot USB source is still absent, native bootstrap performs synchronous hub

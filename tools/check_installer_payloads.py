@@ -4,7 +4,8 @@
 
 The format supports larger archives than the boot path. Read the boot/kernel
 handoff header rather than maintaining a second, potentially divergent limit.
-Only sizes and format headers are inspected here; the kernel validates records.
+The root's PAK1 record lengths are also checked against its bounded RAM profile;
+the kernel still performs complete namespace, metadata and payload validation.
 """
 import argparse
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 
 
 LIMITS_HEADER = Path(__file__).resolve().parents[1] / "include/efi/installer_handoff.h"
+ROOT_LIMITS_HEADER = Path(__file__).resolve().parents[1] / "include/installer/root_limits.h"
 FAT32_FILE_MAX = (1 << 32) - 1
 
 
@@ -26,6 +28,56 @@ def read_limits(header=LIMITS_HEADER):
             raise ValueError(f"cannot read {name} as a positive decimal byte limit from {header}")
         limits.append(int(match[1]))
     return tuple(limits)
+
+
+def read_root_limits(header=ROOT_LIMITS_HEADER):
+    source = Path(header).read_text(encoding="utf-8")
+    values = []
+    for name in ("XJ_INSTALLER_ROOT_MAX_ENTRIES", "XJ_INSTALLER_ROOT_MEMORY_MAX",
+                 "XJ_INSTALLER_ROOT_ENTRY_OVERHEAD", "XJ_INSTALLER_ROOT_BASE_OVERHEAD"):
+        match = re.search(r"^#define\s+" + name + r"\s+([0-9]+)ULL\s*$", source, re.M)
+        if not match or not int(match[1]):
+            raise ValueError(f"cannot read {name} as a positive decimal limit from {header}")
+        values.append(int(match[1]))
+    return tuple(values)
+
+
+def check_root_memory_budget(path, header=ROOT_LIMITS_HEADER):
+    """Inspect bounded PAK1 metadata without reading/allocating its file payloads."""
+    path = Path(path)
+    max_entries, maximum, per_entry, base = read_root_limits(header)
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        raw = stream.read(16)
+        if len(raw) != 16 or raw[:8] != b"XJPAK10\0":
+            raise ValueError(f"invalid installer RAM root header: {path}; expected PAK1")
+        count = struct.unpack_from("<Q", raw, 8)[0]
+        entries = count + 1  # PAK1 has an implicit root inode, matching the kernel.
+        if entries > max_entries:
+            raise ValueError(f"installer root entry limit exceeded: {path}: {entries}; limit is {max_entries}")
+        if count > (size - 16) // 17:
+            raise ValueError(f"truncated installer root records: {path}")
+        data_bytes = 0
+        for index in range(count):
+            record = stream.read(16)
+            if len(record) != 16:
+                raise ValueError(f"truncated installer root record {index}: {path}")
+            path_bytes, kind, mode, payload_bytes = struct.unpack("<HHIQ", record)
+            if (not 1 <= path_bytes <= 511 or kind not in (1, 2) or mode & ~0o7777 or
+                    kind == 2 and payload_bytes):
+                raise ValueError(f"invalid installer root record {index}: {path}")
+            if path_bytes + payload_bytes > size - stream.tell():
+                raise ValueError(f"truncated installer root payload {index}: {path}")
+            stream.seek(path_bytes + payload_bytes, 1)
+            if kind == 1:
+                data_bytes += payload_bytes
+        if stream.tell() != size:
+            raise ValueError(f"trailing installer root bytes: {path}")
+    required = base + entries * per_entry + data_bytes
+    if required > maximum:
+        raise ValueError(f"installer root memory budget exceeded: {path}: data={data_bytes} bytes, "
+                         f"inodes={entries}, estimated={required} bytes; kernel limit is {maximum} bytes")
+    return entries, data_bytes, required
 
 
 def check_payloads(root, system, header=LIMITS_HEADER):
@@ -79,6 +131,7 @@ def check_payloads(root, system, header=LIMITS_HEADER):
         if sizes[index] < minimum:
             raise ValueError(f"truncated installer package header: {path}: {sizes[index]} bytes; "
                              f"expected at least {minimum}")
+    check_root_memory_budget(paths[0])
     return tuple(sizes)
 
 

@@ -279,6 +279,10 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    ntfs_notices = root / "system/licenses/native-ntfs"
+    mkdir(ntfs_notices)
+    for name in ("PROVENANCE.md", "SOURCE.json"):
+        cp(provider_path("driver/fs/ntfs") / name, ntfs_notices)
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
@@ -475,6 +479,14 @@ def installer_system_stage(*, filesystem: str | None = None, root_path: Path | N
     root = root_path or Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
     stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
+    # Boot files remain ordinary files on the medium; only root data enters PAK2.
+    boot_root = Path(env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
+    reset_dir(boot_root)
+    mkdir(boot_root / "EFI/XJ380")
+    cp(ROOT / "out/BOOTX64.efi", boot_root / "EFI/XJ380/BOOTX64.EFI")
+    cp(ROOT / "out/kernel.krl", boot_root / "EFI/XJ380/kernel.krl")
+    shutil.rmtree(root / "EFI", ignore_errors=True)
+    (root / "system/kernel.krl").unlink(missing_ok=True)
     command = ["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root),
                str(output_path or Path(env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")))]
     # PAK2 retains ext4 links and metadata without duplicating linked files.
@@ -527,6 +539,7 @@ def installer_iso() -> None:
             "out/kernel.krl",
             env("INSTALLER_ROOT_PAK", "out/installer-root.pak"),
             env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak"),
+            env("INSTALLER_BOOT_ROOT", "out/installer-boot"),
         ]
     )
 

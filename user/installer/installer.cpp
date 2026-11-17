@@ -8,6 +8,7 @@
 #include <installer_native.h>
 #include "native_events.h"
 #include "native_model.h"
+#include "partition_model.h"
 
 namespace
 {
@@ -32,6 +33,9 @@ bool dirty = true, leave_requested;
 unsigned long long display_frame;
 installer_ui::InputQueue inputs;
 installer_ui::NativeModel model;
+installer_ui::PartitionModel partitions;
+char partition_size[24];
+bool partition_size_selected = false;
 char notice[192];
 unsigned poll_ticks;
 
@@ -103,10 +107,12 @@ void refresh_targets()
     if (model.has_job()) return;
     first_row = 0;
     notice[0] = 0;
+    partitions.count = 0;
+    partitions.selected = partitions.esp = -1;
     if (model.refresh_info() < 0) { dirty = true; return; }
     if (!model.ready()) { dirty = true; return; }
     if (!authorize()) return;
-    model.enumerate();
+    if (!model.enumerate()) partitions.refresh(model);
     dirty = true;
 }
 
@@ -127,7 +133,12 @@ void footer()
     else if (page == Home)
         label(24, (int)height - 94, xapi_Translate(language, "installer.arrows_select_enter_review_f2_language_f5_refresh", NULL), white);
     else if (page == Confirm)
-        label(24, (int)height - 94, xapi_Translate(language, "installer.esc_back_f8_erase_the_selected_disk_and_install", NULL), white);
+        label(24, (int)height - 94, partitions.enabled ?
+            (language == XJ380_LANGUAGE_ZH_CN ? "Esc 返回；F8 确认所选分区的操作" : "Esc: back; F8: apply the selected partition operation") :
+            xapi_Translate(language, "installer.esc_back_f8_erase_the_selected_disk_and_install", NULL), white);
+    else if (model.succeeded() && partitions.enabled && partitions.action)
+        label(24, (int)height - 94, language == XJ380_LANGUAGE_ZH_CN ?
+              "返回分区列表后可继续操作或安装。" : "Return to the partition list to continue.", white);
     else if (model.succeeded())
         label(24, (int)height - 94, xapi_Translate(language, "installer.f12_shut_down", NULL), white);
     if (model.error)
@@ -261,6 +272,12 @@ void draw_progress()
         title = xapi_Translate(language, "installer.status_is_unavailable_the_job_may_still_be_running_keep_power_on", NULL);
         color = red;
     }
+    else if (model.have_job && (model.job.flags & XJ_INST_NATIVE_JOB_BOOT_ENTRY_FAILED))
+    {
+        title = language == XJ380_LANGUAGE_ZH_CN ? "系统文件已验证，但 UEFI 启动项注册失败。" :
+            "System files verified; UEFI boot-entry registration failed.";
+        color = red;
+    }
     else if (model.uncertain())
     {
         title = xapi_Translate(language, "installer.the_write_outcome_is_unknown_or_quarantined_do_not_retry_automati", NULL);
@@ -268,7 +285,9 @@ void draw_progress()
     }
     else if (model.succeeded())
     {
-        title = xapi_Translate(language, "installer.installation_completed_and_passed_durable_verification", NULL);
+        title = partitions.enabled && partitions.action ?
+            (language == XJ380_LANGUAGE_ZH_CN ? "分区操作已完成。" : "Partition operation completed.") :
+            xapi_Translate(language, "installer.installation_completed_and_passed_durable_verification", NULL);
         color = green;
     }
     else if (model.have_job)
@@ -296,8 +315,10 @@ void draw_progress()
     char percentage[32];
     snprintf(percentage, sizeof(percentage), "%u.%u%%", progress / 10, progress % 10);
     label((int)width - 150, 174, percentage, color);
-    label(44, 246, progress_stage_text(model.succeeded() ? XJ_INST_NATIVE_STAGE_COMPLETE :
-        model.job.progress_stage), color);
+    label(44, 246, partitions.enabled && partitions.action ?
+        (model.succeeded() ? (language == XJ380_LANGUAGE_ZH_CN ? "变更已同步。" : "Changes synchronized.") :
+         (language == XJ380_LANGUAGE_ZH_CN ? "正在处理分区，请保持电源连接。" : "Processing the partition. Keep power on.")) :
+        progress_stage_text(model.succeeded() ? XJ_INST_NATIVE_STAGE_COMPLETE : model.job.progress_stage), color);
     if (model.have_job && model.job.error)
     {
         char value[96];
@@ -318,7 +339,12 @@ void draw_progress()
             (unsigned long long)model.job.completed_units, (unsigned long long)model.job.total_units);
         label(44, 282, value, muted);
     }
-    if (model.succeeded())
+    if (model.succeeded() && partitions.enabled && partitions.action)
+    {
+        label(44, 282, language == XJ380_LANGUAGE_ZH_CN ? "分区操作已完成，可返回继续安装。" : "Partition operation complete. Return to continue installation.");
+        button(24, int(height) - 60, 174, int(height) - 20, language == XJ380_LANGUAGE_ZH_CN ? "返回分区列表" : "Partitions");
+    }
+    else if (model.succeeded())
     {
         label(44, 282, xapi_Translate(language, "installer.shut_down_remove_the_installation_media_then_boot_from_the_target", NULL));
         char size[48], value[160];
@@ -342,6 +368,8 @@ void draw_progress()
     footer();
 }
 
+#include "partition_ui.h"
+
 void render()
 {
     if (small_window())
@@ -349,6 +377,8 @@ void render()
         header(xapi_Translate(language, "installer.window_too_small_install_actions_are_disabled", NULL));
         label(24, 140, xapi_Translate(language, "installer.use_a_display_area_of_at_least_640_480", NULL), white);
     }
+    else if (partitions.enabled && page == Home) draw_partition_home();
+    else if (partitions.enabled && page == Confirm) draw_partition_confirm();
     else if (page == Confirm) draw_confirm();
     else if (page == Progress) draw_progress();
     else draw_home();
@@ -390,7 +420,7 @@ void submit_installation()
 
 void shutdown_after_success()
 {
-    if (!model.succeeded()) return;
+    if (!model.succeeded() || (partitions.enabled && partitions.action)) return;
     INT64 result = (INT64)xapi_PowerAction(XPOWER_SHUTDOWN);
     if (result < 0)
         set_notice(xapi_Translate(language, "installer.shutdown_was_refused_the_verified_result_is_retained", NULL));
@@ -405,6 +435,39 @@ void key_down(UINT64 key)
         return;
     }
     if (small_window()) return;
+    if (partitions.enabled && page != Progress)
+    {
+        if (key == XKEY_F5 && page == Home) refresh_targets();
+        else if (key == XKEY_ESC) { page = Home; dirty = true; }
+        else if (page == Home)
+        {
+            if (key == '\n' || key == XKEY_ENTER) partition_review(0);
+            else if (key == XKEY_F3) partition_review(1);
+            else if (key == XKEY_DELETE) partition_review(2);
+            else if (key == XKEY_F6) partition_review(3);
+            else if (key == XKEY_F7) { partitions.next_esp(); dirty = true; }
+            else if (key == XKEY_UP || key == XKEY_DOWN)
+            {
+                int next = partitions.selected + (key == XKEY_UP ? -1 : 1);
+                if (next >= 0 && partitions.choose(unsigned(next)))
+                { first_row = unsigned(next) / partition_visible_rows() * partition_visible_rows(); dirty = true; }
+            }
+        }
+        else if (key == XKEY_F8) submit_partition_operation();
+        else if (key == XKEY_F6 && partitions.action == 3 &&
+                 !(partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP))
+        { partitions.filesystem = partitions.filesystem % 4 + 1; dirty = true; }
+        else if (!partitions.value(partitions.selected).number)
+        {
+            unsigned length = strlen(partition_size);
+            if (partition_size_selected && ((key >= '0' && key <= '9') || key == '\b' || key == 127))
+            { length = 0; partition_size[0] = 0; partition_size_selected = false; }
+            if (key >= '0' && key <= '9' && length + 1 < sizeof(partition_size))
+            { partition_size[length] = char(key); partition_size[length + 1] = 0; dirty = true; }
+            else if ((key == '\b' || key == 127) && length) { partition_size[length - 1] = 0; dirty = true; }
+        }
+        return;
+    }
     if (page == Home)
     {
         if (key == XKEY_F5) refresh_targets();
@@ -435,6 +498,39 @@ void click(UINT64 x, UINT64 y)
     else if (inside(x, y, (int)width - 192, 20, (int)width - 102, 60)) language = XJ380_LANGUAGE_EN_US;
     else if (inside(x, y, (int)width - 92, 20, (int)width - 16, 60)) { close_ui(); return; }
     else if (small_window()) return;
+    else if (partitions.enabled && page != Progress)
+    {
+        if (page == Home)
+        {
+            unsigned visible = partition_visible_rows();
+            for (unsigned row = 0; row < visible && first_row + row < partitions.count; ++row)
+                if (inside(x, y, 40, 160 + int(row) * 42, int(width) - 40, 196 + int(row) * 42))
+                { partitions.choose(first_row + row); dirty = true; return; }
+            int nav = int(height) - 237;
+            int controls = int(height) - 190, span = (int(width) - 90) / 4;
+            if (inside(x, y, 40, nav, 124, nav + 32) && first_row)
+                first_row = first_row > visible ? first_row - visible : 0;
+            else if (inside(x, y, 136, nav, 220, nav + 32) && first_row + visible < partitions.count)
+                first_row += visible;
+            else if (inside(x, y, 40, controls, 40 + span, controls + 34)) partition_review(1);
+            else if (inside(x, y, 50 + span, controls, 50 + 2 * span, controls + 34)) partition_review(2);
+            else if (inside(x, y, 60 + 2 * span, controls, 60 + 3 * span, controls + 34)) partition_review(3);
+            else if (inside(x, y, 70 + 3 * span, controls, 70 + 4 * span, controls + 34)) partitions.next_esp();
+            else if (inside(x, y, 24, int(height) - 60, 174, int(height) - 20)) refresh_targets();
+            else if (inside(x, y, int(width) - 210, int(height) - 60, int(width) - 24, int(height) - 20)) partition_review(0);
+        }
+        else
+        {
+            if (inside(x, y, 24, int(height) - 60, 174, int(height) - 20)) page = Home;
+            else if (inside(x, y, 44, 246, 440, 280) && !partitions.value(partitions.selected).number)
+                partition_size_selected = true;
+            else if (inside(x, y, 44, 286, 460, 324) && partitions.action == 3 &&
+                     !(partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP))
+                partitions.filesystem = partitions.filesystem % 4 + 1;
+            else if (inside(x, y, int(width) - 262, int(height) - 60, int(width) - 24, int(height) - 20))
+                submit_partition_operation();
+        }
+    }
     else if (page == Home)
     {
         unsigned rows = visible_rows();

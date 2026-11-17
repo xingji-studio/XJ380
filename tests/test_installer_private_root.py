@@ -32,7 +32,8 @@ class InstallerPrivateRootTests(unittest.TestCase):
             work = Path(temporary)
             for name in ("installer", "fs/vfs", "task", "user"):
                 (work / name).mkdir(parents=True, exist_ok=True)
-            for name in ("installer/package.h", "installer/context.h", "installer_protocol.h", "fs/vfs/tmpfs.h"):
+            for name in ("installer/package.h", "installer/context.h", "installer/root_limits.h",
+                         "installer_protocol.h", "fs/vfs/tmpfs.h"):
                 shutil.copyfile(ROOT / "OpenXJ380/include" / name, work / name)
             mode_header = (ROOT / "OpenXJ380/include/installer_mode.h").read_text()
             public_types = mode_header[mode_header.index("enum class RootStageState"):

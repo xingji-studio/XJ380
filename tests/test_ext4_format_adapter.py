@@ -31,7 +31,7 @@ class Ext4FormatAdapterTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
 
-        for name in ("mutex.h", "block_access.h", "fs/ext4/ext4.h", "efi/root_binding.h"):
+        for name in ("mutex.h", "block_access.h", "fs/ext4/ext4.h", "efi/root_binding.h", "installer/progress.h"):
             target = cls.work / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "OpenXJ380/include" / name, target)
@@ -91,7 +91,9 @@ constexpr uint32_t file_block = 1;
         write("format_guard.inc", source[start:source.index("static int failure(", start)])
         start = source.index("static bool format_fail_io(")
         write("format_callbacks.inc", source[start:source.index("static struct vfs_callback callbacks", start)])
-        write("format_adapter.inc", function(source, "int ext4fs_format_node("))
+        write("format_adapter.inc", function(source, "static int format_offline(") + "\n" +
+              function(source, "int ext4fs_format_node(") + "\n" +
+              function(source, "int ext4fs_format_window("))
         write("format_ready.inc", function(source, "int ext4fs_factory_ready("))
         write("format_exit.inc", function(source, "void ext4fs_quiescent_exit()"))
         device = (ROOT / "OpenXJ380/driver/fs/vfs/dev.cpp").read_text()

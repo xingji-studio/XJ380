@@ -139,7 +139,7 @@ static BootResult select_kernel()
     EFI_STATUS status;
     void *kernel_buffer = nullptr, *installer_root_buffer = nullptr, *system_payload_buffer = nullptr;
     UINTN kernel_size = 0, installer_root_size = 0, system_payload_size = 0;
-    int bound_root_mode = 0, installer_mode = 0;
+    int bound_root_mode = 0, installer_mode = 0, vendor_kernel_mode = 0;
     XJ_ROOT_BINDING root_binding;
     XJ_INSTALLER_HANDOFF installer_handoff{};
 #include "binding_select_production.inc"
@@ -270,6 +270,17 @@ static void test_selection_policy()
     assert(result.bound && !result.installer && (BootMenuFlags & BOOT_FLAG_BOUND_ROOT));
     assert(!std::memcmp(&result.binding, &binding, 96));
     assert(closes == 1 && descriptor_reads == 1 && kernel_reads == 1 && installer_reads == 0);
+    assert(!(BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
+
+    setup_bound();
+    files[L"\\EFI\\XJ380\\kernel.krl"] = files.at(L"\\system\\kernel.krl");
+    files.erase(L"\\system\\kernel.krl");
+    result = select_kernel();
+    assert(result.bound && (BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
+    setup_bound();
+    files[L"\\EFI\\XJ380\\kernel.krl"] = {0x7f,'E','L','F','!'};
+    expect_halt("kernel length or CRC32C mismatch");
+    assert(!(BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
 
     // Descriptor or EFI path errors may never fall through to an installer or
     // a nearby legacy root, including a well-formed descriptor copied to an ESP.

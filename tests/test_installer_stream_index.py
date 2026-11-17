@@ -53,7 +53,10 @@ class InstallerStreamIndexTests(unittest.TestCase):
     def test_legacy_dual_extent_binding_and_bounded_indexed_reads(self):
         self.check_extent_binding_and_bounded_indexed_reads(dual=True)
 
-    def check_extent_binding_and_bounded_indexed_reads(self, *, dual):
+    def test_independent_boot_file_extent_binding_and_native_reads(self):
+        self.check_extent_binding_and_bounded_indexed_reads(dual=False, boot=True)
+
+    def check_extent_binding_and_bounded_indexed_reads(self, *, dual, boot=False):
         for name in ('clang++', 'mkfs.vfat', 'mmd', 'mcopy'):
             if not shutil.which(name):
                 self.skipTest(name + ' required')
@@ -89,10 +92,26 @@ class InstallerStreamIndexTests(unittest.TestCase):
                             ['mmd', '-i', str(image), '::installer'],
                             ['mcopy', '-i', str(image), str(work/'system.pak'), '::installer/system-payload.pak']):
                 subprocess.run(command, check=True, capture_output=True)
-            index.bind(work/'metadata', image, work/'index', crc)
+            if boot:
+                boot_loader = work / 'BOOTX64.EFI'
+                boot_kernel = work / 'kernel.krl'
+                boot_loader.write_bytes(b'MZ' + bytes(126))
+                boot_kernel.write_bytes(b'\x7fELF' + bytes(307074))
+                subprocess.run(['mmd', '-i', str(image), '::installer/boot-files',
+                                '::installer/boot-files/EFI', '::installer/boot-files/EFI/XJ380'],
+                               check=True, capture_output=True)
+                for source in (boot_loader, boot_kernel):
+                    subprocess.run(['mcopy', '-i', str(image), str(source),
+                                    '::installer/boot-files/EFI/XJ380/' + source.name],
+                                   check=True, capture_output=True)
+            index.bind(work/'metadata', image, work/'index', crc, boot_files=boot)
             catalog = (work/'index').read_bytes()
-            self.assertEqual(struct.unpack_from('<Q', catalog, 24)[0], (work/'system.pak').stat().st_size)
-            self.assertEqual(bool(struct.unpack_from('<Q', catalog, 64)[0]), dual)
+            if boot:
+                self.assertEqual(struct.unpack_from('<I', catalog, 8)[0], 2)
+                self.assertGreater(struct.unpack_from('<Q', catalog, 24)[0], (work/'system.pak').stat().st_size)
+            else:
+                self.assertEqual(struct.unpack_from('<Q', catalog, 24)[0], (work/'system.pak').stat().st_size)
+            self.assertEqual(bool(struct.unpack_from('<Q', catalog, 64)[0]), dual or boot)
             # Corrupt the physical source map while repairing both CRCs: bounds
             # checking, rather than checksum failure alone, must refuse it.
             bad = bytearray(catalog)
@@ -187,7 +206,7 @@ int main(int argc, char **argv)
                        str(ROOT/'OpenXJ380/kernel/installer/package.cpp'),
                        str(ROOT/'OpenXJ380/kernel/installer/stream_index.cpp'), '-o', str(binary)]
             subprocess.run(command, check=True)
-            subprocess.run([str(binary), str(work/'index'), str(image), str(work/'bad-index'), '1' if dual else '0'], check=True,
+            subprocess.run([str(binary), str(work/'index'), str(image), str(work/'bad-index'), '1' if dual or boot else '0'], check=True,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
 
 

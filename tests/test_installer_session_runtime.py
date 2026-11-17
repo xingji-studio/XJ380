@@ -28,7 +28,7 @@ class InstallerSessionRuntimeTests(unittest.TestCase):
                 output.write_text(contents if contents is not None else
                                   (PROVIDER / "include" / relative).read_text())
 
-            for relative in ("installer/package.h", "installer/session.h", "installer/context.h",
+            for relative in ("installer/package.h", "installer/session.h", "installer/context.h", "installer/root_limits.h",
                              "installer/source_lifetime.h", "installer/jobs.h", "installer/factory.h", "installer/progress.h", "installer/payloads.h",
                              "installer/source_reader.h", "installer/stream_index.h",
                              "installer/disk_layout.h", "installer_protocol.h", "mm/boot_memory.h",
@@ -161,8 +161,13 @@ tcb_t get_current_task();
                          "loader-alias", "kernel-alias", "config-alias", "stack-alias", "mtrr-alias",
                          "mtrr-outside-map", "table-alias", "hidden-table-alias", "shared-table-branch",
                          "missing-page", "table-efi-type", "map-dump-limit",
+                         "fallback-low", "fallback-wide-leaf", "cpuid36-wide", "cpuid40-wide",
+                         "fallback-package-high", "fallback-kernel-high", "fallback-config-high",
+                         "fallback-bsp-stack-high", "fallback-ap-stack-high", "fallback-mtrr-high",
+                         "fallback-high-table", "fallback-hidden-table-alias", "fallback-table-efi-type",
                          "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
-                         "oom-root", "oom-system", "arena-budget", "source-unsupported", "source-stale",
+                         "oom-root", "oom-system", "arena-budget", "root-view-budget", "root-budget-above64",
+                         "root-budget-cap", "source-unsupported", "source-stale",
                          "source-missing", "source-publish-failure", "retained-source-invalidated",
                          "dual-ready", "dual-header", "dual-fat32-corrupt", "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
                          "stream-ready", "stream-header", "stream-metadata",

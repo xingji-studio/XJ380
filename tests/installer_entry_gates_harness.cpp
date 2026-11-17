@@ -27,7 +27,7 @@ bool session_snapshot(SessionSnapshot *out)
 static void *test_malloc(size_t size) { ++allocations; return std::malloc(size); }
 static void test_free(void *pointer) { std::free(pointer); }
 static constexpr int XUT_Admin = 0, DEVICE_BLOCK = 1, XPCS_INHERIT = 0;
-static constexpr uint32_t XJ380_LANGUAGE_ZH_CN = 0, XJ380_LANGUAGE_EN_US = 1;
+static constexpr uint32_t XJ380_LANGUAGE_ZH_CN = 0;
 static bool permissions_have(uint64_t) { return admin; }
 static uint64_t user_type_permission_mask(int) { return UINT64_MAX; }
 struct page_directory_t {};
@@ -48,6 +48,8 @@ static bool copy_to_user_pagedir(page_directory_t *, void *to, const void *from,
 static volatile int g_installer_running;
 static size_t g_installer_target_disk;
 static uint32_t g_installer_mode, g_installer_language;
+static uint32_t ui_language_snapshot() { return g_installer_language; }
+static const char *xj380_translate(uint32_t, const char *key, const char *) { return key; }
 static uint64_t g_installer_components;
 static xj380_installer_log g_installer_log;
 static xj380_installer_progress g_installer_progress;
@@ -65,7 +67,6 @@ static int installer_build_precheck(size_t, uint32_t, uint64_t, uint32_t, xj380_
     return -EIO;
 }
 static void installer_set_progress(uint32_t, uint32_t, int64_t, const char *, const char *) {}
-static const char *installer_tr_current(const char *, const char *english) { return english; }
 static void installer_log_text(const char *) {}
 static const char *installer_mode_name(uint32_t) { return "mode"; }
 static size_t create_kernel_thread(void *, void *, char *, void *) { ++worker_effects; return 1; }

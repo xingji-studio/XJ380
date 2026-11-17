@@ -18,6 +18,7 @@ struct vfs_node {};
 using vfs_node_t = vfs_node *;
 static constexpr unsigned DEVICE_BLOCK = 1, VFS_STATUS_SUCCESS = 0;
 static constexpr uint64_t BOOT_FLAG_BOUND_ROOT = 1ULL << 8;
+static constexpr uint64_t BOOT_FLAG_ESP_KERNEL_VERIFIED = 1ULL << 10;
 struct BOOT_CONFIG { uint64_t boot_flags; XJ_ROOT_BINDING root_binding; };
 static BOOT_CONFIG configuration;
 static BOOT_CONFIG *EFI_BC = &configuration;
@@ -30,7 +31,7 @@ static PartitionGptIdentity partition_gpt_disks[256];
 static bool partition_inventory_complete = true;
 static device_t devices[256];
 static std::vector<uint8_t> disk;
-static unsigned native_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
+static unsigned native_mounts, esp_kernel_mounts, fat32_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
 static int adapter_error;
 static std::string mounted_path;
 static device_t *get_device(size_t index) { return index < 256 && devices[index].flag ? &devices[index] : nullptr; }
@@ -60,6 +61,18 @@ static int ext4fs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *bind
     for (unsigned i = 0; i < 16; ++i)
         if (xj_root_binding_ext4_uuid(binding)[i] != i + 1) return -EXDEV;
     return 0;
+}
+
+static int ext4fs_mount_bound_root_from_esp(const char *path, const XJ_ROOT_BINDING *binding)
+{
+    ++esp_kernel_mounts;
+    return ext4fs_mount_bound_root(path, binding);
+}
+
+static int fatfs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *binding)
+{
+    ++fat32_mounts;
+    return ext4fs_mount_bound_root(path, binding);
 }
 #include "partition_production.inc"
 
@@ -95,6 +108,7 @@ static void initialize()
     assert(parser_block_device(rootdir, devices[0], 0));
     assert(partition_num == 2 && partition_gpt_disks[0].seen && partition_gpt_disks[0].complete);
     native_mounts = legacy_mounts = legacy_probes = fallback_calls = writes = 0;
+    esp_kernel_mounts = fat32_mounts = 0;
     adapter_error = 0;
     mounted_path.clear();
 }
@@ -134,6 +148,27 @@ static void identities_and_no_fallback()
     initialize(); devices[0].flag = 0; refused();
     initialize(); configuration.boot_flags = 0; mount_root();
     assert(legacy_probes == 1 && legacy_mounts == 1 && !native_mounts);
+}
+
+static void shared_esp_and_adapter_selection()
+{
+    initialize();
+    configuration.boot_flags |= BOOT_FLAG_ESP_KERNEL_VERIFIED;
+    mount_root();
+    assert(native_mounts == 1 && esp_kernel_mounts == 1 && !fat32_mounts);
+
+    // A different, fully inventoried GPT disk can supply the uniquely bound
+    // ESP. Its own disk identity must match; the root stays on disk zero.
+    initialize();
+    partition_gpt_disks[1] = partition_gpt_disks[0];
+    partition_gpt_disks[1].disk_guid[0] ^= 0x80;
+    partitions[1].vdisk_id = 1;
+    memcpy(partitions[1].disk_guid, partition_gpt_disks[1].disk_guid, 16);
+    mount_root();
+    assert(native_mounts == 1 && mounted_path == "/dev/nvme0p0" && !esp_kernel_mounts && !fat32_mounts);
+    partitions[1].disk_guid[0] ^= 1;
+    native_mounts = 0;
+    refused();
 }
 static void reseal_gpt()
 {
@@ -177,6 +212,7 @@ int main(int argc, char **argv)
     original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     assert(original.size() == 1024 * 512);
     identities_and_no_fallback();
+    shared_esp_and_adapter_selection();
     inventory_integrity();
     std::puts("actual GPT inventory/bound root selector/no-fallback: passed");
 }

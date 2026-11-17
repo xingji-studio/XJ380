@@ -4,12 +4,17 @@
 #include "factory_esp_platform.inc"
 #undef main
 #include <installer/factory.h>
+#include <installer/partition_install.h>
 #include <installer/ext4_import.h>
 #include <installer/ext4_verify.h>
 #include <installer/esp_verify.h>
 #include <fs/ext4/ext4.h>
 #include "../OpenXJ380/driver/fs/ext4/format.h"
 #include "../OpenXJ380/driver/fs/ext4/write.h"
+#include <memory>
+
+static int boot_entry_failure;
+
 
 static unsigned failed_allocation;
 static void *factory_malloc(size_t bytes)
@@ -38,6 +43,12 @@ static FormatContext *format_contexts;
 #undef malloc
 #undef calloc
 #undef free
+
+int installer_register_boot_entry(const xjinstaller::PartitionInstall *selected)
+{
+    assert(selected && selected->esp_number && selected->root_number);
+    return boot_entry_failure;
+}
 
 static constexpr uint64_t FactoryBytes = 128 * MiB;
 static vfs_node source_node;
@@ -220,7 +231,8 @@ int main(int argc,char **argv)
     assert(argc>=4);std::string scenario=argv[1],work=argv[2];
     std::ifstream package(argv[3],std::ios::binary);input.assign(std::istreambuf_iterator<char>(package),{});assert(!input.empty());
     factory_setup(scenario=="huge_esp" ? 131ULL*1024*MiB :
-                  scenario.rfind("fat32", 0) == 0 ? 160 * MiB : FactoryBytes);
+                  scenario.rfind("fat32", 0) == 0 ? 160 * MiB :
+                  scenario.rfind("partition-", 0) == 0 ? 256 * MiB : FactoryBytes);
     if (scenario.rfind("fat32", 0) == 0)
     {
         factory_options.filesystem = 1;
@@ -248,7 +260,77 @@ int main(int argc,char **argv)
         if (scenario == "fat32-stream-copy-corrupt") source_corruption = source_preflight_reads + 1;
         assert(!source_reads);
     }
-    if (scenario=="success" || scenario=="fat32-success" || scenario=="fat32-stream-success")
+    if (scenario == "partition-fresh" || scenario == "partition-reuse" || scenario == "partition-stale" ||
+        scenario == "partition-boot-entry-failure")
+    {
+        // The fixture initializes metadata without issuing installer callbacks.
+        // The coordinator itself still runs all native children and readback.
+        auto selected = std::make_unique<xjinstaller::PartitionInstall>();
+        using namespace xjinstaller::partition;
+        assert(!initialize(node.size, factory_options.identities.disk, selected->before));
+        unsigned root = 0, foreign = 0;
+        uint8_t foreign_guid[16] = {0x91, 0x82};
+        assert(!create(selected->before, 2048, 192 * 2048, factory_options.identities.root,
+                       Filesystem::Ext4, false, root));
+        assert(!create(selected->before, 200 * 2048, 40 * 2048, foreign_guid,
+                       Filesystem::Ntfs, false, foreign));
+        selected->after = selected->before;
+        selected->root_number = root; selected->esp_node = &node;
+        assert(!split_for_install(selected->after, root, factory_options.identities.esp, selected->esp_number));
+        std::memcpy(storage.data(), selected->before.mbr, 512);
+        std::memcpy(storage.data() + 512, selected->before.primary, 512);
+        std::memcpy(storage.data() + 1024, selected->before.entries, 16384);
+        std::memcpy(storage.data() + node.size - 512, selected->before.backup, 512);
+        std::memcpy(storage.data() + selected->before.backup_lba * 512, selected->before.entries, 16384);
+        factory_options.partition = selected.get();
+        if (scenario == "partition-stale")
+        {
+            selected->before.mbr[10] ^= 1;
+            assert(factory_build() == -ESTALE && !writes && !activation_written);
+        }
+        else
+        {
+            if (scenario == "partition-boot-entry-failure") boot_entry_failure = -ENOSPC;
+            int result = factory_build();
+            if (boot_entry_failure)
+            {
+                assert(result == -ENOSPC && factory_status.activation_durable &&
+                       factory_status.boot_registration_error == -ENOSPC && factory_status.quarantined);
+            }
+            else
+            {
+                assert(!result && factory_status.complete && factory_status.activation_durable);
+                factory_clean();
+                if (scenario == "partition-reuse")
+                {
+                    selected->before = selected->after;
+                    selected->esp_before = selected->before;
+                    selected->reuse_esp = true;
+                    factory_options.filesystem_uuid[0] ^= 0x31;
+                    reads = writes = flushes = 0;
+                    activation_written = false;
+                    assert(!factory_build() && factory_status.complete && factory_status.activation_durable);
+                    factory_clean();
+                }
+                auto save_range = [&](const std::string &suffix, uint64_t offset, size_t bytes)
+                {
+                    save(work, (scenario + suffix).c_str(), storage.data() + offset, bytes);
+                };
+                Entry root_entry{}, esp_entry{};
+                assert(!entry(selected->after, selected->root_number, root_entry));
+                assert(!entry(selected->after, selected->esp_number, esp_entry));
+                save_range("-root.img", root_entry.first * 512, (root_entry.last - root_entry.first + 1) * 512);
+                save_range("-esp.img", esp_entry.first * 512, (esp_entry.last - esp_entry.first + 1) * 512);
+                save_range("-binding.bin", activation_offset, 96);
+            }
+        }
+        assert(std::all_of(storage.begin() + 200 * ::MiB, storage.begin() + 240 * ::MiB,
+                           [](uint8_t value) { return value == 0x5a; }));
+        assert(!std::memcmp(storage.data() + 1024 + (foreign - 1) * 128,
+                            selected->after.entries + (foreign - 1) * 128, 128));
+        if (factory_status.quarantined) selected.release();
+    }
+    else     if (scenario=="success" || scenario=="fat32-success" || scenario=="fat32-stream-success")
     {
         assert(factory_build()==0 && factory_status.complete && factory_status.activation_durable);
         factory_clean();factory_save(work,scenario);
