@@ -232,7 +232,7 @@ static vfs_node_t opened(uint64_t pid, const char *suffix)
     char path[96];
     std::snprintf(path, sizeof(path), "/proc/%llu/%s", (unsigned long long)pid, suffix);
     auto *node = vfs_open_metadata(path, false);
-    assert(node);
+    assert(node && node->inode != 0);
     return node;
 }
 

@@ -92,7 +92,7 @@ class LegacyUnmountTests(unittest.TestCase):
             region("vfs_node_t vfs_child_append(", "errno_t vfs_register_alias("),
             region("static errno_t mkdir_with_metadata(", "int vfs_regist("),
             region("static constexpr unsigned VFS_MAX_LINK_DEPTH", "void vfs_update("),
-            region("fd_file_handle *fd_dup(", "vfs_node_t get_rootdir("),
+            region("static fd_file_handle *fd_link_duplicate(", "vfs_node_t get_rootdir("),
             region("vfs_node_t vfs_node_alloc(", "bool is_virtual_fs("),
             region("// Checked cache retirement.", "void *general_map("),
             region("spin_t get_path_lock", "char *at_resolve_pathname("),

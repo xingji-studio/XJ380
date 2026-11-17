@@ -251,7 +251,7 @@ copy_file_range 使用可抢占的偏移事务；pwrite 保留原偏移。双文
 fork 在短锁内捕获一组 FD 操作引用，再在创建者自旋锁外复制描述符，失败时回收所有准备对象。
 
 这不是完整 Linux ABI 或完整 npm 生态验收。io_uring、pwritev 仍允许 libuv 使用 ENOSYS 回退；
-inotify/fs.watch、临时 epoll 信号掩码、完整边沿触发语义、第三方包安装钩子、
+文件监听的后续进展见文末；临时 epoll 信号掩码、完整边沿触发语义、第三方包安装钩子、
 原生扩展、大型工程和长期内存压力需要后续分别验证。
 现有 madvise 尚未提供完整页面丢弃/回收语义，本轮没有扩大其能力。
 
@@ -341,3 +341,65 @@ tarball 核对 SHA-512，与 lockfile 的 SRI 全部一致。安装、依赖核�
 两者与单核、四核验收一致。原版 Node/npm 保持不变，镜像不含测试账户、预装 Express
 依赖或 npm 缓存。GPT、ext4、运行库及镜像读回检查通过，汇总在 out/express24/acceptance.json。
 联网验收使用现有 HTTP CONNECT 代理，TLS 证书验证保持开启。
+
+### 连续 npm ci 与服务回收补充（2026-11-17）
+
+后续在单核、四核各自的一次 QEMU 启动中通过 Express 的 65 包冷缓存 `npm ci`、
+删除 node_modules 后的离线重装、三次 `npm start` 启停及每次 83 个宿主 HTTP 请求。
+每种配置合计 249 次 Express 请求及 9 次原版 Node HTTP 请求；旧服务及 npm 进程全部回收，
+等待中的 shell 描述符保持一致。单核 GUI 的实际绘制和页面交互另在相同二进制上补验。
+物理空闲页的有限样本没有持续增长的占用；procfs RSS 仍是估计值，不据此声称不存在内存泄漏。
+
+这轮固定分支内核 SHA-256 为
+`7956956086a3b8e1fe99432a64a6aefe5b96a54c86b1cf803d466a8275ddb464`，
+干净镜像为 `out/XJ380-node24-ci.img`，汇总在 `out/npm-project24/acceptance.json`。
+验收客户端为同一次启动分配新的 TCP 源端口，避免重用尚处于 TIME_WAIT 的四元组；
+未修改客体 TCP 超时或重试失败的 HTTP 请求。
+
+## 文件监听与自动重启的复现方法
+
+`resources/nodejs24/development/project` 使用原版 Express 5.3.0、nodemon 3.1.14 和提交的
+lockfile。Linux 正常安装 91 个 JavaScript 包，Darwin 专用的可选 fsevents 自动跳过；
+保留 MIT、ISC、BSD-3-Clause、BlueOak-1.0.0 许可证，没有新增内核链接库。
+
+```sh
+python3 tests/run_node_development_qemu.py --artifact-dir /tmp/node-development-4cpu \
+    --cpus 4 --timeout 1800 --gui-regression --proxy-url http://10.0.2.2:7890
+python3 tests/run_node_development_qemu.py --artifact-dir /tmp/node-development-1cpu \
+    --cpus 1 --timeout 3600 --gui-regression --proxy-url http://10.0.2.2:7890
+```
+
+代理地址是本次环境已有的 HTTP CONNECT 代理，其他环境按实际网络调整或省略。
+TLS 验证始终开启。选择全新的证据目录；脚本创建独立镜像，不覆盖共享 XJ380.img。
+每次运行都在客体空缓存中执行 `npm ci`，逐一核对 91 次冷下载和实际 tarball 的 SHA-512。
+先验证 worker_threads、SharedArrayBuffer/Atomics、原生 fs.watch、子进程管道和 fork IPC，
+随后只启动一次 `npm run dev`，由未修改的 nodemon 根据八次文件操作自动重启服务。
+
+覆盖写入中文内容、原子替换、创建/重命名/删除文件及嵌套目录中的相同操作。
+每代服务由宿主并发检查 8 个 HTTP 响应，再发送一次推进请求，合计 81 次；
+控制器只修改源文件并等待结果，不手动重启服务。检查 9 个不同的服务 PID、旧进程回收、
+关闭完成、npm/nodemon 父进程不变及其描述符数量。最后关闭整个进程树，再运行基础 HTTP
+和第二终端、控制中心的 GUI 回归。服务和 worker 的 execArgv 为空，NODE_OPTIONS 未设置；
+另用优化跟踪探针确认执行函数的 TurboFan 编译，保持原版默认 JIT。
+
+新增的 Linux inotify 后端及 VFS 命名空间事件是第一方实现，详见
+[Linux inotify 支持范围](../OpenXJ380/docs/LINUX_INOTIFY.md)。没有使用 chokidar 轮询回退。
+当前事件子集不能等同于完整 Linux inotify：元数据属性、打开/访问/关闭、成功卸载通知、
+最后一个硬链接的寿命及旧 FAT 重命名路径仍需分别实现或验证。
+
+### 故障现场与修复
+
+| 实际失败 | 修复 |
+| --- | --- |
+| fs.watch 的 inotify_init1 返回 ENOSYS | 实现四个 inotify syscall、匿名流队列及 VFS 事件发布。 |
+| 第一次 nodemon 重启卡住，两个 CPU 分别持有 Unix 两端的锁 | poll 先保留 peer 引用并释放本端锁，再单独查看 peer；关闭同样避免反向嵌套锁。 |
+| fork 子进程 process.send 报 EPIPE | 套接字的 F_GETFL 正确报告 O_RDWR，让 libuv 将管道识别为可读写。 |
+| 通道中已有数据却仍阻塞 | SOCK_STREAM 的 sendto/recvfrom 进入流环形缓冲路径，保留非阻塞语义。 |
+| 子进程退出 0，父进程却没有 close/EOF | Unix 关闭只检查 close 回调；不再要求本地传输提供 DNS 和 IP 配置回调。 |
+| 静态 BusyBox ps 只有表头，nodemon 无法查进程树 | procfs 私有进程节点在发布前取得非零 inode。 |
+| 八次重启成功，但最后一代没有关闭完成记录 | 测试服务将 SIGINT/SIGTERM 汇入同一个幂等关闭过程，适配 nodemon 的正常退出流程。 |
+
+套接字双端引用在各自锁外释放，分配/FD 安装失败遵守实现对象只回收一次的约定；
+进程、FD、VFS 与模块公开结构布局均未改变。主机检查执行实际生产代码，覆盖双向 poll、
+同时关闭、关闭与 poll 竞争、分配失败及引用回收，并用 ASan/UBSan 检查内存错误。
+对应失败记录和完整验收结果保存在 `out/node-development24`，单个特性探针通过不代表整个项目通过。
