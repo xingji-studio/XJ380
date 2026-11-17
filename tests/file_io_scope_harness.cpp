@@ -144,6 +144,8 @@ static uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64
     assert(irq == expected_irq && path && access == 3 && offered == 0644); ++calls; return (uint64_t)-EACCES;
 }
 
+// Exit deferral is exercised with real mutexes in test_kernel_operation_exit.py.
+struct KernelBoundaryScope { ~KernelBoundaryScope() {} void finish() {} };
 #include "file_io_handlers.inc"
 #include "file_io_dispatch.inc"
 

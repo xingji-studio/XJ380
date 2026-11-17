@@ -210,6 +210,8 @@ static size_t add_task_preallocated(tcb_t task, lock_node *node)
 #define free checked_free
 #define strdup checked_strdup
 #include "queue.inc"
+static bool process_termination_requested(pcb_t) { return false; }
+static bool process_has_kernel_operations(pcb_t) { return false; }
 #include "registry.inc"
 static bool fail_tid_copy;
 static bool copy_to_user_pagedir(page_directory_t *, void *, const void *, size_t);

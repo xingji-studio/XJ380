@@ -81,6 +81,20 @@ static void kill_proc0(pcb_t) { assert(false); }
 #define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
 #define malloc checked_malloc
 #define free checked_free
+// Unprotected-task adapter; protected owners execute production code in test_kernel_operation_exit.py.
+static bool process_request_termination(pcb_t process, int code, bool)
+{
+    process->exit_code = code;
+    if (process->thread_queue)
+    {
+        spin_lock(&process->thread_queue->lock);
+        for (lock_node *node = process->thread_queue->head; node; node = node->next)
+            if (node->data) static_cast<tcb_t>(node->data)->status = DEATH;
+        spin_unlock(&process->thread_queue->lock);
+    }
+    process->status = DEATH;
+    return true;
+}
 #include "process_exit_production.inc"
 #undef malloc
 #undef free

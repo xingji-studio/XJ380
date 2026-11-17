@@ -93,6 +93,17 @@ void write_serial_fmt(const char *format, ...)
     vsnprintf(timeout_diagnostic, sizeof(timeout_diagnostic), format, arguments);
     va_end(arguments);
 }
+bool try_write_serial_fmt(const char *format, ...)
+{
+    if (strstr(format, "AHCI deadline:"))
+    {
+        va_list arguments;
+        va_start(arguments, format);
+        vsnprintf(timeout_diagnostic, sizeof(timeout_diagnostic), format, arguments);
+        va_end(arguments);
+    }
+    return true;
+}
 void write_serial_string(const char *) {}
 void io_mfence() {}
 void delay_us_hp(uint64_t) {}
