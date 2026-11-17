@@ -41,6 +41,7 @@ Bf/usr/
 Bf/var/
 Bf/xbps-cache/
 Bf/jdk-cache/
+Bf/node-cache/
 Bf/maven-cache/
 Bf/xbps-root/
 2.txt

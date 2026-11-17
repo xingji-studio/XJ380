@@ -66,7 +66,8 @@ static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
 static tcb_t referenced;
 static bool scheduler_task_referenced(tcb_t task) { return task == referenced; }
-// Pipe-only message cases do not clone a process table.
+// Message channels are pipes; they never acquire a seekable-file position or
+// clone a process FD table. The FD harness executes those production paths.
 static lock_queue *queue_init() { assert(false); return nullptr; }
 static void queue_destroy(lock_queue *) { assert(false); }
 static fd_file_handle *fd_dup(fd_file_handle *) { assert(false); return nullptr; }

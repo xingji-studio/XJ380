@@ -47,6 +47,12 @@ struct vfs_node { unsigned id, refs = 1; uint32_t type = 0; uint64_t size = 128;
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
 #include "fd_types.inc"
+// Event counters have a separate production concurrency harness. These
+// ordinary-file/pipe cases must never enter their specialized user copy.
+static bool eventfd_is_node(vfs_node_t) { return false; }
+static bool inotify_is_node(vfs_node_t) { return false; }
+static int64_t inotify_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
+static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; bool owned = false; };
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
@@ -101,6 +107,8 @@ static void jobs_abandon_worker(const void *owner, uint64_t tid)
     ++job_abandons;
 }
 }
+// The termination harness exercises protected kernel operations separately.
+static bool process_has_kernel_operations(pcb_t) { return false; }
 static bool process_has_preparation(pcb_t) { return false; }
 static void abandon_process_preparations(tcb_t) {}
 static bool scheduler_process_referenced(pcb_t process)
@@ -299,8 +307,6 @@ static uint64_t statfs_kernel_node(vfs_node_t node,struct statfs *) { observe_no
 #define malloc checked_malloc
 #define calloc checked_calloc
 #define free checked_free
-static bool eventfd_is_node(vfs_node_t) { return false; }
-static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 #include "fd_handlers.inc"
 #undef malloc
 #undef calloc

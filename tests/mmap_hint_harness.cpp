@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+#include <algorithm>
+constexpr uint64_t PAGE_SIZE = 4096, PAGE_MASK = ~(PAGE_SIZE - 1);
+constexpr uint64_t USER_MMAP_START = 0x400000000000, USER_BRK_START = 0x700000000000;
+constexpr uint64_t MAP_ANONYMOUS = 0x20, MAP_PRIVATE = 2, MAP_SHARED = 1, MAP_FIXED = 0x10;
+constexpr uint64_t PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4;
+constexpr uint64_t PTE_USER = 4, PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_NO_EXECUTE = uint64_t(1) << 63;
+constexpr uint64_t VMA_READ = 1, VMA_WRITE = 2, VMA_EXEC = 4, VMA_SHARED = 8, VMA_ANON = 16;
+constexpr int VMA_TYPE_ANON = 0, VMA_TYPE_FILE = 1, file_dir = 2, file_fbdev = 0x20;
+struct vma_t { uint64_t vm_start = 0, vm_end = 0, vm_flags = 0; int vm_type = 0, vm_fd = 0; int64_t vm_offset = 0; };
+struct vma_manager_t { std::vector<vma_t *> entries; };
+struct page_directory_t {} directory;
+struct Process { page_directory_t *pagedir = &directory; vma_manager_t vma_manager; uint64_t mmap_start = USER_MMAP_START; } process;
+using pcb_t = Process *;
+struct Task { Process *parent_group; } task{&process};
+Task *get_current_task() { return &task; }
+struct Node { int type = 1; } node;
+struct fd_file_handle { Node *node; } file{&node};
+struct FdOperation { int acquire(int fd) { return fd >= 0 ? 0 : -EBADF; } fd_file_handle *get() { return &file; } };
+bool locked = false;
+void mm_op_lock_acquire() { assert(!locked); locked = true; }
+void mm_op_lock_release() { assert(locked); locked = false; }
+bool align_up_u64(uint64_t n, uint64_t alignment, uint64_t *result)
+{
+    if (n > UINT64_MAX - alignment + 1) return false;
+    *result = (n + alignment - 1) & ~(alignment - 1);
+    return true;
+}
+bool check_user_overflow(uint64_t address, uint64_t length)
+{ return address >= uint64_t(1) << 47 || length > (uint64_t(1) << 47) - address; }
+vma_t *vma_find_intersection(vma_manager_t *manager, uint64_t start, uint64_t end)
+{
+    assert(locked);
+    for (auto *vma : manager->entries) if (start < vma->vm_end && end > vma->vm_start) return vma;
+    return nullptr;
+}
+bool user_range_available(Process *owner, uint64_t address, uint64_t size)
+{ return !check_user_overflow(address, size) && !vma_find_intersection(&owner->vma_manager, address, address + size); }
+vma_t *vma_alloc() { return new vma_t; }
+void vma_free(vma_t *vma) { delete vma; }
+int vma_insert(vma_manager_t *manager, vma_t *vma) { assert(locked); manager->entries.push_back(vma); return 0; }
+void vma_remove(vma_manager_t *manager, vma_t *vma)
+{ auto &entries = manager->entries; entries.erase(std::find(entries.begin(), entries.end(), vma)); }
+int vma_unmap_range(vma_manager_t *manager, uint64_t start, uint64_t end)
+{
+    while (auto *vma = vma_find_intersection(manager, start, end)) { vma_remove(manager, vma); delete vma; }
+    return 0;
+}
+void unmap_virtual_page(Process *, uint64_t, uint64_t) { assert(locked); }
+void unmap_page_range(page_directory_t *, uint64_t, uint64_t) { assert(locked); }
+uint64_t file_result = uint64_t(-EOPNOTSUPP), lazy_flags;
+void *vfs_map(Node *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return reinterpret_cast<void *>(file_result); }
+bool lazy_infoalloc(Process *, uint64_t, uint64_t, uint64_t, uint64_t flags)
+{ assert(locked); lazy_flags = flags; return true; }
+#define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
+#define sys_(name, ...) uint64_t sys_##name(__VA_ARGS__)
+#include "mmap.inc"
+
+int main()
+{
+    constexpr uint64_t flags = MAP_ANONYMOUS | MAP_PRIVATE;
+    // A collision at a low hint must select the next hole, rather than reject
+    // a valid executable-adjacent request or replace the executable's VMA.
+    auto *image = new vma_t;
+    image->vm_start = 0x400000; image->vm_end = 0x1000000;
+    process.vma_manager.entries.push_back(image);
+    assert(sys_mmap(0x800000, 0x20000000, PROT_NONE, flags, -1, 0) == 0x1000000);
+    assert(image->vm_start == 0x400000 && image->vm_end == 0x1000000);
+    assert(sys_mmap(0x3600f2c00000, 0x7f000, PROT_READ | PROT_WRITE, flags, -1, 0) == 0x3600f2c00000);
+    assert(sys_mmap(UINT64_MAX - PAGE_SIZE, PAGE_SIZE, PROT_READ, flags, -1, 0) == USER_MMAP_START);
+    uint64_t fixed = sys_mmap(0x30000000, PAGE_SIZE, PROT_NONE, flags | MAP_FIXED, -1, 0);
+    assert(fixed == 0x30000000 && !(lazy_flags & MAP_FIXED));
+    assert(sys_mmap(0x30000001, PAGE_SIZE, PROT_NONE, flags | MAP_FIXED, -1, 0) == uint64_t(-EINVAL));
+    size_t before = process.vma_manager.entries.size();
+    assert(sys_mmap(0, PAGE_SIZE, PROT_READ, MAP_PRIVATE, 5, 0) == uint64_t(-EOPNOTSUPP));
+    assert(process.vma_manager.entries.size() == before && !locked);
+    for (auto *vma : process.vma_manager.entries) delete vma;
+}

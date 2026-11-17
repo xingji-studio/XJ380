@@ -64,6 +64,8 @@ struct process
     lock_queue *child_pcb = nullptr, *thread_queue = nullptr, *ipc_queue = nullptr;
     TaskStatus status = RUNNING;
     uint32_t fd_cleanup_state = 0;
+    bool linux_abi = false;
+    unsigned sigchld = 0;
     tcb_t wait_owner = nullptr;
     int exit_code = 0;
     char name[8] = "process";
@@ -76,6 +78,26 @@ static lock_queue all_processes, adopted, kernel_messages;
 static lock_queue *pcb_group_queue = &all_processes;
 static process kernel;
 static pcb_t kernel_group = &kernel;
+static constexpr int SIGCHLD = 17;
+static int expected_signal_messages = -1;
+static int signal_send_process(pcb_t parent, int signal)
+{
+    // The process-list lock must retain the current parent, and the IPC lock
+    // must be released before the signal path takes thread/scheduler locks.
+    assert(held_locks == 1 && parent->linux_abi && signal == SIGCHLD);
+    bool found = false, zombie = false;
+    for (lock_node *node = all_processes.head; node; node = node->next)
+    {
+        if (node->data == parent) found = true;
+        auto *child = static_cast<pcb_t>(node->data);
+        if (child->parent_task == parent && child->status == ZOMBIE) zombie = true;
+    }
+    assert(found && zombie);
+    if (expected_signal_messages >= 0)
+        assert(parent->ipc_queue && parent->ipc_queue->size == size_t(expected_signal_messages));
+    ++parent->sigchld;
+    return 0;
+}
 static void write_serial_fmt(const char *, ...) { assert(!held_locks); }
 static void kill_proc0(pcb_t) { assert(false); }
 #define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
@@ -137,6 +159,7 @@ static void notification_retains_parent_through_publication()
     process child;
     auto *parent = new process;
     parent->pid = 2;
+    parent->linux_abi = true;
     parent->parent_task = kernel_group;
     parent->child_pcb = &family;
     parent->ipc_queue = &parent_messages;
@@ -201,6 +224,39 @@ static void notification_failure_and_original_parent()
     clear(parent_messages, true);
     clear(all_processes);
 }
+static void linux_notification_survives_message_failure()
+{
+    lock_queue messages, threads;
+    process parent, child;
+    parent.pid = 20;
+    parent.linux_abi = true;
+    parent.ipc_queue = &messages;
+    child.pid = 21;
+    child.parent_task = &parent;
+    child.thread_queue = &threads;
+    append(all_processes, &parent, 0);
+    append(all_processes, &child, 1);
+    expected_signal_messages = 0;
+    for (int failure = 0; failure < 2; ++failure)
+    {
+        allocation_fail = failure;
+        kill_proc(&child, 0, true);
+        allocation_fail = -1;
+        assert(child.status == ZOMBIE && !messages.head);
+        assert(parent.sigchld == unsigned(failure + 1));
+    }
+    messages.next_index = size_t(-1);
+    assert(!notify_parent_exit(&child, 0) && parent.sigchld == 3);
+    messages.next_index = 0;
+    expected_signal_messages = 1;
+    assert(notify_parent_exit(&child, 0) && parent.sigchld == 4);
+    expected_signal_messages = -1;
+    parent.linux_abi = false;
+    assert(notify_parent_exit(&child, 0) && parent.sigchld == 4);
+    clear(messages, true);
+    clear(all_processes);
+}
+
 static void deferred_kill_serializes_parent_collection()
 {
     lock_queue family, threads;
@@ -261,6 +317,7 @@ int main()
     initialize();
     notification_retains_parent_through_publication();
     notification_failure_and_original_parent();
+    linux_notification_survives_message_failure();
     deferred_kill_serializes_parent_collection();
     missing_lookup_never_dereferences_stale_pointer();
     assert(!held_locks && live_allocations.load() == 0);

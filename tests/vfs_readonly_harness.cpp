@@ -225,6 +225,13 @@ static int resolve_user_path_at(int, const char *input, char **output)
 #define free checked_free
 #define strdup checked_strdup
 #define strrchr kernel_strrchr
+// This isolated VFS fixture has no event subscribers. The production inotify
+// queue/retirement backend is exercised separately by inotify_harness.cpp.
+constexpr uint32_t IN_CREATE = 0x100, IN_MODIFY = 2;
+static void inotify_vfs_child_locked(vfs_node_t, vfs_node_t, const char *, uint32_t) { assert(held_locks); }
+static void inotify_vfs_unlink_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
+static void inotify_vfs_move_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
+static void inotify_vfs_event(vfs_node_t, uint32_t) { assert(!held_locks); }
 #include "vfs_readonly_production.inc"
 #include "vfs_unlink_production.inc"
 #undef malloc

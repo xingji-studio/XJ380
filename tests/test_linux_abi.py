@@ -23,14 +23,17 @@ class LinuxAbiTests(unittest.TestCase):
             # the kernel's types/constants are tested in a separate namespace.
             macros = re.findall(r"^#define\s+(\w+)", header, re.M)
             header = "\n".join("#undef " + name for name in macros) + "\n" + header
+            pcb = (ROOT / "OpenXJ380/include/task/pcb.h").read_text()
+            first = pcb.index("typedef struct registers")
+            interrupt_frame = pcb[first:pcb.index("} registers_t;", first) + len("} registers_t;")]
             (work / "types.inc").write_text(
-                without_includes(ROOT / "OpenXJ380/include/cpu/longm.h") + "\n" + header)
+                without_includes(ROOT / "OpenXJ380/include/cpu/longm.h") + "\n" + interrupt_frame + "\n" + header)
             (work / "signals.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/syscall/signal.cpp"))
             (work / "futex.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             (work / "syscalls.inc").write_text(function(source, "sys_(getcpu,") + "\n" +
-                                                 function(source, "sys_(clone3,") + "\n" +
                                                  function(source, "sys_(uname,") + "\n" +
+                                                 function(source, "sys_(clone3,") + "\n" +
                                                  function(source, "sys_(sched_getaffinity,"))
             executable = work / "linux-abi"
             subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-pthread", "-O1", "-g",

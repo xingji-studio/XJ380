@@ -844,6 +844,27 @@ static int xj380_provider_getpeername(void *socket_ptr, struct sockaddr *addr, s
     return xj380_provider_sockname_impl(socket_ptr, addr, addrlen, 0);
 }
 
+static int xj380_provider_setsockopt(void *socket_ptr, int level, int optname, const void *optval, socklen_t optlen)
+{
+    auto *socket = static_cast<xj380_lwip_socket_t *>(socket_ptr);
+    if (!socket || !socket->conn || !optval) return -EINVAL;
+    if (optlen < sizeof(int)) return -EINVAL;
+    int value;
+    memcpy(&value, optval, sizeof(value));
+    int result = 0;
+    // PCB options are shared with the TCP/IP worker; its core mutex protects
+    // both the PCB lifetime and the read/modify/write of option bits.
+    LOCK_TCPIP_CORE();
+    if (level == SOL_SOCKET && optname == SO_REUSEADDR && socket->conn->pcb.ip)
+    {
+        if (value) ip_set_option(socket->conn->pcb.ip, SOF_REUSEADDR);
+        else ip_reset_option(socket->conn->pcb.ip, SOF_REUSEADDR);
+    }
+    else result = -ENOPROTOOPT;
+    UNLOCK_TCPIP_CORE();
+    return result;
+}
+
 static int xj380_provider_getsockopt(void *socket_ptr, int level, int optname, void *optval, socklen_t *optlen)
 {
     xj380_lwip_socket_t *socket = (xj380_lwip_socket_t *)socket_ptr;
@@ -1470,7 +1491,7 @@ extern "C"
 __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void)
 {
     if (!g_provider_registered) {
-        int ret = socket_provider_register(&g_socket_provider);
+        int ret = socket_provider_register_with_options(&g_socket_provider, xj380_provider_setsockopt);
         if (ret < 0) {
             printk("netserver: provider register failed: %d\n", ret);
             return ret;
