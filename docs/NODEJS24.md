@@ -129,6 +129,35 @@ eventfd 的最小写入长度校验保持独立。网络提供者通过独立的
 FD 后端使用与 Java 会话统一的生命周期注册表，共享偏移和 `F_SETFL` 状态，
 `FD_CLOEXEC` 保持描述符独立；原有独立 `fd_position` 模块已替换。历史 Node/npm 分支保留。
 
+### npm ci 与连续重启
+
+`tests/run_npm_project_qemu.py` 在一次开机内运行完整项目验收。首次在独立空缓存、没有
+`node_modules` 的目录执行 `npm ci`，逐一检查 65 个官方 HTTPS tarball 的下载和 SHA-512。
+随后在 `node_modules` 写入哨兵文件，使用 `npm ci --offline` 从客体自己的缓存重新安装，
+检查旧目录被清理、lockfile 字节不变，并再次执行 `npm run verify`。
+
+```sh
+python3 tests/run_npm_project_qemu.py --artifact-dir /tmp/xj380-npm-ci-1cpu \
+    --cpus 1 --timeout 3600 --gui-regression
+python3 tests/run_npm_project_qemu.py --artifact-dir /tmp/xj380-npm-ci-4cpu \
+    --cpus 4 --timeout 3000 --gui-regression
+```
+
+需要代理时增加 `--proxy-url http://10.0.2.2:7890`。默认连续执行三次 `npm run start`，
+每次使用新的标记和进程，立即复用 TCP 18080。每轮原有的 19 个 HTTP 用例外，增加
+64 次、最多 8 路并发的异步路由请求，共 249 次 Express 请求；每个响应都必须收到服务端
+关闭连接，且与客体记录的 `finish`、`close` 和状态码吻合。`prestart`、服务和 `poststart`
+必须依次完成，不能只检查响应体或端口曾经打开。
+
+服务记录到测试父 shell 为止的进程祖先链。`npm run` 返回后，独立 Node 观察进程读取
+`/proc`，确认该链中的 npm、脚本 shell 和服务进程均已回收，且同一个父 shell 的文件描述符
+集合不增长。记录每次的物理空闲内存、Node 内存和活动资源；这些有限次数的采样不作为
+“没有内存泄漏”的证明。此后仍在同一端口运行原有 Node HTTP 和桌面回归，并检查实际完成
+的 TurboFan 优化、DNS/HTTPS 和两包 npm 生命周期。
+
+证据目录保留每轮响应、客体输出、资源采样、QEMU 命令、串口日志、截图和最终 `result.json`。
+脚本不会在失败后重启继续拼接通过结果，也不会在主机上预安装依赖。
+
 ```sh
 python3 tests/run_node_qemu.py --artifact-dir /tmp/xj380-node24-check-1cpu \
     --cpus 1 --timeout 300 --gui-regression

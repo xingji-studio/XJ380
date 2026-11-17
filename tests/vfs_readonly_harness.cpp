@@ -24,6 +24,19 @@ enum { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT,
        IME_FILE_LOOKUP, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE };
 using ImeFileOperation = int;
 static thread_local int error, held_locks;
+struct process;
+using pcb_t = process *;
+enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
+struct task
+{
+    pcb_t parent_group = nullptr;
+    TaskStatus status = RUNNING;
+    std::atomic<bool> referenced{false};
+    uint64_t tid = 1;
+};
+using tcb_t = task *;
+static thread_local tcb_t current;
+static tcb_t get_current_task() { return current; }
 static std::atomic<bool> policy_allows{true};
 static std::atomic<bool> deny_remove{false};
 static bool ime_vfs_access(vfs_node_t, const char *, ImeFileOperation operation)
@@ -134,20 +147,33 @@ struct epoll_watch_t {};
 struct epoll_file_t { void *watches; };
 static void *queue_dequeue(void *) { return nullptr; }
 static void queue_destroy(void *) {}
-// Shared-position ownership is executed by the production FD harness. These
-// VFS-only cases isolate managed node references and filesystem callbacks.
-static int fd_position_share(fd_file_handle *source, fd_file_handle *copy)
-{
-    assert(!held_locks);
-    copy->offset = source->offset;
-    return 0;
-}
-static void fd_position_forget(fd_file_handle *) { assert(!held_locks); }
 extern vfs_node_t rootdir;
 static vfs_callback_t fs_callbacks[256];
 static int fs_nextid = 2;
 vfs_node_t vfs_node_alloc(vfs_node_t, const char *);
 errno_t vfs_close(vfs_node_t);
+void vfs_child_lock();
+void vfs_child_unlock();
+#ifdef VFS_TEST_REAL_FD_STATE
+int fd_share_description(fd_file_handle *, fd_file_handle *);
+int fd_retire_handle(fd_file_handle *);
+#else
+// Open-file state itself is covered by the FD production harness. This
+// fixture keeps the real VFS duplicate/reference-count boundary unchanged.
+static int fd_share_description(fd_file_handle *source, fd_file_handle *copy)
+{
+    assert(!held_locks);
+    copy->offset = source->offset;
+    copy->flags = source->flags;
+    return 0;
+}
+static int fd_retire_handle(fd_file_handle *handle)
+{
+    int error = vfs_close(handle->node);
+    checked_free(handle);
+    return error;
+}
+#endif
 vfs_node_t vfs_open(const char *);
 vfs_node_t vfs_open_no_follow(const char *);
 char *normalize_path(const char *);
@@ -299,6 +325,7 @@ static void fixture(bool managed = false)
     vfs_set_prepare_unmount(1, nullptr);
     vfs_set_link_node(1, nullptr);
     vfs_set_finalize_node(1, nullptr);
+    vfs_set_name_lookup(1, nullptr);
     vfs_set_unlinked_lifetime(1, false);
     block_creation = block_prepare = stat_clears_error = false;
     resize_error = write_error = prepare_error = 0;
@@ -992,8 +1019,49 @@ static void path_snapshot_allocation_errors_and_parent_cycle()
     cleanup();
 }
 
+static bool block_canonical;
+
+static int canonical_name(vfs_node_t directory, const char *name, char *output, size_t capacity)
+{
+    assert(!held_locks && readonly_traversals[directory->fsid]);
+    if (strcmp(name, "FiLe") && strcmp(name, "file")) return -ENOENT;
+    if (worker_lookup && block_canonical) pause_at_barrier();
+    assert(capacity >= 5);
+    memcpy(output, "file", 5);
+    return 0;
+}
+
+static void canonical_lookup_keeps_references_and_backend_work_outside_locks()
+{
+    fixture();
+    vfs_set_name_lookup(1, canonical_name);
+    vfs_node_t expected = vfs_child_find(mount_node, "file");
+    vfs_node_t file = vfs_open("/ro/FiLe");
+    assert(file && file == expected && file->refcount == 2);
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_close(file) == 0);
+    assert(!vfs_open("/ro/MISSING") && vfs_last_error() == ENOENT);
+    entered = released = false;
+    block_canonical = true;
+    std::thread worker([expected] {
+        worker_lookup = true;
+        vfs_node_t opened = vfs_open("/ro/FiLe");
+        assert(opened == expected);
+        assert(vfs_close(opened) == 0);
+    });
+    await_barrier();
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_child_find(mount_node, "file") == expected);
+    release_barrier();
+    worker.join();
+    block_canonical = false;
+    vfs_set_name_lookup(1, nullptr);
+    cleanup();
+}
+
 int main()
 {
+    canonical_lookup_keeps_references_and_backend_work_outside_locks();
     mutation_and_links();
     busy_references_and_allocation_failure();
     concurrent_lookup_and_creation();

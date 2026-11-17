@@ -1,3 +1,5 @@
+#include "log_policy.h"
+
 extern "C" {
 #include "../../include/dlinker.h"
 #include "../../include/errno.h"
@@ -28,6 +30,7 @@ extern "C" {
 #include "lwip/tcpip.h"
 #include "netif/ethernet.h"
 }
+#include "../../include/proto.hpp"
 
 typedef struct xj380_lwip_socket {
     struct netconn *conn;
@@ -49,13 +52,6 @@ static constexpr uint32_t kDefaultDnsServer = ((uint32_t)5U << 24) |
                                               ((uint32_t)5U << 8) |
                                               223U; // 223.5.5.5
 static bool         g_dns_manual_override = true;
-static uint32_t     g_rx_log_count        = 24;
-static uint32_t     g_tx_log_count        = 24;
-static uint32_t     g_connect_log_count   = 0;
-static uint32_t     g_write_log_count     = 0;
-static uint32_t     g_read_log_count      = 0;
-static uint32_t     g_poll_log_count      = 0;
-static uint32_t     g_getsockopt_log_count = 0;
 static uint32_t     g_dns_manual_addr     = kDefaultDnsServer;
 static ip_addr_t    g_dns_manual_servers[2];
 static uint32_t     g_dns_manual_count    = 1;
@@ -63,6 +59,71 @@ static uint32_t     g_manual_ipv4_addr    = 0;
 static uint32_t     g_manual_ipv4_netmask = 0;
 static uint32_t     g_manual_ipv4_gateway = 0;
 static uint8_t      g_last_dhcp_state     = 0xff;
+
+static NetserverLogLimiter g_error_log_limit = {};
+#if CONFIG_NETSERVER_DEBUG_TRACE
+static NetserverLogLimiter g_trace_log_limit = {}, g_retry_log_limit = {};
+#endif
+static uint64_t g_nonblocking_retries = 0;
+
+static bool netserver_log(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    bool accepted = try_vprintk(format, args);
+    va_end(args);
+    return accepted;
+}
+
+static bool netserver_trace_allowed()
+{
+#if CONFIG_NETSERVER_DEBUG_TRACE
+    uint64_t suppressed = 0;
+    if (!netserver_log_admit(&g_trace_log_limit, nanoTime(), &suppressed)) return false;
+    if (suppressed) netserver_log("netserver: suppressed %llu trace events\n", (unsigned long long)suppressed);
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool netserver_error_allowed()
+{
+    uint64_t suppressed = 0;
+    if (!netserver_log_admit(&g_error_log_limit, nanoTime(), &suppressed)) return false;
+    if (suppressed) netserver_log("netserver: suppressed %llu repeated diagnostics\n", (unsigned long long)suppressed);
+    return true;
+}
+
+static void netserver_note_wouldblock()
+{
+    // A temporary lack of data is normal for the nonblocking HTTP/TLS SDK.
+    // Count it without serial traffic; opt-in tracing reports interval totals.
+    __atomic_add_fetch(&g_nonblocking_retries, 1ULL, __ATOMIC_RELAXED);
+#if CONFIG_NETSERVER_DEBUG_TRACE
+    uint64_t suppressed = 0;
+    if (netserver_log_admit(&g_retry_log_limit, nanoTime(), &suppressed))
+    {
+        uint64_t retries = __atomic_exchange_n(&g_nonblocking_retries, 0ULL, __ATOMIC_RELAXED);
+        netserver_log("netserver: nonblocking retries=%llu\n", (unsigned long long)retries);
+    }
+#endif
+}
+
+extern "C" int netserver_lwip_diag(const char *format, ...)
+{
+    if (!format) return 0;
+    // The vendored port emits unconditional netconn progress diagnostics.
+    // Classify them here, leaving its assertions and protocol source intact.
+    bool trace = strncmp(format, "netserver: netconn_", sizeof("netserver: netconn_") - 1) == 0 &&
+                 strstr(format, "failed") == nullptr;
+    if (!(trace ? netserver_trace_allowed() : netserver_error_allowed())) return 0;
+    va_list args;
+    va_start(args, format);
+    bool accepted = try_vprintk(format, args);
+    va_end(args);
+    return accepted ? 1 : 0;
+}
 
 static int native_dns_start(const char *, uint32_t, void **);
 static int native_dns_poll(void *, XNetAddress *);
@@ -231,14 +292,13 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
         copied += cursor->len;
     }
 
-    if (g_tx_log_count < 24 && copied >= 14) {
+    if (copied >= 14 && netserver_trace_allowed())
+    {
         uint16_t eth_type = ((uint16_t)frame[12] << 8) | frame[13];
-        printk("netserver: tx frame len=%u type=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x\n",
-               (unsigned int)copied,
-               (unsigned int)eth_type,
-               frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
-               frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
-        g_tx_log_count++;
+        netserver_log("netserver: tx frame len=%u type=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x "
+                      "src=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                      (unsigned int)copied, (unsigned int)eth_type, frame[0], frame[1], frame[2], frame[3], frame[4],
+                      frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
     }
 
     int sent = dev->send(dev->desc, frame, (uint32_t)copied);
@@ -369,13 +429,8 @@ static void xj380_log_ip_addr(const char *prefix,
 {
     char        ipbuf[64];
     const char *ip_text = ip != NULL ? ipaddr_ntoa_r(ip, ipbuf, sizeof(ipbuf)) : "(null)";
-    printk("%s%s:%u flags=0x%x state=%d pending_err=%d\n",
-           prefix,
-           ip_text != NULL ? ip_text : "(format-failed)",
-           (unsigned int)port,
-           (unsigned int)extra_flags,
-           state,
-           pending_err);
+    netserver_log("%s%s:%u flags=0x%x state=%d pending_err=%d\n", prefix, ip_text != NULL ? ip_text : "(format-failed)",
+                  (unsigned int)port, (unsigned int)extra_flags, state, pending_err);
 }
 
 static bool xj380_mbox_has_data(sys_mbox_t *mbox)
@@ -403,34 +458,27 @@ static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer,
         api_flags |= NETCONN_DONTBLOCK;
     }
 
-    if (g_read_log_count < 32) {
-        printk("[DEBUG-xbps-net] read begin socket=%p size=%u flags=0x%x api_flags=0x%x state=%d pending_err=%d rx_buf=%p recv_ready=%d nonblock=%d\n",
-               socket,
-               (unsigned int)size,
-               (unsigned int)flags,
-               (unsigned int)api_flags,
-               socket != NULL && socket->conn != NULL ? (int)socket->conn->state : -1,
-               socket != NULL && socket->conn != NULL ? (int)socket->conn->pending_err : -1,
-               socket != NULL ? socket->rx_buf : NULL,
-               socket != NULL && socket->conn != NULL ? (int)xj380_mbox_has_data(&socket->conn->recvmbox) : -1,
-               socket != NULL && socket->conn != NULL ? (int)netconn_is_nonblocking(socket->conn) : -1);
-        g_read_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log("[DEBUG-xbps-net] read begin socket=%p size=%u flags=0x%x api_flags=0x%x state=%d pending_err=%d "
+                      "rx_buf=%p recv_ready=%d nonblock=%d\n",
+                      socket, (unsigned int)size, (unsigned int)flags, (unsigned int)api_flags,
+                      socket != NULL && socket->conn != NULL ? (int)socket->conn->state : -1,
+                      socket != NULL && socket->conn != NULL ? (int)socket->conn->pending_err : -1,
+                      socket != NULL ? socket->rx_buf : NULL,
+                      socket != NULL && socket->conn != NULL ? (int)xj380_mbox_has_data(&socket->conn->recvmbox) : -1,
+                      socket != NULL && socket->conn != NULL ? (int)netconn_is_nonblocking(socket->conn) : -1);
     }
 
     while (left > 0) {
         struct pbuf *p = socket->rx_buf;
         if (p == NULL) {
             err_t err = netconn_recv_tcp_pbuf_flags(socket->conn, &p, api_flags);
-            if (g_read_log_count < 64) {
-                printk("[DEBUG-xbps-net] read recv err=%d p=%p tot=%u len=%u state=%d pending_err=%d recvd=%lld\n",
-                       (int)err,
-                       p,
-                       p != NULL ? (unsigned int)p->tot_len : 0,
-                       p != NULL ? (unsigned int)p->len : 0,
-                       (int)socket->conn->state,
-                       (int)socket->conn->pending_err,
-                       (long long)recvd);
-                g_read_log_count++;
+            if (err == ERR_WOULDBLOCK) { netserver_note_wouldblock(); }
+            else if (err != ERR_OK && err != ERR_CLSD && netserver_error_allowed())
+            {
+                netserver_log("netserver: read failed err=%d state=%d pending_err=%d\n", (int)err,
+                              (int)socket->conn->state, (int)socket->conn->pending_err);
             }
             if (err != ERR_OK) {
                 if (recvd > 0) {
@@ -465,15 +513,12 @@ static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer,
     if (recvd > 0) {
         netconn_tcp_recvd(socket->conn, (size_t)recvd);
     }
-    if (g_read_log_count < 96) {
-        printk("[DEBUG-xbps-net] read end ret=%lld state=%d pending_err=%d rx_buf=%p recv_ready=%d nonblock=%d\n",
-               (long long)recvd,
-               (int)socket->conn->state,
-               (int)socket->conn->pending_err,
-               socket->rx_buf,
-               (int)xj380_mbox_has_data(&socket->conn->recvmbox),
-               (int)netconn_is_nonblocking(socket->conn));
-        g_read_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log(
+            "[DEBUG-xbps-net] read end ret=%lld state=%d pending_err=%d rx_buf=%p recv_ready=%d nonblock=%d\n",
+            (long long)recvd, (int)socket->conn->state, (int)socket->conn->pending_err, socket->rx_buf,
+            (int)xj380_mbox_has_data(&socket->conn->recvmbox), (int)netconn_is_nonblocking(socket->conn));
     }
     return recvd;
 }
@@ -551,8 +596,9 @@ static ssize_t xj380_socket_sendto_impl(xj380_lwip_socket_t *socket,
 
 static int xj380_provider_create(int domain, int type, int protocol, void **out_socket)
 {
-    printk("netserver: socket create domain=%d type=%d protocol=%d stack_ready=%d\n",
-           domain, type, protocol, (int)g_stack_ready);
+    if (netserver_trace_allowed())
+        netserver_log("netserver: socket create domain=%d type=%d protocol=%d stack_ready=%d\n", domain, type, protocol,
+                      (int)g_stack_ready);
 
     if (out_socket == NULL) {
         return -EINVAL;
@@ -589,10 +635,10 @@ static int xj380_provider_create(int domain, int type, int protocol, void **out_
         return -EAFNOSUPPORT;
     }
 
-    printk("netserver: netconn_new begin type=%d\n", (int)conn_type);
+    if (netserver_trace_allowed()) netserver_log("netserver: netconn_new begin type=%d\n", (int)conn_type);
     struct netconn *conn = netconn_new(conn_type);
     if (conn == NULL) {
-        printk("netserver: netconn_new failed\n");
+        if (netserver_error_allowed()) netserver_log("netserver: netconn_new failed\n");
         return -ENOMEM;
     }
 
@@ -604,7 +650,7 @@ static int xj380_provider_create(int domain, int type, int protocol, void **out_
 
     socket->conn = conn;
     *out_socket  = socket;
-    printk("netserver: socket create ok socket=%p\n", socket);
+    if (netserver_trace_allowed()) netserver_log("netserver: socket create ok socket=%p\n", socket);
     return 0;
 }
 
@@ -653,38 +699,30 @@ static ssize_t xj380_provider_write(void *socket_ptr, const void *buffer, size_t
         api_flags |= NETCONN_DONTBLOCK;
     }
 
-    if (g_write_log_count < 16) {
-        printk("netserver: write size=%u flags=0x%x state=%d pending_err=%d\n",
-               (unsigned int)size,
-               (unsigned int)flags,
-               (int)socket->conn->state,
-               (int)socket->conn->pending_err);
-        g_write_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log("netserver: write size=%u flags=0x%x state=%d pending_err=%d\n", (unsigned int)size,
+                      (unsigned int)flags, (int)socket->conn->state, (int)socket->conn->pending_err);
     }
 
     err_t err = netconn_write_partly(socket->conn, buffer, size, api_flags, &written);
     if (err != ERR_OK) {
-        if (g_write_log_count < 24) {
-            printk("netserver: write err=%d written=%u state=%d pending_err=%d\n",
-                   (int)err,
-                   (unsigned int)written,
-                   (int)socket->conn->state,
-                   (int)socket->conn->pending_err);
-            g_write_log_count++;
+        if (err == ERR_WOULDBLOCK) { netserver_note_wouldblock(); }
+        else if (netserver_error_allowed())
+        {
+            netserver_log("netserver: write failed err=%d written=%u state=%d pending_err=%d\n", (int)err,
+                          (unsigned int)written, (int)socket->conn->state, (int)socket->conn->pending_err);
         }
         if (written > 0) {
             return (ssize_t)written;
         }
         return xj380_err_to_errno(err);
     }
-    if (g_write_log_count < 32) {
-        printk("[DEBUG-xbps-net] write ok requested=%u written=%u state=%d pending_err=%d nonblock=%d\n",
-               (unsigned int)size,
-               (unsigned int)written,
-               (int)socket->conn->state,
-               (int)socket->conn->pending_err,
-               (int)netconn_is_nonblocking(socket->conn));
-        g_write_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log("[DEBUG-xbps-net] write ok requested=%u written=%u state=%d pending_err=%d nonblock=%d\n",
+                      (unsigned int)size, (unsigned int)written, (int)socket->conn->state,
+                      (int)socket->conn->pending_err, (int)netconn_is_nonblocking(socket->conn));
     }
     return (ssize_t)written;
 }
@@ -759,22 +797,20 @@ static int xj380_provider_connect(void *socket_ptr, const struct sockaddr *addr,
         return ret;
     }
 
-    if (g_connect_log_count < 16) {
+    if (netserver_trace_allowed())
+    {
         xj380_log_ip_addr("netserver: connect dst=", &ip, port,
                           (uint32_t)netconn_is_nonblocking(socket->conn),
                           (int)socket->conn->state,
                           (int)socket->conn->pending_err);
-        g_connect_log_count++;
     }
 
     err_t err = netconn_connect(socket->conn, &ip, port);
 
-    if (g_connect_log_count < 24) {
-        printk("netserver: connect ret=%d state=%d pending_err=%d\n",
-               (int)err,
-               (int)socket->conn->state,
-               (int)socket->conn->pending_err);
-        g_connect_log_count++;
+    if (err != ERR_OK && err != ERR_INPROGRESS && err != ERR_ALREADY && netserver_error_allowed())
+    {
+        netserver_log("netserver: connect failed err=%d state=%d pending_err=%d\n", (int)err, (int)socket->conn->state,
+                      (int)socket->conn->pending_err);
     }
 
     return xj380_err_to_errno(err);
@@ -888,17 +924,12 @@ static int xj380_provider_getsockopt(void *socket_ptr, int level, int optname, v
 
     *(int *)optval = value;
     *optlen = sizeof(int);
-    if (g_getsockopt_log_count < 48) {
-        printk("[DEBUG-xbps-net] getsockopt socket=%p level=%d opt=%d value=%d len=%u state=%d pending_before=%d pending_after=%d\n",
-               socket,
-               level,
-               optname,
-               value,
-               (unsigned int)*optlen,
-               (int)socket->conn->state,
-               (int)pending_before,
-               (int)socket->conn->pending_err);
-        g_getsockopt_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log("[DEBUG-xbps-net] getsockopt socket=%p level=%d opt=%d value=%d len=%u state=%d "
+                      "pending_before=%d pending_after=%d\n",
+                      socket, level, optname, value, (unsigned int)*optlen, (int)socket->conn->state,
+                      (int)pending_before, (int)socket->conn->pending_err);
     }
     return 0;
 }
@@ -1003,18 +1034,13 @@ static int xj380_provider_poll(void *socket_ptr, size_t events)
         out |= EPOLLERR;
     }
 
-    if (g_poll_log_count < 96) {
-        printk("[DEBUG-xbps-net] poll socket=%p events=0x%x out=0x%x state=%d pending_err=%d rx_buf=%p recv_ready=%d accept_ready=%d nonblock=%d\n",
-               socket,
-               (unsigned int)events,
-               (unsigned int)out,
-               (int)socket->conn->state,
-               (int)socket->conn->pending_err,
-               socket->rx_buf,
-               (int)recv_ready,
-               (int)accept_ready,
-               (int)netconn_is_nonblocking(socket->conn));
-        g_poll_log_count++;
+    if (netserver_trace_allowed())
+    {
+        netserver_log("[DEBUG-xbps-net] poll socket=%p events=0x%x out=0x%x state=%d pending_err=%d rx_buf=%p "
+                      "recv_ready=%d accept_ready=%d nonblock=%d\n",
+                      socket, (unsigned int)events, (unsigned int)out, (int)socket->conn->state,
+                      (int)socket->conn->pending_err, socket->rx_buf, (int)recv_ready, (int)accept_ready,
+                      (int)netconn_is_nonblocking(socket->conn));
     }
     return out;
 }
@@ -1320,16 +1346,15 @@ static void xj380_poll_input(void)
             return;
         }
 
-        if (g_rx_log_count < 24 && frame_len >= 14) {
+        if (frame_len >= 14 && netserver_trace_allowed())
+        {
             uint16_t eth_type = ((uint16_t)rx_buffer[12] << 8) | rx_buffer[13];
-            printk("netserver: rx frame len=%u type=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x netif_flags=0x%x hwaddr_len=%u\n",
-                   (unsigned int)frame_len,
-                   (unsigned int)eth_type,
-                   rx_buffer[0], rx_buffer[1], rx_buffer[2], rx_buffer[3], rx_buffer[4], rx_buffer[5],
-                   rx_buffer[6], rx_buffer[7], rx_buffer[8], rx_buffer[9], rx_buffer[10], rx_buffer[11],
-                   (unsigned int)g_netif.flags,
-                   (unsigned int)g_netif.hwaddr_len);
-            g_rx_log_count++;
+            netserver_log("netserver: rx frame len=%u type=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x "
+                          "src=%02x:%02x:%02x:%02x:%02x:%02x netif_flags=0x%x hwaddr_len=%u\n",
+                          (unsigned int)frame_len, (unsigned int)eth_type, rx_buffer[0], rx_buffer[1], rx_buffer[2],
+                          rx_buffer[3], rx_buffer[4], rx_buffer[5], rx_buffer[6], rx_buffer[7], rx_buffer[8],
+                          rx_buffer[9], rx_buffer[10], rx_buffer[11], (unsigned int)g_netif.flags,
+                          (unsigned int)g_netif.hwaddr_len);
         }
 
         struct pbuf *packet = pbuf_alloc(PBUF_RAW, (u16_t)frame_len, PBUF_POOL);

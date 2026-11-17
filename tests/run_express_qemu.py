@@ -20,13 +20,15 @@ PROJECT = node.ROOT / 'resources/nodejs24/express'
 LARGE_CONTENT = b'0123456789abcdef\n' * 8192
 
 
-def expected_requests():
+def expected_requests(extra_requests=0):
     routed = [('GET', '/api/items/item-' + str(i) + '?q=hello%20%E4%B8%AD%E6%96%87', 200) for i in range(8)]
     return [('GET', '/health', 200), *routed, ('POST', '/api/echo', 201),
             ('GET', '/assets/hello.txt', 200), ('HEAD', '/assets/hello.txt', 200),
             ('GET', '/assets/hello.txt', 304), ('GET', '/assets/hello.txt', 206),
             ('GET', '/assets/large.txt', 200), ('GET', '/api/error', 418),
-            ('POST', '/api/echo', 400), ('GET', '/missing', 404), ('POST', '/shutdown', 200)]
+            ('POST', '/api/echo', 400), ('GET', '/missing', 404),
+            *(('GET', '/api/items/load-' + str(i) + '?q=load%20' + str(i), 200)
+              for i in range(extra_requests)), ('POST', '/shutdown', 200)]
 
 
 def prepare(stage, token, reuse, proxy_url):
@@ -96,7 +98,7 @@ def exchange(port, token, method, path, body=None, headers=None):
             peer.close()
 
 
-def probe(port, token, replies=None, save=None):
+def probe(port, token, replies=None, save=None, extra_requests=0):
     if replies is None:
         replies = []
     def remember(record):
@@ -113,11 +115,12 @@ def probe(port, token, replies=None, save=None):
         'execArgv': [], 'computed': -296967296}, health
     paths = ['/api/items/item-' + str(index) + '?q=hello%20%E4%B8%AD%E6%96%87' for index in range(8)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
-        routed = list(workers.map(lambda path: exchange(port, token, 'GET', path), paths))
-    for index, (record, _) in enumerate(routed):
-        assert record['status'] == 200 and record['json']['id'] == 'item-' + str(index), record
-        assert record['json']['query'] == 'hello 中文' and record['json']['index'] == record['index'], record
-        remember(record)
+        routed = {workers.submit(exchange, port, token, 'GET', path): index for index, path in enumerate(paths)}
+        for future in concurrent.futures.as_completed(routed):
+            index, (record, _) = routed[future], future.result()
+            assert record['status'] == 200 and record['json']['id'] == 'item-' + str(index), record
+            assert record['json']['query'] == 'hello 中文' and record['json']['index'] == record['index'], record
+            remember(record)
     payload = {'message': 'Express 中文', 'values': [1, 2, 3], 'nonce': token}
     echoed, _ = request('POST', '/api/echo', payload)
     encoded = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
@@ -142,9 +145,17 @@ def probe(port, token, replies=None, save=None):
     assert malformed['status'] == 400 and malformed['json']['error'] == 'invalid-json', malformed
     missing, _ = request('GET', '/missing')
     assert missing['status'] == 404 and missing['json']['error'] == 'not-found', missing
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
+        loaded = {workers.submit(exchange, port, token, 'GET',
+                                 '/api/items/load-' + str(i) + '?q=load%20' + str(i)): i for i in range(extra_requests)}
+        for future in concurrent.futures.as_completed(loaded):
+            index, (record, _) = loaded[future], future.result()
+            assert record['status'] == 200 and record['json']['id'] == 'load-' + str(index), record
+            assert record['json']['query'] == 'load ' + str(index) and record['json']['index'] == record['index'], record
+            remember(record)
     closed, _ = request('POST', '/shutdown', headers={'X-XJ380-Probe': token})
     assert closed['status'] == 200 and closed['json']['shutdown'] is True, closed
-    assert len(replies) == 19
+    assert len(replies) == 19 + extra_requests
     return replies
 
 

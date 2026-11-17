@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
+const {snapshot, ancestors} = require('./resources.js');
 const version = require('express/package.json').version;
 const token = process.env.XJ380_EXPRESS_TOKEN || 'manual-express';
 const output = process.env.XJ380_EXPRESS_OUTPUT || process.cwd();
@@ -28,6 +29,7 @@ const closedResponses = [];
 const responseErrors = [];
 let requests = 0;
 let closing = false;
+let listeningResources;
 app.disable('x-powered-by');
 app.use((request, response, next) => {
     request.probeIndex = ++requests;
@@ -76,6 +78,7 @@ app.use((error, request, response, next) => {
 });
 const server = app.listen(port, '0.0.0.0');
 server.on('listening', () => {
+    listeningResources = snapshot();
     const ready = 'EXPRESS_READY ' + token + '\n';
     fs.writeFileSync(path.join(output, 'express-ready.txt'), ready);
     console.log(ready.trim());
@@ -87,7 +90,9 @@ process.on('SIGTERM', () => {
     server.close(error => {
         assert.ifError(error);
         const result = {token, runtime: process.version, express: version, closed: true, requests,
-                        completed, closedResponses, responseErrors, execArgv: process.execArgv, computed};
+                        completed, closedResponses, responseErrors, execArgv: process.execArgv, computed,
+                        pid: process.pid, ancestors: ancestors(Number(process.env.XJ380_PROBE_SHELL_PID || 0)),
+                        listeningResources, closingResources: snapshot()};
         fs.writeFileSync(path.join(output, 'express-server.json'), JSON.stringify(result, null, 2) + '\n');
         console.log('EXPRESS_HTTP_PASS ' + token + ' requests=' + requests);
     });
