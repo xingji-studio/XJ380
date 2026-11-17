@@ -272,6 +272,8 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/SHORTCUTS.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
+    cp(provider_path("docs/IDE.md"), root / "system/docs")
+    cp(provider_path("docs/IDE_LICENSE_AUDIT.md"), root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
     mkdir(ext4_notices)
     cp(provider_path("LICENSE"), ext4_notices / "LICENSE")
@@ -279,6 +281,11 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    ide_notices = root / "system/licenses/native-ide"
+    mkdir(ide_notices)
+    cp(provider_path("LICENSE"), ide_notices / "LICENSE")
+    cp(provider_path("driver/ide/PROVENANCE.md"), ide_notices)
+    cp(provider_path("driver/ide/SOURCE.json"), ide_notices)
     ntfs_notices = root / "system/licenses/native-ntfs"
     mkdir(ntfs_notices)
     for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",

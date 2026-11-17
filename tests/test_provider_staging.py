@@ -72,6 +72,14 @@ class ProviderStagingTests(unittest.TestCase):
                 self.assertEqual((root / "system/activept.cfk").read_bytes(), b"OpenXJ380 system root\n")
                 self.assertEqual((root / "system/licenses/native-ext4/LICENSE").read_bytes(),
                                  (PROVIDER / "LICENSE").read_bytes())
+                self.assertEqual((root / "system/licenses/native-ide/LICENSE").read_bytes(),
+                                 (PROVIDER / "LICENSE").read_bytes())
+                for name in ("PROVENANCE.md", "SOURCE.json"):
+                    self.assertEqual((root / "system/licenses/native-ide" / name).read_bytes(),
+                                     (PROVIDER / "driver/ide" / name).read_bytes())
+                for name in ("IDE.md", "IDE_LICENSE_AUDIT.md"):
+                    self.assertEqual((root / "system/docs" / name).read_bytes(),
+                                     (PROVIDER / "docs" / name).read_bytes())
                 for name in ("REFERENCES.json", "LWEXT4_BSD_NOTICE.txt"):
                     self.assertEqual((root / "system/licenses/native-ext4" / name).read_bytes(),
                                      (PROVIDER / "driver/fs/ext4" / name).read_bytes())
