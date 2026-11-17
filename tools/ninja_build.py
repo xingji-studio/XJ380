@@ -371,9 +371,12 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     # independent of optional host toolchains and the prepared XBPS overlay.
     # Apply the locked runtime LAST so no host/package copy can replace it.
     stage_terminal_runtime(root)
-    if env("IMAGE_JDK17", "0") == "1":
+    if env("IMAGE_JDK17", "0") == "1" or env("IMAGE_MAVEN17", "0") == "1":
         run([sys.executable, "tools/jdk_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/jdk_runtime.py", "verify", str(root)])
+    if env("IMAGE_MAVEN17", "0") == "1":
+        run([sys.executable, "tools/maven_runtime.py", "stage", str(root)])
+        run([sys.executable, "tools/maven_runtime.py", "verify", str(root)])
     stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
@@ -399,8 +402,10 @@ def stage_linux_runtime(root: Path) -> None:
 
 def prepare() -> None:
     run([sys.executable, "tools/terminal_runtime.py", "fetch"])
-    if env("IMAGE_JDK17", "0") == "1":
+    if env("IMAGE_JDK17", "0") == "1" or env("IMAGE_MAVEN17", "0") == "1":
         run([sys.executable, "tools/jdk_runtime.py", "fetch"])
+    if env("IMAGE_MAVEN17", "0") == "1":
+        run([sys.executable, "tools/maven_runtime.py", "fetch"])
     if env("IMAGE_PACKAGE_MANAGER", "xbps") == "xbps" and env("XBPS_BOOTSTRAP", XBPS_BOOTSTRAP_BASE):
         root = Path(env("XBPS_PREPARE_ROOT", "Bf/xbps-root"))
         marker = root / ".xj380-bootstrap-complete"

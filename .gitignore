@@ -41,6 +41,7 @@ Bf/usr/
 Bf/var/
 Bf/xbps-cache/
 Bf/jdk-cache/
+Bf/maven-cache/
 Bf/xbps-root/
 2.txt
 out.txt
@@ -61,3 +62,11 @@ XJ380/
 venv/
 
 art-design/
+
+# Java package directories must remain visible on case-insensitive workspaces.
+!resources/jdk17/service/xj380/
+!resources/jdk17/service/xj380/**
+!resources/maven17/project/src/main/java/xj380/
+!resources/maven17/project/src/main/java/xj380/**
+!resources/maven17/project/src/test/java/xj380/
+!resources/maven17/project/src/test/java/xj380/**

@@ -123,6 +123,7 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
             (ROOT / "resources/jdk17/javac17", "usr/bin/javac17", 0o755),
             (ROOT / "resources/jdk17/jar17", "usr/bin/jar17", 0o755),
             (ROOT / "resources/jdk17/jdk17-regression", "usr/bin/jdk17-regression", 0o755),
+            (ROOT / "resources/jdk17/jdk17-service-regression", "usr/bin/jdk17-service-regression", 0o755),
         ):
             replace_file(root, name, source.read_bytes(), mode)
             files["/" + name] = digest(root / name)
@@ -144,6 +145,12 @@ def stage(root: Path, cache: Path, lock: dict, *, with_profile: bool = True) -> 
         for source in sorted(regression.rglob("*")):
             if source.is_file():
                 name = "apps/java/regression/" + source.relative_to(regression).as_posix()
+                replace_file(root, name, source.read_bytes(), 0o644)
+                files["/" + name] = digest(root / name)
+        service = ROOT / "resources/jdk17/service"
+        for source in sorted(service.rglob("*")):
+            if source.is_file():
+                name = "apps/java/service/" + source.relative_to(service).as_posix()
                 replace_file(root, name, source.read_bytes(), 0o644)
                 files["/" + name] = digest(root / name)
     manifest = {"schema": 1, "runtime": lock, "profile": with_profile, "files": files}

@@ -112,6 +112,74 @@ fork 在调度门外准备文件表快照并保留句柄身份，关闭、复用
 [fork](https://man7.org/linux/man-pages/man2/fork.2.html) 和
 [pread/pwrite](https://man7.org/linux/man-pages/man2/pread.2.html)。
 
+## 网络、子进程与 JAR 服务
+
+`/apps/java/service` 只安装源码，`jdk17-service-regression` 在客体内调用原版
+`javac` 和 `jar` 编译打包。用宿主机验收器提供独立 DNS、TCP、HTTP、HTTPS 对端：
+
+```sh
+python3 tests/run_java_service_qemu.py --artifact-dir out/jdk17/service-4cpu \
+    --cpus 4 --qemu /path/to/qemu-10.2.4/qemu-system-x86_64 --gui-regression
+```
+
+换用独立目录和 `--cpus 1` 复验单核。八项用例覆盖环境变量和工作目录、双向管道、
+文件重定向及 pipeline、超时与 SIGTERM/SIGKILL 回收、真实 DNS/TCP、HTTP 客户端、
+TLS 证书和主机名验证，以及独立默认 JIT JVM 的 `java -jar` HTTP 服务。对端校验运行时
+随机 token、并发请求及大 UTF-8 请求体；不向镜像预装服务 class、JAR 或结果。
+
+本轮补齐 pipe FIONREAD 的安全输出拷贝；复用现有 eventfd 和 epoll 实现。定时器现在也会
+在安全返回原用户任务时投递信号，使纯用户态忙循环能收到终止请求。跨任务切换仍使用
+旧内核栈时推迟到下一次时钟中断；不在切换窗口调用用户拷贝或进程退出。原生异步信号
+探针验证通用寄存器、x87、MXCSR、XMM0–15 恢复，保留既有调度和寄存器布局。
+
+## Maven 真实项目
+
+可选 Maven 为原版 **Apache Maven 3.10.1**。`resources/maven17/runtime.lock.json`
+固定官方发行包的 SHA-256 和 SHA-512；完整保留 LICENSE、NOTICE 和每个组件的许可文件。
+`resources/maven17/SOURCE.md` 记录组件来源，Maven 及其 Java 依赖均不链接进内核或 XAPI。
+
+```sh
+python3 tools/jdk_runtime.py fetch
+python3 tools/maven_runtime.py fetch
+IMAGE_MAVEN17=1 VDISK_IMAGE=out/XJ380-jdk17-maven.img \
+    VDISK_ROOT=/tmp/xj380-maven-root ./ninja -f build.ninja vdisk
+```
+
+`IMAGE_MAVEN17=1` 同时启用上述 JDK。缓存为 `Bf/maven-cache`，可用 `MAVEN_CACHEDIR`
+指定。`mvn17` 通过独立启动脚本设置同一显式 JDK profile，利用 `JDK_JAVA_OPTIONS`
+让 Surefire 等后续 JVM 也保留兼容参数和默认 JIT；上游 Maven 和 JDK 文件保持不变。
+
+镜像中的 `/apps/java/ledger-service` 是多文件 HTTP JSON 持久化服务的源码项目，固定
+Gson 2.15.0、JUnit 6.1.3 及各 Maven 插件版本。可复制到自己的用户目录后执行：
+
+```sh
+cp -r /apps/java/ledger-service ~/ledger-service
+cd ~/ledger-service
+mvn17 --batch-mode --strict-checksums clean verify
+java17 -jar target/ledger-service-1.0.0.jar 18080 ./data local-demo
+```
+
+运行库由 Maven 放在 `target/lib`，JAR manifest 包含对应 Class-Path；保留该目录。
+使用 `X-Probe: local-demo` 请求头访问 GET `/health`、GET/POST `/entries`；记录包含
+`name` 和正整数 `amount`。POST `/shutdown` 正常停止，再次启动会读取原数据。
+
+自动验收在每次全新开机内完成：空依赖缓存的 HTTPS `clean verify`、独立 Surefire JVM 的
+九项 JUnit 测试、离线 `clean verify`、两次构建的 JAR 字节一致、三次默认 JIT 服务启停，
+以及 72 条并发写入记录的落盘和重载。POM 保留完整 JUnit 用例结果，
+关闭可选的系统属性表：Surefire 3.6.1 每写 XML 属性都会刷新文件；当前 ext4 同步事务的
+小写入成本会使完整属性表超过其默认退出确认期限。未放大退出超时，也未关闭 fork 测试。
+检查父 JVM 的 FD、线程回收、每轮已安装的 JIT
+机器码和服务运行期间的桌面操作。
+
+```sh
+python3 tests/run_maven_qemu.py --artifact-dir out/jdk17/maven-4cpu \
+    --cpus 4 --qemu /path/to/qemu-10.2.4/qemu-system-x86_64 --gui-regression
+```
+
+网络需要 CONNECT 代理时，给验收器显式传入 `--proxy-url http://10.0.2.2:7890`；它只为
+临时测试账户生成 Maven settings，HTTPS 证书验证保持开启。普通用户按 Maven 的标准
+`--settings` 方式配置自己的代理。主机编译或主机缓存不计入客体构建验收。
+
 ## 显式兼容配置及边界
 
 `/usr/bin/java17` 显式加载 `/usr/lib/jvm/jdk-17/xj380/libxj380jdk17.so`，随后执行

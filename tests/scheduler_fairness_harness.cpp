@@ -54,6 +54,12 @@ static void send_eoi() { assert(!lock_depth); }
 static void write_serial_fmt(const char *, ...) { assert(!lock_depth); }
 #define likely(value) (value)
 struct registers_t {};
+static bool scheduler_is_enabled()
+{
+    return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;
+}
+static void signal_deliver_interrupt(registers_t *, const void *) {}
+
 static process_control_block group{RUNNING, nullptr};
 pcb_t kernel_group = &group;
 bool scheduler_task_referenced(tcb_t);

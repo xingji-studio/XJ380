@@ -184,15 +184,18 @@ def inspect_guest_jar(path, expected_class):
                 "class_compression": archive.getinfo("HelloWorld.class").compress_type}
 
 
-def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qemu-system-x86_64", tcg_thread="multi"):
+def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qemu-system-x86_64", tcg_thread="multi",
+         network_args=None, service_probe=None, accel="tcg"):
     folder.mkdir(exist_ok=True)
     for name in ("serial.log", "hmp.sock", "gdb.sock"):
         (folder / name).unlink(missing_ok=True)
     vm = TerminalVM(folder)
-    command = [qemu, "-accel", "tcg,thread=" + tcg_thread, "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", str(cpus),
+    assert accel in ("tcg", "kvm")
+    command = [qemu, "-accel", "tcg,thread=" + tcg_thread if accel == "tcg" else "kvm",
+               "-machine", "q35", "-cpu", "max" if accel == "tcg" else "host", "-m", "2048", "-smp", str(cpus),
                "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
                f"unix:{folder}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
-               "-gdb", f"unix:{folder}/gdb.sock,server=on,wait=off", "-nic", "none",
+               "-gdb", f"unix:{folder}/gdb.sock,server=on,wait=off", *(network_args or ["-nic", "none"]),
                "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
                "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
     (folder / "command.json").write_text(json.dumps(command, indent=2) + "\n")
@@ -202,6 +205,11 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
                                       cwd=ROOT, env={**os.environ, "TMPDIR": str(folder)})
         try:
             vm.wait(lambda: "XJ380 Boot Manager" in vm.serial(), 60, "boot-menu")
+            acceleration = vm.monitor("info kvm")
+            (folder / "acceleration.txt").write_text(acceleration)
+            if accel == "kvm":
+                assert "kvm support: enabled" in acceleration.lower(), "QEMU did not enable KVM"
+
             if "Root Dir Open Success." not in vm.serial():
                 vm.key("ret")
             vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
@@ -233,12 +241,21 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
             time.sleep(3)
             vm.click(1175, 287, double=True)
             vm.wait_shell("busyterm: bash ready", 1, False)
+            if service_probe is not None:
+                service_probe(vm, disk)
             next_permission = 0.0
+            next_disk_scan = 0.0
             def complete():
-                nonlocal next_permission
+                nonlocal next_permission, next_disk_scan
+                vm.healthy()
+                assert "WSOD HALTED" not in vm.serial(), "JDK guest kernel WSOD"
                 if time.monotonic() >= next_permission:
                     vm.approve_permission()
                     next_permission = time.monotonic() + 2
+                # Avoid scanning the entire image at GUI polling frequency.
+                if time.monotonic() < next_disk_scan:
+                    return False
+                next_disk_scan = time.monotonic() + 3
                 # The exact completion token does not occur in a staged file:
                 # Bash assembles it from separate printf arguments at runtime.
                 return disk.find(f"JDK_DONE {run_id}\n".encode()) >= 0
@@ -289,6 +306,7 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
     parser.add_argument("--qemu", default="qemu-system-x86_64", help="QEMU system emulator executable")
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--tcg-thread", choices=("multi", "single"), default="multi", help="TCG host threading mode")
     parser.add_argument("--timeout", type=int, help="guest timeout in seconds (180; javac 600; jar 900; regression 1800)")
     parser.add_argument("--execution-mode", choices=("mixed", "int"), default="mixed")
@@ -309,7 +327,7 @@ def main():
     stage, image = evidence / "stage", evidence / "jdk.img"
     lock = jdk_runtime.load_lock()
     result = {"status": "FAIL", "cpus": args.cpus, "jdk": lock["version"], "profile": "/usr/bin/java17",
-              "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
+              "accel": args.accel, "execution_mode": args.execution_mode, "jit_probe_requested": args.jit_probe,
               "javac_probe_requested": args.javac_probe,
               "jar_probe_requested": args.jar_probe,
               "regression_probe_requested": args.regression_probe,
@@ -365,7 +383,7 @@ def main():
         images.build_image(stage, image, filesystem="ext4", size_mib=1090, esp_mib=64)
         try:
             boot(image, evidence / "boot", run_id, args.cpus, args.timeout, args.gui_regression,
-                 qemu=args.qemu, tcg_thread=args.tcg_thread)
+                 qemu=args.qemu, tcg_thread=args.tcg_thread, accel=args.accel)
         finally:
             root = evidence / "root.img"
             partition(image, root)

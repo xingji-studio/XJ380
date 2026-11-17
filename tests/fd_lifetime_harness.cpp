@@ -298,6 +298,8 @@ static uint64_t statfs_kernel_node(vfs_node_t node,struct statfs *) { observe_no
 #define malloc checked_malloc
 #define calloc checked_calloc
 #define free checked_free
+static bool eventfd_is_node(vfs_node_t) { return false; }
+static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 #include "fd_handlers.inc"
 #undef malloc
 #undef calloc

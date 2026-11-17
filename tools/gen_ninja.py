@@ -1675,6 +1675,13 @@ def main() -> None:
         "resources/busyterm/bashrc", "resources/apps/busybox",
         "tools/jdk_runtime.py", "tools/jdk_runtime.lock.json", "resources/jdk17/java17", "resources/jdk17/javac17",
         "resources/jdk17/HelloWorld.java", "resources/jdk17/jar17", "resources/jdk17/jdk17-regression",
+        "resources/jdk17/jdk17-service-regression", "tools/maven_runtime.py",
+        "resources/maven17/runtime.lock.json", "resources/maven17/mvn17", "resources/maven17/SOURCE.md",
+        "resources/maven17/jdk17-maven-regression",
+        *sorted(path.relative_to(ROOT).as_posix()
+                for path in (ROOT / "resources/jdk17/service").rglob("*") if path.is_file()),
+        *sorted(path.relative_to(ROOT).as_posix()
+                for path in (ROOT / "resources/maven17/project").rglob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/regression").rglob("*") if path.is_file()),
     ]
