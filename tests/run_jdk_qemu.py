@@ -238,7 +238,15 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
             vm.screenshot("password-entered")
             vm.key("ret")
             vm.wait(lambda: "Process login exit" in vm.serial(), 90, "password-login")
-            time.sleep(3)
+            def desktop_shortcut_visible():
+                width, height, pixels = read_ppm(vm.screenshot("desktop-ready"))
+                if (width, height) != (1280, 768):
+                    return False
+                # Login exit precedes desktop painting. Wait for the staged
+                # ELF shortcut's white document icon before sending clicks.
+                return all(min(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) > 200
+                           for x, y in ((1162, 275), (1190, 305)))
+            vm.wait(desktop_shortcut_visible, 90, "desktop-shortcut")
             vm.click(1175, 287, double=True)
             vm.wait_shell("busyterm: bash ready", 1, False)
             if service_probe is not None:
