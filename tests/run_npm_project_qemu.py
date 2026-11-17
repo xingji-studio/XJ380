@@ -195,7 +195,8 @@ def main():
             def save(replies):
                 (evidence / ('cycle-' + str(cycle) + '-responses.json')).write_text(
                     json.dumps(replies, ensure_ascii=False, indent=2) + '\n')
-            express.probe(port, nonce, responses[cycle - 1], save, extra_requests=args.extra_requests)
+            express.probe(port, nonce, responses[cycle - 1], save, extra_requests=args.extra_requests,
+                          source_ports=vm.http_source_ports)
             marker = ('CI_CYCLE_DONE ' + nonce + '\n').encode()
             vm.wait(lambda: disk.find(marker) >= 0 or disk.find(fallback) >= 0 or disk.find(done) >= 0,
                     timeout, 'cycle-' + str(cycle) + '-reaped')
@@ -225,6 +226,9 @@ def main():
         result['node_regression'] = node.inspect(evidence, lock, replies)
         result['npm_regression'] = npm.inspect(evidence, token)
         result['project_acceptance'] = inspect(evidence, token, responses, args.cycles, args.extra_requests)
+        ports = json.loads((evidence / 'boot/http-source-ports.json').read_text())
+        assert len(ports) == len(set(ports)) == (19 + args.extra_requests) * args.cycles + 9, ports
+        result['distinct_host_tcp_source_ports'] = len(ports)
         result['status'] = 'PASS'
     except Exception as error:
         result['error'] = str(error)

@@ -50,7 +50,7 @@ npm/npx 清单、`env` 和 `sh` 的客体 ELF 依赖。
 在兼容终端的可写用户目录内执行，目标目录应当尚不存在：
 
 ```sh
-busybox cp -R /apps/nodejs24/npm "$HOME/npm-demo"
+/apps/busybox/busybox cp -R /apps/nodejs24/npm "$HOME/npm-demo"
 cd "$HOME/npm-demo"
 export XJ380_NPM_RUN_ID=manual-npm-demo
 npm --version
@@ -86,7 +86,7 @@ registry，并带 SHA-512 SRI；60 个采用 MIT、4 个采用 ISC、1 个采用
 在兼容终端的可写用户目录执行：
 
 ```sh
-busybox cp -R /apps/nodejs24/express "$HOME/express-demo"
+/apps/busybox/busybox cp -R /apps/nodejs24/express "$HOME/express-demo"
 cd "$HOME/express-demo"
 export XJ380_EXPRESS_TOKEN=manual-express
 export XJ380_EXPRESS_OUTPUT="$PWD" PORT=18080
@@ -157,6 +157,32 @@ python3 tests/run_npm_project_qemu.py --artifact-dir /tmp/xj380-npm-ci-4cpu \
 
 证据目录保留每轮响应、客体输出、资源采样、QEMU 命令、串口日志、截图和最终 `result.json`。
 脚本不会在失败后重启继续拼接通过结果，也不会在主机上预安装依赖。
+
+验收客户端在一次开机内使用互不重复的本机 TCP 源端口。抓包曾确认六条超时连接都复用了
+约 93 秒前的四元组，命中仍保留的 `TIME_WAIT`；当前 lwIP 的保留期为两倍 MSL，即 120 秒。
+独立源端口使每次请求都建立新的 TCP 连接，仍保持每轮 83 个请求和最多 8 路并发，实际连接和
+HTTP 错误直接导致失败。源端口记录保存在 `boot/http-source-ports.json`。客体的 TCP 参数保持
+默认值，Node/npm 的联网安装也使用原来的网络路径和证书校验。
+
+桌面检查等待控制中心的标题和设置侧栏实际绘制完成；进程名出现或全白的初始画面不能作为
+界面可用的证据。资源报告中的物理空闲内存来自页帧分配器；`process.memoryUsage().rss` 沿用
+当前 procfs 的兼容估算，不能据此判断真实驻留内存或内存泄漏。
+
+2026-11-17 的连续验收已通过：1 核和 4 核均在单次开机内完成冷缓存安装、离线重装、两次
+依赖校验、三轮 `npm run start` 及 249 次 Express 请求，随后仍在同一端口完成九次原有 Node
+HTTP 请求。两组使用相同内核、网络模块和原版 Node 二进制；各有 65 份缓存内容通过独立
+SHA-512 校验。每轮 npm/服务进程均已回收，父 shell 的 FD 集合保持 `[0, 1, 2, 255]`，
+物理空闲内存的四次采样均为 `1952744 KiB`。这不是长期压力测试。
+
+4 核验收使用 258 个互不重复的客户端源端口，并通过终端与控制中心回归。1 核首次桌面
+截图取样过早，另用同一内核、网络模块和 Node 运行包进行了一次 HTTP 与桌面并行补验，
+确认控制中心完成绘制并能切换到控制台页；安装和三轮 Express 的单次开机证据保持独立。
+最终相关回归共 44 项通过，失败对照和 TCP 抓包也随报告保留。
+
+本地交付为 `out/XJ380-node24-ci.img` 与 `out/npm-project24/acceptance.json`。镜像采用
+640 MiB ext4 根分区和 64 MiB ESP，未写入测试账户、Express 已安装依赖或用户 npm 缓存；
+内核、模块、原版 Node/npm 与项目 lockfile 均已从镜像读回比对，并通过 ext4 和 GPT 检查。
+`worker_threads`、`fs.watch`、native addon 及长期运行尚待专项验收。
 
 ```sh
 python3 tests/run_node_qemu.py --artifact-dir /tmp/xj380-node24-check-1cpu \

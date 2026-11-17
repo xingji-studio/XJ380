@@ -66,8 +66,8 @@ def prepare(stage, token, reuse, proxy_url):
     assert not (project / 'public/large.txt').exists(), 'large static file must be created by guest prestart'
 
 
-def exchange(port, token, method, path, body=None, headers=None):
-    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=40)
+def exchange(port, token, method, path, body=None, headers=None, source_ports=None):
+    connection = node.qemu_http_client.connection(port, 40, source_ports)
     peer = None
     try:
         request_headers = {'Connection': 'close', **(headers or {})}
@@ -98,7 +98,7 @@ def exchange(port, token, method, path, body=None, headers=None):
             peer.close()
 
 
-def probe(port, token, replies=None, save=None, extra_requests=0):
+def probe(port, token, replies=None, save=None, extra_requests=0, source_ports=None):
     if replies is None:
         replies = []
     def remember(record):
@@ -106,7 +106,7 @@ def probe(port, token, replies=None, save=None, extra_requests=0):
         if save:
             save(replies)
     def request(method, path, body=None, headers=None):
-        record, data = exchange(port, token, method, path, body, headers)
+        record, data = exchange(port, token, method, path, body, headers, source_ports)
         remember(record)
         return record, data
     health, _ = request('GET', '/health')
@@ -115,7 +115,8 @@ def probe(port, token, replies=None, save=None, extra_requests=0):
         'execArgv': [], 'computed': -296967296}, health
     paths = ['/api/items/item-' + str(index) + '?q=hello%20%E4%B8%AD%E6%96%87' for index in range(8)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
-        routed = {workers.submit(exchange, port, token, 'GET', path): index for index, path in enumerate(paths)}
+        routed = {workers.submit(exchange, port, token, 'GET', path, source_ports=source_ports): index
+                  for index, path in enumerate(paths)}
         for future in concurrent.futures.as_completed(routed):
             index, (record, _) = routed[future], future.result()
             assert record['status'] == 200 and record['json']['id'] == 'item-' + str(index), record
@@ -147,7 +148,8 @@ def probe(port, token, replies=None, save=None, extra_requests=0):
     assert missing['status'] == 404 and missing['json']['error'] == 'not-found', missing
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
         loaded = {workers.submit(exchange, port, token, 'GET',
-                                 '/api/items/load-' + str(i) + '?q=load%20' + str(i)): i for i in range(extra_requests)}
+                                 '/api/items/load-' + str(i) + '?q=load%20' + str(i), source_ports=source_ports): i
+                  for i in range(extra_requests)}
         for future in concurrent.futures.as_completed(loaded):
             index, (record, _) = loaded[future], future.result()
             assert record['status'] == 200 and record['json']['id'] == 'load-' + str(index), record
@@ -250,7 +252,7 @@ def main():
         if disk.find(ready) >= 0:
             def save(replies):
                 (evidence / 'express-responses.json').write_text(json.dumps(replies, ensure_ascii=False, indent=2) + '\n')
-            probe(port, run_id, express_replies, save)
+            probe(port, run_id, express_replies, save, source_ports=vm.http_source_ports)
             vm.screenshot('express-http-complete')
     try:
         prepare(stage, token, args.reuse_stage, args.proxy_url)

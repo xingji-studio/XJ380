@@ -20,6 +20,7 @@ import uuid
 from run_busyterm_qemu import TerminalVM, partition, read_result
 from run_browser_qemu import read_ppm
 from run_native_ext4_qemu import ROOT
+import qemu_http_client
 
 sys.path.insert(0, str(ROOT))
 from tools import node_runtime, ninja_build as build
@@ -71,8 +72,8 @@ def prepare(stage, run_id, reuse, before_http=""):
         "fi\n")
 
 
-def request(port, path, token):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+def request(port, path, token, source_ports=None):
+    connection = qemu_http_client.connection(port, 20, source_ports)
     try:
         connection.request("GET", path)
         response = connection.getresponse()
@@ -88,6 +89,7 @@ def request(port, path, token):
 def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
     folder.mkdir()
     vm = TerminalVM(folder)
+    vm.http_source_ports = qemu_http_client.SourcePorts()
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -143,7 +145,8 @@ def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
                 # Separate TCP connections include concurrent accepts and make
                 # responses carry a nonce supplied only to the guest process.
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
-                    replies = list(workers.map(lambda i: request(port, "/probe/" + str(i), run_id), range(8)))
+                    replies = list(workers.map(lambda i: request(port, "/probe/" + str(i), run_id,
+                                                               vm.http_source_ports), range(8)))
                 if gui:
                     # Use the ordinary terminal menu and type a launch in that
                     # terminal. This also exercises keyboard dispatch while
@@ -156,10 +159,32 @@ def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
                     vm.screenshot("second-terminal-with-http-active")
                     vm.click(335, 10)
                     vm.wait(lambda: "Process Name: ctrlmenu" in vm.serial(), 40, "control-center")
-                    time.sleep(2)
+                    next_control_check = 0.0
+                    def control_ready():
+                        nonlocal next_control_check
+                        if time.monotonic() < next_control_check:
+                            return False
+                        next_control_check = time.monotonic() + 2
+                        width, height, pixels = read_ppm(vm.screenshot("control-center-ready"))
+                        if (width, height) != (1280, 768):
+                            return False
+                        def pixel(x, y):
+                            return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+                        # The fullscreen app first publishes a white surface.
+                        # Require its header glyphs and settings sidebar to be
+                        # painted before treating process publication as usable UI.
+                        header = [pixel(x, y) for y in range(24, 80, 2) for x in range(20, 245, 2)]
+                        text = sum(min(color) > 220 for color in header)
+                        background = sum(max(color) < 80 for color in header)
+                        sidebar = [pixel(395, y) for y in (200, 400, 600)]
+                        return (text > 50 and background > 100 and
+                                all(c[0] < 80 and c[1] > 100 and c[2] > 150 for c in sidebar))
+                    vm.wait(control_ready, 120, "control-center-render")
                     vm.click(110, 456)
+                    time.sleep(1)
+                    vm.wait(control_ready, 120, "control-center-after-input")
                     vm.screenshot("control-center-with-http-active")
-                replies.append(request(port, "/shutdown", run_id))
+                replies.append(request(port, "/shutdown", run_id, vm.http_source_ports))
                 (folder / "http-responses.json").write_text(json.dumps(replies, indent=2) + "\n")
             vm.wait(lambda: disk.find(done) >= 0, timeout, "node-exit")
             vm.screenshot("node-complete")
@@ -180,6 +205,7 @@ def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
                 (folder / "failure-stacks.log").write_text(diagnostic)
             raise
         finally:
+            (folder / "http-source-ports.json").write_text(json.dumps(vm.http_source_ports.snapshot()) + "\n")
             if vm.process.poll() is None:
                 vm.monitor("quit")
                 vm.process.wait(timeout=15)
