@@ -82,13 +82,14 @@ def main():
     parser.add_argument("--timeout", type=int, default=2400)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
+    parser.add_argument("--tcg-thread", choices=("multi", "single"), default="multi")
     parser.add_argument("--gui-regression", action="store_true")
     args = parser.parse_args()
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     assert not (evidence / "stage").exists() and not (evidence / "boot").exists(), "choose fresh artifacts"
     token = uuid.uuid4().hex
-    result = {"status": "FAIL", "cpus": args.cpus, "token": token, "default_jit": True, "accel": args.accel,
+    result = {"status": "FAIL", "cpus": args.cpus, "token": token, "default_jit": True, "accel": args.accel, "tcg_thread": args.tcg_thread if args.accel == "tcg" else None,
               "tls_verification": True, "gui_regression": args.gui_regression}
     stage, image = evidence / "stage", evidence / "service.img"
     result["qemu_version"] = subprocess.check_output([args.qemu, "--version"], text=True).splitlines()[0]
@@ -144,7 +145,7 @@ def main():
                        "-device", "e1000,netdev=net0"]
             try:
                 jdk.boot(image, evidence / "boot", token, args.cpus, args.timeout, False,
-                         qemu=args.qemu, network_args=network, service_probe=probe, accel=args.accel)
+                         qemu=args.qemu, network_args=network, service_probe=probe, accel=args.accel, tcg_thread=args.tcg_thread)
             finally:
                 partition = evidence / "root.img"
                 jdk.partition(image, partition)

@@ -27,6 +27,28 @@ from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
+class JdkVM(TerminalVM):
+    # Heavy TCG JVMs can delay PS/2 consumption after HMP acknowledges input.
+    mouse_event_pause = .06
+    mouse_settle_pause = .5
+
+    def click(self, x, y, double=False, relative=False):
+        before = len(self.serial())
+        super().click(x, y, double=double, relative=relative)
+        if not getattr(self, "permission_click", False):
+            marker = f"mouse: click release pos={x},{y} "
+            self.wait(lambda: marker in self.serial()[before:], 15, "mouse-target-" + str(x) + "-" + str(y))
+
+    def approve_permission(self):
+        # The modal permission handler consumes input before the ordinary
+        # window dispatcher emits its release-coordinate diagnostics.
+        self.permission_click = True
+        try:
+            return super().approve_permission()
+        finally:
+            self.permission_click = False
+
+
 def prepare(stage, work, execution_mode, jit_probe, javac_probe, jar_probe, regression_probe=False):
     build.stage_full_system(stage, include_linux_compat=False)
     lock = jdk_runtime.load_lock()
@@ -189,7 +211,7 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
     folder.mkdir(exist_ok=True)
     for name in ("serial.log", "hmp.sock", "gdb.sock"):
         (folder / name).unlink(missing_ok=True)
-    vm = TerminalVM(folder)
+    vm = JdkVM(folder)
     assert accel in ("tcg", "kvm")
     command = [qemu, "-accel", "tcg,thread=" + tcg_thread if accel == "tcg" else "kvm",
                "-machine", "q35", "-cpu", "max" if accel == "tcg" else "host", "-m", "2048", "-smp", str(cpus),

@@ -39,6 +39,18 @@ class JavaServiceTests(unittest.TestCase):
             with self.subTest(log=broken), self.assertRaises(AssertionError):
                 java_service.compiled_methods("<hotspot_log>" + broken + "</hotspot_log>")
 
+    def test_timeout_peer_sends_no_response_and_observes_cancellation(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-java-cancel-") as folder:
+            with java_service.Fixture(folder, "cancel-token") as fixture:
+                with socket.create_connection(("127.0.0.1", fixture.ports["http"]), 3) as peer:
+                    peer.sendall(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nX-Probe: cancel-token\r\n\r\n")
+                    peer.settimeout(.15)
+                    with self.assertRaises(socket.timeout):
+                        peer.recv(1)
+                self.assertTrue(fixture.http_timeout_cancelled.wait(3))
+                self.assertIn({"protocol": "http_timeout", "token_valid": True, "client_cancelled": True},
+                              fixture.records)
+
     def test_fixtures_provide_real_dns_tcp_and_authenticated_https(self):
         with tempfile.TemporaryDirectory(prefix="xj380-java-peers-") as folder:
             with java_service.Fixture(folder, "fixture-token") as fixture:

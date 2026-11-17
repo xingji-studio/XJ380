@@ -66,16 +66,22 @@ def prepare(stage, work, token, proxy):
     (home / "maven-settings.xml").write_text(settings(proxy))
     (home / "SecureRandomProbe.java").write_bytes((jdk.ROOT / "tests/SecureRandomProbe.java").read_bytes())
     (home / "JavaMkdirProbe.java").write_bytes((jdk.ROOT / "tests/JavaMkdirProbe.java").read_bytes())
+    (home / "JavaClockProbe.java").write_bytes((jdk.ROOT / "tests/JavaClockProbe.java").read_bytes())
     command = ["/usr/bin/jdk17-maven-regression", "/users/runtimeprobe/maven-out", token,
                "/users/runtimeprobe/maven-settings.xml"]
     script = rf"""if [ ! -f /users/runtimeprobe/.jdk-started ]; then
   : > /users/runtimeprobe/.jdk-started
   export PATH=/usr/bin:/bin
   unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS CLASSPATH MAVEN_OPTS MAVEN_ARGS
+  java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/JavaClockProbe.java > /users/runtimeprobe/clock.txt 2>&1
+  clock_status=$?
+  printf '%s\n' "$clock_status" > /users/runtimeprobe/clock.status
   java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/SecureRandomProbe.java > /users/runtimeprobe/entropy.txt 2>&1
   entropy_status=$?
   printf '%s\n' "$entropy_status" > /users/runtimeprobe/entropy.status
-  if [ "$entropy_status" -eq 0 ]; then
+  if [ "$clock_status" -ne 0 ]; then
+    printf '%s\n' "$clock_status" > /users/runtimeprobe/maven.status
+  elif [ "$entropy_status" -eq 0 ]; then
     java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/JavaMkdirProbe.java /users/runtimeprobe/mkdir-data > /users/runtimeprobe/mkdir.txt 2>&1
     mkdir_status=$?
     printf '%s\n' "$mkdir_status" > /users/runtimeprobe/mkdir.status
@@ -109,6 +115,7 @@ def inspect_tests(directory):
     tests = suite.findall("testcase")
     assert len(tests) == 9 and {test.get("name") for test in tests} == TESTS
     assert all(test.get("classname") == "xj380.ledger.LedgerTest" and not list(test) for test in tests)
+    assert all(float(element.get("time", "-1")) >= 0 for element in [suite, *tests]), "negative/missing JUnit time"
     return sorted(TESTS)
 
 
@@ -120,6 +127,8 @@ def check_build_output(text):
 def inspect(evidence, token):
     home = evidence / "runtimeprobe"
     work = home / "maven-out"
+    assert (home / "clock.status").read_text().strip() == "0", "Java wall clock moved backwards"
+    assert (home / "clock.txt").read_text().strip() == "JAVA_CLOCK_PASS threads=4"
     assert (home / "entropy.status").read_text().strip() == "0", "JDK OS random provider failed"
     assert (home / "entropy.txt").read_text().strip() == "NATIVE_PRNG_PASS"
     assert (home / "mkdir.status").read_text().strip() == "0", "Java concurrent mkdir preflight failed"
@@ -199,6 +208,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
+    parser.add_argument("--tcg-thread", choices=("multi", "single"), default="multi")
     parser.add_argument("--proxy-url")
     parser.add_argument("--gui-regression", action="store_true")
     args = parser.parse_args()
@@ -208,7 +218,7 @@ def main():
     token = uuid.uuid4().hex
     stage, image = evidence / "stage", evidence / "maven.img"
     result = {"status": "FAIL", "cpus": args.cpus, "token": token, "proxy_url": args.proxy_url,
-              "default_jit": True, "tls_verification": True, "accel": args.accel, "gui_regression": args.gui_regression,
+              "default_jit": True, "tls_verification": True, "accel": args.accel, "tcg_thread": args.tcg_thread if args.accel == "tcg" else None, "gui_regression": args.gui_regression,
               "qemu_version": subprocess.check_output([args.qemu, "--version"], text=True).splitlines()[0]}
     replies = []
     try:
@@ -278,7 +288,7 @@ def main():
                    f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:18080", "-device", "e1000,netdev=net0"]
         try:
             jdk.boot(image, evidence / "boot", token, args.cpus, args.timeout, False,
-                     qemu=args.qemu, network_args=network, service_probe=probe, accel=args.accel)
+                     qemu=args.qemu, network_args=network, service_probe=probe, accel=args.accel, tcg_thread=args.tcg_thread)
         finally:
             root = evidence / "root.img"
             jdk.partition(image, root)

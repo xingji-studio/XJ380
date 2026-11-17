@@ -226,14 +226,18 @@ class StockVM:
         if not relative or self.pointer is None:
             for _ in range(32):
                 self.monitor("mouse_move -100 -100")
-                time.sleep(.01)
+                time.sleep(getattr(self, "mouse_event_pause", .01))
+            # HMP acknowledgement precedes PS/2 consumption. Let the reset
+            # reports drain before sending motion in the opposite direction.
+            time.sleep(getattr(self, "mouse_settle_pause", 0))
             self.pointer = (0, 0)
         dx, dy = x - self.pointer[0], y - self.pointer[1]
         while dx or dy:
             ax, ay = max(-32, min(32, dx)), max(-32, min(32, dy))
             self.monitor(f"mouse_move {ax} {ay}")
             dx, dy = dx - ax, dy - ay
-            time.sleep(.02)
+            time.sleep(getattr(self, "mouse_event_pause", .02))
+        time.sleep(getattr(self, "mouse_settle_pause", 0))
         for _ in range(2 if double else 1):
             self.monitor("mouse_button 1")
             time.sleep(.06)

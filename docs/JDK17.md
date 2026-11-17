@@ -181,6 +181,13 @@ Linux `mkdir` / `mkdirat` 只创建最终一层，缺失父目录返回 `ENOENT`
 `tests/run_java_mkdir_qemu.py` 用原版 JDK 验证缺失父目录及四线程 80 条共享父路径创建；
 主机交错回归同时检查隐藏节点、同名等待、其他路径继续前进和失败回滚。
 
+POSIX 实时时钟从一次 CMOS UTC 采样建立纪元，之后用 HPET 的连续增量推进；
+原生桌面的时区显示偏移不改变时间戳。原先直接拼接 CMOS 秒与 HPET 的亚秒余数，
+会使 `System.currentTimeMillis()` 周期性倒退，JUnit 也可能记录负耗时。
+`JavaClockProbe` 在四个线程内检查两个 Java 时钟，Maven 验收同时拒绝负的 JUnit 耗时。
+`tests/run_java_pipe_qemu.py` 另外覆盖三轮 ProcessBuilder 双向握手、stderr、EOF、
+跨越管道缓冲区大小的数据和小块文件写入。
+
 资源基线在一次子进程和文件 I/O 预热后建立：原版 JDK 的 NIO 会延迟创建共享 `preCloseFD`。
 主机 Linux 的同包对照也复现了这次初始化；每轮 FD 仍要求不增长，没有放宽回收阈值。
 

@@ -8,7 +8,6 @@ import ssl
 import struct
 import subprocess
 import threading
-import time
 import xml.etree.ElementTree as ET
 
 from jdk_regression import inspect_jar
@@ -83,6 +82,7 @@ class Fixture:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.records, self.servers, self.threads = [], [], []
         self.lock = threading.Lock()
+        self.http_timeout_cancelled = threading.Event()
 
     def record(self, value):
         with self.lock:
@@ -131,8 +131,24 @@ class Fixture:
                                 "token_valid": valid, "bytes": len(body),
                                 "sha256": hashlib.sha256(body).hexdigest()})
                 status = 200 if valid else 403
-                if self.path == "/slow":
-                    time.sleep(1.2)
+                if self.path == "/slow" and valid:
+                    # No response races the guest deadline. The original JDK
+                    # must cancel this request; a bounded peer wait prevents a
+                    # broken timeout from leaving a fixture thread alive.
+                    self.close_connection = True
+                    self.connection.settimeout(60)
+                    cancelled = False
+                    try:
+                        cancelled = self.connection.recv(1) == b""
+                    except ConnectionResetError:
+                        cancelled = True
+                    except socket.timeout:
+                        pass
+                    fixture.record({"protocol": "http_timeout", "token_valid": valid,
+                                    "client_cancelled": cancelled})
+                    if cancelled:
+                        fixture.http_timeout_cancelled.set()
+                    return
                 if self.path == "/redirect":
                     self.send_response(302)
                     self.send_header("Location", "/ok")
@@ -223,6 +239,8 @@ class Fixture:
         expected = bytes((index * 17 + 3) & 255 for index in range(131071))
         assert any(item["path"] == "/echo" and item["bytes"] == len(expected)
                    and item["sha256"] == hashlib.sha256(expected).hexdigest() for item in http)
+        cancelled = [item for item in self.records if item["protocol"] == "http_timeout"]
+        assert len(cancelled) == 1 and cancelled[0]["client_cancelled"], "HTTP timeout did not cancel its connection"
         secure = [item for item in self.records if item["protocol"] == "https"]
         assert len(secure) == 1 and secure[0]["path"] == "/tls", "invalid TLS request reached application"
         return self.records
