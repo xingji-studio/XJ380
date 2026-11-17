@@ -175,6 +175,9 @@ java17 -jar target/ledger-service-1.0.0.jar 18080 ./data local-demo
 小写入成本会使完整属性表超过其默认退出确认期限。未放大退出超时，也未关闭 fork 测试。
 检查父 JVM 的 FD、线程回收、每轮已安装的 JIT
 机器码和服务运行期间的桌面操作。
+资源基线在一次子进程和文件 I/O 预热后建立：原版 JDK 的 NIO 会延迟创建共享 `preCloseFD`。
+主机 Linux 的同包对照也复现了这次初始化；每轮 FD 仍要求不增长，没有放宽回收阈值。
+
 
 ```sh
 python3 tests/run_maven_qemu.py --artifact-dir out/jdk17/maven-4cpu \

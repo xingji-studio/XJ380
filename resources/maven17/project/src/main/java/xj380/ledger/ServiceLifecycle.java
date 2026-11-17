@@ -29,6 +29,12 @@ public final class ServiceLifecycle {
         Process warm = new ProcessBuilder("/usr/bin/bash", "-c", "exit 0").start();
         if (warm.waitFor() != 0) throw new AssertionError("process reaper warmup failed");
         close(warm);
+        // FileDispatcherImpl lazily retains a shared preCloseFD. Exercise the
+        // same file operations before measuring steady-state process cleanup.
+        Path warmFile = Files.writeString(work.resolve("nio-warmup.txt"), "warmup");
+        Path warmCopy = work.resolve("nio-warmup-copy.txt");
+        try { Files.copy(warmFile, warmCopy); }
+        finally { Files.deleteIfExists(warmFile); Files.deleteIfExists(warmCopy); }
         int before = descriptors();
         int threads = ManagementFactory.getThreadMXBean().getThreadCount();
         for (int cycle = 1; cycle <= cycles; cycle++) {
