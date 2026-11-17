@@ -4,8 +4,8 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import mmap
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -25,6 +25,7 @@ import fd_offsets
 sys.path.insert(0, str(ROOT))
 from tools import jdk_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
+from guest_ext4 import GuestExt4
 
 
 class JdkVM(TerminalVM):
@@ -221,8 +222,7 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
                "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
                "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
     (folder / "command.json").write_text(json.dumps(command, indent=2) + "\n")
-    with image.open("rb") as backing, mmap.mmap(backing.fileno(), 0, access=mmap.ACCESS_READ) as disk, \
-            (folder / "qemu.log").open("wb") as output:
+    with GuestExt4(image) as disk, (folder / "qemu.log").open("wb") as output:
         vm.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                       cwd=ROOT, env={**os.environ, "TMPDIR": str(folder)})
         try:
@@ -282,13 +282,14 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
                 if time.monotonic() >= next_permission:
                     vm.approve_permission()
                     next_permission = time.monotonic() + 2
-                # Avoid scanning the entire image at GUI polling frequency.
+                # Read only the current completion file, leaving the large
+                # JDK/repository pages out of the host observer's working set.
                 if time.monotonic() < next_disk_scan:
                     return False
                 next_disk_scan = time.monotonic() + 3
                 # The exact completion token does not occur in a staged file:
                 # Bash assembles it from separate printf arguments at runtime.
-                return disk.find(f"JDK_DONE {run_id}\n".encode()) >= 0
+                return disk.contains("/users/runtimeprobe/done.txt", f"JDK_DONE {run_id}\n".encode())
             vm.wait(complete, timeout, "jdk-complete")
             vm.screenshot("jdk-complete")
             if gui_regression:
@@ -314,8 +315,11 @@ def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qe
                         diagnostic = ""
                         for cpu in range(cpus):
                             diagnostic += vm.monitor("cpu " + str(cpu))
-                            diagnostic += vm.monitor("info registers")
-                            diagnostic += vm.monitor("x/80gx $rsp")
+                            registers = vm.monitor("info registers")
+                            diagnostic += registers
+                            stack = re.search(r"\bRSP=([0-9a-fA-F]+)", registers)
+                            if stack:
+                                diagnostic += vm.monitor("x/80gx 0x" + stack.group(1))
                         (folder / "failure-stacks.log").write_text(diagnostic)
                     finally:
                         vm.monitor("cpu 0")

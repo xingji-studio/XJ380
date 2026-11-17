@@ -20,6 +20,7 @@ struct Task
     int task_level = 0;
     size_t cpu_id = 0;
     Process *parent_group = &process;
+    bool kernel_exit_pending = false;
 };
 using tcb_t = Task *;
 struct spin_t { std::mutex mutex; };
@@ -49,7 +50,7 @@ static size_t get_cpu_num() { return 2; }
 static PROCESSOR_INFO *get_cpu(size_t index) { return index < 2 ? &cpus[index] : nullptr; }
 static PROCESSOR_INFO *get_current_cpu() { return &cpus[role == TargetCPU ? 0 : 1]; }
 static bool scheduler_is_enabled() { return true; }
-static bool signals_pending_quick(tcb_t) { return false; }
+static bool signals_pending_quick(tcb_t task) { return task->kernel_exit_pending; }
 static tcb_t get_current_task() { return current; }
 static uint64_t nanoTime() { assert(!queue_lock_depth); return clock_ns; }
 static void scheduler_yield();
@@ -178,6 +179,21 @@ static void reset(Scenario next)
 
 int main()
 {
+    // Cancellation must release an indefinite protected wait without marking
+    // its owner dead before the syscall boundary can release its resources.
+    reset(NormalSleep);
+    target.status = WAIT;
+    target.wakeup_time = ~0ULL;
+    spin_lock(&queues[0].lock);
+    assert(!wake_sleeping_task(&target, clock_ns, 0));
+    target.kernel_exit_pending = true;
+    assert(wake_sleeping_task(&target, clock_ns, 0));
+    spin_unlock(&queues[0].lock);
+    assert(target.status == START && target.wakeup_time == 0);
+    target.status = RUNNING;
+    scheduler_wait_event(&notification, ~0ULL);
+    assert(target.status == RUNNING && target.wakeup_time == 0);
+
     reset(NormalSleep);
     scheduler_sleep_ns(1000000);
     assert(target.status == RUNNING && target.wakeup_time == 0);

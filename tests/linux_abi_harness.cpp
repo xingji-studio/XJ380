@@ -51,6 +51,7 @@ struct thread_control_block
     int sas_ss_flags = SS_DISABLE;
     std::mutex sleep_lock;
     std::condition_variable ready;
+    bool kernel_exit_pending = false;
 };
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }

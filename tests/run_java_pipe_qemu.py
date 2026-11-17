@@ -18,6 +18,7 @@ def prepare(stage, work, token):
     source = jdk.ROOT / "tests/JavaPipeProbe.java"
     shutil.copy2(source, home / source.name)
     shutil.copy2(jdk.ROOT / "tests/JavaClockProbe.java", home / "JavaClockProbe.java")
+    shutil.copy2(jdk.ROOT / "tests/JavaExitProbe.java", home / "JavaExitProbe.java")
     script = rf"""if [ ! -f /users/runtimeprobe/.jdk-started ]; then
   : > /users/runtimeprobe/.jdk-started
   export PATH=/usr/bin:/bin
@@ -25,10 +26,12 @@ def prepare(stage, work, token):
   java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/JavaClockProbe.java > /users/runtimeprobe/clock.txt 2>&1
   printf '%s\n' $? > /users/runtimeprobe/clock.status
   mkdir /users/runtimeprobe/pipe-classes
-  javac17 -d /users/runtimeprobe/pipe-classes /users/runtimeprobe/JavaPipeProbe.java > /users/runtimeprobe/javac.txt 2>&1
+  javac17 -d /users/runtimeprobe/pipe-classes /users/runtimeprobe/JavaPipeProbe.java /users/runtimeprobe/JavaExitProbe.java > /users/runtimeprobe/javac.txt 2>&1
   compile_status=$?
   printf '%s\n' "$compile_status" > /users/runtimeprobe/javac.status
   if [ "$compile_status" -eq 0 ]; then
+    java17 -Djava.security.egd=file:/dev/urandom -cp /users/runtimeprobe/pipe-classes JavaExitProbe /users/runtimeprobe/exit-data > /users/runtimeprobe/exit.txt 2>&1
+    printf '%s\n' $? > /users/runtimeprobe/exit.status
     java17 -Djava.security.egd=file:/dev/urandom -cp /users/runtimeprobe/pipe-classes JavaPipeProbe /users/runtimeprobe/pipe-data > /users/runtimeprobe/probe.txt 2>&1
     printf '%s\n' $? > /users/runtimeprobe/probe.status
   fi
@@ -39,7 +42,8 @@ fi
     (work / "guest-script.sh").write_text(script)
     return {"kernel_sha256": jdk.jdk_runtime.digest(stage / "system/kernel.krl"),
             "source_sha256": jdk.jdk_runtime.digest(source),
-            "clock_source_sha256": jdk.jdk_runtime.digest(home / "JavaClockProbe.java")}
+            "clock_source_sha256": jdk.jdk_runtime.digest(home / "JavaClockProbe.java"),
+            "exit_source_sha256": jdk.jdk_runtime.digest(home / "JavaExitProbe.java")}
 
 
 def main():
@@ -76,6 +80,10 @@ def main():
         result["clock_output"] = (home / "clock.txt").read_text()
         result["clock_exit"] = (home / "clock.status").read_text().strip()
         assert (home / "javac.status").read_text().strip() == "0", (home / "javac.txt").read_text()
+        result["exit_output"] = (home / "exit.txt").read_text()
+        assert (home / "exit.status").read_text().strip() == "0", result["exit_output"]
+        assert result["exit_output"].count("EXIT_PASS round=") == 4
+        assert result["exit_output"].splitlines()[-1] == "JAVA_EXIT_PASS"
         result["output"] = (home / "probe.txt").read_text()
         assert (home / "probe.status").read_text().strip() == "0", result["output"]
         assert result["output"].splitlines()[-1] == "JAVA_PIPE_PASS"

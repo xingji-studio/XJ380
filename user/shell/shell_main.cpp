@@ -190,6 +190,9 @@ static int shell_main_impl(int argc, char *argv[], char *envp[])
     reset_terminal_cursor_blink();
     show_terminal_cursor(true);
     xapi_RefreshWindow(handle);
+    // Window creation precedes callback/input initialization. Let automation
+    // wait for the displayed prompt before sending real keyboard commands.
+    xapi_OutputSerial((char *)"shell: input ready\n");
     while (1)
     {
         shell_process_messages();

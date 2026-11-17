@@ -20,6 +20,7 @@ struct thread_control_block
     const char *name;
     struct { uint64_t rip; } context0;
     fpu_context_t fpu_context;
+    bool kernel_exit_pending;
 };
 using tcb_t = thread_control_block *;
 struct spin_t { bool held; };

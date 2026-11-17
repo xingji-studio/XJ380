@@ -117,15 +117,18 @@ def main():
                     if time.monotonic() < next_scan:
                         return False
                     next_scan = time.monotonic() + 3
-                    return disk.find(ready) >= 0 or disk.find(done) >= 0
+                    return (disk.contains("/users/runtimeprobe/service-out/data/http-server.log", ready) or
+                            disk.contains("/users/runtimeprobe/done.txt", done))
                 vm.wait(started, args.timeout, "java-network-processes-and-http-start")
-                assert disk.find(ready) >= 0, "guest failed before Java HTTP service start"
+                assert disk.contains("/users/runtimeprobe/service-out/data/http-server.log", ready), \
+                    "guest failed before Java HTTP service start"
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
                     replies.extend(workers.map(lambda i: response(port, token, "/probe/" + str(i)), range(8)))
                 if args.gui_regression:
+                    shells = vm.serial().count("shell: input ready")
                     vm.click(363, 10)
-                    vm.wait(lambda: "Process Name: shell" in vm.serial(), 60, "native-terminal-with-java")
-                    time.sleep(2)
+                    vm.wait(lambda: "Process Name: shell" in vm.serial() and
+                            vm.serial().count("shell: input ready") > shells, 60, "native-terminal-with-java")
                     vm.line("/apps/busyterm/busyterm.elf")
                     vm.wait_shell("busyterm: bash ready", 2, False)
                     vm.screenshot("second-terminal-with-java-active")

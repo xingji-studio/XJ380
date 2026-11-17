@@ -235,6 +235,7 @@ def main():
             for cycle in range(1, 4):
                 nonce = token + "-c" + str(cycle)
                 marker = ("MAVEN_SERVICE_READY " + nonce + "\n").encode()
+                marker_file = "/users/runtimeprobe/maven-out/cycle-" + str(cycle) + "/server.txt"
                 done = ("JDK_DONE " + token + "\n").encode()
                 next_scan = 0.0
                 def ready():
@@ -243,12 +244,11 @@ def main():
                     assert "WSOD HALTED" not in vm.serial(), "Maven guest kernel WSOD"
                     if time.monotonic() < next_scan:
                         return False
-                    # Scanning a multi-GiB image at GUI polling frequency can
-                    # consume host memory bandwidth and perturb guest I/O.
                     next_scan = time.monotonic() + 3
-                    return disk.find(marker) >= 0 or disk.find(done) >= 0
+                    return (disk.contains(marker_file, marker) or
+                            disk.contains("/users/runtimeprobe/done.txt", done))
                 vm.wait(ready, args.timeout, "maven-build-and-cycle-" + str(cycle))
-                assert disk.find(marker) >= 0, "guest failed before Maven service cycle " + str(cycle)
+                assert disk.contains(marker_file, marker), "guest failed before Maven service cycle " + str(cycle)
                 health = request(port, nonce, "/health")
                 assert (health["token"] == nonce and "mixed" in health["vm"] and health["version"] == "17.0.21"
                         and health["gson"] == "com.google.gson.Gson")
@@ -267,9 +267,10 @@ def main():
                 after = request(port, nonce, "/entries")
                 assert len(after["entries"]) == cycle * 24 and after["total"] == cycle * 300
                 if args.gui_regression and cycle == 2:
+                    shells = vm.serial().count("shell: input ready")
                     vm.click(363, 10)
-                    vm.wait(lambda: "Process Name: shell" in vm.serial(), 60, "native-terminal-with-maven-service")
-                    time.sleep(2)
+                    vm.wait(lambda: "Process Name: shell" in vm.serial() and
+                            vm.serial().count("shell: input ready") > shells, 60, "native-terminal-with-maven-service")
                     vm.line("/apps/busyterm/busyterm.elf")
                     vm.wait_shell("busyterm: bash ready", 2, False)
                     vm.screenshot("second-terminal-with-maven-service")

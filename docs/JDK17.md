@@ -187,6 +187,9 @@ POSIX 实时时钟从一次 CMOS UTC 采样建立纪元，之后用 HPET 的连�
 `JavaClockProbe` 在四个线程内检查两个 Java 时钟，Maven 验收同时拒绝负的 JUnit 耗时。
 `tests/run_java_pipe_qemu.py` 另外覆盖三轮 ProcessBuilder 双向握手、stderr、EOF、
 跨越管道缓冲区大小的数据和小块文件写入。
+同一回归还连续启动四个带十二条活跃 park 线程的子 JVM，检查 `System.exit`、
+父进程 `waitFor` 和输出 EOF 均能完成。Futex 等待在任务终止时先移除等待节点，
+再交出终止栈；syscall 等待期间允许定时器中断，避免阻塞退出进程的描述符回收。
 
 资源基线在一次子进程和文件 I/O 预热后建立：原版 JDK 的 NIO 会延迟创建共享 `preCloseFD`。
 主机 Linux 的同包对照也复现了这次初始化；每轮 FD 仍要求不增长，没有放宽回收阈值。
