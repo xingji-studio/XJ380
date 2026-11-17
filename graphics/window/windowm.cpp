@@ -913,6 +913,8 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         ms_dec.left_release_pending = false;
     }
     if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
+    if (ms_dec.right_press_window == windowls) ms_dec.right_press_window = NULL;
+    if (ms_dec.middle_press_window == windowls) ms_dec.middle_press_window = NULL;
     show_desktop_remove_window(windowls);
 
     alt_tab_forget_window(windowls);

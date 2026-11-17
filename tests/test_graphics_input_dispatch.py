@@ -182,6 +182,15 @@ int main()
     assert(delivered.size() == 2 && delivered[0].sheet == 10 && delivered[1].sheet == 20);
     assert(trace.front() == "key:99:10"); // A later click cannot overtake an earlier key.
 
+    // Desktop is a real focus sheet. Keys after its click must not reach the
+    // formerly active editor, including a queued click back into an app.
+    constexpr uint64_t desktop = 40;
+    reset(10);
+    click(desktop, 10); key('x', 10); click(20, 10); key('y', 10);
+    graphics_dispatch_input();
+    assert(delivered.size() == 2 && delivered[0].sheet == desktop && delivered[1].sheet == 20);
+    assert(delivered[0].value == 'x' && delivered[1].value == 'y');
+
     reset(10);
     click(20, 10); graphics_dispatch_input();
     key('e', 10); focus(30); // An unrelated activation is not the earlier pointer transition.

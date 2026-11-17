@@ -764,7 +764,7 @@ static WINDOWLS *find_resize_window_at(int x, int y, uint8_t *edges_out)
                 return NULL;
             }
         }
-        else if (front_p->type != FixedSheetType && sheet_pixel_visible_at(front_p, x, y))
+        else if (sheet_pixel_visible_at(front_p, x, y))
         {
             return NULL;
         }
@@ -861,10 +861,40 @@ static bool g_desktop_hovered = false;
 static int  g_desktop_press_x = 0;
 static int  g_desktop_press_y = 0;
 
+enum class MouseHitKind
+{
+    None,
+    Window,
+    Desktop,
+    Overlay,
+};
+
+struct MouseHit
+{
+    MouseHitKind kind;
+    SHEET       *sheet;
+    WINDOWLS    *window;
+};
+
+static MouseHit mouse_hit_test(int x, int y)
+{
+    if (sht_img == NULL || xwmii == NULL) return {MouseHitKind::None, NULL, NULL};
+    SHEET *sheet = hit_test_sheet(sht_img, x, y);
+    if (sheet == NULL) return {MouseHitKind::None, NULL, NULL};
+    WINDOWLS *window = sht_found_win(xwmii, sht_img, sheet);
+    if (sheet == desktop_ct_sheet && window != NULL && window->type == XWIN_DESKTOP &&
+        !have_full_screen_app && y >= 24 && y < (int)sht_img->scry - 87)
+        return {MouseHitKind::Desktop, sheet, window};
+    if (window != NULL && window->type != XWIN_DESKTOP && window->type != XWIN_DOCK &&
+        (sheet->type == MovableSheetType || sheet->type == NoEdgeWindowSheetType ||
+         sheet->type == TopWindowSheetType))
+        return {MouseHitKind::Window, sheet, window};
+    return {MouseHitKind::Overlay, sheet, NULL};
+}
+
 static bool desktop_mouse_area_at(int x, int y)
 {
-    if (have_full_screen_app || y < 24 || y >= (int)sht_img->scry - 87) return false;
-    return found_sheetmb(sht_img, x, y) == NULL;
+    return mouse_hit_test(x, y).kind == MouseHitKind::Desktop;
 }
 
 static void send_desktop_pointer_move(int x, int y)
@@ -1018,50 +1048,59 @@ static bool begin_window_resize_drag(WINDOWLS *window, uint8_t edges)
 
 static bool activate_window_at(int x, int y)
 {
-    if (sht_img == NULL || xwmii == NULL) return false;
-
-    SHEET *hit_sheet = found_sheetmb(sht_img, (uint32_t)x, (uint32_t)y);
-    if (hit_sheet == NULL) return false;
-
-    SHEET *active_sheet = get_sheet(sht_img, hit_sheet);
+    MouseHit hit = mouse_hit_test(x, y);
+    if (hit.kind != MouseHitKind::Window && hit.kind != MouseHitKind::Desktop) return false;
+    SHEET *active_sheet = hit.sheet;
     if (!sheet_contains(sht_img, active_sheet)) return false;
 
-    WINDOWLSP window = sht_found_win(xwmii, sht_img, active_sheet);
-    if (window == NULL) return false;
-
     ms_dec.sht_now = active_sheet;
+    if (hit.kind == MouseHitKind::Desktop)
+    {
+        // Focus and stacking are independent: the desktop stays behind apps.
+        focus_window_dock(NULL);
+        return true;
+    }
     if (!have_full_screen_app)
     {
         lift_sheet(sht_img, active_sheet);
         if (!sheet_contains(sht_img, active_sheet)) return false;
     }
 
-    focus_window_dock(window);
+    focus_window_dock(hit.window);
     refresh_part_sheet_deferred_or_now(sht_img, active_sheet->bx, active_sheet->by,
                                        active_sheet->bx + active_sheet->width,
                                        active_sheet->by + active_sheet->height);
     return true;
 }
 
-static void process_left_button_down(int x, int y)
+static bool process_left_button_down(int x, int y)
 {
-    if (!ms_dec.left)
+    bool activated = false;
+    // The dock menu consumes its outside dismissal on release as well. Keep
+    // that whole gesture out of background focus, resize and client handlers.
+    if (!ms_dec.left && !g_dock_window_menu_open)
     {
         WINDOWLS *launcher_window = find_window_by_exe_path(xwmii, "/apps/system/launcher/launcher.elf");
         if (launcher_window != NULL && launcher_window->w_sheet != NULL &&
             !is_point_in_window(launcher_window, x, y))
         {
             close_window_and_task(xwmii, sht_img, launcher_window);
-            ms_dec.sht_now = NULL;
         }
-        if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
+        // Resize hotzones extend beyond opaque window pixels. Resolve them
+        // before choosing the desktop so one press has one final focus target.
+        uint8_t resize_edges = 0;
+        WINDOWLS *resize_window = find_resize_window_at(x, y, &resize_edges);
+        activated = resize_window != NULL && begin_window_resize_drag(resize_window, resize_edges);
+        if (!activated) activated = activate_window_at(x, y);
     }
     ms_dec.left = true;
+    return activated;
 }
 
 static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, int y)
 {
-    if (window == NULL || window->w_sheet == NULL) return false;
+    if (window == NULL || window->w_sheet == NULL || window->type == XWIN_DESKTOP || window->type == XWIN_DOCK)
+        return false;
     if (x < window->w_sheet->bx + 12 || y < window->w_sheet->by + 27 ||
         x > window->w_sheet->bx + window->w_sheet->width - 12 ||
         y > window->w_sheet->by + window->w_sheet->height - 20)
@@ -1081,20 +1120,23 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
 
 static void process_left_button_press(int x, int y)
 {
-    process_left_button_down(x, y);
-    graphics_clipboard_pointer(0, x, y);
+    bool activated = process_left_button_down(x, y);
     ms_dec.left_press_window = NULL;
+    WINDOWLSP current_window = activated ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+    ms_dec.left_release_window = current_window;
 
-    g_desktop_left_pressed = desktop_mouse_area_at(x, y);
+    g_desktop_left_pressed = current_window != NULL && current_window->type == XWIN_DESKTOP;
     g_desktop_left_dragged = false;
     if (g_desktop_left_pressed)
     {
         g_desktop_press_x = x;
         g_desktop_press_y = y;
         send_desktop_mouse_message(MSG_LBUTTON_PRESS, x, y);
+        return;
     }
 
-    WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+    if (ms_dec.win_resize_lock || current_window == NULL) return;
+    graphics_clipboard_pointer(0, x, y);
     if (current_window != NULL && current_window->w_sheet != NULL)
     {
         if (send_window_mouse_message(current_window, MSG_LBUTTON_PRESS, x, y))
@@ -1106,39 +1148,38 @@ static void process_left_button_press(int x, int y)
         window_lifetime_unlock();
     }
 
-    // Only a fresh press may start resizing; a held drag crossing a border must not capture it.
-    uint8_t resize_edges = 0;
-    WINDOWLS *resize_window = find_resize_window_at(x, y, &resize_edges);
-    if (resize_window != NULL) begin_window_resize_drag(resize_window, resize_edges);
 }
 
 static void process_right_button_press(int x, int y)
 {
     if (graphics_ime_hit(x, y)) return;
-    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
-    ms_dec.right = true;
+    ms_dec.right = activate_window_at(x, y);
+    ms_dec.right_press_window = ms_dec.right ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+    if (!ms_dec.right) return;
 
-    if (desktop_mouse_area_at(x, y))
+    if (ms_dec.right_press_window != NULL && ms_dec.right_press_window->type == XWIN_DESKTOP)
     {
         send_desktop_mouse_message(MSG_RBUTTON_PRESS, x, y);
         return;
     }
 
-    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_RBUTTON_PRESS, x, y);
+    send_window_mouse_message(ms_dec.right_press_window, MSG_RBUTTON_PRESS, x, y);
 }
 
 static void process_middle_button_press(int x, int y)
 {
-    if (!activate_window_at(x, y)) ms_dec.sht_now = NULL;
-    ms_dec.center = true;
-    g_desktop_middle_pressed = desktop_mouse_area_at(x, y);
+    ms_dec.center = activate_window_at(x, y);
+    ms_dec.middle_press_window = ms_dec.center ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+    g_desktop_middle_pressed = ms_dec.middle_press_window != NULL &&
+                              ms_dec.middle_press_window->type == XWIN_DESKTOP;
+    if (!ms_dec.center) return;
     if (g_desktop_middle_pressed)
     {
         send_desktop_mouse_message(MSG_MBUTTON_PRESS, x, y);
         return;
     }
 
-    send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON_PRESS, x, y);
+    send_window_mouse_message(ms_dec.middle_press_window, MSG_MBUTTON_PRESS, x, y);
 }
 
 static void process_window_resize_drag()
@@ -1335,8 +1376,10 @@ void process_mouse_button()
             ms_dec.double_click = false;
         }
 
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (!window_release_consumed && !was_resizing && current_window != NULL)
+        WINDOWLSP current_window = ms_dec.left_release_window;
+        if (current_window != NULL && !window_contains(xwmii, current_window)) current_window = NULL;
+        if (!window_release_consumed && !was_resizing && current_window != NULL &&
+            current_window->type != XWIN_DESKTOP && mouse_hit_test(tbx, tby).window == current_window)
         {
             if (!window_drag_suppressed && ms_dec.double_click && window_titlebar_hit(current_window, tbx, tby))
             {
@@ -1432,8 +1475,8 @@ void process_mouse_button()
         {
             hide_snap_preview();
         }
-        ms_dec.sht_now              = (window_drag_suppressed && current_window != NULL) ?
-                                      current_window->w_sheet : found_sheetmb(sht_img, mouse_x, mouse_y);
+        // Release follows the press owner. It never replaces keyboard focus
+        // with a hover hit, including releases on the desktop or shell chrome.
         ms_dec.left_release_window  = (was_resizing || window_release_consumed) ? NULL : current_window;
         ms_dec.left_release_pending = !was_resizing && !window_release_consumed;
 
@@ -1454,9 +1497,19 @@ void process_mouse_button()
     if ((pending_down & 0x02) && !right_down_after_up) { process_right_button_press(tbx, tby); }
     if ((pending_up & 0x02) && ms_dec.right)
     {
-        bool handled_right = false;
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-        if (!handled_right && current_window != NULL)
+        WINDOWLSP current_window = ms_dec.right_press_window;
+        ms_dec.right_press_window = NULL;
+        if (current_window != NULL && window_contains(xwmii, current_window) &&
+            current_window->type == XWIN_DESKTOP)
+        {
+            if (desktop_mouse_area_at(tbx, tby))
+            {
+                close_dock_window_menu();
+                open_desktop_context_menu(tbx, tby);
+            }
+        }
+        else if (current_window != NULL && window_contains(xwmii, current_window) &&
+                 mouse_hit_test(tbx, tby).window == current_window)
         {
             g_desktop_context_menu_open = false;
             if (send_window_mouse_message(current_window, MSG_RBUTTON, tbx, tby))
@@ -1466,12 +1519,6 @@ void process_mouse_button()
                 process_right_button_click_event(current_window, tbx, tby);
             }
         }
-        else if (!handled_right)
-        {
-            close_dock_window_menu();
-            if (!have_full_screen_app) handled_right = open_desktop_context_menu(tbx, tby);
-        }
-
         ms_dec.right = false;
     }
     if (right_down_after_up) { process_right_button_press(tbx, tby); }
@@ -1479,16 +1526,19 @@ void process_mouse_button()
     if ((pending_down & 0x04) && !center_down_after_up) { process_middle_button_press(tbx, tby); }
     if ((pending_up & 0x04) && ms_dec.center)
     {
-        if (g_desktop_middle_pressed)
+        WINDOWLSP current_window = ms_dec.middle_press_window;
+        ms_dec.middle_press_window = NULL;
+        bool live = current_window != NULL && window_contains(xwmii, current_window);
+        if (live && g_desktop_middle_pressed)
         {
             send_desktop_mouse_message(MSG_MBUTTON, tbx, tby);
             g_desktop_middle_pressed = false;
         }
-        else
+        else if (live && mouse_hit_test(tbx, tby).window == current_window)
         {
-            send_window_mouse_message(sht_found_win(xwmii, sht_img, ms_dec.sht_now), MSG_MBUTTON, tbx, tby);
+            send_window_mouse_message(current_window, MSG_MBUTTON, tbx, tby);
         }
-
+        g_desktop_middle_pressed = false;
         ms_dec.center = false;
     }
     if (center_down_after_up) { process_middle_button_press(tbx, tby); }
@@ -1517,7 +1567,8 @@ void process_mouse_button()
     }
 
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
-    if (mouse_moved && current_window != NULL && !ms_dec.win_move_lock && !ms_dec.win_resize_lock)
+    if (mouse_moved && !g_desktop_left_pressed && current_window != NULL && current_window->type != XWIN_DESKTOP &&
+        current_window->type != XWIN_DOCK && !ms_dec.win_move_lock && !ms_dec.win_resize_lock)
     {
         if (tbx < current_window->w_sheet->bx + 12 ||
             tby < current_window->w_sheet->by + 27 ||
@@ -1612,7 +1663,8 @@ void process_mouse_info()
         tbx = click_x;
         tby = click_y;
 
-        WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
+        WINDOWLSP current_window = ms_dec.left_release_window;
+        if (current_window != NULL && !window_contains(xwmii, current_window)) current_window = NULL;
         bool full_screen_click_already_sent = have_full_screen_app && current_window != NULL &&
                                               ms_dec.left_release_window == current_window;
         if (toast_manager_handle_mouse_click(click_x, click_y))
@@ -1691,7 +1743,9 @@ void process_mouse_info()
                              (void *)current_window);
     }
 
-    if (!consumed_left_click && ms_dec.left)
+    if (!consumed_left_click && ms_dec.left && ms_dec.left_release_window != NULL &&
+        window_contains(xwmii, ms_dec.left_release_window) &&
+        ms_dec.left_release_window->type != XWIN_DESKTOP)
     {
         if (ms_dec.win_resize_lock)
         {
@@ -1700,7 +1754,7 @@ void process_mouse_info()
         else if (!ms_dec.win_move_lock)
         {
             SHEET *movable_sheet = found_sheet_movable(sht_img, mouse_x, mouse_y);
-            if (movable_sheet == NULL || have_full_screen_app)
+            if (movable_sheet == NULL || movable_sheet != ms_dec.left_release_window->w_sheet || have_full_screen_app)
             {
                 // 点在了标题栏外
                 ms_dec.win_move_lock = false;
@@ -1741,13 +1795,6 @@ void process_mouse_info()
                     ms_dec.win_move_pending = false;
                     ms_dec.last_win_move_ns = 0;
                 }
-            }
-            SHEET *hover_sheet = found_sheetmb(sht_img, mouse_x, mouse_y);
-            if (hover_sheet != NULL)
-            {
-                SHEET *active_sheet = get_sheet(sht_img, hover_sheet);
-                if (!sheet_contains(sht_img, active_sheet)) return;
-                focus_window_dock(sht_found_win(xwmii, sht_img, active_sheet));
             }
         }
         else
@@ -1925,6 +1972,8 @@ void mouse_apply_input(const GraphicsRawInput &event)
         ms_dec.left = ms_dec.right = ms_dec.center = false;
         ms_dec.left_release_pending = false;
         ms_dec.left_press_window = ms_dec.left_release_window = NULL;
+        ms_dec.right_press_window = ms_dec.middle_press_window = NULL;
+        g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_middle_pressed = false;
         ms_dec.win_move_lock = ms_dec.win_resize_lock = false;
         ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
         ms_dec.scroll = 0;
@@ -2185,6 +2234,7 @@ void mouse_init()
     ms_dec.left_release_pending = false;
     ms_dec.left          = false;
     ms_dec.left_release_window  = NULL;
+    ms_dec.right_press_window = ms_dec.middle_press_window = NULL;
     ms_dec.left_press_window = NULL;
     ms_dec.right         = false;
     ms_dec.center        = false;

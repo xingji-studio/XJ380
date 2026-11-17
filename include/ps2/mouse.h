@@ -63,6 +63,8 @@ typedef struct
     int       scroll;
     // Append-only: retain the offsets of the existing mouse state.
     WINDOWLSP left_press_window;
+    WINDOWLSP right_press_window;
+    WINDOWLSP middle_press_window;
 } mouse_dec;
 
 typedef enum mouse_type {

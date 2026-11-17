@@ -109,6 +109,8 @@ uint32_t  getBY(SHEET_INFO *sht, SHEET *csheet);
 uint32_t  getXsize(SHEET_INFO *sht, SHEET *csheet);
 uint32_t  getYsize(SHEET_INFO *sht, SHEET *csheet);
 SHEET    *found_sheet(SHEET_INFO *sht, uint32_t x, uint32_t y);
+// First visible non-cursor layer, including fixed overlays. Caller pins sheet lifetime.
+SHEET    *hit_test_sheet(SHEET_INFO *sht, int x, int y);
 SHEET    *found_sheetmb(SHEET_INFO *sht, uint32_t x, uint32_t y);
 SHEET    *found_sheet_movable(SHEET_INFO *sht, uint32_t x, uint32_t y);
 void      change_sheet_type(SHEET_INFO *sht, SHEET *csheet, uint32_t new_type);

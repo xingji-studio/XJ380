@@ -18,7 +18,8 @@ PREFIX = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
-enum { XWIN_NORMAL, FixedSheetType, MSG_LBUTTON, MSG_LBUTTON_PRESS, MSG_LBUTTONUP,
+enum { XWIN_NORMAL, XWIN_DESKTOP, XWIN_DOCK, FixedSheetType, MovableSheetType,
+       NoEdgeWindowSheetType, TopWindowSheetType, MSG_LBUTTON, MSG_LBUTTON_PRESS, MSG_LBUTTONUP,
        MSG_RBUTTON, MSG_MBUTTON, MSG_MOVE, MSG_ROLLER, MSG_CRL, MSG_RESIZE,
        XPOWER_REBOOT, XPOWER_SHUTDOWN };
 struct SHEET {
@@ -42,6 +43,7 @@ static WINDOWLS window;
 static SHEET_INFO manager {800, 600, &sheet};
 static SHEET_INFO *sht_img = &manager;
 static SHEET *mouse_ct_sheet_img;
+static SHEET *desktop_ct_sheet;
 static void *xwmii = &manager;
 static mouse_dec ms_dec {};
 static int mouse_x, mouse_y, tbx, tby;
@@ -51,6 +53,7 @@ static uint64_t g_mouse_double_click_speed_ms = 500;
 static bool allow_to_flush = true, have_full_screen_app, logo_menu_is_open, g_cursor_frame_pending;
 static bool g_desktop_left_pressed, g_desktop_left_dragged, g_desktop_middle_pressed;
 static bool g_desktop_context_menu_open;
+static bool g_dock_window_menu_open;
 static int g_desktop_press_x, g_desktop_press_y;
 static const int DOCK_WINDOW_MENU_ITEM_HEIGHT = 24, DOCK_WINDOW_MENU_ITEM_COUNT = 4;
 static bool intercept_press;
@@ -64,6 +67,7 @@ VOID_ADAPTER(window_lifetime_lock) VOID_ADAPTER(window_lifetime_unlock)
 VOID_ADAPTER(hide_snap_preview) VOID_ADAPTER(lift_sheet) VOID_ADAPTER(focus_window_dock)
 VOID_ADAPTER(update_mouse_cursor_shape) VOID_ADAPTER(refresh_part_sheet_deferred_or_now)
 VOID_ADAPTER(refresh_two_rects_deferred_or_now) VOID_ADAPTER(update_hover_resize_cursor)
+VOID_ADAPTER(send_desktop_pointer_move)
 VOID_ADAPTER(graphics_clipboard_pointer) VOID_ADAPTER(graphics_animation_cancel_position)
 VOID_ADAPTER(process_scroll_bar_mouse_down_event) VOID_ADAPTER(process_scroll_bar_mouse_up_event)
 VOID_ADAPTER(process_scroll_bar_drag_event) VOID_ADAPTER(process_scroll_bar_click_event)
@@ -72,7 +76,7 @@ VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(close_window_and_tas
 VOID_ADAPTER(minimize_window) VOID_ADAPTER(toggle_window_maximized) VOID_ADAPTER(snap_window_on_drag_release)
 VOID_ADAPTER(close_dock_window_menu) VOID_ADAPTER(draw_dock_window_menu) VOID_ADAPTER(close_menu)
 VOID_ADAPTER(delete_logo_menu) VOID_ADAPTER(draw_logo_menu) VOID_ADAPTER(do_xapi_PowerAction)
-VOID_ADAPTER(xj380_launch_control_center) VOID_ADAPTER(write_serial_fmt) VOID_ADAPTER(move_mouse)
+VOID_ADAPTER(xj380_launch_control_center) VOID_ADAPTER(try_write_serial_fmt) VOID_ADAPTER(move_mouse)
 VOID_ADAPTER(process_right_button_press) VOID_ADAPTER(process_middle_button_press) VOID_ADAPTER(do_message)
 FALSE_ADAPTER(dropdown_intercepts_input) FALSE_ADAPTER(dropdown_pointer) FALSE_ADAPTER(dropdown_scroll)
 FALSE_ADAPTER(task_dock_pointer) FALSE_ADAPTER(task_dock_scroll) FALSE_ADAPTER(graphics_permissions_mouse)
@@ -102,7 +106,7 @@ static bool sheet_pixel_visible_at(SHEET *s, int x, int y)
     return x >= s->bx && x < s->bx + s->width && y >= s->by && y < s->by + s->height;
 }
 static bool is_point_in_window(WINDOWLS *w, int x, int y) { return sheet_pixel_visible_at(w->w_sheet, x, y); }
-static SHEET *found_sheetmb(SHEET_INFO *, int x, int y)
+static SHEET *hit_test_sheet(SHEET_INFO *, int x, int y)
 {
     return sheet_pixel_visible_at(&sheet, x, y) ? &sheet : nullptr;
 }
@@ -133,7 +137,7 @@ static bool resize_window_sheet_preserving_content(void *, SHEET_INFO *, WINDOWL
 HARNESS = r"""
 static void reset()
 {
-    sheet = {100, 100, 224, 197, 0};
+    sheet = {100, 100, 224, 197, MovableSheetType};
     window = {&sheet, 200, 150, XWIN_NORMAL, true, true, false};
     ms_dec = {};
     g_ps2_mouse_buttons = g_usb_mouse_buttons = 0;
@@ -222,21 +226,23 @@ class WindowResizeInputTests(unittest.TestCase):
         header = (ROOT / "include/ps2/mouse.h").read_text()
         state = re.search(r"typedef struct\s*\{[\s\S]*?\}\s*mouse_dec;", header)[0]
         enums = "\n".join(re.findall(r"enum (?:WindowResizeEdge|MouseCursorShape)\s*\{[\s\S]*?\};", source))
+        hit_types = source[source.index("enum class MouseHitKind"):source.index("static MouseHit mouse_hit_test(")]
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
         functions = [function_source(source, signature) for signature in (
             "static void mouse_update_button_source(", "static bool apply_pending_window_resize(",
             "static uint8_t get_window_resize_edges(", "static WINDOWLS *find_resize_window_at(",
-            "static bool desktop_mouse_area_at(", "static bool begin_window_resize_drag(",
-            "static bool activate_window_at(", "static void process_left_button_down(",
+            "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
+            "static bool begin_window_resize_drag(",
+            "static bool activate_window_at(", "static bool process_left_button_down(",
             "static bool send_window_mouse_message(", "static void process_left_button_press(",
             "static void process_window_resize_drag(", "static void send_window_left_release(",
             "void process_mouse_button()", "void process_mouse_info()")]
         with tempfile.TemporaryDirectory(prefix="xj380-window-resize-") as directory:
             work = Path(directory)
             harness = work / "resize.cpp"
-            harness.write_text("\n".join([PREFIX, state, enums, constants, ADAPTERS, *functions, HARNESS]))
+            harness.write_text("\n".join([PREFIX, state, enums, hit_types, constants, ADAPTERS, *functions, HARNESS]))
             executable = work / "resize"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-g",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",

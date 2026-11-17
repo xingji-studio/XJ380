@@ -45,6 +45,7 @@ mouse_dec ms_dec {};
 MouseType type = Standard;
 int mouse_x = 0, mouse_y = 0;
 static uint8_t g_ps2_mouse_buttons, g_usb_mouse_buttons;
+static bool g_desktop_left_pressed, g_desktop_left_dragged, g_desktop_middle_pressed;
 static spin_t g_mouse_button_lock = SPIN_INIT;
 static spin_t g_mouse_scale_lock = SPIN_INIT;
 static volatile uint64_t g_mouse_pointer_speed_percent = 100;
@@ -246,6 +247,8 @@ static void resync_has_no_synthetic_click()
     ms_dec.left = ms_dec.right = ms_dec.center = true;
     ms_dec.left_release_pending = true;
     ms_dec.left_press_window = ms_dec.left_release_window = reinterpret_cast<WINDOWLS *>(0xb);
+    ms_dec.right_press_window = ms_dec.middle_press_window = reinterpret_cast<WINDOWLS *>(0xc);
+    g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_middle_pressed = true;
     ms_dec.win_move_lock = ms_dec.win_resize_lock = true;
     ms_dec.win_move_pending = ms_dec.win_resize_pending = true;
     ms_dec.scroll = 7;
@@ -258,6 +261,8 @@ static void resync_has_no_synthetic_click()
     assert(mouse_x == 20 && mouse_y == 30 && ms_dec.btn == 3 && ms_dec.last_btn == 3);
     assert(!ms_dec.left && !ms_dec.right && !ms_dec.center && !ms_dec.left_release_pending);
     assert(!ms_dec.left_press_window && !ms_dec.left_release_window);
+    assert(!ms_dec.right_press_window && !ms_dec.middle_press_window);
+    assert(!g_desktop_left_pressed && !g_desktop_left_dragged && !g_desktop_middle_pressed);
     assert(!ms_dec.win_move_lock && !ms_dec.win_resize_lock && !ms_dec.win_move_pending && !ms_dec.win_resize_pending);
     assert(ms_dec.pending_btn_down == 0 && ms_dec.pending_btn_up == 0 && ms_dec.scroll == 0);
     mouse_inject_report(1, 0, 2, 0); // The USB button level is retained; no new down edge.

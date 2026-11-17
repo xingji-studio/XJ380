@@ -196,7 +196,7 @@ static size_t vfs_read(vfs_node_t, uint8_t *out, size_t, size_t count)
     memcpy(out, contents.data(), count);
     return count;
 }
-static void write_serial_fmt(const char *, ...) {}
+static bool try_write_serial_fmt(const char *, ...) { return true; }
 ''' + query + r'''
 int main()
 {

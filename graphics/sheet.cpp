@@ -510,40 +510,37 @@ SHEET *found_sheet(SHEET_INFO *sht, uint32_t x, uint32_t y)
     }
 }
 
-SHEET *found_sheetmb(SHEET_INFO *sht, uint32_t x, uint32_t y)
+SHEET *hit_test_sheet(SHEET_INFO *sht, int x, int y)
 {
-    if (sht == NULL || sht->start == NULL) {
-        return NULL;
-    }
+    if (sht == NULL || x < 0 || y < 0 || x >= (int)sht->scrx || y >= (int)sht->scry) return NULL;
 
+    // Only metadata and one alpha sample per candidate are read under this lock.
+    // The caller's window lifetime gate keeps the returned sheet alive afterward.
+    lock_sheet_manager();
     SHEET *front_p = sht->start;
-    while (front_p->next != NULL) {
+    while (front_p != NULL && front_p->next != NULL)
+    {
         front_p = front_p->next;
     }
 
     while (front_p != NULL)
     {
-        if (!is_point_in_sheet_rect(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (front_p == mouse_ct_sheet_img) {
-            front_p = front_p->front;
-            continue;
-        }
-        if (!is_sheet_pixel_opaque_at(front_p, (int)x, (int)y)) {
-            front_p = front_p->front;
-            continue;
-        }
-
-        if (front_p->type == MovableSheetType || front_p->type == NoEdgeWindowSheetType ||
-            front_p->type == TopWindowSheetType) {
-            return front_p;
-        }
-        // 顶层非窗口图层（例如底栏）已经遮挡住该点，不应继续穿透到底下窗口。
-        return NULL;
+        if (front_p != mouse_ct_sheet_img && is_point_in_sheet_rect(front_p, x, y) &&
+            is_sheet_pixel_opaque_at(front_p, x, y))
+            break;
+        front_p = front_p->front;
     }
+    unlock_sheet_manager();
+    return front_p;
+}
 
+SHEET *found_sheetmb(SHEET_INFO *sht, uint32_t x, uint32_t y)
+{
+    SHEET *sheet = hit_test_sheet(sht, (int)x, (int)y);
+    if (sheet != NULL && (sheet->type == MovableSheetType || sheet->type == NoEdgeWindowSheetType ||
+                          sheet->type == TopWindowSheetType))
+        return sheet;
+    // Fixed overlays block the point; preserve the window-only query contract.
     return NULL;
 }
 
