@@ -24,6 +24,8 @@ static size_t             cache_flush_write_count;
 static EFI_RESET_TYPE     last_reset;
 static bool               hypervisor;
 static bool               expect_wake_prepared;
+static AcpiSleepPreparation aml_preparation = AcpiSleepPreparation::Unavailable;
+static unsigned           preparation_calls;
 static unsigned           pci_count, pci_reads;
 static uint32_t           pci_config[4][64];
 pci_device_t             *pci_devices[PCI_DEVICE_MAX];
@@ -63,6 +65,14 @@ struct IoWrite
     unsigned width, port, value;
 };
 static std::vector<IoWrite> writes;
+
+AcpiSleepPreparation acpi_runtime_prepare_s5(uint16_t *a, uint16_t *b)
+{
+    if (expect_wake_prepared && !preparation_calls) assert(finishes == 0 && (test_flags & 0x200));
+    ++preparation_calls;
+    if (aml_preparation == AcpiSleepPreparation::Ready) { *a = 5 << 10; *b = 6 << 10; }
+    return aml_preparation;
+}
 struct Halted
 {
 };
@@ -223,6 +233,8 @@ static void initial(const char *hypervisor_vendor = nullptr)
     log_text.clear();
     hypervisor           = hypervisor_vendor != nullptr;
     expect_wake_prepared = false;
+    aml_preparation = AcpiSleepPreparation::Unavailable;
+    preparation_calls = 0;
     memset(vendor, 0, sizeof(vendor));
     if (hypervisor_vendor) memcpy(vendor, hypervisor_vendor, sizeof(vendor));
 }
@@ -602,6 +614,7 @@ static void wake_preparation_precedes_firmware()
     pci_config[0][0x40 / 4]  = 0x08000001;
     pci_config[0][0x44 / 4]  = 0x8103;
     expect_wake_prepared     = true;
+    aml_preparation         = AcpiSleepPreparation::Ready;
     try
     {
         power_shutdown(&system, &boot);
@@ -609,6 +622,20 @@ static void wake_preparation_precedes_firmware()
     {
     }
     assert(resets == 1 && finishes == 1 && last_reset == EfiResetShutdown);
+    assert(preparation_calls == 2);
+}
+
+static void aml_failure_cannot_bypass_preparation()
+{
+    initial();
+    auto fadt = valid_fadt();
+    BOOT_CONFIG boot{(uint64_t)&fadt, 0};
+    io_values[0x1004] = 1;
+    aml_preparation = AcpiSleepPreparation::Failed;
+    assert(!acpi_poweroff(&boot) && writes.empty());
+    aml_preparation = AcpiSleepPreparation::Ready;
+    assert(acpi_poweroff(&boot)); // Uses evaluated types, even without a constant DSDT package.
+    assert((writes.back().value & (7 << 10)) == (5 << 10));
 }
 
 static void pci_pme_policy()
@@ -679,5 +706,6 @@ int main()
     reduced_registers();
     s5_entry_and_bounds();
     wake_preparation_precedes_firmware();
+    aml_failure_cannot_bypass_preparation();
     pci_pme_policy();
 }

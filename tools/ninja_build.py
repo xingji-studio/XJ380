@@ -284,6 +284,10 @@ def copy_common_assets(root: Path) -> None:
     for name in ("PROVENANCE.md", "SOURCE.json"):
         cp(provider_path("driver/fs/ntfs") / name, ntfs_notices)
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
+    uacpi_notices = root / "system/licenses/third-party/uacpi"
+    mkdir(uacpi_notices)
+    for name in ("LICENSE", "SOURCE.json"):
+        cp(provider_path("third_party/uacpi") / name, uacpi_notices)
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):

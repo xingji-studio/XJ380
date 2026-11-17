@@ -30,6 +30,7 @@ parser.add_argument('--kernel', type=Path, default=ROOT / 'out/kernel.krl',
                     help='kernel for the normal EFI test; --force-acpi relinks current build objects')
 parser.add_argument('--qemu', default=os.environ.get('QEMU_SYSTEM_X86_64', 'qemu-system-x86_64'))
 parser.add_argument('--force-acpi', action='store_true', help='wrap power_shutdown only in a temporary test kernel')
+parser.add_argument('--smp', type=int, choices=(1, 4), default=4)
 args = parser.parse_args()
 kernel = args.kernel.resolve(strict=True)
 work = Path(tempfile.mkdtemp(prefix='xj380-power-qemu-'))
@@ -89,6 +90,15 @@ for module in sorted((ROOT / 'out').glob('*.sys')):
 for directory in ['/users/powerprobe', '/users/powerprobe/desktop']:
     if b'Type: directory' not in debug('stat ' + directory).stdout:
         debug('mkdir ' + directory)
+install(ROOT / 'out/calc.elf', '/users/powerprobe/desktop/calc.elf')
+layout = work / 'desktop_icons.dat'
+layout.write_bytes(struct.pack('<III256si', 0x49434f4e, 1, 1, b'calc.elf', 62))
+install(layout, '/users/powerprobe/desktop_icons.dat')
+for directory in ['/system/licenses', '/system/licenses/third-party', '/system/licenses/third-party/uacpi']:
+    if b'Type: directory' not in debug('stat ' + directory).stdout:
+        debug('mkdir ' + directory)
+for name in ['LICENSE', 'SOURCE.json']:
+    install(ROOT / 'OpenXJ380/third_party/uacpi' / name, '/system/licenses/third-party/uacpi/' + name)
 for name in ['usereg.dat.pending', 'usereg.dat.commit']:
     debug('rm /system/config/' + name)
 def account(name, kind, password):
@@ -129,9 +139,11 @@ acpi_name = '_Z13acpi_poweroffP11BOOT_CONFIG'
 fallback_name = '_Z17poweroff_fallbackP11BOOT_CONFIG'
 qemu_fallback_name = '_Z22qemu_poweroff_fallbackv'
 vbox_fallback_name = '_Z24vmware_poweroff_fallbackv'
+prepare_name = next(name for name in symbols if 'acpi_runtime_prepare_s5' in name)
 filtered = ','.join(f'0x{symbols[name][0]:x}+0x{symbols[name][1]:x}'
                     for name in [reset_name, shutdown_name, acpi_name, fallback_name,
-                                 qemu_fallback_name, vbox_fallback_name])
+                                 qemu_fallback_name, vbox_fallback_name, prepare_name,
+                                 'uacpi_prepare_for_sleep_state'])
 instructions = subprocess.run(['objdump', '-d', '--disassemble=' + reset_name, str(kernel)],
                               text=True, capture_output=True, check=True).stdout.splitlines()
 for index, line in enumerate(instructions):
@@ -140,7 +152,7 @@ for index, line in enumerate(instructions):
         break
 else:
     raise AssertionError('No correct EFI ResetSystem call in the built kernel')
-command = [qemu, '-machine', 'q35', '-accel', 'tcg,thread=multi', '-cpu', 'max', '-m', '1024', '-smp', '4',
+command = [qemu, '-machine', 'q35', '-accel', 'tcg,thread=multi', '-cpu', 'max', '-m', '1024', '-smp', str(args.smp),
            '-bios', str(ROOT / 'OVMF.fd'), '-display', 'none', '-monitor',
            f'unix:{work}/hmp.sock,server=on,wait=off', '-qmp', f'unix:{work}/qmp.sock,server=on,wait=off',
            '-no-reboot', '-serial', 'file:' + str(work / 'serial.log'), '-nic', 'user,model=e1000',
@@ -149,7 +161,7 @@ command = [qemu, '-machine', 'q35', '-accel', 'tcg,thread=multi', '-cpu', 'max',
            '-device', 'ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=system,bootindex=0']
 (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
 result = {'passed': False, 'workspace': str(work), 'kernel_sha256':
-          hashlib.sha256(kernel.read_bytes()).hexdigest(), 'forced_acpi': args.force_acpi}
+          hashlib.sha256(kernel.read_bytes()).hexdigest(), 'forced_acpi': args.force_acpi, 'smp': args.smp}
 connection = None
 with (work / 'qemu.log').open('wb') as output:
     vm.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -177,8 +189,28 @@ with (work / 'qemu.log').open('wb') as output:
         vm.key('ret')
         vm.wait(lambda: 'Process login exit' in vm.serial(), 90, 'password-login')
         vm.wait(lambda: 'Process Name: dock' in vm.serial(), 60, 'desktop')
-        time.sleep(3)
+        vm.wait(lambda: 'ACPI runtime: namespace and EC handlers ready.' in vm.serial() or
+                'firmware shutdown remains available.' in vm.serial(), 120, 'acpi-runtime')
+        assert 'ACPI runtime: namespace and EC handlers ready.' in vm.serial(), vm.serial()[-4000:]
+        last_desktop_check = 0.0
+        def desktop_ready():
+            global last_desktop_check
+            if time.monotonic() - last_desktop_check < 2:
+                return False
+            last_desktop_check = time.monotonic()
+            width, height, pixels = read_ppm(vm.screenshot('desktop-ready'))
+            return width > 1182 and height > 600 and all(
+                min(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) > 180
+                for x, y in [(1160, 269), (1182, 278)])
+        vm.wait(desktop_ready, 60, 'visible-desktop-icon')
         width, height, _ = read_ppm(vm.screenshot('desktop'))
+        for instance in (1, 2):
+            vm.click(1175, 287, double=True)
+            vm.wait(lambda: vm.serial().count('Creating User Process. Process Name: calc') >= instance,
+                    30, 'ordinary-app-' + str(instance))
+            time.sleep(2)
+            assert 'Process calc exit' not in vm.serial(), vm.serial()[-4000:]
+            vm.screenshot('calc-window-' + str(instance))
         connection = socket.socket(socket.AF_UNIX)
         connection.settimeout(10)
         connection.connect(str(work / 'qmp.sock'))
@@ -217,6 +249,8 @@ with (work / 'qemu.log').open('wb') as output:
         assert f'/{symbols[reset_name][0]:016x}/' in trace, trace[-4000:]
         assert f'/{reset_return_address:016x}/' not in trace, 'EFI ResetSystem returned'
         entered_acpi = f'/{symbols[acpi_name][0]:016x}/' in trace
+        assert f'/{symbols[prepare_name][0]:016x}/' in trace, 'AML power preparation was not called'
+        assert f'/{symbols["uacpi_prepare_for_sleep_state"][0]:016x}/' in trace, 'uACPI S5 preparation was not called'
         assert entered_acpi == args.force_acpi, 'Unexpected final shutdown path'
         # QEMU submits S5 shutdown asynchronously: execution may continue past
         # the register write. The forced probe removes both alternative ports;
@@ -229,6 +263,8 @@ with (work / 'qemu.log').open('wb') as output:
         assert not any(event.get('event') == 'RESET' for event in events)
         result.update({'passed': True, 'efi_shutdown_completed': not args.force_acpi, 'acpi_fallback_used': entered_acpi,
                        'vm_port_fallback_used': entered_vm_fallback,
+                       'aml_runtime_ready': True, 'aml_s5_preparation_called': True,
+                       'ordinary_app_instances': 2,
                        'qmp_shutdown': shutdown[-1], 'efi_execution_trace': str(work / 'qemu-debug.log')})
     except Exception as error:
         result['error'] = repr(error)

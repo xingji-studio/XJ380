@@ -439,12 +439,15 @@ def root_objects(
         objs.append(obj)
     for src in c_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        n.build(obj, "root_cc", src, implicit=[settings, config])
+        acpi_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
+        n.build(obj, "root_cc", src, implicit=[settings, config], variables=acpi_flags)
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
         rule = "special_cxx" if src.relative_to(ROOT).parts[0] == "special" else "root_cxx"
         auth_flags = {"cpp_flags": "$CPP_FLAGS -I./OpenXJ380/include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
+        if src.parent.as_posix().endswith("/driver/acpi"):
+            auth_flags = {"cpp_flags": "$CPP_FLAGS $UACPI_FLAGS"}
         implicit = [settings, config]
         if src.relative_to(ROOT).as_posix() in NATIVE_I18N_SOURCES:
             implicit.append(Path("out/i18n/catalog.h"))
@@ -1396,6 +1399,9 @@ def main() -> None:
     root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
     root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
     nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()
+    uacpi_sources = f"{provider_base}/third_party/uacpi/source"
+    c_files.extend(find_files(uacpi_sources, (".c",), max_depth=1))
+    root_source_roots.append(uacpi_sources)
     if builtin_xhci:
         provider_xhci = f"{provider_base}/kmod/xhci"
         cpp_files.extend(find_files(provider_xhci, (".cpp",)))
@@ -1432,6 +1438,8 @@ def main() -> None:
     # older generated rule bodies.  That makes the build options readable while
     # preserving compatibility with existing variable names.
     n.comment("FLAGS - canonical compile and link options")
+    n.var("UACPI_FLAGS", f"-I./{provider_base}/third_party/uacpi/include -I./{provider_base}/driver/acpi "
+          "-DUACPI_OVERRIDE_TYPES -DUACPI_DEFAULT_LOOP_TIMEOUT_SECONDS=5")
     n.var("OPT_LEVEL", os.environ.get("OPT_LEVEL", "2"))
     n.var("OPT_FLAG", "-O$OPT_LEVEL")
     n.var("RUST_OPT_FLAG", "-C opt-level=$OPT_LEVEL")
