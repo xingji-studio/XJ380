@@ -439,4 +439,124 @@ GPT、ext4、Node 运行库、模块及项目源码读回检查通过；没有�
 3600 秒的等待上限；这组运行用于正确性验收，不作为性能测量。
 
 以上完成了文件监听和自动重启阶段；有限资源样本不代表不存在长期内存泄漏。
-TypeScript/打包工具链、原生扩展、长期负载和完整 Linux inotify 语义仍需独立推进。
+打包工具链、原生扩展、长期负载和完整 Linux inotify 语义仍需独立推进。
+
+## TypeScript 项目与 Neutrino
+
+`resources/nodejs24/typescript/project` 是可独立使用的任务管理 HTTP 服务，固定 Express 5.3.0、
+TypeScript 5.9.3 和对应类型声明。仓库串行处理写操作，以临时文件加 rename 发布完整 JSON；
+接口支持中文任务、创建、查询、状态流转、删除和输入校验。测试通过 Node 标准测试运行器执行
+编译后的文件，并创建真实的回环 HTTP 服务。服务直接运行 `tsc` 生成的 JavaScript。
+
+```sh
+/apps/busybox/busybox cp -R /apps/nodejs24/typescript/project "$HOME/typescript-service"
+cd "$HOME/typescript-service"
+npm ci --no-audit --no-fund
+npm run build
+npm test
+npm start
+```
+
+默认监听 18080；`PORT`、`DATA_DIR`、`SERVICE_INSTANCE` 分别控制端口、数据目录和实例标记。
+`GET /health`、`GET /tasks`、`POST /tasks`、`PATCH /tasks/:id` 和 `DELETE /tasks/:id` 提供接口。
+任务状态依次为 todo、doing、done，服务重启后读取同一数据文件。原版 Node 默认开启 JIT，
+没有 TypeScript 直接执行替代、预编译产物、预装 node_modules 或预填 npm 缓存。
+
+项目的开发依赖同时固定原版 `@xingjisoft/neutrino` 0.7.0，全部依赖共 89 包：82 个 MIT、
+2 个 Apache-2.0、4 个 ISC、1 个 BSD-3-Clause。软件包独立安装在 Linux 用户空间，没有链接入
+内核或原生应用。npm 安装保留包内许可证；lockfile 记录官方 registry 的 HTTPS tarball 和 SRI。
+Neutrino 发布包包含发行 JavaScript，未包含其完整 TypeScript 源码和上游测试套件；本项目的
+`npm run build`、`npm test` 针对任务服务，不能当作 Neutrino 源码编译或上游测试通过的证据。
+
+```sh
+npm run neutrino -- --help
+NEUTRINO_HOME="$HOME/neutrino-demo" npm run neutrino:serve -- --port 8765
+```
+
+`neutrino:serve` 调用原版 `neutrino background run --no-tray`，直接运行带鉴权的 Web 服务。
+普通 `npm run neutrino:web -- --port 8765` 使用上游的分离子进程启动器，等待上限固定为 12 秒；
+首次单核、四核运行报后台服务不可达。改用直接服务命令后，后台日志暴露了实际兼容错误：
+`uv_interface_addresses returned Unknown system error 97`。glibc 的 `getifaddrs()` 使用
+`AF_NETLINK` 查询网卡，原兼容层拒绝该地址族；这不是单凭启动超时就能判定的性能问题。
+本阶段补齐查询后端后验收直接服务命令，同时保留所有原始失败记录。
+修复后的四核定向复测中，普通 `neutrino web` 仍报后台服务不可达，没有后台状态文件；该启动方式
+尚未通过，不能仅凭它具有 12 秒上限就认定剩余故障全部属于模拟器性能。当前使用上面的原版
+`background run` 命令启动 Web 服务；普通分离启动器的诊断列为后续范围。
+没有修改 Neutrino 包、关闭登录鉴权或关闭 JIT。`NEUTRINO_HOME` 将配置与测试数据放在专属目录。
+默认登录密码是上游默认值 114514；验收只访问临时镜像的本机转发端口。
+
+```sh
+python3 tests/run_typescript_qemu.py --artifact-dir /tmp/typescript-4cpu \
+    --cpus 4 --timeout 3600 --gui-regression --proxy-url http://10.0.2.2:7890
+python3 tests/run_typescript_qemu.py --artifact-dir /tmp/typescript-1cpu \
+    --cpus 1 --timeout 3600 --gui-regression --proxy-url http://10.0.2.2:7890
+```
+
+每种 CPU 配置使用一次完整启动和独立空缓存，真实运行 `npm ci`、`npm run build`、`npm test`。
+验收读取全部 89 个实际缓存 tarball，核对 SHA-512、安装版本及 lockfile 字节；15 个编译产物的
+SHA-256 与原版 Node/TypeScript 的宿主对照一致。两次 `npm start` 共接受 42 个宿主 HTTP 请求，
+包括并发读取、中文数据、合法和非法状态转换、删除及跨重启持久化。旧服务和 npm 进程须回收，
+控制器与等待 shell 的文件描述符须恢复基线。
+
+Neutrino 验收独立启动发行 CLI，检查帮助命令、原版 Web 资源的完整字节、未登录访问拒绝、
+错误密码拒绝、登录会话、配置写入和读回、带管理令牌的 ping 与正常停止。安装后的全部 Neutrino
+文件逐一与通过 SRI 校验的原版 tarball 比对。随后继续基础 Node HTTP、实际 TurboFan 优化记录、
+第二终端和控制中心回归。本阶段没有配置模型密钥，不将 Web 启动成功描述为模型推理或代理任务通过。
+
+### 网卡枚举兼容修复
+
+`OpenXJ380/driver/fs/vfs/rtnetlink.cpp` 实现只读的 `NETLINK_ROUTE` 本地端点，支持
+`RTM_GETLINK`、`RTM_GETADDR` dump、Linux UAPI 对齐、序号、端口号和多消息结束标记。
+回环地址由本地网络约定提供，Ethernet 名称、MAC、MTU、IPv4/掩码及就绪 IPv6 地址取自网络模块
+已有的 `socket_get_netinfo()` 快照。没有导入 glibc/Linux 实现，也没有扩展网络模块的 ABI 结构。
+系统调用在安全复制用户地址后按地址族校验长度，接受 12 字节的 `sockaddr_nl`；原有 Internet
+地址下限保持 16 字节。socketfs 单独处理该后端的接收标记，避免 `O_RDWR` 被解释为 `MSG_PEEK`。
+
+每个端点最多排队 8 个 2048 字节应答，分配、释放和网络快照都在自旋锁外完成。未知或修改请求返回
+明确错误；尚未提供路由表查询、路由修改、组播订阅或自选用户端口。现有 provider ABI 不能回传
+`MSG_TRUNC`，因此过短接收返回 `EMSGSIZE` 并保留完整应答。这是满足实际网卡查询的兼容子集。
+
+`tests/test_rtnetlink.py` 将生产实现与宿主 Linux UAPI 头一起编译，在 ASan/UBSan 下检查 dump
+属性、IPv4/IPv6、错误请求、短缓冲区、peek、队列上限、分配及 FD 安装失败、双生产者和双消费者
+并发以及最终零剩余分配。QEMU 在冷安装前用原版 Node 连续执行 33 次 `os.networkInterfaces()`，
+校验实际 QEMU 网卡的地址、掩码、MAC，并要求文件描述符恢复基线。
+
+### TypeScript 验收结果（2026-11-17）
+
+单核和四核均在一次启动内完成全部项目、Neutrino Web、基础 Node 和 GUI 回归，使用原版
+Node 24.22.3、npm 11.19.1，保留默认 JIT。联网安装经显式指定的 HTTP CONNECT 代理进行，
+HTTPS 证书验证保持开启；每组镜像开始时没有项目依赖、编译产物和 npm 缓存。
+
+| 验收项 | 单核 TCG | 四核 TCG |
+| --- | --- | --- |
+| `npm ci` 冷下载、实际缓存 SRI、版本/许可证核对 | 89/89 | 89/89 |
+| `npm run build`，与宿主对照一致的编译产物 | 15/15 | 15/15 |
+| `npm test`，无失败或跳过 | 4/4 | 4/4 |
+| 两轮 `npm start` 的 HTTP 请求及跨重启持久化 | 42/42 | 42/42 |
+| 原版 Neutrino Web、鉴权、配置和正常停止 | 10/10 | 10/10 |
+| 安装的 Neutrino 文件与官方 tarball 完整字节一致 | 236/236 | 236/236 |
+| `os.networkInterfaces()` 查询及 FD 恢复 | 33/33 | 33/33 |
+| 基础 Node HTTP、已完成 TurboFan 优化 | 9/9、2 条 | 9/9、2 条 |
+| 服务/npm 子进程回收、控制器和 shell FD 恢复 | 通过 | 通过 |
+| HTTP 活动期间第二终端、控制中心绘制与输入 | 通过 | 通过 |
+
+汇总在 `out/typescript24/acceptance.json`，完整报告分别为
+`out/typescript24/qemu-1cpu/result.json`、`out/typescript24/qemu-4cpu/result.json`；
+同目录保存串口、截图、npm 日志、实际编译产物和证据文件 SHA-256。`history/` 保留原始失败、
+中断及普通 `neutrino web` 未通过的结果，未将这些记录改写成成功。
+Neutrino 使用原版 `background run`，单核和四核启动分别约 84 秒和 38 秒；本机同时运行其他
+QEMU，这些耗时仅是本轮观察值。
+
+验收运行来自隔离的 `codex/node24-typescript` 分支；源文件和最小集成补丁已增量同步到主工作区，
+没有将并行工作区的其他改动带入验收结论。内核修复的本地 OpenXJ380 提交为 `72065fe91402`。
+格式整理前单核内核 SHA-256 为
+`b25df233e03335469bf12e75a2b140d9eedcf9b45deba5900282299e0f0edf63`；
+最终四核和交付镜像内核为
+`397511d7297941f50ba8450fc298e4f63b2b724e956ccc048bb7b0e2559b05b9`。
+两者全部 ELF `PT_LOAD` 段的地址、长度、标记和内容逐字节一致，仅调试信息不同；比较结果在
+`out/typescript24/kernel-format-equivalence.json`。
+
+干净镜像为 `out/XJ380-node24-typescript.img`（ext4，1100 MiB），SHA-256：
+`e3e4e7d47db02f80ef0504829b9801ee25795e79eec09277d3904c5ff06876fc`。
+它包含原版 Node/npm 和 `/apps/nodejs24/typescript/project` 源码，首次启动走正常账号创建流程，
+没有验收账号、预装项目依赖或编译缓存。镜像元数据在 `out/typescript24/release.json`。
