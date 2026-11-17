@@ -1,4 +1,5 @@
 #include <graphics/sheet.h>
+#include <graphics/accel2d.h>
 #include <proto.hpp>
 
 static bool can_access_sheet_buffer(SHEET *csheet)
@@ -18,28 +19,31 @@ void draw_point(SHEET_INFO *sht, SHEET *csheet, int x, int y, const SHEET_BUFFER
 void draw_rect(SHEET_INFO *sht, SHEET *csheet, int x1, int y1, int x2, int y2, const SHEET_BUFFER &color)
 {
     if (!can_access_sheet_buffer(csheet)) return;
-    if (x1 > x2) { int tmp = x1; x1 = x2; x2 = tmp; }
-    if (y1 > y2) { int tmp = y1; y1 = y2; y2 = tmp; }
+    if (x1 > x2)
+    {
+        int tmp = x1;
+        x1      = x2;
+        x2      = tmp;
+    }
+    if (y1 > y2)
+    {
+        int tmp = y1;
+        y1      = y2;
+        y2      = tmp;
+    }
     if (x2 < 0 || y2 < 0 || x1 >= (int)csheet->width || y1 >= (int)csheet->height) return;
     if (x1 < 0) x1 = 0;
     if (y1 < 0) y1 = 0;
     if (x2 >= (int)csheet->width) x2 = (int)csheet->width - 1;
     if (y2 >= (int)csheet->height) y2 = (int)csheet->height - 1;
-    
-    SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(csheet->buffer);
-    int width = x2 - x1 + 1;
 
-    uint32_t color_value = *(uint32_t *)&color;
-
-    for (int y = y1; y <= y2; y++)
-    {
-        SHEET_BUFFER *row_start = &SheetBuffer[csheet->width * y + x1];
-        uint32_t *row_ptr = (uint32_t *)row_start;
-        for (int x = 0; x < width; x++)
-        {
-            row_ptr[x] = color_value;
-        }
-    }
+    G2DSurfaceView target = {};
+    if (g2d_view_init_packed(&target, csheet->buffer, csheet->width, csheet->height, G2D_RGBA8888, G2D_ACCESS_WRITE) !=
+        G2D_OK)
+        return;
+    // Legacy sheet rectangles include their right/bottom endpoints.
+    G2DRect area = {x1, y1, (uint32_t)(x2 - x1 + 1), (uint32_t)(y2 - y1 + 1)};
+    g2d_fill_rect(&target, &area, {color.r, color.g, color.b, color.a});
 }
 
 void draw_line(SHEET_INFO *sht, SHEET *csheet, int x0, int y0, int x1, int y1, const SHEET_BUFFER &color)

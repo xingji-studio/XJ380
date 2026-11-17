@@ -6,6 +6,8 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include <array>
+#include <graphics/accel2d.h>
 
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 struct SHEET
@@ -334,6 +336,97 @@ static void test_chunked_snapshot_and_reclamation()
     assert(!manager.start && !spin_depth && irq_enabled && !SheetIsCreating);
 }
 
+static void test_legacy_composition_pixels()
+{
+    constexpr uint32_t width = 7, height = 5, stride = 10;
+    for (bool peek_enabled : {false, true})
+        for (auto format : {PixelFormat::kRGBR, PixelFormat::kBGRR})
+        {
+            SHEET *bottom = make_sheet(7, 5, 0), *middle = make_sheet(4, 4, 0), *top = make_sheet(5, 4, 0);
+            bottom->bx = bottom->by = -1;
+            middle->bx              = 2;
+            middle->type            = 1;
+            top->bx                 = 1;
+            top->by                 = 2;
+            bottom->next            = middle;
+            middle->front           = bottom;
+            middle->next            = top;
+            top->front              = middle;
+            dock_ct_sheet           = middle;
+            for (auto *sheet : {bottom, middle, top})
+                for (unsigned index = 0; index < sheet->width * sheet->height; ++index)
+                    static_cast<SHEET_BUFFER *>(sheet->buffer)[index] = {
+                        uint8_t(index * 13 + sheet->width), uint8_t(index * 7), uint8_t(220 - index),
+                        std::array<uint8_t, 5>{0, 1, 127, 254, 255}
+                         [index % 5]
+                    };
+            std::vector<SHEET_BUFFER> composition(width * height, {9, 8, 7, 6});
+            auto                      expected = composition;
+            std::vector<SHEET_BUFFER> peek(width * height);
+            std::vector<uint8_t>      signs(width * height, 17), expected_signs = signs;
+            for (unsigned index = 0; index < peek.size(); ++index)
+                peek[index] = {
+                    uint8_t(90 + index), 35, 170, std::array<uint8_t, 3>{0, 128, 255}
+                          [index % 3]
+                };
+            framebuffer.assign(stride * height, {0xdd, 0xdd, 0xdd, 0xdd});
+            auto              expected_framebuffer = framebuffer;
+            FrameBufferConfig config{framebuffer.data(), stride, format};
+            SHEET_INFO        manager{
+                bottom, composition.data(), width, height, {peek.data(), signs.data(), peek_enabled},
+                    &config, 2
+            };
+            for (int y = 1; y < 4; ++y)
+                for (int x = 1; x < 6; ++x)
+                {
+                    SHEET_BUFFER result{};
+                    uint8_t      sign = 0;
+                    for (auto *sheet : {bottom, middle, top})
+                    {
+                        int sx = x - sheet->bx, sy = y - sheet->by;
+                        if (sx < 0 || sy < 0 || sx >= int(sheet->width) || sy >= int(sheet->height)) continue;
+                        auto source = static_cast<SHEET_BUFFER *>(sheet->buffer)[sy * sheet->width + sx];
+                        if (!source.a) continue;
+                        if (source.a == 255)
+                        {
+                            result = source;
+                            sign   = 0;
+                            continue;
+                        }
+                        result.r = (source.r * source.a + result.r * (255 - source.a)) >> 8;
+                        result.g = (source.g * source.a + result.g * (255 - source.a)) >> 8;
+                        result.b = (source.b * source.a + result.b * (255 - source.a)) >> 8;
+                        if (sheet->type != FixedSheetType) sign = 1;
+                    }
+                    if (peek_enabled && sign)
+                    {
+                        auto source = peek[y * width + x];
+                        result.r    = (source.r * source.a + result.r * (255 - source.a)) >> 8;
+                        result.g    = (source.g * source.a + result.g * (255 - source.a)) >> 8;
+                        result.b    = (source.b * source.a + result.b * (255 - source.a)) >> 8;
+                    }
+                    expected[y * width + x] = result;
+                    if (peek_enabled) expected_signs[y * width + x] = 0;
+                    if (format == PixelFormat::kBGRR) result = {result.b, result.g, result.r, 0};
+                    expected_framebuffer[y * stride + x] = result;
+                }
+            assert(sheet_flush_try_begin());
+            assert(refresh_part_sheet_compose(&manager, 1, 1, 6, 4));
+            sheet_flush_end();
+            assert(!std::memcmp(composition.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+            assert(signs == expected_signs);
+            assert(!std::memcmp(framebuffer.data(), expected_framebuffer.data(),
+                                framebuffer.size() * sizeof(SHEET_BUFFER)));
+            std::vector<SHEET_BUFFER> captured(width * height);
+            assert(copy_screen_snapshot(&manager, captured.data(), captured.size()));
+            assert(!std::memcmp(captured.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+            dock_ct_sheet = nullptr;
+            delete_sheet(&manager, top);
+            delete_sheet(&manager, middle);
+            delete_sheet(&manager, bottom);
+        }
+}
+
 int main()
 {
     manager_lock = &g_sheet_manager_lock;
@@ -430,6 +523,7 @@ int main()
     assert(!lifetime_depth && irq_enabled);
 
     test_chunked_snapshot_and_reclamation();
+    test_legacy_composition_pixels();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

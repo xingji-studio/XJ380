@@ -31,6 +31,12 @@
     "kernel/clipboard.cpp",
     "kernel/screen_capture_notice.cpp",
     "kernel/settings_change_notice.cpp",
+    "kernel/graphics2d/surface.cpp",
+    "kernel/graphics2d/cpu.cpp",
+    "kernel/graphics2d/driver.cpp",
+    "kernel/graphics2d/execution.cpp",
+    "kernel/graphics2d/platform.cpp",
+    "kernel/graphics2d/exports.cpp",
     "kernel/audio/audio.cpp",
     "kernel/wsod/wsod.cpp"
   ],

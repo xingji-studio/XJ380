@@ -1,3 +1,4 @@
+#include <graphics/accel2d.h>
 #include <graphics/ime.h>
 #include <graphics/permissions.h>
 #include <graphics/animation.h>
@@ -977,19 +978,18 @@ static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2
 
 static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
 {
-    uint64_t flush_start_ns = nanoTime();
-    SheetIsRefreshing = true;
-    SHEET_BUFFER *temp_buf_base = (SHEET_BUFFER *)sht->temp_buffer;
-    uint8_t *temp_peek_sign = sht->foxland.peek_sign;
-    bool foxland_enabled = sht->foxland.enabled && temp_peek_sign != NULL && sht->foxland.fl_peek_buffer != NULL;
+    uint64_t flush_start_ns      = nanoTime();
+    SheetIsRefreshing            = true;
+    SHEET_BUFFER *temp_buf_base  = (SHEET_BUFFER *)sht->temp_buffer;
+    uint8_t      *temp_peek_sign = sht->foxland.peek_sign;
+    bool foxland_enabled   = sht->foxland.enabled && temp_peek_sign != NULL && sht->foxland.fl_peek_buffer != NULL;
     bool need_peek_overlay = false;
-    int refresh_width = bex2 - bex1;
-    size_t refresh_row_bytes = (size_t)refresh_width * sizeof(SHEET_BUFFER);
+    int  refresh_width     = bex2 - bex1;
 
-    compose_entry *entries = NULL;
-    size_t entry_count = 0;
-    bool snapshot_ready = false;
-    constexpr int kSnapshotAttempts = 3;
+    compose_entry *entries           = NULL;
+    size_t         entry_count       = 0;
+    bool           snapshot_ready    = false;
+    constexpr int  kSnapshotAttempts = 3;
 
     {
         // A complete capture must finish even while another CPU continuously
@@ -999,11 +999,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         WindowLifetimeGuard snapshot_lifetime;
         for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
         {
-            size_t planned_entries = 0;
-            size_t planned_pixel_bytes = 0;
-            uint64_t generation = 0;
-            if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries,
-                                               &planned_pixel_bytes, &generation))
+            size_t   planned_entries     = 0;
+            size_t   planned_pixel_bytes = 0;
+            uint64_t generation          = 0;
+            if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries, &planned_pixel_bytes,
+                                               &generation))
             {
                 try_write_serial_fmt("Sheet snapshot size calculation overflowed.\n");
                 break;
@@ -1019,8 +1019,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
                                        g_compose_pixels, planned_pixel_bytes, &captured_entries))
             {
-                entries = g_compose_entries;
-                entry_count = captured_entries;
+                entries        = g_compose_entries;
+                entry_count    = captured_entries;
                 snapshot_ready = true;
             }
         }
@@ -1034,18 +1034,24 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         return false;
     }
 
-    for (int y = bey1; y < bey2; y++)
+    G2DSurfaceView composed = {};
+    G2DRect        damage   = {bex1, bey1, (uint32_t)(bex2 - bex1), (uint32_t)(bey2 - bey1)};
+    if (g2d_view_init_packed(&composed, temp_buf_base, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) !=
+            G2D_OK ||
+        g2d_fill_rect(&composed, &damage, {0, 0, 0, 0}) != G2D_OK)
     {
-        int offset = y * sht->scrx + bex1;
-        memset(&temp_buf_base[offset], 0, refresh_row_bytes);
-        if (foxland_enabled) memset(&temp_peek_sign[offset], 0, (size_t)refresh_width);
+        SheetIsRefreshing = false;
+        refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+        return false;
     }
+    if (foxland_enabled)
+        for (int y = bey1; y < bey2; ++y)
+            memset(temp_peek_sign + (size_t)y * sht->scrx + bex1, 0, (size_t)refresh_width);
 
     for (size_t entry_i = 0; entry_i < entry_count; entry_i++)
     {
         compose_entry *entry = &entries[entry_i];
-        // This is a private pixel snapshot. Merge the notice at the Dock
-        // sheet's existing z-order, outside the sheet manager lock.
+        // The source is a private snapshot; no live SHEET pointer or manager lock reaches the renderer.
         if (entry->is_dock)
             graphics_highlight_compose(entry->buffer, entry->bx + entry->copy_x, entry->by + entry->copy_y,
                                        entry->copy_width, entry->copy_height);
@@ -1055,100 +1061,80 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         int vy1 = bey2 < entry->by + (int)entry->height ? bey2 : entry->by + (int)entry->height;
         if (vx0 >= vx1 || vy0 >= vy1) continue;
 
-        SHEET_BUFFER *st_buf = entry->buffer;
-        int width = vx1 - vx0;
-        for (int y = vy0; y < vy1; y++)
+        G2DSurfaceView source = {};
+        G2DRect area = {vx0 - (entry->bx + entry->copy_x), vy0 - (entry->by + entry->copy_y), (uint32_t)(vx1 - vx0),
+                        (uint32_t)(vy1 - vy0)};
+        if (g2d_view_init_packed(&source, entry->buffer, entry->copy_width, entry->copy_height, G2D_RGBA8888,
+                                 G2D_ACCESS_READ) != G2D_OK ||
+            g2d_composite(&composed, vx0, vy0, &source, &area, G2D_BLEND_LEGACY_SHEET) != G2D_OK)
         {
-            int screen_off = y * sht->scrx + vx0;
-            int st_off = (y - vy0) * entry->copy_width + (vx0 - (entry->bx + entry->copy_x));
-            SHEET_BUFFER *p_dst = &temp_buf_base[screen_off];
-            SHEET_BUFFER *p_src = &st_buf[st_off];
-            uint8_t *p_sign = foxland_enabled ? &temp_peek_sign[screen_off] : NULL;
+            SheetIsRefreshing = false;
+            refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+            return false;
+        }
 
-            for (int x = 0; x < width;)
+        // Peek's side-band mask is UI policy, separate from the legacy RGB blend operation.
+        if (!foxland_enabled) continue;
+        for (int y = vy0; y < vy1; ++y)
+        {
+            const SHEET_BUFFER *pixels = entry->buffer + (size_t)(area.y + y - vy0) * entry->copy_width + area.x;
+            uint8_t            *sign   = temp_peek_sign + (size_t)y * sht->scrx + vx0;
+            for (int x = 0; x < vx1 - vx0; ++x)
             {
-                uint8_t alpha = p_src[x].a;
-                if (alpha == 0)
+                if (pixels[x].a == 255)
+                    sign[x] = 0;
+                else if (pixels[x].a && entry->type != FixedSheetType)
                 {
-                    int run = 1;
-                    while (x + run < width && p_src[x + run].a == 0) run++;
-                    x += run;
-                    continue;
-                }
-
-                if (alpha == 255)
-                {
-                    int run = 1;
-                    while (x + run < width && p_src[x + run].a == 255) run++;
-                    memcpy(&p_dst[x], &p_src[x], (size_t)run * sizeof(SHEET_BUFFER));
-                    if (foxland_enabled) memset(&p_sign[x], 0, (size_t)run);
-                    x += run;
-                    continue;
-                }
-
-                uint32_t inv_alpha = 255 - alpha;
-                p_dst[x].r = (p_src[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                p_dst[x].g = (p_src[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                p_dst[x].b = (p_src[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
-                if (foxland_enabled && entry->type != FixedSheetType)
-                {
-                    p_sign[x] = 1;
+                    sign[x]           = 1;
                     need_peek_overlay = true;
                 }
-                x++;
             }
         }
     }
 
     if (need_peek_overlay && foxland_enabled)
     {
-        SHEET_BUFFER *temp_peek = (SHEET_BUFFER *)sht->foxland.fl_peek_buffer;
-        int peek_width = bex2 - bex1;
-        for (int y = bey1; y < bey2; y++)
+        G2DSurfaceView peek = {};
+        if (g2d_view_init_packed(&peek, sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, G2D_RGBA8888,
+                                 G2D_ACCESS_READ) != G2D_OK)
         {
-            int offset = y * sht->scrx + bex1;
-            SHEET_BUFFER *p_dst = &temp_buf_base[offset];
-            uint8_t *p_sign = &temp_peek_sign[offset];
-            SHEET_BUFFER *p_peek = &temp_peek[offset];
-            for (int x = 0; x < peek_width; x++)
+            SheetIsRefreshing = false;
+            refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+            return false;
+        }
+        for (int y = bey1; y < bey2; ++y)
+        {
+            uint8_t *sign = temp_peek_sign + (size_t)y * sht->scrx;
+            for (int x = bex1; x < bex2;)
             {
-                if (p_sign[x] != 1) continue;
-                uint32_t alpha = p_peek[x].a;
-                uint32_t inv_alpha = 255 - alpha;
-                p_dst[x].r = (p_peek[x].r * alpha + p_dst[x].r * inv_alpha) >> 8;
-                p_dst[x].g = (p_peek[x].g * alpha + p_dst[x].g * inv_alpha) >> 8;
-                p_dst[x].b = (p_peek[x].b * alpha + p_dst[x].b * inv_alpha) >> 8;
-                p_sign[x] = 0;
+                if (sign[x] != 1)
+                {
+                    ++x;
+                    continue;
+                }
+                int end = x + 1;
+                while (end < bex2 && sign[end] == 1)
+                    ++end;
+                G2DRect area = {x, y, (uint32_t)(end - x), 1};
+                g2d_composite(&composed, x, y, &peek, &area, G2D_BLEND_LEGACY_PEEK);
+                memset(sign + x, 0, (size_t)(end - x));
+                x = end;
             }
         }
     }
 
-    uint8_t *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
-    uint32_t pixels_per_scan_line = sht->fbc->pixels_per_scan_line;
-    size_t row_bytes = (size_t)(bex2 - bex1) * sizeof(SHEET_BUFFER);
-    if (sht->fbc->pixel_format == PixelFormat::kRGBR)
+    uint8_t       *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
+    bool           rgb          = sht->fbc->pixel_format == PixelFormat::kRGBR;
+    G2DSurfaceDesc output_desc  = {sht->scrx, sht->scry, (uint64_t)sht->fbc->pixels_per_scan_line * 4,
+                                  rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
+    G2DSurfaceView output       = {};
+    if (g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
+                         G2D_ACCESS_WRITE) != G2D_OK ||
+        g2d_blit(&output, bex1, bey1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) != G2D_OK)
     {
-        for (int y = bey1; y < bey2; y++)
-        {
-            SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
-            uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
-            memcpy(dst_line, src_line, row_bytes);
-        }
-    }
-    else
-    {
-        for (int y = bey1; y < bey2; y++)
-        {
-            SHEET_BUFFER *src_line = &temp_buf_base[y * sht->scrx + bex1];
-            uint8_t *dst_line = frame_buffer + (y * pixels_per_scan_line + bex1) * 4;
-            for (int x = 0; x < bex2 - bex1; x++)
-            {
-                dst_line[x * 4 + 0] = src_line[x].b;
-                dst_line[x * 4 + 1] = src_line[x].g;
-                dst_line[x * 4 + 2] = src_line[x].r;
-                dst_line[x * 4 + 3] = 0;
-            }
-        }
+        SheetIsRefreshing = false;
+        refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+        return false;
     }
 
     SheetIsRefreshing = false;
@@ -1157,7 +1143,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     spin_lock(&g_sheet_damage_lock);
     g_sheet_damage_stats.flushed_rects++;
     g_sheet_damage_stats.flushed_pixels += (uint64_t)(bex2 - bex1) * (uint64_t)(bey2 - bey1);
-    g_sheet_damage_stats.last_flush_ns = elapsed_ns;
+    g_sheet_damage_stats.last_flush_ns   = elapsed_ns;
     if (elapsed_ns > g_sheet_damage_stats.max_flush_ns) g_sheet_damage_stats.max_flush_ns = elapsed_ns;
     spin_unlock(&g_sheet_damage_lock);
     return true;
@@ -1286,89 +1272,40 @@ uint32_t get_ver()
     return fbc_addr->vertical_resolution;
 }
 
+static void sheet_copy_2d(SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x, uint32_t dst_y, uint32_t width,
+                          uint32_t height, bool blend, uint32_t mode)
+{
+    if (!dst_sheet || !src) return;
+    int dx = (int)dst_x, dy = (int)dst_y, sx = 0, sy = 0, w = (int)width, h = (int)height;
+    if (!clip_sheet_copy_region(dst_sheet, &dx, &dy, &sx, &sy, &w, &h)) return;
+    G2DSurfaceView target = {}, source = {};
+    if (g2d_view_init_packed(&target, dst_sheet->buffer, dst_sheet->width, dst_sheet->height, G2D_RGBA8888,
+                             G2D_ACCESS_READ_WRITE) != G2D_OK ||
+        g2d_view_init_packed(&source, src, width, height, G2D_RGBA8888, G2D_ACCESS_READ) != G2D_OK)
+        return;
+    G2DRect area = {sx, sy, (uint32_t)w, (uint32_t)h};
+    if (blend)
+        g2d_composite(&target, dx, dy, &source, &area, mode);
+    else
+        g2d_blit(&target, dx, dy, &source, &area, mode, 10);
+}
+
 void copy_buffer_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x, uint32_t dst_y,
                        uint32_t width, uint32_t height)
 {
-    if (!dst_sheet || src == NULL) return;
-
-    int dst_x_i = (int)dst_x;
-    int dst_y_i = (int)dst_y;
-    int src_x_i = 0;
-    int src_y_i = 0;
-    int width_i = (int)width;
-    int height_i = (int)height;
-    int src_stride = (int)width;
-    if (!clip_sheet_copy_region(dst_sheet, &dst_x_i, &dst_y_i, &src_x_i, &src_y_i, &width_i, &height_i)) return;
-
-    SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
-    for (int y = 0; y < height_i; y++)
-    {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
-        SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
-        memcpy(dst_row, src_row, (size_t)width_i * sizeof(SHEET_BUFFER));
-    }
+    sheet_copy_2d(dst_sheet, src, dst_x, dst_y, width, height, false, G2D_COPY_RGBA);
 }
 
 void copy_buffer_by_id_without_alpha(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x,
                                      uint32_t dst_y, uint32_t width, uint32_t height)
 {
-    if (!dst_sheet || src == NULL) return;
-
-    int dst_x_i = (int)dst_x;
-    int dst_y_i = (int)dst_y;
-    int src_x_i = 0;
-    int src_y_i = 0;
-    int width_i = (int)width;
-    int height_i = (int)height;
-    int src_stride = (int)width;
-    if (!clip_sheet_copy_region(dst_sheet, &dst_x_i, &dst_y_i, &src_x_i, &src_y_i, &width_i, &height_i)) return;
-
-    SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
-    for (int y = 0; y < height_i; y++)
-    {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
-        SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
-        for (int x = 0; x < width_i; x++)
-        {
-            SHEET_BUFFER pixel = src_row[x];
-            if (pixel.a > 10) dst_row[x] = pixel;
-        }
-    }
+    sheet_copy_2d(dst_sheet, src, dst_x, dst_y, width, height, false, G2D_COPY_ALPHA_TEST);
 }
-
-SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha);
 
 void copy_buffer_blend_by_id(SHEET_INFO *sht, SHEET *dst_sheet, SHEET_BUFFER *src, uint32_t dst_x, uint32_t dst_y,
                              uint32_t width, uint32_t height)
 {
-    if (!dst_sheet || src == NULL) return;
-
-    int dst_x_i = (int)dst_x;
-    int dst_y_i = (int)dst_y;
-    int src_x_i = 0;
-    int src_y_i = 0;
-    int width_i = (int)width;
-    int height_i = (int)height;
-    int src_stride = (int)width;
-    if (!clip_sheet_copy_region(dst_sheet, &dst_x_i, &dst_y_i, &src_x_i, &src_y_i, &width_i, &height_i)) return;
-
-    SHEET_BUFFER *dst = (SHEET_BUFFER *)dst_sheet->buffer;
-    for (int y = 0; y < height_i; y++)
-    {
-        SHEET_BUFFER *dst_row = &dst[(dst_y_i + y) * dst_sheet->width + dst_x_i];
-        SHEET_BUFFER *src_row = &src[(src_y_i + y) * src_stride + src_x_i];
-        for (int x = 0; x < width_i; x++)
-        {
-            SHEET_BUFFER pixel = src_row[x];
-            if (pixel.a == 0) continue;
-            if (pixel.a == 255)
-            {
-                dst_row[x] = pixel;
-                continue;
-            }
-            dst_row[x] = LCD_AlphaBlend(pixel, dst_row[x], pixel.a);
-        }
-    }
+    sheet_copy_2d(dst_sheet, src, dst_x, dst_y, width, height, true, G2D_BLEND_LEGACY_COVERAGE);
 }
 
 void *get_sheet_buffer(SHEET_INFO *sht, SHEET *csheet)

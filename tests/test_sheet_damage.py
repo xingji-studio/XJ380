@@ -25,8 +25,10 @@ class SheetDamageTests(unittest.TestCase):
             binary = tmp / "damage-test"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                            "-fno-pie", "-no-pie", "-I", str(tmp),
-                            str(ROOT / "tests/sheet_damage_harness.cpp"), "-o", str(binary)], check=True)
+                            "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
+                            str(ROOT / "tests/sheet_damage_harness.cpp"),
+                            str(ROOT / "kernel/graphics2d/surface.cpp"),
+                            str(ROOT / "kernel/graphics2d/cpu.cpp"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
 

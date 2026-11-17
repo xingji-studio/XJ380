@@ -1,3 +1,4 @@
+#include <graphics/accel2d.h>
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "./stb_ttf.h"
 #undef STB_TRUETYPE_IMPLEMENTATION
@@ -449,27 +450,10 @@ static bool ttf_load_font_file(const char *path, char **buffer_out, stbtt_fontin
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
-    uint32_t src_alpha = ((uint32_t)foreground_color.a * alpha + 127) / 255;
-    uint32_t dst_alpha = background_color.a;
-    if (src_alpha == 0) return background_color;
-    if (src_alpha == 255) return foreground_color;
-
-    uint32_t inv_alpha = 255 - src_alpha;
-    uint32_t out_alpha = src_alpha + (dst_alpha * inv_alpha + 127) / 255;
-    if (out_alpha == 0) return {0, 0, 0, 0};
-
-    SHEET_BUFFER result = background_color;
-    result.r = (uint8_t)(((uint32_t)foreground_color.r * src_alpha +
-                          (uint32_t)background_color.r * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.g = (uint8_t)(((uint32_t)foreground_color.g * src_alpha +
-                          (uint32_t)background_color.g * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.b = (uint8_t)(((uint32_t)foreground_color.b * src_alpha +
-                          (uint32_t)background_color.b * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.a = (uint8_t)out_alpha;
-    return result;
+    G2DColor result =
+        g2d_blend_coverage({foreground_color.r, foreground_color.g, foreground_color.b, foreground_color.a},
+                           {background_color.r, background_color.g, background_color.b, background_color.a}, alpha);
+    return {result.r, result.g, result.b, result.a};
 }
 
 void set_size(int s1) {}

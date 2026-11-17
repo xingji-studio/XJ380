@@ -1,3 +1,4 @@
+#include <graphics/accel2d.h>
 #include <proto.hpp>
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_THREAD_LOCALS
@@ -9,47 +10,8 @@
 #include <mutex.h>
 #include <graphics/task_dock.h>
 
-SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
-{
-    uint8_t       text_r   = foreground_color.r;
-    uint8_t       text_g   = foreground_color.g;
-    uint8_t       text_b   = foreground_color.b;
-    uint8_t       text_a   = foreground_color.a;
-    uint8_t       coverage = alpha;
-    SHEET_BUFFER *dst      = &background_color;
-
-    // 转换为浮点运算（0.0-1.0范围）
-    float cov       = coverage / 255.0f;
-    float txt_alpha = text_a / 255.0f;
-    float src_alpha = cov * txt_alpha;
-
-    // 源颜色预乘alpha
-    float src_r = (text_r / 255.0f) * src_alpha;
-    float src_g = (text_g / 255.0f) * src_alpha;
-    float src_b = (text_b / 255.0f) * src_alpha;
-
-    // 目标颜色预乘alpha
-    float dst_a = dst->a / 255.0f;
-    float dst_r = (dst->r / 255.0f) * dst_a;
-    float dst_g = (dst->g / 255.0f) * dst_a;
-    float dst_b = (dst->b / 255.0f) * dst_a;
-
-    // 混合计算
-    float blended_alpha = src_alpha + dst_a * (1.0f - src_alpha);
-    if (blended_alpha <= 0.0f) return {0, 0, 0, 0};
-
-    // 颜色混合
-    float blended_r = (src_r + dst_r * (1.0f - src_alpha)) / blended_alpha;
-    float blended_g = (src_g + dst_g * (1.0f - src_alpha)) / blended_alpha;
-    float blended_b = (src_b + dst_b * (1.0f - src_alpha)) / blended_alpha;
-
-    // 转换回0-255并存储
-    dst->r = (uint8_t)(blended_r * 255 + 0.5f);
-    dst->g = (uint8_t)(blended_g * 255 + 0.5f);
-    dst->b = (uint8_t)(blended_b * 255 + 0.5f);
-    dst->a = (uint8_t)(blended_alpha * 255 + 0.5f);
-    return *dst;
-}
+// The active graphics module selects the font TU's integer LCD blend.
+// The coverage mode retains its exact rounding, including the second alpha factor.
 
 /**
  * @brief 显示图片（并进行混色）
@@ -158,19 +120,14 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
     stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
     SHEET_BUFFER *buff = (SHEET_BUFFER *)b1;
 
-    SHEET *front_p = csheet;
-    SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
-    for (int i = 0; i < oh; i++)
+    G2DSurfaceView target = {}, source = {};
+    if (csheet && g2d_view_init_packed(&target, csheet->buffer, csheet->width, csheet->height,
+                                      G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK &&
+        g2d_view_init_packed(&source, buff, (uint32_t)ow, (uint32_t)oh,
+                             G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
     {
-        for (int j = 0; j < ow; j++)
-        {
-            int dst_y = i + y;
-            int dst_x = j + x;
-            if (dst_x < 0 || dst_y < 0 || dst_x >= (int)front_p->width || dst_y >= (int)front_p->height) continue;
-            if (buff[i * ow + j].a == 0) continue;
-            SheetBuffer[dst_y * front_p->width + dst_x] =
-                LCD_AlphaBlend(buff[i * ow + j], SheetBuffer[dst_y * front_p->width + dst_x], buff[i * ow + j].a);
-        }
+        G2DRect area = {0, 0, (uint32_t)ow, (uint32_t)oh};
+        g2d_composite(&target, x, y, &source, &area, G2D_BLEND_LEGACY_COVERAGE);
     }
     free(b1);
     stbi_image_free(b);
@@ -233,17 +190,14 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
     stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
     SHEET_BUFFER *buff = (SHEET_BUFFER *)b1;
 
-    SHEET *front_p = csheet;
-    SHEET_BUFFER *SheetBuffer = (SHEET_BUFFER *)(front_p->buffer);
-    for (int i = 0; i < oh; i++)
+    G2DSurfaceView target = {}, source = {};
+    if (csheet && g2d_view_init_packed(&target, csheet->buffer, csheet->width, csheet->height,
+                                      G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK &&
+        g2d_view_init_packed(&source, buff, (uint32_t)ow, (uint32_t)oh,
+                             G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
     {
-        for (int j = 0; j < ow; j++)
-        {
-            int dst_y = i + y;
-            int dst_x = j + x;
-            if (dst_x < 0 || dst_y < 0 || dst_x >= (int)front_p->width || dst_y >= (int)front_p->height) continue;
-            SheetBuffer[dst_y * front_p->width + dst_x] = buff[i * ow + j];
-        }
+        G2DRect area = {0, 0, (uint32_t)ow, (uint32_t)oh};
+        g2d_blit(&target, x, y, &source, &area, G2D_COPY_RGBA, 0);
     }
     free(b1);
     stbi_image_free(b);

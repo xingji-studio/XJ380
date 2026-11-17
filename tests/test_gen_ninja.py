@@ -122,6 +122,15 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("build out/special/syscall.o: special_cxx special/syscall.cpp", self.text)
         self.assertIn("build out/special/module_abi.o: special_cxx special/module_abi.cpp", self.text)
 
+    def test_2d_core_is_kernel_owned_and_shared_with_graphics(self) -> None:
+        for name in ("surface", "cpu", "driver", "execution", "platform", "exports"):
+            self.assertIn(f"build out/kernel/graphics2d/{name}.o: root_cxx kernel/graphics2d/{name}.cpp", self.text)
+            self.assertNotIn(f"build out/kmod/graphics/kernel/graphics2d/{name}.o:", self.text)
+        exports = (ROOT / "kernel/graphics2d/exports.cpp").read_text()
+        for symbol in ("g2d_fill_rect", "g2d_blit", "g2d_composite", "g2d_surface_create", "g2d_register_driver",
+                       "g2d_unregister_driver", "g2d_submit", "g2d_fence_wait", "g2d_cpu_wait_begin", "g2d_service"):
+            self.assertIn(f"EXPORT_SYMBOL({symbol});", exports)
+
     def test_special_sources_do_not_receive_provider_clear_run_macro(self) -> None:
         special_flags = next(line for line in self.text.splitlines() if line.startswith("SPECIAL_CPP_FLAGS ="))
         self.assertNotIn("OPENXJ380CONFIG_CLEAR_RUN", special_flags)
@@ -134,12 +143,14 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
         kernel_main = special_main[special_main.index('extern "C" void KernelMain') :]
         self.assertIn(
-            "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution), 7, {0xe6, 0xe6, 0xe6});",
+            "rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution),",
             kernel_main,
         )
+        self.assertIn("const int boot_progress_y = (int)boot_debug::reserved_height(fbc);", kernel_main)
+        self.assertIn("boot_progress_y + 7, {0xe6, 0xe6, 0xe6});", kernel_main)
         self.assertIn("draw_boot_progress_logo(*fbc_addr);", kernel_main)
         self.assertIn(
-            "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7,",
+            "rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 10,",
             kernel_main,
         )
         self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("scheduler_start();"))
@@ -149,7 +160,7 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("_binary___graphics_logo_xj380_2_png_start", special_main)
         self.assertIn('"Starting..."', special_main)
         self.assertIn(
-            "rect(fbc, 0, 0, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});",
+            "rect(fbc, 0, debug_top, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});",
             special_main,
         )
         self.assertIn(
