@@ -281,8 +281,12 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
     ntfs_notices = root / "system/licenses/native-ntfs"
     mkdir(ntfs_notices)
-    for name in ("PROVENANCE.md", "SOURCE.json"):
+    for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
+                 "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
         cp(provider_path("driver/fs/ntfs") / name, ntfs_notices)
+    cp(provider_path("docs/NTFS.md"), root / "system/docs/NTFS.md")
+    cp(provider_path("docs/NTFS_WRITE_DESIGN.md"), root / "system/docs/NTFS_WRITE_DESIGN.md")
+    cp(provider_path("docs/NTFS_WINDOWS_ACCEPTANCE.md"), root / "system/docs/NTFS_WINDOWS_ACCEPTANCE.md")
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
     uacpi_notices = root / "system/licenses/third-party/uacpi"
     mkdir(uacpi_notices)

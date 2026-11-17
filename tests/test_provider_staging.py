@@ -75,9 +75,14 @@ class ProviderStagingTests(unittest.TestCase):
                 for name in ("REFERENCES.json", "LWEXT4_BSD_NOTICE.txt"):
                     self.assertEqual((root / "system/licenses/native-ext4" / name).read_bytes(),
                                      (PROVIDER / "driver/fs/ext4" / name).read_bytes())
-                for name in ("PROVENANCE.md", "SOURCE.json"):
+                for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
+                 "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
                     self.assertEqual((root / "system/licenses/native-ntfs" / name).read_bytes(),
                                      (PROVIDER / "driver/fs/ntfs" / name).read_bytes())
+                self.assertEqual((root / "system/docs/NTFS.md").read_bytes(),
+                                 (PROVIDER / "docs/NTFS.md").read_bytes())
+                self.assertEqual((root / "system/docs/NTFS_WRITE_DESIGN.md").read_bytes(),
+                                 (PROVIDER / "docs/NTFS_WRITE_DESIGN.md").read_bytes())
                 self.assertTrue((root / "system/licenses/third-party/fixture.txt").is_file())
                 if filesystem != "fat32":
                     self.assertTrue(link.is_symlink())

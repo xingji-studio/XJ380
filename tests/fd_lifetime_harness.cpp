@@ -178,6 +178,7 @@ static void collect_quiesced_process(pcb_t process)
     if(actual_collection){assert(detach_process_child(process));delete process;}
 }
 static void ext4fs_quiescent_exit() { assert(!locks); }
+static void ntfsfs_quiescent_exit() { assert(!locks); }
 static void fatfs_quiescent_exit() { assert(!locks); }
 static void queue_destroy(lock_queue *queue)
 {

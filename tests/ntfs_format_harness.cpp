@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../OpenXJ380/driver/fs/ntfs/mkfs.h"
-#ifdef XJ_NTFS_NATIVE_READER
 #include "../OpenXJ380/driver/fs/ntfs/native.h"
-#endif
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -76,7 +74,6 @@ int main(int argc, char **argv)
         assert(!error && status.complete && status.io_started && !status.io_failed);
         std::printf("formatted requests=%u\n", disk.requests);
     }
-#ifdef XJ_NTFS_NATIVE_READER
     auto volume = std::make_unique<xjntfs::Volume>();
     auto work   = std::make_unique<xjntfs::Workspace>();
     int  error  = volume->mount(Disk::read, &disk, bytes, *work);
@@ -85,6 +82,5 @@ int main(int argc, char **argv)
     xjntfs::Inode root{};
     assert(!volume->root(root, *work));
     std::printf("native volume mount passed\n");
-#endif
     std::fclose(file);
 }

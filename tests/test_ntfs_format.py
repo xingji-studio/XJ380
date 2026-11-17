@@ -21,13 +21,8 @@ class NtfsFormatTests(unittest.TestCase):
             binary = work / "format"
             flags = ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
                      "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-            native_reader = all((core / name).is_file() for name in ("native.cpp", "native.h", "names.cpp", "format.h"))
-            sources = [str(core / "mkfs.cpp")]
-            if native_reader:
-                flags.append("-DXJ_NTFS_NATIVE_READER")
-                sources.extend(str(core / name) for name in ("native.cpp", "names.cpp"))
-            subprocess.run([*flags, *sources, str(ROOT / "tests/ntfs_format_harness.cpp"), "-o", str(binary)],
-                           check=True)
+            subprocess.run([*flags, str(core / "mkfs.cpp"), str(core / "native.cpp"), str(core / "names.cpp"),
+                            str(ROOT / "tests/ntfs_format_harness.cpp"), "-o", str(binary)], check=True)
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1")
             for mib in (32, 64, 257):
@@ -35,9 +30,7 @@ class NtfsFormatTests(unittest.TestCase):
                     image = work / f"volume-{mib}.img"
                     result = subprocess.run([str(binary), "format", str(image), str(mib)], check=True,
                                             capture_output=True, text=True, env=environment)
-                    self.assertIn("formatted requests=", result.stdout)
-                    if native_reader:
-                        self.assertIn("native volume mount passed", result.stdout)
+                    self.assertIn("native volume mount passed", result.stdout)
                     requests = int(re.search(r"requests=(\d+)", result.stdout)[1])
                     for tool, arguments in (("ntfsfix", ["-n"]), ("ntfsinfo", ["-m"]), ("ntfsls", ["-f", "-l"])):
                         if shutil.which(tool):
@@ -51,9 +44,8 @@ class NtfsFormatTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         result = subprocess.run(["ntfscat", str(image), "/hello.bin"], check=True, capture_output=True)
                         self.assertEqual(result.stdout, data)
-                        if native_reader:
-                            subprocess.run([str(binary), "read", str(image), str(mib)], check=True, env=environment,
-                                           capture_output=True)
+                        subprocess.run([str(binary), "read", str(image), str(mib)], check=True, env=environment,
+                                       capture_output=True)
                         for failure in range(1, requests + 1):
                             result = subprocess.run([str(binary), "fault", str(work / "fault.img"), str(mib), str(failure)],
                                                     capture_output=True, env=environment)

@@ -350,6 +350,7 @@ static void fixture(bool managed = false)
     vfs_set_prepare_unmount(1, nullptr);
     vfs_set_link_node(1, nullptr);
     vfs_set_finalize_node(1, nullptr);
+    vfs_set_name_lookup(1, nullptr);
     vfs_set_unlinked_lifetime(1, false);
     block_creation = block_prepare = stat_clears_error = false;
     block_creation_name = nullptr;
@@ -1095,8 +1096,49 @@ static void path_snapshot_allocation_errors_and_parent_cycle()
     cleanup();
 }
 
+static bool block_canonical;
+
+static int canonical_name(vfs_node_t directory, const char *name, char *output, size_t capacity)
+{
+    assert(!held_locks && readonly_traversals[directory->fsid]);
+    if (strcmp(name, "FiLe") && strcmp(name, "file")) return -ENOENT;
+    if (worker_lookup && block_canonical) pause_at_barrier();
+    assert(capacity >= 5);
+    memcpy(output, "file", 5);
+    return 0;
+}
+
+static void canonical_lookup_keeps_references_and_backend_work_outside_locks()
+{
+    fixture();
+    vfs_set_name_lookup(1, canonical_name);
+    vfs_node_t expected = vfs_child_find(mount_node, "file");
+    vfs_node_t file = vfs_open("/ro/FiLe");
+    assert(file && file == expected && file->refcount == 2);
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_close(file) == 0);
+    assert(!vfs_open("/ro/MISSING") && vfs_last_error() == ENOENT);
+    entered = released = false;
+    block_canonical = true;
+    std::thread worker([expected] {
+        worker_lookup = true;
+        vfs_node_t opened = vfs_open("/ro/FiLe");
+        assert(opened == expected);
+        assert(vfs_close(opened) == 0);
+    });
+    await_barrier();
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_child_find(mount_node, "file") == expected);
+    release_barrier();
+    worker.join();
+    block_canonical = false;
+    vfs_set_name_lookup(1, nullptr);
+    cleanup();
+}
+
 int main()
 {
+    canonical_lookup_keeps_references_and_backend_work_outside_locks();
     mutation_and_links();
     busy_references_and_allocation_failure();
     concurrent_lookup_and_creation();
