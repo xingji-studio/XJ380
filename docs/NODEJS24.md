@@ -627,7 +627,7 @@ python3 tests/run_neutrino_qemu.py --artifact-dir /tmp/neutrino-web-4cpu \
 | 原始 `neutrino web` / `npm run neutrino:web` | 通过 / 通过 | 通过 / 通过 |
 | Neutrino HTTP、鉴权、配置读写、正常关闭 | 20 次通过 | 20 次通过 |
 | 观察到的全部后代回收、控制器与 shell FD 恢复 | 通过 | 通过 |
-| 默认 JIT、两条实际完成的 TurboFan 优化记录 | 通过 | 通过 |
+| 默认 JIT、实际完成的 TurboFan 优化记录 | 通过 | 通过 |
 | 原有 Node HTTP 与第二终端、控制中心输入绘制 | 9 次通过 | 9 次通过 |
 
 外部观察的直接入口 / npm 入口总启动耗时分别为 14.537 / 19.917 秒和 10.134 / 14.629 秒；
