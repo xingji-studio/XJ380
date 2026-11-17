@@ -12,6 +12,15 @@ function xj380HotLoop(seed) {
 async function main() {
     assert.equal(process.version, 'v24.22.3');
     assert(!process.execArgv.includes('--jitless'));
+    // Keep the function hot while the default concurrent optimizer compiles
+    // and installs its code. A single short loop can exit after Maglev OSR
+    // without reaching the TurboFan completion required by the inspector.
+    let warmup = 0;
+    for (let batch = 0; batch < 20; batch++) {
+        for (let index = 0; index < 1000; index++) warmup = (warmup + xj380HotLoop(index)) | 0;
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(warmup, 1335284336);
     let value = 0;
     for (let index = 0; index < 2000; index++) value = xj380HotLoop(value);
     assert.equal(value, -296967296);

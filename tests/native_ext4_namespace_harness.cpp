@@ -472,8 +472,19 @@ static void torn_root(const std::vector<uint8_t> &original, const std::string &o
         require(session->create(2, "torn-root-created", 0100644, 17, 19, seconds, created) == -EIO &&
                 device.short_seen && session->failed(), "inject short root inode checkpoint");
         device.current = device.durable;
+        require(session->view().read_inode(2, created) == -EIO, "failed session quarantines reads");
         if (field == fields[0])
-            require(session->view().read_inode(2, created) == -EUCLEAN, "home root checksum is invalid");
+        {
+            // A failed writer deliberately refuses further reads. Inspect the
+            // torn inode with a fresh raw reader and the original clean
+            // superblock, so journal-recovery flags cannot hide the checksum
+            // failure. Keep the actual failed device intact for replay below.
+            Device strict(original);
+            memcpy(strict.current.data() + root_offset, device.durable.data() + root_offset, inode_bytes);
+            Volume damaged = {};
+            require(damaged.mount(read_device, &strict, strict.current.size()) == -EUCLEAN,
+                    "raw torn root checksum is invalid");
+        }
         session = std::make_unique<WriteSession>();
         require(session->open(io(device), *workspace) == 0, "bootstrap recovery repairs root inode");
         created = find(*session, 2, "torn-root-created");

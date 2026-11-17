@@ -49,6 +49,17 @@ class Ext4SourcePolicyTests(unittest.TestCase):
     def test_valid_first_party_inventory(self):
         self.assertEqual(POLICY.audit(self.root), ["ext4.cpp", "native.cpp", "native.h"])
 
+    def test_shared_checksum_header_has_the_native_include_boundary(self):
+        header = self.driver / "crc32c.h"
+        header.write_text(NOTICE + "#pragma once\n#include <stdint.h>\n")
+        self.record_sources()
+        self.assertIn("crc32c.h", POLICY.audit(self.root))
+        with header.open("a") as stream:
+            stream.write("#include <stdio.h>\n")
+        self.record_sources()
+        with self.assertRaisesRegex(POLICY.PolicyError, "unapproved native include"):
+            POLICY.audit(self.root)
+
     def test_missing_manifest_fails_closed(self):
         (self.driver / "SOURCE.json").unlink()
         with self.assertRaisesRegex(POLICY.PolicyError, "cannot read SOURCE.json"):
