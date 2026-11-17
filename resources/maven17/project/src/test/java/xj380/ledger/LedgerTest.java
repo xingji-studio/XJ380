@@ -99,5 +99,11 @@ class LedgerTest {
         assertTrue(System.getProperty("java.vm.info").contains("mixed"));
         assertFalse(ManagementFactory.getRuntimeMXBean().getInputArguments().contains("-Xint"));
         assertNotNull(System.getProperty("surefire.real.class.path"));
+        var random = new java.security.SecureRandom();
+        assertEquals("NativePRNG", random.getAlgorithm());
+        byte[] first = new byte[32], second = new byte[32];
+        random.nextBytes(first);
+        random.nextBytes(second);
+        assertFalse(java.util.Arrays.equals(first, second));
     }
 }

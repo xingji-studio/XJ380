@@ -148,6 +148,11 @@ IMAGE_MAVEN17=1 VDISK_IMAGE=out/XJ380-jdk17-maven.img \
 `IMAGE_MAVEN17=1` 同时启用上述 JDK。缓存为 `Bf/maven-cache`，可用 `MAVEN_CACHEDIR`
 指定。`mvn17` 通过独立启动脚本设置同一显式 JDK profile，利用 `JDK_JAVA_OPTIONS`
 让 Surefire 等后续 JVM 也保留兼容参数和默认 JIT；上游 Maven 和 JDK 文件保持不变。
+Maven 入口还显式设置 `-Djava.security.egd=file:/dev/urandom`，使用系统已有的安全随机设备。
+XJ380 尚未提供 `/dev/random`，JDK 的默认选择会退回成本很高的线程熵采样。
+`/dev/urandom` 使用已初始化的 RDSEED、virtio-rng 或 RDRAND 熵源和独立 ChaCha20 生成器，
+没有安全熵源时返回错误。JUnit 同时检查独立测试 JVM 选择原版 JDK 的 `NativePRNG` 并能读取随机字节。
+
 
 镜像中的 `/apps/java/ledger-service` 是多文件 HTTP JSON 持久化服务的源码项目，固定
 Gson 2.15.0、JUnit 6.1.3 及各 Maven 插件版本。可复制到自己的用户目录后执行：

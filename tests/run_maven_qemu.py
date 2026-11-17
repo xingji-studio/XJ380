@@ -64,16 +64,25 @@ def prepare(stage, work, token, proxy):
     assert not (home / "maven-out").exists() and not (home / ".m2").exists()
     assert not (stage / "apps/java/ledger-service/target").exists()
     (home / "maven-settings.xml").write_text(settings(proxy))
+    (home / "SecureRandomProbe.java").write_bytes((jdk.ROOT / "tests/SecureRandomProbe.java").read_bytes())
     command = ["/usr/bin/jdk17-maven-regression", "/users/runtimeprobe/maven-out", token,
                "/users/runtimeprobe/maven-settings.xml"]
-    script = (
-        "if [ ! -f /users/runtimeprobe/.jdk-started ]; then\n"
-        "  : > /users/runtimeprobe/.jdk-started\n"
-        "  export PATH=/usr/bin:/bin\n"
-        "  unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS CLASSPATH MAVEN_OPTS MAVEN_ARGS\n"
-        f"  {shlex.join(command)} > /users/runtimeprobe/maven.txt 2>&1\n"
-        "  printf '%s\\n' $? > /users/runtimeprobe/maven.status\n"
-        f"  printf 'JDK_%s %s\\n' DONE {token} > /users/runtimeprobe/done.txt\nfi\n")
+    script = rf"""if [ ! -f /users/runtimeprobe/.jdk-started ]; then
+  : > /users/runtimeprobe/.jdk-started
+  export PATH=/usr/bin:/bin
+  unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS CLASSPATH MAVEN_OPTS MAVEN_ARGS
+  java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/SecureRandomProbe.java > /users/runtimeprobe/entropy.txt 2>&1
+  entropy_status=$?
+  printf '%s\n' "$entropy_status" > /users/runtimeprobe/entropy.status
+  if [ "$entropy_status" -eq 0 ]; then
+    {shlex.join(command)} > /users/runtimeprobe/maven.txt 2>&1
+    printf '%s\n' $? > /users/runtimeprobe/maven.status
+  else
+    printf '%s\n' "$entropy_status" > /users/runtimeprobe/maven.status
+  fi
+  printf 'JDK_%s %s\n' DONE {token} > /users/runtimeprobe/done.txt
+fi
+"""
     (home / ".bashrc").write_text(script)
     (work / "guest-script.sh").write_text(script)
     project = stage / "apps/java/ledger-service"
@@ -103,6 +112,8 @@ def check_build_output(text):
 def inspect(evidence, token):
     home = evidence / "runtimeprobe"
     work = home / "maven-out"
+    assert (home / "entropy.status").read_text().strip() == "0", "JDK OS random provider failed"
+    assert (home / "entropy.txt").read_text().strip() == "NATIVE_PRNG_PASS"
     assert (home / "maven.status").read_text().strip() == "0"
     for step in ("version", "online", "offline", "dependencies", "lifecycle"):
         assert (work / (step + ".status")).read_text().strip() == "0", "Maven guest step failed: " + step
