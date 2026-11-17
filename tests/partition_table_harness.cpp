@@ -83,8 +83,157 @@ struct Disk
     }
 };
 
+static void set32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        p[i] = uint8_t(value >> (i * 8));
+}
+
+static void seal_header(Disk &disk, uint64_t lba)
+{
+    auto &header = disk.sectors[lba];
+    set32(header.data() + 16, 0);
+    set32(header.data() + 16, crc32(header.data(), 92));
+}
+
+static void seal_arrays(Disk &disk)
+{
+    std::array<uint8_t, 16384> entries{};
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        std::memcpy(entries.data() + i * 512, disk.sectors[2 + i].data(), 512);
+        disk.sectors[disk.bytes / 512 - 33 + i] = disk.sectors[2 + i];
+    }
+    for (uint64_t lba : std::array<uint64_t, 2>{1, disk.bytes / 512 - 1})
+    {
+        set32(disk.sectors[lba].data() + 88, crc32(entries.data(), entries.size()));
+        seal_header(disk, lba);
+    }
+}
+
+static void pmbr_compatibility_and_diagnostics()
+{
+    Disk disk;
+    disk.bytes = 500118192ULL * 512;
+    auto before = std::make_unique<Table>(), after = std::make_unique<Table>(), scratch = std::make_unique<Table>();
+    uint8_t disk_guid[16] = {1}, root_guid[16] = {2}, foreign_guid[16] = {3}, new_guid[16] = {4};
+    assert(crc32("123456789", 9) == 0xcbf43926U);
+    assert(load(disk.device(), *before) == 0 && before->scheme == Scheme::Empty);
+    assert(initialize(disk.bytes, disk_guid, *after) == 0);
+    unsigned number = 0;
+    assert(create(*after, Alignment, 300 * Alignment, root_guid, Filesystem::Ext4, false, number) == 0);
+    assert(create(*after, 320 * Alignment, 160 * Alignment, foreign_guid, Filesystem::Ntfs, false, number) == 0);
+    assert(commit(disk.device(), *before, *after, *scratch) == 0);
+
+    LoadDiagnostic diagnostic{};
+    disk.reset();
+    assert(load(disk.device(), *before, &diagnostic) == 0 && !diagnostic.reason && !diagnostic.pmbr_size_saturated);
+    assert(!disk.writes);
+    Disk saturated = disk;
+    set32(saturated.sectors[0].data() + 458, 0xffffffffU);
+    saturated.reset();
+    assert(load(saturated.device(), *before, &diagnostic) == 0 && diagnostic.pmbr_size_saturated && !diagnostic.reason);
+    assert(before->scheme == Scheme::Gpt && before->count == 128 && !saturated.writes);
+    unsigned load_requests = saturated.requests;
+
+    auto refused = [&](Disk candidate, int error, const char *reason, uint64_t lba, unsigned slot = 0) {
+        candidate.reset();
+        LoadDiagnostic evidence{};
+        assert(load(candidate.device(), *scratch, &evidence) == error);
+        assert(evidence.reason && std::strcmp(evidence.reason, reason) == 0);
+        assert(evidence.lba == lba && evidence.slot == slot && !candidate.writes && !candidate.after_failure);
+        return evidence;
+    };
+    Disk bad = saturated;
+    set32(bad.sectors[0].data() + 458, uint32_t(disk.bytes / 512 - 2));
+    auto evidence = refused(bad, -22, "protective-mbr-size", 0, 1);
+    assert(evidence.actual == disk.bytes / 512 - 2 && evidence.expected == disk.bytes / 512 - 1);
+    bad = saturated;
+    set32(bad.sectors[0].data() + 454, 2);
+    refused(bad, -22, "protective-mbr-start", 0, 1);
+    bad = saturated;
+    bad.sectors[0][510] ^= 1;
+    refused(bad, -22, "protective-mbr-signature", 0);
+    bad = saturated;
+    bad.sectors[0][450] = 7;
+    refused(bad, -95, "hybrid-mbr", 0, 1);
+    bad = saturated;
+    std::memcpy(bad.sectors[0].data() + 462, bad.sectors[0].data() + 446, 16);
+    refused(bad, -22, "protective-mbr-count", 0);
+    bad = saturated;
+    bad.sectors[1][16] ^= 1;
+    refused(bad, -22, "primary-header-crc", 1);
+    bad = saturated;
+    bad.sectors[disk.bytes / 512 - 1][16] ^= 1;
+    evidence = refused(bad, -22, "backup-header-crc", disk.bytes / 512 - 1);
+    assert(evidence.actual != evidence.expected);
+    bad = saturated;
+    bad.sectors[disk.bytes / 512 - 1] = {};
+    refused(bad, -22, "backup-header-signature", disk.bytes / 512 - 1);
+    bad = saturated;
+    bad.sectors[disk.bytes / 512 - 33][0] ^= 1;
+    refused(bad, -22, "backup-array-mismatch", disk.bytes / 512 - 33);
+    bad = saturated;
+    bad.sectors[2][0] ^= 1;
+    bad.sectors[disk.bytes / 512 - 33][0] ^= 1;
+    refused(bad, -22, "partition-array-crc", 2);
+    bad = saturated;
+    bad.sectors[disk.bytes / 512 - 1][56] ^= 0x80;
+    seal_header(bad, disk.bytes / 512 - 1);
+    refused(bad, -22, "gpt-disk-guid-mismatch", disk.bytes / 512 - 1);
+    bad = saturated;
+    set32(bad.sectors[disk.bytes / 512 - 1].data() + 40, 35);
+    seal_header(bad, disk.bytes / 512 - 1);
+    refused(bad, -22, "gpt-first-usable-mismatch", disk.bytes / 512 - 1);
+    bad = saturated;
+    set32(bad.sectors[disk.bytes / 512 - 1].data() + 80, 127);
+    seal_header(bad, disk.bytes / 512 - 1);
+    refused(bad, -22, "gpt-entry-count-mismatch", disk.bytes / 512 - 1);
+    bad = saturated;
+    set32(bad.sectors[2].data() + 128 + 32, Alignment);
+    seal_arrays(bad);
+    refused(bad, -22, "partition-overlap", 2, 2);
+    bad = saturated;
+    std::memcpy(bad.sectors[2].data() + 128 + 16, bad.sectors[2].data() + 16, 16);
+    seal_arrays(bad);
+    refused(bad, -22, "partition-guid-duplicate", 2, 2);
+    bad = saturated;
+    set32(bad.sectors[2].data() + 32, 1);
+    seal_arrays(bad);
+    refused(bad, -22, "partition-range", 2, 1);
+
+    for (unsigned fail = 1; fail <= load_requests; ++fail)
+    {
+        Disk fault = saturated;
+        fault.reset();
+        fault.fail = fail;
+        assert(load(fault.device(), *scratch, &diagnostic) == -5 && diagnostic.reason);
+        assert(fault.failed && !fault.after_failure && !fault.writes);
+    }
+
+    // Editing a compatible disk retains the exact protective MBR bytes and
+    // foreign entry. The ordinary backup-first/flush/readback commit still runs.
+    saturated.reset();
+    assert(load(saturated.device(), *before) == 0);
+    *after = *before;
+    assert(create(*after, 600 * Alignment, 100 * Alignment, new_guid, Filesystem::Ext4, false, number) == 0);
+    auto mbr = saturated.sectors[0];
+    assert(commit(saturated.device(), *before, *after, *scratch) == 0 && saturated.writes);
+    assert(saturated.sectors[0] == mbr && std::memcmp(before->entries + 128, scratch->entries + 128, 128) == 0);
+    assert(load(disk.device(), *scratch, &diagnostic) == 0 && !diagnostic.reason && !diagnostic.pmbr_size_saturated);
+
+    Disk large;
+    large.bytes = 4ULL * 1024 * 1024 * MiB;
+    assert(load(large.device(), *before) == 0);
+    assert(initialize(large.bytes, disk_guid, *after) == 0);
+    assert(commit(large.device(), *before, *after, *scratch) == 0);
+    assert(load(large.device(), *scratch, &diagnostic) == 0 && !diagnostic.pmbr_size_saturated);
+    std::printf("saturated PMBR accepted; strict GPT diagnostics and %u scan I/O failures passed\n", load_requests);
+}
+
 int main(int argc, char **argv)
 {
+    pmbr_compatibility_and_diagnostics();
     auto    before = std::make_unique<Table>(), after = std::make_unique<Table>(), scratch = std::make_unique<Table>();
     uint8_t disk_guid[16] = {1}, root_guid[16] = {2}, esp_guid[16] = {3}, foreign_guid[16] = {4};
     Disk    d;

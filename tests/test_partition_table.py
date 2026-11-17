@@ -27,6 +27,7 @@ class PartitionTableTests(unittest.TestCase):
             result = subprocess.run([str(binary), str(image)], env=environment, check=True,
                                     capture_output=True, text=True)
             self.assertIn("foreign entries and data preserved", result.stdout)
+            self.assertIn("saturated PMBR accepted; strict GPT diagnostics", result.stdout)
             if shutil.which("sgdisk"):
                 result = subprocess.run(["sgdisk", "-v", str(image)], check=True,
                                         capture_output=True, text=True)
