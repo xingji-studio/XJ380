@@ -125,6 +125,13 @@ int main()
                             "-I", str(ROOT), str(program), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=10)
 
+    def test_power_action_uses_the_preemptible_graphics_scope(self):
+        source = (ROOT / "special/syscall.cpp").read_text()
+        start = source.index("    case XAPI_POWER_ACTION:\n")
+        dispatch = source[start:source.index("    case XAPI_RUN:\n", start)]
+        self.assertIn("dispatch_preemptible_graphics(syscall_number, regs)", dispatch)
+        self.assertNotIn("OpenXJ380Socket_DispatchSyscall(syscall_number, regs)", dispatch)
+
 
 if __name__ == "__main__":
     unittest.main()

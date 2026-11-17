@@ -820,7 +820,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_POWER_ACTION:
-        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        // Power shutdown may evaluate AML and service EC work. Keep the same
+        // preemptible task context as the rest of the graphics syscall path;
+        // the direct shortcut bridge already runs from that context.
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_RUN:
     case XAPI_RUN_ARGS:
