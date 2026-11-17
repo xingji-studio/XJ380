@@ -103,6 +103,20 @@ int write_serial_fmt(const char *, ...);
                                  function(lazy,'void mm_op_lock_acquire('),
                                  function(lazy,'void mm_op_lock_release('),guard))
             write('actual.inc', actual)
+            # Successful exec abandons the C dispatcher stack. Execute its
+            # actual final handoff, intercepting only the user-mode transfer.
+            # Earlier image/FD/IPC reclamation must have completed first.
+            image = function(pcb, 'uint64_t process_execve(')
+            handoff = image.index('    switch_task_to_user_mode(current_task);')
+            self.assertGreater(handoff, image.index('free_owned_pointer_queue(old_virt_queue);'))
+            self.assertGreater(handoff, image.index('free_envp(kargv);'))
+            entry = function(pcb, 'static void switch_task_to_user_mode(')
+            tail = entry.rindex('    close_interrupt;')
+            end = entry.index('    write_kgsbase(', tail)
+            self.assertGreater(tail, entry.index('free(new_path);'))
+            self.assertGreater(tail, entry.index('build_user_stack('))
+            write('exec_transfer.inc', 'static void exec_transfer(tcb_t task, page_directory_t *target_dir)\n{\n'
+                  + entry[tail:end] + '    test_user_transfer(task);\n}\n')
             write('test.cpp', r'''
 #include <atomic>
 #include <chrono>
@@ -132,6 +146,19 @@ static void kill_proc0(pcb_t p) { assert(!p->kernel_operation_pins); }
 static mutex_t user_memory_lock={SPIN_INIT,MUTEX_UNLOCKED,nullptr,nullptr,0,true};
 static mutex_t ahci_operate_lock={SPIN_INIT,MUTEX_UNLOCKED,nullptr,nullptr,0,false};
 #include "actual.inc"
+struct Transferred {};
+static unsigned transfers=0;
+struct page_directory_t {} user_directory;
+static page_directory_t *active_directory=&user_directory;
+static page_directory_t *get_current_directory() { assert(!irq_enabled); return active_directory; }
+static void switch_page_directory(page_directory_t *value) { assert(!irq_enabled); active_directory=value; }
+#define close_interrupt disable_intr()
+static void test_user_transfer(tcb_t task) {
+    assert(task==current && !spin_depth && !irq_enabled);
+    assert(!task->kernel_boundary_depth && !task->kernel_operation_depth && !task->kernel_exit_pending);
+    ++transfers; throw Transferred{};
+}
+#include "exec_transfer.inc"
 struct Fixture {
     process_control_block process;
     thread_control_block a,b;
@@ -228,12 +255,52 @@ static void reject_late_admission() {
     try { kernel_operation_enter(); } catch (const Parked &) { parked=true; }
     assert(parked && !f.a.kernel_operation_depth && !f.process.kernel_operation_pins);
 }
+static void repeated_exec_and_later_exit() {
+    Fixture f;
+    unsigned before=transfers;
+    for (unsigned image=0; image<3; ++image) {
+        // Model an exec syscall whose dispatcher frame is abandoned, rather
+        // than destroyed by C++ stack unwinding at the user-mode transfer.
+        kernel_boundary_enter();
+        mm_op_lock_acquire(); mm_op_lock_release();
+        bool transferred=false;
+        try { exec_transfer(&f.a,&user_directory); } catch (const Transferred &) { transferred=true; }
+        assert(transferred && !f.a.kernel_boundary_depth && !f.process.kernel_operation_pins);
+        enable_intr(); // The intercepted iret would restore the user IF bit.
+    }
+    assert(transfers==before+3);
+    KernelBoundaryScope later;
+    mm_op_lock_acquire(); kill_thread(&f.a); mm_op_lock_release();
+    boundary_exit(later);
+    assert(f.a.status==DEATH && !f.process.kernel_operation_pins && !f.a.kernel_boundary_depth);
+}
+static void initial_entry_without_syscall() {
+    Fixture f; page_directory_t bootstrap_directory;
+    active_directory=&bootstrap_directory;
+    bool transferred=false;
+    try { exec_transfer(&f.a,&user_directory); } catch (const Transferred &) { transferred=true; }
+    assert(transferred && active_directory==&user_directory && !f.a.kernel_boundary_depth);
+    assert(!f.process.kernel_operation_pins && !spin_depth);
+}
+static void exec_cancelled_before_user_transfer() {
+    Fixture f;
+    unsigned before=transfers, notified=notifications;
+    kernel_boundary_enter();
+    mm_op_lock_acquire(); kill_proc(&f.process,91,true); mm_op_lock_release();
+    assert(f.a.kernel_operation_pinned && !f.a.kernel_operation_depth && f.a.kernel_boundary_depth==1);
+    bool parked=false;
+    try { exec_transfer(&f.a,&user_directory); } catch (const Parked &) { parked=true; }
+    assert(parked && transfers==before && notifications==notified+1);
+    assert(f.process.status==ZOMBIE && f.a.status==DEATH && !f.process.kernel_operation_pins);
+    assert(!f.a.kernel_boundary_depth && !f.a.kernel_operation_depth && !spin_depth);
+}
 int main() {
     system_process.pid=0;
     nested_single_exit(); group_exit(true); group_exit(false);
     already_waiting(false); already_waiting(true); group_with_waiter(); reject_late_admission();
+    initial_entry_without_syscall(); repeated_exec_and_later_exit(); exec_cancelled_before_user_transfer();
     assert(!spin_depth && yields>0);
-    puts("Production termination: nested locks, group exit, queued waiters and admission passed");
+    puts("Production termination: locks, group exit, waiters, admission, repeated exec and cancelled transfer passed");
 }
 '''.replace('MUTEX_SOURCE',str(ROOT/'OpenXJ380/kernel/task/mutex.cpp')))
             binary=work/'test'

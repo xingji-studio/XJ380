@@ -188,7 +188,12 @@ POSIX 实时时钟从一次 CMOS UTC 采样建立纪元，之后用 HPET 的连�
 `tests/run_java_pipe_qemu.py` 另外覆盖三轮 ProcessBuilder 双向握手、stderr、EOF、
 跨越管道缓冲区大小的数据和小块文件写入。
 同一回归还连续启动四个带十二条活跃 park 线程的子 JVM，检查 `System.exit`、
-父进程 `waitFor` 和输出 EOF 均能完成。Futex 等待在任务终止时先移除等待节点，
+父进程 `waitFor` 和输出 EOF 均能完成。其中两轮由另一条线程请求退出，主线程
+持续定位写入并刷新同一个 64 KiB 文件，覆盖退出时仍持有文件和 DMA 资源的情况。
+成功 `exec` 在用户栈和标准流准备完毕、切换到用户态之前显式完成 syscall 边界；
+该路径不会返回 C++ dispatcher，依靠析构函数会使边界计数逐次累积，阻止后续
+受保护退出完成。失败的 `exec` 保留普通返回路径的清理。
+Futex 等待在任务终止时先移除等待节点，
 再交出终止栈；syscall 等待期间允许定时器中断，避免阻塞退出进程的描述符回收。
 
 资源基线在一次子进程和文件 I/O 预热后建立：原版 JDK 的 NIO 会延迟创建共享 `preCloseFD`。
