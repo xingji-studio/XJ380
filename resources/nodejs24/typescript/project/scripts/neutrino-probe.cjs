@@ -8,7 +8,9 @@ const [output, token] = process.argv.slice(2);
 const directory = path.join(output, 'neutrino-home');
 const statusFile = path.join(directory, 'background.json');
 const mode = process.env.XJ380_NEUTRINO_LAUNCH || 'serve';
-const report = {status: 'RUNNING', token, runtime: process.version, execArgv: process.execArgv, mode};
+const launch = process.env.XJ380_NEUTRINO_COMMAND || 'npm';
+const report = {status: 'RUNNING', token, runtime: process.version, execArgv: process.execArgv,
+    nodeOptions: process.env.NODE_OPTIONS || null, mode, launch};
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function save(name, value) {
     const destination = path.join(output, name), temporary = destination + '.tmp-' + process.pid;
@@ -20,6 +22,25 @@ async function waitFor(predicate, label) {
     while (!predicate()) { assert(Date.now() < deadline, 'timeout: ' + label); await sleep(100); }
 }
 let child, service;
+const descendants = new Set();
+function observeChildren() {
+    const parents = [];
+    for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+            const status = fs.readFileSync('/proc/' + entry + '/status', 'utf8');
+            const parent = /^PPid:\s+(\d+)/m.exec(status);
+            if (parent) parents.push([Number(entry), Number(parent[1])]);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    let changed;
+    do {
+        changed = false;
+        for (const [pid, parent] of parents) if (descendants.has(parent) && !descendants.has(pid)) {
+            descendants.add(pid); changed = true;
+        }
+    } while (changed);
+}
 async function main() {
     assert.equal(process.version, 'v24.22.3'); assert.deepEqual(process.execArgv, []); assert(!process.env.NODE_OPTIONS);
     assert(!fs.existsSync(directory), 'Neutrino must start with a fresh isolated configuration');
@@ -27,10 +48,16 @@ async function main() {
     const baseline = fds(process.pid), shell = Number(process.env.XJ380_PROBE_SHELL_PID), shellFDs = shell ? fds(shell) : [];
     report.baselineFDs = baseline;
     let stdout = '', stderr = '', closed;
-    assert(['serve', 'web'].includes(mode));
+    assert(['serve', 'web'].includes(mode)); assert(['npm', 'direct'].includes(launch));
+    const command = launch === 'direct' ? path.join(process.cwd(), 'node_modules/.bin/neutrino') : 'npm';
+    const args = launch === 'direct' ? (mode === 'web' ? ['web', '--no-tray'] : ['background', 'run', '--no-tray']) :
+        ['run', 'neutrino:' + mode, '--'];
+    args.push('--port', '18080', '--host', '0.0.0.0');
+    report.command = [command, ...args];
     const startedAt = Date.now();
-    child = spawn('npm', ['run', 'neutrino:' + mode, '--', '--port', '18080', '--host', '0.0.0.0'], {
+    child = spawn(command, args, {
         env: {...process.env, NEUTRINO_HOME: directory, NEUTRINO_API_PORT: '0'}, stdio: ['ignore', 'pipe', 'pipe']});
+    descendants.add(child.pid);
     child.stdout.on('data', bytes => { stdout += bytes; fs.writeFileSync(path.join(output, 'neutrino-web.txt'), stdout); });
     child.stderr.on('data', bytes => { stderr += bytes; fs.writeFileSync(path.join(output, 'neutrino-web.stderr'), stderr); });
     child.once('close', (code, signal) => { closed = {code, signal}; });
@@ -44,6 +71,12 @@ async function main() {
     assert.equal(service.owner_pids.length, mode === 'web' ? 1 : 0);
     if (mode === 'serve') assert.equal(service.resident, true);
     report.npmPid = child.pid; report.servicePid = service.pid; report.ownerPid = service.owner_pids[0] || null;
+    if (launch === 'direct' && mode === 'web') assert.equal(report.ownerPid, child.pid);
+    report.serviceArgv = fs.readFileSync('/proc/' + service.pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+    assert(!report.serviceArgv.some(arg => /^--(?:jitless|no-opt|no-turbofan)(?:=|$)/.test(arg)));
+    descendants.add(service.pid); if (report.ownerPid) descendants.add(report.ownerPid);
+    observeChildren();
+    const observer = setInterval(observeChildren, 500); observer.unref();
     save('neutrino.json', report);
     // This credential belongs solely to this disposable VM. The host needs it
     // for the upstream service's authenticated ping and graceful stop endpoints.
@@ -55,6 +88,11 @@ async function main() {
     await waitFor(() => closed !== undefined, 'Neutrino owner exit');
     assert.deepEqual(closed, {code: 0, signal: null});
     await waitFor(() => (!report.ownerPid || !exists(report.ownerPid)) && !exists(child.pid), 'Neutrino owner/npm reaped');
+    observeChildren();
+    await waitFor(() => { observeChildren(); return [...descendants].every(pid => !exists(pid)); },
+        'Neutrino descendants reaped');
+    clearInterval(observer);
+    report.descendantPids = [...descendants].sort((a, b) => a - b); report.descendantsReaped = true;
     assert.deepEqual(fds(process.pid), baseline); if (shell) assert.deepEqual(fds(shell), shellFDs);
     report.finalFDs = fds(process.pid);
     report.status = 'PASS'; report.exit = closed; report.auth = true;
@@ -64,7 +102,15 @@ async function main() {
     console.log('NEUTRINO_WEB_PASS', token);
 }
 main().catch(error => {
-    report.status = 'FAIL'; report.error = error.stack; save('neutrino.json', report); console.error(error);
-    for (const pid of [service?.pid, report.ownerPid, child?.pid]) if (pid && exists(pid)) process.kill(pid, 'SIGTERM');
+    report.status = 'FAIL'; report.error = error.stack;
+    report.descendantPids = [...descendants].filter(Number.isInteger).sort((a, b) => a - b);
+    report.remainingProcesses = report.descendantPids.filter(exists).map(pid => {
+        try { return {pid, status: fs.readFileSync('/proc/' + pid + '/status', 'utf8')}; }
+        catch (error) { return {pid, error: error.code}; }
+    });
+    save('neutrino.json', report); console.error(error);
+    for (const pid of new Set([service?.pid, report.ownerPid, child?.pid, ...descendants])) if (pid && exists(pid)) {
+        try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
     process.exitCode = 1;
 });

@@ -81,7 +81,21 @@ class NativeExt4Tests(unittest.TestCase):
         arguments = ["mke2fs", "-q", "-F", "-t", "ext4", "-b", str(block), "-I", "256", "-O",
                      features or "^orphan_file", "-E", "lazy_itable_init=0,lazy_journal_init=0",
                      "-d", cls.files, image]
-        command(*arguments)
+        try:
+            command(*arguments)
+        except subprocess.CalledProcessError as error:
+            # Older mke2fs predates orphan_file and cannot even disable it.
+            # Its default already omits that feature; retain every other flag.
+            feature_index = arguments.index("-O") + 1
+            selected = arguments[feature_index].split(",")
+            if b"Invalid filesystem option set:" not in error.stderr or "^orphan_file" not in selected:
+                raise
+            selected.remove("^orphan_file")
+            if selected:
+                arguments[feature_index] = ",".join(selected)
+            else:
+                del arguments[feature_index - 1:feature_index + 1]
+            command(*arguments)
         command("e2fsck", "-fn", image)
 
     def run_reader(self, image, action, *arguments, check=True):

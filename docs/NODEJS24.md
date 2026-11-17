@@ -479,9 +479,9 @@ NEUTRINO_HOME="$HOME/neutrino-demo" npm run neutrino:serve -- --port 8765
 `uv_interface_addresses returned Unknown system error 97`。glibc 的 `getifaddrs()` 使用
 `AF_NETLINK` 查询网卡，原兼容层拒绝该地址族；这不是单凭启动超时就能判定的性能问题。
 本阶段补齐查询后端后验收直接服务命令，同时保留所有原始失败记录。
-修复后的四核定向复测中，普通 `neutrino web` 仍报后台服务不可达，没有后台状态文件；该启动方式
-尚未通过，不能仅凭它具有 12 秒上限就认定剩余故障全部属于模拟器性能。当前使用上面的原版
-`background run` 命令启动 Web 服务；普通分离启动器的诊断列为后续范围。
+该阶段修复后的四核定向复测中，普通 `neutrino web` 仍报后台服务不可达，没有后台状态文件；
+当时尚未通过，不能仅凭它具有 12 秒上限就认定剩余故障全部属于模拟器性能。本节的历史验收使用
+上面的原版 `background run` 命令；合并后的官方分离启动器修复与验收见下文。
 没有修改 Neutrino 包、关闭登录鉴权或关闭 JIT。`NEUTRINO_HOME` 将配置与测试数据放在专属目录。
 默认登录密码是上游默认值 114514；验收只访问临时镜像的本机转发端口。
 
@@ -560,3 +560,88 @@ QEMU，这些耗时仅是本轮观察值。
 `e3e4e7d47db02f80ef0504829b9801ee25795e79eec09277d3904c5ff06876fc`。
 它包含原版 Node/npm 和 `/apps/nodejs24/typescript/project` 源码，首次启动走正常账号创建流程，
 没有验收账号、预装项目依赖或编译缓存。镜像元数据在 `out/typescript24/release.json`。
+
+
+## 官方 neutrino web 分离启动器
+
+本阶段继续使用原版 Node.js 24.22.3、npm 11.19.1 和 `@xingjisoft/neutrino` 0.7.0，
+目标是实际运行 `neutrino web`，由它创建分离的服务进程。`npm run neutrino:web` 也调用同一
+上游入口。下列命令在已完成 `npm ci` 的项目中择一执行；每次使用独立的配置目录：
+
+```sh
+PATH="$PWD/node_modules/.bin:$PATH" NEUTRINO_HOME="$HOME/neutrino-web-direct" \
+    neutrino web --no-tray --port 8765 --host 0.0.0.0
+NEUTRINO_HOME="$HOME/neutrino-web-npm" \
+    npm run neutrino:web -- --port 8765 --host 0.0.0.0
+```
+
+根据实际 QEMU 故障，修复了三个内核路径：
+
+- ext4 普通文件读取使用已有的连续块验证和最多 32 块合并读取，减少 ELF、共享库加载时的
+  单块设备命令。空洞、未写入 extent 和不连续映射仍由原生读取器验证；目录和符号链接保持
+  单块读取，没有引入预读缓存或第三方文件系统代码。
+- 阻塞 `wait4` 在没有退出消息时使用 1 ms 的调度睡眠，让单核上的 Node 子进程获得 CPU。
+  等待前不保留子进程或 IPC 指针，醒来重新执行原有的生命周期固定和领取协议；WNOHANG
+  仍立即返回。IRQ 作用域允许等待时抢占，并在返回前恢复入口状态；待处理信号返回 EINTR。
+- 内核接管的 Linux 子进程可能在接管之后才退出为 ZOMBIE。永久内核父进程的回收器现在
+  可以领取这些子进程，仍检查操作引用、CPU 引用、wait 所有者和 FD 清理状态。普通父进程
+  的僵尸子进程继续留给 waitpid。
+
+上游 `dist/background.js` 的 `START_TIMEOUT_MS = 12_000` 保持原样。该窗口从同步 spawn
+返回后开始计算，不等于外部观察的整个 CLI 启动耗时；验收要求原始启动器自己报告服务已就绪，
+没有在超时后切换到直接服务命令。
+
+专用验收器复用先前真实客体 `npm ci` 安装的固定项目，而不重复冷安装。启动前后逐一比较
+89 个 SRI 固定 tarball 的 1488 个原始文件，其中 Neutrino 为 236 个文件；锁文件、上游脚本
+和启动窗口均不得改变。每种 CPU 配置使用一次开机，先直接运行官方入口，再运行 npm 包装。
+每次创建全新的 Neutrino 配置目录，完成 10 个 HTTP 请求，包括首页及静态资源、未授权拒绝、
+错误密码、正常登录、配置读写、鉴权 ping 和正常关闭。随后确认观察到的 owner、服务、npm、
+脚本 shell 和更新查询子进程均从 procfs 消失，控制器与父 shell 的 FD 集合恢复。
+
+Neutrino 的原始版本检查会启动 `npm view`。需要代理的环境沿用前文的 HTTP CONNECT 配置；
+本轮使用可达的代理，并通过普通 npm 配置设置 `fetch_retries=0`、`fetch_timeout=30000`，
+避免外部 registry 不可达时更新查询继续存活数分钟。没有设置 TLS 校验豁免或修改查询代码。
+这些是运行环境设置，不作为没有代理时外网可达性的证据。
+
+```sh
+python3 tests/run_neutrino_qemu.py --artifact-dir /tmp/neutrino-web-1cpu \
+    --installed-project /path/to/previous-guest/typescript-project \
+    --npm-cache /path/to/previous-guest/typescript-cache \
+    --cpus 1 --timeout 900 --gui-regression --proxy-url http://10.0.2.2:7890
+python3 tests/run_neutrino_qemu.py --artifact-dir /tmp/neutrino-web-4cpu \
+    --installed-project /path/to/previous-guest/typescript-project \
+    --npm-cache /path/to/previous-guest/typescript-cache \
+    --cpus 4 --timeout 900 --gui-regression --proxy-url http://10.0.2.2:7890
+```
+
+同次开机还复验默认参数的 Node 脚本、实际完成的 TurboFan 优化、9 次基础 Node HTTP 请求，
+以及 HTTP 活动期间第二终端和控制中心的绘制与输入。QEMU 使用 TCG、`-cpu max`、2 GiB
+内存和 AHCI 磁盘；单核与四核只改变 CPU 数量。原始失败日志和汇总器修正前的报告保留在
+验收归档的 `history/`，没有将失败报告改写成成功。
+
+2026-11-17 的最终验收使用合并后的 XSK2.1 / GuoqiFish 基线，包含共享的 futex 受保护
+等待取消修复。结果如下：
+
+| 检查 | 单核 | 四核 |
+|---|---|---|
+| 原始 `neutrino web` / `npm run neutrino:web` | 通过 / 通过 | 通过 / 通过 |
+| Neutrino HTTP、鉴权、配置读写、正常关闭 | 20 次通过 | 20 次通过 |
+| 观察到的全部后代回收、控制器与 shell FD 恢复 | 通过 | 通过 |
+| 默认 JIT、两条实际完成的 TurboFan 优化记录 | 通过 | 通过 |
+| 原有 Node HTTP 与第二终端、控制中心输入绘制 | 9 次通过 | 9 次通过 |
+
+外部观察的直接入口 / npm 入口总启动耗时分别为 14.537 / 19.917 秒和 10.134 / 14.629 秒；
+这些包括 Node、CLI 和同步 spawn 的耗时，不是上游 12 秒服务等待窗口的测量，也不作为
+性能保证。原始包的等待窗口未修改，两种入口均自行报告成功。
+
+75 项专项回归全部通过；纳入共享 futex 修复后，额外运行的 10 项等待、回收、IRQ、ABI、
+时钟与验收器联合回归也全部通过。两组使用相同内核，SHA-256 为
+`910c2e597ef4887f8240e9cd8129756e6aa7e70df540d4af70c0a9dd17297e78`。
+内核修复提交为 `80265132105b`。汇总在 `out/neutrino24/acceptance.json`，
+原始完整结果在 `out/neutrino24/qemu-1cpu/result.json` 和
+`out/neutrino24/qemu-4cpu/result.json`；相邻目录保存 QEMU 命令、HTTP 响应、客体报告、
+串口和截图。`evidence-sha256.json` 为归档文件摘要；大镜像和依赖树留在报告标注的原始目录，
+此归档不是新的干净发布镜像。
+
+本阶段的范围是官方 Web 启动器、鉴权服务与退出回收。交互式 TUI、模型推理、托盘集成、
+原生扩展和长期压力负载仍需各自验收。

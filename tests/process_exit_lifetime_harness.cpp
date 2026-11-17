@@ -65,6 +65,7 @@ struct process
     TaskStatus status = RUNNING;
     uint32_t fd_cleanup_state = 0;
     bool linux_abi = false;
+    bool kernel_operations = false, cpu_referenced = false;
     unsigned sigchld = 0;
     tcb_t wait_owner = nullptr;
     int exit_code = 0;
@@ -78,6 +79,10 @@ static lock_queue all_processes, adopted, kernel_messages;
 static lock_queue *pcb_group_queue = &all_processes;
 static process kernel;
 static pcb_t kernel_group = &kernel;
+static task reaper_owner;
+static tcb_t get_current_task() { return &reaper_owner; }
+static bool process_has_kernel_operations(pcb_t process) { return process->kernel_operations; }
+static bool scheduler_process_referenced(pcb_t process) { return process->cpu_referenced; }
 static constexpr int SIGCHLD = 17;
 static int expected_signal_messages = -1;
 static int signal_send_process(pcb_t parent, int signal)
@@ -312,6 +317,51 @@ static void missing_lookup_never_dereferences_stale_pointer()
     assert(!kill_proc_deferred(kernel_group, -1));
     clear(all_processes);
 }
+
+static void live_adopted_child_exits_after_parent_collection()
+{
+    lock_queue family, grandchildren;
+    process parent, child;
+    parent.pid = 30;
+    parent.parent_task = kernel_group;
+    parent.child_pcb = &family;
+    child.pid = 31;
+    child.parent_task = &parent;
+    child.child_pcb = &grandchildren;
+    child.linux_abi = true;
+    append(adopted, &parent, 0);
+    append(family, &child, 0);
+    append(all_processes, &parent, 0);
+    append(all_processes, &child, 1);
+    assert(!find_reapable_child(kernel_group));
+    assert(detach_process_child(&parent));
+    assert(child.parent_task == kernel_group && child.status == RUNNING);
+    assert(!find_reapable_child(kernel_group));
+
+    kill_proc(&child, 0, true);
+    assert(child.status == ZOMBIE);
+    child.kernel_operations = true;
+    assert(!find_reapable_child(kernel_group));
+    child.kernel_operations = false;
+    child.cpu_referenced = true;
+    assert(!find_reapable_child(kernel_group));
+    child.cpu_referenced = false;
+    child.fd_cleanup_state = 4;
+    assert(!find_reapable_child(kernel_group));
+    child.fd_cleanup_state = 2;
+    assert(find_reapable_child(kernel_group) == &child);
+    assert(child.status == WAIT && child.wait_owner == &reaper_owner);
+    clear(kernel_messages, true);
+    clear(adopted);
+    clear(all_processes);
+
+    child.wait_owner = nullptr;
+    child.status = ZOMBIE;
+    child.parent_task = &parent;
+    append(family, &child, 0);
+    assert(!find_reapable_child(&parent)); // Ordinary Linux parents retain their wait status.
+    clear(family);
+}
 int main()
 {
     initialize();
@@ -320,6 +370,7 @@ int main()
     linux_notification_survives_message_failure();
     deferred_kill_serializes_parent_collection();
     missing_lookup_never_dereferences_stale_pointer();
+    live_adopted_child_exits_after_parent_collection();
     assert(!held_locks && live_allocations.load() == 0);
     std::puts("actual exit publication/deferred collection lifetime: passed");
 }

@@ -74,7 +74,7 @@ inline void queue_destroy(lock_queue *) {}
             begin = source.index("static int mount_volume(")
             end = source.index("    vfs_node_t device = open_mount_device(source);", begin)
             write("ext4_guard_mount_gate.inc", source[begin:end] +
-                  "    (void)writable; ++mount_past_gate; return 12345;\n}\n")
+                  "    (void)writable; (void)kernel_on_esp; ++mount_past_gate; return 12345;\n}\n")
             binary = work / "guard"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),

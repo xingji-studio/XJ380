@@ -27,7 +27,11 @@ class ProcessExitLifetimeTests(unittest.TestCase):
                    "static bool detach_process_child("]
         with tempfile.TemporaryDirectory(prefix="xj380-process-exit-") as directory:
             work = Path(directory)
-            (work / "process_exit_production.inc").write_text("\n".join(function(marker) for marker in markers))
+            production = "\n".join(function(marker) for marker in markers)
+            source = (ROOT / "OpenXJ380/kernel/task/reaper.cpp").read_text()
+            production += "\n" + function("static bool process_is_current_on_any_cpu(")
+            production += "\n" + function("static pcb_t find_reapable_child(")
+            (work / "process_exit_production.inc").write_text(production)
             binary = work / "exit-lifetime"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),

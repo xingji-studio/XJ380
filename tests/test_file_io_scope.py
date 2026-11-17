@@ -39,7 +39,7 @@ class FileIoScopeTests(unittest.TestCase):
                     "SYS_WRITEV", "SYS_CLOSE", "SYS_LSEEK", "SYS_STAT", "SYS_LSTAT", "SYS_FSTAT", "SYS_NEWFSTATAT",
                     "SYS_STATX", "SYS_ACCESS", "SYS_GETDENTS", "SYS_GETDENTS64", "SYS_READLINK", "SYS_GETCWD",
                     "SYS_CHDIR", "SYS_RENAME", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
-                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
+                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
                     "XAPI_READ_FILE", "XAPI_WRITE_FILE", "XAPI_QUERY_FILE_ACCESS", "XAPI_REQUEST_FILE_ACCESS"}
         self.assertFalse(required - cases)
         excluded = {"SYS_IOCTL", "SYS_MOUNT", "SYS_UMOUNT2", "SYS_PIVOT_ROOT", "SYS_FORK", "SYS_EXECVE", "SYS_CLONE",
