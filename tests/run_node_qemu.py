@@ -27,6 +27,17 @@ from tools import node_runtime, ninja_build as build
 from tools.build_guard import require_unlocked
 
 
+class NodeVM(TerminalVM):
+    def monitor(self, command):
+        response = super().monitor(command)
+        # QEMU acknowledges injected PS/2 events before the guest drains them.
+        # Pace mouse packets under single-CPU TCG as we already pace keyboard
+        # input; queued deltas otherwise coalesce and a menu click lands short.
+        if command.startswith(("mouse_move ", "mouse_button ")):
+            time.sleep(.10)
+        return response
+
+
 def prepare(stage, run_id, reuse, before_http=""):
     if not reuse:
         build.stage_full_system(stage, include_linux_compat=False)
@@ -88,7 +99,7 @@ def request(port, path, token, source_ports=None):
 
 def boot(image, folder, run_id, cpus, timeout, gui, service_probe=None):
     folder.mkdir()
-    vm = TerminalVM(folder)
+    vm = NodeVM(folder)
     vm.http_source_ports = qemu_http_client.SourcePorts()
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
