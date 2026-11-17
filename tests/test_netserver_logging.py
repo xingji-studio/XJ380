@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class NetserverLoggingTests(unittest.TestCase):
     def test_defaults_errors_retry_totals_and_concurrent_limit(self):
-        source = (ROOT / "kmod/netserver/netserver.cpp").read_text()
+        source = (ROOT / "OpenXJ380/kmod/netserver/netserver.cpp").read_text()
         policy = source[source.index("static NetserverLogLimiter g_error_log_limit"):
                         source.index("static int native_dns_start(")]
         harness = r'''
@@ -96,7 +96,7 @@ int main()
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-netserver-log-") as directory:
             work = Path(directory)
-            (work / "log_policy.h").write_bytes((ROOT / "kmod/netserver/log_policy.h").read_bytes())
+            (work / "log_policy.h").write_bytes((ROOT / "OpenXJ380/kmod/netserver/log_policy.h").read_bytes())
             (work / "logging.cpp").write_text(harness)
             for trace in (0, 1):
                 binary = work / ("logging-" + str(trace))

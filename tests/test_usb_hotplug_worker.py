@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Execute built-in and module hotplug workers with bounded scheduler adapters."""
+"""Execute the shared hotplug worker with bounded scheduler adapters."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,11 +19,10 @@ def worker(source):
 
 
 class UsbHotplugWorkerTests(unittest.TestCase):
-    def test_scan_cadence_sleeps_in_builtin_and_module_workers(self):
+    def test_scan_cadence_sleeps_in_shared_worker(self):
         production = []
         for namespace, filename in (
-            ('builtin', 'OpenXJ380/kmod/xhci/usb_core.cpp'),
-            ('module', 'kmod/xhci/usb_core.cpp'),
+            ('shared', 'OpenXJ380/kmod/xhci/usb_core.cpp'),
         ):
             production.append('namespace ' + namespace + ' {\n' + worker((ROOT / filename).read_text()) + '\n}')
         program = r'''
@@ -48,7 +47,7 @@ static void scheduler_sleep_ns(uint64_t nanoseconds)
 ''' + '\n'.join(production) + r'''
 int main()
 {
-    void (*workers[])(void *) = {builtin::usb_hotplug_worker, module::usb_hotplug_worker};
+    void (*workers[])(void *) = {shared::usb_hotplug_worker};
     for (auto run : workers)
     {
         scans = sleeps = 0;

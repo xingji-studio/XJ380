@@ -13,7 +13,7 @@ class SocketOptionTests(unittest.TestCase):
     def test_provider_extension_user_copy_and_pcb_options(self):
         with tempfile.TemporaryDirectory(prefix='xj380-socket-options-') as temporary:
             work = Path(temporary)
-            module = (ROOT / 'kmod/netserver/netserver.cpp').read_text()
+            module = (ROOT / 'OpenXJ380/kmod/netserver/netserver.cpp').read_text()
             vfs = (ROOT / 'OpenXJ380/driver/fs/vfs/socketfs.cpp').read_text()
             syscalls = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
             sources = [(module, 'static int xj380_provider_setsockopt('),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import json
 import os
 import shlex
@@ -295,6 +296,9 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("docs/NTFS_WRITE_DESIGN.md"), root / "system/docs/NTFS_WRITE_DESIGN.md")
     cp(provider_path("docs/NTFS_WINDOWS_ACCEPTANCE.md"), root / "system/docs/NTFS_WINDOWS_ACCEPTANCE.md")
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
+    lwip_notices = root / "system/licenses/third-party/lwip"
+    mkdir(lwip_notices)
+    cp(provider_path("licenses/lwip-notice-full.txt"), lwip_notices)
     uacpi_notices = root / "system/licenses/third-party/uacpi"
     mkdir(uacpi_notices)
     for name in ("LICENSE", "SOURCE.json"):
@@ -325,13 +329,24 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
 
 
+_module_spec = importlib.util.spec_from_file_location("kernel_modules", provider_path("tools/kernel_modules.py"))
+KERNEL_MODULES = importlib.util.module_from_spec(_module_spec)
+_module_spec.loader.exec_module(KERNEL_MODULES)
+
+
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = ["e1000.sys", "rtl8139.sys", "virtio-net.sys", "netserver.sys", "graphics.sys"]
-    if not builtin_xhci:
-        module_names.append("xhci.sys")
+    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci)
+    module_names.append("graphics.sys")
+    destination = root / "system/mod"
+    mkdir(destination)
+    for name in KERNEL_MODULES.MODULE_NAMES:
+        rm_rf(destination / f"{name}.km")
+    if builtin_xhci:
+        rm_rf(destination / "xhci.sys")
+    rm_rf(destination / "graphics.km")
     for module_name in module_names:
-        cp(ROOT / "out" / module_name, root / "system/mod")
+        cp(ROOT / "out" / module_name, destination)
 
 
 def copy_stardust_examples(root: Path) -> None:
@@ -751,7 +766,7 @@ def size_report() -> None:
             Path("out/bcms-sp.elf"),
         ],
     )
-    print_size_group("内核模块", [Path("out/e1000.sys"), Path("out/netserver.sys"), Path("out/xhci.sys")])
+    print_size_group("内核模块", [Path("out") / f"{name}.sys" for name in KERNEL_MODULES.MODULE_NAMES] + [Path("out/graphics.sys")])
     print_size_group(
         "StardustUI 示例",
         [Path("out/helloworld.elf"), Path("out/layout.elf"), Path("out/duckchat.elf")],

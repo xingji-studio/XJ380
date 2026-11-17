@@ -1109,106 +1109,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     return targets
 
 
-def kmods(n: Ninja) -> list[Path]:
-    """Emit loadable kernel module artifacts."""
-    # Kmods are shared objects with dlmain entrypoints.  Keep module compile
-    # flags separate from root kernel flags because visibility/PIC differ.
-    n.comment("KERNEL MODULES - loadable .sys outputs with dlmain entrypoints")
-    targets: list[Path] = []
-    # e1000 is first-party C++, so a shallow directory scan is enough and keeps
-    # nested helper experiments from silently becoming part of the module ABI.
-    n.comment("KMOD: e1000 PCI network driver")
-    e1000_objs: list[Path] = []
-    for src in find_files("kmod/e1000", (".cpp",), max_depth=1):
-        obj = Path("out/kmod/e1000") / src.name.replace(".cpp", ".o")
-        n.build(obj, "kmod_e1000_cxx", src)
-        e1000_objs.append(obj)
-    n.build("out/e1000.sys", "kmod_link", e1000_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
-    targets.append(Path("out/e1000.sys"))
-
-    n.comment("KMOD: RTL8139 PCI network driver")
-    rtl8139_objs: list[Path] = []
-    for src in find_files("kmod/rtl8139", (".cpp",), max_depth=1):
-        obj = Path("out/kmod/rtl8139") / src.name.replace(".cpp", ".o")
-        n.build(obj, "kmod_rtl8139_cxx", src)
-        rtl8139_objs.append(obj)
-    n.build("out/rtl8139.sys", "kmod_link", rtl8139_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
-    targets.append(Path("out/rtl8139.sys"))
-
-    n.comment("KMOD: legacy/transitional VirtIO network driver")
-    virtio_net_objs: list[Path] = []
-    for src in find_files("kmod/virtio-net", (".cpp",), max_depth=1):
-        obj = Path("out/kmod/virtio-net") / src.name.replace(".cpp", ".o")
-        n.build(obj, "kmod_virtio_net_cxx", src)
-        virtio_net_objs.append(obj)
-    n.build("out/virtio-net.sys", "kmod_link", virtio_net_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain"})
-    targets.append(Path("out/virtio-net.sys"))
-
-    # Netserver vendors lwIP, but this OS glue supports only the subset below.
-    # Avoid enabling extra lwIP files accidentally because some depend on PPP or
-    # platform hooks that are intentionally not wired in this tree.
-    n.comment("KMOD: netserver lwIP subset and XJ380 arch glue")
-    lwip_c = [
-        "lwip/core/def.c",
-        "lwip/core/dns.c",
-        "lwip/core/init.c",
-        "lwip/core/inet_chksum.c",
-        "lwip/core/ip.c",
-        "lwip/core/mem.c",
-        "lwip/core/memp.c",
-        "lwip/core/netif.c",
-        "lwip/core/pbuf.c",
-        "lwip/core/stats.c",
-        "lwip/core/sys.c",
-        "lwip/core/tcp.c",
-        "lwip/core/tcp_in.c",
-        "lwip/core/tcp_out.c",
-        "lwip/core/udp.c",
-        "lwip/core/timeouts.c",
-        "lwip/core/ipv4/dhcp.c",
-        "lwip/core/ipv4/etharp.c",
-        "lwip/core/ipv4/icmp.c",
-        "lwip/core/ipv4/ip4.c",
-        "lwip/core/ipv4/ip4_addr.c",
-        "lwip/core/ipv6/icmp6.c",
-        "lwip/core/ipv6/ethip6.c",
-        "lwip/core/ipv6/ip6.c",
-        "lwip/core/ipv6/ip6_addr.c",
-        "lwip/core/ipv6/nd6.c",
-        "lwip/core/ipv6/mld6.c",
-        "lwip/netif/ethernet.c",
-        "lwip/api/api_lib.c",
-        "lwip/api/api_msg.c",
-        "lwip/api/err.c",
-        "lwip/api/netbuf.c",
-        "lwip/api/netifapi.c",
-        "lwip/api/tcpip.c",
-    ]
-    net_objs: list[Path] = []
-    for item in lwip_c:
-        src = Path("kmod/netserver") / item
-        obj = Path("out/kmod/netserver") / item.replace(".c", ".o")
-        n.build(obj, "netserver_cc", src)
-        net_objs.append(obj)
-    for item in ("netserver.cpp", "arch/sys_arch.cpp", "arch/utils.cpp"):
-        src = Path("kmod/netserver") / item
-        obj = Path("out/kmod/netserver") / item.replace(".cpp", ".o")
-        n.build(obj, "netserver_cxx", src)
-        net_objs.append(obj)
-    n.build("out/netserver.sys", "kmod_link", net_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-z,muldefs"})
-    targets.append(Path("out/netserver.sys"))
-
-    # xhci can be linked into the kernel when BUILTIN_XHCI=1, but the module
-    # artifact is still generated for staging/testing parity.
-    n.comment("KMOD: xhci USB stack module artifact")
-    xhci_objs: list[Path] = []
-    for name in ("usb_core.cpp", "usb_hub.cpp", "usb_msc.cpp", "xhci.cpp"):
-        src = Path("kmod/xhci") / name
-        obj = Path("out/kmod_module/xhci") / name.replace(".cpp", ".o")
-        n.build(obj, "kmod_xhci_cxx", src)
-        xhci_objs.append(obj)
-    n.build("out/xhci.sys", "kmod_link", xhci_objs, variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"})
-    targets.append(Path("out/xhci.sys"))
+def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
+    """Build provider modules, then append the product graphics module."""
+    targets = modules.emit(n, provider_base)
 
     n.comment("KMOD: XJ380 graphics and windowing product layer")
     graphics_sources = collect_graphics_module_sources()
@@ -1387,6 +1290,9 @@ def main() -> None:
     # root_objects(); one scan owns both display and build behavior.
     provider_config = load_kernel_provider_config()
     provider_base = str(provider_config.get("provider_base", "OpenXJ380")).strip("/")
+    module_spec = importlib.util.spec_from_file_location("kernel_modules", ROOT / provider_base / "tools/kernel_modules.py")
+    kernel_modules = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(kernel_modules)
     # Check the selected provider's reviewed native driver inputs before
     # emitting compile/link edges. This is a scoped source drift guard.
     ext4_provider = ROOT / provider_base
@@ -1404,7 +1310,7 @@ def main() -> None:
     root_source_roots.append(uacpi_sources)
     if builtin_xhci:
         provider_xhci = f"{provider_base}/kmod/xhci"
-        cpp_files.extend(find_files(provider_xhci, (".cpp",)))
+        cpp_files.extend(ROOT / provider_xhci / name for name in kernel_modules.XHCI_SOURCES)
         root_source_roots.append(provider_xhci)
     xapi_sources = sorted(
         p
@@ -1430,9 +1336,9 @@ def main() -> None:
     n.var_list("LIBVTERM_SOURCES", find_files("third_party/libvterm/src", (".c",), max_depth=1))
     n.var_list("LITEHTML_SOURCES", find_files("third_party/litehtml/src", (".cpp",), max_depth=1))
     n.var_list("GUMBO_SOURCES", find_files("third_party/litehtml/src/gumbo", (".c",), max_depth=1))
-    n.var_list("KMOD_E1000_SOURCES", find_files("kmod/e1000", (".cpp",), max_depth=1))
-    n.var_list("KMOD_RTL8139_SOURCES", find_files("kmod/rtl8139", (".cpp",), max_depth=1))
-    n.var_list("KMOD_VIRTIO_NET_SOURCES", find_files("kmod/virtio-net", (".cpp",), max_depth=1))
+    n.var_list("KMOD_E1000_SOURCES", find_files(f"{provider_base}/kmod/e1000", (".cpp",), max_depth=1))
+    n.var_list("KMOD_RTL8139_SOURCES", find_files(f"{provider_base}/kmod/rtl8139", (".cpp",), max_depth=1))
+    n.var_list("KMOD_VIRTIO_NET_SOURCES", find_files(f"{provider_base}/kmod/virtio-net", (".cpp",), max_depth=1))
     n.line()
     # Emit uppercase canonical flag variables first, then lowercase aliases for
     # older generated rule bodies.  That makes the build options readable while
@@ -1462,9 +1368,7 @@ def main() -> None:
     n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -MMD -MP")
     n.var("BROWSER_HOSTED_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c11 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DNDEBUG -DHAVE_CONFIG_H -MMD -MP")
     n.var("LIBVTERM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c99 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./third_party/libvterm/include -I ./third_party/libvterm/src -MMD -MP")
-    n.var("KMOD_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -Wno-writable-strings -Wno-c++11-narrowing -fPIC -fvisibility=hidden -MMD -MP")
-    n.var("NETSERVER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 -fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP -I./include -I./kmod/netserver -I./kmod/netserver/lwip/include")
-    n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS -MMD -MP -I./include -I./kmod/netserver -I./kmod/netserver/lwip/include")
+    kernel_modules.emit_rules(n, provider_base, log_desc)
     n.var("opt", "$OPT_FLAG")
     n.var("rust_opt", "$RUST_OPT_FLAG")
     n.var("diagnostic_color", "$DIAGNOSTIC_COLOR")
@@ -1482,9 +1386,6 @@ def main() -> None:
     n.var("browser_hosted_cxxflags", "$BROWSER_HOSTED_CXXFLAGS")
     n.var("browser_hosted_cflags", "$BROWSER_HOSTED_CFLAGS")
     n.var("libvterm_cflags", "$LIBVTERM_CFLAGS")
-    n.var("kmod_cxxflags", "$KMOD_CXXFLAGS")
-    n.var("netserver_cflags", "$NETSERVER_CFLAGS")
-    n.var("netserver_cxxflags", "$NETSERVER_CXXFLAGS")
     n.comment("Lowercase aliases above keep rule bodies compatible with older generated graphs.")
     # Browser hosted objects need the toolchain's support libraries.  Record the
     # resolved paths in build.ninja so failures are visible before link time.
@@ -1518,7 +1419,7 @@ def main() -> None:
     n.rule("root_cc", "mkdir -p $$(dirname $out) && $cc -fno-pic -fno-pie -mcmodel=large $c_flags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("root_cxx", "mkdir -p $$(dirname $out) && $cxx -fno-pic -fno-pie -mcmodel=large $cpp_flags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("special_cxx", "mkdir -p $$(dirname $out) && $cxx -fno-pic -fno-pie -mcmodel=large $special_cpp_flags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
-    n.rule("gen_config", "tmp=$out.tmp; { echo '#pragma once'; echo '#define CONFIG_KERNEL_BUSYBOX_ALIASES '$${KERNEL_BUSYBOX_ALIASES:-1}; echo '#define CONFIG_KERNEL_BUILTIN_XHCI '$${BUILTIN_XHCI:-1}; } > $$tmp; if ! cmp -s $$tmp $out; then mv $$tmp $out; else rm -f $$tmp; fi", log_desc("GEN", "$out"))
+    n.rule("gen_config", "tmp=$out.tmp; { echo '#pragma once'; echo '#define CONFIG_KERNEL_BUSYBOX_ALIASES '$${KERNEL_BUSYBOX_ALIASES:-1}; echo '#define CONFIG_KERNEL_BUILTIN_XHCI '$BUILTIN_XHCI; } > $$tmp; if ! cmp -s $$tmp $out; then mv $$tmp $out; else rm -f $$tmp; fi", log_desc("GEN", "$out"))
     n.rule("boot", "mkdir -p $$(dirname $out) && x86_64-w64-mingw32-gcc $boot_c_flags -o $out boot/bootx64.c boot/bootlib.c", log_desc("BOOT", "$out"))
     n.rule("objcopy_bin", "mkdir -p $$(dirname $out) && $objc -I binary -O elf64-x86-64 $bin_input $out", log_desc("OBJCOPY", "$bin_input"))
     n.rule(
@@ -1547,14 +1448,7 @@ def main() -> None:
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("link_browser", "$user_ld -Ttext=0x200000 -T user/browser/browser_eh_frame.ld --gc-sections --wrap=free --wrap=gumbo_parse_with_options --wrap=gumbo_destroy_output --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("kmod_e1000_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("kmod_rtl8139_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("kmod_virtio_net_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("kmod_xhci_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./kmod/xhci -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("netserver_cc", "mkdir -p $$(dirname $out) && $cc $netserver_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in"), depfile="$out.d")
-    n.rule("netserver_cxx", "mkdir -p $$(dirname $out) && $cxx $netserver_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("kmod_link", "$cxx -shared $in $ldflags -o $out", log_desc("LD", "$out"))
     n.rule("stardust_cxx", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
     n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
@@ -1562,6 +1456,7 @@ def main() -> None:
 
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
+        f"{provider_base}/tools/kernel_modules.py",
         f"{provider_base}/tools/native_rtld.py",
         f"{provider_base}/tools/epf_rtld.py",
         "user/calc/calc.rs",
@@ -1581,7 +1476,8 @@ def main() -> None:
         "build.ninja",
         "regen",
         ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
-         f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py"],
+         f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py",
+         f"{provider_base}/tools/kernel_modules.py"],
         use_default_order_only=False,
     )
     # Ninja cannot safely force the build.ninja self-edge every run: that causes
@@ -1652,7 +1548,7 @@ def main() -> None:
     epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)
     epf_rtld_spec.loader.exec_module(epf_rtld_module)
     epf_rtld_targets = epf_rtld_module.emit(n, provider_base)
-    kmod_targets = kmods(n)
+    kmod_targets = kmods(n, kernel_modules, provider_base)
     stardust_targets = stardust(n, core_objs, start_obj, xapi_liballoc)
     # A deliberately Linux/glibc userspace DSO for the optional stock JDK.
     # It is never linked into the freestanding kernel or XAPI applications.

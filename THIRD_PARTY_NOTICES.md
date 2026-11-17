@@ -7,11 +7,13 @@ other shipped materials.
 
 ## Included third-party components
 
-- `system/kmod/netserver/lwip`
+- `OpenXJ380/kmod/netserver/lwip`
   - Upstream: lwIP TCP/IP stack
   - License style: BSD-like redistribution notice carried in individual files
   - Distribution note: binary redistribution must reproduce the upstream notice
-    and disclaimer in documentation and/or other accompanying materials
+    and disclaimer in documentation and/or other accompanying materials; the
+    exact compiled subset is indexed in `OpenXJ380/licenses/lwip-notice-full.txt`
+    and staged into `/system/licenses/third-party/lwip/`
 
 - `driver/fs/fatfs`
   - Upstream: FatFs by ChaN
@@ -60,8 +62,8 @@ provenance and are intended to be treated as project-local implementations:
 
 - `include/dma.h`
 - `driver/dma.cpp`
-- `system/kmod/netserver/arch/sys_arch.cpp`
-- `system/kmod/netserver/arch/utils.cpp`
+- `OpenXJ380/kmod/netserver/arch/sys_arch.cpp`
+- `OpenXJ380/kmod/netserver/arch/utils.cpp`
 
 ## Native ext4 BSD design references
 

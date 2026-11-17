@@ -17,8 +17,6 @@ class XhciLegacyHandoffTests(unittest.TestCase):
     def test_ownership_semaphores_control_offset_and_firmware_release(self):
         provider = (ROOT / "OpenXJ380/kmod/xhci/xhci.cpp").read_text()
         implementation = function(provider, "static void xhci_bios_handoff(")
-        self.assertEqual(implementation, function((ROOT / "kmod/xhci/xhci.cpp").read_text(),
-                                                  "static void xhci_bios_handoff("))
         source = r'''
 #include <cassert>
 #include <cstdint>

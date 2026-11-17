@@ -13,6 +13,10 @@
 #    define XNET_PROBE_UDP_PORT 33804
 #endif
 
+#ifndef XNET_PROBE_STRESS
+#    define XNET_PROBE_STRESS 0
+#endif
+
 static unsigned failures;
 static void     check(const char *name, bool ok, XNetResult result = 0)
 {
@@ -73,6 +77,27 @@ extern "C" int main(int, char **, char **)
         got += result;
     }
     check("tcp-binary-echo", got == sizeof(payload) && !memcmp(reply, payload, sizeof(payload)), result);
+#if XNET_PROBE_STRESS
+    // Exceed the RTL8139 RX ring and a complete 256-entry VirtIO queue many times.
+    bool tcp_bulk_ok = got == sizeof(payload);
+    uint8_t block[4096], echoed[4096];
+    for (uint32_t sequence = 0; sequence < 128 && tcp_bulk_ok; ++sequence)
+    {
+        for (uint32_t i = 0; i < sizeof(block); ++i) block[i] = (uint8_t)(i * 29 + sequence * 17);
+        sent = 0;
+        result = xapi_NetSendAll(socket, block, sizeof(block), &io, &sent);
+        got = 0;
+        if (result || sent != sizeof(block)) { tcp_bulk_ok = false; break; }
+        while (got < sizeof(echoed))
+        {
+            result = xapi_NetReceive(socket, echoed + got, sizeof(echoed) - got, &io);
+            if (result <= 0) break;
+            got += result;
+        }
+        tcp_bulk_ok = got == sizeof(echoed) && !memcmp(block, echoed, sizeof(block));
+    }
+    check("tcp-ring-reuse-512k", tcp_bulk_ok, result);
+#endif
     XNetSocketInfo status = {};
     status.size           = sizeof(status);
     status.version        = 1;
@@ -99,6 +124,21 @@ extern "C" int main(int, char **, char **)
     result = xapi_NetReceiveFrom(socket, bytes, sizeof(bytes), &datagram, &io);
     check("udp-truncation", result == 7 && datagram.original_bytes == 100 && datagram.flags == XNET_DATAGRAM_TRUNCATED,
           result);
+#if XNET_PROBE_STRESS
+    bool udp_bulk_ok = true;
+    uint8_t packet[1200], udp_reply[1200];
+    for (uint32_t sequence = 0; sequence < 384 && udp_bulk_ok; ++sequence)
+    {
+        for (uint32_t i = 0; i < sizeof(packet); ++i) packet[i] = (uint8_t)(i * 7 + sequence * 13);
+        for (uint32_t i = 0; i < 4; ++i) packet[i] = (uint8_t)(sequence >> (8 * i));
+        result = xapi_NetSendTo(socket, &endpoint, packet, sizeof(packet), &io);
+        if (result != sizeof(packet)) { udp_bulk_ok = false; break; }
+        result = xapi_NetReceiveFrom(socket, udp_reply, sizeof(udp_reply), &datagram, &io);
+        udp_bulk_ok = result == sizeof(packet) && datagram.original_bytes == sizeof(packet) &&
+                      !datagram.flags && !memcmp(packet, udp_reply, sizeof(packet));
+    }
+    check("udp-ring-reuse-384", udp_bulk_ok, result);
+#endif
     XNetIoOptions short_wait = {sizeof(short_wait), 1, 30, 0, 0};
     result                   = xapi_NetReceiveFrom(socket, bytes, sizeof(bytes), &datagram, &short_wait);
     check("udp-timeout", result == -ETIMEDOUT, result);
