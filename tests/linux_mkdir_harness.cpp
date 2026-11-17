@@ -46,6 +46,8 @@ static int vfs_mkdir_mode(const char *, uint16_t mode, uint32_t uid, uint32_t gi
     return create_error ? -1 : 0;
 }
 static int vfs_mkdir(const char *path) { return vfs_mkdir_mode(path, 0755, 1000, 1000); }
+static int vfs_mkdir_leaf_mode(const char *path, uint16_t mode, uint32_t uid, uint32_t gid)
+{ return vfs_mkdir_mode(path, mode, uid, gid); }
 #define sys_(name, ...) static uint64_t sys_##name(__VA_ARGS__)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #include "mkdir.inc"

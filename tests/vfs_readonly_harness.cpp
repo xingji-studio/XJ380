@@ -64,6 +64,29 @@ static void spin_lock(spin_t *lock)
     ++held_locks;
 }
 static void spin_unlock(spin_t *lock) { assert(held_locks == 1); --held_locks; lock->mutex.unlock(); }
+constexpr int MUTEX_UNLOCKED = 0;
+struct mutex_t
+{
+    spin_t lock;
+    int state;
+    tcb_t owner;
+    void *wait_queue;
+    size_t rcc;
+    bool rec;
+    std::recursive_mutex value{};
+};
+static std::atomic<unsigned> creation_mutex_waits{0};
+static int mutex_lock(mutex_t *mutex)
+{
+    assert(!held_locks);
+    if (!mutex->value.try_lock())
+    {
+        ++creation_mutex_waits;
+        mutex->value.lock();
+    }
+    return 0;
+}
+static int mutex_unlock(mutex_t *mutex) { assert(!held_locks); mutex->value.unlock(); return 0; }
 struct pipe_info_t { spin_t lock; int write_fds, read_fds; };
 struct pipe_specific_t { bool write; pipe_info_t *info; };
 static void write_serial_fmt(const char *, ...) {}
@@ -209,11 +232,13 @@ static int resolve_user_path_at(int, const char *input, char **output)
 #undef strdup
 #undef strrchr
 
-static unsigned mutations, unmounts;
+static std::atomic<unsigned> mutations{0};
+static unsigned unmounts;
 static std::mutex barrier_mutex;
 static std::condition_variable barrier;
 static bool block_lookup, block_teardown, entered, released;
 static bool block_creation, block_prepare, stat_clears_error;
+static const char *block_creation_name;
 static int creation_error = EROFS, erase_error = EROFS, rename_error = EROFS, resize_error, write_error, prepare_error;
 static unsigned preparations;
 static uint16_t expected_mode;
@@ -242,7 +267,7 @@ static void close_node(void *) { assert(!held_locks); }
 static errno_t mutate(void *, const char *, vfs_node_t node)
 {
     ++mutations;
-    if (block_creation) pause_at_barrier();
+    if (block_creation && (!block_creation_name || !strcmp(node->name, block_creation_name))) pause_at_barrier();
     if (creation_error) { permissions_set_file_error(creation_error); return -creation_error; }
     assert(node->mode == expected_mode && node->owner == expected_owner && node->group == expected_group);
     node->handle = node;
@@ -327,6 +352,7 @@ static void fixture(bool managed = false)
     vfs_set_finalize_node(1, nullptr);
     vfs_set_unlinked_lifetime(1, false);
     block_creation = block_prepare = stat_clears_error = false;
+    block_creation_name = nullptr;
     resize_error = write_error = prepare_error = 0;
     erase_error = rename_error = EROFS;
     creation_error = managed ? EIO : EROFS;
@@ -755,6 +781,57 @@ static void managed_pending_creation_is_hidden()
     }
 }
 
+static void managed_same_name_creators_wait_for_publication()
+{
+    fixture(true);
+    creation_error = 0;
+    entered = released = false;
+    block_creation = true;
+    block_creation_name = "a";
+    task first_task, second_task, other_tasks[8];
+    std::atomic<bool> duplicate_done{false};
+    std::atomic<unsigned> other_done{0};
+    unsigned waits_before = creation_mutex_waits;
+    int first_result = -1, duplicate_result = 0;
+    std::thread first([&] {
+        current = &first_task;
+        first_result = vfs_mkfile("/ro/a");
+        current = nullptr;
+    });
+    await_barrier();
+    assert(!vfs_open("/ro/a")); // Still hidden while its backend is paused.
+    std::thread duplicate([&] {
+        current = &second_task;
+        duplicate_result = vfs_mkfile("/ro/a");
+        duplicate_done = true;
+        current = nullptr;
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!duplicate_done && creation_mutex_waits == waits_before && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    bool waited = !duplicate_done && creation_mutex_waits > waits_before;
+    std::thread others[8];
+    for (unsigned i = 0; i < 8; ++i)
+        others[i] = std::thread([&, i] {
+            current = &other_tasks[i];
+            std::string path = "/ro/b" + std::to_string(i);
+            assert(vfs_mkfile(path.c_str()) == 0);
+            ++other_done;
+            current = nullptr;
+        });
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!other_done && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    bool parallel = other_done != 0 && !duplicate_done;
+    release_barrier();
+    first.join();
+    duplicate.join();
+    for (auto &worker : others) worker.join();
+    assert(waited && parallel && first_result == 0 && duplicate_result == -EEXIST);
+    block_creation = false;
+    assert(vfs_unmount("/ro") == 0);
+    cleanup();
+}
+
 static void managed_prepare_unmount_is_fallible()
 {
     fixture(true);
@@ -1028,6 +1105,7 @@ int main()
     assert(!mutations);
     managed_mutation_errors_and_modes();
     managed_pending_creation_is_hidden();
+    managed_same_name_creators_wait_for_publication();
     managed_hardlink_uses_authorized_pinned_source();
     managed_prepare_unmount_is_fallible();
     managed_symlinks_dispatch_and_delete_outside_lock();

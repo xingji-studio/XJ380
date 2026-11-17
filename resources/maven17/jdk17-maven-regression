@@ -32,7 +32,7 @@ step() {
     fi
 }
 step version mvn17 --version
-maven=(mvn17 --batch-mode --no-transfer-progress --strict-checksums -Dstyle.color=never
+maven=(mvn17 --errors --batch-mode --no-transfer-progress --strict-checksums -Dstyle.color=never
        -s "$settings" -Dmaven.repo.local="$work/repository" -f "$work/project/pom.xml")
 step online "${maven[@]}" clean verify
 cp "$work/project/target/ledger-service-1.0.0.jar" "$work/first-build.jar"

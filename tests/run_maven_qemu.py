@@ -65,6 +65,7 @@ def prepare(stage, work, token, proxy):
     assert not (stage / "apps/java/ledger-service/target").exists()
     (home / "maven-settings.xml").write_text(settings(proxy))
     (home / "SecureRandomProbe.java").write_bytes((jdk.ROOT / "tests/SecureRandomProbe.java").read_bytes())
+    (home / "JavaMkdirProbe.java").write_bytes((jdk.ROOT / "tests/JavaMkdirProbe.java").read_bytes())
     command = ["/usr/bin/jdk17-maven-regression", "/users/runtimeprobe/maven-out", token,
                "/users/runtimeprobe/maven-settings.xml"]
     script = rf"""if [ ! -f /users/runtimeprobe/.jdk-started ]; then
@@ -75,8 +76,15 @@ def prepare(stage, work, token, proxy):
   entropy_status=$?
   printf '%s\n' "$entropy_status" > /users/runtimeprobe/entropy.status
   if [ "$entropy_status" -eq 0 ]; then
-    {shlex.join(command)} > /users/runtimeprobe/maven.txt 2>&1
-    printf '%s\n' $? > /users/runtimeprobe/maven.status
+    java17 -Djava.security.egd=file:/dev/urandom /users/runtimeprobe/JavaMkdirProbe.java /users/runtimeprobe/mkdir-data > /users/runtimeprobe/mkdir.txt 2>&1
+    mkdir_status=$?
+    printf '%s\n' "$mkdir_status" > /users/runtimeprobe/mkdir.status
+    if [ "$mkdir_status" -eq 0 ]; then
+      {shlex.join(command)} > /users/runtimeprobe/maven.txt 2>&1
+      printf '%s\n' $? > /users/runtimeprobe/maven.status
+    else
+      printf '%s\n' "$mkdir_status" > /users/runtimeprobe/maven.status
+    fi
   else
     printf '%s\n' "$entropy_status" > /users/runtimeprobe/maven.status
   fi
@@ -114,6 +122,8 @@ def inspect(evidence, token):
     work = home / "maven-out"
     assert (home / "entropy.status").read_text().strip() == "0", "JDK OS random provider failed"
     assert (home / "entropy.txt").read_text().strip() == "NATIVE_PRNG_PASS"
+    assert (home / "mkdir.status").read_text().strip() == "0", "Java concurrent mkdir preflight failed"
+    assert (home / "mkdir.txt").read_text().strip() == "POSIX_MKDIR_PASS concurrent_paths=80"
     assert (home / "maven.status").read_text().strip() == "0"
     for step in ("version", "online", "offline", "dependencies", "lifecycle"):
         assert (work / (step + ".status")).read_text().strip() == "0", "Maven guest step failed: " + step
