@@ -67,7 +67,7 @@ static bool flush_device(void *context)
 }
 static xjext4::WriteDevice interface(Device &device)
 {
-    return {read_device, write_device, flush_device, &device, device.image.size()};
+    return {read_device, write_device, flush_device, &device, device.image.size(), nullptr};
 }
 
 static uint64_t descriptor_address(const Device &device, uint32_t group)

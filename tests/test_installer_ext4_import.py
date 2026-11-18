@@ -201,12 +201,68 @@ class InstallerExt4ImportTests(unittest.TestCase):
                 image = self.work / f"imported{mib}.img"
                 message = self.command("apply", self.package, base, image).stdout.decode()
                 self.assertIn("IMPORTED 120003 bytes", message)
+                self.assertIn("ATTRIBUTE_BATCHES 1 INODES 9 ", message)
                 self.fsck(image)
                 self.check_linux_metadata(image)
                 self.command("inspect", self.package, image)
                 self.report["checks"].append(f"native-format-{mib}-j{journal}-full-import-linux-metadata-fsck")
                 if mib == 32:
                     (self.work / "baseline.txt").write_text(message)
+
+    def test_07_attribute_batches_cross_full_and_partial_boundaries(self):
+        E = encoder.Entry
+        entries = [
+            E(b"/", encoder.DIRECTORY, mode=0o2750, uid=65538, gid=131075,
+              seconds=-1, nanoseconds=123456789),
+            E(b"/alias", encoder.HARDLINK, mode=0, link=b"/dir/file-000"),
+            E(b"/dir", encoder.DIRECTORY, mode=0o3770, uid=1234, gid=5678,
+              seconds=-1234, nanoseconds=271),
+            E(b"/link", encoder.SYMLINK, b"dir/file-001", mode=0o777, seconds=1730000000),
+        ]
+        entries += [E(f"/dir/file-{i:03}".encode(), encoder.REGULAR, f"batch-{i}".encode(),
+                      mode=0o6754, uid=65538 + i, gid=131075 + i,
+                      seconds=1730000000 + i, nanoseconds=17 + i) for i in range(130)]
+        source, image = self.work / "multi-batch.pak", self.work / "multi-batch.img"
+        source.write_bytes(encoder.encode(entries))
+        message = self.command("apply", source, self.base, image).stdout.decode()
+        self.assertIn("ATTRIBUTE_BATCHES 3 INODES 133 ", message)
+        self.fsck(image)
+        self.command("inspect", source, image)
+        number, raw = self.inode(image, b"/dir/file-000")
+        alias, alias_raw = self.inode(image, b"/alias")
+        self.assertEqual((number, raw), (alias, alias_raw))
+        self.assertEqual(struct.unpack_from("<H", raw)[0], 0o106754)
+        self.assertEqual(struct.unpack_from("<H", raw, 0x1A)[0], 2)
+        for path, seconds, nanoseconds in ((b"/", -1, 123456789), (b"/dir", -1234, 271)):
+            _, raw = self.inode(image, path)
+            extra = struct.unpack_from("<I", raw, 0x88)[0]
+            self.assertEqual(struct.unpack_from("<i", raw, 0x10)[0] + ((extra & 3) << 32), seconds)
+            self.assertEqual(extra >> 2, nanoseconds)
+        self.report["checks"].append("133-canonical-inodes-three-batches-hardlinks-final-modes-parent-times")
+
+    def test_08_small_file_batches_expand_directories_and_split_capacity_retries(self):
+        E = encoder.Entry
+        entries = [E(b"/", encoder.DIRECTORY, mode=0o755),
+                   E(b"/indexed", encoder.DIRECTORY, mode=0o2750, uid=123, gid=456,
+                     seconds=-17, nanoseconds=123)]
+        entries += [E(f"/indexed/file-{i:04}".encode(), encoder.REGULAR,
+                      bytes([i % 251]) * (16384 if i < 16 else 1024), mode=0o6750,
+                      uid=70000 + i, gid=80000 + i, seconds=1730000000 + i)
+                    for i in range(900)]
+        source, image = self.work / "small-directory-growth.pak", self.work / "small-directory-growth.img"
+        source.write_bytes(encoder.encode(entries))
+        message = self.command("apply", source, self.base, image).stdout.decode()
+        match = re.search(r"SMALL_BATCHES (\d+) FILES (\d+) ATTEMPTS (\d+)", message)
+        self.assertIsNotNone(match, message)
+        batches, files, attempts = map(int, match.groups())
+        self.assertEqual(files, 900)
+        self.assertLess(batches, 100)
+        self.assertGreater(attempts, batches)  # Inline 16 x 16 KiB exceeds the image budget.
+        self.fsck(image)
+        self.command("inspect", source, image)
+        _, directory = self.inode(image, b"/indexed")
+        self.assertTrue(struct.unpack_from("<I", directory, 0x20)[0] & 0x1000)
+        self.report["checks"].append("900-small-files-index-growth-atomic-capacity-split-linux-fsck")
 
     def test_02_missing_lost_found_retains_factory_inode(self):
         package, _, _, _ = fixture(include_lost_found=False)

@@ -12,6 +12,10 @@
 #include <type_traits>
 #include <vector>
 
+static_assert(std::is_trivially_default_constructible<xjext4::WriteDevice>::value,
+              "calloc-owned sessions require a trivial WriteDevice");
+static_assert(std::is_trivially_default_constructible<xjext4::Performance>::value,
+              "caller-owned performance counters support zero-filled storage");
 static_assert(std::is_trivially_default_constructible<xjext4::JournalDevice>::value,
               "calloc-owned sessions require a trivial JournalDevice");
 static_assert(std::is_trivially_default_constructible<xjext4::Journal>::value,
@@ -74,7 +78,7 @@ static bool flush_device(void *context)
 
 static xjext4::WriteDevice interface(Device &device)
 {
-    return {read_device, write_device, flush_device, &device, device.current.size()};
+    return {read_device, write_device, flush_device, &device, device.current.size(), nullptr};
 }
 
 static uint16_t le16(const uint8_t *p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }

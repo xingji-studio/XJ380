@@ -158,7 +158,7 @@ struct MemoryDisk
     {
         xjext4::JournalDevice result = {this, read, write, flush, map,
             high ? (1ULL << 32) + 512 : 512, uint64_t(length) * block_size, block_size, length,
-            {}, nullptr, nullptr, nullptr, 0, 0};
+            {}, nullptr, nullptr, nullptr, 0, 0, nullptr};
         for (unsigned i = 0; i < 16; ++i) result.uuid[i] = uint8_t(31 + i);
         return result;
     }
@@ -862,7 +862,7 @@ int main(int argc, char **argv)
     auto workspace = std::make_unique<xjext4::JournalWorkspace>();
     xjext4::JournalDevice parameters = {&disk, FileDisk::read, FileDisk::write, FileDisk::flush, FileDisk::map,
         std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
-        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16, 0};
+        disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16, 0, nullptr};
     std::string mode = argv[1];
     if (mode == "commit-extended" || mode == "pending-extended")
     {

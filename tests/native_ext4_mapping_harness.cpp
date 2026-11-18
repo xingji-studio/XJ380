@@ -85,7 +85,7 @@ static bool flush_device(void *context)
 
 static xjext4::WriteDevice interface(Device &device)
 {
-    return {read_device, write_device, flush_device, &device, device.current.size()};
+    return {read_device, write_device, flush_device, &device, device.current.size(), nullptr};
 }
 
 static xjext4::Inode target(const xjext4::Volume &volume)

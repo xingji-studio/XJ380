@@ -38,7 +38,7 @@ static bool exercise(const char *path)
     auto *workspace = (xjext4::WriteWorkspace *)calloc(1, sizeof(xjext4::WriteWorkspace));
     auto *session = (xjext4::WriteSession *)calloc(1, sizeof(xjext4::WriteSession));
     bool ok = workspace && session && flush_device(device);
-    xjext4::WriteDevice io = {read_device, write_device, flush_device, device, device->size};
+    xjext4::WriteDevice io = {read_device, write_device, flush_device, device, device->size, nullptr};
     int error = ok ? session->open(io, *workspace) : -1;
     write_serial_fmt("STORAGE_WRITE TRACE %s session-open=%d\n", path, error);
     xjext4::Inode root, file;

@@ -155,7 +155,7 @@ static void shutdown_cases(Device &device, Validation &validation, const XJ_ROOT
             device = Device{}; device.bytes = original;
             validation = Validation{{&binding, {}}, &device};
             session = std::make_unique<xjext4::WriteSession>();
-            xjext4::WriteDevice io{read_device, write_device, flush_device, &device, device.bytes.size()};
+            xjext4::WriteDevice io{read_device, write_device, flush_device, &device, device.bytes.size(), nullptr};
             assert(session->open(io, workspace, checked_validator, &validation) == 0);
             hold_unlinked_victim(*session, device);
             device.durable = device.bytes;
@@ -200,7 +200,7 @@ int main(int argc, char **argv)
     Validation validation{{&binding, {}}, &device};
     validation.check.kernel_on_esp = mode == "esp-boot" || mode == "esp-reject";
     auto session = std::make_unique<xjext4::WriteSession>();
-    xjext4::WriteDevice io{read_device, write_device, flush_device, &device, device.bytes.size()};
+    xjext4::WriteDevice io{read_device, write_device, flush_device, &device, device.bytes.size(), nullptr};
     int error = mode == "legacy-api" ? session->open(io, *workspace) :
                 session->open(io, *workspace, checked_validator, &validation);
     if (error) std::cerr << "open error " << error << " validation calls " << validation.calls << " writes " << device.writes << " flushes " << device.flushes << '\n';

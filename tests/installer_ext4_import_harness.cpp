@@ -101,7 +101,7 @@ static bool flush_memory(void *context)
 
 static xjext4::WriteDevice device(Memory &memory)
 {
-    return {read_memory, write_memory, flush_memory, &memory, memory.current.size()};
+    return {read_memory, write_memory, flush_memory, &memory, memory.current.size(), nullptr};
 }
 
 static Bytes load(const std::string &path)
@@ -429,6 +429,8 @@ int main(int argc, char **argv)
         memory.through = std::stoi(argv[6]) != 0;
     }
     else assert(command == "apply" && argc == 5);
+    xjext4::Performance performance{};
+    io.performance = &performance;
     memory.status = &import->workspace->status;
     xjinstaller::Ext4ImportStatus status{};
     ProgressCheck progress;
@@ -454,6 +456,25 @@ int main(int argc, char **argv)
     assert(progress.calls && progress.previous.stage == xjinstaller::InstallStage::Metadata &&
             progress.previous.completed == progress.previous.total);
     assert(status.data_bytes_committed == import->workspace->plan.data_bytes);
+    unsigned canonical = 0;
+    for (size_t i = 0; i < import->workspace->plan.count; ++i)
+        canonical += import->workspace->records[i].kind != xjpak2::Kind::Hardlink;
+    assert(performance.attributes_committed == canonical && performance.attribute_requests == canonical);
+    assert(performance.attributes.calls == (canonical + 63) / 64);
+    assert(performance.flush.calls == 6 * performance.transactions_committed);
+    assert(performance.payload_bytes_committed == status.data_bytes_committed);
+    assert(performance.target_read.calls == memory.reads && performance.target_write.calls == memory.writes &&
+           performance.target_flush.calls == memory.flushes);
+    uint64_t symlinks = 0;
+    for (size_t i = 0; i < import->workspace->plan.count; ++i)
+        symlinks += import->workspace->records[i].kind == xjpak2::Kind::Symlink;
+    assert(performance.create.calls + performance.small_files_committed + symlinks == status.inodes_created);
+    assert(performance.cache_hits);
+    std::cout << "SMALL_BATCHES " << performance.small_batches_committed << " FILES "
+              << performance.small_files_committed << " ATTEMPTS " << performance.small_create.calls << '\n';
+    std::cout << "ATTRIBUTE_BATCHES " << performance.attributes.calls << " INODES " << canonical
+              << " COMMITS " << performance.transactions_committed << " JOURNAL_FLUSHES "
+              << performance.flush.calls << '\n';
     memory.status = nullptr;
     const size_t import_calls = memory.events.size();
     verify(memory, *import, true);

@@ -27,7 +27,7 @@ static void encode32(uint8_t *p, uint32_t value)
 
 static xjext4::WriteDevice interface(Device &device)
 {
-    return {Device::read, Device::write, Device::flush, &device, device.bytes};
+    return {Device::read, Device::write, Device::flush, &device, device.bytes, nullptr};
 }
 
 struct Geometry

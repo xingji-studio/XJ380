@@ -77,7 +77,7 @@ static bool flush_device(void *context)
 
 static WriteDevice io(Device &device)
 {
-    return {read_device, write_device, flush_device, &device, device.current.size()};
+    return {read_device, write_device, flush_device, &device, device.current.size(), nullptr};
 }
 
 static void require(bool condition, const char *message)

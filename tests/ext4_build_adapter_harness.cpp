@@ -4,9 +4,24 @@
 #include "../OpenXJ380/driver/fs/ext4/write.h"
 #include <fstream>
 #include <algorithm>
+#include <cstdarg>
 #define main original_format_adapter_main
 #include "ext4_format_adapter_harness.cpp"
 #undef main
+
+static uint64_t nanoTime()
+{
+    static uint64_t ticks = 0;
+    return ++ticks;
+}
+
+static void write_serial_fmt(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    vprintf(format, arguments);
+    va_end(arguments);
+}
 
 #include "build_context.inc"
 #define malloc observe_malloc

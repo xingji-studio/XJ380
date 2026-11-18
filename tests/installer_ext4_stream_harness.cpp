@@ -9,7 +9,7 @@
 struct Source
 {
     int fd;
-    uint64_t bytes, calls = 0, fail_at = 0, maximum_offset = 0;
+    uint64_t bytes, calls = 0, fail_at = 0, maximum_offset = 0, corrupt_at = 1;
     size_t maximum_read = 0;
     bool failed = false, corrupt = false;
     Memory *target = nullptr;
@@ -36,7 +36,11 @@ struct Source
             return -EIO;
         }
         assert(pread(source.fd, output, length, off_t(offset)) == ssize_t(length));
-        if (source.corrupt && source.calls == 1) static_cast<uint8_t *>(output)[0] ^= 0x80;
+        if (source.corrupt && source.calls == source.corrupt_at)
+        {
+            if (source.target) source.target_events_at_failure = source.target->events.size();
+            static_cast<uint8_t *>(output)[0] ^= 0x80;
+        }
         return 0;
     }
     xjpak2::DataReader reader() { return {read, this, bytes}; }
@@ -85,7 +89,8 @@ int main(int argc, char **argv)
     {
         assert(argc == 8);
         const std::string mode = argv[6];
-        source.fail_at = std::stoull(argv[7]); source.corrupt = mode == "crc";
+        source.fail_at = std::stoull(argv[7]); source.corrupt = mode == "crc" || mode == "crc-small";
+        if (mode == "crc-small") { source.corrupt_at = source.fail_at; source.fail_at = 0; }
         Memory memory; memory.current = memory.durable = load(argv[4]); source.target = &memory;
         Import import;
         xjpak2::Limits limits;
@@ -94,23 +99,30 @@ int main(int argc, char **argv)
         assert(!source.calls && memory.events.empty());
         if (mode == "revalidate") package.back() ^= 1;
         xjinstaller::Ext4ImportStatus status;
-        int error = xjinstaller::ext4_import_apply_fresh(device(memory), 1730000010,
-                                                        *import.workspace, status);
+        xjext4::Performance performance{};
+        auto io = device(memory); io.performance = &performance;
+        int error = xjinstaller::ext4_import_apply_fresh(io, 1730000010, *import.workspace, status);
         if (mode == "ok")
         {
             assert(!error && status.complete && !status.writer_open && !status.io_failed);
             assert(status.data_bytes_committed == import.workspace->plan.data_bytes);
             assert(source.maximum_read == 131072 && source.maximum_offset > 0xffffffffULL);
+            assert(performance.small_files_committed == 41 && performance.small_batches_committed >= 3);
         }
-        else if (mode == "fault")
+        else if (mode == "fault" || mode == "fault-small")
         {
             assert(error == -EIO && source.failed && source.calls == source.fail_at);
             assert(status.io_failed && status.writer_open && !status.complete);
             assert(memory.events.size() == source.target_events_at_failure);
         }
-        else if (mode == "crc")
+        else if (mode == "crc" || mode == "crc-small")
+        {
             assert(error == -EUCLEAN && !status.io_failed && status.writer_open && !status.complete);
+            assert(memory.events.size() == source.target_events_at_failure);
+        }
         else { assert(mode == "revalidate" && error < 0 && !source.calls && memory.events.empty()); }
+        if (mode == "fault-small" || mode == "crc-small")
+            assert(status.data_bytes_committed == 0 && performance.small_files_committed == 0);
         if (import.workspace->used)
         {
             const size_t events = memory.events.size(); const uint64_t calls = source.calls;
@@ -119,7 +131,9 @@ int main(int argc, char **argv)
             assert(events == memory.events.size() && calls == source.calls);
         }
         save(argv[5], memory.durable);
-        std::cout << "INDEXED IMPORT " << mode << " RESULT " << error << " SOURCE-READS " << source.calls << '\n';
+        std::cout << "INDEXED IMPORT " << mode << " RESULT " << error << " SOURCE-READS " << source.calls
+                  << " SMALL-BATCHES " << performance.small_batches_committed
+                  << " SMALL-FILES " << performance.small_files_committed << '\n';
     }
     else
     {

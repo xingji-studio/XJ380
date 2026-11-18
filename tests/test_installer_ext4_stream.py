@@ -57,6 +57,14 @@ class InstallerExt4StreamTests(unittest.TestCase):
         cls.payload = bytes((i * 71 + 31) % 251 for i in range(300003))
         cls.entries = [replace(entry, payload=cls.payload) if entry.path == b"/dir/payload" else entry
                        for entry in entries]
+        # Odd lengths exercise packed, unaligned source-buffer positions. More
+        # than one batch also checks that every CRC is validated before commit.
+        sizes = (1, 3, 4095, 4096, 4097, 16383, 16384, 37)
+        for ordinal in range(40):
+            payload = bytes((i * 17 + ordinal) % 251 for i in range(sizes[ordinal % len(sizes)]))
+            cls.entries.append(encoder.Entry(f"/dir/batch-{ordinal:03d}".encode(), encoder.REGULAR,
+                                             payload, mode=0o6750, uid=65538, gid=131075,
+                                             seconds=1730000000 + ordinal, nanoseconds=ordinal * 19))
         cls.source = cls.work / "source.data"
         indexed = []
         # Sparse host file proves 64-bit source offsets without resident GiB.
@@ -105,6 +113,14 @@ class InstallerExt4StreamTests(unittest.TestCase):
                              "fault", cut)
         self.command("import", self.package, self.source, self.base, self.work / "changed.img", "crc", 0)
         self.command("import", self.package, self.source, self.base, self.work / "revalidate.img", "revalidate", 0)
+
+    def test_04_small_file_group_source_failure_and_crc_precede_target_commit(self):
+        for cut in (1, 5, 16):
+            with self.subTest(source_read=cut):
+                self.command("import", self.package, self.source, self.base,
+                             self.work / f"small-fault-{cut}.img", "fault-small", cut)
+        self.command("import", self.package, self.source, self.base,
+                     self.work / "small-crc.img", "crc-small", 10)
 
     def test_03_verify_source_first_middle_last_fault_and_independent_crc(self):
         for cut in (1, 2, 3):
