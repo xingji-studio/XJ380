@@ -105,6 +105,7 @@ class NativeExt4WriteTests(unittest.TestCase):
                 output = self.work / f"cache-{block}-result.img"
                 result = run(self.harness, "cache", source, output, env=self.environment, timeout=45)
                 self.assertIn(b"50 warm file reads: zero device I/O", result.stdout)
+                self.assertIn(b"100 small overwrites: zero device reads", result.stdout)
                 self.assertIn(b"checkpoint invalidation and read-failure quarantine passed", result.stdout)
                 self.check_image(output)
 

@@ -350,6 +350,33 @@ static void cache_test()
         disk.fail = false;
         before = disk.reads;
         assert(read(40 * size) && output[0] == 40 && disk.reads == before + 1);
+
+        // Completed backend writes may seed clean blocks without a read.
+        // Cover a gathered write, owned copies, invalidation on failure and
+        // incomplete writes that cannot safely populate a complete cache slot.
+        cache->reset();
+        Bytes written(3 * size);
+        for (unsigned i = 0; i < written.size(); ++i) written[i] = uint8_t(0xc0 + i / size);
+        cache->invalidate(12 * size, written.size(), size);
+        std::memcpy(disk.bytes.data() + 12 * size, written.data(), written.size());
+        cache->complete_write(12 * size, written.data(), written.size(), size);
+        std::fill(written.begin(), written.end(), 0xee);
+        before = disk.reads;
+        for (unsigned i = 0; i < 3; ++i)
+            assert(read((12 + i) * size, size) && output[0] == 0xc0 + i && disk.reads == before);
+        // An attempted write always invalidates first, including a backend
+        // that corrupts half its range and then reports failure.
+        cache->invalidate(13 * size, size, size);
+        std::memset(disk.bytes.data() + 13 * size, 0x7a, size / 2);
+        assert(read(13 * size, size) && output[0] == 0x7a && disk.reads == before + 1);
+        before = disk.reads;
+        cache->invalidate(15 * size, size, size);
+        cache->complete_write(15 * size, written.data(), size - 1, size);
+        assert(read(15 * size) && disk.reads == before + 1);
+        before = disk.reads;
+        cache->invalidate(16 * size, size, size);
+        cache->complete_write(16 * size + 1, written.data(), size, size);
+        assert(read(16 * size) && disk.reads == before + 1);
     }
     std::cout << "clean cache: hits, LRU, partial invalidation, failed fills and bounded direct I/O passed\n";
 }

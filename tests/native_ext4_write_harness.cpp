@@ -177,6 +177,13 @@ int main(int argc, char **argv)
         xjext4::Size completed;
         assert(session->pwrite(inode.number, 0, old_data.data(), old_data.size(), timestamp + 1, completed) == 0);
         assert(completed == old_data.size() && read_file(session->view(), inode.number) == old_data);
+        before = device.reads;
+        for (unsigned i = 0; i < 100; ++i)
+        {
+            assert(session->pwrite(inode.number, i, old_data.data() + i, 1, timestamp + 2, completed) == 0);
+            assert(completed == 1 && read_file(session->view(), inode.number) == old_data);
+        }
+        assert(device.reads == before);
         assert(session->close() == 0);
         save(argv[3], device.durable);
         // A cold read error must poison even warm cache reads and all subsequent
@@ -197,6 +204,7 @@ int main(int argc, char **argv)
         assert(failed->view().read_inode(inode.number, warm) == -EIO && device.reads == before);
         assert(failed->pwrite(inode.number, 0, old_data.data(), 1, timestamp, completed) == -EIO && !completed);
         std::cout << "50 warm file reads: zero device I/O; "
+                     "100 small overwrites: zero device reads; "
                      "checkpoint invalidation and read-failure quarantine passed\n";
         return 0;
     }

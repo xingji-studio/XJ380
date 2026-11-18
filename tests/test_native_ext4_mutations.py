@@ -29,7 +29,7 @@ class NativeExt4MutationTests(unittest.TestCase):
         cls.harness = cls.work / "mutations"
         run("clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", CORE / "native.cpp",
-            CORE / "journal.cpp", CORE / "write.cpp", CORE / "directory_index.cpp", CORE / "directory_hash.cpp", CORE / "mapping.cpp", CORE / "orphan.cpp", CORE / "xattr.cpp", CORE / "attributes.cpp", ROOT / "tests/native_ext4_mutations_harness.cpp",
+            CORE / "journal.cpp", CORE / "write.cpp", CORE / "directory_index.cpp", CORE / "directory_hash.cpp", CORE / "mapping.cpp", CORE / "orphan.cpp", CORE / "xattr.cpp", CORE / "attributes.cpp", CORE / "namespace.cpp", ROOT / "tests/native_ext4_mutations_harness.cpp",
             "-o", cls.harness)
         cls.environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")

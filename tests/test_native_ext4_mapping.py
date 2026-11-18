@@ -30,7 +30,7 @@ class NativeExt4MappingFixture(unittest.TestCase):
         cls.harness = cls.work / "mapping"
         run("clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            *(CORE / source for source in ("native.cpp", "journal.cpp", "write.cpp", "directory_index.cpp", "directory_hash.cpp", "mapping.cpp", "orphan.cpp", "xattr.cpp")),
+            *(CORE / source for source in ("native.cpp", "journal.cpp", "write.cpp", "directory_index.cpp", "directory_hash.cpp", "mapping.cpp", "orphan.cpp", "xattr.cpp", "namespace.cpp")),
             ROOT / "tests/native_ext4_mapping_harness.cpp", "-o", cls.harness)
         cls.environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
