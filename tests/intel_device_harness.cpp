@@ -741,6 +741,11 @@ void g2d_platform_sleep(uint64_t ns)
     assert(!locked);
     Device::sleep(active, ns);
 }
+void g2d_platform_notify_worker()
+{
+    assert(!locked);
+}
+
 G2DStatus g2d_platform_start_worker()
 {
     return G2D_OK;

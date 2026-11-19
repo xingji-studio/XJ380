@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <graphics/accel2d.h>
+#include <graphics/accel2d_display.h>
+#include <graphics/managed_compositor.h>
+#include "graphics_delayed_device.h"
 
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 struct SHEET
@@ -39,6 +42,23 @@ struct spin_t { bool held; };
 #define SPIN_INIT {false}
 static unsigned spin_depth, allocations, injected_mutations;
 static bool fail_allocation, irq_enabled = true;
+static bool graphics_worker, queue_worker = true, queue_locked;
+static uint64_t queue_clock = 1;
+static unsigned queue_sleeps;
+
+static bool graphics_gpu_is_worker() { return graphics_worker; }
+bool g2d_platform_can_run() { return !spin_depth && !queue_locked; }
+bool g2d_platform_is_worker() { return queue_worker; }
+void g2d_state_lock() { assert(!queue_locked && !spin_depth); queue_locked = true; }
+void g2d_state_unlock() { assert(queue_locked); queue_locked = false; }
+uint64_t g2d_platform_now() { return queue_clock; }
+void g2d_platform_sleep(uint64_t ns) { ++queue_sleeps; queue_clock += ns; }
+void g2d_platform_notify_worker()
+{
+    assert(!spin_depth && !queue_locked);
+}
+
+G2DStatus g2d_platform_start_worker() { return G2D_OK; }
 static size_t manager_copy_bytes, maximum_manager_copy_bytes, copied_total;
 static unsigned copy_unlocks, free_calls;
 static std::function<void()> after_copy_unlock, deferred_window_writer;
@@ -427,6 +447,73 @@ static void test_legacy_composition_pixels()
         }
 }
 
+static void test_pending_gpu_frame_retains_capture_and_publication()
+{
+    constexpr uint32_t width = 96, height = 64;
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    std::vector<SHEET_BUFFER> source(width * height, {16, 32, 48, 255});
+    std::vector<SHEET_BUFFER> composition(width * height), capture(width * height);
+    FrameBufferConfig config = {framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET sheet = {nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    SHEET_INFO manager = {&sheet, composition.data(), width, height, {}, &config, 0};
+    GraphicsDelayedDevice device;
+    device.install();
+    graphics_worker = true;
+    queue_worker = false; // The product input worker cannot execute device callbacks.
+    presented.clear();
+    const auto sleeps_before = queue_sleeps;
+    refresh_part_sheet(&manager, 2, 2, 10, 10);
+    refresh_part_sheet(&manager, 80, 48, 88, 56);
+    flush_sheet_damage_queue_now(&manager);
+    assert(g_sheet_frame.active && g_sheet_compose.active && presented.empty());
+    assert(!copy_screen_snapshot(&manager, capture.data(), capture.size()));
+
+    // Input/application work may publish newer damage while the private old
+    // snapshot is pending. A foreign forced flush must not replace its bytes.
+    for (int y = 2; y < 10; ++y)
+        for (int x = 2; x < 10; ++x) source[y * width + x] = {99, 88, 77, 255};
+    refresh_part_sheet(&manager, 2, 2, 10, 10);
+    graphics_worker = false;
+    flush_sheet_damage_queue_now(&manager);
+    graphics_worker = true;
+    for (unsigned i = 0; i < 20; ++i)
+    {
+        queue_worker = true;
+        g2d_service();
+        queue_worker = false;
+        flush_sheet_damage_queue_now(&manager);
+        assert(g_sheet_frame.active && presented.empty() && framebuffer[2 * width + 2].r == 0xdd);
+    }
+    assert(device.active && device.batches == 1 && queue_sleeps == sleeps_before);
+    device.complete = true;
+    for (unsigned i = 0; g_sheet_frame.active && i < 200; ++i)
+    {
+        queue_worker = true;
+        g2d_service();
+        queue_worker = false;
+        flush_sheet_damage_queue_now(&manager);
+    }
+    assert(!g_sheet_frame.active && !SheetIsRefreshing && presented.size() == 2);
+    assert(framebuffer[2 * width + 2].r == 16 && framebuffer[48 * width + 80].r == 16);
+    assert(framebuffer[30 * width + 40].r == 0xdd && g_sheet_damage_queue.pending);
+    assert(copy_screen_snapshot(&manager, capture.data(), capture.size()));
+    assert(capture[2 * width + 2].r == 16);
+    flush_sheet_damage_queue_now(&manager);
+    for (unsigned i = 0; g_sheet_frame.active && i < 200; ++i)
+    {
+        queue_worker = true;
+        g2d_service();
+        queue_worker = false;
+        flush_sheet_damage_queue_now(&manager);
+    }
+    assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending && presented.size() == 3);
+    assert(framebuffer[2 * width + 2].r == 99 && queue_sleeps == sleeps_before);
+    queue_worker = true;
+    graphics_worker = false;
+    assert(g_managed_compositor.close() == G2D_OK);
+    device.remove();
+}
+
 int main()
 {
     manager_lock = &g_sheet_manager_lock;
@@ -524,6 +611,7 @@ int main()
 
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
+    test_pending_gpu_frame_retains_capture_and_publication();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

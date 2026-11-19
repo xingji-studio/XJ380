@@ -80,6 +80,11 @@ void g2d_platform_sleep(uint64_t duration)
     std::this_thread::yield();
 }
 
+void g2d_platform_notify_worker()
+{
+    assert(g2d_platform_can_run());
+}
+
 G2DStatus g2d_platform_start_worker()
 {
     assert(g2d_platform_can_run());

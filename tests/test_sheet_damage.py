@@ -27,8 +27,11 @@ class SheetDamageTests(unittest.TestCase):
                             "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/sheet_damage_harness.cpp"),
+                            str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
                             str(ROOT / "kernel/graphics2d/surface.cpp"),
-                            str(ROOT / "kernel/graphics2d/cpu.cpp"), "-o", str(binary)], check=True)
+                            str(ROOT / "kernel/graphics2d/cpu.cpp"),
+                            str(ROOT / "kernel/graphics2d/driver.cpp"),
+                            str(ROOT / "kernel/graphics2d/execution.cpp"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
 

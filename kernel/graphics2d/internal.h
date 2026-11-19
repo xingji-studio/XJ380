@@ -41,3 +41,6 @@ void      g2d_state_unlock();
 uint64_t  g2d_platform_now();
 void      g2d_platform_sleep(uint64_t duration_ns);
 G2DStatus g2d_platform_start_worker();
+void      g2d_platform_notify_worker();
+// Drain productive transitions without a timer sleep between queue steps.
+G2DStatus g2d_service_step(bool *progress);

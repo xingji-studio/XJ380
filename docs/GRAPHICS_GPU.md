@@ -76,7 +76,8 @@ are retained. The permanent worker consumes changed output at bounded intervals.
 
 The sheet compositor captures its existing private snapshots before recording
 managed work. `ManagedCompositor` retains a packed output and a bounded reusable
-source pool, prefers empty slots before evicting another cached layout, compares
+source pool, prefers empty slots before evicting another cached layout, groups
+capacity in 64-pixel buckets while clipping to each logical input, compares
 source content before advancing versions, uses BLIT for
 fully opaque legacy-sheet input, and batches other exact blend modes. Peek masks
 remain UI policy and masked runs retain LEGACY_PEEK endpoint behavior. GPU
@@ -84,9 +85,13 @@ completion copies damage into the existing CPU canvas for capture/fbdev; a faile
 managed frame replays the same private snapshot through the legacy CPU path.
 Highlight is applied once to private inputs before either attempt. Application
 forced refreshes retain the synchronous path; only the permanent worker queues
-the managed compositor. The worker records each private snapshot in a managed scope and retires its
-ordered command groups before copying completed damage into the CPU canvas.
-No GPU allocation, submission or wait holds a sheet lock.
+the managed compositor. That worker uses a resumable `begin_async` scope: a
+pending submit/finish returns to the single input consumer, with one active
+composition and its immutable private snapshots retained until completion.
+Command/pool limits and capability boundaries resume without replaying an
+accepted prefix. The bounded damage list stays separate instead of becoming a
+large readback union, and the existing canvas is published only after all ready
+regions finish. No GPU allocation, submission or wait holds a sheet lock.
 Partial-capability backends also enter this producer. It splits contiguous
 operation groups at advertised capability boundaries, retires each group in
 order, and keeps exact per-mode/format admission in the unified layer. Thus

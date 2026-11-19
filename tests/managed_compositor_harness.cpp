@@ -49,6 +49,11 @@ void g2d_platform_sleep(uint64_t duration)
     assert(!locked);
     clock_ns += duration;
 }
+void g2d_platform_notify_worker()
+{
+    assert(!locked);
+}
+
 G2DStatus g2d_platform_start_worker()
 {
     return G2D_OK;
@@ -70,7 +75,7 @@ void alternating_damage_source_sizes()
         std::array<G2DSurfaceView, 4> views{};
         for (uint32_t i = 0; i < shapes; ++i)
         {
-            const G2DSurfaceDesc layer{11U + i * 3, 7U + i * 2, uint64_t(11 + i * 3) * 4 + 8,
+            const G2DSurfaceDesc layer{11U + i * 64, 7U + i * 64, uint64_t(11 + i * 64) * 4 + 8,
                                        i & 1 ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
             pixels[i].resize(layer.stride_bytes * layer.height);
             for (uint32_t b = 0; b < pixels[i].size(); ++b)
@@ -98,9 +103,42 @@ void alternating_damage_source_sizes()
     }
 }
 
+void changing_damage_within_capacity()
+{
+    gpu::ManagedCompositor                  compositor;
+    constexpr uint32_t                      width = 79, height = 73;
+    std::array<uint8_t, width * height * 4> actual{}, expected{};
+    G2DSurfaceView                          canvas{}, reference{};
+    assert(g2d_view_init_packed(&canvas, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) ==
+           G2D_OK);
+    const uint64_t before = surface_creates;
+    for (unsigned frame = 0; frame < 128; ++frame)
+    {
+        const uint32_t       w = 1 + frame % 63, h = 1 + frame * 17 % 63;
+        std::vector<uint8_t> pixels(w * h * 4);
+        for (unsigned i = 0; i < pixels.size(); ++i)
+            pixels[i] = uint8_t(i * 37 + frame * 13);
+        G2DSurfaceView source{};
+        assert(g2d_view_init_packed(&source, pixels.data(), w, h, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+        const G2DRect full{0, 0, width, height}, area{-1, -2, 100, 100};
+        const int     x = int(frame % 13) - 6, y = int(frame % 11) - 5;
+        assert(compositor.begin(width, height) == G2D_OK);
+        assert(compositor.fill(full, {11, 37, 73, 19}) == G2D_OK);
+        assert(compositor.composite(x, y, source, area, frame % 4) == G2D_OK);
+        assert(compositor.finish(canvas, full) == G2D_OK);
+        assert(g2d_fill_rect(&reference, &full, {11, 37, 73, 19}) == G2D_OK);
+        assert(g2d_composite(&reference, x, y, &source, &area, frame % 4) == G2D_OK);
+        assert(actual == expected); // No stale capacity padding enters the logical image.
+    }
+    assert(surface_creates - before == 2); // One output and one reusable 64x64 source.
+    assert(compositor.close() == G2D_OK);
+}
+
 int main()
 {
     alternating_damage_source_sizes();
+    changing_damage_within_capacity();
     gpu::ManagedCompositor              compositor;
     constexpr uint32_t                  width = 47, height = 31, pitch = width * 4 + 20;
     std::array<uint8_t, pitch * height> actual{}, expected{};

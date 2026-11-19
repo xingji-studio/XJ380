@@ -980,179 +980,246 @@ static bool capture_sheet_snapshot(SHEET_INFO *sht, int bex1, int bey1, int bex2
     return true;
 }
 
-static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
+enum class SheetComposePhase
 {
-    uint64_t flush_start_ns      = nanoTime();
-    SheetIsRefreshing            = true;
-    SHEET_BUFFER *temp_buf_base  = (SHEET_BUFFER *)sht->temp_buffer;
-    uint8_t      *temp_peek_sign = sht->foxland.peek_sign;
-    bool foxland_enabled   = sht->foxland.enabled && temp_peek_sign != NULL && sht->foxland.fl_peek_buffer != NULL;
-    bool need_peek_overlay = false;
-    int  refresh_width     = bex2 - bex1;
+    Begin,
+    Fill,
+    Layers,
+    Peek,
+    Finish
+};
 
-    compose_entry *entries           = NULL;
-    size_t         entry_count       = 0;
-    bool           snapshot_ready    = false;
-    constexpr int  kSnapshotAttempts = 3;
+struct SheetComposeContinuation
+{
+    uint64_t          started_ns;
+    size_t            entry_count, next_entry;
+    int               peek_x, peek_y;
+    SheetComposePhase phase;
+    bool              active, managed, asynchronous, need_peek;
+};
+static SheetComposeContinuation g_sheet_compose;
 
+static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect)
+{
+    G2DSurfaceView composed{}, output{};
+    if (g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ) !=
+        G2D_OK)
+        return false;
+    uint8_t             *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
+    const bool           rgb          = sht->fbc->pixel_format == PixelFormat::kRGBR;
+    const G2DSurfaceDesc output_desc{sht->scrx, sht->scry, uint64_t(sht->fbc->pixels_per_scan_line) * 4,
+                                     rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
+    const G2DRect        damage{rect.x1, rect.y1, uint32_t(rect.x2 - rect.x1), uint32_t(rect.y2 - rect.y1)};
+    return g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
+                            G2D_ACCESS_WRITE) == G2D_OK &&
+           g2d_blit(&output, rect.x1, rect.y1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) ==
+               G2D_OK;
+}
+
+static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2, bool resume = false,
+                                       bool defer_publish = false)
+{
+    SheetIsRefreshing = true;
+    if (!resume)
     {
-        // A complete capture must finish even while another CPU continuously
-        // publishes EndPaint frames. This lifetime gate is a preemptible,
-        // recursive owner gate, not a spin lock; every pixel chunk below still
-        // restores IRQs. Release it before composition/presentation.
-        WindowLifetimeGuard snapshot_lifetime;
-        for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
+        g_sheet_compose                  = {};
+        g_sheet_compose.started_ns       = nanoTime();
+        compose_entry *entries           = NULL;
+        size_t         entry_count       = 0;
+        bool           snapshot_ready    = false;
+        constexpr int  kSnapshotAttempts = 3;
+
         {
-            size_t   planned_entries     = 0;
-            size_t   planned_pixel_bytes = 0;
-            uint64_t generation          = 0;
-            if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries, &planned_pixel_bytes,
-                                               &generation))
+            // A complete capture must finish even while another CPU continuously
+            // publishes EndPaint frames. This lifetime gate is a preemptible,
+            // recursive owner gate, not a spin lock; every pixel chunk below still
+            // restores IRQs. Release it before composition/presentation.
+            WindowLifetimeGuard snapshot_lifetime;
+            for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
             {
-                try_write_serial_fmt("Sheet snapshot size calculation overflowed.\n");
-                break;
-            }
+                size_t   planned_entries     = 0;
+                size_t   planned_pixel_bytes = 0;
+                uint64_t generation          = 0;
+                if (!calculate_sheet_snapshot_size(sht, bex1, bey1, bex2, bey2, &planned_entries, &planned_pixel_bytes,
+                                                   &generation))
+                {
+                    try_write_serial_fmt("Sheet snapshot size calculation overflowed.\n");
+                    break;
+                }
 
-            if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
-            {
-                try_write_serial_fmt("Sheet snapshot allocation failed.\n");
-                break;
-            }
+                if (!reserve_compose_storage(planned_entries, planned_pixel_bytes))
+                {
+                    try_write_serial_fmt("Sheet snapshot allocation failed.\n");
+                    break;
+                }
 
-            size_t captured_entries = 0;
-            if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
-                                       g_compose_pixels, planned_pixel_bytes, &captured_entries))
-            {
-                entries        = g_compose_entries;
-                entry_count    = captured_entries;
-                snapshot_ready = true;
+                size_t captured_entries = 0;
+                if (capture_sheet_snapshot(sht, bex1, bey1, bex2, bey2, generation, g_compose_entries, planned_entries,
+                                           g_compose_pixels, planned_pixel_bytes, &captured_entries))
+                {
+                    entries        = g_compose_entries;
+                    entry_count    = captured_entries;
+                    snapshot_ready = true;
+                }
             }
         }
+
+        if (!snapshot_ready)
+        {
+            try_write_serial_fmt("Sheet snapshot was invalidated before capture.\n");
+            SheetIsRefreshing = false;
+            refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
+            return false;
+        }
+
+        // The private capture is retained across PENDING. No live SHEET pointer
+        // reaches the command recorder, and a new rectangle cannot reuse these
+        // addresses while the current continuation is still active.
+        for (size_t i = 0; i < entry_count; ++i)
+            if (entries[i].is_dock)
+                graphics_highlight_compose(entries[i].buffer, entries[i].bx + entries[i].copy_x,
+                                           entries[i].by + entries[i].copy_y, entries[i].copy_width,
+                                           entries[i].copy_height);
+        g_sheet_compose.entry_count  = entry_count;
+        g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities();
+        g_sheet_compose.asynchronous = defer_publish && g_sheet_compose.managed;
+        g_sheet_compose.active       = true;
+        g_sheet_compose.phase        = SheetComposePhase::Begin;
     }
 
-    if (!snapshot_ready)
-    {
-        try_write_serial_fmt("Sheet snapshot was invalidated before capture.\n");
-        SheetIsRefreshing = false;
-        refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
-        return false;
-    }
-
-    G2DSurfaceView composed = {};
-    G2DRect        damage   = {bex1, bey1, (uint32_t)(bex2 - bex1), (uint32_t)(bey2 - bey1)};
-    if (g2d_view_init_packed(&composed, temp_buf_base, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) !=
+    G2DSurfaceView composed{};
+    const G2DRect  damage{bex1, bey1, uint32_t(bex2 - bex1), uint32_t(bey2 - bey1)};
+    if (g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) !=
         G2D_OK)
     {
+        g_sheet_compose.active = false;
         SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
     }
-    // Highlight modifies only private pixels. Apply once, including when a GPU
-    // frame fails and the same immutable snapshot is replayed by the CPU.
-    for (size_t entry_i = 0; entry_i < entry_count; ++entry_i)
-        if (entries[entry_i].is_dock)
-            graphics_highlight_compose(entries[entry_i].buffer, entries[entry_i].bx + entries[entry_i].copy_x,
-                                       entries[entry_i].by + entries[entry_i].copy_y, entries[entry_i].copy_width,
-                                       entries[entry_i].copy_height);
-    bool managed          = graphics_gpu_is_worker() && g2d_driver_capabilities();
-    auto compose_snapshot = [&](bool use_managed) -> G2DStatus {
-        G2DStatus status = use_managed ? g_managed_compositor.begin(sht->scrx, sht->scry) : G2D_OK;
-        if (status != G2D_OK) return status;
-        status = use_managed ? g_managed_compositor.fill(damage, {0, 0, 0, 0})
-                             : g2d_fill_rect(&composed, &damage, {0, 0, 0, 0});
-        if (status != G2D_OK) return status;
-        need_peek_overlay = false;
-        if (foxland_enabled)
-            for (int y = bey1; y < bey2; ++y)
-                memset(temp_peek_sign + (size_t)y * sht->scrx + bex1, 0, (size_t)refresh_width);
-
-        for (size_t entry_i = 0; entry_i < entry_count; entry_i++)
+    uint8_t   *temp_peek_sign  = sht->foxland.peek_sign;
+    const bool foxland_enabled = sht->foxland.enabled && temp_peek_sign && sht->foxland.fl_peek_buffer;
+    auto       advance         = [&]() -> G2DStatus {
+        G2DStatus status;
+        if (g_sheet_compose.phase == SheetComposePhase::Begin)
         {
-            compose_entry *entry = &entries[entry_i];
-            // The source is a private snapshot; no live SHEET pointer or manager lock reaches the renderer.
-            int            vx0 = bex1 > entry->bx ? bex1 : entry->bx;
-            int            vy0 = bey1 > entry->by ? bey1 : entry->by;
-            int            vx1 = bex2 < entry->bx + (int)entry->width ? bex2 : entry->bx + (int)entry->width;
-            int            vy1 = bey2 < entry->by + (int)entry->height ? bey2 : entry->by + (int)entry->height;
-            if (vx0 >= vx1 || vy0 >= vy1) continue;
-
-            G2DSurfaceView source = {};
-            G2DRect area = {vx0 - (entry->bx + entry->copy_x), vy0 - (entry->by + entry->copy_y), (uint32_t)(vx1 - vx0),
-                            (uint32_t)(vy1 - vy0)};
-            if (g2d_view_init_packed(&source, entry->buffer, entry->copy_width, entry->copy_height, G2D_RGBA8888,
-                                     G2D_ACCESS_READ) != G2D_OK)
-            {
-                return G2D_INVALID;
-            }
-            status = use_managed ? g_managed_compositor.composite(vx0, vy0, source, area, G2D_BLEND_LEGACY_SHEET)
-                                 : g2d_composite(&composed, vx0, vy0, &source, &area, G2D_BLEND_LEGACY_SHEET);
+            status = !g_sheet_compose.managed ? G2D_OK
+                                   : g_sheet_compose.asynchronous ? g_managed_compositor.begin_async(sht->scrx, sht->scry)
+                                                                  : g_managed_compositor.begin(sht->scrx, sht->scry);
             if (status != G2D_OK) return status;
-
-            // Peek's side-band mask is UI policy, separate from the legacy RGB blend operation.
-            if (!foxland_enabled) continue;
-            for (int y = vy0; y < vy1; ++y)
-            {
-                const SHEET_BUFFER *pixels = entry->buffer + (size_t)(area.y + y - vy0) * entry->copy_width + area.x;
-                uint8_t            *sign   = temp_peek_sign + (size_t)y * sht->scrx + vx0;
-                for (int x = 0; x < vx1 - vx0; ++x)
-                {
-                    if (pixels[x].a == 255)
-                        sign[x] = 0;
-                    else if (pixels[x].a && entry->type != FixedSheetType)
-                    {
-                        sign[x]           = 1;
-                        need_peek_overlay = true;
-                    }
-                }
-            }
+            g_sheet_compose.phase = SheetComposePhase::Fill;
         }
-
-        if (need_peek_overlay && foxland_enabled)
+        if (g_sheet_compose.phase == SheetComposePhase::Fill)
         {
-            G2DSurfaceView peek = {};
-            if (g2d_view_init_packed(&peek, sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, G2D_RGBA8888,
-                                     G2D_ACCESS_READ) != G2D_OK)
+            status = g_sheet_compose.managed ? g_managed_compositor.fill(damage, {0, 0, 0, 0})
+                                                           : g2d_fill_rect(&composed, &damage, {0, 0, 0, 0});
+            if (status != G2D_OK) return status;
+            g_sheet_compose.need_peek = false;
+            if (foxland_enabled)
+                for (int y = bey1; y < bey2; ++y)
+                    memset(temp_peek_sign + size_t(y) * sht->scrx + bex1, 0, size_t(bex2 - bex1));
+            g_sheet_compose.phase = SheetComposePhase::Layers;
+        }
+        if (g_sheet_compose.phase == SheetComposePhase::Layers)
+        {
+            for (; g_sheet_compose.next_entry < g_sheet_compose.entry_count; ++g_sheet_compose.next_entry)
             {
-                return G2D_INVALID;
-            }
-            for (int y = bey1; y < bey2; ++y)
-            {
-                uint8_t *sign = temp_peek_sign + (size_t)y * sht->scrx;
-                for (int x = bex1; x < bex2;)
+                const compose_entry &entry = g_compose_entries[g_sheet_compose.next_entry];
+                const int            vx0   = bex1 > entry.bx ? bex1 : entry.bx;
+                const int            vy0   = bey1 > entry.by ? bey1 : entry.by;
+                const int            vx1 = bex2 < entry.bx + int(entry.width) ? bex2 : entry.bx + int(entry.width);
+                const int            vy1 = bey2 < entry.by + int(entry.height) ? bey2 : entry.by + int(entry.height);
+                if (vx0 >= vx1 || vy0 >= vy1) continue;
+                G2DSurfaceView source{};
+                const G2DRect  area{vx0 - (entry.bx + entry.copy_x), vy0 - (entry.by + entry.copy_y),
+                                   uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)};
+                if (g2d_view_init_packed(&source, entry.buffer, entry.copy_width, entry.copy_height, G2D_RGBA8888,
+                                                       G2D_ACCESS_READ) != G2D_OK)
+                    return G2D_INVALID;
+                status = g_sheet_compose.managed
+                                           ? g_managed_compositor.composite(vx0, vy0, source, area, G2D_BLEND_LEGACY_SHEET)
+                                           : g2d_composite(&composed, vx0, vy0, &source, &area, G2D_BLEND_LEGACY_SHEET);
+                if (status != G2D_OK) return status;
+                if (!foxland_enabled) continue;
+                for (int y = vy0; y < vy1; ++y)
                 {
-                    if (sign[x] != 1)
-                    {
-                        ++x;
-                        continue;
-                    }
-                    int end = x + 1;
-                    while (end < bex2 && sign[end] == 1)
-                        ++end;
-                    G2DRect area = {x, y, (uint32_t)(end - x), 1};
-                    status       = use_managed ? g_managed_compositor.composite(x, y, peek, area, G2D_BLEND_LEGACY_PEEK)
-                                               : g2d_composite(&composed, x, y, &peek, &area, G2D_BLEND_LEGACY_PEEK);
-                    if (status != G2D_OK) return status;
-                    memset(sign + x, 0, (size_t)(end - x));
-                    x = end;
+                    const SHEET_BUFFER *pixels = entry.buffer + size_t(area.y + y - vy0) * entry.copy_width + area.x;
+                    uint8_t            *sign = temp_peek_sign + size_t(y) * sht->scrx + vx0;
+                    for (int x = 0; x < vx1 - vx0; ++x)
+                        if (pixels[x].a == 255)
+                            sign[x] = 0;
+                        else if (pixels[x].a && entry.type != FixedSheetType)
+                        {
+                            sign[x]                   = 1;
+                            g_sheet_compose.need_peek = true;
+                        }
                 }
             }
+            g_sheet_compose.peek_x = bex1;
+            g_sheet_compose.peek_y = bey1;
+            g_sheet_compose.phase  = SheetComposePhase::Peek;
         }
-
-        return use_managed ? g_managed_compositor.finish(composed, damage) : G2D_OK;
+        if (g_sheet_compose.phase == SheetComposePhase::Peek)
+        {
+            if (g_sheet_compose.need_peek && foxland_enabled)
+            {
+                // Peek is a boot-lived immutable resource. Each accepted source
+                // is copied into managed storage before any fence is submitted.
+                G2DSurfaceView peek{};
+                if (g2d_view_init_packed(&peek, sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, G2D_RGBA8888,
+                                                       G2D_ACCESS_READ) != G2D_OK)
+                    return G2D_INVALID;
+                for (; g_sheet_compose.peek_y < bey2; ++g_sheet_compose.peek_y, g_sheet_compose.peek_x = bex1)
+                {
+                    uint8_t *sign = temp_peek_sign + size_t(g_sheet_compose.peek_y) * sht->scrx;
+                    for (int &x = g_sheet_compose.peek_x; x < bex2;)
+                    {
+                        if (sign[x] != 1)
+                        {
+                            ++x;
+                            continue;
+                        }
+                        int end = x + 1;
+                        while (end < bex2 && sign[end] == 1)
+                            ++end;
+                        const G2DRect area{x, g_sheet_compose.peek_y, uint32_t(end - x), 1};
+                        status = g_sheet_compose.managed
+                                                   ? g_managed_compositor.composite(x, g_sheet_compose.peek_y, peek, area,
+                                                                                    G2D_BLEND_LEGACY_PEEK)
+                                                   : g2d_composite(&composed, x, g_sheet_compose.peek_y, &peek, &area,
+                                                                   G2D_BLEND_LEGACY_PEEK);
+                        if (status != G2D_OK) return status;
+                        memset(sign + x, 0, size_t(end - x));
+                        x = end;
+                    }
+                }
+            }
+            g_sheet_compose.phase = SheetComposePhase::Finish;
+        }
+        return g_sheet_compose.managed ? g_managed_compositor.finish(composed, damage) : G2D_OK;
     };
-    G2DStatus compose_status = compose_snapshot(managed);
-    if (compose_status != G2D_OK && managed)
+
+    G2DStatus compose_status = advance();
+    if (compose_status == G2D_PENDING) return false;
+    if (compose_status != G2D_OK && g_sheet_compose.managed)
     {
+        // Accepted GPU work owns independent storage. Replay this unchanged
+        // capture on the CPU; no live window or partially completed canvas is
+        // needed, and pending/quarantined DMA remains owned by its fence.
         g_managed_compositor.discard();
-        compose_status = compose_snapshot(false);
+        g_sheet_compose.managed = g_sheet_compose.asynchronous = false;
+        g_sheet_compose.next_entry                             = 0;
+        g_sheet_compose.phase                                  = SheetComposePhase::Begin;
+        compose_status                                         = advance();
     }
+    g_sheet_compose.active = false;
+    SheetIsRefreshing      = false;
     if (compose_status != G2D_OK)
     {
-        SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
     }
-    if (managed)
+    if (g_sheet_compose.managed)
     {
         static bool announced = false;
         const auto stats = g_managed_compositor.stats();
@@ -1164,27 +1231,17 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                  (unsigned long long)stats.cpu_commands);
         }
     }
-
-    uint8_t       *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
-    bool           rgb          = sht->fbc->pixel_format == PixelFormat::kRGBR;
-    G2DSurfaceDesc output_desc  = {sht->scrx, sht->scry, (uint64_t)sht->fbc->pixels_per_scan_line * 4,
-                                  rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
-    G2DSurfaceView output       = {};
-    if (g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
-                         G2D_ACCESS_WRITE) != G2D_OK ||
-        g2d_blit(&output, bex1, bey1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) != G2D_OK)
+    const SheetDamageRect rect{bex1, bey1, bex2, bey2};
+    if (!defer_publish && !sheet_publish_composed_rect(sht, rect))
     {
-        SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
     }
-
-    SheetIsRefreshing = false;
-
+    uint64_t flush_start_ns = g_sheet_compose.started_ns;
     uint64_t elapsed_ns = nanoTime() - flush_start_ns;
     spin_lock(&g_sheet_damage_lock);
     g_sheet_damage_stats.flushed_rects++;
-    g_sheet_damage_stats.flushed_pixels += (uint64_t)(bex2 - bex1) * (uint64_t)(bey2 - bey1);
+    g_sheet_damage_stats.flushed_pixels += uint64_t(bex2 - bex1) * uint64_t(bey2 - bey1);
     g_sheet_damage_stats.last_flush_ns   = elapsed_ns;
     if (elapsed_ns > g_sheet_damage_stats.max_flush_ns) g_sheet_damage_stats.max_flush_ns = elapsed_ns;
     spin_unlock(&g_sheet_damage_lock);
@@ -1239,9 +1296,60 @@ static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
     }
 }
 
+struct SheetFrameContinuation
+{
+    SHEET_INFO     *sht;
+    SheetDamageRect rects[SHEET_DAMAGE_QUEUE_CAPACITY];
+    bool            ready[SHEET_DAMAGE_QUEUE_CAPACITY];
+    int             count, next;
+    bool            active, resume;
+};
+static SheetFrameContinuation g_sheet_frame;
+
+static void sheet_continue_frame()
+{
+    auto &frame = g_sheet_frame;
+    while (frame.next < frame.count)
+    {
+        const SheetDamageRect &rect = frame.rects[frame.next];
+        const bool             ready =
+            refresh_part_sheet_compose(frame.sht, rect.x1, rect.y1, rect.x2, rect.y2, frame.resume, true);
+        if (!ready && g_sheet_compose.active)
+        {
+            // Keep the exclusive capture/canvas gate, but return to the one
+            // input consumer. Other flushes and screenshots cannot reuse this
+            // private capture while its accepted GPU work is in flight.
+            frame.resume = true;
+            return;
+        }
+        frame.ready[frame.next++] = ready;
+        frame.resume              = false;
+    }
+    // Keep old/new cursor damage and distant rectangles in one publication.
+    // Native display service runs only after all ready regions have been copied.
+    for (int i = 0; i < frame.count; ++i)
+        if (frame.ready[i])
+        {
+            const auto &rect = frame.rects[i];
+            if (sheet_publish_composed_rect(frame.sht, rect))
+                sheet_present_frame(frame.sht, &rect);
+            else
+                refresh_part_sheet(frame.sht, rect.x1, rect.y1, rect.x2, rect.y2);
+        }
+    frame.active = false;
+    frame.sht    = NULL;
+    sheet_flush_end();
+}
+
 static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
 {
     if (!allow_to_flush || sht == NULL) return;
+    const bool worker = graphics_gpu_is_worker();
+    if (worker && g_sheet_frame.active)
+    {
+        if (g_sheet_frame.sht == sht) sheet_continue_frame();
+        return;
+    }
     if (!sheet_flush_try_begin()) return;
 
     uint64_t now = nanoTime();
@@ -1263,9 +1371,20 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         sheet_damage_queue_take_frame_locked(sht, frame_rects, SHEET_DAMAGE_QUEUE_CAPACITY);
     spin_unlock(&g_sheet_damage_lock);
 
-    // The queue already merges nearby damage with a bounded area cost. Keep
-    // distant rectangles separate so a cursor and a window update cannot turn
-    // into a nearly fullscreen snapshot/copy on every frame.
+    // Preserve the area-bounded damage list. There is one active composition,
+    // never an unbounded queue of obsolete frames or a fullscreen union.
+    if (worker && frame_rect_count)
+    {
+        g_sheet_frame       = {};
+        g_sheet_frame.sht   = sht;
+        g_sheet_frame.count = frame_rect_count;
+        for (int i = 0; i < frame_rect_count; ++i)
+            g_sheet_frame.rects[i] = frame_rects[i];
+        g_sheet_frame.active = true;
+        sheet_continue_frame();
+        return;
+    }
+    // Application-triggered CPU refreshes retain their synchronous contract.
     for (int i = 0; i < frame_rect_count; ++i)
     {
         const SheetDamageRect &frame = frame_rects[i];

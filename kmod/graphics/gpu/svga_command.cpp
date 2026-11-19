@@ -135,6 +135,10 @@ G2DStatus VmwareSvga::execute_context(const uint32_t *words, uint32_t count, uin
     G2DStatus            status = submit_context(words, count, context, ticket);
     if (status != G2D_PENDING) return status;
     const uint64_t start = gpu_now_ns();
+    // Short command buffers often complete before a scheduler tick. Poll for
+    // at most 100 us per submission, then use the ordinary yielding timeout
+    // path; a slow host must never turn this into an unbounded busy wait.
+    constexpr uint64_t kInitialPollBudgetNs = 100000ULL;
     do
     {
         status = poll(ticket);
@@ -146,7 +150,10 @@ G2DStatus VmwareSvga::execute_context(const uint32_t *words, uint32_t count, uin
                 healthy_      = false;
                 return G2D_TIMED_OUT;
             }
-            gpu_sleep_ns(100000);
+            if (gpu_now_ns() - start < kInitialPollBudgetNs)
+                __asm__ volatile("pause");
+            else
+                gpu_sleep_ns(100000);
         }
     } while (status == G2D_PENDING);
     return status;

@@ -15,6 +15,10 @@ struct ManagedCompositorStats
 class ManagedCompositor {
   public:
     G2DStatus begin(uint32_t width, uint32_t height);
+    // A resumable scope never waits for a fence. PENDING means the attempted
+    // fill/composite was not recorded, or finish has not published the canvas;
+    // retry that same operation after returning to the input/service loop.
+    G2DStatus              begin_async(uint32_t width, uint32_t height);
     G2DStatus fill(const G2DRect &rect, G2DColor color);
     G2DStatus composite(int32_t x, int32_t y, const G2DSurfaceView &source, const G2DRect &rect, uint32_t mode);
     // Copies only damage back to the legacy CPU canvas for screenshots/fbdev.
@@ -36,6 +40,7 @@ class ManagedCompositor {
         const void    *frame_key;
         G2DSurfaceDesc desc;
         uint64_t       bytes;
+        uint32_t       view_width, view_height;
         bool           opaque;
     };
     static constexpr uint32_t kSources     = 32;
@@ -46,7 +51,7 @@ class ManagedCompositor {
     G2DFence                 *pending_{};
     uint64_t                  source_bytes_{};
     uint32_t                  width_{}, height_{}, count_{};
-    bool                      active_{};
+    bool                      active_{}, asynchronous_{}, draining_{};
     ManagedCompositorStats    stats_{};
     G2DStatus                 flush();
     G2DStatus                 retire_completion(bool wait);

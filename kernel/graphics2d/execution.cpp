@@ -722,6 +722,7 @@ static G2DStatus publish_job(G2DFence *job)
         }
     }
     g2d_state_unlock();
+    if (status == G2D_OK) g2d_platform_notify_worker();
     return status;
 }
 
@@ -910,8 +911,9 @@ G2DStatus g2d_fence_cancel(G2DFence *fence)
     return G2D_OK;
 }
 
-G2DStatus g2d_service()
+G2DStatus g2d_service_step(bool *progress)
 {
+    if (progress) *progress = false;
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
     // An application may disappear while waiting. Accepted jobs and driver callbacks must
     // outlive that caller, so only the dedicated kernel worker can claim the executor here.
@@ -920,10 +922,26 @@ G2DStatus g2d_service()
     reap_orphaned_resident();
     g2d_state_lock();
     G2DFence *job = queue_head;
+    const uint64_t sequence  = job ? job->sequence : 0;
+    const uint32_t state     = job ? job->state : 0;
+    const uint32_t completed = job ? job->completed_commands : 0;
     g2d_state_unlock();
     if (job) service_head(job);
+    // service_head may have freed job. Re-read the queue under its metadata
+    // lock and compare the sequence before examining any current-head fields.
+    g2d_state_lock();
+    G2DFence *next = queue_head;
+    if (progress && job)
+        *progress =
+            !next || next->sequence != sequence || next->state != state || next->completed_commands != completed;
+    g2d_state_unlock();
     leave_executor();
     return job ? G2D_PENDING : G2D_OK;
+}
+
+G2DStatus g2d_service()
+{
+    return g2d_service_step(nullptr);
 }
 
 G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)

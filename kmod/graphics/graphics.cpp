@@ -572,10 +572,12 @@ static void graphics_worker(void *argument)
     uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
     while (!graphics_window_present(desktop_path) && nanoTime() < desktop_deadline)
     {
+        bool input_batch_full = graphics_dispatch_input();
         service_task_dock();
+        graphics_process_pending_mouse();
         flush_sheet_damage_queue_now(sht_img);
         serial_show_screen_overlay_now();
-        graphics_worker_poll_wait(false);
+        graphics_worker_poll_wait(input_batch_full);
     }
     if (!graphics_window_present(desktop_path)) try_write_serial_fmt("graphics: desktop window startup timed out\n");
 
@@ -590,10 +592,12 @@ static void graphics_worker(void *argument)
         uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
         while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
         {
+            bool input_batch_full = graphics_dispatch_input();
             service_task_dock();
+            graphics_process_pending_mouse();
             flush_sheet_damage_queue_now(sht_img);
             serial_show_screen_overlay_now();
-            graphics_worker_poll_wait(false);
+            graphics_worker_poll_wait(input_batch_full);
         }
         if (graphics_window_present(dock_path)) break;
         try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
