@@ -24,6 +24,7 @@
 #include <fs/vfs/vfs.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
+#include <graphics/gpu_platform.h>
 #include <font.h>
 #include <hda/hda.h>
 #include <hda/pcspk.h>
@@ -1191,6 +1192,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     open_interrupt;
 
     boot_debug::returned(fbc, BootStep::Scheduler);
+    gpu_boot_display_release();
 
     // no_interrupt = true;
     // close_interrupt;

@@ -7,9 +7,16 @@
 现有 XAPI、窗口句柄、绘图事务、图层层级、脏区域队列、截图权限和显示模式保持原有边界。
 调用方无需初始化显卡或选择渲染设备；没有驱动时，全部已接入工作由 CPU 完成。
 
-目前可以注册符合 ABI 2 的设备后端，由受管理命令按具体能力选用设备或 CPU。
-现有窗口借用视图继续同步执行；真实显卡驱动、DMA/IOMMU 映射、异步合成接入及显示接管
-属于后续阶段。本次的模拟设备只验证执行协议，不构成硬件加速或性能结论。
+目前可以注册符合 ABI 2 或 ABI 3 的设备后端，由受管理命令按具体能力选用设备或 CPU。
+ABI 3 增加有界设备 Surface 常驻缓存和独立的整帧提交接口；已有提交保持逐命令取消规则。
+可选显示扩展将常驻渲染结果复制到驱动持有的扫描缓冲，并将显示副本的生命周期与缓存解耦。
+现有窗口借用视图继续同步执行。第三阶段已实现硬件平台、VirtIO/VirGL 与 VMware DX/MOB 后端，
+两者的精确混色、常驻资源、原生批次和扫描输出已通过独立设备探针；VirtIO/VirGL 还通过了
+普通登录、窗口拖动/缩放、截图、15 次文件管理器启动及 CPU/GPU 实际画面的精确对照。
+VMware 桌面接管继续验收；Intel Haswell 和 Skylake 已有不同代际的 BLT 后端，Skylake
+首批仅支持 8086:1916，使用经过校验的现有固件 primary plane 输出但不执行 modeset；混色和 Intel 实机验收仍待完成；
+三个生产显卡后端及桌面显示接管的实现边界、接口和验收要求见 [GPU 文档](GRAPHICS_GPU.md)。
+模拟设备仅验证执行协议；真实设备探针与桌面硬件加速分别验收。
 
 ## 源文件和构建归属
 
@@ -18,13 +25,17 @@
 | `include/graphics/accel2d.h` | C 绘图接口、图像描述、借用视图和受管理 Surface |
 | `include/graphics/accel2d_queue.h` | 受管理命令、提交、Fence、等待、取消和统计 |
 | `include/graphics/accel2d_driver.h` | ABI 2 驱动函数表、私有设备存储和设备 Fence |
+| `include/graphics/accel2d_driver3.h` | ABI 3 持久资源缓存、原生批次与设备统计 |
+| `include/graphics/accel2d_display.h` | 可选显示接口、FIFO 排队显示、同步消费与能力快照 |
+| `include/graphics/gpu_platform.h` | 显卡模块共用的 PCI/MMIO/DMA 边界 |
 | `kernel/graphics2d/surface.cpp` | 布局校验、系统内存 Surface、引用和 CPU 访问租约 |
 | `kernel/graphics2d/cpu.cpp` | 裁剪、矩形填充、格式转换、复制和各混色规则 |
 | `kernel/graphics2d/driver.cpp` | 驱动 ABI、完整回调表和执行上下文检查 |
 | `kernel/graphics2d/execution.cpp` | 有界 FIFO、生命周期、能力分派、传输和恢复状态机 |
 | `kernel/graphics2d/platform.cpp` | IRQ 保存元数据锁、内核工作线程、时钟与睡眠 |
 | `kernel/graphics2d/exports.cpp` | 核心向图形模块导出同一套 C 符号 |
-| `tools/kernel_provider.json` | 将六个核心源文件纳入 `local_overrides` |
+| `kernel/graphics2d/hardware.cpp` | PCI 枚举、UC 映射、DMA 分配与硬件接口导出 |
+| `tools/kernel_provider.json` | 将七个核心源文件纳入 `local_overrides` |
 
 当前产品图形代码通过 `tools/gen_ninja.py` 构建为 `out/graphics.sys`，早期绘图的部分代码还会
 单独链接进 `out/kernel.krl`。2D 核心只编入核心内核；模块通过导出符号调用它，避免产生两份
@@ -254,8 +265,10 @@ NO_MEMORY 不会改为无界等待。成功完成后立即归还资源；保留�
 驱动回调、时钟读取及休眠全部在锁外执行。另一个原子执行门只允许一个服务者或注册操作进入，
 竞争返回 BUSY，不在持锁状态自旋等待。驱动递归调用 service/unregister 也返回 BUSY。
 
-`g2d_service()` 是普通任务上下文的单步入口，可供内核等待者协助推进和确定性测试使用。
-它不是 IRQ 接口。`g2d_fence_wait()` 与 `g2d_cpu_wait_begin()` 在锁外检查完成状态、推进工作和睡眠。
+`g2d_service()` 在正式内核中只允许常驻 2D worker 执行设备回调；普通任务返回 `G2D_BUSY`，
+其 fence 等待依靠 worker 推进。这样等待者退出不会遗留设备回调或执行权。确定性测试由平台适配器
+显式授权测试线程作为 worker。驱动注册、缓存回收和旧同步显示入口仍由常驻设备管理任务调用。
+它不是 IRQ 接口。`g2d_fence_wait()` 与 `g2d_cpu_wait_begin()` 在锁外检查完成状态并睡眠，等待工作线程推进。
 调用者必须保持自己的 Fence/Surface 引用，等待时不能持有该任务需要的 CPU map 或驱动私有锁。
 不可在 sheet/dock 自旋锁、关闭 IF、禁调度或启动前的 `dlmain` 中提交/注册/阻塞等待；
 这些入口返回 `G2D_BAD_CONTEXT`。`dlmain` 需要接入时应只发布独立工作线程，待普通调度开始后调用。

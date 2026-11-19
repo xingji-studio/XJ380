@@ -3,6 +3,7 @@
 #include <graphics/permissions.h>
 #include <graphics/animation.h>
 #include <graphics/ime.h>
+#include <graphics/raw_input.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -35,14 +36,33 @@
 #include <cpu/lock.h>
 #include <graphics/clipboard.h>
 
+#include "vmmouse.h"
+
 mouse_dec ms_dec;
 int       mouse_x = 0;
 int       mouse_y = 0;
+static ps2::VMwareMouseProtocol g_vmware_mouse;
 int       tby;
 int       tbx;
 static uint8_t g_ps2_mouse_buttons = 0;
 static uint8_t g_usb_mouse_buttons = 0;
 static spin_t  g_mouse_button_lock = SPIN_INIT;
+
+static void publish_vmware_mouse(void *, const ps2::VMwareMouseEvent &event)
+{
+    if (event.absolute)
+    {
+        const int width = (int)get_hor();
+        const int height = (int)get_ver();
+        if (width <= 0 || height <= 0) return;
+        const int x = (int)(uint64_t((uint32_t)event.x) * (uint32_t)(width - 1) / 65535U);
+        const int y = (int)(uint64_t((uint32_t)event.y) * (uint32_t)(height - 1) / 65535U);
+        graphics_input_publish_absolute_mouse(x, y, event.buttons, event.wheel, (uint64_t)ms_dec.sht_now);
+    }
+    else
+        graphics_input_publish_mouse(event.x, -event.y, event.buttons, event.wheel, 0,
+                                     (uint64_t)ms_dec.sht_now);
+}
 
 extern char wbutton_close[18][33];
 extern char wbutton_little[18][33];
@@ -1620,6 +1640,11 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
     send_eoi();
     uint8_t data = inb(PS2_DATA_PORT);
+    if (g_vmware_mouse.active())
+    {
+        g_vmware_mouse.handle_byte(data, publish_vmware_mouse, NULL);
+        return;
+    }
     bool packet_complete = mousedecode(data);
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380MouseInterruptInfo event = {};
@@ -1980,12 +2005,22 @@ void mouse_apply_input(const GraphicsRawInput &event)
         hide_snap_preview();
         return;
     }
-    int dx = mouse_scale_delta(event.dx, &g_mouse_scale_remainder_x);
-    int dy = mouse_scale_delta(event.dy, &g_mouse_scale_remainder_y);
+    if (event.kind == GraphicsRawInputKind::AbsoluteMouse)
+    {
+        spin_lock(&g_mouse_scale_lock);
+        g_mouse_scale_remainder_x = 0;
+        g_mouse_scale_remainder_y = 0;
+        spin_unlock(&g_mouse_scale_lock);
+        mouse_x = event.absolute_x;
+        mouse_y = event.absolute_y;
+    }
+    else
+    {
+        mouse_x += mouse_scale_delta(event.dx, &g_mouse_scale_remainder_x);
+        mouse_y += mouse_scale_delta(event.dy, &g_mouse_scale_remainder_y);
+    }
     mouse_update_button_source(event.source == 0 ? &g_ps2_mouse_buttons : &g_usb_mouse_buttons, event.buttons);
     ms_dec.scroll += mouse_transform_wheel_delta(event.wheel);
-    mouse_x += dx;
-    mouse_y += dy;
     if (mouse_x < 0) mouse_x = 0;
     if (mouse_y < 0) mouse_y = 0;
     if (mouse_x > get_hor() - 1) mouse_x = get_hor() - 1;
@@ -2243,6 +2278,8 @@ void mouse_init()
     ms_dec.cursor_shape  = MouseCursorStandard;
 
     printk("Mouse initialized successfully, type: %d\n", type);
+    if (g_vmware_mouse.initialize(ps2::vmware_backdoor_supported(), ps2::vmware_backdoor_call, NULL))
+        printk("vmware mouse: absolute pointer enabled\n");
 }
 
 // void mouse_init()

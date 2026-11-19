@@ -1,0 +1,212 @@
+#include "virtio_transport.h"
+
+namespace gpu {
+namespace {
+uint32_t read(volatile uint8_t *base, unsigned offset, unsigned width)
+{
+    if (width == 1) return base[offset];
+    if (width == 2) return *reinterpret_cast<volatile uint16_t *>(base + offset);
+    return *reinterpret_cast<volatile uint32_t *>(base + offset);
+}
+
+void write(volatile uint8_t *base, unsigned offset, unsigned width, uint32_t value)
+{
+    if (width == 1)
+        base[offset] = uint8_t(value);
+    else if (width == 2)
+        *reinterpret_cast<volatile uint16_t *>(base + offset) = uint16_t(value);
+    else
+        *reinterpret_cast<volatile uint32_t *>(base + offset) = value;
+}
+
+void address(volatile uint8_t *base, unsigned offset, uint64_t value)
+{
+    write(base, offset, 4, uint32_t(value));
+    write(base, offset + 4, 4, uint32_t(value >> 32));
+}
+
+uint8_t pci_byte(const GpuPciDevice &pci, unsigned offset)
+{
+    return uint8_t(gpu_pci_read32(&pci, offset & ~3U) >> ((offset & 3) * 8));
+}
+} // namespace
+
+G2DStatus VirtioTransport::discover()
+{
+    uint64_t visited = 0;
+    unsigned cap     = pci_byte(pci_, 0x34);
+    for (unsigned count = 0; cap && count < 48; ++count)
+    {
+        if (cap < 0x40 || cap > 0xfc || (cap & 3) || (visited & (1ULL << (cap / 4)))) return G2D_INVALID;
+        visited |= 1ULL << (cap / 4);
+        if (pci_byte(pci_, cap) == 9)
+        {
+            unsigned length = pci_byte(pci_, cap + 2);
+            if (length < 16 || cap + length > 256) return G2D_INVALID;
+            unsigned type = pci_byte(pci_, cap + 3), bar = pci_byte(pci_, cap + 4);
+            uint32_t offset = gpu_pci_read32(&pci_, cap + 8), bytes = gpu_pci_read32(&pci_, cap + 12);
+            unsigned minimum = type == 1 ? 56 : type == 2 ? 2 : type == 4 ? 16 : 0;
+            if (minimum)
+            {
+                if (bytes < minimum || (offset & 3) || (type == 2 && length < 20)) return G2D_INVALID;
+                void     *mapped = nullptr;
+                G2DStatus status = gpu_mmio_map(&pci_, bar, offset, bytes, &mapped);
+                if (status != G2D_OK) return status;
+                if (type == 1)
+                {
+                    if (common_) return G2D_INVALID;
+                    common_ = static_cast<volatile uint8_t *>(mapped);
+                }
+                else if (type == 2)
+                {
+                    if (notify_) return G2D_INVALID;
+                    notify_            = static_cast<volatile uint8_t *>(mapped);
+                    notify_bytes_      = bytes;
+                    notify_multiplier_ = gpu_pci_read32(&pci_, cap + 16);
+                }
+                else
+                {
+                    if (config_) return G2D_INVALID;
+                    config_       = static_cast<volatile uint8_t *>(mapped);
+                    config_bytes_ = bytes;
+                }
+            }
+        }
+        cap = pci_byte(pci_, cap + 1);
+    }
+    return cap || !common_ || !notify_ || !config_ ? G2D_INVALID : G2D_OK;
+}
+
+G2DStatus VirtioTransport::initialize(const GpuPciDevice &pci, uint64_t required, uint64_t optional)
+{
+    if (live_ || common_ || pci.vendor != 0x1af4 || pci.device != 0x1050) return G2D_INVALID;
+    pci_             = pci;
+    G2DStatus status = discover();
+    if (status != G2D_OK) return status;
+    // Only command bits are written; upper status bits are W1C. This polling transport masks INTx
+    // and leaves MSI-X vectors unassigned. No IRQ path allocates, renders, or waits.
+    gpu_pci_write32(&pci_, 4, (gpu_pci_read32(&pci_, 4) & 0xffff) | 0x406);
+    status = stop();
+    if (status != G2D_OK) return status;
+    write(common_, 20, 1, 3); // ACKNOWLEDGE | DRIVER
+    write(common_, 0, 4, 0);
+    uint64_t offered = read(common_, 4, 4);
+    write(common_, 0, 4, 1);
+    offered  |= uint64_t(read(common_, 4, 4)) << 32;
+    required |= 1ULL << 32; // VERSION_1; no legacy layout/endian behavior.
+    if ((offered & required) != required) return G2D_UNSUPPORTED;
+    features_ = required | (offered & optional);
+    write(common_, 8, 4, 0);
+    write(common_, 12, 4, uint32_t(features_));
+    write(common_, 8, 4, 1);
+    write(common_, 12, 4, uint32_t(features_ >> 32));
+    write(common_, 20, 1, 11); // FEATURES_OK
+    if (!(read(common_, 20, 1) & 8)) return G2D_UNSUPPORTED;
+    write(common_, 16, 2, 0xffff);
+    for (unsigned index = 0; index < 2; ++index)
+    {
+        write(common_, 22, 2, index);
+        uint32_t maximum = read(common_, 24, 2);
+        if (read(common_, 28, 2) || maximum < 2)
+        {
+            status = G2D_INVALID;
+            break;
+        }
+        uint16_t size = 2;
+        while (uint32_t(size) * 2 <= maximum && size * 2 <= SplitQueue::kMaxSize)
+            size *= 2;
+        status = queues_[index].initialize(size);
+        if (status != G2D_OK) break;
+        uint64_t notify = uint64_t(read(common_, 30, 2)) * notify_multiplier_;
+        if (notify > notify_bytes_ - 2 || (notify & 1))
+        {
+            status = G2D_INVALID;
+            break;
+        }
+        notify_offset_[index] = uint32_t(notify);
+        write(common_, 24, 2, size);
+        write(common_, 26, 2, 0xffff);
+        address(common_, 32, queues_[index].descriptors());
+        address(common_, 40, queues_[index].available());
+        address(common_, 48, queues_[index].used());
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        write(common_, 28, 2, 1);
+    }
+    if (status != G2D_OK)
+    {
+        // If reset fails, the object and all pages must remain boot-lived.
+        G2DStatus stopped = stop();
+        return stopped == G2D_OK ? status : stopped;
+    }
+    write(common_, 20, 1, 15); // DRIVER_OK
+    live_ = (read(common_, 20, 1) & 0xc4) == 4;
+    if (!live_)
+    {
+        stop();
+        return G2D_DEVICE_LOST;
+    }
+    return G2D_OK;
+}
+
+G2DStatus VirtioTransport::submit(uint16_t queue, const void *request, uint32_t bytes, uint32_t response_bytes,
+                                  uint64_t *token)
+{
+    if (!live_ || queue >= 2 || (read(common_, 20, 1) & 0xc0)) return G2D_DEVICE_LOST;
+    G2DStatus status = queues_[queue].submit(request, bytes, response_bytes, token);
+    if (status != G2D_OK) return status;
+    write(notify_, notify_offset_[queue], 2, queue);
+    return G2D_OK;
+}
+
+G2DStatus VirtioTransport::collect(uint16_t queue, uint64_t token, void *response, uint32_t capacity, uint32_t *bytes)
+{
+    if (!live_ || queue >= 2 || (read(common_, 20, 1) & 0xc0)) return G2D_DEVICE_LOST;
+    return queues_[queue].collect(token, response, capacity, bytes);
+}
+
+G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *response, uint32_t capacity,
+                                    uint32_t *received, uint64_t timeout_ns)
+{
+    uint64_t  token;
+    G2DStatus status = submit(0, request, bytes, capacity, &token);
+    if (status != G2D_OK) return status;
+    uint64_t started = gpu_now_ns();
+    for (;;)
+    {
+        status = collect(0, token, response, capacity, received);
+        if (status != G2D_PENDING) return status;
+        if (gpu_now_ns() - started >= timeout_ns) return G2D_TIMED_OUT;
+        gpu_sleep_ns(100000ULL);
+    }
+}
+
+G2DStatus VirtioTransport::stop()
+{
+    if (!common_) return G2D_INVALID;
+    live_ = false;
+    write(common_, 20, 1, 0);
+    uint64_t start = gpu_now_ns();
+    while (read(common_, 20, 1))
+    {
+        if (gpu_now_ns() - start >= G2D_DEVICE_TIMEOUT_NS) return G2D_TIMED_OUT;
+        gpu_sleep_ns(100000ULL);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (auto &queue : queues_)
+        queue.release_after_reset();
+    return G2D_OK;
+}
+
+G2DStatus VirtioTransport::config32(uint32_t offset, uint32_t *value) const
+{
+    if (!config_ || !value || (offset & 3) || offset > config_bytes_ - 4) return G2D_INVALID;
+    for (unsigned attempt = 0; attempt < 16; ++attempt)
+    {
+        uint32_t generation = read(common_, 21, 1);
+        *value              = read(config_, offset, 4);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (read(common_, 21, 1) == generation) return G2D_OK;
+    }
+    return G2D_BUSY;
+}
+} // namespace gpu

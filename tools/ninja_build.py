@@ -273,6 +273,10 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/SHORTCUTS.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
+    cp(ROOT / "docs/GRAPHICS_2D.md", root / "system/docs")
+    cp(ROOT / "docs/GRAPHICS_GPU.md", root / "system/docs")
+    mkdir(root / "system/licenses/graphics-gpu")
+    cp(ROOT / "kmod/graphics/gpu/NOTICE", root / "system/licenses/graphics-gpu/NOTICE")
     cp(provider_path("docs/IDE.md"), root / "system/docs")
     cp(provider_path("docs/IDE_LICENSE_AUDIT.md"), root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"

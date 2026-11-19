@@ -70,8 +70,8 @@ void graphics_input_publish_key(const ImeRawKey &key)
     push(event);
 }
 
-void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
-                                  uint8_t source, uint64_t captured_sheet)
+static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolute_x, int absolute_y, uint8_t buttons,
+                          int wheel, uint8_t source, uint64_t captured_sheet)
 {
     // Only these two product-owned sources contribute button levels.
     if (source > 1) return;
@@ -97,9 +97,11 @@ void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
         return;
     }
     GraphicsRawInput event {};
-    event.kind = GraphicsRawInputKind::Mouse;
+    event.kind = kind;
     event.dx = dx;
     event.dy = dy;
+    event.absolute_x = absolute_x;
+    event.absolute_y = absolute_y;
     event.wheel = wheel;
     event.buttons = buttons;
     event.source = source;
@@ -108,6 +110,17 @@ void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
     event.sequence = sequence;
     snapshot_buttons(event);
     push(event);
+}
+
+void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel, uint8_t source,
+                                  uint64_t captured_sheet)
+{
+    publish_mouse(GraphicsRawInputKind::Mouse, dx, dy, 0, 0, buttons, wheel, source, captured_sheet);
+}
+
+void graphics_input_publish_absolute_mouse(int x, int y, uint8_t buttons, int wheel, uint64_t captured_sheet)
+{
+    publish_mouse(GraphicsRawInputKind::AbsoluteMouse, 0, 0, x, y, buttons, wheel, 0, captured_sheet);
 }
 
 bool graphics_input_pop(GraphicsRawInput *event)

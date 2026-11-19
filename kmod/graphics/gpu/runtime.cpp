@@ -1,0 +1,311 @@
+#include <fbdev.h>
+#include <fs/vfs/vfs.h>
+#include <graphics/accel2d_display.h>
+#include <graphics/gpu_runtime.h>
+#include <mm/hhdm.h>
+#include <serial_overlay.h>
+
+#include "intel_backend.h"
+#include "intel_skylake_backend.h"
+#include "virgl_backend.h"
+#include "vmware_backend.h"
+
+namespace {
+enum class Output
+{
+    None,
+    Accelerated,
+    Recovering,
+    VirtioCpu,
+    VmwareCpu,
+    FirmwareCpu,
+    Lost
+};
+struct DisplayState
+{
+    const FrameBufferConfig *firmware{};
+    FrameBufferConfig        mirror{};
+    GpuPciDevice             pci{};
+    gpu::VirglBackend        virgl;
+    gpu::VmwareBackend       vmware;
+    gpu::HaswellBackend      haswell;
+    gpu::SkylakeBackend      skylake;
+    gpu::VirtioGpu           virtio_cpu;
+    gpu::VmwareSvga          vmware_cpu;
+    gpu::VirtioResource     *cpu_scanout{};
+    G2DSurface              *surface{};
+    G2DFence                *pending{};
+    void                    *renderer{};
+    Output                   output{Output::None};
+    uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
+    bool                     registered{}, selected{}, announced{};
+};
+// Every callback, native handle, mirror and Surface is boot-lived. Neither an
+// application exit nor an observation timeout may reclaim accepted GPU work.
+DisplayState state;
+
+bool configured_auto()
+{
+    auto *file = vfs_open("/config/graphics/backend.conf");
+    if (!file) return true;
+    char           value[16]{};
+    const uint64_t size  = file->size;
+    const size_t   count = size < sizeof(value) ? vfs_read(file, value, 0, size) : 0;
+    vfs_close(file);
+    if (count != size || !count || size >= sizeof(value)) return false;
+    size_t end = count;
+    while (end && (value[end - 1] == '\n' || value[end - 1] == '\r' || value[end - 1] == ' '))
+        --end;
+    return end == 4 && !memcmp(value, "auto", 4);
+}
+
+G2DSurfaceView mirror_view()
+{
+    G2DSurfaceView       view{};
+    const auto          &fbc = state.mirror;
+    const G2DSurfaceDesc desc{fbc.horizontal_resolution, fbc.vertical_resolution,
+                              uint64_t(fbc.pixels_per_scan_line) * 4,
+                              fbc.pixel_format == PixelFormat::kRGBR ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
+    g2d_surface_wrap(&view, &desc, fbc.frame_buffer, desc.stride_bytes * desc.height, G2D_ACCESS_READ);
+    return view;
+}
+
+G2DStatus start_cpu_output()
+{
+    // Called only after the previous owner acknowledged quiesce/unregister.
+    // Standard VirtIO resource/transfer/scanout needs no shader or 3D context.
+    G2DStatus result;
+    if (state.pci.vendor == 0x1af4)
+    {
+        result              = state.virtio_cpu.start(state.pci, false);
+        G2DSurfaceDesc desc = mirror_view().desc;
+        desc.stride_bytes   = uint64_t(desc.width) * 4;
+        if (result == G2D_OK) result = state.virtio_cpu.create(desc, false, 0, &state.cpu_scanout);
+        if (result == G2D_OK) state.output = Output::VirtioCpu;
+    }
+    else if (state.pci.vendor == 0x8086)
+    {
+        // The Intel engines render only into private GGTT surfaces. Return to
+        // firmware-aperture writes after the selected engine acknowledges stop.
+        result = gpu::SkylakeGpu::supports(state.pci)
+                     ? (state.skylake.firmware_output_preserved() ? G2D_OK : G2D_DEVICE_LOST)
+                     : (state.haswell.firmware_output_preserved() ? G2D_OK : G2D_DEVICE_LOST);
+        if (result == G2D_OK) state.output = Output::FirmwareCpu;
+    }
+    else
+    {
+        result =
+            state.vmware_cpu.start(state.pci, state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+        if (result == G2D_OK) state.output = Output::VmwareCpu;
+    }
+    if (result != G2D_OK) state.output = Output::Lost;
+    write_serial_fmt("gpu desktop: CPU display recovery status=%d\n", int(result));
+    return result;
+}
+
+void begin_recovery()
+{
+    state.output = Output::Recovering;
+    if (state.registered)
+    {
+        const G2DStatus result = g2d_unregister_driver(state.renderer);
+        if (result != G2D_OK) return; // BUSY or failed quiesce retains the old owner and every DMA reference.
+        state.registered = false;
+    }
+    start_cpu_output();
+    state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+}
+} // namespace
+
+void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
+{
+    if (!graphics_gpu_is_worker() || state.selected || !fbdev_ready()) return;
+    state.firmware = &framebuffer;
+    if (!gpu_boot_display_ready()) return;
+    state.selected = true;
+    if (!configured_auto() || g2d_driver_capabilities()) return;
+    // Until multi-output routing is implemented, only take over a single known
+    // primary device. Never reset an unrelated adapter selected by PCI order.
+    GpuPciDevice pci{}, second{};
+    if (gpu_pci_device(0, &pci) != G2D_OK || gpu_pci_device(1, &second) == G2D_OK ||
+        !((pci.vendor == 0x1af4 && pci.device == 0x1050) || (pci.vendor == 0x15ad && pci.device == 0x0405) ||
+          gpu::HaswellGpu::supports(pci) || gpu::SkylakeGpu::supports(pci)))
+        return;
+    const uint64_t bytes = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution * 4;
+    if (!framebuffer.horizontal_resolution || !framebuffer.vertical_resolution ||
+        framebuffer.pixels_per_scan_line < framebuffer.horizontal_resolution || bytes > 64U * 1024 * 1024 ||
+        uint64_t(framebuffer.horizontal_resolution) * framebuffer.vertical_resolution > 8U * 1024 * 1024)
+        return;
+    state.firmware            = &framebuffer;
+    state.pci                 = pci;
+    state.mirror              = framebuffer;
+    state.mirror.frame_buffer = static_cast<uint8_t *>(malloc(bytes));
+    if (!state.mirror.frame_buffer) return;
+    memcpy(state.mirror.frame_buffer, framebuffer.frame_buffer, bytes);
+    G2DSurfaceDesc desc = mirror_view().desc;
+    desc.stride_bytes   = uint64_t(desc.width) * 4;
+    G2DStatus result    = g2d_surface_create(&desc, &state.surface);
+    if (result != G2D_OK) return;
+    // Prepare all legacy display producers BEFORE a device reset invalidates GOP.
+    // Storage is deliberately never freed: a concurrent fbdev writer may have
+    // captured the previous target, matching its existing nonatomic copy semantics.
+    if (!serial_overlay_set_target(&state.mirror) || !fbdev_set_present_target(&state.mirror)) return;
+    result = g2d_runtime_start();
+    if (result != G2D_OK)
+    {
+        serial_overlay_set_target(state.firmware);
+        fbdev_set_present_target(state.firmware);
+        return;
+    }
+    if (pci.vendor == 0x1af4)
+    {
+        state.renderer = &state.virgl;
+        result         = state.virgl.initialize(pci);
+        if (result == G2D_OK) result = state.virgl.configure_display(desc.width, desc.height);
+        if (result == G2D_OK) result = state.virgl.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = state.virgl.install_display();
+    }
+    else if (gpu::SkylakeGpu::supports(pci))
+    {
+        state.renderer = &state.skylake;
+        result         = state.skylake.initialize(pci);
+        const uint64_t physical = uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer)));
+        if (result == G2D_OK) result = state.skylake.configure_display(mirror_view().desc, physical);
+        if (result == G2D_OK) result = state.skylake.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = state.skylake.install_display();
+    }
+    else if (pci.vendor == 0x8086)
+    {
+        state.renderer = &state.haswell;
+        result         = state.haswell.initialize(pci);
+        // The boot FrameBufferConfig uses the permanent HHDM aperture alias.
+        // Compare its physical BAR offset with the live hardware surface, not
+        // PRI_SURF (whose MMIO read has a documented flip-reverting side effect).
+        const uint64_t physical = uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer)));
+        if (result == G2D_OK) result = state.haswell.configure_display(mirror_view().desc, physical);
+        if (result == G2D_OK) result = state.haswell.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = state.haswell.install_display();
+    }
+    else
+    {
+        state.renderer = &state.vmware;
+        result         = state.vmware.initialize(pci, desc.width, desc.height);
+        if (result == G2D_OK) result = state.vmware.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = state.vmware.install_display();
+    }
+    write_serial_fmt("gpu desktop: initialize vendor=%x device=%x status=%d\n", pci.vendor, pci.device, int(result));
+    if (result == G2D_OK)
+        state.output = Output::Accelerated;
+    else if (state.registered)
+        begin_recovery();
+    else
+    {
+        const G2DStatus stopped = pci.vendor == 0x1af4            ? state.virgl.stop()
+                                  : gpu::SkylakeGpu::supports(pci) ? state.skylake.stop()
+                                  : pci.vendor == 0x8086           ? state.haswell.stop()
+                                                                  : state.vmware.stop();
+        if (stopped == G2D_OK)
+        {
+            if (pci.vendor == 0x8086)
+            {
+                // Rejected Haswell admission changed no display state. Keep
+                // ordinary GOP writers rather than constructing another owner.
+                serial_overlay_set_target(state.firmware);
+                fbdev_set_present_target(state.firmware);
+                state.output = Output::None;
+            }
+            else
+                start_cpu_output();
+        }
+        else
+            state.output = Output::Lost;
+    }
+}
+
+void graphics_gpu_service()
+{
+    if (!graphics_gpu_is_worker()) return;
+    if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
+    if (state.output == Output::None || state.output == Output::Lost) return;
+    // A pending presentation owns this version until the queue retires it.
+    if (state.pending)
+    {
+        const G2DStatus result = g2d_fence_poll(state.pending);
+        if (result == G2D_PENDING) return;
+        g2d_fence_release(state.pending);
+        state.pending = nullptr;
+        if (result != G2D_OK)
+            state.output = Output::Recovering;
+        else
+        {
+            ++state.frames;
+            if (!state.announced)
+            {
+                state.announced = true;
+                write_serial_fmt("gpu desktop: native frame visible width=%u height=%u\n",
+                                 state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+            }
+        }
+    }
+    if (state.output == Output::Accelerated && !g2d_driver_capabilities()) state.output = Output::Recovering;
+    const uint64_t now = gpu_now_ns();
+    if (now - state.last_attempt < 16666666ULL) return;
+    state.last_attempt = now;
+    if (state.output == Output::Recovering)
+    {
+        begin_recovery();
+        if (state.output == Output::Recovering || state.output == Output::Lost) return;
+    }
+    const uint64_t framebuffer_generation = fbdev_present_generation();
+    const uint64_t overlay_generation     = serial_overlay_present_generation();
+    if (state.frames && framebuffer_generation == state.framebuffer_generation &&
+        overlay_generation == state.overlay_generation)
+        return;
+    const G2DSurfaceView input = mirror_view();
+    if (state.output == Output::Accelerated)
+    {
+        G2DSurfaceMap map{};
+        G2DStatus     result = g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map);
+        if (result != G2D_OK) return;
+        const G2DRect area{0, 0, input.desc.width, input.desc.height};
+        result = g2d_blit(&map.view, 0, 0, &input, &area, G2D_COPY_RGBA, 0);
+        const G2DRect empty{};
+        g2d_cpu_end(&map, result == G2D_OK ? nullptr : &empty);
+        if (result == G2D_OK) result = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
+        if (result != G2D_OK) return;
+    }
+    else
+    {
+        G2DStatus result;
+        if (state.output == Output::VirtioCpu)
+        {
+            result = state.virtio_cpu.upload(state.cpu_scanout, input);
+            if (result == G2D_OK) result = state.virtio_cpu.present(state.cpu_scanout);
+        }
+        else if (state.output == Output::FirmwareCpu)
+        {
+            G2DSurfaceView target{};
+            const auto    &fbc = *state.firmware;
+            result             = g2d_surface_wrap(&target, &input.desc, fbc.frame_buffer,
+                                                  input.desc.stride_bytes * input.desc.height, G2D_ACCESS_WRITE);
+            const G2DRect area{0, 0, input.desc.width, input.desc.height};
+            if (result == G2D_OK) result = g2d_blit(&target, 0, 0, &input, &area, G2D_COPY_RGBA, 0);
+            __asm__ volatile("sfence" ::: "memory"); // Complete WC aperture writes before publishing this version.
+        }
+        else
+            result = state.vmware_cpu.present_cpu(input);
+        if (result != G2D_OK)
+        {
+            state.output = Output::Lost;
+            write_serial_fmt("gpu desktop: CPU display lost status=%d; resources retained\n", int(result));
+            return;
+        }
+        ++state.frames;
+    }
+    state.framebuffer_generation = framebuffer_generation;
+    state.overlay_generation     = overlay_generation;
+}

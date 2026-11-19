@@ -35,6 +35,7 @@ void      g2d_surface_unreserve(G2DSurface *surface);
 
 // Platform boundary: host tests supply deterministic time and mutexes; production uses IRQ-saving spin locks.
 bool      g2d_platform_can_run();
+bool      g2d_platform_is_worker();
 void      g2d_state_lock();
 void      g2d_state_unlock();
 uint64_t  g2d_platform_now();

@@ -87,7 +87,9 @@ class Accel2DTests(unittest.TestCase):
             self.skipTest("A C compiler is required")
         subprocess.run([compiler, "-x", "c", "-std=c11", "-ffreestanding", "-nostdinc", "-Wall", "-Wextra",
                         "-Werror", "-I", str(ROOT / "include"), "-fsyntax-only", "-"],
-                       input='#include <graphics/accel2d_driver.h>\nint check(void) { return G2D_API_VERSION; }\n',
+                       input='#include <graphics/accel2d_driver3.h>\n#include <graphics/accel2d_display.h>\n'
+                             '#include <graphics/gpu_platform.h>\n'
+                             'int check(void) { return G2D_API_VERSION; }\n',
                        text=True, check=True)
 
 

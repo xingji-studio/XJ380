@@ -74,3 +74,16 @@ disclaimer are retained in `driver/fs/ext4/LWEXT4_BSD_NOTICE.txt` in OpenXJ380;
 `driver/fs/ext4/REFERENCES.json` records the consulted views and retrieval limits.
 Both are distributed under `/system/licenses/native-ext4`. The native source
 remains Apache-2.0; upstream GPL extent/xattr implementations remain excluded.
+
+## Graphics GPU protocol definitions
+
+The product GPU code in `kmod/graphics/gpu` is an original implementation of the
+VirtIO GPU, VirGL, VMware SVGA and Intel Haswell/Skylake protocols. Its
+interface/numeric definitions
+reference the BSD-licensed Linux VirtIO GPU UAPI header, MIT-licensed VirGL
+protocol headers, the MIT option of VMware's GPL-2.0 OR MIT interface headers,
+and Intel's MIT-licensed register/PCI ID interface headers;
+their complete notices are retained in `kmod/graphics/gpu/NOTICE` and installed
+as `/system/licenses/graphics-gpu/NOTICE`. No GPL driver implementation is copied
+or linked. `docs/GRAPHICS_GPU.md` records the protocol sources and implementation
+boundary.

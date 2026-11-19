@@ -1,0 +1,63 @@
+#pragma once
+
+#include "intel_device.h"
+#include "intel_skylake_display.h"
+#include "intel_skylake_ring.h"
+
+namespace gpu {
+// Independent Gen9 owner for the Skylake-U HD 520 first target (PCI 8086:1916).
+// It starts only an idle BCS in ring-buffer scheduling mode, preserves the
+// firmware display, and never reuses Haswell's ring or display initialization.
+class SkylakeGpu {
+  public:
+    G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
+    static bool supports(const GpuPciDevice &pci);
+    static bool supports_surface(const G2DSurfaceDesc &desc);
+    G2DStatus   create(const G2DSurfaceDesc &desc, IntelSurface **surface);
+    G2DStatus   release(IntelSurface *surface);
+    G2DStatus   upload(IntelSurface *surface, const G2DSurfaceView &source);
+    G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
+    G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
+    G2DStatus   present(IntelSurface *surface);
+    G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
+    G2DStatus   poll(G2DDriverFence ticket);
+    G2DStatus   wait(G2DDriverFence ticket);
+    G2DStatus   stop();
+    bool        healthy() const
+    {
+        return running_ && !fault_ && arena_.healthy() && ring_.healthy();
+    }
+    bool owns(const IntelSurface *surface) const;
+    bool firmware_output_preserved() const
+    {
+        return firmware_output_preserved_;
+    }
+    bool display_configured() const
+    {
+        return display_.configured();
+    }
+
+  private:
+    GpuPciDevice        pci_{};
+    IntelRegisterIo     io_{};
+    volatile uint32_t  *mmio_{};
+    IntelGgtt           arena_;
+    SkylakeBltRing      ring_;
+    SkylakeBootDisplay  display_;
+    volatile uint64_t  *firmware_table_{};
+    uint32_t            firmware_table_bytes_{};
+    IntelGttAllocation *commands_{}, *status_{};
+    IntelSurface       *surfaces_{};
+    G2DDriverFence      pending_{};
+    uint16_t            pci_command_{};
+    uint64_t            present_sequence_{};
+    bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{};
+    uint32_t            read(uint32_t offset) const;
+    void                write(uint32_t offset, uint32_t value) const;
+    G2DStatus           wait_ack(uint32_t offset, uint32_t expected);
+    bool                awake() const;
+    G2DStatus           idle();
+    G2DStatus           lose(G2DStatus status);
+    static G2DStatus    invalidate(void *context);
+};
+} // namespace gpu

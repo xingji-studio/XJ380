@@ -37,6 +37,7 @@
 #include <ttf_font.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
+#include <graphics/gpu_runtime.h>
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
@@ -66,8 +67,15 @@ extern "C" void keyboard_service_global_shortcuts();
 
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
+static tcb_t graphics_worker_task;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
+
+bool graphics_gpu_is_worker()
+{
+    tcb_t owner = __atomic_load_n(&graphics_worker_task, __ATOMIC_ACQUIRE);
+    return owner && owner == get_current_task();
+}
 // Only callback registration uses this mutex. Input and presentation never wait on it.
 static mutex_t message_registration_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
@@ -254,7 +262,7 @@ static bool graphics_dispatch_input()
             ime_reset_input();
             mouse_apply_input(event);
         }
-        else if (event.kind == GraphicsRawInputKind::Mouse)
+        else if (event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse)
         {
             int previous_buttons = ms_dec.btn;
             mouse_apply_input(event);
@@ -292,6 +300,7 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     // A full batch may leave ordered input queued: service it again immediately.
     // Otherwise this permanent service worker is idle. All window/metadata
     // guards and the compositor gate have returned before this poll interval.
+    graphics_gpu_service();
     if (input_batch_full) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
@@ -474,9 +483,12 @@ static unsigned char installer_graphics_tag;
 
 static void graphics_worker(void *argument)
 {
+    __atomic_store_n(&graphics_worker_task, get_current_task(), __ATOMIC_RELEASE);
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
+    fbdev_setup(*fbc);
+    graphics_gpu_initialize(*fbc);
     init_sheet(*fbc, &graphics_sheet_info);
     sht_img = &graphics_sheet_info;
     init_xwm(&graphics_window_manager);

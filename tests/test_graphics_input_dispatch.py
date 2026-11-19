@@ -70,6 +70,10 @@ static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
 static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
 static bool interrupts_enabled = true;
+static void graphics_gpu_service()
+{
+    assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
+}
 static void scheduler_yield()
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
@@ -118,7 +122,10 @@ static void mouse_apply_input(const GraphicsRawInput &event)
     buttons[event.source] = event.buttons;
     ms_dec.btn = buttons[0] | buttons[1];
     if (before != ms_dec.btn) ++button_edges;
-    if (event.dx && ms_dec.btn && !permission_active) focus(event.dx);
+    if (event.kind == GraphicsRawInputKind::AbsoluteMouse && event.buttons && !permission_active)
+        focus(event.absolute_x);
+    else if (event.dx && ms_dec.btn && !permission_active)
+        focus(event.dx);
     trace.push_back("mouse:" + std::to_string(sheet()));
 }
 
@@ -168,6 +175,11 @@ static void click(uint64_t target, uint64_t captured)
     graphics_input_publish_mouse(target, 0, 1, 0, 0, captured);
     graphics_input_publish_mouse(0, 0, 0, 0, 0, captured);
 }
+static void absolute_click(uint64_t target, uint64_t captured)
+{
+    graphics_input_publish_absolute_mouse(target, 0, 1, 0, captured);
+    graphics_input_publish_absolute_mouse(target, 0, 0, 0, captured);
+}
 int main()
 {
     reset(10);
@@ -175,6 +187,11 @@ int main()
     graphics_dispatch_input();
     assert(delivered.size() == 2 && delivered[0].sheet == 20 && delivered[1].sheet == 30);
     assert(delivered[0].value == 'a' && delivered[1].value == 'b');
+
+    // Absolute guest-tools pointer reports use the same ordered focus path.
+    reset(10);
+    absolute_click(20, 10); key('a', 10); graphics_dispatch_input();
+    assert(delivered.size() == 1 && delivered[0].value == 'a' && delivered[0].sheet == 20);
 
     reset(10);
     key('c', 10); click(20, 10); key('d', 10);
@@ -268,7 +285,7 @@ int main()
     assert(!graphics_dispatch_input());
     graphics_worker_poll_wait(false);
     assert(sleeps == 2);
-    std::puts("Ordered worker focus mapping, stale gating, resync, modal isolation and idle/backlog polling PASS");
+    std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
 }
 ''')
             executable = work / "dispatch"

@@ -35,6 +35,7 @@ static size_t                   g_log_head = 0;
 static size_t                   g_log_size = 0;
 static uint64_t                 g_generation = 0;
 static uint64_t                 g_rendered_generation = ~(uint64_t)0;
+static uint64_t                 g_present_generation = 0;
 static bool                     g_rendering = false;
 static bool                     g_visible = true;
 static unsigned                 g_toggle_pending = 0;
@@ -50,12 +51,13 @@ static bool overlay_enabled()
 
 static void put_pixel(uint32_t x, uint32_t y, uint32_t color)
 {
-    uint8_t *pixel = g_framebuffer->frame_buffer +
-                     ((uint64_t)y * g_framebuffer->pixels_per_scan_line + x) * 4;
+    const auto *framebuffer = __atomic_load_n(&g_framebuffer, __ATOMIC_ACQUIRE);
+    uint8_t *pixel = framebuffer->frame_buffer +
+                     ((uint64_t)y * framebuffer->pixels_per_scan_line + x) * 4;
     uint8_t red   = (uint8_t)((color >> 16) & 0xff);
     uint8_t green = (uint8_t)((color >> 8) & 0xff);
     uint8_t blue  = (uint8_t)(color & 0xff);
-    if (g_framebuffer->pixel_format == PixelFormat::kRGBR)
+    if (framebuffer->pixel_format == PixelFormat::kRGBR)
     {
         pixel[0] = red;
         pixel[1] = green;
@@ -72,10 +74,11 @@ static void put_pixel(uint32_t x, uint32_t y, uint32_t color)
 
 static bool overlay_bounds(OverlayBounds *bounds)
 {
-    if (g_framebuffer == nullptr || g_framebuffer->frame_buffer == nullptr || bounds == nullptr) return false;
+    const auto *framebuffer = __atomic_load_n(&g_framebuffer, __ATOMIC_ACQUIRE);
+    if (framebuffer == nullptr || framebuffer->frame_buffer == nullptr || bounds == nullptr) return false;
 
-    int available_width = (int)g_framebuffer->horizontal_resolution - kOverlayMargin * 2;
-    int available_height = (int)g_framebuffer->vertical_resolution - kOverlayMargin * 2;
+    int available_width = (int)framebuffer->horizontal_resolution - kOverlayMargin * 2;
+    int available_height = (int)framebuffer->vertical_resolution - kOverlayMargin * 2;
     int columns = (available_width - kOverlayPadding * 2) / kOverlayCharWidth;
     int rows = (available_height - kOverlayPadding * 2) / kOverlayCharHeight;
     if (columns <= 0 || rows <= 0) return false;
@@ -86,8 +89,8 @@ static bool overlay_bounds(OverlayBounds *bounds)
     int height = rows * kOverlayCharHeight + kOverlayPadding * 2;
     if (width > available_width || height > available_height) return false;
 
-    bounds->x1 = (int)g_framebuffer->horizontal_resolution - kOverlayMargin - width;
-    bounds->y1 = (int)g_framebuffer->vertical_resolution - kOverlayMargin - height;
+    bounds->x1 = (int)framebuffer->horizontal_resolution - kOverlayMargin - width;
+    bounds->y1 = (int)framebuffer->vertical_resolution - kOverlayMargin - height;
     bounds->x2 = bounds->x1 + width;
     bounds->y2 = bounds->y1 + height;
     bounds->columns = columns;
@@ -199,7 +202,7 @@ static bool redraw_snapshot(const char *log, size_t count)
 
 extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
 {
-    g_framebuffer = &fbc;
+    __atomic_store_n(&g_framebuffer, &fbc, __ATOMIC_RELEASE);
     spin_init(&g_overlay_lock);
     g_rendered_generation = ~(uint64_t)0;
     g_rendering = false;
@@ -207,6 +210,26 @@ extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
     __atomic_store_n(&g_toggle_pending, 0, __ATOMIC_RELAXED);
     // Boot may still have IRQs/scheduling disabled. The graphics worker paints
     // the retained log after its runtime service point becomes available.
+}
+
+extern "C" bool serial_overlay_set_target(const FrameBufferConfig *target)
+{
+    if (!target || target->frame_buffer == nullptr) return false;
+    spin_lock(&g_overlay_lock);
+    if (g_rendering)
+    {
+        spin_unlock(&g_overlay_lock);
+        return false;
+    }
+    __atomic_store_n(&g_framebuffer, target, __ATOMIC_RELEASE);
+    ++g_generation;
+    spin_unlock(&g_overlay_lock);
+    return true;
+}
+
+extern "C" uint64_t serial_overlay_present_generation()
+{
+    return __atomic_load_n(&g_present_generation, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void serial_overlay_redraw()
@@ -291,6 +314,7 @@ extern "C" void serial_overlay_show_now()
     spin_unlock(&g_overlay_lock);
 
     bool painted = redraw_snapshot(snapshot, count);
+    if (painted) __atomic_add_fetch(&g_present_generation, 1ULL, __ATOMIC_RELEASE);
 
     spin_lock(&g_overlay_lock);
     if (painted) g_rendered_generation = generation;

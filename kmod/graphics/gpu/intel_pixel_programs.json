@@ -1,0 +1,76 @@
+{
+  "assembler": "Intel Graphics Assembler 1.1.0-03fc46a",
+  "kernel_contract": 1,
+  "programs": {
+    "haswell_source_over": {
+      "source_sha256": "4f7fc6afbee11040f219d63667124141c0f46bc2f39110295d9b4b09a2d1d8be",
+      "sha256": "deffe2d442f4e0b41bcc5b8dd262ec94ce95b9659e518689f685687cc6ec8cdf",
+      "bytes": 1280
+    },
+    "skylake_source_over": {
+      "source_sha256": "4f7fc6afbee11040f219d63667124141c0f46bc2f39110295d9b4b09a2d1d8be",
+      "sha256": "38c6ed69ebd74672001e805d5a4464df0aef6e487dcbce5e3e7e7117143bdd36",
+      "bytes": 1280
+    },
+    "haswell_sheet": {
+      "source_sha256": "faff3bb119ec17e9da57b7ced6461699a4838b75e14f870b404d5dd061239d96",
+      "sha256": "da227bde3156da107a04a3a1cc8b5c2946a9012fad76fcd8c8dcad5ccb1220bb",
+      "bytes": 992
+    },
+    "skylake_sheet": {
+      "source_sha256": "faff3bb119ec17e9da57b7ced6461699a4838b75e14f870b404d5dd061239d96",
+      "sha256": "1d630936b4ed1f35083c4eaf6fdc3e3d2e34d33c994de1c0ace6b2b92ffd4b0d",
+      "bytes": 992
+    },
+    "haswell_coverage": {
+      "source_sha256": "5e338c5441c0a635529f3d426046108433b4a886d8ed8774e33b156b64659cf5",
+      "sha256": "f5c445bf2ec4695718d965f47964d53a3f5524097f00b3419e9ca8e2a24180a3",
+      "bytes": 1328
+    },
+    "skylake_coverage": {
+      "source_sha256": "5e338c5441c0a635529f3d426046108433b4a886d8ed8774e33b156b64659cf5",
+      "sha256": "c486aba639cc608cdf20e7b6a40543e37468be5561f11a7bf0d12561a8cc3b4f",
+      "bytes": 1328
+    },
+    "haswell_peek": {
+      "source_sha256": "fef326488d6d7bd6e22a2740724051956b063f09aedb377668f246ee4bc61661",
+      "sha256": "845e74dc2989b301a3e010925ef444f72aa87e98b8c8b1bb2eac234d8f02e79b",
+      "bytes": 928
+    },
+    "skylake_peek": {
+      "source_sha256": "fef326488d6d7bd6e22a2740724051956b063f09aedb377668f246ee4bc61661",
+      "sha256": "242e3346ffc42d5de17cd51ed80d017f71034468956b8df41a71ac634ffdb65e",
+      "bytes": 928
+    },
+    "haswell_copy": {
+      "source_sha256": "bd4aa45474da76771a44eceac776919dbbf9b0a0dc4b5db62918f522df3097b1",
+      "sha256": "f273063d406da72e7103082a7b3cab09936ade9a97530a46c8c826ad230ba864",
+      "bytes": 448
+    },
+    "skylake_copy": {
+      "source_sha256": "bd4aa45474da76771a44eceac776919dbbf9b0a0dc4b5db62918f522df3097b1",
+      "sha256": "d67201865c527d6d66cfb1828688eb9a0a06adeb3e13635af7b0205ad54f659f",
+      "bytes": 448
+    },
+    "haswell_alpha_test": {
+      "source_sha256": "5034517e0d14c9d3432c75c1e509ddf88341a179aee261f9e02eedd32a6d385a",
+      "sha256": "8ddeab791871c0d454d77972bddd77e0ba93d6d432d54e568cf2da34b2331a9c",
+      "bytes": 480
+    },
+    "skylake_alpha_test": {
+      "source_sha256": "5034517e0d14c9d3432c75c1e509ddf88341a179aee261f9e02eedd32a6d385a",
+      "sha256": "efcbb1b4a4bce4ba139f6b6c445c4ef95b88b54fb54fa8cab34393ab5f1dcfa7",
+      "bytes": 480
+    },
+    "haswell_rgb_zero_alpha": {
+      "source_sha256": "8bdd903c1ec97bb0795d628013d46ba1327113a0aeeb5b25d85ba6559e274368",
+      "sha256": "f741d726ba5db0feb5f9f852d782ecfad00f1628d4faf44cdd9b2c2372555667",
+      "bytes": 448
+    },
+    "skylake_rgb_zero_alpha": {
+      "source_sha256": "8bdd903c1ec97bb0795d628013d46ba1327113a0aeeb5b25d85ba6559e274368",
+      "sha256": "214b06b2987628cb93ac37a419c0320df7c82e2f4b25bf177503079e64a92e08",
+      "bytes": 448
+    }
+  }
+}

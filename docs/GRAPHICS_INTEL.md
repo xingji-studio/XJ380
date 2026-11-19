@@ -1,0 +1,96 @@
+# Intel Haswell / Skylake 2D 驱动
+
+目标是让 Intel 的矩形、位图、四种既有混色和桌面合成实际交给 GPU，并保留资源常驻、
+批次与显示输出。当前尚未完成：BLT 的 CPU 模型和原生 EU 字节验证不等于 Intel 实机验收。
+
+## 当前实现
+
+| 组件 | Haswell Gen7.5 | Skylake Gen9 |
+| --- | --- | --- |
+| PCI owner | 独立支持表、forcewake、私有 GGTT | 首批精确匹配 `8086:1916`，GTI/Blit 与 Render 分别唤醒 |
+| 内存 | 打包的 32 位 GGTT PTE、guard、隔离回收 | 64 位 PTE；16 MiB BAR0，8 MiB 页表别名；GGMS 取 GGC [7:6] |
+| BCS | fill、同格式 copy、自重叠 scratch、批次、QWord fence | 独立 Gen9 包宽度和直环、GFX_MODE[15]/[9] 拒绝 Execlists/PPGTT |
+| 显示 | 校验固件线性 primary A 后 BLT 输出 | 独立 Gen9 PLANE_CTL、64-byte stride、PG1/PG2、SRD、全平面校验后 BLT 输出 |
+| EU 程序 | 7 个原创 SIMD8 整数程序，原生字节已核对 CPU | 7 个独立代际编码，原生字节已核对 CPU |
+| RCS 执行 | 私有状态堆和 RCS transport 已有；尚未接进设备 owner 和能力注册 | 尚未实现原生 Render owner、逻辑上下文与 Execlists |
+| 混色能力 | 生产 adapter 继续返回不支持，由统一层走 CPU | 同左，不能把离线验证的程序当作已运行能力 |
+| 实机 | 尚缺 Haswell 验收设备 | 用户确认 i5-6300U 可直接启动 XJ380，可看右下角日志并外接屏；尚待本驱动验收 |
+
+固件扫描出路径只向已验证的 framebuffer 执行 BLT，不重设分辨率、时钟、链路或 plane。
+显示副本使用原固件存储，源 Surface 释放或设备缓存淘汰不能移走当前扫描出。
+此路径可能撕裂，没有宣称 vblank、热插拔、多输出或 page flip 支持。
+
+Gen9 显示代码明确使用源格式 `[27:24]`、RGB/BGR 位 `[20]`、以 64 字节为单位的
+`PLANE_STRIDE`。检查电源状态后才读 PG1/PG2 寄存器，并拒绝动态 DC5/DC6、SRD、FBC、
+压缩、旋转、tiled、平面 alpha、色键、panning、缩放、其他可见平面。不能沿用 Haswell 格式位或字节 pitch。
+
+## 原创整数像素程序
+
+`tools/gen_intel_shaders.py` 生成 `intel_pixel_*.asm`、`intel_pixel_programs.h` 和哈希清单。
+汇编器是单独执行的 Intel IGA 宿主工具，MIT 许可；不向 XJ380 链接其库，也不导入 Linux i915 实现。
+已核对的版本是 Intel Graphics Assembler 1.1.0，IGC revision
+`03fc46a254f67cf442e8f1832dcdd1d520a64e9d`，standalone 源在 `visa/iga`。
+
+```bash
+python3 tools/gen_intel_shaders.py --iga /path/to/iga64
+python3 tools/gen_intel_shaders.py --iga /path/to/iga64 --check
+INTEL_IGA=/path/to/iga64 python3 -m unittest discover -s tests -p test_intel_pixel.py
+```
+
+正常系统构建只需要已生成的数组，不要求 IGA。没有 IGA 时独立解码测试会明确 skip，不能记成通过。
+测试先检查存储的原生字节和哈希、用 Intel IGA 解码，再解释解码后的 SIMD 指令和消息，
+与生产 CPU 后端逐字节对照；不是读取生成器中的运算表达式来声称正确。
+覆盖全部 65,536 对 alpha、RGBA/BGRA 转换、不同 pitch/offset、partial SIMD 和 padding。
+
+每个 SIMD8 线程处理八个像素。工作组 X/Y 分别选择八像素块和行；R0 保留硬件 payload。
+R1 的八个 DWord 是源 pitch/offset、目标 pitch/offset、宽、高、是否交换 R/B、alpha threshold。
+BTI 0 是不可变源，BTI 1 是旧目标，BTI 2 是新目标写入。copy/mixed-format 和所有混色使用整数
+商与原 CPU 的截断位置，保留 LEGACY_COVERAGE 的二次 alpha、SHEET 的端点特例、PEEK 的 `>>8`。
+native dispatch 必须先裁剪并保留所有资源；自重叠源需要独立快照，不能让线程覆盖其他线程尚未读取的源。
+
+## Haswell 原生计算构件
+
+`intel_compute.*` 将单个已裁剪操作编码成私有 4 KiB GGTT 状态页和有界命令流：
+
+| 状态页偏移 | 内容 |
+| --- | --- |
+| `0x000` | 32 字节 interface descriptor：kernel、binding table、R1 CURBE、单线程、无 barrier/SLM |
+| `0x040` | 不可变像素参数 |
+| `0x080` | 三个 binding table 条目 |
+| `0x100` / `0x140` | 源与目标 RAW 字节 buffer surface state，独立边界 |
+| `0x400` | 所选原创 EU 二进制 |
+
+命令流先 drain 写缓存、invalidate 读缓存，再选择 GPGPU，设置私有 STATE_BASE_ADDRESS、
+VFE、CURBE 与 descriptor，最后 dispatch walker 和 flush。源、目标、状态页不得 GPU 地址重叠；
+任何非法尺寸、地址、模式或空间不足都在写调用方缓冲前拒绝。
+
+`intel_render_ring.*` 只处理 Haswell RCS 的启动、命令发布和完成，不拥有 PCI 设备。
+RCS 与 BCS 的寄存器、fence 包不能混用：RCS 追加 PIPE_CONTROL，drain DC/render 写后存 QWord；
+必须同时看到该值、head/tail 退休和 idle 才能重用字节。模糊 tail、丢状态或超时保留 DMA 与 owner。
+它不创建上下文、不重设不明固件引擎，也不会因测试了命令字节就自动启用混色能力。
+
+下一步必须在 Haswell owner 中建立 RCS 与 BCS 的共同所有权、每引擎状态与资源寿命，
+预先准备整批状态、处理跨引擎依赖与 cache handoff，连接所有模式设备自测后再注册能力。
+Skylake 需要独立的 Gen9 Render/Execlists 与状态布局，不能直接使用这份 Haswell 构件。
+
+## 验证与实机记录
+
+```bash
+python3 -m unittest discover -s tests -p test_gpu.py
+```
+
+Gen9 模型检查生产 PCI/MMIO/GGTT/BCS/adapter 代码、像素、自检、原生 present、padding、
+31 个拒绝布局、8 个接管后状态改变和 PG2 关闭路径。Haswell 新构件覆盖私有状态、七种程序、
+512 次完整 GPGPU 流、环绕、QWord 完成和故障隔离。所有这些均为宿主模型证据。
+
+首次 6300U 验收应保留 CPU 对照和完整匹配的 kernel、graphics、EFI 哈希。
+`/config/graphics/backend.conf` 的 `cpu` 保留 CPU；`auto` 才尝试原生驱动。
+可记录右下角调试框的初始化、自测和首个可见帧日志；接受 BLT 不等于所有混色已加速。
+应检查登录、鼠标/键盘、窗口拖动/缩放、透明层、截图、内屏与外屏的固件启动模式，
+并记录实际 PCI ID、分辨率、是否拒绝接管、原生命令计数与 CPU 回退计数。
+当前共享主机只有 Microsoft 虚拟 3D PCI 设备，不能在这里证明 Intel 硅片执行。
+
+本次文档中的实现证据以源码与专项结果为准。之前全量构建和 QEMU 桌面结果使用的是当时冻结二进制；
+修正后的 Gen9/RCS 文件需要新的匹配构建和实机验收，不能复用旧二进制哈希冒充新版本。
+
+原始 Intel PRM 与许可来源见 [GPU 文档](GRAPHICS_GPU.md#protocol-sources-and-provenance)。

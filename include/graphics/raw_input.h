@@ -14,6 +14,7 @@ enum class GraphicsRawInputKind : uint8_t
     Key,
     Mouse,
     Resync,
+    AbsoluteMouse,
 };
 
 struct GraphicsRawInput
@@ -21,6 +22,7 @@ struct GraphicsRawInput
     GraphicsRawInputKind kind;
     ImeRawKey key;
     int dx, dy, wheel;
+    int absolute_x, absolute_y;
     uint8_t buttons, source; // Mouse source: 0 = PS/2, 1 = USB.
     uint64_t pointer_epoch;
     uint64_t captured_sheet;
@@ -40,6 +42,8 @@ struct GraphicsInputOverflow
 void graphics_input_publish_key(const ImeRawKey &key);
 void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
                                   uint8_t source, uint64_t captured_sheet);
+void graphics_input_publish_absolute_mouse(int x, int y, uint8_t buttons, int wheel,
+                                           uint64_t captured_sheet);
 bool graphics_input_pop(GraphicsRawInput *event);
 
 // Security transitions discard queued input and publish the latest button

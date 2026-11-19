@@ -105,6 +105,8 @@ EXPORT_SYMBOL(write_serial_dec);
 EXPORT_SYMBOL(serial_overlay_redraw);
 EXPORT_SYMBOL(serial_overlay_redraw_part);
 EXPORT_SYMBOL(serial_overlay_show_now);
+EXPORT_SYMBOL(serial_overlay_set_target);
+EXPORT_SYMBOL(serial_overlay_present_generation);
 EXPORT_SYMBOL(serial_overlay_request_toggle);
 EXPORT_SYMBOL(serial_overlay_service_visibility);
 EXPORT_SYMBOL(utflen);

@@ -16,12 +16,14 @@ constexpr uint32_t kFbPages = 2;
 struct FbDevState
 {
     const FrameBufferConfig *fbc;
+    const FrameBufferConfig *present_target;
     uint8_t                 *buffer;
     uint64_t                 phys;
     size_t                   bytes_per_page;
     size_t                   total_bytes;
     uint32_t                 active_page;
     bool                     ready;
+    uint64_t                 present_generation;
 };
 
 FbDevState g_fbdev{};
@@ -41,7 +43,8 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
     if (y2 > g_fbdev.fbc->vertical_resolution) y2 = g_fbdev.fbc->vertical_resolution;
     if (x1 >= x2 || y1 >= y2) return;
 
-    uint8_t *dst = g_fbdev.fbc->frame_buffer;
+    const auto *target = __atomic_load_n(&g_fbdev.present_target, __ATOMIC_ACQUIRE);
+    uint8_t *dst = target->frame_buffer;
     size_t pitch = fbdev_pitch();
     size_t row_bytes = (size_t)(x2 - x1) * 4;
     for (uint32_t y = y1; y < y2; ++y)
@@ -51,6 +54,7 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
     }
     // Keep the development serial overlay above both compositor and fbdev page presents.
     serial_redraw_screen_overlay_part((int)x1, (int)y1, (int)x2, (int)y2);
+    __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
 }
 
 static uint8_t *fbdev_page_framebuffer(uint32_t page)
@@ -251,6 +255,7 @@ void fbdev_setup(const FrameBufferConfig &fbc)
     if (g_fbdev.ready) return;
 
     g_fbdev.fbc = &fbc;
+    g_fbdev.present_target = &fbc;
     g_fbdev.bytes_per_page = (size_t)fbc.pixels_per_scan_line * fbc.vertical_resolution * 4;
     g_fbdev.total_bytes = g_fbdev.bytes_per_page * kFbPages;
     size_t pages = PADDING_UP(g_fbdev.total_bytes, PAGE_SIZE) / PAGE_SIZE;
@@ -307,4 +312,21 @@ void fbdev_present_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
     fbdev_present_buffer_region(fbdev_kernel_framebuffer(), x1, y1, x2, y2);
+}
+
+bool fbdev_set_present_target(const FrameBufferConfig *target)
+{
+    if (!g_fbdev.ready || !target || !target->frame_buffer ||
+        target->pixels_per_scan_line != g_fbdev.fbc->pixels_per_scan_line ||
+        target->horizontal_resolution != g_fbdev.fbc->horizontal_resolution ||
+        target->vertical_resolution != g_fbdev.fbc->vertical_resolution ||
+        target->pixel_format != g_fbdev.fbc->pixel_format) return false;
+    __atomic_store_n(&g_fbdev.present_target, target, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
+    return true;
+}
+
+uint64_t fbdev_present_generation()
+{
+    return __atomic_load_n(&g_fbdev.present_generation, __ATOMIC_ACQUIRE);
 }

@@ -4,14 +4,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <graphics/accel2d_driver.h>
+#include <graphics/accel2d_display.h>
+#include <graphics/accel2d_driver3.h>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace {
 thread_local unsigned lock_depth;
-thread_local bool     task_context = true;
+thread_local bool     task_context   = true;
+thread_local bool     worker_context = true;
 std::mutex            metadata;
 std::atomic<uint64_t> clock_ns{1};
 std::atomic<int>      fail_after{-1};
@@ -44,6 +46,11 @@ extern "C" void __wrap_free(void *pointer)
 bool g2d_platform_can_run()
 {
     return task_context && !lock_depth;
+}
+
+bool g2d_platform_is_worker()
+{
+    return worker_context;
 }
 
 void g2d_state_lock()
@@ -167,9 +174,14 @@ struct FakeDevice
     unsigned polls_until_ready{2};
     bool     active{}, fail_create{}, fail_upload{}, fail_download{}, reject{}, hang{}, fail_poll{}, fail_quiesce{};
     bool     only_rgba{}, reject_legacy{}, mutate_early{};
-    bool     reentry_checked{};
-    G2DDriverFence     ticket{};
-    G2DDriverOperation operation{};
+    bool     reentry_checked{}, lose_upload{};
+    unsigned fail_download_at{}, batch_count{}, native_submits{};
+    const G2DDriverOperation *batch{};
+    G2DDriverFence            ticket{};
+    G2DDriverOperation        operation{};
+    G2DStatus                 present_result{G2D_OK};
+    unsigned                  presents{};
+    std::vector<uint8_t>      scanout;
 
     static FakeDevice &get(void *context)
     {
@@ -227,6 +239,11 @@ struct FakeDevice
         auto *resource = (DeviceSurface *)object;
         assert(resource->view.pixels != host->pixels);
         if (self.fail_upload) return G2D_NO_MEMORY;
+        if (self.lose_upload)
+        {
+            self.active = true;
+            return G2D_DEVICE_LOST;
+        }
         std::memcpy(resource->view.pixels, host->pixels, (size_t)host->bytes);
         return G2D_OK;
     }
@@ -236,7 +253,7 @@ struct FakeDevice
         auto &self = get(context);
         assert(!self.active && staging->desc.stride_bytes == staging->desc.width * 4);
         ++self.downloads;
-        if (self.fail_download)
+        if (self.fail_download || self.downloads == self.fail_download_at)
         {
             std::memset(staging->pixels, 0xcd, (size_t)staging->bytes / 2);
             return G2D_DEVICE_LOST;
@@ -270,6 +287,7 @@ struct FakeDevice
         if (self.reject) return G2D_BUSY;
         self.ticket    = ticket;
         self.operation = *command;
+        self.batch     = nullptr;
         self.polls     = 0;
         self.active    = true;
         if (self.mutate_early)
@@ -282,6 +300,23 @@ struct FakeDevice
         return G2D_PENDING;
     }
 
+    static G2DStatus enqueue_batch(void *context, const G2DDriverOperation *commands, uint32_t count,
+                                   G2DDriverFence ticket)
+    {
+        auto &self = get(context);
+        assert(!self.active && count && ticket.sequence && ticket.device_generation);
+        assert(g2d_trim_device_cache() == G2D_BUSY);
+        ++self.native_submits;
+        if (self.reject) return G2D_BUSY;
+        self.ticket      = ticket;
+        self.batch       = commands;
+        self.batch_count = count;
+        self.polls       = 0;
+        self.active      = true;
+        if (self.mutate_early) assert(execute(commands[0]) == G2D_OK);
+        return G2D_PENDING;
+    }
+
     static G2DStatus poll(void *context, G2DDriverFence ticket)
     {
         auto &self = get(context);
@@ -290,7 +325,13 @@ struct FakeDevice
         ++self.polls;
         if (self.fail_poll) return G2D_DEVICE_LOST;
         if (self.hang || self.polls < self.polls_until_ready) return G2D_PENDING;
-        if (!self.mutate_early) assert(execute(self.operation) == G2D_OK);
+        if (self.batch)
+        {
+            for (unsigned i = self.mutate_early ? 1U : 0U; i < self.batch_count; ++i)
+                assert(execute(self.batch[i]) == G2D_OK);
+        }
+        else if (!self.mutate_early)
+            assert(execute(self.operation) == G2D_OK);
         self.active = false;
         return G2D_OK;
     }
@@ -301,6 +342,23 @@ struct FakeDevice
         ++self.quiesces;
         if (self.fail_quiesce) return G2D_DEVICE_LOST;
         self.active = false;
+        return G2D_OK;
+    }
+
+    static G2DStatus present(void *context, void *object, const G2DSurfaceDesc *desc)
+    {
+        auto &self = get(context);
+        assert(!self.active && object && desc);
+        assert(g2d_service() == G2D_BUSY && g2d_trim_device_cache() == G2D_BUSY);
+        ++self.presents;
+        if (self.present_result != G2D_OK)
+        {
+            self.active = true; // Fault may leave device work outstanding until reset acknowledgement.
+            return self.present_result;
+        }
+        auto &view  = static_cast<DeviceSurface *>(object)->view;
+        auto *bytes = static_cast<const uint8_t *>(view.pixels);
+        self.scanout.assign(bytes, bytes + view.bytes);
         return G2D_OK;
     }
 
@@ -333,7 +391,401 @@ struct FakeDevice
         assert(g2d_unregister_driver(this) == G2D_OK);
         assert(!live && !active);
     }
+
+    void install_native()
+    {
+        G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "native-test-device",
+                           G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+        G2DDriverOps3 callbacks{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), ops(), enqueue_batch};
+        assert(g2d_register_driver3(&desc, &callbacks, this) == G2D_OK);
+    }
 };
+
+G2DFence *frame(const G2DCommand *commands, unsigned count)
+{
+    G2DFence *result{};
+    assert(g2d_submit_frame(commands, count, nullptr, 0, &result) == G2D_OK && result);
+    return result;
+}
+
+void test_display_residency_ownership_and_quarantine()
+{
+    G2DSurface *target = surface();
+    assert(g2d_driver_capabilities() == 0 && g2d_present_surface(target) == G2D_UNSUPPORTED);
+    FakeDevice device;
+    device.install_native();
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE));
+    assert(g2d_present_surface(target) == G2D_UNSUPPORTED);
+    G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present};
+    assert(g2d_register_display(nullptr, &ops) == G2D_INVALID);
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+    assert(g2d_register_display(&device, &ops) == G2D_BUSY);
+    ops = {}; // Registered table is copied.
+    cpu_fill(target, {15, 25, 35, 255});
+    auto          expected = pixels(target);
+    G2DSurfaceMap lease{};
+    assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &lease) == G2D_OK);
+    assert(g2d_present_surface(target) == G2D_BUSY && device.presents == 0);
+    assert(g2d_cpu_end(&lease, nullptr) == G2D_OK);
+    assert(g2d_present_surface(target) == G2D_OK && device.scanout == expected && device.uploads == 1);
+    assert(g2d_present_surface(target) == G2D_OK && device.scanout == expected && device.uploads == 1);
+    G2DCommand command = fill(target);
+    G2DFence  *fence   = frame(&command, 1);
+    assert(g2d_present_surface(target) == G2D_BUSY && device.presents == 2);
+    pump(fence);
+    g2d_fence_release(fence);
+    assert(g2d_present_surface(target) == G2D_OK && device.scanout == pixels(target) && device.uploads == 1);
+    expected = device.scanout;
+    assert(g2d_trim_device_cache() == G2D_OK && !device.live && device.scanout == expected);
+    cpu_fill(target, {80, 40, 20, 255});
+    assert(g2d_present_surface(target) == G2D_OK && device.uploads == 2);
+    auto checkpoint       = pixels(target);
+    device.present_result = G2D_DEVICE_LOST;
+    device.fail_quiesce   = true;
+    assert(g2d_present_surface(target) == G2D_DEVICE_LOST);
+    assert(device.live == 1 && device.active && !g2d_driver_capabilities());
+    assert(g2d_trim_device_cache() == G2D_BUSY && pixels(target) == checkpoint);
+    assert(g2d_present_surface(target) == G2D_DEVICE_LOST);
+    // Ordinary CPU work may proceed, but must not evict GPU objects quarantined by display.
+    fence = frame(&command, 1);
+    pump(fence);
+    assert(info(fence).cpu_commands == 1 && device.live == 1);
+    g2d_fence_release(fence);
+    assert(g2d_unregister_driver(&device) == G2D_DEVICE_LOST && device.live == 1);
+    device.fail_quiesce = false;
+    device.remove();
+    assert(!g2d_driver_capabilities());
+    g2d_surface_release(target);
+}
+
+G2DFence *present(G2DSurface *target, G2DFence *dependency = nullptr)
+{
+    G2DFence *result = nullptr;
+    assert(g2d_submit_present(target, dependency ? &dependency : nullptr, dependency ? 1 : 0, &result) == G2D_OK);
+    assert(result);
+    return result;
+}
+
+void test_queued_display_order_lifetime_and_worker()
+{
+    FakeDevice device;
+    device.install_native();
+    G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present};
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+    auto     *target = surface();
+    auto      red = fill(target, {191, 31, 61, 0}), green = fill(target, {11, 201, 21, 255});
+    G2DFence *first = frame(&red, 1), *shown = present(target, first), *next = frame(&green, 1);
+    worker_context = false;
+    assert(g2d_service() == G2D_BUSY && device.submits == 0 && device.presents == 0);
+    assert(g2d_fence_wait(shown, 10000) == G2D_TIMED_OUT && device.presents == 0);
+    worker_context = true;
+    pump(shown);
+    assert(g2d_fence_poll(first) == G2D_OK && g2d_fence_poll(next) == G2D_PENDING);
+    assert(device.presents == 1 && device.scanout[0] == 191 && device.scanout[1] == 31 && device.scanout[3] == 0);
+    assert(info(shown).command_count == 0 && !info(shown).cpu_commands && !info(shown).device_commands);
+    assert(g2d_fence_cancel(shown) == G2D_OK && device.uploads == 1);
+    pump(next);
+    assert(pixels(target)[1] == 201 && device.scanout[1] == 31 && device.uploads == 1);
+    g2d_fence_release(first);
+    g2d_fence_release(shown);
+    g2d_fence_release(next);
+    G2DSurfaceMap lease{};
+    assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &lease) == G2D_OK);
+    G2DFence *rejected = nullptr;
+    assert(g2d_submit_present(target, nullptr, 0, &rejected) == G2D_BUSY && !rejected);
+    assert(g2d_cpu_end(&lease, nullptr) == G2D_OK);
+    // Drop every caller-owned reference before execution. Queue and residency own all lifetimes.
+    shown = present(target);
+    g2d_fence_release(shown);
+    g2d_surface_release(target);
+    G2DQueueStats stats{};
+    do
+    {
+        g2d_service();
+        g2d_queue_stats(&stats);
+    } while (stats.queued_batches);
+    assert(device.presents == 2 && device.scanout[1] == 201);
+    assert(g2d_trim_device_cache() == G2D_OK && device.live == 0 && device.scanout[1] == 201);
+    device.remove();
+}
+
+void test_queued_display_cancel_dependency_replacement_and_allocations()
+{
+    FakeDevice device;
+    device.install_native();
+    G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present};
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+    auto *target     = surface();
+    auto  command    = fill(target);
+    auto *dependency = frame(&command, 1);
+    for (int failure = 0; failure < 3; ++failure)
+    {
+        unsigned before = live_allocations;
+        fail_after      = failure;
+        G2DFence *rejected{};
+        assert(g2d_submit_present(target, &dependency, 1, &rejected) == G2D_NO_MEMORY && !rejected);
+        fail_after = -1;
+        assert(live_allocations == before);
+    }
+    auto *shown = present(target, dependency);
+    assert(g2d_fence_cancel(dependency) == G2D_OK);
+    pump(shown, G2D_DEPENDENCY_FAILED);
+    assert(device.presents == 0);
+    g2d_fence_release(dependency);
+    g2d_fence_release(shown);
+    shown = present(target);
+    assert(g2d_fence_cancel(shown) == G2D_OK);
+    pump(shown, G2D_CANCELLED);
+    assert(device.presents == 0 && device.live == 0);
+    g2d_fence_release(shown);
+    // Never dispatch a queued display to a newly registered renderer or an unloaded context.
+    shown = present(target);
+    device.remove();
+    device.install_native();
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+    pump(shown, G2D_DEVICE_LOST);
+    assert(device.presents == 0 && device.live == 0);
+    g2d_fence_release(shown);
+    std::vector<G2DFence *> queue;
+    for (unsigned i = 0; i < G2D_MAX_QUEUED_BATCHES; ++i)
+        queue.push_back(present(target));
+    G2DFence *rejected{};
+    assert(g2d_submit_present(target, nullptr, 0, &rejected) == G2D_BUSY && !rejected);
+    for (auto *fence : queue)
+    {
+        assert(g2d_fence_cancel(fence) == G2D_OK);
+        pump(fence, G2D_CANCELLED);
+        g2d_fence_release(fence);
+    }
+    device.remove();
+    g2d_surface_release(target);
+}
+
+void test_queued_display_fault_keeps_reservation_until_quiesce()
+{
+    FakeDevice device;
+    device.install_native();
+    G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present};
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+    auto *target = surface();
+    cpu_fill(target, {21, 41, 81, 128});
+    const auto checkpoint = pixels(target);
+    device.present_result = G2D_DEVICE_LOST;
+    device.fail_quiesce   = true;
+    auto *shown           = present(target);
+    g2d_service();
+    assert(info(shown).state == G2D_FENCE_QUIESCING && device.active && !g2d_driver_capabilities());
+    assert(g2d_fence_cancel(shown) == G2D_BUSY && g2d_trim_device_cache() == G2D_BUSY);
+    g2d_service();
+    assert(device.quiesces == 1 && device.live == 1 && g2d_fence_poll(shown) == G2D_PENDING);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &map) == G2D_BUSY);
+    assert(g2d_fence_wait(shown, 10000) == G2D_TIMED_OUT && device.live == 1);
+    device.fail_quiesce  = false;
+    clock_ns            += 10000000;
+    pump(shown, G2D_DEVICE_LOST);
+    assert(!device.active && !device.live && pixels(target) == checkpoint);
+    assert(info(shown).device_status == G2D_DEVICE_LOST && !info(shown).cpu_commands);
+    g2d_fence_release(shown);
+    device.remove();
+    g2d_surface_release(target);
+}
+
+void test_native_preparation_fault_quiesces_before_cpu_replay()
+{
+    G2DQueueStats before{}, after{};
+    assert(g2d_queue_stats(&before) == G2D_OK);
+    G2DSurface *target = surface();
+    cpu_fill(target, {1, 2, 3, 255});
+    auto       checkpoint = pixels(target);
+    FakeDevice device;
+    device.install_native();
+    device.lose_upload  = true;
+    device.fail_quiesce = true;
+    G2DCommand command  = fill(target);
+    G2DFence  *fence    = frame(&command, 1);
+    g2d_service();
+    assert(!device.native_submits && device.active && device.live == 1);
+    assert(info(fence).state == G2D_FENCE_QUIESCING && !g2d_driver_capabilities());
+    g2d_service();
+    assert(device.quiesces && g2d_fence_poll(fence) == G2D_PENDING && device.live == 1);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &map) == G2D_BUSY);
+    assert(g2d_trim_device_cache() == G2D_BUSY);
+    device.fail_quiesce = false;
+    pump(fence);
+    assert(info(fence).cpu_commands == 1 && !info(fence).device_commands && !device.live);
+    assert(pixels(target) != checkpoint);
+    assert(g2d_queue_stats(&after) == G2D_OK && after.fallbacks == before.fallbacks + 1);
+    g2d_fence_release(fence);
+    device.remove();
+    g2d_surface_release(target);
+}
+
+void test_native_frame_residency_and_cpu_invalidation()
+{
+    G2DSurface *source = surface(), *target = surface(), *reference = surface();
+    cpu_fill(source, {160, 80, 20, 128});
+    G2DCommand commands[] = {fill(reference, {30, 60, 90, 180}), copy(reference, source, true),
+                             copy(reference, reference)};
+    commands[2].rect      = {0, 0, 7, 5};
+    commands[2].dst_x     = 1;
+    commands[2].dst_y     = 1;
+    G2DFence *golden      = frame(commands, 3);
+    pump(golden);
+    auto expected = pixels(reference);
+    g2d_fence_release(golden);
+    for (auto &command : commands)
+    {
+        if (command.dst == reference) command.dst = target;
+        if (command.src == reference) command.src = target;
+    }
+    FakeDevice device;
+    device.install_native();
+    G2DFence *fence = frame(commands, 3);
+    g2d_service();
+    assert(g2d_fence_cancel(fence) == G2D_BUSY);
+    assert(g2d_trim_device_cache() == G2D_BUSY);
+    pump(fence);
+    assert(info(fence).device_commands == 3 && !info(fence).cpu_commands);
+    assert(pixels(target) == expected && device.live == 2 && device.uploads == 2);
+    assert(g2d_surface_content_version(target) == 2);
+    g2d_fence_release(fence);
+    fence = frame(commands, 3);
+    pump(fence);
+    assert(device.native_submits == 2 && device.uploads == 2 && pixels(target) == expected);
+    g2d_fence_release(fence);
+    cpu_fill(source, {77, 55, 33, 255});
+    auto command = copy(target, source);
+    fence        = frame(&command, 1);
+    pump(fence);
+    assert(device.uploads == 3 && pixels(target)[0] == 77);
+    g2d_fence_release(fence);
+    G2DDeviceStats stats{};
+    assert(g2d_device_stats(&stats) == G2D_OK && stats.resident_surfaces == 2 && stats.cache_hits >= 3);
+    g2d_surface_release(source);
+    g2d_surface_release(target);
+    g2d_surface_release(reference);
+    assert(g2d_trim_device_cache() == G2D_OK && !device.live);
+    device.remove();
+}
+
+void test_native_frame_recovery_and_cancellation()
+{
+    for (unsigned fault = 0; fault < 5; ++fault)
+    {
+        G2DSurface *a = surface(), *b = surface(), *ra = surface(), *rb = surface();
+        cpu_fill(a, {80, 40, 20, 128});
+        cpu_fill(ra, {80, 40, 20, 128});
+        G2DCommand commands[] = {copy(rb, ra, true), fill(ra, {99, 55, 11, 190}), copy(rb, ra, true)};
+        auto      *golden     = frame(commands, 3);
+        pump(golden);
+        auto expected_a = pixels(ra), expected_b = pixels(rb);
+        g2d_fence_release(golden);
+        for (auto &command : commands)
+        {
+            command.dst = command.dst == ra ? a : b;
+            if (command.src == ra) command.src = a;
+        }
+        FakeDevice device;
+        device.fail_download_at = fault == 0 ? 2 : 0; // First surface readback succeeds, second is partial.
+        device.hang             = fault == 1;
+        device.mutate_early     = fault == 1;
+        device.fail_quiesce     = fault == 1;
+        device.reject           = fault == 2;
+        device.reject_legacy    = fault == 3;
+        device.install_native();
+        auto *fence = frame(commands, 3);
+        if (fault == 4)
+        {
+            assert(g2d_fence_cancel(fence) == G2D_OK);
+            pump(fence, G2D_CANCELLED);
+            assert(!device.native_submits && !info(fence).completed_commands);
+        }
+        else
+        {
+            g2d_service();
+            if (fault == 1)
+            {
+                clock_ns += G2D_DEVICE_TIMEOUT_NS;
+                g2d_service();
+                g2d_service();
+                assert(info(fence).state == G2D_FENCE_QUIESCING && device.active && device.live == 2);
+                assert(g2d_trim_device_cache() == G2D_BUSY);
+                device.fail_quiesce  = false;
+                clock_ns            += 10000000;
+            }
+            pump(fence);
+            assert(pixels(a) == expected_a && pixels(b) == expected_b);
+            assert(info(fence).cpu_commands == 3 && !info(fence).device_commands);
+        }
+        g2d_fence_release(fence);
+        device.remove();
+        g2d_surface_release(a);
+        g2d_surface_release(b);
+        g2d_surface_release(ra);
+        g2d_surface_release(rb);
+    }
+}
+
+void test_native_frame_allocation_and_cache_limit()
+{
+    auto *target  = surface();
+    auto  command = fill(target);
+    for (int failure = 0; failure < 4; ++failure)
+    {
+        unsigned allocations = live_allocations;
+        fail_after           = failure;
+        G2DFence *output{};
+        assert(g2d_submit_frame(&command, 1, nullptr, 0, &output) == G2D_NO_MEMORY && !output);
+        fail_after = -1;
+        assert(live_allocations == allocations);
+    }
+    FakeDevice device;
+    device.install_native();
+    std::vector<G2DSurface *> clients;
+    for (unsigned i = 0; i < G2D_DEVICE_CACHE_SURFACES + 3; ++i)
+    {
+        auto *entry        = surface(G2D_RGBA8888, 2, 2);
+        auto  fill_command = fill(entry);
+        auto *fence        = frame(&fill_command, 1);
+        pump(fence);
+        g2d_fence_release(fence);
+        clients.push_back(entry); // Keep live clients to exercise LRU rather than orphan reclamation.
+        assert(device.live <= G2D_DEVICE_CACHE_SURFACES);
+    }
+    G2DDeviceStats stats{};
+    assert(g2d_device_stats(&stats) == G2D_OK && stats.resident_surfaces == G2D_DEVICE_CACHE_SURFACES);
+    device.remove();
+    assert(g2d_device_stats(&stats) == G2D_OK && !stats.resident_surfaces && !stats.resident_bytes);
+    for (auto *entry : clients)
+        g2d_surface_release(entry);
+    g2d_surface_release(target);
+}
+
+void test_orphaned_cache_reclamation()
+{
+    FakeDevice device;
+    device.install_native();
+    auto *target  = surface();
+    auto  command = fill(target);
+    auto *fence   = frame(&command, 1);
+    pump(fence);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &map) == G2D_OK);
+    g2d_surface_release(target);
+    assert(g2d_service() == G2D_OK && device.live == 1); // Completed fence still owns the Surface.
+    g2d_fence_release(fence);
+    assert(g2d_service() == G2D_OK && device.live == 1); // CPU map is also an independent owner.
+    worker_context = false;
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK && device.live == 1);
+    assert(g2d_service() == G2D_BUSY && device.live == 1); // Client release never executes GPU callbacks.
+    worker_context = true;
+    assert(g2d_service() == G2D_OK && !device.live);
+    G2DDeviceStats stats{};
+    assert(g2d_device_stats(&stats) == G2D_OK && !stats.resident_surfaces && !stats.resident_bytes);
+    device.remove();
+}
 
 void test_context_abi_and_startup()
 {
@@ -792,10 +1244,19 @@ int main()
     test_cancel_timedout_work();
     test_device_blend_and_clipping_matrix();
     test_recovery_preserves_completed_device_prefix();
+    test_native_frame_residency_and_cpu_invalidation();
+    test_native_frame_recovery_and_cancellation();
+    test_native_frame_allocation_and_cache_limit();
+    test_orphaned_cache_reclamation();
+    test_display_residency_ownership_and_quarantine();
+    test_queued_display_order_lifetime_and_worker();
+    test_queued_display_cancel_dependency_replacement_and_allocations();
+    test_queued_display_fault_keeps_reservation_until_quiesce();
+    test_native_preparation_fault_quiesces_before_cpu_replay();
     test_concurrent_publication_and_mapping();
     G2DQueueStats stats{};
     assert(g2d_queue_stats(&stats) == G2D_OK);
-    assert(!stats.queued_batches && stats.submitted == stats.completed && stats.device_timeouts == 4);
+    assert(!stats.queued_batches && stats.submitted == stats.completed && stats.device_timeouts == 5);
     assert(stats.quiesce_failures && stats.device_commands && stats.cpu_commands && stats.fallbacks);
     assert(live_allocations == 0);
     std::puts(

@@ -1,8 +1,9 @@
-#include <graphics/accel2d_driver.h>
+#include <graphics/accel2d_driver3.h>
 
 #include "internal.h"
 
 G2DStatus g2d_install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context);
+G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops, void *context);
 G2DStatus g2d_remove_driver(void *context);
 
 G2DStatus g2d_register_driver(const G2DDriverDesc *desc, const G2DDriverOps *ops, void *context)
@@ -24,4 +25,22 @@ G2DStatus g2d_unregister_driver(void *context)
 {
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
     return g2d_remove_driver(context);
+}
+
+G2DStatus g2d_register_driver3(const G2DDriverDesc *desc, const G2DDriverOps3 *ops, void *context)
+{
+    if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
+    if (!desc || !ops) return G2D_INVALID;
+    if (desc->abi_version != G2D_DRIVER_ABI_VERSION_3 || ops->abi_version != G2D_DRIVER_ABI_VERSION_3)
+        return G2D_UNSUPPORTED;
+    if (desc->struct_size < sizeof(*desc) || ops->struct_size < sizeof(*ops) || !ops->submit_batch) return G2D_INVALID;
+    const G2DDriverOps &single = ops->single;
+    if (single.abi_version != G2D_DRIVER_ABI_VERSION) return G2D_UNSUPPORTED;
+    if (single.struct_size < sizeof(single) || !desc->name || !desc->capabilities ||
+        (desc->capabilities & ~(G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE)) || !single.query_op ||
+        !single.create_surface || !single.release_surface || !single.upload || !single.download || !single.submit ||
+        !single.poll_fence || !single.quiesce)
+        return G2D_INVALID;
+    G2DStatus status = g2d_runtime_start();
+    return status == G2D_OK ? g2d_install_driver3(*desc, *ops, context) : status;
 }

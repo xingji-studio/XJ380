@@ -2,6 +2,7 @@
 #include <cpu/regio.h>
 #include <graphics/accel2d_queue.h>
 #include <task/kernel_worker.h>
+#include <task/pcb.h>
 #include <task/scheduler.h>
 
 #include "internal.h"
@@ -10,9 +11,11 @@ extern uint64_t nanoTime();
 
 namespace {
 spin_t state_lock = SPIN_INIT;
+tcb_t  worker_task;
 
 void worker(void *)
 {
+    __atomic_store_n(&worker_task, get_current_task(), __ATOMIC_RELEASE);
     for (;;)
     {
         g2d_service();
@@ -25,6 +28,12 @@ bool g2d_platform_can_run()
 {
     // IF also rejects sheet/dock spin-lock holders and interrupt handlers in the normal kernel entry path.
     return (get_rflags() & (1ULL << 9)) && scheduler_is_enabled();
+}
+
+bool g2d_platform_is_worker()
+{
+    tcb_t owner = __atomic_load_n(&worker_task, __ATOMIC_ACQUIRE);
+    return owner && get_current_task() == owner;
 }
 
 void g2d_state_lock()
