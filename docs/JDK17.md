@@ -170,9 +170,8 @@ java17 -jar target/ledger-service-1.0.0.jar 18080 ./data local-demo
 
 自动验收在每次全新开机内完成：空依赖缓存的 HTTPS `clean verify`、独立 Surefire JVM 的
 九项 JUnit 测试、离线 `clean verify`、两次构建的 JAR 字节一致、三次默认 JIT 服务启停，
-以及 72 条并发写入记录的落盘和重载。POM 保留完整 JUnit 用例结果，
-关闭可选的系统属性表：Surefire 3.6.1 每写 XML 属性都会刷新文件；当前 ext4 同步事务的
-小写入成本会使完整属性表超过其默认退出确认期限。未放大退出超时，也未关闭 fork 测试。
+以及 72 条并发写入记录的落盘和重载。Surefire 保留默认的完整系统属性表及 30 秒退出确认期限，
+继续在独立 fork JVM 中运行测试。
 检查父 JVM 的 FD、线程回收、每轮已安装的 JIT
 机器码和服务运行期间的桌面操作。
 Linux `mkdir` / `mkdirat` 只创建最终一层，缺失父目录返回 `ENOENT`，原生递归接口继续保留。
@@ -196,6 +195,21 @@ POSIX 实时时钟从一次 CMOS UTC 采样建立纪元，之后用 HPET 的连�
 Futex 等待在任务终止时先移除等待节点，
 再交出终止栈；syscall 等待期间允许定时器中断，避免阻塞退出进程的描述符回收。
 
+共享文件偏移的等待者在收到终止请求时会退出等待，并释放其 FD 操作引用，
+使父进程和子进程的退出回收能够继续。`tests/test_fd_lifetime.py` 覆盖等待期间
+发布 `DEATH`、`OUT` 和 `kernel_exit_pending` 的确定性交错。
+
+CPU 身份查询在 MADT 扫描及 CPU 启动全部完成后，只有固件拓扑与已启动拓扑均为唯一 BSP、
+且其调度队列已就绪时，才缓存该唯一 CPU 的描述符，避免单核内核路径反复执行 CPUID。
+AP 启动过程中暂时出现的 `cpu_count == 1` 不会启用缓存；较大的固件拓扑即使 AP 启动失败，
+也继续使用原有完整身份查询和硬件回退。该缓存不依赖用户 GSBASE，也不改变汇编入口 ABI。
+
+Linux `socket` 创建也进入既有的可抢占 syscall I/O 边界，在用户寄存器、FPU 和 FSBASE
+保存完成后允许定时器中断，返回前恢复入口 IRQ 状态。未就绪的网络提供者会在 TCP/IP 锁外
+睡眠，并按整个等待的 10 秒期限重查；调度延迟不会再逐轮累加为更长的忙等。
+这覆盖了无网卡时 NIO 原生库初始化尝试创建套接字的路径。`tests/test_file_io_scope.py`
+执行两套生产分发器和 `sys_socket`，`tests/test_socket_readiness.py` 执行实际就绪等待函数。
+
 Linux `poll` 的零超时查询立即返回；空描述符集合仍按超时或信号等待，所有负超时
 均表示无限等待。仅支持回调查询的描述符按至多 1 ms 的间隔睡眠后重新检查，
 避免持续让出 CPU 后又立即重新入队。等待期间不保留 FD 或 VFS 指针。
@@ -207,6 +221,12 @@ ext4 和 JBD2 的 CRC32C 使用由原有多项式在编译期生成的只读查�
 提交屏障和恢复顺序保持不变。回归同时检查连续 100 次小写入无需设备读取、缓存拥有
 数据副本，以及短写、读取失败、刷新失败和断电恢复。完整 Maven 验收仍拒绝含
 `BYE_ACK` 超时的日志，即使 Maven 返回零或 JUnit 用例全部通过。
+
+Maven 持有已删除的锁文件时，ext4 每次写入仍会验证完整的孤儿文件链。链内校验复用从
+链头遍历取得的成员证明，避免每个节点再次从链头搜索而产生平方开销；普通 inode 读取
+继续独立检查成员身份，inode 校验和、分配位图、范围和链循环检查均保留。
+`tests/test_ext4_orphan_scaling.py` 检查持有 32/64 个已删除文件时的报告写入开销，
+并在回收后用独立的 `e2fsck` 检查镜像；孤儿文件回归继续覆盖损坏输入和断点恢复。
 
 资源基线在一次子进程和文件 I/O 预热后建立：原版 JDK 的 NIO 会延迟创建共享 `preCloseFD`。
 主机 Linux 的同包对照也复现了这次初始化；每轮 FD 仍要求不增长，没有放宽回收阈值。
@@ -220,6 +240,39 @@ python3 tests/run_maven_qemu.py --artifact-dir out/jdk17/maven-4cpu \
 网络需要 CONNECT 代理时，给验收器显式传入 `--proxy-url http://10.0.2.2:7890`；它只为
 临时测试账户生成 Maven settings，HTTPS 证书验证保持开启。普通用户按 Maven 的标准
 `--settings` 方式配置自己的代理。主机编译或主机缓存不计入客体构建验收。
+
+## 本轮单核与四核验收
+
+同一份修复内核在 QEMU 10.2.4、TCG `thread=single`、分别 `-smp 1` 和 `-smp 4` 的环境中，
+通过正常密码登录、生产桌面和 busyterm 完成以下系统内验收。CPU 数量与模拟器模式均保留在记录中；
+本文较早的多线程 TCG 结果仍按各自环境解释。
+
+| 项目 | 单核 | 四核 |
+| --- | --- | --- |
+| java / javac / jar | 通过，HelloWorld 与六项功能回归均完成，实际生成 C1/C2 机器码 | 同样通过 |
+| 网络与子进程服务 | 八项通过，含重定向流水线、超时回收、DNS/TCP、HTTP、TLS | 同样通过 |
+| 管道与退出 | 三轮各 160 次握手、4096 次小写入、四轮活跃线程 JVM 退出通过 | 同样通过 |
+| Maven | 空缓存在线与离线各九项测试通过，三次 JIT 服务启停和数据重载通过 | 同样通过 |
+
+两轮 Maven 均下载 102 个 JAR，在线、离线以及跨 CPU 配置的产物 SHA-256 一致。
+每轮服务保存并重新加载 72 条记录，FD 和线程数量不增长；服务及功能回归均记录实际安装的
+C1/C2 机器码。完整 stdout/stderr、Surefire 报告和退出 dump 均参与判定，不能仅以用例数或
+Maven 零退出码判定通过。
+
+主流程后另外在单核、四核恢复完整 Surefire 系统属性表，分别验证九项测试和 53 项属性，
+均为 `BUILD SUCCESS` 且没有 `BYE_ACK` 或退出 dump；示例现已移除精简报告设置。
+这项对照使用已下载的依赖，前述两轮冷构建的原始输入和记录各自保留。
+
+本轮完整构建、FD/syscall/套接字确定性交错回归，以及 ext4 损坏输入和 1708 个断点状态检查通过。
+持有 32/64 个已删除文件时，1 KiB 块的报告写入读取缓存请求从 `1963 / 6753` 降至
+`443 / 827`；4 KiB 块从 `1981 / 6407` 降至 `461 / 933`。该计数包括缓存命中，
+不表示物理磁盘 I/O 次数。回收后的镜像另由 `e2fsck` 检查。
+
+证据位于 `out/jdk17/fd-exit-final-20261120/candidate03-*`，构建、独立提交索引和汇总记录位于
+`out/jdk17/fd-exit-final-20261120/candidate03/`。验收内核 SHA-256 为
+`351252910c643ad5234dd32141a349a8a56c63458693e9de647c022f4c8c411e`。
+此前冷构建的 BYE_ACK、下载截断记录，以及本轮尚未启动客体时的宿主临时盘不足记录保留，均不计入通过结果。
+已通过实例导出的文件逐个校验哈希后，才清理其自有临时镜像；不同会话的文件保持原样。
 
 ## 显式兼容配置及边界
 
@@ -272,6 +325,10 @@ JDK 17 的本地文件名编码来自 libc locale；缺少这些数据时会退�
 python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
 python3 -m unittest discover -s tests -p test_fd_offsets.py -v
 python3 -m unittest discover -s tests -p test_file_io_scope.py -v
+python3 -m unittest discover -s tests -p test_socket_readiness.py -v
+python3 -m unittest discover -s tests -p test_ext4_orphan_scaling.py -v
+python3 -m unittest discover -s tests -p test_native_ext4_orphan_delete.py -v
+python3 -m unittest discover -s tests -p test_current_cpu_identity.py -v
 python3 -m unittest discover -s tests -p test_vfs_readonly.py -v
 python3 -m unittest discover -s tests -p test_procfs_lifetime.py -v
 python3 -m unittest discover -s tests -p test_linux_abi.py -v

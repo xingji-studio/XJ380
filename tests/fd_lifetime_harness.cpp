@@ -77,7 +77,13 @@ struct process
     char name[8] = "process";
 };
 using pcb_t = process *;
-struct task { pcb_t parent_group; TaskStatus status = RUNNING; size_t tid = 1; };
+struct task
+{
+    pcb_t parent_group;
+    TaskStatus status = RUNNING;
+    size_t tid = 1;
+    bool kernel_exit_pending = false;
+};
 using tcb_t = task *;
 // Native handle retirement is exercised separately by test_xnet.py.
 static void xnet_process_release(pcb_t) { assert(!locks); }
@@ -143,7 +149,17 @@ static lock_queue *queue_init()
     return queue;
 }
 static void queue_destroy(lock_queue *queue);
-static void scheduler_yield() { assert(!locks); std::this_thread::yield(); }
+static std::atomic<bool> pause_scheduler_yield{false}, scheduler_yield_entered{false}, scheduler_yield_continue{false};
+static void scheduler_yield()
+{
+    assert(!locks);
+    if (pause_scheduler_yield.load())
+    {
+        scheduler_yield_entered = true;
+        while (!scheduler_yield_continue.load()) std::this_thread::yield();
+    }
+    std::this_thread::yield();
+}
 #define malloc checked_malloc
 #define free checked_free
 #include "fd_api.inc"
@@ -750,6 +766,47 @@ static void abandoned_position_owner()
     owner.status = RUNNING;
 }
 
+static void exiting_waiter_abandons_position_wait()
+{
+    for (unsigned exit_case = 0; exit_case < 3; ++exit_case)
+    {
+        assert(fd_install_handle(&process_state, handle(3050 + exit_case), 7, true) == 7);
+        assert(sys_dup2(7, 8) == 8);
+        FdOperation holder;
+        assert(!holder.acquire(7));
+        FdPositionScope held_position;
+        assert(!held_position.acquire(holder));
+
+        task waiter{&process_state};
+        std::atomic<int> result{0};
+        pause_scheduler_yield = true;
+        scheduler_yield_entered = false;
+        scheduler_yield_continue = false;
+        std::thread waiting_thread([&] {
+            current = &waiter;
+            FdOperation operation;
+            assert(!operation.acquire(8));
+            FdPositionScope position;
+            result = position.acquire(operation);
+        });
+
+        while (!scheduler_yield_entered.load()) std::this_thread::yield();
+        if (exit_case == 0)
+            __atomic_store_n(&waiter.status, DEATH, __ATOMIC_RELEASE);
+        else if (exit_case == 1)
+            __atomic_store_n(&waiter.status, OUT, __ATOMIC_RELEASE);
+        else
+            __atomic_store_n(&waiter.kernel_exit_pending, true, __ATOMIC_RELEASE);
+        scheduler_yield_continue = true;
+        waiting_thread.join();
+        pause_scheduler_yield = false;
+        assert(result == -EINTR);
+
+        current = &owner;
+        drain();
+    }
+}
+
 int main()
 {
     kernel_process.child_pcb=&adopted_children;kernel_process.pid=0;
@@ -762,5 +819,6 @@ int main()
     terminal_stderr_does_not_wait_for_serial();
     shared_positions_and_flags();fork_table_snapshot_and_oom();concurrent_positions_and_pairs();
     fork_snapshot_survives_close_and_reuse();abandoned_position_owner();
+    exiting_waiter_abandons_position_wait();
     assert(!allocations && !locks);puts("FD operation lifetimes: IO close/reuse, vector identity, endpoint accounting, OOM and quiescent task cleanup passed");
 }

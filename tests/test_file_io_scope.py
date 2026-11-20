@@ -39,17 +39,18 @@ class FileIoScopeTests(unittest.TestCase):
                     "SYS_WRITEV", "SYS_CLOSE", "SYS_LSEEK", "SYS_STAT", "SYS_LSTAT", "SYS_FSTAT", "SYS_NEWFSTATAT",
                     "SYS_STATX", "SYS_ACCESS", "SYS_GETDENTS", "SYS_GETDENTS64", "SYS_READLINK", "SYS_GETCWD",
                     "SYS_CHDIR", "SYS_RENAME", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
-                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
+                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "SYS_SOCKET",
+                    "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
                     "XAPI_READ_FILE", "XAPI_WRITE_FILE", "XAPI_QUERY_FILE_ACCESS", "XAPI_REQUEST_FILE_ACCESS"}
         self.assertFalse(required - cases)
         excluded = {"SYS_IOCTL", "SYS_MOUNT", "SYS_UMOUNT2", "SYS_PIVOT_ROOT", "SYS_FORK", "SYS_EXECVE", "SYS_CLONE",
-                    "SYS_MMAP", "SYS_MREMAP", "SYS_EXIT", "SYS_ARCH_PRCTL", "SYS_SOCKET", "XAPI_EXECVE", "XAPI_FORK",
+                    "SYS_MMAP", "SYS_MREMAP", "SYS_EXIT", "SYS_ARCH_PRCTL", "XAPI_EXECVE", "XAPI_FORK",
                     "XAPI_MAP_MEMORY", "XAPI_REQUEST_SPECIAL_PERMISSION", "XAPI_USER_LOGIN", "XAPI_POWER_ACTION"}
         self.assertFalse(excluded & cases)
         # Selected helpers neither borrow another CR3 nor change scheduler gates.
         helpers = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
         for marker in ("sys_(open,", "sys_(openat)", "sys_(read,", "sys_(write,", "sys_(stat,",
-                       "sys_(readv,", "sys_(writev,"):
+                       "sys_(readv,", "sys_(writev,", "sys_(socket,"):
             body = function(helpers, marker)
             self.assertNotRegex(body, r"switch_page_directory|set_cr3|disable_scheduler|scheduler_stop")
 
@@ -73,6 +74,8 @@ class FileIoScopeTests(unittest.TestCase):
             (work / "xauth.h").write_bytes((ROOT / "include/xauth.h").read_bytes())
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             signatures = {
+                "sys_(socket,": ("uint64_t sys_socket(int domain, int type, int protocol, "
+                                  "uint64_t, uint64_t, uint64_t, X64_REGS *)"),
                 "sys_(openat)": ("uint64_t sys_openat(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, "
                                   "uint64_t, uint64_t, X64_REGS *)"),
                 "sys_(read,": ("uint64_t sys_read(int fd, uint8_t *buffer, size_t size, "
@@ -93,7 +96,7 @@ class FileIoScopeTests(unittest.TestCase):
                 entry = function(source, 'extern "C" uint64_t c_syscall_handler(')
                 prefix = entry[entry.index("{") + 1:entry.index("    bool trace_grep =")]
                 cases = []
-                for number in ("SYS_OPENAT", "SYS_READ", "SYS_STAT", "SYS_GETDENTS", "XAPI_OPEN_FILE",
+                for number in ("SYS_OPENAT", "SYS_READ", "SYS_STAT", "SYS_GETDENTS", "SYS_SOCKET", "XAPI_OPEN_FILE",
                                "XAPI_REQUEST_FILE_ACCESS"):
                     start = entry.index("    case " + number + ":")
                     end = entry.index("break;", start) + len("break;")
