@@ -41,6 +41,8 @@ QEMU 的 `ES1370` 也不能用于证明 ES1371 驱动通过测试。
 主工程 `run` / `justrun` 默认使用 `AUDIO_BACKEND=auto`。启动时先查询当前 QEMU 编译支持的
 后端，再依次探测输出初始化；仅列在帮助中或存在套接字不能算作连接成功。
 
+- `SUDO=1` 时先在终端完成 `sudo -v` 认证，等待密码不计入检测超时；后续查询和探测使用
+  `sudo -n`，保留认证会话，避免在限时探测中再次等待密码。`SUDO=0` 时跳过此步骤。
 - 优先 PulseAudio，依次检查 `PULSE_SERVER`、WSLg `/mnt/wslg/PulseServer` 和
   `$XDG_RUNTIME_DIR/pulse/native`。未设置运行目录时检查 `/run/user/<uid>/pulse/native`；
   未显式设置 `PULSE_SERVER` 时也尝试 PulseAudio 自身的默认连接方式。

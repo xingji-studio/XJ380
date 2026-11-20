@@ -78,6 +78,28 @@ class AudioDiscoveryTests(unittest.TestCase):
             self.assertEqual(build.qemu_audio_drivers(), {"none", "pa", "sdl", "wav"})
         self.assertEqual(execute.call_args.args[0], ["qemu-system-x86_64", "-audiodev", "help"])
 
+    def test_sudo_authentication_precedes_the_timed_driver_query(self):
+        completed = subprocess.CompletedProcess([], 0, "Available audio drivers:\npa\nsdl\n", "")
+        with patch.dict(os.environ, {"SUDO": "1"}, clear=True), \
+             patch.object(build.subprocess, "run", side_effect=[
+                 subprocess.CompletedProcess(["sudo", "-v"], 0), completed]) as execute:
+            self.assertEqual(build.qemu_audio_drivers(), {"pa", "sdl"})
+        authentication, query = execute.call_args_list
+        self.assertEqual(authentication.args[0], ["sudo", "-v"])
+        for key in ("timeout", "capture_output", "stdin", "stdout", "stderr"):
+            self.assertNotIn(key, authentication.kwargs)
+        self.assertTrue(authentication.kwargs["check"])
+        self.assertEqual(query.args[0][:4], ["sudo", "-n", "-E", "env"])
+        self.assertEqual(query.kwargs["timeout"], 10)
+
+    def test_failed_sudo_authentication_does_not_start_a_query(self):
+        for error in (subprocess.CalledProcessError(1, ["sudo", "-v"]), FileNotFoundError("sudo")):
+            with self.subTest(error=error), patch.dict(os.environ, {"SUDO": "1"}, clear=True), \
+                 patch.object(build.subprocess, "run", side_effect=error) as execute:
+                with self.assertRaisesRegex(SystemExit, "Cannot authenticate sudo"):
+                    build.qemu_audio_drivers()
+                execute.assert_called_once_with(["sudo", "-v"], cwd=build.ROOT, check=True)
+
     def test_rejected_pa_falls_back_to_sdl_and_propagates_its_environment(self):
         environment = {"SUDO": "0", "PULSE_SERVER": "unix:/test/server"}
         with patch.dict(os.environ, environment, clear=True), \
@@ -177,7 +199,21 @@ class AudioProbeTests(unittest.TestCase):
         self.assertEqual(command[command.index("-nic") + 1], "none")
         self.assertIn(build.DEFAULT_HDA_CODEC + ",audiodev=snd0", command)
         self.assertNotIn("hda-duplex,audiodev=snd0", command)
-        self.assertTrue(launch.call_args.kwargs["start_new_session"])
+        self.assertFalse(launch.call_args.kwargs.get("start_new_session", False))
+        options = launch.call_args.kwargs
+        if sys.version_info >= (3, 11):
+            self.assertEqual(options["process_group"], 0)
+        else:
+            self.assertIs(options["preexec_fn"], os.setpgrp)
+
+    def test_timed_sudo_probe_cannot_request_another_password(self):
+        process = Mock(returncode=0)
+        process.communicate.return_value = json.dumps({"return": {"running": False}, "id": "query-status"}), ""
+        with patch.dict(os.environ, {"SUDO": "1"}, clear=True), \
+             patch.object(build.subprocess, "Popen", return_value=process) as launch:
+            reason = build.probe_qemu_audio("pa", {})
+        self.assertIsNone(reason)
+        self.assertEqual(launch.call_args.args[0][:4], ["sudo", "-n", "-E", "env"])
 
     def test_successful_exit_with_audio_errors_is_rejected(self):
         for errors in ("sdl: SDL_OpenAudioDevice for playback failed\n",

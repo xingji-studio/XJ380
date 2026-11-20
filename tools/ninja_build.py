@@ -597,7 +597,7 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
-def qemu_prefix(audio_env: dict[str, str] | None = None) -> list[str]:
+def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
     """Use the same executable, identity and audio environment for probes and the VM."""
     audio_env = audio_env or {}
     if env_bool("SUDO", "1"):
@@ -609,7 +609,8 @@ def qemu_prefix(audio_env: dict[str, str] | None = None) -> list[str]:
                 settings[name] = os.environ[name]
         settings.update(audio_env)
         # Some sudo implementations ignore -E; pass the required variables explicitly.
-        return ["sudo", "-E", "env", *(f"{name}={value}" for name, value in settings.items()),
+        return ["sudo", *(["-n"] if noninteractive else []), "-E", "env",
+                *(f"{name}={value}" for name, value in settings.items()),
                 "qemu-system-x86_64"]
     if audio_env:
         return ["env", *(f"{name}={value}" for name, value in audio_env.items()), "qemu-system-x86_64"]
@@ -617,8 +618,15 @@ def qemu_prefix(audio_env: dict[str, str] | None = None) -> list[str]:
 
 
 def qemu_audio_drivers() -> set[str]:
+    if env_bool("SUDO", "1"):
+        # Let sudo use the terminal before any timeout or captured probe I/O.
+        # Password entry must not consume the QEMU initialization deadline.
+        try:
+            subprocess.run(["sudo", "-v"], cwd=ROOT, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit(f"Cannot authenticate sudo for QEMU audio detection: {error}") from error
     try:
-        result = subprocess.run(qemu_prefix() + ["-audiodev", "help"], cwd=ROOT, capture_output=True,
+        result = subprocess.run(qemu_prefix(noninteractive=True) + ["-audiodev", "help"], cwd=ROOT, capture_output=True,
                                 text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"Cannot list QEMU audio backends: {error}") from error
@@ -681,7 +689,7 @@ def stop_audio_probe(process: subprocess.Popen) -> None:
 
 def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
     """Check output initialization without disks, guest NICs, recording or guest execution."""
-    command = qemu_prefix({**audio_env, "LC_ALL": "C"}) + [
+    command = qemu_prefix({**audio_env, "LC_ALL": "C"}, noninteractive=True) + [
         "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
         "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
         "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
@@ -689,9 +697,12 @@ def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
     ]
     requests = "\n".join(json.dumps({"execute": name, "id": name})
                          for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
+    # Isolate cleanup signals without creating a new session: sudo's cached
+    # terminal authentication belongs to the session validated above.
+    group_options = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
     try:
         process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                   stderr=subprocess.PIPE, text=True, **group_options)
     except OSError as error:
         return str(error)
     try:
