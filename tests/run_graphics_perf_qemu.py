@@ -54,7 +54,12 @@ def main():
     (work / 'icons.dat').write_bytes(struct.pack('<III256si', 0x49434f4e, 1, 1, b'gfxperf.elf', 62))
     run('mcopy', '-o', '-i', volume, work / 'icons.dat', '::/users/g2duser/desktop_icons.dat')
     for path in ('::/config', '::/config/graphics'):
-        subprocess.run(['mmd', '-i', volume, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['mmd', '-D', 's', '-i', volume, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    listed = subprocess.check_output(['mdir', '-b', '-i', volume, '::/system/mod'], text=True)
+    for target in listed.splitlines():
+        module = args.binaries / target.rsplit('/', 1)[-1]
+        if module.is_file():
+            run('mcopy', '-o', '-i', volume, module, target)
     (work / 'backend.conf').write_text(args.backend + '\n')
     run('mcopy', '-o', '-i', volume, work / 'backend.conf', '::/config/graphics/backend.conf')
     for module in ('gpu-probe.sys', 'g2d-test.sys'):
@@ -88,8 +93,18 @@ def main():
         cases = ['full'] + [case for case in args.cases if case != 'full']
         for index, case in enumerate(cases):
             if index:
-                state = vm.window_state()
-                assert state['available'], state
+                state = None
+
+                def window_ready():
+                    nonlocal state
+                    state = vm.window_state()
+                    assert state['available'] or any(
+                        'window lifetime gate is busy' in item for item in state.get('diagnostics', [])), state
+                    return state['available']
+
+                # A stopped CPU may own the lifetime gate at the observation
+                # instant. Resume and retry that observation, with a deadline.
+                vm.wait(window_ready, 10, 'gfxperf-window-state')
                 panel = next(row for row in state['windows'] if 'GFXPERF' in row['title'])
                 geometry = panel['geometry']
                 vm.click(geometry['bx'] + 120, geometry['by'] + 14)
@@ -112,8 +127,9 @@ def main():
                                            'failures_unfinished'), fields[1:]))
             assert int(rows['snapshot']['samples']) > 0 and int(rows['cpu-publish']['samples']) > 0, rows
             assert len(rows) == 17, 'Missing performance stages: ' + repr(rows)
+            assert int(rows['app-call']['samples']) > 0, 'No handled graphics syscall samples'
             assert all(int(value['failures_unfinished'].split('/')[0]) == 0 for key, value in rows.items()
-                       if key in ('snapshot', 'compose-wall', 'cpu-publish', 'fbdev-copy')), rows
+                       if key in ('app-call', 'snapshot', 'compose-wall', 'cpu-publish', 'fbdev-copy')), rows
             assert 'size=1280x768' in block.group(0), block.group(0)
             (work / (case + '.txt')).write_text(block.group(0) + '\n')
             result['cases'][case] = {'status': 'PASS', 'rows': rows, 'screenshot': str(screenshot.with_suffix('.png'))}

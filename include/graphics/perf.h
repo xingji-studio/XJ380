@@ -11,6 +11,9 @@ struct GraphicsPerfStamp
 // dock, queue and driver metadata spin locks. Disabled sampling reads no clock.
 GraphicsPerfStamp graphics_perf_begin(GraphicsPerfStage stage);
 void graphics_perf_end(GraphicsPerfStage stage, GraphicsPerfStamp stamp, uint64_t bytes = 0, bool success = true);
+// Discard a probe that discovered no work for this stage. Consumes the stamp;
+// a probe from a stopped/replaced session cannot change the next session.
+void graphics_perf_cancel(GraphicsPerfStage stage, GraphicsPerfStamp stamp);
 void graphics_perf_commands(GraphicsPerfStamp stamp, uint64_t device, uint64_t cpu);
 bool graphics_perf_start();
 bool graphics_perf_stop();
@@ -33,6 +36,11 @@ class GraphicsPerfScope {
     void finish(bool success = true, uint64_t bytes = 0)
     {
         graphics_perf_end(stage_, stamp_, bytes, success);
+        stamp_ = {};
+    }
+    void cancel()
+    {
+        graphics_perf_cancel(stage_, stamp_);
         stamp_ = {};
     }
     GraphicsPerfScope(const GraphicsPerfScope &)            = delete;

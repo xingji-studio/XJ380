@@ -54,6 +54,7 @@ int main()
     {
         GraphicsPerfScope disabled(GFXPERF_INTEL_UPLOAD);
         disabled.finish();
+        disabled.cancel();
     }
     graphics_perf_service();
     assert(reads == before); // Disabled hot paths must not read HPET.
@@ -76,6 +77,16 @@ int main()
         now += 5000;
         accepted.finish(true, 4096);
     }
+    {
+        GraphicsPerfScope foreign_syscall(GFXPERF_APP_CALL);
+        const uint64_t cancel_reads = reads;
+        foreign_syscall.cancel();
+        foreign_syscall.cancel();
+        foreign_syscall.finish(false);
+        assert(reads == cancel_reads); // Cancellation and an empty scope read no clock.
+    }
+    const auto discarded = graphics_perf_begin(GFXPERF_APP_CALL);
+    graphics_perf_cancel(GFXPERF_APP_CALL, discarded);
     const auto fence       = graphics_perf_begin(GFXPERF_RENDER_FENCE);
     const auto unfinished  = graphics_perf_begin(GFXPERF_COMPOSE);
     now                   += 16666666;
@@ -91,12 +102,15 @@ int main()
     assert(sample.bytes == 8294400 && graphics_perf_p95_ns(&sample) == UINT64_MAX);
     assert(data.stages[GFXPERF_COMPOSE].started == 1 && !data.stages[GFXPERF_COMPOSE].count);
     assert(data.stages[GFXPERF_APP_CALL].failures == 1 && data.stages[GFXPERF_APP_CALL].bytes == 4096);
+    assert(data.stages[GFXPERF_APP_CALL].started == 2 && data.stages[GFXPERF_APP_CALL].count == 2);
     const uint64_t stopped_reads = reads;
     graphics_perf_end(GFXPERF_COMPOSE, {}, 0, false);
     assert(reads == stopped_reads);
 
     // A callback accepted before stop/restart cannot contaminate the new run.
     assert(graphics_perf_start());
+    graphics_perf_cancel(GFXPERF_APP_CALL, discarded); // A previous session cannot subtract this one.
+    graphics_perf_cancel(GraphicsPerfStage(-1), unfinished);
     graphics_perf_end(GFXPERF_COMPOSE, unfinished, 100);
     graphics_perf_commands(fence, 500, 500);
     const uint64_t bounds[] = {0, 250000, 250001, 500000, 500001, 1000000, 256000000, 256000001};
@@ -120,6 +134,8 @@ int main()
         threads.emplace_back([] {
             for (unsigned i = 0; i < 2000; ++i)
             {
+                const auto ignored = graphics_perf_begin(GFXPERF_SOURCE);
+                graphics_perf_cancel(GFXPERF_SOURCE, ignored);
                 const auto stamp = graphics_perf_begin(GFXPERF_SOURCE);
                 graphics_perf_end(GFXPERF_SOURCE, stamp, 64, i % 3 != 0);
             }
@@ -137,6 +153,7 @@ int main()
         thread.join();
     graphics_perf_snapshot(&data);
     assert(data.stages[GFXPERF_SOURCE].count == 8000 && data.stages[GFXPERF_SOURCE].failures == 2668);
+    assert(data.stages[GFXPERF_SOURCE].started == data.stages[GFXPERF_SOURCE].count);
     assert(graphics_perf_p95_ns(&data.stages[GFXPERF_SOURCE]) == 250000);
     assert(graphics_perf_stop() && !graphics_perf_stop());
 

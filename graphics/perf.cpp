@@ -42,6 +42,14 @@ void graphics_perf_end(GraphicsPerfStage stage, GraphicsPerfStamp stamp, uint64_
     spin_unlock(&lock);
 }
 
+void graphics_perf_cancel(GraphicsPerfStage stage, GraphicsPerfStamp stamp)
+{
+    if (!stamp.session || uint32_t(stage) >= GFXPERF_STAGE_COUNT) return;
+    spin_lock(&lock);
+    if (stamp.session == active_session && data.stages[stage].started) --data.stages[stage].started;
+    spin_unlock(&lock);
+}
+
 void graphics_perf_commands(GraphicsPerfStamp stamp, uint64_t device, uint64_t cpu)
 {
     if (!stamp.session) return;

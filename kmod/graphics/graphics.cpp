@@ -352,11 +352,11 @@ static bool graphics_window_lifetime_call(uint64_t number)
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 {
+    if (regs == NULL) return false;
     GraphicsPerfScope performance(GFXPERF_APP_CALL);
 #if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
     uint64_t started_ns = nanoTime();
 #endif
-    if (regs == NULL) return false;
     // Do not pin a half-initialized window manager while waiting for startup.
     if (syscall_number == XAPI_CREATE_WINDOW)
         while (!winRD_lock) scheduler_yield();
@@ -469,7 +469,10 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
         regs->rax = keyboard_set_settings(regs->rdi, regs->rsi, regs->rdx, regs->r10) ? 0 : (uint64_t)-EIO;
         mouse_set_settings(regs->r8, regs->r9);
         break;
-    default: return false;
+    default:
+        // Other syscall providers may handle this request; it is not a failed draw.
+        performance.cancel();
+        return false;
     }
 #if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
     uint64_t elapsed_ns = nanoTime() - started_ns;
@@ -478,6 +481,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
         try_write_serial_fmt("graphics syscall %llu: %lluus\n", syscall_number, elapsed_ns / 1000ULL);
     }
 #endif
+    performance.finish();
     return true;
 }
 
