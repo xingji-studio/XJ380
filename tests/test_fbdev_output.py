@@ -29,6 +29,9 @@ class FbdevOutputTests(unittest.TestCase):
 using std::memcpy;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 static std::vector<std::array<int, 4>> damages;
+struct spin_t { bool held{}; };
+static void spin_lock(spin_t *lock) { assert(!lock->held); lock->held = true; }
+static void spin_unlock(spin_t *lock) { assert(lock->held); lock->held = false; }
 static void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
     assert(x1 < x2 && y1 < y2);
@@ -60,6 +63,11 @@ int main()
     fbdev_present_kernel_region(2, 1, 7, 5);
     expect(0, 2, 1, 7, 5);
     assert(gop == expected && mirror != expected && fbdev_present_generation() == 1);
+    FbdevDamageRect damage{};
+    assert(!fbdev_take_present_damage(nullptr));
+    assert(fbdev_take_present_damage(&damage));
+    assert(damage.x1 == 2 && damage.y1 == 1 && damage.x2 == 7 && damage.y2 == 5);
+    assert(!fbdev_take_present_damage(&damage));
     const auto old_gop = gop;
     assert(fbdev_set_present_target(&native));
     auto bad = native; bad.pixels_per_scan_line++;
@@ -68,10 +76,22 @@ int main()
     fbdev_present_region(0, 0, ~0U, ~0U);
     expect(1, 0, 0, width, height);
     assert(mirror == expected && gop == old_gop);
+    assert(fbdev_take_present_damage(&damage));
+    assert(damage.x1 == 0 && damage.y1 == 0 && damage.x2 == width && damage.y2 == height);
     // Kernel damage still comes from page zero while a fullscreen page is active.
     fbdev_present_kernel_region(4, 3, 16, 9);
     expect(0, 4, 3, 16, 9);
     assert(mirror == expected && gop == old_gop);
+    assert(fbdev_take_present_damage(&damage));
+    assert(damage.x1 == 4 && damage.y1 == 3 && damage.x2 == 16 && damage.y2 == 9);
+    // Separate old/new pointer regions must remain one union until consumed.
+    fbdev_present_kernel_region(1, 1, 4, 3);
+    fbdev_present_kernel_region(11, 6, 17, 10);
+    expect(0, 1, 1, 4, 3);
+    expect(0, 11, 6, 17, 10);
+    assert(mirror == expected && fbdev_take_present_damage(&damage));
+    assert(damage.x1 == 1 && damage.y1 == 1 && damage.x2 == 17 && damage.y2 == 10);
+    assert(!fbdev_take_present_damage(&damage));
     // Subpixel byte damage rounds to complete pixels, clips hidden pitch bytes
     // and correctly spans multiple rows, including the first/last partial row.
     const size_t begin = 2 * pitch + 5, length = 4 * pitch + 81;

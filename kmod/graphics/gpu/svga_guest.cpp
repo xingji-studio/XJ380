@@ -207,14 +207,24 @@ G2DStatus SvgaGuest::create(const G2DSurfaceDesc &desc, SvgaGuestSurface **resul
 
 G2DStatus SvgaGuest::upload(SvgaGuestSurface *surface, const G2DSurfaceView &source)
 {
+    if (!surface) return G2D_INVALID;
+    const G2DRect full{0, 0, surface->desc.width, surface->desc.height};
+    return upload_region(surface, source, full);
+}
+
+G2DStatus SvgaGuest::upload_region(SvgaGuestSurface *surface, const G2DSurfaceView &source, const G2DRect &region)
+{
     if (!healthy()) return G2D_DEVICE_LOST;
     if (!surface || !source.pixels || !valid_layout(source.desc) || !(source.access & G2D_ACCESS_READ) ||
         source.desc.width != surface->desc.width || source.desc.height != surface->desc.height ||
-        source.bytes < source.desc.stride_bytes * (source.desc.height - 1) + uint64_t(source.desc.width) * 4)
+        source.bytes < source.desc.stride_bytes * (source.desc.height - 1) + uint64_t(source.desc.width) * 4 ||
+        region.x < 0 || region.y < 0 || !region.width || !region.height ||
+        uint64_t(region.x) + region.width > surface->desc.width ||
+        uint64_t(region.y) + region.height > surface->desc.height)
         return G2D_INVALID;
     auto *dst = static_cast<uint8_t *>(surface->mob->memory.data.data);
-    for (uint32_t y = 0; y < source.desc.height; ++y)
-        for (uint32_t x = 0; x < source.desc.width; ++x)
+    for (uint32_t y = uint32_t(region.y); y < uint32_t(region.y) + region.height; ++y)
+        for (uint32_t x = uint32_t(region.x); x < uint32_t(region.x) + region.width; ++x)
         {
             const auto *pixel =
                 static_cast<const uint8_t *>(source.pixels) + uint64_t(y) * source.desc.stride_bytes + x * 4;
@@ -225,8 +235,16 @@ G2DStatus SvgaGuest::upload(SvgaGuestSurface *surface, const G2DSurfaceView &sou
             dst[off + 3]       = pixel[3];
         }
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    const uint32_t command[]{1102, 4, surface->id};
-    return execute(command, 3);
+    if (region.x == 0 && region.y == 0 && region.width == surface->desc.width &&
+        region.height == surface->desc.height)
+    {
+        const uint32_t command[]{1102, 4, surface->id};
+        return execute(command, 3);
+    }
+    // UpdateGBImage carries a GB image ID followed by a half-open SVGA3dBox.
+    const uint32_t command[]{1101, 36, surface->id, 0, 0, uint32_t(region.x), uint32_t(region.y), 0,
+                             region.width, region.height, 1};
+    return execute(command, sizeof(command) / 4);
 }
 
 G2DStatus SvgaGuest::download(SvgaGuestSurface *surface, const G2DRect &rect, G2DSurfaceView &target)
@@ -299,10 +317,15 @@ G2DStatus SvgaGuest::copy(SvgaGuestSurface &dst, uint32_t x, uint32_t y, SvgaGue
     return execute(words, 15, true);
 }
 
-G2DStatus SvgaGuest::present(SvgaGuestSurface &surface)
+G2DStatus SvgaGuest::present(SvgaGuestSurface &surface, const G2DRect *damage)
 {
     if (!healthy()) return G2D_DEVICE_LOST;
     if (surface.desc.width != device_->width() || surface.desc.height != device_->height()) return G2D_UNSUPPORTED;
+    const G2DRect full{0, 0, surface.desc.width, surface.desc.height};
+    const G2DRect rect = damage ? *damage : full;
+    if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height ||
+        uint64_t(rect.x) + rect.width > surface.desc.width || uint64_t(rect.y) + rect.height > surface.desc.height)
+        return G2D_INVALID;
     G2DStatus status = G2D_OK;
     if (!screen_)
     {
@@ -310,7 +333,8 @@ G2DStatus SvgaGuest::present(SvgaGuestSurface &surface)
         screen_ = true;
         status  = execute(define, sizeof(define) / 4);
     }
-    const uint32_t command[]{1126, 16, 0, surface.id, 0, 0, 1127, 20, 0, 0, 0, surface.desc.width, surface.desc.height};
+    const uint32_t command[]{1126, 16, 0, surface.id, 0, 0, 1127, 20, 0, uint32_t(rect.x), uint32_t(rect.y),
+                             rect.width, rect.height};
     if (status == G2D_OK) status = execute(command, sizeof(command) / 4);
     if (status == G2D_OK) front_ = &surface;
     return status;

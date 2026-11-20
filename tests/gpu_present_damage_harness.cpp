@@ -1,0 +1,516 @@
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include <fbdev.h>
+#include <graphics/accel2d_display.h>
+#include <graphics/gpu_runtime.h>
+#include <graphics/perf.h>
+
+#include "internal.h"
+
+enum class Output
+{
+    None,
+    Accelerated,
+    Recovering,
+    VirtioCpu,
+    VirtioRestarting,
+    VmwareCpu,
+    VmwareRestarting,
+    FirmwareCpu,
+    Lost
+};
+
+struct G2DFence
+{
+    G2DSurface *surface{};
+    G2DStatus   status{G2D_PENDING};
+};
+
+struct CpuOutput
+{
+    G2DStatus upload(void *, const G2DSurfaceView &)
+    {
+        assert(false);
+        return G2D_INVALID;
+    }
+    G2DStatus present(void *)
+    {
+        assert(false);
+        return G2D_INVALID;
+    }
+    G2DStatus present_cpu(const G2DSurfaceView &, const G2DRect *)
+    {
+        assert(false);
+        return G2D_INVALID;
+    }
+};
+
+struct TestDisplayState
+{
+    const FrameBufferConfig *firmware{};
+    FrameBufferConfig        mirror{};
+    struct
+    {
+        uint16_t vendor{};
+    } pci;
+    CpuOutput               virtio_cpu, vmware_cpu;
+    void                   *cpu_scanout{};
+    G2DSurface             *surface{};
+    G2DFence               *pending{};
+    GraphicsPerfStamp        pending_performance{};
+    GraphicsGpuPresentStats present_stats{};
+    Output                  output{Output::Accelerated};
+    uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
+    uint32_t                restart_attempts{};
+    bool selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
+};
+
+static TestDisplayState     state;
+static G2DFence             completion;
+static uint64_t             now_ns, framebuffer_version, overlay_version;
+static FbdevDamageRect      accumulated_damage;
+static bool                 damage_pending, worker = true;
+static unsigned             takes, submissions, recoveries;
+static G2DStatus            next_submit = G2D_OK;
+static std::vector<uint8_t> last_frame;
+static uint64_t             last_stride;
+static void (*after_take)();
+
+uint64_t gpu_now_ns()
+{
+    return now_ns++;
+}
+bool graphics_gpu_is_worker()
+{
+    return worker;
+}
+void graphics_gpu_initialize(const FrameBufferConfig &)
+{
+    assert(false);
+}
+uint64_t fbdev_present_generation()
+{
+    return framebuffer_version;
+}
+uint64_t serial_overlay_present_generation()
+{
+    return overlay_version;
+}
+uint64_t g2d_driver_capabilities()
+{
+    return G2D_CAP_BLIT;
+}
+
+bool fbdev_take_present_damage(FbdevDamageRect *damage)
+{
+    ++takes;
+    if (!damage_pending) return false;
+    *damage        = accumulated_damage;
+    damage_pending = false;
+    if (after_take)
+    {
+        auto callback = after_take;
+        after_take    = nullptr;
+        callback();
+    }
+    return true;
+}
+
+G2DStatus g2d_submit_present(G2DSurface *surface, G2DFence *const *, uint32_t, G2DFence **result)
+{
+    ++submissions;
+    *result = nullptr;
+    if (next_submit != G2D_OK)
+    {
+        G2DStatus status = next_submit;
+        next_submit      = G2D_OK;
+        return status;
+    }
+    assert(!completion.surface);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_READ, &map) == G2D_OK);
+    const auto *pixels = static_cast<const uint8_t *>(map.view.pixels);
+    last_frame.assign(pixels, pixels + map.view.bytes);
+    last_stride = map.view.desc.stride_bytes;
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    assert(g2d_surface_reserve(surface));
+    g2d_surface_retain(surface);
+    completion = {surface, G2D_PENDING};
+    *result    = &completion;
+    return G2D_OK;
+}
+
+G2DStatus g2d_fence_poll(G2DFence *fence)
+{
+    return fence->status;
+}
+void g2d_fence_release(G2DFence *fence)
+{
+    assert(fence == &completion && fence->surface);
+    g2d_surface_unreserve(fence->surface);
+    g2d_surface_release(fence->surface);
+    *fence = {};
+}
+
+template <class... Args>
+void write_serial_fmt(const char *, Args...)
+{
+}
+static void begin_recovery()
+{
+    ++recoveries;
+    state.output = Output::Recovering;
+}
+[[maybe_unused]] static void restart_acceleration(uint64_t)
+{
+    assert(false);
+}
+
+// Only the display transport, time and damage publisher are adapters. The
+// extracted worker/helper and linked Surface/CPU copies are production code.
+#include "gpu_present_production.inc"
+
+static void step()
+{
+    now_ns += 20000000;
+    graphics_gpu_service();
+}
+
+struct Fixture
+{
+    static constexpr uint32_t width = 1280, height = 768, pitch = (width + 5) * 4;
+    std::vector<uint8_t>      mirror   = std::vector<uint8_t>(pitch * height, 0xa5);
+    std::vector<uint8_t>      expected = std::vector<uint8_t>(width * height * 4);
+
+    Fixture(uint32_t format, uint16_t vendor = 0x15ad)
+    {
+        assert(!state.surface && !completion.surface);
+        state               = {};
+        now_ns              = 1000000000;
+        framebuffer_version = overlay_version = 1;
+        accumulated_damage                    = {};
+        damage_pending                        = false;
+        takes = submissions = recoveries = 0;
+        next_submit                      = G2D_OK;
+        worker                           = true;
+        after_take                       = nullptr;
+        last_frame.clear();
+        state.pci.vendor = vendor;
+        state.mirror     = {mirror.data(), pitch / 4, width, height,
+                        format == G2D_RGBA8888 ? PixelFormat::kRGBR : PixelFormat::kBGRR};
+        const G2DSurfaceDesc desc{width, height, (width + 3) * 4, format, G2D_ALPHA_STRAIGHT};
+        assert(g2d_surface_create(&desc, &state.surface) == G2D_OK);
+        G2DSurfaceMap map{};
+        assert(g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+        std::memset(map.view.pixels, 0xee, map.view.bytes);
+        const G2DRect empty{};
+        assert(g2d_cpu_end(&map, &empty) == G2D_OK);
+        paint({0, 0, width, height}, 3);
+        expect({0, 0, width, height});
+    }
+
+    ~Fixture()
+    {
+        if (state.pending)
+        {
+            g2d_fence_release(state.pending);
+            state.pending = nullptr;
+        }
+        g2d_surface_release(state.surface);
+        state.surface = nullptr;
+    }
+
+    void paint(FbdevDamageRect rect, uint8_t seed)
+    {
+        for (uint32_t y = rect.y1; y < rect.y2; ++y)
+            for (uint32_t x = rect.x1; x < rect.x2; ++x)
+                for (uint32_t channel = 0; channel < 4; ++channel)
+                    mirror[y * pitch + x * 4 + channel] = uint8_t(seed + x * 17 + y * 31 + channel * 53);
+    }
+
+    void publish(FbdevDamageRect rect)
+    {
+        if (damage_pending)
+        {
+            if (rect.x1 < accumulated_damage.x1) accumulated_damage.x1 = rect.x1;
+            if (rect.y1 < accumulated_damage.y1) accumulated_damage.y1 = rect.y1;
+            if (rect.x2 > accumulated_damage.x2) accumulated_damage.x2 = rect.x2;
+            if (rect.y2 > accumulated_damage.y2) accumulated_damage.y2 = rect.y2;
+        }
+        else
+            accumulated_damage = rect;
+        damage_pending = true;
+        ++framebuffer_version;
+    }
+
+    void expect(FbdevDamageRect rect)
+    {
+        for (uint32_t y = rect.y1; y < rect.y2; ++y)
+            for (uint32_t x = rect.x1; x < rect.x2; ++x)
+                for (uint32_t channel = 0; channel < 4; ++channel)
+                    expected[(y * width + x) * 4 + channel] = mirror[y * pitch + x * 4 + channel];
+    }
+
+    void check_frame()
+    {
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            assert(std::memcmp(last_frame.data() + y * last_stride, expected.data() + y * width * 4, width * 4) == 0);
+            for (uint32_t x = width * 4; x < last_stride; ++x)
+                assert(last_frame[y * last_stride + x] == 0xee);
+            for (uint32_t x = width * 4; x < pitch; ++x)
+                assert(mirror[y * pitch + x] == 0xa5);
+        }
+    }
+
+    void finish()
+    {
+        assert(state.pending);
+        completion.status = G2D_OK;
+        step();
+    }
+
+    void first()
+    {
+        step();
+        assert(state.pending && state.present_stats.full_copies == 1);
+        check_frame();
+        finish();
+        assert(!state.pending && state.frames == 1);
+    }
+};
+
+static void test_pixels_and_counters(uint32_t format)
+{
+    Fixture fixture(format);
+    fixture.first();
+    const FbdevDamageRect first{7, 8, 31, 29}, second{66, 44, 81, 59};
+    const uint64_t        initial_bytes = state.present_stats.copied_bytes;
+    fixture.paint(first, 79);
+    fixture.paint(second, 117); // Filled but not published until after this frame.
+    fixture.publish(first);
+    fixture.expect(first);
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.partial_copies == 1);
+    assert(state.present_stats.copied_bytes - initial_bytes == uint64_t(31 - 7) * (29 - 8) * 4);
+    std::printf("GPU mirror bytes: format=%u full=%llu partial=%llu\n", format,
+                static_cast<unsigned long long>(initial_bytes),
+                static_cast<unsigned long long>(state.present_stats.copied_bytes - initial_bytes));
+    fixture.finish();
+    fixture.publish(second);
+    fixture.expect(second);
+    step();
+    fixture.check_frame();
+    fixture.finish();
+    const unsigned old_takes = takes, old_submissions = submissions;
+    step();
+    assert(takes == old_takes && submissions == old_submissions); // Idle stays idle.
+    GraphicsGpuPresentStats snapshot{};
+    assert(graphics_gpu_present_stats(&snapshot) && !graphics_gpu_present_stats(nullptr));
+    assert(snapshot.full_copies == 1 && snapshot.partial_copies == 2 && snapshot.queued_presents == 3);
+    assert(snapshot.copied_bytes == state.present_stats.copied_bytes && snapshot.copy_time_ns > 0);
+    assert(!snapshot.copy_failures && !snapshot.map_failures && !snapshot.present_failures);
+}
+
+static void test_pending_and_map_busy()
+{
+    Fixture fixture(G2D_RGBA8888);
+    worker = false;
+    step();
+    assert(!takes && !submissions);
+    worker = true;
+    step();
+    const FbdevDamageRect rect{3, 4, 19, 20};
+    fixture.paint(rect, 28);
+    fixture.publish(rect);
+    fixture.expect(rect);
+    const unsigned old_takes = takes;
+    step();
+    assert(takes == old_takes && damage_pending && submissions == 1);
+    G2DSurfaceMap busy{};
+    assert(g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &busy) == G2D_BUSY);
+    fixture.finish(); // Completes the first frame and queues the accumulated damage.
+    fixture.check_frame();
+    fixture.finish();
+    assert(g2d_cpu_begin(state.surface, G2D_ACCESS_READ, &busy) == G2D_OK);
+    fixture.paint(rect, 41);
+    fixture.publish(rect);
+    fixture.expect(rect);
+    const unsigned before     = takes;
+    const uint64_t generation = state.framebuffer_generation;
+    step();
+    assert(takes == before && damage_pending && !state.pending);
+    assert(state.framebuffer_generation == generation && state.present_stats.map_failures == 1);
+    assert(g2d_cpu_end(&busy, nullptr) == G2D_OK);
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.partial_copies == 2);
+}
+
+static void test_failures_force_complete_retry()
+{
+    Fixture fixture(G2D_BGRA8888);
+    fixture.first();
+    const FbdevDamageRect first{8, 9, 20, 21}, second{70, 50, 82, 62};
+    fixture.paint(first, 91);
+    fixture.publish(first);
+    const uint64_t acknowledged = state.framebuffer_generation;
+    next_submit                 = G2D_BUSY;
+    step();
+    assert(!state.pending && !damage_pending && !state.accelerated_copy_valid);
+    assert(state.framebuffer_generation == acknowledged && state.present_stats.present_failures == 1);
+    fixture.paint(second, 153);
+    fixture.publish(second);
+    fixture.expect({0, 0, Fixture::width, Fixture::height});
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.full_copies == 2);
+    fixture.finish();
+
+    fixture.paint(first, 56);
+    fixture.publish(first);
+    auto invalid   = mirror_view();
+    invalid.access = 0;
+    assert(present_accelerated(invalid, false) == G2D_INVALID);
+    assert(!state.accelerated_copy_valid && state.present_stats.copy_failures == 1);
+    fixture.paint(second, 67);
+    fixture.publish(second);
+    fixture.expect({0, 0, Fixture::width, Fixture::height});
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.full_copies == 3);
+    completion.status = G2D_DEVICE_LOST;
+    step();
+    assert(recoveries == 1 && state.output == Output::Recovering && !state.accelerated_copy_valid);
+    assert(state.present_stats.present_failures == 2);
+    state.output = Output::Accelerated; // Simulate renderer re-admission; the copy must still be complete.
+    state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+    fixture.paint(second, 193);
+    fixture.publish(second);
+    fixture.expect({0, 0, Fixture::width, Fixture::height});
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.full_copies == 4);
+}
+
+static void test_overlay_missing_invalid_and_other_backends()
+{
+    for (const FbdevDamageRect rect : std::array<FbdevDamageRect, 4>{
+             {{}, {9, 9, 8, 20}, {0, 0, Fixture::width + 1, Fixture::height}, {3, 5, 22, Fixture::height + 1}}
+    })
+    {
+        Fixture fixture(G2D_RGBA8888);
+        fixture.first();
+        fixture.paint({4, 4, 20, 20}, 35);
+        fixture.publish(rect);
+        fixture.expect({0, 0, Fixture::width, Fixture::height});
+        step();
+        fixture.check_frame();
+        assert(state.present_stats.full_copies == 2 && state.present_stats.damage_fallbacks == 1);
+    }
+    {
+        Fixture fixture(G2D_BGRA8888);
+        fixture.first();
+        fixture.paint({7, 7, 25, 25}, 92);
+        ++framebuffer_version; // A producer without a damage record must be conservative.
+        fixture.expect({0, 0, Fixture::width, Fixture::height});
+        step();
+        fixture.check_frame();
+        assert(state.present_stats.damage_fallbacks == 1);
+        fixture.finish();
+        fixture.paint({2, 2, 30, 30}, 131);
+        fixture.publish({2, 2, 30, 30});
+        ++overlay_version;
+        fixture.expect({0, 0, Fixture::width, Fixture::height});
+        step();
+        fixture.check_frame();
+        assert(state.present_stats.full_copies == 3 && !state.present_stats.partial_copies);
+        fixture.finish();
+        const uint64_t generation = framebuffer_version;
+        fixture.paint({900, 600, 1000, 650}, 207);
+        ++overlay_version; // Serial output can change the mirror without any fbdev damage.
+        fixture.expect({0, 0, Fixture::width, Fixture::height});
+        step();
+        fixture.check_frame();
+        assert(framebuffer_version == generation && state.present_stats.full_copies == 4);
+    }
+    for (uint16_t vendor : {uint16_t(0x1af4), uint16_t(0x8086)})
+    {
+        Fixture fixture(G2D_RGBA8888, vendor);
+        fixture.first();
+        fixture.paint({2, 3, 20, 30}, 194);
+        fixture.publish({2, 3, 20, 30});
+        fixture.expect({0, 0, Fixture::width, Fixture::height});
+        const unsigned before = takes;
+        step();
+        fixture.check_frame();
+        assert(takes == before && damage_pending && state.present_stats.full_copies == 2);
+    }
+}
+
+static Fixture *racing_fixture;
+static void     publish_during_take()
+{
+    const FbdevDamageRect rect{61, 41, 73, 53};
+    racing_fixture->paint(rect, 239);
+    racing_fixture->publish(rect);
+}
+
+static void test_publication_during_snapshot()
+{
+    Fixture fixture(G2D_RGBA8888);
+    fixture.first();
+    const FbdevDamageRect rect{3, 5, 14, 18};
+    fixture.paint(rect, 63);
+    fixture.publish(rect);
+    fixture.expect(rect);
+    racing_fixture            = &fixture;
+    after_take                = publish_during_take;
+    const uint64_t generation = framebuffer_version;
+    step();
+    fixture.check_frame();
+    assert(state.framebuffer_generation == generation && framebuffer_version == generation + 1 && damage_pending);
+    fixture.expect({61, 41, 73, 53});
+    fixture.finish();
+    fixture.check_frame();
+    assert(state.present_stats.partial_copies == 2 && !damage_pending);
+}
+
+static void test_small_compose_policy()
+{
+    Fixture fixture(G2D_RGBA8888);
+    assert(!graphics_gpu_prefer_cpu_compose(0));
+    assert(graphics_gpu_prefer_cpu_compose(1));
+    assert(graphics_gpu_prefer_cpu_compose(16384));
+    assert(!graphics_gpu_prefer_cpu_compose(16385));
+    worker = false;
+    assert(!graphics_gpu_prefer_cpu_compose(1024));
+    worker = true;
+    state.output = Output::VmwareCpu;
+    assert(!graphics_gpu_prefer_cpu_compose(1024));
+    state.output = Output::Accelerated;
+    for (uint16_t vendor : {uint16_t(0x1af4), uint16_t(0x8086)})
+    {
+        state.pci.vendor = vendor;
+        assert(!graphics_gpu_prefer_cpu_compose(1024));
+    }
+}
+
+int main()
+{
+    test_pixels_and_counters(G2D_RGBA8888);
+    test_pixels_and_counters(G2D_BGRA8888);
+    test_pending_and_map_busy();
+    test_failures_force_complete_retry();
+    test_overlay_missing_invalid_and_other_backends();
+    test_publication_during_snapshot();
+    test_small_compose_policy();
+    std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "
+              "recovery and concurrent publication PASS");
+}

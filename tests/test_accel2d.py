@@ -29,7 +29,8 @@ class Accel2DTests(unittest.TestCase):
             subprocess.run([
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                "-idirafter", str(ROOT / "include"), str(ROOT / "tests/accel2d_harness.cpp"),
+                "-I", str(ROOT / "kernel/graphics2d"), "-idirafter", str(ROOT / "include"),
+                str(ROOT / "tests/accel2d_harness.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in ("surface.cpp", "cpu.cpp")),
                 "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", str(binary),
             ], check=True)
@@ -45,7 +46,8 @@ class Accel2DTests(unittest.TestCase):
             subprocess.run([
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                "-idirafter", str(ROOT / "include"), str(ROOT / "tests/accel2d_queue_harness.cpp"),
+                "-I", str(ROOT / "kernel/graphics2d"), "-idirafter", str(ROOT / "include"),
+                str(ROOT / "tests/accel2d_queue_harness.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
                 "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", str(binary),

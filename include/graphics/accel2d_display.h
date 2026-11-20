@@ -11,6 +11,11 @@ typedef struct G2DDisplayOps
 {
     uint32_t abi_version, struct_size;
     G2DStatus (*present)(void *context, void *source, const G2DSurfaceDesc *desc);
+    // Optional size-versioned extension. damage is a half-open union since the last
+    // successfully presented content version, or the full Surface after a source switch
+    // or when history is unavailable.
+    G2DStatus (*present_damage)(void *context, void *source, const G2DSurfaceDesc *desc,
+                                const G2DRect *damage);
 } G2DDisplayOps;
 
 #ifdef __cplusplus

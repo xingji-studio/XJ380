@@ -128,6 +128,7 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         return G2D_UNSUPPORTED;
     width_  = width;
     height_ = height;
+    cpu_shadow_valid_ = false;
     // VRAM staging is outside the primary display and never aliases a managed CPU Surface.
     staging_offset_ = uint32_t((uint64_t(framebuffer_offset_) + uint64_t(pitch_) * height + 4095) & ~4095ULL);
     staging_bytes_  = staging_offset_ <= vram_bytes_ ? vram_bytes_ - staging_offset_ : 0;
@@ -395,24 +396,114 @@ G2DStatus VmwareSvga::present(SvgaSurface *surface)
     return execute(command, sizeof(command) / 4);
 }
 
-G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source)
+G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *damage)
 {
     if (!healthy_) return G2D_DEVICE_LOST;
     if (!source.pixels || !layout(source.desc) || !(source.access & G2D_ACCESS_READ) || source.desc.width != width_ ||
         source.desc.height != height_ ||
         source.bytes < source.desc.stride_bytes * (height_ - 1) + uint64_t(width_) * 4 || pending_fence_)
         return G2D_INVALID;
-    for (uint32_t y = 0; y < height_; ++y)
+    const uint64_t shadow_bytes = uint64_t(width_) * height_ * sizeof(uint32_t);
+    if (!cpu_shadow_ || cpu_shadow_bytes_ != shadow_bytes)
     {
-        auto *dst = reinterpret_cast<volatile uint32_t *>(vram_ + framebuffer_offset_ + uint64_t(y) * pitch_);
-        for (uint32_t x = 0; x < width_; ++x)
-            dst[x] = bgra(static_cast<const uint8_t *>(source.pixels) + uint64_t(y) * source.desc.stride_bytes + x * 4,
-                          source.desc.format) |
-                     0xff000000U;
+        auto *shadow = static_cast<uint32_t *>(malloc((__SIZE_TYPE__)shadow_bytes));
+        if (!shadow) return G2D_NO_MEMORY;
+        // The old shadow remains intentionally unreclaimed: a stopped display
+        // owner may still be observed by a late caller during recovery.
+        cpu_shadow_       = shadow;
+        cpu_shadow_bytes_ = shadow_bytes;
+        cpu_shadow_valid_ = false;
     }
+
+    uint32_t scan_x1 = 0, scan_y1 = 0, scan_x2 = width_, scan_y2 = height_;
+    if (cpu_shadow_valid_ && damage != nullptr)
+    {
+        if (damage->x < 0 || damage->y < 0 || damage->width == 0 || damage->height == 0 ||
+            uint64_t(damage->x) + damage->width > width_ || uint64_t(damage->y) + damage->height > height_)
+            return G2D_INVALID;
+        scan_x1 = uint32_t(damage->x);
+        scan_y1 = uint32_t(damage->y);
+        scan_x2 = scan_x1 + damage->width;
+        scan_y2 = scan_y1 + damage->height;
+    }
+
+    struct DirtyRect
+    {
+        uint32_t x1, y1, x2, y2;
+    };
+    constexpr uint32_t kMaxDirtyRects = 64;
+    DirtyRect           dirty[kMaxDirtyRects]{};
+    uint32_t            dirty_count = 0;
+    bool                dirty_overflow = false;
+    const auto         *pixels = static_cast<const uint8_t *>(source.pixels);
+    for (uint32_t y = scan_y1; y < scan_y2; ++y)
+    {
+        const auto *src = pixels + uint64_t(y) * source.desc.stride_bytes;
+        auto       *old = cpu_shadow_ + uint64_t(y) * width_;
+        uint32_t    x1 = scan_x2, x2 = scan_x1;
+        for (uint32_t x = scan_x1; x < scan_x2; ++x)
+        {
+            const uint32_t value =
+                bgra(src + uint64_t(x) * 4, source.desc.format) | 0xff000000U;
+            if (!cpu_shadow_valid_ || old[x] != value)
+            {
+                if (x1 == scan_x2) x1 = x;
+                x2 = x + 1;
+            }
+        }
+        if (x1 == scan_x2) continue;
+
+        auto *dst = reinterpret_cast<volatile uint32_t *>(vram_ + framebuffer_offset_ + uint64_t(y) * pitch_);
+        for (uint32_t x = x1; x < x2; ++x)
+        {
+            const uint32_t value =
+                bgra(src + uint64_t(x) * 4, source.desc.format) | 0xff000000U;
+            old[x] = value;
+            dst[x] = value;
+        }
+
+        if (dirty_count && dirty[dirty_count - 1].y2 == y && x1 <= dirty[dirty_count - 1].x2 &&
+            x2 >= dirty[dirty_count - 1].x1)
+        {
+            auto &rect = dirty[dirty_count - 1];
+            if (x1 < rect.x1) rect.x1 = x1;
+            if (x2 > rect.x2) rect.x2 = x2;
+            rect.y2 = y + 1;
+        }
+        else if (dirty_count < kMaxDirtyRects)
+            dirty[dirty_count++] = {x1, y, x2, y + 1};
+        else
+            dirty_overflow = true;
+    }
+    cpu_shadow_valid_ = true;
+    if (!dirty_count && !dirty_overflow) return G2D_OK;
+
     __asm__ volatile("sfence" ::: "memory");
-    const uint32_t command[] = {1, 0, 0, width_, height_};
-    return execute(command, 5);
+    uint32_t commands[kMaxDirtyRects * 5];
+    uint32_t count = 0;
+    if (dirty_overflow)
+    {
+        commands[count++] = 1;
+        commands[count++] = 0;
+        commands[count++] = 0;
+        commands[count++] = width_;
+        commands[count++] = height_;
+    }
+    else
+    {
+        for (uint32_t i = 0; i < dirty_count; ++i)
+        {
+            const auto &rect = dirty[i];
+            commands[count++] = 1;
+            commands[count++] = rect.x1;
+            commands[count++] = rect.y1;
+            commands[count++] = rect.x2 - rect.x1;
+            commands[count++] = rect.y2 - rect.y1;
+        }
+    }
+    const G2DStatus status = execute(commands, count);
+    if (status != G2D_OK) cpu_shadow_valid_ = false;
+    return status;
 }
 
 G2DStatus VmwareSvga::copy_primary(const G2DRect &source, uint32_t x, uint32_t y)
@@ -486,6 +577,7 @@ G2DStatus VmwareSvga::stop()
     write(1, 0);
     if (read(20) || (read(1) & 1)) return G2D_DEVICE_LOST;
     healthy_ = three_dimensional_ = started_ = false;
+    cpu_shadow_valid_ = false;
     fifo_.reset();
     return G2D_OK;
 }

@@ -33,6 +33,7 @@ struct DisplayState
     gpu::SkylakeBackend      skylake;
     gpu::VirtioGpu           virtio_cpu;
     gpu::VmwareSvga          vmware_cpu;
+    GraphicsGpuPresentStats   present_stats{};
     gpu::VirtioResource     *cpu_scanout{};
     G2DSurface              *surface{};
     G2DFence                *pending{};
@@ -40,7 +41,7 @@ struct DisplayState
     void                    *renderer{};
     Output                   output{Output::None};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
-    bool                     registered{}, selected{}, announced{};
+    bool                     registered{}, selected{}, announced{}, cpu_visible{}, accelerated_copy_valid{};
 };
 // Every callback, native handle, mirror and Surface is boot-lived. Neither an
 // application exit nor an observation timeout may reclaim accepted GPU work.
@@ -101,6 +102,7 @@ G2DStatus start_cpu_output()
         if (result == G2D_OK) state.output = Output::VmwareCpu;
     }
     if (result != G2D_OK) state.output = Output::Lost;
+    state.cpu_visible = false;
     write_serial_fmt("gpu desktop: CPU display recovery status=%d\n", int(result));
     return result;
 }
@@ -108,6 +110,7 @@ G2DStatus start_cpu_output()
 void begin_recovery()
 {
     state.output = Output::Recovering;
+    state.accelerated_copy_valid = false;
     if (state.registered)
     {
         const G2DStatus result = g2d_unregister_driver(state.renderer);
@@ -117,7 +120,100 @@ void begin_recovery()
     start_cpu_output();
     state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
 }
+
+G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
+{
+    G2DSurfaceMap map{};
+    G2DStatus     result = g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map);
+    if (result != G2D_OK)
+    {
+        __atomic_add_fetch(&state.present_stats.map_failures, 1ULL, __ATOMIC_RELAXED);
+        return result; // Do not consume damage before the Surface lease succeeds.
+    }
+
+    const bool copy_valid        = state.accelerated_copy_valid;
+    state.accelerated_copy_valid = false;
+    G2DRect area{0, 0, input.desc.width, input.desc.height};
+    if (state.pci.vendor == 0x15ad)
+    {
+        // Keep the CPU authority complete, including pixels outside this update.
+        // A failed copy/publication/queue admission forces the next copy full,
+        // so consuming this union cannot strand a previously modified region.
+        FbdevDamageRect damage{};
+        const bool      have_damage = fbdev_take_present_damage(&damage);
+        if (copy_valid && !overlay_changed)
+        {
+            if (have_damage && damage.x1 < damage.x2 && damage.y1 < damage.y2 && damage.x2 <= input.desc.width &&
+                damage.y2 <= input.desc.height)
+                area = {int32_t(damage.x1), int32_t(damage.y1), damage.x2 - damage.x1, damage.y2 - damage.y1};
+            else
+                __atomic_add_fetch(&state.present_stats.damage_fallbacks, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    const uint64_t started = gpu_now_ns();
+    GraphicsPerfScope copy_performance(GFXPERF_MIRROR);
+    result                 = g2d_blit(&map.view, area.x, area.y, &input, &area, G2D_COPY_RGBA, 0);
+    copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(area.width) * area.height * 4 : 0);
+    __atomic_add_fetch(&state.present_stats.copy_time_ns, gpu_now_ns() - started, __ATOMIC_RELAXED);
+    if (result == G2D_OK)
+    {
+        const bool full =
+            area.x == 0 && area.y == 0 && area.width == input.desc.width && area.height == input.desc.height;
+        if (full)
+            __atomic_add_fetch(&state.present_stats.full_copies, 1ULL, __ATOMIC_RELAXED);
+        else
+            __atomic_add_fetch(&state.present_stats.partial_copies, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.present_stats.copied_bytes, uint64_t(area.width) * area.height * 4, __ATOMIC_RELAXED);
+    }
+    const G2DRect   empty{};
+    const G2DStatus ended = g2d_cpu_end(&map, result == G2D_OK ? &area : &empty);
+    if (ended != G2D_OK && map.surface) g2d_cpu_end(&map, &empty);
+    if (result == G2D_OK) result = ended;
+    if (result != G2D_OK)
+    {
+        __atomic_add_fetch(&state.present_stats.copy_failures, 1ULL, __ATOMIC_RELAXED);
+        return result;
+    }
+    // The CPU authority stays complete. Optional damage callbacks can upload
+    // and present this version's union; older backends retain full updates.
+    const auto pending_performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
+    result                         = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
+    if (result != G2D_OK)
+    {
+        graphics_perf_end(GFXPERF_PRESENT_FENCE, pending_performance, 0, false);
+        __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+        return result;
+    }
+    state.pending_performance    = pending_performance;
+    state.accelerated_copy_valid = true;
+    __atomic_add_fetch(&state.present_stats.queued_presents, 1ULL, __ATOMIC_RELAXED);
+    return G2D_OK;
+}
 } // namespace
+
+bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
+{
+    // Measured small-rectangle policy, owned by the same graphics worker as
+    // state. In particular, pointer damage need not wait for a render readback.
+    return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.pci.vendor == 0x15ad &&
+           pixels && pixels <= 16384;
+}
+
+bool graphics_gpu_present_stats(GraphicsGpuPresentStats *stats)
+{
+    if (!stats) return false;
+    stats->full_copies      = __atomic_load_n(&state.present_stats.full_copies, __ATOMIC_RELAXED);
+    stats->partial_copies   = __atomic_load_n(&state.present_stats.partial_copies, __ATOMIC_RELAXED);
+    stats->copied_bytes     = __atomic_load_n(&state.present_stats.copied_bytes, __ATOMIC_RELAXED);
+    stats->copy_time_ns     = __atomic_load_n(&state.present_stats.copy_time_ns, __ATOMIC_RELAXED);
+    stats->queued_presents  = __atomic_load_n(&state.present_stats.queued_presents, __ATOMIC_RELAXED);
+    stats->copy_failures    = __atomic_load_n(&state.present_stats.copy_failures, __ATOMIC_RELAXED);
+    stats->map_failures     = __atomic_load_n(&state.present_stats.map_failures, __ATOMIC_RELAXED);
+    stats->present_failures = __atomic_load_n(&state.present_stats.present_failures, __ATOMIC_RELAXED);
+    stats->damage_fallbacks = __atomic_load_n(&state.present_stats.damage_fallbacks, __ATOMIC_RELAXED);
+    return true;
+}
 
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
 {
@@ -243,7 +339,11 @@ void graphics_gpu_service()
         g2d_fence_release(state.pending);
         state.pending = nullptr;
         if (result != G2D_OK)
-            state.output = Output::Recovering;
+        {
+            __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+            state.accelerated_copy_valid = false;
+            state.output                 = Output::Recovering;
+        }
         else
         {
             ++state.frames;
@@ -272,29 +372,18 @@ void graphics_gpu_service()
     const G2DSurfaceView input = mirror_view();
     if (state.output == Output::Accelerated)
     {
-        G2DSurfaceMap map{};
-        G2DStatus     result = g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map);
-        if (result != G2D_OK) return;
-        const G2DRect area{0, 0, input.desc.width, input.desc.height};
-        GraphicsPerfScope copy_performance(GFXPERF_MIRROR);
-        result = g2d_blit(&map.view, 0, 0, &input, &area, G2D_COPY_RGBA, 0);
-        copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(area.width) * area.height * 4 : 0);
-        const G2DRect empty{};
-        g2d_cpu_end(&map, result == G2D_OK ? nullptr : &empty);
-        if (result == G2D_OK)
-        {
-            const auto performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
-            result = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
-            if (result == G2D_OK)
-                state.pending_performance = performance;
-            else
-                graphics_perf_end(GFXPERF_PRESENT_FENCE, performance, 0, false);
-        }
+        const G2DStatus result = present_accelerated(input, overlay_generation != state.overlay_generation);
         if (result != G2D_OK) return;
     }
     else
     {
         G2DStatus result;
+        FbdevDamageRect fb_damage{};
+        const bool     overlay_changed = overlay_generation != state.overlay_generation;
+        const bool     full_cpu_present = !state.frames || overlay_changed;
+        bool           have_fb_damage   = false;
+        if (state.output == Output::VmwareCpu || state.output == Output::FirmwareCpu)
+            have_fb_damage = fbdev_take_present_damage(&fb_damage);
         if (state.output == Output::VirtioCpu)
         {
             result = state.virtio_cpu.upload(state.cpu_scanout, input);
@@ -311,7 +400,17 @@ void graphics_gpu_service()
             __asm__ volatile("sfence" ::: "memory"); // Complete WC aperture writes before publishing this version.
         }
         else
-            result = state.vmware_cpu.present_cpu(input);
+        {
+            G2DRect damage{};
+            const G2DRect *damage_ptr = nullptr;
+            if (!full_cpu_present && framebuffer_generation != state.framebuffer_generation && have_fb_damage)
+            {
+                damage = {int32_t(fb_damage.x1), int32_t(fb_damage.y1), fb_damage.x2 - fb_damage.x1,
+                          fb_damage.y2 - fb_damage.y1};
+                damage_ptr = &damage;
+            }
+            result = state.vmware_cpu.present_cpu(input, damage_ptr);
+        }
         if (result != G2D_OK)
         {
             state.output = Output::Lost;
@@ -319,6 +418,10 @@ void graphics_gpu_service()
             return;
         }
         ++state.frames;
+        if (!state.cpu_visible)
+            write_serial_fmt("gpu desktop: CPU recovery frame visible width=%u height=%u\n",
+                             state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+        state.cpu_visible = true;
     }
     state.framebuffer_generation = framebuffer_generation;
     state.overlay_generation     = overlay_generation;

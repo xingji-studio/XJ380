@@ -33,7 +33,9 @@ G2DStatus g2d_register_driver3(const G2DDriverDesc *desc, const G2DDriverOps3 *o
     if (!desc || !ops) return G2D_INVALID;
     if (desc->abi_version != G2D_DRIVER_ABI_VERSION_3 || ops->abi_version != G2D_DRIVER_ABI_VERSION_3)
         return G2D_UNSUPPORTED;
-    if (desc->struct_size < sizeof(*desc) || ops->struct_size < sizeof(*ops) || !ops->submit_batch) return G2D_INVALID;
+    constexpr uint32_t required_size = __builtin_offsetof(G2DDriverOps3, upload_region);
+    if (desc->struct_size < sizeof(*desc) || ops->struct_size < required_size || !ops->submit_batch)
+        return G2D_INVALID;
     const G2DDriverOps &single = ops->single;
     if (single.abi_version != G2D_DRIVER_ABI_VERSION) return G2D_UNSUPPORTED;
     if (single.struct_size < sizeof(single) || !desc->name || !desc->capabilities ||
@@ -41,6 +43,13 @@ G2DStatus g2d_register_driver3(const G2DDriverDesc *desc, const G2DDriverOps3 *o
         !single.create_surface || !single.release_surface || !single.upload || !single.download || !single.submit ||
         !single.poll_fence || !single.quiesce)
         return G2D_INVALID;
+    G2DDriverOps3 compatible{};
+    compatible.abi_version  = ops->abi_version;
+    compatible.struct_size  = ops->struct_size;
+    compatible.single       = ops->single;
+    compatible.submit_batch = ops->submit_batch;
+    if (ops->struct_size >= __builtin_offsetof(G2DDriverOps3, upload_region) + sizeof(ops->upload_region))
+        compatible.upload_region = ops->upload_region;
     G2DStatus status = g2d_runtime_start();
-    return status == G2D_OK ? g2d_install_driver3(*desc, *ops, context) : status;
+    return status == G2D_OK ? g2d_install_driver3(*desc, compatible, context) : status;
 }

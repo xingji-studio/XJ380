@@ -31,7 +31,7 @@ class VmwareSvga {
     G2DStatus execute_context(const uint32_t *words, uint32_t count, uint32_t context = uint32_t(-1));
     uint32_t  device_capability(uint32_t index) const;
     G2DStatus present(SvgaSurface *surface);
-    G2DStatus present_cpu(const G2DSurfaceView &source);
+    G2DStatus present_cpu(const G2DSurfaceView &source, const G2DRect *damage = nullptr);
     G2DStatus copy_primary(const G2DRect &source, uint32_t x, uint32_t y);
     G2DStatus read_primary(const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus stop();
@@ -75,6 +75,9 @@ class VmwareSvga {
     volatile uint8_t *vram_{};
     uint32_t          capabilities_{}, width_{}, height_{}, pitch_{}, framebuffer_offset_{}, vram_bytes_{};
     uint32_t          staging_offset_{}, staging_bytes_{}, next_surface_{}, next_fence_{}, pending_fence_{};
+    uint32_t         *cpu_shadow_{};
+    uint64_t          cpu_shadow_bytes_{};
+    bool              cpu_shadow_valid_{};
     uint16_t          io_base_{};
     G2DDriverFence    pending_ticket_{};
     GpuDmaBuffer      device_commands_{}, native_commands_{};

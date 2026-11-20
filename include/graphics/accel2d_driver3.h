@@ -16,6 +16,10 @@ typedef struct G2DDriverOps3
     // ALL operations without writes or retained references. No CPU pixel pointers are passed.
     G2DStatus (*submit_batch)(void *context, const G2DDriverOperation *operations, uint32_t count,
                               G2DDriverFence ticket);
+    // Optional size-versioned extension. Upload only the half-open rectangle from a complete CPU
+    // Surface view; the driver must consume the borrow synchronously. Older ABI 3 tables omit it.
+    G2DStatus (*upload_region)(void *context, void *surface, const G2DSurfaceView *source,
+                               const G2DRect *region);
 } G2DDriverOps3;
 
 typedef struct G2DDeviceStats

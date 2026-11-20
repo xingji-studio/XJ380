@@ -2,6 +2,14 @@
 
 #include <graphics/accel2d.h>
 
+static constexpr uint32_t kG2DSurfaceDamageHistory = 16;
+
+struct G2DSurfaceDamageRecord
+{
+    uint64_t version;
+    G2DRect  rect;
+};
+
 // Keep the CPU implementation independent of scheduler/VFS/GUI headers for host differential tests.
 extern "C" void *malloc(__SIZE_TYPE__ bytes);
 extern "C" void  free(void *pointer);
@@ -18,6 +26,7 @@ struct G2DSurface
     uint32_t       access_state; // Bit 31: CPU writer; bit 30: queued ownership; low 30 bits: CPU readers.
     uint32_t       pending_jobs; // Execution metadata lock only. Queue reservations exclude all CPU leases.
     uint64_t       content_version;
+    G2DSurfaceDamageRecord damage_history[kG2DSurfaceDamageHistory];
 };
 
 static constexpr uint32_t kG2DWriteLease = 0x80000000U;
@@ -32,6 +41,9 @@ G2DRegion g2d_clip_region(const G2DOperation &operation);
 // Both are bounded metadata-only functions, called with the execution state lock held.
 bool      g2d_surface_reserve(G2DSurface *surface);
 void      g2d_surface_unreserve(G2DSurface *surface);
+void      g2d_surface_publish_damage(G2DSurface *surface, const G2DRect *rect);
+bool      g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
+                                   G2DRect *damage);
 
 // Platform boundary: host tests supply deterministic time and mutexes; production uses IRQ-saving spin locks.
 bool      g2d_platform_can_run();

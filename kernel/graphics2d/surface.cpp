@@ -129,8 +129,7 @@ G2DStatus g2d_cpu_end(G2DSurfaceMap *map, const G2DRect *dirty)
         if (dirty && (dirty->x < 0 || dirty->y < 0 || (uint64_t)dirty->x + dirty->width > surface->view.desc.width ||
                       (uint64_t)dirty->y + dirty->height > surface->view.desc.height))
             return G2D_INVALID; // Keep the lease so the caller can retry with a valid publication region.
-        if (!dirty || (dirty->width && dirty->height))
-            __atomic_add_fetch(&surface->content_version, 1ULL, __ATOMIC_RELEASE);
+        if (!dirty || (dirty->width && dirty->height)) g2d_surface_publish_damage(surface, dirty);
         __atomic_store_n(&surface->access_state, 0U, __ATOMIC_RELEASE);
     }
     else { __atomic_sub_fetch(&surface->access_state, 1U, __ATOMIC_RELEASE); }
@@ -142,6 +141,64 @@ G2DStatus g2d_cpu_end(G2DSurfaceMap *map, const G2DRect *dirty)
 uint64_t g2d_surface_content_version(const G2DSurface *surface)
 {
     return surface ? __atomic_load_n(&surface->content_version, __ATOMIC_ACQUIRE) : 0;
+}
+
+void g2d_surface_publish_damage(G2DSurface *surface, const G2DRect *rect)
+{
+    if (!surface) return;
+    const G2DSurfaceDesc &desc = surface->view.desc;
+    G2DRect               published{};
+    if (!rect)
+        published = {0, 0, desc.width, desc.height};
+    else if (!rect->width || !rect->height)
+        return;
+    else if (rect->x < 0 || rect->y < 0 || uint64_t(rect->x) + rect->width > desc.width ||
+             uint64_t(rect->y) + rect->height > desc.height)
+        published = {0, 0, desc.width, desc.height};
+    else
+        published = *rect;
+
+    // Surface writers are serialized by the CPU lease or queue reservation. Publish the record
+    // before the release-store so readers that observe the new version also observe its damage.
+    const uint64_t version = __atomic_load_n(&surface->content_version, __ATOMIC_RELAXED) + 1;
+    G2DSurfaceDamageRecord &record = surface->damage_history[version % kG2DSurfaceDamageHistory];
+    record.rect                     = published;
+    record.version                  = version;
+    __atomic_store_n(&surface->content_version, version, __ATOMIC_RELEASE);
+}
+
+bool g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
+                              G2DRect *damage)
+{
+    if (!surface || !damage) return false;
+    *damage = {};
+    const uint64_t current = __atomic_load_n(&surface->content_version, __ATOMIC_ACQUIRE);
+    if (!through_version || through_version > current || since_version > through_version) return false;
+    if (since_version == through_version) return true;
+    if (!since_version || through_version - since_version > kG2DSurfaceDamageHistory) return false;
+
+    bool have_rect = false;
+    for (uint64_t version = since_version + 1; version <= through_version; ++version)
+    {
+        const G2DSurfaceDamageRecord &record = surface->damage_history[version % kG2DSurfaceDamageHistory];
+        if (record.version != version || !record.rect.width || !record.rect.height) return false;
+        if (!have_rect)
+        {
+            *damage  = record.rect;
+            have_rect = true;
+            continue;
+        }
+        const int32_t  x1    = damage->x < record.rect.x ? damage->x : record.rect.x;
+        const int32_t  y1    = damage->y < record.rect.y ? damage->y : record.rect.y;
+        const uint64_t right = uint64_t(damage->x) + damage->width > uint64_t(record.rect.x) + record.rect.width
+                                   ? uint64_t(damage->x) + damage->width
+                                   : uint64_t(record.rect.x) + record.rect.width;
+        const uint64_t bottom = uint64_t(damage->y) + damage->height > uint64_t(record.rect.y) + record.rect.height
+                                    ? uint64_t(damage->y) + damage->height
+                                    : uint64_t(record.rect.y) + record.rect.height;
+        *damage = {x1, y1, uint32_t(right - uint64_t(x1)), uint32_t(bottom - uint64_t(y1))};
+    }
+    return have_rect;
 }
 
 G2DStatus g2d_surface_describe(const G2DSurface *surface, G2DSurfaceDesc *desc)

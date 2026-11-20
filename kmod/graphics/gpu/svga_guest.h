@@ -29,10 +29,11 @@ class SvgaGuest {
     G2DStatus create_constant_buffer(uint32_t bytes, SvgaGuestSurface **surface);
     G2DStatus release(SvgaGuestSurface *surface);
     G2DStatus upload(SvgaGuestSurface *surface, const G2DSurfaceView &view);
+    G2DStatus upload_region(SvgaGuestSurface *surface, const G2DSurfaceView &view, const G2DRect &region);
     G2DStatus download(SvgaGuestSurface *surface, const G2DRect &rect, G2DSurfaceView &view);
     G2DStatus clear(SvgaGuestSurface &surface, G2DColor color);
     G2DStatus copy(SvgaGuestSurface &dst, uint32_t x, uint32_t y, SvgaGuestSurface &src, const G2DRect &rect);
-    G2DStatus present(SvgaGuestSurface &surface);
+    G2DStatus present(SvgaGuestSurface &surface, const G2DRect *damage = nullptr);
     G2DStatus stop();
     bool      healthy() const
     {

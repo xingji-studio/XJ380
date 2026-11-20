@@ -276,7 +276,7 @@ G2DStatus VirglBackend::install()
                        G2D_CAP_FILL | G2D_CAP_BLIT | (pixels_.ready() ? G2D_CAP_COMPOSITE : 0)};
     G2DDriverOps  single{
         G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce};
-    G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch};
+    G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, nullptr};
     return g2d_register_driver3(&desc, &ops, this);
 }
 
@@ -310,7 +310,7 @@ G2DStatus VirglBackend::query(void *context, const G2DCommand *command)
 G2DStatus VirglBackend::install_display()
 {
     if (!display_pixels_.ready()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present};
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, nullptr};
     G2DStatus           status = g2d_register_display(this, &ops);
     if (status == G2D_OK) display_installed_ = true;
     return status;

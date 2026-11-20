@@ -106,7 +106,7 @@ G2DStatus VmwareBackend::install()
                              G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
     const G2DDriverOps  single{
         G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce};
-    const G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch};
+    const G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, upload_region};
     return g2d_register_driver3(&desc, &ops, this);
 }
 
@@ -157,6 +157,15 @@ G2DStatus VmwareBackend::upload(void *context, void *object, const G2DSurfaceVie
 {
     return view ? static_cast<VmwareBackend *>(context)->guest_.upload(static_cast<SvgaGuestSurface *>(object), *view)
                 : G2D_INVALID;
+}
+
+G2DStatus VmwareBackend::upload_region(void *context, void *object, const G2DSurfaceView *view,
+                                       const G2DRect *region)
+{
+    return view && region
+               ? static_cast<VmwareBackend *>(context)->guest_.upload_region(static_cast<SvgaGuestSurface *>(object),
+                                                                              *view, *region)
+               : G2D_INVALID;
 }
 
 G2DStatus VmwareBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)
@@ -296,7 +305,7 @@ G2DStatus VmwareBackend::configure_display(uint32_t width, uint32_t height)
 G2DStatus VmwareBackend::install_display()
 {
     if (!checked_ || !healthy()) return G2D_DEVICE_LOST;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present};
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
     G2DStatus           status = g2d_register_display(this, &ops);
     if (status == G2D_OK) display_installed_ = true;
     return status;
@@ -304,34 +313,73 @@ G2DStatus VmwareBackend::install_display()
 
 G2DStatus VmwareBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
 {
+    return present_damage(context, object, desc, nullptr);
+}
+
+G2DStatus VmwareBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc,
+                                        const G2DRect *requested_damage)
+{
     auto &self = *static_cast<VmwareBackend *>(context);
     if (!self.healthy()) return G2D_DEVICE_LOST;
     if (!object || !desc) return G2D_INVALID;
     if (desc->width != self.display_width() || desc->height != self.display_height()) return G2D_UNSUPPORTED;
-    auto *&back = self.scanout_[self.scanout_slot_];
-    if (!back)
+    const G2DRect full{0, 0, desc->width, desc->height};
+    G2DRect       damage = requested_damage ? *requested_damage : full;
+    if (damage.x < 0 || damage.y < 0 || !damage.width || !damage.height ||
+        uint64_t(damage.x) + damage.width > desc->width || uint64_t(damage.y) + damage.height > desc->height)
+        damage = full;
+
+    // Keep both private scanouts at the same source version. The next alternating
+    // buffer can therefore consume this frame's union without missing an older update.
+    if (!self.scanout_valid_[0] || !self.scanout_valid_[1]) damage = full;
+    for (uint32_t slot = 0; slot < 2; ++slot)
     {
-        G2DSurfaceDesc packed = *desc;
-        packed.format         = G2D_RGBA8888;
-        packed.alpha_mode     = G2D_ALPHA_OPAQUE;
-        packed.stride_bytes   = uint64_t(desc->width) * 4;
-        G2DStatus status      = self.guest_.create(packed, &back, true);
-        if (status != G2D_OK) return status;
+        auto *&scanout = self.scanout_[slot];
+        if (!scanout)
+        {
+            G2DSurfaceDesc packed = *desc;
+            packed.format         = G2D_RGBA8888;
+            packed.alpha_mode     = G2D_ALPHA_OPAQUE;
+            packed.stride_bytes   = uint64_t(desc->width) * 4;
+            G2DStatus status      = self.guest_.create(packed, &scanout, true);
+            if (status != G2D_OK) return status;
+        }
     }
     auto                    &source = *static_cast<SvgaGuestSurface *>(object);
-    const G2DRect            rect{0, 0, desc->width, desc->height};
-    const G2DDriverOperation op{
-        sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, back, &source, rect, 0, 0, {}, 0};
+    const G2DDriverOperation op{sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, self.scanout_[0], &source,
+                                damage, 0, 0, {}, 0};
+    // Both scanouts have the same format and dimensions, so their opaque copy
+    // uses identical constants. Upload once and retire both draws and unbinding
+    // with one fence rather than seven synchronous protocol round trips.
     G2DStatus status = self.pixels_.constants(0, op, 0, 0, 0, 0, true);
     if (status == G2D_OK) status = self.pixels_.upload_constants();
-    uint32_t  stream[64];
-    uint32_t *words = self.pixels_.draw(stream, 0, *back, source, source, rect);
+    uint32_t  stream[128];
+    uint32_t *words = stream;
+    for (uint32_t slot = 0; slot < 2; ++slot)
+        words = self.pixels_.draw(words, 0, *self.scanout_[slot], source, source, damage);
+    // Clear every source binding in the same ordered stream. Completion still
+    // proves the display owns its pixels before the core may evict the source.
+    const uint32_t invalid = uint32_t(-1);
+    const uint32_t unbind[]{1161, 8, invalid, invalid, 1149, 16, 0, 2, invalid,
+                            invalid, 1148, 20, 0, 2, invalid, 0, 0};
+    for (uint32_t word : unbind)
+        *words++ = word;
     if (status == G2D_OK) status = self.transport_.execute_context(stream, uint32_t(words - stream), 1);
-    // Context bindings may outlive a draw fence. The display contract permits
-    // cache eviction/release of the source as soon as this callback returns.
-    if (status == G2D_OK) status = self.pixels_.unbind();
-    if (status == G2D_OK) status = self.guest_.present(*back);
-    if (status == G2D_OK) self.scanout_slot_ ^= 1;
+    if (status != G2D_OK)
+    {
+        self.scanout_valid_[0] = self.scanout_valid_[1] = false;
+        return status;
+    }
+
+    auto *back = self.scanout_[self.scanout_slot_];
+    status     = self.guest_.present(*back, &damage);
+    if (status == G2D_OK)
+    {
+        self.scanout_valid_[0] = self.scanout_valid_[1] = true;
+        self.scanout_slot_ ^= 1;
+    }
+    else
+        self.scanout_valid_[0] = self.scanout_valid_[1] = false;
     return status;
 }
 
@@ -358,6 +406,7 @@ G2DStatus VmwareBackend::stop()
         if (status == G2D_OK) surface = nullptr;
     }
     scanout_slot_ = 0;
+    scanout_valid_[0] = scanout_valid_[1] = false;
     return status;
 }
 } // namespace gpu

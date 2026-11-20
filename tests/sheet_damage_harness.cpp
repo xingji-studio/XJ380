@@ -47,6 +47,11 @@ static uint64_t queue_clock = 1;
 static unsigned queue_sleeps;
 
 static bool graphics_gpu_is_worker() { return graphics_worker; }
+static bool small_compose_policy;
+static bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
+{
+    return small_compose_policy && pixels && pixels <= 16384;
+}
 bool g2d_platform_can_run() { return !spin_depth && !queue_locked; }
 bool g2d_platform_is_worker() { return queue_worker; }
 void g2d_state_lock() { assert(!queue_locked && !spin_depth); queue_locked = true; }
@@ -447,6 +452,164 @@ static void test_legacy_composition_pixels()
         }
 }
 
+static void test_peek_rectangles_and_pending_batches()
+{
+    constexpr uint32_t width = 64, height = 160;
+    // Stay below the queue's intentional full-screen promotion threshold.
+    constexpr uint32_t right = width - 19, bottom_edge = height - 2;
+    for (bool fragmented : {false, true})
+    {
+        std::vector<SHEET_BUFFER> background(width * height, {30, 60, 90, 255});
+        std::vector<SHEET_BUFFER> glass(width * height), foreground(width * height), peek(width * height);
+        std::vector<SHEET_BUFFER> composition(width * height, {9, 8, 7, 6}), expected = composition;
+        std::vector<uint8_t> signs(width * height, 17), expected_signs = signs;
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const size_t i = size_t(y) * width + x;
+                // The rectangular case has long repeated runs, split by an
+                // opaque occluder. The checkerboard forces multiple batches.
+                const bool marked = fragmented ? (x + y) % 2 == 0 : x >= 8 && x < 56;
+                glass[i] = {uint8_t(80 + x), uint8_t(y), 180, uint8_t(marked ? 127 : 0)};
+                foreground[i] = {17, 25, 33, uint8_t(x >= 24 && x < 40 && y >= 40 && y < 110 ? 255 : 0)};
+                peek[i] = {uint8_t(x), uint8_t(200 - y), 170,
+                            std::array<uint8_t, 3>{0, 128, 255}[(x + y) % 3]};
+            }
+        framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+        auto expected_framebuffer = framebuffer;
+        for (uint32_t y = 2; y < bottom_edge; ++y)
+            for (uint32_t x = 3; x < right; ++x)
+            {
+                const size_t i = size_t(y) * width + x;
+                auto pixel = background[i];
+                auto blend = [&](const SHEET_BUFFER &source) {
+                    pixel.r = (source.r * source.a + pixel.r * (255 - source.a)) >> 8;
+                    pixel.g = (source.g * source.a + pixel.g * (255 - source.a)) >> 8;
+                    pixel.b = (source.b * source.a + pixel.b * (255 - source.a)) >> 8;
+                };
+                if (glass[i].a) blend(glass[i]);
+                if (foreground[i].a)
+                    pixel = foreground[i];
+                else if (glass[i].a)
+                    blend(peek[i]);
+                expected[i] = expected_framebuffer[i] = pixel;
+                expected_signs[i] = 0;
+            }
+        SHEET bottom = {nullptr, background.data(), width, height, FixedSheetType, 0, 0, nullptr};
+        SHEET middle = {&bottom, glass.data(), width, height, 1, 0, 0, nullptr};
+        SHEET top = {&middle, foreground.data(), width, height, 1, 0, 0, nullptr};
+        bottom.next = &middle;
+        middle.next = &top;
+        FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+        SHEET_INFO manager{&bottom, composition.data(), width, height,
+                            {peek.data(), signs.data(), true}, &config, 2};
+        GraphicsDelayedDevice device;
+        device.install();
+        graphics_worker = true;
+        queue_worker = false;
+        presented.clear();
+        const auto sleeps_before = queue_sleeps;
+        refresh_part_sheet(&manager, 3, 2, right, bottom_edge);
+        flush_sheet_damage_queue_now(&manager);
+        // An accepted but unfinished batch retains its private frame. Repeated
+        // continuation attempts must not publish or blend any pixel twice.
+        for (unsigned i = 0; i < 20; ++i)
+        {
+            queue_worker = true;
+            g2d_service();
+            queue_worker = false;
+            flush_sheet_damage_queue_now(&manager);
+        }
+        assert(device.active && presented.empty() && g_sheet_frame.active);
+        assert(framebuffer[width + 3].r == 0xdd && queue_sleeps == sleeps_before);
+        device.complete = true;
+        for (unsigned i = 0; g_sheet_frame.active && i < 10000; ++i)
+        {
+            queue_worker = true;
+            g2d_service();
+            queue_worker = false;
+            flush_sheet_damage_queue_now(&manager);
+        }
+        assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending && presented.size() == 1);
+        for (size_t i = 0; i < expected.size(); ++i)
+            if (std::memcmp(&composition[i], &expected[i], sizeof(SHEET_BUFFER)))
+            {
+                const auto a = composition[i], b = expected[i];
+                std::fprintf(stderr, "Peek fragmented=%u pixel=(%zu,%zu) actual=%u,%u,%u,%u expected=%u,%u,%u,%u\n",
+                             fragmented, i % width, i / width, a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a);
+                assert(false);
+            }
+        assert(!std::memcmp(framebuffer.data(), expected_framebuffer.data(),
+                            framebuffer.size() * sizeof(SHEET_BUFFER)));
+        assert(signs == expected_signs && queue_sleeps == sleeps_before);
+        if (fragmented)
+            assert(device.batches > 1 && device.executed > G2D_MAX_COMMANDS);
+        else
+            assert(device.batches == 1 && device.executed < 16);
+        std::printf("Peek %s: %u commands, %u batches, exact clipped pixels and pending continuation PASS\n",
+                    fragmented ? "fragmented" : "rectangular", device.executed, device.batches);
+        queue_worker = true;
+        graphics_worker = false;
+        assert(g_managed_compositor.close() == G2D_OK);
+        device.remove();
+    }
+}
+
+static void test_cpu_and_gpu_composition_transitions()
+{
+    constexpr uint32_t width = 160, height = 160;
+    std::vector<SHEET_BUFFER> background(width * height, {30, 60, 90, 255});
+    std::vector<SHEET_BUFFER> composition(width * height, {9, 8, 7, 6});
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    SHEET bottom = {nullptr, background.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{&bottom, composition.data(), width, height, {}, &config, 0};
+    GraphicsDelayedDevice device;
+    device.install();
+    graphics_worker = true;
+    queue_worker = false;
+    small_compose_policy = true;
+    for (bool small : {false, true, false, true})
+    {
+        const auto batches_before = device.batches;
+        const int right = small ? 90 : int(width), lower = small ? 90 : int(height);
+        for (int y = 5; y < lower; ++y)
+            for (int x = 7; x < right; ++x)
+                background[y * width + x].r += 11;
+        presented.clear();
+        refresh_part_sheet(&manager, 7, 5, right, lower);
+        flush_sheet_damage_queue_now(&manager);
+        if (small)
+            assert(!g_sheet_frame.active && device.batches == batches_before);
+        else
+        {
+            assert(g_sheet_frame.active && presented.empty());
+            device.complete = true;
+            for (unsigned i = 0; g_sheet_frame.active && i < 1000; ++i)
+            {
+                queue_worker = true;
+                g2d_service();
+                queue_worker = false;
+                flush_sheet_damage_queue_now(&manager);
+            }
+            assert(!g_sheet_frame.active && device.batches > batches_before);
+        }
+        assert(presented.size() == 1);
+        for (int y = 5; y < lower; ++y)
+            for (int x = 7; x < right; ++x)
+            {
+                const size_t i = size_t(y) * width + x;
+                assert(!std::memcmp(&composition[i], &background[i], sizeof(SHEET_BUFFER)));
+                assert(!std::memcmp(&framebuffer[i], &background[i], sizeof(SHEET_BUFFER)));
+            }
+    }
+    small_compose_policy = false;
+    queue_worker = true;
+    graphics_worker = false;
+    assert(g_managed_compositor.close() == G2D_OK);
+    device.remove();
+}
+
 static void test_pending_gpu_frame_retains_capture_and_publication()
 {
     constexpr uint32_t width = 96, height = 64;
@@ -611,6 +774,8 @@ int main()
 
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
+    test_peek_rectangles_and_pending_batches();
+    test_cpu_and_gpu_composition_transitions();
     test_pending_gpu_frame_retains_capture_and_publication();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);

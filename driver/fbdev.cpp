@@ -1,4 +1,5 @@
 #include <device.h>
+#include <cpu/lock.h>
 #include <efi/fbc.h>
 #include <errno.h>
 #include <fbdev.h>
@@ -24,6 +25,9 @@ struct FbDevState
     uint32_t                 active_page;
     bool                     ready;
     uint64_t                 present_generation;
+    spin_t                   damage_lock;
+    FbdevDamageRect          damage;
+    bool                     damage_pending;
 };
 
 FbDevState g_fbdev{};
@@ -52,6 +56,20 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
         size_t off = (size_t)y * pitch + (size_t)x1 * 4;
         memcpy(dst + off, src + off, row_bytes);
     }
+    spin_lock(&g_fbdev.damage_lock);
+    if (!g_fbdev.damage_pending)
+    {
+        g_fbdev.damage = {x1, y1, x2, y2};
+        g_fbdev.damage_pending = true;
+    }
+    else
+    {
+        if (x1 < g_fbdev.damage.x1) g_fbdev.damage.x1 = x1;
+        if (y1 < g_fbdev.damage.y1) g_fbdev.damage.y1 = y1;
+        if (x2 > g_fbdev.damage.x2) g_fbdev.damage.x2 = x2;
+        if (y2 > g_fbdev.damage.y2) g_fbdev.damage.y2 = y2;
+    }
+    spin_unlock(&g_fbdev.damage_lock);
     // Keep the development serial overlay above both compositor and fbdev page presents.
     serial_redraw_screen_overlay_part((int)x1, (int)y1, (int)x2, (int)y2);
     __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
@@ -272,6 +290,9 @@ void fbdev_setup(const FrameBufferConfig &fbc)
     memset(g_fbdev.buffer, 0, pages * PAGE_SIZE);
     memcpy(g_fbdev.buffer, fbc.frame_buffer, g_fbdev.bytes_per_page);
     g_fbdev.active_page = 0;
+    spin_init(&g_fbdev.damage_lock);
+    g_fbdev.damage = {};
+    g_fbdev.damage_pending = false;
     g_fbdev.ready = true;
 
     device_t fb{};
@@ -314,6 +335,23 @@ void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t
     fbdev_present_buffer_region(fbdev_kernel_framebuffer(), x1, y1, x2, y2);
 }
 
+bool fbdev_take_present_damage(FbdevDamageRect *damage)
+{
+    if (damage == NULL || !g_fbdev.ready) return false;
+
+    spin_lock(&g_fbdev.damage_lock);
+    if (!g_fbdev.damage_pending)
+    {
+        spin_unlock(&g_fbdev.damage_lock);
+        return false;
+    }
+    *damage = g_fbdev.damage;
+    g_fbdev.damage = {};
+    g_fbdev.damage_pending = false;
+    spin_unlock(&g_fbdev.damage_lock);
+    return true;
+}
+
 bool fbdev_set_present_target(const FrameBufferConfig *target)
 {
     if (!g_fbdev.ready || !target || !target->frame_buffer ||
@@ -322,6 +360,10 @@ bool fbdev_set_present_target(const FrameBufferConfig *target)
         target->vertical_resolution != g_fbdev.fbc->vertical_resolution ||
         target->pixel_format != g_fbdev.fbc->pixel_format) return false;
     __atomic_store_n(&g_fbdev.present_target, target, __ATOMIC_RELEASE);
+    spin_lock(&g_fbdev.damage_lock);
+    g_fbdev.damage = {0, 0, g_fbdev.fbc->horizontal_resolution, g_fbdev.fbc->vertical_resolution};
+    g_fbdev.damage_pending = true;
+    spin_unlock(&g_fbdev.damage_lock);
     __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
     return true;
 }

@@ -8,7 +8,7 @@ struct ResidentSurface
 {
     G2DSurface      *surface;
     void            *object;
-    uint64_t         version, bytes, used;
+    uint64_t         version, presented_version, bytes, used;
     uint32_t         users;
     ResidentSurface *next;
 };
@@ -65,9 +65,10 @@ struct Driver
     G2DDriverOps  ops;
     G2DDisplayOps display;
     G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus (*upload_region)(void *, void *, const G2DSurfaceView *, const G2DRect *);
     void            *context;
     G2DFence        *owner; // Only the FIFO head can own device objects or accepted work.
-    ResidentSurface *resident;
+    ResidentSurface *resident, *last_presented;
     uint64_t         resident_clock;
 } driver;
 uint64_t next_device_generation;
@@ -157,6 +158,7 @@ void evict_resident(ResidentSurface **link)
 {
     ResidentSurface *entry = *link;
     *link                  = entry->next;
+    if (driver.last_presented == entry) driver.last_presented = nullptr;
     driver.ops.release_surface(driver.context, entry->object);
     __atomic_sub_fetch(&device_statistics.resident_bytes, entry->bytes, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&device_statistics.resident_surfaces, 1U, __ATOMIC_RELAXED);
@@ -307,7 +309,10 @@ void execute_cpu(G2DFence *job)
         return;
     }
     if (region.width > 0 && region.height > 0)
-        __atomic_add_fetch(&command.dst->content_version, 1ULL, __ATOMIC_RELEASE);
+    {
+        const G2DRect dirty{int32_t(region.dx), int32_t(region.dy), uint32_t(region.width), uint32_t(region.height)};
+        g2d_surface_publish_damage(command.dst, &dirty);
+    }
     command_completed(job, false);
 }
 
@@ -332,7 +337,13 @@ G2DStatus prepare_surface(G2DFence *job, G2DSurface *surface)
     {
         G2DSurfaceView source = surface->view;
         source.access         = G2D_ACCESS_READ;
-        G2DStatus status      = driver.ops.upload(driver.context, entry->device_object, &source);
+        G2DRect    damage{};
+        const bool have_damage = driver.upload_region &&
+                                 g2d_surface_damage_since(surface, entry->uploaded_version, version, &damage) &&
+                                 damage.width && damage.height;
+        G2DStatus status = have_damage
+                               ? driver.upload_region(driver.context, entry->device_object, &source, &damage)
+                               : driver.ops.upload(driver.context, entry->device_object, &source);
         if (status != G2D_OK)
         {
             entry->uploaded_version = 0;
@@ -342,10 +353,38 @@ G2DStatus prepare_surface(G2DFence *job, G2DSurface *surface)
         entry->uploaded_version = version;
         if (entry->resident) entry->resident->version = version;
         increment(&device_statistics.uploads);
-        __atomic_add_fetch(&device_statistics.upload_bytes, surface->view.desc.width * 4ULL * surface->view.desc.height,
-                           __ATOMIC_RELAXED);
+        const uint64_t bytes = have_damage ? uint64_t(damage.width) * damage.height * 4
+                                           : uint64_t(surface->view.desc.width) * 4 * surface->view.desc.height;
+        __atomic_add_fetch(&device_statistics.upload_bytes, bytes, __ATOMIC_RELAXED);
     }
     return G2D_OK;
+}
+
+G2DStatus present_device_surface(SurfaceEntry *entry, G2DSurface *surface)
+{
+    const uint64_t version = g2d_surface_content_version(surface);
+    G2DStatus      status;
+    if (driver.display.present_damage)
+    {
+        G2DRect damage{};
+        // Damage history belongs to this Surface. Switching display sources
+        // must replace the previous source's pixels outside this one's damage.
+        if (!entry->resident || driver.last_presented != entry->resident ||
+            !g2d_surface_damage_since(surface, entry->resident->presented_version, version, &damage) ||
+            !damage.width || !damage.height)
+            damage = {0, 0, surface->view.desc.width, surface->view.desc.height};
+        status = driver.display.present_damage(driver.context, entry->device_object, &surface->view.desc, &damage);
+    }
+    else
+        status = driver.display.present(driver.context, entry->device_object, &surface->view.desc);
+    if (status == G2D_OK && entry->resident)
+    {
+        entry->resident->presented_version = version;
+        driver.last_presented             = entry->resident;
+    }
+    else
+        driver.last_presented = nullptr;
+    return status;
 }
 
 // A rejection leaves the authoritative CPU copy untouched. Already created device objects stay job-owned.
@@ -548,7 +587,8 @@ void poll_device(G2DFence *job)
                 memcpy(dst + ((uint64_t)entry.dirty.y + y) * entry.surface->view.desc.stride_bytes +
                            (uint64_t)entry.dirty.x * 4,
                        src + (uint64_t)y * entry.readback.desc.stride_bytes, (__SIZE_TYPE__)entry.dirty.width * 4);
-            entry.uploaded_version  = __atomic_add_fetch(&entry.surface->content_version, 1ULL, __ATOMIC_RELEASE);
+            g2d_surface_publish_damage(entry.surface, &entry.dirty);
+            entry.uploaded_version = g2d_surface_content_version(entry.surface);
             entry.resident->version = entry.uploaded_version;
         }
         __atomic_add_fetch(&job->completed_commands, job->command_count, __ATOMIC_RELEASE);
@@ -573,7 +613,8 @@ void poll_device(G2DFence *job)
         begin_recovery(job, status);
         return;
     }
-    entry->uploaded_version = __atomic_add_fetch(&command.dst->content_version, 1ULL, __ATOMIC_RELEASE);
+    g2d_surface_publish_damage(command.dst, &job->download_rect);
+    entry->uploaded_version = g2d_surface_content_version(command.dst);
     if (entry->resident) entry->resident->version = entry->uploaded_version;
     increment(&device_statistics.downloads);
     __atomic_add_fetch(&device_statistics.download_bytes, job->staging.bytes, __ATOMIC_RELAXED);
@@ -625,8 +666,7 @@ void service_head(G2DFence *job)
         }
         G2DSurface *surface = job->surfaces[0].surface;
         G2DStatus   status  = prepare_surface(job, surface);
-        if (status == G2D_OK)
-            status = driver.display.present(driver.context, job->surfaces[0].device_object, &surface->view.desc);
+        if (status == G2D_OK) status = present_device_surface(&job->surfaces[0], surface);
         if (status == G2D_PENDING) status = G2D_DEVICE_LOST;
         if (status == G2D_DEVICE_LOST || status == G2D_TIMED_OUT)
             begin_recovery(job, status);
@@ -1000,7 +1040,9 @@ G2DStatus g2d_queue_stats(G2DQueueStats *stats)
 }
 
 static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context,
-                                G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence))
+                                G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t,
+                                                          G2DDriverFence),
+                                G2DStatus (*upload_region)(void *, void *, const G2DSurfaceView *, const G2DRect *))
 {
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
@@ -1016,6 +1058,7 @@ static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &o
         driver.capabilities                = desc.capabilities;
         driver.ops                         = ops;
         driver.submit_batch                = submit_batch;
+        driver.upload_region               = upload_region;
         driver.context                     = context;
         uint32_t i                         = 0;
         for (; i + 1 < sizeof(driver.name) && desc.name[i]; ++i)
@@ -1029,12 +1072,12 @@ static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &o
 
 G2DStatus g2d_install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context)
 {
-    return install_driver(desc, ops, context, nullptr);
+    return install_driver(desc, ops, context, nullptr, nullptr);
 }
 
 G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops, void *context)
 {
-    return install_driver(desc, ops.single, context, ops.submit_batch);
+    return install_driver(desc, ops.single, context, ops.submit_batch, ops.upload_region);
 }
 
 G2DStatus g2d_trim_device_cache()
@@ -1095,7 +1138,8 @@ G2DStatus g2d_remove_driver(void *context)
 G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
 {
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
-    if (!ops || ops->struct_size < sizeof(*ops) || !ops->present) return G2D_INVALID;
+    constexpr uint32_t required_size = __builtin_offsetof(G2DDisplayOps, present_damage);
+    if (!ops || ops->struct_size < required_size || !ops->present) return G2D_INVALID;
     if (ops->abi_version != G2D_DISPLAY_ABI_VERSION) return G2D_UNSUPPORTED;
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
@@ -1106,7 +1150,15 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
     else if (driver.owner || driver.display.present)
         status = G2D_BUSY;
     else
-        driver.display = *ops;
+    {
+        G2DDisplayOps compatible{};
+        compatible.abi_version = ops->abi_version;
+        compatible.struct_size = ops->struct_size;
+        compatible.present     = ops->present;
+        if (ops->struct_size >= __builtin_offsetof(G2DDisplayOps, present_damage) + sizeof(ops->present_damage))
+            compatible.present_damage = ops->present_damage;
+        driver.display = compatible;
+    }
     leave_executor();
     return status;
 }
@@ -1143,8 +1195,7 @@ G2DStatus g2d_present_surface(G2DSurface *surface)
             owner.surfaces      = &entry;
             owner.surface_count = 1;
             status              = prepare_surface(&owner, surface);
-            if (status == G2D_OK)
-                status = driver.display.present(driver.context, entry.device_object, &surface->view.desc);
+            if (status == G2D_OK) status = present_device_surface(&entry, surface);
             if (status == G2D_PENDING || status == G2D_DEVICE_LOST || status == G2D_TIMED_OUT)
             {
                 // Unexpected asynchronous acceptance is also a device fault. CPU storage never

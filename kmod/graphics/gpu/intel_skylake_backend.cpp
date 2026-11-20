@@ -80,7 +80,8 @@ G2DStatus SkylakeBackend::install()
         G2D_DRIVER_ABI_VERSION_3,
         sizeof(G2DDriverOps3),
         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
-        batch
+        batch,
+        nullptr
     };
     return g2d_register_driver3(&desc, &ops, this);
 }
@@ -114,7 +115,7 @@ G2DStatus SkylakeBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present};
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, nullptr};
     return g2d_register_display(this, &ops);
 }
 

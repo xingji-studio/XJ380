@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+#include "internal.h"
+
 static int       fail_after = -1;
 static unsigned  allocation_calls, free_calls;
 extern "C" void *__real_malloc(size_t);
@@ -304,11 +306,59 @@ static void test_surface_leases()
     g2d_surface_release(surface);
 }
 
+static void test_surface_damage_history()
+{
+    const G2DSurfaceDesc desc{40, 30, 160, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface          *surface = nullptr;
+    assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+
+    G2DRect damage{};
+    assert(!g2d_surface_damage_since(surface, 0, 1, &damage)); // Unknown/new device content must upload fully.
+    const G2DRect first{2, 3, 5, 6};
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    std::memset(map.view.pixels, 0x17, map.view.bytes);
+    assert(g2d_cpu_end(&map, &first) == G2D_OK);
+    assert(g2d_surface_damage_since(surface, 1, 2, &damage));
+    assert(damage.x == first.x && damage.y == first.y && damage.width == first.width && damage.height == first.height);
+
+    const G2DRect second{20, 15, 4, 7};
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    assert(g2d_cpu_end(&map, &second) == G2D_OK);
+    assert(g2d_surface_damage_since(surface, 1, 3, &damage));
+    assert(damage.x == 2 && damage.y == 3 && damage.width == 22 && damage.height == 19);
+
+    const uint64_t before_empty = g2d_surface_content_version(surface);
+    const G2DRect  empty{};
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    assert(g2d_cpu_end(&map, &empty) == G2D_OK);
+    assert(g2d_surface_content_version(surface) == before_empty);
+    assert(g2d_surface_damage_since(surface, before_empty, before_empty, &damage));
+    assert(!damage.width && !damage.height);
+
+    const G2DRect invalid{-1, 0, 1, 1};
+    g2d_surface_publish_damage(surface, &invalid);
+    assert(g2d_surface_damage_since(surface, before_empty, before_empty + 1, &damage));
+    assert(damage.x == 0 && damage.y == 0 && damage.width == desc.width && damage.height == desc.height);
+
+    for (uint32_t index = 0; index < kG2DSurfaceDamageHistory + 1; ++index)
+    {
+        const G2DRect update{int32_t(index), 0, 1, 1};
+        g2d_surface_publish_damage(surface, &update);
+    }
+    const uint64_t current = g2d_surface_content_version(surface);
+    assert(!g2d_surface_damage_since(surface, before_empty + 1, current, &damage));
+    assert(g2d_surface_damage_since(surface, before_empty + 2, current, &damage));
+
+    g2d_surface_release(surface);
+}
+
 int main()
 {
     test_differential_pixels();
     test_overlap();
     test_validation();
     test_surface_leases();
-    std::puts("2D CPU differential, overlap, validation and lifetime checks passed");
+    test_surface_damage_history();
+    std::puts("2D CPU differential, overlap, validation, damage and lifetime checks passed");
 }

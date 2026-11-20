@@ -128,7 +128,8 @@ struct GraphicsDelayedDevice
             sizeof(G2DDriverOps3),
             {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll,
                              quiesce},
-            batch
+            batch,
+            nullptr
         };
         assert(g2d_register_driver3(&desc, &ops, this) == G2D_OK);
     }

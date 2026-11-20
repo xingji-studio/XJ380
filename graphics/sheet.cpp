@@ -1094,7 +1094,9 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                            entries[i].by + entries[i].copy_y, entries[i].copy_width,
                                            entries[i].copy_height);
         g_sheet_compose.entry_count  = entry_count;
-        g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities();
+        const uint64_t damage_pixels = uint64_t(bex2 - bex1) * uint64_t(bey2 - bey1);
+        g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
+                                       !graphics_gpu_prefer_cpu_compose(damage_pixels);
         g_sheet_compose.asynchronous = defer_publish && g_sheet_compose.managed;
         g_sheet_compose.active       = true;
         g_sheet_compose.phase        = SheetComposePhase::Begin;
@@ -1196,14 +1198,30 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                         int end = x + 1;
                         while (end < bex2 && sign[end] == 1)
                             ++end;
-                        const G2DRect area{x, g_sheet_compose.peek_y, uint32_t(end - x), 1};
+                        // Peek blends each marked pixel independently. Fold consecutive
+                        // marked rows into one rectangle instead of issuing hundreds of
+                        // one-row GPU operations and repeatedly waiting for full batches.
+                        int bottom = g_sheet_compose.peek_y + 1;
+                        for (; bottom < bey2; ++bottom)
+                        {
+                            const uint8_t *next = temp_peek_sign + size_t(bottom) * sht->scrx;
+                            int            column = x;
+                            while (column < end && next[column] == 1)
+                                ++column;
+                            if (column != end) break;
+                        }
+                        const G2DRect area{x, g_sheet_compose.peek_y, uint32_t(end - x),
+                                           uint32_t(bottom - g_sheet_compose.peek_y)};
                         status = g_sheet_compose.managed
                                                    ? g_managed_compositor.composite(x, g_sheet_compose.peek_y, peek, area,
                                                                                     G2D_BLEND_LEGACY_PEEK)
                                                    : g2d_composite(&composed, x, g_sheet_compose.peek_y, &peek, &area,
                                                                    G2D_BLEND_LEGACY_PEEK);
                         if (status != G2D_OK) return status;
-                        memset(sign + x, 0, size_t(end - x));
+                        // PENDING did not record this operation. Consume all rows only
+                        // after acceptance so a continuation retries the same rectangle.
+                        for (int row = g_sheet_compose.peek_y; row < bottom; ++row)
+                            memset(temp_peek_sign + size_t(row) * sht->scrx + x, 0, size_t(end - x));
                         x = end;
                     }
                 }
