@@ -1,0 +1,134 @@
+# 图形性能诊断
+
+针对 i5-6300U 内屏 1920×1080 打开全屏窗口、大面积刷新约 350 ms 的反馈，先测量各阶段，
+再决定优化位置。此版本加入诊断，不代表已经降低实机延迟；Haswell 暂无实机测试设备。
+
+## 实机操作
+
+使用本轮标准 `./ninja installer.iso` 产生的 `XJ380-installer.iso` 安装，正常登录后在文件管理器
+打开 `/apps/gfxperf/gfxperf.elf`。程序默认自动测试八次全屏画面切换，完成后显示统计表。
+首次访问诊断设备时若出现权限窗口，请批准；拒绝后可按 F 重试。权限窗口不在采样范围内。
+请拍下完整结果窗口，同时说明是否仍有明显的逐屏刷新、残影、花屏或输入停顿。
+
+结果窗口支持按键重复测试：
+
+| 按键 | 用例 |
+| --- | --- |
+| F | 八次全屏画面切换，包含不透明背景和含 alpha 的彩条 |
+| O | 正常创建、绘制、关闭五次 640×400 窗口 |
+| M | 正常窗口沿两点之间移动四次，使用既有窗口位置动画接口 |
+| D | 记录 15 秒手动操作；请拖动测试窗口并移动鼠标 |
+
+固定移动检查合成/显示路径，手动拖动另外覆盖真实鼠标输入。两者不是同一个性能指标。
+测试过程中不输出逐帧日志；结束后统一写入调试框及 `/tmp/gfxperf-full.txt`、
+`gfxperf-open.txt`、`gfxperf-move.txt` 或 `gfxperf-drag.txt`。同一用例再次运行会覆盖其日志。
+`/tmp` 是运行时目录，重启前保留需要的结果。窗口标题为“图形性能测试 GFXPERF”。
+
+CPU 对照使用同一套二进制，在 `/config/graphics/backend.conf` 写入 `cpu` 后重启；
+`auto` 尝试原生显卡。修改该配置不能热切换驱动。比较时保持分辨率、显示器、供电和用例相同。
+结果 PCI ID 仅标识设备；实际设备命令数、初始化及自测日志用于确认执行路径。
+Intel 实机仍需记录 BCS/RCS 自测、首个 native frame 和 composition 日志。
+
+## 统计含义
+
+| 阶段 | 范围 |
+| --- | --- |
+| app-call | 产品图形系统调用的处理时间，含进入绘图/窗口生命周期门的等待；不含用户态计算 |
+| snapshot | 图层尺寸计划、存储准备、生命周期门等待和私有像素捕获，含重试 |
+| compose-wall | 一个损伤矩形从准备快照到合成完成；异步返回 PENDING 的间隔也包含在内 |
+| source-copy | 将私有源快照比较/复制进 managed Surface，含容量复用及读写租约 |
+| queue-submit | `g2d_submit_frame` 的入队调用 |
+| render-fence | 提交前到完成被调用方观察到，含提交、队列等待、设备执行和调度间隔 |
+| cpu-checkpoint | 完成后的 CPU 读租约以及向 legacy canvas 复制损伤区域 |
+| cpu-publish | legacy canvas 向 fbdev 内核页的矩形复制及格式转换 |
+| fbdev-copy | 桌面 fbdev 内核页发布到输出目标，包含该路径的 overlay 更新 |
+| display-mirror | 输出目标 CPU mirror 向 managed 显示 Surface 的复制 |
+| present-fence | 显示入队前到完成被 worker 观察到，含上传及显示回调 |
+| intel-upload | Intel 原生 Surface 上传，含 idle、行复制和缓存同步 |
+| intel-download | Intel 原生矩形回读，含 idle、缓存同步和行复制 |
+| intel-cache-sync | 既有 `clflush`/`mfence` 范围和耗时；本次没有改变缓存策略 |
+| intel-present | Intel 显示回调，含 idle、验证、scanout 复制及翻页确认 |
+| intel-scanout-copy | 编码、提交、等待 BCS 将画面复制到 scanout，首用缓冲含初始化复制 |
+| intel-flip | 切换 primary plane 并等待现有 live 地址确认 |
+
+所有时间都是单调时钟测得的**经过时间**，可能包含调度和等待。父子阶段互相包含，
+不能把各行相加作为一帧耗时。Fence 不是 GPU timestamp，也不代表像素发光时刻或输入到画面延迟。
+本工具没有新增 vblank/presentation timestamp 协议，不能将 API 返回当作实际刷新率。
+
+每行记录完成次数、平均/最大毫秒、直方图 P95 上界、KiB、失败/未完成次数。P95 桶的
+上界是 0.25、0.5、1、2、4、8、16、32、64、128、256 ms，溢出显示 `>256`，并非精确分位数。
+未完成表示采样边界内开始但尚未记录结束；不会把这些尾部样本记成零耗时。
+各行计数是该阶段操作数，源 Surface 数、批次数和矩形数不同，不能逐行等同于屏幕帧数。
+未执行的阶段保持零值；例如尚未启用私有 scanout 翻页的后端没有 `intel-flip` 样本。
+`present-fence` 的失败计数还可能包含队列准入时的 BUSY 重试，需结合驱动日志判断原因。
+字节数是逻辑处理量；`source-copy` 仅计实际复制行，缓存同步计传入范围，不等于内存总线流量。
+`fbdev-copy` 当前只覆盖桌面发布调用，不覆盖应用直接写 `/dev/fb0` 的路径。
+
+## 实现和边界
+
+`graphics/perf.cpp` 保存固定大小统计，无动态分配，无采样日志。默认关闭时不读取时钟。
+更新统计使用独立短锁，时钟、用户地址复制、VFS、日志和绘图均在锁外进行。
+一个会话令牌配对开始/结束；采样停止、重新开始后，旧的异步完成不能混入新会话。
+用户程序关闭或被终止后，worker 在 120 秒上限自动关闭采样。
+采集本身仍会带来时钟和短锁开销，最终性能结论需辅以关闭诊断后的相同操作观察。
+
+`/dev/gfxperf` 为仅暴露聚合计数的流设备，不暴露像素、地址或设备寄存器。
+写入严格匹配的 `start\n`/`stop\n` 控制采样，已有会话时拒绝重复开始。
+一次 read 至少提供 `sizeof(GraphicsPerfSnapshot)`，返回一份一致的固定布局快照，忽略流偏移。
+ABI 见 `include/graphics/perf_abi.h`。控制接口只改变诊断，不重置设备，不提交绘图。
+此为全局诊断会话；同一系统应只运行一个测试程序。
+最终报告在停止采样后逐行限速输出，避免填满串口的有界记录队列。
+
+`--smoke` 缩短用例并自动退出，`--open`/`--move`/`--drag` 选择启动用例。
+默认用例和开窗用例每次绘制后保留约 800 ms，再检查当前采样中未完成的合成/Fence；
+收尾再等待约一秒并最多额外检查三秒。此等待只为隔离样本，不算应用刷新完成承诺。
+任何错误、提前关闭、尾部未排空或自动采样超时都标记 `INCOMPLETE`。
+自动测试不修改正常应用的启动频率、渲染回退、同步或 checkpoint 规则。
+
+## 验证
+
+```bash
+python3 -m unittest tests.test_graphics_perf tests.test_gpu tests.test_managed_async tests.test_sheet_damage -v
+python3 tools/gen_ninja.py --out build.ninja
+./ninja -f build.ninja all -j4
+IMAGE_TOOLCHAIN=gcc ./ninja -f build.ninja installer.iso -j4
+```
+
+构建前遵守 `docs/BUILD_LOCK.md`。宿主测试检查关闭时不读时钟、会话隔离、桶边界、
+跨线程一致性、设备短读/非法命令和自动关闭。QEMU 另验证真实应用、登录、全屏/窗口操作、
+结果输出及 CPU 回退；这些都不能替代 6300U 上的性能数据。
+
+自动桌面测试使用已创建 `g2duser` / `framepass123` 账号的测试 FAT 镜像，始终操作其临时副本：
+
+```bash
+python3 tests/run_graphics_perf_qemu.py --image /path/to/fixture.img --artifact-dir /tmp/gfxperf-cpu --backend cpu
+python3 tests/run_graphics_perf_qemu.py --image /path/to/fixture.img --artifact-dir /tmp/gfxperf-basic --backend auto --device basic
+python3 tests/run_graphics_desktop_vmware.py --image /path/to/fixture.img --artifact-dir /mnt/c/path/to/vmware-desktop --mode both
+```
+
+QEMU 性能脚本运行 F/O/M/D 四个用例，验证完整统计报告及真实拖动；普通桌面回归还可用
+`tests/run_graphics_desktop_gpu_qemu.py --device basic --mode both --full` 验证窗口像素、截图、
+15 个文件管理器窗口和控制中心。各脚本的 `--binaries` 可指定冻结的同版内核、EFI 和图形模块；
+性能脚本另需同版 `gfxperf.elf`。VMware 使用 Windows Workstation、`vmrun.exe`、`python.exe`、
+PowerShell、`qemu-img`、mtools 和 Python `cryptography`，通过本次创建的虚拟机控制台观察画面。
+其 `mks.enable3d=TRUE` 仅是请求，实际加速须核对 guest 原生初始化、设备命令和宿主 `vmware.log`。
+
+## 6300U 实机记录（2026-11-20）
+
+用户在内屏 1920×1080、PCI `8086:1916` 上完成四个用例，确认未修改默认后端配置。
+照片中的四组结果均为 `caps=0`、GPU/CPU 命令 `0/0`；managed 提交、Fence 和 Intel 阶段全部为零。
+这说明采样期间没有启用原生 GPU 渲染，尚不能判断是配置内容、初始化、自测、显示接管还是运行中回退。
+CPU 命令计数只统计 managed 队列内的 CPU 命令，legacy CPU 合成不会增加该计数。
+
+| 用例 | compose-wall 平均 / 最大 ms | cpu-publish 平均 ms | fbdev-copy 平均 / 最大 ms |
+| --- | --- | --- | --- |
+| full | 103.95 / 263.07 | 13.85 | 71.65 / 165.91 |
+| open | 15.85 / 84.36 | 1.98 | 10.05 / 31.35 |
+| move | 36.53 / 89.81 | 4.43 | 26.15 / 78.72 |
+| drag | 42.01 / 97.99 | 5.84 | 31.86 / 75.34 |
+
+这些是不同操作集合的聚合经过时间，不能相加或用最大值拼出一帧延迟。
+`open` 的 app-call 和 `drag` 的 fbdev-copy 各有一个采样边界未完成项，照片没有显示阶段失败。
+原照片及逐行人工转录保存在本地 `out/graphics-perf-20261120/intel-6300u/`，未取得 guest 文本日志。
+下一步需核对启动时的 `gpu skylake:` 自测与 `gpu desktop:` 初始化/回退日志，先定位原生后端
+未启用的具体环节，再安排 Intel 路径性能优化；本组结果不作为 GPU 加速性能验收。

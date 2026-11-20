@@ -1,6 +1,7 @@
 #pragma once
 
 #include <graphics/accel2d_queue.h>
+#include <graphics/perf.h>
 
 namespace gpu {
 struct ManagedCompositorStats
@@ -49,6 +50,7 @@ class ManagedCompositor {
     Source                    sources_[kSources]{};
     G2DCommand                commands_[G2D_MAX_COMMANDS]{};
     G2DFence                 *pending_{};
+    GraphicsPerfStamp         pending_performance_{};
     uint64_t                  source_bytes_{};
     uint32_t                  width_{}, height_{}, count_{};
     bool                      active_{}, asynchronous_{}, draining_{};

@@ -1,4 +1,5 @@
 #include "intel_skylake_device.h"
+#include <graphics/perf.h>
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
@@ -15,10 +16,12 @@ constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
 
 void synchronize(const void *data, uint64_t bytes)
 {
+    GraphicsPerfScope performance(GFXPERF_INTEL_SYNC);
     const uintptr_t end = uintptr_t(data) + bytes;
     for (uintptr_t p = uintptr_t(data) & ~uintptr_t(63); p < end; p += 64)
         __asm__ volatile("clflush (%0)" : : "r"(p) : "memory");
     __asm__ volatile("mfence" : : : "memory");
+    performance.finish(true, bytes);
 }
 
 bool powered(const GpuPciDevice &pci)
@@ -239,6 +242,7 @@ G2DStatus SkylakeGpu::release(IntelSurface *surface)
 
 G2DStatus SkylakeGpu::upload(IntelSurface *surface, const G2DSurfaceView &source)
 {
+    GraphicsPerfScope performance(GFXPERF_INTEL_UPLOAD);
     if (!owns(surface) || !valid_view(source) || !(source.access & G2D_ACCESS_READ) ||
         source.desc.width != surface->desc.width || source.desc.height != surface->desc.height ||
         source.desc.format != surface->desc.format || source.desc.alpha_mode != surface->desc.alpha_mode)
@@ -251,11 +255,13 @@ G2DStatus SkylakeGpu::upload(IntelSurface *surface, const G2DSurfaceView &source
         memcpy(out + uint64_t(y) * surface->linear.pitch, in + uint64_t(y) * source.desc.stride_bytes,
                uint64_t(source.desc.width) * 4);
     synchronize(out, surface->allocation->memory.bytes);
+    performance.finish(true, uint64_t(source.desc.width) * source.desc.height * 4);
     return G2D_OK;
 }
 
 G2DStatus SkylakeGpu::download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target)
 {
+    GraphicsPerfScope performance(GFXPERF_INTEL_DOWNLOAD);
     if (!owns(surface) || !valid_view(target) || !(target.access & G2D_ACCESS_WRITE) ||
         target.desc.width != rect.width || target.desc.height != rect.height ||
         target.desc.format != surface->desc.format || target.desc.alpha_mode != surface->desc.alpha_mode ||
@@ -271,6 +277,7 @@ G2DStatus SkylakeGpu::download(IntelSurface *surface, const G2DRect &rect, G2DSu
         memcpy(out + uint64_t(y) * target.desc.stride_bytes,
                in + uint64_t(uint32_t(rect.y) + y) * surface->linear.pitch + uint64_t(rect.x) * 4,
                uint64_t(rect.width) * 4);
+    performance.finish(true, uint64_t(rect.width) * rect.height * 4);
     return G2D_OK;
 }
 
@@ -363,6 +370,7 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
 
 G2DStatus SkylakeGpu::present(IntelSurface *surface)
 {
+    GraphicsPerfScope performance(GFXPERF_INTEL_PRESENT);
     if (!owns(surface)) return G2D_INVALID;
     if (!display_.configured()) return G2D_UNSUPPORTED;
     G2DStatus result = idle();
@@ -374,6 +382,7 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
         surface->desc.format != target.format)
         return G2D_UNSUPPORTED;
     if (present_sequence_ == ~uint64_t(0)) return lose(G2D_DEVICE_LOST);
+    GraphicsPerfScope copy_performance(GFXPERF_INTEL_COPY);
     uint32_t        words[16]{};
     IntelBltEncoder encoder(IntelGeneration::Skylake, words, 16);
     result = encoder.copy(target, 0, 0, surface->linear, {0, 0, target.width, target.height});
@@ -381,8 +390,10 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
     const G2DDriverFence ticket{~uint64_t(93), ++present_sequence_};
     if (result == G2D_OK) result = submit(words, encoder.count(), ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = wait(ticket);
+    copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(target.width) * target.height * 4 : 0);
     if (result != G2D_OK) return result;
     result = display_.validate();
+    performance.finish(result == G2D_OK);
     return result == G2D_DEVICE_LOST ? lose(result) : result;
 }
 } // namespace gpu

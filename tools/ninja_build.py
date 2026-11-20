@@ -260,8 +260,9 @@ def copy_system_apps(root: Path) -> None:
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo"):
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo", "gfxperf"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
+    cp(ROOT / "docs/GRAPHICS_PERFORMANCE.md", root / "apps/gfxperf/README.md")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "apps/permission-demo/README.md")
 

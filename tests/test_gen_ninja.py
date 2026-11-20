@@ -66,6 +66,27 @@ class GenNinjaDependencyTests(unittest.TestCase):
                 staging.copy_system_apps(destination)
             copy.assert_any_call(destination, "xmlviewer.elf", "apps/builtin/xmlviewer")
 
+    def test_graphics_performance_app_and_diagnostics_are_packaged(self) -> None:
+        self.assertIn("build out/gfxperf.elf: user_ld", self.text)
+        self.assertIn("include/graphics/perf_abi.h", next(
+            row for row in self.text.splitlines() if row.startswith("build out/gfxperf.elf.o:")))
+        for source in ("perf.cpp", "perf_device.cpp"):
+            self.assertIn("graphics/" + source, self.text)
+        for target in ("all: phony", "vdisk XJ380.img:", "installer.system.stage "):
+            row = next(line for line in self.text.splitlines() if line.startswith("build " + target))
+            self.assertIn("out/gfxperf.elf", row)
+        spec = importlib.util.spec_from_file_location("gfxperf_staging", ROOT / "tools/ninja_build.py")
+        staging = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(staging)
+        with tempfile.TemporaryDirectory(prefix="xj380-gfxperf-staging-") as directory:
+            destination = Path(directory)
+            with mock.patch.object(staging, "copy_app") as copy, \
+                 mock.patch.object(staging, "copy_native_rtld"), \
+                 mock.patch.object(staging, "copy_epf_rtld"), mock.patch.object(staging, "cp") as cp:
+                staging.copy_system_apps(destination)
+            copy.assert_any_call(destination, "gfxperf.elf", "apps/gfxperf")
+            cp.assert_any_call(ROOT / "docs/GRAPHICS_PERFORMANCE.md", destination / "apps/gfxperf/README.md")
+
     def test_stardust_objects_keep_compiler_depfile_flags(self) -> None:
         self.assertIn("rule stardust_cxx\n", self.text)
         self.assertIn("build out/stardustui/helloworld/obj/helloworld.o: stardust_cxx", self.text)

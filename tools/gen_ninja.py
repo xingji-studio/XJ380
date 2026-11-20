@@ -642,6 +642,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("posixdemo.elf", "user/posixdemo.cpp"),
         ("libctest.elf", "user/libctest.cpp"),
         ("fbtest.elf", "user/fbtest.cpp"),
+        ("gfxperf.elf", "user/gfxperf.cpp"),
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
         ("audio-demo.elf", "user/audio_demo.cpp"),
@@ -655,7 +656,8 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("shortcutprops.elf", "user/shortcutprops.cpp"),
         ("xmlviewer.elf", "user/xmlviewer.cpp"),
     ):
-        targets.append(user_simple_app(n, name, src, core_objs, liballoc, common_implicit))
+        app_implicit = common_implicit + ([Path("include/graphics/perf_abi.h")] if name == "gfxperf.elf" else [])
+        targets.append(user_simple_app(n, name, src, core_objs, liballoc, app_implicit))
 
     # ccompat-demo exercises the C-facing XAPI headers, while dyn-hello is a
     # host-built dynamic-linker sample and intentionally does not use user_ld.
@@ -1606,7 +1608,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
-                  *terminal_runtime_inputs],
+                  "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
     )
     n.build(
@@ -1614,7 +1616,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
-                  *terminal_runtime_inputs],
+                  "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
@@ -1623,7 +1625,8 @@ def main() -> None:
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/kernel.krl")],
         "python_cmd",
         all_deps,
-        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", *terminal_runtime_inputs],
+        implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md",
+                  *terminal_runtime_inputs],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )

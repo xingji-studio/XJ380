@@ -15,7 +15,10 @@ G2DStatus ManagedCompositor::retire_completion(bool wait)
     {
         stats_.gpu_commands += info.device_commands;
         stats_.cpu_commands += info.cpu_commands;
+        graphics_perf_commands(pending_performance_, info.device_commands, info.cpu_commands);
     }
+    graphics_perf_end(GFXPERF_RENDER_FENCE, pending_performance_, 0, status == G2D_OK);
+    pending_performance_ = {};
     g2d_fence_release(pending_);
     pending_ = nullptr;
     return status;
@@ -104,7 +107,14 @@ G2DStatus ManagedCompositor::flush()
         // BLT-only backend can batch fills/opaque copies around CPU alpha work,
         // rather than making an entire desktop frame CPU-only. Exact mode and
         // format admission still belongs to the core's per-operation query.
+        const auto fence_performance = graphics_perf_begin(GFXPERF_RENDER_FENCE);
+        GraphicsPerfScope submit_performance(GFXPERF_SUBMIT);
         status = g2d_submit_frame(commands_ + first, end - first, nullptr, 0, &pending_);
+        submit_performance.finish(status == G2D_OK);
+        if (status != G2D_OK)
+            graphics_perf_end(GFXPERF_RENDER_FENCE, fence_performance, 0, false);
+        else
+            pending_performance_ = fence_performance;
         if (status != G2D_OK) return status;
         if (asynchronous_)
         {
@@ -152,6 +162,7 @@ G2DStatus ManagedCompositor::fill(const G2DRect &rect, G2DColor color)
 
 G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
 {
+    GraphicsPerfScope performance(GFXPERF_SOURCE);
     *result = nullptr;
     G2DSurfaceView checked{};
     G2DStatus      status = g2d_surface_wrap(&checked, &view.desc, view.pixels, view.bytes, G2D_ACCESS_READ);
@@ -180,6 +191,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
             entry.view_height == view.desc.height)
         {
             *result = &entry;
+            performance.finish();
             return G2D_OK;
         }
         if (!entry.frame_key && same_layout(entry) && entry.surface && !slot) slot = &entry;
@@ -226,6 +238,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
     status = g2d_cpu_begin(slot->surface, G2D_ACCESS_READ_WRITE, &map);
     if (status != G2D_OK) return status;
     bool changed = false, opaque = true;
+    uint64_t copied_bytes = 0;
     for (uint32_t y = 0; y < view.desc.height; ++y)
     {
         auto       *target = static_cast<uint8_t *>(map.view.pixels) + y * map.view.desc.stride_bytes;
@@ -234,6 +247,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
         {
             memcpy(target, input, uint64_t(view.desc.width) * 4);
             changed = true;
+            copied_bytes += uint64_t(view.desc.width) * 4;
         }
         for (uint32_t x = 0; x < view.desc.width; ++x)
             opaque = opaque && input[x * 4 + 3] == 255;
@@ -250,6 +264,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
     else
         ++stats_.unchanged_sources;
     *result = slot;
+    performance.finish(true, copied_bytes);
     return G2D_OK;
 }
 
@@ -312,6 +327,7 @@ G2DStatus ManagedCompositor::finish(G2DSurfaceView &canvas, const G2DRect &damag
     if (status == G2D_PENDING) return status;
     if (status == G2D_OK)
     {
+        GraphicsPerfScope performance(GFXPERF_CHECKPOINT);
         G2DSurfaceMap map{};
         status = g2d_cpu_begin(output_, G2D_ACCESS_READ, &map);
         if (status == G2D_OK)
@@ -319,6 +335,7 @@ G2DStatus ManagedCompositor::finish(G2DSurfaceView &canvas, const G2DRect &damag
             status = g2d_blit(&canvas, damage.x, damage.y, &map.view, &damage, G2D_COPY_RGBA, 0);
             g2d_cpu_end(&map, nullptr);
         }
+        performance.finish(status == G2D_OK, status == G2D_OK ? uint64_t(damage.width) * damage.height * 4 : 0);
     }
     if (status == G2D_OK) ++stats_.frames;
     discard();

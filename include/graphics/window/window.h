@@ -32,6 +32,7 @@ typedef struct WINDOWLS
     uint64_t  ime_user_handle, ime_control;
     uint32_t  ime_context_flags;
     int32_t   ime_caret_x, ime_caret_y;
+    bool      client_close_request; // Opt-in: deliver MSG_CLOSE instead of terminating the owner.
 } WINDOWLS;
 
 typedef struct WIN_THEME

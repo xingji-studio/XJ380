@@ -6,6 +6,9 @@ Skylake, with desktop fill/copy/composite, persistent resources, native batches,
 and native display output. A protocol probe passing does not establish that the
 desktop uses that backend.
 
+For the opt-in fullscreen/window diagnostics and Intel timing boundaries, see
+[graphics performance diagnostics](GRAPHICS_PERFORMANCE.md).
+
 ## Current implementation boundary
 
 The core implements ABI 3 persistent device resources and ordered frame submission

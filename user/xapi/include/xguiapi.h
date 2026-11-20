@@ -67,6 +67,7 @@ typedef struct
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK         0x0f
+#define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE  0x80
 
 void  xapi_CreateWindow(

@@ -38,6 +38,7 @@
 #include <user/user.h>
 #include <graphics/task_dock.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/perf.h>
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
@@ -301,6 +302,7 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     // Otherwise this permanent service worker is idle. All window/metadata
     // guards and the compositor gate have returned before this poll interval.
     graphics_gpu_service();
+    graphics_perf_service();
     if (input_batch_full) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
@@ -350,6 +352,7 @@ static bool graphics_window_lifetime_call(uint64_t number)
 
 static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 {
+    GraphicsPerfScope performance(GFXPERF_APP_CALL);
 #if CONFIG_KERNEL_DEBUG_GRAPHICS_SYSCALL_TIMING
     uint64_t started_ns = nanoTime();
 #endif
@@ -488,6 +491,7 @@ static void graphics_worker(void *argument)
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
     fbdev_setup(*fbc);
+    graphics_perf_initialize(fbc->horizontal_resolution, fbc->vertical_resolution);
     graphics_gpu_initialize(*fbc);
     init_sheet(*fbc, &graphics_sheet_info);
     sht_img = &graphics_sheet_info;

@@ -2,6 +2,7 @@
 #include <fs/vfs/vfs.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/perf.h>
 #include <mm/hhdm.h>
 #include <serial_overlay.h>
 
@@ -35,6 +36,7 @@ struct DisplayState
     gpu::VirtioResource     *cpu_scanout{};
     G2DSurface              *surface{};
     G2DFence                *pending{};
+    GraphicsPerfStamp        pending_performance{};
     void                    *renderer{};
     Output                   output{Output::None};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
@@ -236,6 +238,8 @@ void graphics_gpu_service()
     {
         const G2DStatus result = g2d_fence_poll(state.pending);
         if (result == G2D_PENDING) return;
+        graphics_perf_end(GFXPERF_PRESENT_FENCE, state.pending_performance, 0, result == G2D_OK);
+        state.pending_performance = {};
         g2d_fence_release(state.pending);
         state.pending = nullptr;
         if (result != G2D_OK)
@@ -272,10 +276,20 @@ void graphics_gpu_service()
         G2DStatus     result = g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map);
         if (result != G2D_OK) return;
         const G2DRect area{0, 0, input.desc.width, input.desc.height};
+        GraphicsPerfScope copy_performance(GFXPERF_MIRROR);
         result = g2d_blit(&map.view, 0, 0, &input, &area, G2D_COPY_RGBA, 0);
+        copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(area.width) * area.height * 4 : 0);
         const G2DRect empty{};
         g2d_cpu_end(&map, result == G2D_OK ? nullptr : &empty);
-        if (result == G2D_OK) result = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
+        if (result == G2D_OK)
+        {
+            const auto performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
+            result = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
+            if (result == G2D_OK)
+                state.pending_performance = performance;
+            else
+                graphics_perf_end(GFXPERF_PRESENT_FENCE, performance, 0, false);
+        }
         if (result != G2D_OK) return;
     }
     else

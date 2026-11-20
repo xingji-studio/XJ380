@@ -321,6 +321,7 @@ typedef struct
 // P4.4
 #define XAPI_SET_MSH_PROCOR 7405
 
+#define MSG_CLOSE   20 // Opt-in native window close request.
 #define MSG_CHAR    0
 #define MSG_MOVE    1
 #define MSG_LBUTTON 2
@@ -377,6 +378,7 @@ typedef struct
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK          0x0f
+#define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
 #ifdef __cplusplus

@@ -2,6 +2,7 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/perf.h>
 #include <graphics/ime.h>
 #include <graphics/permissions.h>
 #include <graphics/animation.h>
@@ -992,6 +993,7 @@ enum class SheetComposePhase
 struct SheetComposeContinuation
 {
     uint64_t          started_ns;
+    GraphicsPerfStamp performance;
     size_t            entry_count, next_entry;
     int               peek_x, peek_y;
     SheetComposePhase phase;
@@ -1001,6 +1003,7 @@ static SheetComposeContinuation g_sheet_compose;
 
 static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect)
 {
+    GraphicsPerfScope performance(GFXPERF_PUBLISH);
     G2DSurfaceView composed{}, output{};
     if (g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ) !=
         G2D_OK)
@@ -1010,10 +1013,13 @@ static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &
     const G2DSurfaceDesc output_desc{sht->scrx, sht->scry, uint64_t(sht->fbc->pixels_per_scan_line) * 4,
                                      rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
     const G2DRect        damage{rect.x1, rect.y1, uint32_t(rect.x2 - rect.x1), uint32_t(rect.y2 - rect.y1)};
-    return g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
-                            G2D_ACCESS_WRITE) == G2D_OK &&
-           g2d_blit(&output, rect.x1, rect.y1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) ==
-               G2D_OK;
+    const bool result =
+        g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
+                         G2D_ACCESS_WRITE) == G2D_OK &&
+        g2d_blit(&output, rect.x1, rect.y1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) ==
+            G2D_OK;
+    performance.finish(result, result ? uint64_t(damage.width) * damage.height * 4 : 0);
+    return result;
 }
 
 static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2, bool resume = false,
@@ -1024,6 +1030,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     {
         g_sheet_compose                  = {};
         g_sheet_compose.started_ns       = nanoTime();
+        g_sheet_compose.performance      = graphics_perf_begin(GFXPERF_COMPOSE);
+        GraphicsPerfScope snapshot_performance(GFXPERF_SNAPSHOT);
         compose_entry *entries           = NULL;
         size_t         entry_count       = 0;
         bool           snapshot_ready    = false;
@@ -1066,11 +1074,16 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
 
         if (!snapshot_ready)
         {
+            graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance, 0, false);
             try_write_serial_fmt("Sheet snapshot was invalidated before capture.\n");
             SheetIsRefreshing = false;
             refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
             return false;
         }
+        uint64_t snapshot_bytes = 0;
+        for (size_t i = 0; i < entry_count; ++i)
+            snapshot_bytes += uint64_t(entries[i].copy_width) * entries[i].copy_height * sizeof(SHEET_BUFFER);
+        snapshot_performance.finish(true, snapshot_bytes);
 
         // The private capture is retained across PENDING. No live SHEET pointer
         // reaches the command recorder, and a new rectangle cannot reuse these
@@ -1093,6 +1106,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         G2D_OK)
     {
         g_sheet_compose.active = false;
+        graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance, 0, false);
         SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
@@ -1214,6 +1228,9 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     }
     g_sheet_compose.active = false;
     SheetIsRefreshing      = false;
+    graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance,
+                      compose_status == G2D_OK ? uint64_t(damage.width) * damage.height * 4 : 0,
+                      compose_status == G2D_OK);
     if (compose_status != G2D_OK)
     {
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
@@ -1287,6 +1304,7 @@ static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect
 static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
 {
     if (sht == NULL || sheet_damage_rect_empty(frame)) return;
+    GraphicsPerfScope performance(GFXPERF_FBDEV);
 
     if (fbdev_ready()) {
         fbdev_present_kernel_region((uint32_t)frame->x1, (uint32_t)frame->y1,
@@ -1294,6 +1312,7 @@ static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
     } else {
         serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
     }
+    performance.finish(true, uint64_t(frame->x2 - frame->x1) * (frame->y2 - frame->y1) * 4);
 }
 
 struct SheetFrameContinuation

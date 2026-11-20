@@ -54,6 +54,7 @@ class GpuTests(unittest.TestCase):
                 *(str(ROOT / "kmod/graphics/gpu" / name) for name in
                   ("intel_backend.cpp", "intel_device.cpp", "intel_display.cpp", "intel_ring.cpp", "intel_memory.cpp",
                    "intel_command.cpp", "managed_compositor.cpp")),
+                str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
                 "-Wl,--wrap=g2d_register_driver3", "-o", str(binary),
@@ -72,6 +73,7 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/managed_compositor_harness.cpp"),
                 str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
                 "-Wl,--wrap=g2d_surface_create", "-o", str(binary),
@@ -124,6 +126,7 @@ class GpuTests(unittest.TestCase):
                 *(str(ROOT / "kmod/graphics/gpu" / name) for name in
                   ("intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp", "intel_skylake_backend.cpp", "intel_memory.cpp",
                    "intel_command.cpp")),
+                str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in ("surface.cpp", "cpu.cpp")),
                 "-o", str(binary),
             ], check=True)

@@ -74,6 +74,10 @@ static void graphics_gpu_service()
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
 }
+static void graphics_perf_service()
+{
+    assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
+}
 static void scheduler_yield()
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);

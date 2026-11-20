@@ -36,10 +36,23 @@ def digest(path):
 
 
 def records(text, prefix):
+    decoder = json.JSONDecoder()
     result = []
-    for line in text.splitlines():
+    for line in text.splitlines(keepends=True):
         if prefix in line:
-            result.append(json.loads(line.split(prefix, 1)[1]))
+            payload = line.split(prefix, 1)[1].lstrip()
+            try:
+                record, end = decoder.raw_decode(payload)
+            except json.JSONDecodeError:
+                # The serial file is read while the guest can still be writing a
+                # record. Ignore only an unfinished tail; a complete malformed
+                # line remains a verifier error.
+                if line.endswith(('\n', '\r')):
+                    raise
+                continue
+            if payload[end:].strip():
+                raise ValueError('Trailing data after ' + prefix.rstrip())
+            result.append(record)
     return result
 
 
@@ -161,7 +174,8 @@ def dwarf_schema(module):
 
 
 class RenderVM(TerminalVM):
-    def __init__(self, folder, image, module):
+    def __init__(self, folder, image, module, *, native_gl=False, native_2d=False, memory_mib=1024,
+                 gpu_interface='vga'):
         folder.mkdir()
         super().__init__(folder)
         self.module = module
@@ -169,15 +183,24 @@ class RenderVM(TerminalVM):
         self.schema = dwarf_schema(module) if not shutil.which('gdb') else None
         self.menu_entered = False
         command = ['qemu-system-x86_64', '-machine', 'q35', '-accel', 'tcg', '-cpu', 'max',
-                   '-m', '1024', '-smp', '4', '-bios', str(ROOT / 'OVMF.fd'), '-display', 'none',
+                   '-m', str(memory_mib), '-smp', '4', '-bios', str(ROOT / 'OVMF.fd'), '-display', 'none',
                    '-monitor', f'unix:{folder}/hmp.sock,server=on,wait=off', '-no-reboot',
                    '-serial', 'file:' + str(folder / 'serial.log'), '-nic', 'none',
                    '-drive', f'if=none,id=system,format=raw,file={image},cache=writeback',
                    '-device', 'ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=system,bootindex=0']
+        if native_gl:
+            command[command.index('-display') + 1] = 'sdl,gl=on'
+            command.extend(['-vga', 'none', '-device',
+                            'virtio-vga-gl' if gpu_interface == 'vga' else 'virtio-gpu-gl-pci'])
+        elif native_2d:
+            command.extend(['-vga', 'none', '-device',
+                            'virtio-vga' if gpu_interface == 'vga' else 'virtio-gpu-pci'])
         (folder / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
         self.output = (folder / 'qemu.log').open('wb')
         self.process = subprocess.Popen(command, cwd=ROOT, stdout=self.output, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, env={**os.environ, 'TMPDIR': str(folder)})
+                                        stdin=subprocess.DEVNULL,
+                                        env={**os.environ, 'TMPDIR': str(folder),
+                                             **({'SDL_VIDEODRIVER': 'x11'} if native_gl else {})})
 
     def healthy(self):
         text = super().healthy()
@@ -187,12 +210,15 @@ class RenderVM(TerminalVM):
         for row in records(text, 'G2D_QEMU_FRAME '):
             assert row['mismatches'] == 0, row
         assert 'startup timed out' not in text, text[-4000:]
+        for marker in ('Kernel heap extend failed', 'Sheet snapshot allocation failed', 'Failed to allocate memory!!!',
+                       'Video Initialize Failed', 'UNSUPPORTED_PIXEL_FORMAT'):
+            assert marker not in text, 'Desktop memory/rendering failure: ' + marker + '\n' + text[-4000:]
         return text
 
-    def window_state(self):
+    def window_state(self, *, include_fullscreen=False):
         if self.observer is None:
             self.observer = GuiWindowProbe(module=self.module, serial=self.serial(), _schema_output=self.schema)
-        return self.observer.snapshot(self)
+        return self.observer.snapshot(self, include_fullscreen=include_fullscreen)
 
     def move_to(self, x, y):
         if self.observer is None:
@@ -225,9 +251,16 @@ class RenderVM(TerminalVM):
         time.sleep(.5)
 
     def probe_window(self):
-        result = self.window_state()
-        assert result['available'], result
-        return next(window for window in result['windows'] if 'G2D Render Regression' in window['title'])
+        deadline = time.monotonic() + 5
+        while True:
+            result = self.window_state()
+            if result['available']:
+                return next(window for window in result['windows'] if 'G2D Render Regression' in window['title'])
+            if not any('window lifetime gate is busy' in item for item in result.get('diagnostics', [])):
+                assert result['available'], result
+            if time.monotonic() >= deadline:
+                assert result['available'], result
+            time.sleep(.05)
 
     def login(self, signup=False):
         self.wait(lambda: 'Creating User Process. Process Name: login' in self.serial(), 180, 'login')
@@ -251,7 +284,7 @@ class RenderVM(TerminalVM):
             self.process.wait(timeout=15)
         self.output.close()
         (self.work / 'input.json').write_text(json.dumps(self.timeline, indent=2) + '\n')
-        assert self.process.returncode == 0, self.process.returncode
+        assert self.process.returncode == 0, ('QEMU exit', self.process.returncode, str(self.work / 'qemu.log'))
 
 
 def copy_image(source, destination):
@@ -298,6 +331,9 @@ def exercise(vm, full):
     assert capture['status'] == 0 and capture['width'] == 1280 and capture['height'] == 768, capture
     report['capture'] = capture
     if full:
+        def file_manager_windows():
+            return [row for row in vm.window_state().get('windows', []) if row.get('app') == 'fmanager']
+
         for index in range(15):
             previous = vm.serial().count('Creating User Process. Process Name: fmanager')
             vm.click(286, 12)
@@ -307,9 +343,35 @@ def exercise(vm, full):
             for _ in range(3):
                 if not vm.approve_permission():
                     break
+        # Keep the existing launch cadence. Verify the complete resulting stack
+        # instead of inserting a per-window throttle that can hide pressure.
+        def record_complete_stack():
+            windows = file_manager_windows()
+            if len(windows) < 15:
+                return False
+            # Retain the accepted, gate-validated snapshot. A second immediate
+            # read can legitimately report unavailable while the live GUI gate
+            # is busy; that must not erase the stack just observed by this wait.
+            report['file_manager_windows'] = windows
+            return True
+
+        vm.wait(record_complete_stack, 60, 'fifteen-file-manager-windows')
+        assert len(report['file_manager_windows']) >= 15
         vm.screenshot('fifteen-file-managers')
+        previous_fullscreen = {row['window'] for row in vm.window_state(include_fullscreen=True).get('windows', [])
+                               if row['type'] == 2}
         vm.click(321, 12)
         vm.wait(lambda: 'Creating User Process. Process Name: ctrlmenu' in vm.serial(), 60, 'control-center')
+        def control_center_windows():
+            # This ABI's create_window_fscr does not copy the supplied title.
+            # Observe the newly created fullscreen node rather than treating a
+            # process-start string or an absent title as a completed window.
+            return [row for row in vm.window_state(include_fullscreen=True).get('windows', [])
+                    if row['type'] == 2 and row['window'] not in previous_fullscreen]
+
+        vm.wait(lambda: bool(control_center_windows()), 60, 'control-center-window')
+        report['control_center_window'] = control_center_windows()[0]
+        assert report['control_center_window']['geometry'] == {'bx': 0, 'by': 0, 'width': 1280, 'height': 768}
         time.sleep(3)
         vm.screenshot('control-center')
         vm.click(600, 88)
@@ -318,7 +380,8 @@ def exercise(vm, full):
         time.sleep(1)
         vm.screenshot('appearance')
         report['file_managers'] = 15
-    report['frames'] = records(vm.serial(), 'G2D_QEMU_FRAME ')
+        report['full_desktop_acceptance'] = True
+    report['frames'] = records(vm.healthy(), 'G2D_QEMU_FRAME ')
     assert all(row['mismatches'] == 0 for row in report['frames'])
     return report
 
@@ -327,7 +390,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', type=Path, required=True)
     parser.add_argument('--artifact-dir', type=Path, required=True)
-    parser.add_argument('--reference', default='HEAD', help='revision before the 2D layer')
+    parser.add_argument('--reference', default='1c9c88d071d245dffaa2300fd34ee770aa667c1f',
+                        help='reference revision; default is the commit immediately before the 2D layer')
     parser.add_argument('--resume', action='store_true', help='reuse this runner\'s completed signup fixture')
     parser.add_argument('--queue-probe', action='store_true', help='stage an optional module to check the real 2D worker')
     args = parser.parse_args()
@@ -369,7 +433,13 @@ def main():
     results = {'signup': True, 'kernel_probe': False, 'ready_override': False, 'cpus': 4, 'accel': 'tcg',
                'kernel_sha256': digest(work / 'kernel.krl') if (work / 'kernel.krl').exists() else None,
                'candidate_sha256': digest(candidate),
-               'reference_sha256': digest(reference)}
+               'reference_sha256': digest(reference),
+               'reference_revision': subprocess.check_output(
+                   ['git', 'rev-parse', args.reference], cwd=ROOT, text=True).strip(),
+               'reference_sources_sha256': {str(path.relative_to(work / 'reference-source')): digest(path)
+                                            for path in sorted((work / 'reference-source').rglob('*.cpp'))},
+               'reference_uses_2d_api': any(b'g2d_' in path.read_bytes()
+                                            for path in (work / 'reference-source').rglob('*.cpp'))}
     for name, module in (('reference', reference), ('candidate', candidate)):
         suffix = 0
         folder = work / name
@@ -399,7 +469,7 @@ def main():
     assert results['source_image_unchanged']
     results['status'] = 'PASS'
     (work / 'result.json').write_text(json.dumps(results, indent=2, ensure_ascii=False) + '\n')
-    print('PASS signup/login, exact legacy-renderer crops, native pixel/capture checks, drag/resize and 15 launches:', work)
+    print('PASS signup/login, exact reference-renderer crops, native pixel/capture checks, drag/resize and 15 launches:', work)
 
 
 if __name__ == '__main__':

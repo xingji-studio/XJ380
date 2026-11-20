@@ -28,6 +28,7 @@ class SheetDamageTests(unittest.TestCase):
                             "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/sheet_damage_harness.cpp"),
                             str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                            str(ROOT / "tests/graphics_perf_disabled.cpp"),
                             str(ROOT / "kernel/graphics2d/surface.cpp"),
                             str(ROOT / "kernel/graphics2d/cpu.cpp"),
                             str(ROOT / "kernel/graphics2d/driver.cpp"),

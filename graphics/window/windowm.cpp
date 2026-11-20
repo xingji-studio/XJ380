@@ -1472,6 +1472,13 @@ bool close_window_and_task(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL || !window_contains(xwmi, windowls)) return false;
 
+    // Opt-in clients can cancel work and retire their windows themselves.
+    // Ordinary windows retain the existing close/owner-termination behavior.
+    if (windowls->client_close_request)
+    {
+        do_message(MSG_CLOSE, 0, 0, windowls->WinMPf, windowls->w_task);
+        return true;
+    }
     show_desktop_remove_window(windowls);
     tcb_t current_win_task = windowls->w_task;
     delete_window(xwmi, sht, windowls);
