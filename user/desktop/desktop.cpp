@@ -1524,7 +1524,7 @@ static void open_desktop_icon_on_double_click(int x, int y)
     // The message thread must not read/parse settings between the two clicks.
     UINT64 double_click_ns = __atomic_load_n(&g_double_click_ns, __ATOMIC_ACQUIRE);
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
-                           now_ns - g_last_click_ns <= double_click_ns;
+                           now_ns - g_last_click_ns < double_click_ns;
     if (is_double_click)
     {
         reset_desktop_double_click();

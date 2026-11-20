@@ -186,6 +186,19 @@ int main()
     now_ns += 700000000ULL;
     click();
     assert(launches == 1); // Updated user preferences still take effect.
+
+    configured_timeout = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS;
+    load_mouse_settings();
+    assert(g_double_click_ns == 1000000000ULL);
+    const UINT64 intervals[] = {900000000ULL, 999999999ULL, 1000000000ULL, 1000000001ULL};
+    for (UINT64 interval : intervals)
+    {
+        reset();
+        click();
+        now_ns += interval - 30000000ULL; // click() advances another 30ms before release.
+        click();
+        assert(launches == (interval < 1000000000ULL ? 1U : 0U));
+    }
 }
 """
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INPUT_DEFAULTS = [0, 40, 500, 500, 100, 500]
+INPUT_DEFAULTS = [0, 40, 500, 500, 100, 1000]
 CUSTOM_INPUT = {
     "keyboard_layout": 1,
     "keyboard_repeat_rate": 25,
@@ -209,7 +209,7 @@ class LoginInputSettingsTests(unittest.TestCase):
         self.assertEqual(self.last_language_snapshot, 0)
 
     def test_complete_settings_keep_custom_input(self):
-        for interval in (100, 400, 500, 2000):
+        for interval in (100, 400, 500, 1000, 2000):
             with self.subTest(double_click_ms=interval):
                 settings = {**COMPLETE_SETTINGS, "mouse_double_click": interval}
                 expected = [*list(CUSTOM_INPUT.values())[:-1], interval]
@@ -245,7 +245,7 @@ class LoginInputSettingsTests(unittest.TestCase):
                     self.assertEqual(persisted[key], value)
 
     def test_missing_input_keys_use_defaults_without_losing_existing_values(self):
-        self.migrate({"mouse_pointer_speed": 150}, [0, 40, 500, 500, 150, 500])
+        self.migrate({"mouse_pointer_speed": 150}, [0, 40, 500, 500, 150, 1000])
 
     def test_invalid_input_keys_use_defaults(self):
         self.migrate(

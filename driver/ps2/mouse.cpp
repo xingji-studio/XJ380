@@ -1374,7 +1374,7 @@ void process_mouse_button()
         uint64_t double_click_ns =
             __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED) * 1000000ULL;
         if (ms_dec.first_click && click_time >= ms_dec.click_time &&
-            click_time - ms_dec.click_time <= double_click_ns)
+            click_time - ms_dec.click_time < double_click_ns)
         {
             ms_dec.first_click  = false;
             ms_dec.double_click = true;

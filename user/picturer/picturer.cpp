@@ -605,7 +605,7 @@ static void handle_message(const PicturerMessage &message)
         {
             UINT64 now = xapi_GetTimeNano();
             int dx = x - g_last_click_x, dy = y - g_last_click_y;
-            if (g_last_click_ns && now >= g_last_click_ns && now - g_last_click_ns <= g_double_click_ns &&
+            if (g_last_click_ns && now >= g_last_click_ns && now - g_last_click_ns < g_double_click_ns &&
                 dx >= -5 && dx <= 5 && dy >= -5 && dy <= 5)
             {
                 if (g_view.fit) zoom_at(1, x, y);

@@ -233,7 +233,7 @@ void register_click(int x, int y, UINT64 timestamp)
     UINT64 current_time = timestamp;
 
     if (click_on_file && first_click && current_time >= clicktime_recorder &&
-        current_time - clicktime_recorder <= fm_double_click_timeout_ns() &&
+        current_time - clicktime_recorder < fm_double_click_timeout_ns() &&
         current_file_index == last_click_file_index)
     {
         double_click = true;
