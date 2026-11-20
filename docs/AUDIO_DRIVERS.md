@@ -31,10 +31,41 @@ AUDIO_DEVICE=ac97 DEBUG=0 SUDO=0 KVM=0 ./ninja justrun
 AUDIO_DEVICE=hda DEBUG=0 SUDO=0 KVM=0 ./ninja justrun
 ```
 
-默认仍为 HDA。`HDA_CODEC` 仅用于 HDA，宿主输出继续由 `AUDIO_BACKEND` 指定。
+默认仍为 HDA。`HDA_CODEC` 仅用于 HDA，宿主输出由 `AUDIO_BACKEND` 指定。
 VMware 关机后可在测试副本 `.vmx` 中设置 `sound.present = "TRUE"`，并选择
 `sound.virtualDev = "es1371"` 或 `"hdaudio"`。Intel ICH AC’97 与 ES1371 是不同的 PCI 控制器；
 QEMU 的 `ES1370` 也不能用于证明 ES1371 驱动通过测试。
+
+### QEMU 宿主音频自动选择
+
+主工程 `run` / `justrun` 默认使用 `AUDIO_BACKEND=auto`。启动时先查询当前 QEMU 编译支持的
+后端，再依次探测输出初始化；仅列在帮助中或存在套接字不能算作连接成功。
+
+- 优先 PulseAudio，依次检查 `PULSE_SERVER`、WSLg `/mnt/wslg/PulseServer` 和
+  `$XDG_RUNTIME_DIR/pulse/native`。未设置运行目录时检查 `/run/user/<uid>/pulse/native`；
+  未显式设置 `PULSE_SERVER` 时也尝试 PulseAudio 自身的默认连接方式。
+- 然后尝试已编译的 PipeWire、CoreAudio、DirectSound、sndio，再尝试 SDL，最后是 ALSA / OSS。
+  SDL 保留 `out.buffer-count=8`；`SDL_AUDIODRIVER` 未设置或为 `pulseaudio` 时先尝试通过 SDL
+  连接已知 PulseAudio 服务器，然后尝试 SDL 的环境默认设置。
+- 每个候选用相同的 QEMU、sudo 设置及音频环境启动暂停的无磁盘实例，仅创建 HDA 输出，
+  不执行来宾代码，不创建来宾网卡、不录音、不改写镜像或原有串口日志。初始化限时五秒，
+  同时检查 QMP 就绪和音频错误，防止 QEMU 报错后继续无声运行被误认为通过。
+- 终端打印选中后端及被跳过候选的原因。所有候选失败时明确报错；不会自动选择 `none`、
+  WAV 文件输出或需要外部客户端的 DBus / SPICE 后端。
+
+WSLg 可直接运行：
+
+```sh
+AUDIO_BACKEND=auto DEBUG=0 SUDO=0 KVM=0 ./ninja justrun
+```
+
+显式指定任何其他 `AUDIO_BACKEND` 会跳过检测，例如
+`AUDIO_BACKEND=pa,server=unix:/mnt/wslg/PulseServer`、`AUDIO_BACKEND=sdl,out.buffer-count=8`
+或无声测试用的 `AUDIO_BACKEND=none`。使用 sudo 时显式传递显示和音频环境变量，
+避免依赖 `sudo -E` 的完整环境保留。`SUDO`、`DEBUG`、`KVM` 的默认值不随音频选择改变。
+
+检测只证明启动时能够初始化输出，不代表整首音乐连续性、物理扬声器音量或运行期间服务状态
+已经通过验证。上述选择逻辑仅适用于主工程启动脚本，不改变 VMware 和来宾驱动。
 
 ## 2026-11-12 实测
 

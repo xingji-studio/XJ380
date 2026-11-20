@@ -527,7 +527,7 @@ class ImageBuildOptionTests(unittest.TestCase):
             build = load("qemu_staging_" + prefix.name, prefix / "tools/ninja_build.py")
             for usb in ("0", "1"):
                 with mock.patch.dict(os.environ, {"VDISK_IMAGE": "out/OS,ext4 image.img", "SUDO": "0",
-                                                  "USB_BOOT": usb}), \
+                                                  "USB_BOOT": usb, "AUDIO_BACKEND": "none"}), \
                      mock.patch.object(build, "ovmf_firmware", return_value=Path("/tmp/OVMF.fd"), create=True):
                     command = shlex.split(build.qemu_cmd())
                 drive = command[command.index("-drive") + 1]

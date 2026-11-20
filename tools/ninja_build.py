@@ -6,8 +6,10 @@ import glob
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -28,8 +30,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # explicit HDA_CODEC override for other hosts/codecs.
 DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
 
-# Queue eight SDL callbacks to cover observed display-mainloop delays.
-DEFAULT_AUDIO_BACKEND = "sdl,out.buffer-count=8"
+DEFAULT_AUDIO_BACKEND = "auto"
+# Retain the tuned SDL queue when native host audio is unavailable.
+SDL_AUDIO_BACKEND = "sdl,out.buffer-count=8"
 
 # The kernel/driver/lib sources live inside the provider repository recorded in
 # tools/kernel_provider.json.  Resolve these paths from the manifest instead of
@@ -594,11 +597,156 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
-def qemu_cmd() -> str:
-    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
-    sudo_cmd = ""
+def qemu_prefix(audio_env: dict[str, str] | None = None) -> list[str]:
+    """Use the same executable, identity and audio environment for probes and the VM."""
+    audio_env = audio_env or {}
     if env_bool("SUDO", "1"):
-        sudo_cmd = f"sudo -E env DISPLAY={os.environ.get('DISPLAY', '')} XAUTHORITY={os.environ.get('XAUTHORITY', '')} "
+        settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
+        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
+                     "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
+                     "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if name in os.environ:
+                settings[name] = os.environ[name]
+        settings.update(audio_env)
+        # Some sudo implementations ignore -E; pass the required variables explicitly.
+        return ["sudo", "-E", "env", *(f"{name}={value}" for name, value in settings.items()),
+                "qemu-system-x86_64"]
+    if audio_env:
+        return ["env", *(f"{name}={value}" for name, value in audio_env.items()), "qemu-system-x86_64"]
+    return ["qemu-system-x86_64"]
+
+
+def qemu_audio_drivers() -> set[str]:
+    try:
+        result = subprocess.run(qemu_prefix() + ["-audiodev", "help"], cwd=ROOT, capture_output=True,
+                                text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SystemExit(f"Cannot list QEMU audio backends: {error}") from error
+    if result.returncode:
+        raise SystemExit(f"Cannot list QEMU audio backends: {result.stderr.strip() or result.stdout.strip()}")
+    return {line.strip() for line in (result.stdout + result.stderr).splitlines()
+            if re.fullmatch(r"[a-z][a-z0-9_-]*", line.strip())}
+
+
+def qemu_audio_candidates(drivers: set[str]) -> list[tuple[str, dict[str, str]]]:
+    servers = []
+    if env("PULSE_SERVER", ""):
+        servers.append(os.environ["PULSE_SERVER"])
+    runtime = Path(env("XDG_RUNTIME_DIR", "") or f"/run/user/{os.getuid()}")
+    for path in (Path("/mnt/wslg/PulseServer"), runtime / "pulse/native"):
+        try:
+            if not path.is_socket():
+                continue
+        except OSError:
+            continue
+        server = "unix:" + str(path)
+        if server not in servers:
+            servers.append(server)
+
+    candidates = []
+    if "pa" in drivers:
+        candidates.extend(("pa,server=" + server.replace(",", ",,"), {}) for server in servers)
+        if not env("PULSE_SERVER", ""):
+            candidates.append(("pa", {}))
+    for driver in ("pipewire", "coreaudio", "dsound", "sndio"):
+        if driver in drivers:
+            candidates.append((driver, {}))
+    if "sdl" in drivers:
+        if env("SDL_AUDIODRIVER", "") in ("", "pulseaudio"):
+            candidates.extend((SDL_AUDIO_BACKEND, {"SDL_AUDIODRIVER": "pulseaudio", "PULSE_SERVER": server})
+                              for server in servers)
+        candidates.append((SDL_AUDIO_BACKEND, {}))
+    for driver in ("alsa", "oss"):
+        if driver in drivers:
+            candidates.append((driver, {}))
+    return candidates
+
+
+def stop_audio_probe(process: subprocess.Popen) -> None:
+    # Probes may include sudo. Terminate the process group so a timed-out
+    # connection cannot leave a detached QEMU holding a host audio device.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+
+
+def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
+    """Check output initialization without disks, guest NICs, recording or guest execution."""
+    command = qemu_prefix({**audio_env, "LC_ALL": "C"}) + [
+        "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
+        "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
+        "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
+        "-device", DEFAULT_HDA_CODEC + ",audiodev=snd0",
+    ]
+    requests = "\n".join(json.dumps({"execute": name, "id": name})
+                         for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
+    try:
+        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as error:
+        return str(error)
+    try:
+        output, errors = process.communicate(requests, timeout=5)
+    except subprocess.TimeoutExpired:
+        stop_audio_probe(process)
+        return "audio initialization timed out after 5 seconds"
+    except BaseException:
+        stop_audio_probe(process)
+        raise
+    if process.returncode:
+        return errors.strip() or f"QEMU exited with status {process.returncode}"
+
+    # A successful QEMU exit does not imply a usable output: SDL/ALSA can
+    # fail to open a voice while the VM continues running without sound.
+    failure = re.search(r"(?im)^.*(?:using timer.based audio emulation|"
+                        r"(?:audio|sdl|pulseaudio|pipewire|alsa|oss|coreaudio|dsound|sndio)"
+                        r"[^\n]*(?:fail|could not|cannot|can't|error|not available|not found)).*$", errors)
+    if failure:
+        return failure.group(0).strip()
+    for line in output.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(message, dict) and message.get("id") == "query-status"
+                and message.get("return", {}).get("running") is False):
+            return None
+    return "QEMU did not confirm paused audio-device initialization"
+
+
+def auto_qemu_audio() -> tuple[str, dict[str, str]]:
+    drivers = qemu_audio_drivers()
+    failures = []
+    for backend, audio_env in qemu_audio_candidates(drivers):
+        reason = probe_qemu_audio(backend, audio_env)
+        if reason is None:
+            print(f"QEMU audio: selected {backend}", flush=True)
+            if audio_env:
+                print("QEMU audio environment: " + shlex.join(f"{key}={value}" for key, value in audio_env.items()),
+                      flush=True)
+            return backend, audio_env
+        detail = reason.replace("\n", " ")[:500]
+        failures.append(f"  {backend}: {detail}")
+        print(f"QEMU audio: rejected {backend}: {detail}", file=sys.stderr, flush=True)
+    details = "\n".join(failures) or "  No supported playback backend was found."
+    raise SystemExit("No working QEMU audio output was found.\n" + details +
+                     "\nSet AUDIO_BACKEND explicitly to override detection; AUDIO_BACKEND=none starts without sound.")
+
+
+def qemu_cmd(*, audio_backend: str | None = None) -> str:
+    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
+    backend = env("AUDIO_BACKEND", DEFAULT_AUDIO_BACKEND) if audio_backend is None else audio_backend
+    backend, audio_env = auto_qemu_audio() if backend == "auto" else (backend, {})
+    prefix = shlex.join(qemu_prefix(audio_env))
     kvm_flag = "--enable-kvm -cpu host" if env_bool("KVM", "1") else "-cpu max"
     image = shlex.quote(env("VDISK_IMAGE", "XJ380.img").replace(",", ",,"))
     if env_bool("USB_BOOT", "0"):
@@ -620,11 +768,11 @@ def qemu_cmd() -> str:
     else:
         raise ValueError("AUDIO_DEVICE must be hda, sb16 or ac97")
     return (
-        f"{sudo_cmd}qemu-system-x86_64 --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
+        f"{prefix} --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
         f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -object rng-builtin,id=rng0 -device virtio-rng-pci,rng=rng0 -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
-        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
+        f"-serial file:serial.log -audiodev {shlex.quote(backend + ',id=snd0')} "
         f"{audio}"
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
@@ -632,8 +780,11 @@ def qemu_cmd() -> str:
 
 
 def run_qemu() -> None:
+    command = qemu_cmd()
     (ROOT / "serial.log").unlink(missing_ok=True)
-    shell(qemu_cmd())
+    # Preserve the PATH and environment used by the probes; a login shell can
+    # replace them before QEMU starts.
+    run(shlex.split(command))
 
 
 def clean() -> None:
