@@ -27,6 +27,7 @@
     "special/xtui.cpp",
     "special/xinstaller.cpp",
     "special/serial_overlay.cpp",
+    "kernel/serial_log.cpp",
     "kernel/highlight_notice.cpp",
     "kernel/clipboard.cpp",
     "kernel/screen_capture_notice.cpp",

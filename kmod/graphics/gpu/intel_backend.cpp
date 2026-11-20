@@ -63,6 +63,7 @@ G2DStatus HaswellBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
 {
     if (checked_ || device_.healthy() || pending_.sequence) return G2D_BUSY;
     G2DStatus result = device_.start(pci, transport);
+    write_serial_fmt("gpu haswell: device start status=%d\n", int(result));
     if (result == G2D_OK) result = self_test();
     checked_ = result == G2D_OK;
     write_serial_fmt("gpu haswell: BLT self-test status=%d\n", int(result));

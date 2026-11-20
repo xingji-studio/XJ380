@@ -9,6 +9,7 @@
 #include <krlibc.h>
 #include <proto.hpp>
 #include <rtc.h>
+#include <serial_log.h>
 #include <task/scheduler.h>
 #include <wsod.h>
 #include <wsod_product.h>
@@ -543,6 +544,7 @@ void prepare(void *)
 extern "C" void serial_crash_record(const char *data, size_t length)
 {
     if (__atomic_load_n(&frozen, __ATOMIC_ACQUIRE)) return;
+    serial_log_append(data, length);
     while (length)
     {
         uint64_t sequence = __atomic_fetch_add(&log_sequence, 1ULL, __ATOMIC_RELAXED);

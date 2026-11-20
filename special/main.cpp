@@ -1,5 +1,6 @@
 #include <net/xnet_provider.h>
 #include <wsod_product.h>
+#include <serial_log.h>
 #include <input_method.h>
 #include "../OpenXJ380/kernel/build_settings.h"
 #include "../kernel/build_config.h"
@@ -1129,6 +1130,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     // output remains synchronous until this handoff succeeds.
     boot_debug::begin(fbc, BootStep::SerialRuntime);
     if (!serial_runtime_start()) write_serial_string("Serial TX worker initialization failed.\n");
+    if (!serial_log_start()) write_serial_string("Serial file worker initialization failed.\n");
     boot_debug::returned(fbc, BootStep::SerialRuntime);
     acpi_runtime_start(&BootConfig);
     write_serial_string("Process Reaper is ready\n");

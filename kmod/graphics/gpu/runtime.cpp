@@ -50,16 +50,27 @@ DisplayState state;
 bool configured_auto()
 {
     auto *file = vfs_open("/config/graphics/backend.conf");
-    if (!file) return true;
+    if (!file)
+    {
+        write_serial_string("gpu desktop: backend policy=auto source=missing-config\n");
+        return true;
+    }
     char           value[16]{};
     const uint64_t size  = file->size;
     const size_t   count = size < sizeof(value) ? vfs_read(file, value, 0, size) : 0;
     vfs_close(file);
-    if (count != size || !count || size >= sizeof(value)) return false;
+    if (count != size || !count || size >= sizeof(value))
+    {
+        write_serial_fmt("gpu desktop: backend policy=rejected size=%llu read=%llu\n", size, uint64_t(count));
+        return false;
+    }
     size_t end = count;
     while (end && (value[end - 1] == '\n' || value[end - 1] == '\r' || value[end - 1] == ' '))
         --end;
-    return end == 4 && !memcmp(value, "auto", 4);
+    const bool automatic = end == 4 && !memcmp(value, "auto", 4);
+    const bool cpu       = end == 3 && !memcmp(value, "cpu", 3);
+    write_serial_fmt("gpu desktop: backend policy=%s source=config\n", automatic ? "auto" : cpu ? "cpu" : "invalid");
+    return automatic;
 }
 
 G2DSurfaceView mirror_view()
@@ -217,95 +228,159 @@ bool graphics_gpu_present_stats(GraphicsGpuPresentStats *stats)
 
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
 {
-    if (!graphics_gpu_is_worker() || state.selected || !fbdev_ready()) return;
+    if (!graphics_gpu_is_worker() || state.selected) return;
+    if (!fbdev_ready())
+    {
+        write_serial_string("gpu desktop: selection skipped reason=fbdev-not-ready\n");
+        return;
+    }
     state.firmware = &framebuffer;
-    if (!gpu_boot_display_ready()) return;
+    if (!gpu_boot_display_ready())
+    {
+        static bool reported;
+        if (!reported) write_serial_string("gpu desktop: selection waiting reason=boot-display-not-ready\n");
+        reported = true;
+        return;
+    }
     state.selected = true;
-    if (!configured_auto() || g2d_driver_capabilities()) return;
+    if (!configured_auto()) return;
+    const uint64_t capabilities = g2d_driver_capabilities();
+    if (capabilities)
+    {
+        write_serial_fmt("gpu desktop: selection skipped reason=existing-driver caps=%llx\n", capabilities);
+        return;
+    }
     // Until multi-output routing is implemented, only take over a single known
     // primary device. Never reset an unrelated adapter selected by PCI order.
     GpuPciDevice pci{}, second{};
-    if (gpu_pci_device(0, &pci) != G2D_OK || gpu_pci_device(1, &second) == G2D_OK ||
-        !((pci.vendor == 0x1af4 && pci.device == 0x1050) || (pci.vendor == 0x15ad && pci.device == 0x0405) ||
-          gpu::HaswellGpu::supports(pci) || gpu::SkylakeGpu::supports(pci)))
+    const G2DStatus pci_status = gpu_pci_device(0, &pci);
+    if (pci_status != G2D_OK)
+    {
+        write_serial_fmt("gpu desktop: selection skipped reason=no-primary-device status=%d\n", int(pci_status));
         return;
+    }
+    write_serial_fmt("gpu desktop: primary vendor=%x device=%x\n", pci.vendor, pci.device);
+    if (gpu_pci_device(1, &second) == G2D_OK)
+    {
+        write_serial_fmt("gpu desktop: selection skipped reason=multiple-devices secondary=%x:%x\n",
+                         second.vendor, second.device);
+        return;
+    }
+    if (!((pci.vendor == 0x1af4 && pci.device == 0x1050) || (pci.vendor == 0x15ad && pci.device == 0x0405) ||
+          gpu::HaswellGpu::supports(pci) || gpu::SkylakeGpu::supports(pci)))
+    {
+        write_serial_string("gpu desktop: selection skipped reason=unsupported-device\n");
+        return;
+    }
     const uint64_t bytes = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution * 4;
     if (!framebuffer.horizontal_resolution || !framebuffer.vertical_resolution ||
         framebuffer.pixels_per_scan_line < framebuffer.horizontal_resolution || bytes > 64U * 1024 * 1024 ||
         uint64_t(framebuffer.horizontal_resolution) * framebuffer.vertical_resolution > 8U * 1024 * 1024)
+    {
+        write_serial_fmt("gpu desktop: selection skipped reason=framebuffer-layout size=%ux%u pitch=%u\n",
+                         framebuffer.horizontal_resolution, framebuffer.vertical_resolution,
+                         framebuffer.pixels_per_scan_line);
         return;
+    }
     state.firmware            = &framebuffer;
     state.pci                 = pci;
     state.mirror              = framebuffer;
     state.mirror.frame_buffer = static_cast<uint8_t *>(malloc(bytes));
-    if (!state.mirror.frame_buffer) return;
+    if (!state.mirror.frame_buffer)
+    {
+        write_serial_fmt("gpu desktop: selection failed reason=mirror-allocation bytes=%llu\n", bytes);
+        return;
+    }
     memcpy(state.mirror.frame_buffer, framebuffer.frame_buffer, bytes);
     G2DSurfaceDesc desc = mirror_view().desc;
     desc.stride_bytes   = uint64_t(desc.width) * 4;
     G2DStatus result    = g2d_surface_create(&desc, &state.surface);
-    if (result != G2D_OK) return;
+    if (result != G2D_OK)
+    {
+        write_serial_fmt("gpu desktop: selection failed reason=surface-create status=%d\n", int(result));
+        return;
+    }
     // Prepare all legacy display producers BEFORE a device reset invalidates GOP.
     // Storage is deliberately never freed: a concurrent fbdev writer may have
     // captured the previous target, matching its existing nonatomic copy semantics.
-    if (!serial_overlay_set_target(&state.mirror) || !fbdev_set_present_target(&state.mirror)) return;
+    if (!serial_overlay_set_target(&state.mirror))
+    {
+        write_serial_string("gpu desktop: selection failed reason=overlay-target\n");
+        return;
+    }
+    if (!fbdev_set_present_target(&state.mirror))
+    {
+        write_serial_string("gpu desktop: selection failed reason=fbdev-target\n");
+        return;
+    }
     result = g2d_runtime_start();
     if (result != G2D_OK)
     {
+        write_serial_fmt("gpu desktop: selection failed reason=runtime-start status=%d\n", int(result));
         serial_overlay_set_target(state.firmware);
         fbdev_set_present_target(state.firmware);
         return;
     }
+    const auto step = [](const char *phase, G2DStatus status) {
+        write_serial_fmt("gpu desktop: init step=%s status=%d\n", phase, int(status));
+        return status;
+    };
     if (pci.vendor == 0x1af4)
     {
         state.renderer = &state.virgl;
-        result         = state.virgl.initialize(pci);
-        if (result == G2D_OK) result = state.virgl.configure_display(desc.width, desc.height);
-        if (result == G2D_OK) result = state.virgl.install();
+        result         = step("virgl-initialize", state.virgl.initialize(pci));
+        if (result == G2D_OK)
+            result = step("display-configure", state.virgl.configure_display(desc.width, desc.height));
+        if (result == G2D_OK) result = step("driver-register", state.virgl.install());
         if (result == G2D_OK) state.registered = true;
-        if (result == G2D_OK) result = state.virgl.install_display();
+        if (result == G2D_OK) result = step("display-register", state.virgl.install_display());
     }
     else if (gpu::SkylakeGpu::supports(pci))
     {
-        state.renderer = &state.skylake;
-        result         = state.skylake.initialize(pci);
+        state.renderer          = &state.skylake;
+        result                  = step("skylake-initialize", state.skylake.initialize(pci));
         const uint64_t physical = uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer)));
-        if (result == G2D_OK) result = state.skylake.configure_display(mirror_view().desc, physical);
-        if (result == G2D_OK) result = state.skylake.install();
+        if (result == G2D_OK)
+            result = step("display-configure", state.skylake.configure_display(mirror_view().desc, physical));
+        if (result == G2D_OK) result = step("driver-register", state.skylake.install());
         if (result == G2D_OK) state.registered = true;
-        if (result == G2D_OK) result = state.skylake.install_display();
+        if (result == G2D_OK) result = step("display-register", state.skylake.install_display());
     }
     else if (pci.vendor == 0x8086)
     {
         state.renderer = &state.haswell;
-        result         = state.haswell.initialize(pci);
+        result         = step("haswell-initialize", state.haswell.initialize(pci));
         // The boot FrameBufferConfig uses the permanent HHDM aperture alias.
         // Compare its physical BAR offset with the live hardware surface, not
         // PRI_SURF (whose MMIO read has a documented flip-reverting side effect).
         const uint64_t physical = uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer)));
-        if (result == G2D_OK) result = state.haswell.configure_display(mirror_view().desc, physical);
-        if (result == G2D_OK) result = state.haswell.install();
+        if (result == G2D_OK)
+            result = step("display-configure", state.haswell.configure_display(mirror_view().desc, physical));
+        if (result == G2D_OK) result = step("driver-register", state.haswell.install());
         if (result == G2D_OK) state.registered = true;
-        if (result == G2D_OK) result = state.haswell.install_display();
+        if (result == G2D_OK) result = step("display-register", state.haswell.install_display());
     }
     else
     {
         state.renderer = &state.vmware;
-        result         = state.vmware.initialize(pci, desc.width, desc.height);
-        if (result == G2D_OK) result = state.vmware.install();
+        result         = step("vmware-initialize", state.vmware.initialize(pci, desc.width, desc.height));
+        if (result == G2D_OK) result = step("driver-register", state.vmware.install());
         if (result == G2D_OK) state.registered = true;
-        if (result == G2D_OK) result = state.vmware.install_display();
+        if (result == G2D_OK) result = step("display-register", state.vmware.install_display());
     }
     write_serial_fmt("gpu desktop: initialize vendor=%x device=%x status=%d\n", pci.vendor, pci.device, int(result));
     if (result == G2D_OK)
-        state.output = Output::Accelerated;
+    {
+        state.output           = Output::Accelerated;
+    }
     else if (state.registered)
         begin_recovery();
     else
     {
-        const G2DStatus stopped = pci.vendor == 0x1af4            ? state.virgl.stop()
+        const G2DStatus stopped = pci.vendor == 0x1af4             ? state.virgl.stop()
                                   : gpu::SkylakeGpu::supports(pci) ? state.skylake.stop()
                                   : pci.vendor == 0x8086           ? state.haswell.stop()
-                                                                  : state.vmware.stop();
+                                                                   : state.vmware.stop();
         if (stopped == G2D_OK)
         {
             if (pci.vendor == 0x8086)

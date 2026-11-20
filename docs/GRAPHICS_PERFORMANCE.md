@@ -130,5 +130,8 @@ CPU 命令计数只统计 managed 队列内的 CPU 命令，legacy CPU 合成不
 这些是不同操作集合的聚合经过时间，不能相加或用最大值拼出一帧延迟。
 `open` 的 app-call 和 `drag` 的 fbdev-copy 各有一个采样边界未完成项，照片没有显示阶段失败。
 原照片及逐行人工转录保存在本地 `out/graphics-perf-20261120/intel-6300u/`，未取得 guest 文本日志。
+新版会把启动串口记录保存在 `/var/log/xj380/serial-current.log`；系统盘不可写时尝试
+`/tmp/xj380-serial.log`。登录后直接取该文件，无需抢拍右下角调试框，详见
+[串口日志文件](SERIAL_LOGGING.md)。已交付的旧 ISO 不含此功能，不能从中补取已经覆盖的记录。
 下一步需核对启动时的 `gpu skylake:` 自测与 `gpu desktop:` 初始化/回退日志，先定位原生后端
 未启用的具体环节，再安排 Intel 路径性能优化；本组结果不作为 GPU 加速性能验收。
