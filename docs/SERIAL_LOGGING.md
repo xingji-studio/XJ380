@@ -21,6 +21,20 @@
 `init step` 区分驱动初始化、显示验证和注册，原有自测/回退日志也会保留。
 配置为默认 `auto` 并不保证硬件准入或自测通过；文件日志不会放宽这些检查。
 
+## 6300U 日志诊断安装镜像（2026-11-20）
+
+本轮文件为 `out/serial-log-delivery/XJ380-6300U-serial-20261120.iso`，校验值见同目录
+`SHA256SUMS`。镜像由 `./ninja -f build.ninja installer.iso -j4` 生成，使用新版原生安装程序，
+默认后端为 `auto`。它包含启动日志保存和图形调用计数修复，用于定位 Intel 初始化未启用的环节。
+
+该 ISO 已完成独立 QEMU 安装、12,209 条系统记录的完整读回、根分区和 EFI 分区检查，
+以及两次不挂载 ISO 的正常登录、桌面和文件管理器验证。ext4 上的早期 GPU 日志保留成功，
+第二轮的 `serial-previous.log` 与第一轮的 `serial-current.log` 逐字节一致。
+原始结果和截图保存在同目录的 `installed-iso-validation/`；这些检查不代表 Intel 实机加速通过。
+
+在 6300U 上安装后保持默认配置，登录后等待约 10 秒，再打开全屏窗口复现刷新，提供完整
+`serial-current.log` 即可继续定位；若已经重启，同时保留 `serial-previous.log`。
+
 ## 收集和写入方式
 
 从产品内核的早期串口记录钩子开始收集，早于 VFS、堆和调度器初始化。记录点只做固定容量

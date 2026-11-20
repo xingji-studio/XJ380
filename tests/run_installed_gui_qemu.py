@@ -40,6 +40,10 @@ def prepare(args):
     (case / "source.iso").symlink_to(source_case / "source.iso")  # Provenance only; never attached.
     source_disk = args.disk.resolve() if args.disk else source_case / "data.img"
     native.run("cp", "--sparse=always", "--", source_disk, case / "data.img")
+    if original.get("partitioned"):
+        # Keep the installed UEFI state with its disk. Each cold boot owns its
+        # writable pflash copy, including when it continues an earlier boot.
+        shutil.copyfile(source_disk.parent / "firmware.fd", case / "firmware.fd")
     plan = dict(original, work=str(work), boot_installed=True, cases=[{
         "bus": "ahci", "source_iso": str(case / "source.iso"),
         "source_iso_sha256": native.sha(case / "source.iso"), "target_initially_zero": False}])
