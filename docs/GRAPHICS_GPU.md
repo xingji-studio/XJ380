@@ -263,21 +263,33 @@ devices are enumerated from the existing PCI discovery results. It preserves BAR
 assignments and exports only a copy plus a kernel-owned PCI cookie. BAR reads and
 writes go through the existing per-device PCI access methods.
 
-The graphics MMIO aperture reserves `[ffff807f00000000, ffff807f40000000)` for the
+The graphics MMIO aperture reserves `[ffffc07f00000000, ffffc07f40000000)` for the
 boot lifetime. This is a dedicated one-GiB virtual reservation within the already
-shared upper-half HHDM PML4 slot. Future HHDM expansion must exclude this virtual
-reservation. Mapping fails if that region is already mapped; it never splits a
+shared kernel-heap PML4 slot, beginning 508 GiB above the default heap base and
+beyond its two-GiB growth limit. The earlier HHDM reservation could collide with
+dense firmware mappings and report `NO_MEMORY` without physical RAM exhaustion.
+Heap expansion and other virtual allocators must preserve this reservation.
+Mapping fails if that region is already mapped; it never splits a
 huge mapping or overwrites a leaf. BAR offset/length/address arithmetic is
 validated before allocation. Mapping uses supervisor, writable, NX, 4 KiB leaves
 and an actual UC entry selected from the current CPU's PAT. It does not change
 the firmware's identity map, HHDM mappings, PAT, MTRRs or GOP address.
 
 Intermediate tables are zeroed before atomic publication. Allocation and loser
-reclamation occur without spin locks. The permanent HHDM root is already shared
+reclamation occur without spin locks. The permanent heap root is already shared
 with existing address spaces; the mapper verifies that the current root shares
 it. Tables and MMIO aliases are boot-lived, including partially mapped failed
 requests. The aperture bounds failed-request leakage. This is not a general
 unmap/reuse API.
+
+`tests/test_gpu_platform.py` runs the production mapper against independent sparse
+and fully populated firmware page tables, existing process roots, occupied huge
+and small leaves, allocation failure, PAT selection and invalid BAR ranges.
+Only the privileged PAT read is replaced by a host register adapter. The dense
+firmware case fails at the old address and passes at the new reservation without
+changing firmware mappings. This is a page-table regression, not evidence that a
+particular Intel laptop's uninstrumented startup failure occurred at that step.
+Paging and PAT layouts follow the [Intel SDM](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html).
 
 DMA allocations are page-aligned, zeroed, contiguous physical RAM below 4 GiB.
 Normal x86 coherent WB RAM is used for queues and backing, with publication and

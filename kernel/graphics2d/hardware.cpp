@@ -9,22 +9,32 @@
 #include "internal.h"
 
 namespace {
-constexpr uint64_t kMmioBase  = 0xffff807f00000000ULL;
+// The kernel heap establishes this shared PML4 entry before process creation.
+// Its first 2 GiB are reserved for heap growth; this aperture starts at 508 GiB.
+// The firmware owns the HHDM's original PDPT and may densely map all of it.
+constexpr uint64_t kMmioBase  = 0xffffc07f00000000ULL;
 constexpr uint64_t kMmioBytes = 1ULL << 30;
 uint64_t           mmio_cursor;
 uint32_t           boot_display_ready;
+
+bool map_failure(const char *reason, uint64_t address, uint64_t entry, int level)
+{
+    write_serial_fmt("gpu MMIO: map failed reason=%s virtual=%llx level=%d entry=%llx\n",
+                     reason, address, level, entry);
+    return false;
+}
 
 bool map_page(uint64_t address, uint64_t physical, uint64_t flags)
 {
     auto    *root    = reinterpret_cast<uint64_t *>(get_kernel_pagedir()->table);
     auto    *current = reinterpret_cast<uint64_t *>(get_current_directory()->table);
     unsigned slot    = (address >> 39) & 511;
-    // The HHDM's permanent upper-half root is shared by previously created address spaces.
+    // The heap's permanent upper-half root is shared by previously created address spaces.
     // Never create a new PML4 slot here: an older process would not inherit that mapping.
     uint64_t entry = __atomic_load_n(root + slot, __ATOMIC_ACQUIRE);
     if (!(entry & PTE_PRESENT) || (entry & PTE_HUGE) ||
         (__atomic_load_n(current + slot, __ATOMIC_ACQUIRE) & PTE_ADDR_MASK) != (entry & PTE_ADDR_MASK))
-        return false;
+        return map_failure("unshared-root", address, entry, 4);
     auto *table = static_cast<uint64_t *>(phys_to_virt(entry & PTE_ADDR_MASK));
     for (int shift = 30; shift >= 21; shift -= 9)
     {
@@ -33,7 +43,7 @@ bool map_page(uint64_t address, uint64_t physical, uint64_t flags)
         if (!entry)
         {
             uint64_t frame = alloc_frames(1);
-            if (!frame) return false;
+            if (!frame) return map_failure("page-table-allocation", address, 0, shift == 30 ? 3 : 2);
             memset(phys_to_virt(frame), 0, 4096);
             uint64_t expected    = 0;
             uint64_t replacement = frame | PTE_PRESENT | PTE_WRITEABLE;
@@ -45,14 +55,17 @@ bool map_page(uint64_t address, uint64_t physical, uint64_t flags)
                 entry = expected;
             }
         }
-        if ((entry & (PTE_PRESENT | PTE_HUGE | PTE_USER)) != PTE_PRESENT) return false;
+        if ((entry & (PTE_PRESENT | PTE_HUGE | PTE_USER)) != PTE_PRESENT)
+            return map_failure("occupied-table", address, entry, shift == 30 ? 3 : 2);
         table = static_cast<uint64_t *>(phys_to_virt(entry & PTE_ADDR_MASK));
     }
     uint64_t expected = 0;
     // Never replace an existing leaf or split a huge mapping. Tables/aliases live until shutdown,
     // so concurrent bootstrap page-table snapshots cannot observe reclaimed storage.
-    return __atomic_compare_exchange_n(table + ((address >> 12) & 511), &expected, physical | flags, false,
-                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (!__atomic_compare_exchange_n(table + ((address >> 12) & 511), &expected, physical | flags, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return map_failure("occupied-leaf", address, expected, 1);
+    return true;
 }
 
 uint64_t uncached_flags()
@@ -145,7 +158,11 @@ G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
     if (!bytes || bytes > (1ULL << 30)) return G2D_INVALID;
     uint64_t pages    = (bytes + 4095) / 4096;
     uint64_t physical = alloc_frames_dma32((size_t)pages);
-    if (!physical) return G2D_NO_MEMORY;
+    if (!physical)
+    {
+        write_serial_fmt("gpu DMA: allocation failed bytes=%llu pages=%llu limit=32-bit\n", bytes, pages);
+        return G2D_NO_MEMORY;
+    }
     void *data = phys_to_virt(physical);
     memset(data, 0, (size_t)pages * 4096);
     *buffer = {physical, pages * 4096, data};
