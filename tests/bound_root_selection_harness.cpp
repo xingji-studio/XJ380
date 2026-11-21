@@ -50,6 +50,7 @@ static bool root_probe_partition(const char *) { ++legacy_probes; return true; }
 static bool mount_named_root_fallback() { ++fallback_calls; return false; }
 static int vfs_mount(const char *, vfs_node_t) { ++legacy_mounts; return VFS_STATUS_SUCCESS; }
 struct RootHalt {};
+namespace boot_debug { static void root_status(const char *, int, uint64_t, uint64_t) {} }
 [[noreturn]] static void root_mount_halt() { throw RootHalt{}; }
 static int ext4fs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *binding)
 {
