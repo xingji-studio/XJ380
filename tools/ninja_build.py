@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -511,6 +512,17 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
         command += ["--fat-mib", os.environ["VDISK_FAT_MIB"]]
     run(command)
     reset_dir(vdisk_root, explain_fix=True)
+
+
+def portable_usb() -> None:
+    # One disposable stage, removed after success or failure. The completed
+    # regular image is the only large retained artifact.
+    image = ROOT / env("USB_IMAGE", "XJ380-USB.img")
+    with tempfile.TemporaryDirectory(prefix="xj380-usb-stage-", dir=env("USB_WORK_DIR", "/var/tmp")) as folder:
+        root = Path(folder) / "root"
+        stage_full_system(root, include_linux_compat=True, filesystem="fat32")
+        run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
+             "--size-mib", env("USB_SIZE_MIB", "4096"), "--esp-mib", env("USB_ESP_MIB", "64")])
 
 
 def prepare_fat32_installer_boot(root: Path) -> None:
@@ -1168,6 +1180,7 @@ def main() -> None:
         "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,
         "installer-iso": installer_iso,
