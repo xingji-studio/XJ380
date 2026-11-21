@@ -208,14 +208,15 @@ def inspect_guest_jar(path, expected_class):
 
 
 def boot(image, folder, run_id, cpus, timeout, gui_regression=False, *, qemu="qemu-system-x86_64", tcg_thread="multi",
-         network_args=None, service_probe=None, accel="tcg"):
+         network_args=None, service_probe=None, accel="tcg", memory_mib=2048):
     folder.mkdir(exist_ok=True)
     for name in ("serial.log", "hmp.sock", "gdb.sock"):
         (folder / name).unlink(missing_ok=True)
     vm = JdkVM(folder)
     assert accel in ("tcg", "kvm")
+    assert isinstance(memory_mib, int) and 512 <= memory_mib <= 32768
     command = [qemu, "-accel", "tcg,thread=" + tcg_thread if accel == "tcg" else "kvm",
-               "-machine", "q35", "-cpu", "max" if accel == "tcg" else "host", "-m", "2048", "-smp", str(cpus),
+               "-machine", "q35", "-cpu", "max" if accel == "tcg" else "host", "-m", str(memory_mib), "-smp", str(cpus),
                "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
                f"unix:{folder}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
                "-gdb", f"unix:{folder}/gdb.sock,server=on,wait=off", *(network_args or ["-nic", "none"]),

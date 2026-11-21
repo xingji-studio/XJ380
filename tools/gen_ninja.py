@@ -1592,6 +1592,8 @@ def main() -> None:
         "resources/jdk17/jdk17-service-regression", "tools/maven_runtime.py",
         "resources/maven17/runtime.lock.json", "resources/maven17/mvn17", "resources/maven17/SOURCE.md",
         "resources/maven17/jdk17-maven-regression",
+        "tools/minecraft_runtime.py", "resources/minecraft17/runtime.lock.json",
+        "resources/minecraft17/minecraft17", "resources/minecraft17/SOURCE.md",
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/service").rglob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()
