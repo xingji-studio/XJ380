@@ -45,7 +45,8 @@ struct Device
     bool                                 boot_ready{true}, refuse_tail{}, consume{true};
     bool                                 render_active{}, corrupt_render_pixels{}, lose_render_mode{};
     bool                                 skip_render_stores{};
-    bool                                 refuse_render_stop{}, fail_bcs_restart{};
+    uint32_t                             corrupt_render_from{};
+    bool                                 refuse_render_stop{}, fail_bcs_recheck{};
     uint32_t                             fail_allocation{};
     bool                                 refuse_flip{};
     uint32_t                             flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
@@ -368,8 +369,9 @@ struct Device
                                         params[6], params[7]));
             }
         ++render_draws;
-        if (corrupt_render_pixels) put32(out + params[3], get32(out + params[3]) ^ 1);
-        if (fail_bcs_restart) fail_allocation = allocations + 1;
+        if (corrupt_render_pixels || (corrupt_render_from && render_submissions >= corrupt_render_from))
+            put32(out + params[3], get32(out + params[3]) ^ 1);
+        if (fail_bcs_recheck) fail_allocation = allocations + 1;
     }
 
     void render_event(uint32_t flags, uint32_t id)
@@ -1178,17 +1180,29 @@ void render_ownership_and_retry()
         assert(gpu.wait({91, 2}) == G2D_OK);
         assert(gpu.stop() == G2D_OK && d.resets == 2 && d.memory.empty() && d.table == d.original);
     }
-    for (bool no_stores : {false, true})
+    for (unsigned rejection = 0; rejection < 4; ++rejection)
     {
         Device              d;
         gpu::SkylakeBackend backend;
         auto                io  = d.io();
         d.registers[0x229c]     = 0;
-        d.corrupt_render_pixels = !no_stores;
-        d.skip_render_stores = no_stores;
+        d.corrupt_render_pixels = rejection == 0;
+        d.skip_render_stores = rejection == 1;
+        d.corrupt_render_from = rejection >= 2 ? rejection : 0;
+        d.firmware_display();
+        const auto firmware = d.firmware;
         assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-        assert(d.render_submissions == 1); // The rejected RCS is never tried again in this boot.
-        assert(d.fills + d.copies == 16); // BCS pixels were independently re-tested after a complete stop/restart.
+        assert(d.render_submissions == (rejection >= 2 ? rejection : 1)); // No retry of the rejected RCS.
+        assert(d.fills + d.copies == 16); // The original BCS owner passed an independent second pixel test.
+        unsigned bcs_starts = 0;
+        for (const auto &write : d.writes)
+        {
+            if (write[0] == kControl && (write[1] & 1)) ++bcs_starts;
+            assert(write[0] != kControl || write[1] != 0);
+            assert((write[0] != kPower && write[0] != kRenderWake) || write[1] != 0x00010000);
+        }
+        // Ring/status plus the two bounded overlap-copy scratch surfaces.
+        assert(bcs_starts == 1 && d.memory.size() == 4 && d.firmware == firmware);
         assert(backend.install() == G2D_OK);
         assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
         G2DSurface *surface{};
@@ -1209,6 +1223,53 @@ void render_ownership_and_retry()
                 assert(std::memcmp(static_cast<uint8_t *>(pixels.view.pixels) + y * desc.stride_bytes + x * 4,
                                    &color, 4) == 0);
         assert(g2d_cpu_end(&pixels, nullptr) == G2D_OK);
+        // Partial acceleration must remain usable across CPU alpha fallback,
+        // then return to BCS without retiring the device or replaying pixels.
+        G2DSurface *source{};
+        assert(g2d_surface_create(&desc, &source) == G2D_OK);
+        std::vector<uint8_t> input(desc.stride_bytes * desc.height, 0), expected(input.size(), 0);
+        G2DSurfaceMap source_map{};
+        assert(g2d_cpu_begin(source, G2D_ACCESS_WRITE, &source_map) == G2D_OK);
+        for (uint32_t y = 0; y < desc.height; ++y)
+            for (uint32_t x = 0; x < desc.width; ++x)
+            {
+                const uint32_t offset = y * desc.stride_bytes + x * 4;
+                const G2DColor foreground{uint8_t(x * 17), uint8_t(y * 31), 73, uint8_t(x * 19 + y * 7)};
+                std::memcpy(input.data() + offset, &foreground, 4);
+                std::memcpy(static_cast<uint8_t *>(source_map.view.pixels) + offset, &foreground, 4);
+            }
+        assert(g2d_cpu_end(&source_map, nullptr) == G2D_OK);
+        G2DSurfaceView reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        const G2DSurfaceView source_view{desc, input.data(), input.size(), G2D_ACCESS_READ};
+        const G2DRect all{0, 0, desc.width, desc.height}, moved{0, 0, 10, 5};
+        assert(g2d_fill_rect(&reference, &all, color) == G2D_OK);
+        assert(g2d_composite(&reference, 0, 0, &source_view, &all, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        assert(g2d_blit(&reference, 2, 1, &reference, &moved, G2D_COPY_RGBA, 0) == G2D_OK);
+        const G2DCommand mixed[]{
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, all, 0, 0, color, 0},
+            {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, surface, source, all, 0, 0, {}, 0},
+            {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, surface, surface, moved, 2, 1, {}, 0},
+        };
+        unsigned device_commands = 0, cpu_commands = 0;
+        // Match the compositor's ordered capability groups. An atomic frame
+        // containing an unsupported operation may itself choose the CPU.
+        for (const auto &operation : mixed)
+        {
+            assert(g2d_submit_frame(&operation, 1, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            assert(g2d_fence_info(fence, &info) == G2D_OK);
+            device_commands += info.device_commands;
+            cpu_commands += info.cpu_commands;
+            g2d_fence_release(fence);
+        }
+        assert(device_commands == 2 && cpu_commands == 1);
+        assert(g2d_cpu_begin(surface, G2D_ACCESS_READ, &pixels) == G2D_OK);
+        for (uint32_t y = 0; y < desc.height; ++y)
+            assert(!std::memcmp(static_cast<uint8_t *>(pixels.view.pixels) + y * desc.stride_bytes,
+                                expected.data() + y * desc.stride_bytes, desc.width * 4));
+        assert(g2d_cpu_end(&pixels, nullptr) == G2D_OK);
+        assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        g2d_surface_release(source);
         g2d_surface_release(surface);
         assert(g2d_unregister_driver(&backend) == G2D_OK);
         registered_context = nullptr;
@@ -1224,7 +1285,7 @@ void backend_pixel_rejection_failures()
         gpu::SkylakeBackend backend;
         auto io = d.io();
         d.registers[0x229c] = 0;
-        d.corrupt_render_pixels = d.fail_bcs_restart = true;
+        d.corrupt_render_pixels = d.fail_bcs_recheck = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_NO_MEMORY);
         assert(backend.install() == G2D_DEVICE_LOST);
         assert(d.render_submissions == 1 && d.fills + d.copies == 8);
