@@ -44,6 +44,8 @@ struct Device
     uint64_t                             render_context{};
     bool                                 boot_ready{true}, refuse_tail{}, consume{true};
     bool                                 render_active{}, corrupt_render_pixels{}, lose_render_mode{};
+    bool                                 skip_render_stores{};
+    bool                                 refuse_render_stop{}, fail_bcs_restart{};
     uint32_t                             fail_allocation{};
     bool                                 refuse_flip{};
     uint32_t                             flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
@@ -167,6 +169,7 @@ struct Device
         if (offset == 0x20d0)
         {
             assert(value == 0x00010001);
+            if (device.refuse_render_stop && device.render_draws) return;
             device.registers[offset] = 3;
             return;
         }
@@ -360,11 +363,13 @@ struct Device
             {
                 const uint64_t source = src + params[1] + uint64_t(y) * params[0] + x * 4;
                 const uint64_t target = dst + params[3] + uint64_t(y) * params[2] + x * 4;
-                put32(target,
-                      pixel(mode, mode == 7 ? 0 : get32(source), mode == 7 ? 0 : get32(target), params[6], params[7]));
+                if (!skip_render_stores)
+                    put32(target, pixel(mode, mode == 7 ? 0 : get32(source), mode == 7 ? 0 : get32(target),
+                                        params[6], params[7]));
             }
         ++render_draws;
         if (corrupt_render_pixels) put32(out + params[3], get32(out + params[3]) ^ 1);
+        if (fail_bcs_restart) fail_allocation = allocations + 1;
     }
 
     void render_event(uint32_t flags, uint32_t id)
@@ -814,7 +819,7 @@ void managed_backend(bool render, bool firmware_output = false)
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
     assert(d.fills + d.copies == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 88U : 0U) && d.render_fences == (render ? 60U : 0U));
+    assert(d.render_draws == (render ? 89U : 0U) && d.render_fences == (render ? 61U : 0U));
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     if (firmware_output)
@@ -1173,14 +1178,75 @@ void render_ownership_and_retry()
         assert(gpu.wait({91, 2}) == G2D_OK);
         assert(gpu.stop() == G2D_OK && d.resets == 2 && d.memory.empty() && d.table == d.original);
     }
-    Device              d;
-    gpu::SkylakeBackend backend;
-    auto                io  = d.io();
-    d.registers[0x229c]     = 0;
-    d.corrupt_render_pixels = true;
-    assert(backend.initialize(d.descriptor(), &io) == G2D_DEVICE_LOST);
-    assert(backend.install() == G2D_DEVICE_LOST); // Exact-pixel failure must not advertise a working GPU.
-    assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
+    for (bool no_stores : {false, true})
+    {
+        Device              d;
+        gpu::SkylakeBackend backend;
+        auto                io  = d.io();
+        d.registers[0x229c]     = 0;
+        d.corrupt_render_pixels = !no_stores;
+        d.skip_render_stores = no_stores;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        assert(d.render_submissions == 1); // The rejected RCS is never tried again in this boot.
+        assert(d.fills + d.copies == 16); // BCS pixels were independently re-tested after a complete stop/restart.
+        assert(backend.install() == G2D_OK);
+        assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        G2DSurface *surface{};
+        const G2DSurfaceDesc desc{13, 7, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+        const G2DColor color{31, 97, 183, 255};
+        const G2DCommand command{sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 13, 7}, 0, 0, color, 0};
+        G2DFence *fence{};
+        assert(g2d_submit_frame(&command, 1, nullptr, 0, &fence) == G2D_OK);
+        assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+        G2DFenceInfo info{};
+        assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == 1 && !info.cpu_commands);
+        g2d_fence_release(fence);
+        G2DSurfaceMap pixels{};
+        assert(g2d_cpu_begin(surface, G2D_ACCESS_READ, &pixels) == G2D_OK);
+        for (uint32_t y = 0; y < desc.height; ++y)
+            for (uint32_t x = 0; x < desc.width; ++x)
+                assert(std::memcmp(static_cast<uint8_t *>(pixels.view.pixels) + y * desc.stride_bytes + x * 4,
+                                   &color, 4) == 0);
+        assert(g2d_cpu_end(&pixels, nullptr) == G2D_OK);
+        g2d_surface_release(surface);
+        assert(g2d_unregister_driver(&backend) == G2D_OK);
+        registered_context = nullptr;
+        registered_ops = {};
+        assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
+    }
+}
+
+void backend_pixel_rejection_failures()
+{
+    {
+        Device d;
+        gpu::SkylakeBackend backend;
+        auto io = d.io();
+        d.registers[0x229c] = 0;
+        d.corrupt_render_pixels = d.fail_bcs_restart = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_NO_MEMORY);
+        assert(backend.install() == G2D_DEVICE_LOST);
+        assert(d.render_submissions == 1 && d.fills + d.copies == 8);
+        assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
+    }
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child)
+    {
+        Device d;
+        gpu::SkylakeBackend backend;
+        auto io = d.io();
+        d.registers[0x229c] = 0;
+        d.corrupt_render_pixels = d.refuse_render_stop = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_TIMED_OUT);
+        assert(backend.install() == G2D_DEVICE_LOST && !g2d_driver_capabilities());
+        assert(d.render_submissions == 1 && d.fills + d.copies == 8);
+        assert(!d.memory.empty() && d.table != d.original && (d.registers[kAck] & 1));
+        _Exit(0); // Unacknowledged engine state must retain all DMA through power-off.
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 void dual_engine_quarantine()
@@ -1295,6 +1361,7 @@ int main()
     managed_backend(true, true);
     display_admission_and_changes();
     render_ownership_and_retry();
+    backend_pixel_rejection_failures();
     dual_engine_quarantine();
     std::puts(
         "Skylake Gen9: BCS/Execlists exact pixels, resident batches, display, retry and dual-engine quarantine passed");
