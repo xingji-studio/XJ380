@@ -205,6 +205,42 @@ static void inventory_integrity()
     assert(partition_gpt_disks[1].seen && partition_gpt_disks[1].complete);
     refused(); // An independently parsed empty GPT clone still makes disk GUID ambiguous.
 }
+static void larger_removable_media()
+{
+    for (unsigned corruption = 0; corruption < 5; ++corruption)
+    {
+        initialize();
+        auto *primary = reinterpret_cast<GPT_DPT *>(disk.data() + 512);
+        memcpy(disk.data() + 991 * 512, disk.data() + 1024, 128 * 128);
+        auto *backup = reinterpret_cast<GPT_DPT *>(disk.data() + 1023 * 512);
+        memcpy(backup, primary, sizeof(*backup));
+        backup->my_lba = 1023;
+        backup->alternate_lba = 1;
+        backup->partition_entry_lba = 991;
+        backup->header_crc32 = partition_crc32(backup, backup->header_size, true);
+        if (corruption == 1) backup->header_crc32 ^= 1;
+        if (corruption == 2) disk[991 * 512 + 56] ^= 1;
+        if (corruption == 3)
+        {
+            backup->disk_guid[0] ^= 1;
+            backup->header_crc32 = partition_crc32(backup, backup->header_size, true);
+        }
+        if (corruption == 4) memset(backup, 0, sizeof(*backup));
+        disk.resize(4096 * 512, 0); // Same image, larger USB capacity; no host GPT repair.
+        devices[0].size = disk.size();
+        partition_num = 0;
+        assert(parser_block_device(rootdir, devices[0], 0));
+        assert(partition_gpt_disks[0].complete == (corruption == 0));
+        if (!corruption)
+        {
+            const auto unchanged = disk;
+            mount_root();
+            assert(native_mounts == 1 && disk == unchanged && !writes && !legacy_mounts);
+        }
+        else refused();
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -214,5 +250,6 @@ int main(int argc, char **argv)
     identities_and_no_fallback();
     shared_esp_and_adapter_selection();
     inventory_integrity();
+    larger_removable_media();
     std::puts("actual GPT inventory/bound root selector/no-fallback: passed");
 }

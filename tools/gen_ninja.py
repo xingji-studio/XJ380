@@ -1629,6 +1629,14 @@ def main() -> None:
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     n.build(
+        ["usb.img", "XJ380-USB.img"],
+        "python_cmd",
+        all_deps,
+        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+                  "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
+        variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
+    )
+    n.build(
         ["installer.system.stage", "out/system-payload.pak",
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/BOOTX64.EFI"),
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/kernel.krl")],
