@@ -85,17 +85,17 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
             write_serial_fmt("gpu skylake: Gen9 Execlists exact-pixel self-test status=%d\n", int(result));
             if (pixel_mismatch)
             {
-                // Only a completed readback mismatch may take this route.
-                // Timeouts, lost modes or unknown DMA retain the fault owner.
-                // Reclaim NOTHING before stop acknowledges both engines, then
-                // build a fresh BCS owner and re-run its device pixel test.
-                result = stop();
-                write_serial_fmt("gpu skylake: RCS pixel rejection stop status=%d\n", int(result));
+                // A completed pixel rejection concerns RCS correctness. Keep
+                // the already tested BCS owner instead of tearing it down and
+                // making recovery depend on a second full-device startup.
+                result = disable_render();
+                write_serial_fmt("gpu skylake: RCS pixel rejection disable status=%d\n", int(result));
                 if (result == G2D_OK)
                 {
-                    result = device_.start(pci, transport);
-                    if (result == G2D_OK) result = self_test();
-                    write_serial_fmt("gpu skylake: BCS-only restart self-test status=%d\n", int(result));
+                    // BCS keeps its ring/fence sequence. Use a separate private
+                    // test generation, never replay its earlier accepted ticket.
+                    result = self_test(~uint64_t(76));
+                    write_serial_fmt("gpu skylake: retained BCS self-test status=%d\n", int(result));
                 }
             }
         }
@@ -422,12 +422,32 @@ G2DStatus SkylakeBackend::stop()
     if (result == G2D_OK)
     {
         scratch_[0] = scratch_[1] = nullptr;
+        render_test_[0] = render_test_[1] = nullptr;
         pending_                  = {};
     }
     return result;
 }
 
-G2DStatus SkylakeBackend::self_test()
+G2DStatus SkylakeBackend::disable_render()
+{
+    G2DStatus result = device_.disable_render();
+    if (result != G2D_OK) return result;
+    // These are unpublished self-test objects. Do not reclaim any of them
+    // until the RCS stop/reset above has acknowledged their final use.
+    IntelSurface **objects[]{render_test_, scratch_};
+    for (auto **group : objects)
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            result = device_.release(group[i]);
+            if (result != G2D_OK) return result;
+            group[i] = nullptr;
+        }
+    pending_ = {};
+    render_checked_ = false;
+    return G2D_OK;
+}
+
+G2DStatus SkylakeBackend::self_test(uint64_t generation)
 {
     uint64_t sequence = 0;
     for (uint32_t format = G2D_RGBA8888; format <= G2D_BGRA8888; ++format)
@@ -459,7 +479,7 @@ G2DStatus SkylakeBackend::self_test()
                              op.alpha_threshold};
             if (result == G2D_OK) result = g2d_execute(&cpu);
         }
-        const G2DDriverFence ticket{~uint64_t(75), ++sequence};
+        const G2DDriverFence ticket{generation, ++sequence};
         if (result == G2D_OK) result = encode(operations, 3, ticket);
         if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
         if (result == G2D_OK) pending_ = {};
@@ -482,7 +502,7 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
         expected[i] = observed[i] = 0x5a;
     G2DSurfaceView reference{desc, expected, sizeof(expected), G2D_ACCESS_READ_WRITE};
     G2DSurfaceView output{desc, observed, sizeof(observed), G2D_ACCESS_READ_WRITE};
-    IntelSurface *surface{};
+    IntelSurface *&surface = render_test_[0];
     G2DStatus result = device_.create(desc, &surface);
     if (result == G2D_OK) result = device_.upload(surface, reference);
     const G2DColor color{207, 51, 99, 128};
@@ -512,7 +532,11 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
             result         = G2D_DEVICE_LOST;
         }
     }
-    if (result == G2D_OK) result = device_.release(surface);
+    if (result == G2D_OK)
+    {
+        result = device_.release(surface);
+        if (result == G2D_OK) surface = nullptr;
+    }
     return result; // stop owns all failed or unacknowledged native resources.
 }
 
@@ -540,7 +564,7 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch)
             G2DSurfaceView       source{src_desc, input, bytes, G2D_ACCESS_READ_WRITE};
             G2DSurfaceView       reference{dst_desc, expected, bytes, G2D_ACCESS_READ_WRITE};
             G2DSurfaceView       output{dst_desc, observed, bytes, G2D_ACCESS_READ_WRITE};
-            IntelSurface        *src{}, *dst{};
+            IntelSurface        *&src = render_test_[0], *&dst = render_test_[1];
             result = device_.create(src_desc, &src);
             if (result == G2D_OK) result = device_.create(dst_desc, &dst);
             for (uint32_t y = 0; y < height; ++y)
@@ -627,8 +651,16 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch)
                     verify(true);
                 }
             }
-            if (result == G2D_OK) result = device_.release(src);
-            if (result == G2D_OK) result = device_.release(dst);
+            if (result == G2D_OK)
+            {
+                result = device_.release(src);
+                if (result == G2D_OK) src = nullptr;
+            }
+            if (result == G2D_OK)
+            {
+                result = device_.release(dst);
+                if (result == G2D_OK) dst = nullptr;
+            }
         }
     free(memory); // CPU staging was copied by upload and is never a DMA reference.
     return result;

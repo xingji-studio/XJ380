@@ -23,10 +23,12 @@ class SkylakeBackend {
   private:
     SkylakeGpu       device_;
     IntelSurface    *scratch_[2]{};
+    IntelSurface    *render_test_[2]{};
     G2DDriverFence   pending_{};
     bool             checked_{};
     bool             render_checked_{};
-    G2DStatus        self_test();
+    G2DStatus        self_test(uint64_t generation = ~uint64_t(75));
+    G2DStatus        disable_render();
     G2DStatus        render_probe(bool &pixel_mismatch);
     G2DStatus        render_self_test(bool &pixel_mismatch);
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);

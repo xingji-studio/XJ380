@@ -94,12 +94,18 @@ alias=0 byte=4 expected=148 observed=68`，完成状态为 `G2D_DEVICE_LOST (-5)
 该轮 full 最大 compose-wall 为 278.52 / 276.70 ms，fbdev-copy 为 133.53 / 132.49 ms；
 两个文件仍是 `caps=0 device=0 cpu=0`。它们不能作为 GPU 渲染变慢的测量。
 
-新的处理区分已完成读回的像素拒绝与无法确认的设备工作。像素拒绝后先停止并确认两套
-引擎，再完整释放旧私有资源，重新启动 BCS 并运行它自己的设备像素自测；只有成功才允许
-注册 fill/blit。整个启动内不再次尝试已拒绝的 RCS，也不公布 composite。停止失败、超时、
-丢失 mode 或未知 DMA 不走该重启捷径。BCS 重建或复测失败也不公布能力。原 RCS 错误日志
-保留，新的 `RCS pixel rejection stop` 与 `BCS-only restart self-test` 分别记录两步结果。
-已接受的原任务没有被 CPU 重放；新 BCS 自测使用全新私有资源。
+`f67e9b66` 在已完成的 RCS 像素拒绝后停止两套引擎、释放旧私有资源，再重建 BCS。
+用户反馈该版本的安装环境出现约 1 秒的刷新，尚无该次启动日志证明具体失败步骤。
+该恢复范围过大：RCS 正确性检查失败不应额外撤销已经验证的 BCS 所有权。
+
+当前处理只停止并确认 RCS，释放它的 context/ring/status/compute 和未发布的自测 Surface。
+BCS ring、状态页、GT forcewake、PCI bus master、GGTT arena 和固件显示持续保留，
+没有第二次 BCS start，也不关闭 BCS control。随后在同一 BCS 上复测设备像素；复测使用
+不同的私有 ticket generation，ring 内部序号持续递增，避免重用已经接受的 fence。
+只有复测成功才注册 fill/blit，不公布 composite，也不在本轮启动重试 RCS。
+`RCS pixel rejection disable` 和 `retained BCS self-test` 分别记录两步结果。
+停止失败、超时、丢失 mode 或未知 DMA 继续隔离并保留相关资源；BCS 复测失败不公布能力。
+已经接受的任务没有被 CPU 重放。
 
 RCS 完整自测前增加 8×2、64 字节 pitch 的独立填色探测，检查全部 64 个可见字节和不变的
 padding，不读取源像素、不做除法。`RCS fill probe changed/first-mismatch` 用于区分基本
@@ -111,6 +117,10 @@ dispatch/store 与复杂混色。通过后才运行原来的全部 alpha 检查�
 mirror 和局部 CPU 输出。它避免回到原先的直接固件 framebuffer 合成；尚未建立 owner 的
 早期失败继续保留旧直接输出行为。未确认的 DMA 仍不得重新输出或释放资源。
 
-新增设备模型覆盖错误像素、完成但完全不写像素、BCS 重建分配失败和 RCS 停止拒绝；
-前两项验证后续真实 BCS 操作、设备命令计数和像素，后两项验证不公布能力与必要的资源
-保留。启动状态测试检查 CPU mirror 的目标指针与停止确认，不仅检查日志文本。
+设备模型覆盖填色错误、完成但完全不写像素、后续混色错误、别名快照后的错误、BCS 复测
+分配失败和 RCS 停止拒绝。成功降级必须只有一次 BCS start、没有关闭 BCS 或 forcewake、
+固件像素不变、没有遗留 RCS 自测分配，并且仍可完成 BCS fill / CPU alpha / BCS blit。
+最终像素与 CPU 参考一致，设备和 CPU 命令计数分别为 2 和 1。失败用例验证不公布能力与
+必要的资源保留。启动状态测试检查 CPU mirror 的目标指针与停止确认，不仅检查日志文本。
+安装器源码与二进制保持 `f67e9b66`；此修正不包含安装界面改动。模型通过不等于 6300U
+实机性能通过，须以新版本设备日志与实际画面核验。
