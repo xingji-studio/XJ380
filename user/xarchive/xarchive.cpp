@@ -836,7 +836,7 @@ static void handle_click(int x, int y, UINT64 time)
         }
         int index = g_scroll + (y - LIST_TOP) / ROW_HEIGHT;
         if (index < 0 || index >= g_item_count) return;
-        bool double_click = index == g_last_click && time >= g_click_time && time - g_click_time < 450000000ULL;
+        bool double_click = index == g_last_click && time >= g_click_time && time - g_click_time < 1000000000ULL;
         g_last_click = index;
         g_click_time = time;
         if (double_click && !g_ctrl && !g_shift) { g_last_click = -1; activate(index); }
