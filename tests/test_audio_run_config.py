@@ -13,6 +13,17 @@ from tools import ninja_build
 
 
 class AudioRunConfigTests(unittest.TestCase):
+    def test_wayland_gtk_selects_x11_unless_explicit(self):
+        for override, expected in ((None, "x11"), ("wayland", "wayland")):
+            environment = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":0"}
+            if override is not None:
+                environment["GDK_BACKEND"] = override
+            with self.subTest(override=override), patch.dict(os.environ, environment, clear=True), \
+                 patch.object(ninja_build, "qemu_cmd", return_value="qemu-system-x86_64"), \
+                 patch.object(ninja_build, "run"), patch.object(ninja_build.Path, "unlink"):
+                ninja_build.run_qemu()
+                self.assertEqual(os.environ["GDK_BACKEND"], expected)
+
     def command(self, **overrides):
         with patch.dict(os.environ, overrides, clear=True), \
              patch.object(ninja_build, "auto_qemu_audio", return_value=(ninja_build.SDL_AUDIO_BACKEND, {})):
@@ -21,32 +32,32 @@ class AudioRunConfigTests(unittest.TestCase):
     def value(self, arguments, option):
         return arguments[arguments.index(option) + 1]
 
-    def test_defaults_keep_runtime_settings_and_disable_codec_timer(self):
+    def test_defaults_use_unprivileged_unpaused_qemu(self):
         arguments = self.command()
-        self.assertEqual(arguments[:6], ["sudo", "-E", "env", "DISPLAY=", "XAUTHORITY=", "qemu-system-x86_64"])
+        self.assertEqual(arguments[0], "qemu-system-x86_64")
         self.assertEqual(self.value(arguments, "--display"), "gtk")
         self.assertEqual(self.value(arguments, "-m"), "8192")
         self.assertEqual(self.value(arguments, "-smp"), "4")
         self.assertIn("--enable-kvm", arguments)
         self.assertEqual(self.value(arguments, "-cpu"), "host")
-        self.assertIn("-s", arguments)
-        self.assertIn("-S", arguments)
+        self.assertNotIn("-s", arguments)
+        self.assertNotIn("-S", arguments)
         self.assertEqual(self.value(arguments, "-audiodev"), "sdl,out.buffer-count=8,id=snd0")
         self.assertIn("ich9-intel-hda", arguments)
-        self.assertIn("hda-output,use-timer=off,audiodev=snd0", arguments)
+        self.assertIn("hda-output,audiodev=snd0", arguments)
 
     def test_explicit_audio_codec_display_and_cpu_count_overrides(self):
         arguments = self.command(AUDIO_BACKEND="pa", HDA_CODEC="hda-duplex,use-timer=on",
                                  DISPLAY_BACKEND="sdl", SMP="2")
         self.assertEqual(self.value(arguments, "-audiodev"), "pa,id=snd0")
         self.assertIn("hda-duplex,use-timer=on,audiodev=snd0", arguments)
-        self.assertNotIn("hda-output,use-timer=off,audiodev=snd0", arguments)
+        self.assertNotIn("hda-output,audiodev=snd0", arguments)
         self.assertEqual(self.value(arguments, "--display"), "sdl")
         self.assertEqual(self.value(arguments, "-smp"), "2")
         self.assertEqual(self.value(arguments, "-m"), "8192")
-        self.assertEqual(arguments[0], "sudo")
+        self.assertEqual(arguments[0], "qemu-system-x86_64")
         self.assertIn("--enable-kvm", arguments)
-        self.assertIn("-S", arguments)
+        self.assertNotIn("-S", arguments)
 
     def test_legacy_output_models(self):
         for choice, model in (("sb16", "sb16"), ("ac97", "AC97")):
@@ -59,7 +70,7 @@ class AudioRunConfigTests(unittest.TestCase):
     def test_explicit_sdl_queue_override_is_passed_through(self):
         arguments = self.command(AUDIO_BACKEND="sdl,out.buffer-count=4")
         self.assertEqual(self.value(arguments, "-audiodev"), "sdl,out.buffer-count=4,id=snd0")
-        self.assertIn("hda-output,use-timer=off,audiodev=snd0", arguments)
+        self.assertIn("hda-output,audiodev=snd0", arguments)
 
     def test_explicit_debug_sudo_and_kvm_disabling_remains_supported(self):
         arguments = self.command(DEBUG="0", SUDO="0", KVM="0")
@@ -70,7 +81,7 @@ class AudioRunConfigTests(unittest.TestCase):
         self.assertNotIn("-s", arguments)
         self.assertNotIn("-S", arguments)
         self.assertEqual(self.value(arguments, "-audiodev"), "sdl,out.buffer-count=8,id=snd0")
-        self.assertIn("hda-output,use-timer=off,audiodev=snd0", arguments)
+        self.assertIn("hda-output,audiodev=snd0", arguments)
 
 
 if __name__ == "__main__":

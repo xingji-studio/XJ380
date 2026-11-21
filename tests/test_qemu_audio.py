@@ -140,7 +140,7 @@ class AudioDiscoveryTests(unittest.TestCase):
         automatic.assert_not_called()
 
     def test_sudo_forwards_audio_and_graphics_settings_with_shell_quoting(self):
-        environment = {"AUDIO_BACKEND": "pa", "PULSE_SERVER": "unix:/tmp/sound socket;$(unused)",
+        environment = {"SUDO": "1", "AUDIO_BACKEND": "pa", "PULSE_SERVER": "unix:/tmp/sound socket;$(unused)",
                        "XDG_RUNTIME_DIR": "/tmp/session dir", "DISPLAY": ":0", "XAUTHORITY": "/tmp/auth file"}
         with patch.dict(os.environ, environment, clear=True):
             command = shlex.split(build.qemu_cmd())
