@@ -33,7 +33,8 @@ G2DStatus gpu_pci_device(uint32_t index, GpuPciDevice *device);
 uint32_t  gpu_pci_read32(const GpuPciDevice *device, uint32_t offset);
 void      gpu_pci_write32(const GpuPciDevice *device, uint32_t offset, uint32_t value);
 // New supervisor/NX/UC alias of a validated memory BAR slice, never an identity/HHDM remap.
-// The one-GiB graphics MMIO aperture at ffff807f00000000 is reserved for the entire boot.
+// The one-GiB graphics MMIO aperture at ffffc07f00000000 shares the heap's permanent
+// upper-half root, beyond its 2-GiB growth limit, and is reserved for the entire boot.
 G2DStatus gpu_mmio_map(const GpuPciDevice *device, uint32_t bar, uint64_t offset, uint64_t bytes, void **mapped);
 // Physically contiguous, page-aligned, zeroed, coherent x86 DMA memory below 4 GiB.
 // The driver must prove DMA stopped before freeing. A timeout alone is insufficient.

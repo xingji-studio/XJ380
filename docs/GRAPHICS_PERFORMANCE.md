@@ -145,3 +145,30 @@ CPU 命令计数只统计 managed 队列内的 CPU 命令，legacy CPU 合成不
 
 `test_graphics_perf.py` 直接执行生产分发器与计数器，检查非图形请求、正常矩形调用和
 无效窗口；另验证取消探测的并发计数、会话隔离及关闭采样时不读时钟。
+
+## 6300U 启动文件日志（2026-11-21）
+
+`out/6300u-log/serial-current.log` 与 `serial-previous.log` 的两次启动均记录：
+
+```text
+gpu desktop: backend policy=auto source=missing-config
+gpu desktop: primary vendor=8086 device=1916
+gpu skylake: device start status=-3
+gpu desktop: init step=skylake-initialize status=-3
+```
+
+`-3` 为 `G2D_NO_MEMORY`。设备启动已经失败，BCS 像素自测没有执行；此前紧随其后的
+`Gen9 BCS self-test status=-3` 沿用了启动返回值，不能把它解释成 GPU 执行后的像素失败。
+两轮均继续使用 CPU，`caps=0`，managed 和 Intel 各阶段无样本；默认配置及 PCI 识别已排除。
+
+| 文件 | full compose-wall 平均 / 最大 ms | fbdev-copy 平均 / 最大 ms | app-call 失败 / 未完成 |
+| --- | --- | --- | --- |
+| current | 122.12 / 278.01 | 68.56 / 133.25 | 0 / 0 |
+| previous | 129.22 / 276.53 | 72.12 / 129.48 | 0 / 0 |
+
+现有文件未细分设备启动内部的映射和分配步骤，因此尚不能据此唯一确定分配失败的位置。
+新增回归复现了固件占满 HHDM PDPT 时，旧 MMIO 地址映射被拒绝并返回同一错误；新的保留区
+移到已建立的内核堆共享 PML4 项中，避开固件直接映射，同时保留禁止覆盖页表及大页的检查。
+新日志分别记录寄存器映射、GGTT 映射、arena、ring/status 内存及 BCS ring 启动状态，
+并区分页表冲突和 DMA32 分配失败。此修复需再次实机核对，不能将宿主页表模型通过记为
+6300U GPU 加速已通过。

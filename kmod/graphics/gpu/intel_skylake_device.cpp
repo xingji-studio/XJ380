@@ -1,6 +1,7 @@
 #include "intel_skylake_device.h"
 #include <graphics/perf.h>
 
+extern void      write_serial_fmt(const char *, ...);
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
@@ -133,11 +134,17 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     const uint32_t ggms = (gpu_pci_read32(&pci, 0x50) >> 6) & 3;
     if (!ggms) return G2D_UNSUPPORTED;
     const uint32_t table_bytes = (1U << ggms) * 1024 * 1024;
+    const auto step = [](const char *name, G2DStatus status) {
+        write_serial_fmt("gpu skylake: start step=%s status=%d\n", name, int(status));
+        return status;
+    };
+    write_serial_fmt("gpu skylake: PCI command=%x ggms=%u BAR0=%llx bytes=%llu\n",
+                     command, ggms, pci.bars[0].address, pci.bars[0].bytes);
     void          *registers{}, *table{};
-    G2DStatus      result = gpu_mmio_map(&pci, 0, 0, 2U * 1024 * 1024, &registers);
+    G2DStatus      result = step("register-map", gpu_mmio_map(&pci, 0, 0, 2U * 1024 * 1024, &registers));
     if (result != G2D_OK) return result;
     // SKL BAR0 reserves [2, 8) MiB. Its 64-bit GGTT alias starts at 8 MiB.
-    result = gpu_mmio_map(&pci, 0, 8U * 1024 * 1024, table_bytes, &table);
+    result = step("ggtt-map", gpu_mmio_map(&pci, 0, 8U * 1024 * 1024, table_bytes, &table));
     if (result != G2D_OK) return result;
 
     pci_         = pci;
@@ -174,14 +181,14 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     constexpr uint32_t kGfxMode = 0x2229c;
     if (read(kGfxMode) & ((1U << 15) | (1U << 9))) return G2D_BUSY;
     if (read(0x2203c) & 1) return G2D_BUSY;
-    result = arena_.initialize(IntelGeneration::Skylake, table, firmware_table_bytes_, kArenaFirst, kArenaPages,
-                               invalidate, this);
+    result = step("ggtt-arena", arena_.initialize(IntelGeneration::Skylake, table, firmware_table_bytes_,
+                                                  kArenaFirst, kArenaPages, invalidate, this));
     if (result != G2D_OK) return result;
     gpu_pci_write32(&pci_, 4, command | 4);
     if ((gpu_pci_read32(&pci_, 4) & 7) != ((command | 4) & 7)) return lose(G2D_DEVICE_LOST);
-    result = arena_.allocate(64 * 1024, &commands_);
-    if (result == G2D_OK) result = arena_.allocate(4096, &status_);
-    if (result == G2D_OK) result = ring_.start(io_, *commands_, *status_);
+    result = step("ring-memory", arena_.allocate(64 * 1024, &commands_));
+    if (result == G2D_OK) result = step("status-memory", arena_.allocate(4096, &status_));
+    if (result == G2D_OK) result = step("bcs-ring", ring_.start(io_, *commands_, *status_));
     if (result == G2D_OK) running_ = true;
     return result;
 }
