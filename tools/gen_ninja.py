@@ -1304,6 +1304,9 @@ def main() -> None:
     if (ext4_provider / "driver/fs/ntfs").is_dir():
         subprocess.run([sys.executable, str(ext4_provider / "tools/check_ntfs_sources.py"),
                         "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
+    if (ext4_provider / "driver/fs/iso9660").is_dir():
+        subprocess.run([sys.executable, str(ext4_provider / "tools/check_iso9660_sources.py"),
+                        "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
     root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
     root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
     nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()

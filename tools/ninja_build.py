@@ -296,6 +296,12 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/ide/PROVENANCE.md"), ide_notices)
     cp(provider_path("driver/ide/SOURCE.json"), ide_notices)
     ntfs_notices = root / "system/licenses/native-ntfs"
+    iso_notices = root / "system/licenses/native-iso9660"
+    mkdir(iso_notices)
+    cp(provider_path("LICENSE"), iso_notices / "LICENSE")
+    for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json"):
+        cp(provider_path("driver/fs/iso9660") / name, iso_notices)
+    cp(provider_path("docs/ISO9660.md"), root / "system/docs/ISO9660.md")
     mkdir(ntfs_notices)
     for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
                  "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
