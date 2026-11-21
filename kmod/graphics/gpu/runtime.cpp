@@ -187,6 +187,32 @@ G2DStatus start_cpu_output()
     return result;
 }
 
+void finish_failed_initialization(G2DStatus stopped)
+{
+    if (stopped == G2D_OK)
+    {
+        if (state.pci.vendor == 0x8086)
+        {
+            const bool preserved = gpu::SkylakeGpu::supports(state.pci) ? state.skylake.firmware_output_preserved()
+                                                                     : state.haswell.firmware_output_preserved();
+            if (preserved)
+                start_cpu_output(); // Keep composition in RAM even when no renderer can be registered.
+            else
+            {
+                // Admission may fail before an owner exists. Preserve the
+                // legacy direct-output behavior in that early-boot case.
+                serial_overlay_set_target(state.firmware);
+                fbdev_set_present_target(state.firmware);
+                state.output = Output::None;
+            }
+        }
+        else
+            start_cpu_output();
+    }
+    else
+        state.output = Output::Lost;
+}
+
 void begin_recovery()
 {
     state.output = Output::Recovering;
@@ -449,21 +475,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
                                   : gpu::SkylakeGpu::supports(pci) ? state.skylake.stop()
                                   : pci.vendor == 0x8086           ? state.haswell.stop()
                                                                    : state.vmware.stop();
-        if (stopped == G2D_OK)
-        {
-            if (pci.vendor == 0x8086)
-            {
-                // Rejected Haswell admission changed no display state. Keep
-                // ordinary GOP writers rather than constructing another owner.
-                serial_overlay_set_target(state.firmware);
-                fbdev_set_present_target(state.firmware);
-                state.output = Output::None;
-            }
-            else
-                start_cpu_output();
-        }
-        else
-            state.output = Output::Lost;
+        finish_failed_initialization(stopped);
     }
 }
 

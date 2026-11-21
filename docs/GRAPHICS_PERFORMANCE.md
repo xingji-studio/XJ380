@@ -183,3 +183,8 @@ gpu desktop: init step=skylake-initialize status=-3
 保留固件输出并按损伤复制。`display-mirror` 记录该复制的耗时，实际启用与改善幅度须由
 新实机日志核对。详细能力选择、错误处理、诊断字段和验收步骤见
 [Intel 渲染与显示输出](GRAPHICS_INTEL_RENDER_OUTPUT.md)。
+
+后续两份 6300U 日志均在 RCS 首个混色像素读回被拒绝，BCS 自测成功，但桌面仍为
+`caps=0`。单次 compose-wall 最大约 277–279 ms，不能视为 GPU 执行耗时。新的处理只在
+已完成的像素拒绝后安全停止、重建并复测 BCS，同时在安全的纯 CPU 回退中保留 RAM
+合成和局部输出；未知 DMA 继续隔离。RCS 硬件正确性和新版本实机流畅度均仍待验证。

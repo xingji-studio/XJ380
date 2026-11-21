@@ -79,9 +79,25 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
         const G2DStatus admission = device_.enable_render();
         if (admission == G2D_OK)
         {
-            result          = render_self_test();
+            bool pixel_mismatch = false;
+            result          = render_self_test(pixel_mismatch);
             render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu skylake: Gen9 Execlists exact-pixel self-test status=%d\n", int(result));
+            if (pixel_mismatch)
+            {
+                // Only a completed readback mismatch may take this route.
+                // Timeouts, lost modes or unknown DMA retain the fault owner.
+                // Reclaim NOTHING before stop acknowledges both engines, then
+                // build a fresh BCS owner and re-run its device pixel test.
+                result = stop();
+                write_serial_fmt("gpu skylake: RCS pixel rejection stop status=%d\n", int(result));
+                if (result == G2D_OK)
+                {
+                    result = device_.start(pci, transport);
+                    if (result == G2D_OK) result = self_test();
+                    write_serial_fmt("gpu skylake: BCS-only restart self-test status=%d\n", int(result));
+                }
+            }
         }
         else if (admission != G2D_UNSUPPORTED)
             result = admission;
@@ -455,8 +471,56 @@ G2DStatus SkylakeBackend::self_test()
     }
     return G2D_OK;
 }
-G2DStatus SkylakeBackend::render_self_test()
+G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
 {
+    // A small, source-free kernel separates dispatch/write failures from blend
+    // arithmetic and CURBE source addressing. The nonzero sentinel cannot pass
+    // merely because pixel (0,0) happens to have zero source/destination alpha.
+    const G2DSurfaceDesc desc{8, 2, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    uint8_t expected[128], observed[128];
+    for (uint32_t i = 0; i < sizeof(expected); ++i)
+        expected[i] = observed[i] = 0x5a;
+    G2DSurfaceView reference{desc, expected, sizeof(expected), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView output{desc, observed, sizeof(observed), G2D_ACCESS_READ_WRITE};
+    IntelSurface *surface{};
+    G2DStatus result = device_.create(desc, &surface);
+    if (result == G2D_OK) result = device_.upload(surface, reference);
+    const G2DColor color{207, 51, 99, 128};
+    const G2DRect area{0, 0, desc.width, desc.height};
+    if (result == G2D_OK) result = g2d_fill_rect(&reference, &area, color);
+    const G2DDriverOperation operation{
+        sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, area, 0, 0, color, 0};
+    const G2DDriverFence ticket{~uint64_t(81), 1};
+    if (result == G2D_OK) result = encode_compute(&operation, 1, ticket);
+    if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
+    if (result == G2D_OK) pending_ = {};
+    if (result == G2D_OK) result = device_.download(surface, area, output);
+    if (result == G2D_OK)
+    {
+        uint32_t changed = 0, first = sizeof(expected);
+        for (uint32_t i = 0; i < sizeof(expected); ++i)
+        {
+            if (observed[i] != 0x5a) ++changed;
+            if (first == sizeof(expected) && expected[i] != observed[i]) first = i;
+        }
+        write_serial_fmt("gpu skylake: RCS fill probe changed=%u expected=64 first-mismatch=%u\n", changed, first);
+        if (first != sizeof(expected))
+        {
+            write_serial_fmt("gpu skylake: RCS fill probe byte=%u expected=%u observed=%u\n",
+                             first, uint32_t(expected[first]), uint32_t(observed[first]));
+            pixel_mismatch = true;
+            result         = G2D_DEVICE_LOST;
+        }
+    }
+    if (result == G2D_OK) result = device_.release(surface);
+    return result; // stop owns all failed or unacknowledged native resources.
+}
+
+G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch)
+{
+    pixel_mismatch = false;
+    G2DStatus probe = render_probe(pixel_mismatch);
+    if (probe != G2D_OK) return probe;
     // Device acceptance uses all 65536 source/destination alpha pairs, byte
     // order conversion, every exact mode, row padding and GPU source snapshots.
     // These are private native objects, never a visible desktop or firmware plane.
@@ -464,7 +528,7 @@ G2DStatus SkylakeBackend::render_self_test()
     auto              *memory = static_cast<uint8_t *>(malloc(uint64_t(bytes) * 3));
     if (!memory) return G2D_NO_MEMORY;
     uint8_t  *input = memory, *expected = memory + bytes, *observed = memory + bytes * 2;
-    uint64_t  sequence = 0;
+    uint64_t  sequence = 1; // The completed fill probe used ticket one in this private generation.
     G2DStatus result   = G2D_OK;
     for (uint32_t format = G2D_RGBA8888; format <= G2D_BGRA8888 && result == G2D_OK; ++format)
         for (uint32_t swap = 0; swap < 2 && result == G2D_OK; ++swap)
@@ -502,7 +566,8 @@ G2DStatus SkylakeBackend::render_self_test()
                                              "byte=%u expected=%u observed=%u\n",
                                              format, swap, mode, uint32_t(alias), byte, uint32_t(expected[byte]),
                                              uint32_t(observed[byte]));
-                            result = G2D_DEVICE_LOST;
+                            pixel_mismatch = true;
+                            result         = G2D_DEVICE_LOST;
                             break;
                         }
                 };

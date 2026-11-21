@@ -27,7 +27,8 @@ class SkylakeBackend {
     bool             checked_{};
     bool             render_checked_{};
     G2DStatus        self_test();
-    G2DStatus        render_self_test();
+    G2DStatus        render_probe(bool &pixel_mismatch);
+    G2DStatus        render_self_test(bool &pixel_mismatch);
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);

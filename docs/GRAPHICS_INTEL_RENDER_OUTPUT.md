@@ -82,3 +82,35 @@ QEMU 的 CPU/VirGL 桌面像素对比只证明通用路径回归；Haswell 暂�
 owner/queue/compute/GGTT 用例、`test_intel_pixel.py`，以及 `run_graphics_desktop_gpu_qemu.py`。
 镜像通过 `./ninja -f build.ninja installer.iso` 构建，读回的内核和 graphics.sys 必须与实际
 桌面测试二进制相符；安装器启动检查与完整安装验收须分别记录。
+
+## 后续实机回退与修复
+
+用户再次更新的两份日志均在第一项 RCS source-over 测试中拒绝：`format=1 swap=0 mode=0
+alias=0 byte=4 expected=148 observed=68`，完成状态为 `G2D_DEVICE_LOST (-5)`。BCS 自测仍成功。
+`68` 等于该测试目标缓冲区原来第 4 字节，说明至少这个像素没有得到预期更新；这不能单凭
+一个字节唯一确定是调度、payload、数据访问或缓存问题。RCS 的实际硬件混色仍未验收通过。
+此时根本没有到达显示配置步骤，不能再将这轮失败解释为显示布局未支持。
+
+该轮 full 最大 compose-wall 为 278.52 / 276.70 ms，fbdev-copy 为 133.53 / 132.49 ms；
+两个文件仍是 `caps=0 device=0 cpu=0`。它们不能作为 GPU 渲染变慢的测量。
+
+新的处理区分已完成读回的像素拒绝与无法确认的设备工作。像素拒绝后先停止并确认两套
+引擎，再完整释放旧私有资源，重新启动 BCS 并运行它自己的设备像素自测；只有成功才允许
+注册 fill/blit。整个启动内不再次尝试已拒绝的 RCS，也不公布 composite。停止失败、超时、
+丢失 mode 或未知 DMA 不走该重启捷径。BCS 重建或复测失败也不公布能力。原 RCS 错误日志
+保留，新的 `RCS pixel rejection stop` 与 `BCS-only restart self-test` 分别记录两步结果。
+已接受的原任务没有被 CPU 重放；新 BCS 自测使用全新私有资源。
+
+RCS 完整自测前增加 8×2、64 字节 pitch 的独立填色探测，检查全部 64 个可见字节和不变的
+padding，不读取源像素、不做除法。`RCS fill probe changed/first-mismatch` 用于区分基本
+dispatch/store 与复杂混色。通过后才运行原来的全部 alpha 检查；Skylake 的完整成功路径
+现在合计 89 次 dispatch / 61 个 fence，Haswell 原计数不变。基本执行问题没有被降低的
+像素检查掩盖；实际硬件表现仍须通过下一轮日志判断。
+
+即使最终没有渲染器，只要停止确认完成且后端确认固件输出仍安全，显示服务也保留 RAM
+mirror 和局部 CPU 输出。它避免回到原先的直接固件 framebuffer 合成；尚未建立 owner 的
+早期失败继续保留旧直接输出行为。未确认的 DMA 仍不得重新输出或释放资源。
+
+新增设备模型覆盖错误像素、完成但完全不写像素、BCS 重建分配失败和 RCS 停止拒绝；
+前两项验证后续真实 BCS 操作、设备命令计数和像素，后两项验证不公布能力与必要的资源
+保留。启动状态测试检查 CPU mirror 的目标指针与停止确认，不仅检查日志文本。
