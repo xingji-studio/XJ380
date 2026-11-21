@@ -3,7 +3,8 @@
 // Freestanding compilers may emit memcpy calls for structure assignments.
 void *memcpy(void *dest, const void *src, size_t size)
 {
-    return xmemcpy(dest, src, size);
+    xmemcpy(dest, src, size);
+    return dest;
 }
 
 // common.cpp

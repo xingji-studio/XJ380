@@ -28,6 +28,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # Recent QEMU versions do not expose use-timer on hda-output.
 DEFAULT_HDA_CODEC = "hda-output"
 
+
+def qemu_hda_codec() -> str:
+    """Preserve the timer workaround when this QEMU supports it."""
+    if "HDA_CODEC" in os.environ:
+        return os.environ["HDA_CODEC"]
+    try:
+        result = subprocess.run(["qemu-system-x86_64", "-device", "hda-output,help"],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return DEFAULT_HDA_CODEC
+    if result.returncode == 0 and re.search(r"(?m)^\s*use-timer\s*[=<]", result.stdout):
+        return DEFAULT_HDA_CODEC + ",use-timer=off"
+    return DEFAULT_HDA_CODEC
+
 DEFAULT_AUDIO_BACKEND = "auto"
 # Retain the tuned SDL queue when native host audio is unavailable.
 SDL_AUDIO_BACKEND = "sdl,out.buffer-count=8"
@@ -697,7 +711,7 @@ def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
         "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
         "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
         "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
-        "-device", env("HDA_CODEC", DEFAULT_HDA_CODEC) + ",audiodev=snd0",
+        "-device", qemu_hda_codec() + ",audiodev=snd0",
     ]
     requests = "\n".join(json.dumps({"execute": name, "id": name})
                          for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
@@ -776,7 +790,7 @@ def qemu_cmd(*, audio_backend: str | None = None) -> str:
         )
     audio_device = env("AUDIO_DEVICE", "hda").lower()
     if audio_device == "hda":
-        audio = f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+        audio = f"-device ich9-intel-hda -device {qemu_hda_codec()},audiodev=snd0 "
     elif audio_device in ("sb16", "ac97"):
         model = "sb16" if audio_device == "sb16" else "AC97"
         audio = f"-device {model},audiodev=snd0 "
