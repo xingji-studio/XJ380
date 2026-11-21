@@ -250,7 +250,7 @@ def copy_system_apps(root: Path) -> None:
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
-                 "shortcutprops"):
+                 "shortcutprops", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")

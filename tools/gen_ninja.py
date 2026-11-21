@@ -633,6 +633,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     console_core = core_objs + [constart_obj]
     browser_core = core_objs
 
+    # Reuse the provider's direct ISO-file mount command with the product's
+    # ordinary startup, so it also runs from an existing terminal session.
+    targets.append(user_simple_app(n, "mountiso.elf", "OpenXJ380/user/mountiso.cpp", core_objs, liballoc, common_implicit))
+
     # Single-source GUI utilities share the same compile/link path.  Keeping
     # this table compact makes newly added applets easy to compare.
     n.comment("USER APPS: single-source GUI utilities")
