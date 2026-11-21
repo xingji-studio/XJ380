@@ -62,21 +62,47 @@ def fat_binding(disk, root, esp, serial, kernel_bytes, kernel_crc):
     return result
 
 
-def build(root, destination, size_mib=4096, esp_mib=64):
+def automatic_system_mib(root, work, spare_mib):
+    """Probe FAT geometry and reserve space after actual staged allocations."""
+    usage = images.staged_usage(root, 'fat32')
+    reserve = (spare_mib + 1) * images.MIB  # Include the relocated EFI directory.
+    capacity = max(128, (usage.content_bytes + reserve + images.MIB - 1) // images.MIB)
+    probe = work / 'size-probe.fat'
+    while True:
+        images.create_file(probe, capacity * images.MIB)
+        images.run(['mkfs.vfat', '-F', '32', '-S', '512', str(probe)])
+        images.verify_fat32(probe)
+        with probe.open('rb') as stream:
+            boot = stream.read(512)
+        unit = boot[13] * 512
+        metadata = struct.unpack_from('<H', boot, 14)[0] + boot[16] * struct.unpack_from('<I', boot, 36)[0]
+        clusters = (struct.unpack_from('<I', boot, 32)[0] - metadata) // boot[13]
+        available = clusters * unit - usage.allocated_bytes(unit)
+        if available >= reserve:
+            probe.unlink()
+            return capacity
+        capacity += max(1, (reserve - available + images.MIB - 1) // images.MIB)
+
+
+def build(root, destination, size_mib=None, esp_mib=64, spare_mib=128):
     require_unlocked(ROOT)
     root, destination = root.resolve(), destination.absolute()
     if destination.is_symlink() or (destination.exists() and not destination.is_file()):
         raise ValueError('USB output must be a regular image file')
     if destination.is_relative_to(root):
         raise ValueError('USB output must be outside the staging tree')
-    if esp_mib < 64 or size_mib < esp_mib + 130:
+    if esp_mib < 64 or (size_mib is not None and size_mib < esp_mib + 130):
         raise ValueError('USB image needs a 64 MiB ESP and at least 128 MiB system partition')
+    if spare_mib < 32:
+        raise ValueError('automatic USB images need at least 32 MiB writable reserve')
     for name in ('sgdisk', 'mkfs.vfat', 'mcopy', 'mmd', 'mdel', 'mlabel', 'mtype'):
         if not shutil.which(name):
             raise ValueError('missing host image tool: ' + name)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-', dir=destination.parent) as folder:
         work = Path(folder)
+        if size_mib is None:
+            size_mib = automatic_system_mib(root, work, spare_mib) + esp_mib + 3
         disk = work / 'usb.img'
         # Reuse the reviewed FAT population path, including allocation bounds
         # and the single-file limit. Reserve space for the independent ESP.
@@ -136,10 +162,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--image', type=Path, required=True)
-    parser.add_argument('--size-mib', type=int, default=4096)
+    parser.add_argument('--size-mib', default='auto', help='auto or an explicit total size in MiB')
     parser.add_argument('--esp-mib', type=int, default=64)
+    parser.add_argument('--spare-mib', type=int, default=128)
     args = parser.parse_args()
-    build(args.root, args.image, args.size_mib, args.esp_mib)
+    size = None if args.size_mib == 'auto' else int(args.size_mib)
+    build(args.root, args.image, size, args.esp_mib, args.spare_mib)
 
 
 if __name__ == '__main__':

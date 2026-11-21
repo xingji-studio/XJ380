@@ -522,7 +522,8 @@ def portable_usb() -> None:
         root = Path(folder) / "root"
         stage_full_system(root, include_linux_compat=True, filesystem="fat32")
         run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
-             "--size-mib", env("USB_SIZE_MIB", "4096"), "--esp-mib", env("USB_ESP_MIB", "64")])
+             "--size-mib", env("USB_SIZE_MIB", "auto"), "--esp-mib", env("USB_ESP_MIB", "64"),
+             "--spare-mib", env("USB_SPARE_MIB", "128")])
 
 
 def prepare_fat32_installer_boot(root: Path) -> None:

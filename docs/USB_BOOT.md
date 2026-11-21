@@ -2,7 +2,9 @@
 
 `./ninja -f build.ninja usb.img` 生成 `XJ380-USB.img`，用于将完整系统直接写入 U 盘。
 启动后进入正常首次账号创建或登录、桌面与应用，不运行安装程序。账号、设置和串口日志
-保存在 U 盘上，后续启动继续使用。默认镜像 4096 MiB，使用至少 8 GB 的 U 盘。
+保存在 U 盘上，后续启动继续使用。默认按实际文件占用自动定容，另留至少 128 MiB 用于
+账号、设置和两轮日志；实际 IMG 文件和需要烧录的范围都会缩小。现有完整系统约为 2 GiB
+量级，具体以生成文件大小为准，仍建议使用至少 8 GB 的 U 盘。
 
 ## 布局与启动
 
@@ -28,12 +30,15 @@ USB mass-storage 的 `IOBLKSYNC` 通过 SCSI `SYNCHRONIZE CACHE (10)` 等待介�
 ## 生成
 
 ```sh
-IMAGE_TOOLCHAIN=none USB_SIZE_MIB=4096 ./ninja -f build.ninja usb.img -j4
+IMAGE_TOOLCHAIN=none ./ninja -f build.ninja usb.img -j4
 ```
 
 `IMAGE_TOOLCHAIN=none` 使用已准备的发行版运行库，避免将较新宿主工具链库混入锁定的
 运行环境。首次准备依赖沿用项目现有 `prepare` 流程。`USB_IMAGE` 可指定其他输出文件，
-`USB_ESP_MIB` 默认 64，`USB_WORK_DIR` 默认 `/var/tmp`。完整暂存树与分区中间文件在成功
+`USB_SIZE_MIB` 默认 `auto`，也可显式设为 `4096` 等总容量；`USB_SPARE_MIB` 默认 128，
+控制自动定容时的数据卷余量。`USB_ESP_MIB` 默认 64，`USB_WORK_DIR` 默认 `/var/tmp`。
+定容使用实际 FAT 簇大小、两份 FAT 和目录分配开销，不依赖宿主文件稀疏率。
+完整暂存树与分区中间文件在成功
 或失败后都会清理，只保留完成的镜像，失败不会替换已有镜像。
 
 它复用 `vdisk` 的系统暂存及现有 FAT 镜像生成器，再生成独立 ESP 和启动绑定。
@@ -60,8 +65,15 @@ IMAGE_TOOLCHAIN=none USB_SIZE_MIB=4096 ./ninja -f build.ninja usb.img -j4
 克隆、并存内置磁盘测试根选择；检查重启后用户数据和两轮日志的持久化。
 QEMU 不提供 Intel 6300U 的真实 GPU，USB 启动通过不等于显卡性能验收通过。
 
+启动色块第三行第七格半亮表示已进入根分区挂载而尚未返回。新内核直接在色块/进度条
+下面显示两行 `ROOT:` 状态，包含分区选择、FAT 读取、内核校验的 KiB 进度及错误码。
+这条输出不依赖登录、GUI、日志任务或可写的系统盘；失败后仍停机并保留最后阶段和红色
+错误信息。此时 `/var/log` 中的文件可能尚未创建，或属于前一次启动。
+
 `tests/run_usb_desktop_qemu.py --image XJ380-USB.img --binaries out --artifact-dir /var/tmp/usb-check`
 使用独立 pflash NVRAM、8 GiB 一次性 USB 克隆和可写的内置干扰盘，连续两次通过正常界面
 创建账号/登录、打开文件管理器，再从 FAT 卷取回日志并比较上一轮内容。测试使用正常产品
 内核，结束方式是日志写入后 QMP 退出，不声称验证了正常关机或断电恢复。测试前可用
 `--firmware-code` 和 `--firmware-vars` 指定匹配的一组 OVMF code/vars 模板。
+加 `--generic-platform` 会修改 QEMU 的 ACPI OEM ID，使内核采用普通硬件存储路径，覆盖
+未启用模拟器专用 FAT 读取优化时的启动；它仍不能替代实机 USB 控制器验收。

@@ -37,14 +37,15 @@ def digest(path):
 
 
 class USBDesktop:
-    def __init__(self, folder, disk, internal, firmware_code, firmware_vars):
+    def __init__(self, folder, disk, internal, firmware_code, firmware_vars, generic_platform=False):
         folder.mkdir()
         self.folder = folder
         self.serial = folder / 'serial.log'
         self.socket = None
         self.reader = None
         command = [
-            'qemu-system-x86_64', '-machine', 'q35', '-cpu', 'max', '-m', '2048', '-smp', '4',
+            'qemu-system-x86_64', '-machine', 'q35,x-oem-id=INTEL' if generic_platform else 'q35',
+            '-cpu', 'max', '-m', '2048', '-smp', '4',
             '-drive', 'if=pflash,format=raw,readonly=on,file=' + str(firmware_code),
             '-drive', 'if=pflash,format=raw,file=' + str(firmware_vars),
             '-display', 'none', '-vga', 'std', '-nic', 'none', '-no-reboot',
@@ -236,6 +237,8 @@ def main():
     parser.add_argument('--artifact-dir', type=Path, required=True)
     parser.add_argument('--firmware-code', type=Path, default=Path('/usr/share/OVMF/OVMF_CODE_4M.fd'))
     parser.add_argument('--firmware-vars', type=Path, default=Path('/usr/share/OVMF/OVMF_VARS_4M.fd'))
+    parser.add_argument('--generic-platform', action='store_true',
+                        help='Use a non-BOCHS ACPI OEM ID, exercising the generic storage path')
     args = parser.parse_args()
     require_unlocked(ROOT)
     image, binaries, work = args.image.resolve(), args.binaries.resolve(), args.artifact_dir.resolve()
@@ -255,14 +258,17 @@ def main():
     _, (system, esp) = gpt(image)
     volume = str(disk) + '@@' + str(system['first'] * 512)
     report = {'status': 'RUNNING', 'image_sha256': initial, 'physical_usb_bytes': disk.stat().st_size,
+              'generic_storage_path': args.generic_platform,
               'iso_attached': False, 'host_gpt_repair': False, 'boots': [],
               'termination': 'QMP quit after persistent writes; no clean guest-shutdown claim'}
     try:
         for index in range(2):
             folder = work / ('boot-' + str(index + 1))
-            vm = USBDesktop(folder, disk, internal, args.firmware_code.resolve(), firmware_vars)
+            vm = USBDesktop(folder, disk, internal, args.firmware_code.resolve(), firmware_vars, args.generic_platform)
             try:
                 vm.boot()
+                if args.generic_platform:
+                    assert 'VM hint: generic/VMware/real hardware' in vm.log()
                 vm.desktop(first=index == 0)
             finally:
                 vm.close()
