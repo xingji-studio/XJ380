@@ -58,6 +58,8 @@ void exercise(gpu::IntelGeneration generation)
     assert(arena.allocate(0, &first) == G2D_INVALID && !first);
     assert(arena.allocate(32U * 1024 * 1024 + 1, &first) == G2D_INVALID && !first);
     assert(arena.allocate(4096, nullptr) == G2D_INVALID);
+    assert(arena.allocate_aligned(4096, 0, &first) == G2D_INVALID && !first);
+    assert(arena.allocate_aligned(4096, 12288, &first) == G2D_INVALID && !first);
     assert(arena.allocate(32 * 4096, &first) == G2D_NO_MEMORY && allocations.empty());
     fail_dma = true;
     assert(arena.allocate(4096, &first) == G2D_NO_MEMORY && !first && table == baseline);
@@ -87,6 +89,10 @@ void exercise(gpu::IntelGeneration generation)
         assert(arena.release(first) == G2D_OK);
     }
     assert(arena.release(second) == G2D_OK && allocations.empty() && table == baseline);
+
+    assert(arena.allocate_aligned(4097, 32 * 1024, &first) == G2D_OK);
+    assert(first->address == 16 * 4096 && !(first->address & (32 * 1024 - 1)));
+    assert(arena.release(first) == G2D_OK && allocations.empty() && table == baseline);
 
     // Failure after publication must neither free DMA nor claim a retryable
     // rejection. The device owner must stop engines before retiring the journal.

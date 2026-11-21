@@ -72,8 +72,23 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
         return result;
     }
     result = self_test();
-    checked_ = result == G2D_OK;
     write_serial_fmt("gpu skylake: Gen9 BCS self-test status=%d\n", int(result));
+    render_checked_ = false;
+    if (result == G2D_OK)
+    {
+        const G2DStatus admission = device_.enable_render();
+        if (admission == G2D_OK)
+        {
+            result          = render_self_test();
+            render_checked_ = result == G2D_OK;
+            write_serial_fmt("gpu skylake: Gen9 Execlists exact-pixel self-test status=%d\n", int(result));
+        }
+        else if (admission != G2D_UNSUPPORTED)
+            result = admission;
+        else
+            write_serial_fmt("gpu skylake: RCS firmware/context admission unavailable; BCS active\n");
+    }
+    checked_ = result == G2D_OK;
     if (result != G2D_OK) stop();
     return result;
 }
@@ -81,8 +96,9 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
 G2DStatus SkylakeBackend::install()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
-    const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "Intel Skylake BLT",
-                             G2D_CAP_FILL | G2D_CAP_BLIT};
+    const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc),
+                             render_checked_ ? "Intel Skylake RCS/BLT" : "Intel Skylake BLT",
+                             G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0)};
     const G2DDriverOps3 ops{
         G2D_DRIVER_ABI_VERSION_3,
         sizeof(G2DDriverOps3),
@@ -98,16 +114,21 @@ G2DStatus SkylakeBackend::query(void *context, const G2DCommand *command)
     auto &self = *static_cast<SkylakeBackend *>(context);
     if (!self.checked_ || !self.device_.healthy()) return G2D_DEVICE_LOST;
     if (!command || command->struct_size < sizeof(*command)) return G2D_INVALID;
-    if ((command->type != G2D_OP_FILL && command->type != G2D_OP_BLIT) || command->mode != 0 ||
-        command->alpha_threshold > 255)
+    if (command->alpha_threshold > 255 ||
+        (command->type == G2D_OP_FILL ? command->mode != 0
+         : command->type == G2D_OP_BLIT
+             ? command->mode > (self.render_checked_ ? uint32_t(G2D_COPY_RGB_ZERO_ALPHA) : 0U)
+         : command->type == G2D_OP_COMPOSITE ? !self.render_checked_ || command->mode > G2D_BLEND_LEGACY_PEEK
+                                             : true))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc dst{}, src{};
     if (g2d_surface_describe(command->dst, &dst) != G2D_OK) return G2D_INVALID;
     if (!SkylakeGpu::supports_surface(dst)) return G2D_UNSUPPORTED;
-    if (command->type == G2D_OP_BLIT)
+    if (command->type != G2D_OP_FILL)
     {
         if (g2d_surface_describe(command->src, &src) != G2D_OK) return G2D_INVALID;
-        if (!SkylakeGpu::supports_surface(src) || src.format != dst.format) return G2D_UNSUPPORTED;
+        if (!SkylakeGpu::supports_surface(src) || (!self.render_checked_ && src.format != dst.format))
+            return G2D_UNSUPPORTED;
     }
     return G2D_OK;
 }
@@ -187,6 +208,105 @@ G2DStatus SkylakeBackend::scratch(uint32_t format, uint32_t width, uint32_t heig
 }
 
 G2DStatus SkylakeBackend::encode(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket)
+{
+    if (!device_.healthy()) return G2D_DEVICE_LOST;
+    if (pending_.sequence) return G2D_BUSY;
+    if (!operations || !count || count > G2D_MAX_COMMANDS) return G2D_INVALID;
+    bool compute = false;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &op = operations[i];
+        if (op.struct_size < sizeof(op) || !device_.owns(static_cast<IntelSurface *>(op.dst))) return G2D_INVALID;
+        if (op.alpha_threshold > 255 || (op.type == G2D_OP_FILL        ? op.mode != 0
+                                         : op.type == G2D_OP_BLIT      ? op.mode > G2D_COPY_RGB_ZERO_ALPHA
+                                         : op.type == G2D_OP_COMPOSITE ? op.mode > G2D_BLEND_LEGACY_PEEK
+                                                                       : true))
+            return G2D_UNSUPPORTED;
+        if (op.type != G2D_OP_FILL)
+        {
+            if (!device_.owns(static_cast<IntelSurface *>(op.src))) return G2D_INVALID;
+            compute |=
+                op.type == G2D_OP_COMPOSITE || op.mode ||
+                static_cast<IntelSurface *>(op.src)->desc.format != static_cast<IntelSurface *>(op.dst)->desc.format;
+        }
+    }
+    if (compute && !device_.render_enabled()) return G2D_UNSUPPORTED;
+    return compute ? encode_compute(operations, count, ticket) : encode_blt(operations, count, ticket);
+}
+
+G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket)
+{
+    if (!device_.healthy()) return G2D_DEVICE_LOST;
+    if (pending_.sequence) return G2D_BUSY;
+    if (!operations || !count || count > G2D_MAX_COMMANDS) return G2D_INVALID;
+    uint32_t width[2]{}, height[2]{}, dispatches = 0;
+    // An alias is snapshotted immediately before its operation in GPU order,
+    // so preceding writes in the same client frame remain visible. No CPU
+    // readback is needed and no source/target race is exposed to SIMD groups.
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &op = operations[i];
+        if (op.struct_size < sizeof(op) || !device_.owns(static_cast<IntelSurface *>(op.dst)) ||
+            (op.type != G2D_OP_FILL && !device_.owns(static_cast<IntelSurface *>(op.src))))
+            return G2D_INVALID;
+        const Region area = clip(op);
+        if (!area.width || !area.height) continue;
+        ++dispatches;
+        if (op.type != G2D_OP_FILL && op.src == op.dst)
+        {
+            ++dispatches;
+            const auto format = static_cast<IntelSurface *>(op.dst)->desc.format == G2D_BGRA8888 ? 1U : 0U;
+            if (width[format] < area.width) width[format] = area.width;
+            if (height[format] < area.height) height[format] = area.height;
+        }
+    }
+    if (!dispatches) dispatches = 1; // Empty clipped batches still receive an ordered device fence.
+    const uint32_t capacity = dispatches * 128;
+    auto          *words    = static_cast<uint32_t *>(malloc(uint64_t(capacity) * 4));
+    if (!words) return G2D_NO_MEMORY;
+    G2DStatus result = G2D_OK;
+    for (uint32_t format = 0; format < 2 && result == G2D_OK; ++format)
+        if (width[format]) result = scratch(format ? G2D_BGRA8888 : G2D_RGBA8888, width[format], height[format]);
+    IntelComputeStorage heap{};
+    if (result == G2D_OK) result = device_.prepare_compute(dispatches, &heap);
+    uint32_t   page = 0, used = 0;
+    const auto append = [&](const IntelPixelDispatch &dispatch) {
+        const IntelComputeStorage state{heap.address + uint64_t(page) * 4096, 4096,
+                                        static_cast<uint8_t *>(heap.data) + uint64_t(page) * 4096};
+        uint32_t                  count_words{};
+        const auto status = intel_skylake_compute(state, dispatch, words + used, capacity - used, &count_words);
+        if (status == G2D_OK)
+        {
+            used += count_words;
+            ++page;
+        }
+        return status;
+    };
+    for (uint32_t i = 0; i < count && result == G2D_OK; ++i)
+    {
+        const auto  &op   = operations[i];
+        const Region area = clip(op);
+        if (!area.width || !area.height) continue;
+        auto   *dst = static_cast<IntelSurface *>(op.dst);
+        auto   *src = op.type == G2D_OP_FILL ? nullptr : static_cast<IntelSurface *>(op.src);
+        G2DRect rect{src ? int32_t(area.sx) : 0, src ? int32_t(area.sy) : 0, area.width, area.height};
+        if (src == dst)
+        {
+            src    = scratch_[dst->desc.format == G2D_BGRA8888 ? 1 : 0];
+            result = append({G2D_OP_BLIT, G2D_COPY_RGBA, src->linear, dst->linear, rect, 0, 0, 0});
+            rect.x = rect.y = 0;
+        }
+        if (result == G2D_OK)
+            result = append({op.type, op.mode, dst->linear, src ? src->linear : IntelLinearSurface{}, rect, area.dx,
+                             area.dy, op.alpha_threshold, op.color});
+    }
+    if (result == G2D_OK) result = device_.submit_render(words, used, ticket);
+    if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
+    free(words);
+    return result;
+}
+
+G2DStatus SkylakeBackend::encode_blt(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket)
 {
     if (!device_.healthy()) return G2D_DEVICE_LOST;
     if (pending_.sequence) return G2D_BUSY;
@@ -281,8 +401,8 @@ G2DStatus SkylakeBackend::quiesce(void *context)
 
 G2DStatus SkylakeBackend::stop()
 {
-    checked_         = false;
-    G2DStatus result = device_.stop();
+    checked_ = render_checked_ = false;
+    G2DStatus result           = device_.stop();
     if (result == G2D_OK)
     {
         scratch_[0] = scratch_[1] = nullptr;
@@ -334,5 +454,118 @@ G2DStatus SkylakeBackend::self_test()
         if (result != G2D_OK) return result; // stop() owns cleanup, with faulted DMA still pinned.
     }
     return G2D_OK;
+}
+G2DStatus SkylakeBackend::render_self_test()
+{
+    // Device acceptance uses all 65536 source/destination alpha pairs, byte
+    // order conversion, every exact mode, row padding and GPU source snapshots.
+    // These are private native objects, never a visible desktop or firmware plane.
+    constexpr uint32_t width = 256, height = 256, pitch = width * 4 + 16, bytes = pitch * height;
+    auto              *memory = static_cast<uint8_t *>(malloc(uint64_t(bytes) * 3));
+    if (!memory) return G2D_NO_MEMORY;
+    uint8_t  *input = memory, *expected = memory + bytes, *observed = memory + bytes * 2;
+    uint64_t  sequence = 0;
+    G2DStatus result   = G2D_OK;
+    for (uint32_t format = G2D_RGBA8888; format <= G2D_BGRA8888 && result == G2D_OK; ++format)
+        for (uint32_t swap = 0; swap < 2 && result == G2D_OK; ++swap)
+        {
+            const G2DSurfaceDesc src_desc{
+                width, height, pitch, swap ? uint32_t(format == G2D_RGBA8888 ? G2D_BGRA8888 : G2D_RGBA8888) : format,
+                G2D_ALPHA_STRAIGHT};
+            const G2DSurfaceDesc dst_desc{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
+            G2DSurfaceView       source{src_desc, input, bytes, G2D_ACCESS_READ_WRITE};
+            G2DSurfaceView       reference{dst_desc, expected, bytes, G2D_ACCESS_READ_WRITE};
+            G2DSurfaceView       output{dst_desc, observed, bytes, G2D_ACCESS_READ_WRITE};
+            IntelSurface        *src{}, *dst{};
+            result = device_.create(src_desc, &src);
+            if (result == G2D_OK) result = device_.create(dst_desc, &dst);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < pitch; ++x)
+                    input[y * pitch + x] = uint8_t(x * 37 + y * 29);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    input[y * pitch + x * 4 + 3] = uint8_t(x);
+            if (result == G2D_OK) result = device_.upload(src, source);
+            for (uint32_t mode = 0; mode < 8 && result == G2D_OK; ++mode)
+            {
+                const auto verify = [&](bool alias) {
+                    if (result != G2D_OK)
+                    {
+                        write_serial_fmt("gpu skylake: RCS test format=%u swap=%u mode=%u alias=%u status=%d\n", format,
+                                         swap, mode, uint32_t(alias), int(result));
+                        return;
+                    }
+                    for (uint32_t byte = 0; byte < bytes; ++byte)
+                        if (expected[byte] != observed[byte])
+                        {
+                            write_serial_fmt("gpu skylake: RCS pixel format=%u swap=%u mode=%u alias=%u "
+                                             "byte=%u expected=%u observed=%u\n",
+                                             format, swap, mode, uint32_t(alias), byte, uint32_t(expected[byte]),
+                                             uint32_t(observed[byte]));
+                            result = G2D_DEVICE_LOST;
+                            break;
+                        }
+                };
+                for (uint32_t y = 0; y < height; ++y)
+                    for (uint32_t x = 0; x < pitch; ++x)
+                        expected[y * pitch + x] = observed[y * pitch + x] = uint8_t(x * 17 + y * 41);
+                for (uint32_t y = 0; y < height; ++y)
+                    for (uint32_t x = 0; x < width; ++x)
+                        expected[y * pitch + x * 4 + 3] = observed[y * pitch + x * 4 + 3] = uint8_t(y);
+                result = device_.upload(dst, reference);
+                G2DDriverOperation op{
+                    sizeof(G2DDriverOperation),
+                    mode < 4   ? G2D_OP_COMPOSITE
+                    : mode < 7 ? G2D_OP_BLIT
+                               : G2D_OP_FILL,
+                    mode < 4   ? mode
+                    : mode < 7 ? mode - 4
+                               : 0,
+                    dst,
+                    mode < 7 ? src : nullptr,
+                    {0,   0,  width, height},
+                    0,
+                    0,
+                    {207, 51, 99,    128   },
+                    123
+                };
+                G2DOperation cpu{op.type,  op.mode,  &reference, &source,           op.rect,
+                                 op.dst_x, op.dst_y, op.color,   op.alpha_threshold};
+                if (result == G2D_OK) result = g2d_execute(&cpu);
+                G2DDriverFence ticket{~uint64_t(81), ++sequence};
+                // Explicitly choose RCS even for direct-copy/fill self-tests.
+                if (result == G2D_OK) result = encode_compute(&op, 1, ticket);
+                if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
+                if (result == G2D_OK) pending_ = {};
+                if (result == G2D_OK) result = device_.download(dst, {0, 0, width, height}, output);
+                verify(false);
+                if (mode < 7 && result == G2D_OK)
+                {
+                    op.src   = dst;
+                    op.rect  = {1, 3, 241, 249};
+                    op.dst_x = 7;
+                    op.dst_y = 5;
+                    // The synchronous CPU API rejects overlapping composite
+                    // views. The prior readback is an independent immutable
+                    // snapshot, which defines the native source semantics.
+                    const G2DSurfaceView snapshot{dst_desc, observed, bytes, G2D_ACCESS_READ};
+                    cpu.src         = &snapshot;
+                    cpu.rect        = op.rect;
+                    cpu.dst_x       = op.dst_x;
+                    cpu.dst_y       = op.dst_y;
+                    result          = g2d_execute(&cpu);
+                    ticket.sequence = ++sequence;
+                    if (result == G2D_OK) result = encode_compute(&op, 1, ticket);
+                    if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
+                    if (result == G2D_OK) pending_ = {};
+                    if (result == G2D_OK) result = device_.download(dst, {0, 0, width, height}, output);
+                    verify(true);
+                }
+            }
+            if (result == G2D_OK) result = device_.release(src);
+            if (result == G2D_OK) result = device_.release(dst);
+        }
+    free(memory); // CPU staging was copied by upload and is never a DMA reference.
+    return result;
 }
 } // namespace gpu

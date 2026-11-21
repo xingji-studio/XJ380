@@ -126,7 +126,7 @@ void compute_frames()
         5,
         0
     };
-    assert(gpu::intel_haswell_compute(heap, dispatch, words, 96, &count) == G2D_OK);
+    assert(gpu::intel_haswell_compute(heap, dispatch, words, 96, &count, 140) == G2D_OK);
     for (uint64_t frame = 1; frame <= 512; ++frame)
     {
         const G2DDriverFence ticket{71, frame};

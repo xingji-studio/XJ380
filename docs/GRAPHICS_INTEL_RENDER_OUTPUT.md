@@ -1,0 +1,84 @@
+# Intel 渲染与显示输出的独立选择
+
+## 6300U 的最新实机证据（2026-11-21）
+
+用户更新的 `out/6300u-log/serial-current.log` 和 `serial-previous.log` 均显示：
+`8086:1916` 的寄存器、GGTT、arena、ring/status 内存映射和 BCS 启动成功，
+`Gen9 BCS self-test status=0`。随后 `display-configure status=-2`，原实现停止设备且
+没有注册渲染后端；GFXPERF 的 `caps=0 device=0 cpu=0` 证实桌面没有使用 GPU。
+
+因此，本轮肉眼可见的改善不能归因于已经启用 GPU 合成。两个文件的 full 用例：
+
+| 日志 | compose-wall 平均 / 最大 ms | fbdev-copy 平均 / 最大 ms |
+| --- | --- | --- |
+| current | 9.24 / 88.33 | 5.14 / 39.86 |
+| previous | 17.57 / 87.58 | 9.70 / 39.80 |
+
+这些是每次损伤操作的采样值，两个文件的样本数量不同，不能换算成帧率或直接比较加速倍数。
+两轮图形调用均为零失败、零未完成。启动日志的 `-2` 尚未定位到唯一显示寄存器条件。
+本轮原始文件另存于 `out/6300u-display-fallback-20261121/`，避免下次更新覆盖证据。
+
+## 能力选择
+
+Intel 后端先启动私有 GPU 执行队列并完成像素读回自测，再单独尝试显示接管：
+
+1. 渲染初始化失败：不注册后端，按现有停止/隔离规则恢复 CPU。
+2. 显示配置成功：注册渲染和显示回调，使用原生显示路径。
+3. 显示配置返回 `G2D_UNSUPPORTED`：注册健康的渲染后端，保留固件显示输出。
+4. 显示配置返回内存不足、忙、超时或设备失效：不得当成兼容性拒绝继续注册。
+5. 渲染已注册但显示注册失败：必须先完成统一执行框架的 quiesce/unregister，之后才能恢复。
+
+第三种情况记录 `renderer active; firmware display retained`。fbdev 和串口调试框仍写入
+完整 RAM mirror；managed compositor 根据实际能力提交 GPU fill/blit/composite，完成后
+保留既有 CPU 检查点语义。显示服务将 mirror 复制到原固件 framebuffer，不调用缺失的
+原生 display callback。该模式不把固件输出算作 GPU 翻页，也不承诺零拷贝或垂直同步。
+
+该选择只用于私有 GGTT 不改变固件显示映射的 Intel 后端。VirtIO 和 VMware 的设备重置会
+影响原 GOP，继续使用各自已有的显示 owner 和恢复路径。
+
+## RCS 与 BCS
+
+Haswell RCS 和 Skylake Execlists 使用独立代际状态、原创 SIMD8 整数像素程序和驻留状态堆。
+支持矩形、复制、格式转换及既有四种混色；不能用近似 alpha 公式替换既有 CPU 行为。
+RCS 接管成功后，实际设备执行 88 次 dispatch / 60 个 fence 的启动读回检查，成功后才
+公布混色能力。固件 RCS/context 无法安全接管时保留已自测的 BCS fill/copy；混色仍按能力
+交给 CPU。执行或读回失败不能伪装成未支持，继续遵循设备丢失与资源隔离规则。
+
+设备模型覆盖混合 128 操作批次、源驻留、异步完成、别名快照、显示拒绝后的独立合成、
+双引擎故障隔离与停止后的固件恢复。原生 EU 字节另由 Intel IGA 固定版本解码，与 CPU
+逐像素对照。上述软件验证均不能替代 6300U 的 RCS 实机验收。
+
+## 固件显示的局部复制
+
+首次输出、调试框更新或缺失损伤记录时完整复制可见像素。其余 fbdev 更新使用累计的半开
+损伤矩形；空矩形、逆序或越界记录退回整屏。每行 pitch padding 不写入，损伤外的可见
+像素保留。WC 写入完成 `sfence` 后才确认本次 generation；复制失败不确认该版本。
+无更新不重复复制。渲染能力失效时通过现有 unregister/quiesce 路径退回纯 CPU。
+
+`GraphicsGpuPresentStats` 记录 full/partial 次数、可见复制字节、失败及损伤回退；
+GFXPERF 的 `display-mirror` 记录此次显示复制时间。它和 GPU upload/download 计数分别统计，
+不改变 G2D ABI。对于 1280×768 测试图像，完整复制为 3,932,160 字节，24×21 的局部更新
+为 2,016 字节；这验证复制范围，不代表实机帧率提升幅度。
+
+## 显示诊断与后续验收
+
+`gpu skylake display: request ...` 记录固件尺寸、pitch、格式、物理地址、BAR2 和 GGTT 范围。
+首次拒绝记录 `reason/reg/value/expected`。先检查 PG1/PG2 和动态电源状态，再读取原有安全
+寄存器；日志不额外读取会撤回翻页的 `PLANE_SURF`，也不绕过 tiled、PSR、FBC、多平面等条件。
+具体原因用于后续补齐对应显示布局，不能通过关闭检查来宣称已完成显示接管。
+
+6300U 启动新镜像后保持默认 `auto`，运行 GFXPERF 的 full/open/move/drag，并取回两份串口日志。
+需要同时核对：
+
+- BCS 自测和 `driver-register status=0`；RCS 是否通过实际像素自测，或明确保留 BCS。
+- `GPU rendering with firmware display visible ... caps=...` 或原生显示成功。
+- `composition ... device_commands` 非零，以及 GFXPERF 的能力、设备/CPU 命令和各阶段耗时。
+- 窗口移动、透明区域、鼠标、整屏刷新是否正确；无失效、超时和恢复循环。
+
+QEMU 的 CPU/VirGL 桌面像素对比只证明通用路径回归；Haswell 暂无实机，Skylake 的这轮
+渲染、混色、显示表现均等待新镜像回传。原三后端目标仍未达到全部实机验收完成的状态。
+
+验证入口：`test_gpu_runtime_policy.py`、`test_gpu_present_damage.py`、`test_gpu.py` 的 Intel
+owner/queue/compute/GGTT 用例、`test_intel_pixel.py`，以及 `run_graphics_desktop_gpu_qemu.py`。
+镜像通过 `./ninja -f build.ninja installer.iso` 构建，读回的内核和 graphics.sys 必须与实际
+桌面测试二进制相符；安装器启动检查与完整安装验收须分别记录。

@@ -3,7 +3,7 @@
 """Exercise production EFI -> private installer root -> native GUI -> real worker.
 
 No build, probe kernel, Ready override, host ext4 formatter, or host mount is
-used. Inputs are only read; writes are confined to a fresh owned /tmp directory.
+used. Inputs are only read; writes are confined to a fresh owned /tmp or /var/tmp directory.
 Example (after building and packaging the current product separately)::
 
   python3 tests/run_installer_native_qemu.py prepare --work /tmp/native-install-1 \
@@ -80,8 +80,10 @@ def save(path, value):
 
 def owned_work(value):
     work = Path(value).resolve()
-    assert work != Path("/tmp") and work.is_relative_to(Path("/tmp")), "writes require an owned /tmp child"
-    assert re.fullmatch(r"/tmp/[A-Za-z0-9_./-]+", str(work)), "simple paths are required by debugfs/HMP"
+    assert any(work != root and work.is_relative_to(root) for root in (Path("/tmp"), Path("/var/tmp"))), \
+        "writes require an owned temporary-directory child"
+    assert re.fullmatch(r"/(?:var/)?tmp/[A-Za-z0-9_./-]+", str(work)), \
+        "simple paths are required by debugfs/HMP"
     work.mkdir(parents=True, exist_ok=True)
     assert work.stat().st_uid == os.getuid()
     return work

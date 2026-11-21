@@ -23,6 +23,10 @@ class IntelGgtt {
     G2DStatus initialize(IntelGeneration generation, volatile void *table, uint32_t table_bytes, uint32_t first,
                          uint32_t pages, Invalidate invalidate, void *context);
     G2DStatus allocate(uint32_t bytes, IntelGttAllocation **allocation);
+    // Allocate a contiguous range whose GGTT address satisfies the requested
+    // power-of-two alignment. Used for scanout bases with display-specific
+    // alignment and trailing-PTE requirements.
+    G2DStatus allocate_aligned(uint32_t bytes, uint32_t alignment_bytes, IntelGttAllocation **allocation);
     // Call only after every fence using this allocation has completed. Restore
     // PTEs and acknowledge TLB invalidation BEFORE private DMA can be freed.
     G2DStatus release(IntelGttAllocation *allocation);

@@ -26,7 +26,7 @@ class GpuPresentDamageTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         pieces = [function(source, signature) for signature in (
-            "G2DSurfaceView mirror_view(", "G2DStatus present_accelerated(",
+            "G2DSurfaceView mirror_view(", "G2DStatus present_firmware(", "G2DStatus present_accelerated(",
             "bool graphics_gpu_prefer_cpu_compose(",
             "bool graphics_gpu_present_stats(", "void graphics_gpu_service(")]
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-present-damage-") as directory:

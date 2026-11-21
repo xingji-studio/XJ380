@@ -4,9 +4,10 @@
 #include <graphics/accel2d_display.h>
 
 namespace gpu {
-// Initial Gen9 adapter: exact fill and same-format RGBA copies, including
-// overlapping copies through private scratch. Alpha modes/format conversion
-// remain CPU operations until a separately validated EU program is available.
+// Gen9 adapter: pure fill/direct-copy batches use BCS. Alpha, special copy and
+// format conversion batches use the logical RCS context, with GPU snapshots of
+// aliased sources. Render capabilities are published only after device readback
+// matches the production CPU backend for all exact pixel modes.
 class SkylakeBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
@@ -24,9 +25,13 @@ class SkylakeBackend {
     IntelSurface    *scratch_[2]{};
     G2DDriverFence   pending_{};
     bool             checked_{};
+    bool             render_checked_{};
     G2DStatus        self_test();
+    G2DStatus        render_self_test();
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        encode_compute(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     static G2DStatus query(void *, const G2DCommand *);
     static G2DStatus create(void *, const G2DSurfaceDesc *, void **);
     static void      release(void *, void *);

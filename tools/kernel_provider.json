@@ -63,6 +63,8 @@
     "kmod/graphics/gpu/intel_device.cpp",
     "kmod/graphics/gpu/intel_backend.cpp",
     "kmod/graphics/gpu/intel_skylake_ring.cpp",
+    "kmod/graphics/gpu/intel_skylake_compute.cpp",
+    "kmod/graphics/gpu/intel_skylake_render.cpp",
     "kmod/graphics/gpu/intel_skylake_display.cpp",
     "kmod/graphics/gpu/intel_skylake_device.cpp",
     "kmod/graphics/gpu/intel_skylake_backend.cpp",

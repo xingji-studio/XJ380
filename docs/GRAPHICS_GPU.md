@@ -8,6 +8,9 @@ desktop uses that backend.
 
 For the opt-in fullscreen/window diagnostics and Intel timing boundaries, see
 [graphics performance diagnostics](GRAPHICS_PERFORMANCE.md).
+For Intel renderer registration when firmware display takeover is unsupported,
+partial firmware output and the latest 6300U evidence, see
+[Intel rendering and display output](GRAPHICS_INTEL_RENDER_OUTPUT.md).
 
 ## Current implementation boundary
 

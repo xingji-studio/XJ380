@@ -162,10 +162,12 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     acquired_ = power_ = true;
     running_ = fault_          = false;
     firmware_output_preserved_ = false;
+    firmware_frame_saved_      = false;
     firmware_table_            = static_cast<volatile uint64_t *>(table);
     firmware_table_bytes_      = table_bytes;
     present_sequence_          = 0;
     pending_                   = {};
+    render_enabled_ = pending_render_ = false;
     write(kForcewake, 0x00010001);
     result = wait_ack(kAck, 1);
     if (result != G2D_OK) return result;
@@ -296,17 +298,81 @@ G2DStatus SkylakeGpu::submit(const uint32_t *words, uint32_t count, G2DDriverFen
     G2DStatus result = ring_.submit(words, count, ticket);
     if (result == G2D_OK || result == G2D_PENDING)
     {
-        pending_ = ticket;
+        pending_        = ticket;
+        pending_render_ = false;
         return G2D_PENDING;
     }
     if (result == G2D_TIMED_OUT || result == G2D_DEVICE_LOST) return lose(result);
     return result;
 }
 
+G2DStatus SkylakeGpu::enable_render()
+{
+    if (!healthy()) return G2D_DEVICE_LOST;
+    if (render_enabled_) return G2D_OK;
+    if (pending_.sequence || display_.configured()) return G2D_BUSY;
+    if (!awake()) return lose(G2D_DEVICE_LOST);
+    // Never cancel enabled firmware work, pending Execlists, PPGTT or a reset
+    // owned by somebody else. Direct->Execlists is performed by the independent
+    // RCS owner only after the required ready/Render-reset acknowledgement.
+    const uint32_t control = read(0x203c), mode = read(0x229c), execlist = read(0x2234);
+    const uint32_t reset = read(0x20d0), gdrst = read(0x941c);
+    write_serial_fmt("gpu skylake: RCS admission control=%x mode=%x execlist=%x reset=%x gdrst=%x\n", control, mode,
+                     execlist, reset, gdrst);
+    if ((control & 1) || (mode & (1U << 9)) || (execlist & 0xc01c) || (reset & 3) || (gdrst & 0x3ff))
+        return G2D_UNSUPPORTED;
+    G2DStatus result = render_commands_ ? G2D_OK : arena_.allocate(256 * 1024, &render_commands_);
+    if (result == G2D_OK && !render_context_) result = arena_.allocate(20 * 4096, &render_context_);
+    if (result == G2D_OK && !render_status_) result = arena_.allocate(4096, &render_status_);
+    if (result != G2D_OK) return result; // Partial allocations are retained for a safe retry or stop.
+    result = render_.start(io_, *render_commands_, *render_context_, *render_status_);
+    if (result != G2D_OK) return lose(result);
+    render_enabled_ = true;
+    return G2D_OK;
+}
+
+G2DStatus SkylakeGpu::prepare_compute(uint32_t pages, IntelComputeStorage *storage)
+{
+    if (!storage || !pages || pages > G2D_MAX_COMMANDS * 2) return G2D_INVALID;
+    *storage = {};
+    if (!healthy()) return G2D_DEVICE_LOST;
+    if (!render_enabled_) return G2D_UNSUPPORTED;
+    if (pending_.sequence) return G2D_BUSY;
+    if (!awake()) return lose(G2D_DEVICE_LOST);
+    if (!compute_ || compute_->pages < pages)
+    {
+        IntelGttAllocation *replacement{};
+        G2DStatus           result = arena_.allocate(pages * 4096, &replacement);
+        if (result != G2D_OK) return result;
+        result = arena_.release(compute_);
+        if (result != G2D_OK) return lose(result);
+        compute_ = replacement;
+    }
+    *storage = {compute_->address, uint64_t(compute_->pages) * 4096, compute_->memory.data};
+    return G2D_OK;
+}
+
+G2DStatus SkylakeGpu::submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket)
+{
+    if (!healthy()) return G2D_DEVICE_LOST;
+    if (!render_enabled_ || !compute_) return G2D_UNSUPPORTED;
+    if (!awake()) return lose(G2D_DEVICE_LOST);
+    if (pending_.sequence) return G2D_BUSY;
+    synchronize(compute_->memory.data, compute_->memory.bytes);
+    const G2DStatus result = render_.submit(words, count, ticket);
+    if (result == G2D_OK || result == G2D_PENDING)
+    {
+        pending_        = ticket;
+        pending_render_ = true;
+        return G2D_PENDING;
+    }
+    return result == G2D_TIMED_OUT || result == G2D_DEVICE_LOST ? lose(result) : result;
+}
+
 G2DStatus SkylakeGpu::poll(G2DDriverFence ticket)
 {
     if (!healthy() || !awake()) return lose(G2D_DEVICE_LOST);
-    G2DStatus result = ring_.poll(ticket);
+    G2DStatus result = pending_render_ ? render_.poll(ticket) : ring_.poll(ticket);
     if (result == G2D_OK && ticket.device_generation == pending_.device_generation &&
         ticket.sequence == pending_.sequence)
         pending_ = {};
@@ -326,20 +392,51 @@ G2DStatus SkylakeGpu::stop()
 {
     if (!acquired_) return G2D_OK;
     if (commands_ && !awake()) return lose(G2D_DEVICE_LOST);
-    firmware_output_preserved_ = !display_.configured() || display_.validate() == G2D_OK;
-    G2DStatus result           = ring_.stop();
+    if (pending_.sequence && healthy())
+    {
+        const G2DStatus result = wait(pending_);
+        if (result != G2D_OK) return result;
+    }
+    bool display_frame_saved = !display_.has_private_front() || firmware_frame_saved_;
+    if (display_.configured() && display_.has_private_front() && !firmware_frame_saved_ && healthy() &&
+        display_.validate() == G2D_OK &&
+        present_sequence_ != ~uint64_t(0))
+    {
+        uint32_t        words[16]{};
+        IntelBltEncoder encoder(IntelGeneration::Skylake, words, 16);
+        const auto     &target = display_.target();
+        const auto     &source = display_.active_scanout();
+        G2DStatus       copy_status = encoder.copy(target, 0, 0, source, {0, 0, target.width, target.height});
+        if (copy_status == G2D_OK) copy_status = encoder.finish(false);
+        const G2DDriverFence ticket{~uint64_t(93), ++present_sequence_};
+        if (copy_status == G2D_OK) copy_status = submit(words, encoder.count(), ticket);
+        if (copy_status == G2D_OK || copy_status == G2D_PENDING) copy_status = wait(ticket);
+        display_frame_saved = copy_status == G2D_OK;
+        if (display_frame_saved) firmware_frame_saved_ = true;
+    }
+    G2DStatus result           = render_.stop();
+    if (result == G2D_OK) result = ring_.stop();
     if (result != G2D_OK)
     {
         firmware_output_preserved_ = false;
         return result;
     }
     running_ = false;
+    if (display_.configured() && display_.needs_firmware_restore())
+    {
+        result = display_.restore_firmware();
+        if (result != G2D_OK) return result; // Display DMA still owns the scanout pages.
+    }
+    firmware_output_preserved_ = !display_.configured() ||
+                                 (display_frame_saved && display_.validate() == G2D_OK);
     result   = arena_.close_after_stop();
     if (result != G2D_OK) return result;
     display_.close_after_stop();
     firmware_table_       = nullptr;
     firmware_table_bytes_ = 0;
     commands_ = status_ = nullptr;
+    render_commands_ = render_context_ = render_status_ = compute_ = nullptr;
+    render_enabled_ = pending_render_ = false;
     while (surfaces_)
     {
         auto *p   = surfaces_;
@@ -371,8 +468,10 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     if (!healthy()) return G2D_DEVICE_LOST;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
-    return display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, desc,
-                              aperture_physical);
+    result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, arena_,
+                                desc, aperture_physical, render_enabled_);
+    if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) return lose(result);
+    return result;
 }
 
 G2DStatus SkylakeGpu::present(IntelSurface *surface)
@@ -389,18 +488,35 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
         surface->desc.format != target.format)
         return G2D_UNSUPPORTED;
     if (present_sequence_ == ~uint64_t(0)) return lose(G2D_DEVICE_LOST);
+    const uint32_t  back = display_.back_scanout_index();
     GraphicsPerfScope copy_performance(GFXPERF_INTEL_COPY);
-    uint32_t        words[16]{};
-    IntelBltEncoder encoder(IntelGeneration::Skylake, words, 16);
-    result = encoder.copy(target, 0, 0, surface->linear, {0, 0, target.width, target.height});
+    const bool      initialize_scanout = display_.needs_initial_copy(back);
+    uint32_t        words[32]{};
+    IntelBltEncoder encoder(IntelGeneration::Skylake, words, 32);
+    if (initialize_scanout)
+    {
+        IntelLinearSurface padded_target = target, padded_scanout = display_.scanout(back);
+        padded_target.width = padded_scanout.width = target.pitch / 4;
+        result = encoder.copy(padded_scanout, 0, 0, padded_target,
+                              {0, 0, padded_target.width, target.height});
+    }
+    if (result == G2D_OK)
+        result = encoder.copy(display_.scanout(back), 0, 0, surface->linear, {0, 0, target.width, target.height});
     if (result == G2D_OK) result = encoder.finish(false);
     const G2DDriverFence ticket{~uint64_t(93), ++present_sequence_};
     if (result == G2D_OK) result = submit(words, encoder.count(), ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = wait(ticket);
-    copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(target.width) * target.height * 4 : 0);
+    copy_performance.finish(result == G2D_OK,
+                            result == G2D_OK ? uint64_t(target.width) * target.height * 4 +
+                                                  (initialize_scanout ? uint64_t(target.pitch) * target.height : 0)
+                                            : 0);
     if (result != G2D_OK) return result;
+    if (initialize_scanout) display_.mark_scanout_initialized(back);
     result = display_.validate();
+    GraphicsPerfScope flip_performance(GFXPERF_INTEL_FLIP);
+    if (result == G2D_OK) result = display_.flip_to_scanout(back);
+    flip_performance.finish(result == G2D_OK);
     performance.finish(result == G2D_OK);
-    return result == G2D_DEVICE_LOST ? lose(result) : result;
+    return result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT ? lose(result) : result;
 }
 } // namespace gpu

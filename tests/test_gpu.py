@@ -53,6 +53,7 @@ class GpuTests(unittest.TestCase):
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_device_harness.cpp"),
                 *(str(ROOT / "kmod/graphics/gpu" / name) for name in
                   ("intel_backend.cpp", "intel_device.cpp", "intel_display.cpp", "intel_ring.cpp", "intel_memory.cpp",
+                   "intel_compute.cpp", "intel_render_ring.cpp",
                    "intel_command.cpp", "managed_compositor.cpp")),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
@@ -125,10 +126,11 @@ class GpuTests(unittest.TestCase):
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_device_harness.cpp"),
                 *(str(ROOT / "kmod/graphics/gpu" / name) for name in
                   ("intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp", "intel_skylake_backend.cpp", "intel_memory.cpp",
-                   "intel_command.cpp")),
+                   "intel_skylake_compute.cpp", "intel_skylake_render.cpp", "managed_compositor.cpp", "intel_command.cpp")),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in ("surface.cpp", "cpu.cpp")),
-                "-o", str(binary),
+                str(ROOT / "kernel/graphics2d/driver.cpp"), str(ROOT / "kernel/graphics2d/execution.cpp"),
+                "-Wl,--wrap=g2d_register_driver3", "-Wl,--wrap=g2d_register_display", "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -206,6 +208,37 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/gpu_queue_harness.cpp"),
                 str(ROOT / "kmod/graphics/gpu/split_queue.cpp"), "-o", str(binary),
+            ], check=True)
+            subprocess.run([binary], check=True, timeout=30,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+
+    def test_skylake_execlists_submission_and_retirement(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        with tempfile.TemporaryDirectory(prefix="xj380-skylake-execlists-") as work:
+            binary = Path(work) / "render"
+            subprocess.run([
+                compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_render_harness.cpp"),
+                str(ROOT / "kmod/graphics/gpu/intel_skylake_render.cpp"),
+                str(ROOT / "kmod/graphics/gpu/intel_skylake_compute.cpp"), "-o", str(binary),
+            ], check=True)
+            subprocess.run([binary], check=True, timeout=30,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+
+    def test_skylake_compute_state_and_fences(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        with tempfile.TemporaryDirectory(prefix="xj380-skylake-compute-") as work:
+            binary = Path(work) / "compute"
+            subprocess.run([
+                compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_compute_harness.cpp"),
+                str(ROOT / "kmod/graphics/gpu/intel_skylake_compute.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})

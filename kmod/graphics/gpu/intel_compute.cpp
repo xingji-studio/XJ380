@@ -29,6 +29,7 @@ Kernel kernel(const uint32_t (&words)[N])
 
 Kernel select(const IntelPixelDispatch &dispatch)
 {
+    if (dispatch.type == G2D_OP_FILL && !dispatch.mode) return kernel(kIntelPixel_haswell_fill);
     if (dispatch.type == G2D_OP_COMPOSITE) switch (dispatch.mode)
         {
         case G2D_BLEND_SOURCE_OVER: return kernel(kIntelPixel_haswell_source_over);
@@ -49,7 +50,7 @@ Kernel select(const IntelPixelDispatch &dispatch)
 
 bool buffer(const IntelLinearSurface &surface)
 {
-    if (!surface.width || !surface.height || surface.width > 8192 || surface.height > 8192 ||
+    if (!surface.width || !surface.height || surface.width > 8192 || surface.height > 32767 ||
         (surface.format != G2D_RGBA8888 && surface.format != G2D_BGRA8888) || (surface.address & 63) ||
         surface.address >= (1ULL << 32) || !surface.bytes || (surface.bytes & 3) || surface.bytes > 32U * 1024 * 1024 ||
         surface.bytes > (1ULL << 32) - surface.address || surface.pitch < uint64_t(surface.width) * 4 ||
@@ -74,22 +75,23 @@ void surface(uint32_t *state, const IntelLinearSurface &source)
 } // namespace
 
 G2DStatus intel_haswell_compute(const IntelComputeStorage &storage, const IntelPixelDispatch &dispatch,
-                                uint32_t *commands, uint32_t capacity, uint32_t *count)
+                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t max_root_threads)
 {
-    if (!count) return G2D_INVALID;
+    if (!count || !max_root_threads || max_root_threads > 280) return G2D_INVALID;
     const Kernel program = select(dispatch);
     if (!program.data) return G2D_UNSUPPORTED;
+    const bool fill = dispatch.type == G2D_OP_FILL;
     if (!commands || !storage.data || (uintptr_t(storage.data) & 3) || storage.bytes < 4096 ||
-        (storage.address & 4095) || storage.address >= (1ULL << 32) - 4096 || !buffer(dispatch.src) ||
+        (storage.address & 4095) || storage.address >= (1ULL << 32) - 4096 || (!fill && !buffer(dispatch.src)) ||
         !buffer(dispatch.dst) || dispatch.alpha_threshold > 255 || dispatch.rect.x < 0 || dispatch.rect.y < 0 ||
-        !dispatch.rect.width || !dispatch.rect.height ||
-        uint64_t(dispatch.rect.x) + dispatch.rect.width > dispatch.src.width ||
-        uint64_t(dispatch.rect.y) + dispatch.rect.height > dispatch.src.height ||
+        !dispatch.rect.width || !dispatch.rect.height || (fill && (dispatch.rect.x || dispatch.rect.y)) ||
+        (!fill && (uint64_t(dispatch.rect.x) + dispatch.rect.width > dispatch.src.width ||
+                   uint64_t(dispatch.rect.y) + dispatch.rect.height > dispatch.src.height)) ||
         uint64_t(dispatch.dst_x) + dispatch.rect.width > dispatch.dst.width ||
         uint64_t(dispatch.dst_y) + dispatch.rect.height > dispatch.dst.height || program.bytes > 4096 - kKernel)
         return G2D_INVALID;
-    if (intersects(dispatch.src.address, dispatch.src.bytes, dispatch.dst.address, dispatch.dst.bytes) ||
-        intersects(storage.address, 4096, dispatch.src.address, dispatch.src.bytes) ||
+    if ((!fill && intersects(dispatch.src.address, dispatch.src.bytes, dispatch.dst.address, dispatch.dst.bytes)) ||
+        (!fill && intersects(storage.address, 4096, dispatch.src.address, dispatch.src.bytes)) ||
         intersects(storage.address, 4096, dispatch.dst.address, dispatch.dst.bytes))
         return G2D_UNSUPPORTED;
     const uintptr_t words_begin = uintptr_t(commands), state_begin = uintptr_t(storage.data);
@@ -108,6 +110,11 @@ G2DStatus intel_haswell_compute(const IntelComputeStorage &storage, const IntelP
     // or reusing instruction/descriptor/CURBE state at a previously used address.
     pipe_control(kWriteFlush);
     pipe_control(kReadInvalidate);
+    // A direct ring never enables the batch-only Resource Streamer. Disable
+    // firmware's hardware binding pool explicitly; DW1[6:5] are must-be-one.
+    stream[n++] = 0x79190001;
+    stream[n++] = 0x60;
+    stream[n++] = 0;
     stream[n++] = 0x69040002; // PIPELINE_SELECT GPGPU; caller proves Resource Streamer is disabled.
     stream[n++] = 0x61010008; // STATE_BASE_ADDRESS, ten DWords, all heaps private.
     for (uint32_t i = 0; i < 5; ++i)
@@ -116,9 +123,11 @@ G2DStatus intel_haswell_compute(const IntelComputeStorage &storage, const IntelP
     stream[n++] = uint32_t(storage.address + 4096) | 1; // Exclusive dynamic-state bound.
     stream[n++] = uint32_t(storage.address + 4096) | 1; // Exclusive indirect bound.
     stream[n++] = uint32_t(storage.address) | 1;        // Inclusive instruction page bound.
-    stream[n++] = 0x70000006;                           // MEDIA_VFE_STATE, no scratch, one root thread, no URB output.
+    stream[n++] = 0x70000006;                           // MEDIA_VFE_STATE, no scratch or URB output.
     stream[n++] = 0;
-    stream[n++] = (1U << 6) | (1U << 2); // Gateway bypass + Haswell GPGPU mode.
+    // PRM Vol. 2b p. 407: without child threads, admit the SKU's complete root
+    // thread capacity. A single-thread workgroup must not serialize the VFE.
+    stream[n++] = ((max_root_threads - 1) << 16) | (1U << 6) | (1U << 2);
     stream[n++] = 0;
     stream[n++] = 1;        // One GRF CURBE allocation, no URB output entries.
     stream[n++] = 1U << 31; // HSW scoreboard enable with zero mask is mandatory even when unused.
@@ -159,17 +168,21 @@ G2DStatus intel_haswell_compute(const IntelComputeStorage &storage, const IntelP
     page[kDescriptor / 4 + 3] = kBinding | 3; // Three binding entries.
     page[kDescriptor / 4 + 4] = 1U << 16;     // One per-thread CURBE GRF, delivered at R1.
     page[kDescriptor / 4 + 5] = 1;            // One hardware thread, no barriers/SLM/child spawning.
-    page[kCurbe / 4]          = dispatch.src.pitch;
-    page[kCurbe / 4 + 1]   = uint32_t(uint64_t(dispatch.rect.y) * dispatch.src.pitch + uint64_t(dispatch.rect.x) * 4);
-    page[kCurbe / 4 + 2]   = dispatch.dst.pitch;
-    page[kCurbe / 4 + 3]   = uint32_t(uint64_t(dispatch.dst_y) * dispatch.dst.pitch + uint64_t(dispatch.dst_x) * 4);
-    page[kCurbe / 4 + 4]   = dispatch.rect.width;
-    page[kCurbe / 4 + 5]   = dispatch.rect.height;
-    page[kCurbe / 4 + 6]   = dispatch.src.format != dispatch.dst.format;
-    page[kCurbe / 4 + 7]   = dispatch.alpha_threshold;
+    page[kCurbe / 4]          = fill ? 0 : dispatch.src.pitch;
+    page[kCurbe / 4 + 1] = uint32_t(uint64_t(dispatch.rect.y) * dispatch.src.pitch + uint64_t(dispatch.rect.x) * 4);
+    page[kCurbe / 4 + 2] = dispatch.dst.pitch;
+    page[kCurbe / 4 + 3] = uint32_t(uint64_t(dispatch.dst_y) * dispatch.dst.pitch + uint64_t(dispatch.dst_x) * 4);
+    page[kCurbe / 4 + 4] = dispatch.rect.width;
+    page[kCurbe / 4 + 5] = dispatch.rect.height;
+    page[kCurbe / 4 + 6] = !fill && dispatch.src.format != dispatch.dst.format;
+    const G2DColor color = dispatch.color;
+    page[kCurbe / 4 + 7] =
+        fill ? uint32_t(dispatch.dst.format == G2D_BGRA8888 ? color.b : color.r) | (uint32_t(color.g) << 8) |
+                   (uint32_t(dispatch.dst.format == G2D_BGRA8888 ? color.r : color.b) << 16) | (uint32_t(color.a) << 24)
+             : dispatch.alpha_threshold;
     page[kBinding / 4]     = kSource;
     page[kBinding / 4 + 1] = page[kBinding / 4 + 2] = kTarget;
-    surface(page + kSource / 4, dispatch.src);
+    surface(page + kSource / 4, fill ? dispatch.dst : dispatch.src);
     surface(page + kTarget / 4, dispatch.dst);
     memcpy(page + kKernel / 4, program.data, program.bytes);
     memcpy(storage.data, page, 4096);

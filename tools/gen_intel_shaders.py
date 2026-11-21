@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha")
+MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill")
 PLATFORMS = (("haswell", "7p5"), ("skylake", "9"))
 
 
@@ -24,9 +24,27 @@ def program(mode):
     One SIMD8 hardware thread per workgroup, group X covers eight pixels and
     group Y selects the row. R1 is one GRF of constant parameters, in DWords:
     source pitch/offset, destination pitch/offset, width, height, swap-RB, alpha
-    threshold. Native dispatch must clip first, keep every allocation alive,
+    threshold (packed destination-format color for fill, which reads no surface).
+    Native dispatch must clip first, keep every allocation alive,
     and flush RCS writes before signaling the CPU or a following BLT.
     """
+    if mode == "fill":
+        return "\n".join([
+            "// Original XJ380 integer pixel kernel; no upstream shader is copied.",
+            "// Mode: fill. R1.7 is the packed destination-format color; no surface is read.",
+            "mov (8|M0) r2.0<1>:ud 0x76543210:v",
+            "shl (1|M0) r3.0<1>:ud r0.1<0;1,0>:ud 3:ud",
+            "add (8|M0) r2.0<1>:ud r2.0<8;8,1>:ud r3.0<0;1,0>:ud",
+            "cmp (8|M0) (lt)f1.0 null<1>:ud r2.0<8;8,1>:ud r1.4<0;1,0>:ud",
+            "shl (8|M0) r2.0<1>:ud r2.0<8;8,1>:ud 2:ud",
+            "mul (1|M0) r8.1<1>:ud r0.6<0;1,0>:ud r1.2<0;1,0>:ud",
+            "add (1|M0) r8.1<1>:ud r8.1<0;1,0>:ud r1.3<0;1,0>:ud",
+            "add (8|M0) r6.0<1>:ud r2.0<8;8,1>:ud r8.1<0;1,0>:ud",
+            "mov (8|M0) r7.0<1>:ud r1.7<0;1,0>:ud",
+            "(f1.0) send (8|M0) null r6 0xc 0x04026e02",
+            "mov (8|M0) r127.0<1>:ud r0.0<8;8,1>:ud",
+            "send (8|M0) null r127 0x7 0x02000010 {EOT}",
+        ]) + "\n"
     lines = [
         "// Original XJ380 integer pixel kernel; no upstream shader is copied.",
         f"// Mode: {mode}. See tools/gen_intel_shaders.py for the dispatch contract.",
@@ -69,6 +87,10 @@ def program(mode):
         emit("and", dst, reg(dst), "255:ud")
 
     def pack(value, shift):
+        # Match the CPU's uint8_t cast before packing: integer normalization
+        # with rounded output alpha can exceed 255, even for valid input bytes.
+        # Saturation or letting the ninth bit spill changes existing pixels.
+        emit("and", value, reg(value), "255:ud")
         if shift:
             emit("shl", value, reg(value), f"{shift}:ud")
         emit("or", 7, reg(7), reg(value))

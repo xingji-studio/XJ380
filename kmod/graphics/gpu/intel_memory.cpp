@@ -77,22 +77,48 @@ G2DStatus IntelGgtt::initialize(IntelGeneration generation, volatile void *table
 
 G2DStatus IntelGgtt::allocate(uint32_t bytes, IntelGttAllocation **result)
 {
+    if (!bytes || bytes > 32U * 1024 * 1024) return G2D_INVALID;
+    return allocate_aligned(bytes, 4096, result);
+}
+
+G2DStatus IntelGgtt::allocate_aligned(uint32_t bytes, uint32_t alignment_bytes, IntelGttAllocation **result)
+{
     if (!result) return G2D_INVALID;
     *result = nullptr;
     if (!healthy()) return G2D_DEVICE_LOST;
-    if (!bytes || bytes > 32U * 1024 * 1024) return G2D_INVALID;
+    constexpr uint32_t kMaximumBytes = 32U * 1024 * 1024 + 136U * 4096;
+    if (!bytes || bytes > kMaximumBytes || alignment_bytes < 4096 || (alignment_bytes & (alignment_bytes - 1)) ||
+        (alignment_bytes & 4095))
+        return G2D_INVALID;
     const uint32_t count = (bytes + 4095) / 4096;
-    uint32_t       start = 0, run = 0;
-    for (uint32_t i = 0; i < pages_; ++i)
+    const uint32_t alignment_pages = alignment_bytes / 4096;
+    uint32_t       start = 0;
+    bool           found = false;
+    for (uint32_t candidate = 0; candidate + count < pages_;)
     {
-        run = used_[i] ? 0 : run + 1;
-        if (run == count + 1)
+        const uint32_t absolute = first_ + candidate;
+        const uint32_t aligned  = (absolute + alignment_pages - 1) & ~(alignment_pages - 1);
+        candidate               = aligned - first_;
+        if (candidate + count >= pages_) break;
+
+        uint32_t occupied = candidate + count + 1;
+        for (uint32_t i = candidate; i <= candidate + count; ++i)
         {
-            start = i - count;
+            if (used_[i])
+            {
+                occupied = i;
+                break;
+            }
+        }
+        if (occupied == candidate + count + 1)
+        {
+            start = candidate;
+            found = true;
             break;
         }
+        candidate = occupied + 1;
     }
-    if (run != count + 1) return G2D_NO_MEMORY; // One invalid trailing guard per allocation.
+    if (!found) return G2D_NO_MEMORY; // One invalid trailing guard per allocation.
     for (uint32_t i = start; i <= start + count; ++i)
         if (read_entry(first_ + i) != original_[i])
         {

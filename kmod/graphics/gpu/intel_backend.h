@@ -4,9 +4,10 @@
 #include <graphics/accel2d_display.h>
 
 namespace gpu {
-// Initial Gen7.5 adapter: exact fill and same-format RGBA copies, including
-// overlapping copies through private scratch. Alpha modes/format conversion
-// remain CPU operations until a separately validated EU program is available.
+// Gen7.5 adapter: BLT handles pure fill/direct-copy batches. Mixed alpha or
+// format-conversion batches stay on RCS, including fill and aliased-source
+// snapshots, with one publication. COMPOSITE is advertised only after the
+// native RCS pixel/readback self-test passes on this device.
 class HaswellBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
@@ -24,9 +25,13 @@ class HaswellBackend {
     IntelSurface    *scratch_[2]{};
     G2DDriverFence   pending_{};
     bool             checked_{};
+    bool             render_checked_{};
     G2DStatus        self_test();
+    G2DStatus        render_self_test();
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        encode_compute(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     static G2DStatus query(void *, const G2DCommand *);
     static G2DStatus create(void *, const G2DSurfaceDesc *, void **);
     static void      release(void *, void *);

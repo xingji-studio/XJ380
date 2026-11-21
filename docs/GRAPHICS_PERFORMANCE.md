@@ -172,3 +172,14 @@ gpu desktop: init step=skylake-initialize status=-3
 新日志分别记录寄存器映射、GGTT 映射、arena、ring/status 内存及 BCS ring 启动状态，
 并区分页表冲突和 DMA32 分配失败。此修复需再次实机核对，不能将宿主页表模型通过记为
 6300U GPU 加速已通过。
+
+## 6300U 后续日志与显示能力分离（2026-11-21）
+
+最新两轮已通过 MMIO/GGTT 映射和 BCS 像素自测，但显示配置返回 `G2D_UNSUPPORTED`，
+桌面仍报告 `caps=0`。full 的 compose-wall 最大值分别为 88.33 和 87.58 ms；用户观察到
+明显改善但仍有卡顿。采样按损伤操作统计，不能将平均值直接换算成帧率或 GPU 加速倍数。
+
+后续实现将健康的 Intel 渲染与显示接管分别注册：显示布局未支持时仍允许 GPU 渲染，
+保留固件输出并按损伤复制。`display-mirror` 记录该复制的耗时，实际启用与改善幅度须由
+新实机日志核对。详细能力选择、错误处理、诊断字段和验收步骤见
+[Intel 渲染与显示输出](GRAPHICS_INTEL_RENDER_OUTPUT.md)。

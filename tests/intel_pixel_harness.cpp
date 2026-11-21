@@ -90,6 +90,7 @@ void execute(const Program &program, const std::array<uint32_t, 8> &parameters, 
         }
         if (instruction.op == Read || instruction.op == Write)
         {
+            assert(program.mode != 7 || instruction.op == Write); // Fill must not load source/old destination.
             auto &storage = instruction.op == Write ? output : instruction.second.value ? destination : source;
             assert(instruction.lanes == 8);
             for (uint32_t lane = 0; lane < 8; ++lane)
@@ -148,47 +149,69 @@ void reference(const Program &program, G2DSurfaceView &output, const G2DSurfaceV
     const G2DRect full{0, 0, output.desc.width, output.desc.height};
     if (program.mode < 4)
         assert(g2d_composite(&output, 0, 0, &source, &full, program.mode) == G2D_OK);
-    else
+    else if (program.mode < 7)
         assert(g2d_blit(&output, 0, 0, &source, &full, program.mode - 4, threshold) == G2D_OK);
+    else
+    {
+        G2DColor color{uint8_t(threshold), uint8_t(threshold >> 8), uint8_t(threshold >> 16), uint8_t(threshold >> 24)};
+        if (output.desc.format == G2D_BGRA8888)
+        {
+            const auto r = color.r;
+            color.r      = color.b;
+            color.b      = r;
+        }
+        assert(g2d_fill_rect(&output, &full, color) == G2D_OK);
+    }
 }
 
 void alpha_matrix(const Program &program, uint32_t swap)
 {
     std::vector<uint8_t> source(32), destination(32), output(32), expected(32);
     const G2DSurfaceDesc src_desc{8, 1, 32, swap ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
-    const G2DSurfaceDesc dst_desc{8, 1, 32, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
-    for (uint32_t pair = 0; pair < 65536; pair += 8)
-    {
-        for (uint32_t lane = 0; lane < 8; ++lane)
+    const G2DSurfaceDesc dst_desc{8, 1, 32, program.mode == 7 && swap ? G2D_BGRA8888 : G2D_RGBA8888,
+                                  G2D_ALPHA_STRAIGHT};
+    for (uint32_t colors = 0; colors < 3; ++colors)
+        for (uint32_t pair = 0; pair < 65536; pair += 8)
         {
-            source[lane * 4]          = uint8_t((pair + lane) * 17 + 19);
-            source[lane * 4 + 1]      = uint8_t((pair + lane) * 29 + 71);
-            source[lane * 4 + 2]      = uint8_t((pair + lane) * 43 + 3);
-            source[lane * 4 + 3]      = uint8_t(pair + lane);
-            destination[lane * 4]     = uint8_t((pair + lane) * 41 + 97);
-            destination[lane * 4 + 1] = uint8_t((pair + lane) * 11 + 137);
-            destination[lane * 4 + 2] = uint8_t((pair + lane) * 37 + 173);
-            destination[lane * 4 + 3] = uint8_t((pair + lane) >> 8);
+            for (uint32_t lane = 0; lane < 8; ++lane)
+            {
+                source[lane * 4]          = uint8_t((pair + lane) * 17 + 19);
+                source[lane * 4 + 1]      = uint8_t((pair + lane) * 29 + 71);
+                source[lane * 4 + 2]      = uint8_t((pair + lane) * 43 + 3);
+                source[lane * 4 + 3]      = uint8_t(pair + lane);
+                destination[lane * 4]     = uint8_t((pair + lane) * 41 + 97);
+                destination[lane * 4 + 1] = uint8_t((pair + lane) * 11 + 137);
+                destination[lane * 4 + 2] = uint8_t((pair + lane) * 37 + 173);
+                destination[lane * 4 + 3] = uint8_t((pair + lane) >> 8);
+                // Integer straight-alpha normalization can temporarily exceed
+                // 255 when rounded output alpha is small. The CPU casts each
+                // channel separately; a native pack must not spill into its neighbor.
+                if (colors)
+                    for (uint32_t channel = 0; channel < 3; ++channel)
+                    {
+                        source[lane * 4 + channel]      = colors == 1 || channel == 2 ? 255 : 0;
+                        destination[lane * 4 + channel] = colors == 1 || channel != 1 ? 255 : 0;
+                    }
+            }
+            expected = destination;
+            output.assign(32, 0xa7);
+            const uint32_t threshold = program.mode == 7 ? pair | ((pair ^ 0x39afU) << 16) : pair / 256;
+            G2DSurfaceView src{src_desc, source.data(), source.size(), G2D_ACCESS_READ};
+            G2DSurfaceView dst{dst_desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+            reference(program, dst, src, threshold);
+            execute(program, {32, 0, 32, 0, 8, 1, swap, threshold}, 0, 0, source, destination, output);
+            if (output != expected)
+            {
+                std::fprintf(stderr, "pixel program %s swap=%u pair=%u mismatch\n", program.name, swap, pair);
+                for (uint32_t i = 0; i < output.size(); ++i)
+                    if (output[i] != expected[i])
+                    {
+                        std::fprintf(stderr, "byte=%u got=%u expected=%u\n", i, output[i], expected[i]);
+                        break;
+                    }
+                assert(false);
+            }
         }
-        expected = destination;
-        output.assign(32, 0xa7);
-        const uint32_t threshold = pair / 256;
-        G2DSurfaceView src{src_desc, source.data(), source.size(), G2D_ACCESS_READ};
-        G2DSurfaceView dst{dst_desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
-        reference(program, dst, src, threshold);
-        execute(program, {32, 0, 32, 0, 8, 1, swap, threshold}, 0, 0, source, destination, output);
-        if (output != expected)
-        {
-            std::fprintf(stderr, "pixel program %s swap=%u pair=%u mismatch\n", program.name, swap, pair);
-            for (uint32_t i = 0; i < output.size(); ++i)
-                if (output[i] != expected[i])
-                {
-                    std::fprintf(stderr, "byte=%u got=%u expected=%u\n", i, output[i], expected[i]);
-                    break;
-                }
-            assert(false);
-        }
-    }
 }
 
 void pitches_offsets_and_tails(const Program &program)

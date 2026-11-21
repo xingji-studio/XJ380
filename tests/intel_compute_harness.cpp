@@ -15,7 +15,7 @@ uint32_t buffer_bytes(const uint32_t *surface)
     return ((surface[2] & 0x7f) | (((surface[2] >> 16) & 0x3fff) << 7) | (((surface[3] >> 21) & 0x3ff) << 21)) + 1;
 }
 
-void dispatch_states()
+void dispatch_states(uint32_t max_threads)
 {
     alignas(64) std::array<uint32_t, 1024> page{};
     std::array<uint32_t, 128>              stream{};
@@ -30,7 +30,7 @@ void dispatch_states()
         uint32_t                      count = 999;
         const gpu::IntelPixelDispatch dispatch{
             mode < 4 ? G2D_OP_COMPOSITE : G2D_OP_BLIT, mode < 4 ? mode : mode - 4, target, source, rect, 7, 5, 123};
-        assert(gpu::intel_haswell_compute(heap, dispatch, stream.data(), stream.size(), &count) == G2D_OK);
+        assert(gpu::intel_haswell_compute(heap, dispatch, stream.data(), stream.size(), &count, max_threads) == G2D_OK);
         assert(count < stream.size() && !(count & 1));
         assert(stream[count] == 0x5a5a5a5a); // No writes outside the admitted immutable batch.
         assert(page[0] == 0x400 && page[1] == (1U << 18));
@@ -84,6 +84,10 @@ void dispatch_states()
                     assert(flags == ((1U << 11) | (1U << 10) | (1U << 4) | (1U << 3) | (1U << 2)));
                 ++pipe_controls;
             }
+            else if (header == 0x79190001)
+            {
+                assert(length == 3 && stream[position + 1] == 0x60 && stream[position + 2] == 0);
+            }
             else if ((header & 0xffff0000) == 0x61010000)
             {
                 assert(gpgpu && length == 10);
@@ -96,7 +100,7 @@ void dispatch_states()
             else if ((header & 0xffff0000) == 0x70000000)
             {
                 assert(gpgpu && length == 8 && !vfe);
-                assert(stream[position + 1] == 0 && stream[position + 2] == 0x44);
+                assert(stream[position + 1] == 0 && stream[position + 2] == (((max_threads - 1) << 16) | 0x44));
                 assert(stream[position + 4] == 1 && stream[position + 5] == (1U << 31));
                 vfe = true;
             }
@@ -130,7 +134,7 @@ void atomic_rejection()
 {
     alignas(64) std::array<uint32_t, 1024> page;
     std::array<uint32_t, 128>              words;
-    for (uint32_t variant = 0; variant < 13; ++variant)
+    for (uint32_t variant = 0; variant < 16; ++variant)
     {
         page.fill(0x7391a6fe);
         words.fill(0x3615b7de);
@@ -147,7 +151,7 @@ void atomic_rejection()
             5,
             123
         };
-        uint32_t count = 777, capacity = words.size();
+        uint32_t count = 777, capacity = words.size(), max_threads = 140;
         switch (variant)
         {
         case 0: heap.address += 64; break;
@@ -163,8 +167,11 @@ void atomic_rejection()
         case 10: dispatch.alpha_threshold = 256; break;
         case 11: capacity = 1; break;
         case 12: heap.address = dispatch.src.address; break;
+        case 13: max_threads = 0; break;
+        case 14: max_threads = 281; break;
+        case 15: max_threads = 65536; break;
         }
-        assert(gpu::intel_haswell_compute(heap, dispatch, words.data(), capacity, &count) != G2D_OK);
+        assert(gpu::intel_haswell_compute(heap, dispatch, words.data(), capacity, &count, max_threads) != G2D_OK);
         assert(count == 777 && page == before_page && words == before_words);
     }
     uint32_t fence[6]{};
@@ -175,11 +182,37 @@ void atomic_rejection()
            ((1U << 24) | (1U << 20) | (1U << 18) | (1U << 14) | (1U << 5)));
 }
 
+void fill_without_source()
+{
+    alignas(64) std::array<uint32_t, 1024> page{};
+    std::array<uint32_t, 128>              words{};
+    const gpu::IntelComputeStorage         heap{0x09000000, 4096, page.data()};
+    for (uint32_t format : {uint32_t(G2D_RGBA8888), uint32_t(G2D_BGRA8888)})
+    {
+        const gpu::IntelPixelDispatch dispatch{
+            G2D_OP_FILL, 0, {0x0b000000, 8192, 37, 19, 192, format},
+              {},
+              {0, 0, 19, 11},
+              7, 5, 0, {207, 51, 99, 128}
+        };
+        uint32_t count{};
+        assert(gpu::intel_haswell_compute(heap, dispatch, words.data(), words.size(), &count, 140) == G2D_OK);
+        assert(count && !(count & 1));
+        assert(page[0x40 / 4] == 0 && page[0x44 / 4] == 0);
+        assert(page[0x48 / 4] == 192 && page[0x4c / 4] == 5 * 192 + 7 * 4);
+        assert(page[0x58 / 4] == 0);
+        assert(page[0x5c / 4] == (format == G2D_RGBA8888 ? 0x806333cfU : 0x80cf3363U));
+        assert(std::memcmp(page.data() + 0x400 / 4, gpu::kIntelPixel_haswell_fill,
+                           sizeof(gpu::kIntelPixel_haswell_fill)) == 0);
+    }
+}
 } // namespace
 
 int main()
 {
-    dispatch_states();
+    for (const uint32_t max_threads : {1U, 70U, 140U, 280U})
+        dispatch_states(max_threads);
+    fill_without_source();
     atomic_rejection();
     std::puts(
         "Haswell compute state: private RAW buffers, CURBE, native EU code, walker and cache/fence wire checks passed");

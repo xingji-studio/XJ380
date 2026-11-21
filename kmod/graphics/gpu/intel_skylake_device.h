@@ -2,12 +2,14 @@
 
 #include "intel_device.h"
 #include "intel_skylake_display.h"
+#include "intel_skylake_render.h"
 #include "intel_skylake_ring.h"
 
 namespace gpu {
 // Independent Gen9 owner for the Skylake-U HD 520 first target (PCI 8086:1916).
-// It starts only an idle BCS in ring-buffer scheduling mode, preserves the
-// firmware display, and never reuses Haswell's ring or display initialization.
+// BCS uses independent direct-ring scheduling. RCS uses an original Gen9 logical
+// context/Execlists owner, admitted only after a disabled firmware engine and an
+// acknowledged Render-only reset. The firmware display remains preserved.
 class SkylakeGpu {
   public:
     G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
@@ -20,12 +22,19 @@ class SkylakeGpu {
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus   present(IntelSurface *surface);
     G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
-    G2DStatus   poll(G2DDriverFence ticket);
-    G2DStatus   wait(G2DDriverFence ticket);
-    G2DStatus   stop();
-    bool        healthy() const
+    G2DStatus   enable_render();
+    G2DStatus   prepare_compute(uint32_t pages, IntelComputeStorage *storage);
+    G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
+    bool        render_enabled() const
     {
-        return running_ && !fault_ && arena_.healthy() && ring_.healthy();
+        return render_enabled_;
+    }
+    G2DStatus poll(G2DDriverFence ticket);
+    G2DStatus wait(G2DDriverFence ticket);
+    G2DStatus stop();
+    bool      healthy() const
+    {
+        return running_ && !fault_ && arena_.healthy() && ring_.healthy() && (!render_enabled_ || render_.healthy());
     }
     bool owns(const IntelSurface *surface) const;
     bool firmware_output_preserved() const
@@ -43,15 +52,19 @@ class SkylakeGpu {
     volatile uint32_t  *mmio_{};
     IntelGgtt           arena_;
     SkylakeBltRing      ring_;
+    SkylakeRenderQueue  render_;
     SkylakeBootDisplay  display_;
     volatile uint64_t  *firmware_table_{};
     uint32_t            firmware_table_bytes_{};
     IntelGttAllocation *commands_{}, *status_{};
+    IntelGttAllocation *render_commands_{}, *render_context_{}, *render_status_{}, *compute_{};
     IntelSurface       *surfaces_{};
     G2DDriverFence      pending_{};
     uint16_t            pci_command_{};
     uint64_t            present_sequence_{};
-    bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{};
+    bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{},
+        firmware_frame_saved_{};
+    bool                render_enabled_{}, pending_render_{};
     uint32_t            read(uint32_t offset) const;
     void                write(uint32_t offset, uint32_t value) const;
     G2DStatus           wait_ack(uint32_t offset, uint32_t expected);
