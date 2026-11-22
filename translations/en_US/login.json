@@ -16,6 +16,7 @@
   "login.ui.secure_randomness_is_unavailable": "Secure randomness is not ready. Configure virtio-rng or enable CPU random instructions.",
   "login.ui.sign_in": "Sign in",
   "login.ui.sign_in_failed": "Sign-in failed.",
+  "login.ui.signing_in": "Signing in",
   "login.ui.the_passwords_do_not_match": "The passwords do not match.",
   "login.ui.the_username_or_password_is_invalid": "The username or password is invalid.",
   "login.ui.this_user_was_not_found": "This user was not found.",

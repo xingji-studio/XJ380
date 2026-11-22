@@ -16,6 +16,7 @@
   "login.ui.secure_randomness_is_unavailable": "安全隨機來源尚未就緒，請設定 virtio-rng 或啟用 CPU 隨機指令。",
   "login.ui.sign_in": "登入",
   "login.ui.sign_in_failed": "登入失敗。",
+  "login.ui.signing_in": "登入中",
   "login.ui.the_passwords_do_not_match": "兩次輸入的密碼不相符。",
   "login.ui.the_username_or_password_is_invalid": "使用者名稱或密碼不符合要求。",
   "login.ui.this_user_was_not_found": "找不到此使用者。",
