@@ -4,13 +4,16 @@ Every system image containing busyterm includes Bash and its complete glibc
 runtime, including the native `vdisk` profile. The optional `complete` profile
 adds tools and packages; it no longer supplies the terminal's basic dependencies.
 
-`tools/terminal_runtime.lock.json` pins the existing Void Bash and glibc package
-versions and archive SHA-256 values. These programs run as separate user
-processes. No Bash/glibc implementation is linked into XJ380 or its kernel.
-The package metadata, glibc notices, GPL-3 and LGPL-2.1 texts are installed under
-`/system/licenses/terminal-runtime` and `/usr/share/licenses/glibc`. Source
-revisions are the Void package revisions recorded in the lock; distributors
-must retain the corresponding source and fulfill the packages' existing
+`tools/terminal_runtime.lock.json` pins Void Bash 5.3_2 and Ubuntu glibc
+2.43-2ubuntu2.7, including archive URLs and SHA-256 values. The glibc loader,
+shared libraries, gconv modules and C.UTF-8 locale all come from that same
+Ubuntu source revision. Only the locale data is selected from `libc-bin`;
+its utilities and all Debian package installation scripts are excluded.
+These programs run as separate user processes. No Bash/glibc implementation is
+linked into XJ380 or its kernel. Package copyright notices, metadata, GPL-3 and
+LGPL-2.1 texts are installed under `/system/licenses/terminal-runtime`.
+Source revisions and the Ubuntu source package URL are recorded in the lock;
+distributors must retain the corresponding source and fulfill the packages' existing
 redistribution obligations when distributing their binaries.
 
 ## A fresh or reinstalled WSL environment
@@ -18,7 +21,7 @@ redistribution obligations when distributing their binaries.
 Restore the existing `Bf/xbps-cache` or provision the exact locked packages:
 
 ```sh
-sudo apt install zstd
+sudo apt install zstd dpkg
 python3 tools/terminal_runtime.py fetch
 python3 tools/gen_ninja.py --out build.ninja
 ./ninja -f build.ninja check.tools
@@ -36,9 +39,17 @@ filesystem when reinstalling WSL. `XBPS_CACHEDIR` selects its location.
 
 `./ninja prepare` also provisions the locked packages before the optional full
 XBPS root. Updating that root does not update the terminal lock implicitly.
-Review Bash and the complete glibc package together, verify the upstream package
+Review Bash and all glibc runtime packages together, verify the upstream package
 identity, archive checksums, source revisions and notices, then run the tests
-below before changing the lock. Host Ubuntu versions are not runtime profiles.
+below before changing the lock. Builds use the reviewed lock, rather than
+following a floating latest version or copying the host's libc.
+
+The 2.43 baseline admits the Ubuntu toolchain libraries copied into complete
+images. In particular the host `libtinfo.so.6` can require
+`cfgetospeed@GLIBC_2.42`, which the former locked Void glibc 2.41 cannot provide.
+Updating the prepared XBPS root does not fix that mixed dependency chain.
+If a later host upgrade needs a newer ABI, update the complete runtime lock
+and repeat both dependency validation and the busyterm boot acceptance below.
 
 ## Staging and validation
 
@@ -46,7 +57,11 @@ The common `stage_full_system` path is used by native/full images and the
 installer system payload. After all optional toolchain and package overlays,
 the locked runtime replaces active glibc aliases. Additional host toolchain
 libraries are exposed to the selected loader only when the package root does
-not already supply their SONAME. The default `/usr/lib64` resolves to `/usr/lib`;
+not already supply their SONAME. Ubuntu's loader searches
+`/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/lib`, then `/usr/lib`.
+The lock records those compiled defaults and staging publishes the selected
+libraries into the multiarch directories as well, preserving prepared-package
+precedence. `/usr/lib64` remains an alias of `/usr/lib` for existing consumers;
 `/lib64/ld-linux-x86-64.so.2` selects that same glibc build. Musl remains separate.
 
 After FAT link flattening and final staging, the required validator checks
@@ -108,14 +123,19 @@ python3 -m unittest discover -s tests -p test_linux_trace.py -v
 python3 tests/run_busyterm_qemu.py --artifact-dir out/busyterm-regression
 # Verify a copy of an already built complete image, retaining its system files:
 python3 tests/run_busyterm_qemu.py --base-image XJ380.img --artifact-dir out/busyterm-full-regression
+# Use another Linux filesystem when /tmp has little space:
+python3 tests/run_busyterm_qemu.py --base-image XJ380.img \
+    --artifact-dir out/busyterm-full-regression --work-dir /var/tmp/xj380-busyterm-work
 ```
 
 The boot runner stages disposable ext4 images, uses production login, desktop,
-kernel and busyterm, launches two unchanged terminal ELFs through the normal
-desktop, and verifies actual Bash output by reading guest-created files after
-QEMU stops. A separate private program executes the build host's glibc loader
-and AT_EMPTY_PATH syscall. A deliberately damaged second image verifies static
-rescue and that `exit 127` does not restart either established session. Logs,
+kernel and busyterm. An ordinary desktop shortcut targets the installed
+`/apps/busyterm/busyterm.elf` and opens two simultaneous Bash sessions. Guest
+files record both `$BASH_VERSION` values and the installed libc's version
+report; the runner reads them after QEMU stops. A separate private program
+executes the build host's glibc loader and AT_EMPTY_PATH syscall. A deliberately
+damaged second image verifies static rescue and that `exit 127` does not restart
+either established session. Logs,
 screenshots and `result.json` stay in the selected local artifact directory.
 Shared `XJ380.img` and `serial.log` are not test inputs or outputs.
 `--base-image` checks a copy of a built ext4 image and verifies that its kernel

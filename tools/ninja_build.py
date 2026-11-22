@@ -1076,8 +1076,10 @@ def check_tools() -> None:
                         "打包内置二进制资源", "sudo apt install binutils")
     check_required_tool(missing, "nasm", [env_tool("NASM", prefix + "nasm"), "nasm"], "编译 NASM 汇编",
                         "sudo apt install nasm")
-    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 Bash/glibc 运行时包",
+    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 XBPS 运行时包",
                         "sudo apt install zstd")
+    check_required_tool(missing, "dpkg-deb", ["dpkg-deb"], "读取锁定的 glibc DEB 运行时包",
+                        "sudo apt install dpkg")
     rustc = check_required_tool(missing, "rustc", [env_tool("RUSTC", "rustc"), "rustc"],
                                 "编译 Rust no_std 用户态应用", "rustup toolchain install stable")
     check_required_tool(missing, "x86_64-w64-mingw32-gcc", ["x86_64-w64-mingw32-gcc"], "编译 UEFI bootloader",

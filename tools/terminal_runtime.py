@@ -58,7 +58,7 @@ def fetch(cache: Path, lock: dict) -> None:
         destination = cache / package["archive"]
         if destination.is_file() and digest(destination) == package["sha256"]:
             continue
-        url = lock["repository"].rstrip("/") + "/" + package["archive"]
+        url = package.get("url") or lock["repository"].rstrip("/") + "/" + package["archive"]
         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
             temporary = Path(stream.name)
             try:
@@ -96,6 +96,26 @@ def replace_file(root: Path, name: str, data: bytes, mode: int) -> None:
     path.chmod(mode & 0o777)
 
 
+def package_command(package: dict, archive: Path) -> list[str]:
+    # Read package payloads only; never install a package or run its scripts.
+    if package.get("format", "xbps") == "deb":
+        tool = shutil.which("dpkg-deb")
+        if not tool:
+            raise FileNotFoundError("dpkg-deb is required to unpack terminal packages; install the host dpkg package")
+        return [tool, "--fsys-tarfile", str(archive)]
+    if package.get("format", "xbps") != "xbps":
+        raise ValueError(f"unsupported terminal package format: {package['format']}")
+    tool = zstd_tool()
+    if not tool:
+        raise FileNotFoundError("zstd is required to unpack terminal packages; install the host zstd package")
+    return [tool, "-dc", "--", str(archive)]
+
+
+def library_search(lock: dict) -> tuple[str, ...]:
+    # These are the pinned loader's compiled defaults, without a host cache.
+    return tuple(lock.get("library_search", ("/usr/lib64",)))
+
+
 def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -> None:
     for directory in ("usr", "usr/lib", "usr/bin", "lib", "lib64", "etc", "system/licenses/terminal-runtime"):
         make_directory(root, directory)
@@ -110,16 +130,13 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
                                     "run python3 tools/terminal_runtime.py fetch (or restore the verified cache)")
         if digest(archive) != package["sha256"]:
             raise ValueError(f"locked terminal package checksum mismatch: {archive}")
-        archives.append((package, archive))
-    decompressor = zstd_tool()
-    if not decompressor:
-        raise FileNotFoundError("zstd is required to unpack terminal packages; install the host zstd package")
+        archives.append((package, archive, package_command(package, archive)))
 
     installed: set[str] = set()
     library_names: set[str] = set()
     links: list[tuple[str, str]] = []
-    for package, archive in archives:
-        with subprocess.Popen([decompressor, "-dc", "--", str(archive)], stdout=subprocess.PIPE) as process:
+    for package, archive, command in archives:
+        with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
             assert process.stdout is not None
             with tarfile.open(fileobj=process.stdout, mode="r|") as members:
                 for member in members:
@@ -127,13 +144,24 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
                     parts = PurePosixPath(name).parts
                     if member.name.startswith("/") or ".." in parts:
                         raise ValueError(f"unsafe package member: {member.name}")
-                    library = package["name"] == "glibc" and len(parts) == 3 and parts[:2] == ("usr", "lib")
+                    glibc = package["name"].startswith("glibc")
+                    library_dir = package.get("library_directory", "usr/lib")
+                    library = glibc and str(PurePosixPath(name).parent) == library_dir
                     # JDK 17 derives native filename encoding from libc's
                     # locale; C.UTF-8 data belongs to this same pinned glibc.
-                    utf8_locale = package["name"] == "glibc" and name.startswith("usr/lib/locale/C.utf8/")
-                    selected = (library or utf8_locale or name == "usr/bin/bash"
+                    utf8_locale = glibc and name.startswith("usr/lib/locale/C.utf8/")
+                    gconv = glibc and name.startswith("usr/lib/x86_64-linux-gnu/gconv/")
+                    selected = (library or utf8_locale or gconv or name == "usr/bin/bash"
                                 or name.startswith("usr/share/licenses/")
                                 or (package["name"] == "bash" and name.startswith("etc/bash/")))
+                    if library:
+                        # Keep the existing image ABI at /usr/lib; aliases
+                        # below also populate the Ubuntu loader's multiarch paths.
+                        name = "usr/lib/" + parts[-1]
+                    if (package.get("format") == "deb" and
+                            name == f"usr/share/doc/{package['binary_package']}/copyright"):
+                        name = f"system/licenses/terminal-runtime/{package['name']}.copyright"
+                        selected = True
                     if name == "props.plist":
                         name = f"system/licenses/terminal-runtime/{package['name']}.plist"
                         selected = True
@@ -171,6 +199,9 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
     # Replace active host glibc aliases as well as /lib64's interpreter. Keeping
     # base /lib directories permits musl to coexist without merging ABI families.
     aliases = {root / "lib", root / "lib64"}
+    for directory in library_search(lock):
+        if directory.endswith("-linux-gnu"):
+            aliases.add(make_directory(root, directory.lstrip("/")))
     for parent in (root / "lib", root / "usr/lib"):
         aliases.update(path for path in parent.glob("*-linux-gnu") if path.is_dir() and not path.is_symlink())
     for directory in aliases:
@@ -213,13 +244,13 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
         installed.add(destination)
     files = {"/" + name: digest(guest.resolve(name)[1]) for name in sorted(installed)}
     manifest = {"schema": 1, "packages": lock["packages"], "files": files,
-                "defaults": ["/usr/lib64"], "lock_sha256": hashlib.sha256(
+                "defaults": list(library_search(lock)), "lock_sha256": hashlib.sha256(
                     json.dumps(lock, sort_keys=True).encode()).hexdigest()}
     replace_file(root, MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
 
-def publish_host_library_aliases(root: Path) -> None:
-    """Expose additional host toolchain dependencies to Void's default search.
+def publish_host_library_aliases(root: Path, defaults: tuple[str, ...] = ("/usr/lib64",)) -> None:
+    """Expose additional host toolchain dependencies to the pinned loader.
 
     The locked glibc files and prepared package libraries always take precedence.
     RPATHs for LLVM's own directory remain intact. No host cache is copied.
@@ -239,6 +270,25 @@ def publish_host_library_aliases(root: Path) -> None:
                 alias = root / "usr/lib" / binary.soname
                 if not alias.exists() and not alias.is_symlink():
                     alias.symlink_to(os.path.relpath(real, alias.parent))
+    # Ubuntu searches multiarch directories before /usr/lib. Preserve the
+    # prepared package root's SONAME precedence there too, without redirecting
+    # a host-only library back through its own /usr/lib alias.
+    directories = [make_directory(root, name.lstrip("/")) for name in defaults if name.endswith("-linux-gnu")]
+    if not directories:
+        return
+    for path in sorted((root / "usr/lib").glob("*.so*")):
+        if not path.is_file():
+            continue
+        _, real = guest.resolve(path.relative_to(root).as_posix())
+        binary = Elf.read(real)
+        if binary is None or not binary.soname or PurePosixPath(binary.soname).name != binary.soname:
+            continue
+        for directory in directories:
+            alias = directory / binary.soname
+            if alias == real:
+                continue
+            alias.unlink(missing_ok=True)
+            alias.symlink_to(os.path.relpath(real, directory))
 
 
 def validate(root: Path, lock: dict) -> dict:
@@ -283,7 +333,7 @@ def validate(root: Path, lock: dict) -> dict:
                     guest.resolve(binary.interpreter)
                 else:
                     raise ValueError(f"unsupported image ELF interpreter: {name}: {binary.interpreter}")
-    closure = validate_closure(root, programs, ("/usr/lib64",))
+    closure = validate_closure(root, programs, library_search(lock))
     if musl_programs:
         closure.update(validate_closure(root, musl_programs, ("/lib", "/usr/lib")))
     return {"programs": len(set(programs + musl_programs)), "objects": len(closure), "locked_packages": lock["packages"]}
@@ -304,7 +354,7 @@ def main() -> None:
         elif args.command == "stage":
             busybox = Path(os.environ.get("APP_BUSYBOX", "resources/apps/busybox"))
             stage(args.root, cache_path(), lock, busybox=busybox if os.environ.get("IMAGE_BUSYBOX", "1") == "1" else None)
-            publish_host_library_aliases(args.root)
+            publish_host_library_aliases(args.root, library_search(lock))
         else:
             print(json.dumps(validate(args.root, lock), indent=2))
     except (OSError, ValueError, tarfile.TarError) as error:
