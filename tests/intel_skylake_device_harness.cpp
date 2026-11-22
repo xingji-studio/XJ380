@@ -52,6 +52,7 @@ struct Device
     bool                                 refuse_flip{};
     uint32_t                             flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
     uint32_t                             live_reserved{};
+    uint32_t                             complete_after_head_reads{}, sleep_calls{};
 
     Device() : mmio(2U * 1024 * 1024 / 4), table(2 * 1024 * 1024 / 8)
     {
@@ -114,6 +115,9 @@ struct Device
     {
         auto &device = *static_cast<Device *>(context);
         if (offset == kFlush) return 0;
+        if (offset == kHead && device.complete_after_head_reads &&
+            device.registers[kHead] != device.registers[kTail] && !--device.complete_after_head_reads)
+            device.drain();
         if (offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
             assert(device.registers[kAck] & 1);
         if (offset == 0x203c) assert(device.registers[kRenderAck] & 1);
@@ -224,6 +228,7 @@ struct Device
     static void sleep(void *context, uint64_t ns)
     {
         auto &device  = *static_cast<Device *>(context);
+        ++device.sleep_calls;
         device.clock += ns;
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
             device.registers[0x701ac] = device.flip_target;
@@ -826,6 +831,32 @@ void partial_transfer_and_scanout_history()
     }
     assert(gpu.release(surface) == G2D_OK && gpu.stop() == G2D_OK);
     assert(d.firmware == expected && d.memory.empty() && d.table == d.original);
+}
+
+void small_copy_observation_budget()
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384);
+    gpu::SkylakeGpu gpu;
+    auto io = d.io();
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *surface{};
+    assert(gpu.create(desc, &surface) == G2D_OK);
+    auto pixels = d.firmware;
+    for (uint32_t y = 0; y < desc.height; ++y)
+        std::memset(pixels.data() + y * desc.stride_bytes, 0x67, desc.width * 4);
+    G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.upload(surface, input) == G2D_OK);
+    const auto slept = d.sleep_calls;
+    d.complete_after_head_reads = 2;
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    assert(d.sleep_calls == slept); // Completion was observed before a scheduling round trip.
+    d.complete_after_head_reads = 1000; // Budget expires; retain the ordinary timed-sleep path.
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    assert(d.sleep_calls > slept && d.complete_after_head_reads > 900);
+    d.complete_after_head_reads = 0;
+    assert(gpu.release(surface) == G2D_OK && gpu.stop() == G2D_OK && d.memory.empty());
 }
 
 void display_flip_delay_and_recovery()
@@ -1501,6 +1532,7 @@ int main()
     }
     backend_frame_and_native_presentation();
     partial_transfer_and_scanout_history();
+    small_copy_observation_budget();
     display_flip_delay_and_recovery();
     managed_backend(false);
     managed_backend(true);

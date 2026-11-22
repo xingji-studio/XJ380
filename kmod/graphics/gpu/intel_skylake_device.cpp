@@ -444,9 +444,23 @@ G2DStatus SkylakeGpu::poll(G2DDriverFence ticket)
 
 G2DStatus SkylakeGpu::wait(G2DDriverFence ticket)
 {
+    // Small BCS copies commonly complete before a scheduler tick. Give them a
+    // bounded observation window before sleeping, without extending any device
+    // deadline or turning a stuck clock/device into an unbounded busy wait.
+    const uint64_t began = io_.now(io_.context);
+    uint32_t probes = 0;
     G2DStatus result;
     while ((result = poll(ticket)) == G2D_PENDING)
-        io_.sleep(io_.context, 100000);
+    {
+        const uint64_t now = io_.now(io_.context);
+        if (probes < 32 && now >= began && now - began < 200000)
+        {
+            ++probes;
+            __asm__ volatile("pause" : : : "memory");
+        }
+        else
+            io_.sleep(io_.context, 100000);
+    }
     return result;
 }
 
