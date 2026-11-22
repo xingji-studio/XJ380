@@ -140,7 +140,9 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
     remember(kPsrState, 0, 7U << 29);
     remember(0x68180, 0, kEnable);
     remember(0x68280, 0, kEnable);
-    remember(0x70080, cursor);
+    // Ignore reserved readback bits. Only the documented non-mode features
+    // stay fixed; the independent cursor owner validates the mode and buffers.
+    remember(0x70080, cursor, (1U << 26) | (1U << 24) | (1U << 23) | (3U << 14) | (15U << 8));
     remember(0x70280, second);
     remember(0x70380, third);
 
@@ -203,6 +205,19 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         else return release_status;
         close_after_stop();
     }
+    if (result == G2D_OK)
+    {
+        const G2DStatus cursor = cursor_.configure(io_, arena, desc.width, desc.height);
+        write_serial_fmt("gpu skylake cursor: prepare status=%d size=64x64 immutable=8\n", int(cursor));
+        // Cursor admission is optional. Its failure never changes the primary
+        // rendering policy. A modified cursor must first be restored safely.
+        if (cursor != G2D_OK && cursor_.configured())
+        {
+            const G2DStatus restored = cursor_.stop();
+            if (restored != G2D_OK) return restored;
+        }
+        if (!arena.healthy()) return G2D_DEVICE_LOST;
+    }
     return result;
 }
 
@@ -214,6 +229,13 @@ G2DStatus SkylakeBootDisplay::validate_static() const
         const auto &reg = registers_[i];
         if ((io_.read(io_.context, reg.offset) & reg.mask) != reg.value) return G2D_DEVICE_LOST;
     }
+    if (cursor_.configured())
+    {
+        const G2DStatus result = cursor_.validate();
+        if (result != G2D_OK) return result;
+    }
+    else if (io_.read(io_.context, 0x70080) & 0x3fU)
+        return G2D_DEVICE_LOST;
     for (uint32_t i = 0; i < pages_; ++i)
         if (table_[first_ + i] != entries_[i]) return G2D_DEVICE_LOST;
     return G2D_OK;
@@ -276,6 +298,7 @@ G2DStatus SkylakeBootDisplay::restore_firmware()
 
 void SkylakeBootDisplay::close_after_stop()
 {
+    cursor_.close_after_stop();
     free(entries_);
     entries_ = nullptr;
     table_   = nullptr;

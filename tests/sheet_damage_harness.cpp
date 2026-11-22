@@ -26,6 +26,7 @@ struct SHEET
     int bx, by;
     SHEET *next;
 };
+struct SheetCursorSnapshot { int32_t x, y; uint32_t width, height; uint32_t rgba[64 * 64]; };
 enum class PixelFormat { kRGBR, kBGRR };
 struct FrameBufferConfig { void *frame_buffer; uint32_t pixels_per_scan_line; PixelFormat pixel_format; };
 struct FoxLandPeek { SHEET_BUFFER *fl_peek_buffer; uint8_t *peek_sign; bool enabled; };
@@ -237,6 +238,36 @@ static SHEET *make_sheet(uint32_t width, uint32_t height, uint8_t value)
     auto *buffer = static_cast<SHEET_BUFFER *>(sheet->buffer);
     for (size_t index = 0; index < size_t(width) * height; ++index) buffer[index] = {value, value, value, 255};
     return sheet;
+}
+
+static void test_independent_cursor_snapshot()
+{
+    SHEET *scene = make_sheet(64, 64, 18), *cursor = make_sheet(8, 8, 255);
+    scene->next = cursor; cursor->front = scene; mouse_ct_sheet_img = cursor;
+    SHEET_INFO manager = {scene, nullptr, 64, 64, {}, nullptr, 1};
+    size_t count, bytes, captured; uint64_t gen;
+    assert(sheet_set_cursor_separate(true));
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, 64, 64, &count, &bytes, &gen));
+    assert(count == 1 && bytes == 64 * 64 * sizeof(SHEET_BUFFER));
+    sheet_move_cursor(cursor, 31, 27); // Never invalidate an unrelated multi-chunk scene capture.
+    assert(g_sheet_generation == gen);
+    std::vector<compose_entry> entries(count);
+    std::vector<SHEET_BUFFER> pixels(bytes / sizeof(SHEET_BUFFER));
+    assert(capture_sheet_snapshot(&manager, 0, 0, 64, 64, gen, entries.data(), count,
+                                  pixels.data(), bytes, &captured));
+    assert(captured == 1 && entries[0].buffer[0].r == 18);
+    SheetCursorSnapshot snapshot{};
+    assert(sheet_cursor_snapshot(&snapshot) && snapshot.x == 31 && snapshot.y == 27 && snapshot.width == 8);
+    assert(snapshot.rgba[0] == 0xffffffffU);
+    assert(sheet_flush_try_begin()); // Accepted scene ownership cannot be switched mid-frame.
+    assert(!sheet_set_cursor_separate(false) && sheet_cursor_is_separate());
+    sheet_flush_end();
+    assert(sheet_set_cursor_separate(false));
+    assert(calculate_sheet_snapshot_size(&manager, 0, 0, 64, 64, &count, &bytes, &gen) && count == 2);
+    sheet_move_cursor(cursor, 32, 28);
+    assert(g_sheet_generation != gen);
+    mouse_ct_sheet_img = nullptr;
+    std::free(cursor->buffer); std::free(cursor); std::free(scene->buffer); std::free(scene);
 }
 
 static void test_chunked_snapshot_and_reclamation()
@@ -993,6 +1024,7 @@ int main()
     assert(framebuffer[10 * width + 10].r == 222 && !g_sheet_damage_queue.pending);
     assert(!lifetime_depth && irq_enabled);
 
+    test_independent_cursor_snapshot();
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
     test_peek_rectangles_and_pending_batches();

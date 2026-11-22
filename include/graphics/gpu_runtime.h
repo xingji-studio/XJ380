@@ -20,6 +20,8 @@ bool graphics_gpu_is_worker();
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
 void graphics_gpu_service();
+// Worker-only independent pointer update, also while an ordinary GPU frame is pending.
+void graphics_gpu_cursor_update();
 void graphics_gpu_frame_started(uint64_t now);
 // Worker-only metadata handoff after all frame regions have been published.
 // The display service logs completion after the corresponding present retires.

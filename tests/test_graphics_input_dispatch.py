@@ -145,8 +145,9 @@ static void graphics_ime_dispatch_key(const ImeRawKey &key)
         trace.push_back("key:" + std::to_string(key.value) + ":" + std::to_string(key.sheet));
     }
 }
-static unsigned pending_mouse_calls;
+static unsigned pending_mouse_calls, independent_cursor_updates;
 static int *sht_img;
+static void graphics_gpu_cursor_update() { assert(lifetime_depth == 0); ++independent_cursor_updates; }
 static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
 static int manager;
@@ -265,6 +266,7 @@ int main()
     graphics_process_pending_mouse(); assert(pending_mouse_calls == 2 && lifetime_depth == 0);
     ms_dec.win_move_pending = false; ms_dec.win_resize_pending = true;
     graphics_process_pending_mouse(); assert(pending_mouse_calls == 3 && lifetime_depth == 0);
+    assert(independent_cursor_updates == 4);
     assert(graphics_window_present("present"));
     assert(presence_queries == 1 && lifetime_depth == 0);
     assert(!graphics_window_present("missing"));

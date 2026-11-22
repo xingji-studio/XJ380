@@ -4,6 +4,7 @@
 #include <graphics/diagnostic_log.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
+#include <graphics/sheet.h>
 #include <mm/hhdm.h>
 #include <serial_overlay.h>
 
@@ -11,6 +12,8 @@
 #include "intel_skylake_backend.h"
 #include "virgl_backend.h"
 #include "vmware_backend.h"
+
+extern SHEET_INFO *sht_img;
 
 namespace {
 enum class Output
@@ -44,6 +47,8 @@ struct DisplayState
     Output                   output{Output::None};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
     bool                     registered{}, selected{}, announced{}, cpu_visible{}, accelerated_copy_valid{};
+    uint64_t                 cursor_clear_generation{};
+    bool                     cursor_separated{}, cursor_visible{}, cursor_failed{}, cursor_announced{};
 };
 // Every callback, native handle, mirror and Surface is boot-lived. Neither an
 // application exit nor an observation timeout may reclaim accepted GPU work.
@@ -371,6 +376,8 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     if (!graphics_gpu_is_worker()) return;
     const uint64_t generation = fbdev_present_generation();
     frame_timing.ready(frame, generation);
+    if (state.cursor_separated && !state.cursor_clear_generation && frame.full && !frame.failed)
+        state.cursor_clear_generation = generation;
     if (state.output == Output::None)
     {
         // No redirected display service owns this frame. sheet_present_frame
@@ -563,6 +570,55 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     }
 }
 
+void graphics_gpu_cursor_update()
+{
+    if (!graphics_gpu_is_worker()) return;
+    const bool native = state.output == Output::Accelerated && gpu::SkylakeGpu::supports(state.pci) &&
+                        state.skylake.cursor_available() && !state.cursor_failed;
+    if (!native)
+    {
+        if (state.cursor_separated)
+        {
+            // The device executor can close concurrently. No sheet locks are
+            // held while withdrawing cursor leases or waiting for retirement.
+            if (state.skylake.stop_cursor() != G2D_OK || !sheet_set_cursor_separate(false)) return;
+            state.cursor_separated = state.cursor_visible = false;
+            state.cursor_clear_generation = 0;
+            if (sht_img) refresh_sheet(sht_img);
+            write_serial_fmt("gpu skylake cursor: software scene restored\n");
+        }
+        return;
+    }
+    static SheetCursorSnapshot snapshot;
+    if (!sheet_cursor_snapshot(&snapshot))
+    {
+        if (state.cursor_separated) state.cursor_failed = true;
+        return;
+    }
+    // Validate/cache pixels while the native plane remains hidden. This cannot
+    // submit RCS/BCS work, block on a primary flip, allocate, or call VFS.
+    G2DStatus result = state.skylake.update_cursor(snapshot.rgba, snapshot.width, snapshot.height,
+                                                  snapshot.x, snapshot.y, state.cursor_visible);
+    if (result == G2D_BUSY) return;
+    if (result != G2D_OK)
+    {
+        state.cursor_failed = true;
+        write_serial_fmt("gpu skylake cursor: update rejected status=%d; restoring software cursor\n", int(result));
+        return;
+    }
+    if (!state.cursor_separated && state.frames && sht_img && sheet_set_cursor_separate(true))
+    {
+        state.cursor_separated = true;
+        state.cursor_clear_generation = 0;
+        refresh_sheet(sht_img);
+    }
+    if (state.cursor_visible && !state.cursor_announced)
+    {
+        state.cursor_announced = true;
+        write_serial_fmt("gpu skylake cursor: independent plane visible; motion bypasses scene queue\n");
+    }
+}
+
 void graphics_gpu_service()
 {
     if (!graphics_gpu_is_worker()) return;
@@ -589,6 +645,10 @@ void graphics_gpu_service()
         else
         {
             ++state.frames;
+            // A cursor-free scene must reach scanout before enabling its plane.
+            if (state.cursor_separated && state.cursor_clear_generation &&
+                state.framebuffer_generation >= state.cursor_clear_generation)
+                state.cursor_visible = true;
             if (!state.announced)
             {
                 state.announced = true;

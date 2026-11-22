@@ -22,6 +22,10 @@ class SkylakeGpu {
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr);
+    bool cursor_available() const { return display_.cursor_available(); }
+    G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
+    { return display_.update_cursor(rgba, width, height, x, y, visible); }
+    G2DStatus stop_cursor() { return display_.stop_cursor(); }
     G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     G2DStatus   enable_render();
     // Retire only our acknowledged RCS context. Keep the tested BCS ring,

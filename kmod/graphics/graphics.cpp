@@ -319,6 +319,7 @@ static void graphics_process_pending_mouse()
         WindowLifetimeGuard lifetime;
         process_mouse_info();
     }
+    graphics_gpu_cursor_update();
     // Present the latest cursor position after all input guards have been released.
     flush_mouse_cursor_frame_if_due(sht_img);
 }

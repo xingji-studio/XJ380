@@ -107,6 +107,52 @@ static void sheet_flush_end()
                  : "memory", "cc");
 }
 
+static bool g_cursor_separate;
+
+bool sheet_cursor_is_separate()
+{
+    return __atomic_load_n(&g_cursor_separate, __ATOMIC_ACQUIRE);
+}
+
+void sheet_move_cursor(SHEET *cursor, int x, int y)
+{
+    if (!cursor) return;
+    lock_sheet_manager();
+    cursor->bx = x; cursor->by = y;
+    // An independent pointer is not part of scene capture. Its motion must
+    // not invalidate/retry a multi-chunk window snapshot on another CPU.
+    if (!g_cursor_separate || cursor != mouse_ct_sheet_img) sheet_manager_note_mutation();
+    unlock_sheet_manager();
+}
+
+bool sheet_set_cursor_separate(bool separate)
+{
+    if (!sheet_flush_try_begin()) return false;
+    lock_sheet_manager();
+    __atomic_store_n(&g_cursor_separate, separate, __ATOMIC_RELEASE);
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    sheet_flush_end();
+    return true;
+}
+
+bool sheet_cursor_snapshot(SheetCursorSnapshot *snapshot)
+{
+    if (!snapshot) return false;
+    lock_sheet_manager();
+    const SHEET *cursor = mouse_ct_sheet_img;
+    const bool valid = cursor && cursor->buffer && cursor->width && cursor->height &&
+                       cursor->width <= 64 && cursor->height <= 64;
+    if (valid)
+    {
+        snapshot->x = cursor->bx; snapshot->y = cursor->by;
+        snapshot->width = cursor->width; snapshot->height = cursor->height;
+        memcpy(snapshot->rgba, cursor->buffer, size_t(cursor->width) * cursor->height * sizeof(SHEET_BUFFER));
+    }
+    unlock_sheet_manager();
+    return valid;
+}
+
 static inline int rect_min_int(int a, int b)
 {
     return a < b ? a : b;
@@ -877,6 +923,7 @@ static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, i
 
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
+        if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
         int vx0;
         int vy0;
         int vx1;
@@ -923,6 +970,7 @@ static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, int bex1, int bey1, in
     size_t eligible_index = 0;
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
+        if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
         int vx0, vy0, vx1, vy1;
         if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
             !is_valid_sheet_buffer(st->buffer))
