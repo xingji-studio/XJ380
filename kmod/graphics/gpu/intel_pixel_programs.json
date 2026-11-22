@@ -43,14 +43,14 @@
       "bytes": 992
     },
     "haswell_copy": {
-      "source_sha256": "ed60ed8126cf35ac1e7999ffe32240209963845b33d1c9502c5796794c4b0eed",
-      "sha256": "a984e2a93861a991a04c20a749f2bbeebf085649cb153cf7246dbcd93b542227",
-      "bytes": 464
+      "source_sha256": "ca4b64e42cc32f546bf5d7c0a9b3cce5cd5e8d2f0bd6338d45717c7325b9ffca",
+      "sha256": "d8d189cf4d284db86d323225b00cf16df87cb1a64fb178bc269775326da63c38",
+      "bytes": 416
     },
     "skylake_copy": {
-      "source_sha256": "ed60ed8126cf35ac1e7999ffe32240209963845b33d1c9502c5796794c4b0eed",
-      "sha256": "69983a76ba53be5f23527b91b4768085b0a62d3a0290ee69d231d543004f31c6",
-      "bytes": 464
+      "source_sha256": "ca4b64e42cc32f546bf5d7c0a9b3cce5cd5e8d2f0bd6338d45717c7325b9ffca",
+      "sha256": "0b491b59704ad94ed826502dadabef19289fb36dab028724338dc3144e1712cd",
+      "bytes": 416
     },
     "haswell_alpha_test": {
       "source_sha256": "a2687614c2969ed56bc769487253592bc87bf83aebc5b8571c7dd5a8336fbf3a",
@@ -63,14 +63,14 @@
       "bytes": 496
     },
     "haswell_rgb_zero_alpha": {
-      "source_sha256": "ca4842eac1a0a00d25a3960b1c323ba100a59f852cd0c6c341e6dc4a2f35f499",
-      "sha256": "8448876917ef85b3feb61857688fabc9fddb207449fe4de6adefd25c4061060f",
-      "bytes": 464
+      "source_sha256": "ef461237a3494e812023fc65a55df378ef8888283c4acec35f5d569bc72e99bc",
+      "sha256": "3f5c19d1e2027d34aaba31e430b8b071298734d08526d1d82390f9c6a896cd09",
+      "bytes": 416
     },
     "skylake_rgb_zero_alpha": {
-      "source_sha256": "ca4842eac1a0a00d25a3960b1c323ba100a59f852cd0c6c341e6dc4a2f35f499",
-      "sha256": "dc5b9c6da6cf1313fc7c16d3861d85fc36036f6df5c41affd4d1db85d0b9396b",
-      "bytes": 464
+      "source_sha256": "ef461237a3494e812023fc65a55df378ef8888283c4acec35f5d569bc72e99bc",
+      "sha256": "6ec3c1c644e59a6f09c0601866be33a69c127c9c78e633250c30746d0ec841d1",
+      "bytes": 416
     },
     "haswell_fill": {
       "source_sha256": "cba0ebfc7b0d74e4f9552524b093280c7a76a479415081bd2da88282e5b8261b",

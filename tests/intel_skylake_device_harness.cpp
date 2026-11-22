@@ -45,9 +45,7 @@ struct Device
     uint64_t                             render_context{};
     bool                                 boot_ready{true}, refuse_tail{}, consume{true};
     bool                                 render_active{}, corrupt_render_pixels{}, lose_render_mode{};
-    bool                                 skip_render_stores{}, corrupt_cached_only{}, defer_cache_writes{};
-    std::map<uint64_t, uint32_t>          cached_writes;
-    unsigned                             writeback_drains{};
+    bool                                 skip_render_stores{};
     uint32_t                             corrupt_render_from{};
     bool                                 refuse_render_stop{}, fail_bcs_recheck{};
     uint32_t                             fail_allocation{};
@@ -363,7 +361,7 @@ struct Device
         const auto raw_surface = [&](uint32_t binding) {
             const uint64_t state = heap + get32(heap + (get32(descriptor + 16) & 0xffe0U) + binding * 4);
             assert(get32(state) == ((4U << 29) | (0x1ffU << 18)));
-            assert(get32(state + 4) == (4U << 24) && get32(state + 36) == 0);
+            assert(get32(state + 4) == (2U << 24) && get32(state + 36) == 0);
             return uint64_t(get32(state + 32));
         };
         const uint64_t src = raw_surface(0), dst = raw_surface(1), out = raw_surface(2);
@@ -374,21 +372,12 @@ struct Device
             {
                 const uint64_t source = src + params[1] + uint64_t(y) * params[0] + x * 4;
                 const uint64_t target = dst + params[3] + uint64_t(y) * params[2] + x * 4;
-                const auto load = [&](uint64_t address) {
-                    const auto found = cached_writes.find(address);
-                    return found != cached_writes.end() ? found->second : get32(address);
-                };
                 if (!skip_render_stores)
-                {
-                    const uint32_t value = pixel(mode, mode == 7 ? 0 : load(source), mode == 7 ? 0 : load(target),
-                                                 params[6], params[7]);
-                    if (defer_cache_writes && registers[0xc808] == 0x37) cached_writes[target] = value;
-                    else put32(target, value);
-                }
+                    put32(target, pixel(mode, mode == 7 ? 0 : get32(source), mode == 7 ? 0 : get32(target),
+                                        params[6], params[7]));
             }
         ++render_draws;
-        if (corrupt_render_pixels || (corrupt_cached_only && registers[0xc808] == 0x37) ||
-            (corrupt_render_from && render_submissions >= corrupt_render_from))
+        if (corrupt_render_pixels || (corrupt_render_from && render_submissions >= corrupt_render_from))
             put32(out + params[3], get32(out + params[3]) ^ 1);
         if (fail_bcs_recheck) fail_allocation = allocations + 1;
     }
@@ -447,12 +436,6 @@ struct Device
             }
             else if (header == 0x7a000004)
             {
-                if ((word(1) & (1U << 5)) && !cached_writes.empty())
-                {
-                    for (const auto &entry : cached_writes) put32(entry.first, entry.second);
-                    cached_writes.clear();
-                    ++writeback_drains;
-                }
                 if (word(1) & (1U << 14))
                 {
                     assert((word(1) & ((1U << 24) | (1U << 20) | (1U << 18) | (1U << 5))) ==
@@ -494,8 +477,6 @@ struct Device
                 assert(!word(1) && !word(2) && !word(3) && !word(4) && !word(5) && !word(6));
                 assert(!word(8) && !word(9) && !word(11) && word(12) == 1 && word(13) == 255 && word(14) == 255);
                 assert(registers[0xc804] == 1 && (registers[0xb020] >> 16) == 0x10);
-                assert((registers[0xc808] == 0x37 && (registers[0xb024] & 0xffffU) == 0x30) ||
-                       (registers[0xc808] == 1 && (registers[0xb024] & 0xffffU) == 0x10));
                 assert(registers[0x7034] == 0x80000140 && (registers[0xb118] & (1U << 21)));
                 dispatch_render(heap, curbe, descriptor, word(7), word(10));
             }
@@ -1005,7 +986,6 @@ void managed_backend(bool render, bool firmware_output = false)
     {
         const auto                               submissions = d.render_submissions, allocations = d.allocations;
         const auto                               setups = d.render_setups, draws = d.render_draws;
-        d.defer_cache_writes = render && frame == 0;
         std::array<G2DCommand, G2D_MAX_COMMANDS> commands{};
         assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
         assert(g2d_cpu_begin(reference, G2D_ACCESS_READ_WRITE, &expected) == G2D_OK);
@@ -1044,7 +1024,7 @@ void managed_backend(bool render, bool firmware_output = false)
             assert(backend.take_trace(sample));
             do
             {
-                assert(sample.sequence && sample.operations && sample.words > 28 && sample.polls);
+                assert(sample.sequence && sample.operations && sample.words > 24 && sample.polls);
                 assert(sample.began_ns <= sample.accepted_ns && sample.accepted_ns <= sample.first_poll_ns &&
                        sample.first_poll_ns <= sample.done_ns && sample.status == G2D_OK);
             } while (backend.take_trace(sample));
@@ -1055,7 +1035,6 @@ void managed_backend(bool render, bool firmware_output = false)
         assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == commands.size() && !info.cpu_commands);
         if (render)
         {
-            if (frame == 0) assert(d.cached_writes.empty() && d.writeback_drains);
             assert(d.render_submissions == submissions + 1); // One accepted 128-operation RCS frame.
             const unsigned dispatches = d.render_draws - draws;
             assert(dispatches >= commands.size()); // Same-surface copies add their ordered snapshot dispatch.
@@ -1351,7 +1330,7 @@ void render_ownership_and_retry()
         d.firmware_display();
         const auto firmware = d.firmware;
         assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-        assert(d.render_submissions == (rejection >= 2 ? rejection + 1 : 2)); // One acknowledged UC reprobe.
+        assert(d.render_submissions == (rejection >= 2 ? rejection : 1)); // No retry of the rejected RCS.
         assert(d.fills + d.copies == 16); // The original BCS owner passed an independent second pixel test.
         unsigned bcs_starts = 0;
         for (const auto &write : d.writes)
@@ -1361,7 +1340,7 @@ void render_ownership_and_retry()
             assert((write[0] != kPower && write[0] != kRenderWake) || write[1] != 0x00010000);
         }
         // Ring/status plus the two bounded overlap-copy scratch surfaces.
-        assert(bcs_starts == 1 && d.memory.size() == (rejection < 2 ? 5U : 6U) && d.firmware == firmware);
+        assert(bcs_starts == 1 && d.memory.size() == 4 && d.firmware == firmware);
         assert(backend.install() == G2D_OK);
         assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
         G2DSurface *surface{};
@@ -1437,23 +1416,6 @@ void render_ownership_and_retry()
     }
 }
 
-void cache_profile_rejection_keeps_render()
-{
-    Device d;
-    d.registers[0x229c] = 0;
-    d.corrupt_cached_only = true;
-    gpu::SkylakeBackend backend;
-    auto io = d.io();
-    assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-    assert(d.registers[0xc808] == 1 && (d.registers[0xb024] & 0xffffU) == 0x10);
-    assert(backend.install() == G2D_OK && registered_context == &backend);
-    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE));
-    assert(g2d_unregister_driver(&backend) == G2D_OK);
-    registered_context = nullptr;
-    registered_ops = {};
-    assert(d.memory.empty() && d.table == d.original);
-}
-
 void backend_pixel_rejection_failures()
 {
     {
@@ -1478,7 +1440,7 @@ void backend_pixel_rejection_failures()
         d.corrupt_render_pixels = d.refuse_render_stop = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_TIMED_OUT);
         assert(backend.install() == G2D_DEVICE_LOST && !g2d_driver_capabilities());
-        assert(d.render_submissions == 2 && d.fills + d.copies == 8); // Two acknowledged pixel probes precede the failed stop.
+        assert(d.render_submissions == 1 && d.fills + d.copies == 8);
         assert(!d.memory.empty() && d.table != d.original && (d.registers[kAck] & 1));
         _Exit(0); // Unacknowledged engine state must retain all DMA through power-off.
     }
@@ -1600,7 +1562,6 @@ int main()
     managed_backend(true, true);
     display_admission_and_changes();
     render_ownership_and_retry();
-    cache_profile_rejection_keeps_render();
     backend_pixel_rejection_failures();
     dual_engine_quarantine();
     std::puts(

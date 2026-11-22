@@ -167,12 +167,22 @@ void g2d_fence_release(G2DFence *fence)
 }
 
 template <class... Args>
-void write_serial_fmt(const char *format, Args... args)
+void graphics_diagnostics_printf(const char *format, Args... args)
 {
     char line[1024];
     std::snprintf(line, sizeof(line), format, args...);
     if (!std::strncmp(line, "FRAME_TIME ", 11)) timing_lines.emplace_back(line);
 }
+
+template <typename... Args>
+void write_serial_fmt(const char *format, Args... args)
+{
+    char line[1024];
+    std::snprintf(line, sizeof(line), format, args...);
+    assert(std::strncmp(line, "FRAME_TIME", 10) && std::strncmp(line, "INTEL_BATCH", 11));
+}
+
+bool graphics_diagnostics_start() { return true; }
 static void begin_recovery()
 {
     ++recoveries;

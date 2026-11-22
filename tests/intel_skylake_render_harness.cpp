@@ -38,7 +38,6 @@ struct Device
         registers[kPointer] = 7;
         registers[0xb118]   = 0x40400000;
         registers[0xb020]   = 0x10;
-        registers[0xb024]   = 0x00170013;
     }
 
     ~Device()
@@ -169,7 +168,6 @@ struct Device
             {
                 assert(length == 15 && registers[0xc804] == 1 && registers[0xb020] == 0x00100010);
                 assert(registers[0x7034] == 0x80000140 && (registers[0xb118] & (1U << 21)));
-                assert(registers[0xc808] == 0x37 && registers[0xb024] == 0x00170030);
                 ++walkers;
             }
             if ((header & 0xffff0000) == 0x7a000000)

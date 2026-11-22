@@ -1,0 +1,278 @@
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+
+struct Node
+{
+    std::string path, data;
+    size_t      size{};
+    uint64_t    type{};
+};
+using vfs_node_t = Node *;
+enum
+{
+    file_dir     = 1,
+    file_symlink = 2,
+    file_block   = 4,
+    file_stream  = 8,
+    file_fbdev   = 16,
+    file_pipe    = 32,
+    file_socket  = 64
+};
+static std::map<std::string, std::unique_ptr<Node>> files;
+static bool     producing, readonly_var, readonly_all, rotation_failure, feed_limit, fail_thread;
+static unsigned sleeps, stop_after  = 80, serial_calls, thread_calls, failures;
+static size_t   fs_calls, max_write = SIZE_MAX;
+static uint64_t clock_ns = 1;
+struct Stop
+{
+};
+static Node *add(const std::string &path, const std::string &data = {}, uint64_t type = 0)
+{
+    auto node    = std::make_unique<Node>();
+    node->path   = path;
+    node->data   = data;
+    node->size   = data.size();
+    node->type   = type;
+    auto *result = node.get();
+    files[path]  = std::move(node);
+    return result;
+}
+static void fs()
+{
+    assert(!producing);
+    ++fs_calls;
+}
+static vfs_node_t vfs_open(const char *path)
+{
+    fs();
+    auto i = files.find(path);
+    return i == files.end() ? nullptr : i->second.get();
+}
+static int vfs_mkfile(const char *path)
+{
+    fs();
+    if (readonly_all || (readonly_var && !std::strncmp(path, "/var", 4))) return -1;
+    if (files.count(path)) return -1;
+    add(path);
+    return 0;
+}
+static int vfs_close(vfs_node_t)
+{
+    fs();
+    return 0;
+}
+static int vfs_resize(vfs_node_t file, size_t size)
+{
+    fs();
+    if (readonly_all || (readonly_var && !file->path.compare(0, 4, "/var"))) return -1;
+    file->data.resize(size);
+    return 0; // FAT's vnode size remains stale until a synced write.
+}
+static size_t vfs_read(vfs_node_t file, void *output, size_t offset, size_t count)
+{
+    fs();
+    count = std::min(count, file->data.size() - offset);
+    std::memcpy(output, file->data.data() + offset, count);
+    return count;
+}
+static size_t vfs_write(vfs_node_t file, void *data, size_t offset, size_t count)
+{
+    fs();
+    if (readonly_all || (readonly_var && !file->path.compare(0, 4, "/var"))) return SIZE_MAX;
+    if (rotation_failure && file->path.find("previous") != std::string::npos && count) return SIZE_MAX;
+    if (count && failures)
+    {
+        --failures;
+        return SIZE_MAX;
+    }
+    count = std::min(count, max_write);
+    if (file->data.size() < offset + count) file->data.resize(offset + count);
+    std::memcpy(file->data.data() + offset, data, count);
+    file->size = file->data.size();
+    return count;
+}
+struct Writer;
+using Handler = uint8_t (*)(Writer *, char);
+struct Writer
+{
+    void   *data;
+    Handler handler;
+};
+static size_t vwprintf(Writer *writer, const char *format, va_list args)
+{
+    char output[4096];
+    int  count = std::vsnprintf(output, sizeof(output), format, args);
+    assert(count >= 0 && count < int(sizeof(output)));
+    for (int i = 0; i < count; ++i)
+        writer->handler(writer, output[i]);
+    return size_t(count);
+}
+static void write_serial_fmt(const char *format, const char *path)
+{
+    assert(!producing);
+    assert(std::string(format).find("graphics timing: file=") == 0);
+    assert(path);
+    ++serial_calls;
+}
+static uint64_t nanoTime()
+{
+    return clock_ns;
+}
+static size_t create_kernel_thread(void *, void *, char *name, void *)
+{
+    assert(!producing && !std::strcmp(name, "gfx-log"));
+    ++thread_calls;
+    return fail_thread ? SIZE_MAX : 0;
+}
+void        graphics_diagnostics_printf(const char *, ...);
+static void scheduler_sleep_ns(uint64_t duration)
+{
+    assert(!producing);
+    clock_ns += duration;
+    if (feed_limit) graphics_diagnostics_printf("%s\n", std::string(511, 'C').c_str());
+    if (++sleeps > stop_after) throw Stop{};
+}
+#include "graphics_diagnostic_log_production.inc"
+
+static void capture(const char *value)
+{
+    const auto before = fs_calls;
+    producing         = true;
+    graphics_diagnostics_printf("%s", value);
+    producing = false;
+    assert(fs_calls == before && !serial_calls);
+}
+static void run_worker()
+{
+    sleeps = 0;
+    try
+    {
+        worker(nullptr);
+    } catch (const Stop &)
+    {
+    };
+}
+static void queue_concurrency()
+{
+    struct Sample
+    {
+        uint64_t sequence, check;
+        char     padding[48];
+    };
+    constexpr uint64_t count = 20000;
+    std::atomic<bool>  done{};
+    uint64_t           accepted = 0, seen = 0, last = 0;
+    std::thread        producer([&] {
+        for (uint64_t i = 1; i <= count; ++i)
+        {
+            Sample row{};
+            row.sequence = i;
+            row.check    = i ^ 0x123456789abcdefULL;
+            std::memset(row.padding, int(i & 255), sizeof(row.padding));
+            auto before = __atomic_load_n(&head, __ATOMIC_RELAXED);
+            enqueue(reinterpret_cast<char *>(&row), sizeof(row));
+            if (before != __atomic_load_n(&head, __ATOMIC_RELAXED)) ++accepted;
+        }
+        done.store(true, std::memory_order_release);
+    });
+    for (;;)
+    {
+        Sample rows[7];
+        size_t bytes = take(reinterpret_cast<char *>(rows), sizeof(rows));
+        assert(!(bytes % sizeof(Sample)));
+        for (size_t n = 0; n < bytes / sizeof(Sample); ++n)
+        {
+            auto &r = rows[n];
+            assert(r.sequence > last && r.check == (r.sequence ^ 0x123456789abcdefULL));
+            for (char c : r.padding)
+                assert(uint8_t(c) == uint8_t(r.sequence));
+            last = r.sequence;
+            ++seen;
+        }
+        if (!bytes && done.load(std::memory_order_acquire) &&
+            __atomic_load_n(&head, __ATOMIC_ACQUIRE) == __atomic_load_n(&tail, __ATOMIC_RELAXED))
+            break;
+        std::this_thread::yield();
+    }
+    producer.join();
+    assert(seen == accepted && accepted + dropped == count);
+}
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    const std::string scenario = argv[1];
+    add("/var/log/xj380", {}, file_dir);
+    if (scenario == "concurrent")
+    {
+        queue_concurrency();
+        return 0;
+    }
+    if (scenario == "start")
+    {
+        fail_thread = true;
+        assert(!graphics_diagnostics_start() && thread_calls == 1);
+        assert(!graphics_diagnostics_start() && thread_calls == 1);
+        clock_ns    += 1000000000ULL;
+        fail_thread  = false;
+        assert(graphics_diagnostics_start() && thread_calls == 2);
+        assert(graphics_diagnostics_start() && thread_calls == 2);
+        return 0;
+    }
+    const std::string expected = "FRAME_TIME id=7 kind=full total_us=123456\nINTEL_BATCH seq=8 status=0\n";
+    capture(expected.c_str());
+    if (scenario == "rotate" || scenario == "rotate-failure")
+    {
+        add(kCurrent, "previous boot");
+        add(kPrevious, "older and longer boot record");
+        rotation_failure = scenario == "rotate-failure";
+    }
+    if (scenario == "short") max_write = 7;
+    if (scenario == "retry") failures = 3;
+    if (scenario == "readonly") readonly_var = true;
+    if (scenario == "unavailable")
+    {
+        readonly_all = true;
+        run_worker();
+        assert(!files.count(kCurrent) && head != tail);
+        readonly_all = false;
+        serial_calls = 0;
+    }
+    if (scenario == "overflow")
+        for (unsigned i = 0; i < 500; ++i)
+            capture("entire record\n");
+    if (scenario == "format") capture(std::string(2048, 'Z').c_str());
+    if (scenario == "limit")
+    {
+        feed_limit = true;
+        stop_after = 20000;
+    }
+    run_worker();
+    const char *path = scenario == "readonly" || scenario == "rotate-failure" ? kFallback : kCurrent;
+    assert(files.count(path));
+    const auto &data = files.at(path)->data;
+    assert(data.find(expected) != std::string::npos);
+    assert(serial_calls == 1); // No FRAME_TIME/INTEL_BATCH reaches serial or the screen observer.
+    if (scenario == "overflow" || scenario == "format")
+        assert(data.find("GRAPHICS_LOG_DROPPED") != std::string::npos);
+    else if (scenario != "limit")
+        assert(data == expected);
+    if (scenario == "rotate") assert(files.at(kPrevious)->data == "previous boot");
+    if (scenario == "rotate-failure") assert(files.at(kCurrent)->data == "previous boot");
+    if (scenario == "limit")
+    {
+        assert(capped && data.size() <= kFileLimit && data.find("GRAPHICS_LOG_LIMIT") != std::string::npos);
+        auto before = head;
+        graphics_diagnostics_printf("after cap");
+        assert(head == before);
+    }
+    std::puts("PASS file-only graphics diagnostics, bounded capture and writer");
+}

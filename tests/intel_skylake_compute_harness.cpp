@@ -27,7 +27,7 @@ const Program programs[]{binary(gpu::kIntelPixel_skylake_source_over),    binary
 
 void raw_buffer(const uint32_t *state, const gpu::IntelLinearSurface &surface)
 {
-    assert(state[0] == ((4U << 29) | (0x1ffU << 18)) && state[1] == (4U << 24));
+    assert(state[0] == ((4U << 29) | (0x1ffU << 18)) && state[1] == (2U << 24));
     const uint64_t bytes = (state[2] & 127) | (((state[2] >> 16) & 0x3fff) << 7) | (uint64_t(state[3] >> 21) << 21);
     assert(bytes + 1 == surface.bytes && !(state[3] & 0x1fffff));
     assert(state[8] == surface.address && state[9] == 0);

@@ -1,0 +1,248 @@
+#include <errno.h>
+#include <fs/vfs/vfs.h>
+#include <graphics/diagnostic_log.h>
+#include <proto.hpp>
+#include <task/scheduler.h>
+
+namespace {
+constexpr size_t kRecordBytes = 1024, kRecords = 256, kFileLimit = 4 * 1024 * 1024;
+constexpr char   kCurrent[]  = "/var/log/xj380/graphics-current.log";
+constexpr char   kPrevious[] = "/var/log/xj380/graphics-previous.log";
+constexpr char   kFallback[] = "/tmp/xj380-graphics.log";
+struct Record
+{
+    char   bytes[kRecordBytes];
+    size_t length;
+};
+Record   records[kRecords];
+uint32_t head, tail;
+uint64_t dropped;
+unsigned started;
+bool     capped;
+
+// Exactly one graphics-worker producer and one file-task consumer. Publish a
+// whole line with release/acquire; pressure drops whole records, never a suffix.
+void enqueue(const char *data, size_t length)
+{
+    if (__atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return;
+    const uint32_t at = __atomic_load_n(&head, __ATOMIC_RELAXED), next = (at + 1) % kRecords;
+    if (length > kRecordBytes || next == __atomic_load_n(&tail, __ATOMIC_ACQUIRE))
+    {
+        __atomic_add_fetch(&dropped, 1ULL, __ATOMIC_RELAXED);
+        return;
+    }
+    memcpy(records[at].bytes, data, length);
+    records[at].length = length;
+    __atomic_store_n(&head, next, __ATOMIC_RELEASE);
+}
+
+size_t take(char *output, size_t capacity)
+{
+    size_t   used = 0;
+    uint32_t at   = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+    while (at != __atomic_load_n(&head, __ATOMIC_ACQUIRE))
+    {
+        const auto &record = records[at];
+        if (record.length > capacity - used) break;
+        memcpy(output + used, record.bytes, record.length);
+        used += record.length;
+        at    = (at + 1) % kRecords;
+        __atomic_store_n(&tail, at, __ATOMIC_RELEASE);
+    }
+    return used;
+}
+
+struct Format
+{
+    char   bytes[kRecordBytes];
+    size_t used{};
+    bool   truncated{};
+};
+
+uint8_t format_char(Writer *writer, char byte)
+{
+    auto &output = *static_cast<Format *>(writer->data);
+    if (output.used < sizeof(output.bytes))
+        output.bytes[output.used++] = byte;
+    else
+        output.truncated = true;
+    return 1;
+}
+
+bool regular(vfs_node_t file)
+{
+    return file &&
+           !(file->type & (file_dir | file_symlink | file_block | file_stream | file_fbdev | file_pipe | file_socket));
+}
+
+vfs_node_t open_file(const char *path)
+{
+    auto *file = vfs_open(path);
+    if (!file)
+    {
+        if (vfs_mkfile(path)) return nullptr;
+        file = vfs_open(path);
+    }
+    if (regular(file)) return file;
+    if (file) vfs_close(file);
+    return nullptr;
+}
+
+bool truncate_file(vfs_node_t file)
+{
+    if (vfs_resize(file, 0)) return false;
+    // FAT publishes truncation to its directory entry on the next synced write.
+    char empty = 0;
+    return vfs_write(file, &empty, 0, 0) == 0 && !file->size;
+}
+
+bool preserve_previous(vfs_node_t current)
+{
+    if (current->size > kFileLimit) return false;
+    auto *previous = open_file(kPrevious);
+    if (!previous) return false;
+    bool   good = truncate_file(previous);
+    char   bytes[4096];
+    size_t offset = 0;
+    while (good && offset < current->size)
+    {
+        size_t count = current->size - offset;
+        if (count > sizeof(bytes)) count = sizeof(bytes);
+        const size_t read = vfs_read(current, bytes, offset, count);
+        if (!read || read > count)
+        {
+            good = false;
+            break;
+        }
+        size_t done = 0;
+        while (done < read)
+        {
+            const size_t written = vfs_write(previous, bytes + done, offset + done, read - done);
+            if (!written || written > read - done)
+            {
+                good = false;
+                break;
+            }
+            done += written;
+        }
+        offset += read;
+        scheduler_sleep_ns(1000000ULL);
+    }
+    if (vfs_close(previous)) good = false;
+    return good;
+}
+
+vfs_node_t prepare_file()
+{
+    // The existing serial logger creates this directory before GUI startup.
+    // Use only the longstanding exported VFS API, preserving USB kernel ABI.
+    auto *directory = vfs_open("/var/log/xj380");
+    if (!directory) return nullptr;
+    const bool valid = (directory->type & file_dir) && !(directory->type & file_symlink);
+    vfs_close(directory);
+    if (!valid) return nullptr;
+    auto *current = open_file(kCurrent);
+    if (!current) return nullptr;
+    if ((current->size && !preserve_previous(current)) || !truncate_file(current))
+    {
+        vfs_close(current);
+        return nullptr;
+    }
+    return current;
+}
+
+void worker(void *)
+{
+    vfs_node_t  file = nullptr;
+    const char *path = kCurrent;
+    while (!file)
+    {
+        file = prepare_file();
+        if (!file)
+        {
+            file = open_file(kFallback);
+            if (file && !truncate_file(file))
+            {
+                vfs_close(file);
+                file = nullptr;
+            }
+            path = kFallback;
+        }
+        else
+            path = kCurrent;
+        if (!file) scheduler_sleep_ns(1000000000ULL);
+    }
+    // One boot notice is ordinary serial output. Per-frame data never reaches
+    // the screen observer, so writing diagnostics cannot dirty the scanout.
+    write_serial_fmt("graphics timing: file=%s (FRAME_TIME / INTEL_BATCH)\n", path);
+    char     pending[4096];
+    size_t   count = 0, done = 0, offset = 0;
+    uint64_t reported = 0;
+    for (;;)
+    {
+        if (done == count)
+        {
+            count = done        = 0;
+            const uint64_t lost = __atomic_load_n(&dropped, __ATOMIC_RELAXED);
+            if (lost != reported)
+            {
+                count    = size_t(snprintf(pending, sizeof(pending), "GRAPHICS_LOG_DROPPED records=%llu total=%llu\n",
+                                           (unsigned long long)(lost - reported), (unsigned long long)lost));
+                reported = lost;
+            }
+            else
+                count = take(pending, sizeof(pending));
+            if (offset + count > kFileLimit - 256)
+            {
+                __atomic_store_n(&capped, true, __ATOMIC_RELEASE);
+                count = size_t(
+                    snprintf(pending, sizeof(pending), "GRAPHICS_LOG_LIMIT bytes=%llu\n", (unsigned long long)offset));
+            }
+        }
+        if (done < count)
+        {
+            const size_t written = vfs_write(file, pending + done, offset, count - done);
+            if (!written || written > count - done)
+            {
+                scheduler_sleep_ns(1000000000ULL);
+                continue; // Retain this block and exact offset through short/error writes.
+            }
+            done   += written;
+            offset += written;
+            if (done == count && __atomic_load_n(&capped, __ATOMIC_ACQUIRE)) break;
+        }
+        scheduler_sleep_ns(count ? 1000000ULL : 250000000ULL);
+    }
+    vfs_close(file);
+}
+} // namespace
+
+void graphics_diagnostics_printf(const char *format, ...)
+{
+    if (!format || __atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return;
+    Format  output{};
+    Writer  writer{&output, format_char};
+    va_list args;
+    va_start(args, format);
+    vwprintf(&writer, format, args);
+    va_end(args);
+    if (output.truncated)
+        __atomic_add_fetch(&dropped, 1ULL, __ATOMIC_RELAXED);
+    else if (output.used)
+        enqueue(output.bytes, output.used);
+}
+
+bool graphics_diagnostics_start()
+{
+    if (__atomic_load_n(&started, __ATOMIC_ACQUIRE) == 2) return true;
+    static uint64_t next_attempt;
+    const uint64_t  now = nanoTime();
+    if (now < next_attempt) return false;
+    next_attempt      = now + 1000000000ULL;
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&started, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return expected == 2;
+    const int64_t tid = int64_t(create_kernel_thread((void *)worker, nullptr, (char *)"gfx-log", nullptr));
+    __atomic_store_n(&started, tid < 0 ? 0U : 2U, __ATOMIC_RELEASE);
+    return tid >= 0;
+}

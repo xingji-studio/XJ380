@@ -1,6 +1,7 @@
 #include <fbdev.h>
 #include <fs/vfs/vfs.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/diagnostic_log.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
 #include <mm/hhdm.h>
@@ -71,10 +72,10 @@ void report_frame_timing()
         return (unsigned long long)(gpu::FrameTimingTracker::elapsed(first, last) / 1000);
     };
     const uint64_t dropped = frame_timing.take_dropped();
-    if (dropped) write_serial_fmt("FRAME_TIME_DROPPED count=%llu\n", (unsigned long long)dropped);
+    if (dropped) graphics_diagnostics_printf("FRAME_TIME_DROPPED count=%llu\n", (unsigned long long)dropped);
     gpu::FrameTime sample{};
     for (unsigned i = 0; i < 2 && frame_timing.pop(sample); ++i)
-        write_serial_fmt("FRAME_TIME id=%llu kind=%s size=%ux%u requests=%llu full_requests=%llu coalesced=%llu "
+        graphics_diagnostics_printf("FRAME_TIME id=%llu kind=%s size=%ux%u requests=%llu full_requests=%llu coalesced=%llu "
                          "queue_us=%llu queue_latest_us=%llu compose_publish_us=%llu ready_to_submit_us=%llu "
                          "present_observed_us=%llu total_us=%llu full_total_us=%llu done_ns=%llu "
                          "status=%d endpoint=%s\n",
@@ -89,10 +90,10 @@ void report_frame_timing()
                          (unsigned long long)sample.completed_ns, sample.status,
                          sample.gpu_completion ? "gpu-fence-observed" : "cpu-copy-complete");
     const uint64_t native_dropped = state.skylake.dropped_traces();
-    if (native_dropped) write_serial_fmt("INTEL_BATCH_DROPPED count=%llu\n", (unsigned long long)native_dropped);
+    if (native_dropped) graphics_diagnostics_printf("INTEL_BATCH_DROPPED count=%llu\n", (unsigned long long)native_dropped);
     gpu::IntelBatchTime native{};
     for (unsigned i = 0; i < 2 && state.skylake.take_trace(native); ++i)
-        write_serial_fmt("INTEL_BATCH gen=%llu seq=%llu ops=%u words=%u accepted_ns=%llu done_ns=%llu "
+        graphics_diagnostics_printf("INTEL_BATCH gen=%llu seq=%llu ops=%u words=%u accepted_ns=%llu done_ns=%llu "
                          "prepare_us=%llu first_poll_delay_us=%llu completion_observed_us=%llu polls=%u status=%d\n",
                          (unsigned long long)native.generation, (unsigned long long)native.sequence,
                          native.operations, native.words, (unsigned long long)native.accepted_ns,
@@ -565,6 +566,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
 void graphics_gpu_service()
 {
     if (!graphics_gpu_is_worker()) return;
+    graphics_diagnostics_start();
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
     if (state.output == Output::None || state.output == Output::Lost) return;

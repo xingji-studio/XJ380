@@ -24,7 +24,6 @@ class SkylakeGpu {
     G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr);
     G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     G2DStatus   enable_render();
-    G2DStatus   set_data_cache(bool enabled);
     // Retire only our acknowledged RCS context. Keep the tested BCS ring,
     // forcewake references, GGTT arena and firmware display owner intact.
     G2DStatus   disable_render();

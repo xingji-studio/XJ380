@@ -47,6 +47,7 @@ def program(mode):
             "mov (8|M0) r127.0<1>:ud r0.0<8;8,1>:ud",
             "send (8|M0) null r127 0x7 0x02000010 {EOT}",
         ]) + "\n"
+    copy_only = mode in ("copy", "rgb_zero_alpha")
     lines = [
         "// Original XJ380 integer pixel kernel; no upstream shader is copied.",
         f"// Mode: {mode}. See tools/gen_intel_shaders.py for the dispatch contract.",
@@ -64,7 +65,8 @@ def program(mode):
         "mul (1|M0) r8.1<1>:ud r0.6<0;1,0>:ud r1.2<0;1,0>:ud",
         "add (1|M0) r8.1<1>:ud r8.1<0;1,0>:ud r1.3<0;1,0>:ud",
         "add (8|M0) r6.0<1>:ud r2.0<8;8,1>:ud r8.1<0;1,0>:ud",
-        "(f1.0) send (8|M0) r5 r6 0xc 0x02106e01",
+        # Pure copies do not consume the old destination. Avoid its dataport read.
+        *([] if copy_only else ["(f1.0) send (8|M0) r5 r6 0xc 0x02106e01"]),
         "// Convert source byte order to the destination byte order once.",
         "and (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 0xff:ud",
         "shl (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud 16:ud",
@@ -75,8 +77,10 @@ def program(mode):
         "or (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud r11.0<8;8,1>:ud",
         "cmp (8|M0) (ne)f0.0 null<1>:ud r1.6<0;1,0>:ud 0:ud",
         "(f0.0) mov (8|M0) r4.0<1>:ud r10.0<8;8,1>:ud",
-        "shr (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 24:ud",
-        "shr (8|M0) r11.0<1>:ud r5.0<8;8,1>:ud 24:ud",
+        *([] if copy_only else [
+            "shr (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 24:ud",
+            "shr (8|M0) r11.0<1>:ud r5.0<8;8,1>:ud 24:ud",
+        ]),
     ]
 
     def emit(op, dst, first, second=None):

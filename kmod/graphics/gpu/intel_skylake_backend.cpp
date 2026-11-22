@@ -81,28 +81,9 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
         if (admission == G2D_OK)
         {
             bool pixel_mismatch = false;
-            result          = render_self_test(pixel_mismatch);
-            if (pixel_mismatch && device_.healthy() && !pending_.sequence)
-            {
-                // A completed cache-profile pixel rejection can retry the
-                // proven UC data path. Failed probes stay owned and pinned by
-                // the device until stop(); never recycle cached pages before
-                // the next prefix has drained the old cache contents.
-                const G2DStatus changed = device_.set_data_cache(false);
-                if (changed == G2D_OK)
-                {
-                    render_test_[0] = render_test_[1] = nullptr;
-                    pixel_mismatch = false;
-                    // A completed probe ticket must not be replayed. The UC
-                    // qualification is a separate private generation.
-                    result = render_self_test(pixel_mismatch, ~uint64_t(82));
-                    write_serial_fmt("gpu skylake: data-cache profile=UC retry-status=%d\n", int(result));
-                }
-                else
-                    result = changed;
-            }
-            else if (result == G2D_OK)
-                write_serial_fmt("gpu skylake: data-cache profile=L3-LLC-WB self-test=0\n");
+            result = render_self_test(pixel_mismatch);
+            if (result == G2D_OK)
+                write_serial_fmt("gpu skylake: data-cache profile=UC (v7 policy) self-test=0\n");
             render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu skylake: Gen9 Execlists exact-pixel self-test status=%d\n", int(result));
             if (pixel_mismatch)
