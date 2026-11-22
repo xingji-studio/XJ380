@@ -17,3 +17,12 @@ cache. Do not commit the JAR, client accounts, player data or worlds to Git.
 Instances keep `eula.txt`, `server.properties`, logs, unpacked runtime libraries
 and worlds in their own user data directory. Installing the optional runtime
 does not accept terms or start a server.
+
+The dedicated launcher fixes its initial heap to the requested maximum by
+default (2 GiB) and enables AlwaysPreTouch, paying the initial page-touch
+cost during startup. MINECRAFT_INITIAL_HEAP can select a smaller initial
+heap; MINECRAFT_MAX_HEAP retains its existing meaning. Serial GC and
+uncompressed references remain selected by the generic java17 profile.
+Original JDK and server bytes are unchanged. This configuration was
+measured in two same-seed region generation/reload/save/stop trials on
+the accepted kernel; see docs/MINECRAFT17.md for results and limits.

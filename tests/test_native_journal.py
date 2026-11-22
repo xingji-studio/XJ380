@@ -53,6 +53,29 @@ class NativeJournalTests(unittest.TestCase):
         result = command(self.harness, "selftest", env=self.environment)
         self.assertIn(b"journal atomic crash prefixes", result.stdout)
 
+    def test_deferred_clear_preserves_acknowledged_data_and_sync_failure_latches(self):
+        result = command(self.harness, "deferredtest", env=self.environment, timeout=120)
+        self.assertIn(b"deferred clear: five commit barriers", result.stdout)
+        self.assertIn(b"sync failures, corruption", result.stdout)
+
+    def test_linux_and_native_replay_retained_checkpointed_transactions(self):
+        for block in (1024, 2048, 4096):
+            for version in (0, 2, 3):
+                with self.subTest(block=block, checksum=version):
+                    image, options, size = self.make_fixture(block, version)
+                    command(self.harness, "commit-retained", *options, env=self.environment)
+                    native = image.with_name("native.img")
+                    shutil.copyfile(image, native)
+                    command(self.harness, "recover", native, *options[1:], env=self.environment)
+                    command("e2fsck", "-fn", native)
+                    self.assert_payload(native, size)
+                    result = subprocess.run(["e2fsck", "-fy", str(image)], capture_output=True)
+                    self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+                    command("e2fsck", "-fn", image)
+                    self.assert_payload(image, size)
+                    # Keep the nine fixtures sequential on small host tmpfs.
+                    shutil.rmtree(image.parent)
+
     def test_extended_commits_recover_in_linux_and_ordinary_native_sessions(self):
         for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended")):
             with self.subTest(count=count):
