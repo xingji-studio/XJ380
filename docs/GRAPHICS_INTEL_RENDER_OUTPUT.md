@@ -204,3 +204,18 @@ Skylake 等待函数增加有限短轮询，随后恢复原有睡眠等待。完
 状态、显示地址与页表检查以及超时隔离仍按原条件执行。硬件像素程序不变，完整自测保留。
 这版更新仍仅替换 USB 的图形模块，回退文件为 v5；不更换 EFI、内核或根分区绑定。
 已完成软件检查不等于 6300U 实机拖动验收。
+
+
+## USB v7：保持有序的 Gen9 批内状态（2026-11-22）
+
+每 16 个 dispatch 共用同一不超过 64 KiB 的状态区。第一个建立完整 pipeline/SBA/VFE，
+后续 CURBE 与 interface descriptor 使用各自 4 KiB 页的偏移，binding table、surface
+state 和 kernel 指针都指向该页。不能让 binding table 的 15:5 位偏移跨过 64 KiB。
+每批或下一组的第一页重新执行完整设置，状态不会跨设备提交、重启或故障恢复复用。
+
+依据本地核对的 SKL PRM Vol. 2a pp. 583–585、604–605 的动态状态偏移和
+MEDIA_STATE_FLUSH 更新规则，以及 Vol. 2d p. 300 的 binding table 偏移范围。
+命令顺序、每次写排空和读失效、WALKER 后无选项 FLUSH、最终 fence 和 context 退休
+条件保留。硬件启动先执行 17 个不同位置/颜色的填充，验证共享状态和下一组 prologue；
+所有原有精确像素与 BCS/RCS 故障检查仍是准入条件。独立命令消费者检查偏移、边界及
+拒绝原子性，设备模型执行含混色和重叠源的 128-operation 批次并与 CPU 全像素对比。

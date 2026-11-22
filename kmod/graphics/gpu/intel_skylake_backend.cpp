@@ -299,10 +299,17 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
     if (result == G2D_OK) result = device_.prepare_compute(dispatches, &heap);
     uint32_t   page = 0, used = 0;
     const auto append = [&](const IntelPixelDispatch &dispatch) {
-        const IntelComputeStorage state{heap.address + uint64_t(page) * 4096, 4096,
-                                        static_cast<uint8_t *>(heap.data) + uint64_t(page) * 4096};
+        // Binding table offsets are only sixteen bits. Share pipeline, SBA and
+        // VFE state within each bounded 64 KiB group, then establish a fresh
+        // group before that offset would overflow. Every dispatch still owns
+        // its immutable page through completion, including alias snapshots.
+        const uint64_t group_offset = uint64_t(page & ~15U) * 4096;
+        const uint64_t remaining = heap.bytes - group_offset;
+        const IntelComputeStorage state{heap.address + group_offset, remaining < 65536 ? remaining : 65536,
+                                        static_cast<uint8_t *>(heap.data) + group_offset};
         uint32_t                  count_words{};
-        const auto status = intel_skylake_compute(state, dispatch, words + used, capacity - used, &count_words);
+        const auto status = intel_skylake_compute(state, dispatch, words + used, capacity - used, &count_words,
+                                                   page & 15U);
         if (status == G2D_OK)
         {
             used += count_words;
@@ -505,9 +512,10 @@ G2DStatus SkylakeBackend::self_test(uint64_t generation)
 }
 G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
 {
-    // A small, source-free kernel separates dispatch/write failures from blend
-    // arithmetic and CURBE source addressing. The nonzero sentinel cannot pass
-    // merely because pixel (0,0) happens to have zero source/destination alpha.
+    // Small, source-free kernels separate dispatch/write failures from blend
+    // arithmetic. Seventeen distinct draws also check state reuse and the
+    // next 64 KiB group's prologue before desktop admission. The sentinel cannot
+    // pass merely because pixel (0,0) has zero source/destination alpha.
     const G2DSurfaceDesc desc{8, 2, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     uint8_t expected[128], observed[128];
     for (uint32_t i = 0; i < sizeof(expected); ++i)
@@ -520,10 +528,18 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
     const G2DColor color{207, 51, 99, 128};
     const G2DRect area{0, 0, desc.width, desc.height};
     if (result == G2D_OK) result = g2d_fill_rect(&reference, &area, color);
-    const G2DDriverOperation operation{
-        sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, area, 0, 0, color, 0};
+    G2DDriverOperation operations[17]{};
+    operations[0] = {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, area, 0, 0, color, 0};
+    for (uint32_t i = 0; i < 16; ++i)
+    {
+        const G2DColor value{uint8_t(207 - i), uint8_t(51 + i), uint8_t(99 + 2 * i), uint8_t(128 + i)};
+        const G2DRect pixel{int32_t(i % 8), int32_t(i / 8), 1, 1};
+        if (result == G2D_OK) result = g2d_fill_rect(&reference, &pixel, value);
+        operations[i + 1] = {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, pixel,
+                             0, 0, value, 0};
+    }
     const G2DDriverFence ticket{~uint64_t(81), 1};
-    if (result == G2D_OK) result = encode_compute(&operation, 1, ticket);
+    if (result == G2D_OK) result = encode_compute(operations, 17, ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
     if (result == G2D_OK) pending_ = {};
     if (result == G2D_OK) result = device_.download(surface, area, output);

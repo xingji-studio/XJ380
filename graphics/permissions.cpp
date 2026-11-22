@@ -311,8 +311,17 @@ bool graphics_permissions_mouse()
     ms_dec.win_move_lock = ms_dec.win_resize_lock = false;
     ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
     ms_dec.scroll = 0;
-    move_mouse(sht_img, mouse_ct_sheet_img, x, y);
-    refresh_sheet(sht_img);
+    if (mouse_ct_sheet_img && (mouse_ct_sheet_img->bx != x || mouse_ct_sheet_img->by != y))
+    {
+        // The modal pixels only change when poll() replaces the prompt. Motion
+        // must restore the old cursor and paint the new one, not recompose the
+        // fullscreen translucent approval layer on every pointer report.
+        int old_x = mouse_ct_sheet_img->bx, old_y = mouse_ct_sheet_img->by;
+        int width = mouse_ct_sheet_img->width, height = mouse_ct_sheet_img->height;
+        move_mouse(sht_img, mouse_ct_sheet_img, x, y);
+        refresh_part_sheet(sht_img, old_x, old_y, old_x + width, old_y + height);
+        refresh_part_sheet(sht_img, x, y, x + width, y + height);
+    }
     ms_dec.last_mouse_x = x;
     ms_dec.last_mouse_y = y;
     ms_dec.last_btn = ms_dec.btn;

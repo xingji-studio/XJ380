@@ -20,7 +20,7 @@ struct Node;
 using vfs_node_t = Node *;
 #include "permissions_api.inc"
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
-struct SHEET { void *buffer; };
+struct SHEET { void *buffer; int bx = 0, by = 0, width = 24, height = 32; };
 struct SHEET_INFO { unsigned scrx = 1280, scry = 768; };
 static SHEET_INFO manager;
 static SHEET_INFO *sht_img = &manager;
@@ -63,8 +63,15 @@ static void create_sheet(SHEET_INFO *s, unsigned, unsigned, unsigned, unsigned, 
 }
 static void draw_rect(SHEET_INFO *, SHEET *, int, int, int, int, const SHEET_BUFFER &) {}
 static void lift_sheet(SHEET_INFO *, SHEET *) {}
-static void refresh_sheet(SHEET_INFO *) {}
-static void move_mouse(SHEET_INFO *, SHEET *, int, int) {}
+static unsigned full_refreshes;
+struct Damage { int x1, y1, x2, y2; };
+static std::vector<Damage> damage;
+static void refresh_sheet(SHEET_INFO *) { ++full_refreshes; }
+static void refresh_part_sheet(SHEET_INFO *, int x1, int y1, int x2, int y2)
+{
+    damage.push_back({x1, y1, x2, y2});
+}
+static void move_mouse(SHEET_INFO *, SHEET *sheet, int x, int y) { sheet->bx = x; sheet->by = y; }
 #include "../include/graphics/text_layout.h"
 
 struct Drawn { std::string text; XTextRequest request; };
@@ -243,8 +250,25 @@ int main()
     graphics_permissions_poll();
     mouse_x = panel_x + 100;
     mouse_y = button_y + 10;
+    const unsigned modal_refreshes = full_refreshes;
+    for (unsigned i = 0; i < 200; ++i)
+    {
+        const int old_x = mouse_sheet.bx, old_y = mouse_sheet.by;
+        ++mouse_x;
+        event(0, 0, 0);
+        assert(damage.size() == 2 && answers.empty() && full_refreshes == modal_refreshes);
+        assert(damage[0].x1 == old_x && damage[0].y1 == old_y &&
+               damage[1].x1 == mouse_x && damage[1].y1 == mouse_y);
+        for (const auto &rect : damage)
+            assert(rect.x2 - rect.x1 == mouse_sheet.width && rect.y2 - rect.y1 == mouse_sheet.height);
+        damage.clear();
+    }
+    event(0, 0, 0); // Stationary/button-only reports do not invalidate modal pixels.
+    assert(damage.empty() && full_refreshes == modal_refreshes);
     click();
+    assert(damage.empty() && full_refreshes == modal_refreshes);
     graphics_permissions_poll();
+    assert(full_refreshes == modal_refreshes + 1); // A new prompt still redraws its overlay.
     click(); // A fresh click without moving must approve the next permission.
     assert((answers == std::vector<uint64_t>{1, 2}));
 

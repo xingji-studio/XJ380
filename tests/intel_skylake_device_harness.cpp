@@ -40,7 +40,7 @@ struct Device
     std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x18000000}, last_fence{};
     uint32_t                             flushes{}, fills{}, copies{}, barriers{}, fences{};
-    uint32_t                             render_draws{}, render_copies{}, render_fences{}, render_submissions{};
+    uint32_t                             render_draws{}, render_copies{}, render_fences{}, render_submissions{}, render_setups{};
     uint32_t                             allocations{}, releases{}, resets{}, elsp_count{}, elsp[4]{};
     uint64_t                             render_context{};
     bool                                 boot_ready{true}, refuse_tail{}, consume{true};
@@ -350,7 +350,8 @@ struct Device
 
     void dispatch_render(uint64_t heap, uint64_t curbe, uint64_t descriptor, uint32_t groups, uint32_t rows)
     {
-        assert(get32(descriptor + 8) == (1U << 18) && get32(descriptor + 16) == (0x80 | 3));
+        const uint32_t binding = get32(descriptor + 16);
+        assert(get32(descriptor + 8) == (1U << 18) && (binding & 0xffff007fU) == 3);
         assert(get32(descriptor + 20) == (1U << 16) && get32(descriptor + 24) == 1);
         const uint32_t          mode = program_mode(heap + get32(descriptor));
         std::array<uint32_t, 8> params{};
@@ -358,7 +359,7 @@ struct Device
             params[i] = get32(curbe + i * 4);
         assert(params[4] && groups == (params[4] + 7) / 8 && rows == params[5]);
         const auto raw_surface = [&](uint32_t binding) {
-            const uint64_t state = heap + get32(heap + 0x80 + binding * 4);
+            const uint64_t state = heap + get32(heap + (get32(descriptor + 16) & 0xffe0U) + binding * 4);
             assert(get32(state) == ((4U << 29) | (0x1ffU << 18)));
             assert(get32(state + 4) == (2U << 24) && get32(state + 36) == 0);
             return uint64_t(get32(state + 32));
@@ -448,7 +449,9 @@ struct Device
                 heap = word(4) & ~4095U;
                 for (uint32_t base : {1, 4, 6, 8, 10, 16})
                     assert(word(base) == (heap | 0x21) && !word(base + 1));
-                assert(word(12) == 0x1001 && word(15) == 0x1001);
+                assert((word(12) & 0xfffU) == 1 && word(12) >= 0x1001 && word(12) <= 0x10001);
+                for (unsigned i = 13; i < 16; ++i) assert(word(i) == word(12));
+                ++render_setups;
             }
             else if (header == 0x780e0000)
                 assert(word(1) == 0);
@@ -937,7 +940,7 @@ void managed_backend(bool render, bool firmware_output = false)
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
     assert(d.fills + d.copies == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 89U : 0U) && d.render_fences == (render ? 61U : 0U));
+    assert(d.render_draws == (render ? 105U : 0U) && d.render_fences == (render ? 61U : 0U));
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     if (firmware_output)
@@ -981,6 +984,7 @@ void managed_backend(bool render, bool firmware_output = false)
     for (uint32_t frame = 0; frame < 16; ++frame)
     {
         const auto                               submissions = d.render_submissions, allocations = d.allocations;
+        const auto                               setups = d.render_setups, draws = d.render_draws;
         std::array<G2DCommand, G2D_MAX_COMMANDS> commands{};
         assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
         assert(g2d_cpu_begin(reference, G2D_ACCESS_READ_WRITE, &expected) == G2D_OK);
@@ -1017,6 +1021,9 @@ void managed_backend(bool render, bool firmware_output = false)
         if (render)
         {
             assert(d.render_submissions == submissions + 1); // One accepted 128-operation RCS frame.
+            const unsigned dispatches = d.render_draws - draws;
+            assert(dispatches >= commands.size()); // Same-surface copies add their ordered snapshot dispatch.
+            assert(d.render_setups - setups == (dispatches + 15) / 16);
             if (frame) assert(d.allocations == allocations); // Reuse immutable-page and source snapshot capacity.
         }
         g2d_fence_release(fence);
