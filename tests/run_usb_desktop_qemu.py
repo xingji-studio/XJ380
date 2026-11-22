@@ -52,7 +52,7 @@ class USBDesktop:
             '-qmp', 'unix:' + str(folder / 'qmp') + ',server=on,wait=off',
             '-serial', 'file:' + str(self.serial), '-device', 'qemu-xhci,id=bootusb',
             '-drive', 'if=none,id=portable,format=raw,cache=writeback,file=' + str(disk),
-            '-device', 'usb-storage,bus=bootusb.0,drive=portable,bootindex=0',
+            '-device', 'usb-storage,id=portable-usb,bus=bootusb.0,drive=portable,bootindex=0',
             '-device', 'ahci,id=internalbus',
             '-drive', 'if=none,id=internal,format=raw,cache=writeback,file=' + str(internal),
             '-device', 'ide-hd,bus=internalbus.0,drive=internal,bootindex=1',
@@ -94,7 +94,7 @@ class USBDesktop:
             time.sleep(.1)
         raise AssertionError(message + '\n' + self.log()[-5000:])
 
-    def boot(self):
+    def connect(self):
         self.wait(lambda: (self.folder / 'qmp').exists(), 20, 'QMP startup')
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(15)
@@ -102,6 +102,12 @@ class USBDesktop:
         self.reader = self.socket.makefile('rb')
         assert 'QMP' in json.loads(self.reader.readline())
         self.qmp('qmp_capabilities')
+
+    def boot(self):
+        self.connect()
+        self.wait_login()
+
+    def wait_login(self):
         began = time.monotonic()
         entered = False
         def ready():
