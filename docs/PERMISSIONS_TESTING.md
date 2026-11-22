@@ -86,32 +86,7 @@ python3 -m unittest discover -s tests -p test_special_permissions.py -v
 
 ### 普通应用
 
-`/apps/system` 下的应用启动时自动增加 NV；普通启动应为 Custom / `104`
-（R/W/NV），继承启动保留已有权限。其他目录的普通应用仍为 Visitor / `96`，
-因此 `/apps/permission-demo` 的基线检查不变。显式“恢复 Visitor”仍会移除 NV。
-系统应用自身目录按 R/W 检查，优先于系统目录规则；其他 `/apps/system` 路径按
-SV/SR/SW 检查。只有根目录 `/` 本身属于系统目录且优先于自身目录，普通子路径
-不因位于根目录下而变成系统路径。直接创建根目录下的普通文件按 NV 检查。
-
-补充核对：系统应用启动与自身资源读取无需 SR，启动其他系统程序不改变调用者的
-SR；系统程序自身目录可凭 W 修改，其他系统应用目录仍需 SW。文件选择器自身同样
-具有默认 NV，但选择路径不会为调用者增加权限。Linux GUI 使用 Custom 对应的
-账户 UID，服务端与客户端须保持相同身份。
-
-系统应用专项 QEMU 回归使用一次性镜像，验证默认 104、普通应用 96、自身目录与根目录
-优先级、真实 `exec`、显式降权，以及 Visitor 账户加密登录后的桌面、Dock、日历启动。
-测试修复并修改的仅是镜像副本；账号和探针不会写入原镜像。
-
-```sh
-./ninja -f build.ninja all
-python3 tests/run_system_app_permissions_qemu.py --image XJ380.img --artifact-dir /tmp/xj380-system-app-vfs
-```
-
-产物目录必须尚不存在。成功时 `result.json` 为 `status=PASS`、`checks=88`，并保留
-串口日志与 `desktop.ppm` 截图。探针由 `system_app_permissions_runtime_probe.cpp` 的
-五个构建变体组成，不安装进正式镜像。
-
-每次从桌面/启动器打开一个 `/apps/system` 以外的新普通应用，从 Visitor 基线开始。`/system/resources` 的共享资源、`/etc` 的配置文件和所属用户的 `settings.json` 直接可读，不应弹窗或增加权限。其他用户数据仍按原规则申请，修改设置仍需要 CS；拒绝后应用仍应保留主界面。SDK 对自动加载每个缺失位最多申请一次，刷新/绘制不重复弹窗；用户明确再次打开、保存或提交命令可重试。
+每次从桌面/启动器打开一个新的普通应用，从 Visitor 基线开始。`/system/resources` 的共享资源、`/etc` 的配置文件和所属用户的 `settings.json` 直接可读，不应弹窗或增加权限。其他用户数据仍按原规则申请，修改设置仍需要 CS；拒绝后应用仍应保留主界面。SDK 对自动加载每个缺失位最多申请一次，刷新/绘制不重复弹窗；用户明确再次打开、保存或提交命令可重试。
 
 | 应用 / 构建目标 | 需要访问的内容 | 申请与拒绝后的行为 |
 | --- | --- | --- |
@@ -120,7 +95,7 @@ python3 tests/run_system_app_permissions_qemu.py --image XJ380.img --artifact-di
 | xphoton | 图片输入、输出及同目录临时文件 | 先授权再打开或保存；拒绝保留画布、历史和未保存标志。原有临时文件/替换恢复逻辑继续处理存储错误。 |
 | xarchive（GUI/CLI） | 归档输入、源目录、输出及解压目录 | GUI 明确操作先申请，底层 SDK 检查递归中的真实路径；拒绝显示错误，不发布未完成的归档。递归提取遇到中途错误时可能保留已完成的输出，不能把错误报告成全部成功。 |
 | alarmclock | `/users/<当前用户>/alarmclock.dat`、音频设备 | 用户数据需要 NV，播放沿用音频服务校验；读取未获准时不以空列表覆盖旧闹钟；编辑/删除/切换前重试授权，保存失败回滚列表，秒表仍可使用。 |
-| snippingtool | 当前用户桌面及截图文件 | 系统目录启动默认具有 NV；显式降权后的拒绝应提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
+| snippingtool | 当前用户桌面及截图文件 | 输出需要 NV；拒绝后提示保存失败，截图不会被报告为已保存。剪贴板图像可独立使用。 |
 | calendar、calc | 所属用户语言设置 | 读取免申请；文件缺失或解析失败时使用默认语言，计算和日历逻辑不依赖额外文件授权。 |
 | xjver、animation-demo、highlight-demo | 可选语言、共享图标/图片 | `/system/resources` 图片免申请；其他图片按真实路径申请。可选语言拒绝不终止文字/动画主功能。 |
 | audio-demo、mp3-decode | 音频设备和指定音频文件 | 音频文件直接通过播放器/解码器按路径申请读取，不先申请元数据权限。默认 MP3 均为 `/xaudio-test.mp3`。拒绝返回 EACCES 并判失败；audio-demo 仅对未安装的可选默认样本（ENOENT）显示 SKIP，指定文件缺失和其他错误均不算成功。全局设备设置按需申请 CS，普通流音量使用原服务接口。 |
@@ -129,9 +104,9 @@ python3 tests/run_system_app_permissions_qemu.py --image XJ380.img --artifact-di
 | shell | 当前目录、命令文件、编辑/复制目标 | 每次明确提交命令可重试；SDK 统一检查列举、读写、创建和删除；编辑拒绝时不清空原缓冲。控制台启动器只对固定 shell ELF 有只读加载例外，不给任意文件授权。 |
 | fmanager | 目录、复制/移动/删除目标 | 目录访问拒绝保留原列表；递归复制/删除先预查授权，再执行；失败显示错误，不误报成功或剪切已完成。每次实际 I/O 仍由 VFS 重查。 |
 | ctrlmenu | 共享界面配置、当前用户 settings.json、网络配置 | 读取设置免申请；显示缺失项时仅使用内存默认值，不自动保存或删除旧设置。保存前重试 CS，未读成功的设置不会被默认值覆盖，写入失败恢复原键值。输入设备或时区保存失败即停止后续运行时更新，一次拒绝不连续重复申请；内存单位切换仅在保存成功后更新。网络写入拒绝显示错误并停止该操作。 |
-| desktop、dock、login、launcher、elfrun、taskmgr、netcfg | 用户目录、图标、首选项、启动目标、运行状态 | 共享图标和背景免申请，其余路径由 SDK 按需申请；正常桌面链保留继承权限并增加默认 NV。直接通过普通 XAPI 启动时为 Custom / 104；启动器电源操作按需申请 CS，拒绝保持界面并显示错误。 |
+| desktop、dock、login、launcher、elfrun、taskmgr、netcfg | 用户目录、图标、首选项、启动目标、运行状态 | 共享图标和背景免申请，其余路径由 SDK 按需申请；正常桌面链按已有规则继承登录身份。直接通过普通 XAPI 启动它们仍是 Visitor，拒绝对应数据时使用默认界面或显示错误；启动器电源操作按需申请 CS，拒绝保持界面并显示错误。 |
 | inmeth_pinyin、pinyin settings | 同一 `/apps/xingji-pinyin/` 中两个 ELF、输入法服务 | 两个 ELF 同应用目录；词库已编入程序，配置/学习使用原服务 API 的身份校验和错误返回，不能用 NV 绕过私有存储。 |
-| filedlg | 目录元数据、固定共享界面资源 | 默认具有系统应用的 NV；仅由 xapi_FileDialog 启动时另有受保护目录的元数据浏览例外。关闭 SDK 自动申请，结果路径不为调用者增加数据权限。 |
+| filedlg | 目录元数据、固定共享界面资源 | 仅由 xapi_FileDialog 启动的服务拥有浏览例外；关闭 SDK 自动申请，避免浏览时替调用者申请 CS/NV。结果路径不附带数据权限。 |
 | init、cp537、fbtest、sigtest、posixdemo、libctest、msgtest、bcms-sp、ccompat-demo、xmlviewer 及 StardustUI 示例 | 各自测试/样例用到的文件、设备或图像 | 已核对文件入口；链接本 SDK 的文件和图像调用统一受控，拒绝走各程序的失败返回。未安装的构建目标不会因本次核对自动加入系统镜像。 |
 | installer | 系统安装入口和目标存储 | 安装使用专用内核安装服务，普通 VFS 文件权限不代替该服务的授权。启动安装或写入引导修复前单独申请 Admin 级别，内核同时检查该权限集合；拒绝不启动写盘任务。真实安装/修复流程需另做测试。 |
 | dyn-hello 与 Linux/POSIX 外部软件 | 外部 ELF、依赖、数据 | 外部二进制不链接原生 SDK，不能保证自行弹原生申请框；沿用父进程已获权限并由 VFS 检查，拒绝返回系统调用错误。此项不宣称完成所有第三方包的运行兼容验证。 |

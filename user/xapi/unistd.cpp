@@ -38,15 +38,8 @@ extern "C" int execve(const char *filename, char *const argv[], char *const envp
 {
     bool terminal = filename && !strcmp(filename, "/apps/system/shell/shell.elf") && argv && argv[0] &&
                     !strcmp(argv[0], "-xj380sys-terminal-app-mode");
-    // The kernel can load a selected system image without granting SR to its
-    // caller. Try that operation before requesting ordinary file-read consent.
-    uint64_t result = enter_syscall(SYS_EXECVE, (uint64_t)filename, (uint64_t)argv, (uint64_t)envp, 0, 0, 0);
-    if ((int64_t)result == -EACCES && !terminal)
-    {
-        if (xj380_auto_file_access(filename, XFA_READ) < 0) return -1;
-        result = enter_syscall(SYS_EXECVE, (uint64_t)filename, (uint64_t)argv, (uint64_t)envp, 0, 0, 0);
-    }
-    return (int)__xposix_ret(result);
+    if (!terminal && xj380_auto_file_access(filename, XFA_READ) < 0) return -1;
+    return (int)__xposix_ret(enter_syscall(SYS_EXECVE, (uint64_t)filename, (uint64_t)argv, (uint64_t)envp, 0, 0, 0));
 }
 
 extern "C" int chdir(const char *path)

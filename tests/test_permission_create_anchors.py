@@ -32,7 +32,7 @@ class PermissionCreateAnchorTests(unittest.TestCase):
         harness = harness.replace("Node *linkto = nullptr; };",
                                   "Node *linkto = nullptr; const char *name = nullptr; uint64_t ime_protection = 0; "
                                   "bool is_mount = false, readonly = false, native = true; Node *root = nullptr; "
-                                  "unsigned references = 1, fsid = 1; uint64_t dev = 0, inode = 0; "
+                                  "unsigned references = 1, fsid = 1; uint64_t dev = 0; "
                                   "void *child = nullptr, *handle = nullptr; const char *linkname = nullptr; };")
         stub = function(harness, "static bool ime_vfs_requirements(")
         harness = harness.replace(stub,
@@ -87,10 +87,6 @@ static const uint64_t PRIVATE_NODE = 1ULL << 60, READ_ONLY_NODE = 1ULL << 61, AN
             authorization = ["bool vfs_check_access(", "int vfs_last_error(",
                              "static bool check_child_creation(", "bool vfs_check_child_creation("]
             (work / "permission_anchor_vfs.inc").write_text(
-                "[[maybe_unused]] static vfs_node_t wsod_pinned_file;\n"
-                "[[maybe_unused]] static tcb_t wsod_preparer;\n"
-                "[[maybe_unused]] static bool wsod_sealed;\n"
-                "[[maybe_unused]] static size_t wsod_preparer_tid;\n" +
                 "\n".join(function(vfs, marker) for marker in authorization))
             native = (ROOT / "OpenXJ380/driver/fs/ext4/ext4.cpp").read_text()
             begin = native.index("static int rename_node(")

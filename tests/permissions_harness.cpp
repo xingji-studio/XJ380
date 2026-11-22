@@ -50,7 +50,6 @@ struct thread_control_block
     unsigned permission_dialog_launch_depth = 0;
     Node *permission_dialog_reader = nullptr;
     bool permission_terminal_launch = false;
-    Node *permission_executable_reader = nullptr;
 };
 using tcb_t = thread_control_block *;
 struct Node { Node *parent; int type; const char *path; Node *linkto = nullptr; };
@@ -266,139 +265,6 @@ static PermissionPrompt await_prompt()
     return p;
 }
 
-static void test_system_application_defaults_and_paths()
-{
-    process_control_block app, child;
-    thread_control_block task{&app};
-    active_task = &task;
-    permissions_set_backend(false);
-    login_user = {};
-    strcpy(login_user.name, "tester");
-    login_user.user_type = XUT_Visitor;
-    session_ready = true;
-
-    permissions_process_init(&app, nullptr, XPCS_VISITOR);
-    permissions_process_exec(&app, "/apps/system/calendar");
-    assert(app.permission_user.user_type == XUT_Custom && permissions_current_mask() == 104);
-    assert(permissions_launch_matches(&app, nullptr, XPCS_VISITOR));
-    assert(mask_of(&login_user) == 96); // Placement never changes the account's ceiling.
-    assert(permissions_request(XPERM_NV) == 0 && !permissions_modal_active());
-    assert(permissions_request(XPERM_CS) == XPERM_CS);
-    permissions_process_init(&child, &app, XPCS_INHERIT);
-    assert(mask_of(&child.permission_user) == 104);
-    permissions_process_exec(&child, "/apps/ordinary");
-    assert(mask_of(&child.permission_user) == 104); // Existing fork/exec grants survive.
-    permissions_process_init(&child, &app, XPCS_VISITOR);
-    permissions_process_exec(&child, "/apps/ordinary");
-    assert(child.permission_user.user_type == XUT_Visitor && mask_of(&child.permission_user) == 96);
-    assert(permissions_lift(XUT_Visitor) == 0 && permissions_current_mask() == 96);
-    permissions_process_exec(&app); // Invalidating consent alone must not undo a downgrade.
-    assert(permissions_current_mask() == 96);
-    permissions_process_exec(&app, "/APPS/SYSTEM/calendar");
-    assert(permissions_current_mask() == 104);
-    for (const char *directory : {"/apps/system-extra", "/apps/builtin/calendar", "/tmp", "/"})
-    {
-        permissions_process_init(&child, nullptr, XPCS_VISITOR);
-        permissions_process_exec(&child, directory);
-        assert(mask_of(&child.permission_user) == 96);
-    }
-    custom(app.permission_user, XPERM_CS | XPERM_SR);
-    permissions_process_exec(&app, "/apps/system/helper");
-    assert(permissions_current_mask() == (XPERM_CS | XPERM_SR | XPERM_NV));
-    app.permission_user.user_type = XUT_Admin;
-    permissions_process_exec(&app, "/apps/system/helper");
-    assert(permissions_current_type() == XUT_Admin && permissions_current_mask() == 124);
-
-    Node root{nullptr, file_dir, "/"};
-    Node own{&root, file_dir, "/apps/system/calendar"};
-    Node image{&own, 0, "/apps/system/calendar/calendar.elf"};
-    Node peer{&root, 0, "/apps/system/shell/shell.elf"};
-    Node ordinary{&root, 0, "/ordinary.txt"};
-    rootdir = &root;
-    strcpy(app.permission_directory, own.path);
-    for (unsigned mask = 0; mask <= XPERM_ALL; ++mask)
-    {
-        custom(app.permission_user, mask);
-        for (Node *node : {&own, &image})
-        {
-            assert(permissions_file_access(node, nullptr, IME_FILE_READ) == bool(mask & XPERM_R));
-            assert(permissions_file_access(node, nullptr, IME_FILE_LIST) == bool(mask & XPERM_R));
-            assert(permissions_file_access(node, nullptr, IME_FILE_WRITE) == bool(mask & XPERM_W));
-            assert(permissions_file_access(node, nullptr, IME_FILE_REMOVE) == bool(mask & XPERM_W));
-        }
-        assert(permissions_file_access(&peer, nullptr, IME_FILE_READ) == bool(mask & XPERM_SR));
-        assert(permissions_file_access(&peer, nullptr, IME_FILE_WRITE) == bool(mask & XPERM_SW));
-        assert(permissions_file_access(&ordinary, nullptr, IME_FILE_READ_WRITE) == bool(mask & XPERM_NV));
-        for (const char *application : {own.path, "/"})
-        {
-            strcpy(app.permission_directory, application);
-            assert(permissions_file_access(&root, nullptr, IME_FILE_LIST) == bool(mask & XPERM_SV));
-            assert(permissions_file_access(&root, nullptr, IME_FILE_READ) == bool(mask & XPERM_SV));
-            assert(permissions_file_access(&root, nullptr, IME_FILE_WRITE) == bool(mask & XPERM_SW));
-        }
-        strcpy(app.permission_directory, own.path);
-    }
-    custom(app.permission_user, XPERM_R | XPERM_W | XPERM_NV);
-    assert(!permissions_file_link(&image, peer.path)); // Own/system transfer categories match access order.
-    assert(permissions_file_move(&image, "/tmp/exported.elf"));
-    assert(!permissions_file_move(&peer, "/tmp/exported-peer.elf"));
-    assert(permissions_file_access(nullptr, "/apps/system-extra/ordinary.txt", IME_FILE_READ_WRITE));
-    assert(!permissions_file_access(nullptr, "/apps/system/calendar/../../system/shell/shell.elf", IME_FILE_READ));
-    assert(!permissions_file_access(nullptr, "/apps/system/calendar/../../..", IME_FILE_LIST));
-
-    query_nodes[0] = &root;
-    assert(permissions_query_file_access("/new-root-child.txt", XFA_WRITE | XFA_CREATE) == 0);
-    assert(permissions_query_file_access("/new-directory/child.txt", XFA_WRITE | XFA_CREATE) == 0);
-    assert(permissions_query_file_access("/", XFA_LIST) == XPERM_SV);
-    assert(permissions_query_file_access("/", XFA_WRITE) == XPERM_SW);
-    alias_parent = &own;
-    assert(permissions_file_access(nullptr, "/alias/new.txt", IME_FILE_WRITE));
-    alias_parent = &root;
-    assert(!permissions_file_access(nullptr, "/alias/..", IME_FILE_LIST));
-    alias_parent = nullptr;
-
-    custom(app.permission_user, 0);
-    assert(!permissions_file_access(&peer, nullptr, IME_FILE_READ));
-    {
-        PermissionExecutableReadScope selected(&peer);
-        assert(permissions_file_access(&peer, nullptr, IME_FILE_READ));
-        assert(!permissions_file_access(&peer, nullptr, IME_FILE_STAT));
-        assert(!permissions_file_access(&peer, nullptr, IME_FILE_WRITE));
-        assert(!permissions_file_access(&image, nullptr, IME_FILE_READ));
-        assert(!permissions_file_access(&ordinary, nullptr, IME_FILE_READ));
-        {
-            PermissionExecutableReadScope unrelated(&ordinary);
-            assert(!permissions_file_access(&ordinary, nullptr, IME_FILE_READ));
-            assert(!permissions_file_access(&peer, nullptr, IME_FILE_READ));
-        }
-        assert(permissions_file_access(&peer, nullptr, IME_FILE_READ));
-    }
-    assert(!task.permission_executable_reader && !permissions_file_access(&peer, nullptr, IME_FILE_READ));
-    {
-        PermissionExecutableReadScope directory(&own);
-        assert(!permissions_file_access(&own, nullptr, IME_FILE_READ));
-    }
-    Node protected_data{&root, 0, "/system/config/private.dat"};
-    peer.linkto = &protected_data;
-    {
-        PermissionExecutableReadScope linked(&peer);
-        assert(!permissions_file_access(&peer, nullptr, IME_FILE_READ));
-    }
-
-    // The picker participates in the system-app default, but its caller does not.
-    permissions_process_init(&app, nullptr, XPCS_VISITOR);
-    permissions_process_exec(&app, "/apps/system/filedlg");
-    app.permission_file_dialog = true;
-    assert(permissions_current_mask() == 104);
-    assert(permissions_file_access(&ordinary, nullptr, IME_FILE_READ_WRITE));
-    assert(permissions_file_access(&root, nullptr, IME_FILE_LIST));
-    assert(!permissions_file_access(&protected_data, nullptr, IME_FILE_READ));
-    permissions_process_init(&child, &app, XPCS_VISITOR);
-    assert(mask_of(&child.permission_user) == 96 && !child.permission_file_dialog);
-    memset(query_nodes, 0, sizeof(query_nodes));
-    rootdir = nullptr;
-}
-
 static void tests()
 {
     assert(user_type_permission_mask(XUT_Root) == 127);
@@ -581,8 +447,7 @@ static void tests()
     assert(!allowed(&config_root, nullptr, IME_FILE_REMOVE, XPERM_ALL));
     assert(!allowed(&network_root, nullptr, IME_FILE_REMOVE, XPERM_ALL));
     assert(allowed(&config_root, nullptr, IME_FILE_WRITE, XPERM_NV));
-    assert(!allowed(&root, nullptr, IME_FILE_WRITE, XPERM_NV));
-    assert(allowed(&root, nullptr, IME_FILE_WRITE, XPERM_SW));
+    assert(allowed(&root, nullptr, IME_FILE_WRITE, XPERM_NV));
     assert(allowed(nullptr, "/systematic/data", IME_FILE_READ, XPERM_NV));
     assert(!allowed(nullptr, "/SYSTEM/MOD/a.sys", IME_FILE_WRITE, XPERM_NV));
     Node home{&root, file_dir, "/users/tester"}; task.cwd = &home;
@@ -763,7 +628,6 @@ static void test_path_preflights()
 int main()
 {
     test_launch_credentials_and_picker();
-    test_system_application_defaults_and_paths();
     tests();
     test_path_preflights();
     process_control_block account_process;

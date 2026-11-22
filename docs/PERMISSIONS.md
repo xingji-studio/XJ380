@@ -31,16 +31,6 @@ int xapiRequestPermissions(UserPermisson up);
 and Visitor initially has R/W. Visitor's NV entry is optional and starts disabled.
 Custom reads the process-owned `UserInfo.user_prms`.
 
-Resolved applications below `/apps/system` additionally receive NV when a new
-image is installed, including ordinary, inherited and exec launches. An ordinary
-system application therefore starts as Custom with R/W/NV (`104`, `1101000`),
-without a consent dialog, even for a Visitor account. Existing permissions are
-preserved; a named type that already includes NV is unchanged. Applications
-outside that directory retain the ordinary Visitor baseline (`96`). This is an
-application-placement exception, not a change to the account's grant ceiling.
-Explicitly lowering to Visitor still removes NV until another system image is
-installed. Custom uses the existing account-derived Linux UID/GID mapping.
-
 `LiftPermissions` changes to a lower/equal named grade immediately. For Custom,
 a target set contained in the existing set also changes immediately. A named
 grade above a named login account's grade fails without a dialog. Other
@@ -98,16 +88,14 @@ to Admin.
 spawn. It creates a child with the caller's exact user and permission snapshot
 and copies its environment, returning a PID or negative errno. It does not clone
 the parent's address space or descriptor table. Like fork/exec, it can preserve
-previously approved rights. A resolved system application additionally receives
-its default NV. Actual fork/vfork copy the existing permissions; exec preserves
-them and adds NV when installing a system application image.
+previously approved rights but cannot grant new ones. Actual fork/vfork/execve
+retain their existing inheritance behavior.
 
 The native console runtime execs the fixed shell in terminal-host mode. Only
 that mode receives a read-only image-loading scope for
 `/apps/system/shell/shell.elf`; the scope ends before exec publishes the image
-and enters user mode. The forked console application keeps its inherited set;
-the shell host additionally receives the system application's default NV.
-Visitor console applications therefore start without requiring a consent dialog.
+and enters user mode. The console host and application keep the inherited user
+and permission set, so Visitor console applications start without requiring NV.
 Normal VFS reads of the shell image still require the caller's own permissions.
 The shell's NUT command uses ordinary Visitor launch, like its other external
 functional commands.
@@ -117,8 +105,8 @@ Desktop, Dock, launcher, file manager and the run window use the shared
 control center, launcher, run window, file manager, task manager, network settings
 and Pinyin settings components use inherited spawn. Calendar, terminal, About,
 screenshot, archive, editor, viewer, calculator and other functional applications
-use ordinary Visitor launch, with default NV added for `/apps/system` images.
-This list selects a launch route; the directory policy supplies NV. Control-center
+use ordinary Visitor launch even when installed below `/apps/system`. This list
+selects a launch route; it does not elevate a Visitor caller. Control-center
 instance reuse requires the same owner, named type and effective permission set,
 so an ordinary launch cannot reuse a more privileged instance. Kernel shortcuts
 still follow the kernel launch rule above.
@@ -143,18 +131,9 @@ ordered; permissions for one category do not substitute for another:
 | Shared resource prefix `/system/resources` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/etc` and its descendants | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | Linux runtime directories `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
-| Root `/` exactly, even when it is the executable's directory | SV | directory reads use SV | SW |
+| `/system`, `/EFI`, and their descendants, except the resource prefix above | SV | SR | SW |
 | The executable's own directory and descendants | R | R | W |
-| `/system`, `/EFI`, `/apps/system`, and their descendants, except earlier categories | SV | SR | SW |
 | Every other path, including `/config` and user data | NV | NV | NV |
-
-Root protection does not propagate to its children: `/ordinary.txt`, `/tmp` and
-`/apps/builtin` remain ordinary paths unless another category applies. Creating
-a child directly below root checks the child's category, not SW on the root node.
-The executable directory takes priority over system-directory classification,
-so an application installed in `/apps/system/example` reads and modifies its
-own subtree with R/W. The same priority applies to moves and hard-link categories;
-account stores, IME private/read-only paths and special permissions remain mandatory.
 
 `/system/resources` is a literal, case-insensitive prefix exception: all paths
 starting with it, even `/system/resources-extra`, allow reading, directory
@@ -236,24 +215,13 @@ and stat, not selected-file content reads, writes, mount operations or raw disk
 I/O. Its shared rendering resources use the same public read policy as every
 application. Ordinary execution of the picker ELF receives no browsing capability.
 Fork and exec clear the capability; the selected path never grants access to the caller.
-As an application installed in `/apps/system`, the picker also starts with ordinary
-NV. That separate permission permits ordinary external data I/O, but does not
-authorize protected system files, raw disks or album data. It is not inherited
-by the caller. The metadata capability itself still grants no content access.
 
 The caller temporarily authorizes read-only loading of that exact resolved
 picker image. Its result travels through an anonymous pipe supplied as child
 FD 3 before its first thread runs. There is no `/tmp` result file or writable
 namespace exception. Endpoints close on cancellation, loader failure, normal
 return and caller-thread teardown. Opening or saving the selected path afterward
-continues to check the calling application's own permissions. Kernel image loading
-also has a node-specific read scope for resolved `/apps/system` executables. It
-ends before user execution and cannot authorize another node, metadata operations,
-writes or a protected hard-link target. Ordinary reads of other system applications
-still require SR; launching one does not grant SR to its caller.
-The POSIX `execve` wrapper first attempts kernel image loading and requests
-ordinary file-read consent only after EACCES, retrying at most once. Thus it
-does not request SR solely to execute another system application.
+continues to check the calling application's own permissions.
 
 ## Installed layout
 
