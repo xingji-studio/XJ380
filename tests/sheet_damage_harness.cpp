@@ -789,7 +789,11 @@ static void test_opaque_cover_and_pending_spans()
         refresh_part_sheet(&manager, 0, 0, width, height);
         flush_sheet_damage_queue_now(&manager);
         if (fail_source)
+        {
+            for (unsigned i = 0; sheet_cpu_work_pending() && i < 1000; ++i)
+                flush_sheet_damage_queue_now(&manager);
             assert(partial_source_failures == 1 && !device.batches && !g_sheet_frame.active);
+        }
         else
         {
             for (unsigned i = 0; i < 20; ++i) advance();
@@ -890,6 +894,9 @@ static void test_pending_gpu_frame_retains_capture_and_publication()
     refresh_part_sheet(&manager, 80, 48, 88, 56);
     flush_sheet_damage_queue_now(&manager);
     assert(g_sheet_frame.active && g_sheet_compose.active && presented.empty());
+    // A CPU recording budget can expire before any GPU work is submitted.
+    // The outer worker must service input, then resume without an idle sleep.
+    assert(sheet_cpu_work_pending() && !device.batches);
     assert(!copy_screen_snapshot(&manager, capture.data(), capture.size()));
 
     // Input/application work may publish newer damage while the private old

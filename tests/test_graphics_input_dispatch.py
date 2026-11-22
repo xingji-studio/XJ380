@@ -69,6 +69,8 @@ static uint8_t buttons[2];
 static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
 static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
+static bool cpu_recording_pending;
+static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
 static bool interrupts_enabled = true;
 static void graphics_gpu_service()
 {
@@ -291,6 +293,10 @@ int main()
     assert(!graphics_dispatch_input());
     graphics_worker_poll_wait(false);
     assert(sleeps == 2);
+    cpu_recording_pending = true;
+    graphics_worker_poll_wait(false);
+    assert(yields == 3 && sleeps == 2 && !lifetime_depth);
+    cpu_recording_pending = false;
     std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
 }
 ''')

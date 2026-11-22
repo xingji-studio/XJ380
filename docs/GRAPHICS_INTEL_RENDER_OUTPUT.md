@@ -309,3 +309,37 @@ fixture. Delayed completion tests cover near-full command arrays, negative
 clipping, BGRA, non-legacy alpha, borrowed-buffer mutation and readback failure.
 These checks prove dispatch/ownership/pixel behavior; they do not measure
 physical 6300U performance.
+
+
+## Ordered Gen9 engine groups (USB update v12)
+
+The frontend retains opaque-interior copies and exact alpha borders, but groups
+commands only at device-capability boundaries. A render-capable Skylake adapter
+accepts their immutable array under one core fence. It prebuilds every BCS/RCS
+stream, reserves alias scratch for the entire array, and allocates disjoint RCS
+state pages before publishing the first group. Later groups are submitted only
+after the preceding engine's fence is acknowledged; no intermediate native
+surface is read back or uploaded by the core. This uses existing ABI 3 and the
+existing USB kernel exports.
+
+Private physical tickets use their own monotonic sequence in generation ~85;
+the outer ticket names the complete array. Wrong tickets cannot advance work.
+Repeated polls do not resubmit an accepted prefix, and completion becomes
+observable only after the final physical group. Quiesce cancels unpublished
+groups and may retire native memory only after the existing two-engine stop
+proof. An error or timeout does not make in-flight DMA reclaimable.
+
+The original BCS and RCS acceptance remains unchanged. A separate small mixed
+pixel test checks repeated transitions and aliases in both byte orders. A
+pre-publication preparation rejection or an acknowledged pixel mismatch only
+disables mixed grouping, preserving the verified single-engine RCS path; faults
+or unacknowledged work still require stop/quarantine. The native command model
+also tests this distinction under resource and pixel rejection.
+
+The sheet recorder checks a 2 ms CPU-work budget after accepting a visible span.
+It retains its private capture, accepted commands and exact occlusion cursor,
+returns to input, and resumes without the idle polling sleep. No wait/yield or
+allocation is added to a sheet metadata spin-lock section. This bounds recording
+between spans, not snapshot/individual-copy execution or physical input latency.
+Full frame timing and the v10 independent cursor plane remain enabled. QEMU
+software desktop checks cannot establish performance on Intel silicon.

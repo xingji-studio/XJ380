@@ -5,33 +5,62 @@
 #include <graphics/frame_timing.h>
 
 namespace gpu {
-// Gen9 adapter: pure fill/direct-copy batches use BCS. Alpha, special copy and
-// format conversion batches use the logical RCS context, with GPU snapshots of
-// aliased sources. Render capabilities are published only after device readback
-// matches the production CPU backend for all exact pixel modes.
+// Gen9 adapter: fill/direct-copy groups use BCS; alpha and conversion use RCS.
+// Verified mixed groups share one core fence and remain native across engine
+// transitions. Aliased sources use ordered GPU snapshots. Render and mixed
+// capabilities are admitted independently by exact device pixel readback.
 class SkylakeBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
     G2DStatus install();
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus install_display();
-    bool cursor_available() const { return device_.cursor_available(); }
+    bool      cursor_available() const
+    {
+        return device_.cursor_available();
+    }
     G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
-    { return device_.update_cursor(rgba, width, height, x, y, visible); }
-    G2DStatus stop_cursor() { return device_.stop_cursor(); }
-    bool      firmware_output_preserved() const
+    {
+        return device_.update_cursor(rgba, width, height, x, y, visible);
+    }
+    G2DStatus stop_cursor()
+    {
+        return device_.stop_cursor();
+    }
+    bool firmware_output_preserved() const
     {
         return device_.firmware_output_preserved();
     }
     G2DStatus stop();
-    bool take_trace(IntelBatchTime &sample) { return trace_records_.pop(sample); }
-    uint64_t dropped_traces() { return trace_records_.take_dropped(); }
+    bool      take_trace(IntelBatchTime &sample)
+    {
+        return trace_records_.pop(sample);
+    }
+    uint64_t dropped_traces()
+    {
+        return trace_records_.take_dropped();
+    }
 
   private:
-    SkylakeGpu       device_;
-    IntelSurface    *scratch_[2]{};
-    IntelSurface    *render_test_[2]{};
-    G2DDriverFence   pending_{};
+    SkylakeGpu     device_;
+    IntelSurface  *scratch_[2]{};
+    IntelSurface  *render_test_[2]{};
+    G2DDriverFence pending_{};
+    // One core fence may contain ordered BCS/RCS groups. All words and RCS
+    // state are prepared before the first publication; CPU checkpoints belong
+    // to the whole frame, never to an engine transition.
+    struct PreparedGroup
+    {
+        uint32_t *words;
+        uint32_t  count, operations;
+        bool      render;
+    };
+    PreparedGroup    groups_[G2D_MAX_COMMANDS]{};
+    G2DDriverFence   group_ticket_{}, completed_{};
+    uint64_t         group_sequence_{};
+    uint32_t         group_count_{}, group_next_{};
+    G2DStatus        group_error_{G2D_OK};
+    bool             mixed_checked_{};
     bool             checked_{};
     bool             render_checked_{};
     bool             trace_pending_{};
@@ -44,8 +73,14 @@ class SkylakeBackend {
     G2DStatus        render_self_test(bool &pixel_mismatch, uint64_t generation = ~uint64_t(81));
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
-    G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);
-    G2DStatus        encode_compute(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence, PreparedGroup        * = nullptr);
+    G2DStatus        encode_compute(const G2DDriverOperation *, uint32_t, G2DDriverFence, PreparedGroup        * = nullptr,
+                                    const IntelComputeStorage        * = nullptr);
+    G2DStatus        encode_mixed(const G2DDriverOperation *, uint32_t, G2DDriverFence);
+    G2DStatus        submit_group();
+    G2DStatus        poll_device(G2DDriverFence);
+    G2DStatus        mixed_self_test(bool &pixel_mismatch);
+    void             clear_groups();
     static G2DStatus query(void *, const G2DCommand *);
     static G2DStatus create(void *, const G2DSurfaceDesc *, void **);
     static void      release(void *, void *);

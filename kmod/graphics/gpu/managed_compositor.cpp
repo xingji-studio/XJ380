@@ -130,9 +130,11 @@ G2DStatus ManagedCompositor::flush()
                                                : command.type == G2D_OP_BLIT ? G2D_CAP_BLIT
                                                                              : G2D_CAP_COMPOSITE;
         if (!(capabilities & capability)) return 0U;
-        // A mixed Gen9 batch otherwise sends all opaque copies/fills through
-        // RCS. Keep adjacent direct operations together for the BCS adapter.
-        return native_copy_groups_ && (command.type == G2D_OP_COMPOSITE || command.mode) ? 2U : 1U;
+        // Engine switches stay inside the native driver. A core submission
+        // boundary checkpoints CPU pixels, which must happen only after the
+        // complete device-capable frame. CPU capability boundaries still need
+        // that checkpoint so software alpha sees preceding GPU writes.
+        return 1U;
     };
     const uint32_t total = count_;
     for (uint32_t first = 0; first < total;)
@@ -155,10 +157,18 @@ G2DStatus ManagedCompositor::flush()
             pending_performance_ = fence_performance;
             if (native_copy_groups_)
             {
-                if (native_type(commands_[first]) == 1)
-                    ++stats_.copy_groups;
-                else if (native_type(commands_[first]) == 2)
-                    ++stats_.blend_groups;
+                unsigned previous = 0;
+                for (uint32_t i = first; i < end; ++i)
+                {
+                    const unsigned type = !native_type(commands_[i]) ? 0
+                                          : commands_[i].type == G2D_OP_COMPOSITE || commands_[i].mode ? 2 : 1;
+                    if (type != previous)
+                    {
+                        if (type == 1) ++stats_.copy_groups;
+                        else if (type == 2) ++stats_.blend_groups;
+                    }
+                    previous = type;
+                }
             }
         }
         if (status != G2D_OK) return status;

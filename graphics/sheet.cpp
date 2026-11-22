@@ -1078,9 +1078,14 @@ struct SheetComposeContinuation
     gpu::OcclusionGrid::Cursor layer_cursor;
     int               peek_x, peek_y;
     SheetComposePhase phase;
-    bool              active, managed, asynchronous, need_peek;
+    bool              active, managed, asynchronous, need_peek, cpu_pending;
 };
 static SheetComposeContinuation g_sheet_compose;
+
+bool sheet_cpu_work_pending()
+{
+    return g_sheet_compose.active && g_sheet_compose.cpu_pending;
+}
 
 static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect)
 {
@@ -1198,6 +1203,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     }
     uint8_t   *temp_peek_sign  = sht->foxland.peek_sign;
     const bool foxland_enabled = sht->foxland.enabled && temp_peek_sign && sht->foxland.fl_peek_buffer;
+    g_sheet_compose.cpu_pending = false;
+    const uint64_t record_started = nanoTime();
     auto       advance         = [&]() -> G2DStatus {
         G2DStatus status;
         if (g_sheet_compose.phase == SheetComposePhase::Begin)
@@ -1259,6 +1266,15 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                     if (status != G2D_OK) return status;
                     g_sheet_compose.layer_cursor = next;
                     if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
+                    if (g_sheet_compose.asynchronous && nanoTime() - record_started >= 2000000ULL)
+                    {
+                        // Recording/uploads can be CPU work even before the
+                        // first fence exists. Retain the accepted prefix and
+                        // exact occlusion cursor, then service ordered input.
+                        // The worker resumes without an idle polling sleep.
+                        g_sheet_compose.cpu_pending = true;
+                        return G2D_PENDING;
+                    }
                 }
                 g_sheet_compose.layer_cursor = {};
                 if (!foxland_enabled) continue;
