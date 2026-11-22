@@ -303,7 +303,7 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     // guards and the compositor gate have returned before this poll interval.
     graphics_gpu_service();
     graphics_perf_service();
-    if (input_batch_full) scheduler_yield();
+    if (input_batch_full || sheet_cpu_work_pending()) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 
