@@ -240,7 +240,7 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     const bool copy_valid        = state.accelerated_copy_valid;
     state.accelerated_copy_valid = false;
     G2DRect area{0, 0, input.desc.width, input.desc.height};
-    if (state.pci.vendor == 0x15ad)
+    if (state.pci.vendor == 0x15ad || state.pci.vendor == 0x8086)
     {
         // Keep the CPU authority complete, including pixels outside this update.
         // A failed copy/publication/queue admission forces the next copy full,
@@ -287,8 +287,15 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     result                         = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
     if (result != G2D_OK)
     {
-        graphics_perf_end(GFXPERF_PRESENT_FENCE, pending_performance, 0, false);
-        __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+        // BUSY rejected admission without running a display callback. Retry a
+        // complete authority copy; only actual submission errors are failures.
+        if (result == G2D_BUSY)
+            graphics_perf_cancel(GFXPERF_PRESENT_FENCE, pending_performance);
+        else
+        {
+            graphics_perf_end(GFXPERF_PRESENT_FENCE, pending_performance, 0, false);
+            __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+        }
         return result;
     }
     state.pending_performance    = pending_performance;

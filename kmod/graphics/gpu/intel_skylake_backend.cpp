@@ -120,7 +120,7 @@ G2DStatus SkylakeBackend::install()
         sizeof(G2DDriverOps3),
         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
         batch,
-        nullptr
+        upload_region
     };
     return g2d_register_driver3(&desc, &ops, this);
 }
@@ -159,11 +159,16 @@ G2DStatus SkylakeBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, nullptr};
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
     return g2d_register_display(this, &ops);
 }
 
 G2DStatus SkylakeBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
+{
+    return present_damage(context, object, desc, nullptr);
+}
+
+G2DStatus SkylakeBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc, const G2DRect *damage)
 {
     auto &self    = *static_cast<SkylakeBackend *>(context);
     auto *surface = static_cast<IntelSurface *>(object);
@@ -173,7 +178,7 @@ G2DStatus SkylakeBackend::present(void *context, void *object, const G2DSurfaceD
         desc->stride_bytes != surface->desc.stride_bytes)
         return G2D_INVALID;
     if (self.pending_.sequence) return G2D_BUSY;
-    return self.device_.present(surface);
+    return self.device_.present(surface, damage);
 }
 
 G2DStatus SkylakeBackend::create(void *context, const G2DSurfaceDesc *desc, void **object)
@@ -200,6 +205,13 @@ G2DStatus SkylakeBackend::upload(void *context, void *object, const G2DSurfaceVi
 {
     return view ? static_cast<SkylakeBackend *>(context)->device_.upload(static_cast<IntelSurface *>(object), *view)
                 : G2D_INVALID;
+}
+
+G2DStatus SkylakeBackend::upload_region(void *context, void *object, const G2DSurfaceView *view, const G2DRect *rect)
+{
+    return view && rect ? static_cast<SkylakeBackend *>(context)->device_.upload_region(
+                              static_cast<IntelSurface *>(object), *view, *rect)
+                        : G2D_INVALID;
 }
 
 G2DStatus SkylakeBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)

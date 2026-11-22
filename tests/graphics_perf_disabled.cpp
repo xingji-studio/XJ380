@@ -8,4 +8,5 @@ GraphicsPerfStamp graphics_perf_begin(GraphicsPerfStage)
 }
 
 void graphics_perf_end(GraphicsPerfStage, GraphicsPerfStamp, uint64_t, bool) {}
+void graphics_perf_cancel(GraphicsPerfStage, GraphicsPerfStamp) {}
 void graphics_perf_commands(GraphicsPerfStamp, uint64_t, uint64_t) {}
