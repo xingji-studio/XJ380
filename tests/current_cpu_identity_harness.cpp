@@ -27,6 +27,8 @@ static void asm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *
     *eax = value.eax; *ebx = value.ebx; *ecx = value.ecx; *edx = value.edx;
 }
 static uint64_t lapic_id() { ++hardware_reads; return hardware_id; }
+// The AUX fixture covers the production fast path; retain legacy-path coverage here.
+static PROCESSOR_INFO *current_cpu_from_aux() { return nullptr; }
 
 #include "current_cpu.inc"
 
