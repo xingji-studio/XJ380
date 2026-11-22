@@ -6,7 +6,8 @@ namespace gpu {
 // Gen9 GT2 (8086:1916) state builder. This is not an engine owner. The caller
 // must own an idle RCS and pin the private GGTT state/surface allocations through
 // completion. PPGTT and the Resource Streamer are disabled. MOCS table index 1
-// must be configured UC in both GAM and L3; L3 must have a valid URB allocation.
+// is UC for state/instructions; index 2 qualifies pixel-data cacheability in
+// GAM and L3. L3 must have a valid URB allocation. Pipeline flushes must include coherent lines.
 // The 24-EU GT2 maximum is 168 hardware threads, including power-gated EUs.
 //
 // Each dispatch owns an immutable 4 KiB page. Up to sixteen consecutive pages

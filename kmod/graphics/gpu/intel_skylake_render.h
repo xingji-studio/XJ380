@@ -20,6 +20,7 @@ class SkylakeRenderQueue {
     G2DStatus poll(G2DDriverFence ticket);
     G2DStatus wait(G2DDriverFence ticket);
     G2DStatus stop();
+    G2DStatus set_data_cache(bool enabled);
     bool      healthy() const
     {
         return started_ && !fault_;
@@ -30,9 +31,10 @@ class SkylakeRenderQueue {
     uint32_t          *ring_{}, *context_{};
     volatile uint64_t *status_{};
     uint64_t           ring_address_{}, context_address_{}, status_address_{}, sequence_{}, submitted_at_{};
-    uint32_t           bytes_{}, tail_{}, csb_read_{5}, sqc_{}, mocs_pair_{};
+    uint32_t           bytes_{}, tail_{}, csb_read_{5}, sqc_{}, mocs_pair_{}, mocs_pair2_{};
     G2DDriverFence     pending_{}, completed_{}, last_ticket_{};
     bool               started_{}, fault_{}, csb_seen_{}, context_complete_{};
+    bool               data_cache_{true};
     uint32_t           read(uint32_t offset) const;
     void               write(uint32_t offset, uint32_t value) const;
     G2DStatus          lose(G2DStatus status);

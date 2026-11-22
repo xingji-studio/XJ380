@@ -346,6 +346,11 @@ G2DStatus SkylakeGpu::submit(const uint32_t *words, uint32_t count, G2DDriverFen
     return result;
 }
 
+G2DStatus SkylakeGpu::set_data_cache(bool enabled)
+{
+    return render_.set_data_cache(enabled);
+}
+
 G2DStatus SkylakeGpu::enable_render()
 {
     if (!healthy()) return G2D_DEVICE_LOST;

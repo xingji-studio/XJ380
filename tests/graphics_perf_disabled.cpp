@@ -1,5 +1,5 @@
-// Rendering harnesses run with diagnostics disabled. The statistics and device
-// themselves are exercised with production sources in test_graphics_perf.py.
+// Rendering harnesses normally disable statistics. A native transport test
+// opts in only to check the backend's bounded submit/poll timing records.
 #include <graphics/perf.h>
 
 GraphicsPerfStamp graphics_perf_begin(GraphicsPerfStage)
@@ -10,3 +10,5 @@ GraphicsPerfStamp graphics_perf_begin(GraphicsPerfStage)
 void graphics_perf_end(GraphicsPerfStage, GraphicsPerfStamp, uint64_t, bool) {}
 void graphics_perf_cancel(GraphicsPerfStage, GraphicsPerfStamp) {}
 void graphics_perf_commands(GraphicsPerfStamp, uint64_t, uint64_t) {}
+bool graphics_perf_test_enabled{};
+bool graphics_perf_enabled() { return graphics_perf_test_enabled; }

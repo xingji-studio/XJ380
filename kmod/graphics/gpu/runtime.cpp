@@ -47,6 +47,59 @@ struct DisplayState
 // Every callback, native handle, mirror and Surface is boot-lived. Neither an
 // application exit nor an observation timeout may reclaim accepted GPU work.
 DisplayState state;
+gpu::FrameTimingTracker frame_timing;
+
+void log_frame_complete(uint64_t now, G2DStatus status, bool gpu_completion)
+{
+    gpu::FrameTime sample{};
+    if (!frame_timing.complete(now, status == G2D_OK, sample)) return;
+    sample.status = sample.failed && status == G2D_OK ? int(G2D_CANCELLED) : int(status);
+    sample.gpu_completion = gpu_completion;
+    // Printing changes the visible debug overlay. Keep completion records in
+    // memory until sampling has stopped and large-frame activity is idle.
+    static uint64_t large_samples;
+    if (sample.full || !(large_samples++ & 3U)) frame_timing.record(sample);
+}
+
+void report_frame_timing()
+{
+    static uint64_t last_report;
+    const uint64_t now = gpu_now_ns();
+    if (last_report && now >= last_report && now - last_report < 100000000ULL) return;
+    last_report = now;
+    const auto us = [](uint64_t first, uint64_t last) {
+        return (unsigned long long)(gpu::FrameTimingTracker::elapsed(first, last) / 1000);
+    };
+    const uint64_t dropped = frame_timing.take_dropped();
+    if (dropped) write_serial_fmt("FRAME_TIME_DROPPED count=%llu\n", (unsigned long long)dropped);
+    gpu::FrameTime sample{};
+    for (unsigned i = 0; i < 2 && frame_timing.pop(sample); ++i)
+        write_serial_fmt("FRAME_TIME id=%llu kind=%s size=%ux%u requests=%llu full_requests=%llu coalesced=%llu "
+                         "queue_us=%llu queue_latest_us=%llu compose_publish_us=%llu ready_to_submit_us=%llu "
+                         "present_observed_us=%llu total_us=%llu full_total_us=%llu done_ns=%llu "
+                         "status=%d endpoint=%s\n",
+                         (unsigned long long)sample.id, sample.full ? "full" : "large", sample.width, sample.height,
+                         (unsigned long long)sample.request.requests, (unsigned long long)sample.request.full_requests,
+                         (unsigned long long)sample.coalesced, us(sample.request.first_ns, sample.started_ns),
+                         us(sample.request.last_ns, sample.started_ns), us(sample.started_ns, sample.ready_ns),
+                         us(sample.ready_ns, sample.submitted_ns), us(sample.submitted_ns, sample.completed_ns),
+                         us(sample.request.first_ns, sample.completed_ns),
+                         sample.full ? us(sample.request.full_requests ? sample.request.full_ns : sample.request.first_ns,
+                                           sample.completed_ns) : 0,
+                         (unsigned long long)sample.completed_ns, sample.status,
+                         sample.gpu_completion ? "gpu-fence-observed" : "cpu-copy-complete");
+    const uint64_t native_dropped = state.skylake.dropped_traces();
+    if (native_dropped) write_serial_fmt("INTEL_BATCH_DROPPED count=%llu\n", (unsigned long long)native_dropped);
+    gpu::IntelBatchTime native{};
+    for (unsigned i = 0; i < 2 && state.skylake.take_trace(native); ++i)
+        write_serial_fmt("INTEL_BATCH gen=%llu seq=%llu ops=%u words=%u accepted_ns=%llu done_ns=%llu "
+                         "prepare_us=%llu first_poll_delay_us=%llu completion_observed_us=%llu polls=%u status=%d\n",
+                         (unsigned long long)native.generation, (unsigned long long)native.sequence,
+                         native.operations, native.words, (unsigned long long)native.accepted_ns,
+                         (unsigned long long)native.done_ns, us(native.began_ns, native.accepted_ns),
+                         us(native.accepted_ns, native.first_poll_ns), us(native.accepted_ns, native.done_ns),
+                         native.polls, int(native.status));
+}
 
 struct IntelStartup
 {
@@ -284,6 +337,7 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     // The CPU authority stays complete. Optional damage callbacks can upload
     // and present this version's union; older backends retain full updates.
     const auto pending_performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
+    const uint64_t timing_submit_ns = gpu_now_ns();
     result                         = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
     if (result != G2D_OK)
     {
@@ -299,11 +353,32 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
         return result;
     }
     state.pending_performance    = pending_performance;
+    frame_timing.submit(timing_submit_ns, fbdev_present_generation());
     state.accelerated_copy_valid = true;
     __atomic_add_fetch(&state.present_stats.queued_presents, 1ULL, __ATOMIC_RELAXED);
     return G2D_OK;
 }
 } // namespace
+
+void graphics_gpu_frame_started(uint64_t now)
+{
+    if (graphics_gpu_is_worker()) frame_timing.begin(now);
+}
+
+void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
+{
+    if (!graphics_gpu_is_worker()) return;
+    const uint64_t generation = fbdev_present_generation();
+    frame_timing.ready(frame, generation);
+    if (state.output == Output::None)
+    {
+        // No redirected display service owns this frame. sheet_present_frame
+        // already copied its ready rectangles to the legacy firmware target.
+        // Keep that synchronous completion distinct from native fence polling.
+        frame_timing.submit(frame.ready_ns, generation);
+        log_frame_complete(frame.ready_ns, G2D_OK, false);
+    }
+}
 
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
@@ -491,12 +566,14 @@ void graphics_gpu_service()
 {
     if (!graphics_gpu_is_worker()) return;
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
+    if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
     if (state.output == Output::None || state.output == Output::Lost) return;
     // A pending presentation owns this version until the queue retires it.
     if (state.pending)
     {
         const G2DStatus result = g2d_fence_poll(state.pending);
         if (result == G2D_PENDING) return;
+        log_frame_complete(gpu_now_ns(), result, true);
         graphics_perf_end(GFXPERF_PRESENT_FENCE, state.pending_performance, 0, result == G2D_OK);
         state.pending_performance = {};
         g2d_fence_release(state.pending);
@@ -542,6 +619,7 @@ void graphics_gpu_service()
     }
     else
     {
+        const uint64_t cpu_present_started_ns = gpu_now_ns();
         G2DStatus result;
         FbdevDamageRect fb_damage{};
         const bool     overlay_changed = overlay_generation != state.overlay_generation;
@@ -586,6 +664,8 @@ void graphics_gpu_service()
             write_serial_fmt("gpu desktop: CPU display lost status=%d; resources retained\n", int(result));
             return;
         }
+        frame_timing.submit(cpu_present_started_ns, framebuffer_generation);
+        log_frame_complete(gpu_now_ns(), G2D_OK, false);
         ++state.frames;
         if (!state.cpu_visible)
         {

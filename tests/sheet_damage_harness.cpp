@@ -11,6 +11,7 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
 #include <graphics/occlusion.h>
+#include <graphics/frame_timing.h>
 #include "graphics_delayed_device.h"
 
 // Inspect each native batch before the next executor step retires it.
@@ -71,6 +72,13 @@ extern "C" G2DStatus __wrap_g2d_surface_create(const G2DSurfaceDesc *desc, G2DSu
 }
 
 static bool graphics_gpu_is_worker() { return graphics_worker; }
+static std::vector<gpu::FrameTime> measured_frames;
+static void graphics_gpu_frame_started(uint64_t) { assert(!spin_depth); }
+static void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
+{
+    assert(!spin_depth && frame.request.requests && frame.ready_ns >= frame.started_ns);
+    measured_frames.push_back(frame);
+}
 static bool small_compose_policy;
 static bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
@@ -737,6 +745,7 @@ static void test_opaque_cover_and_pending_spans()
         };
         fail_partial_source = fail_source;
         partial_source_failures = 0;
+        measured_frames.clear();
         refresh_part_sheet(&manager, 0, 0, width, height);
         flush_sheet_damage_queue_now(&manager);
         if (fail_source)
@@ -745,11 +754,15 @@ static void test_opaque_cover_and_pending_spans()
         {
             for (unsigned i = 0; i < 20; ++i) advance();
             assert(device.active && presented.empty() && g_sheet_frame.active);
+            assert(measured_frames.empty()); // An unfinished composition cannot be timed as a displayed frame.
             assert(queue_sleeps == sleeps_before);
             device.complete = true;
             for (unsigned i = 0; g_sheet_frame.active && i < 10000; ++i) advance();
         }
         assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending && presented.size() == 1);
+        assert(measured_frames.size() == 1 && measured_frames[0].full && !measured_frames[0].failed);
+        assert(measured_frames[0].request.full_requests == 1 && measured_frames[0].width == width &&
+               measured_frames[0].height == height);
         assert(!std::memcmp(composition.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
         assert(drawn_pixels < 3ULL * width * height * 3 / 4);
         if (!border) assert(drawn_pixels == uint64_t(width) * height && device.executed == 2);

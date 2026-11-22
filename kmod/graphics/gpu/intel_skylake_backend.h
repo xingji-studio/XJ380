@@ -2,6 +2,7 @@
 
 #include "intel_skylake_device.h"
 #include <graphics/accel2d_display.h>
+#include <graphics/frame_timing.h>
 
 namespace gpu {
 // Gen9 adapter: pure fill/direct-copy batches use BCS. Alpha, special copy and
@@ -19,6 +20,8 @@ class SkylakeBackend {
         return device_.firmware_output_preserved();
     }
     G2DStatus stop();
+    bool take_trace(IntelBatchTime &sample) { return trace_records_.pop(sample); }
+    uint64_t dropped_traces() { return trace_records_.take_dropped(); }
 
   private:
     SkylakeGpu       device_;
@@ -27,10 +30,14 @@ class SkylakeBackend {
     G2DDriverFence   pending_{};
     bool             checked_{};
     bool             render_checked_{};
+    bool             trace_pending_{};
+    uint64_t         trace_count_{}, trace_began_{}, trace_accepted_{}, trace_first_poll_{};
+    uint32_t         trace_operations_{}, trace_words_{}, trace_polls_{};
+    IntelBatchTimes  trace_records_{};
     G2DStatus        self_test(uint64_t generation = ~uint64_t(75));
     G2DStatus        disable_render();
-    G2DStatus        render_probe(bool &pixel_mismatch);
-    G2DStatus        render_self_test(bool &pixel_mismatch);
+    G2DStatus        render_probe(bool &pixel_mismatch, uint64_t generation);
+    G2DStatus        render_self_test(bool &pixel_mismatch, uint64_t generation = ~uint64_t(81));
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);

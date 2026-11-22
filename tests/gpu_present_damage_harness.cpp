@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <string>
 
 #include <fbdev.h>
 #include <graphics/accel2d_display.h>
@@ -60,6 +61,10 @@ struct TestDisplayState
         uint16_t vendor{};
     } pci;
     CpuOutput               virtio_cpu, vmware_cpu;
+    struct {
+        bool take_trace(gpu::IntelBatchTime &) { return false; }
+        uint64_t dropped_traces() { return 0; }
+    } skylake;
     void                   *cpu_scanout{};
     G2DSurface             *surface{};
     G2DFence               *pending{};
@@ -72,6 +77,8 @@ struct TestDisplayState
 };
 
 static TestDisplayState     state;
+static gpu::FrameTimingTracker frame_timing;
+static std::vector<std::string> timing_lines;
 static G2DFence             completion;
 static uint64_t             now_ns, framebuffer_version, overlay_version;
 static FbdevDamageRect      accumulated_damage;
@@ -160,8 +167,11 @@ void g2d_fence_release(G2DFence *fence)
 }
 
 template <class... Args>
-void write_serial_fmt(const char *, Args...)
+void write_serial_fmt(const char *format, Args... args)
 {
+    char line[1024];
+    std::snprintf(line, sizeof(line), format, args...);
+    if (!std::strncmp(line, "FRAME_TIME ", 11)) timing_lines.emplace_back(line);
 }
 static void begin_recovery()
 {
@@ -195,6 +205,8 @@ struct Fixture
     {
         assert(!state.surface && !completion.surface);
         state               = {};
+        frame_timing = {};
+        timing_lines.clear();
         now_ns              = 1000000000;
         framebuffer_version = overlay_version = 1;
         accumulated_damage                    = {};
@@ -600,8 +612,65 @@ static void test_firmware_pixels_and_health()
         }
 }
 
+static void test_frame_time_handoff()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    gpu::FrameTime frame{};
+    frame.request.add(now_ns - 5000000, true);
+    frame.started_ns = now_ns - 4000000;
+    frame.ready_ns = now_ns;
+    frame.width = Fixture::width;
+    frame.height = Fixture::height;
+    frame.full = true;
+    graphics_gpu_frame_ready(frame);
+    step();
+    assert(state.pending && timing_lines.empty());
+    frame.request = {};
+    frame.request.add(now_ns, false);
+    frame.started_ns = frame.ready_ns = now_ns;
+    frame.full = false;
+    fixture.publish({0, 0, Fixture::width, Fixture::height});
+    graphics_gpu_frame_ready(frame);
+    step(); // A newer frame cannot retire the pending older timing record.
+    assert(timing_lines.empty());
+    fixture.finish();
+    assert(timing_lines.empty());
+    fixture.finish();
+    assert(timing_lines.empty()); // Completion does not cause extra overlay rendering during sampling.
+    now_ns += 600000000;
+    step();
+    assert(timing_lines.size() == 2 && timing_lines[0].find("kind=full") != std::string::npos);
+    assert(timing_lines[0].find("endpoint=gpu-fence-observed") != std::string::npos);
+    assert(timing_lines.size() == 2 && timing_lines[1].find("kind=large") != std::string::npos);
+    assert(timing_lines[1].find("status=0") != std::string::npos);
+}
+
+static void test_legacy_frame_time_completion()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    state.output = Output::None;
+    gpu::FrameTime frame{};
+    frame.request.add(now_ns - 5000000, true);
+    frame.started_ns = now_ns - 4000000;
+    frame.ready_ns = now_ns;
+    frame.width = Fixture::width;
+    frame.height = Fixture::height;
+    frame.full = true;
+    graphics_gpu_frame_ready(frame);
+    assert(!state.pending && !submissions && timing_lines.empty());
+    now_ns += 600000000;
+    step();
+    assert(timing_lines.size() == 1);
+    assert(timing_lines[0].find("endpoint=cpu-copy-complete") != std::string::npos);
+    assert(timing_lines[0].find("total_us=5000 ") != std::string::npos);
+    assert(timing_lines[0].find("ready_to_submit_us=0 ") != std::string::npos);
+    assert(timing_lines[0].find("present_observed_us=0 ") != std::string::npos);
+}
+
 int main()
 {
+    test_frame_time_handoff();
+    test_legacy_frame_time_completion();
     test_pixels_and_counters(G2D_RGBA8888);
     test_pixels_and_counters(G2D_BGRA8888);
     test_pixels_and_counters(G2D_RGBA8888, 0x8086);

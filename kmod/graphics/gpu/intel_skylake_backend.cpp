@@ -1,4 +1,5 @@
 #include "intel_skylake_backend.h"
+#include <graphics/perf.h>
 
 extern void      write_serial_fmt(const char *, ...);
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -81,6 +82,27 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
         {
             bool pixel_mismatch = false;
             result          = render_self_test(pixel_mismatch);
+            if (pixel_mismatch && device_.healthy() && !pending_.sequence)
+            {
+                // A completed cache-profile pixel rejection can retry the
+                // proven UC data path. Failed probes stay owned and pinned by
+                // the device until stop(); never recycle cached pages before
+                // the next prefix has drained the old cache contents.
+                const G2DStatus changed = device_.set_data_cache(false);
+                if (changed == G2D_OK)
+                {
+                    render_test_[0] = render_test_[1] = nullptr;
+                    pixel_mismatch = false;
+                    // A completed probe ticket must not be replayed. The UC
+                    // qualification is a separate private generation.
+                    result = render_self_test(pixel_mismatch, ~uint64_t(82));
+                    write_serial_fmt("gpu skylake: data-cache profile=UC retry-status=%d\n", int(result));
+                }
+                else
+                    result = changed;
+            }
+            else if (result == G2D_OK)
+                write_serial_fmt("gpu skylake: data-cache profile=L3-LLC-WB self-test=0\n");
             render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu skylake: Gen9 Execlists exact-pixel self-test status=%d\n", int(result));
             if (pixel_mismatch)
@@ -267,6 +289,8 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
     if (!device_.healthy()) return G2D_DEVICE_LOST;
     if (pending_.sequence) return G2D_BUSY;
     if (!operations || !count || count > G2D_MAX_COMMANDS) return G2D_INVALID;
+    const bool trace = graphics_perf_enabled() && !(trace_count_++ & 7U);
+    const uint64_t began = trace ? gpu_now_ns() : 0;
     uint32_t width[2]{}, height[2]{}, dispatches = 0;
     // An alias is snapshotted immediately before its operation in GPU order,
     // so preceding writes in the same client frame remain visible. No CPU
@@ -336,7 +360,19 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
                              area.dy, op.alpha_threshold, op.color});
     }
     if (result == G2D_OK) result = device_.submit_render(words, used, ticket);
-    if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
+    if (result == G2D_OK || result == G2D_PENDING)
+    {
+        pending_ = ticket;
+        trace_pending_ = trace;
+        if (trace)
+        {
+            trace_began_ = began;
+            trace_accepted_ = gpu_now_ns();
+            trace_first_poll_ = trace_polls_ = 0;
+            trace_operations_ = count;
+            trace_words_ = used;
+        }
+    }
     free(words);
     return result;
 }
@@ -422,7 +458,18 @@ G2DStatus SkylakeBackend::batch(void *context, const G2DDriverOperation *operati
 G2DStatus SkylakeBackend::poll(void *context, G2DDriverFence ticket)
 {
     auto     &self   = *static_cast<SkylakeBackend *>(context);
+    const bool traced = self.trace_pending_ && ticket.device_generation == self.pending_.device_generation &&
+                        ticket.sequence == self.pending_.sequence;
+    if (traced && !self.trace_polls_++) self.trace_first_poll_ = gpu_now_ns();
     G2DStatus result = self.device_.poll(ticket);
+    if (traced && result != G2D_PENDING)
+    {
+        const uint64_t done = gpu_now_ns();
+        self.trace_records_.push({ticket.device_generation, ticket.sequence, self.trace_began_, self.trace_accepted_,
+                                  self.trace_first_poll_, done, self.trace_operations_, self.trace_words_,
+                                  self.trace_polls_, int(result)});
+        self.trace_pending_ = false;
+    }
     if (result == G2D_OK && ticket.device_generation == self.pending_.device_generation &&
         ticket.sequence == self.pending_.sequence)
         self.pending_ = {};
@@ -510,7 +557,7 @@ G2DStatus SkylakeBackend::self_test(uint64_t generation)
     }
     return G2D_OK;
 }
-G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
+G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch, uint64_t generation)
 {
     // Small, source-free kernels separate dispatch/write failures from blend
     // arithmetic. Seventeen distinct draws also check state reuse and the
@@ -538,7 +585,7 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
         operations[i + 1] = {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, pixel,
                              0, 0, value, 0};
     }
-    const G2DDriverFence ticket{~uint64_t(81), 1};
+    const G2DDriverFence ticket{generation, 1};
     if (result == G2D_OK) result = encode_compute(operations, 17, ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
     if (result == G2D_OK) pending_ = {};
@@ -573,10 +620,10 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
     return result; // stop owns all failed or unacknowledged native resources.
 }
 
-G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch)
+G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t generation)
 {
     pixel_mismatch = false;
-    G2DStatus probe = render_probe(pixel_mismatch);
+    G2DStatus probe = render_probe(pixel_mismatch, generation);
     if (probe != G2D_OK) return probe;
     // Device acceptance uses all 65536 source/destination alpha pairs, byte
     // order conversion, every exact mode, row padding and GPU source snapshots.
@@ -654,7 +701,7 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch)
                 G2DOperation cpu{op.type,  op.mode,  &reference, &source,           op.rect,
                                  op.dst_x, op.dst_y, op.color,   op.alpha_threshold};
                 if (result == G2D_OK) result = g2d_execute(&cpu);
-                G2DDriverFence ticket{~uint64_t(81), ++sequence};
+                G2DDriverFence ticket{generation, ++sequence};
                 // Explicitly choose RCS even for direct-copy/fill self-tests.
                 if (result == G2D_OK) result = encode_compute(&op, 1, ticket);
                 if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);

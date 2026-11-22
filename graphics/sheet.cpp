@@ -42,13 +42,14 @@ typedef struct
     SheetDamageRect  rects[SHEET_DAMAGE_QUEUE_CAPACITY];
     uint8_t          count;
     bool             pending;
+    gpu::FrameRequestTime timing;
 } SheetDamageQueueState;
 
 static spin_t               g_sheet_damage_lock = SPIN_INIT;
 static volatile long        g_sheet_flush_busy  = 0;
 static spin_t               g_sheet_manager_lock = SPIN_INIT;
 static volatile uint64_t     g_sheet_generation = 0;
-static SheetDamageQueueState g_sheet_damage_queue = {NULL, {}, 0, false};
+static SheetDamageQueueState g_sheet_damage_queue = {NULL, {}, 0, false, {}};
 static SheetDamageStats      g_sheet_damage_stats = {};
 static uint64_t              g_sheet_next_frame_ns = 0;
 
@@ -1350,8 +1351,13 @@ void refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2)
     if (!allow_to_flush) return;
     if (!clip_refresh_region(sht, &bex1, &bey1, &bex2, &bey2)) return;
 
+    const bool full = bex1 == 0 && bey1 == 0 && bex2 == int(sht->scrx) && bey2 == int(sht->scry);
+    // Remember even small requests: several can coalesce into a full frame.
+    const uint64_t requested_ns = nanoTime(); // Never read a clock under the queue spin lock.
     spin_lock(&g_sheet_damage_lock);
+    if (!g_sheet_damage_queue.pending || g_sheet_damage_queue.sht != sht) g_sheet_damage_queue.timing = {};
     sheet_damage_queue_push_locked(&g_sheet_damage_queue, sht, bex1, bey1, bex2, bey2);
+    g_sheet_damage_queue.timing.add(requested_ns, full);
     spin_unlock(&g_sheet_damage_lock);
 }
 
@@ -1360,7 +1366,8 @@ void refresh_sheet(SHEET_INFO *sht)
     refresh_part_sheet(sht, 0, 0, sht->scrx, sht->scry);
 }
 
-static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect *rects, int max_count)
+static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect *rects, int max_count,
+                                                gpu::FrameRequestTime *timing = nullptr)
 {
     if (rects == NULL || max_count <= 0 || !g_sheet_damage_queue.pending ||
         g_sheet_damage_queue.sht != sht || g_sheet_damage_queue.count == 0)
@@ -1375,6 +1382,8 @@ static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect
         rects[i] = g_sheet_damage_queue.rects[i];
     }
 
+    if (timing) *timing = g_sheet_damage_queue.timing;
+    g_sheet_damage_queue.timing = {};
     g_sheet_damage_queue.count = 0;
     g_sheet_damage_queue.pending = false;
     g_sheet_damage_queue.sht = NULL;
@@ -1402,6 +1411,7 @@ struct SheetFrameContinuation
     bool            ready[SHEET_DAMAGE_QUEUE_CAPACITY];
     int             count, next;
     bool            active, resume;
+    gpu::FrameTime  timing;
 };
 static SheetFrameContinuation g_sheet_frame;
 
@@ -1426,6 +1436,7 @@ static void sheet_continue_frame()
     }
     // Keep old/new cursor damage and distant rectangles in one publication.
     // Native display service runs only after all ready regions have been copied.
+    bool all_published = true;
     for (int i = 0; i < frame.count; ++i)
         if (frame.ready[i])
         {
@@ -1433,8 +1444,19 @@ static void sheet_continue_frame()
             if (sheet_publish_composed_rect(frame.sht, rect))
                 sheet_present_frame(frame.sht, &rect);
             else
+            {
+                all_published = false;
                 refresh_part_sheet(frame.sht, rect.x1, rect.y1, rect.x2, rect.y2);
+            }
         }
+        else
+            all_published = false;
+    if (frame.timing.request.requests)
+    {
+        frame.timing.ready_ns = nanoTime();
+        frame.timing.failed = !all_published;
+        graphics_gpu_frame_ready(frame.timing);
+    }
     frame.active = false;
     frame.sht    = NULL;
     sheet_flush_end();
@@ -1465,9 +1487,10 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
     graphics_highlight_tick(now);
 
     SheetDamageRect frame_rects[SHEET_DAMAGE_QUEUE_CAPACITY];
+    gpu::FrameRequestTime frame_timing{};
     spin_lock(&g_sheet_damage_lock);
     int frame_rect_count =
-        sheet_damage_queue_take_frame_locked(sht, frame_rects, SHEET_DAMAGE_QUEUE_CAPACITY);
+        sheet_damage_queue_take_frame_locked(sht, frame_rects, SHEET_DAMAGE_QUEUE_CAPACITY, &frame_timing);
     spin_unlock(&g_sheet_damage_lock);
 
     // Preserve the area-bounded damage list. There is one active composition,
@@ -1477,6 +1500,21 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         g_sheet_frame       = {};
         g_sheet_frame.sht   = sht;
         g_sheet_frame.count = frame_rect_count;
+        uint64_t frame_pixels = 0;
+        for (int i = 0; i < frame_rect_count; ++i) frame_pixels += sheet_damage_rect_area(&frame_rects[i]);
+        if (frame_timing.requests && frame_pixels * 4 >= uint64_t(sht->scrx) * sht->scry)
+        {
+            g_sheet_frame.timing.request = frame_timing;
+            g_sheet_frame.timing.started_ns = nanoTime();
+            g_sheet_frame.timing.width = sht->scrx;
+            g_sheet_frame.timing.height = sht->scry;
+            g_sheet_frame.timing.full = frame_timing.full_requests != 0;
+            for (int i = 0; i < frame_rect_count; ++i)
+                if (frame_rects[i].x1 == 0 && frame_rects[i].y1 == 0 && frame_rects[i].x2 == int(sht->scrx) &&
+                    frame_rects[i].y2 == int(sht->scry))
+                    g_sheet_frame.timing.full = true;
+            graphics_gpu_frame_started(g_sheet_frame.timing.started_ns);
+        }
         for (int i = 0; i < frame_rect_count; ++i)
             g_sheet_frame.rects[i] = frame_rects[i];
         g_sheet_frame.active = true;

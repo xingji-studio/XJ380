@@ -152,6 +152,8 @@ G2DStatus SkylakeRenderQueue::start(const IntelRegisterIo &io, const IntelGttAll
     if (result != G2D_OK) return result;
     sqc_       = read(0xb118);
     mocs_pair_ = read(0xb020) & 0xffff;
+    mocs_pair2_ = read(0xb024) & 0xffff0000U;
+    data_cache_ = true;
     for (uint32_t i = 0; i < bytes_ / 4; ++i)
         ring_[i] = 0;
     for (uint32_t i = 0; i < kContextBytes / 4; ++i)
@@ -212,12 +214,14 @@ G2DStatus SkylakeRenderQueue::submit(const uint32_t *commands, uint32_t count, G
     uint32_t fence[12];
     result = intel_skylake_render_fence(status_address_, sequence_ + 1, fence, 12);
     if (result != G2D_OK) return result;
-    // Context restore is inhibited, so explicitly establish UC table index 1
-    // and a documented 256 KiB URB / 512 KiB all-client GT2 L3 allocation. Drain
+    // Keep command/instruction state UC at index 1. Pixel buffers use index 2:
+    // WB in L3 and LLC, without skip caching (PRM Vol. 5 pp. 142-147; Vol. 2c
+    // pp. 768-769, 1120-1121). The uncached retry changes only that data entry.
+    // Retain the documented 256 KiB URB / 512 KiB GT2 L3 allocation. Drain
     // coherent firmware lines too before changing allocation; preserve all other
     // SQC bits and MOCS entry zero. LRI accesses use the command stream, not CPU
     // MMIO writes to context-specific registers with no context active.
-    const uint32_t prefix[24]{0,          0x11000001,
+    const uint32_t prefix[28]{0,          0x11000001,
                               0xb118,     sqc_ | (1U << 21),
                               0x7a000004, kStall | kDc | kReadInvalidate,
                               0,          0,
@@ -225,9 +229,11 @@ G2DStatus SkylakeRenderQueue::submit(const uint32_t *commands, uint32_t count, G
                               0x7a000004, kStall | kDc,
                               0,          0,
                               0,          0,
-                              0,          0x11000005,
+                              0,          0x11000009,
                               0xc804,     1,
                               0xb020,     mocs_pair_ | (0x10U << 16),
+                              0xc808,     data_cache_ ? 0x37U : 1U,
+                              0xb024,     mocs_pair2_ | (data_cache_ ? 0x30U : 0x10U),
                               0x7034,     0x80000140};
     uint32_t       n = 0;
     for (uint32_t word : prefix)
@@ -283,6 +289,16 @@ G2DStatus SkylakeRenderQueue::wait(G2DDriverFence ticket)
     while ((result = poll(ticket)) == G2D_PENDING)
         io_.sleep(io_.context, 100000);
     return result;
+}
+
+G2DStatus SkylakeRenderQueue::set_data_cache(bool enabled)
+{
+    if (!healthy()) return G2D_DEVICE_LOST;
+    if (pending_.sequence || !queue_idle()) return G2D_BUSY;
+    // Only the next submission's ordered prefix changes the paired registers.
+    // No cached allocation is freed or reused at this transition.
+    data_cache_ = enabled;
+    return G2D_OK;
 }
 
 G2DStatus SkylakeRenderQueue::stop()

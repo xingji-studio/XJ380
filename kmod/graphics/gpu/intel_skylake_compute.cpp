@@ -18,6 +18,7 @@ constexpr uint32_t kWriteFlush = kStall | (1U << 12) | (1U << 5) | 1U;
 // for that bit. This GPGPU-only stream never fetches vertex buffers.
 constexpr uint32_t kReadInvalidate = kStall | (1U << 5) | (1U << 11) | (1U << 10) | (1U << 3) | (1U << 2);
 constexpr uint32_t kMocs           = 1U << 1; // Table index is MOCS[6:1], not the seven-bit field value.
+constexpr uint32_t kDataMocs       = 2U << 1; // Owner qualifies WB or UC for pixel data, separately from state.
 
 struct Kernel
 {
@@ -72,7 +73,7 @@ void surface(uint32_t *state, const IntelLinearSurface &source)
 {
     const uint32_t size = uint32_t(source.bytes) - 1;
     state[0]            = (4U << 29) | (0x1ffU << 18); // Linear RAW byte buffer, no auxiliary surface.
-    state[1]            = kMocs << 24;
+    state[1]            = kDataMocs << 24;
     state[2]            = (size & 127) | (((size >> 7) & 0x3fff) << 16);
     state[3]            = ((size >> 21) & 0x3ff) << 21; // Byte-sized elements, pitch = 1.
     state[8]            = uint32_t(source.address);     // Gen9 base address moved to DW8/DW9.

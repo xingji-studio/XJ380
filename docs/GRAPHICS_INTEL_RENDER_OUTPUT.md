@@ -219,3 +219,24 @@ MEDIA_STATE_FLUSH 更新规则，以及 Vol. 2d p. 300 的 binding table 偏移�
 条件保留。硬件启动先执行 17 个不同位置/颜色的填充，验证共享状态和下一组 prologue；
 所有原有精确像素与 BCS/RCS 故障检查仍是准入条件。独立命令消费者检查偏移、边界及
 拒绝原子性，设备模型执行含混色和重叠源的 128-operation 批次并与 CPU 全像素对比。
+
+
+## USB v8：像素数据的 L3/LLC 缓存（2026-11-22）
+
+先前 RAW 像素缓冲使用 UC 表项 1。现在保留命令、状态和指令的 UC 控制，像素缓冲的
+`RENDER_SURFACE_STATE` 独立选择表项 2。按
+[Intel SKL PRM Vol. 5 Memory Views](https://cdrdv2.intel.com/v1/dl/getcontent/685886)
+pp. 142–147 与
+[Vol. 2c Registers A–L](https://cdrdv2.intel.com/v1/dl/getcontent/685881)
+pp. 768–769、1120–1121，设 GAM 为 LLC-only WB、正常 miss 分配和 age 3（`0x37`），
+L3CC 为 WB 且关闭 skip caching（`0x30`）。成对 L3 寄存器的未修改半部从原读数保留。
+
+所有修改均在自有 RCS 提交的 LRI 前缀执行，前面保留对 coherent 与 non-coherent 行的
+排空/失效；每个 dispatch 与最终 fence 的原有同步不删除。BCS、固件显示面和 GTT 页表
+内存类型不改。L3 的分配与完整 alpha/格式/重叠源自测继续是准入条件。
+
+如果缓存自测已完成但像素不一致，且设备仍健康、没有在途批次，换到 UC 数据表项并在
+独立私有代数中重新自测。不得重放已接受票据；设备超时或失去所有权时不尝试这条路径。
+失败的缓存探针页仍由设备持有，直到安全停止，UC 重试通过后可保留 RCS 和全部混色能力。
+设备模型检查缓存写延后到 DC flush 才进入 CPU 可见存储、表项 peer 半部保留、缓存拒绝后
+的 UC 全能力准入，以及原有故障隔离。它不能模拟或证明实际缓存带宽提升。
