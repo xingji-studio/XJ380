@@ -13,6 +13,16 @@ from tools import ninja_build
 
 
 class AudioRunConfigTests(unittest.TestCase):
+    def test_sudo_selection_respects_kvm_access_and_explicit_overrides(self):
+        for environment, access, expected in (({}, True, False), ({}, False, True),
+                                              ({"KVM": "0"}, False, False),
+                                              ({"SUDO": "1"}, True, True),
+                                              ({"SUDO": "0"}, False, False)):
+            with self.subTest(environment=environment, access=access), \
+                 patch.dict(os.environ, environment, clear=True), \
+                 patch.object(ninja_build.os, "access", return_value=access):
+                self.assertEqual(ninja_build.qemu_use_sudo(), expected)
+
     def test_wayland_gtk_selects_x11_unless_explicit(self):
         for override, expected in ((None, "x11"), ("wayland", "wayland")):
             environment = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":0"}
@@ -26,6 +36,7 @@ class AudioRunConfigTests(unittest.TestCase):
 
     def command(self, **overrides):
         with patch.dict(os.environ, overrides, clear=True), \
+             patch.object(ninja_build.os, "access", return_value=False), \
              patch.object(ninja_build, "auto_qemu_audio", return_value=(ninja_build.SDL_AUDIO_BACKEND, {})), \
              patch.object(ninja_build, "qemu_hda_codec", side_effect=lambda: overrides.get("HDA_CODEC", "hda-output")):
             return shlex.split(ninja_build.qemu_cmd())

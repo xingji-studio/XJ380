@@ -426,6 +426,16 @@ static void tests()
     assert(!allowed(nullptr, "/library/private", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/usr/library/private", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/system/resources/icon/folder.png", IME_FILE_MOUNT, XPERM_ALL));
+    Node iso_mount{&root, file_dir, "/mnt/disc"};
+    assert(allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_CS | XPERM_NV));
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_CS));
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_NV));
+    Node mount_root{&root, file_dir, "/mnt"}, mount_prefix{&root, file_dir, "/mnt-other/disc"};
+    assert(!allowed(&mount_root, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    assert(!allowed(&mount_prefix, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    task.permission_profile_owner = "tester";
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    task.permission_profile_owner = nullptr;
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_READ, XPERM_NV));

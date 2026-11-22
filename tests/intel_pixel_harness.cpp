@@ -34,13 +34,14 @@ enum Condition
 struct Operand
 {
     uint32_t value;
-    uint8_t  reg, sub, vertical, width, horizontal, immediate, packed, negate;
+    uint8_t  reg, sub, vertical, width, horizontal, immediate, packed, negate, bytes;
 };
 struct Instruction
 {
     Opcode  op;
     uint8_t lanes, dest, dest_sub, dest_horizontal, predicated, flag, condition;
     Operand first, second;
+    uint8_t dest_bytes;
 };
 struct Program
 {
@@ -61,10 +62,12 @@ uint32_t lane_value(const Operand &operand, const uint32_t *regs, uint32_t lane)
     }
     else
     {
-        const uint32_t index = operand.reg * 8 + operand.sub + (lane / operand.width) * operand.vertical +
-                               (lane % operand.width) * operand.horizontal;
-        assert(index < 128 * 8);
-        value = regs[index];
+        const uint32_t element = operand.sub + (lane / operand.width) * operand.vertical +
+                                 (lane % operand.width) * operand.horizontal;
+        const uint32_t offset = operand.reg * 32 + element * operand.bytes;
+        assert((operand.bytes == 2 || operand.bytes == 4) && offset + operand.bytes <= 128 * 32);
+        value = 0;
+        std::memcpy(&value, reinterpret_cast<const uint8_t *>(regs) + offset, operand.bytes);
     }
     return operand.negate ? 0U - value : value;
 }
@@ -136,9 +139,11 @@ void execute(const Program &program, const std::array<uint32_t, 8> &parameters, 
         for (uint32_t lane = 0; lane < instruction.lanes; ++lane)
         {
             if (instruction.predicated && !flags[instruction.flag][lane]) continue;
-            const uint32_t index = instruction.dest * 8 + instruction.dest_sub + lane * instruction.dest_horizontal;
-            assert(index < 128 * 8);
-            regs[index] = result[lane];
+            const uint32_t offset = instruction.dest * 32 +
+                                    (instruction.dest_sub + lane * instruction.dest_horizontal) * instruction.dest_bytes;
+            assert((instruction.dest_bytes == 2 || instruction.dest_bytes == 4) &&
+                   offset + instruction.dest_bytes <= 128 * 32);
+            std::memcpy(reinterpret_cast<uint8_t *>(regs) + offset, &result[lane], instruction.dest_bytes);
         }
     }
     assert(ended);

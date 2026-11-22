@@ -304,9 +304,9 @@ struct Fixture
     }
 };
 
-static void test_pixels_and_counters(uint32_t format)
+static void test_pixels_and_counters(uint32_t format, uint16_t vendor = 0x15ad)
 {
-    Fixture fixture(format);
+    Fixture fixture(format, vendor);
     fixture.first();
     const FbdevDamageRect first{7, 8, 31, 29}, second{66, 44, 81, 59};
     const uint64_t        initial_bytes = state.present_stats.copied_bytes;
@@ -383,7 +383,7 @@ static void test_failures_force_complete_retry()
     next_submit                 = G2D_BUSY;
     step();
     assert(!state.pending && !damage_pending && !state.accelerated_copy_valid);
-    assert(state.framebuffer_generation == acknowledged && state.present_stats.present_failures == 1);
+    assert(state.framebuffer_generation == acknowledged && !state.present_stats.present_failures);
     fixture.paint(second, 153);
     fixture.publish(second);
     fixture.expect({0, 0, Fixture::width, Fixture::height});
@@ -407,7 +407,7 @@ static void test_failures_force_complete_retry()
     completion.status = G2D_DEVICE_LOST;
     step();
     assert(recoveries == 1 && state.output == Output::Recovering && !state.accelerated_copy_valid);
-    assert(state.present_stats.present_failures == 2);
+    assert(state.present_stats.present_failures == 1);
     state.output = Output::Accelerated; // Simulate renderer re-admission; the copy must still be complete.
     state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
     fixture.paint(second, 193);
@@ -416,6 +416,23 @@ static void test_failures_force_complete_retry()
     step();
     fixture.check_frame();
     assert(state.present_stats.full_copies == 4);
+}
+
+static void test_rejected_submission_is_a_failure()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    fixture.first();
+    const FbdevDamageRect rect{7, 9, 18, 25};
+    fixture.paint(rect, 48);
+    fixture.publish(rect);
+    next_submit = G2D_INVALID;
+    step();
+    assert(!state.pending && state.present_stats.present_failures == 1 && !state.accelerated_copy_valid);
+    fixture.expect({0, 0, Fixture::width, Fixture::height});
+    step();
+    fixture.check_frame();
+    assert(state.present_stats.full_copies == 2 && state.present_stats.present_failures == 1);
+    fixture.finish();
 }
 
 static void test_overlay_missing_invalid_and_other_backends()
@@ -459,7 +476,7 @@ static void test_overlay_missing_invalid_and_other_backends()
         fixture.check_frame();
         assert(framebuffer_version == generation && state.present_stats.full_copies == 4);
     }
-    for (uint16_t vendor : {uint16_t(0x1af4), uint16_t(0x8086)})
+    for (uint16_t vendor : {uint16_t(0x1af4)})
     {
         Fixture fixture(G2D_RGBA8888, vendor);
         fixture.first();
@@ -514,7 +531,10 @@ static void test_small_compose_policy()
     state.output = Output::VmwareCpu;
     assert(!graphics_gpu_prefer_cpu_compose(1024));
     state.output = Output::Accelerated;
-    for (uint16_t vendor : {uint16_t(0x1af4), uint16_t(0x8086)})
+    state.pci.vendor = 0x8086;
+    assert(graphics_gpu_prefer_cpu_compose(1) && graphics_gpu_prefer_cpu_compose(16384));
+    assert(!graphics_gpu_prefer_cpu_compose(0) && !graphics_gpu_prefer_cpu_compose(16385));
+    for (uint16_t vendor : {uint16_t(0x1af4)})
     {
         state.pci.vendor = vendor;
         assert(!graphics_gpu_prefer_cpu_compose(1024));
@@ -584,8 +604,11 @@ int main()
 {
     test_pixels_and_counters(G2D_RGBA8888);
     test_pixels_and_counters(G2D_BGRA8888);
+    test_pixels_and_counters(G2D_RGBA8888, 0x8086);
+    test_pixels_and_counters(G2D_BGRA8888, 0x8086);
     test_pending_and_map_busy();
     test_failures_force_complete_retry();
+    test_rejected_submission_is_a_failure();
     test_overlay_missing_invalid_and_other_backends();
     test_publication_during_snapshot();
     test_small_compose_policy();

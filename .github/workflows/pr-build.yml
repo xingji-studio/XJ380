@@ -85,6 +85,10 @@ jobs:
         run: |
           python3 tools/gen_ninja.py --out build.ninja
 
+      - name: Check native ISO 9660 reader and source inventory
+        run: |
+          python3 -m unittest discover -s tests -p 'test_iso9660*.py' -v
+
       - name: Check shell ABI and locked runtime regressions
         run: |
           python3 OpenXJ380/tools/check_ide_sources.py

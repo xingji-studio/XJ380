@@ -36,6 +36,8 @@ static uint32_t                 cpu_max_extended_leaf = 0x80000008, cpu_physical
 static unsigned fail_allocation;
 static int source_result;
 static int source_publish_result, source_validation_result;
+static int file_prepare_result;
+static unsigned file_prepares;
 static unsigned source_publishes, source_quarantines;
 static std::map<void *, size_t> live_allocations;
 static process_control_block trusted_process, user_process;
@@ -126,6 +128,14 @@ int installer::read_stream_source(void *, uint64_t, void *, size_t)
 {
     assert(false && "boot/session publication must never read bulk source data");
     return -EIO;
+}
+
+int installer::prepare_stream_source(SourceReadContext &context)
+{
+    assert(context.source && context.source->state == 1 && source_calls == 1 && !source_publishes);
+    assert(context.index && context.index->version == 3);
+    ++file_prepares;
+    return file_prepare_result;
 }
 
 int installer::publish_source(SourceLifetime *source)
@@ -476,6 +486,18 @@ int main(int argc, char **argv)
         system = read_file((std::string(argv[3]) + ".index").c_str());
         if (scenario == "stream-header") system[80] = 1;
         if (scenario == "stream-metadata") system[130] ^= 0x80;
+        if (scenario.rfind("stream-files-", 0) == 0)
+        {
+            system[8] = 3;
+            uint64_t table = 0;
+            for (unsigned i = 0; i < 8; ++i) table |= uint64_t(system[72 + i]) << (8 * i);
+            std::memset(system.data() + table + 8, 0, 8);
+            auto repair = [&](size_t at, uint32_t value)
+            { for (unsigned i = 0; i < 4; ++i) system[at + i] = uint8_t(value >> (8 * i)); };
+            repair(120, xjpak2::crc32c(system.data() + 128, system.size() - 128));
+            repair(124, xjpak2::crc32c(system.data(), 124));
+            if (scenario == "stream-files-failure") file_prepare_result = -ESTALE;
+        }
     }
     if (dual)
     {
@@ -785,8 +807,11 @@ int main(int argc, char **argv)
             assert(snapshot.profile == config.installer_handoff.system_profile);
             unsigned before = allocations;
             assert(installer::session_packages_prepare() == -19 && allocations == before);
-            int expected_source = source_result ? source_result : source_publish_result;
+            int expected_source = source_result ? source_result :
+                                  file_prepare_result ? file_prepare_result : source_publish_result;
             assert(installer::session_source_prepare() == expected_source && source_calls == 1);
+            assert(file_prepares == (scenario.rfind("stream-files-", 0) == 0 ? 1U : 0U));
+            if (file_prepare_result) assert(source_publishes == 0 && source_quarantines == 1);
             assert_unavailable();
             if (!expected_source)
             {
@@ -823,7 +848,7 @@ int main(int argc, char **argv)
                     assert(installer::session_validate_job_view(changed) == -116);
                     installer::session_revoke_native();
                 }
-                if (scenario == "stream-ready")
+                if (scenario == "stream-ready" || scenario == "stream-files-ready")
                 {
                     assert(!job_view.fat32_package && !job_view.fat32_package_bytes &&
                            job_view.source_reader.read && job_view.source_reader.context);

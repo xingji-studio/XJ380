@@ -39,6 +39,7 @@ class ManagedCompositor {
     {
         G2DSurface    *surface;
         const void    *frame_key;
+        const void    *previous_key; // Lookup preference only; bytes are compared every new frame.
         G2DSurfaceDesc desc;
         uint64_t       bytes;
         uint32_t       view_width, view_height;

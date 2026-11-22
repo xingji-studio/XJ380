@@ -2,6 +2,7 @@
 #include "../OpenXJ380/kernel/syscall/xapi/xfile.cpp"
 
 #include <fs/ext4/ext4.h>
+#include <fs/iso9660/iso9660.h>
 #include <xmount.h>
 
 static int xfile_snapshot_mount_points(XMountPoint *points, unsigned capacity)
@@ -130,6 +131,7 @@ uint64_t do_xapi_QueryMountInfo(uint64_t user_path, uint64_t user_info)
     struct statfs usage = {};
     error = -EOPNOTSUPP;
     if (ext4fs_owns_node(node)) error = ext4fs_statfs(node, &usage);
+    else if (iso9660fs_owns_node(node)) error = iso9660fs_statfs(node, &usage);
     else if (filesystem && !strcmp(filesystem->name, "fatfs")) error = fatfs_statfs(node, &usage);
     if (error == 0)
     {

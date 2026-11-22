@@ -10,7 +10,11 @@
 #include <graphics/accel2d.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/occlusion.h>
 #include "graphics_delayed_device.h"
+
+// Inspect each native batch before the next executor step retires it.
+G2DStatus g2d_service_step(bool *made_progress);
 
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 struct SHEET
@@ -45,6 +49,26 @@ static bool fail_allocation, irq_enabled = true;
 static bool graphics_worker, queue_worker = true, queue_locked;
 static uint64_t queue_clock = 1;
 static unsigned queue_sleeps;
+static bool record_surface_descriptions;
+static std::vector<G2DSurfaceDesc> surface_descriptions;
+static bool fail_partial_source;
+static unsigned partial_source_failures;
+static bool inject_partial_source_failure();
+
+extern "C" G2DStatus __real_g2d_surface_create(const G2DSurfaceDesc *, G2DSurface **);
+extern "C" G2DStatus __wrap_g2d_surface_create(const G2DSurfaceDesc *desc, G2DSurface **surface)
+{
+    assert(!spin_depth);
+    if (inject_partial_source_failure())
+    {
+        assert(surface);
+        *surface = nullptr;
+        return G2D_NO_MEMORY;
+    }
+    const auto status = __real_g2d_surface_create(desc, surface);
+    if (status == G2D_OK && record_surface_descriptions) surface_descriptions.push_back(*desc);
+    return status;
+}
 
 static bool graphics_gpu_is_worker() { return graphics_worker; }
 static bool small_compose_policy;
@@ -182,6 +206,16 @@ static void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
 #define free test_free
 #define memcpy test_memcpy
 #include <sheet_damage_production.inc>
+
+static bool inject_partial_source_failure()
+{
+    if (!fail_partial_source || !g_sheet_compose.active || !g_sheet_compose.managed ||
+        (!g_sheet_compose.layer_cursor.row && !g_sheet_compose.layer_cursor.column))
+        return false;
+    fail_partial_source = false;
+    ++partial_source_failures;
+    return true;
+}
 #undef malloc
 #undef free
 #undef memcpy
@@ -555,6 +589,180 @@ static void test_peek_rectangles_and_pending_batches()
     }
 }
 
+static void test_small_peek_view_on_full_hd_screen()
+{
+    constexpr uint32_t width = 1920, height = 1080;
+    std::vector<SHEET_BUFFER> background(width * height, {31, 71, 113, 255});
+    std::vector<SHEET_BUFFER> glass(width * height, {47, 89, 173, 127});
+    std::vector<SHEET_BUFFER> peek(width * height), composition(width * height, {9, 8, 7, 6});
+    auto expected = composition;
+    std::vector<uint8_t> signs(width * height);
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x)
+            peek[y * width + x] = {uint8_t(x), uint8_t(y), uint8_t(x + y),
+                                   std::array<uint8_t, 3>{0, 128, 255}[(x + y) % 3]};
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    SHEET lower{nullptr, background.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    SHEET upper{&lower, glass.data(), width, height, 1, 0, 0, nullptr};
+    lower.next = &upper;
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{&lower, composition.data(), width, height, {peek.data(), signs.data(), true}, &config, 2};
+    GraphicsDelayedDevice device;
+    device.install();
+    device.complete = true;
+    graphics_worker = true;
+    queue_worker = false;
+    surface_descriptions.clear();
+    record_surface_descriptions = true;
+    for (unsigned frame = 0; frame < 3; ++frame)
+    {
+        const int left = frame == 1 ? 10 : 1700, top = frame == 1 ? 60 : 900;
+        for (int y = top; y < top + 24; ++y)
+            for (int x = left; x < left + 32; ++x)
+            {
+                const size_t i = size_t(y) * width + x;
+                auto p = background[i];
+                const auto blend = [&](const SHEET_BUFFER &s) {
+                    p.r = (s.r * s.a + p.r * (255 - s.a)) >> 8;
+                    p.g = (s.g * s.a + p.g * (255 - s.a)) >> 8;
+                    p.b = (s.b * s.a + p.b * (255 - s.a)) >> 8;
+                };
+                blend(glass[i]);
+                blend(peek[i]); // PEEK applies the shift even at alpha 0/255.
+                expected[i] = p;
+            }
+        refresh_part_sheet(&manager, left, top, left + 32, top + 24);
+        flush_sheet_damage_queue_now(&manager);
+        for (unsigned step = 0; g_sheet_frame.active && step < 10000; ++step)
+        {
+            queue_worker = true;
+            g2d_service();
+            queue_worker = false;
+            flush_sheet_damage_queue_now(&manager);
+        }
+        assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending);
+        assert(!std::memcmp(composition.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+    }
+    record_surface_descriptions = false;
+    unsigned full_sized = 0;
+    uint64_t source_bytes = 0;
+    for (const auto &desc : surface_descriptions)
+        if (desc.width >= width && desc.height >= height)
+            ++full_sized;
+        else
+            source_bytes += desc.stride_bytes * desc.height;
+    assert(full_sized == 1); // Only the persistent destination; never a full-screen Peek source.
+    assert(source_bytes <= 3ULL * 64 * 64 * 4);
+    std::printf("Full HD Peek: 32x24 damage uses %llu source bytes, exact offset/stride/endpoint pixels PASS\n",
+                static_cast<unsigned long long>(source_bytes));
+    queue_worker = true;
+    graphics_worker = false;
+    assert(g_managed_compositor.close() == G2D_OK);
+    device.remove();
+}
+
+static void test_opaque_cover_and_pending_spans()
+{
+    constexpr uint32_t width = 320, height = 240;
+    for (unsigned variant = 0; variant < 4; ++variant)
+    {
+        const bool border = variant != 0, use_peek = variant >= 2, fail_source = variant == 3;
+        std::vector<SHEET_BUFFER> background(width * height, {31, 53, 79, 255});
+        std::vector<SHEET_BUFFER> middle(width * height, {101, 37, 193, 127});
+        std::vector<SHEET_BUFFER> top(width * height, {73, 151, 29, 255});
+        std::vector<SHEET_BUFFER> composition(width * height, {9, 8, 7, 6}), expected = composition;
+        std::vector<SHEET_BUFFER> peek(width * height, {101, 77, 13, 129});
+        std::vector<uint8_t> signs(width * height);
+        for (size_t i = 0; i < peek.size(); ++i) peek[i].a = std::array<uint8_t, 3>{0, 128, 255}[i % 3];
+        if (border)
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    if (x < 32 || y < 32 || x >= width - 32 || y >= height - 32 || (x == 96 && y == 96))
+                        top[y * width + x].a = (x + y) % 3 ? 127 : 0;
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            auto p = background[i];
+            for (auto source : {middle[i], top[i]})
+            {
+                if (source.a == 255) p = source;
+                else if (source.a)
+                {
+                    p.r = (source.r * source.a + p.r * (255 - source.a)) >> 8;
+                    p.g = (source.g * source.a + p.g * (255 - source.a)) >> 8;
+                    p.b = (source.b * source.a + p.b * (255 - source.a)) >> 8;
+                }
+            }
+            if (use_peek && top[i].a != 255)
+            {
+                const auto source = peek[i];
+                p.r = (source.r * source.a + p.r * (255 - source.a)) >> 8;
+                p.g = (source.g * source.a + p.g * (255 - source.a)) >> 8;
+                p.b = (source.b * source.a + p.b * (255 - source.a)) >> 8;
+            }
+            expected[i] = p;
+        }
+        framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+        SHEET first{nullptr, background.data(), width, height, FixedSheetType, 0, 0, nullptr};
+        SHEET second{&first, middle.data(), width, height, 1, 0, 0, nullptr};
+        SHEET third{&second, top.data(), width, height, 1, 0, 0, nullptr};
+        first.next = &second;
+        second.next = &third;
+        FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+        SHEET_INFO manager{&first, composition.data(), width, height,
+                            {peek.data(), signs.data(), use_peek}, &config, 3};
+        GraphicsDelayedDevice device;
+        device.install();
+        graphics_worker = true;
+        queue_worker = false;
+        presented.clear();
+        uint32_t recorded_batches = 0;
+        uint64_t drawn_pixels = 0;
+        const auto sleeps_before = queue_sleeps;
+        auto advance = [&] {
+            queue_worker = true;
+            bool progress{};
+            g2d_service_step(&progress);
+            if (device.batches != recorded_batches)
+            {
+                assert(device.batches == recorded_batches + 1);
+                recorded_batches = device.batches;
+                for (uint32_t i = 0; i < device.count; ++i)
+                    if (device.commands[i].type != G2D_OP_FILL &&
+                        !(device.commands[i].type == G2D_OP_COMPOSITE &&
+                          device.commands[i].mode == G2D_BLEND_LEGACY_PEEK))
+                        drawn_pixels += uint64_t(device.commands[i].rect.width) * device.commands[i].rect.height;
+            }
+            queue_worker = false;
+            flush_sheet_damage_queue_now(&manager);
+        };
+        fail_partial_source = fail_source;
+        partial_source_failures = 0;
+        refresh_part_sheet(&manager, 0, 0, width, height);
+        flush_sheet_damage_queue_now(&manager);
+        if (fail_source)
+            assert(partial_source_failures == 1 && !device.batches && !g_sheet_frame.active);
+        else
+        {
+            for (unsigned i = 0; i < 20; ++i) advance();
+            assert(device.active && presented.empty() && g_sheet_frame.active);
+            assert(queue_sleeps == sleeps_before);
+            device.complete = true;
+            for (unsigned i = 0; g_sheet_frame.active && i < 10000; ++i) advance();
+        }
+        assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending && presented.size() == 1);
+        assert(!std::memcmp(composition.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+        assert(drawn_pixels < 3ULL * width * height * 3 / 4);
+        if (!border) assert(drawn_pixels == uint64_t(width) * height && device.executed == 2);
+        std::printf("Desktop opaque cover: border=%u peek=%u source_failure=%u native layer pixels=%llu instead of %u, "
+                    "pending exact pixels PASS\n",
+                    border, use_peek, fail_source, static_cast<unsigned long long>(drawn_pixels), 3 * width * height);
+        queue_worker = true;
+        graphics_worker = false;
+        assert(g_managed_compositor.close() == G2D_OK);
+        device.remove();
+    }
+}
+
 static void test_cpu_and_gpu_composition_transitions()
 {
     constexpr uint32_t width = 160, height = 160;
@@ -775,7 +983,9 @@ int main()
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
     test_peek_rectangles_and_pending_batches();
+    test_small_peek_view_on_full_hd_screen();
     test_cpu_and_gpu_composition_transitions();
+    test_opaque_cover_and_pending_spans();
     test_pending_gpu_frame_retains_capture_and_publication();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);

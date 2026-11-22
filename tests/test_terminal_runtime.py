@@ -89,6 +89,74 @@ class TerminalRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed after locked staging'):
             runtime.validate(self.root, self.lock)
 
+    def test_deb_runtime_stages_matching_libraries_locale_and_notices_without_installing(self):
+        if not shutil.which("dpkg-deb"):
+            self.skipTest("dpkg-deb is needed for Debian package payload staging")
+        packages = []
+        for name, binary_name, files in (
+                ("glibc", "libc6", {"usr/lib/x86_64-linux-gnu/" + Path(path).name: data
+                                    for path, data in self.packages["glibc"].items()}),
+                ("glibc-locale", "libc-bin", {"usr/lib/locale/C.utf8/LC_CTYPE": b"matching locale"}),
+                ("glibc-gconv", "libc-gconv-modules-extra",
+                 {"usr/lib/x86_64-linux-gnu/gconv/gconv-modules": b"matching encodings"})):
+            # dpkg-deb checks Unix control-file modes, unavailable on some
+            # /mnt/c mounts even when larger test artifacts use TMPDIR there.
+            temporary = tempfile.TemporaryDirectory(prefix="xj380-terminal-deb-", dir="/tmp")
+            self.addCleanup(temporary.cleanup)
+            payload = Path(temporary.name)
+            (payload / "DEBIAN").mkdir(parents=True)
+            (payload / "DEBIAN/control").write_text(
+                f"Package: {binary_name}\nVersion: 1.0\nArchitecture: amd64\n"
+                "Maintainer: Test <test@example.invalid>\nDescription: runtime fixture\n")
+            marker = self.work / "maintainer-script-ran"
+            script = payload / "DEBIAN/postinst"
+            script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+            script.chmod(0o755)
+            files[f"usr/share/doc/{binary_name}/copyright"] = b"retained package license"
+            files["usr/bin/ldconfig"] = b"not selected"
+            for path, data in files.items():
+                destination = payload / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+            archive = self.cache / (binary_name + ".deb")
+            subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(payload), str(archive)],
+                           check=True, stdout=subprocess.DEVNULL)
+            packages.append({"name": name, "binary_package": binary_name, "format": "deb",
+                             "archive": archive.name, "sha256": runtime.digest(archive),
+                             "library_directory": "usr/lib/x86_64-linux-gnu"})
+        self.lock["packages"] = packages + [self.lock["packages"][1]]
+        self.lock["library_search"] = ["/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib", "/usr/lib"]
+        self.stage()
+        runtime.validate(self.root, self.lock)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "usr/bin/ldconfig").exists())
+        self.assertEqual((self.root / "usr/lib/locale/C.utf8/LC_CTYPE").read_bytes(), b"matching locale")
+        self.assertEqual((self.root / "usr/lib/x86_64-linux-gnu/gconv/gconv-modules").read_bytes(),
+                         b"matching encodings")
+        for package in packages:
+            notice = self.root / f"system/licenses/terminal-runtime/{package['name']}.copyright"
+            self.assertEqual(notice.read_bytes(), b"retained package license")
+
+    def test_multiarch_loader_keeps_prepared_libraries_ahead_of_host_copies(self):
+        self.stage()
+        directory = self.root / "usr/lib/x86_64-linux-gnu"
+        directory.mkdir()
+        source = self.work / "library.c"
+        source.write_text("int probe(void) { return 0; }\n")
+        library = self.root / "usr/lib/libprobe.so.1"
+        subprocess.run(["cc", "-shared", "-fPIC", str(source), "-Wl,-soname,libprobe.so.1", "-o", str(library)],
+                       check=True)
+        (directory / library.name).write_bytes(b"foreign host library")
+        main = self.work / "main.c"
+        main.write_text("extern int probe(void); int main(void) { return probe(); }\n")
+        program = self.root / "usr/bin/probe"
+        subprocess.run(["cc", str(main), str(library), "-o", str(program)], check=True)
+        defaults = ("/usr/lib/x86_64-linux-gnu", "/usr/lib")
+        runtime.publish_host_library_aliases(self.root, defaults)
+        closure = validate_closure(self.root, ["/usr/bin/probe"], defaults)
+        self.assertIn("/usr/lib/libprobe.so.1", closure["/usr/bin/probe"])
+        self.assertEqual((directory / library.name).read_bytes(), library.read_bytes())
+
     def test_musl_and_development_linker_scripts_are_preserved(self):
         for name, content in {"lib/libc.so": b"musl runtime", "usr/lib/libc.so": b"existing development script"}.items():
             path = self.root / name

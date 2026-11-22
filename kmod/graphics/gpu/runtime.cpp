@@ -187,6 +187,32 @@ G2DStatus start_cpu_output()
     return result;
 }
 
+void finish_failed_initialization(G2DStatus stopped)
+{
+    if (stopped == G2D_OK)
+    {
+        if (state.pci.vendor == 0x8086)
+        {
+            const bool preserved = gpu::SkylakeGpu::supports(state.pci) ? state.skylake.firmware_output_preserved()
+                                                                     : state.haswell.firmware_output_preserved();
+            if (preserved)
+                start_cpu_output(); // Keep composition in RAM even when no renderer can be registered.
+            else
+            {
+                // Admission may fail before an owner exists. Preserve the
+                // legacy direct-output behavior in that early-boot case.
+                serial_overlay_set_target(state.firmware);
+                fbdev_set_present_target(state.firmware);
+                state.output = Output::None;
+            }
+        }
+        else
+            start_cpu_output();
+    }
+    else
+        state.output = Output::Lost;
+}
+
 void begin_recovery()
 {
     state.output = Output::Recovering;
@@ -214,7 +240,7 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     const bool copy_valid        = state.accelerated_copy_valid;
     state.accelerated_copy_valid = false;
     G2DRect area{0, 0, input.desc.width, input.desc.height};
-    if (state.pci.vendor == 0x15ad)
+    if (state.pci.vendor == 0x15ad || state.pci.vendor == 0x8086)
     {
         // Keep the CPU authority complete, including pixels outside this update.
         // A failed copy/publication/queue admission forces the next copy full,
@@ -261,8 +287,15 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     result                         = g2d_submit_present(state.surface, nullptr, 0, &state.pending);
     if (result != G2D_OK)
     {
-        graphics_perf_end(GFXPERF_PRESENT_FENCE, pending_performance, 0, false);
-        __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+        // BUSY rejected admission without running a display callback. Retry a
+        // complete authority copy; only actual submission errors are failures.
+        if (result == G2D_BUSY)
+            graphics_perf_cancel(GFXPERF_PRESENT_FENCE, pending_performance);
+        else
+        {
+            graphics_perf_end(GFXPERF_PRESENT_FENCE, pending_performance, 0, false);
+            __atomic_add_fetch(&state.present_stats.present_failures, 1ULL, __ATOMIC_RELAXED);
+        }
         return result;
     }
     state.pending_performance    = pending_performance;
@@ -276,7 +309,8 @@ bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
     // Measured small-rectangle policy, owned by the same graphics worker as
     // state. In particular, pointer damage need not wait for a render readback.
-    return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.pci.vendor == 0x15ad &&
+    return graphics_gpu_is_worker() && state.output == Output::Accelerated &&
+           (state.pci.vendor == 0x15ad || state.pci.vendor == 0x8086) &&
            pixels && pixels <= 16384;
 }
 
@@ -449,21 +483,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
                                   : gpu::SkylakeGpu::supports(pci) ? state.skylake.stop()
                                   : pci.vendor == 0x8086           ? state.haswell.stop()
                                                                    : state.vmware.stop();
-        if (stopped == G2D_OK)
-        {
-            if (pci.vendor == 0x8086)
-            {
-                // Rejected Haswell admission changed no display state. Keep
-                // ordinary GOP writers rather than constructing another owner.
-                serial_overlay_set_target(state.firmware);
-                fbdev_set_present_target(state.firmware);
-                state.output = Output::None;
-            }
-            else
-                start_cpu_output();
-        }
-        else
-            state.output = Output::Lost;
+        finish_failed_initialization(stopped);
     }
 }
 

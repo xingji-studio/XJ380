@@ -18,11 +18,15 @@ class SkylakeGpu {
     G2DStatus   create(const G2DSurfaceDesc &desc, IntelSurface **surface);
     G2DStatus   release(IntelSurface *surface);
     G2DStatus   upload(IntelSurface *surface, const G2DSurfaceView &source);
+    G2DStatus   upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect);
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
-    G2DStatus   present(IntelSurface *surface);
+    G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr);
     G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     G2DStatus   enable_render();
+    // Retire only our acknowledged RCS context. Keep the tested BCS ring,
+    // forcewake references, GGTT arena and firmware display owner intact.
+    G2DStatus   disable_render();
     G2DStatus   prepare_compute(uint32_t pages, IntelComputeStorage *storage);
     G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     bool        render_enabled() const
@@ -62,6 +66,10 @@ class SkylakeGpu {
     G2DDriverFence      pending_{};
     uint16_t            pci_command_{};
     uint64_t            present_sequence_{};
+    // Each private scanout can be two versions old. Retire only the damage
+    // copied into a slot after that slot has successfully become visible.
+    G2DRect             scanout_damage_[2]{};
+    bool                flushopt_{};
     bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{},
         firmware_frame_saved_{};
     bool                render_enabled_{}, pending_render_{};

@@ -89,6 +89,13 @@ class ProviderStagingTests(unittest.TestCase):
                                      (PROVIDER / "driver/fs/ntfs" / name).read_bytes())
                 self.assertEqual((root / "system/docs/NTFS.md").read_bytes(),
                                  (PROVIDER / "docs/NTFS.md").read_bytes())
+                for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json"):
+                    self.assertEqual((root / "system/licenses/native-iso9660" / name).read_bytes(),
+                                     (PROVIDER / "driver/fs/iso9660" / name).read_bytes())
+                self.assertEqual((root / "system/licenses/native-iso9660/LICENSE").read_bytes(),
+                                 (PROVIDER / "LICENSE").read_bytes())
+                self.assertEqual((root / "system/docs/ISO9660.md").read_bytes(),
+                                 (PROVIDER / "docs/ISO9660.md").read_bytes())
                 self.assertEqual((root / "system/docs/NTFS_WRITE_DESIGN.md").read_bytes(),
                                  (PROVIDER / "docs/NTFS_WRITE_DESIGN.md").read_bytes())
                 self.assertTrue((root / "system/licenses/third-party/fixture.txt").is_file())

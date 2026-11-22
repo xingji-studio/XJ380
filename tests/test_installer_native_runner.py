@@ -89,6 +89,13 @@ def host_supervisor(work, fake):
 
 
 class InstallerNativeRunnerTests(unittest.TestCase):
+    def test_installed_nvme_boot_keeps_the_target_transport(self):
+        plan = {"boot_installed": True, "installed_bus": "nvme", "boot_entry_only": True,
+                "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+        command = RUNNER.qemu_command(Path("/tmp/installed-nvme"), plan, "ahci")
+        self.assertIn("nvme,drive=target,serial=XJ380-NATIVE-GUI", command)
+        self.assertFalse(any(arg.startswith("ide-hd,") for arg in command))
+
     def test_usb_sources_are_writable_clones_and_optical_source_stays_read_only(self):
         for transport in ("optical", "usb", "usb2", "usb-hub"):
             with self.subTest(transport=transport):

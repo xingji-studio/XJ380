@@ -2,6 +2,7 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/occlusion.h>
 #include <graphics/perf.h>
 #include <graphics/ime.h>
 #include <graphics/permissions.h>
@@ -797,6 +798,35 @@ static size_t g_compose_entry_capacity;
 static SHEET_BUFFER *g_compose_pixels;
 static size_t g_compose_pixel_capacity;
 static gpu::ManagedCompositor g_managed_compositor;
+static gpu::OcclusionGrid g_sheet_occlusion;
+static uint32_t *g_sheet_occlusion_tiles;
+static size_t g_sheet_occlusion_capacity;
+
+static void prepare_sheet_occlusion(const G2DRect &damage, size_t entry_count, bool enabled)
+{
+    g_sheet_occlusion = {};
+    if (!enabled || entry_count < 2 || entry_count >= ~uint32_t(0) ||
+        uint64_t(damage.width) * damage.height <= 16384)
+        return;
+    const size_t cells = size_t((damage.width + 31) / 32) * ((damage.height + 31) / 32);
+    if (cells > g_sheet_occlusion_capacity)
+    {
+        auto *replacement = static_cast<uint32_t *>(malloc(cells * sizeof(uint32_t)));
+        if (!replacement) return; // Draw every layer if the optional plan cannot be prepared.
+        free(g_sheet_occlusion_tiles);
+        g_sheet_occlusion_tiles = replacement;
+        g_sheet_occlusion_capacity = cells;
+    }
+    if (!g_sheet_occlusion.initialize(damage, g_sheet_occlusion_tiles, g_sheet_occlusion_capacity)) return;
+    for (size_t index = 0; index < entry_count; ++index)
+    {
+        const auto &entry = g_compose_entries[index];
+        G2DSurfaceView source{};
+        if (g2d_view_init_packed(&source, entry.buffer, entry.copy_width, entry.copy_height, G2D_RGBA8888,
+                                 G2D_ACCESS_READ) == G2D_OK)
+            g_sheet_occlusion.cover(uint32_t(index + 1), entry.bx + entry.copy_x, entry.by + entry.copy_y, source);
+    }
+}
 
 static bool reserve_compose_storage(size_t entries, size_t pixel_bytes)
 {
@@ -995,6 +1025,7 @@ struct SheetComposeContinuation
     uint64_t          started_ns;
     GraphicsPerfStamp performance;
     size_t            entry_count, next_entry;
+    gpu::OcclusionGrid::Cursor layer_cursor;
     int               peek_x, peek_y;
     SheetComposePhase phase;
     bool              active, managed, asynchronous, need_peek;
@@ -1097,6 +1128,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         const uint64_t damage_pixels = uint64_t(bex2 - bex1) * uint64_t(bey2 - bey1);
         g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
                                        !graphics_gpu_prefer_cpu_compose(damage_pixels);
+        prepare_sheet_occlusion({bex1, bey1, uint32_t(bex2 - bex1), uint32_t(bey2 - bey1)}, entry_count,
+                                 g_sheet_compose.managed);
         g_sheet_compose.asynchronous = defer_publish && g_sheet_compose.managed;
         g_sheet_compose.active       = true;
         g_sheet_compose.phase        = SheetComposePhase::Begin;
@@ -1130,6 +1163,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             status = g_sheet_compose.managed ? g_managed_compositor.fill(damage, {0, 0, 0, 0})
                                                            : g2d_fill_rect(&composed, &damage, {0, 0, 0, 0});
             if (status != G2D_OK) return status;
+            if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
             g_sheet_compose.need_peek = false;
             if (foxland_enabled)
                 for (int y = bey1; y < bey2; ++y)
@@ -1146,16 +1180,35 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                 const int            vx1 = bex2 < entry.bx + int(entry.width) ? bex2 : entry.bx + int(entry.width);
                 const int            vy1 = bey2 < entry.by + int(entry.height) ? bey2 : entry.by + int(entry.height);
                 if (vx0 >= vx1 || vy0 >= vy1) continue;
-                G2DSurfaceView source{};
                 const G2DRect  area{vx0 - (entry.bx + entry.copy_x), vy0 - (entry.by + entry.copy_y),
                                    uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)};
-                if (g2d_view_init_packed(&source, entry.buffer, entry.copy_width, entry.copy_height, G2D_RGBA8888,
-                                                       G2D_ACCESS_READ) != G2D_OK)
-                    return G2D_INVALID;
-                status = g_sheet_compose.managed
-                                           ? g_managed_compositor.composite(vx0, vy0, source, area, G2D_BLEND_LEGACY_SHEET)
-                                           : g2d_composite(&composed, vx0, vy0, &source, &area, G2D_BLEND_LEGACY_SHEET);
-                if (status != G2D_OK) return status;
+                auto next = g_sheet_compose.layer_cursor;
+                G2DRect visible{};
+                while (g_sheet_occlusion.next({vx0, vy0, uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)},
+                                               uint32_t(g_sheet_compose.next_entry + 1), next, visible))
+                {
+                    // Upload only visible spans; a thin exposed border must not
+                    // materialize the hidden middle of a full window texture.
+                    const uint64_t offset = (uint64_t(visible.y - entry.by - entry.copy_y) * entry.copy_width +
+                                              visible.x - entry.bx - entry.copy_x) * sizeof(SHEET_BUFFER);
+                    const uint64_t bytes = uint64_t(entry.copy_width) * entry.copy_height * sizeof(SHEET_BUFFER);
+                    const G2DSurfaceDesc desc{visible.width, visible.height, uint64_t(entry.copy_width) * 4,
+                                              G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+                    G2DSurfaceView source{};
+                    if (g2d_surface_wrap(&source, &desc, reinterpret_cast<uint8_t *>(entry.buffer) + offset,
+                                         bytes - offset, G2D_ACCESS_READ) != G2D_OK)
+                        return G2D_INVALID;
+                    const G2DRect local{0, 0, visible.width, visible.height};
+                    status = g_sheet_compose.managed
+                                 ? g_managed_compositor.composite(visible.x, visible.y, source, local,
+                                                                  G2D_BLEND_LEGACY_SHEET)
+                                 : g2d_composite(&composed, visible.x, visible.y, &source, &local,
+                                                 G2D_BLEND_LEGACY_SHEET);
+                    if (status != G2D_OK) return status;
+                    g_sheet_compose.layer_cursor = next;
+                    if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
+                }
+                g_sheet_compose.layer_cursor = {};
                 if (!foxland_enabled) continue;
                 for (int y = vy0; y < vy1; ++y)
                 {
@@ -1179,11 +1232,17 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         {
             if (g_sheet_compose.need_peek && foxland_enabled)
             {
-                // Peek is a boot-lived immutable resource. Each accepted source
-                // is copied into managed storage before any fence is submitted.
+                // Borrow only this damage rectangle from the screen-sized Peek
+                // image. All runs in the frame share the same cropped view, so
+                // a cursor update cannot materialize/upload a full-screen source.
                 G2DSurfaceView peek{};
-                if (g2d_view_init_packed(&peek, sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, G2D_RGBA8888,
-                                                       G2D_ACCESS_READ) != G2D_OK)
+                const uint64_t peek_offset = (uint64_t(bey1) * sht->scrx + bex1) * sizeof(SHEET_BUFFER);
+                const uint64_t peek_bytes  = uint64_t(sht->scrx) * sht->scry * sizeof(SHEET_BUFFER);
+                const G2DSurfaceDesc peek_desc{damage.width, damage.height, uint64_t(sht->scrx) * 4,
+                                                G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+                if (g2d_surface_wrap(&peek, &peek_desc,
+                                     reinterpret_cast<uint8_t *>(sht->foxland.fl_peek_buffer) + peek_offset,
+                                     peek_bytes - peek_offset, G2D_ACCESS_READ) != G2D_OK)
                     return G2D_INVALID;
                 for (; g_sheet_compose.peek_y < bey2; ++g_sheet_compose.peek_y, g_sheet_compose.peek_x = bex1)
                 {
@@ -1210,7 +1269,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                 ++column;
                             if (column != end) break;
                         }
-                        const G2DRect area{x, g_sheet_compose.peek_y, uint32_t(end - x),
+                        const G2DRect area{x - bex1, g_sheet_compose.peek_y - bey1, uint32_t(end - x),
                                            uint32_t(bottom - g_sheet_compose.peek_y)};
                         status = g_sheet_compose.managed
                                                    ? g_managed_compositor.composite(x, g_sheet_compose.peek_y, peek, area,
@@ -1218,6 +1277,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                                    : g2d_composite(&composed, x, g_sheet_compose.peek_y, &peek, &area,
                                                                    G2D_BLEND_LEGACY_PEEK);
                         if (status != G2D_OK) return status;
+                        if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
                         // PENDING did not record this operation. Consume all rows only
                         // after acceptance so a continuation retries the same rectangle.
                         for (int row = g_sheet_compose.peek_y; row < bottom; ++row)
@@ -1241,6 +1301,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         g_managed_compositor.discard();
         g_sheet_compose.managed = g_sheet_compose.asynchronous = false;
         g_sheet_compose.next_entry                             = 0;
+        g_sheet_compose.layer_cursor                           = {};
+        g_sheet_occlusion                                     = {};
         g_sheet_compose.phase                                  = SheetComposePhase::Begin;
         compose_status                                         = advance();
     }

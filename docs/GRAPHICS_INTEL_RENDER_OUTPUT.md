@@ -82,3 +82,125 @@ QEMU 的 CPU/VirGL 桌面像素对比只证明通用路径回归；Haswell 暂�
 owner/queue/compute/GGTT 用例、`test_intel_pixel.py`，以及 `run_graphics_desktop_gpu_qemu.py`。
 镜像通过 `./ninja -f build.ninja installer.iso` 构建，读回的内核和 graphics.sys 必须与实际
 桌面测试二进制相符；安装器启动检查与完整安装验收须分别记录。
+
+## 后续实机回退与修复
+
+用户再次更新的两份日志均在第一项 RCS source-over 测试中拒绝：`format=1 swap=0 mode=0
+alias=0 byte=4 expected=148 observed=68`，完成状态为 `G2D_DEVICE_LOST (-5)`。BCS 自测仍成功。
+`68` 等于该测试目标缓冲区原来第 4 字节，说明至少这个像素没有得到预期更新；这不能单凭
+一个字节唯一确定是调度、payload、数据访问或缓存问题。RCS 的实际硬件混色仍未验收通过。
+此时根本没有到达显示配置步骤，不能再将这轮失败解释为显示布局未支持。
+
+该轮 full 最大 compose-wall 为 278.52 / 276.70 ms，fbdev-copy 为 133.53 / 132.49 ms；
+两个文件仍是 `caps=0 device=0 cpu=0`。它们不能作为 GPU 渲染变慢的测量。
+
+`f67e9b66` 在已完成的 RCS 像素拒绝后停止两套引擎、释放旧私有资源，再重建 BCS。
+用户反馈该版本的安装环境出现约 1 秒的刷新，尚无该次启动日志证明具体失败步骤。
+该恢复范围过大：RCS 正确性检查失败不应额外撤销已经验证的 BCS 所有权。
+
+当前处理只停止并确认 RCS，释放它的 context/ring/status/compute 和未发布的自测 Surface。
+BCS ring、状态页、GT forcewake、PCI bus master、GGTT arena 和固件显示持续保留，
+没有第二次 BCS start，也不关闭 BCS control。随后在同一 BCS 上复测设备像素；复测使用
+不同的私有 ticket generation，ring 内部序号持续递增，避免重用已经接受的 fence。
+只有复测成功才注册 fill/blit，不公布 composite，也不在本轮启动重试 RCS。
+`RCS pixel rejection disable` 和 `retained BCS self-test` 分别记录两步结果。
+停止失败、超时、丢失 mode 或未知 DMA 继续隔离并保留相关资源；BCS 复测失败不公布能力。
+已经接受的任务没有被 CPU 重放。
+
+RCS 完整自测前增加 8×2、64 字节 pitch 的独立填色探测，检查全部 64 个可见字节和不变的
+padding，不读取源像素、不做除法。`RCS fill probe changed/first-mismatch` 用于区分基本
+dispatch/store 与复杂混色。通过后才运行原来的全部 alpha 检查；Skylake 的完整成功路径
+现在合计 89 次 dispatch / 61 个 fence，Haswell 原计数不变。基本执行问题没有被降低的
+像素检查掩盖；实际硬件表现仍须通过下一轮日志判断。
+
+即使最终没有渲染器，只要停止确认完成且后端确认固件输出仍安全，显示服务也保留 RAM
+mirror 和局部 CPU 输出。它避免回到原先的直接固件 framebuffer 合成；尚未建立 owner 的
+早期失败继续保留旧直接输出行为。未确认的 DMA 仍不得重新输出或释放资源。
+
+设备模型覆盖填色错误、完成但完全不写像素、后续混色错误、别名快照后的错误、BCS 复测
+分配失败和 RCS 停止拒绝。成功降级必须只有一次 BCS start、没有关闭 BCS 或 forcewake、
+固件像素不变、没有遗留 RCS 自测分配，并且仍可完成 BCS fill / CPU alpha / BCS blit。
+最终像素与 CPU 参考一致，设备和 CPU 命令计数分别为 2 和 1。失败用例验证不公布能力与
+必要的资源保留。启动状态测试检查 CPU mirror 的目标指针与停止确认，不仅检查日志文本。
+安装器源码与二进制保持 `f67e9b66`；此修正不包含安装界面改动。模型通过不等于 6300U
+实机性能通过，须以新版本设备日志与实际画面核验。
+
+## USB v2 日志后的像素与地址字段修复（2026-11-22）
+
+本轮实机已经注册 BCS fill/blit，RCS fill 探测仍仅改变预期字节的一半；显示拒绝原因为
+`primary-live-address reg=701ac value=20 expected=0`。全屏测试和用户反馈仍有明显卡顿。
+本轮原始日志归档于本地 `out/6300u-pixel-lanes-20261122/hardware-log/`。
+
+两个独立问题按 Intel 公开 PRM 的字段与指令约束修正：
+
+- [Skylake Vol. 7 p. 768](https://cdrdv2.intel.com/v1/dl/getcontent/685888) 规定 packed V/UV
+  integer immediate 的目标必须 128-bit 对齐且为 word 步长。原 `mov r2<1>:ud ...:v`
+  使用 DWord 步长；新程序先在独立的 `r9<1>:uw` 生成八个 word，再扩为八个 DWord。
+  所有八种模式、Haswell/Skylake 原生字节同步重生成。新解释器使用寄存器字节宽度，覆盖
+  word 到 DWord 的扩展；旧 packed MOV 的 stride 和错位目标均被拒绝。
+- [Skylake Vol. 2c p. 606](https://cdrdv2.intel.com/v1/dl/getcontent/685882) 将 `PLANE_SURFLIVE`
+  地址定义为 `[31:12]`，低位为保留位。准入、运行验证、翻页完成等待和固件恢复统一使用
+  地址掩码 `0xfffff000`，不读取有副作用的 `PLANE_SURF`。真实地址、GGTT PTE、显示电源、
+  pitch、格式、其他平面、PSR/FBC/scaler 及失效后资源隔离仍按原规则检查。
+
+显示模型增加保留位 `0x20`、`0xff0` 及翻页后低位变化，仍验证真实地址变化被拒绝、翻页
+超时不释放 scanout、恢复后固件画面与页表保持。反向对照使用旧显示实现，验证同一硬件
+保留位会触发旧版拒绝。程序验证另对实际旧 MOV 字节执行独立 IGA 解码并检查非法步长。
+这些对照不能证明旧 EU 指令在硅片上的唯一表现，也不能证明它是本次半幅写入的唯一原因。
+
+更新仅替换 USB 数据卷中的 `/system/mod/graphics.sys`，沿用 USB v2 的 EFI、绑定、内核和
+账号。更新包的 `update/system` 用于覆盖 USB 根目录，`rollback/system` 包含原 v2 模块。
+CPU/RCS 像素自测仍完整执行，失败时保留原 BCS，尚不能把此候选记为实机性能通过。
+
+## USB v3 实机结果与局部传输（2026-11-22）
+
+下一轮 6300U 日志（SHA256 `43124025d51a26063633e36b8db145789c7a68622f6136ac2a6d20005e7c34e5`）
+已确认 RCS 全像素自测、显示配置和原生画面均成功。full/drag/move 均为 `caps=7`、
+`cpu=0`，但仍有明显延迟，不能把 GPU 路径启用等同于性能验收。
+
+Skylake 现在提供现有 ABI 3 的 `upload_region` 与显示扩展 `present_damage`。CPU 完整副本
+保持不变，驱动只上传声明区域；读回也只对所读区域的缓存行同步。局部 CPU 写入前先
+失效相交缓存行，避免部分行的写分配覆盖 GPU 在同一行中写入的其他像素，写入后再次
+同步。缓存行遍历去重，行间未涉及的空间不作同步。
+
+两块私有 scanout 分别累计自上次显示后未应用的损伤。每次将新损伤加入两块的记录，只
+复制后台槽的累计区域，成功翻页后清空该槽。不能只复制当前帧的损伤，因为后台槽可能
+仍是两帧前的内容。两个槽初次使用均完整初始化，保留固件 pitch padding；未知、空或
+越界损伤使用完整画面。失败时不清除记录，原有地址验证、超时隔离和固件恢复继续生效。
+
+缓存同步按 CPU 的 CPUID 检查 CLFLUSHOPT 支持及 64-byte 行大小；不支持时继续使用
+CLFLUSH。批量 CLFLUSHOPT 后执行 SFENCE，并保留原 CPU 读写屏障，之后才允许 DMA
+发布或 CPU 读回。依据 [Intel SDM Volume 2 的 CLFLUSHOPT 定义](https://cdrdv2-public.intel.com/835757/325383-sdm-vol-2abcd.pdf)
+及 [优化手册的缓存行写回章节](https://cdrdv2-public.intel.com/821612/248966-Optimization-Reference-Manual-V1-050.pdf)。
+不改变 DMA 映射的内存类型、MOCS、GPU 缓存策略或硬件自测准入。
+
+`test_intel_cache.py` 用逐字节参考集合检查实际缓存行遍历及 CPUID 准入。
+Skylake 设备模型执行五次含不相交区域的更新，核对每次显示的全部像素、填充字节、
+实际 BCS 复制区域及局部读回，覆盖双槽交替、初次全量和无效损伤回退。镜像路径测试
+同时检查 Intel 和 VMware 的局部复制、队列忙时完整重试及真实错误计数。
+USB v4 仍只更新 `/system/mod/graphics.sys`，其性能改善须由 6300U 新日志和画面验证。
+
+## USB v5 局部刷新范围
+
+v4 实机已确认 CLFLUSHOPT 生效，GPU 混色及显示正常。v5 保持同一内核和设备初始化，
+优化产品合成器的源图范围、复用与小区域选择，不改硬件像素程序或显示翻页规则。
+Peek 借用仅覆盖当前损伤，偏移与 stride 在进入源图池前验证；每条命令仍由 CPU/GPU 的
+相同裁剪规则约束。源图地址只用于选择复用槽，不用于跳过内容验证。空闲源图写入租约
+仍由核心 API 管理，在途命令继续持有其资源，PENDING 恢复不能重放已接受的命令。
+
+鼠标小区域允许 CPU 快速合成，随后仍交给原生显示；全屏和大面积窗口混色继续使用
+RCS。CPU/GPU 路径切换与 Peek 像素由生产合成器测试核对。USB 更新包仅覆盖图形模块，
+回退模块为已完成此次实机测试的 v4，实际拖动改善仍需新一轮同机测试。
+
+## USB v6：减少遮挡绘制与短任务等待（2026-11-22）
+
+v5 实机日志证明 CPU 小区域、RCS 混色和原生显示均在运行，但拖动仍慢。v6 的桌面计划
+只基于已捕获的私有像素判断遮挡：上层完整覆盖的 32×32 tile 内所有 alpha 都为 255
+时，下层才可省略。图层顺序、RGB/alpha 公式和 Peek 标记语义不变。GPU 只接收可见片段
+对应的 managed Source；原始 SHEET/借用像素不传入队列。初始化和片段计算均在元数据
+锁外，计划存储由现有独占合成门保护；未接受片段的游标不推进。
+
+Skylake 等待函数增加有限短轮询，随后恢复原有睡眠等待。完整 GPU fence、BCS/RCS
+状态、显示地址与页表检查以及超时隔离仍按原条件执行。硬件像素程序不变，完整自测保留。
+这版更新仍仅替换 USB 的图形模块，回退文件为 v5；不更换 EFI、内核或根分区绑定。
+已完成软件检查不等于 6300U 实机拖动验收。

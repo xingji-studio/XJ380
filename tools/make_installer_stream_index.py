@@ -390,18 +390,68 @@ def bind(metadata_path, image, output, crc, boot_files=False):
     print(f"stream index: {output.stat().st_size} resident bytes, {len(extents)} source extents, {size} on-media bytes")
 
 
+def files(metadata_path, source, output, crc, boot_root=None):
+    """Version 3 binds logical stream ranges to named files, never disk sectors.
+
+    The fixed file IDs are shared with the native reader: system PAK, EFI
+    loader, installed kernel. Reformatting/copying the carrier cannot change
+    these offsets within the individual files.
+    """
+    data = metadata_path.read_bytes()
+    if len(data) < 128 or len(data) > MAX_INDEX or data[:8] != MAGIC or \
+            crc.digest(data[:124]) != struct.unpack_from("<I", data, 124)[0] or \
+            crc.digest(data[128:]) != struct.unpack_from("<I", data, 120)[0]:
+        raise ValueError("invalid prepared source metadata")
+    count, start, length, boot_start, boot_bytes, end = struct.unpack_from("<QQQQQQ", data, 32)
+    if count or start != 128 or boot_start != start + length or boot_bytes or end != boot_start or end != len(data):
+        raise ValueError("file-addressed media requires a single ext4 system package")
+    size = source.stat().st_size
+    if not size or size != struct.unpack_from("<Q", data, 24)[0] or size > 0xffffffff:
+        raise ValueError("source file changed before file binding")
+    bindings = [(0, 0, size)]
+    boot = b""
+    if boot_root is not None:
+        entries = [encoder.Entry(path, encoder.DIRECTORY, mode=0o755)
+                   for path in (b"/", b"/EFI", b"/EFI/XJ380")]
+        for identity, name in enumerate(("BOOTX64.EFI", "kernel.krl"), 1):
+            path = boot_root / "EFI/XJ380" / name
+            amount = path.stat().st_size
+            if amount < 64 or amount > 100 * 1024 * 1024:
+                raise ValueError("invalid independent boot file budget")
+            state = 0xffffffff
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    state = crc.update(state, chunk)
+            descriptor = struct.pack("<QQII", size, amount, state ^ 0xffffffff, 0)
+            entries.append(encoder.Entry(("/EFI/XJ380/" + name).encode(), encoder.REGULAR,
+                                         descriptor, mode=0o644))
+            bindings.append((size, identity, amount))
+            size += amount
+        boot = encoder.encode(entries)
+    if size > 0xffffffff:
+        raise ValueError("logical source stream exceeds 4 GiB")
+    atomic(output, encode_catalog(data[start:start + length], boot, size, bindings, crc, version=3))
+    print(f"file stream index: {output.stat().st_size} resident bytes, {len(bindings)} files, {size} source bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "bind"))
+    parser.add_argument("command", choices=("prepare", "bind", "files"))
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--boot-files", action="store_true", help="index the independent EFI/XJ380 file tree")
+    parser.add_argument("--payload", type=Path, help="original system PAK for file-addressed media")
+    parser.add_argument("--boot-root", type=Path, help="independent EFI/XJ380 file tree")
     args = parser.parse_args()
     crc = CRC()
     try:
         if args.command == "prepare":
             prepare(args.source, args.output, crc)
+        elif args.command == "files":
+            if args.payload is None:
+                parser.error("files requires --payload")
+            files(args.source, args.payload, args.output, crc, args.boot_root)
         else:
             assert args.image, "--image is required for binding source extents"
             bind(args.source, args.image, args.output, crc, args.boot_files)

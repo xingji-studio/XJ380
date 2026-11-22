@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -262,7 +263,7 @@ def copy_system_apps(root: Path) -> None:
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
-                 "shortcutprops"):
+                 "shortcutprops", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
@@ -308,6 +309,12 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/ide/PROVENANCE.md"), ide_notices)
     cp(provider_path("driver/ide/SOURCE.json"), ide_notices)
     ntfs_notices = root / "system/licenses/native-ntfs"
+    iso_notices = root / "system/licenses/native-iso9660"
+    mkdir(iso_notices)
+    cp(provider_path("LICENSE"), iso_notices / "LICENSE")
+    for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json"):
+        cp(provider_path("driver/fs/iso9660") / name, iso_notices)
+    cp(provider_path("docs/ISO9660.md"), root / "system/docs/ISO9660.md")
     mkdir(ntfs_notices)
     for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
                  "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
@@ -525,6 +532,18 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     reset_dir(vdisk_root, explain_fix=True)
 
 
+def portable_usb() -> None:
+    # One disposable stage, removed after success or failure. The completed
+    # regular image is the only large retained artifact.
+    image = ROOT / env("USB_IMAGE", "XJ380-USB.img")
+    with tempfile.TemporaryDirectory(prefix="xj380-usb-stage-", dir=env("USB_WORK_DIR", "/var/tmp")) as folder:
+        root = Path(folder) / "root"
+        stage_full_system(root, include_linux_compat=True, filesystem="fat32")
+        run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
+             "--size-mib", env("USB_SIZE_MIB", "auto"), "--esp-mib", env("USB_ESP_MIB", "64"),
+             "--spare-mib", env("USB_SPARE_MIB", "128")])
+
+
 def prepare_fat32_installer_boot(root: Path) -> None:
     # Firmware can expose both FAT volumes. Only the ESP should carry the
     # default EFI entry; keep the coordinator's source bytes elsewhere on root.
@@ -615,11 +634,19 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
+def qemu_use_sudo() -> bool:
+    if "SUDO" in os.environ:
+        return env_bool("SUDO", "0")
+    return env_bool("KVM", "1") and not os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
 def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
     """Use the same executable, identity and audio environment for probes and the VM."""
     audio_env = audio_env or {}
-    if env_bool("SUDO", "1"):
-        settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
+    if qemu_use_sudo():
+        settings = {"DISPLAY": env("DISPLAY", "")}
+        if os.environ.get("XAUTHORITY"):
+            settings["XAUTHORITY"] = os.environ["XAUTHORITY"]
         for name in ("GDK_BACKEND", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
                      "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
                      "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
@@ -636,7 +663,7 @@ def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool
 
 
 def qemu_audio_drivers() -> set[str]:
-    if env_bool("SUDO", "1"):
+    if qemu_use_sudo():
         # Let sudo use the terminal before any timeout or captured probe I/O.
         # Password entry must not consume the QEMU initialization deadline.
         try:
@@ -1073,8 +1100,10 @@ def check_tools() -> None:
                         "打包内置二进制资源", "sudo apt install binutils")
     check_required_tool(missing, "nasm", [env_tool("NASM", prefix + "nasm"), "nasm"], "编译 NASM 汇编",
                         "sudo apt install nasm")
-    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 Bash/glibc 运行时包",
+    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 XBPS 运行时包",
                         "sudo apt install zstd")
+    check_required_tool(missing, "dpkg-deb", ["dpkg-deb"], "读取锁定的 glibc DEB 运行时包",
+                        "sudo apt install dpkg")
     rustc = check_required_tool(missing, "rustc", [env_tool("RUSTC", "rustc"), "rustc"],
                                 "编译 Rust no_std 用户态应用", "rustup toolchain install stable")
     check_required_tool(missing, "x86_64-w64-mingw32-gcc", ["x86_64-w64-mingw32-gcc"], "编译 UEFI bootloader",
@@ -1184,6 +1213,7 @@ def main() -> None:
         "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,
         "installer-iso": installer_iso,

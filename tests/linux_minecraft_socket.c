@@ -35,9 +35,27 @@ int socket_main(void)
         return report("MINECRAFT_SOCKET_FAIL SO_TYPE\n", 1);
     if (call(55, fd, 1, 9999, (long)&send, (long)&length, 0) != -92)
         return report("MINECRAFT_SOCKET_FAIL unknown option\n", 1);
+    // Netty's TCP_NODELAY request must reach the actual TCP PCB. A successful
+    // no-op setter previously left game updates waiting in Nagle's queue.
+    int requested[] = {1, -1, 0};
+    for (unsigned i = 0; i < sizeof(requested) / sizeof(requested[0]); ++i)
+    {
+        int actual = -1;
+        length = sizeof(actual);
+        if (call(54, fd, 6, 1, (long)&requested[i], sizeof(int), 0) != 0 ||
+            call(55, fd, 6, 1, (long)&actual, (long)&length, 0) != 0 ||
+            (actual != 0) != (requested[i] != 0) || length != sizeof(int))
+            return report("MINECRAFT_SOCKET_FAIL TCP_NODELAY state\n", 1);
+    }
+    if (call(54, fd, 6, 1, (long)&type, 1, 0) != -22)
+        return report("MINECRAFT_SOCKET_FAIL TCP_NODELAY short value\n", 1);
+    long udp = call(41, 2, 2, 17, 0, 0, 0);
+    if (udp < 0 || call(54, udp, 6, 1, (long)&type, sizeof(int), 0) != -92 ||
+        call(3, udp, 0, 0, 0, 0, 0) != 0)
+        return report("MINECRAFT_SOCKET_FAIL TCP_NODELAY on UDP\n", 1);
     if (call(3, fd, 0, 0, 0, 0, 0) != 0)
         return report("MINECRAFT_SOCKET_FAIL close\n", 1);
-    return report("MINECRAFT_SOCKET_PASS TCP send/receive capacities and errors\n", 0);
+    return report("MINECRAFT_SOCKET_PASS TCP capacities, NODELAY toggle and errors\n", 0);
 }
 
 __asm__(".global _start\n_start:\nand $-16,%rsp\ncall socket_main\nmov %eax,%edi\nmov $60,%eax\nsyscall\nud2\n");

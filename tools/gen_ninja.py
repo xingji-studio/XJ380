@@ -633,6 +633,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     console_core = core_objs + [constart_obj]
     browser_core = core_objs
 
+    # Reuse the provider's direct ISO-file mount command with the product's
+    # ordinary startup, so it also runs from an existing terminal session.
+    targets.append(user_simple_app(n, "mountiso.elf", "OpenXJ380/user/mountiso.cpp", core_objs, liballoc, common_implicit))
+
     # Single-source GUI utilities share the same compile/link path.  Keeping
     # this table compact makes newly added applets easy to compare.
     n.comment("USER APPS: single-source GUI utilities")
@@ -1304,6 +1308,9 @@ def main() -> None:
     if (ext4_provider / "driver/fs/ntfs").is_dir():
         subprocess.run([sys.executable, str(ext4_provider / "tools/check_ntfs_sources.py"),
                         "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
+    if (ext4_provider / "driver/fs/iso9660").is_dir():
+        subprocess.run([sys.executable, str(ext4_provider / "tools/check_iso9660_sources.py"),
+                        "--root", str(ext4_provider)], check=True, stdout=subprocess.DEVNULL)
     root_source_roots = [f"{provider_base}/{item}" for item in provider_config["provider_roots"]]
     root_source_roots.extend(str(item) for item in provider_config["local_overrides"])
     nasm_files, asm_files, c_files, cpp_files = collect_openxj380_sources()
@@ -1620,6 +1627,14 @@ def main() -> None:
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
+    )
+    n.build(
+        ["usb.img", "XJ380-USB.img"],
+        "python_cmd",
+        all_deps,
+        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+                  "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
+        variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
     )
     n.build(
         ["installer.system.stage", "out/system-payload.pak",

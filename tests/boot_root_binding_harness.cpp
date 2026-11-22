@@ -331,7 +331,9 @@ static void test_legacy_copy_boundary()
 {
     static_assert(BOOT_CONFIG_LEGACY_BYTES == 2176);
     static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 == __builtin_offsetof(BOOT_CONFIG, installer_handoff));
-    static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 + sizeof(XJ_INSTALLER_HANDOFF) == sizeof(BOOT_CONFIG));
+    static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 + sizeof(XJ_INSTALLER_HANDOFF) ==
+                  __builtin_offsetof(BOOT_CONFIG, acpi_rsdp));
+    static_assert(__builtin_offsetof(BOOT_CONFIG, acpi_rsdp) + sizeof(uint64_t) == sizeof(BOOT_CONFIG));
     auto old = new unsigned char[BOOT_CONFIG_LEGACY_BYTES];
     std::memset(old, 0x5a, BOOT_CONFIG_LEGACY_BYTES);
     uint64_t flags = BOOT_FLAG_INSTALLER | BOOT_FLAG_VERBOSE;

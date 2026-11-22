@@ -16,6 +16,9 @@ constexpr uint32_t kPosition = 0x7018c, kSize = 0x70190;
 constexpr uint32_t kSource = 0x6001c, kPower = 0x45400;
 constexpr uint32_t kFbc = 0x43208, kPsr = 0x6f800, kPsrState = 0x6f840, kDcState = 0x45504;
 constexpr uint32_t kScanoutTailPages = 136, kScanoutAlignment = 256 * 1024;
+// PLANE_SURFLIVE[31:12] is the address; low bits are reserved (PRM Vol. 2c p. 606).
+// Read-only observations must not treat unspecified reserved values as address bits.
+constexpr uint32_t kLiveAddressMask = 0xfffff000U;
 
 G2DStatus reject_display(const char *reason, uint32_t offset, uint64_t value, uint64_t expected)
 {
@@ -82,7 +85,8 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         return false;
     };
     if (!match(kOffset, ~0U, 0, "primary-offset") || !match(kPosition, ~0U, 0, "primary-position") ||
-        !match(kSize, ~0U, size, "primary-size") || !match(kLive, ~0U, uint32_t(address), "primary-live-address") ||
+        !match(kSize, ~0U, size, "primary-size") ||
+        !match(kLive, kLiveAddressMask, uint32_t(address), "primary-live-address") ||
         !match(kSource, ~0U, (desc.width - 1) << 16 | (desc.height - 1), "pipe-source") ||
         !match(kFbc, kEnable, 0, "framebuffer-compression") || !match(kPsr, 3U << 30, 0, "panel-self-refresh") ||
         !match(kPsrState, 7U << 29, 0, "panel-self-refresh-state") ||
@@ -220,7 +224,7 @@ G2DStatus SkylakeBootDisplay::validate() const
     const G2DStatus result = validate_static();
     if (result != G2D_OK || flip_uncertain_) return result == G2D_OK ? G2D_DEVICE_LOST : result;
     const uint64_t expected = front_ < 2 ? scanouts_[front_].address : target_.address;
-    return io_.read(io_.context, kLive) == expected ? G2D_OK : G2D_DEVICE_LOST;
+    return (io_.read(io_.context, kLive) & kLiveAddressMask) == expected ? G2D_OK : G2D_DEVICE_LOST;
 }
 
 G2DStatus SkylakeBootDisplay::flip_to_scanout(uint32_t index)
@@ -231,7 +235,7 @@ G2DStatus SkylakeBootDisplay::flip_to_scanout(uint32_t index)
     if (front_ == index) return G2D_OK;
     io_.write(io_.context, kSurface, uint32_t(scanouts_[index].address));
     const uint64_t start = io_.now(io_.context);
-    while (io_.read(io_.context, kLive) != scanouts_[index].address)
+    while ((io_.read(io_.context, kLive) & kLiveAddressMask) != scanouts_[index].address)
     {
         const uint64_t now = io_.now(io_.context);
         if (now < start || now - start >= kFlipTimeoutNs)
@@ -256,14 +260,14 @@ G2DStatus SkylakeBootDisplay::restore_firmware()
     flip_uncertain_ = true;
     io_.write(io_.context, kSurface, uint32_t(target_.address));
     const uint64_t start = io_.now(io_.context);
-    while (io_.read(io_.context, kLive) != target_.address)
+    while ((io_.read(io_.context, kLive) & kLiveAddressMask) != target_.address)
     {
         const uint64_t now = io_.now(io_.context);
         if (now < start || now - start >= kFlipTimeoutNs) return G2D_TIMED_OUT;
         io_.sleep(io_.context, kFlipPollNs);
     }
     result = validate_static();
-    if (result != G2D_OK || io_.read(io_.context, kLive) != target_.address)
+    if (result != G2D_OK || (io_.read(io_.context, kLive) & kLiveAddressMask) != target_.address)
         return result == G2D_OK ? G2D_DEVICE_LOST : result;
     front_          = ~uint32_t(0);
     flip_uncertain_ = false;

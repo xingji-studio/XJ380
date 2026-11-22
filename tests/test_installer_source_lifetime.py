@@ -63,7 +63,7 @@ void llist_append(llist_header *, llist_header *);
             (work / "task/pcb.h").write_text("""#pragma once
 #include <cstdint>
 enum TaskStatus { RUNNING, DEATH, OUT };
-enum { TASK_KERNEL_LEVEL = 0, TASK_USER_LEVEL = 3 };
+enum { TASK_KERNEL_LEVEL = 0, TASK_IDLE_LEVEL = 1, TASK_USER_LEVEL = 3 };
 struct Task { uint64_t tid; TaskStatus status; unsigned task_level = TASK_KERNEL_LEVEL, ime_storage_depth = 0; };
 using tcb_t = Task *;
 tcb_t get_current_task();
@@ -105,7 +105,8 @@ int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExten
                      "owner_death", "owner_reuse", "foreign_token", "shared_lease", "scan_lease", "registration",
                      "management_busy", "existing_shared", "existing_exclusive", "no_current_task",
                      "registration_stream", "readonly_stream", "readonly_source_fault", "stream_writable",
-                     "usb_stream", "usb_unguarded", "usb_disconnected", "usb_midread_disconnect")
+                     "usb_stream", "usb_unguarded", "usb_disconnected", "usb_midread_disconnect",
+                     "boot_owner_stream")
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             for case in cases:

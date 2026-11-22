@@ -93,7 +93,8 @@ static void blk_free_bounce(void *,size_t) {}
 struct PolicyBoot { uint64_t boot_flags; };
 static PolicyBoot *EFI_BC;
 static bool partition_runtime_ready=true, last_automount;
-static unsigned scans;
+static unsigned scans, iso_mounts;
+static void iso9660fs_try_automount(size_t) { ++iso_mounts; }
 constexpr uint64_t BOOT_FLAG_INSTALLER=1;
 static void partition_scan_single_device(size_t, bool automatic) { ++scans; last_automount=automatic; }
 static usb_device *disconnect_during_io;
@@ -141,10 +142,10 @@ int main() {
     device_ctl[5].flag=1; device_ctl[5].sector_size=512;
     assert(!rw_device(5,0,readonly_buffer,1,0) && !allocations);
     assert(!rw_device(-1,0,readonly_buffer,1,0) && !allocations);
-    partition_device_added(7); assert(last_automount && scans==1);
+    partition_device_added(7); assert(last_automount && scans==1 && iso_mounts==1);
     PolicyBoot boot{BOOT_FLAG_INSTALLER}; EFI_BC=&boot;
-    partition_device_added(7); assert(!last_automount && scans==2);
-    boot.boot_flags=0; partition_device_added(7); assert(last_automount && scans==3);
+    partition_device_added(7); assert(!last_automount && scans==2 && iso_mounts==1);
+    boot.boot_flags=0; partition_device_added(7); assert(last_automount && scans==3 && iso_mounts==2);
     pci_device_t pci; xhci_controller controller{&pci}; xhci_slot_state slot;
     slot.msc.slot=&slot; slot.msc.controller=&controller;
     usb_device device{&controller,&slot}; g_usb_msc_by_drive[7]=&slot.msc;

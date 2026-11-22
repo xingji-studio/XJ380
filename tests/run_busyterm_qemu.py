@@ -86,11 +86,12 @@ def prepare_stage(stage, work):
     build.stage_full_system(stage, include_linux_compat=False)
     desktop = stage / "users/runtimeprobe/desktop"
     desktop.mkdir(parents=True)
-    shutil.copy2(ROOT / "out/busyterm.elf", desktop / "busyterm.elf")
-    # Place the unchanged ELF outside the two ordinary terminal windows. Icon
-    # layout belongs to the user home, rather than to the desktop directory.
+    (desktop / "busyterm.jlo").write_text(json.dumps({
+        "Path": "/apps/busyterm/busyterm.elf", "Icon": "/system/resources/icon/terminal.png"}) + "\n")
+    # Launch the installed application through an ordinary desktop shortcut.
+    # Icon layout belongs to the user home, rather than to the desktop directory.
     (desktop.parent / "desktop_icons.dat").write_bytes(
-        struct.pack("<III256si", 0x49434f4e, 1, 1, b"busyterm.elf", 62))
+        struct.pack("<III256si", 0x49434f4e, 1, 1, b"busyterm.jlo", 62))
     (desktop.parent / ".bashrc").write_text(
         "if [ ! -f /users/runtimeprobe/.latency-tested ]; then\n"
         "  /apps/glibc-host/latency\n"
@@ -104,7 +105,7 @@ def prepare_stage(stage, work):
     preferences = json.loads(settings.read_text()) if settings.exists() else {"input_method": {}}
     preferences["input_method"]["mode"] = "en"
     settings.write_text(json.dumps(preferences, ensure_ascii=False, indent=2) + "\n")
-    # Exercise the current host's libc as well as the locked Void runtime. On
+    # Exercise the current host's libc as well as the locked image runtime. On
     # Ubuntu 22.04 its loader makes the formerly broken AT_EMPTY_PATH syscall.
     probe = stage / "apps/glibc-host"
     probe.mkdir()
@@ -228,13 +229,18 @@ def read_result(root, name):
 def boot_case(image, folder, rescue, latency_only=False):
     folder.mkdir()
     vm = TerminalVM(folder)
-    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", "4",
-               "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
-               f"unix:{folder}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
-               "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
-               "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
-    (folder / "command.json").write_text(json.dumps(command, indent=2) + "\n")
-    with (folder / "qemu.log").open("wb") as output:
+    # Images and screenshots may live on /mnt/c when /tmp has little space;
+    # only the Unix socket needs a Linux filesystem under WSL.
+    with tempfile.TemporaryDirectory(prefix="xj380-busyterm-monitor-", dir="/tmp") as monitor_directory, \
+            (folder / "qemu.log").open("wb") as output:
+        monitor = Path(monitor_directory) / "hmp.sock"
+        (folder / "hmp.sock").symlink_to(monitor)
+        command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", "4",
+                   "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
+                   f"unix:{monitor},server=on,wait=off", "-no-reboot", "-serial", "file:" + str(folder / "serial.log"),
+                   "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
+                   "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
+        (folder / "command.json").write_text(json.dumps(command, indent=2) + "\n")
         vm.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                       cwd=ROOT, env={**os.environ, "TMPDIR": str(folder)})
         try:
@@ -243,7 +249,7 @@ def boot_case(image, folder, rescue, latency_only=False):
                 vm.key("ret")
             vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
             next_login_check = 0.0
-            def login_ready():
+            def login_form_visible():
                 nonlocal next_login_check
                 if time.monotonic() < next_login_check:
                     return False
@@ -251,15 +257,35 @@ def boot_case(image, folder, rescue, latency_only=False):
                 width, height, pixels = read_ppm(vm.screenshot("login-ready"))
                 if (width, height) != (1280, 768):
                     return False
+                # Wait for the password control before sending input.
                 return all(min(pixels[(182 * width + x) * 3:(182 * width + x) * 3 + 3]) > 220
                            for x in (155, 380))
-            vm.wait(login_ready, 120, "login-password-control")
-            vm.click(210, 180)
+            vm.wait(login_form_visible, 120, "login-password-control")
             vm.screenshot("ordinary-login")
-            vm.text("shell123")
+            vm.click(210, 180)
+            time.sleep(1)
+            for character in "shell123":
+                vm.key(character)
+                time.sleep(.8)
             vm.key("ret")
             vm.wait(lambda: "Process login exit" in vm.serial(), 90, "password-login")
-            time.sleep(3)
+            next_desktop_check = 0.0
+            def desktop_shortcut_visible():
+                nonlocal next_desktop_check
+                if time.monotonic() < next_desktop_check:
+                    return False
+                next_desktop_check = time.monotonic() + 2
+                width, height, pixels = read_ppm(vm.screenshot("desktop-ready"))
+                if (width, height) != (1280, 768):
+                    return False
+                def pixel(x, y):
+                    return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+                # The fixture's installed terminal icon has a gray interior
+                # and black left border. Login exit alone does not prove the
+                # desktop has published this shortcut yet.
+                return (all(min(pixel(x, y)) > 180 for x, y in ((1162, 275), (1190, 305))) and
+                        max(pixel(1145, 280)) < 80)
+            vm.wait(desktop_shortcut_visible, 90, "desktop-shortcut")
             vm.screenshot("ordinary-desktop")
             for instance in range(1, 2 if rescue else 3):
                 vm.click(1175, 287, double=True)
@@ -286,6 +312,7 @@ def boot_case(image, folder, rescue, latency_only=False):
                     vm.line("echo $BASH_VERSION > /users/runtimeprobe/bash" + str(instance) + ".txt")
                     if instance == 1:
                         vm.line("/apps/glibc-host/probe > /users/runtimeprobe/stat.txt")
+                        vm.line("/usr/lib/libc.so.6 > /users/runtimeprobe/glibc.txt")
                 vm.screenshot("session-" + str(instance))
             if not latency_only:
                 assert "busyterm: shell exited" not in vm.serial(), "a shell exited before the explicit exit command"
@@ -322,14 +349,18 @@ def main():
                         help="verify a copy of an existing GPT ext4 image; its system files and original remain unchanged")
     parser.add_argument("--latency-only", action="store_true",
                         help="measure the PTY probe in one ordinary GUI session without the recovery case")
+    parser.add_argument("--work-dir", type=Path,
+                        help="parent for disposable staging trees and images; only monitor sockets use /tmp")
     args = parser.parse_args()
     evidence = args.artifact_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     result = {"status": "FAIL", "production_login": True, "production_busyterm": True,
-              "replaced_kernel_or_application": False}
+              "terminal_executable": "/apps/busyterm/busyterm.elf", "replaced_kernel_or_application": False}
     try:
-        # HMP uses Unix sockets, which WSL's /mnt/c filesystem cannot bind.
-        with tempfile.TemporaryDirectory(prefix="xj380-busyterm-qemu-", dir="/tmp") as temporary:
+        if args.work_dir:
+            args.work_dir = args.work_dir.resolve()
+            args.work_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="xj380-busyterm-qemu-", dir=args.work_dir or "/tmp") as temporary:
             work = Path(temporary)
             stage = work / "root"
             prepare_stage(stage, work)
@@ -376,6 +407,11 @@ def main():
             assert all(version.startswith("5.3") for version in versions), versions
             host_probe = read_result(extracted, "stat.txt")
             assert host_probe.startswith("fstatat-host-ok "), host_probe
+            glibc_report = read_result(extracted, "glibc.txt")
+            glibc_version = next(p["version"] for p in terminal_runtime.load_lock()["packages"] if p["name"] == "glibc")
+            assert glibc_version.split("-")[0].split("_")[0] in glibc_report, glibc_report
+            result.update(bash_versions=versions, concurrent_sessions=2, glibc_version=glibc_version,
+                          glibc_report=glibc_report, host_libc_probe=host_probe)
             broken = work / "broken.img"
             # Recovery starts with the same prepared fixture, before test
             # output from normal login could change its startup conditions.
@@ -396,9 +432,7 @@ def main():
             if args.base_image:
                 assert terminal_runtime.digest(args.base_image) == before, "base image changed during regression"
                 result["base_image_unchanged"] = True
-            result.update(status="PASS", bash_versions=versions, concurrent_sessions=2,
-                          host_libc_probe=host_probe, loader_failure_rescue=True,
-                          exit_127_does_not_restart=True)
+            result.update(status="PASS", loader_failure_rescue=True, exit_127_does_not_restart=True)
     except Exception as error:
         result["error"] = str(error)
         raise

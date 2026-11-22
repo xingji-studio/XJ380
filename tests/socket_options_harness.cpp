@@ -42,10 +42,12 @@ bool copy_from_user_pagedir(void *, void *out, const void *in, size_t count)
     if (fail_copy || uintptr_t(in) < 4096) return false;
     memcpy(out, in, count); return true;
 }
-struct PCB { unsigned options = 0; bool nodelay = false; } pcb;
+struct PCB { unsigned options = 0; bool nodelay = false; int state = 0; } pcb;
 struct Connection { struct { PCB *ip; PCB *tcp; } pcb; int kind; } connection{{&pcb, &pcb}, 1};
 struct xj380_lwip_socket_t { Connection *conn; } socket_object{&connection};
 constexpr unsigned SOF_REUSEADDR = 4;
+constexpr int NETCONN_TCP = 1;
+constexpr int LISTEN = 1;
 #define NETCONNTYPE_GROUP(kind) (kind)
 int netconn_type(Connection *c) { return c->kind; }
 void lock_core() { assert(!spin_depth && !core_depth); ++core_depth; }
@@ -89,10 +91,19 @@ int main()
     for (int option : {SO_KEEPALIVE, SO_BROADCAST, 999})
         assert(!sys_setsockopt(7, SOL_SOCKET, option, &value, sizeof(value)));
     assert(!pcb.options);
+    assert(!sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value)) && pcb.nodelay);
+    value = 0;
     assert(!sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value)) && !pcb.nodelay);
+    value = -1;
+    assert(!sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value)) && pcb.nodelay);
     value = 0;
     assert(!sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value)) && !pcb.nodelay);
     int before = updates;
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 1) == uint64_t(-EINVAL));
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, nullptr, 4) == uint64_t(-EFAULT));
+    fail_copy = true;
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 4) == uint64_t(-EFAULT));
+    fail_copy = false;
     assert(!sys_setsockopt(7, SOL_SOCKET, 999, &value, sizeof(value)));
     assert(xj380_provider_setsockopt(&socket_object, SOL_SOCKET, 999, &value, sizeof(value)) == -ENOPROTOOPT);
     assert(sys_setsockopt(7, SOL_SOCKET, SO_REUSEADDR, &value, 1) == uint64_t(-EINVAL));
@@ -107,8 +118,14 @@ int main()
     assert(sys_setsockopt(7, SOL_SOCKET, SO_REUSEADDR, &value, 4) == uint64_t(-ENOTSOCK));
     node.type = file_socket;
     connection.kind = 2;
-    assert(!sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 4));
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 4) == uint64_t(-ENOPROTOOPT));
     connection.kind = 1;
+    pcb.state = LISTEN;
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 4) == uint64_t(-EINVAL));
+    pcb.state = 0;
+    connection.pcb.tcp = nullptr;
+    assert(sys_setsockopt(7, IPPROTO_TCP, TCP_NODELAY, &value, 4) == uint64_t(-ENOPROTOOPT));
+    connection.pcb.tcp = &pcb;
     assert(!socket_provider_register(&provider));
     assert(!socketfs_snapshot_setter(&provider));
     // An existing socket retains its extension after provider replacement.
