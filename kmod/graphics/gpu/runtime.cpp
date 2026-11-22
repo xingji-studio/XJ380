@@ -388,6 +388,12 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     }
 }
 
+bool graphics_gpu_prefer_copy_groups()
+{
+    return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.pci.vendor == 0x8086 &&
+           state.pci.device == 0x1916;
+}
+
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
     // Measured small-rectangle policy, owned by the same graphics worker as

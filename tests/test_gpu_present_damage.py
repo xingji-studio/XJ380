@@ -27,7 +27,7 @@ class GpuPresentDamageTests(unittest.TestCase):
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         pieces = [function(source, signature) for signature in (
             "void log_frame_complete(", "void report_frame_timing(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(", "G2DStatus present_firmware(", "G2DStatus present_accelerated(",
-            "bool graphics_gpu_prefer_cpu_compose(",
+            "bool graphics_gpu_prefer_cpu_compose(", "bool graphics_gpu_prefer_copy_groups(",
             "bool graphics_gpu_present_stats(", "void graphics_gpu_service(")]
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-present-damage-") as directory:
             work = Path(directory)

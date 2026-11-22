@@ -81,6 +81,15 @@ static void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     measured_frames.push_back(frame);
 }
 static bool small_compose_policy;
+static bool native_copy_groups_policy;
+static bool graphics_gpu_prefer_copy_groups()
+{
+    return native_copy_groups_policy;
+}
+static void graphics_diagnostics_printf(const char *, ...)
+{
+    assert(!spin_depth);
+}
 static bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
     return small_compose_policy && pixels && pixels <= 16384;

@@ -58,7 +58,7 @@ struct TestDisplayState
     FrameBufferConfig        mirror{};
     struct
     {
-        uint16_t vendor{};
+        uint16_t vendor{}, device{};
     } pci;
     CpuOutput               virtio_cpu, vmware_cpu;
     struct {
@@ -573,6 +573,17 @@ static void test_small_compose_policy()
     assert(!graphics_gpu_prefer_cpu_compose(1024));
     state.output = Output::Accelerated;
     state.pci.vendor = 0x8086;
+    state.pci.device = 0x1916;
+    assert(graphics_gpu_prefer_copy_groups());
+    state.pci.device = 0x1616;
+    assert(!graphics_gpu_prefer_copy_groups());
+    state.pci.device = 0x1916;
+    worker           = false;
+    assert(!graphics_gpu_prefer_copy_groups());
+    worker       = true;
+    state.output = Output::FirmwareRender;
+    assert(!graphics_gpu_prefer_copy_groups());
+    state.output = Output::Accelerated;
     assert(graphics_gpu_prefer_cpu_compose(1) && graphics_gpu_prefer_cpu_compose(16384));
     assert(!graphics_gpu_prefer_cpu_compose(0) && !graphics_gpu_prefer_cpu_compose(16385));
     for (uint16_t vendor : {uint16_t(0x1af4)})

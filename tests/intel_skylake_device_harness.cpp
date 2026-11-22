@@ -41,6 +41,7 @@ struct Device
     std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x18000000}, last_fence{};
     uint32_t                             flushes{}, fills{}, copies{}, barriers{}, fences{};
+    uint64_t                             render_pixels{};
     uint32_t                             render_draws{}, render_copies{}, render_fences{}, render_submissions{}, render_setups{};
     uint32_t                             allocations{}, releases{}, resets{}, elsp_count{}, elsp[4]{};
     uint64_t                             render_context{};
@@ -365,6 +366,7 @@ struct Device
         for (uint32_t i = 0; i < 8; ++i)
             params[i] = get32(curbe + i * 4);
         assert(params[4] && groups == (params[4] + 7) / 8 && rows == params[5]);
+        render_pixels          += uint64_t(params[4]) * rows;
         const auto raw_surface = [&](uint32_t binding) {
             const uint64_t state = heap + get32(heap + (get32(descriptor + 16) & 0xffe0U) + binding * 4);
             assert(get32(state) == ((4U << 29) | (0x1ffU << 18)));
@@ -1504,6 +1506,72 @@ void dual_engine_quarantine()
     }
 }
 
+void native_window_copy_groups(bool render)
+{
+    Device d;
+    if (render) d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    constexpr uint32_t   width = 128, height = 112, sw = 96, sh = 80;
+    std::vector<uint8_t> source(sw * sh * 4), actual(width * height * 4), expected = actual;
+    for (uint32_t y = 0; y < sh; ++y)
+        for (uint32_t x = 0; x < sw; ++x)
+        {
+            auto *p = source.data() + (y * sw + x) * 4;
+            p[0]    = uint8_t(x * 13);
+            p[1]    = uint8_t(y * 19);
+            p[2]    = 173;
+            p[3]    = !x || x + 1 == sw || !y || y + 1 == sh ? 0 : y < 12 ? 117 : 255;
+        }
+    G2DSurfaceView input{}, canvas{}, reference{};
+    assert(g2d_view_init_packed(&input, source.data(), sw, sh, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+    assert(g2d_view_init_packed(&canvas, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) ==
+           G2D_OK);
+    const G2DRect full{0, 0, width, height}, layer{0, 0, sw, sh};
+    uint64_t      old_pixels = 0;
+    for (bool split : {false, true})
+    {
+        gpu::ManagedCompositor compositor;
+        const auto             before = d.render_pixels;
+        G2DDeviceStats transfer_before{}, transfer_after{};
+        assert(g2d_device_stats(&transfer_before) == G2D_OK);
+        assert(compositor.begin(width, height, split) == G2D_OK);
+        assert(compositor.fill(full, {31, 77, 113, 255}) == G2D_OK);
+        assert(compositor.composite(13, 19, input, layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(compositor.finish(canvas, full) == G2D_OK);
+        assert(g2d_fill_rect(&reference, &full, {31, 77, 113, 255}) == G2D_OK);
+        assert(g2d_composite(&reference, 13, 19, &input, &layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(actual == expected);
+        const auto stats = compositor.stats();
+        assert(g2d_device_stats(&transfer_after) == G2D_OK);
+        if (render)
+        {
+            // The existing USB core checkpoints every submitted group. Count
+            // that cost instead of treating a group boundary as free.
+            assert(transfer_after.downloads - transfer_before.downloads == (split ? 3U : 1U));
+            assert(transfer_after.uploads - transfer_before.uploads == 2);
+        }
+        assert(stats.cpu_commands == (render ? 0U : split ? 4U : 1U));
+        if (!split)
+        {
+            old_pixels = d.render_pixels - before;
+            assert(old_pixels == (render ? uint64_t(width) * height + uint64_t(sw) * sh : 0));
+        }
+        else
+        {
+            assert(stats.copy_groups == 2 && stats.blend_groups == (render ? 1U : 0U) && stats.split_rectangles == 1);
+            assert(d.render_pixels - before == (render ? stats.split_blend_pixels : 0));
+            if (render) assert((d.render_pixels - before) * 8 < old_pixels);
+            printf("Native window: RCS pixels %llu -> %llu, exact output (render=%u)\n",
+                   (unsigned long long)old_pixels, (unsigned long long)(d.render_pixels - before), unsigned(render));
+        }
+        assert(compositor.close() == G2D_OK);
+    }
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+}
+
 void independent_cursor_and_primary(bool render)
 {
     Device d;
@@ -1545,6 +1613,8 @@ void independent_cursor_and_primary(bool render)
 
 int main()
 {
+    native_window_copy_groups(false);
+    native_window_copy_groups(true);
     independent_cursor_and_primary(false);
     independent_cursor_and_primary(true);
     {

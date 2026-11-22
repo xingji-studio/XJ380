@@ -1,6 +1,7 @@
 #include <graphics/accel2d.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/diagnostic_log.h>
 #include <graphics/managed_compositor.h>
 #include <graphics/occlusion.h>
 #include <graphics/perf.h>
@@ -1201,9 +1202,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         G2DStatus status;
         if (g_sheet_compose.phase == SheetComposePhase::Begin)
         {
-            status = !g_sheet_compose.managed ? G2D_OK
-                                   : g_sheet_compose.asynchronous ? g_managed_compositor.begin_async(sht->scrx, sht->scry)
-                                                                  : g_managed_compositor.begin(sht->scrx, sht->scry);
+            const bool copy_groups = graphics_gpu_prefer_copy_groups();
+            status                 = !g_sheet_compose.managed ? G2D_OK
+                                     : g_sheet_compose.asynchronous
+                                         ? g_managed_compositor.begin_async(sht->scrx, sht->scry, copy_groups)
+                                         : g_managed_compositor.begin(sht->scrx, sht->scry, copy_groups);
             if (status != G2D_OK) return status;
             g_sheet_compose.phase = SheetComposePhase::Fill;
         }
@@ -1369,6 +1372,17 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     {
         static bool announced = false;
         const auto stats = g_managed_compositor.stats();
+        static bool split_announced;
+        if (!split_announced && stats.split_rectangles)
+        {
+            split_announced = true;
+            graphics_diagnostics_printf("GPU_COPY_SPLIT frames=%llu rectangles=%llu copy_pixels=%llu "
+                                        "blend_pixels=%llu copy_groups=%llu blend_groups=%llu\n",
+                                        (unsigned long long)stats.frames, (unsigned long long)stats.split_rectangles,
+                                        (unsigned long long)stats.split_copy_pixels,
+                                        (unsigned long long)stats.split_blend_pixels,
+                                        (unsigned long long)stats.copy_groups, (unsigned long long)stats.blend_groups);
+        }
         if (!announced && stats.gpu_commands)
         {
             announced = true;

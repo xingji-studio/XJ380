@@ -18,6 +18,8 @@ bool graphics_gpu_is_worker();
 // Small VMware damage avoids the upload/render/readback cost of GPU composition;
 // native presentation and managed composition of larger regions remain available.
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
+// Native Gen9 preserves BCS groups around exact alpha work in the compositor.
+bool graphics_gpu_prefer_copy_groups();
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
 void graphics_gpu_service();
 // Worker-only independent pointer update, also while an ordinary GPU frame is pending.
