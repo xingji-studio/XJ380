@@ -343,3 +343,37 @@ allocation is added to a sheet metadata spin-lock section. This bounds recording
 between spans, not snapshot/individual-copy execution or physical input latency.
 Full frame timing and the v10 independent cursor plane remain enabled. QEMU
 software desktop checks cannot establish performance on Intel silicon.
+
+
+## Bounded transition progress and packed publication (v13)
+
+The adapter probes newly posted mixed-engine work immediately and advances
+acknowledged groups in the same callback. A 200 us clock budget is checked
+between observations/submissions, with a separate 64-probe limit even if the
+clock stops. A pending group that exhausted this window returns to one-shot
+nonblocking observation until completion. No sleep, device deadline extension,
+engine/context command change or unsafe intermediate completion is introduced.
+A publication followed by a fault remains accepted and reports failure through
+its fence; only a genuine pre-publication rejection may return a reject status.
+
+The regression uses an independent device completion clock and the production
+BCS/RCS command consumer. A v12 callback/initial-probe negative control retains
+the same pixel/data path. It reproduces timer bubbles under an explicit 4 ms
+caller polling interval, compares both short and slow work, verifies bounded
+stalled/backward-clock observations, and checks exact pixels. Model elapsed time
+is a hypothetical scheduling result, not an Intel silicon measurement.
+
+Native trace records now include the outer core sequence, physical group index
+and count, and normalized dispatch pixels (including alias snapshots). These
+are immutable module-private records and do not extend the old provider ABI.
+Only sampled RCS groups are traced. Poll counts now include bounded probes;
+completion remains an observed endpoint rather than a GPU timestamp.
+
+The legacy CPU publication step uses a product-only checked RGBA-to-RGBA/BGRX
+packed copy, with unaligned-safe 16-byte loads/stores and scalar tails. BGRX
+conversion clears alpha exactly as the generic CPU API does. Source/target
+bounds, access and overlap are validated before copying; unsupported geometry
+retains the generic blitter. This preserves damage/padding bytes and adds no
+provider exports, allocations, metadata-lock work or native display changes.
+GCC and Clang sanitizer oracles exercise exact colors and all vector tails.
+The v12 cursor/input continuation and v7 native cache/shader policy are retained.

@@ -5,6 +5,7 @@
 #include <graphics/managed_compositor.h>
 #include <graphics/occlusion.h>
 #include <graphics/perf.h>
+#include <graphics/pixel_publish.h>
 #include <graphics/ime.h>
 #include <graphics/permissions.h>
 #include <graphics/animation.h>
@@ -1099,11 +1100,16 @@ static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &
     const G2DSurfaceDesc output_desc{sht->scrx, sht->scry, uint64_t(sht->fbc->pixels_per_scan_line) * 4,
                                      rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
     const G2DRect        damage{rect.x1, rect.y1, uint32_t(rect.x2 - rect.x1), uint32_t(rect.y2 - rect.y1)};
-    const bool result =
-        g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
-                         G2D_ACCESS_WRITE) == G2D_OK &&
-        g2d_blit(&output, rect.x1, rect.y1, &composed, &damage, rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0) ==
-            G2D_OK;
+    G2DStatus status = g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
+                                       G2D_ACCESS_WRITE);
+    if (status == G2D_OK)
+    {
+        status = gpu::publish_rgba_pixels(output, composed, damage);
+        if (status == G2D_UNSUPPORTED)
+            status = g2d_blit(&output, rect.x1, rect.y1, &composed, &damage,
+                               rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0);
+    }
+    const bool result = status == G2D_OK;
     performance.finish(result, result ? uint64_t(damage.width) * damage.height * 4 : 0);
     return result;
 }

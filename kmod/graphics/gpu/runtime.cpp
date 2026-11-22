@@ -99,12 +99,14 @@ void report_frame_timing()
     gpu::IntelBatchTime native{};
     for (unsigned i = 0; i < 2 && state.skylake.take_trace(native); ++i)
         graphics_diagnostics_printf("INTEL_BATCH gen=%llu seq=%llu ops=%u words=%u accepted_ns=%llu done_ns=%llu "
-                         "prepare_us=%llu first_poll_delay_us=%llu completion_observed_us=%llu polls=%u status=%d\n",
+                         "prepare_us=%llu first_poll_delay_us=%llu completion_observed_us=%llu polls=%u status=%d "
+                         "core_seq=%llu group=%u groups=%u pixels=%llu\n",
                          (unsigned long long)native.generation, (unsigned long long)native.sequence,
                          native.operations, native.words, (unsigned long long)native.accepted_ns,
                          (unsigned long long)native.done_ns, us(native.began_ns, native.accepted_ns),
                          us(native.accepted_ns, native.first_poll_ns), us(native.accepted_ns, native.done_ns),
-                         native.polls, int(native.status));
+                         native.polls, int(native.status), (unsigned long long)native.core_sequence,
+                         native.group, native.groups, (unsigned long long)native.pixels);
 }
 
 struct IntelStartup
