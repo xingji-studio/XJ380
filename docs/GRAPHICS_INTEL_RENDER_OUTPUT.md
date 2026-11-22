@@ -124,3 +124,30 @@ mirror 和局部 CPU 输出。它避免回到原先的直接固件 framebuffer �
 必要的资源保留。启动状态测试检查 CPU mirror 的目标指针与停止确认，不仅检查日志文本。
 安装器源码与二进制保持 `f67e9b66`；此修正不包含安装界面改动。模型通过不等于 6300U
 实机性能通过，须以新版本设备日志与实际画面核验。
+
+## USB v2 日志后的像素与地址字段修复（2026-11-22）
+
+本轮实机已经注册 BCS fill/blit，RCS fill 探测仍仅改变预期字节的一半；显示拒绝原因为
+`primary-live-address reg=701ac value=20 expected=0`。全屏测试和用户反馈仍有明显卡顿。
+本轮原始日志归档于本地 `out/6300u-pixel-lanes-20261122/hardware-log/`。
+
+两个独立问题按 Intel 公开 PRM 的字段与指令约束修正：
+
+- [Skylake Vol. 7 p. 768](https://cdrdv2.intel.com/v1/dl/getcontent/685888) 规定 packed V/UV
+  integer immediate 的目标必须 128-bit 对齐且为 word 步长。原 `mov r2<1>:ud ...:v`
+  使用 DWord 步长；新程序先在独立的 `r9<1>:uw` 生成八个 word，再扩为八个 DWord。
+  所有八种模式、Haswell/Skylake 原生字节同步重生成。新解释器使用寄存器字节宽度，覆盖
+  word 到 DWord 的扩展；旧 packed MOV 的 stride 和错位目标均被拒绝。
+- [Skylake Vol. 2c p. 606](https://cdrdv2.intel.com/v1/dl/getcontent/685882) 将 `PLANE_SURFLIVE`
+  地址定义为 `[31:12]`，低位为保留位。准入、运行验证、翻页完成等待和固件恢复统一使用
+  地址掩码 `0xfffff000`，不读取有副作用的 `PLANE_SURF`。真实地址、GGTT PTE、显示电源、
+  pitch、格式、其他平面、PSR/FBC/scaler 及失效后资源隔离仍按原规则检查。
+
+显示模型增加保留位 `0x20`、`0xff0` 及翻页后低位变化，仍验证真实地址变化被拒绝、翻页
+超时不释放 scanout、恢复后固件画面与页表保持。反向对照使用旧显示实现，验证同一硬件
+保留位会触发旧版拒绝。程序验证另对实际旧 MOV 字节执行独立 IGA 解码并检查非法步长。
+这些对照不能证明旧 EU 指令在硅片上的唯一表现，也不能证明它是本次半幅写入的唯一原因。
+
+更新仅替换 USB 数据卷中的 `/system/mod/graphics.sys`，沿用 USB v2 的 EFI、绑定、内核和
+账号。更新包的 `update/system` 用于覆盖 USB 根目录，`rollback/system` 包含原 v2 模块。
+CPU/RCS 像素自测仍完整执行，失败时保留原 BCS，尚不能把此候选记为实机性能通过。

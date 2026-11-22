@@ -50,6 +50,7 @@ struct Device
     uint32_t                             fail_allocation{};
     bool                                 refuse_flip{};
     uint32_t                             flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
+    uint32_t                             live_reserved{};
 
     Device() : mmio(2U * 1024 * 1024 / 4), table(2 * 1024 * 1024 / 8)
     {
@@ -120,7 +121,7 @@ struct Device
         if ((offset >= 0x71000 && offset < 0x73000) || offset == 0x60800 || offset == 0x60840 || offset == 0x61800 ||
             offset == 0x61840 || offset == 0x62800 || offset == 0x62840)
             assert(device.registers[0x45400] & (1U << 30));
-        return device.registers[offset];
+        return device.registers[offset] | (offset == 0x701ac ? device.live_reserved : 0);
     }
 
     static void write(void *context, uint32_t offset, uint32_t value)
@@ -749,8 +750,10 @@ void backend_frame_and_native_presentation()
 
 void display_flip_delay_and_recovery()
 {
+    for (uint32_t reserved : {0U, 0x20U, 0xff0U})
     {
         Device d;
+        d.live_reserved = reserved;
         const auto aperture = d.firmware_display(83, 37, 384);
         gpu::SkylakeGpu gpu;
         auto io = d.io();
@@ -766,11 +769,13 @@ void display_flip_delay_and_recovery()
         d.flip_delay_polls = 3;
         assert(gpu.present(surface) == G2D_OK && !d.flip_polls_remaining);
         assert(d.visible_scanout() == pixels);
+        d.live_reserved ^= 0x40; // Unspecified low bits can change after the address latch.
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
         assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
     }
     {
         Device d;
+        d.live_reserved = 0x20;
         const auto aperture = d.firmware_display(83, 37, 384);
         const auto original = d.visible_scanout();
         gpu::SkylakeGpu gpu;

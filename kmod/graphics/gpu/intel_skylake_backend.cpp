@@ -526,8 +526,13 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch)
         write_serial_fmt("gpu skylake: RCS fill probe changed=%u expected=64 first-mismatch=%u\n", changed, first);
         if (first != sizeof(expected))
         {
+            uint32_t rows[2]{};
+            for (uint32_t y = 0; y < 2; ++y)
+                for (uint32_t x = 0; x < 8; ++x)
+                    if (!memcmp(observed + y * 64 + x * 4, expected + y * 64 + x * 4, 4)) rows[y] |= 1U << x;
             write_serial_fmt("gpu skylake: RCS fill probe byte=%u expected=%u observed=%u\n",
                              first, uint32_t(expected[first]), uint32_t(observed[first]));
+            write_serial_fmt("gpu skylake: RCS fill probe row-masks=%02x,%02x expected=ff,ff\n", rows[0], rows[1]);
             pixel_mismatch = true;
             result         = G2D_DEVICE_LOST;
         }
