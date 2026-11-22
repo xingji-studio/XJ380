@@ -151,3 +151,31 @@ mirror 和局部 CPU 输出。它避免回到原先的直接固件 framebuffer �
 更新仅替换 USB 数据卷中的 `/system/mod/graphics.sys`，沿用 USB v2 的 EFI、绑定、内核和
 账号。更新包的 `update/system` 用于覆盖 USB 根目录，`rollback/system` 包含原 v2 模块。
 CPU/RCS 像素自测仍完整执行，失败时保留原 BCS，尚不能把此候选记为实机性能通过。
+
+## USB v3 实机结果与局部传输（2026-11-22）
+
+下一轮 6300U 日志（SHA256 `43124025d51a26063633e36b8db145789c7a68622f6136ac2a6d20005e7c34e5`）
+已确认 RCS 全像素自测、显示配置和原生画面均成功。full/drag/move 均为 `caps=7`、
+`cpu=0`，但仍有明显延迟，不能把 GPU 路径启用等同于性能验收。
+
+Skylake 现在提供现有 ABI 3 的 `upload_region` 与显示扩展 `present_damage`。CPU 完整副本
+保持不变，驱动只上传声明区域；读回也只对所读区域的缓存行同步。局部 CPU 写入前先
+失效相交缓存行，避免部分行的写分配覆盖 GPU 在同一行中写入的其他像素，写入后再次
+同步。缓存行遍历去重，行间未涉及的空间不作同步。
+
+两块私有 scanout 分别累计自上次显示后未应用的损伤。每次将新损伤加入两块的记录，只
+复制后台槽的累计区域，成功翻页后清空该槽。不能只复制当前帧的损伤，因为后台槽可能
+仍是两帧前的内容。两个槽初次使用均完整初始化，保留固件 pitch padding；未知、空或
+越界损伤使用完整画面。失败时不清除记录，原有地址验证、超时隔离和固件恢复继续生效。
+
+缓存同步按 CPU 的 CPUID 检查 CLFLUSHOPT 支持及 64-byte 行大小；不支持时继续使用
+CLFLUSH。批量 CLFLUSHOPT 后执行 SFENCE，并保留原 CPU 读写屏障，之后才允许 DMA
+发布或 CPU 读回。依据 [Intel SDM Volume 2 的 CLFLUSHOPT 定义](https://cdrdv2-public.intel.com/835757/325383-sdm-vol-2abcd.pdf)
+及 [优化手册的缓存行写回章节](https://cdrdv2-public.intel.com/821612/248966-Optimization-Reference-Manual-V1-050.pdf)。
+不改变 DMA 映射的内存类型、MOCS、GPU 缓存策略或硬件自测准入。
+
+`test_intel_cache.py` 用逐字节参考集合检查实际缓存行遍历及 CPUID 准入。
+Skylake 设备模型执行五次含不相交区域的更新，核对每次显示的全部像素、填充字节、
+实际 BCS 复制区域及局部读回，覆盖双槽交替、初次全量和无效损伤回退。镜像路径测试
+同时检查 Intel 和 VMware 的局部复制、队列忙时完整重试及真实错误计数。
+USB v4 仍只更新 `/system/mod/graphics.sys`，其性能改善须由 6300U 新日志和画面验证。

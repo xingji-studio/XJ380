@@ -39,11 +39,13 @@ class SkylakeBackend {
     static G2DStatus create(void *, const G2DSurfaceDesc *, void **);
     static void      release(void *, void *);
     static G2DStatus upload(void *, void *, const G2DSurfaceView *);
+    static G2DStatus upload_region(void *, void *, const G2DSurfaceView *, const G2DRect *);
     static G2DStatus download(void *, void *, const G2DRect *, G2DSurfaceView *);
     static G2DStatus submit(void *, const G2DDriverOperation *, G2DDriverFence);
     static G2DStatus batch(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
     static G2DStatus poll(void *, G2DDriverFence);
     static G2DStatus quiesce(void *);
     static G2DStatus present(void *, void *, const G2DSurfaceDesc *);
+    static G2DStatus present_damage(void *, void *, const G2DSurfaceDesc *, const G2DRect *);
 };
 } // namespace gpu

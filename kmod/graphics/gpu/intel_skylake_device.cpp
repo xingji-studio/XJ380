@@ -1,4 +1,5 @@
 #include "intel_skylake_device.h"
+#include "intel_cache.h"
 #include <graphics/perf.h>
 
 extern void      write_serial_fmt(const char *, ...);
@@ -15,14 +16,37 @@ constexpr uint32_t kRenderWake = 0xa278, kRenderAck = 0xd84;
 constexpr uint32_t kArenaFirst = (128U * 1024 * 1024) / 4096;
 constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
 
-void synchronize(const void *data, uint64_t bytes)
+void synchronize(const void *data, uint64_t pitch, uint64_t row_bytes, uint32_t rows, bool optimized)
 {
     GraphicsPerfScope performance(GFXPERF_INTEL_SYNC);
-    const uintptr_t end = uintptr_t(data) + bytes;
-    for (uintptr_t p = uintptr_t(data) & ~uintptr_t(63); p < end; p += 64)
-        __asm__ volatile("clflush (%0)" : : "r"(p) : "memory");
+    const uint64_t bytes = intel_cache_lines(data, pitch, row_bytes, rows, [optimized](uintptr_t p) {
+        if (optimized)
+            __asm__ volatile("clflushopt (%0)" : : "r"(p) : "memory");
+        else
+            __asm__ volatile("clflush (%0)" : : "r"(p) : "memory");
+    });
+    // CLFLUSHOPT needs an explicit completion fence before DMA publication or
+    // CPU readback. Preserve the CPU load/store barrier of the old path too.
+    if (optimized) __asm__ volatile("sfence" : : : "memory");
     __asm__ volatile("mfence" : : : "memory");
     performance.finish(true, bytes);
+}
+
+bool valid_rect(const G2DRect &rect, const G2DSurfaceDesc &desc)
+{
+    return rect.width && rect.height && rect.x >= 0 && rect.y >= 0 &&
+           uint64_t(rect.x) + rect.width <= desc.width && uint64_t(rect.y) + rect.height <= desc.height;
+}
+
+G2DRect unite(G2DRect a, const G2DRect &b)
+{
+    if (!a.width || !a.height) return b;
+    const int32_t x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y;
+    const uint32_t right = uint32_t(a.x) + a.width > uint32_t(b.x) + b.width ? uint32_t(a.x) + a.width
+                                                                          : uint32_t(b.x) + b.width;
+    const uint32_t bottom = uint32_t(a.y) + a.height > uint32_t(b.y) + b.height ? uint32_t(a.y) + a.height
+                                                                             : uint32_t(b.y) + b.height;
+    return {x, y, right - uint32_t(x), bottom - uint32_t(y)};
 }
 
 bool powered(const GpuPciDevice &pci)
@@ -166,6 +190,9 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     firmware_table_            = static_cast<volatile uint64_t *>(table);
     firmware_table_bytes_      = table_bytes;
     present_sequence_          = 0;
+    scanout_damage_[0] = scanout_damage_[1] = {};
+    flushopt_                  = intel_cpu_flushopt();
+    write_serial_fmt("gpu skylake: cache-line=64 writeback=%s\n", flushopt_ ? "clflushopt" : "clflush");
     pending_                   = {};
     render_enabled_ = pending_render_ = false;
     write(kForcewake, 0x00010001);
@@ -251,20 +278,33 @@ G2DStatus SkylakeGpu::release(IntelSurface *surface)
 
 G2DStatus SkylakeGpu::upload(IntelSurface *surface, const G2DSurfaceView &source)
 {
+    return upload_region(surface, source, {0, 0, source.desc.width, source.desc.height});
+}
+
+G2DStatus SkylakeGpu::upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect)
+{
     GraphicsPerfScope performance(GFXPERF_INTEL_UPLOAD);
     if (!owns(surface) || !valid_view(source) || !(source.access & G2D_ACCESS_READ) ||
         source.desc.width != surface->desc.width || source.desc.height != surface->desc.height ||
-        source.desc.format != surface->desc.format || source.desc.alpha_mode != surface->desc.alpha_mode)
+        source.desc.format != surface->desc.format || source.desc.alpha_mode != surface->desc.alpha_mode ||
+        !valid_rect(rect, source.desc))
         return G2D_INVALID;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
-    auto *out = static_cast<uint8_t *>(surface->allocation->memory.data);
-    auto *in  = static_cast<const uint8_t *>(source.pixels);
-    for (uint32_t y = 0; y < source.desc.height; ++y)
+    auto *out = static_cast<uint8_t *>(surface->allocation->memory.data) + uint64_t(rect.y) * surface->linear.pitch +
+                uint64_t(rect.x) * 4;
+    auto *in  = static_cast<const uint8_t *>(source.pixels) + uint64_t(rect.y) * source.desc.stride_bytes +
+                uint64_t(rect.x) * 4;
+    // A partial CPU store can read-for-ownership an edge cache line containing
+    // GPU-written pixels outside the rectangle. Invalidate those lines first,
+    // then publish the modified rows. Full overwrites need only the final flush.
+    if (rect.x || rect.y || rect.width != source.desc.width || rect.height != source.desc.height)
+        synchronize(out, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height, flushopt_);
+    for (uint32_t y = 0; y < rect.height; ++y)
         memcpy(out + uint64_t(y) * surface->linear.pitch, in + uint64_t(y) * source.desc.stride_bytes,
-               uint64_t(source.desc.width) * 4);
-    synchronize(out, surface->allocation->memory.bytes);
-    performance.finish(true, uint64_t(source.desc.width) * source.desc.height * 4);
+               uint64_t(rect.width) * 4);
+    synchronize(out, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height, flushopt_);
+    performance.finish(true, uint64_t(rect.width) * rect.height * 4);
     return G2D_OK;
 }
 
@@ -274,17 +314,17 @@ G2DStatus SkylakeGpu::download(IntelSurface *surface, const G2DRect &rect, G2DSu
     if (!owns(surface) || !valid_view(target) || !(target.access & G2D_ACCESS_WRITE) ||
         target.desc.width != rect.width || target.desc.height != rect.height ||
         target.desc.format != surface->desc.format || target.desc.alpha_mode != surface->desc.alpha_mode ||
-        rect.x < 0 || rect.y < 0 || uint64_t(rect.x) + rect.width > surface->desc.width ||
-        uint64_t(rect.y) + rect.height > surface->desc.height)
+        !valid_rect(rect, surface->desc))
         return G2D_INVALID;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
     auto *out = static_cast<uint8_t *>(target.pixels);
-    auto *in  = static_cast<const uint8_t *>(surface->allocation->memory.data);
-    synchronize(in, surface->allocation->memory.bytes);
+    auto *in  = static_cast<const uint8_t *>(surface->allocation->memory.data) +
+                uint64_t(rect.y) * surface->linear.pitch + uint64_t(rect.x) * 4;
+    synchronize(in, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height, flushopt_);
     for (uint32_t y = 0; y < rect.height; ++y)
         memcpy(out + uint64_t(y) * target.desc.stride_bytes,
-               in + uint64_t(uint32_t(rect.y) + y) * surface->linear.pitch + uint64_t(rect.x) * 4,
+               in + uint64_t(y) * surface->linear.pitch,
                uint64_t(rect.width) * 4);
     performance.finish(true, uint64_t(rect.width) * rect.height * 4);
     return G2D_OK;
@@ -380,7 +420,7 @@ G2DStatus SkylakeGpu::submit_render(const uint32_t *words, uint32_t count, G2DDr
     if (!render_enabled_ || !compute_) return G2D_UNSUPPORTED;
     if (!awake()) return lose(G2D_DEVICE_LOST);
     if (pending_.sequence) return G2D_BUSY;
-    synchronize(compute_->memory.data, compute_->memory.bytes);
+    synchronize(compute_->memory.data, compute_->memory.bytes, compute_->memory.bytes, 1, flushopt_);
     const G2DStatus result = render_.submit(words, count, ticket);
     if (result == G2D_OK || result == G2D_PENDING)
     {
@@ -493,10 +533,11 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, arena_,
                                 desc, aperture_physical, render_enabled_);
     if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) return lose(result);
+    if (result == G2D_OK) scanout_damage_[0] = scanout_damage_[1] = {0, 0, desc.width, desc.height};
     return result;
 }
 
-G2DStatus SkylakeGpu::present(IntelSurface *surface)
+G2DStatus SkylakeGpu::present(IntelSurface *surface, const G2DRect *damage)
 {
     GraphicsPerfScope performance(GFXPERF_INTEL_PRESENT);
     if (!owns(surface)) return G2D_INVALID;
@@ -510,7 +551,11 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
         surface->desc.format != target.format)
         return G2D_UNSUPPORTED;
     if (present_sequence_ == ~uint64_t(0)) return lose(G2D_DEVICE_LOST);
+    const G2DRect changed = damage && valid_rect(*damage, surface->desc)
+                                ? *damage : G2DRect{0, 0, target.width, target.height};
+    for (auto &stale : scanout_damage_) stale = unite(stale, changed);
     const uint32_t  back = display_.back_scanout_index();
+    const G2DRect   area = scanout_damage_[back];
     GraphicsPerfScope copy_performance(GFXPERF_INTEL_COPY);
     const bool      initialize_scanout = display_.needs_initial_copy(back);
     uint32_t        words[32]{};
@@ -523,13 +568,13 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
                               {0, 0, padded_target.width, target.height});
     }
     if (result == G2D_OK)
-        result = encoder.copy(display_.scanout(back), 0, 0, surface->linear, {0, 0, target.width, target.height});
+        result = encoder.copy(display_.scanout(back), area.x, area.y, surface->linear, area);
     if (result == G2D_OK) result = encoder.finish(false);
     const G2DDriverFence ticket{~uint64_t(93), ++present_sequence_};
     if (result == G2D_OK) result = submit(words, encoder.count(), ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = wait(ticket);
     copy_performance.finish(result == G2D_OK,
-                            result == G2D_OK ? uint64_t(target.width) * target.height * 4 +
+                            result == G2D_OK ? uint64_t(area.width) * area.height * 4 +
                                                   (initialize_scanout ? uint64_t(target.pitch) * target.height : 0)
                                             : 0);
     if (result != G2D_OK) return result;
@@ -537,6 +582,7 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface)
     result = display_.validate();
     GraphicsPerfScope flip_performance(GFXPERF_INTEL_FLIP);
     if (result == G2D_OK) result = display_.flip_to_scanout(back);
+    if (result == G2D_OK) scanout_damage_[back] = {};
     flip_performance.finish(result == G2D_OK);
     performance.finish(result == G2D_OK);
     return result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT ? lose(result) : result;

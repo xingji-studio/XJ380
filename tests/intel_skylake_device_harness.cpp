@@ -37,6 +37,7 @@ struct Device
     std::vector<uint64_t>                table, original;
     std::vector<uint8_t>                 firmware;
     std::vector<std::array<uint32_t, 2>> writes;
+    std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x18000000}, last_fence{};
     uint32_t                             flushes{}, fills{}, copies{}, barriers{}, fences{};
     uint32_t                             render_draws{}, render_copies{}, render_fences{}, render_submissions{};
@@ -529,6 +530,7 @@ struct Device
                             put32(dst + uint64_t(top + y) * dst_pitch + uint64_t(left + x) * 4, pixel);
                         }
                     ++copies;
+                    copy_rects.push_back({int32_t(left), int32_t(top), right - left, bottom - top});
                 }
             }
             else
@@ -714,9 +716,11 @@ void backend_frame_and_native_presentation()
     G2DSurfaceView       in{desc, input.data(), input.size(), G2D_ACCESS_READ};
     G2DSurfaceView       reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
     assert(backend.configure_display(output_desc, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+    assert(registered_ops.upload_region && registered_display.present_damage);
 
     void *native{};
     assert(registered_ops.single.create_surface(&backend, &desc, &native) == G2D_OK);
+    assert(registered_ops.upload_region(&backend, native, &in, nullptr) == G2D_INVALID);
     assert(registered_ops.single.upload(&backend, native, &in) == G2D_OK);
     G2DDriverOperation operation{
         sizeof(G2DDriverOperation), G2D_OP_FILL, 0, native, nullptr, {2,  3,  17,  11 },
@@ -746,6 +750,82 @@ void backend_frame_and_native_presentation()
     registered_ops     = {};
     registered_context = nullptr;
     registered_display = {};
+}
+
+void partial_transfer_and_scanout_history()
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384);
+    gpu::SkylakeGpu gpu;
+    auto io = d.io();
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *surface{};
+    assert(gpu.create(desc, &surface) == G2D_OK);
+    auto pixels = d.firmware, expected = d.firmware;
+    for (uint32_t y = 0; y < desc.height; ++y)
+        std::memset(pixels.data() + uint64_t(y) * desc.stride_bytes, 0x39, desc.width * 4);
+    expected = pixels;
+    G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.upload(surface, input) == G2D_OK);
+    const G2DRect updates[]{{1, 2, 3, 4}, {73, 27, 7, 5}, {20, 11, 6, 8}, {23, 14, 2, 3}, {0, 0, 1, 1}};
+    for (uint32_t frame = 0; frame < 5; ++frame)
+    {
+        const auto area = updates[frame];
+        std::memset(pixels.data(), 0xee, pixels.size()); // Undeclared pixels must not be uploaded.
+        for (uint32_t y = uint32_t(area.y); y < uint32_t(area.y) + area.height; ++y)
+            for (uint32_t x = uint32_t(area.x); x < uint32_t(area.x) + area.width; ++x)
+                for (uint32_t channel = 0; channel < 4; ++channel)
+                    expected[y * desc.stride_bytes + x * 4 + channel] =
+                        pixels[y * desc.stride_bytes + x * 4 + channel] = uint8_t(17 + frame * 41 + channel * 13);
+        assert(gpu.upload_region(surface, input, area) == G2D_OK);
+        const auto copies = d.copy_rects.size();
+        assert(gpu.present(surface, &area) == G2D_OK);
+        assert(d.visible_scanout() == expected); // Includes BOTH slots' older, disjoint damage and pitch padding.
+        const auto copied = d.copy_rects.back();
+        if (frame < 2)
+        {
+            assert(d.copy_rects.size() == copies + 2);
+            assert(copied.x == 0 && copied.y == 0 && copied.width == desc.width && copied.height == desc.height);
+        }
+        else
+        {
+            const auto previous = updates[frame - 1];
+            const int32_t left = area.x < previous.x ? area.x : previous.x;
+            const int32_t top = area.y < previous.y ? area.y : previous.y;
+            const uint32_t right = uint32_t(area.x) + area.width > uint32_t(previous.x) + previous.width
+                                       ? uint32_t(area.x) + area.width : uint32_t(previous.x) + previous.width;
+            const uint32_t bottom = uint32_t(area.y) + area.height > uint32_t(previous.y) + previous.height
+                                        ? uint32_t(area.y) + area.height : uint32_t(previous.y) + previous.height;
+            assert(d.copy_rects.size() == copies + 1);
+            assert(copied.x == left && copied.y == top && copied.width == right - uint32_t(left) &&
+                   copied.height == bottom - uint32_t(top));
+            assert(uint64_t(copied.width) * copied.height < uint64_t(desc.width) * desc.height);
+        }
+    }
+    const G2DRect read_area{22, 13, 7, 9};
+    const G2DSurfaceDesc read_desc{7, 9, 40, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    std::vector<uint8_t> readback(read_desc.stride_bytes * read_desc.height, 0x5d);
+    G2DSurfaceView output{read_desc, readback.data(), readback.size(), G2D_ACCESS_WRITE};
+    assert(gpu.download(surface, read_area, output) == G2D_OK);
+    for (uint32_t y = 0; y < read_area.height; ++y)
+    {
+        assert(!std::memcmp(readback.data() + y * read_desc.stride_bytes,
+                            expected.data() + (y + read_area.y) * desc.stride_bytes + read_area.x * 4,
+                            read_area.width * 4));
+        for (uint32_t byte = read_area.width * 4; byte < read_desc.stride_bytes; ++byte)
+            assert(readback[y * read_desc.stride_bytes + byte] == 0x5d);
+    }
+    for (const G2DRect invalid : {G2DRect{}, {-1, 0, 3, 4}, {80, 0, 4, 1}, {0, 37, 1, 1}})
+    {
+        assert(gpu.upload_region(surface, input, invalid) == G2D_INVALID);
+        assert(gpu.present(surface, &invalid) == G2D_OK); // Unknown damage conservatively copies the full frame.
+        const auto copied = d.copy_rects.back();
+        assert(copied.x == 0 && copied.y == 0 && copied.width == desc.width && copied.height == desc.height);
+        assert(d.visible_scanout() == expected);
+    }
+    assert(gpu.release(surface) == G2D_OK && gpu.stop() == G2D_OK);
+    assert(d.firmware == expected && d.memory.empty() && d.table == d.original);
 }
 
 void display_flip_delay_and_recovery()
@@ -1420,6 +1500,7 @@ int main()
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original && d.registers[kAck] == 0);
     }
     backend_frame_and_native_presentation();
+    partial_transfer_and_scanout_history();
     display_flip_delay_and_recovery();
     managed_backend(false);
     managed_backend(true);

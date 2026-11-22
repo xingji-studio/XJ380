@@ -220,3 +220,32 @@ RCS 的 8×2 fill 探测应改变 64 字节，实际仅改变 32 字节，首个
 
 宿主模型与反向对照不证明已降低 6300U 实机延迟。更新后仍需核对 RCS 全像素自测、显示
 配置结果、实际 GPU/CPU 命令与相同 full/open/move 用例；不能通过关闭自测公布混色能力。
+
+## USB v3：GPU 混色与显示成功后的延迟（2026-11-22）
+
+最新日志归档为 `out/6300u-transfer-20261122/hardware-log/serial-current.log`，SHA256 为
+`43124025d51a26063633e36b8db145789c7a68622f6136ac2a6d20005e7c34e5`。
+RCS 探测改变 64/64 字节，全像素自测、display-configure、driver/display-register 均返回 0，
+输出为 1920×1080 原生显示。三个用例全部 `caps=7`，GPU/CPU 命令分别为
+full `189/0`、drag `3102/0`、move `1184/0`。
+
+| 阶段平均 ms | full | drag | move |
+| --- | --- | --- | --- |
+| compose-wall | 325.99 | 201.92 | 127.99 |
+| render-fence | 144.91 | 106.30 | 73.84 |
+| intel-upload | 8.96 | 6.40 | 4.46 |
+| intel-download | 10.02 | 9.26 | 8.86 |
+| intel-cache-sync | 6.17 | 5.10 | 3.76 |
+| intel-scanout-copy | 18.41 | 17.04 | 14.17 |
+| intel-flip | 12.23 | 14.44 | 13.41 |
+
+这些阶段互相包含且部分次数不同，不可相加、换算为显示帧率或视为 GPU 时间戳。
+display-mirror 三组分别复制 `16/64/26 × 8100 KiB`，scanout-copy 分别
+`16/60/26 × 8100 KiB`，均是整屏面积。小区域下载也同步完整的显存分配。
+drag 的 present-fence 有 4 个失败样本，已接受的 Intel present 全部成功且没有设备恢复。
+
+USB v4 将现有损伤信息接入 Intel 镜像、区域上传及双缓冲显示，并按相交行维护 CPU
+缓存，支持的 CPU 使用 CLFLUSHOPT 批量同步。队列拒绝且未调用显示后端的 BUSY 会
+取消采样并重试；真实错误仍计失败，完成前的样本仍计未完成。
+设计和验证范围见 [Intel 渲染与显示输出](GRAPHICS_INTEL_RENDER_OUTPUT.md)。
+当前实机结果只证明 v3 已启用完整 GPU 路径，v4 的速度仍待同机测试。
