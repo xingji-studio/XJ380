@@ -19,20 +19,37 @@ GPU = ROOT / "kmod/graphics/gpu"
 MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill")
 
 
+def element_bytes(kind):
+    return {"ud": 4, "uw": 2}[kind]
+
+
+def validate_vector_destination(item):
+    if not any(src.get("kind") == "IM" and src.get("type") == "v" for src in item["srcs"]):
+        return
+    # PRM Vol. 7 p. 768: packed integer vectors require word spacing and
+    # 128-bit alignment, irrespective of the assembler accepting the encoding.
+    destination = item["dst"]
+    width = element_bytes(destination["type"])
+    byte_offset = destination["reg"].get("r", 0) * 32 + destination["reg"].get("sr", 0) * width
+    if width * destination["rgn"]["h"] != 2 or byte_offset % 16:
+        raise ValueError("packed integer immediate destination requires 16-bit spacing and 128-bit alignment")
+
+
 def operand(item):
     if item is None:
-        return "{0,0,0,0,1,0,1,0,0}"
+        return "{0,0,0,0,1,0,1,0,0,4}"
     if item["kind"] == "IM":
         assert item.get("type", "ud") in ("ud", "v")
-        return f"{{{int(item['value'], 0)}U,0,0,0,1,0,1,{int(item.get('type') == 'v')},0}}"
+        return f"{{{int(item['value'], 0)}U,0,0,0,1,0,1,{int(item.get('type') == 'v')},0,4}}"
     reg, region = item["reg"], item["rgn"]
-    assert item["kind"] == "RD" and reg["rn"] == "r" and item["type"] == "ud"
+    assert item["kind"] == "RD" and reg["rn"] == "r" and item["type"] in ("ud", "uw")
     assert item.get("mods", "") in ("", "n")
     return "{" + ",".join(map(str, (0, reg.get("r", 0), reg.get("sr", 0), region["v"], region["w"],
-                                     region["h"], 0, 0, int(item.get("mods") == "n")))) + "}"
+                                     region["h"], 0, 0, int(item.get("mods") == "n"), element_bytes(item["type"])))) + "}"
 
 
 def instruction(item):
+    validate_vector_destination(item)
     op = item["op"]
     flag = item.get("freg", {}).get("r", 0)
     assert not item.get("freg", {}).get("sr", 0)
@@ -50,8 +67,8 @@ def instruction(item):
             assert desc in (0x02106e00, 0x02106e01, 0x04026e02)
             assert address["kind"] == "AD" and address["areg"]["rn"] == "r"
             opcode = "Write" if desc == 0x04026e02 else "Read"
-        first = "{0," + str(address["areg"].get("r", 0)) + ",0,0,1,1,0,0,0}"
-        second = "{" + str(desc & 255) + ",0,0,0,1,0,1,0,0}"
+        first = "{0," + str(address["areg"].get("r", 0)) + ",0,0,1,1,0,0,0,4}"
+        second = "{" + str(desc & 255) + ",0,0,0,1,0,1,0,0,4}"
     else:
         opcode = {"mov": "Mov", "add": "Add", "mul": "Mul", "shr": "Shr", "shl": "Shl",
                   "and": "And", "or": "Or", "cmp": "Cmp", "math": "Quot"}[op]
@@ -63,10 +80,21 @@ def instruction(item):
         second = operand(item["srcs"][1] if len(item["srcs"]) > 1 else None)
     return "{" + ",".join((opcode, str(item["es"]), str(dest.get("r", 0)), str(dest.get("sr", 0)),
                              str(item["dst"].get("rgn", {}).get("h", 1)), str(int("pred" in item)), str(flag),
-                             condition, first, second)) + "},"
+                             condition, first, second, str(element_bytes(item["dst"].get("type", "ud"))))) + "},"
 
 
 class IntelPixelTests(unittest.TestCase):
+    def test_packed_vector_destination_rejects_old_dword_stride(self):
+        packed = {"srcs": [{"kind": "IM", "type": "v"}],
+                  "dst": {"type": "ud", "reg": {"r": 2, "sr": 0}, "rgn": {"h": 1}}}
+        with self.assertRaisesRegex(ValueError, "16-bit spacing"):
+            validate_vector_destination(packed)
+        packed["dst"]["type"] = "uw"
+        validate_vector_destination(packed)
+        packed["dst"]["reg"]["sr"] = 1
+        with self.assertRaisesRegex(ValueError, "128-bit alignment"):
+            validate_vector_destination(packed)
+
     def test_native_haswell_skylake_programs_against_cpu(self):
         iga = os.environ.get("INTEL_IGA") or shutil.which("iga64")
         compiler = shutil.which("g++")

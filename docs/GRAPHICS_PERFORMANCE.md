@@ -191,3 +191,32 @@ gpu desktop: init step=skylake-initialize status=-3
 RCS，持续保留原 BCS/GT/GGTT 与固件输出，在原 BCS 上复测后继续注册矩形和复制能力。
 安装器恢复并保持 `f67e9b66`，不以修改界面代替驱动恢复。纯 CPU 回退仍保留 RAM 合成
 和局部输出；未知 DMA 继续隔离。RCS 硬件正确性和新版本实机流畅度均仍待验证。
+
+## 6300U USB v2 实机日志（2026-11-22）
+
+本轮 `serial-current.log` SHA256 为 `f70c589b63b3d9a9f12a8938af9b12e879acd02ac179dec9952f0adf67c77a97`。
+启动同步重扫已找到绑定 U 盘，FAT 根及内核校验成功。Intel `8086:1916` 的 BCS 自测和
+RCS 拒绝后的原 BCS 复测均成功，注册 `caps=3`；full 记录设备/CPU 命令 `44/238`。
+因此，本轮已执行 GPU fill/blit，但混色仍由 CPU 完成，不能将所有合成记为 GPU 加速。
+
+| 阶段 | 次数 | 平均 / 最大 ms |
+| --- | --- | --- |
+| compose-wall | 17 | 318.34 / 890.44 |
+| render-fence | 55 | 68.28 / 407.18 |
+| display-mirror | 20 | 92.75 / 267.99 |
+| intel-upload | 48 | 8.41 / 14.25 |
+| intel-download | 28 | 9.73 / 11.65 |
+| intel-cache-sync | 76 | 7.32 / 11.75 |
+
+父子阶段互相包含，不能相加为一帧耗时。全部已完成样本均为零失败、零未完成。
+本轮显示翻页没有执行，`display-configure` 在 `PLANE_SURFLIVE=0x20`、期望地址零时拒绝。
+RCS 的 8×2 fill 探测应改变 64 字节，实际仅改变 32 字节，首个错误在 byte 4。
+
+后续修复将 packed V 像素编号先写为连续 16-bit word，再扩展为 32-bit DWord；原先直接
+使用 DWord 步长违反 EU packed integer immediate 的目标区域约束。宿主解释器现按指令
+类型处理寄存器字节宽度，并拒绝旧指令的非法步长。显示路径只比较 `PLANE_SURFLIVE[31:12]`
+地址字段，在准入、验证、翻页和恢复中一致忽略保留位；真实地址变化及其余显示条件仍拒绝。
+约束依据及验收范围见 [Intel 渲染与显示输出](GRAPHICS_INTEL_RENDER_OUTPUT.md)。
+
+宿主模型与反向对照不证明已降低 6300U 实机延迟。更新后仍需核对 RCS 全像素自测、显示
+配置结果、实际 GPU/CPU 命令与相同 full/open/move 用例；不能通过关闭自测公布混色能力。
