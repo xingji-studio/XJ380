@@ -66,6 +66,12 @@ NULL selects the legacy default; passing an array containing only NULL selects
 an empty environment. Environment propagation never grants the child its
 parent's additional permissions.
 
+These launch routes also apply the resolved image's directory policy:
+`/apps/system` applications receive default NV in addition to their initial or
+inherited set. Ordinary launches there start as Custom/R/W/NV (`104`); other
+ordinary applications remain Visitor/R/W (`96`). Explicit environment values do
+not select or bypass that policy.
+
 `xapi_GetEnvironment(buffer, capacity, reload)` returns packed NUL-terminated
 `NAME=VALUE` strings with one additional NUL. A NULL buffer queries the required
 size. `reload != 0` checks the source files immediately; a short buffer returns

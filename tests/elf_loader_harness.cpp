@@ -60,6 +60,16 @@ struct File
     unsigned type = 1, fsid = 2;
 };
 using vfs_node_t = File *;
+static vfs_node_t executable_read_target;
+struct PermissionExecutableReadScope
+{
+    vfs_node_t previous;
+    explicit PermissionExecutableReadScope(vfs_node_t node) : previous(executable_read_target)
+    {
+        executable_read_target = node;
+    }
+    ~PermissionExecutableReadScope() { executable_read_target = previous; }
+};
 static page_directory_t parent, unrelated;
 static process_control_block caller{&parent};
 static task loader{&caller};
@@ -205,6 +215,7 @@ static File *vfs_open(const char *path)
 static void vfs_close(File *) { preempt(); }
 static size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
 {
+    assert(executable_read_target == file);
     preempt();
     if (file_read_error) return size_t(-1);
     assert(offset + length <= file->size);

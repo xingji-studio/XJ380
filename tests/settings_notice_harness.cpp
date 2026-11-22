@@ -38,6 +38,8 @@ static bool vfs_check_access(Node *node, const char *path, int operation)
     return permissions_file_access(node, path, operation);
 }
 static void do_update(Node *) { assert(!locked); }
+[[maybe_unused]] static constexpr unsigned IN_MODIFY = 2;
+[[maybe_unused]] static void inotify_vfs_event(Node *, unsigned) { assert(!locked); }
 static size_t next_write = (size_t)-2;
 static int resize_error, rename_error;
 static size_t backend_writes;

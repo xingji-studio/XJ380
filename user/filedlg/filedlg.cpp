@@ -361,13 +361,13 @@ static void dialog_message(UINT64 type, UINT64 hData, UINT64 lData)
 static int filedlg_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
-    // The kernel gives this service metadata browsing, never user data rights.
+    // The service has default system-app NV plus kernel-issued metadata browsing.
     // Optional locale reads must not turn a file-selection operation into an
     // unrelated permission request on behalf of its caller.
     xj380_set_automatic_permissions(false);
 
     // Only xapi_FileDialog supplies a private result endpoint. Running this
-    // executable directly gives it ordinary Visitor access and no result file.
+    // executable directly gives it default system-app access and no result file.
     if (argc > 4 && argv[4] != NULL && !strcmp(argv[4], "3")) g_result_fd = 3;
 
     g_language = xj380_read_language();
