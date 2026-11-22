@@ -309,7 +309,8 @@ bool graphics_gpu_prefer_cpu_compose(uint64_t pixels)
 {
     // Measured small-rectangle policy, owned by the same graphics worker as
     // state. In particular, pointer damage need not wait for a render readback.
-    return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.pci.vendor == 0x15ad &&
+    return graphics_gpu_is_worker() && state.output == Output::Accelerated &&
+           (state.pci.vendor == 0x15ad || state.pci.vendor == 0x8086) &&
            pixels && pixels <= 16384;
 }
 

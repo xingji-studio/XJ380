@@ -135,8 +135,62 @@ void changing_damage_within_capacity()
     assert(compositor.close() == G2D_OK);
 }
 
+void reordered_equal_layout_sources()
+{
+    gpu::ManagedCompositor compositor;
+    constexpr uint32_t width = 93, height = 85, layer_width = 23, layer_height = 17;
+    std::vector<uint8_t> actual(width * height * 4), expected(actual.size());
+    G2DSurfaceView canvas{}, reference{};
+    assert(g2d_view_init_packed(&canvas, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    std::array<std::vector<uint8_t>, 3> pixels;
+    std::array<G2DSurfaceView, 3> source{};
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        pixels[i].resize(layer_width * layer_height * 4);
+        for (uint32_t p = 0; p < pixels[i].size(); ++p) pixels[i][p] = uint8_t(i * 79 + p * 13);
+        assert(g2d_view_init_packed(&source[i], pixels[i].data(), layer_width, layer_height, G2D_RGBA8888,
+                                    G2D_ACCESS_READ) == G2D_OK);
+    }
+    const G2DRect full{0, 0, width, height}, area{0, 0, layer_width, layer_height};
+    for (uint32_t frame = 0; frame < 18; ++frame)
+    {
+        assert(compositor.begin(width, height) == G2D_OK);
+        assert(compositor.fill(full, {31, 53, 79, 29}) == G2D_OK);
+        assert(g2d_fill_rect(&reference, &full, {31, 53, 79, 29}) == G2D_OK);
+        for (uint32_t layer = 0; layer < 3; ++layer)
+        {
+            const uint32_t i = (frame + layer) % 3;
+            assert(compositor.composite(7, 9, source[i], area, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+            assert(g2d_composite(&reference, 7, 9, &source[i], &area, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        }
+        assert(compositor.finish(canvas, full) == G2D_OK && actual == expected);
+    }
+    assert(compositor.stats().uploads == 3 && compositor.stats().unchanged_sources == 51);
+    // Reuse the same address while changing only one row and its alpha endpoints.
+    // Pointer preference must never be treated as proof that pixels are unchanged.
+    for (uint32_t frame = 0; frame < 3; ++frame)
+    {
+        const uint32_t row = 2 + frame;
+        for (uint32_t x = 0; x < layer_width; ++x)
+        {
+            pixels[0][(row * layer_width + x) * 4] ^= 0xa7;
+            pixels[0][(row * layer_width + x) * 4 + 3] = frame == 1 ? 255 : 0;
+        }
+        assert(compositor.begin(width, height) == G2D_OK);
+        assert(compositor.fill(full, {13, 29, 97, 31}) == G2D_OK);
+        assert(g2d_fill_rect(&reference, &full, {13, 29, 97, 31}) == G2D_OK);
+        assert(compositor.composite(3, 4, source[0], area, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(g2d_composite(&reference, 3, 4, &source[0], &area, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(compositor.finish(canvas, full) == G2D_OK && actual == expected);
+    }
+    assert(compositor.stats().uploads == 6);
+    assert(compositor.close() == G2D_OK);
+}
+
 int main()
 {
+    reordered_equal_layout_sources();
     alternating_damage_source_sizes();
     changing_damage_within_capacity();
     gpu::ManagedCompositor              compositor;

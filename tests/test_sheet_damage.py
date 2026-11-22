@@ -32,7 +32,8 @@ class SheetDamageTests(unittest.TestCase):
                             str(ROOT / "kernel/graphics2d/surface.cpp"),
                             str(ROOT / "kernel/graphics2d/cpu.cpp"),
                             str(ROOT / "kernel/graphics2d/driver.cpp"),
-                            str(ROOT / "kernel/graphics2d/execution.cpp"), "-o", str(binary)], check=True)
+                            str(ROOT / "kernel/graphics2d/execution.cpp"),
+                            "-Wl,--wrap=g2d_surface_create", "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
 

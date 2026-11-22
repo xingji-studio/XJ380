@@ -1130,6 +1130,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             status = g_sheet_compose.managed ? g_managed_compositor.fill(damage, {0, 0, 0, 0})
                                                            : g2d_fill_rect(&composed, &damage, {0, 0, 0, 0});
             if (status != G2D_OK) return status;
+            if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
             g_sheet_compose.need_peek = false;
             if (foxland_enabled)
                 for (int y = bey1; y < bey2; ++y)
@@ -1156,6 +1157,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                            ? g_managed_compositor.composite(vx0, vy0, source, area, G2D_BLEND_LEGACY_SHEET)
                                            : g2d_composite(&composed, vx0, vy0, &source, &area, G2D_BLEND_LEGACY_SHEET);
                 if (status != G2D_OK) return status;
+                if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
                 if (!foxland_enabled) continue;
                 for (int y = vy0; y < vy1; ++y)
                 {
@@ -1179,11 +1181,17 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         {
             if (g_sheet_compose.need_peek && foxland_enabled)
             {
-                // Peek is a boot-lived immutable resource. Each accepted source
-                // is copied into managed storage before any fence is submitted.
+                // Borrow only this damage rectangle from the screen-sized Peek
+                // image. All runs in the frame share the same cropped view, so
+                // a cursor update cannot materialize/upload a full-screen source.
                 G2DSurfaceView peek{};
-                if (g2d_view_init_packed(&peek, sht->foxland.fl_peek_buffer, sht->scrx, sht->scry, G2D_RGBA8888,
-                                                       G2D_ACCESS_READ) != G2D_OK)
+                const uint64_t peek_offset = (uint64_t(bey1) * sht->scrx + bex1) * sizeof(SHEET_BUFFER);
+                const uint64_t peek_bytes  = uint64_t(sht->scrx) * sht->scry * sizeof(SHEET_BUFFER);
+                const G2DSurfaceDesc peek_desc{damage.width, damage.height, uint64_t(sht->scrx) * 4,
+                                                G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+                if (g2d_surface_wrap(&peek, &peek_desc,
+                                     reinterpret_cast<uint8_t *>(sht->foxland.fl_peek_buffer) + peek_offset,
+                                     peek_bytes - peek_offset, G2D_ACCESS_READ) != G2D_OK)
                     return G2D_INVALID;
                 for (; g_sheet_compose.peek_y < bey2; ++g_sheet_compose.peek_y, g_sheet_compose.peek_x = bex1)
                 {
@@ -1210,7 +1218,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                 ++column;
                             if (column != end) break;
                         }
-                        const G2DRect area{x, g_sheet_compose.peek_y, uint32_t(end - x),
+                        const G2DRect area{x - bex1, g_sheet_compose.peek_y - bey1, uint32_t(end - x),
                                            uint32_t(bottom - g_sheet_compose.peek_y)};
                         status = g_sheet_compose.managed
                                                    ? g_managed_compositor.composite(x, g_sheet_compose.peek_y, peek, area,
@@ -1218,6 +1226,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                                    : g2d_composite(&composed, x, g_sheet_compose.peek_y, &peek, &area,
                                                                    G2D_BLEND_LEGACY_PEEK);
                         if (status != G2D_OK) return status;
+                        if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
                         // PENDING did not record this operation. Consume all rows only
                         // after acceptance so a continuation retries the same rectangle.
                         for (int row = g_sheet_compose.peek_y; row < bottom; ++row)

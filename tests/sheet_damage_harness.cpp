@@ -45,6 +45,17 @@ static bool fail_allocation, irq_enabled = true;
 static bool graphics_worker, queue_worker = true, queue_locked;
 static uint64_t queue_clock = 1;
 static unsigned queue_sleeps;
+static bool record_surface_descriptions;
+static std::vector<G2DSurfaceDesc> surface_descriptions;
+
+extern "C" G2DStatus __real_g2d_surface_create(const G2DSurfaceDesc *, G2DSurface **);
+extern "C" G2DStatus __wrap_g2d_surface_create(const G2DSurfaceDesc *desc, G2DSurface **surface)
+{
+    assert(!spin_depth);
+    const auto status = __real_g2d_surface_create(desc, surface);
+    if (status == G2D_OK && record_surface_descriptions) surface_descriptions.push_back(*desc);
+    return status;
+}
 
 static bool graphics_gpu_is_worker() { return graphics_worker; }
 static bool small_compose_policy;
@@ -555,6 +566,78 @@ static void test_peek_rectangles_and_pending_batches()
     }
 }
 
+static void test_small_peek_view_on_full_hd_screen()
+{
+    constexpr uint32_t width = 1920, height = 1080;
+    std::vector<SHEET_BUFFER> background(width * height, {31, 71, 113, 255});
+    std::vector<SHEET_BUFFER> glass(width * height, {47, 89, 173, 127});
+    std::vector<SHEET_BUFFER> peek(width * height), composition(width * height, {9, 8, 7, 6});
+    auto expected = composition;
+    std::vector<uint8_t> signs(width * height);
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x)
+            peek[y * width + x] = {uint8_t(x), uint8_t(y), uint8_t(x + y),
+                                   std::array<uint8_t, 3>{0, 128, 255}[(x + y) % 3]};
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    SHEET lower{nullptr, background.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    SHEET upper{&lower, glass.data(), width, height, 1, 0, 0, nullptr};
+    lower.next = &upper;
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{&lower, composition.data(), width, height, {peek.data(), signs.data(), true}, &config, 2};
+    GraphicsDelayedDevice device;
+    device.install();
+    device.complete = true;
+    graphics_worker = true;
+    queue_worker = false;
+    surface_descriptions.clear();
+    record_surface_descriptions = true;
+    for (unsigned frame = 0; frame < 3; ++frame)
+    {
+        const int left = frame == 1 ? 10 : 1700, top = frame == 1 ? 60 : 900;
+        for (int y = top; y < top + 24; ++y)
+            for (int x = left; x < left + 32; ++x)
+            {
+                const size_t i = size_t(y) * width + x;
+                auto p = background[i];
+                const auto blend = [&](const SHEET_BUFFER &s) {
+                    p.r = (s.r * s.a + p.r * (255 - s.a)) >> 8;
+                    p.g = (s.g * s.a + p.g * (255 - s.a)) >> 8;
+                    p.b = (s.b * s.a + p.b * (255 - s.a)) >> 8;
+                };
+                blend(glass[i]);
+                blend(peek[i]); // PEEK applies the shift even at alpha 0/255.
+                expected[i] = p;
+            }
+        refresh_part_sheet(&manager, left, top, left + 32, top + 24);
+        flush_sheet_damage_queue_now(&manager);
+        for (unsigned step = 0; g_sheet_frame.active && step < 10000; ++step)
+        {
+            queue_worker = true;
+            g2d_service();
+            queue_worker = false;
+            flush_sheet_damage_queue_now(&manager);
+        }
+        assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending);
+        assert(!std::memcmp(composition.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+    }
+    record_surface_descriptions = false;
+    unsigned full_sized = 0;
+    uint64_t source_bytes = 0;
+    for (const auto &desc : surface_descriptions)
+        if (desc.width >= width && desc.height >= height)
+            ++full_sized;
+        else
+            source_bytes += desc.stride_bytes * desc.height;
+    assert(full_sized == 1); // Only the persistent destination; never a full-screen Peek source.
+    assert(source_bytes <= 3ULL * 64 * 64 * 4);
+    std::printf("Full HD Peek: 32x24 damage uses %llu source bytes, exact offset/stride/endpoint pixels PASS\n",
+                static_cast<unsigned long long>(source_bytes));
+    queue_worker = true;
+    graphics_worker = false;
+    assert(g_managed_compositor.close() == G2D_OK);
+    device.remove();
+}
+
 static void test_cpu_and_gpu_composition_transitions()
 {
     constexpr uint32_t width = 160, height = 160;
@@ -775,6 +858,7 @@ int main()
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
     test_peek_rectangles_and_pending_batches();
+    test_small_peek_view_on_full_hd_screen();
     test_cpu_and_gpu_composition_transitions();
     test_pending_gpu_frame_retains_capture_and_publication();
     std::free(g_compose_entries);

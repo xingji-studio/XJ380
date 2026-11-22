@@ -531,7 +531,10 @@ static void test_small_compose_policy()
     state.output = Output::VmwareCpu;
     assert(!graphics_gpu_prefer_cpu_compose(1024));
     state.output = Output::Accelerated;
-    for (uint16_t vendor : {uint16_t(0x1af4), uint16_t(0x8086)})
+    state.pci.vendor = 0x8086;
+    assert(graphics_gpu_prefer_cpu_compose(1) && graphics_gpu_prefer_cpu_compose(16384));
+    assert(!graphics_gpu_prefer_cpu_compose(0) && !graphics_gpu_prefer_cpu_compose(16385));
+    for (uint16_t vendor : {uint16_t(0x1af4)})
     {
         state.pci.vendor = vendor;
         assert(!graphics_gpu_prefer_cpu_compose(1024));

@@ -194,7 +194,9 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
             performance.finish();
             return G2D_OK;
         }
-        if (!entry.frame_key && same_layout(entry) && entry.surface && !slot) slot = &entry;
+        if (!entry.frame_key && same_layout(entry) && entry.surface &&
+            (!slot || entry.previous_key == view.pixels))
+            slot = &entry;
     }
     // Retain cached layouts for later frames. Choosing an occupied entry before
     // an empty one makes alternating damage sizes destroy/recreate a Surface
@@ -232,12 +234,13 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
         if (status != G2D_OK) return status;
         g2d_surface_release(slot->surface);
         source_bytes_ = source_bytes_ - slot->bytes + bytes;
-        *slot         = {replacement, nullptr, desc, bytes, 0, 0, false};
+        *slot         = {replacement, nullptr, nullptr, desc, bytes, 0, 0, false};
     }
     G2DSurfaceMap map{};
     status = g2d_cpu_begin(slot->surface, G2D_ACCESS_READ_WRITE, &map);
     if (status != G2D_OK) return status;
-    bool changed = false, opaque = true;
+    bool changed = false;
+    uint32_t first_changed = view.desc.height, last_changed = 0;
     uint64_t copied_bytes = 0;
     for (uint32_t y = 0; y < view.desc.height; ++y)
     {
@@ -247,15 +250,34 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
         {
             memcpy(target, input, uint64_t(view.desc.width) * 4);
             changed = true;
+            if (first_changed > y) first_changed = y;
+            last_changed = y + 1;
             copied_bytes += uint64_t(view.desc.width) * 4;
         }
-        for (uint32_t x = 0; x < view.desc.width; ++x)
-            opaque = opaque && input[x * 4 + 3] == 255;
     }
-    G2DRect dirty{0, 0, changed ? view.desc.width : 0, changed ? view.desc.height : 0};
+    // Unchanged bytes with the same logical bounds retain the previous opacity
+    // result. Capacity padding never participates in this decision.
+    bool opaque = slot->opaque;
+    if (changed || slot->view_width != view.desc.width || slot->view_height != view.desc.height)
+    {
+        opaque = true;
+        for (uint32_t y = 0; y < view.desc.height && opaque; ++y)
+        {
+            const auto *input = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
+            for (uint32_t x = 0; x < view.desc.width; ++x)
+                if (input[x * 4 + 3] != 255)
+                {
+                    opaque = false;
+                    break;
+                }
+        }
+    }
+    G2DRect dirty{0, changed ? int32_t(first_changed) : 0, changed ? view.desc.width : 0,
+                   changed ? last_changed - first_changed : 0};
     status = g2d_cpu_end(&map, &dirty);
     if (status != G2D_OK) return status;
     slot->frame_key = view.pixels;
+    slot->previous_key = view.pixels;
     slot->view_width  = view.desc.width;
     slot->view_height = view.desc.height;
     slot->opaque    = opaque;
