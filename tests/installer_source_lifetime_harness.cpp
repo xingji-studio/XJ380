@@ -75,6 +75,7 @@ static uint32_t sector_bytes = 512;
 static bool source_read_fault;
 static bool usb_guard = true;
 static bool usb_disconnect_during_read;
+static bool allow_boot_read;
 
 int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExtent &)
 {
@@ -85,7 +86,8 @@ int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExten
 size_t vfs_read(vfs_node_t selected, void *output, uint64_t offset, size_t bytes)
 {
     assert_unlocked();
-    assert(selected == &node && current == &worker && current->ime_storage_depth == 1);
+    assert(selected == &node && current->ime_storage_depth == 1);
+    assert(current == &worker || (allow_boot_read && current == &boot && current->task_level == TASK_IDLE_LEVEL));
     assert(bytes <= 65536 && !(offset % sector_bytes) && !(bytes % sector_bytes));
     BlockAccessToken ticket = 0;
     assert(block_access_io_begin(1, whole_generation, offset, bytes, &ticket) == 0);
@@ -139,7 +141,7 @@ int main(int argc, char **argv)
     const char *scenario = argv[1];
     bool streaming = !std::strcmp(scenario, "readonly_stream") ||
                      !std::strcmp(scenario, "readonly_source_fault") || !std::strcmp(scenario, "stream_writable") ||
-                     !std::strncmp(scenario, "usb_", 4);
+                     !std::strncmp(scenario, "usb_", 4) || !std::strcmp(scenario, "boot_owner_stream");
     if (!std::strcmp(scenario, "optical")) sector_bytes = 2048;
     if (streaming) sector_bytes = 2048;
     setup();
@@ -169,6 +171,32 @@ int main(int argc, char **argv)
             return 0;
         }
         assert(!result && !source.reference.writable && source.read_only_stream);
+        if (!std::strcmp(scenario, "boot_owner_stream"))
+        {
+            installer::SourceReadContext reader;
+            reader.source = &source;
+            uint8_t data[512];
+            current->task_level = TASK_IDLE_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && !backend_io);
+            reader.preparing = true;
+            allow_boot_read = true;
+            assert(!installer::read_source_device(&reader, 0, data, sizeof(data)) && backend_io == 1);
+            allow_boot_read = false;
+            ++current->tid;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            --current->tid;
+            current = &worker;
+            current->task_level = TASK_IDLE_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            current = &boot;
+            current->task_level = TASK_USER_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            current->task_level = TASK_IDLE_LEVEL;
+            reader.preparing = false;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            assert(!reader.busy && current->ime_storage_depth == 0);
+            return 0;
+        }
         assert(installer::publish_source(&source) == 0);
         if (!std::strcmp(scenario, "usb_disconnected"))
         {

@@ -54,10 +54,30 @@ stream_index="$iso_root/system-index.pak"
 python3 "$(dirname "$0")/make_installer_stream_index.py" prepare \
     --source "$system_payload" --output "$index_metadata"
 
+file_mode=0
+if [ -f "$index_metadata" ] && [ -n "$boot_files" ]; then
+    # Publish an ordinary ISO tree for extraction-based USB writers. The boot
+    # image carries only the bounded bootstrap, not a second system payload.
+    file_mode=1
+    mkdir -p "$iso_root/installer/boot-files/EFI/XJ380" "$iso_root/boot"
+    cp -a "$kernel" "$iso_root/installer/installer-kernel.elf"
+    cp -a "$installer_root" "$iso_root/installer/installer-root.pak"
+    cp -a "$system_payload" "$iso_root/installer/system-payload.pak"
+    cp -a "$boot_files/EFI/XJ380/BOOTX64.EFI" "$iso_root/installer/boot-files/EFI/XJ380/BOOTX64.EFI"
+    cp -a "$boot_files/EFI/XJ380/kernel.krl" "$iso_root/installer/boot-files/EFI/XJ380/kernel.krl"
+    stream_index="$iso_root/installer/system-index.pak"
+    python3 "$(dirname "$0")/make_installer_stream_index.py" files \
+        --source "$index_metadata" --payload "$system_payload" --output "$stream_index" --boot-root "$boot_files"
+    esp_img="$iso_root/boot/efiboot.img"
+fi
+
 payload_bytes=$(wc -c < "$boot_efi")
-for f in "$kernel" "$installer_root" "$system_payload"; do
+for f in "$kernel" "$installer_root"; do
     payload_bytes=$((payload_bytes + $(wc -c < "$f")))
 done
+if [ "$file_mode" -eq 0 ]; then
+    payload_bytes=$((payload_bytes + $(wc -c < "$system_payload")))
+fi
 if [ -f "$index_metadata" ]; then
     # Include metadata plus a bounded worst-case source-extent table before
     # formatting; binding the index never moves the already copied data file.
@@ -65,7 +85,7 @@ if [ -f "$index_metadata" ]; then
 fi
 # Size by logical bytes, including sparse files. FAT tables grow with volume
 # size, so reserve 2% plus 8 MiB rather than a fixed allowance for large media.
-if [ -n "$boot_files" ]; then
+if [ -n "$boot_files" ] && [ "$file_mode" -eq 0 ]; then
     payload_bytes=$((payload_bytes + $(wc -c < "$boot_files/EFI/XJ380/BOOTX64.EFI") + $(wc -c < "$boot_files/EFI/XJ380/kernel.krl") + 65536))
 fi
 payload_mib=$(( (payload_bytes + 1048575) / 1048576 ))
@@ -80,32 +100,40 @@ mmd -i "$esp_img" ::EFI ::EFI/BOOT ::installer
 mcopy -i "$esp_img" "$iso_root/EFI/BOOT/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI
 mcopy -i "$esp_img" "$kernel" ::installer/installer-kernel.elf
 mcopy -i "$esp_img" "$installer_root" ::installer/installer-root.pak
-mcopy -i "$esp_img" "$system_payload" ::installer/system-payload.pak
+if [ "$file_mode" -eq 0 ]; then
+    mcopy -i "$esp_img" "$system_payload" ::installer/system-payload.pak
+fi
 boot_index_flag=
-if [ -n "$boot_files" ]; then
+if [ -n "$boot_files" ] && [ "$file_mode" -eq 0 ]; then
     mmd -i "$esp_img" ::installer/boot-files ::installer/boot-files/EFI ::installer/boot-files/EFI/XJ380
     mcopy -i "$esp_img" "$boot_files/EFI/XJ380/BOOTX64.EFI" ::installer/boot-files/EFI/XJ380/BOOTX64.EFI
     mcopy -i "$esp_img" "$boot_files/EFI/XJ380/kernel.krl" ::installer/boot-files/EFI/XJ380/kernel.krl
     boot_index_flag=--boot-files
 fi
 if [ -f "$index_metadata" ]; then
-    python3 "$(dirname "$0")/make_installer_stream_index.py" bind \
-        --source "$index_metadata" --image "$esp_img" --output "$stream_index" $boot_index_flag
+    if [ "$file_mode" -eq 0 ]; then
+        python3 "$(dirname "$0")/make_installer_stream_index.py" bind \
+            --source "$index_metadata" --image "$esp_img" --output "$stream_index" $boot_index_flag
+    fi
     mcopy -i "$esp_img" "$stream_index" ::installer/system-index.pak
-    rm -f "$index_metadata" "$stream_index"
+    rm -f "$index_metadata"
+    if [ "$file_mode" -eq 0 ]; then
+        rm -f "$stream_index"
+    fi
 fi
 
 tmp_iso="${out_iso}.tmp.$$"
 trap 'rm -f "$tmp_iso"' EXIT
 trap 'exit 1' HUP INT TERM
-# Share the FAT volume between El Torito optical boot and a GPT EFI System
-# Partition for raw USB writes. Keep its bytes intact: the streaming index
-# contains offsets relative to this volume, not to the outer ISO filesystem.
+# Optical and raw USB firmware share the bootstrap FAT. Version 3 resolves
+# payload files from the outer ISO or the FAT created by an ISO-mode writer.
+boot_image=${esp_img#"$iso_root/"}
 xorriso -as mkisofs \
     -iso-level 3 \
+    -R -J \
     -V XJ380_INSTALLER \
     -eltorito-alt-boot \
-    -e EFI/BOOT/efiboot.img \
+    -e "$boot_image" \
     -no-emul-boot \
     -efi-boot-part --efi-boot-image \
     -o "$tmp_iso" \

@@ -24,6 +24,19 @@ def freeze_inputs(iso, work):
     """Test one exact image even if another build updates the workspace outputs."""
     frozen = work / "frozen-source.iso"
     shutil.copyfile(iso, frozen)
+    directory = work / "inputs"
+    directory.mkdir()
+    outer = subprocess.run(["xorriso", "-indev", str(frozen), "-ls", "/installer"], capture_output=True)
+    if outer.returncode == 0:
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", str(frozen),
+                        "-extract", "/installer", str(directory / "installer"),
+                        "-extract", "/EFI/BOOT/BOOTX64.EFI", str(directory / "BOOTX64.EFI")],
+                       check=True, capture_output=True)
+        return frozen, {"efi": directory / "BOOTX64.EFI",
+                        "kernel": directory / "installer/installer-kernel.elf",
+                        "root_pak": directory / "installer/installer-root.pak",
+                        "system_pak": directory / "installer/system-payload.pak",
+                        "boot_root": directory / "installer/boot-files"}
     with frozen.open("rb") as stream:
         stream.seek(512)
         header = stream.read(512)
@@ -38,8 +51,6 @@ def freeze_inputs(iso, work):
     assert len(matches) == 1
     first, last = struct.unpack_from("<QQ", matches[0], 32)
     assert first <= last and (last + 1) * 512 <= frozen.stat().st_size
-    directory = work / "inputs"
-    directory.mkdir()
     files = {"efi": "EFI/BOOT/BOOTX64.EFI", "kernel": "installer/installer-kernel.elf",
              "root_pak": "installer/installer-root.pak", "system_pak": "installer/system-payload.pak"}
     paths = {}
@@ -66,17 +77,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-iso", type=Path, default=native.ROOT / "XJ380-installer.iso")
     parser.add_argument("--work", type=Path)
-    parser.add_argument("--modes", nargs="+", choices=("usb", "usb2", "usb-hub", "optical"),
-                        default=["usb", "usb2", "usb-hub", "optical"])
+    parser.add_argument("--modes", nargs="+", choices=("usb", "usb2", "usb-hub", "usb-iso", "optical"),
+                        default=["usb", "usb-iso", "optical"])
     parser.add_argument("--root-pak", type=Path)
     parser.add_argument("--system-pak", type=Path)
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--efi", type=Path)
     parser.add_argument("--boot-root", type=Path)
     parser.add_argument("--target-mib", type=int, default=8192)
+    parser.add_argument("--target-bus", choices=("ahci", "nvme"), default="ahci")
     parser.add_argument("--usb-mib", type=int, default=8192)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--install", action="store_true")
+    parser.add_argument("--cold-boot", action="store_true", help="also boot each installed target without its source")
     parser.add_argument("--disconnect", action="store_true", help="also unplug a USB source after GUI entry")
     parser.add_argument("--late-source", action="store_true",
                         help="remove USB after EFI loading, then reconnect during the bootstrap rescan")
@@ -102,13 +115,15 @@ def main():
                                    kernel=args.kernel, efi=args.efi, boot_root=args.boot_root, bios=native.ROOT / "OVMF.fd",
                                    filesystem="ext4", source_iso=args.source_iso, source_transport=mode,
                                    usb_mib=args.usb_mib, target_mib=args.target_mib, memory_mib=2048,
-                                   cpu="max", virtio_rng=True, keyboard=True, esp_mib=0, buses=["ahci"])
+                                   cpu="max", virtio_rng=True, keyboard=True, esp_mib=0, buses=[args.target_bus])
         plan = native.prepare(settings, directory)
         if args.install:
-            results.append(native.run_case(directory, plan, "ahci", args.timeout, 1.0))
+            results.append(native.run_case(directory, plan, args.target_bus, args.timeout, 1.0))
+            if args.cold_boot:
+                native.cold_boot(directory, plan, args.target_bus, args.timeout)
             continue
-        case = directory / "ahci"
-        native.launch(directory, plan, "ahci")
+        case = directory / args.target_bus
+        native.launch(directory, plan, args.target_bus)
         try:
             if args.late_source and mode != "optical":
                 # Poll quickly enough to remove the source before native USB
@@ -151,7 +166,7 @@ def main():
             results.append(result)
             print(mode, "native installer GUI PASS", image["png"], flush=True)
         finally:
-            native.interact(directory, plan, "ahci", "stop", 30, 1.0)
+            native.interact(directory, plan, args.target_bus, "stop", 30, 1.0)
             native.wait_for(case, lambda: (case / "vm-result.json").exists(), 60, "host stop after GUI check")
         stopped = json.loads((case / "vm-result.json").read_text())
         assert stopped["source_iso_unchanged"], "source medium changed"

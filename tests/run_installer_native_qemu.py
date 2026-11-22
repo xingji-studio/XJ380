@@ -80,9 +80,10 @@ def save(path, value):
 
 def owned_work(value):
     work = Path(value).resolve()
-    assert any(work != root and work.is_relative_to(root) for root in (Path("/tmp"), Path("/var/tmp"))), \
-        "writes require an owned temporary-directory child"
-    assert re.fullmatch(r"/(?:var/)?tmp/[A-Za-z0-9_./-]+", str(work)), \
+    roots = (Path("/tmp"), Path("/var/tmp"), ROOT / "out")
+    assert any(work != root and work.is_relative_to(root) for root in roots), \
+        "writes require an owned temporary-directory or repository out child"
+    assert re.fullmatch(r"/[A-Za-z0-9_./-]+", str(work)), \
         "simple paths are required by debugfs/HMP"
     work.mkdir(parents=True, exist_ok=True)
     assert work.stat().st_uid == os.getuid()
@@ -335,6 +336,9 @@ def prepare(args, work):
         if source_iso is not None:
             if plan["source_transport"] == "optical":
                 iso.symlink_to(source_iso.resolve())
+            elif plan["source_transport"] == "usb-iso":
+                from installer_usb_media import make_fat32_usb
+                make_fat32_usb(source_iso, iso, getattr(args, "usb_mib", 8192))
             else:
                 shutil.copyfile(source_iso, iso)
                 with iso.open("r+b") as stream:
@@ -362,12 +366,14 @@ def qemu_command(case, plan, bus):
                 ["-bios", plan["inputs"]["bios"]["path"]])
     rng = ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"] if plan.get("virtio_rng") else []
     if plan.get("boot_installed"):
+        target_device = ("nvme,drive=target,serial=XJ380-NATIVE-GUI" if plan.get("installed_bus") == "nvme" else
+                         "ide-hd,bus=installbus.0,drive=target")
         return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
                 *firmware, "-display", "none", "-vga", "std", "-nic", "none",
                 "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
                 "-no-reboot", "-device", "ahci,id=installbus",
                 "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
-                "-device", "ide-hd,bus=installbus.0,drive=target" +
+                "-device", target_device +
                 ("" if plan.get("boot_entry_only") else ",bootindex=0")]
     transport = plan.get("source_transport", "optical")
     if transport == "optical":
@@ -966,7 +972,7 @@ def cold_boot(work, plan, bus, timeout):
     (case / "source.iso").symlink_to((original / "source.iso").resolve())
     shutil.copyfile(work / "manifest.json", destination / "manifest.json")
     boot_plan = json.loads(json.dumps(plan))
-    boot_plan.update(work=str(destination), boot_installed=True, boot_entry_only=True,
+    boot_plan.update(work=str(destination), boot_installed=True, boot_entry_only=True, installed_bus=bus,
                      cases=[{"bus": "ahci", "source_iso": str(case / "source.iso"),
                              "source_iso_sha256": sha(case / "source.iso")}])
     save(destination / "plan.json", boot_plan)
@@ -998,7 +1004,7 @@ def main():
     parser.add_argument("--work", type=Path)
     parser.add_argument("--root-pak", type=Path)
     parser.add_argument("--source-iso", type=Path, help="test this exact built ISO instead of creating a carrier")
-    parser.add_argument("--source-transport", choices=("optical", "usb", "usb2", "usb-hub"), default="optical")
+    parser.add_argument("--source-transport", choices=("optical", "usb", "usb2", "usb-hub", "usb-iso"), default="optical")
     parser.add_argument("--usb-mib", type=int, default=8192, help="writable USB clone capacity; input ISO is unchanged")
     parser.add_argument("--kernel", type=Path, help="frozen production kernel matching the packages")
     parser.add_argument("--efi", type=Path, help="frozen production EFI loader matching the packages")
