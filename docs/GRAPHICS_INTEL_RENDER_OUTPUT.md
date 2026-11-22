@@ -252,3 +252,32 @@ Haswell/Skylake 的原生 `copy` 和 `rgb_zero_alpha` 程序原先共用混色�
 指令：数据消息由一次源读、一次目标读、一次写变为源读和写，程序从 464 减至 416 字节。
 其他模式仍读取目标，源格式转换、尾部掩码、复制/混色的像素规则不改。完整 CPU 像素
 对照、实际命令消费者和启动自测继续验证重新生成的机器码。这不能代替实机性能验收。
+
+
+### Skylake independent cursor
+
+The original cursor owner follows Intel SKL PRM Vol. 2a pp. 380–389, Vol. 2c
+pp. 539, 555–558, 608–612, and [Vol. 12](https://cdrdv2.intel.com/v1/dl/getcontent/685893)
+pp. 164–168 and 192–196. No external driver implementation is imported.
+
+Its admission inherits the existing boot display's single active pipe, linear
+32-bpp primary, no scaler/PSR/FBC, and static PG1 requirements. It reserves a
+non-overlapping cursor DDB interval without reducing another plane's allocation.
+For a 64-pixel linear cursor, the primary's working level-0 block watermark is
+a conservative upper bound under the documented min(method 1, method 2) rule:
+method 1 has the same pixel rate/Bpp, while method 2 has no larger bytes/line.
+The cursor allocation is strictly larger than that bound. All cursor higher
+levels are disabled; the inactive transition watermark keeps reads at priority.
+
+The worker is the sole image/position producer. Immutable 64-KiB-spaced GGTT
+slots avoid reusing an image before a buffered base update latches. Update leases
+and an epoch guard stop/restart races. Retirement requires the saved live base
+and two subsequent pipe frame-counter changes; an uncertain disable retains
+all arena allocations. Cursor admission failure does not disable tested RCS/BCS.
+
+The sheet transition is nonblocking at the exclusive composition gate, advances
+the sheet generation, and schedules a full scene. Native visibility waits for
+that scene's primary present fence; an older in-flight fence cannot enable it.
+Both sheet planning and capture exclude the pointer, including application
+flushes. Modal input semantics are unchanged. Physical cursor/display behavior
+and the remaining window-drag latency still require hardware qualification.

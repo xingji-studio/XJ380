@@ -125,7 +125,7 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_device_harness.cpp"),
                 *(str(ROOT / "kmod/graphics/gpu" / name) for name in
-                  ("intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp", "intel_skylake_backend.cpp", "intel_memory.cpp",
+                  ("intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp", "intel_skylake_cursor.cpp", "intel_skylake_backend.cpp", "intel_memory.cpp",
                    "intel_skylake_compute.cpp", "intel_skylake_render.cpp", "managed_compositor.cpp", "intel_command.cpp")),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in ("surface.cpp", "cpu.cpp")),

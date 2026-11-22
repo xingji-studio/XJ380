@@ -319,8 +319,11 @@ bool graphics_permissions_mouse()
         int old_x = mouse_ct_sheet_img->bx, old_y = mouse_ct_sheet_img->by;
         int width = mouse_ct_sheet_img->width, height = mouse_ct_sheet_img->height;
         move_mouse(sht_img, mouse_ct_sheet_img, x, y);
-        refresh_part_sheet(sht_img, old_x, old_y, old_x + width, old_y + height);
-        refresh_part_sheet(sht_img, x, y, x + width, y + height);
+        if (!sheet_cursor_is_separate())
+        {
+            refresh_part_sheet(sht_img, old_x, old_y, old_x + width, old_y + height);
+            refresh_part_sheet(sht_img, x, y, x + width, y + height);
+        }
     }
     ms_dec.last_mouse_x = x;
     ms_dec.last_mouse_y = y;

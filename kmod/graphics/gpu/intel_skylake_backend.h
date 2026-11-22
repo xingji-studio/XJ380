@@ -15,6 +15,10 @@ class SkylakeBackend {
     G2DStatus install();
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus install_display();
+    bool cursor_available() const { return device_.cursor_available(); }
+    G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
+    { return device_.update_cursor(rgba, width, height, x, y, visible); }
+    G2DStatus stop_cursor() { return device_.stop_cursor(); }
     bool      firmware_output_preserved() const
     {
         return device_.firmware_output_preserved();

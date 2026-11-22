@@ -1,6 +1,7 @@
 #pragma once
 
 #include "intel_ring.h"
+#include "intel_skylake_cursor.h"
 
 namespace gpu {
 // Gen9 firmware-mode primary-plane handoff. It validates the active linear
@@ -14,6 +15,10 @@ class SkylakeBootDisplay {
     G2DStatus validate() const;
     G2DStatus flip_to_scanout(uint32_t index);
     G2DStatus restore_firmware();
+    bool cursor_available() const { return cursor_.available(); }
+    G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
+    { return cursor_.update(rgba, width, height, x, y, visible); }
+    G2DStatus stop_cursor() { return cursor_.stop(); }
     bool      has_private_front() const
     {
         return front_ < 2;
@@ -57,6 +62,7 @@ class SkylakeBootDisplay {
     {
         uint32_t offset, value, mask;
     };
+    SkylakeCursor      cursor_;
     IntelRegisterIo    io_{};
     IntelLinearSurface target_{};
     IntelLinearSurface scanouts_[2]{};

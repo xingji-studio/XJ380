@@ -473,6 +473,10 @@ G2DStatus SkylakeGpu::stop()
         const G2DStatus result = wait(pending_);
         if (result != G2D_OK) return result;
     }
+    // Withdraw the worker's cursor leases and retire display fetches before any
+    // arena teardown, independently of RCS/BCS completion or primary flips.
+    const G2DStatus cursor_stopped = display_.stop_cursor();
+    if (cursor_stopped != G2D_OK) return cursor_stopped;
     bool display_frame_saved = !display_.has_private_front() || firmware_frame_saved_;
     if (display_.configured() && display_.has_private_front() && !firmware_frame_saved_ && healthy() &&
         display_.validate() == G2D_OK &&

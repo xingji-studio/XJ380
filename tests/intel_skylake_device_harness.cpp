@@ -30,6 +30,7 @@ bool          locked{};
 
 struct Device
 {
+    bool cursor_stalled{};
     std::array<uint32_t, 64>             pci{};
     std::vector<uint32_t>                mmio;
     std::map<uint32_t, uint32_t>         registers;
@@ -229,7 +230,13 @@ struct Device
     {
         auto &device  = *static_cast<Device *>(context);
         ++device.sleep_calls;
+        const auto old_clock = device.clock;
         device.clock += ns;
+        if (!device.cursor_stalled && old_clock / 16666666 != device.clock / 16666666)
+        {
+            ++device.registers[0x70040];
+            device.registers[0x700ac] = device.registers[0x70084];
+        }
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
             device.registers[0x701ac] = device.flip_target;
         if (device.consume && device.render_active) device.drain_render();
@@ -1497,8 +1504,49 @@ void dual_engine_quarantine()
     }
 }
 
+void independent_cursor_and_primary(bool render)
+{
+    Device d;
+    const auto aperture = d.firmware_display(128, 64, 512);
+    d.registers[0x7027c] = 159U << 16;
+    d.registers[0x70240] = 0x800080a0;
+    d.registers[0x70080] = 1U << 31; // Reserved readback is not a cursor feature or mode.
+    if (render) d.registers[0x229c] = 0;
+    gpu::SkylakeGpu gpu;
+    auto io = d.io();
+    const G2DSurfaceDesc desc{128, 64, 512, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK);
+    if (render) assert(gpu.enable_render() == G2D_OK);
+    assert(gpu.configure_display(desc, aperture) == G2D_OK && gpu.cursor_available());
+    const uint32_t image[4] = {0xffffffffU, 0, 0xff000000U, 0};
+    assert(gpu.update_cursor(image, 2, 2, 10, 10, true) == G2D_OK);
+    const auto began = d.writes.size(), memory = d.memory.size();
+    for (int i = 0; i < 1000; ++i) assert(gpu.update_cursor(image, 2, 2, i % 128, i % 64, true) == G2D_OK);
+    assert(d.memory.size() == memory);
+    for (size_t i = began; i < d.writes.size(); ++i)
+        assert(d.writes[i][0] == 0x70084 || d.writes[i][0] == 0x70088);
+    gpu::IntelSurface *surface{};
+    assert(gpu.create(desc, &surface) == G2D_OK);
+    std::vector<uint8_t> pixels(desc.stride_bytes * desc.height, 0x34);
+    G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.upload(surface, input) == G2D_OK);
+    // Cursor control/position updates must not trip primary static validation,
+    // consume a render fence, or bake the pointer into either primary scanout.
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    assert(gpu.update_cursor(image, 2, 2, 32, 16, true) == G2D_OK);
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    const auto pinned = d.memory.size();
+    d.cursor_stalled = true;
+    assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
+    d.cursor_stalled = false;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
+}
+
 int main()
 {
+    independent_cursor_and_primary(false);
+    independent_cursor_and_primary(true);
     {
         Device          d;
         gpu::SkylakeGpu gpu;

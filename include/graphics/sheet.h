@@ -119,6 +119,19 @@ bool      sheet_contains(SHEET_INFO *sht, SHEET *csheet);
 void      lock_sheet_manager();
 void      unlock_sheet_manager();
 void      sheet_manager_note_mutation();
+// Bounded copy under the metadata lock; no source pointers survive the snapshot.
+struct SheetCursorSnapshot
+{
+    int32_t x, y;
+    uint32_t width, height;
+    uint32_t rgba[64 * 64];
+};
+bool sheet_cursor_snapshot(SheetCursorSnapshot *snapshot);
+bool sheet_cursor_is_separate();
+void sheet_move_cursor(SHEET *cursor, int x, int y);
+// Nonblocking compositor transaction. The caller requests a full repaint after
+// switching, and waits for its presentation before making the native plane visible.
+bool sheet_set_cursor_separate(bool separate);
 void      setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      lift_sheet(SHEET_INFO *sht, SHEET *csheet);

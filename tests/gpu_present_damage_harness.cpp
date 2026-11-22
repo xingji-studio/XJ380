@@ -72,6 +72,8 @@ struct TestDisplayState
     GraphicsGpuPresentStats present_stats{};
     Output                  output{Output::Accelerated};
     uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
+    uint64_t cursor_clear_generation{};
+    bool cursor_separated{}, cursor_visible{};
     uint32_t                restart_attempts{};
     bool selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
 };
@@ -540,6 +542,23 @@ static void test_publication_during_snapshot()
     assert(state.present_stats.partial_copies == 2 && !damage_pending);
 }
 
+static void test_cursor_waits_for_visible_scene()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    fixture.first();
+    fixture.publish({1, 1, 2, 2}); step(); // An older primary present is still in flight.
+    state.cursor_separated = true;
+    fixture.publish({0, 0, Fixture::width, Fixture::height});
+    gpu::FrameTime full{}; full.full = true;
+    graphics_gpu_frame_ready(full);
+    const uint64_t cleared = state.cursor_clear_generation;
+    assert(cleared == framebuffer_version && !state.cursor_visible);
+    fixture.finish(); // Retires the old frame, queues the newer cursor-free scene.
+    assert(!state.cursor_visible && state.pending);
+    fixture.finish();
+    assert(state.cursor_visible && !state.pending);
+}
+
 static void test_small_compose_policy()
 {
     Fixture fixture(G2D_RGBA8888);
@@ -690,6 +709,7 @@ int main()
     test_rejected_submission_is_a_failure();
     test_overlay_missing_invalid_and_other_backends();
     test_publication_during_snapshot();
+    test_cursor_waits_for_visible_scene();
     test_small_compose_policy();
     test_firmware_pixels_and_health();
     std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "

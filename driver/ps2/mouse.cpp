@@ -848,7 +848,8 @@ static void update_mouse_cursor_shape(SHEET_INFO *sht, uint8_t shape)
     int old_h = (int)mouse_ct_sheet_img->height;
     ms_dec.cursor_shape = shape;
     redraw_mouse_cursor(sht, mouse_ct_sheet_img, shape);
-    refresh_part_sheet_deferred_or_now(sht, old_x, old_y, old_x + old_w, old_y + old_h);
+    if (!sheet_cursor_is_separate())
+        refresh_part_sheet_deferred_or_now(sht, old_x, old_y, old_x + old_w, old_y + old_h);
 }
 
 static void update_hover_resize_cursor()
@@ -1570,12 +1571,13 @@ void process_mouse_button()
         int mouse_w = (int)getXsize(sht_img, mouse_ct_sheet_img);
         int mouse_h = (int)getYsize(sht_img, mouse_ct_sheet_img);
         move_mouse(sht_img, mouse_ct_sheet_img, tbx, tby);
-        refresh_two_rects_deferred_or_now(sht_img, prev_tbx, prev_tby, prev_tbx + mouse_w, prev_tby + mouse_h,
+        if (!sheet_cursor_is_separate())
+            refresh_two_rects_deferred_or_now(sht_img, prev_tbx, prev_tby, prev_tbx + mouse_w, prev_tby + mouse_h,
                                           getBX(sht_img, mouse_ct_sheet_img), getBY(sht_img, mouse_ct_sheet_img),
                                           getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                           getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
         update_hover_resize_cursor();
-        __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
+        if (!sheet_cursor_is_separate()) __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
     }
 
     if (mouse_moved) send_desktop_pointer_move(tbx, tby);
@@ -1959,11 +1961,12 @@ void set_mouse_position(int x, int y)
     int mouse_w = (int)getXsize(sht_img, mouse_ct_sheet_img);
     int mouse_h = (int)getYsize(sht_img, mouse_ct_sheet_img);
     move_mouse(sht_img, mouse_ct_sheet_img, mouse_x, mouse_y);
-    refresh_two_rects_deferred_or_now(sht_img, old_x, old_y, old_x + mouse_w, old_y + mouse_h,
+    if (!sheet_cursor_is_separate())
+        refresh_two_rects_deferred_or_now(sht_img, old_x, old_y, old_x + mouse_w, old_y + mouse_h,
                                       getBX(sht_img, mouse_ct_sheet_img), getBY(sht_img, mouse_ct_sheet_img),
                                       getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                       getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
-    __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
+    if (!sheet_cursor_is_separate()) __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
 }
 
 void center_mouse_cursor()
@@ -2317,6 +2320,5 @@ void draw_mouse(SHEET_INFO *sht, SHEET *csheet)
 
 void move_mouse(SHEET_INFO *sht, SHEET *csheet, int px, int py)
 {
-    setBX(sht, csheet, px);
-    setBY(sht, csheet, py);
+    if (sht) sheet_move_cursor(csheet, px, py);
 }

@@ -71,6 +71,8 @@ static void refresh_part_sheet(SHEET_INFO *, int x1, int y1, int x2, int y2)
 {
     damage.push_back({x1, y1, x2, y2});
 }
+static bool separate_cursor;
+static bool sheet_cursor_is_separate() { return separate_cursor; }
 static void move_mouse(SHEET_INFO *, SHEET *sheet, int x, int y) { sheet->bx = x; sheet->by = y; }
 #include "../include/graphics/text_layout.h"
 
@@ -263,6 +265,15 @@ int main()
             assert(rect.x2 - rect.x1 == mouse_sheet.width && rect.y2 - rect.y1 == mouse_sheet.height);
         damage.clear();
     }
+    separate_cursor = true;
+    for (unsigned i = 0; i < 200; ++i)
+    {
+        ++mouse_x; event(0, 0, 0);
+        assert(mouse_sheet.bx == mouse_x && damage.empty() && answers.empty());
+    }
+    mouse_x -= 200; event(0, 0, 0);
+    assert(damage.empty());
+    separate_cursor = false;
     event(0, 0, 0); // Stationary/button-only reports do not invalidate modal pixels.
     assert(damage.empty() && full_refreshes == modal_refreshes);
     click();
