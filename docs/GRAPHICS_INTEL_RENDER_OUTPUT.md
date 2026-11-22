@@ -281,3 +281,31 @@ that scene's primary present fence; an older in-flight fence cannot enable it.
 Both sheet planning and capture exclude the pointer, including application
 flushes. Modal input semantics are unchanged. Physical cursor/display behavior
 and the remaining window-drag latency still require hardware qualification.
+
+
+### Product opaque-interior groups
+
+On the qualified native HD 520 display, managed composition can preserve
+separate fill/direct-copy and alpha groups instead of promoting every command
+in a mixed frame to RCS. A conservative center-row scan of the immutable CPU
+snapshot proves an opaque interior. Only LEGACY_SHEET is eligible: alpha=255
+is an exact pixel copy. The interior and up to four borders are disjoint, so
+their order can change without changing the output. Small or fragmented
+interiors remain on the original path; no pixel is assumed opaque.
+
+The recorder reserves capacity for the complete expansion before recording
+any of it. A PENDING retry therefore cannot blend a previously accepted
+border again. Sources remain managed, groups retire in queue order, and the
+legacy canvas is published only after the entire rectangle finishes. The old
+USB core still checkpoints each submitted group into its CPU shadow: the
+three-group fixture has three downloads versus one, without extra source
+uploads. This cost must be measured with the reduced RCS work. BCS-only
+mode still checkpoints CPU alpha work at capability boundaries. No driver ABI,
+GPU cache policy, display owner or independent cursor code changes here.
+
+The native command-consumer test checks real BCS/RCS streams and exact final
+pixels, including the reduction from 22,016 RCS pixels to 1,382 in its window
+fixture. Delayed completion tests cover near-full command arrays, negative
+clipping, BGRA, non-legacy alpha, borrowed-buffer mutation and readback failure.
+These checks prove dispatch/ownership/pixel behavior; they do not measure
+physical 6300U performance.
