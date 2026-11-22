@@ -242,7 +242,19 @@ def boot_case(image, folder, rescue, latency_only=False):
             if "Root Dir Open Success." not in vm.serial():
                 vm.key("ret")
             vm.wait(lambda: "Process Name: login" in vm.serial(), 120, "login")
-            time.sleep(3)
+            next_login_check = 0.0
+            def login_ready():
+                nonlocal next_login_check
+                if time.monotonic() < next_login_check:
+                    return False
+                next_login_check = time.monotonic() + 2
+                width, height, pixels = read_ppm(vm.screenshot("login-ready"))
+                if (width, height) != (1280, 768):
+                    return False
+                return all(min(pixels[(182 * width + x) * 3:(182 * width + x) * 3 + 3]) > 220
+                           for x in (155, 380))
+            vm.wait(login_ready, 120, "login-password-control")
+            vm.click(210, 180)
             vm.screenshot("ordinary-login")
             vm.text("shell123")
             vm.key("ret")

@@ -33,9 +33,9 @@ class AudioRunConfigTests(unittest.TestCase):
     def value(self, arguments, option):
         return arguments[arguments.index(option) + 1]
 
-    def test_defaults_use_unprivileged_unpaused_qemu(self):
+    def test_defaults_use_sudo_and_unpaused_qemu(self):
         arguments = self.command()
-        self.assertEqual(arguments[0], "qemu-system-x86_64")
+        self.assertEqual(arguments[:3], ["sudo", "-E", "env"])
         self.assertEqual(self.value(arguments, "--display"), "gtk")
         self.assertEqual(self.value(arguments, "-m"), "8192")
         self.assertEqual(self.value(arguments, "-smp"), "4")
@@ -56,7 +56,7 @@ class AudioRunConfigTests(unittest.TestCase):
         self.assertEqual(self.value(arguments, "--display"), "sdl")
         self.assertEqual(self.value(arguments, "-smp"), "2")
         self.assertEqual(self.value(arguments, "-m"), "8192")
-        self.assertEqual(arguments[0], "qemu-system-x86_64")
+        self.assertEqual(arguments[0], "sudo")
         self.assertIn("--enable-kvm", arguments)
         self.assertNotIn("-S", arguments)
 

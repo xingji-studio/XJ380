@@ -618,7 +618,7 @@ def vmdk() -> None:
 def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
     """Use the same executable, identity and audio environment for probes and the VM."""
     audio_env = audio_env or {}
-    if env_bool("SUDO", "0"):
+    if env_bool("SUDO", "1"):
         settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
         for name in ("GDK_BACKEND", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
                      "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
@@ -636,7 +636,7 @@ def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool
 
 
 def qemu_audio_drivers() -> set[str]:
-    if env_bool("SUDO", "0"):
+    if env_bool("SUDO", "1"):
         # Let sudo use the terminal before any timeout or captured probe I/O.
         # Password entry must not consume the QEMU initialization deadline.
         try:
