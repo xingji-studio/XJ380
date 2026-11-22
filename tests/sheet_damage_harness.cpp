@@ -12,6 +12,7 @@
 #include <graphics/managed_compositor.h>
 #include <graphics/occlusion.h>
 #include <graphics/frame_timing.h>
+#include <graphics/pixel_publish.h>
 #include "graphics_delayed_device.h"
 
 // Inspect each native batch before the next executor step retires it.

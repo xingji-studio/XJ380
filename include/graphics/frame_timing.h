@@ -142,6 +142,9 @@ struct IntelBatchTime
     uint64_t generation{}, sequence{}, began_ns{}, accepted_ns{}, first_poll_ns{}, done_ns{};
     uint32_t operations{}, words{}, polls{};
     int32_t status{};
+    // Module-private workload/ordering metadata; not a provider/kernel ABI.
+    uint64_t core_sequence{}, pixels{};
+    uint32_t group{}, groups{};
 };
 
 // One device-executor producer, one graphics-worker consumer. Release/acquire

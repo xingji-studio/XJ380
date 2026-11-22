@@ -270,6 +270,7 @@ void SkylakeBackend::clear_groups()
     group_count_ = group_next_ = 0;
     group_ticket_              = {};
     group_error_               = G2D_OK;
+    group_fast_poll_           = false;
 }
 
 G2DStatus SkylakeBackend::submit_group()
@@ -284,7 +285,8 @@ G2DStatus SkylakeBackend::submit_group()
     const auto began  = trace ? gpu_now_ns() : 0;
     const auto result = group.render ? device_.submit_render(group.words, group.count, group_ticket_)
                                      : device_.submit(group.words, group.count, group_ticket_);
-    trace_pending_    = trace && (result == G2D_OK || result == G2D_PENDING);
+    group_fast_poll_  = result == G2D_OK || result == G2D_PENDING;
+    trace_pending_    = trace && group_fast_poll_;
     if (trace_pending_)
     {
         trace_began_      = began;
@@ -292,6 +294,10 @@ G2DStatus SkylakeBackend::submit_group()
         trace_first_poll_ = trace_polls_ = 0;
         trace_operations_                = group.operations;
         trace_words_                     = group.count;
+        trace_core_sequence_             = pending_.sequence;
+        trace_pixels_                    = group.pixels;
+        trace_group_                     = group_next_;
+        trace_groups_                    = group_count_;
     }
     return result;
 }
@@ -305,6 +311,7 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
                 static_cast<IntelSurface *>(op.src)->desc.format != static_cast<IntelSurface *>(op.dst)->desc.format);
     };
     uint32_t first[G2D_MAX_COMMANDS]{}, length[G2D_MAX_COMMANDS]{}, pages[G2D_MAX_COMMANDS]{};
+    uint64_t pixels[G2D_MAX_COMMANDS]{};
     uint32_t width[2]{}, height[2]{}, total_pages = 0;
     for (uint32_t begin = 0; begin < count;)
     {
@@ -319,9 +326,12 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
             const auto &op   = operations[i];
             const auto  area = clip(op);
             if (!area.width || !area.height) continue;
+            const auto area_pixels  = uint64_t(area.width) * area.height;
+            pixels[group]          += area_pixels;
             if (render(op)) ++pages[group];
             if (op.type != G2D_OP_FILL && op.src == op.dst)
             {
+                pixels[group] += area_pixels;
                 if (render(op)) ++pages[group];
                 const auto format = static_cast<IntelSurface *>(op.dst)->desc.format == G2D_BGRA8888 ? 1U : 0U;
                 if (width[format] < area.width) width[format] = area.width;
@@ -351,12 +361,24 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
         }
         else
             result = encode_blt(operations + first[i], length[i], ticket, &groups_[i]);
+        groups_[i].pixels = pixels[i];
     }
     if (result == G2D_OK) result = submit_group();
     if (result == G2D_OK || result == G2D_PENDING)
+    {
         pending_ = ticket;
-    else
-        clear_groups();
+        if (trace_pending_) trace_core_sequence_ = ticket.sequence;
+        const auto progress = poll(this, ticket);
+        // Publication already accepted the array. A later failure belongs to
+        // its fence, never to a write-free rejection of submit_batch.
+        if (progress != G2D_OK && progress != G2D_PENDING)
+        {
+            group_error_ = progress;
+            return G2D_PENDING;
+        }
+        return progress;
+    }
+    clear_groups();
     return result;
 }
 
@@ -404,6 +426,7 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
     const bool     trace = !prepared && graphics_perf_enabled() && !(trace_count_++ & 7U);
     const uint64_t began = trace ? gpu_now_ns() : 0;
     uint32_t       width[2]{}, height[2]{}, dispatches = 0;
+    uint64_t       pixels = 0;
     // An alias is snapshotted immediately before its operation in GPU order,
     // so preceding writes in the same client frame remain visible. No CPU
     // readback is needed and no source/target race is exposed to SIMD groups.
@@ -416,10 +439,13 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
         const Region area = clip(op);
         if (!area.width || !area.height) continue;
         ++dispatches;
+        const auto area_pixels  = uint64_t(area.width) * area.height;
+        pixels                 += area_pixels;
         if (op.type != G2D_OP_FILL && op.src == op.dst)
         {
             ++dispatches;
-            const auto format = static_cast<IntelSurface *>(op.dst)->desc.format == G2D_BGRA8888 ? 1U : 0U;
+            pixels            += area_pixels;
+            const auto format  = static_cast<IntelSurface *>(op.dst)->desc.format == G2D_BGRA8888 ? 1U : 0U;
             if (width[format] < area.width) width[format] = area.width;
             if (height[format] < area.height) height[format] = area.height;
         }
@@ -495,6 +521,10 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
             trace_first_poll_ = trace_polls_ = 0;
             trace_operations_                = count;
             trace_words_                     = used;
+            trace_core_sequence_             = ticket.sequence;
+            trace_pixels_                    = pixels;
+            trace_group_                     = 0;
+            trace_groups_                    = 1;
         }
     }
     free(words);
@@ -597,7 +627,8 @@ G2DStatus SkylakeBackend::poll_device(G2DDriverFence ticket)
     {
         const uint64_t done = gpu_now_ns();
         trace_records_.push({ticket.device_generation, ticket.sequence, trace_began_, trace_accepted_,
-                             trace_first_poll_, done, trace_operations_, trace_words_, trace_polls_, int(result)});
+                             trace_first_poll_, done, trace_operations_, trace_words_, trace_polls_, int(result),
+                             trace_core_sequence_, trace_pixels_, trace_group_, trace_groups_});
         trace_pending_ = false;
     }
     return result;
@@ -612,19 +643,49 @@ G2DStatus SkylakeBackend::poll(void *context, G2DDriverFence ticket)
     if (same(ticket, self.completed_)) return G2D_OK;
     if (!same(ticket, self.pending_)) return G2D_INVALID;
     if (self.group_error_ != G2D_OK) return self.group_error_;
-    const G2DStatus result = self.poll_device(self.group_count_ ? self.group_ticket_ : ticket);
-    if (result != G2D_OK) return result;
-    if (self.group_count_ && ++self.group_next_ < self.group_count_)
+    const uint64_t began = gpu_now_ns();
+    for (uint32_t probes = 0; probes < kFastPollProbes; ++probes)
     {
-        const auto next = self.submit_group();
-        if (next == G2D_OK || next == G2D_PENDING) return G2D_PENDING;
-        self.group_error_ = next;
-        return next;
+        if (probes)
+        {
+            const auto now = gpu_now_ns();
+            if (now < began || now - began >= kFastPollNs)
+            {
+                self.group_fast_poll_ = false;
+                return G2D_PENDING;
+            }
+        }
+        const G2DStatus result = self.poll_device(self.group_count_ ? self.group_ticket_ : ticket);
+        if (result == G2D_PENDING)
+        {
+            const uint64_t now = gpu_now_ns();
+            if (!self.group_fast_poll_ || now < began || now - began >= kFastPollNs)
+            {
+                self.group_fast_poll_ = false;
+                return G2D_PENDING;
+            }
+            // Probe a newly published group briefly. Once this window expires,
+            // later observations stay nonblocking until that group completes.
+            // Never sleep here: old kernels round each engine transition's
+            // idle wait to a timer tick, even for an already finished small draw.
+            __asm__ volatile("pause" : : : "memory");
+            continue;
+        }
+        if (result != G2D_OK) return result;
+        if (self.group_count_ && ++self.group_next_ < self.group_count_)
+        {
+            const auto next = self.submit_group();
+            if (next == G2D_OK || next == G2D_PENDING) continue;
+            self.group_error_ = next;
+            return next;
+        }
+        self.completed_ = self.pending_;
+        self.pending_   = {};
+        self.clear_groups();
+        return G2D_OK;
     }
-    self.completed_ = self.pending_;
-    self.pending_   = {};
-    self.clear_groups();
-    return G2D_OK;
+    self.group_fast_poll_ = false; // A stopped/backward clock also has a finite probe count.
+    return G2D_PENDING;
 }
 
 G2DStatus SkylakeBackend::quiesce(void *context)
@@ -731,8 +792,8 @@ G2DStatus SkylakeBackend::mixed_self_test(bool &pixel_mismatch)
         {
             // Startup is synchronous. Use the device's bounded wait and its
             // selected transport, then advance exactly one acknowledged group.
-            result = device_.wait(group_ticket_);
-            if (result != G2D_OK) break;
+            if (pending_.sequence) result = device_.wait(group_ticket_);
+            if (result != G2D_OK && result != G2D_PENDING) break;
             result = poll(this, ticket);
             if (result != G2D_PENDING) break;
         }

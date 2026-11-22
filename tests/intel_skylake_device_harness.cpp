@@ -32,6 +32,12 @@ bool          locked{};
 
 struct Device
 {
+    // Optional independent completion clock for the polling regression. The
+    // production parser still consumes actual BCS/RCS wire commands/pixels.
+    uint64_t                             autonomous_latency{}, bcs_ready{}, render_ready{};
+    uint64_t                             mmio_reads{}, module_clock_reads{};
+    bool                                 freeze_module_clock{}, regress_module_clock{};
+    uint64_t                             frozen_module_clock{};
     bool                                 fail_mixed_preparation{};
     bool                                 cursor_stalled{};
     std::array<uint32_t, 64>             pci{};
@@ -119,6 +125,12 @@ struct Device
     static uint32_t read(void *context, uint32_t offset)
     {
         auto &device = *static_cast<Device *>(context);
+        ++device.mmio_reads;
+        if (device.autonomous_latency)
+        {
+            device.clock += 1000; // One model microsecond of MMIO observation work.
+            device.complete_ready();
+        }
         if (offset == kFlush) return 0;
         if (offset == kHead && device.complete_after_head_reads && device.registers[kHead] != device.registers[kTail] &&
             !--device.complete_after_head_reads)
@@ -222,7 +234,11 @@ struct Device
             assert((device.registers[kMode] & (1U << 8)) && (device.pci[1] & 4) && device.memory.size() >= 2);
         if (offset == kTail && (device.registers[kControl] & 1) && device.refuse_tail) return;
         device.registers[offset] = value;
-        if (offset == kTail && (device.registers[kControl] & 1)) device.registers[kMode] &= ~(1U << 9);
+        if (offset == kTail && (device.registers[kControl] & 1))
+        {
+            device.registers[kMode] &= ~(1U << 9);
+            device.bcs_ready         = device.clock + device.autonomous_latency;
+        }
     }
 
     static uint64_t now(void *context)
@@ -243,8 +259,20 @@ struct Device
         }
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
             device.registers[0x701ac] = device.flip_target;
-        if (device.consume && device.render_active) device.drain_render();
-        if (device.consume && (device.registers[kControl] & 1)) device.drain();
+        if (device.autonomous_latency)
+            device.complete_ready();
+        else
+        {
+            if (device.consume && device.render_active) device.drain_render();
+            if (device.consume && (device.registers[kControl] & 1)) device.drain();
+        }
+    }
+
+    void complete_ready()
+    {
+        if (!consume) return;
+        if (render_active && clock >= render_ready) drain_render();
+        if ((registers[kControl] & 1) && registers[kHead] != registers[kTail] && clock >= bcs_ready) drain();
     }
 
     gpu::IntelRegisterIo io()
@@ -417,6 +445,7 @@ struct Device
         assert(get32(state + 0x108) == 0x20c8 && get32(state + 0x10c) == 0x80048088);
         get32(render_context + 20 * 4096 - 4); // Entire documented context image remains pinned.
         render_active     = true;
+        render_ready      = clock + autonomous_latency;
         registers[0x2234] = 0x4010;
         render_event(1, 0);
         ++render_submissions;
@@ -649,6 +678,9 @@ extern "C" uint32_t gpu_boot_display_ready()
 }
 extern "C" uint64_t gpu_now_ns()
 {
+    ++active->module_clock_reads;
+    if (active->freeze_module_clock) return active->frozen_module_clock;
+    if (active->regress_module_clock) return active->frozen_module_clock - active->module_clock_reads;
     return active->clock;
 }
 extern "C" void gpu_sleep_ns(uint64_t ns)
@@ -1057,6 +1089,7 @@ void managed_backend(bool render, bool firmware_output = false)
             do
             {
                 assert(sample.sequence && sample.operations && sample.words > 24 && sample.polls);
+                assert(sample.core_sequence && sample.groups && sample.group < sample.groups && sample.pixels);
                 assert(sample.began_ns <= sample.accepted_ns && sample.accepted_ns <= sample.first_poll_ns &&
                        sample.first_poll_ns <= sample.done_ns && sample.status == G2D_OK);
             } while (backend.take_trace(sample));
@@ -1645,7 +1678,7 @@ void ordered_native_frame(unsigned rejection)
 
 void ordered_native_quarantine()
 {
-    for (unsigned failure = 0; failure < 3; ++failure)
+    for (unsigned failure = 0; failure < 4; ++failure)
     {
         const auto child = fork();
         assert(child >= 0);
@@ -1690,7 +1723,17 @@ void ordered_native_quarantine()
                 _Exit(0);
             }
             d.consume = false;
+            if (failure == 3) d.refuse_tail = true;
             assert(registered_ops.submit_batch(&backend, operations, 3, ticket) == G2D_PENDING);
+            if (failure == 3)
+            {
+                const auto pinned   = d.memory.size();
+                const auto released = d.releases;
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
+                assert(backend.stop() != G2D_OK && d.memory.size() == pinned && d.releases == released);
+                assert(d.render_submissions == render_before && d.fences == bcs_before);
+                _Exit(0); // Initial submit accepted a possibly posted tail: never report write-free rejection.
+            }
             const auto writes = d.writes.size();
             assert(registered_ops.single.poll_fence(&backend, {97, 2}) == G2D_INVALID && d.writes.size() == writes);
             assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING && !d.render_active);
@@ -1702,7 +1745,7 @@ void ordered_native_quarantine()
             {
                 d.drain_render();
                 d.refuse_tail = true;
-                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
                 assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
             }
             else
@@ -1825,8 +1868,124 @@ void independent_cursor_and_primary(bool render)
     assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
 }
 
-int main()
+void poll_model(uint64_t latency, uint32_t count = 32)
 {
+    Device d;
+    d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    const G2DSurfaceDesc desc{16, 12, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    std::vector<uint8_t> input(desc.stride_bytes * desc.height), actual(input.size()), expected = actual;
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = uint8_t(i * 37 + i / 13);
+    const G2DSurfaceView source{desc, input.data(), input.size(), G2D_ACCESS_READ};
+    G2DSurfaceView       reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView       output{desc, actual.data(), actual.size(), G2D_ACCESS_READ_WRITE};
+    void                *src{}, *dst{};
+    assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+    assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+    assert(registered_ops.single.upload(&backend, src, &source) == G2D_OK);
+    assert(registered_ops.single.upload(&backend, dst, &output) == G2D_OK);
+    std::array<G2DDriverOperation, 32> operations{};
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        auto &op = operations[i];
+        op       = {
+            sizeof(G2DDriverOperation),
+            i % 2 ? G2D_OP_COMPOSITE : G2D_OP_FILL,
+            i % 2 ? uint32_t(G2D_BLEND_LEGACY_SHEET) : 0U,
+            dst,
+            i % 2 ? src : nullptr,
+            {0,          0,  16,  12 },
+            0,
+            0,
+            {uint8_t(i), 73, 113, 251},
+            0
+        };
+        const G2DOperation cpu{op.type, op.mode, &reference, &source, op.rect, 0, 0, op.color, 0};
+        assert(g2d_execute(&cpu) == G2D_OK);
+    }
+    const G2DDriverFence ticket{98, 1};
+    d.autonomous_latency = latency;
+    const auto began     = d.clock;
+    auto       status    = registered_ops.submit_batch(&backend, operations.data(), count, ticket);
+    assert(status == G2D_OK || status == G2D_PENDING);
+    const bool submit_done = status == G2D_OK;
+    unsigned   waits = 0, polls = 0;
+    for (; polls < 10000; ++polls)
+    {
+        status = registered_ops.single.poll_fence(&backend, ticket);
+        if (status != G2D_PENDING) break;
+        // Model the existing USB kernel's one-ms timed wait on its four-ms
+        // hardware tick. Device completion progresses independently of polls.
+        ++waits;
+        Device::sleep(&d, 4000000);
+    }
+    assert(status == G2D_OK);
+    const auto elapsed = d.clock - began;
+    const auto writes  = d.writes.size();
+    for (unsigned repeat = 0; repeat < 3; ++repeat)
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK && d.writes.size() == writes);
+    assert(registered_ops.single.download(&backend, dst, &operations[0].rect, &output) == G2D_OK);
+    assert(actual == expected);
+    d.autonomous_latency = 0;
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    std::printf("POLL_MODEL latency_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u exact=1\n",
+                (unsigned long long)latency, (unsigned long long)elapsed, waits, polls, count, unsigned(submit_done));
+}
+
+void poll_clock_budget(bool backwards)
+{
+    Device d;
+    d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    const G2DSurfaceDesc desc{16, 12, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    void                *src{}, *dst{};
+    assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+    assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+    const G2DDriverOperation operations[]{
+        {sizeof(G2DDriverOperation), G2D_OP_FILL,      0,                      dst, nullptr, {0, 0, 16, 12}, 0, 0, {29, 73, 113, 251}, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET, dst, src,     {0, 0, 16, 12}, 0, 0, {},                 0}
+    };
+    d.consume                   = false;
+    d.frozen_module_clock       = d.clock + 100000;
+    d.freeze_module_clock       = !backwards;
+    d.regress_module_clock      = backwards;
+    const auto           before = d.mmio_reads;
+    const auto           slept  = d.sleep_calls;
+    const G2DDriverFence ticket{99, 1};
+    assert(registered_ops.submit_batch(&backend, operations, 2, ticket) == G2D_PENDING);
+    assert(d.mmio_reads - before < 4096 && d.sleep_calls == slept);
+    const auto after = d.mmio_reads;
+    for (unsigned i = 0; i < 16; ++i)
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+    assert(d.mmio_reads - after < 512 && d.sleep_calls == slept);
+    d.freeze_module_clock = d.regress_module_clock = false;
+    d.consume                                      = true;
+    auto status                                    = G2D_PENDING;
+    for (unsigned i = 0; i < 100 && status == G2D_PENDING; ++i)
+    {
+        Device::sleep(&d, 100000);
+        status = registered_ops.single.poll_fence(&backend, ticket);
+    }
+    assert(status == G2D_OK && g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty());
+    std::printf("POLL_CLOCK backwards=%u bounded=1 no_sleep=1 PASS\n", unsigned(backwards));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !std::strcmp(argv[1], "--poll-model"))
+    {
+        poll_model(1000, 2);
+        for (const auto latency : {50000ULL, 150000ULL, 500000ULL, 2000000ULL})
+            poll_model(latency);
+        poll_clock_budget(false);
+        poll_clock_budget(true);
+        return 0;
+    }
     ordered_native_frame(0);
     ordered_native_frame(1);
     ordered_native_frame(2);
