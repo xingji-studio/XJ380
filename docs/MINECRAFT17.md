@@ -111,3 +111,30 @@ Netty 创建 TCP 通道需要读取 `SO_SNDBUF`、`SO_RCVBUF`。网络模块现�
 
 `tests/JavaLargeHeapProbe.java` 还验证了 2 GiB 最大堆下保留 1 GiB Java 对象和
 128 MiB 直接缓冲区，垃圾回收后逐页校验正常。
+
+## 实时交互与 TCP_NODELAY
+
+Linux 兼容层原先对 `setsockopt(IPPROTO_TCP, TCP_NODELAY)` 返回成功，却没有把选项
+交给网络提供者。[Netty 默认会请求关闭 Nagle](https://netty.io/4.1/xref/io/netty/channel/socket/DefaultSocketChannelConfig.html)，
+这条路径不能仅返回成功：网络模块需要在 TCP/IP 核心锁内实际设置或清除 PCB 的
+`TF_NODELAY`。修复保留其他既有选项行为；非 TCP 端点返回错误，缩小布局的监听
+PCB 不进入标志写入路径。
+
+宿主回归覆盖启用、关闭、非零值、用户复制失败、非法长度、UDP 和监听端点。
+旧版生产函数会被新增断言拒绝；真实客体中的 `linux_minecraft_socket.c` 还通过
+Linux ABI 验证了选项状态往返。部署前正常保存并停止服务，导出并校验完整实例后
+再启动修复版本，原镜像保留作恢复依据。
+
+短连接状态查询不等同于连续游戏流量。本轮在探针客户端同样开启 `TCP_NODELAY`、
+预热并各取七次空闲样本时，状态响应中位数为修复前约 14.3 毫秒、修复后约
+14.9 毫秒，未证明短连接明显加速。新实例的首次预热波动和早期客户端未关闭 Nagle
+的样本均保留，不用于声称生物移动或攻击延迟已解决；这些体验仍需结合真实游玩、
+持续数据包、tick 长尾和 GC 分别验证。记录位于本地 `out/minecraft/latency-candidate01`
+及 `out/minecraft/server-qemu-12`，不包含在提交中。
+
+后续独立小包对照包含真实 Windows TCP 接收端：每 20 毫秒发送一帧，开启 NODELAY
+的一轮接收间隔最大约 26 毫秒，未复现数秒排队。该短时测试仍不能证明游戏长尾
+已解决，用户实际游玩继续报告明显波动；在线 tick 样本曾出现约 513 毫秒的 P99。
+JFR 在线诊断期间出现原版 watchdog 终止，输出记录文件为空；该轮保留为失败，
+未关闭看门狗或放宽超时。已保留完整磁盘备份，并从同一磁盘恢复服务；进一步
+内核性能变更需先通过独立副本验收。
