@@ -593,15 +593,29 @@ static void test_peek_rectangles_and_pending_batches()
         presented.clear();
         const auto sleeps_before = queue_sleeps;
         refresh_part_sheet(&manager, 3, 2, right, bottom_edge);
-        flush_sheet_damage_queue_now(&manager);
+        unsigned peek_yields = 0;
+        auto advance = [&]() {
+            const bool peek_phase = g_sheet_compose.active && g_sheet_compose.phase == SheetComposePhase::Peek;
+            const auto before = std::count(signs.begin(), signs.end(), uint8_t(1));
+            flush_sheet_damage_queue_now(&manager);
+            if (fragmented && peek_phase)
+            {
+                const auto after = std::count(signs.begin(), signs.end(), uint8_t(1));
+                // The deterministic clock expires the CPU budget after each
+                // accepted one-pixel run. Old code consumed a whole batch.
+                assert(before - after <= 1);
+                if (sheet_cpu_work_pending()) ++peek_yields;
+            }
+        };
+        advance();
         // An accepted but unfinished batch retains its private frame. Repeated
         // continuation attempts must not publish or blend any pixel twice.
-        for (unsigned i = 0; i < 20; ++i)
+        for (unsigned i = 0; i < 10000 && !device.active; ++i)
         {
             queue_worker = true;
             g2d_service();
             queue_worker = false;
-            flush_sheet_damage_queue_now(&manager);
+            advance();
         }
         assert(device.active && presented.empty() && g_sheet_frame.active);
         assert(framebuffer[width + 3].r == 0xdd && queue_sleeps == sleeps_before);
@@ -611,7 +625,7 @@ static void test_peek_rectangles_and_pending_batches()
             queue_worker = true;
             g2d_service();
             queue_worker = false;
-            flush_sheet_damage_queue_now(&manager);
+            advance();
         }
         assert(!g_sheet_frame.active && !g_sheet_damage_queue.pending && presented.size() == 1);
         for (size_t i = 0; i < expected.size(); ++i)
@@ -626,7 +640,7 @@ static void test_peek_rectangles_and_pending_batches()
                             framebuffer.size() * sizeof(SHEET_BUFFER)));
         assert(signs == expected_signs && queue_sleeps == sleeps_before);
         if (fragmented)
-            assert(device.batches > 1 && device.executed > G2D_MAX_COMMANDS);
+            assert(device.batches > 1 && device.executed > G2D_MAX_COMMANDS && peek_yields > G2D_MAX_COMMANDS);
         else
             assert(device.batches == 1 && device.executed < 16);
         std::printf("Peek %s: %u commands, %u batches, exact clipped pixels and pending continuation PASS\n",
@@ -946,6 +960,46 @@ static void test_pending_gpu_frame_retains_capture_and_publication()
     device.remove();
 }
 
+static void test_cpu_rectangles_return_to_input_before_publication()
+{
+    constexpr unsigned width = 512, height = 64, rectangles = 20;
+    std::vector<SHEET_BUFFER> source(width * height, {33, 66, 99, 255});
+    std::vector<SHEET_BUFFER> composition(width * height, {7, 8, 9, 10});
+    framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
+    SHEET sheet{nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr};
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{&sheet, composition.data(), width, height, {}, &config, 1};
+    graphics_worker = true;
+    small_compose_policy = true;
+    presented.clear();
+    for (unsigned i = 0; i < rectangles; ++i)
+        refresh_part_sheet(&manager, 2 + i * 24, 2, 10 + i * 24, 10);
+    unsigned input_turns = 0;
+    do
+    {
+        flush_sheet_damage_queue_now(&manager);
+        if (g_sheet_frame.active)
+        {
+            assert(sheet_cpu_work_pending() && presented.empty());
+            assert(g_sheet_frame.next == int(input_turns + 1));
+            assert(!spin_depth && !lifetime_depth && irq_enabled);
+            ++input_turns; // Input can run at this actual continuation boundary.
+        }
+        assert(input_turns < rectangles);
+    } while (g_sheet_frame.active);
+    assert(input_turns == rectangles - 1 && presented.size() == rectangles);
+    assert(!sheet_cpu_work_pending());
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x)
+        {
+            bool touched = y >= 2 && y < 10 && x >= 2 && x < 10 + (rectangles - 1) * 24 && (x - 2) % 24 < 8;
+            assert(framebuffer[y * width + x].r == (touched ? 33 : 0xdd));
+        }
+    small_compose_policy = false;
+    graphics_worker = false;
+    puts("PASS 20 CPU damage rectangles: 19 input turns, one complete publication, exact pixels");
+}
+
 int main()
 {
     manager_lock = &g_sheet_manager_lock;
@@ -1044,6 +1098,7 @@ int main()
     test_independent_cursor_snapshot();
     test_chunked_snapshot_and_reclamation();
     test_legacy_composition_pixels();
+    test_cpu_rectangles_return_to_input_before_publication();
     test_peek_rectangles_and_pending_batches();
     test_small_peek_view_on_full_hd_screen();
     test_cpu_and_gpu_composition_transitions();

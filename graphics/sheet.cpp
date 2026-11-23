@@ -1082,10 +1082,11 @@ struct SheetComposeContinuation
     bool              active, managed, asynchronous, need_peek, cpu_pending;
 };
 static SheetComposeContinuation g_sheet_compose;
+static bool g_sheet_frame_cpu_pending;
 
 bool sheet_cpu_work_pending()
 {
-    return g_sheet_compose.active && g_sheet_compose.cpu_pending;
+    return g_sheet_frame_cpu_pending || (g_sheet_compose.active && g_sheet_compose.cpu_pending);
 }
 
 static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect)
@@ -1357,6 +1358,15 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                         for (int row = g_sheet_compose.peek_y; row < bottom; ++row)
                             memset(temp_peek_sign + size_t(row) * sht->scrx + x, 0, size_t(end - x));
                         x = end;
+                        if (g_sheet_compose.asynchronous && nanoTime() - record_started >= 2000000ULL)
+                        {
+                            // Peek is CPU command recording too. A fragmented
+                            // mask can otherwise run up to a whole batch before
+                            // input gets another turn. Commit the consumed mask
+                            // and cursor before returning; never blend it twice.
+                            g_sheet_compose.cpu_pending = true;
+                            return G2D_PENDING;
+                        }
                     }
                 }
             }
@@ -1511,6 +1521,8 @@ static SheetFrameContinuation g_sheet_frame;
 static void sheet_continue_frame()
 {
     auto &frame = g_sheet_frame;
+    g_sheet_frame_cpu_pending = false;
+    const uint64_t started = nanoTime();
     while (frame.next < frame.count)
     {
         const SheetDamageRect &rect = frame.rects[frame.next];
@@ -1526,6 +1538,14 @@ static void sheet_continue_frame()
         }
         frame.ready[frame.next++] = ready;
         frame.resume              = false;
+        if (frame.next < frame.count && nanoTime() - started >= 2000000ULL)
+        {
+            // Small CPU rectangles have no pending GPU fence. Bound a series
+            // of them as well, retaining the private canvas and deferring all
+            // publication until the complete frame is ready.
+            g_sheet_frame_cpu_pending = true;
+            return;
+        }
     }
     // Keep old/new cursor damage and distant rectangles in one publication.
     // Native display service runs only after all ready regions have been copied.

@@ -96,6 +96,11 @@ class IntelPollTests(unittest.TestCase):
         self.assertLess(new_post[50000]["waits"], old_post[50000]["waits"] / 2)
         for latency in new_post:
             self.assertLessEqual(new_post[latency]["elapsed_ns"], old_post[latency]["elapsed_ns"] * 1.12)
+        # Record occupancy separately from total completion: a faster fence
+        # does not establish input latency. With this explicit 230us/post model
+        # the four-transition policy stays below 2ms per callback.
+        for row in new_post.values():
+            self.assertLessEqual(row['max_callback_ns'], 2000000)
         print("POLL_POSTING_COMPARE " + json.dumps(posting_reports, sort_keys=True), flush=True)
         print("POLL_COMPARE " + json.dumps(reports, sort_keys=True), flush=True)
 

@@ -1,8 +1,8 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/pixel_compare.h>
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
-extern "C" int   memcmp(const void *, const void *, __SIZE_TYPE__);
 
 namespace gpu {
 namespace {
@@ -305,7 +305,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
     {
         auto       *target = static_cast<uint8_t *>(map.view.pixels) + y * map.view.desc.stride_bytes;
         const auto *input  = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
-        if (memcmp(target, input, uint64_t(view.desc.width) * 4))
+        if (!equal_pixel_bytes(target, input, uint64_t(view.desc.width) * 4))
         {
             memcpy(target, input, uint64_t(view.desc.width) * 4);
             changed = true;
