@@ -242,6 +242,9 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
     return true;
 }
 
+// Owned by the graphics input consumer; producers never access this timestamp.
+static uint64_t graphics_last_input_ns;
+
 static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
@@ -293,6 +296,7 @@ static bool graphics_dispatch_input()
         try_write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
                              (unsigned long long)overflow.motion_dropped,
                              (unsigned long long)overflow.critical_overflows);
+    if (handled) graphics_last_input_ns = nanoTime();
     return handled == 64;
 }
 
@@ -303,7 +307,14 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     // guards and the compositor gate have returned before this poll interval.
     graphics_gpu_service();
     graphics_perf_service();
-    if (input_batch_full || sheet_cpu_work_pending()) scheduler_yield();
+    // A 1ms timed sleep can resume much later on the shipped USB kernel.
+    // Remain runnable briefly after real input, yielding to other tasks on
+    // every pass. Return to the idle sleep after the burst; no busy spin or
+    // repeated wake notifications, and no changes to ordered input delivery.
+    const uint64_t now = nanoTime();
+    const bool interacting = graphics_last_input_ns && now >= graphics_last_input_ns &&
+                             now - graphics_last_input_ns < 50000000ULL;
+    if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 
@@ -492,6 +503,7 @@ static unsigned char installer_graphics_tag;
 static void graphics_worker(void *argument)
 {
     __atomic_store_n(&graphics_worker_task, get_current_task(), __ATOMIC_RELEASE);
+    write_serial_string("graphics module: interaction-order-20261123 rev=1\n");
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;

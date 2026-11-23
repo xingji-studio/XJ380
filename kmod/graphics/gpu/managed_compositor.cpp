@@ -1,6 +1,7 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
 #include <graphics/pixel_compare.h>
+#include <graphics/command_order.h>
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
 
@@ -124,7 +125,11 @@ G2DStatus ManagedCompositor::flush()
 {
     G2DStatus status = retire_completion(!asynchronous_);
     if (status != G2D_OK || !count_) return status;
+    // Borders and opaque interiors often occupy disjoint pixels. Preserve all
+    // dependencies while avoiding a device-engine round trip for each strip.
     const uint64_t capabilities = g2d_driver_capabilities();
+    if (native_copy_groups_ && (capabilities & G2D_CAP_COMPOSITE))
+        group_independent_commands(commands_, count_);
     auto           native_type  = [&](const G2DCommand &command) {
         const uint64_t capability = command.type == G2D_OP_FILL   ? G2D_CAP_FILL
                                                : command.type == G2D_OP_BLIT ? G2D_CAP_BLIT
