@@ -260,6 +260,8 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 // Owned by the graphics input consumer; producers never access this timestamp.
 static uint64_t graphics_last_input_ns;
+// Input-owner copy, sampled only while the window lifetime gate is held.
+static bool graphics_input_dragging;
 static gpu::InputTiming input_timing;
 static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
 static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
@@ -344,6 +346,7 @@ static bool graphics_dispatch_input()
                 key.sheet = target;
             graphics_ime_dispatch_key(key);
         }
+        graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;
     }
     if (!graphics_permissions_active()) graphics_ime_poll();
     GraphicsInputOverflow overflow = graphics_input_take_overflow();
@@ -415,7 +418,10 @@ static void graphics_input_worker(void *)
         graphics_process_pending_mouse();
         const uint64_t now = nanoTime();
         const uint64_t last = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
-        if (full || (last && now >= last && now - last < 50000000ULL)) scheduler_yield();
+        // Ordinary pointer motion has no work left once its queue is drained.
+        // Keep the v18 runnable burst for deferred move/resize work, but let an
+        // idle pointer consumer sleep as in v13 instead of competing for CPU.
+        if (full || (graphics_input_dragging && last && now >= last && now - last < 50000000ULL)) scheduler_yield();
         else scheduler_sleep_ns(1000000ULL);
     }
 }

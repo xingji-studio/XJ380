@@ -157,6 +157,7 @@ using tcb_t = void *;
 static tcb_t graphics_input_task;
 static bool graphics_input_detached;
 static uint64_t graphics_last_input_ns;
+static bool graphics_input_dragging;
 static std::atomic<unsigned> calls{0}, cursor_updates{0};
 static std::atomic<bool> stop{false};
 static bool fail_creation=true;
@@ -196,6 +197,60 @@ int main()
     while (cursor_updates.load()<10000) std::this_thread::yield();
     stop.store(true); task.join();
     assert(calls.load()>=10000 && cursor_updates.load()>=10000);
+}
+''')
+
+
+class InputWaitPolicyTests(unittest.TestCase):
+    run_cpp = InputWorkerTests.run_cpp
+    def test_drained_pointer_sleeps_and_drag_keeps_its_runnable_burst(self):
+        source = (ROOT / 'kmod/graphics/graphics.cpp').read_text()
+        worker = function(source, 'static void graphics_input_worker(void *)')
+        self.run_cpp(r'''
+#include <cassert>
+#include <initializer_list>
+#include <cstdint>
+using tcb_t = void *;
+static int token;
+static tcb_t graphics_input_task;
+static bool graphics_input_detached = true, backlog;
+static uint64_t clock_ns = 1000000000, graphics_last_input_ns;
+static bool graphics_input_dragging;
+static unsigned dispatches, cursors;
+struct Wait { bool sleeping; };
+static tcb_t get_current_task() { return &token; }
+static uint64_t nanoTime() { return clock_ns; }
+static bool graphics_dispatch_input() { ++dispatches; return backlog; }
+static void toast_manager_flush() {}
+static void service_task_dock() {}
+static void graphics_process_pending_mouse() { ++cursors; }
+static void scheduler_yield() { throw Wait{false}; }
+static void scheduler_sleep_ns(uint64_t ns) { assert(ns == 1000000); throw Wait{true}; }
+''' + worker + r'''
+int main()
+{
+    for (bool queued : {false, true})
+        for (unsigned gesture = 0; gesture < 3; ++gesture)
+            for (uint64_t age : {0ULL, 49999999ULL, 50000000ULL, 100000000ULL})
+            {
+                backlog = queued;
+                graphics_input_dragging = gesture != 0;
+                graphics_last_input_ns = clock_ns - age;
+                dispatches = cursors = 0;
+                try { graphics_input_worker(nullptr); assert(false); }
+                catch (Wait result)
+                {
+                    assert(dispatches == 1 && cursors == 1);
+                    assert(result.sleeping == !(queued || (gesture && age < 50000000)));
+                }
+            }
+    backlog = false; graphics_input_dragging = true;
+    for (uint64_t last : {0ULL, clock_ns + 1ULL})
+    {
+        graphics_last_input_ns = last;
+        try { graphics_input_worker(nullptr); assert(false); }
+        catch (Wait result) { assert(result.sleeping); }
+    }
 }
 ''')
 

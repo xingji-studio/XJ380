@@ -63,15 +63,24 @@ inline void spin_unlock(spin_t *lock)
 #include <cstdio>
 #include <vector>
 #include <string>
-struct MouseState { int btn; void *sht_now; bool need_flush, win_move_pending, win_resize_pending; } ms_dec {};
+static unsigned lifetime_depth, gesture_reads;
+struct GestureFlag
+{
+    bool value = false;
+    operator bool() const { assert(lifetime_depth == 1); ++gesture_reads; return value; }
+};
+struct MouseState {
+    int btn; void *sht_now; bool need_flush, win_move_pending, win_resize_pending;
+    GestureFlag win_move_lock, win_resize_lock;
+} ms_dec {};
 struct Delivery { uint64_t value, sheet; };
 static std::vector<Delivery> attempts, delivered;
 static std::vector<std::string> trace;
 static uint8_t buttons[2];
 static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
-static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
-static bool graphics_input_detached;
+static unsigned scheduler_depth, sleeps, yields;
+static bool graphics_input_detached, graphics_input_dragging;
 static gpu::InputTiming input_timing;
 static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
@@ -197,6 +206,26 @@ static void absolute_click(uint64_t target, uint64_t captured)
 }
 int main()
 {
+    // Each ordered event refreshes the input-owner sample while protected.
+    // Move, resize, and button release must select the next wait independently;
+    // an empty queue must not read another owner's mutable window fields.
+    for (unsigned gesture = 0; gesture < 3; ++gesture)
+    {
+        reset(10);
+        ms_dec.win_move_lock.value = gesture == 1;
+        ms_dec.win_resize_lock.value = gesture == 2;
+        graphics_input_publish_mouse(1, 0, 0, 0, 0, 10);
+        gesture_reads = 0;
+        graphics_dispatch_input();
+        assert(graphics_input_dragging == (gesture != 0) && gesture_reads);
+        gesture_reads = 0;
+        graphics_dispatch_input();
+        assert(graphics_input_dragging == (gesture != 0) && gesture_reads == 0);
+        ms_dec.win_move_lock.value = ms_dec.win_resize_lock.value = false;
+        graphics_input_publish_mouse(0, 0, 0, 0, 0, 10);
+        graphics_dispatch_input();
+        assert(!graphics_input_dragging);
+    }
     reset(10);
     click(20, 10); key('a', 10); click(30, 10); key('b', 10);
     graphics_dispatch_input();
