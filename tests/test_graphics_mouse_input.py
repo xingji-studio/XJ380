@@ -55,6 +55,8 @@ static int wheel_multiplier = 1;
 static std::vector<int> wheel_inputs;
 struct Applied { int x, y, buttons, scroll; uint8_t down, up; };
 static std::vector<Applied> applied;
+uint64_t nanoTime() { return 1000000000ULL; }
+static void cancel_pointer_clicks() { ms_dec.first_click = ms_dec.double_click = false; }
 static int get_hor() { return 100; }
 static int get_ver() { return 80; }
 static void hide_snap_preview() { ++hidden_previews; }

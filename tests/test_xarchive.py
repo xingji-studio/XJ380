@@ -38,7 +38,11 @@ class XArchiveTests(unittest.TestCase):
             '#pragma once\nextern "C" const char *xapi_Translate(int, const char *, const char *);\n')
         (support / "xj380_i18n.h").write_text(
             '#pragma once\n#include <xi18n.h>\n#define XJ380_LANGUAGE_EN_US 1\n'
-            'inline int xj380_read_language() { return 0; }\n')
+            'inline int xj380_read_language() { return 0; }\n'
+            '#define XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS 1000\n'
+            '#define XJ380_MOUSE_DOUBLE_CLICK_MIN_MS 100\n'
+            '#define XJ380_MOUSE_DOUBLE_CLICK_MAX_MS 2000\n'
+            'inline uint64_t xj380_read_setting_number(const char *, uint64_t fallback) { return fallback; }\n')
         english = json.loads((ROOT / "translations/en_US/xarchive.json").read_text())
         entries = "\n".join(
             "    if (!strcmp(key, %s)) return %s;" % (json.dumps(key), json.dumps(value, ensure_ascii=False))
@@ -624,6 +628,7 @@ class XArchiveTests(unittest.TestCase):
         tmp = self.root
         prepare_native_text_headers(tmp)
         (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
+        (tmp / "xpointer.h").write_bytes((ROOT / "user/xapi/include/xpointer.h").read_bytes())
         messages = (ROOT / "user/xapi/include/libsys.h").read_text()
         gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
         keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
@@ -631,6 +636,7 @@ class XArchiveTests(unittest.TestCase):
 #pragma once
 #include <cstdint>
 #include "file_access.h"
+#include "xpointer.h"
 extern "C" int xj380_ensure_file_access(const char *, uint64_t);
 using UINT32 = uint32_t;
 using UINT64 = uint64_t;
@@ -648,6 +654,7 @@ void xapi_CreateWindow(HDLE *, XWINDOW *);
 void xapi_CloseWindow(HDLE);
 void xapi_SetIcon(HDLE, char *);
 void SetMsgPrcor(HDLE, MsgPrcor);
+int SetTimedMsgPrcor(HDLE, MsgPrcor);
 void xapi_DrawText(HDLE, UINT32, UINT32, char *, UINT32, UINT32);
 void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool);
 UINT64 xapi_CalcTextWidth(char *, UINT32);

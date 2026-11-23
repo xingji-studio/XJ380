@@ -13,6 +13,7 @@ LOCK_ADAPTER = r"""
 #pragma once
 #include <mutex>
 inline thread_local bool test_irqs_enabled = true;
+inline thread_local unsigned test_spin_depth;
 struct spin_t { std::mutex mutex; bool saved_irqs; };
 #define SPIN_INIT {}
 inline void spin_lock(spin_t *lock)
@@ -20,11 +21,13 @@ inline void spin_lock(spin_t *lock)
     const bool previous = test_irqs_enabled;
     test_irqs_enabled = false;
     lock->mutex.lock();
+    ++test_spin_depth;
     lock->saved_irqs = previous;
 }
 inline void spin_unlock(spin_t *lock)
 {
     const bool previous = lock->saved_irqs;
+    --test_spin_depth;
     lock->mutex.unlock();
     test_irqs_enabled = previous;
 }
@@ -38,6 +41,13 @@ HARNESS = r"""
 #include <climits>
 #include <cstdio>
 #include <thread>
+
+static std::atomic<uint64_t> captured_ns {1000000000ULL};
+uint64_t nanoTime()
+{
+    assert(!test_spin_depth);
+    return captured_ns.load();
+}
 
 static GraphicsRawInput pop()
 {

@@ -1,6 +1,8 @@
 #include <graphics/raw_input.h>
 #include <cpu/lock.h>
 
+extern uint64_t nanoTime();
+
 namespace
 {
 constexpr unsigned input_capacity = 1024;
@@ -40,7 +42,7 @@ void snapshot_buttons(GraphicsRawInput &event)
     event.source_buttons[1] = source_buttons[1];
 }
 
-void resynchronize(uint64_t sequence, uint64_t queued_ns)
+void resynchronize(uint64_t sequence, uint64_t queued_ns, uint64_t timestamp_ns = 0)
 {
     // A full critical queue cannot block an IRQ producer. Explicitly abandon
     // this incomplete gesture/input stream, including the triggering event.
@@ -51,6 +53,7 @@ void resynchronize(uint64_t sequence, uint64_t queued_ns)
     event.kind = GraphicsRawInputKind::Resync;
     event.pointer_epoch = pointer_epoch;
     event.sequence = sequence;
+    event.timestamp_ns = timestamp_ns;
     event.queued_ns = queued_ns;
     event.buttons = source_buttons[0] | source_buttons[1];
     snapshot_buttons(event);
@@ -85,6 +88,8 @@ static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolut
 {
     // Only these two product-owned sources contribute button levels.
     if (source > 1) return;
+    // Sample capture time before taking the IRQ-saving queue lock.
+    const uint64_t timestamp_ns = nanoTime();
     const uint64_t queued_ns = input_now();
     InputLock lock;
     const uint64_t sequence = ++next_sequence;
@@ -104,7 +109,7 @@ static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolut
     if (input_count == input_capacity)
     {
         ++overflow.critical_overflows;
-        resynchronize(sequence, queued_ns);
+        resynchronize(sequence, queued_ns, timestamp_ns);
         return;
     }
     GraphicsRawInput event {};
@@ -119,6 +124,7 @@ static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolut
     event.pointer_epoch = pointer_epoch;
     event.captured_sheet = captured_sheet;
     event.sequence = sequence;
+    event.timestamp_ns = timestamp_ns;
     event.queued_ns = queued_ns;
     snapshot_buttons(event);
     push(event);
@@ -148,9 +154,10 @@ bool graphics_input_pop(GraphicsRawInput *event)
 
 void graphics_input_reset()
 {
+    const uint64_t timestamp_ns = nanoTime();
     const uint64_t queued_ns = input_now();
     InputLock lock;
-    resynchronize(++next_sequence, queued_ns);
+    resynchronize(++next_sequence, queued_ns, timestamp_ns);
 }
 
 GraphicsInputOverflow graphics_input_take_overflow()

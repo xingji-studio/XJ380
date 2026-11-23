@@ -29,6 +29,13 @@ static bool window_create_lock = false;
 static tcb_t window_create_owner = NULL;
 static uint64_t window_create_started_ns = 0;
 static size_t window_create_depth = 0;
+static volatile uint64_t next_window_lifetime_id = 0;
+
+static uint64_t allocate_window_lifetime_id()
+{
+    return __atomic_add_fetch(&next_window_lifetime_id, 1ULL, __ATOMIC_RELAXED);
+}
+
 
 static void begin_window_creation();
 static void clear_window_creation_state(WINDOWLS **windowls);
@@ -309,6 +316,7 @@ void init_xwm(XWM_INFO *xwmi)
     write_serial_string("Initializing XWM...\n");
     WINDOWLS *tmp_window = (WINDOWLS *)(malloc(sizeof(WINDOWLS))); // 开辟内存空间
     memset(tmp_window, 0, sizeof(WINDOWLS));
+    tmp_window->lifetime_id = allocate_window_lifetime_id();
     tmp_window->number = 30000;
     xwmi->start   = tmp_window;
     xwmi->win_num = 0;
@@ -514,6 +522,7 @@ static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
     }
 
     memset(new_window, 0, sizeof(WINDOWLS));
+    new_window->lifetime_id = allocate_window_lifetime_id();
     return new_window;
 }
 

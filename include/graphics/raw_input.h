@@ -28,6 +28,7 @@ struct GraphicsRawInput
     uint64_t captured_sheet;
     uint64_t sequence;
     uint64_t queued_ns; // Optional module clock, sampled before the IRQ-saving queue lock.
+    uint64_t timestamp_ns; // Complete report capture time, before queueing/GUI work.
     // Resync restores these levels without synthesizing button edges.
     uint8_t source_buttons[2];
 };

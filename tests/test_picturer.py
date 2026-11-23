@@ -52,6 +52,7 @@ class PicturerTests(unittest.TestCase):
                 (tmp / "many" / f"{i:03}.png").write_bytes(b"mock image")
             (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
             (tmp / "xpermissions.h").write_bytes((ROOT / "user/xapi/include/xpermissions.h").read_bytes())
+            (tmp / "xpointer.h").write_bytes((ROOT / "user/xapi/include/xpointer.h").read_bytes())
             messages = (ROOT / "user/xapi/include/libsys.h").read_text()
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
             keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
@@ -59,6 +60,7 @@ class PicturerTests(unittest.TestCase):
 #pragma once
 #include <cstdint>
 #include "xpermissions.h"
+#include "xpointer.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -82,6 +84,7 @@ struct XapiSystemStats { UINT64 memory_free_bytes; };
 void xapi_CreateWindow(HDLE *, XWINDOW *);
 void xapi_SetIcon(HDLE, char *);
 void SetMsgPrcor(HDLE, MsgPrcor);
+int SetTimedMsgPrcor(HDLE, MsgPrcor);
 void xapi_SetWindowTitle(HDLE, char *);
 void xapi_DrawText(HDLE, UINT32, UINT32, char *, UINT32, UINT32);
 void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool);
@@ -138,6 +141,9 @@ static void do_message(uint64_t type, uint64_t x, uint64_t y, void *, void *)
     ++calls;
     last_type = type; last_x = x; last_y = y;
 }
+static inline bool window_has_server_frame(Window *w) { return w->type == XWIN_NORMAL; }
+static void send_pointer_message(Window *w, uint64_t type, int x, int y)
+{ do_message(type, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, w->WinMPf, w->w_task); }
 ''' + helper + r'''
 int main()
 {

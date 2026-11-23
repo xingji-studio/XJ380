@@ -41,6 +41,7 @@
 #include <graphics/task_dock.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
+#include <xpointer.h>
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
@@ -175,7 +176,7 @@ static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
     return false;
 }
 
-static bool register_window_message(uint64_t handle, MsgPrcor func)
+static bool register_window_message(uint64_t handle, MsgPrcor func, uint64_t flags)
 {
     tcb_t caller = get_current_task();
     if (!caller || !xwmii || !handle) return false;
@@ -187,6 +188,7 @@ static bool register_window_message(uint64_t handle, MsgPrcor func)
         if (!window || !window->w_task || window->w_task->parent_group != caller->parent_group) return false;
         tcb_t owner = window->w_task;
         window->WinMPf = func;
+        window->timed_pointer_input = (flags & XAPI_MSG_TIMED_POINTER) != 0;
         if (message_window_channel_valid(owner)) return true;
         owner->message_pipe_read_fd = owner->message_pipe_write_fd = -1;
         if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
@@ -206,10 +208,11 @@ static bool register_window_message(uint64_t handle, MsgPrcor func)
     return start_window_message_channel(caller, pipefd);
 }
 
-int do_xapi_SetMsgProc(uint64_t handle, uint64_t func)
+int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags)
 {
+    if (flags & ~XAPI_MSG_TIMED_POINTER) return false;
     if (mutex_lock_recoverable(&message_registration_lock) < 0) return false;
-    bool installed = register_window_message(handle, (MsgPrcor)func);
+    bool installed = register_window_message(handle, (MsgPrcor)func, flags);
     mutex_unlock(&message_registration_lock);
     return installed;
 }
@@ -532,7 +535,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_DRAW_FA:
         regs->rax = (uint64_t)xapi_doDrawFA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
-    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi); break;
+    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_READBUFFER: do_xapi_ReadBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
     case XAPI_WRITEBUFFER: do_xapi_WriteBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
     case XAPI_READBUFFERA: do_xapi_ReadBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;

@@ -50,6 +50,7 @@ static bool g_redraw = true, g_ctrl, g_shift;
 static char g_status[XA_PATH_MAX + 96];
 static int g_last_click = -1;
 static UINT64 g_click_time;
+static UINT64 g_double_click_ns = XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS * 1000000ULL;
 static UiEvent g_events[EVENT_CAPACITY];
 static unsigned g_event_read, g_event_write;
 static Modal g_modal;
@@ -803,6 +804,7 @@ static void handle_click(int x, int y, UINT64 time)
 {
     if (g_modal != MODAL_NONE)
     {
+        g_last_click = -1;
         int left, top, width;
         modal_bounds(&left, &top, &width);
         if (y >= top + modal_height() - 42 && y <= top + modal_height() - 13)
@@ -814,12 +816,14 @@ static void handle_click(int x, int y, UINT64 time)
     }
     if (y >= 27 && y <= 96 && x >= 12 && x < g_width - 12 && button_width() > 0)
     {
+        g_last_click = -1;
         int command = (x - 12) / button_width();
         if (command < ACTION_COUNT) action(command);
         return;
     }
     if (y >= 112 && y <= 140)
     {
+        g_last_click = -1;
         if (x >= 12 && x <= 43) go_parent();
         else if (x >= 52) open_modal(MODAL_LOCATION, g_archive[0] ? g_archive : g_directory);
         return;
@@ -828,6 +832,7 @@ static void handle_click(int x, int y, UINT64 time)
     {
         if (x >= g_width - 20)
         {
+            g_last_click = -1;
             int max_scroll = g_item_count - visible_rows();
             if (max_scroll > 0) g_scroll = (y - LIST_TOP) * max_scroll / (visible_rows() * ROW_HEIGHT);
             clamp_scroll();
@@ -835,19 +840,22 @@ static void handle_click(int x, int y, UINT64 time)
             return;
         }
         int index = g_scroll + (y - LIST_TOP) / ROW_HEIGHT;
-        if (index < 0 || index >= g_item_count) return;
-        bool double_click = index == g_last_click && time >= g_click_time && time - g_click_time < 1000000000ULL;
+        if (index < 0 || index >= g_item_count) { g_last_click = -1; return; }
+        bool double_click = index == g_last_click && time >= g_click_time && time - g_click_time < g_double_click_ns;
         g_last_click = index;
         g_click_time = time;
         if (double_click && !g_ctrl && !g_shift) { g_last_click = -1; activate(index); }
         else select_item(index);
     }
+    else g_last_click = -1;
 }
 
 static void process_event(const UiEvent &event)
 {
+    if (event.type == MSG_POINTER_CANCEL) { g_last_click = -1; return; }
     if (event.type == MSG_RESIZE)
     {
+        g_last_click = -1;
         if (g_input_box)
         {
             xapi_GetTextInputBox(g_input_box, g_edit);
@@ -862,6 +870,7 @@ static void process_event(const UiEvent &event)
     else if (event.type == MSG_LBUTTON) handle_click((int)event.high, (int)event.low, event.time);
     else if (event.type == MSG_ROLLER && g_modal == MODAL_NONE)
     {
+        g_last_click = -1;
         int delta = (int)event.high;
         if (delta > 100) delta = 100;
         if (delta < -100) delta = -100;
@@ -900,14 +909,17 @@ static void process_event(const UiEvent &event)
 
 static void message_proc(UINT64 type, UINT64 high, UINT64 low)
 {
+    UINT64 timestamp_ns = 0;
+    bool timed = xapi_DecodePointerMessage(&type, &high, &low, &timestamp_ns, 0);
     if (type != MSG_LBUTTON && type != MSG_RESIZE && type != MSG_ROLLER &&
-        type != MSG_KEYDOWN && type != MSG_KEYUP) return;
+        type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_POINTER_CANCEL) return;
+    if (!timed && type == MSG_LBUTTON) timestamp_ns = xapi_GetTimeNano();
     // The callback only publishes input. All file I/O, dialogs, drawing and
     // state changes run on the main thread, outside the message callback.
     unsigned write = __atomic_load_n(&g_event_write, __ATOMIC_RELAXED);
     unsigned next = (write + 1) % EVENT_CAPACITY;
-    if (next == __atomic_load_n(&g_event_read, __ATOMIC_ACQUIRE)) return;
-    g_events[write] = {type, high, low, type == MSG_LBUTTON ? xapi_GetTimeNano() : 0};
+    while (next == __atomic_load_n(&g_event_read, __ATOMIC_ACQUIRE)) xapi_Sleep(1);
+    g_events[write] = {type, high, low, timestamp_ns};
     __atomic_store_n(&g_event_write, next, __ATOMIC_RELEASE);
 }
 
@@ -933,7 +945,11 @@ static int graphical_main(const char *path)
     xapi_CreateWindow(&g_window, &window);
     if (!g_window) return 1;
     xapi_SetIcon(g_window, (char *)"/system/resources/icon/folder.png");
-    SetMsgPrcor(g_window, message_proc);
+    UINT64 double_click_ms = xj380_read_setting_number("mouse_double_click", XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS);
+    if (double_click_ms < XJ380_MOUSE_DOUBLE_CLICK_MIN_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MIN_MS;
+    if (double_click_ms > XJ380_MOUSE_DOUBLE_CLICK_MAX_MS) double_click_ms = XJ380_MOUSE_DOUBLE_CLICK_MAX_MS;
+    g_double_click_ns = double_click_ms * 1000000ULL;
+    SetTimedMsgPrcor(g_window, message_proc);
     if (getcwd(g_directory, sizeof(g_directory)) == NULL) strcpy(g_directory, "/users");
     if (path && path[0])
     {

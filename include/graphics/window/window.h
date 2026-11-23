@@ -33,6 +33,8 @@ typedef struct WINDOWLS
     uint32_t  ime_context_flags;
     int32_t   ime_caret_x, ime_caret_y;
     bool      client_close_request; // Opt-in: deliver MSG_CLOSE instead of terminating the owner.
+    uint64_t  lifetime_id; // Monotonic identity for transactions that temporarily release the lifetime gate.
+    bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
 } WINDOWLS;
 
 typedef struct WIN_THEME

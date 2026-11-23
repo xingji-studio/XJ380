@@ -1504,7 +1504,7 @@ static void reset_desktop_double_click()
     g_last_click_ns = 0;
 }
 
-static void open_desktop_icon_on_double_click(int x, int y)
+static void open_desktop_icon_on_double_click(int x, int y, UINT64 now_ns)
 {
     int icon = icon_at(x, y);
     if (icon < 0)
@@ -1513,14 +1513,6 @@ static void open_desktop_icon_on_double_click(int x, int y)
         return;
     }
 
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
-    {
-        reset_desktop_double_click();
-        return;
-    }
-
-    UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
     // The message thread must not read/parse settings between the two clicks.
     UINT64 double_click_ns = __atomic_load_n(&g_double_click_ns, __ATOMIC_ACQUIRE);
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
@@ -1748,6 +1740,28 @@ static bool handle_context_menu_click(int x, int y)
 
 static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
+    UINT64 timestamp_ns = 0;
+    bool timed = xapi_DecodePointerMessage(&Type, &hData, &lData, &timestamp_ns, 0);
+    if (Type == MSG_POINTER_CANCEL)
+    {
+        reset_desktop_double_click();
+        if (g_dragging_icon) g_icons_dirty = true;
+        g_dragging_icon = g_icon_drag_moved = false;
+        g_drag_icon = -1;
+        return;
+    }
+    // Legacy kernels still deliver coordinates directly. New registrations
+    // always use capture time, even when callback delivery takes much longer.
+    if (!timed && Type == MSG_LBUTTON)
+    {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        {
+            reset_desktop_double_click();
+            return;
+        }
+        timestamp_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
+    }
     if (Type == MSG_LBUTTON)
     {
         int x = (int)hData;
@@ -1769,7 +1783,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             reset_desktop_double_click();
             return;
         }
-        if (y >= 24) open_desktop_icon_on_double_click(x, y);
+        if (y >= 24) open_desktop_icon_on_double_click(x, y, timestamp_ns);
         else reset_desktop_double_click();
     }
     else if (Type == MSG_RBUTTON)
@@ -1812,7 +1826,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
 
     xapi_GetWindowSize(g_desktop_handle, &g_screen_width, &g_screen_height);
     load_mouse_settings();
-    SetMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
+    SetTimedMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
     load_widget_settings();
     load_icon_settings();
     bool shortcuts_migrated = seed_desktop_shortcuts();

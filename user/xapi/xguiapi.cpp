@@ -184,6 +184,11 @@ extern "C" void SetMsgPrcor(HDLE handle, MsgPrcor func) {
 	enter_syscall(XAPI_SET_MSH_PROCOR, handle, (UINT64)(func), 0, 0, 0, 0);
 }
 
+extern "C" int SetTimedMsgPrcor(HDLE handle, MsgPrcor func)
+{
+    return (int)enter_syscall(XAPI_SET_MSH_PROCOR, handle, (UINT64)func, XAPI_MSG_TIMED_POINTER, 0, 0, 0);
+}
+
 // 4-5
 extern "C" void xapi_ReadBuffer(
 	HDLE  	 	handle,

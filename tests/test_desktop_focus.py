@@ -24,7 +24,7 @@ class DesktopFocusTests(unittest.TestCase):
         types = mouse[mouse.index("enum class MouseHitKind"):mouse.index("static MouseHit mouse_hit_test(")]
         enums = "\n".join(re.findall(r"enum (?:WindowResizeEdge|MouseCursorShape)\s*\{[\s\S]*?\};", mouse))
         constants = "\n".join(re.findall(
-            r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|"
+            r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", mouse, re.M))
         sources = [function_source(window, s) for s in (
             "bool window_contains(", "WINDOWLS *sht_found_win(", "WINDOWLS *sht_found_win_by_type(")]
@@ -36,7 +36,9 @@ class DesktopFocusTests(unittest.TestCase):
             "static void mouse_update_button_source(", "static inline bool sheet_point_in_rect(",
             "static bool sheet_pixel_visible_at(", "static uint8_t cursor_shape_for_resize_edges(",
             "static bool apply_pending_window_resize(", "static uint8_t get_window_resize_edges(",
-            "static WINDOWLS *find_resize_window_at(", "static bool send_desktop_mouse_message(",
+            "static WINDOWLS *find_resize_window_at(", "static void reset_titlebar_click(",
+            "static bool window_drag_moved_far_enough(",
+            "static void send_pointer_message(", "static bool send_desktop_mouse_message(",
             "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
             "static void send_desktop_pointer_move(", "static bool open_desktop_context_menu(",
             "static bool begin_window_resize_drag(", "static bool activate_window_at(",

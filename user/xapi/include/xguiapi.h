@@ -14,6 +14,7 @@
 
 #include "stdint.h"
 #include "xtext.h"
+#include "xpointer.h"
 #include "./liballoc/alloc.h"
 
 #ifdef __cplusplus
@@ -264,6 +265,9 @@ void xapi_GetPicSize(
 // 4-4
 #include "libsys.h"
 void SetMsgPrcor(HDLE handle, MsgPrcor func);
+// Coordinate pointer messages carry capture time and sequence. Decode them
+// with xapi_DecodePointerMessage before handling or queuing the event.
+int SetTimedMsgPrcor(HDLE handle, MsgPrcor func);
 
 enum XAPI_SPECIAL_KEY
 {

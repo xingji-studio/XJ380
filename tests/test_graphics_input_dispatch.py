@@ -76,7 +76,7 @@ static gpu::InputTiming input_timing;
 static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
-static uint64_t nanoTime() { return mock_now_ns; }
+uint64_t nanoTime() { assert(!mock_spin_depth); return mock_now_ns; }
 static bool cpu_recording_pending;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
 static bool interrupts_enabled = true;

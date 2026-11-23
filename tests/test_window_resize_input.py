@@ -18,6 +18,8 @@ PREFIX = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <vector>
+#include "../include/xpointer.h"
 enum { XWIN_NORMAL, XWIN_DESKTOP, XWIN_DOCK, FixedSheetType, MovableSheetType,
        NoEdgeWindowSheetType, TopWindowSheetType, MSG_LBUTTON, MSG_LBUTTON_PRESS, MSG_LBUTTONUP,
        MSG_RBUTTON, MSG_MBUTTON, MSG_MOVE, MSG_ROLLER, MSG_CRL, MSG_RESIZE,
@@ -32,6 +34,9 @@ struct WINDOWLS {
     int type;
     bool can_resize, can_maximize, is_maximized;
     void *WinMPf = nullptr, *w_task = nullptr;
+    uint64_t lifetime_id = 1;
+    bool timed_pointer_input = false;
+    WINDOWLS *next = nullptr;
 };
 using WINDOWLSP = WINDOWLS *;
 struct SHEET_INFO { int scrx, scry; SHEET *start; };
@@ -121,6 +126,7 @@ static SHEET *found_sheet_movable(SHEET_INFO *, int x, int y)
 }
 static uint8_t cursor_shape_for_resize_edges(uint8_t) { return 0; }
 static bool window_drag_moved_far_enough() { return true; }
+static bool sheet_cursor_is_separate() { return false; }
 static void clamp_drag_window_position(SHEET_INFO *, SHEET *, int *, int *) {}
 static void apply_pending_window_move(bool) {}
 static bool resize_window_sheet_preserving_content(void *, SHEET_INFO *, WINDOWLS *w,
@@ -228,7 +234,7 @@ class WindowResizeInputTests(unittest.TestCase):
         enums = "\n".join(re.findall(r"enum (?:WindowResizeEdge|MouseCursorShape)\s*\{[\s\S]*?\};", source))
         hit_types = source[source.index("enum class MouseHitKind"):source.index("static MouseHit mouse_hit_test(")]
         constants = "\n".join(re.findall(
-            r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|"
+            r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
         functions = [function_source(source, signature) for signature in (
             "static void mouse_update_button_source(", "static bool apply_pending_window_resize(",
@@ -236,6 +242,7 @@ class WindowResizeInputTests(unittest.TestCase):
             "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
             "static bool begin_window_resize_drag(",
             "static bool activate_window_at(", "static bool process_left_button_down(",
+            "static void reset_titlebar_click(", "static void send_pointer_message(",
             "static bool send_window_mouse_message(", "static void process_left_button_press(",
             "static void process_window_resize_drag(", "static void send_window_left_release(",
             "void process_mouse_button()", "void process_mouse_info()")]
@@ -246,7 +253,7 @@ class WindowResizeInputTests(unittest.TestCase):
             executable = work / "resize"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-g",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                            str(harness), "-o", str(executable)], check=True, timeout=60)
+                            "-I", str(ROOT / "tests"), str(harness), "-o", str(executable)], check=True, timeout=60)
             subprocess.run([str(executable)], check=True, timeout=20, env={**os.environ,
                            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
                            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
