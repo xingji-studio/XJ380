@@ -1622,5 +1622,33 @@ bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
     return switch_to_window(xwmi, sht, target);
 }
 
+// Optional UI polling must not park the input owner behind window creation.
+// Preserve the same recursive ownership and quiescent-exit rules as the
+// blocking gate; a failed attempt owns nothing and can be retried next pass.
+bool window_lifetime_try_lock()
+{
+    const uint64_t now = nanoTime();
+    tcb_t current = get_current_task();
+    spin_lock(&window_create_state_lock);
+    if (!window_create_lock || window_owner_is_reclaimable_locked())
+    {
+        window_create_lock = true;
+        window_create_owner = current;
+        window_create_started_ns = now;
+        window_create_depth = 1;
+        WindowIsCreating = true;
+        spin_unlock(&window_create_state_lock);
+        return true;
+    }
+    if (current != NULL && window_create_owner == current)
+    {
+        ++window_create_depth;
+        spin_unlock(&window_create_state_lock);
+        return true;
+    }
+    spin_unlock(&window_create_state_lock);
+    return false;
+}
+
 void window_lifetime_lock() { begin_window_creation(); }
 void window_lifetime_unlock() { clear_window_creation_state(NULL); }

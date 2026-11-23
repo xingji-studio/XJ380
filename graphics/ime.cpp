@@ -338,7 +338,9 @@ void graphics_ime_poll()
     if (!sht_img || !xwmii) return;
     clipboard_expire();
     ime_service();
-    window_lifetime_lock();
+    // The next poll re-reads current focus and pending deliveries. Waiting here
+    // would stall pointer servicing even when no IME UI work is due.
+    if (!window_lifetime_try_lock()) return;
     dropdown_check_focus(ms_dec.sht_now);
     synchronize_focus();
     deliver_ready();
