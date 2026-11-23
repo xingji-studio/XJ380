@@ -209,7 +209,7 @@ static void split_window_retry(uint32_t format, uint32_t mode, bool hole, bool f
                (unsigned long long)stats.cpu_commands, device.quiesces);
         fflush(stdout);
         if (!fail_readback)
-            assert(stats.copy_groups >= 2 && stats.blend_groups == 1);
+            assert(stats.copy_groups >= 1 && stats.blend_groups == 1);
         else
             assert(device.quiesces && stats.cpu_commands);
     }

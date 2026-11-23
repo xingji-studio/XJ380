@@ -69,6 +69,8 @@ static uint8_t buttons[2];
 static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
 static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
+static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
+static uint64_t nanoTime() { return mock_now_ns; }
 static bool cpu_recording_pending;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
 static bool interrupts_enabled = true;
@@ -288,14 +290,23 @@ int main()
     full = graphics_dispatch_input();
     assert(!full && delivered.size() == 130 && delivered.back().value == 1129);
     graphics_worker_poll_wait(full);
-    assert(yields == 2 && sleeps == 1 && !lifetime_depth);
+    assert(yields == 3 && sleeps == 0 && !lifetime_depth);
     for (unsigned index = 0; index < 130; ++index) assert(delivered[index].value == 1000 + index);
     assert(!graphics_dispatch_input());
+    const auto last_input = graphics_last_input_ns;
+    mock_now_ns += 49999999ULL;
     graphics_worker_poll_wait(false);
-    assert(sleeps == 2);
+    assert(yields == 4 && sleeps == 0 && graphics_last_input_ns == last_input);
+    ++mock_now_ns;
+    graphics_worker_poll_wait(false);
+    assert(yields == 4 && sleeps == 1); // Empty polling cannot extend the burst.
+    mock_now_ns = last_input - 1;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 2); // A backward clock must not keep an idle worker runnable.
+    mock_now_ns = last_input + 50000000ULL;
     cpu_recording_pending = true;
     graphics_worker_poll_wait(false);
-    assert(yields == 3 && sleeps == 2 && !lifetime_depth);
+    assert(yields == 5 && sleeps == 2 && !lifetime_depth);
     cpu_recording_pending = false;
     std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
 }

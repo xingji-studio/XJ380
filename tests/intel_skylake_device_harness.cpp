@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <graphics/managed_compositor.h>
+#include <graphics/command_order.h>
 #include <map>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1831,7 +1832,8 @@ void native_window_copy_groups(bool render)
         }
         else
         {
-            assert(stats.copy_groups == 2 && stats.blend_groups == (render ? 1U : 0U) && stats.split_rectangles == 1);
+            assert(stats.copy_groups == (render ? 1U : 2U) && stats.blend_groups == (render ? 1U : 0U) &&
+                   stats.split_rectangles == 1);
             assert(d.render_pixels - before == (render ? stats.split_blend_pixels : 0));
             if (render) assert((d.render_pixels - before) * 5 < old_pixels);
             printf("Native window: RCS pixels %llu -> %llu, exact output (render=%u)\n", (unsigned long long)old_pixels,
@@ -1882,6 +1884,100 @@ void independent_cursor_and_primary(bool render)
     d.cursor_stalled = false;
     assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
+}
+
+void disjoint_group_model(uint64_t latency, bool windows = false)
+{
+    uint64_t elapsed[2]{}, posted[2]{};
+    for (unsigned optimized = 0; optimized < 2; ++optimized)
+    {
+        Device d;
+        d.registers[0x229c] = 0;
+        gpu::SkylakeBackend backend;
+        auto io = d.io();
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+        const uint32_t width = windows ? 128 : 64, height = windows ? 96 : 12;
+        const G2DSurfaceDesc desc{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        std::vector<uint8_t> input(width * height * 4, 173), actual(width * height * 4), expected = actual;
+        if (windows)
+            for (unsigned y = 10; y < 45; ++y)
+                for (unsigned x = 3; x < 61; ++x) input[(y * width + x) * 4 + 3] = 255;
+        G2DSurfaceView source{}, output{}, reference{};
+        assert(g2d_view_init_packed(&source, input.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+        assert(g2d_view_init_packed(&output, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+        assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+        void *src{}, *dst{};
+        assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+        assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, src, &source) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, dst, &output) == G2D_OK);
+        std::vector<G2DCommand> commands(windows ? 17 : 34);
+        commands[0] = {sizeof(G2DCommand), G2D_OP_FILL, 0, static_cast<G2DSurface *>(dst), nullptr,
+                       {0, 0, width, height}, 0, 0, {31, 77, 113, 255}, 0};
+        if (!windows) for (unsigned i = 0; i < 32; ++i)
+            commands[i + 1] = {sizeof(G2DCommand), i % 2 ? G2D_OP_BLIT : G2D_OP_COMPOSITE,
+                               i % 2 ? 0U : uint32_t(G2D_BLEND_LEGACY_SHEET),
+                               static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src),
+                               {int32_t(i * 2), 0, 2, height}, int32_t(i * 2), 0, {}, 0};
+        if (windows)
+        {
+            // Three overlapping windows: glass borders and an independent
+            // opaque interior, followed by a destination-reading Peek layer.
+            // Their overlap edges constrain regrouping unlike disjoint strips.
+            const G2DRect pieces[]{{0, 0, 64, 10}, {0, 45, 64, 3}, {0, 10, 3, 35},
+                                   {61, 10, 3, 35}, {3, 10, 58, 35}};
+            const int positions[][2]{{4, 4}, {29, 12}, {16, 36}};
+            for (unsigned window = 0; window < 3; ++window)
+                for (unsigned part = 0; part < 5; ++part)
+                {
+                    const auto &area = pieces[part];
+                    commands[1 + window * 5 + part] = {
+                        sizeof(G2DCommand), part == 4 ? G2D_OP_BLIT : G2D_OP_COMPOSITE,
+                        part == 4 ? 0U : uint32_t(G2D_BLEND_LEGACY_SHEET),
+                        static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src), area,
+                        positions[window][0] + area.x, positions[window][1] + area.y, {}, 0};
+                }
+        }
+        // The final alpha operation overlaps every strip and must remain last.
+        commands.back() = {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK,
+                           static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src),
+                           {0, 0, width, height}, 0, 0, {}, 0};
+        for (const auto &c : commands)
+        {
+            const G2DOperation cpu{c.type, c.mode, &reference, &source, c.rect, c.dst_x, c.dst_y, c.color, 0};
+            assert(g2d_execute(&cpu) == G2D_OK);
+        }
+        if (optimized) assert(gpu::group_independent_commands(commands.data(), commands.size()));
+        std::vector<G2DDriverOperation> operations(commands.size());
+        for (unsigned i = 0; i < commands.size(); ++i)
+        {
+            const auto &c = commands[i];
+            operations[i] = {sizeof(G2DDriverOperation), c.type, c.mode, c.dst, c.src, c.rect,
+                             c.dst_x, c.dst_y, c.color, c.alpha_threshold};
+        }
+        d.autonomous_latency = latency;
+        d.posting_work = 230000;
+        const auto start = d.clock, posts = d.group_posts;
+        const G2DDriverFence ticket{101, 1};
+        auto status = registered_ops.submit_batch(&backend, operations.data(), operations.size(), ticket);
+        for (unsigned poll = 0; status == G2D_PENDING && poll < 10000; ++poll)
+        {
+            Device::sleep(&d, 4000000);
+            status = registered_ops.single.poll_fence(&backend, ticket);
+        }
+        assert(status == G2D_OK);
+        elapsed[optimized] = d.clock - start;
+        posted[optimized] = d.group_posts - posts;
+        const G2DRect full{0, 0, width, height};
+        assert(registered_ops.single.download(&backend, dst, &full, &output) == G2D_OK && actual == expected);
+        d.autonomous_latency = d.posting_work = 0;
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    if (windows) assert(posted[1] < posted[0] && elapsed[1] < elapsed[0]);
+    else assert(posted[0] == 34 && posted[1] == 2 && elapsed[1] * 4 < elapsed[0]);
+    printf("ORDER_MODEL windows=%u latency_ns=%llu groups=%llu->%llu elapsed_ns=%llu->%llu exact=1\n",
+           unsigned(windows), (unsigned long long)latency, (unsigned long long)posted[0], (unsigned long long)posted[1],
+           (unsigned long long)elapsed[0], (unsigned long long)elapsed[1]);
 }
 
 void poll_model(uint64_t latency, uint32_t count = 32, uint64_t posting = 0)
@@ -2025,6 +2121,11 @@ int main(int argc, char **argv)
     ordered_native_quarantine();
     native_window_copy_groups(false);
     native_window_copy_groups(true);
+    for (const uint64_t latency : {1000ULL, 150000ULL, 500000ULL, 2000000ULL})
+    {
+        disjoint_group_model(latency);
+        disjoint_group_model(latency, true);
+    }
     independent_cursor_and_primary(false);
     independent_cursor_and_primary(true);
     {
