@@ -147,7 +147,7 @@ extern "C" __attribute__((noinline)) void idle_dynamic(bool gate) { cpu_idle_onc
                 self.assertLess(initialized, source.index("idle_thread->group_index  = queue_enqueue("))
                 self.assertLess(initialized, source.index("idle_thread->queue_index = queue_enqueue_ref("))
         ap = (ROOT / "OpenXJ380/kernel/smp/smp.cpp").read_text()
-        self.assertRegex(ap, r"spin_unlock\(&apu_lock\);\s*enable_intr\(\);\s*while \(true\)")
+        self.assertRegex(ap, r"spin_unlock\(&apu_lock\);\s*enable_intr\(\);\s*boot_poll_idle\(\);\s*while \(true\)")
         self.assertIn("if (!smp_scheduler_lock) break;", ap)
 
 

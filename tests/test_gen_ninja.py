@@ -179,7 +179,7 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
     def test_boot_splash_uses_xj380_logo_and_progress_bar(self) -> None:
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
         self.assertIn("_binary___graphics_logo_xj380_2_png_start", special_main)
-        self.assertIn('"Starting..."', special_main)
+        self.assertIn('"Starting..."', (ROOT / "special/boot_splash.h").read_text(encoding="utf-8"))
         self.assertIn(
             "rect(fbc, 0, debug_top, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});",
             special_main,

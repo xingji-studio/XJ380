@@ -64,6 +64,8 @@
 #include <errno.h>
 #include <clipboard.h>
 #include <audio.h>
+#include <boot_poll.h>
+#include "boot_splash.h"
 
 const FrameBufferConfig *fbc_addr;
 static int g_boot_xhci_status = -EOPNOTSUPP;
@@ -458,12 +460,32 @@ static BOOT_CONFIG g_kernel_boot_config;
 
 extern const uint8_t _binary___graphics_logo_xj380_2_png_start;
 extern const uint8_t _binary___graphics_logo_xj380_2_png_end;
+extern const uint8_t _binary___font_hankaku_bin_start;
 extern "C" unsigned char *stbi_load_from_memory(const unsigned char *buffer, int len, int *x, int *y,
                                                  int *channels_in_file, int desired_channels);
 extern "C" void           stbi_image_free(void *retval_from_stbi_load);
 extern "C" int            stbir_resize_uint8(const unsigned char *input_pixels, int input_w, int input_h,
                                              int input_stride_in_bytes, unsigned char *output_pixels, int output_w,
                                              int output_h, int output_stride_in_bytes, int num_channels);
+
+static BootSplash g_boot_splash;
+
+static void poll_boot_progress_animation(uint64_t now_ns)
+{
+    g_boot_splash.poll(now_ns);
+}
+
+static void start_boot_progress_animation(const FrameBufferConfig &fbc, int text_y)
+{
+    if (g_boot_splash.start(fbc, text_y, &_binary___font_hankaku_bin_start, nanoTime()))
+        __atomic_store_n(&boot_poll_hook, poll_boot_progress_animation, __ATOMIC_RELEASE);
+}
+
+static void stop_boot_progress_animation()
+{
+    __atomic_store_n(&boot_poll_hook, nullptr, __ATOMIC_RELEASE);
+    g_boot_splash.stop();
+}
 
 static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
 {
@@ -478,6 +500,7 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     size_t               png_bytes = (size_t)(png_end - png);
     if (png_bytes == 0) {
         WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, text_y, "XJ380", {0xff, 0xff, 0xff});
+        start_boot_progress_animation(fbc, text_y + 30);
         return;
     }
 
@@ -486,6 +509,7 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     if (src_rgba == NULL || src_w <= 0 || src_h <= 0) {
         if (src_rgba) stbi_image_free(src_rgba);
         WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, text_y, "XJ380", {0xff, 0xff, 0xff});
+        start_boot_progress_animation(fbc, text_y + 30);
         return;
     }
 
@@ -560,13 +584,13 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     if (blit_rgba != src_rgba) free(blit_rgba);
     stbi_image_free(src_rgba);
 
-    WriteString(fbc, ((int)fbc.horizontal_resolution - 88) / 2, logo_y + logo_h + 14, "Starting...",
-                {0xb4, 0xc2, 0xdd});
+    start_boot_progress_animation(fbc, logo_y + logo_h + 14);
 }
 
 static void installer_boot_require(int result, const char *phase)
 {
     if (result >= 0) return;
+    stop_boot_progress_animation();
     write_serial_fmt("installer: %s failed=%d; no system-root fallback\n", phase, result);
     BlockSourceUsbDiagnostics usb = {};
     bool have_usb = EFI_BC && (EFI_BC->boot_flags & BOOT_FLAG_INSTALLER_HANDOFF) &&
@@ -1116,6 +1140,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     while (true)
     {
         __asm__ volatile("pause");
+        boot_poll(nanoTime());
         if (__atomic_load_n(&scheduler_is_ready, __ATOMIC_ACQUIRE) ==
             __atomic_load_n(&xsi->cpu_count, __ATOMIC_ACQUIRE))
             break;
@@ -1189,6 +1214,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
          boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
     boot_debug::begin(fbc, BootStep::Scheduler);
+    stop_boot_progress_animation();
 
     // Publish runtime IRQ policy before any CPU can dispatch a worker. A
     // pending timer can preempt immediately after STI, before the next store.
