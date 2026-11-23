@@ -11,6 +11,7 @@
 #include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
 #include <graphics/occlusion.h>
+#include <graphics/alpha_bounds.h>
 #include <graphics/frame_timing.h>
 #include <graphics/pixel_publish.h>
 #include "graphics_delayed_device.h"

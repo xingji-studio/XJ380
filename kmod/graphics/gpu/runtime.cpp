@@ -8,6 +8,7 @@
 #include <mm/hhdm.h>
 #include <serial_overlay.h>
 
+#include "cursor_handoff.h"
 #include "intel_backend.h"
 #include "intel_skylake_backend.h"
 #include "virgl_backend.h"
@@ -47,12 +48,14 @@ struct DisplayState
     Output                   output{Output::None};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
     bool                     registered{}, selected{}, announced{}, cpu_visible{}, accelerated_copy_valid{};
-    uint64_t                 cursor_clear_generation{};
-    bool                     cursor_separated{}, cursor_visible{}, cursor_failed{}, cursor_announced{};
+    // Only the input owner accesses these flags; the display worker uses the
+    // atomic handoff below, never the input state or its snapshot storage.
+    bool                     cursor_separated{}, cursor_failed{}, cursor_announced{};
 };
 // Every callback, native handle, mirror and Surface is boot-lived. Neither an
 // application exit nor an observation timeout may reclaim accepted GPU work.
 DisplayState state;
+gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
 
 void log_frame_complete(uint64_t now, G2DStatus status, bool gpu_completion)
@@ -276,6 +279,7 @@ void finish_failed_initialization(G2DStatus stopped)
 
 void begin_recovery()
 {
+    cursor_handoff.allow(false);
     state.output = Output::Recovering;
     state.accelerated_copy_valid = false;
     if (state.registered)
@@ -370,7 +374,11 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
 
 void graphics_gpu_frame_started(uint64_t now)
 {
-    if (graphics_gpu_is_worker()) frame_timing.begin(now);
+    if (graphics_gpu_is_worker())
+    {
+        frame_timing.begin(now);
+        cursor_handoff.frame_started();
+    }
 }
 
 void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
@@ -378,8 +386,7 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     if (!graphics_gpu_is_worker()) return;
     const uint64_t generation = fbdev_present_generation();
     frame_timing.ready(frame, generation);
-    if (state.cursor_separated && !state.cursor_clear_generation && frame.full && !frame.failed)
-        state.cursor_clear_generation = generation;
+    cursor_handoff.frame_ready(generation, frame.full && !frame.failed);
     if (state.output == Output::None)
     {
         // No redirected display service owns this frame. sheet_present_frame
@@ -565,6 +572,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output           = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        cursor_handoff.allow(!firmware_render && gpu::SkylakeGpu::supports(pci));
     }
     else if (state.registered)
         begin_recovery();
@@ -580,9 +588,8 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
 
 void graphics_gpu_cursor_update()
 {
-    if (!graphics_gpu_is_worker()) return;
-    const bool native = state.output == Output::Accelerated && gpu::SkylakeGpu::supports(state.pci) &&
-                        state.skylake.cursor_available() && !state.cursor_failed;
+    if (!graphics_gpu_is_input_worker()) return;
+    const bool native = cursor_handoff.allowed() && state.skylake.cursor_available() && !state.cursor_failed;
     if (!native)
     {
         if (state.cursor_separated)
@@ -590,8 +597,8 @@ void graphics_gpu_cursor_update()
             // The device executor can close concurrently. No sheet locks are
             // held while withdrawing cursor leases or waiting for retirement.
             if (state.skylake.stop_cursor() != G2D_OK || !sheet_set_cursor_separate(false)) return;
-            state.cursor_separated = state.cursor_visible = false;
-            state.cursor_clear_generation = 0;
+            state.cursor_separated = false;
+            cursor_handoff.separate(false);
             if (sht_img) refresh_sheet(sht_img);
             write_serial_fmt("gpu skylake cursor: software scene restored\n");
         }
@@ -606,7 +613,7 @@ void graphics_gpu_cursor_update()
     // Validate/cache pixels while the native plane remains hidden. This cannot
     // submit RCS/BCS work, block on a primary flip, allocate, or call VFS.
     G2DStatus result = state.skylake.update_cursor(snapshot.rgba, snapshot.width, snapshot.height,
-                                                  snapshot.x, snapshot.y, state.cursor_visible);
+                                                  snapshot.x, snapshot.y, cursor_handoff.visible());
     if (result == G2D_BUSY) return;
     if (result != G2D_OK)
     {
@@ -614,13 +621,13 @@ void graphics_gpu_cursor_update()
         write_serial_fmt("gpu skylake cursor: update rejected status=%d; restoring software cursor\n", int(result));
         return;
     }
-    if (!state.cursor_separated && state.frames && sht_img && sheet_set_cursor_separate(true))
+    if (!state.cursor_separated && cursor_handoff.has_frame() && sht_img && sheet_set_cursor_separate(true))
     {
         state.cursor_separated = true;
-        state.cursor_clear_generation = 0;
+        cursor_handoff.separate(true);
         refresh_sheet(sht_img);
     }
-    if (state.cursor_visible && !state.cursor_announced)
+    if (cursor_handoff.visible() && !state.cursor_announced)
     {
         state.cursor_announced = true;
         write_serial_fmt("gpu skylake cursor: independent plane visible; motion bypasses scene queue\n");
@@ -633,6 +640,7 @@ void graphics_gpu_service()
     graphics_diagnostics_start();
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
+    if (state.output != Output::Accelerated) cursor_handoff.allow(false);
     if (state.output == Output::None || state.output == Output::Lost) return;
     // A pending presentation owns this version until the queue retires it.
     if (state.pending)
@@ -653,10 +661,7 @@ void graphics_gpu_service()
         else
         {
             ++state.frames;
-            // A cursor-free scene must reach scanout before enabling its plane.
-            if (state.cursor_separated && state.cursor_clear_generation &&
-                state.framebuffer_generation >= state.cursor_clear_generation)
-                state.cursor_visible = true;
+            cursor_handoff.presented(state.framebuffer_generation);
             if (!state.announced)
             {
                 state.announced = true;

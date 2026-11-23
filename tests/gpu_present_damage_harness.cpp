@@ -12,6 +12,7 @@
 #include <graphics/perf.h>
 
 #include "internal.h"
+#include "../kmod/graphics/gpu/cursor_handoff.h"
 
 enum class Output
 {
@@ -72,14 +73,13 @@ struct TestDisplayState
     GraphicsGpuPresentStats present_stats{};
     Output                  output{Output::Accelerated};
     uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
-    uint64_t cursor_clear_generation{};
-    bool cursor_separated{}, cursor_visible{};
     uint32_t                restart_attempts{};
     bool selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
 };
 
 static TestDisplayState     state;
 static gpu::FrameTimingTracker frame_timing;
+static gpu::CursorHandoff cursor_handoff;
 static std::vector<std::string> timing_lines;
 static G2DFence             completion;
 static uint64_t             now_ns, framebuffer_version, overlay_version;
@@ -218,6 +218,7 @@ struct Fixture
         assert(!state.surface && !completion.surface);
         state               = {};
         frame_timing = {};
+        cursor_handoff = {};
         timing_lines.clear();
         now_ns              = 1000000000;
         framebuffer_version = overlay_version = 1;
@@ -547,16 +548,17 @@ static void test_cursor_waits_for_visible_scene()
     Fixture fixture(G2D_RGBA8888, 0x8086);
     fixture.first();
     fixture.publish({1, 1, 2, 2}); step(); // An older primary present is still in flight.
-    state.cursor_separated = true;
+    cursor_handoff.allow(true);
+    cursor_handoff.separate(true);
+    graphics_gpu_frame_started(now_ns);
     fixture.publish({0, 0, Fixture::width, Fixture::height});
     gpu::FrameTime full{}; full.full = true;
     graphics_gpu_frame_ready(full);
-    const uint64_t cleared = state.cursor_clear_generation;
-    assert(cleared == framebuffer_version && !state.cursor_visible);
+    assert(!cursor_handoff.visible());
     fixture.finish(); // Retires the old frame, queues the newer cursor-free scene.
-    assert(!state.cursor_visible && state.pending);
+    assert(!cursor_handoff.visible() && state.pending);
     fixture.finish();
-    assert(state.cursor_visible && !state.pending);
+    assert(cursor_handoff.visible() && !state.pending);
 }
 
 static void test_small_compose_policy()

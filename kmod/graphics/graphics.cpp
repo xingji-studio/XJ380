@@ -1,3 +1,5 @@
+#include <graphics/diagnostic_log.h>
+#include <graphics/input_timing.h>
 #include <graphics/ime.h>
 #include <graphics/ime_platform.h>
 #include <graphics/animation.h>
@@ -69,6 +71,8 @@ extern "C" void keyboard_service_global_shortcuts();
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
 static tcb_t graphics_worker_task;
+static tcb_t graphics_input_task;
+static bool graphics_input_detached;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
 
@@ -77,6 +81,15 @@ bool graphics_gpu_is_worker()
     tcb_t owner = __atomic_load_n(&graphics_worker_task, __ATOMIC_ACQUIRE);
     return owner && owner == get_current_task();
 }
+// Startup uses the compositor thread. Desktop handoff is one-way and has
+// exactly one FIFO consumer, including the worker-creation failure path.
+bool graphics_gpu_is_input_worker()
+{
+    if (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)) return graphics_gpu_is_worker();
+    const tcb_t owner = __atomic_load_n(&graphics_input_task, __ATOMIC_ACQUIRE);
+    return owner && owner == get_current_task();
+}
+
 // Only callback registration uses this mutex. Input and presentation never wait on it.
 static mutex_t message_registration_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
@@ -244,6 +257,39 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
 
 // Owned by the graphics input consumer; producers never access this timestamp.
 static uint64_t graphics_last_input_ns;
+static gpu::InputTiming input_timing;
+static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
+static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
+
+static void graphics_report_input_timing()
+{
+    static uint64_t last;
+    const uint64_t now = nanoTime();
+    if (now >= last && now - last < 1000000000ULL) return;
+    last = now;
+    const auto queue = input_timing.take(gpu::InputTiming::Queue);
+    const auto gate = input_timing.take(gpu::InputTiming::WindowGate);
+    const auto cursor = input_timing.take(gpu::InputTiming::CursorService);
+    if (queue.count || cursor.count)
+        graphics_diagnostics_printf("INPUT_TIME ns=%llu events=%llu queue_avg_us=%llu queue_max_us=%llu "
+                                    "window_gate_max_us=%llu cursor_service_max_us=%llu scene_pass_max_us=%llu "
+                                    "display_service_max_us=%llu detached=%u\n",
+                                    now, queue.count, queue.count ? queue.total / queue.count / 1000 : 0,
+                                    queue.maximum / 1000, gate.maximum / 1000, cursor.maximum / 1000,
+                                    scene_pass_max_ns / 1000, display_service_max_ns / 1000,
+                                    unsigned(__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)));
+    scene_pass_max_ns = display_service_max_ns = 0;
+}
+
+static void graphics_flush_scene(bool force)
+{
+    const uint64_t began = nanoTime();
+    if (force) flush_sheet_damage_queue_now(sht_img);
+    else flush_sheet_damage_queue(sht_img);
+    const uint64_t ended = nanoTime();
+    if (ended >= began && ended - began > scene_pass_max_ns) scene_pass_max_ns = ended - began;
+}
+
 
 static bool graphics_dispatch_input()
 {
@@ -258,7 +304,13 @@ static bool graphics_dispatch_input()
     {
         // Hit testing and delivery must refer to the same live window. The
         // outer polls below may wait for services, so they stay outside it.
+        const uint64_t gate_began = nanoTime();
+        input_timing.record(gpu::InputTiming::Queue, event.queued_ns, gate_began);
         WindowLifetimeGuard input_lifetime;
+        input_timing.record(gpu::InputTiming::WindowGate, gate_began, nanoTime());
+        if ((event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse) &&
+            event.queued_ns && (!cursor_input_ns || event.queued_ns < cursor_input_ns))
+            cursor_input_ns = event.queued_ns;
         if (event.kind == GraphicsRawInputKind::Resync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
@@ -296,7 +348,7 @@ static bool graphics_dispatch_input()
         try_write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
                              (unsigned long long)overflow.motion_dropped,
                              (unsigned long long)overflow.critical_overflows);
-    if (handled) graphics_last_input_ns = nanoTime();
+    if (handled) __atomic_store_n(&graphics_last_input_ns, nanoTime(), __ATOMIC_RELEASE);
     return handled == 64;
 }
 
@@ -305,15 +357,20 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     // A full batch may leave ordered input queued: service it again immediately.
     // Otherwise this permanent service worker is idle. All window/metadata
     // guards and the compositor gate have returned before this poll interval.
+    const uint64_t service_began = nanoTime();
     graphics_gpu_service();
+    const uint64_t service_ended = nanoTime();
+    if (service_ended >= service_began && service_ended - service_began > display_service_max_ns)
+        display_service_max_ns = service_ended - service_began;
+    graphics_report_input_timing();
     graphics_perf_service();
     // A 1ms timed sleep can resume much later on the shipped USB kernel.
     // Remain runnable briefly after real input, yielding to other tasks on
     // every pass. Return to the idle sleep after the burst; no busy spin or
     // repeated wake notifications, and no changes to ordered input delivery.
     const uint64_t now = nanoTime();
-    const bool interacting = graphics_last_input_ns && now >= graphics_last_input_ns &&
-                             now - graphics_last_input_ns < 50000000ULL;
+    const uint64_t last_input = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
+    const bool interacting = last_input && now >= last_input && now - last_input < 50000000ULL;
     if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
@@ -331,8 +388,48 @@ static void graphics_process_pending_mouse()
         process_mouse_info();
     }
     graphics_gpu_cursor_update();
+    if (cursor_input_ns)
+    {
+        input_timing.record(gpu::InputTiming::CursorService, cursor_input_ns, nanoTime());
+        cursor_input_ns = 0;
+    }
     // Present the latest cursor position after all input guards have been released.
-    flush_mouse_cursor_frame_if_due(sht_img);
+    if (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE))
+        flush_mouse_cursor_frame_if_due(sht_img);
+}
+
+static void graphics_input_worker(void *)
+{
+    __atomic_store_n(&graphics_input_task, get_current_task(), __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)) scheduler_yield();
+    for (;;)
+    {
+        const bool full = graphics_dispatch_input();
+        toast_manager_flush();
+        // Dock hit-test/paint state and the permission/IME services retain the
+        // same single input owner. Scene snapshots retain the window gate.
+        service_task_dock();
+        graphics_process_pending_mouse();
+        const uint64_t now = nanoTime();
+        const uint64_t last = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
+        if (full || (last && now >= last && now - last < 50000000ULL)) scheduler_yield();
+        else scheduler_sleep_ns(1000000ULL);
+    }
+}
+
+static bool graphics_start_input_worker()
+{
+    const int64_t tid = int64_t(create_kernel_worker((void *)graphics_input_worker, NULL, "graphics-input"));
+    if (tid < 0)
+    {
+        try_write_serial_fmt("graphics: input worker creation failed=%lld; retaining shared worker\n", tid);
+        return false;
+    }
+    // All startup services and the last main-thread input batch have returned.
+    // The new task waits for this publication before touching GUI input state.
+    __atomic_store_n(&graphics_input_detached, true, __ATOMIC_RELEASE);
+    write_serial_string("graphics: desktop input worker separated from scene composition\n");
+    return true;
 }
 
 static bool graphics_window_present(const char *path)
@@ -503,7 +600,7 @@ static unsigned char installer_graphics_tag;
 static void graphics_worker(void *argument)
 {
     __atomic_store_n(&graphics_worker_task, get_current_task(), __ATOMIC_RELEASE);
-    write_serial_string("graphics module: interaction-order-20261123 rev=1\n");
+    write_serial_string("graphics module: input-worker-20261123 rev=1\n");
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
@@ -548,7 +645,7 @@ static void graphics_worker(void *argument)
     allow_to_flush = true;
     winRD_lock = true;
     refresh_sheet(sht_img);
-    flush_sheet_damage_queue_now(sht_img);
+    graphics_flush_scene(true);
     serial_redraw_screen_overlay();
     desktop_done = true;
 
@@ -568,7 +665,7 @@ static void graphics_worker(void *argument)
             toast_manager_flush();
             service_task_dock();
             graphics_process_pending_mouse();
-            flush_sheet_damage_queue(sht_img);
+            graphics_flush_scene(false);
             serial_show_screen_overlay_now();
             graphics_worker_poll_wait(input_batch_full);
         }
@@ -579,7 +676,7 @@ static void graphics_worker(void *argument)
         bool input_batch_full = graphics_dispatch_input();
         service_task_dock();
         graphics_process_pending_mouse();
-        flush_sheet_damage_queue_now(sht_img);
+        graphics_flush_scene(true);
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(input_batch_full);
     }
@@ -596,7 +693,7 @@ static void graphics_worker(void *argument)
         bool input_batch_full = graphics_dispatch_input();
         service_task_dock();
         graphics_process_pending_mouse();
-        flush_sheet_damage_queue_now(sht_img);
+        graphics_flush_scene(true);
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(input_batch_full);
     }
@@ -616,7 +713,7 @@ static void graphics_worker(void *argument)
             bool input_batch_full = graphics_dispatch_input();
             service_task_dock();
             graphics_process_pending_mouse();
-            flush_sheet_damage_queue_now(sht_img);
+            graphics_flush_scene(true);
             serial_show_screen_overlay_now();
             graphics_worker_poll_wait(input_batch_full);
         }
@@ -624,13 +721,21 @@ static void graphics_worker(void *argument)
         try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
     }
 
+    const bool separate_input = graphics_start_input_worker();
     while (true)
     {
-        bool input_batch_full = graphics_dispatch_input();
-        toast_manager_flush();
-        service_task_dock();
-        graphics_process_pending_mouse();
-        flush_sheet_damage_queue(sht_img);
+        bool input_batch_full = false;
+        if (!separate_input)
+        {
+            input_batch_full = graphics_dispatch_input();
+            toast_manager_flush();
+            service_task_dock();
+            graphics_process_pending_mouse();
+        }
+        // Software-pointer fallback remains with the sole compositor owner.
+        // The input worker only publishes its damage and updates the native plane.
+        if (separate_input) flush_mouse_cursor_frame_if_due(sht_img);
+        graphics_flush_scene(false);
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(input_batch_full);
     }
@@ -638,6 +743,7 @@ static void graphics_worker(void *argument)
 
 static int graphics_start(void *argument)
 {
+    graphics_input_set_clock(nanoTime);
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
     fbc_addr = fbc;
