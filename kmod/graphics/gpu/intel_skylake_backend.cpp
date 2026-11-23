@@ -643,7 +643,8 @@ G2DStatus SkylakeBackend::poll(void *context, G2DDriverFence ticket)
     if (same(ticket, self.completed_)) return G2D_OK;
     if (!same(ticket, self.pending_)) return G2D_INVALID;
     if (self.group_error_ != G2D_OK) return self.group_error_;
-    const uint64_t began = gpu_now_ns();
+    uint64_t began       = gpu_now_ns();
+    uint32_t transitions = 0;
     for (uint32_t probes = 0; probes < kFastPollProbes; ++probes)
     {
         if (probes)
@@ -672,10 +673,22 @@ G2DStatus SkylakeBackend::poll(void *context, G2DDriverFence ticket)
             continue;
         }
         if (result != G2D_OK) return result;
-        if (self.group_count_ && ++self.group_next_ < self.group_count_)
+        if (self.group_count_ && self.group_next_ + 1 < self.group_count_)
         {
+            // Completed groups can be observed again without replaying them.
+            // Bound publication work as well as repeated completion probes.
+            if (transitions == kFastPollTransitions) return G2D_PENDING;
+            ++self.group_next_;
             const auto next = self.submit_group();
-            if (next == G2D_OK || next == G2D_PENDING) continue;
+            if (next == G2D_OK || next == G2D_PENDING)
+            {
+                ++transitions;
+                // Real engine publication can itself exceed the short probe
+                // window. Start the new group's window after acceptance so it
+                // receives an immediate observation instead of a timer sleep.
+                began = gpu_now_ns();
+                continue;
+            }
             self.group_error_ = next;
             return next;
         }

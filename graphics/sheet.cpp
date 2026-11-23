@@ -1394,6 +1394,15 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     {
         static bool announced = false;
         const auto stats = g_managed_compositor.stats();
+        static bool transparent_announced;
+        if (!transparent_announced && stats.transparent_rectangles)
+        {
+            transparent_announced = true;
+            graphics_diagnostics_printf("GPU_TRANSPARENT_CULL frames=%llu rectangles=%llu pixels=%llu\n",
+                                        (unsigned long long)stats.frames,
+                                        (unsigned long long)stats.transparent_rectangles,
+                                        (unsigned long long)stats.transparent_pixels);
+        }
         static bool split_announced;
         if (!split_announced && stats.split_rectangles)
         {
