@@ -63,8 +63,9 @@ class SkylakeBackend {
     G2DStatus                 group_error_{G2D_OK};
     bool                      mixed_checked_{};
     bool                      group_fast_poll_{};
-    static constexpr uint64_t kFastPollNs     = 200000;
-    static constexpr uint32_t kFastPollProbes = 64;
+    static constexpr uint64_t kFastPollNs          = 200000;
+    static constexpr uint32_t kFastPollProbes      = 64;
+    static constexpr uint32_t kFastPollTransitions = 4;
     bool                      checked_{};
     bool                      render_checked_{};
     bool                      trace_pending_{};

@@ -377,3 +377,30 @@ retains the generic blitter. This preserves damage/padding bytes and adds no
 provider exports, allocations, metadata-lock work or native display changes.
 GCC and Clang sanitizer oracles exercise exact colors and all vector tails.
 The v12 cursor/input continuation and v7 native cache/shader policy are retained.
+
+
+## Per-group observation windows and transparent sheet culling (v14)
+
+Native group publication itself can consume the old callback-wide observation
+budget. Start each accepted group's short observation window after publication,
+with at most four transitions and 64 probes in one callback. Retain one-shot
+observation after a pending group's window expires. The 200 us limit now applies
+to each new group's observations, not the entire callback: submission/MMIO time,
+up to five windows and scheduling remain outside any hard total-latency bound.
+A completed group retained at the transition limit can be queried again without
+replay. Device deadlines, accepted-fault fencing and quarantine remain intact.
+
+The native wire/pixel regression compares both published polling policies with
+an independent completion clock and explicit 230 us posting work, as well as
+zero posting work and slower GPU completion. It counts physical publications to
+check the four-transition limit, and verifies exact output and anomalous clocks.
+These are simulated scheduling results, not silicon speed measurements.
+
+The product compositor caches all-zero/all-255 alpha classifications over the
+logical borrowed view, refreshed after byte or dimension changes. Only an
+all-zero straight-alpha LEGACY_SHEET operation is omitted: the CPU formula
+preserves every destination byte. LEGACY_PEEK must still execute even with
+zero alpha because its legacy rounding is observable. Capacity padding never
+participates in classification. Nonzero alpha, other modes and original
+ownership/continuation rules are retained. A one-time file-only diagnostic
+reports actual omitted rectangles and pixels; no per-frame UART output is added.

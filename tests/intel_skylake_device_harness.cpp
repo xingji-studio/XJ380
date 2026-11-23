@@ -35,6 +35,7 @@ struct Device
     // Optional independent completion clock for the polling regression. The
     // production parser still consumes actual BCS/RCS wire commands/pixels.
     uint64_t                             autonomous_latency{}, bcs_ready{}, render_ready{};
+    uint64_t                             posting_work{}, group_posts{};
     uint64_t                             mmio_reads{}, module_clock_reads{};
     bool                                 freeze_module_clock{}, regress_module_clock{};
     uint64_t                             frozen_module_clock{};
@@ -236,6 +237,8 @@ struct Device
         device.registers[offset] = value;
         if (offset == kTail && (device.registers[kControl] & 1))
         {
+            device.clock += device.posting_work;
+            ++device.group_posts;
             device.registers[kMode] &= ~(1U << 9);
             device.bcs_ready         = device.clock + device.autonomous_latency;
         }
@@ -433,6 +436,8 @@ struct Device
 
     void restore_render()
     {
+        clock += posting_work;
+        ++group_posts;
         assert(elsp[0] == 0 && elsp[1] == 0 && elsp[2] == 1 && (elsp[3] & 4095) == 0x0d);
         assert(!render_active && !(registers[0x2234] & 0xc01c) && registers[0x229c] == 0x8000);
         render_context       = elsp[3] & ~4095U;
@@ -1785,8 +1790,14 @@ void native_window_copy_groups(bool render)
     assert(g2d_view_init_packed(&canvas, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
     assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) ==
            G2D_OK);
-    const G2DRect full{0, 0, width, height}, layer{0, 0, sw, sh};
-    uint64_t      old_pixels = 0;
+    const G2DRect        full{0, 0, width, height}, layer{0, 0, sw, sh};
+    std::vector<uint8_t> transparent(width * height * 4, 0x71);
+    for (size_t i = 3; i < transparent.size(); i += 4)
+        transparent[i] = 0;
+    G2DSurfaceView empty_view{};
+    assert(g2d_view_init_packed(&empty_view, transparent.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ) ==
+           G2D_OK);
+    uint64_t old_pixels = 0;
     for (bool split : {false, true})
     {
         gpu::ManagedCompositor compositor;
@@ -1795,12 +1806,15 @@ void native_window_copy_groups(bool render)
         assert(g2d_device_stats(&transfer_before) == G2D_OK);
         assert(compositor.begin(width, height, split) == G2D_OK);
         assert(compositor.fill(full, {31, 77, 113, 255}) == G2D_OK);
+        for (unsigned empty = 0; empty < 4; ++empty)
+            assert(compositor.composite(0, 0, empty_view, full, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
         assert(compositor.composite(13, 19, input, layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
         assert(compositor.finish(canvas, full) == G2D_OK);
         assert(g2d_fill_rect(&reference, &full, {31, 77, 113, 255}) == G2D_OK);
         assert(g2d_composite(&reference, 13, 19, &input, &layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
         assert(actual == expected);
         const auto stats = compositor.stats();
+        assert(stats.transparent_rectangles == 4 && stats.transparent_pixels == uint64_t(width) * height * 4);
         assert(g2d_device_stats(&transfer_after) == G2D_OK);
         if (render)
         {
@@ -1825,6 +1839,8 @@ void native_window_copy_groups(bool render)
         }
         assert(compositor.close() == G2D_OK);
     }
+    printf("Native transparent cull: 4 rectangles, %u skipped blend pixels, exact output (render=%u)\n",
+           width * height * 4, unsigned(render));
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
 }
 
@@ -1868,7 +1884,7 @@ void independent_cursor_and_primary(bool render)
     assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
 }
 
-void poll_model(uint64_t latency, uint32_t count = 32)
+void poll_model(uint64_t latency, uint32_t count = 32, uint64_t posting = 0)
 {
     Device d;
     d.registers[0x229c] = 0;
@@ -1907,15 +1923,20 @@ void poll_model(uint64_t latency, uint32_t count = 32)
         assert(g2d_execute(&cpu) == G2D_OK);
     }
     const G2DDriverFence ticket{98, 1};
-    d.autonomous_latency = latency;
-    const auto began     = d.clock;
-    auto       status    = registered_ops.submit_batch(&backend, operations.data(), count, ticket);
+    d.autonomous_latency    = latency;
+    d.posting_work          = posting;
+    const auto began        = d.clock;
+    const auto posts_before = d.group_posts;
+    auto       status       = registered_ops.submit_batch(&backend, operations.data(), count, ticket);
     assert(status == G2D_OK || status == G2D_PENDING);
+    assert(d.group_posts - posts_before <= 5); // Initial publication plus four bounded transitions.
     const bool submit_done = status == G2D_OK;
     unsigned   waits = 0, polls = 0;
     for (; polls < 10000; ++polls)
     {
-        status = registered_ops.single.poll_fence(&backend, ticket);
+        const auto posts = d.group_posts;
+        status           = registered_ops.single.poll_fence(&backend, ticket);
+        assert(d.group_posts - posts <= 4);
         if (status != G2D_PENDING) break;
         // Model the existing USB kernel's one-ms timed wait on its four-ms
         // hardware tick. Device completion progresses independently of polls.
@@ -1930,9 +1951,12 @@ void poll_model(uint64_t latency, uint32_t count = 32)
     assert(registered_ops.single.download(&backend, dst, &operations[0].rect, &output) == G2D_OK);
     assert(actual == expected);
     d.autonomous_latency = 0;
+    d.posting_work       = 0;
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
-    std::printf("POLL_MODEL latency_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u exact=1\n",
-                (unsigned long long)latency, (unsigned long long)elapsed, waits, polls, count, unsigned(submit_done));
+    std::printf(
+        "POLL_MODEL latency_ns=%llu posting_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u exact=1\n",
+        (unsigned long long)latency, (unsigned long long)posting, (unsigned long long)elapsed, waits, polls, count,
+        unsigned(submit_done));
 }
 
 void poll_clock_budget(bool backwards)
@@ -1984,6 +2008,12 @@ int main(int argc, char **argv)
             poll_model(latency);
         poll_clock_budget(false);
         poll_clock_budget(true);
+        return 0;
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "--poll-posting-model"))
+    {
+        for (const auto latency : {1000ULL, 50000ULL, 150000ULL, 500000ULL, 2000000ULL})
+            poll_model(latency, 32, 230000);
         return 0;
     }
     ordered_native_frame(0);

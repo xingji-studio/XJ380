@@ -59,9 +59,9 @@ G2DStatus ManagedCompositor::retire_completion(bool wait)
 
 void ManagedCompositor::discard()
 {
-    active_ = false;
+    active_       = false;
     asynchronous_ = draining_ = false;
-    count_  = 0;
+    count_                    = 0;
     for (auto &entry : sources_)
         entry.frame_key = nullptr;
 }
@@ -109,7 +109,7 @@ G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height, bool native_
         height_ = height;
     }
     native_copy_groups_ = native_copy_groups;
-    active_ = true;
+    active_             = true;
     return G2D_OK;
 }
 
@@ -146,7 +146,7 @@ G2DStatus ManagedCompositor::flush()
         // BLT-only backend can batch fills/opaque copies around CPU alpha work,
         // rather than making an entire desktop frame CPU-only. Exact mode and
         // format admission still belongs to the core's per-operation query.
-        const auto fence_performance = graphics_perf_begin(GFXPERF_RENDER_FENCE);
+        const auto        fence_performance = graphics_perf_begin(GFXPERF_RENDER_FENCE);
         GraphicsPerfScope submit_performance(GFXPERF_SUBMIT);
         status = g2d_submit_frame(commands_ + first, end - first, nullptr, 0, &pending_);
         submit_performance.finish(status == G2D_OK);
@@ -160,12 +160,15 @@ G2DStatus ManagedCompositor::flush()
                 unsigned previous = 0;
                 for (uint32_t i = first; i < end; ++i)
                 {
-                    const unsigned type = !native_type(commands_[i]) ? 0
-                                          : commands_[i].type == G2D_OP_COMPOSITE || commands_[i].mode ? 2 : 1;
+                    const unsigned type = !native_type(commands_[i])                                   ? 0
+                                          : commands_[i].type == G2D_OP_COMPOSITE || commands_[i].mode ? 2
+                                                                                                       : 1;
                     if (type != previous)
                     {
-                        if (type == 1) ++stats_.copy_groups;
-                        else if (type == 2) ++stats_.blend_groups;
+                        if (type == 1)
+                            ++stats_.copy_groups;
+                        else if (type == 2)
+                            ++stats_.blend_groups;
                     }
                     previous = type;
                 }
@@ -251,8 +254,7 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
             performance.finish();
             return G2D_OK;
         }
-        if (!entry.frame_key && same_layout(entry) && entry.surface &&
-            (!slot || entry.previous_key == view.pixels))
+        if (!entry.frame_key && same_layout(entry) && entry.surface && (!slot || entry.previous_key == view.pixels))
             slot = &entry;
     }
     // Retain cached layouts for later frames. Choosing an occupied entry before
@@ -291,12 +293,12 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
         if (status != G2D_OK) return status;
         g2d_surface_release(slot->surface);
         source_bytes_ = source_bytes_ - slot->bytes + bytes;
-        *slot         = {replacement, nullptr, nullptr, desc, bytes, 0, 0, false};
+        *slot         = {replacement, nullptr, nullptr, desc, bytes, 0, 0, false, false};
     }
     G2DSurfaceMap map{};
     status = g2d_cpu_begin(slot->surface, G2D_ACCESS_READ_WRITE, &map);
     if (status != G2D_OK) return status;
-    bool changed = false;
+    bool     changed       = false;
     uint32_t first_changed = view.desc.height, last_changed = 0;
     uint64_t copied_bytes = 0;
     for (uint32_t y = 0; y < view.desc.height; ++y)
@@ -308,36 +310,48 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
             memcpy(target, input, uint64_t(view.desc.width) * 4);
             changed = true;
             if (first_changed > y) first_changed = y;
-            last_changed = y + 1;
+            last_changed  = y + 1;
             copied_bytes += uint64_t(view.desc.width) * 4;
         }
     }
     // Unchanged bytes with the same logical bounds retain the previous opacity
     // result. Capacity padding never participates in this decision.
-    bool opaque = slot->opaque;
+    bool opaque = slot->opaque, transparent = slot->transparent;
     if (changed || slot->view_width != view.desc.width || slot->view_height != view.desc.height)
     {
-        opaque = true;
-        for (uint32_t y = 0; y < view.desc.height && opaque; ++y)
+        opaque      = true;
+        transparent = true;
+        for (uint32_t y = 0; y < view.desc.height && (opaque || transparent); ++y)
         {
-            const auto *input = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
-            for (uint32_t x = 0; x < view.desc.width; ++x)
-                if (input[x * 4 + 3] != 255)
-                {
-                    opaque = false;
-                    break;
-                }
+            const auto        *input = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
+            uint32_t           x     = 0;
+            // RGBA and BGRA share the alpha byte. Classify two pixels at a
+            // time without requiring aligned caller data or touching padding.
+            constexpr uint64_t mask = 0xff000000ff000000ULL;
+            for (; x + 1 < view.desc.width && (opaque || transparent); x += 2)
+            {
+                uint64_t pair;
+                __builtin_memcpy(&pair, input + uint64_t(x) * 4, sizeof(pair));
+                opaque      &= (pair & mask) == mask;
+                transparent &= !(pair & mask);
+            }
+            if (x < view.desc.width && (opaque || transparent))
+            {
+                opaque      &= input[x * 4 + 3] == 255;
+                transparent &= input[x * 4 + 3] == 0;
+            }
         }
     }
     G2DRect dirty{0, changed ? int32_t(first_changed) : 0, changed ? view.desc.width : 0,
-                   changed ? last_changed - first_changed : 0};
+                  changed ? last_changed - first_changed : 0};
     status = g2d_cpu_end(&map, &dirty);
     if (status != G2D_OK) return status;
-    slot->frame_key = view.pixels;
+    slot->frame_key    = view.pixels;
     slot->previous_key = view.pixels;
-    slot->view_width  = view.desc.width;
-    slot->view_height = view.desc.height;
-    slot->opaque    = opaque;
+    slot->view_width   = view.desc.width;
+    slot->view_height  = view.desc.height;
+    slot->opaque       = opaque;
+    slot->transparent  = transparent;
     if (changed)
         ++stats_.uploads;
     else
@@ -383,6 +397,16 @@ G2DStatus ManagedCompositor::composite(int32_t x, int32_t y, const G2DSurfaceVie
     clip_axis(sx, dx, width, view.desc.width, width_);
     clip_axis(sy, dy, height, view.desc.height, height_);
     if (width <= 0 || height <= 0) return G2D_OK;
+    // The ordinary sheet formula preserves every destination byte at alpha 0.
+    // Peek has different legacy rounding even for zero alpha, so retain its
+    // dispatch. Cache only a whole logical view, never capacity padding; source
+    // bytes are compared again on the next frame before reusing this result.
+    if (mode == G2D_BLEND_LEGACY_SHEET && view.desc.alpha_mode == G2D_ALPHA_STRAIGHT && input->transparent)
+    {
+        ++stats_.transparent_rectangles;
+        stats_.transparent_pixels += uint64_t(width) * height;
+        return G2D_OK;
+    }
     // LEGACY_SHEET's alpha=255 branch is an exact RGBA copy, including alpha.
     // A rounded/glass border must not force the large opaque client interior
     // into a blend dispatch. All five regions are disjoint, and the source is
@@ -447,7 +471,7 @@ G2DStatus ManagedCompositor::finish(G2DSurfaceView &canvas, const G2DRect &damag
     if (status == G2D_OK)
     {
         GraphicsPerfScope performance(GFXPERF_CHECKPOINT);
-        G2DSurfaceMap map{};
+        G2DSurfaceMap     map{};
         status = g2d_cpu_begin(output_, G2D_ACCESS_READ, &map);
         if (status == G2D_OK)
         {
