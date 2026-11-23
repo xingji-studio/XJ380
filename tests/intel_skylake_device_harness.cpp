@@ -1932,10 +1932,13 @@ void poll_model(uint64_t latency, uint32_t count = 32, uint64_t posting = 0)
     assert(d.group_posts - posts_before <= 5); // Initial publication plus four bounded transitions.
     const bool submit_done = status == G2D_OK;
     unsigned   waits = 0, polls = 0;
+    uint64_t max_callback_ns = 0;
     for (; polls < 10000; ++polls)
     {
         const auto posts = d.group_posts;
+        const auto callback_started = d.clock;
         status           = registered_ops.single.poll_fence(&backend, ticket);
+        max_callback_ns = std::max(max_callback_ns, d.clock - callback_started);
         assert(d.group_posts - posts <= 4);
         if (status != G2D_PENDING) break;
         // Model the existing USB kernel's one-ms timed wait on its four-ms
@@ -1954,9 +1957,9 @@ void poll_model(uint64_t latency, uint32_t count = 32, uint64_t posting = 0)
     d.posting_work       = 0;
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
     std::printf(
-        "POLL_MODEL latency_ns=%llu posting_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u exact=1\n",
+        "POLL_MODEL latency_ns=%llu posting_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u max_callback_ns=%llu exact=1\n",
         (unsigned long long)latency, (unsigned long long)posting, (unsigned long long)elapsed, waits, polls, count,
-        unsigned(submit_done));
+        unsigned(submit_done), (unsigned long long)max_callback_ns);
 }
 
 void poll_clock_budget(bool backwards)

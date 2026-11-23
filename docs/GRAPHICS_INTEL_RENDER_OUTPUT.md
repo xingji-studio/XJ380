@@ -404,3 +404,11 @@ zero alpha because its legacy rounding is observable. Capacity padding never
 participates in classification. Nonzero alpha, other modes and original
 ownership/continuation rules are retained. A one-time file-only diagnostic
 reports actual omitted rectangles and pixels; no per-frame UART output is added.
+
+
+### v15 输入工作预算说明
+
+v15 保留 v14 的 Intel 原生轮询实现。新增轮询对照输出 `max_callback_ns`，用于区分
+单次 CPU 占用与总批次完成时间；该字段来自明确的设备延迟模型，不代表硅片采样。
+本次产品改动在 CPU 快照相等比较和合成续作边界，未修改 EU 程序、缓存策略、显示平面
+或设备失败后的隔离流程。详细行为与验收范围见 `GRAPHICS_PERFORMANCE.md` 的 v15 小节。
