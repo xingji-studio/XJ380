@@ -1,3 +1,4 @@
+#include <graphics/alpha_bounds.h>
 #include <graphics/accel2d.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
@@ -838,6 +839,7 @@ struct compose_entry
     int copy_height;
     SHEET_BUFFER *buffer;
     bool is_dock;
+    G2DRect alpha_bounds;
 };
 
 // The compositor's exclusive flush gate owns this scratch storage. Reuse it
@@ -993,7 +995,7 @@ static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, int bex1, int bey1, in
         int copy_width = vx1 - vx0;
         int copy_height = vy1 - vy0;
         *entry = {st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height,
-                  pixels, st == dock_ct_sheet};
+                  pixels, st == dock_ct_sheet, {}};
         *entry_bytes = copy_bytes;
         size_t offset = *copied_pixels;
         size_t budget = SHEET_SNAPSHOT_LOCK_BYTES / sizeof(SHEET_BUFFER);
@@ -1186,6 +1188,14 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                 graphics_highlight_compose(entries[i].buffer, entries[i].bx + entries[i].copy_x,
                                            entries[i].by + entries[i].copy_y, entries[i].copy_width,
                                            entries[i].copy_height);
+        for (size_t i = 0; i < entry_count; ++i)
+        {
+            auto &entry = entries[i];
+            G2DSurfaceView view{};
+            if (g2d_view_init_packed(&view, entry.buffer, entry.copy_width, entry.copy_height,
+                                     G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
+                entry.alpha_bounds = gpu::sheet_alpha_bounds(view);
+        }
         g_sheet_compose.entry_count  = entry_count;
         const uint64_t damage_pixels = uint64_t(bex2 - bex1) * uint64_t(bey2 - bey1);
         g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
@@ -1241,10 +1251,13 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             for (; g_sheet_compose.next_entry < g_sheet_compose.entry_count; ++g_sheet_compose.next_entry)
             {
                 const compose_entry &entry = g_compose_entries[g_sheet_compose.next_entry];
-                const int            vx0   = bex1 > entry.bx ? bex1 : entry.bx;
-                const int            vy0   = bey1 > entry.by ? bey1 : entry.by;
-                const int            vx1 = bex2 < entry.bx + int(entry.width) ? bex2 : entry.bx + int(entry.width);
-                const int            vy1 = bey2 < entry.by + int(entry.height) ? bey2 : entry.by + int(entry.height);
+                // Capture bounds already intersect the damage. Transparent
+                // margins neither alter sheet pixels nor contribute to Peek;
+                // do not materialize GPU sources for those invisible spans.
+                const int vx0 = entry.bx + entry.copy_x + entry.alpha_bounds.x;
+                const int vy0 = entry.by + entry.copy_y + entry.alpha_bounds.y;
+                const int vx1 = vx0 + int(entry.alpha_bounds.width);
+                const int vy1 = vy0 + int(entry.alpha_bounds.height);
                 if (vx0 >= vx1 || vy0 >= vy1) continue;
                 const G2DRect  area{vx0 - (entry.bx + entry.copy_x), vy0 - (entry.by + entry.copy_y),
                                    uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)};

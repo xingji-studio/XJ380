@@ -15,6 +15,8 @@ struct GraphicsGpuPresentStats
 // Only the permanent product graphics worker owns the managed compositor and
 // display service. App-triggered forced refreshes keep the synchronous path.
 bool graphics_gpu_is_worker();
+// Single input owner; startup and desktop use the same ordered FIFO.
+bool graphics_gpu_is_input_worker();
 // Small VMware damage avoids the upload/render/readback cost of GPU composition;
 // native presentation and managed composition of larger regions remain available.
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
@@ -22,7 +24,7 @@ bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
 bool graphics_gpu_prefer_copy_groups();
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
 void graphics_gpu_service();
-// Worker-only independent pointer update, also while an ordinary GPU frame is pending.
+// Input-owner-only pointer update, independent of scene CPU/GPU continuations.
 void graphics_gpu_cursor_update();
 void graphics_gpu_frame_started(uint64_t now);
 // Worker-only metadata handoff after all frame regions have been published.

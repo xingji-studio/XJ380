@@ -30,6 +30,7 @@ class GraphicsInputDispatchTests(unittest.TestCase):
             work = Path(directory)
             (work / "include/graphics").mkdir(parents=True)
             (work / "include/graphics/raw_input.h").symlink_to(ROOT / "include/graphics/raw_input.h")
+            (work / "include/graphics/input_timing.h").symlink_to(ROOT / "include/graphics/input_timing.h")
             (work / "include/cpu").mkdir()
             (work / "include/cpu/lock.h").write_text("""#pragma once
 #include <mutex>
@@ -55,6 +56,7 @@ inline void spin_unlock(spin_t *lock)
 """)
             harness = work / "dispatch.cpp"
             harness.write_text(r'''#include <graphics/raw_input.h>
+#include <graphics/input_timing.h>
 #include <cpu/lock.h>
 #include <cassert>
 #include <cstdint>
@@ -69,6 +71,10 @@ static uint8_t buttons[2];
 static bool permission_active, permission_transition;
 static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
 static unsigned lifetime_depth, scheduler_depth, sleeps, yields;
+static bool graphics_input_detached;
+static gpu::InputTiming input_timing;
+static uint64_t cursor_input_ns, display_service_max_ns;
+static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
 static uint64_t nanoTime() { return mock_now_ns; }
 static bool cpu_recording_pending;

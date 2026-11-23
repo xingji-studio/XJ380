@@ -27,6 +27,7 @@ struct GraphicsRawInput
     uint64_t pointer_epoch;
     uint64_t captured_sheet;
     uint64_t sequence;
+    uint64_t queued_ns; // Optional module clock, sampled before the IRQ-saving queue lock.
     // Resync restores these levels without synthesizing button edges.
     uint8_t source_buttons[2];
 };
@@ -50,3 +51,8 @@ bool graphics_input_pop(GraphicsRawInput *event);
 // levels as Resync. Callers must invalidate any focus-retarget mapping on it.
 void graphics_input_reset();
 GraphicsInputOverflow graphics_input_take_overflow();
+
+// Install once at module startup. The callback must be IRQ-safe and nonblocking.
+// Null keeps timestamp collection disabled (including hosted queue tests).
+using GraphicsInputClock = uint64_t (*)();
+void graphics_input_set_clock(GraphicsInputClock clock);

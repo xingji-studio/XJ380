@@ -283,8 +283,28 @@ static void concurrent_publishers()
     assert(overflow.critical_overflows == 0 && overflow.motion_dropped == 0);
 }
 
+static uint64_t timestamp_clock()
+{
+    assert(test_irqs_enabled); // Clock sampling cannot extend the queue IRQ lock.
+    return 123456789;
+}
+
+static void timestamps()
+{
+    fresh();
+    graphics_input_set_clock(timestamp_clock);
+    key(1); assert(pop().queued_ns == 123456789);
+    graphics_input_publish_mouse(1, 2, 0, 0, 0, 0); assert(pop().queued_ns == 123456789);
+    graphics_input_publish_absolute_mouse(5, 7, 0, 0, 0); assert(pop().queued_ns == 123456789);
+    graphics_input_reset(); assert(pop().queued_ns == 123456789);
+    graphics_input_set_clock(nullptr);
+    key(2); assert(pop().queued_ns == 0);
+    empty();
+}
+
 int main()
 {
+    timestamps();
     ordering_and_epochs();
     source_levels_and_reserve();
     overflow_and_security_reset();
