@@ -27,6 +27,7 @@ class HaswellGpu {
     G2DStatus       create(const G2DSurfaceDesc &desc, IntelSurface **surface);
     G2DStatus       release(IntelSurface *surface);
     G2DStatus       upload(IntelSurface *surface, const G2DSurfaceView &source);
+    G2DStatus       upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect);
     // Read rect into an equally sized CPU staging view at (0, 0), preserving its padding.
     G2DStatus       download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     // Trusted clipped BLT packets, fully encoded before the single tail write.

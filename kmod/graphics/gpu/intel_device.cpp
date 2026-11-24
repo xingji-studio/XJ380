@@ -1,4 +1,5 @@
 #include "intel_device.h"
+#include "intel_cache.h"
 #include <graphics/perf.h>
 
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -14,14 +15,25 @@ constexpr uint32_t kForcewake = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kArenaFirst = (128U * 1024 * 1024) / 4096;
 constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
 
-void synchronize(const void *data, uint64_t bytes)
+void synchronize(const void *data, uint64_t pitch, uint64_t row_bytes, uint32_t rows)
 {
     GraphicsPerfScope performance(GFXPERF_INTEL_SYNC);
-    const uintptr_t end = uintptr_t(data) + bytes;
-    for (uintptr_t p = uintptr_t(data) & ~uintptr_t(63); p < end; p += 64)
-        __asm__ volatile("clflush (%0)" ::"r"(p) : "memory");
+    const uint64_t    bytes = intel_cache_lines(data, pitch, row_bytes, rows, [](uintptr_t p) {
+        __asm__ volatile("clflush (%0)" : : "r"(p) : "memory");
+    });
     __asm__ volatile("mfence" ::: "memory");
     performance.finish(true, bytes);
+}
+
+void synchronize(const void *data, uint64_t bytes)
+{
+    synchronize(data, bytes, bytes, 1);
+}
+
+bool valid_rect(const G2DRect &rect, const G2DSurfaceDesc &desc)
+{
+    return rect.width && rect.height && rect.x >= 0 && rect.y >= 0 && uint64_t(rect.x) + rect.width <= desc.width &&
+           uint64_t(rect.y) + rect.height <= desc.height;
 }
 
 bool powered(const GpuPciDevice &pci)
@@ -260,20 +272,33 @@ G2DStatus HaswellGpu::release(IntelSurface *surface)
 
 G2DStatus HaswellGpu::upload(IntelSurface *surface, const G2DSurfaceView &source)
 {
+    return upload_region(surface, source, {0, 0, source.desc.width, source.desc.height});
+}
+
+G2DStatus HaswellGpu::upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect)
+{
     GraphicsPerfScope performance(GFXPERF_INTEL_UPLOAD);
     if (!owns(surface) || !valid_view(source) || !(source.access & G2D_ACCESS_READ) ||
         source.desc.width != surface->desc.width || source.desc.height != surface->desc.height ||
-        source.desc.format != surface->desc.format || source.desc.alpha_mode != surface->desc.alpha_mode)
+        source.desc.format != surface->desc.format || source.desc.alpha_mode != surface->desc.alpha_mode ||
+        !valid_rect(rect, source.desc))
         return G2D_INVALID;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
-    auto *out = static_cast<uint8_t *>(surface->allocation->memory.data);
-    auto *in  = static_cast<const uint8_t *>(source.pixels);
-    for (uint32_t y = 0; y < source.desc.height; ++y)
+    auto *out = static_cast<uint8_t *>(surface->allocation->memory.data) + uint64_t(rect.y) * surface->linear.pitch +
+                uint64_t(rect.x) * 4;
+    auto *in = static_cast<const uint8_t *>(source.pixels) + uint64_t(rect.y) * source.desc.stride_bytes +
+               uint64_t(rect.x) * 4;
+    // Edge cache lines may still hold pixels from an older CPU mapping while
+    // their untouched neighbours were written by the GPU. Invalidate before
+    // partial stores, then flush only the changed rows before the next batch.
+    if (rect.x || rect.y || rect.width != source.desc.width || rect.height != source.desc.height)
+        synchronize(out, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height);
+    for (uint32_t y = 0; y < rect.height; ++y)
         memcpy(out + uint64_t(y) * surface->linear.pitch, in + uint64_t(y) * source.desc.stride_bytes,
-               uint64_t(source.desc.width) * 4);
-    synchronize(out, surface->allocation->memory.bytes);
-    performance.finish(true, uint64_t(source.desc.width) * source.desc.height * 4);
+               uint64_t(rect.width) * 4);
+    synchronize(out, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height);
+    performance.finish(true, uint64_t(rect.width) * rect.height * 4);
     return G2D_OK;
 }
 
@@ -283,17 +308,16 @@ G2DStatus HaswellGpu::download(IntelSurface *surface, const G2DRect &rect, G2DSu
     if (!owns(surface) || !valid_view(target) || !(target.access & G2D_ACCESS_WRITE) ||
         target.desc.width != rect.width || target.desc.height != rect.height ||
         target.desc.format != surface->desc.format || target.desc.alpha_mode != surface->desc.alpha_mode ||
-        rect.x < 0 || rect.y < 0 || uint64_t(rect.x) + rect.width > surface->desc.width ||
-        uint64_t(rect.y) + rect.height > surface->desc.height)
+        !valid_rect(rect, surface->desc))
         return G2D_INVALID;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
     auto *out = static_cast<uint8_t *>(target.pixels);
-    auto *in  = static_cast<const uint8_t *>(surface->allocation->memory.data);
-    synchronize(in, surface->allocation->memory.bytes);
+    auto *in  = static_cast<const uint8_t *>(surface->allocation->memory.data) +
+               uint64_t(rect.y) * surface->linear.pitch + uint64_t(rect.x) * 4;
+    synchronize(in, surface->linear.pitch, uint64_t(rect.width) * 4, rect.height);
     for (uint32_t y = 0; y < rect.height; ++y)
-        memcpy(out + uint64_t(y) * target.desc.stride_bytes,
-               in + uint64_t(uint32_t(rect.y) + y) * surface->linear.pitch + uint64_t(rect.x) * 4,
+        memcpy(out + uint64_t(y) * target.desc.stride_bytes, in + uint64_t(y) * surface->linear.pitch,
                uint64_t(rect.width) * 4);
     performance.finish(true, uint64_t(rect.width) * rect.height * 4);
     return G2D_OK;

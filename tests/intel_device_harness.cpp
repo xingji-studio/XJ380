@@ -910,6 +910,196 @@ void managed_backend(bool render)
     g2d_surface_release(reference);
 }
 
+void region_transfers(bool render)
+{
+    Device              d(1, render);
+    gpu::HaswellBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(registered_ops.upload_region);
+    uint64_t sequence = 200;
+    for (uint32_t format : {uint32_t(G2D_RGBA8888), uint32_t(G2D_BGRA8888)})
+    {
+        const G2DSurfaceDesc desc{83, 37, 83 * 4 + 28, format, G2D_ALPHA_STRAIGHT};
+        std::vector<uint8_t> input(desc.stride_bytes * desc.height, 0x37);
+        G2DSurfaceView       host{desc, input.data(), input.size(), G2D_ACCESS_READ};
+        void                *object{};
+        assert(registered_ops.single.create_surface(&backend, &desc, &object) == G2D_OK);
+        auto        *surface = static_cast<gpu::IntelSurface *>(object);
+        auto        *pixels  = static_cast<uint8_t *>(surface->allocation->memory.data);
+        const size_t bytes   = surface->allocation->memory.bytes;
+        std::memset(pixels, 0xa9, bytes);
+        assert(registered_ops.single.upload(&backend, object, &host) == G2D_OK);
+        // Start from GPU-produced pixels, then patch a different CPU version.
+        // Every byte outside each patch, including allocation/row padding,
+        // must retain its native value rather than the stale CPU source.
+        G2DDriverOperation fill{
+            sizeof(G2DDriverOperation), G2D_OP_FILL, 0, object, nullptr, {1,  1,  81,  35 },
+                 0, 0, {31, 71, 113, 197},
+                 0
+        };
+        const G2DDriverFence ticket{91, ++sequence};
+        assert(registered_ops.submit_batch(&backend, &fill, 1, ticket) == G2D_PENDING);
+        d.drain();
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
+        const G2DRect patches[]{
+            {0,  0,  1,  1 },
+            {1,  1,  1,  2 },
+            {15, 2,  3,  3 },
+            {16, 3,  17, 4 },
+            {82, 36, 1,  1 },
+            {0,  4,  83, 1 },
+            {0,  0,  83, 37}
+        };
+        for (const auto &rect : patches)
+        {
+            for (size_t i = 0; i < input.size(); ++i)
+                input[i] = uint8_t(i * 37 + sequence);
+            ++sequence;
+            std::vector<uint8_t> expected(pixels, pixels + bytes);
+            for (uint32_t y = 0; y < rect.height; ++y)
+                std::memcpy(expected.data() + uint64_t(rect.y + y) * surface->linear.pitch + rect.x * 4,
+                            input.data() + uint64_t(rect.y + y) * desc.stride_bytes + rect.x * 4, rect.width * 4);
+            assert(registered_ops.upload_region(&backend, object, &host, &rect) == G2D_OK);
+            assert(!std::memcmp(pixels, expected.data(), bytes));
+            const G2DSurfaceDesc crop{rect.width, rect.height, rect.width * 4ULL + 12, format, G2D_ALPHA_STRAIGHT};
+            std::vector<uint8_t> observed(crop.stride_bytes * crop.height, 0xd3);
+            G2DSurfaceView       out{crop, observed.data(), observed.size(), G2D_ACCESS_WRITE};
+            assert(registered_ops.single.download(&backend, object, &rect, &out) == G2D_OK);
+            for (uint32_t y = 0; y < rect.height; ++y)
+            {
+                const auto *row = observed.data() + uint64_t(y) * crop.stride_bytes;
+                assert(!std::memcmp(row, expected.data() + uint64_t(rect.y + y) * surface->linear.pitch + rect.x * 4,
+                                    rect.width * 4));
+                for (uint64_t x = rect.width * 4; x < crop.stride_bytes; ++x)
+                    assert(row[x] == 0xd3);
+            }
+        }
+        const std::vector<uint8_t> before(pixels, pixels + bytes);
+        const auto                 writes = d.writes.size();
+        for (const G2DRect rect : {
+                 G2DRect{0,  0,  0,          1},
+                 {0,  0,  1,          0},
+                 {-1, 0,  1,          1},
+                 {0,  -1, 1,          1},
+                 {83, 0,  1,          1},
+                 {0,  37, 1,          1},
+                 {1,  0,  UINT32_MAX, 1}
+        })
+            assert(registered_ops.upload_region(&backend, object, &host, &rect) == G2D_INVALID);
+        const G2DRect rect{0, 0, 1, 1};
+        assert(registered_ops.upload_region(&backend, object, nullptr, &rect) == G2D_INVALID);
+        assert(registered_ops.upload_region(&backend, object, &host, nullptr) == G2D_INVALID);
+        assert(registered_ops.upload_region(&backend, nullptr, &host, &rect) == G2D_INVALID);
+        host.access = G2D_ACCESS_WRITE;
+        assert(registered_ops.upload_region(&backend, object, &host, &rect) == G2D_INVALID);
+        host.access = G2D_ACCESS_READ;
+        for (uint32_t variant = 0; variant < 4; ++variant)
+        {
+            auto invalid = host;
+            if (variant == 0) --invalid.desc.width;
+            if (variant == 1) invalid.bytes = 1;
+            if (variant == 2) invalid.desc.format = format == G2D_RGBA8888 ? G2D_BGRA8888 : G2D_RGBA8888;
+            if (variant == 3) invalid.desc.alpha_mode = G2D_ALPHA_OPAQUE;
+            assert(registered_ops.upload_region(&backend, object, &invalid, &rect) == G2D_INVALID);
+        }
+        assert(d.writes.size() == writes && !std::memcmp(pixels, before.data(), bytes));
+        registered_ops.single.release_surface(&backend, object);
+        assert(registered_ops.upload_region(&backend, object, &host, &rect) == G2D_INVALID);
+    }
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+}
+
+void managed_region_upload(bool render)
+{
+    Device              d(1, render);
+    gpu::HaswellBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    for (uint32_t format : {uint32_t(G2D_RGBA8888), uint32_t(G2D_BGRA8888)})
+    {
+        const G2DSurfaceDesc desc{65, 17, 65 * 4 + 12, format, G2D_ALPHA_STRAIGHT};
+        G2DSurface          *src{}, *dst{};
+        assert(g2d_surface_create(&desc, &src) == G2D_OK && g2d_surface_create(&desc, &dst) == G2D_OK);
+        G2DSurfaceMap source{};
+        assert(g2d_cpu_begin(src, G2D_ACCESS_WRITE, &source) == G2D_OK);
+        std::memset(source.view.pixels, 0, source.view.bytes);
+        const G2DRect full{0, 0, desc.width, desc.height};
+        assert(g2d_fill_rect(&source.view, &full, {31, 71, 113, 197}) == G2D_OK);
+        assert(g2d_cpu_end(&source, nullptr) == G2D_OK);
+        assert(g2d_cpu_begin(dst, G2D_ACCESS_WRITE, &source) == G2D_OK);
+        std::memset(source.view.pixels, 0, source.view.bytes);
+        assert(g2d_cpu_end(&source, nullptr) == G2D_OK);
+        G2DCommand command{
+            sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, dst, src, {0, 0, desc.width, desc.height},
+                 0, 0, {},
+                 0
+        };
+        auto submit = [&]() {
+            G2DFence *fence{};
+            assert(g2d_submit_frame(&command, 1, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            G2DFenceInfo info{};
+            assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == 1 && !info.cpu_commands);
+            g2d_fence_release(fence);
+        };
+        submit();
+        const auto allocations = d.allocations;
+        for (const G2DRect rect : {
+                 G2DRect{13, 7,  3, 2},
+                 {64, 16, 1, 1},
+                 {0,  0,  1, 1}
+        })
+        {
+            G2DDeviceStats before{}, after{};
+            assert(g2d_device_stats(&before) == G2D_OK);
+            assert(g2d_cpu_begin(src, G2D_ACCESS_READ_WRITE, &source) == G2D_OK);
+            assert(g2d_fill_rect(&source.view, &rect, {91, 17, 231, 123}) == G2D_OK);
+            assert(g2d_cpu_end(&source, &rect) == G2D_OK);
+            submit();
+            assert(g2d_device_stats(&after) == G2D_OK && after.uploads == before.uploads + 1);
+            assert(after.upload_bytes - before.upload_bytes == uint64_t(rect.width) * rect.height * 4);
+            assert(d.allocations == allocations);
+            G2DSurfaceMap observed{};
+            assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
+            assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &observed) == G2D_OK);
+            assert(!std::memcmp(source.view.pixels, observed.view.pixels, source.view.bytes));
+            assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&observed, nullptr) == G2D_OK);
+            submit();
+            G2DDeviceStats unchanged{};
+            assert(g2d_device_stats(&unchanged) == G2D_OK && unchanged.uploads == after.uploads);
+        }
+        // An evicted damage journal must still use a complete upload. A region
+        // callback must not turn unknown history into uninitialized GPU pixels.
+        G2DDeviceStats before{}, after{};
+        assert(g2d_device_stats(&before) == G2D_OK);
+        const G2DRect patch{3, 4, 2, 3};
+        for (uint32_t version = 0; version < 32; ++version)
+        {
+            assert(g2d_cpu_begin(src, G2D_ACCESS_READ_WRITE, &source) == G2D_OK);
+            assert(g2d_fill_rect(&source.view, &patch, {uint8_t(version), 51, 139, 213}) == G2D_OK);
+            assert(g2d_cpu_end(&source, &patch) == G2D_OK);
+        }
+        submit();
+        assert(g2d_device_stats(&after) == G2D_OK && after.uploads == before.uploads + 1);
+        assert(after.upload_bytes - before.upload_bytes == uint64_t(desc.width) * desc.height * 4);
+        assert(d.allocations == allocations);
+        assert(g2d_trim_device_cache() == G2D_OK);
+        before = after;
+        submit();
+        assert(g2d_device_stats(&after) == G2D_OK && after.uploads == before.uploads + 2);
+        assert(after.upload_bytes - before.upload_bytes == uint64_t(desc.width) * desc.height * 8);
+        G2DSurfaceMap observed{};
+        assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
+        assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &observed) == G2D_OK);
+        assert(!std::memcmp(source.view.pixels, observed.view.pixels, source.view.bytes));
+        assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&observed, nullptr) == G2D_OK);
+        g2d_surface_release(src);
+        g2d_surface_release(dst);
+    }
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+}
+
 void render_topology()
 {
     const uint16_t skus[3][7]{
@@ -1211,10 +1401,15 @@ int main()
     display_flip_delay_and_recovery();
     managed_backend(false);
     managed_backend(true);
+    region_transfers(false);
+    region_transfers(true);
+    managed_region_upload(false);
+    managed_region_upload(true);
     render_ownership();
     render_topology();
     render_quarantine();
     quarantine();
     std::puts("Haswell: BLT/RCS ownership, exact startup modes, 16x128 native mixed batches, desktop composition, "
-              "resident heaps/snapshots, display and dual-engine quarantine passed");
+              "resident heaps/snapshots, partial transfers, damage history fallback, display and dual-engine "
+              "quarantine passed");
 }

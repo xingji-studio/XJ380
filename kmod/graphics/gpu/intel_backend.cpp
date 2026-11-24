@@ -98,7 +98,7 @@ G2DStatus HaswellBackend::install()
         sizeof(G2DDriverOps3),
         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
         batch,
-        nullptr
+        upload_region
     };
     return g2d_register_driver3(&desc, &ops, this);
 }
@@ -178,6 +178,13 @@ G2DStatus HaswellBackend::upload(void *context, void *object, const G2DSurfaceVi
 {
     return view ? static_cast<HaswellBackend *>(context)->device_.upload(static_cast<IntelSurface *>(object), *view)
                 : G2D_INVALID;
+}
+
+G2DStatus HaswellBackend::upload_region(void *context, void *object, const G2DSurfaceView *view, const G2DRect *rect)
+{
+    return view && rect ? static_cast<HaswellBackend *>(context)->device_.upload_region(
+                              static_cast<IntelSurface *>(object), *view, *rect)
+                        : G2D_INVALID;
 }
 
 G2DStatus HaswellBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)
