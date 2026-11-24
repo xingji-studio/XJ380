@@ -36,6 +36,17 @@ bool valid_rect(const G2DRect &rect, const G2DSurfaceDesc &desc)
            uint64_t(rect.y) + rect.height <= desc.height;
 }
 
+G2DRect unite(G2DRect a, const G2DRect &b)
+{
+    if (!a.width || !a.height) return b;
+    const int32_t  x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y;
+    const uint32_t right =
+        uint32_t(a.x) + a.width > uint32_t(b.x) + b.width ? uint32_t(a.x) + a.width : uint32_t(b.x) + b.width;
+    const uint32_t bottom =
+        uint32_t(a.y) + a.height > uint32_t(b.y) + b.height ? uint32_t(a.y) + a.height : uint32_t(b.y) + b.height;
+    return {x, y, right - uint32_t(x), bottom - uint32_t(y)};
+}
+
 bool powered(const GpuPciDevice &pci)
 {
     if (!(gpu_pci_read32(&pci, 4) & (1U << 20))) return true; // No capabilities list.
@@ -195,6 +206,7 @@ G2DStatus HaswellGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     firmware_table_            = static_cast<volatile uint32_t *>(table);
     firmware_table_bytes_      = ggms * 1024 * 1024;
     present_sequence_          = 0;
+    scanout_damage_[0] = scanout_damage_[1] = {};
     pending_                   = {};
     render_enabled_ = pending_render_ = false;
     write(kForcewake, 0x00010001);
@@ -486,13 +498,15 @@ G2DStatus HaswellGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, arena_,
                                 desc, aperture_physical, render_enabled_);
     if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) return lose(result);
+    if (result == G2D_OK) scanout_damage_[0] = scanout_damage_[1] = {0, 0, desc.width, desc.height};
     return result;
 }
 
-G2DStatus HaswellGpu::present(IntelSurface *surface)
+G2DStatus HaswellGpu::present(IntelSurface *surface, const G2DRect *damage)
 {
     GraphicsPerfScope performance(GFXPERF_INTEL_PRESENT);
     if (!owns(surface)) return G2D_INVALID;
+    if (!display_.configured()) return G2D_UNSUPPORTED;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
     result = display_.validate();
@@ -502,7 +516,15 @@ G2DStatus HaswellGpu::present(IntelSurface *surface)
         surface->desc.format != target.format)
         return G2D_UNSUPPORTED;
     if (present_sequence_ == ~uint64_t(0)) return lose(G2D_DEVICE_LOST);
+    const G2DRect changed =
+        damage && valid_rect(*damage, surface->desc) ? *damage : G2DRect{0, 0, target.width, target.height};
+    // Each private slot can be older than the last displayed version. Accumulate
+    // every accepted change for BOTH slots and retire a slot's debt only after
+    // its copy and live-address-confirmed flip succeed. No source is retained.
+    for (auto &stale : scanout_damage_)
+        stale = unite(stale, changed);
     const uint32_t back = display_.back_scanout_index();
+    const G2DRect     area = scanout_damage_[back];
     GraphicsPerfScope copy_performance(GFXPERF_INTEL_COPY);
     const bool      initialize_scanout = display_.needs_initial_copy(back);
     uint32_t        words[32]{};
@@ -514,22 +536,22 @@ G2DStatus HaswellGpu::present(IntelSurface *surface)
         result = encoder.copy(padded_scanout, 0, 0, padded_target,
                               {0, 0, padded_target.width, target.height});
     }
-    if (result == G2D_OK)
-        result = encoder.copy(display_.scanout(back), 0, 0, surface->linear, {0, 0, target.width, target.height});
+    if (result == G2D_OK) result = encoder.copy(display_.scanout(back), area.x, area.y, surface->linear, area);
     if (result == G2D_OK) result = encoder.finish(false);
     // Internal display tickets are disjoint from the ABI queue and startup test.
     const G2DDriverFence ticket{~uint64_t(76), ++present_sequence_};
     if (result == G2D_OK) result = submit(words, encoder.count(), ticket);
     if (result == G2D_OK || result == G2D_PENDING) result = wait(ticket);
     copy_performance.finish(result == G2D_OK,
-                            result == G2D_OK ? uint64_t(target.width) * target.height * 4 +
-                                                  (initialize_scanout ? uint64_t(target.pitch) * target.height : 0)
-                                            : 0);
+                            result == G2D_OK ? uint64_t(area.width) * area.height * 4 +
+                                                   (initialize_scanout ? uint64_t(target.pitch) * target.height : 0)
+                                             : 0);
     if (result != G2D_OK) return result;
     if (initialize_scanout) display_.mark_scanout_initialized(back);
     result = display_.validate();
     GraphicsPerfScope flip_performance(GFXPERF_INTEL_FLIP);
     if (result == G2D_OK) result = display_.flip_to_scanout(back);
+    if (result == G2D_OK) scanout_damage_[back] = {};
     flip_performance.finish(result == G2D_OK);
     performance.finish(result == G2D_OK);
     return result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT ? lose(result) : result;

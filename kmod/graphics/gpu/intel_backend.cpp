@@ -137,11 +137,16 @@ G2DStatus HaswellBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, nullptr};
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
     return g2d_register_display(this, &ops);
 }
 
 G2DStatus HaswellBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
+{
+    return present_damage(context, object, desc, nullptr);
+}
+
+G2DStatus HaswellBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc, const G2DRect *damage)
 {
     auto &self    = *static_cast<HaswellBackend *>(context);
     auto *surface = static_cast<IntelSurface *>(object);
@@ -151,7 +156,7 @@ G2DStatus HaswellBackend::present(void *context, void *object, const G2DSurfaceD
         desc->stride_bytes != surface->desc.stride_bytes)
         return G2D_INVALID;
     if (self.pending_.sequence) return G2D_BUSY;
-    return self.device_.present(surface);
+    return self.device_.present(surface, damage);
 }
 
 G2DStatus HaswellBackend::create(void *context, const G2DSurfaceDesc *desc, void **object)

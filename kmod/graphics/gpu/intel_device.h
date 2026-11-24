@@ -48,7 +48,7 @@ class HaswellGpu {
     G2DStatus poll(G2DDriverFence ticket);
     G2DStatus wait(G2DDriverFence ticket);
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
-    G2DStatus present(IntelSurface *surface);
+    G2DStatus present(IntelSurface *surface, const G2DRect *damage = nullptr);
     bool      display_configured() const
     {
         return display_.configured();
@@ -75,6 +75,7 @@ class HaswellGpu {
     volatile uint32_t  *firmware_table_{};
     uint32_t            firmware_table_bytes_{};
     uint64_t            present_sequence_{};
+    G2DRect             scanout_damage_[2]{};
     IntelGttAllocation *commands_{}, *status_{};
     IntelGttAllocation *render_commands_{}, *render_status_{}, *compute_{};
     IntelSurface       *surfaces_{};

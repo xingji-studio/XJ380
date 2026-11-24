@@ -2,6 +2,7 @@
 // owner. These are protocol and lifetime tests, not physical Intel acceptance.
 #include "../kmod/graphics/gpu/intel_backend.h"
 #include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdarg>
@@ -35,6 +36,7 @@ struct Device
     std::vector<uint32_t>                table, original;
     std::vector<uint8_t>                 firmware;
     std::vector<std::array<uint32_t, 2>> writes;
+    std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x1400000};
     uint32_t mappings{}, allocations{}, releases{}, draws{}, flushes{}, fences{}, barriers{};
     uint32_t render_draws{}, render_fences{}, render_submissions{}, render_copies{};
@@ -256,6 +258,7 @@ struct Device
                 const uint32_t right = packet[3] & 65535, bottom = packet[3] >> 16;
                 assert((packet[4] & 63) == 0 && right > x && bottom > y);
                 assert(((packet[1] >> 16) & 255) == (opcode == 0x50 ? 0xf0 : 0xcc));
+                if (opcode == 0x53) copy_rects.push_back({int32_t(x), int32_t(y), right - x, bottom - y});
                 for (uint32_t row = y; row < bottom; ++row)
                     for (uint32_t column = x; column < right; ++column)
                     {
@@ -1100,6 +1103,200 @@ void managed_region_upload(bool render)
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
 }
 
+void managed_display_damage(bool render, uint32_t format)
+{
+    Device               d(1, render);
+    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    auto                 io       = d.io();
+    gpu::HaswellBackend  backend;
+    const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
+    const G2DSurfaceDesc desc{83, 37, 352, format, G2D_ALPHA_STRAIGHT};
+    const G2DRect        full{0, 0, desc.width, desc.height};
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+    G2DSurface *source{}, *other{};
+    assert(g2d_surface_create(&desc, &source) == G2D_OK && g2d_surface_create(&desc, &other) == G2D_OK);
+    auto expected = d.firmware, alternate = d.firmware;
+    auto change = [&](G2DSurface *surface, std::vector<uint8_t> &image, const G2DRect &area, uint8_t color) {
+        G2DSurfaceMap map{};
+        assert(g2d_cpu_begin(surface, G2D_ACCESS_READ_WRITE, &map) == G2D_OK);
+        for (uint32_t y = uint32_t(area.y); y < uint32_t(area.y) + area.height; ++y)
+            for (uint32_t x = uint32_t(area.x); x < uint32_t(area.x) + area.width; ++x)
+                for (uint32_t channel = 0; channel < 4; ++channel)
+                    static_cast<uint8_t *>(map.view.pixels)[y * desc.stride_bytes + x * 4 + channel] =
+                        image[y * display.stride_bytes + x * 4 + channel] = uint8_t(color + channel * 29);
+        assert(g2d_cpu_end(&map, &area) == G2D_OK);
+    };
+    uint32_t presents{};
+    auto     present = [&](G2DSurface *surface, const std::vector<uint8_t> &image, const G2DRect &area, size_t count) {
+        const auto copies = d.copy_rects.size();
+        if (++presents & 1)
+        {
+            G2DFence *fence{};
+            assert(g2d_submit_present(surface, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            G2DFenceInfo info{};
+            assert(g2d_fence_info(fence, &info) == G2D_OK && !info.device_commands && !info.cpu_commands);
+            g2d_fence_release(fence);
+        }
+        else
+            assert(g2d_present_surface(surface) == G2D_OK);
+        assert(d.copy_rects.size() == copies + count);
+        const auto copied = d.copy_rects.back();
+        if (copied.x != area.x || copied.y != area.y || copied.width != area.width || copied.height != area.height)
+            std::fprintf(stderr, "Haswell present %u: copied %d,%d %ux%u, expected %d,%d %ux%u\n", presents, copied.x,
+                             copied.y, copied.width, copied.height, area.x, area.y, area.width, area.height);
+        assert(copied.x == area.x && copied.y == area.y && copied.width == area.width && copied.height == area.height);
+        assert(d.visible_scanout() == image); // Visible pixels and firmware pitch padding in either slot.
+    };
+    change(source, expected, full, 31);
+    present(source, expected, full, 2);
+    change(source, expected, {2, 4, 3, 2}, 37);
+    present(source, expected, full, 2); // Both private scanouts must be initialized before bounded copies.
+    const auto allocations = d.allocations;
+    G2DRect    previous{};
+    for (uint32_t frame = 0; frame < 24; ++frame)
+    {
+        const G2DRect area{int32_t(2 + frame % 3), int32_t(4 + frame % 4), 3, 2};
+        const auto    color = uint8_t(49 + frame * 7);
+        if (frame & 1)
+            change(source, expected, area, color);
+        else
+        {
+            G2DCommand fill{};
+            fill.struct_size = sizeof(fill);
+            fill.type        = G2D_OP_FILL;
+            fill.dst         = source;
+            fill.rect        = area;
+            fill.color       = {color, uint8_t(color + 29), uint8_t(color + 58), uint8_t(color + 87)};
+            G2DFence *fence{};
+            assert(g2d_submit_frame(&fill, 1, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            G2DFenceInfo info{};
+            assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == 1 && !info.cpu_commands);
+            g2d_fence_release(fence);
+            const uint8_t channels[]{fill.color.r, fill.color.g, fill.color.b, fill.color.a};
+            for (uint32_t y = uint32_t(area.y); y < uint32_t(area.y) + area.height; ++y)
+                for (uint32_t x = uint32_t(area.x); x < uint32_t(area.x) + area.width; ++x)
+                    for (uint32_t channel = 0; channel < 4; ++channel)
+                        expected[y * display.stride_bytes + x * 4 + channel] =
+                            channels[format == G2D_BGRA8888 && channel % 2 == 0 ? 2 - channel : channel];
+        }
+        // The back slot is one presentation older: copy the bounding union of
+        // both changes, not merely this frame's rectangle.
+        G2DRect merged = area;
+        if (frame)
+        {
+            const auto right  = std::max(area.x + int32_t(area.width), previous.x + int32_t(previous.width));
+            const auto bottom = std::max(area.y + int32_t(area.height), previous.y + int32_t(previous.height));
+            merged.x          = std::min(area.x, previous.x);
+            merged.y          = std::min(area.y, previous.y);
+            merged.width      = uint32_t(right - merged.x);
+            merged.height     = uint32_t(bottom - merged.y);
+        }
+        present(source, expected, merged, 1);
+        assert(d.allocations == allocations);
+        previous = area;
+    }
+    change(other, alternate, full, 181);
+    present(other, alternate, full, 1); // A source switch invalidates both slots' old content.
+    present(source, expected, full, 1);
+    present(source, expected, full, 1);
+    const G2DRect corner{82, 36, 1, 1};
+    for (uint32_t version = 0; version < 96; ++version)
+        change(source, expected, corner, uint8_t(version));
+    present(source, expected, full, 1); // Expired source damage history cannot leave stale display pixels.
+    const auto visible = d.visible_scanout();
+    assert(g2d_trim_device_cache() == G2D_OK && d.visible_scanout() == visible);
+    present(source, expected, full, 1); // Recreated resident object also replaces the entire displayed source.
+    g2d_surface_release(other);
+    g2d_surface_release(source);
+    assert(d.visible_scanout() == visible); // The display owns a copy, not a reference to the producer.
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
+    assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+    std::printf("Haswell display damage: format=%u render=%u full=%u patch=%u bytes; 24 CPU/GPU updates passed\n",
+                format, unsigned(render), desc.width * desc.height * 4, 3U * 2 * 4);
+}
+
+void display_damage_recovery()
+{
+    for (uint32_t failure = 0; failure < 3; ++failure)
+    {
+        // A timed-out BLT is permanently quarantined by the existing owner.
+        // The child exits as an independent device power-off, preserving leak
+        // checking for all healthy and retryable display-recovery paths.
+        const pid_t child = failure == 2 ? fork() : 0;
+        assert(child >= 0);
+        if (child)
+        {
+            int status{};
+            assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            continue;
+        }
+        Device               d;
+        const auto           aperture = d.firmware_display();
+        auto                 io       = d.io();
+        gpu::HaswellGpu      gpu;
+        const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        const G2DRect        area{79, 34, 3, 2};
+        gpu::IntelSurface   *source{};
+        assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.create(desc, &source) == G2D_OK);
+        assert(gpu.present(source, &area) == G2D_UNSUPPORTED && gpu.healthy());
+        assert(gpu.configure_display(desc, aperture) == G2D_OK);
+        auto           pixels = d.firmware;
+        G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+        assert(gpu.upload(source, input) == G2D_OK);
+        assert(gpu.present(source, &area) == G2D_OK && gpu.present(source, &area) == G2D_OK);
+        const auto visible = d.visible_scanout();
+        for (uint32_t y = uint32_t(area.y); y < uint32_t(area.y) + area.height; ++y)
+            std::memset(pixels.data() + y * desc.stride_bytes + area.x * 4, 0xa7, area.width * 4);
+        assert(gpu.upload_region(source, input, area) == G2D_OK);
+        d.refuse_flip = failure == 1;
+        d.consume     = failure != 2;
+        if (failure)
+        {
+            const auto pinned = d.memory.size();
+            assert(gpu.present(source, &area) == G2D_TIMED_OUT && d.visible_scanout() == visible);
+            if (failure == 2)
+            {
+                const auto mappings = d.table;
+                assert(!gpu.healthy() && gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned);
+                assert(d.table == mappings && !d.releases);
+                d.consume = true;
+                Device::sleep(&d, 100000); // Even a late fence cannot make unsafe mappings reclaimable.
+                assert(gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned && d.table == mappings);
+                assert(d.visible_scanout() == visible);
+                _Exit(0);
+            }
+            assert(!gpu.healthy() && gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
+            d.refuse_flip = false;
+            d.consume     = true;
+            assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+            assert(!gpu.firmware_output_preserved()); // Existing lost-device recovery cannot save a front frame.
+            continue;
+        }
+        assert(gpu.present(source, &area) == G2D_OK && d.visible_scanout() == pixels);
+        const auto copied = d.copy_rects.back();
+        assert(copied.x == area.x && copied.y == area.y && copied.width == area.width && copied.height == area.height);
+        for (const G2DRect invalid : {
+                 G2DRect{},
+                 {-1, 0, 3, 4},
+                 {0, -1, 3, 4},
+                 {80, 0, 4, 1},
+                 {0, 37, 1, 1},
+                 {0, 0, ~uint32_t(0), 1},
+                 {0x7fffffff, 0, 1, 1}
+        })
+        {
+            assert(gpu.present(source, &invalid) == G2D_OK && d.visible_scanout() == pixels);
+            const auto full = d.copy_rects.back();
+            assert(!full.x && !full.y && full.width == desc.width && full.height == desc.height);
+        }
+        assert(gpu.release(source) == G2D_OK && gpu.stop() == G2D_OK && d.firmware == pixels);
+        assert(d.memory.empty() && d.table == d.original && gpu.firmware_output_preserved());
+    }
+}
+
 void render_topology()
 {
     const uint16_t skus[3][7]{
@@ -1405,6 +1602,12 @@ int main()
     region_transfers(true);
     managed_region_upload(false);
     managed_region_upload(true);
+    for (const auto format : {G2D_RGBA8888, G2D_BGRA8888})
+    {
+        managed_display_damage(false, format);
+        managed_display_damage(true, format);
+    }
+    display_damage_recovery();
     render_ownership();
     render_topology();
     render_quarantine();

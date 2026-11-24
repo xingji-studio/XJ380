@@ -43,5 +43,6 @@ class HaswellBackend {
     static G2DStatus poll(void *, G2DDriverFence);
     static G2DStatus quiesce(void *);
     static G2DStatus present(void *, void *, const G2DSurfaceDesc *);
+    static G2DStatus present_damage(void *, void *, const G2DSurfaceDesc *, const G2DRect *);
 };
 } // namespace gpu
