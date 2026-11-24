@@ -1,4 +1,5 @@
 #include "intel_skylake_backend.h"
+#include <graphics/cadence_policy.h>
 #include <graphics/perf.h>
 
 extern void      write_serial_fmt(const char *, ...);
@@ -6,6 +7,17 @@ extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
 extern "C" int   memcmp(const void *, const void *, __SIZE_TYPE__);
+
+namespace {
+struct CallbackObservation
+{
+    bool submit;
+    uint8_t policy;
+    uint64_t began;
+    CallbackObservation(bool value, uint8_t mode) : submit(value), policy(mode), began(gpu_now_ns()) {}
+    ~CallbackObservation() { graphics_cadence_callback_record(began, gpu_now_ns(), submit, policy); }
+};
+}
 
 namespace gpu {
 namespace {
@@ -305,6 +317,10 @@ G2DStatus SkylakeBackend::submit_group()
 G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket)
 {
     if (pending_.sequence || group_count_) return G2D_BUSY;
+    // encode() checked no pending batch before reaching this private path.
+    legacy_observation_ = graphics_cadence_policy_requested() == 1;
+    graphics_cadence_policy_latched(legacy_observation_ ? 1 : 0, ticket.sequence);
+    CallbackObservation observation(true, legacy_observation_ ? 1 : 0);
     const auto render = [](const G2DDriverOperation &op) {
         return op.type == G2D_OP_COMPOSITE || op.mode ||
                (op.type != G2D_OP_FILL &&
@@ -368,6 +384,7 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
     {
         pending_ = ticket;
         if (trace_pending_) trace_core_sequence_ = ticket.sequence;
+        if (legacy_observation_) return result;
         const auto progress = poll(this, ticket);
         // Publication already accepted the array. A later failure belongs to
         // its fence, never to a write-free rejection of submit_batch.
@@ -637,12 +654,31 @@ G2DStatus SkylakeBackend::poll_device(G2DDriverFence ticket)
 G2DStatus SkylakeBackend::poll(void *context, G2DDriverFence ticket)
 {
     auto      &self = *static_cast<SkylakeBackend *>(context);
+    CallbackObservation observation(false, self.legacy_observation_ ? 1 : 0);
     const auto same = [](G2DDriverFence a, G2DDriverFence b) {
         return a.sequence && a.sequence == b.sequence && a.device_generation == b.device_generation;
     };
     if (same(ticket, self.completed_)) return G2D_OK;
     if (!same(ticket, self.pending_)) return G2D_INVALID;
     if (self.group_error_ != G2D_OK) return self.group_error_;
+    if (self.legacy_observation_)
+    {
+        // v12 observation semantics only. Command words, preflight, ownership,
+        // device deadlines and later compositor optimizations remain shared.
+        const G2DStatus result = self.poll_device(self.group_count_ ? self.group_ticket_ : ticket);
+        if (result != G2D_OK) return result;
+        if (self.group_count_ && ++self.group_next_ < self.group_count_)
+        {
+            const auto next = self.submit_group();
+            if (next == G2D_OK || next == G2D_PENDING) return G2D_PENDING;
+            self.group_error_ = next;
+            return next;
+        }
+        self.completed_ = self.pending_;
+        self.pending_ = {};
+        self.clear_groups();
+        return G2D_OK;
+    }
     uint64_t began       = gpu_now_ns();
     uint32_t transitions = 0;
     for (uint32_t probes = 0; probes < kFastPollProbes; ++probes)

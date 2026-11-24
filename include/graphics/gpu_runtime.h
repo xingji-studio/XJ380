@@ -2,6 +2,7 @@
 
 #include <efi/fbc.h>
 #include <graphics/frame_timing.h>
+#include <graphics/cursor_observation.h>
 #include <stdint.h>
 
 // Boot-lifetime CPU mirror-copy work, separate from G2DDeviceStats uploads and
@@ -26,6 +27,8 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
 void graphics_gpu_service();
 // Input-owner-only pointer update, independent of scene CPU/GPU continuations.
 void graphics_gpu_cursor_update();
+// Read only on the input owner, immediately after the update above.
+GraphicsCursorObservation graphics_gpu_cursor_observation();
 void graphics_gpu_frame_started(uint64_t now);
 // Worker-only metadata handoff after all frame regions have been published.
 // The display service logs completion after the corresponding present retires.

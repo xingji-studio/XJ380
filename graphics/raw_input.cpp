@@ -1,5 +1,6 @@
 #include <graphics/raw_input.h>
 #include <cpu/lock.h>
+#include <graphics/cadence_policy.h>
 
 extern uint64_t nanoTime();
 
@@ -83,11 +84,12 @@ void graphics_input_publish_key(const ImeRawKey &key)
     push(event);
 }
 
-static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolute_x, int absolute_y, uint8_t buttons,
-                          int wheel, uint8_t source, uint64_t captured_sheet)
+static uint64_t publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolute_x, int absolute_y, uint8_t buttons,
+                          int wheel, uint8_t source, uint64_t captured_sheet,
+                          uint64_t irq_sequence = 0, uint64_t irq_ns = 0, uint64_t irq_identity = 0)
 {
     // Only these two product-owned sources contribute button levels.
-    if (source > 1) return;
+    if (source > 1) return 0;
     // Sample capture time before taking the IRQ-saving queue lock.
     const uint64_t timestamp_ns = nanoTime();
     const uint64_t queued_ns = input_now();
@@ -104,13 +106,13 @@ static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolut
     if (!source_changed && wheel == 0 && input_count >= input_capacity - critical_reserve)
     {
         ++overflow.motion_dropped;
-        return;
+        return 0;
     }
     if (input_count == input_capacity)
     {
         ++overflow.critical_overflows;
         resynchronize(sequence, queued_ns, timestamp_ns);
-        return;
+        return 0;
     }
     GraphicsRawInput event {};
     event.kind = kind;
@@ -124,10 +126,16 @@ static void publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolut
     event.pointer_epoch = pointer_epoch;
     event.captured_sheet = captured_sheet;
     event.sequence = sequence;
+    event.ps2_irq_sequence = irq_sequence;
+    event.ps2_irq_ns = irq_ns;
+    const uint64_t identity = irq_sequence ? irq_identity : graphics_cadence_policy_identity();
+    event.cadence_policy = identity & 1U;
+    event.cadence_epoch = identity >> 1;
     event.timestamp_ns = timestamp_ns;
     event.queued_ns = queued_ns;
     snapshot_buttons(event);
     push(event);
+    return sequence;
 }
 
 void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel, uint8_t source,
@@ -139,6 +147,13 @@ void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel, ui
 void graphics_input_publish_absolute_mouse(int x, int y, uint8_t buttons, int wheel, uint64_t captured_sheet)
 {
     publish_mouse(GraphicsRawInputKind::AbsoluteMouse, 0, 0, x, y, buttons, wheel, 0, captured_sheet);
+}
+
+uint64_t graphics_input_publish_ps2_mouse(int dx, int dy, uint8_t buttons, int wheel, uint64_t captured_sheet,
+                                          uint64_t irq_sequence, uint64_t irq_ns, uint64_t irq_identity)
+{
+    return publish_mouse(GraphicsRawInputKind::Mouse, dx, dy, 0, 0, buttons, wheel, 0, captured_sheet,
+                         irq_sequence, irq_ns, irq_identity);
 }
 
 bool graphics_input_pop(GraphicsRawInput *event)

@@ -62,7 +62,7 @@ class IntelPollTests(unittest.TestCase):
                     "-Wl,--wrap=g2d_register_driver3", "-Wl,--wrap=g2d_register_display", "-o", str(binary),
                 ], check=True, timeout=90)
                 result = subprocess.run([binary, "--poll-model"], check=True, timeout=60, capture_output=True,
-                                        text=True, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1",
+                                        text=True, env={**os.environ, "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "detect_leaks=1"),
                                                         "UBSAN_OPTIONS": "halt_on_error=1"})
                 def rows_from(output):
                     rows = {}
@@ -78,7 +78,7 @@ class IntelPollTests(unittest.TestCase):
                 reports[label] = rows_from(result.stdout)
                 posting = subprocess.run([binary, "--poll-posting-model"], check=True, timeout=60,
                                          capture_output=True, text=True, env={
-                                             **os.environ, "ASAN_OPTIONS": "detect_leaks=1",
+                                             **os.environ, "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "detect_leaks=1"),
                                              "UBSAN_OPTIONS": "halt_on_error=1"})
                 posting_reports[label] = rows_from(posting.stdout)
         old, new = reports["v12"], reports["current"]

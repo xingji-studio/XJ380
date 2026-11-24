@@ -334,6 +334,8 @@ class GraphicsInputQueueTests(unittest.TestCase):
             harness = work / "harness.cpp"
             harness.write_text(HARNESS)
             executable = work / "queue"
+            (work / "graphics").mkdir(parents=True, exist_ok=True)
+            (work / "graphics/cadence_policy.h").write_text("#pragma once\n#include <stdint.h>\ninline uint64_t graphics_cadence_policy_identity(){return 0;}\n")
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-g", "-pthread",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-I" + str(work), "-idirafter", str(ROOT / "include"),

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <vector>
 #include <atomic>
 #include <cassert>
 #include <cstdarg>
@@ -141,6 +143,13 @@ static void scheduler_sleep_ns(uint64_t duration)
     if (feed_limit) graphics_diagnostics_printf("%s\n", std::string(511, 'C').c_str());
     if (++sleeps > stop_after) throw Stop{};
 }
+static std::atomic<bool> pause_first{}, first_reserved{}, release_first{};
+static void diagnostic_before_copy(uint64_t ticket)
+{
+    if (!pause_first.load() || ticket != 0) return;
+    first_reserved.store(true, std::memory_order_release);
+    while (!release_first.load(std::memory_order_acquire)) std::this_thread::yield();
+}
 #include "graphics_diagnostic_log_production.inc"
 
 static void capture(const char *value)
@@ -206,11 +215,66 @@ static void queue_concurrency()
     producer.join();
     assert(seen == accepted && accepted + dropped == count);
 }
+static void queue_multiple_producers()
+{
+    struct Row { uint64_t writer, sequence, checksum; char payload[40]; };
+    constexpr unsigned writers = 4, count = 20000;
+    std::atomic<unsigned> done{};
+    std::atomic<uint64_t> accepted{};
+    std::vector<std::thread> threads;
+    for (unsigned w = 0; w < writers; ++w)
+        threads.emplace_back([&, w] {
+            for (unsigned n = 0; n < count; ++n)
+            {
+                Row row{}; row.writer = w; row.sequence = n;
+                row.checksum = (uint64_t(w) << 32 | n) ^ 0x123456789abcdefULL;
+                memset(row.payload, int(n % 251), sizeof(row.payload));
+                if (enqueue(reinterpret_cast<char *>(&row), sizeof(row))) ++accepted;
+            }
+            ++done;
+        });
+    uint64_t seen = 0;
+    std::array<uint64_t, writers> last{};
+    std::array<bool, writers> have{};
+    while (done != writers || __atomic_load_n(&head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tail, __ATOMIC_RELAXED))
+    {
+        Row rows[7]; const auto bytes = take(reinterpret_cast<char *>(rows), sizeof(rows));
+        assert(bytes % sizeof(Row) == 0);
+        for (unsigned n = 0; n < bytes / sizeof(Row); ++n)
+        {
+            const auto &r = rows[n];
+            assert(r.writer < writers && r.sequence < count);
+            assert(r.checksum == ((r.writer << 32 | r.sequence) ^ 0x123456789abcdefULL));
+            assert(!have[r.writer] || r.sequence > last[r.writer]);
+            have[r.writer] = true; last[r.writer] = r.sequence;
+            for (char c : r.payload) assert(uint8_t(c) == r.sequence % 251);
+            ++seen;
+        }
+        if (!bytes) std::this_thread::yield();
+    }
+    for (auto &thread : threads) thread.join();
+    assert(seen == accepted && seen + __atomic_load_n(&dropped, __ATOMIC_RELAXED) == writers * count);
+}
+static void queue_unpublished_ticket()
+{
+    pause_first = true;
+    std::thread first([] { assert(enqueue("first\n", 6)); });
+    while (!first_reserved.load(std::memory_order_acquire)) std::this_thread::yield();
+    assert(enqueue("second\n", 7));
+    char output[64]{};
+    assert(take(output, sizeof(output)) == 0);
+    release_first.store(true, std::memory_order_release);
+    first.join();
+    assert(take(output, sizeof(output)) == 13 && !memcmp(output, "first\nsecond\n", 13));
+    assert(take(output, sizeof(output)) == 0 && dropped == 0);
+}
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     const std::string scenario = argv[1];
     add("/var/log/xj380", {}, file_dir);
+    if (scenario == "mpsc") { queue_multiple_producers(); return 0; }
+    if (scenario == "unpublished") { queue_unpublished_ticket(); return 0; }
     if (scenario == "concurrent")
     {
         queue_concurrency();

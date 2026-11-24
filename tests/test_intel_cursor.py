@@ -17,7 +17,8 @@ class IntelCursorTests(unittest.TestCase):
                             str(ROOT / 'kmod/graphics/gpu/intel_skylake_cursor.cpp'),
                             str(ROOT / 'kmod/graphics/gpu/intel_memory.cpp'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
-                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+                           env={**os.environ, 'ASAN_OPTIONS': os.environ.get('ASAN_OPTIONS', 'detect_leaks=1'),
+                                'UBSAN_OPTIONS': 'halt_on_error=1'})
 
 if __name__ == '__main__':
     unittest.main()

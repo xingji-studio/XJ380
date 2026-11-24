@@ -20,7 +20,8 @@ class GraphicsDiagnosticLogTests(unittest.TestCase):
         work = Path(cls.directory.name)
         source = (ROOT / 'kmod/graphics/gpu/diagnostic_log.cpp').read_text()
         (work / 'graphics_diagnostic_log_production.inc').write_text(
-            re.sub(r'^#include[^\n]*\n', '', source, flags=re.MULTILINE))
+            re.sub(r'^#include[^\n]*\n', '', source, flags=re.MULTILINE).replace(
+                'memcpy(record.bytes, data, length);', 'diagnostic_before_copy(at); memcpy(record.bytes, data, length);'))
         cls.binary = work / 'log'
         subprocess.run([compiler, '-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
                         '-pthread', '-fsanitize=address,undefined',
@@ -43,8 +44,10 @@ class GraphicsDiagnosticLogTests(unittest.TestCase):
     def test_truncated_format_is_dropped(self): self.case('format')
     def test_file_limit_preserves_start(self): self.case('limit')
     def test_concurrent_records_are_complete_and_ordered(self): self.case('concurrent')
+    def test_multiple_producers_preserve_whole_records(self): self.case('mpsc')
+    def test_unpublished_ticket_blocks_consumer_without_blocking_other_producers(self): self.case('unpublished')
     def test_thread_creation_retry_and_zero_tid(self): self.case('start')
 
     def case(self, scenario):
         subprocess.run([str(self.binary), scenario], check=True, timeout=30,
-                       env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+                       env={**os.environ, 'ASAN_OPTIONS': os.environ.get('ASAN_OPTIONS', 'detect_leaks=1'), 'UBSAN_OPTIONS': 'halt_on_error=1'})

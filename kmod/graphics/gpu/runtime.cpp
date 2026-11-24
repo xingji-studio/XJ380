@@ -586,9 +586,17 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     }
 }
 
+static GraphicsCursorObservation cursor_observation;
+
+GraphicsCursorObservation graphics_gpu_cursor_observation()
+{
+    return cursor_observation;
+}
+
 void graphics_gpu_cursor_update()
 {
     if (!graphics_gpu_is_input_worker()) return;
+    cursor_observation = {};
     const bool native = cursor_handoff.allowed() && state.skylake.cursor_available() && !state.cursor_failed;
     if (!native)
     {
@@ -612,8 +620,11 @@ void graphics_gpu_cursor_update()
     }
     // Validate/cache pixels while the native plane remains hidden. This cannot
     // submit RCS/BCS work, block on a primary flip, allocate, or call VFS.
+    const bool visible = cursor_handoff.visible();
+    const uint64_t cursor_began = gpu_now_ns();
     G2DStatus result = state.skylake.update_cursor(snapshot.rgba, snapshot.width, snapshot.height,
-                                                  snapshot.x, snapshot.y, cursor_handoff.visible());
+                                                  snapshot.x, snapshot.y, visible);
+    cursor_observation = {cursor_began, gpu_now_ns(), int32_t(result), true, visible};
     if (result == G2D_BUSY) return;
     if (result != G2D_OK)
     {

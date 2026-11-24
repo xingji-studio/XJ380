@@ -22,7 +22,8 @@ class GraphicsInputDispatchTests(unittest.TestCase):
                 end += 1
             return source[start:end]
 
-        dispatch = extract("static bool graphics_dispatch_input()")
+        dispatch = extract("static bool graphics_traced_input_pop(GraphicsRawInput *event)") + '\n'
+        dispatch += extract("static bool graphics_dispatch_input()")
         poll_wait = extract("static void graphics_worker_poll_wait(bool input_batch_full)")
         pending_mouse = extract("static void graphics_process_pending_mouse()")
         window_present = extract("static bool graphics_window_present(const char *path)")
@@ -31,6 +32,8 @@ class GraphicsInputDispatchTests(unittest.TestCase):
             (work / "include/graphics").mkdir(parents=True)
             (work / "include/graphics/raw_input.h").symlink_to(ROOT / "include/graphics/raw_input.h")
             (work / "include/graphics/input_timing.h").symlink_to(ROOT / "include/graphics/input_timing.h")
+            (work / "include/graphics/input_trace.h").symlink_to(ROOT / "include/graphics/input_trace.h")
+            (work / "include/graphics/cursor_observation.h").symlink_to(ROOT / "include/graphics/cursor_observation.h")
             (work / "include/cpu").mkdir()
             (work / "include/cpu/lock.h").write_text("""#pragma once
 #include <mutex>
@@ -57,6 +60,7 @@ inline void spin_unlock(spin_t *lock)
             harness = work / "dispatch.cpp"
             harness.write_text(r'''#include <graphics/raw_input.h>
 #include <graphics/input_timing.h>
+#include <graphics/input_trace.h>
 #include <cpu/lock.h>
 #include <cassert>
 #include <cstdint>
@@ -82,6 +86,7 @@ static unsigned ime_resets, ime_polls, button_edges, resyncs, shortcut_services;
 static unsigned scheduler_depth, sleeps, yields;
 static bool graphics_input_detached, graphics_input_dragging;
 static gpu::InputTiming input_timing;
+static gpu::InputTrace input_trace;
 static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
@@ -167,6 +172,7 @@ static void graphics_ime_dispatch_key(const ImeRawKey &key)
 static unsigned pending_mouse_calls, independent_cursor_updates;
 static int *sht_img;
 static void graphics_gpu_cursor_update() { assert(lifetime_depth == 0); ++independent_cursor_updates; }
+static GraphicsCursorObservation graphics_gpu_cursor_observation() { return {}; }
 static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
 static int manager;
@@ -179,6 +185,8 @@ static void *find_window_by_exe_path(int *owner, const char *path)
     assert(std::string(path) == "present" || std::string(path) == "missing");
     return std::string(path) == "present" ? owner : nullptr;
 }
+static bool graphics_gpu_is_worker() { return true; }
+static void graphics_report_input_trace() {}
 ''' + dispatch + poll_wait + pending_mouse + window_present + r'''
 static void reset(uint64_t initial)
 {
@@ -347,6 +355,8 @@ int main()
 }
 ''')
             executable = work / "dispatch"
+            (work / "include/graphics").mkdir(parents=True, exist_ok=True)
+            (work / "include/graphics/cadence_policy.h").write_text("#pragma once\n#include <stdint.h>\ninline uint64_t graphics_cadence_policy_identity(){return 0;}\n")
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-g", "-pthread",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-I" + str(work / "include"), str(harness), str(ROOT / "graphics/raw_input.cpp"),

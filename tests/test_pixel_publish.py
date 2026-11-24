@@ -26,7 +26,7 @@ class PixelPublishTests(unittest.TestCase):
                         "-o", str(binary),
                     ], check=True, timeout=60)
                     subprocess.run([binary], check=True, timeout=30, env={
-                        **os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+                        **os.environ, "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "detect_leaks=1"), "UBSAN_OPTIONS": "halt_on_error=1"})
 
 
 if __name__ == "__main__":

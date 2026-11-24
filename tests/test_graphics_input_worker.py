@@ -28,7 +28,8 @@ class InputWorkerTests(unittest.TestCase):
                             '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-I', str(ROOT),
                             '-idirafter', str(ROOT / 'include'), str(source), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
-                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+                           env={**os.environ, 'ASAN_OPTIONS': os.environ.get('ASAN_OPTIONS', 'detect_leaks=1'),
+                                'UBSAN_OPTIONS': 'halt_on_error=1'})
 
     def test_cursor_epoch_excludes_inflight_old_scene_and_failed_frames(self):
         self.run_cpp(r'''
@@ -97,11 +98,15 @@ int main()
         self.run_cpp(r'''
 #include <kmod/graphics/gpu/cursor_handoff.h>
 #include <graphics/accel2d.h>
+#include <graphics/cursor_observation.h>
 #include <cassert>
 #include <cstdint>
 struct SheetCursorSnapshot { int x, y; unsigned width, height; uint32_t rgba[4096]; };
 static bool input_owner = true, snapshot_valid = true, separate_allowed = true, scene_separate;
 static unsigned refreshes, updates, stops;
+static GraphicsCursorObservation cursor_observation;
+static uint64_t cursor_clock = 100;
+static uint64_t gpu_now_ns() { return cursor_clock += 10; }
 static int sheet;
 static int *sht_img = &sheet;
 static bool graphics_gpu_is_input_worker() { return input_owner; }
@@ -126,6 +131,8 @@ int main()
     input_owner=false; graphics_gpu_cursor_update(); assert(!updates);
     input_owner=true; cursor_handoff.allow(true);
     graphics_gpu_cursor_update(); assert(updates==1 && !scene_separate);
+    assert(cursor_observation.attempted && cursor_observation.status == G2D_OK);
+    assert(cursor_observation.begin_ns == 110 && cursor_observation.end_ns == 120 && !cursor_observation.visible);
     cursor_handoff.presented(1);
     separate_allowed=false; graphics_gpu_cursor_update(); assert(!scene_separate);
     separate_allowed=true; graphics_gpu_cursor_update(); assert(scene_separate && refreshes==1);
@@ -133,8 +140,10 @@ int main()
     cursor_handoff.frame_started(); cursor_handoff.frame_ready(2,true); cursor_handoff.presented(2);
     graphics_gpu_cursor_update(); assert(state.skylake.drawn_visible);
     state.skylake.result=G2D_BUSY; graphics_gpu_cursor_update(); assert(!state.cursor_failed);
+    assert(cursor_observation.attempted && cursor_observation.status == G2D_BUSY);
     state.skylake.result=G2D_DEVICE_LOST; graphics_gpu_cursor_update(); assert(state.cursor_failed);
     state.skylake.stop_result=G2D_BUSY; graphics_gpu_cursor_update(); assert(scene_separate && refreshes==1);
+    assert(!cursor_observation.attempted && !cursor_observation.begin_ns && !cursor_observation.end_ns);
     state.skylake.stop_result=G2D_OK; separate_allowed=false;
     graphics_gpu_cursor_update(); assert(scene_separate);
     separate_allowed=true; graphics_gpu_cursor_update(); assert(!scene_separate && refreshes==2 && stops==3);

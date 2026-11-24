@@ -13,41 +13,53 @@ struct Record
 {
     char   bytes[kRecordBytes];
     size_t length;
+    uint64_t ready;
 };
 Record   records[kRecords];
-uint32_t head, tail;
+uint64_t head, tail;
 uint64_t dropped;
 unsigned started;
 bool     capped;
 
-// Exactly one graphics-worker producer and one file-task consumer. Publish a
-// whole line with release/acquire; pressure drops whole records, never a suffix.
-void enqueue(const char *data, size_t length)
+// Multiple product workers may enqueue after input-owner separation. Reserve
+// a ticket before touching a slot, then publish a whole record. The consumer
+// stops at an unfinished ticket instead of reading partial bytes. Producers
+// never wait for the worker they may have interrupted; CAS attempts are finite.
+bool enqueue(const char *data, size_t length)
 {
-    if (__atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return;
-    const uint32_t at = __atomic_load_n(&head, __ATOMIC_RELAXED), next = (at + 1) % kRecords;
-    if (length > kRecordBytes || next == __atomic_load_n(&tail, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return false;
+    if (length > kRecordBytes)
     {
         __atomic_add_fetch(&dropped, 1ULL, __ATOMIC_RELAXED);
-        return;
+        return false;
     }
-    memcpy(records[at].bytes, data, length);
-    records[at].length = length;
-    __atomic_store_n(&head, next, __ATOMIC_RELEASE);
+    uint64_t at = __atomic_load_n(&head, __ATOMIC_RELAXED);
+    for (unsigned attempts = 0; attempts < 8; ++attempts)
+    {
+        if (at - __atomic_load_n(&tail, __ATOMIC_ACQUIRE) >= kRecords) break;
+        if (!__atomic_compare_exchange_n(&head, &at, at + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        auto &record = records[at % kRecords];
+        memcpy(record.bytes, data, length);
+        record.length = length;
+        __atomic_store_n(&record.ready, at + 1, __ATOMIC_RELEASE);
+        return true;
+    }
+    __atomic_add_fetch(&dropped, 1ULL, __ATOMIC_RELAXED);
+    return false;
 }
 
 size_t take(char *output, size_t capacity)
 {
-    size_t   used = 0;
-    uint32_t at   = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+    size_t used = 0;
+    uint64_t at = __atomic_load_n(&tail, __ATOMIC_RELAXED);
     while (at != __atomic_load_n(&head, __ATOMIC_ACQUIRE))
     {
-        const auto &record = records[at];
+        const auto &record = records[at % kRecords];
+        if (__atomic_load_n(&record.ready, __ATOMIC_ACQUIRE) != at + 1) break;
         if (record.length > capacity - used) break;
         memcpy(output + used, record.bytes, record.length);
         used += record.length;
-        at    = (at + 1) % kRecords;
-        __atomic_store_n(&tail, at, __ATOMIC_RELEASE);
+        __atomic_store_n(&tail, ++at, __ATOMIC_RELEASE);
     }
     return used;
 }

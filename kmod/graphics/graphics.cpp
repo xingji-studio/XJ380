@@ -1,5 +1,9 @@
 #include <graphics/diagnostic_log.h>
 #include <graphics/input_timing.h>
+#include <graphics/input_trace.h>
+#include <ps2/receive_trace.h>
+#include <ps2/status_probe.h>
+#include <graphics/cadence_policy.h>
 #include <graphics/ime.h>
 #include <graphics/ime_platform.h>
 #include <graphics/animation.h>
@@ -45,6 +49,7 @@
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
+static bool cadence_desktop_ready;
 bool have_full_screen_app = false;
 bool allow_to_flush = false;
 SHEET_INFO *sht_img = NULL;
@@ -68,6 +73,7 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed);
 extern "C" void keyboard_service_global_shortcuts();
+extern "C" void keyboard_replay_boot_bytes();
 
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
@@ -263,8 +269,86 @@ static uint64_t graphics_last_input_ns;
 // Input-owner copy, sampled only while the window lifetime gate is held.
 static bool graphics_input_dragging;
 static gpu::InputTiming input_timing;
+static gpu::InputTrace input_trace;
 static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
 static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
+
+static bool graphics_traced_input_pop(GraphicsRawInput *event)
+{
+    if (!graphics_input_pop(event)) return false;
+    input_trace.dequeued(*event, nanoTime()); // Queue lock has already been released.
+    return true;
+}
+
+static void graphics_report_input_trace()
+{
+    ps2_status_service(nanoTime(), cadence_desktop_ready);
+    static uint64_t report_sequence;
+    static uint64_t last_report_ns;
+    const uint64_t now = nanoTime();
+    if (now >= last_report_ns && now - last_report_ns < 1000000000ULL) return;
+    last_report_ns = now;
+    gpu::InputTrace::Sample worst[4]{}, sample{};
+    uint64_t pointers = 0, keys = 0, coalesced = 0, canceled = 0, queue_max[2]{};
+    uint64_t end_max = 0, invalid = 0;
+    const auto duration = [](uint64_t first, uint64_t last) { return first && last >= first ? last - first : 0; };
+    // Bound consumer work even if input keeps arriving during the drain.
+    for (unsigned i = 0; i < gpu::InputTrace::Capacity && input_trace.pop(&sample); ++i)
+    {
+        const unsigned kind = sample.kind ? 1 : 0;
+        if (!sample.publish_start_ns || sample.dequeue_ns < sample.publish_start_ns ||
+            sample.applied_ns < sample.dequeue_ns)
+        {
+            ++invalid;
+            continue;
+        }
+        const auto queued = duration(sample.publish_start_ns, sample.dequeue_ns);
+        if (queued > queue_max[kind]) queue_max[kind] = queued;
+        if (!kind) { ++keys; continue; }
+        ++pointers;
+        if (!sample.service_begin_ns || sample.service_begin_ns < sample.applied_ns ||
+            sample.service_end_ns < sample.service_begin_ns)
+        {
+            ++invalid;
+            continue;
+        }
+        const auto end = duration(sample.capture_ns, sample.service_end_ns);
+        if (end > end_max) end_max = end;
+        if (sample.canceled) ++canceled;
+        else if (sample.sequence != sample.batch_last_sequence) ++coalesced;
+        for (auto &saved : worst)
+            if (!saved.sequence || duration(sample.capture_ns, sample.service_end_ns) >
+                                       duration(saved.capture_ns, saved.service_end_ns))
+            {
+                const auto old = saved;
+                saved = sample;
+                sample = old;
+                if (!sample.sequence) break;
+            }
+    }
+    ps2_receive_report(now);
+    const auto dropped = input_trace.take_dropped();
+    if (!pointers && !keys && !dropped && !invalid) return;
+    unsigned details = 0;
+    for (const auto &row : worst) details += row.sequence != 0;
+    const auto report = ++report_sequence;
+    graphics_diagnostics_printf("INPUT_TRACE schema=2 report=%llu pointers=%llu keys=%llu coalesced=%llu "
+                                "canceled=%llu pointer_queue_max_us=%llu key_queue_max_us=%llu "
+                                "capture_to_service_max_us=%llu dropped=%llu invalid=%llu details=%u\n",
+                                report, pointers, keys, coalesced, canceled, queue_max[1] / 1000,
+                                queue_max[0] / 1000, end_max / 1000, dropped, invalid, details);
+    for (const auto &row : worst)
+        if (row.sequence)
+            graphics_diagnostics_printf("INPUT_POINTER report=%llu seq=%llu batch_last=%llu source=%u capture_ns=%llu "
+                                        "publish_start_ns=%llu dequeue_ns=%llu applied_ns=%llu "
+                                        "service_begin_ns=%llu service_end_ns=%llu native_begin_ns=%llu "
+                                        "native_end_ns=%llu attempted=%u status=%d visible=%u canceled=%u irq_seq=%llu irq_ns=%llu policy=%u epoch=%llu\n",
+                                        report, row.sequence, row.batch_last_sequence, unsigned(row.source),
+                                        row.capture_ns, row.publish_start_ns, row.dequeue_ns, row.applied_ns,
+                                        row.service_begin_ns, row.service_end_ns, row.native.begin_ns, row.native.end_ns,
+                                        unsigned(row.native.attempted), int(row.native.status),
+                                        unsigned(row.native.visible), unsigned(row.canceled), row.irq_sequence, row.irq_ns, unsigned(row.policy), row.policy_epoch);
+}
 
 static void graphics_report_input_timing()
 {
@@ -272,6 +356,7 @@ static void graphics_report_input_timing()
     const uint64_t now = nanoTime();
     if (now >= last && now - last < 1000000000ULL) return;
     last = now;
+    graphics_cadence_service(now, cadence_desktop_ready);
     const auto queue = input_timing.take(gpu::InputTiming::Queue);
     const auto gate = input_timing.take(gpu::InputTiming::WindowGate);
     const auto cursor = input_timing.take(gpu::InputTiming::CursorService);
@@ -305,7 +390,7 @@ static bool graphics_dispatch_input()
     get_keyboard_input();
     GraphicsRawInput event;
     unsigned handled = 0;
-    for (; handled < 64 && graphics_input_pop(&event); ++handled)
+    for (; handled < 64 && graphics_traced_input_pop(&event); ++handled)
     {
         // Hit testing and delivery must refer to the same live window. The
         // outer polls below may wait for services, so they stay outside it.
@@ -346,6 +431,7 @@ static bool graphics_dispatch_input()
                 key.sheet = target;
             graphics_ime_dispatch_key(key);
         }
+        input_trace.applied(event.sequence, nanoTime());
         graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;
     }
     if (!graphics_permissions_active()) graphics_ime_poll();
@@ -368,7 +454,7 @@ static void graphics_worker_poll_wait(bool input_batch_full)
     const uint64_t service_ended = nanoTime();
     if (service_ended >= service_began && service_ended - service_began > display_service_max_ns)
         display_service_max_ns = service_ended - service_began;
-    graphics_report_input_timing();
+    if (graphics_gpu_is_worker()) graphics_report_input_timing();
     graphics_perf_service();
     // A 1ms timed sleep can resume much later on the shipped USB kernel.
     // Remain runnable briefly after real input, yielding to other tasks on
@@ -388,20 +474,25 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static void graphics_process_pending_mouse()
 {
+    const uint64_t cursor_service_began = nanoTime();
     if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending)
     {
         WindowLifetimeGuard lifetime;
         process_mouse_info();
     }
     graphics_gpu_cursor_update();
-    if (cursor_input_ns)
-    {
-        input_timing.record(gpu::InputTiming::CursorService, cursor_input_ns, nanoTime());
-        cursor_input_ns = 0;
-    }
-    // Present the latest cursor position after all input guards have been released.
+    // Include the refresh request in this event's cursor-service interval.
     if (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE))
         flush_mouse_cursor_frame_if_due(sht_img);
+    const uint64_t cursor_service_ended = nanoTime();
+    input_trace.cursor_serviced(cursor_service_began, cursor_service_ended, graphics_gpu_cursor_observation());
+    // This is the sole input owner; the display worker must not consume this SPSC ring.
+    graphics_report_input_trace();
+    if (cursor_input_ns)
+    {
+        input_timing.record(gpu::InputTiming::CursorService, cursor_input_ns, cursor_service_ended);
+        cursor_input_ns = 0;
+    }
 }
 
 static void graphics_input_worker(void *)
@@ -731,6 +822,7 @@ static void graphics_worker(void *argument)
     }
 
     const bool separate_input = graphics_start_input_worker();
+    cadence_desktop_ready = true;
     while (true)
     {
         bool input_batch_full = false;
@@ -801,6 +893,7 @@ static int graphics_start(void *argument)
      * the original built-in XJ380 implementation. */
     keyboard_init();
     mouse_init();
+    keyboard_replay_boot_bytes();
     size_t tid = create_kernel_worker((void *)graphics_worker, argument, "graphics");
     if ((int64_t)tid < 0)
     {
