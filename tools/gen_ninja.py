@@ -60,6 +60,7 @@ LOG_COLORS = {
     "SIZE": "\033[1;34m",
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
+    "VSCODE": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -1627,6 +1628,16 @@ def main() -> None:
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
+    )
+    n.build(
+        "vscode",
+        "python_cmd",
+        all_deps,
+        implicit=["tools/vscode_runtime.py", "tools/vscode_runtime.lock.json", "tools/vscode_graphics_runtime.py",
+                  "tools/vscode_graphics_runtime.lock.json", f"{provider_base}/tools/make_disk_image.py",
+                  "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
+                  "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],
+        variables={"cmd": "vscode", "desc": log_desc("VSCODE", "local image + desktop"), "pool": "console"},
     )
     n.build(
         ["usb.img", "XJ380-USB.img"],

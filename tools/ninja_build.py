@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import importlib.util
 import json
 import os
@@ -518,6 +519,151 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
         command += ["--fat-mib", os.environ["VDISK_FAT_MIB"]]
     run(command)
     reset_dir(vdisk_root, explain_fix=True)
+
+
+def vscode_component_hashes() -> dict[str, str]:
+    components = ("BOOTX64.efi", "kernel.krl", "graphics.sys", "wayland.elf", "linux-gui.elf",
+                  "login.elf", "desktop.elf", "elfrun.elf")
+    return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
+
+
+def vscode_image_metadata_path(image: Path) -> Path:
+    return image.with_name(image.name + ".vscode.json")
+
+
+def build_vscode_disk_image(stage: Path, image: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "vscode_make_disk_image", provider_path("tools/make_disk_image.py"))
+    image_tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(image_tool)
+    image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64,
+                           sudo=env("VDISK_SUDO", ""))
+
+
+def ensure_vscode_image(image: Path) -> None:
+    from tools import vscode_graphics_runtime, vscode_runtime
+
+    if image.is_symlink():
+        raise SystemExit(f"Refusing to use a symlink as the VS Code image: {image}")
+    image = image.resolve()
+    metadata_path = vscode_image_metadata_path(image)
+    package_lock = vscode_runtime.load_lock()
+    graphics_lock = vscode_graphics_runtime.load_lock()
+    lock_identity = {
+        "version": package_lock["version"],
+        "package_sha256": package_lock["sha256"],
+        "graphics_lock_sha256": hashlib.sha256(
+            json.dumps(graphics_lock, sort_keys=True).encode()).hexdigest(),
+    }
+    components = vscode_component_hashes()
+
+    if image.exists():
+        if not image.is_file() or not metadata_path.is_file() or metadata_path.is_symlink():
+            raise SystemExit(f"Existing image is not a managed VS Code test image: {image}")
+        try:
+            metadata = json.loads(metadata_path.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise SystemExit(f"Cannot read VS Code image metadata {metadata_path}: {error}") from error
+        if metadata.get("image_type") != "local-vscode-acceptance":
+            raise SystemExit(f"Existing image is not a managed VS Code test image: {image}")
+        if (metadata.get("schema") != 1 or metadata.get("release_image_inclusion") is not False or
+                metadata.get("locks") != lock_identity):
+            raise SystemExit("The existing VS Code image uses a different package/runtime lock. "
+                             "Choose another VSCODE_IMAGE path to preserve it.")
+        if metadata.get("components") != components:
+            raise SystemExit("The existing VS Code image predates the current XJ380 build. "
+                             "Choose another VSCODE_IMAGE path to preserve it.")
+        print(f"Reusing local VS Code image: {image}")
+        return
+
+    cache = ROOT / "out/vscode/cache"
+    vscode_runtime.verified_archive(cache, package_lock)
+    image.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = image.with_name(image.name + ".package.lock")
+    try:
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise SystemExit(f"Another VS Code image packaging run owns {lock_path}") from error
+    try:
+        os.close(descriptor)
+        descriptor = -1
+        stage_parent = Path(env("VSCODE_STAGE_PARENT", "/tmp"))
+        stage_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="xj380-vscode-stage-", dir=stage_parent) as temporary:
+            stage = Path(temporary) / "root"
+            stage_full_system(stage, include_linux_compat=False, filesystem="ext4")
+            vscode_runtime.stage(stage, cache, package_lock)
+            vscode_graphics_runtime.stage(
+                stage, cache / "runtime", cache / "review", graphics_lock)
+            package_report = vscode_runtime.validate(stage, package_lock)
+            graphics_report = vscode_graphics_runtime.validate(stage, graphics_lock)
+            build_vscode_disk_image(stage, image)
+            metadata = {
+                "schema": 1,
+                "image_type": "local-vscode-acceptance",
+                "release_image_inclusion": False,
+                "locks": lock_identity,
+                "components": components,
+                "package_validation": package_report,
+                "graphics_validation": graphics_report,
+                "network": "disabled",
+            }
+            pending = metadata_path.with_name(metadata_path.name + ".tmp")
+            pending.write_text(json.dumps(metadata, indent=2) + "\n")
+            os.replace(pending, metadata_path)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        lock_path.unlink(missing_ok=True)
+    print(f"Packaged local VS Code image: {image}")
+
+
+def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+    from tools.qemu_acceleration import cpu_arguments
+
+    requested_accel = env("VSCODE_ACCEL", "auto").lower()
+    if requested_accel == "auto":
+        try:
+            descriptor = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+            os.close(descriptor)
+            requested_accel = "kvm"
+        except OSError:
+            requested_accel = "tcg"
+            print("KVM is unavailable; using TCG. Set VSCODE_ACCEL=kvm to require KVM.", flush=True)
+    try:
+        acceleration = cpu_arguments(requested_accel)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot use VSCODE_ACCEL={requested_accel}: {error}") from error
+    if requested_accel == "kvm":
+        print("QEMU acceleration: KVM", flush=True)
+    else:
+        print("QEMU acceleration: TCG", flush=True)
+
+    image_arg = str(image).replace(",", ",,")
+    return [
+        env("VSCODE_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
+        "-m", env("VSCODE_MEMORY_MIB", "6144"), "-smp", env("VSCODE_CPUS", "4"),
+        "-bios", str(ROOT / "OVMF.fd"), "-display", env("VSCODE_DISPLAY", "gtk"),
+        "-boot", "strict=on", "-no-reboot", "-object", "rng-builtin,id=rng0",
+        "-device", "virtio-rng-pci,rng=rng0", "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
+        "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
+        "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
+        "-serial", "file:" + str(serial), "-monitor", "stdio",
+    ]
+
+
+def vscode() -> None:
+    image_value = Path(env("VSCODE_IMAGE", "out/vscode/XJ380-vscode.img"))
+    image = image_value if image_value.is_absolute() else ROOT / image_value
+    if image.is_symlink():
+        raise SystemExit(f"Refusing to use a symlink as the VS Code image: {image}")
+    image = image.resolve()
+    serial = image.with_name(image.stem + "-serial.log")
+    command = vscode_qemu_command(image, serial)
+    ensure_vscode_image(image)
+    print("Starting the local VS Code desktop image with networking disabled.", flush=True)
+    run(command)
 
 
 def portable_usb() -> None:
@@ -1189,6 +1335,7 @@ def main() -> None:
         "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "vscode": vscode,
         "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,
