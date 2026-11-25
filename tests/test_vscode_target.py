@@ -2,7 +2,10 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import ANY, patch
 
@@ -12,6 +15,44 @@ from tools import vscode_runtime
 
 
 class VscodeTargetTests(unittest.TestCase):
+    def assert_script_succeeds(self, source):
+        # Match direct execution: tools/ is importable, but the repository root is not.
+        bootstrap = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import ninja_build\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="xj380-vscode-script-") as directory:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", bootstrap + textwrap.dedent(source),
+                 str(Path(ninja_build.__file__).resolve().parent)],
+                cwd=directory, capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_qemu_command_imports_in_script_mode(self):
+        self.assert_script_succeeds("""
+            from unittest.mock import patch
+            with patch.dict("os.environ", {"VSCODE_ACCEL": "tcg"}):
+                command = ninja_build.vscode_qemu_command(Path("image.img"), Path("serial.log"))
+            assert command[command.index("-nic") + 1] == "none", command
+            assert command[command.index("-cpu") + 1] == "max", command
+        """)
+
+    def test_image_runtime_imports_in_script_mode(self):
+        self.assert_script_succeeds("""
+            # Stop at validation after the runtime imports, without packaging an image.
+            image = Path("image-link.img")
+            image.symlink_to("missing.img")
+            try:
+                ninja_build.ensure_vscode_image(image)
+            except SystemExit as error:
+                assert "Refusing to use a symlink" in str(error), error
+            else:
+                raise AssertionError("expected symlink image rejection")
+        """)
+
     def test_packages_from_cached_inputs_once_and_preserves_existing_image(self):
         with tempfile.TemporaryDirectory(prefix="xj380-vscode-target-") as directory:
             root = Path(directory)

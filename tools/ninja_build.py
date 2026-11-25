@@ -541,7 +541,11 @@ def build_vscode_disk_image(stage: Path, image: Path) -> None:
 
 
 def ensure_vscode_image(image: Path) -> None:
-    from tools import vscode_graphics_runtime, vscode_runtime
+    try:
+        from tools import vscode_graphics_runtime, vscode_runtime
+    except ModuleNotFoundError:
+        import vscode_graphics_runtime
+        import vscode_runtime
 
     if image.is_symlink():
         raise SystemExit(f"Refusing to use a symlink as the VS Code image: {image}")
@@ -619,7 +623,10 @@ def ensure_vscode_image(image: Path) -> None:
 
 
 def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
-    from tools.qemu_acceleration import cpu_arguments
+    try:
+        from tools.qemu_acceleration import cpu_arguments
+    except ModuleNotFoundError:
+        from qemu_acceleration import cpu_arguments
 
     requested_accel = env("VSCODE_ACCEL", "auto").lower()
     if requested_accel == "auto":
