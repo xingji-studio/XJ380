@@ -1635,6 +1635,7 @@ def main() -> None:
         all_deps,
         implicit=["tools/vscode_runtime.py", "tools/vscode_runtime.lock.json", "tools/vscode_graphics_runtime.py",
                   "tools/vscode_graphics_runtime.lock.json", f"{provider_base}/tools/make_disk_image.py",
+                  "resources/vscode-acceptance/libudev.so.1",
                   "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
                   "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],
         variables={"cmd": "vscode", "desc": log_desc("VSCODE", "local image + desktop"), "pool": "console"},
