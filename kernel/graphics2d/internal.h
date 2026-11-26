@@ -26,6 +26,10 @@ struct G2DSurface
     uint32_t       access_state; // Bit 31: CPU writer; bit 30: queued ownership; low 30 bits: CPU readers.
     uint32_t       pending_jobs; // Execution metadata lock only. Queue reservations exclude all CPU leases.
     uint64_t       content_version;
+    // GPU captures and device-authoritative frame destinations have no current
+    // CPU pixels until readback. image_capture additionally makes one immutable.
+    // A lost/evicted device object must never turn their zeroed shadow into an image.
+    uint32_t       image_capture, cpu_valid;
     G2DSurfaceDamageRecord damage_history[kG2DSurfaceDamageHistory];
 };
 

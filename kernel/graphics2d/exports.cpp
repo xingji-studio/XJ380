@@ -1,8 +1,10 @@
 #include <dlinker.h>
 #include <graphics/accel2d.h>
+#include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/accel2d_driver.h>
 #include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_image.h>
 
 EXPORT_SYMBOL(g2d_surface_wrap);
 EXPORT_SYMBOL(g2d_view_init_packed);
@@ -33,6 +35,7 @@ EXPORT_SYMBOL(g2d_cpu_wait_begin);
 EXPORT_SYMBOL(g2d_service);
 EXPORT_SYMBOL(g2d_queue_stats);
 EXPORT_SYMBOL(g2d_submit_frame);
+EXPORT_SYMBOL(g2d_submit_device_frame);
 EXPORT_SYMBOL(g2d_register_driver3);
 EXPORT_SYMBOL(g2d_trim_device_cache);
 EXPORT_SYMBOL(g2d_device_stats);
@@ -40,3 +43,6 @@ EXPORT_SYMBOL(g2d_register_display);
 EXPORT_SYMBOL(g2d_submit_present);
 EXPORT_SYMBOL(g2d_present_surface);
 EXPORT_SYMBOL(g2d_driver_capabilities);
+EXPORT_SYMBOL(g2d_register_image_capture);
+EXPORT_SYMBOL(g2d_capture_image);
+EXPORT_SYMBOL(g2d_readback_image);

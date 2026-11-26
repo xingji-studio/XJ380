@@ -6,6 +6,7 @@
 #include <cstring>
 #include <graphics/accel2d_display.h>
 #include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_external.h>
 #include "internal.h"
 #include <mutex>
 #include <thread>
@@ -1209,6 +1210,87 @@ void test_partial_device_failure_and_quarantine()
     }
 }
 
+struct ExternalProbe
+{
+    FakeDevice *device;
+    G2DFence *previous;
+    unsigned *executed, *released;
+};
+
+G2DStatus execute_external_probe(void *opaque)
+{
+    auto &probe = *static_cast<ExternalProbe *>(opaque);
+    assert(g2d_platform_is_worker() && !lock_depth && !probe.device->active);
+    if (probe.previous) assert(g2d_fence_poll(probe.previous) == G2D_OK);
+    // The same executor excludes driver removal for the entire render call.
+    assert(g2d_unregister_driver(probe.device) == G2D_BUSY);
+    ++*probe.executed;
+    return G2D_OK;
+}
+
+void release_external_probe(void *opaque)
+{
+    auto *probe = static_cast<ExternalProbe *>(opaque);
+    assert(!lock_depth);
+    ++*probe->released;
+    free(probe);
+}
+
+void test_external_render_fifo_and_ownership()
+{
+    FakeDevice device;
+    device.install();
+    G2DSurface *target = surface();
+    G2DCommand command = fill(target, {21, 43, 65, 255});
+    G2DFence *previous = submit(&command);
+    g2d_service();
+    assert(device.active && g2d_fence_poll(previous) == G2D_PENDING);
+    unsigned executed = 0, released = 0;
+    auto prepare = [&]()
+    {
+        auto *probe = static_cast<ExternalProbe *>(malloc(sizeof(ExternalProbe)));
+        assert(probe);
+        *probe = {&device, previous, &executed, &released};
+        return probe;
+    };
+    G2DFence *render = nullptr;
+    assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+    g2d_fence_release(render); // The worker now exclusively owns callback storage.
+    for (unsigned step = 0; step < 12; ++step) g2d_service();
+    assert(executed == 1 && released == 1 && g2d_fence_poll(previous) == G2D_OK);
+
+    assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+    assert(g2d_fence_cancel(render) == G2D_OK);
+    pump(render, G2D_CANCELLED);
+    assert(executed == 1 && released == 1); // Caller still retains completion storage.
+    g2d_fence_release(render);
+    assert(released == 2);
+
+    ExternalProbe *rejected = prepare();
+    fail_after = 0;
+    assert(g2d_submit_external(execute_external_probe, rejected, release_external_probe, &render) == G2D_NO_MEMORY);
+    fail_after = -1;
+    assert(!render && released == 2); // A rejected submit never consumes the context.
+    release_external_probe(rejected);
+    for (unsigned index = 0; index < G2D_MAX_QUEUED_BATCHES; ++index)
+    {
+        assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+        g2d_fence_release(render);
+    }
+    rejected = prepare();
+    assert(g2d_submit_external(execute_external_probe, rejected, release_external_probe, &render) == G2D_BUSY);
+    release_external_probe(rejected);
+    for (unsigned index = 0; index < G2D_MAX_QUEUED_BATCHES; ++index) g2d_service();
+    assert(executed == 1 + G2D_MAX_QUEUED_BATCHES && released == 4 + G2D_MAX_QUEUED_BATCHES);
+    g2d_fence_release(previous);
+    G2DFence *following = submit(&command);
+    pump(following);
+    assert(info(following).device_commands == 1);
+    g2d_fence_release(following);
+    g2d_surface_release(target);
+    device.remove();
+}
+
 void test_cancel_inflight_and_driver_lifetime()
 {
     FakeDevice device;
@@ -1402,6 +1484,7 @@ int main()
     test_unsupported_and_preaccept_failures();
     test_partial_device_failure_and_quarantine();
     test_cancel_inflight_and_driver_lifetime();
+    test_external_render_fifo_and_ownership();
     test_cancel_timedout_work();
     test_device_blend_and_clipping_matrix();
     test_recovery_preserves_completed_device_prefix();
@@ -1425,4 +1508,5 @@ int main()
     assert(live_allocations == 0);
     std::puts(
         "2D queue: ownership, dependencies, mixed dispatch, timeout, quarantine, cancellation and concurrency passed");
+    return 0;
 }

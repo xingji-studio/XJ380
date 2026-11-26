@@ -70,11 +70,13 @@ G2DStatus g2d_surface_create(const G2DSurfaceDesc *desc, G2DSurface **surface)
         return G2D_NO_MEMORY;
     }
     memset(pixels, 0, (__SIZE_TYPE__)allocation);
+    *result                 = {};
     result->view            = {*desc, pixels, allocation, G2D_ACCESS_READ_WRITE};
     result->references      = 1;
     result->access_state    = 0;
     result->pending_jobs    = 0;
     result->content_version = 1;
+    result->cpu_valid       = 1;
     *surface                = result;
     return G2D_OK;
 }
@@ -97,6 +99,8 @@ G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map
 {
     // Callers initialize maps to zero and retain their own surface reference during acquisition.
     if (!surface || !map || map->surface || !access || (access & ~G2D_ACCESS_READ_WRITE)) return G2D_INVALID;
+    if ((surface->view.access & access) != access) return G2D_UNSUPPORTED;
+    if (!__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE)) return G2D_BUSY;
     uint32_t state = __atomic_load_n(&surface->access_state, __ATOMIC_ACQUIRE);
     uint32_t desired;
     if (access & G2D_ACCESS_WRITE)
@@ -112,6 +116,16 @@ G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map
     if (!__atomic_compare_exchange_n(&surface->access_state, &state, desired, false, __ATOMIC_ACQUIRE,
                                      __ATOMIC_RELAXED))
         return G2D_BUSY;
+    // Validity must be checked after acquiring the lease as well: a queued
+    // GPU-only writer can retire between the first check and this CAS.
+    if (!__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE))
+    {
+        if (access & G2D_ACCESS_WRITE)
+            __atomic_store_n(&surface->access_state, 0U, __ATOMIC_RELEASE);
+        else
+            __atomic_sub_fetch(&surface->access_state, 1U, __ATOMIC_RELEASE);
+        return G2D_BUSY;
+    }
     g2d_surface_retain(surface);
     map->view            = surface->view;
     map->view.access     = access;
