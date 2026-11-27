@@ -526,6 +526,14 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
 //     draw_circle(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 5, y + 22, radius, false, {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF), (uint8_t)((color) & 0xFF)});
 // }
 
+static bool record_text_overlay(SHEET *sheet, int x, int y, int width, int height, SHEET_BUFFER *pixels)
+{
+    G2DSurfaceView source{};
+    if (g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) != G2D_OK) return false;
+    return window_paint_image(sheet, x, y, source, {0, 0, uint32_t(width), uint32_t(height)},
+                              G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER);
+}
+
 static int xapi_draw_text_request(XTextRequest *request, const char *text, XTextMetrics *metrics,
                                    const TTFFontFace *face = nullptr)
 {
@@ -537,7 +545,8 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
         return -EBADF;
     }
     WindowLifetimeGuard lifetime(!paint_call.state);
-    WINDOW_HANDLE *handle = xapi_get_window_handle(request->handle);
+    WINDOW_HANDLE *handle = paint_call.state ? window_paint_resolve_deferred(request->handle)
+                                           : xapi_get_window_handle(request->handle);
     tcb_t task = get_current_task();
     tcb_t owner = handle ? handle->WindowNodePtr->w_task : NULL;
     if (!handle || !task || !owner || task->parent_group != owner->parent_group)
@@ -578,8 +587,13 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
     request->clip_y = (int32_t)top + base_y;
     request->clip_width = (int32_t)(right - left);
     request->clip_height = (int32_t)(bottom - top);
-    bool success = face ? ttf_text_draw(sheet, request, text, metrics, face)
-                        : ttf_text_draw(sheet, request, text, metrics);
+    bool success = handle->is_paint_surface && (g2d_driver_capabilities() & G2D_CAP_COMPOSITE) &&
+                   ttf_text_draw(sheet, request, text, metrics, face, record_text_overlay);
+    if (!success)
+    {
+        if (!window_paint_flush(handle)) return -EIO;
+        success = ttf_text_draw(sheet, request, text, metrics, face);
+    }
     if (success && metrics->ink_right > metrics->ink_left && metrics->ink_bottom > metrics->ink_top)
     {
         int64_t x1 = anchor_x + metrics->ink_left, y1 = anchor_y + metrics->ink_top;

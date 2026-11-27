@@ -10,6 +10,7 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "../font/ttf/stb_ttf.h"
 #undef STB_TRUETYPE_IMPLEMENTATION
+#include <graphics/accel2d.h>
 #include <ttf.h>
 
 stbtt_fontinfo font = {}, font_c = {};
@@ -26,9 +27,8 @@ int ttf_font_acquire(uint32_t role, TTFFontFace *face)
 void ttf_font_release(TTFFontFace *) {}
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER fg, SHEET_BUFFER bg, uint8_t coverage)
 {
-    unsigned alpha = (unsigned(fg.a) * coverage + 127) / 255;
-    bg.a = alpha + (unsigned(bg.a) * (255 - alpha) + 127) / 255;
-    return bg;
+    const auto result = g2d_blend_coverage({fg.r, fg.g, fg.b, fg.a}, {bg.r, bg.g, bg.b, bg.a}, coverage);
+    return {result.r, result.g, result.b, result.a};
 }
 int chartorune(Rune *out, const char *text)
 {
@@ -51,6 +51,80 @@ struct Canvas
     SHEET sheet;
     Canvas() : pixels(1024 * 512), sheet{pixels.data(), 1024, 512} {}
 };
+
+static unsigned recorded_overlays;
+static bool reject_overlay;
+
+static bool composite_overlay(SHEET *sheet, int x, int y, int width, int height, SHEET_BUFFER *pixels)
+{
+    ++recorded_overlays;
+    assert(x >= 0 && width > 0 && x + width <= int(sheet->width));
+    assert(y >= 0 && height > 0 && y + height <= int(sheet->height));
+    if (reject_overlay) return false;
+    G2DSurfaceView source{}, destination{};
+    assert(g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+    assert(g2d_view_init_packed(&destination, sheet->buffer, sheet->width, sheet->height,
+                               G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    G2DRect area{0, 0, uint32_t(width), uint32_t(height)};
+    return g2d_composite(&destination, x, y, &source, &area, G2D_BLEND_SOURCE_OVER) == G2D_OK;
+}
+
+static void verify_text_compositing()
+{
+    Canvas background, direct, deferred;
+    for (size_t i = 0; i < background.pixels.size(); ++i)
+    {
+        background.pixels[i] = {uint8_t(i * 37), uint8_t(i / 33), uint8_t(i * 9 + 1), uint8_t(i / 13)};
+    }
+    const size_t bytes = background.pixels.size() * sizeof(SHEET_BUFFER);
+    auto reset = [&] {
+        std::memcpy(direct.sheet.buffer, background.sheet.buffer, bytes);
+        std::memcpy(deferred.sheet.buffer, background.sheet.buffer, bytes);
+        recorded_overlays = 0;
+    };
+    XTextRequest request{};
+    request.style = {XTEXT_FONT_UI, 23, XTEXT_SIZE_EM_PIXELS, XTEXT_ANCHOR_BASELINE, XTEXT_REFERENCE_AUTO, 0};
+    request.clip_x = 2;
+    request.clip_y = 3;
+    request.clip_width = 37;
+    request.clip_height = 26;
+
+    for (bool clipped : {false, true})
+    {
+        request.x = clipped ? -3 : 28;
+        request.y = clipped ? 13 : 52;
+        request.flags = XTEXT_INK_LEFT | (clipped ? XTEXT_CLIP : 0U);
+        for (uint32_t color : {0x00ef932aU, 0x01ef932aU, 0x7bef932aU, 0xffef932aU})
+        {
+            reset();
+            request.color = color;
+            XTextMetrics expected{}, actual{};
+            assert(ttf_text_draw(&direct.sheet, &request, "H\tA\nM", &expected));
+            assert(ttf_text_draw(&deferred.sheet, &request, "H\tA\nM", &actual, nullptr, composite_overlay));
+            assert(!std::memcmp(&expected, &actual, sizeof(expected)));
+            assert(!std::memcmp(direct.sheet.buffer, deferred.sheet.buffer, bytes));
+            assert(recorded_overlays == ((color >> 24) ? 1U : 0U));
+            if (color >> 24) assert(std::memcmp(background.sheet.buffer, deferred.sheet.buffer, bytes));
+        }
+    }
+    request.color = 0x7bef932aU;
+    request.flags = 0;
+    request.x = request.y = 50;
+    reset();
+    // Carriage return overlays the same glyph at the same position. Drawing
+    // twice must round against the real destination twice.
+    assert(!ttf_text_draw(&deferred.sheet, &request, "H\rH", nullptr, nullptr, composite_overlay));
+    assert(recorded_overlays == 0 && !std::memcmp(background.sheet.buffer, deferred.sheet.buffer, bytes));
+    assert(ttf_text_draw(&direct.sheet, &request, "H\rH", nullptr));
+    assert(ttf_text_draw(&deferred.sheet, &request, "H", nullptr, nullptr, composite_overlay));
+    assert(std::memcmp(direct.sheet.buffer, deferred.sheet.buffer, bytes));
+
+    reset();
+    reject_overlay = true;
+    assert(!ttf_text_draw(&deferred.sheet, &request, "H", nullptr, nullptr, composite_overlay));
+    reject_overlay = false;
+    assert(recorded_overlays == 1 && !std::memcmp(background.sheet.buffer, deferred.sheet.buffer, bytes));
+}
 
 static XTextMetrics measure(const XTextStyle &style, const char *text)
 {
@@ -86,6 +160,7 @@ int main(int argc, char **argv)
         assert(stbtt_InitFont(&font, data.data(), stbtt_GetFontOffsetForIndex(data.data(), 0)));
         font_c = font;
         font_light = font_bold = font;
+        verify_text_compositing();
         for (unsigned unit : {XTEXT_SIZE_NATIVE, XTEXT_SIZE_EM_PIXELS}) {
             for (unsigned role : {XTEXT_FONT_UI, XTEXT_FONT_MONO, XTEXT_FONT_LIGHT, XTEXT_FONT_BOLD}) {
                 for (unsigned size : {8U, 9U, 10U, 11U, 12U, 14U, 16U, 20U, 24U, 32U, 36U, 40U}) {
@@ -178,5 +253,6 @@ int main(int argc, char **argv)
     }
     XTextStyle bad = {0, 0, 0, 0, 0, 0}; XTextMetrics result;
     assert(!ttf_text_metrics(&bad, "bad", &result));
-    std::printf("TEXT_LAYOUT PASS %u real-font configurations; anchors, coverage, clip, advances, long UTF8\n", cases);
+    std::printf("TEXT_LAYOUT PASS %u real-font configurations; anchors, RGBA composite, clip, advances, long UTF8\n",
+                cases);
 }

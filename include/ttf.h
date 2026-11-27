@@ -13,6 +13,11 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics);
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
                    const TTFFontFace *face);
+// Receives a clipped, straight-alpha source for a source-over operation.
+// The pixels are borrowed for this call. A rejected overlay leaves the sheet untouched.
+using TTFTextComposite = bool (*)(SHEET *, int x, int y, int width, int height, SHEET_BUFFER *pixels);
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
+                   const TTFFontFace *face, TTFTextComposite composite);
 bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics);
 int text_measure_advance(const char *text, int size, bool mono = false);
 int text_prefix_advance(const char *text, size_t bytes, int size, bool mono = false);
