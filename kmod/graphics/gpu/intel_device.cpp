@@ -202,6 +202,7 @@ G2DStatus HaswellGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     acquired_ = power_ = true;
     running_ = fault_          = false;
     firmware_output_preserved_ = false;
+    firmware_output_restored_  = false;
     firmware_frame_saved_      = false;
     firmware_table_            = static_cast<volatile uint32_t *>(table);
     firmware_table_bytes_      = ggms * 1024 * 1024;
@@ -251,6 +252,9 @@ G2DStatus HaswellGpu::create(const G2DSurfaceDesc &desc, IntelSurface **surface)
         free(p);
         return result;
     }
+    // DMA allocation zeroes through the CPU mapping. Publish those cache
+    // lines before any GPU write, even when a full overwrite needs no upload.
+    synchronize(p->allocation->memory.data, p->allocation->memory.bytes);
     p->desc   = desc;
     p->linear = {p->allocation->address, p->allocation->memory.bytes, desc.width, desc.height, pitch, desc.format};
     p->next   = surfaces_;
@@ -461,8 +465,8 @@ G2DStatus HaswellGpu::stop()
         result = display_.restore_firmware();
         if (result != G2D_OK) return result; // Display DMA still owns the scanout pages.
     }
-    firmware_output_preserved_ = !display_.configured() ||
-                                 (display_frame_saved && display_.validate() == G2D_OK);
+    const bool firmware_restored = !display_.configured() || display_.validate() == G2D_OK;
+    firmware_output_preserved_   = display_frame_saved && firmware_restored;
     result   = arena_.close_after_stop();
     if (result != G2D_OK) return result;
     display_.close_after_stop();
@@ -487,6 +491,7 @@ G2DStatus HaswellGpu::stop()
     gpu_pci_write32(&pci_, 4, pci_command_);
     acquired_ = fault_ = false;
     pending_           = {};
+    firmware_output_restored_ = firmware_restored;
     return G2D_OK;
 }
 

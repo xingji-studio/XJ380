@@ -38,6 +38,7 @@
     "kernel/graphics2d/execution.cpp",
     "kernel/graphics2d/platform.cpp",
     "kernel/graphics2d/exports.cpp",
+    "kernel/graphics2d/retained_image.cpp",
     "kernel/graphics2d/hardware.cpp",
     "kernel/audio/audio.cpp",
     "kernel/wsod/wsod.cpp"
@@ -75,6 +76,7 @@
     "kmod/graphics/gpu/svga_fifo.cpp",
     "kmod/graphics/gpu/vmware_svga.cpp",
     "kmod/graphics/gpu/svga_command.cpp",
+    "kmod/graphics/gpu/svga_io.cpp",
     "kmod/graphics/gpu/svga_memory.cpp",
     "kmod/graphics/gpu/svga_guest.cpp",
     "kmod/graphics/gpu/svga_dx_pixel.cpp",

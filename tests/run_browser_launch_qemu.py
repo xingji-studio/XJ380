@@ -120,14 +120,15 @@ if(TRACE_EVENT_REQUESTS){const request=new XMLHttpRequest();request.open("GET",u
 
 
 class StockVM:
-    def __init__(self, work):
+    def __init__(self, work, runtime_dir=None):
         self.work = work
+        self.runtime = work if runtime_dir is None else runtime_dir
         self.process = None
         self.timeline = []
         self.pointer = None
 
     def serial(self):
-        path = self.work / "serial.log"
+        path = self.runtime / "serial.log"
         return path.read_text(errors="replace") if path.exists() else ""
 
     def monitor(self, command):
@@ -135,7 +136,7 @@ class StockVM:
         self.timeline.append(entry)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(8)
-            connection.connect(str(self.work / "hmp.sock"))
+            connection.connect(str(self.runtime / "hmp.sock"))
             for outgoing in (None, command):
                 if outgoing is not None:
                     connection.sendall(outgoing.encode() + b"\n")
@@ -212,10 +213,11 @@ class StockVM:
         time.sleep(.18)
 
     def text(self, value, inter_key_pause=0, snapshots=None):
-        mapping = {":": "shift-semicolon", "/": "slash", ".": "dot", "?": "shift-slash", "=": "equal",
+        mapping = {":": "shift-semicolon", "/": "slash", ".": "dot", ",": "comma", "?": "shift-slash", "=": "equal",
                    "-": "minus", "_": "shift-minus", " ": "spc"}
         for index, character in enumerate(value):
-            self.key(mapping.get(character, character))
+            self.key("shift-" + character.lower() if character.isascii() and character.isupper()
+                     else mapping.get(character, character))
             if snapshots:
                 self.screenshot(snapshots + "-" + str(index) + "-" + character)
             if inter_key_pause:

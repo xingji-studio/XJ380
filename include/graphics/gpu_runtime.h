@@ -2,6 +2,7 @@
 
 #include <efi/fbc.h>
 #include <graphics/frame_timing.h>
+#include <graphics/accel2d.h>
 #include <graphics/cursor_observation.h>
 #include <stdint.h>
 
@@ -11,6 +12,13 @@ struct GraphicsGpuPresentStats
 {
     uint64_t full_copies, partial_copies, copied_bytes, copy_time_ns;
     uint64_t queued_presents, copy_failures, map_failures, present_failures, damage_fallbacks;
+};
+
+enum class GraphicsGpuComposedSceneState : uint8_t
+{
+    Unavailable,
+    Ready,
+    Busy
 };
 
 // Only the permanent product graphics worker owns the managed compositor and
@@ -34,3 +42,20 @@ void graphics_gpu_frame_started(uint64_t now);
 // The display service logs completion after the corresponding present retires.
 void graphics_gpu_frame_ready(const gpu::FrameTime &frame);
 bool graphics_gpu_present_stats(GraphicsGpuPresentStats *stats);
+bool     graphics_gpu_can_present_composed();
+// Worker-only: distinguish a missing/lost scene from a retained scene whose
+// present fence still owns the pixels and must retire before local updates.
+GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state();
+// Worker-only native canvas byte order, or zero while direct output is unavailable.
+uint32_t graphics_gpu_composed_format();
+// Keep the completed canvas across BUSY or PENDING. The latter owns a queued
+// overlay merge; neither status publishes new screen pixels to the caller.
+G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *damage = nullptr);
+// Retain the current GPU-authoritative desktop scene for damage-scoped drawing.
+G2DSurface *graphics_gpu_retain_composed_scene();
+// Abandon a scene after a partial device frame fails; the next visible frame
+// must be rebuilt completely from independent sheet storage.
+void graphics_gpu_invalidate_composed_scene();
+// Hiding the debug overlay can reveal a retained GPU scene directly. A true
+// result queues that worker-owned restoration without copying stale CPU pages.
+bool graphics_gpu_restore_composed_scene();

@@ -1,6 +1,5 @@
 #include "intel_skylake_backend.h"
 #include <graphics/cadence_policy.h>
-#include <graphics/perf.h>
 
 extern void      write_serial_fmt(const char *, ...);
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -293,7 +292,7 @@ G2DStatus SkylakeBackend::submit_group()
     // tickets distinguish each physical submission, including a repeated engine
     // after a BCS/RCS transition. Never report an intermediate fence to the core.
     group_ticket_     = {~uint64_t(85), ++group_sequence_};
-    const bool trace  = group.render && graphics_perf_enabled() && !(trace_count_++ & 7U);
+    const bool trace  = group.render && sample_render_batch();
     const auto began  = trace ? gpu_now_ns() : 0;
     const auto result = group.render ? device_.submit_render(group.words, group.count, group_ticket_)
                                      : device_.submit(group.words, group.count, group_ticket_);
@@ -440,7 +439,7 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
     if (!device_.healthy()) return G2D_DEVICE_LOST;
     if (pending_.sequence) return G2D_BUSY;
     if (!operations || !count || count > G2D_MAX_COMMANDS) return G2D_INVALID;
-    const bool     trace = !prepared && graphics_perf_enabled() && !(trace_count_++ & 7U);
+    const bool     trace = !prepared && sample_render_batch();
     const uint64_t began = trace ? gpu_now_ns() : 0;
     uint32_t       width[2]{}, height[2]{}, dispatches = 0;
     uint64_t       pixels = 0;

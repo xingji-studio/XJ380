@@ -22,7 +22,9 @@ class SerialOverlayTests(unittest.TestCase):
     def test_rendering_is_preemptible_and_concurrent_damage_survives(self):
         source = (ROOT / "special/serial_overlay.cpp").read_text()
         production = source[source.index("namespace\n{"):]
-        rectangle = function((ROOT / "include/serial_overlay.h").read_text(), "struct SerialOverlayRect") + ";\n"
+        header = (ROOT / "include/serial_overlay.h").read_text()
+        types = ";\n".join(function(header, signature) for signature in
+                          ("struct SerialOverlayRect", "struct SerialOverlayFrame")) + ";\n"
         wrapper = function((ROOT / "kmod/graphics/graphics.cpp").read_text(),
                            "void serial_show_screen_overlay_now()")
         harness = r'''
@@ -114,10 +116,18 @@ struct FrameBufferConfig
 };
 using std::strlen;
 #define memcpy checked_memcpy
-''' + rectangle + production + r'''
+''' + types + production + r'''
 #undef memcpy
 static bool backing_ready = true;
 static unsigned backing_restores, composite_restores, composite_flushes;
+static bool retained_gpu_scene;
+static unsigned gpu_restores;
+static bool graphics_gpu_restore_composed_scene()
+{
+    if (!retained_gpu_scene) return false;
+    ++gpu_restores;
+    return true;
+}
 static std::array<uint8_t, 640 * 480 * 4> background{};
 static SerialOverlayRect restored_bounds;
 static void *sht_img = reinterpret_cast<void *>(1);
@@ -168,6 +178,9 @@ int main()
     irq_enabled = false;
     scheduling_ready = false;
     serial_overlay_init(framebuffer);
+    SerialOverlayRect presented{};
+    assert(!serial_overlay_present_bounds(&presented));
+    assert(!serial_overlay_present_bounds(nullptr));
     if (!overlay_enabled())
     {
         assert(!serial_overlay_request_toggle());
@@ -200,11 +213,17 @@ int main()
     preemption_depth = 0;
     serial_show_screen_overlay_now();
     assert(pixel_writes > 60000 && g_rendered_generation == g_generation && !g_rendering);
+    assert(serial_overlay_present_bounds(&presented));
+    OverlayBounds painted{};
+    assert(overlay_bounds(&painted));
+    assert(presented.x1 == painted.x1 && presented.y1 == painted.y1 &&
+           presented.x2 == painted.x2 && presented.y2 == painted.y2);
     size_t clean = pixel_writes;
     serial_show_screen_overlay_now();
     assert(pixel_writes == clean);
 
     modal = true;
+    assert(!serial_overlay_present_bounds(&presented));
     serial_output_observer("permission waits\n");
     serial_show_screen_overlay_now();
     assert(pixel_writes == clean && g_rendered_generation != g_generation);
@@ -294,6 +313,7 @@ int main()
     modal = false;
     serial_show_screen_overlay_now();
     assert(!g_visible && !g_toggle_pending && backing_restores == 1 && pixel_writes == clean);
+    assert(!serial_overlay_present_bounds(&presented));
     check_restored(); // Hiding needs no mouse movement or application redraw to erase the overlay.
 
     irq_enabled = false; fmt_held = true;
@@ -359,6 +379,45 @@ int main()
     serial_show_screen_overlay_now();
     assert(!g_visible && !g_toggle_pending && backing_restores == 3);
     check_restored();
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(g_visible);
+    retained_gpu_scene = true;
+    clean = pixel_writes;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(!g_visible && gpu_restores == 1 && backing_restores == 3 &&
+           composite_restores == 1 && pixel_writes == clean);
+
+    // Redirected output borrows a bounded rectangular panel. Its geometry
+    // remains in display coordinates, with its own pitch and pixel order.
+    FrameBufferConfig small{{}, 80, 64, 72, PixelFormat::kBGRR};
+    assert(serial_overlay_set_buffered_target(&small));
+    SerialOverlayFrame panel{};
+    assert(!serial_overlay_present_frame(&panel));
+    video = background;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(serial_overlay_present_frame(&panel));
+    assert(panel.bounds.x1 == 12 && panel.bounds.y1 == 20 && panel.bounds.x2 == 56 && panel.bounds.y2 == 64);
+    assert(panel.stride_bytes >= 44 * 4 && video == background && pixel_writes == clean);
+    const auto *inside = panel.pixels + panel.stride_bytes + 4;
+    assert(inside[0] == 0x22 && inside[1] == 0x18 && inside[2] == 0x12);
+    const auto revision = serial_overlay_present_generation();
+    serial_overlay_redraw_part(15, 25, 25, 32);
+    serial_show_screen_overlay_now();
+    assert(serial_overlay_present_generation() == revision); // Scene damage cannot erase the private panel.
+    modal = true;
+    assert(!serial_overlay_present_frame(&panel));
+    modal = false;
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(!serial_overlay_present_frame(&panel) && video == background);
+    assert(gpu_restores == 1 && backing_restores == 3);
+    assert(serial_overlay_set_target(&framebuffer));
+    assert(serial_overlay_request_toggle());
+    serial_show_screen_overlay_now();
+    assert(!serial_overlay_present_frame(&panel) && pixel_writes > clean);
     std::puts("Overlay visibility, retained logs, restoration, IRQ scopes and concurrent damage PASS");
 }
 '''

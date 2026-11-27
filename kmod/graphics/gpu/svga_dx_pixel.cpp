@@ -207,6 +207,7 @@ G2DStatus SvgaDxPixel::reset()
     if (status == G2D_OK) constants_ = nullptr;
     if (status == G2D_OK) status = guest_->release(dummy_);
     if (status == G2D_OK) dummy_ = nullptr;
+    if (status == G2D_OK) guest_ = nullptr;
     return status;
 }
 } // namespace gpu

@@ -26,8 +26,12 @@ class GpuPresentDamageTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         pieces = [function(source, signature) for signature in (
-            "void log_frame_complete(", "void report_frame_timing(", "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(", "G2DStatus present_firmware(", "G2DStatus present_accelerated(",
+            "void log_frame_complete(", "void report_frame_timing(", "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(", "G2DStatus present_accelerated(",
             "bool graphics_gpu_prefer_cpu_compose(", "bool graphics_gpu_prefer_copy_groups(",
+            "G2DStatus ensure_composed_surface(", "G2DStatus copy_composed_patch(",
+            "G2DStatus upload_display_patch(", "G2DStatus submit_resident_overlay(",
+            "G2DStatus queue_composed_overlay_present(", "G2DStatus present_composed_overlay(",
+            "void graphics_gpu_invalidate_composed_scene(",
             "bool graphics_gpu_present_stats(", "void graphics_gpu_service(")]
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-present-damage-") as directory:
             work = Path(directory)
@@ -43,7 +47,8 @@ class GpuPresentDamageTests(unittest.TestCase):
                 "-o", str(binary),
             ], check=True, timeout=60)
             subprocess.run([str(binary)], check=True, timeout=30, env={
-                **os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+                **os.environ, "ASAN_OPTIONS": os.environ.get(
+                    "XJ380_ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1"), "UBSAN_OPTIONS": "halt_on_error=1"})
 
 
 if __name__ == "__main__":

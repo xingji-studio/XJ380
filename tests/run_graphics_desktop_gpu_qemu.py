@@ -23,10 +23,12 @@ from x11_window_capture import capture_pid
 
 
 class DesktopVM(RenderVM):
-    def __init__(self, folder, image, module, *, device='virgl', memory_mib=1024, gpu_interface='vga'):
+    def __init__(self, folder, image, module, *, device='virgl', memory_mib=1024, gpu_interface='vga',
+                 accel='tcg', gl_profile='on', runtime_dir=None):
         self.native_gl = device == 'virgl'
         super().__init__(folder, image, module, native_gl=self.native_gl, native_2d=not self.native_gl,
-                         memory_mib=memory_mib, gpu_interface=gpu_interface)
+                         memory_mib=memory_mib, gpu_interface=gpu_interface, accel=accel, gl_profile=gl_profile,
+                         runtime_dir=runtime_dir)
 
     def move_to(self, x, y):
         if self.observer is None:

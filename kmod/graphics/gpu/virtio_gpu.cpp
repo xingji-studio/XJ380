@@ -1,4 +1,5 @@
 #include "virtio_gpu.h"
+#include "display_patch.h"
 extern void write_serial_fmt(const char *, ...);
 
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -143,11 +144,36 @@ G2DStatus VirtioGpu::start(const GpuPciDevice &pci, bool enable_3d)
     if (!stopped_ || resources_ || capset_) return G2D_BUSY;
     G2DStatus status = transport_.initialize(pci, 0, enable_3d ? 1 : 0);
     if (status != G2D_OK) return status;
+    return finish_start();
+}
+
+G2DStatus VirtioGpu::restart(bool enable_3d)
+{
+    if (!stopped_ || capset_ || pending_token_) return G2D_BUSY;
+    if (!transport_.reset_complete()) return G2D_DEVICE_LOST;
+    for (auto *resource = resources_; resource; resource = resource->next)
+        if (resource->exposed) return G2D_BUSY;
+    // Failed creates can leave unpublished orphans after an ambiguous reset.
+    // Reclaim only now, after acknowledgement and outside any release callback.
+    while (resources_)
+    {
+        auto *orphan = resources_;
+        resources_   = orphan->next;
+        gpu_dma_release(&orphan->backing);
+        free(orphan);
+    }
+    const G2DStatus status = transport_.restart(0, enable_3d ? 1 : 0);
+    if (status != G2D_OK) return status;
+    return finish_start();
+}
+
+G2DStatus VirtioGpu::finish_start()
+{
     stopped_ = false;
     healthy_ = true;
     Header      request{0x100, 0, 0, 0, 0};
     DisplayInfo info{};
-    status = rpc(&request, sizeof(request), 0x1101, &info, sizeof(info));
+    G2DStatus   status = rpc(&request, sizeof(request), 0x1101, &info, sizeof(info));
     if (status != G2D_OK) return status;
     status = transport_.config32(8, &scanouts_);
     if (status != G2D_OK || !scanouts_ || scanouts_ > 16)
@@ -316,7 +342,8 @@ G2DStatus VirtioGpu::create(const G2DSurfaceDesc &desc, bool three_dimensional, 
         release(entry);
         return status;
     }
-    *resource = entry;
+    entry->exposed = true;
+    *resource      = entry;
     return G2D_OK;
 }
 
@@ -387,19 +414,25 @@ G2DStatus VirtioGpu::transfer(VirtioResource *resource, const G2DRect &rect, boo
     return command(&transfer, sizeof(transfer));
 }
 
-G2DStatus VirtioGpu::upload(VirtioResource *resource, const G2DSurfaceView &host)
+G2DStatus VirtioGpu::upload(VirtioResource *resource, const G2DSurfaceView &host, const DisplayPatch *patch)
 {
     if (!healthy_ || stopped_ || pending_token_) return G2D_DEVICE_LOST;
     if (!resource || !host.pixels || !(host.access & G2D_ACCESS_READ) || host.desc.width != resource->desc.width ||
         host.desc.height != resource->desc.height || host.desc.format != resource->desc.format ||
         host.desc.stride_bytes < uint64_t(host.desc.width) * 4 ||
         host.desc.stride_bytes > uint64_t(-1) / host.desc.height ||
-        host.bytes < host.desc.stride_bytes * (host.desc.height - 1) + uint64_t(host.desc.width) * 4)
+        host.bytes < host.desc.stride_bytes * (host.desc.height - 1) + uint64_t(host.desc.width) * 4 ||
+        (patch && !patch->fits(host.desc)))
         return G2D_INVALID;
+    auto *backing = static_cast<uint8_t *>(resource->backing.data);
+    const uint64_t stride = uint64_t(host.desc.width) * 4;
     for (uint32_t y = 0; y < host.desc.height; ++y)
-        memcpy(static_cast<uint8_t *>(resource->backing.data) + uint64_t(y) * host.desc.width * 4,
-               static_cast<const uint8_t *>(host.pixels) + uint64_t(y) * host.desc.stride_bytes,
-               (__SIZE_TYPE__)host.desc.width * 4);
+        memcpy(backing + y * stride, static_cast<const uint8_t *>(host.pixels) + uint64_t(y) * host.desc.stride_bytes,
+               stride);
+    if (patch)
+        for (uint32_t y = uint32_t(patch->y); y < uint32_t(patch->y) + patch->source.desc.height; ++y)
+            memcpy(backing + y * stride + uint64_t(patch->x) * 4, patch->row(y),
+                   uint64_t(patch->source.desc.width) * 4);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     return transfer(resource, {0, 0, host.desc.width, host.desc.height}, true);
 }
@@ -507,14 +540,19 @@ G2DStatus VirtioGpu::stop()
     healthy_         = false;
     G2DStatus status = transport_.stop();
     if (status != G2D_OK) return status;
-    stopped_       = true;
-    context_       = 0;
-    contexts_      = 0;
-    pending_token_ = 0;
+    stopped_        = true;
+    context_        = 0;
+    contexts_       = 0;
+    pending_token_  = 0;
+    pending_fence_  = 0;
+    pending_ticket_ = {};
     free(capset_);
     capset_       = nullptr;
     capset_bytes_ = 0;
-    // Surface handles belong to the core cache. Reset makes their backing safe; release retires them.
+    // CPU wrapper handles survive reset for release by their core/cache owner.
+    // Do not reclaim even unpublished orphans here: stop may be nested inside
+    // release(resource). Restart can reap those only after release has returned.
     return G2D_OK;
 }
+
 } // namespace gpu

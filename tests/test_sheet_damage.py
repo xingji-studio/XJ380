@@ -5,8 +5,18 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from test_window_paint import function
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_gpu_registry(work):
+    source = (ROOT / "graphics/window_gpu.cpp").read_text()
+    registry = source[source.index("namespace {"):source.index("int image_error(")] + "}\n"
+    names = ("bool window_gpu_snapshot_locked(", "const WindowGpuLayer *window_gpu_layer_locked(",
+             "GfxRetainedImage *window_gpu_detach_locked(", "void window_gpu_release_layer(",
+             "void window_gpu_resize_locked(", "bool window_gpu_publish_paint_locked(")
+    (work / "window_gpu_registry.inc").write_text(registry + "\n\n".join(function(source, name) for name in names))
 
 
 class SheetDamageTests(unittest.TestCase):
@@ -21,6 +31,7 @@ class SheetDamageTests(unittest.TestCase):
                  source[source.index("static bool clip_refresh_region("):source.index("uint32_t get_hor()")]]
         with tempfile.TemporaryDirectory(prefix="xj380-sheet-scene-") as directory:
             work = Path(directory)
+            write_gpu_registry(work)
             (work / "sheet_damage_production.inc").write_text("\n".join(parts))
             harness = (ROOT / "tests/sheet_damage_harness.cpp").read_text()
             # The reused harness main is renamed by the scene driver.
@@ -57,6 +68,7 @@ class SheetDamageTests(unittest.TestCase):
         compose = source[source.index("static bool clip_refresh_region("):source.index("uint32_t get_hor()")]
         with tempfile.TemporaryDirectory(prefix="xj380-sheet-damage-") as directory:
             tmp = Path(directory)
+            write_gpu_registry(tmp)
             (tmp / "sheet_damage_production.inc").write_text(queue + "\n" + contains + "\n" + deletion + "\n" + compose)
             binary = tmp / "damage-test"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",

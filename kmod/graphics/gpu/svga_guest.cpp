@@ -116,6 +116,23 @@ G2DStatus SvgaGuest::initialize(VmwareSvga &device)
     return status;
 }
 
+G2DStatus SvgaGuest::restart(VmwareSvga &device)
+{
+    if (device_ != &device || published_ || context_ || screen_ || ready_ || fault_ || mobs_ || surfaces_ || front_ ||
+        context_memory_ || render_views_ || shader_views_)
+        return G2D_BUSY;
+    for (const auto &table : tables_)
+        if (table.data.data || table.tables.data) return G2D_BUSY;
+    // The core and pixel/display owners must have released every retired CPU
+    // wrapper. A new context never makes an old external handle live again.
+    device_ = nullptr;
+    const G2DStatus status = initialize(device);
+    // Capability admission can reject before initialize binds anything. Keep
+    // the stopped owner's device identity so a later retry can recheck it.
+    if (!device_) device_ = &device;
+    return status;
+}
+
 G2DStatus SvgaGuest::create_mob(uint32_t bytes, SvgaMob **result)
 {
     *result           = nullptr;
@@ -422,7 +439,8 @@ G2DStatus SvgaGuest::stop()
 {
     if (!device_) return G2D_OK;
     if (fault_) return G2D_DEVICE_LOST; // Preserve every published DMA object after ambiguous execution.
-    G2DStatus status = G2D_OK;
+    G2DStatus status = device_->quiesce_pending();
+    if (status != G2D_OK) return status;
     if (screen_)
     {
         const uint32_t command[]{1125, 4, 0};

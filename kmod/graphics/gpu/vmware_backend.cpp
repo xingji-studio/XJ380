@@ -110,6 +110,22 @@ G2DStatus VmwareBackend::install()
     return g2d_register_driver3(&desc, &ops, this);
 }
 
+G2DStatus VmwareBackend::restart()
+{
+    if (checked_ || display_installed_) return G2D_BUSY;
+    G2DStatus status = transport_.restart();
+    if (status == G2D_OK) status = guest_.restart(transport_);
+    if (status == G2D_OK) status = pixels_.initialize(guest_);
+    if (status == G2D_OK) status = self_test();
+    checked_ = status == G2D_OK && guest_.healthy();
+    if (!checked_)
+    {
+        stop();
+        return status == G2D_OK ? G2D_DEVICE_LOST : status;
+    }
+    return G2D_OK;
+}
+
 G2DStatus VmwareBackend::query(void *context, const G2DCommand *command)
 {
     if (!static_cast<VmwareBackend *>(context)->healthy()) return G2D_DEVICE_LOST;
@@ -274,7 +290,7 @@ G2DStatus VmwareBackend::encode(const G2DDriverOperation *operations, uint32_t c
             *words++ = 4;
             *words++ = uint32_t(-1);
         }
-        status = transport_.submit_context(storage, uint32_t(words - storage), 1, ticket);
+        status = transport_.submit_context(storage, uint32_t(words - storage), 1, ticket, true);
     }
     free(storage);
     return status;

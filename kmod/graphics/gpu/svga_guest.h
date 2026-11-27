@@ -25,6 +25,7 @@ struct SvgaGuestSurface
 class SvgaGuest {
   public:
     G2DStatus initialize(VmwareSvga &device);
+    G2DStatus restart(VmwareSvga &device);
     G2DStatus create(const G2DSurfaceDesc &desc, SvgaGuestSurface **surface, bool scanout = false);
     G2DStatus create_constant_buffer(uint32_t bytes, SvgaGuestSurface **surface);
     G2DStatus release(SvgaGuestSurface *surface);

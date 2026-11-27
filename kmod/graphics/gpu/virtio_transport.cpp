@@ -83,11 +83,36 @@ G2DStatus VirtioTransport::initialize(const GpuPciDevice &pci, uint64_t required
     pci_             = pci;
     G2DStatus status = discover();
     if (status != G2D_OK) return status;
+    for (unsigned index = 0; index < 6; ++index)
+        bar_registers_[index] = gpu_pci_read32(&pci_, 0x10 + index * 4);
+    bound_ = true;
     // Only command bits are written; upper status bits are W1C. This polling transport masks INTx
     // and leaves MSI-X vectors unassigned. No IRQ path allocates, renders, or waits.
     gpu_pci_write32(&pci_, 4, (gpu_pci_read32(&pci_, 4) & 0xffff) | 0x406);
     status = stop();
     if (status != G2D_OK) return status;
+    return activate(required, optional);
+}
+
+G2DStatus VirtioTransport::restart(uint64_t required, uint64_t optional)
+{
+    if (!bound_ || !common_) return G2D_INVALID;
+    if (live_) return G2D_BUSY;
+    if (!reset_acknowledged_) return G2D_DEVICE_LOST;
+    // Do not renegotiate through stale MMIO after removal/reassignment. Hotplug
+    // and BAR relocation require a separate owner, rather than an implicit rebind.
+    if (gpu_pci_read32(&pci_, 0) != (uint32_t(pci_.device) << 16 | pci_.vendor)) return G2D_DEVICE_LOST;
+    for (unsigned index = 0; index < 6; ++index)
+        if (gpu_pci_read32(&pci_, 0x10 + index * 4) != bar_registers_[index]) return G2D_DEVICE_LOST;
+    if (read(common_, 20, 1)) return G2D_BUSY;
+    return activate(required, optional);
+}
+
+G2DStatus VirtioTransport::activate(uint64_t required, uint64_t optional)
+{
+    reset_acknowledged_ = false;
+    features_           = 0;
+    G2DStatus status    = G2D_OK;
     write(common_, 20, 1, 3); // ACKNOWLEDGE | DRIVER
     write(common_, 0, 4, 0);
     uint64_t offered = read(common_, 4, 4);
@@ -183,7 +208,8 @@ G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *r
 G2DStatus VirtioTransport::stop()
 {
     if (!common_) return G2D_INVALID;
-    live_ = false;
+    live_               = false;
+    reset_acknowledged_ = false;
     write(common_, 20, 1, 0);
     uint64_t start = gpu_now_ns();
     while (read(common_, 20, 1))
@@ -194,6 +220,7 @@ G2DStatus VirtioTransport::stop()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (auto &queue : queues_)
         queue.release_after_reset();
+    reset_acknowledged_ = true;
     return G2D_OK;
 }
 

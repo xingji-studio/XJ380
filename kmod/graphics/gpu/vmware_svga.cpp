@@ -1,4 +1,5 @@
 #include "vmware_svga.h"
+#include "display_patch.h"
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
@@ -18,6 +19,43 @@ uint32_t bgra(const uint8_t *pixel, uint32_t format)
     return b | uint32_t(pixel[1]) << 8 | r << 16 | uint32_t(pixel[3]) << 24;
 }
 
+// Only pixel storage uses this helper; FIFO and register access remain scalar.
+// Align the destination before SSE2 streaming stores, and never cross a changed
+// run's bounds. The caller drains these writes with SFENCE before UPDATE.
+void write_cpu_pixels(volatile uint32_t *destination, const uint32_t *source, uint32_t count)
+{
+    while (count && (reinterpret_cast<uintptr_t>(destination) & 15U))
+    {
+        *destination++ = *source++;
+        --count;
+    }
+    while (count >= 16)
+    {
+        __asm__ volatile("movdqu 0(%0), %%xmm0\n\t"
+                         "movdqu 16(%0), %%xmm1\n\t"
+                         "movdqu 32(%0), %%xmm2\n\t"
+                         "movdqu 48(%0), %%xmm3\n\t"
+                         "movntdq %%xmm0, 0(%1)\n\t"
+                         "movntdq %%xmm1, 16(%1)\n\t"
+                         "movntdq %%xmm2, 32(%1)\n\t"
+                         "movntdq %%xmm3, 48(%1)"
+                         : : "r"(source), "r"(destination) : "xmm0", "xmm1", "xmm2", "xmm3", "memory");
+        source += 16;
+        destination += 16;
+        count -= 16;
+    }
+    while (count >= 4)
+    {
+        __asm__ volatile("movdqu (%0), %%xmm0\n\tmovntdq %%xmm0, (%1)"
+                         : : "r"(source), "r"(destination) : "xmm0", "memory");
+        source += 4;
+        destination += 4;
+        count -= 4;
+    }
+    while (count--)
+        *destination++ = *source++;
+}
+
 bool layout(const G2DSurfaceDesc &desc)
 {
     return desc.width && desc.height && desc.width <= 8192 && desc.height <= 8192 &&
@@ -27,20 +65,6 @@ bool layout(const G2DSurfaceDesc &desc)
            (desc.alpha_mode == G2D_ALPHA_STRAIGHT || desc.alpha_mode == G2D_ALPHA_OPAQUE);
 }
 } // namespace
-
-uint32_t VmwareSvga::read(uint32_t index) const
-{
-    uint32_t value;
-    __asm__ volatile("outl %0, %1" : : "a"(index), "Nd"(io_base_) : "memory");
-    __asm__ volatile("inl %1, %0" : "=a"(value) : "Nd"(uint16_t(io_base_ + 1)) : "memory");
-    return value;
-}
-
-void VmwareSvga::write(uint32_t index, uint32_t value) const
-{
-    __asm__ volatile("outl %0, %1" : : "a"(index), "Nd"(io_base_) : "memory");
-    __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(uint16_t(io_base_ + 1)) : "memory");
-}
 
 G2DStatus VmwareSvga::wait_idle()
 {
@@ -57,7 +81,7 @@ G2DStatus VmwareSvga::wait_idle()
 
 G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t height)
 {
-    if (started_ || io_base_) return G2D_BUSY; // One boot-time owner; no implicit reset/rebind.
+    if (started_ || io_base_) return G2D_BUSY; // No implicit reset/rebind; restart validates a stopped owner.
     if (pci.vendor != 0x15ad || pci.device != 0x0405) return G2D_UNSUPPORTED;
     if (pci.bars[0].memory || !pci.bars[0].address || pci.bars[0].address > 65520 ||
         (pci.bars[0].bytes && pci.bars[0].bytes < 8) || !pci.bars[1].memory || !pci.bars[2].memory ||
@@ -67,6 +91,12 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
     // match this known SVGA II index/value register layout; do not probe a live BAR.
     const uint32_t io_bar = gpu_pci_read32(&pci, 0x10);
     if (!(io_bar & 1) || (io_bar & ~3U) != pci.bars[0].address) return G2D_UNSUPPORTED;
+    const bool restarting = bound_;
+    pci_                  = pci;
+    for (uint32_t i = 0; i < 6; ++i)
+        bound_bars_[i] = gpu_pci_read32(&pci, 0x10 + i * 4);
+    bound_   = true;
+    stopped_ = false;
     gpu_pci_write32(&pci, 4, (gpu_pci_read32(&pci, 4) & 0xffffU) | 7U | (1U << 10));
     io_base_ = uint16_t(pci.bars[0].address);
     write(0, kVersion2);
@@ -100,11 +130,23 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         uint64_t(registers) * 4 + 8 > fifo_bytes || read(13) != pci.bars[1].address || read(18) != pci.bars[2].address)
         return G2D_UNSUPPORTED;
     void *mapped = nullptr;
-    status       = gpu_mmio_map(&pci, 1, 0, vram_bytes_, &mapped);
-    if (status != G2D_OK) return status;
-    vram_  = static_cast<volatile uint8_t *>(mapped);
-    status = gpu_mmio_map(&pci, 2, 0, fifo_bytes, &mapped);
-    if (status != G2D_OK) return status;
+    if (restarting)
+    {
+        if (!vram_ || !fifo_mapping_ || vram_bytes_ != mapped_vram_bytes_ || fifo_bytes != mapped_fifo_bytes_)
+            return G2D_DEVICE_LOST;
+        mapped = const_cast<uint32_t *>(fifo_mapping_);
+    }
+    else
+    {
+        status = gpu_mmio_map(&pci, 1, 0, vram_bytes_, &mapped);
+        if (status != G2D_OK) return status;
+        vram_              = static_cast<volatile uint8_t *>(mapped);
+        mapped_vram_bytes_ = vram_bytes_;
+        status             = gpu_mmio_map(&pci, 2, 0, fifo_bytes, &mapped);
+        if (status != G2D_OK) return status;
+        fifo_mapping_      = static_cast<volatile uint32_t *>(mapped);
+        mapped_fifo_bytes_ = fifo_bytes;
+    }
     status = fifo_.initialize(static_cast<volatile uint32_t *>(mapped), fifo_bytes, registers * 4);
     if (status != G2D_OK) return status;
     // Report the binary-compatible 2.1 guest protocol before enabling the device/FIFO.
@@ -114,7 +156,11 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         static_cast<volatile uint32_t *>(mapped)[288] = 0x00020001;
         __asm__ volatile("sfence" ::: "memory");
     }
-    next_fence_ = fifo_.fence(); // Continue beyond the firmware fence value.
+    // The intervening CPU owner also emits fences on this device. Advance past
+    // its last observed value, while preserving our sequence if the host reset
+    // its FIFO fence register. Comparisons use the protocol's 32-bit serial order.
+    const uint32_t observed_fence = fifo_.fence();
+    if (!restarting || int32_t(observed_fence - next_fence_) > 0) next_fence_ = observed_fence;
     write(2, width);
     write(3, height);
     write(7, 32);
@@ -155,6 +201,24 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         context_ = true;
     }
     return G2D_OK;
+}
+
+G2DStatus VmwareSvga::restart()
+{
+    if (!bound_ || !stopped_ || started_ || healthy_ || native_started_ || native_pending_ || native_fault_ ||
+        device_pending_ || recovery_started_ || recovery_failed_ || context_ || pending_fence_ || surfaces_ ||
+        device_commands_.data || native_commands_.data || recovery_commands_.data)
+        return G2D_BUSY;
+    if (gpu_pci_read32(&pci_, 0) != (uint32_t(pci_.device) << 16 | pci_.vendor)) return G2D_DEVICE_LOST;
+    for (uint32_t i = 0; i < 6; ++i)
+        if (gpu_pci_read32(&pci_, 0x10 + i * 4) != bound_bars_[i]) return G2D_DEVICE_LOST;
+    // A historical stop is not ownership of the device. The intervening CPU
+    // display owner must have disabled its FIFO and primary before we touch it.
+    if (read(20) || (read(1) & 1)) return G2D_BUSY;
+    const GpuPciDevice pci   = pci_;
+    const uint32_t     width = width_, height = height_;
+    io_base_ = 0;
+    return start(pci, width, height);
 }
 
 G2DStatus VmwareSvga::enqueue(const uint32_t *words, uint32_t count)
@@ -396,12 +460,13 @@ G2DStatus VmwareSvga::present(SvgaSurface *surface)
     return execute(command, sizeof(command) / 4);
 }
 
-G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *damage)
+G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *damage, const DisplayPatch *patch)
 {
     if (!healthy_) return G2D_DEVICE_LOST;
     if (!source.pixels || !layout(source.desc) || !(source.access & G2D_ACCESS_READ) || source.desc.width != width_ ||
         source.desc.height != height_ ||
-        source.bytes < source.desc.stride_bytes * (height_ - 1) + uint64_t(width_) * 4 || pending_fence_)
+        source.bytes < source.desc.stride_bytes * (height_ - 1) + uint64_t(width_) * 4 || pending_fence_ ||
+        (patch && !patch->fits(source.desc)))
         return G2D_INVALID;
     const uint64_t shadow_bytes = uint64_t(width_) * height_ * sizeof(uint32_t);
     if (!cpu_shadow_ || cpu_shadow_bytes_ != shadow_bytes)
@@ -436,15 +501,22 @@ G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *d
     uint32_t            dirty_count = 0;
     bool                dirty_overflow = false;
     const auto         *pixels = static_cast<const uint8_t *>(source.pixels);
+    const uint32_t panel_x = patch ? uint32_t(patch->x) : 0;
+    const uint32_t panel_width = patch ? patch->source.desc.width : 0;
     for (uint32_t y = scan_y1; y < scan_y2; ++y)
     {
         const auto *src = pixels + uint64_t(y) * source.desc.stride_bytes;
+        const auto *panel = patch ? patch->row(y) : nullptr;
+        const auto pixel = [&](uint32_t x) {
+            const auto *p = panel && x - panel_x < panel_width ? panel + uint64_t(x - panel_x) * 4
+                                                              : src + uint64_t(x) * 4;
+            return bgra(p, source.desc.format) | 0xff000000U;
+        };
         auto       *old = cpu_shadow_ + uint64_t(y) * width_;
         uint32_t    x1 = scan_x2, x2 = scan_x1;
         for (uint32_t x = scan_x1; x < scan_x2; ++x)
         {
-            const uint32_t value =
-                bgra(src + uint64_t(x) * 4, source.desc.format) | 0xff000000U;
+            const uint32_t value = pixel(x);
             if (!cpu_shadow_valid_ || old[x] != value)
             {
                 if (x1 == scan_x2) x1 = x;
@@ -454,12 +526,22 @@ G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *d
         if (x1 == scan_x2) continue;
 
         auto *dst = reinterpret_cast<volatile uint32_t *>(vram_ + framebuffer_offset_ + uint64_t(y) * pitch_);
-        for (uint32_t x = x1; x < x2; ++x)
+        for (uint32_t x = x1; x < x2;)
         {
-            const uint32_t value =
-                bgra(src + uint64_t(x) * 4, source.desc.format) | 0xff000000U;
-            old[x] = value;
-            dst[x] = value;
+            uint32_t value = pixel(x);
+            if (cpu_shadow_valid_ && old[x] == value)
+            {
+                ++x;
+                continue;
+            }
+            const uint32_t first = x;
+            do
+            {
+                old[x++] = value;
+                if (x == x2) break;
+                value = pixel(x);
+            } while (!cpu_shadow_valid_ || old[x] != value);
+            write_cpu_pixels(dst + first, old + first, x - first);
         }
 
         if (dirty_count && dirty[dirty_count - 1].y2 == y && x1 <= dirty[dirty_count - 1].x2 &&
@@ -545,7 +627,8 @@ G2DStatus VmwareSvga::read_primary(const G2DRect &rect, G2DSurfaceView &target)
 G2DStatus VmwareSvga::stop()
 {
     if (!started_) return G2D_OK;
-    if (stop_command_queue() != G2D_OK) return G2D_DEVICE_LOST;
+    const G2DStatus stopped = stop_command_queue();
+    if (stopped != G2D_OK) return stopped;
     if (pending_fence_)
     {
         const uint64_t start = gpu_now_ns();
@@ -577,7 +660,8 @@ G2DStatus VmwareSvga::stop()
     write(1, 0);
     if (read(20) || (read(1) & 1)) return G2D_DEVICE_LOST;
     healthy_ = three_dimensional_ = started_ = false;
-    cpu_shadow_valid_ = false;
+    stopped_                                 = true;
+    cpu_shadow_valid_                        = false;
     fifo_.reset();
     return G2D_OK;
 }

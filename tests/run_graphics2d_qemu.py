@@ -21,6 +21,7 @@ from run_app_text_audit import compile_object, snapshot_link
 from run_browser_qemu import read_ppm
 from run_busyterm_qemu import TerminalVM
 from run_native_ext4_qemu import ROOT, ninja_command
+from tools.qemu_acceleration import cpu_arguments
 
 
 def run(*arguments, **options):
@@ -67,10 +68,10 @@ def make_png(path):
                      chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
 
 
-def build_probe(work):
+def build_probe(work, source=None):
     command = ninja_command('out/animation-demo.elf')
     original = next(value for value in command if value.endswith('/animation-demo.elf.o'))
-    compile_object(ROOT / 'tests/graphics2d_probe.cpp', work / 'probe.o', target=original)
+    compile_object(source or ROOT / 'tests/graphics2d_probe.cpp', work / 'probe.o', target=original)
     command = snapshot_link(command, work)
     command = [str(work / 'probe.o') if value.endswith('/' + original) else value for value in command]
     command[command.index('-o') + 1] = str(work / 'probe.elf')
@@ -175,21 +176,25 @@ def dwarf_schema(module):
 
 class RenderVM(TerminalVM):
     def __init__(self, folder, image, module, *, native_gl=False, native_2d=False, memory_mib=1024,
-                 gpu_interface='vga'):
+                 gpu_interface='vga', accel='tcg', gl_profile='on', runtime_dir=None):
+        cpu = cpu_arguments(accel)
+        if gl_profile not in ('on', 'core', 'es'):
+            raise ValueError('Unsupported native GL profile')
         folder.mkdir()
-        super().__init__(folder)
+        super().__init__(folder, runtime_dir)
         self.module = module
         self.observer = None
         self.schema = dwarf_schema(module) if not shutil.which('gdb') else None
         self.menu_entered = False
-        command = ['qemu-system-x86_64', '-machine', 'q35', '-accel', 'tcg', '-cpu', 'max',
+        command = ['qemu-system-x86_64', '-machine', 'q35', *cpu,
+                   *(['-accel', 'tcg'] if accel == 'tcg' else []),
                    '-m', str(memory_mib), '-smp', '4', '-bios', str(ROOT / 'OVMF.fd'), '-display', 'none',
-                   '-monitor', f'unix:{folder}/hmp.sock,server=on,wait=off', '-no-reboot',
-                   '-serial', 'file:' + str(folder / 'serial.log'), '-nic', 'none',
+                   '-monitor', f'unix:{self.runtime}/hmp.sock,server=on,wait=off', '-no-reboot',
+                   '-serial', 'file:' + str(self.runtime / 'serial.log'), '-nic', 'none',
                    '-drive', f'if=none,id=system,format=raw,file={image},cache=writeback',
                    '-device', 'ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=system,bootindex=0']
         if native_gl:
-            command[command.index('-display') + 1] = 'sdl,gl=on'
+            command[command.index('-display') + 1] = 'sdl,gl=' + gl_profile
             command.extend(['-vga', 'none', '-device',
                             'virtio-vga-gl' if gpu_interface == 'vga' else 'virtio-gpu-gl-pci'])
         elif native_2d:
@@ -211,8 +216,8 @@ class RenderVM(TerminalVM):
             assert row['mismatches'] == 0, row
         assert 'startup timed out' not in text, text[-4000:]
         for marker in ('Kernel heap extend failed', 'Sheet snapshot allocation failed', 'Failed to allocate memory!!!',
-                       'Video Initialize Failed', 'UNSUPPORTED_PIXEL_FORMAT'):
-            assert marker not in text, 'Desktop memory/rendering failure: ' + marker + '\n' + text[-4000:]
+                       'Video Initialize Failed', 'UNSUPPORTED_PIXEL_FORMAT', 'ROOT: STOP - bound root rejected'):
+            assert marker not in text, 'Desktop startup/rendering failure: ' + marker + '\n' + text[-4000:]
         return text
 
     def window_state(self, *, include_fullscreen=False):
@@ -283,6 +288,8 @@ class RenderVM(TerminalVM):
             self.monitor('quit')
             self.process.wait(timeout=15)
         self.output.close()
+        if self.runtime != self.work and (self.runtime / 'serial.log').is_file():
+            shutil.copyfile(self.runtime / 'serial.log', self.work / 'serial.log')
         (self.work / 'input.json').write_text(json.dumps(self.timeline, indent=2) + '\n')
         assert self.process.returncode == 0, ('QEMU exit', self.process.returncode, str(self.work / 'qemu.log'))
 
@@ -303,7 +310,7 @@ def crop_probe(vm, label):
     return {'window': window, 'sha256': hashlib.sha256(region).hexdigest(), 'bytes': len(region)}
 
 
-def exercise(vm, full):
+def exercise(vm, full, after_probe=None):
     vm.login()
     vm.click(1160, 275, double=True)
     vm.wait(lambda: records(vm.serial(), 'G2D_QEMU_FRAME '), 100, 'probe-frame')
@@ -330,6 +337,8 @@ def exercise(vm, full):
     capture = records(vm.serial(), 'G2D_QEMU_CAPTURE ')[-1]
     assert capture['status'] == 0 and capture['width'] == 1280 and capture['height'] == 768, capture
     report['capture'] = capture
+    if after_probe:
+        report['resident_paint'] = after_probe(vm)
     if full:
         def file_manager_windows():
             return [row for row in vm.window_state().get('windows', []) if row.get('app') == 'fmanager']
@@ -369,8 +378,16 @@ def exercise(vm, full):
             return [row for row in vm.window_state(include_fullscreen=True).get('windows', [])
                     if row['type'] == 2 and row['window'] not in previous_fullscreen]
 
-        vm.wait(lambda: bool(control_center_windows()), 60, 'control-center-window')
-        report['control_center_window'] = control_center_windows()[0]
+        def record_control_center_window():
+            windows = control_center_windows()
+            if not windows:
+                return False
+            # Retain this accepted snapshot. Another immediate observation can
+            # legitimately find the lifetime gate busy while the panel draws.
+            report['control_center_window'] = windows[0]
+            return True
+
+        vm.wait(record_control_center_window, 60, 'control-center-window')
         assert report['control_center_window']['geometry'] == {'bx': 0, 'by': 0, 'width': 1280, 'height': 768}
         time.sleep(3)
         vm.screenshot('control-center')

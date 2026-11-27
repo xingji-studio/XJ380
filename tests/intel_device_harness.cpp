@@ -2,6 +2,8 @@
 // owner. These are protocol and lifetime tests, not physical Intel acceptance.
 #include "../kmod/graphics/gpu/intel_backend.h"
 #include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include "intel_resident_frame_cases.h"
+#include "intel_resident_recovery_cases.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -1218,6 +1220,22 @@ void managed_display_damage(bool render, uint32_t format)
                 format, unsigned(render), desc.width * desc.height * 4, 3U * 2 * 4);
 }
 
+void resident_device_frames(uint32_t format)
+{
+    Device               d(1, true);
+    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    auto                 io       = d.io();
+    gpu::HaswellBackend  backend;
+    const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+    intel_resident_device_frames(d, display, "haswell");
+    intel_resident_presentation_loss(d, backend, io, aperture, display, "haswell");
+    const auto visible = d.visible_scanout();
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
+    assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+}
+
 void display_damage_recovery()
 {
     for (uint32_t failure = 0; failure < 3; ++failure)
@@ -1606,6 +1624,7 @@ int main()
     {
         managed_display_damage(false, format);
         managed_display_damage(true, format);
+        resident_device_frames(format);
     }
     display_damage_recovery();
     render_ownership();

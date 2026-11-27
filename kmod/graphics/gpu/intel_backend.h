@@ -18,6 +18,10 @@ class HaswellBackend {
     {
         return device_.firmware_output_preserved();
     }
+    bool firmware_output_restored() const
+    {
+        return device_.firmware_output_restored();
+    }
     G2DStatus stop();
 
   private:

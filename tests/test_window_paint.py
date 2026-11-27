@@ -51,6 +51,8 @@ struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
 static bool available = true;
 static unsigned calls, lifetime_depth, paint_entries;
 static bool paint_valid = true, winRD_lock = true;
+static constexpr int GFXPERF_APP_CALL = 0;
+struct GraphicsPerfScope { explicit GraphicsPerfScope(int) {} };
 static constexpr uint64_t surface = XPAINT_HANDLE_TAG | 123;
 struct WindowLifetimeGuard
 {
@@ -153,6 +155,20 @@ int main()
 
             stub("xpaint.h", (ROOT / "include/xpaint.h").read_text())
             stub("graphics/window/paint.h", (ROOT / "include/graphics/window/paint.h").read_text())
+            stub("graphics/window/paint_batch.h", (ROOT / "include/graphics/window/paint_batch.h").read_text())
+            stub("graphics/window_gpu.h", (ROOT / "include/graphics/window_gpu.h").read_text())
+            stub("graphics/retained_image.h", (ROOT / "include/graphics/retained_image.h").read_text())
+            registry = (ROOT / "graphics/window_gpu.cpp").read_text()
+            prefix = registry[registry.index("namespace {"):registry.index("int image_error(")]
+            stub("window_gpu_paint.inc", prefix + function(registry, "int image_error(") + "\n}\n" +
+                 "\n\n".join(function(registry, name) for name in (
+                     "bool window_gpu_snapshot_locked(", "const WindowGpuLayer *window_gpu_layer_locked(",
+                     "GfxRetainedImage *window_gpu_detach_locked(", "void window_gpu_release_layer(",
+                     "bool window_gpu_publish_paint_locked(", "void window_gpu_resize_locked(",
+                     "int window_gpu_materialize(",
+                     "int window_gpu_materialize_sheet(")))
+            capture = (ROOT / "kernel/graphics2d/retained_image.cpp").read_text()
+            stub("retained_image_production.inc", capture[capture.index("struct GfxRetainedImage\n"):])
             stub("graphics/window/paint_controls.h", r'''
 #pragma once
 #include <syscall/pxapi.h>
@@ -175,8 +191,13 @@ inline void destroy_paint_controls(PaintControls *p) { test_free(p); }
 #include <syscall/pxapi.h>
 using page_directory_t = int;
 inline page_directory_t *xapi_current_pagedir() { return nullptr; }
+extern uintptr_t rejected_user_begin, rejected_user_end;
 inline bool copy_from_user_pagedir(page_directory_t *, void *out, const void *in, size_t n)
-{ if (!in) return false; std::memcpy(out, in, n); return true; }
+{
+    const uintptr_t start = reinterpret_cast<uintptr_t>(in);
+    if (!in || (start < rejected_user_end && start + n > rejected_user_begin)) return false;
+    std::memcpy(out, in, n); return true;
+}
 inline bool copy_to_user_pagedir(page_directory_t *, void *out, const void *in, size_t n)
 { if (!out) return false; std::memcpy(out, in, n); return true; }
 ''')
@@ -196,8 +217,9 @@ struct Process { int status; };
 using pcb_t = Process *;
 struct Task { pcb_t parent_group; int status; };
 using tcb_t = Task *;
-constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 1;
+constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 0, XWIN_DOCK = 3;
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
+struct SHEET_BUFFER_WOA { uint8_t r, g, b; };
 struct SHEET { void *buffer; uint32_t width, height; int bx, by; uint64_t buffer_generation; SHEET *next; };
 struct WINDOWLS {
     WINDOWLS *next; uint64_t ime_user_handle; tcb_t w_task; SHEET *w_sheet;
@@ -208,13 +230,17 @@ struct WINDOW_HANDLE {
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;
 };
 struct XWM_INFO { WINDOWLS *start; };
-struct SHEET_INFO { SHEET *start; };
+struct SHEET_INFO { SHEET *start; int scry; };
 extern XWM_INFO *xwmii;
 extern SHEET_INFO *sht_img;
 extern thread_local unsigned spin_depth;
 tcb_t get_current_task();
 void window_lifetime_lock();
 void window_lifetime_unlock();
+struct WindowLifetimeGuard {
+    WindowLifetimeGuard() { window_lifetime_lock(); }
+    ~WindowLifetimeGuard() { window_lifetime_unlock(); }
+};
 void lock_sheet_manager();
 void unlock_sheet_manager();
 void sheet_manager_note_mutation();
@@ -233,17 +259,34 @@ inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->m
 ''')
             stub("krlibc.h", "#pragma once\n#include <syscall/pxapi.h>\n"
                  "#define malloc test_allocate\n#define calloc test_callocate\n#define free test_free\n")
+            stub("mm/alloc/alloc.h", "#pragma once\n#include <krlibc.h>\n")
+            stub("proto.hpp", "#pragma once\nint write_serial_fmt(const char *, ...);\n")
             stub("xtext.h", (ROOT / "include/xtext.h").read_text())
             font = (ROOT / "font/ttf/ttf.cpp").read_text()
             stub("paint_text.inc", "\n\n".join(function(font, name) for name in
                  ("void put_bitmap(", "void ttf_draw_legacy(")))
+            gui = (ROOT / "kernel/syscall/xapi/xgui.cpp").read_text()
+            stub("paint_fill.inc", "\n\n".join(function(gui, name) for name in
+                 ("static bool xapi_window_content_bounds(", "static uint32_t clamp_window_coord(",
+                  "static bool clip_window_rect(",
+                  "static void xapi_mark_window_dirty(", "int do_xapi_DrawRect_fill(")) + "\n")
+            stub("paint_image.inc", "\n\n".join(function(gui, name) for name in
+                 ("static bool clip_window_region(", "static int xapi_paint_write_buffer(",
+                  "void do_xapi_WriteBuffer(", "void do_xapi_WriteBufferA(")) + "\n")
+            stub("paint_refresh.inc", "\n\n".join(function(gui, name) for name in
+                 ("int do_xapi_RefreshWindow(", "int do_xapi_RefreshPartWindow(")) + "\n")
             binary = tmp / "paint-test"
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp),
-                            str(ROOT / "tests/window_paint_harness.cpp"), "-o", str(binary)], check=True)
+                            "-I", str(ROOT / "kernel/graphics2d"), "-idirafter", str(ROOT / "include"),
+                            str(ROOT / "tests/window_paint_harness.cpp"),
+                            str(ROOT / "graphics/window/paint_batch.cpp"),
+                            *[str(ROOT / "kernel/graphics2d" / name)
+                              for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")],
+                            "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
-                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
 
 
 if __name__ == "__main__":

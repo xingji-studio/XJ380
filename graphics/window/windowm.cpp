@@ -18,6 +18,7 @@
 #include <syscall/pxapi.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
+#include <graphics/window_gpu.h>
 #include <graphics/task_dock.h>
 
 bool WindowIsCreating = false;
@@ -278,6 +279,8 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     uint32_t old_content_height = windowls->height;
     void *old_buffer = sheet->buffer;
 
+    unlock_sheet_manager();
+
     if (is_valid_gui_ptr(old_buffer))
     {
         SHEET_BUFFER *old_sheet_buffer = (SHEET_BUFFER *)old_buffer;
@@ -291,10 +294,12 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
         }
     }
 
+    lock_sheet_manager();
     sheet->buffer = new_buffer;
     sheet->bx = bx;
     sheet->by = by;
-    sheet->buffer_generation++;
+    const uint64_t old_generation = sheet->buffer_generation++;
+    window_gpu_resize_locked(sheet, old_generation, width, height, 12, 27);
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;
     windowls->width = width;

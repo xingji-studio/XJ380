@@ -29,7 +29,7 @@ struct FrameTime
     FrameRequestTime request{};
     uint64_t id{}, started_ns{}, ready_ns{}, submitted_ns{}, completed_ns{}, generation{}, coalesced{};
     uint32_t width{}, height{};
-    bool full{}, failed{}, gpu_completion{};
+    bool full{}, failed{}, gpu_completion{}, direct_present{};
     int32_t status{};
 };
 
@@ -85,6 +85,9 @@ class FrameTimingTracker {
         pending_.failed = pending_.failed || !success;
         result = pending_;
         pending_ = {};
+        // A long present is still display activity. Deferred diagnostics must
+        // wait for a quiet interval after completion, not after frame capture.
+        activity_ns_ = now;
         return true;
     }
 

@@ -10,6 +10,9 @@ namespace gpu {
 class VirglBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci);
+    // Called by the display owner after unregister, acknowledged reset and
+    // retirement of the previous generation's resources. Repeats device self-tests.
+    G2DStatus restart();
     G2DStatus install();
     G2DStatus install_display();
     // Configure once during display takeover, before registration. No live modesetting yet.
@@ -21,6 +24,11 @@ class VirglBackend {
     uint32_t display_height() const
     {
         return display_height_;
+    }
+    // Total pixels copied by acknowledged partial presentations, across resets.
+    uint64_t partial_scanout_pixels() const
+    {
+        return __atomic_load_n(&partial_scanout_pixels_, __ATOMIC_RELAXED);
     }
     G2DStatus stop();
     bool      healthy() const
@@ -36,15 +44,19 @@ class VirglBackend {
     VirtioResource    *palette_{};
     VirtioResource    *scratch_[2][2]{};
     VirtioResource    *scanout_[2]{};
+    G2DRect            scanout_damage_[2]{};
     uint32_t           scanout_slot_{};
     uint32_t           display_width_{}, display_height_{};
     bool               display_installed_{};
     bool               display_checked_{};
+    bool               display_partial_reported_{};
+    uint64_t           partial_scanout_pixels_{};
     bool               format_supported(uint32_t format) const;
     G2DStatus          encode(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket);
     G2DStatus          scratch(uint32_t format, uint32_t width, uint32_t height, uint32_t slot = 0);
     void               retire(VirtioResource *resource);
     G2DStatus          self_test();
+    G2DStatus          initialize_renderer();
     G2DStatus          validate_display_copy(VirtioResource &source, VirtioResource &back);
     static G2DStatus   query(void *, const G2DCommand *);
     static G2DStatus   create(void *, const G2DSurfaceDesc *, void **);
@@ -56,5 +68,6 @@ class VirglBackend {
     static G2DStatus   poll(void *, G2DDriverFence);
     static G2DStatus   quiesce(void *);
     static G2DStatus   present(void *, void *, const G2DSurfaceDesc *);
+    static G2DStatus   present_damage(void *, void *, const G2DSurfaceDesc *, const G2DRect *);
 };
 } // namespace gpu

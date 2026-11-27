@@ -77,7 +77,7 @@ int main()
     tracker.ready(frame(300, 310, 320, true), 12);
     assert(!tracker.idle(1000000, 0));
     assert(tracker.submit(330, 12) && tracker.complete(340, true, result));
-    assert(!tracker.idle(400, 100) && tracker.idle(420, 100));
+    assert(!tracker.idle(439, 100) && tracker.idle(440, 100));
     for (unsigned i = 0; i < 300; ++i) { result.id = i; tracker.record(result); }
     assert(tracker.take_dropped() == 44 && tracker.take_dropped() == 0);
     for (unsigned i = 44; i < 300; ++i) assert(tracker.pop(result) && result.id == i);

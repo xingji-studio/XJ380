@@ -24,11 +24,62 @@ class PaintControlsTests(unittest.TestCase):
                 path.write_text(source)
 
             for name in ("xpaint.h", "ime_utf8.h", "xime.h", "xclipboard.h",
+                         "graphics/accel2d.h",
                          "graphics/window/paint.h", "graphics/window/paint_controls.h",
                          "graphics/components/button.h", "graphics/components/scroll_bar.h",
                          "graphics/components/dropdown.h",
                          "graphics/components/text_input_box.h"):
                 stub(name, (ROOT / "include" / name).read_text())
+            stub("graphics/window_gpu.h", (ROOT / "include/graphics/window_gpu.h").read_text() + r'''
+#include <base.h>
+inline int window_gpu_materialize(WINDOWLS *) { assert(!spin_depth); return 0; }
+inline int window_gpu_materialize_sheet(SHEET *) { assert(!spin_depth); return 0; }
+inline bool window_gpu_snapshot_locked(const SHEET *, WindowGpuLayer *layer)
+{ assert(spin_depth); *layer = {}; return false; }
+inline GfxRetainedImage *window_gpu_detach_locked(const SHEET *) { assert(spin_depth); return nullptr; }
+inline void window_gpu_release_layer(WindowGpuLayer *layer) { assert(!layer->image); *layer = {}; }
+inline bool window_gpu_publish_paint_locked(SHEET *, const WindowGpuLayer &, GfxRetainedImage **)
+{ assert(false); return false; }
+''')
+            stub("graphics/retained_image.h", r'''
+#pragma once
+#include <base.h>
+#include <graphics/accel2d.h>
+struct GfxRetainedImage;
+extern "C" inline G2DStatus gfx_retained_image_from_surface(G2DSurface *, GfxRetainedImage **)
+{ assert(false); return G2D_UNSUPPORTED; }
+extern "C" inline void gfx_retained_image_release(GfxRetainedImage *image) { assert(!image); }
+extern "C" inline G2DSurface *gfx_retained_image_surface(const GfxRetainedImage *) { assert(false); return nullptr; }
+extern "C" inline G2DStatus g2d_surface_describe(const G2DSurface *, G2DSurfaceDesc *)
+{ assert(false); return G2D_INVALID; }
+extern "C" inline void g2d_surface_release(G2DSurface *surface) { assert(!surface); }
+''')
+            # Widget ownership tests use the CPU path; the queue-backed paint
+            # fixture exercises actual GPU batches and device failure recovery.
+            stub("graphics/window/paint_batch.h", r'''
+#pragma once
+#include <base.h>
+#include <graphics/accel2d.h>
+struct PaintBatch {};
+inline bool paint_batch_fill(PaintBatch **, const G2DSurfaceView &, const G2DRect &, G2DColor) { return false; }
+inline bool paint_batch_image(PaintBatch **, const G2DSurfaceView &, int32_t, int32_t,
+                              const G2DSurfaceView &, const G2DRect &, uint32_t, uint32_t) { return false; }
+inline bool paint_batch_seed(PaintBatch **, G2DSurface *, const G2DRect &) { assert(false); return false; }
+inline G2DStatus paint_batch_complete_device(PaintBatch *, const G2DSurfaceView &, G2DSurface **out,
+                                             const G2DRect * = nullptr)
+{ assert(!spin_depth); *out = nullptr; return G2D_UNSUPPORTED; }
+inline bool paint_batch_failed(const PaintBatch *) { return false; }
+inline bool paint_batch_flush(PaintBatch *, const G2DSurfaceView &) { assert(!spin_depth); return true; }
+inline void paint_batch_discard(PaintBatch *) { assert(!spin_depth); }
+inline void paint_batch_destroy(PaintBatch *) { assert(!spin_depth); }
+inline G2DStatus g2d_view_init_packed(G2DSurfaceView *view, void *pixels, uint32_t width, uint32_t height,
+                                     uint32_t format, uint32_t access)
+{
+    *view = {{width, height, uint64_t(width) * 4, format, G2D_ALPHA_STRAIGHT},
+              pixels, uint64_t(width) * height * 4, access};
+    return G2D_OK;
+}
+''')
             stub("base.h", r'''
 #pragma once
 #include <cassert>

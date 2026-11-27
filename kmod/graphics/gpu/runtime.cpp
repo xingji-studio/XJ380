@@ -1,14 +1,17 @@
 #include <fbdev.h>
 #include <fs/vfs/vfs.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/accel2d_device_frame.h>
 #include <graphics/diagnostic_log.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/permissions.h>
 #include <graphics/perf.h>
 #include <graphics/sheet.h>
 #include <mm/hhdm.h>
 #include <serial_overlay.h>
 
 #include "cursor_handoff.h"
+#include "display_patch.h"
 #include "intel_backend.h"
 #include "intel_skylake_backend.h"
 #include "virgl_backend.h"
@@ -23,7 +26,9 @@ enum class Output
     Accelerated,
     Recovering,
     VirtioCpu,
+    VirtioRestarting,
     VmwareCpu,
+    VmwareRestarting,
     FirmwareCpu,
     FirmwareRender,
     Lost
@@ -43,17 +48,51 @@ struct DisplayState
     gpu::VirtioResource     *cpu_scanout{};
     G2DSurface              *surface{};
     G2DFence                *pending{};
+    // finish_gpu transfers its completed canvas. Retain that authority until
+    // replacement; the legacy CPU mirror can still contain an older frame.
+    G2DSurface              *composed_surface{}, *overlay_surface{}, *overlay_output{};
+    G2DFence                *overlay_pending{};
+    G2DRect                  composed_damage{};
+    uint64_t                 composed_damage_generation{}, overlay_framebuffer_generation{}, overlay_present_generation{};
+    bool                     composed_damage_pending{}, composed_resync_requested{}, overlay_output_pending{};
+    bool                     composed_present_waiting{};
+    bool                     overlay_output_valid{};
+    bool                     overlay_partial_announced{};
+    // A direct GPU scene waits for its decoration without replacing the clean
+    // scene or admitting an unrelated presentation ahead of it.
+    struct
+    {
+        G2DFence *merge{};
+        uint64_t  framebuffer_generation{}, overlay_generation{};
+        bool      ready{};
+    } direct_overlay;
+    // A lost GPU-only scene has no complete CPU checkpoint. Do not expose the
+    // old transfer mirror while the sheet worker rebuilds an entire CPU frame.
+    bool                     cpu_rebuild_pending{};
+    uint64_t                 cpu_rebuild_generation{};
     GraphicsPerfStamp        pending_performance{};
+    // A synchronous GPU-only present precedes sheet's frame-ready callback.
+    // Bind its acknowledgement to this composition, not a reusable fbdev generation.
+    struct
+    {
+        uint64_t started_ns{}, submitted_ns{}, completed_ns{}, generation{};
+        bool active{}, presented{};
+    } direct_frame;
     void                    *renderer{};
     Output                   output{Output::None};
-    uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
-    bool                     registered{}, selected{}, announced{}, cpu_visible{}, accelerated_copy_valid{};
+    uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{}, retry_after{};
+    uint32_t                 restart_attempts{};
+    bool                     registered{}, selected{}, announced{}, renderer_stopped{}, cpu_bound{}, cpu_visible{};
+    bool                     restart_eligible{}, restart_wait_logged{}, restored_frame_pending{};
+    bool                     accelerated_copy_valid{};
+    bool                     composed_announced{};
     // Only the input owner accesses these flags; the display worker uses the
     // atomic handoff below, never the input state or its snapshot storage.
     bool                     cursor_separated{}, cursor_failed{}, cursor_announced{};
 };
-// Every callback, native handle, mirror and Surface is boot-lived. Neither an
-// application exit nor an observation timeout may reclaim accepted GPU work.
+// Backend callbacks, native handles and mirrors are boot-lived. A completed
+// canvas uses a retained reference; accepted queue work owns its references
+// independently of application exits and observation timeouts.
 DisplayState state;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
@@ -96,6 +135,7 @@ void report_frame_timing()
                          sample.full ? us(sample.request.full_requests ? sample.request.full_ns : sample.request.first_ns,
                                            sample.completed_ns) : 0,
                          (unsigned long long)sample.completed_ns, sample.status,
+                         sample.direct_present ? "gpu-present-complete" :
                          sample.gpu_completion ? "gpu-fence-observed" : "cpu-copy-complete");
     const uint64_t native_dropped = state.skylake.dropped_traces();
     if (native_dropped) graphics_diagnostics_printf("INTEL_BATCH_DROPPED count=%llu\n", (unsigned long long)native_dropped);
@@ -181,7 +221,24 @@ G2DSurfaceView mirror_view()
     return view;
 }
 
-G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *damage)
+gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
+{
+    SerialOverlayFrame frame{};
+    if (graphics_permissions_active() || !serial_overlay_present_frame(&frame)) return {};
+    const auto &bounds = frame.bounds;
+    if (bounds.x1 < 0 || bounds.y1 < 0 || bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1 ||
+        uint32_t(bounds.x2) > display.width || uint32_t(bounds.y2) > display.height)
+        return {};
+    const G2DSurfaceDesc desc{uint32_t(bounds.x2 - bounds.x1), uint32_t(bounds.y2 - bounds.y1),
+                              frame.stride_bytes, display.format, G2D_ALPHA_STRAIGHT};
+    gpu::DisplayPatch patch{{}, bounds.x1, bounds.y1};
+    g2d_surface_wrap(&patch.source, &desc, const_cast<uint8_t *>(frame.pixels),
+                     uint64_t(frame.stride_bytes) * desc.height, G2D_ACCESS_READ);
+    return patch;
+}
+
+G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *damage,
+                           const gpu::DisplayPatch &panel)
 {
     G2DRect area{0, 0, input.desc.width, input.desc.height};
     if (damage)
@@ -200,6 +257,7 @@ G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *d
     GraphicsPerfScope performance(GFXPERF_MIRROR);
     if (result == G2D_OK)
         result = g2d_blit(&target, area.x, area.y, &input, &area, G2D_COPY_RGBA, 0);
+    if (result == G2D_OK) result = panel.paint(target, area);
     __asm__ volatile("sfence" ::: "memory"); // Publish WC writes before consuming the damage generation.
     const uint64_t bytes = result == G2D_OK ? uint64_t(area.width) * area.height * 4 : 0;
     performance.finish(result == G2D_OK, bytes);
@@ -224,7 +282,8 @@ G2DStatus start_cpu_output()
     G2DStatus result;
     if (state.pci.vendor == 0x1af4)
     {
-        result              = state.virtio_cpu.start(state.pci, false);
+        result = state.cpu_bound ? state.virtio_cpu.restart(false) : state.virtio_cpu.start(state.pci, false);
+        if (result == G2D_OK) state.cpu_bound = true;
         G2DSurfaceDesc desc = mirror_view().desc;
         desc.stride_bytes   = uint64_t(desc.width) * 4;
         if (result == G2D_OK) result = state.virtio_cpu.create(desc, false, 0, &state.cpu_scanout);
@@ -232,21 +291,30 @@ G2DStatus start_cpu_output()
     }
     else if (state.pci.vendor == 0x8086)
     {
-        // The Intel engines render only into private GGTT surfaces. Return to
-        // firmware-aperture writes after the selected engine acknowledges stop.
+        // A fault can lose the private front's pixels while still restoring
+        // the firmware address/layout safely. This owner redraws the mirror;
+        // a lost GPU-only scene remains gated by cpu_rebuild_pending below.
+        // Never equate an unsuccessful content checkpoint with an unsafe
+        // address, or let an unacknowledged stop authorize firmware writes.
         result = gpu::SkylakeGpu::supports(state.pci)
-                     ? (state.skylake.firmware_output_preserved() ? G2D_OK : G2D_DEVICE_LOST)
-                     : (state.haswell.firmware_output_preserved() ? G2D_OK : G2D_DEVICE_LOST);
+                     ? (state.skylake.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST)
+                     : (state.haswell.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST);
         if (result == G2D_OK) state.output = Output::FirmwareCpu;
     }
     else
     {
-        result =
-            state.vmware_cpu.start(state.pci, state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
-        if (result == G2D_OK) state.output = Output::VmwareCpu;
+        result = state.cpu_bound ? state.vmware_cpu.restart()
+                                 : state.vmware_cpu.start(state.pci, state.mirror.horizontal_resolution,
+                                                          state.mirror.vertical_resolution);
+        if (result == G2D_OK)
+        {
+            state.cpu_bound = true;
+            state.output    = Output::VmwareCpu;
+        }
     }
     if (result != G2D_OK) state.output = Output::Lost;
     state.cpu_visible = false;
+    state.retry_after = 0;
     write_serial_fmt("gpu desktop: CPU display recovery status=%d\n", int(result));
     return result;
 }
@@ -280,19 +348,95 @@ void finish_failed_initialization(G2DStatus stopped)
 void begin_recovery()
 {
     cursor_handoff.allow(false);
-    state.output = Output::Recovering;
+    state.output                 = Output::Recovering;
+    state.restored_frame_pending = false;
     state.accelerated_copy_valid = false;
     if (state.registered)
     {
         const G2DStatus result = g2d_unregister_driver(state.renderer);
         if (result != G2D_OK) return; // BUSY or failed quiesce retains the old owner and every DMA reference.
-        state.registered = false;
+        state.registered       = false;
+        state.renderer_stopped = true;
+    }
+    else if (!state.renderer_stopped)
+    {
+        // A failed restart may have published queues without registering a
+        // renderer. It still owns the device until reset is acknowledged.
+        const G2DStatus result = state.pci.vendor == 0x1af4             ? state.virgl.stop()
+                                 : gpu::SkylakeGpu::supports(state.pci) ? state.skylake.stop()
+                                 : state.pci.vendor == 0x8086           ? state.haswell.stop()
+                                                                        : state.vmware.stop();
+        if (result != G2D_OK) return;
+        state.renderer_stopped = true;
     }
     start_cpu_output();
     state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
 }
 
-G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
+void restart_acceleration(uint64_t now)
+{
+    constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
+    const bool         virtio   = state.pci.vendor == 0x1af4;
+    if (state.output == Output::VirtioCpu || state.output == Output::VmwareCpu)
+    {
+        if (!state.restart_eligible || !state.cpu_visible || state.restart_attempts >= 3) return;
+        if (!state.retry_after)
+        {
+            state.retry_after = now + delays[state.restart_attempts];
+            write_serial_fmt("gpu desktop: acceleration retry scheduled attempt=%u delay_ms=%llu\n",
+                             state.restart_attempts + 1, delays[state.restart_attempts] / 1000000);
+            return;
+        }
+        if (now < state.retry_after) return;
+        ++state.restart_attempts;
+        state.output              = virtio ? Output::VirtioRestarting : Output::VmwareRestarting;
+        state.restart_wait_logged = false;
+        write_serial_fmt("gpu desktop: acceleration retry attempt=%u\n", state.restart_attempts);
+    }
+    // The independent CPU owner has displayed a complete frame. Stop it and
+    // retire its scanout before reusing the original renderer's PCI binding.
+    // A failed reset retains both owners' storage and never starts new queues.
+    G2DStatus result = virtio ? state.virtio_cpu.stop() : state.vmware_cpu.stop();
+    if (result != G2D_OK)
+    {
+        if (!state.restart_wait_logged)
+            write_serial_fmt("gpu desktop: acceleration retry waiting for CPU stop status=%d; resources retained\n",
+                             int(result));
+        state.restart_wait_logged = true;
+        return;
+    }
+    if (virtio)
+    {
+        state.virtio_cpu.release(state.cpu_scanout);
+        state.cpu_scanout = nullptr;
+    }
+    state.renderer_stopped = false;
+    result                 = virtio ? state.virgl.restart() : state.vmware.restart();
+    if (result == G2D_OK)
+        result =
+            virtio
+                ? state.virgl.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution)
+                : state.vmware.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+    if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
+    if (result == G2D_OK) state.registered = true;
+    if (result == G2D_OK) result = virtio ? state.virgl.install_display() : state.vmware.install_display();
+    write_serial_fmt("gpu desktop: acceleration retry attempt=%u status=%d\n", state.restart_attempts, int(result));
+    if (result == G2D_OK)
+    {
+        state.output                 = Output::Accelerated;
+        state.restored_frame_pending = true;
+        state.accelerated_copy_valid = false;
+        state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+    }
+    else
+    {
+        begin_recovery();
+        if (state.restart_attempts == 3)
+            write_serial_fmt("gpu desktop: acceleration retry budget exhausted; CPU recovery selected\n");
+    }
+}
+
+G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed, const gpu::DisplayPatch &panel)
 {
     G2DSurfaceMap map{};
     G2DStatus     result = g2d_cpu_begin(state.surface, G2D_ACCESS_WRITE, &map);
@@ -325,6 +469,7 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     const uint64_t started = gpu_now_ns();
     GraphicsPerfScope copy_performance(GFXPERF_MIRROR);
     result                 = g2d_blit(&map.view, area.x, area.y, &input, &area, G2D_COPY_RGBA, 0);
+    if (result == G2D_OK) result = panel.paint(map.view, area);
     copy_performance.finish(result == G2D_OK, result == G2D_OK ? uint64_t(area.width) * area.height * 4 : 0);
     __atomic_add_fetch(&state.present_stats.copy_time_ns, gpu_now_ns() - started, __ATOMIC_RELAXED);
     if (result == G2D_OK)
@@ -370,6 +515,199 @@ G2DStatus present_accelerated(const G2DSurfaceView &input, bool overlay_changed)
     __atomic_add_fetch(&state.present_stats.queued_presents, 1ULL, __ATOMIC_RELAXED);
     return G2D_OK;
 }
+
+G2DStatus ensure_composed_surface(G2DSurface **surface, uint32_t width, uint32_t height, uint32_t format)
+{
+    G2DSurfaceDesc desc{};
+    if (*surface && g2d_surface_describe(*surface, &desc) == G2D_OK && desc.width == width && desc.height == height &&
+        desc.format == format)
+        return G2D_OK;
+    desc                        = {width, height, uint64_t(width) * 4, format, G2D_ALPHA_STRAIGHT};
+    G2DSurface     *replacement = nullptr;
+    const G2DStatus result      = g2d_surface_create(&desc, &replacement);
+    if (result != G2D_OK) return result;
+    g2d_surface_release(*surface);
+    *surface = replacement;
+    return G2D_OK;
+}
+
+G2DStatus copy_composed_patch(G2DSurface *surface, const G2DSurfaceView &input, const G2DRect &rect, int32_t x,
+                              int32_t y)
+{
+    G2DSurfaceMap map{};
+    G2DStatus     result = g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map);
+    if (result != G2D_OK) return result;
+    result = g2d_blit(&map.view, x, y, &input, &rect, G2D_COPY_RGBA, 0);
+    const G2DRect   dirty{x, y, result == G2D_OK ? rect.width : 0, result == G2D_OK ? rect.height : 0};
+    const G2DStatus ended = g2d_cpu_end(&map, &dirty);
+    const G2DRect   empty{};
+    if (ended != G2D_OK && map.surface) g2d_cpu_end(&map, &empty);
+    return result == G2D_OK ? ended : result;
+}
+
+G2DStatus upload_display_patch(const gpu::DisplayPatch &panel)
+{
+    const auto &desc = panel.source.desc;
+    const G2DStatus result = ensure_composed_surface(&state.overlay_surface, desc.width, desc.height, desc.format);
+    if (result != G2D_OK) return result;
+    return copy_composed_patch(state.overlay_surface, panel.source, {0, 0, desc.width, desc.height}, 0, 0);
+}
+
+G2DStatus submit_resident_overlay(G2DSurface *scene, const G2DSurfaceDesc &display, const gpu::DisplayPatch &panel,
+                                 const G2DRect &damage, bool patch_scene, uint64_t generation, G2DFence **completion)
+{
+    // Scene and decorated output both remain resident. The output can reuse
+    // pixels outside the damage only when it represents this very scene.
+    const bool    stable = state.overlay_output_valid && scene == state.composed_surface;
+    const G2DRect area   = stable ? damage : G2DRect{0, 0, display.width, display.height};
+    const uint32_t width = panel.source.desc.width, height = panel.source.desc.height;
+    G2DRect panel_source{0, 0, width, height};
+    const bool update_overlay = !stable || generation != state.overlay_generation;
+    if (update_overlay)
+    {
+        const G2DStatus result = upload_display_patch(panel);
+        if (result != G2D_OK) return result;
+    }
+    else
+    {
+        // Restore only the unchanged panel pixels overwritten by the scene.
+        // Reblitting the full panel would inflate the next scanout's damage.
+        const int32_t left = area.x > panel.x ? area.x : panel.x, top = area.y > panel.y ? area.y : panel.y;
+        const int64_t area_right = int64_t(area.x) + area.width, area_bottom = int64_t(area.y) + area.height;
+        const int64_t panel_right = int64_t(panel.x) + width, panel_bottom = int64_t(panel.y) + height;
+        const int64_t w = (area_right < panel_right ? area_right : panel_right) - left;
+        const int64_t h = (area_bottom < panel_bottom ? area_bottom : panel_bottom) - top;
+        panel_source = w > 0 && h > 0 ? G2DRect{left - panel.x, top - panel.y, uint32_t(w), uint32_t(h)} : G2DRect{};
+    }
+    const G2DStatus result =
+        ensure_composed_surface(&state.overlay_output, display.width, display.height, display.format);
+    if (result != G2D_OK) return result;
+
+    G2DCommand commands[3]{};
+    uint32_t   count = 0;
+    if (patch_scene)
+        commands[count++] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, scene, state.surface, damage, damage.x,
+                             damage.y, {}, 0};
+    if (area.width && area.height)
+        commands[count++] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, state.overlay_output, scene, area, area.x,
+                             area.y, {}, 0};
+    if (panel_source.width && panel_source.height)
+        commands[count++] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, state.overlay_output, state.overlay_surface,
+                             panel_source, panel.x + panel_source.x, panel.y + panel_source.y, {}, 0};
+    return g2d_submit_device_frame(commands, count, nullptr, 0, completion);
+}
+
+G2DStatus queue_composed_overlay_present()
+{
+    // A merge may have been accepted before presentation admission failed.
+    // If the panel was then hidden or suppressed, keep the dependency (it
+    // may include a scene patch) but submit the clean scene.
+    SerialOverlayFrame frame{};
+    if (state.overlay_output_pending && (graphics_permissions_active() || !serial_overlay_present_frame(&frame)))
+    {
+        state.overlay_output_pending = false;
+        state.overlay_present_generation = 0;
+    }
+    G2DSurface     *target      = state.overlay_output_pending ? state.overlay_output : state.composed_surface;
+    const auto      performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
+    const uint64_t  submitted   = gpu_now_ns();
+    const G2DStatus result      = g2d_submit_present(target, state.overlay_pending ? &state.overlay_pending : nullptr,
+                                                state.overlay_pending ? 1 : 0, &state.pending);
+    if (result != G2D_OK)
+    {
+        graphics_perf_cancel(GFXPERF_PRESENT_FENCE, performance);
+        return result; // Accepted merge work stays owned while admission retries.
+    }
+    g2d_fence_release(state.overlay_pending);
+    state.overlay_output_valid   = state.overlay_output_pending;
+    state.overlay_pending        = nullptr;
+    state.overlay_output_pending = false;
+    state.pending_performance    = performance;
+    state.framebuffer_generation = state.overlay_framebuffer_generation;
+    state.overlay_generation     = state.overlay_present_generation;
+    state.accelerated_copy_valid = false;
+    frame_timing.submit(submitted, state.overlay_framebuffer_generation);
+    __atomic_add_fetch(&state.present_stats.queued_presents, 1ULL, __ATOMIC_RELAXED);
+    return G2D_OK;
+}
+
+G2DStatus present_composed_overlay(const G2DSurfaceView &input, uint64_t framebuffer_generation,
+                                   uint64_t overlay_generation, const gpu::DisplayPatch &panel)
+{
+    if (framebuffer_generation != state.framebuffer_generation && !state.composed_damage_pending)
+    {
+        FbdevPresentUpdate update{};
+        const bool         published = fbdev_take_present_update(&update);
+        const auto        &damage    = update.damage;
+        if (!published || (!update.exact && !update.complete) || damage.x1 >= damage.x2 || damage.y1 >= damage.y2 ||
+            damage.x2 > input.desc.width || damage.y2 > input.desc.height)
+        {
+            // An unknown CPU update cannot make the stale whole mirror authoritative.
+            // Ask for a new complete scene instead of painting old pixels over it.
+            if (sht_img && !state.composed_resync_requested)
+            {
+                refresh_part_sheet(sht_img, 0, 0, input.desc.width, input.desc.height);
+                state.composed_resync_requested = true;
+            }
+            return G2D_BUSY;
+        }
+        state.composed_damage = {int32_t(damage.x1), int32_t(damage.y1), damage.x2 - damage.x1, damage.y2 - damage.y1};
+        state.composed_damage_generation = update.generation;
+        state.composed_damage_pending    = true;
+    }
+
+    if (state.composed_damage_pending && state.composed_damage.x == 0 && state.composed_damage.y == 0 &&
+        state.composed_damage.width == input.desc.width && state.composed_damage.height == input.desc.height)
+    {
+        // A full CPU publication has rebuilt the mirror. Rejoin the normal
+        // damage path rather than adding a second GPU copy to every later frame.
+        const uint64_t published = state.composed_damage_generation;
+        g2d_surface_release(state.composed_surface);
+        state.composed_surface        = nullptr;
+        state.overlay_output_valid    = false;
+        state.composed_damage_pending = state.composed_resync_requested = false;
+        const G2DStatus result = present_accelerated(input, overlay_generation != state.overlay_generation, panel);
+        if (result == G2D_OK)
+        {
+            state.framebuffer_generation = published;
+            state.overlay_generation     = overlay_generation;
+        }
+        return result;
+    }
+
+    if (state.composed_damage_pending)
+    {
+        const auto &rect = state.composed_damage;
+        const G2DStatus result = copy_composed_patch(state.surface, input, rect, rect.x, rect.y);
+        if (result != G2D_OK) return result;
+    }
+
+    state.overlay_framebuffer_generation =
+        state.composed_damage_pending ? state.composed_damage_generation : framebuffer_generation;
+    state.overlay_present_generation = overlay_generation;
+    if (panel)
+    {
+        const G2DRect area = state.composed_damage_pending ? state.composed_damage : G2DRect{};
+        const G2DStatus result =
+            submit_resident_overlay(state.composed_surface, input.desc, panel, area, state.composed_damage_pending,
+                                    overlay_generation, &state.overlay_pending);
+        if (result != G2D_OK) return result;
+    }
+    else if (state.composed_damage_pending)
+    {
+        // Patch the retained scene before presenting it. The CPU mirror is
+        // deliberately stale outside this damage, so never copy it wholesale.
+        const auto &rect = state.composed_damage;
+        const G2DCommand patch{sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA,
+                               state.composed_surface, state.surface, rect, rect.x, rect.y, {}, 0};
+        const G2DStatus result = g2d_submit_device_frame(&patch, 1, nullptr, 0, &state.overlay_pending);
+        if (result != G2D_OK) return result;
+    }
+    state.composed_damage_pending = false;
+    state.overlay_output_pending  = bool(panel);
+    return queue_composed_overlay_present();
+}
+
 } // namespace
 
 void graphics_gpu_frame_started(uint64_t now)
@@ -378,16 +716,38 @@ void graphics_gpu_frame_started(uint64_t now)
     {
         frame_timing.begin(now);
         cursor_handoff.frame_started();
+        state.direct_frame = {};
+        state.direct_frame.started_ns = now;
+        state.direct_frame.active = true;
     }
 }
 
 void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
 {
     if (!graphics_gpu_is_worker()) return;
-    const uint64_t generation = fbdev_present_generation();
-    frame_timing.ready(frame, generation);
+    const auto direct = state.direct_frame;
+    state.direct_frame = {};
+    const bool presented = direct.active && direct.presented && direct.started_ns == frame.started_ns &&
+                           frame.full && !frame.failed && state.output == Output::Accelerated &&
+                           !state.pending && !state.overlay_pending;
+    const uint64_t generation = presented ? direct.generation : fbdev_present_generation();
+    auto timing = frame;
+    timing.direct_present = presented;
+    // finish_gpu already produced the canvas before native present started.
+    // Do not charge the synchronous display wait to composition or replace its
+    // completion timestamp with the later sheet bookkeeping callback.
+    if (presented) timing.ready_ns = direct.submitted_ns;
+    frame_timing.ready(timing, generation);
     cursor_handoff.frame_ready(generation, frame.full && !frame.failed);
-    if (state.output == Output::None)
+    if (presented)
+    {
+        // A successful full scene begun after separation is already visible.
+        // No unrelated overlay/log update should be needed to enable the plane.
+        cursor_handoff.presented(generation);
+        if (frame_timing.submit(direct.submitted_ns, generation))
+            log_frame_complete(direct.completed_ns, G2D_OK, true);
+    }
+    else if (state.output == Output::None)
     {
         // No redirected display service owns this frame. sheet_present_frame
         // already copied its ready rectangles to the legacy firmware target.
@@ -424,6 +784,179 @@ bool graphics_gpu_present_stats(GraphicsGpuPresentStats *stats)
     stats->map_failures     = __atomic_load_n(&state.present_stats.map_failures, __ATOMIC_RELAXED);
     stats->present_failures = __atomic_load_n(&state.present_stats.present_failures, __ATOMIC_RELAXED);
     stats->damage_fallbacks = __atomic_load_n(&state.present_stats.damage_fallbacks, __ATOMIC_RELAXED);
+    return true;
+}
+
+uint32_t graphics_gpu_composed_format()
+{
+    if (!graphics_gpu_is_worker() || state.output != Output::Accelerated || state.pending || state.overlay_pending)
+        return 0;
+    if (!g2d_driver_capabilities()) return 0;
+    G2DSurfaceDesc desc{};
+    if (!state.surface || g2d_surface_describe(state.surface, &desc) != G2D_OK) return 0;
+    if (desc.width != state.mirror.horizontal_resolution || desc.height != state.mirror.vertical_resolution)
+        return 0;
+    return desc.format == G2D_RGBA8888 || desc.format == G2D_BGRA8888 ? desc.format : 0;
+}
+
+bool graphics_gpu_can_present_composed()
+{
+    return graphics_gpu_composed_format() != 0;
+}
+
+GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state()
+{
+    if (!graphics_gpu_is_worker() || state.output != Output::Accelerated || !state.composed_surface)
+        return GraphicsGpuComposedSceneState::Unavailable;
+    if (state.pending || state.overlay_pending || state.direct_overlay.merge || state.direct_overlay.ready)
+        return GraphicsGpuComposedSceneState::Busy;
+    return graphics_gpu_composed_format() ? GraphicsGpuComposedSceneState::Ready
+                                           : GraphicsGpuComposedSceneState::Unavailable;
+}
+
+G2DSurface *graphics_gpu_retain_composed_scene()
+{
+    if (!graphics_gpu_can_present_composed() || !state.composed_surface) return nullptr;
+    g2d_surface_retain(state.composed_surface);
+    return state.composed_surface;
+}
+
+void graphics_gpu_invalidate_composed_scene()
+{
+    if (!graphics_gpu_is_worker()) return;
+    if (state.direct_overlay.merge) g2d_fence_release(state.direct_overlay.merge);
+    state.direct_overlay = {};
+    state.overlay_output_valid = false;
+    g2d_surface_release(state.composed_surface);
+    state.composed_surface = nullptr;
+    state.composed_damage_pending = state.composed_resync_requested = false;
+    state.composed_present_waiting = false;
+    state.accelerated_copy_valid = false;
+}
+
+G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *damage)
+{
+    if (!surface) return G2D_INVALID;
+    if (!graphics_gpu_is_worker()) return G2D_BAD_CONTEXT;
+    state.composed_present_waiting = false;
+    if (state.output != Output::Accelerated || !g2d_driver_capabilities()) return G2D_DEVICE_LOST;
+    if (state.pending || state.overlay_pending)
+    {
+        state.composed_present_waiting = true;
+        return G2D_BUSY;
+    }
+    const uint32_t format = graphics_gpu_composed_format();
+    if (!format) return G2D_UNSUPPORTED;
+    G2DSurfaceDesc desc{};
+    if (g2d_surface_describe(surface, &desc) != G2D_OK || desc.width != state.mirror.horizontal_resolution ||
+        desc.height != state.mirror.vertical_resolution || desc.format != format)
+        return G2D_UNSUPPORTED;
+
+    auto &decoration = state.direct_overlay;
+    uint64_t framebuffer_generation = fbdev_present_generation();
+    const auto panel = display_overlay(desc);
+    const uint64_t overlay_generation = panel ? serial_overlay_present_generation() : 0;
+    const auto prepare = [&]() -> G2DStatus {
+        if (decoration.merge)
+        {
+            const G2DStatus status = g2d_fence_poll(decoration.merge);
+            if (status == G2D_PENDING) return status;
+            g2d_fence_release(decoration.merge);
+            decoration.merge = nullptr;
+            if (status != G2D_OK)
+            {
+                state.overlay_output_valid = false;
+                return status;
+            }
+            decoration.ready = true;
+        }
+        if (!panel || decoration.ready) return G2D_OK;
+        G2DRect area{0, 0, desc.width, desc.height};
+        if (damage && damage->x >= 0 && damage->y >= 0 && damage->width && damage->height &&
+            uint64_t(damage->x) + damage->width <= desc.width && uint64_t(damage->y) + damage->height <= desc.height)
+            area = *damage;
+        const G2DStatus status =
+            submit_resident_overlay(surface, desc, panel, area, false, overlay_generation, &decoration.merge);
+        // The panel is optional. If admission could not allocate its work,
+        // display the completed scene and let the panel service retry later.
+        if (status == G2D_NO_MEMORY) return G2D_OK;
+        if (status != G2D_OK) return status;
+        decoration.framebuffer_generation = framebuffer_generation;
+        decoration.overlay_generation     = overlay_generation;
+        return G2D_PENDING;
+    };
+    G2DStatus result = prepare();
+    // Recheck visibility on every retry, including after an async merge. A
+    // permission dialog that opened during the merge must see the clean scene.
+    const bool decorated = decoration.ready && panel && !graphics_permissions_active();
+    if (decoration.ready) framebuffer_generation = decoration.framebuffer_generation;
+    const uint64_t submitted_ns = state.direct_frame.active ? gpu_now_ns() : 0;
+    // Only the display worker submits presents. With both queued paths idle,
+    // this counter delta belongs to this acknowledged synchronous present.
+    const bool observe_partial =
+        state.pci.vendor == 0x1af4 && decorated && result == G2D_OK && !state.overlay_partial_announced;
+    const uint64_t before = observe_partial ? state.virgl.partial_scanout_pixels() : 0;
+    if (result == G2D_OK) result = g2d_present_surface(decorated ? state.overlay_output : surface);
+    state.composed_present_waiting = result == G2D_BUSY || result == G2D_PENDING;
+    if (state.composed_present_waiting) return result;
+    const uint64_t painted_generation = decoration.overlay_generation;
+    decoration = {};
+    state.overlay_output_valid = result == G2D_OK && decorated;
+    if (result == G2D_OK)
+    {
+        if (state.direct_frame.active)
+        {
+            state.direct_frame.submitted_ns = submitted_ns;
+            state.direct_frame.completed_ns = gpu_now_ns();
+            state.direct_frame.generation = framebuffer_generation;
+            state.direct_frame.presented = true;
+        }
+        g2d_surface_retain(surface);
+        g2d_surface_release(state.composed_surface);
+        state.composed_surface        = surface;
+        state.composed_damage_pending = state.composed_resync_requested = false;
+        // A later CPU publication may have arrived while decorating; leave it
+        // available to the mirror service instead of claiming it was drawn.
+        if (fbdev_present_generation() == framebuffer_generation)
+        {
+            FbdevDamageRect old_damage{};
+            fbdev_take_present_damage(&old_damage);
+        }
+        state.framebuffer_generation = framebuffer_generation;
+        state.overlay_generation = decorated ? painted_generation : 0;
+        state.accelerated_copy_valid = false;
+        state.cpu_visible            = true;
+        ++state.frames;
+        cursor_handoff.presented(state.framebuffer_generation);
+        if (observe_partial)
+        {
+            const uint64_t copied = state.virgl.partial_scanout_pixels() - before;
+            if (copied)
+            {
+                state.overlay_partial_announced = true;
+                write_serial_fmt("gpu virgl: retained overlay partial scanout pixels=%llu display=%ux%u\n",
+                                 (unsigned long long)copied, desc.width, desc.height);
+            }
+        }
+        if (!state.composed_announced)
+        {
+            state.composed_announced = true;
+            write_serial_fmt("gpu desktop: native composed frame visible width=%u height=%u\n",
+                             state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+        }
+    }
+    else if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT)
+    {
+        state.accelerated_copy_valid = false;
+        state.output                 = Output::Recovering;
+    }
+    return result;
+}
+
+bool graphics_gpu_restore_composed_scene()
+{
+    if (!graphics_gpu_is_worker() || state.output != Output::Accelerated || !state.composed_surface) return false;
+    state.overlay_generation = ~uint64_t(0);
     return true;
 }
 
@@ -504,7 +1037,9 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     // Prepare all legacy display producers BEFORE a device reset invalidates GOP.
     // Storage is deliberately never freed: a concurrent fbdev writer may have
     // captured the previous target, matching its existing nonatomic copy semantics.
-    if (!serial_overlay_set_target(&state.mirror))
+    SerialOverlayRect old_panel{};
+    const bool had_direct_panel = serial_overlay_present_bounds(&old_panel);
+    if (!serial_overlay_set_buffered_target(&state.mirror))
     {
         write_serial_string("gpu desktop: selection failed reason=overlay-target\n");
         return;
@@ -512,8 +1047,12 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (!fbdev_set_present_target(&state.mirror))
     {
         write_serial_string("gpu desktop: selection failed reason=fbdev-target\n");
+        serial_overlay_set_target(state.firmware);
         return;
     }
+    // A delayed boot takeover may have copied a directly painted panel from
+    // GOP. Republish its covered region through fbdev before consuming the mirror.
+    if (had_direct_panel) fbdev_present_region(old_panel.x1, old_panel.y1, old_panel.x2, old_panel.y2);
     result = g2d_runtime_start();
     if (result != G2D_OK)
     {
@@ -572,6 +1111,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output           = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        state.restart_eligible = pci.vendor == 0x1af4 || pci.vendor == 0x15ad;
         cursor_handoff.allow(!firmware_render && gpu::SkylakeGpu::supports(pci));
     }
     else if (state.registered)
@@ -582,6 +1122,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
                                   : gpu::SkylakeGpu::supports(pci) ? state.skylake.stop()
                                   : pci.vendor == 0x8086           ? state.haswell.stop()
                                                                    : state.vmware.stop();
+        if (stopped == G2D_OK) state.renderer_stopped = true;
         finish_failed_initialization(stopped);
     }
 }
@@ -653,6 +1194,21 @@ void graphics_gpu_service()
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
     if (state.output != Output::Accelerated) cursor_handoff.allow(false);
     if (state.output == Output::None || state.output == Output::Lost) return;
+    if (state.overlay_pending)
+    {
+        const G2DStatus result = queue_composed_overlay_present();
+        if (result != G2D_OK)
+        {
+            if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT)
+            {
+                g2d_fence_release(state.overlay_pending);
+                state.overlay_pending = nullptr;
+                state.overlay_output_pending = false;
+                state.output = Output::Recovering;
+            }
+            return;
+        }
+    }
     // A pending presentation owns this version until the queue retires it.
     if (state.pending)
     {
@@ -673,6 +1229,12 @@ void graphics_gpu_service()
         {
             ++state.frames;
             cursor_handoff.presented(state.framebuffer_generation);
+            if (state.restored_frame_pending)
+            {
+                write_serial_fmt("gpu desktop: acceleration restored frame visible attempt=%u\n",
+                                 state.restart_attempts);
+                state.restored_frame_pending = false;
+            }
             if (!state.announced)
             {
                 state.announced = true;
@@ -684,23 +1246,65 @@ void graphics_gpu_service()
     if ((state.output == Output::Accelerated || state.output == Output::FirmwareRender) &&
         !g2d_driver_capabilities())
         state.output = Output::Recovering;
+    // Drain previously accepted fences above, but do not queue a new mirror
+    // or overlay present ahead of a completed scene retry.
+    if (state.output == Output::Accelerated && state.composed_present_waiting) return;
     const uint64_t now = gpu_now_ns();
     if (now - state.last_attempt < 16666666ULL) return;
     state.last_attempt = now;
     if (state.output == Output::Recovering)
     {
+        if (state.composed_surface)
+        {
+            state.cpu_rebuild_pending    = true;
+            state.cpu_rebuild_generation = fbdev_present_generation();
+            if (sht_img)
+                refresh_part_sheet(sht_img, 0, 0, state.mirror.horizontal_resolution,
+                                   state.mirror.vertical_resolution);
+            write_serial_fmt("gpu desktop: CPU recovery awaiting complete scene\n");
+        }
+        graphics_gpu_invalidate_composed_scene();
         begin_recovery();
         if (state.output == Output::Recovering || state.output == Output::Lost) return;
     }
-    const uint64_t framebuffer_generation = fbdev_present_generation();
-    const uint64_t overlay_generation     = serial_overlay_present_generation();
+    if (state.output == Output::VirtioCpu || state.output == Output::VirtioRestarting ||
+        state.output == Output::VmwareCpu || state.output == Output::VmwareRestarting)
+    {
+        restart_acceleration(now);
+        if (state.output == Output::VirtioRestarting || state.output == Output::VmwareRestarting ||
+            state.output == Output::Recovering || state.output == Output::Lost)
+            return;
+    }
+    uint64_t       framebuffer_generation = fbdev_present_generation();
+    if (state.cpu_rebuild_pending)
+    {
+        FbdevPresentUpdate update{};
+        if (!fbdev_take_present_update(&update) || update.generation == state.cpu_rebuild_generation ||
+            !update.exact || !update.complete || update.damage.x1 || update.damage.y1 ||
+            update.damage.x2 != state.mirror.horizontal_resolution ||
+            update.damage.y2 != state.mirror.vertical_resolution)
+            return;
+        // Consume the generation captured with the complete publication. A
+        // concurrent writer may already have advanced the separate counter.
+        framebuffer_generation   = update.generation;
+        state.cpu_rebuild_pending = false;
+    }
+    const G2DSurfaceView input = mirror_view();
+    const auto panel = display_overlay(input.desc);
+    // Zero denotes clean output. Visibility can change without a new serial record.
+    const uint64_t overlay_generation = panel ? serial_overlay_present_generation() : 0;
     if (state.frames && framebuffer_generation == state.framebuffer_generation &&
         overlay_generation == state.overlay_generation)
         return;
-    const G2DSurfaceView input = mirror_view();
     if (state.output == Output::Accelerated)
     {
-        const G2DStatus result = present_accelerated(input, overlay_generation != state.overlay_generation);
+        if (state.composed_surface)
+        {
+            const G2DStatus result = present_composed_overlay(input, framebuffer_generation, overlay_generation, panel);
+            if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) state.output = Output::Recovering;
+            return; // This path publishes the generations captured by its accepted work.
+        }
+        const G2DStatus result = present_accelerated(input, overlay_generation != state.overlay_generation, panel);
         if (result != G2D_OK) return;
     }
     else
@@ -716,7 +1320,7 @@ void graphics_gpu_service()
             have_fb_damage = fbdev_take_present_damage(&fb_damage);
         if (state.output == Output::VirtioCpu)
         {
-            result = state.virtio_cpu.upload(state.cpu_scanout, input);
+            result = state.virtio_cpu.upload(state.cpu_scanout, input, panel ? &panel : nullptr);
             if (result == G2D_OK) result = state.virtio_cpu.present(state.cpu_scanout);
         }
         else if (state.output == Output::FirmwareCpu || state.output == Output::FirmwareRender)
@@ -725,7 +1329,7 @@ void graphics_gpu_service()
             const FbdevDamageRect *damage = !full_cpu_present && fb_changed && have_fb_damage ? &fb_damage : nullptr;
             if (!full_cpu_present && fb_changed && !have_fb_damage)
                 __atomic_add_fetch(&state.present_stats.damage_fallbacks, 1ULL, __ATOMIC_RELAXED);
-            result = present_firmware(input, damage);
+            result = present_firmware(input, damage, panel);
         }
         else
         {
@@ -737,7 +1341,7 @@ void graphics_gpu_service()
                           fb_damage.y2 - fb_damage.y1};
                 damage_ptr = &damage;
             }
-            result = state.vmware_cpu.present_cpu(input, damage_ptr);
+            result = state.vmware_cpu.present_cpu(input, damage_ptr, panel ? &panel : nullptr);
         }
         if (result != G2D_OK)
         {

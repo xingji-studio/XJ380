@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SvgaCpuDamageTests(unittest.TestCase):
-    def test_interior_damage_updates_moved_cursor_pixels(self):
+    def test_damage_sparse_stores_and_failed_update_retry(self):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
@@ -26,9 +26,12 @@ class SvgaCpuDamageTests(unittest.TestCase):
         )
 
         harness = r"""#include <vmware_svga.h>
+#include <display_patch.h>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 namespace gpu {
@@ -52,7 +55,7 @@ class TestVmwareSvga
     G2DStatus execute(const uint32_t *words, uint32_t count)
     {
         commands.assign(words, words + count);
-        return G2D_OK;
+        return execute_status;
     }
 
     uint32_t pixel(uint32_t x, uint32_t y) const
@@ -62,6 +65,7 @@ class TestVmwareSvga
     }
 
     std::vector<uint32_t> commands;
+    G2DStatus execute_status{G2D_OK};
     bool healthy_{true};
     uint32_t width_{}, height_{}, pitch_{}, framebuffer_offset_{}, pending_fence_{};
     volatile uint8_t *vram_{};
@@ -69,7 +73,7 @@ class TestVmwareSvga
     uint64_t cpu_shadow_bytes_{};
     bool cpu_shadow_valid_{};
 
-    G2DStatus present_cpu(const G2DSurfaceView &source, const G2DRect *damage);
+    G2DStatus present_cpu(const G2DSurfaceView &source, const G2DRect *damage, const DisplayPatch *patch = nullptr);
 };
 """ + method + r"""
 } // namespace gpu
@@ -111,7 +115,90 @@ int main()
     assert(display.pixel(7, 6) == 0xff123456);
     assert((display.commands == std::vector<uint32_t>{1, 7, 6, 1, 1}));
 
-    std::puts("VMware CPU scanout: interior damage and old/new cursor pixels PASS");
+    // A panel over the CPU scene is sampled only at scanout. A newer CPU
+    // pixel under it survives, and padded panel rows use their own pitch.
+    uint32_t panel_pixels[]{0xff010203, 0xff040506, 0, 0xff070809, 0xff0a0b0c, 0};
+    const gpu::DisplayPatch panel{{{2, 2, 12, G2D_BGRA8888, G2D_ALPHA_OPAQUE}, panel_pixels,
+                                   sizeof(panel_pixels), G2D_ACCESS_READ}, 6, 4};
+    const G2DRect panel_damage{6, 4, 2, 2};
+    assert(display.present_cpu(source, &panel_damage, &panel) == G2D_OK);
+    assert(display.pixel(6, 4) == panel_pixels[0] && display.pixel(7, 5) == panel_pixels[4]);
+    pixels[5 * width + 7] = 0xffabcd55;
+    assert(display.present_cpu(source, &panel_damage, &panel) == G2D_OK);
+    assert(display.pixel(7, 5) == panel_pixels[4]);
+    assert(display.present_cpu(source, &panel_damage) == G2D_OK);
+    assert(display.pixel(7, 5) == 0xffabcd55 && display.pixel(7, 6) == 0xff123456);
+
+    // Two changed endpoints still need one broad UPDATE, but the unchanged
+    // middle must not be written to UC VRAM. A read-only page inside the fake
+    // aperture turns an unnecessary store into a real protection fault.
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    assert(page >= 4096 && (page & (page - 1)) == 0);
+    const uint32_t wide_width = uint32_t(3 * page / sizeof(uint32_t));
+    std::vector<uint32_t> wide_pixels(wide_width, 0xff112233);
+    for (uint32_t x = 0; x < wide_width; ++x) wide_pixels[x] ^= (x * 0x010305U) & 0x00ffffffU;
+    G2DSurfaceView wide_source = source;
+    wide_source.desc = {wide_width, 1, wide_width * sizeof(uint32_t), G2D_BGRA8888, G2D_ALPHA_OPAQUE};
+    wide_source.pixels = wide_pixels.data();
+    wide_source.bytes = wide_pixels.size() * sizeof(uint32_t);
+    gpu::TestVmwareSvga wide(wide_width, 1);
+    assert(wide.present_cpu(wide_source, nullptr) == G2D_OK);
+    uintptr_t protected_page = ((reinterpret_cast<uintptr_t>(wide.vram_) + page - 1) & ~(page - 1)) + page;
+    assert(protected_page > reinterpret_cast<uintptr_t>(wide.vram_));
+    assert(protected_page + page < reinterpret_cast<uintptr_t>(wide.vram_) + wide_source.bytes);
+    assert(mprotect(reinterpret_cast<void *>(protected_page), page, PROT_READ) == 0);
+    wide_pixels.front() = 0xffaabbcc;
+    wide_pixels.back() = 0xff778899;
+    const G2DRect wide_damage{0, 0, wide_width, 1};
+    assert(wide.present_cpu(wide_source, &wide_damage) == G2D_OK);
+    assert((wide.commands == std::vector<uint32_t>{1, 0, 0, wide_width, 1}));
+    assert(mprotect(reinterpret_cast<void *>(protected_page), page, PROT_READ | PROT_WRITE) == 0);
+    for (uint32_t x = 0; x < wide_width; ++x) assert(wide.pixel(x, 0) == wide_pixels[x]);
+    wide.commands.clear();
+    assert(wide.present_cpu(wide_source, &wide_damage) == G2D_OK && wide.commands.empty());
+
+    // Dense changed runs terminate immediately before the protected page.
+    // Vary their length so every destination alignment, 16-byte store, 64-byte
+    // group and short tail is exercised without writing one unchanged pixel.
+    const uint32_t protected_x = uint32_t((protected_page - reinterpret_cast<uintptr_t>(wide.vram_)) / 4);
+    assert(mprotect(reinterpret_cast<void *>(protected_page), page, PROT_READ) == 0);
+    for (uint32_t length = 1; length <= 79; ++length)
+    {
+        const uint32_t first = protected_x - length;
+        for (uint32_t x = first; x < protected_x; ++x) wide_pixels[x] ^= 0x00ffffff;
+        const G2DRect run{int32_t(first), 0, length, 1};
+        wide.commands.clear();
+        assert(wide.present_cpu(wide_source, &run) == G2D_OK);
+        assert((wide.commands == std::vector<uint32_t>{1, first, 0, length, 1}));
+        for (uint32_t x = first; x < protected_x; ++x) assert(wide.pixel(x, 0) == wide_pixels[x]);
+    }
+    assert(mprotect(reinterpret_cast<void *>(protected_page), page, PROT_READ | PROT_WRITE) == 0);
+
+    // A failed UPDATE invalidates the shadow. Even a later small damage must
+    // rebuild the entire aperture, including an otherwise unchanged middle.
+    wide.execute_status = G2D_DEVICE_LOST;
+    wide_pixels.front() = 0xff010203;
+    assert(wide.present_cpu(wide_source, &wide_damage) == G2D_DEVICE_LOST);
+    assert(!wide.cpu_shadow_valid_);
+    reinterpret_cast<volatile uint32_t *>(wide.vram_)[wide_width / 2] = 0;
+    wide.execute_status = G2D_OK;
+    const G2DRect small_retry{0, 0, 1, 1};
+    assert(wide.present_cpu(wide_source, &small_retry) == G2D_OK);
+    assert((wide.commands == std::vector<uint32_t>{1, 0, 0, wide_width, 1}));
+    for (uint32_t x = 0; x < wide_width; ++x) assert(wide.pixel(x, 0) == wide_pixels[x]);
+
+    // RGBA input is converted into the opaque BGRA shadow before bulk stores.
+    // Alpha-only changes do not change the primary display's visible pixels.
+    wide_source.desc.format = G2D_RGBA8888;
+    for (uint32_t &pixel : wide_pixels) pixel = 0x803355aa;
+    assert(wide.present_cpu(wide_source, nullptr) == G2D_OK);
+    for (uint32_t x = 0; x < wide_width; ++x) assert(wide.pixel(x, 0) == 0xffaa5533);
+    wide_pixels[1] = 0x003355aa;
+    const G2DRect alpha_only{1, 0, 1, 1};
+    wide.commands.clear();
+    assert(wide.present_cpu(wide_source, &alpha_only) == G2D_OK && wide.commands.empty());
+
+    std::puts("VMware CPU scanout: interior damage, sparse stores and failed-update retry PASS");
 }
 """
 

@@ -49,6 +49,12 @@ class SkylakeGpu {
     {
         return firmware_output_preserved_;
     }
+    // Address/layout restoration permits a complete CPU redraw after stop;
+    // it does not assert that a lost GPU-only frame was copied back.
+    bool firmware_output_restored() const
+    {
+        return firmware_output_restored_;
+    }
     bool display_configured() const
     {
         return display_.configured();
@@ -75,7 +81,7 @@ class SkylakeGpu {
     G2DRect             scanout_damage_[2]{};
     bool                flushopt_{};
     bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{},
-        firmware_frame_saved_{};
+        firmware_frame_saved_{}, firmware_output_restored_{};
     bool                render_enabled_{}, pending_render_{};
     uint32_t            read(uint32_t offset) const;
     void                write(uint32_t offset, uint32_t value) const;

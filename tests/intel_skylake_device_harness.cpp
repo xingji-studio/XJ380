@@ -2,6 +2,8 @@
 // This exercises the real Gen9 owner and command stream, not Intel silicon.
 #include "../kmod/graphics/gpu/intel_pixel_programs.h"
 #include "../kmod/graphics/gpu/intel_skylake_backend.h"
+#include "intel_resident_frame_cases.h"
+#include "intel_resident_recovery_cases.h"
 #include <array>
 #include <cassert>
 #include <cstdarg>
@@ -999,6 +1001,23 @@ void display_flip_delay_and_recovery()
     }
 }
 
+void resident_device_frames(uint32_t format)
+{
+    Device               d;
+    d.registers[0x229c] = 0;
+    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    auto                 io       = d.io();
+    gpu::SkylakeBackend  backend;
+    const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+    intel_resident_device_frames(d, display, "skylake");
+    intel_resident_presentation_loss(d, backend, io, aperture, display, "skylake");
+    const auto visible = d.visible_scanout();
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
+    assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+}
+
 void managed_backend(bool render, bool firmware_output = false)
 {
     extern bool graphics_perf_test_enabled;
@@ -1012,6 +1031,8 @@ void managed_backend(bool render, bool firmware_output = false)
     assert(d.fills + d.copies == (render ? 18U : 8U) && d.barriers == (render ? 18U : 8U) &&
            d.fences == (render ? 10U : 2U)); // Both exact pixel and ordered transition self-tests ran.
     assert(d.render_draws == (render ? 113U : 0U) && d.render_fences == (render ? 67U : 0U));
+    gpu::IntelBatchTime sample{};
+    assert(!backend.take_trace(sample)); // The runtime sampler excludes admission probes.
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     if (firmware_output)
@@ -1085,22 +1106,19 @@ void managed_backend(bool render, bool firmware_output = false)
         }
         assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
         G2DFence *fence{};
-        graphics_perf_test_enabled = render && !frame;
+        graphics_perf_test_enabled = false;
         assert(g2d_submit_frame(commands.data(), commands.size(), nullptr, 0, &fence) == G2D_OK);
         assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
-        if (graphics_perf_test_enabled)
+        unsigned sampled = 0;
+        while (backend.take_trace(sample))
         {
-            gpu::IntelBatchTime sample{};
-            assert(backend.take_trace(sample));
-            do
-            {
-                assert(sample.sequence && sample.operations && sample.words > 24 && sample.polls);
-                assert(sample.core_sequence && sample.groups && sample.group < sample.groups && sample.pixels);
-                assert(sample.began_ns <= sample.accepted_ns && sample.accepted_ns <= sample.first_poll_ns &&
-                       sample.first_poll_ns <= sample.done_ns && sample.status == G2D_OK);
-            } while (backend.take_trace(sample));
-            assert(!backend.dropped_traces());
+            assert(sample.sequence && sample.operations == 5 && sample.words > 24 && sample.polls);
+            assert(sample.core_sequence && sample.groups == 32 && sample.group == 1 + 16 * sampled && sample.pixels);
+            assert(sample.began_ns <= sample.accepted_ns && sample.accepted_ns <= sample.first_poll_ns &&
+                   sample.first_poll_ns <= sample.done_ns && sample.status == G2D_OK);
+            ++sampled;
         }
+        assert(sampled == (render ? 2U : 0U) && !backend.dropped_traces());
         graphics_perf_test_enabled = false;
         G2DFenceInfo info{};
         assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == commands.size() && !info.cpu_commands);
@@ -1141,6 +1159,33 @@ void managed_backend(bool render, bool firmware_output = false)
             upload_count = stats.uploads;
         else
             assert(stats.uploads == upload_count); // Unchanged inputs and GPU targets remain resident.
+    }
+    if (render)
+    {
+        // RCS-only submissions use a different encoder and share the sampler.
+        const G2DCommand blend{sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, dst, src,
+                               {0, 0, 7, 6}, 0, 0, {}, 0};
+        assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
+        assert(g2d_cpu_begin(reference, G2D_ACCESS_READ_WRITE, &expected) == G2D_OK);
+        for (unsigned run = 0; run < 9; ++run)
+            assert(g2d_composite(&expected.view, 0, 0, &source.view, &blend.rect, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
+        for (unsigned run = 0; run < 9; ++run)
+        {
+            G2DFence *fence{};
+            assert(g2d_submit_frame(&blend, 1, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            g2d_fence_release(fence);
+            assert(backend.take_trace(sample) == (run % 8 == 0));
+            if (run % 8 == 0)
+                assert(sample.status == G2D_OK && sample.group == 0 && sample.groups == 1 && sample.operations == 1 &&
+                       sample.pixels == 42 && sample.sequence == sample.core_sequence);
+        }
+        assert(!backend.take_trace(sample) && !backend.dropped_traces());
+        assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &observed) == G2D_OK);
+        assert(g2d_cpu_begin(reference, G2D_ACCESS_READ, &expected) == G2D_OK);
+        assert(!std::memcmp(expected.view.pixels, observed.view.pixels, observed.view.bytes));
+        assert(g2d_cpu_end(&observed, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
     }
     const auto visible = d.visible_scanout();
     assert(g2d_trim_device_cache() == G2D_OK && d.visible_scanout() == visible);
@@ -2189,6 +2234,8 @@ int main(int argc, char **argv)
     managed_backend(true);
     managed_backend(false, true);
     managed_backend(true, true);
+    for (const auto format : {G2D_RGBA8888, G2D_BGRA8888})
+        resident_device_frames(format);
     display_admission_and_changes();
     render_ownership_and_retry();
     backend_pixel_rejection_failures();

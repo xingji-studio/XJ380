@@ -1,9 +1,11 @@
 #include <graphics/alpha_bounds.h>
 #include <graphics/accel2d.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/accel2d_image.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/diagnostic_log.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/window_gpu.h>
 #include <graphics/occlusion.h>
 #include <graphics/perf.h>
 #include <graphics/pixel_publish.h>
@@ -17,6 +19,7 @@ SHEET *ime_ct_sheet_img = NULL;
 #include <fbdev.h>
 #include <proto.hpp>
 #include <cpu/lock.h>
+#include <graphics/retained_image.h>
 bool SheetIsRefreshing = false;
 bool SheetIsCreating   = false;
 extern SHEET *mouse_ct_sheet_img;
@@ -111,7 +114,6 @@ static void sheet_flush_end()
 }
 
 static bool g_cursor_separate;
-
 bool sheet_cursor_is_separate()
 {
     return __atomic_load_n(&g_cursor_separate, __ATOMIC_ACQUIRE);
@@ -732,6 +734,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
         if (csheet->next) csheet->next->front = csheet->front;
     }
     void *buffer = csheet->buffer;
+    GfxRetainedImage *gpu_image = window_gpu_detach_locked(csheet);
     sht->sheet_num--;
     sheet_manager_note_mutation();
     SheetIsCreating = false;
@@ -741,6 +744,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
     // Detachment and generation publication retire both resources before any
     // later chunk can rediscover them. Allocation cleanup can then run with
     // the caller's IRQ state restored, without holding this metadata lock.
+    gfx_retained_image_release(gpu_image);
     free(buffer);
     memset(csheet, 0, sizeof(SHEET));
     free(csheet);
@@ -840,6 +844,7 @@ struct compose_entry
     SHEET_BUFFER *buffer;
     bool is_dock;
     G2DRect alpha_bounds;
+    WindowGpuLayer gpu;
 };
 
 // The compositor's exclusive flush gate owns this scratch storage. Reuse it
@@ -852,6 +857,56 @@ static gpu::ManagedCompositor g_managed_compositor;
 static gpu::OcclusionGrid g_sheet_occlusion;
 static uint32_t *g_sheet_occlusion_tiles;
 static size_t g_sheet_occlusion_capacity;
+// A GPU-only full-frame handoff leaves the legacy CPU canvas stale. The next
+// CPU-visible update rebuilds a complete scene from sheet snapshots before it
+// can publish a partial rectangle.
+static bool g_sheet_cpu_resync_needed;
+// Protected by the flush gate. Keep a reference to the last presented native
+// scene so screenshots do not need to recompose live (possibly unpublished)
+// window pixels or hand the display back to the CPU path.
+static G2DSurface *g_sheet_presented_gpu;
+static uint64_t g_sheet_presented_gpu_epoch;
+
+static void sheet_set_presented_gpu(G2DSurface *surface)
+{
+    if (surface) g2d_surface_retain(surface);
+    g2d_surface_release(g_sheet_presented_gpu);
+    g_sheet_presented_gpu = surface;
+    ++g_sheet_presented_gpu_epoch;
+}
+
+static void release_compose_images()
+{
+    for (size_t i = 0; i < g_compose_entry_capacity; ++i)
+        window_gpu_release_layer(&g_compose_entries[i].gpu);
+}
+
+static G2DStatus materialize_compose_images(size_t count, bool alpha_only = false)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto &entry = g_compose_entries[i];
+        if (!entry.gpu.image || (alpha_only && !entry.gpu.preserve_alpha)) continue;
+        G2DSurface *surface = gfx_retained_image_surface(entry.gpu.image);
+        G2DStatus status = g2d_readback_image(surface);
+        G2DSurfaceMap map{};
+        if (status == G2D_OK) status = g2d_cpu_wait_begin(surface, G2D_ACCESS_READ, &map, 1000000000ULL);
+        if (status != G2D_OK) return status;
+        for (int y = 0; y < entry.copy_height; ++y)
+        {
+            const auto *source = static_cast<const uint8_t *>(map.view.pixels) +
+                uint64_t(entry.gpu.source.y + entry.copy_y + y) * map.view.desc.stride_bytes +
+                uint64_t(entry.gpu.source.x + entry.copy_x) * 4;
+            const unsigned red = map.view.desc.format == G2D_BGRA8888 ? 2 : 0;
+            for (int x = 0; x < entry.copy_width; ++x)
+                entry.buffer[size_t(y) * entry.copy_width + x] =
+                    {source[x * 4 + red], source[x * 4 + 1], source[x * 4 + 2 - red],
+                     entry.gpu.preserve_alpha ? source[x * 4 + 3] : uint8_t(255)};
+        }
+        g2d_cpu_end(&map, nullptr);
+    }
+    return G2D_OK;
+}
 
 static void prepare_sheet_occlusion(const G2DRect &damage, size_t entry_count, bool enabled)
 {
@@ -872,6 +927,7 @@ static void prepare_sheet_occlusion(const G2DRect &damage, size_t entry_count, b
     for (size_t index = 0; index < entry_count; ++index)
     {
         const auto &entry = g_compose_entries[index];
+        if (entry.gpu.image) continue; // No CPU alpha scan of GPU-authoritative pixels.
         G2DSurfaceView source{};
         if (g2d_view_init_packed(&source, entry.buffer, entry.copy_width, entry.copy_height, G2D_RGBA8888,
                                  G2D_ACCESS_READ) == G2D_OK)
@@ -887,6 +943,7 @@ static bool reserve_compose_storage(size_t entries, size_t pixel_bytes)
         if (!checked_size_mul(entries, sizeof(compose_entry), &bytes)) return false;
         compose_entry *replacement = (compose_entry *)malloc(bytes);
         if (!replacement) return false;
+        for (size_t i = 0; i < entries; ++i) replacement[i] = {};
         free(g_compose_entries);
         g_compose_entries = replacement;
         g_compose_entry_capacity = entries;
@@ -928,25 +985,32 @@ static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, i
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
         if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
-        int vx0;
-        int vy0;
-        int vx1;
-        int vy1;
-        if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
-            !is_valid_sheet_buffer(st->buffer))
+        if (!is_valid_sheet_buffer(st->buffer)) continue;
+        for (unsigned layer_index = 0; layer_index < 2; ++layer_index)
         {
-            continue;
-        }
+            SHEET geometry = *st;
+            if (layer_index)
+            {
+                const WindowGpuLayer *layer = window_gpu_layer_locked(st);
+                if (!layer) continue;
+                geometry.bx += layer->x;
+                geometry.by += layer->y;
+                geometry.width = layer->source.width;
+                geometry.height = layer->source.height;
+            }
+            int vx0, vy0, vx1, vy1;
+            if (!get_sheet_damage_intersection(&geometry, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1))
+                continue;
 
-        size_t copy_pixels;
-        size_t copy_bytes;
-        if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
-            !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
-            !checked_size_add(*pixel_bytes, copy_bytes, pixel_bytes) ||
-            !checked_size_add(*entry_count, 1, entry_count))
-        {
-            unlock_sheet_manager();
-            return false;
+            size_t copy_pixels, copy_bytes;
+            if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
+                !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
+                !checked_size_add(*pixel_bytes, copy_bytes, pixel_bytes) ||
+                !checked_size_add(*entry_count, 1, entry_count))
+            {
+                unlock_sheet_manager();
+                return false;
+            }
         }
     }
 
@@ -975,47 +1039,82 @@ static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, int bex1, int bey1, in
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
         if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
-        int vx0, vy0, vx1, vy1;
-        if (!get_sheet_damage_intersection(st, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1) ||
-            !is_valid_sheet_buffer(st->buffer))
-            continue;
-        if (eligible_index++ != ordinal) continue;
-
-        size_t copy_pixels, copy_bytes;
-        if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
-            !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
-            copy_bytes > pixel_capacity || *copied_pixels >= copy_pixels)
+        if (!is_valid_sheet_buffer(st->buffer)) continue;
+        for (unsigned layer_index = 0; layer_index < 2; ++layer_index)
         {
+            SHEET geometry = *st;
+            if (layer_index)
+            {
+                const WindowGpuLayer *layer = window_gpu_layer_locked(st);
+                if (!layer) continue;
+                geometry.bx += layer->x;
+                geometry.by += layer->y;
+                geometry.width = layer->source.width;
+                geometry.height = layer->source.height;
+            }
+            int vx0, vy0, vx1, vy1;
+            if (!get_sheet_damage_intersection(&geometry, bex1, bey1, bex2, bey2, &vx0, &vy0, &vx1, &vy1))
+                continue;
+            if (eligible_index++ != ordinal) continue;
+
+            size_t copy_pixels, copy_bytes;
+            if (!checked_size_mul((size_t)(vx1 - vx0), (size_t)(vy1 - vy0), &copy_pixels) ||
+                !checked_size_mul(copy_pixels, sizeof(SHEET_BUFFER), &copy_bytes) ||
+                copy_bytes > pixel_capacity || *copied_pixels >= copy_pixels)
+            {
+                unlock_sheet_manager();
+                return false;
+            }
+
+            int copy_x = vx0 - geometry.bx;
+            int copy_y = vy0 - geometry.by;
+            int copy_width = vx1 - vx0;
+            int copy_height = vy1 - vy0;
+            *entry = {geometry.bx, geometry.by, geometry.width, geometry.height, st->type,
+                      copy_x, copy_y, copy_width, copy_height, pixels, !layer_index && st == dock_ct_sheet, {}, {}};
+            *entry_bytes = copy_bytes;
+            if (layer_index)
+            {
+                bool retained = window_gpu_snapshot_locked(st, &entry->gpu);
+                *copied_pixels = copy_pixels;
+                unlock_sheet_manager();
+                return retained;
+            }
+            size_t offset = *copied_pixels;
+            size_t budget = SHEET_SNAPSHOT_LOCK_BYTES / sizeof(SHEET_BUFFER);
+            SHEET_BUFFER *source = (SHEET_BUFFER *)st->buffer;
+            while (offset < copy_pixels && budget != 0)
+            {
+                size_t row = offset / (size_t)copy_width;
+                size_t column = offset % (size_t)copy_width;
+                size_t count = (size_t)copy_width - column;
+                if (count > copy_pixels - offset) count = copy_pixels - offset;
+                if (count > budget) count = budget;
+                memcpy(pixels + offset,
+                       source + ((size_t)copy_y + row) * st->width + (size_t)copy_x + column,
+                       count * sizeof(SHEET_BUFFER));
+                const WindowGpuLayer *gpu = window_gpu_layer_locked(st);
+                if (gpu && gpu->preserve_alpha && int64_t(copy_y + row) >= gpu->y &&
+                    int64_t(copy_y + row) < int64_t(gpu->y) + gpu->source.height)
+                {
+                    // The retained native image replaces these CPU client
+                    // pixels. Zero this snapshot only, so translucent content
+                    // is blended once instead of over the stale old client.
+                    const int64_t first = int64_t(copy_x + column);
+                    const int64_t left = first > gpu->x ? first : gpu->x;
+                    const int64_t edge = int64_t(gpu->x) + gpu->source.width;
+                    const int64_t right = first + int64_t(count) < edge ? first + int64_t(count) : edge;
+                    if (right > left)
+                        memset(pixels + offset + size_t(left - first), 0,
+                               size_t(right - left) * sizeof(SHEET_BUFFER));
+                }
+                offset += count;
+                budget -= count;
+            }
+            *copied_pixels = offset;
             unlock_sheet_manager();
-            return false;
+            return true;
         }
-
-        int copy_x = vx0 - st->bx;
-        int copy_y = vy0 - st->by;
-        int copy_width = vx1 - vx0;
-        int copy_height = vy1 - vy0;
-        *entry = {st->bx, st->by, st->width, st->height, st->type, copy_x, copy_y, copy_width, copy_height,
-                  pixels, st == dock_ct_sheet, {}};
-        *entry_bytes = copy_bytes;
-        size_t offset = *copied_pixels;
-        size_t budget = SHEET_SNAPSHOT_LOCK_BYTES / sizeof(SHEET_BUFFER);
-        SHEET_BUFFER *source = (SHEET_BUFFER *)st->buffer;
-        while (offset < copy_pixels && budget != 0)
-        {
-            size_t row = offset / (size_t)copy_width;
-            size_t column = offset % (size_t)copy_width;
-            size_t count = (size_t)copy_width - column;
-            if (count > copy_pixels - offset) count = copy_pixels - offset;
-            if (count > budget) count = budget;
-            memcpy(pixels + offset,
-                   source + ((size_t)copy_y + row) * st->width + (size_t)copy_x + column,
-                   count * sizeof(SHEET_BUFFER));
-            offset += count;
-            budget -= count;
-        }
-        *copied_pixels = offset;
-        unlock_sheet_manager();
-        return true;
     }
     unlock_sheet_manager();
     return false;
@@ -1073,38 +1172,133 @@ enum class SheetComposePhase
     Finish
 };
 
+enum class SheetFrameComposePath : uint8_t
+{
+    Cpu,
+    ManagedSync,
+    ManagedAsync,
+    DirectGpu
+};
+
+struct SheetFrameDiagnostics
+{
+    uint64_t started_ns, first_request_ns, last_request_ns;
+    uint64_t compose_ns, publish_ns, present_ns, direct_api_ns, damage_pixels_sum;
+    uint32_t requests, damage_rects;
+    uint32_t selected_cpu, selected_managed_sync, selected_managed_async, selected_direct_gpu;
+    uint32_t ready_rects, published_rects, present_calls, direct_api_ok_rects;
+    uint32_t resumes, frame_cpu_yields, compose_cpu_yields, non_cpu_yields;
+    uint32_t fallbacks, compose_failures, publish_failures;
+    int32_t fallback_first_status, fallback_last_status, compose_last_status, publish_last_status;
+    bool all_output_steps_ok;
+};
+
+struct SheetFrameContinuation
+{
+    SHEET_INFO     *sht;
+    SheetDamageRect rects[SHEET_DAMAGE_QUEUE_CAPACITY];
+    SheetDamageRect published[SHEET_DAMAGE_QUEUE_CAPACITY];
+    bool            ready[SHEET_DAMAGE_QUEUE_CAPACITY];
+    bool            direct[SHEET_DAMAGE_QUEUE_CAPACITY];
+    int             count, next;
+    bool            active, resume;
+    gpu::FrameTime  timing;
+    SheetFrameDiagnostics diagnostics;
+};
+static SheetFrameContinuation g_sheet_frame;
+
 struct SheetComposeContinuation
 {
     uint64_t          started_ns;
     GraphicsPerfStamp performance;
+    SheetDamageRect   composed_rect;
     size_t            entry_count, next_entry;
     gpu::OcclusionGrid::Cursor layer_cursor;
     int               peek_x, peek_y;
+    uint64_t          direct_api_ns;
+    G2DSurface       *ready_gpu;
     SheetComposePhase phase;
-    bool              active, managed, asynchronous, need_peek, cpu_pending;
+    SheetFrameComposePath initial_path;
+    G2DStatus         outcome;
+    bool              active, managed, asynchronous, need_peek, cpu_pending, direct_gpu, retained_gpu, direct_presented;
+    bool              waiting_gpu_scene;
 };
 static SheetComposeContinuation g_sheet_compose;
 static bool g_sheet_frame_cpu_pending;
+
+static uint64_t sheet_elapsed_ns(uint64_t start, uint64_t end)
+{
+    return end >= start ? end - start : 0;
+}
+
+static void sheet_frame_record_path(SheetFrameComposePath path)
+{
+    if (!g_sheet_frame.active) return;
+    switch (path)
+    {
+    case SheetFrameComposePath::Cpu: ++g_sheet_frame.diagnostics.selected_cpu; break;
+    case SheetFrameComposePath::ManagedSync: ++g_sheet_frame.diagnostics.selected_managed_sync; break;
+    case SheetFrameComposePath::ManagedAsync: ++g_sheet_frame.diagnostics.selected_managed_async; break;
+    case SheetFrameComposePath::DirectGpu: ++g_sheet_frame.diagnostics.selected_direct_gpu; break;
+    }
+}
+
+static void sheet_frame_emit_diagnostics(const SheetFrameDiagnostics &sample, uint64_t sequence,
+                                         uint64_t wall_ns, uint64_t completed_ns)
+{
+    const uint64_t request_queue_ns = sheet_elapsed_ns(sample.first_request_ns, sample.started_ns);
+    const uint64_t request_span_ns = sheet_elapsed_ns(sample.first_request_ns, sample.last_request_ns);
+    // This is request-to-frame-completion latency. The framebuffer/device API
+    // may still buffer or scan out the frame after this point.
+    const uint64_t request_to_frame_done_ns = sheet_elapsed_ns(sample.first_request_ns, completed_ns);
+    // Include queue and frame-pacing delay so slow local input is observable.
+    if (request_to_frame_done_ns < 8000000ULL && (sequence & 63) != 0) return;
+    graphics_diagnostics_printf(
+        "sheet frame: seq=%llu requests=%u request_span_us=%llu queue_us=%llu request_to_frame_done_us=%llu "
+        "wall_us=%llu compose_us=%llu publish_us=%llu present_call_us=%llu direct_api_us=%llu "
+        "rects=%u damage_px_sum=%llu selected_cpu=%u selected_managed_sync=%u "
+        "selected_managed_async=%u selected_direct_gpu=%u ready=%u published=%u present_calls=%u "
+        "direct_api_ok=%u resume=%u yield_frame_cpu=%u yield_compose_cpu=%u yield_non_cpu=%u "
+        "fallback=%u fallback_status=%d:%d compose_fail=%u compose_status=%d publish_fail=%u "
+        "publish_status=%d all_output_steps_ok=%u\n",
+        (unsigned long long)sequence, sample.requests,
+        (unsigned long long)(request_span_ns / 1000), (unsigned long long)(request_queue_ns / 1000),
+        (unsigned long long)(request_to_frame_done_ns / 1000), (unsigned long long)(wall_ns / 1000),
+        (unsigned long long)(sample.compose_ns / 1000), (unsigned long long)(sample.publish_ns / 1000),
+        (unsigned long long)(sample.present_ns / 1000), (unsigned long long)(sample.direct_api_ns / 1000),
+        sample.damage_rects, (unsigned long long)sample.damage_pixels_sum, sample.selected_cpu,
+        sample.selected_managed_sync, sample.selected_managed_async, sample.selected_direct_gpu,
+        sample.ready_rects, sample.published_rects, sample.present_calls, sample.direct_api_ok_rects,
+        sample.resumes, sample.frame_cpu_yields, sample.compose_cpu_yields, sample.non_cpu_yields, sample.fallbacks,
+        sample.fallback_first_status, sample.fallback_last_status, sample.compose_failures,
+        sample.compose_last_status, sample.publish_failures, sample.publish_last_status,
+        sample.all_output_steps_ok ? 1U : 0U);
+}
 
 bool sheet_cpu_work_pending()
 {
     return g_sheet_frame_cpu_pending || (g_sheet_compose.active && g_sheet_compose.cpu_pending);
 }
 
-static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect)
+static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect,
+                                        G2DStatus *result_status = nullptr)
 {
     GraphicsPerfScope performance(GFXPERF_PUBLISH);
     G2DSurfaceView composed{}, output{};
-    if (g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ) !=
-        G2D_OK)
+    G2DStatus status = g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry,
+                                            G2D_RGBA8888, G2D_ACCESS_READ);
+    if (status != G2D_OK)
+    {
+        if (result_status) *result_status = status;
         return false;
+    }
     uint8_t             *frame_buffer = fbdev_ready() ? fbdev_kernel_framebuffer() : (uint8_t *)sht->fbc->frame_buffer;
     const bool           rgb          = sht->fbc->pixel_format == PixelFormat::kRGBR;
     const G2DSurfaceDesc output_desc{sht->scrx, sht->scry, uint64_t(sht->fbc->pixels_per_scan_line) * 4,
                                      rgb ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
     const G2DRect        damage{rect.x1, rect.y1, uint32_t(rect.x2 - rect.x1), uint32_t(rect.y2 - rect.y1)};
-    G2DStatus status = g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
-                                       G2D_ACCESS_WRITE);
+    status = g2d_surface_wrap(&output, &output_desc, frame_buffer, output_desc.stride_bytes * output_desc.height,
+                              G2D_ACCESS_WRITE);
     if (status == G2D_OK)
     {
         status = gpu::publish_rgba_pixels(output, composed, damage);
@@ -1113,6 +1307,7 @@ static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &
                                rgb ? G2D_COPY_RGBA : G2D_COPY_RGB_ZERO_ALPHA, 0);
     }
     const bool result = status == G2D_OK;
+    if (result_status) *result_status = status;
     performance.finish(result, result ? uint64_t(damage.width) * damage.height * 4 : 0);
     return result;
 }
@@ -1121,10 +1316,47 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                        bool defer_publish = false)
 {
     SheetIsRefreshing = true;
+    if (resume && g_sheet_compose.waiting_gpu_scene)
+    {
+        if (graphics_gpu_composed_scene_state() == GraphicsGpuComposedSceneState::Busy) return false;
+        const SheetDamageRect pending = g_sheet_compose.composed_rect;
+        g_sheet_compose = {};
+        bex1 = pending.x1;
+        bey1 = pending.y1;
+        bex2 = pending.x2;
+        bey2 = pending.y2;
+        resume = false;
+    }
     if (!resume)
     {
+        release_compose_images();
+        const bool full_request = bex1 == 0 && bey1 == 0 && bex2 == int(sht->scrx) && bey2 == int(sht->scry);
+        bool retained_gpu = false;
+        if (g_sheet_cpu_resync_needed && !full_request && graphics_gpu_is_worker() && g2d_driver_capabilities())
+        {
+            const auto scene = graphics_gpu_composed_scene_state();
+            if (scene == GraphicsGpuComposedSceneState::Busy)
+            {
+                g_sheet_compose = {};
+                g_sheet_compose.started_ns = nanoTime();
+                g_sheet_compose.composed_rect = {bex1, bey1, bex2, bey2};
+                g_sheet_compose.waiting_gpu_scene = true;
+                g_sheet_compose.active = true;
+                return false;
+            }
+            retained_gpu = scene == GraphicsGpuComposedSceneState::Ready;
+        }
+        if (g_sheet_cpu_resync_needed && !retained_gpu)
+        {
+            bex1 = 0;
+            bey1 = 0;
+            bex2 = int(sht->scrx);
+            bey2 = int(sht->scry);
+        }
         g_sheet_compose                  = {};
         g_sheet_compose.started_ns       = nanoTime();
+        g_sheet_compose.outcome          = G2D_OK;
+        g_sheet_compose.composed_rect    = {bex1, bey1, bex2, bey2};
         g_sheet_compose.performance      = graphics_perf_begin(GFXPERF_COMPOSE);
         GraphicsPerfScope snapshot_performance(GFXPERF_SNAPSHOT);
         compose_entry *entries           = NULL;
@@ -1140,6 +1372,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             WindowLifetimeGuard snapshot_lifetime;
             for (int attempt = 0; attempt < kSnapshotAttempts && !snapshot_ready; attempt++)
             {
+                release_compose_images();
                 size_t   planned_entries     = 0;
                 size_t   planned_pixel_bytes = 0;
                 uint64_t generation          = 0;
@@ -1169,8 +1402,10 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
 
         if (!snapshot_ready)
         {
+            release_compose_images();
             graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance, 0, false);
             try_write_serial_fmt("Sheet snapshot was invalidated before capture.\n");
+            g_sheet_compose.outcome = G2D_INVALID;
             SheetIsRefreshing = false;
             refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
             return false;
@@ -1191,6 +1426,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         for (size_t i = 0; i < entry_count; ++i)
         {
             auto &entry = entries[i];
+            if (entry.gpu.image)
+            {
+                entry.alpha_bounds = {0, 0, uint32_t(entry.copy_width), uint32_t(entry.copy_height)};
+                continue;
+            }
             G2DSurfaceView view{};
             if (g2d_view_init_packed(&view, entry.buffer, entry.copy_width, entry.copy_height,
                                      G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
@@ -1199,20 +1439,48 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         g_sheet_compose.entry_count  = entry_count;
         const uint64_t damage_pixels = uint64_t(bex2 - bex1) * uint64_t(bey2 - bey1);
         g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
-                                       !graphics_gpu_prefer_cpu_compose(damage_pixels);
+                                       (retained_gpu || !graphics_gpu_prefer_cpu_compose(damage_pixels));
+        g_sheet_compose.retained_gpu = retained_gpu;
+        g_sheet_compose.direct_gpu   = g_sheet_compose.managed && graphics_gpu_can_present_composed() &&
+                                     (full_request || retained_gpu) && bex1 >= 0 && bey1 >= 0 &&
+                                     bex2 <= int(sht->scrx) && bey2 <= int(sht->scry);
+        // A direct frame may render into the previous surface. Do not expose
+        // those pixels as a successful presentation if rendering/present fails.
+        if (g_sheet_compose.direct_gpu) sheet_set_presented_gpu(nullptr);
         prepare_sheet_occlusion({bex1, bey1, uint32_t(bex2 - bex1), uint32_t(bey2 - bey1)}, entry_count,
                                  g_sheet_compose.managed);
-        g_sheet_compose.asynchronous = defer_publish && g_sheet_compose.managed;
+        g_sheet_compose.asynchronous = g_sheet_compose.managed && (defer_publish || g_sheet_compose.direct_gpu);
+        g_sheet_compose.initial_path = g_sheet_compose.direct_gpu ? SheetFrameComposePath::DirectGpu
+                                         : g_sheet_compose.asynchronous ? SheetFrameComposePath::ManagedAsync
+                                         : g_sheet_compose.managed ? SheetFrameComposePath::ManagedSync
+                                                                   : SheetFrameComposePath::Cpu;
+        g_sheet_compose.direct_api_ns = 0;
+        sheet_frame_record_path(g_sheet_compose.initial_path);
         g_sheet_compose.active       = true;
         g_sheet_compose.phase        = SheetComposePhase::Begin;
     }
 
+    // A resync may expand the caller's damage. Keep that same capture/fill/
+    // checkpoint range across every asynchronous continuation.
+    bex1 = g_sheet_compose.composed_rect.x1;
+    bey1 = g_sheet_compose.composed_rect.y1;
+    bex2 = g_sheet_compose.composed_rect.x2;
+    bey2 = g_sheet_compose.composed_rect.y2;
     G2DSurfaceView composed{};
     const G2DRect  damage{bex1, bey1, uint32_t(bex2 - bex1), uint32_t(bey2 - bey1)};
-    if (g2d_view_init_packed(&composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) !=
-        G2D_OK)
+    const G2DStatus composed_status = g2d_view_init_packed(
+        &composed, sht->temp_buffer, sht->scrx, sht->scry, G2D_RGBA8888, G2D_ACCESS_READ_WRITE);
+    if (composed_status != G2D_OK)
     {
+        if (g_sheet_compose.ready_gpu)
+        {
+            g2d_surface_release(g_sheet_compose.ready_gpu);
+            g_sheet_compose.ready_gpu = nullptr;
+            graphics_gpu_invalidate_composed_scene();
+        }
+        g_sheet_compose.outcome = composed_status;
         g_sheet_compose.active = false;
+        release_compose_images();
         graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance, 0, false);
         SheetIsRefreshing = false;
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
@@ -1226,11 +1494,35 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         G2DStatus status;
         if (g_sheet_compose.phase == SheetComposePhase::Begin)
         {
+            if (!g_sheet_compose.managed || foxland_enabled)
+            {
+                // Peek's CPU coverage mask needs actual native alpha. Ordinary
+                // GPU composition keeps these images resident without a map.
+                status = materialize_compose_images(g_sheet_compose.entry_count, g_sheet_compose.managed);
+                if (status != G2D_OK) return status;
+            }
             const bool copy_groups = graphics_gpu_prefer_copy_groups();
-            status                 = !g_sheet_compose.managed ? G2D_OK
-                                     : g_sheet_compose.asynchronous
-                                         ? g_managed_compositor.begin_async(sht->scrx, sht->scry, copy_groups)
-                                         : g_managed_compositor.begin(sht->scrx, sht->scry, copy_groups);
+            if (!g_sheet_compose.managed)
+                status = G2D_OK;
+            else if (!g_sheet_compose.asynchronous)
+                status = g_managed_compositor.begin(sht->scrx, sht->scry, copy_groups);
+            else if (!g_sheet_compose.direct_gpu)
+                status = g_managed_compositor.begin_async(sht->scrx, sht->scry, copy_groups);
+            else if (!g_sheet_compose.retained_gpu)
+                status = g_managed_compositor.begin_gpu_async(sht->scrx, sht->scry,
+                                                               graphics_gpu_composed_format());
+            else
+            {
+                G2DSurface *target = graphics_gpu_retain_composed_scene();
+                if (!target)
+                    status = G2D_BUSY;
+                else
+                {
+                    status = g_managed_compositor.begin_gpu_target_async(
+                        sht->scrx, sht->scry, graphics_gpu_composed_format(), target);
+                    g2d_surface_release(target);
+                }
+            }
             if (status != G2D_OK) return status;
             g_sheet_compose.phase = SheetComposePhase::Fill;
         }
@@ -1266,6 +1558,20 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                 while (g_sheet_occlusion.next({vx0, vy0, uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)},
                                                uint32_t(g_sheet_compose.next_entry + 1), next, visible))
                 {
+                    if (entry.gpu.image && g_sheet_compose.managed)
+                    {
+                        const G2DRect source{entry.gpu.source.x + entry.copy_x + visible.x - vx0,
+                                             entry.gpu.source.y + entry.copy_y + visible.y - vy0,
+                                             visible.width, visible.height};
+                        G2DSurface *surface = gfx_retained_image_surface(entry.gpu.image);
+                        status = entry.gpu.preserve_alpha
+                            ? g_managed_compositor.composite_surface(visible.x, visible.y, surface, source,
+                                                                      G2D_BLEND_LEGACY_SHEET)
+                            : g_managed_compositor.copy_surface(visible.x, visible.y, surface, source);
+                        if (status != G2D_OK) return status;
+                        g_sheet_compose.layer_cursor = next;
+                        continue;
+                    }
                     // Upload only visible spans; a thin exposed border must not
                     // materialize the hidden middle of a full window texture.
                     const uint64_t offset = (uint64_t(visible.y - entry.by - entry.copy_y) * entry.copy_width +
@@ -1298,6 +1604,14 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                 }
                 g_sheet_compose.layer_cursor = {};
                 if (!foxland_enabled) continue;
+                if (entry.gpu.image && !entry.gpu.preserve_alpha)
+                {
+                    // Native GPU clients are opaque; their retained image is
+                    // never scanned for alpha or blended with the Peek image.
+                    for (int y = vy0; y < vy1; ++y)
+                        memset(temp_peek_sign + size_t(y) * sht->scrx + vx0, 0, size_t(vx1 - vx0));
+                    continue;
+                }
                 for (int y = vy0; y < vy1; ++y)
                 {
                     const SHEET_BUFFER *pixels = entry.buffer + size_t(area.y + y - vy0) * entry.copy_width + area.x;
@@ -1385,16 +1699,63 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             }
             g_sheet_compose.phase = SheetComposePhase::Finish;
         }
-        return g_sheet_compose.managed ? g_managed_compositor.finish(composed, damage) : G2D_OK;
+        if (!g_sheet_compose.managed) return G2D_OK;
+        if (!g_sheet_compose.direct_gpu) return g_managed_compositor.finish(composed, damage);
+        G2DSurface *&output = g_sheet_compose.ready_gpu;
+        if (!output)
+        {
+            status = g_managed_compositor.finish_gpu(&output);
+            if (status != G2D_OK) return status;
+        }
+        const uint64_t present_started = nanoTime();
+        status = graphics_gpu_present_composed(output, &damage);
+        g_sheet_compose.direct_api_ns += sheet_elapsed_ns(present_started, nanoTime());
+        // Keep the completed canvas while display-side work retires or when
+        // the display executor is busy. Rendering this rectangle is finished.
+        if (status == G2D_BUSY || status == G2D_PENDING) return G2D_PENDING;
+        if (status == G2D_OK)
+        {
+            sheet_set_presented_gpu(output);
+            g_sheet_compose.direct_presented = true;
+            g_sheet_cpu_resync_needed        = true;
+        }
+        g2d_surface_release(output);
+        output = nullptr;
+        return status;
     };
 
     G2DStatus compose_status = advance();
     if (compose_status == G2D_PENDING) return false;
     if (compose_status != G2D_OK && g_sheet_compose.managed)
     {
+        if (g_sheet_compose.direct_gpu && g_sheet_compose.retained_gpu)
+        {
+            if (g_sheet_frame.active)
+            {
+                auto &diagnostics = g_sheet_frame.diagnostics;
+                if (diagnostics.fallbacks++ == 0) diagnostics.fallback_first_status = int32_t(compose_status);
+                diagnostics.fallback_last_status = int32_t(compose_status);
+            }
+            g_managed_compositor.discard();
+            graphics_gpu_invalidate_composed_scene();
+            g_sheet_compose.outcome = compose_status;
+            g_sheet_compose.active = false;
+            g_sheet_cpu_resync_needed = true;
+            release_compose_images();
+            graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance, 0, false);
+            SheetIsRefreshing = false;
+            refresh_part_sheet(sht, 0, 0, int(sht->scrx), int(sht->scry));
+            return false;
+        }
         // Accepted GPU work owns independent storage. Replay this unchanged
         // capture on the CPU; no live window or partially completed canvas is
         // needed, and pending/quarantined DMA remains owned by its fence.
+        if (g_sheet_frame.active)
+        {
+            auto &diagnostics = g_sheet_frame.diagnostics;
+            if (diagnostics.fallbacks++ == 0) diagnostics.fallback_first_status = int32_t(compose_status);
+            diagnostics.fallback_last_status = int32_t(compose_status);
+        }
         g_managed_compositor.discard();
         g_sheet_compose.managed = g_sheet_compose.asynchronous = false;
         g_sheet_compose.next_entry                             = 0;
@@ -1403,7 +1764,9 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         g_sheet_compose.phase                                  = SheetComposePhase::Begin;
         compose_status                                         = advance();
     }
+    g_sheet_compose.outcome = compose_status;
     g_sheet_compose.active = false;
+    release_compose_images();
     SheetIsRefreshing      = false;
     graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance,
                       compose_status == G2D_OK ? uint64_t(damage.width) * damage.height * 4 : 0,
@@ -1445,11 +1808,23 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                                  (unsigned long long)stats.cpu_commands);
         }
     }
+    if (g_sheet_compose.direct_presented)
+    {
+        // The display backend already consumed the GPU surface. There is no
+        // CPU canvas to publish for this frame; force a full scene rebuild if
+        // a later path needs CPU pixels.
+        return true;
+    }
     const SheetDamageRect rect{bex1, bey1, bex2, bey2};
     if (!defer_publish && !sheet_publish_composed_rect(sht, rect))
     {
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
+    }
+    if (!defer_publish && bex1 == 0 && bey1 == 0 && bex2 == int(sht->scrx) && bey2 == int(sht->scry))
+    {
+        g_sheet_cpu_resync_needed = false;
+        if (g_sheet_presented_gpu) sheet_set_presented_gpu(nullptr);
     }
     uint64_t flush_start_ns = g_sheet_compose.started_ns;
     uint64_t elapsed_ns = nanoTime() - flush_start_ns;
@@ -1520,17 +1895,6 @@ static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
     performance.finish(true, uint64_t(frame->x2 - frame->x1) * (frame->y2 - frame->y1) * 4);
 }
 
-struct SheetFrameContinuation
-{
-    SHEET_INFO     *sht;
-    SheetDamageRect rects[SHEET_DAMAGE_QUEUE_CAPACITY];
-    bool            ready[SHEET_DAMAGE_QUEUE_CAPACITY];
-    int             count, next;
-    bool            active, resume;
-    gpu::FrameTime  timing;
-};
-static SheetFrameContinuation g_sheet_frame;
-
 static void sheet_continue_frame()
 {
     auto &frame = g_sheet_frame;
@@ -1539,17 +1903,38 @@ static void sheet_continue_frame()
     while (frame.next < frame.count)
     {
         const SheetDamageRect &rect = frame.rects[frame.next];
+        const uint64_t compose_started = nanoTime();
+        const uint64_t direct_api_before = frame.resume ? g_sheet_compose.direct_api_ns : 0;
+        if (frame.resume) ++frame.diagnostics.resumes;
         const bool             ready =
             refresh_part_sheet_compose(frame.sht, rect.x1, rect.y1, rect.x2, rect.y2, frame.resume, true);
+        frame.diagnostics.compose_ns += sheet_elapsed_ns(compose_started, nanoTime());
+        frame.diagnostics.direct_api_ns +=
+            sheet_elapsed_ns(direct_api_before, g_sheet_compose.direct_api_ns);
         if (!ready && g_sheet_compose.active)
         {
             // Keep the exclusive capture/canvas gate, but return to the one
             // input consumer. Other flushes and screenshots cannot reuse this
             // private capture while its accepted GPU work is in flight.
             frame.resume = true;
+            if (g_sheet_compose.cpu_pending)
+                ++frame.diagnostics.compose_cpu_yields;
+            else
+                ++frame.diagnostics.non_cpu_yields;
             return;
         }
-        frame.ready[frame.next++] = ready;
+        const bool direct_presented = ready && g_sheet_compose.direct_presented;
+        frame.ready[frame.next] = ready;
+        if (ready) ++frame.diagnostics.ready_rects;
+        if (direct_presented) ++frame.diagnostics.direct_api_ok_rects;
+        if (!ready)
+        {
+            ++frame.diagnostics.compose_failures;
+            frame.diagnostics.compose_last_status = int32_t(g_sheet_compose.outcome);
+        }
+        if (ready) frame.published[frame.next] = g_sheet_compose.composed_rect;
+        frame.direct[frame.next] = direct_presented;
+        ++frame.next;
         frame.resume              = false;
         if (frame.next < frame.count && nanoTime() - started >= 2000000ULL)
         {
@@ -1557,35 +1942,62 @@ static void sheet_continue_frame()
             // of them as well, retaining the private canvas and deferring all
             // publication until the complete frame is ready.
             g_sheet_frame_cpu_pending = true;
+            ++frame.diagnostics.frame_cpu_yields;
             return;
         }
     }
     // Keep old/new cursor damage and distant rectangles in one publication.
     // Native display service runs only after all ready regions have been copied.
-    bool all_published = true;
+    bool all_output_steps_ok = true;
     for (int i = 0; i < frame.count; ++i)
-        if (frame.ready[i])
+        if (frame.direct[i])
+            continue;
+        else if (frame.ready[i])
         {
-            const auto &rect = frame.rects[i];
-            if (sheet_publish_composed_rect(frame.sht, rect))
+            const auto &rect = frame.published[i];
+            G2DStatus publish_status = G2D_OK;
+            const uint64_t publish_started = nanoTime();
+            const bool published = sheet_publish_composed_rect(frame.sht, rect, &publish_status);
+            frame.diagnostics.publish_ns += sheet_elapsed_ns(publish_started, nanoTime());
+            if (published)
+            {
+                ++frame.diagnostics.published_rects;
+                if (rect.x1 == 0 && rect.y1 == 0 && rect.x2 == int(frame.sht->scrx) &&
+                    rect.y2 == int(frame.sht->scry))
+                {
+                    g_sheet_cpu_resync_needed = false;
+                    if (g_sheet_presented_gpu) sheet_set_presented_gpu(nullptr);
+                }
+                const uint64_t present_started = nanoTime();
                 sheet_present_frame(frame.sht, &rect);
+                frame.diagnostics.present_ns += sheet_elapsed_ns(present_started, nanoTime());
+                ++frame.diagnostics.present_calls;
+            }
             else
             {
-                all_published = false;
+                all_output_steps_ok = false;
+                ++frame.diagnostics.publish_failures;
+                frame.diagnostics.publish_last_status = int32_t(publish_status);
                 refresh_part_sheet(frame.sht, rect.x1, rect.y1, rect.x2, rect.y2);
             }
         }
         else
-            all_published = false;
+            all_output_steps_ok = false;
+    const uint64_t completed_ns = nanoTime();
+    const uint64_t wall_ns = sheet_elapsed_ns(frame.diagnostics.started_ns, completed_ns);
+    frame.diagnostics.all_output_steps_ok = all_output_steps_ok;
     if (frame.timing.request.requests)
     {
-        frame.timing.ready_ns = nanoTime();
-        frame.timing.failed = !all_published;
+        frame.timing.ready_ns = completed_ns;
+        frame.timing.failed = !all_output_steps_ok;
         graphics_gpu_frame_ready(frame.timing);
     }
+    const SheetFrameDiagnostics sample = frame.diagnostics;
     frame.active = false;
     frame.sht    = NULL;
     sheet_flush_end();
+    static uint64_t sequence;
+    sheet_frame_emit_diagnostics(sample, ++sequence, wall_ns, completed_ns);
 }
 
 static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
@@ -1626,12 +2038,17 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         g_sheet_frame       = {};
         g_sheet_frame.sht   = sht;
         g_sheet_frame.count = frame_rect_count;
+        const uint64_t frame_started_ns = nanoTime();
         uint64_t frame_pixels = 0;
         for (int i = 0; i < frame_rect_count; ++i) frame_pixels += sheet_damage_rect_area(&frame_rects[i]);
+        g_sheet_frame.diagnostics.requests = uint32_t(frame_timing.requests);
+        g_sheet_frame.diagnostics.first_request_ns = frame_timing.first_ns;
+        g_sheet_frame.diagnostics.last_request_ns = frame_timing.last_ns;
+        g_sheet_frame.diagnostics.started_ns = frame_started_ns;
         if (frame_timing.requests && frame_pixels * 4 >= uint64_t(sht->scrx) * sht->scry)
         {
             g_sheet_frame.timing.request = frame_timing;
-            g_sheet_frame.timing.started_ns = nanoTime();
+            g_sheet_frame.timing.started_ns = frame_started_ns;
             g_sheet_frame.timing.width = sht->scrx;
             g_sheet_frame.timing.height = sht->scry;
             g_sheet_frame.timing.full = frame_timing.full_requests != 0;
@@ -1643,6 +2060,8 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         }
         for (int i = 0; i < frame_rect_count; ++i)
             g_sheet_frame.rects[i] = frame_rects[i];
+        g_sheet_frame.diagnostics.damage_rects = uint32_t(frame_rect_count);
+        g_sheet_frame.diagnostics.damage_pixels_sum = frame_pixels;
         g_sheet_frame.active = true;
         sheet_continue_frame();
         return;
@@ -1652,7 +2071,10 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
     {
         const SheetDamageRect &frame = frame_rects[i];
         if (refresh_part_sheet_compose(sht, frame.x1, frame.y1, frame.x2, frame.y2))
-            sheet_present_frame(sht, &frame);
+        {
+            const SheetDamageRect published = g_sheet_compose.composed_rect;
+            sheet_present_frame(sht, &published);
+        }
     }
     sheet_flush_end();
 }
@@ -1667,6 +2089,39 @@ void flush_sheet_damage_queue_now(SHEET_INFO *sht)
     flush_sheet_damage_queue_frame(sht, true);
 }
 
+// Enter with the flush gate held; return with it released.
+static bool copy_presented_gpu_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer)
+{
+    G2DSurface *scene = g_sheet_presented_gpu;
+    const uint64_t epoch = g_sheet_presented_gpu_epoch;
+    if (scene) g2d_surface_retain(scene);
+    sheet_flush_end();
+    if (!scene) return false;
+
+    // Wait for the queue with the compositor gate released. If a subsequent
+    // presentation reused the same surface during the wait, reject this read
+    // rather than copying pixels from a frame that is still being published.
+    bool captured = false;
+    if (g2d_readback_image(scene) == G2D_OK && sheet_flush_try_begin())
+    {
+        G2DSurfaceMap map{};
+        if (g_sheet_presented_gpu_epoch == epoch && g2d_cpu_begin(scene, G2D_ACCESS_READ, &map) == G2D_OK)
+        {
+            G2DSurfaceView output{};
+            const G2DRect full{0, 0, sht->scrx, sht->scry};
+            const G2DSurfaceDesc &desc = map.view.desc;
+            captured = desc.width == full.width && desc.height == full.height &&
+                       g2d_view_init_packed(&output, buffer, full.width, full.height, G2D_RGBA8888,
+                                            G2D_ACCESS_WRITE) == G2D_OK &&
+                       g2d_blit(&output, 0, 0, &map.view, &full, G2D_COPY_RGBA, 0) == G2D_OK;
+            g2d_cpu_end(&map, nullptr);
+        }
+        sheet_flush_end();
+    }
+    g2d_surface_release(scene);
+    return captured;
+}
+
 bool copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity)
 {
     if (sht == NULL || sht->temp_buffer == NULL || buffer == NULL) return false;
@@ -1678,9 +2133,8 @@ bool copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_ca
         return false;
 
     // The sheet metadata lock does not protect writes to the composed frame.
-    // Share the compositor's nonblocking gate instead; no spin lock or disabled
-    // scheduling spans this copy, and callers allocate/copy to user space outside it.
     if (!sheet_flush_try_begin()) return false;
+    if (g_sheet_cpu_resync_needed) return copy_presented_gpu_snapshot(sht, buffer);
     memcpy(buffer, sht->temp_buffer, byte_count);
     sheet_flush_end();
     return true;

@@ -10,6 +10,9 @@ class VmwareBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci);
     G2DStatus initialize(const GpuPciDevice &pci, uint32_t width, uint32_t height);
+    // Requires a fully stopped old renderer and a stopped intervening CPU
+    // display owner. Rebuilds guest tables, context and exact-pixel self-tests.
+    G2DStatus restart();
     G2DStatus install();
     G2DStatus install_display();
     G2DStatus configure_display(uint32_t width, uint32_t height);

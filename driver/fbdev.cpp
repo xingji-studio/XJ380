@@ -28,6 +28,7 @@ struct FbDevState
     spin_t                   damage_lock;
     FbdevDamageRect          damage;
     bool                     damage_pending;
+    bool                     damage_exact, damage_complete;
 };
 
 FbDevState g_fbdev{};
@@ -61,18 +62,27 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
     {
         g_fbdev.damage = {x1, y1, x2, y2};
         g_fbdev.damage_pending = true;
+        g_fbdev.damage_exact = true;
+        g_fbdev.damage_complete = false;
     }
     else
     {
+        // A bounding union can include untouched pixels between two writes.
+        // Legacy CPU owners have a complete mirror; GPU-only owners do not.
+        if (x1 != g_fbdev.damage.x1 || y1 != g_fbdev.damage.y1 ||
+            x2 != g_fbdev.damage.x2 || y2 != g_fbdev.damage.y2)
+            g_fbdev.damage_exact = false;
         if (x1 < g_fbdev.damage.x1) g_fbdev.damage.x1 = x1;
         if (y1 < g_fbdev.damage.y1) g_fbdev.damage.y1 = y1;
         if (x2 > g_fbdev.damage.x2) g_fbdev.damage.x2 = x2;
         if (y2 > g_fbdev.damage.y2) g_fbdev.damage.y2 = y2;
     }
+    if (!x1 && !y1 && x2 == g_fbdev.fbc->horizontal_resolution && y2 == g_fbdev.fbc->vertical_resolution)
+        g_fbdev.damage_complete = true;
+    __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
     spin_unlock(&g_fbdev.damage_lock);
     // Keep the development serial overlay above both compositor and fbdev page presents.
     serial_redraw_screen_overlay_part((int)x1, (int)y1, (int)x2, (int)y2);
-    __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
 }
 
 static uint8_t *fbdev_page_framebuffer(uint32_t page)
@@ -337,7 +347,16 @@ void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t
 
 bool fbdev_take_present_damage(FbdevDamageRect *damage)
 {
-    if (damage == NULL || !g_fbdev.ready) return false;
+    if (!damage) return false;
+    FbdevPresentUpdate update{};
+    if (!fbdev_take_present_update(&update)) return false;
+    *damage = update.damage;
+    return true;
+}
+
+bool fbdev_take_present_update(FbdevPresentUpdate *update)
+{
+    if (!update || !g_fbdev.ready) return false;
 
     spin_lock(&g_fbdev.damage_lock);
     if (!g_fbdev.damage_pending)
@@ -345,9 +364,11 @@ bool fbdev_take_present_damage(FbdevDamageRect *damage)
         spin_unlock(&g_fbdev.damage_lock);
         return false;
     }
-    *damage = g_fbdev.damage;
+    *update = {g_fbdev.damage, __atomic_load_n(&g_fbdev.present_generation, __ATOMIC_ACQUIRE),
+               g_fbdev.damage_exact, g_fbdev.damage_complete};
     g_fbdev.damage = {};
     g_fbdev.damage_pending = false;
+    g_fbdev.damage_exact = g_fbdev.damage_complete = false;
     spin_unlock(&g_fbdev.damage_lock);
     return true;
 }
@@ -363,8 +384,10 @@ bool fbdev_set_present_target(const FrameBufferConfig *target)
     spin_lock(&g_fbdev.damage_lock);
     g_fbdev.damage = {0, 0, g_fbdev.fbc->horizontal_resolution, g_fbdev.fbc->vertical_resolution};
     g_fbdev.damage_pending = true;
-    spin_unlock(&g_fbdev.damage_lock);
+    // Changing the destination publishes no pixels by itself.
+    g_fbdev.damage_exact = g_fbdev.damage_complete = false;
     __atomic_add_fetch(&g_fbdev.present_generation, 1ULL, __ATOMIC_RELEASE);
+    spin_unlock(&g_fbdev.damage_lock);
     return true;
 }
 

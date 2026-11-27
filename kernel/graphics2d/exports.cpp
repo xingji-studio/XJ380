@@ -1,4 +1,5 @@
 #include <dlinker.h>
+#include <graphics/retained_image.h>
 #include <graphics/accel2d.h>
 #include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_display.h>
@@ -46,3 +47,7 @@ EXPORT_SYMBOL(g2d_driver_capabilities);
 EXPORT_SYMBOL(g2d_register_image_capture);
 EXPORT_SYMBOL(g2d_capture_image);
 EXPORT_SYMBOL(g2d_readback_image);
+EXPORT_SYMBOL(gfx_retained_image_from_surface);
+EXPORT_SYMBOL(gfx_retained_image_retain);
+EXPORT_SYMBOL(gfx_retained_image_release);
+EXPORT_SYMBOL(gfx_retained_image_surface);

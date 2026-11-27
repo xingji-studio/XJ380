@@ -1,4 +1,5 @@
 #include <graphics/accel2d.h>
+#include <graphics/window/paint.h>
 #include <proto.hpp>
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_THREAD_LOCALS
@@ -15,7 +16,7 @@
 
 /**
  * @brief 显示图片（并进行混色）
- * 
+ *
  * @param sht 图层信息结构
  * @param ct_sheet 图层编号
  * @param x 放置位置
@@ -127,7 +128,8 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
                              G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
     {
         G2DRect area = {0, 0, (uint32_t)ow, (uint32_t)oh};
-        g2d_composite(&target, x, y, &source, &area, G2D_BLEND_LEGACY_COVERAGE);
+        if (!window_paint_image(csheet, x, y, source, area, G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_COVERAGE))
+            g2d_composite(&target, x, y, &source, &area, G2D_BLEND_LEGACY_COVERAGE);
     }
     free(b1);
     stbi_image_free(b);
@@ -136,7 +138,7 @@ void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, in
 
 /**
  * @brief 显示图片
- * 
+ *
  * @param sht 图层信息结构
  * @param ct_sheet 图层编号
  * @param x 放置位置
@@ -197,7 +199,8 @@ void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, 
                              G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
     {
         G2DRect area = {0, 0, (uint32_t)ow, (uint32_t)oh};
-        g2d_blit(&target, x, y, &source, &area, G2D_COPY_RGBA, 0);
+        if (!window_paint_image(csheet, x, y, source, area, G2D_OP_BLIT, G2D_COPY_RGBA))
+            g2d_blit(&target, x, y, &source, &area, G2D_COPY_RGBA, 0);
     }
     free(b1);
     stbi_image_free(b);

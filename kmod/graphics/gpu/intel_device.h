@@ -57,6 +57,12 @@ class HaswellGpu {
     {
         return firmware_output_preserved_;
     }
+    // Acknowledged stop restored the firmware address/layout. Its old pixels
+    // need not have survived a device fault; publish a complete scene first.
+    bool firmware_output_restored() const
+    {
+        return firmware_output_restored_;
+    }
     G2DStatus stop();
     bool      healthy() const
     {
@@ -82,7 +88,7 @@ class HaswellGpu {
     G2DDriverFence      pending_{};
     uint16_t            pci_command_{};
     bool                acquired_{}, power_{}, running_{}, fault_{}, firmware_output_preserved_{},
-        firmware_frame_saved_{};
+        firmware_frame_saved_{}, firmware_output_restored_{};
     bool                render_enabled_{}, pending_render_{};
     uint32_t            read(uint32_t offset) const;
     void                write(uint32_t offset, uint32_t value) const;

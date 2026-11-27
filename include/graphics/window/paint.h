@@ -2,6 +2,7 @@
 
 #include <syscall/pxapi.h>
 #include <xpaint.h>
+#include <graphics/accel2d.h>
 
 struct WindowPaintCall
 {
@@ -14,6 +15,13 @@ struct WindowPaintCall
 
 bool window_paint_is_handle(uint64_t handle);
 WINDOW_HANDLE *window_paint_resolve(uint64_t handle);
+// Fills and image copies may defer pixels in the owning transaction. Other
+// consumers use resolve(), which completes older commands before CPU access.
+WINDOW_HANDLE *window_paint_resolve_deferred(uint64_t handle);
+bool window_paint_fill(WINDOW_HANDLE *handle, const G2DRect &rect, G2DColor color);
+bool window_paint_image(SHEET *sheet, int32_t x, int32_t y, const G2DSurfaceView &source,
+                        const G2DRect &rect, uint32_t type, uint32_t mode);
+bool window_paint_flush(WINDOW_HANDLE *handle);
 bool window_paint_refresh(WINDOW_HANDLE *handle, int x1, int y1, int x2, int y2);
 int64_t window_paint_control(uint64_t operation, uint64_t handle, uint64_t first, uint64_t second);
 void window_paint_forget_window(WINDOWLS *window);

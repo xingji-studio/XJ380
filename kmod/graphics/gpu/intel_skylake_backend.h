@@ -31,6 +31,10 @@ class SkylakeBackend {
     {
         return device_.firmware_output_preserved();
     }
+    bool firmware_output_restored() const
+    {
+        return device_.firmware_output_restored();
+    }
     G2DStatus stop();
     bool      take_trace(IntelBatchTime &sample)
     {
@@ -75,6 +79,12 @@ class SkylakeBackend {
     uint64_t                  trace_core_sequence_{}, trace_pixels_{};
     uint32_t                  trace_group_{}, trace_groups_{};
     IntelBatchTimes           trace_records_{};
+    bool                      sample_render_batch()
+    {
+        // Skip startup probes. Ordinary desktop work and GFXPERF share the
+        // same sparse in-memory sampling; only the display worker drains it.
+        return checked_ && !(trace_count_++ & 7U);
+    }
     G2DStatus                 self_test(uint64_t generation = ~uint64_t(75));
     G2DStatus                 disable_render();
     G2DStatus                 render_probe(bool &pixel_mismatch, uint64_t generation);

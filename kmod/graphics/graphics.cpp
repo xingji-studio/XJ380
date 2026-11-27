@@ -151,6 +151,8 @@ void serial_show_screen_overlay_now()
     SerialOverlayRect restore{};
     if (serial_overlay_service_visibility(&restore))
     {
+        // A GPU-only canvas is newer than the legacy framebuffer pages.
+        if (graphics_gpu_restore_composed_scene()) return;
         // The diagnostic overlay only touches GOP, never the backing pages.
         // Restore the active fbdev page, including a fullscreen application's
         // page; otherwise ask the compositor to repaint the covered rectangle.

@@ -25,7 +25,7 @@ int main()
                     uint8_t(i==0 ? 255 : i==4 ? (y>H-56 ? 255 : 0) :
                     (x<8 || x>=w-8 || y<36 || y>=h-8 ? 123 : 255))};
         layers[i] = {i ? &layers[i-1] : nullptr, storage[i].data(), w, h,
-                     uint32_t(i==0 || i==4 ? FixedSheetType : 1), xs[i], ys[i], i+1<N ? &layers[i+1] : nullptr};
+                     uint32_t(i==0 || i==4 ? FixedSheetType : 1), xs[i], ys[i], i+1<N ? &layers[i+1] : nullptr, 0};
     }
     framebuffer.assign(W*H, {});
     FrameBufferConfig config{framebuffer.data(), W, PixelFormat::kRGBR};

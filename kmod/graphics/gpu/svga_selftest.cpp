@@ -104,6 +104,7 @@ G2DStatus VmwareBackend::self_test()
     guest_.release(src);
     guest_.release(dst);
     free(storage);
+    if (status == G2D_OK) write_serial_fmt("gpu svga: exact-pixel self-test status=0\n");
     return status;
 }
 
