@@ -13,6 +13,10 @@ class VirglBackend {
     // Called by the display owner after unregister, acknowledged reset and
     // retirement of the previous generation's resources. Repeats device self-tests.
     G2DStatus restart();
+    bool startup_display_query_timed_out() const
+    {
+        return device_.startup_display_query_timed_out();
+    }
     G2DStatus install();
     G2DStatus install_display();
     // Configure once during display takeover, before registration. No live modesetting yet.

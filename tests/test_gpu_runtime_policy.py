@@ -1,4 +1,4 @@
-"""Execute Intel startup policy against independently failing renderer/display callbacks."""
+"""Execute GPU startup policy against independently failing renderer/display callbacks."""
 import os
 from pathlib import Path
 import shutil
@@ -12,17 +12,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GpuRuntimePolicyTests(unittest.TestCase):
-    def test_failed_initialization_keeps_ram_output_after_acknowledged_stop(self):
+    def test_failed_initialization_and_startup_retry_respect_display_ownership(self):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         enum = function(source, "enum class Output") + ";\n"
-        policy = function(source, "void finish_failed_initialization(")
+        policy = "\n".join(function(source, signature) for signature in (
+            "void finish_failed_initialization(", "void restart_acceleration("))
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-cpu-output-") as folder:
             work = Path(folder)
             (work / "policy.inc").write_text(policy)
             (work / "output.inc").write_text(enum)
+            (work / "restart_mode.inc").write_text(function(source, "enum class RestartMode") + ";\n")
             (work / "policy.cpp").write_text('''#include <cassert>
 #include <cstdint>
 #include <initializer_list>
@@ -37,17 +39,55 @@ struct Pci { uint16_t vendor, device; };
 namespace gpu {
 struct SkylakeGpu { static bool supports(Pci pci) { return pci.device == 0x1916; } };
 }
-struct State
+static unsigned cpu_stops, gpu_restarts, releases;
+static G2DStatus cpu_stop, gpu_start;
+static bool display_query_timeout;
+struct Renderer
 {
+    G2DStatus restart() { assert(cpu_stop == G2D_OK && cpu_stops && releases); ++gpu_restarts; return gpu_start; }
+    bool startup_display_query_timed_out() const { return display_query_timeout; }
+    G2DStatus configure_display(uint32_t, uint32_t) { return G2D_OK; }
+    G2DStatus install() { return G2D_OK; }
+    G2DStatus install_display() { return G2D_OK; }
+};
+struct CpuOutput
+{
+    G2DStatus stop() { ++cpu_stops; return cpu_stop; }
+    void release(void *surface) { assert(cpu_stop == G2D_OK && surface); ++releases; }
+};
+struct DisplayState
+{
+#include "restart_mode.inc"
     Pci pci;
     Backend skylake, haswell;
     const void *firmware;
     Output output;
+    RestartMode restart_mode{};
+    Renderer virgl{}, vmware{};
+    CpuOutput virtio_cpu{}, vmware_cpu{};
+    struct { uint32_t horizontal_resolution, vertical_resolution; } mirror{};
+    void *cpu_scanout{};
+    bool cpu_visible{}, restart_wait_logged{}, renderer_stopped{}, registered{}, restored_frame_pending{};
+    bool accelerated_copy_valid{};
+    uint32_t restart_attempts{};
+    uint64_t retry_after{}, framebuffer_generation{}, overlay_generation{};
 } state;
 static unsigned cpu_starts, target_changes;
 static int firmware, mirror;
 static const void *fb_target, *overlay_target;
-static void start_cpu_output() { ++cpu_starts; state.output = Output::FirmwareCpu; }
+static G2DStatus cpu_start;
+static void start_cpu_output()
+{
+    ++cpu_starts;
+    state.output = cpu_start != G2D_OK ? Output::Lost :
+                   state.pci.vendor == 0x1af4 ? Output::VirtioCpu : Output::FirmwareCpu;
+    state.cpu_scanout = state.output == Output::VirtioCpu ? &mirror : nullptr;
+    state.cpu_visible = false;
+    state.retry_after = 0;
+}
+static void begin_recovery() { start_cpu_output(); }
+static void write_serial_string(const char *) {}
+static void write_serial_fmt(const char *, ...) {}
 static void serial_overlay_set_target(const void *p) { ++target_changes; overlay_target = p; }
 static void fbdev_set_present_target(const void *p) { ++target_changes; fb_target = p; }
 #include "policy.inc"
@@ -61,7 +101,7 @@ int main()
                          {device == 0x0416 && preserved}, &firmware, Output::None};
                 cpu_starts = target_changes = 0;
                 fb_target = overlay_target = &mirror;
-                finish_failed_initialization(stop);
+                finish_failed_initialization(stop, false);
                 if (stop != G2D_OK)
                 {
                     assert(state.output == Output::Lost && !cpu_starts && !target_changes);
@@ -76,6 +116,72 @@ int main()
                     assert(state.output == Output::None && !cpu_starts && target_changes == 2 &&
                            fb_target == &firmware && overlay_target == &firmware);
             }
+
+    using Mode = DisplayState::RestartMode;
+    const auto initialize = [](G2DStatus renderer_stop, G2DStatus fallback, bool timeout) {
+        state = {};
+        state.pci.vendor = 0x1af4;
+        cpu_starts = cpu_stops = gpu_restarts = releases = 0;
+        cpu_start = fallback;
+        finish_failed_initialization(renderer_stop, timeout);
+    };
+    for (const auto stop : {G2D_OK, G2D_TIMED_OUT})
+        for (const auto fallback : {G2D_OK, G2D_NO_MEMORY})
+            for (const bool timeout : {false, true})
+            {
+                initialize(stop, fallback, timeout);
+                const bool cpu_ready = stop == G2D_OK && fallback == G2D_OK;
+                assert(cpu_starts == (stop == G2D_OK ? 1u : 0u));
+                assert(state.output == (cpu_ready ? Output::VirtioCpu : Output::Lost));
+                assert(state.restart_mode == (cpu_ready && timeout ? Mode::StartupDisplayQuery : Mode::Disabled));
+            }
+
+    initialize(G2D_OK, G2D_OK, true);
+    restart_acceleration(1);
+    assert(!state.retry_after && !cpu_stops && !gpu_restarts);
+    state.cpu_visible = true;
+    restart_acceleration(10);
+    assert(state.retry_after == 2000000010ULL);
+    restart_acceleration(state.retry_after - 1);
+    assert(!cpu_stops && !gpu_restarts);
+    cpu_stop = G2D_TIMED_OUT;
+    restart_acceleration(state.retry_after);
+    assert(state.output == Output::VirtioRestarting && cpu_stops == 1 && !releases && !gpu_restarts);
+    assert(state.cpu_scanout && state.restart_attempts == 1);
+    cpu_stop = gpu_start = G2D_OK;
+    restart_acceleration(state.retry_after + 1);
+    assert(cpu_stops == 2 && releases == 1 && gpu_restarts == 1 && !state.cpu_scanout);
+    assert(state.output == Output::Accelerated && state.registered && state.restored_frame_pending);
+    assert(state.restart_mode == Mode::Runtime && state.restart_attempts == 1);
+
+    initialize(G2D_OK, G2D_OK, true);
+    gpu_start = G2D_UNSUPPORTED;
+    display_query_timeout = false;
+    state.cpu_visible = true;
+    restart_acceleration(100);
+    restart_acceleration(state.retry_after);
+    assert(state.output == Output::VirtioCpu && state.restart_mode == Mode::Disabled);
+    state.cpu_visible = true;
+    restart_acceleration(100000000000ULL);
+    assert(cpu_stops == 1 && gpu_restarts == 1 && !state.retry_after);
+
+    initialize(G2D_OK, G2D_OK, true);
+    gpu_start = G2D_TIMED_OUT;
+    display_query_timeout = true;
+    uint64_t now = 1;
+    for (const uint64_t delay : {2ULL, 8ULL, 30ULL})
+    {
+        assert(state.output == Output::VirtioCpu && !state.cpu_visible);
+        state.cpu_visible = true;
+        restart_acceleration(now);
+        assert(state.retry_after == now + delay * 1000000000ULL);
+        now = state.retry_after;
+        restart_acceleration(now);
+    }
+    state.cpu_visible = true;
+    restart_acceleration(now + 90000000000ULL);
+    assert(state.output == Output::VirtioCpu && !state.retry_after && state.restart_attempts == 3);
+    assert(cpu_stops == 3 && gpu_restarts == 3 && releases == 3);
 }
 ''')
             binary = work / "policy"

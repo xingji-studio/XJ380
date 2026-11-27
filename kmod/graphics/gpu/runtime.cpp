@@ -35,6 +35,13 @@ enum class Output
 };
 struct DisplayState
 {
+    enum class RestartMode
+    {
+        Disabled,
+        StartupDisplayQuery,
+        Runtime
+    };
+
     const FrameBufferConfig *firmware{};
     FrameBufferConfig        mirror{};
     GpuPciDevice             pci{};
@@ -80,10 +87,11 @@ struct DisplayState
     } direct_frame;
     void                    *renderer{};
     Output                   output{Output::None};
+    RestartMode              restart_mode{RestartMode::Disabled};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{}, retry_after{};
     uint32_t                 restart_attempts{};
     bool                     registered{}, selected{}, announced{}, renderer_stopped{}, cpu_bound{}, cpu_visible{};
-    bool                     restart_eligible{}, restart_wait_logged{}, restored_frame_pending{};
+    bool                     restart_wait_logged{}, restored_frame_pending{};
     bool                     accelerated_copy_valid{};
     bool                     composed_announced{};
     // Only the input owner accesses these flags; the display worker uses the
@@ -319,7 +327,7 @@ G2DStatus start_cpu_output()
     return result;
 }
 
-void finish_failed_initialization(G2DStatus stopped)
+void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 {
     if (stopped == G2D_OK)
     {
@@ -339,7 +347,14 @@ void finish_failed_initialization(G2DStatus stopped)
             }
         }
         else
+        {
             start_cpu_output();
+            if (retry_display_query && state.output == Output::VirtioCpu)
+            {
+                state.restart_mode = DisplayState::RestartMode::StartupDisplayQuery;
+                write_serial_string("gpu desktop: startup acceleration retry enabled after VirGL display query timeout\n");
+            }
+        }
     }
     else
         state.output = Output::Lost;
@@ -375,11 +390,14 @@ void begin_recovery()
 
 void restart_acceleration(uint64_t now)
 {
-    constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
-    const bool         virtio   = state.pci.vendor == 0x1af4;
+    using RestartMode = DisplayState::RestartMode;
+    constexpr uint64_t delays[]      = {2000000000ULL, 8000000000ULL, 30000000000ULL};
+    constexpr uint32_t max_attempts = sizeof(delays) / sizeof(delays[0]);
+    const bool         virtio       = state.pci.vendor == 0x1af4;
     if (state.output == Output::VirtioCpu || state.output == Output::VmwareCpu)
     {
-        if (!state.restart_eligible || !state.cpu_visible || state.restart_attempts >= 3) return;
+        if (state.restart_mode == RestartMode::Disabled || !state.cpu_visible || state.restart_attempts >= max_attempts)
+            return;
         if (!state.retry_after)
         {
             state.retry_after = now + delays[state.restart_attempts];
@@ -412,6 +430,8 @@ void restart_acceleration(uint64_t now)
     }
     state.renderer_stopped = false;
     result                 = virtio ? state.virgl.restart() : state.vmware.restart();
+    const bool display_query_timeout =
+        virtio && result == G2D_TIMED_OUT && state.virgl.startup_display_query_timed_out();
     if (result == G2D_OK)
         result =
             virtio
@@ -424,14 +444,20 @@ void restart_acceleration(uint64_t now)
     if (result == G2D_OK)
     {
         state.output                 = Output::Accelerated;
+        state.restart_mode           = RestartMode::Runtime;
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
     }
     else
     {
+        if (state.restart_mode == RestartMode::StartupDisplayQuery && !display_query_timeout)
+        {
+            state.restart_mode = RestartMode::Disabled;
+            write_serial_fmt("gpu desktop: startup acceleration retry stopped status=%d\n", int(result));
+        }
         begin_recovery();
-        if (state.restart_attempts == 3)
+        if (state.restart_attempts == max_attempts)
             write_serial_fmt("gpu desktop: acceleration retry budget exhausted; CPU recovery selected\n");
     }
 }
@@ -1110,8 +1136,9 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     write_serial_fmt("gpu desktop: initialize vendor=%x device=%x status=%d\n", pci.vendor, pci.device, int(result));
     if (result == G2D_OK)
     {
-        state.output           = firmware_render ? Output::FirmwareRender : Output::Accelerated;
-        state.restart_eligible = pci.vendor == 0x1af4 || pci.vendor == 0x15ad;
+        state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
+            state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(!firmware_render && gpu::SkylakeGpu::supports(pci));
     }
     else if (state.registered)
@@ -1123,7 +1150,8 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
                                   : pci.vendor == 0x8086           ? state.haswell.stop()
                                                                    : state.vmware.stop();
         if (stopped == G2D_OK) state.renderer_stopped = true;
-        finish_failed_initialization(stopped);
+        finish_failed_initialization(stopped, pci.vendor == 0x1af4 && result == G2D_TIMED_OUT &&
+                                                  state.virgl.startup_display_query_timed_out());
     }
 }
 

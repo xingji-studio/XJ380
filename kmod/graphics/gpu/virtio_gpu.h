@@ -21,6 +21,12 @@ class VirtioGpu {
     G2DStatus start(const GpuPciDevice &pci, bool enable_3d = true);
     // Same PCI binding, after acknowledged reset and release of all old handles.
     G2DStatus restart(bool enable_3d = true);
+    // Result of the initial display query after negotiating VirGL. Retained
+    // across stop so the display worker can decide after reset acknowledgement.
+    bool startup_display_query_timed_out() const
+    {
+        return startup_display_query_timed_out_;
+    }
     G2DStatus open_context(uint32_t id);
     G2DStatus select_context(uint32_t id);
     G2DStatus attach_context(VirtioResource *resource);
@@ -69,7 +75,7 @@ class VirtioGpu {
     uint32_t        capset_bytes_{}, next_resource_{}, context_{}, contexts_{}, width_{1024}, height_{768}, scanouts_{};
     uint64_t        next_fence_{}, pending_token_{}, pending_fence_{};
     G2DDriverFence  pending_ticket_{};
-    bool            healthy_{}, stopped_{true};
+    bool            healthy_{}, stopped_{true}, startup_display_query_timed_out_{};
     G2DStatus       rpc(void *request, uint32_t bytes, uint32_t expected, void *response, uint32_t capacity);
     G2DStatus       command(void *request, uint32_t bytes);
     G2DStatus       finish_start();

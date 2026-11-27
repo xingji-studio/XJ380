@@ -9,6 +9,8 @@ extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
 namespace gpu {
 namespace {
 // Wire definitions follow the OASIS VirtIO 1.2 GPU protocol. See NOTICE and docs/GRAPHICS_GPU.md.
+constexpr uint64_t kVirglFeature = 1ULL << 0;
+
 struct Header
 {
     uint32_t type, flags;
@@ -141,14 +143,16 @@ G2DStatus VirtioGpu::command(void *request, uint32_t bytes)
 
 G2DStatus VirtioGpu::start(const GpuPciDevice &pci, bool enable_3d)
 {
+    startup_display_query_timed_out_ = false;
     if (!stopped_ || resources_ || capset_) return G2D_BUSY;
-    G2DStatus status = transport_.initialize(pci, 0, enable_3d ? 1 : 0);
+    G2DStatus status = transport_.initialize(pci, 0, enable_3d ? kVirglFeature : 0);
     if (status != G2D_OK) return status;
     return finish_start();
 }
 
 G2DStatus VirtioGpu::restart(bool enable_3d)
 {
+    startup_display_query_timed_out_ = false;
     if (!stopped_ || capset_ || pending_token_) return G2D_BUSY;
     if (!transport_.reset_complete()) return G2D_DEVICE_LOST;
     for (auto *resource = resources_; resource; resource = resource->next)
@@ -162,7 +166,7 @@ G2DStatus VirtioGpu::restart(bool enable_3d)
         gpu_dma_release(&orphan->backing);
         free(orphan);
     }
-    const G2DStatus status = transport_.restart(0, enable_3d ? 1 : 0);
+    const G2DStatus status = transport_.restart(0, enable_3d ? kVirglFeature : 0);
     if (status != G2D_OK) return status;
     return finish_start();
 }
@@ -174,7 +178,11 @@ G2DStatus VirtioGpu::finish_start()
     Header      request{0x100, 0, 0, 0, 0};
     DisplayInfo info{};
     G2DStatus   status = rpc(&request, sizeof(request), 0x1101, &info, sizeof(info));
-    if (status != G2D_OK) return status;
+    if (status != G2D_OK)
+    {
+        startup_display_query_timed_out_ = status == G2D_TIMED_OUT && (transport_.features() & kVirglFeature);
+        return status;
+    }
     status = transport_.config32(8, &scanouts_);
     if (status != G2D_OK || !scanouts_ || scanouts_ > 16)
     {
@@ -197,7 +205,7 @@ G2DStatus VirtioGpu::finish_start()
     };
     status = command(&disabled, sizeof(disabled));
     if (status != G2D_OK) return status;
-    if (!(transport_.features() & 1)) return G2D_OK; // Standard 2D supports display and transfers only.
+    if (!(transport_.features() & kVirglFeature)) return G2D_OK; // Standard 2D supports display and transfers only.
     uint32_t capsets = 0;
     status           = transport_.config32(12, &capsets);
     if (status != G2D_OK || capsets > 64)
