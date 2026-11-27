@@ -61,7 +61,8 @@ extern "C" inline void g2d_surface_release(G2DSurface *surface) { assert(!surfac
 #include <base.h>
 #include <graphics/accel2d.h>
 struct PaintBatch {};
-inline bool paint_batch_fill(PaintBatch **, const G2DSurfaceView &, const G2DRect &, G2DColor) { return false; }
+inline bool paint_batch_fills(PaintBatch **, const G2DSurfaceView &, const G2DRect *, uint32_t, G2DColor)
+{ return false; }
 inline bool paint_batch_image(PaintBatch **, const G2DSurfaceView &, int32_t, int32_t,
                               const G2DSurfaceView &, const G2DRect &, uint32_t, uint32_t) { return false; }
 inline bool paint_batch_seed(PaintBatch **, G2DSurface *, const G2DRect &) { assert(false); return false; }

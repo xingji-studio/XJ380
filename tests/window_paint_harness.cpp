@@ -279,6 +279,12 @@ static void draw_rect(SHEET_INFO *, SHEET *sheet, int x1, int y1, int x2, int y2
     const G2DRect area{x1, y1, uint32_t(x2 - x1 + 1), uint32_t(y2 - y1 + 1)};
     assert(g2d_fill_rect(&target, &area, {color.r, color.g, color.b, color.a}) == G2D_OK);
 }
+static bool can_access_sheet_buffer(SHEET *sheet)
+{
+    assert(!spin_depth);
+    return sheet && sheet->buffer;
+}
+#include <paint_legacy_line.inc>
 #include <paint_fill.inc>
 
 static void *get_sheet_buffer(SHEET_INFO *, SHEET *sheet) { return sheet->buffer; }
@@ -672,6 +678,87 @@ static void test_resident_transactions()
     worker_context = true;
     puts("PASS resident native paint: immutable frames, zero warm uploads/downloads, busy admission retry/deadline, "
          "alpha, partial damage, OOM, cancel and lost-seed rejection");
+}
+
+static void test_resident_strokes()
+{
+    worker_context = false;
+    pump_paint_worker = true;
+    reset_window();
+    FakeDevice device;
+    device.install_native();
+    const G2DDisplayOps display{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present, nullptr};
+    assert(g2d_register_display(&device, &display) == G2D_OK);
+    device.fail_download = true;
+    uint64_t token = begin();
+    gpu_fills(token, 8, 0x112233ff);
+    assert(!finish_device(token));
+    const unsigned uploads = device.uploads, submits = device.native_submits;
+    G2DQueueStats before{}, after{};
+    assert(g2d_queue_stats(&before) == G2D_OK);
+    token = begin();
+    {
+        WindowPaintCall call(XAPI_DRAW_RECT, token);
+        assert(call.valid);
+        assert(do_xapi_DrawRect_fill(token, 2, 2, 51, 37, 0x729347ff));
+        assert(do_xapi_DrawRect(token, width + 7, 20, 4, 2, 0x9246397f)); // Reversed and clipped.
+        assert(do_xapi_DrawLine(token, 51, 10, 6, 10, 0x85a71200));
+        assert(do_xapi_DrawLine(token, 30, 36, 30, 3, 0x116e91b1));
+        assert(do_xapi_DrawRect(token, 18, 23, 18, 23, 0xd13e95ff)); // One pixel.
+        assert(do_xapi_DrawRect(token, 17, 26, 24, 27, 0xe08f5f40)); // No interior rows.
+        assert(!do_xapi_DrawRect(token, width, 1, width + 3, 3, 0xbead4fff));
+    }
+    assert(device.native_submits == submits && !device.downloads);
+
+    // EndPaint clips the recorded strips against the patch, without changing
+    // the unpublished pixels directly outside the requested damage.
+    assert(do_xapi_RefreshPartWindow(token, 12 + 5, 27 + 1, 12 + 55, 27 + 40));
+    assert(!finish_device(token));
+    assert(device.native_submits == submits + 1 && device.uploads == uploads && !device.downloads);
+    assert(g2d_queue_stats(&after) == G2D_OK && after.cpu_commands == before.cpu_commands);
+    assert(after.device_commands - before.device_commands == 9); // Seed, eight visible fills.
+
+    WindowGpuLayer frame = retained_layer();
+    assert(g2d_present_surface(gfx_retained_image_surface(frame.image)) == G2D_OK);
+    std::vector<SHEET_BUFFER> expected(sw * sh, {3, 3, 3, 3});
+    SHEET oracle = source;
+    oracle.buffer = expected.data();
+    const SHEET_BUFFER base{0x11, 0x22, 0x33, 0xff};
+    draw_rect(sht_img, &oracle, 12, 27, 12 + width - 1, 27 + height - 1, base);
+    draw_rect(sht_img, &oracle, 12 + 2, 27 + 2, 12 + 51, 27 + 37, {0x72, 0x93, 0x47, 0xff});
+    const SHEET_BUFFER border{0x92, 0x46, 0x39, 0x7f};
+    draw_line(sht_img, &oracle, 12 + 4, 27 + 2, 12 + width - 1, 27 + 2, border);
+    draw_line(sht_img, &oracle, 12 + 4, 27 + 20, 12 + width - 1, 27 + 20, border);
+    draw_line(sht_img, &oracle, 12 + 4, 27 + 2, 12 + 4, 27 + 20, border);
+    draw_line(sht_img, &oracle, 12 + width - 1, 27 + 2, 12 + width - 1, 27 + 20, border);
+    draw_line(sht_img, &oracle, 12 + 51, 27 + 10, 12 + 6, 27 + 10, {0x85, 0xa7, 0x12, 0});
+    draw_line(sht_img, &oracle, 12 + 30, 27 + 36, 12 + 30, 27 + 3, {0x11, 0x6e, 0x91, 0xb1});
+    draw_line(sht_img, &oracle, 12 + 18, 27 + 23, 12 + 18, 27 + 23, {0xd1, 0x3e, 0x95, 0xff});
+    draw_line(sht_img, &oracle, 12 + 17, 27 + 26, 12 + 24, 27 + 26, {0xe0, 0x8f, 0x5f, 0x40});
+    draw_line(sht_img, &oracle, 12 + 17, 27 + 27, 12 + 24, 27 + 27, {0xe0, 0x8f, 0x5f, 0x40});
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x)
+            if (x < 5 || x >= 55 || y < 1 || y >= 40) expected[(y + 27) * sw + x + 12] = base;
+    assert(!std::memcmp(expected.data(), device.scanout.data(), expected.size() * 4));
+
+    // A group that does not fit needs a barrier before any edge can be
+    // recorded. A failed seed readback must leave the published frame intact.
+    token = begin();
+    gpu_fills(token, G2D_MAX_COMMANDS - 3, 0x334455ff);
+    assert(!do_xapi_DrawRect(token, 3, 4, 14, 15, 0xff2f3fff));
+    assert(finish_device(token) == -EIO && device.downloads);
+    WindowGpuLayer current = retained_layer();
+    assert(current.image == frame.image);
+    window_gpu_release_layer(&current);
+    window_gpu_release_layer(&frame);
+    device.fail_download = false;
+
+    window_paint_process_exit(&process);
+    free_window_pixels();
+    device.remove();
+    pump_paint_worker = false;
+    worker_context = true;
+    puts("PASS resident rectangle edges and axial lines with exact clipping, RGBA, order and barrier failure");
 }
 
 static void test_retained_resize()
@@ -1178,6 +1265,7 @@ int main()
     test_gpu_transactions();
     test_gpu_images();
     test_resident_transactions();
+    test_resident_strokes();
     test_retained_resize();
     test_retained_snapshot_boundaries();
 }

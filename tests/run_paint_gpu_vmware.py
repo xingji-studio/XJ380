@@ -103,7 +103,7 @@ def main():
                                    for row in resident), resident
                         assert any(not row['patch'] and row['seed'] == 1 and row['fills'] >= 1 and row['blits'] >= 2 and
                                    row['composites'] >= 1 for row in resident), resident
-                        assert any(row['patch'] and row['seed'] == 1 and row['fills'] == 2 and
+                        assert any(row['patch'] and row['seed'] == 1 and row['fills'] == 7 and
                                    row['blits'] == 2 and row['composites'] == 1 for row in resident), resident
                         assert any(row['patch'] and row['seed'] == 1 and row['fills'] == 1 and
                                    row['blits'] == row['composites'] == 0 for row in resident), resident

@@ -147,7 +147,7 @@ bool execute_device_batch(PaintBatch *batch, const G2DSurfaceView &target)
     return true;
 }
 
-bool prepare_batch(PaintBatch **batch, const G2DSurfaceView &target)
+bool prepare_batch(PaintBatch **batch, const G2DSurfaceView &target, uint32_t additional = 1)
 {
     if (!*batch)
     {
@@ -155,7 +155,7 @@ bool prepare_batch(PaintBatch **batch, const G2DSurfaceView &target)
         if (!*batch) return false;
     }
     // Leave one slot for a device-to-device seed copy at the publication boundary.
-    if ((*batch)->count == G2D_MAX_COMMANDS - 1 && !paint_batch_flush(*batch, target)) return false;
+    if ((*batch)->count + additional >= G2D_MAX_COMMANDS && !paint_batch_flush(*batch, target)) return false;
     return !(*batch)->failed;
 }
 
@@ -336,21 +336,27 @@ G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &t
     return G2D_OK;
 }
 
-bool paint_batch_fill(PaintBatch **batch, const G2DSurfaceView &target, const G2DRect &rect, G2DColor color)
+bool paint_batch_fills(PaintBatch **batch, const G2DSurfaceView &target, const G2DRect *rects,
+                       uint32_t count, G2DColor color)
 {
-    if (!batch) return false;
-    // The XAPI caller clips inclusive coordinates to the client first. Keep
-    // the recorder strict so later copies cannot use unvalidated coordinates.
-    if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height || uint64_t(rect.x) + rect.width > target.desc.width ||
-        uint64_t(rect.y) + rect.height > target.desc.height || !(g2d_driver_capabilities() & G2D_CAP_FILL))
-    {
-        paint_batch_flush(*batch, target);
+    if (!batch || !rects || !count || count >= G2D_MAX_COMMANDS || !(g2d_driver_capabilities() & G2D_CAP_FILL))
         return false;
+    // The XAPI caller clips inclusive coordinates to the client first. Keep
+    // the recorder strict and validate the whole primitive before queuing it.
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const G2DRect &rect = rects[i];
+        if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height ||
+            uint64_t(rect.x) + rect.width > target.desc.width || uint64_t(rect.y) + rect.height > target.desc.height)
+            return false;
     }
-    if (!prepare_batch(batch, target)) return false;
-    G2DCommand &command = (*batch)->commands[(*batch)->count++];
-    command             = {sizeof(G2DCommand), G2D_OP_FILL, 0, nullptr, nullptr, rect, 0, 0, color, 0};
-    record_damage(*batch, rect);
+    if (!prepare_batch(batch, target, count)) return false;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        G2DCommand &command = (*batch)->commands[(*batch)->count++];
+        command             = {sizeof(G2DCommand), G2D_OP_FILL, 0, nullptr, nullptr, rects[i], 0, 0, color, 0};
+        record_damage(*batch, rects[i]);
+    }
     return true;
 }
 

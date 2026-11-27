@@ -434,9 +434,27 @@ int do_xapi_DrawPoint(uint64_t handle, uint32_t x, uint32_t y, uint32_t color)
     return true;
 }
 
+static bool xapi_draw_fills(WINDOW_HANDLE *handle, SHEET *sheet, const G2DRect *rects, uint32_t count, uint32_t color)
+{
+    const G2DColor rgba{uint8_t(color >> 24), uint8_t(color >> 16), uint8_t(color >> 8), uint8_t(color)};
+    const bool     recorded = window_paint_fills(handle, rects, count, rgba);
+    if (!recorded && !window_paint_flush(handle)) return false;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const G2DRect &rect   = rects[i];
+        const int      right  = rect.x + int(rect.width);
+        const int      bottom = rect.y + int(rect.height);
+        if (!recorded)
+            draw_rect(sht_img, sheet, rect.x, rect.y, right - 1, bottom - 1, {rgba.r, rgba.g, rgba.b, rgba.a});
+        xapi_mark_window_dirty(handle, rect.x, rect.y, right, bottom);
+    }
+    return true;
+}
+
 int do_xapi_DrawLine(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
+    WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
+                                                               : xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
 
     SHEET *sheet = NULL;
@@ -447,6 +465,14 @@ int do_xapi_DrawLine(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
     if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
 
     if (!clip_window_line(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
+    if (x1 == x2 || y1 == y2)
+    {
+        // The inclusive rasterized line is one row or column of RGBA copies.
+        if (!clip_window_rect(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
+        const G2DRect area{int(x1) + base_x, int(y1) + base_y, x2 - x1 + 1, y2 - y1 + 1};
+        return xapi_draw_fills(WindowHandle, sheet, &area, 1, color);
+    }
+    if (!window_paint_flush(WindowHandle)) return false;
     draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
                (uint8_t)((color) & 0xFF)});
@@ -471,20 +497,13 @@ int do_xapi_DrawRect_fill(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2
 
     if (!clip_window_rect(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
     const G2DRect fill_area{(int)x1 + base_x, (int)y1 + base_y, x2 - x1 + 1, y2 - y1 + 1};
-    const G2DColor fill_color{(uint8_t)(color >> 24), (uint8_t)(color >> 16), (uint8_t)(color >> 8), (uint8_t)color};
-    if (!window_paint_fill(WindowHandle, fill_area, fill_color))
-        draw_rect(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
-                           (int)y2 + base_y + 1);
-
-    return true;
+    return xapi_draw_fills(WindowHandle, sheet, &fill_area, 1, color);
 }
 
 int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
+    WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
+                                                               : xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
 
     SHEET *sheet = NULL;
@@ -495,23 +514,20 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
     if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
 
     if (!clip_window_rect(&x1, &y1, &x2, &y2, content_w, content_h)) return false;
-    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y1 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y2 + base_y, (int)x2 + base_x, (int)y2 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-
-    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x1 + base_x, (int)y2 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    draw_line(sht_img, sheet, (int)x2 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
-                           (int)y2 + base_y + 1);
-
-    return true;
+    const int      left   = int(x1) + base_x, top = int(y1) + base_y;
+    const int      right  = int(x2) + base_x, bottom = int(y2) + base_y;
+    const uint32_t width  = x2 - x1 + 1, height = y2 - y1 + 1;
+    if (width == 1 || height == 1)
+    {
+        const G2DRect area{left, top, width, height};
+        return xapi_draw_fills(WindowHandle, sheet, &area, 1, color);
+    }
+    // Disjoint strips preserve the border and leave the interior untouched.
+    const G2DRect edges[] = {
+        {left, top, width, 1}, {left, bottom, width, 1}, {left, top + 1, 1, height - 2},
+        {right, top + 1, 1, height - 2},
+    };
+    return xapi_draw_fills(WindowHandle, sheet, edges, height > 2 ? 4 : 2, color);
 }
 
 // int do_xapi_DrawCircle_fill(uint64_t handle, uint32_t x, uint32_t y, uint32_t radius, uint32_t color) {

@@ -62,6 +62,10 @@ static void resident_paint()
             xapi_WriteBuffer(surface, 188, 110, 32, 32, rgb);
             xapi_DrawPNG(surface, 172, 112, 16, 8, (char *)"/system/resources/g2d-alpha.png");
             xapi_DrawRect(surface, 196, 120, 203, 127, 0x4678aaffU, true);
+            // The patch clips one entire edge and both reversed lines.
+            xapi_DrawRect(surface, 174, 110, 194, 134, 0x2ec85abdU, false);
+            xapi_DrawLine(surface, 220, 136, 181, 136, 0x78a412ffU);
+            xapi_DrawLine(surface, 208, 145, 208, 125, 0x1e74cb79U);
         }
         else
             // A retained 16x12 update must not download the whole old image
@@ -111,6 +115,10 @@ static void verify_resident()
                 if (x >= 188 && y >= 110) expected = {37, (UINT8)(((y - 110) * 32 + x - 188) * 5), 151, 255};
                 if (x < 188 && y >= 112 && y < 120) continue;
                 if (x >= 196 && x < 204 && y >= 120 && y < 128) expected = {70, 120, 170, 255};
+                if (x <= 194 && (y == 110 || y == 134 || (x == 194 && y > 110 && y < 134)))
+                    expected = {46, 200, 90, 189};
+                if (x >= 181 && y == 136) expected = {120, 164, 18, 255};
+                if (x == 208 && y >= 125) expected = {30, 116, 203, 121};
             }
             if (x >= 250 && x < 266 && y >= 160 && y < 172) expected = {17, 210, 85, 255};
             if (memcmp(&expected, pixels + y * 320 + x, sizeof(expected))) ++mismatches;

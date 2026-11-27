@@ -204,12 +204,12 @@ static PaintState *acquire_target(const SHEET *sheet)
     return state;
 }
 
-bool window_paint_fill(WINDOW_HANDLE *handle, const G2DRect &rect, G2DColor color)
+bool window_paint_fills(WINDOW_HANDLE *handle, const G2DRect *rects, uint32_t count, G2DColor color)
 {
     if (!handle || !handle->is_paint_surface) return false;
     PaintState *state = acquire_target(handle->WindowNodePtr->w_sheet);
     if (!state) return false;
-    bool recorded = paint_batch_fill(&state->fill_batch, paint_view(state), rect, color);
+    bool recorded = paint_batch_fills(&state->fill_batch, paint_view(state), rects, count, color);
     release_state(state);
     return recorded;
 }

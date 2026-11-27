@@ -266,10 +266,13 @@ inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->m
             stub("paint_text.inc", "\n\n".join(function(font, name) for name in
                  ("void put_bitmap(", "void ttf_draw_legacy(")))
             gui = (ROOT / "kernel/syscall/xapi/xgui.cpp").read_text()
+            sheet = (ROOT / "graphics/draw_sheet.cpp").read_text()
+            stub("paint_legacy_line.inc", function(sheet, "void draw_line(").replace("SHEET_INFO *sht,", "SHEET_INFO *,"))
             stub("paint_fill.inc", "\n\n".join(function(gui, name) for name in
                  ("static bool xapi_window_content_bounds(", "static uint32_t clamp_window_coord(",
-                  "static bool clip_window_rect(",
-                  "static void xapi_mark_window_dirty(", "int do_xapi_DrawRect_fill(")) + "\n")
+                  "static bool clip_window_rect(", "static bool clip_window_line(", "static void xapi_mark_window_dirty(",
+                  "static bool xapi_draw_fills(", "int do_xapi_DrawRect_fill(", "int do_xapi_DrawRect(",
+                  "int do_xapi_DrawLine(")) + "\n")
             stub("paint_image.inc", "\n\n".join(function(gui, name) for name in
                  ("static bool clip_window_region(", "static int xapi_paint_write_buffer(",
                   "void do_xapi_WriteBuffer(", "void do_xapi_WriteBufferA(")) + "\n")
