@@ -56,6 +56,16 @@ struct thread_control_block
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
 static lock_queue *pcb_group_queue;
+static tcb_t found_thread(pcb_t process, int tid)
+{
+    std::lock_guard<std::mutex> lock(process->thread_queue->lock.mutex);
+    queue_foreach(process->thread_queue, node)
+    {
+        auto *thread = static_cast<tcb_t>(node->data);
+        if (thread->tid == static_cast<size_t>(tid)) return thread;
+    }
+    return nullptr;
+}
 static bool scheduler_is_enabled() { return true; }
 static std::atomic<unsigned> parked{0};
 static std::function<void()> before_park;
@@ -265,6 +275,23 @@ int main()
     user_region(&affinity, sizeof(affinity));
     assert(sys_sched_getaffinity(0, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
     assert(int64_t(sys_sched_getaffinity(0, 1, &affinity, regs)) == -EINVAL);
+
+    lock_node affinity_thread{&tasks[0], nullptr};
+    lock_node affinity_process{&process, nullptr};
+    lock_queue affinity_processes;
+    affinity_processes.head = &affinity_process;
+    pcb_group_queue = &affinity_processes;
+    threads.head = &affinity_thread;
+    main_task.tid = 31;
+    affinity = 0;
+    assert(sys_sched_getaffinity(31, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 0;
+    assert(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 0;
+    assert(int64_t(sys_sched_getaffinity(32, sizeof(affinity), &affinity, regs)) == -ESRCH && affinity == 0);
+    main_task.tid = 1;
+    threads.head = nullptr;
+    pcb_group_queue = nullptr;
     clone_args clone = {};
     user_region(&clone, sizeof(clone));
     clone.flags = 0x10f00; clone.pidfd = (uint64_t)&processor;

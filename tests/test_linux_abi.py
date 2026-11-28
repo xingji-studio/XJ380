@@ -36,6 +36,8 @@ class LinuxAbiTests(unittest.TestCase):
             (work / "syscalls.inc").write_text(function(source, "sys_(getcpu,") + "\n" +
                                                  function(source, "sys_(uname,") + "\n" +
                                                  function(source, "sys_(clone3,") + "\n" +
+                                                 function(source, "static bool scheduler_query_is_current(") + "\n" +
+                                                 function(source, "static bool scheduler_affinity_target_exists(") + "\n" +
                                                  function(source, "sys_(sched_getaffinity,") + "\n" +
                                                  stack_size + "\n" +
                                                  function(source, "sys_(prlimit64,"))
