@@ -138,8 +138,14 @@ static uint64_t clone_stack, clone_flags;
 static uint64_t thread_clone(X64_REGS *, uint64_t flags, uint64_t stack, int *, int *, uint64_t)
 { clone_stack = stack; clone_flags = flags; return 99; }
 static page_directory_t *current_user_pagedir() { return current->parent_group->pagedir; }
+static pcb_t found_pcb(int pid)
+{
+    pcb_t process = current->parent_group;
+    return process->pid == size_t(pid) ? process : nullptr;
+}
 static size_t get_cpu_num() { return 4; }
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+struct rlimit { uint64_t rlim_cur, rlim_max; };
 #define KN_NAME "XSK"
 #define OS_VERSION "native-test-version"
 #define unlikely(value) (value)
@@ -226,6 +232,11 @@ int main()
     alignas(16) uint8_t entry[1024] = {};
     X64_REGS *regs = (X64_REGS *)(entry + 512);
     regs->cs = 0x23; regs->ss = 0x1b; regs->rip = 0x401000; regs->rax = 1234; regs->rflags = 0x202;
+    constexpr uint64_t rlimit_stack = 3;
+    struct rlimit limit = {};
+    user_region(&limit, sizeof(limit));
+    assert(sys_prlimit64(0, rlimit_stack, nullptr, &limit, regs) == 0);
+    assert(limit.rlim_cur == CONFIG_USER_STACK_SIZE && limit.rlim_max == CONFIG_USER_STACK_SIZE);
     utsname identity;
     user_region(&identity, sizeof(identity));
     assert(sys_uname(&identity, regs) == 0);

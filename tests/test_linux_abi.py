@@ -1,4 +1,4 @@
-"""Exercise the production futex and Linux signal implementation with checked adapters."""
+"""Exercise the production Linux ABI with checked adapters."""
 import os
 from pathlib import Path
 import re
@@ -31,17 +31,23 @@ class LinuxAbiTests(unittest.TestCase):
             (work / "signals.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/syscall/signal.cpp"))
             (work / "futex.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
+            proto = (ROOT / "OpenXJ380/include/proto.hpp").read_text()
+            stack_size = re.search(r"^#define BIG_USER_STACK\b.*", proto, re.M).group()
             (work / "syscalls.inc").write_text(function(source, "sys_(getcpu,") + "\n" +
                                                  function(source, "sys_(uname,") + "\n" +
                                                  function(source, "sys_(clone3,") + "\n" +
-                                                 function(source, "sys_(sched_getaffinity,"))
+                                                 function(source, "sys_(sched_getaffinity,") + "\n" +
+                                                 stack_size + "\n" +
+                                                 function(source, "sys_(prlimit64,"))
             executable = work / "linux-abi"
             subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-pthread", "-O1", "-g",
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                            "-DCONFIG_USER_STACK_SIZE=12582912",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
                             str(ROOT / "tests/linux_abi_harness.cpp"), "-o", str(executable)], check=True)
             subprocess.run([str(executable)], check=True, timeout=20,
-                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"})
+                           env={**os.environ, "ASAN_OPTIONS": os.environ.get(
+                                'XJ380_HARNESS_ASAN_OPTIONS', "detect_leaks=1:halt_on_error=1")})
 
 
 if __name__ == "__main__":
