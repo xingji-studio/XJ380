@@ -35,6 +35,7 @@ class HaswellGpu {
     // Acquire only an inactive direct/GGTT RCS. No unknown firmware context is
     // reset or stolen. Unsupported admission leaves the BLT owner usable.
     G2DStatus       enable_render();
+    G2DStatus       disable_render();
     G2DStatus       prepare_compute(uint32_t pages, IntelComputeStorage *storage);
     G2DStatus       submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     bool            render_enabled() const

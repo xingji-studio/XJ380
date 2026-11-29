@@ -375,6 +375,25 @@ G2DStatus HaswellGpu::enable_render()
     return G2D_OK;
 }
 
+G2DStatus HaswellGpu::disable_render()
+{
+    if (!healthy() || !(read(kAck) & 1)) return lose(G2D_DEVICE_LOST);
+    if (pending_.sequence || display_.configured()) return G2D_BUSY;
+    if (!render_enabled_) return G2D_OK;
+    const G2DStatus stopped = render_.stop();
+    if (stopped != G2D_OK) return lose(stopped);
+    render_enabled_ = pending_render_ = false;
+    IntelGttAllocation **allocations[]{&compute_, &render_status_, &render_commands_};
+    for (auto **allocation : allocations)
+    {
+        if (!*allocation) continue;
+        const G2DStatus released = arena_.release(*allocation);
+        if (released != G2D_OK) return lose(released);
+        *allocation = nullptr;
+    }
+    return G2D_OK;
+}
+
 G2DStatus HaswellGpu::prepare_compute(uint32_t pages, IntelComputeStorage *storage)
 {
     if (!storage || !pages || pages > G2D_MAX_COMMANDS * 2) return G2D_INVALID;

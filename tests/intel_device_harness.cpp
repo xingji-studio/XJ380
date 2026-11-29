@@ -44,7 +44,7 @@ struct Device
     uint32_t render_draws{}, render_fences{}, render_submissions{}, render_copies{};
     uint32_t fail_allocation{};
     bool     boot_ready{true}, wake_refused{}, sleep_refused{}, consume{true};
-    bool     corrupt_render_tail{}, corrupt_render_pixels{};
+    bool     corrupt_render_tail{}, corrupt_render_pixels{}, refuse_render_disable{};
     bool     refuse_flip{};
     uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
 
@@ -144,6 +144,7 @@ struct Device
         if (offset == kRenderStart || offset == kRenderHead) assert(!(d.registers[kRenderControl] & 1));
         if (offset == kControl && (value & 1))
             assert((d.registers[kMode] & (1U << 8)) && (d.pci[1] & 4) && d.memory.size() >= 2);
+        if (offset == kRenderControl && !(value & 1) && d.refuse_render_disable) return;
         d.registers[offset] = value;
         if (offset == kTail && (d.registers[kControl] & 1)) d.registers[kMode] &= ~(1U << 9);
         if (offset == kRenderTail && (d.registers[kRenderControl] & 1))
@@ -1413,13 +1414,46 @@ void render_ownership()
             assert(pixel == 0x80cf3363U);
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     }
-    Device              d(1, true);
-    gpu::HaswellBackend backend;
-    auto                io  = d.io();
-    d.corrupt_render_pixels = true;
-    assert(backend.initialize(d.descriptor(), &io) == G2D_DEVICE_LOST);
-    assert(backend.install() == G2D_DEVICE_LOST); // Failed exact pixels never publish the capability.
-    assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
+    {
+        Device              d(1, true);
+        gpu::HaswellBackend backend;
+        auto                io       = d.io();
+        const auto          aperture = d.firmware_display(83, 37, 384, G2D_BGRA8888);
+        const G2DSurfaceDesc display{83, 37, 384, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
+        d.corrupt_render_pixels = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        assert(d.render_submissions == 1 && d.fences == 4 && d.memory.size() == 4);
+        assert(!(d.registers[kRenderControl] & 1) && (d.registers[kControl] & 1) && (d.registers[kAck] & 1));
+        bool blt_started = false;
+        for (const auto &write : d.writes)
+            if (write[0] == kControl)
+            {
+                assert(!blt_started); // No subsequent BCS control write during RCS fallback.
+                blt_started = (write[1] & 1) != 0;
+            }
+        assert(blt_started);
+        assert(backend.install() == G2D_OK && g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+        G2DSurface *frame{};
+        assert(g2d_surface_create(&display, &frame) == G2D_OK);
+        const G2DCommand fill{sizeof(G2DCommand), G2D_OP_FILL, 0, frame, nullptr,
+                              {0, 0, display.width, display.height}, 0, 0, {207, 51, 99, 128}, 0};
+        G2DFence *fence{};
+        assert(g2d_submit_frame(&fill, 1, nullptr, 0, &fence) == G2D_OK);
+        assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+        G2DFenceInfo info{};
+        assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == 1 && !info.cpu_commands);
+        g2d_fence_release(fence);
+        assert(g2d_present_surface(frame) == G2D_OK);
+        const auto visible = d.visible_scanout();
+        uint32_t pixel{};
+        std::memcpy(&pixel, visible.data(), sizeof(pixel));
+        assert(pixel == 0x80cf3363U && d.render_submissions == 1);
+        g2d_surface_release(frame);
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
+        assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
+        std::puts("Haswell RCS pixel rejection: retained BLT admission, GPU fill and firmware scanout passed");
+    }
 }
 
 void render_quarantine()
@@ -1461,6 +1495,23 @@ void render_quarantine()
         int status{};
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
+
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child)
+    {
+        Device              d(1, true);
+        gpu::HaswellBackend backend;
+        auto                io = d.io();
+        d.corrupt_render_pixels = d.refuse_render_disable = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_DEVICE_LOST);
+        assert(backend.install() == G2D_DEVICE_LOST && d.render_submissions == 1 && d.fences == 2);
+        assert(d.memory.size() == 9 && d.releases == 4);
+        assert((d.registers[kRenderControl] & 1) && (d.registers[kControl] & 1) && (d.registers[kAck] & 1));
+        _Exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 void quarantine()

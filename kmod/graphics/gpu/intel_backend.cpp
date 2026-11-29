@@ -73,9 +73,25 @@ G2DStatus HaswellBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
         if (admission == G2D_OK)
         {
             write_serial_fmt("gpu haswell: RCS max_root_threads=%u\n", device_.render_threads());
-            result          = render_self_test();
+            IntelSurface *rejected[2]{};
+            result          = render_self_test(rejected);
             render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu haswell: RCS exact-pixel self-test status=%d\n", int(result));
+            if (rejected[0])
+            {
+                // Only a mismatch after successful fence and readback reaches
+                // here. Retire RCS before releasing its last test targets.
+                result = device_.disable_render();
+                write_serial_fmt("gpu haswell: RCS pixel rejection disable status=%d\n", int(result));
+                for (auto *surface : rejected)
+                    if (result == G2D_OK) result = device_.release(surface);
+                if (result == G2D_OK)
+                {
+                    // BCS retains its ring and may not reuse the original tickets.
+                    result = self_test(~uint64_t(77));
+                    write_serial_fmt("gpu haswell: retained BLT self-test status=%d\n", int(result));
+                }
+            }
         }
         else if (admission != G2D_UNSUPPORTED)
             result = admission;
@@ -417,7 +433,7 @@ G2DStatus HaswellBackend::stop()
     return result;
 }
 
-G2DStatus HaswellBackend::self_test()
+G2DStatus HaswellBackend::self_test(uint64_t generation)
 {
     uint64_t sequence = 0;
     for (uint32_t format = G2D_RGBA8888; format <= G2D_BGRA8888; ++format)
@@ -449,7 +465,7 @@ G2DStatus HaswellBackend::self_test()
                              op.alpha_threshold};
             if (result == G2D_OK) result = g2d_execute(&cpu);
         }
-        const G2DDriverFence ticket{~uint64_t(75), ++sequence};
+        const G2DDriverFence ticket{generation, ++sequence};
         if (result == G2D_OK) result = encode(operations, 3, ticket);
         if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
         if (result == G2D_OK) pending_ = {};
@@ -462,7 +478,7 @@ G2DStatus HaswellBackend::self_test()
     return G2D_OK;
 }
 
-G2DStatus HaswellBackend::render_self_test()
+G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
 {
     // Device acceptance uses all 65536 source/destination alpha pairs, byte
     // order conversion, every exact mode, row padding and GPU source snapshots.
@@ -509,6 +525,8 @@ G2DStatus HaswellBackend::render_self_test()
                                              "byte=%u expected=%u observed=%u\n",
                                              format, swap, mode, uint32_t(alias), byte, uint32_t(expected[byte]),
                                              uint32_t(observed[byte]));
+                            rejected[0] = src;
+                            rejected[1] = dst;
                             result = G2D_DEVICE_LOST;
                             break;
                         }
