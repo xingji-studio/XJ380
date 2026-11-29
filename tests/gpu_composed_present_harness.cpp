@@ -714,6 +714,15 @@ void resident_overlay(uint16_t vendor, uint32_t format)
     // back to the deliberately stale CPU mirror.
     const G2DColor overlay_next{210, 25, 60, 0};
     paint_panel(overlay_next);
+    if (vendor == 0x15ad)
+    {
+        const auto displayed = state.overlay_generation;
+        clock_ns += 20000000;
+        graphics_gpu_service(true);
+        assert(device.presents == 2 && !state.pending && !state.overlay_pending);
+        assert(state.overlay_generation == displayed && device.uploads == uploads);
+        check_pixel(device, 45, 35, overlay_color);
+    }
     service_display();
     assert(device.presents == 3);
     check_damage(panel);

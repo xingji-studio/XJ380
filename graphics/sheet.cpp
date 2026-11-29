@@ -1280,6 +1280,14 @@ bool sheet_cpu_work_pending()
     return g_sheet_frame_cpu_pending || (g_sheet_compose.active && g_sheet_compose.cpu_pending);
 }
 
+bool sheet_full_scene_pending()
+{
+    const auto &frame = g_sheet_frame;
+    if (!frame.active || frame.count != 1) return false;
+    const auto &area = frame.rects[0];
+    return area.x1 == 0 && area.y1 == 0 && area.x2 == int(frame.sht->scrx) && area.y2 == int(frame.sht->scry);
+}
+
 static bool sheet_publish_composed_rect(SHEET_INFO *sht, const SheetDamageRect &rect,
                                         G2DStatus *result_status = nullptr)
 {

@@ -208,7 +208,7 @@ void runtime_scene_recovery(Device &device, Backend &backend, const G2DSurfaceDe
     auto service = [&] {
         Device::sleep(&device, 20000000);
         g2d_service();
-        runtime.graphics_gpu_service();
+        runtime.graphics_gpu_service(false);
     };
 
     // The same producer used by sheet composition hands off GPU-only pixels.

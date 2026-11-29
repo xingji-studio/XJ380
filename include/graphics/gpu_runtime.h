@@ -32,7 +32,7 @@ bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
 // Native Gen9 preserves BCS groups around exact alpha work in the compositor.
 bool graphics_gpu_prefer_copy_groups();
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
-void graphics_gpu_service();
+void graphics_gpu_service(bool full_desktop_scene_pending = false);
 // Input-owner-only pointer update, independent of scene CPU/GPU continuations.
 void graphics_gpu_cursor_update();
 // Read only on the input owner, immediately after the update above.

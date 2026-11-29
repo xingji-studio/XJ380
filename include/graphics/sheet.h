@@ -143,6 +143,7 @@ void      flush_sheet_damage_queue_now(SHEET_INFO *sht);
 // The graphics worker yielded CPU recording, rather than waiting on a fence.
 // Sample only on that worker, after its compositor call has returned.
 bool      sheet_cpu_work_pending();
+bool      sheet_full_scene_pending();
 // Copies a stable composed frame, or returns false when the compositor is busy.
 bool      copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity);
 void      get_sheet_damage_stats(SheetDamageStats *stats);

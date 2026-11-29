@@ -446,13 +446,13 @@ static bool graphics_dispatch_input()
     return handled == 64;
 }
 
-static void graphics_worker_poll_wait(bool input_batch_full)
+static void graphics_worker_poll_wait(bool input_batch_full, bool full_desktop_scene_pending = false)
 {
     // A full batch may leave ordered input queued: service it again immediately.
     // Otherwise this permanent service worker is idle. All window/metadata
     // guards and the compositor gate have returned before this poll interval.
     const uint64_t service_began = nanoTime();
-    graphics_gpu_service();
+    graphics_gpu_service(full_desktop_scene_pending);
     const uint64_t service_ended = nanoTime();
     if (service_ended >= service_began && service_ended - service_began > display_service_max_ns)
         display_service_max_ns = service_ended - service_began;
@@ -840,7 +840,7 @@ static void graphics_worker(void *argument)
         if (separate_input) flush_mouse_cursor_frame_if_due(sht_img);
         graphics_flush_scene(false);
         serial_show_screen_overlay_now();
-        graphics_worker_poll_wait(input_batch_full);
+        graphics_worker_poll_wait(input_batch_full, sheet_full_scene_pending());
     }
 }
 

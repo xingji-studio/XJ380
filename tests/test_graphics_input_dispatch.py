@@ -24,7 +24,7 @@ class GraphicsInputDispatchTests(unittest.TestCase):
 
         dispatch = extract("static bool graphics_traced_input_pop(GraphicsRawInput *event)") + '\n'
         dispatch += extract("static bool graphics_dispatch_input()")
-        poll_wait = extract("static void graphics_worker_poll_wait(bool input_batch_full)")
+        poll_wait = extract("static void graphics_worker_poll_wait(")
         pending_mouse = extract("static void graphics_process_pending_mouse()")
         window_present = extract("static bool graphics_window_present(const char *path)")
         with tempfile.TemporaryDirectory(prefix="xj380-graphics-dispatch-") as directory:
@@ -94,9 +94,11 @@ uint64_t nanoTime() { assert(!mock_spin_depth); return mock_now_ns; }
 static bool cpu_recording_pending;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
 static bool interrupts_enabled = true;
-static void graphics_gpu_service()
+static bool full_scene_observed;
+static void graphics_gpu_service(bool full_scene_pending)
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth && mock_irq_enabled);
+    full_scene_observed = full_scene_pending;
 }
 static void graphics_perf_service()
 {
@@ -348,8 +350,8 @@ int main()
     assert(sleeps == 2); // A backward clock must not keep an idle worker runnable.
     mock_now_ns = last_input + 50000000ULL;
     cpu_recording_pending = true;
-    graphics_worker_poll_wait(false);
-    assert(yields == 5 && sleeps == 2 && !lifetime_depth);
+    graphics_worker_poll_wait(false, true);
+    assert(yields == 5 && sleeps == 2 && !lifetime_depth && full_scene_observed);
     cpu_recording_pending = false;
     std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
 }

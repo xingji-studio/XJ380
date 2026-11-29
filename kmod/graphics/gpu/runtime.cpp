@@ -1214,7 +1214,7 @@ void graphics_gpu_cursor_update()
     }
 }
 
-void graphics_gpu_service()
+void graphics_gpu_service(bool full_desktop_scene_pending)
 {
     if (!graphics_gpu_is_worker()) return;
     graphics_diagnostics_start();
@@ -1323,6 +1323,14 @@ void graphics_gpu_service()
     const uint64_t overlay_generation = panel ? serial_overlay_present_generation() : 0;
     if (state.frames && framebuffer_generation == state.framebuffer_generation &&
         overlay_generation == state.overlay_generation)
+        return;
+    // Updating the visible panel separately can put another copy and present
+    // ahead of a full scene that will already draw it. Retire accepted work
+    // above and reserve this slot only for a revision of the displayed panel.
+    if (full_desktop_scene_pending && state.output == Output::Accelerated && state.pci.vendor == 0x15ad &&
+        state.composed_surface && panel && state.overlay_output_valid && state.overlay_generation &&
+        !state.composed_damage_pending &&
+        framebuffer_generation == state.framebuffer_generation)
         return;
     if (state.output == Output::Accelerated)
     {
