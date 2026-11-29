@@ -2,6 +2,7 @@
 
 #include "intel_display.h"
 #include "intel_render_ring.h"
+#include <graphics/accel2d_damage.h>
 
 namespace gpu {
 struct IntelSurface
@@ -28,6 +29,8 @@ class HaswellGpu {
     G2DStatus       release(IntelSurface *surface);
     G2DStatus       upload(IntelSurface *surface, const G2DSurfaceView &source);
     G2DStatus       upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect);
+    G2DStatus upload_regions(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect *regions,
+                            uint32_t count);
     // Read rect into an equally sized CPU staging view at (0, 0), preserving its padding.
     G2DStatus       download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     // Trusted clipped BLT packets, fully encoded before the single tail write.
@@ -35,6 +38,7 @@ class HaswellGpu {
     // Acquire only an inactive direct/GGTT RCS. No unknown firmware context is
     // reset or stolen. Unsupported admission leaves the BLT owner usable.
     G2DStatus       enable_render();
+    // Only during admission, once the last RCS fence has retired.
     G2DStatus       disable_render();
     G2DStatus       prepare_compute(uint32_t pages, IntelComputeStorage *storage);
     G2DStatus       submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
@@ -49,7 +53,7 @@ class HaswellGpu {
     G2DStatus poll(G2DDriverFence ticket);
     G2DStatus wait(G2DDriverFence ticket);
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
-    G2DStatus present(IntelSurface *surface, const G2DRect *damage = nullptr);
+    G2DStatus present(IntelSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
     bool      display_configured() const
     {
         return display_.configured();
@@ -82,7 +86,7 @@ class HaswellGpu {
     volatile uint32_t  *firmware_table_{};
     uint32_t            firmware_table_bytes_{};
     uint64_t            present_sequence_{};
-    G2DRect             scanout_damage_[2]{};
+    G2DScanoutDamage    scanout_damage_[2]{};
     IntelGttAllocation *commands_{}, *status_{};
     IntelGttAllocation *render_commands_{}, *render_status_{}, *compute_{};
     IntelSurface       *surfaces_{};

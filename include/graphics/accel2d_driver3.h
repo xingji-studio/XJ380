@@ -5,6 +5,7 @@
 #define G2D_DRIVER_ABI_VERSION_3  3U
 #define G2D_DEVICE_CACHE_BYTES    (128ULL * 1024 * 1024)
 #define G2D_DEVICE_CACHE_SURFACES 256U
+#define G2D_UPLOAD_MAX_REGIONS   8U
 
 // ABI 3 keeps ABI 2's private storage and exact pixel contracts. The nested single-operation
 // table is ABI 2. A native batch must execute in order, including all read-after-write barriers.
@@ -20,6 +21,12 @@ typedef struct G2DDriverOps3
     // Surface view; the driver must consume the borrow synchronously. Older ABI 3 tables omit it.
     G2DStatus (*upload_region)(void *context, void *surface, const G2DSurfaceView *source,
                                const G2DRect *region);
+    // Optional tail callback. Upload 1..G2D_UPLOAD_MAX_REGIONS half-open rectangles from the
+    // complete CPU view. Consume all borrows and finish every transfer before returning OK.
+    // Failure invalidates the resident version. Report a timeout or device loss when DMA
+    // may still be active so the caller quiesces before reusing or reclaiming storage.
+    G2DStatus (*upload_regions)(void *context, void *surface, const G2DSurfaceView *source,
+                                const G2DRect *regions, uint32_t count);
 } G2DDriverOps3;
 
 typedef struct G2DDeviceStats

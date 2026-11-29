@@ -14,6 +14,7 @@
 
 #include "stdint.h"
 #include "xtext.h"
+#include "xwindow_control.h"
 #include "xpointer.h"
 #include "./liballoc/alloc.h"
 
@@ -68,6 +69,7 @@ typedef struct
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK         0x0f
+#define XWIN_WAYLAND_INPUT     0x10
 #define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE  0x80
 
@@ -96,6 +98,9 @@ void xapi_GetWindowSize(
 	UINT64* height
 );
 
+
+// Returns actual state flags or a negative errno.
+int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument);
 
 // 4-2
 void  xapi_DrawPoint (

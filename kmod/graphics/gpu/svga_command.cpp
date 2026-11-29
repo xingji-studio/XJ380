@@ -1,4 +1,7 @@
 #include "vmware_svga.h"
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+#include <graphics/diagnostic_log.h>
+#endif
 
 extern void write_serial_fmt(const char *, ...);
 
@@ -14,6 +17,30 @@ struct CommandHeader
 };
 static_assert(sizeof(CommandHeader) == 64, "SVGA command-buffer wire header");
 constexpr uint32_t kCommandBytes = 64 * 1024;
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+// Only the instrumented product module enables this. The graphics executor
+// serializes all render submissions and polls for its single native owner.
+struct NativeRenderObservation
+{
+    const VmwareSvga *owner;
+    uint64_t command_id, kick_ns, first_poll_ns, header_missing_ns, header_seen_ns, fence_missing_ns, fence_seen_ns;
+    uint32_t polls;
+
+    void observe(uint64_t begin, uint32_t header, bool reached)
+    {
+        if (!polls++) first_poll_ns = begin;
+        if (!header) header_missing_ns = begin;
+        if (!reached) fence_missing_ns = begin;
+        if ((header == 1 && !header_seen_ns) || (reached && !fence_seen_ns))
+        {
+            const uint64_t end = gpu_now_ns();
+            if (header == 1 && !header_seen_ns) header_seen_ns = end;
+            if (reached && !fence_seen_ns) fence_seen_ns = end;
+        }
+    }
+};
+NativeRenderObservation observation{};
+#endif
 } // namespace
 
 uint32_t VmwareSvga::device_capability(uint32_t index) const
@@ -108,6 +135,9 @@ G2DStatus VmwareSvga::submit_context(const uint32_t *words, uint32_t count, uint
     submitted_bytes_  = header->length;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     write(49, uint32_t(native_commands_.physical >> 32));
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    if (render_only) observation = {this, submitted_id_, gpu_now_ns(), 0, 0, 0, 0, 0, 0};
+#endif
     write(48, uint32_t(native_commands_.physical));
     return G2D_PENDING;
 }
@@ -116,9 +146,19 @@ G2DStatus VmwareSvga::poll_context(G2DDriverFence ticket)
 {
     if (ticket.device_generation != pending_ticket_.device_generation || ticket.sequence != pending_ticket_.sequence)
         return G2D_INVALID;
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const bool timed = native_async_ && observation.owner == this && observation.command_id == submitted_id_;
+    const uint64_t poll_started = timed ? gpu_now_ns() : 0;
+#endif
     auto    *header = static_cast<CommandHeader *>(native_commands_.data);
     uint32_t status = __atomic_load_n(&header->status, __ATOMIC_ACQUIRE);
-    if (!status) return G2D_PENDING;
+    if (!status)
+    {
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+        if (timed) observation.observe(poll_started, status, int32_t(fifo_.fence() - pending_fence_) >= 0);
+#endif
+        return G2D_PENDING;
+    }
     if (status != 1)
     {
         write_serial_fmt("gpu svga: command status=%u offset=%u id=%llu\n", status, header->error_offset,
@@ -130,12 +170,30 @@ G2DStatus VmwareSvga::poll_context(G2DDriverFence ticket)
         healthy_      = false;
         return G2D_DEVICE_LOST;
     }
-    if (int32_t(fifo_.fence() - pending_fence_) < 0) return G2D_PENDING;
+    const bool reached = int32_t(fifo_.fence() - pending_fence_) >= 0;
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    if (timed) observation.observe(poll_started, status, reached);
+#endif
+    if (!reached) return G2D_PENDING;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     native_pending_ = false;
     native_async_   = false;
     pending_fence_  = 0;
     pending_ticket_ = {};
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    if (timed)
+    {
+        const auto &t = observation;
+        graphics_diagnostics_printf("SVGA_RENDER gen=%llu seq=%llu kick_ns=%llu first_poll_ns=%llu "
+                                    "header_missing_ns=%llu header_seen_ns=%llu fence_missing_ns=%llu fence_seen_ns=%llu "
+                                    "done_ns=%llu polls=%u\n",
+                                    (unsigned long long)ticket.device_generation, (unsigned long long)ticket.sequence,
+                                    (unsigned long long)t.kick_ns, (unsigned long long)t.first_poll_ns,
+                                    (unsigned long long)t.header_missing_ns, (unsigned long long)t.header_seen_ns,
+                                    (unsigned long long)t.fence_missing_ns, (unsigned long long)t.fence_seen_ns,
+                                    (unsigned long long)gpu_now_ns(), t.polls);
+    }
+#endif
     return G2D_OK;
 }
 

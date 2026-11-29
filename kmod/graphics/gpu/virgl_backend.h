@@ -2,7 +2,7 @@
 
 #include "virgl_pixel.h"
 #include "virtio_gpu.h"
-#include <graphics/accel2d_display.h>
+#include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_driver3.h>
 
 namespace gpu {
@@ -45,15 +45,17 @@ class VirglBackend {
     VirglPixelPipeline pixels_;
     VirglPixelPipeline display_pixels_;
     bool               checked_{};
+    bool               peek_mask_checked_{};
     VirtioResource    *palette_{};
     VirtioResource    *scratch_[2][2]{};
     VirtioResource    *scanout_[2]{};
-    G2DRect            scanout_damage_[2]{};
+    G2DScanoutDamage   scanout_damage_[2]{};
     uint32_t           scanout_slot_{};
     uint32_t           display_width_{}, display_height_{};
     bool               display_installed_{};
     bool               display_checked_{};
     bool               display_partial_reported_{};
+    bool               partial_upload_reported_{};
     uint64_t           partial_scanout_pixels_{};
     bool               format_supported(uint32_t format) const;
     G2DStatus          encode(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket);
@@ -66,6 +68,8 @@ class VirglBackend {
     static G2DStatus   create(void *, const G2DSurfaceDesc *, void **);
     static void        release(void *, void *);
     static G2DStatus   upload(void *, void *, const G2DSurfaceView *);
+    static G2DStatus   upload_region(void *, void *, const G2DSurfaceView *, const G2DRect *);
+    static G2DStatus   upload_regions(void *, void *, const G2DSurfaceView *, const G2DRect *, uint32_t);
     static G2DStatus   download(void *, void *, const G2DRect *, G2DSurfaceView *);
     static G2DStatus   submit(void *, const G2DDriverOperation *, G2DDriverFence);
     static G2DStatus   batch(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
@@ -73,5 +77,6 @@ class VirglBackend {
     static G2DStatus   quiesce(void *);
     static G2DStatus   present(void *, void *, const G2DSurfaceDesc *);
     static G2DStatus   present_damage(void *, void *, const G2DSurfaceDesc *, const G2DRect *);
+    static G2DStatus   present_regions(void *, void *, const G2DSurfaceDesc *, const G2DRect *, uint32_t);
 };
 } // namespace gpu

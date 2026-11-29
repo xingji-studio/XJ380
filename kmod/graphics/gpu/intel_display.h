@@ -3,9 +3,9 @@
 #include "intel_ring.h"
 
 namespace gpu {
-// Haswell primary-A handoff. It validates the firmware mode, then allocates two
-// private linear scanouts in the driver's GGTT arena. It never modesets, changes
-// clocks or links. PRI_SURF is write-only here; only PLANE_SURFLIVE is sampled.
+// Haswell handoff for a single firmware primary. It validates the firmware mode
+// and allocates two private linear scanouts in the driver's GGTT arena.
+// Only the selected primary's surface base is written. PLANE_SURFLIVE confirms it.
 class HaswellBootDisplay {
   public:
     G2DStatus configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint32_t *table,
@@ -65,11 +65,12 @@ class HaswellBootDisplay {
     IntelGgtt         *arena_{};
     volatile uint32_t *table_{};
     uint32_t          *entries_{};
-    uint32_t           first_{}, pages_{}, register_count_{}, front_{~uint32_t(0)};
+    uint32_t           first_{}, pages_{}, register_count_{}, pipe_offset_{}, front_{~uint32_t(0)};
     bool               flip_uncertain_{};
     bool               scanout_initialized_[2]{};
     Register           registers_[24]{};
     void               remember(uint32_t offset, uint32_t value, uint32_t mask = ~uint32_t(0));
     G2DStatus          validate_static() const;
+    G2DStatus          flip_and_wait(uint32_t address);
 };
 } // namespace gpu

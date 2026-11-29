@@ -7,6 +7,7 @@
 #define G2D_CAP_FILL           (1ULL << 0)
 #define G2D_CAP_BLIT           (1ULL << 1)
 #define G2D_CAP_COMPOSITE      (1ULL << 2)
+#define G2D_CAP_PEEK_MASK      (1ULL << 3)
 
 typedef struct G2DDriverFence
 {

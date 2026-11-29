@@ -3,10 +3,18 @@
 #include <graphics/accel2d_driver3.h>
 
 #define G2D_DISPLAY_ABI_VERSION 1U
+#define G2D_DISPLAY_MAX_REGIONS G2D_MAX_DAMAGE_REGIONS
+// Published by the core after it accepts present_regions. The renderer
+// descriptor continues to use the drawing capability bits only.
+#define G2D_CAP_PRESENT_REGIONS (1ULL << 32)
 
 // Optional display extension for the currently registered ABI 3 renderer. A display owns
 // its scanout storage: it must copy the source and wait for that copy before returning OK.
 // It must never keep the source object, even while the copied image remains on screen.
+// BUSY is retryable only if no outstanding work can access the source and the
+// display remains usable. Private scanout storage may have changed; the core
+// supplies full damage on retry. Lost or ambiguous device state must report
+// DEVICE_LOST or TIMED_OUT so the core quiesces before releasing resources.
 typedef struct G2DDisplayOps
 {
     uint32_t abi_version, struct_size;
@@ -18,6 +26,17 @@ typedef struct G2DDisplayOps
                                 const G2DRect *damage);
 } G2DDisplayOps;
 
+// Pass &display with display.struct_size = sizeof(G2DDisplayRegionOps).
+// A region-aware owner receives 1..G2D_DISPLAY_MAX_REGIONS half-open rectangles
+// in one call and retires every copy before returning OK. The list is borrowed
+// for the call. Legacy kernels still use the embedded display table.
+typedef struct G2DDisplayRegionOps
+{
+    G2DDisplayOps display;
+    G2DStatus (*present_regions)(void *context, void *source, const G2DSurfaceDesc *desc,
+                                 const G2DRect *regions, uint32_t count);
+} G2DDisplayRegionOps;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,17 +45,20 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops);
 // Ordered presentation for concurrent producers. The queue retains the Surface and dependency
 // fences; callers may release their references immediately after acceptance. The display uses
 // the version produced by prior FIFO work. It is bound to the current renderer generation.
-// Cancellation is effective only before the callback starts. Failure never presents CPU pixels
-// through a lost device; completion waits for successful quiesce before releasing reservations.
+// Cancellation is effective only before the callback starts. A BUSY completion
+// retires this job without confirming display; the caller can submit again.
+// A device fault waits for successful quiesce before releasing reservations.
 // Its completion fence has zero rendering commands; display copies are not rendering counters.
 G2DStatus g2d_submit_present(G2DSurface *surface, G2DFence *const *dependencies, uint32_t dependency_count,
                              G2DFence **completion);
 // Synchronous, serialized with rendering, registration and cache eviction. BUSY means
-// queued work, another executor or a CPU lease prevents admission; service/retry later.
+// queued work, another executor or a CPU lease prevents admission, or the
+// device returned a retryable refusal under the callback contract above.
 // A successful present has consumed this version, but does not promise vertical blank.
 // A failed device operation quiesces before reclamation; failed quiesce pins the cache.
 G2DStatus g2d_present_surface(G2DSurface *surface);
-// Atomic capability snapshot; zero if absent, disabled or quarantined. Not a device lease.
+// Atomic snapshot of drawing capabilities and any accepted display extension.
+// Zero if absent, disabled or quarantined. Not a device lease.
 uint64_t  g2d_driver_capabilities(void);
 
 #ifdef __cplusplus

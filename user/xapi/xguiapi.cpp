@@ -24,6 +24,11 @@ extern "C" void xapi_GetWindowSize(HDLE handle, UINT64* width, UINT64* height) {
 	enter_syscall(XAPI_GET_WIN_SZIE, handle, (UINT64)(width), (UINT64)(height), 0, 0, 0);
 }
 
+extern "C" int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument)
+{
+    return (int64_t)enter_syscall(XAPI_WINDOW_CONTROL, handle, operation, argument, 0, 0, 0);
+}
+
 // 4-2
 extern "C" void xapi_DrawPoint(HDLE handle, UINT32 x, UINT32 y, UINT32 color) {
 	enter_syscall(XAPI_DRAW_POINT, handle, x, y, color, 0, 0);

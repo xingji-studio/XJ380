@@ -11,6 +11,8 @@ class SplitQueue {
     G2DStatus                 initialize(uint16_t size);
     G2DStatus                 submit(const void *request, uint32_t bytes, uint32_t response_bytes, uint64_t *token);
     G2DStatus                 collect(uint64_t token, void *response, uint32_t capacity, uint32_t *bytes);
+    // Cheap DMA progress hint for a bounded wait. Only collect() validates a reply.
+    bool                      completion_visible() const;
     // Called only after the transport has acknowledged reset, or before queue publication.
     // Failed reset leaves every queue/request allocation pinned, even after a caller times out.
     void                      release_after_reset();
@@ -34,7 +36,7 @@ class SplitQueue {
   private:
     struct Slot
     {
-        GpuDmaBuffer memory;
+        GpuDmaBuffer cached, transient;
         uint64_t     token;
         uint32_t     response_offset, capacity, length;
         bool         live, done;

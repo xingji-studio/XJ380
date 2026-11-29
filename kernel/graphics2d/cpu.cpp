@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <graphics/accel2d_device_frame.h>
 
 namespace {
 static int64_t minimum(int64_t first, int64_t second)
@@ -54,9 +55,14 @@ G2DRegion g2d_clip_region(const G2DOperation &op)
 }
 
 namespace {
+static uint64_t pixel_offset(const G2DSurfaceView &view, int64_t x, int64_t y)
+{
+    return uint64_t(y) * view.desc.stride_bytes + uint64_t(x) * 4;
+}
+
 static uint8_t *pixel_at(const G2DSurfaceView &view, int64_t x, int64_t y)
 {
-    return (uint8_t *)view.pixels + (uint64_t)y * view.desc.stride_bytes + (uint64_t)x * 4;
+    return (uint8_t *)view.pixels + pixel_offset(view, x, y);
 }
 
 static G2DColor read_color(const uint8_t *pixel, uint32_t format)
@@ -73,10 +79,13 @@ static void write_color(uint8_t *pixel, uint32_t format, G2DColor color)
     pixel[3] = color.a;
 }
 
-static bool regions_overlap(const G2DOperation &op, const G2DRegion &region)
+static bool regions_overlap(const G2DOperation &op, const G2DRegion &region, bool managed = false)
 {
-    uintptr_t source      = (uintptr_t)pixel_at(*op.src, region.sx, region.sy);
-    uintptr_t target      = (uintptr_t)pixel_at(*op.dst, region.dx, region.dy);
+    // Each managed surface owns independent storage. Relative offsets also
+    // work before a self-copy's CPU allocation exists.
+    if (managed && op.src != op.dst) return false;
+    uintptr_t source      = (managed ? 0 : (uintptr_t)op.src->pixels) + pixel_offset(*op.src, region.sx, region.sy);
+    uintptr_t target      = (managed ? 0 : (uintptr_t)op.dst->pixels) + pixel_offset(*op.dst, region.dx, region.dy);
     uint64_t  row_bytes   = (uint64_t)region.width * 4;
     uint64_t  source_span = (uint64_t)(region.height - 1) * op.src->desc.stride_bytes + row_bytes;
     uint64_t  target_span = (uint64_t)(region.height - 1) * op.dst->desc.stride_bytes + row_bytes;
@@ -144,34 +153,50 @@ G2DColor g2d_blend_coverage(G2DColor foreground, G2DColor background, uint8_t co
     return result;
 }
 
-G2DStatus g2d_query_cpu(const G2DOperation *operation)
+static G2DStatus query_operation(const G2DOperation *operation, bool managed, bool deferred_destination)
 {
     if (!operation) return G2D_INVALID;
     const G2DOperation &op = *operation;
     if (op.type != G2D_OP_FILL && op.type != G2D_OP_BLIT && op.type != G2D_OP_COMPOSITE) return G2D_UNSUPPORTED;
     uint32_t  destination_access = op.type == G2D_OP_COMPOSITE ? G2D_ACCESS_READ_WRITE : G2D_ACCESS_WRITE;
-    G2DStatus status             = g2d_check_view(op.dst, destination_access);
+    G2DStatus status             = g2d_check_view(op.dst, destination_access, !managed && !deferred_destination);
     if (status != G2D_OK) return status;
     if (op.type == G2D_OP_FILL) return op.mode == 0 ? G2D_OK : G2D_UNSUPPORTED;
-    status = g2d_check_view(op.src, G2D_ACCESS_READ);
+    status = g2d_check_view(op.src, G2D_ACCESS_READ, !managed);
     if (status != G2D_OK) return status;
     if (op.type == G2D_OP_BLIT)
     {
-        if (op.mode > G2D_COPY_RGB_ZERO_ALPHA || op.alpha_threshold > 255) return G2D_UNSUPPORTED;
+        if (op.mode > G2D_COPY_RGB_OPAQUE || op.alpha_threshold > 255) return G2D_UNSUPPORTED;
     }
     else
     {
-        if (op.mode > G2D_BLEND_LEGACY_PEEK || op.src->desc.alpha_mode != G2D_ALPHA_STRAIGHT ||
+        if (op.mode > G2D_BLEND_LEGACY_PEEK_RESOLVE || op.src->desc.alpha_mode != G2D_ALPHA_STRAIGHT ||
             op.dst->desc.alpha_mode != G2D_ALPHA_STRAIGHT)
             return G2D_UNSUPPORTED;
     }
     G2DRegion region = g2d_clip_region(op);
     if (region.width <= 0 || region.height <= 0) return G2D_OK;
-    if (regions_overlap(op, region) &&
+    if (!deferred_destination && regions_overlap(op, region, managed) &&
         (op.type == G2D_OP_COMPOSITE || op.src->desc.stride_bytes != op.dst->desc.stride_bytes ||
          op.src->desc.format != op.dst->desc.format))
         return G2D_UNSUPPORTED;
     return G2D_OK;
+}
+
+G2DStatus g2d_query_operation(const G2DOperation *operation, bool managed)
+{
+    return query_operation(operation, managed, false);
+}
+
+G2DStatus g2d_query_recording(const G2DOperation *operation)
+{
+    const bool deferred = operation && operation->dst && !operation->dst->pixels;
+    return query_operation(operation, false, deferred);
+}
+
+G2DStatus g2d_query_cpu(const G2DOperation *operation)
+{
+    return g2d_query_operation(operation, false);
 }
 
 G2DStatus g2d_execute(const G2DOperation *operation)
@@ -214,10 +239,11 @@ G2DStatus g2d_execute(const G2DOperation *operation)
             {
                 if (op.mode == G2D_COPY_ALPHA_TEST && foreground.a <= op.alpha_threshold) continue;
                 if (op.mode == G2D_COPY_RGB_ZERO_ALPHA) foreground.a = 0;
+                if (op.mode == G2D_COPY_RGB_OPAQUE) foreground.a = 255;
                 write_color(destination + x * 4, op.dst->desc.format, foreground);
                 continue;
             }
-            if (op.mode != G2D_BLEND_LEGACY_PEEK)
+            if (op.mode != G2D_BLEND_LEGACY_PEEK && op.mode != G2D_BLEND_LEGACY_PEEK_RESOLVE)
             {
                 if (!foreground.a) continue;
                 if (foreground.a == 255 && same_format)
@@ -233,11 +259,26 @@ G2DStatus g2d_execute(const G2DOperation *operation)
             }
             G2DColor background = read_color(destination + x * 4, op.dst->desc.format);
             G2DColor result;
-            if (op.mode == G2D_BLEND_LEGACY_SHEET || op.mode == G2D_BLEND_LEGACY_PEEK)
+            switch (op.mode)
+            {
+            case G2D_BLEND_LEGACY_SHEET:
+            case G2D_BLEND_LEGACY_PEEK:
                 result = blend_sheet(foreground, background, op.mode == G2D_BLEND_LEGACY_PEEK);
-            else
+                break;
+            case G2D_BLEND_LEGACY_SHEET_MASK:
+                result = blend_sheet(foreground, background, false);
+                if (foreground.a < 255) result.a = background.a >= 128 ? 254 : 1;
+                break;
+            case G2D_BLEND_LEGACY_PEEK_RESOLVE:
+                if (background.a != 1 && background.a != 254) continue;
+                result = blend_sheet(foreground, background, true);
+                result.a ^= 1;
+                break;
+            default:
                 result = g2d_blend_coverage(foreground, background,
                                             op.mode == G2D_BLEND_LEGACY_COVERAGE ? foreground.a : 255);
+                break;
+            }
             write_color(destination + x * 4, op.dst->desc.format, result);
         }
     }

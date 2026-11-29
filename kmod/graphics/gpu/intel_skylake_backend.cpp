@@ -85,7 +85,7 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
     }
     result = self_test();
     write_serial_fmt("gpu skylake: Gen9 BCS self-test status=%d\n", int(result));
-    render_checked_ = false;
+    render_checked_ = peek_mask_checked_ = false;
     if (result == G2D_OK)
     {
         const G2DStatus admission = device_.enable_render();
@@ -150,13 +150,15 @@ G2DStatus SkylakeBackend::install()
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc),
                              render_checked_ ? "Intel Skylake RCS/BLT" : "Intel Skylake BLT",
-                             G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0)};
+                             G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0) |
+                                 (render_checked_ && peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
     const G2DDriverOps3 ops{
         G2D_DRIVER_ABI_VERSION_3,
         sizeof(G2DDriverOps3),
         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
         batch,
-        upload_region
+        upload_region,
+        upload_regions
     };
     return g2d_register_driver3(&desc, &ops, this);
 }
@@ -166,11 +168,13 @@ G2DStatus SkylakeBackend::query(void *context, const G2DCommand *command)
     auto &self = *static_cast<SkylakeBackend *>(context);
     if (!self.checked_ || !self.device_.healthy()) return G2D_DEVICE_LOST;
     if (!command || command->struct_size < sizeof(*command)) return G2D_INVALID;
+    const auto copy_limit = self.peek_mask_checked_ ? G2D_COPY_RGB_OPAQUE : G2D_COPY_RGB_ZERO_ALPHA;
+    const auto blend_limit = self.peek_mask_checked_ ? G2D_BLEND_LEGACY_PEEK_RESOLVE : G2D_BLEND_LEGACY_PEEK;
     if (command->alpha_threshold > 255 ||
         (command->type == G2D_OP_FILL ? command->mode != 0
          : command->type == G2D_OP_BLIT
-             ? command->mode > (self.render_checked_ ? uint32_t(G2D_COPY_RGB_ZERO_ALPHA) : 0U)
-         : command->type == G2D_OP_COMPOSITE ? !self.render_checked_ || command->mode > G2D_BLEND_LEGACY_PEEK
+             ? command->mode > (self.render_checked_ ? uint32_t(copy_limit) : 0U)
+         : command->type == G2D_OP_COMPOSITE ? !self.render_checked_ || command->mode > blend_limit
                                              : true))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc dst{}, src{};
@@ -195,8 +199,9 @@ G2DStatus SkylakeBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
-    return g2d_register_display(this, &ops);
+    const G2DDisplayRegionOps ops{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
+                                  present_regions};
+    return g2d_register_display(this, &ops.display);
 }
 
 G2DStatus SkylakeBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
@@ -206,6 +211,12 @@ G2DStatus SkylakeBackend::present(void *context, void *object, const G2DSurfaceD
 
 G2DStatus SkylakeBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc, const G2DRect *damage)
 {
+    return present_regions(context, object, desc, damage, 1);
+}
+
+G2DStatus SkylakeBackend::present_regions(void *context, void *object, const G2DSurfaceDesc *desc,
+                                          const G2DRect *regions, uint32_t count)
+{
     auto &self    = *static_cast<SkylakeBackend *>(context);
     auto *surface = static_cast<IntelSurface *>(object);
     if (!desc || !self.device_.owns(surface)) return G2D_INVALID;
@@ -214,7 +225,7 @@ G2DStatus SkylakeBackend::present_damage(void *context, void *object, const G2DS
         desc->stride_bytes != surface->desc.stride_bytes)
         return G2D_INVALID;
     if (self.pending_.sequence) return G2D_BUSY;
-    return self.device_.present(surface, damage);
+    return self.device_.present(surface, regions, count);
 }
 
 G2DStatus SkylakeBackend::create(void *context, const G2DSurfaceDesc *desc, void **object)
@@ -248,6 +259,14 @@ G2DStatus SkylakeBackend::upload_region(void *context, void *object, const G2DSu
     return view && rect ? static_cast<SkylakeBackend *>(context)->device_.upload_region(
                               static_cast<IntelSurface *>(object), *view, *rect)
                         : G2D_INVALID;
+}
+
+G2DStatus SkylakeBackend::upload_regions(void *context, void *object, const G2DSurfaceView *view,
+                                        const G2DRect *regions, uint32_t count)
+{
+    return view ? static_cast<SkylakeBackend *>(context)->device_.upload_regions(
+                      static_cast<IntelSurface *>(object), *view, regions, count)
+                : G2D_INVALID;
 }
 
 G2DStatus SkylakeBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)
@@ -409,8 +428,8 @@ G2DStatus SkylakeBackend::encode(const G2DDriverOperation *operations, uint32_t 
         const auto &op = operations[i];
         if (op.struct_size < sizeof(op) || !device_.owns(static_cast<IntelSurface *>(op.dst))) return G2D_INVALID;
         if (op.alpha_threshold > 255 || (op.type == G2D_OP_FILL        ? op.mode != 0
-                                         : op.type == G2D_OP_BLIT      ? op.mode > G2D_COPY_RGB_ZERO_ALPHA
-                                         : op.type == G2D_OP_COMPOSITE ? op.mode > G2D_BLEND_LEGACY_PEEK
+                                         : op.type == G2D_OP_BLIT      ? op.mode > G2D_COPY_RGB_OPAQUE
+                                         : op.type == G2D_OP_COMPOSITE ? op.mode > G2D_BLEND_LEGACY_PEEK_RESOLVE
                                                                        : true))
             return G2D_UNSUPPORTED;
         if (op.type != G2D_OP_FILL)
@@ -743,7 +762,7 @@ G2DStatus SkylakeBackend::quiesce(void *context)
 
 G2DStatus SkylakeBackend::stop()
 {
-    checked_ = render_checked_ = mixed_checked_ = false;
+    checked_ = render_checked_ = mixed_checked_ = peek_mask_checked_ = false;
     G2DStatus result                            = device_.stop();
     if (result == G2D_OK)
     {
@@ -772,7 +791,7 @@ G2DStatus SkylakeBackend::disable_render()
             group[i] = nullptr;
         }
     pending_        = {};
-    render_checked_ = false;
+    render_checked_ = peek_mask_checked_ = false;
     return G2D_OK;
 }
 
@@ -965,6 +984,7 @@ G2DStatus SkylakeBackend::render_probe(bool &pixel_mismatch, uint64_t generation
 
 G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t generation)
 {
+    peek_mask_checked_ = true;
     pixel_mismatch  = false;
     G2DStatus probe = render_probe(pixel_mismatch, generation);
     if (probe != G2D_OK) return probe;
@@ -997,8 +1017,11 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t genera
                 for (uint32_t x = 0; x < width; ++x)
                     input[y * pitch + x * 4 + 3] = uint8_t(x);
             if (result == G2D_OK) result = device_.upload(src, source);
-            for (uint32_t mode = 0; mode < 8 && result == G2D_OK; ++mode)
+            for (uint32_t mode = 0; mode < 11 && result == G2D_OK; ++mode)
             {
+                const bool peek_mode = mode >= 8;
+                if (peek_mode && !peek_mask_checked_) continue;
+                const bool fill = mode == 7, copy_opaque = mode == 10;
                 const auto verify = [&](bool alias) {
                     if (result != G2D_OK)
                     {
@@ -1013,6 +1036,12 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t genera
                                              "byte=%u expected=%u observed=%u\n",
                                              format, swap, mode, uint32_t(alias), byte, uint32_t(expected[byte]),
                                              uint32_t(observed[byte]));
+                            if (peek_mode)
+                            {
+                                // Completion was proven. Reject only the optional mask.
+                                peek_mask_checked_ = false;
+                                break;
+                            }
                             pixel_mismatch = true;
                             result         = G2D_DEVICE_LOST;
                             break;
@@ -1027,14 +1056,10 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t genera
                 result = device_.upload(dst, reference);
                 G2DDriverOperation op{
                     sizeof(G2DDriverOperation),
-                    mode < 4   ? G2D_OP_COMPOSITE
-                    : mode < 7 ? G2D_OP_BLIT
-                               : G2D_OP_FILL,
-                    mode < 4   ? mode
-                    : mode < 7 ? mode - 4
-                               : 0,
+                    fill ? G2D_OP_FILL : mode < 4 || (peek_mode && !copy_opaque) ? G2D_OP_COMPOSITE : G2D_OP_BLIT,
+                    copy_opaque ? uint32_t(G2D_COPY_RGB_OPAQUE) : fill ? 0 : mode < 4 ? mode : mode - 4,
                     dst,
-                    mode < 7 ? src : nullptr,
+                    fill ? nullptr : src,
                     {0,   0,  width, height},
                     0,
                     0,
@@ -1051,7 +1076,7 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t genera
                 if (result == G2D_OK) pending_ = {};
                 if (result == G2D_OK) result = device_.download(dst, {0, 0, width, height}, output);
                 verify(false);
-                if (mode < 7 && result == G2D_OK)
+                if (!fill && result == G2D_OK && (!peek_mode || peek_mask_checked_))
                 {
                     op.src   = dst;
                     op.rect  = {1, 3, 241, 249};
@@ -1085,6 +1110,7 @@ G2DStatus SkylakeBackend::render_self_test(bool &pixel_mismatch, uint64_t genera
                 if (result == G2D_OK) dst = nullptr;
             }
         }
+    if (result == G2D_OK) write_serial_fmt("gpu skylake: Peek mask enabled=%u\n", unsigned(peek_mask_checked_));
     free(memory); // CPU staging was copied by upload and is never a DMA reference.
     return result;
 }

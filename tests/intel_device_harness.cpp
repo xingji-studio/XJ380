@@ -23,6 +23,7 @@ constexpr uint32_t kPower = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kRenderTail = 0x2030, kRenderHead = 0x2034, kRenderStart = 0x2038;
 constexpr uint32_t kRenderControl = 0x203c, kRenderMode = 0x209c;
 constexpr uint32_t kFirst = 128U * 1024 * 1024 / 4096, kPages = 256U * 1024 * 1024 / 4096;
+constexpr uint32_t kDisplayPower = 0x45400, kDisplayWellOn = 1U << 30;
 
 struct Device;
 Device       *active;
@@ -44,9 +45,9 @@ struct Device
     uint32_t render_draws{}, render_fences{}, render_submissions{}, render_copies{};
     uint32_t fail_allocation{};
     bool     boot_ready{true}, wake_refused{}, sleep_refused{}, consume{true};
-    bool     corrupt_render_tail{}, corrupt_render_pixels{}, refuse_render_disable{};
-    bool     refuse_flip{};
-    uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
+    bool     corrupt_render_tail{}, corrupt_render_pixels{}, corrupt_peek_pixels{}, refuse_render_disable{};
+    bool     refuse_flip{}, lose_display_power{};
+    uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{}, display_pipe_offset{};
 
     explicit Device(uint32_t ggms = 1, bool render = false) : table(ggms * 1024 * 1024 / 4)
     {
@@ -89,7 +90,8 @@ struct Device
         // PRI_SURF reads can revert a prior ring flip on real Haswell. The
         // production owner writes it and verifies the read-only live register.
         assert(offset != 0x7019c && offset != 0x7119c && offset != 0x7219c);
-        if (offset >= 0x71000 && offset < 0x73000) assert(d.registers[0x45400] & (1U << 30));
+        if ((offset >= 0x71000 && offset < 0x73000) || offset == 0x6101c || offset == 0x6201c)
+            assert(d.registers[kDisplayPower] & kDisplayWellOn);
         if (offset == kFlush) return 0;
         if (offset != kPower && offset != kAck) assert(d.registers[kAck] & 1);
         if (offset == kRenderTail && d.corrupt_render_tail && d.render_submissions) return d.registers[offset] ^ 8;
@@ -108,9 +110,12 @@ struct Device
             return;
         }
         assert(d.registers[kAck] & 1);
-        assert(offset < 0x40000 || offset >= 0x100000 || offset == 0x7019c); // Primary-A flip is the only display write.
-        if (offset == 0x7019c)
+        const uint32_t primary_surface = 0x7019c + d.display_pipe_offset;
+        // Only the firmware's selected primary may be flipped.
+        assert(offset < 0x40000 || offset >= 0x100000 || offset == primary_surface);
+        if (offset == primary_surface)
         {
+            assert(!d.display_pipe_offset || (d.registers[kDisplayPower] & kDisplayWellOn));
             assert(!(value & ((256U * 1024) - 1)));
             d.registers[offset] = value;
             if (d.refuse_flip)
@@ -124,7 +129,7 @@ struct Device
                 d.flip_polls_remaining = d.flip_delay_polls;
                 return;
             }
-            d.registers[0x701ac] = value;
+            d.registers[0x701ac + d.display_pipe_offset] = value;
             return;
         }
         if (offset == kFlush)
@@ -163,8 +168,14 @@ struct Device
     {
         auto &d  = *static_cast<Device *>(context);
         d.clock += ns;
+        if (d.flip_polls_remaining && d.lose_display_power)
+        {
+            d.registers[kDisplayPower] &= ~kDisplayWellOn;
+            d.flip_polls_remaining = 0;
+            d.lose_display_power   = false;
+        }
         if (d.flip_polls_remaining && !d.refuse_flip && !--d.flip_polls_remaining)
-            d.registers[0x701ac] = d.flip_target;
+            d.registers[0x701ac + d.display_pipe_offset] = d.flip_target;
         if (d.consume && (d.registers[kControl] & 1)) d.drain();
         if (d.consume && (d.registers[kRenderControl] & 1)) d.drain_render();
     }
@@ -175,14 +186,17 @@ struct Device
     }
 
     uint64_t firmware_display(uint32_t width = 83, uint32_t height = 37, uint32_t pitch = 384,
-                              uint32_t format = G2D_RGBA8888)
+                              uint32_t format = G2D_RGBA8888, uint32_t pipe = 0)
     {
+        assert(pipe < 3);
         firmware.assign(uint64_t(pitch) * height, 0x51);
-        registers[0x70180] = (1U << 31) | ((format == G2D_BGRA8888 ? 6U : 14U) << 26);
-        registers[0x70188] = pitch;
-        registers[0x7019c] = 8 * 1024 * 1024;
-        registers[0x701ac] = 8 * 1024 * 1024;
-        registers[0x6001c] = (width - 1) << 16 | (height - 1);
+        display_pipe_offset = pipe * 0x1000;
+        if (pipe) registers[kDisplayPower] |= kDisplayWellOn;
+        registers[0x70180 + display_pipe_offset] = (1U << 31) | ((format == G2D_BGRA8888 ? 6U : 14U) << 26);
+        registers[0x70188 + display_pipe_offset] = pitch;
+        registers[0x7019c + display_pipe_offset] = 8 * 1024 * 1024;
+        registers[0x701ac + display_pipe_offset] = 8 * 1024 * 1024;
+        registers[0x6001c + display_pipe_offset] = (width - 1) << 16 | (height - 1);
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
             table[8 * 1024 * 1024 / 4096 + i] = (0x30000000 + i * 4096) | 1;
         original = table;
@@ -213,7 +227,7 @@ struct Device
     std::vector<uint8_t> visible_scanout()
     {
         std::vector<uint8_t> result(firmware.size());
-        const uint64_t      address = registers[0x701ac];
+        const uint64_t      address = registers[0x701ac + display_pipe_offset];
         for (uint64_t offset = 0; offset < result.size();)
         {
             uint32_t bytes = uint32_t(4096 - (address + offset) % 4096);
@@ -309,15 +323,20 @@ struct Device
         if (mode == 4) return src;
         if (mode == 5) return a > threshold ? src : dst;
         if (mode == 6) return src & 0xffffff;
+        if (mode == 10) return src | 0xff000000U;
         if (mode == 2) a = (a * a + 127) / 255;
-        if (mode != 3 && !a) return dst;
-        if (mode != 3 && a == 255) return src;
-        const uint32_t out_alpha = mode == 1 || mode == 3 ? da : a + (da * (255 - a) + 127) / 255;
+        const bool resolve = mode == 9;
+        if (resolve && da != 1 && da != 254) return dst;
+        if (mode != 3 && !resolve && !a) return dst;
+        if (mode != 3 && !resolve && a == 255) return src;
+        const bool sheet = mode == 1 || mode == 3 || mode == 8 || resolve;
+        const uint32_t out_alpha = resolve ? da ^ 1U : mode == 8 ? (da >= 128 ? 254U : 1U)
+                                 : sheet ? da : a + (da * (255 - a) + 127) / 255;
         uint32_t       value     = out_alpha << 24;
         for (uint32_t shift : {0U, 8U, 16U})
         {
             const uint32_t sc = (src >> shift) & 255, dc = (dst >> shift) & 255;
-            const uint32_t channel  = mode == 1 || mode == 3 ? (sc * a + dc * (255 - a)) >> 8
+            const uint32_t channel  = sheet ? (sc * a + dc * (255 - a)) >> 8
                                                              : (sc * a + dc * da * (255 - a) / 255 + out_alpha / 2) /
                                                                   (out_alpha ? out_alpha : 1);
             value                  |= (channel & 255) << shift;
@@ -338,9 +357,12 @@ struct Device
             {gpu::kIntelPixel_haswell_copy,           sizeof(gpu::kIntelPixel_haswell_copy)          },
             {gpu::kIntelPixel_haswell_alpha_test,     sizeof(gpu::kIntelPixel_haswell_alpha_test)    },
             {gpu::kIntelPixel_haswell_rgb_zero_alpha, sizeof(gpu::kIntelPixel_haswell_rgb_zero_alpha)},
-            {gpu::kIntelPixel_haswell_fill,           sizeof(gpu::kIntelPixel_haswell_fill)          }
+            {gpu::kIntelPixel_haswell_fill,           sizeof(gpu::kIntelPixel_haswell_fill)          },
+            {gpu::kIntelPixel_haswell_sheet_mask,     sizeof(gpu::kIntelPixel_haswell_sheet_mask)    },
+            {gpu::kIntelPixel_haswell_peek_resolve,   sizeof(gpu::kIntelPixel_haswell_peek_resolve)  },
+            {gpu::kIntelPixel_haswell_copy_opaque,    sizeof(gpu::kIntelPixel_haswell_copy_opaque)   }
         };
-        for (uint32_t mode = 0; mode < 8; ++mode)
+        for (uint32_t mode = 0; mode < sizeof(programs) / sizeof(programs[0]); ++mode)
         {
             bool match = true;
             for (uint32_t word = 0; word < programs[mode].second / 4; ++word)
@@ -381,7 +403,8 @@ struct Device
                     pixel(mode, mode == 7 ? 0 : get(source), mode == 7 ? 0 : get(target), params[6], params[7]));
             }
         ++render_draws;
-        if (corrupt_render_pixels) put(out + params[3], get(out + params[3]) ^ 1);
+        if (corrupt_render_pixels || (corrupt_peek_pixels && mode >= 8))
+            put(out + params[3], get(out + params[3]) ^ 1);
     }
 
     void drain_render()
@@ -581,10 +604,11 @@ void admission()
 void display_admission()
 {
     // Each rejected firmware layout must leave all device bytes/registers alone.
-    for (unsigned failure = 0; failure < 26; ++failure)
+    for (unsigned failure = 0; failure < 30; ++failure)
     {
         Device         d;
-        auto           aperture = d.firmware_display();
+        const unsigned pipe = failure >= 26 ? 1 + failure % 2 : 0;
+        auto           aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, pipe);
         auto           pci      = d.descriptor();
         G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         switch (failure)
@@ -624,6 +648,13 @@ void display_admission()
             break;
         case 24: d.table[8 * 1024 * 1024 / 4096 + 1] &= ~1U; break;
         case 25: aperture = pci.bars[2].address + kFirst * 4096; break;
+        case 26: d.registers[kDisplayPower] = 0; break; // Pipe B registers are inaccessible.
+        case 27: d.registers[0x721ac] += 4096; break;
+        case 28:
+            d.registers[0x70180] = d.registers[0x71180];
+            d.registers[0x701ac] = d.registers[0x711ac];
+            break; // Even a second primary on the same aperture is ambiguous.
+        case 29: d.registers[0x6201c] += 1; break;
         }
         d.original = d.table;
         gpu::HaswellGpu gpu;
@@ -736,6 +767,31 @@ void display_flip_delay_and_recovery()
     }
 }
 
+void display_power_lost_during_flip()
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 1);
+    const auto original = d.visible_scanout();
+    gpu::HaswellGpu gpu;
+    auto io = d.io();
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *source{};
+    assert(gpu.create(desc, &source) == G2D_OK);
+    d.flip_delay_polls = 3;
+    d.lose_display_power = true;
+    assert(gpu.present(source) == G2D_DEVICE_LOST && !(d.registers[kDisplayPower] & kDisplayWellOn));
+    const auto pinned = d.memory.size();
+    const auto mapped = d.table;
+    assert(gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned && d.table == mapped);
+
+    d.registers[kDisplayPower] = kDisplayWellOn;
+    d.flip_delay_polls = 0;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == original && gpu.firmware_output_preserved());
+    std::puts("Haswell pipe B power loss: pinned scanouts until firmware restoration passed");
+}
+
 void managed_backend(bool render)
 {
     Device              d(1, render);
@@ -744,7 +800,7 @@ void managed_backend(bool render)
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
     assert(d.draws == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 88U : 0U) && d.render_fences == (render ? 60U : 0U));
+    assert(d.render_draws == (render ? 124U : 0U) && d.render_fences == (render ? 84U : 0U));
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
@@ -1185,19 +1241,15 @@ void managed_display_damage(bool render, uint32_t format)
                         expected[y * display.stride_bytes + x * 4 + channel] =
                             channels[format == G2D_BGRA8888 && channel % 2 == 0 ? 2 - channel : channel];
         }
-        // The back slot is one presentation older: copy the bounding union of
-        // both changes, not merely this frame's rectangle.
-        G2DRect merged = area;
+        // Both axis offsets change on every turn. The back slot needs the
+        // previous update too, including only the two rectangles' pixels.
+        present(source, expected, area, frame ? 2 : 1);
         if (frame)
         {
-            const auto right  = std::max(area.x + int32_t(area.width), previous.x + int32_t(previous.width));
-            const auto bottom = std::max(area.y + int32_t(area.height), previous.y + int32_t(previous.height));
-            merged.x          = std::min(area.x, previous.x);
-            merged.y          = std::min(area.y, previous.y);
-            merged.width      = uint32_t(right - merged.x);
-            merged.height     = uint32_t(bottom - merged.y);
+            const auto copied = d.copy_rects[d.copy_rects.size() - 2];
+            assert(copied.x == previous.x && copied.y == previous.y && copied.width == previous.width &&
+                   copied.height == previous.height);
         }
-        present(source, expected, merged, 1);
         assert(d.allocations == allocations);
         previous = area;
     }
@@ -1221,10 +1273,10 @@ void managed_display_damage(bool render, uint32_t format)
                 format, unsigned(render), desc.width * desc.height * 4, 3U * 2 * 4);
 }
 
-void resident_device_frames(uint32_t format)
+void resident_device_frames(uint32_t format, uint32_t pipe)
 {
     Device               d(1, true);
-    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    const auto           aperture = d.firmware_display(83, 37, 384, format, pipe);
     auto                 io       = d.io();
     gpu::HaswellBackend  backend;
     const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
@@ -1235,6 +1287,8 @@ void resident_device_frames(uint32_t format)
     const auto visible = d.visible_scanout();
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
     assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+    std::printf("Haswell firmware pipe %c, format %u: resident composition, scanout and restoration passed\n",
+                'A' + int(pipe), format);
 }
 
 void display_damage_recovery()
@@ -1339,7 +1393,7 @@ void render_topology()
         d.pci[0]   = (uint32_t(pci.device) << 16) | pci.vendor;
         // Consume the real production startup streams for each GT profile,
         // including exact pixels in all modes and both channel orders.
-        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 88 && d.render_fences == 60);
+        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 124 && d.render_fences == 84);
         assert(backend.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
         pci.device = 0x1916;
         assert(!gpu::HaswellGpu::supports(pci) && !gpu::HaswellGpu::maximum_render_threads(pci));
@@ -1418,7 +1472,7 @@ void render_ownership()
         Device              d(1, true);
         gpu::HaswellBackend backend;
         auto                io       = d.io();
-        const auto          aperture = d.firmware_display(83, 37, 384, G2D_BGRA8888);
+        const auto          aperture = d.firmware_display(83, 37, 384, G2D_BGRA8888, 1);
         const G2DSurfaceDesc display{83, 37, 384, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
         d.corrupt_render_pixels = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
@@ -1452,8 +1506,17 @@ void render_ownership()
         g2d_surface_release(frame);
         assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
         assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
-        std::puts("Haswell RCS pixel rejection: retained BLT admission, GPU fill and firmware scanout passed");
+        std::puts("Haswell RCS pixel rejection: retained BLT admission, GPU fill and firmware pipe B scanout passed");
     }
+
+    Device              peek(1, true);
+    gpu::HaswellBackend peek_backend;
+    auto                peek_io    = peek.io();
+    peek.corrupt_peek_pixels       = true;
+    assert(peek_backend.initialize(peek.descriptor(), &peek_io) == G2D_OK);
+    assert(peek_backend.install() == G2D_OK);
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE));
+    assert(g2d_unregister_driver(&peek_backend) == G2D_OK && peek.memory.empty() && peek.table == peek.original);
 }
 
 void render_quarantine()
@@ -1665,6 +1728,7 @@ int main()
     lifecycle(2);
     display_admission();
     display_flip_delay_and_recovery();
+    display_power_lost_during_flip();
     managed_backend(false);
     managed_backend(true);
     region_transfers(false);
@@ -1675,7 +1739,7 @@ int main()
     {
         managed_display_damage(false, format);
         managed_display_damage(true, format);
-        resident_device_frames(format);
+        for (uint32_t pipe : {0U, 1U, 2U}) resident_device_frames(format, pipe);
     }
     display_damage_recovery();
     render_ownership();

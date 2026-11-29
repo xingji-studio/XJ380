@@ -19,9 +19,11 @@ class SkylakeGpu {
     G2DStatus   release(IntelSurface *surface);
     G2DStatus   upload(IntelSurface *surface, const G2DSurfaceView &source);
     G2DStatus   upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect);
+    G2DStatus upload_regions(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect *regions,
+                            uint32_t count);
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
-    G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr);
+    G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
     bool cursor_available() const { return display_.cursor_available(); }
     G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
     { return display_.update_cursor(rgba, width, height, x, y, visible); }
@@ -78,7 +80,7 @@ class SkylakeGpu {
     uint64_t            present_sequence_{};
     // Each private scanout can be two versions old. Retire only the damage
     // copied into a slot after that slot has successfully become visible.
-    G2DRect             scanout_damage_[2]{};
+    G2DScanoutDamage    scanout_damage_[2]{};
     bool                flushopt_{};
     bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{},
         firmware_frame_saved_{}, firmware_output_restored_{};

@@ -1166,11 +1166,14 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     graphics_font = Path("out/kmod/graphics/hankaku.o")
     n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     graphics_objs.append(graphics_font)
+    graphics_build_id = "kmod/graphics/build_id.ld"
     n.build(
         "out/graphics.sys",
         "kmod_link",
         graphics_objs,
-        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"},
+        implicit=[graphics_build_id],
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
+                              f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
     )
     targets.append(Path("out/graphics.sys"))
     return targets

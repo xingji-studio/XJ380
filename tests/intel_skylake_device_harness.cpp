@@ -5,6 +5,7 @@
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -347,15 +348,20 @@ struct Device
         if (mode == 4) return src;
         if (mode == 5) return a > threshold ? src : dst;
         if (mode == 6) return src & 0xffffff;
+        if (mode == 10) return src | 0xff000000U;
         if (mode == 2) a = (a * a + 127) / 255;
-        if (mode != 3 && !a) return dst;
-        if (mode != 3 && a == 255) return src;
-        const uint32_t out_alpha = mode == 1 || mode == 3 ? da : a + (da * (255 - a) + 127) / 255;
+        const bool resolve = mode == 9;
+        if (resolve && da != 1 && da != 254) return dst;
+        if (mode != 3 && !resolve && !a) return dst;
+        if (mode != 3 && !resolve && a == 255) return src;
+        const bool sheet = mode == 1 || mode == 3 || mode == 8 || resolve;
+        const uint32_t out_alpha = resolve ? da ^ 1U : mode == 8 ? (da >= 128 ? 254U : 1U)
+                                 : sheet ? da : a + (da * (255 - a) + 127) / 255;
         uint32_t       value     = out_alpha << 24;
         for (uint32_t shift : {0U, 8U, 16U})
         {
             const uint32_t sc = (src >> shift) & 255, dc = (dst >> shift) & 255;
-            const uint32_t channel  = mode == 1 || mode == 3 ? (sc * a + dc * (255 - a)) >> 8
+            const uint32_t channel  = sheet ? (sc * a + dc * (255 - a)) >> 8
                                                              : (sc * a + dc * da * (255 - a) / 255 + out_alpha / 2) /
                                                                   (out_alpha ? out_alpha : 1);
             value                  |= (channel & 255) << shift;
@@ -376,9 +382,12 @@ struct Device
             {gpu::kIntelPixel_skylake_copy,           sizeof(gpu::kIntelPixel_skylake_copy)          },
             {gpu::kIntelPixel_skylake_alpha_test,     sizeof(gpu::kIntelPixel_skylake_alpha_test)    },
             {gpu::kIntelPixel_skylake_rgb_zero_alpha, sizeof(gpu::kIntelPixel_skylake_rgb_zero_alpha)},
-            {gpu::kIntelPixel_skylake_fill,           sizeof(gpu::kIntelPixel_skylake_fill)          }
+            {gpu::kIntelPixel_skylake_fill,           sizeof(gpu::kIntelPixel_skylake_fill)          },
+            {gpu::kIntelPixel_skylake_sheet_mask,     sizeof(gpu::kIntelPixel_skylake_sheet_mask)    },
+            {gpu::kIntelPixel_skylake_peek_resolve,   sizeof(gpu::kIntelPixel_skylake_peek_resolve)  },
+            {gpu::kIntelPixel_skylake_copy_opaque,    sizeof(gpu::kIntelPixel_skylake_copy_opaque)   }
         };
-        for (uint32_t mode = 0; mode < 8; ++mode)
+        for (uint32_t mode = 0; mode < sizeof(programs) / sizeof(programs[0]); ++mode)
         {
             bool match = true;
             for (uint32_t word = 0; word < programs[mode].second / 4; ++word)
@@ -656,7 +665,7 @@ extern "C" G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
 {
     *buffer = {};
     if (++active->allocations == active->fail_allocation) return G2D_NO_MEMORY;
-    if (active->fail_mixed_preparation && active->render_submissions >= 61)
+    if (active->fail_mixed_preparation && active->render_submissions >= 85)
     {
         active->fail_mixed_preparation = false;
         return G2D_NO_MEMORY;
@@ -862,19 +871,18 @@ void partial_transfer_and_scanout_history()
         }
         else
         {
-            const auto     previous = updates[frame - 1];
-            const int32_t  left     = area.x < previous.x ? area.x : previous.x;
-            const int32_t  top      = area.y < previous.y ? area.y : previous.y;
-            const uint32_t right    = uint32_t(area.x) + area.width > uint32_t(previous.x) + previous.width
-                                          ? uint32_t(area.x) + area.width
-                                          : uint32_t(previous.x) + previous.width;
-            const uint32_t bottom   = uint32_t(area.y) + area.height > uint32_t(previous.y) + previous.height
-                                          ? uint32_t(area.y) + area.height
-                                          : uint32_t(previous.y) + previous.height;
-            assert(d.copy_rects.size() == copies + 1);
-            assert(copied.x == left && copied.y == top && copied.width == right - uint32_t(left) &&
-                   copied.height == bottom - uint32_t(top));
-            assert(uint64_t(copied.width) * copied.height < uint64_t(desc.width) * desc.height);
+            // Frame 3 is wholly inside its predecessor. The other pairs
+            // require two discrete BLTs in the one display operation.
+            const auto previous = updates[frame - 1];
+            assert(d.copy_rects.size() == copies + (frame == 3 ? 1 : 2));
+            auto copied_exactly = [&](const G2DRect &wanted) {
+                return std::any_of(d.copy_rects.begin() + copies, d.copy_rects.end(), [&](const G2DRect &part) {
+                    return part.x == wanted.x && part.y == wanted.y && part.width == wanted.width &&
+                           part.height == wanted.height;
+                });
+            };
+            assert(copied_exactly(previous));
+            if (frame != 3) assert(copied_exactly(area));
         }
     }
     const G2DRect        read_area{22, 13, 7, 9};
@@ -1030,7 +1038,7 @@ void managed_backend(bool render, bool firmware_output = false)
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
     assert(d.fills + d.copies == (render ? 18U : 8U) && d.barriers == (render ? 18U : 8U) &&
            d.fences == (render ? 10U : 2U)); // Both exact pixel and ordered transition self-tests ran.
-    assert(d.render_draws == (render ? 113U : 0U) && d.render_fences == (render ? 67U : 0U));
+    assert(d.render_draws == (render ? 149U : 0U) && d.render_fences == (render ? 91U : 0U));
     gpu::IntelBatchTime sample{};
     assert(!backend.take_trace(sample)); // The runtime sampler excludes admission probes.
     assert(backend.install() == G2D_OK && registered_context == &backend);
@@ -1620,14 +1628,14 @@ void ordered_native_frame(unsigned rejection)
 {
     Device d;
     d.registers[0x229c] = 0;
-    // The original RCS acceptance has 61 submissions. Reject only the new
-    // transition test: original rendering capabilities must remain enabled.
-    if (rejection == 1) d.corrupt_render_from = 62;
+    // RCS acceptance including the mask modes has 85 submissions. Reject
+    // only the transition test so the checked rendering capabilities remain enabled.
+    if (rejection == 1) d.corrupt_render_from = 86;
     d.fail_mixed_preparation = rejection == 2;
     gpu::SkylakeBackend backend;
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
-    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE));
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK));
     d.corrupt_render_from      = 0;
     constexpr uint32_t   width = 37, height = 23, pitch = width * 4 + 12;
     const G2DSurfaceDesc desc{width, height, pitch, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};

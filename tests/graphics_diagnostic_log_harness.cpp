@@ -32,6 +32,8 @@ enum
 static std::map<std::string, std::unique_ptr<Node>> files;
 static bool     producing, readonly_var, readonly_all, rotation_failure, feed_limit, fail_thread;
 static unsigned sleeps, stop_after  = 80, serial_calls, thread_calls, failures;
+static unsigned random_calls;
+static std::string serial_header;
 static size_t   fs_calls, max_write = SIZE_MAX;
 static uint64_t clock_ns = 1;
 struct Stop
@@ -118,12 +120,17 @@ static size_t vwprintf(Writer *writer, const char *format, va_list args)
         writer->handler(writer, output[i]);
     return size_t(count);
 }
-static void write_serial_fmt(const char *format, const char *path)
+static void write_serial_string(const char *header)
 {
     assert(!producing);
-    assert(std::string(format).find("graphics timing: file=") == 0);
-    assert(path);
+    serial_header = header;
     ++serial_calls;
+}
+static uint32_t kernel_random_u32()
+{
+    const uint32_t boot_id[] = {0x01234567, 0x89abcdef, 0x00112233, 0x44556677};
+    assert(!producing && random_calls < 4);
+    return boot_id[random_calls++];
 }
 static uint64_t nanoTime()
 {
@@ -270,7 +277,7 @@ static void queue_unpublished_ticket()
 }
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     const std::string scenario = argv[1];
     add("/var/log/xj380", {}, file_dir);
     if (scenario == "mpsc") { queue_multiple_producers(); return 0; }
@@ -323,12 +330,16 @@ int main(int argc, char **argv)
     const char *path = scenario == "readonly" || scenario == "rotate-failure" ? kFallback : kCurrent;
     assert(files.count(path));
     const auto &data = files.at(path)->data;
+    const std::string header = std::string("graphics timing: file=") + path +
+                               " (FRAME_TIME / INTEL_BATCH) boot_id=0123456789abcdef0011223344556677" +
+                               " module_build_id=" + argv[2] + '\n';
+    assert(random_calls == 4 && serial_header == header && data.compare(0, header.size(), header) == 0);
     assert(data.find(expected) != std::string::npos);
     assert(serial_calls == 1); // No FRAME_TIME/INTEL_BATCH reaches serial or the screen observer.
     if (scenario == "overflow" || scenario == "format")
         assert(data.find("GRAPHICS_LOG_DROPPED") != std::string::npos);
     else if (scenario != "limit")
-        assert(data == expected);
+        assert(data == header + expected);
     if (scenario == "rotate") assert(files.at(kPrevious)->data == "previous boot");
     if (scenario == "rotate-failure") assert(files.at(kCurrent)->data == "previous boot");
     if (scenario == "limit")

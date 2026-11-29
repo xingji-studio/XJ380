@@ -73,6 +73,7 @@ class SkylakeBackend {
     static constexpr uint32_t kFastPollTransitions = 4;
     bool                      checked_{};
     bool                      render_checked_{};
+    bool                      peek_mask_checked_{};
     bool                      trace_pending_{};
     uint64_t                  trace_count_{}, trace_began_{}, trace_accepted_{}, trace_first_poll_{};
     uint32_t                  trace_operations_{}, trace_words_{}, trace_polls_{};
@@ -104,6 +105,7 @@ class SkylakeBackend {
     static void      release(void *, void *);
     static G2DStatus upload(void *, void *, const G2DSurfaceView *);
     static G2DStatus upload_region(void *, void *, const G2DSurfaceView *, const G2DRect *);
+    static G2DStatus upload_regions(void *, void *, const G2DSurfaceView *, const G2DRect *, uint32_t);
     static G2DStatus download(void *, void *, const G2DRect *, G2DSurfaceView *);
     static G2DStatus submit(void *, const G2DDriverOperation *, G2DDriverFence);
     static G2DStatus batch(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
@@ -111,5 +113,6 @@ class SkylakeBackend {
     static G2DStatus quiesce(void *);
     static G2DStatus present(void *, void *, const G2DSurfaceDesc *);
     static G2DStatus present_damage(void *, void *, const G2DSurfaceDesc *, const G2DRect *);
+    static G2DStatus present_regions(void *, void *, const G2DSurfaceDesc *, const G2DRect *, uint32_t);
 };
 } // namespace gpu
