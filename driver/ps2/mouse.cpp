@@ -1429,6 +1429,13 @@ void process_mouse_button()
         }
         if (was_moving)
         {
+            if (window_drag_suppressed)
+            {
+                // A release report can carry motion that never reached the held-button path.
+                ms_dec.pending_win_x = tbx - ms_dec.win_x_offset;
+                ms_dec.pending_win_y = tby - ms_dec.win_y_offset;
+                ms_dec.win_move_pending = true;
+            }
             apply_pending_window_move(true);
         }
         if (was_resizing)

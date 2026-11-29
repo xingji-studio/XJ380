@@ -24,7 +24,7 @@ class DoubleClickTests(unittest.TestCase):
         hit_types = source[source.index("enum class MouseHitKind"):source.index("static MouseHit mouse_hit_test(")]
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
-            r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
+            r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|MOVE_FRAME_INTERVAL_NS|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
         adapters = fixture.ADAPTERS.replace("VOID_ADAPTER(toggle_window_maximized)", "")
         adapters = adapters.replace("static void *xwmii = &manager;",
                                     "static struct { WINDOWLS *start; } windows {&window};\n"
@@ -42,6 +42,7 @@ static void do_message(uint64_t type, uint64_t high, uint64_t low, void *, void 
         adapters = adapters.replace(function_source(adapters, "static uint64_t nanoTime("), r'''
 static uint64_t clock_ns = 1000000000ULL;
 uint64_t nanoTime() { return clock_ns; }
+uint64_t graphics_cadence_policy_identity() { return 0; }
 static unsigned toggles;
 static void toggle_window_maximized(void *, SHEET_INFO *, WINDOWLS *) { ++toggles; }
 static int g_mouse_scale_lock;
@@ -51,6 +52,18 @@ static int get_hor() { return 800; }
 static int get_ver() { return 600; }
 static int mouse_transform_wheel_delta(int wheel) { return wheel; }
 ''')
+        adapters = adapters.replace("static void apply_pending_window_move(bool) {}", r'''
+static bool desktop_done = true;
+static void setBX(SHEET_INFO *, SHEET *s, int x) { s->bx = x; }
+static void setBY(SHEET_INFO *, SHEET *s, int y) { s->by = y; }
+static bool should_merge_refresh_rects(int, int, int, int, int, int, int, int) { return true; }
+static void refresh_window_drag(SHEET_INFO *, int, int, int, int, int, int, uint64_t, bool) {}
+static void flush_sheet_damage_queue_now(SHEET_INFO *) {}
+static void update_snap_preview(WINDOWLS *) {}
+''')
+        clamp = "static void clamp_drag_window_position("
+        adapters = adapters.replace(function_source(adapters, clamp),
+                                    function_source(source[source.rindex(clamp):], clamp))
         for signature in ("static bool window_titlebar_hit(", "static bool is_point_in_window(",
                           "static bool window_drag_moved_far_enough("):
             actual = function_source(source, signature)
@@ -59,7 +72,8 @@ static int mouse_transform_wheel_delta(int wheel) { return wheel; }
             adapters = adapters.replace(function_source(adapters, signature), actual)
         functions = [function_source(source, signature) for signature in (
             "static int mouse_scale_delta_locked(", "static int mouse_scale_delta(",
-            "static void mouse_update_button_source(", "static bool apply_pending_window_resize(",
+            "static void mouse_update_button_source(", "static bool apply_pending_window_move(",
+            "static bool apply_pending_window_resize(",
             "static uint8_t get_window_resize_edges(", "static WINDOWLS *find_resize_window_at(",
             "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
             "static bool begin_window_resize_drag(", "bool begin_client_window_drag(",
@@ -144,8 +158,28 @@ int main()
     click(150, 115, 1000); drain(1020);
     capture(150, 115, 1, 1150); capture(156, 115, 0, 1170); drain(2000);
     assert(!toggles && !ms_dec.first_click); // Release-only final movement counts as drag.
+    assert(sheet.bx == 106 && sheet.by == 100);
     click(156, 115, 1300); drain(3000); assert(!toggles);
     click(156, 115, 1450); drain(4000); assert(toggles == 1);
+
+    fresh();
+    capture(150, 115, 1, 1000); drain(1000);
+    capture(166, 125, 1, 1005); drain(1005);
+    assert(sheet.bx == 116 && sheet.by == 110);
+    capture(174, 130, 1, 1010); drain(1010);
+    assert(ms_dec.win_move_pending && sheet.bx == 116 && sheet.by == 110);
+    capture(182, 135, 0, 1015); drain(1015);
+    assert(sheet.bx == 132 && sheet.by == 120); // Replace the paced (124,115) position.
+    assert(!ms_dec.win_move_pending && !ms_dec.win_move_lock && !ms_dec.first_click);
+
+    fresh();
+    capture(150, 115, 1, 1000); capture(153, 117, 0, 1020); drain(2000);
+    assert(sheet.bx == 100 && sheet.by == 100 && ms_dec.first_click);
+    click(153, 117, 1150); drain(3000); assert(toggles == 1);
+
+    fresh();
+    capture(150, 115, 1, 1000); capture(150, 0, 0, 1020); drain(2000);
+    assert(sheet.bx == 100 && sheet.by == 0 && !ms_dec.win_move_lock);
 
     fresh();
     click(150, 115, 1000); drain(1020);
