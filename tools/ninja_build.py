@@ -252,13 +252,19 @@ def copy_system_apps(root: Path) -> None:
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
                  "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
-                 "shortcutprops", "mountiso"):
+                 "shortcutprops", "wayland", "linux-gui", "x11", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
+    cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/wayland/README.md")
+    cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/linux-gui/README.md")
+    cp(ROOT / "docs/X11.md", root / "apps/system/linux-gui/AUTO_LAUNCH.md")
+    cp(ROOT / "docs/X11.md", root / "apps/system/x11/README.md")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut", "xmlviewer"):
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "browser", "nut",
+                 "xmlviewer"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    cp(ROOT / "graphics/icon/audio-player.png", root / "apps/builtin/audio-player/icon.png")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
@@ -267,6 +273,14 @@ def copy_system_apps(root: Path) -> None:
     cp(ROOT / "docs/GRAPHICS_PERFORMANCE.md", root / "apps/gfxperf/README.md")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "apps/permission-demo/README.md")
+
+
+def copy_linux_gui_resources(root: Path) -> None:
+    mkdir(root / "system/resources/linux-gui")
+    cp(ROOT / "resources/linux-gui/xkb-us-keymap", root / "system/resources/linux-gui")
+    mkdir(root / "system/licenses/linux-gui/xkeyboard-config")
+    cp_glob("resources/licenses/linux-gui/xkeyboard-config/*", root / "system/licenses/linux-gui/xkeyboard-config")
+    cp(ROOT / "resources/licenses/linux-gui/SOURCE.md", root / "system/licenses/linux-gui/SOURCE.md")
 
 
 def copy_common_assets(root: Path) -> None:
@@ -334,6 +348,7 @@ def copy_common_assets(root: Path) -> None:
     mkdir(root / "system/licenses/fonts")
     cp_glob("resources/licenses/fonts/*", root / "system/licenses/fonts")
     cp(ROOT / "font/ttf/FONTS.json", root / "system/licenses/fonts/FONTS.json")
+    copy_linux_gui_resources(root)
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
     cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
     cp_glob("graphics/logo/*.png", root / "system/resources")

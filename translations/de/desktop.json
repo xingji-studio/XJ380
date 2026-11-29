@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "Systemstatus",
   "desktop.ui.time": "Uhrzeit",
   "desktop.ui.trash": "Papierkorb",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Willkommen bei XJ380\nKlicken Sie mit der rechten Maustaste auf den Desktop, um die Widget-Anordnung zu ändern."
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Willkommen bei XJ380\nKlicken Sie mit der rechten Maustaste auf den Desktop, um die Widget-Anordnung zu ändern.",
+  "desktop.ui.launch_failed": "Anwendung kann nicht geöffnet werden",
+  "desktop.ui.check_application": "Prüfen Sie die Anwendungsdatei und ihre Zugriffsrechte."
 }

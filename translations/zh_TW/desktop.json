@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "系統狀態",
   "desktop.ui.time": "時間",
   "desktop.ui.trash": "資源回收筒",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "歡迎使用 XJ380\n在桌面按滑鼠右鍵可切換小工具版面配置。"
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "歡迎使用 XJ380\n在桌面按滑鼠右鍵可切換小工具版面配置。",
+  "desktop.ui.launch_failed": "無法開啟應用程式",
+  "desktop.ui.check_application": "請檢查應用程式檔案及存取權限。"
 }

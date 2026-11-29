@@ -224,8 +224,21 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("(void)inb(PS2_DATA_PORT);\n        send_eoi();", provider_mouse)
 
     def test_provider_applications_are_excluded_and_shared_rtld_is_explicit(self) -> None:
-        application_graph = self.text.replace("OpenXJ380/user/mountiso.cpp", "")
+        # The portable protocol library is an explicit product input, like the
+        # shared loaders; provider applications and its XAPI stay excluded.
+        application_graph = self.text.replace("OpenXJ380/user/wayland/server.cpp", "").replace(
+            "OpenXJ380/user/wayland/server.h", "").replace("OpenXJ380/user/mountiso.cpp", "").replace(
+            "OpenXJ380/user/x11/xwm.cpp", "").replace("OpenXJ380/user/x11/xwm.h", "")
         self.assertNotRegex(application_graph, r"OpenXJ380/user/(?!(?:rtld|epf_rtld)(?:/|\s|$))")
+        self.assertIn("build out/wayland/server.o: user_cxx_custom OpenXJ380/user/wayland/server.cpp", self.text)
+        self.assertIn("build out/x11/xwm.o: user_cxx_custom OpenXJ380/user/x11/xwm.cpp", self.text)
+        x11_link = next(line for line in self.text.splitlines() if line.startswith("build out/x11.elf:"))
+        self.assertIn("out/x11/xwm.o", x11_link)
+        self.assertIn("user/x11/render_mode.h", next(
+            line for line in self.text.splitlines() if line.startswith("build out/x11/main.o:")))
+        kernel_link = next(line for line in self.text.splitlines() if line.startswith("build out/kernel.krl:"))
+        self.assertNotIn("out/wayland/", kernel_link)
+        self.assertNotIn("out/x11/", kernel_link)
         self.assertIn("build out/rtld/rtld.c.o: native_rtld_cc OpenXJ380/user/rtld/rtld.c", self.text)
         self.assertIn("build out/epf_rtld/rtld.c.o: epf_rtld_cc OpenXJ380/user/epf_rtld/rtld.c", self.text)
         self.assertIn("build out/rtld_demo/main.c.o: native_rtld_cc user/rtld_demo/main.c", self.text)

@@ -34,6 +34,7 @@ static unsigned  g_feedback_rect_count = 0;
 static DirNode g_entries[256];
 static UINT32  g_entry_count = 0;
 static int g_shortcut_error;
+static bool g_launch_error_is_shortcut = true;
 static UINT64 g_shortcut_error_deadline;
 
 static const int ICON_CELL_W = 110;
@@ -1299,6 +1300,7 @@ static void draw_shortcut_error()
 {
     if (!__atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE)) return;
     int error = __atomic_load_n(&g_shortcut_error, __ATOMIC_RELAXED);
+    bool shortcut = __atomic_load_n(&g_launch_error_is_shortcut, __ATOMIC_RELAXED);
     int width = (int)g_screen_width - 32;
     if (width > 440) width = 440;
     if (width < 80) return;
@@ -1306,9 +1308,11 @@ static void draw_shortcut_error()
     xapi_DrawRect(desktop_draw_handle(), left, 40, left + width - 1, 139, 0x19344fff, true);
     xapi_DrawRect(desktop_draw_handle(), left, 40, left + width - 1, 139, WIDGET_BLUE_SOFT, false);
     xtext_draw_ui_rect(desktop_draw_handle(), left + 16, 48, width - 32, 28,
-                       xj380_tr_key_lang(g_desktop_language, "shortcut.ui.open_failed"), 12, WIDGET_WHITE);
+                       xj380_tr_key_lang(g_desktop_language, shortcut ?
+                           "shortcut.ui.open_failed" : "desktop.ui.launch_failed"), 12, WIDGET_WHITE);
     xtext_draw_ui_wrapped_rect(desktop_draw_handle(), left + 16, 80, width - 32, 52,
-                               xj380_tr_key_lang(g_desktop_language, xj380_shortcut_error(error)), 10, WIDGET_WHITE, 9);
+                               xj380_tr_key_lang(g_desktop_language, shortcut ?
+                                   xj380_shortcut_error(error) : "desktop.ui.check_application"), 10, WIDGET_WHITE, 9);
 }
 
 static void cache_static_desktop(const DesktopIconFrame &frame)
@@ -1433,7 +1437,10 @@ static void run_with_one_arg(const char *path, const char *arg)
 
 static void open_desktop_file(const char *path)
 {
-    if (xj380_is_shortcut(path))
+    const char *dot = strrchr(path, '.');
+    bool shortcut = xj380_is_shortcut(path);
+    bool associated = dot && (!strcasecmp(dot, ".desktop") || !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav"));
+    if (shortcut || associated || xj380_probe_executable(path) != XLAUNCH_DOCUMENT)
     {
         INT64 result = xj380_launch_desktop_entry((char *)path, NULL);
         if (result < 0)
@@ -1442,19 +1449,13 @@ static void open_desktop_file(const char *path)
             clock_gettime(CLOCK_MONOTONIC, &now);
             UINT64 deadline = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec + 5000000000ULL;
             // Publish status from the message thread; the UI loop draws it.
+            __atomic_store_n(&g_launch_error_is_shortcut, shortcut, __ATOMIC_RELAXED);
             __atomic_store_n(&g_shortcut_error, (int)result, __ATOMIC_RELAXED);
             __atomic_store_n(&g_shortcut_error_deadline, deadline, __ATOMIC_RELEASE);
             g_needs_redraw = true;
         }
         return;
     }
-    const char *dot = strrchr(path, '.');
-    if (dot != NULL && (strcmp(dot, ".elf") == 0 || strcmp(dot, ".epf") == 0))
-    {
-        xj380_launch_desktop_entry((char *)path, NULL);
-        return;
-    }
-
     if (dot != NULL)
     {
         if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)

@@ -32,6 +32,13 @@ class AudioPlayerTests(unittest.TestCase):
             good = tmp / "sound.wav"
             bad = tmp / "bad.wav"
             bad.write_bytes(b"RIFF\xff\xff\xff\xffWAVE" + bytes(20))
+            mp3_file = tmp / "sound.mp3"
+            from test_xmp3 import encode
+            try:
+                encode(mp3_file, 44100, 2)
+            except OSError:
+                mp3_file = None
+            env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"}
             for width in (1, 2, 3, 4):
                 for channels in (1, 2):
                     with self.subTest(width=width, channels=channels):
@@ -43,9 +50,17 @@ class AudioPlayerTests(unittest.TestCase):
                         with wave.open(str(good), "wb") as audio:
                             audio.setparams((channels, width, 44100, 0, "NONE", "not compressed"))
                             audio.writeframes(samples)
-                        subprocess.run([str(binary), str(good), str(bad)], check=True,
-                                       env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0",
-                                            "UBSAN_OPTIONS": "halt_on_error=1"})
+                        subprocess.run([str(binary), str(good), str(bad)], check=True, env=env)
+
+            # Windows writers can put 24 valid bits in a 32-bit PCM container.
+            pcm_guid = bytes.fromhex("0100000000001000800000aa00389b71")
+            fmt = struct.pack("<HHIIHHHHI", 0xfffe, 2, 44100, 44100 * 8, 8, 32, 22, 24, 3) + pcm_guid
+            chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples
+            good.write_bytes(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+            command = [str(binary), str(good), str(bad)]
+            if mp3_file:
+                command.append(str(mp3_file))
+            subprocess.run(command, check=True, env=env)
 
 
 if __name__ == "__main__":
