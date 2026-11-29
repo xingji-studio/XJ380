@@ -31,13 +31,13 @@ Minecraft 暂缓；JDK、显卡驱动由其他工作流推进。本方案先使�
 
 该目标先构建 XJ380，再从本地锁定缓存校验并打包 VS Code 1.147.0、已审查的 Linux 图形运行库和独立系统镜像 `out/vscode/XJ380-vscode.img`，随后启动图形桌面。VS Code 和图形运行库只从本地锁定缓存读取，不会自动下载；缺少或校验失败的缓存会让打包停止。它不会把 VS Code 加入常规 `XJ380.img` 或发布镜像。构建所需的仓库依赖和基础运行时缓存也需已准备好。QEMU 使用 `-nic none`，来宾没有网卡。
 
-首次启动时完成 XJ380 用户账户创建和登录。打开桌面 Run，粘贴以下命令，并把每个 `<用户名>` 替换为刚创建的账户名：
+首次启动时完成 XJ380 用户账户创建和登录。在文件管理器中双击 `/apps/vscode/code`，或在桌面运行框中输入：
 
 ```text
-/apps/system/linux-gui/linux-gui.elf /apps/vscode/code --ozone-platform=wayland --disable-gpu --disable-dev-shm-usage --no-sandbox --user-data-dir=/users/<用户名>/code-data --extensions-dir=/users/<用户名>/extensions /users/<用户名>
+/apps/vscode/code
 ```
 
-出现文件访问授权时由用户确认。此启动保留已验证的 `--no-sandbox` 和软件绘制参数，属于本地诊断配置，不代表默认沙箱或 GPU 加速验收通过。
+如果 XJ380 询问是否允许 `linux-gui` 读取该文件，请确认请求的路径后再授权。验收默认启动时使用原版可执行文件和默认参数。本文中的旧诊断记录有时使用 `--no-sandbox`，这些运行不计入默认沙箱验收。
 
 后续运行 `./ninja vscode` 会复用该镜像和其中的账户、文件及 VS Code 配置。镜像与当前锁定运行库或 XJ380 构建不匹配时，目标会停止以保留镜像数据；可用新的 `VSCODE_IMAGE` 路径生成并启动独立镜像。默认会在可用时使用 KVM；当前环境没有 KVM 时明确回退到 TCG。可通过 `VSCODE_ACCEL=kvm` 强制要求 KVM，通过 `VSCODE_IMAGE=out/vscode/XJ380-vscode-next.img` 选择另一个镜像路径。
 

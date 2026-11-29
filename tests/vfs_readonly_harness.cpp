@@ -1108,10 +1108,13 @@ static bool block_canonical;
 static int canonical_name(vfs_node_t directory, const char *name, char *output, size_t capacity)
 {
     assert(!held_locks && readonly_traversals[directory->fsid]);
-    if (strcmp(name, "FiLe") && strcmp(name, "file")) return -ENOENT;
+    const char *canonical = !strcmp(name, "FiLe") || !strcmp(name, "file") ? "file" :
+                            !strcmp(name, "dir") ? "dir" : nullptr;
+    if (!canonical) return -ENOENT;
     if (worker_lookup && block_canonical) pause_at_barrier();
-    assert(capacity >= 5);
-    memcpy(output, "file", 5);
+    const size_t bytes = strlen(canonical) + 1;
+    assert(capacity >= bytes);
+    memcpy(output, canonical, bytes);
     return 0;
 }
 
@@ -1143,9 +1146,37 @@ static void canonical_lookup_keeps_references_and_backend_work_outside_locks()
     cleanup();
 }
 
+static int pause_retiring_directory(void *, vfs_node_t node)
+{
+    if (!strcmp(node->name, "dir")) pause_at_barrier();
+    return 0;
+}
+
+static void canonical_lookup_ignores_unrelated_subtree_retirement()
+{
+    fixture();
+    vfs_set_name_lookup(1, canonical_name);
+    vfs_set_finalize_node(1, pause_retiring_directory);
+    auto *retiring = vfs_child_find(mount_node, "dir");
+    auto *expected = vfs_child_find(mount_node, "file");
+    assert(retiring && expected);
+    entered = released = false;
+    std::thread worker([retiring] { assert(vfs_prune_child(mount_node, retiring, 0, false) == 0); });
+    await_barrier();
+    auto *opened = vfs_open("/ro/FiLe");
+    assert(opened == expected && vfs_close(opened) == 0);
+    assert(!vfs_open("/ro/dir") && vfs_last_error() == EBUSY);
+    assert(vfs_mkdir("/new-directory") != 0 && vfs_last_error() == EBUSY);
+    release_barrier();
+    worker.join();
+    assert(!vfs_open("/ro/dir") && !permissions_file_error());
+    cleanup();
+}
+
 int main()
 {
     canonical_lookup_keeps_references_and_backend_work_outside_locks();
+    canonical_lookup_ignores_unrelated_subtree_retirement();
     mutation_and_links();
     busy_references_and_allocation_failure();
     concurrent_lookup_and_creation();
