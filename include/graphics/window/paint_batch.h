@@ -20,6 +20,10 @@ inline bool paint_batch_fill(PaintBatch **batch, const G2DSurfaceView &target, c
 bool      paint_batch_image(PaintBatch **batch, const G2DSurfaceView &target, int32_t x, int32_t y,
                             const G2DSurfaceView &source, const G2DRect &rect, uint32_t type, uint32_t mode);
 bool      paint_batch_seed(PaintBatch **batch, G2DSurface *surface, const G2DRect &client);
+// After a resize, only the overlap is authoritative in the old image.
+// The private CPU backing supplies the surrounding pixels of the new frame.
+bool      paint_batch_seed_resized(PaintBatch **batch, G2DSurface *surface, const G2DRect &source,
+                                   const G2DRect &destination);
 // On OK transfers an immutable, completed device surface to the caller, with
 // no readback. UNSUPPORTED selects the ordinary CPU-checkpoint path. Failure
 // does not discard commands: a valid CPU checkpoint can still be replayed.

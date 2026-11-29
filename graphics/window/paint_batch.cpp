@@ -1,7 +1,9 @@
+#include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/accel2d_image.h>
 #include <graphics/gpu_platform.h>
+#include <graphics/rect_partition.h>
 #include <graphics/window/paint_batch.h>
 #include <krlibc.h>
 #include <mm/alloc/alloc.h>
@@ -11,7 +13,9 @@ struct PaintBatch
 {
     G2DSurface *surface;
     G2DSurface *seed;
-    G2DRect     seed_client;
+    G2DRect     seed_source;
+    G2DRect     seed_destination;
+    bool        resized_seed;
     bool        failed;
     G2DCommand  commands[G2D_MAX_COMMANDS];
     G2DCommand  resident_commands[G2D_MAX_COMMANDS];
@@ -29,6 +33,8 @@ constexpr uint64_t maximum_surface_bytes = 64ULL * 1024 * 1024;
 uint32_t           reported_device_batches;
 uint32_t           reported_resident_batches;
 uint32_t           reported_resident_failures;
+uint32_t           reported_resized_seed;
+constexpr uint32_t resized_seed_slots = 5; // Four strips and the retained overlap.
 
 void report_resident_failure(G2DStatus status, bool submitted, bool seeded, uint32_t count)
 {
@@ -62,19 +68,24 @@ bool materialize_seed(PaintBatch *batch, const G2DSurfaceView &target)
 {
     if (batch->failed) return false;
     if (!batch->seed) return true;
+    if (!target.pixels || !g2d_damage_valid(batch->seed_destination, target.desc))
+    {
+        batch->failed = true;
+        return false;
+    }
     G2DStatus     status = g2d_readback_image(batch->seed);
     G2DSurfaceMap map{};
     if (status == G2D_OK) status = g2d_cpu_wait_begin(batch->seed, G2D_ACCESS_READ, &map, G2D_DEVICE_TIMEOUT_NS);
     if (status == G2D_OK)
     {
-        const G2DRect &rect = batch->seed_client;
-        for (uint32_t y = 0; y < rect.height; ++y)
+        const G2DRect &source = batch->seed_source, &destination = batch->seed_destination;
+        for (uint32_t y = 0; y < destination.height; ++y)
         {
-            const uint64_t row = uint32_t(rect.y) + y;
-            memcpy(static_cast<uint8_t *>(target.pixels) + row * target.desc.stride_bytes + uint32_t(rect.x) * 4,
-                   static_cast<const uint8_t *>(map.view.pixels) + row * map.view.desc.stride_bytes +
-                       uint32_t(rect.x) * 4,
-                   size_t(rect.width) * 4);
+            memcpy(static_cast<uint8_t *>(target.pixels) + (uint64_t(destination.y) + y) * target.desc.stride_bytes +
+                       uint32_t(destination.x) * 4,
+                   static_cast<const uint8_t *>(map.view.pixels) + (uint64_t(source.y) + y) * map.view.desc.stride_bytes +
+                       uint32_t(source.x) * 4,
+                   size_t(source.width) * 4);
         }
         status = g2d_cpu_end(&map, nullptr);
     }
@@ -85,6 +96,7 @@ bool materialize_seed(PaintBatch *batch, const G2DSurfaceView &target)
     }
     g2d_surface_release(batch->seed);
     batch->seed = nullptr;
+    batch->resized_seed = false;
     return true;
 }
 
@@ -154,8 +166,9 @@ bool prepare_batch(PaintBatch **batch, const G2DSurfaceView &target, uint32_t ad
         *batch = static_cast<PaintBatch *>(calloc(1, sizeof(PaintBatch)));
         if (!*batch) return false;
     }
-    // Leave one slot for a device-to-device seed copy at the publication boundary.
-    if ((*batch)->count + additional >= G2D_MAX_COMMANDS && !paint_batch_flush(*batch, target)) return false;
+    const uint32_t reserved = (*batch)->resized_seed ? resized_seed_slots : 1;
+    if ((*batch)->count + additional + reserved > G2D_MAX_COMMANDS && !paint_batch_flush(*batch, target))
+        return false;
     return !(*batch)->failed;
 }
 
@@ -230,21 +243,52 @@ bool clip_publication(G2DCommand *command, const G2DRect &publication)
     }
     return true;
 }
-} // namespace
+G2DSurface *snapshot_bitmap(const G2DSurfaceView &source, const G2DRect &rect)
+{
+    G2DSurfaceDesc desc{rect.width, rect.height, uint64_t(rect.width) * 4, source.desc.format, source.desc.alpha_mode};
+    G2DSurface    *snapshot = nullptr;
+    G2DSurfaceMap  map{};
+    G2DStatus      status = g2d_surface_create(&desc, &snapshot);
+    if (status == G2D_OK) status = g2d_cpu_begin(snapshot, G2D_ACCESS_WRITE, &map);
+    if (status == G2D_OK)
+    {
+        status                = g2d_blit(&map.view, 0, 0, &source, &rect, G2D_COPY_RGBA, 0);
+        const G2DStatus ended = g2d_cpu_end(&map, nullptr);
+        if (status == G2D_OK) status = ended;
+    }
+    if (status == G2D_OK) return snapshot;
+    g2d_surface_release(snapshot);
+    return nullptr;
+}
 
-bool paint_batch_seed(PaintBatch **batch, G2DSurface *surface, const G2DRect &client)
+bool set_seed(PaintBatch **batch, G2DSurface *surface, const G2DRect &source, const G2DRect &destination, bool resized)
 {
     G2DSurfaceDesc desc{};
-    if (!batch || g2d_surface_describe(surface, &desc) != G2D_OK || client.x < 0 || client.y < 0 || !client.width ||
-        !client.height || uint64_t(client.x) + client.width > desc.width ||
-        uint64_t(client.y) + client.height > desc.height || desc.format != G2D_RGBA8888)
+    if (!batch || g2d_surface_describe(surface, &desc) != G2D_OK || !g2d_damage_valid(source, desc) ||
+        desc.format != G2D_RGBA8888 || destination.x < 0 || destination.y < 0 ||
+        destination.width != source.width || destination.height != source.height ||
+        (resized && desc.alpha_mode != G2D_ALPHA_STRAIGHT))
         return false;
     if (!*batch) *batch = static_cast<PaintBatch *>(calloc(1, sizeof(PaintBatch)));
     if (!*batch || (*batch)->count || (*batch)->seed || (*batch)->failed) return false;
     g2d_surface_retain(surface);
-    (*batch)->seed        = surface;
-    (*batch)->seed_client = client;
+    (*batch)->seed              = surface;
+    (*batch)->seed_source       = source;
+    (*batch)->seed_destination = destination;
+    (*batch)->resized_seed      = resized;
     return true;
+}
+} // namespace
+
+bool paint_batch_seed(PaintBatch **batch, G2DSurface *surface, const G2DRect &client)
+{
+    return set_seed(batch, surface, client, client, false);
+}
+
+bool paint_batch_seed_resized(PaintBatch **batch, G2DSurface *surface, const G2DRect &source,
+                              const G2DRect &destination)
+{
+    return (g2d_driver_capabilities() & G2D_CAP_BLIT) && set_seed(batch, surface, source, destination, true);
 }
 
 G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &target, G2DSurface **surface,
@@ -262,21 +306,49 @@ G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &t
                         uint64_t(publication->x) + publication->width > target.desc.width ||
                         uint64_t(publication->y) + publication->height > target.desc.height))
         return G2D_INVALID;
+    if (batch->resized_seed && (!target.pixels || !g2d_damage_valid(batch->seed_destination, target.desc) ||
+                                batch->count > G2D_MAX_COMMANDS - resized_seed_slots))
+        return G2D_INVALID;
     if (!(seeded ? ensure_surface(batch, target) : prepare_surface(batch, target))) return G2D_NO_MEMORY;
     uint32_t count = 0;
+    G2DSurface *strip_surfaces[4]{};
     if (seeded)
+    {
+        const auto &destination = batch->seed_destination;
+        const G2DRect full{0, 0, target.desc.width, target.desc.height};
+        if (batch->resized_seed)
+        {
+            G2DRect strips[4]{};
+            gpu::rectangle_strips(full, destination, strips);
+            for (const auto &strip : strips)
+            {
+                if (!strip.width || !strip.height) continue;
+                G2DSurface *snapshot = snapshot_bitmap(target, strip);
+                if (!snapshot)
+                {
+                    for (auto *strip_surface : strip_surfaces) g2d_surface_release(strip_surface);
+                    return G2D_NO_MEMORY;
+                }
+                strip_surfaces[count] = snapshot;
+                batch->resident_commands[count++] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA,
+                                                     batch->surface, snapshot, {0, 0, strip.width, strip.height},
+                                                     strip.x, strip.y, {}, 0};
+            }
+        }
         batch->resident_commands[count++] = {
             sizeof(G2DCommand),
             G2D_OP_BLIT,
             G2D_COPY_RGBA,
             batch->surface,
             batch->seed,
-            {0, 0, target.desc.width, target.desc.height},
-            0,
-            0,
+            batch->resized_seed ? batch->seed_source : full,
+            batch->resized_seed ? destination.x : 0,
+            batch->resized_seed ? destination.y : 0,
             {},
             0
         };
+    }
+    const uint32_t base_commands = count;
     for (uint32_t i = 0; i < batch->count; ++i)
     {
         batch->resident_commands[count]       = batch->commands[i];
@@ -298,6 +370,8 @@ G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &t
         const uint64_t remaining = G2D_DEVICE_TIMEOUT_NS - elapsed;
         gpu_sleep_ns(remaining < 1000000ULL ? remaining : 1000000ULL);
     }
+    // A successful submission has retained all command surfaces through the fence.
+    for (auto *strip_surface : strip_surfaces) g2d_surface_release(strip_surface);
     if (status != G2D_OK)
     {
         report_resident_failure(status, false, seeded, count);
@@ -314,7 +388,7 @@ G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &t
         return status;
     }
     uint32_t kinds = 0, counts[3]{};
-    for (uint32_t i = seeded ? 1U : 0U; i < count; ++i)
+    for (uint32_t i = base_commands; i < count; ++i)
     {
         const uint32_t index = batch->resident_commands[i].type - G2D_OP_FILL;
         ++counts[index];
@@ -323,7 +397,17 @@ G2DStatus paint_batch_complete_device(PaintBatch *batch, const G2DSurfaceView &t
     // Report each operation combination with and without a retained seed once.
     // The seed copy contributes to completion.command_count, not app blits.
     const uint32_t report = 1U << (kinds + (seeded ? 8U : 0U) + (publication ? 16U : 0U));
-    if (!(__atomic_fetch_or(&reported_resident_batches, report, __ATOMIC_RELAXED) & report))
+    if (batch->resized_seed)
+    {
+        if (__atomic_fetch_add(&reported_resized_seed, 1U, __ATOMIC_RELAXED) < 8)
+            write_serial_fmt("gpu paint: resident commands=%u seed=1 fills=%u blits=%u composites=%u "
+                             "device_commands=%u cpu_commands=%u patch=%u seed_pixels=%llu reused=0 frame_copies=%u\n",
+                             completion.command_count, counts[0], counts[1], counts[2], completion.device_commands,
+                             completion.cpu_commands, uint32_t(publication != nullptr),
+                             (unsigned long long)batch->seed_source.width * batch->seed_source.height,
+                             base_commands - 1);
+    }
+    else if (!(__atomic_fetch_or(&reported_resident_batches, report, __ATOMIC_RELAXED) & report))
         write_serial_fmt("gpu paint: resident commands=%u seed=%u fills=%u blits=%u composites=%u "
                          "device_commands=%u cpu_commands=%u patch=%u\n",
                          completion.command_count, uint32_t(seeded), counts[0], counts[1], counts[2],
@@ -386,20 +470,9 @@ bool paint_batch_image(PaintBatch **batch, const G2DSurfaceView &target, int32_t
         return false;
     }
     if ((*batch)->source_bytes + bytes > maximum_surface_bytes && !paint_batch_flush(*batch, target)) return false;
-    G2DSurfaceDesc desc{rect.width, rect.height, uint64_t(rect.width) * 4, source.desc.format, source.desc.alpha_mode};
-    G2DSurface    *snapshot = nullptr;
-    G2DSurfaceMap  map{};
-    G2DStatus      status = g2d_surface_create(&desc, &snapshot);
-    if (status == G2D_OK) status = g2d_cpu_begin(snapshot, G2D_ACCESS_WRITE, &map);
-    if (status == G2D_OK)
+    G2DSurface *snapshot = snapshot_bitmap(source, rect);
+    if (!snapshot)
     {
-        status                = g2d_blit(&map.view, 0, 0, &source, &rect, G2D_COPY_RGBA, 0);
-        const G2DStatus ended = g2d_cpu_end(&map, nullptr);
-        if (status == G2D_OK) status = ended;
-    }
-    if (status != G2D_OK)
-    {
-        g2d_surface_release(snapshot);
         paint_batch_flush(*batch, target);
         return false;
     }
@@ -462,8 +535,9 @@ void paint_batch_discard(PaintBatch *batch)
     batch->pixels       = 0;
     batch->source_bytes = 0;
     g2d_surface_release(batch->seed);
-    batch->seed   = nullptr;
-    batch->failed = false;
+    batch->seed         = nullptr;
+    batch->resized_seed = false;
+    batch->failed      = false;
 }
 
 void paint_batch_destroy(PaintBatch *batch)

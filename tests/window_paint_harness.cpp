@@ -11,8 +11,8 @@
 #undef main
 static bool pump_paint_worker;
 
-// Hold the real executor with an accepted external job while the paint task
-// attempts admission. Release after its first sleep, outside metadata locks.
+// Hold the executor with an accepted external job while the paint task queues
+// its frame. Release after the producer first waits for the frame fence.
 struct PaintAdmissionCompetitor
 {
     std::atomic<bool> entered{false}, released{false}, finished{false}, retired{false};
@@ -458,9 +458,8 @@ static void test_resident_transactions()
     assert(after.device_commands - before.device_commands == 8 * 4 + 3);
     for (auto &frame : frames) window_gpu_release_layer(&frame);
 
-    // A persistent admission owner cannot make EndPaint wait forever. No
-    // commands have been accepted at this deadline, so the same recording
-    // remains intact and can complete after that owner releases the executor.
+    // A full FIFO cannot make EndPaint wait forever. No commands have been
+    // accepted at this deadline, so the same recording remains retryable.
     {
         const int64_t token = begin();
         gpu_fills(token, 8, 0xaabbccdd);
@@ -468,13 +467,25 @@ static void test_resident_transactions()
         assert(state);
         G2DSurface *completed = nullptr;
         const unsigned uploads = device.uploads;
+        unsigned completed_noops = 0;
         {
             PaintAdmissionCompetitor competitor;
+            for (unsigned i = 1; i < G2D_MAX_QUEUED_BATCHES; ++i)
+            {
+                G2DFence *queued = nullptr;
+                assert(g2d_submit_external([](void *) { return G2D_OK; }, &completed_noops,
+                                           [](void *p) { ++*static_cast<unsigned *>(p); }, &queued) == G2D_OK);
+                g2d_fence_release(queued);
+            }
             const uint64_t started = gpu_now_ns();
             assert(paint_batch_complete_device(state->fill_batch, paint_view(state), &completed) == G2D_BUSY);
             assert(!completed && gpu_now_ns() - started == G2D_DEVICE_TIMEOUT_NS);
             assert(!device.downloads && device.uploads == uploads);
         }
+        worker_context = true;
+        for (unsigned i = 1; i < G2D_MAX_QUEUED_BATCHES; ++i) assert(g2d_service() == G2D_PENDING);
+        worker_context = false;
+        assert(completed_noops == G2D_MAX_QUEUED_BATCHES - 1);
         assert(paint_batch_complete_device(state->fill_batch, paint_view(state), &completed) == G2D_OK);
         assert(completed && !device.downloads && device.uploads == uploads);
         assert(g2d_present_surface(completed) == G2D_OK);

@@ -244,6 +244,51 @@ void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, con
     assert(after_raw.download_bytes == before_raw.download_bytes +
                (images.size() - 1) * uint64_t(desc.width) * desc.height * 4);
     assert(after_raw.uploads == before_raw.uploads && after_raw.native_commands == before_raw.native_commands);
+
+    // Reestablish a device-only source. Shift its overlap within a differently
+    // sized backing and publish only part of a fill that crosses the overlap.
+    PaintBatch *resize{};
+    assert(paint_batch_seed(&resize, images.back(), full));
+    assert(paint_batch_fill(&resize, target, {0, 0, 1, 1}, {3, 5, 7, 11}));
+    G2DSurface *resize_seed{};
+    assert(paint_batch_complete_device(resize, target, &resize_seed) == G2D_OK && resize_seed);
+    const G2DSurfaceDesc new_desc{217, 119, 896, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    const G2DRect overlap{7, 9, 177, 82}, source{11, 8, overlap.width, overlap.height};
+    const G2DRect dirty{173, 81, 21, 20}, clipped{183, 90, 11, 11};
+    const G2DColor fill_color{157, 93, 37, 191};
+    std::vector<uint8_t> backing(new_desc.stride_bytes * new_desc.height, 0xa4), resized = backing;
+    G2DSurfaceView new_target{new_desc, backing.data(), backing.size(), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView resized_reference{new_desc, resized.data(), resized.size(), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView old_reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ};
+    assert(g2d_blit(&resized_reference, overlap.x, overlap.y, &old_reference, &source, G2D_COPY_RGBA, 0) == G2D_OK);
+    assert(g2d_fill_rect(&resized_reference, &clipped, fill_color) == G2D_OK);
+    assert(paint_batch_seed_resized(&resize, resize_seed, source, overlap));
+    assert(paint_batch_fill(&resize, new_target, dirty, fill_color));
+    const auto before_resize = stats();
+    G2DSurface *resized_image{};
+    assert(paint_batch_complete_device(resize, new_target, &resized_image, &clipped) == G2D_OK && resized_image);
+    const auto after_resize = stats();
+    assert(after_resize.native_batches == before_resize.native_batches + 1);
+    assert(after_resize.native_commands == before_resize.native_commands + 6);
+    assert(after_resize.uploads == before_resize.uploads + 4);
+    assert(after_resize.upload_bytes == before_resize.upload_bytes +
+        4ULL * (new_desc.width * new_desc.height - overlap.width * overlap.height));
+    assert(after_resize.downloads == before_resize.downloads);
+    assert(g2d_readback_image(resized_image) == G2D_OK);
+    G2DSurfaceMap resized_map{};
+    assert(g2d_cpu_begin(resized_image, G2D_ACCESS_READ, &resized_map) == G2D_OK);
+    for (uint32_t y = 0; y < new_desc.height; ++y)
+        assert(!std::memcmp(static_cast<const uint8_t *>(resized_map.view.pixels) + y * resized_map.view.desc.stride_bytes,
+                            resized.data() + y * new_desc.stride_bytes, new_desc.width * 4));
+    assert(g2d_cpu_end(&resized_map, nullptr) == G2D_OK);
+    assert(std::all_of(backing.begin(), backing.end(), [](uint8_t value) { return value == 0xa4; }));
+    g2d_surface_release(resized_image);
+    g2d_surface_release(resize_seed);
+    paint_batch_destroy(resize);
+    std::fprintf(stderr, "Intel Paint resize: backend=%s gpu_commands=6 backing_uploads=4 "
+                         "seed_downloads=0 compared_pixels=%u pixel_mismatches=0\n", name,
+                 new_desc.width * new_desc.height);
+
     for (auto *image : images) g2d_surface_release(image);
     assert(compositor.close() == G2D_OK);
     assert(g2d_trim_device_cache() == G2D_OK && device.visible_scanout() == visible);

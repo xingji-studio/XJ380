@@ -272,10 +272,8 @@ static WINDOWLS *owned_window(uint64_t handle, pcb_t owner)
 static void snapshot_paint_frame(void *destination, const void *source, uint32_t sheet_width, uint32_t sheet_height,
                                   uint32_t left, uint32_t top, uint32_t width, uint32_t height)
 {
-    // A retained seed owns the complete client image. Copy only the current
-    // CPU frame; its client pixels may be obsolete and are not needed until an
-    // explicit paint_batch_flush materializes that seed. The caller validates
-    // this client rectangle against the equally sized retained Surface first.
+    // Skip the overlap owned by the retained GPU image. The CPU backing
+    // supplies the frame and any newly exposed client pixels after resize.
     auto       *out    = static_cast<uint8_t *>(destination);
     const auto *in     = static_cast<const uint8_t *>(source);
     const size_t pitch = size_t(sheet_width) * sizeof(SHEET_BUFFER);
@@ -375,6 +373,7 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
         if (state->capacity >= bytes)
         {
             bool retained_client = false;
+            G2DRect retained_overlap{};
             window_lifetime_lock();
             window = owned_window(handle, task->parent_group);
             spin_lock(&paint_lock);
@@ -394,14 +393,17 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
                     G2DSurfaceDesc desc{};
                     const int left = (window->type == XWIN_NORMAL) ? 12 : 0;
                     const int top = (window->type == XWIN_NORMAL) ? 27 : 0;
-                    retained_client = layer.preserve_alpha && layer.x == left && layer.y == top &&
-                        layer.source.x == left && layer.source.y == top && layer.source.width == width &&
-                        layer.source.height == height && g2d_surface_describe(seed, &desc) == G2D_OK &&
-                        desc.width == sheet_width && desc.height == sheet_height &&
-                        paint_batch_seed(&state->fill_batch, seed, layer.source);
-                    // A resized image uses explicit CPU recovery. A
-                    // compatible native image remains GPU-authoritative until
-                    // text/readback/controls actually request private pixels.
+                    if (layer.preserve_alpha && layer.x == left && layer.y == top &&
+                        layer.source.width <= width && layer.source.height <= height &&
+                        g2d_surface_describe(seed, &desc) == G2D_OK)
+                    {
+                        retained_overlap = {left, top, layer.source.width, layer.source.height};
+                        const bool same_frame = layer.source.x == left && layer.source.y == top &&
+                            layer.source.width == width && layer.source.height == height &&
+                            desc.width == sheet_width && desc.height == sheet_height;
+                        retained_client = same_frame ? paint_batch_seed(&state->fill_batch, seed, layer.source)
+                            : paint_batch_seed_resized(&state->fill_batch, seed, layer.source, retained_overlap);
+                    }
                     if (!retained_client && window_gpu_materialize(window)) usable = false;
                 }
                 window_gpu_release_layer(&layer);
@@ -414,8 +416,8 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
                 state->source_generation = state->source->buffer_generation;
                 if (retained_client)
                     snapshot_paint_frame(state->target.buffer, state->source->buffer, sheet_width, sheet_height,
-                                         (window->type == XWIN_NORMAL) ? 12 : 0,
-                                         (window->type == XWIN_NORMAL) ? 27 : 0, width, height);
+                                         retained_overlap.x, retained_overlap.y,
+                                         retained_overlap.width, retained_overlap.height);
                 else
                     memcpy(state->target.buffer, state->source->buffer, bytes);
                 state->target.width = sheet_width;
