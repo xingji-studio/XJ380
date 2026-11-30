@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../OpenXJ380/include/efi/root_binding.h"
 #include "../OpenXJ380/include/efi/installer_handoff.h"
+#include "../OpenXJ380/include/installer/payloads.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -115,8 +116,10 @@ static EFI_STATUS read_boot_file(EFI_FILE_PROTOCOL *, const CHAR16 *path, void *
 // File/provenance service doubles for the binding-selection policy test.
 // Actual page allocation and protocol matching are covered independently by
 // test_installer_loader.py, which extracts both production loader helper blocks.
+struct BOOT_PACKAGE_DIAGNOSTIC {};
+static void boot_package_report(const char *, EFI_STATUS, const BOOT_PACKAGE_DIAGNOSTIC *) {}
 static EFI_STATUS read_boot_package(EFI_FILE_PROTOCOL *root, const CHAR16 *path, void **buffer, UINTN *size,
-                                     XJ_INSTALLER_PACKAGE_SPAN *span, UINT64 already)
+                                     XJ_INSTALLER_PACKAGE_SPAN *span, UINT64 already, BOOT_PACKAGE_DIAGNOSTIC *)
 {
     EFI_STATUS status = read_boot_file(root, path, buffer, size);
     if (!EFI_ERROR(status))
@@ -136,7 +139,7 @@ static BootResult select_kernel()
     EFI_STATUS status;
     void *kernel_buffer = nullptr, *installer_root_buffer = nullptr, *system_payload_buffer = nullptr;
     UINTN kernel_size = 0, installer_root_size = 0, system_payload_size = 0;
-    int bound_root_mode = 0, installer_mode = 0;
+    int bound_root_mode = 0, installer_mode = 0, vendor_kernel_mode = 0;
     XJ_ROOT_BINDING root_binding;
     XJ_INSTALLER_HANDOFF installer_handoff{};
 #include "binding_select_production.inc"
@@ -267,6 +270,17 @@ static void test_selection_policy()
     assert(result.bound && !result.installer && (BootMenuFlags & BOOT_FLAG_BOUND_ROOT));
     assert(!std::memcmp(&result.binding, &binding, 96));
     assert(closes == 1 && descriptor_reads == 1 && kernel_reads == 1 && installer_reads == 0);
+    assert(!(BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
+
+    setup_bound();
+    files[L"\\EFI\\XJ380\\kernel.krl"] = files.at(L"\\system\\kernel.krl");
+    files.erase(L"\\system\\kernel.krl");
+    result = select_kernel();
+    assert(result.bound && (BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
+    setup_bound();
+    files[L"\\EFI\\XJ380\\kernel.krl"] = {0x7f,'E','L','F','!'};
+    expect_halt("kernel length or CRC32C mismatch");
+    assert(!(BootMenuFlags & BOOT_FLAG_ESP_KERNEL_VERIFIED));
 
     // Descriptor or EFI path errors may never fall through to an installer or
     // a nearby legacy root, including a well-formed descriptor copied to an ESP.
@@ -317,7 +331,9 @@ static void test_legacy_copy_boundary()
 {
     static_assert(BOOT_CONFIG_LEGACY_BYTES == 2176);
     static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 == __builtin_offsetof(BOOT_CONFIG, installer_handoff));
-    static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 + sizeof(XJ_INSTALLER_HANDOFF) == sizeof(BOOT_CONFIG));
+    static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 + sizeof(XJ_INSTALLER_HANDOFF) ==
+                  __builtin_offsetof(BOOT_CONFIG, acpi_rsdp));
+    static_assert(__builtin_offsetof(BOOT_CONFIG, acpi_rsdp) + sizeof(uint64_t) == sizeof(BOOT_CONFIG));
     auto old = new unsigned char[BOOT_CONFIG_LEGACY_BYTES];
     std::memset(old, 0x5a, BOOT_CONFIG_LEGACY_BYTES);
     uint64_t flags = BOOT_FLAG_INSTALLER | BOOT_FLAG_VERBOSE;

@@ -30,7 +30,7 @@ static void mutex_unlock(mutex_t *lock) { assert(lock->locked); lock->locked = f
 using pcb_t = void *;
 static bool mutex_abort_for_process(mutex_t *, pcb_t) { return false; }
 static void scheduler_sleep_ns(uint64_t) { assert(!spin_depth); }
-static uintptr_t create_kernel_thread(void *, void *, char *, void *) { return (uintptr_t)-1; }
+static uintptr_t create_kernel_worker(void *, void *, const char *) { return (uintptr_t)-1; }
 static void lock_sheet_manager() { assert(!spin_depth); ++spin_depth; }
 static void unlock_sheet_manager() { assert(spin_depth == 1); --spin_depth; }
 static void sheet_manager_note_mutation() { assert(spin_depth == 1); }

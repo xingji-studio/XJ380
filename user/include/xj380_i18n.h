@@ -5,10 +5,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <user/settings.h>
+#include <xi18n.h>
 
 static inline int xj380_normalize_language(int language)
 {
-    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+    return xj380_language_normalize(language);
 }
 
 static inline int xj380_read_language()
@@ -47,7 +48,7 @@ static inline int xj380_read_language()
             {
                 XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
                 if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
-                    language = (int)value->as.numberValue;
+                    language = xj380_language_from_number(&value->as.numberValue);
             }
             xapi_freeJsonDocument(&document);
         }
@@ -106,7 +107,13 @@ static inline UINT64 xj380_read_setting_number(const char *name, UINT64 fallback
 
 static inline char *xj380_tr_lang(int language, const char *zh_cn, const char *en_us)
 {
-    return (char *)(xj380_normalize_language(language) == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
+    language = xj380_normalize_language(language);
+    return (char *)xapi_Translate(language, en_us, language == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
+}
+
+static inline const char *xj380_tr_key_lang(int language, const char *key, const char *fallback = NULL)
+{
+    return xapi_Translate(xj380_normalize_language(language), key, fallback);
 }
 
 static inline char *xj380_tr(const char *zh_cn, const char *en_us)

@@ -25,6 +25,9 @@ class MessageQueueTests(unittest.TestCase):
         pipe = (ROOT / 'OpenXJ380/driver/fs/vfs/pipefs.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-message-queue-') as directory:
             work = Path(directory)
+            types = (ROOT / 'OpenXJ380/include/fs/vfs/vfs.h').read_text()
+            start = types.index('enum {\n    file_none')
+            (work / 'vfs_types.inc').write_text(types[start:types.index('};', start) + 2])
             (work / 'fd_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
             (work / 'fd.inc').write_text(strip((ROOT / 'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
             (work / 'pipe_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/pipe.h').read_text()))
@@ -51,10 +54,14 @@ class MessageQueueTests(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+constexpr uint64_t XAPI_MSG_TIMED_POINTER = 1;
 using MsgPrcor = void (*)();
 struct Task { int message_pipe_read_fd, message_pipe_write_fd; char *str_cwd; void *parent_group; };
 using tcb_t = Task *;
-struct WINDOWLS { uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next; };
+struct WINDOWLS {
+    uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next;
+    bool timed_pointer_input = false;
+};
 struct Manager { WINDOWLS *start; } manager, *xwmii = &manager;
 static int process, message_registration_lock, window_depth, registrations, starts, closes;
 static Task caller{-1, -1, (char *)"/apps", &process};
@@ -71,7 +78,7 @@ static bool message_window_channel_valid(Task *t)
 static int sys_pipe2(int *fd, int flags, int, int, int, int, void *)
 { assert(flags == O_CLOEXEC); fd[0] = 7; fd[1] = 8; return 0; }
 static void sys_close(int, int, int, int, int, int, void *) { ++closes; }
-static void write_serial_string(const char *) {}
+static bool try_write_serial_fmt(const char *, ...) { return true; }
 constexpr int XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS = 4096, XPSR_OFFEST = 10;
 static size_t create_message_thread(void *, const char *, void *group, char *cwd, uint64_t fd)
 {
@@ -91,14 +98,17 @@ static size_t create_message_thread(void *, const char *, void *group, char *cwd
 int main()
 {
     xwmii->start = new WINDOWLS{42, &caller, nullptr, nullptr};
-    assert(!do_xapi_SetMsgProc(17, 123) && !starts);
+    assert(!do_xapi_SetMsgProc(17, 123, 0) && !starts);
+    assert(!do_xapi_SetMsgProc(42, 123, 2) && !starts);
     fail = true;
-    assert(!do_xapi_SetMsgProc(42, 123) && closes == 2 && !registrations);
+    assert(!do_xapi_SetMsgProc(42, 123, 0) && closes == 2 && !registrations);
     assert(caller.message_pipe_read_fd == -1 && caller.message_pipe_write_fd == -1);
     fail = false; close_during_start = true;
-    assert(do_xapi_SetMsgProc(42, 123) && starts == 2 && !xwmii->start);
+    assert(do_xapi_SetMsgProc(42, 123, 0) && starts == 2 && !xwmii->start);
     xwmii->start = new WINDOWLS{43, &caller, nullptr, nullptr};
-    assert(do_xapi_SetMsgProc(43, 456) && starts == 2 && !registrations && !window_depth);
+    assert(do_xapi_SetMsgProc(43, 456, XAPI_MSG_TIMED_POINTER) && starts == 2 && !registrations && !window_depth);
+    assert(xwmii->start->timed_pointer_input);
+    assert(do_xapi_SetMsgProc(43, 456, 0) && !xwmii->start->timed_pointer_input && starts == 2);
     delete xwmii->start;
 }
 '''

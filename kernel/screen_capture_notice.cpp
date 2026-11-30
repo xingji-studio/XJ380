@@ -5,6 +5,8 @@
 #include <krlibc.h>
 #include <proto.hpp>
 #include <stdio.h>
+#include <user/i18n.h>
+#include <user/ui_language.h>
 
 int screen_capture_post_notice()
 {
@@ -14,9 +16,11 @@ int screen_capture_post_notice()
     char name[sizeof(process->name)];
     memcpy(name, process->name, sizeof(name));
     name[sizeof(name) - 1] = '\0';
-    if (!name[0] || !ime_utf8_valid(name, sizeof(name))) strcpy(name, "应用程序");
+    int language = ui_language_snapshot();
+    const char *display_name = !name[0] || !ime_utf8_valid(name, sizeof(name)) ?
+                              xj380_translate(language, "system_notices.application", NULL) : name;
     char message[192];
-    snprintf(message, sizeof(message), "应用程序 %s（PID %llu）进行了截图", name,
+    snprintf(message, sizeof(message), xj380_translate(language, "system_notices.screen_capture", NULL), display_name,
              (unsigned long long)process->pid);
     // Queue admission is part of capture authorization: no silent capture if
     // the notice backend is unavailable or its queue cannot accept the ALERT.

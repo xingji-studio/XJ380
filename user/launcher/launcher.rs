@@ -1,9 +1,11 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![allow(static_mut_refs)]
 
 use core::ffi::{c_char, c_int};
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
+mod input;
 mod xapi_keys;
 #[path = "../rust_i18n.rs"]
 mod rust_i18n;
@@ -31,9 +33,10 @@ const ROW_HEIGHT: i32 = 30;
 
 const MSG_CHAR: u64 = 0;
 const MSG_LBUTTON: u64 = 2;
-const MSG_CRL: u64 = 6;
 const MSG_SPCHAR: u64 = 7;
 const MSG_KEYDOWN: u64 = 10;
+
+static INPUTS: input::Queue = input::Queue::new();
 
 const COLOR_BG: u32 = 0xf7f9fcff;
 const COLOR_PANEL: u32 = 0xffffffff;
@@ -70,8 +73,10 @@ struct XFile {
 struct StaticEntry {
     title_zh: &'static [u8],
     title_en: &'static [u8],
+    title_key: &'static core::ffi::CStr,
     subtitle_zh: &'static [u8],
     subtitle_en: &'static [u8],
+    subtitle_key: &'static core::ffi::CStr,
     kind: EntryKind,
     path: &'static [u8],
     arg: &'static [u8],
@@ -127,6 +132,7 @@ struct LauncherState {
     recents_loaded: bool,
     recents: [RecentItem; MAX_RECENTS],
     status: [u8; LABEL_CAP],
+    shortcut_error: c_int,
     redraw: bool,
     exit: bool,
 }
@@ -145,6 +151,7 @@ impl LauncherState {
             recents_loaded: false,
             recents: [EMPTY_RECENT_ITEM; MAX_RECENTS],
             status: [0; LABEL_CAP],
+            shortcut_error: 0,
             redraw: true,
             exit: false,
         }
@@ -188,10 +195,12 @@ unsafe extern "C" {
     fn xapi_CloseFile(file: *mut XFile);
     fn xapi_WriteFile(filename: *mut c_char, buffer: *mut c_char, size: u64, offset: u64) -> u64;
     fn xj380_launch_desktop_entry(path: *mut c_char, argv: *mut *mut c_char) -> i64;
+    fn xj380_draw_shortcut_icon(handle: Hdl, x: i32, y: i32, size: u32, path: *const c_char) -> c_int;
+    fn xj380_clear_shortcut_icons();
+    fn xj380_shortcut_error(error: c_int) -> *const c_char;
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
-    fn xapi_Exit(value: u64);
 }
 
 static ENTRIES: &[StaticEntry] = &[
@@ -200,6 +209,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"XArchive\0",
         subtitle_zh: "创建、浏览和解压 ZIP / TAR 归档\0".as_bytes(),
         subtitle_en: b"Create, browse and extract ZIP / TAR archives\0",
+        title_key: c"launcher.entry_title.xarchive",
+        subtitle_key: c"launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives",
         kind: EntryKind::App,
         path: b"/apps/system/xarchive/xarchive.elf",
         arg: b"",
@@ -210,6 +221,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"File Manager\0",
         subtitle_zh: b"/apps/system/fmanager/fmanager.elf\0",
         subtitle_en: b"/apps/system/fmanager/fmanager.elf\0",
+        title_key: c"launcher.entry_title.file_manager",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/system/fmanager/fmanager.elf",
         arg: b"",
@@ -220,6 +233,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Terminal\0",
         subtitle_zh: b"/apps/system/shell/shell.elf\0",
         subtitle_en: b"/apps/system/shell/shell.elf\0",
+        title_key: c"launcher.entry_title.terminal",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/system/shell/shell.elf",
         arg: b"",
@@ -230,6 +245,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"System Settings\0",
         subtitle_zh: b"\xe6\x89\x93\xe5\xbc\x80\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\xbb\xe9\xa1\xb5\0",
         subtitle_en: b"Open settings home\0",
+        title_key: c"launcher.entry_title.system_settings",
+        subtitle_key: c"launcher.entry_subtitle.open_settings_home",
         kind: EntryKind::Setting,
         path: b"/apps/system/ctrlmenu/ctrlmenu.elf",
         arg: b"shortdock-open-settings",
@@ -240,6 +257,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Appearance & Themes\0",
         subtitle_zh: b"\xe5\x8d\x93\xe9\x9d\xa2\xe3\x80\x81\xe4\xb8\xbb\xe9\xa2\x98\xe5\x92\x8c\xe6\x98\xbe\xe7\xa4\xba\0",
         subtitle_en: b"Desktop, theme, and display\0",
+        title_key: c"launcher.entry_title.appearance_themes",
+        subtitle_key: c"launcher.entry_subtitle.desktop_theme_and_display",
         kind: EntryKind::Setting,
         path: b"/apps/system/ctrlmenu/ctrlmenu.elf",
         arg: b"shortdock-open-graphics",
@@ -250,6 +269,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"About XJ380\0",
         subtitle_zh: b"\xe6\x9f\xa5\xe7\x9c\x8b\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x89\x88\xe6\x9c\xac\0",
         subtitle_en: b"View system version\0",
+        title_key: c"launcher.entry_title.about_xj380",
+        subtitle_key: c"launcher.entry_subtitle.view_system_version",
         kind: EntryKind::Setting,
         path: b"/apps/system/xjver/xjver.elf",
         arg: b"",
@@ -260,6 +281,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Restart System\0",
         subtitle_zh: b"\xe7\xab\x8b\xe5\x8d\xb3\xe9\x87\x8d\xe5\x90\xaf XJ380\0",
         subtitle_en: b"Restart XJ380 now\0",
+        title_key: c"launcher.entry_title.restart_system",
+        subtitle_key: c"launcher.entry_subtitle.restart_xj380_now",
         kind: EntryKind::Command,
         path: b"power:reboot",
         arg: b"",
@@ -270,6 +293,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Shut Down\0",
         subtitle_zh: b"\xe5\x85\xb3\xe9\x97\xad\xe7\x94\xb5\xe6\xba\x90\0",
         subtitle_en: b"Power off\0",
+        title_key: c"launcher.entry_title.shut_down",
+        subtitle_key: c"launcher.entry_subtitle.power_off",
         kind: EntryKind::Command,
         path: b"power:shutdown",
         arg: b"",
@@ -280,6 +305,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Run\0",
         subtitle_zh: b"\xe8\xbe\x93\xe5\x85\xa5 ELF \xe8\xb7\xaf\xe5\xbe\x84\xe6\x88\x96\xe5\x91\xbd\xe4\xbb\xa4\0",
         subtitle_en: b"Enter an ELF path or command\0",
+        title_key: c"launcher.entry_title.run",
+        subtitle_key: c"launcher.entry_subtitle.enter_an_elf_path_or_command",
         kind: EntryKind::Command,
         path: b"/apps/system/elfrun/elfrun.elf",
         arg: b"",
@@ -290,6 +317,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Task Manager\0",
         subtitle_zh: b"\xe6\x9f\xa5\xe7\x9c\x8b\xe8\xbf\x9b\xe7\xa8\x8b\xe5\x92\x8c\xe6\x80\xa7\xe8\x83\xbd\0",
         subtitle_en: b"View processes and performance\0",
+        title_key: c"launcher.entry_title.task_manager",
+        subtitle_key: c"launcher.entry_subtitle.view_processes_and_performance",
         kind: EntryKind::App,
         path: b"/apps/system/taskmgr/taskmgr.elf",
         arg: b"",
@@ -300,6 +329,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Calculator\0",
         subtitle_zh: b"/apps/builtin/calc/calc.elf\0",
         subtitle_en: b"/apps/builtin/calc/calc.elf\0",
+        title_key: c"launcher.entry_title.calculator",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/builtin/calc/calc.elf",
         arg: b"",
@@ -310,16 +341,20 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Permission Demo\0",
         subtitle_zh: b"Visitor / R W CS NV SV SR SW\0",
         subtitle_en: b"Test file access, consent, denial and process inheritance\0",
+        title_key: c"launcher.entry_title.permission_demo",
+        subtitle_key: c"launcher.entry_subtitle.test_file_access_consent_denial_and_process_inheritance",
         kind: EntryKind::App,
         path: b"/apps/permission-demo/permission-demo.elf",
         arg: b"",
         keywords: b"permission permissions demo visitor test quanxian ceshi",
     },
     StaticEntry {
-        title_zh: b"\xe9\x97\xb9\xe9\x92\x9f\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
+        title_zh: b"\xe9\x97\xe9\x92\x9f\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
         title_en: b"Clock & Stopwatch\0",
         subtitle_zh: b"\xe9\x97\xe9\x92\x9f\xe3\x80\x81\xe9\x87\x8d\xe5\xa4\x8d\xe8\xae\xbe\xe7\xbd\xae\xe4\xb8\x8e\xe7\xa7\x92\xe8\xa1\xa8\0",
         subtitle_en: b"Alarms, repeat schedules, and stopwatch\0",
+        title_key: c"launcher.entry_title.clock_stopwatch",
+        subtitle_key: c"launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch",
         kind: EntryKind::App,
         path: b"/apps/builtin/alarmclock/alarmclock.elf",
         arg: b"",
@@ -330,6 +365,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Text Editor\0",
         subtitle_zh: b"/apps/builtin/texter/texter.elf\0",
         subtitle_en: b"/apps/builtin/texter/texter.elf\0",
+        title_key: c"launcher.entry_title.text_editor",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/builtin/texter/texter.elf",
         arg: b"",
@@ -340,6 +377,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"xPhoton\0",
         subtitle_zh: b"/apps/builtin/xphoton/xphoton.elf\0",
         subtitle_en: b"/apps/builtin/xphoton/xphoton.elf\0",
+        title_key: c"launcher.entry_title.xphoton",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/builtin/xphoton/xphoton.elf",
         arg: b"",
@@ -350,6 +389,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Image Viewer\0",
         subtitle_zh: b"/apps/builtin/picturer/picturer.elf\0",
         subtitle_en: b"/apps/builtin/picturer/picturer.elf\0",
+        title_key: c"launcher.entry_title.image_viewer",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/builtin/picturer/picturer.elf",
         arg: b"",
@@ -360,6 +401,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Gallery\0",
         subtitle_zh: b"\xe6\xb5\x8f\xe8\xa7\x88\xe3\x80\x81\xe6\x90\x9c\xe7\xb4\xa2\xe5\x92\x8c\xe7\xae\xa1\xe7\x90\x86\xe7\x85\xa7\xe7\x89\x87\0",
         subtitle_en: b"Browse, search and manage photos\0",
+        title_key: c"launcher.entry_title.gallery",
+        subtitle_key: c"launcher.entry_subtitle.browse_search_and_manage_photos",
         kind: EntryKind::App,
         path: b"/apps/builtin/gallery/gallery.elf",
         arg: b"",
@@ -370,6 +413,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Browser\0",
         subtitle_zh: b"/apps/builtin/browser/browser.elf\0",
         subtitle_en: b"/apps/builtin/browser/browser.elf\0",
+        title_key: c"launcher.entry_title.browser",
+        subtitle_key: c"",
         kind: EntryKind::App,
         path: b"/apps/builtin/browser/browser.elf",
         arg: b"",
@@ -380,6 +425,8 @@ static ENTRIES: &[StaticEntry] = &[
         title_en: b"Disks & Partitions\0",
         subtitle_zh: b"\xe6\x89\x93\xe5\xbc\x80\xe6\x96\x87\xe4\xbb\xb6\xe8\xb5\x84\xe6\xba\x90\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8\0",
         subtitle_en: b"Open File Manager\0",
+        title_key: c"launcher.entry_title.disks_partitions",
+        subtitle_key: c"launcher.entry_subtitle.open_file_manager",
         kind: EntryKind::Setting,
         path: b"/apps/system/fmanager/fmanager.elf",
         arg: b"/",
@@ -520,20 +567,16 @@ fn current_language() -> c_int {
     unsafe { LANGUAGE }
 }
 
-fn tr_bytes(zh_cn: &'static [u8], en_us: &'static [u8]) -> &'static [u8] {
-    rust_i18n::tr_bytes_lang(current_language(), zh_cn, en_us)
-}
-
-fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
-    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
-}
-
 fn entry_title(entry: &StaticEntry) -> &'static [u8] {
-    tr_bytes(entry.title_zh, entry.title_en)
+    rust_i18n::tr_key_lang(current_language(), entry.title_key).to_bytes_with_nul()
 }
 
 fn entry_subtitle(entry: &StaticEntry) -> &'static [u8] {
-    tr_bytes(entry.subtitle_zh, entry.subtitle_en)
+    if entry.subtitle_key.to_bytes().is_empty() {
+        entry.subtitle_zh
+    } else {
+        rust_i18n::tr_key_lang(current_language(), entry.subtitle_key).to_bytes_with_nul()
+    }
 }
 
 fn starts_with_casefold(buf: &[u8], prefix: &[u8]) -> bool {
@@ -629,7 +672,9 @@ fn max_score(a: i32, b: i32) -> i32 {
 }
 
 fn entry_match_score(entry: &StaticEntry, query: &[u8]) -> i32 {
-    let mut score = fuzzy_score(entry.title_zh, query);
+    let mut score = fuzzy_score(entry_title(entry), query);
+    score = max_score(score, fuzzy_score(entry_subtitle(entry), query) - 30);
+    score = max_score(score, fuzzy_score(entry.title_zh, query));
     score = max_score(score, fuzzy_score(entry.title_en, query));
     score = max_score(score, fuzzy_score(entry.subtitle_zh, query) - 30);
     score = max_score(score, fuzzy_score(entry.subtitle_en, query) - 30);
@@ -738,7 +783,7 @@ fn label_from_filename(out: &mut [u8], filename: &[u8]) {
     let len = cstr_len(filename);
     let mut copy_len = len;
     if len > 4
-        && (has_suffix(filename, b".elf") || has_suffix(filename, b".epf"))
+        && (has_suffix(filename, b".elf") || has_suffix(filename, b".epf") || has_suffix(filename, b".jlo"))
     {
         copy_len = len - 4;
     }
@@ -795,7 +840,8 @@ fn scan_dir_candidates(
             path_join(&mut full_path, dir, &node.filename);
 
             let executable = is_executable_path(&full_path);
-            if only_apps && !executable {
+            let shortcut = node.filetype != 1 && has_suffix(&full_path, b".jlo");
+            if only_apps && !executable && !shortcut {
                 i += 1;
                 continue;
             }
@@ -805,7 +851,7 @@ fn scan_dir_candidates(
             }
 
             let mut label = [0u8; LABEL_CAP];
-            if executable {
+            if executable || shortcut {
                 label_from_filename(&mut label, &node.filename);
             } else {
                 copy_bytes(&mut label, &node.filename);
@@ -1160,6 +1206,7 @@ fn scan_app_packages(
 }
 
 fn build_results(state: &mut LauncherState) {
+    unsafe { xj380_clear_shortcut_icons(); }
     if !state.recents_loaded {
         load_recent_items(state);
     }
@@ -1199,29 +1246,24 @@ fn build_results(state: &mut LauncherState) {
 
     commit_best_results(state, &candidates, candidate_count);
 
-    if state.result_count == 0 {
+    if state.shortcut_error < 0 {
+        // Rebuilding search results must not erase the last launch failure.
+        let key = unsafe { core::ffi::CStr::from_ptr(xj380_shortcut_error(state.shortcut_error)) };
+        copy_bytes(&mut state.status, rust_i18n::tr_key_lang(current_language(), key).to_bytes_with_nul());
+    } else if state.result_count == 0 {
         copy_bytes(
             &mut state.status,
-            tr_bytes(
-                b"\xe6\xb2\xa1\xe6\x9c\x89\xe6\x89\xbe\xe5\x88\xb0\xe5\x8c\xb9\xe9\x85\x8d\xe9\xa1\xb9",
-                b"No matches found",
-            ),
+            rust_i18n::tr_key_lang(current_language(), c"launcher.ui.no_matches_found").to_bytes_with_nul(),
         );
     } else if query_len == 0 {
         copy_bytes(
             &mut state.status,
-            tr_bytes(
-                b"\xe8\xbe\x93\xe5\x85\xa5\xe5\xba\x94\xe7\x94\xa8\xe3\x80\x81\xe6\x96\x87\xe4\xbb\xb6\xe3\x80\x81\xe8\xae\xbe\xe7\xbd\xae\xe6\x88\x96\xe5\x91\xbd\xe4\xbb\xa4",
-                b"Type an app, file, setting, or command",
-            ),
+            rust_i18n::tr_key_lang(current_language(), c"launcher.ui.type_an_app_file_setting_or_command").to_bytes_with_nul(),
         );
     } else {
         copy_bytes(
             &mut state.status,
-            tr_bytes(
-                b"\xe6\x8c\x89 Enter \xe6\x89\x93\xe5\xbc\x80\xef\xbc\x8cEsc \xe5\x85\xb3\xe9\x97\xad",
-                b"Press Enter to open, Esc to close",
-            ),
+            rust_i18n::tr_key_lang(current_language(), c"launcher.ui.press_enter_to_open_esc_to_close").to_bytes_with_nul(),
         );
     }
 
@@ -1242,10 +1284,7 @@ fn result_title<'a>(state: &'a mut LauncherState, item: EntryRef) -> *mut c_char
     match item {
         EntryRef::Static(index) => entry_title(&ENTRIES[index]).as_ptr() as *mut c_char,
         EntryRef::File(index) => state.file_results[index].label.as_mut_ptr() as *mut c_char,
-        EntryRef::DirectPath => tr_cstr(
-            c"\xe8\xbf\x90\xe8\xa1\x8c\xe8\xbe\x93\xe5\x85\xa5\xe7\x9a\x84\xe8\xb7\xaf\xe5\xbe\x84".as_ptr(),
-            c"Run typed path".as_ptr(),
-        ),
+        EntryRef::DirectPath => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.run_typed_path").as_ptr() as *mut c_char,
     }
 }
 
@@ -1259,15 +1298,15 @@ fn result_subtitle<'a>(state: &'a mut LauncherState, item: EntryRef) -> *mut c_c
 
 fn kind_text(kind: EntryKind, filetype: u64) -> *mut c_char {
     match kind {
-        EntryKind::App => tr_cstr(c"\xe5\xba\x94\xe7\x94\xa8".as_ptr(), c"App".as_ptr()),
-        EntryKind::Setting => tr_cstr(c"\xe8\xae\xbe\xe7\xbd\xae".as_ptr(), c"Setting".as_ptr()),
-        EntryKind::Command => tr_cstr(c"\xe5\x91\xbd\xe4\xbb\xa4".as_ptr(), c"Command".as_ptr()),
-        EntryKind::Recent => tr_cstr(c"\xe6\x9c\x80\xe8\xbf\x91".as_ptr(), c"Recent".as_ptr()),
+        EntryKind::App => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.app").as_ptr() as *mut c_char,
+        EntryKind::Setting => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.setting").as_ptr() as *mut c_char,
+        EntryKind::Command => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.command").as_ptr() as *mut c_char,
+        EntryKind::Recent => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.recent").as_ptr() as *mut c_char,
         EntryKind::File => {
             if filetype == 1 {
-                tr_cstr(c"\xe6\x96\x87\xe4\xbb\xb6\xe5\xa4\xb9".as_ptr(), c"Folder".as_ptr())
+                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.folder").as_ptr() as *mut c_char
             } else {
-                tr_cstr(c"\xe6\x96\x87\xe4\xbb\xb6".as_ptr(), c"File".as_ptr())
+                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.file").as_ptr() as *mut c_char
             }
         }
     }
@@ -1277,7 +1316,7 @@ fn result_kind_text(item: EntryRef, state: &LauncherState) -> *mut c_char {
     match item {
         EntryRef::Static(index) => kind_text(ENTRIES[index].kind, 0),
         EntryRef::File(index) => kind_text(state.file_results[index].kind, state.file_results[index].filetype),
-        EntryRef::DirectPath => tr_cstr(c"\xe8\xb7\xaf\xe5\xbe\x84".as_ptr(), c"Path".as_ptr()),
+        EntryRef::DirectPath => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.path").as_ptr() as *mut c_char,
     }
 }
 
@@ -1343,10 +1382,7 @@ fn draw_window(handle: Hdl) {
                 handle,
                 66,
                 rust_text::reference_y(16, 50, 15) as i32,
-                tr_cstr(
-                    c"\xe8\xbe\x93\xe5\x85\xa5\xe5\xba\x94\xe7\x94\xa8\xe5\x90\x8d\xe3\x80\x81\xe6\x96\x87\xe4\xbb\xb6\xe5\x90\x8d\xe3\x80\x81\xe8\xae\xbe\xe7\xbd\xae\xe3\x80\x81\xe9\x87\x8d\xe5\x90\xaf".as_ptr(),
-                    c"Search apps, files, settings, commands".as_ptr(),
-                ),
+                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.search_apps_files_settings_commands").as_ptr() as *mut c_char,
                 15,
                 COLOR_MUTED,
             );
@@ -1382,7 +1418,16 @@ fn draw_result_row(handle: Hdl, index: usize) {
         }
 
         let item = STATE.results[index];
-        xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
+        let shortcut_drawn = match item {
+            EntryRef::File(file) if STATE.file_results[file].filetype != 1 => {
+                xj380_draw_shortcut_icon(handle, 36, y + 7, 16,
+                                        STATE.file_results[file].path.as_ptr() as *const c_char) != 0
+            }
+            _ => false,
+        };
+        if !shortcut_drawn {
+            xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
+        }
         xapi_DrawTextTop(handle, 64, rust_text::reference_y(y, ROW_HEIGHT - 2, 11) as i32, result_title(&mut STATE, item), 11, COLOR_TEXT);
         xapi_DrawTextTop(handle, 250, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
         xapi_DrawTextTop(handle, 632, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
@@ -1398,6 +1443,7 @@ fn query_push(ch: u8) {
         STATE.query[STATE.query_len] = ch;
         STATE.query_len += 1;
         STATE.query[STATE.query_len] = 0;
+        STATE.shortcut_error = 0;
         STATE.selected = 0;
         STATE.redraw = true;
     }
@@ -1410,6 +1456,7 @@ fn query_backspace() {
         }
         STATE.query_len -= 1;
         STATE.query[STATE.query_len] = 0;
+        STATE.shortcut_error = 0;
         STATE.selected = 0;
         STATE.redraw = true;
     }
@@ -1417,6 +1464,7 @@ fn query_backspace() {
 
 fn select_next() {
     unsafe {
+        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1431,6 +1479,7 @@ fn select_next() {
 
 fn select_prev() {
     unsafe {
+        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1445,8 +1494,8 @@ fn select_prev() {
 
 fn close_launcher() {
     unsafe {
+        // Main closes the window only after the current operation returns.
         STATE.exit = true;
-        xapi_CloseWindow(WINDOW_HANDLE);
     }
 }
 
@@ -1483,6 +1532,10 @@ fn run_file(index: usize) -> bool {
             let mut fmanager = [0u8; PATH_CAP];
             copy_bytes(&mut fmanager, b"/apps/system/fmanager/fmanager.elf");
             run_with_optional_arg(&mut fmanager, &mut arg)
+        } else if has_suffix(&path, b".jlo") {
+            let result = xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut());
+            if result < 0 { STATE.shortcut_error = result as c_int; }
+            result >= 0
         } else if is_executable_path(&path) {
             xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
         } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
@@ -1517,7 +1570,9 @@ fn run_direct_path() -> bool {
         }
         let mut path = [0u8; PATH_CAP];
         copy_bytes(&mut path, &STATE.query);
-        if xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) < 0 {
+        let result = xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut());
+        if result < 0 {
+            if has_suffix(&path, b".jlo") { STATE.shortcut_error = result as c_int; }
             return false;
         }
         record_recent_path(&path, 0);
@@ -1536,10 +1591,7 @@ fn run_selected() {
             if (xapi_PowerAction(power_action) as i64) < 0 {
                 copy_bytes(
                     &mut STATE.status,
-                    tr_bytes(
-                        b"\xe6\x9d\x83\xe9\x99\x90\xe8\xa2\xab\xe6\x8b\x92\xe7\xbb\x9d\xe6\x88\x96\xe7\x94\xb5\xe6\xba\x90\xe6\x93\x8d\xe4\xbd\x9c\xe5\xa4\xb1\xe8\xb4\xa5",
-                        b"Permission denied or power action failed",
-                    ),
+                    rust_i18n::tr_key_lang(current_language(), c"launcher.ui.permission_denied_or_power_action_failed").to_bytes_with_nul(),
                 );
                 STATE.redraw = true;
             } else {
@@ -1548,6 +1600,7 @@ fn run_selected() {
             return;
         }
 
+        STATE.shortcut_error = 0;
         let ok = match item {
             EntryRef::Static(index) => run_static(index),
             EntryRef::File(index) => run_file(index),
@@ -1556,12 +1609,15 @@ fn run_selected() {
         if ok {
             close_launcher();
         } else {
+            let message = if STATE.shortcut_error < 0 {
+                let key = core::ffi::CStr::from_ptr(xj380_shortcut_error(STATE.shortcut_error));
+                rust_i18n::tr_key_lang(current_language(), key)
+            } else {
+                rust_i18n::tr_key_lang(current_language(), c"launcher.ui.launch_failed_check_the_path")
+            };
             copy_bytes(
                 &mut STATE.status,
-                tr_bytes(
-                    b"\xe5\x90\xaf\xe5\x8a\xa8\xe5\xa4\xb1\xe8\xb4\xa5\xef\xbc\x8c\xe8\xaf\xb7\xe6\xa3\x80\xe6\x9f\xa5\xe8\xb7\xaf\xe5\xbe\x84",
-                    b"Launch failed, check the path",
-                ),
+                message.to_bytes_with_nul(),
             );
             STATE.redraw = true;
         }
@@ -1585,7 +1641,7 @@ fn row_at(x: i32, y: i32) -> i32 {
     }
 }
 
-extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
+fn handle_message(msg_type: u64, h_data: u64, l_data: u64) {
     match msg_type {
         MSG_CHAR => {
             let ch = l_data as u8;
@@ -1596,8 +1652,6 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
         MSG_SPCHAR => {
             if l_data == b'\x08' as u64 {
                 query_backspace();
-            } else if l_data == b'\n' as u64 {
-                run_selected();
             }
         }
         MSG_KEYDOWN => {
@@ -1621,11 +1675,37 @@ extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
                 run_selected();
             }
         }
-        MSG_CRL => {}
         _ => {}
     }
 }
 
+extern "C" fn message_handler(msg_type: u64, h_data: u64, l_data: u64) {
+    if matches!(msg_type, MSG_CHAR | MSG_SPCHAR | MSG_KEYDOWN | MSG_LBUTTON) {
+        INPUTS.push(input::Event { kind: msg_type, first: h_data, second: l_data });
+    }
+}
+
+fn process_pending_inputs() {
+    for _ in 0..input::CAPACITY {
+        if unsafe { STATE.exit } {
+            break;
+        }
+        match INPUTS.next() {
+            input::Pending::Empty => break,
+            input::Pending::Overflow => {
+                close_launcher();
+                break;
+            }
+            input::Pending::Event(event) => {
+                // Enter's paired MSG_SPCHAR is text delivery, not a second
+                // activation. Only MSG_KEYDOWN activates the selected item.
+                handle_message(event.kind, event.first, event.second);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c_char) -> c_int {
     unsafe {
@@ -1635,7 +1715,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         let mut window = XWindow {
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,
-            title: tr_cstr(c"\xe5\x85\xa8\xe5\xb1\x80\xe6\x90\x9c\xe7\xb4\xa2".as_ptr(), c"Search".as_ptr()),
+            title: rust_i18n::tr_key_lang(current_language(), c"launcher.ui.search").as_ptr() as *mut c_char,
             sets: XWIN_FRAME_OFF,
         };
 
@@ -1645,21 +1725,30 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         draw_window(WINDOW_HANDLE);
 
         loop {
+            process_pending_inputs();
             if STATE.exit {
-                xapi_Exit(0);
+                break;
             }
             if STATE.redraw {
                 draw_window(WINDOW_HANDLE);
             }
             xapi_Sleep(8);
         }
+        xapi_CloseWindow(WINDOW_HANDLE);
+        0
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     loop {}
 }
 
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_eh_personality() {}
+
+#[cfg(test)]
+#[path = "../../tests/launcher_ui_harness.rs"]
+mod tests;

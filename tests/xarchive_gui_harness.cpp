@@ -20,6 +20,7 @@ void xapi_CreateWindow(HDLE *handle, XWINDOW *) { *handle = 1; }
 void xapi_CloseWindow(HDLE) {}
 void xapi_SetIcon(HDLE, char *) {}
 void SetMsgPrcor(HDLE, MsgPrcor) {}
+int SetTimedMsgPrcor(HDLE, MsgPrcor) { return 1; }
 void xapi_DrawText(HDLE, UINT32 x, UINT32 y, char *value, UINT32, UINT32)
 {
     assert(x < (UINT32)g_width && y < (UINT32)g_height);
@@ -161,6 +162,27 @@ int main(int argc, char **argv)
     message_proc(MSG_LBUTTON, 80, y);
     assert(g_item_count > 1);
     process_events();
+    assert(std::string(g_directory) == root + "/docs");
+    go_parent();
+    auto timed_click = [&](UINT64 captured) {
+        int row = find_item("docs");
+        message_proc(xpointer_message_type(MSG_LBUTTON, 1), captured,
+                     xpointer_message_position(80, LIST_TOP + row * ROW_HEIGHT + 8));
+    };
+    timed_click(1000000000ULL); process_events();
+    now += 4000000000ULL;
+    timed_click(1150000000ULL); process_events();
+    assert(std::string(g_directory) == root + "/docs");
+    go_parent();
+    timed_click(2000000000ULL); timed_click(3200000000ULL); process_events();
+    assert(std::string(g_directory) == root);
+    timed_click(3350000000ULL); process_events();
+    assert(std::string(g_directory) == root + "/docs");
+    go_parent();
+    timed_click(4000000000ULL);
+    message_proc(xpointer_message_type(MSG_POINTER_CANCEL, 2), 4100000000ULL, 0);
+    timed_click(4150000000ULL); process_events(); assert(std::string(g_directory) == root);
+    timed_click(4300000000ULL); process_events();
     assert(std::string(g_directory) == root + "/docs");
     go_parent();
     // Signed wheel input scrolls in both directions.

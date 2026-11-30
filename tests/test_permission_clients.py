@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,8 +23,9 @@ def function(source, signature):
 class PermissionClientTests(unittest.TestCase):
     def compile_run(self, tmp, source, output):
         binary = tmp / output
+        prepare_i18n(tmp)
         subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-pthread', '-I', str(tmp),
+                        '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-pthread', '-include', str(tmp / 'host_i18n.h'), '-I', str(tmp),
                         str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30,
                        env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
@@ -61,7 +63,7 @@ static int xj380_ensure_file_access(const char *path, unsigned access)
     if ((access & XFA_READ) && strstr(path, "new.txt")) { errno = ENOENT; return -1; }
     return 0;
 }
-static const char *txr_tr(const char *, const char *en) { return en; }
+static const char *txr_tr(const char *key) { return xj380_translate(1, key, nullptr); }
 static char storage[4096] = "unsaved edits", *g_text = storage, g_file_path[256] = "/old.txt";
 static int g_length = 13, g_capacity = sizeof(storage), g_cursor = 5, g_select_anchor = 2, g_scroll_x = 7, g_scroll_y = 8;
 static bool dirty = true, g_need_text_redraw;
@@ -72,7 +74,7 @@ static bool ensure_capacity(int size) { return size <= (int)sizeof(storage); }
 ''' + function(source, 'static bool save_to_path(') + '\n' + function(source, 'static bool load_from_path(') + r'''
 static char editor_buffer[8192] = "shell draft", current_path[512];
 static int editor_cursor = 5;
-static const char *shell_tr(const char *, const char *en) { return en; }
+static const char *shell_tr(const char *key, const char *, const char *en) { return xj380_translate(1, key, en); }
 static void print_to_console(const char *) {}
 static int xapi_ReadFile(char *path, char *buffer, size_t length, unsigned)
 {
@@ -139,7 +141,7 @@ int main()
 static unsigned owned, writes;
 static bool permissions_have(unsigned required) { return (owned & required) == required; }
 static const uint64_t XJ380_INSTALLER_MODE_FRESH = 0, XJ380_INSTALLER_COMPONENT_DEFAULT = 1,
-                      XJ380_LANGUAGE_ZH_CN = 0, XJ380_INSTALLER_RESCUE_REBUILD_BOOT = 1;
+                      XJ380_INSTALLER_RESCUE_REBUILD_BOOT = 1;
 ''' + start_guard + wrappers + '\n' + rescue_guard + r'''
 int main()
 {
@@ -195,8 +197,8 @@ static UINT8 g_edit_repeat_mask = 127;
 static char g_status[160], storage_path[256];
 static bool g_storage_loaded, granted, deny_read = true, fail_write;
 static void redraw() {}
-static const char *tr(const char *, const char *en) { return en; }
-static void status(const char *, const char *en) { snprintf(g_status, sizeof(g_status), "%s", en); }
+static const char *tr(const char *key) { return xj380_translate(1, key, nullptr); }
+static void status(const char *key) { snprintf(g_status, sizeof(g_status), "%s", tr(key)); }
 static void current_user_path(char *path, size_t size) { snprintf(path, size, "%s", storage_path); }
 static int xj380_ensure_file_access(const char *, unsigned) { if (granted) return 0; errno = EACCES; return -1; }
 static int checked_open(const char *path, int flags, ...)
@@ -265,7 +267,7 @@ static char storage_path[256];
 static bool grant, fail_read, fail_write, g_needs_redraw;
 static unsigned requests, writes, notices;
 static int xj380_read_language() { return 0; }
-static const char *xj380_tr_lang(int, const char *, const char *en) { return en; }
+static int g_desktop_language = 1;
 static void current_widget_settings_path(char *path, size_t size) { snprintf(path, size, "%s", storage_path); }
 static void xapi_SendAppMessage(const char *, const char *) { ++notices; }
 static int xj380_ensure_file_access(const char *path, uint64_t access)

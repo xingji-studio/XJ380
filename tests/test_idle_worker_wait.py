@@ -103,7 +103,7 @@ static bool user_session_is_ready() { return login_ready; }
 static void ime_enable() { quiescent(); assert(login_ready); }
 static void ime_service() { quiescent(); }
 static uint64_t nanoTime() { quiescent(); return 1; }
-static void write_serial_fmt(const char *, ...) { quiescent(); }
+static void try_write_serial_fmt(const char *, ...) { quiescent(); }
 static int create_user_process_from_file(char *path, void *, void *)
 {
     quiescent();
@@ -189,19 +189,20 @@ static void scan(unsigned expected)
 static void block_access_reap_abandoned() { scan(0); }
 namespace installer { static void jobs_reap_abandoned() { scan(1); } }
 static void process_reap_wait_claims() { scan(2); }
-static void reap_quiesced_file_descriptors() { scan(3); }
-static void fd_reap_abandoned_operations() { scan(4); }
-static void procfs_reap_retired() { scan(5); }
+static void reap_quiesced_thread_tids() { scan(3); }
+static void reap_quiesced_file_descriptors() { scan(4); }
+static void fd_reap_abandoned_operations() { scan(5); }
+static void procfs_reap_retired() { scan(6); }
 static pcb_t find_reapable_child(pcb_t parent)
 {
     assert(parent == kernel_group);
-    scan(6);
+    scan(7);
     return ++scans <= 2 ? reinterpret_cast<void *>(2) : nullptr;
 }
 static void process_complete_wait(pcb_t target)
 {
     quiescent();
-    assert(target == reinterpret_cast<void *>(2) && stage == 7 && !sleeps);
+    assert(target == reinterpret_cast<void *>(2) && stage == 8 && !sleeps);
     ++locks;
     ++completed;
     --locks;
@@ -209,14 +210,14 @@ static void process_complete_wait(pcb_t target)
 static void scheduler_yield()
 {
     quiescent();
-    assert(completed == scans && scans <= 2 && stage == 7 && !sleeps);
+    assert(completed == scans && scans <= 2 && stage == 8 && !sleeps);
     ++yields;
     stage = 0;
 }
 static void scheduler_sleep_ns(uint64_t interval)
 {
     quiescent();
-    assert(interval == 10000000ULL && scans == 3 && completed == 2 && yields == 2 && stage == 7);
+    assert(interval == 10000000ULL && scans == 3 && completed == 2 && yields == 2 && stage == 8);
     ++sleeps;
     throw Stop{};
 }
@@ -276,25 +277,6 @@ static void spin_unlock(spin_t *lock)
     --locks;
     irq_enabled = true;
 }
-static void acquire(volatile int *guard)
-{
-    quiescent();
-    assert(!*guard);
-    *guard = 1;
-    ++locks;
-}
-static void release(volatile int *guard)
-{
-    assert(*guard && locks == 1 && irq_enabled);
-    *guard = 0;
-    --locks;
-}
-static bool try_acquire(volatile int *guard)
-{
-    if (*guard) return false;
-    acquire(guard);
-    return true;
-}
 static void reset(u32_t now = 0)
 {
     quiescent();
@@ -352,20 +334,16 @@ static void run_cases()
 '''
         namespaces = []
         for name, path, structs, helpers in (
-                ("root_port", "kmod/netserver/arch/sys_arch.cpp", r'''
+                ("shared_port", "OpenXJ380/kmod/netserver/arch/sys_arch.cpp", r'''
 struct sys_sem_t { bool invalid; spin_t lock; u32_t cnt; };
 struct sys_mbox_t { bool invalid; spin_t lock; int size; void **msges; u32_t ptrWrite, ptrRead; };
 ''', ("static inline u32_t sys_elapsed_since(", "static inline bool sys_timeout_expired(",
       "static inline bool sys_mbox_is_empty(", "static inline bool sys_mbox_is_full(",
-      "static inline void sys_mbox_post_locked(")),
-                ("provider_port", "OpenXJ380/kmod/netserver/arch/sys_arch.cpp", r'''
-struct sys_sem_t { volatile int guard; u32_t count; bool valid; };
-struct sys_mbox_t { volatile int guard; void **entries; u32_t capacity, head, tail, count; bool valid; };
-''', ("static inline u32_t elapsed(", "static bool take_message("))):
+      "static inline void sys_mbox_post_locked(")),):
             source = (ROOT / path).read_text()
             functions = list(helpers) + [
                 "err_t sys_sem_new(", "void sys_sem_signal(",
-                "uint32_t sys_arch_sem_wait(" if name == "root_port" else "u32_t sys_arch_sem_wait(",
+                "uint32_t sys_arch_sem_wait(",
                 "void sys_sem_free(", "err_t sys_mbox_new(", "void sys_mbox_free(",
                 "err_t sys_mbox_trypost(", "err_t sys_mbox_trypost_fromisr(",
                 "u32_t sys_arch_mbox_fetch(", "u32_t sys_arch_mbox_tryfetch("]
@@ -374,9 +352,8 @@ struct sys_mbox_t { volatile int guard; void **entries; u32_t capacity, head, ta
         compile_run(shared + "\n".join(namespaces) + r'''
 int main()
 {
-    root_port::run_cases();
-    provider_port::run_cases();
-    puts("lwIP root/provider: ready/FIFO/forever/timeout/wrap/invalid/nonblocking idle waits PASS");
+    shared_port::run_cases();
+    puts("lwIP shared port: ready/FIFO/forever/timeout/wrap/invalid/nonblocking idle waits PASS");
 }
 ''')
 

@@ -10,6 +10,10 @@ XINGJI 工作室 A 级机密 | 保密编号 XSEC202212011-11-A
 4. 编译环境为 Linux（或 WSL）。请严格按照规定配置开发环境。
 5. 更新日志按照 BV1 作为规范（版本+【状态】 日期+用户名），状态分为 已实机测试 \ 已 VM 测试 \ 已虚拟机测试 \ 通过编译未测试 \ 未通过编译未测试 \ 暂未编译（如果实机运行不通过须使用 VMWare 进行测试）
 
+## 快捷键
+
+全局热键、输入法及各原生应用的键盘操作见 [快捷键与键盘操作](docs/KEYBOARD_SHORTCUTS.md)。
+
 ## 环境配置
 
 ### 环境所用软件
@@ -39,30 +43,35 @@ PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUI
 
 ## 打包磁盘镜像
 
-`./ninja -f build.ninja vdisk` 生成 FAT32 系统镜像。默认按最终暂存内容的逻辑大小增加
+`./ninja -f build.ninja vdisk` 默认生成 ext4 系统根分区＋FAT32 EFI 引导分区的 `XJ380.img`。
+`complete` 及依赖镜像打包的运行、VMDK 目标采用相同默认值。默认按最终暂存内容的逻辑大小增加
 20% 余量，并计入文件系统开销、分区最小容量和 MiB 对齐，自动计算 RAW 镜像容量；
 内容减少后重新打包，镜像也会缩小。`VDISK_SIZE_MIB` 可显式指定整盘容量（MiB），
-`VDISK_FAT_MIB` 可指定 FAT32 分区容量；显式容量不足时打包失败并保留原镜像。
+`VDISK_ESP_MIB` 可指定 EFI 分区容量（至少 64 MiB）。显式设置整盘容量时，EFI 分区默认使用 64 MiB；
+显式容量不足时打包失败并保留原镜像。
 `VDISK_IMAGE` 可指定输出及运行镜像：
 
 ```bash
-VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja vdisk
-VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja justrun
+./ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja justrun
+# 对已编译的产物直接打包，默认同样使用 ext4＋FAT32：
+python3 tools/ninja_build.py vdisk --image out/XJ380-ext4.img
 ```
 
 原生 Apache-2.0 ext4 驱动已接入普通 VFS，支持日志读写、创建、删除、增长、
-截断、重命名及 xattr。可生成 ext4 系统根分区＋FAT32 EFI 引导分区：
+截断、重命名及 xattr。需要全 FAT32 镜像时，显式设置 `VDISK_FS=FAT32`：
 
 ```bash
-VDISK_FS=ext4 VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja vdisk
-VDISK_IMAGE=out/XJ380-ext4.img ./ninja -f build.ninja justrun
+VDISK_FS=FAT32 VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja vdisk
+VDISK_IMAGE=out/XJ380-fat32.img ./ninja -f build.ninja justrun
 # 对已编译的产物直接打包：
-python3 tools/ninja_build.py vdisk --fs ext4 --image out/XJ380-ext4.img
+python3 tools/ninja_build.py vdisk --fs FAT32 --image out/XJ380-fat32.img
 ```
 
-默认打包仍为 FAT32。原生安装器支持全新安装 ext4＋FAT32 双分区，旧安装路径保留 FAT32。
-ext4 自动模式分别计算系统根分区和 EFI 分区的容量，EFI 分区至少为 64 MiB；
-`VDISK_ESP_MIB` 可显式指定 EFI 分区容量。显式设置整盘容量时，EFI 分区默认使用 64 MiB。
+`VDISK_FS` 在执行打包时读取，大小写不敏感，兼容 `fat32`、`ext4`；非法值会报错。
+直接打包的 `--fs` 优先于环境变量。全 FAT32 模式可用 `VDISK_FAT_MIB` 指定 FAT32 分区容量。
+ext4 自动模式分别计算系统根分区和 EFI 分区的容量。原生安装器支持全新安装 ext4＋FAT32 双分区。
 ext4 镜像通过 GUID、文件系统 UUID 和
 内核校验绑定引导分区与系统分区；单独替换其中一份内核会被拒绝启动，应重新打包
 完整镜像。支持范围、掉电恢复测试和许可证审查见 [ext4 文档](docs/EXT4.md)。

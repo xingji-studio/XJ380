@@ -50,6 +50,7 @@ enum FmCommandId
     FM_CMD_PASTE = 6,
     FM_CMD_PROPERTIES = 7,
     FM_CMD_REFRESH = 8,
+    FM_CMD_CREATE_SHORTCUT = 9,
     FM_CMD_SCROLLBAR = 1000,
 };
 
@@ -76,12 +77,13 @@ void fm_paste_clipboard();
 void  fm_receive_paste(UINT64 paste_id);
 bool fm_selected_path(char *out, int out_size, DirNode *out_node);
 void fm_select_item_at(int x, int y);
-char *fm_tr(const char *zh_cn, const char *en_us);
+char *fm_tr(const char *key, const char *fallback);
 
 
 int fm_list_top();
 int fm_row_height();
 bool fm_is_mount_view();
+const char *fm_mount_path(int file_index);
 int fm_tile_columns();
 bool fm_mount_item_rect(int visible_index, XTextRect *rectangle);
 int fm_mount_item_at(int x, int y);

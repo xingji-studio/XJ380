@@ -14,7 +14,7 @@ static bool durable_write(void *context, uint64_t offset, const void *data, Size
 
 static WriteDevice disk(Device &device)
 {
-    return {read_device, durable_write, flush_device, &device, device.current.size()};
+    return {read_device, durable_write, flush_device, &device, device.current.size(), nullptr};
 }
 
 static uint16_t get16(const uint8_t *bytes) { return uint16_t(bytes[0]) | uint16_t(bytes[1]) << 8; }

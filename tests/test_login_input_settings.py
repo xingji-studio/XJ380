@@ -5,11 +5,12 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import re
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INPUT_DEFAULTS = [0, 40, 500, 500, 100, 500]
+INPUT_DEFAULTS = [0, 40, 500, 500, 100, 1000]
 CUSTOM_INPUT = {
     "keyboard_layout": 1,
     "keyboard_repeat_rate": 25,
@@ -61,6 +62,7 @@ static constexpr uint64_t SXAH_SET_INPUT_SETTINGS = 128956723895689213ULL;
 struct X64_REGS { uint64_t rdi, rsi, rdx, r10, r8, r9; };
 static std::array<uint64_t, 6> applied;
 static int keyboard_calls = 0, mouse_calls = 0, graphics_calls = 0;
+static int display_session_language = 99;
 
 static vfs_node_t vfs_open_no_follow(const char *path)
 {
@@ -147,6 +149,7 @@ int main(int argc, char **argv)
         }
     }
     migrate_user_settings_after_login("test");
+    fprintf(stderr, "UI_LANGUAGE %d\n", display_session_language);
     assert(files.count("/system/protected") && files["/system/protected"].data == "must remain private");
     printf("%d %d %d\n", keyboard_calls, mouse_calls, graphics_calls);
     for (uint64_t value : applied) printf("%llu ", (unsigned long long)value);
@@ -168,8 +171,9 @@ class LoginInputSettingsTests(unittest.TestCase):
         start = source.index("static int settings_json_normalize_language(")
         end = source.index("\nvoid do_xapi_FlushTime()", start)
         harness = Path(temporary.name) / "login_settings.cpp"
+        publish = re.search(r"static void publish_ui_language\(int language\)\n\{.*?\n\}", source, re.S).group()
         harness.write_text(
-            HARNESS_PREFIX + "\n" + source[start:end] + "\n" + HARNESS_MAIN,
+            HARNESS_PREFIX + "\n" + publish + "\n" + source[start:end] + "\n" + HARNESS_MAIN,
             encoding="utf-8",
         )
         subprocess.run(
@@ -188,12 +192,24 @@ class LoginInputSettingsTests(unittest.TestCase):
             text=True,
         )
         calls, values, persisted = result.stdout.splitlines()
+        self.last_language_snapshot = int(result.stderr.split("UI_LANGUAGE ")[1].strip())
         self.assertEqual([int(value) for value in values.split()], expected)
         self.assertEqual(calls, "1 1 1", "Apply each input state exactly once per login")
         return persisted
 
+    def test_session_language_preserves_all_ids_and_resets_invalid_or_missing_values(self):
+        for language in range(7):
+            settings = {**COMPLETE_SETTINGS, "language": language}
+            self.migrate(settings, list(CUSTOM_INPUT.values()))
+            self.assertEqual(self.last_language_snapshot, language)
+        for language in (-1, 1.5, 7, "fr", None):
+            self.migrate({**COMPLETE_SETTINGS, "language": language}, list(CUSTOM_INPUT.values()))
+            self.assertEqual(self.last_language_snapshot, 0)
+        self.migrate("missing", INPUT_DEFAULTS)
+        self.assertEqual(self.last_language_snapshot, 0)
+
     def test_complete_settings_keep_custom_input(self):
-        for interval in (100, 400, 500, 2000):
+        for interval in (100, 400, 500, 1000, 2000):
             with self.subTest(double_click_ms=interval):
                 settings = {**COMPLETE_SETTINGS, "mouse_double_click": interval}
                 expected = [*list(CUSTOM_INPUT.values())[:-1], interval]
@@ -229,7 +245,7 @@ class LoginInputSettingsTests(unittest.TestCase):
                     self.assertEqual(persisted[key], value)
 
     def test_missing_input_keys_use_defaults_without_losing_existing_values(self):
-        self.migrate({"mouse_pointer_speed": 150}, [0, 40, 500, 500, 150, 500])
+        self.migrate({"mouse_pointer_speed": 150}, [0, 40, 500, 500, 150, 1000])
 
     def test_invalid_input_keys_use_defaults(self):
         self.migrate(

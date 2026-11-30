@@ -13,6 +13,7 @@ LOCK_ADAPTER = r"""
 #pragma once
 #include <mutex>
 inline thread_local bool test_irqs_enabled = true;
+inline thread_local unsigned test_spin_depth;
 struct spin_t { std::mutex mutex; bool saved_irqs; };
 #define SPIN_INIT {}
 inline void spin_lock(spin_t *lock)
@@ -20,11 +21,13 @@ inline void spin_lock(spin_t *lock)
     const bool previous = test_irqs_enabled;
     test_irqs_enabled = false;
     lock->mutex.lock();
+    ++test_spin_depth;
     lock->saved_irqs = previous;
 }
 inline void spin_unlock(spin_t *lock)
 {
     const bool previous = lock->saved_irqs;
+    --test_spin_depth;
     lock->mutex.unlock();
     test_irqs_enabled = previous;
 }
@@ -38,6 +41,13 @@ HARNESS = r"""
 #include <climits>
 #include <cstdio>
 #include <thread>
+
+static std::atomic<uint64_t> captured_ns {1000000000ULL};
+uint64_t nanoTime()
+{
+    assert(!test_spin_depth);
+    return captured_ns.load();
+}
 
 static GraphicsRawInput pop()
 {
@@ -283,8 +293,28 @@ static void concurrent_publishers()
     assert(overflow.critical_overflows == 0 && overflow.motion_dropped == 0);
 }
 
+static uint64_t timestamp_clock()
+{
+    assert(test_irqs_enabled); // Clock sampling cannot extend the queue IRQ lock.
+    return 123456789;
+}
+
+static void timestamps()
+{
+    fresh();
+    graphics_input_set_clock(timestamp_clock);
+    key(1); assert(pop().queued_ns == 123456789);
+    graphics_input_publish_mouse(1, 2, 0, 0, 0, 0); assert(pop().queued_ns == 123456789);
+    graphics_input_publish_absolute_mouse(5, 7, 0, 0, 0); assert(pop().queued_ns == 123456789);
+    graphics_input_reset(); assert(pop().queued_ns == 123456789);
+    graphics_input_set_clock(nullptr);
+    key(2); assert(pop().queued_ns == 0);
+    empty();
+}
+
 int main()
 {
+    timestamps();
     ordering_and_epochs();
     source_levels_and_reserve();
     overflow_and_security_reset();
@@ -304,6 +334,8 @@ class GraphicsInputQueueTests(unittest.TestCase):
             harness = work / "harness.cpp"
             harness.write_text(HARNESS)
             executable = work / "queue"
+            (work / "graphics").mkdir(parents=True, exist_ok=True)
+            (work / "graphics/cadence_policy.h").write_text("#pragma once\n#include <stdint.h>\ninline uint64_t graphics_cadence_policy_identity(){return 0;}\n")
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-g", "-pthread",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-I" + str(work), "-idirafter", str(ROOT / "include"),

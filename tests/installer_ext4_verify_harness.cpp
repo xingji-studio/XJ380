@@ -8,6 +8,7 @@ struct ReadOnly
     const Bytes *bytes;
     uint64_t calls = 0, fail_at = 0;
     bool failed = false;
+    size_t maximum_read = 0;
 };
 
 static bool readonly_read(void *opaque, uint64_t offset, void *output, size_t bytes)
@@ -15,6 +16,8 @@ static bool readonly_read(void *opaque, uint64_t offset, void *output, size_t by
     auto &reader = *static_cast<ReadOnly *>(opaque);
     assert(!reader.failed); // A second backend submission after error is a bug.
     assert(offset <= reader.bytes->size() && bytes <= reader.bytes->size() - offset);
+    if (bytes > reader.maximum_read) reader.maximum_read = bytes;
+    assert(bytes <= 131072);
     if (++reader.calls == reader.fail_at) { reader.failed = true; return false; }
     std::memcpy(output, reader.bytes->data() + offset, bytes);
     return true;
@@ -28,6 +31,7 @@ struct Verification
     std::vector<xjinstaller::Ext4VerifyEntry> entries;
     xjpak2::Limits limits;
     uint8_t uuid[16];
+    ProgressCheck progress;
 
     explicit Verification(size_t capacity = 1024) : records(capacity), entries(capacity)
     {
@@ -38,7 +42,9 @@ struct Verification
     int run(const Bytes &package, ReadOnly &reader, xjinstaller::Ext4VerifyStatus *status)
     {
         xjinstaller::Ext4VerifyDevice io{readonly_read, &reader, reader.bytes->size()};
-        return xjinstaller::ext4_verify_package(package.data(), package.size(), limits, io, uuid, *work, status);
+        xjinstaller::ProgressObserver observer{ProgressCheck::update, &progress};
+        return xjinstaller::ext4_verify_package(package.data(), package.size(), limits, io, uuid,
+                                               *work, status, &observer);
     }
 };
 
@@ -57,6 +63,7 @@ static uint64_t full_check(const Bytes &package, const Bytes &image, bool succes
     uint64_t calls = reader.calls;
     if (success)
     {
+        assert(verify.progress.calls && verify.progress.previous.completed == verify.progress.previous.total);
         assert(status.records_verified == verify.work->plan.count);
         assert(status.names_verified == verify.work->plan.count - 1);
         assert(status.data_bytes_verified == verify.work->plan.data_bytes);
@@ -64,7 +71,8 @@ static uint64_t full_check(const Bytes &package, const Bytes &image, bool succes
     }
     assert(verify.run(package, reader, &status) == (success ? -EBUSY : result));
     assert(calls == reader.calls);
-    std::cout << "VERIFY " << result << " READS " << calls << " REGULAR-BYTES " << status.data_bytes_verified << '\n';
+    std::cout << "VERIFY " << result << " READS " << calls << " MAXREAD " << reader.maximum_read
+              << " REGULAR-BYTES " << status.data_bytes_verified << '\n';
     return calls;
 }
 

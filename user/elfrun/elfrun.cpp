@@ -1,26 +1,32 @@
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xshortcut.h>
 #include <xj380_i18n.h>
+#include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "../shell/command_parse.h"
 
 static const UINT32 RUN_WIDTH = 520;
 static const UINT32 RUN_HEIGHT = 210;
 static const UINT64 RUN_BTN_OK = 1001;
 static const UINT64 RUN_BTN_CANCEL = 1002;
-static const int RUN_INPUT_MAX = 256;
-static const int RUN_ARG_MAX = 16;
+static const int RUN_INPUT_MAX = 1024;
+static const int RUN_ARG_MAX = 128;
 
 static HDLE g_handle = 0;
 static UINT64 g_input_id = 0;
 static bool g_running = true;
 static char g_status[96] = "";
-static const char *g_status_zh = "请输入 ELF 文件路径";
-static const char *g_status_en = "Enter an ELF path";
+static const char *g_status_key = NULL;
+static const char *g_status_fallback = "";
 static int g_language = XJ380_LANGUAGE_ZH_CN;
 
-static char *run_tr(const char *zh_cn, const char *en_us)
+static char *run_tr(const char *key, const char *fallback)
 {
-    return xj380_tr_lang(g_language, zh_cn, en_us);
+    return (char *)xapi_Translate(g_language, key, fallback);
 }
 
 static void draw_status()
@@ -32,15 +38,15 @@ static void draw_status()
 
 static void refresh_status_translation()
 {
-    strncpy(g_status, run_tr(g_status_zh, g_status_en), sizeof(g_status) - 1);
+    strncpy(g_status, run_tr(g_status_key, g_status_fallback), sizeof(g_status) - 1);
     g_status[sizeof(g_status) - 1] = '\0';
     if (g_handle != 0) draw_status();
 }
 
-static void set_status_text(const char *zh_cn, const char *en_us)
+static void set_status_text(const char *key, const char *fallback)
 {
-    g_status_zh = zh_cn == NULL ? "" : zh_cn;
-    g_status_en = en_us == NULL ? "" : en_us;
+    g_status_key = key;
+    g_status_fallback = fallback;
     refresh_status_translation();
 }
 
@@ -66,29 +72,15 @@ static void recreate_input_box(const char *text)
                                       (char *)(text == NULL ? "/apps/system/" : text));
 }
 
-static bool split_command(char *command, char **argv)
+static bool run_path_exists(const char *path, void *)
 {
-    if (command == NULL || argv == NULL) return false;
+    struct stat info = {};
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode);
+}
 
-    while (*command == ' ' || *command == '\t') command++;
-    if (*command == '\0') return false;
-
-    int argc = 0;
-    char *cursor = command;
-    while (*cursor != '\0' && argc < RUN_ARG_MAX - 1)
-    {
-        while (*cursor == ' ' || *cursor == '\t')
-        {
-            *cursor = '\0';
-            cursor++;
-        }
-        if (*cursor == '\0') break;
-
-        argv[argc++] = cursor;
-        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') cursor++;
-    }
-    argv[argc] = NULL;
-    return argc > 0;
+static const char *run_variable(const char *name)
+{
+    return getenv(name);
 }
 
 static void run_command()
@@ -98,17 +90,33 @@ static void run_command()
     xapi_GetTextInputBox(g_input_id, command);
 
     char *argv[RUN_ARG_MAX];
+    char storage[RUN_INPUT_MAX], resolved[4096], cwd[4096];
     memset(argv, 0, sizeof(argv));
-    if (!split_command(command, argv))
+    if (!shell_parse_words(command, storage, sizeof(storage), argv, RUN_ARG_MAX, run_variable) || !argv[0])
     {
-        set_status_text("请输入要运行的 ELF 路径", "Enter the ELF path to run");
+        set_status_text("elfrun.status.enter_the_elf_path_to_run", "请输入要运行的程序");
         return;
     }
 
-    INT64 pid = (INT64)xj380_launch_desktop_entry(argv[0], argv);
-    if (pid <= 0)
+    if (!getcwd(cwd, sizeof(cwd)) ||
+        !shell_resolve_command(argv[0], getenv("PATH"), cwd, resolved, sizeof(resolved), run_path_exists, NULL))
     {
-        set_status_text("启动失败，请检查路径是否正确", "Launch failed. Check the path.");
+        set_status_text("elfrun.status.launch_failed_check_the_path", "启动失败，请检查路径是否正确");
+        return;
+    }
+    argv[0] = resolved;
+
+    INT64 pid = (INT64)xj380_launch_desktop_entry(argv[0], argv);
+    if (pid < 0)
+    {
+        // Keep the actual error available for diagnosing ordinary desktop
+        // launches. Arguments may contain private data, so log only the path.
+        char diagnostic[384];
+        snprintf(diagnostic, sizeof(diagnostic), "ELFRUN_LAUNCH_FAILED error=%lld path=%s\n",
+                 (long long)pid, argv[0]);
+        xapi_OutputSerial(diagnostic);
+        if (xj380_is_shortcut(argv[0])) set_status_text(xj380_shortcut_error((int)pid), "快捷方式无效。");
+        else set_status_text("elfrun.status.launch_failed_check_the_path", "启动失败，请检查路径是否正确");
         return;
     }
 
@@ -120,17 +128,16 @@ static void draw_run_dialog()
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xf4f8ffff, true);
     xapi_DrawRect(g_handle, 0, 0, RUN_WIDTH - 1, 58, 0x2474c6ff, true);
     xapi_DrawRect(g_handle, 0, 58, RUN_WIDTH - 1, RUN_HEIGHT - 1, 0xffffffff, true);
-    xapi_DrawMonoTextTop(g_handle, 18, 18, run_tr("运行", "Run"), 0xffffffff);
-    xapi_DrawMonoTextTop(g_handle, 18, 78, run_tr("输入 ELF 文件路径，按 Enter 或“确定”运行。",
-                                             "Enter an ELF path, then press Enter or OK."),
+    xapi_DrawMonoTextTop(g_handle, 18, 18, run_tr("elfrun.ui.run", "运行"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_handle, 18, 78, run_tr("elfrun.ui.enter_an_elf_path_then_press_enter_or_ok", "输入程序路径或命令，按 Enter 或“确定”运行。"),
                     0x1d3557ff);
-    xapi_DrawMonoTextTop(g_handle, 18, 116, run_tr("路径:", "Path:"), 0x111111ff);
+    xapi_DrawMonoTextTop(g_handle, 18, 116, run_tr("elfrun.ui.path", "路径:"), 0x111111ff);
     draw_status();
 
     xapi_DeleteButton(g_handle, RUN_BTN_OK);
     xapi_DeleteButton(g_handle, RUN_BTN_CANCEL);
-    xapi_Button(g_handle, RUN_BTN_OK, 332, 160, run_tr("确定", "OK"));
-    xapi_ButtonEmp(g_handle, RUN_BTN_CANCEL, 418, 160, run_tr("取消", "Cancel"));
+    xapi_Button(g_handle, RUN_BTN_OK, 332, 160, run_tr("elfrun.ui.ok", "确定"));
+    xapi_ButtonEmp(g_handle, RUN_BTN_CANCEL, 418, 160, run_tr("elfrun.ui.cancel", "取消"));
     xapi_RefreshWindow(g_handle);
 }
 
@@ -157,10 +164,10 @@ static int elfrun_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
     g_language = xj380_read_language();
-    set_status_text("请输入 ELF 文件路径", "Enter an ELF path");
+    set_status_text("elfrun.status.enter_an_elf_path", "请输入程序路径或命令");
 
     XWINDOW window;
-    window.title = run_tr("运行", "Run");
+    window.title = run_tr("elfrun.ui.run", "运行");
     window.width = RUN_WIDTH;
     window.height = RUN_HEIGHT;
     window.sets = XWIN_NORMAL;

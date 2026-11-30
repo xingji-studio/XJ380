@@ -81,7 +81,21 @@ class NativeExt4Tests(unittest.TestCase):
         arguments = ["mke2fs", "-q", "-F", "-t", "ext4", "-b", str(block), "-I", "256", "-O",
                      features or "^orphan_file", "-E", "lazy_itable_init=0,lazy_journal_init=0",
                      "-d", cls.files, image]
-        command(*arguments)
+        try:
+            command(*arguments)
+        except subprocess.CalledProcessError as error:
+            # Older mke2fs predates orphan_file and cannot even disable it.
+            # Its default already omits that feature; retain every other flag.
+            feature_index = arguments.index("-O") + 1
+            selected = arguments[feature_index].split(",")
+            if b"Invalid filesystem option set:" not in error.stderr or "^orphan_file" not in selected:
+                raise
+            selected.remove("^orphan_file")
+            if selected:
+                arguments[feature_index] = ",".join(selected)
+            else:
+                del arguments[feature_index - 1:feature_index + 1]
+            command(*arguments)
         command("e2fsck", "-fn", image)
 
     def run_reader(self, image, action, *arguments, check=True):
@@ -119,6 +133,11 @@ class NativeExt4Tests(unittest.TestCase):
                 self.assertEqual(self.run_reader(image, "cat", "/sparse").stdout,
                                  bytes(8192) + b"tail" + bytes(8195))
                 self.assertEqual(self.run_reader(image, "cat", "/fragmented").stdout, self.fragmented)
+                for path in ("/nested/payload", "/sparse", "/fragmented", "/shortlink", "/longlink"):
+                    self.assertEqual(self.run_reader(image, "batch-cat", path).stdout,
+                                     self.run_reader(image, "cat", path).stdout)
+                self.assertEqual(self.run_reader(image, "batch-cat", "/nested/payload", 79, 17001).stdout,
+                                 self.payload[79:79 + 17001])
                 self.assertEqual(self.run_reader(image, "cat", "/中文目录/名字.txt").stdout, b"native ext4\n")
                 self.assertIn("中文目录", self.run_reader(image, "list", "/").stdout.decode().splitlines())
                 self.assertEqual(hashlib.sha256(image.read_bytes()).digest(), before)
@@ -166,6 +185,7 @@ class NativeExt4Tests(unittest.TestCase):
         command("debugfs", "-w", "-R", "set_inode_field /empty size 65536", image)
         command("e2fsck", "-fn", image)
         self.assertEqual(self.run_reader(image, "cat", "/empty").stdout, bytes(65536))
+        self.assertEqual(self.run_reader(image, "batch-cat", "/empty").stdout, bytes(65536))
 
     def inode_offset(self, image, path):
         number = int(self.run_reader(image, "stat", path).stdout.split()[0])

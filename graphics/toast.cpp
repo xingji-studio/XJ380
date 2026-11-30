@@ -833,8 +833,8 @@ void abort_toast_for_process(pcb_t process)
     if (process == NULL) return;
     if (mutex_abort_for_process(&g_toast_lock, process))
     {
-        write_serial_fmt("graphics: recovered toast lock for process %s pid=%u\n",
-                         process->name, (unsigned)process->pid);
+        try_write_serial_fmt("graphics: recovered toast lock for process %s pid=%u\n", process->name,
+                             (unsigned)process->pid);
     }
 }
 

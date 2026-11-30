@@ -2,6 +2,7 @@
 // Actual registry/devfs/source code; only CPU, hardware-match and VFS callbacks
 // are seams. Every effect asserts that neither registry nor tree spin is held.
 #include <installer/source_lifetime.h>
+#include <installer/source_reader.h>
 #include <task/pcb.h>
 #include <cassert>
 #include <cerrno>
@@ -71,6 +72,32 @@ static RegisteredDeviceHandle registered, second_registered;
 static uint64_t whole_generation;
 static uint64_t source_bytes = 64ULL << 20;
 static uint32_t sector_bytes = 512;
+static bool source_read_fault;
+static bool usb_guard = true;
+static bool usb_disconnect_during_read;
+static bool allow_boot_read;
+
+int block_source_require_usb_guard(const XJ_INSTALLER_SOURCE &, const BlockExtent &)
+{
+    assert_unlocked();
+    return usb_guard ? 0 : -EOPNOTSUPP;
+}
+
+size_t vfs_read(vfs_node_t selected, void *output, uint64_t offset, size_t bytes)
+{
+    assert_unlocked();
+    assert(selected == &node && current->ime_storage_depth == 1);
+    assert(current == &worker || (allow_boot_read && current == &boot && current->task_level == TASK_IDLE_LEVEL));
+    assert(bytes <= 65536 && !(offset % sector_bytes) && !(bytes % sector_bytes));
+    BlockAccessToken ticket = 0;
+    assert(block_access_io_begin(1, whole_generation, offset, bytes, &ticket) == 0);
+    ++backend_io;
+    auto *data = static_cast<uint8_t *>(output);
+    for (size_t i = 0; i < bytes; ++i) data[i] = uint8_t(((offset + i) / 512) ^ (offset + i));
+    block_access_io_end(ticket);
+    if (usb_disconnect_during_read) usb_guard = false;
+    return source_read_fault ? bytes - 1 : bytes;
+}
 
 int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *output)
 {
@@ -112,10 +139,107 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     const char *scenario = argv[1];
+    bool streaming = !std::strcmp(scenario, "readonly_stream") ||
+                     !std::strcmp(scenario, "readonly_source_fault") || !std::strcmp(scenario, "stream_writable") ||
+                     !std::strncmp(scenario, "usb_", 4) || !std::strcmp(scenario, "boot_owner_stream");
     if (!std::strcmp(scenario, "optical")) sector_bytes = 2048;
+    if (streaming) sector_bytes = 2048;
     setup();
     installer::SourceLifetime source = {};
     auto input = source_identity();
+    if (streaming)
+    {
+        input.flags = XJ_INSTALLER_SOURCE_READ_ONLY;
+        if (!std::strncmp(scenario, "usb_", 4))
+        {
+            input.transport = XJ_INSTALLER_SOURCE_USB;
+            input.flags = 0;
+            usb_guard = std::strcmp(scenario, "usb_unguarded");
+        }
+        if (std::strcmp(scenario, "stream_writable")) device_ctl[1].write = nullptr;
+        int result = installer::retain_source(input, &source, true);
+        if (!std::strcmp(scenario, "usb_unguarded"))
+        {
+            assert(result == -EOPNOTSUPP && !source.lease && !backend_io);
+            assert_idle();
+            return 0;
+        }
+        if (!std::strcmp(scenario, "stream_writable"))
+        {
+            assert(result == -ESTALE && !backend_io && !source.lease);
+            assert_idle();
+            return 0;
+        }
+        assert(!result && !source.reference.writable && source.read_only_stream);
+        if (!std::strcmp(scenario, "boot_owner_stream"))
+        {
+            installer::SourceReadContext reader;
+            reader.source = &source;
+            uint8_t data[512];
+            current->task_level = TASK_IDLE_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && !backend_io);
+            reader.preparing = true;
+            allow_boot_read = true;
+            assert(!installer::read_source_device(&reader, 0, data, sizeof(data)) && backend_io == 1);
+            allow_boot_read = false;
+            ++current->tid;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            --current->tid;
+            current = &worker;
+            current->task_level = TASK_IDLE_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            current = &boot;
+            current->task_level = TASK_USER_LEVEL;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            current->task_level = TASK_IDLE_LEVEL;
+            reader.preparing = false;
+            assert(installer::read_source_device(&reader, 0, data, sizeof(data)) == -EPERM && backend_io == 1);
+            assert(!reader.busy && current->ime_storage_depth == 0);
+            return 0;
+        }
+        assert(installer::publish_source(&source) == 0);
+        if (!std::strcmp(scenario, "usb_disconnected"))
+        {
+            usb_guard = false;
+            assert(installer::validate_source(source) == -EOPNOTSUPP);
+            assert(!backend_io);
+            return 0;
+        }
+        assert(block_access_unregister(1) == -EBUSY);
+        uint64_t extents[] = {0, 4096, 4096, 4096, 16384, 4096};
+        xjinstaller::StreamIndex index;
+        index.data_bytes = 8192; index.extent_count = 2;
+        index.extents = {reinterpret_cast<const uint8_t *>(extents), sizeof(extents)};
+        installer::SourceReadContext reader;
+        reader.source = &source; reader.index = &index;
+        current = &worker;
+        uint8_t data[4096];
+        source_read_fault = !std::strcmp(scenario, "readonly_source_fault");
+        usb_disconnect_during_read = !std::strcmp(scenario, "usb_midread_disconnect");
+        if (usb_disconnect_during_read) std::memset(data, 0x5a, sizeof(data));
+        result = installer::read_stream_source(&reader, 3072, data, sizeof(data));
+        assert(!reader.busy && current->ime_storage_depth == 0);
+        if (source_read_fault || usb_disconnect_during_read)
+        {
+            assert(result == (source_read_fault ? -EIO : -EOPNOTSUPP) && backend_io == 1);
+            if (usb_disconnect_during_read) assert(data[0] == 0x5a);
+            assert(installer::read_stream_source(&reader, 0, data, 1) == -EIO && backend_io == 1);
+            assert(installer::validate_source(source) == -EIO);
+        }
+        else
+        {
+            assert(!result && backend_io == 2);
+            for (size_t i = 0; i < sizeof(data); ++i)
+            {
+                uint64_t logical = 3072 + i, physical = logical < 4096 ? logical + 4096 : logical - 4096 + 16384;
+                assert(data[i] == uint8_t((physical / 512) ^ physical));
+            }
+            assert(installer::read_stream_source(&reader, 8192, data, 1) == -EINVAL && backend_io == 2);
+            current->task_level = TASK_USER_LEVEL;
+            assert(installer::read_stream_source(&reader, 0, data, 1) == -EPERM && backend_io == 2);
+        }
+        return 0;
+    }
     int expected = 0;
     BlockAccessToken existing = 0;
     bool management_busy = !std::strcmp(scenario, "management_busy");

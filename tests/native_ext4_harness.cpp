@@ -93,18 +93,19 @@ int main(int argc, char **argv)
             return 0;
         }, nullptr);
     }
-    else if (command == "cat" || command == "read" || command == "fail-read")
+    else if (command == "cat" || command == "batch-cat" || command == "read" || command == "fail-read")
     {
         if (command == "fail-read") device.fail_after = device.reads;
         uint64_t offset = argc > 4 ? std::strtoull(argv[4], nullptr, 0) : 0;
         uint64_t remaining = argc > 5 ? std::strtoull(argv[5], nullptr, 0) : inode.size;
-        uint8_t buffer[4096];
+        std::vector<uint8_t> buffer(command == "batch-cat" ? 131072 : 4096);
         while (remaining)
         {
             xjext4::Size got = 0;
-            error = volume.read(inode, offset, buffer, std::min<uint64_t>(remaining, sizeof(buffer)), got);
+            error = volume.read(inode, offset, buffer.data(), std::min<uint64_t>(remaining, buffer.size()), got,
+                                 command == "batch-cat" ? 32 : 1);
             if (error || !got) break;
-            std::fwrite(buffer, 1, got, stdout);
+            std::fwrite(buffer.data(), 1, got, stdout);
             offset += got;
             remaining -= got;
         }

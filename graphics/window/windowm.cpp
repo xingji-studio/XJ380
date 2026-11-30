@@ -1,3 +1,5 @@
+#include <user/i18n.h>
+#include <user/ui_language.h>
 /*
  *
  *      XJ380 Window Manager
@@ -16,6 +18,7 @@
 #include <syscall/pxapi.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
+#include <graphics/window_gpu.h>
 #include <graphics/task_dock.h>
 
 bool WindowIsCreating = false;
@@ -27,6 +30,13 @@ static bool window_create_lock = false;
 static tcb_t window_create_owner = NULL;
 static uint64_t window_create_started_ns = 0;
 static size_t window_create_depth = 0;
+static volatile uint64_t next_window_lifetime_id = 0;
+
+static uint64_t allocate_window_lifetime_id()
+{
+    return __atomic_add_fetch(&next_window_lifetime_id, 1ULL, __ATOMIC_RELAXED);
+}
+
 
 static void begin_window_creation();
 static void clear_window_creation_state(WINDOWLS **windowls);
@@ -269,6 +279,8 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     uint32_t old_content_height = windowls->height;
     void *old_buffer = sheet->buffer;
 
+    unlock_sheet_manager();
+
     if (is_valid_gui_ptr(old_buffer))
     {
         SHEET_BUFFER *old_sheet_buffer = (SHEET_BUFFER *)old_buffer;
@@ -282,10 +294,12 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
         }
     }
 
+    lock_sheet_manager();
     sheet->buffer = new_buffer;
     sheet->bx = bx;
     sheet->by = by;
-    sheet->buffer_generation++;
+    const uint64_t old_generation = sheet->buffer_generation++;
+    window_gpu_resize_locked(sheet, old_generation, width, height, 12, 27);
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;
     windowls->width = width;
@@ -307,6 +321,7 @@ void init_xwm(XWM_INFO *xwmi)
     write_serial_string("Initializing XWM...\n");
     WINDOWLS *tmp_window = (WINDOWLS *)(malloc(sizeof(WINDOWLS))); // 开辟内存空间
     memset(tmp_window, 0, sizeof(WINDOWLS));
+    tmp_window->lifetime_id = allocate_window_lifetime_id();
     tmp_window->number = 30000;
     xwmi->start   = tmp_window;
     xwmi->win_num = 0;
@@ -411,8 +426,8 @@ static void clear_window_creation_state(WINDOWLS **windowls)
     // transaction. The saved timestamp no longer needs the owner to remain live.
     uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
     if (held_ns >= 100000000ULL)
-        write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
-                         (unsigned long long)(held_ns / 1000000ULL), name[0] ? name : "<unknown>", tid);
+        try_write_serial_fmt("XWM: window-create lock held %llu ms by %s tid=%u\n",
+                             (unsigned long long)(held_ns / 1000000ULL), name[0] ? name : "<unknown>", tid);
 }
 
 static void begin_window_creation()
@@ -453,8 +468,8 @@ static void begin_window_creation()
             release_window_creation_state_locked();
             spin_unlock(&window_create_state_lock);
             uint64_t held_ns = started_ns != 0 ? nanoTime() - started_ns : 0;
-            write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n",
-                             name, tid, (unsigned long long)(held_ns / 1000000ULL));
+            try_write_serial_fmt("XWM: recovered window-create lock owner=%s tid=%u held=%llu ms\n", name, tid,
+                                 (unsigned long long)(held_ns / 1000000ULL));
             continue;
         }
 
@@ -470,10 +485,10 @@ static void begin_window_creation()
         spin_unlock(&window_create_state_lock);
         if (report)
         {
-            write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
-                             (unsigned long long)(waited_ns / 1000000ULL),
-                             owner_name[0] ? owner_name : "<unknown>", owner_tid,
-                             current ? current->name : "<unknown>", current ? (unsigned)current->tid : 0);
+            try_write_serial_fmt("XWM: window-create lock wait %llu ms owner=%s tid=%u waiter=%s tid=%u\n",
+                                 (unsigned long long)(waited_ns / 1000000ULL), owner_name[0] ? owner_name : "<unknown>",
+                                 owner_tid, current ? current->name : "<unknown>",
+                                 current ? (unsigned)current->tid : 0);
             wait_reported = true;
         }
         scheduler_yield();
@@ -498,8 +513,7 @@ void abort_window_creation_for_process(pcb_t process)
         recovered = true;
     }
     spin_unlock(&window_create_state_lock);
-    if (recovered)
-        write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n", name, pid);
+    if (recovered) try_write_serial_fmt("XWM: recovered window-create lock for process %s pid=%u\n", name, pid);
 }
 
 static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
@@ -508,11 +522,12 @@ static WINDOWLS *alloc_window_node(WINDOWLS **windowls)
     WINDOWLS *new_window = (WINDOWLS *)(malloc(sizeof(WINDOWLS)));
     if (new_window == NULL)
     {
-        write_serial_string("Create Window Failed. Reason: Cannot allocate window node.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot allocate window node.\n");
         return NULL;
     }
 
     memset(new_window, 0, sizeof(WINDOWLS));
+    new_window->lifetime_id = allocate_window_lifetime_id();
     return new_window;
 }
 
@@ -562,7 +577,7 @@ bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls)
     if (!create_sheet(sht, 0, 0, sht_img->fbc->horizontal_resolution, sht_img->fbc->vertical_resolution,
                       TopWindowSheetType, full_screen_sheet_index, &new_window->w_sheet))
     {
-        write_serial_string("Create Window Failed. Reason: Cannot create full screen sheet.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot create full screen sheet.\n");
         get_current_task()->hasfscr = false;
         if (new_window->w_task != NULL && new_window->w_task->winnum > 0) new_window->w_task->winnum--;
         if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
@@ -689,7 +704,7 @@ bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
 
     if (!create_sheet(sht, bx, by, width, height, NoEdgeWindowSheetType, -1, &new_window->w_sheet))
     {
-        write_serial_string("Create Window Failed. Reason: Cannot create frame-off sheet.\n");
+        try_write_serial_fmt("Create Window Failed. Reason: Cannot create frame-off sheet.\n");
         if (new_window->w_task != NULL && new_window->w_task->window_count > 0) new_window->w_task->window_count--;
         free(new_window);
         clear_window_creation_state(windowls);
@@ -912,6 +927,8 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         ms_dec.left_release_pending = false;
     }
     if (ms_dec.left_press_window == windowls) ms_dec.left_press_window = NULL;
+    if (ms_dec.right_press_window == windowls) ms_dec.right_press_window = NULL;
+    if (ms_dec.middle_press_window == windowls) ms_dec.middle_press_window = NULL;
     show_desktop_remove_window(windowls);
 
     alt_tab_forget_window(windowls);
@@ -981,7 +998,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 
     if (front_p == NULL)
     {
-        write_serial_string("Window Delete Faild. (Cannot found window)\n");
+        try_write_serial_fmt("Window Delete Faild. (Cannot found window)\n");
         clear_window_creation_state(NULL);
         return;
     }
@@ -1203,7 +1220,8 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
 
     SHEET *sheet = g_alt_tab.sheet;
     draw_rect(sht, sheet, 0, 0, (int)sheet->width - 1, (int)sheet->height - 1, {0x10, 0x1a, 0x2b, 0xd8});
-    text_draw_in_rect(sheet, "切换窗口", {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 0,
+    int language = ui_language_snapshot();
+    text_draw_in_rect(sheet, xj380_translate(language, "system_ui.switch_window", NULL), {0xff, 0xff, 0xff, 0xff}, ALT_TAB_MARGIN, 0,
                       (int)sheet->width - ALT_TAB_MARGIN - 90, ALT_TAB_HEADER_HEIGHT, 12);
     char counter[32];
     snprintf(counter, sizeof(counter), "%d / %d", g_alt_tab.selected + 1, g_alt_tab.count);
@@ -1235,7 +1253,8 @@ static void alt_tab_draw_preview(SHEET_INFO *sht)
         alt_tab_draw_border(sht, sheet, item_x + 12, y + 12, item_x + ALT_TAB_ITEM_WIDTH - 12, y + 48,
                             {0x7c, 0x8a, 0x99, 0xff});
 
-        char *title = (win != NULL && win->title[0] != '\0') ? win->title : (char *)"窗口";
+        const char *title = (win != NULL && win->title[0] != '\0') ? win->title :
+                           xj380_translate(language, "system_ui.untitled_window", NULL);
         text_draw_in_rect(sheet, title, {0x11, 0x18, 0x27, 0xff}, item_x + 10, y + 54,
                           ALT_TAB_ITEM_WIDTH - 20, ALT_TAB_ITEM_HEIGHT - 58, 9);
     }
@@ -1467,6 +1486,13 @@ bool close_window_and_task(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
     WindowLifetimeGuard lifetime;
     if (!is_valid_gui_ptr(xwmi) || sht == NULL || windowls == NULL || !window_contains(xwmi, windowls)) return false;
 
+    // Opt-in clients can cancel work and retire their windows themselves.
+    // Ordinary windows retain the existing close/owner-termination behavior.
+    if (windowls->client_close_request)
+    {
+        do_message(MSG_CLOSE, 0, 0, windowls->WinMPf, windowls->w_task);
+        return true;
+    }
     show_desktop_remove_window(windowls);
     tcb_t current_win_task = windowls->w_task;
     delete_window(xwmi, sht, windowls);
@@ -1599,6 +1625,34 @@ bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
     alt_tab_close_preview(sht);
     if (target == NULL || have_full_screen_app) return false;
     return switch_to_window(xwmi, sht, target);
+}
+
+// Optional UI polling must not park the input owner behind window creation.
+// Preserve the same recursive ownership and quiescent-exit rules as the
+// blocking gate; a failed attempt owns nothing and can be retried next pass.
+bool window_lifetime_try_lock()
+{
+    const uint64_t now = nanoTime();
+    tcb_t current = get_current_task();
+    spin_lock(&window_create_state_lock);
+    if (!window_create_lock || window_owner_is_reclaimable_locked())
+    {
+        window_create_lock = true;
+        window_create_owner = current;
+        window_create_started_ns = now;
+        window_create_depth = 1;
+        WindowIsCreating = true;
+        spin_unlock(&window_create_state_lock);
+        return true;
+    }
+    if (current != NULL && window_create_owner == current)
+    {
+        ++window_create_depth;
+        spin_unlock(&window_create_state_lock);
+        return true;
+    }
+    spin_unlock(&window_create_state_lock);
+    return false;
 }
 
 void window_lifetime_lock() { begin_window_creation(); }

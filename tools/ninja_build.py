@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -27,8 +32,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # explicit HDA_CODEC override for other hosts/codecs.
 DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
 
-# Queue eight SDL callbacks to cover observed display-mainloop delays.
-DEFAULT_AUDIO_BACKEND = "sdl,out.buffer-count=8"
+DEFAULT_AUDIO_BACKEND = "auto"
+# Retain the tuned SDL queue when native host audio is unavailable.
+SDL_AUDIO_BACKEND = "sdl,out.buffer-count=8"
 
 # The kernel/driver/lib sources live inside the provider repository recorded in
 # tools/kernel_provider.json.  Resolve these paths from the manifest instead of
@@ -154,18 +160,10 @@ def stage_selfhost_user(root: Path) -> None:
 
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
-    triple = host_gcc_triple()
-    cp("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
     cp(ROOT / "resources/musl/ld-musl-x86_64.so.1", root / "lib/ld-musl-x86_64.so.1")
     cp(ROOT / "resources/musl/libc.so", root / "lib/libc.so")
     cp(ROOT / "resources/musl/libc.musl-x86_64.so.1", root / "lib/libc.musl-x86_64.so.1")
     cp(ROOT / "resources/musl/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
-    if triple:
-        cp(f"/lib/{triple}/libc.so.6", root / "lib64/libc.so.6")
-
-    if env_bool("IMAGE_BUSYBOX", "1"):
-        mkdir(root / "apps/busybox")
-        cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox/busybox")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
     mkdir(root / "apps/fastfetch")
@@ -253,20 +251,36 @@ def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
-                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg"):
+                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
+                 "shortcutprops", "wayland", "linux-gui", "x11", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
+    cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/wayland/README.md")
+    cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/linux-gui/README.md")
+    cp(ROOT / "docs/X11.md", root / "apps/system/linux-gui/AUTO_LAUNCH.md")
+    cp(ROOT / "docs/X11.md", root / "apps/system/x11/README.md")
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "browser", "nut"):
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "browser", "nut",
+                 "xmlviewer"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    cp(ROOT / "graphics/icon/audio-player.png", root / "apps/builtin/audio-player/icon.png")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo"):
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo", "gfxperf"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
+    cp(ROOT / "docs/GRAPHICS_PERFORMANCE.md", root / "apps/gfxperf/README.md")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "apps/permission-demo/README.md")
+
+
+def copy_linux_gui_resources(root: Path) -> None:
+    mkdir(root / "system/resources/linux-gui")
+    cp(ROOT / "resources/linux-gui/xkb-us-keymap", root / "system/resources/linux-gui")
+    mkdir(root / "system/licenses/linux-gui/xkeyboard-config")
+    cp_glob("resources/licenses/linux-gui/xkeyboard-config/*", root / "system/licenses/linux-gui/xkeyboard-config")
+    cp(ROOT / "resources/licenses/linux-gui/SOURCE.md", root / "system/licenses/linux-gui/SOURCE.md")
 
 
 def copy_common_assets(root: Path) -> None:
@@ -276,8 +290,15 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
     cp(ROOT / "docs/GALLERY.md", root / "system/docs")
+    cp(ROOT / "docs/SHORTCUTS.md", root / "system/docs")
     cp(ROOT / "docs/EXT4.md", root / "system/docs")
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
+    cp(ROOT / "docs/GRAPHICS_2D.md", root / "system/docs")
+    cp(ROOT / "docs/GRAPHICS_GPU.md", root / "system/docs")
+    mkdir(root / "system/licenses/graphics-gpu")
+    cp(ROOT / "kmod/graphics/gpu/NOTICE", root / "system/licenses/graphics-gpu/NOTICE")
+    cp(provider_path("docs/IDE.md"), root / "system/docs")
+    cp(provider_path("docs/IDE_LICENSE_AUDIT.md"), root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
     mkdir(ext4_notices)
     cp(provider_path("LICENSE"), ext4_notices / "LICENSE")
@@ -285,7 +306,33 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("driver/fs/ext4/SOURCE.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/REFERENCES.json"), ext4_notices)
     cp(provider_path("driver/fs/ext4/LWEXT4_BSD_NOTICE.txt"), ext4_notices)
+    ide_notices = root / "system/licenses/native-ide"
+    mkdir(ide_notices)
+    cp(provider_path("LICENSE"), ide_notices / "LICENSE")
+    cp(provider_path("driver/ide/PROVENANCE.md"), ide_notices)
+    cp(provider_path("driver/ide/SOURCE.json"), ide_notices)
+    ntfs_notices = root / "system/licenses/native-ntfs"
+    iso_notices = root / "system/licenses/native-iso9660"
+    mkdir(iso_notices)
+    cp(provider_path("LICENSE"), iso_notices / "LICENSE")
+    for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json"):
+        cp(provider_path("driver/fs/iso9660") / name, iso_notices)
+    cp(provider_path("docs/ISO9660.md"), root / "system/docs/ISO9660.md")
+    mkdir(ntfs_notices)
+    for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
+                 "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
+        cp(provider_path("driver/fs/ntfs") / name, ntfs_notices)
+    cp(provider_path("docs/NTFS.md"), root / "system/docs/NTFS.md")
+    cp(provider_path("docs/NTFS_WRITE_DESIGN.md"), root / "system/docs/NTFS_WRITE_DESIGN.md")
+    cp(provider_path("docs/NTFS_WINDOWS_ACCEPTANCE.md"), root / "system/docs/NTFS_WINDOWS_ACCEPTANCE.md")
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
+    lwip_notices = root / "system/licenses/third-party/lwip"
+    mkdir(lwip_notices)
+    cp(provider_path("licenses/lwip-notice-full.txt"), lwip_notices)
+    uacpi_notices = root / "system/licenses/third-party/uacpi"
+    mkdir(uacpi_notices)
+    for name in ("LICENSE", "SOURCE.json"):
+        cp(provider_path("third_party/uacpi") / name, uacpi_notices)
     mp3_licenses = root / "system/licenses/dr_mp3"
     mp3_licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE.MIT-0", "LICENSE.CC0-1.0", "SOURCE.md"):
@@ -296,6 +343,12 @@ def copy_common_assets(root: Path) -> None:
         cp(ROOT / "user/inmeth_pinyin/data" / name, root / "system/licenses/inmeth_pinyin")
     cp(ROOT / "font/ttf/XJ380F.ttf", root / "system/resources/font")
     cp(ROOT / "font/ttf/XJ380C.ttf", root / "system/resources/font")
+    cp(ROOT / "font/ttf/XJ380L.ttf", root / "system/resources/font")
+    cp(ROOT / "font/ttf/XJ380B.ttf", root / "system/resources/font")
+    mkdir(root / "system/licenses/fonts")
+    cp_glob("resources/licenses/fonts/*", root / "system/licenses/fonts")
+    cp(ROOT / "font/ttf/FONTS.json", root / "system/licenses/fonts/FONTS.json")
+    copy_linux_gui_resources(root)
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
     cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
     cp_glob("graphics/logo/*.png", root / "system/resources")
@@ -307,13 +360,24 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "user/xphoton/assets/LICENSE.LodePNG", root / "system/licenses/gallery")
 
 
+_module_spec = importlib.util.spec_from_file_location("kernel_modules", provider_path("tools/kernel_modules.py"))
+KERNEL_MODULES = importlib.util.module_from_spec(_module_spec)
+_module_spec.loader.exec_module(KERNEL_MODULES)
+
+
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = ["e1000.sys", "rtl8139.sys", "virtio-net.sys", "netserver.sys", "graphics.sys"]
-    if not builtin_xhci:
-        module_names.append("xhci.sys")
+    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci)
+    module_names.append("graphics.sys")
+    destination = root / "system/mod"
+    mkdir(destination)
+    for name in KERNEL_MODULES.MODULE_NAMES:
+        rm_rf(destination / f"{name}.km")
+    if builtin_xhci:
+        rm_rf(destination / "xhci.sys")
+    rm_rf(destination / "graphics.km")
     for module_name in module_names:
-        cp(ROOT / "out" / module_name, root / "system/mod")
+        cp(ROOT / "out" / module_name, destination)
 
 
 def copy_stardust_examples(root: Path) -> None:
@@ -331,7 +395,26 @@ def fix_links(root: Path) -> None:
     )
 
 
-def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "fat32") -> None:
+def stage_native_environment(root: Path) -> None:
+    """Use actual executable directories: /apps itself is not searched recursively."""
+    path = root / "system/system.env"
+    template = (ROOT / "resources/environment/system.env").read_text()
+    if path.exists() and path.read_text() != template:
+        return
+    directories = ["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/bin", "/bin"]
+    native = sorted({"/" + executable.parent.relative_to(root).as_posix()
+                     for suffix in ("*.elf", "*.epf", "*.sh")
+                     for executable in (root / "apps").rglob(suffix) if executable.is_file()})
+    for directory in native + ["/apps", "/system"]:
+        if directory not in directories:
+            directories.append(directory)
+    entry = "PATH=" + ":".join(directories)
+    if len(entry.encode()) + 1 > 4096:
+        raise ValueError("installed application PATH exceeds the native environment entry limit")
+    path.write_text(template[:template.index("PATH=")] + entry + "\n")
+
+
+def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "ext4") -> None:
     if filesystem not in ("fat32", "ext4"):
         raise ValueError("filesystem must be fat32 or ext4")
     stage_base(root)
@@ -345,13 +428,56 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
     copy_stardust_examples(root)
+    # busyterm is included even in the native image. Its shell is mandatory,
+    # independent of optional host toolchains and the prepared XBPS overlay.
+    # Apply the locked runtime LAST so no host/package copy can replace it.
+    stage_terminal_runtime(root)
+    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+        run([sys.executable, "tools/jdk_runtime.py", "stage", str(root)])
+        run([sys.executable, "tools/jdk_runtime.py", "verify", str(root)])
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "stage", str(root)])
+    if env("IMAGE_MAVEN17", "0") == "1":
+        run([sys.executable, "tools/maven_runtime.py", "stage", str(root)])
+        run([sys.executable, "tools/maven_runtime.py", "verify", str(root)])
+    if env("IMAGE_MINECRAFT17", "0") == "1":
+        run([sys.executable, "tools/minecraft_runtime.py", "stage", str(root)])
+        run([sys.executable, "tools/minecraft_runtime.py", "verify", str(root)])
+    stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
     # Package roots contain their own distro identity; the final image is XJ380.
     run(["sh", "tools/stage_os_release.sh", str(root)])
+    verify_terminal_runtime(root)
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "verify", str(root)])
+
+
+def stage_terminal_runtime(root: Path) -> None:
+    run([sys.executable, "tools/terminal_runtime.py", "stage", str(root)])
+
+
+def verify_terminal_runtime(root: Path) -> None:
+    run([sys.executable, "tools/terminal_runtime.py", "verify", str(root)])
+
+
+def stage_linux_runtime(root: Path) -> None:
+    """The standalone staging command must finalize the same locked runtime."""
+    stage_linux_compat(root)
+    stage_terminal_runtime(root)
+    verify_terminal_runtime(root)
 
 
 def prepare() -> None:
+    if env("IMAGE_NODE24", "0") == "1":
+        run([sys.executable, "tools/node_runtime.py", "fetch"])
+    run([sys.executable, "tools/terminal_runtime.py", "fetch"])
+    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+        run([sys.executable, "tools/jdk_runtime.py", "fetch"])
+    if env("IMAGE_MAVEN17", "0") == "1":
+        run([sys.executable, "tools/maven_runtime.py", "fetch"])
+    if env("IMAGE_MINECRAFT17", "0") == "1":
+        run([sys.executable, "tools/minecraft_runtime.py", "fetch"])
     if env("IMAGE_PACKAGE_MANAGER", "xbps") == "xbps" and env("XBPS_BOOTSTRAP", XBPS_BOOTSTRAP_BASE):
         root = Path(env("XBPS_PREPARE_ROOT", "Bf/xbps-root"))
         marker = root / ".xj380-bootstrap-complete"
@@ -382,10 +508,16 @@ def installer_prepare() -> None:
     prepare()
 
 
-def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | None = None) -> None:
-    filesystem = filesystem or env("VDISK_FS", "fat32")
+def vdisk_filesystem(filesystem: str | None = None) -> str:
+    """Resolve the system filesystem at packaging time, after any CLI override."""
+    filesystem = (env("VDISK_FS", "ext4") if filesystem is None else filesystem).lower()
     if filesystem not in ("fat32", "ext4"):
         raise SystemExit("VDISK_FS must be fat32 or ext4")
+    return filesystem
+
+
+def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | None = None) -> None:
+    filesystem = vdisk_filesystem(filesystem)
     image = ROOT / (image_path or Path(env("VDISK_IMAGE", "XJ380.img")))
     vdisk_root = Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))
     if image.resolve().is_relative_to(vdisk_root.resolve()):
@@ -404,20 +536,202 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     reset_dir(vdisk_root, explain_fix=True)
 
 
-def installer_system_stage(*, filesystem: str | None = None) -> None:
-    filesystem = env("INSTALLER_FS", "fat32") if filesystem is None else filesystem
-    if filesystem not in ("fat32", "ext4"):
-        raise SystemExit("INSTALLER_FS must be fat32 or ext4")
+def vscode_component_hashes() -> dict[str, str]:
+    components = ("BOOTX64.efi", "kernel.krl", "graphics.sys", "wayland.elf", "linux-gui.elf",
+                  "login.elf", "desktop.elf", "elfrun.elf")
+    return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
+
+
+def vscode_image_metadata_path(image: Path) -> Path:
+    return image.with_name(image.name + ".vscode.json")
+
+
+def build_vscode_disk_image(stage: Path, image: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "vscode_make_disk_image", provider_path("tools/make_disk_image.py"))
+    image_tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(image_tool)
+    image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64,
+                           sudo=env("VDISK_SUDO", ""))
+
+
+def ensure_vscode_image(image: Path) -> None:
+    try:
+        from tools import vscode_graphics_runtime, vscode_runtime
+    except ModuleNotFoundError:
+        import vscode_graphics_runtime
+        import vscode_runtime
+
+    if image.is_symlink():
+        raise SystemExit(f"Refusing to use a symlink as the VS Code image: {image}")
+    image = image.resolve()
+    metadata_path = vscode_image_metadata_path(image)
+    package_lock = vscode_runtime.load_lock()
+    graphics_lock = vscode_graphics_runtime.load_lock()
+    lock_identity = {
+        "version": package_lock["version"],
+        "package_sha256": package_lock["sha256"],
+        "graphics_lock_sha256": hashlib.sha256(
+            json.dumps(graphics_lock, sort_keys=True).encode()).hexdigest(),
+    }
+    components = vscode_component_hashes()
+
+    if image.exists():
+        if not image.is_file() or not metadata_path.is_file() or metadata_path.is_symlink():
+            raise SystemExit(f"Existing image is not a managed VS Code test image: {image}")
+        try:
+            metadata = json.loads(metadata_path.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise SystemExit(f"Cannot read VS Code image metadata {metadata_path}: {error}") from error
+        if metadata.get("image_type") != "local-vscode-acceptance":
+            raise SystemExit(f"Existing image is not a managed VS Code test image: {image}")
+        if (metadata.get("schema") != 1 or metadata.get("release_image_inclusion") is not False or
+                metadata.get("locks") != lock_identity):
+            raise SystemExit("The existing VS Code image uses a different package/runtime lock. "
+                             "Choose another VSCODE_IMAGE path to preserve it.")
+        if metadata.get("components") != components:
+            raise SystemExit("The existing VS Code image predates the current XJ380 build. "
+                             "Choose another VSCODE_IMAGE path to preserve it.")
+        print(f"Reusing local VS Code image: {image}")
+        return
+
+    cache = ROOT / "out/vscode/cache"
+    vscode_runtime.verified_archive(cache, package_lock)
+    image.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = image.with_name(image.name + ".package.lock")
+    try:
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise SystemExit(f"Another VS Code image packaging run owns {lock_path}") from error
+    try:
+        os.close(descriptor)
+        descriptor = -1
+        stage_parent = Path(env("VSCODE_STAGE_PARENT", "/tmp"))
+        stage_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="xj380-vscode-stage-", dir=stage_parent) as temporary:
+            stage = Path(temporary) / "root"
+            stage_full_system(stage, include_linux_compat=False, filesystem="ext4")
+            vscode_runtime.stage(stage, cache, package_lock)
+            vscode_graphics_runtime.stage(
+                stage, cache / "runtime", cache / "review", graphics_lock)
+            package_report = vscode_runtime.validate(stage, package_lock)
+            graphics_report = vscode_graphics_runtime.validate(stage, graphics_lock)
+            build_vscode_disk_image(stage, image)
+            metadata = {
+                "schema": 1,
+                "image_type": "local-vscode-acceptance",
+                "release_image_inclusion": False,
+                "locks": lock_identity,
+                "components": components,
+                "package_validation": package_report,
+                "graphics_validation": graphics_report,
+                "network": "disabled",
+            }
+            pending = metadata_path.with_name(metadata_path.name + ".tmp")
+            pending.write_text(json.dumps(metadata, indent=2) + "\n")
+            os.replace(pending, metadata_path)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        lock_path.unlink(missing_ok=True)
+    print(f"Packaged local VS Code image: {image}")
+
+
+def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+    try:
+        from tools.qemu_acceleration import cpu_arguments
+    except ModuleNotFoundError:
+        from qemu_acceleration import cpu_arguments
+
+    requested_accel = env("VSCODE_ACCEL", "auto").lower()
+    if requested_accel == "auto":
+        try:
+            descriptor = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+            os.close(descriptor)
+            requested_accel = "kvm"
+        except OSError:
+            requested_accel = "tcg"
+            print("KVM is unavailable; using TCG. Set VSCODE_ACCEL=kvm to require KVM.", flush=True)
+    try:
+        acceleration = cpu_arguments(requested_accel)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot use VSCODE_ACCEL={requested_accel}: {error}") from error
+    if requested_accel == "kvm":
+        print("QEMU acceleration: KVM", flush=True)
+    else:
+        print("QEMU acceleration: TCG", flush=True)
+
+    image_arg = str(image).replace(",", ",,")
+    return [
+        env("VSCODE_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
+        "-m", env("VSCODE_MEMORY_MIB", "6144"), "-smp", env("VSCODE_CPUS", "4"),
+        "-bios", str(ROOT / "OVMF.fd"), "-display", env("VSCODE_DISPLAY", "gtk"),
+        "-boot", "strict=on", "-no-reboot", "-object", "rng-builtin,id=rng0",
+        "-device", "virtio-rng-pci,rng=rng0", "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
+        "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
+        "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
+        "-serial", "file:" + str(serial), "-monitor", "stdio",
+    ]
+
+
+def vscode() -> None:
+    image_value = Path(env("VSCODE_IMAGE", "out/vscode/XJ380-vscode.img"))
+    image = image_value if image_value.is_absolute() else ROOT / image_value
+    if image.is_symlink():
+        raise SystemExit(f"Refusing to use a symlink as the VS Code image: {image}")
+    image = image.resolve()
+    serial = image.with_name(image.stem + "-serial.log")
+    command = vscode_qemu_command(image, serial)
+    ensure_vscode_image(image)
+    print("Starting the local VS Code desktop image with networking disabled.", flush=True)
+    run(command)
+
+
+def portable_usb() -> None:
+    # One disposable stage, removed after success or failure. The completed
+    # regular image is the only large retained artifact.
+    image = ROOT / env("USB_IMAGE", "XJ380-USB.img")
+    with tempfile.TemporaryDirectory(prefix="xj380-usb-stage-", dir=env("USB_WORK_DIR", "/var/tmp")) as folder:
+        root = Path(folder) / "root"
+        stage_full_system(root, include_linux_compat=True, filesystem="fat32")
+        run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
+             "--size-mib", env("USB_SIZE_MIB", "auto"), "--esp-mib", env("USB_ESP_MIB", "64"),
+             "--spare-mib", env("USB_SPARE_MIB", "128")])
+
+
+def prepare_fat32_installer_boot(root: Path) -> None:
+    # Firmware can expose both FAT volumes. Only the ESP should carry the
+    # default EFI entry; keep the coordinator's source bytes elsewhere on root.
+    source = root / "EFI/BOOT/BOOTX64.EFI"
+    destination = root / "system/boot/BOOTX64.EFI"
+    if not source.is_file() or source.is_symlink() or destination.exists():
+        raise ValueError("expected one regular FAT32 installer boot payload")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(destination)
+
+
+def installer_system_stage(*, filesystem: str | None = None, root_path: Path | None = None,
+                           output_path: Path | None = None) -> None:
+    filesystem = env("INSTALLER_FS", "ext4") if filesystem is None else filesystem
+    if filesystem != "ext4":
+        raise SystemExit("INSTALLER_FS must be ext4")
     installer_prepare()
-    root = Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
+    root = root_path or Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
     stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
+    # Boot files remain ordinary files on the medium; only root data enters PAK2.
+    boot_root = Path(env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
+    reset_dir(boot_root)
+    mkdir(boot_root / "EFI/XJ380")
+    cp(ROOT / "out/BOOTX64.efi", boot_root / "EFI/XJ380/BOOTX64.EFI")
+    cp(ROOT / "out/kernel.krl", boot_root / "EFI/XJ380/kernel.krl")
+    shutil.rmtree(root / "EFI", ignore_errors=True)
+    (root / "system/kernel.krl").unlink(missing_ok=True)
     command = ["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root),
-               env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")]
-    # PAK2 retains the links and metadata preserved by the ext4 staging profile.
-    # Keep the legacy two-positional-argument PAK1 invocation for FAT media.
-    if filesystem == "ext4":
-        command += ["--format", "pak2"]
+               str(output_path or Path(env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak")))]
+    # PAK2 retains ext4 links and metadata without duplicating linked files.
+    command += ["--format", "pak2"]
     run(command)
 
 
@@ -431,6 +745,7 @@ def installer_root_stage() -> None:
         "config",
         "config/network",
         "config/xingji-pinyin/users",
+        "system/wsod",
         "system/resources/font",
         "system/resources/theme/skyglass",
         "system/resources/icon",
@@ -439,6 +754,8 @@ def installer_root_stage() -> None:
     ):
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
+    cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
+    cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
     cp(ROOT / "out/graphics.sys", root / "system/mod/graphics.sys")
     copy_app(root, "installer.elf", "apps/installer")
@@ -448,11 +765,12 @@ def installer_root_stage() -> None:
     copy_epf_rtld(root)
     copy_common_assets(root)
     cp(ROOT / "resources/svg", root / "system/resources/svg")
+    cp(ROOT / "resources/environment", root / "system/resources/environment")
+    stage_native_environment(root)
     run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])
 
 
 def installer_iso() -> None:
-    (ROOT / "XJ380-installer.iso").unlink(missing_ok=True)
     run(
         [
             "sh",
@@ -462,6 +780,7 @@ def installer_iso() -> None:
             "out/kernel.krl",
             env("INSTALLER_ROOT_PAK", "out/installer-root.pak"),
             env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak"),
+            env("INSTALLER_BOOT_ROOT", "out/installer-boot"),
         ]
     )
 
@@ -471,11 +790,167 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
-def qemu_cmd() -> str:
-    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
-    sudo_cmd = ""
+def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
+    """Use the same executable, identity and audio environment for probes and the VM."""
+    audio_env = audio_env or {}
     if env_bool("SUDO", "1"):
-        sudo_cmd = f"sudo -E env DISPLAY={os.environ.get('DISPLAY', '')} XAUTHORITY={os.environ.get('XAUTHORITY', '')} "
+        settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
+        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
+                     "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
+                     "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if name in os.environ:
+                settings[name] = os.environ[name]
+        settings.update(audio_env)
+        # Some sudo implementations ignore -E; pass the required variables explicitly.
+        return ["sudo", *(["-n"] if noninteractive else []), "-E", "env",
+                *(f"{name}={value}" for name, value in settings.items()),
+                "qemu-system-x86_64"]
+    if audio_env:
+        return ["env", *(f"{name}={value}" for name, value in audio_env.items()), "qemu-system-x86_64"]
+    return ["qemu-system-x86_64"]
+
+
+def qemu_audio_drivers() -> set[str]:
+    if env_bool("SUDO", "1"):
+        # Let sudo use the terminal before any timeout or captured probe I/O.
+        # Password entry must not consume the QEMU initialization deadline.
+        try:
+            subprocess.run(["sudo", "-v"], cwd=ROOT, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit(f"Cannot authenticate sudo for QEMU audio detection: {error}") from error
+    try:
+        result = subprocess.run(qemu_prefix(noninteractive=True) + ["-audiodev", "help"], cwd=ROOT, capture_output=True,
+                                text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SystemExit(f"Cannot list QEMU audio backends: {error}") from error
+    if result.returncode:
+        raise SystemExit(f"Cannot list QEMU audio backends: {result.stderr.strip() or result.stdout.strip()}")
+    return {line.strip() for line in (result.stdout + result.stderr).splitlines()
+            if re.fullmatch(r"[a-z][a-z0-9_-]*", line.strip())}
+
+
+def qemu_audio_candidates(drivers: set[str]) -> list[tuple[str, dict[str, str]]]:
+    servers = []
+    if env("PULSE_SERVER", ""):
+        servers.append(os.environ["PULSE_SERVER"])
+    runtime = Path(env("XDG_RUNTIME_DIR", "") or f"/run/user/{os.getuid()}")
+    for path in (Path("/mnt/wslg/PulseServer"), runtime / "pulse/native"):
+        try:
+            if not path.is_socket():
+                continue
+        except OSError:
+            continue
+        server = "unix:" + str(path)
+        if server not in servers:
+            servers.append(server)
+
+    candidates = []
+    if "pa" in drivers:
+        candidates.extend(("pa,server=" + server.replace(",", ",,"), {}) for server in servers)
+        if not env("PULSE_SERVER", ""):
+            candidates.append(("pa", {}))
+    for driver in ("pipewire", "coreaudio", "dsound", "sndio"):
+        if driver in drivers:
+            candidates.append((driver, {}))
+    if "sdl" in drivers:
+        if env("SDL_AUDIODRIVER", "") in ("", "pulseaudio"):
+            candidates.extend((SDL_AUDIO_BACKEND, {"SDL_AUDIODRIVER": "pulseaudio", "PULSE_SERVER": server})
+                              for server in servers)
+        candidates.append((SDL_AUDIO_BACKEND, {}))
+    for driver in ("alsa", "oss"):
+        if driver in drivers:
+            candidates.append((driver, {}))
+    return candidates
+
+
+def stop_audio_probe(process: subprocess.Popen) -> None:
+    # Probes may include sudo. Terminate the process group so a timed-out
+    # connection cannot leave a detached QEMU holding a host audio device.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+
+
+def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
+    """Check output initialization without disks, guest NICs, recording or guest execution."""
+    command = qemu_prefix({**audio_env, "LC_ALL": "C"}, noninteractive=True) + [
+        "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
+        "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
+        "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
+        "-device", DEFAULT_HDA_CODEC + ",audiodev=snd0",
+    ]
+    requests = "\n".join(json.dumps({"execute": name, "id": name})
+                         for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
+    # Isolate cleanup signals without creating a new session: sudo's cached
+    # terminal authentication belongs to the session validated above.
+    group_options = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+    try:
+        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, **group_options)
+    except OSError as error:
+        return str(error)
+    try:
+        output, errors = process.communicate(requests, timeout=5)
+    except subprocess.TimeoutExpired:
+        stop_audio_probe(process)
+        return "audio initialization timed out after 5 seconds"
+    except BaseException:
+        stop_audio_probe(process)
+        raise
+    if process.returncode:
+        return errors.strip() or f"QEMU exited with status {process.returncode}"
+
+    # A successful QEMU exit does not imply a usable output: SDL/ALSA can
+    # fail to open a voice while the VM continues running without sound.
+    failure = re.search(r"(?im)^.*(?:using timer.based audio emulation|"
+                        r"(?:audio|sdl|pulseaudio|pipewire|alsa|oss|coreaudio|dsound|sndio)"
+                        r"[^\n]*(?:fail|could not|cannot|can't|error|not available|not found)).*$", errors)
+    if failure:
+        return failure.group(0).strip()
+    for line in output.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(message, dict) and message.get("id") == "query-status"
+                and message.get("return", {}).get("running") is False):
+            return None
+    return "QEMU did not confirm paused audio-device initialization"
+
+
+def auto_qemu_audio() -> tuple[str, dict[str, str]]:
+    drivers = qemu_audio_drivers()
+    failures = []
+    for backend, audio_env in qemu_audio_candidates(drivers):
+        reason = probe_qemu_audio(backend, audio_env)
+        if reason is None:
+            print(f"QEMU audio: selected {backend}", flush=True)
+            if audio_env:
+                print("QEMU audio environment: " + shlex.join(f"{key}={value}" for key, value in audio_env.items()),
+                      flush=True)
+            return backend, audio_env
+        detail = reason.replace("\n", " ")[:500]
+        failures.append(f"  {backend}: {detail}")
+        print(f"QEMU audio: rejected {backend}: {detail}", file=sys.stderr, flush=True)
+    details = "\n".join(failures) or "  No supported playback backend was found."
+    raise SystemExit("No working QEMU audio output was found.\n" + details +
+                     "\nSet AUDIO_BACKEND explicitly to override detection; AUDIO_BACKEND=none starts without sound.")
+
+
+def qemu_cmd(*, audio_backend: str | None = None) -> str:
+    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
+    backend = env("AUDIO_BACKEND", DEFAULT_AUDIO_BACKEND) if audio_backend is None else audio_backend
+    backend, audio_env = auto_qemu_audio() if backend == "auto" else (backend, {})
+    prefix = shlex.join(qemu_prefix(audio_env))
     kvm_flag = "--enable-kvm -cpu host" if env_bool("KVM", "1") else "-cpu max"
     image = shlex.quote(env("VDISK_IMAGE", "XJ380.img").replace(",", ",,"))
     if env_bool("USB_BOOT", "0"):
@@ -497,11 +972,11 @@ def qemu_cmd() -> str:
     else:
         raise ValueError("AUDIO_DEVICE must be hda, sb16 or ac97")
     return (
-        f"{sudo_cmd}qemu-system-x86_64 --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
-        f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -device qemu-xhci,id=xhci {storage} "
+        f"{prefix} --display {env('DISPLAY_BACKEND', 'gtk')} -M q35 -bios OVMF.fd "
+        f"-m 8192 -smp {env('SMP', '4')} {kvm_flag} -object rng-builtin,id=rng0 -device virtio-rng-pci,rng=rng0 -device qemu-xhci,id=xhci {storage} "
         "-boot strict=on "
         f"{env('USB_XHCI_DEVICES', '-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2')} "
-        f"-serial file:serial.log -audiodev {env('AUDIO_BACKEND', DEFAULT_AUDIO_BACKEND)},id=snd0 "
+        f"-serial file:serial.log -audiodev {shlex.quote(backend + ',id=snd0')} "
         f"{audio}"
         "-netdev user,id=net0,hostfwd=tcp::2323-:2323 -device e1000,netdev=net0 "
         f"{debug_flag} -monitor stdio"
@@ -509,8 +984,11 @@ def qemu_cmd() -> str:
 
 
 def run_qemu() -> None:
+    command = qemu_cmd()
     (ROOT / "serial.log").unlink(missing_ok=True)
-    shell(qemu_cmd())
+    # Preserve the PATH and environment used by the probes; a login shell can
+    # replace them before QEMU starts.
+    run(shlex.split(command))
 
 
 def clean() -> None:
@@ -647,7 +1125,7 @@ def size_report() -> None:
             Path("out/bcms-sp.elf"),
         ],
     )
-    print_size_group("内核模块", [Path("out/e1000.sys"), Path("out/netserver.sys"), Path("out/xhci.sys")])
+    print_size_group("内核模块", [Path("out") / f"{name}.sys" for name in KERNEL_MODULES.MODULE_NAMES] + [Path("out/graphics.sys")])
     print_size_group(
         "StardustUI 示例",
         [Path("out/helloworld.elf"), Path("out/layout.elf"), Path("out/duckchat.elf")],
@@ -670,6 +1148,7 @@ def find_tool(names: list[str]) -> str | None:
         Path("/sbin"),
         Path("/usr/local/sbin"),
         Path.home() / ".cargo/bin",
+        Path.home() / ".local/bin",
         Path("/snap/bin"),
         Path("/home/leon/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"),
     ]
@@ -745,6 +1224,7 @@ def find_browser_builtins(clang: str | None = None) -> tuple[str | None, str]:
 
 
 def check_tools() -> None:
+    filesystem = vdisk_filesystem()
     missing: list[tuple[str, str, str]] = []
     prefix = env("COMPILER_PREFIX", "")
     print("XJ380 Ninja 构建工具检查")
@@ -764,6 +1244,10 @@ def check_tools() -> None:
                         "打包内置二进制资源", "sudo apt install binutils")
     check_required_tool(missing, "nasm", [env_tool("NASM", prefix + "nasm"), "nasm"], "编译 NASM 汇编",
                         "sudo apt install nasm")
+    check_required_tool(missing, "zstd", ["zstd"], "解压锁定的 XBPS 运行时包",
+                        "sudo apt install zstd")
+    check_required_tool(missing, "dpkg-deb", ["dpkg-deb"], "读取锁定的 glibc DEB 运行时包",
+                        "sudo apt install dpkg")
     rustc = check_required_tool(missing, "rustc", [env_tool("RUSTC", "rustc"), "rustc"],
                                 "编译 Rust no_std 用户态应用", "rustup toolchain install stable")
     check_required_tool(missing, "x86_64-w64-mingw32-gcc", ["x86_64-w64-mingw32-gcc"], "编译 UEFI bootloader",
@@ -776,7 +1260,7 @@ def check_tools() -> None:
     check_required_tool(missing, "sgdisk", ["sgdisk"], "创建 GPT/EFI 分区", "sudo apt install gdisk")
     check_required_tool(missing, "mkfs.vfat", ["mkfs.vfat"], "格式化 FAT32 EFI 分区",
                         "sudo apt install dosfstools")
-    if env("VDISK_FS", "fat32") == "ext4":
+    if filesystem == "ext4":
         check_required_tool(missing, "mke2fs", ["mke2fs"], "创建并填充 ext4 系统分区", "sudo apt install e2fsprogs")
         check_required_tool(missing, "e2fsck", ["e2fsck"], "校验 ext4 系统分区", "sudo apt install e2fsprogs")
         check_required_tool(missing, "debugfs", ["debugfs"], "核对 ext4 根分区内核与引导绑定", "sudo apt install e2fsprogs")
@@ -855,9 +1339,10 @@ def main() -> None:
     require_unlocked(ROOT)
     parser = argparse.ArgumentParser()
     parser.add_argument("command")
-    parser.add_argument("--fs", choices=("fat32", "ext4"), help="filesystem for vdisk/complete (or VDISK_FS)")
+    parser.add_argument("--fs", type=str.lower, choices=("fat32", "ext4"),
+                        help="system filesystem for vdisk/complete (or VDISK_FS; default: ext4 with FAT32 ESP)")
     parser.add_argument("--image", type=Path, help="output for vdisk/complete (or VDISK_IMAGE)")
-    parser.add_argument("--installer-fs", choices=("fat32", "ext4"),
+    parser.add_argument("--installer-fs", choices=("ext4",),
                         help="filesystem for installer-system-stage (or INSTALLER_FS)")
     args = parser.parse_args()
     if (args.fs or args.image) and args.command not in ("vdisk", "complete"):
@@ -869,9 +1354,11 @@ def main() -> None:
         "prepare": prepare,
         "installer-prepare": installer_prepare,
         "stage-selfhost-user": lambda: stage_selfhost_user(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
-        "stage-linux-compat": lambda: stage_linux_compat(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
+        "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "vscode": vscode,
+        "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,
         "installer-iso": installer_iso,

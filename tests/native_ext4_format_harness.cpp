@@ -50,7 +50,7 @@ static void exercise(File &file, uint64_t bytes)
     file.geometry = nullptr;
     auto session = std::make_unique<xjext4::WriteSession>();
     auto work = std::make_unique<xjext4::WriteWorkspace>();
-    xjext4::WriteDevice device{read_file, write_file, flush_file, &file, bytes};
+    xjext4::WriteDevice device{read_file, write_file, flush_file, &file, bytes, nullptr};
     int error = session->open(device, *work);
     if (error) std::fprintf(stderr, "native open error %d\n", error);
     assert(error == 0);

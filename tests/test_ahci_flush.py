@@ -41,6 +41,7 @@ class AhciFlushTests(unittest.TestCase):
 #include <initializer_list>
 #define PAGE_SIZE 4096
 void write_serial_fmt(const char *, ...);
+bool try_write_serial_fmt(const char *, ...);
 void write_serial_string(const char *);
 void io_mfence();
 void delay_us_hp(uint64_t);

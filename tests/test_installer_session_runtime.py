@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the real session staging with controlled firmware/CPU/address adapters."""
 import os
+import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -27,8 +28,9 @@ class InstallerSessionRuntimeTests(unittest.TestCase):
                 output.write_text(contents if contents is not None else
                                   (PROVIDER / "include" / relative).read_text())
 
-            for relative in ("installer/package.h", "installer/session.h", "installer/context.h",
-                             "installer/source_lifetime.h", "installer/jobs.h", "installer/factory.h",
+            for relative in ("installer/package.h", "installer/session.h", "installer/context.h", "installer/root_limits.h",
+                             "installer/source_lifetime.h", "installer/jobs.h", "installer/factory.h", "installer/progress.h", "installer/payloads.h",
+                             "installer/source_reader.h", "installer/stream_index.h",
                              "installer/disk_layout.h", "installer_protocol.h", "mm/boot_memory.h",
                              "efi/installer_handoff.h", "efi/root_binding.h", "efi/boot.h", "block_access.h"):
                 header(relative)
@@ -65,12 +67,15 @@ using tcb_t = thread_control_block *;
 extern pcb_t kernel_group;
 tcb_t get_current_task();
 """)
-            header("task/scheduler.h", "#pragma once\nbool scheduler_is_enabled();\n")
+            header("task/scheduler.h", "#pragma once\n#include <stdint.h>\nbool scheduler_is_enabled();\n"
+                                       "void scheduler_sleep_ns(uint64_t);\n")
+            header("block_source.h", "#pragma once\n#include <efi/installer_handoff.h>\n#include <block_access.h>\n"
+                                     "int block_source_match(const XJ_INSTALLER_SOURCE &, BlockExtent *);\n")
             header("cpu/regio.h", "#pragma once\n#include <stdint.h>\nuint64_t get_cr3();\nuint64_t get_rsp();\n")
             header("cpu/msr.h", "#pragma once\n#include <stdint.h>\nuint64_t rdmsr(uint32_t);\n")
             header("proto.hpp", "#pragma once\n#include <stdint.h>\nvoid asm_cpuid(uint32_t,uint32_t,uint32_t *,"
-                   "uint32_t *,uint32_t *,uint32_t *);\n")
-            header("krlibc.h", "#pragma once\n#include <cstdlib>\nvoid *runtime_malloc(size_t);\n"
+                   "uint32_t *,uint32_t *,uint32_t *);\nvoid write_serial_fmt_heapless(const char *, ...);\n")
+            header("krlibc.h", "#pragma once\n#include <cstdlib>\n#include <cstring>\nvoid *runtime_malloc(size_t);\n"
                    "void runtime_free(void *);\n#define malloc runtime_malloc\n#define free runtime_free\n")
             devfs = (PROVIDER / "include/fs/vfs/devfs.h").read_text()
             reference = re.search(r"struct DevfsBlockReference\s*\{.*?\};", devfs, re.S).group(0)
@@ -97,14 +102,18 @@ tcb_t get_current_task();
             allowed = ("__asan_", "__ubsan_", "__start_asan_globals", "__stop_asan_globals",
                        "_kernel_start", "__ksymtab_end", "memcpy", "memset",
                        "asm_cpuid(", "get_cr3(", "get_rsp(", "rdmsr(", "runtime_malloc(", "runtime_free(",
-                       "get_current_task(", "kernel_group", "scheduler_is_enabled(",
+                       "write_serial_fmt_heapless(",
+                       "get_current_task(", "kernel_group", "scheduler_is_enabled(", "scheduler_sleep_ns(",
+                       "block_source_match(",
                        "installer_root_is_tmpfs_ready(",
                        "installer::retain_source(", "installer::publish_source(",
+                       "installer::read_stream_source(", "xjinstaller::stream_index_validate(",
+                       "installer::prepare_stream_source(",
                        "installer::quarantine_source(", "installer::validate_source(", "installer::source_node(",
                        "boot_memory::descriptor_at(", "boot_memory::validate_map(",
                        "installer::resolve_mapping(", "installer::packages_overlap(",
                        "installer::prove_boot_packages(", "installer::verify_table_closure(",
-                       "xjpak2::inspect_header(", "xjpak2::validate(")
+                       "xjpak2::inspect_header(", "xjpak2::validate(", "xjpak2::validate_indexed(")
             for line in symbols.splitlines():
                 imported = line.strip().split(" ", 1)[1]
                 self.assertTrue(imported.startswith(allowed), "unexpected runtime dependency: " + imported)
@@ -115,6 +124,7 @@ tcb_t get_current_task();
                 str(PROVIDER / "kernel/installer/session_policy.cpp"),
                 str(PROVIDER / "kernel/installer/boot_proof.cpp"),
                 str(PROVIDER / "kernel/installer/package.cpp"),
+                str(PROVIDER / "kernel/installer/stream_index.cpp"),
                 str(PROVIDER / "kernel/memory/boot_memory.cpp"),
                 "-Wl,--defsym,_kernel_start=0x20000000", "-Wl,--defsym,__ksymtab_end=0x20008000",
                 "-o", str(binary)], capture_output=True, text=True)
@@ -134,15 +144,35 @@ tcb_t get_current_task();
                                            (system, work / "legacy.pak", "pak1")):
                 subprocess.run([sys.executable, str(PROVIDER / "tools/make_pak.py"), str(folder), str(output),
                                 "--format", format], check=True, capture_output=True)
+            spec = importlib.util.spec_from_file_location('session_stream_index', ROOT/'tools/make_installer_stream_index.py')
+            index_tool = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(index_tool)
+            crc = index_tool.CRC()
+            try:
+                with (work/'system.pak').open('rb') as stream:
+                    rich = index_tool.metadata(stream, 0, (work/'system.pak').stat().st_size, False, crc)
+                length = (work/'system.pak').stat().st_size
+                (work/'system.pak.index').write_bytes(index_tool.encode_catalog(rich, b'', length,
+                                                                               [(0, 4096, length)], crc))
+            finally:
+                crc.close()
             environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
             scenarios = ("normal", "legacy", "bad-profile", "package-alias", "legacy-span-mismatch", "bad-map",
                          "loader-alias", "kernel-alias", "config-alias", "stack-alias", "mtrr-alias",
                          "mtrr-outside-map", "table-alias", "hidden-table-alias", "shared-table-branch",
-                         "missing-page", "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
-                         "oom-root", "oom-system", "arena-budget", "source-unsupported", "source-stale",
+                         "missing-page", "table-efi-type", "map-dump-limit",
+                         "fallback-low", "fallback-wide-leaf", "cpuid36-wide", "cpuid40-wide",
+                         "fallback-package-high", "fallback-kernel-high", "fallback-config-high",
+                         "fallback-bsp-stack-high", "fallback-ap-stack-high", "fallback-mtrr-high",
+                         "fallback-high-table", "fallback-hidden-table-alias", "fallback-table-efi-type",
+                         "root-pak2", "ext4-pak1", "fat32-pak2", "root-malformed", "late-crc",
+                         "oom-root", "oom-system", "arena-budget", "root-view-budget", "root-budget-above64",
+                         "root-budget-cap", "source-unsupported", "source-stale",
                          "source-missing", "source-publish-failure", "retained-source-invalidated",
-                         "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
+                         "dual-ready", "dual-header", "dual-fat32-corrupt", "unique-source", "fat32-valid", "activation-ready", "activation-null-task",
+                         "stream-ready", "stream-header", "stream-metadata",
+                         "stream-files-ready", "stream-files-failure",
                          "activation-user-task", "activation-null-group", "activation-scheduler-disabled",
                          "activation-root-notready", "activation-source-invalid", "activation-root-lost",
                          "activation-source-lost", "activation-revoke-active", "activation-revoke-before",
@@ -173,7 +203,7 @@ tcb_t get_current_task();
             installer, closing = block(source, "if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)", route)
             operations = ("installer::session_packages_prepare()", "installer::session_source_prepare()",
                           "installer::root_prepare_private()", "installer::root_publish_private()",
-                          'installer_boot_require(installer_boot_status, "root preparation")',
+                          "installer_boot_require(installer_boot_status, installer_failure_phase)",
                           "installer_mode = true;")
             indices = [installer.index(operation) for operation in operations]
             self.assertEqual(indices, sorted(indices))
@@ -206,8 +236,11 @@ tcb_t get_current_task();
         login, _ = block(product, "else", close)
         self.assertIn("user_session_use_login();", login)
         provider = (PROVIDER / "kernel/main.cpp").read_text()
-        unavailable = provider.index('if (installer_mode) installer_boot_require(-EOPNOTSUPP,')
-        self.assertLess(unavailable, provider.index("user_session_use_login();", unavailable))
+        login = provider.index("user_session_use_login();")
+        unavailable = provider.rindex("if (installer_mode)", 0, login)
+        unavailable_block, closing = block(provider, "if (installer_mode)", unavailable)
+        self.assertIn("installer_boot_require(-EOPNOTSUPP,", unavailable_block)
+        self.assertLess(closing, login)
         self.assertNotIn("session_activate_native()", provider)
 
 

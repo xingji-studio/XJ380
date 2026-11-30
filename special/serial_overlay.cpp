@@ -16,6 +16,8 @@ constexpr int    kOverlayCharWidth   = 8;
 constexpr int    kOverlayCharHeight  = 16;
 constexpr int    kOverlayColumns     = 48;
 constexpr int    kOverlayRows        = 10;
+constexpr int    kOverlayWidth      = kOverlayColumns * kOverlayCharWidth + 2 * kOverlayPadding;
+constexpr int    kOverlayHeight     = kOverlayRows * kOverlayCharHeight + 2 * kOverlayPadding;
 constexpr size_t kOverlayLogBytes    = 2048;
 
 struct OverlayBounds
@@ -35,6 +37,9 @@ static size_t                   g_log_head = 0;
 static size_t                   g_log_size = 0;
 static uint64_t                 g_generation = 0;
 static uint64_t                 g_rendered_generation = ~(uint64_t)0;
+static uint64_t                 g_present_generation = 0;
+static uint8_t                  g_panel_pixels[kOverlayWidth * kOverlayHeight * 4];
+static bool                     g_buffered = false;
 static bool                     g_rendering = false;
 static bool                     g_visible = true;
 static unsigned                 g_toggle_pending = 0;
@@ -48,14 +53,23 @@ static bool overlay_enabled()
 #endif
 }
 
-static void put_pixel(uint32_t x, uint32_t y, uint32_t color)
+struct OverlayCanvas
 {
-    uint8_t *pixel = g_framebuffer->frame_buffer +
-                     ((uint64_t)y * g_framebuffer->pixels_per_scan_line + x) * 4;
+    const FrameBufferConfig &framebuffer;
+    const OverlayBounds &bounds;
+    bool buffered;
+};
+
+static void put_pixel(const OverlayCanvas &canvas, int x, int y, uint32_t color)
+{
+    const auto &framebuffer = canvas.framebuffer;
+    uint8_t *pixel = canvas.buffered
+                         ? g_panel_pixels + ((y - canvas.bounds.y1) * kOverlayWidth + x - canvas.bounds.x1) * 4
+                         : framebuffer.frame_buffer + ((uint64_t)y * framebuffer.pixels_per_scan_line + x) * 4;
     uint8_t red   = (uint8_t)((color >> 16) & 0xff);
     uint8_t green = (uint8_t)((color >> 8) & 0xff);
     uint8_t blue  = (uint8_t)(color & 0xff);
-    if (g_framebuffer->pixel_format == PixelFormat::kRGBR)
+    if (framebuffer.pixel_format == PixelFormat::kRGBR)
     {
         pixel[0] = red;
         pixel[1] = green;
@@ -72,10 +86,11 @@ static void put_pixel(uint32_t x, uint32_t y, uint32_t color)
 
 static bool overlay_bounds(OverlayBounds *bounds)
 {
-    if (g_framebuffer == nullptr || g_framebuffer->frame_buffer == nullptr || bounds == nullptr) return false;
+    const auto *framebuffer = __atomic_load_n(&g_framebuffer, __ATOMIC_ACQUIRE);
+    if (framebuffer == nullptr || framebuffer->frame_buffer == nullptr || bounds == nullptr) return false;
 
-    int available_width = (int)g_framebuffer->horizontal_resolution - kOverlayMargin * 2;
-    int available_height = (int)g_framebuffer->vertical_resolution - kOverlayMargin * 2;
+    int available_width = (int)framebuffer->horizontal_resolution - kOverlayMargin * 2;
+    int available_height = (int)framebuffer->vertical_resolution - kOverlayMargin * 2;
     int columns = (available_width - kOverlayPadding * 2) / kOverlayCharWidth;
     int rows = (available_height - kOverlayPadding * 2) / kOverlayCharHeight;
     if (columns <= 0 || rows <= 0) return false;
@@ -86,8 +101,8 @@ static bool overlay_bounds(OverlayBounds *bounds)
     int height = rows * kOverlayCharHeight + kOverlayPadding * 2;
     if (width > available_width || height > available_height) return false;
 
-    bounds->x1 = (int)g_framebuffer->horizontal_resolution - kOverlayMargin - width;
-    bounds->y1 = (int)g_framebuffer->vertical_resolution - kOverlayMargin - height;
+    bounds->x1 = (int)framebuffer->horizontal_resolution - kOverlayMargin - width;
+    bounds->y1 = (int)framebuffer->vertical_resolution - kOverlayMargin - height;
     bounds->x2 = bounds->x1 + width;
     bounds->y2 = bounds->y1 + height;
     bounds->columns = columns;
@@ -100,18 +115,18 @@ static bool overlay_intersects(const OverlayBounds &bounds, int x1, int y1, int 
     return x1 < bounds.x2 && x2 > bounds.x1 && y1 < bounds.y2 && y2 > bounds.y1;
 }
 
-static void fill_rect(int x1, int y1, int x2, int y2, uint32_t color)
+static void fill_rect(const OverlayCanvas &canvas, int x1, int y1, int x2, int y2, uint32_t color)
 {
     for (int y = y1; y < y2; ++y)
-        for (int x = x1; x < x2; ++x) put_pixel((uint32_t)x, (uint32_t)y, color);
+        for (int x = x1; x < x2; ++x) put_pixel(canvas, x, y, color);
 }
 
-static void draw_char(int x, int y, char ch, uint32_t color)
+static void draw_char(const OverlayCanvas &canvas, int x, int y, char ch, uint32_t color)
 {
     const uint8_t *glyph = &_binary___font_hankaku_bin_start + (size_t)(uint8_t)ch * kOverlayCharHeight;
     for (int dy = 0; dy < kOverlayCharHeight; ++dy)
         for (int dx = 0; dx < kOverlayCharWidth; ++dx)
-            if ((glyph[dy] & (0x80U >> dx)) != 0) put_pixel((uint32_t)(x + dx), (uint32_t)(y + dy), color);
+            if ((glyph[dy] & (0x80U >> dx)) != 0) put_pixel(canvas, x + dx, y + dy, color);
 }
 
 static void clear_line(char *line, int columns)
@@ -162,7 +177,7 @@ static void append_char(char lines[kOverlayRows][kOverlayColumns], int rows, int
     if (*column == columns) advance_line(lines, rows, columns, line, column);
 }
 
-static bool redraw_snapshot(const char *log, size_t count)
+static bool redraw_snapshot(const char *log, size_t count, bool buffered)
 {
     // The secure approval surface must also outrank this direct framebuffer diagnostic overlay.
     if (!overlay_enabled() || permissions_modal_active()) return false;
@@ -183,30 +198,89 @@ static bool redraw_snapshot(const char *log, size_t count)
     // The only runtime renderer is the graphics worker, which also paints the
     // trusted permission surface; never paint over an outstanding request.
     if (permissions_modal_active()) return false;
-    fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y2, 0x00121822);
-    fill_rect(bounds.x1, bounds.y1, bounds.x2, bounds.y1 + 1, 0x0066bbd4);
-    fill_rect(bounds.x1, bounds.y2 - 1, bounds.x2, bounds.y2, 0x0066bbd4);
-    fill_rect(bounds.x1, bounds.y1, bounds.x1 + 1, bounds.y2, 0x0066bbd4);
-    fill_rect(bounds.x2 - 1, bounds.y1, bounds.x2, bounds.y2, 0x0066bbd4);
+    const OverlayCanvas canvas{*__atomic_load_n(&g_framebuffer, __ATOMIC_ACQUIRE), bounds, buffered};
+    fill_rect(canvas, bounds.x1, bounds.y1, bounds.x2, bounds.y2, 0x00121822);
+    fill_rect(canvas, bounds.x1, bounds.y1, bounds.x2, bounds.y1 + 1, 0x0066bbd4);
+    fill_rect(canvas, bounds.x1, bounds.y2 - 1, bounds.x2, bounds.y2, 0x0066bbd4);
+    fill_rect(canvas, bounds.x1, bounds.y1, bounds.x1 + 1, bounds.y2, 0x0066bbd4);
+    fill_rect(canvas, bounds.x2 - 1, bounds.y1, bounds.x2, bounds.y2, 0x0066bbd4);
 
     for (int y = 0; y < bounds.rows; ++y)
         for (int x = 0; x < bounds.columns; ++x)
-            draw_char(bounds.x1 + kOverlayPadding + x * kOverlayCharWidth,
+            draw_char(canvas, bounds.x1 + kOverlayPadding + x * kOverlayCharWidth,
                       bounds.y1 + kOverlayPadding + y * kOverlayCharHeight, lines[y][x], 0x00e8f4fa);
     return true;
+}
+
+static bool set_target(const FrameBufferConfig *target, bool buffered)
+{
+    if (!target || target->frame_buffer == nullptr) return false;
+    spin_lock(&g_overlay_lock);
+    if (g_rendering)
+    {
+        spin_unlock(&g_overlay_lock);
+        return false;
+    }
+    __atomic_store_n(&g_framebuffer, target, __ATOMIC_RELEASE);
+    g_buffered = buffered;
+    g_rendered_generation = ~(uint64_t)0;
+    ++g_generation;
+    spin_unlock(&g_overlay_lock);
+    return true;
+}
+
+static bool presented_bounds(SerialOverlayRect *bounds, bool buffered_only)
+{
+    if (!overlay_enabled() || !bounds || permissions_modal_active()) return false;
+    OverlayBounds area{};
+    if (!overlay_bounds(&area)) return false;
+    spin_lock(&g_overlay_lock);
+    const bool visible = g_visible && !g_rendering && g_rendered_generation != ~(uint64_t)0 &&
+                         (!buffered_only || g_buffered);
+    spin_unlock(&g_overlay_lock);
+    if (visible) *bounds = {area.x1, area.y1, area.x2, area.y2};
+    return visible;
 }
 }
 
 extern "C" void serial_overlay_init(const FrameBufferConfig &fbc)
 {
-    g_framebuffer = &fbc;
+    __atomic_store_n(&g_framebuffer, &fbc, __ATOMIC_RELEASE);
     spin_init(&g_overlay_lock);
     g_rendered_generation = ~(uint64_t)0;
-    g_rendering = false;
+    g_buffered = g_rendering = false;
     g_visible = true;
     __atomic_store_n(&g_toggle_pending, 0, __ATOMIC_RELAXED);
     // Boot may still have IRQs/scheduling disabled. The graphics worker paints
     // the retained log after its runtime service point becomes available.
+}
+
+extern "C" bool serial_overlay_set_target(const FrameBufferConfig *target)
+{
+    return set_target(target, false);
+}
+
+extern "C" bool serial_overlay_set_buffered_target(const FrameBufferConfig *target)
+{
+    return set_target(target, true);
+}
+
+extern "C" uint64_t serial_overlay_present_generation()
+{
+    return __atomic_load_n(&g_present_generation, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool serial_overlay_present_bounds(SerialOverlayRect *bounds)
+{
+    return presented_bounds(bounds, false);
+}
+
+extern "C" bool serial_overlay_present_frame(SerialOverlayFrame *frame)
+{
+    SerialOverlayRect bounds{};
+    if (!frame || !presented_bounds(&bounds, true)) return false;
+    *frame = {bounds, g_panel_pixels, kOverlayWidth * 4};
+    return true;
 }
 
 extern "C" void serial_overlay_redraw()
@@ -223,7 +297,8 @@ extern "C" void serial_overlay_redraw_part(int x1, int y1, int x2, int y2)
     OverlayBounds bounds{};
     if (!overlay_bounds(&bounds) || !overlay_intersects(bounds, x1, y1, x2, y2)) return;
     spin_lock(&g_overlay_lock);
-    ++g_generation;
+    // Scene writes can only erase the directly painted panel.
+    if (!g_buffered) ++g_generation;
     spin_unlock(&g_overlay_lock);
 }
 
@@ -255,12 +330,12 @@ extern "C" bool serial_overlay_service_visibility(SerialOverlayRect *restore)
         return false;
     }
     g_visible = !g_visible;
-    bool hidden = !g_visible;
+    const bool restore_direct = !g_visible && !g_buffered;
     ++g_generation;
     spin_unlock(&g_overlay_lock);
 
-    if (hidden) *restore = {bounds.x1, bounds.y1, bounds.x2, bounds.y2};
-    return hidden;
+    if (restore_direct) *restore = {bounds.x1, bounds.y1, bounds.x2, bounds.y2};
+    return restore_direct;
 }
 
 extern "C" void serial_overlay_show_now()
@@ -282,6 +357,7 @@ extern "C" void serial_overlay_show_now()
         return;
     }
     g_rendering = true;
+    const bool buffered = g_buffered;
     generation = g_generation;
     count = g_log_size;
     size_t start = (g_log_head + kOverlayLogBytes - count) % kOverlayLogBytes;
@@ -290,7 +366,8 @@ extern "C" void serial_overlay_show_now()
     if (count > first) memcpy(snapshot + first, g_log, count - first);
     spin_unlock(&g_overlay_lock);
 
-    bool painted = redraw_snapshot(snapshot, count);
+    bool painted = redraw_snapshot(snapshot, count, buffered);
+    if (painted) __atomic_add_fetch(&g_present_generation, 1ULL, __ATOMIC_RELEASE);
 
     spin_lock(&g_overlay_lock);
     if (painted) g_rendered_generation = generation;

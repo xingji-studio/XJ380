@@ -1,6 +1,7 @@
 typedef struct XJsonParser
 {
     const char *cursor;
+    unsigned depth;
 } XJsonParser;
 
 static void xapi_jsonSkipSpaces(XJsonParser *parser)
@@ -139,6 +140,19 @@ static int xapi_jsonAppendChar(char **buffer, size_t *length, size_t *capacity, 
     return XAPI_JSON_PARSE_OK;
 }
 
+static int xapi_jsonReadHexQuad(XJsonParser *parser, unsigned *value)
+{
+    *value = 0;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        int digit = xapi_jsonHexValue(*parser->cursor);
+        if (digit < 0) return XAPI_JSON_PARSE_INVALID_STRING;
+        *value = (*value << 4) | (unsigned)digit;
+        ++parser->cursor;
+    }
+    return XAPI_JSON_PARSE_OK;
+}
+
 static int xapi_jsonParseStringRaw(XJsonParser *parser, char **outString)
 {
     char  *buffer   = NULL;
@@ -195,21 +209,55 @@ static int xapi_jsonParseStringRaw(XJsonParser *parser, char **outString)
         case 't': decoded = '\t'; break;
         case 'u':
         {
-            int codepoint = 0;
-            int i         = 0;
-            for (i = 0; i < 4; i++)
+            unsigned codepoint = 0;
+            int ret = xapi_jsonReadHexQuad(parser, &codepoint);
+            if (ret == XAPI_JSON_PARSE_OK && codepoint >= 0xd800 && codepoint <= 0xdbff)
             {
-                int value = xapi_jsonHexValue(parser->cursor[i]);
-                if (value < 0)
+                // Supplementary characters are encoded as a UTF-16 surrogate pair.
+                if (parser->cursor[0] != '\\' || parser->cursor[1] != 'u') ret = XAPI_JSON_PARSE_INVALID_STRING;
+                else
                 {
-                    free(buffer);
-                    return XAPI_JSON_PARSE_INVALID_STRING;
+                    parser->cursor += 2;
+                    unsigned low = 0;
+                    ret = xapi_jsonReadHexQuad(parser, &low);
+                    if (ret == XAPI_JSON_PARSE_OK && (low < 0xdc00 || low > 0xdfff))
+                        ret = XAPI_JSON_PARSE_INVALID_STRING;
+                    if (ret == XAPI_JSON_PARSE_OK) codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + low - 0xdc00;
                 }
-                codepoint = (codepoint << 4) | value;
             }
-            parser->cursor += 4;
-            decoded = (codepoint >= 0 && codepoint <= 0x7f) ? (char)codepoint : '?';
-            break;
+            // The public JSON API exposes C strings, so embedded NUL is not representable.
+            if (!codepoint || (codepoint >= 0xdc00 && codepoint <= 0xdfff)) ret = XAPI_JSON_PARSE_INVALID_STRING;
+            if (ret != XAPI_JSON_PARSE_OK) { free(buffer); return ret; }
+            char utf8[4];
+            unsigned count;
+            if (codepoint < 0x80) { utf8[0] = (char)codepoint; count = 1; }
+            else if (codepoint < 0x800)
+            {
+                utf8[0] = (char)(0xc0 | (codepoint >> 6));
+                utf8[1] = (char)(0x80 | (codepoint & 0x3f));
+                count = 2;
+            }
+            else if (codepoint < 0x10000)
+            {
+                utf8[0] = (char)(0xe0 | (codepoint >> 12));
+                utf8[1] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+                utf8[2] = (char)(0x80 | (codepoint & 0x3f));
+                count = 3;
+            }
+            else
+            {
+                utf8[0] = (char)(0xf0 | (codepoint >> 18));
+                utf8[1] = (char)(0x80 | ((codepoint >> 12) & 0x3f));
+                utf8[2] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+                utf8[3] = (char)(0x80 | (codepoint & 0x3f));
+                count = 4;
+            }
+            for (unsigned i = 0; i < count; ++i)
+            {
+                ret = xapi_jsonAppendChar(&buffer, &length, &capacity, utf8[i]);
+                if (ret != XAPI_JSON_PARSE_OK) { free(buffer); return ret; }
+            }
+            continue;
         }
         default:
             free(buffer);
@@ -558,8 +606,16 @@ static int xapi_jsonParseValue(XJsonParser *parser, XJsonValue **outValue)
 {
     xapi_jsonSkipSpaces(parser);
 
-    if (*parser->cursor == '{') { return xapi_jsonParseObject(parser, outValue); }
-    if (*parser->cursor == '[') { return xapi_jsonParseArray(parser, outValue); }
+    if (*parser->cursor == '{' || *parser->cursor == '[')
+    {
+        // Files displayed in the shell must not exhaust the user thread's stack.
+        if (parser->depth >= 32) return XAPI_JSON_PARSE_SYNTAX_ERROR;
+        ++parser->depth;
+        int result = *parser->cursor == '{' ? xapi_jsonParseObject(parser, outValue) :
+                                             xapi_jsonParseArray(parser, outValue);
+        --parser->depth;
+        return result;
+    }
     if (*parser->cursor == '"') { return xapi_jsonParseStringValue(parser, outValue); }
     if (*parser->cursor == '-' || (*parser->cursor >= '0' && *parser->cursor <= '9'))
     {
@@ -582,6 +638,7 @@ int xapi_parseJson(const char *jsonText, XJsonDocument *outDocument)
 
     outDocument->root = NULL;
     parser.cursor     = jsonText;
+    parser.depth      = 0;
 
     xapi_jsonSkipSpaces(&parser);
     ret = xapi_jsonParseValue(&parser, &outDocument->root);

@@ -1,5 +1,13 @@
 #include "archive.h"
 #include "deflate.h"
+#include <xi18n.h>
+
+static int xa_language = 0;
+
+void xa_set_language(int language)
+{
+    xa_language = language;
+}
 
 #include <dirent.h>
 #include <errno.h>
@@ -562,7 +570,7 @@ static bool zip_push_entry(XaCreateContext *context, const XaZipEntry *entry)
 {
     if (context->zip_count >= XA_MAX_ENTRIES_INTERNAL)
     {
-        set_error(context->error, context->error_size, "ZIP 文件条目过多（最多 2048 项）");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_too_many_entries", "ZIP 文件条目过多（最多 2048 项）"));
         return false;
     }
     context->zip_entries[context->zip_count++] = *entry;
@@ -575,7 +583,7 @@ static bool zip_write_entry(XaCreateContext *context, const char *name, const ch
     XaZipEntry entry = {};
     if (!copy_text(entry.name, sizeof(entry.name), name) || !name[0] || size > XA_OFFSET_MAX)
     {
-        set_error(context->error, context->error_size, "ZIP 路径或文件大小无效");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_path_or_size_invalid", "ZIP 路径或文件大小无效"));
         return false;
     }
     entry.name_size = (uint32_t)strlen(name);
@@ -614,7 +622,7 @@ static bool zip_write_entry(XaCreateContext *context, const char *name, const ch
         int source = open(source_path, O_RDONLY);
         if (source < 0)
         {
-            set_error(context->error, context->error_size, "无法打开 ZIP 输入文件");
+            set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_input_open_failed", "无法打开 ZIP 输入文件"));
             return false;
         }
         XaFileStream input = {source, size, 0, 0, true};
@@ -625,7 +633,7 @@ static bool zip_write_entry(XaCreateContext *context, const char *name, const ch
         if (close(source) != 0) ok = false;
         if (!ok)
         {
-            set_error(context->error, context->error_size, "ZIP 流式压缩或文件读写失败");
+            set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_compress_or_io_failed", "ZIP 流式压缩或文件读写失败"));
             return false;
         }
         entry.crc = input.crc;
@@ -654,33 +662,33 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
 {
     if (depth > 32)
     {
-        set_error(context->error, context->error_size, "目录嵌套超过 32 层");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.directory_depth_exceeded", "目录嵌套超过 32 层"));
         return false;
     }
     if (strcmp(source_path, context->output) == 0) return true;
     if (++context->entry_count > XA_MAX_ENTRIES_INTERNAL)
     {
-        set_error(context->error, context->error_size, "归档条目超过 2048 项上限");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.too_many_entries", "归档条目超过 2048 项上限"));
         return false;
     }
 
     struct stat info;
     if (lstat(source_path, &info) != 0)
     {
-        set_error(context->error, context->error_size, "输入路径不存在或无法访问");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.input_inaccessible", "输入路径不存在或无法访问"));
         return false;
     }
     if (S_ISREG(info.st_mode) && info.st_ino != 0 && (uint64_t)info.st_ino == context->output_inode &&
         (uint64_t)info.st_dev == context->output_device) return true;
     if (S_ISLNK(info.st_mode))
     {
-        set_error(context->error, context->error_size, "不支持将符号链接加入归档");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.symlink_input_unsupported", "不支持将符号链接加入归档"));
         return false;
     }
     const char *name = base_name(source_path);
     if (name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
     {
-        set_error(context->error, context->error_size, "无效的输入路径");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.invalid_input_path", "无效的输入路径"));
         return false;
     }
     char archive_name[XA_PATH_MAX];
@@ -688,12 +696,12 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
     if (!join_archive_name(archive_name, sizeof(archive_name), archive_parent, name,
                            directory && context->format == XA_FORMAT_TAR))
     {
-        set_error(context->error, context->error_size, "归档路径过长");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.archive_path_too_long", "归档路径过长"));
         return false;
     }
     if (!is_safe_archive_name(archive_name) || !valid_utf8(archive_name))
     {
-        set_error(context->error, context->error_size, "输入文件名包含不安全的路径字符");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.unsafe_input_name", "输入文件名包含不安全的路径字符"));
         return false;
     }
 
@@ -717,7 +725,7 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
         DIR *dir = opendir(source_path);
         if (dir == NULL)
         {
-            set_error(context->error, context->error_size, "无法读取输入目录");
+            set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.input_directory_read_failed", "无法读取输入目录"));
             return false;
         }
         bool ok = true;
@@ -728,7 +736,7 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
             char child[XA_PATH_MAX];
             if (!join_path(child, sizeof(child), source_path, item->d_name))
             {
-                set_error(context->error, context->error_size, "输入路径过长");
+                set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.input_path_too_long", "输入路径过长"));
                 ok = false;
                 break;
             }
@@ -747,7 +755,7 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
     }
     if (!S_ISREG(info.st_mode))
     {
-        set_error(context->error, context->error_size, "只支持普通文件和目录");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.unsupported_input_type", "只支持普通文件和目录"));
         return false;
     }
 
@@ -759,14 +767,14 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
 
     if (info.st_size < 0 || (uint64_t)info.st_size > 077777777777ULL)
     {
-        set_error(context->error, context->error_size, "文件超过 ustar 的 8 GiB 上限");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.ustar_file_too_large", "文件超过 ustar 的 8 GiB 上限"));
         return false;
     }
     if (!write_tar_header(context, archive_name, (uint64_t)info.st_size, false)) return false;
     int fd = open(source_path, O_RDONLY);
     if (fd < 0)
     {
-        set_error(context->error, context->error_size, "无法打开输入文件");
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.input_open_failed", "无法打开输入文件"));
         return false;
     }
     uint8_t buffer[8192];
@@ -872,14 +880,14 @@ static bool zip_find_eocd(int fd, uint64_t file_size, uint8_t end[22], uint64_t 
 {
     if (file_size < 22)
     {
-        set_error(error, error_size, "ZIP 文件头不完整");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_header_incomplete", "ZIP 文件头不完整"));
         return false;
     }
     size_t tail_size = file_size < XA_ZIP_EOCD_SEARCH ? (size_t)file_size : XA_ZIP_EOCD_SEARCH;
     uint8_t *tail = (uint8_t *)malloc(tail_size);
     if (tail == NULL)
     {
-        set_error(error, error_size, "内存不足");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.out_of_memory", "内存不足"));
         return false;
     }
     uint64_t base = file_size - tail_size;
@@ -905,7 +913,7 @@ static bool zip_find_eocd(int fd, uint64_t file_size, uint8_t end[22], uint64_t 
         }
     }
     free(tail);
-    if (!found) set_error(error, error_size, "找不到有效的 ZIP 目录结尾");
+    if (!found) set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_end_directory_missing", "找不到有效的 ZIP 目录结尾"));
     return found;
 }
 
@@ -987,7 +995,7 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
             get_u32(end64 + 16) != 0 || get_u32(end64 + 20) != 0 ||
             get_u64(end64 + 24) != get_u64(end64 + 32))
         {
-            set_error(error, error_size, "ZIP64 目录结尾、定位器或磁盘编号无效");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip64_end_locator_or_disk_invalid", "ZIP64 目录结尾、定位器或磁盘编号无效"));
             return false;
         }
         total = get_u64(end64 + 32);
@@ -997,14 +1005,14 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
     }
     else if (needs_zip64 || get_u16(end + 8) != total)
     {
-        set_error(error, error_size, "ZIP 缺少有效 ZIP64 目录或使用了不支持的分卷格式");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip64_directory_missing_or_multidisk", "ZIP 缺少有效 ZIP64 目录或使用了不支持的分卷格式"));
         return false;
     }
     if (get_u16(end + 4) != 0 || get_u16(end + 6) != 0 ||
         total > XA_MAX_ENTRIES_INTERNAL || central_offset > central_limit ||
         central_size > central_limit - central_offset)
     {
-        set_error(error, error_size, "ZIP 目录损坏、使用分卷或条目超过 2048 项");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_invalid_or_too_many", "ZIP 目录损坏、使用分卷或条目超过 2048 项"));
         return false;
     }
     uint64_t position = central_offset, central_end = central_offset + central_size;
@@ -1014,14 +1022,14 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
         if (position > central_end || central_end - position < sizeof(header) ||
             !read_at(fd, position, header, sizeof(header)) || get_u32(header) != 0x02014b50U)
         {
-            set_error(error, error_size, "ZIP central directory 记录无效");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_record_invalid", "ZIP central directory 记录无效"));
             return false;
         }
         uint16_t name_size = get_u16(header + 28), extra_size = get_u16(header + 30);
         uint64_t record_size = sizeof(header) + (uint64_t)name_size + extra_size + get_u16(header + 32);
         if (!name_size || name_size >= XA_PATH_MAX || record_size > central_end - position)
         {
-            set_error(error, error_size, "ZIP 文件名或扩展字段长度无效");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_filename_or_extra_length_invalid", "ZIP 文件名或扩展字段长度无效"));
             return false;
         }
         XaZipEntry *entry = &entries[i];
@@ -1038,7 +1046,7 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
         if (!zip_read_extra(fd, position + sizeof(header) + name_size, extra_size, false,
                             &entry->size, &entry->compressed_size, &entry->local_offset, &disk, &zip64) || disk != 0)
         {
-            set_error(error, error_size, "ZIP64 扩展字段缺失、损坏或使用了分卷");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip64_extra_invalid", "ZIP64 扩展字段缺失、损坏或使用了分卷"));
             return false;
         }
         entry->method = get_u16(header + 10);
@@ -1052,28 +1060,28 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
         if (memchr(entry->name, '\0', name_size) != NULL || !zip_entry_name(entry, decoded_name) ||
             !is_safe_archive_name(decoded_name))
         {
-            set_error(error, error_size, "ZIP 中包含不安全或无效的文件名");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_unsafe_filename", "ZIP 中包含不安全或无效的文件名"));
             return false;
         }
         if ((entry->flags & ~(0x0800U | 0x0008U | 0x0006U)) != 0 ||
             (header[5] == 3 && unix_type && unix_type != S_IFREG && unix_type != S_IFDIR) ||
             (entry->method != 0 && entry->method != 8))
         {
-            set_error(error, error_size, "ZIP 使用不支持的加密、链接、压缩算法或标志");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_unsupported_features", "ZIP 使用不支持的加密、链接、压缩算法或标志"));
             return false;
         }
         if (entry->size > XA_OFFSET_MAX || entry->local_offset > central_offset ||
             central_offset - entry->local_offset < 30 ||
             entry->compressed_size > central_offset - entry->local_offset - 30)
         {
-            set_error(error, error_size, "ZIP 条目大小或 64 位偏移超出文件范围");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_entry_size_or_offset_out_of_bounds", "ZIP 条目大小或 64 位偏移超出文件范围"));
             return false;
         }
         position += record_size;
     }
     if (position != central_end)
     {
-        set_error(error, error_size, "ZIP 目录大小与条目不匹配");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_size_mismatch", "ZIP 目录大小与条目不匹配"));
         return false;
     }
     *count = (uint32_t)total;
@@ -1157,7 +1165,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         if (position > reader->file_size || reader->file_size - position < 512 ||
             !read_at(reader->fd, position, header, sizeof(header)))
         {
-            set_error(error, error_size, "TAR 文件被截断");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_truncated", "TAR 文件被截断"));
             return -1;
         }
         bool zero = true;
@@ -1168,14 +1176,14 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
                 reader->file_size - position < 1024 ||
                 !read_at(reader->fd, position + 512, header, sizeof(header)))
             {
-                set_error(error, error_size, "TAR 缺少结束块或扩展头后的条目");
+                set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_missing_end_or_entry", "TAR 缺少结束块或扩展头后的条目"));
                 return -1;
             }
             for (unsigned i = 0; i < 512; ++i)
             {
                 if (header[i])
                 {
-                    set_error(error, error_size, "TAR 结束块无效");
+                    set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_end_block_invalid", "TAR 结束块无效"));
                     return -1;
                 }
             }
@@ -1183,20 +1191,20 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         }
         if (++reader->headers > XA_MAX_ENTRIES_INTERNAL * 4)
         {
-            set_error(error, error_size, "TAR 扩展头过多");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_too_many_extended_headers", "TAR 扩展头过多"));
             return -1;
         }
         uint64_t checksum = 0, size = 0;
         if (!parse_octal(header + 148, 8, &checksum) || !parse_octal(header + 124, 12, &size))
         {
-            set_error(error, error_size, "TAR 文件头字段无效");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_header_field_invalid", "TAR 文件头字段无效"));
             return -1;
         }
         unsigned actual = 0;
         for (unsigned i = 0; i < 512; ++i) actual += i >= 148 && i < 156 ? ' ' : header[i];
         if (actual != checksum)
         {
-            set_error(error, error_size, "TAR 文件头校验和错误");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_header_checksum_invalid", "TAR 文件头校验和错误"));
             return -1;
         }
         uint8_t type = header[156];
@@ -1205,7 +1213,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         uint64_t available = reader->file_size - position - 512;
         if (size > available || size > ~0ULL - 511 || ((size + 511) & ~511ULL) > available)
         {
-            set_error(error, error_size, "TAR 数据块超出文件范围");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_data_out_of_bounds", "TAR 数据块超出文件范围"));
             return -1;
         }
         reader->data_offset = position + 512;
@@ -1214,7 +1222,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         {
             if (size == 0 || size > 65536)
             {
-                set_error(error, error_size, "TAR 扩展头过大或无效");
+                set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_extended_header_size_invalid", "TAR 扩展头过大或无效"));
                 return -1;
             }
             char *data = (char *)malloc((size_t)size + 1);
@@ -1238,14 +1246,14 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
             free(data);
             if (!ok)
             {
-                set_error(error, error_size, "TAR 扩展头无效、路径过长或内存不足");
+                set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_extended_header_invalid_path_or_memory", "TAR 扩展头无效、路径过长或内存不足"));
                 return -1;
             }
             continue;
         }
         if (type != 0 && type != '0' && type != '5')
         {
-            set_error(error, error_size, "TAR 包含不支持的链接、设备或稀疏文件条目");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_unsupported_entry", "TAR 包含不支持的链接、设备或稀疏文件条目"));
             return -1;
         }
         memset(entry, 0, sizeof(*entry));
@@ -1259,7 +1267,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
             size_t length = prefix_size + (prefix_size != 0) + base_size;
             if (!base_size || length >= sizeof(entry->name))
             {
-                set_error(error, error_size, "TAR 路径无效或过长");
+                set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_path_invalid", "TAR 路径无效或过长"));
                 return -1;
             }
             if (prefix_size)
@@ -1274,7 +1282,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         if (!is_safe_archive_name(entry->name) || !valid_utf8(entry->name) ||
             ++reader->entries > XA_MAX_ENTRIES_INTERNAL)
         {
-            set_error(error, error_size, "TAR 包含不安全的路径或条目超过 2048 项");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_unsafe_path_or_too_many_entries", "TAR 包含不安全的路径或条目超过 2048 项"));
             return -1;
         }
         entry->is_dir = type == '5' || entry->name[strlen(entry->name) - 1] == '/';
@@ -1282,7 +1290,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         entry->packed_size = size;
         if (entry->is_dir && size)
         {
-            set_error(error, error_size, "TAR 目录包含无效的数据块");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_directory_data_invalid", "TAR 目录包含无效的数据块"));
             return -1;
         }
         return 1;
@@ -1301,7 +1309,7 @@ static int xa_list_tar_fd(int fd, uint64_t file_size, XaEntry *entries, size_t c
     {
         if (*count >= capacity)
         {
-            set_error(error, error_size, "TAR 条目超过列表容量");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_list_capacity_exceeded", "TAR 条目超过列表容量"));
             return -1;
         }
         entries[(*count)++] = entry;
@@ -1315,14 +1323,14 @@ static int xa_list_zip_fd(int fd, uint64_t file_size, XaEntry *entries, size_t c
     XaZipEntry *zip_entries = (XaZipEntry *)calloc(XA_MAX_ENTRIES_INTERNAL, sizeof(XaZipEntry));
     if (zip_entries == NULL)
     {
-        set_error(error, error_size, "内存不足");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.out_of_memory", "内存不足"));
         return -1;
     }
     uint32_t total = 0;
     bool ok = zip_read_entries(fd, file_size, zip_entries, &total, error, error_size);
     if (ok && total > capacity)
     {
-        set_error(error, error_size, "ZIP 文件条目超过界面显示上限");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_display_limit_exceeded", "ZIP 文件条目超过界面显示上限"));
         ok = false;
     }
     if (ok)
@@ -1365,20 +1373,20 @@ int xa_list_archive(const char *path, XaEntry *entries, size_t capacity, size_t 
     struct stat source;
     if (stat(path, &source) != 0 || !S_ISREG(source.st_mode))
     {
-        set_error(error, error_size, "归档路径不是可读取的普通文件");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_not_readable_file", "归档路径不是可读取的普通文件"));
         return -1;
     }
     int fd = open(path, O_RDONLY);
     if (fd < 0)
     {
-        set_error(error, error_size, "无法打开归档文件");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_open_failed", "无法打开归档文件"));
         return -1;
     }
     struct stat info;
     if (fstat(fd, &info) != 0 || info.st_size < 0)
     {
         close(fd);
-        set_error(error, error_size, "无法读取归档文件信息");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_stat_failed", "无法读取归档文件信息"));
         return -1;
     }
     int format = detect_zip_fd(fd, (uint64_t)info.st_size);
@@ -1400,13 +1408,13 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
     if (error != NULL && error_size != 0) error[0] = '\0';
     if (output == NULL || paths == NULL || path_count == 0 || (format != XA_FORMAT_ZIP && format != XA_FORMAT_TAR))
     {
-        set_error(error, error_size, "创建参数无效");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.invalid_create_arguments", "创建参数无效"));
         return -1;
     }
     char output_path[XA_PATH_MAX];
     if (path_count > XA_MAX_ENTRIES_INTERNAL || !absolute_path(output_path, sizeof(output_path), output))
     {
-        set_error(error, error_size, "输出路径无效或输入条目过多");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.invalid_output_or_too_many_inputs", "输出路径无效或输入条目过多"));
         return -1;
     }
     // Refuse an existing output before opening it. In particular, selecting the
@@ -1416,13 +1424,13 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
     struct stat existing;
     if (lstat(output_path, &existing) == 0)
     {
-        set_error(error, error_size, "输出归档已存在，请使用其他文件名");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.output_exists", "输出归档已存在，请使用其他文件名"));
         return -1;
     }
     int fd = open(output_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
     if (fd < 0)
     {
-        set_error(error, error_size, "无法创建输出归档（文件已存在或目录不可写）");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.output_create_failed", "无法创建输出归档（文件已存在或目录不可写）"));
         return -1;
     }
     XaCreateContext context = {};
@@ -1440,7 +1448,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
     {
         close(fd);
         unlink(output);
-        set_error(error, error_size, "输出路径过长");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.output_path_too_long", "输出路径过长"));
         return -1;
     }
     if (format == XA_FORMAT_ZIP)
@@ -1450,7 +1458,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
         {
             close(fd);
             unlink(output);
-            set_error(error, error_size, "内存不足");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.out_of_memory", "内存不足"));
             return -1;
         }
     }
@@ -1461,7 +1469,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
         char source[XA_PATH_MAX];
         if (!absolute_path(source, sizeof(source), paths[i]) || strcmp(source, output_path) == 0)
         {
-            set_error(error, error_size, "输入路径无效或与输出归档相同");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.input_invalid_or_is_output", "输入路径无效或与输出归档相同"));
             ok = false;
             break;
         }
@@ -1471,7 +1479,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
             if (!absolute_path(previous, sizeof(previous), paths[prior]) ||
                 strcmp(base_name(previous), base_name(source)) == 0)
             {
-                set_error(error, error_size, "多个输入具有相同的顶层文件名");
+                set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.duplicate_top_level_name", "多个输入具有相同的顶层文件名"));
                 ok = false;
             }
         }
@@ -1491,7 +1499,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
     if (!ok)
     {
         unlink(output);
-        if (error != NULL && error_size != 0 && error[0] == '\0') set_error(error, error_size, "写入归档失败");
+        if (error != NULL && error_size != 0 && error[0] == '\0') set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_write_failed", "写入归档失败"));
         return -1;
     }
     return 0;
@@ -1523,7 +1531,7 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
     char output_path[XA_PATH_MAX], entry_name[XA_PATH_MAX];
     if (!zip_entry_name(entry, entry_name))
     {
-        set_error(error, error_size, "ZIP 文件名过长");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_filename_too_long", "ZIP 文件名过长"));
         return false;
     }
     size_t name_size = strlen(entry_name);
@@ -1531,12 +1539,12 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
     if (!is_safe_archive_name(entry_name) ||
         (destination && !make_output_path(output_path, sizeof(output_path), destination, entry_name)))
     {
-        set_error(error, error_size, "ZIP 中包含不安全或过长的路径");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_unsafe_or_long_path", "ZIP 中包含不安全或过长的路径"));
         return false;
     }
     if (entry->is_dir && entry->size)
     {
-        set_error(error, error_size, "ZIP 目录包含无效的数据块");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_data_invalid", "ZIP 目录包含无效的数据块"));
         return false;
     }
     uint8_t local[30];
@@ -1545,7 +1553,7 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
         !read_at(fd, entry->local_offset, local, sizeof(local)) || get_u32(local) != 0x04034b50U ||
         get_u16(local + 8) != entry->method || get_u16(local + 6) != entry->flags)
     {
-        set_error(error, error_size, "ZIP 本地文件头无效");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_local_header_invalid", "ZIP 本地文件头无效"));
         return false;
     }
     uint16_t local_name_size = get_u16(local + 26), extra_size = get_u16(local + 28);
@@ -1555,7 +1563,7 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
         (uint64_t)local_name_size + extra_size > limit - data_offset ||
         !read_at(fd, data_offset, local_name, local_name_size) || memcmp(local_name, entry->name, local_name_size) != 0)
     {
-        set_error(error, error_size, "ZIP 本地文件名或长度与目录不匹配");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_local_filename_mismatch", "ZIP 本地文件名或长度与目录不匹配"));
         return false;
     }
     uint64_t local_size = get_u32(local + 22), local_packed = get_u32(local + 18), ignored_offset = 0;
@@ -1566,13 +1574,13 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
         (!(entry->flags & 8U) && (get_u32(local + 14) != entry->crc ||
                                  local_size != entry->size || local_packed != entry->compressed_size)))
     {
-        set_error(error, error_size, "ZIP 本地大小、CRC 或 ZIP64 扩展字段与目录不匹配");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_local_metadata_mismatch", "ZIP 本地大小、CRC 或 ZIP64 扩展字段与目录不匹配"));
         return false;
     }
     data_offset += local_name_size + extra_size;
     if (entry->compressed_size > limit - data_offset || lseek(fd, (off_t)data_offset, SEEK_SET) < 0)
     {
-        set_error(error, error_size, "ZIP 压缩数据超出文件范围");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_data_out_of_bounds", "ZIP 压缩数据超出文件范围"));
         return false;
     }
     int out_fd = -1;
@@ -1581,11 +1589,11 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
         struct stat existing;
         if (!ensure_parent_directory(output_path) || lstat(output_path, &existing) == 0)
         {
-            set_error(error, error_size, "解压文件已存在或目标目录不可用");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extracted_file_exists_or_directory_unavailable", "解压文件已存在或目标目录不可用"));
             return false;
         }
         out_fd = open(output_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
-        if (out_fd < 0) { set_error(error, error_size, "无法创建解压文件"); return false; }
+        if (out_fd < 0) { set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extracted_file_create_failed", "无法创建解压文件")); return false; }
     }
     XaFileStream input = {fd, entry->compressed_size, 0, 0, false};
     XaFileStream output = {out_fd, entry->size, 0, 0, true};
@@ -1611,12 +1619,12 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
     if (!ok)
     {
         if (out_fd >= 0) unlink(output_path);
-        set_error(error, error_size, "ZIP 流式解压、长度、描述符或 CRC 校验失败");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_decompress_or_integrity_failed", "ZIP 流式解压、长度、描述符或 CRC 校验失败"));
         return false;
     }
     if (entry->is_dir && destination && !ensure_directory(output_path))
     {
-        set_error(error, error_size, "无法创建解压目录或路径包含符号链接");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_directory_failed_or_symlink", "无法创建解压目录或路径包含符号链接"));
         return false;
     }
     return true;
@@ -1637,30 +1645,30 @@ static bool extract_tar_fd(int fd, uint64_t archive_size, const char *destinatio
         char output[XA_PATH_MAX];
         if (!make_output_path(output, sizeof(output), destination, entry.name))
         {
-            set_error(error, error_size, "TAR 解压路径过长或无效");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_extract_path_invalid", "TAR 解压路径过长或无效"));
             return false;
         }
         if (entry.is_dir)
         {
             if (ensure_directory(output)) continue;
-            set_error(error, error_size, "无法创建 TAR 目录或路径包含符号链接");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_directory_create_failed_or_symlink", "无法创建 TAR 目录或路径包含符号链接"));
             return false;
         }
         if (!ensure_parent_directory(output))
         {
-            set_error(error, error_size, "无法创建解压目录或路径包含符号链接");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_directory_failed_or_symlink", "无法创建解压目录或路径包含符号链接"));
             return false;
         }
         struct stat existing;
         if (lstat(output, &existing) == 0)
         {
-            set_error(error, error_size, "解压目标文件已存在，请选择其他目录");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_target_exists", "解压目标文件已存在，请选择其他目录"));
             return false;
         }
         int out_fd = open(output, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
         if (out_fd < 0)
         {
-            set_error(error, error_size, "无法创建解压文件（文件已存在或目录不可写）");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extracted_file_exists_or_unwritable", "无法创建解压文件（文件已存在或目录不可写）"));
             return false;
         }
         uint8_t buffer[8192];
@@ -1676,7 +1684,7 @@ static bool extract_tar_fd(int fd, uint64_t archive_size, const char *destinatio
         if (!ok)
         {
             unlink(output);
-            set_error(error, error_size, "读取 TAR 数据或写入文件失败");
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_read_or_write_failed", "读取 TAR 数据或写入文件失败"));
             return false;
         }
     }
@@ -1688,26 +1696,26 @@ static int process_archive(const char *archive, const char *destination, char *e
     if (error != NULL && error_size != 0) error[0] = '\0';
     if (archive == NULL || (destination != NULL && destination[0] == '\0'))
     {
-        set_error(error, error_size, "解压参数无效");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.invalid_extract_arguments", "解压参数无效"));
         return -1;
     }
     struct stat source;
     if (stat(archive, &source) != 0 || !S_ISREG(source.st_mode))
     {
-        set_error(error, error_size, "归档路径不是可读取的普通文件");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_not_readable_file", "归档路径不是可读取的普通文件"));
         return -1;
     }
     int fd = open(archive, O_RDONLY);
     if (fd < 0)
     {
-        set_error(error, error_size, "无法打开归档文件");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_open_failed", "无法打开归档文件"));
         return -1;
     }
     struct stat info;
     if (fstat(fd, &info) != 0 || info.st_size < 0 || (destination != NULL && !ensure_directory(destination)))
     {
         close(fd);
-        set_error(error, error_size, "无法读取归档信息或创建目标目录");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_info_or_destination_failed", "无法读取归档信息或创建目标目录"));
         return -1;
     }
     int format = detect_zip_fd(fd, (uint64_t)info.st_size);
@@ -1727,7 +1735,7 @@ static int process_archive(const char *archive, const char *destination, char *e
              extract_tar_fd(fd, (uint64_t)info.st_size, destination, error, error_size);
     }
     close(fd);
-    if (!ok && error != NULL && error_size != 0 && error[0] == '\0') set_error(error, error_size, "解压失败");
+    if (!ok && error != NULL && error_size != 0 && error[0] == '\0') set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_failed", "解压失败"));
     return ok ? 0 : -1;
 }
 
@@ -1735,7 +1743,7 @@ int xa_extract_archive(const char *archive, const char *destination, char *error
 {
     if (destination == NULL)
     {
-        set_error(error, error_size, "请指定解压目录");
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_directory_required", "请指定解压目录"));
         return -1;
     }
     return process_archive(archive, destination, error, error_size);

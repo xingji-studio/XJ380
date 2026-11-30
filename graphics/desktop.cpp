@@ -32,9 +32,12 @@
 #include <sb16.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
+#include <task/kernel_worker.h>
 #include <task/pcb.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
+#include <user/i18n.h>
+#include <user/ui_language.h>
 
 void init_dock(SHEET_INFO *sht, SHEET *csheet)
 {
@@ -66,11 +69,13 @@ void init_shortcut_dock(SHEET_INFO *sht, SHEET *csheet)
 
     draw_studio_logo(sht, csheet, x1 + 8, 4);
 
-    text_draw_in_rect(csheet, "文件", BLACK, x1 + 32, 0, 30, 24, 10, false, true);
-    text_draw_in_rect(csheet, "设置", BLACK, x1 + 32 + 25 + 8, 0, 30, 24, 10, false, true);
-    text_draw_in_rect(csheet, "终端", BLACK, x1 + 32 + 25 + 8 + 25 + 9, 0, 30, 24, 10, false, true);
-    text_draw_in_rect(csheet, "进程", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9, 0, 30, 24, 10, false, true);
-    text_draw_in_rect(csheet, "关于", BLACK, x1 + 32 + 25 + 8 + 25 + 9 + 25 + 9 + 25 + 8, 0, 30, 24, 10, false, true);
+    int language = ui_language_snapshot();
+    const char *keys[] = {"system_ui.files", "system_ui.settings", "system_ui.terminal", "system_ui.processes",
+                          "system_ui.about"};
+    const int offsets[] = {32, 65, 99, 133, 166};
+    for (unsigned i = 0; i < 5; ++i)
+        text_draw_in_rect(csheet, xj380_translate(language, keys[i], NULL), BLACK,
+                          x1 + offsets[i], 0, 30, 24, 10, false, true);
     // PrintString(sht, ct_sheet, x1 + 32, 4, "Files", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8, 4, "Settings", BLACK);
     // PrintString(sht, ct_sheet, x1 + 32 + 40 + 8 + 64 + 8, 4, "Terminal", BLACK);
@@ -419,8 +424,9 @@ static void task_dock_icon_worker(void *)
 void task_dock_service_init()
 {
     if (icon_worker_started) return;
-    int64_t result = (int64_t)create_kernel_thread((void *)task_dock_icon_worker, NULL,
-                                                   (char *)"dock-icons", NULL);
+    // Dock startup runs in the graphics worker. Prepared publication keeps
+    // allocation outside IRQ/preemption scopes and preserves the caller state.
+    int64_t result = (int64_t)create_kernel_worker((void *)task_dock_icon_worker, NULL, "dock-icons");
     icon_worker_started = result >= 0;
 }
 
@@ -744,9 +750,10 @@ void draw_logo_menu()
     if (have_full_screen_app) return;
     int x1 = sht_img->scrx * 0.1875;
     draw_rect(sht_img, dock_ct_sheet, x1, 28, x1 + 99, 93, DOCK_COL);
-    text_draw_in_rect(dock_ct_sheet, "重启", {0, 0, 0, 255}, x1 + 8, 28, 84, 22, 10);
-    text_draw_in_rect(dock_ct_sheet, "关机", {0, 0, 0, 255}, x1 + 8, 50, 84, 22, 10);
-    text_draw_in_rect(dock_ct_sheet, "刷新", {0, 0, 0, 255}, x1 + 8, 72, 84, 22, 10);
+    int language = ui_language_snapshot();
+    text_draw_in_rect(dock_ct_sheet, xj380_translate(language, "system_ui.reboot", NULL), {0, 0, 0, 255}, x1 + 8, 28, 84, 22, 10);
+    text_draw_in_rect(dock_ct_sheet, xj380_translate(language, "system_ui.shutdown", NULL), {0, 0, 0, 255}, x1 + 8, 50, 84, 22, 10);
+    text_draw_in_rect(dock_ct_sheet, xj380_translate(language, "system_ui.refresh", NULL), {0, 0, 0, 255}, x1 + 8, 72, 84, 22, 10);
     refresh_part_sheet(sht_img, x1, 28, x1 + 100, 94);
     logo_menu_just_born = true;
     logo_menu_is_open = true;

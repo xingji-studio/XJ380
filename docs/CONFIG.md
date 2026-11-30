@@ -1,5 +1,9 @@
 # /config：XJ380 系统配置目录
 
+原生环境变量按产品指定路径存放于 `/system/system.env` 和
+`/users/<用户名>/user.env`，账户变量优先。此专用路径不改变其他新增全局配置的
+`/config` 约定。格式、应用传参、PATH 查找及 Linux 同步见 [ENVIRONMENT.md](ENVIRONMENT.md)。
+
 ## 定位与用途
 
 `/config` 是 XJ380 根文件系统中规定的系统级配置目录，承担类似 Linux `/etc`
@@ -39,6 +43,12 @@
 旧账户兼容及恢复说明见项目 `docs/ACCOUNT_SECURITY.md`，不能单独恢复旧账户主文件。
 
 ## 文件组织约定
+
+原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`。
+文件缺失或内容为 `auto` 时，对单个已支持的主显卡尝试原生 2D 加速；
+内容为 `cpu` 时保留 GOP 和 CPU 渲染。允许行尾换行；空文件、过长或未知值
+采用 CPU 模式。改动在下次启动生效，目录和文件可由管理员按需创建，镜像不预置
+机器相关选择。当前自动选择范围及验证限制见 `docs/GRAPHICS_GPU.md`。
 
 每个组件应使用独立子目录，采用含义明确的英文名称，避免不同组件覆盖彼此的文件。
 原生网络组件使用 `/config/network/` 保存可校验、可回退的双槽启动配置；

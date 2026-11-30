@@ -1,11 +1,13 @@
 """Verify real GPT images, filesystem contents, and failure preservation."""
 import importlib.util
+import io
 import os
 from pathlib import Path
 import shutil
 import shlex
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -23,6 +25,8 @@ def load(name, path):
 
 
 images = load("disk_image", ROOT / "OpenXJ380/tools/make_disk_image.py")
+with mock.patch.dict(sys.modules, {"make_disk_image": images}):
+    verifier = load("verify_disk_image", ROOT / "OpenXJ380/tools/verify_disk_image.py")
 
 
 def gpt_partitions(image):
@@ -116,8 +120,8 @@ class DiskImageTests(unittest.TestCase):
                        check=True, capture_output=True)
         return destination.read_bytes()
 
-    def test_ext4_root_and_minimal_fat32_esp(self):
-        images.build_image(self.root, self.image, filesystem="ext4", size_mib=128)
+    def test_default_ext4_root_and_minimal_fat32_esp(self):
+        images.build_image(self.root, self.image, size_mib=128)
         self.assertEqual(self.image.stat().st_size, 128 * images.MIB)
         partitions = gpt_partitions(self.image)
         self.assertEqual(len(partitions), 2)
@@ -155,8 +159,53 @@ class DiskImageTests(unittest.TestCase):
                                   "::/config/README.md", str(self.work / "must-not-exist")], capture_output=True)
         self.assertNotEqual(missing.returncode, 0)
 
-    def test_default_fat32_contains_the_complete_staged_root(self):
+    def test_large_automatic_root_preserves_complete_ext4_geometry(self):
+        # The formatter trims a one-MiB tail at 769 MiB. Exercise its actual
+        # superblock geometry without writing a large payload into the image.
+        usage = images.StagedUsage()
+        usage.content_bytes = (769 * images.MIB * 5) // 6
+        usage.inodes = 1
+        usage.allocations = [usage.content_bytes]
+        partition = self.work / "jdk-sized-root.img"
+        identity = uuid.uuid4()
+        capacity, _ = images.prepare_partition(partition, usage, filesystem="ext4", size_mib=None,
+                                               filesystem_uuid=identity, sudo=[])
+        self.assertEqual(capacity % 128, 0)
+        images.verify_ext4(partition, identity, images.journal_size_mib(capacity))
+
+    def test_verifier_rejects_stale_binding_after_both_kernel_copies_change(self):
+        for name in verifier.ROOT_FILES:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(b"required system fixture")
         images.build_image(self.root, self.image, size_mib=128)
+        verifier.verify_image(self.image)
+        partitions = verifier.read_partitions(self.image)
+        root = self.work / "updated-root.img"
+        verifier.extract_partition(self.image, partitions["root"], root)
+        kernel = self.work / "updated-kernel"
+        kernel.write_bytes(self.content["system/kernel.krl"] + b" updated")
+        subprocess.run(["debugfs", "-w", "-R", "rm /system/kernel.krl", str(root)], check=True, capture_output=True)
+        subprocess.run(["debugfs", "-w", "-R", f"write {kernel} /system/kernel.krl", str(root)],
+                       check=True, capture_output=True)
+        with self.image.open("r+b") as target, root.open("rb") as source:
+            target.seek(partitions["root"][0] * 512)
+            shutil.copyfileobj(source, target)
+        volume = f"{self.image}@@{partitions['esp'][0] * 512}"
+        subprocess.run(["mcopy", "-o", "-i", volume, str(kernel), "::/system/kernel.krl"], check=True)
+        with self.assertRaisesRegex(ValueError, "kernel does not match root binding"):
+            verifier.verify_image(self.image)
+        descriptor = self.work / "updated-binding"
+        fields = images.parse_root_binding(self.fat_file(self.image, partitions["esp"][0], images.ROOT_BINDING_PATH))
+        size, checksum = images.file_fingerprint(kernel)
+        descriptor.write_bytes(images.root_binding(fields["disk_guid"], fields["root_guid"], fields["esp_guid"],
+                                                  fields["filesystem_uuid"], size, checksum))
+        subprocess.run(["mcopy", "-o", "-i", volume, str(descriptor), "::/" + images.ROOT_BINDING_PATH], check=True)
+        verifier.verify_image(self.image)
+
+    def test_explicit_fat32_contains_the_complete_staged_root(self):
+        images.build_image(self.root, self.image, filesystem="fat32", size_mib=128)
         partitions = gpt_partitions(self.image)
         self.assertEqual(len(partitions), 1)
         self.assertEqual(partitions[0][0], "c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
@@ -165,10 +214,28 @@ class DiskImageTests(unittest.TestCase):
         self.assertEqual(self.image.stat().st_size, 128 * images.MIB)
 
     def test_explicit_fat_size_keeps_the_backup_gpt_intact(self):
-        images.build_image(self.root, self.image, size_mib=128, fat_mib=64)
+        images.build_image(self.root, self.image, filesystem="fat32", size_mib=128, fat_mib=64)
         partition = gpt_partitions(self.image)[0]
         self.assertEqual((partition[2] - partition[1] + 1) * 512, 64 * images.MIB)
         self.assertEqual(self.image.stat().st_size, 128 * images.MIB)
+
+    def test_formatter_cli_defaults_to_ext4_and_accepts_uppercase_filesystems(self):
+        for filesystem in (None, "FAT32", "EXT4"):
+            with self.subTest(filesystem=filesystem):
+                command = [sys.executable, str(ROOT / "OpenXJ380/tools/make_disk_image.py"),
+                           "--root", str(self.root), "--image", str(self.image), "--size-mib", "128"]
+                if filesystem is not None:
+                    command += ["--fs", filesystem]
+                subprocess.run(command, check=True, capture_output=True)
+                partitions = gpt_partitions(self.image)
+                self.assertEqual(len(partitions), 1 if filesystem == "FAT32" else 2)
+                self.assertEqual(partitions[-1][0], "c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+                self.assertEqual(self.fat_file(self.image, partitions[-1][1], "system/kernel.krl"),
+                                 self.content["system/kernel.krl"])
+                if filesystem != "FAT32":
+                    self.assertEqual(partitions[0][0], "0fc63daf-8483-4772-8e79-3d69d8477de4")
+                    descriptor = self.fat_file(self.image, partitions[-1][1], images.ROOT_BINDING_PATH)
+                    self.assertEqual(images.parse_root_binding(descriptor)["filesystem"], "ext4")
 
     def test_explicit_partition_sizes_are_kept_with_automatic_total_capacity(self):
         for filesystem, options, expected_size, expected_partition in (
@@ -281,7 +348,7 @@ class DiskImageTests(unittest.TestCase):
     def test_insufficient_explicit_partitions_preserve_previous_image(self):
         images.create_file(self.root / "apps/private/large.dat", 80 * images.MIB)
         self.image.write_bytes(b"previous working image")
-        for options in ({"filesystem": "fat32", "size_mib": 66}, {"fat_mib": 64},
+        for options in ({"filesystem": "fat32", "size_mib": 66}, {"filesystem": "fat32", "fat_mib": 64},
                         {"filesystem": "ext4", "size_mib": 98}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "too small"):
                 images.build_image(self.root, self.image, **options)
@@ -307,7 +374,7 @@ class DiskImageTests(unittest.TestCase):
         self.image.write_bytes(b"previous working image")
         for options in ({"filesystem": "ext4", "size_mib": 64},
                         {"filesystem": "ext4", "size_mib": 128, "esp_mib": 32},
-                        {"size_mib": 128, "fat_mib": 128},
+                        {"filesystem": "fat32", "size_mib": 128, "fat_mib": 128},
                         {"filesystem": "unknown"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 images.build_image(self.root, self.image, **options)
@@ -319,16 +386,18 @@ class DiskImageTests(unittest.TestCase):
 
 
 class ImageBuildOptionTests(unittest.TestCase):
-    def test_both_wrappers_leave_unset_capacities_to_the_formatter(self):
+    def test_both_wrappers_default_to_ext4_and_leave_capacities_to_the_formatter(self):
         for prefix in (ROOT, ROOT / "OpenXJ380"):
             build = load("automatic_staging_" + prefix.name, prefix / "tools/ninja_build.py")
             for complete in (False, True):
                 with self.subTest(prefix=prefix, complete=complete), \
                      mock.patch.dict(os.environ, {}, clear=True), \
-                     mock.patch.object(build, "stage_full_system"), mock.patch.object(build, "reset_dir"), \
+                     mock.patch.object(build, "stage_full_system") as staging, mock.patch.object(build, "reset_dir"), \
                      mock.patch.object(build, "run") as execute:
                     build.vdisk(complete=complete)
                     command = execute.call_args.args[0]
+                    self.assertEqual(command[command.index("--fs") + 1], "ext4")
+                    self.assertEqual(staging.call_args.kwargs["filesystem"], "ext4")
                     self.assertNotIn("--size-mib", command)
                     self.assertNotIn("--esp-mib", command)
 
@@ -339,21 +408,22 @@ class ImageBuildOptionTests(unittest.TestCase):
                 image = Path(directory) / "output.img"
                 explicit_image = Path(directory) / "selected output.img"
                 stage = Path(directory) / "stage"
-                for filesystem in ("fat32", "ext4"):
+                for selected in ("fat32", "FAT32", "Fat32", "ext4", "EXT4"):
+                    filesystem = selected.lower()
                     # Exercise environment selection and explicit override of
                     # the opposite value, including an explicit output path.
                     for explicit in (False, True):
-                        environment_fs = ("ext4" if filesystem == "fat32" else "fat32") if explicit else filesystem
+                        environment_fs = ("ext4" if filesystem == "fat32" else "fat32") if explicit else selected
                         environment = {"VDISK_FS": environment_fs, "VDISK_IMAGE": str(image),
                                        "VDISK_ROOT": str(stage), "VDISK_SIZE_MIB": "512", "VDISK_ESP_MIB": "96",
                                        "VDISK_FAT_MIB": "384", "VDISK_SUDO": ""}
                         for complete in (False, True):
-                            with self.subTest(prefix=prefix, filesystem=filesystem, explicit=explicit, complete=complete), \
+                            with self.subTest(prefix=prefix, selected=selected, explicit=explicit, complete=complete), \
                                  mock.patch.dict(os.environ, environment), \
                                  mock.patch.object(build, "stage_full_system") as staging, \
                                  mock.patch.object(build, "reset_dir") as reset, \
                                  mock.patch.object(build, "run") as execute:
-                                options = {"filesystem": filesystem, "image_path": explicit_image} if explicit else {}
+                                options = {"filesystem": selected, "image_path": explicit_image} if explicit else {}
                                 build.vdisk(complete=complete, **options)
                                 staging.assert_called_once_with(stage, include_linux_compat=complete,
                                                                 filesystem=filesystem)
@@ -377,6 +447,51 @@ class ImageBuildOptionTests(unittest.TestCase):
                                 else:
                                     self.assertNotIn("--fat-mib", command)
 
+    def test_wrapper_cli_filesystem_overrides_environment_case_insensitively(self):
+        for prefix in (ROOT, ROOT / "OpenXJ380"):
+            build = load("cli_staging_" + prefix.name, prefix / "tools/ninja_build.py")
+            for filesystem in ("FAT32", "EXT4"):
+                for command in ("vdisk", "complete"):
+                    with self.subTest(prefix=prefix, filesystem=filesystem, command=command), \
+                         mock.patch.dict(os.environ, {"VDISK_FS": "unsupported"}), \
+                         mock.patch.object(sys, "argv", ["ninja_build.py", command, "--fs", filesystem]), \
+                         mock.patch.object(build, "stage_full_system") as staging, \
+                         mock.patch.object(build, "reset_dir"), mock.patch.object(build, "run") as execute:
+                        build.main()
+                        arguments = execute.call_args.args[0]
+                        self.assertEqual(arguments[arguments.index("--fs") + 1], filesystem.lower())
+                        self.assertEqual(staging.call_args.kwargs,
+                                         {"include_linux_compat": command == "complete", "filesystem": filesystem.lower()})
+
+    def test_tool_check_requires_ext4_tools_only_for_ext4_images(self):
+        ext4_tools = {"mke2fs", "e2fsck", "debugfs"}
+        with tempfile.TemporaryDirectory() as directory:
+            libdir = Path(directory)
+            for name in ("libcore-fixture.rlib", "libcompiler_builtins-fixture.rlib"):
+                (libdir / name).touch()
+            for prefix in (ROOT, ROOT / "OpenXJ380"):
+                build = load("tool_check_" + prefix.name, prefix / "tools/ninja_build.py")
+                for filesystem in (None, "ext4", "EXT4", "fat32", "FAT32"):
+                    environment = {} if filesystem is None else {"VDISK_FS": filesystem}
+                    with self.subTest(prefix=prefix, filesystem=filesystem), \
+                         mock.patch.dict(os.environ, environment, clear=True), \
+                         mock.patch.object(build, "find_tool", side_effect=lambda aliases:
+                                           None if aliases[0] in ext4_tools else sys.executable), \
+                         mock.patch.object(build, "capture", return_value=str(libdir)), \
+                         mock.patch.object(build, "find_browser_builtins", return_value=("fixture.a", "fixture"),
+                                           create=True), mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+                        if filesystem is None or filesystem.lower() == "ext4":
+                            with self.assertRaises(SystemExit) as error:
+                                build.check_tools()
+                            self.assertEqual(error.exception.code, 1)
+                            for tool in ext4_tools:
+                                self.assertIn("[缺失] " + tool, output.getvalue())
+                        else:
+                            build.check_tools()
+                            self.assertNotIn("[缺失]", output.getvalue())
+                            for tool in ext4_tools:
+                                self.assertNotIn(tool, output.getvalue())
+
     def test_unknown_filesystem_fails_before_touching_staging_or_output(self):
         for prefix in (ROOT, ROOT / "OpenXJ380"):
             build = load("unknown_filesystem_" + prefix.name, prefix / "tools/ninja_build.py")
@@ -388,15 +503,16 @@ class ImageBuildOptionTests(unittest.TestCase):
                 sentinel = stage / "keep.txt"
                 sentinel.write_bytes(b"previous staging data")
                 for complete in (False, True):
-                    for explicit in (False, True):
-                        environment = {"VDISK_FS": "fat32" if explicit else "unsupported",
+                    for explicit, invalid in ((False, "unsupported"), (True, "unsupported"),
+                                              (False, ""), (True, "")):
+                        environment = {"VDISK_FS": "fat32" if explicit else invalid,
                                        "VDISK_IMAGE": str(image), "VDISK_ROOT": str(stage)}
-                        with self.subTest(prefix=prefix, complete=complete, explicit=explicit), \
+                        with self.subTest(prefix=prefix, complete=complete, explicit=explicit, invalid=invalid), \
                              mock.patch.dict(os.environ, environment), \
                              mock.patch.object(build, "stage_full_system") as staging, \
                              mock.patch.object(build, "reset_dir") as reset, \
                              mock.patch.object(build, "run") as execute:
-                            options = {"filesystem": "unsupported"} if explicit else {}
+                            options = {"filesystem": invalid} if explicit else {}
                             with self.assertRaisesRegex(SystemExit, "VDISK_FS must be fat32 or ext4"):
                                 build.vdisk(complete=complete, **options)
                             staging.assert_not_called()
@@ -411,7 +527,7 @@ class ImageBuildOptionTests(unittest.TestCase):
             build = load("qemu_staging_" + prefix.name, prefix / "tools/ninja_build.py")
             for usb in ("0", "1"):
                 with mock.patch.dict(os.environ, {"VDISK_IMAGE": "out/OS,ext4 image.img", "SUDO": "0",
-                                                  "USB_BOOT": usb}), \
+                                                  "USB_BOOT": usb, "AUDIO_BACKEND": "none"}), \
                      mock.patch.object(build, "ovmf_firmware", return_value=Path("/tmp/OVMF.fd"), create=True):
                     command = shlex.split(build.qemu_cmd())
                 drive = command[command.index("-drive") + 1]

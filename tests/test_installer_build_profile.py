@@ -43,7 +43,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
     def test_system_profile_passes_staging_before_actual_package_encoder(self):
         for base in self.bases:
             build = load_build(base)
-            for profile in (None, "fat32", "ext4"):
+            for profile in (None, "ext4"):
                 with self.subTest(base=base.name, profile=profile), \
                      tempfile.TemporaryDirectory(prefix="xj380-installer-profile-") as temporary:
                     work = Path(temporary)
@@ -68,8 +68,6 @@ class InstallerBuildProfileTests(unittest.TestCase):
                             attribute_supported.append(True)
                         except OSError:
                             attribute_supported.append(False)
-                        if filesystem == "fat32":
-                            build.fix_links(destination)
 
                     execute = build.run
 
@@ -91,7 +89,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
                         os.environ.pop("INSTALLER_FS", None)
                         build.installer_system_stage(filesystem=profile)
                     prepare.assert_called_once_with()
-                    expected = profile or "fat32"
+                    expected = profile or "ext4"
                     self.assertEqual(calls[0], ("stage", expected))
                     arguments = [str(root), str(output)]
                     if expected == "ext4":
@@ -108,20 +106,16 @@ class InstallerBuildProfileTests(unittest.TestCase):
                             self.assertEqual(records[b"/file"][1], 1)
                             self.assertIn(b"user.installer-profile", records[b"/file"][9])
                             self.assertIn(b"opaque\0\xff", records[b"/file"][9])
-                    else:
-                        self.assertEqual(output.read_bytes()[:8], b"XJPAK10\0")
-                        self.assertFalse((root / "symlink").is_symlink())
-                        self.assertFalse((root / "dangling").exists() or (root / "dangling").is_symlink())
                     self.assertEqual(calls[1], ("pack", arguments))
 
     def test_environment_profile_and_cli_override_are_explicit(self):
         for base in self.bases:
             build = load_build(base)
-            for environment, argument, expected in (("ext4", None, "ext4"), ("fat32", "ext4", "ext4"),
-                                                     ("ext4", "fat32", "fat32")):
+            for environment, argument, expected in (("ext4", None, "ext4"), ("fat32", "ext4", "ext4")):
                 with self.subTest(base=base.name, environment=environment, argument=argument), \
                      mock.patch.dict(os.environ, {"INSTALLER_FS": environment}), \
                      mock.patch.object(build, "installer_prepare"), mock.patch.object(build, "reset_dir"), \
+                     mock.patch.object(build, "prepare_fat32_installer_boot", create=True), \
                      mock.patch.object(build, "stage_full_system") as stage, mock.patch.object(build, "run"):
                     build.installer_system_stage(filesystem=argument)
                     self.assertEqual(stage.call_args.kwargs["filesystem"], expected)
@@ -152,7 +146,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
     def test_malformed_profiles_refused_before_preparation_or_staging(self):
         for base in self.bases:
             build = load_build(base)
-            for invalid in ("", "EXT4", "ext3", "ext4 --format pak1"):
+            for invalid in ("", "EXT4", "ext3", "fat32", "both", "ext4 --format pak1"):
                 with self.subTest(base=base.name, invalid=invalid), \
                      mock.patch.dict(os.environ, {"INSTALLER_FS": invalid}), \
                      mock.patch.object(build, "installer_prepare") as prepare, \
@@ -176,7 +170,7 @@ class InstallerBuildProfileTests(unittest.TestCase):
 
     def test_generators_forward_validated_profile_without_running_ninja(self):
         for base in self.bases:
-            for profile in (None, "ext4", "unsupported"):
+            for profile in (None, "ext4", "fat32", "both", "unsupported"):
                 with self.subTest(base=base.name, profile=profile), \
                      tempfile.TemporaryDirectory(prefix="xj380-installer-graph-") as temporary:
                     output = Path(temporary) / "build.ninja"
@@ -187,13 +181,13 @@ class InstallerBuildProfileTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(base / "tools/gen_ninja.py"),
                                              "--out", str(output)], cwd=base, env=environment,
                                             capture_output=True, text=True, timeout=60)
-                    if profile == "unsupported":
+                    if profile in ("fat32", "both", "unsupported"):
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertFalse(output.exists())
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     graph = output.read_text()
-                    self.assertIn("installer_fs = " + (profile or "fat32") + "\n", graph)
+                    self.assertIn("installer_fs = " + (profile or "ext4") + "\n", graph)
                     self.assertIn("cmd = installer-system-stage --installer-fs $installer_fs\n", graph)
                     self.assertIn("cmd = installer-root-stage\n", graph)
                     for name in ("malloc", "calloc", "free", "realloc", "aligned_alloc"):

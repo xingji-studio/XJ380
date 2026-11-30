@@ -11,7 +11,11 @@ from test_block_access import function, host_core
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = (
+    'usb', 'usb_hub', 'usb_lun0', 'usb_bad_lun', 'usb_deep', 'usb_bad_order', 'usb_readonly',
+    'usb_port_mismatch', 'usb_interface_mismatch', 'usb_geometry_mismatch', 'usb_unguarded',
+    'usb_duplicate', 'usb_disconnect', 'usb_replug', 'usb_diagnostics',
     'ahci', 'nvme', 'ide', 'cd2048', 'bridge', 'none', 'bad_register', 'slice_register',
+    'sata_zero_direct', 'sata_zero_pmp_capable', 'bad_register_sata_zero', 'path_sata_zero',
     'ecam_split', 'same_registration', 'stale', 'duplicate', 'geometry', 'read_only',
     'eui_mismatch', 'bad_bridge', 'source_alias',
     'path_truncated', 'path_length_zero', 'path_length_overflow', 'path_multi_instance',

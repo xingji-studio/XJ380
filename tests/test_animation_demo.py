@@ -165,7 +165,7 @@ int main(int argc, char **argv)
             section("kernel/syscall/xapi/xgui.cpp", "int do_xapi_RefreshWindow(", "int xapi_doDrawSvg("),
         ))
         demo = section("user/animation_demo.cpp", "static void paint_bar(", "static void paint_labels(")
-        source = source.replace("PRODUCTION_GUI", gui).replace("PRODUCTION_DEMO", demo)
+        source = ("#include <graphics/accel2d.h>\n" + source).replace("PRODUCTION_GUI", gui).replace("PRODUCTION_DEMO", demo)
         with tempfile.TemporaryDirectory(prefix="xj380-animation-demo-") as directory:
             tmp = Path(directory)
             harness = tmp / "test.cpp"
@@ -174,7 +174,9 @@ int main(int argc, char **argv)
             subprocess.run(
                 [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                  "-Wno-unused-function", "-fno-strict-aliasing", "-fsanitize=undefined",
-                 "-fno-sanitize-recover=all", str(harness), "-o", str(binary)],
+                 "-fno-sanitize-recover=all", "-idirafter", str(ROOT / "include"), str(harness),
+                 str(ROOT / "kernel/graphics2d/surface.cpp"), str(ROOT / "kernel/graphics2d/cpu.cpp"),
+                 "-o", str(binary)],
                 check=True, timeout=30,
             )
             for scenario in ("updates", "bounds"):

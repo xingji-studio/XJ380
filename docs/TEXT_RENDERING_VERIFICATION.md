@@ -166,3 +166,33 @@ rich-button, fixed-position and TLS changes remain separate. Browser harness
 results above were recorded on the combined working tree; those parallel test
 files are retained for the separate browser commit. The baseline is followed by
 a further per-surface QEMU layout audit for remaining manual coordinate padding.
+## Native Light/Bold and XTTF verification — 2026-11-16
+
+The native font API extension passed the complete `./ninja -f build.ninja all -j6`
+build. The following host checks passed (40 unittest methods in total):
+
+- `test_font_api.py`: ASan/UBSan ownership, in-flight unload, process isolation,
+  fork/exec/exit cleanup, failed output rollback, concurrent loading, handle-table
+  exhaustion, exact version-1 request size and trusted catalog hashes.
+- `test_xtext_runtime.py`: production freestanding wrappers and both ABI header copies.
+- `test_text_layout.py`: 576 real-font configurations, including supplied L/B files.
+- `test_image_layout.py`: ordinary and installer roots include all four fonts and notices.
+- `test_shared_xapi.py`: 10 tests, including real PIC runtime and text symbol exports.
+- Native text input, paint controls, highlight, toast, application text layout,
+  graphics syscall scope and StardustUI regressions: 22 tests.
+
+`tests/run_font_api_qemu.py` passed all three disposable ext4 cases with four TCG
+CPUs and 2 GiB RAM. The font probe compared builtin/selected pixels and metrics,
+checked legacy clipping and controls, inherited a font across fork, revoked it
+on exec, cleared caller-owned XTTF objects and rejected stale handles. A separate
+boot changed one Bold font byte and verified `-EACCES`. Both probes wrote
+run-specific `DONE_PASS 0` records to the guest filesystem; serial logs alone
+are incomplete because the bounded serial transport can drop diagnostics.
+
+The ordinary GUI case completed password login, approved the stock file-manager
+access request through its normal dialog, opened three independent file-manager
+windows, and displayed the control center. All QEMU instances exited with code 0.
+Kernel, graphics-module, shared-XAPI and new-font hashes in the report match the
+final workspace artifacts. Evidence is under
+`/tmp/xj380-font-api-qemu-20261116-final/` (`result.json`, per-case logs/screenshots
+and probe `proof.txt` files). The existing `XJ380.img` was not modified.

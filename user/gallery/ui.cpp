@@ -93,22 +93,22 @@ void App::layout()
     {
         if (viewing)
         {
-            toolbar_button(*this, x, y, BACK, tr("返回", "Back"));
+            toolbar_button(*this, x, y, BACK, tr("gallery.text.back", "返回"));
             toolbar_button(*this, x, y, PREVIOUS, "<");
             toolbar_button(*this, x, y, NEXT, ">");
-            toolbar_button(*this, x, y, FIT, tr("适应", "Fit"), display_pixels(), view.fit);
+            toolbar_button(*this, x, y, FIT, tr("gallery.text.fit", "适应"), display_pixels(), view.fit);
             toolbar_button(*this, x, y, ACTUAL, "100%", display_pixels());
             toolbar_button(*this, x, y, ZOOM_OUT, "-", display_pixels());
             toolbar_button(*this, x, y, ZOOM_IN, "+", display_pixels());
             if (page != DELETED)
             {
-                toolbar_button(*this, x, y, ROTATE, tr("旋转", "Rotate"), display_pixels());
-                toolbar_button(*this, x, y, FLIP, tr("翻转", "Flip"), display_pixels());
-                toolbar_button(*this, x, y, CROP, tr("裁剪", "Crop"), display_pixels(), cropping);
-                if (cropping) toolbar_button(*this, x, y, APPLY_CROP, tr("应用裁剪", "Apply crop"), !crop_rect.empty());
-                toolbar_button(*this, x, y, UNDO, tr("撤销", "Undo"), history.can_undo());
-                toolbar_button(*this, x, y, REDO, tr("重做", "Redo"), history.can_redo());
-                toolbar_button(*this, x, y, SAVE_COPY, tr("另存副本", "Save copy"), history.dirty(), history.dirty());
+                toolbar_button(*this, x, y, ROTATE, tr("gallery.text.rotate", "旋转"), display_pixels());
+                toolbar_button(*this, x, y, FLIP, tr("gallery.text.flip", "翻转"), display_pixels());
+                toolbar_button(*this, x, y, CROP, tr("gallery.text.crop", "裁剪"), display_pixels(), cropping);
+                if (cropping) toolbar_button(*this, x, y, APPLY_CROP, tr("gallery.text.apply_crop", "应用裁剪"), !crop_rect.empty());
+                toolbar_button(*this, x, y, UNDO, tr("gallery.text.undo", "撤销"), history.can_undo());
+                toolbar_button(*this, x, y, REDO, tr("gallery.text.redo", "重做"), history.can_redo());
+                toolbar_button(*this, x, y, SAVE_COPY, tr("gallery.text.save_copy", "另存副本"), history.dirty(), history.dirty());
             }
         }
         else
@@ -116,36 +116,36 @@ void App::layout()
             add_control(SEARCH, search_box, "");
             if (page != DELETED)
             {
-                toolbar_button(*this, x, y, IMPORT, tr("导入", "Import"), true, true);
-                toolbar_button(*this, x, y, NEW_ALBUM, tr("新建相册", "New album"));
+                toolbar_button(*this, x, y, IMPORT, tr("gallery.text.import", "导入"), true, true);
+                toolbar_button(*this, x, y, NEW_ALBUM, tr("gallery.text.new_album", "新建相册"));
             }
-            toolbar_button(*this, x, y, SELECT, multi ? tr("完成选择", "Done") : tr("选择", "Select"), true, multi);
-            toolbar_button(*this, x, y, SORT, sort_names ? tr("名称排序", "By name") : tr("时间排序", "By date"));
-            toolbar_button(*this, x, y, REFRESH, tr("刷新", "Refresh"));
-            if (page == ALBUMS && album[0]) toolbar_button(*this, x, y, UP, tr("上一级", "Up"));
-            if (page == ALBUMS) toolbar_button(*this, x, y, SEARCH_ALL, tr("搜索全部", "Search all"), true, search_all);
+            toolbar_button(*this, x, y, SELECT, multi ? tr("gallery.text.done", "完成选择") : tr("gallery.text.select", "选择"), true, multi);
+            toolbar_button(*this, x, y, SORT, sort_names ? tr("gallery.text.by_name", "名称排序") : tr("gallery.text.by_date", "时间排序"));
+            toolbar_button(*this, x, y, REFRESH, tr("gallery.text.refresh", "刷新"));
+            if (page == ALBUMS && album[0]) toolbar_button(*this, x, y, UP, tr("gallery.text.up", "上一级"));
+            if (page == ALBUMS) toolbar_button(*this, x, y, SEARCH_ALL, tr("gallery.text.search_all", "搜索全部"), true, search_all);
             if (selected_count())
             {
                 int single = selected_item();
                 if (single >= 0 && !library.item(single).directory)
-                    toolbar_button(*this, x, y, OPEN_SELECTED, tr("查看", "View"));
+                    toolbar_button(*this, x, y, OPEN_SELECTED, tr("gallery.text.view", "查看"));
                 if (page != DELETED)
                 {
-                    toolbar_button(*this, x, y, RENAME, tr("重命名", "Rename"), selected_item() >= 0);
+                    toolbar_button(*this, x, y, RENAME, tr("gallery.text.rename", "重命名"), selected_item() >= 0);
                     bool photos_only = true;
                     for (unsigned i = 0; i < library.count(); ++i)
                         if (library.item(i).selected && library.item(i).directory) photos_only = false;
-                    toolbar_button(*this, x, y, MOVE, tr("移动到", "Move to"), photos_only);
+                    toolbar_button(*this, x, y, MOVE, tr("gallery.text.move_to", "移动到"), photos_only);
                 }
                 else
-                    toolbar_button(*this, x, y, RESTORE, tr("恢复", "Restore"));
+                    toolbar_button(*this, x, y, RESTORE, tr("gallery.text.restore", "恢复"));
                 toolbar_button(*this, x, y, DELETE_ITEMS,
-                               page == DELETED ? tr("永久删除", "Delete forever") : tr("删除", "Delete"));
+                               page == DELETED ? tr("gallery.text.delete_forever", "永久删除") : tr("gallery.text.delete", "删除"));
             }
             if (page == DELETED)
-                toolbar_button(*this, x, y, EMPTY_TRASH, tr("清空", "Empty trash"), library.count() > 0);
+                toolbar_button(*this, x, y, EMPTY_TRASH, tr("gallery.text.empty_trash", "清空"), library.count() > 0);
         }
-        const char *names[]   = {tr("所有照片", "Photos"), tr("相册", "Albums"), tr("最近删除", "Deleted")};
+        const char *names[]   = {tr("gallery.text.photos", "所有照片"), tr("gallery.text.albums", "相册"), tr("gallery.text.deleted", "最近删除")};
         int         actions[] = {ALL_PHOTOS, SHOW_ALBUMS, SHOW_DELETED};
         for (int i = 0; i < 3; ++i)
         {
@@ -188,7 +188,7 @@ void App::layout()
     scroll         = clamp(scroll, 0, maximum(0, content_height - body.h));
     if (!ready && permission_error && permission_error != -EACCES)
         add_control(RETRY_ACCESS, {maximum(12, width / 2 - 65), height / 2 + 75, 130, 34},
-                    tr("重试授权", "Retry access"), true, true);
+                    tr("gallery.text.retry_access", "重试授权"), true, true);
     if (modal != NO_MODAL)
     {
         control_count    = 0; // Modal input cannot fall through to the photo grid.
@@ -201,7 +201,7 @@ void App::layout()
         if (modal == MOVE_ITEMS)
         {
             add_control(TARGET_ROOT, {left + 20, upper + 123, modal_width - 40, 28},
-                        tr("未分类（照片库根目录）", "Unfiled (library root)"), true, !input[0]);
+                        tr("gallery.text.unfiled_library_root", "未分类（照片库根目录）"), true, !input[0]);
             int row = 0, skipped = 0;
             for (unsigned i = 0; i < library.count(); ++i)
             {
@@ -216,13 +216,13 @@ void App::layout()
         int button_width = minimum(120, maximum(30, (modal_width - 50) / 3));
         if (modal == UNSAVED)
         {
-            add_control(SAVE_AND_LEAVE, {left + 14, button_y, button_width, 32}, tr("保存副本", "Save copy"), true,
+            add_control(SAVE_AND_LEAVE, {left + 14, button_y, button_width, 32}, tr("gallery.text.save_copy_2", "保存副本"), true,
                         true);
-            add_control(DISCARD, {left + 24 + button_width, button_y, button_width, 32}, tr("放弃编辑", "Discard"));
+            add_control(DISCARD, {left + 24 + button_width, button_y, button_width, 32}, tr("gallery.text.discard", "放弃编辑"));
         }
         else
-            add_control(ACCEPT, {left + 20, button_y, button_width, 32}, tr("确定", "Confirm"), true, true);
-        add_control(CANCEL, {left + modal_width - button_width - 20, button_y, button_width, 32}, tr("取消", "Cancel"));
+            add_control(ACCEPT, {left + 20, button_y, button_width, 32}, tr("gallery.text.confirm", "确定"), true, true);
+        add_control(CANCEL, {left + modal_width - button_width - 20, button_y, button_width, 32}, tr("gallery.text.cancel", "取消"));
     }
 }
 
@@ -259,8 +259,9 @@ static void draw_grid(App &app)
         if (tile.heading && card.y - 30 >= app.body.y)
         {
             char date[64];
-            if (!format_date(entry.modified, date, sizeof(date)))
-                copy_text(date, sizeof(date), app.tr("日期未知", "Unknown date"));
+            if (!format_date(entry.modified, date, sizeof(date),
+                             app.tr("gallery.date.year_month_day", "%04d-%02u-%02u")))
+                copy_text(date, sizeof(date), app.tr("gallery.text.unknown_date", "日期未知"));
             label(app, app.body.x + 16, xtext_reference_y(card.y - 32, 26, XTEXT_FONT_UI, 10),
                   app.body.w - 32, date, MUTED);
         }
@@ -292,7 +293,7 @@ static void draw_grid(App &app)
             else if (preview.y + preview.h / 2 >= app.body.y &&
                      preview.y + preview.h / 2 + 20 < app.body.y + app.body.h)
                 label(app, preview.x + 12, preview.y + preview.h / 2, preview.w - 24,
-                      thumb && thumb->failed ? app.tr("无法预览", "No preview") : "...", MUTED);
+                      thumb && thumb->failed ? app.tr("gallery.text.no_preview", "无法预览") : "...", MUTED);
         }
         int title_top = card.y + card.h - caption_height + 4;
         if (title_top >= app.body.y && card.y + card.h <= app.body.y + app.body.h)
@@ -301,7 +302,7 @@ static void draw_grid(App &app)
                   card.w - 18, entry.name());
             char detail[80];
             if (entry.directory)
-                copy_text(detail, sizeof(detail), app.tr("相册", "Album"));
+                copy_text(detail, sizeof(detail), app.tr("gallery.text.album", "相册"));
             else
                 snprintf(detail, sizeof(detail), "%llu KB", (unsigned long long)((entry.bytes + 1023) / 1024));
             label(app, card.x + 9,
@@ -322,11 +323,10 @@ static void draw_grid(App &app)
     }
     if (!app.tile_count)
     {
-        const char *text = app.library.scanning() ? app.tr("正在寻找照片…", "Looking for photos...")
-                           : app.query[0]         ? app.tr("没有匹配文件名的照片", "No matching filenames")
-                           : app.page == DELETED  ? app.tr("最近删除为空", "Recently deleted is empty")
-                                                  : app.tr("这里还没有照片，点击“导入”添加",
-                                                           "No photos yet. Choose Import to add photos.");
+        const char *text = app.library.scanning() ? app.tr("gallery.text.looking_for_photos", "正在寻找照片…")
+                           : app.query[0]         ? app.tr("gallery.text.no_matching_filenames", "没有匹配文件名的照片")
+                           : app.page == DELETED  ? app.tr("gallery.text.recently_deleted_is_empty", "最近删除为空")
+                                                  : app.tr("gallery.text.no_photos_yet_choose_import_to_add_photos", "这里还没有照片，点击“导入”添加");
         label(app, app.body.x + 24, app.body.y + 60, app.body.w - 48, text, MUTED);
     }
 }
@@ -339,7 +339,7 @@ static void draw_viewer(App &app)
     if (!image)
     {
         label(app, app.body.x + 24, app.body.y + 50, app.body.w - 48,
-              app.tr("无法显示此图片，可继续切换照片", "Cannot display this image; you can continue browsing"),
+              app.tr("gallery.text.cannot_display_this_image_you_can_continue_browsing", "无法显示此图片，可继续切换照片"),
               0xc3cedeFF);
         return;
     }
@@ -349,7 +349,7 @@ static void draw_viewer(App &app)
         PicturerPixel *replacement = (PicturerPixel *)realloc(app.stripe, needed * sizeof(PicturerPixel));
         if (!replacement)
         {
-            app.report(-ENOMEM, "", "");
+            app.report(-ENOMEM, "");
             return;
         }
         app.stripe          = replacement;
@@ -391,23 +391,23 @@ static void draw_modal(App &app)
     int left = (app.width - modal_width) / 2, upper = (app.height - modal_height) / 2;
     rectangle(app, {left - 3, upper - 3, modal_width + 6, modal_height + 6}, 0x9aabc1ff);
     rectangle(app, {left, upper, modal_width, modal_height}, 0xffffffff);
-    const char *title = app.modal == CREATE_ALBUM    ? app.tr("新建相册", "New album")
-                        : app.modal == RENAME_ITEM   ? app.tr("重命名", "Rename")
-                        : app.modal == MOVE_ITEMS    ? app.tr("移动到相册", "Move to album")
-                        : app.modal == UNSAVED       ? app.tr("保留编辑结果？", "Keep your edits?")
-                        : app.modal == CONFIRM_EMPTY ? app.tr("清空最近删除？", "Empty recently deleted?")
-                        : app.page == DELETED ? app.tr("永久删除所选照片？", "Permanently delete selected photos?")
-                                              : app.tr("删除所选项目？", "Delete selected items?");
+    const char *title = app.modal == CREATE_ALBUM    ? app.tr("gallery.text.new_album", "新建相册")
+                        : app.modal == RENAME_ITEM   ? app.tr("gallery.text.rename", "重命名")
+                        : app.modal == MOVE_ITEMS    ? app.tr("gallery.text.move_to_album", "移动到相册")
+                        : app.modal == UNSAVED       ? app.tr("gallery.text.keep_your_edits", "保留编辑结果？")
+                        : app.modal == CONFIRM_EMPTY ? app.tr("gallery.text.empty_recently_deleted", "清空最近删除？")
+                        : app.page == DELETED ? app.tr("gallery.text.permanently_delete_selected_photos", "永久删除所选照片？")
+                                              : app.tr("gallery.text.delete_selected_items", "删除所选项目？");
     label(app, left + 20, upper + 20, modal_width - 40, title, INK, 12);
     const char *description =
-        app.modal == CREATE_ALBUM ? app.tr("输入相册名称", "Enter an album name")
+        app.modal == CREATE_ALBUM ? app.tr("gallery.text.enter_an_album_name", "输入相册名称")
         : app.modal == RENAME_ITEM
-            ? app.tr("输入新名称，照片请保留有效扩展名", "Enter a new name; keep a supported photo extension")
-        : app.modal == MOVE_ITEMS ? app.tr("选择目标相册；滚轮查看更多相册", "Choose an album; scroll to see more")
-        : app.modal == UNSAVED ? app.tr("另存副本会保留原始照片", "Saving a copy preserves the original photograph")
+            ? app.tr("gallery.text.enter_a_new_name_keep_a_supported_photo_extension", "输入新名称，照片请保留有效扩展名")
+        : app.modal == MOVE_ITEMS ? app.tr("gallery.text.choose_an_album_scroll_to_see_more", "选择目标相册；滚轮查看更多相册")
+        : app.modal == UNSAVED ? app.tr("gallery.text.saving_a_copy_preserves_the_original_photograph", "另存副本会保留原始照片")
         : app.modal == CONFIRM_EMPTY || app.page == DELETED
-            ? app.tr("此操作无法恢复", "This action cannot be undone")
-            : app.tr("照片移入最近删除；仅可删除空相册", "Photos go to recently deleted; albums must be empty");
+            ? app.tr("gallery.text.this_action_cannot_be_undone", "此操作无法恢复")
+            : app.tr("gallery.text.photos_go_to_recently_deleted_albums_must_be_empty", "照片移入最近删除；仅可删除空相册");
     label(app, left + 20, upper + 52, modal_width - 40, description, MUTED);
     for (int i = 0; i < app.control_count; ++i)
         if (app.controls[i].command == FIELD)
@@ -416,7 +416,7 @@ static void draw_modal(App &app)
             rectangle(app, field, 0xf3f6fbff);
             rectangle(app, field, BLUE, false);
             label(app, field.x + 10, xtext_reference_y(field.y, field.h, XTEXT_FONT_UI, 10), field.w - 20,
-                  app.modal == MOVE_ITEMS && !app.input[0] ? app.tr("未分类", "Unfiled") : app.input,
+                  app.modal == MOVE_ITEMS && !app.input[0] ? app.tr("gallery.text.unfiled", "未分类") : app.input,
                   app.replace_text ? BLUE : INK);
         }
 }
@@ -429,14 +429,14 @@ void App::render()
     rectangle(*this, {0, 0, width, 62}, 0xffffffff);
     label(*this, 18, xtext_reference_y(0, 62, XTEXT_FONT_UI, 13),
           viewing ? width - 36 : maximum(70, search_box.x - 30),
-          viewing ? basename(current_path) : tr("相册", "Gallery"), INK, 13);
+          viewing ? basename(current_path) : tr("gallery.text.gallery", "相册"), INK, 13);
     if (ready && !viewing)
     {
         rectangle(*this, search_box, 0xf0f4faff);
         if (search_focus) rectangle(*this, search_box, BLUE, false);
         label(*this, search_box.x + 12,
               xtext_reference_y(search_box.y, search_box.h, XTEXT_FONT_UI, 10), search_box.w - 24,
-              query[0] ? query : tr("按照片文件名搜索…", "Search photo filenames..."), query[0] ? INK : MUTED);
+              query[0] ? query : tr("gallery.text.search_photo_filenames", "按照片文件名搜索…"), query[0] ? INK : MUTED);
     }
     if (sidebar && ready) rectangle(*this, {0, 63, sidebar, height - 63}, 0xeff4fbff);
     if (ready)
@@ -454,7 +454,7 @@ void App::render()
             snprintf(count, sizeof(count), "%d x %d  %d%% %s", view.image_width, view.image_height,
                      (int)(view.scale * 100 + 0.5), history.dirty() ? "*" : "");
         else
-            snprintf(count, sizeof(count), tr("%u 项 · 已选 %u", "%u items / %u selected"), tile_count,
+            snprintf(count, sizeof(count), tr("gallery.text.u_items_u_selected", "%u 项 · 已选 %u"), tile_count,
                      selected_count());
         int count_width = (int)xapi_CalcTextWidth(count, 8) + 12;
         int status_text_y = xtext_reference_y(status_y, 28, XTEXT_FONT_UI, 8);
@@ -464,13 +464,12 @@ void App::render()
     else
     {
         int x = maximum(20, width / 2 - 220), y = maximum(70, height / 2 - 50);
-        label(*this, x, y, width - x - 20, tr("你的照片，集中珍藏", "Your photos, all together"), INK, 14);
+        label(*this, x, y, width - x - 20, tr("gallery.text.your_photos_all_together", "你的照片，集中珍藏"), INK, 14);
         label(*this, x, y + 40, width - x - 20,
-              tr("浏览和搜索前，需要允许相册访问照片", "Allow photo access to browse and search your library"), MUTED);
+              tr("gallery.text.allow_photo_access_to_browse_and_search_your_library", "浏览和搜索前，需要允许相册访问照片"), MUTED);
         if (permission_error == -EACCES)
             label(*this, x, y + 76, width - x - 20,
-                  tr("未获得访问权限，系统会记住本次授权决定",
-                     "Access was not granted; the system remembers this decision"),
+                  tr("gallery.text.access_was_not_granted_the_system_remembers_this_decision", "未获得访问权限，系统会记住本次授权决定"),
                   MUTED);
         else if (permission_error)
             label(*this, x, y + 76, width - x - 20, status, MUTED);

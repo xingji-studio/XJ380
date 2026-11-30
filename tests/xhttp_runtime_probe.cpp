@@ -8,6 +8,7 @@
 #include <xhttp.h>
 #include <xnet_manager.h>
 #include <xnet_runtime.h>
+#include "runtime_probe_report.h"
 
 static unsigned      failures;
 static XNetIoOptions blocking = {sizeof(blocking), 1, 30000, 0, 0};
@@ -30,7 +31,9 @@ static void check(const char *name, bool ok, XNetResult result = 0)
     char message[200];
     snprintf(message, sizeof(message), "XHTTP_RUNTIME %s %s result=%lld\n", ok ? "PASS" : "FAIL", name, result);
     xapi_OutputSerial(message);
+    probe_report::append(message);
     if (!ok) ++failures;
+    if (!ok) probe_report::save("/xhttp-result.txt");
 }
 
 static XTlsHandle tls_start(unsigned port, const char *name = "localhost")
@@ -251,7 +254,7 @@ extern "C" int main(int, char **, char **)
     check("backend-ready", caps.backend_present && (interface.flags & XNET_ADDRESS_READY));
     unsigned char entropy[64];
     XNetResult    result = xapi_secure_random(entropy, sizeof(entropy));
-    check("checked-hardware-entropy", !result, result);
+    check("kernel-secure-entropy", !result, result);
     tls_roundtrip(PROBE_TRUSTED_PORT, "TLSv1.3");
     tls_roundtrip(PROBE_TLS12_PORT, "TLSv1.2");
     rejected(PROBE_TRUSTED_PORT, "wrong.test", XTLS_CERT_NAME);
@@ -314,6 +317,9 @@ extern "C" int main(int, char **, char **)
     run_window((char *)"/apps/xhttp-probe/netcfg.elf");
     char message[100];
     snprintf(message, sizeof(message), "XHTTP_RUNTIME COMPLETE failures=%u\n", failures);
+    probe_report::append(message);
+    bool saved = probe_report::save("/xhttp-result.txt");
+    xapi_Sleep(200);
     xapi_OutputSerial(message);
-    return failures ? 1 : 0;
+    return failures || !saved ? 1 : 0;
 }

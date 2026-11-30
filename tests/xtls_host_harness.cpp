@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -46,6 +47,7 @@ extern "C" int xapi_test_clock_gettime(clockid_t id, struct timespec *out)
 }
 extern "C" uint64_t enter_syscall(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t, uint64_t, uint64_t)
 {
+    if (nr == 318) { ssize_t got = ::getrandom(reinterpret_cast<void *>(a), b, c); return got < 0 ? uint64_t(-errno) : uint64_t(got); }
     if (nr == 39) return getpid();
     if (nr == 24 || nr == 7430)
     {

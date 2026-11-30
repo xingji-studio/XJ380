@@ -171,8 +171,41 @@ static FRESULT f_unmount(const char *path)
     assert(node && drive_leases[drive]);
     return unmount_error || vfs_ioctl(node, IOBLKSYNC, nullptr) ? FR_DISK_ERR : FR_OK;
 }
+
+using byte = uint8_t;
+constexpr int RES_OK = 0, CTRL_SYNC = 0;
+static uint8_t serial_sectors[10][7][512];
+static bool get_identifier_random_bytes(void *out, size_t bytes)
+{
+    memset(out, 0x5a, bytes);
+    return true;
+}
+static void initialize_serial(const char *path)
+{
+    unsigned drive = unsigned(path[0] - '0');
+    auto *sector = serial_sectors[drive][0];
+    memset(sector, 0, 512);
+    sector[14] = 32; sector[50] = 6; sector[510] = 0x55; sector[511] = 0xaa;
+    memcpy(sector + 82, "FAT32   ", 8);
+    memcpy(serial_sectors[drive][6], sector, 512);
+}
+static int disk_read(byte drive, byte *out, uint64_t sector, unsigned count)
+{
+    assert(drive < 10 && (sector == 0 || sector == 6) && count == 1);
+    memcpy(out, serial_sectors[drive][sector], 512);
+    return RES_OK;
+}
+static int disk_write(byte drive, const byte *data, uint64_t sector, unsigned count)
+{
+    assert(drive < 10 && (sector == 0 || sector == 6) && count == 1);
+    memcpy(serial_sectors[drive][sector], data, 512);
+    return RES_OK;
+}
+static int disk_ioctl(byte, byte command, void *) { assert(command == CTRL_SYNC); return RES_OK; }
+
 static FRESULT f_mkfs(const char *path, MKFS_PARM *, void *work, size_t bytes)
 {
+    initialize_serial(path);
     assert(!spin_depth && !host_lock_depth && current->ime_storage_depth && work && bytes == FF_MAX_SS);
     ++mkfs_calls;
     auto *node = drive_number_mapping[path[0] - '0'];

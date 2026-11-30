@@ -75,6 +75,7 @@ int main()
             "static void begin_window_creation()\n{",
             "void abort_window_creation_for_process(pcb_t process)",
             "void window_lifetime_lock()",
+            "bool window_lifetime_try_lock()",
             "void window_lifetime_unlock()",
         ))
         header = (ROOT / "include/graphics/window/window.h").read_text()
@@ -131,12 +132,13 @@ static bool scheduler_task_referenced(tcb_t owner)
     ++reference_scans;
     return owner->referenced;
 }
-static void write_serial_fmt(const char *, ...)
+static bool try_write_serial_fmt(const char *, ...)
 {
-    // The real logger can allocate/render its overlay. Every diagnostic must
-    // happen after dropping the metadata spin lock and restoring IRQ state.
+    // Queue publication is bounded, but still belongs outside the window
+    // metadata spin lock with its caller IRQ state restored.
     assert(!spin_depth);
     ++logs;
+    return true;
 }
 static void scheduler_yield()
 {
@@ -191,6 +193,22 @@ int main()
     }
     assert(!window_create_lock && !WindowIsCreating && !window_create_depth && logs == 1);
     assert(clock_reads >= 5 && irq_enabled);
+    reset();
+    assert(window_lifetime_try_lock());
+    const uint64_t first_acquired = window_create_started_ns;
+    clock_ns += 100;
+    assert(window_lifetime_try_lock() && window_create_depth == 2);
+    assert(window_create_started_ns == first_acquired);
+    current = &waiter;
+    for (unsigned i = 0; i < 100; ++i) assert(!window_lifetime_try_lock());
+    assert(window_create_depth == 2 && window_create_owner == &owner && !yields && !logs);
+    owner.status = DEATH; owner.referenced = true;
+    assert(!window_lifetime_try_lock()); // Terminal owner still executing on a CPU.
+    assert(window_create_owner == &owner && window_create_depth == 2);
+    owner.referenced = false;
+    assert(window_lifetime_try_lock());
+    assert(window_create_owner == &waiter && window_create_depth == 1 && !yields);
+    window_lifetime_unlock();
     reset();
     early_return();
     assert(!window_create_lock && !window_create_depth);

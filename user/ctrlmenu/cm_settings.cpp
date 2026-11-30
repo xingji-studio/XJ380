@@ -17,6 +17,7 @@ static const int   CM_SCROLLBAR_ID = 52000;
 static const int   CM_ITEM_BUTTON_BASE = 1000000;
 static const int   CM_ITEM_SWITCH_BASE = 1100000;
 static const int   CM_ITEM_INPUT_BASE = 1500000;
+static const int   CM_ITEM_DROPDOWN_BASE = 1600000;
 static const int   CM_APP_BUTTON_BASE = 1200000;
 
 enum CmSettingItemType
@@ -29,6 +30,7 @@ enum CmSettingItemType
     CM_ITEM_BUTTON,
     CM_ITEM_INPUT,
     CM_ITEM_SWITCH,
+    CM_ITEM_DROPDOWN,
     CM_ITEM_DIVIDER,
     CM_ITEM_SPACE,
     CM_ITEM_DYNAMIC,
@@ -77,6 +79,7 @@ static char *cm_trim(char *text)
 static char *cm_text(char *text)
 {
     if (text == NULL) return (char *)"";
+    if (!strncmp(text, "tr:", 3)) return (char *)xj380_tr_key_lang(read_settings_language(), text + 3);
 
     char *separator = strchr(text, '^');
     if (separator == NULL) return text;
@@ -86,20 +89,14 @@ static char *cm_text(char *text)
     char       *buffer = buffers[buffer_index++ % 4];
     memset(buffer, 0, 256);
 
-    if (read_settings_language() == XJ380_LANGUAGE_EN_US)
-    {
-        strncpy(buffer, separator + 1, 255);
-    }
-    else
-    {
-        size_t length = (size_t)(separator - text);
-        if (length > 255) length = 255;
-        memcpy(buffer, text, length);
-        buffer[length] = '\0';
-    }
-
-    return buffer;
+    size_t length = (size_t)(separator - text);
+    if (length > 255) length = 255;
+    memcpy(buffer, text, length);
+    buffer[length] = '\0';
+    return xj380_tr_lang(read_settings_language(), buffer, separator + 1);
 }
+
+#include "cm_dropdown.h"
 
 static int cm_split_fields(char *line, char **fields, int capacity)
 {
@@ -125,6 +122,7 @@ static bool cm_item_type(const char *name, CmSettingItemType *type)
     else if (strcmp(name, "button") == 0) *type = CM_ITEM_BUTTON;
     else if (strcmp(name, "input") == 0) *type = CM_ITEM_INPUT;
     else if (strcmp(name, "switch") == 0) *type = CM_ITEM_SWITCH;
+    else if (strcmp(name, "dropdown") == 0) *type = CM_ITEM_DROPDOWN;
     else if (strcmp(name, "divider") == 0) *type = CM_ITEM_DIVIDER;
     else if (strcmp(name, "space") == 0) *type = CM_ITEM_SPACE;
     else if (strcmp(name, "dynamic") == 0) *type = CM_ITEM_DYNAMIC;
@@ -136,7 +134,7 @@ static int cm_required_fields(CmSettingItemType type)
 {
     if (type == CM_ITEM_DIVIDER) return 0;
     if (type == CM_ITEM_VALUE) return 2;
-    if (type == CM_ITEM_BUTTON || type == CM_ITEM_INPUT || type == CM_ITEM_SWITCH) return 4;
+    if (type == CM_ITEM_BUTTON || type == CM_ITEM_INPUT || type == CM_ITEM_SWITCH || type == CM_ITEM_DROPDOWN) return 4;
     return 1;
 }
 
@@ -355,16 +353,8 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     {
         TimeType time;
         xapi_GetTimeX(&time);
-        if (read_settings_language() == XJ380_LANGUAGE_EN_US)
-        {
-            snprintf(buffer, size, "%04d-%02u-%02u %02u:%02u", time.tm_year, time.tm_mon, time.tm_mday,
-                     time.tm_hour, time.tm_min);
-        }
-        else
-        {
-            snprintf(buffer, size, "%d 年 %d 月 %d 日 %02u:%02u", time.tm_year, time.tm_mon, time.tm_mday,
-                     time.tm_hour, time.tm_min);
-        }
+        snprintf(buffer, size, xj380_tr_key_lang(read_settings_language(), "ctrlmenu.settings.datetime_format"),
+                 (int)time.tm_year, (int)time.tm_mon, (int)time.tm_mday, time.tm_hour, time.tm_min);
     }
     else
     {
@@ -405,7 +395,7 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
         }
         else if (strcmp(name, "language") == 0)
         {
-            strcpy(buffer, read_settings_language() == XJ380_LANGUAGE_EN_US ? "English" : "中文");
+            snprintf(buffer, size, "%s", xj380_language_name(read_settings_language()));
         }
         else if (strcmp(name, "memory_mb") == 0)
         {
@@ -418,7 +408,7 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             XImeList list = {}; list.size = sizeof(list); list.version = XIME_ABI_VERSION;
             if (xapi_ImeGetState(&state) == 0 && xapi_ImeEnum(&list) == 0)
             {
-                snprintf(buffer, size, "%s", state.active[0] ? state.active : "直接输入 / Direct");
+                snprintf(buffer, size, "%s", state.active[0] ? state.active : xj380_tr_key_lang(read_settings_language(), "ctrlmenu.settings.direct_input"));
                 for (uint32_t i = 0; i < list.count; ++i)
                     if (!strcmp(list.entries[i].id, state.active)) snprintf(buffer, size, "%s", list.entries[i].name);
             }
@@ -473,6 +463,7 @@ static int cm_item_height(CmSettingItem *item)
     case CM_ITEM_BUTTON: return 56;
     case CM_ITEM_INPUT: return 62;
     case CM_ITEM_SWITCH: return 62;
+    case CM_ITEM_DROPDOWN: return 56;
     case CM_ITEM_DIVIDER: return 22;
     case CM_ITEM_SPACE:
     {
@@ -496,7 +487,7 @@ static void cm_draw_default_apps(int y)
         if (cm_fully_visible(y, 30))
             xtext_draw_ui_rect(ctrlmenu_draw_handle(), cm_content_left(), y,
                                cm_content_right() - cm_content_left(), 30,
-                               cm_text((char *)"默认应用配置不可用。^Default app configuration is unavailable."),
+                               cm_text((char *)"tr:ctrlmenu.settings.default_app_configuration_is_unavailable"),
                                11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
         return;
     }
@@ -522,7 +513,7 @@ static void cm_draw_default_apps(int y)
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, row_y + 24, right - left, 24,
                            runpath, 9, 0xb8d8e8ff);
         UINT64 id = CM_APP_BUTTON_BASE + i;
-        ctrlmenu_control(XPAINT_BUTTON, id, cm_content_right() - 82, row_y + 12, cm_text((char *)"更改^Change"));
+        ctrlmenu_control(XPAINT_BUTTON, id, cm_content_right() - 82, row_y + 12, cm_text((char *)"tr:ctrlmenu.settings.change"));
     }
 }
 
@@ -536,7 +527,7 @@ static void cm_draw_network_status(int y)
         if (cm_fully_visible(y, 30))
             xtext_draw_ui_rect(ctrlmenu_draw_handle(), cm_content_left(), y,
                                cm_content_right() - cm_content_left(), 30,
-                               cm_text((char *)"网络运行态不可用。^Network runtime status is unavailable."),
+                               cm_text((char *)"tr:ctrlmenu.settings.network_runtime_status_is_unavailable"),
                                11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
         return;
     }
@@ -546,7 +537,7 @@ static void cm_draw_network_status(int y)
         if (cm_fully_visible(y, 30))
             xtext_draw_ui_rect(ctrlmenu_draw_handle(), cm_content_left(), y,
                                cm_content_right() - cm_content_left(), 30,
-                               cm_text((char *)"状态文件为空。^Status file is empty."), 11, 0xffffffff);
+                               cm_text((char *)"tr:ctrlmenu.settings.status_file_is_empty"), 11, 0xffffffff);
         return;
     }
 
@@ -581,6 +572,12 @@ static void cm_draw_button_control(UINT64 id, int x, int y, char *label)
     ctrlmenu_control(XPAINT_BUTTON, id, x, y, label);
 }
 
+static int cm_button_width(const char *label)
+{
+    // Native paint buttons use UI size 10 and add 22 pixels of padding.
+    return xtext_metrics(XTEXT_FONT_UI, 10, label).advance_x + 22;
+}
+
 // Every input in a page shares a label column. Translated labels determine
 // its width, so a long English label cannot run underneath the native field.
 static int cm_input_column_left()
@@ -592,7 +589,7 @@ static int cm_input_column_left()
         for (int offset = 0; offset < page->item_count; ++offset)
         {
             CmSettingItem *item = &g_items[page->first_item + offset];
-            if (item->type != CM_ITEM_INPUT) continue;
+            if (item->type != CM_ITEM_INPUT && item->type != CM_ITEM_DROPDOWN) continue;
             XTextMetrics metrics = xtext_metrics(XTEXT_FONT_UI, 11, cm_text(item->fields[0]));
             int label_width = metrics.ink_right - metrics.ink_left;
             if (label_width > width) width = label_width;
@@ -645,12 +642,14 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
     {
         cm_draw_card(y, height);
         int control_y = y + (height - 6 - 24) / 2;
-        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 14, control_y, 192, 24,
-                           cm_text(item->fields[0]), 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
+        char *button_label = cm_text(item->fields[2]);
+        int button_x = right - cm_button_width(button_label) - 4;
+        xtext_draw_ui_wrapped_rect(ctrlmenu_draw_handle(), left + 14, y, 192, height - 6,
+                                   cm_text(item->fields[0]), 11, 0xffffffff, 9);
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 220, control_y,
-                           right - left - 330, 24, cm_text(value), 11, 0xc8f7ffff, XTEXT_ALIGN_LEFT, 9);
+                           button_x - left - 232, 24, cm_text(value), 11, 0xc8f7ffff, XTEXT_ALIGN_LEFT, 9);
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        cm_draw_button_control(id, right - 96, control_y, cm_text(item->fields[2]));
+        cm_draw_button_control(id, button_x, control_y, button_label);
         break;
     }
     case CM_ITEM_INPUT:
@@ -661,7 +660,11 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 14, control_y, input_left - left - 22, 24,
                            cm_text(item->fields[0]), 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
         bool wallpaper_input = cm_wallpaper_input(item);
-        int input_right = right - (wallpaper_input ? 210 : 112);
+        char *button_label = cm_text(item->fields[2]);
+        char *browse_label = cm_text((char *)"tr:ctrlmenu.settings.browse");
+        int button_x = right - cm_button_width(button_label) - 4;
+        int browse_x = button_x - cm_button_width(browse_label) - 12;
+        int input_right = (wallpaper_input ? browse_x : button_x) - 12;
         if (!item->input_initialized)
         {
             strncpy(item->input_buffer, value, sizeof(item->input_buffer) - 1);
@@ -677,11 +680,29 @@ static void cm_draw_item(CmSettingItem *item, int item_index, int y, int height)
             if (item->input_reset) input->flags = XPAINT_CONTROL_RESET_TEXT;
         }
         UINT64 id = CM_ITEM_BUTTON_BASE + item_index;
-        cm_draw_button_control(id, right - 96, control_y, cm_text(item->fields[2]));
+        cm_draw_button_control(id, button_x, control_y, button_label);
         if (wallpaper_input)
         {
             UINT64 browse_id = CM_WALLPAPER_BROWSE_BASE + item_index;
-            cm_draw_button_control(browse_id, right - 202, control_y, cm_text((char *)"浏览…^Browse…"));
+            cm_draw_button_control(browse_id, browse_x, control_y, browse_label);
+        }
+        break;
+    }
+    case CM_ITEM_DROPDOWN:
+    {
+        cm_draw_card(y, height);
+        int control_y = y + (height - 6 - 24) / 2;
+        int input_left = cm_input_column_left();
+        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left + 14, control_y, input_left - left - 22, 24,
+                           cm_text(item->fields[0]), 11, 0xffffffff, XTEXT_ALIGN_LEFT, 9);
+        CmDropdownOptions options;
+        if (!cm_parse_dropdown(item->fields[2], &options) || right - input_left - 14 < 48) break;
+        XPaintControl *dropdown = ctrlmenu_control(XPAINT_DROPDOWN, CM_ITEM_DROPDOWN_BASE + item_index,
+                                                   input_left, control_y);
+        if (dropdown)
+        {
+            dropdown->width = right - input_left - 14;
+            xapi_SetDropDownItems(dropdown, options.labels, options.count, cm_dropdown_selected(item, options));
         }
         break;
     }
@@ -763,7 +784,7 @@ void draw_setting(bool sidebar)
     {
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), cm_content_left(), CM_CONTENT_TOP,
                            cm_content_right() - cm_content_left(), 36,
-                           cm_text((char *)"无法读取控制中心配置文件。^Unable to read Control Center configuration."),
+                           cm_text((char *)"tr:ctrlmenu.settings.unable_to_read_control_center_configuration"),
                            16, 0xffffffff, XTEXT_ALIGN_LEFT, 11);
         return;
     }
@@ -830,20 +851,20 @@ static bool cm_write_network_file(const char *path, const char *text)
 {
     if (xj380_ensure_file_access(path, XFA_WRITE) < 0)
     {
-        xapi_SendAppMessage("网络 / Network", "未获得写入权限，配置未应用 / Write access denied; configuration not applied");
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.network"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.write_access_denied_configuration_not_applied"));
         return false;
     }
     int fd = open(path, O_WRONLY);
     if (fd < 0)
     {
-        xapi_SendAppMessage("网络 / Network", "无法打开网络配置 / Cannot open network configuration");
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.network"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.cannot_open_network_configuration"));
         return false;
     }
     size_t n = strlen(text);
     int wrote = write(fd, (char *)text, (uint64_t)n);
     close(fd);
     if (wrote != (int)n)
-        xapi_SendAppMessage("网络 / Network", "网络配置写入失败 / Network configuration write failed");
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.network"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.network_configuration_write_failed"));
     return wrote == (int)n;
 }
 
@@ -910,7 +931,7 @@ static void cm_run_action(char *action)
                 strcpy(select.id, list.entries[next].id);
             }
             result = xapi_ImeSetActive(&select);
-            if (result < 0) xapi_SendAppMessage("输入法 / Input method", "无法保存输入法设置 / Unable to save input method settings");
+            if (result < 0) xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.input_method"), (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.unable_to_save_input_method_settings"));
         }
     }
     else if (strcmp(action, "toggle_keyboard_layout") == 0)
@@ -929,6 +950,23 @@ static void cm_run_action(char *action)
     }
     else if (strcmp(action, "network_dhcp") == 0)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
+    else if (strcmp(action, "apply_linux_env_interval") == 0)
+    {
+        const char *text = cm_device_input_value(action);
+        unsigned seconds = 0;
+        bool valid = text && *text;
+        for (const char *p = text; valid && *p; ++p)
+        {
+            if (*p < '0' || *p > '9' || seconds > 86400U / 10U) valid = false;
+            else seconds = seconds * 10U + (unsigned)(*p - '0');
+        }
+        if (!valid || seconds < 1 || seconds > 86400)
+        {
+            xapi_SendAppMessage((char *)"Console", (char *)"Enter a whole number of seconds from 1 to 86400.");
+            return;
+        }
+        if (!change_settings_number("linux_env_sync_interval_seconds", (int)seconds)) return;
+    }
     else if (strcmp(action, "network_reconnect") == 0)
         cm_write_network_file("/run/NetworkManager/ipv4", "method=auto\n");
     else if (strcmp(action, "network_dns_auto") == 0)
@@ -967,6 +1005,17 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             xapi_GetTextInputBox(input_item->input_id, input_item->input_buffer);
             return true;
         }
+    }
+    if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
+    {
+        int index = (int)(id - CM_ITEM_DROPDOWN_BASE);
+        if (index >= g_item_count || setting_cindex <= 0 || setting_cindex > g_page_count) return true;
+        CmSettingPage *page = &g_pages[setting_cindex - 1];
+        CmSettingItem *item = &g_items[index];
+        if (index < page->first_item || index >= page->first_item + page->item_count ||
+            item->type != CM_ITEM_DROPDOWN || !cm_fully_visible(item->screen_y, item->height)) return true;
+        cm_apply_dropdown(item, data);
+        return true;
     }
     if (id == CM_SCROLLBAR_ID)
     {

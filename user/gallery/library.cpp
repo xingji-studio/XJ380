@@ -103,7 +103,7 @@ void parent_path(char *path)
         path[0] = '\0';
 }
 
-bool format_date(int64_t timestamp, char *out, size_t capacity)
+bool format_date(int64_t timestamp, char *out, size_t capacity, const char *format)
 {
     // Convert Unix days to a Gregorian date using bounded 400-year eras.
     // XAPI declares, but does not implement, hosted libc's strftime/localtime.
@@ -119,7 +119,7 @@ bool format_date(int64_t timestamp, char *out, size_t capacity)
     unsigned day         = day_of_year - (153 * march_month + 2) / 5 + 1;
     unsigned month       = march_month < 10 ? march_month + 3 : march_month - 9;
     int      year        = (int)(era * 400 + year_of_era) + (month <= 2 ? 1 : 0);
-    int      n           = snprintf(out, capacity, "%04d-%02u-%02u", year, month, day);
+    int      n           = snprintf(out, capacity, format, year, month, day);
     return n > 0 && (size_t)n < capacity;
 }
 

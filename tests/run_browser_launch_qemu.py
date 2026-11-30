@@ -120,14 +120,15 @@ if(TRACE_EVENT_REQUESTS){const request=new XMLHttpRequest();request.open("GET",u
 
 
 class StockVM:
-    def __init__(self, work):
+    def __init__(self, work, runtime_dir=None):
         self.work = work
+        self.runtime = work if runtime_dir is None else runtime_dir
         self.process = None
         self.timeline = []
         self.pointer = None
 
     def serial(self):
-        path = self.work / "serial.log"
+        path = self.runtime / "serial.log"
         return path.read_text(errors="replace") if path.exists() else ""
 
     def monitor(self, command):
@@ -135,7 +136,7 @@ class StockVM:
         self.timeline.append(entry)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(8)
-            connection.connect(str(self.work / "hmp.sock"))
+            connection.connect(str(self.runtime / "hmp.sock"))
             for outgoing in (None, command):
                 if outgoing is not None:
                     connection.sendall(outgoing.encode() + b"\n")
@@ -212,10 +213,11 @@ class StockVM:
         time.sleep(.18)
 
     def text(self, value, inter_key_pause=0, snapshots=None):
-        mapping = {":": "shift-semicolon", "/": "slash", ".": "dot", "?": "shift-slash", "=": "equal",
+        mapping = {":": "shift-semicolon", "/": "slash", ".": "dot", ",": "comma", "?": "shift-slash", "=": "equal",
                    "-": "minus", "_": "shift-minus", " ": "spc"}
         for index, character in enumerate(value):
-            self.key(mapping.get(character, character))
+            self.key("shift-" + character.lower() if character.isascii() and character.isupper()
+                     else mapping.get(character, character))
             if snapshots:
                 self.screenshot(snapshots + "-" + str(index) + "-" + character)
             if inter_key_pause:
@@ -226,14 +228,18 @@ class StockVM:
         if not relative or self.pointer is None:
             for _ in range(32):
                 self.monitor("mouse_move -100 -100")
-                time.sleep(.01)
+                time.sleep(getattr(self, "mouse_event_pause", .01))
+            # HMP acknowledgement precedes PS/2 consumption. Let the reset
+            # reports drain before sending motion in the opposite direction.
+            time.sleep(getattr(self, "mouse_settle_pause", 0))
             self.pointer = (0, 0)
         dx, dy = x - self.pointer[0], y - self.pointer[1]
         while dx or dy:
             ax, ay = max(-32, min(32, dx)), max(-32, min(32, dy))
             self.monitor(f"mouse_move {ax} {ay}")
             dx, dy = dx - ax, dy - ay
-            time.sleep(.02)
+            time.sleep(getattr(self, "mouse_event_pause", .02))
+        time.sleep(getattr(self, "mouse_settle_pause", 0))
         for _ in range(2 if double else 1):
             self.monitor("mouse_button 1")
             time.sleep(.06)

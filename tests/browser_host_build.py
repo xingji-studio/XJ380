@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import subprocess
+from i18n_test_support import build_i18n_object
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +65,8 @@ def build_litehtml(work, sanitize=True, jobs=4):
         return output
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        return list(pool.map(compile_one, sources))
+        objects = list(pool.map(compile_one, sources))
+    return objects + [build_i18n_object(work)]
 
 
 def build_quickjs(work, sanitize=True, jobs=4):
@@ -74,7 +76,7 @@ def build_quickjs(work, sanitize=True, jobs=4):
     work.mkdir(parents=True, exist_ok=True)
     engine = ROOT / "third_party/quickjs"
     sources = [engine / name for name in ("quickjs.c", "libregexp.c", "libunicode.c", "cutils.c", "dtoa.c")]
-    sources += [ROOT / "user/browser/browser_js.cpp"]
+    sources += [ROOT / "user/browser/browser_js.cpp", ROOT / "tests/browser_random_adapter.cpp"]
     math_source = ROOT / "user/browser/browser_js_math.c"
     sources += [math_source]
     math_headers = [ROOT / "user/browser" / name for name in

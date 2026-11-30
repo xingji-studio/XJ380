@@ -25,6 +25,7 @@ static UINT64 mock_free_memory = 4ULL * 1024 * 1024 * 1024;
 void xapi_CreateWindow(HDLE *window, XWINDOW *) { *window = 1; }
 void xapi_SetIcon(HDLE, char *) {}
 void SetMsgPrcor(HDLE, MsgPrcor) {}
+int SetTimedMsgPrcor(HDLE, MsgPrcor) { return 1; }
 void xapi_SetWindowTitle(HDLE, char *) {}
 void xapi_DrawText(HDLE, UINT32, UINT32, char *, UINT32, UINT32) {}
 void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool) {}
@@ -83,6 +84,7 @@ static void reset()
     g_load_requested = g_scan_requested = false;
     g_message_read = g_message_write = 0;
     g_last_click_ns = 0;
+    g_last_click_valid = false;
     g_double_click_ns = 500000000;
     mock_stop = false;
     mock_width = 400;
@@ -102,7 +104,7 @@ static void startup(int argc, char **argv)
 
 static void message(UINT64 type, int x, int y)
 {
-    handle_message({type, (UINT64)x, (UINT64)y});
+    handle_message({type, (UINT64)x, (UINT64)y, xapi_GetTimeNano()});
 }
 
 int main(int argc, char **argv)
@@ -217,6 +219,28 @@ int main(int argc, char **argv)
     message(MSG_LBUTTONUP, 440, 260);
     message(MSG_LBUTTON, 440, 260);
     assert(!g_view.fit && g_view.scale == 1);
+
+    auto timed_click = [](UINT64 captured) {
+        for (UINT64 type : {UINT64(MSG_LBUTTON_PRESS), UINT64(MSG_LBUTTONUP), UINT64(MSG_LBUTTON)})
+            picturer_message_proc(xpointer_message_type(type, 1), captured,
+                                  xpointer_message_position(440, 260));
+    };
+    execute_command(CommandFit);
+    timed_click(0); process_messages();
+    mock_now += 3000000000ULL;
+    timed_click(150000000ULL); process_messages();
+    assert(!g_view.fit && g_view.scale == 1); // Capture time survives both delivery and main-loop delay.
+    timed_click(300000000ULL); process_messages();
+    assert(!g_view.fit); // A third click cannot toggle fit again.
+    execute_command(CommandFit);
+    timed_click(1000000000ULL); timed_click(2200000000ULL); process_messages();
+    assert(g_view.fit); // Batched slow clicks stay single.
+    timed_click(2350000000ULL); process_messages(); assert(!g_view.fit);
+    execute_command(CommandFit);
+    timed_click(3000000000ULL);
+    picturer_message_proc(xpointer_message_type(MSG_POINTER_CANCEL, 2), 3100000000ULL, 0);
+    timed_click(3150000000ULL); process_messages(); assert(g_view.fit);
+    timed_click(3300000000ULL); process_messages(); assert(!g_view.fit);
 
     // Exercise the actual callback ring under backpressure; the final release
     // must survive a stream longer than the queue capacity.

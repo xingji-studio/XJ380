@@ -409,7 +409,9 @@ static void tests()
     {
         for (const char *path : {"/system/resources", "/SYSTEM/RESOURCES/icon/folder.png",
                                  "/system/resources/font/XJ380F.ttf", "/system/resources-extra/a",
-                                 "/etc", "/ETC/ssl/certs/ca-certificates.crt", "/etc/nested/settings.conf"})
+                                 "/etc", "/ETC/ssl/certs/ca-certificates.crt", "/etc/nested/settings.conf",
+                                 "/lib", "/lib64/ld-linux-x86-64.so.2", "/usr/lib/libc.so.6",
+                                 "/usr/lib64/glibc-hwcaps/libm.so.6"})
         {
             for (int operation : {IME_FILE_READ, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_EXPORT})
                 assert(allowed(nullptr, path, operation, bits));
@@ -421,7 +423,19 @@ static void tests()
     assert(!allowed(nullptr, "/system/resource/icon/folder.png", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/etc/../config/README.md", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/etcetera/settings.conf", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/library/private", IME_FILE_READ, 0));
+    assert(!allowed(nullptr, "/usr/library/private", IME_FILE_READ, 0));
     assert(!allowed(nullptr, "/system/resources/icon/folder.png", IME_FILE_MOUNT, XPERM_ALL));
+    Node iso_mount{&root, file_dir, "/mnt/disc"};
+    assert(allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_CS | XPERM_NV));
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_CS));
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_NV));
+    Node mount_root{&root, file_dir, "/mnt"}, mount_prefix{&root, file_dir, "/mnt-other/disc"};
+    assert(!allowed(&mount_root, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    assert(!allowed(&mount_prefix, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    task.permission_profile_owner = "tester";
+    assert(!allowed(&iso_mount, nullptr, IME_FILE_MOUNT, XPERM_ALL));
+    task.permission_profile_owner = nullptr;
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_READ, XPERM_NV));

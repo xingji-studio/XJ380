@@ -28,6 +28,8 @@ const COLOR_BG: u32 = 0x0b0f14ff;
 const COLOR_FG: u32 = 0xe6edf3ff;
 const PTY_CHUNK: usize = 1024;
 const DEFAULT_SHELL: *const c_char = c"/usr/bin/bash".as_ptr();
+mod busyterm_shell;
+use busyterm_shell::ShellStartup;
 const BUSYBOX_PATH: *const c_char = c"/apps/busybox/busybox".as_ptr();
 const RESIZE_DEBOUNCE_NS: u64 = 30_000_000;
 
@@ -240,6 +242,8 @@ static VTERM_CALLBACKS: VTermScreenCallbacks = VTermScreenCallbacks {
 
 static mut G_WINDOW: Hdl = 0;
 static mut G_CHILD_PID: c_int = -1;
+static mut G_READY_PIPE: c_int = -1;
+static mut G_SHELL_STARTUP: ShellStartup = ShellStartup::new(false);
 static mut G_PTY_MASTER: c_int = -1;
 static mut G_SPAWN_ERROR: c_int = 0;
 static mut G_SPAWN_STAGE: *const c_char = c"start".as_ptr();
@@ -262,6 +266,8 @@ static mut G_TERMINAL_PAINTED: bool = false;
 static mut G_LANGUAGE: c_int = rust_i18n::XJ380_LANGUAGE_ZH_CN;
 static mut ENV_USERNAME: [u8; 64] = [0; 64];
 static mut ENV_HOME: [u8; 104] = [0; 104];
+static mut ENV_SYNC_HOME: [u8; 112] = [0; 112];
+static mut ENV_NATIVE_KEYS: [u8; 65560] = [0; 65560];
 static mut ENV_USER: [u8; 80] = [0; 80];
 static mut ENV_LOGNAME: [u8; 88] = [0; 88];
 static mut ENV_PS1: [u8; 180] = [0; 180];
@@ -314,6 +320,8 @@ unsafe extern "C" {
     fn xapi_RefreshWindow(handle: Hdl);
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_GetCurrentUser(user_info: *mut UserInfo);
+    fn xapi_OutputSerial(message: *mut c_char);
+    fn xapi_Sleep(milliseconds: u64);
 
     fn malloc(size: SizeT) -> *mut c_void;
     fn realloc(ptr: *mut c_void, size: SizeT) -> *mut c_void;
@@ -327,6 +335,7 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, len: SizeT) -> SSizeT;
     fn write(fd: c_int, buf: *const c_void, len: SizeT) -> SSizeT;
     fn fork() -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
     fn dup2(fd: c_int, newfd: c_int) -> c_int;
     fn execve(filename: *const c_char, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -361,12 +370,8 @@ fn current_language() -> c_int {
     unsafe { G_LANGUAGE }
 }
 
-fn tr_bytes(zh_cn: &'static [u8], en_us: &'static [u8]) -> &'static [u8] {
-    rust_i18n::tr_bytes_lang(current_language(), zh_cn, en_us)
-}
-
-fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
-    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
+fn tr_key(key: &'static core::ffi::CStr) -> &'static core::ffi::CStr {
+    rust_i18n::tr_key_lang(current_language(), key)
 }
 
 fn c_strlen(s: *const c_char) -> usize {
@@ -528,6 +533,26 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
         let username_ptr = ENV_USERNAME.as_ptr() as *const c_char;
 
         ENV_HOME = build_kv::<104>(b"HOME=/users/", username_ptr);
+        ENV_SYNC_HOME = build_kv::<112>(b"XJ380_ENV_HOME=/users/", username_ptr);
+        // Record native provenance separately from Linux bootstrap defaults.
+        // Bash can then preserve later Linux overrides even if the worker has
+        // not published its first complete data slot at shell startup.
+        ENV_NATIVE_KEYS.fill(0);
+        let mut key_pos = 0usize;
+        append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, b"XJ380_NATIVE_KEYS=");
+        for i in 0..env_count(envp) {
+            let entry = *envp.add(i);
+            let mut length = 0usize;
+            while *entry.add(length) != 0 && *entry.add(length) != b'=' as c_char {
+                length += 1;
+            }
+            if *entry.add(length) == b'=' as c_char {
+                for j in 0..length {
+                    append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, &[*entry.add(j) as u8]);
+                }
+                append_bytes(&mut ENV_NATIVE_KEYS, &mut key_pos, b":");
+            }
+        }
         ENV_USER = build_kv::<80>(b"USER=", username_ptr);
         ENV_LOGNAME = build_kv::<88>(b"LOGNAME=", username_ptr);
         ENV_PS1.fill(0);
@@ -540,9 +565,11 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
             b"@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\\\$ ",
         );
 
-        let extras: [(&[u8], *mut c_char); 9] = [
+        let extras: [(&[u8], *mut c_char); 11] = [
             (b"TERM", c"TERM=xterm-256color".as_ptr() as *mut c_char),
             (b"HOME", ENV_HOME.as_mut_ptr() as *mut c_char),
+            (b"XJ380_ENV_HOME", ENV_SYNC_HOME.as_mut_ptr() as *mut c_char),
+            (b"XJ380_NATIVE_KEYS", ENV_NATIVE_KEYS.as_mut_ptr() as *mut c_char),
             (b"USER", ENV_USER.as_mut_ptr() as *mut c_char),
             (b"LOGNAME", ENV_LOGNAME.as_mut_ptr() as *mut c_char),
             (b"HOSTNAME", c"HOSTNAME=localhost".as_ptr() as *mut c_char),
@@ -571,6 +598,10 @@ fn build_shell_env(envp: *mut *mut c_char) -> *mut *mut c_char {
             // SHELL describes the program we launch, even when inherited from another shell.
             *child_env.add(out) = if c_starts_with_env_key(*envp.add(i), b"SHELL") {
                 c"SHELL=/usr/bin/bash".as_ptr() as *mut c_char
+            } else if c_starts_with_env_key(*envp.add(i), b"XJ380_ENV_HOME") {
+                ENV_SYNC_HOME.as_mut_ptr() as *mut c_char
+            } else if c_starts_with_env_key(*envp.add(i), b"XJ380_NATIVE_KEYS") {
+                ENV_NATIVE_KEYS.as_mut_ptr() as *mut c_char
             } else {
                 *envp.add(i)
             };
@@ -1018,10 +1049,7 @@ fn terminal_write_chunk(buf: *const c_char, len: i32, flush_damage: bool) -> boo
                 G_WINDOW,
                 TERM_LEFT_X,
                 TERM_TOP_Y,
-                tr_cstr(
-                    c"busyterm：libvterm 初始化失败".as_ptr(),
-                    c"busyterm: libvterm initialization failed".as_ptr(),
-                ),
+                tr_key(c"busyterm.error.busyterm_libvterm_initialization_fai_3afd6e3a").as_ptr() as *mut c_char,
                 COLOR_FG,
             );
             return true;
@@ -1379,7 +1407,7 @@ fn handle_terminal_input(type_: u64, h_data: u64, l_data: u64) {
     }
 }
 
-fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
+fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
     unsafe {
         G_SPAWN_ERROR = 0;
         G_SPAWN_STAGE = c"posix_openpt".as_ptr();
@@ -1412,6 +1440,16 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
             return -1;
         }
 
+        let mut ready_pipe = [-1; 2];
+        if !rescue {
+            G_SPAWN_STAGE = c"pipe".as_ptr();
+            if pipe(ready_pipe.as_mut_ptr()) < 0 {
+                G_SPAWN_ERROR = errno;
+                close(G_PTY_MASTER);
+                G_PTY_MASTER = -1;
+                return -1;
+            }
+        }
         G_SPAWN_STAGE = c"fork".as_ptr();
         sync_pty_window_size();
         let pid = fork();
@@ -1428,44 +1466,75 @@ fn spawn_busybox(envp: *mut *mut c_char) -> c_int {
                 close(slave);
             }
             close(G_PTY_MASTER);
+            if !rescue {
+                close(ready_pipe[0]);
+                // The trusted --rcfile writes one byte once the dynamic loader
+                // and Bash have started, before any user .bashrc can exit.
+                if dup2(ready_pipe[1], 9) < 0 { exit(126); }
+                if ready_pipe[1] != 9 { close(ready_pipe[1]); }
+            }
 
             let child_env = build_shell_env(envp);
             if child_env.is_null() {
-                let message = b"busyterm: cannot allocate shell environment\n";
+                let message = tr_key(c"busyterm.error.shell_environment").to_bytes();
                 write(2, message.as_ptr() as *const c_void, message.len());
                 exit(126);
             }
 
-            // /bin/sh may be dash. The interactive prompt and editing require Bash or BusyBox ash.
-            let mut bash_argv = [c"bash".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
-            execve(DEFAULT_SHELL, bash_argv.as_mut_ptr(), child_env);
-            let bash_error = errno;
-            for i in 0..env_count(child_env) {
-                if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
-                    *child_env.add(i) = c"SHELL=/apps/busybox/busybox".as_ptr() as *mut c_char;
+            // /bin/sh may be dash. Keep the interactive Bash/BusyBox behavior.
+            if rescue {
+                for i in 0..env_count(child_env) {
+                    if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
+                        *child_env.add(i) = c"SHELL=/apps/busybox/busybox".as_ptr() as *mut c_char;
+                    }
                 }
+                let mut argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
+                execve(BUSYBOX_PATH, argv.as_mut_ptr(), child_env);
+            } else {
+                let mut argv = [c"bash".as_ptr() as *mut c_char, c"--rcfile".as_ptr() as *mut c_char,
+                    c"/system/resources/busyterm/bashrc".as_ptr() as *mut c_char,
+                    c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
+                execve(DEFAULT_SHELL, argv.as_mut_ptr(), child_env);
             }
-            let mut ash_argv = [c"sh".as_ptr() as *mut c_char, c"-i".as_ptr() as *mut c_char, ptr::null_mut()];
-            execve(BUSYBOX_PATH, ash_argv.as_mut_ptr(), child_env);
-            let busybox_error = errno;
+            let exec_error = errno;
             let mut message = [0u8; 160];
             let mut pos = 0usize;
-            append_bytes(&mut message, &mut pos, b"busyterm: exec /usr/bin/bash failed, errno=");
-            append_i32(&mut message, &mut pos, bash_error);
-            append_bytes(&mut message, &mut pos, b"; exec /apps/busybox/busybox sh failed, errno=");
-            append_i32(&mut message, &mut pos, busybox_error);
+            let key = if rescue { c"busyterm.error.exec_busybox" } else { c"busyterm.error.exec_bash" };
+            append_bytes(&mut message, &mut pos, tr_key(key).to_bytes());
+            append_i32(&mut message, &mut pos, exec_error);
             append_bytes(&mut message, &mut pos, b"\n");
             write(2, message.as_ptr() as *const c_void, pos);
             exit(127);
         }
         if pid < 0 {
             G_SPAWN_ERROR = errno;
+            if !rescue { close(ready_pipe[0]); close(ready_pipe[1]); }
             close(G_PTY_MASTER);
             G_PTY_MASTER = -1;
             return -1;
         }
+        G_SHELL_STARTUP = ShellStartup::new(rescue);
+        if !rescue {
+            close(ready_pipe[1]);
+            G_READY_PIPE = ready_pipe[0];
+        }
         G_CHILD_PID = pid;
         pid
+    }
+}
+
+fn service_shell_ready() {
+    unsafe {
+        if G_READY_PIPE < 0 { return; }
+        let mut pfd = PollFd { fd: G_READY_PIPE, events: POLLIN | POLLHUP, revents: 0 };
+        if poll(&mut pfd, 1, 0) <= 0 || pfd.revents & (POLLIN | POLLHUP) == 0 { return; }
+        let mut value = 0u8;
+        let count = read(G_READY_PIPE, &mut value as *mut u8 as *mut c_void, 1);
+        if count == 1 && (*(&raw mut G_SHELL_STARTUP)).acknowledge(value) {
+            xapi_OutputSerial(c"busyterm: bash ready\n".as_ptr() as *mut c_char);
+        }
+        close(G_READY_PIPE);
+        G_READY_PIPE = -1;
     }
 }
 
@@ -1510,15 +1579,12 @@ fn write_spawn_error() {
     append_bytes(
         &mut msg,
         &mut pos,
-        tr_bytes(
-            "busyterm：启动 Shell 失败，阶段 ".as_bytes(),
-            b"busyterm: failed to start Shell at stage ",
-        ),
+        tr_key(c"busyterm.error.busyterm_failed_to_start_shell_at_st_8ac65534").to_bytes(),
     );
     unsafe {
         append_cstr(&mut msg, &mut pos, G_SPAWN_STAGE);
     }
-    append_bytes(&mut msg, &mut pos, tr_bytes(" 错误码=".as_bytes(), b" error="));
+    append_bytes(&mut msg, &mut pos, tr_key(c"busyterm.error.error_9ded5bc5").to_bytes());
     unsafe {
         append_i32(&mut msg, &mut pos, G_SPAWN_ERROR);
     }
@@ -1534,7 +1600,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
         let mut win = XWindow {
             width: BUSY_WIDTH as u32,
             height: BUSY_HEIGHT as u32,
-            title: tr_cstr(c"终端".as_ptr(), c"Terminal".as_ptr()),
+            title: tr_key(c"busyterm.window.terminal_1f8e3739").as_ptr() as *mut c_char,
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
         xapi_CreateWindow(&raw mut G_WINDOW, &mut win);
@@ -1551,7 +1617,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
         terminal_resize(BUSY_WIDTH, BUSY_HEIGHT);
         xapi_RefreshWindow(G_WINDOW);
 
-        if spawn_busybox(envp) < 0 {
+        if spawn_shell(envp, false) < 0 {
             write_spawn_error();
             xapi_RefreshWindow(G_WINDOW);
         }
@@ -1560,20 +1626,36 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
             service_pending_resize(false);
             service_terminal_events();
             drain_pty_output();
+            service_shell_ready();
             if G_CHILD_PID > 0 {
                 let mut status = 0;
                 if waitpid(G_CHILD_PID, &mut status, WNOHANG) == G_CHILD_PID {
                     G_CHILD_PID = -1;
-                    let exited = tr_bytes("\n[Shell 已退出]\n".as_bytes(), b"\n[Shell exited]\n");
-                    terminal_write(exited.as_ptr() as *const c_char, exited.len() as i32);
-                    xapi_RefreshWindow(G_WINDOW);
+                    // Drain any final readiness byte before classifying exit 127.
+                    service_shell_ready();
+                    drain_pty_output();
                     if G_PTY_MASTER >= 0 {
                         close(G_PTY_MASTER);
                         G_PTY_MASTER = -1;
                     }
+                    if G_READY_PIPE >= 0 { close(G_READY_PIPE); G_READY_PIPE = -1; }
+                    if (*(&raw const G_SHELL_STARTUP)).should_rescue(status) {
+                        let message = tr_key(c"busyterm.status.rescue_shell").to_bytes();
+                        terminal_write(message.as_ptr() as *const c_char, message.len() as i32);
+                        xapi_OutputSerial(c"busyterm: starting static BusyBox rescue shell\n".as_ptr() as *mut c_char);
+                        if spawn_shell(envp, true) < 0 { write_spawn_error(); }
+                    } else {
+                        let exited = tr_key(c"busyterm.status.shell_exited_8842f8b1").to_bytes();
+                        terminal_write(exited.as_ptr() as *const c_char, exited.len() as i32);
+                        xapi_OutputSerial(c"busyterm: shell exited\n".as_ptr() as *mut c_char);
+                    }
+                    xapi_RefreshWindow(G_WINDOW);
                 }
             }
-            core::arch::asm!("pause");
+            // Polling the PTY and child status without blocking burns a CPU
+            // even at an idle prompt. Keep GUI input latency bounded while
+            // allowing the shell, message delivery and serial worker to run.
+            xapi_Sleep(1);
         }
     }
 }

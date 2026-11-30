@@ -28,6 +28,7 @@ struct thread_control_block
     uint64_t tid;
     struct { uint64_t rip; } context0;
     fpu_context_t fpu_context;
+    bool kernel_exit_pending;
 };
 using tcb_t = thread_control_block *;
 struct spin_t { bool held; };
@@ -78,6 +79,19 @@ static void send_eoi()
 static void write_serial_fmt(const char *, ...) {}
 #define likely(value) (value)
 struct registers_t {};
+static bool scheduler_is_enabled()
+{
+    return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;
+}
+static unsigned signal_deliveries;
+static const void *delivered_fpu;
+static void signal_deliver_interrupt(registers_t *, const void *image)
+{
+    assert(!get_current_cpu()->scheduler_queue->lock.held && scheduler_is_enabled());
+    ++signal_deliveries;
+    delivered_fpu = image;
+}
+
 static process_control_block kernel_process{RUNNING, nullptr};
 pcb_t kernel_group = &kernel_process;
 bool scheduler_task_referenced(tcb_t);
@@ -97,6 +111,8 @@ static lock_queue queues[MAX_CPU_NUM];
 static lock_node nodes[3];
 static void reset()
 {
+    signal_deliveries = 0;
+    delivered_fpu = nullptr;
     unlock_hook = nullptr;
     eoi_hook = nullptr;
     current_cpu = 0;
@@ -187,6 +203,7 @@ int main()
     memset(&tasks[1].fpu_context, 0xb2, sizeof(entry_fpu));
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
     assert(cpus[0].current_task == &tasks[1]);
+    assert(signal_deliveries == 0); // Old stack still belongs to the interrupted task.
     for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x36);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0xb2);
 
@@ -200,12 +217,14 @@ int main()
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
     assert(cpus[0].current_task == &tasks[0] && cpus[0].scheduler_disable_depth == 2);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x47);
+    assert(signal_deliveries == 0);
 
     reset();
     memset(&entry_fpu, 0x58, sizeof(entry_fpu));
     scheduler_boot_ready = false;
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x58);
+    assert(signal_deliveries == 0);
     for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x58);
 
     reset();
@@ -213,5 +232,15 @@ int main()
     cpus[0].current_task = nullptr;
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x69);
+    assert(signal_deliveries == 0);
+
+    reset();
+    cpus[0].scheduler_ticks = 0; // Ordinary user execution before its next switch.
+    memset(&entry_fpu, 0x7a, sizeof(entry_fpu));
+    eoi_hook = [] { memset(&tasks[0].fpu_context, 0xee, sizeof(fpu_context_t)); };
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(cpus[0].current_task == &tasks[0]);
+    assert(signal_deliveries == 1 && delivered_fpu == &entry_fpu);
+    for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x7a);
     puts("Scheduler selected/current/previous stack references passed");
 }

@@ -1,4 +1,7 @@
 #include <graphics/window/paint.h>
+#include <graphics/window/paint_batch.h>
+#include <graphics/window_gpu.h>
+#include <graphics/retained_image.h>
 #include <errno.h>
 #include <krlibc.h>
 #include <cpu/lock.h>
@@ -26,6 +29,7 @@ struct PaintState
     PaintControls *controls;
     uint64_t controls_generation, frame_controls_generation;
     bool manages_controls;
+    PaintBatch *fill_batch;
 };
 
 static spin_t paint_lock = SPIN_INIT;
@@ -47,6 +51,7 @@ static void release_state(PaintState *state)
     if (destroy)
     {
         destroy_paint_controls(state->controls);
+        paint_batch_destroy(state->fill_batch);
         free(state->target.buffer);
         free(state);
     }
@@ -80,6 +85,7 @@ bool window_paint_render_control(SHEET *sheet, int x, int y, int width, int heig
     if (!sheet || x < 0 || y < 0 || width <= 0 || height <= 0 || width > (int)sheet->width ||
         height > (int)sheet->height || x > (int)sheet->width - width || y > (int)sheet->height - height)
         return false;
+    if (window_gpu_materialize_sheet(sheet)) return false;
     SHEET target = {};
     target.width = width;
     target.height = height;
@@ -153,15 +159,79 @@ WindowPaintCall::~WindowPaintCall()
     release_state((PaintState *)state);
 }
 
+static G2DSurfaceView paint_view(PaintState *state)
+{
+    G2DSurfaceView view{};
+    g2d_view_init_packed(&view, state->target.buffer, state->target.width, state->target.height,
+                         G2D_RGBA8888, G2D_ACCESS_READ_WRITE);
+    return view;
+}
+
 WINDOW_HANDLE *window_paint_resolve(uint64_t handle)
 {
     // The graphics syscall guard pins the state until the entire draw returns,
     // including image decoding and text rendering outside all metadata locks.
     PaintState *state = acquire_surface(handle);
     if (!state) return NULL;
-    WINDOW_HANDLE *result = &state->target_handle;
+    const bool ready = paint_batch_flush(state->fill_batch, paint_view(state));
+    WINDOW_HANDLE *result = ready ? &state->target_handle : nullptr;
     release_state(state);
     return result;
+}
+
+WINDOW_HANDLE *window_paint_resolve_deferred(uint64_t handle)
+{
+    PaintState *state = acquire_surface(handle);
+    if (!state) return NULL;
+    WINDOW_HANDLE *result = paint_batch_failed(state->fill_batch) ? nullptr : &state->target_handle;
+    release_state(state);
+    return result;
+}
+
+static PaintState *acquire_target(const SHEET *sheet)
+{
+    PaintState *state = nullptr;
+    tcb_t task = get_current_task();
+    spin_lock(&paint_lock);
+    for (PaintState *entry = paint_states; entry; entry = entry->next)
+        if (&entry->target == sheet && entry->active && !entry->retired && entry->thread == task)
+        {
+            state = entry;
+            ++state->references;
+            break;
+        }
+    spin_unlock(&paint_lock);
+    return state;
+}
+
+bool window_paint_fills(WINDOW_HANDLE *handle, const G2DRect *rects, uint32_t count, G2DColor color)
+{
+    if (!handle || !handle->is_paint_surface) return false;
+    PaintState *state = acquire_target(handle->WindowNodePtr->w_sheet);
+    if (!state) return false;
+    bool recorded = paint_batch_fills(&state->fill_batch, paint_view(state), rects, count, color);
+    release_state(state);
+    return recorded;
+}
+
+bool window_paint_image(SHEET *sheet, int32_t x, int32_t y, const G2DSurfaceView &source,
+                        const G2DRect &rect, uint32_t type, uint32_t mode)
+{
+    PaintState *state = acquire_target(sheet);
+    if (!state) return false;
+    bool recorded = paint_batch_image(&state->fill_batch, paint_view(state), x, y, source, rect, type, mode);
+    release_state(state);
+    return recorded;
+}
+
+bool window_paint_flush(WINDOW_HANDLE *handle)
+{
+    if (!handle || !handle->is_paint_surface) return true;
+    PaintState *state = acquire_target(handle->WindowNodePtr->w_sheet);
+    if (!state) return false;
+    const bool ready = paint_batch_flush(state->fill_batch, paint_view(state));
+    release_state(state);
+    return ready;
 }
 
 bool window_paint_refresh(WINDOW_HANDLE *handle, int x1, int y1, int x2, int y2)
@@ -197,6 +267,29 @@ static WINDOWLS *owned_window(uint64_t handle, pcb_t owner)
         if (window->ime_user_handle == handle && window->w_task && window->w_task->parent_group == owner)
             return window;
     return NULL;
+}
+
+static void snapshot_paint_frame(void *destination, const void *source, uint32_t sheet_width, uint32_t sheet_height,
+                                  uint32_t left, uint32_t top, uint32_t width, uint32_t height)
+{
+    // Skip the overlap owned by the retained GPU image. The CPU backing
+    // supplies the frame and any newly exposed client pixels after resize.
+    auto       *out    = static_cast<uint8_t *>(destination);
+    const auto *in     = static_cast<const uint8_t *>(source);
+    const size_t pitch = size_t(sheet_width) * sizeof(SHEET_BUFFER);
+    const size_t right = size_t(left + width) * sizeof(SHEET_BUFFER);
+    const size_t side  = size_t(left) * sizeof(SHEET_BUFFER);
+    if (top) memcpy(out, in, size_t(top) * pitch);
+    if (side || right < pitch)
+        for (uint32_t y = top; y < top + height; ++y)
+        {
+            const size_t offset = size_t(y) * pitch;
+            if (side) memcpy(out + offset, in + offset, side);
+            if (right < pitch) memcpy(out + offset + right, in + offset + right, pitch - right);
+        }
+    const size_t bottom = size_t(top + height) * pitch;
+    if (top + height < sheet_height)
+        memcpy(out + bottom, in + bottom, size_t(sheet_height - top - height) * pitch);
 }
 
 static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
@@ -279,18 +372,54 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
         }
         if (state->capacity >= bytes)
         {
+            bool retained_client = false;
+            G2DRect retained_overlap{};
             window_lifetime_lock();
             window = owned_window(handle, task->parent_group);
             spin_lock(&paint_lock);
             bool usable = !state->retired && caller_alive(task);
             spin_unlock(&paint_lock);
+            if (usable && window == state->window && window->w_sheet && window->width == width &&
+                window->height == height && window->w_sheet->width == sheet_width &&
+                window->w_sheet->height == sheet_height)
+            {
+                WindowGpuLayer layer{};
+                lock_sheet_manager();
+                window_gpu_snapshot_locked(window->w_sheet, &layer);
+                unlock_sheet_manager();
+                if (layer.image)
+                {
+                    G2DSurface *seed = gfx_retained_image_surface(layer.image);
+                    G2DSurfaceDesc desc{};
+                    const int left = (window->type == XWIN_NORMAL) ? 12 : 0;
+                    const int top = (window->type == XWIN_NORMAL) ? 27 : 0;
+                    if (layer.preserve_alpha && layer.x == left && layer.y == top &&
+                        layer.source.width <= width && layer.source.height <= height &&
+                        g2d_surface_describe(seed, &desc) == G2D_OK)
+                    {
+                        retained_overlap = {left, top, layer.source.width, layer.source.height};
+                        const bool same_frame = layer.source.x == left && layer.source.y == top &&
+                            layer.source.width == width && layer.source.height == height &&
+                            desc.width == sheet_width && desc.height == sheet_height;
+                        retained_client = same_frame ? paint_batch_seed(&state->fill_batch, seed, layer.source)
+                            : paint_batch_seed_resized(&state->fill_batch, seed, layer.source, retained_overlap);
+                    }
+                    if (!retained_client && window_gpu_materialize(window)) usable = false;
+                }
+                window_gpu_release_layer(&layer);
+            }
             if (usable && window == state->window && window->width == width && window->height == height &&
                 window->w_sheet && window->w_sheet->width == sheet_width && window->w_sheet->height == sheet_height)
             {
                 lock_sheet_manager();
                 state->source = window->w_sheet;
                 state->source_generation = state->source->buffer_generation;
-                memcpy(state->target.buffer, state->source->buffer, bytes);
+                if (retained_client)
+                    snapshot_paint_frame(state->target.buffer, state->source->buffer, sheet_width, sheet_height,
+                                         retained_overlap.x, retained_overlap.y,
+                                         retained_overlap.width, retained_overlap.height);
+                else
+                    memcpy(state->target.buffer, state->source->buffer, bytes);
                 state->target.width = sheet_width;
                 state->target.height = sheet_height;
                 unlock_sheet_manager();
@@ -318,6 +447,7 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
             window_lifetime_unlock();
         }
     }
+    if (result < 0) paint_batch_discard(state->fill_batch);
     spin_lock(&paint_lock);
     state->preparing = false;
     spin_unlock(&paint_lock);
@@ -336,43 +466,100 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
     }
     int64_t result = commit ? -EAGAIN : 0;
     int bx = 0, by = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    GfxRetainedImage *image = nullptr, *retired_image = nullptr;
     if (commit)
     {
+        WINDOW_HANDLE *drawing = &state->target_handle;
+        x1 = state->explicit_damage ? state->x1 : drawing->dirty_x1;
+        y1 = state->explicit_damage ? state->y1 : drawing->dirty_y1;
+        x2 = state->explicit_damage ? state->x2 : drawing->dirty_x2;
+        y2 = state->explicit_damage ? state->y2 : drawing->dirty_y2;
+        const int left = (state->target_window.type == XWIN_NORMAL) ? 12 : 0;
+        const int top = (state->target_window.type == XWIN_NORMAL) ? 27 : 0;
+        const int right = left + int(state->target_window.width);
+        const int bottom = top + int(state->target_window.height);
+        if (x1 < left) x1 = left;
+        if (y1 < top) y1 = top;
+        if (x2 > right) x2 = right;
+        if (y2 > bottom) y2 = bottom;
+        bool ready = true;
+        // A partial device publication inherits the old immutable image and
+        // clips every recorded write to exactly the selected damage. Private
+        // drawing outside that rectangle must remain unpublished.
+        if (!state->controls && x1 < x2 && y1 < y2)
+        {
+            G2DSurface *completed = nullptr;
+            const bool    full      = x1 == left && y1 == top && x2 == right && y2 == bottom;
+            const G2DRect publication{x1, y1, uint32_t(x2 - x1), uint32_t(y2 - y1)};
+            if (paint_batch_complete_device(state->fill_batch, paint_view(state), &completed,
+                                            full ? nullptr : &publication) == G2D_OK)
+            {
+                ready = gfx_retained_image_from_surface(completed, &image) == G2D_OK;
+                g2d_surface_release(completed);
+                if (!ready) result = -ENOMEM;
+            }
+        }
+        // No metadata lock or window gate spans a fence, snapshot allocation,
+        // readback or replay. A lost GPU seed fails closed instead of exposing
+        // the stale CPU sheet as a supposedly successful new frame.
+        if (ready && !image && !paint_batch_flush(state->fill_batch, paint_view(state)))
+        {
+            ready = false;
+            result = -EIO;
+        }
         window_lifetime_lock();
         WINDOWLS *window = owned_window(handle, state->owner);
         spin_lock(&paint_lock);
         bool controls_current = !state->retired && state->controls_generation == state->frame_controls_generation;
         spin_unlock(&paint_lock);
-        if (window == state->window && window->w_sheet == state->source && controls_current)
+        if (ready && window == state->window && window->w_sheet == state->source && controls_current)
         {
+            uint64_t expected_generation = state->source_generation;
+            lock_sheet_manager();
+            const bool current = window->w_sheet->buffer_generation == expected_generation;
+            unlock_sheet_manager();
+            if (!image && current)
+            {
+                // A partial CPU commit must preserve the previous image's
+                // untouched client pixels before retiring its GPU layer. The
+                // private target may contain drawing outside explicit damage.
+                if (window_gpu_materialize(window))
+                {
+                    ready = false;
+                    result = -EIO;
+                }
+                else expected_generation = window->w_sheet->buffer_generation;
+            }
             lock_sheet_manager();
             SHEET *source = window->w_sheet;
-            if (source->buffer_generation == state->source_generation && source->width == state->target.width &&
+            if (ready && source->buffer_generation == expected_generation && source->width == state->target.width &&
                 source->height == state->target.height)
             {
-                WINDOW_HANDLE *drawing = &state->target_handle;
-                x1 = state->explicit_damage ? state->x1 : drawing->dirty_x1;
-                y1 = state->explicit_damage ? state->y1 : drawing->dirty_y1;
-                x2 = state->explicit_damage ? state->x2 : drawing->dirty_x2;
-                y2 = state->explicit_damage ? state->y2 : drawing->dirty_y2;
-                int left = window->type == XWIN_NORMAL ? 12 : 0;
-                int top = window->type == XWIN_NORMAL ? 27 : 0;
-                int right = left + (int)window->width, bottom = top + (int)window->height;
-                if (x1 < left) x1 = left;
-                if (y1 < top) y1 = top;
-                if (x2 > right) x2 = right;
-                if (y2 > bottom) y2 = bottom;
-                // Pixel copy is the publication boundary, just like compositor
-                // snapshot capture. No rendering, allocation or VFS under this lock.
-                for (int y = y1; y < y2 && x1 < x2; y++)
+                if (image)
                 {
-                    size_t offset = (size_t)y * source->width + x1;
-                    memcpy((SHEET_BUFFER *)source->buffer + offset, (SHEET_BUFFER *)state->target.buffer + offset,
-                           (size_t)(x2 - x1) * sizeof(SHEET_BUFFER));
+                    const WindowGpuLayer layer{image, {left, top, uint32_t(right - left), uint32_t(bottom - top)},
+                                                left, top, true};
+                    if (window_gpu_publish_paint_locked(source, layer, &retired_image)) result = 0;
+                }
+                else
+                {
+                    // Retire a previous native image together with the CPU
+                    // pixels. An older retained scene keeps its own image pin.
+                    if (x1 < x2 && y1 < y2)
+                    {
+                        retired_image = window_gpu_detach_locked(source);
+                        if (retired_image) ++source->buffer_generation;
+                    }
+                    for (int y = y1; y < y2 && x1 < x2; y++)
+                    {
+                        size_t offset = (size_t)y * source->width + x1;
+                        memcpy((SHEET_BUFFER *)source->buffer + offset, (SHEET_BUFFER *)state->target.buffer + offset,
+                               (size_t)(x2 - x1) * sizeof(SHEET_BUFFER));
+                    }
+                    if (x1 < x2 && y1 < y2) sheet_manager_note_mutation();
+                    result = 0;
                 }
                 bx = source->bx; by = source->by;
-                if (x1 < x2 && y1 < y2) sheet_manager_note_mutation();
-                result = 0;
             }
             unlock_sheet_manager();
             if (result == 0 && state->controls)
@@ -381,10 +568,16 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
                 spin_lock(&paint_lock);
                 state->manages_controls = true;
                 spin_unlock(&paint_lock);
+                // A removed/moved dropdown retires its popup after publication,
+                // outside the sheet/paint metadata locks. Identical layouts keep it open.
+                reconcile_dropdown_popup();
             }
         }
         window_lifetime_unlock();
     }
+    gfx_retained_image_release(retired_image);
+    gfx_retained_image_release(image);
+    paint_batch_discard(state->fill_batch);
     spin_lock(&paint_lock);
     PaintControls *retired_controls = state->controls;
     state->controls = NULL;
@@ -401,6 +594,11 @@ static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t addr
 {
     PaintState *state = acquire_surface(token);
     if (!state) return -EBADF;
+    if (!paint_batch_flush(state->fill_batch, paint_view(state)))
+    {
+        release_state(state);
+        return -EIO;
+    }
     int64_t result = -EINVAL;
     XPaintControls request = {};
     XPaintControl *items = NULL;
@@ -441,8 +639,8 @@ static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t addr
                 // exactly as it can after ordinary surface drawing operations.
                 WINDOW_HANDLE &drawing = state->target_handle;
                 drawing.dirty = true;
-                drawing.dirty_x1 = state->target_window.type == XWIN_NORMAL ? 12 : 0;
-                drawing.dirty_y1 = state->target_window.type == XWIN_NORMAL ? 27 : 0;
+                drawing.dirty_x1 = (state->target_window.type == XWIN_NORMAL) ? 12 : 0;
+                drawing.dirty_y1 = (state->target_window.type == XWIN_NORMAL) ? 27 : 0;
                 drawing.dirty_x2 = drawing.dirty_x1 + state->target_window.width;
                 drawing.dirty_y2 = drawing.dirty_y1 + state->target_window.height;
             }
@@ -489,5 +687,9 @@ static void forget_states(WINDOWLS *window, pcb_t process)
     }
 }
 
-void window_paint_forget_window(WINDOWLS *window) { forget_states(window, NULL); }
+void window_paint_forget_window(WINDOWLS *window)
+{
+    if (window) unregister_dropdowns(window->w_sheet);
+    forget_states(window, NULL);
+}
 void window_paint_process_exit(pcb_t process) { forget_states(NULL, process); }

@@ -3,6 +3,7 @@
 #include <input_method.h>
 #include <user/permissions.h>
 #include <user/process_launch.h>
+#include <user/environment.h>
 #include <pipe.h>
 #include <clipboard.h>
 /* Product terminal/user XAPI must stay outside provider CLEAR_RUN. */
@@ -51,6 +52,7 @@
 #include <user/runfile.h>
 #include <user/settings.h>
 #include <user/user.h>
+#include <user/ui_language.h>
 #include <errno.h>
 
 extern UserInfo *current_user;
@@ -59,6 +61,22 @@ extern lock_queue *pcb_group_queue;
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 extern mouse_dec ms_dec;
+
+static int display_session_language = XJ380_LANGUAGE_ZH_CN;
+
+int ui_language_snapshot()
+{
+    // The provider's readiness flag is atomic. It hides the previous account's
+    // preference throughout login/logout, including the migration transaction.
+    if (!user_session_is_ready()) return XJ380_LANGUAGE_ZH_CN;
+    int language = __atomic_load_n(&display_session_language, __ATOMIC_ACQUIRE);
+    return user_session_is_ready() ? language : XJ380_LANGUAGE_ZH_CN;
+}
+
+static void publish_ui_language(int language)
+{
+    __atomic_store_n(&display_session_language, xj380_language_normalize(language), __ATOMIC_RELEASE);
+}
 
 static constexpr uint32_t POWER_CONFIRM_WIDTH  = 420;
 static constexpr uint32_t POWER_CONFIRM_HEIGHT = 142;
@@ -141,7 +159,8 @@ static void p_xapi_free_argv(char **argv)
     free(argv);
 }
 
-static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
+static int p_xapi_copy_argv_from_user(char **user_argv, char ***out, size_t maximum = XAPI_RUN_ARG_MAX,
+                                      size_t byte_limit = 0)
 {
     if (out == NULL) return -EINVAL;
     *out = NULL;
@@ -150,10 +169,11 @@ static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
     page_directory_t *pagedir = xapi_current_pagedir();
     if (pagedir == NULL) return -EFAULT;
 
-    char **argv = (char **)calloc(XAPI_RUN_ARG_MAX + 1, sizeof(char *));
+    char **argv = (char **)calloc(maximum + 1, sizeof(char *));
     if (argv == NULL) return -ENOMEM;
 
-    for (size_t i = 0; i < XAPI_RUN_ARG_MAX; i++)
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < maximum; i++)
     {
         char *user_arg = NULL;
         if (!copy_from_user_pagedir(pagedir, &user_arg, &user_argv[i], sizeof(user_arg)))
@@ -167,6 +187,11 @@ static int p_xapi_copy_argv_from_user(char **user_argv, char ***out)
             return 0;
         }
         int ret = xapi_copy_string_from_user(&argv[i], user_arg, XAPI_USER_STRING_MAX);
+        if (!ret)
+        {
+            total_bytes += strlen(argv[i]) + 1;
+            if (byte_limit && total_bytes > byte_limit) ret = -E2BIG;
+        }
         if (ret < 0)
         {
             p_xapi_free_argv(argv);
@@ -232,6 +257,132 @@ uint64_t do_xapi_UserList(uint64_t buffer, uint64_t max_count)
         return (uint64_t)-EFAULT;
     }
     return (uint64_t)count;
+}
+
+static bool login_language_file(vfs_node_t node)
+{
+    return node && !(node->type & (file_dir | file_symlink | file_block | file_stream | file_pipe | file_socket));
+}
+
+static int login_default_language()
+{
+    int language = XJ380_LANGUAGE_ZH_CN;
+    vfs_node_t node = vfs_open_no_follow(XJ380_LANGUAGE_SEED_PATH);
+    if (login_language_file(node))
+    {
+        char seed[16] = {};
+        uint64_t bytes = node->size;
+        size_t count = bytes < sizeof(seed) - 1 ? (size_t)bytes : sizeof(seed) - 1;
+        if (count && vfs_read(node, seed, 0, count) == count) language = xj380_language_from_code(seed);
+    }
+    if (node) vfs_close(node);
+    return language;
+}
+
+static bool login_language_json_bounded(const char *text)
+{
+    // The shared JSON parser is recursive. Account-owned files must not drive
+    // unbounded kernel-stack recursion before authentication.
+    unsigned depth = 0;
+    bool quoted = false, escaped = false;
+    for (; *text; ++text)
+    {
+        if (quoted)
+        {
+            if (escaped) escaped = false;
+            else if (*text == '\\') escaped = true;
+            else if (*text == '"') quoted = false;
+        }
+        else if (*text == '"') quoted = true;
+        else if (*text == '{' || *text == '[')
+        {
+            if (++depth > 32) return false;
+        }
+        else if (*text == '}' || *text == ']')
+        {
+            if (!depth) return false;
+            --depth;
+        }
+    }
+    return !quoted && !depth;
+}
+
+static int login_account_language(const char *username, int fallback)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "/users/%s/settings.json", username);
+    int language = -1;
+    vfs_node_t node = vfs_open_no_follow(path);
+    uint64_t bytes = node ? node->size : 0;
+    if (login_language_file(node) && bytes > 0 && bytes <= 65535)
+    {
+        size_t length = (size_t)bytes;
+        char *text = (char *)malloc(length + 1);
+        if (text && vfs_read(node, text, 0, length) == length)
+        {
+            text[length] = 0;
+            XJsonDocument document = {};
+            if (!memchr(text, 0, length) && login_language_json_bounded(text) &&
+                xapi_parseJson(text, &document) == XAPI_JSON_PARSE_OK && document.root &&
+                document.root->type == XAPI_JSON_VALUE_OBJECT)
+            {
+                XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
+                if (value && value->type == XAPI_JSON_VALUE_NUMBER)
+                    language = xj380_language_from_number(&value->as.numberValue);
+            }
+            xapi_freeJsonDocument(&document);
+        }
+        free(text);
+    }
+    if (node) vfs_close(node);
+    if (language >= 0) return language;
+
+    snprintf(path, sizeof(path), "/users/%s/settings.dat", username);
+    SettingsDataFileFormat legacy = {};
+    node = vfs_open_no_follow(path);
+    bool valid = login_language_file(node) && node->size >= sizeof(legacy) &&
+                 vfs_read(node, &legacy, 0, sizeof(legacy)) == sizeof(legacy);
+    if (node) vfs_close(node);
+    return valid ? xj380_language_normalize(legacy.Language) : fallback;
+}
+
+uint64_t do_xapi_GetLoginLanguage(uint64_t user_name)
+{
+    if (user_session_is_ready()) return (uint64_t)-EACCES;
+    char *username = NULL;
+    if (user_name)
+    {
+        int error = xapi_copy_string_from_user(&username, (const char *)user_name, 64);
+        if (error < 0) return (uint64_t)(int64_t)error;
+    }
+    if (username && username[0])
+    {
+        // Accept only identities already exposed by UserList. The scoped VFS
+        // policy also checks resolved paths, so links cannot escape the profile.
+        UserInfo *users = (UserInfo *)calloc(128, sizeof(UserInfo));
+        if (!users) { free(username); return (uint64_t)-ENOMEM; }
+        int count = user_session_list(users, 128);
+        bool found = false;
+        for (int i = 0; i < count && i < 128; ++i)
+            if (!strcmp(username, users[i].name)) found = true;
+        free(users);
+        if (!found)
+        {
+            free(username);
+            return (uint64_t)(int64_t)(count < 0 ? count : -ENOENT);
+        }
+    }
+
+    int language;
+    {
+        // The Login scope is used only to read the fixed installation seed
+        // when no account exists. Only the resulting 0..6 ID leaves the kernel.
+        PermissionProfileScope scope(username && username[0] ? username : "Login");
+        language = login_default_language();
+        if (username && username[0]) language = login_account_language(username, language);
+    }
+    free(username);
+    return user_session_is_ready() ? (uint64_t)-EACCES : (uint64_t)language;
 }
 
 uint64_t do_xapi_UserLogin(uint64_t, uint64_t)
@@ -439,6 +590,8 @@ uint64_t do_xapi_GetSystemStats(uint64_t buffer)
 }
 
 static uint32_t control_center_launch_in_progress = 0;
+static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
+                                              char *const *envp);
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
@@ -446,6 +599,12 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
 }
 
 int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
+{
+    return launch_control_center_environment(parent, argv, source, NULL);
+}
+
+static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
+                                              char *const *envp)
 {
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
@@ -474,7 +633,22 @@ int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], Pro
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0) pid = ime_launch_manager(parent, argv, source);
+    if (pid < 0 && !envp) pid = ime_launch_manager(parent, argv, source);
+    else if (pid < 0)
+    {
+        tcb_t task = get_current_task();
+        if (!task) pid = -ESRCH;
+        else
+        {
+            auto previous_role = task->ime_launch_role;
+            task->ime_launch_role = 2;
+            ProcessLaunchOptions options;
+            options.credentials = source;
+            options.envp = envp;
+            pid = create_user_process_with_options((char *)XJ380_CTRLMENU_PATH, parent, argv, options);
+            task->ime_launch_role = previous_role;
+        }
+    }
     // The process table protects the running instance. Release this reservation
     // after both successful and failed launches so a later request can retry.
     __atomic_store_n(&control_center_launch_in_progress, 0, __ATOMIC_RELEASE);
@@ -495,7 +669,7 @@ void do_xapi_Run(char *path)
     free(fpath);
 }
 
-static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL)
 {
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
@@ -512,6 +686,26 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
         free(fpath);
         return (uint64_t)ret;
     }
+    char **kenvp = NULL;
+    ret = p_xapi_copy_argv_from_user(envp, &kenvp, ENVIRONMENT_COUNT_MAX + 1, ENVIRONMENT_FILE_MAX);
+    if (ret < 0)
+    {
+        p_xapi_free_argv(kargv);
+        free(fpath);
+        return (uint64_t)ret;
+    }
+    // Validate limits and syntax before creating a child, including empty envp.
+    EnvironmentTable validated = {};
+    for (size_t i = 0; kenvp && kenvp[i] && !ret; ++i)
+        ret = environment_set(&validated, kenvp[i]);
+    environment_free(validated.values);
+    if (ret < 0)
+    {
+        p_xapi_free_argv(kargv);
+        p_xapi_free_argv(kenvp);
+        free(fpath);
+        return (uint64_t)ret;
+    }
     write_serial_fmt("[busybox-debug] do_xapi_RunArgs fpath=%s\n", fpath);
     if (kargv != NULL)
     {
@@ -522,14 +716,16 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = xj380_launch_control_center_with_credentials(get_current_task()->parent_group, kargv, source);
+        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp);
     else
     {
         ProcessLaunchOptions options;
         options.credentials = source;
+        options.envp = kenvp;
         ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
     }
     p_xapi_free_argv(kargv);
+    p_xapi_free_argv(kenvp);
     free(fpath);
     return (uint64_t)ret;
 }
@@ -542,6 +738,41 @@ uint64_t do_xapi_RunArgs(char *path, char **argv)
 uint64_t do_xapi_SpawnInherited(char *path, char **argv)
 {
     return spawn_from_user(path, argv, XPCS_INHERIT);
+}
+
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp)
+{
+    return spawn_from_user(path, argv, XPCS_VISITOR, envp);
+}
+
+uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload)
+{
+    UserInfo *user = task_effective_user();
+    char username[64];
+    memcpy(username, user->name, sizeof(username));
+    username[sizeof(username) - 1] = 0;
+    int error = reload ? environment_reload(username) : 0;
+    if (error) return (uint64_t)(int64_t)error;
+    size_t count = 0;
+    char **values = environment_for_user(username, &count);
+    if (!values) return (uint64_t)-ENOMEM;
+    size_t length = 1;
+    for (size_t i = 0; i < count; ++i) length += strlen(values[i]) + 1;
+    if (!buffer) { environment_free(values); return length; }
+    if (capacity < length) { environment_free(values); return (uint64_t)-ERANGE; }
+    char *packed = (char *)calloc(length, 1);
+    if (!packed) { environment_free(values); return (uint64_t)-ENOMEM; }
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        size_t size = strlen(values[i]) + 1;
+        memcpy(packed + offset, values[i], size);
+        offset += size;
+    }
+    bool ok = copy_to_user_pagedir(xapi_current_pagedir(), (void *)buffer, packed, length);
+    free(packed);
+    environment_free(values);
+    return ok ? length : (uint64_t)-EFAULT;
 }
 
 uint64_t do_xapi_MapMemory(uint64_t ptr, uint64_t size, uint32_t flags)
@@ -640,7 +871,7 @@ extern int clock_hour_offset;
 
 static int settings_json_normalize_language(int language)
 {
-    return language == XJ380_LANGUAGE_EN_US ? XJ380_LANGUAGE_EN_US : XJ380_LANGUAGE_ZH_CN;
+    return xj380_language_normalize(language);
 }
 
 static bool migrate_settings_resource_path(char *path, size_t capacity)
@@ -884,7 +1115,7 @@ static bool settings_json_write_defaults(const char *username, const XJsonValue 
         value = xapi_jsonObjectGet(existing_root, "language");
         if (value != NULL && value->type == XAPI_JSON_VALUE_NUMBER)
         {
-            language = settings_json_normalize_language((int)value->as.numberValue);
+            language = xj380_language_from_number(&value->as.numberValue);
             has_language = true;
         }
     }
@@ -1038,6 +1269,8 @@ static void migrate_user_settings_after_login(const char *username)
 {
     PermissionProfileScope scope(username);
 
+    publish_ui_language(XJ380_LANGUAGE_ZH_CN);
+
     if (username == NULL || username[0] == '\0') return;
 
     set_mouse_wheel_reverse(false);
@@ -1087,7 +1320,13 @@ static void migrate_user_settings_after_login(const char *username)
     }
     if (json_node != NULL) vfs_close(json_node);
 
-    if (json_valid) settings_apply_wheel_reverse(existing_document.root);
+    if (json_valid)
+    {
+        settings_apply_wheel_reverse(existing_document.root);
+        XJsonValue *value = xapi_jsonObjectGet(existing_document.root, "language");
+        if (value && value->type == XAPI_JSON_VALUE_NUMBER)
+            publish_ui_language(xj380_language_from_number(&value->as.numberValue));
+    }
 
     // Apply once per login, independent of metadata migration and write success.
     // Missing or invalid input keys use defaults without replacing valid values.
@@ -1113,6 +1352,10 @@ static void migrate_user_settings_after_login(const char *username)
         vfs_read(legacy_node, &legacy, 0, sizeof(legacy)) == sizeof(legacy))
         have_legacy = true;
     if (legacy_node != NULL) vfs_close(legacy_node);
+
+    XJsonValue *language = json_valid ? xapi_jsonObjectGet(existing_document.root, "language") : NULL;
+    if (have_legacy && (!language || language->type != XAPI_JSON_VALUE_NUMBER))
+        publish_ui_language(legacy.Language);
 
     if (settings_json_write_defaults(username, json_valid ? existing_document.root : NULL,
                                      have_legacy ? &legacy : NULL))
@@ -1161,6 +1404,13 @@ void do_xapi_FlushTime()
         XJsonValue *timezone = xapi_jsonObjectGet(document.root, "timezone");
         if (timezone != NULL && timezone->type == XAPI_JSON_VALUE_NUMBER)
             clock_hour_offset = (int)timezone->as.numberValue;
+        char session_name[64];
+        if (permissions_session_name(session_name, sizeof(session_name)) && !strcmp(session_name, owner->name))
+        {
+            XJsonValue *language = xapi_jsonObjectGet(document.root, "language");
+            publish_ui_language(language && language->type == XAPI_JSON_VALUE_NUMBER ?
+                                xj380_language_from_number(&language->as.numberValue) : XJ380_LANGUAGE_ZH_CN);
+        }
     }
     xapi_freeJsonDocument(&document);
     free(json_text);

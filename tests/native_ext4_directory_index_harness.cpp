@@ -14,7 +14,7 @@ static bool stable_write(void *context, uint64_t offset, const void *bytes, Size
 
 static WriteDevice disk(Device &device)
 {
-    return {read_device, stable_write, flush_device, &device, device.current.size()};
+    return {read_device, stable_write, flush_device, &device, device.current.size(), nullptr};
 }
 
 static std::vector<std::string> names(const char *path)

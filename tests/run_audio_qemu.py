@@ -18,7 +18,7 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.ninja_build import qemu_cmd
+from tools.ninja_build import SDL_AUDIO_BACKEND, qemu_cmd
 from audio_capture_check import check_capture
 
 
@@ -93,7 +93,9 @@ def main():
     for module in sorted((ROOT / "out").glob("*.sys")):
         run(["mcopy", "-o", "-i", str(disk) + "@@1048576", module, "::/system/mod/" + module.name])
     serial = work / "serial.log"
-    defaults = shlex.split(qemu_cmd())
+    # The CLI explicitly chooses a backend. In particular WAV/none regression
+    # tests must not depend on discovering a working desktop audio service.
+    defaults = shlex.split(qemu_cmd(audio_backend=SDL_AUDIO_BACKEND if args.backend == "sdl" else args.backend))
     backend = defaults[defaults.index("-audiodev") + 1] if args.backend == "sdl" else args.backend + ",id=snd0"
     codec = "hda-output,use-timer=off,audiodev=snd0"
     codec = next((value for value in defaults if value.startswith("hda-") and ",audiodev=" in value), codec)

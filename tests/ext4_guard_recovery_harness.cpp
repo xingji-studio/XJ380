@@ -52,6 +52,7 @@ struct Mount
     BlockAccessToken lease = 0;
     Mount *quarantined_next = nullptr;
     bool quarantined = false;
+    struct { void *data = nullptr; } storage = {}; // Current production mount workspace backing.
 };
 struct Node
 {

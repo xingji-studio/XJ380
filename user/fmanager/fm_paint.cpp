@@ -7,6 +7,7 @@
 #include <xposix/errno.h>
 #include <libsys.h>
 #include <xmount.h>
+#include <xshortcut.h>
 
 char path[1024] = "/";
 
@@ -29,6 +30,8 @@ static const int FM_TILE_GAP = 12;
 static const int FM_TILE_STEP = FM_TILE_HEIGHT + FM_TILE_GAP;
 
 static XMountInfo mount_cache[256];
+static XMountPoint mount_points[XMOUNT_MAX_POINTS];
+static INT64 mount_list_error;
 
 static unsigned pending_damage = FM_RELOAD | FM_LAYOUT;
 static bool dirty_rows[256];
@@ -135,6 +138,12 @@ bool fm_is_mount_view()
     const char *suffix = current_path + 4;
     while (*suffix == '/') ++suffix;
     return *suffix == '\0';
+}
+
+const char *fm_mount_path(int file_index)
+{
+    if (!fm_is_mount_view() || file_index < 0 || file_index >= file_count) return NULL;
+    return mount_points[file_index].path;
 }
 
 int fm_tile_columns()
@@ -417,12 +426,12 @@ static void paint_sidebar()
     xapi_DrawRect(fm_draw_handle(), 0, 120, width, fmr_height - 1, 0xf8f8f8ff, true);
     xapi_DrawLine(fm_draw_handle(), width, 120, width, fmr_height - 1, 0xd6d6d6ff);
     xtext_draw_ui_rect(fm_draw_handle(), 18, FM_HEADER_TOP, width - 30, FM_HEADER_HEIGHT,
-                       fm_tr("常用位置", "Locations"), 10, 0x333333ff);
-    paint_sidebar_item(0, fm_tr("根目录", "Root"), "/");
-    paint_sidebar_item(1, fm_tr("用户", "Users"), "/users");
-    paint_sidebar_item(2, fm_tr("应用", "Apps"), "/apps");
-    paint_sidebar_item(3, fm_tr("系统", "System"), "/system");
-    paint_sidebar_item(4, fm_tr("此电脑", "This PC"), "/mnt");
+                       fm_tr("fmanager.ui.locations", "常用位置"), 10, 0x333333ff);
+    paint_sidebar_item(0, fm_tr("fmanager.ui.root", "根目录"), "/");
+    paint_sidebar_item(1, fm_tr("fmanager.ui.users", "用户"), "/users");
+    paint_sidebar_item(2, fm_tr("fmanager.ui.apps", "应用"), "/apps");
+    paint_sidebar_item(3, fm_tr("fmanager.ui.system", "系统"), "/system");
+    paint_sidebar_item(4, fm_tr("fmanager.ui.this_pc", "此电脑"), "/mnt");
 }
 
 void paint_fm_back()
@@ -482,17 +491,18 @@ static void paint_mount_item(int visible_index)
     xapi_DrawRect(fm_draw_handle(), x, y, x + width - 1, y + FM_TILE_HEIGHT - 1,
                   selected ? 0x9cc7f4ff : 0xe1e5eaff, false);
     fm_draw_icon(x + 12, y + 14, 32, "hard-drive", background);
-    xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 6, width - 70, 26, mount.name, 12, 0x202b38ff);
+    const char *mount_path = mount_points[file_count_base + visible_index].path;
+    const char *name = !strcmp(mount_path, "/") ? fm_tr("fmanager.ui.system_drive", "系统盘") : mount.name;
+    xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 6, width - 70, 26, name, 12, 0x202b38ff);
 
     char text[384];
     const char *filesystem = !strcmp(mount.filesystem, "fatfs") ? "FAT" : mount.filesystem;
     if (!strcmp(filesystem, "ext4ro")) filesystem = "ext4";
-    if (!filesystem[0]) filesystem = fm_tr("未知", "Unknown");
-    snprintf(text, sizeof(text), "%s: %s%s", fm_tr("文件系统", "File system"), filesystem,
-             mount.flags & XMOUNT_READ_ONLY ? fm_tr(" (只读)", " (read-only)") : "");
+    if (!filesystem[0]) filesystem = fm_tr("fmanager.ui.unknown", "未知");
+    snprintf(text, sizeof(text), "%s: %s%s", fm_tr("fmanager.ui.file_system", "文件系统"), filesystem,
+             mount.flags & XMOUNT_READ_ONLY ? fm_tr("fmanager.ui.read_only", " (只读)") : "");
     xtext_draw_ui_rect(fm_draw_handle(), x + 58, y + 32, width - 70, 20, text, 10, 0x667381ff);
-    snprintf(text, sizeof(text), "%s: /mnt/%s", fm_tr("挂载点", "Mount"),
-             file_dir_cache[file_count_base + visible_index].filename);
+    snprintf(text, sizeof(text), "%s: %s", fm_tr("fmanager.ui.mount", "挂载点"), mount_path);
     xtext_draw_ui_rect(fm_draw_handle(), x + 12, y + 56, width - 24, 20, text, 10, 0x526171ff);
 
     int bar_width = width - 24;
@@ -514,28 +524,43 @@ static void paint_mount_item(int visible_index)
         char total[32], available[32];
         fm_format_capacity(mount.total_bytes, total, sizeof(total));
         fm_format_capacity(mount.available_bytes, available, sizeof(available));
-        snprintf(text, sizeof(text), fm_tr("%s 可用，共 %s", "%s free of %s"), available, total);
+        snprintf(text, sizeof(text), fm_tr("fmanager.ui.free_of", "%s 可用，共 %s"), available, total);
     }
-    else snprintf(text, sizeof(text), "%s", fm_tr("容量不可用", "Capacity unavailable"));
+    else snprintf(text, sizeof(text), "%s", fm_tr("fmanager.ui.capacity_unavailable", "容量不可用"));
     xtext_draw_ui_rect(fm_draw_handle(), x + 12, y + 102, width - 24, 22, text, 10, 0x526171ff);
+}
+
+static int fm_compare_mount_point(const void *left, const void *right)
+{
+    return fm_compare_filename(((const XMountPoint *)left)->path, ((const XMountPoint *)right)->path);
 }
 
 static void fm_load_mounts()
 {
-    int mounts = 0;
-    for (int i = 0; i < file_count; ++i)
+    file_count = 0;
+    mount_list_error = 0;
+    INT64 count = (INT64)enter_syscall(XAPI_ENUM_MOUNT_POINTS, (UINT64)mount_points, XMOUNT_MAX_POINTS, 0, 0, 0, 0);
+    if (count < 0 || count > XMOUNT_MAX_POINTS)
     {
-        if (file_dir_cache[i].filetype != 1) continue;
-        char mount_path[sizeof(current_path)];
-        snprintf(mount_path, sizeof(mount_path), "/mnt/%s", file_dir_cache[i].filename);
+        mount_list_error = count < 0 ? count : -EOVERFLOW;
+        return;
+    }
+    qsort(mount_points, (size_t)count, sizeof(mount_points[0]), fm_compare_mount_point);
+    int mounts = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const char *mount_path = mount_points[i].path;
         XMountInfo info = {};
         INT64 status = (INT64)enter_syscall(XAPI_QUERY_MOUNT_INFO, (UINT64)mount_path, (UINT64)&info, 0, 0, 0, 0);
-        // Failed automounts leave ordinary directories behind. They are not
-        // drives; keep inaccessible mounts visible with unavailable metadata.
+        // Mounts can disappear between enumeration and the capacity query.
         if (status == -ENODEV || status == -ENOENT) continue;
         if (status < 0) memset(&info, 0, sizeof(info));
-        if (!info.name[0]) strncpy(info.name, file_dir_cache[i].filename, sizeof(info.name) - 1);
-        file_dir_cache[mounts] = file_dir_cache[i];
+        const char *base = strrchr(mount_path, '/');
+        if (!info.name[0]) strncpy(info.name, base && base[1] ? base + 1 : mount_path, sizeof(info.name) - 1);
+        file_dir_cache[mounts] = {};
+        strncpy(file_dir_cache[mounts].filename, info.name, sizeof(file_dir_cache[mounts].filename) - 1);
+        file_dir_cache[mounts].filetype = 1;
+        mount_points[mounts] = mount_points[i];
         mount_cache[mounts++] = info;
     }
     file_count = mounts;
@@ -553,7 +578,7 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
     if (is_folder)
     {
         fm_draw_icon(left + 4, y + (FM_ROW_HEIGHT - 16) / 2, 16, "folder-open", is_choosing ? 0xe5f3ffff : 0xffffffff);
-        fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("文件夹", "Folder"), 0x6d6d6dff);
+        fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.folder", "文件夹"), 0x6d6d6dff);
     }
     else
     {
@@ -561,38 +586,56 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
         memset(file_type, 0, sizeof(char) * 32);
         if (get_file_type(name, file_type, sizeof(file_type)))
         {
-            if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
+            if (strcmp("jlo", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("可执行文件", "Executable"), 0x6d6d6dff);
+                char shortcut_path[XJ380_SHORTCUT_PATH_MAX];
+                size_t directory_length = strlen(current_path), name_length = strlen(name);
+                bool separator = strcmp(current_path, "/") != 0;
+                bool fits = directory_length + separator + name_length < sizeof(shortcut_path);
+                if (fits)
+                {
+                    memcpy(shortcut_path, current_path, directory_length);
+                    if (separator) shortcut_path[directory_length++] = '/';
+                    memcpy(shortcut_path + directory_length, name, name_length + 1);
+                }
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("shortcut.ui.type", "快捷方式"), 0x6d6d6dff);
+                if (!fits || !xj380_draw_shortcut_icon(fm_draw_handle(), left + 4, y + (FM_ROW_HEIGHT - 16) / 2,
+                                                     16, shortcut_path))
+                    fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file",
+                                 is_choosing ? 0xe5f3ffff : 0xffffffff);
+            }
+            else if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
+            {
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.executable", "可执行文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "gear", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("txt", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("文本文件", "Text File"), 0x6d6d6dff);
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.text_file", "文本文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file-lines",
                              is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("png", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("PNG 图片文件", "PNG Image"), 0x6d6d6dff);
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.png_image", "PNG 图片文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file-image",
                              is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("jpg", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("JPEG 图片文件", "JPEG Image"), 0x6d6d6dff);
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.jpeg_image", "JPEG 图片文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file-image",
                              is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("bmp", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("位图文件", "Bitmap Image"), 0x6d6d6dff);
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.bitmap_image", "位图文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file-image",
                              is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("svg", file_type) == 0)
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("矢量图文件", "Vector Image"), 0x6d6d6dff);
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.vector_image", "矢量图文件"), 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file-image",
                              is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
@@ -613,14 +656,14 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
                     }
                 }
                 char description[64];
-                snprintf(description, sizeof(description), "%s%s", file_type, fm_tr(" 文件", " file"));
+                snprintf(description, sizeof(description), "%s%s", file_type, fm_tr("fmanager.ui.file_60c6fe63", " 文件"));
                 fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, description, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
         }
         else
         {
-            fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("未知类型文件", "Unknown File"), 0x6d6d6dff);
+            fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.unknown_file", "未知类型文件"), 0x6d6d6dff);
             fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file", is_choosing ? 0xe5f3ffff : 0xffffffff);
         }
 type_is_found:
@@ -666,38 +709,43 @@ void refresh_choose_change(int old_visible_index, int new_visible_index)
 
 void fm_reload_directory()
 {
-    if (xj380_ensure_file_access(current_path, XFA_LIST) < 0)
+    if (!fm_is_mount_view() && xj380_ensure_file_access(current_path, XFA_LIST) < 0)
     {
         if (cached_path[0]) strcpy(current_path, cached_path);
         else { strcpy(cached_path, current_path); file_count = 0; }
         pending_damage &= ~FM_RELOAD;
         fm_invalidate(FM_LAYOUT);
-        fm_show_error(fm_tr("访问被拒绝", "Access denied"),
-                      fm_tr("未获得目录访问权限，原列表已保留。", "Directory access denied; the current list was kept."));
+        fm_show_error(fm_tr("fmanager.ui.access_denied", "访问被拒绝"),
+                      fm_tr("fmanager.ui.directory_access_denied_the_current_list_was_kept", "未获得目录访问权限，原列表已保留。"));
         return;
     }
-    char selected_name[sizeof(file_dir_cache[0].filename)] = {};
+    char selected_name[sizeof(current_path)] = {};
     int selected = file_count_base + choosing_index;
     bool same_path = strcmp(cached_path, current_path) == 0;
     if (same_path && choosing_index >= 0 && selected >= 0 && selected < file_count)
-        strcpy(selected_name, file_dir_cache[selected].filename);
+        strcpy(selected_name, fm_is_mount_view() ? fm_mount_path(selected) : file_dir_cache[selected].filename);
     choosing_index = -1;
     fm_reset_click();
+    xj380_clear_shortcut_icons();
     if (!same_path) file_count_base = 0;
-    int32_t count = 0;
-    DirNode *entries = NULL;
-    xapi_SearchFile(current_path, &count, &entries);
-    file_count = count <= 0 || !entries ? 0 : (count > 255 ? 255 : count);
-    if (file_count) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
-    xapi_SearchFile_freem(entries, count);
-    fm_sort_file_cache();
     if (fm_is_mount_view()) fm_load_mounts();
+    else
+    {
+        int32_t count = 0;
+        DirNode *entries = NULL;
+        xapi_SearchFile(current_path, &count, &entries);
+        file_count = count <= 0 || !entries ? 0 : (count > 255 ? 255 : count);
+        if (file_count) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
+        xapi_SearchFile_freem(entries, count);
+        fm_sort_file_cache();
+    }
     strcpy(cached_path, current_path);
     fm_refresh_context_menu();
     fm_clamp_scroll_base();
     need_duopage = file_count > fm_visible_rows();
     for (int i = file_count_base; selected_name[0] && i < file_count && i < file_count_base + fm_visible_rows(); ++i)
-        if (strcmp(selected_name, file_dir_cache[i].filename) == 0) choosing_index = i - file_count_base;
+        if (strcmp(selected_name, fm_is_mount_view() ? fm_mount_path(i) : file_dir_cache[i].filename) == 0)
+            choosing_index = i - file_count_base;
     pending_damage &= ~FM_RELOAD;
     fm_invalidate(FM_LAYOUT);
 }
@@ -730,18 +778,18 @@ void fm_render_pending()
         if (fm_is_mount_view())
         {
             char title[96];
-            snprintf(title, sizeof(title), fm_tr("设备和驱动器 (%d)", "Devices and drives (%d)"), file_count);
+            snprintf(title, sizeof(title), fm_tr("fmanager.ui.devices_and_drives", "设备和驱动器 (%d)"), file_count);
             xtext_draw_ui_rect(fm_draw_handle(), fm_list_left() + 12, FM_HEADER_TOP,
                                fm_list_right() - fm_list_left() - 24, FM_HEADER_HEIGHT, title, 11, 0x205a85ff);
         }
         else
         {
             xtext_draw_ui_rect(fm_draw_handle(), fm_name_x(), FM_HEADER_TOP, fm_type_x() - fm_name_x() - 8,
-                               FM_HEADER_HEIGHT, fm_tr("文件名称", "Name"), 10, 0x000000ff);
+                               FM_HEADER_HEIGHT, fm_tr("fmanager.ui.name_8b8cef9c", "文件名称"), 10, 0x000000ff);
             xtext_draw_ui_rect(fm_draw_handle(), fm_type_x(), FM_HEADER_TOP, fm_size_x() - fm_type_x() - 8,
-                               FM_HEADER_HEIGHT, fm_tr("类型", "Type"), 10, 0x000000ff);
+                               FM_HEADER_HEIGHT, fm_tr("fmanager.ui.type_abdfb937", "类型"), 10, 0x000000ff);
             xtext_draw_ui_rect(fm_draw_handle(), fm_size_x(), FM_HEADER_TOP, fm_list_right() - fm_size_x() - 8,
-                               FM_HEADER_HEIGHT, fm_tr("大小", "Size"), 10, 0x000000ff);
+                               FM_HEADER_HEIGHT, fm_tr("fmanager.ui.size", "大小"), 10, 0x000000ff);
         }
     }
     if (damage & (FM_LAYOUT | FM_LIST))
@@ -750,8 +798,10 @@ void fm_render_pending()
                       fmr_height - 1, 0xffffffff, true);
         if (file_count == 0)
         {
-            char *message = fm_is_mount_view() ? fm_tr("没有已挂载的文件系统", "No mounted filesystems") :
-                                               fm_tr("空文件夹", "Empty Folder");
+            char *message = fm_is_mount_view() ? fm_tr("fmanager.ui.no_mounted_filesystems", "没有已挂载的文件系统") :
+                                               fm_tr("fmanager.ui.empty_folder", "空文件夹");
+            if (fm_is_mount_view() && mount_list_error)
+                message = fm_tr("fmanager.ui.cannot_read_mounted_filesystems_refresh_to_retry", "无法读取挂载列表，请刷新重试");
             const int font_size = 10;
             int left = fm_list_left();
             xtext_draw_ui_rect(fm_draw_handle(), left, FM_LIST_TOP, fmr_width - left,

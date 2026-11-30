@@ -43,7 +43,7 @@ static bool cm_handle_wallpaper_browse(UINT64 id)
     if (item->input_id != 0) xapi_GetTextInputBox(item->input_id, item->input_buffer);
     char path[256] = {0};
     UINT64 result = xapi_FileDialog(XAPI_FILE_DIALOG_OPEN,
-                                   cm_text((char *)"选择壁纸^Choose wallpaper"), item->input_buffer,
+                                   cm_text((char *)"tr:ctrlmenu.settings.choose_wallpaper"), item->input_buffer,
                                    path, sizeof(path));
     if ((INT64)result >= 0 && path[0] != '\0')
     {

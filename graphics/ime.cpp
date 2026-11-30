@@ -1,5 +1,6 @@
 #include <global_color.h>
 #include <graphics/components/text_input_box.h>
+#include <graphics/components/dropdown.h>
 #include <graphics/ime.h>
 #include <input_method.h>
 #include <ime_utf8.h>
@@ -337,7 +338,10 @@ void graphics_ime_poll()
     if (!sht_img || !xwmii) return;
     clipboard_expire();
     ime_service();
-    window_lifetime_lock();
+    // The next poll re-reads current focus and pending deliveries. Waiting here
+    // would stall pointer servicing even when no IME UI work is due.
+    if (!window_lifetime_try_lock()) return;
+    dropdown_check_focus(ms_dec.sht_now);
     synchronize_focus();
     deliver_ready();
     render_panel();
@@ -350,6 +354,12 @@ void graphics_ime_dispatch_key(const ImeRawKey &event)
 {
     if (!sht_img || !xwmii) return;
     window_lifetime_lock();
+    dropdown_check_focus(ms_dec.sht_now);
+    if (dropdown_key(event.type, event.value))
+    {
+        window_lifetime_unlock();
+        return;
+    }
     synchronize_focus();
     deliver_ready();
     WINDOWLS *window = current_window();

@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import build_i18n_object
 
 from test_xhttp import ROOT, prepare_sdk
 
@@ -34,6 +35,7 @@ class BrowserFetchTests(unittest.TestCase):
                 str(ROOT / "user/browser/browser_content_encoding.cpp"),
                 str(ROOT / "user/xarchive/deflate.cpp"),
                 str(ROOT / "user/browser/browser_fetch.cpp"), str(ROOT / "tests/browser_fetch_harness.cpp"),
+                str(build_i18n_object(work)),
                 "-o", str(binary),
             ], check=True, timeout=90)
             subprocess.run([str(binary)], check=True, timeout=30, env={

@@ -56,7 +56,8 @@ class SerialTransportTests(unittest.TestCase):
                             "-o", str(executable)], check=True, timeout=60)
             for scenario in ("boot", "runtime", "formatter", "prompt", "capacity", "irq", "abandoned",
                              "quiescent-hook", "concurrent", "fatal", "fatal-before-observation", "bootstrap-reentry",
-                             "no-fifo"):
+                             "no-fifo", "nonblocking", "nonblocking-truncation", "nonblocking-boot",
+                             "nonblocking-log", "batch", "batch-no-fifo", "batch-time-budget"):
                 with self.subTest(scenario=scenario):
                     subprocess.run([str(executable), scenario], check=True, timeout=15,
                                    env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",

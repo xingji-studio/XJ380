@@ -4,6 +4,18 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <sys/stat.h>
+#include "../user/xapi/include/xshortcut.h"
+
+extern "C" int xj380_is_shortcut(const char *path)
+{
+    size_t length = strlen(path);
+    return length > 4 && !strcasecmp(path + length - 4, ".jlo");
+}
+extern "C" int xj380_resolve_shortcut(const char *, char *, size_t) { return -ENOENT; }
+extern "C" int64_t xj380_launch_desktop_entry(char *, char **);
+enum { XFA_READ = 1 };
+static int xj380_auto_file_access(const char *, uint64_t) { return 0; }
 
 static int ordinary_calls, inherited_calls, document_calls;
 static uint64_t result = 41;
@@ -22,6 +34,7 @@ int main()
                             "/apps/system/dock/dock.elf", "/apps/system/login/login.elf",
                             "/apps/system/launcher/launcher.elf", "/apps/system/elfrun/elfrun.elf",
                             "/apps/system/fmanager/fmanager.elf", "/apps/system/taskmgr/taskmgr.elf",
+                            "/apps/system/shortcutprops/shortcutprops.elf",
                             "/apps/system/netcfg/netcfg.elf", "/apps/xingji-pinyin/settings.elf"})
     {
         int before = inherited_calls;

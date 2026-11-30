@@ -12,6 +12,44 @@
 #include <unistd.h>
 #include <xmount.h>
 #include "../include/user/file_access.h"
+#include <xshortcut.h>
+#include "../include/xpointer.h"
+
+static std::string shortcut_target;
+static std::vector<std::string> shortcut_paints;
+static bool shortcut_error_expected;
+static unsigned shortcut_errors;
+static std::map<std::string, std::pair<std::string, std::string>> created_shortcuts;
+static std::string picker_result, picker_initial_path, created_directory;
+static bool valid_shortcut_icon = true;
+static int create_shortcut_error, picker_error;
+
+extern "C" int xj380_is_shortcut(const char *path)
+{
+    size_t length = strlen(path);
+    return length > 4 && !strcasecmp(path + length - 4, ".jlo");
+}
+extern "C" int xj380_resolve_shortcut(const char *, char *out, size_t capacity)
+{
+    if (shortcut_target.empty()) return -ENOENT;
+    assert(shortcut_target.size() < capacity);
+    strcpy(out, shortcut_target.c_str());
+    return 0;
+}
+extern "C" const char *xj380_shortcut_error(int) { return "shortcut.error.invalid"; }
+extern "C" int xj380_create_shortcut(const char *path, const char *target, const char *icon)
+{
+    if (create_shortcut_error) return create_shortcut_error;
+    if (created_shortcuts.count(path)) return -EEXIST;
+    created_shortcuts[path] = {target, icon};
+    return 0;
+}
+extern "C" void xj380_clear_shortcut_icons() { shortcut_paints.clear(); }
+extern "C" int xj380_draw_shortcut_icon(uint64_t, int32_t, int32_t, uint32_t, const char *path)
+{
+    shortcut_paints.emplace_back(path);
+    return 1;
+}
 
 using UINT64 = uint64_t;
 using INT64 = int64_t;
@@ -24,10 +62,22 @@ struct XCOLOR { uint8_t r, g, b; };
 struct XCOLORA { uint8_t r, g, b, a; };
 struct RightMenuItem { char *text; UINT64 CRLid; };
 struct DirNode { char filename[256]; uint64_t length; uint8_t filetype; };
+struct UserInfo { char name[64]; int user_type; };
+constexpr UINT64 XAPI_FILE_DIALOG_OPEN = 1;
+static void xapi_GetCurrentUser(UserInfo *user) { memset(user, 0, sizeof(*user)); strcpy(user->name, "test"); }
+static UINT64 xapi_FileDialog(UINT64 mode, char *, char *initial, char *result, UINT64 capacity)
+{
+    assert(mode == XAPI_FILE_DIALOG_OPEN && picker_result.size() < capacity);
+    picker_initial_path = initial;
+    strcpy(result, picker_result.c_str());
+    return (UINT64)picker_error;
+}
+static bool xapi_LoadPicture(XCOLORA *, unsigned, unsigned, char *) { return valid_shortcut_icon; }
+static int fm_test_mkdir(const char *path, unsigned) { created_directory = path; return 0; }
 enum { MSG_MOVE, MSG_RESIZE, MSG_ROLLER, MSG_LBUTTON, MSG_PASTE, MSG_EDIT, MSG_RBUTTON, MSG_CRL,
        MSG_SPCHAR, MSG_KEYDOWN, MSG_LBUTTON_PRESS, MSG_LBUTTONUP, XKEY_ENTER = 13, XKEY_F5 = 0x105 };
 constexpr int SYS_CLOCK_GETTIME = 1;
-constexpr int XJ380_LANGUAGE_ZH_CN = 0;
+
 constexpr int XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS = 500, XJ380_MOUSE_DOUBLE_CLICK_MIN_MS = 100,
               XJ380_MOUSE_DOUBLE_CLICK_MAX_MS = 1000;
 constexpr int XCLIP_EDIT_COPY = 1, XCLIP_EDIT_CUT = 2;
@@ -50,7 +100,7 @@ static int xj380_ensure_file_access(const char *, uint64_t)
     errno = EACCES;
     return -1;
 }
-static int cached_language;
+static int cached_language = 1;
 static UINT64 double_click_timeout;
 static bool g_inline_rename_active;
 static UINT64 g_inline_rename_box;
@@ -58,6 +108,8 @@ static char g_inline_rename_old_name[256];
 static std::map<std::string, std::vector<DirNode>> directories;
 static std::map<std::string, XMountInfo> mounted_filesystems;
 static std::map<std::string, int> mount_errors;
+static std::vector<std::string> mount_inventory;
+static int enumeration_error;
 static std::vector<std::string> drawn_text;
 struct PaintedRect { int x1, y1, x2, y2; UINT32 color; bool fill; };
 static std::vector<PaintedRect> painted_rects;
@@ -70,12 +122,21 @@ static std::string native_text, renamed_from, renamed_to;
 static std::string launched_path;
 static std::vector<std::string> launched_args;
 static std::vector<unsigned> context_commands;
-struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount; };
+struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount, enumeration; };
 static Counters counts;
 
 static void xapi_Sleep(unsigned) { std::this_thread::yield(); }
 static UINT64 enter_syscall(UINT64 number, UINT64 path, UINT64 address, UINT64, UINT64, UINT64, UINT64)
 {
+    if (number == XAPI_ENUM_MOUNT_POINTS)
+    {
+        ++counts.enumeration;
+        if (enumeration_error) return (UINT64)enumeration_error;
+        assert(address == XMOUNT_MAX_POINTS && mount_inventory.size() <= address);
+        XMountPoint *points = (XMountPoint *)path;
+        for (size_t i = 0; i < mount_inventory.size(); ++i) strcpy(points[i].path, mount_inventory[i].c_str());
+        return mount_inventory.size();
+    }
     if (number == XAPI_QUERY_MOUNT_INFO)
     {
         ++counts.mount;
@@ -91,9 +152,9 @@ static UINT64 enter_syscall(UINT64 number, UINT64 path, UINT64 address, UINT64, 
     time[1] = now_ns % 1000000000;
     return 0;
 }
-static int xj380_read_language() { ++counts.reads; return 0; }
+static int xj380_read_language() { ++counts.reads; return 1; }
 static UINT64 xj380_read_setting_number(const char *, unsigned value) { ++counts.reads; return value; }
-static char *xj380_tr_lang(int, const char *, const char *en) { return (char *)en; }
+
 int xapi_GetPasteInfo(UINT64, XClipInfo *) { return -EBADF; }
 void xapi_FinishPaste(UINT64, UINT64) {}
 void fm_receive_paste(UINT64) {}
@@ -101,9 +162,12 @@ void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
 void fm_show_error(const char *, const char *)
 {
+    if (shortcut_error_expected) { ++shortcut_errors; return; }
     assert(permission_denied && "Unexpected file-operation error");
     ++permission_errors;
 }
+static unsigned shortcut_notices;
+void fm_show_info(const char *, const char *) { ++shortcut_notices; }
 static INT64 xj380_launch_desktop_entry(char *path, char **args)
 {
     launched_path = path;
@@ -251,11 +315,14 @@ static INT64 xapi_Mkdir(char *path)
 #include "../user/fmanager/fm_pathp.cpp"
 #include "../user/fmanager/fm_processp.cpp"
 #include "../user/fmanager/fm_paint.cpp"
+#define mkdir(...) fm_test_mkdir(__VA_ARGS__)
 #include <fmanager_functions.inc>
+#undef mkdir
 void process_crl(int id, UINT64)
 {
     if (id == FM_CMD_NEW_FOLDER) fm_new_folder();
     else if (id == FM_CMD_RENAME) fm_rename_selected();
+    else if (id == FM_CMD_CREATE_SHORTCUT) fm_create_shortcut();
 }
 
 static void test_paths()
@@ -391,13 +458,15 @@ static void test_mount_view()
         assert(!fm_is_mount_view());
     }
     constexpr UINT64 gib = 1024ULL * 1024 * 1024;
-    directories["/mnt"] = {entry("unmounted", true), entry("notes.txt", false)};
+    // The overview must work when the physical /mnt directory is empty.
+    directories["/mnt"].clear();
     for (int i = 0; i < 9; ++i)
     {
         char name[32], path[64];
         snprintf(name, sizeof(name), "disk%d", i);
         snprintf(path, sizeof(path), "/mnt/%s", name);
-        directories["/mnt"].push_back(entry(name, true));
+        if (i == 0) { strcpy(path, "/"); strcpy(name, "/"); }
+        if (i == 1) { strcpy(path, "/media/data"); strcpy(name, "data"); }
         XMountInfo mount{};
         strcpy(mount.name, name);
         strcpy(mount.filesystem, i ? "fatfs" : "ext4");
@@ -405,11 +474,13 @@ static void test_mount_view()
         mount.total_bytes = 64 * gib;
         mount.free_bytes = mount.available_bytes = 16 * gib;
         mounted_filesystems[path] = mount;
+        mount_inventory.insert(mount_inventory.begin(), path); // Exercise unsorted snapshots.
     }
-    mounted_filesystems["/mnt/disk1"].flags |= XMOUNT_READ_ONLY;
-    strcpy(mounted_filesystems["/mnt/disk1"].filesystem, "ext4ro");
-    mounted_filesystems["/mnt/disk1"].free_bytes = 32 * gib;
-    mounted_filesystems["/mnt/disk1"].available_bytes = 0;
+    mounted_filesystems["/media/data"].flags |= XMOUNT_READ_ONLY;
+    strcpy(mounted_filesystems["/media/data"].filesystem, "ext4ro");
+    mounted_filesystems["/media/data"].free_bytes = 32 * gib;
+    mounted_filesystems["/media/data"].available_bytes = 0;
+    strcpy(mounted_filesystems["/mnt/disk2"].name, "data"); // Duplicate display names have distinct paths.
     mounted_filesystems["/mnt/disk2"].total_bytes = 0;
     mounted_filesystems["/mnt/disk2"].free_bytes = mounted_filesystems["/mnt/disk2"].available_bytes = 0;
     mounted_filesystems["/mnt/disk3"].free_bytes = mounted_filesystems["/mnt/disk3"].available_bytes = gib;
@@ -419,17 +490,21 @@ static void test_mount_view()
     mounted_filesystems["/mnt/disk6"].free_bytes = mounted_filesystems["/mnt/disk6"].available_bytes = UINT64_MAX / 2;
     mounted_filesystems["/mnt/disk7"].free_bytes = mounted_filesystems["/mnt/disk7"].available_bytes = 0;
     mounted_filesystems["/mnt/disk8"].free_bytes = mounted_filesystems["/mnt/disk8"].available_bytes = 64 * gib;
-    directories["/mnt/disk1"] = {entry("inside.txt", false)};
+    directories["/media/data"] = {entry("inside.txt", false)};
+    mount_inventory.push_back("/vanished"); mount_errors["/vanished"] = -ENOENT;
+    mount_inventory.push_back("/not-mounted"); mount_errors["/not-mounted"] = -ENODEV;
 
     strcpy(current_path, "/mnt");
     drawn_text.clear(); painted_rects.clear(); counts = {};
     fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
-    assert(file_count == 9 && counts.mount == 10 && fm_tile_columns() == 2 && fm_visible_rows() == 4);
+    assert(file_count == 9 && counts.mount == 11 && counts.enumeration == 1 && !counts.search);
+    assert(fm_tile_columns() == 2 && fm_visible_rows() == 4);
     assert(need_duopage && fm_max_scroll_base() == 6);
     assert(context_commands == std::vector<unsigned>({FM_CMD_REFRESH, FM_CMD_PROPERTIES}));
-    assert(!strcmp(file_dir_cache[0].filename, "disk0") && !strcmp(mount_cache[0].filesystem, "ext4"));
+    assert(!strcmp(file_dir_cache[0].filename, "/") && !strcmp(mount_cache[0].filesystem, "ext4"));
     assert(!strcmp(file_dir_cache[5].filename, "disk5") && !mount_cache[5].flags);
-    assert(has_text("Devices and drives (9)") && has_text("Mount: /mnt/disk0"));
+    assert(has_text("Devices and drives (9)") && has_text("System drive") && has_text("Mount: /"));
+    assert(has_text("Mount: /media/data"));
     assert(has_text("16.0 GiB free of 64.0 GiB") && has_text("File system: ext4 (read-only)"));
     XTextRect first{}, second{}, third{};
     assert(fm_mount_item_rect(0, &first) && fm_mount_item_rect(1, &second) && fm_mount_item_rect(3, &third));
@@ -451,20 +526,31 @@ static void test_mount_view()
     }
     assert(normal_bar && low_space_bar);
 
+    // Opening the system disk uses /, never /mnt/ or a synthesized /mnt/name.
+    click(first.x + 10, first.y + 10); fm_process_pending_events(); fm_render_pending();
+    char selected_path[1024];
+    assert(fm_selected_path(selected_path, sizeof(selected_path), nullptr) && !strcmp(selected_path, "/"));
+    click(first.x + 10, first.y + 10); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/") && !fm_is_mount_view() && file_count > 0);
+    click(37, 12); fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
+
     counts = {};
     click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
-    assert(choosing_index == 1 && !counts.search && !counts.mount);
+    assert(choosing_index == 1 && !counts.search && !counts.mount && !counts.enumeration);
     assert(fm_item_name_x() == second.x + 58 && fm_item_name_y(1) == second.y + 8);
+    assert(fm_selected_path(selected_path, sizeof(selected_path), nullptr) && !strcmp(selected_path, "/media/data"));
     click(second.x + 10, second.y + 10); fm_process_pending_events(); fm_render_pending();
-    assert(!strcmp(current_path, "/mnt/disk1") && !fm_is_mount_view() && file_count == 1);
+    assert(!strcmp(current_path, "/media/data") && !fm_is_mount_view() && file_count == 1);
     assert(fm_row_height() == 24 && !strcmp(file_dir_cache[0].filename, "inside.txt"));
-    assert(context_commands.size() == 7 && context_commands[0] == FM_CMD_NEW_FOLDER);
-    click(12, 12); fm_process_pending_events(); fm_render_pending();
+    assert(context_commands.size() == 8 && context_commands[0] == FM_CMD_NEW_FOLDER);
+    assert(context_commands[6] == FM_CMD_CREATE_SHORTCUT);
+    click(37, 12); fm_process_pending_events(); fm_render_pending();
     assert(!strcmp(current_path, "/mnt") && fm_is_mount_view());
 
     counts = {}; drawn_text.clear();
     fmanager_MessagePrcor(MSG_ROLLER, (UINT64)-1, 0); fm_process_pending_events(); fm_render_pending();
-    assert(file_count_base == 2 && !counts.search && !counts.mount);
+    assert(file_count_base == 2 && !counts.search && !counts.mount && !counts.enumeration);
     assert(has_text("Capacity unavailable"));
     register_scrollbar_position(100000); fm_render_pending();
     assert(file_count_base == 6);
@@ -480,12 +566,16 @@ static void test_mount_view()
     fmanager_MessagePrcor(MSG_RESIZE, window_width, window_height); fm_process_pending_events(); fm_render_pending();
     assert(fm_tile_columns() == 3 && fm_visible_rows() == 9 && file_count_base == 0 && !need_duopage);
 
-    mounted_filesystems["/mnt/disk0"].available_bytes = 8 * gib;
+    mounted_filesystems["/"].available_bytes = 8 * gib;
     mounted_filesystems.erase("/mnt/disk8");
+    // Keep the selected path when several cards share the same display name.
+    assert(fm_select_file_by_name("data"));
+    assert(!strcmp(fm_mount_path(choosing_index + file_count_base), "/media/data"));
     counts = {}; drawn_text.clear();
     fmanager_MessagePrcor(MSG_KEYDOWN, 0, XKEY_F5); fm_process_pending_events(); fm_render_pending();
-    assert(counts.search == 1 && counts.mount == 10 && file_count == 8);
+    assert(!counts.search && counts.enumeration == 1 && counts.mount == 11 && file_count == 8);
     assert(has_text("8.0 GiB free of 64.0 GiB") && has_text("Devices and drives (8)"));
+    assert(!strcmp(fm_mount_path(choosing_index + file_count_base), "/media/data"));
     for (UINT64 total : {0ULL, 1ULL, 100ULL, (unsigned long long)UINT64_MAX})
         for (UINT64 free : {UINT64(0), total / 2, total})
             for (unsigned width : {0U, 1U, 100U, 10000U})
@@ -495,7 +585,15 @@ static void test_mount_view()
     char size[32];
     fm_format_capacity(UINT64_MAX, size, sizeof(size)); assert(!strcmp(size, "15.9 EiB"));
 
-    directories["/mnt"].clear(); drawn_text.clear();
+    enumeration_error = -EIO; drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(!file_count && has_text("Cannot read mounted filesystems. Refresh to retry."));
+    assert(!has_text("No mounted filesystems"));
+    enumeration_error = 0;
+    mount_inventory = {"/"}; drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(file_count == 1 && has_text("System drive") && !strcmp(fm_mount_path(0), "/"));
+    mount_inventory.clear(); drawn_text.clear();
     fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
     assert(!file_count && !need_duopage && has_text("No mounted filesystems"));
     puts("mount_view: metadata, real mounts, navigation, grid hit testing, resize, scroll, refresh, "
@@ -601,5 +699,95 @@ int main()
     assert(permission_errors == 1); // A rejected reload must not prompt every frame.
     permission_denied = false;
     test_mount_view();
+    // Shortcut rows retain their actual filename; a directory target navigates
+    // this window, while a failed resolution must leave the directory intact.
+    strcpy(current_path, "/shortcut-tests");
+    directories[current_path] = {entry("folder.JLO", false)};
+    directories["/tmp"] = {entry("reached.txt", false)};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(shortcut_paints.size() == 1 && shortcut_paints[0] == "/shortcut-tests/folder.JLO");
+    assert(has_text("folder.JLO") && has_text("Shortcut"));
+    shortcut_target = "/tmp";
+    std::string previous_launch = launched_path;
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    fm_process_pending_events(); fm_render_pending();
+    assert(!strcmp(current_path, "/tmp") && file_count == 1 && launched_path == previous_launch);
+    strcpy(current_path, "/shortcut-tests");
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    shortcut_target.clear(); shortcut_error_expected = true;
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    click(fm_item_name_x() + 5, fm_list_top() + 8);
+    fm_process_pending_events(); fm_render_pending();
+    assert(shortcut_errors == 1 && !strcmp(current_path, "/shortcut-tests") && launched_path == previous_launch);
+    shortcut_error_expected = false;
+    puts("shortcut rows: custom icon, full filename, directory navigation and failed resolution PASS");
+    strcpy(current_path, "/shortcut-create");
+    directories[current_path] = {entry("Folder", true), entry("my app.elf", false)};
+    fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+    assert(fm_select_file_by_name("my app.elf"));
+    picker_result = "/icons/selected.png";
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(picker_initial_path == "/system/resources/icon");
+    assert(created_directory == "/users/test/desktop" && shortcut_notices == 1);
+    assert(created_shortcuts.at("/users/test/desktop/my app.jlo").first == "/shortcut-create/my app.elf");
+    assert(created_shortcuts.at("/users/test/desktop/my app.jlo").second == picker_result);
+    fm_render_pending(); assert(fm_select_file_by_name("my app.elf"));
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.count("/users/test/desktop/my app (1).jlo") == 1);
+    fm_render_pending(); assert(fm_select_file_by_name("Folder"));
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.at("/users/test/desktop/Folder.jlo").first == "/shortcut-create/Folder");
+    fm_render_pending(); assert(fm_select_file_by_name("my app.elf"));
+    size_t before_creation = created_shortcuts.size();
+    picker_result.clear();
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(created_shortcuts.size() == before_creation);
+    picker_result = "/icons/corrupt.png"; valid_shortcut_icon = false; shortcut_error_expected = true;
+    unsigned previous_errors = shortcut_errors;
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(shortcut_errors == previous_errors + 1 && created_shortcuts.size() == before_creation);
+    valid_shortcut_icon = true; create_shortcut_error = -ENOSPC;
+    process_crl(FM_CMD_CREATE_SHORTCUT, 0);
+    assert(shortcut_errors == previous_errors + 2 && created_shortcuts.size() == before_creation);
+    create_shortcut_error = 0; shortcut_error_expected = false;
+    puts("shortcut creation: menu, files/folders, selected icon, collisions, cancel and failures PASS");
+    yicixing_lock = first_click = double_click = true;
+    double_click_file_index = 0;
+    char property_path[] = "/users/alice/desktop/浏览器.JLO";
+    fm_open_shortcut_properties(property_path);
+    assert(!yicixing_lock && !first_click && !double_click && double_click_file_index == -1);
+    assert(launched_path == "/apps/system/shortcutprops/shortcutprops.elf");
+    assert(launched_args.size() == 1 && launched_args[0] == property_path);
+    puts("shortcut properties: captured path, inherited editor and clean click state PASS");
+    auto load_root = [] {
+        strcpy(current_path, "/");
+        fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+        yicixing_lock = false;
+        fm_reset_click();
+        assert(fm_select_file_by_name("folder000"));
+    };
+    auto timed_click = [](UINT64 captured) {
+        int y = fm_list_top() + choosing_index * fm_row_height() + 8;
+        fmanager_MessagePrcor(xpointer_message_type(MSG_LBUTTON, 1), captured,
+                             xpointer_message_position(fm_item_name_x() + 5, y));
+    };
+    load_root();
+    timed_click(1000000000ULL); fm_process_pending_events();
+    now_ns += 4000000000ULL;
+    timed_click(1150000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    load_root();
+    timed_click(2000000000ULL); timed_click(3200000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/"));
+    timed_click(3350000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    load_root();
+    timed_click(4000000000ULL);
+    fmanager_MessagePrcor(xpointer_message_type(MSG_POINTER_CANCEL, 2), 4100000000ULL, 0);
+    timed_click(4150000000ULL); fm_process_pending_events(); assert(!strcmp(current_path, "/"));
+    timed_click(4300000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    puts("timed pointer: delayed callback, batched slow clicks and cancellation PASS");
     puts("event_fifo=100000 paths=passed startup_paths=passed deferred_input=passed navigation=passed rename=passed");
 }

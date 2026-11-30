@@ -27,11 +27,18 @@ static bool refuse_bus_master_disable;
 static char timeout_diagnostic[512];
 struct DmaOwnershipHalt {};
 enum { Success, TaskError, DeviceFault, TransportError, Timeout, ShortTransfer, ReadyBusy, FinalError,
-       CompletionAfterDeadline, ErrorAfterDeadline, ReadyAfterDeadline, ActiveAfterDeadline };
+       CompletionAfterDeadline, ErrorAfterDeadline, ReadyAfterDeadline, ActiveAfterDeadline,
+       FinalBusy, FinalDrq, FinalBusyError, FinalBusyTimeout };
 
 uint64_t nanoTime()
 {
     if (!freeze_clock) ticks += 1000000000ULL;
+    if (active && issued && !active->regs[HBA_RPxCI] &&
+        (mode == FinalBusy || mode == FinalDrq || mode == FinalBusyError))
+    {
+        active->regs[HBA_RPxTFD] &= ~(HBA_PxTFD_BSY | HBA_PxTFD_DRQ);
+        if (mode == FinalBusyError) active->regs[HBA_RPxTFD] |= HBA_PxTFD_DF;
+    }
     if (mode == ReadyAfterDeadline && !issued && ticks >= 2000000000ULL &&
         (active->regs[HBA_RPxTFD] & HBA_PxTFD_BSY))
     {
@@ -56,11 +63,15 @@ uint64_t nanoTime()
         observed_command = tables[0].command_fis[2];
         observed_prdt = headers[0].prdt_len;
         observed_options = headers[0].options;
-        if (mode == Success || mode == ShortTransfer || mode == ReadyAfterDeadline)
+        if (mode == Success || mode == ShortTransfer || mode == ReadyAfterDeadline ||
+            mode == FinalBusy || mode == FinalDrq || mode == FinalBusyError || mode == FinalBusyTimeout)
         {
             headers[0].transferred_size = headers[0].prdt_len ? tables[0].entries[0].byte_count + 1 : 0;
             if (mode == ShortTransfer && headers[0].transferred_size) --headers[0].transferred_size;
             active->regs[HBA_RPxCI] = 0;
+            if (mode == FinalBusy || mode == FinalBusyError || mode == FinalBusyTimeout)
+                active->regs[HBA_RPxTFD] |= HBA_PxTFD_BSY;
+            if (mode == FinalDrq) active->regs[HBA_RPxTFD] |= HBA_PxTFD_DRQ;
         }
         else if (mode == TaskError) active->regs[HBA_RPxTFD] |= HBA_PxTFD_ERR;
         else if (mode == DeviceFault) active->regs[HBA_RPxTFD] |= HBA_PxTFD_DF;
@@ -81,6 +92,17 @@ void write_serial_fmt(const char *format, ...)
     va_start(arguments, format);
     vsnprintf(timeout_diagnostic, sizeof(timeout_diagnostic), format, arguments);
     va_end(arguments);
+}
+bool try_write_serial_fmt(const char *format, ...)
+{
+    if (strstr(format, "AHCI deadline:"))
+    {
+        va_list arguments;
+        va_start(arguments, format);
+        vsnprintf(timeout_diagnostic, sizeof(timeout_diagnostic), format, arguments);
+        va_end(arguments);
+    }
+    return true;
 }
 void write_serial_string(const char *) {}
 void io_mfence() {}
@@ -227,6 +249,17 @@ int main()
     assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
     setup(ActiveAfterDeadline);
     assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
+    for (unsigned behavior : {FinalBusy, FinalDrq})
+    {
+        setup(behavior);
+        assert(sata_flush(&disk) == 0 && !port.io_error && issued == 1);
+    }
+    setup(FinalBusyError);
+    assert(sata_flush(&disk) == -EIO && port.io_error == -EIO && issued == 1);
+    setup(FinalBusyTimeout);
+    assert(sata_flush(&disk) == -ETIMEDOUT && port.io_error == -ETIMEDOUT && issued == 1);
+    assert(strstr(timeout_diagnostic, "opcode=0xea"));
+    assert(sata_flush(&disk) == -ETIMEDOUT && issued == 1);
     setup(ReadyAfterDeadline);
     registers[HBA_RPxTFD] |= HBA_PxTFD_BSY;
     assert(sata_flush(&disk) == 0 && !port.io_error && issued == 1 && !timeout_diagnostic[0]);
@@ -261,6 +294,18 @@ int main()
     request = {(uintptr_t)buffer, 16, 512, BLKIO_WRITE, -1};
     sata_submit(&disk, &request);
     assert(request.status == 0 && !port.io_error && headers[0].transferred_size == 512);
+    for (bool fast : {false, true})
+    {
+        for (unsigned behavior : {FinalBusy, FinalDrq})
+        {
+            setup(behavior);
+            accelerated = fast;
+            request = {(uintptr_t)buffer, 16, 512, BLKIO_WRITE, -1};
+            sata_submit(&disk, &request);
+            assert(!request.status && !port.io_error && issued == 1 && headers[0].transferred_size == 512);
+        }
+    }
+    accelerated = false;
     setup();
     request = {(uintptr_t)buffer, 0, 0, BLKIO_WRITE, -1};
     sata_submit(&disk, &request);

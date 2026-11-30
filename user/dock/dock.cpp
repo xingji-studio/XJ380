@@ -46,15 +46,16 @@ struct DockTopbarItem
 {
     const char      *label_zh;
     const char      *label_en;
+    const char      *label_key;
     DockTopbarAction action;
 };
 
 static const DockTopbarItem g_topbar_items[] = {
-    {"文件", "Files",    DOCK_TOPBAR_FILES   },
-    {"设置", "Settings", DOCK_TOPBAR_SETTINGS},
-    {"终端", "Terminal", DOCK_TOPBAR_TERMINAL},
-    {"进程", "Tasks",    DOCK_TOPBAR_TASKS   },
-    {"关于", "About",    DOCK_TOPBAR_ABOUT   },
+    {"文件", "Files", "dock.topbar.files", DOCK_TOPBAR_FILES   },
+    {"设置", "Settings", "dock.topbar.settings", DOCK_TOPBAR_SETTINGS},
+    {"终端", "Terminal", "dock.topbar.terminal", DOCK_TOPBAR_TERMINAL},
+    {"进程", "Tasks", "dock.topbar.tasks", DOCK_TOPBAR_TASKS   },
+    {"关于", "About", "dock.topbar.about", DOCK_TOPBAR_ABOUT   },
 };
 
 static void clear_dock_layer_buffer()
@@ -371,7 +372,7 @@ static void draw_topbar()
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
     {
-        char *label   = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        char *label   = (char *)xj380_tr_key_lang(language, g_topbar_items[i].label_key);
         int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
         if (cursor + label_w >= system_stats_x1() - 8) break;
@@ -429,9 +430,9 @@ static void show_logo_menu()
     int language = xj380_read_language();
     int x1       = topbar_x1();
     xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
-    xtext_draw_ui_row(g_handle, x1 + 8, 28, 22, xj380_tr_lang(language, "重启", "Restart"), 10, BLACK);
-    xtext_draw_ui_row(g_handle, x1 + 8, 50, 22, xj380_tr_lang(language, "关机", "Shut down"), 10, BLACK);
-    xtext_draw_ui_row(g_handle, x1 + 8, 72, 22, xj380_tr_lang(language, "刷新", "Refresh"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 28, 22, (char *)xj380_tr_key_lang(language, "dock.ui.restart"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 50, 22, (char *)xj380_tr_key_lang(language, "dock.ui.shut_down"), 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + 8, 72, 22, (char *)xj380_tr_key_lang(language, "dock.ui.refresh"), 10, BLACK);
     xapi_RefreshPartWindow(g_handle, x1, 28, x1 + 100, 94);
 }
 
@@ -474,7 +475,7 @@ static void handle_topbar_click(int x, int y)
     int cursor = x1 + 32;
     for (int i = 0; i < (int)(sizeof(g_topbar_items) / sizeof(g_topbar_items[0])); i++)
     {
-        char *label   = xj380_tr_lang(language, g_topbar_items[i].label_zh, g_topbar_items[i].label_en);
+        char *label   = (char *)xj380_tr_key_lang(language, g_topbar_items[i].label_key);
         int   label_w = (int)xapi_CalcTextWidth(label, 10);
         if (label_w < 25) label_w = 25;
         if (cursor + label_w >= system_stats_x1() - 8) break;
@@ -524,7 +525,7 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = xj380_tr("程序坞", "Dock");
+    window.title = (char *)xj380_tr_key_lang(xj380_read_language(), "dock.ui.dock");
     window.sets  = XWIN_DOCK;
     xapi_CreateWindow(&g_handle, &window);
     if (g_handle == 0) return 1;

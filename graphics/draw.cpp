@@ -3,6 +3,7 @@
 #include <efi/fbc.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
+#include <graphics/accel2d.h>
 #include <mm/alloc/alloc.h>
 #include <proto.hpp>
 
@@ -67,40 +68,18 @@ void dot(const FrameBufferConfig &fbc, int x, int y, const PixelColor &c)
 
 void rect(const FrameBufferConfig &fbc, int x1, int y1, int x2, int y2, const PixelColor &c)
 {
-    // 边界检查和调整
     if (x1 < 0) x1 = 0;
     if (y1 < 0) y1 = 0;
     if (x2 > (int)fbc.horizontal_resolution) x2 = (int)fbc.horizontal_resolution;
     if (y2 > (int)fbc.vertical_resolution) y2 = (int)fbc.vertical_resolution;
     if (x1 >= x2 || y1 >= y2) return;
-    
-    uint8_t *frame_buffer = (uint8_t *)fbc.frame_buffer;
-    uint32_t pixels_per_scan_line = fbc.pixels_per_scan_line;
-    int rect_width = x2 - x1;
-    int rect_height = y2 - y1;
-    
-    // 预计算像素值
-    uint32_t pixel_value;
-    if (fbc.pixel_format == PixelFormat::kRGBR) {
-        // RGB 格式
-        pixel_value = (0 << 24) | (c.b << 16) | (c.g << 8) | c.r;
-    } else {
-        // BGR 格式
-        pixel_value = (0 << 24) | (c.r << 16) | (c.g << 8) | c.b;
-    }
-    
-    uint32_t *first_row = (uint32_t *)(frame_buffer + (y1 * pixels_per_scan_line + x1) * 4);
-    for (int x = 0; x < rect_width; x++) {
-        first_row[x] = pixel_value;
-    }
 
-    if (rect_height <= 1) {
+    G2DSurfaceDesc desc   = {fbc.horizontal_resolution, fbc.vertical_resolution, (uint64_t)fbc.pixels_per_scan_line * 4,
+                           fbc.pixel_format == PixelFormat::kRGBR ? G2D_RGBA8888 : G2D_BGRA8888, G2D_ALPHA_OPAQUE};
+    G2DSurfaceView target = {};
+    if (g2d_surface_wrap(&target, &desc, fbc.frame_buffer, desc.stride_bytes * desc.height, G2D_ACCESS_WRITE) != G2D_OK)
         return;
-    }
-
-    size_t row_bytes = (size_t)rect_width * sizeof(uint32_t);
-    for (int y = 1; y < rect_height; y++) {
-        uint8_t *row_start = frame_buffer + ((y1 + y) * pixels_per_scan_line + x1) * 4;
-        memcpy(row_start, first_row, row_bytes);
-    }
+    G2DRect area = {x1, y1, (uint32_t)(x2 - x1), (uint32_t)(y2 - y1)};
+    // The old framebuffer fill wrote zero to its reserved fourth byte.
+    g2d_fill_rect(&target, &area, {c.r, c.g, c.b, 0});
 }

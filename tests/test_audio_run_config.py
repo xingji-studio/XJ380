@@ -14,7 +14,8 @@ from tools import ninja_build
 
 class AudioRunConfigTests(unittest.TestCase):
     def command(self, **overrides):
-        with patch.dict(os.environ, overrides, clear=True):
+        with patch.dict(os.environ, overrides, clear=True), \
+             patch.object(ninja_build, "auto_qemu_audio", return_value=(ninja_build.SDL_AUDIO_BACKEND, {})):
             return shlex.split(ninja_build.qemu_cmd())
 
     def value(self, arguments, option):

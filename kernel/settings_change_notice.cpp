@@ -4,6 +4,8 @@
 #include <krlibc.h>
 #include <proto.hpp>
 #include <stdio.h>
+#include <user/i18n.h>
+#include <user/ui_language.h>
 
 namespace
 {
@@ -25,7 +27,8 @@ void permissions_settings_write_notice(const char *application, uint64_t pid)
     char name[32];
     strncpy(name, application ? application : "", sizeof(name) - 1);
     name[sizeof(name) - 1] = 0;
-    if (!name[0] || !ime_utf8_valid(name, sizeof(name))) strcpy(name, "应用程序");
+    bool unnamed = !name[0] || !ime_utf8_valid(name, sizeof(name));
+    if (unnamed) strcpy(name, "应用程序"); // Stable deduplication identity, independent of UI language.
     for (char *p = name; *p; ++p)
         if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = ' ';
 
@@ -73,7 +76,9 @@ void permissions_settings_write_notice(const char *application, uint64_t pid)
     spin_unlock(&settings_notice_lock);
 
     char message[128];
-    snprintf(message, sizeof(message), "系统设置被%s修改", name);
+    int language = ui_language_snapshot();
+    const char *display_name = unnamed ? xj380_translate(language, "system_notices.application", NULL) : name;
+    snprintf(message, sizeof(message), xj380_translate(language, "system_notices.settings_changed", NULL), display_name);
     // A trusted kernel ALERT is required even when the writer is Visitor/Custom
     // with an explicitly granted CS bit. It must not use the user notice API.
     int result = highlight_notice_post(XHIGHLIGHT_ALERT, message);

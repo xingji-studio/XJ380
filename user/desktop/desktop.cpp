@@ -1,10 +1,13 @@
 #include <x3api.h>
 #include <xlaunch.h>
 #include <xpermissions.h>
+#include <xshortcut.h>
+#include <xtext_layout.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <krlibc.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <xj380_i18n.h>
 #include <ime_utf8.h>
 
@@ -12,17 +15,27 @@ static const char *DEFAULT_DESKTOP_BACKGROUND = "/system/resources/image/backgro
 static const char *FALLBACK_DESKTOP_BACKGROUND = "/system/resources/image/background3.png";
 
 static HDLE   g_desktop_handle = 0;
+static HDLE      g_desktop_surface   = 0;
 static UINT64 g_screen_width    = 0;
 static UINT64 g_screen_height   = 0;
 static bool   g_needs_redraw    = false;
+static bool     g_icons_dirty       = false;
 static bool   g_widgets_dirty   = false;
 static bool   g_context_menu_open = false;
 static int    g_desktop_language = XJ380_LANGUAGE_ZH_CN;
 static char   g_desktop_background_path[256];
 static bool   g_desktop_settings_snapshot_valid = false;
+static XCOLORA *g_background_pixels               = NULL;
+static XCOLORA  *g_static_desktop_pixels           = NULL;
+static int       g_static_drag_icon                = -2;
+static XTextRect g_feedback_rects[3];
+static unsigned  g_feedback_rect_count = 0;
 
 static DirNode g_entries[256];
 static UINT32  g_entry_count = 0;
+static int g_shortcut_error;
+static bool g_launch_error_is_shortcut = true;
+static UINT64 g_shortcut_error_deadline;
 
 static const int ICON_CELL_W = 110;
 static const int ICON_CELL_H = 110;
@@ -52,11 +65,17 @@ static const char *TRASH_ICON_KEY = ":trash:";
 static DesktopIconSettings g_icon_settings;
 static int  g_icon_slots[MAX_DESKTOP_ICONS];
 static int  g_icon_count = 0;
+static int                 g_hovered_icon         = -1;
+static int                 g_selected_icon        = -1;
+static int                 g_pointer_x            = -1;
+static int                 g_pointer_y            = -1;
 static int  g_drag_icon = -1;
 static int  g_drag_start_x = 0;
 static int  g_drag_start_y = 0;
 static int  g_drag_origin_slot = 0;
 static int  g_drag_preview_slot = 0;
+static int                 g_drag_offset_x        = 0;
+static int                 g_drag_offset_y        = 0;
 static bool g_icon_settings_loaded = false;
 static bool g_dragging_icon = false;
 static bool g_icon_drag_moved = false;
@@ -110,6 +129,9 @@ static int g_widget_area_y2 = 0;
 static int g_last_widget_min = -1;
 static int g_context_menu_x = 0;
 static int g_context_menu_y = 0;
+static char g_context_shortcut[256];
+static char g_pending_properties[256];
+static unsigned g_properties_state;
 
 typedef SettingsDataFileFormat DesktopSettings;
 
@@ -117,6 +139,37 @@ static void redraw_desktop();
 static const char *desktop_icon_key(int index);
 static void set_saved_icon_slot(const char *key, int slot);
 static void load_desktop_settings(DesktopSettings *settings);
+
+static HDLE desktop_draw_handle()
+{
+    return g_desktop_surface;
+}
+
+static bool begin_desktop_paint()
+{
+    INT64 surface = xapi_BeginPaint(g_desktop_handle, g_screen_width, g_screen_height);
+    if (surface <= 0)
+    {
+        g_needs_redraw = true;
+        return false;
+    }
+    g_desktop_surface = (HDLE)surface;
+    return true;
+}
+
+static void finish_desktop_paint(const XTextRect *rects, unsigned count)
+{
+    HDLE surface      = g_desktop_surface;
+    g_desktop_surface = 0;
+    if (xapi_EndPaint(g_desktop_handle, surface) < 0)
+    {
+        g_static_drag_icon = -2;
+        g_needs_redraw     = true;
+        return;
+    }
+    memcpy(g_feedback_rects, rects, count * sizeof(*rects));
+    g_feedback_rect_count = count;
+}
 
 static void load_mouse_settings()
 {
@@ -152,11 +205,6 @@ static void poll_desktop_settings()
     {
         g_needs_redraw = true;
     }
-}
-
-static char *desktop_tr(const char *zh_cn, const char *en_us)
-{
-    return xj380_tr_lang(g_desktop_language, zh_cn, en_us);
 }
 
 static void path_join(char *out, size_t out_size, const char *base, const char *name)
@@ -291,7 +339,7 @@ static void load_desktop_settings(DesktopSettings *settings)
         settings->ClockHourOffset = (int)timezone->as.numberValue;
     XJsonValue *language = xapi_jsonObjectGet(document.root, "language");
     if (language != NULL && language->type == XAPI_JSON_VALUE_NUMBER)
-        settings->Language = xj380_normalize_language((int)language->as.numberValue);
+        settings->Language = xj380_language_from_number(&language->as.numberValue);
     xapi_freeJsonDocument(&document);
     free(json_text);
 
@@ -397,8 +445,7 @@ static void set_default_widget_settings(DesktopWidgetSettings *settings)
     settings->layout = 0;
     int language = xj380_read_language();
     strcpy(settings->note,
-           xj380_tr_lang(language, "欢迎使用 XJ380\n右键桌面可切换小组件布局。",
-                         "Welcome to XJ380\nRight-click the desktop to change widget layout."));
+           (char *)xj380_tr_key_lang(language, "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout"));
 }
 
 static bool save_widget_settings()
@@ -467,7 +514,7 @@ static bool draw_background_image(const char *path)
     xapi_GetPicSize(&image_width, &image_height, (char *)path);
     if (image_width == 0 || image_height == 0) return false;
 
-    xapi_DrawPicture(g_desktop_handle, 0, 0, (UINT32)g_screen_width, (UINT32)g_screen_height, (char *)path);
+    xapi_DrawPicture(desktop_draw_handle(), 0, 0, (UINT32)g_screen_width, (UINT32)g_screen_height, (char *)path);
     return true;
 }
 
@@ -480,7 +527,18 @@ static void draw_background(const char *preferred_path)
     }
     if (draw_background_image(FALLBACK_DESKTOP_BACKGROUND)) return;
 
-    xapi_DrawRect(g_desktop_handle, 0, 0, (UINT32)g_screen_width - 1, (UINT32)g_screen_height - 1, 0x0f4c9aff, true);
+    xapi_DrawRect(desktop_draw_handle(), 0, 0, (UINT32)g_screen_width - 1, (UINT32)g_screen_height - 1, 0x0f4c9aff,
+                  true);
+}
+
+static void cache_desktop_background()
+{
+    // Pointer feedback reuses the wallpaper instead of decoding it or reading
+    // settings and the desktop directory between clicks.
+    if (!g_background_pixels && g_screen_width && g_screen_height <= (size_t)-1 / sizeof(XCOLORA) / g_screen_width)
+        g_background_pixels = (XCOLORA *)malloc(g_screen_width * g_screen_height * sizeof(XCOLORA));
+    if (g_background_pixels)
+        xapi_ReadBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, (XCOLOR *)g_background_pixels);
 }
 
 static int desktop_rows()
@@ -516,7 +574,7 @@ static int icon_image_x(int index)
     return icon_x(index) + (ICON_CELL_W - ICON_SIZE) / 2;
 }
 
-static void draw_centered_icon_text(const char *text, int index)
+static void draw_centered_icon_text(const char *text, int index, int offset_x = 0, int offset_y = 0)
 {
     const XTextStyle style = {XTEXT_FONT_UI, 11, XTEXT_SIZE_NATIVE, XTEXT_ANCHOR_REFERENCE,
                               XTEXT_REFERENCE_AUTO, 0};
@@ -541,33 +599,72 @@ static void draw_centered_icon_text(const char *text, int index)
         text = fitted;
     }
     const int text_width = metrics.ink_right - metrics.ink_left;
-    int x = icon_x(index) + (ICON_CELL_W - text_width) / 2;
-    int y = icon_y(index) + ICON_SIZE + 1;
+    int       x          = icon_x(index) + offset_x + (ICON_CELL_W - text_width) / 2;
+    int       y          = icon_y(index) + offset_y + ICON_SIZE + 1;
     // Keep the shadow and label inside their own icon cell, including at the
     // screen edges. The calibrated reference y and icon layout stay unchanged.
-    const XTextRect clip = {icon_x(index) + 2, icon_y(index), available, ICON_CELL_H};
-    xapi_DrawTextEx(g_desktop_handle, x, y + 1, text, &style, 0x000000ff, &clip);
-    xapi_DrawTextEx(g_desktop_handle, x, y, text, &style, 0xffffffff, &clip);
+    const XTextRect clip = {icon_x(index) + offset_x + 2, icon_y(index) + offset_y, available, ICON_CELL_H};
+    xapi_DrawTextEx(desktop_draw_handle(), x, y + 1, text, &style, 0x000000ff, &clip);
+    xapi_DrawTextEx(desktop_draw_handle(), x, y, text, &style, 0xffffffff, &clip);
 }
 
-static void draw_desktop_icon(const char *label, const char *icon_path, int index)
+static void draw_desktop_icon(const char *label, const char *icon_path, int index, int offset_x = 0, int offset_y = 0)
 {
-    int x = icon_image_x(index);
-    int y = icon_y(index);
-    xapi_DrawPicture(g_desktop_handle, x, y, ICON_SIZE, ICON_SIZE, (char *)icon_path);
-    draw_centered_icon_text(label, index);
+    int x = icon_image_x(index) + offset_x;
+    int y = icon_y(index) + offset_y;
+    xapi_DrawPicture(desktop_draw_handle(), x, y, ICON_SIZE, ICON_SIZE, (char *)icon_path);
+    draw_centered_icon_text(label, index, offset_x, offset_y);
 }
 
-static void draw_drag_selection_box()
+static void draw_desktop_entry(UINT32 entry, const char *directory, int slot, int offset_x = 0, int offset_y = 0)
 {
-    if (!g_dragging_icon || !g_icon_drag_moved) return;
+    const DirNode &node = g_entries[entry];
+    if (node.filetype != 1 && xj380_is_shortcut(node.filename))
+    {
+        char path[XJ380_SHORTCUT_PATH_MAX];
+        char label[sizeof(node.filename)];
+        int length = snprintf(path, sizeof(path), "%s/%s", directory, node.filename);
+        if (length > 0 && (size_t)length < sizeof(path))
+            xj380_draw_shortcut_icon(desktop_draw_handle(), icon_image_x(slot) + offset_x, icon_y(slot) + offset_y,
+                                     ICON_SIZE, path);
+        xj380_shortcut_label(node.filename, label, sizeof(label));
+        draw_centered_icon_text(label, slot, offset_x, offset_y);
+        return;
+    }
+    draw_desktop_icon(node.filename,
+                      node.filetype == 1 ? "/system/resources/icon/folder.png" : "/system/resources/icon/texter.png",
+                      slot, offset_x, offset_y);
+}
 
-    int x1 = icon_x(g_drag_preview_slot);
-    int y1 = icon_y(g_drag_preview_slot);
-    int x2 = x1 + ICON_CELL_W - 1;
-    int y2 = y1 + ICON_CELL_H - 1;
-    xapi_DrawRect(g_desktop_handle, x1, y1, x2, y2, 0x3a8de833, true);
-    xapi_DrawRect(g_desktop_handle, x1, y1, x2, y2, WIDGET_BLUE_SOFT, false);
+static void draw_icon_selection_box(int slot, bool strong)
+{
+    int x      = icon_x(slot);
+    int y      = icon_y(slot);
+    int width  = ICON_CELL_W;
+    int height = ICON_CELL_H;
+    if (x + width > (int)g_screen_width) width = (int)g_screen_width - x;
+    if (y + height > (int)g_screen_height) height = (int)g_screen_height - y;
+    if (width <= 0 || height <= 0) return;
+
+    static XCOLORA pixels[ICON_CELL_W * ICON_CELL_H];
+    xapi_ReadBufferA(desktop_draw_handle(), x, y, width, height, (XCOLOR *)pixels);
+    // DrawRect replaces RGBA instead of blending with this sheet's wallpaper.
+    // Blend explicitly so the weak fill and border remain translucent.
+    for (int row = 0; row < height; ++row)
+    {
+        for (int column = 0; column < width; ++column)
+        {
+            bool     border = row == 0 || column == 0 || row == height - 1 || column == width - 1;
+            unsigned alpha  = border ? (strong ? 255 : 96) : (strong ? 51 : 22);
+            XCOLORA  color  = border ? XCOLORA{159, 210, 255, 255} : XCOLORA{58, 141, 232, 255};
+            XCOLORA &pixel  = pixels[row * width + column];
+            pixel.Red       = (color.Red * alpha + pixel.Red * (255 - alpha) + 127) / 255;
+            pixel.Green     = (color.Green * alpha + pixel.Green * (255 - alpha) + 127) / 255;
+            pixel.Blue      = (color.Blue * alpha + pixel.Blue * (255 - alpha) + 127) / 255;
+            pixel.Alpha     = 255;
+        }
+    }
+    xapi_WriteBufferA(desktop_draw_handle(), x, y, width, height, pixels);
 }
 
 static const char *desktop_icon_key(int index)
@@ -619,17 +716,31 @@ static bool icon_slot_used_before(int icon, int slot)
 static void arrange_icon_slots()
 {
     int slot_count = desktop_slot_count();
+    for (int icon = 0; icon < g_icon_count; ++icon) g_icon_slots[icon] = -1;
+    // Reserve existing positions first: a newly enumerated shortcut must not
+    // claim a saved slot before its original owner is visited.
+    for (int icon = 0; icon < g_icon_count; ++icon)
+    {
+        int slot = saved_icon_slot(desktop_icon_key(icon), -1);
+        if (slot >= 0 && slot < slot_count && !icon_slot_used_before(g_icon_count, slot))
+            g_icon_slots[icon] = slot;
+    }
     for (int icon = 0; icon < g_icon_count; icon++)
     {
-        int slot = saved_icon_slot(desktop_icon_key(icon), icon);
-        if (slot < 0 || slot >= slot_count || icon_slot_used_before(icon, slot))
+        if (g_icon_slots[icon] >= 0) continue;
+        int slot = icon;
+        if (slot >= slot_count || icon_slot_used_before(g_icon_count, slot))
         {
             slot = 0;
-            while (slot < slot_count && icon_slot_used_before(icon, slot)) slot++;
+            while (slot < slot_count && icon_slot_used_before(g_icon_count, slot)) slot++;
             if (slot >= slot_count) slot = icon % slot_count;
         }
         g_icon_slots[icon] = slot;
     }
+    // Retain every current name in memory across automatic directory refreshes.
+    g_icon_settings.count = 0;
+    for (int icon = 0; icon < g_icon_count; ++icon)
+        set_saved_icon_slot(desktop_icon_key(icon), g_icon_slots[icon]);
 }
 
 static int icon_at(int x, int y)
@@ -642,6 +753,23 @@ static int icon_at(int x, int y)
         if (x >= bx && x < bx + ICON_CELL_W && y >= by && y < by + ICON_CELL_H) return icon;
     }
     return -1;
+}
+
+static void update_icon_hover(int x, int y)
+{
+    g_pointer_x = x;
+    g_pointer_y = y;
+    int icon    = g_context_menu_open || g_dragging_icon ? -1 : icon_at(x, y);
+    if (g_hovered_icon == icon) return;
+    g_hovered_icon = icon;
+    g_icons_dirty  = true;
+}
+
+static void select_desktop_icon(int icon)
+{
+    if (g_selected_icon == icon) return;
+    g_selected_icon = icon;
+    g_icons_dirty   = true;
 }
 
 static int nearest_icon_slot(int x, int y)
@@ -683,18 +811,18 @@ static int desktop_widget_left()
 
 static void draw_widget_card(int x, int y, int w, int h, const char *title, const char *icon)
 {
-    xapi_DrawRect(g_desktop_handle, x + 4, y + 5, x + w + 4, y + h + 5, WIDGET_SHADOW, true);
-    xapi_DrawRect(g_desktop_handle, x, y, x + w, y + h, WIDGET_GLASS, true);
-    xapi_DrawRect(g_desktop_handle, x, y, x + w, y + 3, WIDGET_BLUE, true);
-    xapi_DrawRect(g_desktop_handle, x + 14, y + 16, x + 43, y + 45, WIDGET_GLASS_SOFT, true);
-    if (icon != NULL) xapi_DrawFA(g_desktop_handle, x + 22, y + 22, 15, (char *)icon);
-    if (title != NULL) xapi_DrawTextTop(g_desktop_handle, x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
+    xapi_DrawRect(desktop_draw_handle(), x + 4, y + 5, x + w + 4, y + h + 5, WIDGET_SHADOW, true);
+    xapi_DrawRect(desktop_draw_handle(), x, y, x + w, y + h, WIDGET_GLASS, true);
+    xapi_DrawRect(desktop_draw_handle(), x, y, x + w, y + 3, WIDGET_BLUE, true);
+    xapi_DrawRect(desktop_draw_handle(), x + 14, y + 16, x + 43, y + 45, WIDGET_GLASS_SOFT, true);
+    if (icon != NULL) xapi_DrawFA(desktop_draw_handle(), x + 22, y + 22, 15, (char *)icon);
+    if (title != NULL) xapi_DrawTextTop(desktop_draw_handle(), x + 54, y + 14, (char *)title, 15, WIDGET_WHITE);
 }
 
 static void draw_widget_status_text(int x, int y, const char *name, const char *value)
 {
-    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
-    xapi_DrawTextTop(g_desktop_handle, x + 82, y, (char *)value, 11, WIDGET_WHITE);
+    xapi_DrawTextTop(desktop_draw_handle(), x, y, (char *)name, 11, WIDGET_TEXT_MUTED);
+    xapi_DrawTextTop(desktop_draw_handle(), x + 82, y, (char *)value, 11, WIDGET_WHITE);
 }
 
 static void format_memory_text(char *buffer, size_t size)
@@ -718,29 +846,23 @@ static void draw_clock_widget(int x, int y, int w)
     memset(&tm, 0, sizeof(tm));
     xapi_GetTimeX(&tm);
 
-    draw_widget_card(x, y, w, 136, desktop_tr("时间", "Time"), "user");
+    draw_widget_card(x, y, w, 136, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.time"), "user");
 
     char time_text[24];
     char date_text[64];
     memset(time_text, 0, sizeof(time_text));
     memset(date_text, 0, sizeof(date_text));
     snprintf(time_text, sizeof(time_text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
-    if (g_desktop_language == XJ380_LANGUAGE_EN_US)
-    {
-        snprintf(date_text, sizeof(date_text), "%04d-%02d-%02d", tm.tm_year, tm.tm_mon, tm.tm_mday);
-    }
-    else
-    {
-        snprintf(date_text, sizeof(date_text), "%d 年 %d 月 %d 日", tm.tm_year, tm.tm_mon, tm.tm_mday);
-    }
+    snprintf(date_text, sizeof(date_text), xj380_tr_key_lang(g_desktop_language, "desktop.date.format"),
+             (int)tm.tm_year, (int)tm.tm_mon, (int)tm.tm_mday);
 
-    xapi_DrawTextTop(g_desktop_handle, x + 18, y + 54, time_text, 30, WIDGET_WHITE);
-    xapi_DrawTextTop(g_desktop_handle, x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(desktop_draw_handle(), x + 18, y + 54, time_text, 30, WIDGET_WHITE);
+    xapi_DrawTextTop(desktop_draw_handle(), x + 20, y + 110, date_text, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_system_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 132, desktop_tr("系统状态", "System Status"), "gear");
+    draw_widget_card(x, y, w, 132, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system_status"), "gear");
 
     char memory_text[64];
     char resolution_text[64];
@@ -753,24 +875,25 @@ static void draw_system_widget(int x, int y, int w)
     snprintf(resolution_text, sizeof(resolution_text), "%llux%llu", g_screen_width, g_screen_height);
     xapi_GetSystemVersion(version_text);
 
-    draw_widget_status_text(x + 20, y + 58, desktop_tr("系统", "System"), version_text);
-    draw_widget_status_text(x + 20, y + 82, desktop_tr("内存", "Memory"), memory_text);
-    draw_widget_status_text(x + 20, y + 106, desktop_tr("分辨率", "Resolution"), resolution_text);
+    draw_widget_status_text(x + 20, y + 58, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.system"), version_text);
+    draw_widget_status_text(x + 20, y + 82, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.memory"), memory_text);
+    draw_widget_status_text(x + 20, y + 106, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.resolution"), resolution_text);
 }
 
 struct WidgetAppShortcut
 {
     const char *title_zh;
     const char *title_en;
+    const char *title_key;
     const char *path;
     const char *icon;
 };
 
 static const WidgetAppShortcut g_widget_apps[] = {
-    {"文件", "Files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
-    {"终端", "Terminal", "/apps/system/shell/shell.elf", "file-lines"},
-    {"设置", "Settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
-    {"文本", "Text", "/apps/builtin/texter/texter.elf", "markdown"},
+    {"文件", "Files", "desktop.shortcut.files", "/apps/system/fmanager/fmanager.elf", "folder-open"},
+    {"终端", "Terminal", "desktop.shortcut.terminal", "/apps/system/shell/shell.elf", "file-lines"},
+    {"设置", "Settings", "desktop.shortcut.settings", "/apps/system/ctrlmenu/ctrlmenu.elf", "gear"},
+    {"文本", "Text", "desktop.shortcut.text", "/apps/builtin/texter/texter.elf", "markdown"},
 };
 
 static int widget_app_count()
@@ -792,30 +915,29 @@ static void widget_app_rect(int widget_x, int widget_y, int index, int *x1, int 
 
 static void draw_apps_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 176, desktop_tr("快捷启动", "Quick Launch"), "folder-open");
+    draw_widget_card(x, y, w, 176, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.quick_launch"), "folder-open");
 
     for (int i = 0; i < widget_app_count(); i++)
     {
         int x1, y1, x2, y2;
         widget_app_rect(x, y, i, &x1, &y1, &x2, &y2);
-        xapi_DrawRect(g_desktop_handle, x1, y1, x2, y2, WIDGET_GLASS_SOFT, true);
-        xapi_DrawRect(g_desktop_handle, x1, y1, x1 + 3, y2, WIDGET_BLUE_SOFT, true);
-        xapi_DrawFA(g_desktop_handle, x1 + 14, y1 + 15, 16, (char *)g_widget_apps[i].icon);
-        xapi_DrawTextTop(g_desktop_handle, x1 + 42, y1 + 16,
-                      xj380_tr_lang(g_desktop_language, g_widget_apps[i].title_zh, g_widget_apps[i].title_en), 12,
-                      WIDGET_WHITE);
+        xapi_DrawRect(desktop_draw_handle(), x1, y1, x2, y2, WIDGET_GLASS_SOFT, true);
+        xapi_DrawRect(desktop_draw_handle(), x1, y1, x1 + 3, y2, WIDGET_BLUE_SOFT, true);
+        xapi_DrawFA(desktop_draw_handle(), x1 + 14, y1 + 15, 16, (char *)g_widget_apps[i].icon);
+        xapi_DrawTextTop(desktop_draw_handle(), x1 + 42, y1 + 16,
+                         (char *)xj380_tr_key_lang(g_desktop_language, g_widget_apps[i].title_key), 12, WIDGET_WHITE);
     }
 }
 
 static void draw_note_line(const char *line, int x, int y)
 {
     if (line == NULL || line[0] == '\0') return;
-    xapi_DrawTextTop(g_desktop_handle, x, y, (char *)line, 11, WIDGET_TEXT_DIM);
+    xapi_DrawTextTop(desktop_draw_handle(), x, y, (char *)line, 11, WIDGET_TEXT_DIM);
 }
 
 static void draw_note_widget(int x, int y, int w)
 {
-    draw_widget_card(x, y, w, 132, desktop_tr("便签", "Notes"), "file-lines");
+    draw_widget_card(x, y, w, 132, (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.notes"), "file-lines");
 
     char line[96];
     int line_y = y + 56;
@@ -883,13 +1005,18 @@ static const int DESKTOP_MENU_W = 188;
 static const int DESKTOP_MENU_ITEM_H = 30;
 static const int DESKTOP_MENU_COUNT = 3;
 
+static int desktop_menu_count()
+{
+    return g_context_shortcut[0] ? 1 : DESKTOP_MENU_COUNT;
+}
+
 static void clamp_context_menu_position()
 {
     if (g_context_menu_x + DESKTOP_MENU_W > (int)g_screen_width) {
         g_context_menu_x = (int)g_screen_width - DESKTOP_MENU_W - 2;
     }
-    if (g_context_menu_y + DESKTOP_MENU_ITEM_H * DESKTOP_MENU_COUNT > (int)g_screen_height) {
-        g_context_menu_y = (int)g_screen_height - DESKTOP_MENU_ITEM_H * DESKTOP_MENU_COUNT - 2;
+    if (g_context_menu_y + DESKTOP_MENU_ITEM_H * desktop_menu_count() > (int)g_screen_height) {
+        g_context_menu_y = (int)g_screen_height - DESKTOP_MENU_ITEM_H * desktop_menu_count() - 2;
     }
     if (g_context_menu_x < 0) g_context_menu_x = 0;
     if (g_context_menu_y < 24) g_context_menu_y = 24;
@@ -902,25 +1029,27 @@ static void draw_context_menu()
     clamp_context_menu_position();
     int x = g_context_menu_x;
     int y = g_context_menu_y;
-    int h = DESKTOP_MENU_ITEM_H * DESKTOP_MENU_COUNT;
+    int count = desktop_menu_count();
+    int h = DESKTOP_MENU_ITEM_H * count;
 
-    xapi_DrawRect(g_desktop_handle, x + 4, y + 4, x + DESKTOP_MENU_W + 4, y + h + 4, WIDGET_SHADOW, true);
-    xapi_DrawRect(g_desktop_handle, x, y, x + DESKTOP_MENU_W, y + h, 0xf6fbffff, true);
-    xapi_DrawRect(g_desktop_handle, x, y, x + DESKTOP_MENU_W, y + 2, WIDGET_BLUE, true);
+    xapi_DrawRect(desktop_draw_handle(), x + 4, y + 4, x + DESKTOP_MENU_W + 4, y + h + 4, WIDGET_SHADOW, true);
+    xapi_DrawRect(desktop_draw_handle(), x, y, x + DESKTOP_MENU_W, y + h, 0xf6fbffff, true);
+    xapi_DrawRect(desktop_draw_handle(), x, y, x + DESKTOP_MENU_W, y + 2, WIDGET_BLUE, true);
 
     const char *labels[DESKTOP_MENU_COUNT] = {
-        desktop_tr("显示/隐藏小组件", "Show/Hide Widgets"),
-        desktop_tr("切换小组件位置", "Move Widgets"),
-        desktop_tr("刷新桌面", "Refresh Desktop"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.show_hide_widgets"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.move_widgets"),
+        (char *)xj380_tr_key_lang(g_desktop_language, "desktop.ui.refresh_desktop"),
     };
-    for (int i = 0; i < DESKTOP_MENU_COUNT; i++)
+    if (g_context_shortcut[0])
+        labels[0] = xapi_Translate(g_desktop_language, "shortcut.ui.menu_properties", "属性");
+    for (int i = 0; i < count; i++)
     {
         int item_y = y + i * DESKTOP_MENU_ITEM_H;
-        xapi_DrawTextTop(g_desktop_handle, x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
-        if (i + 1 < DESKTOP_MENU_COUNT) {
-            xapi_DrawRect(g_desktop_handle, x + 8, item_y + DESKTOP_MENU_ITEM_H - 1,
-                          x + DESKTOP_MENU_W - 8, item_y + DESKTOP_MENU_ITEM_H - 1,
-                          0xd5e3efff, true);
+        xapi_DrawTextTop(desktop_draw_handle(), x + 12, item_y + 6, (char *)labels[i], 11, 0x16283aff);
+        if (i + 1 < count) {
+            xapi_DrawRect(desktop_draw_handle(), x + 8, item_y + DESKTOP_MENU_ITEM_H - 1, x + DESKTOP_MENU_W - 8,
+                          item_y + DESKTOP_MENU_ITEM_H - 1, 0xd5e3efff, true);
         }
     }
 }
@@ -940,8 +1069,85 @@ static void current_desktop_path(char *path, size_t path_size)
     snprintf(path, path_size, "/users/%s/desktop", user.name);
 }
 
-static void draw_desktop_icons()
+static bool seed_desktop_shortcuts()
 {
+    char directory[256], base[256], marker[XJ380_SHORTCUT_PATH_MAX], shortcut[XJ380_SHORTCUT_PATH_MAX];
+    current_desktop_path(directory, sizeof(directory));
+    current_user_base_path(base, sizeof(base));
+    snprintf(marker, sizeof(marker), "%s/desktop_shortcuts.dat", base);
+    XShortcutInfo defaults;
+    if (xj380_read_shortcut("/system/resources/shortcuts/浏览器.jlo", &defaults) < 0) return false;
+    snprintf(shortcut, sizeof(shortcut), "%s/浏览器.jlo", directory);
+    bool migrated = false;
+    char legacy_path[XJ380_SHORTCUT_PATH_MAX];
+    snprintf(legacy_path, sizeof(legacy_path), "%s/xmuon.jlo", directory);
+    XShortcutInfo legacy;
+    if (xj380_read_shortcut(legacy_path, &legacy) == 0 && !strcmp(legacy.path, defaults.path) &&
+        !strcmp(legacy.icon, defaults.icon))
+    {
+        // Publish the replacement with O_EXCL before removing the old default.
+        // A pre-existing, unrelated destination must remain untouched.
+        int result = xj380_create_shortcut(shortcut, defaults.path, defaults.icon);
+        XShortcutInfo existing;
+        bool same_target = result == 0 || (result == -EEXIST && xj380_read_shortcut(shortcut, &existing) == 0 &&
+                                           !strcmp(existing.path, defaults.path) &&
+                                           !strcmp(existing.icon, defaults.icon));
+        if (same_target && unlink(legacy_path) == 0)
+        {
+            migrated = true;
+            if (saved_icon_slot("浏览器.jlo", -1) < 0)
+                for (UINT32 i = 0; i < g_icon_settings.count; ++i)
+                    if (!strcmp(g_icon_settings.positions[i].name, "xmuon.jlo"))
+                        copy_cstr(g_icon_settings.positions[i].name, sizeof(g_icon_settings.positions[i].name),
+                                  "浏览器.jlo");
+        }
+    }
+    struct stat info = {};
+    if (stat(marker, &info) == 0 || errno != ENOENT) return migrated;
+    xapi_Mkdir(directory);
+    int result = xj380_create_shortcut(shortcut, defaults.path, defaults.icon);
+    if (result < 0 && result != -EEXIST) return migrated;
+
+    // Seed once per user. Preserve customized links, and respect later deletion.
+    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return migrated;
+    bool saved = write(fd, "1\n", 2) == 2 && fsync(fd) == 0;
+    if (close(fd) < 0) saved = false;
+    if (!saved) unlink(marker);
+    return migrated;
+}
+
+static void poll_desktop_directory()
+{
+    char directory[256];
+    current_desktop_path(directory, sizeof(directory));
+    if (xj380_shortcut_icons_changed())
+    {
+        xj380_clear_shortcut_icons();
+        g_needs_redraw = true;
+    }
+    DirNode *entries = NULL;
+    INT32 count = 0;
+    xapi_SearchFile(directory, &count, &entries);
+    INT32 allocated_count = count;
+    // An access/IO failure must not make a populated desktop disappear.
+    if (count < 0 || (count && !entries)) return;
+    if (count > 255) count = 255;
+    bool changed = (UINT32)count != g_entry_count;
+    for (INT32 i = 0; !changed && i < count; ++i)
+        changed = strcmp(entries[i].filename, g_entries[i].filename) != 0 ||
+                  entries[i].filetype != g_entries[i].filetype || entries[i].length != g_entries[i].length;
+    xapi_SearchFile_freem(entries, allocated_count);
+    if (changed) g_needs_redraw = true;
+}
+
+static void refresh_desktop_entries()
+{
+    // Keep icon identities stable throughout a gesture. Directory refreshes
+    // may reorder entries, so preserve selection by filename across reloads.
+    if (g_dragging_icon) return;
+    char selected_key[256];
+    copy_cstr(selected_key, sizeof(selected_key), desktop_icon_key(g_selected_icon));
     char desktop_path[256];
     current_desktop_path(desktop_path, sizeof(desktop_path));
     xapi_Mkdir(desktop_path);
@@ -960,82 +1166,265 @@ static void draw_desktop_icons()
 
     g_icon_count = (int)g_entry_count + 2;
     arrange_icon_slots();
-
-    if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 0))
-        draw_desktop_icon(desktop_tr("系统", "System"), "/system/resources/icon/d_system.png", g_icon_slots[0]);
-    if (!(g_dragging_icon && g_icon_drag_moved && g_drag_icon == 1))
-        draw_desktop_icon(desktop_tr("垃圾桶", "Trash"), "/system/resources/icon/bin.png", g_icon_slots[1]);
-
-    for (UINT32 i = 0; i < g_entry_count; i++)
+    g_selected_icon = -1;
+    for (int icon = 0; selected_key[0] && icon < g_icon_count; ++icon)
     {
-        int index = (int)i + 2;
-        if (g_dragging_icon && g_icon_drag_moved && g_drag_icon == index) continue;
-        const char *icon_path = g_entries[i].filetype == 1 ? "/system/resources/icon/folder.png" : "/system/resources/icon/texter.png";
-        draw_desktop_icon(g_entries[i].filename, icon_path, g_icon_slots[index]);
+        if (!strcmp(selected_key, desktop_icon_key(icon))) g_selected_icon = icon;
     }
+    update_icon_hover(g_pointer_x, g_pointer_y);
+}
 
-    if (g_dragging_icon && g_icon_drag_moved && g_drag_icon >= 0 && g_drag_icon < g_icon_count)
+struct DesktopIconFrame
+{
+    int hovered_icon, hovered_slot;
+    int selected_icon, selected_slot;
+    int drag_icon, origin_slot, preview_slot, drag_x, drag_y;
+};
+
+static DesktopIconFrame capture_icon_frame()
+{
+    DesktopIconFrame frame         = {};
+    int              hovered_icon  = g_hovered_icon;
+    int              selected_icon = g_selected_icon;
+    frame.hovered_icon             = hovered_icon >= 0 && hovered_icon < g_icon_count ? hovered_icon : -1;
+    frame.selected_icon            = selected_icon >= 0 && selected_icon < g_icon_count ? selected_icon : -1;
+    frame.hovered_slot             = frame.hovered_icon >= 0 ? g_icon_slots[frame.hovered_icon] : 0;
+    frame.selected_slot            = frame.selected_icon >= 0 ? g_icon_slots[frame.selected_icon] : 0;
+    int drag_icon                  = g_drag_icon;
+    frame.drag_icon =
+        g_dragging_icon && g_icon_drag_moved && drag_icon >= 0 && drag_icon < g_icon_count ? drag_icon : -1;
+    frame.origin_slot  = g_drag_origin_slot;
+    frame.preview_slot = g_drag_preview_slot;
+    frame.drag_x       = icon_x(frame.origin_slot) + g_drag_offset_x;
+    frame.drag_y       = icon_y(frame.origin_slot) + g_drag_offset_y;
+    int max_x          = (int)g_screen_width - ICON_CELL_W;
+    int max_y          = (int)g_screen_height - ICON_CELL_H;
+    if (max_x < 0) max_x = 0;
+    if (max_y < 24) max_y = 24;
+    if (frame.drag_x < 0) frame.drag_x = 0;
+    if (frame.drag_y < 24) frame.drag_y = 24;
+    if (frame.drag_x > max_x) frame.drag_x = max_x;
+    if (frame.drag_y > max_y) frame.drag_y = max_y;
+    return frame;
+}
+
+static XTextRect icon_cell_rect(int slot)
+{
+    return {icon_x(slot), icon_y(slot), ICON_CELL_W, ICON_CELL_H};
+}
+
+static unsigned icon_feedback_rects(const DesktopIconFrame &frame, XTextRect *rects)
+{
+    unsigned count = 0;
+    if (frame.drag_icon >= 0)
     {
-        draw_drag_selection_box();
-        const char *label = g_drag_icon == 0 ? desktop_tr("系统", "System") :
-                            g_drag_icon == 1 ? desktop_tr("垃圾桶", "Trash") :
-                            g_entries[g_drag_icon - 2].filename;
-        const char *icon_path = g_drag_icon == 0 ? "/system/resources/icon/d_system.png" :
-                                g_drag_icon == 1 ? "/system/resources/icon/bin.png" :
-                                g_entries[g_drag_icon - 2].filetype == 1 ? "/system/resources/icon/folder.png" :
-                                                                        "/system/resources/icon/texter.png";
-        draw_desktop_icon(label, icon_path, g_drag_preview_slot);
+        rects[count++] = icon_cell_rect(frame.preview_slot);
+        rects[count++] = {frame.drag_x, frame.drag_y, ICON_CELL_W, ICON_CELL_H};
     }
+    else
+    {
+        if (frame.selected_icon >= 0) rects[count++] = icon_cell_rect(frame.selected_slot);
+        if (frame.hovered_icon >= 0 && frame.hovered_icon != frame.selected_icon)
+            rects[count++] = icon_cell_rect(frame.hovered_slot);
+    }
+    return count;
+}
+
+static void restore_desktop_rect(const XCOLORA *source, const XTextRect &rect)
+{
+    if (!source) return;
+    int width  = rect.width;
+    int height = rect.height;
+    if (rect.x < 0 || rect.y < 0 || width > ICON_CELL_W || height > ICON_CELL_H) return;
+    if (rect.x + width > (int)g_screen_width) width = (int)g_screen_width - rect.x;
+    if (rect.y + height > (int)g_screen_height) height = (int)g_screen_height - rect.y;
+    if (width <= 0 || height <= 0) return;
+    static XCOLORA pixels[ICON_CELL_W * ICON_CELL_H];
+    for (int row = 0; row < height; ++row)
+        memcpy(pixels + row * width, source + (rect.y + row) * g_screen_width + rect.x, width * sizeof(XCOLORA));
+    xapi_WriteBufferA(desktop_draw_handle(), rect.x, rect.y, width, height, pixels);
+}
+
+static void draw_desktop_icon_at(int icon, int slot, int offset_x = 0, int offset_y = 0)
+{
+    if (icon < 2)
+    {
+        const char *key  = icon == 0 ? "desktop.ui.system" : "desktop.ui.trash";
+        const char *path = icon == 0 ? "/system/resources/icon/d_system.png" : "/system/resources/icon/bin.png";
+        draw_desktop_icon(xj380_tr_key_lang(g_desktop_language, key), path, slot, offset_x, offset_y);
+        return;
+    }
+    char directory[256];
+    current_desktop_path(directory, sizeof(directory));
+    draw_desktop_entry((UINT32)(icon - 2), directory, slot, offset_x, offset_y);
+}
+
+static void draw_desktop_icons(const DesktopIconFrame &frame)
+{
+    for (int icon = 0; icon < g_icon_count; ++icon)
+    {
+        if (icon != frame.drag_icon) draw_desktop_icon_at(icon, g_icon_slots[icon]);
+    }
+}
+
+static void draw_icon_feedback(const DesktopIconFrame &frame)
+{
+    if (frame.drag_icon >= 0)
+    {
+        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.preview_slot));
+        draw_icon_selection_box(frame.preview_slot, true);
+        for (int icon = 0; icon < g_icon_count; ++icon)
+        {
+            if (icon != frame.drag_icon && g_icon_slots[icon] == frame.preview_slot)
+                draw_desktop_icon_at(icon, frame.preview_slot);
+        }
+        draw_desktop_icon_at(frame.drag_icon, frame.origin_slot, frame.drag_x - icon_x(frame.origin_slot),
+                             frame.drag_y - icon_y(frame.origin_slot));
+        return;
+    }
+    if (frame.hovered_icon >= 0 && frame.hovered_icon != frame.selected_icon)
+    {
+        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.hovered_slot));
+        draw_icon_selection_box(frame.hovered_slot, false);
+        draw_desktop_icon_at(frame.hovered_icon, frame.hovered_slot);
+    }
+    if (frame.selected_icon >= 0)
+    {
+        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.selected_slot));
+        draw_icon_selection_box(frame.selected_slot, true);
+        draw_desktop_icon_at(frame.selected_icon, frame.selected_slot);
+    }
+}
+
+static void draw_shortcut_error()
+{
+    if (!__atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE)) return;
+    int error = __atomic_load_n(&g_shortcut_error, __ATOMIC_RELAXED);
+    bool shortcut = __atomic_load_n(&g_launch_error_is_shortcut, __ATOMIC_RELAXED);
+    int width = (int)g_screen_width - 32;
+    if (width > 440) width = 440;
+    if (width < 80) return;
+    int left = ((int)g_screen_width - width) / 2;
+    xapi_DrawRect(desktop_draw_handle(), left, 40, left + width - 1, 139, 0x19344fff, true);
+    xapi_DrawRect(desktop_draw_handle(), left, 40, left + width - 1, 139, WIDGET_BLUE_SOFT, false);
+    xtext_draw_ui_rect(desktop_draw_handle(), left + 16, 48, width - 32, 28,
+                       xj380_tr_key_lang(g_desktop_language, shortcut ?
+                           "shortcut.ui.open_failed" : "desktop.ui.launch_failed"), 12, WIDGET_WHITE);
+    xtext_draw_ui_wrapped_rect(desktop_draw_handle(), left + 16, 80, width - 32, 52,
+                               xj380_tr_key_lang(g_desktop_language, shortcut ?
+                                   xj380_shortcut_error(error) : "desktop.ui.check_application"), 10, WIDGET_WHITE, 9);
+}
+
+static void cache_static_desktop(const DesktopIconFrame &frame)
+{
+    if (!g_static_desktop_pixels && g_screen_width && g_screen_height <= (size_t)-1 / sizeof(XCOLORA) / g_screen_width)
+        g_static_desktop_pixels = (XCOLORA *)malloc(g_screen_width * g_screen_height * sizeof(XCOLORA));
+    if (!g_static_desktop_pixels) return;
+    xapi_ReadBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, (XCOLOR *)g_static_desktop_pixels);
+    g_static_drag_icon = frame.drag_icon;
+}
+
+static void draw_static_desktop(const DesktopIconFrame &frame)
+{
+    draw_desktop_icons(frame);
+    draw_desktop_widgets();
+    draw_shortcut_error();
+    draw_context_menu();
+    cache_static_desktop(frame);
+}
+
+static bool feedback_intersects(const XTextRect *rects, unsigned count, int x1, int y1, int x2, int y2)
+{
+    for (unsigned i = 0; i < count; ++i)
+        if (rects[i].x < x2 && rects[i].y < y2 && rects[i].x + rects[i].width > x1 && rects[i].y + rects[i].height > y1)
+            return true;
+    return false;
+}
+
+static void draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect *rects, unsigned count)
+{
+    draw_icon_feedback(frame);
+    // Feedback may cross widgets or a menu. Restore their foreground order
+    // only when needed; unrelated icons and panels remain in the cached scene.
+    if (desktop_widgets_visible() && feedback_intersects(rects, count, g_widget_area_x1, g_widget_area_y1,
+                                                         g_widget_area_x2 + 5, g_widget_area_y2 + 5))
+        draw_desktop_widgets();
+    if (__atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE) &&
+        feedback_intersects(rects, count, 0, 40, (int)g_screen_width, 140))
+        draw_shortcut_error();
+    if (g_context_menu_open &&
+        feedback_intersects(rects, count, g_context_menu_x, g_context_menu_y, g_context_menu_x + DESKTOP_MENU_W + 5,
+                            g_context_menu_y + desktop_menu_count() * DESKTOP_MENU_ITEM_H + 5))
+        draw_context_menu();
 }
 
 static void refresh_widget_area()
 {
     g_widgets_dirty = false;
-    if (!desktop_widgets_visible())
-    {
-        redraw_desktop();
-        return;
-    }
-
-    int old_x1 = g_widget_area_x1;
-    int old_y1 = g_widget_area_y1;
-    int old_x2 = g_widget_area_x2;
-    int old_y2 = g_widget_area_y2;
-
-    DesktopSettings settings;
-    load_desktop_settings(&settings);
-    update_desktop_settings_snapshot(&settings);
-    draw_background(settings.BackgroundFilePath);
-    draw_desktop_icons();
-    draw_desktop_widgets();
-
-    if (old_x1 <= 0 || old_y1 <= 0 || old_x2 <= old_x1 || old_y2 <= old_y1)
-    {
-        xapi_RefreshWindow(g_desktop_handle);
-        return;
-    }
-
-    int x1 = old_x1 < g_widget_area_x1 ? old_x1 : g_widget_area_x1;
-    int y1 = old_y1 < g_widget_area_y1 ? old_y1 : g_widget_area_y1;
-    int x2 = old_x2 > g_widget_area_x2 ? old_x2 : g_widget_area_x2;
-    int y2 = old_y2 > g_widget_area_y2 ? old_y2 : g_widget_area_y2;
-    if (x1 < 0) x1 = 0;
-    if (y1 < 0) y1 = 0;
-    if (x2 > (int)g_screen_width) x2 = (int)g_screen_width;
-    if (y2 > (int)g_screen_height) y2 = (int)g_screen_height;
-    if (x1 < x2 && y1 < y2) xapi_RefreshPartWindow(g_desktop_handle, x1, y1, x2, y2);
+    redraw_desktop();
 }
 
 static void redraw_desktop()
 {
+    if (!begin_desktop_paint()) return;
     DesktopSettings settings;
     load_desktop_settings(&settings);
     update_desktop_settings_snapshot(&settings);
     draw_background(settings.BackgroundFilePath);
-    draw_desktop_icons();
-    draw_desktop_widgets();
-    draw_context_menu();
-    xapi_RefreshWindow(g_desktop_handle);
+    cache_desktop_background();
+    refresh_desktop_entries();
+    DesktopIconFrame frame = capture_icon_frame();
+    XTextRect        rects[3];
+    unsigned         count = icon_feedback_rects(frame, rects);
+    draw_static_desktop(frame);
+    draw_desktop_feedback(frame, rects, count);
+    xapi_RefreshWindow(desktop_draw_handle());
+    finish_desktop_paint(rects, count);
+}
+
+static void repaint_desktop_icons()
+{
+    if (!begin_desktop_paint()) return;
+    DesktopIconFrame frame = capture_icon_frame();
+    XTextRect        rects[3];
+    unsigned         count   = icon_feedback_rects(frame, rects);
+    bool             rebuild = !g_static_desktop_pixels || g_static_drag_icon != frame.drag_icon;
+    if (rebuild)
+    {
+        // Remove the dragged source once at gesture start; rebuild once more
+        // after the drop to record its new slot and any displaced icon.
+        if (g_background_pixels)
+            xapi_WriteBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, g_background_pixels);
+        else
+            draw_background(g_desktop_background_path);
+        draw_static_desktop(frame);
+    }
+    else
+    {
+        // Restore old and new footprints from the complete static scene.
+        // Never clear the visible desktop or decode every icon on each move.
+        for (unsigned i = 0; i < g_feedback_rect_count; ++i)
+            restore_desktop_rect(g_static_desktop_pixels, g_feedback_rects[i]);
+        for (unsigned i = 0; i < count; ++i)
+            restore_desktop_rect(g_static_desktop_pixels, rects[i]);
+    }
+    draw_desktop_feedback(frame, rects, count);
+    if (rebuild)
+        xapi_RefreshWindow(desktop_draw_handle());
+    else
+    {
+        for (unsigned i = 0; i < g_feedback_rect_count; ++i)
+        {
+            const XTextRect &rect = g_feedback_rects[i];
+            xapi_RefreshPartWindow(desktop_draw_handle(), rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        }
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const XTextRect &rect = rects[i];
+            xapi_RefreshPartWindow(desktop_draw_handle(), rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        }
+    }
+    finish_desktop_paint(rects, count);
 }
 
 static void run_with_one_arg(const char *path, const char *arg)
@@ -1049,12 +1438,24 @@ static void run_with_one_arg(const char *path, const char *arg)
 static void open_desktop_file(const char *path)
 {
     const char *dot = strrchr(path, '.');
-    if (dot != NULL && (strcmp(dot, ".elf") == 0 || strcmp(dot, ".epf") == 0))
+    bool shortcut = xj380_is_shortcut(path);
+    bool associated = dot && (!strcasecmp(dot, ".desktop") || !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav"));
+    if (shortcut || associated || xj380_probe_executable(path) != XLAUNCH_DOCUMENT)
     {
-        xj380_launch_desktop_entry((char *)path, NULL);
+        INT64 result = xj380_launch_desktop_entry((char *)path, NULL);
+        if (result < 0)
+        {
+            struct timespec now = {};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            UINT64 deadline = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec + 5000000000ULL;
+            // Publish status from the message thread; the UI loop draws it.
+            __atomic_store_n(&g_launch_error_is_shortcut, shortcut, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_shortcut_error, (int)result, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_shortcut_error_deadline, deadline, __ATOMIC_RELEASE);
+            g_needs_redraw = true;
+        }
         return;
     }
-
     if (dot != NULL)
     {
         if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)
@@ -1104,7 +1505,7 @@ static void reset_desktop_double_click()
     g_last_click_ns = 0;
 }
 
-static void open_desktop_icon_on_double_click(int x, int y)
+static void open_desktop_icon_on_double_click(int x, int y, UINT64 now_ns)
 {
     int icon = icon_at(x, y);
     if (icon < 0)
@@ -1113,18 +1514,10 @@ static void open_desktop_icon_on_double_click(int x, int y)
         return;
     }
 
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
-    {
-        reset_desktop_double_click();
-        return;
-    }
-
-    UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
     // The message thread must not read/parse settings between the two clicks.
     UINT64 double_click_ns = __atomic_load_n(&g_double_click_ns, __ATOMIC_ACQUIRE);
     bool is_double_click = icon == g_last_click_icon && now_ns >= g_last_click_ns &&
-                           now_ns - g_last_click_ns <= double_click_ns;
+                           now_ns - g_last_click_ns < double_click_ns;
     if (is_double_click)
     {
         reset_desktop_double_click();
@@ -1140,6 +1533,8 @@ static void begin_icon_drag(int x, int y)
 {
     if (g_context_menu_open || y < 24) return;
     int icon = icon_at(x, y);
+    select_desktop_icon(icon);
+    update_icon_hover(x, y);
     if (icon < 0) return;
 
     g_drag_icon = icon;
@@ -1147,6 +1542,8 @@ static void begin_icon_drag(int x, int y)
     g_drag_start_y = y;
     g_drag_origin_slot = g_icon_slots[icon];
     g_drag_preview_slot = g_drag_origin_slot;
+    g_drag_offset_x     = 0;
+    g_drag_offset_y     = 0;
     g_dragging_icon = true;
     g_icon_drag_moved = false;
 }
@@ -1160,12 +1557,14 @@ static void move_icon_drag(int x, int y)
         dy > -ICON_DRAG_THRESHOLD && dy < ICON_DRAG_THRESHOLD)
         return;
 
-    g_icon_drag_moved = true;
     int slot = nearest_icon_slot(x, y);
-    if (slot != g_drag_preview_slot)
+    if (!g_icon_drag_moved || dx != g_drag_offset_x || dy != g_drag_offset_y || slot != g_drag_preview_slot)
     {
+        g_icon_drag_moved   = true;
+        g_drag_offset_x     = dx;
+        g_drag_offset_y     = dy;
         g_drag_preview_slot = slot;
-        g_needs_redraw = true;
+        g_icons_dirty       = true;
     }
 }
 
@@ -1195,9 +1594,10 @@ static bool end_icon_drag(int x, int y)
     g_dragging_icon = false;
     g_icon_drag_moved = false;
     g_drag_icon = -1;
-    // A click changes no pixels. Reloading the wallpaper here delays the next
-    // click; only an actual drag needs its preview/layout repainted.
-    if (icon_dragged) g_needs_redraw = true;
+    // Selection persists on release, including after a double-click or drop.
+    // Feedback uses the cached scene; a click must not reload the wallpaper.
+    if (icon_dragged) g_icons_dirty = true;
+    update_icon_hover(x, y);
     return icon_dragged;
 }
 
@@ -1237,8 +1637,8 @@ static void handle_widget_command(UINT64 command)
         if (xj380_ensure_file_access(path, XFA_READ | XFA_WRITE | XFA_CREATE) < 0 || !load_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop",
-                                "无法访问小组件设置，修改未保存 / Cannot access widget settings; changes were not saved");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"),
+                                (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_access_widget_settings_changes_were_not_saved"));
             return;
         }
     }
@@ -1256,7 +1656,7 @@ static void handle_widget_command(UINT64 command)
         if (!save_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"), (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_save_widget_settings"));
         }
         g_needs_redraw = true;
     }
@@ -1266,7 +1666,7 @@ static void handle_widget_command(UINT64 command)
         if (!save_widget_settings())
         {
             g_widget_settings = previous;
-            xapi_SendAppMessage("桌面 / Desktop", "小组件设置保存失败 / Cannot save widget settings");
+            xapi_SendAppMessage((char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.desktop"), (char *)xj380_tr_key_lang(g_desktop_language, "desktop.notice.cannot_save_widget_settings"));
         }
         g_needs_redraw = true;
     }
@@ -1276,19 +1676,59 @@ static void handle_widget_command(UINT64 command)
     }
 }
 
+static void remember_context_shortcut(int x, int y)
+{
+    g_context_shortcut[0] = 0;
+    int icon = icon_at(x, y);
+    if (icon < 2 || (UINT32)(icon - 2) >= g_entry_count) return;
+    const DirNode &entry = g_entries[icon - 2];
+    if (entry.filetype != 1 && xj380_is_shortcut(entry.filename))
+        copy_cstr(g_context_shortcut, sizeof(g_context_shortcut), entry.filename);
+}
+
+static void process_pending_properties()
+{
+    unsigned ready = 2;
+    if (!__atomic_compare_exchange_n(&g_properties_state, &ready, 3U, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    char name[256];
+    copy_cstr(name, sizeof(name), g_pending_properties);
+    __atomic_store_n(&g_properties_state, 0U, __ATOMIC_RELEASE);
+    char directory[256], path[XJ380_SHORTCUT_PATH_MAX];
+    current_desktop_path(directory, sizeof(directory));
+    path_join(path, sizeof(path), directory, name);
+    char *args[] = {path, NULL};
+    INT64 result = xj380_launch_desktop_entry((char *)"/apps/system/shortcutprops/shortcutprops.elf", args);
+    if (result < 0)
+        xapi_SendAppMessage((char *)xapi_Translate(g_desktop_language, "shortcut.ui.properties", "快捷方式属性"),
+                            (char *)xj380_tr_key_lang(g_desktop_language, xj380_shortcut_error((int)result)));
+}
+
 static bool handle_context_menu_click(int x, int y)
 {
     if (!g_context_menu_open) return false;
 
     int menu_x = g_context_menu_x;
     int menu_y = g_context_menu_y;
-    int menu_h = DESKTOP_MENU_ITEM_H * DESKTOP_MENU_COUNT;
+    int menu_h = DESKTOP_MENU_ITEM_H * desktop_menu_count();
     g_context_menu_open = false;
 
     if (x >= menu_x && x <= menu_x + DESKTOP_MENU_W && y >= menu_y && y <= menu_y + menu_h)
     {
         int item = (y - menu_y) / DESKTOP_MENU_ITEM_H;
-        if (item == 0) handle_widget_command(DESKTOP_CMD_TOGGLE_WIDGETS);
+        if (item == 0 && g_context_shortcut[0])
+        {
+            // The input callback only publishes a filename. Launching and VFS
+            // access run on the main thread after the menu has been dismissed.
+            unsigned idle = 0;
+            if (__atomic_compare_exchange_n(&g_properties_state, &idle, 1U, false,
+                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            {
+                copy_cstr(g_pending_properties, sizeof(g_pending_properties), g_context_shortcut);
+                __atomic_store_n(&g_properties_state, 2U, __ATOMIC_RELEASE);
+            }
+        }
+        else if (item == 0) handle_widget_command(DESKTOP_CMD_TOGGLE_WIDGETS);
         else if (item == 1) handle_widget_command(DESKTOP_CMD_NEXT_WIDGET_LAYOUT);
         else if (item == 2) handle_widget_command(DESKTOP_CMD_REFRESH_WIDGETS);
         g_needs_redraw = true;
@@ -1301,6 +1741,28 @@ static bool handle_context_menu_click(int x, int y)
 
 static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
+    UINT64 timestamp_ns = 0;
+    bool timed = xapi_DecodePointerMessage(&Type, &hData, &lData, &timestamp_ns, 0);
+    if (Type == MSG_POINTER_CANCEL)
+    {
+        reset_desktop_double_click();
+        if (g_dragging_icon) g_icons_dirty = true;
+        g_dragging_icon = g_icon_drag_moved = false;
+        g_drag_icon = -1;
+        return;
+    }
+    // Legacy kernels still deliver coordinates directly. New registrations
+    // always use capture time, even when callback delivery takes much longer.
+    if (!timed && Type == MSG_LBUTTON)
+    {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        {
+            reset_desktop_double_click();
+            return;
+        }
+        timestamp_ns = (UINT64)now.tv_sec * 1000000000ULL + (UINT64)now.tv_nsec;
+    }
     if (Type == MSG_LBUTTON)
     {
         int x = (int)hData;
@@ -1308,6 +1770,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         bool icon_dragged = end_icon_drag(x, y);
         if (handle_context_menu_click(x, y))
         {
+            update_icon_hover(x, y);
             reset_desktop_double_click();
             return;
         }
@@ -1321,15 +1784,17 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
             reset_desktop_double_click();
             return;
         }
-        if (y >= 24) open_desktop_icon_on_double_click(x, y);
+        if (y >= 24) open_desktop_icon_on_double_click(x, y, timestamp_ns);
         else reset_desktop_double_click();
     }
     else if (Type == MSG_RBUTTON)
     {
         reset_desktop_double_click();
+        remember_context_shortcut((int)hData, (int)lData);
         g_context_menu_x = (int)hData;
         g_context_menu_y = (int)lData;
         g_context_menu_open = true;
+        update_icon_hover((int)hData, (int)lData);
         g_needs_redraw = true;
     }
     else if (Type == MSG_CRL)
@@ -1342,6 +1807,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     }
     else if (Type == MSG_MOVE)
     {
+        update_icon_hover((int)hData, (int)lData);
         move_icon_drag((int)hData, (int)lData);
     }
 }
@@ -1354,25 +1820,44 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
 
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = xj380_tr("桌面", "Desktop");
+    window.title = (char *)xj380_tr_key_lang(xj380_read_language(), "desktop.ui.desktop");
     window.sets = XWIN_DESKTOP;
     xapi_CreateWindow(&g_desktop_handle, &window);
     if (g_desktop_handle == 0) return 1;
 
     xapi_GetWindowSize(g_desktop_handle, &g_screen_width, &g_screen_height);
     load_mouse_settings();
-    SetMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
+    SetTimedMsgPrcor(g_desktop_handle, desktop_MessagePrcor);
     load_widget_settings();
     load_icon_settings();
+    bool shortcuts_migrated = seed_desktop_shortcuts();
     redraw_desktop();
+    if (shortcuts_migrated) save_icon_layout();
 
     int settings_poll_ticks = 0;
     while (1)
     {
+        process_pending_properties();
+        UINT64 deadline = __atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE);
+        if (deadline)
+        {
+            struct timespec now = {};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec;
+            if (now_ns >= deadline && __atomic_compare_exchange_n(&g_shortcut_error_deadline, &deadline, 0, false,
+                                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                g_needs_redraw = true;
+        }
         if (g_needs_redraw)
         {
             g_needs_redraw = false;
+            g_icons_dirty  = false;
             redraw_desktop();
+        }
+        else if (g_icons_dirty)
+        {
+            g_icons_dirty = false;
+            repaint_desktop_icons();
         }
         TimeType tm;
         memset(&tm, 0, sizeof(tm));
@@ -1386,12 +1871,13 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
         {
             refresh_widget_area();
         }
-        if (!g_dragging_icon && ++settings_poll_ticks >= 5)
+        if (!g_dragging_icon && ++settings_poll_ticks >= 60)
         {
             settings_poll_ticks = 0;
             load_mouse_settings();
+            poll_desktop_directory();
         }
-        xapi_Sleep(g_dragging_icon ? 16 : 200);
+        xapi_Sleep(16);
     }
 
     return 0;

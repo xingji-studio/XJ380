@@ -48,7 +48,8 @@ bool        valid_relative(const char *path, bool allow_empty = false);
 bool        matches_name(const char *filename, const char *query);
 bool        direct_child(const char *path, const char *directory);
 void        parent_path(char *path);
-bool        format_date(int64_t timestamp, char *out, size_t capacity);
+bool        format_date(int64_t timestamp, char *out, size_t capacity,
+                        const char *format = "%04d-%02u-%02u");
 
 class Library {
   public:

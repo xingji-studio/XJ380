@@ -140,6 +140,8 @@ typedef struct {
 
 #define XAPI_RUN            7439
 #define XAPI_RUN_ARGS       7451
+#define XAPI_RUN_ENV        7520
+#define XAPI_ENVIRONMENT    7521
 #define XAPI_USER_OOBE_REQUIRED 7452
 #define XAPI_USER_LIST          7453
 #define XAPI_USER_LOGIN         7454
@@ -221,6 +223,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 // P4.4
 #define XAPI_SET_MSH_PROCOR 7405
 
+#define MSG_CLOSE   20 // Opt-in native window close request.
 #define MSG_CHAR    0
 #define MSG_MOVE    1
 #define MSG_LBUTTON 2
@@ -281,6 +284,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK          0x0f
+#define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
 // 当前最大号：7495（音频）
@@ -344,7 +348,7 @@ void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
 void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height);
 int do_xapi_RefreshWindow(uint64_t handle);
-int do_xapi_SetMsgProc(uint64_t handle, uint64_t func);
+int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags = 0);
 void do_xapi_GetSystemVersion(uint64_t str);
 uint64_t do_xapi_GetTime();
 void do_xapi_GetCurrentUser(uint64_t dst);
@@ -384,6 +388,8 @@ void do_xapi_DeleteRightButtonMenu(uint64_t handle);
 int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
 void do_xapi_Run(char *path);
 uint64_t do_xapi_RunArgs(char *path, char **argv);
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp);
+uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload);
 uint64_t do_xapi_SpawnInherited(char *path, char **argv);
 uint64_t do_xapi_QueryFileAccess(uint64_t path, uint64_t access);
 uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64_t offered);

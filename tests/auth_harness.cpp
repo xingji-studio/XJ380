@@ -125,6 +125,7 @@ static bool get_hardware_random_bytes(void *data, size_t bytes)
 {
     return !fail_entropy && ::getrandom(data, bytes, 0) == (ssize_t)bytes;
 }
+static bool get_secure_random_bytes(void *data, size_t bytes) { return get_hardware_random_bytes(data, bytes); }
 int user_session_login(const char *, const char *);
 int user_session_create_first(const char *, const char *);
 #include "auth_crypto_production.inc"
@@ -257,7 +258,7 @@ int main(int argc, char **)
         fail_entropy = true;
         legacy("entropy-protected");
         auto before = files[primary_path].data;
-        assert(user_auth_oobe_state() == -EIO);
+        assert(user_auth_oobe_state() == -ENODATA);
         assert(files[primary_path].data == before && !files.count(commit_path));
         puts("entropy failure preserves legacy accounts: passed");
         return 0;

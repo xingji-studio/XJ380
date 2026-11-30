@@ -14,6 +14,7 @@ struct NativeModel
     xj_inst_native_handle handle;
     xj_inst_native_job job;
     int selected;
+    xj_inst_native_u32 filesystem;
     xj_inst_native_i64 error, cleanup_error;
     bool have_info, have_job, query_failed;
 
@@ -24,6 +25,7 @@ struct NativeModel
         xj_inst_native_initialize(&handle, sizeof(handle));
         xj_inst_native_initialize(&job, sizeof(job));
         selected = -1;
+        filesystem = XJ_INST_NATIVE_FILESYSTEM_EXT4;
         error = cleanup_error = 0;
         have_info = have_job = query_failed = false;
     }
@@ -38,6 +40,18 @@ struct NativeModel
     }
 
     bool has_job() const { return handle.handle != 0; }
+
+    bool supports_filesystem(xj_inst_native_u32 value) const
+    {
+        return have_info && value == XJ_INST_NATIVE_FILESYSTEM_EXT4 && (info.flags & XJ_INST_NATIVE_INFO_EXT4);
+    }
+
+    bool choose_filesystem(xj_inst_native_u32 value)
+    {
+        if (has_job() || !ready() || !supports_filesystem(value)) return false;
+        filesystem = value;
+        return true;
+    }
 
     bool terminal() const
     {
@@ -78,6 +92,7 @@ struct NativeModel
         if (result < 0) return error = result;
         result = xapi_InstallerNativeInfo(&info);
         have_info = result == 0;
+        if (have_info && !supports_filesystem(filesystem)) filesystem = XJ_INST_NATIVE_FILESYSTEM_EXT4;
         error = result;
         return result;
     }
@@ -109,7 +124,8 @@ struct NativeModel
 
     bool can_confirm() const
     {
-        return !has_job() && !cleanup_error && ready() && selected >= 0 && (unsigned)selected < targets.count &&
+        return !has_job() && !cleanup_error && ready() && supports_filesystem(filesystem) &&
+               selected >= 0 && (unsigned)selected < targets.count &&
                targets.targets[selected].handle && targets.session_epoch == info.session_epoch;
     }
 
@@ -121,7 +137,7 @@ struct NativeModel
         request.session_epoch = info.session_epoch;
         request.target_handle = targets.targets[selected].handle;
         request.components = XJ_INST_NATIVE_COMPONENTS_FULL;
-        request.filesystem = XJ_INST_NATIVE_FILESYSTEM_EXT4;
+        request.filesystem = filesystem;
         request.mode = XJ_INST_NATIVE_MODE_FRESH;
         request.language = XJ_INST_NATIVE_LANGUAGE_PACKAGE;
         xj_inst_native_i64 result = xapi_InstallerNativeSubmit(&request, &handle);

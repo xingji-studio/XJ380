@@ -17,7 +17,7 @@ def run(*arguments, **options):
 
 
 def ninja_command(target):
-    output = subprocess.check_output(["ninja", "-f", "build.ninja", "-t", "commands", target],
+    output = subprocess.check_output([str(ROOT / "ninja"), "-f", "build.ninja", "-t", "commands", target],
                                      cwd=ROOT, text=True)
     return shlex.split(output.strip().splitlines()[-1].rsplit(" && ", 1)[-1])
 
@@ -25,7 +25,7 @@ def ninja_command(target):
 def build_kernel(work):
     log = work / "build.log"
     with log.open("w") as output:
-        result = subprocess.run(["ninja", "-f", "build.ninja", "all", "-j8"],
+        result = subprocess.run([str(ROOT / "ninja"), "-f", "build.ninja", "all", "-j8"],
                                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT)
     if result.returncode:
         raise AssertionError("Kernel build failed; see " + str(log) + "\n" + log.read_text(errors="replace")[-8000:])

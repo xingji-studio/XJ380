@@ -443,13 +443,7 @@ static inline uint64_t tls_rdtsc()
     return ((uint64_t)hi << 32) | lo;
 }
 
-static uint64_t tls_mix64(uint64_t x)
-{
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    return x * 2685821657736338717ULL;
-}
+
 
 extern "C" time_t time(time_t *timer)
 {
@@ -709,7 +703,9 @@ extern "C" int inet_pton(int af, const char *src, void *dst)
 
 extern "C" int rand(void)
 {
-    return (int)(tls_rdtsc() & 0x7fffffff);
+    uint32_t value = 0;
+    xapi_random_bytes(&value, sizeof(value));
+    return int(value & 0x7fffffff);
 }
 
 extern "C" wchar_t *wmemcpy(wchar_t *dest, const wchar_t *src, size_t count)
@@ -970,7 +966,14 @@ extern "C" int getentropy(void *buffer, size_t length)
 
 extern "C" unsigned int arc4random(void)
 {
-    return (unsigned int)tls_mix64(tls_rdtsc());
+    uint32_t value;
+    if (xapi_secure_random(&value, sizeof(value)))
+    {
+        xapi_OutputSerial((char *)"arc4random: secure random source unavailable\n");
+        enter_syscall(SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+        __builtin_trap();
+    }
+    return value;
 }
 
 extern "C" long syscall(long, ...)

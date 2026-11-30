@@ -8,9 +8,10 @@
 
 extern bool no_interrupt;
 
-// Limit the IRQ scope to existing filesystem and blocking descriptor entry
-// points. Process/image, memory mapping, device ioctl and unrelated syscalls
-// retain their own entry contracts. Native file APIs use the same boundary.
+// Limit the IRQ scope to existing filesystem, descriptor, socket creation,
+// futex and blocking child-wait entry points. Image creation, memory mapping,
+// device ioctl and unrelated syscalls retain their own entry contracts.
+// Native file APIs use the same boundary.
 static inline bool syscall_file_io_may_block(uint64_t number)
 {
     switch (number)
@@ -39,6 +40,8 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_STATX:
     case SYS_STATFS:
     case SYS_FSTATFS:
+    case SYS_MOUNT:
+    case SYS_UMOUNT2:
     case SYS_ACCESS:
     case SYS_FACCESSAT:
     case SYS_FACCESSAT2:
@@ -93,6 +96,27 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_POLL:
     case SYS_SELECT:
     case SYS_PSELECT6:
+    case SYS_FUTEX:
+    case SYS_WAIT4:
+    // Provider startup may wait for network readiness. Keep timer delivery
+    // live during that wait, including when no network device is present.
+    case SYS_SOCKET:
+    case SYS_SOCKETPAIR:
+    case SYS_SENDMSG:
+    case SYS_SENDMMSG:
+    case SYS_RECVMSG:
+    case SYS_ACCEPT4:
+    case SYS_SETSOCKOPT:
+    case SYS_SCHED_GETPARAM:
+    case SYS_INOTIFY_INIT:
+    case SYS_INOTIFY_INIT1:
+    case SYS_INOTIFY_ADD_WATCH:
+    case SYS_INOTIFY_RM_WATCH:
+    case SYS_EVENTFD:
+    case SYS_EVENTFD2:
+    case SYS_EPOLL_CREATE:
+    case SYS_EPOLL_CREATE1:
+    case SYS_EPOLL_CTL:
     case SYS_EPOLL_WAIT:
     case SYS_EPOLL_PWAIT:
     case XAPI_AUTH_BEGIN:

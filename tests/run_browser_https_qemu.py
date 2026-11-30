@@ -4,8 +4,10 @@ Only a disposable image receives the fixture trust root; system trust and the
 original image are unchanged. The peers use MemoryBIO to force ciphertext
 fragmentation and send a certificate chain spanning multiple TCP receives.
 """
+import argparse
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import ssl
@@ -20,7 +22,7 @@ from xnet_local_peers import LocalPeers
 
 class BrowserTlsPeers(LocalPeers):
     def __init__(self, work):
-        super().__init__(work)
+        super().__init__(work, connection_timeout=30)
         self.negotiated = []
         chain = work / "browser-chain.pem"
         chain.write_bytes((work / "trusted.pem").read_bytes() + self.ca)
@@ -34,7 +36,7 @@ class BrowserTlsPeers(LocalPeers):
         if not kind.startswith("browser"):
             return super()._serve(kind, context, connection)
         try:
-            connection.settimeout(8)
+            connection.settimeout(self.connection_timeout)
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
             session = context.wrap_bio(incoming, outgoing, server_side=True)
@@ -96,9 +98,15 @@ class BrowserTlsPeers(LocalPeers):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img")
+    parser.add_argument("--cpu", default="max")
+    parser.add_argument("--virtio-rng", action="store_true")
+    parser.add_argument("--memory-mib", type=int, default=1024)
+    args = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix="xj380-browser-https-qemu-"))
     print("Browser HTTPS QEMU workspace:", work, flush=True)
-    run("ninja", "-f", "build.ninja", "out/browser.elf", "-j8", cwd=ROOT)
+    run(ROOT / "ninja", "-f", "build.ninja", "out/browser.elf", "-j8", cwd=ROOT)
     peers = BrowserTlsPeers(work)
     try:
         compile_command = ninja_command("out/browser/browser_app.o")
@@ -117,8 +125,11 @@ def main():
             link_command[index:index + 2] = [(ROOT / "out/browser-builtins.path").read_text().strip()]
         run(*link_command, cwd=ROOT)
         disk = work / "system.img"
-        run("cp", "--reflink=auto", "--sparse=always", "--", ROOT / "XJ380.img", disk)
+        run("cp", "--reflink=auto", "--sparse=always", "--", args.image.resolve(), disk)
         image = str(disk) + "@@1048576"
+        subprocess.run(["mdel", "-i", image, "::/browser-https-result.txt"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert subprocess.run(["mtype", "-i", image, "::/browser-https-result.txt"], capture_output=True).returncode != 0
         for source, target in ((ROOT / "out/kernel.krl", "::/system/kernel.krl"),
                                (work / "ca.pem", "::/etc/ssl/certs/ca-certificates.crt"),
                                (work / "probe.elf", "::/apps/system/login/login.elf"),
@@ -127,16 +138,20 @@ def main():
         for module in sorted((ROOT / "out").glob("*.sys")):
             run("mcopy", "-o", "-i", image, module, "::/system/mod/" + module.name)
         serial = work / "serial.log"
-        command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4",
+        command = ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", "-cpu", args.cpu,
+                   "-m", str(args.memory_mib), "-smp", "4",
                    "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
                    "-serial", "file:" + str(serial), "-nic", "user,model=e1000",
                    "-drive", f"if=none,id=system,format=raw,file={disk},cache=writeback",
                    "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
+        if args.virtio_rng:
+            command += ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]
         (work / "command.json").write_text(json.dumps(command, indent=2) + "\n")
         with (work / "qemu.log").open("w") as output:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=output, text=True,
                                        cwd=ROOT, env={**os.environ, "TMPDIR": str(work)})
             start, entered, captured = time.monotonic(), False, False
+            next_report = 0
             try:
                 while process.poll() is None and time.monotonic() - start < 240:
                     content = serial.read_text(errors="replace") if serial.exists() else ""
@@ -145,26 +160,43 @@ def main():
                         process.stdin.write("sendkey ret\n"); process.stdin.flush(); entered = True
                     if not captured and "BROWSER_HTTPS SNAPSHOT" in content:
                         capture(process, work, "https-page"); captured = True
-                    if "BROWSER_HTTPS COMPLETE" in content:
+                    completed = bool(re.search(r"BROWSER_HTTPS COMPLETE failures=\d+\r?\n", content))
+                    if not completed and time.monotonic() >= next_report:
+                        next_report = time.monotonic() + 1
+                        recorded = subprocess.run(["mtype", "-i", image, "::/browser-https-result.txt"],
+                                                  capture_output=True, text=True)
+                        completed = recorded.returncode == 0 and bool(
+                            re.search(r"BROWSER_HTTPS COMPLETE failures=\d+\n", recorded.stdout))
+                    if completed:
                         break
                     if "sys_exit: Thread login exit with code 134." in content:
                         raise AssertionError(content[-12000:])
                     time.sleep(0.1)
                 else:
                     raise AssertionError("Browser HTTPS probe did not finish: " + str(serial))
-                assert "BROWSER_HTTPS COMPLETE failures=0" in content, content[-16000:]
                 assert not peers.errors, peers.errors
                 assert ("browser13", "TLSv1.3") in peers.negotiated, peers.negotiated
                 assert ("browser12", "TLSv1.2") in peers.negotiated, peers.negotiated
+                if args.virtio_rng and args.cpu.startswith("qemu64"):
+                    assert "rng: secure source=virtio-rng" in content
                 process.stdin.write("quit\n"); process.stdin.flush(); process.wait(timeout=10)
                 assert process.returncode == 0
             finally:
                 if process.poll() is None: process.kill(); process.wait(timeout=5)
-        result = {"result": "PASS", "passes": content.count("BROWSER_HTTPS PASS"), "failures": 0,
-                  "serial": str(serial), "tls_versions": peers.negotiated, "screenshot": str(work / "https-page.png")}
+        report = subprocess.check_output(["mtype", "-i", image, "::/browser-https-result.txt"], text=True)
+        (work / "probe-report.txt").write_text(report)
+        assert "BROWSER_HTTPS COMPLETE failures=0\n" in report, report
+        assert "BROWSER_HTTPS FAIL" not in report, report
+        result = {"result": "PASS", "passes": report.count("BROWSER_HTTPS PASS"), "failures": 0,
+                  "serial": str(serial), "tls_versions": peers.negotiated, "screenshot": str(work / "https-page.png"),
+                  "cpu": args.cpu, "virtio_rng": args.virtio_rng}
         (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2), flush=True)
     finally:
+        if (work / "system.img").exists():
+            recorded = subprocess.run(["mtype", "-i", str(work / "system.img") + "@@1048576",
+                                       "::/browser-https-result.txt"], capture_output=True, text=True)
+            if recorded.returncode == 0: (work / "probe-report.txt").write_text(recorded.stdout)
         (work / "negotiated.json").write_text(json.dumps(peers.negotiated, indent=2) + "\n")
         (work / "requests.json").write_text(json.dumps(
             [{"kind": kind, "head": head.decode(errors="replace")} for kind, head, _ in peers.requests], indent=2) + "\n")

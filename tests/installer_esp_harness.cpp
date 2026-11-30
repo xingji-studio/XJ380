@@ -156,6 +156,11 @@ extern "C" void esp_observe_free(void *pointer) noexcept { std::free(pointer); }
 #include "fat_guard.inc"
 #define calloc observe_calloc
 #define free observe_free
+static bool get_identifier_random_bytes(void *out, size_t bytes)
+{
+    memset(out, 0x4b, bytes);
+    return true;
+}
 #include "esp_production.inc"
 #undef calloc
 #undef free
@@ -292,7 +297,46 @@ int main(int argc, char **argv)
     assert(argc >= 3);
     std::string scenario = argv[1], work = argv[2];
     setup(scenario != "unknown_flush");
-    if (scenario == "success" || scenario == "reentry")
+    if (scenario == "format_exfat")
+    {
+        assert(!fatfs_format_window(&selected, 3, &result) && result.complete && !result.quarantined);
+        clean(); boundary();
+        save(work, "exfat.img", storage.data() + Begin, VolumeBytes);
+        assert(!block_access_release(selected.lease));
+    }
+    else     if (scenario == "vendor_fresh" || scenario == "vendor_reuse")
+    {
+        bool reuse = scenario == "vendor_reuse";
+        if (reuse)
+        {
+            std::ifstream input(work + "/vendor.img", std::ios::binary);
+            input.read(reinterpret_cast<char *>(storage.data() + Begin), VolumeBytes);
+            assert(input.good());
+            loader[17] ^= 0x71; kernel[503] ^= 0x62;
+        }
+        assert(fatfs_install_esp_window(&selected, &payload, reuse, &result) == 0 && result.complete);
+        XJ_ROOT_BINDING binding{};
+        memcpy(binding.bytes, "XJROOT01", 8); binding.bytes[8] = 1; binding.bytes[12] = 96;
+        for (unsigned i = 16; i < 80; ++i) binding.bytes[i] = uint8_t(i);
+        for (unsigned i = 0; i < 8; ++i) binding.bytes[80 + i] = uint8_t(kernel.size() >> (8 * i));
+        uint32_t crc = xj_root_binding_crc32c(kernel.data(), kernel.size());
+        for (unsigned i = 0; i < 4; ++i) binding.bytes[88 + i] = uint8_t(crc >> (8 * i));
+        crc = xj_root_binding_crc32c(binding.bytes, 92);
+        for (unsigned i = 0; i < 4; ++i) binding.bytes[92 + i] = uint8_t(crc >> (8 * i));
+        clean();
+        reads = writes = flushes = 0;
+        xjinstaller::EspPublication publication{};
+        xjinstaller::EspBuildStatus verified{};
+        assert(!fatfs_verify_installed_esp(&selected, &payload, reuse, &binding, &publication, &verified));
+        assert(verified.complete && publication.ready && publication.sector_offset < VolumeBytes);
+        assert(!memcmp(publication.sector, binding.bytes, 96));
+        clean(); boundary();
+        save(work, "vendor.img", storage.data() + Begin, VolumeBytes);
+        save(work, "vendor-loader.bin", loader.data(), loader.size());
+        save(work, "vendor-kernel.bin", kernel.data(), kernel.size());
+        assert(block_access_release(selected.lease) == 0);
+    }
+    else     if (scenario == "success" || scenario == "reentry")
     {
         reenter_requested = scenario == "reentry";
         // Deliberately keep an old read-ahead hit in the reusable slot.

@@ -210,7 +210,13 @@ using tcb_t=Task *;
 struct X64_REGS {};
 static Process process;
 static Task task{&process};
-static unsigned depth,gate,lazy_calls,stack_calls,fatal_paths;
+static unsigned depth,gate,lazy_calls,stack_calls,fatal_paths,boundary_finishes;
+// The fatal branch must finish before disabling preemption or entering a
+// nonreturning signal/exit path; real nested exit semantics have their own test.
+struct KernelBoundaryScope {
+    ~KernelBoundaryScope() {}
+    void finish() { assert(!depth && !gate); ++boundary_finishes; }
+};
 static int lazy_status;
 static bool irq,no_interrupt,stack_success;
 static uint64_t test_fault_address=0x40000000;
@@ -237,7 +243,7 @@ int main()
     assert(lazy_calls==2 && stack_calls==1 && !depth && !gate && !irq && !fatal_paths);
     stack_success=false;
     handle_page_fault(&frame,4);
-    assert(fatal_paths==1 && !depth && !gate);
+    assert(fatal_paths==1 && !depth && !gate && boundary_finishes==1);
     unsigned before=lazy_calls;
     depth=2;
     handle_page_fault(&frame,4);
@@ -248,7 +254,7 @@ int main()
     lazy_status=-13; stack_success=true;
     before=stack_calls;
     handle_page_fault(&frame,4);
-    assert(stack_calls==before && !depth && !gate && fatal_paths==4);
+    assert(stack_calls==before && !depth && !gate && fatal_paths==4 && boundary_finishes==2);
     std::puts("Actual page-fault scope: preemptible VM work, protected-fault rejection and exact depth passed");
 }
 '''

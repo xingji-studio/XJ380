@@ -89,6 +89,47 @@ def host_supervisor(work, fake):
 
 
 class InstallerNativeRunnerTests(unittest.TestCase):
+    def test_installed_nvme_boot_keeps_the_target_transport(self):
+        plan = {"boot_installed": True, "installed_bus": "nvme", "boot_entry_only": True,
+                "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+        command = RUNNER.qemu_command(Path("/tmp/installed-nvme"), plan, "ahci")
+        self.assertIn("nvme,drive=target,serial=XJ380-NATIVE-GUI", command)
+        self.assertFalse(any(arg.startswith("ide-hd,") for arg in command))
+
+    def test_usb_sources_are_writable_clones_and_optical_source_stays_read_only(self):
+        for transport in ("optical", "usb", "usb2", "usb-hub"):
+            with self.subTest(transport=transport):
+                plan = {"source_transport": transport, "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+                command = RUNNER.qemu_command(Path("/tmp/usb-installer"), plan, "ahci")
+                source = next(arg for arg in command if arg.startswith("if=none,id=source,"))
+                if transport == "optical":
+                    self.assertIn("media=cdrom,readonly=on", source)
+                else:
+                    self.assertIn("readonly=off", source)
+                    self.assertNotIn("media=cdrom", source)
+                    self.assertTrue(any("usb-storage,id=installer-source" in arg for arg in command))
+                    self.assertEqual(any("usb-hub,id=sourcehub" in arg for arg in command), transport == "usb-hub")
+
+    def test_cpu_selection_applies_to_installer_and_installed_boot(self):
+        for installed in (False, True):
+            for model in ("default", "qemu64", "max", "qemu64,+rdrand"):
+                with self.subTest(installed=installed, model=model):
+                    plan = {"cpu": model, "boot_installed": installed,
+                            "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+                    command = RUNNER.qemu_command(Path("/tmp/cpu-selection"), plan, "ahci")
+                    if model == "default":
+                        self.assertNotIn("-cpu", command)
+                    else:
+                        self.assertEqual(command[command.index("-cpu") + 1], model)
+
+    def test_virtio_rng_is_present_in_installer_and_installed_boot(self):
+        for installed in (False, True):
+            plan = {"cpu": "qemu64", "boot_installed": installed, "virtio_rng": True,
+                    "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}
+            command = RUNNER.qemu_command(Path("/tmp/rng-selection"), plan, "ahci")
+            self.assertIn("rng-builtin,id=rng0", command)
+            self.assertIn("virtio-rng-pci,rng=rng0", command)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="xj380-native-runner-test-")
         self.addCleanup(temporary.cleanup)
@@ -156,12 +197,13 @@ class InstallerNativeRunnerTests(unittest.TestCase):
         for phase in (None, 0, 11, 13):
             content = "" if phase is None else f"FACTORY: phase={phase} records=97 data=20392459\n"
             with self.subTest(phase=phase):
-                with mock.patch.object(RUNNER, "screenshot") as capture:
+                with mock.patch.object(RUNNER, "screenshot", return_value={"png": "progress.png",
+                                       "progress_bar_pixels": 100, "success_title_green_pixels": 0}) as capture:
                     self.write_serial(content)
                     with mock.patch.object(RUNNER, "wait_for", one_attempt):
                         with self.assertRaises(Pending):
                             RUNNER.wait_success(self.case, {"records": 97, "package_data_bytes": 20392459}, 10)
-                    capture.assert_not_called()
+                    self.assertEqual(capture.call_count, 0 if phase is None else 1)
         durable = "FACTORY: phase=12 records=97 data=20392459 raw-read=1 raw-written=2\n"
         for green in (0, 1, 11):
             with self.subTest(green=green):
@@ -182,6 +224,17 @@ class InstallerNativeRunnerTests(unittest.TestCase):
                     self.attempt_success(f"FACTORY: phase=12 records={records} data={data}\n", 999)
         with self.assertRaisesRegex(AssertionError, "guest fault"):
             self.attempt_success("FACTORY: phase=12 records=97 data=20392459\nno system-root fallback\n", 999)
+
+    def test_native_error_heading_preserves_evidence_and_fails_without_waiting_for_success(self):
+        self.write_serial("FACTORY: phase=8 records=97 data=20392459\n")
+        image = {"png": "native-error.png", "failure_title_red_pixels": 100,
+                 "success_title_green_pixels": 0, "progress_bar_pixels": 0}
+        with mock.patch.object(RUNNER, "wait_for", one_attempt), \
+                mock.patch.object(RUNNER, "screenshot", return_value=image):
+            with self.assertRaisesRegex(AssertionError, "native installer reported an error"):
+                RUNNER.wait_success(self.case, {"records": 97, "package_data_bytes": 20392459}, 10)
+        self.assertEqual(json.loads((self.case / "failure-screen.json").read_text()), image)
+        self.assertFalse((self.case / "success-screen.json").exists())
         self.assertFalse((self.case / "success-screen.json").exists())
 
     def test_shutdown_needs_guest_event_zero_exit_and_unchanged_source(self):

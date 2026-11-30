@@ -5,7 +5,7 @@
 **Branch:** main
 
 ## OVERVIEW
-XJ380 is a freestanding x86_64 OS: UEFI bootloader, monolithic core kernel, user-space ELF apps, loadable `.km` kernel modules, and a staged FAT disk image. `tools/gen_ninja.py` is the canonical build graph generator; no package manager owns the build.
+XJ380 is a freestanding x86_64 OS: UEFI bootloader, monolithic core kernel, user-space ELF apps, loadable `.sys` kernel modules, and a staged FAT disk image. `tools/gen_ninja.py` is the canonical build graph generator; no package manager owns the build.
 
 ## STRUCTURE
 ```
@@ -16,7 +16,7 @@ XJ380/
 ├── graphics/, font/      # Built-in UI/render/font code linked into kernel.elf
 ├── include/              # Shared kernel/module ABI headers
 ├── lib/                  # Small built-in support code
-├── kmod/                 # Loadable kernel modules -> out/*.km -> image /mod
+├── kmod/                 # Product graphics module; common modules in OpenXJ380/kmod/
 ├── user/                 # User ELF apps plus xapi runtime
 ├── third_party/          # Vendored upstream source drops; avoid local edits
 ├── user/browser/third_party/ # Browser-local vendored libwebp
@@ -36,8 +36,8 @@ XJ380/
 | Built-in drivers | `driver/` | Linked into `kernel.elf`; do not move loadable module code here. |
 | Filesystem/VFS | `driver/fs/`, `include/fs/` | FATFS port, VFS, proc/dev/tmp/pipe/pty filesystems. |
 | Graphics/windowing | `graphics/`, `include/graphics/` | Built into kernel image; user apps call via xapi/syscalls. |
-| Loadable modules | `kmod/`, `kernel/dlinker.cpp`, `include/dlinker.h` | Module entry is `dlmain`; output is `.km`. |
-| Networking stack | `kmod/netserver/`, `include/net/` | First-party glue around vendored lwIP. |
+| Loadable modules | `OpenXJ380/kmod/`, `kmod/graphics/`, `OpenXJ380/kernel/dlinker.cpp` | Module entry is `dlmain`; output is `.sys`. |
+| Networking stack | `OpenXJ380/kmod/netserver/`, `OpenXJ380/include/net/` | First-party glue around vendored lwIP. |
 | User apps | `tools/gen_ninja.py`, `user/*`, `user/*/` | Apps link against `out/xapi/*.o`. |
 | User runtime/API | `user/xapi/`, `user/xapi/include/` | Startup shims, libc/POSIX-like wrappers. |
 | Browser | `user/browser/`, `user/https_client.cpp`, `user/http_tls_compat.cpp` | litehtml/libwebp/mbedtls integration. |
@@ -53,7 +53,7 @@ XJ380/
 | `ENTRY(KernelMain)` | Linker rule | `linker.ld` | Kernel ELF start symbol and high-half layout. |
 | `_start` | User entry | `user/xapi/arch/x86_64/crt0.S` | Jumps to `xapi_start`. |
 | `xapi_start` | User runtime entry | `user/xapi/start.cpp`, `user/xapi/constart.cpp` | Dispatches to app `main`; console path forks shell. |
-| `dlmain` | Module entry | `kmod/*/*.cpp` | Entry symbol for shared `.km` modules. |
+| `dlmain` | Module entry | `kmod/*/*.cpp` | Entry symbol for shared `.sys` modules. |
 | `ninja all` | Integration build | `build.ninja` | Builds boot/kernel, xapi, user apps, kmods, StardustUI examples. |
 | `ninja vdisk` | Image build | `tools/ninja_build.py` | Creates `XJ380.img` and copies artifacts/resources. |
 
@@ -68,8 +68,8 @@ XJ380/
 - Adjacent non-function declarations/assignments should align names or `=` where the existing style does so.
 - New first-party headers should start with `#pragma once`.
 - `.clangd` files are generated from `.clangd_template` with `ninja gen.clangd`; boot has its own template.
-- Treat `third_party/**`, `user/browser/third_party/**`, `kmod/netserver/lwip/**`, and `frameworks/StardustUI/**` as external unless deliberately syncing/updating integration.
-- Keep mandatory core-kernel code in `kernel/`; built-in drivers in `driver/`; loadable modules in `kmod/`.
+- Treat `third_party/**`, `user/browser/third_party/**`, `OpenXJ380/kmod/netserver/lwip/**`, and `frameworks/StardustUI/**` as external unless deliberately syncing/updating integration.
+- Common kernel/driver/module code lives in OpenXJ380. Keep product modules such as graphics in outer `kmod/`; use `OpenXJ380/tools/kernel_modules.py` for common module sources and rules.
 - Scheduler/allocator/GUI locking invariants are documented in `OpenXJ380/docs/SCHEDULER_AND_LOCKING.md`; read it before changing scheduler state, liballoc wrappers, exec/IPC publication, or sheet composition.
 - Never merge the global boot scheduler gate with per-CPU nested preemption depth. Preserve the fixed `PROCESSOR_INFO` offsets consumed by `OpenXJ380/kernel/intr/handler.S`.
 - Do not allocate, free, decode, render, call VFS, wait/yield, or take a blocking mutex under sheet/dock spin locks or while scheduling is disabled.

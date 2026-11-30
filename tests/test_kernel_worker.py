@@ -40,6 +40,8 @@ class KernelWorkerTests(unittest.TestCase):
             scheduler = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text()
             (work / "scheduler.inc").write_text("\n".join(function(scheduler, marker) for marker in (
                 "static size_t add_task_impl(", "size_t add_task_preallocated(")))
+            desktop = (ROOT / "graphics/desktop.cpp").read_text()
+            (work / "dock_startup.inc").write_text(function(desktop, "void task_dock_service_init()"))
             binary = work / "worker"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),

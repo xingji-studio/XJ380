@@ -26,6 +26,12 @@ void destroy_paint_controls(PaintControls *controls)
         controls->inputs = item->next;
         free(item);
     }
+    while (controls->dropdowns)
+    {
+        dropdown_regt *item = controls->dropdowns;
+        controls->dropdowns = item->next;
+        free(item);
+    }
     free(controls);
 }
 
@@ -40,10 +46,11 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
     for (unsigned i = 0; i < count; ++i)
     {
         XPaintControl &item = items[i];
-        if (!item.key || item.type < XPAINT_BUTTON || item.type > XPAINT_SCROLLBAR ||
+        if (!item.key || item.type < XPAINT_BUTTON || item.type > XPAINT_DROPDOWN ||
             item.flags & ~(XPAINT_CONTROL_FOCUS | XPAINT_CONTROL_RESET_TEXT) ||
             (item.flags && item.type != XPAINT_TEXT_INPUT)) return -EINVAL;
         for (unsigned j = 0; j < i; ++j) if (items[j].key == item.key) return -EINVAL;
+        if (item.type == XPAINT_DROPDOWN && (!dropdown_valid_options(item) || item.width < 48)) return -EINVAL;
         item.text[sizeof(item.text) - 1] = '\0';
         int width = item.width, height = 24;
         if (item.type == XPAINT_BUTTON) width = text_advance(item.text, 10) + 22;
@@ -66,6 +73,21 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
             controls->inputs = box;
             item.native_id = box->id;
             if (item.flags & XPAINT_CONTROL_FOCUS) controls->focus = box->id;
+        }
+        else if (item.type == XPAINT_DROPDOWN)
+        {
+            dropdown_regt *dropdown = (dropdown_regt *)calloc(1, sizeof(dropdown_regt));
+            if (!dropdown) return -ENOMEM;
+            dropdown->sheet = target;
+            dropdown->key = item.key;
+            dropdown->x = x;
+            dropdown->y = y;
+            dropdown->width = width;
+            dropdown->selected = item.value;
+            dropdown->count = item.extent;
+            memcpy(dropdown->labels, item.text, sizeof(dropdown->labels));
+            dropdown->next = controls->dropdowns;
+            controls->dropdowns = dropdown;
         }
         else if (item.type == XPAINT_SCROLLBAR)
         {
@@ -112,6 +134,8 @@ bool render_paint_controls(PaintControls *controls, const XPaintControl *items, 
     for (scroll_bar_regt *bar = controls->bars; bar; bar = bar->next) draw_scroll_bar(bar);
     for (text_input_box_regt *box = controls->inputs; box; box = box->next)
         draw_paint_text_input(box, box->id == controls->focus);
+    for (dropdown_regt *item = controls->dropdowns; item; item = item->next)
+        if (!draw_paint_dropdown(item->sheet, item)) return false;
     return true;
 }
 
@@ -122,4 +146,5 @@ void publish_paint_controls(SHEET *source, PaintControls *controls)
     controls->buttons = replace_paint_buttons(source, controls->buttons);
     controls->bars = replace_paint_scroll_bars(source, controls->bars);
     controls->inputs = replace_paint_text_inputs(source, controls->inputs, controls->focus);
+    controls->dropdowns = replace_paint_dropdowns(source, controls->dropdowns);
 }

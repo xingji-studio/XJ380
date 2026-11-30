@@ -10,6 +10,7 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <usb_boot_diagnostics.h>
 #include "root_binding.h"
 #include "partition_types.inc"
 
@@ -18,6 +19,7 @@ struct vfs_node {};
 using vfs_node_t = vfs_node *;
 static constexpr unsigned DEVICE_BLOCK = 1, VFS_STATUS_SUCCESS = 0;
 static constexpr uint64_t BOOT_FLAG_BOUND_ROOT = 1ULL << 8;
+static constexpr uint64_t BOOT_FLAG_ESP_KERNEL_VERIFIED = 1ULL << 10;
 struct BOOT_CONFIG { uint64_t boot_flags; XJ_ROOT_BINDING root_binding; };
 static BOOT_CONFIG configuration;
 static BOOT_CONFIG *EFI_BC = &configuration;
@@ -30,7 +32,7 @@ static PartitionGptIdentity partition_gpt_disks[256];
 static bool partition_inventory_complete = true;
 static device_t devices[256];
 static std::vector<uint8_t> disk;
-static unsigned native_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
+static unsigned native_mounts, esp_kernel_mounts, fat32_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
 static int adapter_error;
 static std::string mounted_path;
 static device_t *get_device(size_t index) { return index < 256 && devices[index].flag ? &devices[index] : nullptr; }
@@ -49,6 +51,20 @@ static bool root_probe_partition(const char *) { ++legacy_probes; return true; }
 static bool mount_named_root_fallback() { ++fallback_calls; return false; }
 static int vfs_mount(const char *, vfs_node_t) { ++legacy_mounts; return VFS_STATUS_SUCCESS; }
 struct RootHalt {};
+static std::vector<std::string> root_phases;
+namespace boot_debug { static void root_status(const char *phase, int, uint64_t, uint64_t) { root_phases.emplace_back(phase); } }
+static bool usb_diagnostics_available;
+bool xhci_boot_diagnostics(UsbBootDiagnostics *output)
+{
+    if (!usb_diagnostics_available) return false;
+    *output = {};
+    output->ports = 12;
+    output->connected = 1;
+    output->last.port = 3;
+    output->last.stage = UsbBootStage::Address;
+    output->last.first_error = -ETIMEDOUT;
+    return true;
+}
 [[noreturn]] static void root_mount_halt() { throw RootHalt{}; }
 static int ext4fs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *binding)
 {
@@ -60,6 +76,18 @@ static int ext4fs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *bind
     for (unsigned i = 0; i < 16; ++i)
         if (xj_root_binding_ext4_uuid(binding)[i] != i + 1) return -EXDEV;
     return 0;
+}
+
+static int ext4fs_mount_bound_root_from_esp(const char *path, const XJ_ROOT_BINDING *binding)
+{
+    ++esp_kernel_mounts;
+    return ext4fs_mount_bound_root(path, binding);
+}
+
+static int fatfs_mount_bound_root(const char *path, const XJ_ROOT_BINDING *binding)
+{
+    ++fat32_mounts;
+    return ext4fs_mount_bound_root(path, binding);
 }
 #include "partition_production.inc"
 
@@ -95,8 +123,11 @@ static void initialize()
     assert(parser_block_device(rootdir, devices[0], 0));
     assert(partition_num == 2 && partition_gpt_disks[0].seen && partition_gpt_disks[0].complete);
     native_mounts = legacy_mounts = legacy_probes = fallback_calls = writes = 0;
+    esp_kernel_mounts = fat32_mounts = 0;
     adapter_error = 0;
     mounted_path.clear();
+    root_phases.clear();
+    usb_diagnostics_available = false;
 }
 static void refused(bool reaches_adapter = false)
 {
@@ -117,8 +148,14 @@ static void identities_and_no_fallback()
     assert(native_mounts == 1 && mounted_path == "/dev/nvme0p1");
     initialize(); configuration.root_binding.bytes[92] ^= 1; refused();
     initialize(); configuration.root_binding.bytes[16] ^= 1; seal_binding(); refused();
+    assert(root_phases[root_phases.size() - 2] == "bound disk not detected");
     initialize(); partitions[0].unique_partition_guid[0] ^= 1; refused();
+    assert(root_phases[root_phases.size() - 2] == "bound system partition absent");
     initialize(); partitions[1].unique_partition_guid[0] ^= 1; refused();
+    assert(root_phases[root_phases.size() - 2] == "bound EFI partition absent");
+    initialize(); configuration.root_binding.bytes[16] ^= 1; seal_binding(); usb_diagnostics_available = true; refused();
+    const auto &usb_phase = root_phases[root_phases.size() - 2];
+    assert(usb_phase.find("disk absent; USB 1/12 p3 address rc=-110") == 0);
     initialize(); partition_gpt_disks[1] = partition_gpt_disks[0]; refused(); // Empty cloned GPT disk.
     initialize(); partitions[2] = partitions[0]; partitions[2].vdisk_id = 1; ++partition_num; refused();
     initialize(); partitions[2] = partitions[1]; partitions[2].vdisk_id = 1; ++partition_num; refused();
@@ -134,6 +171,27 @@ static void identities_and_no_fallback()
     initialize(); devices[0].flag = 0; refused();
     initialize(); configuration.boot_flags = 0; mount_root();
     assert(legacy_probes == 1 && legacy_mounts == 1 && !native_mounts);
+}
+
+static void shared_esp_and_adapter_selection()
+{
+    initialize();
+    configuration.boot_flags |= BOOT_FLAG_ESP_KERNEL_VERIFIED;
+    mount_root();
+    assert(native_mounts == 1 && esp_kernel_mounts == 1 && !fat32_mounts);
+
+    // A different, fully inventoried GPT disk can supply the uniquely bound
+    // ESP. Its own disk identity must match; the root stays on disk zero.
+    initialize();
+    partition_gpt_disks[1] = partition_gpt_disks[0];
+    partition_gpt_disks[1].disk_guid[0] ^= 0x80;
+    partitions[1].vdisk_id = 1;
+    memcpy(partitions[1].disk_guid, partition_gpt_disks[1].disk_guid, 16);
+    mount_root();
+    assert(native_mounts == 1 && mounted_path == "/dev/nvme0p0" && !esp_kernel_mounts && !fat32_mounts);
+    partitions[1].disk_guid[0] ^= 1;
+    native_mounts = 0;
+    refused();
 }
 static void reseal_gpt()
 {
@@ -170,6 +228,42 @@ static void inventory_integrity()
     assert(partition_gpt_disks[1].seen && partition_gpt_disks[1].complete);
     refused(); // An independently parsed empty GPT clone still makes disk GUID ambiguous.
 }
+static void larger_removable_media()
+{
+    for (unsigned corruption = 0; corruption < 5; ++corruption)
+    {
+        initialize();
+        auto *primary = reinterpret_cast<GPT_DPT *>(disk.data() + 512);
+        memcpy(disk.data() + 991 * 512, disk.data() + 1024, 128 * 128);
+        auto *backup = reinterpret_cast<GPT_DPT *>(disk.data() + 1023 * 512);
+        memcpy(backup, primary, sizeof(*backup));
+        backup->my_lba = 1023;
+        backup->alternate_lba = 1;
+        backup->partition_entry_lba = 991;
+        backup->header_crc32 = partition_crc32(backup, backup->header_size, true);
+        if (corruption == 1) backup->header_crc32 ^= 1;
+        if (corruption == 2) disk[991 * 512 + 56] ^= 1;
+        if (corruption == 3)
+        {
+            backup->disk_guid[0] ^= 1;
+            backup->header_crc32 = partition_crc32(backup, backup->header_size, true);
+        }
+        if (corruption == 4) memset(backup, 0, sizeof(*backup));
+        disk.resize(4096 * 512, 0); // Same image, larger USB capacity; no host GPT repair.
+        devices[0].size = disk.size();
+        partition_num = 0;
+        assert(parser_block_device(rootdir, devices[0], 0));
+        assert(partition_gpt_disks[0].complete == (corruption == 0));
+        if (!corruption)
+        {
+            const auto unchanged = disk;
+            mount_root();
+            assert(native_mounts == 1 && disk == unchanged && !writes && !legacy_mounts);
+        }
+        else refused();
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -177,6 +271,8 @@ int main(int argc, char **argv)
     original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     assert(original.size() == 1024 * 512);
     identities_and_no_fallback();
+    shared_esp_and_adapter_selection();
     inventory_integrity();
+    larger_removable_media();
     std::puts("actual GPT inventory/bound root selector/no-fallback: passed");
 }

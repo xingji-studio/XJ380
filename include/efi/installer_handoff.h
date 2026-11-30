@@ -12,8 +12,11 @@ typedef __UINT64_TYPE__ XJ_IH_U64;
 #define XJ_INSTALLER_HANDOFF_VERSION 1U
 #define XJ_INSTALLER_PCI_MAX 16U
 #define XJ_INSTALLER_PATH_MAX 512U
-#define XJ_INSTALLER_PACKAGE_MAX (2ULL * 1024 * 1024 * 1024)
-#define XJ_INSTALLER_PACKAGES_MAX (3ULL * 1024 * 1024 * 1024)
+// 4 GiB per package, 8 GiB combined. Actual admission also depends on
+// contiguous firmware memory and the boot media's per-file size limit.
+// Keep decimal byte literals: the ISO preflight reads these same limits.
+#define XJ_INSTALLER_PACKAGE_MAX 4294967296ULL
+#define XJ_INSTALLER_PACKAGES_MAX 8589934592ULL
 #define XJ_INSTALLER_SOURCE_SUPPORTED 1U
 #define XJ_INSTALLER_SOURCE_UNSUPPORTED 2U
 #define XJ_INSTALLER_SOURCE_MALFORMED 3U
@@ -21,14 +24,20 @@ typedef __UINT64_TYPE__ XJ_IH_U64;
 #define XJ_INSTALLER_SOURCE_AHCI 1U
 #define XJ_INSTALLER_SOURCE_NVME 2U
 #define XJ_INSTALLER_SOURCE_IDE 3U
+#define XJ_INSTALLER_SOURCE_USB           4U
+#define XJ_INSTALLER_USB_DEPTH_MAX        8U
 #define XJ_INSTALLER_SOURCE_READ_ONLY 1U
 #define XJ_INSTALLER_VOLUME_WHOLE 1U
 #define XJ_INSTALLER_VOLUME_HD 2U
 #define XJ_INSTALLER_VOLUME_CD 3U
 #define XJ_INSTALLER_FORMAT_PAK1 1U
 #define XJ_INSTALLER_FORMAT_PAK2 2U
+#define XJ_INSTALLER_FORMAT_DUAL 3U
+#define XJ_INSTALLER_FORMAT_STREAM_INDEX 4U
 #define XJ_INSTALLER_PROFILE_FAT32_PAK1 1U
 #define XJ_INSTALLER_PROFILE_EXT4_PAK2 2U
+#define XJ_INSTALLER_PROFILE_DUAL 3U
+#define XJ_INSTALLER_PROFILE_STREAM_INDEX 4U
 
 typedef struct XJ_INSTALLER_PCI_LOCATION
 {
@@ -133,6 +142,12 @@ typedef struct XJ_INSTALLER_PATH_INFO
     XJ_IH_U32 physical_path_bytes;
     XJ_IH_U64 media_start;
     XJ_IH_U64 media_blocks;
+    // Derived from the captured path, outside the fixed handoff ABI. Ports
+    // use UEFI's zero-based numbering, in root-to-device order.
+    XJ_IH_U8            usb_depth;
+    XJ_IH_U8            usb_ports[XJ_INSTALLER_USB_DEPTH_MAX];
+    XJ_IH_U8            usb_interfaces[XJ_INSTALLER_USB_DEPTH_MAX];
+    XJ_IH_U8            usb_lun_present;
 } XJ_INSTALLER_PATH_INFO;
 
 static inline XJ_IH_U32 xj_installer_parse_device_path(const XJ_IH_U8 *path, __SIZE_TYPE__ limit,
@@ -179,35 +194,62 @@ static inline XJ_IH_U32 xj_installer_parse_device_path(const XJ_IH_U8 *path, __S
         }
         else if (n[0] == 3)
         {
-            if (!s->pci_count || s->transport || s->volume_kind) return XJ_INSTALLER_SOURCE_MALFORMED;
-            s->controller_path_bytes = (XJ_IH_U32)offset;
-            if (n[1] == 0x12 && bytes == 10)
+            if (!s->pci_count || s->volume_kind) return XJ_INSTALLER_SOURCE_MALFORMED;
+            if (n[1] == 5)
             {
-                s->transport = XJ_INSTALLER_SOURCE_AHCI;
-                s->sata_port = xj_installer_le16(n + 4);
-                s->sata_multiplier = xj_installer_le16(n + 6);
-                s->lun = xj_installer_le16(n + 8);
-                if (s->sata_port >= 32 || s->sata_multiplier != 0xffff || s->lun)
-                    return XJ_INSTALLER_SOURCE_UNSUPPORTED;
-            }
-            else if (n[1] == 0x17 && bytes == 16)
-            {
-                s->transport = XJ_INSTALLER_SOURCE_NVME;
-                s->nvme_namespace = xj_installer_le32(n + 4);
-                if (!s->nvme_namespace || s->nvme_namespace == 0xffffffffU)
+                if (bytes != 6 || (s->transport && s->transport != XJ_INSTALLER_SOURCE_USB) || info->usb_lun_present ||
+                    n[4] == 255)
                     return XJ_INSTALLER_SOURCE_MALFORMED;
-                for (unsigned i = 0; i < 8; ++i) s->nvme_eui64[i] = n[8 + i];
+                if (info->usb_depth == XJ_INSTALLER_USB_DEPTH_MAX) return XJ_INSTALLER_SOURCE_UNSUPPORTED;
+                if (!s->transport) s->controller_path_bytes = (XJ_IH_U32)offset;
+                s->transport            = XJ_INSTALLER_SOURCE_USB;
+                unsigned i              = info->usb_depth++;
+                info->usb_ports[i]      = n[4];
+                info->usb_interfaces[i] = n[5];
             }
-            else if (n[1] == 1 && bytes == 8)
+            else if (n[1] == 0x11 && bytes == 5 && s->transport == XJ_INSTALLER_SOURCE_USB)
             {
-                s->transport = XJ_INSTALLER_SOURCE_IDE;
-                s->ide_channel = n[4];
-                s->ide_unit = n[5];
-                s->lun = xj_installer_le16(n + 6);
-                if (s->ide_channel > 1 || s->ide_unit > 1 || s->lun)
+                if (info->usb_lun_present) return XJ_INSTALLER_SOURCE_MALFORMED;
+                info->usb_lun_present = 1;
+                s->lun                = n[4];
+                // The native BOT driver currently exposes only logical unit 0.
+                if (s->lun) return XJ_INSTALLER_SOURCE_UNSUPPORTED;
+            }
+            else
+            {
+                if (s->transport) return XJ_INSTALLER_SOURCE_MALFORMED;
+                s->controller_path_bytes = (XJ_IH_U32)offset;
+                if (n[1] == 0x12 && bytes == 10)
+                {
+                    s->transport       = XJ_INSTALLER_SOURCE_AHCI;
+                    s->sata_port       = xj_installer_le16(n + 4);
+                    s->sata_multiplier = xj_installer_le16(n + 6);
+                    s->lun             = xj_installer_le16(n + 8);
+                    // Some firmware uses the historical direct-port value zero.
+                    // Preserve it verbatim: the kernel must independently prove
+                    // that this controller cannot address a port multiplier.
+                    if (s->sata_port >= 32 || (s->sata_multiplier != 0xffff && s->sata_multiplier != 0) || s->lun)
+                        return XJ_INSTALLER_SOURCE_UNSUPPORTED;
+                }
+                else if (n[1] == 0x17 && bytes == 16)
+                {
+                    s->transport      = XJ_INSTALLER_SOURCE_NVME;
+                    s->nvme_namespace = xj_installer_le32(n + 4);
+                    if (!s->nvme_namespace || s->nvme_namespace == 0xffffffffU) return XJ_INSTALLER_SOURCE_MALFORMED;
+                    for (unsigned i = 0; i < 8; ++i)
+                        s->nvme_eui64[i] = n[8 + i];
+                }
+                else if (n[1] == 1 && bytes == 8)
+                {
+                    s->transport   = XJ_INSTALLER_SOURCE_IDE;
+                    s->ide_channel = n[4];
+                    s->ide_unit    = n[5];
+                    s->lun         = xj_installer_le16(n + 6);
+                    if (s->ide_channel > 1 || s->ide_unit > 1 || s->lun) return XJ_INSTALLER_SOURCE_UNSUPPORTED;
+                }
+                else
                     return XJ_INSTALLER_SOURCE_UNSUPPORTED;
             }
-            else return XJ_INSTALLER_SOURCE_UNSUPPORTED;
             info->physical_path_bytes = (XJ_IH_U32)(offset + bytes);
         }
         else if (n[0] == 4)
@@ -292,7 +334,9 @@ static inline int xj_installer_handoff_valid(const XJ_INSTALLER_HANDOFF *handoff
         !handoff->loader_image_physical || !handoff->loader_image_bytes ||
         handoff->loader_image_physical > (~(XJ_IH_U64)0) - handoff->loader_image_bytes ||
         (handoff->system_profile != XJ_INSTALLER_PROFILE_FAT32_PAK1 &&
-         handoff->system_profile != XJ_INSTALLER_PROFILE_EXT4_PAK2) ||
+         handoff->system_profile != XJ_INSTALLER_PROFILE_EXT4_PAK2 &&
+         handoff->system_profile != XJ_INSTALLER_PROFILE_DUAL &&
+         handoff->system_profile != XJ_INSTALLER_PROFILE_STREAM_INDEX) ||
         !xj_installer_bytes_zero(handoff->reserved, sizeof(handoff->reserved)) ||
         !xj_installer_package_span_valid(&handoff->root) ||
         !xj_installer_package_span_valid(&handoff->system) ||

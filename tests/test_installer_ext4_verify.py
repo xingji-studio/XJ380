@@ -43,7 +43,7 @@ class InstallerExt4VerifyTests(unittest.TestCase):
         cls.report = {"scope": __doc__, "work": str(cls.work), "checks": []}
         include = cls.work / "include/installer"
         include.mkdir(parents=True)
-        for name in ("package.h", "ext4_import.h", "ext4_verify.h"):
+        for name in ("package.h", "ext4_import.h", "ext4_verify.h", "progress.h"):
             shutil.copyfile(ROOT / "OpenXJ380/include/installer" / name, include / name)
         fixture = (ROOT / "tests/installer_ext4_import_harness.cpp").read_text()
         fixture = fixture[:fixture.index("int main(int argc, char **argv)")]

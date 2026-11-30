@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 from native_text_test_support import prepare_native_text_headers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,7 @@ class PicturerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-picturer-app-") as directory:
             tmp = Path(directory)
             prepare_native_text_headers(tmp)
+            prepare_i18n(tmp)
             for name in ("1.png", "2.JPG", "10.jpg", "bad.jpg", "照片.png", "notes.txt"):
                 (tmp / name).write_bytes(b"mock image")
             (tmp / "sub.png").mkdir()
@@ -50,6 +52,7 @@ class PicturerTests(unittest.TestCase):
                 (tmp / "many" / f"{i:03}.png").write_bytes(b"mock image")
             (tmp / "file_access.h").write_bytes((ROOT / "user/xapi/include/file_access.h").read_bytes())
             (tmp / "xpermissions.h").write_bytes((ROOT / "user/xapi/include/xpermissions.h").read_bytes())
+            (tmp / "xpointer.h").write_bytes((ROOT / "user/xapi/include/xpointer.h").read_bytes())
             messages = (ROOT / "user/xapi/include/libsys.h").read_text()
             gui = (ROOT / "user/xapi/include/xguiapi.h").read_text()
             keys = gui[gui.index("enum XAPI_SPECIAL_KEY"):gui.index("// 4-5")]
@@ -57,6 +60,7 @@ class PicturerTests(unittest.TestCase):
 #pragma once
 #include <cstdint>
 #include "xpermissions.h"
+#include "xpointer.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -80,6 +84,7 @@ struct XapiSystemStats { UINT64 memory_free_bytes; };
 void xapi_CreateWindow(HDLE *, XWINDOW *);
 void xapi_SetIcon(HDLE, char *);
 void SetMsgPrcor(HDLE, MsgPrcor);
+int SetTimedMsgPrcor(HDLE, MsgPrcor);
 void xapi_SetWindowTitle(HDLE, char *);
 void xapi_DrawText(HDLE, UINT32, UINT32, char *, UINT32, UINT32);
 void xapi_DrawRect(HDLE, UINT32, UINT32, UINT32, UINT32, UINT32, bool);
@@ -99,7 +104,8 @@ UINT64 xapi_FileDialog(UINT64, char *, char *, char *, UINT64);
 #define XJ380_MOUSE_DOUBLE_CLICK_DEFAULT_MS 500
 #define XJ380_MOUSE_DOUBLE_CLICK_MIN_MS 100
 #define XJ380_MOUSE_DOUBLE_CLICK_MAX_MS 1000
-inline int xj380_read_language() { return 0; }
+#include "host_i18n.h"
+inline int xj380_read_language() { return 1; }
 inline char *xj380_tr_lang(int, const char *, const char *en) { return const_cast<char *>(en); }
 inline UINT64 xj380_read_setting_number(const char *, UINT64 fallback) { return fallback; }
 ''')
@@ -135,6 +141,9 @@ static void do_message(uint64_t type, uint64_t x, uint64_t y, void *, void *)
     ++calls;
     last_type = type; last_x = x; last_y = y;
 }
+static inline bool window_has_server_frame(Window *w) { return w->type == XWIN_NORMAL; }
+static void send_pointer_message(Window *w, uint64_t type, int x, int y)
+{ do_message(type, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, w->WinMPf, w->w_task); }
 ''' + helper + r'''
 int main()
 {
@@ -193,7 +202,7 @@ static size_t vfs_read(vfs_node_t, uint8_t *out, size_t, size_t count)
     memcpy(out, contents.data(), count);
     return count;
 }
-static void write_serial_fmt(const char *, ...) {}
+static bool try_write_serial_fmt(const char *, ...) { return true; }
 ''' + query + r'''
 int main()
 {

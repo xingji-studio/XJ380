@@ -1,6 +1,7 @@
 #include <xtext_layout.h>
 #include "./xapi/include/x3api.h"
 #include <xj380_i18n.h>
+#include <xi18n.h>
 
 static const uint64_t CHAT_POLL_INTERVAL_MS = 500;
 static const uint64_t CHAT_LOOP_SLEEP_MS    = 50;
@@ -35,9 +36,9 @@ static UINT64      g_width               = CHAT_WIDTH;
 static UINT64      g_height              = CHAT_HEIGHT;
 static int         g_language            = XJ380_LANGUAGE_ZH_CN;
 
-static char *chat_tr(const char *zh_cn, const char *en_us)
+static char *chat_tr(const char *key, const char *zh_cn, const char *en_us)
 {
-    return xj380_tr_lang(g_language, zh_cn, en_us);
+    return (char *)xapi_Translate(g_language, key, g_language == XJ380_LANGUAGE_EN_US ? en_us : zh_cn);
 }
 
 static int chat_visible_lines()
@@ -109,9 +110,9 @@ static void set_status(const char *text)
     g_need_redraw                  = true;
 }
 
-static void set_status_tr(const char *zh_cn, const char *en_us)
+static void set_status_tr(const char *key, const char *zh_cn, const char *en_us)
 {
-    set_status(chat_tr(zh_cn, en_us));
+    set_status(chat_tr(key, zh_cn, en_us));
 }
 
 static void append_line(const char *text, uint32_t color)
@@ -224,10 +225,10 @@ static void render_chat_window()
     xapi_DrawRect(g_window, 12, 52, (UINT32)g_width - 13, (UINT32)g_height - 84, 0xded6caff, false);
     xapi_DrawRect(g_window, 12, (UINT32)g_height - 60, (UINT32)g_width - 13, (UINT32)g_height - 16, 0xd0c4b4ff, false);
 
-    xapi_DrawMonoTextTop(g_window, 16, 12, chat_tr("XJ380 聊天", "XJ380 Chat"), 0xffffffff);
+    xapi_DrawMonoTextTop(g_window, 16, 12, chat_tr("chat.chat.xj380_chat_00688173", "XJ380 聊天", "XJ380 Chat"), 0xffffffff);
     xapi_DrawMonoTextTop(g_window, 150, 12, header_status, 0xd8f3dcff);
-    xapi_DrawMonoTextTop(g_window, (UINT32)g_width - 184, 12, chat_tr("滚轮：滚动历史", "Wheel: history"), 0xcfe8e6ff);
-    xapi_DrawMonoTextTop(g_window, 16, (UINT32)g_height - 54, chat_tr("输入:", "Input:"), 0x3d405bff);
+    xapi_DrawMonoTextTop(g_window, (UINT32)g_width - 184, 12, chat_tr("chat.chat.wheel_history_c3473734", "滚轮：滚动历史", "Wheel: history"), 0xcfe8e6ff);
+    xapi_DrawMonoTextTop(g_window, 16, (UINT32)g_height - 54, chat_tr("chat.chat.input_98565e56", "输入:", "Input:"), 0x3d405bff);
     xapi_DrawMonoTextTop(g_window, 72, (UINT32)g_height - 54, input_view, 0x111111ff);
 
     chat_clamp_scroll();
@@ -247,8 +248,8 @@ static bool setup_listener()
 {
     g_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0) {
-        append_line(chat_tr("聊天：socket() 失败", "Chat: socket() failed"), 0xb00020ff);
-        set_status_tr("套接字失败", "Socket failed");
+        append_line(chat_tr("chat.chat.chat_socket_failed_c7997f61", "聊天：socket() 失败", "Chat: socket() failed"), 0xb00020ff);
+        set_status_tr("chat.status.socket_failed_cfe5e71d", "套接字失败", "Socket failed");
         return false;
     }
 
@@ -259,24 +260,24 @@ static bool setup_listener()
     addr.sin_addr.s_addr = 0;
 
     if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        append_line(chat_tr("聊天：绑定 0.0.0.0:2323 失败", "Chat: bind 0.0.0.0:2323 failed"), 0xb00020ff);
-        set_status_tr("绑定失败", "Bind failed");
+        append_line(chat_tr("chat.chat.chat_bind_0_0_0_0_2323_failed_52133e24", "聊天：绑定 0.0.0.0:2323 失败", "Chat: bind 0.0.0.0:2323 failed"), 0xb00020ff);
+        set_status_tr("chat.status.bind_failed_55778e54", "绑定失败", "Bind failed");
         close(g_listen_fd);
         g_listen_fd = -1;
         return false;
     }
 
     if (listen(g_listen_fd, 1) < 0) {
-        append_line(chat_tr("聊天：listen() 失败", "Chat: listen() failed"), 0xb00020ff);
-        set_status_tr("监听失败", "Listen failed");
+        append_line(chat_tr("chat.chat.chat_listen_failed_f0bd1197", "聊天：listen() 失败", "Chat: listen() failed"), 0xb00020ff);
+        set_status_tr("chat.status.listen_failed_1d959671", "监听失败", "Listen failed");
         close(g_listen_fd);
         g_listen_fd = -1;
         return false;
     }
 
-    append_line(chat_tr("正在监听 0.0.0.0:2323", "Listening on 0.0.0.0:2323"), 0x1d3557ff);
-    append_line(chat_tr("宿主机可连接 127.0.0.1:2323", "Host can connect to 127.0.0.1:2323"), 0x1d3557ff);
-    set_status_tr("等待宿主机连接", "Waiting for host");
+    append_line(chat_tr("chat.chat.listening_on_0_0_0_0_2323_34c3eafd", "正在监听 0.0.0.0:2323", "Listening on 0.0.0.0:2323"), 0x1d3557ff);
+    append_line(chat_tr("chat.chat.host_can_connect_to_127_0_0_1_2323_caaf213b", "宿主机可连接 127.0.0.1:2323", "Host can connect to 127.0.0.1:2323"), 0x1d3557ff);
+    set_status_tr("chat.status.waiting_for_host_2fc16dc2", "等待宿主机连接", "Waiting for host");
     return true;
 }
 
@@ -303,15 +304,15 @@ static void poll_listener_once()
     socklen_t          peer_len = sizeof(peer_addr);
     g_sockfd                    = accept(g_listen_fd, (struct sockaddr *)&peer_addr, &peer_len);
     if (g_sockfd < 0) {
-        append_line(chat_tr("聊天：accept() 失败", "Chat: accept() failed"), 0xb00020ff);
-        set_status_tr("接受连接失败", "Accept failed");
+        append_line(chat_tr("chat.chat.chat_accept_failed_805cb469", "聊天：accept() 失败", "Chat: accept() failed"), 0xb00020ff);
+        set_status_tr("chat.status.accept_failed_ce36473a", "接受连接失败", "Accept failed");
         return;
     }
 
     close(g_listen_fd);
     g_listen_fd = -1;
-    append_line(chat_tr("宿主机已连接。", "Host connected."), 0x2a9d8fff);
-    set_status_tr("已连接", "Connected");
+    append_line(chat_tr("chat.chat.host_connected_5b32c9f7", "宿主机已连接。", "Host connected."), 0x2a9d8fff);
+    set_status_tr("chat.status.connected_8537c47b", "已连接", "Connected");
 }
 
 static void poll_socket_once()
@@ -331,8 +332,8 @@ static void poll_socket_once()
     }
 
     if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-        append_line(chat_tr("对端已断开连接。", "Peer disconnected."), 0xb00020ff);
-        set_status_tr("已断开", "Disconnected");
+        append_line(chat_tr("chat.chat.peer_disconnected_a4fc695e", "对端已断开连接。", "Peer disconnected."), 0xb00020ff);
+        set_status_tr("chat.status.disconnected_c3ac5f16", "已断开", "Disconnected");
         close(g_sockfd);
         g_sockfd = -1;
         return;
@@ -345,14 +346,14 @@ static void poll_socket_once()
     char buffer[512];
     int  got = read(g_sockfd, buffer, sizeof(buffer));
     if (got <= 0) {
-        append_line(chat_tr("对端已断开连接。", "Peer disconnected."), 0xb00020ff);
-        set_status_tr("已断开", "Disconnected");
+        append_line(chat_tr("chat.chat.peer_disconnected_a4fc695e", "对端已断开连接。", "Peer disconnected."), 0xb00020ff);
+        set_status_tr("chat.status.disconnected_c3ac5f16", "已断开", "Disconnected");
         close(g_sockfd);
         g_sockfd = -1;
         return;
     }
 
-    append_wrapped_text(chat_tr("[对方] ", "[Peer] "), buffer, got, 0x264653ff);
+    append_wrapped_text(chat_tr("chat.chat.peer_a9be6f83", "[对方] ", "[Peer] "), buffer, got, 0x264653ff);
 }
 
 static void send_input_line()
@@ -368,7 +369,7 @@ static void send_input_line()
     }
 
     if (g_sockfd < 0) {
-        append_line(chat_tr("还没有宿主机连接。", "No host connection yet."), 0xb00020ff);
+        append_line(chat_tr("chat.chat.no_host_connection_yet_c2ac05f5", "还没有宿主机连接。", "No host connection yet."), 0xb00020ff);
         g_input[0]   = '\0';
         g_input_len  = 0;
         g_need_redraw = true;
@@ -382,12 +383,12 @@ static void send_input_line()
     output[len]   = '\0';
 
     if (socket_send_all(g_sockfd, output, len) < 0) {
-        append_line(chat_tr("聊天：发送失败", "Chat: send failed"), 0xb00020ff);
-        set_status_tr("发送失败", "Send failed");
+        append_line(chat_tr("chat.chat.chat_send_failed_b87bdae2", "聊天：发送失败", "Chat: send failed"), 0xb00020ff);
+        set_status_tr("chat.status.send_failed_5fb85c8c", "发送失败", "Send failed");
         close(g_sockfd);
         g_sockfd = -1;
     } else {
-        append_wrapped_text(chat_tr("[我] ", "[Me] "), g_input, g_input_len, 0xe76f51ff);
+        append_wrapped_text(chat_tr("chat.chat.me_ff1166c7", "[我] ", "[Me] "), g_input, g_input_len, 0xe76f51ff);
     }
 
     g_input[0]    = '\0';
@@ -440,10 +441,10 @@ static int chat_main_impl(int argc, char *argv[], char *envp[])
     (void)envp;
 
     g_language = xj380_read_language();
-    set_status_tr("正在启动聊天...", "Starting chat...");
+    set_status_tr("chat.status.starting_chat_143099f9", "正在启动聊天...", "Starting chat...");
 
     XWINDOW window;
-    window.title  = chat_tr("聊天", "Chat");
+    window.title  = chat_tr("chat.chat.chat_876c2c43", "聊天", "Chat");
     window.width  = CHAT_WIDTH;
     window.height = CHAT_HEIGHT;
     window.sets   = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
@@ -452,8 +453,8 @@ static int chat_main_impl(int argc, char *argv[], char *envp[])
     xapi_SetIcon(g_window, "/system/resources/icon/terminal.png");
     SetMsgPrcor(g_window, chat_message_proc);
 
-    append_line(chat_tr("输入消息后按 Enter 发送。", "Type a message and press Enter to send."), 0x3d405bff);
-    append_line(chat_tr("每 0.5 秒轮询一次套接字。", "Polling the socket every 0.5 seconds."), 0x3d405bff);
+    append_line(chat_tr("chat.chat.type_a_message_and_press_enter_to_se_e5c36b92", "输入消息后按 Enter 发送。", "Type a message and press Enter to send."), 0x3d405bff);
+    append_line(chat_tr("chat.chat.polling_the_socket_every_0_5_seconds_a1a386e8", "每 0.5 秒轮询一次套接字。", "Polling the socket every 0.5 seconds."), 0x3d405bff);
     setup_listener();
     render_chat_window();
 

@@ -26,7 +26,7 @@ static WriteDevice xattr_io(Device &device)
 {
     auto read = [](void *context, uint64_t offset, void *data, Size bytes)
     { ++read_calls; return read_device(context, offset, data, bytes); };
-    return {read, xattr_write_device, flush_device, &device, device.current.size()};
+    return {read, xattr_write_device, flush_device, &device, device.current.size(), nullptr};
 }
 
 static std::string large_value(unsigned variant = 0)

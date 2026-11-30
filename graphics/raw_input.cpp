@@ -1,5 +1,8 @@
 #include <graphics/raw_input.h>
 #include <cpu/lock.h>
+#include <graphics/cadence_policy.h>
+
+extern uint64_t nanoTime();
 
 namespace
 {
@@ -12,6 +15,13 @@ unsigned input_head, input_count;
 uint8_t source_buttons[2];
 uint64_t pointer_epoch, next_sequence;
 GraphicsInputOverflow overflow;
+GraphicsInputClock input_clock;
+
+uint64_t input_now()
+{
+    const auto clock = __atomic_load_n(&input_clock, __ATOMIC_ACQUIRE);
+    return clock ? clock() : 0;
+}
 
 struct InputLock
 {
@@ -33,7 +43,7 @@ void snapshot_buttons(GraphicsRawInput &event)
     event.source_buttons[1] = source_buttons[1];
 }
 
-void resynchronize(uint64_t sequence)
+void resynchronize(uint64_t sequence, uint64_t queued_ns, uint64_t timestamp_ns = 0)
 {
     // A full critical queue cannot block an IRQ producer. Explicitly abandon
     // this incomplete gesture/input stream, including the triggering event.
@@ -44,6 +54,8 @@ void resynchronize(uint64_t sequence)
     event.kind = GraphicsRawInputKind::Resync;
     event.pointer_epoch = pointer_epoch;
     event.sequence = sequence;
+    event.timestamp_ns = timestamp_ns;
+    event.queued_ns = queued_ns;
     event.buttons = source_buttons[0] | source_buttons[1];
     snapshot_buttons(event);
     push(event);
@@ -52,12 +64,13 @@ void resynchronize(uint64_t sequence)
 
 void graphics_input_publish_key(const ImeRawKey &key)
 {
+    const uint64_t queued_ns = input_now();
     InputLock lock;
     const uint64_t sequence = ++next_sequence;
     if (input_count == input_capacity)
     {
         ++overflow.critical_overflows;
-        resynchronize(sequence);
+        resynchronize(sequence, queued_ns);
         return;
     }
     GraphicsRawInput event {};
@@ -66,15 +79,20 @@ void graphics_input_publish_key(const ImeRawKey &key)
     event.pointer_epoch = pointer_epoch;
     event.captured_sheet = key.sheet;
     event.sequence = sequence;
+    event.queued_ns = queued_ns;
     snapshot_buttons(event);
     push(event);
 }
 
-void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
-                                  uint8_t source, uint64_t captured_sheet)
+static uint64_t publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int absolute_x, int absolute_y, uint8_t buttons,
+                          int wheel, uint8_t source, uint64_t captured_sheet,
+                          uint64_t irq_sequence = 0, uint64_t irq_ns = 0, uint64_t irq_identity = 0)
 {
     // Only these two product-owned sources contribute button levels.
-    if (source > 1) return;
+    if (source > 1) return 0;
+    // Sample capture time before taking the IRQ-saving queue lock.
+    const uint64_t timestamp_ns = nanoTime();
+    const uint64_t queued_ns = input_now();
     InputLock lock;
     const uint64_t sequence = ++next_sequence;
     buttons &= 0x07;
@@ -88,26 +106,54 @@ void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel,
     if (!source_changed && wheel == 0 && input_count >= input_capacity - critical_reserve)
     {
         ++overflow.motion_dropped;
-        return;
+        return 0;
     }
     if (input_count == input_capacity)
     {
         ++overflow.critical_overflows;
-        resynchronize(sequence);
-        return;
+        resynchronize(sequence, queued_ns, timestamp_ns);
+        return 0;
     }
     GraphicsRawInput event {};
-    event.kind = GraphicsRawInputKind::Mouse;
+    event.kind = kind;
     event.dx = dx;
     event.dy = dy;
+    event.absolute_x = absolute_x;
+    event.absolute_y = absolute_y;
     event.wheel = wheel;
     event.buttons = buttons;
     event.source = source;
     event.pointer_epoch = pointer_epoch;
     event.captured_sheet = captured_sheet;
     event.sequence = sequence;
+    event.ps2_irq_sequence = irq_sequence;
+    event.ps2_irq_ns = irq_ns;
+    const uint64_t identity = irq_sequence ? irq_identity : graphics_cadence_policy_identity();
+    event.cadence_policy = identity & 1U;
+    event.cadence_epoch = identity >> 1;
+    event.timestamp_ns = timestamp_ns;
+    event.queued_ns = queued_ns;
     snapshot_buttons(event);
     push(event);
+    return sequence;
+}
+
+void graphics_input_publish_mouse(int dx, int dy, uint8_t buttons, int wheel, uint8_t source,
+                                  uint64_t captured_sheet)
+{
+    publish_mouse(GraphicsRawInputKind::Mouse, dx, dy, 0, 0, buttons, wheel, source, captured_sheet);
+}
+
+void graphics_input_publish_absolute_mouse(int x, int y, uint8_t buttons, int wheel, uint64_t captured_sheet)
+{
+    publish_mouse(GraphicsRawInputKind::AbsoluteMouse, 0, 0, x, y, buttons, wheel, 0, captured_sheet);
+}
+
+uint64_t graphics_input_publish_ps2_mouse(int dx, int dy, uint8_t buttons, int wheel, uint64_t captured_sheet,
+                                          uint64_t irq_sequence, uint64_t irq_ns, uint64_t irq_identity)
+{
+    return publish_mouse(GraphicsRawInputKind::Mouse, dx, dy, 0, 0, buttons, wheel, 0, captured_sheet,
+                         irq_sequence, irq_ns, irq_identity);
 }
 
 bool graphics_input_pop(GraphicsRawInput *event)
@@ -123,8 +169,10 @@ bool graphics_input_pop(GraphicsRawInput *event)
 
 void graphics_input_reset()
 {
+    const uint64_t timestamp_ns = nanoTime();
+    const uint64_t queued_ns = input_now();
     InputLock lock;
-    resynchronize(++next_sequence);
+    resynchronize(++next_sequence, queued_ns, timestamp_ns);
 }
 
 GraphicsInputOverflow graphics_input_take_overflow()
@@ -133,4 +181,9 @@ GraphicsInputOverflow graphics_input_take_overflow()
     const auto result = overflow;
     overflow = {};
     return result;
+}
+
+void graphics_input_set_clock(GraphicsInputClock clock)
+{
+    __atomic_store_n(&input_clock, clock, __ATOMIC_RELEASE);
 }

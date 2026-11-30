@@ -17,7 +17,7 @@ class InstallerNativeServiceTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-native-service-") as temporary:
             work = Path(temporary)
-            for name in ("installer/jobs.h", "installer/factory.h", "installer/disk_layout.h", "block_access.h",
+            for name in ("installer/jobs.h", "installer/factory.h", "installer/package.h", "installer/progress.h", "installer/payloads.h", "installer/disk_layout.h", "block_access.h",
                          "efi/installer_handoff.h", "installer_protocol.h", "user/permission_types.h",
                          "fs/vfs/devfs.h", "installer/native_protocol.h", "installer/service.h", "rng.h"):
                 target = work / name
@@ -92,6 +92,7 @@ bool copy_from_user_pagedir(page_directory_t *,void *,const void *,size_t);
 bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
 ''')
             (work / "rtc.h").write_text('#pragma once\n#include <stdint.h>\nuint64_t realtime_ns();\n')
+            (work / "proto.hpp").write_text('#pragma once\nint write_serial_fmt(const char *, ...);\n')
             shutil.copyfile(ROOT / "include/task/kernel_worker.h", work / "task/kernel_worker.h")
             base = (ROOT / "tests/installer_jobs_harness.cpp").read_text()
             marker = '    std::puts("actual installer job scenario passed");\n}'
@@ -111,8 +112,8 @@ bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
                      "upper-write","leaf-write","not-installer","not-ready","fat-profile","no-admin",
                      "enum-copy-fault","enum-cleanup-quarantine","enum-repeat","release-reserved","release-owner",
                      "release-sibling","job-owner","job-sibling",
-                     "submit-reserved","submit-options",
-                     "submit-epoch","rng-unavailable","rng-repeat","rng-collapsed","submit-copy-fault",
+                     "submit-reserved","submit-options", "submit-fat32",
+                     "submit-epoch","rng-unavailable","rng-failure","rng-repeat","rng-collapsed","submit-copy-fault",
                      "worker-create-failure","mutated-user-request","query-copy-fault","cleanup-epoch",
                      "revoked-cleanup","cancel-before-worker","factory-quarantine")
             for case in cases:
@@ -126,22 +127,26 @@ bool copy_to_user_pagedir(page_directory_t *,void *,const void *,size_t);
         source=(ROOT / "OpenXJ380/kernel/rng.cpp").read_text()
         with tempfile.TemporaryDirectory(prefix="xj380-native-rng-") as temporary:
             work=Path(temporary)
-            (work/"checked.inc").write_text(function(source,"static inline void secure_zero(")+"\n"+
+            (work/"checked.inc").write_text(function(source,"static void secure_zero(")+"\n"+
                                             function(source,"bool get_hardware_random_bytes("))
             (work/"probe.cpp").write_text('''#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
-static unsigned calls, fail_at;
-static bool hardware_random64(uint64_t *out)
-{ ++calls; if(calls==fail_at)return false;*out=0x1122334455667788ULL;return true; }
+static bool seed_ok, rand_ok;
+static unsigned calls;
+static bool cpu_random(void *out, size_t bytes, bool seed)
+{ ++calls; memset(out, seed ? 0xaa : 0xbb, bytes); return seed ? seed_ok : rand_ok; }
 #include "checked.inc"
 int main(){
- for(unsigned failure=1;failure<=3;++failure){unsigned char b[17];memset(b,0xcc,17);calls=0;fail_at=failure;
- assert(!get_hardware_random_bytes(b,17));for(auto v:b)assert(v==0);assert(calls==failure);}
- unsigned char b[17];calls=0;fail_at=0;assert(get_hardware_random_bytes(b,17)&&calls==3);
- assert(b[0]==0x88&&b[8]==0x88&&b[16]==0x88);assert(!get_hardware_random_bytes(nullptr,17));
- assert(!get_hardware_random_bytes(b,0));puts("checked hardware entropy failure/partial wipe passed");}
+ unsigned char b[17];memset(b,0xcc,17);calls=0;seed_ok=rand_ok=false;
+ assert(!get_hardware_random_bytes(b,17)&&calls==2);for(auto v:b)assert(v==0);
+ rand_ok=true;calls=0;assert(get_hardware_random_bytes(b,17)&&calls==2);
+ for(auto v:b)assert(v==0xbb);
+ seed_ok=true;calls=0;assert(get_hardware_random_bytes(b,17)&&calls==1);
+ for(auto v:b)assert(v==0xaa);
+ assert(!get_hardware_random_bytes(nullptr,17));assert(!get_hardware_random_bytes(b,0));
+ puts("checked CPU entropy failure/partial wipe and fallback passed");}
 ''')
             binary=work/"rng"
             subprocess.run(["clang++","-std=c++17","-Wall","-Wextra","-Werror","-O1","-g",

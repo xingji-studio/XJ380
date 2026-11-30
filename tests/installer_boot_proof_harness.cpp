@@ -27,6 +27,7 @@ struct Tables
     uint64_t root;
     uint64_t next = 0x10000;
     unsigned reads = 0;
+    uint64_t                                      highest_read = 0;
     uint64_t fault_table = 0;
     unsigned fault_index = 0;
 
@@ -44,6 +45,7 @@ struct Tables
     {
         auto &tables = *static_cast<Tables *>(context);
         ++tables.reads;
+        if (physical > tables.highest_read) tables.highest_read = physical;
         if (physical == tables.fault_table && index == tables.fault_index) return false;
         auto found = tables.storage.find(physical);
         if (found == tables.storage.end() || index >= 512) return false;
@@ -352,7 +354,11 @@ static void expect_bad_proof(const XJ_INSTALLER_HANDOFF &handoff, const boot_mem
                              Tables &tables, uint64_t map_physical = 0x80003, int error = -14)
 {
     installer::BootPackageProof proof = {{1, 1}, {1, 1}, 1, true};
-    expect(installer::prove_boot_packages(handoff, map, map_physical, tables.reader(), tables.root, &proof) == error);
+    installer::BootProofDiagnostic diagnostic = {};
+    auto                           reader     = tables.reader();
+    reader.diagnostic                         = &diagnostic;
+    expect(installer::prove_boot_packages(handoff, map, map_physical, reader, tables.root, &proof) == error);
+    expect(diagnostic.reason != nullptr);
     expect(!proof.valid && !proof.root.start && !proof.root.end && !proof.system.start && !proof.profile);
 }
 
@@ -479,13 +485,46 @@ static void test_package_proofs()
     }
 }
 
+static void test_large_package_above_4g()
+{
+    // Large leaves let the real proof walk multi-GiB spans without allocating
+    // package contents. Exercise the current image and both sides of 4 GiB.
+    for (uint64_t bytes : {2385356109ULL, (4ULL << 30) - 1, 4ULL << 30})
+    {
+        auto handoff = valid_handoff();
+        handoff.system = {6ULL << 30, bytes, (bytes + page - 1) / page};
+        Map map({{2, handoff.root.physical, handoff.root.pages},
+                 {2, handoff.system.physical, handoff.system.pages}, {2, 0x80000, 1}}, 48);
+        Tables tables;
+        tables.map_direct(handoff.root.physical, handoff.root.pages * page);
+        for (uint64_t offset = 0; offset < handoff.system.pages * page; offset += 1ULL << 30)
+            tables.map(installer::direct_map_base + handoff.system.physical + offset,
+                       handoff.system.physical + offset, 3);
+        installer::BootPackageProof proof = {};
+        expect(installer::prove_boot_packages(handoff, map.view(), 0x80003,
+                                              tables.reader(), tables.root, &proof) == 0);
+        expect(proof.valid && proof.system.start == handoff.system.physical);
+        expect(proof.system.end == handoff.system.physical + handoff.system.pages * page);
+    }
+    auto oversized = valid_handoff();
+    oversized.system = {6ULL << 30, (4ULL << 30) + 1, ((4ULL << 30) / page) + 1};
+    expect(!xj_installer_handoff_valid(&oversized));
+}
+
 static installer::TableWorkspace closure_workspace;
 
 static void expect_bad_closure(Tables &tables, installer::TableReader reader)
 {
+    installer::BootProofDiagnostic diagnostic = {};
+    reader.diagnostic                         = &diagnostic;
     closure_workspace.count = 42;
+    closure_workspace.report                  = {7, 8, 9, 3, 64};
     expect(!installer::verify_table_closure(reader, tables.root, &closure_workspace));
     expect(closure_workspace.count == 0);
+    expect(!closure_workspace.report.high_leaf_count && !closure_workspace.report.first_table &&
+           !closure_workspace.report.first_entry && !closure_workspace.report.first_level &&
+           !closure_workspace.report.first_index);
+    expect(diagnostic.reason != nullptr);
 }
 
 struct ClosurePackageReader
@@ -677,6 +716,174 @@ static void test_table_closure_workspace_boundary()
     expect(closure_workspace.count == 1);
 }
 
+static void test_failure_diagnostics()
+{
+    constexpr uint64_t physical = 0x80000000;
+    constexpr uint64_t address  = installer::direct_map_base + physical + 37;
+    Tables             tables;
+    tables.map(address, physical, 3);
+    auto reader                = tables.reader();
+    reader.gigabyte_pages      = false;
+    installer::Mapping mapping = {};
+    expect(!installer::resolve_mapping(reader, tables.root, address, &mapping));
+    unsigned reads_without_diagnostics        = tables.reads;
+    tables.reads                              = 0;
+    installer::BootProofDiagnostic diagnostic = {};
+    reader.diagnostic                         = &diagnostic;
+    expect(!installer::resolve_mapping(reader, tables.root, address, &mapping));
+    expect(tables.reads == reads_without_diagnostics);
+    expect(!mapping.physical && !mapping.remaining);
+    expect(strcmp(diagnostic.reason, "gigabyte-pages-unsupported") == 0);
+    expect(diagnostic.address == address && diagnostic.level == 3);
+    expect(diagnostic.index == unsigned((address >> 30) & 511));
+    expect(diagnostic.entry == tables.entry(address, 3));
+    expect(diagnostic.table != 0);
+
+    diagnostic            = {};
+    reader.gigabyte_pages = true;
+    expect(installer::resolve_mapping(reader, tables.root, address, &mapping));
+    expect(!diagnostic.reason);
+
+    Tables             wrong_physical;
+    constexpr uint64_t small_physical = 0x200000;
+    wrong_physical.map(installer::direct_map_base + small_physical, small_physical + page);
+    reader            = wrong_physical.reader();
+    reader.diagnostic = &diagnostic;
+    expect(!installer::verify_direct_span(reader, wrong_physical.root, small_physical, page));
+    expect(strcmp(diagnostic.reason, "direct-span-wrong-physical") == 0);
+    expect(diagnostic.address == installer::direct_map_base + small_physical && diagnostic.bytes == page);
+    expect(diagnostic.physical == small_physical + page);
+}
+
+static installer::TableReader fallback_reader(Tables &tables)
+{
+    auto reader                = tables.reader();
+    reader.physical_bits       = 36;
+    reader.physical_bits_known = false;
+    return reader;
+}
+
+static void test_fallback_firmware_leaves()
+{
+    // Reproduce the reported firmware's shared low/HHDM flat 512-GiB map.
+    // PDPT[64] is exactly entry 0x1000000083, the first leaf beyond 36 bits.
+    constexpr uint64_t high = 1ULL << 36;
+    Tables             tables;
+    for (uint64_t i = 0; i < 512; ++i)
+    {
+        uint64_t address = installer::direct_map_base + (i << 30);
+        tables.map(address, i << 30, 3);
+        tables.entry(address, 3) |= 2;
+    }
+    tables.storage[tables.root][0]            = tables.storage[tables.root][256];
+    auto                           reader     = fallback_reader(tables);
+    installer::BootProofDiagnostic diagnostic = {};
+    reader.diagnostic                         = &diagnostic;
+    expect(installer::verify_table_closure(reader, tables.root, &closure_workspace));
+    expect(closure_workspace.count == 2 && tables.reads == 1024);
+    expect(closure_workspace.report.high_leaf_count == 448);
+    expect(closure_workspace.report.first_table == (tables.storage[tables.root][256] & address_mask));
+    expect(closure_workspace.report.first_level == 3 && closure_workspace.report.first_index == 64);
+    expect(closure_workspace.report.first_entry == 0x1000000083ULL);
+    expect(!diagnostic.reason);
+    expect(tables.highest_read < high); // No high leaf target is read.
+    expect(installer::verify_direct_span(reader, tables.root, 0x200000, page));
+
+    installer::Mapping mapping = {};
+    expect(!installer::resolve_mapping(reader, tables.root, installer::direct_map_base + high, &mapping));
+    expect(!mapping.physical && !mapping.remaining);
+    expect(strcmp(diagnostic.reason, "entry-physical-width") == 0);
+    diagnostic = {};
+    expect(!installer::verify_direct_span(reader, tables.root, high, page));
+    expect(strcmp(diagnostic.reason, "entry-physical-width") == 0);
+
+    auto handoff          = valid_handoff();
+    handoff.root.physical = high;
+    Map map(
+        {
+            {2, high,                    handoff.root.pages  },
+            {2, handoff.system.physical, handoff.system.pages},
+            {2, 0x80000,                 1                   }
+    },
+        48);
+    installer::BootPackageProof proof = {};
+    diagnostic                        = {};
+    expect(installer::prove_boot_packages(handoff, map.view(), 0x80003, reader, tables.root, &proof) == -14);
+    expect(!proof.valid && !proof.root.start && !proof.system.start);
+    expect(strcmp(diagnostic.reason, "entry-physical-width") == 0);
+
+    reader.physical_bits_known = true;
+    expect_bad_closure(tables, reader); // Explicitly reported 36 bits stays strict.
+    reader.physical_bits = 40;
+    diagnostic           = {};
+    expect(installer::verify_table_closure(reader, tables.root, &closure_workspace));
+    expect(!closure_workspace.report.high_leaf_count && !closure_workspace.report.first_entry);
+    expect(installer::resolve_mapping(reader, tables.root, installer::direct_map_base + high, &mapping));
+    expect(mapping.physical == high && !diagnostic.reason);
+
+    // A tolerated leaf must not hide an unrelated table/package collision.
+    ClosurePackageReader guarded{
+        &tables, {{0x200000, 0x202000}, {0x400000, 0x402000}, XJ_INSTALLER_PROFILE_EXT4_PAK2, true}
+    };
+    tables.storage[tables.root][300] = 0x200000 | present;
+    reader                           = guarded.reader();
+    reader.physical_bits             = 36;
+    reader.physical_bits_known       = false;
+    expect_bad_closure(tables, reader);
+    expect(guarded.refused == 1);
+}
+
+static void test_fallback_leaf_and_table_guards()
+{
+    constexpr uint64_t high    = 1ULL << 36;
+    constexpr uint64_t address = installer::direct_map_base + high;
+    for (unsigned level : {1, 2, 3})
+    {
+        Tables tables;
+        tables.map(address, high, level, 0, true); // Preserve PAT at every leaf size.
+        auto reader = fallback_reader(tables);
+        expect(installer::verify_table_closure(reader, tables.root, &closure_workspace));
+        expect(closure_workspace.report.high_leaf_count == 1);
+        expect(closure_workspace.report.first_level == level);
+
+        reader.nx_enabled             = false;
+        tables.entry(address, level) |= nx;
+        expect_bad_closure(tables, reader);
+        tables.entry(address, level) &= ~nx;
+        reader.nx_enabled             = true;
+        if (level > 1)
+        {
+            tables.entry(address, level) |= 1ULL << 13;
+            expect_bad_closure(tables, reader);
+            tables.entry(address, level) &= ~(1ULL << 13);
+        }
+        if (level == 3)
+        {
+            reader.gigabyte_pages = false;
+            expect_bad_closure(tables, reader);
+        }
+    }
+    for (unsigned level : {2, 3, 4})
+    {
+        Tables tables;
+        tables.map(0x800000, 0x800000);
+        tables.entry(0x800000, level) |= high;
+        expect_bad_closure(tables, fallback_reader(tables));
+        expect(tables.highest_read < high); // Reject before reading a high child table.
+    }
+    Tables illegal_pml4;
+    illegal_pml4.storage[illegal_pml4.root][0] = high | present | huge;
+    expect_bad_closure(illegal_pml4, fallback_reader(illegal_pml4));
+    expect(illegal_pml4.reads == 1);
+
+    // The exception is specific to the missing-width 36-bit fallback.
+    Tables other_width;
+    other_width.map(address, 1ULL << 40, 3);
+    auto reader          = fallback_reader(other_width);
+    reader.physical_bits = 40;
+    expect_bad_closure(other_width, reader);
+}
+
 int main()
 {
     test_leaf_sizes_and_boundaries();
@@ -684,8 +891,12 @@ int main()
     test_bad_tables_and_addresses();
     test_hardware_profiles();
     test_package_proofs();
+    test_large_package_above_4g();
     test_table_closure_sharing_and_package_alias();
     test_table_closure_cycles_faults_and_profiles();
     test_table_closure_workspace_boundary();
+    test_failure_diagnostics();
+    test_fallback_firmware_leaves();
+    test_fallback_leaf_and_table_guards();
     printf("installer_boot_proof: %u checks passed; actual boot_memory/boot_proof, ASan/UBSan\n", checks);
 }

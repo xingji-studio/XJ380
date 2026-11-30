@@ -46,7 +46,7 @@ struct lock_queue
     size_t size = 0, next_index = 0;
 };
 struct page_directory_t { unsigned identity = 1; };
-struct UserInfo { char **envp = nullptr; size_t envc = 0; };
+struct UserInfo { char **envp = nullptr; size_t envc = 0; char name[64] = "Root"; };
 struct vfs_node {};
 using vfs_node_t = vfs_node *;
 enum TaskStatus { RUNNING, START, CREATE, DEATH, OUT, ZOMBIE, WAIT };
@@ -162,6 +162,18 @@ static char **copy_envp(char **source)
     (void)source;
     return static_cast<char **>(checked_calloc(1, sizeof(char *)));
 }
+static size_t envp_length(char **source)
+{
+    size_t count = 0;
+    while (source && source[count]) ++count;
+    return count;
+}
+static char **environment_for_user(const char *, size_t *count)
+{
+    runtime();
+    *count = current_user->envc;
+    return copy_envp(current_user->envp);
+}
 static char *checked_strdup(const char *source)
 { auto *out = static_cast<char *>(checked_malloc(strlen(source) + 1)); if (out) strcpy(out, source); return out; }
 static page_directory_t *get_kernel_pagedir() { return &initial_directory; }
@@ -198,9 +210,27 @@ static size_t add_task_preallocated(tcb_t task, lock_node *node)
 #define free checked_free
 #define strdup checked_strdup
 #include "queue.inc"
+static bool process_termination_requested(pcb_t) { return false; }
+static bool process_has_kernel_operations(pcb_t) { return false; }
 #include "registry.inc"
 static bool fail_tid_copy;
 static bool copy_to_user_pagedir(page_directory_t *, void *, const void *, size_t);
+static unsigned tid_wakes;
+static unsigned futex_exits;
+static void futex_thread_exit(tcb_t task)
+{
+    runtime();
+    assert(task && task->status == DEATH && active_task_reference != task);
+    ++futex_exits;
+}
+static int futex_wake_user(page_directory_t *directory, uint32_t *address, bool private_key,
+                           uint32_t count, uint32_t bitset)
+{
+    runtime();
+    assert(directory && *address == 0 && !private_key && count == 1 && bitset == ~0U);
+    ++tid_wakes;
+    return 0;
+}
 #include "production.inc"
 #undef malloc
 #undef calloc
@@ -304,6 +334,7 @@ static void test_threads_and_every_preparation_failure()
     active_task_reference = task;
     reap_quiesced_thread_tids();
     assert(child_tid == int(cloned) && task->clear_child_tid && !process_preparations);
+    assert(tid_wakes == 0 && futex_exits == 0);
     active_task_reference = nullptr;
     fail_allocation = allocation_index + 1;
     reap_quiesced_thread_tids();
@@ -320,6 +351,7 @@ static void test_threads_and_every_preparation_failure()
     initial.fd_cleanup_state = 0;
     reap_quiesced_thread_tids();
     assert(child_tid == 0 && !task->clear_child_tid && !task->tid_directory && !process_preparations);
+    assert(tid_wakes == 1 && futex_exits == 1);
     consume_ready();
     assert(live.size() == baseline);
     fail_tid_copy = true;

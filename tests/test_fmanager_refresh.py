@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,6 +27,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         with tempfile.TemporaryDirectory(prefix="xj380-fmanager-test-") as directory:
             tmp = Path(directory)
+            prepare_i18n(tmp)
             for name in ("x3api.h", "krlibc.h", "xguiapi.h", "libsys.h", "user/settings.h",
                          "xj380_i18n.h", "xposix/stdlib.h"):
                 path = tmp / name
@@ -33,6 +35,7 @@ class FmanagerRefreshTests(unittest.TestCase):
                 path.write_text("#pragma once\n")
             (tmp / "xposix/errno.h").write_text("#pragma once\n#include <cerrno>\n")
             (tmp / "xmount.h").write_text((ROOT / "user/xapi/include/xmount.h").read_text())
+            (tmp / "xshortcut.h").write_text((ROOT / "user/xapi/include/xshortcut.h").read_text())
             main = (ROOT / "user/fmanager/fmanager.cpp").read_text()
             selected = [
                 "UINT64 fm_double_click_timeout_ns()", "static void load_preferences()",
@@ -41,9 +44,13 @@ class FmanagerRefreshTests(unittest.TestCase):
                 "static void process_event(",
                 "static void fm_process_pending_events()", "static bool fm_copy_string(",
                 "static bool fm_append_string(", "static bool fm_join_path_checked(",
+                "static bool fm_make_selected_path(", "bool fm_selected_path(",
+                "static const char *fm_error_text(",
+                "static int fm_save_desktop_shortcut(", "static void fm_create_shortcut()",
+                "static void fm_open_shortcut_properties(",
                 "void fm_cancel_inline_rename()", "static bool fm_select_file_by_name(",
                 "static bool fm_start_inline_rename(", "static void fm_rename_selected()",
-                "static const char *fm_error_text(", "static void fm_new_folder()",
+                "static void fm_new_folder()",
                 "static bool fm_name_is_valid(", "void fm_finish_inline_rename()",
             ]
             (tmp / "fmanager_functions.inc").write_text("\n\n".join(function(main, name) for name in selected))
@@ -51,7 +58,7 @@ class FmanagerRefreshTests(unittest.TestCase):
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-Wno-write-strings", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                            "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
+                            "-include", str(tmp / "host_i18n.h"), "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/fmanager_refresh_harness.cpp"),
                             "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})

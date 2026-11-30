@@ -100,6 +100,21 @@ static void delete_window(XWM_INFO *, SHEET_INFO *, WINDOWLS *window)
     --window->w_task->window_count;
     ++deletions;
 }
+// Unprotected-task adapter; protected owners execute production code in test_kernel_operation_exit.py.
+static bool process_request_termination(pcb_t process, int code, bool)
+{
+    process->exit_code = code;
+    if (process->thread_queue)
+    {
+        spin_lock(&process->thread_queue->lock);
+        for (lock_node *node = process->thread_queue->head; node; node = node->next)
+            if (node->data) static_cast<tcb_t>(node->data)->status = DEATH;
+        spin_unlock(&process->thread_queue->lock);
+    }
+    process->status = DEATH;
+    return true;
+}
+static void task_request_termination(tcb_t task) { task->status = DEATH; }
 static void *forbidden_malloc(size_t) { assert(!"allocation during native termination"); return nullptr; }
 static void forbidden_free(void *) { assert(!"synchronous free during native termination"); }
 #define malloc forbidden_malloc

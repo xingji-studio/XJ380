@@ -52,6 +52,8 @@ def add_relative32_fixture(path, elf):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img")
+    parser.add_argument("--cpu", default="max")
+    parser.add_argument("--virtio-rng", action="store_true")
     parser.add_argument("--timeout", type=float, default=180)
     args = parser.parse_args()
     image = args.image.resolve(strict=True)
@@ -93,11 +95,13 @@ def main():
                    stderr=subprocess.DEVNULL, check=False)
 
     serial = work / "serial.log"
-    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4",
+    command = ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", "-cpu", args.cpu, "-m", "1024", "-smp", "4",
                "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
                "-serial", "file:" + str(serial), "-nic", "user,model=e1000",
                "-drive", f"if=none,id=system,format=raw,file={disk},cache=writeback",
                "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
+    if args.virtio_rng:
+        command += ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]
     (work / "command.json").write_text(json.dumps(command, indent=2) + "\n")
     with (work / "qemu.log").open("w") as output:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=output, text=True,
@@ -132,6 +136,8 @@ def main():
     expected_result = "EPF_QEMU PASS launches=8 pie=4 rela32=1 rela64=1 failed_exec=1 exec=1 env=1 bss=1\n"
     assert result_text == expected_result, result_text
     assert image.stat().st_mtime_ns == source_stat.st_mtime_ns and image.stat().st_size == source_stat.st_size
+    if args.virtio_rng and args.cpu.startswith("qemu64"):
+        assert "rng: secure source=virtio-rng" in content
     pie_bases = re.findall(r"EPF loaded epf-pie base=(0x[0-9a-f]+)", content)
     result = {"result": "PASS", "child_launches": 8, "pie_child_launches": 4,
               "relative32_and_relative64": True, "failed_exec_preserves_image": True,

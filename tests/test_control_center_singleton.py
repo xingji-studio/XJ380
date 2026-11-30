@@ -26,7 +26,7 @@ HARNESS = r"""
 struct page_directory_t {};
 enum { RUNNING, DEATH, OUT, ZOMBIE };
 enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT };
-struct ProcessLaunchOptions { ProcessCredentialSource credentials = XPCS_SESSION; };
+struct ProcessLaunchOptions { ProcessCredentialSource credentials = XPCS_SESSION; char *const *envp = nullptr; };
 struct Process
 {
     const char *exe_path;
@@ -47,7 +47,8 @@ static ProcessQueue *pcb_group_queue = &queue;
 static std::list<Process> processes;
 static page_directory_t directory;
 static Process parent = {"/apps/system/dock/dock.elf", RUNNING, 1, &directory};
-struct Task { pcb_t parent_group; };
+using tcb_t = struct Task *;
+struct Task { pcb_t parent_group; int ime_launch_role = 0; };
 static Task task = {&parent};
 static Task *get_current_task() { return &task; }
 static void spin_lock(std::mutex *lock) { lock->lock(); }
@@ -66,6 +67,7 @@ static std::mutex loader_mutex;
 static std::condition_variable loader_condition;
 static std::string last_argument;
 static ProcessCredentialSource last_source;
+static std::string last_environment;
 int xj380_launch_control_center_with_credentials(pcb_t, char **, ProcessCredentialSource);
 static bool permissions_launch_matches(pcb_t process, pcb_t caller, ProcessCredentialSource source)
 { return process->identity == (source == XPCS_VISITOR ? 96 : source == XPCS_INHERIT ? caller->identity : 124); }
@@ -86,6 +88,7 @@ static int create_user_process_with_options(char *path, pcb_t caller, char **arg
     std::lock_guard<std::mutex> guard(queue.lock);
     last_argument = argv != nullptr && argv[0] != nullptr ? argv[0] : "";
     last_source = options.credentials;
+    last_environment = options.envp && options.envp[0] ? options.envp[0] : "";
     int identity = options.credentials == XPCS_VISITOR ? 96 :
                    options.credentials == XPCS_INHERIT ? caller->identity : 124;
     processes.push_back({strdup(path), RUNNING, 100 + call, &directory, identity});
@@ -114,7 +117,7 @@ static int xapi_copy_string_from_user(char **out, const char *source, size_t)
     return 0;
 }
 static char *vfs_cwd_path_build(const char *path) { return strdup(path); }
-static int p_xapi_copy_argv_from_user(char **argv, char ***out)
+static int p_xapi_copy_argv_from_user(char **argv, char ***out, size_t = 128, size_t = 0)
 {
     *out = nullptr;
     if (argv == nullptr) return 0;
@@ -130,6 +133,12 @@ static void p_xapi_free_argv(char **argv)
     for (size_t i = 0; argv[i] != nullptr; ++i) free(argv[i]);
     free(argv);
 }
+static constexpr size_t ENVIRONMENT_COUNT_MAX = 256;
+static constexpr size_t ENVIRONMENT_FILE_MAX = 65536;
+struct EnvironmentTable { char **values = nullptr; };
+static int environment_set(EnvironmentTable *, const char *) { return 0; }
+static void environment_free(char **values) { p_xapi_free_argv(values); }
+
 """
 
 SCENARIOS = r"""
@@ -200,6 +209,19 @@ int main(int argc, char **argv)
         do_xapi_SpawnInherited(other, nullptr);
         assert(created == 3 && last_source == XPCS_INHERIT);
     }
+    else if (scenario == "explicit_environment")
+    {
+        char entry[] = "TOKEN=from-shell";
+        char *environment[] = {entry, nullptr};
+        int pid = (int)do_xapi_RunEnv(path, nullptr, environment);
+        assert(pid > 0 && last_environment == entry && last_source == XPCS_VISITOR);
+        assert(do_xapi_RunArgs(path, nullptr) == (uint64_t)pid);
+        assert(do_xapi_RunEnv(path, nullptr, environment) == (uint64_t)pid && created == 1);
+        assert(task.ime_launch_role == 0);
+        char other[] = "/apps/ordinary/demo.elf";
+        assert((int)do_xapi_RunEnv(other, nullptr, environment) > 0);
+        assert(last_environment == entry && last_source == XPCS_VISITOR && created == 2);
+    }
     else if (scenario == "identity_separation")
     {
         int kernel_pid = xj380_launch_control_center(&parent, nullptr);
@@ -235,7 +257,7 @@ class ControlCenterSingletonTests(unittest.TestCase):
         start = source.find("static uint32_t control_center_launch_in_progress")
         if start < 0:
             start = source.index("void do_xapi_Run(char *path)")
-        end = source.index("\nuint64_t do_xapi_MapMemory(", start)
+        end = source.index("\nuint64_t do_xapi_Environment(", start)
         harness = Path(temporary.name) / "control_center.cpp"
         harness.write_text(HARNESS + source[start:end] + SCENARIOS, encoding="utf-8")
         compiled = subprocess.run(
@@ -257,6 +279,7 @@ class ControlCenterSingletonTests(unittest.TestCase):
             "reaped",
             "other_apps",
             "identity_separation",
+            "explicit_environment",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(

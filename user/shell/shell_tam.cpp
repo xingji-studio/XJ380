@@ -4,6 +4,7 @@
 #include "../xapi/include/x3api.h"
 #include "convert.h"
 #include "st_proto.h"
+#include "terminal_screen.h"
 
 extern int  cur_x;
 extern int  cur_y;
@@ -111,18 +112,11 @@ void terminal_child_backspace()
     if (p_input_buffer <= 0) return;
 
     int previous = (int)ime_utf8_previous(app_input_buffer, p_input_buffer);
-    int width = (p_input_buffer - previous > 1 ? 2 : 1) * xtext_mono_cell().width;
     p_input_buffer = previous;
     app_input_buffer[p_input_buffer] = '\0';
 
     hide_terminal_cursor(false);
-    if (cur_x != 8) { cur_x -= width; }
-    else
-    {
-        cur_x  = TML_X - 17;
-        cur_y -= xtext_mono_cell().height;
-    }
-    xapi_DrawRect(handle, cur_x, cur_y, cur_x + width, cur_y + xtext_mono_cell().height - 1, BACKGROUND_COLOR, true);
+    terminal_erase_input_char();
     reset_terminal_cursor_blink();
     show_terminal_cursor(false);
     xapi_RefreshWindow(handle);
@@ -157,11 +151,6 @@ void terminal_child_flush_input_if_requested()
 
 void tam_flush_buffer()
 {
-    while (true)
-    {
-        if (!command_ck_lock) break;
-    }
-
     if (p_chbuffer > 0)
     {
         char_buffer[p_chbuffer] = '\0';
@@ -183,12 +172,11 @@ void tam_flush_buffer()
 
 #define TERM_LEFT_X      8
 #define TERM_TOP_Y       4
-#define TERM_RIGHT_X     (TML_X - 8)
-#define TERM_BOTTOM_Y    (TML_Y - 32)
 #define TERM_CELL_WIDTH  (xtext_mono_cell().width)
 #define TERM_CELL_HEIGHT (xtext_mono_cell().height)
-#define TERM_COLS        ((TERM_RIGHT_X - TERM_LEFT_X) / TERM_CELL_WIDTH)
-#define TERM_ROWS        ((TERM_BOTTOM_Y - TERM_TOP_Y) / TERM_CELL_HEIGHT)
+#define TERM_COLS        (terminal_screen.columns)
+#define TERM_ROWS        (terminal_screen.rows)
+#define TERM_RIGHT_X     (TERM_LEFT_X + TERM_COLS * TERM_CELL_WIDTH)
 #define TERM_SEQ_MAX     256
 #define TERM_PARAM_MAX   32
 
@@ -196,7 +184,12 @@ extern char app_input_buffer[1024];
 extern int  p_input_buffer;
 extern bool input_is_enter;
 
-static XCOLOR terminal_pixel_buffer[TML_X * TML_Y];
+int terminal_width = TML_X;
+int terminal_height = TML_Y;
+static TerminalScreen terminal_screen = {};
+static bool terminal_pending_wrap = false;
+static XCOLOR *terminal_pixels;
+static size_t terminal_pixel_capacity;
 
 static UINT32 ansi_color_table[16] = {
     0x000000ff, 0xaa0000ff, 0x00aa00ff, 0xaa5500ff,
@@ -232,6 +225,8 @@ static bool terminal_insert_mode = false;
 static int  terminal_parser_state = 0;
 static char terminal_sequence[TERM_SEQ_MAX];
 static int  terminal_sequence_len = 0;
+static char terminal_utf8[5];
+static int terminal_utf8_used, terminal_utf8_expected;
 
 static int clamp_int(int value, int min_value, int max_value)
 {
@@ -270,6 +265,7 @@ static void terminal_set_cursor(int row, int col)
     col = clamp_int(col, 0, TERM_COLS - 1);
     cur_x = TERM_LEFT_X + col * TERM_CELL_WIDTH;
     cur_y = TERM_TOP_Y + row * TERM_CELL_HEIGHT;
+    terminal_pending_wrap = false;
 }
 
 static UINT32 terminal_effective_fg()
@@ -310,14 +306,152 @@ static UINT32 terminal_palette_color(int index)
     return make_color(level[n / 36], level[(n / 6) % 6], level[n % 6]);
 }
 
-static void terminal_fill_rect(int x1, int y1, int x2, int y2, UINT32 color)
+static TerminalCell terminal_blank(UINT32 color = BACKGROUND_COLOR)
 {
-    x1 = clamp_int(x1, 0, TML_X - 1);
-    y1 = clamp_int(y1, 0, TML_Y - 1);
-    x2 = clamp_int(x2, 0, TML_X - 1);
-    y2 = clamp_int(y2, 0, TML_Y - 1);
+    TerminalCell cell = {};
+    cell.fg = TERMINAL_TEXT_COLOR;
+    cell.bg = color;
+    cell.width = 1;
+    return cell;
+}
+
+static void terminal_paint_rect(int x1, int y1, int x2, int y2, UINT32 color)
+{
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 >= terminal_width) x2 = terminal_width - 1;
+    if (y2 >= terminal_height) y2 = terminal_height - 1;
     if (x2 < x1 || y2 < y1) return;
     xapi_DrawRect(handle, x1, y1, x2, y2, color, true);
+}
+
+static void terminal_paint_cell(int row, int column)
+{
+    // Damage may begin in the second half of a wide character.
+    if (terminal_screen.at(row, column).width == 0 && column > 0) --column;
+    const TerminalCell &cell = terminal_screen.at(row, column);
+    int span = cell.width == 2 && column + 1 < TERM_COLS ? 2 : 1;
+    int x = TERM_LEFT_X + column * TERM_CELL_WIDTH;
+    int y = TERM_TOP_Y + row * TERM_CELL_HEIGHT;
+    int width = span * TERM_CELL_WIDTH;
+    terminal_paint_rect(x, y, x + width - 1, y + TERM_CELL_HEIGHT - 1, cell.bg);
+    XTextRect clip = {x, y, width, TERM_CELL_HEIGHT};
+    if (clip.x + clip.width > terminal_width) clip.width = terminal_width - clip.x;
+    if (clip.y + clip.height > terminal_height) clip.height = terminal_height - clip.y;
+    if (clip.width <= 0 || clip.height <= 0) return;
+    if (cell.flags & TERMINAL_ARROW)
+    {
+        for (int line = 0; line < clip.height; ++line)
+        {
+            int distance = line * 2 - TERM_CELL_HEIGHT + 1;
+            if (distance < 0) distance = -distance;
+            int pixels = TERM_CELL_WIDTH * (TERM_CELL_HEIGHT - distance) / TERM_CELL_HEIGHT;
+            if (pixels > 0) terminal_paint_rect(x, y + line, x + pixels - 1, y + line, cell.fg);
+        }
+    }
+    else if (cell.text[0])
+    {
+        XTextStyle style = xtext_style(XTEXT_FONT_MONO, 10, XTEXT_ANCHOR_BASELINE);
+        xapi_DrawTextEx(handle, x, y + xtext_mono_cell().baseline, cell.text, &style, cell.fg, &clip);
+    }
+    if (cell.flags & TERMINAL_UNDERLINE)
+        terminal_paint_rect(x, y + TERM_CELL_HEIGHT - 2, x + width - 1, y + TERM_CELL_HEIGHT - 2, cell.fg);
+    if (cell.flags & TERMINAL_STRIKE)
+        terminal_paint_rect(x, y + TERM_CELL_HEIGHT / 2, x + width - 1, y + TERM_CELL_HEIGHT / 2, cell.fg);
+}
+
+void terminal_redraw_cursor_cell()
+{
+    if (terminal_screen.cells) terminal_paint_cell(terminal_row(), terminal_col());
+}
+
+static void terminal_paint_rows(int first, int last)
+{
+    for (int row = first; row <= last; ++row)
+        for (int column = 0; column < TERM_COLS;)
+        {
+            terminal_paint_cell(row, column);
+            column += terminal_screen.at(row, column).width == 2 ? 2 : 1;
+        }
+}
+
+static void terminal_update_used(int row)
+{
+    int used = TERM_COLS;
+    while (used > 0)
+    {
+        const TerminalCell &cell = terminal_screen.at(row, used - 1);
+        if (cell.text[0] || cell.width == 0 || cell.bg != BACKGROUND_COLOR || cell.flags) break;
+        --used;
+    }
+    terminal_screen.lines[row].used = used;
+}
+
+static void terminal_clear_cells(int row, int first, int last, UINT32 color)
+{
+    if (terminal_screen.at(row, first).width == 0 && first > 0) --first;
+    if (terminal_screen.at(row, last).width == 2 && last + 1 < TERM_COLS) ++last;
+    for (int column = first; column <= last; ++column)
+        terminal_screen.at(row, column) = terminal_blank(color);
+    if (last == TERM_COLS - 1) terminal_screen.lines[row].wrapped = false;
+    terminal_update_used(row);
+    for (int column = first; column <= last; ++column) terminal_paint_cell(row, column);
+}
+
+static void terminal_fill_rect(int x1, int y1, int x2, int y2, UINT32 color)
+{
+    if (x2 < x1 || y2 < y1 || x2 < TERM_LEFT_X || y2 < TERM_TOP_Y) return;
+    int first = clamp_int((x1 - TERM_LEFT_X) / TERM_CELL_WIDTH, 0, TERM_COLS - 1);
+    int last = clamp_int((x2 - TERM_LEFT_X) / TERM_CELL_WIDTH, first, TERM_COLS - 1);
+    int top = clamp_int((y1 - TERM_TOP_Y) / TERM_CELL_HEIGHT, 0, TERM_ROWS - 1);
+    int bottom = clamp_int((y2 - TERM_TOP_Y) / TERM_CELL_HEIGHT, top, TERM_ROWS - 1);
+    for (int row = top; row <= bottom; ++row) terminal_clear_cells(row, first, last, color);
+}
+
+bool terminal_resize(int width, int height)
+{
+    if (width < 1 || height < 1) return false;
+    if (terminal_screen.cells && width == terminal_width && height == terminal_height) return true;
+    hide_terminal_cursor(false);
+    int columns = (width - 2 * TERM_LEFT_X) / TERM_CELL_WIDTH;
+    int rows = (height - TERM_TOP_Y - 4) / TERM_CELL_HEIGHT;
+    if (columns < 1) columns = 1;
+    if (rows < 1) rows = 1;
+    int row = terminal_screen.cells ? terminal_row() : 0;
+    int column = terminal_screen.cells ? terminal_col() : 0;
+    if (!terminal_screen.resize(columns, rows, row, column, terminal_pending_wrap, terminal_blank())) return false;
+    terminal_width = width;
+    terminal_height = height;
+    size_t pixels = (size_t)width * height;
+    if (pixels > terminal_pixel_capacity && pixels <= (size_t)-1 / sizeof(XCOLOR))
+    {
+        // Pixel copies accelerate scrolling; the retained cells remain the
+        // source of truth and can repaint if this optional allocation fails.
+        free(terminal_pixels);
+        terminal_pixels = (XCOLOR *)malloc(pixels * sizeof(XCOLOR));
+        terminal_pixel_capacity = terminal_pixels ? pixels : 0;
+    }
+    bool pending_wrap = terminal_pending_wrap;
+    terminal_set_cursor(row, column);
+    terminal_pending_wrap = pending_wrap;
+    terminal_saved_x = TERM_LEFT_X + clamp_int((terminal_saved_x - TERM_LEFT_X) / TERM_CELL_WIDTH, 0,
+                                               TERM_COLS - 1) * TERM_CELL_WIDTH;
+    terminal_saved_y = TERM_TOP_Y + clamp_int((terminal_saved_y - TERM_TOP_Y) / TERM_CELL_HEIGHT, 0,
+                                               TERM_ROWS - 1) * TERM_CELL_HEIGHT;
+    terminal_scroll_top = 0;
+    terminal_scroll_bottom = TERM_ROWS - 1;
+    terminal_paint_rect(0, 0, width - 1, height - 1, BACKGROUND_COLOR);
+    terminal_paint_rows(0, TERM_ROWS - 1);
+    reset_terminal_cursor_blink();
+    show_terminal_cursor(true);
+    return true;
+}
+
+void terminal_clear_screen()
+{
+    for (int row = 0; row < TERM_ROWS; ++row) terminal_screen.clear_row(row, terminal_blank());
+    terminal_paint_rect(0, 0, terminal_width - 1, terminal_height - 1, BACKGROUND_COLOR);
+    terminal_set_cursor(0, 0);
 }
 
 static void terminal_save_cursor()
@@ -339,15 +473,17 @@ static void terminal_scroll_region_up(int top, int bottom, int lines)
     bottom = clamp_int(bottom, top, TERM_ROWS - 1);
     lines = clamp_int(lines, 1, bottom - top + 1);
 
+    terminal_screen.scroll_up(top, bottom, lines, terminal_blank(terminal_effective_bg()));
+    int moved = (bottom - top + 1 - lines) * TERM_CELL_HEIGHT;
     int y = TERM_TOP_Y + top * TERM_CELL_HEIGHT;
-    int h = (bottom - top + 1) * TERM_CELL_HEIGHT;
-    int move_h = h - lines * TERM_CELL_HEIGHT;
-    if (move_h > 0)
+    if (terminal_pixels && moved > 0)
     {
-        xapi_ReadBuffer(handle, 0, y + lines * TERM_CELL_HEIGHT, TML_X, move_h, terminal_pixel_buffer);
-        xapi_WriteBuffer(handle, 0, y, TML_X, move_h, terminal_pixel_buffer);
+        xapi_ReadBuffer(handle, 0, y + lines * TERM_CELL_HEIGHT, terminal_width, moved, terminal_pixels);
+        xapi_WriteBuffer(handle, 0, y, terminal_width, moved, terminal_pixels);
+        terminal_paint_rect(0, y + moved, terminal_width - 1,
+                            TERM_TOP_Y + (bottom + 1) * TERM_CELL_HEIGHT - 1, terminal_effective_bg());
     }
-    terminal_fill_rect(0, y + move_h, TML_X - 1, y + h - 1, terminal_effective_bg());
+    else terminal_paint_rows(top, bottom);
 }
 
 static void terminal_scroll_region_down(int top, int bottom, int lines)
@@ -356,15 +492,16 @@ static void terminal_scroll_region_down(int top, int bottom, int lines)
     bottom = clamp_int(bottom, top, TERM_ROWS - 1);
     lines = clamp_int(lines, 1, bottom - top + 1);
 
+    terminal_screen.scroll_down(top, bottom, lines, terminal_blank(terminal_effective_bg()));
+    int moved = (bottom - top + 1 - lines) * TERM_CELL_HEIGHT;
     int y = TERM_TOP_Y + top * TERM_CELL_HEIGHT;
-    int h = (bottom - top + 1) * TERM_CELL_HEIGHT;
-    int move_h = h - lines * TERM_CELL_HEIGHT;
-    if (move_h > 0)
+    if (terminal_pixels && moved > 0)
     {
-        xapi_ReadBuffer(handle, 0, y, TML_X, move_h, terminal_pixel_buffer);
-        xapi_WriteBuffer(handle, 0, y + lines * TERM_CELL_HEIGHT, TML_X, move_h, terminal_pixel_buffer);
+        xapi_ReadBuffer(handle, 0, y, terminal_width, moved, terminal_pixels);
+        xapi_WriteBuffer(handle, 0, y + lines * TERM_CELL_HEIGHT, terminal_width, moved, terminal_pixels);
+        terminal_paint_rect(0, y, terminal_width - 1, y + lines * TERM_CELL_HEIGHT - 1, terminal_effective_bg());
     }
-    terminal_fill_rect(0, y, TML_X - 1, y + lines * TERM_CELL_HEIGHT - 1, terminal_effective_bg());
+    else terminal_paint_rows(top, bottom);
 }
 
 static void terminal_index(bool carriage_return)
@@ -374,6 +511,12 @@ static void terminal_index(bool carriage_return)
     if (row == terminal_scroll_bottom) { terminal_scroll_region_up(terminal_scroll_top, terminal_scroll_bottom, 1); }
     else { row++; }
     terminal_set_cursor(row, col);
+}
+
+void terminal_newline()
+{
+    terminal_screen.lines[terminal_row()].wrapped = false;
+    terminal_index(true);
 }
 
 static void terminal_reverse_index()
@@ -412,76 +555,146 @@ static void terminal_erase_display(int mode)
     }
     else
     {
-        terminal_fill_rect(0, 0, TML_X - 1, TML_Y - 1, terminal_effective_bg());
+        terminal_fill_rect(0, 0, terminal_width - 1, terminal_height - 1, terminal_effective_bg());
         if (mode == 3) terminal_set_cursor(0, 0);
     }
 }
 
 static void terminal_delete_chars(int count)
 {
-    count = clamp_int(count, 1, TERM_COLS);
-    int amount = count * TERM_CELL_WIDTH;
-    int row_y = TERM_TOP_Y + terminal_row() * TERM_CELL_HEIGHT;
-    int copy_w = TERM_RIGHT_X - cur_x - amount;
-    if (copy_w > 0)
-    {
-        xapi_ReadBuffer(handle, cur_x + amount, row_y, copy_w, TERM_CELL_HEIGHT, terminal_pixel_buffer);
-        xapi_WriteBuffer(handle, cur_x, row_y, copy_w, TERM_CELL_HEIGHT, terminal_pixel_buffer);
-    }
-    terminal_fill_rect(TERM_RIGHT_X - amount, row_y, TERM_RIGHT_X - 1, row_y + TERM_CELL_HEIGHT - 1,
-                       terminal_effective_bg());
+    int row = terminal_row(), column = terminal_col();
+    if (terminal_screen.at(row, column).width == 0 && column > 0) --column;
+    count = clamp_int(count, 1, TERM_COLS - column);
+    int end = column + count;
+    if (end < TERM_COLS && terminal_screen.at(row, end).width == 0) ++end;
+    if (end < TERM_COLS)
+        memmove(&terminal_screen.at(row, column), &terminal_screen.at(row, end),
+                (size_t)(TERM_COLS - end) * sizeof(TerminalCell));
+    for (int col = TERM_COLS - (end - column); col < TERM_COLS; ++col)
+        terminal_screen.at(row, col) = terminal_blank(terminal_effective_bg());
+    terminal_update_used(row);
+    terminal_screen.lines[row].wrapped = false;
+    terminal_pending_wrap = false;
+    terminal_paint_rows(row, row);
 }
 
 static void terminal_insert_chars(int count)
 {
-    count = clamp_int(count, 1, TERM_COLS);
-    int amount = count * TERM_CELL_WIDTH;
-    int row_y = TERM_TOP_Y + terminal_row() * TERM_CELL_HEIGHT;
-    int copy_w = TERM_RIGHT_X - cur_x - amount;
-    if (copy_w > 0)
-    {
-        xapi_ReadBuffer(handle, cur_x, row_y, copy_w, TERM_CELL_HEIGHT, terminal_pixel_buffer);
-        xapi_WriteBuffer(handle, cur_x + amount, row_y, copy_w, TERM_CELL_HEIGHT, terminal_pixel_buffer);
-    }
-    terminal_fill_rect(cur_x, row_y, cur_x + amount - 1, row_y + TERM_CELL_HEIGHT - 1, terminal_effective_bg());
+    int row = terminal_row(), column = terminal_col();
+    if (terminal_screen.at(row, column).width == 0 && column > 0) --column;
+    count = clamp_int(count, 1, TERM_COLS - column);
+    int copied = TERM_COLS - column - count;
+    if (copied > 0)
+        memmove(&terminal_screen.at(row, column + count), &terminal_screen.at(row, column),
+                (size_t)copied * sizeof(TerminalCell));
+    for (int col = column; col < column + count; ++col)
+        terminal_screen.at(row, col) = terminal_blank(terminal_effective_bg());
+    if (terminal_screen.at(row, TERM_COLS - 1).width == 2)
+        terminal_screen.at(row, TERM_COLS - 1) = terminal_blank(terminal_effective_bg());
+    terminal_update_used(row);
+    terminal_screen.lines[row].wrapped = false;
+    terminal_pending_wrap = false;
+    terminal_paint_rows(row, row);
 }
 
 static void terminal_draw_char(const char *text, int len, int width_cells)
 {
-    int old_col = terminal_col();
-    if (terminal_col() + width_cells > TERM_COLS)
+    int span = width_cells > TERM_COLS ? TERM_COLS : width_cells;
+    if (terminal_pending_wrap || terminal_col() + span > TERM_COLS)
     {
-        if (terminal_wrap_mode) terminal_index(true);
-        else terminal_set_cursor(terminal_row(), TERM_COLS - width_cells);
-        old_col = terminal_col();
+        if (terminal_wrap_mode)
+        {
+            terminal_screen.lines[terminal_row()].wrapped = true;
+            terminal_index(true);
+        }
+        else terminal_set_cursor(terminal_row(), TERM_COLS - span);
     }
-
-    if (terminal_insert_mode) terminal_insert_chars(width_cells);
-
-    int cell_w = width_cells * TERM_CELL_WIDTH;
-    int row_y = TERM_TOP_Y + terminal_row() * TERM_CELL_HEIGHT;
-    terminal_fill_rect(cur_x, row_y, cur_x + cell_w - 1, row_y + TERM_CELL_HEIGHT - 1, terminal_effective_bg());
-
-    char temp[5] = {0};
-    for (int i = 0; i < len && i < 4; i++) temp[i] = text[i];
-    xtext_draw_mono_line(handle, cur_x, cur_y, temp, terminal_effective_fg());
-
-    if (terminal_style.underline)
-        terminal_fill_rect(cur_x, row_y + TERM_CELL_HEIGHT - 2, cur_x + cell_w - 1, row_y + TERM_CELL_HEIGHT - 2,
-                           terminal_effective_fg());
-    if (terminal_style.strike)
-        terminal_fill_rect(cur_x, row_y + TERM_CELL_HEIGHT / 2, cur_x + cell_w - 1, row_y + TERM_CELL_HEIGHT / 2,
-                           terminal_effective_fg());
-
-    if (old_col + width_cells >= TERM_COLS)
+    if (terminal_insert_mode) terminal_insert_chars(span);
+    int row = terminal_row(), column = terminal_col();
+    terminal_clear_cells(row, column, column + span - 1, terminal_effective_bg());
+    TerminalCell cell = terminal_blank(terminal_effective_bg());
+    cell.fg = terminal_effective_fg();
+    cell.width = width_cells;
+    cell.flags = (terminal_style.underline ? TERMINAL_UNDERLINE : 0) |
+                 (terminal_style.strike ? TERMINAL_STRIKE : 0);
+    for (int i = 0; i < len && i < 4; ++i) cell.text[i] = text[i];
+    terminal_screen.at(row, column) = cell;
+    if (span == 2)
     {
-        if (terminal_wrap_mode) terminal_index(true);
-        else terminal_set_cursor(terminal_row(), TERM_COLS - 1);
+        cell.width = 0;
+        cell.text[0] = 0;
+        terminal_screen.at(row, column + 1) = cell;
     }
-    else
+    if (terminal_screen.lines[row].used < column + span) terminal_screen.lines[row].used = column + span;
+    terminal_paint_cell(row, column);
+    if (column + span >= TERM_COLS)
     {
-        terminal_set_cursor(terminal_row(), old_col + width_cells);
+        terminal_set_cursor(row, TERM_COLS - 1);
+        // Delay wrapping until the next printable character. A following LF
+        // must advance only once, and a final-column glyph must remain editable.
+        terminal_pending_wrap = terminal_wrap_mode;
     }
+    else terminal_set_cursor(row, column + span);
+}
+
+void terminal_erase_input_char()
+{
+    int row = terminal_row(), column = terminal_col();
+    if (!terminal_pending_wrap)
+    {
+        if (column > 0) --column;
+        else
+        {
+            if (row == 0 || !terminal_screen.lines[row - 1].wrapped) return;
+            --row;
+            column = terminal_screen.lines[row].used - 1;
+            if (column < 0) return;
+        }
+    }
+    if (terminal_screen.at(row, column).width == 0 && column > 0) --column;
+    int span = terminal_screen.at(row, column).width == 2 && column + 1 < TERM_COLS ? 2 : 1;
+    terminal_clear_cells(row, column, column + span - 1, terminal_effective_bg());
+    terminal_set_cursor(row, column);
+    // A wide character may have wrapped with an unused cell on the old row.
+    if (column == 0 && row > 0 && terminal_screen.lines[row - 1].wrapped)
+    {
+        int used = terminal_screen.lines[row - 1].used;
+        terminal_set_cursor(row - 1, used < TERM_COLS ? used : TERM_COLS - 1);
+        terminal_pending_wrap = used == TERM_COLS;
+        terminal_screen.lines[row - 1].wrapped = false;
+    }
+}
+
+static void terminal_draw_arrow(UINT32 color, UINT32 background)
+{
+    terminal_style.fg = color;
+    terminal_style.bg = background;
+    terminal_draw_char(" ", 1, 1);
+    int row = terminal_row();
+    int column = terminal_pending_wrap ? TERM_COLS - 1 : terminal_col() - 1;
+    terminal_screen.at(row, column).flags = TERMINAL_ARROW;
+    terminal_paint_cell(row, column);
+}
+
+void terminal_draw_prompt(const char *path, const char *user)
+{
+    TerminalStyle saved = terminal_style;
+    terminal_reset_style();
+    terminal_style.bg = 0x00a2e8ff;
+    terminal_style.fg = 0xffffffff;
+    ptt_console_sp((char *)" ");
+    ptt_console_sp((char *)path);
+    ptt_console_sp((char *)" ");
+    terminal_draw_arrow(0x00a2e8ff, 0xfff200ff);
+    terminal_style.fg = TERMINAL_TEXT_COLOR;
+    terminal_style.bg = 0xfff200ff;
+    ptt_console_sp((char *)" ");
+    ptt_console_sp((char *)user);
+    ptt_console_sp((char *)" ");
+    terminal_draw_arrow(0xfff200ff, BACKGROUND_COLOR);
+    terminal_reset_style();
+    ptt_console_sp((char *)" ");
+    terminal_style = saved;
 }
 
 static void terminal_send_response(const char *response)
@@ -593,6 +806,7 @@ static void terminal_reset()
     terminal_wrap_mode = true;
     terminal_origin_mode = false;
     terminal_insert_mode = false;
+    terminal_utf8_used = terminal_utf8_expected = 0;
     set_terminal_cursor_enabled(true, false);
     clear_screen();
     terminal_set_cursor(0, 0);
@@ -610,7 +824,11 @@ static void terminal_set_mode(bool private_q, int *params, int count, bool enabl
                 terminal_origin_mode = enabled;
                 terminal_set_cursor(enabled ? terminal_scroll_top : 0, 0);
             }
-            else if (p == 7) terminal_wrap_mode = enabled;
+            else if (p == 7)
+            {
+                terminal_wrap_mode = enabled;
+                terminal_pending_wrap = false;
+            }
             else if (p == 25) set_terminal_cursor_enabled(enabled, false);
             else if (p == 1048)
             {
@@ -790,7 +1008,7 @@ static void process_control(unsigned char ch)
     }
     if (ch == '\n' || ch == '\v' || ch == '\f')
     {
-        terminal_index(true);
+        terminal_newline();
         return;
     }
     if (ch == '\r')
@@ -878,19 +1096,49 @@ void ptt_console_sp(char *str)
     char *p = str;
     while (*p != '\0')
     {
+        if (terminal_utf8_used)
+        {
+            if (((unsigned char)*p & 0xc0) != 0x80)
+            {
+                terminal_utf8_used = terminal_utf8_expected = 0;
+                terminal_draw_char("?", 1, 1);
+                continue;
+            }
+            terminal_utf8[terminal_utf8_used++] = *p++;
+            if (terminal_utf8_used == terminal_utf8_expected)
+            {
+                terminal_utf8[terminal_utf8_used] = 0;
+                if (ime_utf8_scalar_bytes(terminal_utf8, terminal_utf8_used))
+                {
+                    int advance = xtext_metrics(XTEXT_FONT_MONO, 10, terminal_utf8).advance_x;
+                    int width = clamp_int((advance + TERM_CELL_WIDTH - 1) / TERM_CELL_WIDTH, 1, 2);
+                    terminal_draw_char(terminal_utf8, terminal_utf8_used, width);
+                }
+                else terminal_draw_char("?", 1, 1);
+                terminal_utf8_used = terminal_utf8_expected = 0;
+            }
+            continue;
+        }
         if (terminal_parser_state != 0 || *p == '\x1b' || (unsigned char)*p < 0x20 || (unsigned char)*p == 0x7f)
         {
             terminal_process_byte((unsigned char)*p++);
             continue;
         }
 
-        int char_len = utf8_char_len((unsigned char)*p);
-        int copied = 0;
-        for (; copied < char_len && p[copied] != '\0'; copied++) {}
-        terminal_draw_char(p, copied, char_len == 1 ? 1 : 2);
-        p += copied;
+        if ((unsigned char)*p < 0x80) terminal_draw_char(p++, 1, 1);
+        else
+        {
+            terminal_utf8_expected = utf8_char_len((unsigned char)*p);
+            if (terminal_utf8_expected == 1) { terminal_draw_char("?", 1, 1); ++p; }
+            else
+            {
+                terminal_utf8[0] = *p++;
+                terminal_utf8_used = 1;
+            }
+        }
     }
 }
+
 void tam_main_loop()
 {
     terminal_scroll_top = 0;
@@ -899,6 +1147,7 @@ void tam_main_loop()
     show_terminal_cursor(true);
     while (true)
     {
+        shell_process_messages();
         // 获取输入
         xapi_Sleep(16);
         __asm__ volatile("pause\n\t");
@@ -920,16 +1169,6 @@ void tam_main_loop()
         }
 
         // 检查输入缓冲区
-        if (check_read_xttp_buffer() && input_is_enter)
-        {
-            newline();
-            input_is_enter = false;
-            strcat(app_input_buffer, "\0");
-            write_xttp_buffer(app_input_buffer);
-            app_input_buffer[0] = '\0';
-            p_input_buffer      = 0;
-            reset_terminal_cursor_blink();
-            show_terminal_cursor(true);
-        }
+        terminal_child_flush_input_if_requested();
     }
 }

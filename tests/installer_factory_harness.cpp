@@ -4,12 +4,17 @@
 #include "factory_esp_platform.inc"
 #undef main
 #include <installer/factory.h>
+#include <installer/partition_install.h>
 #include <installer/ext4_import.h>
 #include <installer/ext4_verify.h>
 #include <installer/esp_verify.h>
 #include <fs/ext4/ext4.h>
 #include "../OpenXJ380/driver/fs/ext4/format.h"
 #include "../OpenXJ380/driver/fs/ext4/write.h"
+#include <memory>
+
+static int boot_entry_failure;
+
 
 static unsigned failed_allocation;
 static void *factory_malloc(size_t bytes)
@@ -39,6 +44,12 @@ static FormatContext *format_contexts;
 #undef calloc
 #undef free
 
+int installer_register_boot_entry(const xjinstaller::PartitionInstall *selected)
+{
+    assert(selected && selected->esp_number && selected->root_number);
+    return boot_entry_failure;
+}
+
 static constexpr uint64_t FactoryBytes = 128 * MiB;
 static vfs_node source_node;
 static std::vector<uint8_t> input;
@@ -49,6 +60,9 @@ static char cut_kind;
 static std::string activation_failure;
 static bool persisted, activation_written, factory_stopped, reuse_guard;
 static unsigned factory_stop_requests;
+static std::vector<uint8_t> source_data;
+static unsigned source_reads, source_failure, source_corruption, source_stop_requests;
+static bool source_stopped;
 static uint64_t activation_offset, prior_binding_offset;
 static uint8_t pending_activation[512];
 
@@ -58,7 +72,24 @@ static void observe_factory_io(vfs_node_t selected)
     assert(contexts && contexts->published && contexts->target == &node && contexts->source == &source_node);
     assert(live.count(contexts) && contexts->pinned && node.refcount >= 2 && source_node.refcount == 2);
     assert(live.count(contexts->gpt) && live.count(contexts->readback) && live.count(contexts->format));
-    assert(!factory_stopped);
+    assert(!factory_stopped && !source_stopped);
+}
+
+static int factory_source_read(void *opaque, uint64_t offset, void *output, size_t bytes)
+{
+    assert(opaque == &source_data && offset <= source_data.size() && bytes <= source_data.size() - offset);
+    assert(!spin_depth && !host_lock_depth && scheduler_enabled && interrupts_enabled);
+    assert(!factory_stopped && !source_stopped && bytes <= 131072);
+    assert(contexts && contexts->published && contexts->pinned && live.count(contexts));
+    ++source_reads;
+    if (source_reads == source_failure)
+    {
+        source_stopped = true; source_stop_requests = requests();
+        return -EIO;
+    }
+    std::memcpy(output, source_data.data() + offset, bytes);
+    if (source_reads == source_corruption && bytes) static_cast<uint8_t *>(output)[0] ^= 1;
+    return 0;
 }
 static void factory_stop()
 {
@@ -134,7 +165,7 @@ static void factory_setup(uint64_t logical_bytes = FactoryBytes)
     assert(block_access_publish_device(0,node.generation)==0);
     assert(block_access_publish_device(1,source_node.generation)==0);
     physical_device.size=logical_bytes;
-    storage.resize(FactoryBytes,0x5a);
+    storage.resize(logical_bytes < 512 * MiB ? logical_bytes : FactoryBytes,0x5a);
     for (unsigned i=0;i<16;++i)
     {
         factory_options.identities.disk[i]=uint8_t(0x10+i);
@@ -174,7 +205,7 @@ static void factory_save(const std::string &work,const std::string &tag)
 {
     assert(contexts || factory_status.complete);
     xjinstaller::DiskLayoutOptions options;
-    options.disk_bytes=FactoryBytes;options.esp_bytes=factory_options.esp_bytes;options.identities=factory_options.identities;
+    options.disk_bytes=node.size;options.filesystem=factory_options.filesystem;options.esp_bytes=factory_options.esp_bytes;options.identities=factory_options.identities;
     xjinstaller::DiskLayout layout;
     assert(xjinstaller::disk_layout_plan(options,layout)==0);
     auto export_file=[&](const std::string &suffix,uint64_t offset,uint64_t count)
@@ -199,11 +230,134 @@ int main(int argc,char **argv)
 {
     assert(argc>=4);std::string scenario=argv[1],work=argv[2];
     std::ifstream package(argv[3],std::ios::binary);input.assign(std::istreambuf_iterator<char>(package),{});assert(!input.empty());
-    factory_setup(scenario=="huge_esp" ? 131ULL*1024*MiB : FactoryBytes);
-    if (scenario=="success")
+    factory_setup(scenario=="huge_esp" ? 131ULL*1024*MiB :
+                  scenario.rfind("fat32", 0) == 0 ? 160 * MiB :
+                  scenario.rfind("partition-", 0) == 0 ? 256 * MiB : FactoryBytes);
+    if (scenario.rfind("fat32", 0) == 0)
+    {
+        factory_options.filesystem = 1;
+        std::ifstream fat_package(work + "/fat32.pak", std::ios::binary);
+        input.assign(std::istreambuf_iterator<char>(fat_package), {});
+    }
+    unsigned source_preflight_reads = 0;
+    if (scenario.rfind("fat32-stream-", 0) == 0)
+    {
+        source_data = input;
+        std::ifstream metadata(work + "/fat32-indexed.pak", std::ios::binary);
+        input.assign(std::istreambuf_iterator<char>(metadata), {});
+        factory_options.source_reader = {factory_source_read, &source_data, source_data.size()};
+        xjpak2::HeaderInfo header; xjpak2::Limits limits; xjpak2::Plan plan;
+        assert(!xjpak2::inspect_header(input.data(), input.size(), limits, header));
+        std::vector<xjpak2::Record> records(header.record_count);
+        assert(!xjpak2::validate_indexed(input.data(), input.size(), limits,
+                                       {records.data(), records.size()}, plan, factory_options.source_reader));
+        for (const auto &record : records)
+            if (record.payload_external)
+                source_preflight_reads += unsigned((record.payload.size + 131071) / 131072);
+        if (scenario == "fat32-stream-preflight-error") source_failure = 1;
+        if (scenario == "fat32-stream-preflight-corrupt") source_corruption = 1;
+        if (scenario == "fat32-stream-copy-error") source_failure = source_preflight_reads + 1;
+        if (scenario == "fat32-stream-copy-corrupt") source_corruption = source_preflight_reads + 1;
+        assert(!source_reads);
+    }
+    if (scenario == "partition-fresh" || scenario == "partition-reuse" || scenario == "partition-stale" ||
+        scenario == "partition-boot-entry-failure")
+    {
+        // The fixture initializes metadata without issuing installer callbacks.
+        // The coordinator itself still runs all native children and readback.
+        auto selected = std::make_unique<xjinstaller::PartitionInstall>();
+        using namespace xjinstaller::partition;
+        assert(!initialize(node.size, factory_options.identities.disk, selected->before));
+        unsigned root = 0, foreign = 0;
+        uint8_t foreign_guid[16] = {0x91, 0x82};
+        assert(!create(selected->before, 2048, 192 * 2048, factory_options.identities.root,
+                       Filesystem::Ext4, false, root));
+        assert(!create(selected->before, 200 * 2048, 40 * 2048, foreign_guid,
+                       Filesystem::Ntfs, false, foreign));
+        selected->after = selected->before;
+        selected->root_number = root; selected->esp_node = &node;
+        assert(!split_for_install(selected->after, root, factory_options.identities.esp, selected->esp_number));
+        std::memcpy(storage.data(), selected->before.mbr, 512);
+        std::memcpy(storage.data() + 512, selected->before.primary, 512);
+        std::memcpy(storage.data() + 1024, selected->before.entries, 16384);
+        std::memcpy(storage.data() + node.size - 512, selected->before.backup, 512);
+        std::memcpy(storage.data() + selected->before.backup_lba * 512, selected->before.entries, 16384);
+        factory_options.partition = selected.get();
+        if (scenario == "partition-stale")
+        {
+            selected->before.mbr[10] ^= 1;
+            assert(factory_build() == -ESTALE && !writes && !activation_written);
+        }
+        else
+        {
+            if (scenario == "partition-boot-entry-failure") boot_entry_failure = -ENOSPC;
+            int result = factory_build();
+            if (boot_entry_failure)
+            {
+                assert(result == -ENOSPC && factory_status.activation_durable &&
+                       factory_status.boot_registration_error == -ENOSPC && factory_status.quarantined);
+            }
+            else
+            {
+                assert(!result && factory_status.complete && factory_status.activation_durable);
+                factory_clean();
+                if (scenario == "partition-reuse")
+                {
+                    selected->before = selected->after;
+                    selected->esp_before = selected->before;
+                    selected->reuse_esp = true;
+                    factory_options.filesystem_uuid[0] ^= 0x31;
+                    reads = writes = flushes = 0;
+                    activation_written = false;
+                    assert(!factory_build() && factory_status.complete && factory_status.activation_durable);
+                    factory_clean();
+                }
+                auto save_range = [&](const std::string &suffix, uint64_t offset, size_t bytes)
+                {
+                    save(work, (scenario + suffix).c_str(), storage.data() + offset, bytes);
+                };
+                Entry root_entry{}, esp_entry{};
+                assert(!entry(selected->after, selected->root_number, root_entry));
+                assert(!entry(selected->after, selected->esp_number, esp_entry));
+                save_range("-root.img", root_entry.first * 512, (root_entry.last - root_entry.first + 1) * 512);
+                save_range("-esp.img", esp_entry.first * 512, (esp_entry.last - esp_entry.first + 1) * 512);
+                save_range("-binding.bin", activation_offset, 96);
+            }
+        }
+        assert(std::all_of(storage.begin() + 200 * ::MiB, storage.begin() + 240 * ::MiB,
+                           [](uint8_t value) { return value == 0x5a; }));
+        assert(!std::memcmp(storage.data() + 1024 + (foreign - 1) * 128,
+                            selected->after.entries + (foreign - 1) * 128, 128));
+        if (factory_status.quarantined) selected.release();
+    }
+    else     if (scenario=="success" || scenario=="fat32-success" || scenario=="fat32-stream-success")
     {
         assert(factory_build()==0 && factory_status.complete && factory_status.activation_durable);
-        factory_clean();factory_save(work,"success");
+        factory_clean();factory_save(work,scenario);
+    }
+    else if (scenario.rfind("fat32-stream-", 0) == 0)
+    {
+        int result = factory_build();
+        assert(result == (source_failure ? -EIO : -EUCLEAN));
+        assert(factory_status.quarantined && !factory_status.activation_attempted && !activation_written);
+        if (scenario.find("preflight") != std::string::npos)
+        {
+            assert(!requests() && !factory_status.io_started);
+            assert(std::all_of(storage.begin(),storage.end(),[](uint8_t c) { return c == 0x5a; }));
+        }
+        else assert(requests() && factory_status.io_started && source_reads == source_preflight_reads + 1);
+        if (source_stopped) assert(requests() == source_stop_requests);
+    }
+    else if (scenario == "fat32-refuse")
+    {
+        for (const char *name : {"fat32-collision.pak", "fat32-invalid.pak"})
+        {
+            std::ifstream bad(work + "/" + name, std::ios::binary);
+            input.assign(std::istreambuf_iterator<char>(bad), {});
+            int result = factory_build();
+            assert((result == -EEXIST || result == -EOPNOTSUPP) && !requests());
+            factory_clean();
+        }
     }
     else if (scenario=="preflight")
     {

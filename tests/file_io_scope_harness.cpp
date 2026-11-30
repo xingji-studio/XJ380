@@ -9,7 +9,7 @@
 
 bool no_interrupt;
 static bool irq, ready = true, fs_initialized, fail_copy, early_return;
-static unsigned depth, enables, disables, pins, calls;
+static unsigned depth, enables, disables, pins, calls, socket_heartbeats;
 static int operation_error, path_error, io_error;
 static bool expected_irq, entry_irq_for_tail;
 
@@ -20,7 +20,7 @@ bool scheduler_is_enabled() { return ready && depth == 0; }
 
 constexpr unsigned TASK_APPLICATION_LEVEL = 2;
 constexpr uint64_t SELECTOR_USER_CS = 35, SELECTOR_USER_DS = 27;
-struct Process { bool linux_abi; } process;
+struct Process { bool linux_abi; void *file_open; } process;
 struct Task { unsigned task_level; uint64_t fs_base; Process *parent_group; } task{2, 0, &process};
 using tcb_t = Task *;
 using pcb_t = Process *;
@@ -32,10 +32,16 @@ struct stat { uint64_t size; };
 static char bytes[] = "PCM-data";
 struct DirectoryNode;
 struct ListNode { DirectoryNode *data; ListNode *next; };
-struct DirectoryNode { unsigned type; uint64_t inode; const char *name; ListNode *child; };
+struct DirectoryNode {
+    unsigned type;
+    uint64_t inode;
+    const char *name;
+    ListNode *child;
+    uint64_t flags = 0;
+};
 using vfs_node_t = DirectoryNode *;
 constexpr unsigned file_dir = 1, IME_FILE_LIST = 1;
-struct fd_file_handle { uint64_t offset; vfs_node_t node; } handle;
+struct fd_file_handle { uint64_t offset; vfs_node_t node; uint64_t flags; } handle;
 struct dirent { long d_ino, d_off; unsigned short d_reclen; unsigned char d_type; char d_name[256]; };
 struct page_directory_t {} directory;
 static bool child_locked, saved_child_irq, mapped = true, directory_access = true, append_during_prefault;
@@ -87,6 +93,18 @@ public:
     fd_file_handle *get() { assert(pinned); return &handle; }
     ~FdOperation() { if (pinned) { assert(pins == 1); --pins; } }
 };
+class FdPositionScope
+{
+    bool acquired = false;
+public:
+    int acquire(FdOperation &)
+    {
+        assert(irq == expected_irq && !child_locked && pins == 1);
+        acquired = true;
+        return 0;
+    }
+    ~FdPositionScope() { if (acquired) assert(irq == expected_irq && !child_locked && pins == 1); }
+};
 #define unlikely(value) (value)
 #define SYSCALL_FAULT_(error) ((uint64_t)-(error))
 constexpr size_t USER_PATH_MAX = 4096;
@@ -132,6 +150,36 @@ static uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64
     assert(irq == expected_irq && path && access == 3 && offered == 0644); ++calls; return (uint64_t)-EACCES;
 }
 
+constexpr int SOCK_TYPE_MASK = 15, SOCK_CLOEXEC = 02000000, SOCK_NONBLOCK = 04000;
+constexpr uint64_t O_CLOEXEC = SOCK_CLOEXEC, O_NONBLOCK = SOCK_NONBLOCK, file_socket = 2;
+static int socket_result = 7, socket_flags_error;
+
+static int socket_open(int domain, int type, int protocol)
+{
+    assert(domain == 2 && type == 1 && protocol == 0 && irq == expected_irq);
+    // Model a provider readiness wait. A pending timer must be deliverable
+    // throughout the call, even when creation eventually returns ENETDOWN.
+    for (unsigned retry = 0; retry < 1000; ++retry)
+        if (irq) ++socket_heartbeats;
+    ++calls;
+    return socket_result;
+}
+
+static void *queue_get(void *queue, int fd)
+{
+    assert(queue == process.file_open && fd == 7 && irq == expected_irq);
+    return &handle;
+}
+
+static int socket_apply_flags(vfs_node_t node, uint64_t flags)
+{
+    assert(node == &root_directory && irq == expected_irq &&
+           flags == (O_CLOEXEC | O_NONBLOCK));
+    return socket_flags_error;
+}
+
+// Exit deferral is exercised with real mutexes in test_kernel_operation_exit.py.
+struct KernelBoundaryScope { ~KernelBoundaryScope() {} void finish() {} };
 #include "file_io_handlers.inc"
 #include "file_io_dispatch.inc"
 
@@ -147,7 +195,8 @@ static void reset(bool entry_irq = false)
     fail_copy = early_return = false; expected_irq = true;
     child_locked = false; mapped = directory_access = true; append_during_prefault = false;
     failed_directory_copy = -1; directory_copies = 0; child_links[2].next = nullptr;
-    handle.offset = 0; handle.node = &root_directory;
+    handle.offset = 0; handle.node = &root_directory; handle.flags = root_directory.flags = 0;
+    root_directory.type = file_dir; socket_result = 7; socket_flags_error = 0; socket_heartbeats = 0;
 }
 static void guard_matrix()
 {
@@ -155,12 +204,15 @@ static void guard_matrix()
     {
         for (unsigned gate = 0; gate < 4; ++gate)
         {
-            reset(entry); fs_initialized = true;
-            if (gate == 1) ready = false;
-            if (gate == 2) depth = 2;
-            if (gate == 3) no_interrupt = true;
-            { FileIoSyscallScope scope(SYS_OPENAT); assert(irq == (entry || gate == 0)); }
-            assert(irq == (entry && !no_interrupt)); assert(depth == (gate == 2 ? 2U : 0U));
+            for (uint64_t number : {uint64_t(SYS_OPENAT), uint64_t(SYS_SOCKET)})
+            {
+                reset(entry); fs_initialized = true;
+                if (gate == 1) ready = false;
+                if (gate == 2) depth = 2;
+                if (gate == 3) no_interrupt = true;
+                { FileIoSyscallScope scope(number); assert(irq == (entry || gate == 0)); }
+                assert(irq == (entry && !no_interrupt)); assert(depth == (gate == 2 ? 2U : 0U));
+            }
         }
     }
     reset(); fs_initialized = true;
@@ -182,6 +234,25 @@ int main()
     {
         for (bool entry : {false, true})
         {
+            for (int result : {7, -ENETDOWN, -EAFNOSUPPORT})
+            {
+                reset(entry);
+                socket_result = result;
+                X64_REGS socket_regs{};
+                socket_regs.rax = SYS_SOCKET; socket_regs.rdi = 2; socket_regs.rsi = 1;
+                dispatch(&socket_regs, 0x5000);
+                assert((int64_t)socket_regs.rax == result && calls == 1 &&
+                       socket_heartbeats == 1000 && irq == entry);
+            }
+            reset(entry); root_directory.type = file_socket;
+            X64_REGS socket_regs{}; socket_regs.rax = SYS_SOCKET; socket_regs.rdi = 2;
+            socket_regs.rsi = 1 | SOCK_CLOEXEC | SOCK_NONBLOCK;
+            dispatch(&socket_regs, 0x5000);
+            assert(socket_regs.rax == 7 && handle.flags == (O_CLOEXEC | O_NONBLOCK) && irq == entry);
+            reset(entry); root_directory.type = file_socket; socket_flags_error = -EIO;
+            socket_regs.rax = SYS_SOCKET;
+            dispatch(&socket_regs, 0x5000);
+            assert((int64_t)socket_regs.rax == -EIO && irq == entry);
             reset(entry);
             char path[] = "/users/test/settings.json";
             X64_REGS regs{}; regs.rax = SYS_OPENAT; regs.rdi = (uint64_t)-100;
@@ -257,6 +328,6 @@ int main()
             dispatch(&regs, 1); assert(regs.rax == 8 && !irq && !enables && !pins);
         }
     }
-    puts("File syscall scope: both real dispatch entries and openat/read/stat/getdents bodies, "
+    puts("File syscall scope: both real dispatch entries and socket/openat/read/stat/getdents bodies, "
          "protected directory count/enumeration, native access/errors, IRQ gates and return-tail restore PASS");
 }

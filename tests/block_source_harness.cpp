@@ -67,6 +67,8 @@ static std::vector<uint8_t> device_path(unsigned transport = XJ_INSTALLER_SOURCE
     { at = node(p, 3, 0x12, 10); put16(p, at + 4, 4); put16(p, at + 6, 0xffff); }
     else if (transport == XJ_INSTALLER_SOURCE_NVME)
     { at = node(p, 3, 0x17, 16); put32(p, at + 4, 7); put64(p, at + 8, 0x123456789abcdef0ULL); }
+    else if (transport == XJ_INSTALLER_SOURCE_USB)
+    { at = node(p, 3, 5, 6); p[at + 4] = 2; p[at + 5] = 1; }
     else { at = node(p, 3, 1, 8); p[at + 4] = 1; p[at + 5] = 1; }
     if (volume == XJ_INSTALLER_VOLUME_HD)
     {
@@ -104,13 +106,22 @@ static BlockSourceHardware hardware(const XJ_INSTALLER_SOURCE &s)
     controller.segment = leaf.segment; controller.bus = leaf.bus;
     controller.slot = leaf.device; controller.func = leaf.function; controller.op = &pci_device_op;
     controller.class_code = s.transport == XJ_INSTALLER_SOURCE_AHCI ? 0x010601 :
-                            (s.transport == XJ_INSTALLER_SOURCE_NVME ? 0x010802 : 0x01018a);
+                            (s.transport == XJ_INSTALLER_SOURCE_NVME ? 0x010802 :
+                            (s.transport == XJ_INSTALLER_SOURCE_USB ? 0x0c0330 : 0x01018a));
     BlockSourceHardware h{};
     h.controller = &controller; h.transport = s.transport; h.block_size = s.physical_block_size;
     h.bytes = s.physical_bytes; h.read_only = (s.flags & XJ_INSTALLER_SOURCE_READ_ONLY) != 0;
     h.sata_port = s.sata_port; h.sata_multiplier = s.sata_multiplier; h.lun = s.lun;
     h.ide_channel = s.ide_channel; h.ide_unit = s.ide_unit; h.nvme_namespace = s.nvme_namespace;
     memcpy(h.nvme_eui64, s.nvme_eui64, 8);
+    if (s.transport == XJ_INSTALLER_SOURCE_USB)
+    {
+        XJ_INSTALLER_PATH_INFO parsed;
+        assert(xj_installer_parse_device_path(s.path, s.path_bytes, &parsed) == XJ_INSTALLER_SOURCE_SUPPORTED);
+        h.usb_depth = parsed.usb_depth;
+        memcpy(h.usb_ports, parsed.usb_ports, sizeof(h.usb_ports));
+        memcpy(h.usb_interfaces, parsed.usb_interfaces, sizeof(h.usb_interfaces));
+    }
     return h;
 }
 static void whole(unsigned id, uint64_t bytes)
@@ -138,6 +149,7 @@ static void path_case(const std::string &which)
     else if (which == "path_raid_vendor") p[18] = 1, p[19] = 4;
     else if (which == "path_network") p[19] = 11;
     else if (which == "path_pmp") put16(p, 24, 1);
+    else if (which == "path_sata_zero") put16(p, 24, 0);
     else if (which == "path_lun") put16(p, 26, 1);
     else if (which == "path_bad_function") p[16] = 8;
     else if (which == "path_bad_device") p[17] = 32;
@@ -154,12 +166,119 @@ static void path_case(const std::string &which)
     else assert(false);
     XJ_INSTALLER_PATH_INFO info;
     auto result = xj_installer_parse_device_path(p.data(), p.size(), &info);
-    if (which == "path_root_uid_is_not_segment") assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && !info.identity.pci[0].segment);
+    if (which == "path_sata_zero")
+        assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && info.identity.sata_multiplier == 0);
+    else if (which == "path_root_uid_is_not_segment") assert(result == XJ_INSTALLER_SOURCE_SUPPORTED && !info.identity.pci[0].segment);
     else assert(result != XJ_INSTALLER_SOURCE_SUPPORTED);
 }
+static void usb_case(const std::string &which)
+{
+    auto s = source(XJ_INSTALLER_SOURCE_USB);
+    if (which == "usb_hub" || which == "usb_lun0" || which == "usb_bad_lun" ||
+        which == "usb_deep" || which == "usb_bad_order")
+    {
+        auto path = device_path(XJ_INSTALLER_SOURCE_USB);
+        const std::vector<uint8_t> hub = {3, 5, 6, 0, 3, 0};
+        if (which == "usb_hub") path.insert(path.begin() + 24, hub.begin(), hub.end());
+        else if (which == "usb_deep")
+            for (unsigned i = 0; i < XJ_INSTALLER_USB_DEPTH_MAX; ++i)
+                path.insert(path.begin() + 24, hub.begin(), hub.end());
+        else
+        {
+            path.insert(path.begin() + 24, {3, 0x11, 5, 0, uint8_t(which == "usb_bad_lun")});
+            if (which == "usb_bad_order") path.insert(path.begin() + 29, hub.begin(), hub.end());
+        }
+        XJ_INSTALLER_PATH_INFO parsed;
+        auto status = xj_installer_parse_device_path(path.data(), path.size(), &parsed);
+        if (which == "usb_bad_lun" || which == "usb_deep" || which == "usb_bad_order")
+        {
+            assert(status != XJ_INSTALLER_SOURCE_SUPPORTED);
+            return;
+        }
+        auto old = s;
+        s = parsed.identity;
+        s.pci[s.pci_count - 1].bus = 3;
+        s.physical_block_size = s.volume_block_size = 512;
+        s.physical_bytes = old.physical_bytes;
+        s.volume_offset = parsed.media_start * 512;
+        s.volume_bytes = parsed.media_blocks * 512;
+        assert(xj_installer_source_valid(&s));
+    }
+    if (which == "usb_readonly") s.flags = XJ_INSTALLER_SOURCE_READ_ONLY;
+    auto h = hardware(s);
+    assert(block_source_is_boot_usb(s, h));
+    h.usb_source_guard = which != "usb_unguarded";
+    if (which == "usb_port_mismatch") ++h.usb_ports[0];
+    if (which == "usb_interface_mismatch") ++h.usb_interfaces[0];
+    if (which == "usb_geometry_mismatch") h.bytes -= 512;
+    if (which == "usb_port_mismatch" || which == "usb_interface_mismatch" || which == "usb_geometry_mismatch")
+    {
+        assert(!block_source_is_boot_usb(s, h));
+        return;
+    }
+    whole(5, h.bytes);
+    assert(block_source_register(5, h) == 0);
+    BlockExtent extent;
+    assert(block_source_match(s, &extent) == 0);
+    assert(block_source_require_usb_guard(s, extent) == (which == "usb_unguarded" ? -EOPNOTSUPP : 0));
+    if (which == "usb_duplicate")
+    {
+        whole(6, h.bytes);
+        assert(block_source_register(6, h) == 0);
+        assert(block_source_match(s, &extent) == -EEXIST);
+    }
+    if (which == "usb_disconnect" || which == "usb_replug")
+    {
+        block_source_disconnect(5, extent.generation);
+        if (which == "usb_replug")
+        {
+            whole(6, h.bytes);
+            assert(block_source_register(6, h) == 0);
+        }
+        assert(block_source_match(s, &extent) == -ESTALE);
+    }
+}
+
+static void usb_diagnostics_case()
+{
+    auto s = source(XJ_INSTALLER_SOURCE_USB);
+    BlockSourceUsbDiagnostics diagnostics;
+    assert(!block_source_usb_diagnostics(s, nullptr));
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(!diagnostics.registrations && !diagnostics.controller_matches && !diagnostics.topology_matches);
+    assert(diagnostics.expected_port == 2 && diagnostics.expected_interface == 1 && diagnostics.expected_depth == 1);
+    auto h = hardware(s);
+    whole(5, h.bytes);
+    assert(block_source_register(5, h) == 0);
+    auto other_controller = controller;
+    ++other_controller.slot;
+    auto other = h;
+    other.controller = &other_controller;
+    whole(6, h.bytes);
+    assert(block_source_register(6, other) == 0);
+    ++h.usb_ports[0];
+    whole(7, h.bytes);
+    assert(block_source_register(7, h) == 0);
+    unsigned before = config_reads;
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(config_reads == before && !host_lock_depth);
+    assert(diagnostics.registrations == 3 && diagnostics.controller_matches == 2 && diagnostics.topology_matches == 1);
+    assert(!diagnostics.disconnected && diagnostics.observed_port == 2 && diagnostics.observed_interface == 1 &&
+           diagnostics.observed_depth == 1);
+    block_source_disconnect(5, block_access_generation(5));
+    assert(block_source_usb_diagnostics(s, &diagnostics) && diagnostics.disconnected == 1);
+    s.path[22] += 5;
+    assert(block_source_usb_diagnostics(s, &diagnostics));
+    assert(diagnostics.expected_port == 7 && diagnostics.controller_matches == 2 && !diagnostics.topology_matches);
+    s.status = XJ_INSTALLER_SOURCE_UNSUPPORTED;
+    assert(!block_source_usb_diagnostics(s, &diagnostics) && !diagnostics.registrations);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2); std::string which = argv[1];
+    if (which == "usb_diagnostics") { usb_diagnostics_case(); return 0; }
+    if (which.rfind("usb", 0) == 0) { usb_case(which); return 0; }
     if (which.rfind("path_", 0) == 0) { path_case(which); return 0; }
     if (which.rfind("handoff_", 0) == 0)
     {
@@ -188,9 +307,18 @@ int main(int argc, char **argv)
     auto s = source(transport, which == "cd2048" ? XJ_INSTALLER_VOLUME_CD : XJ_INSTALLER_VOLUME_HD,
                     which == "bridge" || which == "bad_bridge");
     auto h = hardware(s);
+    if (which == "sata_zero_direct" || which == "sata_zero_pmp_capable")
+    {
+        s.sata_multiplier = 0;
+        s.path[24] = s.path[25] = 0;
+        h.sata_direct_zero = which == "sata_zero_direct";
+        assert(xj_installer_source_valid(&s));
+    }
     whole(5, h.bytes);
     if (which == "none") { BlockExtent out; assert(block_source_match(s, &out) == -ENODEV); return 0; }
     if (which == "bad_register") { h.bytes -= 512; assert(block_source_register(5, h) == -EINVAL); return 0; }
+    if (which == "bad_register_sata_zero")
+    { h.sata_multiplier = 0; assert(block_source_register(5, h) == -EINVAL); return 0; }
     if (which == "slice_register")
     {
         assert(block_access_register_slice(6, 5, 4096, 4096) == 0);
@@ -206,6 +334,7 @@ int main(int argc, char **argv)
     assert(block_source_register(5, h) == 0);
     BlockExtent out;
     if (which == "same_registration") { assert(block_source_register(5, h) == -EEXIST); return 0; }
+    if (which == "sata_zero_pmp_capable") { assert(block_source_match(s, &out) == -ENODEV); return 0; }
     if (which == "stale")
     { assert(block_access_unregister(5) == 0); whole(5, h.bytes); assert(block_source_match(s, &out) == -ESTALE); }
     else if (which == "duplicate")

@@ -1,8 +1,13 @@
 #include <net/xnet_provider.h>
+#include <wsod_product.h>
+#include <serial_log.h>
 #include <input_method.h>
 #include "../OpenXJ380/kernel/build_settings.h"
 #include "../kernel/build_config.h"
+#include "../OpenXJ380/kernel/boot_debug_color.h"
 #include <ahci/ahci.h>
+#include <block_source.h>
+#include <usb_boot_diagnostics.h>
 #include <cpu/regio.h>
 #include <cpu/idle.h>
 #include <device.h>
@@ -14,11 +19,14 @@
 #include <efi/fbc.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/ext4/ext4.h>
+#include <fs/ntfs/ntfs.h>
+#include <fs/iso9660/iso9660.h>
 #include <fs/partition.h>
 #include <fs/vfs/devfs.h>
 #include <fs/vfs/vfs.h>
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
+#include <graphics/gpu_platform.h>
 #include <font.h>
 #include <hda/hda.h>
 #include <hda/pcspk.h>
@@ -29,8 +37,10 @@
 #include <openxj380/socket.h>
 #include <openxj380/syscall.h>
 #include <pci/pci.h>
+#include <rng.h>
 #include <pipe.h>
 #include <power.h>
+#include <acpi/runtime.h>
 #include <proto.hpp>
 #include <pty.h>
 #include <ps2/keyboard.h>
@@ -54,8 +64,11 @@
 #include <errno.h>
 #include <clipboard.h>
 #include <audio.h>
+#include <boot_poll.h>
+#include "boot_splash.h"
 
 const FrameBufferConfig *fbc_addr;
+static int g_boot_xhci_status = -EOPNOTSUPP;
 
 extern volatile int  scheduler_is_ready;
 extern XSK_SMP_INFO *xsi;
@@ -68,6 +81,7 @@ static OpenXJ380MouseInterruptHook g_openxj380_mouse_hook = NULL;
 static OpenXJ380KeyboardInterruptHook g_openxj380_keyboard_hook = NULL;
 static OpenXJ380SyscallHook g_openxj380_syscall_hook = NULL;
 static OpenXJ380ProcessExitHook g_openxj380_process_exit_hook = NULL;
+static OpenXJ380ProcessImageHook g_openxj380_process_image_hook = NULL;
 extern EFI_SYSTEM_TABLE *EFI_ST;
 extern BOOT_CONFIG *EFI_BC;
 
@@ -176,6 +190,30 @@ extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
     if (hook != NULL && process != NULL) hook(process);
 }
+
+extern "C" int OpenXJ380Socket_RegisterProcessImageHook(OpenXJ380ProcessImageHook hook)
+{
+    if (hook == NULL) return -EINVAL;
+    OpenXJ380ProcessImageHook expected = NULL;
+    return __atomic_compare_exchange_n(&g_openxj380_process_image_hook, &expected, hook, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED) ? 0 : -EBUSY;
+}
+
+extern "C" void OpenXJ380Socket_UnregisterProcessImageHook(OpenXJ380ProcessImageHook hook)
+{
+    OpenXJ380ProcessImageHook expected = hook;
+    __atomic_compare_exchange_n(&g_openxj380_process_image_hook, &expected, NULL, false, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+}
+
+extern "C" int OpenXJ380Socket_NotifyProcessImage(uint32_t operation, void *process, void *other)
+{
+    OpenXJ380ProcessImageHook hook = __atomic_load_n(&g_openxj380_process_image_hook, __ATOMIC_ACQUIRE);
+    return hook && process ? hook(operation, process, other) : 0;
+}
+
+EXPORT_SYMBOL(OpenXJ380Socket_RegisterProcessImageHook);
+EXPORT_SYMBOL(OpenXJ380Socket_UnregisterProcessImageHook);
 
 EXPORT_SYMBOL(OpenXJ380Socket_RegisterMouseHook);
 EXPORT_SYMBOL(OpenXJ380Socket_RegisterKeyboardHook);
@@ -422,6 +460,7 @@ static BOOT_CONFIG g_kernel_boot_config;
 
 extern const uint8_t _binary___graphics_logo_xj380_2_png_start;
 extern const uint8_t _binary___graphics_logo_xj380_2_png_end;
+extern const uint8_t _binary___font_hankaku_bin_start;
 extern "C" unsigned char *stbi_load_from_memory(const unsigned char *buffer, int len, int *x, int *y,
                                                  int *channels_in_file, int desired_channels);
 extern "C" void           stbi_image_free(void *retval_from_stbi_load);
@@ -429,17 +468,39 @@ extern "C" int            stbir_resize_uint8(const unsigned char *input_pixels, 
                                              int input_stride_in_bytes, unsigned char *output_pixels, int output_w,
                                              int output_h, int output_stride_in_bytes, int num_channels);
 
+static BootSplash g_boot_splash;
+
+static void poll_boot_progress_animation(uint64_t now_ns)
+{
+    g_boot_splash.poll(now_ns);
+}
+
+static void start_boot_progress_animation(const FrameBufferConfig &fbc, int text_y)
+{
+    if (g_boot_splash.start(fbc, text_y, &_binary___font_hankaku_bin_start, nanoTime()))
+        __atomic_store_n(&boot_poll_hook, poll_boot_progress_animation, __ATOMIC_RELEASE);
+}
+
+static void stop_boot_progress_animation()
+{
+    __atomic_store_n(&boot_poll_hook, nullptr, __ATOMIC_RELEASE);
+    g_boot_splash.stop();
+}
+
 static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
 {
     // 早期启动阶段（KernelMain 进度条）显示真实 XJ380 Logo
-    rect(fbc, 0, 0, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});
+    const int debug_top = (int)boot_debug::reserved_height(fbc);
+    rect(fbc, 0, debug_top, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});
+    int text_y = ((int)fbc.vertical_resolution - 16) / 2;
+    if (text_y < debug_top) text_y = debug_top;
 
     const unsigned char *png      = (const unsigned char *)&_binary___graphics_logo_xj380_2_png_start;
     const unsigned char *png_end  = (const unsigned char *)&_binary___graphics_logo_xj380_2_png_end;
     size_t               png_bytes = (size_t)(png_end - png);
     if (png_bytes == 0) {
-        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, ((int)fbc.vertical_resolution - 16) / 2,
-                    "XJ380", {0xff, 0xff, 0xff});
+        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, text_y, "XJ380", {0xff, 0xff, 0xff});
+        start_boot_progress_animation(fbc, text_y + 30);
         return;
     }
 
@@ -447,8 +508,8 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     unsigned char *src_rgba = stbi_load_from_memory(png, (int)png_bytes, &src_w, &src_h, &src_c, 4);
     if (src_rgba == NULL || src_w <= 0 || src_h <= 0) {
         if (src_rgba) stbi_image_free(src_rgba);
-        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, ((int)fbc.vertical_resolution - 16) / 2,
-                    "XJ380", {0xff, 0xff, 0xff});
+        WriteString(fbc, ((int)fbc.horizontal_resolution - 40) / 2, text_y, "XJ380", {0xff, 0xff, 0xff});
+        start_boot_progress_animation(fbc, text_y + 30);
         return;
     }
 
@@ -460,6 +521,7 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     int logo_x = ((int)fbc.horizontal_resolution - logo_w) / 2;
     int logo_y = ((int)fbc.vertical_resolution - logo_h) / 2 - 8;
     if (logo_y < 16) logo_y = 16;
+    if (logo_y < debug_top) logo_y = debug_top;
 
     unsigned char *blit_rgba = src_rgba;
     if (logo_w != src_w || logo_h != src_h) {
@@ -474,13 +536,14 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
             logo_x = ((int)fbc.horizontal_resolution - logo_w) / 2;
             logo_y = ((int)fbc.vertical_resolution - logo_h) / 2 - 8;
             if (logo_y < 16) logo_y = 16;
+            if (logo_y < debug_top) logo_y = debug_top;
         }
     }
 
     for (int y = 0; y < logo_h; ++y)
     {
         int dst_y = logo_y + y;
-        if (dst_y < 0 || dst_y >= (int)fbc.vertical_resolution) continue;
+        if (dst_y < debug_top || dst_y >= (int)fbc.vertical_resolution) continue;
         for (int x = 0; x < logo_w; ++x)
         {
             int dst_x = logo_x + x;
@@ -521,14 +584,90 @@ static void draw_boot_progress_logo(const FrameBufferConfig &fbc)
     if (blit_rgba != src_rgba) free(blit_rgba);
     stbi_image_free(src_rgba);
 
-    WriteString(fbc, ((int)fbc.horizontal_resolution - 88) / 2, logo_y + logo_h + 14, "Starting...",
-                {0xb4, 0xc2, 0xdd});
+    start_boot_progress_animation(fbc, logo_y + logo_h + 14);
 }
 
 static void installer_boot_require(int result, const char *phase)
 {
     if (result >= 0) return;
+    stop_boot_progress_animation();
     write_serial_fmt("installer: %s failed=%d; no system-root fallback\n", phase, result);
+    BlockSourceUsbDiagnostics usb = {};
+    bool have_usb = EFI_BC && (EFI_BC->boot_flags & BOOT_FLAG_INSTALLER_HANDOFF) &&
+                    block_source_usb_diagnostics(EFI_BC->installer_handoff.source, &usb);
+    if (have_usb)
+        write_serial_fmt_heapless("installer: USB source xhci=%d registered=%u pci_match=%u path_match=%u "
+                                  "disconnected=%u expected=%u/%u/%u observed=%u/%u/%u\n",
+                                  g_boot_xhci_status, usb.registrations, usb.controller_matches, usb.topology_matches,
+                                  usb.disconnected, unsigned(usb.expected_port), unsigned(usb.expected_interface),
+                                  unsigned(usb.expected_depth), unsigned(usb.observed_port),
+                                  unsigned(usb.observed_interface), unsigned(usb.observed_depth));
+    UsbBootDiagnostics trace = {};
+    bool have_trace = false;
+#if CONFIG_KERNEL_BUILTIN_XHCI
+    have_trace = xhci_boot_diagnostics(&trace);
+#endif
+    const auto &probe = trace.expected.port ? trace.expected : trace.last;
+    if (have_trace)
+        write_serial_fmt_heapless("installer: USB probe port=%u stage=%s rc=%d cc=%u timeout=%u "
+                                  "portsc=0x%x cmd=0x%x sts=0x%x connected=%u mask=0x%llx VID=%04x PID=%04x "
+                                  "iface=%02x/%02x/%02x req=%x type=%x cdb=%x csw=%x\n",
+                                  probe.port, usb_boot_stage_name(probe.first_error ? probe.failed_stage : probe.stage),
+                                  probe.first_error ? probe.first_error : probe.result,
+                                  probe.completion_code, probe.timed_out, trace.expected_portsc, trace.command, trace.status,
+                                  trace.connected,
+                                  (unsigned long long)trace.connected_mask, unsigned(probe.vendor), unsigned(probe.product),
+                                  unsigned(probe.interface_class), unsigned(probe.interface_subclass),
+                                  unsigned(probe.interface_protocol), probe.request, probe.request_type,
+                                  probe.opcode, probe.scsi_status);
+    // A CLI/HLT safety stop is reported by VMware as a disabled guest CPU.
+    // Replace the splash first so the actual failure remains visible. This
+    // bootstrap framebuffer path uses the built-in ASCII font, without VFS,
+    // allocation or compositor locks; the normal graphics worker is not live.
+    if (fbc_addr && fbc_addr->horizontal_resolution >= 640 && fbc_addr->vertical_resolution >= 240)
+    {
+        int error_top = 80;
+        int debug_top = (int)boot_debug::reserved_height(*fbc_addr);
+        if (error_top < debug_top) error_top = debug_top;
+        rect(*fbc_addr, 0, error_top, int(fbc_addr->horizontal_resolution), error_top + 64, {0x74, 0x1b, 0x25});
+        WriteString(*fbc_addr, 24, error_top + 20, "Installer startup failed", {0xff, 0xff, 0xff});
+        char detail[160];
+        sprintf(detail, "Stage: %.80s   error: %d", phase, result);
+        WriteString(*fbc_addr, 24, error_top + 52, detail, {0xff, 0xff, 0xff});
+        WriteString(*fbc_addr, 24, error_top + 84, "Startup stopped safely. See the serial log for details.",
+                    {0xff, 0xff, 0xff});
+        if (have_usb && int(fbc_addr->vertical_resolution) >= error_top + 156)
+        {
+            sprintf(detail, "USB: xhci=%d registered=%u pci-match=%u path-match=%u disconnected=%u",
+                    g_boot_xhci_status, usb.registrations, usb.controller_matches, usb.topology_matches,
+                    usb.disconnected);
+            WriteString(*fbc_addr, 24, error_top + 108, detail, {0xff, 0xe8, 0x90});
+            if (usb.controller_matches)
+                sprintf(detail, "UEFI root-port/iface/depth=%u/%u/%u; native=%u/%u/%u",
+                        unsigned(usb.expected_port), unsigned(usb.expected_interface), unsigned(usb.expected_depth),
+                        unsigned(usb.observed_port), unsigned(usb.observed_interface), unsigned(usb.observed_depth));
+            else
+                sprintf(detail, "UEFI root-port/iface/depth=%u/%u/%u; native boot USB not registered",
+                        unsigned(usb.expected_port), unsigned(usb.expected_interface), unsigned(usb.expected_depth));
+            WriteString(*fbc_addr, 24, error_top + 132, detail, {0xff, 0xe8, 0x90});
+            if (have_trace && int(fbc_addr->vertical_resolution) >= error_top + 228)
+            {
+                sprintf(detail, "xHCI port=%u PSC=%08x CMD=%x STS=%x n=%u mask=%llx", trace.expected_port,
+                        trace.expected_portsc, trace.command, trace.status, trace.connected, (unsigned long long)trace.connected_mask);
+                WriteString(*fbc_addr, 24, error_top + 156, detail, {0xff, 0xe8, 0x90});
+                sprintf(detail, "Probe port=%u %s rc=%d cc=%u timeout=%u", probe.port,
+                        usb_boot_stage_name(probe.first_error ? probe.failed_stage : probe.stage),
+                        probe.first_error ? probe.first_error : probe.result,
+                        probe.completion_code, probe.timed_out);
+                WriteString(*fbc_addr, 24, error_top + 180, detail, {0xff, 0xe8, 0x90});
+                sprintf(detail, "VID/PID=%04x/%04x iface=%02x/%02x/%02x cdb=%02x csw=%x req=%02x/%02x",
+                        unsigned(probe.vendor), unsigned(probe.product), unsigned(probe.interface_class),
+                        unsigned(probe.interface_subclass), unsigned(probe.interface_protocol), probe.opcode,
+                        probe.scsi_status, probe.request_type, probe.request);
+                WriteString(*fbc_addr, 24, error_top + 204, detail, {0xff, 0xe8, 0x90});
+            }
+        }
+    }
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");
 }
 
@@ -562,6 +701,9 @@ static int start_installer_graphics()
 
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, const void *BootConfigIn)
 {
+    using BootStep = boot_debug::Step;
+    boot_debug::initialize(fbc);
+    boot_debug::begin(fbc, BootStep::BootConfig);
     // Old bootloaders provide only the legacy prefix, with no extension tail.
     memset(&g_kernel_boot_config, 0, sizeof(g_kernel_boot_config));
     memcpy(&g_kernel_boot_config, BootConfigIn, BOOT_CONFIG_LEGACY_BYTES);
@@ -572,8 +714,14 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         memcpy(&g_kernel_boot_config.installer_handoff,
                (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, installer_handoff),
                sizeof(XJ_INSTALLER_HANDOFF));
+    if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_ACPI_ROOT) != 0)
+        memcpy(&g_kernel_boot_config.acpi_rsdp,
+               (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, acpi_rsdp),
+               sizeof(g_kernel_boot_config.acpi_rsdp));
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
+    boot_debug::returned(fbc, BootStep::BootConfig);
 
+    boot_debug::begin(fbc, BootStep::Console);
     fbc_addr = &fbc;
     console_init(fbc);
     serial_overlay_init(fbc);
@@ -581,46 +729,95 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     disable_intr();
     EFI_ST = &SystemTable;
     EFI_BC = &BootConfig;
+    boot_debug::returned(fbc, BootStep::Console);
 
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution), 7, {0xe6, 0xe6, 0xe6}); // 开机进度条
+    const int boot_progress_y = (int)boot_debug::reserved_height(fbc);
 
+    // 开机进度条
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution),
+         boot_progress_y + 7, {0xe6, 0xe6, 0xe6});
+
+    boot_debug::begin(fbc, BootStep::Cpu);
     init_cpu();
+    boot_debug::returned(fbc, BootStep::Cpu);
+    boot_debug::begin(fbc, BootStep::Idt);
     init_idt();
+    boot_debug::returned(fbc, BootStep::Idt);
+    boot_debug::begin(fbc, BootStep::Gdt);
     init_gdt();
+    boot_debug::returned(fbc, BootStep::Gdt);
+    boot_debug::begin(fbc, BootStep::Hpet);
     init_hpet(BootConfig.HPET);
+    boot_debug::returned(fbc, BootStep::Hpet);
+    boot_debug::begin(fbc, BootStep::Apic);
     init_apic(BootConfig.MADT);
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 1, 7, {0x00, 0xa2, 0xe8}); // CPU好了来一下
+    boot_debug::returned(fbc, BootStep::Apic);
 
+    // CPU 初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 1,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
+
+    boot_debug::begin(fbc, BootStep::Hhdm);
     init_hhdm();
+    boot_debug::returned(fbc, BootStep::Hhdm);
+    boot_debug::begin(fbc, BootStep::InstallerBoot);
     int installer_boot_status = installer::session_boot_prepare(BootConfig, BootConfigIn);
+    boot_debug::returned(fbc, BootStep::InstallerBoot);
     if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)
         write_serial_fmt("installer: boot memory proof result=%d\n", installer_boot_status);
+    boot_debug::begin(fbc, BootStep::Frames);
     init_frame(BootConfig.MemoryMap);
+    boot_debug::returned(fbc, BootStep::Frames);
+    boot_debug::begin(fbc, BootStep::Heap);
     init_heap();
+    boot_debug::returned(fbc, BootStep::Heap);
+    boot_debug::begin(fbc, BootStep::BootLogo);
     draw_boot_progress_logo(*fbc_addr);
+    boot_debug::returned(fbc, BootStep::BootLogo);
     serial_overlay_redraw();
 
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 3, 7, {0x00, 0xa2, 0xe8}); // 内存好了来一下
+    // 内存初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 3,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
     write_serial_string("BOOT: device_manager_init begin\n");
+    boot_debug::begin(fbc, BootStep::DeviceManager);
     device_manager_init();
+    boot_debug::returned(fbc, BootStep::DeviceManager);
     write_serial_string("BOOT: device_manager_init done\n");
     write_serial_string("BOOT: vfs_init begin\n");
+    boot_debug::begin(fbc, BootStep::Vfs);
     vfs_init();
+    boot_debug::returned(fbc, BootStep::Vfs);
     write_serial_string("BOOT: vfs_init done\n");
     write_serial_string("BOOT: fatfs_init begin\n");
+    boot_debug::begin(fbc, BootStep::FatFs);
     fatfs_init();
+    boot_debug::returned(fbc, BootStep::FatFs);
+    boot_debug::begin(fbc, BootStep::Ext4Fs);
     ext4fs_init();
+    ntfsfs_init();
+    iso9660fs_init();
+    boot_debug::returned(fbc, BootStep::Ext4Fs);
     write_serial_string("BOOT: fatfs_init done\n");
     write_serial_string("BOOT: devfs_setup begin\n");
+    boot_debug::begin(fbc, BootStep::DevFs);
     devfs_setup();
+    boot_debug::returned(fbc, BootStep::DevFs);
     write_serial_string("BOOT: devfs_setup done\n");
 
     write_serial_string("BOOT: pci_setup begin\n");
+    boot_debug::begin(fbc, BootStep::PciSetup);
     pci_setup(BootConfig.MCFG);
+    boot_debug::returned(fbc, BootStep::PciSetup);
     write_serial_string("BOOT: pci_setup done\n");
     write_serial_string("BOOT: pci_init begin\n");
+    boot_debug::begin(fbc, BootStep::PciInit);
     pci_init();
+    boot_debug::returned(fbc, BootStep::PciInit);
+    boot_debug::begin(fbc, BootStep::Rng);
+    rng_init();
+    boot_debug::returned(fbc, BootStep::Rng);
     write_serial_string("BOOT: pci_init done\n");
     write_serial_fmt("VM hint: %s\n", BootConfig.is_qemu == 1 ? "QEMU/BOCHS" : "generic/VMware/real hardware");
     if (BootConfig.boot_flags != 0) write_serial_fmt("Boot option flags: 0x%llx\n", BootConfig.boot_flags);
@@ -628,47 +825,75 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         write_serial_string("BOOT: last known good configuration selected\n");
     ahci_set_environment(BootConfig.is_qemu == 1);
     write_serial_string("BOOT: ahci_setup begin\n");
+    boot_debug::begin(fbc, BootStep::Ahci);
     ahci_setup();
+    boot_debug::returned(fbc, BootStep::Ahci);
     write_serial_string("BOOT: ahci_setup done\n");
     ahci_set_accel(false);
     write_serial_string("BOOT: nvme_setup begin\n");
+    boot_debug::begin(fbc, BootStep::Nvme);
     nvme_setup();
+    boot_debug::returned(fbc, BootStep::Nvme);
     write_serial_string("BOOT: nvme_setup done\n");
 
     extern void ide_setup(void);
     write_serial_string("BOOT: ide_setup begin\n");
+    boot_debug::begin(fbc, BootStep::Ide);
     ide_setup();
+    boot_debug::returned(fbc, BootStep::Ide);
     write_serial_string("BOOT: ide_setup done\n");
 #if CONFIG_KERNEL_BUILTIN_XHCI
     write_serial_string("BOOT: xhci_setup begin\n");
-    xhci_setup();
+    boot_debug::begin(fbc, BootStep::Xhci);
+    g_boot_xhci_status = xhci_setup();
+    write_serial_fmt("BOOT: xhci_setup result=%d\n", g_boot_xhci_status);
+    boot_debug::returned(fbc, BootStep::Xhci);
     write_serial_string("BOOT: xhci_setup done\n");
+#else
+    boot_debug::skip(fbc, BootStep::Xhci);
 #endif
     write_serial_string("BOOT: partition_init begin\n");
+    boot_debug::begin(fbc, BootStep::Partitions);
     partition_init();
+    boot_debug::returned(fbc, BootStep::Partitions);
     write_serial_string("BOOT: partition_init done\n");
     // enable_intr();
 
     // disable_intr();
     // Probe one shared audio output: HDA, ICH AC97, ES1371, then ISA SB16.
+    boot_debug::begin(fbc, BootStep::Audio);
     audio_backend_init();
+    boot_debug::returned(fbc, BootStep::Audio);
 
+    boot_debug::begin(fbc, BootStep::Keyboard);
     keyboard_init();
+    boot_debug::returned(fbc, BootStep::Keyboard);
+    boot_debug::begin(fbc, BootStep::Mouse);
     mouse_init();
+    boot_debug::returned(fbc, BootStep::Mouse);
 
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 5, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
+    // 驱动初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 5,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
     disable_intr();
 
+    boot_debug::begin(fbc, BootStep::Processes);
     process_setup();
+    boot_debug::returned(fbc, BootStep::Processes);
 
+    boot_debug::begin(fbc, BootStep::SmpParameters);
     // 超绝偷懒解法，等有内存管理且在这之前初始化的时候叫我来改
     saved_mtrrs = (uint64_t *)((uint64_t)BootConfig.saved_mtrrs + 0xffff800000000000);
     for (int i = 0; i < MAX_CPU_NUM; ++i)
         temp_stack[i] = BootConfig.temp_stack[i];
+    boot_debug::returned(fbc, BootStep::SmpParameters);
 
+    boot_debug::begin(fbc, BootStep::Smp);
     init_smp(BootConfig.MADT);
+    boot_debug::returned(fbc, BootStep::Smp);
 
+    boot_debug::begin(fbc, BootStep::IdleThread);
     const size_t idle_alloc_size = (sizeof(struct thread_control_block) + 15ULL) & ~15ULL;
     tcb_t idle_thread            = (tcb_t)aligned_alloc(16, idle_alloc_size);
     if (idle_thread != NULL) memset(idle_thread, 0, sizeof(struct thread_control_block));
@@ -692,29 +917,49 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
 
     get_current_cpu()->current_task = idle_thread;
     write_kgsbase((uint64_t)get_current_cpu());
+    boot_debug::returned(fbc, BootStep::IdleThread);
 
+    boot_debug::begin(fbc, BootStep::LowMappings);
     memset(phys_to_virt(get_cr3()), 0, PAGE_SIZE / 2);
+    boot_debug::returned(fbc, BootStep::LowMappings);
 
 #if CONFIG_KERNEL_BUILTIN_XHCI
+    boot_debug::begin(fbc, BootStep::XhciWorkers);
     xhci_start_workers();
+    boot_debug::returned(fbc, BootStep::XhciWorkers);
+#else
+    boot_debug::skip(fbc, BootStep::XhciWorkers);
 #endif
 
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 20 * 11, 7, {0x00, 0xa2, 0xe8}); // 多任务好了来一下
 
+    // 多任务初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 20 * 11,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
+
+    const char *installer_failure_phase = "boot memory proof";
     bool installer_mode = false;
     if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)
     {
         if (installer_boot_status == 0)
         {
+            installer_failure_phase = "package validation";
+            boot_debug::begin(fbc, BootStep::InstallerPackages);
             installer_boot_status = installer::session_packages_prepare();
+            boot_debug::returned(fbc, BootStep::InstallerPackages);
             write_serial_fmt("installer: complete package validation result=%d\n", installer_boot_status);
             if (installer_boot_status == 0)
             {
+                installer_failure_phase = "installation source";
+                boot_debug::begin(fbc, BootStep::InstallerSource);
                 installer_boot_status = installer::session_source_prepare();
+                boot_debug::returned(fbc, BootStep::InstallerSource);
                 write_serial_fmt("installer: retained source lifetime result=%d\n", installer_boot_status);
                 if (installer_boot_status == 0)
                 {
+                    installer_failure_phase = "private root creation";
+                    boot_debug::begin(fbc, BootStep::InstallerRootPrepare);
                     installer_boot_status = installer::root_prepare_private();
+                    boot_debug::returned(fbc, BootStep::InstallerRootPrepare);
                     installer::RootStageSnapshot root_stage = {};
                     installer::root_stage_snapshot(&root_stage);
                     write_serial_fmt("installer: private root result=%d entries=%llu bytes=%llu published=%u\n",
@@ -722,86 +967,211 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
                                      unsigned(root_stage.published));
                     if (installer_boot_status == 0)
                     {
+                        installer_failure_phase = "root publication";
+                        boot_debug::begin(fbc, BootStep::InstallerRootPublish);
                         installer_boot_status = installer::root_publish_private();
+                        boot_debug::returned(fbc, BootStep::InstallerRootPublish);
                         installer::root_stage_snapshot(&root_stage);
                         write_serial_fmt("installer: root publication result=%d entries=%llu published=%u\n",
                                          installer_boot_status, root_stage.entries, unsigned(root_stage.published));
                     }
+                    else
+                        boot_debug::skip(fbc, BootStep::InstallerRootPublish);
                 }
+                else
+                    boot_debug::skip(fbc, BootStep::InstallerRootPrepare, BootStep::InstallerRootPublish);
             }
+            else
+                boot_debug::skip(fbc, BootStep::InstallerSource, BootStep::InstallerRootPublish);
         }
-        installer_boot_require(installer_boot_status, "root preparation");
+        else
+            boot_debug::skip(fbc, BootStep::InstallerPackages, BootStep::InstallerRootPublish);
+        boot_debug::begin(fbc, BootStep::InstallerRootCheck);
+        installer_boot_require(installer_boot_status, installer_failure_phase);
+        boot_debug::returned(fbc, BootStep::InstallerRootCheck);
         installer_mode = true;
     }
+    else
+        boot_debug::skip(fbc, BootStep::InstallerPackages, BootStep::InstallerRootCheck);
     if (!installer_mode)
     {
+        boot_debug::begin(fbc, BootStep::MountRoot);
         mount_root();
+        boot_debug::returned(fbc, BootStep::MountRoot);
+        iso9660fs_automount();
 #if CONFIG_KERNEL_BUSYBOX_ALIASES
+        boot_debug::begin(fbc, BootStep::BusyboxAliases);
         setup_busybox_vfs_aliases();
+        boot_debug::returned(fbc, BootStep::BusyboxAliases);
+#else
+        boot_debug::skip(fbc, BootStep::BusyboxAliases);
 #endif
+        boot_debug::begin(fbc, BootStep::XbpsAliases);
         setup_xbps_vfs_aliases();
+        boot_debug::returned(fbc, BootStep::XbpsAliases);
     }
-    if (!installer_root_is_tmpfs_ready()) tmpfs_setup();
-    if (installer_mode) installer_boot_require(installer::root_prepare_mountpoint("/pipe"), "pipe mountpoint");
-    pipefs_setup();
-    if (installer_mode) installer_check_mount("/pipe");
-    pty_init();
-    fsgsbase_init();
-    if (installer_mode) installer_boot_require(installer::root_prepare_mountpoint("/sock"), "socket mountpoint");
-    int socket_status = socketfs_setup();
+    else
+        boot_debug::skip(fbc, BootStep::MountRoot, BootStep::XbpsAliases);
+    if (!installer_root_is_tmpfs_ready())
+    {
+        boot_debug::begin(fbc, BootStep::TmpFs);
+        tmpfs_setup();
+        boot_debug::returned(fbc, BootStep::TmpFs);
+    }
+    else
+        boot_debug::skip(fbc, BootStep::TmpFs);
     if (installer_mode)
     {
+        boot_debug::begin(fbc, BootStep::PipeMountpoint);
+        installer_boot_require(installer::root_prepare_mountpoint("/pipe"), "pipe mountpoint");
+        boot_debug::returned(fbc, BootStep::PipeMountpoint);
+    }
+    else
+        boot_debug::skip(fbc, BootStep::PipeMountpoint);
+    boot_debug::begin(fbc, BootStep::PipeFs);
+    pipefs_setup();
+    boot_debug::returned(fbc, BootStep::PipeFs);
+    if (installer_mode)
+    {
+        boot_debug::begin(fbc, BootStep::PipeCheck);
+        installer_check_mount("/pipe");
+        boot_debug::returned(fbc, BootStep::PipeCheck);
+    }
+    else
+        boot_debug::skip(fbc, BootStep::PipeCheck);
+    boot_debug::begin(fbc, BootStep::Pty);
+    pty_init();
+    boot_debug::returned(fbc, BootStep::Pty);
+    boot_debug::begin(fbc, BootStep::Fsgsbase);
+    fsgsbase_init();
+    boot_debug::returned(fbc, BootStep::Fsgsbase);
+    if (installer_mode)
+    {
+        boot_debug::begin(fbc, BootStep::SocketMountpoint);
+        installer_boot_require(installer::root_prepare_mountpoint("/sock"), "socket mountpoint");
+        boot_debug::returned(fbc, BootStep::SocketMountpoint);
+    }
+    else
+        boot_debug::skip(fbc, BootStep::SocketMountpoint);
+    boot_debug::begin(fbc, BootStep::SocketFs);
+    int socket_status = socketfs_setup();
+    boot_debug::returned(fbc, BootStep::SocketFs);
+    if (installer_mode)
+    {
+        boot_debug::begin(fbc, BootStep::SocketCheck);
         installer_boot_require(socket_status, "socket setup");
         installer_check_mount("/sock");
+        boot_debug::returned(fbc, BootStep::SocketCheck);
+        boot_debug::begin(fbc, BootStep::ProcMountpoint);
         installer_boot_require(installer::root_prepare_mountpoint("/proc"), "proc mountpoint");
+        boot_debug::returned(fbc, BootStep::ProcMountpoint);
     }
+    else
+        boot_debug::skip(fbc, BootStep::SocketCheck, BootStep::ProcMountpoint);
+    boot_debug::begin(fbc, BootStep::ProcFs);
     procfs_setup();
-    if (installer_mode) installer_check_mount("/proc");
+    boot_debug::returned(fbc, BootStep::ProcFs);
+    if (installer_mode)
+    {
+        boot_debug::begin(fbc, BootStep::ProcCheck);
+        installer_check_mount("/proc");
+        boot_debug::returned(fbc, BootStep::ProcCheck);
+    }
+    else
+        boot_debug::skip(fbc, BootStep::ProcCheck);
     // The installer has no network modules or normal-user session services.
     if (!installer_mode)
     {
+        boot_debug::begin(fbc, BootStep::DnsFs);
         dnsfs_setup();
+        boot_debug::returned(fbc, BootStep::DnsFs);
+        boot_debug::begin(fbc, BootStep::NmFs);
         nmfs_setup();
+        boot_debug::returned(fbc, BootStep::NmFs);
     }
+    else
+        boot_debug::skip(fbc, BootStep::DnsFs, BootStep::NmFs);
+    boot_debug::begin(fbc, BootStep::Stdio);
     stdio_init();
+    boot_debug::returned(fbc, BootStep::Stdio);
 
+    boot_debug::begin(fbc, BootStep::Signals);
     signal_init();
+    boot_debug::returned(fbc, BootStep::Signals);
+    boot_debug::begin(fbc, BootStep::Syscalls);
     init_syscall();
+    boot_debug::returned(fbc, BootStep::Syscalls);
+    boot_debug::begin(fbc, BootStep::Xnet);
     if (int error = xnet_init()) write_serial_fmt("XNet worker initialization failed: %d\n", error);
+    boot_debug::returned(fbc, BootStep::Xnet);
+    boot_debug::begin(fbc, BootStep::Messages);
     init_message();
+    boot_debug::returned(fbc, BootStep::Messages);
+    boot_debug::begin(fbc, BootStep::InputMethod);
     ime_initialize();
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 6, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
+    boot_debug::returned(fbc, BootStep::InputMethod);
+
+    // 驱动初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 6,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
     bool kernel_modules_enabled =
         (BootConfig.boot_flags & (BOOT_FLAG_SAFE_MODE | BOOT_FLAG_DISABLE_KMOD | BOOT_FLAG_INSTALLER)) == 0;
     if (kernel_modules_enabled) {
+        boot_debug::begin(fbc, BootStep::Modules);
         module_setup();
+        boot_debug::returned(fbc, BootStep::Modules);
+        boot_debug::begin(fbc, BootStep::Dlinker);
         dlinker_init();
+        boot_debug::returned(fbc, BootStep::Dlinker);
+        boot_debug::begin(fbc, BootStep::LoadModules);
         load_all_kernel_module();
+        boot_debug::returned(fbc, BootStep::LoadModules);
     } else {
+        boot_debug::skip(fbc, BootStep::Modules, BootStep::LoadModules);
         write_serial_string("BOOT: kernel modules skipped by boot menu\n");
     }
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 6, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
 
+    // 驱动初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 6,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
+
+    boot_debug::begin(fbc, BootStep::SmpReady);
     while (true)
     {
         __asm__ volatile("pause");
+        boot_poll(nanoTime());
         if (__atomic_load_n(&scheduler_is_ready, __ATOMIC_ACQUIRE) ==
             __atomic_load_n(&xsi->cpu_count, __ATOMIC_ACQUIRE))
             break;
     }
+    boot_debug::returned(fbc, BootStep::SmpReady);
 
+    boot_debug::begin(fbc, BootStep::AudioRuntime);
     audio_init();
+    boot_debug::returned(fbc, BootStep::AudioRuntime);
+
+    boot_debug::begin(fbc, BootStep::Reaper);
     init_reaper();
+    boot_debug::returned(fbc, BootStep::Reaper);
     // Publish the permanent TX worker after all CPU queues exist. Bootstrap
     // output remains synchronous until this handoff succeeds.
+    boot_debug::begin(fbc, BootStep::SerialRuntime);
     if (!serial_runtime_start()) write_serial_string("Serial TX worker initialization failed.\n");
+    if (!serial_log_start()) write_serial_string("Serial file worker initialization failed.\n");
+    boot_debug::returned(fbc, BootStep::SerialRuntime);
+    acpi_runtime_start(&BootConfig);
     write_serial_string("Process Reaper is ready\n");
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 7, 7, {0x00, 0xa2, 0xe8}); // 驱动好了来一下
+    if (!xj380_wsod_start()) write_serial_string("WSOD preparation worker failed\n");
+
+    // 运行时工作线程初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 7,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
     if (BootConfig.is_qemu == 1) pr_warn("XJ380 is running under the QEMU/BOCHS.\n");
 
     // create_kernel_thread((void *)tst, NULL, (char *)"1", NULL);
+    boot_debug::begin(fbc, BootStep::StoragePolicy);
     if ((BootConfig.boot_flags & (BOOT_FLAG_SAFE_MODE | BOOT_FLAG_SAFE_STORAGE_IO)) != 0) {
         write_serial_string("AHCI: keeping conservative IO path by boot menu\n");
     } else if (ahci_is_qemu_environment()) {
@@ -809,14 +1179,28 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     } else {
         write_serial_string("AHCI: keeping conservative IO path on vmware/real hardware\n");
     }
+    boot_debug::returned(fbc, BootStep::StoragePolicy);
     if (installer_mode)
     {
+        boot_debug::begin(fbc, BootStep::InstallerEntry);
         installer_boot_require(start_installer_graphics(), "graphics start");
+        boot_debug::returned(fbc, BootStep::InstallerEntry);
+        boot_debug::skip(fbc, BootStep::UserSession, BootStep::UserProcess);
     }
-    else if (!kernel_modules_enabled)
+    else
     {
-        user_session_use_login();
-        create_user_process_from_file((char *)"/apps/system/shell/shell.elf", NULL, NULL);
+        boot_debug::skip(fbc, BootStep::InstallerEntry);
+        if (!kernel_modules_enabled)
+        {
+            boot_debug::begin(fbc, BootStep::UserSession);
+            user_session_use_login();
+            boot_debug::returned(fbc, BootStep::UserSession);
+            boot_debug::begin(fbc, BootStep::UserProcess);
+            create_user_process_from_file((char *)"/apps/system/shell/shell.elf", NULL, NULL);
+            boot_debug::returned(fbc, BootStep::UserProcess);
+        }
+        else
+            boot_debug::skip(fbc, BootStep::UserSession, BootStep::UserProcess);
     }
 
     // delay_s_hp(60);
@@ -825,11 +1209,21 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     // memcpy((void *)utsk, (void *)test_task, 114);
     // create_user_thread((void *)utsk, NULL, (char *)"test_task2", ugp);
 
+    // 初始化完成
+    rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 10,
+         boot_progress_y + 7, {0x00, 0xa2, 0xe8});
 
-    rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7, {0x00, 0xa2, 0xe8}); // 全都好了来一下
+    boot_debug::begin(fbc, BootStep::Scheduler);
+    stop_boot_progress_animation();
+
+    // Publish runtime IRQ policy before any CPU can dispatch a worker. A
+    // pending timer can preempt immediately after STI, before the next store.
+    no_interrupt = false;
     scheduler_start();
     open_interrupt;
-    no_interrupt = false;
+
+    boot_debug::returned(fbc, BootStep::Scheduler);
+    gpu_boot_display_release();
 
     // no_interrupt = true;
     // close_interrupt;

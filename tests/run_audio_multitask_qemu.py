@@ -103,13 +103,14 @@ class NinjaVM(StockVM):
 
     def start(self, environment):
         command = ["./ninja", "justrun"]
-        (self.work / "command.json").write_text(json.dumps({"argv": command,
+        configuration = {"argv": command,
             "environment_overrides": {key: environment[key] for key in
                 ("SUDO", "DEBUG", "KVM", "VDISK_IMAGE", "HDA_CODEC") if key in environment},
             "display": environment.get("DISPLAY_BACKEND", "gtk"),
             "sdl_driver": environment.get("SDL_AUDIODRIVER", "auto"),
             "audio_backend": environment.get("AUDIO_BACKEND", DEFAULT_AUDIO_BACKEND),
-            "codec_override": environment.get("HDA_CODEC")}, indent=2) + "\n")
+            "codec_override": environment.get("HDA_CODEC")}
+        (self.work / "command.json").write_text(json.dumps(configuration, indent=2) + "\n")
         self.process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, bufsize=0, start_new_session=True, env=environment)
         threading.Thread(target=self.read_output, daemon=True).start()
@@ -122,6 +123,10 @@ class NinjaVM(StockVM):
                 if remaining <= 0:
                     raise TimeoutError("No QEMU stdio monitor prompt from ./ninja justrun")
                 self.condition.wait(min(remaining, .2))
+            selected = re.search(rb"(?m)^QEMU audio: selected ([^\r\n]+)", self.output)
+            self.audio_backend = selected.group(1).decode() if selected else configuration["audio_backend"]
+        configuration["audio_backend"] = self.audio_backend
+        (self.work / "command.json").write_text(json.dumps(configuration, indent=2) + "\n")
 
     def monitor(self, command):
         entry = {"command": command, "call_ns": time.monotonic_ns()}
@@ -821,7 +826,7 @@ def main():
     if args.codec is not None:
         environment["HDA_CODEC"] = args.codec
     assert environment.get("SDL_AUDIODRIVER") != "dummy", "Real audio validation cannot use SDL dummy"
-    result = {"passed": False, "entrypoint": ["./ninja", "justrun"], "backend": "sdl",
+    result = {"passed": False, "entrypoint": ["./ninja", "justrun"], "backend": DEFAULT_AUDIO_BACKEND,
               "audio_backend": DEFAULT_AUDIO_BACKEND,
               "codec": args.codec if args.codec is not None else DEFAULT_HDA_CODEC, "codec_override": args.codec,
               "display": args.display, "cpus": 4, "memory_mib": 8192, "debugger_attached": False,
@@ -836,6 +841,8 @@ def main():
         environment["VDISK_IMAGE"] = str(prepare_image(work, args, environment))
         environment["TMPDIR"] = str(work)
         vm.start(environment)
+        result["audio_backend"] = vm.audio_backend
+        result["backend"] = vm.audio_backend.split(",", 1)[0]
         if args.trace and not args.quiet:
             vm.enable_audio_trace()
         result["qemu_audio_trace"] = args.trace and not args.quiet

@@ -11,11 +11,15 @@
 #include <serial_overlay.h>
 #include <syscall/syscall.h>
 #include <user/ctrlmenu.h>
+#include <cpu/lock.h>
+#include <ps2/receive_trace.h>
+#include <ps2/status_probe.h>
 extern mouse_dec ms_dec;
 
 struct keyboard_buf kb_fifo;
 static atom_queue kb_fifo_queue;
 static volatile bool kb_fifo_ready = false;
+static bool kb_replaying_boot;
 static uint8_t kb_synth_buf[KB_BUF_SIZE];
 static uint8_t *kb_synth_head = kb_synth_buf;
 static uint8_t *kb_synth_tail = kb_synth_buf;
@@ -56,6 +60,7 @@ static keyboard_long_press_slot kb_long_press_slots[KB_LONG_PRESS_SLOTS];
 static void keyboard_emit_openxj380_socket(void *regs_ptr, uint64_t error_code, uint8_t raw_scancode,
                                             uint8_t make_code, uint8_t value, bool extended, bool pressed)
 {
+    if (kb_replaying_boot) return;
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380KeyboardInterruptInfo event = {};
     event.regs = regs_ptr;
@@ -123,6 +128,40 @@ enum keyboard_global_shortcut_action
     KeyboardGlobalActionLauncher,
     KeyboardGlobalActionScreenshot,
 };
+
+static constexpr unsigned kb_action_capacity = 32;
+static spin_t kb_action_lock = SPIN_INIT;
+static keyboard_global_shortcut_action kb_actions[kb_action_capacity];
+static unsigned kb_action_head, kb_action_count;
+
+static void keyboard_request_global_action(keyboard_global_shortcut_action action)
+{
+    // IRQ producers only publish a bounded value. In particular, an IRQ may
+    // interrupt an application with restricted credentials or active VFS I/O.
+    spin_lock(&kb_action_lock);
+    if (kb_action_count < kb_action_capacity)
+    {
+        kb_actions[(kb_action_head + kb_action_count) % kb_action_capacity] = action;
+        ++kb_action_count;
+    }
+    spin_unlock(&kb_action_lock);
+}
+
+static bool keyboard_take_global_action(keyboard_global_shortcut_action *action)
+{
+    spin_lock(&kb_action_lock);
+    bool available = kb_action_count != 0;
+    if (available)
+    {
+        *action = kb_actions[kb_action_head];
+        kb_action_head = (kb_action_head + 1) % kb_action_capacity;
+        --kb_action_count;
+    }
+    spin_unlock(&kb_action_lock);
+    return available;
+}
+
+static void keyboard_run_global_action(keyboard_global_shortcut_action action);
 
 struct keyboard_usb_repeat_slot
 {
@@ -470,6 +509,14 @@ extern "C" void keyboard_service_global_shortcuts()
     if (__atomic_exchange_n(&kb_control_center_requested, false, __ATOMIC_ACQ_REL) &&
         user_session_is_ready() && current_user != NULL && current_user->user_type != XUT_Root)
         xj380_launch_control_center(NULL, NULL);
+
+    // The graphics worker owns execution and its kernel credentials. Pop before
+    // doing any launch/window work, and bound each pass so input keeps flowing.
+    keyboard_global_shortcut_action action;
+    for (unsigned handled = 0; handled < kb_action_capacity && keyboard_take_global_action(&action); ++handled)
+    {
+        if (!graphics_permissions_active()) keyboard_run_global_action(action);
+    }
 }
 
 static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
@@ -610,7 +657,7 @@ static bool keyboard_handle_win_shortcut(bool pressed, bool *down_flag,
     if (pressed && kb_fifo.win && !*down_flag)
     {
         *down_flag = true;
-        keyboard_run_global_action(action);
+        keyboard_request_global_action(action);
         return true;
     }
 
@@ -623,7 +670,7 @@ static bool keyboard_handle_screenshot_shortcut(bool pressed)
     if (pressed && kb_fifo.win && kb_fifo.shift && !kb_win_shift_s_down)
     {
         kb_win_shift_s_down = true;
-        keyboard_run_global_action(KeyboardGlobalActionScreenshot);
+        keyboard_request_global_action(KeyboardGlobalActionScreenshot);
         return true;
     }
 
@@ -822,17 +869,23 @@ uint8_t keyboard_code1[256] = {                                                 
     '*', KEY_ALT, ' ', KEY_CAPS, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
     KEY_NUML, KEY_SCROLL, '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.', 0, 0, 0, KEY_F11, KEY_F12};
 
-extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
+// Boot-time AUX queries preserve already queued key bytes. Replay before
+// normal IRQ delivery starts, through the unchanged keyboard decoder.
+static uint8_t boot_keys[256];
+static unsigned boot_key_count;
+extern "C" bool keyboard_preserve_boot_byte(uint8_t value)
 {
-    keyboard_prepare_fifo();
+    if (boot_key_count == sizeof(boot_keys)) return false;
+    boot_keys[boot_key_count++] = value;
+    return true;
+}
 
-    uint8_t x = inb(0x60);
-
+static void keyboard_process_ps2_byte(void *regs_ptr, uint64_t error_code, uint8_t x)
+{
     if (x == 0xe0)
     {
         kb_e0_prefix = true;
         keyboard_emit_openxj380_socket(regs_ptr, error_code, x, 0, 0, true, true);
-        send_eoi();
         return;
     }
 
@@ -845,7 +898,6 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
     {
         keyboard_emit_openxj380_socket(regs_ptr, error_code, x, make_code, 0, extended, pressed);
         kb_e0_prefix = false;
-        send_eoi();
         return;
     }
 
@@ -892,7 +944,6 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
 
     if (key_release)
     {
-        send_eoi();
         return;
     }
 
@@ -900,7 +951,6 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
 
     if (fifo_value == 0)
     {
-        send_eoi();
         return;
     }
 
@@ -910,6 +960,30 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
         atom_push(&kb_fifo_queue, fifo_value);
     }
 
+}
+
+extern "C" void keyboard_replay_boot_bytes()
+{
+    // Boot owner calls once with IRQs/scheduling still disabled. No IRQ decoder
+    // can race this replay, and no provider-hook echo can publish a second key.
+    const auto count = boot_key_count;
+    boot_key_count = 0;
+    kb_replaying_boot = true;
+    for (unsigned i = 0; i < count; ++i) keyboard_process_ps2_byte(NULL, 0, boot_keys[i]);
+    kb_replaying_boot = false;
+}
+
+extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code)
+{
+    ps2_status_read_begin();
+    keyboard_prepare_fifo();
+    auto received = ps2_receive_begin(1, 0, 0, 0, false);
+    received.status = inb(PS2_CMD_PORT);
+    const uint8_t x = inb(0x60);
+    ps2_status_read_end(1, received.cpu, received.sequence, received.begin_ns);
+    received.byte = (received.status & 0x21U) == 0x21U ? x : 0;
+    ps2_receive_end(received, 0, false, 0);
+    keyboard_process_ps2_byte(regs_ptr, error_code, x);
     send_eoi();
 }
 

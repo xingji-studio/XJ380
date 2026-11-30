@@ -1,4 +1,11 @@
+#include <xj380_i18n.h>
 #include "./xapi/include/x3api.h"
+static int g_language;
+static const char *tr(const char *key, const char *fallback)
+{
+    return xapi_Translate(g_language, key, fallback);
+}
+
 // cp537, start!
 
 char buf[400 * 160];
@@ -47,17 +54,18 @@ static int cp537_main_impl(int argc, char *argv[], char *envp[])
     (void)argc;
     (void)argv;
     (void)envp;
+    g_language = xj380_read_language();
     write(1, (char *)"cp357\n", 0);
     XWINDOW window;
     window.width  = 400;
     window.height = 160;
-    window.title  = (char *)"CP537 演示";
+    window.title  = (char *)tr("cp537.title", "CP537 演示");
     // window.sets = NORMAL;
     HDLE handle;
     xapi_CreateWindow(&handle, &window);
     SetMsgPrcor(handle, cp537_MessagePrcor);
 
-    xapi_Button(handle, 0, 0, 0, "测试");
+    xapi_Button(handle, 0, 0, 0, (char *)tr("cp537.button", "测试"));
 
     // 以下颜色用的都是ARGB，不知道用不用调
     xapi_DrawTextTop(handle, 10, 27, (char *)"山地奥斯卡537 2023/8/14 20:35:14", 10, 0x45459eff);

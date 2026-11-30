@@ -189,6 +189,11 @@ static errno_t pseudo_mount(const char *source, vfs_node_t node)
 
 int main(int argc, char **)
 {
+    assert(managed_memory_limit == (256ULL << 20));
+    assert(ram_budget(160, 74485624));
+    assert(ram_budget(2, (256ULL << 20) - 4096 - 2 * 1024));
+    assert(!ram_budget(2, (256ULL << 20) - 4096 - 2 * 1024 + 1));
+    assert(!ram_budget(32769, 0));
     llist_init_head(&fs_metadata_list);
     empty_callbacks.open = [](void *, const char *, vfs_node_t) {};
     empty_callbacks.stat = [](void *, vfs_node_t) -> errno_t { return 0; };

@@ -1,5 +1,6 @@
 """Exercise production account persistence and RSA/PBKDF2 with a host VFS."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,10 @@ class AuthenticationTests(unittest.TestCase):
             work = Path(directory)
             for name in ("xauth.h", "xpaint.h", "xime.h", "permission_types.h"):
                 (work / name).write_bytes((ROOT / "user/xapi/include" / name).read_bytes())
+            catalog = json.loads((ROOT / "translations/zh_CN/ctrlmenu.json").read_text())
+            mappings = "\n".join("if (!strcmp(key, " + json.dumps(key) + ")) return " + json.dumps(value, ensure_ascii=False) + ";"
+                                  for key, value in catalog.items())
+            (work / "cm_catalog.inc").write_text("static const char *xj380_tr_key_lang(int, const char *key) {\n" + mappings + "\nreturn key;\n}\n")
             source = (ROOT / "user/ctrlmenu/cm_account.cpp").read_text()
             (work / "cm_account_production.inc").write_text(re.sub(r"^#include.*$", "", source, flags=re.M))
             binary = work / "account-ui-test"

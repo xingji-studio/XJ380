@@ -25,13 +25,22 @@
 #include <task/scheduler.h>
 #include <user/ctrlmenu.h>
 #include <user/user.h>
+#include <user/ui_language.h>
 #include <xapi_xml.h>
 #include <xapi_json.h>
 #include <clipboard.h>
 
 extern UserInfo *current_user;
 
+// Authentication already links this pure, reentrant SHA-256 implementation.
+// Graphics verifies cataloged font bytes before passing them to stb.
+extern "C" int mbedtls_sha256(const unsigned char *input, size_t length, unsigned char output[32], int is224);
+EXPORT_SYMBOL(mbedtls_sha256);
+EXPORT_SYMBOL(memmove);
+EXPORT_SYMBOL(scheduler_is_enabled);
+
 EXPORT_SYMBOL(screen_capture_begin);
+EXPORT_SYMBOL(ui_language_snapshot);
 EXPORT_SYMBOL(screen_capture_end);
 EXPORT_SYMBOL(screen_capture_register_mapping);
 EXPORT_SYMBOL(screen_capture_post_notice);
@@ -96,6 +105,11 @@ EXPORT_SYMBOL(write_serial_dec);
 EXPORT_SYMBOL(serial_overlay_redraw);
 EXPORT_SYMBOL(serial_overlay_redraw_part);
 EXPORT_SYMBOL(serial_overlay_show_now);
+EXPORT_SYMBOL(serial_overlay_set_target);
+EXPORT_SYMBOL(serial_overlay_set_buffered_target);
+EXPORT_SYMBOL(serial_overlay_present_bounds);
+EXPORT_SYMBOL(serial_overlay_present_frame);
+EXPORT_SYMBOL(serial_overlay_present_generation);
 EXPORT_SYMBOL(serial_overlay_request_toggle);
 EXPORT_SYMBOL(serial_overlay_service_visibility);
 EXPORT_SYMBOL(utflen);

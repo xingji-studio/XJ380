@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,6 +129,7 @@ int main()
                                'errno_t vfs_resize(', 'errno_t vfs_resize_fast(']) + '\n' + rename
         with tempfile.TemporaryDirectory(prefix='xj380-settings-notice-') as directory:
             work = Path(directory)
+            prepare_i18n(work, snapshot=True)
             (work / 'settings_base.inc').write_text(base)
             for name, path in [
                 ('permissions_api.inc', 'include/user/permissions.h'),
@@ -144,7 +146,7 @@ int main()
             binary = work / 'settings-notice'
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-Wno-unused-function', '-pthread', '-fsanitize=address,undefined',
-                            '-fno-pie', '-no-pie', '-I', str(work),
+                            '-fno-pie', '-no-pie', '-include', str(work / 'host_i18n.h'), '-I', str(work),
                             str(ROOT / 'tests/settings_notice_harness.cpp'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0',

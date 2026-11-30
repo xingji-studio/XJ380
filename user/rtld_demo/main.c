@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Deliberately uses the native dynamic CRT rather than the static XAPI CRT.
 #include "demo.h"
+#include "../../include/user/i18n.h"
+#include "../xapi/include/xi18n.h"
 
 extern int demo_missing(void) __attribute__((weak));
 static int local_data = 7;
@@ -19,7 +21,11 @@ int main(int argc, char **argv, char **envp)
     if (argc < 0 || !argv || argv[argc] || !envp) return fail("initial stack", 1);
     if (argc > 2)
     {
-        demo_report("Usage: /user/rtld-demo.elf [result-file]\n");
+        // The probe retains its independent CRT. Pure catalog lookup and one
+        // read-only syscall add no XAPI startup or permission side effects.
+        long language = rtld_syscall(XJ380_GET_UI_LANGUAGE_SYSCALL, 0, 0, 0, 0, 0, 0);
+        demo_report(xj380_translate(language >= 0 && language < XJ380_LANGUAGE_COUNT ? (int)language : 0,
+                                    "rtld_demo.usage", "Usage: /user/rtld-demo.elf [result-file]\n"));
         return 1;
     }
     if (argc > 1)

@@ -50,6 +50,7 @@ class BoundRootSelectionTests(unittest.TestCase):
         markers = ["static void partition_dump_prefix(", "static bool partition_read_exact(",
                    "void format_guid(", "bool is_partition_used(", "static bool partition_lba_range_is_valid(",
                    "static bool partition_guid_present(", "static uint32_t partition_crc32(",
+                   "static bool partition_gpt_image_backup_matches(",
                    "static bool partition_gpt_is_strict(", "static bool parse_gpt_partitions(",
                    "static bool try_gpt_at_lba1(", "bool parser_block_device(",
                    "static int partition_select_bound_root(", "static int partition_mount_bound_root(",
@@ -59,12 +60,13 @@ class BoundRootSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-bound-selector-") as directory:
             work = Path(directory)
             (work / "partition_types.inc").write_text(types)
+            (work / "usb_boot_diagnostics.h").write_bytes((ROOT / "OpenXJ380/include/usb_boot_diagnostics.h").read_bytes())
             identity = function("struct PartitionGptIdentity") + ";\n"
             (work / "partition_production.inc").write_text("\n".join(function(marker) for marker in markers))
             (work / "partition_identity.inc").write_text(identity)
             (work / "disk.img").write_bytes(disk_fixture())
             binary = work / "selector"
-            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            subprocess.run(["clang++", "-std=c++17", "-DXHCI_BUILTIN", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
                             "-iquote", str(ROOT / "OpenXJ380/include/efi"),
                             str(ROOT / "tests/bound_root_selection_harness.cpp"), "-o", str(binary)], check=True)

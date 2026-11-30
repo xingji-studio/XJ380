@@ -10,6 +10,7 @@
 #include <xj380_i18n.h>
 
 static HDLE     g_window        = 0;
+static int      g_language      = 0;
 static UINT32   g_screen_width  = 0;
 static UINT32   g_screen_height = 0;
 static XCOLORA *g_capture       = NULL;
@@ -179,9 +180,10 @@ static void send_capture_notification(bool success, const char *path)
     XApiNotificationRequest notification;
     memset(&notification, 0, sizeof(notification));
     notification.title =
-        xj380_tr(success ? "截图已保存" : "截图保存失败", success ? "Screenshot saved" : "Screenshot failed");
+        (char *)(success ? xj380_tr_key_lang(g_language, "snippingtool.text.screenshot_saved", "截图已保存") :
+                        xj380_tr_key_lang(g_language, "snippingtool.text.screenshot_failed", "截图保存失败"));
     notification.text =
-        (char *)(success ? path : xj380_tr("无法写入桌面目录。", "Could not write to the desktop folder."));
+        (char *)(success ? path : (char *)xj380_tr_key_lang(g_language, "snippingtool.text.could_not_write_to_the_desktop_folder", "无法写入桌面目录。"));
     notification.builtin_icon = success ? XNOTIFY_ICON_SUCCESS : XNOTIFY_ICON_ERROR;
     xapi_SendNotification(&notification);
 }
@@ -277,8 +279,7 @@ static void draw_overlay()
 {
     xapi_DrawRect(g_window, 0, 0, g_screen_width - 1, g_screen_height - 1, 0x17203388, true);
     xapi_DrawMonoTextTop(g_window, 16, 16,
-                   xj380_tr("拖选区域 | Enter：保存全屏 | Esc：取消",
-                            "Drag to select | Enter: save full screen | Esc: cancel"),
+                   (char *)xj380_tr_key_lang(g_language, "snippingtool.text.drag_to_select_enter_save_full_screen_esc_cancel", "拖选区域 | Enter：保存全屏 | Esc：取消"),
                    0xffffffff);
     if (g_dragging || g_end_x != g_start_x || g_end_y != g_start_y)
     {
@@ -371,6 +372,7 @@ static int snippingtool_main_impl(int argc, char *argv[], char *envp[])
 {
     (void)envp;
 
+    g_language = xj380_read_language();
     if (!capture_screen()) return 1;
     if (argc > 1 && argv != NULL && argv[1] != NULL && strcmp(argv[1], "--fullscreen") == 0)
         finish_capture(true);
@@ -385,7 +387,7 @@ static int snippingtool_main_impl(int argc, char *argv[], char *envp[])
     }
     XWINDOW window;
     memset(&window, 0, sizeof(window));
-    window.title = xj380_tr("截图工具", "Snipping Tool");
+    window.title = (char *)xj380_tr_key_lang(g_language, "snippingtool.text.snipping_tool", "截图工具");
     window.sets  = XWIN_FULL_SCR;
     xapi_CreateWindow(&g_window, &window);
     if (g_window == 0)

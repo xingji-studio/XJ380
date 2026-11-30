@@ -29,6 +29,8 @@ class ImageLayoutTests(unittest.TestCase):
                 copy(source, target)
 
         with mock.patch.object(build, "cp", side_effect=copy_artifact), \
+             mock.patch.object(build, "stage_terminal_runtime"), \
+             mock.patch.object(build, "verify_terminal_runtime"), \
              mock.patch.dict(os.environ, {"BF_DIR": str(destination / "no-bf")}):
             if installer:
                 run = build.run
@@ -75,6 +77,11 @@ class ImageLayoutTests(unittest.TestCase):
                 if executable.parent == image / "apps/xingji-pinyin":
                     self.assertEqual({p.name for p in executable.parent.glob("*.elf")},
                                      {"inmeth_pinyin.elf", "settings.elf"})
+                elif executable.parent == image / "apps/native-dynamic-demo":
+                    # The three existing native loader/TLS demos deliberately
+                    # share their documented application boundary.
+                    self.assertEqual({p.name for p in executable.parent.glob("*.elf")},
+                                     {"native-dynamic-demo.elf", "native-tls-demo.elf", "native-cxx-tls-demo.elf"})
                 else:
                     self.assertEqual(len(list(executable.parent.glob("*.elf"))), 1)
             self.assertFalse((image / "apps/xingji-pinyin/inmeth_pinyin").exists())
@@ -84,11 +91,12 @@ class ImageLayoutTests(unittest.TestCase):
                              (ROOT / "docs/PERMISSIONS_TESTING.md").read_bytes())
             self.assertFalse((image / "mod").exists())
             self.assertTrue((image / "system/mod/graphics.sys").is_file())
-            for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "foxland/peek.png",
+            for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "font/XJ380L.ttf", "font/XJ380B.ttf", "foxland/peek.png",
                          "icon/xphoton.png", "theme/skyglass/top.png", "xj380.png", "xingji.png"):
                 self.assertTrue((image / "system/resources" / path).is_file(), path)
             for old in ("font", "icon", "theme", "foxland", "xj380.png", "xingji.png"):
                 self.assertFalse((image / "system" / old).exists(), old)
+            self.assertTrue((image / "system/licenses/fonts/FONTS.json").is_file())
 
     def test_installer_uses_the_same_private_directories_and_resources(self):
         with tempfile.TemporaryDirectory(prefix="xj380-installer-layout-") as temporary:
@@ -98,6 +106,7 @@ class ImageLayoutTests(unittest.TestCase):
             self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
             for path in ("apps/installer/installer.elf", "apps/system/shell/shell.elf",
                          "apps/system/filedlg/filedlg.elf", "system/resources/font/XJ380F.ttf",
+                         "system/resources/font/XJ380L.ttf", "system/resources/font/XJ380B.ttf",
                          "system/resources/theme/skyglass/top.png", "system/resources/icon/folder.png"):
                 self.assertTrue((image / path).is_file(), path)
 

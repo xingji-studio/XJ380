@@ -332,6 +332,8 @@ int main(int argc, char **argv)
             { value.mode = mode; assert(jobs_queue(target, &value, &job) == -EOPNOTSUPP); }
             value = request(); value.language = 0; assert(jobs_queue(target, &value, &job) == -EOPNOTSUPP);
             value = request(); value.components = 0; assert(jobs_queue(target, &value, &job) == -EOPNOTSUPP);
+            value = request(); value.filesystem = 1; assert(jobs_queue(target, &value, &job) == -EOPNOTSUPP);
+            assert(!job && !backend_io);
         }
         user.admin = false;
         assert(jobs_release_target(target) == 0); // Cleanup does not need restored privilege.

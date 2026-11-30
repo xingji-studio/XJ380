@@ -63,6 +63,7 @@ UINT64 strcmp(char *from_str, char *cmp_str);
 
 UINT64 part_strcmp(char *from_str, char *cmp_str, UINT64 size);
 
+// Returned storage remains valid until the next Hex2Char call.
 char *Hex2Char(unsigned long long hex);
 
 char *Dec2Char(unsigned long long dec);

@@ -1,5 +1,7 @@
 #include <net/xnet_provider.h>
 #include <user/permissions.h>
+#include <user/ui_language.h>
+#include <xi18n.h>
 #include <mm/uaccess.h>
 #include <screen_capture.h>
 #include <xtext.h>
@@ -28,6 +30,8 @@
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
 #include <syscall/file_io_scope.h>
+#include <task/termination.h>
+#include <user/linux_trace.h>
 #include <task/poll.h>
 #include <clipboard.h>
 #include <audio.h>
@@ -37,6 +41,7 @@
 extern uint64_t do_xapi_FileDialog(uint64_t mode, uint64_t title, uint64_t initial_path,
                                    uint64_t out_path, uint64_t out_size);
 extern uint64_t do_xapi_QueryMountInfo(uint64_t path, uint64_t info);
+extern uint64_t do_xapi_EnumMountPoints(uint64_t points, uint64_t capacity);
 
 // MSR寄存器地址定义
 #define MSR_EFER         0xC0000080 // EFER MSR寄存器
@@ -103,6 +108,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_FCNTL: return "fcntl";
     case SYS_FLOCK: return "flock";
     case SYS_UMOUNT2: return "umount2";
+    case SYS_MOUNT: return "mount";
     case SYS_SYNC: return "sync";
     case SYS_FSYNC: return "fsync";
     case SYS_FDATASYNC: return "fdatasync";
@@ -255,6 +261,7 @@ static bool dispatch_preemptible_graphics(uint64_t number, X64_REGS *regs)
 // regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9
 extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 {
+    KernelBoundaryScope kernel_boundary;
     regs->rip    = regs->rcx;
     regs->cs     = SELECTOR_USER_CS;
     regs->rflags = regs->r11;
@@ -310,6 +317,35 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_CLOSE_RANGE: regs->rax = (uint64_t)sys_close_range(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_POLL:
         regs->rax = (uint64_t)sys_poll((struct pollfd *)regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_ACCEPT4:
+        regs->rax = (uint64_t)sys_accept4((int)regs->rdi, (struct sockaddr *)regs->rsi,
+                                         (socklen_t *)regs->rdx, (int)regs->r10, 0, 0, regs);
+        break;
+    case SYS_SCHED_GETPARAM:
+        regs->rax = (uint64_t)sys_sched_getparam((int)regs->rdi, (int *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_SCHED_GETSCHEDULER:
+        regs->rax = (uint64_t)sys_sched_getscheduler((int)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_INOTIFY_INIT:
+        regs->rax = (uint64_t)sys_inotify_init(0, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_INOTIFY_INIT1:
+        regs->rax = (uint64_t)sys_inotify_init1((int)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_INOTIFY_ADD_WATCH:
+        regs->rax = (uint64_t)sys_inotify_add_watch((int)regs->rdi, (char *)regs->rsi,
+                                                  (uint32_t)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_INOTIFY_RM_WATCH:
+        regs->rax = (uint64_t)sys_inotify_rm_watch((int)regs->rdi, (int)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_EVENTFD:
+        regs->rax = (uint64_t)sys_eventfd((uint32_t)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_EVENTFD2:
+        regs->rax = (uint64_t)sys_eventfd2((uint32_t)regs->rdi, (int)regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_EPOLL_CREATE:
         regs->rax = (uint64_t)sys_epoll_create(regs->rdi, 0, 0, 0, 0, 0, regs);
@@ -393,6 +429,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_FCNTL: regs->rax = (uint64_t)sys_fcntl(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_FLOCK: regs->rax = (uint64_t)sys_flock(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_UMOUNT2: regs->rax = (uint64_t)sys_umount2(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
+    case SYS_MOUNT:
+        regs->rax = sys_mount((char *)regs->rdi, (char *)regs->rsi, (char *)regs->rdx, regs->r10,
+                              (void *)regs->r8, 0, regs);
+        break;
     case SYS_SYNC: regs->rax = (uint64_t)sys_sync(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_FSYNC: regs->rax = (uint64_t)sys_fsync(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_FDATASYNC: regs->rax = (uint64_t)sys_fdatasync(regs->rdi, 0, 0, 0, 0, 0, regs); break;
@@ -425,6 +465,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_SCHED_GETAFFINITY:
         regs->rax = (uint64_t)sys_sched_getaffinity(regs->rdi, regs->rsi, (void *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_GETCPU:
+        regs->rax = (uint64_t)sys_getcpu((uint32_t *)regs->rdi, (uint32_t *)regs->rsi, (void *)regs->rdx,
+                                        0, 0, 0, regs);
         break;
     case SYS_DUP: regs->rax = (uint64_t)sys_dup(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_DUP2: regs->rax = (uint64_t)sys_dup2(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
@@ -792,6 +836,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)(int64_t)(regs->rdi > XPERM_ALL ? -EINVAL : permissions_request(regs->rdi));
         break;
     case XAPI_GET_CURRENT_USER: do_xapi_GetCurrentUser(regs->rdi); break;
+    case XJ380_GET_UI_LANGUAGE_SYSCALL: regs->rax = (uint64_t)ui_language_snapshot(); break;
+    case XJ380_GET_LOGIN_LANGUAGE_SYSCALL: regs->rax = do_xapi_GetLoginLanguage(regs->rdi); break;
     case XAPI_SLEEP: do_xapi_Sleep(regs->rdi); break;
     case XAPI_GET_TIME_X: do_xapi_GetTimeX(regs->rdi); break;
     case XAPI_GET_CPU_MODEL: get_cpu_name((char *)regs->rdi); break;
@@ -803,10 +849,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_POWER_ACTION:
-        if (!OpenXJ380Socket_DispatchSyscall(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
+        // Power shutdown may evaluate AML and service EC work. Keep the same
+        // preemptible task context as the rest of the graphics syscall path;
+        // the direct shortcut bridge already runs from that context.
+        if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
         break;
     case XAPI_RUN:
     case XAPI_RUN_ARGS:
+    case XAPI_RUN_ENV:
+    case XAPI_ENVIRONMENT:
     case XAPI_SPAWN_INHERITED:
     {
         // The loader writes through the target page directory's physical
@@ -815,6 +866,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         if (syscall_number == XAPI_RUN) do_xapi_Run((char *)regs->rdi);
         else if (syscall_number == XAPI_RUN_ARGS)
             regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi);
+        else if (syscall_number == XAPI_RUN_ENV)
+            regs->rax = do_xapi_RunEnv((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
+        else if (syscall_number == XAPI_ENVIRONMENT)
+            regs->rax = do_xapi_Environment(regs->rdi, regs->rsi, regs->rdx);
         else regs->rax = do_xapi_SpawnInherited((char *)regs->rdi, (char **)regs->rsi);
         break;
     }
@@ -826,11 +881,24 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = do_xapi_QueryMountInfo(regs->rdi, regs->rsi);
         break;
     }
+    case XAPI_ENUM_MOUNT_POINTS:
+    {
+        FileIoSyscallScope scope(SYS_STATFS);
+        regs->rax = do_xapi_EnumMountPoints(regs->rdi, regs->rsi);
+        break;
+    }
     case XAPI_REQUEST_SPECIAL_PERMISSION: regs->rax = do_xapi_RequestSpecialPermission(regs->rdi); break;
     case XAPI_REQUEST_FILE_ACCESS: regs->rax = do_xapi_RequestFileAccess(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
-    case XAPI_FLUSH_TIME: do_xapi_FlushTime(); break;
+    case XAPI_FLUSH_TIME:
+    {
+        // Reloading the authenticated user's persisted preferences may block
+        // in VFS. Match the existing native-file syscall IRQ boundary.
+        FileIoSyscallScope scope(SYS_OPEN);
+        do_xapi_FlushTime();
+        break;
+    }
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;
@@ -894,6 +962,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         write_serial_string("\n");
         break;
     }
+#if CONFIG_TRACE_LINUX_VM
+    if ((int64_t)regs->rax < 0 && (syscall_number == SYS_MMAP || syscall_number == SYS_MPROTECT || syscall_number == SYS_MADVISE ||
+        syscall_number == SYS_MUNMAP || syscall_number == SYS_STATX ||
+        (syscall_number >= 142 && syscall_number <= 148)))
+    {
+        write_serial_fmt("[linux-vm] nr=%llu args=%llx,%llx,%llx,%llx,%llx,%llx result=%llx\n",
+                         syscall_number, regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9, regs->rax);
+    }
+#endif
     // Restore the syscall entry IRQ state before signal/TLS return bookkeeping.
     file_io.finish();
     if (debug_trace_xbps_task() && (int64_t)regs->rax < 0)
@@ -919,6 +996,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                          debug_syscall_name(syscall_number),
                          (long long)regs->rax);
     }
+    kernel_boundary.finish();
     signal_deliver_pending(regs);
     tcb_t return_task = get_current_task();
     if (return_task != NULL && return_task->task_level == TASK_APPLICATION_LEVEL)

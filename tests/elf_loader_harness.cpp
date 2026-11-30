@@ -52,7 +52,13 @@ struct process_control_block
 using pcb_t = process_control_block *;
 struct task { pcb_t parent_group; };
 using tcb_t = task *;
-struct File { std::vector<uint8_t> bytes; uint64_t size; };
+struct File
+{
+    std::vector<uint8_t> bytes;
+    uint64_t size;
+    uint64_t inode = 1;
+    unsigned type = 1, fsid = 2;
+};
 using vfs_node_t = File *;
 static page_directory_t parent, unrelated;
 static process_control_block caller{&parent};
@@ -62,6 +68,8 @@ static bool interrupts_enabled = true;
 static unsigned scheduler_depth, preemptions, lazy_faults;
 static int missing_page = -1;
 static int alloc_failure = -1, map_failure = -1, permission_failure = -1, vma_failure = -1;
+static int file_read_error;
+static bool file_short_read;
 static unsigned held_locks;
 static bool entropy_available = true;
 static uint64_t random_value = 0x123456;
@@ -196,10 +204,18 @@ static File *vfs_open(const char *path)
 { preempt(); auto found = files.find(path); return found == files.end() ? nullptr : &found->second; }
 static void vfs_close(File *) { preempt(); }
 static size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
-{ preempt(); assert(offset + length <= file->size); std::memcpy(out, file->bytes.data() + offset, length); return length; }
+{
+    preempt();
+    if (file_read_error) return size_t(-1);
+    assert(offset + length <= file->size);
+    if (file_short_read && length) --length;
+    std::memcpy(out, file->bytes.data() + offset, length);
+    return length;
+}
 static void write_serial_fmt(const char *, ...) { preempt(); }
+static int permissions_file_error() { return file_read_error; }
 static void pr_warn(const char *) { preempt(); }
-static bool get_hardware_random_bytes(void *buffer, size_t size)
+static bool get_secure_random_bytes(void *buffer, size_t size)
 {
     preempt();
     assert(size == sizeof(random_value));
@@ -267,6 +283,23 @@ static void check_epf_interpreter();
 
 int main()
 {
+    // A denied read must retain its VFS errno; a genuine short read is EIO.
+    // Both paths release the complete temporary file image without publishing it.
+    File rejected = executable();
+    uint8_t *rejected_image = nullptr;
+    uint64_t rejected_size = 0;
+    for (int error : {EACCES, EIO})
+    {
+        file_read_error = error;
+        assert(read_vfs_file(&rejected, &rejected_image, &rejected_size) == -error);
+        assert(!rejected_image && !rejected_size && owned_frames.empty());
+    }
+    file_read_error = 0;
+    file_short_read = true;
+    assert(read_vfs_file(&rejected, &rejected_image, &rejected_size) == -EIO);
+    assert(!rejected_image && !rejected_size && owned_frames.empty());
+    file_short_read = false;
+
     // Identical parent virtual addresses must remain untouched, even while
     // every mapping/translation/allocation simulates a timer task switch.
     uint64_t parent_page = alloc_frames(1);

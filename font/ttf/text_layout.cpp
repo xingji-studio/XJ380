@@ -2,6 +2,7 @@
 #include <cpu/lock.h>
 #include <krlibc.h>
 #include <ttf.h>
+#include <ttf_font.h>
 
 extern stbtt_fontinfo font;
 extern stbtt_fontinfo font_c;
@@ -17,17 +18,38 @@ int pixel_round(float value)
 int maximum(int a, int b) { return a > b ? a : b; }
 int minimum(int a, int b) { return a < b ? a : b; }
 
-bool valid_style(const XTextStyle *style)
+bool valid_style(const XTextStyle *style, bool specified = false)
 {
-    return style && style->font <= XTEXT_FONT_MONO && style->size > 0 && style->size <= 256 &&
+    return style && (style->font <= XTEXT_FONT_BOLD || (specified && style->font == XTEXT_FONT_SPECIFY)) &&
+           style->size > 0 && style->size <= 256 &&
            style->unit <= XTEXT_SIZE_EM_PIXELS && style->anchor <= XTEXT_ANCHOR_LINE_TOP &&
            style->reference <= XTEXT_REFERENCE_HAN && style->reserved == 0;
 }
 
-stbtt_fontinfo *face(const XTextStyle &style)
+struct LayoutFace
 {
-    return style.font == XTEXT_FONT_MONO ? &font_c : &font;
-}
+    TTFFontFace face = {};
+    bool owned = false, valid = false;
+
+    LayoutFace(const XTextStyle &style, const TTFFontFace *selected)
+    {
+        if (selected)
+        {
+            face = *selected;
+            valid = face.info && face.info->data && face.info->numGlyphs > 0 && face.role <= XTEXT_FONT_BOLD;
+        }
+        else
+        {
+            owned = true;
+            valid = ttf_font_acquire(style.font, &face) == 0;
+        }
+    }
+
+    ~LayoutFace()
+    {
+        if (owned) ttf_font_release(&face);
+    }
+};
 
 float font_scale(const XTextStyle &style, const stbtt_fontinfo *info)
 {
@@ -35,9 +57,49 @@ float font_scale(const XTextStyle &style, const stbtt_fontinfo *info)
                                             : stbtt_ScaleForPixelHeight(info, (float)style.size * 2.0f);
 }
 
+struct LayoutGlyph
+{
+    stbtt_fontinfo *info;
+    int index;
+    float scale, advance;
+    bool fallback;
+};
+
+LayoutGlyph layout_glyph(const XTextStyle &style, stbtt_fontinfo *primary, int rune, int cell_width)
+{
+    LayoutGlyph result = {primary, stbtt_FindGlyphIndex(primary, rune), font_scale(style, primary), 0, false};
+    // The bundled mono face covers only a subset of CJK and Latin. Reuse the
+    // trusted UI face for missing translated glyphs, retaining terminal cells.
+    if (!result.index && style.font == XTEXT_FONT_MONO && font.data && font.numGlyphs > 0)
+    {
+        int alternate = stbtt_FindGlyphIndex(&font, rune);
+        if (alternate)
+        {
+            result.info = &font;
+            result.index = alternate;
+            result.scale = font_scale(style, &font);
+            result.fallback = true;
+            bool wide = (rune >= 0x1100 && rune <= 0x115f) || (rune >= 0x2e80 && rune <= 0xa4cf) ||
+                        (rune >= 0xac00 && rune <= 0xd7a3) || (rune >= 0xf900 && rune <= 0xfaff) ||
+                        (rune >= 0xff01 && rune <= 0xff60) || (rune >= 0xffe0 && rune <= 0xffe6) ||
+                        (rune >= 0x20000 && rune <= 0x3fffd);
+            result.advance = (float)(cell_width * (wide ? 2 : 1));
+            int alternate_advance, bearing;
+            stbtt_GetGlyphHMetrics(&font, alternate, &alternate_advance, &bearing);
+            if (alternate_advance == 0) result.advance = 0; // Combining marks retain their zero advance.
+            return result;
+        }
+    }
+    int advance, bearing;
+    stbtt_GetGlyphHMetrics(primary, result.index, &advance, &bearing);
+    result.advance = advance * result.scale;
+    return result;
+}
+
 struct CachedMetrics
 {
     const unsigned char *data;
+    uint64_t generation;
     XTextStyle style;
     XTextMetrics metrics;
 };
@@ -82,13 +144,13 @@ bool reference_coverage(stbtt_fontinfo *info, float scale, int codepoint, int *t
     return true;
 }
 
-bool get_font_metrics(const XTextStyle &style, XTextMetrics *out)
+bool get_font_metrics(const XTextStyle &style, const TTFFontFace &selected, XTextMetrics *out)
 {
-    stbtt_fontinfo *info = face(style);
+    stbtt_fontinfo *info = selected.info;
     if (!info->data || info->numGlyphs <= 0) { return false; }
     spin_lock(&cache_lock);
     for (const CachedMetrics &entry : cache) {
-        if (entry.data == info->data && same_style(entry.style, style)) {
+        if (entry.data == info->data && entry.generation == selected.generation && same_style(entry.style, style)) {
             *out = entry.metrics;
             spin_unlock(&cache_lock);
             return true;
@@ -112,7 +174,7 @@ bool get_font_metrics(const XTextStyle &style, XTextMetrics *out)
         have = reference_coverage(info, scale, 'H', &top, &bottom, &failed);
     }
     if (style.reference == XTEXT_REFERENCE_HAN ||
-        (style.reference == XTEXT_REFERENCE_AUTO && style.font == XTEXT_FONT_UI)) {
+        (style.reference == XTEXT_REFERENCE_AUTO && style.font != XTEXT_FONT_MONO)) {
         int han_top, han_bottom;
         if (reference_coverage(info, scale, 0x7530, &han_top, &han_bottom, &failed)) {
             top = have ? minimum(top, han_top) : han_top;
@@ -131,7 +193,7 @@ bool get_font_metrics(const XTextStyle &style, XTextMetrics *out)
     result.ch_width = maximum(1, pixel_round(advance * scale));
 
     spin_lock(&cache_lock);
-    cache[cache_next] = {info->data, style, result};
+    cache[cache_next] = {info->data, selected.generation, style, result};
     cache_next = (cache_next + 1) % (sizeof(cache) / sizeof(cache[0]));
     spin_unlock(&cache_lock);
     *out = result;
@@ -172,6 +234,7 @@ struct Bounds
 struct Paint
 {
     SHEET *sheet;
+    SHEET_BUFFER *overlay;
     int64_t origin_x, origin_y;
     int left, top, right, bottom;
     SHEET_BUFFER color;
@@ -198,8 +261,28 @@ bool paint_glyph(Paint &paint, stbtt_fontinfo *info, float scale, int glyph, int
         for (int64_t col = left; col < right; ++col) {
             unsigned char alpha = mask[(row - gy - y0) * width + col - gx - x0];
             if (!alpha) { continue; }
-            size_t index = (size_t)row * paint.sheet->width + col;
-            pixels[index] = LCD_AlphaBlend(paint.color, pixels[index], alpha);
+            if (paint.overlay)
+            {
+                auto &pixel = paint.overlay[(row - paint.top) * (paint.right - paint.left) + col - paint.left];
+                // Fold glyph coverage into source alpha with the same rounding as LCD_AlphaBlend.
+                const uint8_t effective = (uint32_t(paint.color.a) * alpha + 127) / 255;
+                if (effective)
+                {
+                    // Overlapping glyphs must round each blend against the real destination.
+                    // Reject the overlay before recording any of it and let the caller draw on CPU.
+                    if (pixel.a)
+                    {
+                        free(mask);
+                        return false;
+                    }
+                    pixel = {paint.color.r, paint.color.g, paint.color.b, effective};
+                }
+            }
+            else
+            {
+                size_t index = (size_t)row * paint.sheet->width + col;
+                pixels[index] = LCD_AlphaBlend(paint.color, pixels[index], alpha);
+            }
             paint.dirty.add((int)(col - paint.origin_x), (int)(row - paint.origin_y),
                             (int)(col - paint.origin_x + 1), (int)(row - paint.origin_y + 1));
         }
@@ -210,11 +293,11 @@ bool paint_glyph(Paint &paint, stbtt_fontinfo *info, float scale, int glyph, int
 
 // The same fractional pen, kerning, controls and anchor drive measurement and paint.
 // Clip only coverage at the end; a clipped prefix must not change subsequent positions.
-bool layout(const XTextStyle &style, const char *text, XTextMetrics *metrics, Paint *paint)
+bool layout(const XTextStyle &style, stbtt_fontinfo *info, const char *text, XTextMetrics *metrics, Paint *paint)
 {
     if (!text) { return true; }
-    stbtt_fontinfo *info = face(style);
-    float scale = font_scale(style, info), pen = 0;
+    float pen = 0;
+    stbtt_fontinfo *previous_face = nullptr;
     int previous = 0, line_y = anchor_baseline(style, *metrics), advance = 0;
     Bounds bounds = {};
     unsigned bytes = 0;
@@ -238,18 +321,18 @@ bool layout(const XTextStyle &style, const char *text, XTextMetrics *metrics, Pa
             continue;
         }
         if (rune < 32 || rune == 127) { continue; }
-        int glyph = stbtt_FindGlyphIndex(info, rune);
-        if (previous) { pen += stbtt_GetGlyphKernAdvance(info, previous, glyph) * scale; }
+        LayoutGlyph glyph = layout_glyph(style, info, rune, metrics->ch_width);
+        if (previous && previous_face == glyph.info && !glyph.fallback)
+            pen += stbtt_GetGlyphKernAdvance(glyph.info, previous, glyph.index) * glyph.scale;
         int x0, y0, x1, y1;
-        stbtt_GetGlyphBitmapBox(info, glyph, scale, scale, &x0, &y0, &x1, &y1);
+        stbtt_GetGlyphBitmapBox(glyph.info, glyph.index, glyph.scale, glyph.scale, &x0, &y0, &x1, &y1);
         int px = pixel_round(pen);
         bounds.add(px + x0, line_y + y0, px + x1, line_y + y1);
         if (paint && x1 > x0 && y1 > y0 &&
-            !paint_glyph(*paint, info, scale, glyph, px, line_y, x0, y0, x1, y1)) { return false; }
-        int glyph_advance, bearing;
-        stbtt_GetGlyphHMetrics(info, glyph, &glyph_advance, &bearing);
-        pen += glyph_advance * scale;
-        previous = glyph;
+            !paint_glyph(*paint, glyph.info, glyph.scale, glyph.index, px, line_y, x0, y0, x1, y1)) { return false; }
+        pen += glyph.advance;
+        previous = glyph.index;
+        previous_face = glyph.fallback ? nullptr : glyph.info;
         if (pen < -16777216.0f || pen > 16777216.0f || line_y > 16777216) { return false; }
     }
     metrics->advance_x = maximum(advance, pixel_round(pen));
@@ -271,16 +354,37 @@ uint32_t packed_color(SHEET_BUFFER color)
 
 bool ttf_text_metrics(const XTextStyle *style, const char *text, XTextMetrics *metrics)
 {
-    if (!valid_style(style) || !metrics || !get_font_metrics(*style, metrics)) { return false; }
-    return layout(*style, text, metrics, nullptr);
+    return ttf_text_metrics(style, text, metrics, nullptr);
+}
+
+bool ttf_text_metrics(const XTextStyle *style, const char *text, XTextMetrics *metrics, const TTFFontFace *selected)
+{
+    if (!valid_style(style, selected != nullptr) || !metrics) return false;
+    LayoutFace lease(*style, selected);
+    if (!lease.valid) return false;
+    XTextStyle resolved = *style;
+    resolved.font = lease.face.role;
+    if (!get_font_metrics(resolved, lease.face, metrics)) return false;
+    return layout(resolved, lease.face.info, text, metrics, nullptr);
 }
 
 bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_offset, XTextMetrics *metrics)
 {
-    if (!text || !valid_style(style) || !metrics || byte_offset > 262144 ||
-        !get_font_metrics(*style, metrics)) { return false; }
-    stbtt_fontinfo *info = face(*style);
-    float scale = font_scale(*style, info), pen = 0;
+    return ttf_text_position(style, text, byte_offset, metrics, nullptr);
+}
+
+bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_offset, XTextMetrics *metrics,
+                       const TTFFontFace *selected)
+{
+    if (!text || !valid_style(style, selected != nullptr) || !metrics || byte_offset > 262144) return false;
+    LayoutFace lease(*style, selected);
+    if (!lease.valid) return false;
+    XTextStyle resolved = *style;
+    resolved.font = lease.face.role;
+    if (!get_font_metrics(resolved, lease.face, metrics)) return false;
+    stbtt_fontinfo *info = lease.face.info;
+    float pen = 0;
+    stbtt_fontinfo *previous_face = nullptr;
     unsigned offset = 0, glyphs = 0;
     int previous = 0;
     while (*text) {
@@ -288,8 +392,13 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
         Rune rune;
         int count = chartorune(&rune, text);
         if (count <= 0 || count > 4 || offset > byte_offset) { return false; }
-        int glyph = rune >= 32 && rune != 127 ? stbtt_FindGlyphIndex(info, rune) : 0;
-        if (rune >= 32 && rune != 127 && previous) { pen += stbtt_GetGlyphKernAdvance(info, previous, glyph) * scale; }
+        LayoutGlyph glyph = {};
+        if (rune >= 32 && rune != 127)
+        {
+            glyph = layout_glyph(resolved, info, rune, metrics->ch_width);
+            if (previous && previous_face == glyph.info && !glyph.fallback)
+                pen += stbtt_GetGlyphKernAdvance(glyph.info, previous, glyph.index) * glyph.scale;
+        }
         // Include the pair's adjustment before reporting the next glyph origin.
         if (offset == byte_offset) { metrics->advance_x = pixel_round(pen); return true; }
         if (offset + count > byte_offset) { return false; }
@@ -299,9 +408,9 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
             pen = (float)(((int)pen / tab + 1) * tab); previous = 0;
         }
         else if (rune >= 32 && rune != 127) {
-            int advance, bearing;
-            stbtt_GetGlyphHMetrics(info, glyph, &advance, &bearing);
-            pen += advance * scale; previous = glyph;
+            pen += glyph.advance;
+            previous = glyph.index;
+            previous_face = glyph.fallback ? nullptr : glyph.info;
         }
         text += count; offset += count;
         if (pen < -16777216.0f || pen > 16777216.0f) { return false; }
@@ -313,10 +422,26 @@ bool ttf_text_position(const XTextStyle *style, const char *text, uint32_t byte_
 
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics)
 {
+    return ttf_text_draw(sheet, request, text, metrics, nullptr);
+}
+
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
+                   const TTFFontFace *selected)
+{
+    return ttf_text_draw(sheet, request, text, metrics, selected, nullptr);
+}
+
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
+                   const TTFFontFace *selected, TTFTextComposite composite)
+{
     XTextMetrics local_metrics;
     if (!metrics) { metrics = &local_metrics; }
-    if (!sheet || !sheet->buffer || !request || !valid_style(&request->style) ||
-        !ttf_text_metrics(&request->style, text, metrics)) { return false; }
+    if (!sheet || !sheet->buffer || !request || !valid_style(&request->style, selected != nullptr)) return false;
+    LayoutFace lease(request->style, selected);
+    if (!lease.valid) return false;
+    XTextStyle resolved = request->style;
+    resolved.font = lease.face.role;
+    if (!ttf_text_metrics(&resolved, text, metrics, &lease.face)) return false;
     int shift = (request->flags & XTEXT_INK_LEFT) ? -metrics->ink_left : 0;
     Paint paint = {};
     paint.sheet = sheet;
@@ -334,11 +459,52 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
         if (right < paint.right) { paint.right = (int)right; }
         if (bottom < paint.bottom) { paint.bottom = (int)bottom; }
     }
+    if (composite)
+    {
+        // Bound the allocation by visible ink. Large runs retain the ordinary CPU path.
+        constexpr uint64_t maximum_overlay_pixels = 65536;
+        const int64_t ink_left = paint.origin_x + metrics->ink_left, ink_top = paint.origin_y + metrics->ink_top;
+        const int64_t ink_right = paint.origin_x + metrics->ink_right, ink_bottom = paint.origin_y + metrics->ink_bottom;
+        const int64_t left = ink_left > paint.left ? ink_left : paint.left;
+        const int64_t top = ink_top > paint.top ? ink_top : paint.top;
+        const int64_t right = ink_right < paint.right ? ink_right : paint.right;
+        const int64_t bottom = ink_bottom < paint.bottom ? ink_bottom : paint.bottom;
+        if (left >= right || top >= bottom || !paint.color.a)
+        {
+            paint.dirty.publish(metrics);
+            return true;
+        }
+        const uint64_t count = uint64_t(right - left) * uint64_t(bottom - top);
+        if (count > maximum_overlay_pixels) return false;
+        paint.overlay = static_cast<SHEET_BUFFER *>(calloc(count, sizeof(SHEET_BUFFER)));
+        if (!paint.overlay) return false;
+        paint.left = int(left);
+        paint.top = int(top);
+        paint.right = int(right);
+        paint.bottom = int(bottom);
+    }
     XTextMetrics drawn;
-    if (!get_font_metrics(request->style, &drawn) || !layout(request->style, text, &drawn, &paint)) { return false; }
+    bool success = get_font_metrics(resolved, lease.face, &drawn) &&
+                   layout(resolved, lease.face.info, text, &drawn, &paint);
+    if (paint.overlay)
+    {
+        if (success && paint.dirty.valid)
+            success = composite(sheet, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                                paint.overlay);
+        free(paint.overlay);
+    }
+    if (!success) return false;
     paint.dirty.publish(metrics);
     if (paint.dirty.valid) { metrics->ink_left += shift; metrics->ink_right += shift; }
     return true;
+}
+
+void ttf_text_forget_font(const unsigned char *data, uint64_t generation)
+{
+    spin_lock(&cache_lock);
+    for (CachedMetrics &entry : cache)
+        if (entry.data == data && entry.generation == generation) entry = {};
+    spin_unlock(&cache_lock);
 }
 
 bool text_measure(const char *text, int size, bool mono, XTextMetrics *metrics)

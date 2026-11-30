@@ -24,7 +24,16 @@ concurrency:
 jobs:
   ninja-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 ships compiler-rt builtins in the Clang common package.
+          - os: ubuntu-22.04
+            clang_builtins_package: libclang-common-14-dev
+          - os: ubuntu-24.04
+            clang_builtins_package: libclang-rt-18-dev
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
 
     steps:
@@ -39,10 +48,11 @@ jobs:
           sudo apt-get install -y \
             build-essential \
             clang \
-            libclang-rt-dev \
+            "${{ matrix.clang_builtins_package }}" \
             lld \
             nasm \
             ninja-build \
+            zstd \
             curl \
             mtools \
             dosfstools \
@@ -76,6 +86,26 @@ jobs:
       - name: Generate Ninja graph
         run: |
           python3 tools/gen_ninja.py --out build.ninja
+
+      - name: Check native ISO 9660 reader and source inventory
+        run: |
+          python3 -m unittest discover -s tests -p 'test_iso9660*.py' -v
+
+      - name: Check shell ABI and locked runtime regressions
+        run: |
+          python3 OpenXJ380/tools/check_ide_sources.py
+          python3 -m unittest discover -s tests -p test_newfstatat.py -v
+          python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
+          python3 -m unittest discover -s tests -p test_linux_abi.py -v
+          python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
+          python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
+          python3 -m unittest discover -s tests -p test_busyterm_shell.py -v
+          python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
+          python3 -m unittest discover -s tests -p test_pci_exports.py -v
+          python3 -m unittest discover -s tests -p 'test_ide*.py' -v
+          python3 -m unittest discover -s tests -p test_linux_trace.py -v
+          python3 -m unittest discover -s tests -p test_disk_image.py -v
+          python3 -m unittest discover -s user/browser/tests -p test_static_unwind.py -v
 
       - name: Verify native ext4 source policy and storage behavior
         if: github.event_name == 'workflow_dispatch' && inputs.run_tests
@@ -161,8 +191,13 @@ jobs:
 
       - name: Check bootstrap tools
         run: |
-          BROWSER_BUILTINS="${{ steps.builtins.outputs.path }}" ninja -f build.ninja check.tools
+          BROWSER_BUILTINS="${{ steps.builtins.outputs.path }}" ./ninja -f build.ninja check.tools
 
       - name: Build
         run: |
-          BROWSER_BUILTINS="${{ steps.builtins.outputs.path }}" ninja -f build.ninja -j"$(nproc)" all
+          BROWSER_BUILTINS="${{ steps.builtins.outputs.path }}" ./ninja -f build.ninja -j"$(nproc)" all
+
+      - name: Verify production busyterm sessions in QEMU
+        run: |
+          python3 tools/terminal_runtime.py fetch
+          python3 tests/run_busyterm_qemu.py --artifact-dir out/busyterm-regression

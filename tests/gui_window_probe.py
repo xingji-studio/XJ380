@@ -260,7 +260,7 @@ class GuiWindowProbe:
         result["host_done_mono_ns"] = time.monotonic_ns()
         return result
 
-    def snapshot(self, vm):
+    def snapshot(self, vm, *, include_fullscreen=False):
         started = time.monotonic_ns()
         result = {"host_mono_ns": started, "available": False, "windows": [], "focus_sheet": None,
                   "focus_window": None, "diagnostics": list(self._errors), "attempts": 0}
@@ -288,7 +288,10 @@ class GuiWindowProbe:
                         links.append((pointer + fields["next"]["offset"], following))
                         sheet = self._value(data, "WINDOWLS", "w_sheet")
                         kind = self._value(data, "WINDOWLS", "type")
-                        if kind == 0 and sheet:  # XWIN_NORMAL; the sentinel has no sheet.
+                        # Ordinary probes retain their original normal-window
+                        # scope. Fullscreen acceptance must opt in explicitly;
+                        # fullscreen nodes need not have a title in this ABI.
+                        if (kind == 0 or (include_fullscreen and kind == 2)) and sheet:
                             title_metadata = fields["title"]
                             title = data[title_metadata["offset"]:title_metadata["offset"] + title_metadata["size"]]
                             title = title.split(b"\0", 1)[0].decode("utf-8", errors="replace")
@@ -436,6 +439,20 @@ class _Fixtures(unittest.TestCase):
         self.assertTrue(all(command.startswith("xp /1gx ") for command in commands[before:]))
         put(self.BASE + symbols["mouse_x"], -3, 4)
         self.assertEqual(probe.read_pointer(vm)["x"], -3)
+
+    def test_fullscreen_observation_is_explicit_and_does_not_require_a_title(self):
+        probe, vm, put, commands, symbols, window, sheet = self.probe_vm()
+        put(window + 312, 2)  # XWIN_FULL_SCR
+        put(window + 8, bytes(256))
+        normal = probe.snapshot(vm)
+        self.assertTrue(normal['available'], normal)
+        self.assertEqual(normal['windows'], [])
+        fullscreen = probe.snapshot(vm, include_fullscreen=True)
+        self.assertTrue(fullscreen['available'], fullscreen)
+        self.assertEqual(len(fullscreen['windows']), 1)
+        self.assertEqual(fullscreen['windows'][0]['type'], 2)
+        self.assertEqual(fullscreen['windows'][0]['title'], '')
+        self.assertEqual(fullscreen['focus_window']['sheet'], sheet)
 
     def test_changed_bookend_retries_before_publishing(self):
         probe, vm, put, commands, symbols, window, sheet = self.probe_vm()

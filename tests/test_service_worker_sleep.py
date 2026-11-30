@@ -1,4 +1,4 @@
-"""Run actual xHCI/network outer workers with lock/IRQ-aware scheduler adapters."""
+"""Run shared xHCI/network workers with lock/IRQ-aware scheduler adapters."""
 from pathlib import Path
 import os
 import subprocess
@@ -22,10 +22,8 @@ class ServiceWorkerSleepTests(unittest.TestCase):
     def test_permanent_workers_block_only_after_returning_from_device_work(self):
         production = []
         for namespace, filename, marker in (
-                ("xhci_builtin", "OpenXJ380/kmod/xhci/xhci.cpp", "static void xhci_service_worker("),
-                ("xhci_module", "kmod/xhci/xhci.cpp", "static void xhci_service_worker("),
-                ("network_root", "kmod/netserver/netserver.cpp", "static void netserver_thread("),
-                ("network_provider", "OpenXJ380/kmod/netserver/netserver.cpp", "static void worker(")):
+                ("usb", "OpenXJ380/kmod/xhci/xhci.cpp", "static void xhci_service_worker("),
+                ("network", "OpenXJ380/kmod/netserver/netserver.cpp", "static void netserver_thread(")):
             production.append("namespace " + namespace + " {\n" + function((ROOT / filename).read_text(), marker) + "\n}")
         program = r'''
 #include <cassert>
@@ -37,10 +35,10 @@ struct xhci_slot_state { bool used; Hid hid; };
 struct xhci_controller { uint32_t num_slots; xhci_slot_state *slots; };
 struct Device { unsigned char mac[6]; };
 static Device device{};
-static Device *g_netdev, *g_device;
+static Device *g_netdev;
 static xhci_slot_state slots[3];
 static xhci_controller controller{2, slots};
-static bool interrupts_enabled = true, registered, initialized, setup_fails, network_has_update;
+static bool interrupts_enabled = true, registered, initialized, setup_fails;
 static unsigned scheduler_depth, spin_depth, core_depth, polls, submits, sleeps, updates, setup_calls, gets;
 static unsigned no_device_sleeps, invalid_controller_sleeps, mode;
 static void quiescent()
@@ -89,7 +87,6 @@ static int setup_stack()
     return 0;
 }
 static int xj380_setup_stack() { return setup_stack(); }
-static int start_stack() { return setup_stack(); }
 static void poll_input()
 {
     quiescent();
@@ -99,7 +96,6 @@ static void poll_input()
     --spin_depth;
 }
 static void xj380_poll_input() { poll_input(); }
-static void receive_frames() { poll_input(); }
 static void xj380_update_net_state()
 {
     quiescent();
@@ -125,7 +121,7 @@ static void scheduler_sleep_ns(uint64_t nanoseconds)
     }
     assert(nanoseconds == 1000000ULL && polls == sleeps + 1);
     if (mode == 0) assert(submits == polls && slots[1].hid.pending);
-    else assert(initialized && setup_calls == 1 && updates == (network_has_update ? polls : 0));
+    else assert(initialized && setup_calls == 1 && updates == polls);
     if (++sleeps == 3) throw StopWorker{};
 }
 // These traps distinguish a real blocked interval from returning RUNNABLE.
@@ -137,7 +133,7 @@ static void reset(unsigned kind)
 {
     quiescent();
     mode = kind;
-    g_netdev = g_device = nullptr;
+    g_netdev = nullptr;
     slots[0] = {}; slots[1] = {true, {true, false}}; slots[2] = {true, {false, false}};
     registered = true;
     initialized = setup_fails = false;
@@ -145,7 +141,7 @@ static void reset(unsigned kind)
 }
 int main()
 {
-    void (*usb_workers[])(void *) = {xhci_builtin::xhci_service_worker, xhci_module::xhci_service_worker};
+    void (*usb_workers[])(void *) = {usb::xhci_service_worker};
     for (auto run : usb_workers)
     {
         reset(0);
@@ -155,19 +151,19 @@ int main()
         try { run(&controller); } catch (const StopWorker &) {}
         assert(polls == 0 && sleeps == 0 && invalid_controller_sleeps == 1);
     }
-    void (*network_workers[])(uint64_t) = {network_root::netserver_thread, network_provider::worker};
-    for (unsigned index = 0; index < 2; ++index)
+    void (*network_workers[])(uint64_t) = {network::netserver_thread};
+    for (auto run : network_workers)
     {
-        reset(1); network_has_update = index == 0;
-        try { network_workers[index](0); } catch (const StopWorker &) {}
+        reset(1);
+        try { run(0); } catch (const StopWorker &) {}
         assert(polls == 3 && sleeps == 3 && setup_calls == 1 && no_device_sleeps == 1);
         reset(1); setup_fails = true;
-        network_workers[index](0);
+        run(0);
         assert(setup_calls == 1 && !polls && !sleeps && no_device_sleeps == 1);
     }
     quiescent();
     (void)scheduler_yield; (void)cpu_relax; (void)delay_ms_hp;
-    std::puts("Built-in/module USB and network workers sleep outside device locks with IRQ/depth restored PASS");
+    std::puts("Shared USB and network workers sleep outside device locks with IRQ/depth restored PASS");
 }
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-service-workers-") as temporary:

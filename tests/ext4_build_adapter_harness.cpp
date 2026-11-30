@@ -4,9 +4,24 @@
 #include "../OpenXJ380/driver/fs/ext4/write.h"
 #include <fstream>
 #include <algorithm>
+#include <cstdarg>
 #define main original_format_adapter_main
 #include "ext4_format_adapter_harness.cpp"
 #undef main
+
+static uint64_t nanoTime()
+{
+    static uint64_t ticks = 0;
+    return ++ticks;
+}
+
+static void write_serial_fmt(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    vprintf(format, arguments);
+    va_end(arguments);
+}
 
 #include "build_context.inc"
 #define malloc observe_malloc
@@ -20,12 +35,32 @@
 static std::vector<uint8_t> input;
 static bool use_window;
 static BlockAccessWindow window;
+static std::vector<uint8_t> source_data;
+static xjpak2::DataReader source_reader{};
+static unsigned source_calls, source_fail_at, source_failure_requests;
+static bool source_failed;
+
+static int source_read(void *, uint64_t offset, void *output, size_t bytes)
+{
+    assert(!source_failed && bytes && bytes <= 131072);
+    assert(!spin_depth && !host_lock_depth && scheduler_enabled && interrupts_enabled);
+    assert(current && current->ime_storage_depth); // Reaper-safe published storage operation.
+    assert(format_contexts && live_allocations.count(format_contexts));
+    assert(offset <= source_data.size() && bytes <= source_data.size() - offset);
+    if (++source_calls == source_fail_at)
+    {
+        source_failed = true; source_failure_requests = requests(); return -EIO;
+    }
+    std::memcpy(output, source_data.data() + offset, bytes);
+    return 0;
+}
 
 static int build(ext4_build_status &status)
 {
     auto opts = options();
-    return use_window ? ext4fs_build_window(&window, &opts, input.data(), input.size(), &status) :
-                        ext4fs_build_node(&nodes[1], &opts, input.data(), input.size(), &status);
+    const auto *source = source_reader.read ? &source_reader : nullptr;
+    return use_window ? ext4fs_build_window(&window, &opts, input.data(), input.size(), &status, nullptr, source) :
+                        ext4fs_build_node(&nodes[1], &opts, input.data(), input.size(), &status, source);
 }
 
 static bool inspect_read(void *, uint64_t offset, void *output, size_t bytes)
@@ -439,13 +474,37 @@ static void abandoned_window(const std::string &mode)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
     std::ifstream stream(argv[2], std::ios::binary);
     input.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
     assert(!input.empty());
     std::string mode = argv[1];
     initial(mode != "unknown_flush" && mode != "window_unknown_flush");
-    if (mode == "success") successful_build();
+    if (mode.find("stream") != std::string::npos)
+    {
+        assert(argc == 4);
+        std::ifstream data(argv[3], std::ios::binary);
+        source_data.assign(std::istreambuf_iterator<char>(data), std::istreambuf_iterator<char>());
+        source_reader = {source_read, nullptr, source_data.size()};
+        if (mode.rfind("window_", 0) == 0) start_window();
+        if (mode.find("fault") != std::string::npos)
+        {
+            source_fail_at = 1;
+            ext4_build_status status;
+            assert(build(status) == -EIO && source_failed && status.quarantined && status.import_io_failed);
+            assert(source_failure_requests == requests() && format_contexts && live_allocations.size() == 8);
+            const unsigned before = requests();
+            assert(build(status) == -EIO && requests() == before && source_calls == 1);
+        }
+        else if (use_window)
+        {
+            successful_build(false); parent_still_owned();
+            assert(block_access_release(window.lease) == 0);
+        }
+        else successful_build();
+        assert(source_calls && source_calls <= 2);
+    }
+    else if (mode == "success") successful_build();
     else if (mode == "reject") reject_build();
     else if (mode == "allocation") allocation_build();
     else if (mode == "conflicts") conflict_build();

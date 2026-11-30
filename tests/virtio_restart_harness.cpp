@@ -1,0 +1,240 @@
+// Exercise production reset and restart admission with independent device status
+// updates. Positive PCI negotiation and VirGL execution are tested in QEMU.
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+
+#define private public
+#include "../kmod/graphics/gpu/virtio_gpu.h"
+#undef private
+
+namespace {
+volatile uint8_t                    *common;
+uint64_t                             now, next_address = 0x100000;
+unsigned                             sleeps, acknowledge_after, allocations, releases;
+bool                                 resetting;
+std::array<uint32_t, 64>             pci{};
+std::unordered_map<void *, uint64_t> live;
+
+void status_update()
+{
+    if (resetting) common[20] = sleeps >= acknowledge_after ? 0 : 0x40;
+}
+
+gpu::VirtioResource *resource(bool exposed)
+{
+    auto *result = static_cast<gpu::VirtioResource *>(std::calloc(1, sizeof(gpu::VirtioResource)));
+    assert(result && gpu_dma_allocate(4096, &result->backing) == G2D_OK);
+    result->id      = exposed ? 17 : 19;
+    result->exposed = exposed;
+    return result;
+}
+
+struct Device
+{
+    gpu::VirtioGpu gpu;
+    alignas(64) std::array<uint8_t, 256> registers{};
+
+    Device()
+    {
+        common = registers.data();
+        pci.fill(0);
+        pci[0]                = 0x10501af4;
+        auto &transport       = gpu.transport_;
+        transport.common_     = common;
+        transport.pci_.vendor = 0x1af4;
+        transport.pci_.device = 0x1050;
+        transport.bound_      = true;
+        transport.live_       = true;
+        registers[20]         = 15;
+        gpu.stopped_          = false;
+        gpu.healthy_          = true;
+    }
+
+    void reset_behavior(unsigned delay)
+    {
+        now = sleeps      = 0;
+        acknowledge_after = delay;
+        resetting         = true;
+    }
+};
+} // namespace
+
+extern "C" uint64_t gpu_now_ns()
+{
+    status_update();
+    return now;
+}
+
+extern "C" void gpu_sleep_ns(uint64_t duration)
+{
+    assert(duration == 100000);
+    now += 1000000;
+    ++sleeps;
+    status_update();
+}
+
+extern "C" G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
+{
+    void *data = nullptr;
+    assert(posix_memalign(&data, 4096, (bytes + 4095) & ~4095ULL) == 0);
+    std::memset(data, 0, (bytes + 4095) & ~4095ULL);
+    *buffer       = {next_address, bytes, data};
+    next_address += 0x100000;
+    assert(live.emplace(data, bytes).second);
+    ++allocations;
+    return G2D_OK;
+}
+
+extern "C" void gpu_dma_release(GpuDmaBuffer *buffer)
+{
+    if (!buffer->data) return;
+    assert(common && !common[20]); // No DMA reclamation before the device's reset acknowledgement.
+    assert(live.erase(buffer->data) == 1);
+    std::free(buffer->data);
+    *buffer = {};
+    ++releases;
+}
+
+extern "C" uint32_t gpu_pci_read32(const GpuPciDevice *, uint32_t offset)
+{
+    assert(!(offset & 3) && offset < 256);
+    return pci[offset / 4];
+}
+
+extern "C" void gpu_pci_write32(const GpuPciDevice *, uint32_t, uint32_t)
+{
+    assert(false && "Restart does not discover or reassign a PCI device");
+}
+
+extern "C" G2DStatus gpu_mmio_map(const GpuPciDevice *, uint32_t, uint64_t, uint64_t, void **)
+{
+    assert(false && "Restart reuses the validated binding");
+    return G2D_UNSUPPORTED;
+}
+
+void write_serial_fmt(const char *, ...) {}
+
+namespace {
+void reset_quarantine_and_handles()
+{
+    Device         d;
+    auto          &transport = d.gpu.transport_;
+    uint64_t       old_tokens[2]{};
+    const uint32_t request[]{0x100, 0, 0, 0, 0, 0};
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        assert(transport.queues_[i].initialize(4) == G2D_OK);
+        assert(transport.queues_[i].submit(request, sizeof(request), 24, &old_tokens[i]) == G2D_OK);
+    }
+    auto *published = resource(true), *orphan = resource(false);
+    published->next            = orphan;
+    d.gpu.resources_           = published;
+    d.gpu.capset_              = std::malloc(128);
+    d.gpu.capset_bytes_        = 128;
+    d.gpu.pending_token_       = old_tokens[0];
+    d.gpu.pending_fence_       = 91;
+    d.gpu.pending_ticket_      = {7, 19};
+    d.gpu.context_             = 1;
+    d.gpu.contexts_            = 3;
+    d.gpu.next_resource_       = 519;
+    d.gpu.next_fence_          = 93;
+    const auto outstanding     = live.size();
+    const auto previous_frees  = releases;
+    const auto previous_allocs = allocations;
+    d.reset_behavior(1000000);
+    assert(d.gpu.stop() == G2D_TIMED_OUT && !d.gpu.healthy_ && !d.gpu.stopped_);
+    assert(live.size() == outstanding && releases == previous_frees && allocations == previous_allocs);
+    assert(d.gpu.resources_ == published && published->next == orphan && d.gpu.capset_);
+    assert(d.gpu.pending_token_ && d.gpu.pending_ticket_.sequence == 19 && d.gpu.contexts_ == 3);
+    assert(d.gpu.restart() == G2D_BUSY && !transport.reset_complete());
+    // A late zero read alone is not the software owner's acknowledged stop.
+    resetting  = false;
+    common[20] = 0;
+    assert(transport.restart(0, 1) == G2D_DEVICE_LOST && live.size() == outstanding);
+    d.reset_behavior(3);
+    assert(d.gpu.stop() == G2D_OK && sleeps == 3 && transport.reset_complete());
+    resetting = false;
+    assert(d.gpu.stopped_ && !d.gpu.capset_ && !d.gpu.pending_token_ && !d.gpu.pending_fence_);
+    assert(!d.gpu.pending_ticket_.sequence && !d.gpu.pending_ticket_.device_generation && !d.gpu.contexts_);
+    assert(d.gpu.next_resource_ == 519 && d.gpu.next_fence_ == 93);
+    assert(live.size() == 2 && d.gpu.resources_ == published && published->next == orphan);
+    assert(d.gpu.poll({7, 19}) == G2D_INVALID);
+    assert(d.gpu.restart() == G2D_BUSY && live.size() == 2);
+    d.gpu.release(published);
+    assert(d.gpu.resources_ == orphan && live.size() == 1);
+    // Orphan backing may be freed only after acknowledged reset and after any
+    // nested release callback has returned. A removed device still cannot restart.
+    pci[0] = 0xffffffffU;
+    assert(d.gpu.restart() == G2D_DEVICE_LOST && !d.gpu.resources_ && live.empty());
+    pci[0] = 0x10501af4;
+    // This register-only fixture offers no VERSION_1. Renegotiation must reject
+    // it before queue publication, and another attempt requires explicit stop.
+    assert(d.gpu.restart() == G2D_UNSUPPORTED && !transport.reset_complete() && common[20] == 3);
+    assert(d.gpu.restart() == G2D_DEVICE_LOST && live.empty());
+    d.reset_behavior(0);
+    assert(d.gpu.stop() == G2D_OK);
+    resetting = false;
+    // The restarted queues retain their monotonic token namespace.
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        auto &queue = transport.queues_[i];
+        assert(queue.initialize(4) == G2D_OK);
+        uint64_t next{};
+        assert(queue.submit(request, sizeof(request), 24, &next) == G2D_OK && next > old_tokens[i]);
+        uint32_t response[6]{}, bytes{};
+        assert(queue.collect(old_tokens[i], response, sizeof(response), &bytes) == G2D_INVALID);
+    }
+    d.reset_behavior(0);
+    assert(d.gpu.stop() == G2D_OK && live.empty());
+    resetting = false;
+}
+
+void admission()
+{
+    gpu::VirtioTransport cold;
+    assert(cold.restart(0, 1) == G2D_INVALID);
+    Device d;
+    assert(d.gpu.transport_.restart(0, 1) == G2D_BUSY && common[20] == 15);
+    d.reset_behavior(0);
+    assert(d.gpu.stop() == G2D_OK);
+    resetting = false;
+    for (unsigned bar = 0; bar < 6; ++bar)
+    {
+        pci[4 + bar] = 0x80000000;
+        assert(d.gpu.transport_.restart(0, 1) == G2D_DEVICE_LOST && !common[20]);
+        pci[4 + bar] = 0;
+    }
+    common[20] = 15; // Another owner is active; never reset it implicitly.
+    assert(d.gpu.transport_.restart(0, 1) == G2D_BUSY && common[20] == 15);
+    common[20] = 0;
+}
+
+void nested_release()
+{
+    Device d;
+    auto  *orphan    = resource(false);
+    d.gpu.resources_ = orphan;
+    d.gpu.healthy_   = false;
+    d.reset_behavior(3);
+    // release owns its CPU wrapper across a nested stop. Even an unpublished
+    // failed-create orphan must not be reclaimed inside that stop callback.
+    d.gpu.release(orphan);
+    assert(d.gpu.stopped_ && d.gpu.transport_.reset_complete() && !d.gpu.resources_ && live.empty());
+    resetting = false;
+}
+
+} // namespace
+
+int main()
+{
+    reset_quarantine_and_handles();
+    admission();
+    nested_release();
+    assert(live.empty());
+    std::puts("VirtIO restart: reset acknowledgement, failed-reset quarantine, old handles/tokens, orphans and PCI "
+              "binding guards passed");
+}

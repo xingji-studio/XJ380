@@ -11,6 +11,9 @@ namespace installer
 // this object. A published or quarantined lifetime remains reserved to reboot.
 // Unpublished retain/release is boot-serialized. After publication metadata is
 // immutable; cross-thread validation and atomic quarantine are permitted.
+// Stream reads require either real unwritable media or the built-in USB BOT
+// source guard, plus an unwritable devfs node and a retained exclusion lease.
+// Hardware flags remain truthful for software-protected USB source devices.
 struct SourceLifetime
 {
     XJ_INSTALLER_SOURCE identity;
@@ -19,9 +22,10 @@ struct SourceLifetime
     const void *owner;
     uint64_t owner_tid;
     unsigned state;
+    bool read_only_stream;
 };
 
-int retain_source(const XJ_INSTALLER_SOURCE &, SourceLifetime *);
+int retain_source(const XJ_INSTALLER_SOURCE &, SourceLifetime *, bool read_only_stream = false);
 // Cross-thread metadata/lifetime reauthentication; never transfers I/O rights.
 int validate_source(const SourceLifetime &);
 // Publish only source retention. This does not make an installer session Ready.

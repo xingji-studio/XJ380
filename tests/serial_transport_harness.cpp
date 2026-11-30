@@ -43,6 +43,8 @@ static const void *tx_queue_lock_for_audit;
 static bool uart_ready = true, initializing;
 static bool uart_fifo_supported = true;
 static bool runtime_phase, emergency_phase;
+static bool window_lifetime_held;
+static uint64_t service_clock_ns, service_clock_step_ns = 1000;
 static uint64_t uart_reads, uart_writes, max_uart_reads = 1000000;
 static std::atomic<unsigned> sleeps{}, yields{}, created_workers{};
 static bool worker_creation_fails;
@@ -94,6 +96,12 @@ static bool scheduler_task_referenced(tcb_t task)
     return task && task->referenced;
 }
 static bool no_interrupt;
+static uint64_t nanoTime()
+{
+    assert(!spin_depth && irq_enabled && !scheduler_disable_depth());
+    service_clock_ns += service_clock_step_ns;
+    return service_clock_ns;
+}
 #define open_interrupt (irq_enabled = true)
 #define close_interrupt (irq_enabled = false)
 static void enable_intr() { irq_enabled = true; }
@@ -141,14 +149,15 @@ static size_t create_kernel_thread(void *entry, void *argument, const char *, pc
 }
 static void scheduler_yield()
 {
-    assert(!spin_depth && irq_enabled && !scheduler_disable_depth() && scheduler_global_enabled());
+    assert(!window_lifetime_held && !spin_depth && irq_enabled && !scheduler_disable_depth() &&
+           scheduler_global_enabled());
     ++yields;
     if (wait_hook) wait_hook();
     else throw WorkerPause{};
 }
 static void scheduler_sleep_ns(uint64_t ns)
 {
-    assert(ns && !spin_depth && irq_enabled && !scheduler_disable_depth());
+    assert(ns && !window_lifetime_held && !spin_depth && irq_enabled && !scheduler_disable_depth());
     ++sleeps;
     if (wait_hook) wait_hook();
     else throw WorkerPause{};
@@ -366,6 +375,152 @@ static void test_capacity()
     irq_enabled = true; cpu.scheduler_disable_depth = 0;
     drain();
 }
+static void test_nonblocking()
+{
+    start_runtime();
+    uart_ready = false;
+    window_lifetime_held = true;
+    assert(try_write_serial_fmt("mouse: click %d,%d\n", 115, 495));
+    assert(serial_tx_count == 1 && serial_tx_records[serial_tx_head].closed &&
+           serial_tx_records[serial_tx_head].owner == nullptr);
+    for (size_t i = 1; i < kSerialTxRecords; ++i) assert(try_write_serial_fmt("queued=%u\n", (unsigned)i));
+    auto head = serial_tx_head, tail = serial_tx_tail;
+    assert(!try_write_serial_fmt("mouse: full queue\n"));
+    assert(serial_tx_dropped_records == 1 && serial_tx_dropped_bytes == strlen("mouse: full queue\n"));
+    assert(serial_tx_count == kSerialTxRecords && serial_tx_head == head && serial_tx_tail == tail);
+    assert(!uart_reads && !uart_writes && transmitted.empty() && console_text.empty() && observed.empty());
+    assert(!sleeps && !yields && !spin_depth && irq_enabled && scheduler_disable_depth() == 0);
+
+    irq_enabled = false;
+    cpu.scheduler_disable_depth = 3;
+    assert(!try_write_serial_fmt("nested full queue\n"));
+    assert(!irq_enabled && scheduler_disable_depth() == 3 && !sleeps && !yields && !spin_depth);
+    cpu.scheduler_disable_depth = 0;
+    irq_enabled = true;
+    window_lifetime_held = false;
+    uart_ready = true;
+    drain();
+    assert(transmitted.rfind("mouse: click 115,495\n", 0) == 0);
+    size_t previous = 0;
+    for (size_t i = 1; i < kSerialTxRecords; ++i)
+    {
+        auto at = transmitted.find("queued=" + std::to_string(i) + "\n", previous);
+        assert(at != std::string::npos);
+        previous = at + 1;
+    }
+    assert(transmitted.find("mouse: full queue") == std::string::npos);
+    assert(console_text == transmitted);
+}
+
+static void test_nonblocking_truncation()
+{
+    start_runtime();
+    uart_ready = false;
+    std::string large(4 * kSerialTxRecordBytes + 17, 'G');
+    window_lifetime_held = true;
+    assert(!try_write_serial_fmt("%s", large.c_str()));
+    assert(serial_tx_dropped_records == 1 && serial_tx_dropped_bytes == large.size() - kSerialTxRecordBytes);
+    SerialTxRecord &record = serial_tx_records[serial_tx_head];
+    assert(record.count == kSerialTxRecordBytes && record.truncated && record.closed && record.owner == nullptr);
+    large.assign(large.size(), 'X'); // The queue must own a copy, never a caller pointer.
+    assert(!uart_reads && !uart_writes && !sleeps && !yields && !spin_depth && irq_enabled);
+    assert(scheduler_disable_depth() == 0 && console_text.empty() && observed.empty());
+    window_lifetime_held = false;
+    uart_ready = true;
+    drain();
+    assert(transmitted.substr(0, kSerialTxRecordBytes) == std::string(kSerialTxRecordBytes, 'G'));
+    assert(transmitted.find("[serial: record truncated]") != std::string::npos);
+    assert(try_write_serial_fmt("after truncation\n"));
+    drain();
+    assert(transmitted.find("after truncation\n") != std::string::npos && console_text == transmitted);
+}
+
+static void test_nonblocking_boot()
+{
+    irq_enabled = false;
+    uart_ready = false;
+    window_lifetime_held = true;
+    for (size_t i = 0; i < kSerialTxRecords; ++i) assert(try_write_serial_fmt("early=%u\n", (unsigned)i));
+    assert(!try_write_serial_fmt("early full queue\n"));
+    assert(!uart_reads && !uart_writes && !sleeps && !yields && !created_workers && !spin_depth);
+    assert(!irq_enabled && !scheduler_global_enabled() && !scheduler_disable_depth());
+    assert(console_text.empty() && observed.empty());
+    window_lifetime_held = false;
+    uart_ready = true;
+    drain();
+    assert(transmitted.rfind("early=0\n", 0) == 0);
+}
+
+static bool try_log(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    bool accepted = try_vprintk(format, args);
+    va_end(args);
+    return accepted;
+}
+
+static void test_nonblocking_log()
+{
+    start_runtime();
+    window_lifetime_held = true;
+    serial_log_config_set(LOG_CONFIG_OVERLAY_ENABLED);
+    assert(!try_log("hidden=%d\n", 1) && !serial_tx_count && !serial_tx_dropped_records);
+    serial_log_config_set(LOG_CONFIG_DEFAULT);
+    assert(try_log("network=%d\n", 7));
+    assert(!uart_reads && !uart_writes && !sleeps && !yields && !spin_depth && irq_enabled);
+    window_lifetime_held = false;
+    drain();
+    assert(transmitted == "[XJ380 System Kernel][MESSAGE] network=7\n" && console_text == transmitted);
+}
+
+static void test_batch_service()
+{
+    start_runtime();
+    std::string payload(kSerialTxChunkBytes, 'B');
+    for (size_t i = 0; i < kSerialTxRecords; ++i) assert(try_write_serial_fmt("%s", payload.c_str()));
+    service_clock_step_ns = 0; // The work bound also holds with a stalled clock.
+    auto run_turn = [] {
+        try
+        {
+            as_worker([] { created_entry(created_argument); return 0; });
+            assert(false);
+        }
+        catch (const WorkerPause &) {}
+    };
+    run_turn();
+    assert(yields == 1 && sleeps == 0 && uart_writes > (uart_fifo_supported ? 16 : 1));
+    assert(uart_reads <= kSerialTxBatchSteps &&
+           uart_writes <= kSerialTxBatchSteps * (uart_fifo_supported ? kSerialTxServiceBytes : 1));
+    assert(serial_tx_count > 0 && irq_enabled && !spin_depth && !scheduler_disable_depth());
+
+    uart_ready = false;
+    auto reads = uart_reads, writes = uart_writes;
+    run_turn();
+    assert(sleeps == 1 && yields == 1 && uart_reads - reads == 1 && uart_writes == writes);
+    uart_ready = true;
+    drain();
+    assert(transmitted == std::string(kSerialTxRecords * kSerialTxChunkBytes, 'B'));
+    assert(console_text == transmitted && !serial_tx_dropped_records && !serial_tx_dropped_bytes);
+    reads = uart_reads;
+    run_turn();
+    assert(sleeps == 2 && yields == 1 && uart_reads == reads);
+}
+
+static void test_batch_time_budget()
+{
+    start_runtime();
+    std::string payload(kSerialTxRecordBytes, 'T');
+    assert(try_write_serial_fmt("%s", payload.c_str()));
+    service_clock_step_ns = kSerialTxBatchBudgetNs / 2;
+    assert(as_worker([] { return serial_tx_service_batch(); }));
+    assert(uart_reads == 2 && uart_writes == 2 * kSerialTxServiceBytes);
+    assert(!sleeps && !yields && irq_enabled && !spin_depth && !scheduler_disable_depth());
+    service_clock_step_ns = 1000;
+    drain();
+    assert(transmitted == payload && console_text == payload);
+}
+
 static void test_irq()
 {
     start_runtime();
@@ -490,6 +645,10 @@ static void test_fatal(bool before_observation)
     scheduler_stop();
     assert(!scheduler_global_enabled() && !irq_enabled && scheduler_disable_depth() == 4 && spin_depth == spin_before);
     assert(uart_reads == reads && uart_writes == writes); // Notification is pure publication.
+    // A GUI diagnostic in fatal context must not enter interrupted queue locks
+    // or use the ordinary panic API's bounded raw UART fallback.
+    assert(!try_write_serial_fmt("fatal GUI diagnostic\n"));
+    assert(spin_depth == spin_before && uart_reads == reads && uart_writes == writes);
     emergency_phase = true; uart_ready = true;
     auto console_before = console_text;
     auto observed_before = observed.size();
@@ -530,13 +689,20 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     std::string scenario = argv[1];
-    uart_fifo_supported = scenario != "no-fifo";
+    uart_fifo_supported = scenario != "no-fifo" && scenario != "batch-no-fifo";
     init_transport();
     if (scenario == "boot") test_boot();
     else if (scenario == "runtime") test_runtime();
     else if (scenario == "formatter") test_formatter();
     else if (scenario == "prompt") test_prompt();
     else if (scenario == "capacity") test_capacity();
+    else if (scenario == "nonblocking") test_nonblocking();
+    else if (scenario == "nonblocking-truncation") test_nonblocking_truncation();
+    else if (scenario == "nonblocking-boot") test_nonblocking_boot();
+    else if (scenario == "nonblocking-log") test_nonblocking_log();
+    else if (scenario == "batch") test_batch_service();
+    else if (scenario == "batch-no-fifo") test_batch_service();
+    else if (scenario == "batch-time-budget") test_batch_time_budget();
     else if (scenario == "irq") test_irq();
     else if (scenario == "abandoned") test_abandoned();
     else if (scenario == "concurrent") test_concurrent();

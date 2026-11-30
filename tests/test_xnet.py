@@ -94,7 +94,7 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_late_dns_callback(self):
-        source = (ROOT / "kmod/netserver/xnet_native.inc").read_text()
+        source = (ROOT / "OpenXJ380/kmod/netserver/xnet_native.inc").read_text()
 
         def function(marker):
             start = source.index(marker)
@@ -126,7 +126,7 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
             executable = work / "dns-test"
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(work),
-                            "-idirafter", str(ROOT / "kmod/netserver/lwip/include"),
+                            "-idirafter", str(ROOT / "OpenXJ380/kmod/netserver/lwip/include"),
                             str(ROOT / "tests/xnet_dns_harness.cpp"), "-o", str(executable)], check=True)
             subprocess.run([str(executable)], check=True, timeout=15,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",

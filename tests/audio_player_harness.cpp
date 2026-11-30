@@ -100,9 +100,48 @@ extern "C" XAudioResult xapi_AudioSetVolume(XAudioHandle, XAudioU32 value)
 }
 extern "C" XAudioResult xapi_AudioClose(XAudioHandle) { return 0; }
 
+static void check_mp3(const char *path)
+{
+    XAudioPlayer player = 0;
+    assert(xapi_AudioPlayerOpen(path, &player) == 0);
+    XAudioPlayerStatus status{};
+    status.size = sizeof(status);
+    status.version = XAUDIO_ABI_VERSION;
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.state == XAUDIO_PLAYER_READY);
+        if (status.duration_ns != XAUDIO_DURATION_UNKNOWN) break;
+        usleep(1000);
+    }
+    XAudioU64 duration = status.duration_ns;
+    assert(duration >= 250000000 && duration < 500000000);
+    assert(xapi_AudioPlayerSeek(player, duration / 2) == 0);
+    assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.state == XAUDIO_PLAYER_PAUSED);
+    assert(status.position_ns <= duration / 2 && duration / 2 - status.position_ns < 25000);
+    assert(xapi_AudioPlayerSeek(player, duration) == 0);
+    assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.position_ns == duration);
+    assert(xapi_AudioPlayerPlay(player) == 0);
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.state != XAUDIO_PLAYER_ERROR);
+        if (status.state == XAUDIO_PLAYER_COMPLETED) break;
+        usleep(1000);
+    }
+    assert(status.state == XAUDIO_PLAYER_COMPLETED && status.position_ns == duration && accepted == 0);
+    assert(xapi_AudioPlayerPlay(player) == 0);
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        assert(xapi_AudioPlayerQuery(player, &status) == 0 && status.state != XAUDIO_PLAYER_ERROR);
+        if (status.state == XAUDIO_PLAYER_COMPLETED) break;
+        usleep(1000);
+    }
+    assert(status.state == XAUDIO_PLAYER_COMPLETED && status.position_ns == duration && peak > 5000);
+    assert(xapi_AudioPlayerClose(player) == 0);
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
     XAudioPlayer player;
     const long long denied_results[] = {8, 2, -EACCES};
     for (long long denied : denied_results)
@@ -149,5 +188,6 @@ int main(int argc, char **argv)
     assert(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
     assert(xapi_AudioPlayerClose(player) == 0);
     assert(xapi_AudioPlayerQuery(player, &status) == -EBADF);
+    if (argc == 4) check_mp3(argv[3]);
     std::puts("XAudio player: PASS");
 }

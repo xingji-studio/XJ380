@@ -28,6 +28,16 @@ extern int shell_language;
 #define TML_X 720
 #define TML_Y 405
 
+extern int terminal_width;
+extern int terminal_height;
+bool terminal_resize(int width, int height);
+void terminal_clear_screen();
+void terminal_newline();
+void terminal_erase_input_char();
+void terminal_redraw_cursor_cell();
+void terminal_draw_prompt(const char *path, const char *user);
+void shell_process_messages();
+
 #define BACKGROUND_COLOR    0xffffffff
 #define TERMINAL_TEXT_COLOR 0x000000ff
 
@@ -36,7 +46,7 @@ void print_dir();
 
 void print_to_console(char *str);
 void print_to_console_zh(char *str);
-char *shell_tr(const char *zh_cn, const char *en_us);
+char *shell_tr(const char *key, const char *zh_cn, const char *en_us);
 void shell_init_language();
 void putchar_at_cur(char *ch);
 void paint_arrow_sign(int sx, int sy);
@@ -47,7 +57,6 @@ void reset_terminal_cursor_blink();
 void update_terminal_cursor_blink(uint64_t elapsed_ms);
 void flush_buffer();
 void newline();
-void scroll();
 
 void backspace();
 

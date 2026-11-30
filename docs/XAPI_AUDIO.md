@@ -16,6 +16,9 @@ XAudio 是 XAPI 的 PCM 音频流接口，头文件为 `xaudio.h`；用户态文
 设置，不会自动读写 `/config`；后续持久化应使用 `/config/audio/`，个人偏好放在用户目录。
 
 驱动型号、虚拟机配置及播放验证见 [音频驱动说明](AUDIO_DRIVERS.md)。
+主工程 QEMU 启动现在默认自动检测宿主输出后端，优先尝试可连接的 PulseAudio；下文 SDL
+缓冲调优和播放验证记录保留其当时的配置。当前选择顺序、手动覆盖和检测范围见
+[QEMU 宿主音频自动选择](AUDIO_DRIVERS.md#qemu-宿主音频自动选择)。
 
 ## PCM 流契约
 

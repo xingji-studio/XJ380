@@ -24,6 +24,19 @@ enum { IME_FILE_READ, IME_FILE_WRITE, IME_FILE_REMOVE, IME_FILE_MOUNT,
        IME_FILE_LOOKUP, IME_FILE_LIST, IME_FILE_STAT, IME_FILE_READ_WRITE };
 using ImeFileOperation = int;
 static thread_local int error, held_locks;
+struct process;
+using pcb_t = process *;
+enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
+struct task
+{
+    pcb_t parent_group = nullptr;
+    TaskStatus status = RUNNING;
+    std::atomic<bool> referenced{false};
+    uint64_t tid = 1;
+};
+using tcb_t = task *;
+static thread_local tcb_t current;
+static tcb_t get_current_task() { return current; }
 static std::atomic<bool> policy_allows{true};
 static std::atomic<bool> deny_remove{false};
 static bool ime_vfs_access(vfs_node_t, const char *, ImeFileOperation operation)
@@ -51,6 +64,29 @@ static void spin_lock(spin_t *lock)
     ++held_locks;
 }
 static void spin_unlock(spin_t *lock) { assert(held_locks == 1); --held_locks; lock->mutex.unlock(); }
+constexpr int MUTEX_UNLOCKED = 0;
+struct mutex_t
+{
+    spin_t lock;
+    int state;
+    tcb_t owner;
+    void *wait_queue;
+    size_t rcc;
+    bool rec;
+    std::recursive_mutex value{};
+};
+static std::atomic<unsigned> creation_mutex_waits{0};
+static int mutex_lock(mutex_t *mutex)
+{
+    assert(!held_locks);
+    if (!mutex->value.try_lock())
+    {
+        ++creation_mutex_waits;
+        mutex->value.lock();
+    }
+    return 0;
+}
+static int mutex_unlock(mutex_t *mutex) { assert(!held_locks); mutex->value.unlock(); return 0; }
 struct pipe_info_t { spin_t lock; int write_fds, read_fds; };
 struct pipe_specific_t { bool write; pipe_info_t *info; };
 static void write_serial_fmt(const char *, ...) {}
@@ -139,6 +175,28 @@ static vfs_callback_t fs_callbacks[256];
 static int fs_nextid = 2;
 vfs_node_t vfs_node_alloc(vfs_node_t, const char *);
 errno_t vfs_close(vfs_node_t);
+void vfs_child_lock();
+void vfs_child_unlock();
+#ifdef VFS_TEST_REAL_FD_STATE
+int fd_share_description(fd_file_handle *, fd_file_handle *);
+int fd_retire_handle(fd_file_handle *);
+#else
+// Open-file state itself is covered by the FD production harness. This
+// fixture keeps the real VFS duplicate/reference-count boundary unchanged.
+static int fd_share_description(fd_file_handle *source, fd_file_handle *copy)
+{
+    assert(!held_locks);
+    copy->offset = source->offset;
+    copy->flags = source->flags;
+    return 0;
+}
+static int fd_retire_handle(fd_file_handle *handle)
+{
+    int error = vfs_close(handle->node);
+    checked_free(handle);
+    return error;
+}
+#endif
 vfs_node_t vfs_open(const char *);
 vfs_node_t vfs_open_no_follow(const char *);
 char *normalize_path(const char *);
@@ -167,6 +225,13 @@ static int resolve_user_path_at(int, const char *input, char **output)
 #define free checked_free
 #define strdup checked_strdup
 #define strrchr kernel_strrchr
+// This isolated VFS fixture has no event subscribers. The production inotify
+// queue/retirement backend is exercised separately by inotify_harness.cpp.
+constexpr uint32_t IN_CREATE = 0x100, IN_MODIFY = 2;
+static void inotify_vfs_child_locked(vfs_node_t, vfs_node_t, const char *, uint32_t) { assert(held_locks); }
+static void inotify_vfs_unlink_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
+static void inotify_vfs_move_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
+static void inotify_vfs_event(vfs_node_t, uint32_t) { assert(!held_locks); }
 #include "vfs_readonly_production.inc"
 #include "vfs_unlink_production.inc"
 #undef malloc
@@ -174,11 +239,13 @@ static int resolve_user_path_at(int, const char *input, char **output)
 #undef strdup
 #undef strrchr
 
-static unsigned mutations, unmounts;
+static std::atomic<unsigned> mutations{0};
+static unsigned unmounts;
 static std::mutex barrier_mutex;
 static std::condition_variable barrier;
 static bool block_lookup, block_teardown, entered, released;
 static bool block_creation, block_prepare, stat_clears_error;
+static const char *block_creation_name;
 static int creation_error = EROFS, erase_error = EROFS, rename_error = EROFS, resize_error, write_error, prepare_error;
 static unsigned preparations;
 static uint16_t expected_mode;
@@ -207,7 +274,7 @@ static void close_node(void *) { assert(!held_locks); }
 static errno_t mutate(void *, const char *, vfs_node_t node)
 {
     ++mutations;
-    if (block_creation) pause_at_barrier();
+    if (block_creation && (!block_creation_name || !strcmp(node->name, block_creation_name))) pause_at_barrier();
     if (creation_error) { permissions_set_file_error(creation_error); return -creation_error; }
     assert(node->mode == expected_mode && node->owner == expected_owner && node->group == expected_group);
     node->handle = node;
@@ -290,8 +357,10 @@ static void fixture(bool managed = false)
     vfs_set_prepare_unmount(1, nullptr);
     vfs_set_link_node(1, nullptr);
     vfs_set_finalize_node(1, nullptr);
+    vfs_set_name_lookup(1, nullptr);
     vfs_set_unlinked_lifetime(1, false);
     block_creation = block_prepare = stat_clears_error = false;
+    block_creation_name = nullptr;
     resize_error = write_error = prepare_error = 0;
     erase_error = rename_error = EROFS;
     creation_error = managed ? EIO : EROFS;
@@ -720,6 +789,57 @@ static void managed_pending_creation_is_hidden()
     }
 }
 
+static void managed_same_name_creators_wait_for_publication()
+{
+    fixture(true);
+    creation_error = 0;
+    entered = released = false;
+    block_creation = true;
+    block_creation_name = "a";
+    task first_task, second_task, other_tasks[8];
+    std::atomic<bool> duplicate_done{false};
+    std::atomic<unsigned> other_done{0};
+    unsigned waits_before = creation_mutex_waits;
+    int first_result = -1, duplicate_result = 0;
+    std::thread first([&] {
+        current = &first_task;
+        first_result = vfs_mkfile("/ro/a");
+        current = nullptr;
+    });
+    await_barrier();
+    assert(!vfs_open("/ro/a")); // Still hidden while its backend is paused.
+    std::thread duplicate([&] {
+        current = &second_task;
+        duplicate_result = vfs_mkfile("/ro/a");
+        duplicate_done = true;
+        current = nullptr;
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!duplicate_done && creation_mutex_waits == waits_before && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    bool waited = !duplicate_done && creation_mutex_waits > waits_before;
+    std::thread others[8];
+    for (unsigned i = 0; i < 8; ++i)
+        others[i] = std::thread([&, i] {
+            current = &other_tasks[i];
+            std::string path = "/ro/b" + std::to_string(i);
+            assert(vfs_mkfile(path.c_str()) == 0);
+            ++other_done;
+            current = nullptr;
+        });
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!other_done && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    bool parallel = other_done != 0 && !duplicate_done;
+    release_barrier();
+    first.join();
+    duplicate.join();
+    for (auto &worker : others) worker.join();
+    assert(waited && parallel && first_result == 0 && duplicate_result == -EEXIST);
+    block_creation = false;
+    assert(vfs_unmount("/ro") == 0);
+    cleanup();
+}
+
 static void managed_prepare_unmount_is_fallible()
 {
     fixture(true);
@@ -983,8 +1103,80 @@ static void path_snapshot_allocation_errors_and_parent_cycle()
     cleanup();
 }
 
+static bool block_canonical;
+
+static int canonical_name(vfs_node_t directory, const char *name, char *output, size_t capacity)
+{
+    assert(!held_locks && readonly_traversals[directory->fsid]);
+    const char *canonical = !strcmp(name, "FiLe") || !strcmp(name, "file") ? "file" :
+                            !strcmp(name, "dir") ? "dir" : nullptr;
+    if (!canonical) return -ENOENT;
+    if (worker_lookup && block_canonical) pause_at_barrier();
+    const size_t bytes = strlen(canonical) + 1;
+    assert(capacity >= bytes);
+    memcpy(output, canonical, bytes);
+    return 0;
+}
+
+static void canonical_lookup_keeps_references_and_backend_work_outside_locks()
+{
+    fixture();
+    vfs_set_name_lookup(1, canonical_name);
+    vfs_node_t expected = vfs_child_find(mount_node, "file");
+    vfs_node_t file = vfs_open("/ro/FiLe");
+    assert(file && file == expected && file->refcount == 2);
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_close(file) == 0);
+    assert(!vfs_open("/ro/MISSING") && vfs_last_error() == ENOENT);
+    entered = released = false;
+    block_canonical = true;
+    std::thread worker([expected] {
+        worker_lookup = true;
+        vfs_node_t opened = vfs_open("/ro/FiLe");
+        assert(opened == expected);
+        assert(vfs_close(opened) == 0);
+    });
+    await_barrier();
+    assert(vfs_unmount("/ro") != 0 && vfs_last_error() == EBUSY);
+    assert(vfs_child_find(mount_node, "file") == expected);
+    release_barrier();
+    worker.join();
+    block_canonical = false;
+    vfs_set_name_lookup(1, nullptr);
+    cleanup();
+}
+
+static int pause_retiring_directory(void *, vfs_node_t node)
+{
+    if (!strcmp(node->name, "dir")) pause_at_barrier();
+    return 0;
+}
+
+static void canonical_lookup_ignores_unrelated_subtree_retirement()
+{
+    fixture();
+    vfs_set_name_lookup(1, canonical_name);
+    vfs_set_finalize_node(1, pause_retiring_directory);
+    auto *retiring = vfs_child_find(mount_node, "dir");
+    auto *expected = vfs_child_find(mount_node, "file");
+    assert(retiring && expected);
+    entered = released = false;
+    std::thread worker([retiring] { assert(vfs_prune_child(mount_node, retiring, 0, false) == 0); });
+    await_barrier();
+    auto *opened = vfs_open("/ro/FiLe");
+    assert(opened == expected && vfs_close(opened) == 0);
+    assert(!vfs_open("/ro/dir") && vfs_last_error() == EBUSY);
+    assert(vfs_mkdir("/new-directory") != 0 && vfs_last_error() == EBUSY);
+    release_barrier();
+    worker.join();
+    assert(!vfs_open("/ro/dir") && !permissions_file_error());
+    cleanup();
+}
+
 int main()
 {
+    canonical_lookup_keeps_references_and_backend_work_outside_locks();
+    canonical_lookup_ignores_unrelated_subtree_retirement();
     mutation_and_links();
     busy_references_and_allocation_failure();
     concurrent_lookup_and_creation();
@@ -993,6 +1185,7 @@ int main()
     assert(!mutations);
     managed_mutation_errors_and_modes();
     managed_pending_creation_is_hidden();
+    managed_same_name_creators_wait_for_publication();
     managed_hardlink_uses_authorized_pinned_source();
     managed_prepare_unmount_is_fallible();
     managed_symlinks_dispatch_and_delete_outside_lock();

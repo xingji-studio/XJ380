@@ -32,6 +32,9 @@ typedef struct WINDOWLS
     uint64_t  ime_user_handle, ime_control;
     uint32_t  ime_context_flags;
     int32_t   ime_caret_x, ime_caret_y;
+    bool      client_close_request; // Opt-in: deliver MSG_CLOSE instead of terminating the owner.
+    uint64_t  lifetime_id; // Monotonic identity for transactions that temporarily release the lifetime gate.
+    bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
 } WINDOWLS;
 
 typedef struct WIN_THEME
@@ -100,6 +103,7 @@ void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width,
 
 // The gate pins WINDOWLS/sheet lifetime across a GUI call. It is recursive
 // only for the owning TCB; spin-locked metadata never covers slow GUI work.
+bool window_lifetime_try_lock(); // Optional polling: false leaves ownership unchanged.
 void window_lifetime_lock();
 void window_lifetime_unlock();
 

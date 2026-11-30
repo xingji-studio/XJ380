@@ -103,6 +103,7 @@ namespace xjext4 {
 using Size = size_t;
 using Reader = bool (*)(void *, uint64_t, void *, Size);
 struct Inode { uint32_t number; uint16_t mode; };
+struct Performance;
 struct WriteDevice
 {
     Reader read;
@@ -110,8 +111,10 @@ struct WriteDevice
     bool (*flush)(void *);
     void *context;
     uint64_t bytes;
+    Performance *performance;
 };
 struct WriteWorkspace { uint8_t bytes[4096]; };
+struct WriteStorage { void *data; Size bytes; };
 struct Volume
 {
     int mount(Reader, void *, uint64_t) { return 0; }
@@ -121,9 +124,11 @@ struct WriteSession
 {
     using InitialValidator = int (*)(void *, const Volume &);
     Volume volume;
-    int open(const WriteDevice &, WriteWorkspace &, InitialValidator validator, void *context)
+    static int storage_size(const WriteDevice &, Size &bytes) { bytes = 4096; return 0; }
+    int open(const WriteDevice &, WriteWorkspace &, InitialValidator validator, void *context,
+             const WriteStorage *storage)
     {
-        assert(!held_locks);
+        assert(!held_locks && storage && storage->data && storage->bytes == 4096);
         ++writer_opens;
         if (writer_open_error) return writer_open_error;
         if (validator) { int error = validator(context, volume); if (error) return error; }
@@ -201,7 +206,7 @@ static vfs_callback previous_callbacks;
 static vfs_filesystem previous_filesystem;
 static vfs_filesystem_t get_filesystem_node(vfs_node_t) { return &previous_filesystem; }
 static int vfs_publish_readonly_mount(vfs_node_t, const vfs_node *) { assert(false); return -EINVAL; }
-struct RootValidation { const XJ_ROOT_BINDING *binding; uint8_t buffer[4096]; };
+struct RootValidation { const XJ_ROOT_BINDING *binding; uint8_t buffer[4096]; bool kernel_on_esp = false; };
 static int validate_bound_root(void *context, const xjext4::Volume &)
 {
     assert(xj_root_binding_valid(static_cast<RootValidation *>(context)->binding));
@@ -413,7 +418,7 @@ static void adapter_private_oom_and_close_failure()
     fixture();
     vfs_node previous = *rootdir;
     writer_close_error = -EIO;
-    fail_allocation = 4; // Mount+writer+workspace+root handle succeeded; first private child fails.
+    fail_allocation = 5; // Mount+writer+workspace+arena+root handle succeeded; first private child fails.
     assert(mount_volume("/dev/nvme0p0", rootdir, true, &binding) == -ENOMEM);
     fail_allocation = -1;
     assert(!memcmp(rootdir, &previous, sizeof(vfs_node)) && writer_closes == 1 && recovery_needed);

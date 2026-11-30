@@ -51,51 +51,51 @@ App::~App()
     free(tiles);
 }
 
-const char *App::tr(const char *zh, const char *en) const
+const char *App::tr(const char *key, const char *fallback) const
 {
-    return xj380_tr_lang(language, zh, en);
+    return xj380_tr_key_lang(language, key, fallback);
 }
 
-void App::set_status(const char *zh, const char *en)
+void App::set_status(const char *text)
 {
-    copy_text(status, sizeof(status), tr(zh, en));
+    copy_text(status, sizeof(status), text);
     scanning_status = false;
     repaint         = true;
 }
 
-void App::report(int result, const char *zh, const char *en)
+void App::report(int result, const char *text)
 {
     scanning_status = false;
     if (!result)
-        set_status(zh, en);
+        set_status(text);
     else
     {
-        const char *reason = tr("文件操作失败", "File operation failed");
+        const char *reason = tr("gallery.text.file_operation_failed", "文件操作失败");
         switch (-result)
         {
-        case EACCES: reason = tr("未获得操作所需的权限", "Required permission was not granted"); break;
-        case EEXIST: reason = tr("已有同名文件或相册", "A file or album with this name already exists"); break;
+        case EACCES: reason = tr("gallery.text.required_permission_was_not_granted", "未获得操作所需的权限"); break;
+        case EEXIST: reason = tr("gallery.text.a_file_or_album_with_this_name_already_exists", "已有同名文件或相册"); break;
         case ENOENT:
-            reason = tr("文件或相册已不存在，请刷新", "File or album no longer exists; refresh the library");
+            reason = tr("gallery.text.file_or_album_no_longer_exists_refresh_the_library", "文件或相册已不存在，请刷新");
             break;
-        case ENOSPC: reason = tr("磁盘空间不足", "The disk is full"); break;
-        case ENOMEM: reason = tr("可用内存不足", "Not enough memory"); break;
-        case ENOTEMPTY: reason = tr("相册不为空，请先移出照片", "Move photos out before deleting this album"); break;
-        case EROFS: reason = tr("此文件系统为只读", "The filesystem is read-only"); break;
+        case ENOSPC: reason = tr("gallery.text.the_disk_is_full", "磁盘空间不足"); break;
+        case ENOMEM: reason = tr("gallery.text.not_enough_memory", "可用内存不足"); break;
+        case ENOTEMPTY: reason = tr("gallery.text.move_photos_out_before_deleting_this_album", "相册不为空，请先移出照片"); break;
+        case EROFS: reason = tr("gallery.text.the_filesystem_is_read_only", "此文件系统为只读"); break;
         case EBUSY:
             reason =
-                tr("另一个相册操作正在进行，请稍后重试", "Another album operation is in progress; try again later");
+                tr("gallery.text.another_album_operation_is_in_progress_try_again_later", "另一个相册操作正在进行，请稍后重试");
             break;
-        case ELOOP: reason = tr("无法通过符号链接管理相册", "Album management does not follow symbolic links"); break;
-        case ENAMETOOLONG: reason = tr("文件名或路径过长", "The filename or path is too long"); break;
+        case ELOOP: reason = tr("gallery.text.album_management_does_not_follow_symbolic_links", "无法通过符号链接管理相册"); break;
+        case ENAMETOOLONG: reason = tr("gallery.text.the_filename_or_path_is_too_long", "文件名或路径过长"); break;
         case EOVERFLOW:
-            reason = tr("部分目录过深或照片数量超过上限", "Some folders are too deep or the item limit was reached");
+            reason = tr("gallery.text.some_folders_are_too_deep_or_the_item_limit_was_reached", "部分目录过深或照片数量超过上限");
             break;
-        case ESTALE: reason = tr("登录状态已变化，请重新打开相册", "The login session changed; reopen Gallery"); break;
+        case ESTALE: reason = tr("gallery.text.the_login_session_changed_reopen_gallery", "登录状态已变化，请重新打开相册"); break;
         case EINVAL:
-            reason = tr("名称、格式、图片大小或恢复记录无效", "Invalid name, format, image size or recovery record");
+            reason = tr("gallery.text.invalid_name_format_image_size_or_recovery_record", "名称、格式、图片大小或恢复记录无效");
             break;
-        case EFBIG: reason = tr("图片文件超过 64 MiB", "The image file exceeds 64 MiB"); break;
+        case EFBIG: reason = tr("gallery.text.the_image_file_exceeds_64_mib", "图片文件超过 64 MiB"); break;
         }
         snprintf(status, sizeof(status), "%s (%d)", reason, -result);
         repaint = true;
@@ -103,7 +103,7 @@ void App::report(int result, const char *zh, const char *en)
     if (library.recovery[0])
     {
         size_t used = strlen(status);
-        snprintf(status + used, sizeof(status) - used, tr("；保留的恢复文件：%s", "; recovery file retained: %s"),
+        snprintf(status + used, sizeof(status) - used, tr("gallery.text.recovery_file_retained_s", "；保留的恢复文件：%s"),
                  library.recovery);
     }
 }
@@ -126,7 +126,7 @@ bool App::initialize()
         width  = minimum(width, (int)screen_width - 80);
         height = minimum(height, (int)screen_height - 150);
     }
-    XWINDOW definition = {(UINT32)width, (UINT32)height, (char *)tr("相册", "Gallery"),
+    XWINDOW definition = {(UINT32)width, (UINT32)height, (char *)tr("gallery.text.gallery", "相册"),
                           XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE};
     xapi_CreateWindow(&window, &definition);
     if (!window) return false;
@@ -175,7 +175,7 @@ void App::request_access()
         tile_count = 0;
         clear_thumbnails();
         release_image();
-        report(result, "", "");
+        report(result, "");
         layout();
     }
 }
@@ -242,7 +242,7 @@ void App::rebuild_tiles()
         Tile *replacement = (Tile *)realloc(tiles, count * sizeof(Tile));
         if (!replacement)
         {
-            report(-ENOMEM, "", "");
+            report(-ENOMEM, "");
             return;
         }
         tiles         = replacement;
@@ -287,14 +287,14 @@ void App::rescan()
     int result      = library.begin_scan(page == DELETED);
     scan_was_active = library.scanning();
     if (result)
-        report(result, "", "");
+        report(result, "");
     else if (scan_was_active)
     {
-        set_status("正在扫描照片…", "Scanning photos...");
+        set_status(tr("gallery.text.scanning_photos", "正在扫描照片…"));
         scanning_status = true;
     }
     else
-        set_status("就绪", "Ready");
+        set_status(tr("gallery.text.ready", "就绪"));
     rebuild_tiles();
 }
 
@@ -311,9 +311,9 @@ void App::tick()
         scan_was_active = false;
         rebuild_tiles();
         if (library.error)
-            report(library.error, "", "");
+            report(library.error, "");
         else if (scanning_status)
-            set_status("就绪", "Ready");
+            set_status(tr("gallery.text.ready", "就绪"));
         if (pending_path[0])
         {
             for (unsigned i = 0; i < library.count(); ++i)
@@ -443,13 +443,12 @@ void App::open_image(unsigned index)
     copy_text(current_path, sizeof(current_path), library.item(index).path);
     layout();
     update_ime();
-    set_status("正在加载图片…", "Loading image...");
+    set_status(tr("gallery.text.loading_image", "正在加载图片…"));
     render();
     char   path[PATH_BYTES];
     UINT32 w = 0, h = 0;
     if (!library.absolute(current_path, path) || !image_admitted(path, w, h, true))
-        set_status("图片损坏、尺寸过大、已不存在或内存不足",
-                   "Image is corrupt, too large, missing, or memory is insufficient");
+        set_status(tr("gallery.text.image_is_corrupt_too_large_missing_or_memory_is_insufficient", "图片损坏、尺寸过大、已不存在或内存不足"));
     else
     {
         pixels = (PicturerPixel *)malloc((size_t)w * h * sizeof(PicturerPixel));
@@ -457,14 +456,14 @@ void App::open_image(unsigned index)
         {
             free(pixels);
             pixels = NULL;
-            set_status("无法读取或解码图片", "Cannot read or decode this image");
+            set_status(tr("gallery.text.cannot_read_or_decode_this_image", "无法读取或解码图片"));
         }
         else
         {
             view.image_width  = (int)w;
             view.image_height = (int)h;
             picturer_fit(view);
-            set_status("滚轮缩放，拖动平移；编辑后另存副本", "Wheel to zoom, drag to pan; save edits as a copy");
+            set_status(tr("gallery.text.wheel_to_zoom_drag_to_pan_save_edits_as_a_copy", "滚轮缩放，拖动平移；编辑后另存副本"));
         }
     }
     repaint = true;
@@ -483,13 +482,12 @@ bool App::begin_edit()
     {
         if (!Canvas::valid_size(view.image_width, view.image_height))
         {
-            set_status("此图可浏览；编辑上限为 8192 像素边长、8388608 像素总量",
-                       "Viewing is available; edits are limited to 8192 per side and 8388608 pixels");
+            set_status(tr("gallery.text.viewing_is_available_edits_are_limited_to_8192_per_side_and_8388", "此图可浏览；编辑上限为 8192 像素边长、8388608 像素总量"));
             return false;
         }
         if (!edited.create(view.image_width, view.image_height))
         {
-            report(-ENOMEM, "", "");
+            report(-ENOMEM, "");
             return false;
         }
         memcpy(edited.pixels, pixels, (size_t)edited.width * edited.height * sizeof(Pixel));
@@ -498,7 +496,7 @@ bool App::begin_edit()
     }
     if (!history.begin(edited))
     {
-        report(-ENOMEM, "", "");
+        report(-ENOMEM, "");
         return false;
     }
     return true;
@@ -519,7 +517,7 @@ void App::transform(int kind)
     if (!ok || !history.commit(edited))
     {
         if (history.active()) history.cancel(edited);
-        report(-ENOMEM, "", "");
+        report(-ENOMEM, "");
     }
     else
     {
@@ -528,7 +526,7 @@ void App::transform(int kind)
         view.image_width  = edited.width;
         view.image_height = edited.height;
         picturer_fit(view);
-        set_status("尚未保存，请另存副本", "Unsaved edits; save a copy to keep them");
+        set_status(tr("gallery.text.unsaved_edits_save_a_copy_to_keep_them", "尚未保存，请另存副本"));
     }
     layout();
     repaint = true;
@@ -540,14 +538,14 @@ bool App::save()
     int result = authorize(ACCESS_READ | ACCESS_WRITE | ACCESS_REMOVE);
     if (result)
     {
-        report(result, "", "");
+        report(result, "");
         return false;
     }
     unsigned char *bytes  = NULL;
     size_t         length = 0;
     if (encode_image(edited, false, &bytes, &length) != IO_OK)
     {
-        report(-ENOMEM, "", "");
+        report(-ENOMEM, "");
         return false;
     }
     char parent[PATH_BYTES], name[256], created[PATH_BYTES];
@@ -561,12 +559,12 @@ bool App::save()
     free(bytes);
     if (result)
     {
-        report(result, "", "");
+        report(result, "");
         return false;
     }
     copy_text(current_path, sizeof(current_path), created);
     history.mark_saved();
-    report(0, "已保存副本，原始照片已保留", "Copy saved; the original photograph was preserved");
+    report(0, tr("gallery.text.copy_saved_the_original_photograph_was_preserved", "已保存副本，原始照片已保留"));
     layout();
     return true;
 }
@@ -658,7 +656,7 @@ void App::accept_modal()
         if (!strcmp(input, "/")) input[0] = '\0';
         if (!valid_relative(input, true))
         {
-            report(-EINVAL, "", "");
+            report(-EINVAL, "");
             return;
         }
         perform_batch(MOVE);
@@ -671,12 +669,12 @@ void App::accept_modal()
     }
     if (result)
     {
-        report(result, "", "");
+        report(result, "");
         return;
     }
     modal = NO_MODAL;
     rescan();
-    report(0, "操作完成", "Operation completed");
+    report(0, tr("gallery.text.operation_completed", "操作完成"));
     update_ime();
 }
 
@@ -716,11 +714,11 @@ void App::perform_batch(int action)
     modal = NO_MODAL;
     rescan();
     if (failed)
-        report(failure, "", "");
+        report(failure, "");
     else
-        set_status("操作完成", "Operation completed");
+        set_status(tr("gallery.text.operation_completed", "操作完成"));
     char detail[PATH_BYTES + 128];
-    snprintf(detail, sizeof(detail), tr("%u 项完成，%u 项失败。%s", "%u completed, %u failed. %s"), completed, failed,
+    snprintf(detail, sizeof(detail), tr("gallery.text.u_completed_u_failed_s", "%u 项完成，%u 项失败。%s"), completed, failed,
              status);
     copy_text(status, sizeof(status), detail);
     if (retained[0])
@@ -833,18 +831,18 @@ void App::command(int action)
     {
         char source[PATH_BYTES] = {}, initial[PATH_BYTES];
         library.absolute(page == ALBUMS ? album : "", initial);
-        xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, (char *)tr("导入照片", "Import photo"), initial, source, sizeof(source));
+        xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, (char *)tr("gallery.text.import_photo", "导入照片"), initial, source, sizeof(source));
         reset_input();
         discard_input();
         if (source[0])
         {
             char created[PATH_BYTES];
             int  result = library.import_file(source, page == ALBUMS ? album : "", created);
-            report(result, "已导入照片，来源文件已保留", "Photo imported; the source file was preserved");
+            report(result, tr("gallery.text.photo_imported_the_source_file_was_preserved", "已导入照片，来源文件已保留"));
             char summary[sizeof(status)];
             copy_text(summary, sizeof(summary), status);
             rescan();
-            set_status(summary, summary);
+            set_status(summary);
         }
     }
     else if (action == NEW_ALBUM)
@@ -917,7 +915,7 @@ void App::command(int action)
                 view.image_width  = edited.width;
                 view.image_height = edited.height;
                 picturer_fit(view);
-                set_status("编辑已更新", "Edits updated");
+                set_status(tr("gallery.text.edits_updated", "编辑已更新"));
             }
         }
     }

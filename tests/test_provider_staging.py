@@ -56,9 +56,9 @@ class ProviderStagingTests(unittest.TestCase):
         self.assertFalse((root / "system/activept.cfk").exists())
 
     def test_full_root_contains_provider_guide_marker_notices_and_format_appropriate_links(self):
-        for filesystem in ("fat32", "ext4"):
+        for filesystem in (None, "fat32", "ext4"):
             with self.subTest(filesystem=filesystem):
-                root = self.work / filesystem
+                root = self.work / (filesystem or "default")
                 (root / "bin").mkdir(parents=True)
                 link = root / "bin/shell-link"
                 link.symlink_to("../apps/system/shell/shell.elf")
@@ -66,16 +66,40 @@ class ProviderStagingTests(unittest.TestCase):
                 dangling.symlink_to("does-not-exist")
                 with mock.patch.object(build, "cp", side_effect=self.copy_artifact), \
                      mock.patch.dict(os.environ, {"BF_DIR": str(self.work / "empty-bf")}):
-                    build.stage_full_system(root, include_linux_compat=False, filesystem=filesystem)
+                    options = {} if filesystem is None else {"filesystem": filesystem}
+                    build.stage_full_system(root, include_linux_compat=False, **options)
                 self.assert_config_guide(root)
                 self.assertEqual((root / "system/activept.cfk").read_bytes(), b"OpenXJ380 system root\n")
                 self.assertEqual((root / "system/licenses/native-ext4/LICENSE").read_bytes(),
                                  (PROVIDER / "LICENSE").read_bytes())
+                self.assertEqual((root / "system/licenses/native-ide/LICENSE").read_bytes(),
+                                 (PROVIDER / "LICENSE").read_bytes())
+                for name in ("PROVENANCE.md", "SOURCE.json"):
+                    self.assertEqual((root / "system/licenses/native-ide" / name).read_bytes(),
+                                     (PROVIDER / "driver/ide" / name).read_bytes())
+                for name in ("IDE.md", "IDE_LICENSE_AUDIT.md"):
+                    self.assertEqual((root / "system/docs" / name).read_bytes(),
+                                     (PROVIDER / "docs" / name).read_bytes())
                 for name in ("REFERENCES.json", "LWEXT4_BSD_NOTICE.txt"):
                     self.assertEqual((root / "system/licenses/native-ext4" / name).read_bytes(),
                                      (PROVIDER / "driver/fs/ext4" / name).read_bytes())
+                for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json", "UINXED_LICENSE.txt", "UINXED_NOTICE.txt",
+                 "DISCUTILS_LICENSE.txt", "DISCUTILS_NOTICE.txt"):
+                    self.assertEqual((root / "system/licenses/native-ntfs" / name).read_bytes(),
+                                     (PROVIDER / "driver/fs/ntfs" / name).read_bytes())
+                self.assertEqual((root / "system/docs/NTFS.md").read_bytes(),
+                                 (PROVIDER / "docs/NTFS.md").read_bytes())
+                for name in ("PROVENANCE.md", "SOURCE.json", "REFERENCES.json"):
+                    self.assertEqual((root / "system/licenses/native-iso9660" / name).read_bytes(),
+                                     (PROVIDER / "driver/fs/iso9660" / name).read_bytes())
+                self.assertEqual((root / "system/licenses/native-iso9660/LICENSE").read_bytes(),
+                                 (PROVIDER / "LICENSE").read_bytes())
+                self.assertEqual((root / "system/docs/ISO9660.md").read_bytes(),
+                                 (PROVIDER / "docs/ISO9660.md").read_bytes())
+                self.assertEqual((root / "system/docs/NTFS_WRITE_DESIGN.md").read_bytes(),
+                                 (PROVIDER / "docs/NTFS_WRITE_DESIGN.md").read_bytes())
                 self.assertTrue((root / "system/licenses/third-party/fixture.txt").is_file())
-                if filesystem == "ext4":
+                if filesystem != "fat32":
                     self.assertTrue(link.is_symlink())
                     self.assertEqual(os.readlink(link), "../apps/system/shell/shell.elf")
                     self.assertTrue(dangling.is_symlink())

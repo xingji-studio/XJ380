@@ -57,6 +57,12 @@ mouse press and release inside the same button; Enter never implicitly approves.
 Without an available graphics backend, requests return unfulfilled bits without
 waiting indefinitely.
 
+Native mount/umount operations require both CS and NV and a directory strictly
+below `/mnt`. The source still needs its ordinary read permission, and IME
+protected paths retain their restrictions. `mountiso.elf` requests missing CS/NV
+through the same consent API; Visitor without those grants receives EACCES.
+File-dialog/profile scopes do not grant mount authority.
+
 All consent dialogs use the default UI vector font and the approving session's
 `/users/<username>/settings.json` language (`0` Chinese, `1` English). Each newly
 displayed request reloads that preference; missing or invalid settings use Chinese.
@@ -124,6 +130,7 @@ ordered; permissions for one category do not substitute for another:
 | Any other account's `settings.json` | denied | denied | denied |
 | Shared resource prefix `/system/resources` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/etc` and its descendants | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
+| Linux runtime directories `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` | allowed without a grant | allowed without a grant | W in the executable's own directory; otherwise NV |
 | `/system`, `/EFI`, and their descendants, except the resource prefix above | SV | SR | SW |
 | The executable's own directory and descendants | R | R | W |
 | Every other path, including `/config` and user data | NV | NV | NV |

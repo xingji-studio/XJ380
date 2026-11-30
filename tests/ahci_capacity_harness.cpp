@@ -6,6 +6,7 @@
 #include <ahci/ahci.h>
 
 void write_serial_fmt(const char *, ...) {}
+bool try_write_serial_fmt(const char *, ...) { return true; }
 class AhciOperationGuard { public: bool ready() const { return true; } };
 hba_device *hbaDevice[AHCI_MAX_DEVICES];
 #include "ahci_capacity_production.inc"

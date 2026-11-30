@@ -24,10 +24,63 @@ class PaintControlsTests(unittest.TestCase):
                 path.write_text(source)
 
             for name in ("xpaint.h", "ime_utf8.h", "xime.h", "xclipboard.h",
+                         "graphics/accel2d.h",
                          "graphics/window/paint.h", "graphics/window/paint_controls.h",
                          "graphics/components/button.h", "graphics/components/scroll_bar.h",
+                         "graphics/components/dropdown.h",
                          "graphics/components/text_input_box.h"):
                 stub(name, (ROOT / "include" / name).read_text())
+            stub("graphics/window_gpu.h", (ROOT / "include/graphics/window_gpu.h").read_text() + r'''
+#include <base.h>
+inline int window_gpu_materialize(WINDOWLS *) { assert(!spin_depth); return 0; }
+inline int window_gpu_materialize_sheet(SHEET *) { assert(!spin_depth); return 0; }
+inline bool window_gpu_snapshot_locked(const SHEET *, WindowGpuLayer *layer)
+{ assert(spin_depth); *layer = {}; return false; }
+inline GfxRetainedImage *window_gpu_detach_locked(const SHEET *) { assert(spin_depth); return nullptr; }
+inline void window_gpu_release_layer(WindowGpuLayer *layer) { assert(!layer->image); *layer = {}; }
+inline bool window_gpu_publish_paint_locked(SHEET *, const WindowGpuLayer &, GfxRetainedImage **)
+{ assert(false); return false; }
+''')
+            stub("graphics/retained_image.h", r'''
+#pragma once
+#include <base.h>
+#include <graphics/accel2d.h>
+struct GfxRetainedImage;
+extern "C" inline G2DStatus gfx_retained_image_from_surface(G2DSurface *, GfxRetainedImage **)
+{ assert(false); return G2D_UNSUPPORTED; }
+extern "C" inline void gfx_retained_image_release(GfxRetainedImage *image) { assert(!image); }
+extern "C" inline G2DSurface *gfx_retained_image_surface(const GfxRetainedImage *) { assert(false); return nullptr; }
+extern "C" inline G2DStatus g2d_surface_describe(const G2DSurface *, G2DSurfaceDesc *)
+{ assert(false); return G2D_INVALID; }
+extern "C" inline void g2d_surface_release(G2DSurface *surface) { assert(!surface); }
+''')
+            # Widget ownership tests use the CPU path; the queue-backed paint
+            # fixture exercises actual GPU batches and device failure recovery.
+            stub("graphics/window/paint_batch.h", r'''
+#pragma once
+#include <base.h>
+#include <graphics/accel2d.h>
+struct PaintBatch {};
+inline bool paint_batch_fills(PaintBatch **, const G2DSurfaceView &, const G2DRect *, uint32_t, G2DColor)
+{ return false; }
+inline bool paint_batch_image(PaintBatch **, const G2DSurfaceView &, int32_t, int32_t,
+                              const G2DSurfaceView &, const G2DRect &, uint32_t, uint32_t) { return false; }
+inline bool paint_batch_seed(PaintBatch **, G2DSurface *, const G2DRect &) { assert(false); return false; }
+inline G2DStatus paint_batch_complete_device(PaintBatch *, const G2DSurfaceView &, G2DSurface **out,
+                                             const G2DRect * = nullptr)
+{ assert(!spin_depth); *out = nullptr; return G2D_UNSUPPORTED; }
+inline bool paint_batch_failed(const PaintBatch *) { return false; }
+inline bool paint_batch_flush(PaintBatch *, const G2DSurfaceView &) { assert(!spin_depth); return true; }
+inline void paint_batch_discard(PaintBatch *) { assert(!spin_depth); }
+inline void paint_batch_destroy(PaintBatch *) { assert(!spin_depth); }
+inline G2DStatus g2d_view_init_packed(G2DSurfaceView *view, void *pixels, uint32_t width, uint32_t height,
+                                     uint32_t format, uint32_t access)
+{
+    *view = {{width, height, uint64_t(width) * 4, format, G2D_ALPHA_STRAIGHT},
+              pixels, uint64_t(width) * height * 4, access};
+    return G2D_OK;
+}
+''')
             stub("base.h", r'''
 #pragma once
 #include <cassert>
@@ -42,6 +95,7 @@ using pcb_t = Process *;
 struct Task { pcb_t parent_group; int status; };
 using tcb_t = Task *;
 constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 0;
+constexpr int TopSheetType = 4;
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 constexpr SHEET_BUFFER WHITE={255,255,255,255}, BGRAY={128,128,128,255}, WIN_BLUE={0,80,220,255},
     BLACK={0,0,0,255}, SKY_BLUE={0,180,255,255};
@@ -57,7 +111,7 @@ struct WINDOW_HANDLE {
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;
 };
 struct XWM_INFO { WINDOWLS *start; };
-struct SHEET_INFO { SHEET *start; };
+struct SHEET_INFO { SHEET *start; unsigned scrx, scry; };
 extern XWM_INFO *xwmii;
 extern SHEET_INFO *sht_img;
 extern unsigned spin_depth;
@@ -83,6 +137,9 @@ bool text_measure(const char *, int, bool, XTextMetrics *);
 int text_prefix_advance(const char *, size_t, int, bool = false);
 bool ttf_text_draw(SHEET *, const XTextRequest *, const char *, XTextMetrics *);
 bool text_draw_centered(SHEET *, const char *, SHEET_BUFFER, int, int, int, int, int, bool = false);
+SHEET *allocate_sheet(uint32_t, uint32_t, uint32_t);
+void publish_sheet(SHEET_INFO *, SHEET *, uint32_t, uint32_t, int16_t, SHEET **);
+void delete_sheet(SHEET_INFO *, SHEET *);
 uint64_t calc_ttf_length(char *, int);
 void print_box_ttfl_deferred(SHEET_INFO *, SHEET *, char *, SHEET_BUFFER, unsigned,unsigned,int,uint32_t *);
 bool LoadPicture(SHEET_BUFFER *, int,int,char *);
@@ -95,6 +152,7 @@ void resize_theme_width(SHEET_BUFFER *, SHEET_BUFFER *,uint32_t,uint32_t,uint32_
             keys = re.search(r"enum special_key_code\s*\{.*?\};",
                              (ROOT / "include/ps2/keyboard.h").read_text(), re.S).group(0)
             stub("proto.hpp", '#pragma once\n#include <base.h>\n' + keys)
+            stub("ps2/keyboard.h", '#pragma once\n#include <proto.hpp>\n')
             messages = "\n".join(re.findall(r"^#define\s+MSG_\w+\s+\d+.*$",
                                            (ROOT / "include/syscall/pxapi.h").read_text(), re.M))
             source = (ROOT / "graphics/window/paint.cpp").read_text()

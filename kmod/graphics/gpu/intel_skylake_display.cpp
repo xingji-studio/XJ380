@@ -1,0 +1,314 @@
+#include "intel_skylake_display.h"
+
+extern "C" void *malloc(__SIZE_TYPE__);
+extern "C" void  free(void *);
+extern void write_serial_fmt(const char *, ...);
+
+namespace gpu {
+namespace {
+// SKL PRM Vol. 2c, pp. 559-607, 640-642, 690-693 and 861-870.
+// Gen9 format, pitch units, alpha, rotation and SRD addresses differ from HSW.
+// All observations are read-only and gated on the documented PG1/PG2 state.
+constexpr uint32_t kEnable = 1U << 31, kPg1 = 1U << 28, kPg2 = 1U << 30;
+constexpr uint32_t kPrimary = 0x70180, kStride = 0x70188, kOffset = 0x701a4, kLive = 0x701ac;
+constexpr uint32_t kSurface = 0x7019c, kFlipTimeoutNs = 100000000, kFlipPollNs = 100000;
+constexpr uint32_t kPosition = 0x7018c, kSize = 0x70190;
+constexpr uint32_t kSource = 0x6001c, kPower = 0x45400;
+constexpr uint32_t kFbc = 0x43208, kPsr = 0x6f800, kPsrState = 0x6f840, kDcState = 0x45504;
+constexpr uint32_t kScanoutTailPages = 136, kScanoutAlignment = 256 * 1024;
+// PLANE_SURFLIVE[31:12] is the address; low bits are reserved (PRM Vol. 2c p. 606).
+// Read-only observations must not treat unspecified reserved values as address bits.
+constexpr uint32_t kLiveAddressMask = 0xfffff000U;
+
+G2DStatus reject_display(const char *reason, uint32_t offset, uint64_t value, uint64_t expected)
+{
+    write_serial_fmt("gpu skylake display: rejected reason=%s reg=%x value=%llx expected=%llx\n",
+                     reason, offset, value, expected);
+    return G2D_UNSUPPORTED;
+}
+} // namespace
+
+void SkylakeBootDisplay::remember(uint32_t offset, uint32_t value, uint32_t mask)
+{
+    registers_[register_count_++] = {offset, value & mask, mask};
+}
+
+G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
+                                        uint32_t table_bytes, uint32_t private_first, uint32_t private_pages,
+                                        IntelGgtt &arena,
+                                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render)
+{
+    if (configured()) return G2D_BUSY;
+    const auto &bar = pci.bars[2];
+    write_serial_fmt("gpu skylake display: request size=%ux%u stride=%llu format=%u physical=%llx "
+                     "BAR2=%llx bytes=%llu ggtt=%u owned-render=%u\n",
+                     desc.width, desc.height, desc.stride_bytes, desc.format, aperture_physical,
+                     bar.address, bar.bytes, table_bytes, unsigned(owned_render));
+    if (!io.read || !table || (uintptr_t(table) & 7) || !table_bytes || (table_bytes & 7) || !bar.memory ||
+        !bar.address || !bar.bytes || aperture_physical < bar.address || aperture_physical - bar.address >= bar.bytes ||
+        !desc.width || !desc.height || desc.width > 8176 || desc.height > 4096 ||
+        desc.stride_bytes < uint64_t(desc.width) * 4 || desc.stride_bytes > 32767 || (desc.stride_bytes & 63) ||
+        desc.alpha_mode != G2D_ALPHA_STRAIGHT || (desc.format != G2D_RGBA8888 && desc.format != G2D_BGRA8888))
+        return reject_display("surface-or-aperture-layout", 0, aperture_physical, bar.address);
+    const uint64_t address = aperture_physical - bar.address, bytes = desc.stride_bytes * desc.height;
+    const uint64_t ggtt_bytes = uint64_t(table_bytes / 8) * 4096;
+    if ((address & 4095) || bytes > 32U * 1024 * 1024 || bytes > bar.bytes - address || address >= ggtt_bytes ||
+        bytes > ggtt_bytes - address)
+        return reject_display("aperture-range", 0, address, ggtt_bytes);
+    const uint32_t first = uint32_t(address / 4096), pages = uint32_t((bytes + 4095) / 4096);
+    if (first < uint64_t(private_first) + private_pages && private_first < uint64_t(first) + pages)
+        return reject_display("private-ggtt-overlap", 0, first, private_first);
+
+    const auto     read  = [&](uint32_t offset) { return io.read(io.context, offset); };
+    const uint32_t power = read(kPower), dc_state = read(kDcState);
+    // DC5/DC6 can remove PG1 between observations. No gated display access is
+    // allowed until the firmware state proves PG1 is static and powered.
+    if (!(power & kPg1)) return reject_display("power-well-1", kPower, power, kPg1);
+    if (dc_state & 3) return reject_display("dynamic-display-power", kDcState, dc_state, 0);
+    const uint32_t control = read(kPrimary), stride = read(kStride);
+    const uint32_t format = (control >> 24) & 15, order = (control >> 20) & 1;
+    const uint32_t reject = (3U << 21) | (1U << 15) | (7U << 10) | (1U << 9) | (3U << 6) | (3U << 4) | 3U;
+    const uint32_t size   = (desc.height - 1) << 16 | (desc.width - 1);
+    if (!(control & kEnable)) return reject_display("pipe-a-primary-disabled", kPrimary, control, kEnable);
+    if (control & reject) return reject_display("primary-layout", kPrimary, control & reject, 0);
+    if (format != 4) return reject_display("primary-format", kPrimary, format, 4);
+    const uint32_t expected_order = desc.format == G2D_RGBA8888 ? 1U : 0U;
+    if (order != expected_order) return reject_display("primary-channel-order", kPrimary, order, expected_order);
+    if (stride != desc.stride_bytes / 64)
+        return reject_display("primary-pitch", kStride, stride, desc.stride_bytes / 64);
+    // Check only the same read-safe registers as admission did before adding
+    // diagnostics. In particular, PLANE_SURF must never be read for logging.
+    const auto match = [&](uint32_t offset, uint32_t mask, uint32_t expected, const char *reason) {
+        const uint32_t value = read(offset) & mask;
+        if (value == expected) return true;
+        reject_display(reason, offset, value, expected);
+        return false;
+    };
+    if (!match(kOffset, ~0U, 0, "primary-offset") || !match(kPosition, ~0U, 0, "primary-position") ||
+        !match(kSize, ~0U, size, "primary-size") ||
+        !match(kLive, kLiveAddressMask, uint32_t(address), "primary-live-address") ||
+        !match(kSource, ~0U, (desc.width - 1) << 16 | (desc.height - 1), "pipe-source") ||
+        !match(kFbc, kEnable, 0, "framebuffer-compression") || !match(kPsr, 3U << 30, 0, "panel-self-refresh") ||
+        !match(kPsrState, 7U << 29, 0, "panel-self-refresh-state") ||
+        (!owned_render && !match(0x203c, 1, 0, "firmware-render-ring")) ||
+        (owned_render && (!match(0x229c, 0x8200, 0x8000, "owned-render-mode") ||
+                          !match(0x2234, 0xc01c, 0, "owned-render-error"))) ||
+        !match(0x68180, kEnable, 0, "scaler-1") || !match(0x68280, kEnable, 0, "scaler-2"))
+        return G2D_UNSUPPORTED;
+    const uint32_t cursor = read(0x70080), second = read(0x70280), third = read(0x70380);
+    if (cursor & 0x3f) return reject_display("pipe-a-cursor", 0x70080, cursor & 0x3f, 0);
+    if (second & kEnable) return reject_display("pipe-a-plane-2", 0x70280, second, 0);
+    if (third & kEnable) return reject_display("pipe-a-plane-3", 0x70380, third, 0);
+
+    register_count_ = 0;
+    remember(kPower, power, kPg1 | kPg2);
+    remember(kDcState, dc_state, 3);
+    if (power & kPg2)
+    {
+        // All three planes exist on each pipe. Do not assume Gen7's single
+        // primary/sprite pair, or read PG2 registers while that well is off.
+        for (uint32_t pipe = 0x71000; pipe <= 0x72000; pipe += 0x1000)
+        {
+            const uint32_t cur = read(pipe + 0x80);
+            if (cur & 0x3f) return reject_display("other-pipe-cursor", pipe + 0x80, cur & 0x3f, 0);
+            remember(pipe + 0x80, cur);
+            for (uint32_t plane = 1; plane <= 3; ++plane)
+            {
+                const uint32_t offset = pipe + plane * 0x100 + 0x80, value = read(offset);
+                if (value & kEnable) return reject_display("other-pipe-plane", offset, value, 0);
+                remember(offset, value);
+            }
+        }
+        for (uint32_t offset = 0x60800; offset <= 0x62800; offset += 0x1000)
+        {
+            const uint32_t srd = read(offset), status = read(offset + 0x40);
+            if (srd & (3U << 30)) return reject_display("other-pipe-self-refresh", offset, srd & (3U << 30), 0);
+            if (status & (7U << 29))
+                return reject_display("other-pipe-self-refresh-state", offset + 0x40, status & (7U << 29), 0);
+            remember(offset, srd, 3U << 30);
+            remember(offset + 0x40, status, 7U << 29);
+        }
+    }
+    remember(kPrimary, control);
+    remember(kStride, stride);
+    remember(kPosition, 0);
+    remember(kSize, size);
+    remember(kOffset, 0);
+    remember(kSource, (desc.width - 1) << 16 | (desc.height - 1));
+    remember(kFbc, 0, kEnable);
+    remember(kPsr, 0, 3U << 30);
+    remember(kPsrState, 0, 7U << 29);
+    remember(0x68180, 0, kEnable);
+    remember(0x68280, 0, kEnable);
+    // Ignore reserved readback bits. Only the documented non-mode features
+    // stay fixed; the independent cursor owner validates the mode and buffers.
+    remember(0x70080, cursor, (1U << 26) | (1U << 24) | (1U << 23) | (3U << 14) | (15U << 8));
+    remember(0x70280, second);
+    remember(0x70380, third);
+
+    auto *entries = static_cast<uint64_t *>(malloc(uint64_t(pages) * sizeof(uint64_t)));
+    if (!entries) return G2D_NO_MEMORY;
+    for (uint32_t i = 0; i < pages; ++i)
+    {
+        entries[i] = table[first + i];
+        if (!(entries[i] & 1))
+        {
+            free(entries);
+            return reject_display("firmware-ggtt-page-not-present", 0, first + i, 1);
+        }
+    }
+    IntelGttAllocation *scanout_allocations[2]{};
+    const uint64_t     scanout_bytes = bytes + uint64_t(kScanoutTailPages) * 4096;
+    if (scanout_bytes > ~uint32_t(0))
+    {
+        free(entries);
+        return G2D_UNSUPPORTED;
+    }
+    G2DStatus allocation_status = arena.allocate_aligned(uint32_t(scanout_bytes), kScanoutAlignment,
+                                                          &scanout_allocations[0]);
+    if (allocation_status == G2D_OK)
+        allocation_status = arena.allocate_aligned(uint32_t(scanout_bytes), kScanoutAlignment,
+                                                   &scanout_allocations[1]);
+    if (allocation_status != G2D_OK)
+    {
+        for (auto *allocation : scanout_allocations)
+        {
+            const G2DStatus release_status = arena.release(allocation);
+            if (release_status != G2D_OK) allocation_status = release_status;
+        }
+        free(entries);
+        return allocation_status;
+    }
+    io_                    = io;
+    table_                 = table;
+    entries_               = entries;
+    arena_                 = &arena;
+    scanout_allocations_[0] = scanout_allocations[0];
+    scanout_allocations_[1] = scanout_allocations[1];
+    first_                 = first;
+    pages_                 = pages;
+    target_                = {address, bytes, desc.width, desc.height, uint32_t(desc.stride_bytes), desc.format};
+    for (uint32_t i = 0; i < 2; ++i)
+        scanouts_[i] = {scanout_allocations_[i]->address, bytes, desc.width, desc.height,
+                        uint32_t(desc.stride_bytes), desc.format};
+    front_          = ~uint32_t(0);
+    flip_uncertain_ = false;
+    scanout_initialized_[0] = scanout_initialized_[1] = false;
+    const G2DStatus result = validate();
+    if (result != G2D_OK)
+    {
+        G2DStatus release_status = arena.release(scanout_allocations_[0]);
+        if (release_status == G2D_OK) scanout_allocations_[0] = nullptr;
+        else return release_status;
+        release_status = arena.release(scanout_allocations_[1]);
+        if (release_status == G2D_OK) scanout_allocations_[1] = nullptr;
+        else return release_status;
+        close_after_stop();
+    }
+    if (result == G2D_OK)
+    {
+        const G2DStatus cursor = cursor_.configure(io_, arena, desc.width, desc.height);
+        write_serial_fmt("gpu skylake cursor: prepare status=%d size=64x64 immutable=8\n", int(cursor));
+        // Cursor admission is optional. Its failure never changes the primary
+        // rendering policy. A modified cursor must first be restored safely.
+        if (cursor != G2D_OK && cursor_.configured())
+        {
+            const G2DStatus restored = cursor_.stop();
+            if (restored != G2D_OK) return restored;
+        }
+        if (!arena.healthy()) return G2D_DEVICE_LOST;
+    }
+    return result;
+}
+
+G2DStatus SkylakeBootDisplay::validate_static() const
+{
+    if (!configured()) return G2D_UNSUPPORTED;
+    for (uint32_t i = 0; i < register_count_; ++i)
+    {
+        const auto &reg = registers_[i];
+        if ((io_.read(io_.context, reg.offset) & reg.mask) != reg.value) return G2D_DEVICE_LOST;
+    }
+    if (cursor_.configured())
+    {
+        const G2DStatus result = cursor_.validate();
+        if (result != G2D_OK) return result;
+    }
+    else if (io_.read(io_.context, 0x70080) & 0x3fU)
+        return G2D_DEVICE_LOST;
+    for (uint32_t i = 0; i < pages_; ++i)
+        if (table_[first_ + i] != entries_[i]) return G2D_DEVICE_LOST;
+    return G2D_OK;
+}
+
+G2DStatus SkylakeBootDisplay::validate() const
+{
+    const G2DStatus result = validate_static();
+    if (result != G2D_OK || flip_uncertain_) return result == G2D_OK ? G2D_DEVICE_LOST : result;
+    const uint64_t expected = front_ < 2 ? scanouts_[front_].address : target_.address;
+    return (io_.read(io_.context, kLive) & kLiveAddressMask) == expected ? G2D_OK : G2D_DEVICE_LOST;
+}
+
+G2DStatus SkylakeBootDisplay::flip_to_scanout(uint32_t index)
+{
+    if (index >= 2 || !configured()) return G2D_INVALID;
+    G2DStatus result = validate();
+    if (result != G2D_OK) return result;
+    if (front_ == index) return G2D_OK;
+    io_.write(io_.context, kSurface, uint32_t(scanouts_[index].address));
+    const uint64_t start = io_.now(io_.context);
+    while ((io_.read(io_.context, kLive) & kLiveAddressMask) != scanouts_[index].address)
+    {
+        const uint64_t now = io_.now(io_.context);
+        if (now < start || now - start >= kFlipTimeoutNs)
+        {
+            flip_uncertain_ = true;
+            return G2D_TIMED_OUT;
+        }
+        io_.sleep(io_.context, kFlipPollNs);
+    }
+    front_ = index;
+    return validate();
+}
+
+G2DStatus SkylakeBootDisplay::restore_firmware()
+{
+    G2DStatus result = validate_static();
+    if (result != G2D_OK) return result;
+    if (front_ == ~uint32_t(0) && !flip_uncertain_) return validate();
+    // The scanout pages remain pinned until the address and static display
+    // state are confirmed after the flip. Preserve uncertainty on failure so
+    // a later stop() can safely retry.
+    flip_uncertain_ = true;
+    io_.write(io_.context, kSurface, uint32_t(target_.address));
+    const uint64_t start = io_.now(io_.context);
+    while ((io_.read(io_.context, kLive) & kLiveAddressMask) != target_.address)
+    {
+        const uint64_t now = io_.now(io_.context);
+        if (now < start || now - start >= kFlipTimeoutNs) return G2D_TIMED_OUT;
+        io_.sleep(io_.context, kFlipPollNs);
+    }
+    result = validate_static();
+    if (result != G2D_OK || (io_.read(io_.context, kLive) & kLiveAddressMask) != target_.address)
+        return result == G2D_OK ? G2D_DEVICE_LOST : result;
+    front_          = ~uint32_t(0);
+    flip_uncertain_ = false;
+    return G2D_OK;
+}
+
+void SkylakeBootDisplay::close_after_stop()
+{
+    cursor_.close_after_stop();
+    free(entries_);
+    entries_ = nullptr;
+    table_   = nullptr;
+    target_  = {};
+    scanouts_[0] = scanouts_[1] = {};
+    scanout_allocations_[0] = scanout_allocations_[1] = nullptr;
+    arena_   = nullptr;
+    front_   = ~uint32_t(0);
+    flip_uncertain_ = false;
+    scanout_initialized_[0] = scanout_initialized_[1] = false;
+    first_ = pages_ = register_count_ = 0;
+}
+} // namespace gpu

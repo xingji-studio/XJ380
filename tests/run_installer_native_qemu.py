@@ -3,18 +3,18 @@
 """Exercise production EFI -> private installer root -> native GUI -> real worker.
 
 No build, probe kernel, Ready override, host ext4 formatter, or host mount is
-used. Inputs are only read; writes are confined to a fresh owned /tmp directory.
+used. Inputs are only read; writes are confined to a fresh owned /tmp or /var/tmp directory.
 Example (after building and packaging the current product separately)::
 
   python3 tests/run_installer_native_qemu.py prepare --work /tmp/native-install-1 \
       --root-pak /tmp/installer-root.pak --system-pak /tmp/system-payload.pak
-  python3 tests/run_installer_native_qemu.py launch --work /tmp/native-install-1 --bus ahci
-  python3 tests/run_installer_native_qemu.py interact --work /tmp/native-install-1 --bus ahci --action screenshot
-  python3 tests/run_installer_native_qemu.py interact --work /tmp/native-install-1 --bus ahci --action auto
-  python3 tests/run_installer_native_qemu.py verify --work /tmp/native-install-1 --bus ahci
+  python3 tests/run_installer_native_qemu.py run --work /tmp/native-install-1 --bus ahci
 
 Use --action english/target/next/submit/wait-success/poweroff for individual
-steps, or click --x X --y Y after inspecting a screenshot. `all` prepares and
+steps when a foreground supervisor owns the VM, or click --x X --y Y after
+inspecting a screenshot. `run` retains the initiating parent throughout launch,
+ordinary input, shutdown and verification; sandboxed sessions may kill detached
+VMs when their initiating command exits. `all` also prepares the inputs and
 executes each requested bus sequentially. A failed/attempted case is never
 automatically restarted. `stop` is failure cleanup, never a guest-shutdown pass.
 """
@@ -38,6 +38,8 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 MIB = 1024 * 1024
 TARGET_BYTES = 768 * MIB
 
@@ -60,8 +62,14 @@ def sha(path):
     return checks.base.digest(path)
 
 
-def run(*command):
-    return checks.base.run(*command)
+def run(*command, **options):
+    return checks.base.run(*command, **options)
+
+
+def export_fat32_tree(image, destination):
+    # The generic oracle uses C locale for diagnostic parsing. mtools also
+    # uses that locale for filenames, which would replace valid Unicode LFNs.
+    run("mcopy", "-s", "-i", image, "::*", destination, env={"LC_ALL": "C.UTF-8"})
 
 
 def save(path, value):
@@ -72,8 +80,11 @@ def save(path, value):
 
 def owned_work(value):
     work = Path(value).resolve()
-    assert work != Path("/tmp") and work.is_relative_to(Path("/tmp")), "writes require an owned /tmp child"
-    assert re.fullmatch(r"/tmp/[A-Za-z0-9_./-]+", str(work)), "simple paths are required by debugfs/HMP"
+    roots = (Path("/tmp"), Path("/var/tmp"), ROOT / "out")
+    assert any(work != root and work.is_relative_to(root) for root in roots), \
+        "writes require an owned temporary-directory or repository out child"
+    assert re.fullmatch(r"/[A-Za-z0-9_./-]+", str(work)), \
+        "simple paths are required by debugfs/HMP"
     work.mkdir(parents=True, exist_ok=True)
     assert work.stat().st_uid == os.getuid()
     return work
@@ -145,30 +156,70 @@ def decode_package(path, legacy=False):
     return entries
 
 
+def legacy_manifest(path):
+    """Hash PAK1 data in bounded chunks, without several full archive copies.
+
+    The guest's actual package validator remains the admission authority.
+    This independent host decoder supplies the complete offline readback list.
+    """
+    result, names = [], {}
+    with path.open("rb") as stream:
+        header = stream.read(16)
+        assert len(header) == 16 and header[:8] == encoder.LEGACY_MAGIC
+        count, = struct.unpack_from("<Q", header, 8)
+        assert count <= encoder.MAX_ENTRIES
+        for _ in range(count):
+            header = stream.read(16)
+            assert len(header) == 16
+            length, kind, mode, size = struct.unpack("<HHIQ", header)
+            name = stream.read(length)
+            assert 0 < length <= 511 and len(name) == length and name.startswith(b"/") and b"\0" not in name
+            assert name not in names and kind in (encoder.REGULAR, encoder.DIRECTORY)
+            assert size <= 0xffffffff and (kind != encoder.DIRECTORY or not size)
+            assert all(part and part not in (b".", b"..") for part in name.split(b"/")[1:])
+            name.decode("utf-8")
+            digest, remaining = hashlib.sha256(), size
+            while remaining:
+                data = stream.read(min(1024 * 1024, remaining))
+                assert data
+                digest.update(data)
+                remaining -= len(data)
+            names[name] = kind
+            result.append({"path_hex": name.hex(), "kind": kind, "mode": mode,
+                           "uid": 0, "gid": 0, "seconds": 0, "nanoseconds": 0,
+                           "bytes": size, "sha256": digest.hexdigest(), "target_hex": None,
+                           "link_hex": "", "xattrs": []})
+        assert not stream.read(1), "trailing PAK1 bytes"
+    for name in names:
+        parent = name.rsplit(b"/", 1)[0] or b"/"
+        assert parent == b"/" or names.get(parent) == encoder.DIRECTORY
+    return result
+
+
 def input_proof(path):
     path = path.resolve(strict=True)
     assert path.is_file()
     return {"path": str(path), "bytes": path.stat().st_size, "sha256": sha(path)}
 
 
-def unchanged(plan):
+def unchanged(plan, full=True):
     for record in plan["inputs"].values():
         path = Path(record["path"])
-        assert path.is_file() and path.stat().st_size == record["bytes"] and sha(path) == record["sha256"], \
+        assert path.is_file() and path.stat().st_size == record["bytes"] and (not full or sha(path) == record["sha256"]), \
             "read-only input changed: " + str(path)
     for record in plan["cases"]:
         path = Path(record["source_iso"])
-        assert sha(path) == record["source_iso_sha256"], "read-only source ISO changed"
+        assert path.is_file() and (not full or sha(path) == record["source_iso_sha256"]), "read-only source ISO changed"
 
 
-def load(work):
+def load(work, full=True):
     plan = json.loads((work / "plan.json").read_text())
     assert plan["version"] == 1 and plan["work"] == str(work)
     # Inputs remain frozen while a human may refine interaction coordinates.
     # Keep preparation and execution runner identities distinct in the report.
     plan["execution_runner_sha256"] = sha(Path(__file__))
     assert sha(work / "manifest.json") == plan["manifest_sha256"]
-    unchanged(plan)
+    unchanged(plan, full=full)
     return plan
 
 
@@ -184,54 +235,123 @@ def prepare(args, work):
     assert not (work / "plan.json").exists(), "refusing to overwrite a prepared run"
     assert len(set(args.buses)) == len(args.buses)
     inputs = {"root_pak": input_proof(args.root_pak), "system_pak": input_proof(args.system_pak),
-              "kernel": input_proof(ROOT / "out/kernel.krl"), "efi": input_proof(ROOT / "out/BOOTX64.efi"),
+              "kernel": input_proof(getattr(args, "kernel", None) or ROOT / "out/kernel.krl"),
+              "efi": input_proof(getattr(args, "efi", None) or ROOT / "out/BOOTX64.efi"),
               "bios": input_proof(args.bios)}
     root_entries = decode_package(Path(inputs["root_pak"]["path"]), legacy=True)
     root_paths = {entry.path for entry in root_entries}
     assert {b"/apps/installer/installer.elf", b"/config/README.md"} <= root_paths, "complete installer root required"
-    entries = decode_package(Path(inputs["system_pak"]["path"]))
-    paths = {entry.path: entry for entry in entries}
-    assert {b"/", b"/apps", b"/system", b"/config/README.md"} <= set(paths), "full system package required"
-    for name, key in ((b"/system/kernel.krl", "kernel"), (b"/EFI/BOOT/BOOTX64.EFI", "efi")):
-        assert name in paths and paths[name].kind == encoder.REGULAR
-        assert hashlib.sha256(paths[name].payload).hexdigest() == inputs[key]["sha256"], \
-            "system package must contain the unchanged current production " + key
-    manifest = [checks.payload_record(entry) for entry in entries]
+    filesystem = getattr(args, "filesystem", "ext4")
+    selected = Path(inputs["system_pak"]["path"])
+    streaming = False
+    with selected.open("rb") as stream:
+        header = stream.read(64)
+        streaming = header[:8] in (encoder.MAGIC, b"XJDUAL01")
+        if header[:8] == b"XJDUAL01":
+            streaming = True
+            _, version, offset, ext4_bytes, fat_offset, fat_bytes = struct.unpack("<8sQQQQQ16x", header)
+            assert version == 1 and offset == 64 and fat_offset == 64 + ext4_bytes
+            assert fat_offset + fat_bytes == selected.stat().st_size
+            offset, remaining = (64, ext4_bytes) if filesystem == "ext4" else (fat_offset, fat_bytes)
+            selected = work / "selected-system.pak"
+            stream.seek(offset)
+            with selected.open("xb") as output:
+                while remaining:
+                    data = stream.read(min(1024 * 1024, remaining))
+                    assert data
+                    output.write(data)
+                    remaining -= len(data)
+    manifest = legacy_manifest(selected) if filesystem == "fat32" else [
+        checks.payload_record(entry) for entry in decode_package(selected)]
+    if streaming and filesystem == "fat32":
+        manifest.insert(0, checks.payload_record(encoder.Entry(b"/", encoder.DIRECTORY, mode=0o755)))
+    paths = {bytes.fromhex(entry["path_hex"]): entry for entry in manifest}
+    assert {b"/apps", b"/system", b"/config/README.md"} <= set(paths), "full system package required"
+    loader_path = b"/system/boot/BOOTX64.EFI" if filesystem == "fat32" else b"/EFI/BOOT/BOOTX64.EFI"
+    if filesystem == "fat32":
+        assert b"/EFI/BOOT/BOOTX64.EFI" not in paths, "the ESP must be the only default EFI entry"
+    partitioned = filesystem == "ext4" and loader_path not in paths and b"/system/kernel.krl" not in paths
+    if partitioned:
+        boot_root = Path(getattr(args, "boot_root", None) or ROOT / "out/installer-boot")
+        for name, key in (("kernel.krl", "kernel"), ("BOOTX64.EFI", "efi")):
+            proof = input_proof(boot_root / "EFI/XJ380" / name)
+            assert proof["sha256"] == inputs[key]["sha256"], "independent boot files must match the production build"
+            inputs["boot_" + key] = proof
+    else:
+        for name, key in ((b"/system/kernel.krl", "kernel"), (loader_path, "efi")):
+            assert name in paths and paths[name]["kind"] == encoder.REGULAR
+            assert paths[name]["sha256"] == inputs[key]["sha256"], \
+                "system package must contain the unchanged current production " + key
     save(work / "manifest.json", manifest)
     plan = {"version": 1, "work": str(work), "runner_sha256": sha(Path(__file__)), "inputs": inputs,
-            "manifest_sha256": sha(work / "manifest.json"), "records": len(entries),
-            "package_data_bytes": sum(len(entry.payload) for entry in entries if entry.kind == encoder.REGULAR),
+            "manifest_sha256": sha(work / "manifest.json"), "records": len(manifest),
+            "package_data_bytes": sum(entry["bytes"] for entry in manifest if entry["kind"] == encoder.REGULAR),
             "production_kernel_unmodified": True, "ready_override": False, "probe_kernel": False,
-            "target_bytes": TARGET_BYTES, "cases": []}
+            "target_bytes": getattr(args, "target_mib", 768) * MIB, "filesystem": filesystem,
+            "memory_mib": getattr(args, "memory_mib", 2048),
+            "cpu": getattr(args, "cpu", "max"),
+            "virtio_rng": bool(getattr(args, "virtio_rng", False)),
+            "streaming_source": streaming, "partitioned": partitioned,
+            "source_transport": getattr(args, "source_transport", "optical"),
+            "keyboard_control": getattr(args, "keyboard", False), "cases": []}
     budget = sum(inputs[key]["bytes"] for key in ("kernel", "efi", "root_pak", "system_pak"))
+    if partitioned:
+        budget += inputs["boot_kernel"]["bytes"] + inputs["boot_efi"]["bytes"]
     automatic_mib = max(64, ((budget + 16 * MIB + 16 * MIB - 1) // (16 * MIB)) * 16)
     esp_mib = args.esp_mib or automatic_mib
-    assert 64 <= esp_mib <= 512 and esp_mib % 16 == 0, "boot FAT must be 64..512 MiB in 16 MiB units"
+    assert 64 <= esp_mib <= 4096 and esp_mib % 16 == 0, "boot FAT must be 64..4096 MiB in 16 MiB units"
     assert budget + 8 * MIB < esp_mib * MIB, "increase --esp-mib to fit both complete packages"
     plan["esp_mib"] = esp_mib
-    iso_tree = work / "iso-root"
-    (iso_tree / "EFI/BOOT").mkdir(parents=True)
-    boot = iso_tree / "EFI/BOOT/efiboot.img"
-    with boot.open("xb") as stream:
-        stream.truncate(esp_mib * MIB)
-    run("mkfs.vfat", "-F", "32", boot)
-    run("mmd", "-i", boot, "::/EFI", "::/EFI/BOOT", "::/installer")
-    destinations = {"efi": "::/EFI/BOOT/BOOTX64.EFI", "kernel": "::/installer/installer-kernel.elf",
-                    "root_pak": "::/installer/installer-root.pak", "system_pak": "::/installer/system-payload.pak"}
-    for key, destination in destinations.items():
-        run("mcopy", "-i", boot, inputs[key]["path"], destination)
-        assert hashlib.sha256(run("mtype", "-i", boot, destination).stdout).hexdigest() == inputs[key]["sha256"]
+    source_iso = getattr(args, "source_iso", None)
+    if source_iso is None:
+        iso_tree = work / "iso-root"
+        (iso_tree / "EFI/BOOT").mkdir(parents=True)
+        boot = iso_tree / "EFI/BOOT/efiboot.img"
+        with boot.open("xb") as stream:
+            stream.truncate(esp_mib * MIB)
+        run("mkfs.vfat", "-F", "32", boot)
+        run("mmd", "-i", boot, "::/EFI", "::/EFI/BOOT", "::/installer")
+        destinations = {"efi": "::/EFI/BOOT/BOOTX64.EFI", "kernel": "::/installer/installer-kernel.elf",
+                        "root_pak": "::/installer/installer-root.pak", "system_pak": "::/installer/system-payload.pak"}
+        for key, destination in destinations.items():
+            run("mcopy", "-i", boot, inputs[key]["path"], destination)
+            assert hashlib.sha256(run("mtype", "-i", boot, destination).stdout).hexdigest() == inputs[key]["sha256"]
+        if partitioned:
+            run("mmd", "-i", boot, "::installer/boot-files", "::installer/boot-files/EFI", "::installer/boot-files/EFI/XJ380")
+            for key, name in (("boot_efi", "BOOTX64.EFI"), ("boot_kernel", "kernel.krl")):
+                run("mcopy", "-i", boot, inputs[key]["path"], "::installer/boot-files/EFI/XJ380/" + name)
+        if streaming:
+            metadata, catalog = work / "system-index.metadata", work / "system-index.pak"
+            index_tool = ROOT / "tools/make_installer_stream_index.py"
+            run(sys.executable, index_tool, "prepare", "--source", inputs["system_pak"]["path"], "--output", metadata)
+            run(sys.executable, index_tool, "bind", "--source", metadata, "--image", boot, "--output", catalog,
+                *(["--boot-files"] if partitioned else []))
+            run("mcopy", "-i", boot, catalog, "::/installer/system-index.pak")
     for bus in args.buses:
         case = work / bus
         case.mkdir()
+        if partitioned:
+            shutil.copyfile(inputs["bios"]["path"], case / "firmware.fd")
         iso = case / "source.iso"
-        run("xorriso", "-as", "mkisofs", "-iso-level", "3", "-V", "XJ380_NATIVE_INSTALLER",
-            "-eltorito-alt-boot", "-e", "EFI/BOOT/efiboot.img", "-no-emul-boot", "-o", iso, iso_tree)
-        iso.chmod(0o444)
+        if source_iso is not None:
+            if plan["source_transport"] == "optical":
+                iso.symlink_to(source_iso.resolve())
+            elif plan["source_transport"] == "usb-iso":
+                from installer_usb_media import make_fat32_usb
+                make_fat32_usb(source_iso, iso, getattr(args, "usb_mib", 8192))
+            else:
+                shutil.copyfile(source_iso, iso)
+                with iso.open("r+b") as stream:
+                    stream.truncate(max(iso.stat().st_size, getattr(args, "usb_mib", 8192) * MIB))
+        else:
+            run("xorriso", "-as", "mkisofs", "-iso-level", "3", "-V", "XJ380_NATIVE_INSTALLER",
+                "-eltorito-alt-boot", "-e", "EFI/BOOT/efiboot.img", "-no-emul-boot",
+                "-efi-boot-part", "--efi-boot-image", "-o", iso, iso_tree)
+            iso.chmod(0o444 if plan["source_transport"] == "optical" else 0o600)
         target = case / "data.img"
         with target.open("xb") as stream:
-            stream.truncate(TARGET_BYTES)
-        assert sha(target) == checks.base.zero_digest(TARGET_BYTES)
+            stream.truncate(plan["target_bytes"])
+        assert sha(target) == checks.base.zero_digest(plan["target_bytes"])
         plan["cases"].append({"bus": bus, "source_iso": str(iso), "source_iso_sha256": sha(iso),
                               "target_initially_zero": True, "target_initial_sha256": sha(target)})
     save(work / "plan.json", plan)
@@ -240,15 +360,44 @@ def prepare(args, work):
 
 
 def qemu_command(case, plan, bus):
-    return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "4096", "-smp", "4",
-            "-bios", plan["inputs"]["bios"]["path"], "-display", "none", "-vga", "std", "-nic", "none",
+    model = plan.get("cpu", "max")
+    cpu = [] if model == "default" else ["-cpu", model]
+    firmware = (["-drive", f"if=pflash,format=raw,file={case / 'firmware.fd'}"] if plan.get("partitioned") else
+                ["-bios", plan["inputs"]["bios"]["path"]])
+    rng = ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"] if plan.get("virtio_rng") else []
+    if plan.get("boot_installed"):
+        target_device = ("nvme,drive=target,serial=XJ380-NATIVE-GUI" if plan.get("installed_bus") == "nvme" else
+                         "ide-hd,bus=installbus.0,drive=target")
+        return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+                *firmware, "-display", "none", "-vga", "std", "-nic", "none",
+                "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
+                "-no-reboot", "-device", "ahci,id=installbus",
+                "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
+                "-device", target_device +
+                ("" if plan.get("boot_entry_only") else ",bootindex=0")]
+    transport = plan.get("source_transport", "optical")
+    if transport == "optical":
+        source = ["-drive", f"if=none,id=source,format=raw,media=cdrom,readonly=on,file={case / 'source.iso'}",
+                  "-device", "ide-cd,bus=installbus.0,drive=source,bootindex=0"]
+    else:
+        source = ["-drive", f"if=none,id=source,format=raw,cache=writeback,readonly=off,file={case / 'source.iso'}",
+                  "-device", "qemu-xhci,id=sourceusb" + (",p2=8,p3=0" if transport != "usb" else "")]
+        if transport == "usb-hub":
+            source += ["-device", "usb-hub,id=sourcehub,bus=sourceusb.0,port=1"]
+        port = "1.2" if transport == "usb-hub" else "1"
+        source += ["-device", f"usb-storage,id=installer-source,bus=sourceusb.0,port={port},drive=source,bootindex=0"]
+    extra = []
+    if plan.get("partition_fixture") and plan.get("esp_disk"):
+        extra = ["-drive", f"if=none,id=sharedesp,format=raw,cache=writeback,file={case / 'esp-disk.img'}",
+                 "-device", "ide-hd,bus=installbus.2,drive=sharedesp"]
+    return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+            *firmware, "-display", "none", "-vga", "std", "-nic", "none",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
             "-no-reboot", "-device", "ahci,id=installbus",
-            "-drive", f"if=none,id=source,format=raw,media=cdrom,readonly=on,file={case / 'source.iso'}",
-            "-device", "ide-cd,bus=installbus.0,drive=source,bootindex=0",
+            *source,
             "-drive", f"if=none,id=target,format=raw,cache=writeback,file={case / 'data.img'}",
             "-device", "ide-hd,bus=installbus.1,drive=target" if bus == "ahci" else
-            "nvme,drive=target,serial=XJ380-NATIVE-GUI"]
+            "nvme,drive=target,serial=XJ380-NATIVE-GUI", *extra]
 
 
 def mailbox(case):
@@ -297,8 +446,10 @@ def qmp_response(directory, identity, line):
 
 def supervise(work, bus):
     """Own QEMU's stdio QMP, file mailbox, events and actual child exit code."""
-    plan = load(work)
-    case, _ = case_for(work, plan, bus)
+    # Preparation and the final audit hash every input byte. The supervisor
+    # must reach QMP promptly instead of rehashing several GiB before launch.
+    plan = load(work, full=False)
+    case, record = case_for(work, plan, bus)
     command = qemu_command(case, plan, bus)
     save(case / "qemu-command.json", command)
     directory = mailbox(case)
@@ -380,9 +531,16 @@ def supervise(work, bus):
 
 def launch(work, plan, bus):
     required("qemu-system-x86_64")
-    case, _ = case_for(work, plan, bus)
+    case, record = case_for(work, plan, bus)
     assert not (case / "supervisor.json").exists() and not (case / "serial.log").exists(), "case was already attempted"
-    assert sha(case / "data.img") == checks.base.zero_digest(TARGET_BYTES), "target must still be entirely zero"
+    if not plan.get("boot_installed"):
+        if plan.get("partition_fixture"):
+            assert not record["target_initially_zero"]
+            assert sha(case / "data.img") == record["target_initial_sha256"], "seeded fixture changed"
+            if plan.get("esp_disk"):
+                assert sha(case / "esp-disk.img") == plan["esp_disk"]["sha256"], "ESP fixture changed"
+        else:
+            assert sha(case / "data.img") == checks.base.zero_digest(plan["target_bytes"]), "target must still be entirely zero"
     for item in plan["cases"]:
         other = work / item["bus"]
         assert not (other / "supervisor.json").exists() or (other / "vm-result.json").exists(), "only one VM at a time"
@@ -449,8 +607,14 @@ def screenshot(case, name="screen"):
                     for y in range(112, max(113, height - 142)))
     green = sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == b"\x1e\xad\x63"
                 for y in range(145, min(190, height)) for x in range(40, max(41, width - 40)))
+    red = sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == b"\xd6\x45\x45"
+              for y in range(145, min(190, height)) for x in range(40, max(41, width - 40)))
     result = {"png": str(output), "sha256": sha(output), "width": width, "height": height,
-              "panel_sha256": hashlib.sha256(body).hexdigest(), "success_title_green_pixels": green}
+              "panel_sha256": hashlib.sha256(body).hexdigest(), "success_title_green_pixels": green,
+              "failure_title_red_pixels": red}
+    result["progress_bar_pixels"] = sum(
+        pixels[(212 * width + x) * 3:(212 * width + x) * 3 + 3] == b"\x13\x6f\xdc"
+        for x in range(45, width - 44)) if height > 226 else 0
     save(case / "latest-screen.json", result)
     return result
 
@@ -458,6 +622,7 @@ def screenshot(case, name="screen"):
 def serial(case):
     content = (case / "serial.log").read_text(errors="replace") if (case / "serial.log").exists() else ""
     for marker in ("Page fault virtual address (cr2)", "NATIVE_INSTALLER_WINDOW", "KERNEL PANIC", "Assertion failed",
+                   "WSOD HALTED",
                    "no system-root fallback", "installer: native user launch result=-",
                    "graphics: installer launch result=-"):
         assert marker not in content, "guest fault or forbidden probe: " + marker
@@ -497,7 +662,7 @@ def move_click(case, x, y, scale):
     monitor(case, "mouse_button 0")
 
 
-def changed_panel(case, before, timeout):
+def changed_panel(case, before, timeout, stable_frames=2):
     previous, stable = None, 0
 
     def changed():
@@ -507,7 +672,7 @@ def changed_panel(case, before, timeout):
         value = image["panel_sha256"]
         stable = stable + 1 if value == previous and value != before else 0
         previous = value
-        return image if stable >= 2 else None
+        return image if value != before and stable >= stable_frames else None
 
     return wait_for(case, changed, timeout, "a changed and stable rendered page")
 
@@ -535,12 +700,24 @@ def wait_success(case, plan, timeout):
         content = serial(case)
         durable = re.search(r"FACTORY: phase=12 records=(\d+) data=(\d+)", content)
         if not durable:
+            if "FACTORY:" in content and time.monotonic() >= next_capture:
+                next_capture = time.monotonic() + 5
+                image = screenshot(case, "job-progress")
+                history_path = case / "progress-screen-history.json"
+                history = json.loads(history_path.read_text()) if history_path.exists() else []
+                history.append({"time": time.time(), "blue_bar_pixels": image.get("progress_bar_pixels", 0),
+                                "png": image["png"]})
+                save(history_path, history)
+                if image.get("failure_title_red_pixels", 0) >= 12:
+                    save(case / "failure-screen.json", image)
+                    raise AssertionError("native installer reported an error; inspect " + image["png"])
             return None
         assert tuple(map(int, durable.groups())) == (plan["records"], plan["package_data_bytes"])
         if time.monotonic() < next_capture:
             return None
         next_capture = time.monotonic() + 2
         image = screenshot(case, "job-status")
+        assert image.get("failure_title_red_pixels", 0) < 12, "native query reported an error after phase 12"
         # This unique green heading is only drawn by the production UI after
         # native QUERY returns SUCCEEDED/error0/ACTIVATION_DURABLE and no
         # IO_FAILED/OUTCOME_UNKNOWN. Factory phase alone is insufficient.
@@ -552,6 +729,23 @@ def wait_success(case, plan, timeout):
         return result
 
     return wait_for(case, success, timeout, "native durable success heading and factory phase 12")
+
+
+def run_case(work, plan, bus, timeout, scale):
+    case, _ = case_for(work, plan, bus)
+    launch(work, plan, bus)
+    try:
+        interact(work, plan, bus, "auto", timeout, scale)
+        return verify(work, plan, bus)
+    finally:
+        # A failed run preserves its partially written disk and evidence. Stop
+        # only this owned VM while its foreground supervisor can record cleanup.
+        if not (case / "vm-result.json").exists():
+            save(case / "stop-requested.json", {"failure_cleanup": True})
+            monitor(case, "quit")
+            deadline = time.monotonic() + 30
+            while not (case / "vm-result.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
 
 
 def wait_shutdown(case, timeout):
@@ -586,11 +780,35 @@ def interact(work, plan, bus, action, timeout, scale=1.0, x=None, y=None):
     if action == "wait-success":
         return wait_success(case, plan, timeout)
     if action == "auto":
-        # EFI's normal selection/menu route is retained; Enter only accepts its
-        # selected boot entry and cannot set a kernel/session readiness flag.
-        time.sleep(8)
-        interact(work, plan, bus, "enter", timeout, scale)
+        # The production EFI menu starts automatically. A delayed Enter could
+        # reach the already-started GUI now that bulk loading is gone and
+        # accidentally open its confirmation page before filesystem selection.
         wait_ready(case, timeout)
+        if plan.get("streaming_source"):
+            content = serial(case)
+            loaded = re.search(r"Installer package system-index\.pak: OK bytes=(\d+) read=(\d+)", content)
+            assert loaded and loaded[1] == loaded[2] and int(loaded[1]) <= 64 * MIB
+            assert "Installer package system-payload.pak: OK" not in content, "bulk source was loaded into RAM"
+            save(case / "bootstrap-source-budget.json", {
+                "memory_mib": plan.get("memory_mib", 2048), "source_index_bytes": int(loaded[1]),
+                "resident_gui_package_bytes": plan["inputs"]["root_pak"]["bytes"],
+                "on_media_system_bytes": plan["inputs"]["system_pak"]["bytes"],
+                "bulk_system_loaded_into_ram": False})
+        if plan.get("filesystem") == "fat32":
+            monitor(case, "sendkey f3")
+            time.sleep(1)
+            screenshot(case, "fat32-selected")
+        if plan.get("keyboard_control"):
+            native_keys = (("english", "f2"), ("next", "ret"), ("submit", "f8"))
+            for step, key in native_keys:
+                before = screenshot(case, "before-" + step)
+                monitor(case, "sendkey " + key)
+                image = changed_panel(case, before["panel_sha256"], 60, 0 if step == "submit" else 2)
+                if step in ("next", "submit"):
+                    save(case / ("confirm-screen.json" if step == "next" else "submitted-screen.json"), image)
+            wait_success(case, plan, timeout)
+            monitor(case, "sendkey f12")
+            return wait_shutdown(case, 120)
         for step in ("english", "target", "next", "submit", "wait-success", "poweroff"):
             interact(work, plan, bus, step, timeout, scale)
         return wait_shutdown(case, 120)
@@ -614,7 +832,7 @@ def interact(work, plan, bus, action, timeout, scale=1.0, x=None, y=None):
         image = changed_panel(case, before["panel_sha256"], min(timeout, 45))
         save(case / "confirm-screen.json", image)
     elif action == "submit":
-        image = changed_panel(case, before["panel_sha256"], min(timeout, 90))
+        image = changed_panel(case, before["panel_sha256"], min(timeout, 90), stable_frames=0)
         save(case / "submitted-screen.json", image)
     elif action == "poweroff":
         return wait_shutdown(case, 120)
@@ -624,14 +842,45 @@ def interact(work, plan, bus, action, timeout, scale=1.0, x=None, y=None):
 
 
 def verify(work, plan, bus):
+    case, _ = case_for(work, plan, bus)
+    return verify_disk_after_shutdown(work, plan, bus, wait_shutdown(case, 1))
+
+
+def verify_disk_after_shutdown(work, plan, bus, shutdown):
+    """Shared disk oracle; callers must independently prove actual guest power-off.
+
+    QEMU supplies its recorded guest SHUTDOWN event. VMware validation supplies
+    its reviewed success framebuffer, guest-requested power-off log, VMX exit
+    status and released disk locks, without inventing a QMP event.
+    """
+    if shutdown.get("transport") == "vmware":
+        assert shutdown.get("guest_requested_poweroff") and shutdown.get("vmx_exit_code") == 0
+        assert shutdown.get("disk_locks_released") and shutdown.get("source_iso_unchanged")
+    else:
+        assert shutdown.get("guest_shutdown") and shutdown.get("returncode") == 0
+        assert not shutdown.get("forced_stop") and shutdown.get("failure") is None
+        assert shutdown.get("source_iso_unchanged")
     required("sgdisk", "e2fsck", "fsck.fat", "debugfs", "mtype")
     case, record = case_for(work, plan, bus)
-    shutdown = wait_shutdown(case, 1)
     assert (case / "success-screen.json").exists(), "durable native UI result was not observed"
     assert not (case / "offline-result.json").exists(), "offline verification was already attempted/completed"
     disk = case / "data.img"
-    assert disk.stat().st_size == TARGET_BYTES and sha(disk) != record["target_initial_sha256"]
-    layout = images.partition_layout("ext4", 768, 64)
+    assert disk.stat().st_size == plan["target_bytes"] and sha(disk) != record["target_initial_sha256"]
+    layout = images.partition_layout("ext4", plan["target_bytes"] // MIB, 64)
+    if plan.get("partitioned"):
+        _, entries = checks.base.gpt(disk)
+        assert len(entries) == 2 and entries[0]["type"] == str(images.ROOT_TYPE_GUID)
+        assert entries[1]["type"] == str(images.ESP_TYPE_GUID)
+        assert entries[1]["offset"] == MIB and entries[1]["size"] == 100 * MIB
+        assert entries[0]["offset"] == 101 * MIB
+        layout = [("XJ380", entries[0]["offset"] // 512,
+                   (entries[0]["offset"] + entries[0]["size"]) // 512 - 1, "8300"),
+                  ("EFI System Partition", entries[1]["offset"] // 512,
+                   (entries[1]["offset"] + entries[1]["size"]) // 512 - 1, "ef00")]
+    fat32 = plan.get("filesystem") == "fat32"
+    if fat32:
+        name, first, last, _ = layout[0]
+        layout[0] = (name, first, last, "0700")
     disk_guid, partitions = checks.base.gpt(disk)
     assert len(partitions) == 2
     root, esp = case / "root.img", case / "esp.img"
@@ -640,27 +889,47 @@ def verify(work, plan, bus):
         checks.sparse_partition(disk, output, first * 512, (last - first + 1) * 512)
     binding_bytes = run("mtype", "-i", esp, "::/EFI/XJ380/root.bin").stdout
     binding = images.parse_root_binding(binding_bytes)
-    expected = {"disk": binding["disk_guid"], "root": binding["root_guid"], "esp": binding["esp_guid"],
-                "filesystem": binding["filesystem_uuid"]}
-    assert len(set(expected.values())) == 4 and all(value.int and value.version == 4 for value in expected.values())
+    expected = {"disk": binding["disk_guid"], "root": binding["root_guid"], "esp": binding["esp_guid"]}
+    if not fat32:
+        expected["filesystem"] = binding["filesystem_uuid"]
+    assert len(set(expected.values())) == len(expected) and all(value.int and value.version == 4 for value in expected.values())
     assert str(expected["disk"]) == disk_guid
     images.verify_gpt(disk, layout, expected)
     gpt = run("sgdisk", "-v", disk)
     assert b"No problems found" in gpt.stdout
     (case / "gpt-check.log").write_bytes(gpt.stdout + gpt.stderr)
-    for program, image in (("e2fsck", root), ("fsck.fat", esp)):
+    for program, image in (("fsck.fat" if fat32 else "e2fsck", root), ("fsck.fat", esp)):
         result = run(program, "-fn" if program == "e2fsck" else "-n", image)
         (case / (program + ".log")).write_bytes(result.stdout + result.stderr)
-    with root.open("rb") as stream:
-        stream.seek(1024)
-        superblock = stream.read(1024)
-    assert struct.unpack_from("<H", superblock, 56)[0] == 0xef53
-    assert not (struct.unpack_from("<I", superblock, 96)[0] & 4), "journal recovery flag remains set"
-    assert struct.unpack_from("<I", superblock, 232)[0] == 0, "orphan chain remains set"
-    assert uuid.UUID(bytes=superblock[104:120]) == expected["filesystem"]
-    tree = checks.verify_tree(root, json.loads((work / "manifest.json").read_text()), case)
-    kernel = run("mtype", "-i", esp, "::/system/kernel.krl").stdout
-    loader = run("mtype", "-i", esp, "::/EFI/BOOT/BOOTX64.EFI").stdout
+    manifest = json.loads((work / "manifest.json").read_text())
+    if fat32:
+        with root.open("rb") as stream:
+            bpb = stream.read(512)
+        assert bpb[82:90] == b"FAT32   " and struct.unpack_from("<I", bpb, 67)[0] == binding["volume_id"]
+        exported = case / "fat32-readback"
+        exported.mkdir()
+        export_fat32_tree(root, exported)
+        expected_paths = {bytes.fromhex(entry["path_hex"]).decode("utf-8"): entry for entry in manifest}
+        observed = {"/" + str(path.relative_to(exported)): path for path in exported.rglob("*")}
+        expected_paths.pop("/", None)
+        assert set(observed) == set(expected_paths), (set(observed) - set(expected_paths), set(expected_paths) - set(observed))
+        for path, entry in expected_paths.items():
+            actual = observed[path]
+            assert actual.is_dir() == (entry["kind"] == encoder.DIRECTORY), path
+            if actual.is_file():
+                assert actual.stat().st_size == entry["bytes"] and sha(actual) == entry["sha256"], path
+        tree = {"records": len(expected_paths), "complete_namespace_and_file_content_verified": True}
+    else:
+        with root.open("rb") as stream:
+            stream.seek(1024)
+            superblock = stream.read(1024)
+        assert struct.unpack_from("<H", superblock, 56)[0] == 0xef53
+        assert not (struct.unpack_from("<I", superblock, 96)[0] & 4), "journal recovery flag remains set"
+        assert struct.unpack_from("<I", superblock, 232)[0] == 0, "orphan chain remains set"
+        assert uuid.UUID(bytes=superblock[104:120]) == expected["filesystem"]
+        tree = checks.verify_tree(root, manifest, case)
+    kernel = run("mtype", "-i", esp, "::/EFI/XJ380/kernel.krl" if plan.get("partitioned") else "::/system/kernel.krl").stdout
+    loader = run("mtype", "-i", esp, "::/EFI/XJ380/BOOTX64.EFI" if plan.get("partitioned") else "::/EFI/BOOT/BOOTX64.EFI").stdout
     assert hashlib.sha256(kernel).hexdigest() == plan["inputs"]["kernel"]["sha256"]
     assert hashlib.sha256(loader).hexdigest() == plan["inputs"]["efi"]["sha256"]
     assert (binding["kernel_size"], binding["kernel_crc32c"]) == (len(kernel), encoder.crc32c(kernel))
@@ -680,15 +949,76 @@ def verify(work, plan, bus):
     return result
 
 
+def cold_boot(work, plan, bus, timeout):
+    """Boot an owned installed clone using its actual registered vendor entry.
+
+    No installer source is attached and the generic fallback is renamed only
+    in the clone. Host quit after observing login is a smoke-test stop, not a
+    fabricated guest-shutdown result; the audited installation is untouched.
+    """
+    original, _ = case_for(work, plan, bus)
+    assert plan.get("partitioned") and (original / "offline-result.json").exists()
+    destination = work / "installed-boot"
+    assert not destination.exists(), "cold boot was already attempted"
+    destination = owned_work(destination)
+    case = destination / "ahci"
+    case.mkdir()
+    run("cp", "--reflink=auto", "--sparse=always", original / "data.img", case / "data.img")
+    shutil.copyfile(original / "firmware.fd", case / "firmware.fd")
+    _, entries = checks.base.gpt(case / "data.img")
+    esp = next(e for e in entries if e["type"] == str(images.ESP_TYPE_GUID))
+    run("mren", "-i", str(case / "data.img") + "@@" + str(esp["offset"]),
+        "::/EFI/BOOT/BOOTX64.EFI", "::/EFI/BOOT/ORIGINAL.EFI")
+    (case / "source.iso").symlink_to((original / "source.iso").resolve())
+    shutil.copyfile(work / "manifest.json", destination / "manifest.json")
+    boot_plan = json.loads(json.dumps(plan))
+    boot_plan.update(work=str(destination), boot_installed=True, boot_entry_only=True, installed_bus=bus,
+                     cases=[{"bus": "ahci", "source_iso": str(case / "source.iso"),
+                             "source_iso_sha256": sha(case / "source.iso")}])
+    save(destination / "plan.json", boot_plan)
+    launch(destination, boot_plan, "ahci")
+    try:
+        def logged_in():
+            content = serial(case)
+            return ("Bound root descriptor and ESP kernel verified." in content and
+                    "Mount bound ext4 root OK" in content and
+                    "Creating User Process. Process Name: login" in content)
+        wait_for(case, logged_in, timeout, "registered EFI entry, bound root and normal login launch")
+        time.sleep(2)
+        result = {"result": "PASS", "installer_source_attached": False, "fallback_loader_renamed": True,
+                  "registered_vendor_entry_booted": True, "bound_root_mounted": True,
+                  "login_launched": True, "screen": screenshot(case, "installed-login")}
+        save(destination / "result.json", result)
+        print("Installed cold boot PASS:", destination / "result.json", flush=True)
+        return result
+    finally:
+        if not (case / "vm-result.json").exists():
+            save(case / "stop-requested.json", {"host_stop_after_boot_smoke": True})
+            monitor(case, "quit")
+            wait_for(case, lambda: (case / "vm-result.json").exists(), 30, "cold-boot host stop")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("phase", choices=("prepare", "launch", "interact", "verify", "all", "_supervise"))
+    parser.add_argument("phase", choices=("prepare", "launch", "interact", "verify", "cold-boot", "run", "all", "_supervise"))
     parser.add_argument("--work", type=Path)
     parser.add_argument("--root-pak", type=Path)
+    parser.add_argument("--source-iso", type=Path, help="test this exact built ISO instead of creating a carrier")
+    parser.add_argument("--source-transport", choices=("optical", "usb", "usb2", "usb-hub", "usb-iso"), default="optical")
+    parser.add_argument("--usb-mib", type=int, default=8192, help="writable USB clone capacity; input ISO is unchanged")
+    parser.add_argument("--kernel", type=Path, help="frozen production kernel matching the packages")
+    parser.add_argument("--efi", type=Path, help="frozen production EFI loader matching the packages")
     parser.add_argument("--system-pak", type=Path)
+    parser.add_argument("--boot-root", type=Path, help="independent EFI/XJ380 files for partition media")
+    parser.add_argument("--filesystem", choices=("ext4",), default="ext4")
+    parser.add_argument("--target-mib", type=int, default=768)
+    parser.add_argument("--memory-mib", type=int, default=2048, help="guest RAM; default validates a 2 GiB machine")
+    parser.add_argument("--cpu", default="max", help="QEMU CPU model, or default to omit -cpu")
+    parser.add_argument("--virtio-rng", action="store_true", help="test CPU-independent host entropy in the real installer")
+    parser.add_argument("--keyboard", action="store_true", help="use the real F2/Enter/F8/F12 UI controls")
     parser.add_argument("--bios", type=Path, default=ROOT / "OVMF.fd")
     parser.add_argument("--esp-mib", type=int, default=0,
-                        help="El Torito source FAT size; default auto 64..512 MiB, target ESP remains 64 MiB")
+                        help="El Torito source FAT size; partition installer creates a 100 MiB target ESP")
     parser.add_argument("--buses", choices=("ahci", "nvme"), nargs="+", default=["ahci", "nvme"])
     parser.add_argument("--bus", choices=("ahci", "nvme"), default="ahci")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -698,7 +1028,7 @@ def main():
     parser.add_argument("--x", type=int)
     parser.add_argument("--y", type=int)
     args = parser.parse_args()
-    assert args.timeout > 0 and args.mouse_scale > 0
+    assert args.timeout > 0 and args.mouse_scale > 0 and args.memory_mib >= 256
     if args.phase in ("prepare", "all"):
         assert args.root_pak and args.system_pak, "both --root-pak PAK1 and --system-pak PAK2 are required"
     else:
@@ -713,7 +1043,7 @@ def main():
             print("Prepared only; no build or VM ran.", flush=True)
             return
     else:
-        plan = load(work)
+        plan = load(work, full=args.phase != "run")
     try:
         if args.phase == "launch":
             launch(work, plan, args.bus)
@@ -721,12 +1051,16 @@ def main():
             interact(work, plan, args.bus, args.action, args.timeout, args.mouse_scale, args.x, args.y)
         elif args.phase == "verify":
             verify(work, plan, args.bus)
+        elif args.phase == "cold-boot":
+            cold_boot(work, plan, args.bus, args.timeout)
+        elif args.phase == "run":
+            # Keep the initiating process alive in sandboxed PID namespaces;
+            # detached launch/interact phases may otherwise lose their child VM.
+            run_case(work, plan, args.bus, args.timeout, args.mouse_scale)
         elif args.phase == "all":
             results = []
             for item in plan["cases"]:
-                launch(work, plan, item["bus"])
-                interact(work, plan, item["bus"], "auto", args.timeout, args.mouse_scale)
-                results.append(verify(work, plan, item["bus"]))
+                results.append(run_case(work, plan, item["bus"], args.timeout, args.mouse_scale))
             save(work / "results.json", {"result": "PASS", "cases": results})
     finally:
         unchanged(plan)

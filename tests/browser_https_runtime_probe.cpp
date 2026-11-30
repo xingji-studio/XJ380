@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "runtime_probe_report.h"
 
 #define BROWSER_APP_TESTING
 #define private public
@@ -39,7 +40,9 @@ void check(const char *name, bool ok, const BrowserFetchResult *response = nullp
                   ok ? "PASS" : "FAIL", name, response ? response->status_code : 0,
                   response ? response->error_code : 0, response ? response->error.c_str() : "");
     xapi_OutputSerial(message);
+    probe_report::append(message);
     if (!ok) ++failures;
+    if (!ok) probe_report::save("/browser-https-result.txt");
 }
 
 std::string url(unsigned port, const char *path)
@@ -120,6 +123,9 @@ extern "C" int browser_https_probe(int, char **, char **)
     catch (...) { ++failures; }
     char message[120];
     std::snprintf(message, sizeof(message), "BROWSER_HTTPS COMPLETE failures=%u\n", failures);
+    probe_report::append(message);
+    bool saved = probe_report::save("/browser-https-result.txt");
+    xapi_Sleep(200);
     xapi_OutputSerial(message);
-    return failures ? 1 : 0;
+    return failures || !saved ? 1 : 0;
 }

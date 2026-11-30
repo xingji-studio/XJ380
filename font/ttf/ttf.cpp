@@ -1,5 +1,7 @@
+#include <graphics/accel2d.h>
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "./stb_ttf.h"
+#undef STB_TRUETYPE_IMPLEMENTATION
 #include "krlibc.h"
 #include "stdarg.h"
 #include "stdint.h"
@@ -9,6 +11,12 @@
 #include <math.hpp>
 #include <proto.hpp>
 #include <ttf.h>
+#include "font_file.h"
+#include "font_catalog.h"
+#include <errno.h>
+
+// Reuse the SHA-256 implementation already linked by the kernel authentication service.
+extern "C" int mbedtls_sha256(const unsigned char *input, size_t length, unsigned char output[32], int is224);
 
 char          *ttf_buffer;
 stbtt_fontinfo font;
@@ -323,42 +331,77 @@ static void ttf_free_file_buffer(char *buffer, size_t bytes)
     free_frames((uint64_t)virt_to_phys((uint64_t)buffer), PADDING_UP(bytes, PAGE_SIZE) / PAGE_SIZE);
 }
 
-static bool ttf_load_font_file(const char *path, char **buffer_out, stbtt_fontinfo *font_out)
+void ttf_free_font_file(TTFLoadedFont *loaded)
+{
+    if (loaded->node)
+    {
+        vfs_node_t node = loaded->node;
+        loaded->node = NULL;
+        vfs_close(node);
+    }
+    char *buffer = loaded->buffer;
+    size_t bytes = loaded->allocation_size;
+    loaded->buffer = NULL;
+    loaded->allocation_size = 0;
+    ttf_free_file_buffer(buffer, bytes);
+    loaded->info = {};
+}
+
+static int ttf_read_font_file(const char *path, TTFLoadedFont *loaded, const TTFTrustedFont *trusted)
 {
     vfs_node_t v = vfs_open(path);
     if (!v)
     {
         write_serial_fmt("init_ttf: cannot open '%s'\n", path);
-        return false;
+        return -ENOENT;
     }
 
+    loaded->node = v;
+
     size_t size = v->size;
-    if (size == 0 || size > 32 * 1024 * 1024 || size > (size_t)-1 - PAGE_SIZE)
+    if (size == 0 || size > 32 * 1024 * 1024 || size > (size_t)-1 - PAGE_SIZE ||
+        (trusted && size != trusted->bytes))
     {
         write_serial_fmt("init_ttf: invalid font size '%s' (%u bytes)\n", path, (unsigned)size);
-        vfs_close(v);
-        return false;
+        ttf_free_font_file(loaded);
+        return -EINVAL;
     }
 
     size_t allocation_size = size + PAGE_SIZE;
     char  *buffer = ttf_alloc_file_buffer(allocation_size);
+    loaded->buffer = buffer;
+    loaded->allocation_size = allocation_size;
+    loaded->file_size = size;
     uint64_t read_begin = nanoTime();
     if (!buffer)
     {
         write_serial_fmt("init_ttf: cannot allocate '%s' (%u bytes)\n", path, (unsigned)size);
-        vfs_close(v);
-        return false;
+        ttf_free_font_file(loaded);
+        return -ENOMEM;
     }
     memset(buffer, 0, allocation_size);
 
     size_t got = vfs_read(v, (uint8_t *)buffer, 0, size);
     uint64_t read_end = nanoTime();
+    loaded->node = NULL;
     vfs_close(v);
     if (got != size)
     {
         write_serial_fmt("init_ttf: short read '%s' expected=%u got=%u\n", path, (unsigned)size, (unsigned)got);
-        ttf_free_file_buffer(buffer, allocation_size);
-        return false;
+        ttf_free_font_file(loaded);
+        return -EIO;
+    }
+
+    if (trusted)
+    {
+        unsigned char digest[32];
+        if (mbedtls_sha256((const unsigned char *)buffer, size, digest, 0) != 0 ||
+            memcmp(digest, trusted->sha256, sizeof(digest)) != 0)
+        {
+            write_serial_fmt("TTF: content does not match trusted resource '%s'\n", path);
+            ttf_free_font_file(loaded);
+            return -EACCES;
+        }
     }
 
     uint32_t font_offset = 0;
@@ -366,52 +409,51 @@ static bool ttf_load_font_file(const char *path, char **buffer_out, stbtt_fontin
     {
         write_serial_fmt("init_ttf: rejected unsafe or unsupported font '%s' magic=%02x%02x%02x%02x\n", path,
                          (uint8_t)buffer[0], (uint8_t)buffer[1], (uint8_t)buffer[2], (uint8_t)buffer[3]);
-        ttf_free_file_buffer(buffer, allocation_size);
-        return false;
+        ttf_free_font_file(loaded);
+        return -EINVAL;
     }
 
     uint64_t init_begin  = nanoTime();
-    bool     ok          = stbtt_InitFont(font_out, (uint8_t *)buffer, (int)font_offset);
+    bool     ok          = stbtt_InitFont(&loaded->info, (uint8_t *)buffer, (int)font_offset);
     uint64_t init_end    = nanoTime();
     if (!ok)
     {
         write_serial_fmt("init_ttf: invalid font '%s' magic=%02x%02x%02x%02x\n", path, (uint8_t)buffer[0],
                          (uint8_t)buffer[1], (uint8_t)buffer[2], (uint8_t)buffer[3]);
-        ttf_free_file_buffer(buffer, allocation_size);
-        return false;
+        ttf_free_font_file(loaded);
+        return -EINVAL;
     }
 
     write_serial_fmt("TTF: loaded '%s' size=%u read=%llums init=%llums magic=%02x%02x%02x%02x\n", path,
                      (unsigned)size, (read_end - read_begin) / 1000000ULL, (init_end - init_begin) / 1000000ULL,
                      (uint8_t)buffer[0], (uint8_t)buffer[1], (uint8_t)buffer[2], (uint8_t)buffer[3]);
 
-    *buffer_out = buffer;
+    return 0;
+}
+
+int ttf_load_trusted_font(uint32_t role, TTFLoadedFont *loaded)
+{
+    if (role >= sizeof(trusted_fonts) / sizeof(trusted_fonts[0])) return -EINVAL;
+    char path[96];
+    snprintf(path, sizeof(path), "/system/resources/font/%s", trusted_fonts[role].name);
+    return ttf_read_font_file(path, loaded, &trusted_fonts[role]);
+}
+
+static bool ttf_load_font_file(const char *path, char **buffer_out, stbtt_fontinfo *font_out)
+{
+    TTFLoadedFont loaded = {};
+    if (ttf_read_font_file(path, &loaded, NULL) < 0) return false;
+    *buffer_out = loaded.buffer;
+    *font_out = loaded.info;
     return true;
 }
 
 SHEET_BUFFER LCD_AlphaBlend(SHEET_BUFFER foreground_color, SHEET_BUFFER background_color, uint8_t alpha)
 {
-    uint32_t src_alpha = ((uint32_t)foreground_color.a * alpha + 127) / 255;
-    uint32_t dst_alpha = background_color.a;
-    if (src_alpha == 0) return background_color;
-    if (src_alpha == 255) return foreground_color;
-
-    uint32_t inv_alpha = 255 - src_alpha;
-    uint32_t out_alpha = src_alpha + (dst_alpha * inv_alpha + 127) / 255;
-    if (out_alpha == 0) return {0, 0, 0, 0};
-
-    SHEET_BUFFER result = background_color;
-    result.r = (uint8_t)(((uint32_t)foreground_color.r * src_alpha +
-                          (uint32_t)background_color.r * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.g = (uint8_t)(((uint32_t)foreground_color.g * src_alpha +
-                          (uint32_t)background_color.g * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.b = (uint8_t)(((uint32_t)foreground_color.b * src_alpha +
-                          (uint32_t)background_color.b * dst_alpha * inv_alpha / 255 + out_alpha / 2) /
-                         out_alpha);
-    result.a = (uint8_t)out_alpha;
-    return result;
+    G2DColor result =
+        g2d_blend_coverage({foreground_color.r, foreground_color.g, foreground_color.b, foreground_color.a},
+                           {background_color.r, background_color.g, background_color.b, background_color.a}, alpha);
+    return {result.r, result.g, result.b, result.a};
 }
 
 void set_size(int s1) {}

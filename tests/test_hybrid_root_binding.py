@@ -92,6 +92,21 @@ class BindingEncodingTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", self.binding, 92)[0], independent_crc32c(self.binding[:92]))
         self.assertEqual(images.parse_root_binding(self.binding)["filesystem_uuid"], self.identities[3])
 
+    def test_fat32_version_keeps_gpt_kernel_fields_and_checks_serial_padding(self):
+        binding = bytearray(self.binding)
+        struct.pack_into("<I", binding, 8, 2)
+        binding[64:80] = struct.pack("<I", 0x12345678) + bytes(12)
+        struct.pack_into("<I", binding, 92, images.crc32c(binding[:92]))
+        decoded = images.parse_root_binding(binding)
+        self.assertEqual(decoded["filesystem"], "fat32")
+        self.assertEqual(decoded["volume_id"], 0x12345678)
+        self.assertEqual(decoded["root_guid"], self.identities[1])
+        self.assertIsNone(decoded["filesystem_uuid"])
+        binding[68] = 1
+        struct.pack_into("<I", binding, 92, images.crc32c(binding[:92]))
+        with self.assertRaises(ValueError):
+            images.parse_root_binding(binding)
+
     def test_every_descriptor_byte_corruption_and_invalid_fields(self):
         for offset in range(96):
             changed = bytearray(self.binding)
@@ -422,11 +437,14 @@ class StagingSymlinkPolicyTests(unittest.TestCase):
             staging = load("symlink_staging_" + prefix.name, prefix / "tools/ninja_build.py")
             with ExitStack() as stack:
                 for name in ("stage_base", "cp", "copy_system_apps", "stage_linux_compat", "copy_common_assets",
-                             "copy_modules", "copy_license_material", "mkdir", "cp_glob", "copy_stardust_examples", "run"):
+                             "copy_modules", "copy_license_material", "mkdir", "cp_glob", "copy_stardust_examples", "run",
+                             "stage_native_environment"):
                     if hasattr(staging, name):
                         stack.enter_context(mock.patch.object(staging, name))
                 flatten = stack.enter_context(mock.patch.object(staging, "fix_links"))
                 target = Path("/tmp/only-mocked-stage")
+                staging.stage_full_system(target, include_linux_compat=True)
+                flatten.assert_not_called()
                 staging.stage_full_system(target, include_linux_compat=True, filesystem="ext4")
                 flatten.assert_not_called()
                 staging.stage_full_system(target, include_linux_compat=False, filesystem="fat32")

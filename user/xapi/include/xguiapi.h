@@ -14,6 +14,8 @@
 
 #include "stdint.h"
 #include "xtext.h"
+#include "xwindow_control.h"
+#include "xpointer.h"
 #include "./liballoc/alloc.h"
 
 #ifdef __cplusplus
@@ -67,6 +69,8 @@ typedef struct
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK         0x0f
+#define XWIN_WAYLAND_INPUT     0x10
+#define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE  0x80
 
 void  xapi_CreateWindow(
@@ -94,6 +98,9 @@ void xapi_GetWindowSize(
 	UINT64* height
 );
 
+
+// Returns actual state flags or a negative errno.
+int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument);
 
 // 4-2
 void  xapi_DrawPoint (
@@ -183,6 +190,30 @@ typedef struct XTextRect
 } XTextRect;
 
 INT64 xapi_GetTextMetrics(const XTextStyle *style, const char *text, XTextMetrics *metrics);
+// New convenience calls keep DrawText's line-top anchor, native size and RGBA color.
+INT64 xapi_DrawTextLight(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color);
+INT64 xapi_DrawTextBold(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color);
+INT64 xapi_DrawTextLightl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                          UINT32 *width);
+INT64 xapi_DrawTextBoldl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                         UINT32 *width);
+INT64 xapi_CalcTextWidthLight(const char *text, UINT32 size);
+INT64 xapi_CalcTextWidthBold(const char *text, UINT32 size);
+// name is a registered trusted filename in /system/resources/font (for example XJ380L.ttf).
+// The caller retains the XTTF storage; a successful uninstall releases the handle and zeroes *font.
+INT64 xapi_LoadTextSpecify(const char *name, XTTF *font);
+INT64 xapi_UninstallTextSpecify(XTTF *font);
+INT64 xapi_DrawTextSpecify(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                           const XTTF *font);
+INT64 xapi_DrawTextSpecifyl(HDLE handle, INT32 x, INT32 y, const char *text, UINT32 size, UINT32 color,
+                            const XTTF *font, UINT32 *width);
+INT64 xapi_DrawTextSpecifyEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTTF *font,
+                             const XTextStyle *style, UINT32 color, const XTextRect *clip);
+INT64 xapi_GetTextMetricsSpecify(const XTTF *font, const XTextStyle *style, const char *text,
+                                 XTextMetrics *metrics);
+INT64 xapi_GetTextPositionSpecify(const XTTF *font, const XTextStyle *style, const char *text,
+                                  UINT32 byte_offset, INT32 *position_x);
+INT64 xapi_CalcTextWidthSpecify(const char *text, UINT32 size, const XTTF *font);
 INT64 xapi_GetTextPosition(const XTextStyle *style, const char *text, UINT32 byte_offset, INT32 *position_x);
 INT64 xapi_DrawTextEx(HDLE handle, INT32 x, INT32 y, const char *text, const XTextStyle *style,
                      UINT32 color, const XTextRect *clip);
@@ -239,6 +270,9 @@ void xapi_GetPicSize(
 // 4-4
 #include "libsys.h"
 void SetMsgPrcor(HDLE handle, MsgPrcor func);
+// Coordinate pointer messages carry capture time and sequence. Decode them
+// with xapi_DecodePointerMessage before handling or queuing the event.
+int SetTimedMsgPrcor(HDLE handle, MsgPrcor func);
 
 enum XAPI_SPECIAL_KEY
 {
@@ -462,6 +496,11 @@ inline INT32 xapi_DrawFA(HDLE handle, UINT32 x, UINT32 y, UINT32 width, char *na
 extern "C" {
 #endif
 INT64 xapi_PaintControls(HDLE window, HDLE surface, XPaintControl *items, UINT32 count);
+// Fill a dropdown in a PaintControls layout. width/x/y/key are supplied by the
+// caller. Labels must be nonempty, single-line UTF-8 and fit together in 255 bytes.
+// Completion uses MSG_CONTROL: hData=key, lData=index; outside click/Escape
+// returns the previous index. Drawing/registration happens with the paint commit.
+INT64 xapi_SetDropDownItems(XPaintControl *control, const char *const *options, UINT32 count, INT32 selected);
 #ifdef __cplusplus
 }
 #endif

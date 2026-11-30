@@ -3,6 +3,7 @@
 #include <graphics/text_layout.h>
 #include <user/permissions.h>
 #include <user/settings.h>
+#include <user/i18n.h>
 #include <fs/vfs/vfs.h>
 #include <ime_utf8.h>
 #include <proto.hpp>
@@ -19,11 +20,6 @@ extern mouse_dec ms_dec;
 extern SHEET *mouse_ct_sheet_img;
 static int dialog_language;
 static int text_size = 14, row_height = 30;
-
-static const char *tr(const char *zh, const char *en)
-{
-    return dialog_language == XJ380_LANGUAGE_EN_US ? en : zh;
-}
 
 static int read_language()
 {
@@ -72,8 +68,8 @@ static int read_language()
         document.root && document.root->type == XAPI_JSON_VALUE_OBJECT)
     {
         XJsonValue *value = xapi_jsonObjectGet(document.root, "language");
-        if (value && value->type == XAPI_JSON_VALUE_NUMBER && value->as.numberValue == XJ380_LANGUAGE_EN_US)
-            language = XJ380_LANGUAGE_EN_US;
+        if (value && value->type == XAPI_JSON_VALUE_NUMBER)
+            language = xj380_language_from_number(&value->as.numberValue);
     }
     xapi_freeJsonDocument(&document);
     free(json);
@@ -87,10 +83,9 @@ bool graphics_permissions_active()
 
 static const char *type_name(UserType type)
 {
-    static const char *zh[] = {"超级用户", "系统", "管理员", "访客", "自定义"};
-    static const char *en[] = {"Root", "System", "Admin", "Visitor", "Custom"};
-    if (type < XUT_Root || type > XUT_Custom) return tr("无效", "Invalid");
-    return dialog_language == XJ380_LANGUAGE_EN_US ? en[type] : zh[type];
+    static const char *keys[] = {"permissions.root", "permissions.system", "permissions.admin", "permissions.visitor", "permissions.custom"};
+    if (type < XUT_Root || type > XUT_Custom) return xj380_translate(dialog_language, "permissions.invalid", NULL);
+    return xj380_translate(dialog_language, keys[type], NULL);
 }
 
 static void sanitize(char *out, size_t capacity, const char *value)
@@ -225,55 +220,51 @@ void graphics_permissions_poll()
                   {8, 12, 24, 180});
         draw_rect(sht_img, permission_ct_sheet_img, panel_x, panel_y, panel_x + panel_w, panel_y + panel_height,
                   {28, 36, 54, 255});
-        text(panel_x + 20, panel_y + 12, tr("XJ380 - 权限申请", "XJ380 - Permission approval"),
+        text(panel_x + 20, panel_y + 12, xj380_translate(dialog_language, "permissions.xj380_permission_approval", NULL),
              0, false, false, text_size + 4, row_height + 8);
         char line[512];
-        snprintf(line, sizeof(line), tr("程序：%s", "Program: %s"), prompt.name);
+        snprintf(line, sizeof(line), xj380_translate(dialog_language, "permissions.program_s", NULL), prompt.name);
         text(panel_x + 20, panel_y + metadata_top, line);
         snprintf(line, sizeof(line), "PID: %llu   PPID: %llu   TID: %llu",
                  (unsigned long long)prompt.pid, (unsigned long long)prompt.ppid, (unsigned long long)prompt.tid);
         text(panel_x + 20, panel_y + metadata_top + row_height, line);
-        snprintf(line, sizeof(line), tr("所属用户：%s", "Owner: %s"), prompt.user);
+        snprintf(line, sizeof(line), xj380_translate(dialog_language, "permissions.owner_s", NULL), prompt.user);
         text(panel_x + 20, panel_y + metadata_top + 2 * row_height, line);
-        snprintf(line, sizeof(line), tr("当前类别：%s   目标类别：%s", "Current: %s   Target: %s"),
+        snprintf(line, sizeof(line), xj380_translate(dialog_language, "permissions.current_s_target_s", NULL),
                  type_name(prompt.current_type), type_name(prompt.target_type));
         text(panel_x + 20, panel_y + metadata_top + 3 * row_height, line);
-        path_text(panel_y + metadata_top + 4 * row_height, tr("可执行文件：", "Executable:"), prompt.path);
+        path_text(panel_y + metadata_top + 4 * row_height, xj380_translate(dialog_language, "permissions.executable", NULL), prompt.path);
         if (prompt.resource[0])
             path_text(panel_y + metadata_top + 6 * row_height,
-                      tr("请求的文件或目录：", "Requested file / directory:"), prompt.resource);
+                      xj380_translate(dialog_language, "permissions.requested_file_directory", NULL), prompt.resource);
         if (prompt.special_id)
         {
             const char *description = prompt.special_id == XSPT_ReadPicture ?
-                tr("列出和读取你的相册", "List and read your pictures") :
-                prompt.special_id == XSPT_WritePicture ? tr("创建和写入你的相册", "Create and write your pictures") :
-                tr("删除你的相册内容", "Delete your pictures");
-            snprintf(line, sizeof(line), tr("特殊权限 #%llu：%s", "Special permission #%llu: %s"),
+                xj380_translate(dialog_language, "permissions.list_and_read_your_pictures", NULL) :
+                prompt.special_id == XSPT_WritePicture ? xj380_translate(dialog_language, "permissions.create_and_write_your_pictures", NULL) :
+                xj380_translate(dialog_language, "permissions.delete_your_pictures", NULL);
+            snprintf(line, sizeof(line), xj380_translate(dialog_language, "permissions.special_permission_llu_s", NULL),
                      (unsigned long long)prompt.special_id, description);
             text(panel_x + 20, panel_y + permission_top, line);
             int explanation_y = panel_y + permission_top + row_height + 20;
             text(panel_x + 20, explanation_y,
-                 tr("此选择将按用户和可执行文件保存。", "Your choice is remembered for this user and executable."));
+                 xj380_translate(dialog_language, "permissions.your_choice_is_remembered_for_this_user_and_executable", NULL));
             text(panel_x + 20, explanation_y + row_height + 4,
-                 tr("批准和拒绝均会用于今后的启动。", "Approval and denial both apply to future launches."));
+                 xj380_translate(dialog_language, "permissions.approval_and_denial_both_apply_to_future_launches", NULL));
             text(panel_x + 20, explanation_y + 2 * (row_height + 4),
-                 tr("不包含其他用户的相册。", "Other users' albums are never included."));
+                 xj380_translate(dialog_language, "permissions.other_users_albums_are_never_included", NULL));
             text(panel_x + 20, explanation_y + 3 * (row_height + 4),
-                 tr("普通文件权限不能覆盖此决定。", "Ordinary file grants cannot override this decision."));
+                 xj380_translate(dialog_language, "permissions.ordinary_file_grants_cannot_override_this_decision", NULL));
         }
         else
         {
-            static const char *zh[] = {"R  读取程序目录", "W  写入程序目录", "CS 修改自己的设置",
-                "NV 访问其他目录", "SV 浏览系统目录", "SR 读取系统文件", "SW 写入系统文件"};
-            static const char *en[] = {"R  Read program directory", "W  Write program directory",
-                "CS Modify own settings", "NV Access other directories", "SV List system directories",
-                "SR Read system files", "SW Write system files"};
+            static const char *keys[] = {"permissions.r_read_program_directory", "permissions.w_write_program_directory", "permissions.cs_modify_own_settings", "permissions.nv_access_other_directories", "permissions.sv_list_system_directories", "permissions.sr_read_system_files", "permissions.sw_write_system_files"};
             for (unsigned i = 0; i < 7; ++i)
             {
                 uint8_t bit = XPERM_R >> i;
-                snprintf(line, sizeof(line), "%s  [%c -> %c] %s", tr(zh[i], en[i]),
+                snprintf(line, sizeof(line), "%s  [%c -> %c] %s", xj380_translate(dialog_language, keys[i], NULL),
                          prompt.current & bit ? 'Y' : 'N', (prompt.current | prompt.asking) & bit ? 'Y' : 'N',
-                         prompt.asking & bit ? tr("正在申请", "REQUESTING") : "");
+                         prompt.asking & bit ? xj380_translate(dialog_language, "permissions.requesting", NULL) : "");
                 text(panel_x + 20, panel_y + permission_top + i * row_height, line);
             }
         }
@@ -281,9 +272,9 @@ void graphics_permissions_poll()
                   button_y + button_height, {45, 112, 76, 255});
         draw_rect(sht_img, permission_ct_sheet_img, panel_x + panel_w / 2 + 10, button_y,
                   panel_x + panel_w - 20, button_y + button_height, {132, 57, 64, 255});
-        text(panel_x + 20, button_y, tr("批准", "Approve"), panel_w / 2 - 30,
+        text(panel_x + 20, button_y, xj380_translate(dialog_language, "permissions.approve", NULL), panel_w / 2 - 30,
              true, false, text_size, button_height);
-        text(panel_x + panel_w / 2 + 10, button_y, tr("拒绝", "Deny"), panel_w / 2 - 30,
+        text(panel_x + panel_w / 2 + 10, button_y, xj380_translate(dialog_language, "permissions.deny", NULL), panel_w / 2 - 30,
              true, false, text_size, button_height);
         // A released pointer can begin a fresh click immediately, even when it
         // stays over the same button for the next permission. Pending/held
@@ -320,8 +311,20 @@ bool graphics_permissions_mouse()
     ms_dec.win_move_lock = ms_dec.win_resize_lock = false;
     ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
     ms_dec.scroll = 0;
-    move_mouse(sht_img, mouse_ct_sheet_img, x, y);
-    refresh_sheet(sht_img);
+    if (mouse_ct_sheet_img && (mouse_ct_sheet_img->bx != x || mouse_ct_sheet_img->by != y))
+    {
+        // The modal pixels only change when poll() replaces the prompt. Motion
+        // must restore the old cursor and paint the new one, not recompose the
+        // fullscreen translucent approval layer on every pointer report.
+        int old_x = mouse_ct_sheet_img->bx, old_y = mouse_ct_sheet_img->by;
+        int width = mouse_ct_sheet_img->width, height = mouse_ct_sheet_img->height;
+        move_mouse(sht_img, mouse_ct_sheet_img, x, y);
+        if (!sheet_cursor_is_separate())
+        {
+            refresh_part_sheet(sht_img, old_x, old_y, old_x + width, old_y + height);
+            refresh_part_sheet(sht_img, x, y, x + width, y + height);
+        }
+    }
     ms_dec.last_mouse_x = x;
     ms_dec.last_mouse_y = y;
     ms_dec.last_btn = ms_dec.btn;

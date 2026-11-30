@@ -28,3 +28,6 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
                       char *error, size_t error_size);
 int xa_extract_archive(const char *archive, const char *destination, char *error, size_t error_size);
 int xa_test_archive(const char *archive, char *error, size_t error_size);
+
+// Use the application language for user-facing archive errors.
+void xa_set_language(int language);

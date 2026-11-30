@@ -138,7 +138,7 @@ impl CalculatorState {
             b'*' => self.result = self.operand1 * self.operand2,
             b'/' => {
                 if self.operand2 == 0 {
-                    self.set_display_bytes(tr_bytes("错误".as_bytes(), b"Error"));
+                    self.set_display_bytes(rust_i18n::tr_key_lang(current_language(), c"calc.error").to_bytes());
                     self.is_new_operand = true;
                     return;
                 }
@@ -207,12 +207,8 @@ fn current_language() -> c_int {
     unsafe { LANGUAGE }
 }
 
-fn tr_bytes(zh_cn: &'static [u8], en_us: &'static [u8]) -> &'static [u8] {
-    rust_i18n::tr_bytes_lang(current_language(), zh_cn, en_us)
-}
-
-fn tr_cstr(zh_cn: *const c_char, en_us: *const c_char) -> *mut c_char {
-    rust_i18n::tr_cstr_lang(current_language(), zh_cn, en_us)
+fn tr_cstr(key: &'static core::ffi::CStr) -> *mut c_char {
+    rust_i18n::tr_key_lang(current_language(), key).as_ptr() as *mut c_char
 }
 
 fn parse_i64(buf: &[u8]) -> i64 {
@@ -341,7 +337,7 @@ fn draw_calculator_interface(handle: Hdl) {
         handle,
         ox + 120,
         oy + 10,
-        tr_cstr(c"计算器".as_ptr(), c"Calculator".as_ptr()),
+        tr_cstr(c"calc.calculator"),
         20,
         COLOR_TEXT_DARK,
     );
@@ -484,7 +480,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         let mut window = XWindow {
             width: 380,
             height: 480,
-            title: tr_cstr(c"计算器".as_ptr(), c"Calculator".as_ptr()),
+            title: tr_cstr(c"calc.calculator"),
             sets: XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE,
         };
 

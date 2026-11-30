@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,10 +33,12 @@ struct XFILE { void *buffer; UINT64 length; };
 enum { XWIN_LOGIN = 5, XKEY_BACKSPACE = 129, XKEY_TAB, XKEY_ENTER };
 enum { MSG_CHAR = 1, MSG_SPCHAR, MSG_LBUTTON };
 void xapi_CreateWindow(HDLE *, XWINDOW *);
+void xapi_SetWindowTitle(HDLE, char *);
 void xapi_GetWindowSize(HDLE, UINT64 *, UINT64 *);
 void SetMsgPrcor(HDLE, MsgPrcor);
 void xapi_CloseWindow(HDLE);
 void xapi_Sleep(UINT64);
+UINT64 xapi_GetTimeNano();
 UINT64 xapi_UserOobeRequired();
 UINT64 xapi_UserList(LoginUserInfo *, UINT64);
 UINT64 xapi_UserLogin(const char *, const char *);
@@ -69,7 +72,8 @@ inline void xapi_freeJsonDocument(XJsonDocument *) {}
 
 I18N_STUB = r"""
 #pragma once
-enum { XJ380_LANGUAGE_ZH_CN };
+#include "host_i18n.h"
+int xapi_GetLoginLanguage(const char *);
 inline int xj380_read_language() { return XJ380_LANGUAGE_ZH_CN; }
 inline char *xj380_tr_lang(int, const char *zh, const char *) { return const_cast<char *>(zh); }
 """
@@ -82,6 +86,7 @@ class LoginLifecycleTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         with tempfile.TemporaryDirectory(prefix="xj380-login-lifecycle-") as directory:
             tmp = Path(directory)
+            prepare_i18n(tmp)
             for name, content in (("x3api.h", XAPI_STUB), ("xapi_json.h", JSON_STUB),
                                   ("xj380_i18n.h", I18N_STUB)):
                 (tmp / name).write_text(content)
@@ -91,13 +96,15 @@ class LoginLifecycleTests(unittest.TestCase):
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                             "-pthread", "-I", str(tmp), "-I", str(ROOT / "user/include"), str(ROOT / "tests/login_lifecycle_harness.cpp"),
                             "-o", str(binary)], check=True)
-            for mode in ("login", "oobe"):
-                for submit in ("enter", "special-enter", "mouse", "mouse-top"):
-                    for failure in ("success", "retry"):
-                        with self.subTest(mode=mode, submit=submit, failure=failure):
-                            subprocess.run([str(binary), mode, submit, failure], check=True, timeout=15,
-                                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0",
-                                                "UBSAN_OPTIONS": "halt_on_error=1"})
+            for language in range(7):
+                for mode in ("login", "oobe"):
+                    for submit in ("enter", "special-enter", "mouse", "mouse-top"):
+                        for failure in ("success", "retry"):
+                            with self.subTest(language=language, mode=mode, submit=submit, failure=failure):
+                                subprocess.run([str(binary), mode, submit, failure, str(language)],
+                                               check=True, timeout=15,
+                                               env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0",
+                                                    "UBSAN_OPTIONS": "halt_on_error=1"})
 
 
 if __name__ == "__main__":

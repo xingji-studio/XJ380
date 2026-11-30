@@ -1,7 +1,9 @@
 import os
+import importlib.util
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -34,12 +36,56 @@ class GenNinjaDependencyTests(unittest.TestCase):
         self.assertIn("depfile = $out.d\n", self.text)
         self.assertIn("deps = gcc\n", self.text)
 
+    def test_product_shared_xapi_exports_language_and_dropdown_helpers(self) -> None:
+        for name in ("xi18n", "xlanguage", "xdropdown"):
+            self.assertIn(f"build out/xapi-shared/{name}.cpp.o: xapi_shared_cxx user/xapi/{name}.cpp", self.text)
+        catalog = self.text.split("build out/i18n/catalog.h:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("user/xphoton/translations/zh_CN.json", catalog)
+        self.assertIn("user/browser/translations/en_US.json", catalog)
+
     def test_user_objects_use_compiler_depfiles(self) -> None:
         self.assertIn("rule user_cxx_custom\n", self.text)
         self.assertIn("rule user_cc_custom\n", self.text)
         self.assertIn("rule browser_hosted_cxx\n", self.text)
         self.assertIn("out/ccompat-demo.elf.o", self.text)
         self.assertIn("-std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -MMD -MP", self.text)
+
+    def test_xml_viewer_is_built_and_installed(self) -> None:
+        self.assertIn("build out/xmlviewer.elf.o:", self.text)
+        self.assertIn("build out/xmlviewer.elf: user_ld", self.text)
+        all_target = next(line for line in self.text.splitlines() if line.startswith("build all: phony"))
+        self.assertIn("out/xmlviewer.elf", all_target)
+        spec = importlib.util.spec_from_file_location("i18n_image_staging", ROOT / "tools/ninja_build.py")
+        staging = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(staging)
+        with tempfile.TemporaryDirectory(prefix="xj380-xml-staging-") as directory:
+            destination = Path(directory)
+            with mock.patch.object(staging, "copy_app") as copy, \
+                 mock.patch.object(staging, "copy_native_rtld"), \
+                 mock.patch.object(staging, "copy_epf_rtld"), mock.patch.object(staging, "cp"):
+                staging.copy_system_apps(destination)
+            copy.assert_any_call(destination, "xmlviewer.elf", "apps/builtin/xmlviewer")
+
+    def test_graphics_performance_app_and_diagnostics_are_packaged(self) -> None:
+        self.assertIn("build out/gfxperf.elf: user_ld", self.text)
+        self.assertIn("include/graphics/perf_abi.h", next(
+            row for row in self.text.splitlines() if row.startswith("build out/gfxperf.elf.o:")))
+        for source in ("perf.cpp", "perf_device.cpp"):
+            self.assertIn("graphics/" + source, self.text)
+        for target in ("all: phony", "vdisk XJ380.img:", "installer.system.stage "):
+            row = next(line for line in self.text.splitlines() if line.startswith("build " + target))
+            self.assertIn("out/gfxperf.elf", row)
+        spec = importlib.util.spec_from_file_location("gfxperf_staging", ROOT / "tools/ninja_build.py")
+        staging = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(staging)
+        with tempfile.TemporaryDirectory(prefix="xj380-gfxperf-staging-") as directory:
+            destination = Path(directory)
+            with mock.patch.object(staging, "copy_app") as copy, \
+                 mock.patch.object(staging, "copy_native_rtld"), \
+                 mock.patch.object(staging, "copy_epf_rtld"), mock.patch.object(staging, "cp") as cp:
+                staging.copy_system_apps(destination)
+            copy.assert_any_call(destination, "gfxperf.elf", "apps/gfxperf")
+            cp.assert_any_call(ROOT / "docs/GRAPHICS_PERFORMANCE.md", destination / "apps/gfxperf/README.md")
 
     def test_stardust_objects_keep_compiler_depfile_flags(self) -> None:
         self.assertIn("rule stardust_cxx\n", self.text)
@@ -97,6 +143,15 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("build out/special/syscall.o: special_cxx special/syscall.cpp", self.text)
         self.assertIn("build out/special/module_abi.o: special_cxx special/module_abi.cpp", self.text)
 
+    def test_2d_core_is_kernel_owned_and_shared_with_graphics(self) -> None:
+        for name in ("surface", "cpu", "driver", "execution", "platform", "exports"):
+            self.assertIn(f"build out/kernel/graphics2d/{name}.o: root_cxx kernel/graphics2d/{name}.cpp", self.text)
+            self.assertNotIn(f"build out/kmod/graphics/kernel/graphics2d/{name}.o:", self.text)
+        exports = (ROOT / "kernel/graphics2d/exports.cpp").read_text()
+        for symbol in ("g2d_fill_rect", "g2d_blit", "g2d_composite", "g2d_surface_create", "g2d_register_driver",
+                       "g2d_unregister_driver", "g2d_submit", "g2d_fence_wait", "g2d_cpu_wait_begin", "g2d_service"):
+            self.assertIn(f"EXPORT_SYMBOL({symbol});", exports)
+
     def test_special_sources_do_not_receive_provider_clear_run_macro(self) -> None:
         special_flags = next(line for line in self.text.splitlines() if line.startswith("SPECIAL_CPP_FLAGS ="))
         self.assertNotIn("OPENXJ380CONFIG_CLEAR_RUN", special_flags)
@@ -109,12 +164,14 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
         kernel_main = special_main[special_main.index('extern "C" void KernelMain') :]
         self.assertIn(
-            "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution), 7, {0xe6, 0xe6, 0xe6});",
+            "rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution),",
             kernel_main,
         )
+        self.assertIn("const int boot_progress_y = (int)boot_debug::reserved_height(fbc);", kernel_main)
+        self.assertIn("boot_progress_y + 7, {0xe6, 0xe6, 0xe6});", kernel_main)
         self.assertIn("draw_boot_progress_logo(*fbc_addr);", kernel_main)
         self.assertIn(
-            "rect(*fbc_addr, 0, 0, int(fbc_addr->horizontal_resolution) / 10 * 10, 7,",
+            "rect(*fbc_addr, 0, boot_progress_y, int(fbc_addr->horizontal_resolution) / 10 * 10,",
             kernel_main,
         )
         self.assertLess(kernel_main.index("/ 10 * 10"), kernel_main.index("scheduler_start();"))
@@ -122,9 +179,9 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
     def test_boot_splash_uses_xj380_logo_and_progress_bar(self) -> None:
         special_main = (ROOT / "special/main.cpp").read_text(encoding="utf-8")
         self.assertIn("_binary___graphics_logo_xj380_2_png_start", special_main)
-        self.assertIn('"Starting..."', special_main)
+        self.assertIn('"Starting..."', (ROOT / "special/boot_splash.h").read_text(encoding="utf-8"))
         self.assertIn(
-            "rect(fbc, 0, 0, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});",
+            "rect(fbc, 0, debug_top, (int)fbc.horizontal_resolution, (int)fbc.vertical_resolution, {0x0d, 0x13, 0x24});",
             special_main,
         )
         self.assertIn(
@@ -167,7 +224,21 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         self.assertIn("(void)inb(PS2_DATA_PORT);\n        send_eoi();", provider_mouse)
 
     def test_provider_applications_are_excluded_and_shared_rtld_is_explicit(self) -> None:
-        self.assertNotRegex(self.text, r"OpenXJ380/user/(?!(?:rtld|epf_rtld)(?:/|\s|$))")
+        # The portable protocol library is an explicit product input, like the
+        # shared loaders; provider applications and its XAPI stay excluded.
+        application_graph = self.text.replace("OpenXJ380/user/wayland/server.cpp", "").replace(
+            "OpenXJ380/user/wayland/server.h", "").replace("OpenXJ380/user/mountiso.cpp", "").replace(
+            "OpenXJ380/user/x11/xwm.cpp", "").replace("OpenXJ380/user/x11/xwm.h", "")
+        self.assertNotRegex(application_graph, r"OpenXJ380/user/(?!(?:rtld|epf_rtld)(?:/|\s|$))")
+        self.assertIn("build out/wayland/server.o: user_cxx_custom OpenXJ380/user/wayland/server.cpp", self.text)
+        self.assertIn("build out/x11/xwm.o: user_cxx_custom OpenXJ380/user/x11/xwm.cpp", self.text)
+        x11_link = next(line for line in self.text.splitlines() if line.startswith("build out/x11.elf:"))
+        self.assertIn("out/x11/xwm.o", x11_link)
+        self.assertIn("user/x11/render_mode.h", next(
+            line for line in self.text.splitlines() if line.startswith("build out/x11/main.o:")))
+        kernel_link = next(line for line in self.text.splitlines() if line.startswith("build out/kernel.krl:"))
+        self.assertNotIn("out/wayland/", kernel_link)
+        self.assertNotIn("out/x11/", kernel_link)
         self.assertIn("build out/rtld/rtld.c.o: native_rtld_cc OpenXJ380/user/rtld/rtld.c", self.text)
         self.assertIn("build out/epf_rtld/rtld.c.o: epf_rtld_cc OpenXJ380/user/epf_rtld/rtld.c", self.text)
         self.assertIn("build out/rtld_demo/main.c.o: native_rtld_cc user/rtld_demo/main.c", self.text)
@@ -274,9 +345,9 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("draw_usage_bar", taskmgr)
         self.assertIn("COLOR_CPU_FILL", taskmgr)
         self.assertIn("COLOR_MEMORY_FILL", taskmgr)
-        self.assertIn('taskmgr_tr("现在", "Now")', taskmgr)
-        self.assertIn("Sorted by CPU usage descending.", taskmgr)
-        self.assertIn("Sorted by memory usage descending.", taskmgr)
+        self.assertIn('taskmgr_tr("taskmgr.now")', taskmgr)
+        self.assertIn('"taskmgr.sorted_by_cpu_usage_descending"', taskmgr)
+        self.assertIn('"taskmgr.sorted_by_memory_usage_descending"', taskmgr)
 
     def test_dock_displays_live_cpu_and_memory_percentages(self) -> None:
         dock = (ROOT / "user/dock/dock.cpp").read_text(encoding="utf-8")

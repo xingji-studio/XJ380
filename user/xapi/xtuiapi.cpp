@@ -270,6 +270,17 @@ extern "C" UINT64  xapi_RunArgs(WSTR path, WSTR argv[]) {
 	return enter_syscall(XAPI_RUN_ARGS, (uint64_t)path, (uint64_t)argv, 0, 0, 0, 0);
 }
 
+extern "C" UINT64 xapi_RunEnv(WSTR path, WSTR argv[], WSTR envp[])
+{
+    if (xj380_auto_file_access(path, XFA_READ) < 0) return (UINT64)-errno;
+    return enter_syscall(XAPI_RUN_ENV, (uint64_t)path, (uint64_t)argv, (uint64_t)envp, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_GetEnvironment(char *buffer, UINT64 capacity, UINT64 reload)
+{
+    return (INT64)enter_syscall(XAPI_ENVIRONMENT, (uint64_t)buffer, capacity, reload, 0, 0, 0);
+}
+
 extern "C" void	xapi_Exit(UINT64 value) {
 	enter_syscall(SYS_EXIT, value, 0, 0, 0, 0, 0);
 }

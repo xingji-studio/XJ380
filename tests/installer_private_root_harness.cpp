@@ -173,6 +173,21 @@ static void quarantine_case()
 
 int main(int argc, char **argv)
 {
+    assert(installer::root_memory_limit == (256ULL << 20));
+    assert(installer::root_memory_budget(0) == 0);
+    assert(installer::root_memory_budget(8) == 4096);
+    assert(installer::root_memory_budget((1ULL << 30) / 4096) == (128ULL << 20));
+    assert(installer::root_memory_budget((2ULL << 30) / 4096) == (256ULL << 20));
+    assert(installer::root_memory_budget(UINT64_MAX) == (256ULL << 20));
+    assert(installer::root_memory_fits(160, 74485624));
+    assert(!installer::root_memory_fits(160, 74485624, installer::root_memory_budget((512ULL << 20) / 4096)));
+    constexpr uint64_t maximum_data = (256ULL << 20) - 4096 - 2 * 1024;
+    assert(installer::root_memory_fits(2, maximum_data));
+    assert(!installer::root_memory_fits(2, maximum_data + 1));
+    assert(!installer::root_memory_fits(UINT64_MAX, 0));
+    assert(!installer::root_memory_fits(1, UINT64_MAX));
+    assert(!installer::root_memory_fits(1, 0, 4096));
+    assert(installer::root_memory_fits(1, 0, 5120));
     assert(argc == 2 || argc == 3);
     if (argc == 3) { quarantine_case(); return 0; }
     auto bytes = read_bytes(argv[1]);
@@ -200,7 +215,7 @@ int main(int argc, char **argv)
     allocations = 0;
     assert(installer::root_prepare_private() == -E2BIG && !allocations && live.empty());
     fixture_plan = original;
-    fixture_plan.data_bytes = 64ULL << 20;
+    fixture_plan.data_bytes = 256ULL << 20;
     assert(installer::root_prepare_private() == -E2BIG && !allocations && live.empty());
     fixture_plan = original;
     auto executable_record = [&]() -> xjpak2::Record *

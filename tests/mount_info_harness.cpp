@@ -64,6 +64,12 @@ static int ext4fs_statfs(vfs_node_t value, statfs *out)
     return backend_error;
 }
 static int fatfs_statfs(vfs_node_t value, statfs *out) { return ext4fs_statfs(value, out); }
+static bool iso9660fs_owns_node(vfs_node_t value)
+{
+    assert(value == &node && pins == 1);
+    return !no_filesystem && !strcmp(filesystem.name, "iso9660");
+}
+static int iso9660fs_statfs(vfs_node_t value, statfs *out) { return ext4fs_statfs(value, out); }
 static bool copy_to_user_pagedir(page_directory_t *directory, void *out, const void *in, size_t size)
 {
     assert(directory == &pagedir && !pins && size == sizeof(XMountInfo));
@@ -102,6 +108,10 @@ int main()
     reset(); native = false; filesystem.name = "fatfs"; usage.f_frsize = 0;
     assert(query(&result) == 0 && backend_queries == 1 && result.total_bytes == 4096000);
     assert(!strcmp(result.filesystem, "fatfs"));
+    reset(); native = false; filesystem.name = "iso9660"; usage = {2048, 2048, 64, 0, 0, 1};
+    assert(query(&result) == 0 && backend_queries == 1 && result.total_bytes == 64 * 2048);
+    assert(!strcmp(result.filesystem, "iso9660") && !result.free_bytes && !result.available_bytes);
+    assert(result.flags == (XMOUNT_CAPACITY_VALID | XMOUNT_READ_ONLY));
     reset(); usage.f_flags = 1; usage.f_bavail = 0;
     assert(query(&result) == 0 && result.flags == (XMOUNT_CAPACITY_VALID | XMOUNT_READ_ONLY));
     assert(result.free_bytes == 1024000 && result.available_bytes == 0);

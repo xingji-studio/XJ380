@@ -17,6 +17,15 @@ def command(*arguments, **options):
     environment = dict(os.environ, E2FSPROGS_FAKE_TIME="1730000000")
     environment.update(options.pop("env", {}))
     result = subprocess.run(list(map(str, arguments)), capture_output=True, env=environment, **options)
+    if (result.returncode and arguments[0] == "mke2fs" and
+            b"Invalid filesystem option set: ^orphan_file" in result.stderr):
+        # Older e2fsprogs has no orphan_file feature at all, so its absence
+        # already supplies the exact profile requested by this fixture.
+        compatible = list(arguments)
+        position = compatible.index("^orphan_file")
+        assert compatible[position - 1] == "-O"
+        del compatible[position - 1:position + 1]
+        result = subprocess.run(list(map(str, compatible)), capture_output=True, env=environment, **options)
     if result.returncode:
         raise AssertionError(f"{arguments}: {result.returncode}\n{result.stdout!r}\n{result.stderr!r}")
     return result
@@ -125,7 +134,7 @@ class Ext4RootValidationTests(unittest.TestCase):
         output = self.unique("output.img")
         binding = self.binding(image, payload, corruption)
         result = command(self.binary, mode, image, output, binding, env=self.environment, timeout=60)
-        if mode in ("reject", "reject-structural", "read-cuts"):
+        if mode in ("reject", "reject-structural", "read-cuts", "missing-kernel", "esp-reject"):
             self.assertEqual(output.read_bytes(), image.read_bytes())
         return output, result.stdout
 
@@ -308,6 +317,7 @@ class Ext4RootValidationTests(unittest.TestCase):
         clean, old, _, _, _ = self.clean_fixture(4096)
         _, output = self.invoke("read-cuts", clean, old)
         self.assertIn(b"validator read cuts rejected with zero writes/flushes", output)
+        self.assertRegex(output, rb"all [1-9][0-9]* validator read cuts")
 
         dirty, _, new = self.dirty_fixture("pending")
         _, output = self.invoke("read-cuts", dirty, new)
@@ -336,6 +346,19 @@ class Ext4RootValidationTests(unittest.TestCase):
             self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
             self.check_image(crash, old)
             self.assertNotRegex(command("debugfs", "-R", "stat /victim", crash).stdout, b"Inode:")
+
+    def test_verified_esp_kernel_needs_no_root_duplicate_and_still_checks_uuid(self):
+        original, kernel, _, _, _ = self.clean_fixture(4096)
+        image = self.unique("esp-only-root.img")
+        shutil.copyfile(original, image)
+        command("debugfs", "-w", "-R", "rm /system/kernel.krl", image)
+        # Legacy boot retains its original root-kernel requirement.
+        self.invoke("missing-kernel", image, kernel)
+        # A trusted loader verified its independent ESP kernel. Root UUID and
+        # directory structure still pass through the real pre-replay validator.
+        output, _ = self.invoke("esp-boot", image, kernel)
+        command("e2fsck", "-fn", output)
+        self.invoke("esp-reject", image, kernel, corruption="uuid")
 
 
 if __name__ == "__main__":

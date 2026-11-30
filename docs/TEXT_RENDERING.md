@@ -72,6 +72,82 @@ top to the measured baseline, draws a complete text run, and applies the
 requested clip rectangle. Per-character clipping and guessed `size + 4` metrics
 must not return.
 
+## Light, Bold and caller-owned font objects
+
+The native font roles are `XTEXT_FONT_UI` (XJ380F.ttf), `XTEXT_FONT_MONO`
+(XJ380C.ttf), `XTEXT_FONT_LIGHT` (XJ380L.ttf) and `XTEXT_FONT_BOLD` (XJ380B.ttf).
+Light/Bold use the real bundled outlines. They support both size units, all
+anchors, clipping, font/run metrics and UTF-8 caret positioning through the
+existing `XTextStyle` APIs. Their automatic reference uses H plus 田, like UI;
+mono retains its H reference and cell-preserving UI fallback.
+
+`xapi_DrawTextLight`, `xapi_DrawTextBold` and `xapi_DrawTextSpecify` use the
+legacy DrawText line-top anchor, ink-left x origin, native size (`size * 2`
+pixel height) and RGBA color. Their lowercase `l` suffix variants return logical
+advance through a `UINT32 *width`. New calls return zero on success and a
+negative error on failure; width outputs are written only on success.
+`xapi_CalcTextWidthLight`, `xapi_CalcTextWidthBold` and
+`xapi_CalcTextWidthSpecify` return logical advance or a negative error.
+
+`XTTF` is caller-owned, zero-initialized storage with a version, opaque handle,
+font role and file size. Load fills it; uninstall releases its resource reference
+and clears every field. The storage itself is never freed by XAPI:
+
+```cpp
+XTTF face = {};
+if (xapi_LoadTextSpecify("XJ380B.ttf", &face) == 0)
+{
+    xapi_DrawTextSpecify(window, 20, 30, "Bold 中文", 12, 0x172435ff, &face);
+    xapi_UninstallTextSpecify(&face);
+}
+```
+
+For explicit layout, `xapi_DrawTextSpecifyEx` takes the loaded object, a style
+and an optional clip rectangle. `xapi_GetTextMetricsSpecify` and
+`xapi_GetTextPositionSpecify` use that same object; its face overrides the
+style's `font` field. Copies of an XTTF alias one handle, so unloading one copy
+invalidates the others. Reloading an already loaded object returns `-EBUSY`.
+Uninstalling an all-zero object succeeds. Applications must synchronize
+modifications of their XTTF storage; a draw already accepted by the kernel
+retains its face even when another thread uninstalls the handle.
+
+Names are exact cataloged filenames under `/system/resources/font/`: the four
+names above. The loader checks file length and the pinned SHA-256 in
+`font/ttf/font_catalog.h` before parsing newly read bytes. Unknown names and
+paths return `-ENOENT`; changed bytes return `-EACCES`. The stb parser remains
+restricted to trusted assets. Adding another resource requires reviewing its
+source/license and updating the catalog, `FONTS.json`, staging and tests.
+The manifest records the supplied files' hashes and embedded identity/license
+metadata without claiming an independently verified upstream download identity.
+Font notices and the applicable full license texts are installed under
+`/system/licenses/fonts/` in ordinary and installer roots.
+
+F/C retain their system-wide boot lifetime. L/B are initialized on demand;
+requests through their builtin roles retain a system cache reference until
+reboot. Loads through XTTF share backing bytes, with an independent reference
+per successful load. When no handle, builtin cache or active operation retains
+a face, its calibration entries and file pages are freed. Reloads get a new
+generation, preventing stale metrics when an allocator reuses an address.
+Handles belong to a process image: fork inherits independent references,
+successful exec revokes the old image's handles, and quiescent process exit
+reclaims handles, operation tickets and interrupted loads. These hooks do not
+change the provider's documented concurrent-exec address-space limitation.
+The bounded registry admits 1024 live/reserved handles system-wide and returns
+`-ENFILE` on exhaustion, including a fork that cannot inherit all references.
+
+The 96-byte version-1 request and all existing public signatures remain
+compatible. Version 2 is a 104-byte request extending the version-1 prefix with
+an opaque selected-font handle, plus load/unload operations. Header validation
+copies the requested version's exact size and rechecks its header before use.
+Both static XAPI objects and the product `libxapi.so.1` export the new functions.
+
+Host ownership/ABI regressions: `python3 tests/test_font_api.py`,
+`python3 tests/test_xtext_runtime.py`, `python3 tests/test_text_layout.py` and
+`python3 tests/test_shared_xapi.py`. The disposable ext4 runtime regression is
+`python3 tests/run_font_api_qemu.py --artifact-dir /tmp/font-api-evidence`;
+it covers real L/B drawing, legacy pixels/clipping, fork/exec, tamper rejection,
+normal password login, three ordinary application launches and control center.
+
 ## Native system surfaces
 
 The following surfaces use calibrated layout:

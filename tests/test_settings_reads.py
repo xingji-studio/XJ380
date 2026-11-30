@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from i18n_test_support import prepare_i18n
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +38,7 @@ class SettingsReadTests(unittest.TestCase):
             'bool read_settings_dynamic_value(', 'static double cm_json_get_number(',
             'static bool cm_json_set_number(',
             'bool read_settings_bool(', 'bool change_settings_bool(', 'bool change_settings_number(',
+            'void change_settings_language(',
             'void change_clock_offset_minutes(', 'void change_clock_hour_offset(',
         ]:
             helpers += function(control, marker) + '\n'
@@ -136,7 +138,10 @@ static int mock_fstat(int fd, struct stat *info)
 { ++deletions; return 0; }
 static void xapi_SendAppMessage(const char *, const char *) {}
 static void xapi_FlushTime() { ++clock_updates; }
+static int read_settings_language() { return 1; }
 static void draw_background_body() { ++redraws; }
+static int g_ctrlmenu_language = 1;
+static void draw_background() { ++redraws; }
 static const unsigned SXAH_SET_MOUSE_WHEEL_REVERSE = 1, SXAH_SET_INPUT_SETTINGS = 2;
 static uint64_t enter_syscall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 { ++device_updates; return 0; }
@@ -183,6 +188,16 @@ int main()
     assert(cm_json_set_number("timezone", 7) && writes == 1 && cm_json_get_number("timezone", 8) == 7);
     assert(files[json_path].find("\"custom\":\"keep\"") != std::string::npos);
     assert(files[json_path].find("\"timezone\":7") != std::string::npos);
+
+    // A rejected language edit must not publish a new native display snapshot.
+    grant_write = false;
+    before = files;
+    change_settings_language(6);
+    assert(files == before && clock_updates == 0 && g_ctrlmenu_language == 1);
+    grant_write = true;
+    change_settings_language(6);
+    assert(clock_updates == 1 && g_ctrlmenu_language == 6);
+    assert(cm_json_get_number("language", 0) == 6);
 
     // Refusing a composite action asks once, leaves the document untouched,
     // and never reaches the CS-protected runtime update after the failed save.
@@ -250,11 +265,13 @@ int main()
 }
 '''
         with tempfile.TemporaryDirectory(prefix='xj380-settings-read-') as directory:
+            prepare_i18n(directory)
             source = Path(directory) / 'settings.cpp'
             binary = Path(directory) / 'settings'
             source.write_text(program)
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-I', str(ROOT),
+                            '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
+                            '-include', str(Path(directory) / 'host_i18n.h'), '-I', str(ROOT),
                             str(source), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
