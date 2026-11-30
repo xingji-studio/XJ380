@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "体系的身份",
   "desktop.ui.time": "次数",
   "desktop.ui.trash": "回收二进制",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "欢迎到消耗 XJ380\n右边的点击在桌子的顶部能够被开关小成分的布置。"
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "欢迎到消耗 XJ380\n右边的点击在桌子的顶部能够被开关小成分的布置。",
+  "desktop.ui.launch_failed": "应用未能打开",
+  "desktop.ui.check_application": "检查应用文件和它的访问权限。"
 }

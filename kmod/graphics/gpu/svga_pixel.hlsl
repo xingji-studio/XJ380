@@ -24,16 +24,24 @@ uint4 blend_pixel(uint4 s, uint4 d)
     {
         if (operation.y == 1 && s.a <= operation.z) return d;
         if (operation.y == 2) s.a = 0;
+        if (operation.y == 3) s.a = 255;
         return s;
     }
-    if (operation.y == 1 || operation.y == 3)
+    if (operation.y == 1 || operation.y >= 3)
     {
-        if (operation.y == 1)
+        uint alpha = d.a;
+        if (operation.y == 1 || operation.y == 4)
         {
             if (s.a == 0) return d;
             if (s.a == 255) return s;
+            if (operation.y == 4) alpha = d.a >= 128 ? 254 : 1;
         }
-        return uint4((s.rgb * s.a + d.rgb * (255 - s.a)) >> 8, d.a);
+        if (operation.y == 5)
+        {
+            if (d.a != 1 && d.a != 254) return d;
+            alpha = d.a ^ 1;
+        }
+        return uint4((s.rgb * s.a + d.rgb * (255 - s.a)) >> 8, alpha);
     }
     uint a = operation.y == 2 ? (s.a * s.a + 127) / 255 : s.a;
     if (a == 0) return d;

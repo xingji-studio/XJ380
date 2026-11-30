@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "System Status",
   "desktop.ui.time": "Time",
   "desktop.ui.trash": "Trash",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Welcome to XJ380\nRight-click the desktop to change widget layout."
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Welcome to XJ380\nRight-click the desktop to change widget layout.",
+  "desktop.ui.launch_failed": "Could not open application",
+  "desktop.ui.check_application": "Check the application file and its access permissions."
 }

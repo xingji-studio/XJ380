@@ -16,6 +16,7 @@
   "login.ui.secure_randomness_is_unavailable": "Sichere Zufallsquelle nicht bereit. Konfigurieren Sie virtio-rng oder aktivieren Sie CPU-Zufallsbefehle.",
   "login.ui.sign_in": "Anmelden",
   "login.ui.sign_in_failed": "Anmeldung fehlgeschlagen.",
+  "login.ui.signing_in": "Anmeldung läuft",
   "login.ui.the_passwords_do_not_match": "Die Passwörter stimmen nicht überein.",
   "login.ui.the_username_or_password_is_invalid": "Benutzername oder Passwort ist ungültig.",
   "login.ui.this_user_was_not_found": "Dieser Benutzer wurde nicht gefunden.",

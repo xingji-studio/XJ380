@@ -1,6 +1,34 @@
 # Intel 渲染与显示输出的独立选择
 
-## 6300U 的最新实机证据（2026-11-21）
+## i5-6300U 实机验收（2026-11-30）
+
+使用 464 MiB 双 FAT32 直启镜像，在 i5-6300U 的 HD 520（`8086:1916`）内屏完成测试。
+Windows 收集凭证校验了两个分区上的 14 个文件以及同一次启动的两份日志。图形模块构建 ID
+为 `40b70ab7462442f1ceaabb0f52933fa4c57c6597`，直启镜像 SHA256 为
+`430d2b352bfda1737a121e3fbf906a85ec131601825dd6dbe58bdb4c57066f1e`。
+
+- Gen9 BCS、RCS 精确像素及有序 BCS/RCS 自测通过。驱动与显示注册成功，首个桌面合成
+  批次为 3 条 GPU 命令、0 条 CPU 命令，原生输出为 1920×1080。
+- 同一驻留绘制批次完成矩形填色、位图复制和混色。六次 Paint 发布后的
+  57,328 个像素回读零差异。
+  窗口从 420×260 放大到 593×378 后，后续绘制从原 GPU 内容起步，回读的
+  224,154 个像素零差异。
+- GFXPERF 全屏用例完成，计入 257 条 GPU 渲染命令、0 条 CPU 渲染命令。
+  计时在 A/B 对照结束后开始，采样窗口内记录的轮询策略均为当前策略。
+
+| 全屏计时段 | 样本 | 中位数 | 最慢 |
+| --- | ---: | ---: | ---: |
+| 刷新请求到原生呈现完成 | 8 | 259.70 ms | 395.89 ms |
+| 同批样本的合成与发布 | 8 | 216.18 ms | 355.76 ms |
+
+原生呈现样本最短为 218.31 ms。另一个全屏样本记录到队列 fence 完成为
+538.86 ms。实机反馈为鼠标流畅、拖窗比较流畅，体感与上轮相近。
+Haswell 仍待实机验收。
+
+原始日志、Windows 凭证和分析记录归档于工作区的
+`out/gpu-integration-20261130/isolated-release/usb-window-timing/skylake-direct-boot/physical-6300u-de5e631f/`。
+
+## 历史：6300U 显示接管失败（2026-11-21）
 
 用户更新的 `out/6300u-log/serial-current.log` 和 `serial-previous.log` 均显示：
 `8086:1916` 的寄存器、GGTT、arena、ring/status 内存映射和 BCS 启动成功，
@@ -40,9 +68,13 @@ Intel 后端先启动私有 GPU 执行队列并完成像素读回自测，再单
 
 Haswell RCS 和 Skylake Execlists 使用独立代际状态、原创 SIMD8 整数像素程序和驻留状态堆。
 支持矩形、复制、格式转换及既有四种混色；不能用近似 alpha 公式替换既有 CPU 行为。
-RCS 接管成功后，实际设备执行 88 次 dispatch / 60 个 fence 的启动读回检查，成功后才
-公布混色能力。固件 RCS/context 无法安全接管时保留已自测的 BCS fill/copy；混色仍按能力
-交给 CPU。执行或读回失败不能伪装成未支持，继续遵循设备丢失与资源隔离规则。
+接管 RCS 后，启动时先用设备执行像素自测并回读结果。固件 RCS/context 无法安全接管时，
+保留已自测的 BCS 填色和复制，混色交给 CPU。设备执行或读回失败仍遵循故障隔离规则。
+
+Haswell 在 RCS 单引擎自测通过后，用同一组显存表面依次执行 BLT 填色、RCS 混色和
+BLT 回拷。命令之间只等 GPU 完成，最后才分别回读合成目标和回拷结果。启动日志中的
+`BLT/RCS resident handoff self-test` 为 0 时才启用混色。像素不一致时停止 RCS 并重新
+自测 BLT。命令未确认完成时，驱动拒绝注册并保留仍可能被设备访问的 DMA 缓冲。
 
 设备模型覆盖混合 128 操作批次、源驻留、异步完成、别名快照、显示拒绝后的独立合成、
 双引擎故障隔离与停止后的固件恢复。原生 EU 字节另由 Intel IGA 固定版本解码，与 CPU
@@ -204,3 +236,252 @@ Skylake 等待函数增加有限短轮询，随后恢复原有睡眠等待。完
 状态、显示地址与页表检查以及超时隔离仍按原条件执行。硬件像素程序不变，完整自测保留。
 这版更新仍仅替换 USB 的图形模块，回退文件为 v5；不更换 EFI、内核或根分区绑定。
 已完成软件检查不等于 6300U 实机拖动验收。
+
+
+## USB v7：保持有序的 Gen9 批内状态（2026-11-22）
+
+每 16 个 dispatch 共用同一不超过 64 KiB 的状态区。第一个建立完整 pipeline/SBA/VFE，
+后续 CURBE 与 interface descriptor 使用各自 4 KiB 页的偏移，binding table、surface
+state 和 kernel 指针都指向该页。不能让 binding table 的 15:5 位偏移跨过 64 KiB。
+每批或下一组的第一页重新执行完整设置，状态不会跨设备提交、重启或故障恢复复用。
+
+依据本地核对的 SKL PRM Vol. 2a pp. 583–585、604–605 的动态状态偏移和
+MEDIA_STATE_FLUSH 更新规则，以及 Vol. 2d p. 300 的 binding table 偏移范围。
+命令顺序、每次写排空和读失效、WALKER 后无选项 FLUSH、最终 fence 和 context 退休
+条件保留。硬件启动先执行 17 个不同位置/颜色的填充，验证共享状态和下一组 prologue；
+所有原有精确像素与 BCS/RCS 故障检查仍是准入条件。独立命令消费者检查偏移、边界及
+拒绝原子性，设备模型执行含混色和重叠源的 128-operation 批次并与 CPU 全像素对比。
+
+
+## USB v8：像素数据的 L3/LLC 缓存（2026-11-22）
+
+先前 RAW 像素缓冲使用 UC 表项 1。现在保留命令、状态和指令的 UC 控制，像素缓冲的
+`RENDER_SURFACE_STATE` 独立选择表项 2。按
+[Intel SKL PRM Vol. 5 Memory Views](https://cdrdv2.intel.com/v1/dl/getcontent/685886)
+pp. 142–147 与
+[Vol. 2c Registers A–L](https://cdrdv2.intel.com/v1/dl/getcontent/685881)
+pp. 768–769、1120–1121，设 GAM 为 LLC-only WB、正常 miss 分配和 age 3（`0x37`），
+L3CC 为 WB 且关闭 skip caching（`0x30`）。成对 L3 寄存器的未修改半部从原读数保留。
+
+所有修改均在自有 RCS 提交的 LRI 前缀执行，前面保留对 coherent 与 non-coherent 行的
+排空/失效；每个 dispatch 与最终 fence 的原有同步不删除。BCS、固件显示面和 GTT 页表
+内存类型不改。L3 的分配与完整 alpha/格式/重叠源自测继续是准入条件。
+
+如果缓存自测已完成但像素不一致，且设备仍健康、没有在途批次，换到 UC 数据表项并在
+独立私有代数中重新自测。不得重放已接受票据；设备超时或失去所有权时不尝试这条路径。
+失败的缓存探针页仍由设备持有，直到安全停止，UC 重试通过后可保留 RCS 和全部混色能力。
+设备模型检查缓存写延后到 DC flush 才进入 CPU 可见存储、表项 peer 半部保留、缓存拒绝后
+的 UC 全能力准入，以及原有故障隔离。它不能模拟或证明实际缓存带宽提升。
+
+## USB v9：回撤缓存试验与减少复制读取（2026-11-22）
+
+v8 实机反馈鼠标比 v7 更慢，未证明缓存试验带来所需收益。v9 恢复 v7 的 UC 表项 1、
+原有 RCS 前缀和精确像素准入；不再改写表项 2，也不进行 WB/UC 二次准入。已完成的
+RCS 像素拒绝仍按 v7 的规则保留已自测的 BCS，超时和在途资源隔离规则保持原样。
+
+Haswell/Skylake 的原生 `copy` 和 `rgb_zero_alpha` 程序原先共用混色程序的输入序列，
+包含一个结果未使用的目标读取及两个未使用的 alpha 提取。现在仅这两种操作省略这些
+指令：数据消息由一次源读、一次目标读、一次写变为源读和写，程序从 464 减至 416 字节。
+其他模式仍读取目标，源格式转换、尾部掩码、复制/混色的像素规则不改。完整 CPU 像素
+对照、实际命令消费者和启动自测继续验证重新生成的机器码。这不能代替实机性能验收。
+
+
+### Skylake independent cursor
+
+The original cursor owner follows Intel SKL PRM Vol. 2a pp. 380–389, Vol. 2c
+pp. 539, 555–558, 608–612, and [Vol. 12](https://cdrdv2.intel.com/v1/dl/getcontent/685893)
+pp. 164–168 and 192–196. No external driver implementation is imported.
+
+Its admission inherits the existing boot display's single active pipe, linear
+32-bpp primary, no scaler/PSR/FBC, and static PG1 requirements. It reserves a
+non-overlapping cursor DDB interval without reducing another plane's allocation.
+For a 64-pixel linear cursor, the primary's working level-0 block watermark is
+a conservative upper bound under the documented min(method 1, method 2) rule:
+method 1 has the same pixel rate/Bpp, while method 2 has no larger bytes/line.
+The cursor allocation is strictly larger than that bound. All cursor higher
+levels are disabled; the inactive transition watermark keeps reads at priority.
+
+The worker is the sole image/position producer. Immutable 64-KiB-spaced GGTT
+slots avoid reusing an image before a buffered base update latches. Update leases
+and an epoch guard stop/restart races. Retirement requires the saved live base
+and two subsequent pipe frame-counter changes; an uncertain disable retains
+all arena allocations. Cursor admission failure does not disable tested RCS/BCS.
+
+The sheet transition is nonblocking at the exclusive composition gate, advances
+the sheet generation, and schedules a full scene. Native visibility waits for
+that scene's primary present fence; an older in-flight fence cannot enable it.
+Both sheet planning and capture exclude the pointer, including application
+flushes. Modal input semantics are unchanged. Physical cursor/display behavior
+and the remaining window-drag latency still require hardware qualification.
+
+
+### Product opaque-interior groups
+
+On the qualified native HD 520 display, managed composition can preserve
+separate fill/direct-copy and alpha groups instead of promoting every command
+in a mixed frame to RCS. A conservative center-row scan of the immutable CPU
+snapshot proves an opaque interior. Only LEGACY_SHEET is eligible: alpha=255
+is an exact pixel copy. The interior and up to four borders are disjoint, so
+their order can change without changing the output. Small or fragmented
+interiors remain on the original path; no pixel is assumed opaque.
+
+The recorder reserves capacity for the complete expansion before recording
+any of it. A PENDING retry therefore cannot blend a previously accepted
+border again. Sources remain managed, groups retire in queue order, and the
+legacy canvas is published only after the entire rectangle finishes. The old
+USB core still checkpoints each submitted group into its CPU shadow: the
+three-group fixture has three downloads versus one, without extra source
+uploads. This cost must be measured with the reduced RCS work. BCS-only
+mode still checkpoints CPU alpha work at capability boundaries. No driver ABI,
+GPU cache policy, display owner or independent cursor code changes here.
+
+The native command-consumer test checks real BCS/RCS streams and exact final
+pixels, including the reduction from 22,016 RCS pixels to 1,382 in its window
+fixture. Delayed completion tests cover near-full command arrays, negative
+clipping, BGRA, non-legacy alpha, borrowed-buffer mutation and readback failure.
+These checks prove dispatch/ownership/pixel behavior; they do not measure
+physical 6300U performance.
+
+
+## Ordered Gen9 engine groups (USB update v12)
+
+The frontend retains opaque-interior copies and exact alpha borders, but groups
+commands only at device-capability boundaries. A render-capable Skylake adapter
+accepts their immutable array under one core fence. It prebuilds every BCS/RCS
+stream, reserves alias scratch for the entire array, and allocates disjoint RCS
+state pages before publishing the first group. Later groups are submitted only
+after the preceding engine's fence is acknowledged; no intermediate native
+surface is read back or uploaded by the core. This uses existing ABI 3 and the
+existing USB kernel exports.
+
+Private physical tickets use their own monotonic sequence in generation ~85;
+the outer ticket names the complete array. Wrong tickets cannot advance work.
+Repeated polls do not resubmit an accepted prefix, and completion becomes
+observable only after the final physical group. Quiesce cancels unpublished
+groups and may retire native memory only after the existing two-engine stop
+proof. An error or timeout does not make in-flight DMA reclaimable.
+
+The original BCS and RCS acceptance remains unchanged. A separate small mixed
+pixel test checks repeated transitions and aliases in both byte orders. A
+pre-publication preparation rejection or an acknowledged pixel mismatch only
+disables mixed grouping, preserving the verified single-engine RCS path; faults
+or unacknowledged work still require stop/quarantine. The native command model
+also tests this distinction under resource and pixel rejection.
+
+The sheet recorder checks a 2 ms CPU-work budget after accepting a visible span.
+It retains its private capture, accepted commands and exact occlusion cursor,
+returns to input, and resumes without the idle polling sleep. No wait/yield or
+allocation is added to a sheet metadata spin-lock section. This bounds recording
+between spans, not snapshot/individual-copy execution or physical input latency.
+Full frame timing and the v10 independent cursor plane remain enabled. QEMU
+software desktop checks cannot establish performance on Intel silicon.
+
+
+## Bounded transition progress and packed publication (v13)
+
+The adapter probes newly posted mixed-engine work immediately and advances
+acknowledged groups in the same callback. A 200 us clock budget is checked
+between observations/submissions, with a separate 64-probe limit even if the
+clock stops. A pending group that exhausted this window returns to one-shot
+nonblocking observation until completion. No sleep, device deadline extension,
+engine/context command change or unsafe intermediate completion is introduced.
+A publication followed by a fault remains accepted and reports failure through
+its fence; only a genuine pre-publication rejection may return a reject status.
+
+The regression uses an independent device completion clock and the production
+BCS/RCS command consumer. A v12 callback/initial-probe negative control retains
+the same pixel/data path. It reproduces timer bubbles under an explicit 4 ms
+caller polling interval, compares both short and slow work, verifies bounded
+stalled/backward-clock observations, and checks exact pixels. Model elapsed time
+is a hypothetical scheduling result, not an Intel silicon measurement.
+
+Native trace records now include the outer core sequence, physical group index
+and count, and normalized dispatch pixels (including alias snapshots). These
+are immutable module-private records and do not extend the old provider ABI.
+Only sampled RCS groups are traced. Poll counts now include bounded probes;
+completion remains an observed endpoint rather than a GPU timestamp.
+
+The legacy CPU publication step uses a product-only checked RGBA-to-RGBA/BGRX
+packed copy, with unaligned-safe 16-byte loads/stores and scalar tails. BGRX
+conversion clears alpha exactly as the generic CPU API does. Source/target
+bounds, access and overlap are validated before copying; unsupported geometry
+retains the generic blitter. This preserves damage/padding bytes and adds no
+provider exports, allocations, metadata-lock work or native display changes.
+GCC and Clang sanitizer oracles exercise exact colors and all vector tails.
+The v12 cursor/input continuation and v7 native cache/shader policy are retained.
+
+
+## Per-group observation windows and transparent sheet culling (v14)
+
+Native group publication itself can consume the old callback-wide observation
+budget. Start each accepted group's short observation window after publication,
+with at most four transitions and 64 probes in one callback. Retain one-shot
+observation after a pending group's window expires. The 200 us limit now applies
+to each new group's observations, not the entire callback: submission/MMIO time,
+up to five windows and scheduling remain outside any hard total-latency bound.
+A completed group retained at the transition limit can be queried again without
+replay. Device deadlines, accepted-fault fencing and quarantine remain intact.
+
+The native wire/pixel regression compares both published polling policies with
+an independent completion clock and explicit 230 us posting work, as well as
+zero posting work and slower GPU completion. It counts physical publications to
+check the four-transition limit, and verifies exact output and anomalous clocks.
+These are simulated scheduling results, not silicon speed measurements.
+
+The product compositor caches all-zero/all-255 alpha classifications over the
+logical borrowed view, refreshed after byte or dimension changes. Only an
+all-zero straight-alpha LEGACY_SHEET operation is omitted: the CPU formula
+preserves every destination byte. LEGACY_PEEK must still execute even with
+zero alpha because its legacy rounding is observable. Capacity padding never
+participates in classification. Nonzero alpha, other modes and original
+ownership/continuation rules are retained. A one-time file-only diagnostic
+reports actual omitted rectangles and pixels; no per-frame UART output is added.
+
+
+### v15 输入工作预算说明
+
+v15 保留 v14 的 Intel 原生轮询实现。新增轮询对照输出 `max_callback_ns`，用于区分
+单次 CPU 占用与总批次完成时间；该字段来自明确的设备延迟模型，不代表硅片采样。
+本次产品改动在 CPU 快照相等比较和合成续作边界，未修改 EU 程序、缓存策略、显示平面
+或设备失败后的隔离流程。详细行为与验收范围见 `GRAPHICS_PERFORMANCE.md` 的 v15 小节。
+
+## Haswell 区域传输（2026-11-24）
+
+Haswell ABI 3 适配器现在提供 `upload_region`，消费完整 CPU Surface 视图中的半开损伤
+矩形，不重新创建驻留对象。首次上传、损伤历史不足或资源淘汰后仍执行完整上传；未改动的
+版本不重复上传。该接口沿用同步消费借用视图、等待既有执行完成和失效后隔离的契约。
+
+上传与读回的缓存维护只访问矩形相交的缓存行，保留 Haswell 的 `clflush` / `mfence`
+指令路径。局部写入前先使边缘缓存行失效，避免 CPU 的旧缓存覆盖同一行中由 GPU 写入的
+相邻像素；写入后再发布改变的行。行间填充和分配尾部不作为可见像素复制。
+
+`test_gpu.py` 的 `test_haswell_device_ownership_and_blt_readback` 同时覆盖仅 BCS 与
+BCS/RCS 两种能力、RGBA/BGRA、GPU 写入后的局部更新、行间填充、非法视图与矩形，
+并通过实际统一队列验证驻留资源的损伤上传、无变化复用、损伤历史溢出和缓存淘汰。
+65×17 的源资源仅改 3×2 像素时，上传计数从完整可见内容的 4,420 字节降至 24 字节，
+原生分配数量不变；这证明传输范围，不是硬件延迟或帧率测量。
+
+该改动不更换 Haswell 的显示平面、着色程序或失败恢复策略，也不改变 Skylake 输入路径。
+Haswell 的硅片执行、显示翻页和故障恢复验收仍需真实硬件证据；不能据此宣布三后端目标
+已经全部完成。
+
+## Haswell 显示损伤与双缓冲同步（2026-11-24）
+
+Haswell 的 ABI 3 显示扩展现已提供 `present_damage`。已配置的两个私有扫描输出缓冲各自
+累计尚未复制的损伤并集；复制后台缓冲时包含它落后一帧的修改，只有在 BLT 完成且显示
+实时地址确认翻页成功后，才清除此缓冲的待同步范围。驱动不保存生产者 Surface 的引用。
+
+两个缓冲首次使用时仍完整初始化，保留固件行间填充。源切换、资源淘汰、损伤历史不足、
+空指针或无效损伤均采用全帧复制；仅返回有效损伤的连续版本才缩小 GPU 复制范围。
+`GFXPERF_INTEL_COPY` 按实际矩形统计复制字节，初始化复制仍单独计入。显示平面、翻页
+确认、固件恢复与失效后隔离策略沿用原有契约，没有增加模式设置或 CPU 帧缓冲替代输出。
+
+Haswell 设备回归通过实际统一队列，交替执行同步/排队呈现和 CPU/GPU 局部更新，检查两种
+通道顺序、仅 BCS 与 BCS/RCS 配置、前后缓冲的完整像素与行间填充、源切换、损伤历史
+溢出和资源淘汰。83×37 画面的可见内容为 12,284 字节；初始化完成后的同一区域 3×2
+更新仅复制 24 字节，后续区域按两帧的损伤并集复制，原生分配数量不增加。这是原生命令
+范围与像素一致性的协议证据，不是 Haswell 实机延迟或帧率测量。
+
+故障回归还验证局部复制超时后持续固定 DMA 映射，即使晚到完成也不擅自释放；翻页未确认
+时固定私有扫描输出，恢复失败可重试。Haswell 失效设备仍不具备自动安全重置与最新前台
+画面恢复的硬件验收，本节不改变该限制，也不宣称三个后端的完整目标已经完成。

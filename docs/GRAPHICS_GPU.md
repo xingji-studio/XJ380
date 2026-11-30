@@ -12,6 +12,38 @@ For Intel renderer registration when firmware display takeover is unsupported,
 partial firmware output and the latest 6300U evidence, see
 [Intel rendering and display output](GRAPHICS_INTEL_RENDER_OUTPUT.md).
 
+## Native Paint and desktop output
+
+Normal XAPI Paint transactions batch rectangle fills, RGB/RGBA bitmap copies
+and PNG blending without changing the application ABI. A commit publishes a
+new immutable device image only after its fence completes. A warm Paint uses
+the previous device image for unchanged client pixels; a partial commit clips
+each recorded operation to the requested damage. Scene snapshots hold their
+own references, so later Paint, resize and window close cannot change their
+pixels. Resize keeps the overlapping client pixels and clips the retained
+image without downloading it. Legacy drawing, text and controls can still use
+CPU pixels. Explicit reads and screenshots recover completed pixels on demand.
+A lost device image that cannot be read back does not become a successful
+commit from the stale CPU backing.
+
+A resident desktop scene passes damage to the display owner, including when
+the serial overlay is visible. The display copy must synchronize the chosen
+scanout slot with all damage it has missed. A new source or invalid slot
+requires a complete refresh. Render completion, display-command acceptance
+and physical panel refresh are separate events.
+
+The host Paint and Intel device-model tests cover command order, exact alpha,
+partial publication, resize, memory retirement and device failure.
+`tests/run_paint_gpu_qemu.py` and `tests/run_paint_gpu_vmware.py` compare
+displayed CPU and device frames from ordinary login, drag, resize and drawing.
+They require five resident Paint commits, zero CPU drawing commands on the
+accelerated path, and exact application readback. Use the QEMU runner's
+`--require-overlay-scanout` option to check damage with the serial overlay
+visible. These runs validate the two virtual devices. The i5-6300U physical run
+also verified resident Paint, mixed GPU batches, resize pixel preservation,
+and native 1920×1080 output on Skylake. Haswell still requires a physical run.
+See [the 6300U acceptance record](GRAPHICS_INTEL_RENDER_OUTPUT.md#i5-6300u-实机验收2026-11-30).
+
 ## Current implementation boundary
 
 The core implements ABI 3 persistent device resources and ordered frame submission
@@ -176,11 +208,11 @@ Device loss or timeout during pre-submission resource preparation also enters
 quiesce/recovery. Rejecting a render batch does not establish that an earlier
 upload, attach or resource command has stopped using driver-owned DMA memory.
 
-The current implementation reads back once per written surface/frame. This is a
-correctness checkpoint, with measurable bandwidth cost. Subsequent native
-presentation can use the resident device image; deferring checkpoints across
-frames requires a separate journal/recovery design and is not implicitly enabled
-by residency.
+The checkpointed frame API reads back once per written surface/frame. The
+separate `g2d_submit_device_frame()` path keeps the completed version on the
+device. It requires native execution and explicit readback before CPU access;
+it cannot silently replay a frame whose authoritative input exists only on a
+lost device.
 
 ## Resident presentation extension
 

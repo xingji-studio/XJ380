@@ -27,10 +27,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Ubuntu 22.04 ships compiler-rt builtins in the Clang common package.
           - os: ubuntu-22.04
-            clang_rt: libclang-common-14-dev
+            clang_builtins_package: libclang-common-14-dev
           - os: ubuntu-24.04
-            clang_rt: libclang-rt-dev
+            clang_builtins_package: libclang-rt-18-dev
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
 
@@ -46,7 +47,7 @@ jobs:
           sudo apt-get install -y \
             build-essential \
             clang \
-            ${{ matrix.clang_rt }} \
+            "${{ matrix.clang_builtins_package }}" \
             lld \
             nasm \
             ninja-build \

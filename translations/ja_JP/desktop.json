@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "システムの状態",
   "desktop.ui.time": "時刻",
   "desktop.ui.trash": "ごみ箱",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "XJ380へようこそ\nデスクトップを右クリックしてウィジェットの配置を変更できます。"
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "XJ380へようこそ\nデスクトップを右クリックしてウィジェットの配置を変更できます。",
+  "desktop.ui.launch_failed": "アプリケーションを開けません",
+  "desktop.ui.check_application": "アプリケーションのファイルとアクセス権を確認してください。"
 }

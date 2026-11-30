@@ -79,10 +79,14 @@ static void refresh_fmanager_language()
 
 void fmanager_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
+    UINT64 timestamp_ns = 0;
+    bool timed = xapi_DecodePointerMessage(&type, &high, &low, &timestamp_ns, 0);
     if (type != MSG_PASTE && type != MSG_EDIT && type != MSG_LBUTTON && type != MSG_ROLLER &&
         type != MSG_RBUTTON && type != MSG_CRL && type != MSG_SPCHAR && type != MSG_KEYDOWN &&
-        type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP && type != MSG_MOVE) return;
-    FmEvent event = {type, high, low, type == MSG_LBUTTON ? fm_clock_ns() : 0};
+        type != MSG_RESIZE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP && type != MSG_MOVE &&
+        type != MSG_POINTER_CANCEL) return;
+    if (!timed && type == MSG_LBUTTON) timestamp_ns = fm_clock_ns();
+    FmEvent event = {type, high, low, timestamp_ns};
     while (!events.push(event)) xapi_Sleep(1); // Backpressure preserves clicks and commands.
 }
 
@@ -91,6 +95,11 @@ static void process_event(const FmEvent &event)
     UINT64 Type = event.type, hData = event.high, lData = event.low;
     switch (Type)
     {
+    case MSG_POINTER_CANCEL:
+        fm_scrollbar_release();
+        fm_reset_click();
+        yicixing_lock = false;
+        break;
     case MSG_PASTE: fm_receive_paste(hData); break;
     case MSG_EDIT: {
         XClipInfo request;
@@ -274,7 +283,7 @@ static int fmanager_main_impl(int argc, char *argv[], char *envp[])
     Winfo.sets = XWIN_NORMAL | XWIN_SUPPORT_RESIZEABLE;
     xapi_CreateWindow(&handle, &Winfo);
     xapi_SetIcon(handle, "/system/resources/icon/folder.png");
-    SetMsgPrcor(handle, fmanager_MessagePrcor);
+    SetTimedMsgPrcor(handle, fmanager_MessagePrcor);
     xapi_ClipboardAttach(handle, XCLIP_STANDARD, XCLIP_FORMAT_BIT(XCLIP_FILES));
     memset(file_ti_index, 0, 2048 * sizeof(FILE_TYPEINFO_INDEX));
 

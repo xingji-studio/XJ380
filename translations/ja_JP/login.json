@@ -16,6 +16,7 @@
   "login.ui.secure_randomness_is_unavailable": "安全な乱数源が準備できていません。virtio-rng または CPU の乱数命令を有効にしてください。",
   "login.ui.sign_in": "サインイン",
   "login.ui.sign_in_failed": "サインインできませんでした。",
+  "login.ui.signing_in": "サインイン中",
   "login.ui.the_passwords_do_not_match": "パスワードが一致しません。",
   "login.ui.the_username_or_password_is_invalid": "ユーザー名またはパスワードが無効です。",
   "login.ui.this_user_was_not_found": "このユーザーが見つかりません。",

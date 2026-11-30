@@ -35,8 +35,17 @@
 #include <power.h>
 #include <cpu/lock.h>
 #include <graphics/clipboard.h>
+#include <xpointer.h>
 
 #include "vmmouse.h"
+#include <ps2/receive_trace.h>
+#include <ps2/status_probe.h>
+#include <ps2/boot_query.h>
+#include <graphics/diagnostic_log.h>
+
+// IRQ12 is a single producer; publication carries this report identity.
+static uint64_t ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_input_sequence;
+static uint64_t ps2_current_irq_identity;
 
 mouse_dec ms_dec;
 int       mouse_x = 0;
@@ -848,7 +857,8 @@ static void update_mouse_cursor_shape(SHEET_INFO *sht, uint8_t shape)
     int old_h = (int)mouse_ct_sheet_img->height;
     ms_dec.cursor_shape = shape;
     redraw_mouse_cursor(sht, mouse_ct_sheet_img, shape);
-    refresh_part_sheet_deferred_or_now(sht, old_x, old_y, old_x + old_w, old_y + old_h);
+    if (!sheet_cursor_is_separate())
+        refresh_part_sheet_deferred_or_now(sht, old_x, old_y, old_x + old_w, old_y + old_h);
 }
 
 static void update_hover_resize_cursor()
@@ -864,12 +874,47 @@ static void update_hover_resize_cursor()
     update_mouse_cursor_shape(sht_img, cursor_shape_for_resize_edges(edges));
 }
 
+static void reset_titlebar_click()
+{
+    ms_dec.first_click = ms_dec.double_click = false;
+    ms_dec.click_time = 0;
+    ms_dec.titlebar_click_window = ms_dec.titlebar_press_window = NULL;
+    ms_dec.titlebar_click_lifetime = ms_dec.titlebar_press_lifetime = 0;
+}
+
+static void send_pointer_message(WINDOWLS *window, uint64_t type, int x, int y)
+{
+    uint64_t high = (uint64_t)(int64_t)x;
+    uint64_t low = (uint64_t)(int64_t)y;
+    if (window->timed_pointer_input)
+    {
+        type = xpointer_message_type(type, ms_dec.input_sequence);
+        high = ms_dec.input_time_ns;
+        low = xpointer_message_position(x, y);
+    }
+    do_message(type, high, low, window->WinMPf, window->w_task);
+}
+
+static void cancel_pointer_clicks()
+{
+    reset_titlebar_click();
+    if (!xwmii || !xwmii->start) return;
+    WINDOWLS *window = xwmii->start;
+    do
+    {
+        if (window->timed_pointer_input) send_pointer_message(window, MSG_POINTER_CANCEL, 0, 0);
+        window = window->next;
+    } while (window && window != xwmii->start);
+}
+
 static bool send_desktop_mouse_message(uint64_t type, uint64_t x, uint64_t y)
 {
     WINDOWLSP desktop_window = sht_found_win_by_type(xwmii, sht_img, desktop_ct_sheet, XWIN_DESKTOP);
     if (desktop_window == NULL) return false;
 
-    do_message(type, x, y, desktop_window->WinMPf, desktop_window->w_task);
+    // Commands retain their usual payload; only coordinate input is encoded.
+    if (type == MSG_CRL) do_message(type, x, y, desktop_window->WinMPf, desktop_window->w_task);
+    else send_pointer_message(desktop_window, type, (int)x, (int)y);
     return true;
 }
 
@@ -1128,12 +1173,11 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
 
     if (window->type == XWIN_NORMAL)
     {
-        do_message(type, x - window->w_sheet->bx - 12, y - window->w_sheet->by - 27, window->WinMPf,
-                   window->w_task);
+        send_pointer_message(window, type, x - window->w_sheet->bx - 12, y - window->w_sheet->by - 27);
     }
     else
     {
-        do_message(type, x - window->w_sheet->bx, y - window->w_sheet->by, window->WinMPf, window->w_task);
+        send_pointer_message(window, type, x - window->w_sheet->bx, y - window->w_sheet->by);
     }
     return true;
 }
@@ -1144,6 +1188,17 @@ static void process_left_button_press(int x, int y)
     ms_dec.left_press_window = NULL;
     WINDOWLSP current_window = activated ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
     ms_dec.left_release_window = current_window;
+
+    // A client, border, or different gesture cannot supply the first half of
+    // a caption double-click. Keep the press owner separate from client-up.
+    if (!ms_dec.win_resize_lock && current_window && window_titlebar_hit(current_window, x, y))
+    {
+        ms_dec.titlebar_press_window = current_window;
+        ms_dec.titlebar_press_lifetime = current_window->lifetime_id;
+        ms_dec.titlebar_press_x = x;
+        ms_dec.titlebar_press_y = y;
+    }
+    else reset_titlebar_click();
 
     g_desktop_left_pressed = current_window != NULL && current_window->type == XWIN_DESKTOP;
     g_desktop_left_dragged = false;
@@ -1275,8 +1330,7 @@ static void send_window_left_release(int x, int y)
     if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL) return;
     int origin_x = window->w_sheet->bx + (window->type == XWIN_NORMAL ? 12 : 0);
     int origin_y = window->w_sheet->by + (window->type == XWIN_NORMAL ? 27 : 0);
-    do_message(MSG_LBUTTONUP, (uint64_t)(int64_t)(x - origin_x), (uint64_t)(int64_t)(y - origin_y),
-               window->WinMPf, window->w_task);
+    send_pointer_message(window, MSG_LBUTTONUP, x - origin_x, y - origin_y);
 }
 
 void process_mouse_button()
@@ -1298,11 +1352,19 @@ void process_mouse_button()
     if (dropdown_consumed)
     {
         pending_down = pending_up = 0;
-        ms_dec.first_click = ms_dec.double_click = false;
+        reset_titlebar_click();
     }
     if ((pending_up & 1) && ms_dec.left) send_window_left_release(tbx, tby);
-    if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true)) pending_down &= ~1;
-    if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false)) pending_up &= ~1;
+    if ((pending_down & 1) && graphics_ime_pointer(tbx, tby, true))
+    {
+        pending_down &= ~1;
+        reset_titlebar_click();
+    }
+    if ((pending_up & 1) && graphics_ime_pointer(tbx, tby, false))
+    {
+        pending_up &= ~1;
+        reset_titlebar_click();
+    }
     // Capture the whole dock gesture before activating or messaging any window
     // beneath the overlay. A dismissed popup also consumes its outside click.
     bool dock_press = false;
@@ -1320,6 +1382,7 @@ void process_mouse_button()
     }
     if (dock_press)
     {
+        reset_titlebar_click();
         close_dock_window_menu();
         close_menu(NULL, -1, -1);
         delete_logo_menu();
@@ -1337,6 +1400,7 @@ void process_mouse_button()
     bool left_down_after_up = (pending_down & 0x01) && (pending_up & 0x01) && (ms_dec.btn & 0x01);
     bool right_down_after_up = (pending_down & 0x02) && (pending_up & 0x02) && (ms_dec.btn & 0x02);
     bool center_down_after_up = (pending_down & 0x04) && (pending_up & 0x04) && (ms_dec.btn & 0x04);
+    if (pending_down & 0x06) reset_titlebar_click();
 
     if ((pending_down & 0x01) && !left_down_after_up)
     {
@@ -1353,7 +1417,9 @@ void process_mouse_button()
         }
         bool was_resizing = ms_dec.win_resize_lock;
         bool was_moving = ms_dec.win_move_lock;
-        bool window_drag_suppressed = was_moving && ms_dec.win_move_dragged;
+        // The release itself may be the first report past the drag threshold.
+        bool window_drag_suppressed = was_moving &&
+                                      (ms_dec.win_move_dragged || window_drag_moved_far_enough());
         bool window_release_consumed = window_drag_suppressed;
         if (g_desktop_context_menu_open)
         {
@@ -1363,6 +1429,13 @@ void process_mouse_button()
         }
         if (was_moving)
         {
+            if (window_drag_suppressed)
+            {
+                // A release report can carry motion that never reached the held-button path.
+                ms_dec.pending_win_x = tbx - ms_dec.win_x_offset;
+                ms_dec.pending_win_y = tby - ms_dec.win_y_offset;
+                ms_dec.win_move_pending = true;
+            }
             apply_pending_window_move(true);
         }
         if (was_resizing)
@@ -1370,38 +1443,49 @@ void process_mouse_button()
             process_window_resize_drag();
             apply_pending_window_resize(true);
         }
-        uint64_t click_time = nanoTime();
+        WINDOWLSP current_window = ms_dec.left_release_window;
+        if (current_window != NULL && !window_contains(xwmii, current_window)) current_window = NULL;
+        bool titlebar_click = !window_release_consumed && !was_resizing && current_window &&
+                              current_window == ms_dec.titlebar_press_window &&
+                              current_window->lifetime_id == ms_dec.titlebar_press_lifetime &&
+                              mouse_hit_test(tbx, tby).window == current_window &&
+                              window_titlebar_hit(current_window, tbx, tby) &&
+                              abs_int(tbx - ms_dec.titlebar_press_x) < WINDOW_DRAG_THRESHOLD &&
+                              abs_int(tby - ms_dec.titlebar_press_y) < WINDOW_DRAG_THRESHOLD;
+        uint64_t click_time = ms_dec.input_time_ns;
         uint64_t double_click_ns =
             __atomic_load_n(&g_mouse_double_click_speed_ms, __ATOMIC_RELAXED) * 1000000ULL;
-        if (ms_dec.first_click && click_time >= ms_dec.click_time &&
-            click_time - ms_dec.click_time < double_click_ns)
+        bool titlebar_double_click = false;
+        if (!titlebar_click)
         {
-            ms_dec.first_click  = false;
-            ms_dec.double_click = true;
+            reset_titlebar_click();
+        }
+        else if (ms_dec.first_click && current_window == ms_dec.titlebar_click_window &&
+                 current_window->lifetime_id == ms_dec.titlebar_click_lifetime &&
+                 abs_int(tbx - ms_dec.titlebar_click_x) < WINDOW_DRAG_THRESHOLD &&
+                 abs_int(tby - ms_dec.titlebar_click_y) < WINDOW_DRAG_THRESHOLD &&
+                 click_time >= ms_dec.click_time && click_time - ms_dec.click_time < double_click_ns)
+        {
+            titlebar_double_click = true;
+            reset_titlebar_click();
         }
         else
         {
+            // A mismatched/expired click is the beginning of a new pair.
             ms_dec.first_click = true;
-            ms_dec.click_time  = click_time;
-        }
-        if (g_desktop_left_dragged)
-        {
-            ms_dec.first_click = false;
             ms_dec.double_click = false;
-            g_desktop_left_dragged = false;
+            ms_dec.click_time = click_time;
+            ms_dec.titlebar_click_window = current_window;
+            ms_dec.titlebar_click_lifetime = current_window->lifetime_id;
+            ms_dec.titlebar_click_x = tbx;
+            ms_dec.titlebar_click_y = tby;
         }
-        else if (desktop_left_release)
-        {
-            ms_dec.first_click = false;
-            ms_dec.double_click = false;
-        }
-
-        WINDOWLSP current_window = ms_dec.left_release_window;
-        if (current_window != NULL && !window_contains(xwmii, current_window)) current_window = NULL;
+        ms_dec.titlebar_press_window = NULL;
+        g_desktop_left_dragged = false;
         if (!window_release_consumed && !was_resizing && current_window != NULL &&
             current_window->type != XWIN_DESKTOP && mouse_hit_test(tbx, tby).window == current_window)
         {
-            if (!window_drag_suppressed && ms_dec.double_click && window_titlebar_hit(current_window, tbx, tby))
+            if (titlebar_double_click)
             {
                 ms_dec.sht_now = current_window->w_sheet;
                 toggle_window_maximized(xwmii, sht_img, current_window);
@@ -1422,15 +1506,13 @@ void process_mouse_button()
             {
                 if (current_window->type == XWIN_NORMAL)
                 {
-                    do_message(MSG_LBUTTON, tbx - current_window->w_sheet->bx - 12,
-                               tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                               current_window->w_task);
+                    send_pointer_message(current_window, MSG_LBUTTON, tbx - current_window->w_sheet->bx - 12,
+                                         tby - current_window->w_sheet->by - 27);
                 }
                 else
                 {
-                    do_message(MSG_LBUTTON, tbx - current_window->w_sheet->bx,
-                               tby - current_window->w_sheet->by, current_window->WinMPf,
-                               current_window->w_task);
+                    send_pointer_message(current_window, MSG_LBUTTON, tbx - current_window->w_sheet->bx,
+                                         tby - current_window->w_sheet->by);
                 }
 
                 window_lifetime_lock();
@@ -1570,12 +1652,13 @@ void process_mouse_button()
         int mouse_w = (int)getXsize(sht_img, mouse_ct_sheet_img);
         int mouse_h = (int)getYsize(sht_img, mouse_ct_sheet_img);
         move_mouse(sht_img, mouse_ct_sheet_img, tbx, tby);
-        refresh_two_rects_deferred_or_now(sht_img, prev_tbx, prev_tby, prev_tbx + mouse_w, prev_tby + mouse_h,
+        if (!sheet_cursor_is_separate())
+            refresh_two_rects_deferred_or_now(sht_img, prev_tbx, prev_tby, prev_tbx + mouse_w, prev_tby + mouse_h,
                                           getBX(sht_img, mouse_ct_sheet_img), getBY(sht_img, mouse_ct_sheet_img),
                                           getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                           getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
         update_hover_resize_cursor();
-        __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
+        if (!sheet_cursor_is_separate()) __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
     }
 
     if (mouse_moved) send_desktop_pointer_move(tbx, tby);
@@ -1602,15 +1685,13 @@ void process_mouse_button()
         {
             if (current_window->type == XWIN_NORMAL)
             {
-                do_message(MSG_MOVE, tbx - current_window->w_sheet->bx - 12,
-                           tby - current_window->w_sheet->by - 27, current_window->WinMPf,
-                           current_window->w_task);
+                send_pointer_message(current_window, MSG_MOVE, tbx - current_window->w_sheet->bx - 12,
+                                     tby - current_window->w_sheet->by - 27);
             }
             else
             {
-                do_message(MSG_MOVE, tbx - current_window->w_sheet->bx,
-                           tby - current_window->w_sheet->by, current_window->WinMPf,
-                           current_window->w_task);
+                send_pointer_message(current_window, MSG_MOVE, tbx - current_window->w_sheet->bx,
+                                     tby - current_window->w_sheet->by);
             }
         }
     }
@@ -1638,14 +1719,26 @@ void process_mouse_button()
 
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
 {
+    ps2_status_read_begin();
+    auto received = ps2_receive_begin(12, 0, 0, ms_dec.phase, g_vmware_mouse.active());
     send_eoi();
+    const uint8_t status = inb(PS2_CMD_PORT); // Observation only: preserve legacy read/EOI policy.
     uint8_t data = inb(PS2_DATA_PORT);
+    ps2_status_read_end(12, received.cpu, received.sequence, received.begin_ns);
+    received.status = status;
+    received.byte = (status & 0x21U) == 0x21U ? data : 0;
+    ps2_current_irq_sequence = received.sequence;
+    ps2_current_irq_ns = received.begin_ns;
+    ps2_current_irq_identity = received.policy_epoch * 2 + received.policy;
+    ps2_current_input_sequence = 0;
     if (g_vmware_mouse.active())
     {
         g_vmware_mouse.handle_byte(data, publish_vmware_mouse, NULL);
+        ps2_receive_end(received, ms_dec.phase, false, 0);
         return;
     }
     bool packet_complete = mousedecode(data);
+    ps2_receive_end(received, ms_dec.phase, packet_complete, ps2_current_input_sequence);
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380MouseInterruptInfo event = {};
     event.regs = regs_ptr;
@@ -1676,7 +1769,11 @@ void process_mouse_info()
     ms_dec.need_flush = false;
     bool consumed_left_click = false;
 
-    if (graphics_permissions_mouse()) return;
+    if (graphics_permissions_mouse())
+    {
+        reset_titlebar_click();
+        return;
+    }
     process_mouse_button();
 
     if (ms_dec.left_release_pending)
@@ -1702,7 +1799,7 @@ void process_mouse_info()
         }
         else if (have_full_screen_app && current_window != NULL && !full_screen_click_already_sent)
         {
-            do_message(MSG_LBUTTON, click_x, click_y, current_window->WinMPf, current_window->w_task);
+            send_pointer_message(current_window, MSG_LBUTTON, click_x, click_y);
             handled = true;
         }
         else if (full_screen_click_already_sent)
@@ -1897,8 +1994,8 @@ bool mousedecode(uint8_t data)
         }
         else
         {
-            graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0, 0,
-                                         (uint64_t)ms_dec.sht_now);
+            ps2_current_input_sequence = graphics_input_publish_ps2_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0,
+                                         (uint64_t)ms_dec.sht_now, ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_irq_identity);
             return true;
         }
     }
@@ -1909,8 +2006,8 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
-        graphics_input_publish_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -wheel_delta, 0,
-                                     (uint64_t)ms_dec.sht_now);
+        ps2_current_input_sequence = graphics_input_publish_ps2_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -wheel_delta,
+                                     (uint64_t)ms_dec.sht_now, ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_irq_identity);
         return true;
     }
     return false;
@@ -1959,11 +2056,12 @@ void set_mouse_position(int x, int y)
     int mouse_w = (int)getXsize(sht_img, mouse_ct_sheet_img);
     int mouse_h = (int)getYsize(sht_img, mouse_ct_sheet_img);
     move_mouse(sht_img, mouse_ct_sheet_img, mouse_x, mouse_y);
-    refresh_two_rects_deferred_or_now(sht_img, old_x, old_y, old_x + mouse_w, old_y + mouse_h,
+    if (!sheet_cursor_is_separate())
+        refresh_two_rects_deferred_or_now(sht_img, old_x, old_y, old_x + mouse_w, old_y + mouse_h,
                                       getBX(sht_img, mouse_ct_sheet_img), getBY(sht_img, mouse_ct_sheet_img),
                                       getBX(sht_img, mouse_ct_sheet_img) + mouse_w,
                                       getBY(sht_img, mouse_ct_sheet_img) + mouse_h);
-    __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
+    if (!sheet_cursor_is_separate()) __atomic_store_n(&g_cursor_frame_pending, true, __ATOMIC_RELEASE);
 }
 
 void center_mouse_cursor()
@@ -1987,6 +2085,8 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 // reports, so a later position or button edge cannot overwrite an earlier click.
 void mouse_apply_input(const GraphicsRawInput &event)
 {
+    ms_dec.input_time_ns = event.timestamp_ns;
+    ms_dec.input_sequence = event.sequence;
     if (event.kind == GraphicsRawInputKind::Resync)
     {
         g_ps2_mouse_buttons = event.source_buttons[0];
@@ -1996,6 +2096,7 @@ void mouse_apply_input(const GraphicsRawInput &event)
         ms_dec.pending_btn_down = ms_dec.pending_btn_up = 0;
         ms_dec.left = ms_dec.right = ms_dec.center = false;
         ms_dec.left_release_pending = false;
+        cancel_pointer_clicks();
         ms_dec.left_press_window = ms_dec.left_release_window = NULL;
         ms_dec.right_press_window = ms_dec.middle_press_window = NULL;
         g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_middle_pressed = false;
@@ -2115,130 +2216,43 @@ static MouseType get_mouse_type()
     return type0 == 0x3 ? OnlyScroll : (type0 == 0x4 ? FiveButton : Standard);
 }
 
-// 修正后的 mouse_init()
+extern "C" bool keyboard_preserve_boot_byte(uint8_t value);
+
 void mouse_init()
 {
+    // Module startup precedes IRQ/scheduler enablement. Every command reply is
+    // consumed by this one bounded owner; runtime status probes are read-only.
+    const ps2::BootIo io{
+        nullptr,
+        [](void *, uint16_t port) -> uint8_t { return inb(port); },
+        [](void *, uint16_t port, uint8_t byte) { outb(port, byte); },
+        [](void *) -> uint64_t { return nanoTime(); },
+        [](void *) { __asm__ volatile("pause" : : : "memory"); },
+        [](void *, uint8_t byte) { return keyboard_preserve_boot_byte(byte); }};
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags) : : "memory");
+    const bool boot_safe = !(flags & (1ULL << 9)) && !scheduler_is_enabled();
+    ps2::BootIdentity identity{};
+    if (boot_safe) identity = ps2::BootQuery(io).run();
+    else identity.error = 4; // Reject accidental runtime command ownership.
 
-    // 2. 启用辅助PS/2端口（鼠标）
-    wait_KB_write();
-    outb(PORT_KB_CMD, 0xA8);
-
-    // 3. 清空输出缓冲区
-    inb(PORT_KB_DATA);
-
-    // 4. 设置控制器命令字节
-    wait_KB_write();
-    outb(PORT_KB_CMD, 0x60); // 写命令字节命令
-    wait_KB_write();
-
-    // 启用IRQ1（键盘）和IRQ12（鼠标），保留其他位
-    uint8_t cmd_byte = 0x47; // 0110 0111
-    // 位7: 保留
-    // 位6: 翻译键盘扫描码
-    // 位5: 禁用鼠标
-    // 位4: 禁用键盘
-    // 位3: 保留
-    // 位2: 系统标志
-    // 位1: 启用鼠标IRQ
-    // 位0: 启用键盘IRQ
-    outb(PORT_KB_DATA, cmd_byte);
-
-
-    // 5. 重置鼠标
-    mouse_write(0xFF); // 重置命令
-
-    // 读取ACK和自检结果
-    uint8_t ack = mouse_read();
-    if (ack != 0xFA)
-    {
-        printk("Mouse reset ACK failed: 0x%x\n", ack);
-        return;
-    }
-
-    uint8_t self_test = mouse_read();
-    if (self_test != 0xAA)
-    {
-        printk("Mouse self-test failed: 0x%x\n", self_test);
-        return;
-    }
-
-    uint8_t mouse_id = mouse_read();
-    if (mouse_id != 0x00) { printk("Mouse ID: 0x%x\n", mouse_id); }
-
-    // 6. 设置默认参数
-    mouse_write(0xF6); // 设置默认参数
-    ack = mouse_read();
-    if (ack != 0xFA)
-    {
-        printk("Set defaults ACK failed: 0x%x\n", ack);
-        return;
-    }
-
-    // 7. 设置采样率（重要！实体机需要）
-    mouse_write(0xF3); // 设置采样率
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    mouse_write(200); // 200 samples/s keeps cursor motion smoother.
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    // 8. 设置分辨率
-    mouse_write(0xE8); // 设置分辨率
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    mouse_write(0x03); // 8 counts/mm（中等分辨率）
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    // 9. 设置缩放（1:1）
-    mouse_write(0xE6); // 设置缩放1:1
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    // 10. 启用数据报告
-    mouse_write(0xF4);
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    // 11. 识别鼠标类型（支持滚轮检测）
-    mouse_write(0xF2); // 获取设备ID
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    uint8_t device_id = mouse_read();
-    if (device_id == 0x00)
-    {
-        type = Standard;
-        printk("Standard PS/2 mouse detected\n");
-    }
-    else if (device_id == 0x03)
-    {
-        type = OnlyScroll;
-        printk("Scroll wheel mouse detected\n");
-    }
-    else if (device_id == 0x04)
-    {
-        type = FiveButton;
-        printk("5-button mouse detected\n");
-    }
-    else
-    {
-        type = Standard;
-        printk("Unknown mouse ID 0x%x, assuming standard\n", device_id);
-    }
-
-    // 12. 重新启用数据报告（某些鼠标需要）
-    mouse_write(0xF4);
-    ack = mouse_read();
-    if (ack != 0xFA) return;
-
-    // 13. 清空可能的数据包
-    while (inb(PORT_KB_STATUS) & 0x01)
-    {
-        inb(PORT_KB_DATA);
-    }
+    graphics_diagnostics_printf(
+        "PS2_ID schema=1 error=%u query_error=%u enabled=%u recovered=%u id=%u synaptics=%u "
+        "before_valid=%u before=%u,%u,%u identify_valid=%u identify=%u,%u,%u "
+        "modes_valid=%u modes=%u,%u,%u capabilities_valid=%u capabilities=%u,%u,%u "
+        "configured_valid=%u configured=%u,%u,%u retries=%u keys=%u keys_lost=%u discarded_aux=%u step=%u boot_safe=%u\n",
+        identity.error, identity.query_error, identity.enabled, identity.recovered, identity.id, identity.synaptics,
+        identity.before_valid, identity.before[0], identity.before[1], identity.before[2],
+        identity.identify_valid, identity.identify[0], identity.identify[1], identity.identify[2],
+        identity.modes_valid, identity.modes[0], identity.modes[1], identity.modes[2],
+        identity.capabilities_valid, identity.capabilities[0], identity.capabilities[1], identity.capabilities[2],
+        identity.configured_valid, identity.configured[0], identity.configured[1], identity.configured[2],
+        identity.retries, identity.keys, identity.keys_lost, identity.discarded_aux, identity.step, boot_safe);
+    write_serial_fmt("ps2 boot: enabled=%u error=%u query_error=%u id=%u synaptics=%u recovered=%u\n",
+                     identity.enabled, identity.error, identity.query_error, identity.id,
+                     identity.synaptics, identity.recovered);
+    if (!identity.enabled || identity.error) return;
+    type = identity.id == 3 ? OnlyScroll : identity.id == 4 ? FiveButton : Standard;
 
     // 14. 初始化状态变量
     mouse_x              = (get_hor() - 16) / 2;
@@ -2317,6 +2331,5 @@ void draw_mouse(SHEET_INFO *sht, SHEET *csheet)
 
 void move_mouse(SHEET_INFO *sht, SHEET *csheet, int px, int py)
 {
-    setBX(sht, csheet, px);
-    setBY(sht, csheet, py);
+    if (sht) sheet_move_cursor(csheet, px, py);
 }

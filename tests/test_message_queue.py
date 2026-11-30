@@ -54,10 +54,14 @@ class MessageQueueTests(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+constexpr uint64_t XAPI_MSG_TIMED_POINTER = 1;
 using MsgPrcor = void (*)();
 struct Task { int message_pipe_read_fd, message_pipe_write_fd; char *str_cwd; void *parent_group; };
 using tcb_t = Task *;
-struct WINDOWLS { uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next; };
+struct WINDOWLS {
+    uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next;
+    bool timed_pointer_input = false;
+};
 struct Manager { WINDOWLS *start; } manager, *xwmii = &manager;
 static int process, message_registration_lock, window_depth, registrations, starts, closes;
 static Task caller{-1, -1, (char *)"/apps", &process};
@@ -94,14 +98,17 @@ static size_t create_message_thread(void *, const char *, void *group, char *cwd
 int main()
 {
     xwmii->start = new WINDOWLS{42, &caller, nullptr, nullptr};
-    assert(!do_xapi_SetMsgProc(17, 123) && !starts);
+    assert(!do_xapi_SetMsgProc(17, 123, 0) && !starts);
+    assert(!do_xapi_SetMsgProc(42, 123, 2) && !starts);
     fail = true;
-    assert(!do_xapi_SetMsgProc(42, 123) && closes == 2 && !registrations);
+    assert(!do_xapi_SetMsgProc(42, 123, 0) && closes == 2 && !registrations);
     assert(caller.message_pipe_read_fd == -1 && caller.message_pipe_write_fd == -1);
     fail = false; close_during_start = true;
-    assert(do_xapi_SetMsgProc(42, 123) && starts == 2 && !xwmii->start);
+    assert(do_xapi_SetMsgProc(42, 123, 0) && starts == 2 && !xwmii->start);
     xwmii->start = new WINDOWLS{43, &caller, nullptr, nullptr};
-    assert(do_xapi_SetMsgProc(43, 456) && starts == 2 && !registrations && !window_depth);
+    assert(do_xapi_SetMsgProc(43, 456, XAPI_MSG_TIMED_POINTER) && starts == 2 && !registrations && !window_depth);
+    assert(xwmii->start->timed_pointer_input);
+    assert(do_xapi_SetMsgProc(43, 456, 0) && !xwmii->start->timed_pointer_input && starts == 2);
     delete xwmii->start;
 }
 '''

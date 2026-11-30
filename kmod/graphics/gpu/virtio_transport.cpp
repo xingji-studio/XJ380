@@ -83,11 +83,36 @@ G2DStatus VirtioTransport::initialize(const GpuPciDevice &pci, uint64_t required
     pci_             = pci;
     G2DStatus status = discover();
     if (status != G2D_OK) return status;
+    for (unsigned index = 0; index < 6; ++index)
+        bar_registers_[index] = gpu_pci_read32(&pci_, 0x10 + index * 4);
+    bound_ = true;
     // Only command bits are written; upper status bits are W1C. This polling transport masks INTx
     // and leaves MSI-X vectors unassigned. No IRQ path allocates, renders, or waits.
     gpu_pci_write32(&pci_, 4, (gpu_pci_read32(&pci_, 4) & 0xffff) | 0x406);
     status = stop();
     if (status != G2D_OK) return status;
+    return activate(required, optional);
+}
+
+G2DStatus VirtioTransport::restart(uint64_t required, uint64_t optional)
+{
+    if (!bound_ || !common_) return G2D_INVALID;
+    if (live_) return G2D_BUSY;
+    if (!reset_acknowledged_) return G2D_DEVICE_LOST;
+    // Do not renegotiate through stale MMIO after removal/reassignment. Hotplug
+    // and BAR relocation require a separate owner, rather than an implicit rebind.
+    if (gpu_pci_read32(&pci_, 0) != (uint32_t(pci_.device) << 16 | pci_.vendor)) return G2D_DEVICE_LOST;
+    for (unsigned index = 0; index < 6; ++index)
+        if (gpu_pci_read32(&pci_, 0x10 + index * 4) != bar_registers_[index]) return G2D_DEVICE_LOST;
+    if (read(common_, 20, 1)) return G2D_BUSY;
+    return activate(required, optional);
+}
+
+G2DStatus VirtioTransport::activate(uint64_t required, uint64_t optional)
+{
+    reset_acknowledged_ = false;
+    features_           = 0;
+    G2DStatus status    = G2D_OK;
     write(common_, 20, 1, 3); // ACKNOWLEDGE | DRIVER
     write(common_, 0, 4, 0);
     uint64_t offered = read(common_, 4, 4);
@@ -165,12 +190,26 @@ G2DStatus VirtioTransport::collect(uint16_t queue, uint64_t token, void *respons
 }
 
 G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *response, uint32_t capacity,
-                                    uint32_t *received, uint64_t timeout_ns)
+                                    uint32_t *received, uint64_t timeout_ns, bool poll_short_reply)
 {
     uint64_t  token;
     G2DStatus status = submit(0, request, bytes, capacity, &token);
     if (status != G2D_OK) return status;
     uint64_t started = gpu_now_ns();
+    if (poll_short_reply)
+    {
+        // SET_SCANOUT usually returns before a timed sleep would resume. Check
+        // only the coherent used ring in this short window, without PCI MMIO
+        // on each iteration. Keep the CPU preemptible and bound both elapsed
+        // time and probe count before returning to ordinary timed polling.
+        constexpr uint64_t kQuickReplyNs = 750000;
+        const uint64_t budget = timeout_ns < kQuickReplyNs ? timeout_ns : kQuickReplyNs;
+        for (unsigned attempt = 0; attempt < 4096 && budget; ++attempt)
+        {
+            if (queues_[0].completion_visible() || gpu_now_ns() - started >= budget) break;
+            for (unsigned pause = 0; pause < 8; ++pause) __asm__ volatile("pause");
+        }
+    }
     for (;;)
     {
         status = collect(0, token, response, capacity, received);
@@ -180,10 +219,56 @@ G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *r
     }
 }
 
+G2DStatus VirtioTransport::exchange_batch(const void *requests, uint32_t request_bytes, void *responses,
+                                          uint32_t response_bytes, uint32_t count)
+{
+    constexpr uint32_t max_slots = SplitQueue::kMaxSize / 2;
+    if (!requests || !responses || !count || count > max_slots) return G2D_INVALID;
+    auto &control = queues_[0];
+    const uint32_t slots = control.size() / 2;
+    if (!slots) return G2D_DEVICE_LOST;
+    const auto *request = static_cast<const uint8_t *>(requests);
+    auto *response = static_cast<uint8_t *>(responses);
+    const uint64_t started = gpu_now_ns();
+    for (uint32_t first = 0; first < count;)
+    {
+        if (!live_ || (read(common_, 20, 1) & 0xc0)) return G2D_DEVICE_LOST;
+        const uint32_t remaining = count - first;
+        const uint32_t group = remaining < slots ? remaining : slots;
+        uint64_t tokens[max_slots];
+        for (uint32_t i = 0; i < group; ++i)
+        {
+            const G2DStatus status = control.submit(request, request_bytes, response_bytes, &tokens[i]);
+            // The peer can observe a published prefix even before notification.
+            // Leave that DMA owned until the caller acknowledges a reset.
+            if (status != G2D_OK) return first || i ? G2D_DEVICE_LOST : status;
+            request += request_bytes;
+        }
+        write(notify_, notify_offset_[0], 2, 0);
+        for (uint32_t i = 0; i < group; ++i)
+        {
+            uint32_t received = 0;
+            G2DStatus status;
+            for (;;)
+            {
+                status = collect(0, tokens[i], response, response_bytes, &received);
+                if (status != G2D_PENDING) break;
+                if (gpu_now_ns() - started >= G2D_DEVICE_TIMEOUT_NS) return G2D_TIMED_OUT;
+                gpu_sleep_ns(100000ULL);
+            }
+            if (status != G2D_OK || received != response_bytes) return G2D_DEVICE_LOST;
+            response += response_bytes;
+        }
+        first += group;
+    }
+    return G2D_OK;
+}
+
 G2DStatus VirtioTransport::stop()
 {
     if (!common_) return G2D_INVALID;
-    live_ = false;
+    live_               = false;
+    reset_acknowledged_ = false;
     write(common_, 20, 1, 0);
     uint64_t start = gpu_now_ns();
     while (read(common_, 20, 1))
@@ -194,6 +279,7 @@ G2DStatus VirtioTransport::stop()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (auto &queue : queues_)
         queue.release_after_reset();
+    reset_acknowledged_ = true;
     return G2D_OK;
 }
 

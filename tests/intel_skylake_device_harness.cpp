@@ -2,17 +2,24 @@
 // This exercises the real Gen9 owner and command stream, not Intel silicon.
 #include "../kmod/graphics/gpu/intel_pixel_programs.h"
 #include "../kmod/graphics/gpu/intel_skylake_backend.h"
+#include "intel_resident_frame_cases.h"
+#include "intel_resident_recovery_cases.h"
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <graphics/managed_compositor.h>
+#include <graphics/command_order.h>
 #include <map>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+G2DStatus g2d_service_step(bool *progress);
+uint64_t graphics_perf_test_intel_sync_bytes();
 
 namespace {
 constexpr uint32_t kTail = 0x22030, kHead = 0x22034, kStart = 0x22038, kControl = 0x2203c;
@@ -30,6 +37,15 @@ bool          locked{};
 
 struct Device
 {
+    // Optional independent completion clock for the polling regression. The
+    // production parser still consumes actual BCS/RCS wire commands/pixels.
+    uint64_t                             autonomous_latency{}, bcs_ready{}, render_ready{};
+    uint64_t                             posting_work{}, group_posts{};
+    uint64_t                             mmio_reads{}, module_clock_reads{};
+    bool                                 freeze_module_clock{}, regress_module_clock{};
+    uint64_t                             frozen_module_clock{};
+    bool                                 fail_mixed_preparation{};
+    bool                                 cursor_stalled{};
     std::array<uint32_t, 64>             pci{};
     std::vector<uint32_t>                mmio;
     std::map<uint32_t, uint32_t>         registers;
@@ -40,19 +56,20 @@ struct Device
     std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x18000000}, last_fence{};
     uint32_t                             flushes{}, fills{}, copies{}, barriers{}, fences{};
-    uint32_t                             render_draws{}, render_copies{}, render_fences{}, render_submissions{};
-    uint32_t                             allocations{}, releases{}, resets{}, elsp_count{}, elsp[4]{};
-    uint64_t                             render_context{};
-    bool                                 boot_ready{true}, refuse_tail{}, consume{true};
-    bool                                 render_active{}, corrupt_render_pixels{}, lose_render_mode{};
-    bool                                 skip_render_stores{};
-    uint32_t                             corrupt_render_from{};
-    bool                                 refuse_render_stop{}, fail_bcs_recheck{};
-    uint32_t                             fail_allocation{};
-    bool                                 refuse_flip{};
-    uint32_t                             flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
-    uint32_t                             live_reserved{};
-    uint32_t                             complete_after_head_reads{}, sleep_calls{};
+    uint64_t                             render_pixels{};
+    uint32_t render_draws{}, render_copies{}, render_fences{}, render_submissions{}, render_setups{};
+    uint32_t allocations{}, releases{}, resets{}, elsp_count{}, elsp[4]{};
+    uint64_t render_context{};
+    bool     boot_ready{true}, refuse_tail{}, consume{true};
+    bool     render_active{}, corrupt_render_pixels{}, lose_render_mode{};
+    bool     skip_render_stores{};
+    uint32_t corrupt_render_from{};
+    bool     refuse_render_stop{}, fail_bcs_recheck{};
+    uint32_t fail_allocation{};
+    bool     refuse_flip{};
+    uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
+    uint32_t live_reserved{};
+    uint32_t complete_after_head_reads{}, sleep_calls{};
 
     Device() : mmio(2U * 1024 * 1024 / 4), table(2 * 1024 * 1024 / 8)
     {
@@ -114,9 +131,15 @@ struct Device
     static uint32_t read(void *context, uint32_t offset)
     {
         auto &device = *static_cast<Device *>(context);
+        ++device.mmio_reads;
+        if (device.autonomous_latency)
+        {
+            device.clock += 1000; // One model microsecond of MMIO observation work.
+            device.complete_ready();
+        }
         if (offset == kFlush) return 0;
-        if (offset == kHead && device.complete_after_head_reads &&
-            device.registers[kHead] != device.registers[kTail] && !--device.complete_after_head_reads)
+        if (offset == kHead && device.complete_after_head_reads && device.registers[kHead] != device.registers[kTail] &&
+            !--device.complete_after_head_reads)
             device.drain();
         if (offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
             assert(device.registers[kAck] & 1);
@@ -217,7 +240,13 @@ struct Device
             assert((device.registers[kMode] & (1U << 8)) && (device.pci[1] & 4) && device.memory.size() >= 2);
         if (offset == kTail && (device.registers[kControl] & 1) && device.refuse_tail) return;
         device.registers[offset] = value;
-        if (offset == kTail && (device.registers[kControl] & 1)) device.registers[kMode] &= ~(1U << 9);
+        if (offset == kTail && (device.registers[kControl] & 1))
+        {
+            device.clock += device.posting_work;
+            ++device.group_posts;
+            device.registers[kMode] &= ~(1U << 9);
+            device.bcs_ready         = device.clock + device.autonomous_latency;
+        }
     }
 
     static uint64_t now(void *context)
@@ -227,13 +256,31 @@ struct Device
 
     static void sleep(void *context, uint64_t ns)
     {
-        auto &device  = *static_cast<Device *>(context);
+        auto &device = *static_cast<Device *>(context);
         ++device.sleep_calls;
-        device.clock += ns;
+        const auto old_clock  = device.clock;
+        device.clock         += ns;
+        if (!device.cursor_stalled && old_clock / 16666666 != device.clock / 16666666)
+        {
+            ++device.registers[0x70040];
+            device.registers[0x700ac] = device.registers[0x70084];
+        }
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
             device.registers[0x701ac] = device.flip_target;
-        if (device.consume && device.render_active) device.drain_render();
-        if (device.consume && (device.registers[kControl] & 1)) device.drain();
+        if (device.autonomous_latency)
+            device.complete_ready();
+        else
+        {
+            if (device.consume && device.render_active) device.drain_render();
+            if (device.consume && (device.registers[kControl] & 1)) device.drain();
+        }
+    }
+
+    void complete_ready()
+    {
+        if (!consume) return;
+        if (render_active && clock >= render_ready) drain_render();
+        if ((registers[kControl] & 1) && registers[kHead] != registers[kTail] && clock >= bcs_ready) drain();
     }
 
     gpu::IntelRegisterIo io()
@@ -259,7 +306,7 @@ struct Device
     std::vector<uint8_t> visible_scanout()
     {
         std::vector<uint8_t> result(firmware.size());
-        const uint64_t      address = registers[0x701ac];
+        const uint64_t       address = registers[0x701ac];
         for (uint64_t offset = 0; offset < result.size();)
         {
             uint32_t bytes = uint32_t(4096 - (address + offset) % 4096);
@@ -302,15 +349,20 @@ struct Device
         if (mode == 4) return src;
         if (mode == 5) return a > threshold ? src : dst;
         if (mode == 6) return src & 0xffffff;
+        if (mode == 10) return src | 0xff000000U;
         if (mode == 2) a = (a * a + 127) / 255;
-        if (mode != 3 && !a) return dst;
-        if (mode != 3 && a == 255) return src;
-        const uint32_t out_alpha = mode == 1 || mode == 3 ? da : a + (da * (255 - a) + 127) / 255;
+        const bool resolve = mode == 9;
+        if (resolve && da != 1 && da != 254) return dst;
+        if (mode != 3 && !resolve && !a) return dst;
+        if (mode != 3 && !resolve && a == 255) return src;
+        const bool sheet = mode == 1 || mode == 3 || mode == 8 || resolve;
+        const uint32_t out_alpha = resolve ? da ^ 1U : mode == 8 ? (da >= 128 ? 254U : 1U)
+                                 : sheet ? da : a + (da * (255 - a) + 127) / 255;
         uint32_t       value     = out_alpha << 24;
         for (uint32_t shift : {0U, 8U, 16U})
         {
             const uint32_t sc = (src >> shift) & 255, dc = (dst >> shift) & 255;
-            const uint32_t channel  = mode == 1 || mode == 3 ? (sc * a + dc * (255 - a)) >> 8
+            const uint32_t channel  = sheet ? (sc * a + dc * (255 - a)) >> 8
                                                              : (sc * a + dc * da * (255 - a) / 255 + out_alpha / 2) /
                                                                   (out_alpha ? out_alpha : 1);
             value                  |= (channel & 255) << shift;
@@ -331,9 +383,12 @@ struct Device
             {gpu::kIntelPixel_skylake_copy,           sizeof(gpu::kIntelPixel_skylake_copy)          },
             {gpu::kIntelPixel_skylake_alpha_test,     sizeof(gpu::kIntelPixel_skylake_alpha_test)    },
             {gpu::kIntelPixel_skylake_rgb_zero_alpha, sizeof(gpu::kIntelPixel_skylake_rgb_zero_alpha)},
-            {gpu::kIntelPixel_skylake_fill,           sizeof(gpu::kIntelPixel_skylake_fill)          }
+            {gpu::kIntelPixel_skylake_fill,           sizeof(gpu::kIntelPixel_skylake_fill)          },
+            {gpu::kIntelPixel_skylake_sheet_mask,     sizeof(gpu::kIntelPixel_skylake_sheet_mask)    },
+            {gpu::kIntelPixel_skylake_peek_resolve,   sizeof(gpu::kIntelPixel_skylake_peek_resolve)  },
+            {gpu::kIntelPixel_skylake_copy_opaque,    sizeof(gpu::kIntelPixel_skylake_copy_opaque)   }
         };
-        for (uint32_t mode = 0; mode < 8; ++mode)
+        for (uint32_t mode = 0; mode < sizeof(programs) / sizeof(programs[0]); ++mode)
         {
             bool match = true;
             for (uint32_t word = 0; word < programs[mode].second / 4; ++word)
@@ -350,15 +405,17 @@ struct Device
 
     void dispatch_render(uint64_t heap, uint64_t curbe, uint64_t descriptor, uint32_t groups, uint32_t rows)
     {
-        assert(get32(descriptor + 8) == (1U << 18) && get32(descriptor + 16) == (0x80 | 3));
+        const uint32_t binding = get32(descriptor + 16);
+        assert(get32(descriptor + 8) == (1U << 18) && (binding & 0xffff007fU) == 3);
         assert(get32(descriptor + 20) == (1U << 16) && get32(descriptor + 24) == 1);
         const uint32_t          mode = program_mode(heap + get32(descriptor));
         std::array<uint32_t, 8> params{};
         for (uint32_t i = 0; i < 8; ++i)
             params[i] = get32(curbe + i * 4);
         assert(params[4] && groups == (params[4] + 7) / 8 && rows == params[5]);
-        const auto raw_surface = [&](uint32_t binding) {
-            const uint64_t state = heap + get32(heap + 0x80 + binding * 4);
+        render_pixels          += uint64_t(params[4]) * rows;
+        const auto raw_surface  = [&](uint32_t binding) {
+            const uint64_t state = heap + get32(heap + (get32(descriptor + 16) & 0xffe0U) + binding * 4);
             assert(get32(state) == ((4U << 29) | (0x1ffU << 18)));
             assert(get32(state + 4) == (2U << 24) && get32(state + 36) == 0);
             return uint64_t(get32(state + 32));
@@ -372,8 +429,8 @@ struct Device
                 const uint64_t source = src + params[1] + uint64_t(y) * params[0] + x * 4;
                 const uint64_t target = dst + params[3] + uint64_t(y) * params[2] + x * 4;
                 if (!skip_render_stores)
-                    put32(target, pixel(mode, mode == 7 ? 0 : get32(source), mode == 7 ? 0 : get32(target),
-                                        params[6], params[7]));
+                    put32(target, pixel(mode, mode == 7 ? 0 : get32(source), mode == 7 ? 0 : get32(target), params[6],
+                                        params[7]));
             }
         ++render_draws;
         if (corrupt_render_pixels || (corrupt_render_from && render_submissions >= corrupt_render_from))
@@ -392,6 +449,8 @@ struct Device
 
     void restore_render()
     {
+        clock += posting_work;
+        ++group_posts;
         assert(elsp[0] == 0 && elsp[1] == 0 && elsp[2] == 1 && (elsp[3] & 4095) == 0x0d);
         assert(!render_active && !(registers[0x2234] & 0xc01c) && registers[0x229c] == 0x8000);
         render_context       = elsp[3] & ~4095U;
@@ -404,6 +463,7 @@ struct Device
         assert(get32(state + 0x108) == 0x20c8 && get32(state + 0x10c) == 0x80048088);
         get32(render_context + 20 * 4096 - 4); // Entire documented context image remains pinned.
         render_active     = true;
+        render_ready      = clock + autonomous_latency;
         registers[0x2234] = 0x4010;
         render_event(1, 0);
         ++render_submissions;
@@ -448,7 +508,10 @@ struct Device
                 heap = word(4) & ~4095U;
                 for (uint32_t base : {1, 4, 6, 8, 10, 16})
                     assert(word(base) == (heap | 0x21) && !word(base + 1));
-                assert(word(12) == 0x1001 && word(15) == 0x1001);
+                assert((word(12) & 0xfffU) == 1 && word(12) >= 0x1001 && word(12) <= 0x10001);
+                for (unsigned i = 13; i < 16; ++i)
+                    assert(word(i) == word(12));
+                ++render_setups;
             }
             else if (header == 0x780e0000)
                 assert(word(1) == 0);
@@ -603,6 +666,11 @@ extern "C" G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
 {
     *buffer = {};
     if (++active->allocations == active->fail_allocation) return G2D_NO_MEMORY;
+    if (active->fail_mixed_preparation && active->render_submissions >= 85)
+    {
+        active->fail_mixed_preparation = false;
+        return G2D_NO_MEMORY;
+    }
     bytes      = (bytes + 4095) & ~4095ULL;
     void *data = std::aligned_alloc(4096, bytes);
     assert(data);
@@ -628,6 +696,9 @@ extern "C" uint32_t gpu_boot_display_ready()
 }
 extern "C" uint64_t gpu_now_ns()
 {
+    ++active->module_clock_reads;
+    if (active->freeze_module_clock) return active->frozen_module_clock;
+    if (active->regress_module_clock) return active->frozen_module_clock - active->module_clock_reads;
     return active->clock;
 }
 extern "C" void gpu_sleep_ns(uint64_t ns)
@@ -759,10 +830,10 @@ void backend_frame_and_native_presentation()
 
 void partial_transfer_and_scanout_history()
 {
-    Device d;
-    const auto aperture = d.firmware_display(83, 37, 384);
-    gpu::SkylakeGpu gpu;
-    auto io = d.io();
+    Device               d;
+    const auto           aperture = d.firmware_display(83, 37, 384);
+    gpu::SkylakeGpu      gpu;
+    auto                 io = d.io();
     const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
     gpu::IntelSurface *surface{};
@@ -773,7 +844,13 @@ void partial_transfer_and_scanout_history()
     expected = pixels;
     G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
     assert(gpu.upload(surface, input) == G2D_OK);
-    const G2DRect updates[]{{1, 2, 3, 4}, {73, 27, 7, 5}, {20, 11, 6, 8}, {23, 14, 2, 3}, {0, 0, 1, 1}};
+    const G2DRect updates[]{
+        {1,  2,  3, 4},
+        {73, 27, 7, 5},
+        {20, 11, 6, 8},
+        {23, 14, 2, 3},
+        {0,  0,  1, 1}
+    };
     for (uint32_t frame = 0; frame < 5; ++frame)
     {
         const auto area = updates[frame];
@@ -795,23 +872,24 @@ void partial_transfer_and_scanout_history()
         }
         else
         {
+            // Frame 3 is wholly inside its predecessor. The other pairs
+            // require two discrete BLTs in the one display operation.
             const auto previous = updates[frame - 1];
-            const int32_t left = area.x < previous.x ? area.x : previous.x;
-            const int32_t top = area.y < previous.y ? area.y : previous.y;
-            const uint32_t right = uint32_t(area.x) + area.width > uint32_t(previous.x) + previous.width
-                                       ? uint32_t(area.x) + area.width : uint32_t(previous.x) + previous.width;
-            const uint32_t bottom = uint32_t(area.y) + area.height > uint32_t(previous.y) + previous.height
-                                        ? uint32_t(area.y) + area.height : uint32_t(previous.y) + previous.height;
-            assert(d.copy_rects.size() == copies + 1);
-            assert(copied.x == left && copied.y == top && copied.width == right - uint32_t(left) &&
-                   copied.height == bottom - uint32_t(top));
-            assert(uint64_t(copied.width) * copied.height < uint64_t(desc.width) * desc.height);
+            assert(d.copy_rects.size() == copies + (frame == 3 ? 1 : 2));
+            auto copied_exactly = [&](const G2DRect &wanted) {
+                return std::any_of(d.copy_rects.begin() + copies, d.copy_rects.end(), [&](const G2DRect &part) {
+                    return part.x == wanted.x && part.y == wanted.y && part.width == wanted.width &&
+                           part.height == wanted.height;
+                });
+            };
+            assert(copied_exactly(previous));
+            if (frame != 3) assert(copied_exactly(area));
         }
     }
-    const G2DRect read_area{22, 13, 7, 9};
+    const G2DRect        read_area{22, 13, 7, 9};
     const G2DSurfaceDesc read_desc{7, 9, 40, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     std::vector<uint8_t> readback(read_desc.stride_bytes * read_desc.height, 0x5d);
-    G2DSurfaceView output{read_desc, readback.data(), readback.size(), G2D_ACCESS_WRITE};
+    G2DSurfaceView       output{read_desc, readback.data(), readback.size(), G2D_ACCESS_WRITE};
     assert(gpu.download(surface, read_area, output) == G2D_OK);
     for (uint32_t y = 0; y < read_area.height; ++y)
     {
@@ -821,7 +899,12 @@ void partial_transfer_and_scanout_history()
         for (uint32_t byte = read_area.width * 4; byte < read_desc.stride_bytes; ++byte)
             assert(readback[y * read_desc.stride_bytes + byte] == 0x5d);
     }
-    for (const G2DRect invalid : {G2DRect{}, {-1, 0, 3, 4}, {80, 0, 4, 1}, {0, 37, 1, 1}})
+    for (const G2DRect invalid : {
+             G2DRect{},
+             {-1, 0, 3, 4},
+             {80, 0, 4, 1},
+             {0, 37, 1, 1}
+    })
     {
         assert(gpu.upload_region(surface, input, invalid) == G2D_INVALID);
         assert(gpu.present(surface, &invalid) == G2D_OK); // Unknown damage conservatively copies the full frame.
@@ -835,10 +918,10 @@ void partial_transfer_and_scanout_history()
 
 void small_copy_observation_budget()
 {
-    Device d;
-    const auto aperture = d.firmware_display(83, 37, 384);
-    gpu::SkylakeGpu gpu;
-    auto io = d.io();
+    Device               d;
+    const auto           aperture = d.firmware_display(83, 37, 384);
+    gpu::SkylakeGpu      gpu;
+    auto                 io = d.io();
     const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
     gpu::IntelSurface *surface{};
@@ -848,10 +931,10 @@ void small_copy_observation_budget()
         std::memset(pixels.data() + y * desc.stride_bytes, 0x67, desc.width * 4);
     G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
     assert(gpu.upload(surface, input) == G2D_OK);
-    const auto slept = d.sleep_calls;
+    const auto slept            = d.sleep_calls;
     d.complete_after_head_reads = 2;
     assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
-    assert(d.sleep_calls == slept); // Completion was observed before a scheduling round trip.
+    assert(d.sleep_calls == slept);     // Completion was observed before a scheduling round trip.
     d.complete_after_head_reads = 1000; // Budget expires; retain the ordinary timed-sleep path.
     assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
     assert(d.sleep_calls > slept && d.complete_after_head_reads > 900);
@@ -864,10 +947,10 @@ void display_flip_delay_and_recovery()
     for (uint32_t reserved : {0U, 0x20U, 0xff0U})
     {
         Device d;
-        d.live_reserved = reserved;
-        const auto aperture = d.firmware_display(83, 37, 384);
-        gpu::SkylakeGpu gpu;
-        auto io = d.io();
+        d.live_reserved               = reserved;
+        const auto           aperture = d.firmware_display(83, 37, 384);
+        gpu::SkylakeGpu      gpu;
+        auto                 io = d.io();
         const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
         gpu::IntelSurface *surface{};
@@ -886,17 +969,17 @@ void display_flip_delay_and_recovery()
     }
     {
         Device d;
-        d.live_reserved = 0x20;
-        const auto aperture = d.firmware_display(83, 37, 384);
-        const auto original = d.visible_scanout();
-        gpu::SkylakeGpu gpu;
-        auto io = d.io();
+        d.live_reserved               = 0x20;
+        const auto           aperture = d.firmware_display(83, 37, 384);
+        const auto           original = d.visible_scanout();
+        gpu::SkylakeGpu      gpu;
+        auto                 io = d.io();
         const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
         gpu::IntelSurface *surface{};
         assert(gpu.create(desc, &surface) == G2D_OK);
         std::vector<uint8_t> pixels(desc.stride_bytes * desc.height, 0x93);
-        G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+        G2DSurfaceView       input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
         assert(gpu.upload(surface, input) == G2D_OK);
         d.refuse_flip = true;
         assert(gpu.present(surface) == G2D_TIMED_OUT && d.visible_scanout() == original);
@@ -905,10 +988,10 @@ void display_flip_delay_and_recovery()
         assert(d.visible_scanout() == original && gpu.firmware_output_preserved());
     }
     {
-        Device d;
-        const auto aperture = d.firmware_display(83, 37, 384);
-        gpu::SkylakeGpu gpu;
-        auto io = d.io();
+        Device               d;
+        const auto           aperture = d.firmware_display(83, 37, 384);
+        gpu::SkylakeGpu      gpu;
+        auto                 io = d.io();
         const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
         gpu::IntelSurface *surface{};
@@ -918,7 +1001,7 @@ void display_flip_delay_and_recovery()
             std::memset(pixels.data() + uint64_t(y) * desc.stride_bytes, 0x6b, desc.width * 4);
         G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
         assert(gpu.upload(surface, input) == G2D_OK && gpu.present(surface) == G2D_OK);
-        d.refuse_flip = true;
+        d.refuse_flip     = true;
         const auto pinned = d.memory.size();
         assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
         d.refuse_flip = false;
@@ -927,17 +1010,38 @@ void display_flip_delay_and_recovery()
     }
 }
 
+void resident_device_frames(uint32_t format)
+{
+    Device               d;
+    d.registers[0x229c] = 0;
+    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    auto                 io       = d.io();
+    gpu::SkylakeBackend  backend;
+    const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
+    intel_resident_device_frames(d, display, "skylake");
+    intel_resident_presentation_loss(d, backend, io, aperture, display, "skylake");
+    const auto visible = d.visible_scanout();
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
+    assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+}
+
 void managed_backend(bool render, bool firmware_output = false)
 {
-    Device d;
+    extern bool graphics_perf_test_enabled;
+    Device      d;
     if (render) d.registers[0x229c] = 0;
-    const auto          aperture = d.firmware_display(83, 37, 384);
+    const auto aperture = d.firmware_display(83, 37, 384);
     if (firmware_output) d.registers[0x70180] &= ~(1U << 31);
     gpu::SkylakeBackend backend;
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-    assert(d.fills + d.copies == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 89U : 0U) && d.render_fences == (render ? 61U : 0U));
+    assert(d.fills + d.copies == (render ? 18U : 8U) && d.barriers == (render ? 18U : 8U) &&
+           d.fences == (render ? 10U : 2U)); // Both exact pixel and ordered transition self-tests ran.
+    assert(d.render_draws == (render ? 149U : 0U) && d.render_fences == (render ? 91U : 0U));
+    gpu::IntelBatchTime sample{};
+    assert(!backend.take_trace(sample)); // The runtime sampler excludes admission probes.
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     if (firmware_output)
@@ -981,6 +1085,7 @@ void managed_backend(bool render, bool firmware_output = false)
     for (uint32_t frame = 0; frame < 16; ++frame)
     {
         const auto                               submissions = d.render_submissions, allocations = d.allocations;
+        const auto                               setups = d.render_setups, draws = d.render_draws;
         std::array<G2DCommand, G2D_MAX_COMMANDS> commands{};
         assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
         assert(g2d_cpu_begin(reference, G2D_ACCESS_READ_WRITE, &expected) == G2D_OK);
@@ -1010,13 +1115,28 @@ void managed_backend(bool render, bool firmware_output = false)
         }
         assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
         G2DFence *fence{};
+        graphics_perf_test_enabled = false;
         assert(g2d_submit_frame(commands.data(), commands.size(), nullptr, 0, &fence) == G2D_OK);
         assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+        unsigned sampled = 0;
+        while (backend.take_trace(sample))
+        {
+            assert(sample.sequence && sample.operations == 5 && sample.words > 24 && sample.polls);
+            assert(sample.core_sequence && sample.groups == 32 && sample.group == 1 + 16 * sampled && sample.pixels);
+            assert(sample.began_ns <= sample.accepted_ns && sample.accepted_ns <= sample.first_poll_ns &&
+                   sample.first_poll_ns <= sample.done_ns && sample.status == G2D_OK);
+            ++sampled;
+        }
+        assert(sampled == (render ? 2U : 0U) && !backend.dropped_traces());
+        graphics_perf_test_enabled = false;
         G2DFenceInfo info{};
         assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == commands.size() && !info.cpu_commands);
         if (render)
         {
-            assert(d.render_submissions == submissions + 1); // One accepted 128-operation RCS frame.
+            // Each eight-command pattern has three direct operations followed
+            // by five RCS operations. They still retire under one core fence.
+            assert(d.render_submissions == submissions + 16);
+            assert(d.render_draws - draws == 80 && d.render_setups - setups == 16);
             if (frame) assert(d.allocations == allocations); // Reuse immutable-page and source snapshot capacity.
         }
         g2d_fence_release(fence);
@@ -1048,6 +1168,33 @@ void managed_backend(bool render, bool firmware_output = false)
             upload_count = stats.uploads;
         else
             assert(stats.uploads == upload_count); // Unchanged inputs and GPU targets remain resident.
+    }
+    if (render)
+    {
+        // RCS-only submissions use a different encoder and share the sampler.
+        const G2DCommand blend{sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, dst, src,
+                               {0, 0, 7, 6}, 0, 0, {}, 0};
+        assert(g2d_cpu_begin(src, G2D_ACCESS_READ, &source) == G2D_OK);
+        assert(g2d_cpu_begin(reference, G2D_ACCESS_READ_WRITE, &expected) == G2D_OK);
+        for (unsigned run = 0; run < 9; ++run)
+            assert(g2d_composite(&expected.view, 0, 0, &source.view, &blend.rect, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        assert(g2d_cpu_end(&source, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
+        for (unsigned run = 0; run < 9; ++run)
+        {
+            G2DFence *fence{};
+            assert(g2d_submit_frame(&blend, 1, nullptr, 0, &fence) == G2D_OK);
+            assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+            g2d_fence_release(fence);
+            assert(backend.take_trace(sample) == (run % 8 == 0));
+            if (run % 8 == 0)
+                assert(sample.status == G2D_OK && sample.group == 0 && sample.groups == 1 && sample.operations == 1 &&
+                       sample.pixels == 42 && sample.sequence == sample.core_sequence);
+        }
+        assert(!backend.take_trace(sample) && !backend.dropped_traces());
+        assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &observed) == G2D_OK);
+        assert(g2d_cpu_begin(reference, G2D_ACCESS_READ, &expected) == G2D_OK);
+        assert(!std::memcmp(expected.view.pixels, observed.view.pixels, observed.view.bytes));
+        assert(g2d_cpu_end(&observed, nullptr) == G2D_OK && g2d_cpu_end(&expected, nullptr) == G2D_OK);
     }
     const auto visible = d.visible_scanout();
     assert(g2d_trim_device_cache() == G2D_OK && d.visible_scanout() == visible);
@@ -1274,7 +1421,7 @@ void render_ownership_and_retry()
         const auto               *data        = heap.data;
         std::array<uint8_t, 8192> immutable{};
         std::memcpy(immutable.data(), data, immutable.size());
-        assert(gpu.submit_render(words, count, {91, 1}) == G2D_PENDING);
+        assert(gpu.submit_render(words, count, {91, 1}, address, 1) == G2D_PENDING);
         assert(gpu.prepare_compute(4, &heap) == G2D_BUSY && !heap.data);
         assert(!std::memcmp(immutable.data(), data, immutable.size()) && d.allocations == allocations);
         assert(gpu.submit(nullptr, 0, {91, 2}) == G2D_BUSY);
@@ -1291,7 +1438,7 @@ void render_ownership_and_retry()
         assert(gpu.prepare_compute(2, &heap) == G2D_OK && heap.address == address && heap.data == data);
         assert(!std::memcmp(immutable.data(), data, immutable.size()));
         assert(gpu.submit(nullptr, 0, {91, 2}) == G2D_PENDING);
-        assert(gpu.submit_render(words, count, {91, 3}) == G2D_BUSY);
+        assert(gpu.submit_render(words, count, {91, 3}, address, 1) == G2D_BUSY);
         assert(gpu.prepare_compute(2, &heap) == G2D_BUSY && !heap.data);
         assert(gpu.wait({91, 2}) == G2D_OK);
         assert(gpu.stop() == G2D_OK && d.resets == 2 && d.memory.empty() && d.table == d.original);
@@ -1303,8 +1450,8 @@ void render_ownership_and_retry()
         auto                io  = d.io();
         d.registers[0x229c]     = 0;
         d.corrupt_render_pixels = rejection == 0;
-        d.skip_render_stores = rejection == 1;
-        d.corrupt_render_from = rejection >= 2 ? rejection : 0;
+        d.skip_render_stores    = rejection == 1;
+        d.corrupt_render_from   = rejection >= 2 ? rejection : 0;
         d.firmware_display();
         const auto firmware = d.firmware;
         assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
@@ -1321,11 +1468,14 @@ void render_ownership_and_retry()
         assert(bcs_starts == 1 && d.memory.size() == 4 && d.firmware == firmware);
         assert(backend.install() == G2D_OK);
         assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
-        G2DSurface *surface{};
+        G2DSurface          *surface{};
         const G2DSurfaceDesc desc{13, 7, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         assert(g2d_surface_create(&desc, &surface) == G2D_OK);
-        const G2DColor color{31, 97, 183, 255};
-        const G2DCommand command{sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 13, 7}, 0, 0, color, 0};
+        const G2DColor   color{31, 97, 183, 255};
+        const G2DCommand command{
+            sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 13, 7},
+                 0, 0, color, 0
+        };
         G2DFence *fence{};
         assert(g2d_submit_frame(&command, 1, nullptr, 0, &fence) == G2D_OK);
         assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
@@ -1336,15 +1486,15 @@ void render_ownership_and_retry()
         assert(g2d_cpu_begin(surface, G2D_ACCESS_READ, &pixels) == G2D_OK);
         for (uint32_t y = 0; y < desc.height; ++y)
             for (uint32_t x = 0; x < desc.width; ++x)
-                assert(std::memcmp(static_cast<uint8_t *>(pixels.view.pixels) + y * desc.stride_bytes + x * 4,
-                                   &color, 4) == 0);
+                assert(std::memcmp(static_cast<uint8_t *>(pixels.view.pixels) + y * desc.stride_bytes + x * 4, &color,
+                                   4) == 0);
         assert(g2d_cpu_end(&pixels, nullptr) == G2D_OK);
         // Partial acceleration must remain usable across CPU alpha fallback,
         // then return to BCS without retiring the device or replaying pixels.
         G2DSurface *source{};
         assert(g2d_surface_create(&desc, &source) == G2D_OK);
         std::vector<uint8_t> input(desc.stride_bytes * desc.height, 0), expected(input.size(), 0);
-        G2DSurfaceMap source_map{};
+        G2DSurfaceMap        source_map{};
         assert(g2d_cpu_begin(source, G2D_ACCESS_WRITE, &source_map) == G2D_OK);
         for (uint32_t y = 0; y < desc.height; ++y)
             for (uint32_t x = 0; x < desc.width; ++x)
@@ -1355,16 +1505,16 @@ void render_ownership_and_retry()
                 std::memcpy(static_cast<uint8_t *>(source_map.view.pixels) + offset, &foreground, 4);
             }
         assert(g2d_cpu_end(&source_map, nullptr) == G2D_OK);
-        G2DSurfaceView reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        G2DSurfaceView       reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
         const G2DSurfaceView source_view{desc, input.data(), input.size(), G2D_ACCESS_READ};
-        const G2DRect all{0, 0, desc.width, desc.height}, moved{0, 0, 10, 5};
+        const G2DRect        all{0, 0, desc.width, desc.height}, moved{0, 0, 10, 5};
         assert(g2d_fill_rect(&reference, &all, color) == G2D_OK);
         assert(g2d_composite(&reference, 0, 0, &source_view, &all, G2D_BLEND_SOURCE_OVER) == G2D_OK);
         assert(g2d_blit(&reference, 2, 1, &reference, &moved, G2D_COPY_RGBA, 0) == G2D_OK);
         const G2DCommand mixed[]{
-            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, all, 0, 0, color, 0},
-            {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, surface, source, all, 0, 0, {}, 0},
-            {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, surface, surface, moved, 2, 1, {}, 0},
+            {sizeof(G2DCommand), G2D_OP_FILL,      0,                     surface, nullptr, all,   0, 0, color, 0},
+            {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, surface, source,  all,   0, 0, {},    0},
+            {sizeof(G2DCommand), G2D_OP_BLIT,      G2D_COPY_RGBA,         surface, surface, moved, 2, 1, {},    0},
         };
         unsigned device_commands = 0, cpu_commands = 0;
         // Match the compositor's ordered capability groups. An atomic frame
@@ -1375,7 +1525,7 @@ void render_ownership_and_retry()
             assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
             assert(g2d_fence_info(fence, &info) == G2D_OK);
             device_commands += info.device_commands;
-            cpu_commands += info.cpu_commands;
+            cpu_commands    += info.cpu_commands;
             g2d_fence_release(fence);
         }
         assert(device_commands == 2 && cpu_commands == 1);
@@ -1389,7 +1539,7 @@ void render_ownership_and_retry()
         g2d_surface_release(surface);
         assert(g2d_unregister_driver(&backend) == G2D_OK);
         registered_context = nullptr;
-        registered_ops = {};
+        registered_ops     = {};
         assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
     }
 }
@@ -1397,10 +1547,10 @@ void render_ownership_and_retry()
 void backend_pixel_rejection_failures()
 {
     {
-        Device d;
+        Device              d;
         gpu::SkylakeBackend backend;
-        auto io = d.io();
-        d.registers[0x229c] = 0;
+        auto                io  = d.io();
+        d.registers[0x229c]     = 0;
         d.corrupt_render_pixels = d.fail_bcs_recheck = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_NO_MEMORY);
         assert(backend.install() == G2D_DEVICE_LOST);
@@ -1411,10 +1561,10 @@ void backend_pixel_rejection_failures()
     assert(child >= 0);
     if (!child)
     {
-        Device d;
+        Device              d;
         gpu::SkylakeBackend backend;
-        auto io = d.io();
-        d.registers[0x229c] = 0;
+        auto                io  = d.io();
+        d.registers[0x229c]     = 0;
         d.corrupt_render_pixels = d.refuse_render_stop = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_TIMED_OUT);
         assert(backend.install() == G2D_DEVICE_LOST && !g2d_driver_capabilities());
@@ -1455,8 +1605,8 @@ void dual_engine_quarantine()
             assert(gpu::intel_skylake_compute(heap, fill, words, 128, &count) == G2D_OK);
             d.consume          = false;
             d.lose_render_mode = failure == 1;
-            assert((failure == 5 ? gpu.submit(nullptr, 0, {92, 1}) : gpu.submit_render(words, count, {92, 1})) ==
-                   G2D_PENDING);
+            assert((failure == 5 ? gpu.submit(nullptr, 0, {92, 1})
+                                 : gpu.submit_render(words, count, {92, 1}, heap.address, 1)) == G2D_PENDING);
             const auto table = d.table;
             if (!failure || failure == 5) d.clock += G2D_DEVICE_TIMEOUT_NS;
             if (failure == 2) d.registers[0x229c] |= 1U << 9;
@@ -1475,8 +1625,658 @@ void dual_engine_quarantine()
     }
 }
 
-int main()
+void ordered_native_frame(unsigned rejection)
 {
+    Device d;
+    d.registers[0x229c] = 0;
+    // RCS acceptance including the mask modes has 85 submissions. Reject
+    // only the transition test so the checked rendering capabilities remain enabled.
+    if (rejection == 1) d.corrupt_render_from = 86;
+    d.fail_mixed_preparation = rejection == 2;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK));
+    d.corrupt_render_from      = 0;
+    constexpr uint32_t   width = 37, height = 23, pitch = width * 4 + 12;
+    const G2DSurfaceDesc desc{width, height, pitch, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface          *src{}, *dst{};
+    assert(g2d_surface_create(&desc, &src) == G2D_OK && g2d_surface_create(&desc, &dst) == G2D_OK);
+    std::vector<uint8_t> input(pitch * height), expected(pitch * height), snapshot;
+    G2DSurfaceMap        map{};
+    assert(g2d_cpu_begin(src, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = uint8_t(i * 37 + i / 17);
+    std::memcpy(map.view.pixels, input.data(), input.size());
+    const G2DRect full{0, 0, width, height};
+    assert(g2d_cpu_end(&map, &full) == G2D_OK);
+    const G2DSurfaceView    source{desc, input.data(), input.size(), G2D_ACCESS_READ};
+    G2DSurfaceView          reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    std::vector<G2DCommand> operations;
+    for (uint32_t i = 0; i < G2D_MAX_COMMANDS; ++i)
+    {
+        G2DCommand op{
+            sizeof(G2DCommand),
+            G2D_OP_FILL,
+            0,
+            dst,
+            nullptr,
+            {int32_t(i % 11), int32_t(i % 7), 19,  13 },
+            0,
+            0,
+            {uint8_t(i),      73,             113, 251},
+            0
+        };
+        if (i % 4 == 1 || i % 4 == 3)
+        {
+            op.type  = G2D_OP_COMPOSITE;
+            op.mode  = i % 4 == 1 ? G2D_BLEND_LEGACY_SHEET : G2D_BLEND_SOURCE_OVER;
+            op.src   = src;
+            op.dst_x = 5;
+            op.dst_y = 3;
+        }
+        else if (i % 4 == 2)
+        {
+            op.type  = G2D_OP_BLIT;
+            op.src   = dst;
+            op.dst_x = 2;
+            op.dst_y = 1;
+        }
+        snapshot = expected;
+        const G2DSurfaceView alias{desc, snapshot.data(), snapshot.size(), G2D_ACCESS_READ};
+        const G2DOperation   cpu{op.type,           op.mode,  &reference, op.src == dst ? &alias : &source,
+                               op.rect,           op.dst_x, op.dst_y,   op.color,
+                               op.alpha_threshold};
+        assert(g2d_execute(&cpu) == G2D_OK);
+        operations.push_back(op);
+    }
+    G2DDeviceStats before{}, after{};
+    assert(g2d_device_stats(&before) == G2D_OK);
+    const auto old_render = d.render_submissions, old_bcs = d.fences;
+    G2DFence  *fence{};
+    d.consume = false;
+    assert(g2d_submit_frame(operations.data(), operations.size(), nullptr, 0, &fence) == G2D_OK);
+    operations.clear(); // Borrowed command records are not retained by accepted work.
+    bool progress{};
+    for (unsigned i = 0; i < 12; ++i)
+        g2d_service_step(&progress);
+    const auto allocations = d.allocations;
+    for (unsigned step = 0; step < 10000 && g2d_fence_poll(fence) == G2D_PENDING; ++step)
+    {
+        assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &map) == G2D_BUSY);
+        // Stalled, repeated observations cannot submit the following engine.
+        const auto submitted = d.render_submissions + d.fences;
+        g2d_service_step(&progress);
+        assert(d.render_submissions + d.fences == submitted);
+        d.consume = true;
+        Device::sleep(&d, 100000);
+        d.consume = false;
+        g2d_service_step(&progress);
+    }
+    assert(g2d_fence_poll(fence) == G2D_OK && d.allocations == allocations);
+    G2DFenceInfo info{};
+    assert(g2d_fence_info(fence, &info) == G2D_OK && !info.cpu_commands && info.device_commands == G2D_MAX_COMMANDS);
+    assert(g2d_device_stats(&after) == G2D_OK && after.downloads - before.downloads == 1 &&
+           after.uploads - before.uploads == 2);
+    if (rejection)
+        assert(d.render_submissions == old_render + 1 && d.fences == old_bcs);
+    else
+        assert(d.render_submissions > old_render + 1 && d.fences > old_bcs + 1);
+    assert(g2d_cpu_begin(dst, G2D_ACCESS_READ, &map) == G2D_OK);
+    for (uint32_t y = 0; y < height; ++y)
+        assert(
+            !std::memcmp(static_cast<uint8_t *>(map.view.pixels) + y * pitch, expected.data() + y * pitch, width * 4));
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    g2d_fence_release(fence);
+    g2d_surface_release(src);
+    g2d_surface_release(dst);
+    d.consume = true;
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    std::printf("Ordered frame: 128 ops, one checkpoint, delayed engines, immutable plan; rejection=%u PASS\n",
+                rejection);
+}
+
+void render_compute_sync_range()
+{
+    Device          d;
+    gpu::SkylakeGpu gpu;
+    auto            io = d.io();
+    d.registers[0x229c] = 0;
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.enable_render() == G2D_OK);
+    auto       synced      = graphics_perf_test_intel_sync_bytes();
+    const auto allocations = d.allocations;
+    assert(gpu.submit_render(nullptr, 0, {90, 1}, 0, 0) == G2D_PENDING);
+    assert(gpu.wait({90, 1}) == G2D_OK && d.render_fences == 1 && d.render_draws == 0);
+    assert(d.allocations == allocations && graphics_perf_test_intel_sync_bytes() == synced);
+
+    const G2DSurfaceDesc desc{16, 16, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    gpu::IntelSurface   *target{};
+    assert(gpu.create(desc, &target) == G2D_OK);
+    constexpr uint64_t       page_size = 4096;
+    constexpr uint32_t       heap_pages = 64;
+    gpu::IntelComputeStorage large{}, reused{};
+    assert(gpu.prepare_compute(heap_pages, &large) == G2D_OK && large.bytes == heap_pages * page_size);
+    const auto resident_allocations = d.allocations;
+    assert(gpu.prepare_compute(1, &reused) == G2D_OK && reused.address == large.address && reused.data == large.data);
+    assert(d.allocations == resident_allocations);
+    const uint64_t offset = (heap_pages - 1) * page_size;
+    const gpu::IntelComputeStorage last_page{reused.address + offset, page_size,
+                                            static_cast<uint8_t *>(reused.data) + offset};
+    const G2DColor color{207, 51, 99, 128};
+    const gpu::IntelPixelDispatch fill{G2D_OP_FILL, 0, target->linear, {}, {0, 0, 16, 16}, 0, 0, 0, color};
+    uint32_t words[128]{}, count{};
+    assert(gpu::intel_skylake_compute(last_page, fill, words, 128, &count) == G2D_OK);
+    synced            = graphics_perf_test_intel_sync_bytes();
+    const auto writes = d.writes.size();
+    const G2DDriverFence ticket{90, 2};
+    assert(gpu.submit_render(words, count, ticket, last_page.address, 2) == G2D_INVALID);
+    assert(gpu.submit_render(words, count, ticket, last_page.address + 1, 1) == G2D_INVALID);
+    assert(gpu.submit_render(words, count, ticket, reused.address - page_size, 1) == G2D_INVALID);
+    assert(gpu.submit_render(words, count, ticket, 0, 0) == G2D_INVALID);
+    assert(gpu.submit_render(nullptr, 0, ticket, last_page.address, 1) == G2D_INVALID);
+    assert(d.writes.size() == writes && graphics_perf_test_intel_sync_bytes() == synced);
+    assert(gpu.submit_render(words, count, ticket, last_page.address, 1) == G2D_PENDING);
+    assert(gpu.wait(ticket) == G2D_OK && d.render_fences == 2 && d.render_draws == 1);
+    assert(graphics_perf_test_intel_sync_bytes() - synced == page_size);
+    std::array<uint8_t, 1024> pixels{};
+    G2DSurfaceView            output{desc, pixels.data(), pixels.size(), G2D_ACCESS_WRITE};
+    assert(gpu.download(target, {0, 0, 16, 16}, output) == G2D_OK);
+    for (size_t i = 0; i < pixels.size(); i += 4)
+        assert(!std::memcmp(pixels.data() + i, &color, 4));
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    std::puts("Skylake resident compute: 4096 of 262144 bytes synchronized; invalid ranges rejected");
+}
+
+void ordered_clipped_render_group()
+{
+    Device              d;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    d.registers[0x229c] = 0;
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    const G2DSurfaceDesc desc{16, 16, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    void                *surface{};
+    assert(registered_ops.single.create_surface(&backend, &desc, &surface) == G2D_OK);
+    const G2DColor first{17, 31, 89, 255}, last{91, 73, 61, 255};
+    const G2DDriverOperation ops[]{
+        {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 16, 16}, 0, 0, first, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER,
+         surface, surface, {0, 0, 16, 16}, 16, 0, {}, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 8, 16}, 0, 0, last, 0},
+    };
+    const auto bcs = d.fences, render = d.render_fences, draws = d.render_draws, allocations = d.allocations;
+    const auto synced = graphics_perf_test_intel_sync_bytes();
+    const G2DDriverFence ticket{97, 1};
+    d.consume = false;
+    assert(registered_ops.submit_batch(&backend, ops, 3, ticket) == G2D_PENDING && !d.render_active);
+    d.drain();
+    assert(d.fences == bcs + 1);
+    assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING && d.render_active);
+    assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING && d.fences == bcs + 1);
+    d.drain_render();
+    assert(d.render_fences == render + 1 && d.render_draws == draws);
+    assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+    d.drain();
+    assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK && d.fences == bcs + 2);
+    assert(d.allocations == allocations && graphics_perf_test_intel_sync_bytes() == synced);
+    std::array<uint8_t, 1024> pixels{};
+    G2DSurfaceView            output{desc, pixels.data(), pixels.size(), G2D_ACCESS_WRITE};
+    assert(registered_ops.single.download(&backend, surface, &ops[0].rect, &output) == G2D_OK);
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x)
+            assert(!std::memcmp(pixels.data() + y * 64 + x * 4, x < 8 ? &last : &first, 4));
+    registered_ops.single.release_surface(&backend, surface);
+    d.consume = true;
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    std::puts("Skylake clipped render group: BCS/RCS/BCS fences ordered with no compute synchronization");
+}
+
+void ordered_native_quarantine()
+{
+    for (unsigned failure = 0; failure < 4; ++failure)
+    {
+        const auto child = fork();
+        assert(child >= 0);
+        if (!child)
+        {
+            Device d;
+            d.registers[0x229c] = 0;
+            gpu::SkylakeBackend backend;
+            auto                io = d.io();
+            assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+            const uint32_t       width = failure == 2 ? 512 : 83, height = failure == 2 ? 512 : 37;
+            const G2DSurfaceDesc desc{width, height, width * 4 + 12, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+            void                *src{}, *dst{};
+            assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+            assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+            const G2DDriverOperation operations[]{
+                {sizeof(G2DDriverOperation),
+                 G2D_OP_FILL,                             0,
+                 dst,                                                                  nullptr,
+                 {0, 0, 83, 37},
+                 0,                                                                                                0,
+                 {73, 113, 179, 251},
+                 0                                                                                                         },
+                {sizeof(G2DDriverOperation),
+                 G2D_OP_COMPOSITE,                        G2D_BLEND_LEGACY_SHEET,
+                 dst,                                                                  dst,
+                 {0, 0, failure == 2 ? 511U : 61U, failure == 2 ? 511U : 29U},
+                 3,                                                                                                2,
+                 {},
+                 0                                                                                                         },
+                {sizeof(G2DDriverOperation), G2D_OP_BLIT, 0,                      dst, src,     {0, 0, 83, 37}, 0, 0, {}, 0}
+            };
+            const G2DDriverFence ticket{97, 1};
+            const auto           render_before = d.render_submissions, bcs_before = d.fences;
+            if (failure == 2)
+            {
+                d.fail_allocation = d.allocations + 1; // Alias scratch must be reserved before the first BCS write.
+                assert(registered_ops.submit_batch(&backend, operations, 3, ticket) == G2D_NO_MEMORY);
+                assert(d.render_submissions == render_before && d.fences == bcs_before);
+                d.fail_allocation = 0;
+                assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+                _Exit(0);
+            }
+            d.consume = false;
+            if (failure == 3) d.refuse_tail = true;
+            assert(registered_ops.submit_batch(&backend, operations, 3, ticket) == G2D_PENDING);
+            if (failure == 3)
+            {
+                const auto pinned   = d.memory.size();
+                const auto released = d.releases;
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
+                assert(backend.stop() != G2D_OK && d.memory.size() == pinned && d.releases == released);
+                assert(d.render_submissions == render_before && d.fences == bcs_before);
+                _Exit(0); // Initial submit accepted a possibly posted tail: never report write-free rejection.
+            }
+            const auto writes = d.writes.size();
+            assert(registered_ops.single.poll_fence(&backend, {97, 2}) == G2D_INVALID && d.writes.size() == writes);
+            assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING && !d.render_active);
+            d.drain();
+            assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING && d.render_active);
+            const auto pinned   = d.memory.size();
+            const auto released = d.releases;
+            if (failure == 1)
+            {
+                d.drain_render();
+                d.refuse_tail = true;
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_DEVICE_LOST);
+            }
+            else
+            {
+                d.clock += G2D_DEVICE_TIMEOUT_NS;
+                assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_TIMED_OUT);
+            }
+            assert(backend.stop() != G2D_OK && d.memory.size() == pinned && d.releases == released);
+            assert(d.fences == bcs_before + 1); // Never execute or replay the unpublished final copy.
+            _Exit(0);                           // Unacknowledged private DMA remains pinned through power-off.
+        }
+        int status{};
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
+void native_window_copy_groups(bool render)
+{
+    Device d;
+    if (render) d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    constexpr uint32_t   width = 128, height = 112, sw = 96, sh = 80;
+    std::vector<uint8_t> source(sw * sh * 4), actual(width * height * 4), expected = actual;
+    for (uint32_t y = 0; y < sh; ++y)
+        for (uint32_t x = 0; x < sw; ++x)
+        {
+            auto *p = source.data() + (y * sw + x) * 4;
+            p[0]    = uint8_t(x * 13);
+            p[1]    = uint8_t(y * 19);
+            p[2]    = 173;
+            p[3]    = !x || x + 1 == sw || !y || y + 1 == sh ? 0 : y < 12 ? 117 : 255;
+        }
+    G2DSurfaceView input{}, canvas{}, reference{};
+    assert(g2d_view_init_packed(&input, source.data(), sw, sh, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+    assert(g2d_view_init_packed(&canvas, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) ==
+           G2D_OK);
+    const G2DRect        full{0, 0, width, height}, layer{0, 0, sw, sh};
+    std::vector<uint8_t> transparent(width * height * 4, 0x71);
+    for (size_t i = 3; i < transparent.size(); i += 4)
+        transparent[i] = 0;
+    G2DSurfaceView empty_view{};
+    assert(g2d_view_init_packed(&empty_view, transparent.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ) ==
+           G2D_OK);
+    uint64_t old_pixels = 0;
+    for (bool split : {false, true})
+    {
+        gpu::ManagedCompositor compositor;
+        const auto             before = d.render_pixels;
+        G2DDeviceStats         transfer_before{}, transfer_after{};
+        assert(g2d_device_stats(&transfer_before) == G2D_OK);
+        assert(compositor.begin(width, height, split) == G2D_OK);
+        assert(compositor.fill(full, {31, 77, 113, 255}) == G2D_OK);
+        for (unsigned empty = 0; empty < 4; ++empty)
+            assert(compositor.composite(0, 0, empty_view, full, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(compositor.composite(13, 19, input, layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(compositor.finish(canvas, full) == G2D_OK);
+        assert(g2d_fill_rect(&reference, &full, {31, 77, 113, 255}) == G2D_OK);
+        assert(g2d_composite(&reference, 13, 19, &input, &layer, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        assert(actual == expected);
+        const auto stats = compositor.stats();
+        assert(stats.transparent_rectangles == 4 && stats.transparent_pixels == uint64_t(width) * height * 4);
+        assert(g2d_device_stats(&transfer_after) == G2D_OK);
+        if (render)
+        {
+            // BCS/RCS groups share one core fence and CPU checkpoint. Engine
+            // transitions must not upload/read back the intermediate target.
+            assert(transfer_after.downloads - transfer_before.downloads == 1);
+            assert(transfer_after.uploads - transfer_before.uploads == 2);
+        }
+        assert(stats.cpu_commands == (render ? 0U : split ? 4U : 1U));
+        if (!split)
+        {
+            old_pixels = d.render_pixels - before;
+            assert(old_pixels == (render ? uint64_t(sw) * sh : 0));
+        }
+        else
+        {
+            assert(stats.copy_groups == (render ? 1U : 2U) && stats.blend_groups == (render ? 1U : 0U) &&
+                   stats.split_rectangles == 1);
+            assert(d.render_pixels - before == (render ? stats.split_blend_pixels : 0));
+            if (render) assert((d.render_pixels - before) * 5 < old_pixels);
+            printf("Native window: RCS pixels %llu -> %llu, exact output (render=%u)\n", (unsigned long long)old_pixels,
+                   (unsigned long long)(d.render_pixels - before), unsigned(render));
+        }
+        assert(compositor.close() == G2D_OK);
+    }
+    printf("Native transparent cull: 4 rectangles, %u skipped blend pixels, exact output (render=%u)\n",
+           width * height * 4, unsigned(render));
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+}
+
+void independent_cursor_and_primary(bool render)
+{
+    Device     d;
+    const auto aperture  = d.firmware_display(128, 64, 512);
+    d.registers[0x7027c] = 159U << 16;
+    d.registers[0x70240] = 0x800080a0;
+    d.registers[0x70080] = 1U << 31; // Reserved readback is not a cursor feature or mode.
+    if (render) d.registers[0x229c] = 0;
+    gpu::SkylakeGpu      gpu;
+    auto                 io = d.io();
+    const G2DSurfaceDesc desc{128, 64, 512, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK);
+    if (render) assert(gpu.enable_render() == G2D_OK);
+    assert(gpu.configure_display(desc, aperture) == G2D_OK && gpu.cursor_available());
+    const uint32_t image[4] = {0xffffffffU, 0, 0xff000000U, 0};
+    assert(gpu.update_cursor(image, 2, 2, 10, 10, true) == G2D_OK);
+    const auto began = d.writes.size(), memory = d.memory.size();
+    for (int i = 0; i < 1000; ++i)
+        assert(gpu.update_cursor(image, 2, 2, i % 128, i % 64, true) == G2D_OK);
+    assert(d.memory.size() == memory);
+    for (size_t i = began; i < d.writes.size(); ++i)
+        assert(d.writes[i][0] == 0x70084 || d.writes[i][0] == 0x70088);
+    gpu::IntelSurface *surface{};
+    assert(gpu.create(desc, &surface) == G2D_OK);
+    std::vector<uint8_t> pixels(desc.stride_bytes * desc.height, 0x34);
+    G2DSurfaceView       input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.upload(surface, input) == G2D_OK);
+    // Cursor control/position updates must not trip primary static validation,
+    // consume a render fence, or bake the pointer into either primary scanout.
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    assert(gpu.update_cursor(image, 2, 2, 32, 16, true) == G2D_OK);
+    assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
+    const auto pinned = d.memory.size();
+    d.cursor_stalled  = true;
+    assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
+    d.cursor_stalled = false;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
+}
+
+void disjoint_group_model(uint64_t latency, bool windows = false)
+{
+    uint64_t elapsed[2]{}, posted[2]{};
+    for (unsigned optimized = 0; optimized < 2; ++optimized)
+    {
+        Device d;
+        d.registers[0x229c] = 0;
+        gpu::SkylakeBackend backend;
+        auto io = d.io();
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+        const uint32_t width = windows ? 128 : 64, height = windows ? 96 : 12;
+        const G2DSurfaceDesc desc{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        std::vector<uint8_t> input(width * height * 4, 173), actual(width * height * 4), expected = actual;
+        if (windows)
+            for (unsigned y = 10; y < 45; ++y)
+                for (unsigned x = 3; x < 61; ++x) input[(y * width + x) * 4 + 3] = 255;
+        G2DSurfaceView source{}, output{}, reference{};
+        assert(g2d_view_init_packed(&source, input.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+        assert(g2d_view_init_packed(&output, actual.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+        assert(g2d_view_init_packed(&reference, expected.data(), width, height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+        void *src{}, *dst{};
+        assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+        assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, src, &source) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, dst, &output) == G2D_OK);
+        std::vector<G2DCommand> commands(windows ? 17 : 34);
+        commands[0] = {sizeof(G2DCommand), G2D_OP_FILL, 0, static_cast<G2DSurface *>(dst), nullptr,
+                       {0, 0, width, height}, 0, 0, {31, 77, 113, 255}, 0};
+        if (!windows) for (unsigned i = 0; i < 32; ++i)
+            commands[i + 1] = {sizeof(G2DCommand), i % 2 ? G2D_OP_BLIT : G2D_OP_COMPOSITE,
+                               i % 2 ? 0U : uint32_t(G2D_BLEND_LEGACY_SHEET),
+                               static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src),
+                               {int32_t(i * 2), 0, 2, height}, int32_t(i * 2), 0, {}, 0};
+        if (windows)
+        {
+            // Three overlapping windows: glass borders and an independent
+            // opaque interior, followed by a destination-reading Peek layer.
+            // Their overlap edges constrain regrouping unlike disjoint strips.
+            const G2DRect pieces[]{{0, 0, 64, 10}, {0, 45, 64, 3}, {0, 10, 3, 35},
+                                   {61, 10, 3, 35}, {3, 10, 58, 35}};
+            const int positions[][2]{{4, 4}, {29, 12}, {16, 36}};
+            for (unsigned window = 0; window < 3; ++window)
+                for (unsigned part = 0; part < 5; ++part)
+                {
+                    const auto &area = pieces[part];
+                    commands[1 + window * 5 + part] = {
+                        sizeof(G2DCommand), part == 4 ? G2D_OP_BLIT : G2D_OP_COMPOSITE,
+                        part == 4 ? 0U : uint32_t(G2D_BLEND_LEGACY_SHEET),
+                        static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src), area,
+                        positions[window][0] + area.x, positions[window][1] + area.y, {}, 0};
+                }
+        }
+        // The final alpha operation overlaps every strip and must remain last.
+        commands.back() = {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK,
+                           static_cast<G2DSurface *>(dst), static_cast<G2DSurface *>(src),
+                           {0, 0, width, height}, 0, 0, {}, 0};
+        for (const auto &c : commands)
+        {
+            const G2DOperation cpu{c.type, c.mode, &reference, &source, c.rect, c.dst_x, c.dst_y, c.color, 0};
+            assert(g2d_execute(&cpu) == G2D_OK);
+        }
+        if (optimized) assert(gpu::group_independent_commands(commands.data(), commands.size()));
+        std::vector<G2DDriverOperation> operations(commands.size());
+        for (unsigned i = 0; i < commands.size(); ++i)
+        {
+            const auto &c = commands[i];
+            operations[i] = {sizeof(G2DDriverOperation), c.type, c.mode, c.dst, c.src, c.rect,
+                             c.dst_x, c.dst_y, c.color, c.alpha_threshold};
+        }
+        d.autonomous_latency = latency;
+        d.posting_work = 230000;
+        const auto start = d.clock, posts = d.group_posts;
+        const G2DDriverFence ticket{101, 1};
+        auto status = registered_ops.submit_batch(&backend, operations.data(), operations.size(), ticket);
+        for (unsigned poll = 0; status == G2D_PENDING && poll < 10000; ++poll)
+        {
+            Device::sleep(&d, 4000000);
+            status = registered_ops.single.poll_fence(&backend, ticket);
+        }
+        assert(status == G2D_OK);
+        elapsed[optimized] = d.clock - start;
+        posted[optimized] = d.group_posts - posts;
+        const G2DRect full{0, 0, width, height};
+        assert(registered_ops.single.download(&backend, dst, &full, &output) == G2D_OK && actual == expected);
+        d.autonomous_latency = d.posting_work = 0;
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    if (windows) assert(posted[1] < posted[0] && elapsed[1] < elapsed[0]);
+    else assert(posted[0] == 34 && posted[1] == 2 && elapsed[1] * 4 < elapsed[0]);
+    printf("ORDER_MODEL windows=%u latency_ns=%llu groups=%llu->%llu elapsed_ns=%llu->%llu exact=1\n",
+           unsigned(windows), (unsigned long long)latency, (unsigned long long)posted[0], (unsigned long long)posted[1],
+           (unsigned long long)elapsed[0], (unsigned long long)elapsed[1]);
+}
+
+void poll_model(uint64_t latency, uint32_t count = 32, uint64_t posting = 0)
+{
+    Device d;
+    d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    const G2DSurfaceDesc desc{16, 12, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    std::vector<uint8_t> input(desc.stride_bytes * desc.height), actual(input.size()), expected = actual;
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = uint8_t(i * 37 + i / 13);
+    const G2DSurfaceView source{desc, input.data(), input.size(), G2D_ACCESS_READ};
+    G2DSurfaceView       reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView       output{desc, actual.data(), actual.size(), G2D_ACCESS_READ_WRITE};
+    void                *src{}, *dst{};
+    assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+    assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+    assert(registered_ops.single.upload(&backend, src, &source) == G2D_OK);
+    assert(registered_ops.single.upload(&backend, dst, &output) == G2D_OK);
+    std::array<G2DDriverOperation, 32> operations{};
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        auto &op = operations[i];
+        op       = {
+            sizeof(G2DDriverOperation),
+            i % 2 ? G2D_OP_COMPOSITE : G2D_OP_FILL,
+            i % 2 ? uint32_t(G2D_BLEND_LEGACY_SHEET) : 0U,
+            dst,
+            i % 2 ? src : nullptr,
+            {0,          0,  16,  12 },
+            0,
+            0,
+            {uint8_t(i), 73, 113, 251},
+            0
+        };
+        const G2DOperation cpu{op.type, op.mode, &reference, &source, op.rect, 0, 0, op.color, 0};
+        assert(g2d_execute(&cpu) == G2D_OK);
+    }
+    const G2DDriverFence ticket{98, 1};
+    d.autonomous_latency    = latency;
+    d.posting_work          = posting;
+    const auto began        = d.clock;
+    const auto posts_before = d.group_posts;
+    auto       status       = registered_ops.submit_batch(&backend, operations.data(), count, ticket);
+    assert(status == G2D_OK || status == G2D_PENDING);
+    assert(d.group_posts - posts_before <= 5); // Initial publication plus four bounded transitions.
+    const bool submit_done = status == G2D_OK;
+    unsigned   waits = 0, polls = 0;
+    uint64_t max_callback_ns = 0;
+    for (; polls < 10000; ++polls)
+    {
+        const auto posts = d.group_posts;
+        const auto callback_started = d.clock;
+        status           = registered_ops.single.poll_fence(&backend, ticket);
+        max_callback_ns = std::max(max_callback_ns, d.clock - callback_started);
+        assert(d.group_posts - posts <= 4);
+        if (status != G2D_PENDING) break;
+        // Model the existing USB kernel's one-ms timed wait on its four-ms
+        // hardware tick. Device completion progresses independently of polls.
+        ++waits;
+        Device::sleep(&d, 4000000);
+    }
+    assert(status == G2D_OK);
+    const auto elapsed = d.clock - began;
+    const auto writes  = d.writes.size();
+    for (unsigned repeat = 0; repeat < 3; ++repeat)
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK && d.writes.size() == writes);
+    assert(registered_ops.single.download(&backend, dst, &operations[0].rect, &output) == G2D_OK);
+    assert(actual == expected);
+    d.autonomous_latency = 0;
+    d.posting_work       = 0;
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    std::printf(
+        "POLL_MODEL latency_ns=%llu posting_ns=%llu elapsed_ns=%llu waits=%u polls=%u ops=%u submit_done=%u max_callback_ns=%llu exact=1\n",
+        (unsigned long long)latency, (unsigned long long)posting, (unsigned long long)elapsed, waits, polls, count,
+        unsigned(submit_done), (unsigned long long)max_callback_ns);
+}
+
+void poll_clock_budget(bool backwards)
+{
+    Device d;
+    d.registers[0x229c] = 0;
+    gpu::SkylakeBackend backend;
+    auto                io = d.io();
+    assert(backend.initialize(d.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
+    const G2DSurfaceDesc desc{16, 12, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    void                *src{}, *dst{};
+    assert(registered_ops.single.create_surface(&backend, &desc, &src) == G2D_OK);
+    assert(registered_ops.single.create_surface(&backend, &desc, &dst) == G2D_OK);
+    const G2DDriverOperation operations[]{
+        {sizeof(G2DDriverOperation), G2D_OP_FILL,      0,                      dst, nullptr, {0, 0, 16, 12}, 0, 0, {29, 73, 113, 251}, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET, dst, src,     {0, 0, 16, 12}, 0, 0, {},                 0}
+    };
+    d.consume                   = false;
+    d.frozen_module_clock       = d.clock + 100000;
+    d.freeze_module_clock       = !backwards;
+    d.regress_module_clock      = backwards;
+    const auto           before = d.mmio_reads;
+    const auto           slept  = d.sleep_calls;
+    const G2DDriverFence ticket{99, 1};
+    assert(registered_ops.submit_batch(&backend, operations, 2, ticket) == G2D_PENDING);
+    assert(d.mmio_reads - before < 4096 && d.sleep_calls == slept);
+    const auto after = d.mmio_reads;
+    for (unsigned i = 0; i < 16; ++i)
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+    assert(d.mmio_reads - after < 512 && d.sleep_calls == slept);
+    d.freeze_module_clock = d.regress_module_clock = false;
+    d.consume                                      = true;
+    auto status                                    = G2D_PENDING;
+    for (unsigned i = 0; i < 100 && status == G2D_PENDING; ++i)
+    {
+        Device::sleep(&d, 100000);
+        status = registered_ops.single.poll_fence(&backend, ticket);
+    }
+    assert(status == G2D_OK && g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty());
+    std::printf("POLL_CLOCK backwards=%u bounded=1 no_sleep=1 PASS\n", unsigned(backwards));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !std::strcmp(argv[1], "--poll-model"))
+    {
+        poll_model(1000, 2);
+        for (const auto latency : {50000ULL, 150000ULL, 500000ULL, 2000000ULL})
+            poll_model(latency);
+        poll_clock_budget(false);
+        poll_clock_budget(true);
+        return 0;
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "--poll-posting-model"))
+    {
+        for (const auto latency : {1000ULL, 50000ULL, 150000ULL, 500000ULL, 2000000ULL})
+            poll_model(latency, 32, 230000);
+        return 0;
+    }
+    ordered_native_frame(0);
+    ordered_native_frame(1);
+    ordered_native_frame(2);
+    ordered_native_quarantine();
+    native_window_copy_groups(false);
+    native_window_copy_groups(true);
+    for (const uint64_t latency : {1000ULL, 150000ULL, 500000ULL, 2000000ULL})
+    {
+        disjoint_group_model(latency);
+        disjoint_group_model(latency, true);
+    }
+    independent_cursor_and_primary(false);
+    independent_cursor_and_primary(true);
     {
         Device          d;
         gpu::SkylakeGpu gpu;
@@ -1538,8 +2338,12 @@ int main()
     managed_backend(true);
     managed_backend(false, true);
     managed_backend(true, true);
+    for (const auto format : {G2D_RGBA8888, G2D_BGRA8888})
+        resident_device_frames(format);
     display_admission_and_changes();
     render_ownership_and_retry();
+    render_compute_sync_range();
+    ordered_clipped_render_group();
     backend_pixel_rejection_failures();
     dual_engine_quarantine();
     std::puts(

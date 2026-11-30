@@ -348,7 +348,7 @@ void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
 void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height);
 int do_xapi_RefreshWindow(uint64_t handle);
-int do_xapi_SetMsgProc(uint64_t handle, uint64_t func);
+int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags = 0);
 void do_xapi_GetSystemVersion(uint64_t str);
 uint64_t do_xapi_GetTime();
 void do_xapi_GetCurrentUser(uint64_t dst);

@@ -25,15 +25,18 @@ struct SvgaGuestSurface
 class SvgaGuest {
   public:
     G2DStatus initialize(VmwareSvga &device);
+    G2DStatus restart(VmwareSvga &device);
     G2DStatus create(const G2DSurfaceDesc &desc, SvgaGuestSurface **surface, bool scanout = false);
     G2DStatus create_constant_buffer(uint32_t bytes, SvgaGuestSurface **surface);
     G2DStatus release(SvgaGuestSurface *surface);
     G2DStatus upload(SvgaGuestSurface *surface, const G2DSurfaceView &view);
     G2DStatus upload_region(SvgaGuestSurface *surface, const G2DSurfaceView &view, const G2DRect &region);
+    G2DStatus upload_regions(SvgaGuestSurface *surface, const G2DSurfaceView &view, const G2DRect *regions,
+                             uint32_t count);
     G2DStatus download(SvgaGuestSurface *surface, const G2DRect &rect, G2DSurfaceView &view);
     G2DStatus clear(SvgaGuestSurface &surface, G2DColor color);
     G2DStatus copy(SvgaGuestSurface &dst, uint32_t x, uint32_t y, SvgaGuestSurface &src, const G2DRect &rect);
-    G2DStatus present(SvgaGuestSurface &surface, const G2DRect *damage = nullptr);
+    G2DStatus present(SvgaGuestSurface &surface, const G2DRect *regions = nullptr, uint32_t count = 1);
     G2DStatus stop();
     bool      healthy() const
     {
@@ -52,7 +55,7 @@ class SvgaGuest {
     VmwareSvga       *device_{};
     SvgaMemory        tables_[6]{};
     SvgaMob          *mobs_{}, *context_memory_{}, *render_views_{}, *shader_views_{};
-    SvgaGuestSurface *surfaces_{}, *front_{};
+    SvgaGuestSurface *surfaces_{}, *front_{}, *readback_{};
     uint32_t          mob_ids_[16]{}, surface_ids_[16]{};
     bool              published_{}, context_{}, screen_{}, ready_{}, fault_{};
     G2DStatus         create_mob(uint32_t bytes, SvgaMob **mob);

@@ -36,6 +36,8 @@ Kernel select(const IntelPixelDispatch &dispatch)
         case G2D_BLEND_LEGACY_SHEET: return kernel(kIntelPixel_haswell_sheet);
         case G2D_BLEND_LEGACY_COVERAGE: return kernel(kIntelPixel_haswell_coverage);
         case G2D_BLEND_LEGACY_PEEK: return kernel(kIntelPixel_haswell_peek);
+        case G2D_BLEND_LEGACY_SHEET_MASK: return kernel(kIntelPixel_haswell_sheet_mask);
+        case G2D_BLEND_LEGACY_PEEK_RESOLVE: return kernel(kIntelPixel_haswell_peek_resolve);
         default: return {};
         }
     if (dispatch.type == G2D_OP_BLIT) switch (dispatch.mode)
@@ -43,6 +45,7 @@ Kernel select(const IntelPixelDispatch &dispatch)
         case G2D_COPY_RGBA: return kernel(kIntelPixel_haswell_copy);
         case G2D_COPY_ALPHA_TEST: return kernel(kIntelPixel_haswell_alpha_test);
         case G2D_COPY_RGB_ZERO_ALPHA: return kernel(kIntelPixel_haswell_rgb_zero_alpha);
+        case G2D_COPY_RGB_OPAQUE: return kernel(kIntelPixel_haswell_copy_opaque);
         default: return {};
         }
     return {};

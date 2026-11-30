@@ -35,6 +35,7 @@ DCL TEMP[0..9]
 IMM[0] FLT32 {255.0, 0.5, 0.003921568627450980392, 0.0}
 IMM[1] UINT32 {0, 1, 2, 3}
 IMM[2] UINT32 {255, 127, 8, 1}
+IMM[3] UINT32 {4, 5, 128, 254}
 F2U TEMP[4], CONST[2]
 ADD TEMP[3].xy, IN[0].xyxy, CONST[0].xyxy
 MUL TEMP[3].xy, TEMP[3].xyxy, CONST[0].zwzw
@@ -66,9 +67,13 @@ UIF TEMP[5].xxxx
   UIF TEMP[5].xxxx
     MOV TEMP[2].w, IMM[1].xxxx
   ENDIF
+  USEQ TEMP[5].x, TEMP[4].yyyy, IMM[1].wwww
+  UIF TEMP[5].xxxx
+    MOV TEMP[2].w, IMM[2].xxxx
+  ENDIF
 ELSE
   USEQ TEMP[5].x, TEMP[4].yyyy, IMM[1].yyyy
-  USEQ TEMP[5].y, TEMP[4].yyyy, IMM[1].wwww
+  USGE TEMP[5].y, TEMP[4].yyyy, IMM[1].wwww
   OR TEMP[5].x, TEMP[5].xxxx, TEMP[5].yyyy
   UIF TEMP[5].xxxx
     INEG TEMP[6].y, TEMP[0].wwww
@@ -79,11 +84,25 @@ ELSE
     USHR TEMP[2].xyz, TEMP[2], IMM[2].zzzz
     MOV TEMP[2].w, TEMP[1].wwww
     USEQ TEMP[5].x, TEMP[4].yyyy, IMM[1].yyyy
+    USEQ TEMP[5].y, TEMP[4].yyyy, IMM[3].xxxx
+    OR TEMP[5].x, TEMP[5].xxxx, TEMP[5].yyyy
     UIF TEMP[5].xxxx
+      UIF TEMP[5].yyyy
+        USGE TEMP[5].z, TEMP[1].wwww, IMM[3].zzzz
+        UCMP TEMP[2].w, TEMP[5].zzzz, IMM[3].wwww, IMM[1].yyyy
+      ENDIF
       USEQ TEMP[5].x, TEMP[0].wwww, IMM[1].xxxx
       UCMP TEMP[2], TEMP[5].xxxx, TEMP[1], TEMP[2]
       USEQ TEMP[5].x, TEMP[0].wwww, IMM[2].xxxx
       UCMP TEMP[2], TEMP[5].xxxx, TEMP[0], TEMP[2]
+    ENDIF
+    USEQ TEMP[5].x, TEMP[4].yyyy, IMM[3].yyyy
+    UIF TEMP[5].xxxx
+      USEQ TEMP[5].y, TEMP[1].wwww, IMM[1].yyyy
+      USEQ TEMP[5].z, TEMP[1].wwww, IMM[3].wwww
+      OR TEMP[5].y, TEMP[5].yyyy, TEMP[5].zzzz
+      XOR TEMP[2].w, TEMP[1].wwww, IMM[1].yyyy
+      UCMP TEMP[2], TEMP[5].yyyy, TEMP[2], TEMP[1]
     ENDIF
   ELSE
     MOV TEMP[6].x, TEMP[0].wwww
@@ -250,14 +269,12 @@ G2DStatus VirglPixelPipeline::create_views(VirtioGpu &device, VirtioResource &re
     return status;
 }
 
-G2DStatus VirglPixelPipeline::unbind(VirtioGpu &device)
+uint32_t *VirglPixelPipeline::append_unbind(uint32_t *words)
 {
-    if (device.current_context() != context_index_ + 1) return G2D_INVALID;
-    uint32_t       storage[8], *out = storage;
     const uint32_t framebuffer[] = {0, 0}, views[] = {1, 0, 0, 0};
-    packet(out, 5, 0, framebuffer, 2);
-    packet(out, 10, 0, views, 4);
-    return device.execute_3d(storage, uint32_t(out - storage));
+    packet(words, 5, 0, framebuffer, 2);
+    packet(words, 10, 0, views, 4);
+    return words;
 }
 
 G2DStatus VirglPixelPipeline::release_views(VirtioGpu &device, VirtioResource &resource)
@@ -265,15 +282,12 @@ G2DStatus VirglPixelPipeline::release_views(VirtioGpu &device, VirtioResource &r
     if (!ready_ || !device.healthy()) return G2D_DEVICE_LOST;
     if (device.current_context() != context_index_ + 1) return G2D_INVALID;
     if (!resource.render_view[context_index_] && !resource.sampler_view[context_index_]) return G2D_OK;
-    uint32_t       storage[12], *out = storage;
+    uint32_t storage[kUnbindWords + 4];
     // Binding state owns references too. Drop it before destroying handles and detaching
     // the resource, otherwise the host context can retain textures past cache eviction.
-    const uint32_t framebuffer[] = {0, 0}, views[] = {1, 0, 0, 0};
-    packet(out, 5, 0, framebuffer, 2);
-    packet(out, 10, 0, views, 4);
+    uint32_t *out = append_unbind(storage);
     if (resource.render_view[context_index_]) packet(out, 3, 8, &resource.render_view[context_index_], 1);
     if (resource.sampler_view[context_index_]) packet(out, 3, 6, &resource.sampler_view[context_index_], 1);
-    if (out == storage) return G2D_OK;
     G2DStatus status = device.execute_3d(storage, uint32_t(out - storage));
     if (status == G2D_OK) resource.render_view[context_index_] = resource.sampler_view[context_index_] = 0;
     return status;

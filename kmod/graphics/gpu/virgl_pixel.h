@@ -9,7 +9,9 @@ class VirglPixelPipeline {
     G2DStatus initialize(VirtioGpu &device);
     G2DStatus create_views(VirtioGpu &device, VirtioResource &resource);
     G2DStatus release_views(VirtioGpu &device, VirtioResource &resource);
-    G2DStatus unbind(VirtioGpu &device);
+    static constexpr uint32_t kUnbindWords = 8;
+    // Caller reserves kUnbindWords to release framebuffer and sampler bindings.
+    static uint32_t *append_unbind(uint32_t *words);
     bool      ready() const
     {
         return ready_;

@@ -2,6 +2,7 @@
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
+extern void      write_serial_fmt(const char *, ...);
 
 namespace gpu {
 namespace {
@@ -11,6 +12,7 @@ constexpr uint32_t kEnable = 1U << 31, kWellState = 1U << 30;
 constexpr uint32_t kPrimary = 0x70180, kStride = 0x70188, kOffset = 0x701a4, kLive = 0x701ac;
 constexpr uint32_t kSurface = 0x7019c, kFlipTimeoutNs = 100000000, kFlipPollNs = 100000;
 constexpr uint32_t kSource = 0x6001c, kPower = 0x45400;
+constexpr uint32_t kCursor = 0x70080, kSprite = 0x70280, kPipeStride = 0x1000;
 constexpr uint32_t kFbc = 0x43208, kIps = 0x43408, kPsr = 0x64800, kPsrState = 0x64840;
 constexpr uint32_t kScanoutTailPages = 136, kScanoutAlignment = 256 * 1024;
 } // namespace
@@ -41,39 +43,45 @@ G2DStatus HaswellBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
     if (first < uint64_t(private_first) + private_pages && private_first < uint64_t(first) + pages)
         return G2D_UNSUPPORTED; // Never reinterpret a private render/guard page as scanout.
 
-    const auto     read    = [&](uint32_t offset) { return io.read(io.context, offset); };
-    const uint32_t control = read(kPrimary), format = (control >> 26) & 15, power = read(kPower);
-    if (!(control & kEnable) || (control & ((1U << 15) | (1U << 10) | (1U << 9))) ||
-        format != (desc.format == G2D_BGRA8888 ? 6U : 14U) || read(kStride) != desc.stride_bytes || read(kOffset) ||
-        read(kLive) != address || read(kSource) != ((desc.width - 1) << 16 | (desc.height - 1)) ||
+    const auto     read        = [&](uint32_t offset) { return io.read(io.context, offset); };
+    const uint32_t power       = read(kPower);
+    const uint32_t last_pipe   = power & kWellState ? 2 * kPipeStride : 0;
+    uint32_t       pipe_offset = 0, control = 0;
+    // Pipe A's plane registers are always accessible. Observe B/C only in the
+    // powered well, and keep the well state first in later validation.
+    register_count_ = 0;
+    remember(kPower, power, kWellState);
+    for (uint32_t offset = 0; offset <= last_pipe; offset += kPipeStride)
+    {
+        if (offset && !(read(kPower) & kWellState)) return G2D_UNSUPPORTED;
+        const uint32_t primary = read(kPrimary + offset), cursor = read(kCursor + offset);
+        const uint32_t sprite = read(kSprite + offset);
+        if ((cursor & 0x3f) || (sprite & kEnable)) return G2D_UNSUPPORTED;
+        if (primary & kEnable)
+        {
+            if (control) return G2D_UNSUPPORTED;
+            control     = primary;
+            pipe_offset = offset;
+        }
+        remember(kPrimary + offset, primary);
+        remember(kCursor + offset, cursor);
+        remember(kSprite + offset, sprite);
+    }
+    const uint32_t format = (control >> 26) & 15, size = (desc.width - 1) << 16 | (desc.height - 1);
+    if (!control || (pipe_offset && !(read(kPower) & kWellState)) ||
+        (control & ((1U << 15) | (1U << 10) | (1U << 9))) ||
+        format != (desc.format == G2D_BGRA8888 ? 6U : 14U) || read(kStride + pipe_offset) != desc.stride_bytes ||
+        read(kOffset + pipe_offset) || read(kLive + pipe_offset) != address || read(kSource + pipe_offset) != size ||
         (read(kFbc) & kEnable) || (read(kIps) & kEnable) || (read(kPsr) & kEnable) || (read(kPsrState) & (7U << 29)) ||
         bool(read(0x203c) & 1) != owned_render)
         return G2D_UNSUPPORTED;
-    // Preserve firmware color policy, but refuse any additional visible plane.
-    // B/C registers are in the switchable well: never read them while it is off.
-    const uint32_t cursor = read(0x70080), sprite = read(0x70280);
-    if ((cursor & 0x3f) || (sprite & kEnable)) return G2D_UNSUPPORTED;
-    register_count_ = 0;
-    remember(kPower, power, kWellState);
-    if (power & kWellState)
-        for (uint32_t base = 0x71000; base <= 0x72000; base += 0x1000)
-        {
-            const uint32_t primary = read(base + 0x180), cur = read(base + 0x80), spr = read(base + 0x280);
-            if ((primary & kEnable) || (cur & 0x3f) || (spr & kEnable)) return G2D_UNSUPPORTED;
-            remember(base + 0x180, primary);
-            remember(base + 0x80, cur);
-            remember(base + 0x280, spr);
-        }
-    remember(kPrimary, control);
-    remember(kStride, uint32_t(desc.stride_bytes));
-    remember(kOffset, 0);
-    remember(kSource, (desc.width - 1) << 16 | (desc.height - 1));
+    remember(kStride + pipe_offset, uint32_t(desc.stride_bytes));
+    remember(kOffset + pipe_offset, 0);
+    remember(kSource + pipe_offset, size);
     remember(kFbc, 0, kEnable);
     remember(kIps, 0, kEnable);
     remember(kPsr, 0, kEnable);
     remember(kPsrState, 0, 7U << 29);
-    remember(0x70080, cursor);
-    remember(0x70280, sprite);
 
     auto *entries = static_cast<uint32_t *>(malloc(uint64_t(pages) * 4));
     if (!entries) return G2D_NO_MEMORY;
@@ -108,15 +116,16 @@ G2DStatus HaswellBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         free(entries);
         return allocation_status;
     }
-    io_      = io;
-    table_   = table;
-    entries_ = entries;
-    arena_   = &arena;
+    io_                    = io;
+    table_                 = table;
+    entries_               = entries;
+    arena_                 = &arena;
     scanout_allocations_[0] = scanout_allocations[0];
     scanout_allocations_[1] = scanout_allocations[1];
-    first_   = first;
-    pages_   = pages;
-    target_  = {address, bytes, desc.width, desc.height, uint32_t(desc.stride_bytes), desc.format};
+    first_                 = first;
+    pages_                 = pages;
+    pipe_offset_           = pipe_offset;
+    target_                = {address, bytes, desc.width, desc.height, uint32_t(desc.stride_bytes), desc.format};
     for (uint32_t i = 0; i < 2; ++i)
         scanouts_[i] = {scanout_allocations_[i]->address, bytes, desc.width, desc.height,
                         uint32_t(desc.stride_bytes), desc.format};
@@ -135,6 +144,7 @@ G2DStatus HaswellBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         else return release_status;
         close_after_stop();
     }
+    else write_serial_fmt("gpu haswell display: selected firmware pipe=%c\n", 'A' + int(pipe_offset / kPipeStride));
     return result;
 }
 
@@ -156,28 +166,36 @@ G2DStatus HaswellBootDisplay::validate() const
     const G2DStatus result = validate_static();
     if (result != G2D_OK || flip_uncertain_) return result == G2D_OK ? G2D_DEVICE_LOST : result;
     const uint64_t expected = front_ < 2 ? scanouts_[front_].address : target_.address;
-    return io_.read(io_.context, kLive) == expected ? G2D_OK : G2D_DEVICE_LOST;
+    return io_.read(io_.context, kLive + pipe_offset_) == expected ? G2D_OK : G2D_DEVICE_LOST;
+}
+
+G2DStatus HaswellBootDisplay::flip_and_wait(uint32_t address)
+{
+    if (pipe_offset_ && !(io_.read(io_.context, kPower) & kWellState)) return G2D_DEVICE_LOST;
+    flip_uncertain_ = true;
+    io_.write(io_.context, kSurface + pipe_offset_, address);
+    const uint64_t start = io_.now(io_.context);
+    for (;;)
+    {
+        // A power loss after arming leaves the new live address unknown.
+        // Preserve both scanout slots until restoration can be confirmed.
+        if (pipe_offset_ && !(io_.read(io_.context, kPower) & kWellState)) return G2D_DEVICE_LOST;
+        if (io_.read(io_.context, kLive + pipe_offset_) == address) return G2D_OK;
+        const uint64_t now = io_.now(io_.context);
+        if (now < start || now - start >= kFlipTimeoutNs) return G2D_TIMED_OUT;
+        io_.sleep(io_.context, kFlipPollNs);
+    }
 }
 
 G2DStatus HaswellBootDisplay::flip_to_scanout(uint32_t index)
 {
     if (index >= 2 || !configured()) return G2D_INVALID;
     G2DStatus result = validate();
+    if (result != G2D_OK || front_ == index) return result;
+    result = flip_and_wait(uint32_t(scanouts_[index].address));
     if (result != G2D_OK) return result;
-    if (front_ == index) return G2D_OK;
-    io_.write(io_.context, kSurface, uint32_t(scanouts_[index].address));
-    const uint64_t start = io_.now(io_.context);
-    while (io_.read(io_.context, kLive) != scanouts_[index].address)
-    {
-        const uint64_t now = io_.now(io_.context);
-        if (now < start || now - start >= kFlipTimeoutNs)
-        {
-            flip_uncertain_ = true;
-            return G2D_TIMED_OUT;
-        }
-        io_.sleep(io_.context, kFlipPollNs);
-    }
     front_ = index;
+    flip_uncertain_ = false;
     return validate();
 }
 
@@ -189,17 +207,10 @@ G2DStatus HaswellBootDisplay::restore_firmware()
     // Keep the private scanout pinned until the restored address and the
     // display snapshot both survive a post-flip check. A failed check remains
     // retryable by stop().
-    flip_uncertain_ = true;
-    io_.write(io_.context, kSurface, uint32_t(target_.address));
-    const uint64_t start = io_.now(io_.context);
-    while (io_.read(io_.context, kLive) != target_.address)
-    {
-        const uint64_t now = io_.now(io_.context);
-        if (now < start || now - start >= kFlipTimeoutNs) return G2D_TIMED_OUT;
-        io_.sleep(io_.context, kFlipPollNs);
-    }
+    result = flip_and_wait(uint32_t(target_.address));
+    if (result != G2D_OK) return result;
     result = validate_static();
-    if (result != G2D_OK || io_.read(io_.context, kLive) != target_.address)
+    if (result != G2D_OK || io_.read(io_.context, kLive + pipe_offset_) != target_.address)
         return result == G2D_OK ? G2D_DEVICE_LOST : result;
     front_          = ~uint32_t(0);
     flip_uncertain_ = false;
@@ -218,6 +229,6 @@ void HaswellBootDisplay::close_after_stop()
     front_   = ~uint32_t(0);
     flip_uncertain_ = false;
     scanout_initialized_[0] = scanout_initialized_[1] = false;
-    first_ = pages_ = register_count_ = 0;
+    first_ = pages_ = register_count_ = pipe_offset_ = 0;
 }
 } // namespace gpu

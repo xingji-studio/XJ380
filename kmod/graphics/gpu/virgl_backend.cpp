@@ -1,4 +1,5 @@
 #include "virgl_backend.h"
+#include <graphics/diagnostic_log.h>
 extern void write_serial_fmt(const char *, ...);
 
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -137,11 +138,24 @@ G2DStatus VirglBackend::initialize(const GpuPciDevice &pci)
 {
     G2DStatus status = device_.start(pci);
     if (status != G2D_OK) return status;
+    return initialize_renderer();
+}
+
+G2DStatus VirglBackend::restart()
+{
+    if (checked_ || display_installed_) return G2D_BUSY;
+    const G2DStatus status = device_.restart();
+    if (status != G2D_OK) return status;
+    return initialize_renderer();
+}
+
+G2DStatus VirglBackend::initialize_renderer()
+{
     write_serial_fmt("gpu virgl: device ready width=%u height=%u\n", device_.width(), device_.height());
     display_width_  = device_.width();
     display_height_ = device_.height();
     if (!format_supported(G2D_RGBA8888)) return G2D_UNSUPPORTED; // The tiny fill palette uses RGBA.
-    status = pixels_.initialize(device_);
+    G2DStatus status = pixels_.initialize(device_);
     if (status != G2D_OK && status != G2D_UNSUPPORTED) return status;
     write_serial_fmt("gpu virgl: pixel pipeline status=%d\n", int(status));
     status   = self_test();
@@ -224,40 +238,62 @@ G2DStatus VirglBackend::self_test()
         append(G2D_OP_BLIT, G2D_COPY_ALPHA_TEST, src, {0, 0, 19, 1}, 0, 6);
         append(G2D_OP_BLIT, G2D_COPY_RGB_ZERO_ALPHA, src, {0, 1, 19, 1}, 0, 7);
     }
-    for (uint32_t i = 0; i < count && status == G2D_OK; ++i)
-    {
-        const auto  &op = operations[i];
-        G2DOperation reference{
-            op.type,           op.mode,  &expected, op.src ? (op.src == src ? &source : &expected) : nullptr,
-            op.rect,           op.dst_x, op.dst_y,  op.color,
-            op.alpha_threshold};
-        status = g2d_execute(&reference);
-    }
-    G2DDriverFence ticket{uint64_t(-2), 1};
-    if (status == G2D_OK) status = encode(operations, count, ticket);
-    if (status == G2D_PENDING)
-    {
-        // First program compilation gets a longer deadline than steady-state rendering.
-        uint64_t started = gpu_now_ns();
-        do
+    const auto verify_operations = [&](uint64_t sequence, bool &mismatch) {
+        G2DStatus status = G2D_OK;
+        for (uint32_t i = 0; i < count && status == G2D_OK; ++i)
         {
-            status = device_.poll(ticket);
-            if (status != G2D_PENDING) break;
-            gpu_sleep_ns(100000ULL);
-        } while (gpu_now_ns() - started < 5000000000ULL);
-        if (status == G2D_PENDING) status = G2D_TIMED_OUT;
-    }
-    if (status == G2D_OK) status = device_.download(dst, {0, 0, dst_desc.width, dst_desc.height}, actual);
-    if (status == G2D_OK)
-        for (uint32_t i = 0; i < dst_bytes; ++i)
-            if (static_cast<const uint8_t *>(expected.pixels)[i] != static_cast<const uint8_t *>(actual.pixels)[i])
+            const auto  &op = operations[i];
+            G2DOperation reference{
+                op.type,           op.mode,  &expected, op.src ? (op.src == src ? &source : &expected) : nullptr,
+                op.rect,           op.dst_x, op.dst_y,  op.color,
+                op.alpha_threshold};
+            status = g2d_execute(&reference);
+        }
+        G2DDriverFence ticket{uint64_t(-2), checked_ ? 3 : sequence};
+        if (status == G2D_OK) status = encode(operations, count, ticket);
+        if (status == G2D_PENDING)
+        {
+            // First program compilation gets a longer deadline than steady-state rendering.
+            uint64_t started = gpu_now_ns();
+            do
             {
-                write_serial_fmt("gpu virgl: self-test byte=%u actual=%u expected=%u\n", i,
-                                 unsigned(static_cast<const uint8_t *>(actual.pixels)[i]),
-                                 unsigned(static_cast<const uint8_t *>(expected.pixels)[i]));
-                status = G2D_DEVICE_LOST;
-                break;
-            }
+                status = device_.poll(ticket);
+                if (status != G2D_PENDING) break;
+                gpu_sleep_ns(100000ULL);
+            } while (gpu_now_ns() - started < 5000000000ULL);
+            if (status == G2D_PENDING) status = G2D_TIMED_OUT;
+        }
+        if (status == G2D_OK) status = device_.download(dst, {0, 0, dst_desc.width, dst_desc.height}, actual);
+        if (status == G2D_OK)
+            for (uint32_t i = 0; i < dst_bytes; ++i)
+                if (static_cast<const uint8_t *>(expected.pixels)[i] != static_cast<const uint8_t *>(actual.pixels)[i])
+                {
+                    write_serial_fmt("gpu virgl: self-test byte=%u actual=%u expected=%u\n", i,
+                                     unsigned(static_cast<const uint8_t *>(actual.pixels)[i]),
+                                     unsigned(static_cast<const uint8_t *>(expected.pixels)[i]));
+                    mismatch = true;
+                    status = G2D_DEVICE_LOST;
+                    break;
+                }
+        return status;
+    };
+    bool mismatch = false;
+    if (status == G2D_OK) status = verify_operations(1, mismatch);
+    if (status == G2D_OK && !checked_ && pixels_.ready())
+    {
+        count = 0;
+        // Compare the encoded tags on the left, and the resolved RGB and
+        // restored alpha on the right of the same private target.
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, src, {0, 0, 9, 8}, 1, 1);
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, src, {0, 0, 9, 8}, 12, 1);
+        append(G2D_OP_BLIT, G2D_COPY_RGB_OPAQUE, src, {2, 1, 3, 8}, 14, 1);
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK_RESOLVE, src, {1, 2, 9, 8}, 12, 1);
+        status = verify_operations(2, mismatch);
+        peek_mask_checked_ = status == G2D_OK;
+        write_serial_fmt("gpu virgl: Peek mask self-test status=%d\n", int(status));
+        // A completed mismatch only rejects the optional mask path.
+        if (mismatch) status = G2D_OK;
+    }
     if (status != G2D_OK)
     {
         write_serial_fmt("gpu virgl: self-test status=%d\n", int(status));
@@ -273,10 +309,11 @@ G2DStatus VirglBackend::install()
 {
     if (!device_.has_3d() || !checked_) return G2D_UNSUPPORTED;
     G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "virtio-gpu-virgl",
-                       G2D_CAP_FILL | G2D_CAP_BLIT | (pixels_.ready() ? G2D_CAP_COMPOSITE : 0)};
+                       G2D_CAP_FILL | G2D_CAP_BLIT | (pixels_.ready() ? G2D_CAP_COMPOSITE : 0) |
+                           (peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
     G2DDriverOps  single{
         G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce};
-    G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, nullptr};
+    G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, upload_region, upload_regions};
     return g2d_register_driver3(&desc, &ops, this);
 }
 
@@ -284,11 +321,14 @@ G2DStatus VirglBackend::query(void *context, const G2DCommand *command)
 {
     auto &self = *static_cast<VirglBackend *>(context);
     if (!self.device_.healthy()) return G2D_DEVICE_LOST;
+    const auto copy_limit = self.peek_mask_checked_ ? G2D_COPY_RGB_OPAQUE : G2D_COPY_RGB_ZERO_ALPHA;
     if (!command ||
         (command->type != G2D_OP_FILL && command->type != G2D_OP_BLIT && command->type != G2D_OP_COMPOSITE) ||
         (command->type == G2D_OP_BLIT &&
-         (command->mode > G2D_COPY_RGB_ZERO_ALPHA || (command->mode != G2D_COPY_RGBA && !self.pixels_.ready()))) ||
-        (command->type == G2D_OP_COMPOSITE && (!self.pixels_.ready() || command->mode > G2D_BLEND_LEGACY_PEEK)))
+         (command->mode > copy_limit || (command->mode != G2D_COPY_RGBA && !self.pixels_.ready()))) ||
+        (command->type == G2D_OP_COMPOSITE &&
+         (!self.pixels_.ready() || command->mode > (self.peek_mask_checked_ ? G2D_BLEND_LEGACY_PEEK_RESOLVE
+                                                                           : G2D_BLEND_LEGACY_PEEK))))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc dst{}, src{};
     if (g2d_surface_describe(command->dst, &dst) != G2D_OK) return G2D_INVALID;
@@ -310,8 +350,9 @@ G2DStatus VirglBackend::query(void *context, const G2DCommand *command)
 G2DStatus VirglBackend::install_display()
 {
     if (!display_pixels_.ready()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, nullptr};
-    G2DStatus           status = g2d_register_display(this, &ops);
+    const G2DDisplayRegionOps ops{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage}, present_regions};
+    G2DStatus status = g2d_register_display(this, &ops.display);
     if (status == G2D_OK) display_installed_ = true;
     return status;
 }
@@ -329,16 +370,35 @@ G2DStatus VirglBackend::configure_display(uint32_t width, uint32_t height)
 
 G2DStatus VirglBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
 {
+    return present_damage(context, object, desc, nullptr);
+}
+
+G2DStatus VirglBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc,
+                                       const G2DRect *damage)
+{
+    return present_regions(context, object, desc, damage, 1);
+}
+
+G2DStatus VirglBackend::present_regions(void *context, void *object, const G2DSurfaceDesc *desc,
+                                       const G2DRect *regions, uint32_t count)
+{
     auto &self = *static_cast<VirglBackend *>(context);
     if (!self.device_.healthy()) return G2D_DEVICE_LOST;
     if (!object || !desc) return G2D_INVALID;
     if (desc->width != self.display_width_ || desc->height != self.display_height_) return G2D_UNSUPPORTED;
     if (uint64_t(desc->width) * desc->height > 8U * 1024 * 1024) return G2D_UNSUPPORTED;
+    const G2DRect full{0, 0, desc->width, desc->height};
+    const auto changed = g2d_display_damage(*desc, self.display_checked_ ? regions : nullptr, count);
+    // The core supplies full damage after a source switch. Both private slots
+    // miss the new pixels; each catches up independently before being displayed.
+    for (auto &stale : self.scanout_damage_) stale.add(changed);
+
     ContextRestore restore{self.device_, self.device_.current_context()};
     G2DStatus      selected = self.device_.select_context(2);
     if (selected != G2D_OK) return selected;
     auto            &source = *static_cast<VirtioResource *>(object);
     VirtioResource *&back   = self.scanout_[self.scanout_slot_];
+    auto            &stale  = self.scanout_damage_[self.scanout_slot_];
     if (!back || back->desc.width != desc->width || back->desc.height != desc->height ||
         back->desc.format != G2D_RGBA8888)
     {
@@ -350,33 +410,37 @@ G2DStatus VirglBackend::present(void *context, void *object, const G2DSurfaceDes
         G2DStatus       status      = self.device_.create(packed, true, 10 | (1U << 18), &replacement);
         if (status != G2D_OK) return status;
         self.retire(back); // This slot is no longer bound after the previous fenced SET_SCANOUT.
-        back = replacement;
+        back  = replacement;
+        stale = {};
+        stale.add(full);
         if (!self.device_.healthy()) return G2D_DEVICE_LOST;
     }
     G2DStatus status = self.display_pixels_.create_views(self.device_, source);
     if (status == G2D_OK) status = self.display_pixels_.create_views(self.device_, *back);
     if (status != G2D_OK) return status;
-    uint32_t           storage[128];
-    G2DDriverOperation operation{
-        sizeof(G2DDriverOperation),
-        G2D_OP_BLIT,
-        G2D_COPY_RGBA,
-        back,
-        &source,
-        {0, 0, desc->width, desc->height},
-        0,
-        0,
-        {},
-        0
-    };
-    uint32_t *words = self.display_pixels_.draw(storage, operation, *back, source, source, 0, 0, 0, 0, desc->width,
-                                                desc->height, true);
-    status          = self.device_.execute_3d(storage, uint32_t(words - storage));
-    if (status != G2D_OK) return status;
-    // A completed draw still leaves source sampler references in context binding state.
-    // Drop those references before handing display ownership to the frontend or the core
-    // cache. The next render explicitly binds its own framebuffer and texture inputs.
-    status = self.display_pixels_.unbind(self.device_);
+    uint32_t storage[128 * G2DScanoutDamage::capacity + VirglPixelPipeline::kUnbindWords];
+    uint32_t *words = storage;
+    uint64_t copied_pixels = 0;
+    for (uint32_t i = 0; i < stale.count; ++i)
+    {
+        const auto &area = stale.regions[i];
+        const G2DDriverOperation operation{sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, back, &source,
+                                           area, area.x, area.y, {}, 0};
+        words = self.display_pixels_.draw(words, operation, *back, source, source, area.x, area.y, area.x, area.y,
+                                          area.width, area.height, true);
+        copied_pixels += g2d_damage_pixels(area);
+    }
+    // The scanout draw and removal of its bindings retire under the same fence.
+    // The core may evict the source as soon as presentation returns.
+    words = VirglPixelPipeline::append_unbind(words);
+    // The first presentation validates pixels and render context isolation.
+    // Exclude that one-time device admission from steady-state timings.
+    const bool timed = self.display_checked_;
+    VirtioDrawTiming draw_timing{};
+    const uint64_t draw_started = timed ? gpu_now_ns() : 0;
+    status = self.device_.execute_3d(storage, uint32_t(words - storage), G2D_DEVICE_TIMEOUT_NS,
+                                     timed ? &draw_timing : nullptr);
+    const uint64_t draw_finished = timed ? gpu_now_ns() : 0;
     if (status != G2D_OK) return status;
     if (!self.display_checked_)
     {
@@ -384,10 +448,33 @@ G2DStatus VirglBackend::present(void *context, void *object, const G2DSurfaceDes
         if (status != G2D_OK) return status;
     }
     // Rendering completion retires the source. SET_SCANOUT/FLUSH completion establishes
-    // the new binding; both private buffers remain alive until a safe replacement/reset.
-    status = self.device_.present(back);
+    // the new binding. The frontend still receives a full flush after the
+    // slot switch; only the GPU copy into that slot is restricted to damage.
+    VirtioScanoutTiming timing{};
+    status = self.device_.present(back, 0, timed ? &timing : nullptr);
     if (status == G2D_OK)
     {
+        if (timed && draw_finished >= draw_started)
+            graphics_diagnostics_printf("VIRGL_OUTPUT pixels=%llu regions=%u draw_us=%llu set_us=%llu flush_us=%llu "
+                                       "fence=%llu sleeps=%u sleep_us=%llu\n",
+                                       (unsigned long long)copied_pixels, stale.count,
+                                       (unsigned long long)((draw_finished - draw_started) / 1000),
+                                       (unsigned long long)(timing.set_ns / 1000),
+                                       (unsigned long long)(timing.flush_ns / 1000),
+                                       (unsigned long long)draw_timing.fence, draw_timing.sleeps,
+                                       (unsigned long long)(draw_timing.sleep_ns / 1000));
+        const auto &first = stale.regions[0];
+        if (stale.count > 1 || first.width != full.width || first.height != full.height)
+        {
+            __atomic_add_fetch(&self.partial_scanout_pixels_, copied_pixels, __ATOMIC_RELAXED);
+            if (!self.display_partial_reported_)
+            {
+                write_serial_fmt("gpu virgl: partial scanout copy x=%d y=%d width=%u height=%u display=%ux%u regions=%u\n",
+                                 first.x, first.y, first.width, first.height, full.width, full.height, stale.count);
+                self.display_partial_reported_ = true;
+            }
+        }
+        stale = {};
         self.scanout_slot_ ^= 1;
         if (!self.display_checked_)
         {
@@ -405,21 +492,28 @@ G2DStatus VirglBackend::present(void *context, void *object, const G2DSurfaceDes
 G2DStatus VirglBackend::validate_display_copy(VirtioResource &source, VirtioResource &back)
 {
     uint64_t bytes  = uint64_t(back.desc.width) * back.desc.height * 4;
-    auto    *pixels = static_cast<uint8_t *>(malloc(bytes));
+    auto    *pixels = static_cast<uint8_t *>(malloc(bytes * 2));
     if (!pixels) return G2D_NO_MEMORY;
+    G2DSurfaceDesc packed = source.desc;
+    packed.stride_bytes  = uint64_t(packed.width) * 4;
+    G2DSurfaceView expected{packed, pixels + bytes, bytes, G2D_ACCESS_READ_WRITE};
     G2DSurfaceView observed{back.desc, pixels, bytes, G2D_ACCESS_READ_WRITE};
-    G2DStatus      status = device_.download(&back, {0, 0, back.desc.width, back.desc.height}, observed);
+    // A resident composition can be newer than its private CPU transfer backing.
+    // Validate this one-time display copy against fenced GPU snapshots, not an
+    // implicit CPU checkpoint. Later frames never enter this readback self-test.
+    G2DStatus status = device_.download(&source, {0, 0, packed.width, packed.height}, expected);
+    if (status == G2D_OK)
+        status = device_.download(&back, {0, 0, back.desc.width, back.desc.height}, observed);
     if (status == G2D_OK)
     {
-        // Managed rendering keeps a complete CPU checkpoint in the private packed backing.
         // Compare RGB after format conversion; physical display output is always opaque.
-        const auto *expected = static_cast<const uint8_t *>(source.backing.data);
+        const auto *input = static_cast<const uint8_t *>(expected.pixels);
         for (uint64_t i = 0; i < bytes; i += 4)
         {
             uint32_t red  = source.desc.format == G2D_BGRA8888 ? 2 : 0;
             uint32_t blue = red ^ 2;
-            if (pixels[i] != expected[i + red] || pixels[i + 1] != expected[i + 1] ||
-                pixels[i + 2] != expected[i + blue] || pixels[i + 3] != 255)
+            if (pixels[i] != input[i + red] || pixels[i + 1] != input[i + 1] ||
+                pixels[i + 2] != input[i + blue] || pixels[i + 3] != 255)
             {
                 write_serial_fmt("gpu virgl: display copy self-test pixel=%u failed\n", unsigned(i / 4));
                 status = G2D_DEVICE_LOST;
@@ -427,6 +521,7 @@ G2DStatus VirglBackend::validate_display_copy(VirtioResource &source, VirtioReso
             }
         }
     }
+    if (status == G2D_OK) write_serial_fmt("gpu virgl: display copy self-test status=0 source=gpu\n");
     free(pixels);
     return status;
 }
@@ -470,6 +565,30 @@ void VirglBackend::retire(VirtioResource *resource)
 G2DStatus VirglBackend::upload(void *context, void *object, const G2DSurfaceView *host)
 {
     return host ? static_cast<VirglBackend *>(context)->device_.upload(static_cast<VirtioResource *>(object), *host)
+                : G2D_INVALID;
+}
+
+G2DStatus VirglBackend::upload_region(void *context, void *object, const G2DSurfaceView *host, const G2DRect *rect)
+{
+    if (!host || !rect) return G2D_INVALID;
+    auto     &self   = *static_cast<VirglBackend *>(context);
+    G2DStatus status = self.device_.upload_region(static_cast<VirtioResource *>(object), *host, *rect);
+    if (status == G2D_OK && !self.partial_upload_reported_ &&
+        (rect->width < host->desc.width || rect->height < host->desc.height))
+    {
+        self.partial_upload_reported_ = true;
+        write_serial_fmt("gpu virgl: partial texture upload x=%d y=%d width=%u height=%u surface=%ux%u bytes=%llu\n",
+                         rect->x, rect->y, rect->width, rect->height, host->desc.width, host->desc.height,
+                         (unsigned long long)rect->width * rect->height * 4);
+    }
+    return status;
+}
+
+G2DStatus VirglBackend::upload_regions(void *context, void *object, const G2DSurfaceView *host, const G2DRect *regions,
+                                      uint32_t count)
+{
+    return host ? static_cast<VirglBackend *>(context)->device_.upload_regions(
+                      static_cast<VirtioResource *>(object), *host, regions, count)
                 : G2D_INVALID;
 }
 
@@ -631,7 +750,7 @@ G2DStatus VirglBackend::quiesce(void *context)
 
 G2DStatus VirglBackend::stop()
 {
-    checked_           = false;
+    checked_ = peek_mask_checked_ = false;
     display_installed_ = false;
     display_checked_   = false;
     G2DStatus status   = device_.stop();
@@ -649,7 +768,10 @@ G2DStatus VirglBackend::stop()
         device_.release(resource);
         resource = nullptr;
     }
-    scanout_slot_ = 0;
+    scanout_damage_[0] = scanout_damage_[1] = {};
+    scanout_slot_                          = 0;
+    display_partial_reported_              = false;
+    partial_upload_reported_               = false;
     pixels_.reset();
     display_pixels_.reset();
     return G2D_OK;

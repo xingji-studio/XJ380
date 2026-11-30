@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "État du système",
   "desktop.ui.time": "Heure",
   "desktop.ui.trash": "Corbeille",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Bienvenue dans XJ380\nFaites un clic droit sur le bureau pour modifier la disposition des widgets."
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "Bienvenue dans XJ380\nFaites un clic droit sur le bureau pour modifier la disposition des widgets.",
+  "desktop.ui.launch_failed": "Impossible d’ouvrir l’application",
+  "desktop.ui.check_application": "Vérifiez le fichier de l’application et ses droits d’accès."
 }

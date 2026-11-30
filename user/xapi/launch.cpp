@@ -5,6 +5,8 @@
 #include "./include/xshortcut.h"
 #include "./include/xpermissions.h"
 #include <sys/stat.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 static int64_t launch_shortcut(char *path, char *argv[])
 {
@@ -25,8 +27,72 @@ static int64_t launch_shortcut(char *path, char *argv[])
         char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", target, NULL};
         return xj380_launch_desktop_entry(args[0], args);
     }
-    bool executable = extension && (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf"));
-    return xj380_launch_desktop_entry(target, executable ? argv : NULL);
+    char *forwarded[257] = {};
+    unsigned count = 0;
+    for (; argv && argv[count]; ++count)
+    {
+        if (count == 256) return -E2BIG;
+        forwarded[count] = count == 0 && !strcmp(argv[count], path) ? target : argv[count];
+    }
+    return xj380_launch_desktop_entry(target, argv ? forwarded : NULL);
+}
+
+static const char *linux_application_working_directory(const char *cwd, char *home, size_t capacity)
+{
+    static const char *application_roots[] = {"/apps/system", "/apps/builtin"};
+    home[0] = 0;
+    const char *environment_home = getenv("HOME");
+    if (environment_home && environment_home[0] == '/' && strlen(environment_home) < capacity)
+        strcpy(home, environment_home);
+    if (!home[0])
+    {
+        UserInfo owner = {};
+        xapi_GetCurrentUser(&owner);
+        if (owner.name[0] && strlen(owner.name) + 7 < capacity)
+        {
+            strcpy(home, "/users/");
+            strcat(home, owner.name);
+        }
+    }
+    if (home[0] == '/')
+    {
+        for (const char *root : application_roots)
+        {
+            size_t length = strlen(root);
+            if (!strncmp(cwd, root, length) && (cwd[length] == '/' || cwd[length] == '\0'))
+            {
+                return home;
+            }
+        }
+    }
+    return cwd;
+}
+
+static int64_t launch_linux_application(char *path, char *argv[], bool desktop_file = false)
+{
+    char cwd[4096], absolute[4096];
+    if (!getcwd(cwd, sizeof(cwd))) return -errno;
+    size_t prefix = path[0] == '/' ? 0 : strlen(cwd);
+    size_t length = strlen(path);
+    if (prefix + (prefix ? 1 : 0) + length >= sizeof(absolute)) return -ENAMETOOLONG;
+    if (prefix) { memcpy(absolute, cwd, prefix); absolute[prefix++] = '/'; }
+    memcpy(absolute + prefix, path, length + 1);
+    char service[] = "/apps/system/linux-gui/linux-gui.elf";
+    char *mode = const_cast<char *>(desktop_file ? "--desktop-file" : "--desktop");
+    char home[128];
+    char *working_directory = const_cast<char *>(linux_application_working_directory(cwd, home, sizeof(home)));
+    char *arguments[261] = {service, mode, working_directory, absolute, NULL};
+    unsigned used = 4;
+    // Native callers historically use both full argv and argument-only argv.
+    // Construct Linux argv[0] once, without parsing a shell command string.
+    unsigned first = argv && argv[0] && !strcmp(argv[0], path) ? 1 : 0;
+    for (unsigned i = first; argv && argv[i]; ++i)
+    {
+        if (used == 260) return -E2BIG;
+        arguments[used++] = argv[i];
+    }
+    arguments[used] = NULL;
+    return (int64_t)xapi_RunArgs(service, arguments);
 }
 
 extern "C" int64_t xj380_launch_desktop_entry(char *path, char *argv[])
@@ -50,8 +116,31 @@ extern "C" int64_t xj380_launch_desktop_entry(char *path, char *argv[])
         if (!strcmp(path, component)) return (int64_t)xapi_SpawnInherited(path, argv);
 
     const char *extension = strrchr(path, '.');
-    if (argv || (extension && (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf"))))
-        return (int64_t)xapi_RunArgs(path, argv);
+    if (extension && !strcasecmp(extension, ".desktop")) return launch_linux_application(path, argv, true);
+    if (extension && (!strcasecmp(extension, ".mp3") || !strcasecmp(extension, ".wav")))
+    {
+        char absolute[XJ380_SHORTCUT_PATH_MAX];
+        if (path[0] != '/')
+        {
+            if (!getcwd(absolute, sizeof(absolute))) return -errno;
+            size_t prefix = strlen(absolute);
+            if (prefix > 1) ++prefix;
+            size_t length = strlen(path);
+            if (length >= sizeof(absolute) - prefix) return -ENAMETOOLONG;
+            absolute[prefix - 1] = '/';
+            memcpy(absolute + prefix, path, length + 1);
+            path = absolute;
+        }
+        char executable[] = "/apps/builtin/audio-player/audio-player.elf";
+        char *arguments[] = {executable, path, NULL};
+        return (int64_t)xapi_RunArgs(executable, arguments);
+    }
+    int kind = xj380_probe_executable(path);
+    if (kind < 0) return kind;
+    if (kind == XLAUNCH_LINUX) return launch_linux_application(path, argv);
+    if (kind == XLAUNCH_NATIVE) return (int64_t)xapi_RunArgs(path, argv);
+    if (extension && (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf")))
+        return -ENOEXEC;
     xapi_Run(path); // Document association launches also always start a Visitor.
     return 0;
 }

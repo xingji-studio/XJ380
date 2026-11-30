@@ -234,6 +234,7 @@ struct Bounds
 struct Paint
 {
     SHEET *sheet;
+    SHEET_BUFFER *overlay;
     int64_t origin_x, origin_y;
     int left, top, right, bottom;
     SHEET_BUFFER color;
@@ -260,8 +261,28 @@ bool paint_glyph(Paint &paint, stbtt_fontinfo *info, float scale, int glyph, int
         for (int64_t col = left; col < right; ++col) {
             unsigned char alpha = mask[(row - gy - y0) * width + col - gx - x0];
             if (!alpha) { continue; }
-            size_t index = (size_t)row * paint.sheet->width + col;
-            pixels[index] = LCD_AlphaBlend(paint.color, pixels[index], alpha);
+            if (paint.overlay)
+            {
+                auto &pixel = paint.overlay[(row - paint.top) * (paint.right - paint.left) + col - paint.left];
+                // Fold glyph coverage into source alpha with the same rounding as LCD_AlphaBlend.
+                const uint8_t effective = (uint32_t(paint.color.a) * alpha + 127) / 255;
+                if (effective)
+                {
+                    // Overlapping glyphs must round each blend against the real destination.
+                    // Reject the overlay before recording any of it and let the caller draw on CPU.
+                    if (pixel.a)
+                    {
+                        free(mask);
+                        return false;
+                    }
+                    pixel = {paint.color.r, paint.color.g, paint.color.b, effective};
+                }
+            }
+            else
+            {
+                size_t index = (size_t)row * paint.sheet->width + col;
+                pixels[index] = LCD_AlphaBlend(paint.color, pixels[index], alpha);
+            }
             paint.dirty.add((int)(col - paint.origin_x), (int)(row - paint.origin_y),
                             (int)(col - paint.origin_x + 1), (int)(row - paint.origin_y + 1));
         }
@@ -407,6 +428,12 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
                    const TTFFontFace *selected)
 {
+    return ttf_text_draw(sheet, request, text, metrics, selected, nullptr);
+}
+
+bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
+                   const TTFFontFace *selected, TTFTextComposite composite)
+{
     XTextMetrics local_metrics;
     if (!metrics) { metrics = &local_metrics; }
     if (!sheet || !sheet->buffer || !request || !valid_style(&request->style, selected != nullptr)) return false;
@@ -432,9 +459,41 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
         if (right < paint.right) { paint.right = (int)right; }
         if (bottom < paint.bottom) { paint.bottom = (int)bottom; }
     }
+    if (composite)
+    {
+        // Bound the allocation by visible ink. Large runs retain the ordinary CPU path.
+        constexpr uint64_t maximum_overlay_pixels = 65536;
+        const int64_t ink_left = paint.origin_x + metrics->ink_left, ink_top = paint.origin_y + metrics->ink_top;
+        const int64_t ink_right = paint.origin_x + metrics->ink_right, ink_bottom = paint.origin_y + metrics->ink_bottom;
+        const int64_t left = ink_left > paint.left ? ink_left : paint.left;
+        const int64_t top = ink_top > paint.top ? ink_top : paint.top;
+        const int64_t right = ink_right < paint.right ? ink_right : paint.right;
+        const int64_t bottom = ink_bottom < paint.bottom ? ink_bottom : paint.bottom;
+        if (left >= right || top >= bottom || !paint.color.a)
+        {
+            paint.dirty.publish(metrics);
+            return true;
+        }
+        const uint64_t count = uint64_t(right - left) * uint64_t(bottom - top);
+        if (count > maximum_overlay_pixels) return false;
+        paint.overlay = static_cast<SHEET_BUFFER *>(calloc(count, sizeof(SHEET_BUFFER)));
+        if (!paint.overlay) return false;
+        paint.left = int(left);
+        paint.top = int(top);
+        paint.right = int(right);
+        paint.bottom = int(bottom);
+    }
     XTextMetrics drawn;
-    if (!get_font_metrics(resolved, lease.face, &drawn) ||
-        !layout(resolved, lease.face.info, text, &drawn, &paint)) { return false; }
+    bool success = get_font_metrics(resolved, lease.face, &drawn) &&
+                   layout(resolved, lease.face.info, text, &drawn, &paint);
+    if (paint.overlay)
+    {
+        if (success && paint.dirty.valid)
+            success = composite(sheet, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                                paint.overlay);
+        free(paint.overlay);
+    }
+    if (!success) return false;
     paint.dirty.publish(metrics);
     if (paint.dirty.valid) { metrics->ink_left += shift; metrics->ink_right += shift; }
     return true;

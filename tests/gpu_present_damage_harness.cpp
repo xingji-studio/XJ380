@@ -4,13 +4,18 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <string>
 
 #include <fbdev.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/accel2d_device_frame.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
+#include <serial_overlay.h>
 
 #include "internal.h"
+#include "../kmod/graphics/gpu/cursor_handoff.h"
+#include "../kmod/graphics/gpu/display_patch.h"
 
 enum class Output
 {
@@ -34,7 +39,7 @@ struct G2DFence
 
 struct CpuOutput
 {
-    G2DStatus upload(void *, const G2DSurfaceView &)
+    G2DStatus upload(void *, const G2DSurfaceView &, const gpu::DisplayPatch *)
     {
         assert(false);
         return G2D_INVALID;
@@ -44,7 +49,7 @@ struct CpuOutput
         assert(false);
         return G2D_INVALID;
     }
-    G2DStatus present_cpu(const G2DSurfaceView &, const G2DRect *)
+    G2DStatus present_cpu(const G2DSurfaceView &, const G2DRect *, const gpu::DisplayPatch *)
     {
         assert(false);
         return G2D_INVALID;
@@ -57,13 +62,32 @@ struct TestDisplayState
     FrameBufferConfig        mirror{};
     struct
     {
-        uint16_t vendor{};
+        uint16_t vendor{}, device{};
     } pci;
     CpuOutput               virtio_cpu, vmware_cpu;
+    struct {
+        bool take_trace(gpu::IntelBatchTime &) { return false; }
+        uint64_t dropped_traces() { return 0; }
+    } skylake;
     void                   *cpu_scanout{};
     G2DSurface             *surface{};
     G2DFence               *pending{};
+    G2DSurface             *composed_surface{}, *overlay_surface{}, *overlay_output{};
+    G2DFence               *overlay_pending{};
+    G2DRect                 composed_damage{};
+    uint64_t                composed_damage_generation{}, overlay_framebuffer_generation{}, overlay_present_generation{};
+    bool                    composed_damage_pending{}, composed_resync_requested{}, overlay_output_pending{};
+    bool                    composed_present_waiting{};
+    bool                    overlay_output_valid{};
+    struct { G2DFence *merge{}; } direct_overlay;
+    bool                    cpu_rebuild_pending{};
+    uint64_t                cpu_rebuild_generation{};
     GraphicsPerfStamp        pending_performance{};
+    struct
+    {
+        uint64_t started_ns{}, submitted_ns{}, completed_ns{}, generation{};
+        bool active{}, presented{};
+    } direct_frame;
     GraphicsGpuPresentStats present_stats{};
     Output                  output{Output::Accelerated};
     uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
@@ -72,8 +96,15 @@ struct TestDisplayState
 };
 
 static TestDisplayState     state;
+static gpu::FrameTimingTracker frame_timing;
+static gpu::CursorHandoff cursor_handoff;
+static std::vector<std::string> timing_lines;
 static G2DFence             completion;
 static uint64_t             now_ns, framebuffer_version, overlay_version;
+static constexpr SerialOverlayRect overlay_bounds{900, 600, 1000, 650};
+static constexpr uint32_t overlay_stride = 100 * 4;
+static uint8_t overlay_pixels[overlay_stride * 50];
+static bool overlay_visible;
 static FbdevDamageRect      accumulated_damage;
 static bool                 damage_pending, worker = true;
 static unsigned             takes, submissions, recoveries;
@@ -82,6 +113,22 @@ static uint64_t             capabilities = G2D_CAP_BLIT;
 static std::vector<uint8_t> last_frame;
 static uint64_t             last_stride;
 static void (*after_take)();
+struct SHEET_INFO;
+static SHEET_INFO *sht_img{};
+static void refresh_part_sheet(SHEET_INFO *, int, int, int, int) { assert(false); }
+bool graphics_permissions_active() { return false; }
+extern "C" bool serial_overlay_present_frame(SerialOverlayFrame *frame)
+{
+    if (!overlay_visible) return false;
+    *frame = {overlay_bounds, overlay_pixels, overlay_stride};
+    return true;
+}
+bool fbdev_take_present_update(FbdevPresentUpdate *) { assert(false); return false; }
+G2DStatus g2d_submit_device_frame(const G2DCommand *, uint32_t, G2DFence *const *, uint32_t, G2DFence **)
+{
+    assert(false); // GPU-only overlays are exercised by the production-queue fixture.
+    return G2D_INVALID;
+}
 
 uint64_t gpu_now_ns()
 {
@@ -160,9 +207,25 @@ void g2d_fence_release(G2DFence *fence)
 }
 
 template <class... Args>
-void write_serial_fmt(const char *, Args...)
+void graphics_diagnostics_printf(const char *format, Args... args)
 {
+    char line[1024];
+    std::snprintf(line, sizeof(line), format, args...);
+    if (!std::strncmp(line, "FRAME_TIME ", 11)) timing_lines.emplace_back(line);
 }
+
+template <typename... Args>
+void write_serial_fmt(const char *format, Args... args)
+{
+    char line[1024];
+    if constexpr (sizeof...(Args))
+        std::snprintf(line, sizeof(line), format, args...);
+    else
+        std::snprintf(line, sizeof(line), "%s", format);
+    assert(std::strncmp(line, "FRAME_TIME", 10) && std::strncmp(line, "INTEL_BATCH", 11));
+}
+
+bool graphics_diagnostics_start() { return true; }
 static void begin_recovery()
 {
     ++recoveries;
@@ -195,8 +258,12 @@ struct Fixture
     {
         assert(!state.surface && !completion.surface);
         state               = {};
+        frame_timing = {};
+        cursor_handoff = {};
+        timing_lines.clear();
         now_ns              = 1000000000;
         framebuffer_version = overlay_version = 1;
+        overlay_visible = false;
         accumulated_damage                    = {};
         damage_pending                        = false;
         takes = submissions = recoveries = 0;
@@ -260,8 +327,21 @@ struct Fixture
     {
         for (uint32_t y = rect.y1; y < rect.y2; ++y)
             for (uint32_t x = rect.x1; x < rect.x2; ++x)
-                for (uint32_t channel = 0; channel < 4; ++channel)
-                    expected[(y * width + x) * 4 + channel] = mirror[y * pitch + x * 4 + channel];
+            {
+                const uint8_t *pixel = mirror.data() + y * pitch + x * 4;
+                if (overlay_visible && x >= overlay_bounds.x1 && x < overlay_bounds.x2 &&
+                    y >= overlay_bounds.y1 && y < overlay_bounds.y2)
+                    pixel = overlay_pixels + (y - overlay_bounds.y1) * overlay_stride + (x - overlay_bounds.x1) * 4;
+                std::memcpy(expected.data() + (y * width + x) * 4, pixel, 4);
+            }
+    }
+
+    void paint_panel(uint8_t seed)
+    {
+        overlay_visible = true;
+        for (size_t i = 0; i < sizeof(overlay_pixels); ++i)
+            overlay_pixels[i] = uint8_t(seed + i * 7);
+        ++overlay_version;
     }
 
     void check_frame()
@@ -396,7 +476,7 @@ static void test_failures_force_complete_retry()
     fixture.publish(first);
     auto invalid   = mirror_view();
     invalid.access = 0;
-    assert(present_accelerated(invalid, false) == G2D_INVALID);
+    assert(present_accelerated(invalid, false, {}) == G2D_INVALID);
     assert(!state.accelerated_copy_valid && state.present_stats.copy_failures == 1);
     fixture.paint(second, 67);
     fixture.publish(second);
@@ -462,15 +542,14 @@ static void test_overlay_missing_invalid_and_other_backends()
         fixture.finish();
         fixture.paint({2, 2, 30, 30}, 131);
         fixture.publish({2, 2, 30, 30});
-        ++overlay_version;
+        fixture.paint_panel(44);
         fixture.expect({0, 0, Fixture::width, Fixture::height});
         step();
         fixture.check_frame();
         assert(state.present_stats.full_copies == 3 && !state.present_stats.partial_copies);
         fixture.finish();
         const uint64_t generation = framebuffer_version;
-        fixture.paint({900, 600, 1000, 650}, 207);
-        ++overlay_version; // Serial output can change the mirror without any fbdev damage.
+        fixture.paint_panel(207); // Panel-only updates must leave the mirror alone.
         fixture.expect({0, 0, Fixture::width, Fixture::height});
         step();
         fixture.check_frame();
@@ -518,6 +597,24 @@ static void test_publication_during_snapshot()
     assert(state.present_stats.partial_copies == 2 && !damage_pending);
 }
 
+static void test_cursor_waits_for_visible_scene()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    fixture.first();
+    fixture.publish({1, 1, 2, 2}); step(); // An older primary present is still in flight.
+    cursor_handoff.allow(true);
+    cursor_handoff.separate(true);
+    graphics_gpu_frame_started(now_ns);
+    fixture.publish({0, 0, Fixture::width, Fixture::height});
+    gpu::FrameTime full{}; full.full = true;
+    graphics_gpu_frame_ready(full);
+    assert(!cursor_handoff.visible());
+    fixture.finish(); // Retires the old frame, queues the newer cursor-free scene.
+    assert(!cursor_handoff.visible() && state.pending);
+    fixture.finish();
+    assert(cursor_handoff.visible() && !state.pending);
+}
+
 static void test_small_compose_policy()
 {
     Fixture fixture(G2D_RGBA8888);
@@ -532,6 +629,17 @@ static void test_small_compose_policy()
     assert(!graphics_gpu_prefer_cpu_compose(1024));
     state.output = Output::Accelerated;
     state.pci.vendor = 0x8086;
+    state.pci.device = 0x1916;
+    assert(graphics_gpu_prefer_copy_groups());
+    state.pci.device = 0x1616;
+    assert(!graphics_gpu_prefer_copy_groups());
+    state.pci.device = 0x1916;
+    worker           = false;
+    assert(!graphics_gpu_prefer_copy_groups());
+    worker       = true;
+    state.output = Output::FirmwareRender;
+    assert(!graphics_gpu_prefer_copy_groups());
+    state.output = Output::Accelerated;
     assert(graphics_gpu_prefer_cpu_compose(1) && graphics_gpu_prefer_cpu_compose(16384));
     assert(!graphics_gpu_prefer_cpu_compose(0) && !graphics_gpu_prefer_cpu_compose(16385));
     for (uint16_t vendor : {uint16_t(0x1af4)})
@@ -583,15 +691,30 @@ static void test_firmware_pixels_and_health()
             assert(state.present_stats.full_copies == 3 && state.present_stats.damage_fallbacks >= 1);
             fixture.paint(first, 202);
             fixture.publish(first);
-            ++overlay_version;
+            fixture.paint_panel(190);
             fixture.expect({0, 0, Fixture::width, Fixture::height});
             step();
             fixture.check_firmware();
             assert(state.present_stats.full_copies == 4);
 
+            // Draw through the covered region and see the panel, then
+            // suppress it without a new fbdev publication and see the patch.
+            const FbdevDamageRect covered{905, 604, 909, 616};
+            fixture.paint(covered, 122);
+            fixture.publish(covered);
+            fixture.expect(covered);
+            step();
+            fixture.check_firmware();
+            const auto generation = framebuffer_version;
+            overlay_visible = false;
+            fixture.expect({0, 0, Fixture::width, Fixture::height});
+            step();
+            fixture.check_firmware();
+            assert(framebuffer_version == generation && state.present_stats.full_copies == 5);
+
             auto invalid   = mirror_view();
             invalid.access = 0;
-            assert(present_firmware(invalid, nullptr) == G2D_INVALID);
+            assert(present_firmware(invalid, nullptr, {}) == G2D_INVALID);
             assert(state.present_stats.copy_failures == 1);
             capabilities = 0;
             step();
@@ -600,8 +723,65 @@ static void test_firmware_pixels_and_health()
         }
 }
 
+static void test_frame_time_handoff()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    gpu::FrameTime frame{};
+    frame.request.add(now_ns - 5000000, true);
+    frame.started_ns = now_ns - 4000000;
+    frame.ready_ns = now_ns;
+    frame.width = Fixture::width;
+    frame.height = Fixture::height;
+    frame.full = true;
+    graphics_gpu_frame_ready(frame);
+    step();
+    assert(state.pending && timing_lines.empty());
+    frame.request = {};
+    frame.request.add(now_ns, false);
+    frame.started_ns = frame.ready_ns = now_ns;
+    frame.full = false;
+    fixture.publish({0, 0, Fixture::width, Fixture::height});
+    graphics_gpu_frame_ready(frame);
+    step(); // A newer frame cannot retire the pending older timing record.
+    assert(timing_lines.empty());
+    fixture.finish();
+    assert(timing_lines.empty());
+    fixture.finish();
+    assert(timing_lines.empty()); // Completion does not cause extra overlay rendering during sampling.
+    now_ns += 600000000;
+    step();
+    assert(timing_lines.size() == 2 && timing_lines[0].find("kind=full") != std::string::npos);
+    assert(timing_lines[0].find("endpoint=gpu-fence-observed") != std::string::npos);
+    assert(timing_lines.size() == 2 && timing_lines[1].find("kind=large") != std::string::npos);
+    assert(timing_lines[1].find("status=0") != std::string::npos);
+}
+
+static void test_legacy_frame_time_completion()
+{
+    Fixture fixture(G2D_RGBA8888, 0x8086);
+    state.output = Output::None;
+    gpu::FrameTime frame{};
+    frame.request.add(now_ns - 5000000, true);
+    frame.started_ns = now_ns - 4000000;
+    frame.ready_ns = now_ns;
+    frame.width = Fixture::width;
+    frame.height = Fixture::height;
+    frame.full = true;
+    graphics_gpu_frame_ready(frame);
+    assert(!state.pending && !submissions && timing_lines.empty());
+    now_ns += 600000000;
+    step();
+    assert(timing_lines.size() == 1);
+    assert(timing_lines[0].find("endpoint=cpu-copy-complete") != std::string::npos);
+    assert(timing_lines[0].find("total_us=5000 ") != std::string::npos);
+    assert(timing_lines[0].find("ready_to_submit_us=0 ") != std::string::npos);
+    assert(timing_lines[0].find("present_observed_us=0 ") != std::string::npos);
+}
+
 int main()
 {
+    test_frame_time_handoff();
+    test_legacy_frame_time_completion();
     test_pixels_and_counters(G2D_RGBA8888);
     test_pixels_and_counters(G2D_BGRA8888);
     test_pixels_and_counters(G2D_RGBA8888, 0x8086);
@@ -611,6 +791,7 @@ int main()
     test_rejected_submission_is_a_failure();
     test_overlay_missing_invalid_and_other_backends();
     test_publication_during_snapshot();
+    test_cursor_waits_for_visible_scene();
     test_small_compose_policy();
     test_firmware_pixels_and_health();
     std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "

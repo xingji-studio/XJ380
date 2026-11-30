@@ -42,6 +42,8 @@ using WINDOWLSP = WINDOWLS *;
 
 DEPENDENCIES = r"""
 mouse_dec ms_dec {};
+static uint64_t ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_input_sequence;
+static uint64_t ps2_current_irq_identity;
 MouseType type = Standard;
 int mouse_x = 0, mouse_y = 0;
 static uint8_t g_ps2_mouse_buttons, g_usb_mouse_buttons;
@@ -55,6 +57,8 @@ static int wheel_multiplier = 1;
 static std::vector<int> wheel_inputs;
 struct Applied { int x, y, buttons, scroll; uint8_t down, up; };
 static std::vector<Applied> applied;
+uint64_t nanoTime() { return 1000000000ULL; }
+static void cancel_pointer_clicks() { ms_dec.first_click = ms_dec.double_click = false; }
 static int get_hor() { return 100; }
 static int get_ver() { return 80; }
 static void hide_snap_preview() { ++hidden_previews; }
@@ -301,6 +305,8 @@ class GraphicsMouseInputTests(unittest.TestCase):
             harness = work / "mouse.cpp"
             harness.write_text("\n".join([PREFIX, state[0], kind[0], DEPENDENCIES, *functions, HARNESS]))
             executable = work / "mouse"
+            (work / "graphics").mkdir(parents=True, exist_ok=True)
+            (work / "graphics/cadence_policy.h").write_text("#pragma once\n#include <stdint.h>\ninline uint64_t graphics_cadence_policy_identity(){return 0;}\n")
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-g", "-pthread",
                             "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-I" + str(work), "-idirafter", str(ROOT / "include"),

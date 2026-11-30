@@ -15,7 +15,7 @@ struct GraphicsDelayedDevice
         std::vector<uint8_t> pixels;
     };
     bool                      complete{}, fail_download{}, active{};
-    unsigned                  live{}, batches{}, executed{}, quiesces{};
+    unsigned                  live{}, batches{}, executed{}, quiesces{}, downloads{};
     const G2DDriverOperation *commands{};
     uint32_t                  count{};
     G2DDriverFence            ticket{};
@@ -60,6 +60,7 @@ struct GraphicsDelayedDevice
     {
         auto &device = self(context);
         assert(!device.active);
+        ++device.downloads;
         if (device.fail_download)
         {
             std::memset(view->pixels, 0xb7, view->bytes / 2);

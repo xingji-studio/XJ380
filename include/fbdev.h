@@ -18,6 +18,16 @@ struct FbdevDamageRect
 // target since the previous call. A false result means the caller must update
 // the full framebuffer conservatively.
 bool fbdev_take_present_damage(FbdevDamageRect *damage);
+struct FbdevPresentUpdate
+{
+    FbdevDamageRect damage;
+    uint64_t generation;
+    // A bounding union need not contain valid new pixels in its interior.
+    bool exact, complete;
+};
+// The GPU-only display owner needs publication provenance as well as bounds.
+// This consumes the same pending update as fbdev_take_present_damage.
+bool fbdev_take_present_update(FbdevPresentUpdate *update);
 // Worker-owned display takeover. Target layout must match GOP; descriptors and
 // pixel storage remain alive for the boot, including after replacement. Writers
 // only copy RAM/mark damage; they never invoke a GPU or wait for its worker.

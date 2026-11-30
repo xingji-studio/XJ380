@@ -1,6 +1,9 @@
 #include "vmware_backend.h"
 #include <efi/fbc.h>
 #include <openxj380/socket.h>
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+#include <graphics/diagnostic_log.h>
+#endif
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
@@ -103,20 +106,40 @@ G2DStatus VmwareBackend::install()
 {
     if (!checked_ || !healthy()) return G2D_UNSUPPORTED;
     const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "vmware-svga-dx",
-                             G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+                             G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE |
+                                 (peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
     const G2DDriverOps  single{
         G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce};
-    const G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, upload_region};
+    const G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, upload_region, upload_regions};
     return g2d_register_driver3(&desc, &ops, this);
+}
+
+G2DStatus VmwareBackend::restart()
+{
+    if (checked_ || display_installed_) return G2D_BUSY;
+    G2DStatus status = transport_.restart();
+    if (status == G2D_OK) status = guest_.restart(transport_);
+    if (status == G2D_OK) status = pixels_.initialize(guest_);
+    if (status == G2D_OK) status = self_test();
+    checked_ = status == G2D_OK && guest_.healthy();
+    if (!checked_)
+    {
+        stop();
+        return status == G2D_OK ? G2D_DEVICE_LOST : status;
+    }
+    return G2D_OK;
 }
 
 G2DStatus VmwareBackend::query(void *context, const G2DCommand *command)
 {
-    if (!static_cast<VmwareBackend *>(context)->healthy()) return G2D_DEVICE_LOST;
+    const auto &self = *static_cast<VmwareBackend *>(context);
+    if (!self.healthy()) return G2D_DEVICE_LOST;
+    const auto blend_limit = self.peek_mask_checked_ ? G2D_BLEND_LEGACY_PEEK_RESOLVE : G2D_BLEND_LEGACY_PEEK;
+    const auto copy_limit = self.peek_mask_checked_ ? G2D_COPY_RGB_OPAQUE : G2D_COPY_RGB_ZERO_ALPHA;
     if (!command ||
         (command->type != G2D_OP_FILL && command->type != G2D_OP_BLIT && command->type != G2D_OP_COMPOSITE) ||
-        (command->type == G2D_OP_BLIT && command->mode > G2D_COPY_RGB_ZERO_ALPHA) ||
-        (command->type == G2D_OP_COMPOSITE && command->mode > G2D_BLEND_LEGACY_PEEK))
+        (command->type == G2D_OP_BLIT && command->mode > copy_limit) ||
+        (command->type == G2D_OP_COMPOSITE && command->mode > blend_limit))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc dst{}, src{};
     if (g2d_surface_describe(command->dst, &dst) != G2D_OK) return G2D_INVALID;
@@ -168,6 +191,14 @@ G2DStatus VmwareBackend::upload_region(void *context, void *object, const G2DSur
                : G2D_INVALID;
 }
 
+G2DStatus VmwareBackend::upload_regions(void *context, void *object, const G2DSurfaceView *view, const G2DRect *regions,
+                                        uint32_t count)
+{
+    return view ? static_cast<VmwareBackend *>(context)->guest_.upload_regions(
+                      static_cast<SvgaGuestSurface *>(object), *view, regions, count)
+                : G2D_INVALID;
+}
+
 G2DStatus VmwareBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)
 {
     return rect && view ? static_cast<VmwareBackend *>(context)->guest_.download(
@@ -204,8 +235,8 @@ G2DStatus VmwareBackend::encode(const G2DDriverOperation *operations, uint32_t c
         const auto &op = operations[i];
         if (op.struct_size < sizeof(op) || !op.dst ||
             (op.type != G2D_OP_FILL && (!op.src || (op.type != G2D_OP_BLIT && op.type != G2D_OP_COMPOSITE))) ||
-            (op.type == G2D_OP_BLIT && op.mode > G2D_COPY_RGB_ZERO_ALPHA) ||
-            (op.type == G2D_OP_COMPOSITE && op.mode > G2D_BLEND_LEGACY_PEEK))
+            (op.type == G2D_OP_BLIT && op.mode > G2D_COPY_RGB_OPAQUE) ||
+            (op.type == G2D_OP_COMPOSITE && op.mode > G2D_BLEND_LEGACY_PEEK_RESOLVE))
             return G2D_UNSUPPORTED;
         Region region = clip(op);
         if (op.type == G2D_OP_FILL || !region.width || !region.height) continue;
@@ -274,7 +305,7 @@ G2DStatus VmwareBackend::encode(const G2DDriverOperation *operations, uint32_t c
             *words++ = 4;
             *words++ = uint32_t(-1);
         }
-        status = transport_.submit_context(storage, uint32_t(words - storage), 1, ticket);
+        status = transport_.submit_context(storage, uint32_t(words - storage), 1, ticket, true);
     }
     free(storage);
     return status;
@@ -305,8 +336,9 @@ G2DStatus VmwareBackend::configure_display(uint32_t width, uint32_t height)
 G2DStatus VmwareBackend::install_display()
 {
     if (!checked_ || !healthy()) return G2D_DEVICE_LOST;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
-    G2DStatus           status = g2d_register_display(this, &ops);
+    const G2DDisplayRegionOps ops{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage}, present_regions};
+    G2DStatus status = g2d_register_display(this, &ops.display);
     if (status == G2D_OK) display_installed_ = true;
     return status;
 }
@@ -319,44 +351,55 @@ G2DStatus VmwareBackend::present(void *context, void *object, const G2DSurfaceDe
 G2DStatus VmwareBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc,
                                         const G2DRect *requested_damage)
 {
+    return present_regions(context, object, desc, requested_damage, 1);
+}
+
+G2DStatus VmwareBackend::present_regions(void *context, void *object, const G2DSurfaceDesc *desc,
+                                         const G2DRect *regions, uint32_t count)
+{
     auto &self = *static_cast<VmwareBackend *>(context);
     if (!self.healthy()) return G2D_DEVICE_LOST;
     if (!object || !desc) return G2D_INVALID;
     if (desc->width != self.display_width() || desc->height != self.display_height()) return G2D_UNSUPPORTED;
-    const G2DRect full{0, 0, desc->width, desc->height};
-    G2DRect       damage = requested_damage ? *requested_damage : full;
-    if (damage.x < 0 || damage.y < 0 || !damage.width || !damage.height ||
-        uint64_t(damage.x) + damage.width > desc->width || uint64_t(damage.y) + damage.height > desc->height)
-        damage = full;
-
-    // Keep both private scanouts at the same source version. The next alternating
-    // buffer can therefore consume this frame's union without missing an older update.
-    if (!self.scanout_valid_[0] || !self.scanout_valid_[1]) damage = full;
-    for (uint32_t slot = 0; slot < 2; ++slot)
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const uint64_t present_started = gpu_now_ns();
+#endif
+    // After an acknowledged flip the next slot is one frame behind. Copy its
+    // missing regions and this frame's changes without drawing into the front.
+    const G2DDamage previous = self.scanout_damage_;
+    self.scanout_damage_ = {}; // An unsuccessful present requires a complete retry.
+    const auto damage = g2d_display_damage(*desc, previous.count ? regions : nullptr, count);
+    auto *&back = self.scanout_[self.scanout_slot_];
+    G2DScanoutDamage copies{};
+    copies.add(damage);
+    if (!back)
     {
-        auto *&scanout = self.scanout_[slot];
-        if (!scanout)
-        {
-            G2DSurfaceDesc packed = *desc;
-            packed.format         = G2D_RGBA8888;
-            packed.alpha_mode     = G2D_ALPHA_OPAQUE;
-            packed.stride_bytes   = uint64_t(desc->width) * 4;
-            G2DStatus status      = self.guest_.create(packed, &scanout, true);
-            if (status != G2D_OK) return status;
-        }
+        G2DSurfaceDesc packed = *desc;
+        packed.format         = G2D_RGBA8888;
+        packed.alpha_mode     = G2D_ALPHA_OPAQUE;
+        packed.stride_bytes   = uint64_t(desc->width) * 4;
+        const G2DStatus status = self.guest_.create(packed, &back, true);
+        if (status != G2D_OK) return status;
+        copies.add({0, 0, desc->width, desc->height});
     }
-    auto                    &source = *static_cast<SvgaGuestSurface *>(object);
-    const G2DDriverOperation op{sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, self.scanout_[0], &source,
-                                damage, 0, 0, {}, 0};
-    // Both scanouts have the same format and dimensions, so their opaque copy
-    // uses identical constants. Upload once and retire both draws and unbinding
-    // with one fence rather than seven synchronous protocol round trips.
+    copies.add(previous);
+
+    auto &source = *static_cast<SvgaGuestSurface *>(object);
+    const G2DDriverOperation op{sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, back, &source,
+                                damage.regions[0], 0, 0, {}, 0};
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const uint64_t constants_started = gpu_now_ns();
+#endif
     G2DStatus status = self.pixels_.constants(0, op, 0, 0, 0, 0, true);
     if (status == G2D_OK) status = self.pixels_.upload_constants();
-    uint32_t  stream[128];
+    if (status != G2D_OK) return status;
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const uint64_t constants_finished = gpu_now_ns();
+#endif
+    uint32_t  stream[64 * G2DScanoutDamage::capacity];
     uint32_t *words = stream;
-    for (uint32_t slot = 0; slot < 2; ++slot)
-        words = self.pixels_.draw(words, 0, *self.scanout_[slot], source, source, damage);
+    for (uint32_t i = 0; i < copies.count; ++i)
+        words = self.pixels_.draw(words, 0, *back, source, source, copies.regions[i]);
     // Clear every source binding in the same ordered stream. Completion still
     // proves the display owns its pixels before the core may evict the source.
     const uint32_t invalid = uint32_t(-1);
@@ -364,22 +407,29 @@ G2DStatus VmwareBackend::present_damage(void *context, void *object, const G2DSu
                             invalid, 1148, 20, 0, 2, invalid, 0, 0};
     for (uint32_t word : unbind)
         *words++ = word;
-    if (status == G2D_OK) status = self.transport_.execute_context(stream, uint32_t(words - stream), 1);
-    if (status != G2D_OK)
-    {
-        self.scanout_valid_[0] = self.scanout_valid_[1] = false;
-        return status;
-    }
-
-    auto *back = self.scanout_[self.scanout_slot_];
-    status     = self.guest_.present(*back, &damage);
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const uint64_t draw_started = gpu_now_ns();
+#endif
+    status = self.transport_.execute_context(stream, uint32_t(words - stream), 1);
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+    const uint64_t draw_finished = gpu_now_ns();
+#endif
+    // The screen target has already seen the catch-up regions on the previous
+    // flip. Notify it only about the new damage.
+    if (status == G2D_OK) status = self.guest_.present(*back, damage.regions, damage.count);
     if (status == G2D_OK)
     {
-        self.scanout_valid_[0] = self.scanout_valid_[1] = true;
+        self.scanout_damage_ = damage;
         self.scanout_slot_ ^= 1;
+#ifdef XJ380_SVGA_TIMING_EXPERIMENT
+        graphics_diagnostics_printf("SVGA_OUTPUT begin_ns=%llu constants_begin_ns=%llu constants_end_ns=%llu "
+                                    "draw_begin_ns=%llu draw_end_ns=%llu done_ns=%llu copies=%u damage=%u\n",
+                                    (unsigned long long)present_started, (unsigned long long)constants_started,
+                                    (unsigned long long)constants_finished, (unsigned long long)draw_started,
+                                    (unsigned long long)draw_finished, (unsigned long long)gpu_now_ns(),
+                                    unsigned(copies.count), unsigned(damage.count));
+#endif
     }
-    else
-        self.scanout_valid_[0] = self.scanout_valid_[1] = false;
     return status;
 }
 
@@ -390,7 +440,7 @@ G2DStatus VmwareBackend::quiesce(void *context)
 
 G2DStatus VmwareBackend::stop()
 {
-    checked_ = display_installed_ = false;
+    checked_ = display_installed_ = peek_mask_checked_ = false;
     G2DStatus status              = guest_.stop();
     if (status == G2D_OK) status = transport_.stop();
     if (status != G2D_OK) return status;
@@ -405,8 +455,8 @@ G2DStatus VmwareBackend::stop()
         if (status == G2D_OK) status = guest_.release(surface);
         if (status == G2D_OK) surface = nullptr;
     }
-    scanout_slot_ = 0;
-    scanout_valid_[0] = scanout_valid_[1] = false;
+    scanout_slot_   = 0;
+    scanout_damage_ = {};
     return status;
 }
 } // namespace gpu

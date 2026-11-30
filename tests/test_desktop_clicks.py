@@ -25,6 +25,7 @@ PREFIX = r"""
 #include <cstdint>
 #include <ctime>
 #include "include/user/settings.h"
+#include "include/xpointer.h"
 using UINT64 = uint64_t;
 enum { MSG_LBUTTON, MSG_RBUTTON, MSG_CRL, MSG_LBUTTON_PRESS, MSG_MOVE };
 static int g_last_click_icon = -1;
@@ -82,6 +83,15 @@ static void click(int x = 55, int y = 65)
     desktop_MessagePrcor(MSG_LBUTTON_PRESS, x, y);
     now_ns += 30000000ULL;
     desktop_MessagePrcor(MSG_LBUTTON, x, y);
+}
+
+static void timed_click(UINT64 captured_ns, int x = 55, int y = 65)
+{
+    static UINT64 sequence;
+    desktop_MessagePrcor(xpointer_message_type(MSG_LBUTTON_PRESS, ++sequence), captured_ns,
+                        xpointer_message_position(x, y));
+    desktop_MessagePrcor(xpointer_message_type(MSG_LBUTTON, ++sequence), captured_ns + 30000000ULL,
+                        xpointer_message_position(x, y));
 }
 
 static void reset()
@@ -199,6 +209,21 @@ int main()
         click();
         assert(launches == (interval < 1000000000ULL ? 1U : 0U));
     }
+
+    // The callback clock can fail or jump while captured input remains valid.
+    reset(); clock_failed = true;
+    timed_click(0); now_ns += 3000000000ULL; timed_click(150000000ULL);
+    assert(launches == 1);
+    timed_click(300000000ULL); assert(launches == 1);
+    reset();
+    timed_click(1000000000ULL); timed_click(2200000000ULL); assert(launches == 0);
+    timed_click(2350000000ULL); assert(launches == 1);
+    reset();
+    timed_click(1000000000ULL);
+    desktop_MessagePrcor(xpointer_message_type(MSG_POINTER_CANCEL, 99), 1100000000ULL, 0);
+    timed_click(1150000000ULL); assert(launches == 0);
+    timed_click(1300000000ULL); assert(launches == 1);
+    clock_failed = false;
 }
 """
 

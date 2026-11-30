@@ -19,16 +19,25 @@ class SkylakeGpu {
     G2DStatus   release(IntelSurface *surface);
     G2DStatus   upload(IntelSurface *surface, const G2DSurfaceView &source);
     G2DStatus   upload_region(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect &rect);
+    G2DStatus upload_regions(IntelSurface *surface, const G2DSurfaceView &source, const G2DRect *regions,
+                            uint32_t count);
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
-    G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr);
+    G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
+    bool cursor_available() const { return display_.cursor_available(); }
+    G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
+    { return display_.update_cursor(rgba, width, height, x, y, visible); }
+    G2DStatus stop_cursor() { return display_.stop_cursor(); }
     G2DStatus   submit(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
     G2DStatus   enable_render();
     // Retire only our acknowledged RCS context. Keep the tested BCS ring,
     // forcewake references, GGTT arena and firmware display owner intact.
     G2DStatus   disable_render();
     G2DStatus   prepare_compute(uint32_t pages, IntelComputeStorage *storage);
-    G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
+    // The address and page count describe the state referenced by this batch.
+    // A fence-only submission has no commands or compute state.
+    G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket,
+                             uint64_t compute_address, uint32_t compute_pages);
     bool        render_enabled() const
     {
         return render_enabled_;
@@ -44,6 +53,12 @@ class SkylakeGpu {
     bool firmware_output_preserved() const
     {
         return firmware_output_preserved_;
+    }
+    // Address/layout restoration permits a complete CPU redraw after stop;
+    // it does not assert that a lost GPU-only frame was copied back.
+    bool firmware_output_restored() const
+    {
+        return firmware_output_restored_;
     }
     bool display_configured() const
     {
@@ -68,10 +83,10 @@ class SkylakeGpu {
     uint64_t            present_sequence_{};
     // Each private scanout can be two versions old. Retire only the damage
     // copied into a slot after that slot has successfully become visible.
-    G2DRect             scanout_damage_[2]{};
+    G2DScanoutDamage    scanout_damage_[2]{};
     bool                flushopt_{};
     bool                acquired_{}, power_{}, render_power_{}, running_{}, fault_{}, firmware_output_preserved_{},
-        firmware_frame_saved_{};
+        firmware_frame_saved_{}, firmware_output_restored_{};
     bool                render_enabled_{}, pending_render_{};
     uint32_t            read(uint32_t offset) const;
     void                write(uint32_t offset, uint32_t value) const;

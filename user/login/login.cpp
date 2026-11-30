@@ -29,6 +29,8 @@ static char g_message[160];
 enum LoginState
 {
     LOGIN_ACTIVE,
+    LOGIN_AUTHENTICATING,
+    LOGIN_STOPPING_ANIMATION,
     LOGIN_CLOSING,
     LOGIN_CLOSED,
 };
@@ -56,6 +58,14 @@ static RegionCache g_input_cache[3];
 static RegionCache g_message_cache;
 static RegionCache g_login_input_cache;
 static RegionCache g_login_message_cache;
+
+static const int     LOGIN_SPINNER_SIZE  = 36;
+static const int     LOGIN_SPINNER_STEPS = 128;
+static XCOLORA       g_spinner_background[LOGIN_SPINNER_SIZE * LOGIN_SPINNER_SIZE];
+static XCOLORA       g_spinner_frame[LOGIN_SPINNER_SIZE * LOGIN_SPINNER_SIZE];
+static unsigned char g_spinner_coverage[LOGIN_SPINNER_SIZE * LOGIN_SPINNER_SIZE];
+static float         g_spinner_points[LOGIN_SPINNER_STEPS][2];
+static UINT64        g_spinner_started_ns = 0;
 
 static Rect OOBE_INPUT_RECTS[3] = {
     {224, 136, 321, 29},
@@ -286,6 +296,79 @@ static Rect login_submit_rect()
             LOGIN_INPUT_RECT.y + (LOGIN_INPUT_RECT.h - 24) / 2, 24, 24};
 }
 
+static Rect login_spinner_rect()
+{
+    return {64, LOGIN_INPUT_RECT.y, LOGIN_SPINNER_SIZE, LOGIN_SPINNER_SIZE};
+}
+
+static void prepare_login_spinner()
+{
+    Rect rectangle = login_spinner_rect();
+    xapi_ReadBufferA(g_handle, rectangle.x, rectangle.y, rectangle.w, rectangle.h, (XCOLOR *)g_spinner_background);
+
+    // Sample a clockwise circle without depending on a hosted math library.
+    float x = 0.0f, y = -14.0f;
+    for (int i = 0; i < LOGIN_SPINNER_STEPS; ++i)
+    {
+        g_spinner_points[i][0] = x + 17.5f;
+        g_spinner_points[i][1] = y + 17.5f;
+        float next_x           = x * 0.998795456f - y * 0.049067674f;
+        y                      = x * 0.049067674f + y * 0.998795456f;
+        x                      = next_x;
+    }
+}
+
+static void draw_login_spinner(UINT64 elapsed_ms)
+{
+    // Grow the leading end, then catch up with the trailing end. Both ends
+    // meet the next cycle continuously while the whole arc keeps rotating.
+    const UINT64 cycle_ms = 1600;
+    float        phase    = (float)(elapsed_ms % cycle_ms) / (float)cycle_ms;
+    float        t        = phase < 0.5f ? phase * 2.0f : (1.0f - phase) * 2.0f;
+    float        eased    = t * t * (3.0f - 2.0f * t);
+    int          sweep    = 10 + (int)(92.0f * eased);
+    int          start = (int)((elapsed_ms / cycle_ms % LOGIN_SPINNER_STEPS) * 92) + (int)(phase * LOGIN_SPINNER_STEPS);
+    if (phase >= 0.5f) start += 102 - sweep;
+
+    memset(g_spinner_coverage, 0, sizeof(g_spinner_coverage));
+    for (int step = 0; step <= sweep; ++step)
+    {
+        const float *point = g_spinner_points[(start + step) % LOGIN_SPINNER_STEPS];
+        int          left = (int)point[0] - 2, top = (int)point[1] - 2;
+        // Overlapping antialiased discs form a thin arc with round caps.
+        for (int y = top; y <= top + 4; ++y)
+        {
+            for (int x = left; x <= left + 4; ++x)
+            {
+                float dx = (float)x - point[0], dy = (float)y - point[1];
+                float coverage = (3.0625f - dx * dx - dy * dy) / 2.5f;
+                if (coverage <= 0.0f) continue;
+                unsigned char alpha = coverage >= 1.0f ? 255 : (unsigned char)(coverage * 255.0f);
+                int           index = y * LOGIN_SPINNER_SIZE + x;
+                if (alpha > g_spinner_coverage[index]) g_spinner_coverage[index] = alpha;
+            }
+        }
+    }
+
+    // Blend against the captured wallpaper on every frame, so the hollow
+    // center and the swept area never leave trails or an opaque square.
+    for (int i = 0; i < LOGIN_SPINNER_SIZE * LOGIN_SPINNER_SIZE; ++i)
+    {
+        unsigned int alpha      = g_spinner_coverage[i];
+        XCOLORA      background = g_spinner_background[i];
+        g_spinner_frame[i]      = {
+            (unsigned char)(background.Red + ((255 - background.Red) * alpha + 127) / 255),
+            (unsigned char)(background.Green + ((255 - background.Green) * alpha + 127) / 255),
+            (unsigned char)(background.Blue + ((255 - background.Blue) * alpha + 127) / 255),
+            (unsigned char)(background.Alpha + ((255 - background.Alpha) * alpha + 127) / 255),
+        };
+    }
+
+    Rect rectangle = login_spinner_rect();
+    xapi_WriteBufferA(g_handle, rectangle.x, rectangle.y, rectangle.w, rectangle.h, g_spinner_frame);
+    refresh_region(rectangle);
+}
+
 static void draw_message(const Rect &rectangle, const char *text, UINT32 color)
 {
     xtext_draw_ui_rect(g_handle, rectangle.x, rectangle.y, rectangle.w, rectangle.h, text, 12, color,
@@ -368,7 +451,7 @@ static void draw_oobe()
     xapi_RefreshWindow(g_handle);
 }
 
-static void draw_login()
+static void draw_login(bool loading = false)
 {
     g_frame_drawn = true;
     draw_background();
@@ -379,6 +462,17 @@ static void draw_login()
                        XTEXT_ALIGN_LEFT, 12);
     xtext_draw_ui_rect(g_handle, LOGIN_INPUT_RECT.x, 124, (int)g_width - LOGIN_INPUT_RECT.x - 64, 29, name, 16, WHITE,
                        XTEXT_ALIGN_LEFT, 10);
+    if (loading)
+    {
+        prepare_login_spinner();
+        Rect spinner = login_spinner_rect();
+        xtext_draw_ui_rect(g_handle, spinner.x + spinner.w + 12, spinner.y, (int)g_width - spinner.x - spinner.w - 76,
+                           spinner.h, xj380_tr_key_lang(g_language, "login.ui.signing_in"), 16, WHITE, XTEXT_ALIGN_LEFT,
+                           12);
+        draw_login_spinner(0);
+        xapi_RefreshWindow(g_handle);
+        return;
+    }
     xtext_draw_ui_rect(g_handle, 64, LOGIN_INPUT_RECT.y, LOGIN_INPUT_RECT.x - 80, LOGIN_INPUT_RECT.h,
                        (char *)xj380_tr_key_lang(g_language, "login.ui.password"), 16, WHITE, XTEXT_ALIGN_LEFT, 12);
     capture_login_dynamic_regions();
@@ -491,9 +585,22 @@ static bool submit_login()
         copy_cstr(g_message, sizeof(g_message), (char *)xj380_tr_key_lang(g_language, "login.ui.no_users_are_available_to_sign_in"));
         return false;
     }
+
+    g_message[0] = '\0';
+    draw_login(true);
+    g_spinner_started_ns = xapi_GetTimeNano();
+    // The main thread owns only spinner painting while this message thread
+    // blocks in authentication. All form data stays immutable until it stops.
+    __atomic_store_n(&g_login_state, LOGIN_AUTHENTICATING, __ATOMIC_RELEASE);
     INT64 ret = (INT64)xapi_UserLogin(g_users[g_selected_user].name, g_password);
+    __atomic_store_n(&g_login_state, LOGIN_STOPPING_ANIMATION, __ATOMIC_RELEASE);
+    // Drain any in-flight frame before repainting the form or closing its
+    // persistent sheet. ACTIVE acknowledges that the main thread has stopped.
+    while (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_ACTIVE)
+        xapi_Sleep(1);
     clear_passwords();
     if (ret == 0) return true;
+    g_frame_drawn = false;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, false));
     return false;
 }
@@ -501,7 +608,7 @@ static bool submit_login()
 static void finish_login()
 {
     clear_passwords();
-    // The message thread owns both painting and closing. Publish CLOSED only
+    // The spinner has stopped; the message thread owns closing. Publish CLOSED only
     // after the kernel has cleared the persistent login sheet, so the main
     // thread cannot exit the process while a drawing syscall is still running.
     __atomic_store_n(&g_login_state, LOGIN_CLOSING, __ATOMIC_RELEASE);
@@ -575,7 +682,7 @@ static void handle_login_key(UINT64 ch)
 
 static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
-    // Queued input may arrive after authentication has already closed the UI.
+    // Ignore input during authentication and after the UI has closed.
     if (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_ACTIVE) return;
 
     if (Type == MSG_CHAR || Type == MSG_SPCHAR)
@@ -687,8 +794,18 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     // Finish initialization and the first frame before input can start drawing.
     SetMsgPrcor(g_handle, login_MessagePrcor);
 
-    while (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_CLOSED)
+    UINT32 state;
+    while ((state = __atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE)) != LOGIN_CLOSED)
     {
+        if (state == LOGIN_AUTHENTICATING)
+        {
+            UINT64 elapsed_ms = (xapi_GetTimeNano() - g_spinner_started_ns) / 1000000;
+            draw_login_spinner(elapsed_ms);
+        }
+        else if (state == LOGIN_STOPPING_ANIMATION)
+        {
+            __atomic_store_n(&g_login_state, LOGIN_ACTIVE, __ATOMIC_RELEASE);
+        }
         xapi_Sleep(30);
     }
 

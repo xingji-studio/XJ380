@@ -36,9 +36,10 @@ void raw_buffer(const uint32_t *state, const gpu::IntelLinearSurface &surface)
 }
 
 void consume(const uint32_t *stream, uint32_t count, const gpu::IntelComputeStorage &heap,
-             const gpu::IntelPixelDispatch &dispatch)
+             const gpu::IntelPixelDispatch &dispatch, uint32_t slot = 0)
 {
-    uint32_t position = 0, pipeline = 99, sba = 0, vfe = 0, curbe = 0, id = 0, walkers = 0, flush = 0;
+    uint32_t position = 0, pipeline = slot ? 2 : 99, sba = slot ? 1 : 0, vfe = slot ? 1 : 0;
+    uint32_t curbe = 0, id = 0, walkers = 0, flush = 0;
     bool     cc_cleared = false, pool_disabled = false;
     while (position < count)
     {
@@ -77,7 +78,7 @@ void consume(const uint32_t *stream, uint32_t count, const gpu::IntelComputeStor
             pool_disabled = true;
             break;
         case 0x61010000:
-            assert(pipeline == 2 && length == 19);
+            assert(!slot && pipeline == 2 && length == 19);
             for (uint32_t low : {1, 4, 6, 8, 10, 16})
             {
                 assert(packet[low] == (heap.address | 0x21));
@@ -85,22 +86,23 @@ void consume(const uint32_t *stream, uint32_t count, const gpu::IntelComputeStor
             }
             assert(packet[3] == (2U << 16));
             for (uint32_t i = 12; i < 16; ++i)
-                assert(packet[i] == 0x1001); // Four independent one-page heap limits.
+                assert(packet[i] == (heap.bytes | 1)); // Four bounded, shared heap limits.
             assert(packet[18] == 0);
             ++sba;
             break;
         case 0x70000000:
-            assert(pipeline == 2 && sba == 1 && length == 9);
+            assert(!slot && pipeline == 2 && sba == 1 && length == 9);
             assert(packet[1] == 0 && packet[2] == 0 && packet[3] == ((167U << 16) | (1U << 8)));
             assert(packet[4] == 0 && packet[5] == 2 && packet[6] == 0 && packet[7] == 0 && packet[8] == 0);
             ++vfe;
             break;
         case 0x70010000:
-            assert(vfe == 1 && length == 4 && packet[1] == 0 && packet[2] == 64 && packet[3] == 0x40);
+            assert(vfe == 1 && length == 4 && packet[1] == 0 && packet[2] == 64 &&
+                   packet[3] == slot * 4096 + 0x40);
             ++curbe;
             break;
         case 0x70020000:
-            assert(vfe == 1 && length == 4 && packet[1] == 0 && packet[2] == 32 && packet[3] == 0);
+            assert(vfe == 1 && length == 4 && packet[1] == 0 && packet[2] == 32 && packet[3] == slot * 4096);
             ++id;
             break;
         case 0x71050000:
@@ -115,7 +117,64 @@ void consume(const uint32_t *stream, uint32_t count, const gpu::IntelComputeStor
         }
         position += length;
     }
-    assert(position == count && pipeline == 2 && sba == 1 && walkers == 1 && flush == 6);
+    assert(position == count && pipeline == 2 && sba == 1 && walkers == 1 && flush == (slot ? 3U : 6U));
+}
+
+void shared_state()
+{
+    alignas(64) std::array<uint32_t, 16 * 1024> pages;
+    std::array<uint32_t, 128> words;
+    const gpu::IntelLinearSurface src{0x0a000000, 4096, 23, 17, 128, G2D_BGRA8888};
+    const gpu::IntelLinearSurface dst{0x0b000000, 8192, 37, 19, 192, G2D_RGBA8888};
+    for (unsigned size : {1U, 3U, 16U})
+    {
+        pages.fill(0x89abcdef);
+        const gpu::IntelComputeStorage heap{0x09000000, size * 4096, pages.data()};
+        uint32_t total_words = 0, standalone_words = 0;
+        for (unsigned slot = 0; slot < size; ++slot)
+        {
+            const gpu::IntelPixelDispatch dispatch{G2D_OP_COMPOSITE, slot % 4, dst, src,
+                                                   {2, 3, 19, 11}, 7, 5, 123};
+            const auto before = pages;
+            words.fill(0x76543210);
+            uint32_t count = 0;
+            assert(gpu::intel_skylake_compute(heap, dispatch, words.data(), words.size(), &count, slot) == G2D_OK);
+            consume(words.data(), count, heap, dispatch, slot);
+            total_words += count;
+            if (!slot) standalone_words = count;
+            for (unsigned word = 0; word < pages.size(); ++word)
+                if (word / 1024 != slot) assert(pages[word] == before[word]);
+            for (unsigned word = count; word < words.size(); ++word) assert(words[word] == 0x76543210);
+            const auto *page = pages.data() + slot * 1024;
+            assert(page[0] == slot * 4096 + 0x400);
+            assert(page[4] == ((slot * 4096 + 0x80) | 3));
+            assert(!(page[4] & 0xffff0000U)); // Binding table offset must fit bits 15:5.
+            assert(page[32] == slot * 4096 + 0x100 && page[33] == slot * 4096 + 0x140);
+            assert(std::memcmp(page + 256, programs[slot % 4].data, programs[slot % 4].bytes) == 0);
+        }
+        if (size > 1) assert(total_words < standalone_words * size * 3 / 4);
+        if (size == 16) assert(total_words < standalone_words * size * 3 / 5);
+        std::printf("Shared compute state: %u draws, %u versus %u command DWords\n", size, total_words,
+                    standalone_words * size);
+    }
+    for (unsigned variant = 0; variant < 4; ++variant)
+    {
+        pages.fill(0x89abcdef);
+        words.fill(0x76543210);
+        gpu::IntelComputeStorage heap{0x09000000, 65536, pages.data()};
+        gpu::IntelPixelDispatch dispatch{G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, dst, src,
+                                         {2, 3, 19, 11}, 7, 5, 123};
+        unsigned slot = 1;
+        if (variant == 0) slot = 16;
+        if (variant == 1) heap.bytes = 4096;
+        if (variant == 2) dispatch.src.address = heap.address + 32768;
+        if (variant == 3) heap.address = 0xffff1000;
+        const auto before = pages;
+        const auto before_words = words;
+        uint32_t count = 777;
+        assert(gpu::intel_skylake_compute(heap, dispatch, words.data(), words.size(), &count, slot) < G2D_OK);
+        assert(pages == before && words == before_words && count == 777);
+    }
 }
 
 void dispatches()
@@ -239,6 +298,7 @@ void rejection_and_fences()
 int main()
 {
     dispatches();
+    shared_state();
     rejection_and_fences();
     std::puts("Skylake compute: eight native programs, Gen9 state layouts, heap bounds, cache/fence wire and atomic "
               "rejection passed");

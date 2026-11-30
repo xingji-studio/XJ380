@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <graphics/accel2d_device_frame.h>
 
 G2DStatus g2d_check_layout(const G2DSurfaceDesc *desc, uint64_t *span, uint64_t *allocation)
 {
@@ -14,15 +15,16 @@ G2DStatus g2d_check_layout(const G2DSurfaceDesc *desc, uint64_t *span, uint64_t 
     return G2D_OK;
 }
 
-G2DStatus g2d_check_view(const G2DSurfaceView *view, uint32_t access)
+G2DStatus g2d_check_view(const G2DSurfaceView *view, uint32_t access, bool require_pixels)
 {
-    if (!view || !view->pixels || !view->access || (view->access & ~G2D_ACCESS_READ_WRITE) ||
+    if (!view || (require_pixels && !view->pixels) || !view->access || (view->access & ~G2D_ACCESS_READ_WRITE) ||
         (view->access & access) != access)
         return G2D_INVALID;
     uint64_t  span, allocation;
     G2DStatus status = g2d_check_layout(&view->desc, &span, &allocation);
     if (status != G2D_OK) return status;
-    if (view->bytes < span || span > (uintptr_t)-1 - (uintptr_t)view->pixels) return G2D_INVALID;
+    if (view->bytes < span || (require_pixels && span > (uintptr_t)-1 - (uintptr_t)view->pixels))
+        return G2D_INVALID;
     return G2D_OK;
 }
 
@@ -54,29 +56,54 @@ G2DStatus g2d_view_init_packed(G2DSurfaceView *view, void *pixels, uint32_t widt
     return g2d_surface_wrap(view, &desc, pixels, allocation, access);
 }
 
-G2DStatus g2d_surface_create(const G2DSurfaceDesc *desc, G2DSurface **surface)
+enum class SurfaceStorage { Owned, DeviceTarget, Capture };
+
+static G2DStatus create_surface(const G2DSurfaceDesc *desc, G2DSurface **surface, SurfaceStorage storage)
 {
     if (!surface) return G2D_INVALID;
     *surface = nullptr;
     uint64_t  span, allocation;
     G2DStatus status = g2d_check_layout(desc, &span, &allocation);
     if (status != G2D_OK) return status;
+    const bool owns_pixels = storage == SurfaceStorage::Owned;
+    if (!owns_pixels && desc->stride_bytes != uint64_t(desc->width) * 4) return G2D_UNSUPPORTED;
     G2DSurface *result = (G2DSurface *)malloc(sizeof(G2DSurface));
     if (!result) return G2D_NO_MEMORY;
-    void *pixels = malloc((__SIZE_TYPE__)allocation);
-    if (!pixels)
+    void *pixels = nullptr;
+    if (owns_pixels)
     {
-        free(result);
-        return G2D_NO_MEMORY;
+        pixels = malloc((__SIZE_TYPE__)allocation);
+        if (!pixels)
+        {
+            free(result);
+            return G2D_NO_MEMORY;
+        }
+        memset(pixels, 0, (__SIZE_TYPE__)allocation);
     }
-    memset(pixels, 0, (__SIZE_TYPE__)allocation);
-    result->view            = {*desc, pixels, allocation, G2D_ACCESS_READ_WRITE};
+    const bool capture      = storage == SurfaceStorage::Capture;
+    *result                 = {};
+    result->view            = {*desc, pixels, allocation, capture ? G2D_ACCESS_READ : G2D_ACCESS_READ_WRITE};
     result->references      = 1;
-    result->access_state    = 0;
-    result->pending_jobs    = 0;
     result->content_version = 1;
+    result->image_capture   = capture;
+    result->cpu_valid       = owns_pixels;
     *surface                = result;
     return G2D_OK;
+}
+
+G2DStatus g2d_surface_create(const G2DSurfaceDesc *desc, G2DSurface **surface)
+{
+    return create_surface(desc, surface, SurfaceStorage::Owned);
+}
+
+G2DStatus g2d_surface_create_capture(const G2DSurfaceDesc *desc, G2DSurface **surface)
+{
+    return create_surface(desc, surface, SurfaceStorage::Capture);
+}
+
+G2DStatus g2d_surface_create_device_target(const G2DSurfaceDesc *desc, G2DSurface **surface)
+{
+    return create_surface(desc, surface, SurfaceStorage::DeviceTarget);
 }
 
 void g2d_surface_retain(G2DSurface *surface)
@@ -97,6 +124,8 @@ G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map
 {
     // Callers initialize maps to zero and retain their own surface reference during acquisition.
     if (!surface || !map || map->surface || !access || (access & ~G2D_ACCESS_READ_WRITE)) return G2D_INVALID;
+    if ((surface->view.access & access) != access) return G2D_UNSUPPORTED;
+    if (!__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE)) return G2D_BUSY;
     uint32_t state = __atomic_load_n(&surface->access_state, __ATOMIC_ACQUIRE);
     uint32_t desired;
     if (access & G2D_ACCESS_WRITE)
@@ -112,6 +141,16 @@ G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map
     if (!__atomic_compare_exchange_n(&surface->access_state, &state, desired, false, __ATOMIC_ACQUIRE,
                                      __ATOMIC_RELAXED))
         return G2D_BUSY;
+    // Validity must be checked after acquiring the lease as well: a queued
+    // GPU-only writer can retire between the first check and this CAS.
+    if (!__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE))
+    {
+        if (access & G2D_ACCESS_WRITE)
+            __atomic_store_n(&surface->access_state, 0U, __ATOMIC_RELEASE);
+        else
+            __atomic_sub_fetch(&surface->access_state, 1U, __ATOMIC_RELEASE);
+        return G2D_BUSY;
+    }
     g2d_surface_retain(surface);
     map->view            = surface->view;
     map->view.access     = access;
@@ -120,22 +159,39 @@ G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map
     return G2D_OK;
 }
 
-G2DStatus g2d_cpu_end(G2DSurfaceMap *map, const G2DRect *dirty)
+G2DStatus g2d_cpu_end_regions(G2DSurfaceMap *map, const G2DRect *regions, uint32_t count)
 {
     if (!map || !map->surface) return G2D_INVALID;
     G2DSurface *surface = map->surface;
     if (map->view.access & G2D_ACCESS_WRITE)
     {
-        if (dirty && (dirty->x < 0 || dirty->y < 0 || (uint64_t)dirty->x + dirty->width > surface->view.desc.width ||
-                      (uint64_t)dirty->y + dirty->height > surface->view.desc.height))
-            return G2D_INVALID; // Keep the lease so the caller can retry with a valid publication region.
-        if (!dirty || (dirty->width && dirty->height)) g2d_surface_publish_damage(surface, dirty);
+        if (count > G2D_MAX_DAMAGE_REGIONS || (count && !regions)) return G2D_INVALID;
+        const auto &desc = surface->view.desc;
+        G2DDamage damage{};
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &rect = regions[i];
+            if (rect.x < 0 || rect.y < 0 || uint64_t(rect.x) + rect.width > desc.width ||
+                uint64_t(rect.y) + rect.height > desc.height)
+                return G2D_INVALID;
+            damage.add(rect);
+        }
+        g2d_surface_publish_damage(surface, damage);
         __atomic_store_n(&surface->access_state, 0U, __ATOMIC_RELEASE);
     }
     else { __atomic_sub_fetch(&surface->access_state, 1U, __ATOMIC_RELEASE); }
     *map = {};
     g2d_surface_release(surface);
     return G2D_OK;
+}
+
+G2DStatus g2d_cpu_end(G2DSurfaceMap *map, const G2DRect *dirty)
+{
+    if (dirty) return g2d_cpu_end_regions(map, dirty, 1);
+    if (!map || !map->surface) return G2D_INVALID;
+    const auto &desc = map->surface->view.desc;
+    const G2DRect full{0, 0, desc.width, desc.height};
+    return g2d_cpu_end_regions(map, &full, 1);
 }
 
 uint64_t g2d_surface_content_version(const G2DSurface *surface)
@@ -146,59 +202,53 @@ uint64_t g2d_surface_content_version(const G2DSurface *surface)
 void g2d_surface_publish_damage(G2DSurface *surface, const G2DRect *rect)
 {
     if (!surface) return;
-    const G2DSurfaceDesc &desc = surface->view.desc;
-    G2DRect               published{};
-    if (!rect)
-        published = {0, 0, desc.width, desc.height};
-    else if (!rect->width || !rect->height)
-        return;
-    else if (rect->x < 0 || rect->y < 0 || uint64_t(rect->x) + rect->width > desc.width ||
-             uint64_t(rect->y) + rect->height > desc.height)
-        published = {0, 0, desc.width, desc.height};
-    else
-        published = *rect;
+    if (rect && (!rect->width || !rect->height)) return;
+    g2d_surface_publish_damage(surface, g2d_display_damage(surface->view.desc, rect, rect ? 1 : 0));
+}
 
+void g2d_surface_publish_damage(G2DSurface *surface, const G2DDamage &damage)
+{
+    if (!surface || !damage.count) return;
     // Surface writers are serialized by the CPU lease or queue reservation. Publish the record
     // before the release-store so readers that observe the new version also observe its damage.
     const uint64_t version = __atomic_load_n(&surface->content_version, __ATOMIC_RELAXED) + 1;
     G2DSurfaceDamageRecord &record = surface->damage_history[version % kG2DSurfaceDamageHistory];
-    record.rect                     = published;
-    record.version                  = version;
+    record.damage = damage;
+    record.version = version;
     __atomic_store_n(&surface->content_version, version, __ATOMIC_RELEASE);
+}
+
+bool g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
+                              G2DDamage &damage)
+{
+    damage = {};
+    if (!surface) return false;
+    const uint64_t current = __atomic_load_n(&surface->content_version, __ATOMIC_ACQUIRE);
+    if (!through_version || through_version > current || since_version > through_version) return false;
+    if (since_version == through_version) return true;
+    const uint64_t versions = through_version - since_version;
+    if (!since_version || versions > kG2DSurfaceDamageHistory) return false;
+
+    G2DDamage accumulated{};
+    for (uint64_t index = 0; index < versions; ++index)
+    {
+        const uint64_t version = since_version + 1 + index;
+        const G2DSurfaceDamageRecord &record = surface->damage_history[version % kG2DSurfaceDamageHistory];
+        if (record.version != version || !record.damage.count) return false;
+        accumulated.add(record.damage);
+    }
+    damage = accumulated;
+    return true;
 }
 
 bool g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
                               G2DRect *damage)
 {
-    if (!surface || !damage) return false;
-    *damage = {};
-    const uint64_t current = __atomic_load_n(&surface->content_version, __ATOMIC_ACQUIRE);
-    if (!through_version || through_version > current || since_version > through_version) return false;
-    if (since_version == through_version) return true;
-    if (!since_version || through_version - since_version > kG2DSurfaceDamageHistory) return false;
-
-    bool have_rect = false;
-    for (uint64_t version = since_version + 1; version <= through_version; ++version)
-    {
-        const G2DSurfaceDamageRecord &record = surface->damage_history[version % kG2DSurfaceDamageHistory];
-        if (record.version != version || !record.rect.width || !record.rect.height) return false;
-        if (!have_rect)
-        {
-            *damage  = record.rect;
-            have_rect = true;
-            continue;
-        }
-        const int32_t  x1    = damage->x < record.rect.x ? damage->x : record.rect.x;
-        const int32_t  y1    = damage->y < record.rect.y ? damage->y : record.rect.y;
-        const uint64_t right = uint64_t(damage->x) + damage->width > uint64_t(record.rect.x) + record.rect.width
-                                   ? uint64_t(damage->x) + damage->width
-                                   : uint64_t(record.rect.x) + record.rect.width;
-        const uint64_t bottom = uint64_t(damage->y) + damage->height > uint64_t(record.rect.y) + record.rect.height
-                                    ? uint64_t(damage->y) + damage->height
-                                    : uint64_t(record.rect.y) + record.rect.height;
-        *damage = {x1, y1, uint32_t(right - uint64_t(x1)), uint32_t(bottom - uint64_t(y1))};
-    }
-    return have_rect;
+    if (!damage) return false;
+    G2DDamage regions{};
+    const bool available = g2d_surface_damage_since(surface, since_version, through_version, regions);
+    *damage = regions.bounds();
+    return available;
 }
 
 G2DStatus g2d_surface_describe(const G2DSurface *surface, G2DSurfaceDesc *desc)

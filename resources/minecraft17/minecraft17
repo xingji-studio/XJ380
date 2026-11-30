@@ -8,6 +8,6 @@ instance_directory=$1
 shift
 mkdir -p -- "$instance_directory" || exit 1
 cd -- "$instance_directory" || exit 1
-exec /usr/bin/java17 -Xms512m "-Xmx${MINECRAFT_MAX_HEAP:-2g}" \
+exec /usr/bin/java17 -XX:+AlwaysPreTouch "-Xms${MINECRAFT_INITIAL_HEAP:-${MINECRAFT_MAX_HEAP:-2g}}" "-Xmx${MINECRAFT_MAX_HEAP:-2g}" \
     -Djava.security.egd=file:/dev/urandom -Djava.net.preferIPv4Stack=true \
     -jar /usr/share/minecraft/1.20.4/server.jar nogui "$@"

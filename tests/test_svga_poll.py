@@ -34,7 +34,7 @@ class VmwareSvga
 {
 public:
     uint32_t next_fence_{};
-    bool native_fault_{}, healthy_{true};
+    bool native_fault_{}, native_async_{}, healthy_{true};
     G2DStatus submit_context(const uint32_t *, uint32_t, uint32_t, G2DDriverFence) { return G2D_PENDING; }
     G2DStatus poll(G2DDriverFence)
     {

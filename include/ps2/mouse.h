@@ -65,6 +65,14 @@ typedef struct
     WINDOWLSP left_press_window;
     WINDOWLSP right_press_window;
     WINDOWLSP middle_press_window;
+    uint64_t  input_time_ns;
+    uint64_t  input_sequence;
+    WINDOWLSP titlebar_press_window;
+    uint64_t  titlebar_press_lifetime;
+    int       titlebar_press_x, titlebar_press_y;
+    WINDOWLSP titlebar_click_window;
+    uint64_t  titlebar_click_lifetime;
+    int       titlebar_click_x, titlebar_click_y;
 } mouse_dec;
 
 typedef enum mouse_type {

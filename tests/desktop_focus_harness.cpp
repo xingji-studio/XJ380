@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include "../include/xpointer.h"
 
 enum
 {
@@ -31,6 +32,8 @@ struct WINDOWLS
     bool can_resize, can_maximize, is_maximized;
     void *WinMPf = nullptr, *w_task = nullptr;
     WINDOWLS *next = nullptr;
+    uint64_t lifetime_id = 1;
+    bool timed_pointer_input = false;
 };
 using WINDOWLSP = WINDOWLS *;
 struct SHEET_INFO { uint32_t scrx, scry; SHEET *start; };
@@ -61,6 +64,7 @@ static int mouse_x, mouse_y, tbx, tby, metadata_depth;
 static uint8_t g_ps2_mouse_buttons, g_usb_mouse_buttons;
 static int g_mouse_button_lock;
 static uint64_t g_mouse_double_click_speed_ms = 500;
+static unsigned caption_toggles;
 static bool allow_to_flush = true, have_full_screen_app, logo_menu_is_open, g_cursor_frame_pending;
 static bool g_desktop_left_pressed, g_desktop_left_dragged, g_desktop_middle_pressed, g_desktop_hovered;
 static bool g_desktop_context_menu_open, modal, dropdown_open, intercept_dock, dock_capture[2];
@@ -164,7 +168,7 @@ VOID_ADAPTER(graphics_animation_cancel_position) VOID_ADAPTER(process_scroll_bar
 VOID_ADAPTER(process_scroll_bar_mouse_up_event) VOID_ADAPTER(process_scroll_bar_drag_event)
 VOID_ADAPTER(process_scroll_bar_click_event) VOID_ADAPTER(process_text_input_box_click_event)
 VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(close_window_and_task)
-VOID_ADAPTER(minimize_window) VOID_ADAPTER(toggle_window_maximized) VOID_ADAPTER(snap_window_on_drag_release)
+VOID_ADAPTER(minimize_window) VOID_ADAPTER(snap_window_on_drag_release)
 VOID_ADAPTER(close_dock_window_menu) VOID_ADAPTER(draw_dock_window_menu) VOID_ADAPTER(close_menu)
 VOID_ADAPTER(delete_logo_menu) VOID_ADAPTER(draw_logo_menu) VOID_ADAPTER(do_xapi_PowerAction)
 VOID_ADAPTER(xj380_launch_control_center) VOID_ADAPTER(try_write_serial_fmt)
@@ -173,7 +177,8 @@ FALSE_ADAPTER(dropdown_scroll) FALSE_ADAPTER(task_dock_scroll) FALSE_ADAPTER(gra
 FALSE_ADAPTER(graphics_ime_hit) FALSE_ADAPTER(toast_manager_handle_mouse_click)
 #undef VOID_ADAPTER
 #undef FALSE_ADAPTER
-static bool window_drag_moved_far_enough() { return true; }
+static void toggle_window_maximized(XWM_INFO *, SHEET_INFO *, WINDOWLS *) { ++caption_toggles; }
+static bool sheet_cursor_is_separate() { return false; }
 
 #include "mouse_production.inc"
 
@@ -222,6 +227,7 @@ static void reset(bool include_desktop = true)
     dock_capture[0] = dock_capture[1] = false;
     lifts = dock_messages = dock_flushes = resizes = control_clicks = 0;
     messages.clear();
+    caption_toggles = 0;
 }
 
 static unsigned count(WINDOWLS *target, uint64_t type)
@@ -363,5 +369,11 @@ int main()
     ms_dec.sht_now = &other_sheet;
     report(160, 180, 0);
     assert(count(&app, MSG_RBUTTON) == 0 && count(&other, MSG_RBUTTON) == 0);
+    reset();
+    report(150, 115, 1); report(150, 115, 0);
+    report(500, 115, 1); report(500, 115, 0);
+    assert(caption_toggles == 0); // Distinct windows cannot share a pair.
+    report(501, 116, 1); report(501, 116, 0);
+    assert(caption_toggles == 1); // The second window's own second click is sufficient.
     std::puts("Desktop focus, one-shot messages, press ownership, alpha/overlay isolation, dock and modal routing PASS");
 }

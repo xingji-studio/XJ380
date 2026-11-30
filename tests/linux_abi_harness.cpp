@@ -56,6 +56,16 @@ struct thread_control_block
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
 static lock_queue *pcb_group_queue;
+static tcb_t found_thread(pcb_t process, int tid)
+{
+    std::lock_guard<std::mutex> lock(process->thread_queue->lock.mutex);
+    queue_foreach(process->thread_queue, node)
+    {
+        auto *thread = static_cast<tcb_t>(node->data);
+        if (thread->tid == static_cast<size_t>(tid)) return thread;
+    }
+    return nullptr;
+}
 static bool scheduler_is_enabled() { return true; }
 static std::atomic<unsigned> parked{0};
 static std::function<void()> before_park;
@@ -138,8 +148,14 @@ static uint64_t clone_stack, clone_flags;
 static uint64_t thread_clone(X64_REGS *, uint64_t flags, uint64_t stack, int *, int *, uint64_t)
 { clone_stack = stack; clone_flags = flags; return 99; }
 static page_directory_t *current_user_pagedir() { return current->parent_group->pagedir; }
+static pcb_t found_pcb(int pid)
+{
+    pcb_t process = current->parent_group;
+    return process->pid == size_t(pid) ? process : nullptr;
+}
 static size_t get_cpu_num() { return 4; }
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+struct rlimit { uint64_t rlim_cur, rlim_max; };
 #define KN_NAME "XSK"
 #define OS_VERSION "native-test-version"
 #define unlikely(value) (value)
@@ -226,6 +242,11 @@ int main()
     alignas(16) uint8_t entry[1024] = {};
     X64_REGS *regs = (X64_REGS *)(entry + 512);
     regs->cs = 0x23; regs->ss = 0x1b; regs->rip = 0x401000; regs->rax = 1234; regs->rflags = 0x202;
+    constexpr uint64_t rlimit_stack = 3;
+    struct rlimit limit = {};
+    user_region(&limit, sizeof(limit));
+    assert(sys_prlimit64(0, rlimit_stack, nullptr, &limit, regs) == 0);
+    assert(limit.rlim_cur == CONFIG_USER_STACK_SIZE && limit.rlim_max == CONFIG_USER_STACK_SIZE);
     utsname identity;
     user_region(&identity, sizeof(identity));
     assert(sys_uname(&identity, regs) == 0);
@@ -254,6 +275,23 @@ int main()
     user_region(&affinity, sizeof(affinity));
     assert(sys_sched_getaffinity(0, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
     assert(int64_t(sys_sched_getaffinity(0, 1, &affinity, regs)) == -EINVAL);
+
+    lock_node affinity_thread{&tasks[0], nullptr};
+    lock_node affinity_process{&process, nullptr};
+    lock_queue affinity_processes;
+    affinity_processes.head = &affinity_process;
+    pcb_group_queue = &affinity_processes;
+    threads.head = &affinity_thread;
+    main_task.tid = 31;
+    affinity = 0;
+    assert(sys_sched_getaffinity(31, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 0;
+    assert(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 0;
+    assert(int64_t(sys_sched_getaffinity(32, sizeof(affinity), &affinity, regs)) == -ESRCH && affinity == 0);
+    main_task.tid = 1;
+    threads.head = nullptr;
+    pcb_group_queue = nullptr;
     clone_args clone = {};
     user_region(&clone, sizeof(clone));
     clone.flags = 0x10f00; clone.pidfd = (uint64_t)&processor;

@@ -14,7 +14,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill")
+MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill",
+         "sheet_mask", "peek_resolve", "copy_opaque")
 PLATFORMS = (("haswell", "7p5"), ("skylake", "9"))
 
 
@@ -47,6 +48,7 @@ def program(mode):
             "mov (8|M0) r127.0<1>:ud r0.0<8;8,1>:ud",
             "send (8|M0) null r127 0x7 0x02000010 {EOT}",
         ]) + "\n"
+    copy_only = mode in ("copy", "rgb_zero_alpha", "copy_opaque")
     lines = [
         "// Original XJ380 integer pixel kernel; no upstream shader is copied.",
         f"// Mode: {mode}. See tools/gen_intel_shaders.py for the dispatch contract.",
@@ -64,7 +66,8 @@ def program(mode):
         "mul (1|M0) r8.1<1>:ud r0.6<0;1,0>:ud r1.2<0;1,0>:ud",
         "add (1|M0) r8.1<1>:ud r8.1<0;1,0>:ud r1.3<0;1,0>:ud",
         "add (8|M0) r6.0<1>:ud r2.0<8;8,1>:ud r8.1<0;1,0>:ud",
-        "(f1.0) send (8|M0) r5 r6 0xc 0x02106e01",
+        # Pure copies do not consume the old destination. Avoid its dataport read.
+        *([] if copy_only else ["(f1.0) send (8|M0) r5 r6 0xc 0x02106e01"]),
         "// Convert source byte order to the destination byte order once.",
         "and (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 0xff:ud",
         "shl (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud 16:ud",
@@ -75,8 +78,10 @@ def program(mode):
         "or (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud r11.0<8;8,1>:ud",
         "cmp (8|M0) (ne)f0.0 null<1>:ud r1.6<0;1,0>:ud 0:ud",
         "(f0.0) mov (8|M0) r4.0<1>:ud r10.0<8;8,1>:ud",
-        "shr (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 24:ud",
-        "shr (8|M0) r11.0<1>:ud r5.0<8;8,1>:ud 24:ud",
+        *([] if copy_only else [
+            "shr (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 24:ud",
+            "shr (8|M0) r11.0<1>:ud r5.0<8;8,1>:ud 24:ud",
+        ]),
     ]
 
     def emit(op, dst, first, second=None):
@@ -99,18 +104,20 @@ def program(mode):
             emit("shl", value, reg(value), f"{shift}:ud")
         emit("or", 7, reg(7), reg(value))
 
-    if mode in ("copy", "alpha_test", "rgb_zero_alpha"):
+    if mode in ("copy", "alpha_test", "rgb_zero_alpha", "copy_opaque"):
         if mode == "copy":
             emit("mov", 7, reg(4))
         elif mode == "rgb_zero_alpha":
             emit("and", 7, reg(4), "0x00ffffff:ud")
+        elif mode == "copy_opaque":
+            emit("or", 7, reg(4), "0xff000000:ud")
         else:
             emit("mov", 7, reg(5))
             lines.extend([
                 "cmp (8|M0) (gt)f0.0 null<1>:ud r10.0<8;8,1>:ud r1.7<0;1,0>:ud",
                 "(f0.0) mov (8|M0) r7.0<1>:ud r4.0<8;8,1>:ud",
             ])
-    elif mode in ("sheet", "peek"):
+    elif mode in ("sheet", "peek", "sheet_mask", "peek_resolve"):
         emit("add", 12, "-" + reg(10), "255:ud")
         emit("and", 7, reg(5), "0xff000000:ud")
         for shift in (0, 8, 16):
@@ -121,6 +128,29 @@ def program(mode):
             emit("add", 15, reg(13), reg(14))
             emit("shr", 15, reg(15), "8:ud")
             pack(15, shift)
+        if mode == "sheet_mask":
+            # Encode the Peek bit in an otherwise binary canvas alpha.
+            # Alpha zero and 255 of the source take the endpoints below.
+            emit("and", 7, reg(7), "0x00ffffff:ud")
+            emit("mov", 16, "0x01000000:ud")
+            lines.extend([
+                "cmp (8|M0) (gt)f0.0 null<1>:ud r11.0<8;8,1>:ud 127:ud",
+                "(f0.0) mov (8|M0) r16.0<1>:ud 0xfe000000:ud",
+            ])
+            emit("or", 7, reg(7), reg(16))
+        elif mode == "peek_resolve":
+            # Only tagged pixels get the legacy Peek arithmetic. Endpoints
+            # refer to the destination tag, never the overlay's source alpha.
+            emit("mov", 16, reg(5))
+            emit("and", 17, reg(7), "0x00ffffff:ud")
+            emit("or", 18, reg(7), "0xff000000:ud")
+            lines.extend([
+                "cmp (8|M0) (eq)f0.0 null<1>:ud r11.0<8;8,1>:ud 1:ud",
+                "(f0.0) mov (8|M0) r16.0<1>:ud r17.0<8;8,1>:ud",
+                "cmp (8|M0) (eq)f0.0 null<1>:ud r11.0<8;8,1>:ud 254:ud",
+                "(f0.0) mov (8|M0) r16.0<1>:ud r18.0<8;8,1>:ud",
+            ])
+            emit("mov", 7, reg(16))
     else:
         # Exact integer divisions match the CPU's truncation points. Floating
         # blend factors would alter legacy coverage and low-alpha pixels.
@@ -152,7 +182,7 @@ def program(mode):
             emit("add", 17, reg(17), reg(18))
             emit("math.iqot", 17, reg(17), reg(19))
             pack(17, shift)
-    if mode in ("source_over", "sheet", "coverage"):
+    if mode in ("source_over", "sheet", "coverage", "sheet_mask"):
         lines.extend([
             "cmp (8|M0) (eq)f0.0 null<1>:ud r10.0<8;8,1>:ud 0:ud",
             "(f0.0) mov (8|M0) r7.0<1>:ud r5.0<8;8,1>:ud",

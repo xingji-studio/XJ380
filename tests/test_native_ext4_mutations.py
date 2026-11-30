@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,14 @@ def run(*args, **options):
     if result.returncode:
         raise AssertionError(f"{args}: {result.stdout!r}\n{result.stderr.decode(errors='replace')}")
     return result
+
+
+def crc32c(data, state=0xffffffff):
+    for value in data:
+        state ^= value
+        for _ in range(8):
+            state = (state >> 1) ^ (0x82f63b78 if state & 1 else 0)
+    return state
 
 
 class NativeExt4MutationTests(unittest.TestCase):
@@ -78,9 +87,10 @@ class NativeExt4MutationTests(unittest.TestCase):
                 self.assertIn(b"checkpoints recovered", result.stdout)
 
     def test_uninitialized_block_group_bitmap_is_initialized_in_the_transaction(self):
-        # Automatic journal placement can consume group 1 and initialize its
-        # bitmap. Keep a bounded inode table and the journal inside group 0 so
-        # the lazy-bitmap precondition does not depend on host mkfs defaults.
+        # Keep the journal in group 0, then explicitly mark the still unused
+        # group 1 bitmap lazy. Some mkfs versions eagerly initialize it even
+        # without allocating data there. Linux independently checks the final
+        # fixture before the production writer sees it.
         image = self.fixture(1024, "lazy-group", megabytes=24,
                              mkfs_options=("-N", "1024", "-J", "size=1,location=4096"))
         raw = image.read_bytes()
@@ -89,10 +99,22 @@ class NativeExt4MutationTests(unittest.TestCase):
         descriptor_size = int.from_bytes(raw[1024 + 0xfe:1024 + 0x100], "little")
         free = int.from_bytes(raw[gdt + 0xc:gdt + 0xe], "little")
         self.assertGreater(free, 0)
-        self.assertTrue(int.from_bytes(raw[gdt + descriptor_size + 0x12:gdt + descriptor_size + 0x14], "little") & 2)
         run("debugfs", "-w", "-R", f"fallocate /filler 0 {free - 1}", image)
-        raw = image.read_bytes()
+        raw = bytearray(image.read_bytes())
         self.assertEqual(int.from_bytes(raw[gdt + 0xc:gdt + 0xe], "little"), 0)
+        self.assertTrue(struct.unpack_from("<I", raw, 1024 + 0x64)[0] & 0x400)
+        descriptor_offset = gdt + descriptor_size
+        descriptor = raw[descriptor_offset:descriptor_offset + descriptor_size]
+        flags = struct.unpack_from("<H", descriptor, 0x12)[0]
+        struct.pack_into("<H", descriptor, 0x12, flags | 2)
+        struct.pack_into("<H", descriptor, 0x1e, 0)
+        incompatible = struct.unpack_from("<I", raw, 1024 + 0x60)[0]
+        seed = (struct.unpack_from("<I", raw, 1024 + 0x270)[0] if incompatible & 0x2000
+                else crc32c(raw[1024 + 0x68:1024 + 0x78]))
+        checksum = crc32c(descriptor, crc32c(struct.pack("<I", 1), seed))
+        struct.pack_into("<H", descriptor, 0x1e, checksum & 0xffff)
+        raw[descriptor_offset:descriptor_offset + descriptor_size] = descriptor
+        image.write_bytes(raw)
         self.assertTrue(int.from_bytes(raw[gdt + descriptor_size + 0x12:gdt + descriptor_size + 0x14], "little") & 2)
         run("e2fsck", "-fn", image)
         result = run(self.harness, "normal", "grow", image, self.work / "initialized-group.img",

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <graphics/accel2d_display.h>
 #include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_external.h>
 #include "internal.h"
 #include <mutex>
 #include <thread>
@@ -187,8 +188,9 @@ struct FakeDevice
     G2DDriverOperation        operation{};
     G2DStatus                 present_result{G2D_OK};
     unsigned                  presents{};
-    unsigned                  region_uploads{}, damage_presents{};
-    G2DRect                   last_upload_region{}, last_present_damage{};
+    unsigned                  region_uploads{}, region_batches{}, damage_presents{};
+    bool                      fail_second_region{};
+    G2DRect                   last_upload_region{}, last_present_damage{}, first_batch_copy{};
     std::vector<uint8_t>      scanout;
 
     static FakeDevice &get(void *context)
@@ -267,6 +269,22 @@ struct FakeDevice
         return g2d_blit(&destination, region->x, region->y, host, region, G2D_COPY_RGBA, 0);
     }
 
+    static G2DStatus upload_regions(void *context, void *object, const G2DSurfaceView *host, const G2DRect *regions,
+                                    uint32_t count)
+    {
+        auto &self = get(context);
+        assert(!self.active && host->access == G2D_ACCESS_READ && regions && count && count <= G2D_UPLOAD_MAX_REGIONS);
+        ++self.region_batches;
+        auto &destination = static_cast<DeviceSurface *>(object)->view;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (i == 1 && self.fail_second_region) return G2D_NO_MEMORY;
+            const auto &rect = regions[i];
+            assert(g2d_blit(&destination, rect.x, rect.y, host, &rect, G2D_COPY_RGBA, 0) == G2D_OK);
+        }
+        return G2D_OK;
+    }
+
     static G2DStatus download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *staging)
     {
         auto &self = get(context);
@@ -327,6 +345,9 @@ struct FakeDevice
         assert(g2d_trim_device_cache() == G2D_BUSY);
         ++self.native_submits;
         if (self.reject) return G2D_BUSY;
+        self.first_batch_copy = commands[0].type == G2D_OP_BLIT && commands[0].mode == G2D_COPY_RGBA
+                                    ? commands[0].rect
+                                    : G2DRect{};
         self.ticket      = ticket;
         self.batch       = commands;
         self.batch_count = count;
@@ -421,12 +442,12 @@ struct FakeDevice
         assert(!live && !active);
     }
 
-    void install_native(bool damage_aware = false)
+    void install_native(bool damage_aware = false, bool region_lists = false)
     {
         G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "native-test-device",
                            G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
         G2DDriverOps3 callbacks{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), ops(), enqueue_batch,
-                                damage_aware ? upload_region : nullptr};
+                                damage_aware ? upload_region : nullptr, region_lists ? upload_regions : nullptr};
         assert(g2d_register_driver3(&desc, &callbacks, this) == G2D_OK);
     }
 };
@@ -576,6 +597,77 @@ void test_region_upload_and_display_damage()
     assert(g2d_unregister_driver(&device) == G2D_OK);
     assert(!device.live && !device.active);
     g2d_surface_release(target);
+}
+
+void test_resident_sparse_upload()
+{
+    FakeDevice device;
+    auto *target = surface();
+    device.install_native(true, true);
+    const G2DDisplayOps display{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present, nullptr};
+    assert(g2d_register_display(&device, &display) == G2D_OK);
+    cpu_fill(target, {20, 30, 40, 255});
+    assert(g2d_present_surface(target) == G2D_OK && device.uploads == 1);
+
+    constexpr G2DRect regions[]{{0, 0, 2, 1}, {7, 6, 2, 1}};
+    const auto write = [&](uint8_t value) {
+        for (const auto &rect : regions)
+        {
+            G2DSurfaceMap map{};
+            assert(g2d_cpu_begin(target, G2D_ACCESS_WRITE, &map) == G2D_OK);
+            assert(g2d_fill_rect(&map.view, &rect, {value, 91, 81, 255}) == G2D_OK);
+            assert(g2d_cpu_end(&map, &rect) == G2D_OK);
+            value += 13;
+        }
+    };
+    G2DDeviceStats before{}, after{};
+    assert(g2d_device_stats(&before) == G2D_OK);
+    write(63);
+    assert(g2d_present_surface(target) == G2D_OK);
+    assert(device.region_batches == 1 && !device.region_uploads && device.uploads == 1);
+    assert(device.scanout == pixels(target));
+    assert(g2d_device_stats(&after) == G2D_OK && after.uploads - before.uploads == 1);
+    assert(after.upload_bytes - before.upload_bytes == 16 && !device.downloads);
+
+    const auto visible = device.scanout;
+    before = after;
+    write(117);
+    device.fail_second_region = true;
+    assert(g2d_present_surface(target) == G2D_NO_MEMORY && device.region_batches == 2);
+    assert(device.scanout == visible && device.presents == 2);
+    assert(g2d_device_stats(&after) == G2D_OK && after.uploads == before.uploads &&
+           after.upload_bytes == before.upload_bytes);
+    device.fail_second_region = false;
+    assert(g2d_present_surface(target) == G2D_OK && device.uploads == 2 && device.region_batches == 2);
+    assert(device.scanout == pixels(target) && !device.downloads);
+    device.remove();
+
+    // A module compiled with the previous ABI 3 tail still sees the whole
+    // bounding rectangle for the same pair of writes.
+    struct LegacyRegionDriver3
+    {
+        uint32_t abi_version, struct_size;
+        G2DDriverOps single;
+        decltype(G2DDriverOps3::submit_batch) submit_batch;
+        decltype(G2DDriverOps3::upload_region) upload_region;
+    };
+    static_assert(sizeof(LegacyRegionDriver3) == __builtin_offsetof(G2DDriverOps3, upload_regions));
+    FakeDevice legacy;
+    const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "single-region-test-device",
+                             G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+    const LegacyRegionDriver3 callbacks{G2D_DRIVER_ABI_VERSION_3, sizeof(LegacyRegionDriver3), legacy.ops(),
+                                         FakeDevice::enqueue_batch, FakeDevice::upload_region};
+    assert(g2d_register_driver3(&desc, reinterpret_cast<const G2DDriverOps3 *>(&callbacks), &legacy) == G2D_OK);
+    assert(g2d_register_display(&legacy, &display) == G2D_OK);
+    assert(g2d_present_surface(target) == G2D_OK && legacy.uploads == 1);
+    assert(g2d_device_stats(&before) == G2D_OK);
+    write(204);
+    assert(g2d_present_surface(target) == G2D_OK && legacy.region_uploads == 1 && !legacy.region_batches);
+    assert(g2d_device_stats(&after) == G2D_OK && after.upload_bytes - before.upload_bytes == 252);
+    assert(legacy.scanout == pixels(target) && !legacy.downloads);
+    legacy.remove();
+    g2d_surface_release(target);
+    std::puts("Sparse resident upload: 16 instead of 252 bytes, one batch, failed prefix forces complete retry");
 }
 
 void test_display_damage_switches_source()
@@ -1209,6 +1301,87 @@ void test_partial_device_failure_and_quarantine()
     }
 }
 
+struct ExternalProbe
+{
+    FakeDevice *device;
+    G2DFence *previous;
+    unsigned *executed, *released;
+};
+
+G2DStatus execute_external_probe(void *opaque)
+{
+    auto &probe = *static_cast<ExternalProbe *>(opaque);
+    assert(g2d_platform_is_worker() && !lock_depth && !probe.device->active);
+    if (probe.previous) assert(g2d_fence_poll(probe.previous) == G2D_OK);
+    // The same executor excludes driver removal for the entire render call.
+    assert(g2d_unregister_driver(probe.device) == G2D_BUSY);
+    ++*probe.executed;
+    return G2D_OK;
+}
+
+void release_external_probe(void *opaque)
+{
+    auto *probe = static_cast<ExternalProbe *>(opaque);
+    assert(!lock_depth);
+    ++*probe->released;
+    free(probe);
+}
+
+void test_external_render_fifo_and_ownership()
+{
+    FakeDevice device;
+    device.install();
+    G2DSurface *target = surface();
+    G2DCommand command = fill(target, {21, 43, 65, 255});
+    G2DFence *previous = submit(&command);
+    g2d_service();
+    assert(device.active && g2d_fence_poll(previous) == G2D_PENDING);
+    unsigned executed = 0, released = 0;
+    auto prepare = [&]()
+    {
+        auto *probe = static_cast<ExternalProbe *>(malloc(sizeof(ExternalProbe)));
+        assert(probe);
+        *probe = {&device, previous, &executed, &released};
+        return probe;
+    };
+    G2DFence *render = nullptr;
+    assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+    g2d_fence_release(render); // The worker now exclusively owns callback storage.
+    for (unsigned step = 0; step < 12; ++step) g2d_service();
+    assert(executed == 1 && released == 1 && g2d_fence_poll(previous) == G2D_OK);
+
+    assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+    assert(g2d_fence_cancel(render) == G2D_OK);
+    pump(render, G2D_CANCELLED);
+    assert(executed == 1 && released == 1); // Caller still retains completion storage.
+    g2d_fence_release(render);
+    assert(released == 2);
+
+    ExternalProbe *rejected = prepare();
+    fail_after = 0;
+    assert(g2d_submit_external(execute_external_probe, rejected, release_external_probe, &render) == G2D_NO_MEMORY);
+    fail_after = -1;
+    assert(!render && released == 2); // A rejected submit never consumes the context.
+    release_external_probe(rejected);
+    for (unsigned index = 0; index < G2D_MAX_QUEUED_BATCHES; ++index)
+    {
+        assert(g2d_submit_external(execute_external_probe, prepare(), release_external_probe, &render) == G2D_OK);
+        g2d_fence_release(render);
+    }
+    rejected = prepare();
+    assert(g2d_submit_external(execute_external_probe, rejected, release_external_probe, &render) == G2D_BUSY);
+    release_external_probe(rejected);
+    for (unsigned index = 0; index < G2D_MAX_QUEUED_BATCHES; ++index) g2d_service();
+    assert(executed == 1 + G2D_MAX_QUEUED_BATCHES && released == 4 + G2D_MAX_QUEUED_BATCHES);
+    g2d_fence_release(previous);
+    G2DFence *following = submit(&command);
+    pump(following);
+    assert(info(following).device_commands == 1);
+    g2d_fence_release(following);
+    g2d_surface_release(target);
+    device.remove();
+}
+
 void test_cancel_inflight_and_driver_lifetime()
 {
     FakeDevice device;
@@ -1402,6 +1575,7 @@ int main()
     test_unsupported_and_preaccept_failures();
     test_partial_device_failure_and_quarantine();
     test_cancel_inflight_and_driver_lifetime();
+    test_external_render_fifo_and_ownership();
     test_cancel_timedout_work();
     test_device_blend_and_clipping_matrix();
     test_recovery_preserves_completed_device_prefix();
@@ -1412,6 +1586,7 @@ int main()
     test_display_residency_ownership_and_quarantine();
     test_legacy_callback_table_sizes();
     test_region_upload_and_display_damage();
+    test_resident_sparse_upload();
     test_display_damage_switches_source();
     test_queued_display_order_lifetime_and_worker();
     test_queued_display_cancel_dependency_replacement_and_allocations();
@@ -1425,4 +1600,5 @@ int main()
     assert(live_allocations == 0);
     std::puts(
         "2D queue: ownership, dependencies, mixed dispatch, timeout, quarantine, cancellation and concurrency passed");
+    return 0;
 }

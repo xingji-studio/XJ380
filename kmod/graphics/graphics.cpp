@@ -1,3 +1,9 @@
+#include <graphics/diagnostic_log.h>
+#include <graphics/input_timing.h>
+#include <graphics/input_trace.h>
+#include <ps2/receive_trace.h>
+#include <ps2/status_probe.h>
+#include <graphics/cadence_policy.h>
 #include <graphics/ime.h>
 #include <graphics/ime_platform.h>
 #include <graphics/animation.h>
@@ -39,9 +45,11 @@
 #include <graphics/task_dock.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
+#include <xpointer.h>
 
 /* Product-owned state.  The provider never needs to know about these objects. */
 bool desktop_done = false;
+static bool cadence_desktop_ready;
 bool have_full_screen_app = false;
 bool allow_to_flush = false;
 SHEET_INFO *sht_img = NULL;
@@ -65,10 +73,13 @@ extern "C" void c_keyboard_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code);
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed);
 extern "C" void keyboard_service_global_shortcuts();
+extern "C" void keyboard_replay_boot_bytes();
 
 static SHEET_INFO graphics_sheet_info;
 static XWM_INFO graphics_window_manager;
 static tcb_t graphics_worker_task;
+static tcb_t graphics_input_task;
+static bool graphics_input_detached;
 static bool graphics_forwarding_xj380_keyboard_irq = false;
 static bool graphics_forwarding_xj380_mouse_irq = false;
 
@@ -77,6 +88,15 @@ bool graphics_gpu_is_worker()
     tcb_t owner = __atomic_load_n(&graphics_worker_task, __ATOMIC_ACQUIRE);
     return owner && owner == get_current_task();
 }
+// Startup uses the compositor thread. Desktop handoff is one-way and has
+// exactly one FIFO consumer, including the worker-creation failure path.
+bool graphics_gpu_is_input_worker()
+{
+    if (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)) return graphics_gpu_is_worker();
+    const tcb_t owner = __atomic_load_n(&graphics_input_task, __ATOMIC_ACQUIRE);
+    return owner && owner == get_current_task();
+}
+
 // Only callback registration uses this mutex. Input and presentation never wait on it.
 static mutex_t message_registration_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
 
@@ -131,6 +151,8 @@ void serial_show_screen_overlay_now()
     SerialOverlayRect restore{};
     if (serial_overlay_service_visibility(&restore))
     {
+        // A GPU-only canvas is newer than the legacy framebuffer pages.
+        if (graphics_gpu_restore_composed_scene()) return;
         // The diagnostic overlay only touches GOP, never the backing pages.
         // Restore the active fbdev page, including a fullscreen application's
         // page; otherwise ask the compositor to repaint the covered rectangle.
@@ -162,7 +184,7 @@ static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
     return false;
 }
 
-static bool register_window_message(uint64_t handle, MsgPrcor func)
+static bool register_window_message(uint64_t handle, MsgPrcor func, uint64_t flags)
 {
     tcb_t caller = get_current_task();
     if (!caller || !xwmii || !handle) return false;
@@ -174,6 +196,7 @@ static bool register_window_message(uint64_t handle, MsgPrcor func)
         if (!window || !window->w_task || window->w_task->parent_group != caller->parent_group) return false;
         tcb_t owner = window->w_task;
         window->WinMPf = func;
+        window->timed_pointer_input = (flags & XAPI_MSG_TIMED_POINTER) != 0;
         if (message_window_channel_valid(owner)) return true;
         owner->message_pipe_read_fd = owner->message_pipe_write_fd = -1;
         if ((int64_t)sys_pipe2(pipefd, O_CLOEXEC, 0, 0, 0, 0, NULL) < 0)
@@ -193,10 +216,11 @@ static bool register_window_message(uint64_t handle, MsgPrcor func)
     return start_window_message_channel(caller, pipefd);
 }
 
-int do_xapi_SetMsgProc(uint64_t handle, uint64_t func)
+int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags)
 {
+    if (flags & ~XAPI_MSG_TIMED_POINTER) return false;
     if (mutex_lock_recoverable(&message_registration_lock) < 0) return false;
-    bool installed = register_window_message(handle, (MsgPrcor)func);
+    bool installed = register_window_message(handle, (MsgPrcor)func, flags);
     mutex_unlock(&message_registration_lock);
     return installed;
 }
@@ -242,6 +266,123 @@ static bool graphics_keyboard_event(const OpenXJ380KeyboardInterruptInfo *event)
     return true;
 }
 
+// Owned by the graphics input consumer; producers never access this timestamp.
+static uint64_t graphics_last_input_ns;
+// Input-owner copy, sampled only while the window lifetime gate is held.
+static bool graphics_input_dragging;
+static gpu::InputTiming input_timing;
+static gpu::InputTrace input_trace;
+static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
+static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
+
+static bool graphics_traced_input_pop(GraphicsRawInput *event)
+{
+    if (!graphics_input_pop(event)) return false;
+    input_trace.dequeued(*event, nanoTime()); // Queue lock has already been released.
+    return true;
+}
+
+static void graphics_report_input_trace()
+{
+    ps2_status_service(nanoTime(), cadence_desktop_ready);
+    static uint64_t report_sequence;
+    static uint64_t last_report_ns;
+    const uint64_t now = nanoTime();
+    if (now >= last_report_ns && now - last_report_ns < 1000000000ULL) return;
+    last_report_ns = now;
+    gpu::InputTrace::Sample worst[4]{}, sample{};
+    uint64_t pointers = 0, keys = 0, coalesced = 0, canceled = 0, queue_max[2]{};
+    uint64_t end_max = 0, invalid = 0;
+    const auto duration = [](uint64_t first, uint64_t last) { return first && last >= first ? last - first : 0; };
+    // Bound consumer work even if input keeps arriving during the drain.
+    for (unsigned i = 0; i < gpu::InputTrace::Capacity && input_trace.pop(&sample); ++i)
+    {
+        const unsigned kind = sample.kind ? 1 : 0;
+        if (!sample.publish_start_ns || sample.dequeue_ns < sample.publish_start_ns ||
+            sample.applied_ns < sample.dequeue_ns)
+        {
+            ++invalid;
+            continue;
+        }
+        const auto queued = duration(sample.publish_start_ns, sample.dequeue_ns);
+        if (queued > queue_max[kind]) queue_max[kind] = queued;
+        if (!kind) { ++keys; continue; }
+        ++pointers;
+        if (!sample.service_begin_ns || sample.service_begin_ns < sample.applied_ns ||
+            sample.service_end_ns < sample.service_begin_ns)
+        {
+            ++invalid;
+            continue;
+        }
+        const auto end = duration(sample.capture_ns, sample.service_end_ns);
+        if (end > end_max) end_max = end;
+        if (sample.canceled) ++canceled;
+        else if (sample.sequence != sample.batch_last_sequence) ++coalesced;
+        for (auto &saved : worst)
+            if (!saved.sequence || duration(sample.capture_ns, sample.service_end_ns) >
+                                       duration(saved.capture_ns, saved.service_end_ns))
+            {
+                const auto old = saved;
+                saved = sample;
+                sample = old;
+                if (!sample.sequence) break;
+            }
+    }
+    ps2_receive_report(now);
+    const auto dropped = input_trace.take_dropped();
+    if (!pointers && !keys && !dropped && !invalid) return;
+    unsigned details = 0;
+    for (const auto &row : worst) details += row.sequence != 0;
+    const auto report = ++report_sequence;
+    graphics_diagnostics_printf("INPUT_TRACE schema=2 report=%llu pointers=%llu keys=%llu coalesced=%llu "
+                                "canceled=%llu pointer_queue_max_us=%llu key_queue_max_us=%llu "
+                                "capture_to_service_max_us=%llu dropped=%llu invalid=%llu details=%u\n",
+                                report, pointers, keys, coalesced, canceled, queue_max[1] / 1000,
+                                queue_max[0] / 1000, end_max / 1000, dropped, invalid, details);
+    for (const auto &row : worst)
+        if (row.sequence)
+            graphics_diagnostics_printf("INPUT_POINTER report=%llu seq=%llu batch_last=%llu source=%u capture_ns=%llu "
+                                        "publish_start_ns=%llu dequeue_ns=%llu applied_ns=%llu "
+                                        "service_begin_ns=%llu service_end_ns=%llu native_begin_ns=%llu "
+                                        "native_end_ns=%llu attempted=%u status=%d visible=%u canceled=%u irq_seq=%llu irq_ns=%llu policy=%u epoch=%llu\n",
+                                        report, row.sequence, row.batch_last_sequence, unsigned(row.source),
+                                        row.capture_ns, row.publish_start_ns, row.dequeue_ns, row.applied_ns,
+                                        row.service_begin_ns, row.service_end_ns, row.native.begin_ns, row.native.end_ns,
+                                        unsigned(row.native.attempted), int(row.native.status),
+                                        unsigned(row.native.visible), unsigned(row.canceled), row.irq_sequence, row.irq_ns, unsigned(row.policy), row.policy_epoch);
+}
+
+static void graphics_report_input_timing()
+{
+    static uint64_t last;
+    const uint64_t now = nanoTime();
+    if (now >= last && now - last < 1000000000ULL) return;
+    last = now;
+    graphics_cadence_service(now, cadence_desktop_ready);
+    const auto queue = input_timing.take(gpu::InputTiming::Queue);
+    const auto gate = input_timing.take(gpu::InputTiming::WindowGate);
+    const auto cursor = input_timing.take(gpu::InputTiming::CursorService);
+    if (queue.count || cursor.count)
+        graphics_diagnostics_printf("INPUT_TIME ns=%llu events=%llu queue_avg_us=%llu queue_max_us=%llu "
+                                    "window_gate_max_us=%llu cursor_service_max_us=%llu scene_pass_max_us=%llu "
+                                    "display_service_max_us=%llu detached=%u\n",
+                                    now, queue.count, queue.count ? queue.total / queue.count / 1000 : 0,
+                                    queue.maximum / 1000, gate.maximum / 1000, cursor.maximum / 1000,
+                                    scene_pass_max_ns / 1000, display_service_max_ns / 1000,
+                                    unsigned(__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)));
+    scene_pass_max_ns = display_service_max_ns = 0;
+}
+
+static void graphics_flush_scene(bool force)
+{
+    const uint64_t began = nanoTime();
+    if (force) flush_sheet_damage_queue_now(sht_img);
+    else flush_sheet_damage_queue(sht_img);
+    const uint64_t ended = nanoTime();
+    if (ended >= began && ended - began > scene_pass_max_ns) scene_pass_max_ns = ended - began;
+}
+
+
 static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
@@ -251,11 +392,17 @@ static bool graphics_dispatch_input()
     get_keyboard_input();
     GraphicsRawInput event;
     unsigned handled = 0;
-    for (; handled < 64 && graphics_input_pop(&event); ++handled)
+    for (; handled < 64 && graphics_traced_input_pop(&event); ++handled)
     {
         // Hit testing and delivery must refer to the same live window. The
         // outer polls below may wait for services, so they stay outside it.
+        const uint64_t gate_began = nanoTime();
+        input_timing.record(gpu::InputTiming::Queue, event.queued_ns, gate_began);
         WindowLifetimeGuard input_lifetime;
+        input_timing.record(gpu::InputTiming::WindowGate, gate_began, nanoTime());
+        if ((event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse) &&
+            event.queued_ns && (!cursor_input_ns || event.queued_ns < cursor_input_ns))
+            cursor_input_ns = event.queued_ns;
         if (event.kind == GraphicsRawInputKind::Resync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
@@ -286,6 +433,8 @@ static bool graphics_dispatch_input()
                 key.sheet = target;
             graphics_ime_dispatch_key(key);
         }
+        input_trace.applied(event.sequence, nanoTime());
+        graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;
     }
     if (!graphics_permissions_active()) graphics_ime_poll();
     GraphicsInputOverflow overflow = graphics_input_take_overflow();
@@ -293,17 +442,30 @@ static bool graphics_dispatch_input()
         try_write_serial_fmt("graphics: input pressure motion=%llu resets=%llu\n",
                              (unsigned long long)overflow.motion_dropped,
                              (unsigned long long)overflow.critical_overflows);
+    if (handled) __atomic_store_n(&graphics_last_input_ns, nanoTime(), __ATOMIC_RELEASE);
     return handled == 64;
 }
 
-static void graphics_worker_poll_wait(bool input_batch_full)
+static void graphics_worker_poll_wait(bool input_batch_full, bool full_desktop_scene_pending = false)
 {
     // A full batch may leave ordered input queued: service it again immediately.
     // Otherwise this permanent service worker is idle. All window/metadata
     // guards and the compositor gate have returned before this poll interval.
-    graphics_gpu_service();
+    const uint64_t service_began = nanoTime();
+    graphics_gpu_service(full_desktop_scene_pending);
+    const uint64_t service_ended = nanoTime();
+    if (service_ended >= service_began && service_ended - service_began > display_service_max_ns)
+        display_service_max_ns = service_ended - service_began;
+    if (graphics_gpu_is_worker()) graphics_report_input_timing();
     graphics_perf_service();
-    if (input_batch_full) scheduler_yield();
+    // A 1ms timed sleep can resume much later on the shipped USB kernel.
+    // Remain runnable briefly after real input, yielding to other tasks on
+    // every pass. Return to the idle sleep after the burst; no busy spin or
+    // repeated wake notifications, and no changes to ordered input delivery.
+    const uint64_t now = nanoTime();
+    const uint64_t last_input = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
+    const bool interacting = last_input && now >= last_input && now - last_input < 50000000ULL;
+    if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 
@@ -314,13 +476,62 @@ uint64_t do_xapi_PowerAction(uint64_t action)
 
 static void graphics_process_pending_mouse()
 {
+    const uint64_t cursor_service_began = nanoTime();
     if (ms_dec.need_flush || ms_dec.win_move_pending || ms_dec.win_resize_pending)
     {
         WindowLifetimeGuard lifetime;
         process_mouse_info();
     }
-    // Present the latest cursor position after all input guards have been released.
-    flush_mouse_cursor_frame_if_due(sht_img);
+    graphics_gpu_cursor_update();
+    // Include the refresh request in this event's cursor-service interval.
+    if (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE))
+        flush_mouse_cursor_frame_if_due(sht_img);
+    const uint64_t cursor_service_ended = nanoTime();
+    input_trace.cursor_serviced(cursor_service_began, cursor_service_ended, graphics_gpu_cursor_observation());
+    // This is the sole input owner; the display worker must not consume this SPSC ring.
+    graphics_report_input_trace();
+    if (cursor_input_ns)
+    {
+        input_timing.record(gpu::InputTiming::CursorService, cursor_input_ns, cursor_service_ended);
+        cursor_input_ns = 0;
+    }
+}
+
+static void graphics_input_worker(void *)
+{
+    __atomic_store_n(&graphics_input_task, get_current_task(), __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)) scheduler_yield();
+    for (;;)
+    {
+        const bool full = graphics_dispatch_input();
+        toast_manager_flush();
+        // Dock hit-test/paint state and the permission/IME services retain the
+        // same single input owner. Scene snapshots retain the window gate.
+        service_task_dock();
+        graphics_process_pending_mouse();
+        const uint64_t now = nanoTime();
+        const uint64_t last = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
+        // Ordinary pointer motion has no work left once its queue is drained.
+        // Keep the v18 runnable burst for deferred move/resize work, but let an
+        // idle pointer consumer sleep as in v13 instead of competing for CPU.
+        if (full || (graphics_input_dragging && last && now >= last && now - last < 50000000ULL)) scheduler_yield();
+        else scheduler_sleep_ns(1000000ULL);
+    }
+}
+
+static bool graphics_start_input_worker()
+{
+    const int64_t tid = int64_t(create_kernel_worker((void *)graphics_input_worker, NULL, "graphics-input"));
+    if (tid < 0)
+    {
+        try_write_serial_fmt("graphics: input worker creation failed=%lld; retaining shared worker\n", tid);
+        return false;
+    }
+    // All startup services and the last main-thread input batch have returned.
+    // The new task waits for this publication before touching GUI input state.
+    __atomic_store_n(&graphics_input_detached, true, __ATOMIC_RELEASE);
+    write_serial_string("graphics: desktop input worker separated from scene composition\n");
+    return true;
 }
 
 static bool graphics_window_present(const char *path)
@@ -423,7 +634,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_DRAW_FA:
         regs->rax = (uint64_t)xapi_doDrawFA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
-    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi); break;
+    case XAPI_SET_MSH_PROCOR: regs->rax = (uint64_t)do_xapi_SetMsgProc(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_READBUFFER: do_xapi_ReadBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
     case XAPI_WRITEBUFFER: do_xapi_WriteBuffer(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
     case XAPI_READBUFFERA: do_xapi_ReadBufferA(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9); break;
@@ -491,6 +702,7 @@ static unsigned char installer_graphics_tag;
 static void graphics_worker(void *argument)
 {
     __atomic_store_n(&graphics_worker_task, get_current_task(), __ATOMIC_RELEASE);
+    write_serial_string("graphics module: input-worker-20261123 rev=1\n");
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
@@ -535,7 +747,7 @@ static void graphics_worker(void *argument)
     allow_to_flush = true;
     winRD_lock = true;
     refresh_sheet(sht_img);
-    flush_sheet_damage_queue_now(sht_img);
+    graphics_flush_scene(true);
     serial_redraw_screen_overlay();
     desktop_done = true;
 
@@ -555,7 +767,7 @@ static void graphics_worker(void *argument)
             toast_manager_flush();
             service_task_dock();
             graphics_process_pending_mouse();
-            flush_sheet_damage_queue(sht_img);
+            graphics_flush_scene(false);
             serial_show_screen_overlay_now();
             graphics_worker_poll_wait(input_batch_full);
         }
@@ -566,7 +778,7 @@ static void graphics_worker(void *argument)
         bool input_batch_full = graphics_dispatch_input();
         service_task_dock();
         graphics_process_pending_mouse();
-        flush_sheet_damage_queue_now(sht_img);
+        graphics_flush_scene(true);
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(input_batch_full);
     }
@@ -583,7 +795,7 @@ static void graphics_worker(void *argument)
         bool input_batch_full = graphics_dispatch_input();
         service_task_dock();
         graphics_process_pending_mouse();
-        flush_sheet_damage_queue_now(sht_img);
+        graphics_flush_scene(true);
         serial_show_screen_overlay_now();
         graphics_worker_poll_wait(input_batch_full);
     }
@@ -603,7 +815,7 @@ static void graphics_worker(void *argument)
             bool input_batch_full = graphics_dispatch_input();
             service_task_dock();
             graphics_process_pending_mouse();
-            flush_sheet_damage_queue_now(sht_img);
+            graphics_flush_scene(true);
             serial_show_screen_overlay_now();
             graphics_worker_poll_wait(input_batch_full);
         }
@@ -611,20 +823,30 @@ static void graphics_worker(void *argument)
         try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
     }
 
+    const bool separate_input = graphics_start_input_worker();
+    cadence_desktop_ready = true;
     while (true)
     {
-        bool input_batch_full = graphics_dispatch_input();
-        toast_manager_flush();
-        service_task_dock();
-        graphics_process_pending_mouse();
-        flush_sheet_damage_queue(sht_img);
+        bool input_batch_full = false;
+        if (!separate_input)
+        {
+            input_batch_full = graphics_dispatch_input();
+            toast_manager_flush();
+            service_task_dock();
+            graphics_process_pending_mouse();
+        }
+        // Software-pointer fallback remains with the sole compositor owner.
+        // The input worker only publishes its damage and updates the native plane.
+        if (separate_input) flush_mouse_cursor_frame_if_due(sht_img);
+        graphics_flush_scene(false);
         serial_show_screen_overlay_now();
-        graphics_worker_poll_wait(input_batch_full);
+        graphics_worker_poll_wait(input_batch_full, sheet_full_scene_pending());
     }
 }
 
 static int graphics_start(void *argument)
 {
+    graphics_input_set_clock(nanoTime);
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
     fbc_addr = fbc;
@@ -673,6 +895,7 @@ static int graphics_start(void *argument)
      * the original built-in XJ380 implementation. */
     keyboard_init();
     mouse_init();
+    keyboard_replay_boot_bytes();
     size_t tid = create_kernel_worker((void *)graphics_worker, argument, "graphics");
     if ((int64_t)tid < 0)
     {

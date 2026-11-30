@@ -115,7 +115,23 @@ int main()
     fbdev_present_region(0, 0, width, height);
     expect(1, 0, 0, width, height);
     assert(gop == expected);
-    std::puts("fbdev output: GOP/native routing, page selection, clipped byte damage and pitch preservation passed");
+    fbdev_take_present_damage(&damage);
+    fbdev_present_kernel_region(0, 0, 2, 2);
+    fbdev_present_kernel_region(width - 2, height - 2, width, height);
+    FbdevPresentUpdate update{};
+    assert(!fbdev_take_present_update(nullptr) && fbdev_take_present_update(&update));
+    assert(!update.exact && !update.complete && update.damage.x1 == 0 && update.damage.y1 == 0 &&
+           update.damage.x2 == width && update.damage.y2 == height &&
+           update.generation == fbdev_present_generation());
+    assert(!fbdev_take_present_update(&update));
+    fbdev_present_kernel_region(0, 0, width, height);
+    fbdev_present_kernel_region(2, 2, 4, 4);
+    assert(fbdev_take_present_update(&update) && update.complete);
+    fbdev_present_kernel_region(2, 2, 4, 4);
+    assert(fbdev_take_present_update(&update) && update.exact && !update.complete);
+    assert(fbdev_set_present_target(&native));
+    assert(fbdev_take_present_update(&update) && !update.exact && !update.complete);
+    std::puts("fbdev output: routing, page selection, clipped damage, pitch and publication provenance passed");
 }
 '''
         with tempfile.TemporaryDirectory(prefix='xj380-fbdev-output-') as folder:

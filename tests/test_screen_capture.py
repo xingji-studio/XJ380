@@ -97,7 +97,7 @@ int main()
 """)
 
     def test_kernel_snapshot_contention_bounds_and_user_copy_failures(self):
-        gate = section("graphics/sheet.cpp", "static bool sheet_flush_try_begin()", "static inline int rect_min_int")
+        gate = section("graphics/sheet.cpp", "static bool sheet_flush_try_begin()", "static bool g_cursor_separate;")
         checked_mul = section("graphics/sheet.cpp", "static bool checked_size_mul(", "static bool checked_size_add(")
         snapshot = section("graphics/sheet.cpp", "bool copy_screen_snapshot(", "uint32_t get_hor()")
         capture = section("kernel/syscall/xapi/xgui.cpp", "uint64_t do_xapi_CaptureScreen(", "int do_xapi_RefreshWindow(")
@@ -114,8 +114,8 @@ struct page_directory_t {};
 static SHEET_INFO *sht_img;
 static volatile long g_sheet_flush_busy;
 static page_directory_t pagedir;
-static int outstanding, flushes;
-static bool allocation_failure, busy_on_flush;
+static int outstanding, gpu_captures;
+static bool allocation_failure, g_sheet_cpu_resync_needed;
 static int policy_result, notice_result, notices, access_depth;
 struct ScreenCaptureAccess {
     int result;
@@ -127,7 +127,9 @@ static void *bad_pointer = (void *)1;
 static page_directory_t *xapi_current_pagedir() { return &pagedir; }
 static bool copy_to_user_pagedir(page_directory_t *pd, void *dst, const void *src, size_t size)
 {
-    assert(pd == &pagedir && g_sheet_flush_busy == 0);
+    assert(pd == &pagedir);
+    // Dimension queries may run while a different thread owns the gate.
+    if (size != sizeof(uint32_t)) assert(g_sheet_flush_busy == 0);
     if (dst == bad_pointer || dst == nullptr) return false;
     memcpy(dst, src, size);
     return true;
@@ -144,12 +146,16 @@ static void capture_free(void *ptr)
     if (ptr) --outstanding;
     free(ptr);
 }
-static void flush_sheet_damage_queue_now(SHEET_INFO *)
+""" + gate + checked_mul + r"""
+static bool copy_presented_gpu_snapshot(SHEET_INFO *sht, SHEET_BUFFER *pixels)
 {
-    ++flushes;
-    if (busy_on_flush) g_sheet_flush_busy = 1;
+    assert(g_sheet_flush_busy && pixels != sht->temp_buffer);
+    sheet_flush_end();
+    ++gpu_captures;
+    for (uint32_t i = 0; i < sht->scrx * sht->scry; ++i) pixels[i] = {90, 91, 92, 0};
+    return true;
 }
-""" + gate + checked_mul + snapshot + r"""
+""" + snapshot + r"""
 #define xapi_checked_mul_size checked_size_mul
 #define malloc capture_malloc
 #define free capture_free
@@ -168,14 +174,14 @@ int main()
     };
     assert(capture(nullptr, 0) == -ENODEV);
     sht_img = &screen;
-    assert(capture(nullptr, 0) == 0 && w == 3 && h == 2 && flushes == 0);
+    assert(capture(nullptr, 0) == 0 && w == 3 && h == 2 && gpu_captures == 0);
     assert(do_xapi_CaptureScreen(0, 0, 0, (uint64_t)&h) == (uint64_t)-EINVAL);
     assert(do_xapi_CaptureScreen(0, 0, (uint64_t)bad_pointer, (uint64_t)&h) == (uint64_t)-EFAULT);
-    assert(capture(result, 5) == -ENOSPC && outstanding == 0 && flushes == 0);
+    assert(capture(result, 5) == -ENOSPC && outstanding == 0 && gpu_captures == 0);
     allocation_failure = true;
     assert(capture(result, 6) == -ENOMEM && outstanding == 0);
     allocation_failure = false;
-    assert(capture(result, 6) == 0 && outstanding == 0);
+    assert(capture(result, 6) == 0 && outstanding == 0 && gpu_captures == 0);
     for (int i = 0; i < 6; ++i)
         assert(result[i].r == pixels[i].r && result[i].g == pixels[i].g &&
                result[i].b == pixels[i].b && result[i].a == 255);
@@ -183,13 +189,13 @@ int main()
     memset(result, 0, sizeof(result));
     assert(sheet_flush_try_begin());
     assert(!copy_screen_snapshot(&screen, result, 6));
-    sheet_flush_end();
-    // Simulate another compositor winning the gate after our damage flush.
-    busy_on_flush = true;
     assert(capture(result, 6) == -EAGAIN && outstanding == 0);
     assert(result[0].r == 0);
     sheet_flush_end();
-    busy_on_flush = false;
+    g_sheet_cpu_resync_needed = true;
+    assert(capture(result, 6) == 0 && gpu_captures == 1 && g_sheet_cpu_resync_needed && outstanding == 0);
+    assert(result[0].r == 90 && result[0].a == 255 && pixels[0].r == 1);
+    g_sheet_cpu_resync_needed = false;
     assert(!copy_screen_snapshot(&screen, result, 5));
     assert(capture(bad_pointer, 6) == -EFAULT && outstanding == 0);
     policy_result = -EACCES;

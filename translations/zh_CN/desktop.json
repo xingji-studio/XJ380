@@ -19,5 +19,7 @@
   "desktop.ui.system_status": "系统状态",
   "desktop.ui.time": "时间",
   "desktop.ui.trash": "垃圾桶",
-  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "欢迎使用 XJ380\n右键桌面可切换小组件布局。"
+  "desktop.ui.welcome_to_xj380_right_click_the_desktop_to_change_widget_layout": "欢迎使用 XJ380\n右键桌面可切换小组件布局。",
+  "desktop.ui.launch_failed": "无法打开程序",
+  "desktop.ui.check_application": "请检查程序文件和访问权限。"
 }

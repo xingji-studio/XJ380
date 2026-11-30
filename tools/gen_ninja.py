@@ -60,6 +60,7 @@ LOG_COLORS = {
     "SIZE": "\033[1;34m",
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
+    "VSCODE": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -637,6 +638,39 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # ordinary startup, so it also runs from an existing terminal session.
     targets.append(user_simple_app(n, "mountiso.elf", "OpenXJ380/user/mountiso.cpp", core_objs, liballoc, common_implicit))
 
+    # Original protocol core stays in OpenXJ380; this product adapter alone
+    # links native window APIs. No third-party compositor implementation.
+    wayland_header = Path("OpenXJ380/user/wayland/server.h")
+    wayland_objects = [Path("out/wayland/server.o"), Path("out/wayland/main.o")]
+    user_compile(n, wayland_objects[0], "OpenXJ380/user/wayland/server.cpp", "$user_cflags",
+                 common_implicit + [wayland_header])
+    user_compile(n, wayland_objects[1], "user/wayland/main.cpp", "$user_cflags",
+                 common_implicit + [wayland_header, Path("user/wayland/transport.h")])
+    wayland_target = Path("out/wayland.elf")
+    n.build(wayland_target, "user_ld", gui_core + [liballoc] + wayland_objects,
+            variables={"message": log_desc("LD", wayland_target.as_posix())})
+    targets.append(wayland_target)
+    x11_header = Path("OpenXJ380/user/x11/xwm.h")
+    x11_objects = [Path("out/x11/xwm.o"), Path("out/x11/main.o")]
+    user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags", common_implicit + [x11_header])
+    user_compile(n, x11_objects[1], "user/x11/main.cpp", "$user_cflags",
+                 common_implicit + [x11_header, wayland_header, Path("user/wayland/main.cpp"),
+                                    Path("user/wayland/transport.h"), Path("user/wayland/dmabuf.h"),
+                                    Path("user/x11/render_mode.h"),
+                                    Path("user/linux_gui/x11.h"), Path("user/linux_gui/runtime.h")])
+    x11_target = Path("out/x11.elf")
+    n.build(x11_target, "user_ld", gui_core + [liballoc, wayland_objects[0]] + x11_objects,
+            variables={"message": log_desc("LD", x11_target.as_posix())})
+    targets.append(x11_target)
+
+    targets.append(user_simple_app(n, "linux-gui.elf", "user/linux_gui/main.cpp", core_objs, liballoc,
+                                   common_implicit + [Path("user/linux_gui/runtime.h"),
+                                                      Path("user/linux_gui/x11.h"),
+                                                      Path("user/linux_gui/desktop_entry.h"),
+                                                      Path("user/shell/command_parse.h"),
+                                                      Path("user/linux_gui/output.h"),
+                                                      Path("user/linux_gui/error.h")]))
+
     # Single-source GUI utilities share the same compile/link path.  Keeping
     # this table compact makes newly added applets easy to compare.
     n.comment("USER APPS: single-source GUI utilities")
@@ -650,6 +684,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
         ("audio-demo.elf", "user/audio_demo.cpp"),
+        ("audio-player.elf", "user/audio_player.cpp"),
         ("mp3-decode.elf", "user/mp3_decode.cpp"),
         ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
@@ -744,7 +779,8 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             extra_inputs=[rust_i18n, rust_text],
         )
     )
-    targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc, common_implicit))
+    targets.append(grouped_cpp_app(n, "elfrun", ["elfrun/elfrun.cpp"], "elfrun", core_objs, liballoc,
+                                   common_implicit + [Path("user/shell/command_parse.h")]))
     # launcher.rs imports its input queue and key constants. Rustc discovers them at
     # compile time, but Ninja still needs it as an implicit input so key/window
     # constant edits rebuild out/launcher.elf.
@@ -1130,11 +1166,14 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     graphics_font = Path("out/kmod/graphics/hankaku.o")
     n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     graphics_objs.append(graphics_font)
+    graphics_build_id = "kmod/graphics/build_id.ld"
     n.build(
         "out/graphics.sys",
         "kmod_link",
         graphics_objs,
-        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"},
+        implicit=[graphics_build_id],
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
+                              f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
     )
     targets.append(Path("out/graphics.sys"))
     return targets
@@ -1627,6 +1666,17 @@ def main() -> None:
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
+    )
+    n.build(
+        "vscode",
+        "python_cmd",
+        all_deps,
+        implicit=["tools/vscode_runtime.py", "tools/vscode_runtime.lock.json", "tools/vscode_graphics_runtime.py",
+                  "tools/vscode_graphics_runtime.lock.json", f"{provider_base}/tools/make_disk_image.py",
+                  "resources/vscode-acceptance/libudev.so.1",
+                  "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
+                  "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],
+        variables={"cmd": "vscode", "desc": log_desc("VSCODE", "local image + desktop"), "pool": "console"},
     )
     n.build(
         ["usb.img", "XJ380-USB.img"],

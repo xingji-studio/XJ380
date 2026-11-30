@@ -1,15 +1,55 @@
 #include <graphics/accel2d_display.h>
+#include <graphics/accel2d_device_frame.h>
 #include <graphics/managed_compositor.h>
+#include <graphics/pixel_compare.h>
+#include <graphics/command_order.h>
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
-extern "C" int   memcmp(const void *, const void *, __SIZE_TYPE__);
 
 namespace gpu {
+namespace {
+// Find a conservative all-opaque interior around the center of the clipped
+// source. Borders/textures can retain arbitrary alpha. This is a CPU scan of
+// the caller's immutable snapshot, never a read of a device surface.
+G2DRect opaque_interior(const G2DSurfaceView &view, const G2DRect &rect)
+{
+    const auto *pixels = static_cast<const uint8_t *>(view.pixels);
+    const auto  opaque = [&](int32_t x, int32_t y) {
+        return pixels[uint64_t(y) * view.desc.stride_bytes + uint64_t(x) * 4 + 3] == 255;
+    };
+    const int32_t cx = rect.x + int32_t(rect.width / 2), cy = rect.y + int32_t(rect.height / 2);
+    if (!opaque(cx, cy)) return {};
+    int32_t left = cx, right = cx + 1, top = cy, bottom = cy + 1;
+    while (left > rect.x && opaque(left - 1, cy))
+        --left;
+    while (right < int64_t(rect.x) + rect.width && opaque(right, cy))
+        ++right;
+    const auto opaque_row = [&](int32_t y) {
+        for (int32_t x = left; x < right; ++x)
+            if (!opaque(x, y)) return false;
+        return true;
+    };
+    while (top > rect.y && opaque_row(top - 1))
+        --top;
+    while (bottom < int64_t(rect.y) + rect.height && opaque_row(bottom))
+        ++bottom;
+    const uint64_t area = uint64_t(right - left) * (bottom - top);
+    // Small or highly fragmented rectangles do not justify extra fences.
+    if (area < 4096 || area * 2 < uint64_t(rect.width) * rect.height) return {};
+    return {left, top, uint32_t(right - left), uint32_t(bottom - top)};
+}
+} // namespace
+
 G2DStatus ManagedCompositor::retire_completion(bool wait)
 {
     if (!pending_) return G2D_OK;
-    G2DStatus status = wait ? g2d_fence_wait(pending_, G2D_DEVICE_TIMEOUT_NS * 2) : g2d_fence_poll(pending_);
-    if (g2d_fence_poll(pending_) == G2D_PENDING) return status;
+    G2DStatus status = wait ? g2d_fence_wait(pending_, G2D_DEVICE_TIMEOUT_NS * 2) : G2D_PENDING;
+    // The queue worker may finish between observations. Retire only the status
+    // read below, never an earlier PENDING or waiter timeout: losing a terminal
+    // device error would let the next flush publish an incomplete GPU canvas.
+    const G2DStatus completion = g2d_fence_poll(pending_);
+    if (completion == G2D_PENDING) return status;
+    status = completion;
     G2DFenceInfo info{};
     if (g2d_fence_info(pending_, &info) == G2D_OK)
     {
@@ -24,11 +64,32 @@ G2DStatus ManagedCompositor::retire_completion(bool wait)
     return status;
 }
 
+void ManagedCompositor::clear_images()
+{
+    for (uint32_t i = 0; i < image_count_; ++i)
+    {
+        g2d_surface_release(images_[i]);
+        images_[i] = nullptr;
+    }
+    image_count_ = 0;
+}
+
 void ManagedCompositor::discard()
 {
-    active_ = false;
+    if (device_only_)
+    {
+        // An aborted GPU frame may have accepted only a prefix, or lost its
+        // resident allocation. Never reuse that incomplete canvas as a frame.
+        g2d_surface_release(output_);
+        output_ = nullptr;
+        width_ = height_ = format_ = 0;
+    }
+    device_only_  = false;
+    device_error_ = G2D_OK;
+    active_       = false;
     asynchronous_ = draining_ = false;
-    count_  = 0;
+    count_                    = 0;
+    clear_images();
     for (auto &entry : sources_)
         entry.frame_key = nullptr;
 }
@@ -51,11 +112,16 @@ G2DStatus ManagedCompositor::close()
     clear_sources();
     g2d_surface_release(output_);
     output_ = nullptr;
-    width_ = height_ = 0;
+    width_ = height_ = format_ = 0;
     return status;
 }
 
-G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height)
+G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height, bool native_copy_groups)
+{
+    return begin_format(width, height, G2D_RGBA8888, native_copy_groups);
+}
+
+G2DStatus ManagedCompositor::begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups)
 {
     // A second begin must not discard the continuation of an accepted frame.
     if (active_ && asynchronous_) return G2D_BUSY;
@@ -64,9 +130,10 @@ G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height)
     if (status != G2D_OK) return status;
     if (!width || !height || width > 8192 || height > 8192 || uint64_t(width) * height > 8U * 1024 * 1024)
         return G2D_UNSUPPORTED;
-    if (!output_ || width_ != width || height_ != height)
+    if (format != G2D_RGBA8888 && format != G2D_BGRA8888) return G2D_UNSUPPORTED;
+    if (!output_ || width_ != width || height_ != height || format_ != format)
     {
-        G2DSurfaceDesc desc{width, height, uint64_t(width) * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        G2DSurfaceDesc desc{width, height, uint64_t(width) * 4, format, G2D_ALPHA_STRAIGHT};
         G2DSurface    *replacement = nullptr;
         status                     = g2d_surface_create(&desc, &replacement);
         if (status != G2D_OK) return status;
@@ -74,28 +141,76 @@ G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height)
         output_ = replacement;
         width_  = width;
         height_ = height;
+        format_ = format;
     }
-    active_ = true;
+    native_copy_groups_ = native_copy_groups;
+    active_             = true;
     return G2D_OK;
 }
 
-G2DStatus ManagedCompositor::begin_async(uint32_t width, uint32_t height)
+G2DStatus ManagedCompositor::begin_async(uint32_t width, uint32_t height, bool native_copy_groups)
 {
-    G2DStatus status = begin(width, height);
+    G2DStatus status = begin(width, height, native_copy_groups);
     if (status == G2D_OK) asynchronous_ = true;
     return status;
 }
 
+G2DStatus ManagedCompositor::begin_gpu_async(uint32_t width, uint32_t height, uint32_t format)
+{
+    if (!g2d_driver_capabilities()) return G2D_UNSUPPORTED;
+    const G2DStatus status = begin_format(width, height, format, false);
+    if (status == G2D_OK) asynchronous_ = device_only_ = true;
+    return status;
+}
+
+G2DStatus ManagedCompositor::begin_gpu_target_async(uint32_t width, uint32_t height, uint32_t format,
+                                                    G2DSurface *target)
+{
+    if (!target || !g2d_driver_capabilities()) return G2D_UNSUPPORTED;
+    if (active_ && asynchronous_) return G2D_BUSY;
+    discard();
+    G2DStatus status = retire_completion(false);
+    if (status != G2D_OK) return status;
+    if (!width || !height || width > 8192 || height > 8192 || uint64_t(width) * height > 8U * 1024 * 1024 ||
+        (format != G2D_RGBA8888 && format != G2D_BGRA8888))
+        return G2D_UNSUPPORTED;
+    G2DSurfaceDesc desc{};
+    status = g2d_surface_describe(target, &desc);
+    if (status != G2D_OK) return status;
+    if (desc.width != width || desc.height != height || desc.format != format) return G2D_UNSUPPORTED;
+    g2d_surface_release(output_);
+    g2d_surface_retain(target);
+    output_             = target;
+    width_              = width;
+    height_             = height;
+    format_             = format;
+    native_copy_groups_ = false;
+    asynchronous_       = device_only_ = active_ = true;
+    return G2D_OK;
+}
+
 G2DStatus ManagedCompositor::flush()
 {
+    if (device_only_ && device_error_ != G2D_OK) return device_error_;
     G2DStatus status = retire_completion(!asynchronous_);
+    if (device_only_ && status != G2D_OK && status != G2D_PENDING) device_error_ = status;
     if (status != G2D_OK || !count_) return status;
+    // Borders and opaque interiors often occupy disjoint pixels. Preserve all
+    // dependencies while avoiding a device-engine round trip for each strip.
     const uint64_t capabilities = g2d_driver_capabilities();
+    if (native_copy_groups_ && (capabilities & G2D_CAP_COMPOSITE))
+        group_independent_commands(commands_, count_);
     auto           native_type  = [&](const G2DCommand &command) {
+        if (device_only_) return 1U;
         const uint64_t capability = command.type == G2D_OP_FILL   ? G2D_CAP_FILL
                                                : command.type == G2D_OP_BLIT ? G2D_CAP_BLIT
                                                                              : G2D_CAP_COMPOSITE;
-        return (capabilities & capability) != 0;
+        if (!(capabilities & capability)) return 0U;
+        // Engine switches stay inside the native driver. A core submission
+        // boundary checkpoints CPU pixels, which must happen only after the
+        // complete device-capable frame. CPU capability boundaries still need
+        // that checkpoint so software alpha sees preceding GPU writes.
+        return 1U;
     };
     const uint32_t total = count_;
     for (uint32_t first = 0; first < total;)
@@ -107,15 +222,48 @@ G2DStatus ManagedCompositor::flush()
         // BLT-only backend can batch fills/opaque copies around CPU alpha work,
         // rather than making an entire desktop frame CPU-only. Exact mode and
         // format admission still belongs to the core's per-operation query.
-        const auto fence_performance = graphics_perf_begin(GFXPERF_RENDER_FENCE);
+        const auto        fence_performance = graphics_perf_begin(GFXPERF_RENDER_FENCE);
         GraphicsPerfScope submit_performance(GFXPERF_SUBMIT);
-        status = g2d_submit_frame(commands_ + first, end - first, nullptr, 0, &pending_);
+        status = device_only_ ? g2d_submit_device_frame(commands_ + first, end - first, nullptr, 0, &pending_)
+                              : g2d_submit_frame(commands_ + first, end - first, nullptr, 0, &pending_);
+        if (asynchronous_ && status == G2D_BUSY)
+        {
+            // No command was accepted. Preserve this group and its inputs;
+            // a contended executor does not make the retained scene invalid.
+            submit_performance.cancel();
+            graphics_perf_cancel(GFXPERF_RENDER_FENCE, fence_performance);
+            return G2D_PENDING;
+        }
         submit_performance.finish(status == G2D_OK);
         if (status != G2D_OK)
             graphics_perf_end(GFXPERF_RENDER_FENCE, fence_performance, 0, false);
         else
+        {
             pending_performance_ = fence_performance;
-        if (status != G2D_OK) return status;
+            if (native_copy_groups_)
+            {
+                unsigned previous = 0;
+                for (uint32_t i = first; i < end; ++i)
+                {
+                    const unsigned type = !native_type(commands_[i])                                   ? 0
+                                          : commands_[i].type == G2D_OP_COMPOSITE || commands_[i].mode ? 2
+                                                                                                       : 1;
+                    if (type != previous)
+                    {
+                        if (type == 1)
+                            ++stats_.copy_groups;
+                        else if (type == 2)
+                            ++stats_.blend_groups;
+                    }
+                    previous = type;
+                }
+            }
+        }
+        if (status != G2D_OK)
+        {
+            if (device_only_) device_error_ = status;
+            return status;
+        }
         if (asynchronous_)
         {
             // The queue copied the accepted group. Keep the remaining groups
@@ -139,19 +287,20 @@ G2DStatus ManagedCompositor::flush()
 
 G2DStatus ManagedCompositor::append(const G2DCommand &command)
 {
-    if (!active_) return G2D_INVALID;
-    if (draining_)
+    return append_group(&command, 1);
+}
+
+G2DStatus ManagedCompositor::append_group(const G2DCommand *commands, uint32_t count)
+{
+    if (!active_ || !commands || !count || count > G2D_MAX_COMMANDS) return G2D_INVALID;
+    if (draining_ || count_ > G2D_MAX_COMMANDS - count)
     {
-        G2DStatus status = flush();
+        const G2DStatus status = flush();
         if (status != G2D_OK) return status;
         draining_ = false;
     }
-    if (count_ == G2D_MAX_COMMANDS)
-    {
-        G2DStatus status = flush();
-        if (status != G2D_OK) return status;
-    }
-    commands_[count_++] = command;
+    for (uint32_t i = 0; i < count; ++i)
+        commands_[count_++] = commands[i];
     return G2D_OK;
 }
 
@@ -187,15 +336,16 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
     Source *slot = nullptr;
     for (auto &entry : sources_)
     {
+        // One immutable address may describe different row selections. The
+        // managed capacity layout alone cannot identify the borrowed view.
         if (entry.frame_key == view.pixels && same_layout(entry) && entry.view_width == view.desc.width &&
-            entry.view_height == view.desc.height)
+            entry.view_height == view.desc.height && entry.view_stride_bytes == view.desc.stride_bytes)
         {
             *result = &entry;
             performance.finish();
             return G2D_OK;
         }
-        if (!entry.frame_key && same_layout(entry) && entry.surface &&
-            (!slot || entry.previous_key == view.pixels))
+        if (!entry.frame_key && same_layout(entry) && entry.surface && (!slot || entry.previous_key == view.pixels))
             slot = &entry;
     }
     // Retain cached layouts for later frames. Choosing an occupied entry before
@@ -234,53 +384,66 @@ G2DStatus ManagedCompositor::source(const G2DSurfaceView &view, Source **result)
         if (status != G2D_OK) return status;
         g2d_surface_release(slot->surface);
         source_bytes_ = source_bytes_ - slot->bytes + bytes;
-        *slot         = {replacement, nullptr, nullptr, desc, bytes, 0, 0, false};
+        *slot         = {replacement, nullptr, nullptr, desc, bytes, 0, 0, 0, false, false};
     }
     G2DSurfaceMap map{};
     status = g2d_cpu_begin(slot->surface, G2D_ACCESS_READ_WRITE, &map);
     if (status != G2D_OK) return status;
-    bool changed = false;
+    bool     changed       = false;
     uint32_t first_changed = view.desc.height, last_changed = 0;
     uint64_t copied_bytes = 0;
     for (uint32_t y = 0; y < view.desc.height; ++y)
     {
         auto       *target = static_cast<uint8_t *>(map.view.pixels) + y * map.view.desc.stride_bytes;
         const auto *input  = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
-        if (memcmp(target, input, uint64_t(view.desc.width) * 4))
+        if (!equal_pixel_bytes(target, input, uint64_t(view.desc.width) * 4))
         {
             memcpy(target, input, uint64_t(view.desc.width) * 4);
             changed = true;
             if (first_changed > y) first_changed = y;
-            last_changed = y + 1;
+            last_changed  = y + 1;
             copied_bytes += uint64_t(view.desc.width) * 4;
         }
     }
     // Unchanged bytes with the same logical bounds retain the previous opacity
     // result. Capacity padding never participates in this decision.
-    bool opaque = slot->opaque;
+    bool opaque = slot->opaque, transparent = slot->transparent;
     if (changed || slot->view_width != view.desc.width || slot->view_height != view.desc.height)
     {
-        opaque = true;
-        for (uint32_t y = 0; y < view.desc.height && opaque; ++y)
+        opaque      = true;
+        transparent = true;
+        for (uint32_t y = 0; y < view.desc.height && (opaque || transparent); ++y)
         {
-            const auto *input = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
-            for (uint32_t x = 0; x < view.desc.width; ++x)
-                if (input[x * 4 + 3] != 255)
-                {
-                    opaque = false;
-                    break;
-                }
+            const auto        *input = static_cast<const uint8_t *>(view.pixels) + y * view.desc.stride_bytes;
+            uint32_t           x     = 0;
+            // RGBA and BGRA share the alpha byte. Classify two pixels at a
+            // time without requiring aligned caller data or touching padding.
+            constexpr uint64_t mask = 0xff000000ff000000ULL;
+            for (; x + 1 < view.desc.width && (opaque || transparent); x += 2)
+            {
+                uint64_t pair;
+                __builtin_memcpy(&pair, input + uint64_t(x) * 4, sizeof(pair));
+                opaque      &= (pair & mask) == mask;
+                transparent &= !(pair & mask);
+            }
+            if (x < view.desc.width && (opaque || transparent))
+            {
+                opaque      &= input[x * 4 + 3] == 255;
+                transparent &= input[x * 4 + 3] == 0;
+            }
         }
     }
     G2DRect dirty{0, changed ? int32_t(first_changed) : 0, changed ? view.desc.width : 0,
-                   changed ? last_changed - first_changed : 0};
+                  changed ? last_changed - first_changed : 0};
     status = g2d_cpu_end(&map, &dirty);
     if (status != G2D_OK) return status;
-    slot->frame_key = view.pixels;
-    slot->previous_key = view.pixels;
-    slot->view_width  = view.desc.width;
-    slot->view_height = view.desc.height;
-    slot->opaque    = opaque;
+    slot->frame_key         = view.pixels;
+    slot->previous_key      = view.pixels;
+    slot->view_width        = view.desc.width;
+    slot->view_height       = view.desc.height;
+    slot->view_stride_bytes = view.desc.stride_bytes;
+    slot->opaque            = opaque;
+    slot->transparent       = transparent;
     if (changed)
         ++stats_.uploads;
     else
@@ -326,7 +489,57 @@ G2DStatus ManagedCompositor::composite(int32_t x, int32_t y, const G2DSurfaceVie
     clip_axis(sx, dx, width, view.desc.width, width_);
     clip_axis(sy, dy, height, view.desc.height, height_);
     if (width <= 0 || height <= 0) return G2D_OK;
+    // The ordinary sheet formula preserves every destination byte at alpha 0.
+    // Peek has different legacy rounding even for zero alpha, so retain its
+    // dispatch. Cache only a whole logical view, never capacity padding; source
+    // bytes are compared again on the next frame before reusing this result.
+    if (mode == G2D_BLEND_LEGACY_SHEET && view.desc.alpha_mode == G2D_ALPHA_STRAIGHT && input->transparent)
+    {
+        ++stats_.transparent_rectangles;
+        stats_.transparent_pixels += uint64_t(width) * height;
+        return G2D_OK;
+    }
     // LEGACY_SHEET's alpha=255 branch is an exact RGBA copy, including alpha.
+    // A rounded/glass border must not force the large opaque client interior
+    // into a blend dispatch. All five regions are disjoint, and the source is
+    // an independent managed snapshot, so this reordering preserves pixels.
+    if (native_copy_groups_ && mode == G2D_BLEND_LEGACY_SHEET && !input->opaque)
+    {
+        const G2DRect whole{int32_t(sx), int32_t(sy), uint32_t(width), uint32_t(height)};
+        const G2DRect core = opaque_interior(view, whole);
+        if (core.width)
+        {
+            G2DCommand group[5]{};
+            uint32_t   count = 0;
+            const auto add   = [&](G2DRect rect, bool copy) {
+                if (!rect.width || !rect.height) return;
+                group[count++] = {sizeof(G2DCommand),
+                                  copy ? G2D_OP_BLIT : G2D_OP_COMPOSITE,
+                                  copy ? uint32_t(G2D_COPY_RGBA) : mode,
+                                  output_,
+                                  input->surface,
+                                  rect,
+                                  int32_t(dx + rect.x - sx),
+                                  int32_t(dy + rect.y - sy),
+                                  {},
+                                  0};
+            };
+            const uint32_t top = uint32_t(core.y - whole.y), left = uint32_t(core.x - whole.x);
+            add({whole.x, whole.y, whole.width, top}, false);
+            add({whole.x, core.y + int32_t(core.height), whole.width, whole.height - top - core.height}, false);
+            add({whole.x, core.y, left, core.height}, false);
+            add({core.x + int32_t(core.width), core.y, whole.width - left - core.width, core.height}, false);
+            add(core, true);
+            const G2DStatus result = append_group(group, count);
+            if (result == G2D_OK)
+            {
+                ++stats_.split_rectangles;
+                stats_.split_copy_pixels  += uint64_t(core.width) * core.height;
+                stats_.split_blend_pixels += uint64_t(whole.width) * whole.height - uint64_t(core.width) * core.height;
+            }
+            return result;
+        }
+    }
     const bool copy = mode == G2D_BLEND_LEGACY_SHEET && input->opaque;
     return append({
         sizeof(G2DCommand),
@@ -342,15 +555,65 @@ G2DStatus ManagedCompositor::composite(int32_t x, int32_t y, const G2DSurfaceVie
     });
 }
 
+G2DStatus ManagedCompositor::composite_surface(int32_t x, int32_t y, G2DSurface *surface, const G2DRect &rect,
+                                               uint32_t mode)
+{
+    if (mode > G2D_BLEND_LEGACY_PEEK) return G2D_INVALID;
+    return surface_operation(x, y, surface, rect, G2D_OP_COMPOSITE, mode);
+}
+
+G2DStatus ManagedCompositor::copy_surface(int32_t x, int32_t y, G2DSurface *surface, const G2DRect &rect)
+{
+    return surface_operation(x, y, surface, rect, G2D_OP_BLIT, G2D_COPY_RGBA);
+}
+
+G2DStatus ManagedCompositor::surface_operation(int32_t x, int32_t y, G2DSurface *surface, const G2DRect &rect,
+                                               uint32_t type, uint32_t mode)
+{
+    if (!active_ || !surface || mode > G2D_BLEND_LEGACY_PEEK) return G2D_INVALID;
+    G2DSurfaceDesc desc{};
+    G2DStatus status = g2d_surface_describe(surface, &desc);
+    if (status != G2D_OK) return status;
+    if (rect.x < 0 || rect.y < 0 || uint64_t(rect.x) + rect.width > desc.width ||
+        uint64_t(rect.y) + rect.height > desc.height) return G2D_INVALID;
+    if (draining_)
+    {
+        status = flush();
+        if (status != G2D_OK) return status;
+        draining_ = false;
+    }
+    bool retained = false;
+    for (uint32_t i = 0; i < image_count_; ++i)
+        if (images_[i] == surface) retained = true;
+    if (!retained && image_count_ == kSources)
+    {
+        // Bound retained inputs per batch, not per complete desktop frame.
+        // A resumable flush keeps these references through device execution;
+        // only OK proves all commands that could use them have retired. The
+        // caller retries this unrecorded operation after PENDING, preserving
+        // layer order without replaying an already accepted alpha operation.
+        status = flush();
+        if (status != G2D_OK) return status;
+        clear_images();
+    }
+    status = append({sizeof(G2DCommand), type, mode, output_, surface, rect, x, y, {}, 0});
+    if (status == G2D_OK && !retained)
+    {
+        g2d_surface_retain(surface);
+        images_[image_count_++] = surface;
+    }
+    return status;
+}
+
 G2DStatus ManagedCompositor::finish(G2DSurfaceView &canvas, const G2DRect &damage)
 {
-    if (!active_) return G2D_INVALID;
+    if (!active_ || device_only_) return G2D_INVALID;
     G2DStatus status = flush();
     if (status == G2D_PENDING) return status;
     if (status == G2D_OK)
     {
         GraphicsPerfScope performance(GFXPERF_CHECKPOINT);
-        G2DSurfaceMap map{};
+        G2DSurfaceMap     map{};
         status = g2d_cpu_begin(output_, G2D_ACCESS_READ, &map);
         if (status == G2D_OK)
         {
@@ -360,6 +623,24 @@ G2DStatus ManagedCompositor::finish(G2DSurfaceView &canvas, const G2DRect &damag
         performance.finish(status == G2D_OK, status == G2D_OK ? uint64_t(damage.width) * damage.height * 4 : 0);
     }
     if (status == G2D_OK) ++stats_.frames;
+    discard();
+    return status;
+}
+
+G2DStatus ManagedCompositor::finish_gpu(G2DSurface **surface)
+{
+    if (!surface) return G2D_INVALID;
+    *surface = nullptr;
+    if (!active_ || !device_only_) return G2D_INVALID;
+    const G2DStatus status = flush();
+    if (status == G2D_PENDING) return status;
+    if (status == G2D_OK)
+    {
+        *surface = output_;
+        output_ = nullptr;
+        width_ = height_ = format_ = 0;
+        ++stats_.frames;
+    }
     discard();
     return status;
 }

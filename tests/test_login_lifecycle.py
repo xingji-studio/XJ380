@@ -38,6 +38,7 @@ void xapi_GetWindowSize(HDLE, UINT64 *, UINT64 *);
 void SetMsgPrcor(HDLE, MsgPrcor);
 void xapi_CloseWindow(HDLE);
 void xapi_Sleep(UINT64);
+UINT64 xapi_GetTimeNano();
 UINT64 xapi_UserOobeRequired();
 UINT64 xapi_UserList(LoginUserInfo *, UINT64);
 UINT64 xapi_UserLogin(const char *, const char *);

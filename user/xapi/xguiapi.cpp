@@ -24,6 +24,11 @@ extern "C" void xapi_GetWindowSize(HDLE handle, UINT64* width, UINT64* height) {
 	enter_syscall(XAPI_GET_WIN_SZIE, handle, (UINT64)(width), (UINT64)(height), 0, 0, 0);
 }
 
+extern "C" int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument)
+{
+    return (int64_t)enter_syscall(XAPI_WINDOW_CONTROL, handle, operation, argument, 0, 0, 0);
+}
+
 // 4-2
 extern "C" void xapi_DrawPoint(HDLE handle, UINT32 x, UINT32 y, UINT32 color) {
 	enter_syscall(XAPI_DRAW_POINT, handle, x, y, color, 0, 0);
@@ -182,6 +187,11 @@ extern "C" void xapi_GetPicSize(
 // 4-4
 extern "C" void SetMsgPrcor(HDLE handle, MsgPrcor func) {
 	enter_syscall(XAPI_SET_MSH_PROCOR, handle, (UINT64)(func), 0, 0, 0, 0);
+}
+
+extern "C" int SetTimedMsgPrcor(HDLE handle, MsgPrcor func)
+{
+    return (int)enter_syscall(XAPI_SET_MSH_PROCOR, handle, (UINT64)func, XAPI_MSG_TIMED_POINTER, 0, 0, 0);
 }
 
 // 4-5

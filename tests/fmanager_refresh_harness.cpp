@@ -13,6 +13,7 @@
 #include <xmount.h>
 #include "../include/user/file_access.h"
 #include <xshortcut.h>
+#include "../include/xpointer.h"
 
 static std::string shortcut_target;
 static std::vector<std::string> shortcut_paints;
@@ -759,5 +760,34 @@ int main()
     assert(launched_path == "/apps/system/shortcutprops/shortcutprops.elf");
     assert(launched_args.size() == 1 && launched_args[0] == property_path);
     puts("shortcut properties: captured path, inherited editor and clean click state PASS");
+    auto load_root = [] {
+        strcpy(current_path, "/");
+        fm_invalidate(FM_RELOAD | FM_LAYOUT); fm_render_pending();
+        yicixing_lock = false;
+        fm_reset_click();
+        assert(fm_select_file_by_name("folder000"));
+    };
+    auto timed_click = [](UINT64 captured) {
+        int y = fm_list_top() + choosing_index * fm_row_height() + 8;
+        fmanager_MessagePrcor(xpointer_message_type(MSG_LBUTTON, 1), captured,
+                             xpointer_message_position(fm_item_name_x() + 5, y));
+    };
+    load_root();
+    timed_click(1000000000ULL); fm_process_pending_events();
+    now_ns += 4000000000ULL;
+    timed_click(1150000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    load_root();
+    timed_click(2000000000ULL); timed_click(3200000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/"));
+    timed_click(3350000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    load_root();
+    timed_click(4000000000ULL);
+    fmanager_MessagePrcor(xpointer_message_type(MSG_POINTER_CANCEL, 2), 4100000000ULL, 0);
+    timed_click(4150000000ULL); fm_process_pending_events(); assert(!strcmp(current_path, "/"));
+    timed_click(4300000000ULL); fm_process_pending_events();
+    assert(!strcmp(current_path, "/folder000"));
+    puts("timed pointer: delayed callback, batched slow clicks and cancellation PASS");
     puts("event_fifo=100000 paths=passed startup_paths=passed deferred_input=passed navigation=passed rename=passed");
 }

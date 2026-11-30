@@ -202,9 +202,11 @@ sheet 列表快照、generation 校验、分块像素复制和 flush gate 保持
 Peek mask 的生成属于 UI 策略，仍由合成器维护；连续标记区间通过统一接口混色。
 Dock 高亮仍在原图层 z-order 合入私有快照，显示提交和串口覆盖层的顺序不变。
 
-BeginPaint/EndPaint 仍用既有私有像素缓冲和发布规则；不改变 `SHEET`、`WINDOWLS` 或用户态 ABI。
-截图继续读取已完成的 CPU 合成缓冲。新接口不会自动提交 sheet damage，调用者继续调用现有
-refresh/dirty API；存储写入和屏幕刷新是两个不同边界。
+BeginPaint/EndPaint 保留私有绘制和原子发布规则，`SHEET`、`WINDOWLS` 及用户态 ABI 不变。
+设备支持时，矩形填充、RGB/RGBA 位图复制和透明混色按调用顺序合批；提交完成的客户端图像
+留在设备上，供下一次 Paint 和桌面合成复用。局部提交只替换声明的脏区。文字、控件和
+直接读像素等 CPU 操作继续使用现有接口，按需恢复像素。截图读取已完成的画面，必要时
+从设备回读。调用者仍用现有 refresh/dirty API 决定何时更新屏幕。
 
 ## 使用示例
 

@@ -26,7 +26,7 @@ struct PicturerButton
 
 struct PicturerMessage
 {
-    UINT64 type, high, low;
+    UINT64 type, high, low, timestamp_ns;
 };
 
 static HDLE g_window;
@@ -51,6 +51,7 @@ static PicturerCommand g_pressed_button, g_hover_button;
 static PicturerButton g_buttons[8];
 static int g_button_count, g_slider_x, g_slider_width;
 static UINT64 g_last_click_ns, g_double_click_ns;
+static bool g_last_click_valid;
 static int g_last_click_x, g_last_click_y;
 
 // XAPI invokes the callback on a separate message thread. Only the main thread
@@ -377,6 +378,7 @@ static void request_open(const char *path)
     g_scan_requested = g_load_requested = true;
     g_image_drag = g_slider_drag = false;
     g_last_click_ns = 0;
+    g_last_click_valid = false;
 }
 
 static void load_requested_image()
@@ -462,6 +464,7 @@ static void zoom_at(double scale, int x, int y)
     picturer_zoom(g_view, scale, x, y);
     g_image_drag = false;
     g_last_click_ns = 0;
+    g_last_click_valid = false;
     invalidate_view();
 }
 
@@ -478,6 +481,7 @@ static void execute_command(PicturerCommand command)
     g_image_drag = g_slider_drag = false;
     g_pointer_down = false;
     g_last_click_ns = 0;
+    g_last_click_valid = false;
     if (command == CommandOpen)
     {
         char result[PATH_CAPACITY] = {};
@@ -528,6 +532,7 @@ static void move_drag(int x, int y)
     {
         g_drag_moved = true;
         g_last_click_ns = 0;
+        g_last_click_valid = false;
     }
     if (g_slider_drag) slider_zoom(x);
     else if (g_image_drag && g_drag_moved)
@@ -545,6 +550,11 @@ static void handle_message(const PicturerMessage &message)
     int y = (int)message.low;
     switch (message.type)
     {
+    case MSG_POINTER_CANCEL:
+        g_last_click_ns = 0;
+        g_last_click_valid = false;
+        g_image_drag = g_slider_drag = g_pointer_down = g_drag_moved = false;
+        break;
     case MSG_RESIZE:
         g_width = x > 0 && x <= 32768 ? x : 1;
         g_height = y > 0 && y <= 32768 ? y : 1;
@@ -555,6 +565,7 @@ static void handle_message(const PicturerMessage &message)
         g_hover_button = CommandNone;
         g_mouse_x = g_mouse_y = -1;
         g_last_click_ns = 0;
+        g_last_click_valid = false;
         layout_toolbar();
         invalidate_view();
         break;
@@ -600,21 +611,28 @@ static void handle_message(const PicturerMessage &message)
             execute_command(g_pressed_button);
             break;
         }
-        if (g_drag_moved) break;
+        if (g_drag_moved)
+        {
+            g_last_click_ns = 0;
+            g_last_click_valid = false;
+            break;
+        }
         if (g_image && point_in_canvas(x, y) && point_in_canvas(g_press_x, g_press_y))
         {
-            UINT64 now = xapi_GetTimeNano();
+            UINT64 now = message.timestamp_ns;
             int dx = x - g_last_click_x, dy = y - g_last_click_y;
-            if (g_last_click_ns && now >= g_last_click_ns && now - g_last_click_ns < g_double_click_ns &&
+            if (g_last_click_valid && now >= g_last_click_ns && now - g_last_click_ns < g_double_click_ns &&
                 dx >= -5 && dx <= 5 && dy >= -5 && dy <= 5)
             {
                 if (g_view.fit) zoom_at(1, x, y);
                 else execute_command(CommandFit);
                 g_last_click_ns = 0;
+                g_last_click_valid = false;
             }
             else
             {
                 g_last_click_ns = now;
+                g_last_click_valid = true;
                 g_last_click_x = x;
                 g_last_click_y = y;
             }
@@ -658,12 +676,16 @@ static void handle_message(const PicturerMessage &message)
 
 static void picturer_message_proc(UINT64 type, UINT64 high, UINT64 low)
 {
+    UINT64 timestamp_ns = 0;
+    bool timed = xapi_DecodePointerMessage(&type, &high, &low, &timestamp_ns, 0);
     if (type != MSG_RESIZE && type != MSG_MOVE && type != MSG_LBUTTON_PRESS && type != MSG_LBUTTONUP &&
-        type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_KEYDOWN && type != MSG_KEYUP) return;
+        type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_KEYDOWN && type != MSG_KEYUP &&
+        type != MSG_POINTER_CANCEL) return;
+    if (!timed && type == MSG_LBUTTON) timestamp_ns = xapi_GetTimeNano();
     unsigned write = __atomic_load_n(&g_message_write, __ATOMIC_RELAXED);
     unsigned next = (write + 1) % 256;
     while (next == __atomic_load_n(&g_message_read, __ATOMIC_ACQUIRE)) xapi_Sleep(1);
-    g_messages[write] = {type, high, low};
+    g_messages[write] = {type, high, low, timestamp_ns};
     __atomic_store_n(&g_message_write, next, __ATOMIC_RELEASE);
 }
 
@@ -697,7 +719,7 @@ static int picturer_main_impl(int argc, char *argv[], char *envp[])
     xapi_CreateWindow(&g_window, &window);
     if (!g_window) return -1;
     xapi_SetIcon(g_window, (char *)"/system/resources/icon/picviewer.png");
-    SetMsgPrcor(g_window, picturer_message_proc);
+    SetTimedMsgPrcor(g_window, picturer_message_proc);
     layout_toolbar();
 
     // Desktop/file associations pass only the image as argv[0]. Shell launches
