@@ -821,6 +821,22 @@ void managed_backend(bool render)
     assert(d.writes.size() == writes);
     const G2DRect  full{0, 0, desc.width, desc.height};
     G2DSurfaceView out{desc, actual.data(), actual.size(), G2D_ACCESS_READ_WRITE};
+    if (render)
+    {
+        auto clipped  = rejected[1];
+        clipped.mode  = G2D_BLEND_SOURCE_OVER;
+        clipped.dst_x = desc.width;
+        const G2DDriverFence ticket{7, 2};
+        const auto submissions = d.render_submissions, fences = d.render_fences, draws = d.render_draws;
+        const auto allocations = d.allocations;
+        assert(registered_ops.submit_batch(&backend, &clipped, 1, ticket) == G2D_PENDING);
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+        assert(registered_ops.submit_batch(&backend, &clipped, 1, {7, 3}) == G2D_BUSY);
+        d.drain_render();
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
+        assert(d.render_submissions == submissions + 1 && d.render_fences == fences + 1);
+        assert(d.render_draws == draws && d.allocations == allocations);
+    }
     assert(registered_ops.single.download(&backend, native, &full, &out) == G2D_OK && actual == zero);
     registered_ops.single.release_surface(&backend, native);
 
@@ -1408,6 +1424,19 @@ void render_topology()
 
 void render_ownership()
 {
+    {
+        Device          d(1, true);
+        gpu::HaswellGpu gpu;
+        auto            io = d.io();
+        assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.enable_render() == G2D_OK);
+        const auto allocations = d.allocations;
+        const G2DDriverFence ticket{90, 1};
+        assert(gpu.submit_render(nullptr, 0, ticket) == G2D_PENDING);
+        assert(gpu.poll(ticket) == G2D_PENDING && gpu.submit(nullptr, 0, {90, 2}) == G2D_BUSY);
+        assert(gpu.wait(ticket) == G2D_OK && d.render_fences == 1 && !d.render_draws);
+        assert(d.allocations == allocations);
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
     for (uint32_t mode = 0; mode < 3; ++mode)
     {
         Device          d(1, true);

@@ -302,7 +302,13 @@ G2DStatus HaswellBackend::encode_compute(const G2DDriverOperation *operations, u
             if (height[format] < area.height) height[format] = area.height;
         }
     }
-    if (!dispatches) dispatches = 1; // Empty clipped batches still receive an ordered device fence.
+    if (!dispatches)
+    {
+        // Retire the empty batch through the same RCS fence without building a compute heap.
+        const G2DStatus result = device_.submit_render(nullptr, 0, ticket);
+        if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
+        return result;
+    }
     const uint32_t capacity = dispatches * 96;
     auto          *words    = static_cast<uint32_t *>(malloc(uint64_t(capacity) * 4));
     if (!words) return G2D_NO_MEMORY;

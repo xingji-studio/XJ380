@@ -415,12 +415,12 @@ G2DStatus HaswellGpu::prepare_compute(uint32_t pages, IntelComputeStorage *stora
 G2DStatus HaswellGpu::submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket)
 {
     if (!healthy()) return G2D_DEVICE_LOST;
-    if (!render_enabled_ || !compute_) return G2D_UNSUPPORTED;
+    if (!render_enabled_ || (count && !compute_)) return G2D_UNSUPPORTED;
     if (!(read(kAck) & 1)) return lose(G2D_DEVICE_LOST);
     if (pending_.sequence) return G2D_BUSY;
     // Clean every immutable descriptor/CURBE/program page before the sole RCS
     // tail publication. All surface CPU writes were cleaned by upload().
-    synchronize(compute_->memory.data, compute_->memory.bytes);
+    if (count) synchronize(compute_->memory.data, compute_->memory.bytes);
     const G2DStatus result = render_.submit(words, count, ticket);
     if (result == G2D_OK || result == G2D_PENDING)
     {
