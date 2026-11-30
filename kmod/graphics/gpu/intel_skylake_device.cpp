@@ -416,13 +416,23 @@ G2DStatus SkylakeGpu::prepare_compute(uint32_t pages, IntelComputeStorage *stora
     return G2D_OK;
 }
 
-G2DStatus SkylakeGpu::submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket)
+G2DStatus SkylakeGpu::submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket,
+                                   uint64_t compute_address, uint32_t compute_pages)
 {
     if (!healthy()) return G2D_DEVICE_LOST;
-    if (!render_enabled_ || !compute_) return G2D_UNSUPPORTED;
+    if (!render_enabled_) return G2D_UNSUPPORTED;
     if (!awake()) return lose(G2D_DEVICE_LOST);
     if (pending_.sequence) return G2D_BUSY;
-    synchronize(compute_->memory.data, compute_->memory.bytes, compute_->memory.bytes, 1, flushopt_);
+    if (bool(count) != bool(compute_pages) || (!compute_pages && compute_address)) return G2D_INVALID;
+    if (compute_pages)
+    {
+        if (!compute_ || (compute_address & 4095) || compute_address < compute_->address) return G2D_INVALID;
+        const uint64_t offset = compute_address - compute_->address;
+        const uint64_t bytes  = uint64_t(compute_pages) * 4096;
+        const uint64_t limit  = uint64_t(compute_->pages) * 4096;
+        if (offset >= limit || bytes > limit - offset) return G2D_INVALID;
+        synchronize(static_cast<const uint8_t *>(compute_->memory.data) + offset, bytes, bytes, 1, flushopt_);
+    }
     const G2DStatus result = render_.submit(words, count, ticket);
     if (result == G2D_OK || result == G2D_PENDING)
     {

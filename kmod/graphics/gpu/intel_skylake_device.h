@@ -34,7 +34,10 @@ class SkylakeGpu {
     // forcewake references, GGTT arena and firmware display owner intact.
     G2DStatus   disable_render();
     G2DStatus   prepare_compute(uint32_t pages, IntelComputeStorage *storage);
-    G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
+    // The address and page count describe the state referenced by this batch.
+    // A fence-only submission has no commands or compute state.
+    G2DStatus   submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket,
+                             uint64_t compute_address, uint32_t compute_pages);
     bool        render_enabled() const
     {
         return render_enabled_;

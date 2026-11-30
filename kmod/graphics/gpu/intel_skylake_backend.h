@@ -59,6 +59,8 @@ class SkylakeBackend {
         uint32_t  count, operations;
         bool      render;
         uint64_t  pixels{};
+        uint64_t  compute_address{};
+        uint32_t  compute_pages{};
     };
     PreparedGroup             groups_[G2D_MAX_COMMANDS]{};
     G2DDriverFence            group_ticket_{}, completed_{};

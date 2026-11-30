@@ -313,7 +313,8 @@ G2DStatus SkylakeBackend::submit_group()
     group_ticket_     = {~uint64_t(85), ++group_sequence_};
     const bool trace  = group.render && sample_render_batch();
     const auto began  = trace ? gpu_now_ns() : 0;
-    const auto result = group.render ? device_.submit_render(group.words, group.count, group_ticket_)
+    const auto result = group.render ? device_.submit_render(group.words, group.count, group_ticket_,
+                                                              group.compute_address, group.compute_pages)
                                      : device_.submit(group.words, group.count, group_ticket_);
     group_fast_poll_  = result == G2D_OK || result == G2D_PENDING;
     trace_pending_    = trace && group_fast_poll_;
@@ -349,12 +350,14 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
     uint32_t width[2]{}, height[2]{}, total_pages = 0;
     for (uint32_t begin = 0; begin < count;)
     {
-        uint32_t end = begin + 1;
-        while (end < count && render(operations[end]) == render(operations[begin]))
+        const bool is_render = render(operations[begin]);
+        uint32_t   end       = begin + 1;
+        while (end < count && render(operations[end]) == is_render)
             ++end;
-        const auto group = group_count_++;
-        first[group]     = begin;
-        length[group]    = end - begin;
+        const auto group      = group_count_++;
+        first[group]          = begin;
+        length[group]         = end - begin;
+        groups_[group].render = is_render;
         for (uint32_t i = begin; i < end; ++i)
         {
             const auto &op   = operations[i];
@@ -362,17 +365,16 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
             if (!area.width || !area.height) continue;
             const auto area_pixels  = uint64_t(area.width) * area.height;
             pixels[group]          += area_pixels;
-            if (render(op)) ++pages[group];
+            if (is_render) ++pages[group];
             if (op.type != G2D_OP_FILL && op.src == op.dst)
             {
                 pixels[group] += area_pixels;
-                if (render(op)) ++pages[group];
+                if (is_render) ++pages[group];
                 const auto format = static_cast<IntelSurface *>(op.dst)->desc.format == G2D_BGRA8888 ? 1U : 0U;
                 if (width[format] < area.width) width[format] = area.width;
                 if (height[format] < area.height) height[format] = area.height;
             }
         }
-        if (render(operations[begin]) && !pages[group]) pages[group] = 1;
         total_pages += pages[group];
         begin        = end;
     }
@@ -382,15 +384,17 @@ G2DStatus SkylakeBackend::encode_mixed(const G2DDriverOperation *operations, uin
     for (uint32_t format = 0; format < 2 && result == G2D_OK; ++format)
         if (width[format]) result = scratch(format ? G2D_BGRA8888 : G2D_RGBA8888, width[format], height[format]);
     IntelComputeStorage storage{};
-    if (result == G2D_OK) result = device_.prepare_compute(total_pages, &storage);
+    if (result == G2D_OK && total_pages) result = device_.prepare_compute(total_pages, &storage);
     uint64_t offset = 0;
     for (uint32_t i = 0; i < group_count_ && result == G2D_OK; ++i)
     {
-        if (pages[i])
+        if (groups_[i].render)
         {
-            const IntelComputeStorage part{storage.address + offset, uint64_t(pages[i]) * 4096,
-                                           static_cast<uint8_t *>(storage.data) + offset};
-            result  = encode_compute(operations + first[i], length[i], ticket, &groups_[i], &part);
+            IntelComputeStorage part{};
+            if (pages[i])
+                part = {storage.address + offset, uint64_t(pages[i]) * 4096,
+                        static_cast<uint8_t *>(storage.data) + offset};
+            result = encode_compute(operations + first[i], length[i], ticket, &groups_[i], &part);
             offset += part.bytes;
         }
         else
@@ -485,17 +489,16 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
             if (height[format] < area.height) height[format] = area.height;
         }
     }
-    if (!dispatches) dispatches = 1; // Empty clipped batches still receive an ordered device fence.
     const uint32_t capacity = dispatches * 128;
-    auto          *words    = static_cast<uint32_t *>(malloc(uint64_t(capacity) * 4));
-    if (!words) return G2D_NO_MEMORY;
+    auto          *words    = capacity ? static_cast<uint32_t *>(malloc(uint64_t(capacity) * 4)) : nullptr;
+    if (capacity && !words) return G2D_NO_MEMORY;
     G2DStatus result = G2D_OK;
     for (uint32_t format = 0; format < 2 && result == G2D_OK; ++format)
         if (width[format]) result = scratch(format ? G2D_BGRA8888 : G2D_RGBA8888, width[format], height[format]);
     IntelComputeStorage heap{};
-    if (storage)
+    if (dispatches && storage)
         heap = *storage;
-    else if (result == G2D_OK)
+    else if (dispatches && result == G2D_OK)
         result = device_.prepare_compute(dispatches, &heap);
     uint32_t   page = 0, used = 0;
     const auto append = [&](const IntelPixelDispatch &dispatch) {
@@ -535,16 +538,16 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
             result = append({op.type, op.mode, dst->linear, src ? src->linear : IntelLinearSurface{}, rect, area.dx,
                              area.dy, op.alpha_threshold, op.color});
     }
-    if (result == G2D_OK && !used) words[used++] = 0; // Ordered no-op for an entirely clipped RCS group.
+    // Even a fully clipped group stays on RCS and submits an ordered fence.
     if (prepared)
     {
         if (result == G2D_OK)
-            *prepared = {words, used, count, true};
+            *prepared = {words, used, count, true, pixels, heap.address, page};
         else
             free(words);
         return result;
     }
-    if (result == G2D_OK) result = device_.submit_render(words, used, ticket);
+    if (result == G2D_OK) result = device_.submit_render(words, used, ticket, heap.address, page);
     if (result == G2D_OK || result == G2D_PENDING)
     {
         pending_       = ticket;
