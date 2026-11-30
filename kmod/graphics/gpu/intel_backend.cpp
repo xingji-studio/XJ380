@@ -310,7 +310,7 @@ G2DStatus HaswellBackend::encode_compute(const G2DDriverOperation *operations, u
     if (!dispatches)
     {
         // Retire the empty batch through the same RCS fence without building a compute heap.
-        const G2DStatus result = device_.submit_render(nullptr, 0, ticket);
+        const G2DStatus result = device_.submit_render(nullptr, 0, ticket, 0);
         if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
         return result;
     }
@@ -354,7 +354,7 @@ G2DStatus HaswellBackend::encode_compute(const G2DDriverOperation *operations, u
             result = append({op.type, op.mode, dst->linear, src ? src->linear : IntelLinearSurface{}, rect, area.dx,
                              area.dy, op.alpha_threshold, op.color});
     }
-    if (result == G2D_OK) result = device_.submit_render(words, used, ticket);
+    if (result == G2D_OK) result = device_.submit_render(words, used, ticket, page);
     if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
     free(words);
     return result;

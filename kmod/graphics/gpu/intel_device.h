@@ -41,7 +41,8 @@ class HaswellGpu {
     // Only during admission, once the last RCS fence has retired.
     G2DStatus       disable_render();
     G2DStatus       prepare_compute(uint32_t pages, IntelComputeStorage *storage);
-    G2DStatus       submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket);
+    // The encoder writes a contiguous prefix of the retained compute heap.
+    G2DStatus       submit_render(const uint32_t *words, uint32_t count, G2DDriverFence ticket, uint32_t compute_pages);
     bool            render_enabled() const
     {
         return render_enabled_;

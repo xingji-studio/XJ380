@@ -17,6 +17,8 @@
 #include <unistd.h>
 #include <vector>
 
+uint64_t graphics_perf_test_intel_sync_bytes();
+
 namespace {
 constexpr uint32_t kTail = 0x22030, kHead = 0x22034, kStart = 0x22038, kControl = 0x2203c, kMode = 0x2209c;
 constexpr uint32_t kPower = 0xa188, kAck = 0x130044, kFlush = 0x101008;
@@ -865,6 +867,7 @@ void managed_backend(bool render)
         const G2DDriverFence ticket{7, 2};
         const auto submissions = d.render_submissions, fences = d.render_fences, draws = d.render_draws;
         const auto allocations = d.allocations;
+        const auto synced      = graphics_perf_test_intel_sync_bytes();
         assert(registered_ops.submit_batch(&backend, &clipped, 1, ticket) == G2D_PENDING);
         assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
         assert(registered_ops.submit_batch(&backend, &clipped, 1, {7, 3}) == G2D_BUSY);
@@ -872,6 +875,7 @@ void managed_backend(bool render)
         assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
         assert(d.render_submissions == submissions + 1 && d.render_fences == fences + 1);
         assert(d.render_draws == draws && d.allocations == allocations);
+        assert(graphics_perf_test_intel_sync_bytes() == synced);
     }
     assert(registered_ops.single.download(&backend, native, &full, &out) == G2D_OK && actual == zero);
     registered_ops.single.release_surface(&backend, native);
@@ -1467,7 +1471,7 @@ void render_ownership()
         assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.enable_render() == G2D_OK);
         const auto allocations = d.allocations;
         const G2DDriverFence ticket{90, 1};
-        assert(gpu.submit_render(nullptr, 0, ticket) == G2D_PENDING);
+        assert(gpu.submit_render(nullptr, 0, ticket, 0) == G2D_PENDING);
         assert(gpu.poll(ticket) == G2D_PENDING && gpu.submit(nullptr, 0, {90, 2}) == G2D_BUSY);
         assert(gpu.wait(ticket) == G2D_OK && d.render_fences == 1 && !d.render_draws);
         assert(d.allocations == allocations);
@@ -1503,8 +1507,9 @@ void render_ownership()
             assert(gpu.prepare_compute(2, &heap) == G2D_NO_MEMORY && !heap.data);
         }
         d.fail_allocation = 0;
-        assert(gpu.enable_render() == G2D_OK && gpu.prepare_compute(2, &heap) == G2D_OK);
-        assert(heap.data && heap.bytes == 8192 && d.memory.size() == 5);
+        constexpr uint32_t heap_pages = 64, page_size = 4096;
+        assert(gpu.enable_render() == G2D_OK && gpu.prepare_compute(heap_pages, &heap) == G2D_OK);
+        assert(heap.data && heap.bytes == heap_pages * page_size && d.memory.size() == 5);
         gpu::IntelSurface   *target{};
         const G2DSurfaceDesc desc{16, 16, 64, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
         assert(gpu.create(desc, &target) == G2D_OK);
@@ -1515,16 +1520,23 @@ void render_ownership()
         };
         uint32_t words[96]{}, count{};
         assert(gpu::intel_haswell_compute(heap, fill, words, 96, &count, gpu.render_threads()) == G2D_OK);
-        const auto                allocations  = d.allocations;
-        const uint64_t            heap_address = heap.address;
-        std::array<uint8_t, 8192> immutable{};
+        const auto           allocations  = d.allocations;
+        const uint64_t       heap_address = heap.address;
+        std::vector<uint8_t> immutable(heap.bytes);
         std::memcpy(immutable.data(), heap.data, immutable.size());
         const auto *heap_data = heap.data;
-        assert(gpu.submit_render(words, count, {91, 1}) == G2D_PENDING);
+        const auto synced = graphics_perf_test_intel_sync_bytes(), writes = d.writes.size();
+        const G2DDriverFence ticket{91, 1};
+        assert(gpu.submit_render(words, count, ticket, 0) == G2D_INVALID);
+        assert(gpu.submit_render(words, count, ticket, heap_pages + 1) == G2D_INVALID);
+        assert(gpu.submit_render(nullptr, 0, ticket, 1) == G2D_INVALID);
+        assert(d.writes.size() == writes && graphics_perf_test_intel_sync_bytes() == synced);
+        assert(gpu.submit_render(words, count, ticket, 1) == G2D_PENDING);
+        assert(graphics_perf_test_intel_sync_bytes() - synced == page_size);
         assert(gpu.prepare_compute(2, &heap) == G2D_BUSY && !heap.data);
         assert(!std::memcmp(immutable.data(), heap_data, immutable.size()) && d.allocations == allocations);
         assert(gpu.submit(nullptr, 0, {91, 2}) == G2D_BUSY);
-        assert(gpu.wait({91, 1}) == G2D_OK);
+        assert(gpu.wait(ticket) == G2D_OK);
         assert(gpu.prepare_compute(1, &heap) == G2D_OK && heap.address == heap_address && d.allocations == allocations);
         std::array<uint32_t, 256> pixels{};
         G2DSurfaceView            output{desc, pixels.data(), sizeof(pixels), G2D_ACCESS_READ_WRITE};
@@ -1533,6 +1545,7 @@ void render_ownership()
             assert(pixel == 0x80cf3363U);
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     }
+    std::puts("Haswell resident compute: 4096 of 262144 bytes synchronized; invalid page counts rejected");
     {
         Device              d(1, true);
         gpu::HaswellBackend backend;
@@ -1647,7 +1660,7 @@ void render_quarantine()
             assert(gpu::intel_haswell_compute(heap, fill, words, 96, &count, gpu.render_threads()) == G2D_OK);
             d.consume             = false;
             d.corrupt_render_tail = failure == 1;
-            assert(gpu.submit_render(words, count, {92, 1}) == G2D_PENDING);
+            assert(gpu.submit_render(words, count, {92, 1}, 1) == G2D_PENDING);
             const auto table = d.table;
             if (!failure) d.clock += G2D_DEVICE_TIMEOUT_NS;
             if (failure == 2) d.registers[0x229c] |= 1U << 9;
