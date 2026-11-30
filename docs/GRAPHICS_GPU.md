@@ -39,8 +39,10 @@ displayed CPU and device frames from ordinary login, drag, resize and drawing.
 They require five resident Paint commits, zero CPU drawing commands on the
 accelerated path, and exact application readback. Use the QEMU runner's
 `--require-overlay-scanout` option to check damage with the serial overlay
-visible. These runs validate the two virtual devices. Intel Paint and native
-panel output still require checks on the corresponding physical machines.
+visible. These runs validate the two virtual devices. The i5-6300U physical run
+also verified resident Paint, mixed GPU batches, resize pixel preservation,
+and native 1920×1080 output on Skylake. Haswell still requires a physical run.
+See [the 6300U acceptance record](GRAPHICS_INTEL_RENDER_OUTPUT.md#i5-6300u-实机验收2026-11-30).
 
 ## Current implementation boundary
 
