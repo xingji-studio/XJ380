@@ -33,6 +33,7 @@ class HaswellBackend {
     bool             peek_mask_checked_{};
     G2DStatus        self_test(uint64_t generation = ~uint64_t(75));
     G2DStatus        render_self_test(IntelSurface *(&rejected)[2]);
+    G2DStatus        handoff_self_test(IntelSurface *(&rejected)[2]);
     G2DStatus        scratch(uint32_t format, uint32_t width, uint32_t height);
     G2DStatus        encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     G2DStatus        encode_blt(const G2DDriverOperation *, uint32_t, G2DDriverFence);

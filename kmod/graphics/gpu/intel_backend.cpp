@@ -75,8 +75,13 @@ G2DStatus HaswellBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
             write_serial_fmt("gpu haswell: RCS max_root_threads=%u\n", device_.render_threads());
             IntelSurface *rejected[2]{};
             result          = render_self_test(rejected);
-            render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu haswell: RCS exact-pixel self-test status=%d\n", int(result));
+            if (result == G2D_OK)
+            {
+                result = handoff_self_test(rejected);
+                write_serial_fmt("gpu haswell: BLT/RCS resident handoff self-test status=%d\n", int(result));
+            }
+            render_checked_ = result == G2D_OK;
             if (rejected[0])
             {
                 // Only a mismatch after successful fence and readback reaches
@@ -502,6 +507,70 @@ G2DStatus HaswellBackend::self_test(uint64_t generation)
         if (result != G2D_OK) return result; // stop() owns cleanup, with faulted DMA still pinned.
     }
     return G2D_OK;
+}
+
+G2DStatus HaswellBackend::handoff_self_test(IntelSurface *(&rejected)[2])
+{
+    constexpr uint32_t width = 17, height = 5, pitch = 80, bytes = pitch * height;
+    const G2DSurfaceDesc desc{width, height, pitch, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
+    const G2DRect        full{0, 0, width, height}, blend{0, 0, width, height - 1};
+    const G2DColor       color{207, 51, 99, 128};
+    uint8_t              input[bytes], expected[bytes]{}, observed[bytes]{};
+    for (uint32_t i = 0; i < bytes; ++i)
+        input[i] = uint8_t(i * 23 + 97);
+    const G2DSurfaceView source{desc, input, bytes, G2D_ACCESS_READ};
+    G2DSurfaceView       reference{desc, expected, bytes, G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView       output{desc, observed, bytes, G2D_ACCESS_READ_WRITE};
+    const G2DOperation   fill{G2D_OP_FILL, 0, &reference, nullptr, full, 0, 0, color, 0};
+    const G2DOperation   composite{G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, &reference, &source, blend, 0, 0, {}, 0};
+    G2DStatus result = g2d_execute(&fill);
+    if (result == G2D_OK) result = g2d_execute(&composite);
+
+    IntelSurface *src{}, *dst{};
+    if (result == G2D_OK) result = device_.create(desc, &src);
+    if (result == G2D_OK) result = device_.create(desc, &dst);
+    if (result == G2D_OK) result = device_.upload(src, source);
+    if (result != G2D_OK) return result;
+
+    // Paint can write with BLT before RCS blends into the same target. Native
+    // scanout then uses BLT to read it. No CPU transfer may mask either handoff.
+    const G2DDriverOperation operations[]{
+        {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, dst, nullptr, full, 0, 0, color, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, dst, src, blend, 0, 0, {}, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, src, dst, full, 0, 0, {}, 0},
+    };
+    uint64_t sequence = 0;
+    for (const auto &op : operations)
+    {
+        const G2DDriverFence ticket{~uint64_t(78), ++sequence};
+        result = encode(&op, 1, ticket);
+        if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
+        if (result != G2D_OK)
+        {
+            write_serial_fmt("gpu haswell: handoff command type=%u status=%d\n", op.type, int(result));
+            return result; // Owner stop handles unretired DMA.
+        }
+        pending_ = {};
+    }
+    // Read after the last fence so neither readback can affect the BLT copy.
+    IntelSurface *const targets[]{dst, src};
+    for (auto *target : targets)
+    {
+        result = device_.download(target, full, output);
+        if (result != G2D_OK) return result;
+        for (uint32_t byte = 0; byte < bytes; ++byte)
+            if (expected[byte] != observed[byte])
+            {
+                write_serial_fmt("gpu haswell: handoff pixel output=%s byte=%u expected=%u observed=%u\n",
+                                 target == dst ? "render" : "blt-copy", byte, unsigned(expected[byte]),
+                                 unsigned(observed[byte]));
+                rejected[0] = src;
+                rejected[1] = dst;
+                return G2D_DEVICE_LOST;
+            }
+    }
+    result = device_.release(src);
+    return result == G2D_OK ? device_.release(dst) : result;
 }
 
 G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])

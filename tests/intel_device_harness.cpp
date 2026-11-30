@@ -31,8 +31,20 @@ G2DDriverOps3 registered_ops{};
 void         *registered_context{};
 bool          locked{};
 
+enum class Engine { None, Blt, Render };
+
 struct Device
 {
+    struct PixelWrite
+    {
+        uint64_t address{};
+        uint32_t prior{};
+        Engine   engine{};
+    };
+    PixelWrite last_write{};
+    Engine     stale_writer{};
+    uint32_t   stale_reads{};
+    bool       stall_render_to_blt{};
     std::array<uint32_t, 64>             pci{};
     std::map<uint32_t, uint32_t>         registers;
     std::map<uint64_t, GpuDmaBuffer>     memory;
@@ -176,7 +188,9 @@ struct Device
         }
         if (d.flip_polls_remaining && !d.refuse_flip && !--d.flip_polls_remaining)
             d.registers[0x701ac + d.display_pipe_offset] = d.flip_target;
-        if (d.consume && (d.registers[kControl] & 1)) d.drain();
+        if (d.consume && (d.registers[kControl] & 1) &&
+            !(d.stall_render_to_blt && d.last_write.engine == Engine::Render))
+            d.drain();
         if (d.consume && (d.registers[kRenderControl] & 1)) d.drain_render();
     }
 
@@ -250,6 +264,19 @@ struct Device
         std::memcpy(translate(address, 4), &value, 4);
     }
 
+    uint32_t engine_read(uint64_t address, Engine reader)
+    {
+        // Inject a stale cache line only when the immediately preceding GPU
+        // writer targeted this pixel and the other engine consumes it.
+        if (stale_writer != Engine::None && last_write.engine == stale_writer &&
+            last_write.engine != reader && last_write.address == address)
+        {
+            ++stale_reads;
+            return last_write.prior;
+        }
+        return get(address);
+    }
+
     void drain()
     {
         const uint32_t ring = registers[kStart], bytes = (registers[kControl] & 0x1ff000) + 4096;
@@ -276,15 +303,20 @@ struct Device
                 assert((packet[4] & 63) == 0 && right > x && bottom > y);
                 assert(((packet[1] >> 16) & 255) == (opcode == 0x50 ? 0xf0 : 0xcc));
                 if (opcode == 0x53) copy_rects.push_back({int32_t(x), int32_t(y), right - x, bottom - y});
+                const uint64_t first = packet[4] + uint64_t(y) * pitch + uint64_t(x) * 4;
+                const PixelWrite written{first, get(first), Engine::Blt};
                 for (uint32_t row = y; row < bottom; ++row)
                     for (uint32_t column = x; column < right; ++column)
                     {
                         const uint32_t value = opcode == 0x50
                                                    ? packet[5]
-                                                   : get(packet[7] + uint64_t((packet[5] >> 16) + row - y) * packet[6] +
-                                                         uint64_t((packet[5] & 65535) + column - x) * 4);
+                                                   : engine_read(packet[7] +
+                                                                 uint64_t((packet[5] >> 16) + row - y) * packet[6] +
+                                                                 uint64_t((packet[5] & 65535) + column - x) * 4,
+                                                                 Engine::Blt);
                         put(packet[4] + uint64_t(row) * pitch + uint64_t(column) * 4, value);
                     }
+                last_write = written;
                 ++draws;
             }
             else
@@ -394,14 +426,17 @@ struct Device
         const uint64_t src = raw_surface(0), dst = raw_surface(1), out = raw_surface(2);
         assert(dst == out && (mode == 7 || src != dst));
         if (mode == 4) ++render_copies;
+        const uint64_t first = out + params[3];
+        const PixelWrite written{first, get(first), Engine::Render};
         for (uint32_t y = 0; y < rows; ++y)
             for (uint32_t x = 0; x < params[4]; ++x)
             {
                 const uint64_t source = src + params[1] + uint64_t(y) * params[0] + x * 4;
                 const uint64_t target = dst + params[3] + uint64_t(y) * params[2] + x * 4;
-                put(target,
-                    pixel(mode, mode == 7 ? 0 : get(source), mode == 7 ? 0 : get(target), params[6], params[7]));
+                put(target, pixel(mode, mode == 7 ? 0 : engine_read(source, Engine::Render),
+                                  mode == 7 ? 0 : engine_read(target, Engine::Render), params[6], params[7]));
             }
+        last_write = written;
         ++render_draws;
         if (corrupt_render_pixels || (corrupt_peek_pixels && mode >= 8))
             put(out + params[3], get(out + params[3]) ^ 1);
@@ -799,8 +834,9 @@ void managed_backend(bool render)
     gpu::HaswellBackend backend;
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-    assert(d.draws == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 124U : 0U) && d.render_fences == (render ? 84U : 0U));
+    const uint32_t startup_blt_draws = render ? 10U : 8U;
+    assert(d.draws == startup_blt_draws && d.barriers == startup_blt_draws && d.fences == (render ? 4U : 2U));
+    assert(d.render_draws == (render ? 125U : 0U) && d.render_fences == (render ? 85U : 0U));
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
@@ -1409,7 +1445,7 @@ void render_topology()
         d.pci[0]   = (uint32_t(pci.device) << 16) | pci.vendor;
         // Consume the real production startup streams for each GT profile,
         // including exact pixels in all modes and both channel orders.
-        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 124 && d.render_fences == 84);
+        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 125 && d.render_fences == 85);
         assert(backend.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
         pci.device = 0x1916;
         assert(!gpu::HaswellGpu::supports(pci) && !gpu::HaswellGpu::maximum_render_threads(pci));
@@ -1548,6 +1584,43 @@ void render_ownership()
     assert(g2d_unregister_driver(&peek_backend) == G2D_OK && peek.memory.empty() && peek.table == peek.original);
 }
 
+void rejected_resident_handoff()
+{
+    for (Engine writer : {Engine::Blt, Engine::Render})
+    {
+        Device              d(1, true);
+        auto                io = d.io();
+        gpu::HaswellBackend backend;
+        d.stale_writer = writer;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        // Each engine's own startup test still passed. The probe observed a
+        // stale pixel in the combined test, then ran BLT admission again.
+        assert(d.stale_reads == 1 && d.fences == 6 && d.draws == 18);
+        assert(!(d.registers[kRenderControl] & 1) && (d.registers[kControl] & 1));
+        assert(backend.install() == G2D_OK && g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child)
+    {
+        Device              d(1, true);
+        auto                io = d.io();
+        gpu::HaswellBackend backend;
+        d.stall_render_to_blt = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_TIMED_OUT);
+        assert(backend.install() == G2D_DEVICE_LOST && d.fences == 3);
+        // The final BLT copy is still accepted and may own both surfaces.
+        assert((d.registers[kHead] & 0x1ffffc) != d.registers[kTail]);
+        assert((d.registers[kControl] & 1) && (d.registers[kAck] & 1) && (d.pci[1] & 4));
+        assert(d.memory.size() >= 4 && d.table != d.original);
+        _Exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::puts("Haswell resident BLT/RCS handoff: both stale-read directions and unretired-copy quarantine passed");
+}
+
 void render_quarantine()
 {
     for (uint32_t failure = 0; failure < 3; ++failure)
@@ -1676,6 +1749,7 @@ extern "C" void gpu_dma_release(GpuDmaBuffer *buffer)
     if (!buffer->data) return;
     assert(active->memory.erase(buffer->physical) == 1);
     ++active->releases;
+    active->last_write = {}; // A retired GGTT address can be reused by another object.
     std::free(buffer->data);
     *buffer = {};
 }
@@ -1773,6 +1847,7 @@ int main()
     display_damage_recovery();
     render_ownership();
     render_topology();
+    rejected_resident_handoff();
     render_quarantine();
     quarantine();
     std::puts("Haswell: BLT/RCS ownership, exact startup modes, 16x128 native mixed batches, desktop composition, "
