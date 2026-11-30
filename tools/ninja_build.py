@@ -27,10 +27,22 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The codec's independent timer can drop its 8 KiB FIFO when display work
-# delays audio delivery. Pull DMA on backend demand instead; retain an
-# explicit HDA_CODEC override for other hosts/codecs.
-DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
+# Recent QEMU versions do not expose use-timer on hda-output.
+DEFAULT_HDA_CODEC = "hda-output"
+
+
+def qemu_hda_codec() -> str:
+    """Preserve the timer workaround when this QEMU supports it."""
+    if "HDA_CODEC" in os.environ:
+        return os.environ["HDA_CODEC"]
+    try:
+        result = subprocess.run(["qemu-system-x86_64", "-device", "hda-output,help"],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return DEFAULT_HDA_CODEC
+    if result.returncode == 0 and re.search(r"(?m)^\s*use-timer\s*[=<]", result.stdout):
+        return DEFAULT_HDA_CODEC + ",use-timer=off"
+    return DEFAULT_HDA_CODEC
 
 DEFAULT_AUDIO_BACKEND = "auto"
 # Retain the tuned SDL queue when native host audio is unavailable.
@@ -790,12 +802,20 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
+def qemu_use_sudo() -> bool:
+    if "SUDO" in os.environ:
+        return env_bool("SUDO", "0")
+    return env_bool("KVM", "1") and not os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
 def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
     """Use the same executable, identity and audio environment for probes and the VM."""
     audio_env = audio_env or {}
-    if env_bool("SUDO", "1"):
-        settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
-        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
+    if qemu_use_sudo():
+        settings = {"DISPLAY": env("DISPLAY", "")}
+        if os.environ.get("XAUTHORITY"):
+            settings["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        for name in ("GDK_BACKEND", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
                      "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
                      "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
             if name in os.environ:
@@ -811,7 +831,7 @@ def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool
 
 
 def qemu_audio_drivers() -> set[str]:
-    if env_bool("SUDO", "1"):
+    if qemu_use_sudo():
         # Let sudo use the terminal before any timeout or captured probe I/O.
         # Password entry must not consume the QEMU initialization deadline.
         try:
@@ -886,7 +906,7 @@ def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
         "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
         "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
         "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
-        "-device", DEFAULT_HDA_CODEC + ",audiodev=snd0",
+        "-device", qemu_hda_codec() + ",audiodev=snd0",
     ]
     requests = "\n".join(json.dumps({"execute": name, "id": name})
                          for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
@@ -947,7 +967,7 @@ def auto_qemu_audio() -> tuple[str, dict[str, str]]:
 
 
 def qemu_cmd(*, audio_backend: str | None = None) -> str:
-    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
+    debug_flag = "-s -S" if env_bool("DEBUG", "0") else ""
     backend = env("AUDIO_BACKEND", DEFAULT_AUDIO_BACKEND) if audio_backend is None else audio_backend
     backend, audio_env = auto_qemu_audio() if backend == "auto" else (backend, {})
     prefix = shlex.join(qemu_prefix(audio_env))
@@ -965,7 +985,7 @@ def qemu_cmd(*, audio_backend: str | None = None) -> str:
         )
     audio_device = env("AUDIO_DEVICE", "hda").lower()
     if audio_device == "hda":
-        audio = f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+        audio = f"-device ich9-intel-hda -device {qemu_hda_codec()},audiodev=snd0 "
     elif audio_device in ("sb16", "ac97"):
         model = "sb16" if audio_device == "sb16" else "AC97"
         audio = f"-device {model},audiodev=snd0 "
@@ -984,6 +1004,10 @@ def qemu_cmd(*, audio_backend: str | None = None) -> str:
 
 
 def run_qemu() -> None:
+    # GTK relative mouse capture on native Wayland does not work reliably.
+    if (env("DISPLAY_BACKEND", "gtk") == "gtk" and os.environ.get("WAYLAND_DISPLAY")
+            and os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ):
+        os.environ["GDK_BACKEND"] = "x11"
     command = qemu_cmd()
     (ROOT / "serial.log").unlink(missing_ok=True)
     # Preserve the PATH and environment used by the probes; a login shell can
