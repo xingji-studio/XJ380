@@ -311,7 +311,18 @@ G2DStatus SkylakeBootDisplay::validate_static() const
     for (uint32_t i = 0; i < register_count_; ++i)
     {
         const auto &reg = registers_[i];
-        if ((io_.read(io_.context, reg.offset) & reg.mask) != reg.value) return G2D_DEVICE_LOST;
+        const uint32_t value = io_.read(io_.context, reg.offset);
+        if ((value & reg.mask) == reg.value) continue;
+        // Only Gen9.5 records these PSR2 registers. A stop retry can observe
+        // the same mismatch until the firmware pipe leaves self-refresh.
+        if ((reg.offset == kPsr2 || reg.offset == kPsr2State) && !psr2_change_reported_)
+        {
+            psr2_change_reported_ = true;
+            write_serial_fmt("gpu intel gen9.5: scanout rejected reason=psr2-change pipe=%c reg=%x "
+                             "value=%08x mask=%08x expected=%08x\n",
+                             'A' + int(pipe_offset_ / kPipeStep), reg.offset, value, reg.mask, reg.value);
+        }
+        return G2D_DEVICE_LOST;
     }
     if (cursor_.configured())
     {
@@ -386,6 +397,7 @@ void SkylakeBootDisplay::close_after_stop()
     arena_   = nullptr;
     front_   = ~uint32_t(0);
     flip_uncertain_ = false;
+    psr2_change_reported_ = false;
     scanout_initialized_[0] = scanout_initialized_[1] = false;
     first_ = pages_ = pipe_offset_ = register_count_ = 0;
 }

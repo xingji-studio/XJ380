@@ -150,7 +150,23 @@ PCI、GGTT、提交、状态构造和显示代码。
 - [i915 Gen9 硬件修正](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_workarounds.c) · [GT 寄存器](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gt_regs.h) · [Kaby Lake 步进](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/intel_step.c)
 - [i915 PSR2 寄存器](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/display/intel_psr_regs.h)
 
+Gen9.5 的串口验收记录包括：
+
+- `GGTT bounds` 给出 GGTT 上界和被保留的 GOP 页范围，`GGTT workspace` 给出实际选中的工作区。
+  `GOP copy mapping` 给出包含页内偏移的映射范围。页表项无效或变动时记录发生问题的页。
+- `render topology` 附带启用 slice 的 EU disable 寄存器值和 Kaby Lake 步进修正选择。
+  `renderer draw=bcs-only` 和 `renderer draw=rcs-blend` 表示已注册的绘制能力。
+- `firmware pipe` 是通过检查的原固件扫描管线。PSR2 拒绝记录寄存器读值和检查掩码。
+  `scanout rejected reason=psr2-change` 在一次接管中首次看到记录值改变时输出。
+  `first-present` 给出首帧复制方式和样本数，`retired` 记录引擎退役后固件映射和帧的确认结果。
+
+PCI 表用于核对设备 ID。Linux v6.12 的 `include/drm/intel/i915_pciids.h` 由 Intel Corporation
+于 2013 年发布，带 MIT 许可声明。步进、拓扑和 PSR2 寄存器核对使用上列固定版文件。
+上述日志使用 XJ380 已有的寄存器采样与页表检查，准入和寄存器写入顺序沿用现有实现。
+
 宿主模型覆盖 GT1 至 GT4 的线程配置、批量像素、常驻表面、主平面输出和停机恢复。
+Kaby Lake 和 Comet Lake 模型还向 RCS 自检注入完成后的像素错误，确认 BCS 继续执行
+填充和复制、混色由 CPU 执行、GT 修正位恢复，并逐像素比较结果。
 GOP 输出覆盖 PSR2、其他显卡出图、线性页内起点、平铺区间相交及分离。两个独立损伤区更新时
 保留中间像素、行尾填充和页内起点前的数据。尾部页表项变化或平铺区间扩入 GOP 时停止设备
 复制。停机也核对这些条件，确认原映射仍可供软件出屏。命令执行与显示时序仍需 Gen9.5

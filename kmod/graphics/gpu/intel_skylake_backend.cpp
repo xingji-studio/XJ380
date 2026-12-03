@@ -167,7 +167,11 @@ G2DStatus SkylakeBackend::install(bool include_display)
          batch, upload_region, upload_regions},
         combined ? &display.display : nullptr
     };
-    return g2d_register_driver3(&desc, &ops.driver, this);
+    const auto status = g2d_register_driver3(&desc, &ops.driver, this);
+    if (status == G2D_OK && device_.gen95())
+        write_serial_fmt("gpu intel gen9.5: renderer draw=%s ordered=%u\n",
+                         render_checked_ ? "rcs-blend" : "bcs-only", unsigned(render_checked_ && mixed_checked_));
+    return status;
 }
 
 G2DStatus SkylakeBackend::query(void *context, const G2DCommand *command)

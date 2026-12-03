@@ -77,6 +77,7 @@ class SkylakeBootDisplay {
     uint64_t          *entries_{};
     uint32_t           first_{}, pages_{}, pipe_offset_{}, register_count_{}, front_{~uint32_t(0)};
     bool               flip_uncertain_{};
+    mutable bool       psr2_change_reported_{};
     bool               scanout_initialized_[2]{};
     Register           registers_[40]{};
     void               remember(uint32_t offset, uint32_t value, uint32_t mask = ~uint32_t(0));

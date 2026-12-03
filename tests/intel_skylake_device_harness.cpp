@@ -1571,6 +1571,10 @@ void render_ownership_and_retry()
         assert(gpu.wait({91, 2}) == G2D_OK);
         assert(gpu.stop() == G2D_OK && d.resets == 2 && d.memory.empty() && d.table == d.original);
     }
+}
+
+void render_pixel_rejection(const Gen95Board *board = nullptr)
+{
     for (unsigned rejection = 0; rejection < 4; ++rejection)
     {
         Device              d;
@@ -1582,7 +1586,10 @@ void render_ownership_and_retry()
         d.corrupt_render_from   = rejection >= 2 ? rejection : 0;
         d.firmware_display();
         const auto firmware = d.firmware;
-        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        const auto pci = board ? d.set_gen95(*board) : d.descriptor();
+        assert(backend.initialize(pci, &io, board != nullptr) == G2D_OK);
+        if (board)
+            assert(d.registers[0x4090] == 5 && d.registers[0x940c] == 0x4010 && d.registers[0x4ab8] == 0x40);
         assert(d.render_submissions == (rejection >= 2 ? rejection : 1)); // No retry of the rejected RCS.
         assert(d.fills + d.copies == 16); // The original BCS owner passed an independent second pixel test.
         unsigned bcs_starts = 0;
@@ -2680,6 +2687,9 @@ void gen95_secondary_pipe_recovery(const Gen95Board &board)
     assert(gpu.stop() == G2D_DEVICE_LOST && pinned && d.memory.size() == pinned);
     d.registers[0x45400] |= 1U << 30;
     d.drop_display_power_on_flip = false;
+    d.registers[0x6f940] = 1U << 28; // PSR2 becomes active before the firmware plane can be restored.
+    assert(gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned && d.visible_scanout() == original);
+    d.registers[0x6f940] = 0;
     d.vblank_stalled = true;
     assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
     d.vblank_stalled = false;
@@ -2734,6 +2744,9 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
     gen95_firmware_composition(boards[2], Gen95Gop::DisjointFence, nullptr);
     gen95_corrupt_first_output(boards[2], false);
     gen95_corrupt_first_output(boards[1], true);
+    render_pixel_rejection(&boards[0]);
+    render_pixel_rejection(&boards[4]);
+    puts("PASS Gen9.5 Kaby Lake and Comet Lake retain BCS after RCS pixel rejection");
 
     Device d;
     constexpr Gen95Board unreadable{0x3ea0, 1, 0xffffffffU, {}, 0, 0, 0, 0, 0};
@@ -2853,6 +2866,7 @@ int main(int argc, char **argv)
         resident_device_frames(format);
     display_admission_and_changes();
     render_ownership_and_retry();
+    render_pixel_rejection();
     render_compute_sync_range();
     ordered_clipped_render_group();
     backend_pixel_rejection_failures();

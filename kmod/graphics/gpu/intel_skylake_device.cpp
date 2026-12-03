@@ -194,6 +194,8 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
             firmware_end = uint32_t((first_byte + bytes + 4095) / 4096);
         }
     }
+    write_serial_fmt("gpu intel gen9.5: GGTT bounds limit_page=%x gop_first_page=%x gop_pages=%u\n",
+                     limit, firmware_first, firmware_end - firmware_first);
     const auto claim = [&](uint32_t first, uint32_t pages) {
         const auto status = arena_.initialize(IntelGeneration::Skylake, firmware_table_, firmware_table_bytes_,
                                               first, pages, invalidate, this, true);
@@ -483,8 +485,11 @@ G2DStatus SkylakeGpu::enable_render()
             for (uint32_t slice = 0; slice < 3; ++slice)
                 if (fuse & (1U << (25 + slice))) disable[slice] = read(kGen95EuDisable + slice * 4);
         gen95_render_ = intel_gen95_render(pci_, fuse, disable);
-        write_serial_fmt("gpu intel gen9.5: render topology pci=%04x rev=%02x fuse=%08x threads=%u rpcs=%08x\n",
-                         pci_.device, pci_.revision, fuse, gen95_render_.threads, gen95_render_.rpcs);
+        write_serial_fmt("gpu intel gen9.5: render topology pci=%04x rev=%02x fuse=%08x threads=%u rpcs=%08x "
+                         "eu_disable=%08x/%08x/%08x kaby_tlb_wa=%u early_credit_wa=%u\n",
+                         pci_.device, pci_.revision, fuse, gen95_render_.threads, gen95_render_.rpcs,
+                         disable[0], disable[1], disable[2], unsigned(gen95_render_.kaby_lake),
+                         unsigned(gen95_render_.early_kaby_lake));
         if (!gen95_render_.threads) return G2D_UNSUPPORTED;
     }
     G2DStatus result = render_commands_ ? G2D_OK : arena_.allocate(256 * 1024, &render_commands_);
@@ -687,6 +692,9 @@ G2DStatus SkylakeGpu::stop()
     pending_           = {};
     firmware_output_restored_ = firmware_restored;
     if (firmware_copy_configured()) clear_firmware_copy();
+    if (gen95_)
+        write_serial_fmt("gpu intel gen9.5: retired firmware_restored=%u frame_preserved=%u\n",
+                         unsigned(firmware_output_restored_), unsigned(firmware_output_preserved_));
     return G2D_OK;
 }
 
@@ -720,10 +728,16 @@ bool SkylakeGpu::firmware_copy_linear() const
     // the same display power conditions used for private scanout admission.
     const uint32_t power = read(0x45400);
     if (power == ~0U || !(power & (1U << 28)) || (read(0x45504) & 3U)) return false;
-    if ((read(0x43208) & (1U << 31)) || (read(0x6f800) & (3U << 30)) ||
-        (read(0x6f840) & (7U << 29)) || (read(0x6f900) & (1U << 31)) ||
-        (read(0x6f940) & (15U << 28)))
+    if ((read(0x43208) & (1U << 31)) || (read(0x6f800) & (3U << 30)) || (read(0x6f840) & (7U << 29)))
         return false;
+    const auto psr2_clear = [&](uint32_t offset, uint32_t mask) {
+        const uint32_t value = read(offset);
+        if (!(value & mask)) return true;
+        write_serial_fmt("gpu intel gen9.5: GOP copy rejected reason=psr2 reg=%x value=%08x mask=%08x\n",
+                         offset, value, mask);
+        return false;
+    };
+    if (!psr2_clear(0x6f900, 1U << 31) || !psr2_clear(0x6f940, 15U << 28)) return false;
     if (power & (1U << 30))
         for (uint32_t srd = 0x60800; srd <= 0x62800; srd += 0x1000)
             if ((read(srd) & (3U << 30)) || (read(srd + 0x40) & (7U << 29))) return false;
@@ -825,6 +839,8 @@ G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64
         const uint64_t entry = firmware_table_[first + i];
         if (!firmware_page_present(entry))
         {
+            write_serial_fmt("gpu intel gen9.5: GOP copy rejected reason=ggtt-entry page=%x entry=%016llx\n",
+                             first + i, static_cast<unsigned long long>(entry));
             free(entries);
             return G2D_UNSUPPORTED;
         }
@@ -832,6 +848,8 @@ G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64
     }
     firmware_copy_ = {address, bytes, desc.width, desc.height, uint32_t(desc.stride_bytes), desc.format};
     firmware_copy_entries_ = entries;
+    write_serial_fmt("gpu intel gen9.5: GOP copy mapping first_page=%x pages=%u byte_offset=%u\n",
+                     first, pages, uint32_t(address & 4095));
     return G2D_OK;
 }
 
@@ -849,7 +867,15 @@ bool SkylakeGpu::firmware_pages_match(uint64_t first_byte, uint64_t last_byte) c
     const uint32_t first_entry = uint32_t(firmware_copy_.address / 4096);
     const uint32_t last_page = uint32_t((page_offset + last_byte) / 4096);
     for (uint32_t i = uint32_t((page_offset + first_byte) / 4096); i <= last_page; ++i)
-        if (firmware_table_[first_entry + i] != firmware_copy_entries_[i]) return false;
+    {
+        const uint64_t entry = firmware_table_[first_entry + i];
+        if (entry == firmware_copy_entries_[i]) continue;
+        write_serial_fmt("gpu intel gen9.5: GOP copy rejected reason=ggtt-changed page=%x entry=%016llx "
+                         "expected=%016llx\n",
+                         first_entry + i, static_cast<unsigned long long>(entry),
+                         static_cast<unsigned long long>(firmware_copy_entries_[i]));
+        return false;
+    }
     return true;
 }
 
