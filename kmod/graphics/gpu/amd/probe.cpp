@@ -29,6 +29,13 @@ int32_t        restart_status{G2D_PENDING};
 
 constexpr uint32_t kDoorbellMapBytes = 4096;
 constexpr uint32_t kDesktopFailed = 1, kDesktopReady = 2;
+constexpr uint16_t kRxVega = 0x687f;
+
+bool vega10_workstation(uint16_t device)
+{
+    // Display-capable Vega10 boards from the AMD PCI ID table.
+    return device == 0x6861 || device == 0x6863 || device == 0x6868; // WX 9100, Frontier Edition, WX 8200.
+}
 
 void report(const VegaStatus &result, const char *file = "-")
 {
@@ -263,17 +270,34 @@ void restart_worker(void *)
 
 bool start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, VegaMode mode)
 {
-    GpuPciDevice pci{}, selected{};
+    GpuPciDevice pci{}, rx{}, workstation{};
+    bool multiple_workstations = false;
     for (uint32_t index = 0; gpu_pci_device(index, &pci) == G2D_OK; ++index)
     {
-        if (pci.vendor != kVendor || pci.device != 0x687f || (pci.class_code >> 16) != 3) continue;
-        if (selected.cookie)
+        if (pci.vendor != kVendor || (pci.class_code >> 16) != 3) continue;
+        if (pci.device == kRxVega)
         {
-            write_serial_string("gpu amd: probe skipped reason=multiple-vega10-devices\n");
-            return false;
+            if (rx.cookie)
+            {
+                write_serial_string("gpu amd: probe skipped reason=multiple-vega10-devices\n");
+                return false;
+            }
+            rx = pci;
         }
-        selected = pci;
+        else if (vega10_workstation(pci.device))
+        {
+            if (workstation.cookie) multiple_workstations = true;
+            else workstation = pci;
+        }
     }
+    // Keep the existing RX Vega choice when an additional supported board
+    // is present. Workstation-only systems still need an unambiguous target.
+    if (!rx.cookie && multiple_workstations)
+    {
+        write_serial_string("gpu amd: probe skipped reason=multiple-vega10-devices\n");
+        return false;
+    }
+    const auto &selected = rx.cookie ? rx : workstation;
     if (!selected.cookie)
     {
         write_serial_string("gpu amd: probe skipped reason=no-vega10-device\n");
@@ -296,6 +320,7 @@ bool start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, V
         return false;
     }
     const uint64_t bytes = words * 4;
+    console = {};
     if (physical < bar.address + bar.bytes && bar.address < physical + bytes)
     {
         if (physical < bar.address || bytes > bar.bytes - (physical - bar.address))

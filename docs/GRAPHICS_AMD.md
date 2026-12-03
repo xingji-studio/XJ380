@@ -1,6 +1,13 @@
 # AMD Vega10 原生 GPU 启动与像素自检
 
-开发配置 `vega10-probe` 在 `1002:687f` 上建立 PSP 3.1 的 GPCOM 队列和 SDMA 4.0 队列。
+Vega10 的开发配置覆盖 RX Vega（`1002:687f`）、Radeon Pro WX 9100（`1002:6861`）、
+Radeon Vega Frontier Edition（`1002:6863`）和 Radeon Pro WX 8200（`1002:6868`）。
+设备共存时优先选单张 RX Vega。仅有工作站卡时，要求枚举到唯一匹配的设备。
+每张卡都使用自身的 PCI ID 核对 VBIOS，再验证其显存窗口、签名微码与扫描缓冲。
+[AMD 的 Vega10 PCI 表](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c#L1913-L1928)
+· [libdrm 的产品名称](https://android.googlesource.com/platform/external/libdrm/+/refs/heads/android13-mainline-permission-release/data/amdgpu.ids#209)
+
+开发配置 `vega10-probe` 建立 PSP 3.1 的 GPCOM 队列和 SDMA 4.0 队列。
 驱动从板载 ATOM ROM 读取固件显存预留，核对 PCI 地址、显存窗口和 VMID 0，
 并避开 GOP 及各 DCE 扫描面。PSP 使用私有显存中的命令页加载签名微码。
 每批 SDMA 命令在末尾写入一个完成标记。自检分两批执行矩形填充、带行距的位图拷贝和

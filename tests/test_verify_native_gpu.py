@@ -623,6 +623,26 @@ class NativeLogTests(unittest.TestCase):
         self.assertEqual(result["checks"]["mec-readback"]["status"], "missing")
         self.assertEqual(result["status"], "INCOMPLETE")
 
+    def test_vega10_workstation_evidence_matches_the_probed_asic(self):
+        profile = "vega10"
+        serial, graphics = log_pair(profile, "dce")
+        for device in ("6861", "6863", "6868", "687f"):
+            with self.subTest(device=device):
+                pci = "1002:" + device
+                captured = serial.replace("1002:687f", pci)
+                result = verify(profile, BUILD_ID, captured, graphics)
+                self.assertEqual(result["checks"]["renderer_matches_profile"]["status"], "pass")
+                self.assertEqual(result["checks"]["mec-readback"]["status"], "pass")
+                mismatched = captured.replace(f"id={pci} stage=mec-readback", "id=1002:686c stage=mec-readback")
+                result = verify(profile, BUILD_ID, mismatched, graphics)
+                self.assertEqual(result["checks"]["mec-readback"]["status"], "missing")
+        for device in ("686c", "66af", "15dd"):
+            with self.subTest(device=device):
+                captured = serial.replace("1002:687f", "1002:" + device)
+                result = verify(profile, BUILD_ID, captured, graphics)
+                self.assertEqual(result["checks"]["renderer_matches_profile"]["status"], "fail")
+                self.assertEqual(result["status"], "REJECTED")
+
     def test_cpu_display_recovery_during_the_run_blocks_pass(self):
         profile = "intel-gen95"
         serial, graphics = log_pair(profile, "direct")

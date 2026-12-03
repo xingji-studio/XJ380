@@ -11,6 +11,7 @@ import zipfile
 
 
 VENDORS = {"nvidia-open": "10de:", "intel-gen95": "8086:", "vega10": "1002:"}
+VEGA10_DISPLAY_IDS = frozenset(("1002:6861", "1002:6863", "1002:6868", "1002:687f"))
 MODULE = "XJ380USB/system/mod/graphics.sys"
 GFXPERF = "XJ380USB/apps/gfxperf/gfxperf.elf"
 KERNEL = "XJ380-KERNEL/system/kernel.krl"
@@ -471,7 +472,7 @@ def verify_run(checks, profile, summary, serial, graphics, index, evidence_versi
     commands = numbers(summary, ("device", "cpu", "session"))
     caps = numbers(summary, ("caps",), 16)
     supported = bool(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", pci)) and pci.startswith(VENDORS[profile])
-    add_check(checks, "renderer_matches_profile", supported and (profile != "vega10" or pci == "1002:687f"), pci)
+    add_check(checks, "renderer_matches_profile", supported and (profile != "vega10" or pci in VEGA10_DISPLAY_IDS), pci)
     add_check(checks, "native_drawing_capabilities", None if caps is None else (caps["caps"] & 7) == 7,
               summary.get("caps"))
 

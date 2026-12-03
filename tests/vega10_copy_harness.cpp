@@ -1,3 +1,4 @@
+#include "probe.h"
 #include "vega10_backend.h"
 #include "vega10_copy_test.h"
 #include "vega10_memory.h"
@@ -9,11 +10,13 @@
 
 #include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_display.h>
+#include <fs/vfs/vfs.h>
 
 #include <array>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -35,6 +38,77 @@ constexpr uint32_t kSdma = 0x1260, kSdmaRb = 0x12e0, kSdmaWptrHigh = 0x12e6;
 constexpr uint32_t kSelector = 0x2022, kMecControl = 0x208d, kRlcControl = 0xec00;
 constexpr uint32_t kHqdActive = 0x3247, kHqdReadPointer = 0x324f, kHqdDequeue = 0x325d;
 constexpr uint32_t kMecQueueBank = 4;
+
+struct ProbeFixture
+{
+    std::vector<GpuPciDevice> pci;
+    std::string reports;
+    unsigned workers{};
+};
+ProbeFixture *probe_fixture{};
+
+GpuPciDevice desktop_pci(uint16_t device, uint8_t slot)
+{
+    GpuPciDevice pci{};
+    pci.vendor = 0x1002;
+    pci.device = device;
+    pci.bus = 3;
+    pci.slot = slot;
+    pci.class_code = 0x030000;
+    pci.bars[0] = {0x80000000ULL + uint64_t(slot) * 256 * kMiB, 256 * kMiB, 1};
+    pci.bars[2] = {0x30000000ULL + uint64_t(slot) * 32 * kMiB, 2 * kMiB, 1};
+    pci.bars[5] = {0x70000000ULL + uint64_t(slot) * 4 * kMiB, 1 * kMiB, 1};
+    return pci;
+}
+
+void check_probe(std::initializer_list<GpuPciDevice> devices, const GpuPciDevice *expected, VegaMode mode,
+                 const char *reject = nullptr)
+{
+    ProbeFixture fixture{devices, {}, 0};
+    for (auto &device : fixture.pci) device.cookie = &device;
+    std::array<uint32_t, 80 * 32> pixels{};
+    const FrameBufferConfig fb{reinterpret_cast<uint8_t *>(pixels.data()), 80, 64, 32, kBGRR};
+    const auto physical = expected ? expected->bars[0].address + kConsoleOffset : 0xa0000000ULL;
+    probe_fixture = &fixture;
+    const bool scheduled = start_vega_probe(fb, physical, mode);
+    probe_fixture = nullptr;
+    assert(scheduled == (expected != nullptr) && fixture.workers == unsigned(expected != nullptr));
+    if (expected)
+    {
+        char marker[112];
+        snprintf(marker, sizeof(marker), "pci=0000:%02x:%02x.0 id=1002:%04x stage=probe-scheduled",
+                 expected->bus, expected->slot, expected->device);
+        assert(fixture.reports.find(marker) != std::string::npos);
+    }
+    if (reject) assert(fixture.reports.find(reject) != std::string::npos);
+}
+
+void test_pci_admission()
+{
+    const auto wx9100 = desktop_pci(0x6861, 1);
+    const auto frontier = desktop_pci(0x6863, 2);
+    const auto wx8200 = desktop_pci(0x6868, 3);
+    const auto rx = desktop_pci(0x687f, 4);
+    for (const auto &pci : {wx9100, frontier, wx8200, rx})
+        for (auto mode : {VegaMode::Desktop, VegaMode::Compute, VegaMode::Copy})
+            check_probe({pci}, &pci, mode);
+    check_probe({wx9100, rx}, &rx, VegaMode::Desktop);
+    check_probe({rx, frontier, wx8200}, &rx, VegaMode::Desktop);
+    check_probe({wx9100, wx8200}, nullptr, VegaMode::Desktop, "reason=multiple-vega10-devices");
+    const auto rx2 = desktop_pci(0x687f, 5);
+    check_probe({rx, frontier, rx2}, nullptr, VegaMode::Desktop, "reason=multiple-vega10-devices");
+    for (uint16_t id : {0x686c, 0x66af, 0x15dd})
+        check_probe({desktop_pci(id, 1)}, nullptr, VegaMode::Desktop, "reason=no-vega10-device");
+    auto no_doorbell = wx9100;
+    no_doorbell.bars[2].memory = 0;
+    check_probe({no_doorbell}, nullptr, VegaMode::Desktop, "stage=pci-bars");
+    auto other_vendor = frontier;
+    other_vendor.vendor = 0x10de;
+    auto other_class = wx8200;
+    other_class.class_code = 0x120000;
+    check_probe({other_vendor, other_class}, nullptr, VegaMode::Desktop, "reason=no-vega10-device");
+    puts("PASS Vega10 production admits workstation PCI functions and preserves RX Vega selection");
+}
 
 struct Model
 {
@@ -491,11 +565,11 @@ void put32(std::vector<uint8_t> &data, unsigned at, uint32_t value)
     put16(data, at + 2, value >> 16);
 }
 
-void seed_vram_mapping(Model &gpu)
+void seed_vram_mapping(Model &gpu, uint32_t size_mib = 8192)
 {
-    gpu.regs[0xde3]      = 8192;
+    gpu.regs[0xde3]      = size_mib;
     gpu.regs[0x1a82c] = gpu.regs[0x2980] = 0x100;
-    gpu.regs[0x1a82d]                    = 0x2ff;
+    gpu.regs[0x1a82d]                    = 0x100 + size_mib / 16 - 1;
     gpu.regs[0x296b]                     = 0x20;
     gpu.regs[0xf60]                      = 0x01000000;
     gpu.regs[0xe1f]                      = 3;
@@ -503,7 +577,6 @@ void seed_vram_mapping(Model &gpu)
 
 void seed_dce_plane(Model &gpu, unsigned head, const G2DSurfaceDesc &desc)
 {
-    seed_vram_mapping(gpu);
     const uint32_t plane = kDcePlane + head * kDceStride;
     gpu.regs[plane]                      = 1;
     gpu.regs[plane + 1]                  = 2;
@@ -522,6 +595,7 @@ void test_scanout_binding()
     const G2DSurfaceDesc desc{1920, 1080, 2048 * 4, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
     const VegaVramRange  console{kConsoleOffset, desc.stride_bytes * desc.height};
     const VegaWorkspace  workspace{kAddress - kVramBase, kAddress, kPhysical, 8192 * kMiB, kVegaDesktopBytes};
+    seed_vram_mapping(gpu);
     seed_dce_plane(gpu, 0, desc);
     VegaScanout output{};
     auto        inspect = [&] { return find_vega_scanout(gpu.io(), workspace, console, desc, output).status; };
@@ -598,14 +672,14 @@ void test_scanout_binding()
     std::puts("PASS Vega10 both output routes reject a scanout or cursor entering the live MEC workspace");
 }
 
-std::vector<uint8_t> board_rom(uint32_t reservation_kib)
+std::vector<uint8_t> board_rom(uint32_t reservation_kib, uint16_t device = 0x687f)
 {
     std::vector<uint8_t> rom(512);
     put16(rom, 0, 0xaa55);
     rom[2] = 1;
     put16(rom, 0x18, 0x80);
     put32(rom, 0x80, 0x52494350);
-    put32(rom, 0x84, 0x687f1002);
+    put32(rom, 0x84, uint32_t(device) << 16 | 0x1002);
     put16(rom, 0x48, 0xa0);
     put16(rom, 0xa0, 40);
     rom[0xa2] = 2;
@@ -896,7 +970,7 @@ void compute_probe(const std::string &dir)
 enum class DesktopOutput { CpuGop, Dce, GpuGop };
 
 void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_output, bool limited_bar,
-                   bool pending_at_start)
+                   bool pending_at_start, uint16_t device = 0x687f)
 {
     const auto boot = firmware_bytes(dir, VegaFirmware::Psp);
     const auto mec  = firmware_bytes(dir, VegaFirmware::Mec);
@@ -913,11 +987,13 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     const G2DSurfaceDesc output{width, height, output_pitch, target.format, target.alpha_mode};
     const VegaVramRange console{kConsoleOffset, output_pitch * height};
     Model              gpu(0);
+    const uint32_t vram_mib = device == 0x6861 || device == 0x6863 ? 16384 : 8192;
+    seed_vram_mapping(gpu, vram_mib);
     if (direct)
         seed_dce_plane(gpu, 0, output);
-    else
-        seed_vram_mapping(gpu);
-    const uint64_t aperture = limited_bar ? 128 * kMiB : kAddress - kVramBase + kVegaDesktopBytes;
+    const bool workstation = device != 0x687f;
+    const uint64_t aperture = limited_bar ? 128 * kMiB : workstation ? 256 * kMiB
+                                                                    : kAddress - kVramBase + kVegaDesktopBytes;
     VegaVbios bios{};
     if (direct && limited_bar)
     {
@@ -930,6 +1006,19 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
         memcpy(gpu.rom_shadow.data(), rom.data(), rom.size());
         const auto result = read_vega_vbios(gpu.io(), pci, console, bios);
         assert(result.status == G2D_OK && !strcmp(result.stage, "vbios-vram-shadow"));
+    }
+    if (workstation)
+    {
+        auto pci = desktop_pci(device, 1);
+        assert(direct && pci.bars[0].bytes == aperture);
+        const auto rom = board_rom((vram_mib - 8) << 10, device);
+        assert(!parse_vega_vbios(rom.data(), uint32_t(rom.size()), 0x687f, bios));
+        gpu.rom.resize(rom.size() / 4);
+        memcpy(gpu.rom.data(), rom.data(), rom.size());
+        const auto result = read_vega_vbios(gpu.io(), pci, console, bios);
+        assert(result.status == G2D_OK && !strcmp(result.stage, "vbios-layout"));
+        assert(bios.firmware.offset == uint64_t(vram_mib - 8) * kMiB);
+        assert(bios.driver.offset + bios.driver.bytes == uint64_t(vram_mib) * kMiB);
     }
     VegaWorkspace  workspace{};
     assert(plan_vega_workspace(gpu.io(), aperture, device_output ? console : VegaVramRange{}, bios, workspace,
@@ -1304,8 +1393,27 @@ G2DStatus g2d_platform_start_worker()
 void g2d_platform_notify_worker() {}
 extern "C" uint64_t gpu_now_ns() { return g2d_platform_now(); }
 extern "C" void gpu_sleep_ns(uint64_t ns) { g2d_platform_sleep(ns); }
+extern "C" G2DStatus gpu_pci_device(uint32_t index, GpuPciDevice *pci)
+{
+    assert(probe_fixture && pci);
+    if (index >= probe_fixture->pci.size()) return G2D_INVALID;
+    *pci = probe_fixture->pci[index];
+    return G2D_OK;
+}
+extern "C" uint32_t gpu_pci_read32(const GpuPciDevice *, uint32_t) { abort(); }
+vfs_node_t vfs_open(const char *) { abort(); }
+int vfs_close(vfs_node_t) { abort(); }
+size_t vfs_read(vfs_node_t, void *, size_t, size_t) { abort(); }
+extern "C" int mbedtls_sha256(const unsigned char *, size_t, unsigned char *, int) { abort(); }
+size_t create_kernel_worker(void *entry, void *argument, const char *name)
+{
+    assert(probe_fixture && !probe_fixture->workers && entry && !argument && !strcmp(name, "amd-gfx9"));
+    ++probe_fixture->workers;
+    return 0;
+}
 extern "C" G2DStatus gpu_mmio_map(const GpuPciDevice *pci, uint32_t bar, uint64_t offset, uint64_t bytes, void **mapped)
 {
+    assert(!probe_fixture && Model::active);
     auto &gpu = *Model::active;
     assert(pci && pci->vendor == 0x1002 && pci->device == 0x687f && bar == 0 && !offset);
     assert(bytes == 128 * 1024 && gpu.rom_shadow.size() * sizeof(uint32_t) == bytes);
@@ -1314,8 +1422,24 @@ extern "C" G2DStatus gpu_mmio_map(const GpuPciDevice *pci, uint32_t bar, uint64_
     return G2D_OK;
 }
 void write_serial_fmt(const char *, ...) {}
+void write_serial_string(const char *text)
+{
+    assert(probe_fixture);
+    probe_fixture->reports += text;
+}
 void graphics_diagnostics_printf(const char *format, ...)
 {
+    if (probe_fixture)
+    {
+        char message[512];
+        va_list arguments;
+        va_start(arguments, format);
+        const int bytes = vsnprintf(message, sizeof(message), format, arguments);
+        va_end(arguments);
+        assert(bytes > 0 && size_t(bytes) < sizeof(message));
+        probe_fixture->reports += message;
+        return;
+    }
     assert(!strcmp(format, "gpu amd: first-present mode=%s transfer=mec status=%d "
                            "width=%u height=%u regions=%u samples=%u\n"));
     va_list arguments;
@@ -1333,7 +1457,22 @@ void graphics_diagnostics_printf(const char *format, ...)
 
 int main(int argc, char **argv)
 {
-    assert(argc <= 3);
+    assert(argc <= 4);
+    if (argc == 4)
+    {
+        assert(!strcmp(argv[1], "workstation-dce"));
+        const auto device = strtoul(argv[3], nullptr, 16);
+        assert(device == 0x6861 || device == 0x6863 || device == 0x6868);
+        desktop_probe(argv[2], DesktopOutput::Dce, false, false, false, uint16_t(device));
+        std::printf("PASS Vega10 workstation pci=1002:%04x board ROM, MEC batches, VRAM residency and DCE pixels\n",
+                    unsigned(device));
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "pci-admission"))
+    {
+        test_pci_admission();
+        return 0;
+    }
     test_memory();
     test_scanout_binding();
     pause_and_wrap();

@@ -24,9 +24,16 @@ class Vega10Tests(unittest.TestCase):
         (work / "mm/alloc").mkdir(parents=True)
         (work / "mm/alloc/alloc.h").write_text("#pragma once\n#include <cstdlib>\n")
         (work / "krlibc.h").write_text("#pragma once\n#include <cstring>\n")
-        (work / "proto.hpp").write_text("#pragma once\nvoid write_serial_fmt(const char *, ...);\n")
+        (work / "proto.hpp").write_text("#pragma once\nvoid write_serial_fmt(const char *, ...);\n"
+                                        "void write_serial_string(const char *);\n")
+        (work / "fs/vfs").mkdir(parents=True)
+        (work / "fs/vfs/vfs.h").write_text(
+            "#pragma once\n#include <cstddef>\nenum { file_none = 1 };\nstruct vfs_node { int type; size_t size; };\n"
+            "using vfs_node_t = vfs_node *;\nvfs_node_t vfs_open(const char *);\n"
+            "int vfs_close(vfs_node_t);\nsize_t vfs_read(vfs_node_t, void *, size_t, size_t);\n"
+        )
         sources = ("vega_io", "vega10_memory", "vega10_psp", "vega10_sdma", "vega10_firmware",
-                   "vega10_copy_test", "vega10_mec", "vega10_compute_test", "vega10_backend")
+                   "vega10_copy_test", "vega10_mec", "vega10_compute_test", "vega10_backend", "probe")
         core = [ROOT / "kernel/graphics2d" / name for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")]
         core.append(ROOT / "tests/graphics_perf_disabled.cpp")
         subprocess.run([
@@ -47,6 +54,15 @@ class Vega10Tests(unittest.TestCase):
 
     def test_vram_exclusions_fences_and_ring_wrap(self):
         self.run_harness()
+
+    def test_product_admits_vega10_workstation_pci_ids(self):
+        self.run_harness("pci-admission")
+
+    def test_workstation_board_rom_and_direct_dce_pixels(self):
+        firmware = self.check_firmware("sos", "mec", "rlc")
+        for device in ("6861", "6863", "6868"):
+            with self.subTest(device=device):
+                self.run_harness("workstation-dce", firmware, device)
 
     def check_firmware(self, *names):
         firmware = os.environ.get("XJ380_VEGA10_FIRMWARE_DIR")
