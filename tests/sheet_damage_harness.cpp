@@ -1515,11 +1515,12 @@ static void test_gpu_retained_partial_damage()
 static void test_full_gpu_repaint_while_present_is_busy()
 {
     constexpr uint32_t width = 192, height = 112;
+    const G2DRect layer{11, 7, 160, 93};
     const SHEET_BUFFER original{19, 41, 73, 255}, updated{121, 27, 193, 255};
     framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
-    std::vector<SHEET_BUFFER> source(width * height, original), composition(width * height);
+    std::vector<SHEET_BUFFER> source(layer.width * layer.height, original), composition(width * height);
     FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
-    SHEET sheet{nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr, 0};
+    SHEET sheet{nullptr, source.data(), layer.width, layer.height, FixedSheetType, layer.x, layer.y, nullptr, 0};
     SHEET_INFO manager{&sheet, composition.data(), width, height, {}, &config, 0};
     GraphicsDelayedDevice device;
     device.install();
@@ -1532,6 +1533,8 @@ static void test_full_gpu_repaint_while_present_is_busy()
     queue_worker = false;
     direct_gpu_present_calls = 0;
     presented.clear();
+    record_surface_descriptions = true;
+    surface_descriptions.clear();
     auto step = [&] {
         queue_worker = true;
         g2d_service();
@@ -1544,8 +1547,15 @@ static void test_full_gpu_repaint_while_present_is_busy()
     };
     auto check = [&](const SHEET_BUFFER &color) {
         assert(inspected_gpu_frame.size() == size_t(width) * height * sizeof(color));
-        for (size_t x = 0; x < inspected_gpu_frame.size(); x += sizeof(color))
-            assert(std::memcmp(inspected_gpu_frame.data() + x, &color, sizeof(color)) == 0);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const bool inside = x >= uint32_t(layer.x) && x < layer.x + layer.width &&
+                                    y >= uint32_t(layer.y) && y < layer.y + layer.height;
+                const SHEET_BUFFER expected = inside ? color : SHEET_BUFFER{};
+                const size_t offset = (size_t(y) * width + x) * sizeof(expected);
+                assert(std::memcmp(inspected_gpu_frame.data() + offset, &expected, sizeof(expected)) == 0);
+            }
     };
 
     repaint();
@@ -1570,6 +1580,20 @@ static void test_full_gpu_repaint_while_present_is_busy()
     assert(direct_gpu_scene != previous && g_sheet_presented_gpu == direct_gpu_scene);
     assert(device.batches == batches + 1 && !device.downloads && presented.empty());
     check(updated);
+    assert(device.executed == 4); // One full clear and one layer per repaint.
+    record_surface_descriptions = false;
+    const auto host_canvases = std::count_if(surface_descriptions.begin(), surface_descriptions.end(),
+        [&](const G2DSurfaceDesc &desc) { return desc.width == width && desc.height == height; });
+    surface_descriptions.clear();
+    if (host_canvases)
+        std::fprintf(stderr, "full desktop repaint allocated %td CPU canvases\n", host_canvases);
+    assert(!host_canvases);
+    std::vector<SHEET_BUFFER> snapshot(width * height);
+    pump_on_sleep = true;
+    assert(copy_screen_snapshot(&manager, snapshot.data(), snapshot.size()));
+    pump_on_sleep = false;
+    assert(device.downloads == 1 &&
+           std::memcmp(snapshot.data(), inspected_gpu_frame.data(), inspected_gpu_frame.size()) == 0);
     sheet_set_presented_gpu(nullptr);
     graphics_gpu_invalidate_composed_scene();
     full_composition_policy = direct_gpu_policy = inspect_direct_frame = graphics_worker = false;
@@ -1577,7 +1601,7 @@ static void test_full_gpu_repaint_while_present_is_busy()
     queue_worker = true;
     assert(g_managed_compositor.close() == G2D_OK);
     device.remove();
-    std::puts("PASS full desktop repaint renders on a separate GPU surface while older output is busy");
+    std::puts("PASS full desktop repaint: independent GPU canvas, zero CPU canvases, exact scanout and screenshot");
 }
 
 static void test_pending_gpu_frame_retains_capture_and_publication()

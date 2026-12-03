@@ -6,6 +6,8 @@
 #include <graphics/command_order.h>
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
+extern "C" G2DStatus g2d_surface_create_device_target(const G2DSurfaceDesc *, G2DSurface **)
+    __attribute__((weak));
 
 namespace gpu {
 namespace {
@@ -143,10 +145,11 @@ G2DStatus ManagedCompositor::close()
 
 G2DStatus ManagedCompositor::begin(uint32_t width, uint32_t height, bool native_copy_groups)
 {
-    return begin_format(width, height, G2D_RGBA8888, native_copy_groups);
+    return begin_format(width, height, G2D_RGBA8888, native_copy_groups, false);
 }
 
-G2DStatus ManagedCompositor::begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups)
+G2DStatus ManagedCompositor::begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups,
+                                         bool device_target)
 {
     // A second begin must not discard the continuation of an accepted frame.
     if (active_ && asynchronous_) return G2D_BUSY;
@@ -156,11 +159,12 @@ G2DStatus ManagedCompositor::begin_format(uint32_t width, uint32_t height, uint3
     if (!width || !height || width > 8192 || height > 8192 || uint64_t(width) * height > 8U * 1024 * 1024)
         return G2D_UNSUPPORTED;
     if (format != G2D_RGBA8888 && format != G2D_BGRA8888) return G2D_UNSUPPORTED;
-    if (!output_ || width_ != width || height_ != height || format_ != format)
+    if (device_target || !output_ || width_ != width || height_ != height || format_ != format)
     {
         G2DSurfaceDesc desc{width, height, uint64_t(width) * 4, format, G2D_ALPHA_STRAIGHT};
         G2DSurface    *replacement = nullptr;
-        status                     = g2d_surface_create(&desc, &replacement);
+        status = device_target ? g2d_surface_create_device_target(&desc, &replacement)
+                               : g2d_surface_create(&desc, &replacement);
         if (status != G2D_OK) return status;
         g2d_surface_release(output_);
         output_ = replacement;
@@ -180,12 +184,16 @@ G2DStatus ManagedCompositor::begin_async(uint32_t width, uint32_t height, bool n
     return status;
 }
 
-G2DStatus ManagedCompositor::begin_gpu_async(uint32_t width, uint32_t height, uint32_t format)
+G2DStatus ManagedCompositor::begin_gpu_async(uint32_t width, uint32_t height, uint32_t format,
+                                            const G2DColor *initial_color)
 {
     if (!g2d_driver_capabilities()) return G2D_UNSUPPORTED;
-    const G2DStatus status = begin_format(width, height, format, false);
-    if (status == G2D_OK) asynchronous_ = device_only_ = true;
-    return status;
+    const bool device_target = initial_color && g2d_surface_create_device_target;
+    const G2DStatus status = begin_format(width, height, format, false, device_target);
+    if (status != G2D_OK) return status;
+    asynchronous_ = device_only_ = true;
+    // The first device write initializes the whole canvas before any layer blends into it.
+    return initial_color ? fill({0, 0, width, height}, *initial_color) : G2D_OK;
 }
 
 G2DStatus ManagedCompositor::begin_gpu_target_async(uint32_t width, uint32_t height, uint32_t format,

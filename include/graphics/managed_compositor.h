@@ -27,7 +27,9 @@ class ManagedCompositor {
     // Uses fresh output after each successful handoff; a later frame cannot
     // mutate the consumer's retained output. Call finish_gpu, not finish.
     // Match the display's byte order while keeping the entire frame on GPU.
-    G2DStatus begin_gpu_async(uint32_t width, uint32_t height, uint32_t format = G2D_RGBA8888);
+    // An initial color records a full clear and permits a canvas without CPU storage.
+    G2DStatus begin_gpu_async(uint32_t width, uint32_t height, uint32_t format = G2D_RGBA8888,
+                             const G2DColor *initial_color = nullptr);
     // Recompose only damaged pixels into an already retained GPU-authoritative
     // scene. The caller must serialize against presentation and retain its own
     // scene reference until this frame is presented or explicitly invalidated.
@@ -91,7 +93,8 @@ class ManagedCompositor {
     bool                      peek_mask_recorded_{};
     G2DStatus                 device_error_{G2D_OK};
     ManagedCompositorStats    stats_{};
-    G2DStatus                 begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups);
+    G2DStatus                 begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups,
+                                         bool device_target);
     G2DStatus                 flush();
     G2DStatus                 retire_completion(bool wait);
     G2DStatus                 source(const G2DSurfaceView &view, Source **result);

@@ -1598,6 +1598,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     const uint64_t record_started = nanoTime();
     auto       advance         = [&]() -> G2DStatus {
         G2DStatus status;
+        constexpr G2DColor background{};
         const bool cpu_peek = foxland_enabled && !g_sheet_compose.device_peek;
         if (g_sheet_compose.phase == SheetComposePhase::Begin)
         {
@@ -1621,7 +1622,8 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                 status = g_managed_compositor.begin_async(sht->scrx, sht->scry, copy_groups);
             else if (!g_sheet_compose.retained_gpu)
                 status = g_managed_compositor.begin_gpu_async(sht->scrx, sht->scry,
-                                                               graphics_gpu_composed_format());
+                                                               graphics_gpu_composed_format(),
+                                                               g_sheet_compose.full_gpu ? &background : nullptr);
             else
             {
                 G2DSurface *target = graphics_gpu_retain_composed_scene();
@@ -1639,8 +1641,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         }
         if (g_sheet_compose.phase == SheetComposePhase::Fill)
         {
-            status = g_sheet_compose.managed ? g_managed_compositor.fill(damage, {0, 0, 0, 0})
-                                                           : g2d_fill_rect(&composed, &damage, {0, 0, 0, 0});
+            status = G2D_OK;
+            if (!g_sheet_compose.managed)
+                status = g2d_fill_rect(&composed, &damage, background);
+            else if (!g_sheet_compose.full_gpu)
+                status = g_managed_compositor.fill(damage, background);
             if (status != G2D_OK) return status;
             if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);
             g_sheet_compose.need_peek = false;

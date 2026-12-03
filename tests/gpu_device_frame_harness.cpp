@@ -707,11 +707,16 @@ void compositor_gpu_handoff()
         pump(fence);
         g2d_fence_release(fence);
         assert(!source->cpu_valid);
-        assert((turn ? compositor.begin_gpu_async(width, height, format)
-                     : compositor.begin_gpu_async(width, height)) == G2D_OK);
+        const G2DColor background{0, 0, 0, 255};
+        const bool device_target = turn >= 2;
+        // The cold canvas can allocate its descriptor even when a second heap allocation would fail.
+        if (device_target) fail_after = 1;
+        const auto began = compositor.begin_gpu_async(width, height, format, device_target ? &background : nullptr);
+        fail_after = -1;
+        assert(began == G2D_OK);
         assert(compositor.begin_gpu_async(width, height) == G2D_BUSY);
         const G2DRect area{0, 0, width, height};
-        assert(compositor.fill(area, {0, 0, 0, 255}) == G2D_OK);
+        if (!device_target) assert(compositor.fill(area, background) == G2D_OK);
         assert(compositor.composite_surface(-int32_t(width), 0, source, area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
         assert(compositor.composite_surface(0, 0, source, area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
         g2d_surface_release(source); // The compositor/queue must retain the input.
@@ -739,6 +744,7 @@ void compositor_gpu_handoff()
             }
         } while (status == G2D_PENDING);
         assert(status == G2D_OK && output && !output->cpu_valid);
+        assert((output->view.pixels == nullptr) == device_target);
         G2DSurfaceDesc desc{};
         assert(g2d_surface_describe(output, &desc) == G2D_OK && desc.format == format);
         retained.push_back(output);
