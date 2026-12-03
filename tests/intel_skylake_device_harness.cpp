@@ -141,9 +141,9 @@ struct Device
     }
 
     uint64_t firmware_display(uint32_t width = 23, uint32_t height = 17, uint32_t pitch = 128,
-                              uint32_t format = G2D_RGBA8888)
+                              uint32_t format = G2D_RGBA8888, uint32_t page_offset = 0)
     {
-        firmware.assign(uint64_t(pitch) * height, 0xa7);
+        firmware.assign(page_offset + uint64_t(pitch) * height, 0xa7);
         registers[0x70180] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
         registers[0x70188] = pitch / 64;
         registers[0x70190] = (height - 1) << 16 | (width - 1);
@@ -156,7 +156,7 @@ struct Device
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
             table[8U * 1024 * 1024 / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
         original = table;
-        return descriptor().bars[2].address + 8U * 1024 * 1024;
+        return descriptor().bars[2].address + 8U * 1024 * 1024 + page_offset;
     }
 
     static uint32_t read(void *context, uint32_t offset)
@@ -2346,28 +2346,43 @@ void poll_clock_budget(bool backwards)
     std::printf("POLL_CLOCK backwards=%u bounded=1 no_sleep=1 PASS\n", unsigned(backwards));
 }
 
-enum class Gen95Gop { Psr2, Foreign, Blitter, Tiled };
+enum class Gen95Gop { Psr2, Foreign, Blitter, Tiled, PageOffset, DisjointFence };
 
 void gen95_firmware_composition(const Gen95Board &board, Gen95Gop mode, void (*live_draws)(const char *))
 {
     Device d;
     const bool external = mode == Gen95Gop::Foreign;
-    const bool device_copy = mode == Gen95Gop::Blitter;
+    const bool device_copy = mode == Gen95Gop::Blitter || mode == Gen95Gop::PageOffset ||
+                             mode == Gen95Gop::DisjointFence;
+    const uint32_t page_offset = mode == Gen95Gop::PageOffset ? 4096 - 64 : 0;
     d.registers[0x229c] = 0;
     constexpr uint32_t width = 83, height = 37, pitch = 384;
     const uint32_t format = external ? G2D_BGRA8888 : G2D_RGBA8888;
     const G2DSurfaceDesc layout{width, height, width * 4, format, G2D_ALPHA_STRAIGHT};
     const G2DSurfaceDesc output_layout{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
-    const uint64_t intel_aperture = d.firmware_display(width, height, pitch, format);
+    const uint64_t intel_aperture = d.firmware_display(width, height, pitch, format, page_offset);
     if (mode == Gen95Gop::Psr2) d.registers[0x6f900] = 1U << 31;
-    if (mode == Gen95Gop::Tiled) d.registers[0x100000] = (8U << 20) | 1U;
+    constexpr uint32_t gop_page = 8U << 20;
+    if (mode == Gen95Gop::Tiled)
+    {
+        // The inclusive end page covers the last rows of the GOP surface.
+        d.registers[0x100000] = (gop_page - 4096) | 1U;
+        d.registers[0x100004] = gop_page + 3 * 4096;
+    }
+    if (mode == Gen95Gop::DisjointFence)
+    {
+        // A valid fence ending just below GOP does not detile GOP accesses.
+        d.registers[0x100000] = (gop_page - 8192) | 1U;
+        d.registers[0x100004] = gop_page - 4096;
+    }
     // A second firmware plane prevents taking over the primary but leaves
     // its linear framebuffer usable through the original GOP mapping.
-    if (mode == Gen95Gop::Blitter || mode == Gen95Gop::Tiled) d.registers[0x70280] = 1U << 31;
+    if (device_copy || mode == Gen95Gop::Tiled) d.registers[0x70280] = 1U << 31;
     std::vector<uint8_t> discrete(pitch * height, 0x4d);
     auto &visible = external ? discrete : d.firmware;
     const uint64_t aperture = external ? 0x500000000ULL : intel_aperture;
-    const G2DSurfaceView gop{output_layout, visible.data(), visible.size(), G2D_ACCESS_WRITE};
+    const G2DSurfaceView gop{output_layout, visible.data() + page_offset, visible.size() - page_offset,
+                             G2D_ACCESS_WRITE};
 
     gpu::SkylakeBackend backend;
     const auto pci = d.set_gen95(board);
@@ -2431,7 +2446,7 @@ void gen95_firmware_composition(const Gen95Board &board, Gen95Gop mode, void (*l
     };
     const auto copy_expected = [&](const G2DRect &rect) {
         for (uint32_t y = uint32_t(rect.y); y < uint32_t(rect.y) + rect.height; ++y)
-            std::memcpy(expected_gop.data() + uint64_t(y) * pitch + uint32_t(rect.x) * 4,
+            std::memcpy(expected_gop.data() + page_offset + uint64_t(y) * pitch + uint32_t(rect.x) * 4,
                         expected.data() + (uint64_t(y) * width + uint32_t(rect.x)) * 4, rect.width * 4);
     };
 
@@ -2448,7 +2463,7 @@ void gen95_firmware_composition(const Gen95Board &board, Gen95Gop mode, void (*l
 
     // This byte lies between the two damaged rectangles. A full-screen copy
     // or a damage bounding box would erase it, even if the scene matched.
-    constexpr size_t untouched = 18 * pitch + 35 * 4;
+    const size_t untouched = page_offset + 18 * pitch + 35 * 4;
     visible[untouched] ^= 1;
     expected_gop[untouched] = visible[untouched];
     const G2DCommand damage[]{
@@ -2471,14 +2486,24 @@ void gen95_firmware_composition(const Gen95Board &board, Gen95Gop mode, void (*l
     read_app_context = true;
     const char *name = device_copy ? "gen95-gop-bcs" : external ? "gen95-external-gop" :
                      mode == Gen95Gop::Psr2 ? "gen95-psr2" : "gen95-tiled-gop";
+    if (mode == Gen95Gop::PageOffset) name = "gen95-gop-page-offset";
+    if (mode == Gen95Gop::DisjointFence) name = "gen95-gop-disjoint-fence";
     verify_gpu_region_read(scene, reference, far_tile, name);
     if (live_draws) live_draws(name);
     read_app_context = false;
 
     if (device_copy)
     {
-        const uint32_t entry = uint32_t((intel_aperture - pci.bars[2].address) / 4096);
-        d.original[entry] = d.table[entry] ^= 1ULL << 32;
+        if (mode == Gen95Gop::DisjointFence)
+            d.registers[0x100004] += 4096;
+        else
+        {
+            // A page-interior origin puts the last active pixel in a new page
+            // even though bytes relative to that origin fall into four pages.
+            const uint32_t offset = page_offset ? (height - 1) * pitch + width * 4 - 1 : 0;
+            const uint32_t entry = uint32_t((intel_aperture - pci.bars[2].address + offset) / 4096);
+            d.original[entry] = d.table[entry] ^= 1ULL << 32;
+        }
         const auto fences = d.fences;
         d.refuse_wake_release = true;
         assert(g2d_present_surface(scene) == G2D_DEVICE_LOST && d.fences == fences);
@@ -2584,6 +2609,8 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
     gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
     gen95_firmware_composition(boards[1], Gen95Gop::Blitter, nullptr);
     gen95_firmware_composition(boards[2], Gen95Gop::Tiled, nullptr);
+    gen95_firmware_composition(boards[1], Gen95Gop::PageOffset, nullptr);
+    gen95_firmware_composition(boards[2], Gen95Gop::DisjointFence, nullptr);
     gen95_corrupt_first_output(boards[2], false);
     gen95_corrupt_first_output(boards[1], true);
 

@@ -550,9 +550,10 @@ G2DStatus SkylakeGpu::stop()
     {
         // A failed forcewake release can retry after GGTT teardown. Retain
         // the last firmware check until the entire stop has completed.
-        firmware_restored = firmware_table_ ? firmware_aperture_current() &&
-                                               firmware_pages_match(0, firmware_copy_.bytes - 1)
-                                             : firmware_output_preserved_;
+        firmware_restored =
+            firmware_table_ ? firmware_aperture_current(firmware_copy_.address, firmware_copy_.bytes) &&
+                                  firmware_pages_match(0, firmware_copy_.bytes - 1)
+                            : firmware_output_preserved_;
     }
     firmware_output_preserved_ = display_frame_saved && firmware_restored;
     result   = arena_.close_after_stop();
@@ -608,24 +609,34 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     return result;
 }
 
-bool SkylakeGpu::firmware_aperture_current() const
+bool SkylakeGpu::firmware_aperture_current(uint64_t address, uint64_t bytes) const
 {
     const uint32_t low = gpu_pci_read32(&pci_, 0x18), command = gpu_pci_read32(&pci_, 4);
     if (low == ~0U || command == ~0U || (command & 6) != 6) return false;
     const uint32_t type = low & 7;
     if (type != 0 && type != 4) return false;
     const uint64_t high = type == 4 ? gpu_pci_read32(&pci_, 0x1c) : 0;
-    return (high << 32 | (low & ~15U)) == pci_.bars[2].address;
+    if ((high << 32 | (low & ~15U)) != pci_.bars[2].address) return false;
+    // CPU aperture accesses through a tiling fence can see a different pixel
+    // order from a linear BLT. The end field identifies the last fenced page.
+    constexpr uint32_t kFirstFence = 0x100000, kFenceCount = 32;
+    for (uint32_t i = 0; i < kFenceCount; ++i)
+    {
+        const uint32_t reg = kFirstFence + i * 8;
+        const uint32_t fence_low = read(reg);
+        if (fence_low == ~0U) return false;
+        if (!(fence_low & 1U)) continue;
+        const uint32_t fence_high = read(reg + 4);
+        if (fence_high == ~0U || read(reg) != fence_low) return false;
+        const uint64_t start = fence_low & ~4095U;
+        const uint64_t end = (fence_high & ~4095U) + 4096ULL;
+        if (start >= end || (start < address + bytes && address < end)) return false;
+    }
+    return true;
 }
 
 bool SkylakeGpu::firmware_copy_linear() const
 {
-    // Kaby Lake PRM Vol. 5: CPU aperture accesses honor tiling fences,
-    // whereas linear BLTs don't. Keep CPU output when firmware uses a fence.
-    constexpr uint32_t kFirstFence = 0x100000, kFenceCount = 32;
-    for (uint32_t i = 0; i < kFenceCount; ++i)
-        if (read(kFirstFence + i * 8) & 1U) return false;
-
     // Keep firmware self-refresh/compression policy and gate the reads on
     // the same display power conditions used for private scanout admission.
     const uint32_t power = read(0x45400);
@@ -653,13 +664,16 @@ G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64
     const uint64_t address = aperture_physical - bar.address;
     const uint64_t bytes = desc.stride_bytes * desc.height;
     const uint64_t ggtt_bytes = uint64_t(firmware_table_bytes_ / 8) * 4096;
-    if ((address & 4095) || address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
+    // Linear BCS uses the first pixel's address with cache-line alignment.
+    // The matching firmware PTEs can start earlier, at the enclosing page.
+    if ((address & 63) || address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
         bytes > ggtt_bytes - address || (address < uint64_t(kArenaFirst + kArenaPages) * 4096 &&
                                          uint64_t(kArenaFirst) * 4096 < address + bytes) ||
-        !firmware_aperture_current() || !firmware_copy_linear())
+        !firmware_aperture_current(address, bytes) || !firmware_copy_linear())
         return G2D_UNSUPPORTED;
 
-    const uint32_t first = uint32_t(address / 4096), pages = uint32_t((bytes + 4095) / 4096);
+    const uint32_t first = uint32_t(address / 4096);
+    const uint32_t pages = uint32_t(((address & 4095) + bytes + 4095) / 4096);
     auto *entries = static_cast<uint64_t *>(malloc(uint64_t(pages) * sizeof(uint64_t)));
     if (!entries) return G2D_NO_MEMORY;
     // Snapshot the firmware PTEs without allocating or remapping GGTT pages.
@@ -690,8 +704,10 @@ void SkylakeGpu::clear_firmware_copy()
 
 bool SkylakeGpu::firmware_pages_match(uint64_t first_byte, uint64_t last_byte) const
 {
+    const uint64_t page_offset = firmware_copy_.address & 4095;
     const uint32_t first_entry = uint32_t(firmware_copy_.address / 4096);
-    for (uint32_t i = uint32_t(first_byte / 4096); i <= last_byte / 4096; ++i)
+    const uint32_t last_page = uint32_t((page_offset + last_byte) / 4096);
+    for (uint32_t i = uint32_t((page_offset + first_byte) / 4096); i <= last_page; ++i)
         if (firmware_table_[first_entry + i] != firmware_copy_entries_[i]) return false;
     return true;
 }
@@ -733,7 +749,8 @@ G2DStatus SkylakeGpu::present_firmware_copy(IntelSurface *surface, const void *f
         copied_bytes += g2d_damage_pixels(rect) * 4;
     }
     const auto binding_current = [&] {
-        if (!firmware_aperture_current() || !firmware_copy_linear()) return false;
+        if (!firmware_aperture_current(firmware_copy_.address, firmware_copy_.bytes) || !firmware_copy_linear())
+            return false;
         for (uint32_t i = 0; i < count; ++i)
         {
             const auto &rect = regions[i];

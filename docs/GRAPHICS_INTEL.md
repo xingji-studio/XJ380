@@ -117,6 +117,14 @@ VFE 线程上限与上下文的 RPCS，通过自检后才注册混色和合成�
 活动扫描面是否匹配，以及 PSR2 控制与状态。独显承载固件显示或面板仍在自刷新时，
 保留固件显示。RCS 自检通过时，显示回调在 GPU 完成合成后直接从常驻表面复制损伤区
 到 GOP 帧缓冲区。合成表面可以继续供下一帧使用，输出阶段只复制变化区域的可见像素。
+
+位于同一核显 BAR2 内的线性 GOP，可以用 BCS 复制。线性复制允许首像素落在 GGTT
+页内的 64 字节边界上，快照覆盖首像素到缓冲区末尾涉及的所有页。提交前和完成后均核对
+损伤经过的页表项。平铺寄存器的起止页与 GOP 区间相交时选择 CPU 复制，区间外的平铺
+映射可与 BCS 复制并存。
+[Intel Kaby Lake Blitter PRM](https://cdrdv2-public.intel.com/723968/intel-gfx-prm-osrc-kbl-vol11-blitter.pdf) ·
+[i915 平铺区间寄存器（MIT）](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_ggtt_fencing.c)
+
 启用后记录 `gpu intel gen9.5: display-register mode=gop status=0`。停机等待引擎退休和
 显示恢复后释放映射，并恢复本驱动设置的 GT 修正位。DMA 尚未退休时保留其映射。
 
@@ -129,8 +137,10 @@ PCI、GGTT、提交、状态构造和显示代码。
 - [i915 PSR2 寄存器](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/display/intel_psr_regs.h)
 
 宿主模型覆盖 GT1 至 GT4 的线程配置、批量像素、常驻表面、主平面输出和停机恢复。
-GOP 输出分别验证保留 PSR2 与由其他显卡出图的情况，两块独立的损伤区更新时保留中间像素
-和行尾填充。命令执行与显示时序仍需 Gen9.5 实体机验证。
+GOP 输出覆盖 PSR2、其他显卡出图、线性页内起点、平铺区间相交及分离。两个独立损伤区更新时
+保留中间像素、行尾填充和页内起点前的数据。尾部页表项变化或平铺区间扩入 GOP 时停止设备
+复制。停机也核对这些条件，确认原映射仍可供软件出屏。命令执行与显示时序仍需 Gen9.5
+实体机验证。
 
 ### Gen9.5 的运行时恢复
 
