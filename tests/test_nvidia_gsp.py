@@ -190,6 +190,12 @@ class NvidiaBlackwellTests(unittest.TestCase):
     def test_full_surface_transfers_reuse_staging_on_direct_and_hybrid_scanout(self):
         self.run_harness(self.copy_binary, "surface-transfer")
 
+    def test_resident_compaction_preserves_live_pixels_and_scanout(self):
+        self.run_harness(self.copy_binary, "resident-compaction")
+
+    def test_resident_compaction_pins_dma_until_late_completion(self):
+        self.run_harness(self.copy_binary, "resident-compaction-late")
+
     def test_product_window_paint_reaches_resident_composition_and_scanout(self):
         self.run_harness(self.copy_binary, "product-paint")
 

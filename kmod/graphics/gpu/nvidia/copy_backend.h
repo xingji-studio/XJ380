@@ -57,6 +57,7 @@ private:
                                      const G2DRect *regions, uint32_t count);
 
     Surface *lookup(void *object);
+    G2DStatus compact_surfaces();
     CopyProbeResult open_channels(BootResult *graphics, const Scanout &output);
     G2DStatus encode(CopyBatch &batch, const G2DDriverOperation &op);
     G2DStatus encode_pixel(const G2DDriverOperation &op, PixelDispatch &job);

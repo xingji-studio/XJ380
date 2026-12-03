@@ -9,9 +9,11 @@ namespace gpu::nvidia {
 namespace {
 constexpr uint32_t kMaxDimension = 8192;
 constexpr uint64_t kResidentBytes = G2D_DEVICE_CACHE_BYTES + G2D_DEVICE_CACHE_SURFACES * kPageBytes;
+constexpr uint64_t kRelocationScratchBytes = 1ULL << 20;
+constexpr uint64_t kSurfaceArenaBytes = kResidentBytes + kRelocationScratchBytes;
 constexpr uint64_t kConsoleProbeIntervalNs = 250000000;
 constexpr uint64_t kStartupReleaseRetryNs = 10000000;
-static_assert(kResidentBytes <= kCopyMaxVideoBytes);
+static_assert(kSurfaceArenaBytes <= kCopyMaxVideoBytes && kRelocationScratchBytes % kPageBytes == 0);
 
 template <class Channel>
 BootResult close_after_probe(Channel &channel)
@@ -98,7 +100,7 @@ CopyProbeResult NvidiaCopyBackend::open_channels(BootResult *graphics, const Sca
     auto &session = *session_;
     retired_ = false;
     GrContextLayout layout{};
-    if (graphics) *graphics = query_gr_context(io, session, kResidentBytes, layout);
+    if (graphics) *graphics = query_gr_context(io, session, kSurfaceArenaBytes, layout);
     bool try_gr = graphics && graphics->status == G2D_OK;
     const auto &display = output.framebuffer.desc;
     const uint64_t pixels = uint64_t(display.width) * display.height;
@@ -107,7 +109,7 @@ CopyProbeResult NvidiaCopyBackend::open_channels(BootResult *graphics, const Sca
     for (;;)
     {
         CopyProbeResult probe{};
-        probe.result = channel_.open(io, session, try_gr ? layout.arena_bytes : kResidentBytes,
+        probe.result = channel_.open(io, session, try_gr ? layout.arena_bytes : kSurfaceArenaBytes,
                                      try_gr ? kGrArenaAlignment : kPageBytes, output.console.pages, transfer_bytes);
         if (probe.result.status != G2D_OK)
         {
@@ -440,17 +442,81 @@ G2DStatus NvidiaCopyBackend::create(void *context, const G2DSurfaceDesc *desc, v
     // view's own pitch. The offset-ordered list reuses freed contiguous gaps.
     const uint64_t span = uint64_t(desc->width) * desc->height * 4;
     const uint64_t bytes = (span + kPageBytes - 1) & ~(uint64_t(kPageBytes) - 1);
-    uint64_t offset = 0;
+    uint64_t offset = 0, occupied = 0;
     Surface **link = &self.live_;
     while (*link && bytes > (*link)->offset - offset)
     {
         offset = (*link)->offset + (*link)->bytes;
+        occupied += (*link)->bytes;
         link = &(*link)->next;
     }
-    if (bytes > kResidentBytes - offset) return G2D_NO_MEMORY;
+    if (bytes > kResidentBytes - offset)
+    {
+        if (bytes > kResidentBytes - occupied) return G2D_NO_MEMORY;
+        const G2DStatus status = self.compact_surfaces();
+        if (status != G2D_OK) return status;
+        offset = occupied;
+    }
     *slot = {*desc, offset, bytes, *link};
     *link = slot;
     *object = slot;
+    return G2D_OK;
+}
+
+G2DStatus NvidiaCopyBackend::compact_surfaces()
+{
+    // The G2D executor serializes residency changes with GR, CE and scanout.
+    if (ticket_.sequence || channel_.pending()) return G2D_BUSY;
+    auto commands = channel_.begin_batch();
+    const auto copy = [&](uint64_t source, uint64_t target, uint64_t bytes) {
+        return commands.blit({kCopyVideoVa + source, bytes, kPageBytes}, {kCopyVideoVa + target, bytes, kPageBytes},
+                             kPageBytes / sizeof(uint32_t), uint32_t(bytes / kPageBytes));
+    };
+
+    uint64_t target = 0;
+    for (const auto *surface = live_; surface; surface = surface->next)
+    {
+        const uint64_t shift = surface->offset - target;
+        if (shift)
+        {
+            // Move toward lower addresses, reading each group before a
+            // later copy can overwrite it. A narrow gap uses private VRAM
+            // scratch to keep the number of ordered CE launches bounded.
+            const uint64_t limit = shift < kRelocationScratchBytes ? kRelocationScratchBytes : shift;
+            for (uint64_t at = 0; at < surface->bytes;)
+            {
+                const uint64_t remaining = surface->bytes - at;
+                const uint64_t count = remaining < limit ? remaining : limit;
+                G2DStatus status;
+                if (count > shift)
+                {
+                    status = copy(surface->offset + at, kResidentBytes, count);
+                    if (status == G2D_OK) status = copy(kResidentBytes, target + at, count);
+                }
+                else
+                    status = copy(surface->offset + at, target + at, count);
+                if (status != G2D_OK) return status;
+                at += count;
+            }
+        }
+        target += surface->bytes;
+    }
+    const auto result = channel_.submit_and_wait(commands);
+    graphics_diagnostics_printf("gpu nvidia: resident-compaction resident_bytes=%llu status=%d\n",
+                                (unsigned long long)target, int(result.status));
+    if (result.status != G2D_OK)
+    {
+        // Old offsets may address a partially moved image. G2D must retire
+        // the channel before using any of this storage again.
+        return result.status == G2D_TIMED_OUT ? result.status : G2D_DEVICE_LOST;
+    }
+
+    target = 0;
+    for (auto *surface = live_; surface; surface = surface->next)
+    {
+        surface->offset = target;
+        target += surface->bytes;
+    }
     return G2D_OK;
 }
 

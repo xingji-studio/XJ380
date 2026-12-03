@@ -564,7 +564,7 @@ struct Model
             if (shared)
                 assert(video_bytes > (130ULL << 20) && video_bytes < (140ULL << 20));
             else
-                assert(video_bytes == ((scenario == Case::Desktop || gr_case()) ? (129ULL << 20) + 0x8000 : 0x10000));
+                assert(video_bytes == ((scenario == Case::Desktop || gr_case()) ? (130ULL << 20) + 0x8000 : 0x10000));
             write<uint64_t>(request, 32 + 80, scenario == Case::BadVideoRange ? (8ULL << 30) : video_base);
             break;
         }
@@ -2697,6 +2697,156 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     g2d_surface_release(target);
 }
 
+void resident_compaction(GspArchitecture architecture, bool native, bool late = false)
+{
+    Model model(Case::GrDesktop, architecture);
+    active = &model;
+    constexpr uint32_t width = 53, height = 29, pitch = width * 4 + 16;
+    constexpr uint32_t surface_width = 4096, surface_pitch = surface_width * 4;
+    constexpr uint32_t mib = 1U << 20;
+    const bool narrow_gap = architecture == GspArchitecture::Blackwell || architecture == GspArchitecture::Turing;
+    const uint32_t rows[]{1024, narrow_gap ? 32U : 1536U, 3072, narrow_gap ? 2528U : 1024U, 1024};
+    const uint32_t format = native ? G2D_BGRA8888 : G2D_RGBA8888;
+    const G2DSurfaceDesc display{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
+    model.console.assign((pitch * height + kPageBytes - 1) & ~(kPageBytes - 1), 0x31);
+    model.console.front() = 0x82; // Give the native alias probe an identifiable pixel.
+    const Bytes initial = model.console;
+    model.console_base = 0x39000;
+    GspSession session{};
+    model.initialize(session);
+    const BootRegisters io{&model, Model::read_register, Model::write_register, Model::bar_bytes};
+    ConsoleScanout alias{};
+    if (native)
+    {
+        alias.pages = {model.console_base, model.console.size()};
+        session.console_base = model.ver2() ? 0 : model.console_base;
+        session.console_bytes = model.console_base + model.console.size() - session.console_base;
+    }
+    const Scanout output{{display, model.console.data(), pitch * height, G2D_ACCESS_READ_WRITE}, alias};
+    NvidiaCopyBackend backend;
+    BootResult gr{};
+    assert(backend.initialize(io, session, &gr, output).result.status == G2D_OK && gr.status == G2D_OK);
+    assert(backend.configure_display(output).status == G2D_OK && backend.native_display() == native);
+    assert(backend.install() == G2D_OK);
+
+    const auto fill = [](G2DSurface *target, G2DRect region, G2DColor color) {
+        return G2DCommand{sizeof(G2DCommand), G2D_OP_FILL, 0, target, nullptr, region, 0, 0, color, 0};
+    };
+    const auto surface = [&](uint32_t row_count) {
+        const G2DSurfaceDesc desc{surface_width, row_count, surface_pitch, format, G2D_ALPHA_STRAIGHT};
+        G2DSurface *target = nullptr;
+        assert(g2d_surface_create_device_target(&desc, &target) == G2D_OK);
+        return target;
+    };
+    const G2DColor colors[]{{21, 132, 201, 255}, {83, 43, 201, 255}, {2, 41, 112, 255},
+                            {91, 76, 187, 255}, {172, 213, 15, 145}};
+    const G2DColor stripe{78, 200, 55, 255};
+    G2DSurface *live[5]{};
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        live[i] = surface(rows[i]);
+        const auto command = fill(live[i], {0, 0, surface_width, rows[i]}, colors[i]);
+        drain(device_frame(&command, 1), G2D_OK, 1);
+    }
+    const auto patch = fill(live[2], {0, 768, surface_width, 1024}, stripe);
+    drain(device_frame(&patch, 1), G2D_OK, 1);
+    g2d_surface_release(live[1]);
+    g2d_surface_release(live[3]);
+    assert(g2d_service() == G2D_OK);
+    G2DDeviceStats before{};
+    assert(g2d_device_stats(&before) == G2D_OK && before.resident_surfaces == 3 && before.resident_bytes == 80 * mib);
+    assert(!before.uploads && !before.downloads);
+
+    const auto ce = model.writes, compute = model.gr_writes;
+    const auto copied = model.copied_bytes;
+    auto *oversized = surface(3328);
+    const auto no_space = fill(oversized, {0, 0, surface_width, 3328}, colors[0]);
+    drain(device_frame(&no_space, 1), G2D_NO_MEMORY, 0);
+    assert(model.writes == ce && model.gr_writes == compute);
+    g2d_surface_release(oversized);
+
+    // The largest hole is 39.5 MiB or 24 MiB. A 40 MiB allocation requires
+    // packing the overlapping 48 MiB surface and the disjoint 16 MiB surface.
+    auto *added = surface(2560);
+    const auto large = fill(added, {0, 0, surface_width, 2560}, colors[1]);
+    model.hold_ce = late;
+    G2DFence *space = device_frame(&large, 1);
+    if (late)
+    {
+        const auto dma = model.dma.size();
+        g2d_service();
+        assert(g2d_fence_poll(space) == G2D_PENDING && !g2d_driver_capabilities());
+        g2d_service(); // Quiesce must keep the new CE batch's storage pinned.
+        assert(model.dma.size() <= dma && !model.dma.empty() && !model.rm_freed);
+        assert(model.writes == ce + 1 && model.submitted == ce && model.gr_writes == compute);
+        assert(!backend.retired() && model.console == initial);
+        model.ce_launch();
+        model.now.fetch_add(20000000);
+        drain(space, G2D_TIMED_OUT, 0);
+        assert(backend.retired() && model.rm_freed && model.dma.empty() && model.console == initial);
+    }
+    else
+    {
+        drain(space, G2D_OK, 1);
+        assert(model.writes == ce + 1 && model.gr_writes == compute + 1);
+        const uint64_t relocation_bytes = (narrow_gap ? 2 * 48 + 16 : 48 + 16) * mib;
+        assert(model.copied_bytes - copied == relocation_bytes && model.console == initial);
+
+        const uint64_t offsets[]{0, 0, 16 * mib, 0, 64 * mib};
+        for (unsigned i : {0U, 2U, 4U})
+        {
+            for (uint32_t y = 0; y < rows[i]; ++y)
+            {
+                const auto color = i == 2 && y >= 768 && y < 1792 ? stripe : colors[i];
+                std::array<uint32_t, kPageBytes / 4> page;
+                const uint32_t r = native ? color.b : color.r, b = native ? color.r : color.b;
+                page.fill(r | (uint32_t(color.g) << 8) | (b << 16) | (uint32_t(color.a) << 24));
+                for (uint32_t x = 0; x < surface_pitch; x += kPageBytes)
+                    assert(model.virtual_matches(kCopyVideoVa + offsets[i] + uint64_t(y) * surface_pitch + x,
+                                                 page.data(), kPageBytes));
+            }
+        }
+
+        const G2DSurfaceDesc packed{width, height, width * 4, format, G2D_ALPHA_STRAIGHT};
+        G2DSurface *target = nullptr;
+        assert(g2d_surface_create_device_target(&packed, &target) == G2D_OK);
+        const G2DCommand scene[]{fill(target, {0, 0, width, height}, colors[0]),
+                                 {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, target, live[2],
+                                  {2, 1650, 13, 9}, 9, 8, {}, 0},
+                                 {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, target, live[4],
+                                  {3, 100, 13, 9}, 16, 11, {}, 0}};
+        drain(device_frame(scene, 3), G2D_OK, 3);
+        assert(model.gr_writes == compute + 2 && model.console == initial);
+
+        auto expected = initial;
+        G2DSurfaceView reference{};
+        assert(g2d_surface_wrap(&reference, &display, expected.data(), pitch * height,
+                                G2D_ACCESS_READ_WRITE) == G2D_OK);
+        std::array<uint32_t, 13 * 9> pixels{};
+        const G2DSurfaceDesc layer{13, 9, 13 * 4, format, G2D_ALPHA_STRAIGHT};
+        G2DSurfaceView source{};
+        assert(g2d_surface_wrap(&source, &layer, pixels.data(), sizeof(pixels), G2D_ACCESS_READ_WRITE) == G2D_OK);
+        const G2DRect layer_rect{0, 0, 13, 9};
+        assert(g2d_fill_rect(&reference, &scene[0].rect, colors[0]) == G2D_OK);
+        assert(g2d_fill_rect(&source, &layer_rect, stripe) == G2D_OK);
+        const G2DOperation blit{G2D_OP_BLIT, G2D_COPY_RGBA, &reference, &source, layer_rect, 9, 8, {}, 0};
+        assert(g2d_execute(&blit) == G2D_OK);
+        assert(g2d_fill_rect(&source, &layer_rect, colors[4]) == G2D_OK);
+        const G2DOperation blend{G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER,
+                                 &reference, &source, layer_rect, 16, 11, {}, 0};
+        assert(g2d_execute(&blend) == G2D_OK);
+        assert(g2d_present_surface(target) == G2D_OK && model.console == expected);
+        G2DDeviceStats after{};
+        assert(g2d_device_stats(&after) == G2D_OK && !after.uploads && !after.downloads && after.resident_surfaces == 5);
+        g2d_surface_release(target);
+    }
+    assert(g2d_unregister_driver(&backend) == G2D_OK && model.dma.empty());
+    g2d_surface_release(added);
+    for (unsigned i : {0U, 2U, 4U}) g2d_surface_release(live[i]);
+    printf("PASS NVIDIA resident compaction architecture=%u native=%u late=%u\n",
+           unsigned(architecture), native, late);
+}
+
 enum class TransferMemory { Contiguous, Fragmented, Compact };
 
 void full_surface_transfers(bool native, TransferMemory memory, GspArchitecture architecture)
@@ -3534,6 +3684,19 @@ int main(int argc, const char **argv)
         desktop(G2D_BGRA8888, false, architecture);
         printf("PASS %s VER2, CE/GPFIFO selection, resident batches, readback and late DMA fences\n",
                family);
+        return 0;
+    }
+    if (!strcmp(mode, "resident-compaction"))
+    {
+        resident_compaction(GspArchitecture::Blackwell, true);
+        resident_compaction(GspArchitecture::Ada, false);
+        resident_compaction(GspArchitecture::Ampere, true);
+        resident_compaction(GspArchitecture::Turing, false);
+        return 0;
+    }
+    if (!strcmp(mode, "resident-compaction-late"))
+    {
+        resident_compaction(GspArchitecture::Blackwell, true, true);
         return 0;
     }
     if (!strcmp(mode, "console-alias"))
