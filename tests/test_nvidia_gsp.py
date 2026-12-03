@@ -201,6 +201,9 @@ class NvidiaBlackwellTests(unittest.TestCase):
     def test_console_binding_is_checked_before_and_after_native_and_gop_writes(self):
         self.run_harness(self.copy_binary, "scanout-binding")
 
+    def test_hybrid_output_checks_the_display_owners_bar_and_power(self):
+        self.run_harness(self.copy_binary, "hybrid-output-binding")
+
     def test_full_surface_transfers_reuse_staging_on_direct_and_hybrid_scanout(self):
         self.run_harness(self.copy_binary, "surface-transfer")
 

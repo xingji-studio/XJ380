@@ -124,7 +124,7 @@ bool valid_regions(const G2DSurfaceDesc &desc, const G2DRect *regions, uint32_t 
 }
 
 G2DStatus present_native(CopyChannel &copy, const Scanout &output, CopyPixels source,
-                         const G2DRect *regions, uint32_t count)
+                         const G2DRect *regions, uint32_t count, ScanoutTransfer &transfer)
 {
     auto batch = copy.begin_batch();
     const auto target = console_pixels(output);
@@ -134,8 +134,11 @@ G2DStatus present_native(CopyChannel &copy, const Scanout &output, CopyPixels so
         const auto status = batch.blit(at(source, uint32_t(rect.x), uint32_t(rect.y)),
                                        at(target, uint32_t(rect.x), uint32_t(rect.y)), rect.width, rect.height);
         if (status != G2D_OK) return status;
+        transfer.bytes += g2d_damage_pixels(rect) * 4;
     }
-    return copy.submit_and_wait(batch, true).status;
+    const auto status = copy.submit_and_wait(batch, true).status;
+    if (status == G2D_OK) transfer.batches = 1;
+    return status;
 }
 
 struct PixelRows
@@ -144,7 +147,8 @@ struct PixelRows
 };
 
 G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, CopyPixels source,
-                              const G2DRect *regions, uint32_t count, uint8_t *pixels, const PixelRows *output)
+                             const G2DRect *regions, uint32_t count, uint8_t *pixels, const PixelRows *output,
+                             ScanoutTransfer &transfer)
 {
     struct Transfer
     {
@@ -181,6 +185,8 @@ G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, Co
         }
         const auto status = copy.submit_and_wait(batch, true).status;
         if (status != G2D_OK) return status;
+        ++transfer.batches;
+        transfer.bytes += used;
         for (uint32_t i = 0; i < transfers_count; ++i)
         {
             const auto &span = transfers[i];
@@ -193,10 +199,11 @@ G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, Co
 }
 
 G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, CopyPixels source,
-                         const G2DRect *regions, uint32_t count)
+                         const G2DRect *regions, uint32_t count, ScanoutTransfer &transfer)
 {
     const auto readback = copy.transfer_buffer();
     if (readback.bytes < uint64_t(framebuffer.desc.width) * 4) return G2D_INVALID;
+    transfer.staging_bytes = readback.bytes;
 
     auto *pixels = static_cast<uint8_t *>(framebuffer.pixels);
     const uint64_t stride = framebuffer.desc.stride_bytes;
@@ -214,7 +221,7 @@ G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, C
     if (bytes_to_read <= readback.bytes)
     {
         // A single CE batch retires before the first visible store.
-        status = read_hybrid_regions(copy, readback, source, regions, count, pixels, framebuffer_rows);
+        status = read_hybrid_regions(copy, readback, source, regions, count, pixels, framebuffer_rows, transfer);
     }
     else
     {
@@ -245,7 +252,7 @@ G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, C
                 staging_rows[i] = {uint64_t(rect.y - bounds.y) * bounds_stride + uint64_t(rect.x - bounds.x) * 4,
                                    bounds_stride};
         }
-        status = read_hybrid_regions(copy, readback, source, regions, count, staged, staging_rows);
+        status = read_hybrid_regions(copy, readback, source, regions, count, staged, staging_rows, transfer);
         if (status == G2D_OK) status = copy.output_binding().status;
         if (status == G2D_OK)
         {
@@ -397,7 +404,7 @@ ScanoutVerification verify_scanout_pixels(CopyChannel &copy, const Scanout &outp
 }
 
 G2DStatus present_scanout(CopyChannel &copy, const Scanout &output, CopyPixels source,
-                          const G2DRect *regions, uint32_t count)
+                          const G2DRect *regions, uint32_t count, ScanoutTransfer &transfer)
 {
     if (!copy.usable()) return G2D_DEVICE_LOST;
     if (copy.pending()) return G2D_BUSY;
@@ -406,7 +413,7 @@ G2DStatus present_scanout(CopyChannel &copy, const Scanout &output, CopyPixels s
         source.pitch < uint64_t(desc.width) * 4 ||
         source.bytes < uint64_t(desc.height - 1) * source.pitch + uint64_t(desc.width) * 4)
         return G2D_INVALID;
-    return output.console.pages.bytes ? present_native(copy, output, source, regions, count)
-                                : present_hybrid(copy, output.framebuffer, source, regions, count);
+    return output.console.pages.bytes ? present_native(copy, output, source, regions, count, transfer)
+                                     : present_hybrid(copy, output.framebuffer, source, regions, count, transfer);
 }
 } // namespace gpu::nvidia

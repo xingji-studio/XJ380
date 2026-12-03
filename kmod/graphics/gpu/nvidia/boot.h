@@ -39,6 +39,17 @@ struct BootResult
     uint32_t rpc_private_result{};
 };
 
+struct GopBarBinding
+{
+    GpuPciDevice owner{};
+    uint32_t bar{};
+};
+
+struct PciState
+{
+    uint32_t identity, command, pmcsr_offset, pmcsr;
+};
+
 struct GspSession
 {
     GspQueue queue;
@@ -49,6 +60,7 @@ struct GspSession
     uint32_t boot_sequences{};
     uint64_t vram_bytes{};
     uint64_t console_base{}, console_bytes{};
+    GopBarBinding hybrid_gop{};
     bool pci_woke_d3hot{};
     bool pci_restored_bars{};
     // The boot worker, then the registered renderer, owns the RPC queue.
@@ -78,6 +90,7 @@ BootResult boot_falcon(const GpuPciDevice &pci, const BootRegisters &registers, 
 // entire allocation set boot-lived, including on failed or timed-out boots.
 BootResult boot_blackwell(const GpuPciDevice &pci, const BootRegisters &registers, const FirmwareFiles &firmware,
                           GspSession &session, uint64_t console_bytes = 0);
+PciState read_pci_state(const GpuPciDevice &pci);
 BootResult check_active_pci_binding(const GpuPciDevice &pci, bool require_bar1 = true);
 BootResult check_console_binding(const BootRegisters &registers, const GspSession &session);
 

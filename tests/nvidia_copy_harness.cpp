@@ -63,7 +63,7 @@ GpuPciDevice display_pci(uint16_t vendor, uint16_t id, uint8_t slot, uint64_t ba
 }
 
 void expect_probe(std::initializer_list<GpuPciDevice> devices, uint64_t gop, const GpuPciDevice *expected,
-                  const char *stage, bool render = true)
+                  const char *stage, bool render = true, const char *owner = nullptr)
 {
     ProbeInventory test{devices, {}, 0};
     for (auto &pci : test.devices) pci.cookie = &pci;
@@ -81,6 +81,11 @@ void expect_probe(std::initializer_list<GpuPciDevice> devices, uint64_t gop, con
         assert(test.reports.find(report) != std::string::npos);
     }
     if (stage) assert(test.reports.find(stage) != std::string::npos);
+    if (owner)
+    {
+        assert(test.reports.find("width=128 height=64 pitch_pixels=160") != std::string::npos);
+        assert(test.reports.find(owner) != std::string::npos);
+    }
 }
 
 void desktop_probe_selection()
@@ -96,7 +101,8 @@ void desktop_probe_selection()
 
     auto intel = display_pci(0x8086, 0x5917, 5, 0);
     intel.bars[2] = {bar, 128U << 20, 1};
-    expect_probe({intel, ampere, compute}, gop, &compute, "stage=desktop-hybrid-target");
+    expect_probe({intel, ampere, compute}, gop, &compute, "stage=desktop-hybrid-target", true,
+                 "gop-owner result=unique pci=0000:03:05.0 id=8086:5917 bar=2");
     auto too_short = compute;
     too_short.bars[0].bytes = kBootBarBytes; // GSP fits, the CE doorbell does not.
     expect_probe({too_short, ampere, intel}, gop, &ampere, "stage=desktop-hybrid-target");
@@ -106,7 +112,8 @@ void desktop_probe_selection()
     expect_probe({intel, another_compute, ampere, compute}, gop, nullptr, "stage=desktop-multiple-targets");
     // Even an unsupported display function's overlap makes direct ownership
     // ambiguous. A different card can render to the existing firmware output.
-    expect_probe({console, intel, ampere}, gop, &ampere, "stage=desktop-ambiguous-gop");
+    expect_probe({console, intel, ampere}, gop, &ampere, "stage=desktop-ambiguous-gop", true,
+                 "gop-owner result=ambiguous overlapping_bars=2");
     expect_probe({console, intel}, gop, nullptr, "stage=desktop-ambiguous-gop");
     auto crossing = console;
     crossing.bars[1].bytes = 128U << 20;
@@ -114,7 +121,8 @@ void desktop_probe_selection()
     expect_probe({crossing}, visible_tail, nullptr, "stage=gop-console-offset");
     auto split = console;
     split.bars[1].bytes = 16U << 10; // GOP starts inside the window and extends beyond it.
-    expect_probe({split, ampere}, gop, &ampere, "stage=gop-on-target");
+    expect_probe({split, ampere}, gop, &ampere, "stage=gop-on-target", true,
+                 "gop-owner result=partial overlapping_bars=1");
     expect_probe({compute}, __UINT64_MAX__ - 128, nullptr, "reason=gop-layout");
 
     // The diagnostic policy keeps its original multi-target and GOP rules.
@@ -242,8 +250,10 @@ struct Model
     bool release_commands_on_sequence{};
     bool missing_optional_gr_contexts{};
     std::array<uint32_t, 64> pci_config{};
+    std::array<uint32_t, 64> gop_pci_config{};
     uint32_t bar1_block{};
     bool move_bar1_on_ce{}, move_bar1_on_sequence{}, move_bar0_on_sequence{};
+    bool move_gop_bar_on_ce{};
     uint64_t corrupt_copy_address = UINT64_MAX;
     uint32_t display_messages{};
     uint32_t console_probe_messages{};
@@ -251,6 +261,7 @@ struct Model
     char display_log[200]{};
     char previous_display_log[200]{};
     char console_probe_log[160]{};
+    std::string transfer_log, binding_log;
     std::vector<uint32_t> requests;
     std::vector<uint32_t> copy_caps_engines;
     std::vector<uint32_t> freed;
@@ -1397,6 +1408,11 @@ struct Model
                 {
                     m.move_bar1_on_ce = false;
                     ++m.pci_config[bar1_high_config];
+                }
+                if (m.move_gop_bar_on_ce)
+                {
+                    m.move_gop_bar_on_ce = false;
+                    ++m.gop_pci_config[0x1c / 4]; // High dword of the output GPU's BAR2.
                 }
             }
         }
@@ -2579,6 +2595,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     if (corrupt)
     {
         assert(strstr(model.display_log, "stage=scanout-frame-pixels status=-5 detail=0x0"));
+        assert(model.transfer_log.empty());
         assert(!g2d_driver_capabilities());
         assert(g2d_unregister_driver(&backend) == G2D_OK && model.rm_freed && model.dma.empty());
         g2d_surface_release(source);
@@ -2586,6 +2603,14 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         return;
     }
     assert(strstr(model.display_log, "stage=scanout-frame status=0 detail=0x80"));
+    const auto check_transfer = [&](const char *scope, uint32_t regions, uint32_t batches, uint32_t bytes) {
+        char expected[180];
+        snprintf(expected, sizeof(expected), "mode=%s scope=%s regions=%u ce_batches=%u ce_bytes=%u staging_bytes=%u",
+                 native ? "console" : "hybrid", scope, regions, batches, bytes,
+                 native ? 0U : staging_only ? kCopyStagingBytes : packed_bytes);
+        assert(model.transfer_log.find(expected) != std::string::npos);
+    };
+    check_transfer("frame", 1, frame_submits, packed_bytes);
     compare_output();
 
     submits = model.writes;
@@ -2605,6 +2630,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     inject_traffic();
     drain(queue_present(), G2D_OK, 0);
     assert(model.writes - submits == 1 && model.copied_bytes - copied == (17 * 23 + 11 * 25) * 4);
+    check_transfer("damage", 2, 1, (17 * 23 + 11 * 25) * 4);
     assert(model.display_messages == 1);
     assert(g2d_device_stats(&after) == G2D_OK && after.downloads == before.downloads);
     const uint32_t notifications = traffic == QueueTraffic::Burst ? kGspQueueEntries :
@@ -3418,11 +3444,16 @@ void rejected_graphics(Case scenario, const char *stage, G2DStatus status,
     assert(backend.install() == G2D_OK && g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
     assert(g2d_unregister_driver(&backend) == G2D_OK && m.rm_freed && m.dma.empty());
 }
-enum class OutputBindingChange { Before, Sequencer, AfterDirect, AfterReadback, LegacyBlock, Transport };
+enum class OutputBindingChange
+{
+    Before, Sequencer, AfterDirect, AfterReadback, LegacyBlock, Transport,
+    HybridBar, HybridDecode, HybridPower, HybridIdentity
+};
 
 void output_binding_loss(OutputBindingChange change)
 {
-    const bool readback = change == OutputBindingChange::AfterReadback;
+    const bool hybrid = change >= OutputBindingChange::HybridBar;
+    const bool readback = change == OutputBindingChange::AfterReadback || hybrid;
     const auto arch = change == OutputBindingChange::LegacyBlock ? GspArchitecture::Ada : GspArchitecture::Blackwell;
     Model model(Case::GrDesktop, arch);
     active = &model;
@@ -3434,12 +3465,29 @@ void output_binding_loss(OutputBindingChange change)
     const G2DSurfaceDesc monitor{width, height, pitch, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     model.console.assign(mapped_bytes, 0x29);
     model.console[0] ^= 0x80; // Read-only proof has more than one color.
-    if (readback) model.console_alias.assign(mapped_bytes, 0x84);
+    if (readback && !hybrid) model.console_alias.assign(mapped_bytes, 0x84);
     model.console_base = 0x39000;
     GspSession session{};
     model.initialize(session);
-    session.console_bytes = 0x40000;
-    const ConsoleScanout alias{{model.console_base, mapped_bytes}};
+    ConsoleScanout alias{};
+    if (hybrid)
+    {
+        auto owner = display_pci(0x8086, 0x7d67, 2, 0);
+        owner.cookie = &model.gop_pci_config;
+        owner.bars[2] = {0x280000000ULL, 128U << 20, 1};
+        session.hybrid_gop = {owner, 2};
+        model.gop_pci_config[0] = 0x7d678086;
+        model.gop_pci_config[1] = (1U << 20) | 2U; // Memory decode and PM capability.
+        model.gop_pci_config[0x18 / 4] = 0x80000004;
+        model.gop_pci_config[0x1c / 4] = 2;
+        model.gop_pci_config[0x34 / 4] = 0x40;
+        model.gop_pci_config[0x40 / 4] = 1;
+    }
+    else
+    {
+        session.console_bytes = 0x40000;
+        alias.pages = {model.console_base, mapped_bytes};
+    }
     const Scanout output{{monitor, model.console.data(), visible_bytes, G2D_ACCESS_READ_WRITE}, alias};
     const BootRegisters io{&model, Model::read_register, Model::write_register, Model::bar_bytes};
     NvidiaCopyBackend backend;
@@ -3463,11 +3511,17 @@ void output_binding_loss(OutputBindingChange change)
     assert(g2d_present_surface(scene) == G2D_OK);
     const auto visible = model.console;
     const auto original_config = model.pci_config;
+    const auto original_gop_config = model.gop_pci_config;
     const auto doorbells = model.writes;
     const auto previous_rm_replies = model.freed.size();
     draw({200, 81, 73, 255});
-    const bool submitted = change == OutputBindingChange::AfterDirect || readback;
-    if (submitted) model.move_bar1_on_ce = true;
+    const bool submitted = change == OutputBindingChange::AfterDirect || change == OutputBindingChange::AfterReadback ||
+                           change == OutputBindingChange::HybridBar;
+    if (submitted && !hybrid) model.move_bar1_on_ce = true;
+    if (change == OutputBindingChange::HybridBar) model.move_gop_bar_on_ce = true;
+    if (change == OutputBindingChange::HybridDecode) model.gop_pci_config[1] &= ~2U;
+    if (change == OutputBindingChange::HybridPower) model.gop_pci_config[0x44 / 4] = 3;
+    if (change == OutputBindingChange::HybridIdentity) model.gop_pci_config[0] = __UINT32_MAX__;
     if (change == OutputBindingChange::Before) ++model.pci_config[Model::bar1_high_config];
     if (change == OutputBindingChange::Sequencer)
     {
@@ -3482,7 +3536,17 @@ void output_binding_loss(OutputBindingChange change)
     if (change != OutputBindingChange::AfterDirect) assert(model.console == visible);
     if (change == OutputBindingChange::Transport)
         assert(model.freed.size() == previous_rm_replies && !model.dma.empty());
+    if (hybrid)
+    {
+        const char *stage = change == OutputBindingChange::HybridBar ? "scanout-gop-pci-bar" :
+                            change == OutputBindingChange::HybridDecode ? "scanout-gop-pci-decode" :
+                            change == OutputBindingChange::HybridPower ? "scanout-gop-pci-power" :
+                            "scanout-gop-pci-identity";
+        assert(model.binding_log.find(stage) != std::string::npos);
+        assert(model.binding_log.find("dma=retained") != std::string::npos);
+    }
     model.pci_config = original_config;
+    model.gop_pci_config = original_gop_config;
     model.bar1_block = 0;
     assert(backend.firmware_output_status() == G2D_OK);
     assert(g2d_unregister_driver(&backend) == G2D_OK && model.rm_freed && model.dma.empty());
@@ -3539,15 +3603,25 @@ extern "C" void gpu_sleep_ns(uint64_t ns)
 }
 void graphics_diagnostics_printf(const char *format, ...)
 {
+    char record[512];
+    va_list arguments;
+    va_start(arguments, format);
+    const int count = vsnprintf(record, sizeof(record), format, arguments);
+    va_end(arguments);
+    assert(count > 0 && size_t(count) < sizeof(record));
     if (inventory)
     {
-        char output[512];
-        va_list arguments;
-        va_start(arguments, format);
-        const int count = vsnprintf(output, sizeof(output), format, arguments);
-        va_end(arguments);
-        assert(count > 0 && size_t(count) < sizeof(output));
-        inventory->reports += output;
+        inventory->reports += record;
+        return;
+    }
+    if (strstr(record, "gpu nvidia: scanout-transfer ") == record)
+    {
+        active->transfer_log = record;
+        return;
+    }
+    if (strstr(record, "gpu nvidia: output-binding ") == record)
+    {
+        active->binding_log = record;
         return;
     }
     constexpr char prefix[] = "gpu nvidia: deferred-console ";
@@ -3555,16 +3629,21 @@ void graphics_diagnostics_printf(const char *format, ...)
     char *output = probe ? active->console_probe_log : active->display_log;
     const size_t size = probe ? sizeof(active->console_probe_log) : sizeof(active->display_log);
     if (!probe) memcpy(active->previous_display_log, output, size);
-    va_list arguments;
-    va_start(arguments, format);
-    const int length = vsnprintf(output, size, format, arguments);
-    va_end(arguments);
-    assert(length > 0 && size_t(length) < size);
+    assert(size_t(count) < size);
+    memcpy(output, record, count + 1);
     ++(probe ? active->console_probe_messages : active->display_messages);
 }
 extern "C" uint32_t gpu_pci_read32(const GpuPciDevice *device, uint32_t offset)
 {
-    assert(device && active == device->cookie && !(offset & 3) && offset < 256);
+    assert(device && !(offset & 3) && offset < 256);
+    if (inventory)
+    {
+        if (!offset) return (uint32_t(device->device) << 16) | device->vendor;
+        assert(offset == 4);
+        return 6;
+    }
+    if (device->cookie == &active->gop_pci_config) return active->gop_pci_config[offset / 4];
+    assert(active == device->cookie);
     return active->pci_config[offset / 4];
 }
 extern "C" void gpu_pci_write32(const GpuPciDevice *, uint32_t, uint32_t) { abort(); }
@@ -3641,6 +3720,13 @@ int main(int argc, const char **argv)
         for (auto change : {OutputBindingChange::Before, OutputBindingChange::Sequencer,
                             OutputBindingChange::AfterDirect, OutputBindingChange::AfterReadback,
                             OutputBindingChange::LegacyBlock, OutputBindingChange::Transport})
+            output_binding_loss(change);
+        return 0;
+    }
+    if (!strcmp(mode, "hybrid-output-binding"))
+    {
+        for (auto change : {OutputBindingChange::HybridBar, OutputBindingChange::HybridDecode,
+                            OutputBindingChange::HybridPower, OutputBindingChange::HybridIdentity})
             output_binding_loss(change);
         return 0;
     }

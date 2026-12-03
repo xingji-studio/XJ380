@@ -75,6 +75,7 @@ private:
     PixelDispatch jobs_[G2D_MAX_COMMANDS]{};
     Surface *live_{};
     GspArchitecture architecture_{};
+    uint32_t reported_transfers_{};
     bool checked_{}, compute_{}, display_verified_{}, retired_{};
 };
 } // namespace gpu::nvidia

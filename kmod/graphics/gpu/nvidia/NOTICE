@@ -195,6 +195,11 @@ https://github.com/NVIDIA/open-gpu-doc/tree/9fdf5c4062007929d9f4e6cbad9c9771fe61
 
 Copyright (c) 2025 NVIDIA CORPORATION. All rights reserved.
 
+The class ID also matches the MIT file src/common/sdk/nvidia/inc/class/clcec0.h
+in NVIDIA open-gpu-kernel-modules 570.190.
+
+Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
 The Blackwell coherent-system-memory boot setup and firmware fingerprints
 were cross-checked with tinygrad's MIT-licensed NV_FLCN_COT and NV_GSP.
 The same revision's NVIDIA queue code was checked for method and doorbell use
