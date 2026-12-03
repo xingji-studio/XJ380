@@ -34,7 +34,7 @@ void IntelGgtt::write_entry(uint32_t index, uint64_t value)
 }
 
 G2DStatus IntelGgtt::initialize(IntelGeneration generation, volatile void *table, uint32_t table_bytes, uint32_t first,
-                                uint32_t pages, Invalidate invalidate, void *context)
+                                uint32_t pages, Invalidate invalidate, void *context, bool restore_allocations_only)
 {
     if (table_) return G2D_BUSY;
     if (generation != IntelGeneration::Haswell && generation != IntelGeneration::Skylake) return G2D_UNSUPPORTED;
@@ -72,7 +72,14 @@ G2DStatus IntelGgtt::initialize(IntelGeneration generation, volatile void *table
     invalidate_ = invalidate;
     context_    = context;
     fault_      = false;
+    restore_allocations_only_ = restore_allocations_only;
     return G2D_OK;
+}
+
+bool IntelGgtt::overlaps(uint64_t address, uint64_t bytes) const
+{
+    const uint64_t first = uint64_t(first_) * 4096, end = uint64_t(first_ + pages_) * 4096;
+    return pages_ && bytes && address < end && (address >= first || bytes > first - address);
 }
 
 G2DStatus IntelGgtt::allocate(uint32_t bytes, IntelGttAllocation **result)
@@ -182,6 +189,13 @@ void IntelGgtt::restore(const IntelGttAllocation &allocation)
     __asm__ volatile("sfence" ::: "memory");
 }
 
+bool IntelGgtt::original_matches(uint32_t first, uint32_t pages) const
+{
+    for (uint32_t i = first; i < first + pages; ++i)
+        if (read_entry(first_ + i) != original_[i]) return false;
+    return true;
+}
+
 G2DStatus IntelGgtt::release(IntelGttAllocation *allocation)
 {
     if (!allocation) return G2D_OK;
@@ -191,12 +205,11 @@ G2DStatus IntelGgtt::release(IntelGttAllocation *allocation)
         link = &(*link)->next;
     if (!*link) return G2D_INVALID;
     restore(*allocation);
-    for (uint32_t i = 0; i < allocation->pages; ++i)
-        if (read_entry(first_ + allocation->first + i) != original_[allocation->first + i])
-        {
-            fault_ = true;
-            return G2D_DEVICE_LOST;
-        }
+    if (!original_matches(allocation->first, allocation->pages))
+    {
+        fault_ = true;
+        return G2D_DEVICE_LOST;
+    }
     G2DStatus status = invalidate_(context_);
     if (status != G2D_OK)
     {
@@ -214,16 +227,32 @@ G2DStatus IntelGgtt::release(IntelGttAllocation *allocation)
 G2DStatus IntelGgtt::close_after_stop()
 {
     if (!table_) return G2D_OK;
-    // Preserve invalid firmware values exactly, including ignored/cache bits.
-    for (uint32_t i = 0; i < pages_; ++i)
-        write_entry(first_ + i, original_[i]);
-    __asm__ volatile("sfence" ::: "memory");
-    for (uint32_t i = 0; i < pages_; ++i)
-        if (read_entry(first_ + i) != original_[i])
+    if (restore_allocations_only_)
+    {
+        // A later firmware mapping may occupy a page we never allocated.
+        // Keep it intact, including pages used only as allocation guards.
+        for (auto *allocation = allocations_; allocation; allocation = allocation->next)
+        {
+            restore(*allocation);
+            if (!original_matches(allocation->first, allocation->pages))
+            {
+                fault_ = true;
+                return G2D_DEVICE_LOST;
+            }
+        }
+    }
+    else
+    {
+        // Fixed-range owners restore invalid firmware values exactly.
+        for (uint32_t i = 0; i < pages_; ++i)
+            write_entry(first_ + i, original_[i]);
+        __asm__ volatile("sfence" ::: "memory");
+        if (!original_matches(0, pages_))
         {
             fault_ = true;
             return G2D_DEVICE_LOST;
         }
+    }
     while (allocations_)
     {
         auto *allocation = allocations_;

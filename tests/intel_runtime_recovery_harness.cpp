@@ -533,9 +533,10 @@ void healthy_restart(Device &device, Backend &backend, const G2DSurfaceDesc &dis
 
 enum class RegistrationTimeout { None, StartupDisplay, RestartDriver };
 enum class Gen95Output { Scanout, Gop, ScanoutMemoryPressure, ExternalGop };
+enum class Gen95Arena { Default, FirmwarePte, GopInPreferredRange, CompactHole };
 
 void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = RegistrationTimeout::None,
-                           bool legacy = false)
+                           bool legacy = false, Gen95Arena arena = Gen95Arena::Default)
 {
     Device device;
     device.registers[0x229c] = 0;
@@ -546,8 +547,22 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     const bool gop = output != Gen95Output::Scanout;
     const bool external = output == Gen95Output::ExternalGop;
     const G2DSurfaceDesc display{83, 37, 384, gop ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
-    const auto local = device.firmware_display(display.width, display.height, display.stride_bytes, display.format);
+    const bool gop_in_preferred = arena == Gen95Arena::GopInPreferredRange;
+    const uint32_t gop_offset = gop_in_preferred ? kFirst * 4096 : 8U * 1024 * 1024;
+    const auto local = device.firmware_display(display.width, display.height, display.stride_bytes, display.format,
+                                              0, gop_offset);
     const auto aperture = external ? 0xc0000000ULL : local;
+    constexpr uint32_t firmware_page = kFirst + 1;
+    constexpr uint32_t late_firmware_page = firmware_page + kPages;
+    constexpr uint32_t compact_first = kFirst + 64, compact_pages = 64U * 1024 * 1024 / 4096;
+    if (arena == Gen95Arena::FirmwarePte)
+        device.table[firmware_page] = device.original[firmware_page] = 0x33000001;
+    if (arena == Gen95Arena::CompactHole)
+    {
+        std::fill(device.table.begin() + kFirst, device.table.begin() + compact_first, 0x33000001);
+        std::fill(device.table.begin() + compact_first + compact_pages, device.table.end(), 0x33000001);
+        device.original = device.table;
+    }
     if (output == Gen95Output::Gop) device.registers[0x70280] = 1U << 31; // Another active plane retains GOP output.
     if (output == Gen95Output::ScanoutMemoryPressure)
     {
@@ -610,6 +625,11 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
         assert(result == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == visible);
         assert(backend.firmware_device_copy() == (gop && !external) && !g2d_driver_capabilities());
         assert(state.gen95.firmware_binding.captured() == !external);
+        uint32_t expected_arena = kFirst;
+        if (arena == Gen95Arena::FirmwarePte) expected_arena = (startup ? firmware_page : late_firmware_page) + 1;
+        if (arena == Gen95Arena::GopInPreferredRange) expected_arena += uint32_t((device.firmware.size() + 4095) / 4096);
+        if (arena == Gen95Arena::CompactHole) expected_arena = compact_first;
+        assert(device.registers[kStart] == expected_arena * 4096);
         return result;
     };
     const auto prepared = prepare(true, initial_frame);
@@ -652,12 +672,22 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     const auto old_cursor_epoch = runtime.cursor_handoff.software_epoch();
     runtime.cursor_handoff.separate(!gop);
 
+    if (arena == Gen95Arena::FirmwarePte)
+    {
+        // A page at the end of the selected range was never used by either
+        // queue. Preserve this new firmware entry when stopping the renderer.
+        assert(device.table[late_firmware_page] == device.original[late_firmware_page] &&
+               !(device.table[late_firmware_page] & 1));
+        device.table[late_firmware_page] = device.original[late_firmware_page] = 0x33100001;
+    }
     const uint32_t first_page = uint32_t((local - pci.bars[2].address) / 4096);
     const bool changed_at_stop = output == Gen95Output::ScanoutMemoryPressure;
     if (changed_at_stop) device.table[first_page] ^= 1ULL << 32;
     runtime.begin_recovery();
     assert(state.output == Output::FirmwareCpu && state.renderer_stopped && !state.registered &&
            backend.firmware_output_restored() == !changed_at_stop && !g2d_driver_capabilities() && device.memory.empty());
+    if (arena == Gen95Arena::FirmwarePte)
+        assert(device.table[firmware_page] == 0x33000001 && device.table[late_firmware_page] == 0x33100001);
     assert(runtime.cursor_handoff.software_epoch() != old_cursor_epoch && !runtime.cursor_handoff.software_retired());
     state.cpu_rebuild_pending = true;
     state.cpu_rebuild_generation = runtime.framebuffer_version;
@@ -843,6 +873,13 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
                 external ? "external-gop" : gop ? "gop-bcs" : "scanout");
     if (change_binding)
         std::puts("PASS Gen9.5 GOP PTE and BAR changes defer CPU copies and GPU readmission until full redraw");
+    if (arena == Gen95Arena::FirmwarePte)
+        std::puts("PASS Gen9.5 occupied preferred GGTT and late firmware PTE: relocated on boot and restart");
+    if (arena == Gen95Arena::GopInPreferredRange)
+        std::puts(gop ? "PASS Gen9.5 GOP in old GGTT window: intact aperture and native BCS output" :
+                        "PASS Gen9.5 GOP in old GGTT window: intact aperture and private scanout");
+    if (arena == Gen95Arena::CompactHole)
+        std::puts("PASS Gen9.5 selected a 64 MiB GGTT hole and kept native drawing and output");
 }
 #endif
 
@@ -879,6 +916,10 @@ int main()
     gen95_runtime_display(Gen95Output::Gop, RegistrationTimeout::None, true);
     gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::StartupDisplay);
     gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::RestartDriver);
+    gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::None, false, Gen95Arena::FirmwarePte);
+    gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::None, false, Gen95Arena::GopInPreferredRange);
+    gen95_runtime_display(Gen95Output::Gop, RegistrationTimeout::None, false, Gen95Arena::GopInPreferredRange);
+    gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::None, false, Gen95Arena::CompactHole);
 #endif
     std::puts("PASS Intel production display worker waits for a complete rebuilt scene after GPU presentation loss");
 }

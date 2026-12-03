@@ -144,22 +144,23 @@ struct Device
     }
 
     uint64_t firmware_display(uint32_t width = 23, uint32_t height = 17, uint32_t pitch = 128,
-                              uint32_t format = G2D_RGBA8888, uint32_t page_offset = 0)
+                              uint32_t format = G2D_RGBA8888, uint32_t page_offset = 0,
+                              uint32_t ggtt_offset = 8U * 1024 * 1024)
     {
         firmware.assign(page_offset + uint64_t(pitch) * height, 0xa7);
         registers[0x70180] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
         registers[0x70188] = pitch / 64;
         registers[0x70190] = (height - 1) << 16 | (width - 1);
-        registers[0x7019c] = 8U * 1024 * 1024;
+        registers[0x7019c] = ggtt_offset;
         registers[0x701a4] = 0;
-        registers[0x701ac] = 8U * 1024 * 1024;
+        registers[0x701ac] = ggtt_offset;
         registers[0x6001c] = (width - 1) << 16 | (height - 1);
         registers[0x43208] = registers[0x6f800] = registers[0x6f840] = registers[0x203c] = 0;
         registers[0x70080] = registers[0x70280] = registers[0x70380] = 0;
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
-            table[8U * 1024 * 1024 / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
+            table[ggtt_offset / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
         original = table;
-        return descriptor().bars[2].address + 8U * 1024 * 1024 + page_offset;
+        return descriptor().bars[2].address + ggtt_offset + page_offset;
     }
 
     static uint32_t read(void *context, uint32_t offset)
@@ -2586,6 +2587,39 @@ void gen95_corrupt_first_output(const Gen95Board &board, bool gop)
            gop ? "gop" : "scanout");
 }
 
+void gen95_ggtt_firmware_reservations(const Gen95Board &board)
+{
+    {
+        Device d;
+        const auto pci = d.set_gen95(board);
+        auto io = d.io();
+        gpu::SkylakeGpu gpu;
+        // The last part of this unaligned GOP range covers the first page of
+        // the old arena, even while the PTE reads as invalid.
+        const uint64_t gop = pci.bars[2].address + uint64_t(kFirst) * 4096 - 128;
+        assert(gpu.start(pci, &io, true, {gop, 4096}) == G2D_OK);
+        const uint32_t ring_page = d.registers[kStart] / 4096;
+        assert(ring_page == kFirst + 1 && d.table[kFirst] == d.original[kFirst]);
+        const uint32_t guard = ring_page + 16;
+        assert(!(d.table[guard] & 1));
+        d.table[guard] = d.original[guard] = 0x33001001;
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    for (const bool gen95 : {false, true})
+    {
+        Device d;
+        const auto pci = gen95 ? d.set_gen95(board) : d.descriptor();
+        auto io = d.io();
+        gpu::SkylakeGpu gpu;
+        std::fill(d.table.begin() + kFirst, d.table.end(), 0x33000001);
+        d.original = d.table;
+        assert(gpu.start(pci, &io, gen95) == (gen95 ? G2D_NO_MEMORY : G2D_BUSY));
+        assert(!d.allocations && !d.flushes && !d.registers[kStart]);
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original && d.registers[kAck] == 0);
+    }
+    std::puts("PASS Gen9.5 excludes absent GOP pages, preserves foreign guards and rejects an exhausted GGTT");
+}
+
 void gen95_backend(void (*live_draws)(const char *) = nullptr)
 {
     GpuPciDevice id{};
@@ -2618,6 +2652,7 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
         {0x9bc8, 3, 0x02800000, {0xff000000, 0, 0}, 168, 0x80000088, 0x02000005, 0x4010, 0x40},
     };
     for (const auto &board : boards) managed_backend(true, false, &board);
+    gen95_ggtt_firmware_reservations(boards[2]);
     gen95_firmware_composition(boards[2], Gen95Gop::Psr2, live_draws);
     gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
     gen95_firmware_composition(boards[1], Gen95Gop::Blitter, nullptr);

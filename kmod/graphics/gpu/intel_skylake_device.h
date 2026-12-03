@@ -8,6 +8,11 @@
 #include "intel_skylake_ring.h"
 
 namespace gpu {
+struct SkylakeFirmwareRange
+{
+    uint64_t physical{}, bytes{};
+};
+
 // The display worker keeps this read-only Gen9.5 aperture snapshot across GPU
 // starts and stops. The register and GGTT aliases are boot-lived.
 class SkylakeFirmwareBinding {
@@ -31,7 +36,8 @@ class SkylakeFirmwareBinding {
 // acknowledged Render-only reset. The firmware display remains preserved.
 class SkylakeGpu {
   public:
-    G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
+    G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false,
+                      SkylakeFirmwareRange firmware = {});
     static bool supports(const GpuPciDevice &pci);
     bool gen95() const { return gen95_; }
     uint32_t render_threads() const { return gen95_ ? gen95_render_.threads : 168; }
@@ -128,6 +134,7 @@ class SkylakeGpu {
     bool                awake() const;
     G2DStatus           idle();
     G2DStatus           lose(G2DStatus status);
+    G2DStatus           initialize_gen95_arena(SkylakeFirmwareRange firmware);
     bool                firmware_aperture_current(uint64_t address, uint64_t bytes) const;
     bool                firmware_copy_linear() const;
     bool                firmware_pages_match(uint64_t first_byte, uint64_t last_byte) const;

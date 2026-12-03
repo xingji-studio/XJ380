@@ -10,7 +10,7 @@ namespace gpu {
 class SkylakeBootDisplay {
   public:
     G2DStatus configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
-                        uint32_t table_bytes, uint32_t private_first, uint32_t private_pages, IntelGgtt &arena,
+                        uint32_t table_bytes, IntelGgtt &arena,
                         const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false,
                         bool check_psr2 = false);
     G2DStatus validate() const;

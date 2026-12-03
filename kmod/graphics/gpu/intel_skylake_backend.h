@@ -11,7 +11,8 @@ namespace gpu {
 // capabilities are admitted independently by exact device pixel readback.
 class SkylakeBackend {
   public:
-    G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
+    G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false,
+                         SkylakeFirmwareRange firmware = {});
     G2DStatus install(bool include_display = false);
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     void capture_firmware_binding(SkylakeFirmwareBinding &binding, const G2DSurfaceDesc &desc,

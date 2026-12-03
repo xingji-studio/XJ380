@@ -113,6 +113,15 @@ VFE 线程上限与上下文的 RPCS，通过自检后才注册混色和合成�
 该任务同时准备扫描缓冲或 GOP 的 BCS 映射。显示线程在一次 G2D 注册中公布绘图与
 显示，绘制队列开始工作时即可提交出屏。较早的内核仍分开登记，两步各有一秒的重试期限。
 
+Gen9.5 优先沿用 128 MiB 起始的 256 MiB GGTT 工作区。固件占用其中的页时，在硬件
+报告的 GGTT 范围内寻找连续空闲区，避开所有有效页表项、已知 GOP 跨越的全部页和
+保留的高地址。若空闲区不足 256 MiB，所需容量由实际分配检查。停止 BCS、RCS 和
+显示读取后只恢复本驱动发布过的页。启动和重启日志的 `GGTT workspace` 记录起始页、
+页数与结果。宿主模型覆盖原窗口被占用、原窗口内的 GOP、较小空闲区、无可用空间，
+以及停机时保留后来出现的外部映射。
+[Intel Kaby Lake Memory Views PRM](https://cdrdv2-public.intel.com/723948/intel-gfx-prm-osrc-kbl-vol05-memory_views.pdf) ·
+[i915 GuC GGTT 高地址界限](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/uc/intel_guc.h#L375-L395)
+
 显示接管沿用固件模式、线性主平面和双缓冲，并检查固件帧缓冲区是否位于核显 BAR2、
 活动扫描面是否匹配，以及 PSR2 控制与状态。独显承载固件显示或面板仍在自刷新时，
 保留固件显示。RCS 自检通过时，显示回调在 GPU 完成合成后直接从常驻表面复制损伤区

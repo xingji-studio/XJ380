@@ -75,10 +75,11 @@ Region clip(const G2DDriverOperation &op)
 
 } // namespace
 
-G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95)
+G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95,
+                                     SkylakeFirmwareRange firmware)
 {
     if (checked_ || device_.healthy() || pending_.sequence) return G2D_BUSY;
-    G2DStatus result = device_.start(pci, transport, gen95);
+    G2DStatus result = device_.start(pci, transport, gen95, firmware);
     write_serial_fmt("gpu skylake: device start status=%d\n", int(result));
     if (result != G2D_OK)
     {

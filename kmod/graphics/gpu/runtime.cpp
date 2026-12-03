@@ -883,7 +883,7 @@ G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &
                               const gpu::IntelRegisterIo *transport)
 {
     scanout = false;
-    const auto initialized = backend.initialize(pci, transport, true);
+    const auto initialized = backend.initialize(pci, transport, true, {physical, firmware.bytes});
     if (startup) write_serial_fmt("gpu desktop: init step=gen95-initialize status=%d\n", int(initialized));
     if (initialized != G2D_OK) return initialized;
     if (startup) backend.capture_firmware_binding(firmware_binding, firmware.desc, physical, transport);

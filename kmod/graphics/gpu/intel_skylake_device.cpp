@@ -18,6 +18,8 @@ constexpr uint32_t kForcewake = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kRenderWake = 0xa278, kRenderAck = 0xd84;
 constexpr uint32_t kArenaFirst = (128U * 1024 * 1024) / 4096;
 constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
+// Leave the upper graphics addresses reserved for GuC/system MMIO alone.
+constexpr uint32_t kGen95GgttTop = 0xfee00000U / 4096;
 
 void report_first_present(const char *mode, G2DStatus status, const IntelLinearSurface &output, uint32_t regions,
                           uint32_t samples)
@@ -169,7 +171,66 @@ G2DStatus SkylakeGpu::invalidate(void *context)
     return G2D_OK;
 }
 
-G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95)
+G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
+{
+    const uint32_t entries = firmware_table_bytes_ / sizeof(uint64_t);
+    const uint32_t limit = entries < kGen95GgttTop ? entries : kGen95GgttTop;
+    uint32_t firmware_first = 0, firmware_end = 0;
+    const auto &bar = pci_.bars[2];
+    if (bar.memory && bar.address && firmware.bytes)
+    {
+        // Keep the entire boot aperture span, even if a firmware PTE is
+        // temporarily absent. Clip the physical range to the Intel BAR.
+        const uint64_t below_bar = firmware.physical < bar.address ? bar.address - firmware.physical : 0;
+        const uint64_t first_byte = below_bar ? 0 : firmware.physical - bar.address;
+        const uint64_t ggtt_bytes = uint64_t(limit) * 4096;
+        const uint64_t aperture_bytes = bar.bytes < ggtt_bytes ? bar.bytes : ggtt_bytes;
+        if (below_bar < firmware.bytes && first_byte < aperture_bytes)
+        {
+            const uint64_t available = aperture_bytes - first_byte;
+            const uint64_t wanted = firmware.bytes - below_bar;
+            const uint64_t bytes = wanted < available ? wanted : available;
+            firmware_first = uint32_t(first_byte / 4096);
+            firmware_end = uint32_t((first_byte + bytes + 4095) / 4096);
+        }
+    }
+    const auto claim = [&](uint32_t first, uint32_t pages) {
+        const auto status = arena_.initialize(IntelGeneration::Skylake, firmware_table_, firmware_table_bytes_,
+                                              first, pages, invalidate, this, true);
+        write_serial_fmt("gpu intel gen9.5: GGTT workspace first_page=%x pages=%u status=%d\n",
+                         first, pages, int(status));
+        return status;
+    };
+    if (firmware_end <= kArenaFirst || firmware_first >= kArenaFirst + kArenaPages)
+    {
+        const auto status = claim(kArenaFirst, kArenaPages);
+        if (status != G2D_BUSY) return status;
+    }
+
+    // Firmware may occupy only part of the preferred window. Prefer the
+    // first full-size hole, or let the usual allocation checks size the
+    // device's work against the largest smaller hole.
+    uint32_t run = 0, first = 0, pages = 0;
+    for (uint32_t page = kArenaFirst; page < limit; ++page)
+    {
+        if ((page >= firmware_first && page < firmware_end) || (firmware_table_[page] & 1))
+        {
+            run = 0;
+            continue;
+        }
+        ++run;
+        if (run > pages)
+        {
+            first = page + 1 - run;
+            pages = run;
+            if (pages == kArenaPages) break;
+        }
+    }
+    return pages ? claim(first, pages) : G2D_NO_MEMORY;
+}
+
+G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95,
+                           SkylakeFirmwareRange firmware)
 {
     if (acquired_) return G2D_BUSY;
     const bool supported = gen95 ? intel_gen95(pci) != IntelGen95::None : supports(pci);
@@ -244,8 +305,9 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     constexpr uint32_t kGfxMode = 0x2229c;
     if (read(kGfxMode) & ((1U << 15) | (1U << 9))) return G2D_BUSY;
     if (read(0x2203c) & 1) return G2D_BUSY;
-    result = step("ggtt-arena", arena_.initialize(IntelGeneration::Skylake, table, firmware_table_bytes_,
-                                                  kArenaFirst, kArenaPages, invalidate, this));
+    result = step("ggtt-arena", gen95_ ? initialize_gen95_arena(firmware)
+                                     : arena_.initialize(IntelGeneration::Skylake, table, firmware_table_bytes_,
+                                                         kArenaFirst, kArenaPages, invalidate, this));
     if (result != G2D_OK) return result;
     gpu_pci_write32(&pci_, 4, command | 4);
     if ((gpu_pci_read32(&pci_, 4) & 7) != ((command | 4) & 7)) return lose(G2D_DEVICE_LOST);
@@ -633,7 +695,7 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     if (!healthy()) return G2D_DEVICE_LOST;
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
-    result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, arena_,
+    result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, arena_,
                                 desc, aperture_physical, render_enabled_, gen95_);
     if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) return lose(result);
     if (result == G2D_OK)
@@ -679,8 +741,7 @@ void SkylakeGpu::capture_firmware_binding(SkylakeFirmwareBinding &binding, const
     const uint64_t address = aperture_physical - bar.address, bytes = desc.stride_bytes * desc.height;
     const uint64_t ggtt_bytes = uint64_t(firmware_table_bytes_ / 8) * 4096;
     if (address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
-        bytes > ggtt_bytes - address || (address < uint64_t(kArenaFirst + kArenaPages) * 4096 &&
-                                        uint64_t(kArenaFirst) * 4096 < address + bytes) ||
+        bytes > ggtt_bytes - address || arena_.overlaps(address, bytes) ||
         !firmware_aperture_current(address, bytes) || !firmware_copy_linear())
         return;
 
@@ -750,8 +811,7 @@ G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64
     // Linear BCS uses the first pixel's address with cache-line alignment.
     // The matching firmware PTEs can start earlier, at the enclosing page.
     if ((address & 63) || address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
-        bytes > ggtt_bytes - address || (address < uint64_t(kArenaFirst + kArenaPages) * 4096 &&
-                                         uint64_t(kArenaFirst) * 4096 < address + bytes) ||
+        bytes > ggtt_bytes - address || arena_.overlaps(address, bytes) ||
         !firmware_aperture_current(address, bytes) || !firmware_copy_linear())
         return G2D_UNSUPPORTED;
 

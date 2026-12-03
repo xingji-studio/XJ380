@@ -35,8 +35,7 @@ void SkylakeBootDisplay::remember(uint32_t offset, uint32_t value, uint32_t mask
 }
 
 G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
-                                        uint32_t table_bytes, uint32_t private_first, uint32_t private_pages,
-                                        IntelGgtt &arena,
+                                        uint32_t table_bytes, IntelGgtt &arena,
                                         const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render,
                                         bool check_psr2)
 {
@@ -58,8 +57,8 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         bytes > ggtt_bytes - address)
         return reject_display("aperture-range", 0, address, ggtt_bytes);
     const uint32_t first = uint32_t(address / 4096), pages = uint32_t((bytes + 4095) / 4096);
-    if (first < uint64_t(private_first) + private_pages && private_first < uint64_t(first) + pages)
-        return reject_display("private-ggtt-overlap", 0, first, private_first);
+    if (arena.overlaps(address, bytes))
+        return reject_display("private-ggtt-overlap", 0, first, arena.first_page());
 
     const auto     read  = [&](uint32_t offset) { return io.read(io.context, offset); };
     const uint32_t power = read(kPower), dc_state = read(kDcState);
