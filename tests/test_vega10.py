@@ -73,6 +73,12 @@ class Vega10Tests(unittest.TestCase):
     def test_owned_gop_aperture_uses_mec_copy_and_retires(self):
         self.run_harness("gop-copy", self.check_firmware("sos", "mec", "rlc"))
 
+    def test_small_aperture_retains_and_presents_device_surfaces(self):
+        firmware = self.check_firmware("sos", "mec", "rlc")
+        for case in ("dce-small-bar", "gop-copy-small-bar"):
+            with self.subTest(case=case):
+                self.run_harness(case, firmware)
+
     def test_first_device_output_rejects_corruption_after_completed_fence(self):
         firmware = self.check_firmware("sos", "mec", "rlc")
         for case in ("dce-corrupt", "gop-copy-corrupt"):

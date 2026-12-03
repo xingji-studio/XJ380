@@ -165,7 +165,6 @@ bool run_probe()
     constexpr uint32_t map_bytes = (vega10::kMaximumRegister * 4 + 4096) & ~4095U;
     const bool         compute   = probe_mode != VegaMode::Copy;
     const bool         render    = probe_mode == VegaMode::Desktop;
-    const uint64_t     reserve   = render ? kVegaDesktopBytes : kVegaWorkspaceBytes;
     Firmware           psp, first, second;
     if (!psp.read(VegaFirmware::Psp) || !first.read(compute ? VegaFirmware::Mec : VegaFirmware::Sdma0) ||
         !second.read(compute ? VegaFirmware::Rlc : VegaFirmware::Sdma1))
@@ -199,27 +198,27 @@ bool run_probe()
     if (rom.status != G2D_OK) return false;
 
     VegaWorkspace    layout{};
-    const VegaStatus memory = plan_vega_workspace(io, candidate.bars[0].bytes, console, bios, layout, reserve);
+    const VegaStatus memory = plan_vega_workspace(io, candidate.bars[0].bytes, console, bios, layout,
+                                                  render ? &boot_display.desc : nullptr);
     report(memory);
     if (memory.status != G2D_OK) return false;
     void *pixels = nullptr;
-    result       = gpu_mmio_map(&candidate, 0, layout.offset, reserve, &pixels);
+    result       = gpu_mmio_map(&candidate, 0, layout.offset, layout.bytes, &pixels);
     if (result != G2D_OK)
     {
         report({"vram-map", result});
         return false;
     }
-    VegaWorkspace    recheck{};
-    const VegaStatus checked = plan_vega_workspace(io, candidate.bars[0].bytes, console, bios, recheck, reserve);
-    if (!pci_unchanged() || checked.status != G2D_OK || layout.gpu_address != recheck.gpu_address ||
-        layout.physical_address != recheck.physical_address || layout.offset != recheck.offset)
+    const VegaStatus checked = recheck_vega_workspace(io, candidate.bars[0].bytes, console, bios, layout);
+    if (!pci_unchanged() || checked.status != G2D_OK)
     {
         report({"vram-recheck", G2D_DEVICE_LOST});
         return false;
     }
-    const VegaVram workspace{static_cast<volatile uint32_t *>(pixels), layout.gpu_address, reserve};
+    const VegaVram workspace{static_cast<volatile uint32_t *>(pixels), layout.gpu_address, layout.bytes};
     if (compute)
     {
+        if (render) report({"vram-resident-mib", G2D_OK, uint32_t((layout.bytes - kVegaWorkspaceBytes) >> 20)});
         const VegaMecDoorbell notify{static_cast<uint8_t *>(doorbell) + kVegaMecDoorbellOffset, ring_mec};
         const auto test = render ? desktop.initialize(io, notify, workspace, layout.physical_address, psp.layout,
                                                       first.layout, second.layout.image)
@@ -273,18 +272,12 @@ void restart_worker(void *)
     VegaComputeTest test{{"restart-pci-binding", G2D_UNSUPPORTED}};
     if (pci_unchanged())
     {
-        VegaWorkspace observed{};
-        test.result = plan_vega_workspace(desktop_io, candidate.bars[0].bytes, console, desktop_bios, observed,
-                                          kVegaDesktopBytes);
-        if (test.result.status == G2D_OK)
-        {
-            if (observed.gpu_address == desktop_workspace.gpu_address &&
-                observed.physical_address == desktop_workspace.physical_address &&
-                observed.offset == desktop_workspace.offset && observed.vram_bytes == desktop_workspace.vram_bytes)
-                test = desktop.restart();
-            else
-                test.result = {"restart-vram-binding", G2D_UNSUPPORTED};
-        }
+        const auto checked =
+            recheck_vega_workspace(desktop_io, candidate.bars[0].bytes, console, desktop_bios, desktop_workspace);
+        if (checked.status == G2D_OK)
+            test = desktop.restart();
+        else
+            test.result = {"restart-vram-binding", checked.status};
     }
     report(test.result);
     if (test.mec_park.stage) report(test.mec_park);
@@ -313,8 +306,8 @@ bool start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, V
     }
     candidate              = selected;
     probe_mode             = mode;
-    const uint64_t reserve = mode == VegaMode::Desktop ? kVegaDesktopBytes : kVegaWorkspaceBytes;
-    if (!valid_bar(candidate.bars[0], reserve) || !valid_bar(candidate.bars[5], (vega10::kMaximumRegister + 1) * 4) ||
+    if (!valid_bar(candidate.bars[0], kVegaWorkspaceBytes) ||
+        !valid_bar(candidate.bars[5], (vega10::kMaximumRegister + 1) * 4) ||
         (mode != VegaMode::Copy && !valid_bar(candidate.bars[2], kDoorbellMapBytes)))
     {
         report({"pci-bars", G2D_UNSUPPORTED});

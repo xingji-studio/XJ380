@@ -7,6 +7,8 @@ namespace gpu::amd {
 namespace {
 using namespace vega10;
 constexpr uint64_t kMiB              = uint64_t(1) << 20;
+constexpr uint64_t kLegacyVramBytes  = 16 * kMiB;
+constexpr uint64_t kHighVramBytes    = 32 * kMiB;
 constexpr uint32_t kVramLocationMask = 0x00ffffff;
 constexpr uint32_t kAddressMask      = 0xffffff00U;
 constexpr uint32_t kNonlinear        = (0x1fU << 20) | (1U << 16); // Swizzle and address translation.
@@ -162,6 +164,60 @@ bool same_range(VegaVramRange a, VegaVramRange b)
 {
     return a.offset == b.offset && a.bytes == b.bytes;
 }
+
+struct WorkspaceConstraints
+{
+    LinearVram  mapping;
+    PlaneRanges planes[6];
+    uint64_t    limit;
+};
+
+VegaStatus read_workspace_constraints(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop,
+                                      const VegaVbios &bios, WorkspaceConstraints &constraints)
+{
+    auto       &mapping = constraints.mapping;
+    const auto read = inspect_vram(io, mapping);
+    if (read.status != G2D_OK) return read;
+    const uint64_t visible = aperture_bytes < mapping.bytes ? aperture_bytes : mapping.bytes;
+    if ((gop.bytes && !fits(gop, visible)) || (bios.firmware.bytes && !fits(bios.firmware, mapping.bytes)) ||
+        (bios.driver.bytes && !fits(bios.driver, mapping.bytes)))
+        return {"vram-mapping", G2D_UNSUPPORTED, mapping.access};
+    if (!read_planes(io, mapping.base, mapping.bytes, constraints.planes))
+        return {"vram-active-scanout", G2D_UNSUPPORTED};
+    const uint64_t top = mapping.bytes - kHighVramBytes;
+    constraints.limit = visible < top ? visible : top;
+    return {"vram-mapping", G2D_OK};
+}
+
+bool workspace_range_free(VegaVramRange range, VegaVramRange gop, const VegaVbios &bios,
+                          const WorkspaceConstraints &constraints)
+{
+    if (overlaps(range, gop) || overlaps(range, bios.firmware) || overlaps(range, bios.driver)) return false;
+    for (const auto &plane : constraints.planes)
+        if (touches_scanout(plane, range) || overlaps(plane.cursor, range)) return false;
+    return true;
+}
+
+bool workspace_matches(const VegaWorkspace &workspace, const LinearVram &mapping)
+{
+    return workspace.bytes >= kVegaWorkspaceBytes && workspace.bytes <= kVegaDesktopBytes &&
+           !((workspace.offset | workspace.bytes) & (kVegaTmrBytes - 1)) &&
+           fits({workspace.offset, workspace.bytes}, mapping.bytes) && workspace.vram_bytes == mapping.bytes &&
+           workspace.gpu_address == mapping.base + workspace.offset &&
+           workspace.physical_address == mapping.physical + workspace.offset;
+}
+
+uint64_t minimum_desktop_workspace(const G2DSurfaceDesc &desc)
+{
+    const uint64_t pixels = uint64_t(desc.width) * desc.height;
+    // Budget packed, page-aligned storage for the scene, decorated output
+    // and a fullscreen source. Keep the normal cache ceiling at large modes.
+    constexpr uint64_t max_resident = kVegaDesktopBytes - kVegaWorkspaceBytes;
+    if (pixels > max_resident / (3 * 4)) return kVegaDesktopBytes;
+    const uint64_t frame = (pixels * 4 + kVegaVramPageBytes - 1) & ~(kVegaVramPageBytes - 1);
+    const uint64_t bytes = (3 * frame + kVegaTmrBytes - 1) & ~uint64_t(kVegaTmrBytes - 1);
+    return kVegaWorkspaceBytes + (bytes < max_resident ? bytes : max_resident);
+}
 } // namespace
 
 bool parse_vega_vbios(const uint8_t *rom, uint32_t bytes, uint16_t device, VegaVbios &result)
@@ -203,38 +259,51 @@ bool parse_vega_vbios(const uint8_t *rom, uint32_t bytes, uint16_t device, VegaV
 }
 
 VegaStatus plan_vega_workspace(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop, const VegaVbios &bios,
-                               VegaWorkspace &workspace, uint64_t reserve)
+                               VegaWorkspace &workspace, const G2DSurfaceDesc *desktop)
 {
     workspace = {};
-    if (reserve != kVegaWorkspaceBytes && reserve != kVegaDesktopBytes) return {"vram-workspace", G2D_INVALID};
-    LinearVram mapping{};
-    const auto read = inspect_vram(io, mapping);
+    if (desktop && (!desktop->width || !desktop->height)) return {"vram-workspace", G2D_INVALID};
+    WorkspaceConstraints constraints{};
+    const auto          read = read_workspace_constraints(io, aperture_bytes, gop, bios, constraints);
     if (read.status != G2D_OK) return read;
-    const uint64_t bytes   = mapping.bytes;
-    const uint64_t visible = aperture_bytes < bytes ? aperture_bytes : bytes;
-    if ((gop.bytes && !fits(gop, visible)) || (bios.firmware.bytes && !fits(bios.firmware, bytes)) ||
-        (bios.driver.bytes && !fits(bios.driver, bytes)))
-        return {"vram-mapping", G2D_UNSUPPORTED, mapping.access};
 
-    PlaneRanges planes[6]{};
-    if (!read_planes(io, mapping.base, bytes, planes)) return {"vram-active-scanout", G2D_UNSUPPORTED};
-    // Leave the legacy VGA/boot region and the high GPU firmware reservation
-    // untouched. Only map a checked window inside the CPU-visible aperture.
-    const uint64_t limit     = visible < bytes - 32 * kMiB ? visible : bytes - 32 * kMiB;
-    const uint64_t alignment = kVegaTmrBytes;
-    for (uint64_t top = limit & ~(alignment - 1); top >= 16 * kMiB + reserve; top -= alignment)
+    const uint64_t maximum = desktop ? kVegaDesktopBytes : kVegaWorkspaceBytes;
+    const uint64_t minimum = desktop ? minimum_desktop_workspace(*desktop) : kVegaWorkspaceBytes;
+    // Start high as before. Keep the largest available run up to the normal
+    // cache size, excluding each aligned block touched by protected storage.
+    constexpr uint64_t alignment = kVegaTmrBytes;
+    VegaVramRange run{}, best{};
+    for (uint64_t top = constraints.limit & ~(alignment - 1); top > kLegacyVramBytes; top -= alignment)
     {
-        const VegaVramRange candidate{top - reserve, reserve};
-        if (overlaps(candidate, gop) || overlaps(candidate, bios.firmware) || overlaps(candidate, bios.driver))
+        const VegaVramRange block{top - alignment, alignment};
+        if (!workspace_range_free(block, gop, bios, constraints))
+        {
+            run = {};
             continue;
-        bool blocked = false;
-        for (const auto &plane : planes)
-            blocked |= touches_scanout(plane, candidate) || overlaps(plane.cursor, candidate);
-        if (blocked) continue;
-        workspace = {candidate.offset, mapping.base + candidate.offset, mapping.physical + candidate.offset, bytes};
-        return {"vram-workspace", G2D_OK, uint32_t(candidate.offset / kMiB)};
+        }
+        run = {block.offset, run.bytes + alignment};
+        if (run.bytes > best.bytes) best = run;
+        if (best.bytes == maximum) break;
     }
-    return {"vram-workspace", G2D_NO_MEMORY};
+    if (best.bytes < minimum) return {"vram-workspace", G2D_NO_MEMORY, uint32_t(best.bytes / kMiB)};
+    const auto &mapping = constraints.mapping;
+    workspace = {best.offset, mapping.base + best.offset, mapping.physical + best.offset, mapping.bytes, best.bytes};
+    return {"vram-workspace", G2D_OK, uint32_t(best.offset / kMiB)};
+}
+
+VegaStatus recheck_vega_workspace(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop, const VegaVbios &bios,
+                                 const VegaWorkspace &workspace)
+{
+    WorkspaceConstraints constraints{};
+    const auto          read = read_workspace_constraints(io, aperture_bytes, gop, bios, constraints);
+    if (read.status != G2D_OK) return read;
+    const VegaVramRange range{workspace.offset, workspace.bytes};
+    // The CPU mapping and the retained PSP allocation already refer to this
+    // exact range. A new, larger free run nearby is irrelevant on restart.
+    if (!workspace_matches(workspace, constraints.mapping) || range.offset < kLegacyVramBytes ||
+        !fits(range, constraints.limit) || !workspace_range_free(range, gop, bios, constraints))
+        return {"vram-recheck", G2D_UNSUPPORTED};
+    return {"vram-recheck", G2D_OK};
 }
 
 VegaStatus find_vega_firmware_copy(const VegaIo &io, const VegaWorkspace &workspace, VegaVramRange console,
@@ -251,10 +320,8 @@ VegaStatus find_vega_firmware_copy(const VegaIo &io, const VegaWorkspace &worksp
     LinearVram mapping{};
     const auto read = inspect_vram(io, mapping);
     if (read.status != G2D_OK) return read;
-    const VegaVramRange reserved{workspace.offset, kVegaDesktopBytes};
-    if (!fits(console, mapping.bytes) || !fits(reserved, mapping.bytes) || overlaps(console, reserved) ||
-        workspace.vram_bytes != mapping.bytes || workspace.gpu_address != mapping.base + workspace.offset ||
-        workspace.physical_address != mapping.physical + workspace.offset)
+    const VegaVramRange reserved{workspace.offset, workspace.bytes};
+    if (!fits(console, mapping.bytes) || !workspace_matches(workspace, mapping) || overlaps(console, reserved))
         return {"gop-copy-aperture", G2D_UNSUPPORTED};
 
     // The BAR and VMID zero mappings now agree on the VRAM offset. GOP
@@ -276,11 +343,9 @@ VegaStatus find_vega_scanout(const VegaIo &io, const VegaWorkspace &workspace, V
     LinearVram mapping{};
     const auto read = inspect_vram(io, mapping);
     if (read.status != G2D_OK) return read;
-    const VegaVramRange reserved{workspace.offset, kVegaDesktopBytes};
-    if (!fits(console, mapping.bytes) || !fits(reserved, mapping.bytes) || (console.offset & 255U) ||
-        overlaps(console, reserved) || workspace.vram_bytes != mapping.bytes ||
-        workspace.gpu_address != mapping.base + workspace.offset ||
-        workspace.physical_address != mapping.physical + workspace.offset)
+    const VegaVramRange reserved{workspace.offset, workspace.bytes};
+    if (!fits(console, mapping.bytes) || (console.offset & 255U) || !workspace_matches(workspace, mapping) ||
+        overlaps(console, reserved))
         return {"dce-aperture", G2D_UNSUPPORTED};
 
     PlaneRanges planes[6]{};

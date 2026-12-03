@@ -45,6 +45,7 @@ struct Model
     VegaFirmwareLayout                                     firmware{};
     VegaFirmwareLayout                                     sdma[2]{};
     VegaFirmwareLayout                                     mec{}, rlc{};
+    uint64_t                                               workspace_gpu{kAddress}, workspace_physical{kPhysical};
     uint64_t                                               time{}, sdma_rptr{};
     uint32_t command_writes{}, sdma_kicks{}, boot_writes{}, flushes{}, invalidate_count{};
     uint32_t packets{}, fills{}, copies{}, fences{};
@@ -69,7 +70,7 @@ struct Model
 
     VegaVram span()
     {
-        return {vram.data(), kAddress, vram.size() * 4};
+        return {vram.data(), workspace_gpu, vram.size() * 4};
     }
     VegaIo io()
     {
@@ -96,15 +97,15 @@ struct Model
     uint32_t *memory(uint64_t address, uint32_t bytes)
     {
         assert((address & 3) == 0 && bytes && !(bytes & 3));
-        if (address < kAddress)
+        if (address < workspace_gpu)
         {
             constexpr uint64_t start = kVramBase + kConsoleOffset;
             assert(address >= start && address - start <= scanout.size() * 4);
             assert(bytes <= scanout.size() * 4 - (address - start));
             return scanout.data() + (address - start) / 4;
         }
-        assert(address - kAddress <= vram.size() * 4 && bytes <= vram.size() * 4 - (address - kAddress));
-        return vram.data() + (address - kAddress) / 4;
+        assert(address - workspace_gpu <= vram.size() * 4 && bytes <= vram.size() * 4 - (address - workspace_gpu));
+        return vram.data() + (address - workspace_gpu) / 4;
     }
 
     static uint64_t address(uint32_t lo, uint32_t hi)
@@ -129,8 +130,8 @@ struct Model
         ++command_writes;
         if (command[2] == 5)
         {
-            assert(command_writes == 1 && address(command[7], command[8]) == kAddress);
-            assert(command[9] == 4 * kMiB && command[10] == 2 && address(command[11], command[12]) == kPhysical);
+            assert(command_writes == 1 && address(command[7], command[8]) == workspace_gpu);
+            assert(command[9] == 4 * kMiB && command[10] == 2 && address(command[11], command[12]) == workspace_physical);
             tmr = true;
         }
         else
@@ -160,7 +161,7 @@ struct Model
             }
             assert(payload.data && command[9] == payload.bytes);
             assert(!memcmp(payload.data, memory(address(command[7], command[8]), payload.bytes), payload.bytes));
-            const uint64_t loaded = kAddress + 0x40000U * (command_writes - 2);
+            const uint64_t loaded = workspace_gpu + 0x40000U * (command_writes - 2);
             command[218]          = uint32_t(loaded);
             command[219]          = uint32_t(loaded >> 32);
         }
@@ -508,7 +509,7 @@ void test_scanout_binding()
     Model                gpu;
     const G2DSurfaceDesc desc{1920, 1080, 2048 * 4, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
     const VegaVramRange  console{kConsoleOffset, desc.stride_bytes * desc.height};
-    const VegaWorkspace  workspace{kAddress - kVramBase, kAddress, kPhysical, 8192 * kMiB};
+    const VegaWorkspace  workspace{kAddress - kVramBase, kAddress, kPhysical, 8192 * kMiB, kVegaDesktopBytes};
     seed_dce_plane(gpu, 0, desc);
     VegaScanout output{};
     auto        inspect = [&] { return find_vega_scanout(gpu.io(), workspace, console, desc, output).status; };
@@ -604,12 +605,33 @@ void test_memory()
     gpu.regs[plane + 7]                  = 1;
     VegaWorkspace       plan{};
     const VegaVramRange gop{0, 8 * kMiB};
+    const G2DSurfaceDesc desktop{1920, 1080, 2048 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(plan_vega_workspace(gpu.io(), 256 * kMiB, gop, bios, plan).status == G2D_OK);
-    assert(plan.offset == 232 * kMiB && plan.gpu_address == 0x100000000ULL + plan.offset &&
+    assert(plan.bytes == kVegaWorkspaceBytes && plan.offset == 232 * kMiB &&
+           plan.gpu_address == 0x100000000ULL + plan.offset &&
            plan.physical_address == 0x80000000ULL + plan.offset);
-    assert(plan_vega_workspace(gpu.io(), 256 * kMiB, gop, bios, plan, kVegaDesktopBytes).status == G2D_OK);
-    assert(plan.offset == 104 * kMiB && plan.offset + kVegaDesktopBytes == 240 * kMiB);
-    assert(plan_vega_workspace(gpu.io(), 128 * kMiB, gop, bios, plan, kVegaDesktopBytes).status == G2D_NO_MEMORY);
+    assert(plan_vega_workspace(gpu.io(), 256 * kMiB, gop, bios, plan, &desktop).status == G2D_OK);
+    assert(plan.offset == 104 * kMiB && plan.bytes == kVegaDesktopBytes);
+    assert(plan_vega_workspace(gpu.io(), 128 * kMiB, gop, bios, plan, &desktop).status == G2D_OK);
+    assert(plan.offset == 16 * kMiB && plan.bytes == 112 * kMiB);
+    const G2DSurfaceDesc uhd{3840, 2160, 16384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(plan_vega_workspace(gpu.io(), 128 * kMiB, gop, bios, plan, &uhd).status == G2D_OK);
+    assert(plan.offset == 16 * kMiB && plan.bytes == 112 * kMiB);
+    const auto shortfall = plan_vega_workspace(gpu.io(), 64 * kMiB, gop, bios, plan, &uhd);
+    assert(shortfall.status == G2D_NO_MEMORY && shortfall.detail == 48 && !plan.bytes);
+
+    // A 4-byte firmware reservation inside a block excludes that entire
+    // block. Keep the larger lower gap, even if a new upper span later opens.
+    auto split = bios;
+    split.firmware = {76 * kMiB + 4, 4};
+    assert(plan_vega_workspace(gpu.io(), 128 * kMiB, gop, split, plan, &desktop).status == G2D_OK);
+    assert(plan.offset == 16 * kMiB && plan.bytes == 60 * kMiB);
+    assert(recheck_vega_workspace(gpu.io(), 128 * kMiB, gop, bios, plan).status == G2D_OK);
+    assert(recheck_vega_workspace(gpu.io(), 72 * kMiB, gop, bios, plan).status == G2D_UNSUPPORTED);
+    gpu.regs[plane + 0x12] = 64 * kMiB;
+    gpu.regs[plane + 0x17] = 1;
+    assert(recheck_vega_workspace(gpu.io(), 128 * kMiB, gop, bios, plan).status == G2D_UNSUPPORTED);
+    gpu.regs[plane + 0x12] = gpu.regs[plane + 0x17] = 0;
     gpu.regs[plane + 1] |= 1U << 20;
     assert(plan_vega_workspace(gpu.io(), 256 * kMiB, gop, bios, plan).status == G2D_UNSUPPORTED);
     gpu.regs[plane + 1] = 2;
@@ -786,22 +808,11 @@ void compute_probe(const std::string &dir)
 
 enum class DesktopOutput { CpuGop, Dce, GpuGop };
 
-void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_output = false)
+void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_output, bool limited_bar)
 {
     const auto boot = firmware_bytes(dir, VegaFirmware::Psp);
     const auto mec  = firmware_bytes(dir, VegaFirmware::Mec);
     const auto rlc  = firmware_bytes(dir, VegaFirmware::Rlc);
-    Model      gpu(kVegaDesktopBytes);
-    gpu.regs[kMecControl] = 0x50000000;
-    assert(parse_vega_firmware(VegaFirmware::Psp, boot.data(), uint32_t(boot.size()), gpu.firmware));
-    assert(parse_vega_firmware(VegaFirmware::Mec, mec.data(), uint32_t(mec.size()), gpu.mec));
-    assert(parse_vega_firmware(VegaFirmware::Rlc, rlc.data(), uint32_t(rlc.size()), gpu.rlc));
-    VegaBackend backend;
-    const auto  checked =
-        backend.initialize(gpu.io(), gpu.doorbell(), gpu.span(), kPhysical, gpu.firmware, gpu.mec, gpu.rlc.image);
-    assert(checked.result.status == G2D_OK && checked.completed_batches == 2 && checked.verified_words == 2048);
-    assert(!gpu.kernel_ring && gpu.mec_kicks == 2 && gpu.hqd(kHqdActive) == 1);
-    assert(backend.install() == G2D_OK);
 
     const bool direct = mode == DesktopOutput::Dce;
     const bool device_output = mode != DesktopOutput::CpuGop;
@@ -812,6 +823,31 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     const G2DSurfaceDesc input{width, height, input_pitch, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
     const G2DSurfaceDesc target{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     const G2DSurfaceDesc output{width, height, output_pitch, target.format, target.alpha_mode};
+    const VegaVramRange console{kConsoleOffset, output_pitch * height};
+    Model              gpu(0);
+    if (direct)
+        seed_dce_plane(gpu, 0, output);
+    else
+        seed_vram_mapping(gpu);
+    const uint64_t aperture = limited_bar ? 128 * kMiB : kAddress - kVramBase + kVegaDesktopBytes;
+    VegaWorkspace  workspace{};
+    assert(plan_vega_workspace(gpu.io(), aperture, device_output ? console : VegaVramRange{}, {}, workspace,
+                               &output).status == G2D_OK);
+    assert(workspace.bytes == (limited_bar ? 60 * kMiB : kVegaDesktopBytes));
+    gpu.vram.resize(workspace.bytes / 4);
+    gpu.workspace_gpu      = workspace.gpu_address;
+    gpu.workspace_physical = workspace.physical_address;
+    gpu.regs[kMecControl]  = 0x50000000;
+    assert(parse_vega_firmware(VegaFirmware::Psp, boot.data(), uint32_t(boot.size()), gpu.firmware));
+    assert(parse_vega_firmware(VegaFirmware::Mec, mec.data(), uint32_t(mec.size()), gpu.mec));
+    assert(parse_vega_firmware(VegaFirmware::Rlc, rlc.data(), uint32_t(rlc.size()), gpu.rlc));
+    VegaBackend backend;
+    const auto  checked = backend.initialize(gpu.io(), gpu.doorbell(), gpu.span(), workspace.physical_address,
+                                             gpu.firmware, gpu.mec, gpu.rlc.image);
+    assert(checked.result.status == G2D_OK && checked.completed_batches == 2 && checked.verified_words == 2048);
+    assert(!gpu.kernel_ring && gpu.mec_kicks == 2 && gpu.hqd(kHqdActive) == 1);
+    assert(backend.install() == G2D_OK);
+
     std::vector<uint8_t> input_pixels(input_pitch * height), screen(output_pitch * height, 0xd1);
     std::vector<uint8_t> reference = screen;
     for (unsigned i = 0; i < input_pixels.size(); ++i)
@@ -828,16 +864,16 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(g2d_surface_wrap(&dst_view, &output, visible, screen.size(), G2D_ACCESS_WRITE) == G2D_OK);
     assert(g2d_surface_wrap(&expected, &output, reference.data(), reference.size(), G2D_ACCESS_READ_WRITE) == G2D_OK);
     assert(backend.configure_display(dst_view) == G2D_OK);
-    const VegaWorkspace workspace{kAddress - kVramBase, kAddress, kPhysical, 8192 * kMiB};
-    const VegaVramRange console{kConsoleOffset, output_pitch * height};
+    auto shortened = workspace;
+    shortened.bytes -= 4 * kMiB;
+    assert(backend.configure_scanout(shortened, console).status == G2D_INVALID);
+    assert(backend.configure_firmware_copy(shortened, console).status == G2D_INVALID);
     if (direct)
     {
-        seed_dce_plane(gpu, 0, output);
         assert(backend.configure_scanout(workspace, console).status == G2D_OK && backend.direct_scanout());
     }
     else
     {
-        seed_vram_mapping(gpu);
         assert(backend.configure_scanout(workspace, console).status == G2D_UNSUPPORTED);
         assert(backend.configure_firmware_copy(workspace, {}).status == G2D_UNSUPPORTED);
         assert(!backend.device_display_copy());
@@ -963,6 +999,24 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(g2d_device_stats(&after) == G2D_OK && after.native_batches == before.native_batches + 1 &&
            after.cache_hits > before.cache_hits && after.upload_bytes == before.upload_bytes + 8 &&
            after.resident_surfaces == 2 && !after.download_bytes);
+
+    if (limited_bar)
+    {
+        // 64 MiB is smaller than the ABI cache limit and larger than this
+        // card's arena. An impossible request must not evict warm surfaces.
+        constexpr uint32_t size = 4096;
+        const G2DSurfaceDesc too_large{size, size, size * 4, target.format, target.alpha_mode};
+        G2DSurface *oversized = nullptr;
+        assert(g2d_surface_create_device_target(&too_large, &oversized) == G2D_OK);
+        const G2DCommand impossible{sizeof(G2DCommand), G2D_OP_FILL, 0, oversized, nullptr, {0, 0, size, size},
+                                    0, 0, {}, 0};
+        retire(draw(&impossible, 1), G2D_NO_MEMORY, 0);
+        G2DDeviceStats rejected{};
+        assert(g2d_device_stats(&rejected) == G2D_OK && rejected.resident_surfaces == after.resident_surfaces &&
+               rejected.cache_evictions == after.cache_evictions && gpu.mec_kicks == completed);
+        g2d_surface_release(oversized);
+        printf("PASS %s 128 MiB BAR: 52 MiB resident, oversized draw rejected without eviction\n", label);
+    }
 
     read_app_context = true;
     verify_gpu_region_read(canvas, expected, {2, 3, 11, 5}, label);
@@ -1149,12 +1203,14 @@ int main(int argc, char **argv)
     {
         const std::string scenario = argv[1];
         if (scenario == "desktop" || scenario == "dce" || scenario == "gop-copy" ||
-            scenario == "dce-corrupt" || scenario == "gop-copy-corrupt")
+            scenario == "dce-corrupt" || scenario == "gop-copy-corrupt" ||
+            scenario == "dce-small-bar" || scenario == "gop-copy-small-bar")
         {
+            const bool dce = scenario == "dce" || scenario == "dce-corrupt" || scenario == "dce-small-bar";
             const auto mode = scenario == "desktop" ? DesktopOutput::CpuGop
-                              : (scenario == "dce" || scenario == "dce-corrupt") ? DesktopOutput::Dce
-                                                                                : DesktopOutput::GpuGop;
-            desktop_probe(argv[2], mode, scenario == "dce-corrupt" || scenario == "gop-copy-corrupt");
+                              : dce ? DesktopOutput::Dce : DesktopOutput::GpuGop;
+            desktop_probe(argv[2], mode, scenario == "dce-corrupt" || scenario == "gop-copy-corrupt",
+                          scenario == "dce-small-bar" || scenario == "gop-copy-small-bar");
             std::cout << "PASS Vega10 device frames, retained VRAM, sparse uploads, " << scenario
                       << " regions and late recovery\n";
         }

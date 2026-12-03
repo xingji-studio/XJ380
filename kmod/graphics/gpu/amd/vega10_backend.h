@@ -67,6 +67,7 @@ class VegaBackend {
     static G2DStatus present_regions(void *, void *, const G2DSurfaceDesc *, const G2DRect *, uint32_t);
 
     Surface       *find(void *object) const;
+    bool           owns_workspace(const VegaWorkspace &workspace) const;
     G2DStatus      encode(const G2DDriverOperation &op, VegaPixels &job) const;
     G2DStatus      present_device_output(const Surface &surface, const G2DRect *regions, uint32_t count);
     void           read_pixels(const Surface &surface, const G2DRect &rect, const G2DSurfaceView &view, uint32_t x,

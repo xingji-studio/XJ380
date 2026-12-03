@@ -8,7 +8,6 @@ extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
 
 namespace gpu::amd {
 namespace {
-constexpr uint64_t kPage = 4096;
 static_assert(G2D_MAX_COMMANDS == kVegaMecBatch);
 static_assert(kVegaDesktopBytes - kVegaWorkspaceBytes == G2D_DEVICE_CACHE_BYTES);
 
@@ -18,6 +17,11 @@ bool supported(const G2DSurfaceDesc &desc)
            desc.stride_bytes >= uint64_t(desc.width) * 4 && desc.stride_bytes <= __SIZE_MAX__ / desc.height &&
            (desc.format == G2D_BGRA8888 || desc.format == G2D_RGBA8888) &&
            (desc.alpha_mode == G2D_ALPHA_STRAIGHT || desc.alpha_mode == G2D_ALPHA_OPAQUE);
+}
+
+uint64_t resident_size(const G2DSurfaceDesc &desc)
+{
+    return (uint64_t(desc.width) * desc.height * 4 + kVegaVramPageBytes - 1) & ~(kVegaVramPageBytes - 1);
 }
 
 bool region_in(const G2DSurfaceDesc &desc, const G2DRect &rect)
@@ -75,12 +79,13 @@ VegaComputeTest VegaBackend::initialize(const VegaIo &io, VegaMecDoorbell doorbe
                                         uint64_t physical, const VegaFirmwareLayout &boot,
                                         const VegaFirmwareLayout &mec, VegaPayload rlc)
 {
-    if (ready_ || queue_.published() || psp_.published() || workspace.bytes != kVegaDesktopBytes)
+    if (ready_ || queue_.published() || psp_.published() || workspace.bytes <= kVegaWorkspaceBytes ||
+        workspace.bytes > kVegaDesktopBytes || (workspace.bytes & (kVegaTmrBytes - 1)))
         return VegaComputeTest{
             {"mec-desktop-memory", G2D_INVALID}
         };
     const auto scratch = workspace.slice(0, kVegaWorkspaceBytes);
-    const auto pixels  = workspace.slice(kVegaWorkspaceBytes, G2D_DEVICE_CACHE_BYTES);
+    const auto pixels  = workspace.slice(kVegaWorkspaceBytes, workspace.bytes - kVegaWorkspaceBytes);
     auto       test    = start_vega_compute(io, doorbell, scratch, pixels, physical, boot, mec, rlc, psp_, queue_);
     if (test.result.status != G2D_OK && queue_.published()) test.mec_park = stop();
     if (psp_.published() && (!test.mec_park.stage || test.mec_park.status == G2D_OK)) test.psp_park = psp_.park();
@@ -165,7 +170,8 @@ VegaComputeTest VegaBackend::restart()
 
 G2DStatus VegaBackend::query(void *context, const G2DCommand *command)
 {
-    if (!from(context).ready_) return G2D_DEVICE_LOST;
+    const auto &self = from(context);
+    if (!self.ready_) return G2D_DEVICE_LOST;
     if (!command || command->struct_size < sizeof(*command)) return G2D_INVALID;
     const bool fill = command->type == G2D_OP_FILL;
     if (!supports_op(command->type, command->mode, command->alpha_threshold) ||
@@ -179,6 +185,10 @@ G2DStatus VegaBackend::query(void *context, const G2DCommand *command)
         (command->type == G2D_OP_COMPOSITE &&
          (target.alpha_mode != G2D_ALPHA_STRAIGHT || source.alpha_mode != G2D_ALPHA_STRAIGHT)))
         return G2D_UNSUPPORTED;
+    // The core retries fragmented allocations by evicting cached surfaces.
+    // Reject a surface that cannot fit even in an empty arena before that retry.
+    if (resident_size(target) > self.pixels_.bytes || (!fill && resident_size(source) > self.pixels_.bytes))
+        return G2D_NO_MEMORY;
     return G2D_OK;
 }
 
@@ -207,7 +217,7 @@ G2DStatus VegaBackend::create(void *context, const G2DSurfaceDesc *desc, void **
 
     // A stable device object has its own packed VRAM allocation even when
     // the managed surface has a different host pitch or no CPU pixels.
-    const uint64_t bytes  = (uint64_t(desc->width) * desc->height * 4 + kPage - 1) & ~(kPage - 1);
+    const uint64_t bytes  = resident_size(*desc);
     uint64_t       offset = 0;
     Surface      **link   = &self.live_;
     while (*link && bytes > (*link)->offset - offset)
@@ -402,9 +412,16 @@ G2DStatus VegaBackend::configure_display(const G2DSurfaceView &framebuffer)
     return G2D_OK;
 }
 
+bool VegaBackend::owns_workspace(const VegaWorkspace &workspace) const
+{
+    return workspace.gpu_address == pixels_.address - kVegaWorkspaceBytes &&
+           workspace.bytes == kVegaWorkspaceBytes + pixels_.bytes;
+}
+
 VegaStatus VegaBackend::configure_scanout(const VegaWorkspace &workspace, VegaVramRange console)
 {
-    if (!ready_ || !framebuffer_.pixels || device_display_copy()) return {"dce-configure", G2D_INVALID};
+    if (!ready_ || !framebuffer_.pixels || device_display_copy() || !owns_workspace(workspace))
+        return {"dce-configure", G2D_INVALID};
     if (reinterpret_cast<uintptr_t>(framebuffer_.pixels) & 3) return {"dce-aperture", G2D_UNSUPPORTED};
     VegaScanout target{};
     const auto  result = find_vega_scanout(io_, workspace, console, framebuffer_.desc, target);
@@ -420,7 +437,7 @@ VegaStatus VegaBackend::configure_scanout(const VegaWorkspace &workspace, VegaVr
 VegaStatus VegaBackend::configure_firmware_copy(const VegaWorkspace &workspace, VegaVramRange console)
 {
     if (!ready_ || !framebuffer_.pixels || device_display_copy() || console.bytes > framebuffer_.bytes ||
-        workspace.gpu_address != pixels_.address - kVegaWorkspaceBytes)
+        !owns_workspace(workspace))
         return {"gop-copy-configure", G2D_INVALID};
     if (reinterpret_cast<uintptr_t>(framebuffer_.pixels) & 3) return {"gop-copy-aperture", G2D_UNSUPPORTED};
     VegaOutputBuffer target{};
