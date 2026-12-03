@@ -1867,6 +1867,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     {
         const G2DStatus result = g2d_fence_poll(state.pending);
         if (result == G2D_PENDING) return;
+        const bool scanout_busy = result == G2D_BUSY && graphics_gpu_live_paint_enabled();
         bool panel_out_of_memory = false;
         if (G2DFence *merge = state.pending_optional_overlay)
         {
@@ -1875,15 +1876,18 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
             state.pending_optional_overlay = nullptr;
         }
         log_frame_complete(gpu_now_ns(), panel_out_of_memory ? G2D_NO_MEMORY : result, true);
-        graphics_perf_end(GFXPERF_PRESENT_FENCE, state.pending_performance, 0, result == G2D_OK);
+        if (scanout_busy)
+            graphics_perf_cancel(GFXPERF_PRESENT_FENCE, state.pending_performance);
+        else
+            graphics_perf_end(GFXPERF_PRESENT_FENCE, state.pending_performance, 0, result == G2D_OK);
         state.pending_performance = {};
         g2d_fence_release(state.pending);
         state.pending = nullptr;
-        if (panel_out_of_memory)
+        if (scanout_busy || panel_out_of_memory)
         {
-            // Scanout never ran. Preserve the resident scene and retry
-            // decoration from it when the display service is next due.
-            state.overlay_output_valid = false;
+            // No scanout was confirmed. Keep the resident scene, including
+            // patches already merged, and retry with the current damage and panel.
+            if (panel_out_of_memory) state.overlay_output_valid = false;
             state.overlay_generation = ~uint64_t(0);
         }
         else if (result != G2D_OK)

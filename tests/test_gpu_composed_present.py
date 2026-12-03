@@ -79,6 +79,9 @@ class ComposedPresentTests(unittest.TestCase):
     def test_direct_frame_cursor_and_timing_handoff(self):
         self.run_runtime(["cursor", "timing", "nvidia-handoff", "vega-handoff", "full-repaint"])
 
+    def test_queued_native_scanout_retries_busy(self):
+        self.run_runtime(["queued-scanout-busy"])
+
 
 if __name__ == "__main__":
     unittest.main()

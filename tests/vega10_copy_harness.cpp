@@ -958,10 +958,22 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
 
     if (direct)
     {
+        const auto caps = g2d_driver_capabilities();
         gpu.regs[kDcePlane + 0x10] = 4;
         assert(g2d_present_surface(canvas) == G2D_BUSY && gpu.mec_kicks == completed && visible_matches());
+        G2DFence *pending = nullptr;
+        assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
+        retire(pending, G2D_BUSY, 0);
+        assert(gpu.mec_kicks == completed && visible_matches() && g2d_driver_capabilities() == caps);
         gpu.regs[kDcePlane + 0x10] = 0;
         assert(backend.firmware_output_status() == G2D_OK);
+        // The retry copies a complete frame, including the pixel previously
+        // changed through the CPU alias between two sparse updates.
+        reference[middle] ^= 0x7f;
+        assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
+        retire(pending, G2D_OK, 0);
+        assert(gpu.mec_kicks == completed + 1 && visible_matches() && g2d_driver_capabilities() == caps);
+        std::puts("PASS Vega10 DCE queued BUSY before DMA, followed by exact scanout after latch");
     }
 
     read_app_context = true;

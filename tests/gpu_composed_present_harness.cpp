@@ -1489,10 +1489,107 @@ void full_repaint_with_pending_output(uint16_t vendor, uint32_t format)
     std::printf("PASS cropped fbdev vendor=%04x reused patch surfaces and bounded large or failed staging\n",
                 unsigned(vendor));
 }
+
+void queued_scanout_busy(uint16_t vendor, bool suppress_panel)
+{
+    state = {};
+    state.pci.vendor = vendor;
+    live_paint_enabled = true;
+    framebuffer_version = overlay_version = 1;
+    overlay_visible = permission_displayed = damage_pending = native_present_busy = false;
+    recoveries = resync_requests = 0;
+    native_format = G2D_RGBA8888;
+    FakeDevice device;
+    device.install_native(true, true);
+    device.fail_download = true;
+    const G2DDisplayRegionOps ops{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), native_present, native_present_damage},
+        native_present_regions};
+    assert(g2d_register_display(&device, &ops.display) == G2D_OK);
+    std::vector<uint8_t> mirror(width * height * 4);
+    state.mirror = {mirror.data(), width, width, height, PixelFormat::kRGBR};
+    state.surface = surface(native_format, width, height);
+    G2DSurface *scene = surface(native_format, width, height);
+    const auto full = fill(scene, background);
+    G2DFence *rendered = nullptr;
+    assert(g2d_submit_device_frame(&full, 1, nullptr, 0, &rendered) == G2D_OK);
+    pump(rendered);
+    g2d_fence_release(rendered);
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK && device.presents == 1);
+
+    auto publish = [&](const G2DRect &rect, G2DColor color) {
+        G2DSurfaceView view = mirror_view();
+        view.access = G2D_ACCESS_WRITE;
+        assert(g2d_fill_rect(&view, &rect, color) == G2D_OK);
+        published_damage = {uint32_t(rect.x), uint32_t(rect.y), uint32_t(rect.x) + rect.width,
+                            uint32_t(rect.y) + rect.height};
+        damage_pending = true;
+        ++framebuffer_version;
+    };
+    const G2DRect first{6, 7, 4, 3}, late{41, 34, 5, 2};
+    const G2DColor first_color{119, 9, 151, 255}, late_color{23, 173, 67, 255};
+    publish(first, first_color);
+    if (suppress_panel)
+    {
+        overlay_visible = true;
+        paint_panel(overlay_color);
+    }
+    native_present_busy = true;
+    clock_ns += 20000000;
+    graphics_gpu_service();
+    assert(state.pending && !state.overlay_pending);
+    pump(state.pending, G2D_BUSY);
+    const auto submissions = device.native_submits;
+    const auto generation = g2d_surface_content_version(scene);
+    graphics_gpu_service();
+    if (state.output != Output::Accelerated)
+        std::fprintf(stderr, "queued scanout busy vendor=%04x entered recovery\n", unsigned(vendor));
+    assert(state.output == Output::Accelerated && state.composed_surface == scene);
+    assert(g2d_driver_capabilities() && !state.present_stats.present_failures && !recoveries && !resync_requests);
+    assert(!state.pending && !state.overlay_pending && device.presents == 1);
+    check_pixel(device, first.x, first.y, background);
+
+    if (suppress_panel)
+    {
+        // The pending layer merge has completed. Suppress its panel and
+        // consume the framebuffer write that arrived during the retry.
+        permission_displayed = true;
+        publish(late, late_color);
+    }
+    native_present_busy = false;
+    service_display();
+    assert(state.framebuffer_generation == framebuffer_version && !damage_pending);
+    assert(state.output == Output::Accelerated && state.composed_surface == scene && !state.overlay_output_valid);
+    assert(device.presents == 2 && !device.downloads && !state.present_stats.present_failures && !recoveries);
+    assert(device.native_submits == submissions + unsigned(suppress_panel));
+    assert(g2d_surface_content_version(scene) == generation + unsigned(suppress_panel));
+    assert(native_regions.count == 1 && native_regions.regions[0].width == width &&
+           native_regions.regions[0].height == height);
+    check_pixel(device, first.x, first.y, first_color);
+    check_pixel(device, late.x, late.y, suppress_panel ? late_color : background);
+    check_pixel(device, 45, 40, background);
+    check_pixel(device, 20, 21, background);
+    graphics_gpu_invalidate_composed_scene();
+    g2d_surface_release(scene);
+    g2d_surface_release(state.overlay_surface);
+    g2d_surface_release(state.overlay_output);
+    g2d_surface_release(state.surface);
+    device.remove();
+    assert(!live_allocations);
+    std::printf("PASS queued scanout retry vendor=%04x late_patch=%d native_output=1 recoveries=0 readbacks=0\n",
+                unsigned(vendor), suppress_panel);
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "queued-scanout-busy") == 0)
+    {
+        queued_scanout_busy(0x1002, false);
+        queued_scanout_busy(0x10de, true);
+        queued_scanout_busy(0x8086, false);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "full-repaint") == 0)
     {
         full_repaint_with_pending_output(0x10de, G2D_BGRA8888);
