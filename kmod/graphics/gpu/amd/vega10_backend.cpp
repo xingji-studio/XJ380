@@ -453,8 +453,9 @@ G2DStatus VegaBackend::firmware_output_status() const
         VegaScanout observed{};
         const auto result = find_vega_scanout(io_, workspace_, console_, framebuffer_.desc, observed);
         if (result.status == G2D_BUSY) return G2D_BUSY;
-        if (result.status != G2D_OK || observed.address != scanout_.address || observed.bytes != scanout_.bytes ||
-            observed.heads != scanout_.heads)
+        // The command writes a VRAM range. A different head can scan the
+        // same range once its address and layout have been checked again.
+        if (result.status != G2D_OK || observed.address != scanout_.address || observed.bytes != scanout_.bytes)
             return G2D_DEVICE_LOST;
     }
     if (firmware_copy_.bytes)

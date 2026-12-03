@@ -498,14 +498,20 @@ gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
     return patch;
 }
 
+G2DStatus firmware_binding_status()
+{
+    if (state.pci.vendor == gpu::nvidia::kVendor)
+        return static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
+    if (state.pci.vendor == gpu::amd::kVendor)
+        return static_cast<gpu::amd::VegaBackend *>(state.renderer)->firmware_output_status();
+    return G2D_OK;
+}
+
 G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *damage,
                            const gpu::DisplayPatch &panel)
 {
-    if (state.pci.vendor == gpu::nvidia::kVendor)
-    {
-        const auto binding = static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
-        if (binding != G2D_OK) return state.output == Output::FirmwareCpu ? G2D_BUSY : binding;
-    }
+    const auto binding = firmware_binding_status();
+    if (binding != G2D_OK) return state.output == Output::FirmwareCpu ? G2D_BUSY : binding;
     G2DRect area{0, 0, input.desc.width, input.desc.height};
     if (damage)
     {
@@ -567,19 +573,13 @@ G2DStatus start_cpu_output()
                      : (state.haswell.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST);
         if (result == G2D_OK) state.output = Output::FirmwareCpu;
     }
-    else if (state.pci.vendor == gpu::nvidia::kVendor)
+    else if (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor)
     {
-        // CE is retired above. Confirm the CPU alias of the old console too.
-        result = static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
+        // Keep waiting with the renderer retired until the retained console
+        // can safely receive the rebuilt CPU frame.
+        result = firmware_binding_status();
         if (result != G2D_OK) return G2D_BUSY;
         state.output = Output::FirmwareCpu;
-    }
-    else if (state.pci.vendor == gpu::amd::kVendor)
-    {
-        auto &backend = *static_cast<gpu::amd::VegaBackend *>(state.renderer);
-        result = backend.firmware_output_status();
-        if (result == G2D_BUSY) return result; // The retired renderer can wait for the scanout update to settle.
-        if (result == G2D_OK) state.output = Output::FirmwareCpu;
     }
     else
     {
@@ -822,7 +822,9 @@ void service_vega_restart(uint64_t now)
             state.retry_after = now + delays[state.restart_attempts];
             return;
         }
-        if (now < state.retry_after) return;
+        // A temporary scanout change can make the last CPU frame invisible.
+        // Wait for the binding before spending a hardware restart attempt.
+        if (now < state.retry_after || backend.firmware_output_status() != G2D_OK) return;
         state.retry_after = 0;
         ++state.restart_attempts;
         state.vega_restart_pending = gpu::amd::start_vega_restart();
@@ -2342,8 +2344,8 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         }
         if (result != G2D_OK)
         {
-            if (result == G2D_BUSY && state.pci.vendor == gpu::nvidia::kVendor &&
-                state.output == Output::FirmwareCpu)
+            if (result == G2D_BUSY && state.output == Output::FirmwareCpu &&
+                (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor))
             {
                 // This attempt consumed its damage record. Force the next
                 // usable binding to publish the full mirror, including newer writes.

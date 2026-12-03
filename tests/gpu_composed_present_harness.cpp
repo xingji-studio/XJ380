@@ -309,6 +309,8 @@ namespace gpu::amd {
 inline constexpr uint16_t kVendor = 0x1002;
 struct VegaBackend
 {
+    G2DStatus binding{G2D_OK};
+    G2DStatus firmware_output_status() const { return binding; }
     bool direct_scanout() const { return true; }
     bool device_display_copy() const { return true; }
     bool can_restart() const { assert(!vega_worker_pending); return vega_channels_retired; }
@@ -1111,6 +1113,7 @@ void vega_display_handoff()
         live_paint_enabled = false;
         vega_startup_status = G2D_PENDING;
         vega_register_status = vega_install_status = G2D_OK;
+        gpu::amd::vega.binding = G2D_OK;
         perf_renderer_vendor = perf_renderer_device = 0;
         clock_ns = 100;
         mirror_ok = true;
@@ -1195,6 +1198,7 @@ void vega_display_handoff()
         // publication, the next GOP copy must publish the whole scene.
         retired();
         state.pci.vendor = vendor;
+        if (vendor == gpu::nvidia::kVendor) state.renderer = &gpu::nvidia::blackwell;
         uint8_t mirror[(width + 4) * height * 4]{};
         uint8_t output[(width + 4) * height * 4]{};
         std::memset(mirror, 0x56, sizeof(mirror));
@@ -1225,7 +1229,12 @@ void vega_display_handoff()
     service_vega_restart(now);
     service_vega_restart(start - 1);
     assert(state.retry_after == start && !vega_restart_calls);
+    gpu::amd::vega.binding = G2D_BUSY;
     service_vega_restart(start);
+    gpu::amd::vega.binding = G2D_DEVICE_LOST;
+    service_vega_restart(start + 1);
+    assert(state.retry_after == start && !vega_restart_calls && !state.restart_attempts && state.cpu_visible);
+    gpu::amd::vega.binding = G2D_OK;
     service_vega_restart(start + 1);
     assert(vega_worker_pending && state.vega_restart_pending && !state.renderer_stopped);
     assert(!vega_register_calls && !live_paint_enabled && state.output == Output::FirmwareCpu);
@@ -1241,6 +1250,7 @@ void vega_display_handoff()
     service_vega_restart(start + 4);
     assert(state.output == Output::Accelerated && live_paint_enabled && resync_requests == 1);
     assert(vega_restart_calls == 1 && vega_register_calls == 2 && vega_install_calls == 2);
+    std::puts("PASS Vega10 waits for the firmware binding before starting a new MEC restart");
 
     retired();
     state.renderer_stopped = true;

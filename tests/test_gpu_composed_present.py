@@ -29,7 +29,7 @@ class ComposedPresentTests(unittest.TestCase):
             "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "G2DSurfaceView mirror_view(", "void service_nvidia_display(",
             "G2DStatus activate_vega_display(", "void service_vega_display(", "void service_vega_restart(",
-            "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
+            "gpu::DisplayPatch display_overlay(", "G2DStatus firmware_binding_status(", "G2DStatus present_firmware(",
             "G2DStatus present_accelerated(",
         ]
         for signature in ("G2DStatus ensure_composed_surface(", "G2DStatus copy_composed_patch(",

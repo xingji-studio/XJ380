@@ -1063,15 +1063,19 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     retire(draw(&clipped, 1), G2D_OK, 0);
     assert(gpu.mec_kicks == completed && g2d_surface_content_version(canvas) == version && visible_matches());
 
+    const uint32_t active_plane = direct ? kDcePlane + 2 * kDceStride : kDcePlane;
     if (device_output)
     {
-        if (!direct) seed_dce_plane(gpu, 0, output);
+        // Move the same checked GOP buffer to a different DCE head. While
+        // that head is latching, keep the old pixels and the pending damage.
+        seed_dce_plane(gpu, direct ? 2 : 0, output);
+        if (direct) gpu.regs[kDcePlane] = 0;
         const auto caps = g2d_driver_capabilities();
         const G2DCommand deferred[]{
             {sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, patches[0], 0, 0, {41, 8, 187, 255}, 0},
             {sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, patches[1], 0, 0, {14, 199, 63, 255}, 0},
         };
-        gpu.regs[kDcePlane + 0x10] = 4;
+        gpu.regs[active_plane + 0x10] = 4;
         retire(draw(&deferred[0], 1), G2D_OK, 1);
         assert(g2d_present_surface(canvas) == G2D_BUSY && gpu.mec_kicks == completed + 1 && visible_matches());
         retire(draw(&deferred[1], 1), G2D_OK, 1);
@@ -1079,7 +1083,7 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
         assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
         retire(pending, G2D_BUSY, 0);
         assert(gpu.mec_kicks == completed + 2 && visible_matches() && g2d_driver_capabilities() == caps);
-        gpu.regs[kDcePlane + 0x10] = 0;
+        gpu.regs[active_plane + 0x10] = 0;
         assert(backend.firmware_output_status() == G2D_OK);
         // Both updates must reach scanout. The unrelated pixel changed via
         // the GOP alias must survive because neither attempt wrote any output.
@@ -1088,6 +1092,7 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
         retire(pending, G2D_OK, 0);
         assert(gpu.mec_kicks == completed + 3 && g2d_driver_capabilities() == caps);
         assert(visible_matches() && "output retry must preserve pixels outside both deferred regions");
+        if (direct) std::puts("PASS Vega10 DCE head change kept the renderer and published both deferred regions");
         if (!direct) gpu.regs[kDcePlane] = 0;
         std::printf("PASS %s synchronous and queued BUSY preserve both regions for one sparse copy after latch\n",
                     label);
@@ -1121,13 +1126,13 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     {
         assert(backend.firmware_output_status() == G2D_OK);
         if (direct)
-            gpu.regs[kDcePlane + 0x12] += 2 * kMiB;
+            gpu.regs[active_plane + 0x12] += 2 * kMiB;
         else
             gpu.regs[vega10::kHdpBase] ^= 1;
         assert(backend.firmware_output_status() == G2D_DEVICE_LOST);
         assert(backend.restart().result.status == G2D_DEVICE_LOST && gpu.mec_kicks == after_live + 1);
         if (direct)
-            gpu.regs[kDcePlane + 0x12] -= 2 * kMiB;
+            gpu.regs[active_plane + 0x12] -= 2 * kMiB;
         else
             gpu.regs[vega10::kHdpBase] ^= 1;
         for (auto pixel : screen)
@@ -1139,10 +1144,10 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     const auto saved_screen = std::vector<uint8_t>(visible, visible + screen.size());
     if (direct)
     {
-        gpu.regs[kDcePlane + 0x10] = 4;
+        gpu.regs[active_plane + 0x10] = 4;
         assert(backend.firmware_output_status() == G2D_BUSY);
         assert(backend.restart().result.status == G2D_BUSY && gpu.mec_kicks == last_gpu_submission);
-        gpu.regs[kDcePlane + 0x10] = 0;
+        gpu.regs[active_plane + 0x10] = 0;
     }
     auto &foreign_queue = gpu.hqd(kHqdActive, (3 << 8) | (2 << 2));
     foreign_queue = 1;
@@ -1157,10 +1162,10 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(!memcmp(visible, saved_screen.data(), screen.size()) && !g2d_driver_capabilities());
     if (direct)
     {
-        gpu.regs[kDcePlane + 0x10] = 4;
+        gpu.regs[active_plane + 0x10] = 4;
         assert(backend.install() == G2D_BUSY && !g2d_driver_capabilities() &&
                gpu.mec_kicks == last_gpu_submission + 2);
-        gpu.regs[kDcePlane + 0x10] = 0;
+        gpu.regs[active_plane + 0x10] = 0;
     }
     assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
     g2d_surface_release(canvas);

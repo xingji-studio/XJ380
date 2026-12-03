@@ -21,6 +21,11 @@
 
 namespace gpu::amd {
 inline constexpr uint16_t kVendor = 0x1002;
+struct VegaBackend
+{
+    G2DStatus binding{G2D_OK};
+    G2DStatus firmware_output_status() const { return binding; }
+};
 }
 
 namespace gpu::nvidia {
@@ -289,7 +294,10 @@ static void schedule_nvidia_restart(uint64_t)
     assert(state.output == Output::FirmwareCpu);
 }
 static void service_intel_gen95_display(uint64_t) {}
-static void service_vega_restart(uint64_t) { assert(false); }
+static void service_vega_restart(uint64_t)
+{
+    assert(state.output == Output::FirmwareCpu);
+}
 static void service_vega_display()
 {
     assert(false);
@@ -825,10 +833,11 @@ static void test_firmware_pixels_and_health()
         }
 }
 
-static void test_nvidia_cpu_output_requires_current_binding()
+template <class Backend>
+static void test_cpu_output_requires_current_binding(uint16_t vendor, G2DStatus unbound)
 {
-    Fixture fixture(G2D_BGRA8888, gpu::nvidia::kVendor);
-    gpu::nvidia::NvidiaCopyBackend backend{};
+    Fixture fixture(G2D_BGRA8888, vendor);
+    Backend backend{};
     state.renderer = &backend;
     state.output = Output::FirmwareCpu;
     step();
@@ -839,18 +848,22 @@ static void test_nvidia_cpu_output_requires_current_binding()
     fixture.paint(changed, 83);
     fixture.publish(changed);
     fixture.expect(changed);
-    backend.binding = G2D_DEVICE_LOST;
+    const auto shown_generation = state.framebuffer_generation;
+    backend.binding = unbound;
     step();
     assert(state.output == Output::FirmwareCpu && fixture.firmware == previous && state.frames == 1 &&
-           !state.cpu_visible);
+           !state.cpu_visible && !damage_pending && state.framebuffer_generation == shown_generation);
     const FbdevDamageRect newer{30, 42, 71, 53};
     fixture.paint(newer, 137);
     fixture.publish(newer);
     fixture.expect(newer);
     backend.binding = G2D_OK;
     step();
-    assert(state.frames == 2 && state.cpu_visible);
+    assert(state.frames == 2 && state.cpu_visible &&
+           state.present_stats.full_copies == 2 && !state.present_stats.partial_copies);
     fixture.check_firmware();
+    std::printf("PASS CPU GOP binding vendor=%04x deferred=%d recovered both updates in one complete frame\n",
+                unsigned(vendor), int(unbound));
 }
 
 static void test_frame_time_handoff()
@@ -929,7 +942,9 @@ int main()
     test_small_compose_policy();
     test_peek_mask_policy();
     test_firmware_pixels_and_health();
-    test_nvidia_cpu_output_requires_current_binding();
+    test_cpu_output_requires_current_binding<gpu::nvidia::NvidiaCopyBackend>(gpu::nvidia::kVendor, G2D_DEVICE_LOST);
+    test_cpu_output_requires_current_binding<gpu::amd::VegaBackend>(gpu::amd::kVendor, G2D_BUSY);
+    test_cpu_output_requires_current_binding<gpu::amd::VegaBackend>(gpu::amd::kVendor, G2D_DEVICE_LOST);
     std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "
               "recovery and concurrent publication PASS");
 }

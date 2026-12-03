@@ -30,7 +30,8 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
         signatures = [
             "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
-            "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
+            "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus firmware_binding_status(",
+            "G2DStatus present_firmware(",
             "G2DStatus start_cpu_output(", "void finish_failed_initialization(", "void begin_recovery(",
             "void start_intel_gen95_preparation(", "void service_intel_gen95_display(",
             "G2DStatus present_accelerated(", "G2DStatus ensure_composed_surface(",

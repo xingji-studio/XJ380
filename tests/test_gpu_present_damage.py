@@ -26,7 +26,10 @@ class GpuPresentDamageTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         pieces = [function(source, signature) for signature in (
-            "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(", "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(", "G2DStatus present_accelerated(",
+            "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
+            "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(",
+            "gpu::DisplayPatch display_overlay(", "G2DStatus firmware_binding_status(", "G2DStatus present_firmware(",
+            "G2DStatus present_accelerated(",
             "bool graphics_gpu_prefer_cpu_compose(", "bool graphics_gpu_prefer_copy_groups(",
             "bool graphics_gpu_nvidia_paint_enabled(", "bool graphics_gpu_peek_mask_enabled(",
             "bool graphics_gpu_live_paint_enabled(",
