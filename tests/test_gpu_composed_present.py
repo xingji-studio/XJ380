@@ -82,6 +82,9 @@ class ComposedPresentTests(unittest.TestCase):
     def test_queued_native_scanout_retries_busy(self):
         self.run_runtime(["queued-scanout-busy"])
 
+    def test_composed_scanout_is_admitted_while_applications_paint(self):
+        self.run_runtime(["present-behind-paints"])
+
 
 if __name__ == "__main__":
     unittest.main()

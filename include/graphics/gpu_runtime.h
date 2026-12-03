@@ -61,8 +61,8 @@ void graphics_gpu_end_full_composition();
 GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state();
 // Worker-only native canvas byte order. An accepted present can still be busy.
 uint32_t graphics_gpu_composed_format();
-// Keep the completed canvas across BUSY or PENDING. The latter owns a queued
-// overlay merge; neither status publishes new screen pixels to the caller.
+// Keep the completed canvas across BUSY or PENDING, including while an overlay
+// merge or a display fence is queued. Only OK confirms the frame's publication.
 G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
 // Retain the current GPU-authoritative desktop scene for damage-scoped drawing.
 G2DSurface *graphics_gpu_retain_composed_scene();

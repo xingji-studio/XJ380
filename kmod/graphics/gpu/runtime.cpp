@@ -76,20 +76,22 @@ struct DisplayState
     uint64_t                 composed_full_generation{};
     bool                     overlay_output_valid{};
     bool                     overlay_partial_announced{};
-    // A direct GPU scene waits for its decoration without replacing the clean
-    // scene or admitting an unrelated presentation ahead of it.
+    // Keep the clean scene and accepted display work separate until scanout
+    // confirms the current composition.
     struct
     {
-        G2DFence *merge{};
+        G2DFence *merge{}, *present{};
         uint64_t  framebuffer_generation{}, overlay_generation{};
-        bool      ready{};
-    } direct_overlay;
+        uint64_t  submitted_ns{};
+        GraphicsPerfStamp performance{};
+        bool      ready{}, queued_with_panel{};
+    } direct_output;
     // A lost GPU-only scene has no complete CPU checkpoint. Do not expose the
     // old transfer mirror while the sheet worker rebuilds an entire CPU frame.
     bool                     cpu_rebuild_pending{};
     uint64_t                 cpu_rebuild_generation{};
     GraphicsPerfStamp        pending_performance{};
-    // A synchronous GPU-only present precedes sheet's frame-ready callback.
+    // The GPU-only present completes before sheet's frame-ready callback.
     // Bind its acknowledgement to this composition, not a reusable fbdev generation.
     struct
     {
@@ -1284,7 +1286,7 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     auto timing = frame;
     timing.direct_present = presented;
     // finish_gpu already produced the canvas before native present started.
-    // Do not charge the synchronous display wait to composition or replace its
+    // Do not charge the display wait to composition or replace its
     // completion timestamp with the later sheet bookkeeping callback.
     if (presented) timing.ready_ns = direct.submitted_ns;
     frame_timing.ready(timing, generation);
@@ -1368,7 +1370,7 @@ uint32_t graphics_gpu_composed_format()
 
 bool graphics_gpu_can_present_composed()
 {
-    return graphics_gpu_composed_format() && !state.pending && !state.overlay_pending;
+    return graphics_gpu_composed_format() && !state.pending && !state.overlay_pending && !state.direct_output.present;
 }
 
 GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state()
@@ -1376,7 +1378,7 @@ GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state()
     if (!graphics_gpu_is_worker() || state.output != Output::Accelerated || !state.composed_surface)
         return GraphicsGpuComposedSceneState::Unavailable;
     if (state.pending || state.overlay_pending || state.composed_full_active ||
-        state.direct_overlay.merge || state.direct_overlay.ready)
+        state.direct_output.merge || state.direct_output.ready || state.direct_output.present)
         return GraphicsGpuComposedSceneState::Busy;
     return graphics_gpu_composed_format() ? GraphicsGpuComposedSceneState::Ready
                                            : GraphicsGpuComposedSceneState::Unavailable;
@@ -1394,7 +1396,7 @@ bool graphics_gpu_begin_composed_update()
 bool graphics_gpu_begin_full_composition()
 {
     if (!graphics_gpu_live_paint_enabled() || !graphics_gpu_composed_format() ||
-        state.composed_full_active || state.composed_update_active)
+        state.composed_full_active || state.composed_update_active || state.direct_output.present)
         return false;
     state.composed_full_generation = fbdev_present_generation();
     state.composed_full_active = true;
@@ -1423,8 +1425,15 @@ void graphics_gpu_invalidate_composed_scene()
         state.cpu_rebuild_pending = true;
         state.cpu_rebuild_generation = fbdev_present_generation();
     }
-    if (state.direct_overlay.merge) g2d_fence_release(state.direct_overlay.merge);
-    state.direct_overlay = {};
+    auto &direct = state.direct_output;
+    if (direct.present)
+    {
+        g2d_fence_cancel(direct.present);
+        g2d_fence_release(direct.present);
+        graphics_perf_cancel(GFXPERF_PRESENT_FENCE, direct.performance);
+    }
+    g2d_fence_release(direct.merge);
+    direct = {};
     state.overlay_output_valid = false;
     g2d_surface_release(state.composed_surface);
     release_composed_patch_surfaces(0);
@@ -1454,7 +1463,7 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
         desc.height != state.mirror.vertical_resolution || desc.format != format)
         return G2D_UNSUPPORTED;
 
-    auto &decoration = state.direct_overlay;
+    auto &decoration = state.direct_output;
     // A partial sheet update cannot consume an unrelated CPU publication.
     const bool partial_update = state.composed_update_active;
     uint64_t framebuffer_generation = partial_update ? state.framebuffer_generation
@@ -1489,12 +1498,12 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
         decoration.overlay_generation     = overlay_generation;
         return G2D_PENDING;
     };
-    G2DStatus result = prepare();
+    G2DStatus result = decoration.present ? G2D_OK : prepare();
     // Recheck visibility on every retry, including after an async merge. A
     // permission dialog that opened during the merge must see the clean scene.
-    const bool decorated = decoration.ready && panel && !graphics_permissions_active();
+    bool decorated = decoration.ready && panel && !graphics_permissions_active();
     if (decoration.ready) framebuffer_generation = decoration.framebuffer_generation;
-    const uint64_t submitted_ns = state.direct_frame.active ? gpu_now_ns() : 0;
+    uint64_t submitted_ns = state.direct_frame.active ? gpu_now_ns() : 0;
     // Only the display worker submits presents. With both queued paths idle,
     // this counter delta belongs to this acknowledged synchronous present.
     const bool observe_partial =
@@ -1502,14 +1511,60 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
     const uint64_t before = observe_partial ? state.virgl.partial_scanout_pixels() : 0;
     if (result == G2D_OK)
     {
-        const auto performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
-        result = g2d_present_surface(decorated ? state.overlay_output : surface);
-        if (result == G2D_BUSY || result == G2D_PENDING)
-            graphics_perf_cancel(GFXPERF_PRESENT_FENCE, performance);
+        GraphicsPerfStamp performance{};
+        if (decoration.present)
+        {
+            const bool hide_panel = decoration.queued_with_panel && !decorated;
+            if (hide_panel) g2d_fence_cancel(decoration.present);
+            result = g2d_fence_poll(decoration.present);
+            if (result != G2D_PENDING)
+            {
+                g2d_fence_release(decoration.present);
+                decoration.present = nullptr;
+                performance = decoration.performance;
+                submitted_ns = decoration.submitted_ns;
+                framebuffer_generation = decoration.framebuffer_generation;
+                decorated = decoration.queued_with_panel;
+                // If cancellation lost to scanout, the clean scene still
+                // needs its own successful output before this frame completes.
+                if (hide_panel && (result == G2D_CANCELLED || result == G2D_OK)) result = G2D_BUSY;
+            }
+        }
         else
         {
-            if (result == G2D_OK) graphics_perf_composed_present(performance);
-            graphics_perf_end(GFXPERF_PRESENT_FENCE, performance, 0, result == G2D_OK);
+            performance = graphics_perf_begin(GFXPERF_PRESENT_FENCE);
+            G2DSurface *const target = decorated ? state.overlay_output : surface;
+            result = g2d_present_surface(target);
+            G2DQueueStats queue{};
+            if (result == G2D_BUSY && graphics_gpu_live_paint_enabled() &&
+                g2d_queue_stats(&queue) == G2D_OK && queue.queued_batches)
+            {
+                // A stream of application paints can keep the executor
+                // nonempty indefinitely. Admit the completed scene ahead of
+                // new paints, keeping the normal immediate present on idle.
+                const auto queued = g2d_submit_present(target, nullptr, 0, &decoration.present);
+                if (queued == G2D_OK)
+                {
+                    decoration.framebuffer_generation = framebuffer_generation;
+                    decoration.submitted_ns = submitted_ns;
+                    decoration.performance = performance;
+                    decoration.queued_with_panel = decorated;
+                    __atomic_add_fetch(&state.present_stats.queued_presents, 1ULL, __ATOMIC_RELAXED);
+                    result = G2D_PENDING;
+                }
+                else if (queued != G2D_NO_MEMORY)
+                    result = queued;
+            }
+        }
+        if (!decoration.present)
+        {
+            if (result == G2D_BUSY || result == G2D_PENDING)
+                graphics_perf_cancel(GFXPERF_PRESENT_FENCE, performance);
+            else
+            {
+                if (result == G2D_OK) graphics_perf_composed_present(performance);
+                graphics_perf_end(GFXPERF_PRESENT_FENCE, performance, 0, result == G2D_OK);
+            }
         }
     }
     state.composed_present_waiting = result == G2D_BUSY || result == G2D_PENDING;

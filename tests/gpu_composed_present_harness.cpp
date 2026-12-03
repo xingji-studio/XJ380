@@ -105,10 +105,12 @@ struct TestDisplayState
     bool     overlay_partial_announced{};
     struct
     {
-        G2DFence *merge{};
+        G2DFence *merge{}, *present{};
         uint64_t  framebuffer_generation{}, overlay_generation{};
-        bool      ready{};
-    } direct_overlay;
+        uint64_t  submitted_ns{};
+        GraphicsPerfStamp performance{};
+        bool      ready{}, queued_with_panel{};
+    } direct_output;
     bool     cpu_rebuild_pending{};
     uint64_t cpu_rebuild_generation{};
 };
@@ -570,7 +572,7 @@ void optional_panel_memory_pressure(bool with_direct_failure)
     if (with_direct_failure)
     {
         assert(graphics_gpu_present_composed(scene, &command.rect) == G2D_PENDING);
-        pump(state.direct_overlay.merge, G2D_NO_MEMORY);
+        pump(state.direct_output.merge, G2D_NO_MEMORY);
     }
     assert(graphics_gpu_present_composed(scene, &command.rect) == G2D_OK);
     assert(device.presents == 1 && state.composed_surface == scene && !state.overlay_output_valid);
@@ -1579,10 +1581,132 @@ void queued_scanout_busy(uint16_t vendor, bool suppress_panel)
     std::printf("PASS queued scanout retry vendor=%04x late_patch=%d native_output=1 recoveries=0 readbacks=0\n",
                 unsigned(vendor), suppress_panel);
 }
+
+enum class ComposedBacklog
+{
+    Normal,
+    ScanoutBusy,
+    HideQueuedPanel,
+    HideCompletedPanel
+};
+
+void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
+{
+    state = {};
+    state.pci.vendor = vendor;
+    live_paint_enabled = true;
+    framebuffer_version = overlay_version = 1;
+    overlay_visible = permission_displayed = damage_pending = native_present_busy = false;
+    recoveries = resync_requests = 0;
+    native_format = G2D_RGBA8888;
+    FakeDevice device;
+    device.install_native(true, true);
+    device.fail_download = true;
+    const G2DDisplayRegionOps ops{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), native_present, native_present_damage},
+        native_present_regions};
+    assert(g2d_register_display(&device, &ops.display) == G2D_OK);
+    std::vector<uint8_t> mirror(width * height * 4);
+    state.mirror = {mirror.data(), width, width, height, PixelFormat::kRGBR};
+    state.surface = surface(native_format, width, height);
+    G2DSurface *scene = surface(native_format, width, height);
+    G2DSurface *window = surface(native_format, 13, 7);
+    const auto full = fill(scene, background);
+    const auto paint = fill(window, overlay_color);
+    G2DFence *render = nullptr;
+    assert(g2d_submit_device_frame(&full, 1, nullptr, 0, &render) == G2D_OK);
+    pump(render);
+    g2d_fence_release(render);
+    assert(graphics_gpu_begin_full_composition());
+
+    const bool panel = scenario == ComposedBacklog::HideQueuedPanel || scenario == ComposedBacklog::HideCompletedPanel;
+    if (panel)
+    {
+        overlay_visible = true;
+        paint_panel(overlay_color);
+        assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+        pump(state.direct_output.merge);
+    }
+    G2DFence *before = nullptr, *after = nullptr;
+    assert(g2d_submit_device_frame(&paint, 1, nullptr, 0, &before) == G2D_OK);
+    fail_after = 0; // The optional FIFO submission can fail to allocate its fence.
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_BUSY);
+    fail_after = -1;
+    assert(!state.composed_surface && !state.present_stats.queued_presents);
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+    assert(g2d_submit_device_frame(&paint, 1, nullptr, 0, &after) == G2D_OK);
+    assert(!graphics_gpu_can_present_composed());
+    assert(state.present_stats.queued_presents == 1);
+    ++framebuffer_version; // A new CPU generation must not be attributed to this scene.
+    permission_displayed = scenario == ComposedBacklog::HideQueuedPanel;
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+    assert(!state.composed_surface && !device.presents);
+
+    native_present_busy = scenario == ComposedBacklog::ScanoutBusy;
+    const bool output_on_first_attempt = !native_present_busy && !permission_displayed;
+    pump(before);
+    assert(!device.presents && g2d_fence_poll(after) == G2D_PENDING);
+    g2d_service();
+    assert(device.presents == unsigned(output_on_first_attempt) && g2d_fence_poll(after) == G2D_PENDING);
+    if (scenario == ComposedBacklog::HideCompletedPanel)
+    {
+        check_pixel(device, overlay_rect.x1, overlay_rect.y1, overlay_color);
+        permission_displayed = true;
+    }
+    if (scenario != ComposedBacklog::Normal)
+    {
+        assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_BUSY);
+        assert(!state.composed_surface && state.output == Output::Accelerated);
+        native_present_busy = false;
+        assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+        assert(state.present_stats.queued_presents == 2);
+        pump(after);
+        g2d_service();
+    }
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK);
+    assert(state.composed_surface == scene);
+    assert(state.framebuffer_generation == 1 && state.overlay_generation == 0);
+    assert(device.presents == 1 + unsigned(scenario == ComposedBacklog::HideCompletedPanel));
+    check_pixel(device, 20, 21, background);
+    check_pixel(device, overlay_rect.x1, overlay_rect.y1, background);
+    graphics_gpu_end_full_composition();
+    pump(after);
+    assert(!device.downloads && !recoveries && !resync_requests);
+
+    g2d_fence_release(before);
+    g2d_fence_release(after);
+    const unsigned retries = unsigned(state.present_stats.queued_presents) - 1;
+    const unsigned displayed = device.presents;
+    assert(g2d_submit_device_frame(&paint, 1, nullptr, 0, &before) == G2D_OK);
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+    graphics_gpu_invalidate_composed_scene();
+    pump(before);
+    g2d_service();
+    g2d_fence_release(before);
+    assert(!state.composed_surface && device.presents == displayed);
+    g2d_surface_release(window);
+    g2d_surface_release(scene);
+    g2d_surface_release(state.surface);
+    g2d_surface_release(state.overlay_surface);
+    g2d_surface_release(state.overlay_output);
+    device.remove();
+    assert(!live_allocations);
+    std::printf("PASS composed scanout vendor=%04x queue retries=%u panel suppressed=%u late generation retained "
+                "and abandoned presents cancelled without CPU readback\n", unsigned(vendor), retries, unsigned(panel));
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "present-behind-paints") == 0)
+    {
+        composed_present_behind_paints(0x10de, ComposedBacklog::Normal);
+        composed_present_behind_paints(0x8086, ComposedBacklog::Normal);
+        composed_present_behind_paints(0x1002, ComposedBacklog::ScanoutBusy);
+        composed_present_behind_paints(0x10de, ComposedBacklog::HideQueuedPanel);
+        composed_present_behind_paints(0x10de, ComposedBacklog::HideCompletedPanel);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "queued-scanout-busy") == 0)
     {
         queued_scanout_busy(0x1002, false);
