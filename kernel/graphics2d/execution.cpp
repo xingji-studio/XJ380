@@ -38,7 +38,7 @@ struct G2DFence
     uint64_t            sequence;
     G2DFence           *next;
     G2DCommand         *commands;
-    uint32_t            command_count;
+    uint32_t            command_count, clipped_commands;
     SurfaceEntry       *surfaces;
     uint32_t            surface_count;
     G2DFence          **dependencies;
@@ -816,7 +816,7 @@ void poll_device(G2DFence *job)
             entry.uploaded_version = g2d_surface_content_version(entry.surface);
             entry.resident->version = entry.uploaded_version;
         }
-        __atomic_add_fetch(&job->completed_commands, job->command_count, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&job->completed_commands, job->command_count + job->clipped_commands, __ATOMIC_RELEASE);
         __atomic_add_fetch(&job->device_commands, job->command_count, __ATOMIC_RELAXED);
         __atomic_add_fetch(&statistics.device_commands, job->command_count, __ATOMIC_RELAXED);
         finish(job, G2D_OK);
@@ -941,6 +941,14 @@ void service_head(G2DFence *job)
         if (job->device_only && (!driver.enabled || job->display_generation != driver.generation))
         {
             finish(job, G2D_DEVICE_LOST);
+            return;
+        }
+        if (job->device_only && !job->command_count)
+        {
+            // This frame still obeys FIFO, dependencies, cancellation and
+            // device generation. No surface or physical operation is needed.
+            __atomic_store_n(&job->completed_commands, job->clipped_commands, __ATOMIC_RELEASE);
+            finish(job, G2D_OK);
             return;
         }
         if (driver.enabled && driver.submit_batch)
@@ -1086,7 +1094,6 @@ static G2DStatus submit_commands(const G2DCommand *commands, uint32_t count, G2D
     job->frame         = frame;
     job->device_only   = device_only;
     job->timed         = timed;
-    job->command_count = count;
     job->commands      = (G2DCommand *)malloc(sizeof(G2DCommand) * count);
     job->surfaces      = (SurfaceEntry *)malloc(sizeof(SurfaceEntry) * count * 2);
     if (frame) job->device_batch = (G2DDriverOperation *)malloc(sizeof(G2DDriverOperation) * count);
@@ -1108,6 +1115,18 @@ static G2DStatus submit_commands(const G2DCommand *commands, uint32_t count, G2D
                 status          = g2d_query_operation(&op, true);
                 if (status == G2D_OK)
                 {
+                    if (device_only)
+                    {
+                        const auto region = g2d_clip_region(op);
+                        if (region.width <= 0 || region.height <= 0)
+                        {
+                            ++job->clipped_commands;
+                            continue;
+                        }
+                    }
+                    // Compact the private command copy before taking any
+                    // leases. A clipped layer never reads or changes pixels.
+                    job->commands[job->command_count++] = command;
                     add_surface(job, command.dst);
                     add_surface(job, command.src);
                 }
@@ -1364,7 +1383,7 @@ G2DStatus g2d_device_frame_timing(const G2DFence *fence, G2DDeviceFrameTiming *t
     // Acquire terminal status before reading executor-owned timestamps.
     const auto status = g2d_fence_poll(fence);
     if (status != G2D_OK) return status;
-    if (!fence->timed) return G2D_UNSUPPORTED;
+    if (!fence->timed || !fence->command_count) return G2D_UNSUPPORTED;
     const uint64_t now = g2d_platform_now();
     const auto &job = *fence;
     if (job.before_enqueue_ns > job.processing_ns || job.processing_ns > job.device_started_ns ||
@@ -1463,7 +1482,7 @@ G2DStatus g2d_fence_info(const G2DFence *fence, G2DFenceInfo *info)
     // Observe terminal publication before its counters. A pending snapshot may advance while being read.
     info->status             = g2d_fence_poll(fence);
     info->sequence           = fence->sequence;
-    info->command_count      = fence->command_count;
+    info->command_count      = fence->command_count + fence->clipped_commands;
     info->state              = __atomic_load_n(&fence->state, __ATOMIC_ACQUIRE);
     info->completed_commands = __atomic_load_n(&fence->completed_commands, __ATOMIC_ACQUIRE);
     info->cpu_commands       = __atomic_load_n(&fence->cpu_commands, __ATOMIC_RELAXED);

@@ -42,6 +42,82 @@ void install_display(FakeDevice &device)
     assert(g2d_register_display(&device, &ops) == G2D_OK);
 }
 
+void device_frame_skips_clipped_commands()
+{
+    FakeDevice device;
+    install_display(device);
+    auto *target = surface(), *reference = surface(), *bitmap = surface(), *ignored = surface();
+    cpu_fill(bitmap, {123, 241, 72, 117});
+    cpu_fill(ignored, {53, 141, 228, 224});
+    const auto unchanged = pixels(ignored);
+    G2DCommand commands[] = {
+        fill(ignored), copy(target, ignored), fill(target, {56, 28, 171, 255}),
+        copy(target, bitmap), copy(target, bitmap, true), fill(ignored)
+    };
+    commands[0].rect = {12, 0, 1, 1};
+    commands[1].dst_x = -9;
+    commands[3].rect = {1, 1, 6, 4};
+    commands[3].dst_x = -2;
+    commands[3].dst_y = 2;
+    commands[4].rect = {2, 2, 5, 5};
+    commands[4].dst_x = 1;
+    commands[4].dst_y = 4;
+    commands[5].rect.width = 0;
+    constexpr uint32_t count = sizeof(commands) / sizeof(commands[0]);
+    for (const auto &command : commands)
+    {
+        G2DSurface *dst = command.dst == target ? reference : command.dst;
+        const G2DOperation operation{command.type, command.mode, &dst->view,
+                                     command.src ? &command.src->view : nullptr, command.rect,
+                                     command.dst_x, command.dst_y, command.color, command.alpha_threshold};
+        assert(g2d_execute(&operation) == G2D_OK);
+    }
+    const uint64_t old_version = g2d_surface_content_version(ignored);
+    auto *fence = device_frame(commands, count);
+    for (unsigned step = 0; step < 1000 && g2d_fence_poll(fence) == G2D_PENDING; ++step)
+        assert(g2d_service() != G2D_BAD_CONTEXT);
+    const auto mixed = info(fence);
+    fprintf(stderr, "Clipped device frame status=%d commands=%u completed=%u device=%u cpu=%u batches=%u\n",
+            mixed.status, mixed.command_count, mixed.completed_commands, mixed.device_commands, mixed.cpu_commands,
+            device.native_submits);
+    assert(mixed.status == G2D_OK && mixed.command_count == count && mixed.completed_commands == count);
+    assert(mixed.device_commands == 3 && mixed.cpu_commands == 0);
+    assert(device.native_submits == 1 && device.queries == 3 && device.uploads == 2 && !device.downloads);
+    assert(g2d_present_surface(target) == G2D_OK && device.scanout == pixels(reference));
+
+    // An ignored surface can have a live CPU writer. It need not join the GPU
+    // lease set, and a fully clipped frame still observes its FIFO dependency.
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(ignored, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    const G2DCommand clipped[] = {commands[0], commands[1], commands[5]};
+    G2DFence *no_op = nullptr;
+    assert(g2d_submit_device_frame_timed(clipped, 3, &fence, 1, &no_op) == G2D_OK && no_op);
+    pump(no_op);
+    const auto empty = info(no_op);
+    assert(empty.command_count == 3 && empty.completed_commands == 3);
+    assert(empty.device_commands == 0 && empty.cpu_commands == 0 && device.native_submits == 1 && device.queries == 3);
+    const G2DRect no_damage{};
+    assert(g2d_cpu_end(&map, &no_damage) == G2D_OK);
+    assert(g2d_surface_content_version(ignored) == old_version && pixels(ignored) == unchanged);
+    G2DDeviceFrameTiming timing{};
+    assert(g2d_device_frame_timing(no_op, &timing) == G2D_UNSUPPORTED);
+    g2d_fence_release(no_op);
+    g2d_fence_release(fence);
+
+    fence = device_frame(&commands[2]);
+    auto *depends = device_frame(clipped, 3, fence);
+    assert(g2d_fence_cancel(fence) == G2D_OK);
+    pump(depends, G2D_DEPENDENCY_FAILED);
+    assert(info(depends).completed_commands == 0 && device.native_submits == 1);
+    g2d_fence_release(depends);
+    g2d_fence_release(fence);
+    for (auto *image : {target, reference, bitmap, ignored})
+        g2d_surface_release(image);
+    device.remove();
+    assert(live_allocations == 0);
+    puts("PASS clipped device frames preserve rendered pixels, leases, dependencies and GPU counters");
+}
+
 void overwrite_uploads(uint32_t format, unsigned scenario)
 {
     FakeDevice device;
@@ -426,6 +502,7 @@ void compositor_gpu_handoff()
         assert(compositor.begin_gpu_async(width, height) == G2D_BUSY);
         const G2DRect area{0, 0, width, height};
         assert(compositor.fill(area, {0, 0, 0, 255}) == G2D_OK);
+        assert(compositor.composite_surface(-int32_t(width), 0, source, area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
         assert(compositor.composite_surface(0, 0, source, area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
         g2d_surface_release(source); // The compositor/queue must retain the input.
         // Cross a real command-pool boundary with the output still unpublished.
@@ -562,6 +639,7 @@ void compositor_alias_pitches(uint32_t source_format, uint32_t output_format, ui
 int main()
 {
     assert(existing_queue_main() == 0);
+    device_frame_skips_clipped_commands();
     for (uint32_t format : {G2D_RGBA8888, G2D_BGRA8888})
         for (unsigned scenario = 0; scenario < 12; ++scenario)
             overwrite_uploads(format, scenario);

@@ -854,12 +854,15 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(g2d_cpu_begin(source, G2D_ACCESS_WRITE, &map) == G2D_OK);
     memcpy(map.view.pixels, input_pixels.data(), input_pixels.size());
     assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    const G2DCommand clipped{sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr,
+                             {-20, -20, 2, 2}, 0, 0, {}, 0};
     G2DCommand commands[]{
         {sizeof(G2DCommand), G2D_OP_FILL,      0,                     canvas, nullptr, {0, 0, width, height}, 0,  0, {110, 42, 93, 255}, 0  },
         {sizeof(G2DCommand), G2D_OP_BLIT,      G2D_COPY_ALPHA_TEST,   canvas, source,  {-3, 2, 20, 8},        -4, 1, {},                 127},
         {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, canvas, source,  {2, -1, 25, 16},       7,  0, {},                 0  },
         {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, canvas, source, {0, 0, 15, 8}, 9, 7, {}, 0},
         {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK_RESOLVE, canvas, source, {0, 0, 15, 8}, 9, 7, {}, 0},
+        clipped,
     };
     auto apply_reference = [&](const G2DCommand &cmd) {
         const G2DOperation op{cmd.type,           cmd.mode,  &expected, cmd.src ? &src_view : nullptr,
@@ -882,11 +885,12 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
                       << " device status " << info.device_status << " expected " << status << "\n";
         assert(g2d_fence_poll(fence) == status);
         assert(info.device_commands == device_commands && !info.cpu_commands);
+        if (status == G2D_OK) assert(info.completed_commands == info.command_count);
         g2d_fence_release(fence);
     };
     for (const auto &cmd : commands)
         apply_reference(cmd);
-    retire(draw(commands, std::size(commands)), G2D_OK, std::size(commands));
+    retire(draw(commands, std::size(commands)), G2D_OK, std::size(commands) - 1);
     if (corrupt_output)
     {
         const auto completed = gpu.mec_fences;
@@ -948,13 +952,9 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     verify_gpu_region_read(canvas, expected, {2, 3, 11, 5}, label);
     read_app_context = false;
 
-    const auto clipped = G2DCommand{
-        sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, {-20, -20, 2, 2},
-             0, 0, {},
-             0
-    };
-    retire(draw(&clipped, 1), G2D_UNSUPPORTED, 0);
-    assert(gpu.mec_kicks == completed);
+    const auto version = g2d_surface_content_version(canvas);
+    retire(draw(&clipped, 1), G2D_OK, 0);
+    assert(gpu.mec_kicks == completed && g2d_surface_content_version(canvas) == version && visible_matches());
 
     if (direct)
     {

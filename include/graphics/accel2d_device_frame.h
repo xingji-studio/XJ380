@@ -21,6 +21,8 @@ G2DStatus g2d_query_recording(const G2DOperation *operation);
 // All operations must be supported by the current native-batch driver. The
 // FIFO admission binds to that device generation while earlier work executes.
 // Replacing the driver makes a queued frame fail before touching the new device.
+// Valid commands clipped to an empty region complete without reserving surfaces
+// or adding device commands. Fully clipped frames still observe FIFO dependencies.
 // Cancellation is effective only before execution. After device acceptance,
 // destination CPU maps return BUSY until an explicit g2d_readback_image().
 // Loss/timeout is reported only after successful quiesce; failed quiesce keeps
@@ -39,7 +41,8 @@ typedef struct G2DDeviceFrameTiming
 G2DStatus g2d_submit_device_frame_timed(const G2DCommand *commands, uint32_t count, G2DFence *const *dependencies,
                                        uint32_t dependency_count, G2DFence **completion);
 // Retain the fence through this call. While pending, returns PENDING without
-// reading the sample. Failures and untimed submissions have no sample.
+// reading the sample. Failures, untimed submissions and fully clipped frames
+// have no device timing sample.
 G2DStatus g2d_device_frame_timing(const G2DFence *fence, G2DDeviceFrameTiming *timing);
 
 #ifdef __cplusplus
