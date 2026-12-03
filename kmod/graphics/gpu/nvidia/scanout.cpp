@@ -280,8 +280,7 @@ BootResult plan_console(const GpuPciDevice &device, uint64_t physical, uint64_t 
     for (uint32_t i = 0; i < sizeof(device.bars) / sizeof(device.bars[0]); ++i)
     {
         const auto &bar = device.bars[i];
-        if (!has_bar(bar, 1) || physical >= bar.address + bar.bytes || bar.address >= physical + bytes)
-            continue;
+        if (!bar_overlaps(bar, physical, physical + bytes)) continue;
         if (!render || i != 1 || physical < bar.address) return {"gop-on-target", G2D_UNSUPPORTED, i};
         const uint64_t offset = physical - bar.address;
         if (offset & 3) return {"gop-on-target", G2D_UNSUPPORTED, i};

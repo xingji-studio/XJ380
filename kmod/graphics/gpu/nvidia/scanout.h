@@ -30,6 +30,12 @@ inline bool has_bar(const GpuPciBar &bar, uint64_t bytes)
     return bar.memory && bar.address && bar.bytes >= bytes && bar.bytes <= __UINT64_MAX__ - bar.address;
 }
 
+// The caller has validated the half-open framebuffer interval.
+inline bool bar_overlaps(const GpuPciBar &bar, uint64_t first, uint64_t end)
+{
+    return has_bar(bar, 1) && first < bar.address + bar.bytes && bar.address < end;
+}
+
 BootResult plan_console(const GpuPciDevice &device, uint64_t physical, uint64_t bytes, bool render,
                         ConsoleScanout &console, uint64_t &reservation);
 BootResult check_scanout(CopyChannel &copy, const Scanout &output);

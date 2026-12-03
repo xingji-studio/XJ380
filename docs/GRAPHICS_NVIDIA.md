@@ -135,6 +135,14 @@ QMD v5 为每个任务保留参数与常量区，最多串接 128 个任务。�
 
 ## 显示输出
 
+多显卡时，`nvidia-open` 先核对 PCI BAR 与 GOP 完整帧缓冲区间，包含每行的 pitch 填充。
+唯一可容纳整个帧缓冲和显存保留区、且拷贝引擎资源齐备的显示卡优先启动。
+日志以 `desktop-console-target` 记录所选 BDF。多个显示设备的 BAR 与 GOP 重叠时，
+`desktop-ambiguous-gop` 记录重叠设备数，驱动从 BAR 与 GOP 完全分离的设备中尝试混合输出。
+混合输出按 Blackwell、Ada、Ampere、Turing 排序，优先级最高的架构有多个可用候选时
+`desktop-multiple-targets` 记录拒绝原因。选卡阶段只读取系统的 PCI 枚举信息。
+[UEFI GOP 帧缓冲区间](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)
+
 `nvidia-open` 可以接管由目标 NVIDIA GPU 输出的 GOP 画面。启动时观察既有扫描头，
 请求 GSP 保留控制台显存，再确认 GOP 像素地址落在保留区内。页表映射覆盖整个画面的显存页。
 Blackwell 在 50 至 200 ms 的窗口内确认 LOADV 帧计数向前推进。寄存器读取错误或计数复位会清除
@@ -197,7 +205,7 @@ BAR0 仍有效时可以退休通道。CPU 出屏等待原 GOP 绑定恢复，再
 
 ## Ada 和 Ampere 的 GSP 引导、绘制与输出
 
-`nvidia-gsp` 和 `nvidia-open` 依序查找 Blackwell、Ada、Ampere 和 Turing，并选用匹配架构的单张设备。
+`nvidia-gsp` 依序查找 Blackwell、Ada、Ampere 和 Turing，并选用匹配架构的单张设备。
 Ada 候选取自 R570.190 列表中的 25 个 GeForce RTX 40 设备 ID，Ampere 候选取自 45 个
 GA10x GeForce RTX 30 设备 ID。读回的 `PMC_BOOT_42` 必须与候选架构匹配。
 [NVIDIA R570.190 PCI 列表](https://download.nvidia.com/XFree86/Linux-x86_64/570.190/README/supportedchips.html)

@@ -243,31 +243,13 @@ G2DSurfaceView framebuffer_view(const FrameBufferConfig &framebuffer, uint64_t b
     return {desc, framebuffer.frame_buffer, bytes, G2D_ACCESS_READ_WRITE};
 }
 
-bool prepare_falcon_output(const GpuPciDevice &device, const FrameBufferConfig &framebuffer,
-                           uint64_t physical, bool render)
+bool can_probe_falcon_gsp(const GpuPciDevice &device, const FrameBufferConfig &framebuffer, uint64_t physical)
 {
     const uint64_t pixels = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution;
-    if (!framebuffer.frame_buffer || !pixels || pixels > __UINT64_MAX__ / 4)
-        return false;
-    const uint64_t bytes = pixels * 4;
+    if (!framebuffer.frame_buffer || !pixels || pixels > __UINT64_MAX__ / 4) return false;
     ConsoleScanout console{};
     uint64_t reserved = 0;
-    const auto mapping = plan_console(device, physical, bytes, render, console, reserved);
-    if (mapping.status != G2D_OK)
-    {
-        if (render) report(device, mapping);
-        return false;
-    }
-    const auto &fb = framebuffer;
-    const bool format = fb.pixel_format == kRGBR || fb.pixel_format == kBGRR;
-    if (!render || !format || !fb.horizontal_resolution || fb.pixels_per_scan_line < fb.horizontal_resolution ||
-        fb.horizontal_resolution > 8192 || fb.vertical_resolution > 8192 || bytes > kMaxScanoutBytes ||
-        uint64_t(fb.horizontal_resolution) * fb.vertical_resolution > 8U * 1024 * 1024)
-        return !console.pages.bytes; // An idle secondary GPU can still run the compute or CE probe.
-    if (console.pages.bytes && !has_bar(device.bars[0], kCopyBarBytes)) return false;
-    console_reservation = reserved;
-    output = {framebuffer_view(framebuffer, bytes), console};
-    return true;
+    return plan_console(device, physical, pixels * 4, false, console, reserved).status == G2D_OK;
 }
 
 bool schedule_probe(const GpuPciDevice &pci, void (*entry)(void *))
@@ -288,6 +270,103 @@ void startup_worker(void *)
     __atomic_store_n(&startup_finished, true, __ATOMIC_RELEASE);
 }
 
+bool supported_architecture(const GpuPciDevice &pci, GspArchitecture &architecture)
+{
+    if (supports_blackwell_pci(pci.vendor, pci.device)) architecture = GspArchitecture::Blackwell;
+    else if (supports_ada_pci(pci.vendor, pci.device)) architecture = GspArchitecture::Ada;
+    else if (supports_ampere_pci(pci.vendor, pci.device)) architecture = GspArchitecture::Ampere;
+    else if (supports_turing_pci(pci.vendor, pci.device)) architecture = GspArchitecture::Turing;
+    else return false;
+    return true;
+}
+
+struct DesktopCandidate
+{
+    GpuPciDevice pci{};
+    GspArchitecture architecture{};
+    ConsoleScanout console{};
+    uint64_t reserved{};
+};
+
+bool start_desktop(const FrameBufferConfig &fb, uint64_t physical)
+{
+    const uint64_t pixels = uint64_t(fb.pixels_per_scan_line) * fb.vertical_resolution;
+    if (!fb.frame_buffer || (reinterpret_cast<uintptr_t>(fb.frame_buffer) & 3) || !physical ||
+        !fb.horizontal_resolution || !pixels || fb.pixels_per_scan_line < fb.horizontal_resolution ||
+        fb.horizontal_resolution > 8192 || fb.vertical_resolution > 8192 ||
+        pixels > kMaxScanoutBytes / 4 || pixels > (__UINT64_MAX__ - physical) / 4 ||
+        uint64_t(fb.horizontal_resolution) * fb.vertical_resolution > 8U * 1024 * 1024 ||
+        (fb.pixel_format != kRGBR && fb.pixel_format != kBGRR))
+    {
+        write_serial_string("gpu nvidia: desktop selection skipped reason=gop-layout\n");
+        return false;
+    }
+
+    const uint64_t bytes = pixels * 4, end = physical + bytes;
+    DesktopCandidate direct{}, hybrid{};
+    bool supported = false, hybrid_tied = false;
+    uint32_t gop_devices = 0;
+    for (uint32_t index = 0;; ++index)
+    {
+        DesktopCandidate next{};
+        if (gpu_pci_device(index, &next.pci) != G2D_OK) break;
+        // An overlap from another display function also makes a native
+        // console claim unsafe, even if that function cannot run this driver.
+        for (const auto &bar : next.pci.bars)
+            if (bar_overlaps(bar, physical, end))
+            {
+                ++gop_devices;
+                break;
+            }
+        if (!supported_architecture(next.pci, next.architecture)) continue;
+        supported = true;
+        const auto &bars = next.pci.bars;
+        if (!has_bar(bars[0], kCopyBarBytes) || !has_bar(bars[1], 1) || !has_bar(bars[3], 1))
+        {
+            report(next.pci, {"desktop-pci-bars", G2D_UNSUPPORTED});
+            continue;
+        }
+        const auto mapping = plan_console(next.pci, physical, bytes, true, next.console, next.reserved);
+        if (mapping.status != G2D_OK)
+        {
+            report(next.pci, mapping);
+            continue;
+        }
+        if (next.console.pages.bytes)
+            direct = next;
+        else if (!hybrid.pci.cookie || next.architecture < hybrid.architecture)
+        {
+            hybrid = next;
+            hybrid_tied = false;
+        }
+        else if (next.architecture == hybrid.architecture)
+            hybrid_tied = true;
+    }
+    if (!supported)
+    {
+        write_serial_string("gpu nvidia: probe skipped reason=no-supported-pci-device family=gb20x/ad10x/ga10x/tu10x-tu11x\n");
+        return false;
+    }
+
+    const bool owns_console = direct.pci.cookie && gop_devices == 1;
+    if (direct.pci.cookie && !owns_console)
+        report(direct.pci, {"desktop-ambiguous-gop", G2D_UNSUPPORTED, gop_devices});
+    if (!owns_console && hybrid_tied)
+    {
+        report(hybrid.pci, {"desktop-multiple-targets", G2D_UNSUPPORTED});
+        return false;
+    }
+    const auto &selected = owns_console ? direct : hybrid;
+    if (!selected.pci.cookie) return false;
+    output = {framebuffer_view(fb, bytes), selected.console};
+    console_reservation = selected.reserved;
+    install_renderer = boot_falcon_gsp = true;
+    falcon_architecture = selected.architecture;
+    report(selected.pci, {owns_console ? "desktop-console-target" : "desktop-hybrid-target", G2D_OK,
+                          gop_devices});
+    return schedule_probe(selected.pci, startup_worker);
+}
+
 void restart_worker(void *)
 {
     // Self-tests operate on private allocations. The desktop can continue to
@@ -301,6 +380,9 @@ void restart_worker(void *)
 
 bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool render)
 {
+    if (render) return start_desktop(framebuffer, physical);
+    install_renderer = false;
+    console_reservation = 0;
     const uint64_t pixels = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution;
     const bool supported_format = framebuffer.pixel_format == kRGBR || framebuffer.pixel_format == kBGRR;
     GpuPciDevice pci{};
@@ -310,12 +392,10 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
     bool multiple_falcon = false;
     for (uint32_t index = 0; gpu_pci_device(index, &pci) == G2D_OK; ++index)
     {
-        if (!supports_blackwell_pci(pci.vendor, pci.device))
+        GspArchitecture family{};
+        if (!supported_architecture(pci, family)) continue;
+        if (family != GspArchitecture::Blackwell)
         {
-            const bool ada = supports_ada_pci(pci.vendor, pci.device);
-            const bool ampere = supports_ampere_pci(pci.vendor, pci.device);
-            if (!ada && !ampere && !supports_turing_pci(pci.vendor, pci.device)) continue;
-            const auto family = ada ? GspArchitecture::Ada : ampere ? GspArchitecture::Ampere : GspArchitecture::Turing;
             if (!falcon.cookie || family < falcon_family)
             {
                 falcon = pci;
@@ -345,8 +425,7 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
             falcon_architecture = falcon_family;
             boot_falcon_gsp = has_bar(falcon.bars[0], kFalconBootBarBytes) && has_bar(falcon.bars[1], 1) &&
                               has_bar(falcon.bars[3], 1) &&
-                              prepare_falcon_output(falcon, framebuffer, physical, render);
-            install_renderer = render && output.framebuffer.pixels;
+                              can_probe_falcon_gsp(falcon, framebuffer, physical);
             return schedule_probe(falcon, startup_worker);
         }
         write_serial_string("gpu nvidia: probe skipped reason=no-supported-pci-device family=gb20x/ad10x/ga10x/tu10x-tu11x\n");
@@ -369,7 +448,7 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
     const uint64_t framebuffer_bytes = pixels * 4;
     ConsoleScanout console{};
     uint64_t reserve = 0;
-    const auto mapping = plan_console(selected, physical, framebuffer_bytes, render, console, reserve);
+    const auto mapping = plan_console(selected, physical, framebuffer_bytes, false, console, reserve);
     if (mapping.status != G2D_OK)
     {
         report(selected, mapping);
@@ -378,9 +457,6 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
 
     // The existing display path can start while this task reads the signed
     // firmware and waits for FSP. graphics_gpu_initialize invokes us once.
-    output = {framebuffer_view(framebuffer, framebuffer_bytes), console};
-    console_reservation = reserve;
-    install_renderer = render;
     return schedule_probe(selected, startup_worker);
 }
 

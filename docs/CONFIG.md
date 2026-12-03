@@ -55,10 +55,11 @@
 继续在常驻表面合成，等待 GPU 完成后把变化区域送到现有 GOP。
 设备范围和日志见 `docs/GRAPHICS_INTEL.md`。
 开发配置 `nvidia-gsp` 在匹配的 NVIDIA 设备上执行 GSP 和拷贝引擎探测。
-`nvidia-open` 自检通过后注册 G2D 渲染器。这两个配置依序查找 Blackwell、Ada、Ampere 和 Turing，
-并要求选中架构只有一张候选卡。计算通道支持显存常驻的矩形、位图和桌面混色合成。
+`nvidia-open` 优先选择唯一能完整绑定固件帧缓冲的 NVIDIA 显示卡，自检通过后注册 G2D 渲染器。
+混合输出按 Blackwell、Ada、Ampere、Turing 的顺序选择具备完整 PCI BAR 的设备，所选架构要求
+只有一个可用候选。计算通道支持显存常驻的矩形、位图和桌面混色合成。
 混合显卡机器可以将合成结果送到现有 GOP。显示卡的扫描头和控制台显存验证通过后可以直出，
-其中 Ada、Ampere 和 Turing 要求 GOP 位于 BAR1 起始处并保持物理显存映射。计算通道被拒绝且安全回收后，
+其中 Ada、Ampere 和 Turing 要求 GOP 位于 BAR1 起始保留区并保持物理显存映射。计算通道被拒绝且安全回收后，
 已通过自检的拷贝引擎仍可执行矩形和同格式位图拷贝。
 固件准备、接管条件和诊断字段见 `docs/GRAPHICS_NVIDIA.md`。
 开发配置 `vega10-probe` 在单张 `1002:687f` Vega10 上启动 PSP 和 SDMA，并提交像素读回自检。

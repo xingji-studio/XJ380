@@ -8,9 +8,11 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include <fs/vfs/vfs.h>
 #include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/accel2d_image.h>
@@ -25,6 +27,7 @@
 #include "../kmod/graphics/gpu/nvidia/compute_pixels_binary.h"
 #include "../kmod/graphics/gpu/nvidia/compute_pixels_turing_binary.h"
 #include "../kmod/graphics/gpu/nvidia/gr_probe.h"
+#include "../kmod/graphics/gpu/nvidia/probe.h"
 #include "gpu_paint_batch_cases.h"
 #include "gpu_live_paint_cases.h"
 
@@ -36,6 +39,90 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 thread_local size_t scanout_heap_limit = size_t(-1);
 thread_local size_t scanout_heap_requested{};
+
+struct ProbeInventory
+{
+    std::vector<GpuPciDevice> devices;
+    std::string reports;
+    unsigned workers{};
+};
+ProbeInventory *inventory{};
+
+GpuPciDevice display_pci(uint16_t vendor, uint16_t id, uint8_t slot, uint64_t bar1)
+{
+    GpuPciDevice pci{};
+    pci.vendor = vendor;
+    pci.device = id;
+    pci.bus = 3;
+    pci.slot = slot;
+    pci.class_code = 0x030000;
+    pci.bars[0] = {0x400000000ULL + uint64_t(slot) * 0x04000000, 16U << 20, 1};
+    pci.bars[1] = {bar1, 128U << 20, 1};
+    pci.bars[3] = {pci.bars[0].address + 0x02000000, 32U << 20, 1};
+    return pci;
+}
+
+void expect_probe(std::initializer_list<GpuPciDevice> devices, uint64_t gop, const GpuPciDevice *expected,
+                  const char *stage, bool render = true)
+{
+    ProbeInventory test{devices, {}, 0};
+    for (auto &pci : test.devices) pci.cookie = &pci;
+    std::array<uint32_t, 160 * 64> pixels{};
+    const FrameBufferConfig framebuffer{reinterpret_cast<uint8_t *>(pixels.data()), 160, 128, 64, kBGRR};
+    inventory = &test;
+    const bool scheduled = start_nvidia(framebuffer, gop, render);
+    inventory = nullptr;
+    assert(scheduled == (expected != nullptr) && test.workers == unsigned(expected != nullptr));
+    if (expected)
+    {
+        char report[112];
+        snprintf(report, sizeof(report), "pci=0000:%02x:%02x.0 id=%04x:%04x stage=probe-scheduled",
+                 expected->bus, expected->slot, expected->vendor, expected->device);
+        assert(test.reports.find(report) != std::string::npos);
+    }
+    if (stage) assert(test.reports.find(stage) != std::string::npos);
+}
+
+void desktop_probe_selection()
+{
+    constexpr uint64_t bar = 0x80000000, gop = bar + 0x2200;
+    const auto compute = display_pci(kVendor, 0x2d59, 1, 0x90000000);
+    const auto console = display_pci(kVendor, 0x2d59, 2, bar);
+    const auto ada = display_pci(kVendor, 0x2803, 3, bar);
+    const auto ampere = display_pci(kVendor, 0x2484, 4, 0xa0000000);
+    expect_probe({compute, console}, gop, &console, "stage=desktop-console-target");
+    expect_probe({console, compute}, gop, &console, "stage=desktop-console-target");
+    expect_probe({compute, ada}, gop, &ada, "stage=desktop-console-target");
+
+    auto intel = display_pci(0x8086, 0x5917, 5, 0);
+    intel.bars[2] = {bar, 128U << 20, 1};
+    expect_probe({intel, ampere, compute}, gop, &compute, "stage=desktop-hybrid-target");
+    auto too_short = compute;
+    too_short.bars[0].bytes = kBootBarBytes; // GSP fits, the CE doorbell does not.
+    expect_probe({too_short, ampere, intel}, gop, &ampere, "stage=desktop-hybrid-target");
+    expect_probe({too_short, console}, gop, &console, "stage=desktop-console-target");
+
+    auto another_compute = display_pci(kVendor, 0x2d19, 6, 0xb0000000);
+    expect_probe({intel, another_compute, ampere, compute}, gop, nullptr, "stage=desktop-multiple-targets");
+    // Even an unsupported display function's overlap makes direct ownership
+    // ambiguous. A different card can render to the existing firmware output.
+    expect_probe({console, intel, ampere}, gop, &ampere, "stage=desktop-ambiguous-gop");
+    expect_probe({console, intel}, gop, nullptr, "stage=desktop-ambiguous-gop");
+    auto crossing = console;
+    crossing.bars[1].bytes = 128U << 20;
+    const uint64_t visible_tail = bar + crossing.bars[1].bytes - 4096;
+    expect_probe({crossing}, visible_tail, nullptr, "stage=gop-console-offset");
+    auto split = console;
+    split.bars[1].bytes = 16U << 10; // GOP starts inside the window and extends beyond it.
+    expect_probe({split, ampere}, gop, &ampere, "stage=gop-on-target");
+    expect_probe({compute}, __UINT64_MAX__ - 128, nullptr, "reason=gop-layout");
+
+    // The diagnostic policy keeps its original multi-target and GOP rules.
+    expect_probe({compute, console}, gop, nullptr, "stage=multiple-targets", false);
+    expect_probe({console}, gop, nullptr, "stage=gop-on-target", false);
+    expect_probe({ada, compute}, gop, &compute, nullptr, false);
+    puts("PASS NVIDIA desktop selection checks the full GOP range and starts exactly one eligible PCI function");
+}
 
 template <class T>
 T read(const uint8_t *data, size_t offset)
@@ -3408,6 +3495,29 @@ extern "C" void *__wrap_malloc(size_t bytes)
 }
 
 void write_serial_fmt(const char *, ...) {}
+void write_serial_string(const char *text)
+{
+    assert(inventory);
+    inventory->reports += text;
+}
+
+extern "C" G2DStatus gpu_pci_device(uint32_t index, GpuPciDevice *device)
+{
+    assert(inventory && device);
+    if (index >= inventory->devices.size()) return G2D_INVALID;
+    *device = inventory->devices[index];
+    return G2D_OK;
+}
+extern "C" G2DStatus gpu_mmio_map(const GpuPciDevice *, uint32_t, uint64_t, uint64_t, void **) { abort(); }
+vfs_node_t vfs_open(const char *) { abort(); }
+int vfs_close(vfs_node_t) { abort(); }
+size_t vfs_read(vfs_node_t, void *, size_t, size_t) { abort(); }
+size_t create_kernel_worker(void *entry, void *argument, const char *name)
+{
+    assert(inventory && !inventory->workers && entry && !argument && !strcmp(name, "nvidia-gsp"));
+    ++inventory->workers;
+    return 0;
+}
 
 extern "C" uint64_t gpu_now_ns() { return active->now; }
 extern "C" void gpu_sleep_ns(uint64_t ns)
@@ -3420,6 +3530,17 @@ extern "C" void gpu_sleep_ns(uint64_t ns)
 }
 void graphics_diagnostics_printf(const char *format, ...)
 {
+    if (inventory)
+    {
+        char output[512];
+        va_list arguments;
+        va_start(arguments, format);
+        const int count = vsnprintf(output, sizeof(output), format, arguments);
+        va_end(arguments);
+        assert(count > 0 && size_t(count) < sizeof(output));
+        inventory->reports += output;
+        return;
+    }
     constexpr char prefix[] = "gpu nvidia: deferred-console ";
     const bool probe = !strncmp(format, prefix, sizeof(prefix) - 1);
     char *output = probe ? active->console_probe_log : active->display_log;
@@ -3501,6 +3622,11 @@ extern "C" void gpu_dma_release(GpuDmaBuffer *buffer)
 int main(int argc, const char **argv)
 {
     const char *mode = argc == 2 ? argv[1] : "";
+    if (!strcmp(mode, "desktop-selection"))
+    {
+        desktop_probe_selection();
+        return 0;
+    }
     if (!strcmp(mode, "scanout-binding"))
     {
         for (auto change : {OutputBindingChange::Before, OutputBindingChange::Sequencer,

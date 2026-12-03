@@ -35,7 +35,12 @@ class NvidiaBlackwellTests(unittest.TestCase):
         for filename, declaration in {
             "mm/alloc/alloc.h": "#include <cstdlib>",
             "krlibc.h": "#include <cstring>",
-            "proto.hpp": "void write_serial_fmt(const char *, ...);",
+            "proto.hpp": "void write_serial_fmt(const char *, ...);\nvoid write_serial_string(const char *);",
+            "fs/vfs/vfs.h": (
+                "#include <cstddef>\nenum { file_none = 1 };\nstruct vfs_node { int type; size_t size; };\n"
+                "using vfs_node_t = vfs_node *;\nvfs_node_t vfs_open(const char *);\n"
+                "int vfs_close(vfs_node_t);\nsize_t vfs_read(vfs_node_t, void *, size_t, size_t);"
+            ),
         }.items():
             header = hosted / filename
             header.parent.mkdir(parents=True, exist_ok=True)
@@ -43,7 +48,7 @@ class NvidiaBlackwellTests(unittest.TestCase):
         cls.compile_harness(compiler, "nvidia_copy_harness.cpp", cls.copy_binary,
                             boot_sources + ("copy_engine.cpp", "copy_channel.cpp", "copy_probe.cpp",
                                             "copy_backend.cpp", "compute_engine.cpp", "gr_channel.cpp", "gr_probe.cpp",
-                                            "scanout.cpp"),
+                                            "scanout.cpp", "probe.cpp"),
                             core, hosted, link_args=("-Wl,--wrap=malloc",))
 
     @staticmethod
@@ -88,6 +93,9 @@ class NvidiaBlackwellTests(unittest.TestCase):
 
     def test_blackwell_board_admission(self):
         self.run_harness(self.binary, "boards")
+
+    def test_desktop_selects_the_firmware_console_before_offscreen_gpu(self):
+        self.run_harness(self.copy_binary, "desktop-selection")
 
     def test_blackwell_console_requires_retained_display_counter_progress(self):
         for case in ("console-slow-counter", "console-head-fault-before", "console-head-fault-after",
