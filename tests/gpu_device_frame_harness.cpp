@@ -42,6 +42,158 @@ void install_display(FakeDevice &device)
     assert(g2d_register_display(&device, &ops) == G2D_OK);
 }
 
+struct ContiguousDevice : FakeDevice
+{
+    static constexpr uint64_t page = 4096;
+    static constexpr uint64_t capacity = 8 * page;
+
+    struct Block
+    {
+        void *object;
+        uint64_t offset, bytes;
+    };
+    std::vector<Block> blocks;
+    unsigned failed_allocations = 0;
+
+    static G2DStatus allocate(void *context, const G2DSurfaceDesc *desc, void **object)
+    {
+        auto &self = static_cast<ContiguousDevice &>(get(context));
+        const uint64_t bytes = (desc->stride_bytes * desc->height + page - 1) & ~(page - 1);
+        uint64_t offset = 0;
+        auto slot = self.blocks.begin();
+        for (; slot != self.blocks.end() && bytes > slot->offset - offset; ++slot)
+            offset = slot->offset + slot->bytes;
+        if (bytes > capacity - offset)
+        {
+            *object = nullptr;
+            ++self.failed_allocations;
+            return G2D_NO_MEMORY;
+        }
+        const auto status = FakeDevice::create(context, desc, object);
+        if (status == G2D_OK) self.blocks.insert(slot, {*object, offset, bytes});
+        return status;
+    }
+
+    static void deallocate(void *context, void *object)
+    {
+        auto &self = static_cast<ContiguousDevice &>(get(context));
+        auto block = self.blocks.begin();
+        for (; block != self.blocks.end() && block->object != object; ++block) {}
+        assert(block != self.blocks.end());
+        self.blocks.erase(block);
+        FakeDevice::release(context, object);
+    }
+
+    void install()
+    {
+        G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "contiguous-test-device",
+                           G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+        auto operations = ops();
+        operations.create_surface = allocate;
+        operations.release_surface = deallocate;
+        const G2DDriverOps3 native{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), operations, enqueue_batch,
+                                   nullptr, nullptr};
+        const G2DDisplayOps display{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
+        auto *context = static_cast<FakeDevice *>(this);
+        assert(g2d_register_driver3(&desc, &native, context) == G2D_OK);
+        assert(g2d_register_display(context, &display) == G2D_OK);
+    }
+};
+
+void device_frames_survive_fragmented_resident_storage()
+{
+    ContiguousDevice device;
+    device.install();
+    const auto make = [](uint32_t pages, bool device_only = false) {
+        const G2DSurfaceDesc desc{16, 64 * pages, 64, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        G2DSurface *result = nullptr;
+        const auto status = device_only ? g2d_surface_create_device_target(&desc, &result)
+                                        : g2d_surface_create(&desc, &result);
+        assert(status == G2D_OK && result);
+        return result;
+    };
+    const auto produce = [](G2DSurface *target, G2DColor color, bool device_only = false) {
+        const auto command = fill(target, color);
+        auto *fence = device_only ? device_frame(&command) : frame(&command, 1);
+        pump(fence);
+        assert(info(fence).device_commands == 1);
+        g2d_fence_release(fence);
+    };
+
+    // Place four live allocations around two two-page holes. The least
+    // recent CPU-backed surface owns the visible frame; the next safe victim
+    // separates one hole from a freeable page.
+    auto *shown = make(1), *first_gap = make(2), *gpu_only = make(1, true);
+    auto *cache = make(1), *second_gap = make(2), *bitmap = make(1);
+    const G2DColor alpha{219, 66, 145, 129};
+    produce(shown, {12, 49, 87, 255});
+    assert(g2d_present_surface(shown) == G2D_OK);
+    const auto last_screen = device.scanout;
+    produce(first_gap, {0, 0, 0, 0});
+    produce(gpu_only, alpha, true);
+    produce(cache, {35, 82, 177, 240});
+    produce(second_gap, {0, 0, 0, 0});
+    produce(bitmap, {103, 154, 27, 237});
+    produce(cache, {37, 88, 163, 255}); // The needed bitmap is older than this victim.
+    const auto cached_pixels = pixels(cache);
+    assert(device.blocks.size() == 6);
+    g2d_surface_release(first_gap);
+    g2d_surface_release(second_gap);
+    assert(g2d_service() == G2D_OK && device.blocks.size() == 4);
+    assert(device.blocks[0].offset == 0 &&
+           device.blocks[1].offset == 3 * ContiguousDevice::page &&
+           device.blocks[2].offset == 4 * ContiguousDevice::page &&
+           device.blocks[3].offset == 7 * ContiguousDevice::page);
+
+    auto *target = make(3, true), *reference = make(3), *reference_alpha = make(1);
+    cpu_fill(reference_alpha, alpha);
+    G2DCommand commands[] = {fill(target, {23, 51, 119, 255}), copy(target, bitmap), copy(target, gpu_only, true)};
+    commands[2].dst_y = 64;
+    for (const auto &command : commands)
+    {
+        const auto *source = command.src == gpu_only ? reference_alpha : command.src;
+        const G2DOperation op{command.type, command.mode, &reference->view, source ? &source->view : nullptr,
+                              command.rect, command.dst_x, command.dst_y, command.color, command.alpha_threshold};
+        assert(g2d_execute(&op) == G2D_OK);
+    }
+    G2DDeviceStats before{}, after{};
+    assert(g2d_device_stats(&before) == G2D_OK && before.resident_bytes == 4 * ContiguousDevice::page);
+    const unsigned submitted = device.native_submits, uploads = device.uploads, downloads = device.downloads;
+    auto *fence = device_frame(commands, 3);
+    for (unsigned step = 0; step < 1000 && g2d_fence_poll(fence) == G2D_PENDING; ++step)
+        assert(g2d_service() != G2D_BAD_CONTEXT);
+    const auto recovered = info(fence);
+    fprintf(stderr, "Fragmented device frame status=%d device=%u cpu=%u batches=%u allocation_failures=%u\n",
+            recovered.status, recovered.device_commands, recovered.cpu_commands,
+            device.native_submits - submitted, device.failed_allocations);
+    assert(recovered.status == G2D_OK && recovered.device_commands == 3 && recovered.cpu_commands == 0);
+    assert(device.native_submits == submitted + 1 && device.failed_allocations == 1);
+    assert(g2d_device_stats(&after) == G2D_OK && after.cache_evictions == before.cache_evictions + 1);
+    assert(device.blocks[2].offset == 4 * ContiguousDevice::page &&
+           device.blocks[2].bytes == 3 * ContiguousDevice::page);
+    assert(device.uploads == uploads && device.downloads == downloads && device.scanout == last_screen);
+    assert(pixels(cache) == cached_pixels);
+    g2d_fence_release(fence);
+
+    // No other resident object can be reclaimed for this frame. A clean
+    // refusal keeps both the rendered image and the visible output intact.
+    auto *second = make(3, true);
+    for (auto &command : commands) command.dst = second;
+    fence = device_frame(commands, 3);
+    pump(fence, G2D_NO_MEMORY);
+    assert(info(fence).completed_commands == 0 && device.native_submits == submitted + 1 &&
+           device.failed_allocations == 2);
+    assert(g2d_device_stats(&after) == G2D_OK && after.cache_evictions == before.cache_evictions + 1);
+    assert(device.scanout == last_screen && g2d_present_surface(target) == G2D_OK && device.scanout == pixels(reference));
+    assert(device.uploads == uploads && device.downloads == downloads);
+    g2d_fence_release(fence);
+    for (auto *image : {shown, gpu_only, cache, bitmap, target, reference, reference_alpha, second})
+        g2d_surface_release(image);
+    device.remove();
+    assert(device.blocks.empty() && live_allocations == 0);
+    puts("PASS fragmented device storage: cold victim reclaims one contiguous range, no downloads or CPU drawing");
+}
+
 void device_frame_skips_clipped_commands()
 {
     FakeDevice device;
@@ -639,6 +791,7 @@ void compositor_alias_pitches(uint32_t source_format, uint32_t output_format, ui
 int main()
 {
     assert(existing_queue_main() == 0);
+    device_frames_survive_fragmented_resident_storage();
     device_frame_skips_clipped_commands();
     for (uint32_t format : {G2D_RGBA8888, G2D_BGRA8888})
         for (unsigned scenario = 0; scenario < 12; ++scenario)

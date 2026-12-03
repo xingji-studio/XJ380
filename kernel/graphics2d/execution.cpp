@@ -239,6 +239,25 @@ bool resident_has_current_pixels(const ResidentSurface &entry)
     return entry.version && entry.version == g2d_surface_content_version(entry.surface);
 }
 
+bool evict_oldest_resident(G2DFence *preserved_frame = nullptr)
+{
+    ResidentSurface **victim = nullptr;
+    for (ResidentSurface **link = &driver.resident; *link; link = &(*link)->next)
+    {
+        const auto &entry = **link;
+        if (entry.users ||
+            (preserved_frame && (entry.surface == last_presented_surface || entry_for(preserved_frame, entry.surface))))
+            continue;
+        if (resident_has_current_pixels(entry) && !__atomic_load_n(&entry.surface->cpu_valid, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&entry.surface->references, __ATOMIC_ACQUIRE) != 1)
+            continue;
+        if (!victim || entry.used < (*victim)->used) victim = link;
+    }
+    if (!victim) return false;
+    evict_resident(victim);
+    return true;
+}
+
 G2DStatus make_resident_room(uint64_t bytes)
 {
     if (bytes > G2D_DEVICE_CACHE_BYTES) return G2D_NO_MEMORY;
@@ -248,18 +267,7 @@ G2DStatus make_resident_room(uint64_t bytes)
     // An allocation with no published pixels can also be reclaimed.
     while (device_statistics.resident_bytes > G2D_DEVICE_CACHE_BYTES - bytes ||
            device_statistics.resident_surfaces >= G2D_DEVICE_CACHE_SURFACES)
-    {
-        ResidentSurface **victim = nullptr;
-        for (ResidentSurface **link = &driver.resident; *link; link = &(*link)->next)
-            if (!(*link)->users &&
-                (!resident_has_current_pixels(**link) ||
-                 __atomic_load_n(&(*link)->surface->cpu_valid, __ATOMIC_ACQUIRE) ||
-                 __atomic_load_n(&(*link)->surface->references, __ATOMIC_ACQUIRE) == 1) &&
-                (!victim || (*link)->used < (*victim)->used))
-                victim = link;
-        if (!victim) return G2D_NO_MEMORY;
-        evict_resident(victim);
-    }
+        if (!evict_oldest_resident()) return G2D_NO_MEMORY;
     return G2D_OK;
 }
 
@@ -277,7 +285,7 @@ bool device_target_without_cpu_storage(const G2DSurface *surface)
     return !surface->image_capture && !surface->view.pixels;
 }
 
-G2DStatus attach_resident(SurfaceEntry *entry, bool overwrite)
+G2DStatus attach_resident(G2DFence *job, SurfaceEntry *entry, bool overwrite)
 {
     if (entry->resident) return G2D_OK;
     for (ResidentSurface *cached = driver.resident; cached; cached = cached->next)
@@ -303,6 +311,11 @@ G2DStatus attach_resident(SurfaceEntry *entry, bool overwrite)
     if (!cached) return G2D_NO_MEMORY;
     *cached          = {};
     status          = driver.ops.create_surface(driver.context, &entry->surface->view.desc, &cached->object);
+    // A packed allocation can need a larger contiguous span even when the
+    // byte budget permits it. Each device-only retry frees one cold entry.
+    // Preserve the displayed source and every surface this frame needs.
+    while (job->device_only && status == G2D_NO_MEMORY && !cached->object && evict_oldest_resident(job))
+        status = driver.ops.create_surface(driver.context, &entry->surface->view.desc, &cached->object);
     if (status != G2D_OK || !cached->object)
     {
         // Failure is required to leave object null; a non-null object on success is mandatory.
@@ -476,7 +489,7 @@ G2DStatus prepare_surface(G2DFence *job, G2DSurface *surface, bool overwrite = f
     SurfaceEntry *entry = entry_for(job, surface);
     if (driver.submit_batch)
     {
-        G2DStatus status = attach_resident(entry, overwrite);
+        G2DStatus status = attach_resident(job, entry, overwrite);
         if (status != G2D_OK) return status;
         driver.owner = job;
     }
