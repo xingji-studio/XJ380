@@ -3,7 +3,6 @@
 #include <graphics/accel2d_driver3.h>
 #include <graphics/accel2d_external.h>
 #include <graphics/accel2d_image.h>
-#include <graphics/rect_partition.h>
 
 #include "internal.h"
 
@@ -627,40 +626,67 @@ G2DStatus dispatch_device(G2DFence *job, const G2DCommand &command, const G2DReg
     return status;
 }
 
+bool covers_surface(G2DRect *rectangles, uint32_t count, int32_t width, int32_t height)
+{
+    // Sort the clipped writes by top edge so each vertical slice can advance
+    // through contiguous y coverage. There are at most G2D_MAX_COMMANDS writes.
+    for (uint32_t i = 1; i < count; ++i)
+    {
+        const G2DRect rect = rectangles[i];
+        uint32_t position = i;
+        while (position && rectangles[position - 1].y > rect.y)
+        {
+            rectangles[position] = rectangles[position - 1];
+            --position;
+        }
+        rectangles[position] = rect;
+    }
+    int32_t x = 0;
+    while (x < width)
+    {
+        int32_t next_x = width, covered_y = 0;
+        for (uint32_t i = 0; i < count && covered_y < height; ++i)
+        {
+            const auto &rect = rectangles[i];
+            if (rect.y > covered_y) break;
+            const int32_t right = rect.x + int32_t(rect.width), bottom = rect.y + int32_t(rect.height);
+            if (rect.x > x || right <= x || bottom <= covered_y) continue;
+            covered_y = bottom;
+            if (right < next_x) next_x = right;
+        }
+        if (covered_y != height) return false;
+        // The writes that covered this column all reach next_x, exclusive.
+        x = next_x;
+    }
+    return true;
+}
+
 bool frame_overwrites_surface(const G2DFence *job, const G2DSurface *surface)
 {
     const auto &desc = surface->view.desc;
     // Legacy frames preserve a CPU checkpoint, including row padding. Only
     // packed device-authoritative targets can discard their previous image.
     if (!job->device_only || desc.stride_bytes != uint64_t(desc.width) * 4) return false;
-    // A client fill and its four exterior copies can also replace every
-    // pixel. Prove coverage with disjoint clipped rectangles before any read.
-    constexpr uint32_t max_rectangles = 5;
-    G2DRect rectangles[max_rectangles];
+    // Live paint can copy retained pixels and CPU backing strips before a
+    // draw that overlaps them. Prove coverage of the prefix before any read.
+    G2DRect rectangles[G2D_MAX_COMMANDS];
     uint32_t count = 0;
-    uint64_t written = 0;
-    const uint64_t pixels = uint64_t(desc.width) * desc.height;
     for (uint32_t i = 0; i < job->command_count; ++i)
     {
         const auto &command = job->commands[i];
-        // In particular, a self-copy reads the old pixels before writing.
-        if (command.src == surface) return false;
+        if (command.src == surface) break;
         if (command.dst != surface) continue;
         if (command.type != G2D_OP_FILL &&
             (command.type != G2D_OP_BLIT ||
-             (command.mode != G2D_COPY_RGBA && command.mode != G2D_COPY_RGB_ZERO_ALPHA)))
-            return false;
+             (command.mode != G2D_COPY_RGBA && command.mode != G2D_COPY_RGB_ZERO_ALPHA &&
+              command.mode != G2D_COPY_RGB_OPAQUE)))
+            break;
         const G2DRegion region = g2d_clip_region(cpu_operation(command));
         if (region.width <= 0 || region.height <= 0) continue;
-        if (count == max_rectangles) return false;
-        const G2DRect rect{int32_t(region.dx), int32_t(region.dy), uint32_t(region.width), uint32_t(region.height)};
-        for (uint32_t j = 0; j < count; ++j)
-            if (gpu::intersect_rectangles(rectangles[j], rect).width) return false;
-        rectangles[count++] = rect;
-        written += uint64_t(rect.width) * rect.height;
-        if (written == pixels) return true;
+        if (region.width == desc.width && region.height == desc.height) return true;
+        rectangles[count++] = {int32_t(region.dx), int32_t(region.dy), uint32_t(region.width), uint32_t(region.height)};
     }
-    return false;
+    return count > 1 && covers_surface(rectangles, count, int32_t(desc.width), int32_t(desc.height));
 }
 
 G2DStatus dispatch_frame(G2DFence *job)
@@ -697,7 +723,8 @@ G2DStatus dispatch_frame(G2DFence *job)
             if (!pixels) return G2D_NO_MEMORY;
             entry.readback = {desc, pixels, bytes, G2D_ACCESS_READ_WRITE};
         }
-        G2DStatus status = prepare_surface(job, entry.surface, frame_overwrites_surface(job, entry.surface));
+        const bool overwrite = entry.dirty.width && frame_overwrites_surface(job, entry.surface);
+        G2DStatus status = prepare_surface(job, entry.surface, overwrite);
         if (status != G2D_OK) return status;
     }
     for (uint32_t i = 0; i < job->command_count; ++i)

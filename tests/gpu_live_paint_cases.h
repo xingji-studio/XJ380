@@ -360,6 +360,78 @@ inline void verify_gpu_bitmap_reuse(const char *backend)
                 "format_change_bytes=16 precomparison_downloads=0 pixel_mismatches=0\n", backend);
 }
 
+inline void verify_gpu_overlapping_expansion(const char *backend, G2DSurface *seed, const G2DRect &crop,
+                                             G2DColor seed_color)
+{
+    const G2DRect full{0, 0, 215, 112}, canvas{12, 27, full.width, full.height};
+    const G2DRect resident{65, 32, crop.width, crop.height}, draw{0, 0, 148, 84};
+    const G2DRect overlay_rect{0, 0, 2, 2};
+    std::vector<uint32_t> bitmap_pixels(draw.width * draw.height, 0x53af2158U);
+    uint32_t overlay_pixels[] = {0xac107d26U, 0x344921c0U, 0x80990da5U, 0x190b2909U};
+    G2DSurfaceView bitmap{}, overlay{};
+    assert(g2d_view_init_packed(&bitmap, bitmap_pixels.data(), draw.width, draw.height,
+                               G2D_BGRA8888, G2D_ACCESS_READ) == G2D_OK);
+    assert(g2d_view_init_packed(&overlay, overlay_pixels, overlay_rect.width, overlay_rect.height,
+                               G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+    for (bool opaque_bitmap : {false, true})
+    {
+        std::vector<uint8_t> pixels(full.width * full.height * 4);
+        for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = uint8_t(i * 43 + i / 7);
+        G2DSurfaceView reference{};
+        assert(g2d_view_init_packed(&reference, pixels.data(), full.width, full.height,
+                                   G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
+        G2DRect regions[4]{};
+        LivePaintBacking backing{};
+        live_paint_backing_regions(full, resident, draw, regions);
+        uint64_t backing_pixels = 0;
+        for (uint32_t i = 0; i < 4; ++i)
+        {
+            const auto &region = regions[i];
+            if (!region.width) continue;
+            backing.strips[i] = paint_batch_snapshot_pixels(reference, region);
+            assert(backing.strips[i]);
+            backing_pixels += uint64_t(region.width) * region.height;
+        }
+        const G2DColor fill_color{51, 127, 85, 171};
+        const G2DOperation replace = opaque_bitmap
+            ? G2DOperation{G2D_OP_BLIT, G2D_COPY_RGB_OPAQUE, nullptr, &bitmap, draw, canvas.x, canvas.y, {}, 0}
+            : G2DOperation{G2D_OP_FILL, 0, nullptr, nullptr, {canvas.x, canvas.y, draw.width, draw.height},
+                           0, 0, fill_color, 0};
+        const G2DOperation commands[] = {
+            replace,
+            {G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, nullptr, &overlay, overlay_rect,
+             canvas.x + 147, canvas.y + 83, {}, 0},
+        };
+        G2DSurface *result = nullptr;
+        G2DDeviceStats before{}, after{};
+        LivePaintCompletion proof{};
+        assert(g2d_device_stats(&before) == G2D_OK);
+        const auto status = paint_batch_complete_live(canvas, seed, crop, commands, 2, &result, &proof, nullptr,
+                                                      &resident, &backing);
+        if (status != G2D_OK)
+            std::fprintf(stderr, "overlapping initialization backend=%s opaque=%d status=%d\n",
+                         backend, opaque_bitmap, int(status));
+        assert(status == G2D_OK && result);
+        const uint64_t uploaded = backing_pixels * 4 + sizeof(overlay_pixels) + (opaque_bitmap ? bitmap.bytes : 0);
+        assert(proof.seed_copies == 4 && proof.commands == 6 && proof.seed_pixels == backing_pixels + 7684);
+        assert(g2d_device_stats(&after) == G2D_OK && after.native_batches == before.native_batches + 1 &&
+               after.native_commands == before.native_commands + 6 && after.download_bytes == before.download_bytes &&
+               after.upload_bytes == before.upload_bytes + uploaded);
+        assert(g2d_fill_rect(&reference, &resident, seed_color) == G2D_OK);
+        if (opaque_bitmap)
+            assert(g2d_blit(&reference, 0, 0, &bitmap, &draw, G2D_COPY_RGB_OPAQUE, 0) == G2D_OK);
+        else
+            assert(g2d_fill_rect(&reference, &draw, fill_color) == G2D_OK);
+        assert(g2d_composite(&reference, 147, 83, &overlay, &overlay_rect, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        verify_gpu_region_read(result, reference, full, backend);
+        g2d_surface_release(result);
+        for (auto *strip : backing.strips) g2d_surface_release(strip);
+        std::printf("PASS overlapping initialization backend=%s opaque=%d pixels=%u native_batches=1 "
+                    "native_commands=6 precomparison_downloads=0 pixel_mismatches=0\n",
+                    backend, opaque_bitmap, full.width * full.height);
+    }
+}
+
 inline void verify_gpu_live_expansion(const char *backend)
 {
     const G2DRect before_canvas{12, 27, 193, 97};
@@ -455,6 +527,7 @@ inline void verify_gpu_live_expansion(const char *backend)
     g2d_surface_release(result);
     for (auto *strip : gap.strips) g2d_surface_release(strip);
 
+    verify_gpu_overlapping_expansion(backend, seed, crop, seed_color);
     g2d_surface_release(seed);
     std::printf("PASS resident expansion backend=%s pixels=17200 seed_pixels=10880 no_transfers_before_readback=1\n",
                 backend);

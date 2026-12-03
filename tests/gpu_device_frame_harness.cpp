@@ -270,6 +270,63 @@ void device_frame_skips_clipped_commands()
     puts("PASS clipped device frames preserve rendered pixels, leases, dependencies and GPU counters");
 }
 
+void device_target_coverage()
+{
+    FakeDevice device;
+    install_display(device);
+    const G2DSurfaceDesc desc{13, 7, 52, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface *target = nullptr, *source = nullptr, *reference = nullptr;
+    assert(g2d_surface_create_device_target(&desc, &target) == G2D_OK);
+    assert(g2d_surface_create(&desc, &source) == G2D_OK);
+    assert(g2d_surface_create(&desc, &reference) == G2D_OK);
+    cpu_fill(source, {17, 13, 79, 100});
+    constexpr uint32_t strips = 6;
+    G2DCommand commands[strips + 1]{};
+    for (uint32_t i = 0; i < strips; ++i)
+    {
+        auto &command = commands[i];
+        command = fill(target, {uint8_t(30 + i * 29), 97, 159, 191});
+        command.rect = {int32_t(i * 2), 0, 3, desc.height};
+    }
+    const auto last_fill = commands[strips - 1];
+    const auto blend = copy(target, source, true);
+    const auto rejected = [&](uint32_t count) {
+        auto *fence = device_frame(commands, count);
+        pump(fence, G2D_DEVICE_LOST);
+        assert(!info(fence).device_commands && !info(fence).cpu_commands);
+        assert(!device.native_submits && !device.uploads && !device.downloads);
+        g2d_fence_release(fence);
+    };
+    // The five overlapping writes have more pixels in total than the
+    // target, but leave two columns uninitialized.
+    rejected(strips - 1);
+    commands[strips - 1] = blend;
+    commands[strips] = last_fill;
+    rejected(strips + 1);
+    auto conditional = copy(target, source);
+    conditional.mode = G2D_COPY_ALPHA_TEST;
+    conditional.alpha_threshold = 127;
+    commands[strips - 1] = conditional;
+    rejected(strips);
+
+    commands[strips - 1] = last_fill;
+    commands[strips] = blend;
+    auto *fence = device_frame(commands, strips + 1);
+    pump(fence);
+    assert(info(fence).device_commands == strips + 1 && !info(fence).cpu_commands);
+    g2d_fence_release(fence);
+    for (uint32_t i = 0; i < strips; ++i)
+        assert(g2d_fill_rect(&reference->view, &commands[i].rect, commands[i].color) == G2D_OK);
+    assert(g2d_composite(&reference->view, 0, 0, &source->view, &blend.rect, blend.mode) == G2D_OK);
+    assert(g2d_present_surface(target) == G2D_OK && device.scanout == pixels(reference));
+    assert(device.native_submits == 1 && device.uploads == 1 && !device.downloads);
+    for (auto *image : {target, source, reference})
+        g2d_surface_release(image);
+    device.remove();
+    assert(!live_allocations);
+    puts("PASS device-only initialization rejects coverage holes and early reads; six strips and blend scan out");
+}
+
 void overwrite_uploads(uint32_t format, unsigned scenario)
 {
     FakeDevice device;
@@ -293,10 +350,11 @@ void overwrite_uploads(uint32_t format, unsigned scenario)
     uint32_t count = 1;
     if (scenario == 1)
         commands[0].rect = {-2, -1, 13, 9}; // Clipping still overwrites every target pixel.
-    else if (scenario == 2 || scenario == 3 || scenario == 8)
+    else if (scenario == 2 || scenario == 3 || scenario == 8 || scenario == 12)
     {
         commands[0] = copy(target, source);
         if (scenario == 3) commands[0].mode = G2D_COPY_RGB_ZERO_ALPHA;
+        if (scenario == 12) commands[0].mode = G2D_COPY_RGB_OPAQUE;
     }
     else if (scenario == 4)
         commands[0].rect = {1, 2, 3, 2};
@@ -329,7 +387,7 @@ void overwrite_uploads(uint32_t format, unsigned scenario)
     assert(!completion.cpu_commands);
     assert(completion.device_commands == (scenario == 10 ? 0 : count));
     g2d_fence_release(fence);
-    const unsigned expected_uploads[] = {0, 0, 1, 1, 1, 2, 1, 1, 2, 1, 0, 1};
+    const unsigned expected_uploads[] = {0, 0, 1, 1, 1, 2, 1, 1, 2, 1, 0, 1, 1};
     if (device.uploads != expected_uploads[scenario])
         fprintf(stderr, "redundant or missing frame upload: format=%u scenario=%u actual=%u expected=%u\n",
                 format, scenario, device.uploads, expected_uploads[scenario]);
@@ -793,8 +851,9 @@ int main()
     assert(existing_queue_main() == 0);
     device_frames_survive_fragmented_resident_storage();
     device_frame_skips_clipped_commands();
+    device_target_coverage();
     for (uint32_t format : {G2D_RGBA8888, G2D_BGRA8888})
-        for (unsigned scenario = 0; scenario < 12; ++scenario)
+        for (unsigned scenario = 0; scenario < 13; ++scenario)
             overwrite_uploads(format, scenario);
     resident_composition_and_display();
     cancellation_rejection_and_generation();
