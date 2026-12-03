@@ -874,8 +874,10 @@ G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &
     const auto display = backend.configure_display(firmware.desc, physical);
     if (startup) write_serial_fmt("gpu desktop: init step=display-configure status=%d\n", int(display));
     scanout = display == G2D_OK;
-    if (display != G2D_UNSUPPORTED) return display;
+    if (display != G2D_UNSUPPORTED && display != G2D_NO_MEMORY) return display;
 
+    // A private scanout allocation failure leaves the firmware plane live.
+    // Keep the tested renderer and try a BCS copy into the firmware aperture.
     // Configure the GOP mapping while no executor owns this device. Once
     // drawing is published, display registration only touches the executor.
     const auto gop = backend.configure_firmware_display(firmware, physical);

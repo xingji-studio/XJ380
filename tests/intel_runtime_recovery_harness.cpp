@@ -527,8 +527,10 @@ void healthy_restart(Device &device, Backend &backend, const G2DSurfaceDesc &dis
 #include "intel_gen95_prepare.inc"
 
 enum class RegistrationTimeout { None, StartupDisplay, RestartDriver };
+enum class Gen95Output { Scanout, Gop, ScanoutMemoryPressure };
 
-void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationTimeout::None, bool legacy = false)
+void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = RegistrationTimeout::None,
+                           bool legacy = false)
 {
     Device device;
     device.registers[0x229c] = 0;
@@ -536,9 +538,17 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
                                 168, 0x80000088, 0x02000105, 0x4010, 0x40};
     const auto pci = device.set_gen95(board);
     auto io = device.io();
+    const bool gop = output != Gen95Output::Scanout;
     const G2DSurfaceDesc display{83, 37, 384, gop ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     const auto aperture = device.firmware_display(display.width, display.height, display.stride_bytes, display.format);
-    if (gop) device.registers[0x70280] = 1U << 31; // Another active plane retains GOP output.
+    if (output == Gen95Output::Gop) device.registers[0x70280] = 1U << 31; // Another active plane retains GOP output.
+    if (output == Gen95Output::ScanoutMemoryPressure)
+    {
+        // Allow one allocation of the firmware stride times height plus the
+        // private scanout's 136 tail pages. Reject the second one.
+        const uint64_t frame_bytes = display.stride_bytes * display.height;
+        device.scanout_dma_bytes = ((frame_bytes + 4095) & ~4095ULL) + 136 * 4096;
+    }
 
     gpu::SkylakeBackend backend;
     DisplayRuntime<gpu::SkylakeBackend, true> runtime;
@@ -579,9 +589,21 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
     assert(std::memcmp(initial_frame.data(), mirror.data(), desc.width * 4) == 0);
 
     const G2DSurfaceView gop_view{display, firmware.frame_buffer, device.firmware.size(), G2D_ACCESS_WRITE};
-    const auto prepared = prepare_intel_gen95(backend, pci, gop_view, aperture, true, state.gen95.scanout, &io);
-    assert(prepared == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == initial_frame);
-    assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
+    auto prepare = [&](bool startup, const std::vector<uint8_t> &visible) {
+        const auto rejected = device.scanout_dma_rejections;
+        const auto result = prepare_intel_gen95(backend, pci, gop_view, aperture, startup, state.gen95.scanout, &io);
+        if (output == Gen95Output::ScanoutMemoryPressure)
+        {
+            assert(device.scanout_dma_rejections == rejected + 1);
+            assert(std::none_of(device.memory.begin(), device.memory.end(), [&](const auto &entry) {
+                return entry.second.bytes == device.scanout_dma_bytes;
+            }));
+        }
+        assert(result == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == visible);
+        assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
+        return result;
+    };
+    const auto prepared = prepare(true, initial_frame);
     __atomic_store_n(&state.gen95.status, int32_t(prepared), __ATOMIC_RELEASE);
     const uint64_t boot_now = gpu_now_ns();
     state.skylake.block_registration = true;
@@ -651,9 +673,7 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
            !state.registered && state.output == Output::FirmwareCpu);
 
     // The host scheduler adapter runs the exact private restart preparation.
-    const auto result = prepare_intel_gen95(backend, pci, gop_view, aperture, false, state.gen95.scanout, &io);
-    assert(result == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == software);
-    assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
+    const auto result = prepare(false, software);
     __atomic_store_n(&state.gen95.status, int32_t(result), __ATOMIC_RELEASE);
 
     state.skylake.block_registration = true;
@@ -715,9 +735,38 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
     assert(g2d_blit(&reference, 7, 11, &source, &tile, G2D_COPY_RGBA, 0) == G2D_OK);
     assert(g2d_composite(&reference, 29, 21, &source, &tile, G2D_BLEND_SOURCE_OVER) == G2D_OK);
     assert(device.visible_scanout() == expected);
+    g2d_fence_release(fence);
+    if (output == Gen95Output::ScanoutMemoryPressure)
+    {
+        const G2DRect damage[] = {{1, 2, 3, 2}, {70, 30, 4, 3}};
+        const G2DColor patch{241, 13, 96, 255};
+        const G2DCommand fills[] = {
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, damage[0], 0, 0, patch, 0},
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, damage[1], 0, 0, patch, 0},
+        };
+        const auto allocated = device.allocations;
+        assert(g2d_submit_device_frame(fills, 2, nullptr, 0, &fence) == G2D_OK);
+        assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+        assert(g2d_fence_info(fence, &evidence) == G2D_OK && evidence.device_commands == 2 && !evidence.cpu_commands);
+        g2d_fence_release(fence);
+        const auto copies = device.copy_rects.size();
+        const auto batches = device.fences;
+        assert(runtime.graphics_gpu_present_composed(scene, damage, 2) == G2D_OK);
+        assert(device.fences == batches + 1 && device.copy_rects.size() == copies + 2 &&
+               device.allocations == allocated);
+        for (const auto &rect : damage)
+        {
+            assert(std::any_of(device.copy_rects.begin() + copies, device.copy_rects.end(), [&](const G2DRect &copy) {
+                return copy.x == rect.x && copy.y == rect.y && copy.width == rect.width && copy.height == rect.height;
+            }));
+            assert(g2d_fill_rect(&reference, &rect, patch) == G2D_OK);
+        }
+        assert(device.visible_scanout() == expected);
+        std::puts("PASS Gen9.5 second-private-scanout allocation rejected at startup and restart, "
+                  "both output regions copied in one BCS batch without a new DMA allocation");
+    }
     G2DDeviceStats stats{};
     assert(g2d_device_stats(&stats) == G2D_OK && !stats.downloads);
-    g2d_fence_release(fence);
     g2d_surface_release(bitmap);
     g2d_surface_release(scene);
     runtime.graphics_gpu_invalidate_composed_scene();
@@ -755,11 +804,12 @@ int main()
         assert(g2d_trim_device_cache() == G2D_OK && device.memory.empty() && device.table == device.original);
     }
 #if XJ380_RUNTIME_SKYLAKE
-    gen95_runtime_display(false);
-    gen95_runtime_display(true);
-    gen95_runtime_display(true, RegistrationTimeout::None, true);
-    gen95_runtime_display(false, RegistrationTimeout::StartupDisplay);
-    gen95_runtime_display(false, RegistrationTimeout::RestartDriver);
+    gen95_runtime_display(Gen95Output::Scanout);
+    gen95_runtime_display(Gen95Output::Gop);
+    gen95_runtime_display(Gen95Output::ScanoutMemoryPressure);
+    gen95_runtime_display(Gen95Output::Gop, RegistrationTimeout::None, true);
+    gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::StartupDisplay);
+    gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::RestartDriver);
 #endif
     std::puts("PASS Intel production display worker waits for a complete rebuilt scene after GPU presentation loss");
 }

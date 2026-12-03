@@ -80,6 +80,8 @@ struct Device
     uint32_t corrupt_render_from{};
     bool     refuse_render_stop{}, fail_bcs_recheck{};
     uint32_t fail_allocation{};
+    uint64_t scanout_dma_bytes{};
+    unsigned scanout_dma_rejections{};
     bool     refuse_flip{}, corrupt_blt_output{};
     uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
     uint32_t live_reserved{};
@@ -727,6 +729,13 @@ extern "C" G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
         return G2D_NO_MEMORY;
     }
     bytes      = (bytes + 4095) & ~4095ULL;
+    if (bytes == active->scanout_dma_bytes &&
+        std::any_of(active->memory.begin(), active->memory.end(),
+                    [bytes](const auto &entry) { return entry.second.bytes == bytes; }))
+    {
+        ++active->scanout_dma_rejections;
+        return G2D_NO_MEMORY;
+    }
     void *data = std::aligned_alloc(4096, bytes);
     assert(data);
     std::memset(data, 0, bytes);

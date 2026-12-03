@@ -125,6 +125,11 @@ VFE 线程上限与上下文的 RPCS，通过自检后才注册混色和合成�
 [Intel Kaby Lake Blitter PRM](https://cdrdv2-public.intel.com/723968/intel-gfx-prm-osrc-kbl-vol11-blitter.pdf) ·
 [i915 平铺区间寄存器（MIT）](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_ggtt_fencing.c)
 
+启动和运行时恢复都允许在私有双缓冲内存不足时沿用已通过自检的 BCS/RCS。已分配的私有
+扫描缓冲安全释放后，再核对并准备原固件帧缓冲区。设备或页表状态无法确认时进入原有恢复流程。
+宿主测试分别在启动和恢复时拒绝第二块私有扫描缓冲，验证 GPU 合成与 BCS 出屏、后续两块
+损伤合批、表面复用及行尾填充。
+
 启用后记录 `gpu intel gen9.5: display-register mode=gop status=0`。停机等待引擎退休和
 显示恢复后释放映射，并恢复本驱动设置的 GT 修正位。DMA 尚未退休时保留其映射。
 
