@@ -24,6 +24,8 @@ constexpr uint32_t kRiscvActive = 1U << 7;
 constexpr uint32_t kTuringRiscvStatus = 0x111240;
 constexpr uint32_t kVgaWorkspace = 0x625f04, kFrtsError = 0x1438, kWpr2Low = 0x1fa824;
 constexpr uint32_t kBar1Block = 0x1704, kRasterCounterV3 = 0x616330;
+constexpr uint32_t kLoadVCounterV5 = 0x616320, kDisplayHeadStride = 2048, kDisplayHeads = 8;
+constexpr uint32_t kAllDisplayHeads = (1U << kDisplayHeads) - 1;
 constexpr uint32_t kThermScratch = 0xad00bc, kFspReady = 0xff;
 constexpr uint32_t kWpr2High = 0x1fa828, kVramMib = 0x1183a4;
 constexpr uint32_t kTuringMemoryRange = 0x100ce0;
@@ -568,30 +570,58 @@ BootResult ada_eeprom_access(const BootRegisters &io, bool can_request)
     return {stage, G2D_OK};
 }
 
-uint32_t active_heads(const BootRegisters &io, uint32_t counter = 0x616320, uint32_t *readable = nullptr)
+uint32_t falcon_active_heads(const BootRegisters &io, uint32_t &readable)
 {
-    // The two R570 display families expose distinct scanout counters.
-    constexpr uint32_t spacing = 2048, heads = 8;
-    uint32_t initial[heads];
-    for (uint32_t i = 0; i < heads; ++i) initial[i] = read(io, counter + i * spacing);
+    uint32_t initial[kDisplayHeads];
+    for (uint32_t i = 0; i < kDisplayHeads; ++i) initial[i] = read(io, kRasterCounterV3 + i * kDisplayHeadStride);
     gpu_sleep_ns(50000000);
     uint32_t live = 0;
-    if (readable) *readable = 0;
-    for (uint32_t i = 0; i < heads; ++i)
+    readable = 0;
+    for (uint32_t i = 0; i < kDisplayHeads; ++i)
     {
-        const uint32_t value = read(io, counter + i * spacing);
-        if (readable)
-        {
-            if (!falcon_register_valid(value) || !falcon_register_valid(initial[i])) continue;
-            *readable |= 1U << i;
-        }
-        else if (value == __UINT32_MAX__ || initial[i] == __UINT32_MAX__)
-        {
-            continue;
-        }
+        const uint32_t value = read(io, kRasterCounterV3 + i * kDisplayHeadStride);
+        if (!falcon_register_valid(value) || !falcon_register_valid(initial[i])) continue;
+        readable |= 1U << i;
         if (value != initial[i]) live |= 1U << i;
     }
     return live;
+}
+
+uint32_t blackwell_active_heads(const BootRegisters &io, uint32_t candidates)
+{
+    constexpr uint64_t poll_ns = 10'000'000, initial_ns = 50'000'000, deadline_ns = 200'000'000;
+    uint32_t previous[kDisplayHeads]{};
+    uint32_t valid = 0, live = 0;
+    const uint64_t began = gpu_now_ns();
+    for (;;)
+    {
+        for (uint32_t head = 0; head < kDisplayHeads; ++head)
+        {
+            const uint32_t mask = 1U << head;
+            if (!(candidates & mask)) continue;
+            const uint32_t value = read(io, kLoadVCounterV5 + head * kDisplayHeadStride);
+            if (!falcon_register_valid(value))
+            {
+                valid &= ~mask;
+                live &= ~mask;
+                continue;
+            }
+            // LOADV counts frames. Unsigned subtraction allows a forward
+            // wrap, while an ordinary reset to zero cannot prove progress.
+            const uint32_t advance = value - previous[head];
+            if ((valid & mask) && advance)
+            {
+                if (advance < (1U << 31)) live |= mask;
+                else live &= ~mask;
+            }
+            previous[head] = value;
+            valid |= mask;
+        }
+        const uint64_t elapsed = gpu_now_ns() - began;
+        if ((live && elapsed >= initial_ns) || elapsed >= deadline_ns) return live;
+        const uint64_t remaining = deadline_ns - elapsed;
+        gpu_sleep_ns(remaining < poll_ns ? remaining : poll_ns);
+    }
 }
 
 uint64_t region_name(const char *name)
@@ -1262,7 +1292,7 @@ BootResult query_gsp(const GpuPciDevice &pci, const BootRegisters &io, GspSessio
                 return {"gsp-console-overlap", G2D_DEVICE_LOST, i, nullptr, true};
         }
         uint32_t readable;
-        const uint32_t live = falcon ? active_heads(io, kRasterCounterV3, &readable) : active_heads(io);
+        const uint32_t live = falcon ? falcon_active_heads(io, readable) : blackwell_active_heads(io, boot_heads);
         const uint32_t retained = boot_heads & live;
         if (!retained || (falcon && retained != boot_heads))
             return {"scanout-head-after", G2D_DEVICE_LOST, boot_heads, nullptr, true};
@@ -1488,7 +1518,7 @@ BootResult boot_falcon(const GpuPciDevice &pci, const BootRegisters &io, const F
     if (!falcon_register_valid(hwcfg) || !(hwcfg & (1U << 10)))
         return {"falcon-gsp-riscv-cap", G2D_UNSUPPORTED, hwcfg};
     uint32_t readable = 0;
-    const uint32_t heads = active_heads(io, kRasterCounterV3, &readable);
+    const uint32_t heads = falcon_active_heads(io, readable);
     if (!readable) return {"falcon-scanout-read", G2D_DEVICE_LOST};
     if (console_bytes)
     {
@@ -1664,7 +1694,7 @@ BootResult boot_blackwell(const GpuPciDevice &pci, const BootRegisters &io, cons
     const uint32_t vram = read(io, kVramMib);
     if (vram < 512 || vram > 32768)
         return {"vram-size", G2D_UNSUPPORTED, vram};
-    const uint32_t boot_heads = console_bytes ? active_heads(io) : 0;
+    const uint32_t boot_heads = console_bytes ? blackwell_active_heads(io, kAllDisplayHeads) : 0;
     if (console_bytes && !boot_heads) return {"scanout-head-before", G2D_UNSUPPORTED};
 
     FirmwareLayout firmware{};

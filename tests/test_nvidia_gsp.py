@@ -89,6 +89,12 @@ class NvidiaBlackwellTests(unittest.TestCase):
     def test_blackwell_board_admission(self):
         self.run_harness(self.binary, "boards")
 
+    def test_blackwell_console_requires_retained_display_counter_progress(self):
+        for case in ("console-slow-counter", "console-head-fault-before", "console-head-fault-after",
+                     "console-counter-reset"):
+            with self.subTest(case=case):
+                self.run_harness(self.binary, case)
+
     def test_ada_firmware_and_board_rom_bounds(self):
         self.run_harness(self.binary, "ada-firmware")
 

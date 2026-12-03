@@ -686,10 +686,15 @@ enum class Case
     ConsoleTooSmall,
     ConsoleOverlap,
     ConsoleInactive,
-    ConsoleStopped
+    ConsoleStopped,
+    ConsoleSlowCounter,
+    ConsoleReadFaultBefore,
+    ConsoleReadFaultAfter,
+    ConsoleCounterReset
 };
 
 constexpr uint64_t kFspStartupDelayNs = 80'000'000;
+constexpr uint64_t kSlowConsolePeriodNs = 120'000'000;
 
 struct Board
 {
@@ -1460,9 +1465,14 @@ struct Device
             assert(d.console_request());
             const uint32_t head = (offset - 0x616320) / 2048;
             if (head == 0) return 0xffffffffU;
-            if (head == 2 && d.scenario != Case::ConsoleInactive && !(d.scenario == Case::ConsoleStopped && d.doorbell))
-                return uint32_t(d.now / 16666666);
-            return 0;
+            if (head != 2 || d.scenario == Case::ConsoleInactive || (d.scenario == Case::ConsoleStopped && d.doorbell))
+                return 0;
+            if (d.scenario == Case::ConsoleReadFaultBefore || (d.scenario == Case::ConsoleReadFaultAfter && d.doorbell))
+                return (d.now / 50'000'000) & 1 ? 0xbadf4103U : 0xbadf0038U;
+            if (d.scenario == Case::ConsoleCounterReset)
+                return d.now < 40'000'000 ? 67U : 0U;
+            if (d.scenario == Case::ConsoleSlowCounter) return uint32_t(d.now / kSlowConsolePeriodNs);
+            return uint32_t(d.now / 16'666'666);
         }
         if (d.falcon_case != FalconCase::Preflight && offset != 0xa00 && offset != 0x1183a4 && offset != 0x100ce0 &&
             offset != 0x824148 && offset != 0x8241dc)
@@ -1639,10 +1649,13 @@ void boot_test(Case scenario, const char *stage, G2DStatus status, bool publishe
         assert(result.detail == board.boot42 && model.map_reads == 1 && !model.allocations);
     if (!strcmp(stage, "vram-size"))
         assert(result.detail == board.vram_mib && !model.allocations);
-    if (scenario == Case::Console && published)
+    if (model.console_request() && status == G2D_OK)
         assert(session.console_base == 0x10000 && session.console_bytes == model.console_request() && result.detail == 4);
     else
         assert(!session.console_base && !session.console_bytes);
+    if (scenario == Case::ConsoleSlowCounter)
+        assert(model.cot_sent_ns >= kSlowConsolePeriodNs && model.now >= 2 * kSlowConsolePeriodNs);
+    if (scenario == Case::ConsoleReadFaultAfter) assert(result.detail == 4);
     if (published)
     {
         assert(model.config_writes == (decode ? 1U : 2U) && model.config_command == (original | 6U) &&
@@ -2271,6 +2284,26 @@ int main(int argc, char **argv)
         blackwell_power_test(Case::FspWprUnreadable, PowerBehavior::ResetConfig, "wpr-read", G2D_DEVICE_LOST, 2, true,
                              false);
         puts("PASS unreadable WPR rejected without starting DMA");
+    }
+    else if (scenario == "console-slow-counter")
+    {
+        boot_test(Case::ConsoleSlowCounter, "gsp-static-info", G2D_OK, true);
+        puts("PASS Blackwell verified a slowly advancing display head on both sides of GSP boot");
+    }
+    else if (scenario == "console-head-fault-before")
+    {
+        boot_test(Case::ConsoleReadFaultBefore, "scanout-head-before", G2D_UNSUPPORTED, false);
+        puts("PASS Blackwell changing MMIO fault values cannot authorize console DMA");
+    }
+    else if (scenario == "console-head-fault-after")
+    {
+        boot_test(Case::ConsoleReadFaultAfter, "scanout-head-after", G2D_DEVICE_LOST, true);
+        puts("PASS Blackwell preserves GSP DMA and rejects an unreadable post-boot display head");
+    }
+    else if (scenario == "console-counter-reset")
+    {
+        boot_test(Case::ConsoleCounterReset, "scanout-head-before", G2D_UNSUPPORTED, false);
+        puts("PASS Blackwell a backward counter reset does not prove active scanout");
     }
     else if (scenario == "boot")
     {

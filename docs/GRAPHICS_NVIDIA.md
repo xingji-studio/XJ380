@@ -137,6 +137,9 @@ QMD v5 为每个任务保留参数与常量区，最多串接 128 个任务。�
 
 `nvidia-open` 可以接管由目标 NVIDIA GPU 输出的 GOP 画面。启动时观察既有扫描头，
 请求 GSP 保留控制台显存，再确认 GOP 像素地址落在保留区内。页表映射覆盖整个画面的显存页。
+Blackwell 在 50 至 200 ms 的窗口内确认 LOADV 帧计数向前推进。寄存器读取错误或计数复位会清除
+该头的观测结果。GSP 初始化后再次检查原先确认过的扫描头。
+[R570.190 Blackwell LOADV 计数器](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.190/src/common/inc/swref/published/disp/v05_01/dev_disp.h#L57-L61)
 GOP 起点位于页内时，拷贝引擎从首个像素的实际偏移开始读写，保留画面范围外的字节。
 引擎只读核对分布在画面中的 128 个样本，按 GOP 像素的 RGB 分量确认直出的 GPU 地址。[UEFI GOP 像素格式](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)
 
