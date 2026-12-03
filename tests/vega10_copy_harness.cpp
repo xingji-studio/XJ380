@@ -1267,6 +1267,7 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
 
     read_app_context = true;
     verify_gpu_live_draws(label);
+    verify_gpu_disjoint_composites(label);
     verify_gpu_aliased_copies(label);
     read_app_context = false;
     const auto after_live = gpu.mec_kicks;

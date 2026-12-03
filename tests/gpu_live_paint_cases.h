@@ -66,6 +66,78 @@ inline void verify_gpu_aliased_copies(const char *backend)
                 backend, copy_count);
 }
 
+inline void verify_gpu_disjoint_composites(const char *backend)
+{
+    constexpr uint32_t width = gpu_disjoint_width, height = gpu_disjoint_height;
+    constexpr uint32_t pitch = (width + 7) * 4;
+    constexpr G2DRect full{0, 0, width, height};
+    constexpr G2DRect patch{4, 3, 11, 5};
+    constexpr uint8_t alpha[]{0, 1, 83, 127, 254, 255};
+    constexpr uint32_t blend_count = sizeof(gpu_disjoint_composites) / sizeof(gpu_disjoint_composites[0]);
+    for (const uint32_t format : {G2D_RGBA8888, G2D_BGRA8888})
+    {
+        const G2DSurfaceDesc layout{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
+        const G2DSurfaceDesc packed{width, height, width * 4, format, G2D_ALPHA_STRAIGHT};
+        std::vector<uint8_t> expected(pitch * height, 0x59);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                auto *pixel = expected.data() + y * pitch + x * 4;
+                pixel[0] = uint8_t(x * 23 + y * 17);
+                pixel[1] = uint8_t(x * 13 + y * 19);
+                pixel[2] = uint8_t(x * 29 + y * 7);
+                pixel[3] = alpha[(x + y) % sizeof(alpha)];
+            }
+        G2DSurfaceView reference{layout, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        G2DSurface *seed = nullptr, *resident = nullptr;
+        assert(g2d_surface_create(&layout, &seed) == G2D_OK);
+        assert(g2d_surface_create_device_target(&packed, &resident) == G2D_OK);
+        G2DSurfaceMap map{};
+        assert(g2d_cpu_begin(seed, G2D_ACCESS_WRITE, &map) == G2D_OK && map.view.bytes == expected.size());
+        std::memcpy(map.view.pixels, expected.data(), expected.size());
+        assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+
+        G2DCommand commands[2 + blend_count]{};
+        commands[0] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, resident, seed, full, 0, 0, {}, 0};
+        for (uint32_t frame = 0; frame < 2; ++frame)
+        {
+            const G2DColor color{uint8_t(19 + frame * 119), 137, 73, uint8_t(211 - frame * 57)};
+            commands[1] = {sizeof(G2DCommand), G2D_OP_FILL, 0, resident, nullptr, patch, 0, 0, color, 0};
+            assert(g2d_fill_rect(&reference, &patch, color) == G2D_OK);
+            for (uint32_t i = 0; i < blend_count; ++i)
+            {
+                const auto &blend = gpu_disjoint_composites[i];
+                commands[i + 2] = {sizeof(G2DCommand), G2D_OP_COMPOSITE, blend.mode, resident, resident,
+                                   blend.source, blend.x, blend.y, {}, 0};
+                assert(g2d_composite(&reference, blend.x, blend.y, &reference, &blend.source, blend.mode) == G2D_OK);
+            }
+            G2DDeviceStats before{}, after{};
+            assert(g2d_device_stats(&before) == G2D_OK);
+            const uint32_t count = 2 + blend_count - frame;
+            G2DFence *fence = nullptr;
+            assert(g2d_submit_device_frame(commands + frame, count, nullptr, 0, &fence) == G2D_OK && fence);
+            const auto status = g2d_fence_wait(fence, 1000000000ULL);
+            if (status != G2D_OK)
+                std::fprintf(stderr, "disjoint same-surface blend rejected by %s, status=%d\n", backend, int(status));
+            assert(status == G2D_OK);
+            G2DFenceInfo info{};
+            assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == count && !info.cpu_commands);
+            g2d_fence_release(fence);
+            assert(g2d_device_stats(&after) == G2D_OK && after.native_batches == before.native_batches + 1 &&
+                   after.downloads == before.downloads && (!frame || after.uploads == before.uploads));
+        }
+        const G2DCommand overlap{sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, resident, resident,
+                                 {2, 2, 13, 7}, 3, 3, {}, 0};
+        G2DFence *rejected = nullptr;
+        assert(g2d_submit_device_frame(&overlap, 1, nullptr, 0, &rejected) == G2D_UNSUPPORTED && !rejected);
+        verify_gpu_region_read(resident, reference, full, backend);
+        g2d_surface_release(resident);
+        g2d_surface_release(seed);
+    }
+    std::printf("PASS disjoint same-surface blends backend=%s modes=%u formats=2 batches=4 "
+                "cpu_commands=0 warm_uploads=0 overlap=rejected mismatches=0\n", backend, blend_count);
+}
+
 inline void verify_gpu_first_partial_paint(const char *backend)
 {
     const G2DSurfaceDesc desc{256, 192, 256 * 4 + 16, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};

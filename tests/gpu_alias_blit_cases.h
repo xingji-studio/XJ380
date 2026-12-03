@@ -25,3 +25,20 @@ inline constexpr GpuAliasBlitCase gpu_alias_blit_cases[] = {
     {{1, 4, 33, 87}, 185, 4, G2D_COPY_RGBA, 0},
     {{40, 36, 29, 26}, 40, 36, G2D_COPY_RGB_ZERO_ALPHA, 0},
 };
+
+struct GpuDisjointCompositeCase
+{
+    G2DRect source;
+    int32_t x, y;
+    uint32_t mode;
+};
+
+inline constexpr uint32_t gpu_disjoint_width = 73, gpu_disjoint_height = 56;
+inline constexpr GpuDisjointCompositeCase gpu_disjoint_composites[] = {
+    {{2, 1, 45, 9}, 7, 17, G2D_BLEND_SOURCE_OVER},
+    {{7, 17, 45, 9}, 2, 33, G2D_BLEND_LEGACY_SHEET},
+    {{2, 33, 45, 9}, -3, 3, G2D_BLEND_LEGACY_COVERAGE},
+    {{-2, 4, 50, 8}, 11, 44, G2D_BLEND_LEGACY_PEEK},
+    {{0, 28, 24, 1}, 24, 28, G2D_BLEND_LEGACY_SHEET_MASK},
+    {{13, 44, 24, 1}, 24, 28, G2D_BLEND_LEGACY_PEEK_RESOLVE},
+};

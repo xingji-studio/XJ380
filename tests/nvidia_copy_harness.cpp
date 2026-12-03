@@ -2129,10 +2129,18 @@ void desktop(uint32_t format, bool graphics = false, GspArchitecture architectur
 
     const uint32_t before_reject = m.submissions();
     G2DCommand reject[]{record_fill(full, {0, 0, 0, 0}), record_copy(full, 0, 0, G2D_COPY_ALPHA_TEST)};
+    G2DSurface *wide = nullptr;
     if (graphics)
-        reject[1] = {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, target, target,
-                     {0, 0, 2, 2}, 0, 3, {}, 0};
+    {
+        // G2D accepts this descriptor, but NVIDIA GR cannot address this width.
+        constexpr uint32_t wide_width = 8193;
+        const G2DSurfaceDesc wide_desc{wide_width, 1, wide_width * 4, format, G2D_ALPHA_STRAIGHT};
+        assert(g2d_surface_create(&wide_desc, &wide) == G2D_OK);
+        reject[1] = record_fill({0, 0, 1, 1}, {0, 0, 0, 0});
+        reject[1].dst = wide;
+    }
     drain(device_frame(reject, 2), G2D_UNSUPPORTED, 0);
+    if (wide) g2d_surface_release(wide);
     assert(m.submissions() == before_reject); // The supported prefix was never submitted.
 
     for (int32_t i = 0; i < 33; ++i)
@@ -3192,6 +3200,7 @@ void product_paint(GspArchitecture architecture, uint32_t format, bool native, c
     first_paint_patch(display, pixels, name, true);
     verify_gpu_paint_batch_frames(pixels, display, name, [] { g2d_platform_sleep(1000000); });
     verify_gpu_live_draws(name);
+    verify_gpu_disjoint_composites(name);
     verify_gpu_aliased_copies(name);
     paint_application = false;
     worker_context = true;

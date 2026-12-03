@@ -68,7 +68,10 @@ int main()
         assert(device.memory.empty() && device.table == device.original && backend.firmware_output_preserved());
     }
 #if XJ380_PAINT_SKYLAKE
-    gen95_backend(verify_gpu_live_draws);
+    gen95_backend([](const char *backend) {
+        verify_gpu_live_draws(backend);
+        verify_gpu_disjoint_composites(backend);
+    });
 #endif
     std::puts("PASS Intel Paint, retained composition, explicit CPU boundary and native scanout");
 }
