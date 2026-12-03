@@ -109,6 +109,7 @@ struct TestDisplayState
     uint64_t nvidia_registration_started{};
     bool     nvidia_has_scanout{};
     bool     vega_display_pending{}, vega_restart_pending{}, registered{}, renderer_stopped{};
+    uint64_t vega_registration_started{};
     void    *renderer{};
     bool     composed_resync_requested{}, overlay_output_pending{};
     bool     composed_present_waiting{}, retain_overlay_merge{};
@@ -293,7 +294,7 @@ G2DStatus display_restart_status()
 } // namespace gpu::nvidia
 
 static G2DStatus vega_startup_status, vega_install_status, vega_restart_result, vega_register_status;
-static unsigned vega_install_calls, vega_restart_calls, vega_register_calls;
+static unsigned vega_install_calls, vega_restart_calls, vega_register_calls, vega_stop_calls;
 static bool vega_worker_pending, vega_channels_retired;
 static uint32_t perf_renderer_vendor, perf_renderer_device;
 
@@ -314,8 +315,20 @@ struct VegaBackend
     G2DStatus install()
     {
         assert(!vega_worker_pending && state.output == Output::FirmwareCpu && !state.registered);
+        assert(!state.vega_display_pending || (mirror_calls == 1 && mirror_ok));
         ++vega_register_calls;
         return vega_register_status;
+    }
+    struct StopResult
+    {
+        const char *stage;
+        G2DStatus status;
+    };
+    StopResult stop()
+    {
+        assert(!state.registered && !vega_worker_pending);
+        ++vega_stop_calls;
+        return {"mec-park", G2D_OK};
     }
     G2DStatus install_display()
     {
@@ -326,7 +339,7 @@ struct VegaBackend
     }
 } vega;
 
-static G2DStatus vega_display(GpuPciDevice &pci, VegaBackend *&renderer)
+static G2DStatus take_vega_renderer(GpuPciDevice &pci, VegaBackend *&renderer)
 {
     if (vega_startup_status == G2D_OK)
     {
@@ -1096,9 +1109,11 @@ void vega_display_handoff()
         state.vega_display_pending = true;
         live_paint_enabled = false;
         vega_startup_status = G2D_PENDING;
+        vega_register_status = vega_install_status = G2D_OK;
         perf_renderer_vendor = perf_renderer_device = 0;
+        clock_ns = 100;
         mirror_ok = true;
-        mirror_calls = vega_install_calls = resync_requests = 0;
+        mirror_calls = vega_install_calls = vega_register_calls = vega_stop_calls = resync_requests = 0;
         sht_img = reinterpret_cast<SHEET_INFO *>(&firmware);
     };
     reset();
@@ -1106,7 +1121,14 @@ void vega_display_handoff()
     assert(state.output == Output::None && state.vega_display_pending && !mirror_calls);
     assert(!perf_renderer_vendor && !perf_renderer_device);
     vega_startup_status = G2D_OK;
+    vega_register_status = G2D_BUSY;
     vega_install_status = G2D_BUSY;
+    service_vega_display();
+    assert(state.output == Output::FirmwareCpu && state.vega_display_pending && !state.registered);
+    assert(mirror_calls == 1 && vega_register_calls == 1 && !vega_install_calls);
+    assert(!perf_renderer_vendor && !perf_renderer_device && !live_paint_enabled);
+    clock_ns += G2D_DEVICE_TIMEOUT_NS - 1;
+    vega_register_status = G2D_OK;
     service_vega_display();
     assert(state.output == Output::FirmwareRender && state.vega_display_pending && state.pci.vendor == 0x1002);
     assert(!live_paint_enabled);
@@ -1124,7 +1146,25 @@ void vega_display_handoff()
     service_vega_display();
     assert(state.output == Output::None && !state.vega_display_pending && !state.registered);
     assert(!perf_renderer_vendor && !perf_renderer_device);
-    assert(!mirror_calls && !vega_install_calls && !resync_requests);
+    assert(!mirror_calls && !vega_register_calls && !vega_install_calls && !resync_requests && !vega_stop_calls);
+
+    reset();
+    vega_startup_status = G2D_OK;
+    mirror_ok = false;
+    service_vega_display();
+    assert(state.output == Output::None && !state.vega_display_pending && !state.registered);
+    assert(mirror_calls == 1 && vega_stop_calls == 1 && !vega_register_calls && !vega_install_calls);
+    assert(!perf_renderer_vendor && !perf_renderer_device && !live_paint_enabled);
+
+    reset();
+    vega_startup_status = G2D_OK;
+    vega_register_status = G2D_BUSY;
+    service_vega_display();
+    clock_ns += G2D_DEVICE_TIMEOUT_NS;
+    service_vega_display();
+    assert(state.output == Output::Recovering && !state.vega_display_pending && !state.registered);
+    assert(mirror_calls == 1 && vega_register_calls == 2 && !vega_install_calls && !live_paint_enabled);
+    assert(!perf_renderer_vendor && !perf_renderer_device);
 
     reset();
     vega_startup_status = G2D_OK;

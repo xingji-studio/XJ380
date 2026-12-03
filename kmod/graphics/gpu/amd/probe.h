@@ -13,7 +13,8 @@ enum class VegaMode
 };
 class VegaBackend;
 bool      start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, VegaMode mode);
-G2DStatus vega_display(GpuPciDevice &pci, VegaBackend *&renderer);
+// Return the tested backend without exposing its callbacks to the G2D executor.
+G2DStatus take_vega_renderer(GpuPciDevice &pci, VegaBackend *&renderer);
 bool      start_vega_restart();
 G2DStatus vega_restart_status();
 } // namespace gpu::amd

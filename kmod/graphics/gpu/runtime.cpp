@@ -137,6 +137,7 @@ struct DisplayState
     uint64_t                 nvidia_registration_started{};
     bool                     nvidia_has_scanout{};
     bool                     vega_display_pending{}, vega_restart_pending{};
+    uint64_t                 vega_registration_started{};
     bool                     gen95_restart_pending{}, gen95_restart_scanout{};
     int32_t                  gen95_restart_status{G2D_PENDING};
     // Only the input owner accesses these flags; the display worker uses the
@@ -413,28 +414,54 @@ void service_vega_display()
     {
         GpuPciDevice pci{};
         gpu::amd::VegaBackend *backend = nullptr;
-        const auto ready = gpu::amd::vega_display(pci, backend);
+        const auto ready = gpu::amd::take_vega_renderer(pci, backend);
         if (ready == G2D_PENDING) return;
+        if (ready != G2D_OK)
+        {
+            state.vega_display_pending = false;
+            return;
+        }
         const auto &framebuffer = *state.firmware;
         const uint64_t bytes = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution * 4;
-        if (ready != G2D_OK || !prepare_display_mirror(framebuffer, bytes))
+        if (!prepare_display_mirror(framebuffer, bytes))
         {
+            const auto stopped = backend->stop();
+            write_serial_fmt("gpu amd: startup cleanup stage=%s status=%d\n", stopped.stage, int(stopped.status));
             state.vega_display_pending = false;
             return;
         }
         state.pci = pci;
         state.renderer = backend;
-        state.registered = true;
-        graphics_perf_set_renderer(pci.vendor, pci.device);
-        state.output = Output::FirmwareRender;
+        // The mirror can already produce frames while the executor is busy.
+        state.output = Output::FirmwareCpu;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+        state.vega_registration_started = gpu_now_ns();
     }
-    if (state.output != Output::FirmwareRender)
+    if (state.output != Output::FirmwareCpu && state.output != Output::FirmwareRender)
     {
         state.vega_display_pending = false;
         return;
     }
     auto &backend = *static_cast<gpu::amd::VegaBackend *>(state.renderer);
+    if (!state.registered)
+    {
+        const auto status = backend.install();
+        if (status == G2D_BUSY && gpu_now_ns() - state.vega_registration_started < G2D_DEVICE_TIMEOUT_NS) return;
+        const auto &pci = state.pci;
+        constexpr char message[] = "gpu amd: pci=%04x:%02x:%02x.%x id=%04x:%04x stage=driver-register status=%d\n";
+        write_serial_fmt(message, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device, int(status));
+        graphics_diagnostics_printf(message, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
+                                    int(status));
+        if (status != G2D_OK)
+        {
+            state.vega_display_pending = false;
+            state.output = Output::Recovering; // Quiesce the private MEC queue before releasing ownership.
+            return;
+        }
+        state.registered = true;
+        graphics_perf_set_renderer(pci.vendor, pci.device);
+        state.output = Output::FirmwareRender;
+    }
     const auto result = activate_vega_display(backend);
     if (result == G2D_BUSY) return;
     state.vega_display_pending = false;

@@ -3,7 +3,6 @@
 #include <graphics/gpu_platform.h>
 #include <proto.hpp>
 #include <task/kernel_worker.h>
-#include <task/scheduler.h>
 
 #include "probe.h"
 #include "vega10_backend.h"
@@ -247,16 +246,11 @@ bool run_probe()
         }
         if (scanout.status == G2D_UNSUPPORTED || scanout.status == G2D_BUSY)
             report(desktop.configure_firmware_copy(layout, console));
-        const G2DStatus installed = desktop.install();
-        report({"driver-register", installed});
-        if (installed != G2D_OK) report(desktop.stop());
-        else
-        {
-            desktop_io        = io;
-            desktop_bios      = bios;
-            desktop_workspace = layout;
-        }
-        return installed == G2D_OK;
+        // The display worker owns registration after it prepares the desktop mirror.
+        desktop_io        = io;
+        desktop_bios      = bios;
+        desktop_workspace = layout;
+        return true;
     }
     const VegaFirmwareLayout images[] = {first.layout, second.layout};
     const VegaCopyTest       test     = test_vega_copy(io, workspace, layout.physical_address, psp.layout, images);
@@ -267,7 +261,7 @@ bool run_probe()
     return false;
 }
 
-void worker()
+void worker(void *)
 {
     const bool ready = run_probe();
     if (probe_mode == VegaMode::Desktop)
@@ -355,7 +349,7 @@ bool start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, V
         }
     }
     report({"probe-scheduled", G2D_PENDING});
-    if (int64_t(create_kernel_thread((void *)worker, nullptr, (char *)"amd-gfx9", nullptr)) < 0)
+    if (int64_t(create_kernel_worker((void *)worker, nullptr, "amd-gfx9")) < 0)
     {
         report({"probe-thread", G2D_NO_MEMORY});
         return false;
@@ -363,7 +357,7 @@ bool start_vega_probe(const FrameBufferConfig &framebuffer, uint64_t physical, V
     return true;
 }
 
-G2DStatus vega_display(GpuPciDevice &pci, VegaBackend *&renderer)
+G2DStatus take_vega_renderer(GpuPciDevice &pci, VegaBackend *&renderer)
 {
     const auto result = __atomic_load_n(&desktop_result, __ATOMIC_ACQUIRE);
     if (result == kDesktopFailed) return G2D_UNSUPPORTED;
