@@ -12,15 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GpuRuntimePolicyTests(unittest.TestCase):
-    def test_nvidia_display_restart_waits_for_cpu_publication_and_channel_retirement(self):
+    def test_nvidia_registration_and_restart_preserve_display_ownership(self):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
-        functions = ("G2DStatus activate_nvidia_display(", "void service_nvidia_restart(")
+        functions = ("void begin_recovery(", "void schedule_nvidia_restart(", "void service_nvidia_display(")
         with tempfile.TemporaryDirectory(prefix="xj380-nvidia-restart-policy-") as folder:
             work = Path(folder)
-            (work / "output.inc").write_text(function(source, "enum class Output") + ";\n")
+            (work / "output.inc").write_text(
+                ";\n".join(function(source, name) for name in ("enum class Output", "enum class NvidiaStage")) + ";\n")
             (work / "nvidia_restart.inc").write_text("\n\n".join(function(source, name) for name in functions) + "\n")
             binary = work / "restart"
             subprocess.run([

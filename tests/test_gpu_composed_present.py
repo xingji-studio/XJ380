@@ -26,8 +26,8 @@ class ComposedPresentTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         signatures = [
-            "void log_frame_complete(", "void report_frame_timing(",
-            "G2DSurfaceView mirror_view(", "G2DStatus activate_nvidia_display(", "void service_nvidia_display(",
+            "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
+            "G2DSurfaceView mirror_view(", "void service_nvidia_display(",
             "G2DStatus activate_vega_display(", "void service_vega_display(", "void service_vega_restart(",
             "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
             "G2DStatus present_accelerated(",
@@ -50,6 +50,7 @@ class ComposedPresentTests(unittest.TestCase):
                        "void graphics_gpu_service("]
         with tempfile.TemporaryDirectory(prefix="xj380-composed-present-") as directory:
             work = Path(directory)
+            (work / "nvidia_stage.inc").write_text(function(source, "enum class NvidiaStage") + ";\n")
             (work / "gpu_composed_production.inc").write_text(
                 "\n\n".join(function(source, signature) for signature in signatures))
             binary = work / "composed-present"

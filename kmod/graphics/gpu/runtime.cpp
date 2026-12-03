@@ -48,6 +48,14 @@ enum class ScenePatchRetry
     Present
 };
 
+enum class NvidiaStage
+{
+    Inactive,
+    Starting,
+    Restarting,
+    Registering
+};
+
 struct DisplayState
 {
     enum class RestartMode
@@ -125,7 +133,9 @@ struct DisplayState
     bool                     restart_wait_logged{}, restored_frame_pending{};
     bool                     accelerated_copy_valid{};
     bool                     composed_announced{};
-    bool                     nvidia_display_pending{}, nvidia_restart_pending{};
+    NvidiaStage              nvidia_stage{};
+    uint64_t                 nvidia_registration_started{};
+    bool                     nvidia_has_scanout{};
     bool                     vega_display_pending{}, vega_restart_pending{};
     bool                     gen95_restart_pending{}, gen95_restart_scanout{};
     int32_t                  gen95_restart_status{G2D_PENDING};
@@ -141,6 +151,13 @@ bool nvidia_paint_enabled;
 bool live_paint_enabled;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
+
+void announce_restored_frame()
+{
+    if (!state.restored_frame_pending) return;
+    state.restored_frame_pending = false;
+    write_serial_fmt("gpu desktop: acceleration restored frame visible attempt=%u\n", state.restart_attempts);
+}
 
 void log_frame_complete(uint64_t now, G2DStatus status, bool gpu_completion)
 {
@@ -371,52 +388,6 @@ bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_t bytes
     return true;
 }
 
-G2DStatus activate_nvidia_display(gpu::nvidia::NvidiaCopyBackend &backend)
-{
-    const char *mode = backend.native_display() ? "console" : "hybrid";
-    const auto status = backend.install_display();
-    if (status == G2D_BUSY) return status;
-    write_serial_fmt("gpu nvidia: display-register mode=%s status=%d\n", mode, int(status));
-    graphics_diagnostics_printf("gpu nvidia: display-register mode=%s status=%d\n", mode, int(status));
-    if (status != G2D_OK) return status;
-    state.output = Output::Accelerated;
-    state.composed_announced = false;
-    __atomic_store_n(&nvidia_paint_enabled, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&live_paint_enabled, true, __ATOMIC_RELEASE);
-    state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
-    if (sht_img) refresh_part_sheet(sht_img, 0, 0, state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
-    return G2D_OK;
-}
-
-void service_nvidia_display()
-{
-    if (state.output == Output::None)
-    {
-        gpu::nvidia::ReadyDisplay ready{};
-        if (!gpu::nvidia::take_display(ready)) return;
-        const auto &framebuffer = *state.firmware;
-        const uint64_t bytes = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution * 4;
-        if (!prepare_display_mirror(framebuffer, bytes))
-        {
-            state.nvidia_display_pending = false;
-            return;
-        }
-        state.pci = ready.pci;
-        state.renderer = ready.renderer;
-        state.registered = true;
-        state.output = Output::FirmwareRender;
-        state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
-    }
-
-    if (state.output != Output::FirmwareRender)
-    {
-        state.nvidia_display_pending = false;
-        return;
-    }
-    auto &backend = *static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer);
-    if (activate_nvidia_display(backend) != G2D_BUSY) state.nvidia_display_pending = false;
-}
-
 G2DStatus activate_vega_display(gpu::amd::VegaBackend &backend)
 {
     const auto result = backend.install_display();
@@ -619,6 +590,11 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 void begin_recovery()
 {
     __atomic_store_n(&live_paint_enabled, false, __ATOMIC_RELEASE);
+    if (state.pci.vendor == gpu::nvidia::kVendor)
+    {
+        __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
+        state.nvidia_stage = NvidiaStage::Inactive;
+    }
     cursor_handoff.allow(false);
     state.output                 = Output::Recovering;
     state.restored_frame_pending = false;
@@ -651,49 +627,131 @@ void begin_recovery()
     state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
 }
 
-void service_nvidia_restart(uint64_t now)
+void schedule_nvidia_restart(uint64_t now)
 {
     constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
+    if (state.nvidia_stage != NvidiaStage::Inactive || state.registered || !state.renderer_stopped ||
+        !state.cpu_visible || state.cpu_rebuild_pending || state.restart_attempts >= sizeof(delays) / sizeof(delays[0]))
+        return;
+
     auto &backend = *static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer);
-    if (!state.nvidia_restart_pending)
+    if (!backend.can_restart()) return;
+    if (!state.retry_after)
     {
-        if (!state.renderer_stopped || !state.cpu_visible || state.cpu_rebuild_pending ||
-            state.restart_attempts >= sizeof(delays) / sizeof(delays[0]) || !backend.can_restart())
-            return;
-        if (!state.retry_after)
+        state.retry_after = now + delays[state.restart_attempts];
+        return;
+    }
+    if (now < state.retry_after) return;
+    state.retry_after = 0;
+    ++state.restart_attempts;
+    if (gpu::nvidia::start_display_restart())
+    {
+        state.nvidia_stage = NvidiaStage::Restarting;
+        state.renderer_stopped = false;
+    }
+}
+
+void service_nvidia_display()
+{
+    switch (state.nvidia_stage)
+    {
+    case NvidiaStage::Inactive:
+        return;
+    case NvidiaStage::Starting:
+    {
+        gpu::nvidia::ReadyRenderer ready{};
+        const auto status = gpu::nvidia::take_renderer(ready);
+        if (status == G2D_PENDING) return;
+        state.nvidia_stage = NvidiaStage::Inactive;
+        if (status != G2D_OK) return;
+
+        const auto &framebuffer = *state.firmware;
+        const uint64_t bytes = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution * 4;
+        if (!prepare_display_mirror(framebuffer, bytes))
         {
-            state.retry_after = now + delays[state.restart_attempts];
+            const auto stopped = ready.renderer->stop();
+            write_serial_fmt("gpu nvidia: startup cleanup stage=%s status=%d\n", stopped.stage, int(stopped.status));
             return;
         }
-        if (now < state.retry_after) return;
-        state.retry_after = 0;
-        ++state.restart_attempts;
-        state.nvidia_restart_pending = gpu::nvidia::start_display_restart();
-        if (state.nvidia_restart_pending) state.renderer_stopped = false;
-        return;
+        state.pci = ready.pci;
+        state.renderer = ready.renderer;
+        state.nvidia_has_scanout = ready.has_scanout;
+        state.output = Output::FirmwareCpu;
+        state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+        state.nvidia_stage = NvidiaStage::Registering;
+        state.nvidia_registration_started = gpu_now_ns();
+        break;
+    }
+    case NvidiaStage::Restarting:
+    {
+        // The worker owns the unregistered channels until it publishes the result.
+        const auto status = gpu::nvidia::display_restart_status();
+        if (status == G2D_PENDING) return;
+        if (status != G2D_OK)
+        {
+            auto &backend = *static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer);
+            state.renderer_stopped = backend.retired();
+            state.nvidia_stage = NvidiaStage::Inactive;
+            return;
+        }
+        state.nvidia_stage = NvidiaStage::Registering;
+        state.nvidia_registration_started = gpu_now_ns();
+        break;
+    }
+    case NvidiaStage::Registering:
+        break;
     }
 
-    // The worker owns the unregistered backend until the result is published.
-    // CPU writes continue to the existing firmware surface in the meantime.
-    G2DStatus status = gpu::nvidia::display_restart_status();
-    if (status == G2D_PENDING) return;
-    if (status != G2D_OK)
-    {
-        state.nvidia_restart_pending = false;
-        state.renderer_stopped = backend.retired();
-        return;
-    }
+    auto &backend = *static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer);
+    const auto retry_busy = [](G2DStatus status) {
+        return status == G2D_BUSY && gpu_now_ns() - state.nvidia_registration_started < G2D_DEVICE_TIMEOUT_NS;
+    };
     if (!state.registered)
     {
-        status = backend.install();
-        if (status == G2D_BUSY) return;
-        state.registered = status == G2D_OK;
+        const auto status = backend.install();
+        if (retry_busy(status)) return;
+        const auto &pci = state.pci;
+        constexpr char message[] = "gpu nvidia: pci=%04x:%02x:%02x.%x id=%04x:%04x stage=driver-register status=%d\n";
+        write_serial_fmt(message, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device, int(status));
+        graphics_diagnostics_printf(message, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
+                                    int(status));
+        if (status != G2D_OK)
+        {
+            begin_recovery();
+            return;
+        }
+        state.registered = true;
+        state.output = Output::FirmwareRender;
+        state.nvidia_registration_started = gpu_now_ns();
+        graphics_perf_set_renderer(state.pci.vendor, state.pci.device);
     }
-    if (status == G2D_OK) status = activate_nvidia_display(backend);
-    if (status == G2D_BUSY) return;
-    state.nvidia_restart_pending = false;
-    write_serial_fmt("gpu nvidia: acceleration restart attempt=%u status=%d\n", state.restart_attempts, int(status));
-    if (status != G2D_OK) begin_recovery();
+    if (state.nvidia_has_scanout)
+    {
+        const char *mode = backend.native_display() ? "console" : "hybrid";
+        const auto status = backend.install_display();
+        if (retry_busy(status)) return;
+        constexpr char message[] = "gpu nvidia: display-register mode=%s status=%d attempt=%u\n";
+        write_serial_fmt(message, mode, int(status), state.restart_attempts);
+        graphics_diagnostics_printf(message, mode, int(status), state.restart_attempts);
+        if (status != G2D_OK && status != G2D_BUSY && status != G2D_UNSUPPORTED)
+        {
+            begin_recovery();
+            return;
+        }
+        if (status == G2D_OK)
+        {
+            state.output = Output::Accelerated;
+            state.announced = state.composed_announced = false;
+            state.restored_frame_pending = state.restart_attempts != 0;
+            state.accelerated_copy_valid = false;
+            state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+            __atomic_store_n(&nvidia_paint_enabled, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&live_paint_enabled, true, __ATOMIC_RELEASE);
+            if (sht_img)
+                refresh_part_sheet(sht_img, 0, 0, state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+        }
+    }
+    state.nvidia_stage = NvidiaStage::Inactive;
 }
 
 void service_vega_restart(uint64_t now)
@@ -1668,6 +1726,7 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
         state.cpu_visible            = true;
         ++state.frames;
         cursor_handoff.presented(state.framebuffer_generation);
+        if (state.pci.vendor == gpu::nvidia::kVendor) announce_restored_frame();
         if (observe_partial)
         {
             const uint64_t copied = state.virgl.partial_scanout_pixels() - before;
@@ -1730,7 +1789,8 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         const uint64_t address = framebuffer.frame_buffer
             ? uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer))) : 0;
         const bool render = policy == BackendPolicy::NvidiaOpen;
-        state.nvidia_display_pending = gpu::nvidia::start_nvidia(framebuffer, address, render) && render;
+        if (gpu::nvidia::start_nvidia(framebuffer, address, render) && render)
+            state.nvidia_stage = NvidiaStage::Starting;
         return;
     }
     if (policy == BackendPolicy::AmdGfx9Probe || policy == BackendPolicy::AmdVegaMec ||
@@ -1950,7 +2010,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     if (!graphics_gpu_is_worker()) return;
     graphics_diagnostics_start();
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
-    if (state.nvidia_display_pending) service_nvidia_display();
+    if (state.nvidia_stage != NvidiaStage::Inactive) service_nvidia_display();
     if (state.vega_display_pending) service_vega_display();
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
     if (state.output != Output::Accelerated) cursor_handoff.allow(false);
@@ -2027,12 +2087,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         {
             ++state.frames;
             cursor_handoff.presented(state.framebuffer_generation);
-            if (state.restored_frame_pending)
-            {
-                write_serial_fmt("gpu desktop: acceleration restored frame visible attempt=%u\n",
-                                 state.restart_attempts);
-                state.restored_frame_pending = false;
-            }
+            announce_restored_frame();
             if (!state.announced)
             {
                 state.announced = true;
@@ -2056,7 +2111,6 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     state.last_attempt = now;
     if (state.output == Output::Recovering)
     {
-        __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
         if (state.composed_surface)
         {
             state.cpu_rebuild_pending    = true;
@@ -2079,10 +2133,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
             return;
     }
     if (state.output == Output::FirmwareCpu && state.pci.vendor == gpu::nvidia::kVendor)
-    {
-        service_nvidia_restart(now);
-        if (state.output == Output::Recovering || state.output == Output::Lost) return;
-    }
+        schedule_nvidia_restart(now);
     if (state.output == Output::FirmwareCpu && state.pci.vendor == 0x8086)
     {
         service_intel_gen95_restart(now);
@@ -2131,6 +2182,8 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
             return; // This path publishes the generations captured by its accepted work.
         }
         const G2DStatus result = present_accelerated(input, overlay_generation != state.overlay_generation, panel);
+        if (state.pci.vendor == gpu::nvidia::kVendor && (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT))
+            state.output = Output::Recovering;
         if (result != G2D_OK) return;
     }
     else
@@ -2139,12 +2192,11 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         G2DStatus result;
         FbdevDamageRect fb_damage{};
         const bool     overlay_changed = overlay_generation != state.overlay_generation;
-        // A later partial fbdev publication can follow the full rebuild that
-        // unblocked recovery. Vega must still put the entire rebuilt frame
-        // on GOP before the MEC worker may start.
-        const bool     vega_rebuild = state.output == Output::FirmwareCpu && state.pci.vendor == gpu::amd::kVendor &&
-                                      !state.cpu_visible;
-        const bool     full_cpu_present = !state.frames || overlay_changed || vega_rebuild;
+        // A partial fbdev publication can follow the complete scene rebuild.
+        // Publish the whole CPU frame before NVIDIA or Vega can restart.
+        const bool     native_rebuild = state.output == Output::FirmwareCpu && !state.cpu_visible &&
+                                        (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor);
+        const bool     full_cpu_present = !state.frames || overlay_changed || native_rebuild;
         bool           have_fb_damage   = false;
         if (state.output == Output::VmwareCpu || state.output == Output::FirmwareCpu ||
             state.output == Output::FirmwareRender)

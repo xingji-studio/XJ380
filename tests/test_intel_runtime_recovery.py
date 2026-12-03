@@ -28,7 +28,7 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
             self.fail("Workspace is protected by .dontclean")
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         signatures = [
-            "void log_frame_complete(", "void report_frame_timing(",
+            "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
             "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
             "G2DStatus start_cpu_output(", "void begin_recovery(",
@@ -45,8 +45,8 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
             "G2DStatus graphics_gpu_present_composed(", "bool graphics_gpu_restore_composed_scene(",
             "void graphics_gpu_service(",
         ]
-        state = definition(source, "enum class Output") + ";\n"
-        state += definition(source, "struct DisplayState") + ";\n"
+        state = ";\n".join(definition(source, signature) for signature in (
+            "enum class Output", "enum class ScenePatchRetry", "enum class NvidiaStage", "struct DisplayState")) + ";\n"
         # Keep production state fields intact. Only hardware binding types are
         # replaced: one real Intel owner is attached; other devices reject use.
         for before, after in [

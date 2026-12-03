@@ -2,6 +2,7 @@
 #include "../kmod/graphics/gpu/cursor_handoff.h"
 #include "../kmod/graphics/gpu/display_patch.h"
 #include "../kmod/graphics/gpu/nvidia/boot.h"
+#include "../kmod/graphics/gpu/nvidia/probe.h"
 #include <fbdev.h>
 #include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_device_frame.h>
@@ -27,6 +28,8 @@ enum class Output
     FirmwareRender,
     Lost
 };
+
+#include "nvidia_stage.inc"
 
 enum class ScenePatchRetry
 {
@@ -102,7 +105,10 @@ struct TestDisplayState
     uint32_t restart_attempts{};
     bool     selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
     bool     composed_announced{};
-    bool     nvidia_display_pending{}, vega_display_pending{}, vega_restart_pending{}, registered{}, renderer_stopped{};
+    NvidiaStage nvidia_stage{};
+    uint64_t nvidia_registration_started{};
+    bool     nvidia_has_scanout{};
+    bool     vega_display_pending{}, vega_restart_pending{}, registered{}, renderer_stopped{};
     void    *renderer{};
     bool     composed_resync_requested{}, overlay_output_pending{};
     bool     composed_present_waiting{}, retain_overlay_merge{};
@@ -216,9 +222,13 @@ void graphics_diagnostics_printf(const char *format, Args... args)
     std::snprintf(line, sizeof(line), format, args...);
     if (std::strncmp(line, "FRAME_TIME ", 11) == 0) timing_lines.emplace_back(line);
 }
+static unsigned restored_frames;
+
 template <class... Args>
-void write_serial_fmt(const char *, Args...)
+void write_serial_fmt(const char *format, Args...)
 {
+    if (std::strcmp(format, "gpu desktop: acceleration restored frame visible attempt=%u\n") == 0)
+        ++restored_frames;
 }
 static void begin_recovery()
 {
@@ -232,19 +242,27 @@ static void begin_recovery()
     // This fixture has no restart budget. It observes the recovered CPU owner.
     assert(cpu_recovery_enabled);
 }
-static void service_nvidia_restart(uint64_t)
+static void schedule_nvidia_restart(uint64_t)
 {
-    assert(false);
+    assert(state.output == Output::FirmwareCpu && !state.cpu_visible);
 }
 static void service_intel_gen95_restart(uint64_t) {}
 
-static unsigned nvidia_mirror_calls, nvidia_install_calls;
-static bool nvidia_ready, nvidia_mirror_ok;
+static unsigned mirror_calls, nvidia_install_calls;
+static bool nvidia_ready, mirror_ok;
 static G2DStatus nvidia_install_status;
 
 namespace gpu::nvidia {
-struct NvidiaCopyBackend
+class NvidiaCopyBackend
 {
+public:
+    G2DStatus install()
+    {
+        assert(state.renderer == this && state.output == Output::FirmwareCpu && !state.registered);
+        return G2D_OK;
+    }
+    BootResult stop() { assert(false); return {"retire", G2D_INVALID}; }
+    bool retired() const { assert(false); return false; }
     G2DStatus install_display()
     {
         assert(state.registered && state.output == Output::FirmwareRender && state.renderer == this);
@@ -252,22 +270,25 @@ struct NvidiaCopyBackend
         return nvidia_install_status;
     }
     bool native_display() const { return true; }
-} blackwell;
-
-struct ReadyDisplay
-{
-    decltype(state.pci) pci;
-    NvidiaCopyBackend *renderer;
 };
 
-static bool take_display(ReadyDisplay &display)
+static NvidiaCopyBackend blackwell;
+
+G2DStatus take_renderer(ReadyRenderer &ready)
 {
-    if (!nvidia_ready) return false;
+    if (!nvidia_ready) return G2D_PENDING;
     nvidia_ready = false;
-    display.pci.vendor = kVendor;
-    display.pci.device = 0x2d59;
-    display.renderer = &blackwell;
-    return true;
+    ready.pci.vendor = kVendor;
+    ready.pci.device = 0x2d59;
+    ready.renderer = &blackwell;
+    ready.has_scanout = true;
+    return G2D_OK;
+}
+
+G2DStatus display_restart_status()
+{
+    assert(false);
+    return G2D_INVALID;
 }
 } // namespace gpu::nvidia
 
@@ -334,9 +355,9 @@ static bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_
 {
     assert(&framebuffer == state.firmware && bytes == uint64_t(framebuffer.pixels_per_scan_line) *
                                                    framebuffer.vertical_resolution * 4);
-    ++nvidia_mirror_calls;
-    if (nvidia_mirror_ok) state.mirror = framebuffer;
-    return nvidia_mirror_ok;
+    ++mirror_calls;
+    if (mirror_ok) state.mirror = framebuffer;
+    return mirror_ok;
 }
 
 #include "gpu_composed_production.inc"
@@ -1035,49 +1056,34 @@ void blackwell_display_handoff()
         state = {};
         state.firmware = &firmware;
         state.output = Output::None;
-        state.nvidia_display_pending = true;
+        state.nvidia_stage = NvidiaStage::Starting;
         nvidia_paint_enabled = false;
         live_paint_enabled = false;
         state.framebuffer_generation = 37;
         state.overlay_generation = 93;
         nvidia_ready = false;
-        nvidia_mirror_ok = true;
-        nvidia_mirror_calls = nvidia_install_calls = resync_requests = 0;
+        mirror_ok = true;
+        mirror_calls = nvidia_install_calls = resync_requests = 0;
         sht_img = reinterpret_cast<SHEET_INFO *>(&firmware);
     };
     reset();
     graphics_gpu_service();
-    assert(state.output == Output::None && state.nvidia_display_pending && nvidia_mirror_calls == 0);
+    assert(state.output == Output::None && state.nvidia_stage == NvidiaStage::Starting && !mirror_calls);
     nvidia_ready = true;
     nvidia_install_status = G2D_BUSY;
     service_nvidia_display();
-    assert(state.output == Output::FirmwareRender && state.nvidia_display_pending &&
+    assert(state.output == Output::FirmwareRender && state.nvidia_stage == NvidiaStage::Registering &&
            state.pci.vendor == gpu::nvidia::kVendor);
     assert(!nvidia_paint_enabled && !live_paint_enabled);
-    assert(nvidia_mirror_calls == 1 && nvidia_install_calls == 1 && !resync_requests);
+    assert(mirror_calls == 1 && nvidia_install_calls == 1 && !resync_requests);
     nvidia_install_status = G2D_OK;
     service_nvidia_display();
-    assert(state.output == Output::Accelerated && !state.nvidia_display_pending);
+    assert(state.output == Output::Accelerated && state.nvidia_stage == NvidiaStage::Inactive);
     assert(nvidia_paint_enabled && live_paint_enabled);
-    assert(nvidia_mirror_calls == 1 && nvidia_install_calls == 2 && resync_requests == 1);
+    assert(mirror_calls == 1 && nvidia_install_calls == 2 && resync_requests == 1);
     assert(state.framebuffer_generation == UINT64_MAX && state.overlay_generation == UINT64_MAX);
-
-    reset();
-    nvidia_ready = true;
-    nvidia_mirror_ok = false;
-    service_nvidia_display();
-    assert(state.output == Output::None && !state.nvidia_display_pending && !state.registered);
-    assert(nvidia_mirror_calls == 1 && !nvidia_install_calls && !resync_requests);
-
-    reset();
-    nvidia_ready = true;
-    nvidia_install_status = G2D_UNSUPPORTED;
-    service_nvidia_display();
-    assert(state.output == Output::FirmwareRender && state.registered && !state.nvidia_display_pending);
-    assert(!nvidia_paint_enabled && !live_paint_enabled);
-    assert(nvidia_mirror_calls == 1 && nvidia_install_calls == 1 && !resync_requests);
     sht_img = nullptr;
-    std::puts("PASS NVIDIA display handoff preserves firmware output during registration and failures");
+    std::puts("PASS the desktop worker observes NVIDIA startup and publishes its display after registration");
 }
 
 void vega_display_handoff()
@@ -1091,13 +1097,13 @@ void vega_display_handoff()
         live_paint_enabled = false;
         vega_startup_status = G2D_PENDING;
         perf_renderer_vendor = perf_renderer_device = 0;
-        nvidia_mirror_ok = true;
-        nvidia_mirror_calls = vega_install_calls = resync_requests = 0;
+        mirror_ok = true;
+        mirror_calls = vega_install_calls = resync_requests = 0;
         sht_img = reinterpret_cast<SHEET_INFO *>(&firmware);
     };
     reset();
     graphics_gpu_service();
-    assert(state.output == Output::None && state.vega_display_pending && !nvidia_mirror_calls);
+    assert(state.output == Output::None && state.vega_display_pending && !mirror_calls);
     assert(!perf_renderer_vendor && !perf_renderer_device);
     vega_startup_status = G2D_OK;
     vega_install_status = G2D_BUSY;
@@ -1105,12 +1111,12 @@ void vega_display_handoff()
     assert(state.output == Output::FirmwareRender && state.vega_display_pending && state.pci.vendor == 0x1002);
     assert(!live_paint_enabled);
     assert(perf_renderer_vendor == 0x1002 && perf_renderer_device == 0x687f);
-    assert(nvidia_mirror_calls == 1 && vega_install_calls == 1 && !resync_requests);
+    assert(mirror_calls == 1 && vega_install_calls == 1 && !resync_requests);
     vega_install_status = G2D_OK;
     service_vega_display();
     assert(state.output == Output::Accelerated && !state.vega_display_pending);
     assert(live_paint_enabled);
-    assert(nvidia_mirror_calls == 1 && vega_install_calls == 2 && resync_requests == 1);
+    assert(mirror_calls == 1 && vega_install_calls == 2 && resync_requests == 1);
     assert(state.framebuffer_generation == UINT64_MAX && state.overlay_generation == UINT64_MAX);
 
     reset();
@@ -1118,7 +1124,7 @@ void vega_display_handoff()
     service_vega_display();
     assert(state.output == Output::None && !state.vega_display_pending && !state.registered);
     assert(!perf_renderer_vendor && !perf_renderer_device);
-    assert(!nvidia_mirror_calls && !vega_install_calls && !resync_requests);
+    assert(!mirror_calls && !vega_install_calls && !resync_requests);
 
     reset();
     vega_startup_status = G2D_OK;
@@ -1126,7 +1132,7 @@ void vega_display_handoff()
     service_vega_display();
     assert(state.output == Output::Recovering && state.registered && !state.vega_display_pending);
     assert(!live_paint_enabled);
-    assert(nvidia_mirror_calls == 1 && vega_install_calls == 1 && !resync_requests);
+    assert(mirror_calls == 1 && vega_install_calls == 1 && !resync_requests);
 
     constexpr uint64_t now = 100;
     constexpr uint64_t start = now + 2000000000ULL;
@@ -1142,10 +1148,12 @@ void vega_display_handoff()
         vega_register_status = vega_install_status = G2D_BUSY;
         state.cpu_visible = true;
     };
+    for (uint16_t vendor : {gpu::amd::kVendor, gpu::nvidia::kVendor})
     {
         // Even when taking the complete rebuild left a newer partial
         // publication, the next GOP copy must publish the whole scene.
         retired();
+        state.pci.vendor = vendor;
         uint8_t mirror[(width + 4) * height * 4]{};
         uint8_t output[(width + 4) * height * 4]{};
         std::memset(mirror, 0x56, sizeof(mirror));
@@ -1759,6 +1767,9 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
 {
     state = {};
     state.pci.vendor = vendor;
+    state.restored_frame_pending = vendor == gpu::nvidia::kVendor;
+    state.restart_attempts = state.restored_frame_pending ? 1 : 0;
+    restored_frames = 0;
     live_paint_enabled = true;
     framebuffer_version = overlay_version = 1;
     overlay_visible = permission_displayed = damage_pending = native_present_busy = false;
@@ -1805,7 +1816,7 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
     ++framebuffer_version; // A new CPU generation must not be attributed to this scene.
     permission_displayed = scenario == ComposedBacklog::HideQueuedPanel;
     assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
-    assert(!state.composed_surface && !device.presents);
+    assert(!state.composed_surface && !device.presents && !restored_frames);
 
     native_present_busy = scenario == ComposedBacklog::ScanoutBusy;
     const bool output_on_first_attempt = !native_present_busy && !permission_displayed;
@@ -1829,7 +1840,8 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
         g2d_service();
     }
     assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK);
-    assert(state.composed_surface == scene);
+    assert(state.composed_surface == scene && !state.restored_frame_pending);
+    assert(restored_frames == unsigned(vendor == gpu::nvidia::kVendor));
     assert(state.framebuffer_generation == 1 && state.overlay_generation == 0);
     assert(device.presents == 1 + unsigned(scenario == ComposedBacklog::HideCompletedPanel));
     check_pixel(device, 20, 21, background);
@@ -1849,6 +1861,7 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
     g2d_service();
     g2d_fence_release(before);
     assert(!state.composed_surface && device.presents == displayed);
+    assert(restored_frames == unsigned(vendor == gpu::nvidia::kVendor));
     g2d_surface_release(window);
     g2d_surface_release(scene);
     g2d_surface_release(state.surface);

@@ -1,8 +1,7 @@
 #include <fs/vfs/vfs.h>
 #include <graphics/diagnostic_log.h>
-#include <graphics/perf.h>
 #include <proto.hpp>
-#include <task/scheduler.h>
+#include <task/kernel_worker.h>
 
 #include "boot.h"
 #include "copy_backend.h"
@@ -18,7 +17,8 @@ NvidiaCopyBackend renderer;
 Scanout output;
 uint64_t console_reservation;
 bool install_renderer;
-bool display_ready;
+bool startup_finished;
+ReadyRenderer prepared;
 int32_t restart_status{G2D_UNSUPPORTED};
 bool boot_falcon_gsp;
 GspArchitecture falcon_architecture;
@@ -97,7 +97,13 @@ void start_copy(const BootRegisters &registers, bool copy_mappable)
                                : test_copy(registers, session);
     report_copy(copy);
     if (graphics.stage) report(candidate, graphics);
-    if (!install_renderer || copy.result.status != G2D_OK) return;
+    if (!install_renderer) return;
+    if (copy.result.status != G2D_OK)
+    {
+        // Channel initialization may fail after publishing an RM client.
+        report(candidate, renderer.stop());
+        return;
+    }
 
     BootResult display{"scanout-composite", G2D_UNSUPPORTED};
     if (output.framebuffer.pixels)
@@ -111,20 +117,7 @@ void start_copy(const BootRegisters &registers, bool copy_mappable)
         }
     }
 
-    const uint64_t started = gpu_now_ns();
-    G2DStatus result_install;
-    do
-    {
-        result_install = renderer.install();
-        if (result_install != G2D_BUSY) break;
-        gpu_sleep_ns(1000000);
-    } while (gpu_now_ns() - started < G2D_DEVICE_TIMEOUT_NS);
-    if (result_install == G2D_OK) graphics_perf_set_renderer(candidate.vendor, candidate.device);
-    report(candidate, {"driver-register", result_install, 0, nullptr, true});
-    if (result_install != G2D_OK)
-        report(candidate, renderer.stop());
-    else if (display.status == G2D_OK)
-        __atomic_store_n(&display_ready, true, __ATOMIC_RELEASE);
+    prepared = {candidate, &renderer, display.status == G2D_OK};
 }
 
 void falcon_worker()
@@ -276,16 +269,25 @@ bool prepare_falcon_output(const GpuPciDevice &device, const FrameBufferConfig &
     return true;
 }
 
-bool schedule_probe(const GpuPciDevice &pci, void (*entry)())
+bool schedule_probe(const GpuPciDevice &pci, void (*entry)(void *))
 {
     candidate = pci;
     report(candidate, {"probe-scheduled", G2D_PENDING});
-    const int64_t tid = int64_t(create_kernel_thread((void *)entry, nullptr, (char *)"nvidia-gsp", nullptr));
+    const int64_t tid = int64_t(create_kernel_worker((void *)entry, nullptr, "nvidia-gsp"));
     if (tid < 0) report(candidate, {"probe-thread", G2D_NO_MEMORY});
     return tid >= 0;
 }
 
-void restart_worker()
+void startup_worker(void *)
+{
+    if (supports_blackwell_pci(candidate.vendor, candidate.device))
+        worker();
+    else
+        falcon_worker();
+    __atomic_store_n(&startup_finished, true, __ATOMIC_RELEASE);
+}
+
+void restart_worker(void *)
 {
     // Self-tests operate on private allocations. The desktop can continue to
     // publish through GOP while the new channels are being configured.
@@ -347,8 +349,8 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
             boot_falcon_gsp = has_bar(falcon.bars[0], kFalconBootBarBytes) && has_bar(falcon.bars[1], 1) &&
                               has_bar(falcon.bars[3], 1) &&
                               prepare_falcon_output(falcon, framebuffer, physical, render);
-            install_renderer = render;
-            return schedule_probe(falcon, falcon_worker);
+            install_renderer = render && output.framebuffer.pixels;
+            return schedule_probe(falcon, startup_worker);
         }
         write_serial_string("gpu nvidia: probe skipped reason=no-supported-pci-device family=gb20x/ad10x/ga10x/tu10x-tu11x\n");
         return false;
@@ -382,15 +384,14 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
     output = {framebuffer_view(framebuffer, framebuffer_bytes), console};
     console_reservation = reserve;
     install_renderer = render;
-    return schedule_probe(selected, worker);
+    return schedule_probe(selected, startup_worker);
 }
 
-bool take_display(ReadyDisplay &display)
+G2DStatus take_renderer(ReadyRenderer &ready)
 {
-    if (!__atomic_load_n(&display_ready, __ATOMIC_ACQUIRE)) return false;
-    __atomic_store_n(&display_ready, false, __ATOMIC_RELAXED);
-    display = {candidate, &renderer};
-    return true;
+    if (!__atomic_load_n(&startup_finished, __ATOMIC_ACQUIRE)) return G2D_PENDING;
+    ready = prepared;
+    return ready.renderer ? G2D_OK : G2D_UNSUPPORTED;
 }
 
 bool start_display_restart()

@@ -132,7 +132,7 @@ template <class Backend, bool Skylake> struct DisplayRuntime
     bool graphics_gpu_is_worker() { return worker; }
     void graphics_gpu_initialize(const FrameBufferConfig &) { assert(false); }
     void service_nvidia_display() { assert(false); }
-    void service_nvidia_restart(uint64_t) { assert(false); }
+    void schedule_nvidia_restart(uint64_t) { assert(false); }
     void service_vega_display() { assert(false); }
     void service_vega_restart(uint64_t) { assert(false); }
     static void intel_gen95_restart_worker(void *) { assert(false); }

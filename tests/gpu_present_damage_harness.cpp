@@ -23,6 +23,8 @@ namespace gpu::amd {
 inline constexpr uint16_t kVendor = 0x1002;
 }
 
+#include "nvidia_stage.inc"
+
 enum class Output
 {
     None,
@@ -116,7 +118,8 @@ struct TestDisplayState
     uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
     uint32_t                restart_attempts{};
     bool selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
-    bool nvidia_display_pending{}, vega_display_pending{};
+    NvidiaStage nvidia_stage{};
+    bool vega_display_pending{};
 };
 
 static TestDisplayState     state;
@@ -272,9 +275,9 @@ static void service_nvidia_display()
 {
     assert(false);
 }
-static void service_nvidia_restart(uint64_t)
+static void schedule_nvidia_restart(uint64_t)
 {
-    assert(false);
+    assert(state.output == Output::FirmwareCpu && state.cpu_visible && !state.cpu_rebuild_pending);
 }
 static void service_intel_gen95_restart(uint64_t) {}
 static void service_vega_restart(uint64_t) { assert(false); }

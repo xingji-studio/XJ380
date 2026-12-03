@@ -165,8 +165,9 @@ QMD v5 为每个任务保留参数与常量区，最多串接 128 个任务。�
 只有依序确认实际计算、模板和拷贝客户端已释放，才回收 DMA 并重建通道。
 拷贝通道在计算通道建立之前遇到内存不足时，同样先等拷贝客户端释放确认，
 再以分段缓冲重试完整的拷贝和计算通道。分段缓冲仍不足时才尝试仅启用拷贝。
-显示注册失败时保留既有固件输出。设备故障时保留仍可能被 GPU 访问的 DMA 页，等已提交的
-写入退休后再重建画面。[R570.190 状态码](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.190/src/common/sdk/nvidia/inc/nvstatuscodes.h#L110)
+后台启动任务完成自测后，桌面线程先登记渲染器，再登记显示输出。显示登记持续忙或不受支持时，
+已登记的渲染器继续可用，画面仍由 GOP 发布。设备故障时保留仍可能被 GPU 访问的 DMA 页。
+旧通道确认退休、完整 CPU 恢复帧可见后，才允许重新启动通道。[R570.190 状态码](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.190/src/common/sdk/nvidia/inc/nvstatuscodes.h#L110)
 
 第一次整帧经 GOP 显示、或第一次直出提交退休后，拷贝引擎从常驻源表面取回八组像素，
 与实际更新区域的 RGB 字节比对。`first-present` 记录采样区域和结果。直出首帧若与 GOP
