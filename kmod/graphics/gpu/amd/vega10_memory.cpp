@@ -1,5 +1,7 @@
 #include "vega10_memory.h"
 
+#include <mm/alloc/alloc.h>
+
 #include "vega10_psp.h"
 #include "vega10_regs.h"
 
@@ -14,6 +16,7 @@ constexpr uint32_t kAddressMask      = 0xffffff00U;
 constexpr uint32_t kNonlinear        = (0x1fU << 20) | (1U << 16); // Swizzle and address translation.
 constexpr uint32_t kModeMask         = kNonlinear | 0x707U;        // Format, shader input and depth.
 constexpr uint32_t kPendingUpdate    = (1U << 16) | 5U;            // Update lock, surface and mode pending.
+constexpr uint32_t kVbiosShadowBytes = 128U * 1024;
 
 uint32_t le16(const uint8_t *p)
 {
@@ -244,6 +247,24 @@ uint64_t minimum_desktop_workspace(const G2DSurfaceDesc &desc)
     const uint64_t bytes = (3 * frame + kVegaTmrBytes - 1) & ~uint64_t(kVegaTmrBytes - 1);
     return kVegaWorkspaceBytes + (bytes < max_resident ? bytes : max_resident);
 }
+
+template <typename ReadWord>
+VegaStatus read_vbios_image(const ReadWord &read, uint32_t available, uint16_t device, VegaVbios &bios,
+                            const char *header_stage, const char *layout_stage)
+{
+    const uint32_t header = read(0);
+    const uint32_t bytes = ((header >> 16) & 255U) * 512;
+    if ((header & 0xffffU) != 0xaa55 || !bytes || bytes > available)
+        return {header_stage, G2D_UNSUPPORTED, header};
+    auto *rom = static_cast<uint32_t *>(malloc(bytes));
+    if (!rom) return {header_stage, G2D_NO_MEMORY};
+    rom[0] = header;
+    for (uint32_t i = 1; i < bytes / sizeof(uint32_t); ++i)
+        rom[i] = read(i);
+    const bool valid = parse_vega_vbios(reinterpret_cast<const uint8_t *>(rom), bytes, device, bios);
+    free(rom);
+    return {layout_stage, valid ? G2D_OK : G2D_UNSUPPORTED, bytes};
+}
 } // namespace
 
 bool parse_vega_vbios(const uint8_t *rom, uint32_t bytes, uint16_t device, VegaVbios &result)
@@ -282,6 +303,47 @@ bool parse_vega_vbios(const uint8_t *rom, uint32_t bytes, uint16_t device, VegaV
         return false;
     result = parsed;
     return true;
+}
+
+VegaStatus read_vega_vbios(const VegaIo &io, const GpuPciDevice &pci, VegaVramRange gop, VegaVbios &bios)
+{
+    bios = {};
+    const uint32_t index = io.get(kRomIndex);
+    VegaStatus rom{"vbios-rom", G2D_DEVICE_LOST};
+    if (index != __UINT32_MAX__)
+    {
+        io.set(kRomIndex, 0);
+        rom = read_vbios_image([&](uint32_t) { return io.get(kRomData); }, kVbiosShadowBytes, pci.device, bios,
+                               "vbios-rom", "vbios-layout");
+        io.set(kRomIndex, index);
+    }
+    if (rom.status == G2D_OK || rom.status == G2D_NO_MEMORY) return rom;
+
+    // Firmware may have shadowed the board ROM at offset zero of the boot
+    // framebuffer BAR. Exclude live pixels before trusting a VRAM snapshot
+    // as firmware. The image header must fit in the remaining BAR slice.
+    WorkspaceConstraints constraints{};
+    const auto checked = read_workspace_constraints(io, pci.bars[0].bytes, gop, {}, constraints);
+    if (checked.status != G2D_OK) return rom;
+    uint32_t available = kVbiosShadowBytes;
+    const auto exclude = [&](VegaVramRange range) {
+        if (range.bytes && range.offset < available) available = uint32_t(range.offset);
+    };
+    exclude(gop);
+    for (const auto &plane : constraints.planes)
+    {
+        exclude(plane.primary);
+        exclude(plane.secondary);
+        exclude(plane.current);
+        exclude(plane.cursor);
+    }
+    if (available < 512) return {"vbios-vram-scanout", G2D_UNSUPPORTED, available};
+    void *mapped = nullptr;
+    const auto status = gpu_mmio_map(&pci, 0, 0, available, &mapped);
+    if (status != G2D_OK) return {"vbios-vram-map", status};
+    const auto *shadow = static_cast<const volatile uint32_t *>(mapped);
+    return read_vbios_image([&](uint32_t word) { return shadow[word]; }, available, pci.device, bios,
+                            "vbios-vram-shadow", "vbios-vram-shadow");
 }
 
 VegaStatus plan_vega_workspace(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop, const VegaVbios &bios,

@@ -125,34 +125,6 @@ bool pci_unchanged()
            (uint64_t(doorbell_high) << 32 | (doorbell_low & ~15U)) == candidate.bars[2].address;
 }
 
-VegaStatus read_vbios(const VegaIo &io, VegaVbios &bios)
-{
-    using namespace vega10;
-    const uint32_t index = io.get(kRomIndex);
-    if (index == __UINT32_MAX__) return {"vbios-rom", G2D_DEVICE_LOST};
-    io.set(kRomIndex, 0);
-    const uint32_t header = io.get(kRomData);
-    const uint32_t bytes  = ((header >> 16) & 255U) * 512;
-    if ((header & 0xffffU) != 0xaa55 || !bytes)
-    {
-        io.set(kRomIndex, index);
-        return {"vbios-rom", G2D_UNSUPPORTED, header};
-    }
-    auto *rom = static_cast<uint32_t *>(malloc(bytes));
-    if (!rom)
-    {
-        io.set(kRomIndex, index);
-        return {"vbios-rom", G2D_NO_MEMORY};
-    }
-    rom[0] = header;
-    for (uint32_t i = 1; i < bytes / 4; ++i)
-        rom[i] = io.get(kRomData);
-    io.set(kRomIndex, index);
-    const bool valid = parse_vega_vbios(reinterpret_cast<const uint8_t *>(rom), bytes, candidate.device, bios);
-    free(rom);
-    return {"vbios-layout", valid ? G2D_OK : G2D_UNSUPPORTED, bytes};
-}
-
 void report_batches(uint32_t batches, uint32_t words, bool reserved)
 {
     constexpr char format[] = "gpu amd: completed_batches=%u verified_words=%u vram_reserved=%u\n";
@@ -193,9 +165,14 @@ bool run_probe()
     }
     const VegaIo     io{registers, read_register, write_register, gpu_now_ns, gpu_sleep_ns};
     VegaVbios        bios{};
-    const VegaStatus rom = read_vbios(io, bios);
+    const VegaStatus rom = read_vega_vbios(io, candidate, console, bios);
     report(rom);
     if (rom.status != G2D_OK) return false;
+    if (!pci_unchanged())
+    {
+        report({"vbios-pci-binding", G2D_DEVICE_LOST});
+        return false;
+    }
 
     VegaWorkspace    layout{};
     const VegaStatus memory = plan_vega_workspace(io, candidate.bars[0].bytes, console, bios, layout,

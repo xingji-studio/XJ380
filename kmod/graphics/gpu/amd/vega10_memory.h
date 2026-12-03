@@ -1,5 +1,7 @@
 #pragma once
 
+#include <graphics/gpu_platform.h>
+
 #include "vega_io.h"
 
 namespace gpu::amd {
@@ -34,6 +36,7 @@ struct VegaOutputBuffer
 };
 
 bool       parse_vega_vbios(const uint8_t *rom, uint32_t bytes, uint16_t device, VegaVbios &result);
+VegaStatus read_vega_vbios(const VegaIo &io, const GpuPciDevice &pci, VegaVramRange gop, VegaVbios &bios);
 VegaStatus plan_vega_workspace(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop, const VegaVbios &bios,
                                VegaWorkspace &workspace, const G2DSurfaceDesc *desktop = nullptr);
 VegaStatus recheck_vega_workspace(const VegaIo &io, uint64_t aperture_bytes, VegaVramRange gop, const VegaVbios &bios,

@@ -6,6 +6,11 @@
 每批 SDMA 命令在末尾写入一个完成标记。自检分两批执行矩形填充、带行距的位图拷贝和
 整面读回，检查 1,024 个位置的源、目标和读回结果，包括行尾。
 
+板载 ROM 读不到有效镜像时，驱动先核对已初始化的线性显存映射，再从 BAR0 起始位置读取
+固件留下的 VBIOS 副本，其范围须避开显示缓冲和光标。两种来源均校验当前设备的 PCI ID
+和 ATOM 表范围，并将固件及驱动预留区排除在 GPU 工作区外。采用显存副本时记录 `vbios-vram-shadow`。
+[AMD 的显存 VBIOS 读取路径（MIT）](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c#L79-L119)
+
 ## MEC 计算队列
 
 `vega10-mec` 启动 PSP，通过固件协议装入 RLC 和 MEC1 微码与队列跳转表，然后在 VMID 0

@@ -13,6 +13,7 @@
 #include <array>
 #include <cassert>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -40,6 +41,9 @@ struct Model
     static Model                                          *active;
     std::vector<uint32_t>                                  vram;
     std::vector<uint32_t>                                  scanout;
+    std::vector<uint32_t>                                  rom, rom_shadow;
+    size_t                                                rom_position{};
+    uint32_t                                              rom_shadow_maps{};
     std::unordered_map<uint32_t, uint32_t>                 regs;
     std::unordered_map<uint32_t, std::array<uint32_t, 56>> queues;
     VegaFirmwareLayout                                     firmware{};
@@ -74,7 +78,7 @@ struct Model
     }
     VegaIo io()
     {
-        return {this, [](void *p, uint32_t r) { return static_cast<Model *>(p)->reg(r); },
+        return {this, [](void *p, uint32_t r) { return static_cast<Model *>(p)->read(r); },
                 [](void *p, uint32_t r, uint32_t v) { static_cast<Model *>(p)->set(r, v); },
                 [] { return active->time; }, [](uint64_t ns) { active->time += ns; }};
     }
@@ -92,6 +96,13 @@ struct Model
     uint32_t &reg(uint32_t index)
     {
         return index >= 0x3245 && index <= 0x327c ? hqd(index, regs[kSelector]) : regs[index];
+    }
+
+    uint32_t read(uint32_t index)
+    {
+        if (index == vega10::kRomData)
+            return rom_position < rom.size() ? rom[rom_position++] : UINT32_MAX;
+        return reg(index);
     }
 
     uint32_t *memory(uint64_t address, uint32_t bytes)
@@ -367,6 +378,7 @@ struct Model
 
     void set(uint32_t reg, uint32_t val)
     {
+        if (reg == vega10::kRomIndex) rom_position = val / sizeof(uint32_t);
         const uint32_t previous = this->reg(reg);
         this->reg(reg)          = val;
         if (reg == 0xe17)
@@ -586,7 +598,7 @@ void test_scanout_binding()
     std::puts("PASS Vega10 both output routes reject a scanout or cursor entering the live MEC workspace");
 }
 
-void test_memory()
+std::vector<uint8_t> board_rom(uint32_t reservation_kib)
 {
     std::vector<uint8_t> rom(512);
     put16(rom, 0, 0xaa55);
@@ -604,9 +616,15 @@ void test_memory()
     put16(rom, 0xea, 0x120);
     put16(rom, 0x120, 12);
     put16(rom, 0x122, 0x0102);
-    put32(rom, 0x124, 248 << 10);
+    put32(rom, 0x124, reservation_kib);
     put16(rom, 0x128, 2 << 10);
     put16(rom, 0x12a, 6 << 10);
+    return rom;
+}
+
+void test_memory()
+{
+    const auto rom = board_rom(248 << 10);
     VegaVbios bios{};
     assert(!parse_vega_vbios(rom.data(), 512, 0x6863, bios));
     assert(parse_vega_vbios(rom.data(), 512, 0x687f, bios));
@@ -630,6 +648,27 @@ void test_memory()
     gpu.regs[plane + 14]                 = 1080;
     gpu.regs[plane + 4]                  = uint32_t(240 * kMiB);
     gpu.regs[plane + 7]                  = 1;
+    GpuPciDevice pci{};
+    pci.vendor = 0x1002;
+    pci.device = 0x687f;
+    pci.bars[0] = {0xf0000000, 256 * kMiB, 1};
+    gpu.rom.resize(rom.size() / 4);
+    memcpy(gpu.rom.data(), rom.data(), rom.size());
+    gpu.rom_shadow.resize(128 * 1024 / 4);
+    memcpy(gpu.rom_shadow.data(), rom.data(), rom.size());
+    gpu.set(vega10::kRomIndex, 0x28);
+    const auto primary = read_vega_vbios(gpu.io(), pci, {}, bios);
+    assert(primary.status == G2D_OK && !strcmp(primary.stage, "vbios-layout"));
+    assert(!gpu.rom_shadow_maps && gpu.regs[vega10::kRomIndex] == 0x28);
+
+    gpu.rom[0] = UINT32_MAX;
+    const auto shadow = read_vega_vbios(gpu.io(), pci, {}, bios);
+    if (shadow.status != G2D_OK)
+        std::fprintf(stderr, "Vega10 valid VRAM shadow rejected at %s status=%d\n", shadow.stage, int(shadow.status));
+    assert(shadow.status == G2D_OK && !strcmp(shadow.stage, "vbios-vram-shadow"));
+    assert(gpu.rom_shadow_maps == 1 && gpu.regs[vega10::kRomIndex] == 0x28);
+    assert(bios.firmware.offset == 248 * kMiB && bios.firmware.bytes == 2 * kMiB);
+    assert(bios.driver.offset == 250 * kMiB && bios.driver.bytes == 6 * kMiB);
     VegaWorkspace       plan{};
     const VegaVramRange gop{0, 8 * kMiB};
     const G2DSurfaceDesc desktop{1920, 1080, 2048 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
@@ -668,6 +707,27 @@ void test_memory()
     assert(plan_vega_workspace(gpu.io(), 256 * kMiB, gop, bios, plan).status == G2D_UNSUPPORTED);
     gpu.regs[0x2880] = 0;
     assert(plan_vega_workspace(gpu.io(), 20 * kMiB, gop, bios, plan).status == G2D_NO_MEMORY);
+
+    gpu.rom_shadow[0x84 / 4] = 0x68631002;
+    assert(read_vega_vbios(gpu.io(), pci, {}, bios).status == G2D_UNSUPPORTED && !bios.firmware.bytes &&
+           !bios.driver.bytes && gpu.rom_shadow_maps == 2);
+    gpu.rom_shadow[0x84 / 4] = 0x687f1002;
+    const auto gop_owned = read_vega_vbios(gpu.io(), pci, {0, 8 * kMiB}, bios);
+    assert(gop_owned.status == G2D_UNSUPPORTED && !strcmp(gop_owned.stage, "vbios-vram-scanout") &&
+           gpu.rom_shadow_maps == 2 && !bios.firmware.bytes);
+    gpu.regs[plane + 4] = 0;
+    const auto dce_owned = read_vega_vbios(gpu.io(), pci, {}, bios);
+    assert(dce_owned.status == G2D_UNSUPPORTED && !strcmp(dce_owned.stage, "vbios-vram-scanout") &&
+           gpu.rom_shadow_maps == 2 && !bios.firmware.bytes);
+    gpu.regs[plane + 4] = uint32_t(240 * kMiB);
+    gpu.regs[vega10::kFramebufferAccess] = 0;
+    assert(read_vega_vbios(gpu.io(), pci, {}, bios).status == G2D_UNSUPPORTED && !bios.firmware.bytes &&
+           gpu.rom_shadow_maps == 2);
+    gpu.regs[vega10::kFramebufferAccess] = 3;
+    gpu.regs[vega10::kRomIndex] = UINT32_MAX;
+    assert(read_vega_vbios(gpu.io(), pci, {}, bios).status == G2D_OK && gpu.rom_shadow_maps == 3 &&
+           gpu.regs[vega10::kRomIndex] == UINT32_MAX);
+    std::puts("PASS Vega10 board ROM precedence, verified VRAM shadow fallback and reserved VRAM placement");
 }
 
 void copy_probe(const std::string &dir)
@@ -858,10 +918,28 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     else
         seed_vram_mapping(gpu);
     const uint64_t aperture = limited_bar ? 128 * kMiB : kAddress - kVramBase + kVegaDesktopBytes;
+    VegaVbios bios{};
+    if (direct && limited_bar)
+    {
+        GpuPciDevice pci{};
+        pci.vendor = 0x1002;
+        pci.device = 0x687f;
+        pci.bars[0] = {0xf0000000, aperture, 1};
+        const auto rom = board_rom(120 << 10);
+        gpu.rom_shadow.resize(128 * 1024 / 4);
+        memcpy(gpu.rom_shadow.data(), rom.data(), rom.size());
+        const auto result = read_vega_vbios(gpu.io(), pci, console, bios);
+        assert(result.status == G2D_OK && !strcmp(result.stage, "vbios-vram-shadow"));
+    }
     VegaWorkspace  workspace{};
-    assert(plan_vega_workspace(gpu.io(), aperture, device_output ? console : VegaVramRange{}, {}, workspace,
+    assert(plan_vega_workspace(gpu.io(), aperture, device_output ? console : VegaVramRange{}, bios, workspace,
                                &output).status == G2D_OK);
-    assert(workspace.bytes == (limited_bar ? 60 * kMiB : kVegaDesktopBytes));
+    assert(workspace.bytes == (limited_bar ? (direct ? 52 : 60) * kMiB : kVegaDesktopBytes));
+    if (direct && limited_bar)
+    {
+        assert(workspace.offset + workspace.bytes == bios.firmware.offset);
+        std::puts("PASS Vega10 DCE workspace excludes the VRAM shadow's firmware and driver reservations");
+    }
     gpu.vram.resize(workspace.bytes / 4);
     gpu.workspace_gpu      = workspace.gpu_address;
     gpu.workspace_physical = workspace.physical_address;
@@ -1226,6 +1304,15 @@ G2DStatus g2d_platform_start_worker()
 void g2d_platform_notify_worker() {}
 extern "C" uint64_t gpu_now_ns() { return g2d_platform_now(); }
 extern "C" void gpu_sleep_ns(uint64_t ns) { g2d_platform_sleep(ns); }
+extern "C" G2DStatus gpu_mmio_map(const GpuPciDevice *pci, uint32_t bar, uint64_t offset, uint64_t bytes, void **mapped)
+{
+    auto &gpu = *Model::active;
+    assert(pci && pci->vendor == 0x1002 && pci->device == 0x687f && bar == 0 && !offset);
+    assert(bytes == 128 * 1024 && gpu.rom_shadow.size() * sizeof(uint32_t) == bytes);
+    ++gpu.rom_shadow_maps;
+    *mapped = gpu.rom_shadow.data();
+    return G2D_OK;
+}
 void write_serial_fmt(const char *, ...) {}
 void graphics_diagnostics_printf(const char *format, ...)
 {
