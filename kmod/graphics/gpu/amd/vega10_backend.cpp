@@ -168,7 +168,8 @@ G2DStatus VegaBackend::query(void *context, const G2DCommand *command)
     if (!from(context).ready_) return G2D_DEVICE_LOST;
     if (!command || command->struct_size < sizeof(*command)) return G2D_INVALID;
     const bool fill = command->type == G2D_OP_FILL;
-    if (!supports_op(command->type, command->mode, command->alpha_threshold) || (!fill && command->src == command->dst))
+    if (!supports_op(command->type, command->mode, command->alpha_threshold) ||
+        (command->type == G2D_OP_COMPOSITE && command->src == command->dst))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc target{}, source{};
     if (g2d_surface_describe(command->dst, &target) != G2D_OK ||
@@ -329,11 +330,14 @@ G2DStatus VegaBackend::encode(const G2DDriverOperation &op, VegaPixels &job) con
 
     const auto *source = find(op.src);
     if (!source) return G2D_INVALID;
-    if (source == target || (op.type == G2D_OP_COMPOSITE && (source->desc.alpha_mode != G2D_ALPHA_STRAIGHT ||
-                                                             target->desc.alpha_mode != G2D_ALPHA_STRAIGHT)))
+    if (op.type == G2D_OP_COMPOSITE && (source == target || source->desc.alpha_mode != G2D_ALPHA_STRAIGHT ||
+                                         target->desc.alpha_mode != G2D_ALPHA_STRAIGHT))
         return G2D_UNSUPPORTED;
     const auto x = clip_axis(op.rect.x, op.dst_x, op.rect.width, source->desc.width, target->desc.width);
     const auto y = clip_axis(op.rect.y, op.dst_y, op.rect.height, source->desc.height, target->desc.height);
+    const uint32_t copy_shift = source == target
+        ? gpu::nvidia::pack_copy_shift(int32_t(x.target) - int32_t(x.source), int32_t(y.target) - int32_t(y.source))
+        : 0;
     if (x.count && y.count)
         job = {pixels_.address + source->at(x.source, y.source),
                pixels_.address + target->at(x.target, y.target),
@@ -346,7 +350,7 @@ G2DStatus VegaBackend::encode(const G2DDriverOperation &op, VegaPixels &job) con
                op.alpha_threshold,
                source->desc.format != target->desc.format,
                0,
-               0};
+                   copy_shift};
     return G2D_OK;
 }
 

@@ -366,7 +366,7 @@ G2DStatus NvidiaCopyBackend::query(void *context, const G2DCommand *command)
     const bool fill = command->type == G2D_OP_FILL;
     const bool blit = command->type == G2D_OP_BLIT;
     const bool blend = command->type == G2D_OP_COMPOSITE;
-    if ((fill && command->mode) || (!fill && command->src == command->dst) ||
+    if ((fill && command->mode) || (!fill && command->src == command->dst && !(blit && self.compute_)) ||
         (blit && (command->mode > (self.compute_ ? G2D_COPY_RGB_OPAQUE : G2D_COPY_RGBA) ||
                   command->alpha_threshold > 255)) ||
         (blend && (!self.compute_ || command->mode > G2D_BLEND_LEGACY_PEEK_RESOLVE)) ||
@@ -571,15 +571,17 @@ G2DStatus NvidiaCopyBackend::encode_pixel(const G2DDriverOperation &op, PixelDis
         return G2D_UNSUPPORTED;
     const auto *source = lookup(op.src);
     if (!source) return G2D_INVALID;
-    if (source == target ||
-        (blend && (source->desc.alpha_mode != G2D_ALPHA_STRAIGHT || target->desc.alpha_mode != G2D_ALPHA_STRAIGHT)))
+    if (blend && (source == target || source->desc.alpha_mode != G2D_ALPHA_STRAIGHT ||
+                  target->desc.alpha_mode != G2D_ALPHA_STRAIGHT))
         return G2D_UNSUPPORTED;
     const Axis x = clipped_axis(op.rect.x, op.dst_x, op.rect.width, source->desc.width, target->desc.width);
     const Axis y = clipped_axis(op.rect.y, op.dst_y, op.rect.height, source->desc.height, target->desc.height);
     if (!x.count || !y.count) return G2D_OK;
     const CopyPixels input = source->pixels(x.source, y.source), output = target->pixels(x.target, y.target);
+    const uint32_t copy_shift = source == target
+        ? pack_copy_shift(int32_t(x.target) - int32_t(x.source), int32_t(y.target) - int32_t(y.source)) : 0;
     job = {input.gpu_va + gr_offset, output.gpu_va + gr_offset, input.pitch, output.pitch, x.count, y.count, op.type,
-           op.mode, op.alpha_threshold, source->desc.format != target->desc.format, 0, 0};
+           op.mode, op.alpha_threshold, source->desc.format != target->desc.format, 0, copy_shift};
     return G2D_OK;
 }
 

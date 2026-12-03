@@ -241,7 +241,7 @@ VegaStatus VegaMec::activate()
 bool VegaMec::valid(const VegaPixels &job, const VegaOutputBuffer *output) const
 {
     const uint32_t row = job.width * 4U;
-    if (!job.width || !job.height || job.width > 8192 || job.height > 8192 || job.reserved || (job.target & 3) ||
+    if (!job.width || !job.height || job.width > 8192 || job.height > 8192 || (job.target & 3) ||
         (job.target_pitch & 3) || job.target_pitch < row)
         return false;
     const uint64_t target_bytes = uint64_t(job.height - 1) * job.target_pitch + row;
@@ -249,22 +249,24 @@ bool VegaMec::valid(const VegaPixels &job, const VegaOutputBuffer *output) const
     {
         // Only identical-format device-to-output copies may reach GOP. Draw
         // calls still use the separate resident-surface address space check.
-        if (job.operation != G2D_OP_BLIT || job.mode != G2D_COPY_RGBA || job.swap_red_blue || job.threshold ||
+        if (job.operation != G2D_OP_BLIT || job.mode != G2D_COPY_RGBA || job.swap_red_blue ||
+            job.threshold || job.copy_shift ||
             job.target < output->address || target_bytes > output->bytes ||
             job.target - output->address > output->bytes - target_bytes)
             return false;
     }
     else if (!pixels_.contains(job.target, target_bytes) || job.swap_red_blue > 1)
         return false;
-    if (job.operation == G2D_OP_FILL) return true;
+    if (job.operation == G2D_OP_FILL) return !job.copy_shift;
     if ((job.operation != G2D_OP_BLIT && job.operation != G2D_OP_COMPOSITE) ||
         (job.operation == G2D_OP_BLIT && (job.mode > G2D_COPY_RGB_OPAQUE || job.threshold > 255)) ||
         (job.operation == G2D_OP_COMPOSITE && job.mode > G2D_BLEND_LEGACY_PEEK_RESOLVE) || (job.source & 3) ||
         (job.source_pitch & 3) || job.source_pitch < row)
         return false;
     const uint64_t source_bytes = uint64_t(job.height - 1) * job.source_pitch + row;
-    return pixels_.contains(job.source, source_bytes) &&
-           (job.source + source_bytes <= job.target || job.target + target_bytes <= job.source);
+    if (!pixels_.contains(job.source, source_bytes)) return false;
+    if (job.copy_shift || job.source == job.target) return !output && gpu::nvidia::valid_aliased_copy(job);
+    return job.source + source_bytes <= job.target || job.target + target_bytes <= job.source;
 }
 
 void VegaMec::put(uint32_t word)

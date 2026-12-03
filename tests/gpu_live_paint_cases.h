@@ -1,11 +1,70 @@
 #pragma once
 
 #include <vector>
+#include <graphics/accel2d_device_frame.h>
 #include <graphics/accel2d_queue.h>
 #include <graphics/window/paint_batch.h>
+#include "gpu_alias_blit_cases.h"
 #include "gpu_region_read_cases.h"
 
 bool g2d_surface_can_recycle(const G2DSurface *surface);
+
+inline void verify_gpu_aliased_copies(const char *backend)
+{
+    constexpr uint32_t width = gpu_alias_width, height = gpu_alias_height;
+    constexpr uint32_t stride = (width + 9) * 4;
+    const G2DRect full{0, 0, width, height};
+    constexpr uint32_t copy_count = sizeof(gpu_alias_blit_cases) / sizeof(gpu_alias_blit_cases[0]);
+    for (const uint32_t format : {G2D_RGBA8888, G2D_BGRA8888})
+    {
+        const G2DSurfaceDesc layout{width, height, stride, format, G2D_ALPHA_STRAIGHT};
+        std::vector<uint8_t> initial(stride * height), expected(stride * height);
+        for (size_t i = 0; i < initial.size(); ++i)
+            initial[i] = uint8_t(i * 19 + i / 11 + i / stride);
+        G2DSurfaceView reference{layout, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        const G2DSurfaceView seed_view{layout, initial.data(), initial.size(), G2D_ACCESS_READ};
+
+        G2DSurface *seed = nullptr, *resident = nullptr;
+        assert(g2d_surface_create(&layout, &seed) == G2D_OK);
+        const G2DSurfaceDesc packed{width, height, width * 4, format, G2D_ALPHA_STRAIGHT};
+        assert(g2d_surface_create_device_target(&packed, &resident) == G2D_OK);
+        G2DSurfaceMap map{};
+        assert(g2d_cpu_begin(seed, G2D_ACCESS_WRITE, &map) == G2D_OK);
+        std::memcpy(map.view.pixels, initial.data(), initial.size());
+        assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+        assert(g2d_blit(&reference, 0, 0, &seed_view, &full, G2D_COPY_RGBA, 0) == G2D_OK);
+
+        G2DCommand commands[1 + copy_count]{};
+        commands[0] = {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, resident, seed, full, 0, 0, {}, 0};
+        for (uint32_t i = 0; i < copy_count; ++i)
+        {
+            const auto &copy = gpu_alias_blit_cases[i];
+            commands[i + 1] = {sizeof(G2DCommand), G2D_OP_BLIT, copy.mode, resident, resident,
+                               copy.source, copy.x, copy.y, {}, copy.threshold};
+            assert(g2d_blit(&reference, copy.x, copy.y, &reference, &copy.source,
+                            copy.mode, copy.threshold) == G2D_OK);
+        }
+        G2DDeviceStats before{}, after{};
+        assert(g2d_device_stats(&before) == G2D_OK);
+        G2DFence *fence = nullptr;
+        assert(g2d_submit_device_frame(commands, 1 + copy_count, nullptr, 0, &fence) == G2D_OK && fence);
+        const auto status = g2d_fence_wait(fence, 1000000000ULL);
+        if (status != G2D_OK)
+            std::fprintf(stderr, "resident same-surface copy rejected by %s, status=%d\n", backend, int(status));
+        assert(status == G2D_OK);
+        G2DFenceInfo info{};
+        assert(g2d_fence_info(fence, &info) == G2D_OK &&
+               info.device_commands == 1 + copy_count && !info.cpu_commands);
+        g2d_fence_release(fence);
+        assert(g2d_device_stats(&after) == G2D_OK &&
+               after.native_batches == before.native_batches + 1 && after.downloads == before.downloads);
+        verify_gpu_region_read(resident, reference, full, backend);
+        g2d_surface_release(resident);
+        g2d_surface_release(seed);
+    }
+    std::printf("PASS native same-surface bitmaps backend=%s modes=4 copies=%u formats=2 mismatches=0\n",
+                backend, copy_count);
+}
 
 inline void verify_gpu_first_partial_paint(const char *backend)
 {

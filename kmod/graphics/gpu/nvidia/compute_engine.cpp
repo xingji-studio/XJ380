@@ -65,12 +65,12 @@ bool drawable(uint64_t address, uint64_t bytes, uint32_t pitch, uint32_t width, 
 
 bool valid_job(const PixelDispatch &job, uint64_t program)
 {
-    if (!job.width || !job.height || job.width > 8192 || job.height > 8192 || job.swap_red_blue > 1 || job.reserved)
+    if (!job.width || !job.height || job.width > 8192 || job.height > 8192 || job.swap_red_blue > 1)
         return false;
     const uint64_t target_bytes = pixel_bytes(job.target_pitch, job.width, job.height);
     if (!drawable(job.target, target_bytes, job.target_pitch, job.width, program))
         return false;
-    if (job.operation == G2D_OP_FILL) return !job.mode && !job.swap_red_blue;
+    if (job.operation == G2D_OP_FILL) return !job.mode && !job.swap_red_blue && !job.copy_shift;
     if (job.operation == G2D_OP_BLIT)
     {
         if (job.mode > G2D_COPY_RGB_OPAQUE || job.threshold > 255) return false;
@@ -81,8 +81,7 @@ bool valid_job(const PixelDispatch &job, uint64_t program)
     const uint64_t source_bytes = pixel_bytes(job.source_pitch, job.width, job.height);
     if (!drawable(job.source, source_bytes, job.source_pitch, job.width, program))
         return false;
-    // Threads in the same grid must never read pixels another thread can
-    // overwrite. The G2D adapter can handle overlaps through a separate copy.
+    if (job.copy_shift || job.source == job.target) return valid_aliased_copy(job);
     return !overlaps(job.source, source_bytes, job.target, target_bytes);
 }
 

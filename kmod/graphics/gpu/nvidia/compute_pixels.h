@@ -10,15 +10,72 @@ struct PixelDispatch
     uint64_t source, target;
     uint32_t source_pitch, target_pitch, width, height;
     uint32_t operation, mode, threshold, swap_red_blue;
-    uint32_t fill_color, reserved;
+    uint32_t fill_color, copy_shift;
 };
 static_assert(sizeof(PixelDispatch) == 56 && __builtin_offsetof(PixelDispatch, operation) == 32 &&
               __builtin_offsetof(PixelDispatch, fill_color) == 48);
+
+// The signed translation fits in two halfwords for the maximum 8192px surface.
+inline constexpr uint32_t pack_copy_shift(int32_t x, int32_t y)
+{
+    return (uint32_t(x) & 0xffffU) | ((uint32_t(y) & 0xffffU) << 16);
+}
 
 #if defined(__CUDA_ARCH__)
 #define XJ380_NV_PIXEL_INLINE __attribute__((device, always_inline)) inline
 #else
 #define XJ380_NV_PIXEL_INLINE inline
+#endif
+
+XJ380_NV_PIXEL_INLINE int32_t unpack_copy_axis(uint32_t value)
+{
+    return int32_t(value & 0x7fffU) - int32_t(value & 0x8000U);
+}
+
+XJ380_NV_PIXEL_INLINE bool copy_pixel_inside(const PixelDispatch &args, int32_t x, int32_t y)
+{
+    return uint32_t(x) < args.width && uint32_t(y) < args.height;
+}
+
+template <class Copy>
+XJ380_NV_PIXEL_INLINE void copy_dispatch_pixels(const PixelDispatch &args, int32_t x, int32_t y, const Copy &copy)
+{
+    if (!args.copy_shift)
+    {
+        copy(uint32_t(x), uint32_t(y));
+        return;
+    }
+    const int32_t dx = unpack_copy_axis(args.copy_shift);
+    const int32_t dy = unpack_copy_axis(args.copy_shift >> 16);
+    // A thread starts where a destination lies outside the source rectangle.
+    // It then walks backward through its own pixels, reading each before a
+    // later step overwrites it. Different threads touch disjoint chains.
+    if (copy_pixel_inside(args, x + dx, y + dy)) return;
+    do
+    {
+        copy(uint32_t(x), uint32_t(y));
+        x -= dx;
+        y -= dy;
+    } while (copy_pixel_inside(args, x, y));
+}
+
+#if !defined(__CUDA_ARCH__)
+// Check that the shift names the supplied addresses and cannot describe a
+// rectangle wrapping into a neighboring row. Each copy then has a unique
+// pixel mapping even when a byte-range check would report overlap.
+inline bool valid_aliased_copy(const PixelDispatch &args)
+{
+    if (args.operation != G2D_OP_BLIT || args.swap_red_blue || args.source_pitch != args.target_pitch)
+        return false;
+    const int32_t dx = unpack_copy_axis(args.copy_shift);
+    const int32_t dy = unpack_copy_axis(args.copy_shift >> 16);
+    if (uint64_t(dx < 0 ? -dx : dx) + args.width > args.source_pitch / 4 || dy <= -8192 || dy >= 8192)
+        return false;
+    const int64_t displacement = int64_t(dy) * args.source_pitch + int64_t(dx) * 4;
+    return displacement < 0
+        ? args.source >= args.target && args.source - args.target == uint64_t(-displacement)
+        : args.target >= args.source && args.target - args.source == uint64_t(displacement);
+}
 #endif
 
 XJ380_NV_PIXEL_INLINE uint32_t swap_channels(uint32_t pixel)
@@ -80,5 +137,30 @@ XJ380_NV_PIXEL_INLINE uint32_t device_pixel(uint32_t src, uint32_t dst, const Pi
     }
     return output;
 }
+
+XJ380_NV_PIXEL_INLINE void draw_device_pixel(const PixelDispatch &args, uint32_t x, uint32_t y)
+{
+    if (x >= args.width || y >= args.height) return;
+    if (args.operation == G2D_OP_BLIT)
+    {
+        copy_dispatch_pixels(args, int32_t(x), int32_t(y), [&](uint32_t column, uint32_t row) {
+            const auto *source = reinterpret_cast<const uint32_t *>(args.source + uint64_t(row) * args.source_pitch);
+            const uint32_t pixel = source[column];
+            if (args.mode == G2D_COPY_ALPHA_TEST && (pixel >> 24) <= args.threshold) return;
+            auto *target = reinterpret_cast<uint32_t *>(args.target + uint64_t(row) * args.target_pitch);
+            target[column] = device_pixel(pixel, 0, args);
+        });
+        return;
+    }
+    auto *target = reinterpret_cast<uint32_t *>(args.target + uint64_t(y) * args.target_pitch);
+    if (args.operation == G2D_OP_FILL)
+    {
+        target[x] = args.fill_color;
+        return;
+    }
+    const auto *source = reinterpret_cast<const uint32_t *>(args.source + uint64_t(y) * args.source_pitch);
+    target[x] = device_pixel(source[x], target[x], args);
+}
+
 #undef XJ380_NV_PIXEL_INLINE
 } // namespace gpu::nvidia

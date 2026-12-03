@@ -295,7 +295,7 @@ struct Model
             case 0xc0031502: {
                 assert(acquired && !releasing && !waiting && writes.empty());
                 assert(!shader[4] && !shader[5] && !shader[6] && shader[7] == 16 && shader[8] == 8 && shader[9] == 1);
-                assert(shader[0x12] == 0x00af0085 && shader[0x13] == 0x98c);
+                assert(shader[0x12] == kVegaPixelRsrc1 && shader[0x13] == kVegaPixelRsrc2);
                 for (unsigned lane_mask : {0x16, 0x17, 0x19, 0x1a})
                     assert(shader[lane_mask] == 0xffffffff);
                 for (unsigned scratch_arg : {0x40, 0x41, 0x42, 0x43})
@@ -308,14 +308,27 @@ struct Model
                 VegaPixels job;
                 memcpy(&job, memory(block + 8, sizeof(job)), sizeof(job));
                 assert(next() == (job.width + 15) / 16 && next() == (job.height + 7) / 8 && next() == 1 && next() == 5);
-                for (uint32_t y = 0; y < job.height; ++y)
-                    for (uint32_t x = 0; x < job.width; ++x)
-                    {
-                        uint32_t      *dst = memory(job.target + y * job.target_pitch + x * 4, 4);
-                        const uint32_t src =
-                            job.operation == G2D_OP_FILL ? 0 : *memory(job.source + y * job.source_pitch + x * 4, 4);
-                        writes.push_back({dst, gpu::nvidia::device_pixel(src, *dst, job)});
-                    }
+                if (job.copy_shift)
+                {
+                    assert(!broken_pixel && gpu::nvidia::valid_aliased_copy(job));
+                    const uint64_t height = job.height - 1, row = uint64_t(job.width) * 4;
+                    job.source = reinterpret_cast<uintptr_t>(memory(job.source, height * job.source_pitch + row));
+                    job.target = reinterpret_cast<uintptr_t>(memory(job.target, height * job.target_pitch + row));
+                    // Apply each thread immediately so a traversal that overwrites
+                    // a later source pixel cannot hide behind staged model writes.
+                    for (uint32_t y = 0; y < job.height; ++y)
+                        for (uint32_t x = job.width; x-- > 0;)
+                            gpu::nvidia::draw_device_pixel(job, x, y);
+                }
+                else
+                    for (uint32_t y = 0; y < job.height; ++y)
+                        for (uint32_t x = 0; x < job.width; ++x)
+                        {
+                            uint32_t *dst = memory(job.target + y * job.target_pitch + x * 4, 4);
+                            const uint32_t src =
+                                job.operation == G2D_OP_FILL ? 0 : *memory(job.source + y * job.source_pitch + x * 4, 4);
+                            writes.push_back({dst, gpu::nvidia::device_pixel(src, *dst, job)});
+                        }
                 releasing = true;
                 ++mec_dispatches;
                 break;
@@ -747,6 +760,9 @@ void compute_probe(const std::string &dir)
     const auto pixels  = gpu.span().slice(7 * kMiB, 4096);
     assert(queue.start(gpu.io(), gpu.doorbell(), storage, pixels, psp, gpu.mec, gpu.rlc.image).status == G2D_OK);
     const VegaPixels        fill{0, pixels.address, 0, 32, 5, 1, G2D_OP_FILL, 0, 0, 0, 0xaa5588ff, 0};
+    const VegaPixels alias{pixels.address, pixels.address + 4, 32, 32, 5, 3, G2D_OP_BLIT, G2D_COPY_RGBA,
+                           0, 0, 0, gpu::nvidia::pack_copy_shift(2, 0)};
+    assert(queue.submit(&alias, 1) == G2D_INVALID && !gpu.mec_kicks);
     std::vector<VegaPixels> batch(kVegaMecBatch, fill);
     batch.back().target = storage.address;
     assert(queue.submit(batch.data(), uint32_t(batch.size())) == G2D_INVALID && !gpu.mec_kicks);
@@ -985,6 +1001,7 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
 
     read_app_context = true;
     verify_gpu_live_draws(label);
+    verify_gpu_aliased_copies(label);
     read_app_context = false;
     const auto after_live = gpu.mec_kicks;
 

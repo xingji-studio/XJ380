@@ -22,6 +22,7 @@
 #include "../kmod/graphics/gpu/nvidia/compute_engine.h"
 #include "../kmod/graphics/gpu/nvidia/compute_pixels_ada_binary.h"
 #include "../kmod/graphics/gpu/nvidia/compute_pixels_ampere_binary.h"
+#include "../kmod/graphics/gpu/nvidia/compute_pixels_binary.h"
 #include "../kmod/graphics/gpu/nvidia/compute_pixels_turing_binary.h"
 #include "../kmod/graphics/gpu/nvidia/gr_probe.h"
 #include "gpu_paint_batch_cases.h"
@@ -267,6 +268,20 @@ struct Model
         // The CE instance block stays outside both pixel address spaces.
         assert(offset >= arena_start);
         return video[offset >> 12].data() + (offset & 4095);
+    }
+
+    bool virtual_matches(uint64_t address, const void *expected, size_t bytes)
+    {
+        const auto *source = static_cast<const uint8_t *>(expected);
+        while (bytes)
+        {
+            const size_t count = std::min(bytes, 4096 - size_t(address & 4095));
+            if (memcmp(virtual_address(address, count), source, count)) return false;
+            address += count;
+            source += count;
+            bytes -= count;
+        }
+        return true;
     }
 
     void copy_span(uint64_t source, uint64_t target, uint32_t bytes)
@@ -1039,6 +1054,19 @@ struct Model
     void gr_pixels(const PixelDispatch &job)
     {
         assert(job.width && job.height && job.width <= 8192 && job.height <= 8192);
+        if (job.copy_shift)
+        {
+            assert(valid_aliased_copy(job));
+            for (uint32_t y = job.height; y-- > 0;)
+                for (uint32_t x = 0; x < job.width; ++x)
+                    copy_dispatch_pixels(job, int32_t(x), int32_t(y), [&](uint32_t column, uint32_t row) {
+                        const auto *source =
+                            virtual_address(job.source + uint64_t(row) * job.source_pitch + column * 4, 4);
+                        auto *target = virtual_address(job.target + uint64_t(row) * job.target_pitch + column * 4, 4);
+                        write(target, 0, device_pixel(read<uint32_t>(source, 0), read<uint32_t>(target, 0), job));
+                    });
+            return;
+        }
         for (uint32_t y = 0; y < job.height; ++y)
         {
             uint64_t dst = job.target + uint64_t(y) * job.target_pitch;
@@ -1098,41 +1126,43 @@ struct Model
                     fputs("Turing QMD completion is missing FE_SYSMEMBAR\n", stderr);
                 assert(qmd[5] == 0xfc000000 && qmd[11] == (0x04010000 | final_order));
                 assert(qmd[18] == (turing() ? 0x00100022U : 0x00100030U));
-                assert(qmd[19] == 0x00010008 && qmd[20] == 0x61405);
+                const uint32_t registers = turing() ? kTuringPixelRegisters
+                    : architecture == GspArchitecture::Ampere ? kAmperePixelRegisters : kAdaPixelRegisters;
+                assert(qmd[19] == 0x00010008 && qmd[20] == (0x60005U | registers << 8));
                 assert((qmd[33] >> 19) == 23 && (qmd[33] & 0x40000));
-                assert((qmd[37] >> 19) == 1 && (qmd[37] & 0x40000));
+                const uint32_t bank_bytes = turing() ? sizeof(kTuringPixelBank2)
+                    : architecture == GspArchitecture::Ampere ? sizeof(kAmperePixelBank2) : sizeof(kAdaPixelBank2);
+                assert((qmd[37] >> 19) == (bank_bytes + 15) / 16 && (qmd[37] & 0x40000));
                 code = (uint64_t(qmd[49] & 0x1ffff) << 32) | qmd[48];
                 cb0 = (uint64_t(qmd[33] & 0x1ffff) << 32) | qmd[32];
                 cb2 = (uint64_t(qmd[37] & 0x1ffff) << 32) | qmd[36];
                 if (turing())
                 {
                     assert((qmd[17] >> 25) == 17);
-                    assert(!memcmp(virtual_address(code, sizeof(kTuringPixelText)),
-                                   kTuringPixelText, sizeof(kTuringPixelText)));
-                    assert(!memcmp(virtual_address(cb2, sizeof(kTuringPixelBank2)),
-                                   kTuringPixelBank2, sizeof(kTuringPixelBank2)));
+                    assert(virtual_matches(code, kTuringPixelText, sizeof(kTuringPixelText)));
+                    assert(virtual_matches(cb2, kTuringPixelBank2, sizeof(kTuringPixelBank2)));
                 }
                 else if (architecture == GspArchitecture::Ampere)
                 {
-                    assert(!memcmp(virtual_address(code, sizeof(kAmperePixelText)),
-                                   kAmperePixelText, sizeof(kAmperePixelText)));
-                    assert(!memcmp(virtual_address(cb2, sizeof(kAmperePixelBank2)),
-                                   kAmperePixelBank2, sizeof(kAmperePixelBank2)));
+                    assert(virtual_matches(code, kAmperePixelText, sizeof(kAmperePixelText)));
+                    assert(virtual_matches(cb2, kAmperePixelBank2, sizeof(kAmperePixelBank2)));
                 }
                 else
                 {
-                    assert(!memcmp(virtual_address(code, sizeof(kAdaPixelText)), kAdaPixelText, sizeof(kAdaPixelText)));
-                    assert(!memcmp(virtual_address(cb2, sizeof(kAdaPixelBank2)), kAdaPixelBank2, sizeof(kAdaPixelBank2)));
+                    assert(virtual_matches(code, kAdaPixelText, sizeof(kAdaPixelText)));
+                    assert(virtual_matches(cb2, kAdaPixelBank2, sizeof(kAdaPixelBank2)));
                 }
             }
             else
             {
                 assert((qmd[14] & 0xffff00ffU) == 0x3f5000a4U && (qmd[19] >> 16 & 3) == 1);
-                assert(qmd[34] == 0x80010 && (qmd[35] & 0x1ffffU) == 0x1301);
+                assert(qmd[34] == 0x80010 && (qmd[35] & 0x1ffffU) == ((kPixelRegisters << 8) | 1));
                 code = ((uint64_t(qmd[33] & 0x1fffff) << 32) | qmd[32]) << 4;
                 cb0 = ((uint64_t(qmd[43] & 0x7ffff) << 32) | qmd[42]) << 6;
                 cb2 = ((uint64_t(qmd[47] & 0x7ffff) << 32) | qmd[46]) << 6;
-                assert(read<uint32_t>(virtual_address(code, 4), 0) && qmd[58] == 0x909);
+                assert(qmd[58] == 0x909);
+                assert(virtual_matches(code, kPixelText, sizeof(kPixelText)));
+                assert(virtual_matches(cb2, kPixelBank2, sizeof(kPixelBank2)));
             }
             assert(code >= 0x5000100000ULL + (129ULL << 20) && cb2 == code + 20480);
             assert(cb0 == address + 512);
@@ -1785,6 +1815,12 @@ void compute_packets()
         assert(!push[0] && slots[0].qmd[0] == 0xa5a5a5a5U);
         commands[4].target = target;
     }
+    PixelDispatch alias{src, src + 4, 128, 128, 19, 13, G2D_OP_BLIT, G2D_COPY_RGBA, 0, 0, 0, 0};
+    assert(encode_pixel_batch(slots.data(), descriptors, program, &alias, 1, {fence, 42}, push) == G2D_UNSUPPORTED);
+    alias.copy_shift = pack_copy_shift(2, 0);
+    assert(encode_pixel_batch(slots.data(), descriptors, program, &alias, 1, {fence, 42}, push) == G2D_UNSUPPORTED);
+    alias.copy_shift = pack_copy_shift(1, 0);
+    assert(encode_pixel_batch(slots.data(), descriptors, program, &alias, 1, {fence, 42}, push) == G2D_OK);
     assert(encode_pixel_batch(slots.data(), descriptors + 64, program, commands, 1, {fence, 42}, push) == G2D_INVALID);
     assert(encode_pixel_batch(slots.data(), descriptors, descriptors, commands, 1, {fence, 42}, push) == G2D_INVALID);
     assert(encode_pixel_batch(slots.data(), descriptors, program, commands, 1, {program, 42}, push) == G2D_INVALID);
@@ -1812,7 +1848,7 @@ void compute_packets()
         const uint64_t cb0 = ((uint64_t(qmd[43] & 0x7ffff) << 32) | qmd[42]) << 6;
         const uint64_t cb2 = ((uint64_t(qmd[47] & 0x7ffff) << 32) | qmd[46]) << 6;
         assert(cb0 == qmd_address + 512 && cb2 == program + kPixelBank2Offset && qmd[58] == 0x909);
-        assert((qmd[43] >> 19) * 16 >= 0x388 && (qmd[47] >> 19) * 16 >= 16);
+        assert((qmd[43] >> 19) * 16 >= kPixelBank0Bytes && (qmd[47] >> 19) * 16 >= sizeof(kPixelBank2));
         const uint64_t args = read<uint64_t>(reinterpret_cast<const uint8_t *>(slot.bank0), 0x380);
         assert(args == qmd_address + 1536 && !memcmp(&slot.arguments, &commands[i], sizeof(PixelDispatch)));
 
@@ -1964,7 +2000,9 @@ void desktop(uint32_t format, bool graphics = false, GspArchitecture architectur
 
     const uint32_t before_reject = m.submissions();
     G2DCommand reject[]{record_fill(full, {0, 0, 0, 0}), record_copy(full, 0, 0, G2D_COPY_ALPHA_TEST)};
-    if (graphics) reject[1].src = target;
+    if (graphics)
+        reject[1] = {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, target, target,
+                     {0, 0, 2, 2}, 0, 3, {}, 0};
     drain(device_frame(reject, 2), G2D_UNSUPPORTED, 0);
     assert(m.submissions() == before_reject); // The supported prefix was never submitted.
 
@@ -2787,6 +2825,7 @@ void product_paint(GspArchitecture architecture, uint32_t format, bool native, c
     first_paint_patch(display, pixels, name, true);
     verify_gpu_paint_batch_frames(pixels, display, name, [] { g2d_platform_sleep(1000000); });
     verify_gpu_live_draws(name);
+    verify_gpu_aliased_copies(name);
     paint_application = false;
     worker_context = true;
     assert(session.can_submit());
