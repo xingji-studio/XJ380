@@ -72,6 +72,7 @@ bool plane_range(const VegaIo &io, uint32_t low_reg, uint32_t high_reg, uint32_t
 struct PlaneRanges
 {
     VegaVramRange primary, secondary, current, cursor;
+    uint32_t update;
 };
 
 uint32_t plane_origin(const VegaIo &io, uint32_t plane)
@@ -97,6 +98,7 @@ bool read_planes(const VegaIo &io, uint64_t base, uint64_t bytes, PlaneRanges (&
                 return false;
         }
         if (!(enable & 1)) continue;
+        const uint32_t update  = io.get(plane + kPlaneUpdate);
         const uint32_t control = io.get(plane + kPlaneControl);
         const uint32_t pitch   = io.get(plane + kPlanePitch) & 0x7fff;
         const uint32_t width   = io.get(plane + kPlaneXEnd) & 0x7fff;
@@ -121,6 +123,9 @@ bool read_planes(const VegaIo &io, uint64_t base, uint64_t bytes, PlaneRanges (&
                              ranges[i].current))
                 return false;
         }
+        // A pending update seen on either side makes this address snapshot
+        // unsuitable for binding the GOP, even if it latches during the read.
+        ranges[i].update = update | io.get(plane + kPlaneUpdate);
     }
     return true;
 }
@@ -158,6 +163,27 @@ VegaStatus inspect_vram(const VegaIo &io, LinearVram &mapping)
 bool touches_scanout(const PlaneRanges &plane, VegaVramRange range)
 {
     return overlaps(plane.primary, range) || overlaps(plane.secondary, range) || overlaps(plane.current, range);
+}
+
+VegaStatus read_output_planes(const VegaIo &io, const LinearVram &mapping, VegaVramRange console,
+                              VegaVramRange reserved, PlaneRanges (&planes)[6])
+{
+    if (!read_planes(io, mapping.base, mapping.bytes, planes)) return {"dce-planes", G2D_UNSUPPORTED};
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        const auto &plane = planes[i];
+        if (touches_scanout(plane, reserved) || overlaps(plane.cursor, reserved))
+            return {"dce-workspace-overlap", G2D_DEVICE_LOST, i};
+        if (overlaps(plane.cursor, console)) return {"dce-cursor-overlap", G2D_DEVICE_LOST, i};
+    }
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        if (!touches_scanout(planes[i], console)) continue;
+        const uint32_t update = planes[i].update;
+        if (update == __UINT32_MAX__) return {"dce-update", G2D_DEVICE_LOST, i};
+        if (update & kPendingUpdate) return {"dce-update", G2D_BUSY, i};
+    }
+    return {"dce-planes", G2D_OK};
 }
 
 bool same_range(VegaVramRange a, VegaVramRange b)
@@ -323,6 +349,9 @@ VegaStatus find_vega_firmware_copy(const VegaIo &io, const VegaWorkspace &worksp
     const VegaVramRange reserved{workspace.offset, workspace.bytes};
     if (!fits(console, mapping.bytes) || !workspace_matches(workspace, mapping) || overlaps(console, reserved))
         return {"gop-copy-aperture", G2D_UNSUPPORTED};
+    PlaneRanges planes[6]{};
+    const auto display = read_output_planes(io, mapping, console, reserved, planes);
+    if (display.status != G2D_OK) return display;
 
     // The BAR and VMID zero mappings now agree on the VRAM offset. GOP
     // already owns the complete linear span; no display register is written.
@@ -349,17 +378,14 @@ VegaStatus find_vega_scanout(const VegaIo &io, const VegaWorkspace &workspace, V
         return {"dce-aperture", G2D_UNSUPPORTED};
 
     PlaneRanges planes[6]{};
-    if (!read_planes(io, mapping.base, mapping.bytes, planes)) return {"dce-planes", G2D_UNSUPPORTED};
+    const auto display = read_output_planes(io, mapping, console, reserved, planes);
+    if (display.status != G2D_OK) return display;
     uint32_t heads = 0;
     for (unsigned i = 0; i < 6; ++i)
     {
         const auto &plane = planes[i];
-        if (overlaps(plane.cursor, console)) return {"dce-cursor-overlap", G2D_UNSUPPORTED, i};
         if (!touches_scanout(plane, console)) continue;
         const uint32_t reg    = kGopPlane + i * kGopPlaneStride;
-        const uint32_t update = io.get(reg + kPlaneUpdate);
-        if (update == __UINT32_MAX__) return {"dce-update", G2D_DEVICE_LOST, i};
-        if (update & kPendingUpdate) return {"dce-update", G2D_BUSY, i};
         VegaVramRange  current{};
         const uint32_t control = io.get(reg + kPlaneControl);
         const uint32_t swap    = io.get(reg + kPlaneSwap);
@@ -379,7 +405,9 @@ VegaStatus find_vega_scanout(const VegaIo &io, const VegaWorkspace &workspace, V
             plane_origin(io, reg) || (io.get(reg + kPlanePitch) & 0x7fffU) != desc.stride_bytes / 4 ||
             (io.get(reg + kPlaneXEnd) & 0x7fffU) != desc.width || (io.get(reg + kPlaneYEnd) & 0x7fffU) != desc.height)
             return {"dce-mode", G2D_UNSUPPORTED, i};
-        if (io.get(reg + kPlaneUpdate) & kPendingUpdate) return {"dce-update", G2D_BUSY, i};
+        const uint32_t update = io.get(reg + kPlaneUpdate);
+        if (update == __UINT32_MAX__) return {"dce-update", G2D_DEVICE_LOST, i};
+        if (update & kPendingUpdate) return {"dce-update", G2D_BUSY, i};
         heads |= 1U << i;
     }
     if (!heads) return {"dce-no-gop-plane", G2D_UNSUPPORTED};

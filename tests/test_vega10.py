@@ -70,6 +70,9 @@ class Vega10Tests(unittest.TestCase):
     def test_direct_dce_damage_binds_latched_scanout_and_retires(self):
         self.run_harness("dce", self.check_firmware("sos", "mec", "rlc"))
 
+    def test_dce_admission_waits_for_startup_latch_and_keeps_mec_output(self):
+        self.run_harness("dce-startup-latch", self.check_firmware("sos", "mec", "rlc"))
+
     def test_owned_gop_aperture_uses_mec_copy_and_retires(self):
         self.run_harness("gop-copy", self.check_firmware("sos", "mec", "rlc"))
 

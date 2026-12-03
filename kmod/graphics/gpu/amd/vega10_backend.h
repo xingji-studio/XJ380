@@ -11,8 +11,7 @@ class VegaBackend {
                                const VegaFirmwareLayout &boot, const VegaFirmwareLayout &mec, VegaPayload rlc);
     G2DStatus       install();
     G2DStatus       configure_display(const G2DSurfaceView &framebuffer);
-    VegaStatus      configure_scanout(const VegaWorkspace &workspace, VegaVramRange console);
-    VegaStatus      configure_firmware_copy(const VegaWorkspace &workspace, VegaVramRange console);
+    VegaStatus      configure_output(const VegaWorkspace &workspace, VegaVramRange console);
     G2DStatus       install_display();
     bool            direct_scanout() const
     {
@@ -87,6 +86,6 @@ class VegaBackend {
     Surface        surfaces_[G2D_DEVICE_CACHE_SURFACES]{};
     VegaPixels     jobs_[G2D_MAX_COMMANDS]{};
     Surface       *live_{};
-    bool           ready_{}, submitted_{}, output_verified_{}, restartable_{};
+    bool           ready_{}, submitted_{}, output_pending_{}, output_verified_{}, restartable_{};
 };
 } // namespace gpu::amd

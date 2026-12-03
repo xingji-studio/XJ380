@@ -106,6 +106,13 @@ VegaComputeTest VegaBackend::initialize(const VegaIo &io, VegaMecDoorbell doorbe
 G2DStatus VegaBackend::install()
 {
     if (!ready_) return G2D_DEVICE_LOST;
+    if (output_pending_)
+    {
+        // The probe kept the verified MEC queue while DCE completed a flip.
+        // Re-select output before making any drawing callbacks visible.
+        const auto output = configure_output(workspace_, console_);
+        if (output.status != G2D_OK && output.status != G2D_UNSUPPORTED) return output.status;
+    }
     const bool combined = framebuffer_.pixels != nullptr;
     if (combined)
     {
@@ -408,7 +415,7 @@ G2DStatus VegaBackend::poll(void *context, G2DDriverFence ticket)
 
 G2DStatus VegaBackend::configure_display(const G2DSurfaceView &framebuffer)
 {
-    if (device_display_copy()) return G2D_BUSY;
+    if (output_pending_ || device_display_copy()) return G2D_BUSY;
     if (!view_matches(&framebuffer, framebuffer.desc.width, framebuffer.desc.height, framebuffer.desc,
                       G2D_ACCESS_WRITE))
         return G2D_UNSUPPORTED;
@@ -422,36 +429,20 @@ bool VegaBackend::owns_workspace(const VegaWorkspace &workspace) const
            workspace.bytes == kVegaWorkspaceBytes + pixels_.bytes;
 }
 
-VegaStatus VegaBackend::configure_scanout(const VegaWorkspace &workspace, VegaVramRange console)
+VegaStatus VegaBackend::configure_output(const VegaWorkspace &workspace, VegaVramRange console)
 {
     if (!ready_ || !framebuffer_.pixels || device_display_copy() || !owns_workspace(workspace))
-        return {"dce-configure", G2D_INVALID};
-    if (reinterpret_cast<uintptr_t>(framebuffer_.pixels) & 3) return {"dce-aperture", G2D_UNSUPPORTED};
-    VegaScanout target{};
-    const auto  result = find_vega_scanout(io_, workspace, console, framebuffer_.desc, target);
-    if (result.status == G2D_OK)
-    {
-        workspace_ = workspace;
-        console_   = console;
-        scanout_   = target;
-    }
-    return result;
-}
-
-VegaStatus VegaBackend::configure_firmware_copy(const VegaWorkspace &workspace, VegaVramRange console)
-{
-    if (!ready_ || !framebuffer_.pixels || device_display_copy() || console.bytes > framebuffer_.bytes ||
-        !owns_workspace(workspace))
-        return {"gop-copy-configure", G2D_INVALID};
-    if (reinterpret_cast<uintptr_t>(framebuffer_.pixels) & 3) return {"gop-copy-aperture", G2D_UNSUPPORTED};
-    VegaOutputBuffer target{};
-    const auto result = find_vega_firmware_copy(io_, workspace, console, framebuffer_.desc, target);
-    if (result.status == G2D_OK)
-    {
-        workspace_     = workspace;
-        console_       = console;
-        firmware_copy_ = target;
-    }
+        return {"display-configure", G2D_INVALID};
+    if (console.bytes > framebuffer_.bytes || (reinterpret_cast<uintptr_t>(framebuffer_.pixels) & 3))
+        return {"gop-copy-aperture", G2D_UNSUPPORTED};
+    workspace_ = workspace;
+    console_   = console;
+    auto result = find_vega_scanout(io_, workspace_, console_, framebuffer_.desc, scanout_);
+    // A busy display can become eligible for DCE at the next latch. The
+    // raw GOP route is reserved for a stable layout with no DCE binding.
+    if (result.status == G2D_UNSUPPORTED)
+        result = find_vega_firmware_copy(io_, workspace_, console_, framebuffer_.desc, firmware_copy_);
+    output_pending_ = result.status == G2D_BUSY;
     return result;
 }
 
@@ -470,6 +461,7 @@ G2DStatus VegaBackend::firmware_output_status() const
     {
         VegaOutputBuffer observed{};
         const auto result = find_vega_firmware_copy(io_, workspace_, console_, framebuffer_.desc, observed);
+        if (result.status == G2D_BUSY) return G2D_BUSY;
         if (result.status != G2D_OK || observed.address != firmware_copy_.address ||
             observed.bytes != firmware_copy_.bytes)
             return G2D_DEVICE_LOST;
@@ -479,11 +471,11 @@ G2DStatus VegaBackend::firmware_output_status() const
 
 G2DDisplayRegionOps2 VegaBackend::display_ops() const
 {
-    // The DCE binding check can defer before MEC submits. An accepted
+    // The output binding check can defer before MEC submits. An accepted
     // write waits for retirement and reports any later binding failure.
     return {
         {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions},
-        direct_scanout() ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U
+        device_display_copy() ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U
     };
 }
 

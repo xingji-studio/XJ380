@@ -543,7 +543,7 @@ void test_scanout_binding()
     gpu.regs[second + 0x4f] = 1;
     gpu.regs[second + 0x50] = kConsoleOffset;
     gpu.regs[second + 0x52] = 1;
-    assert(inspect() == G2D_UNSUPPORTED && !output.heads);
+    assert(inspect() == G2D_DEVICE_LOST && !output.heads);
     gpu.regs[second + 0x4f] = 0;
     assert(inspect() == G2D_OK && output.heads == 1);
 
@@ -557,6 +557,33 @@ void test_scanout_binding()
     gpu.regs[kDcePlane + 0x12] = 248 * kMiB;
     assert(plan_vega_workspace(gpu.io(), 256 * kMiB, console, bios, plan).status == G2D_OK);
     assert(plan.offset == 240 * kMiB);
+    gpu.regs[kDcePlane + 0x12] = kConsoleOffset;
+
+    VegaOutputBuffer fallback{};
+    gpu.regs[kDcePlane + 0x10] = 4;
+    assert(find_vega_firmware_copy(gpu.io(), workspace, console, desc, fallback).status == G2D_BUSY &&
+           !fallback.bytes);
+    gpu.regs[kDcePlane + 0x10] = 0;
+    assert(find_vega_firmware_copy(gpu.io(), workspace, console, desc, fallback).status == G2D_OK);
+
+    // DCE can move another head (or just its cursor) into the live MEC
+    // workspace after the original free-space search has completed.
+    seed_dce_plane(gpu, 2, desc);
+    gpu.regs[second + 4] = gpu.regs[second + 0x12] = uint32_t(workspace.gpu_address);
+    gpu.regs[second + 7] = gpu.regs[second + 0x17] = uint32_t(workspace.gpu_address >> 32);
+    assert(inspect() == G2D_DEVICE_LOST && !output.heads);
+    assert(find_vega_firmware_copy(gpu.io(), workspace, console, desc, fallback).status == G2D_DEVICE_LOST &&
+           !fallback.bytes);
+    gpu.regs[second] = 0;
+    gpu.regs[second + 0x4f] = 1;
+    gpu.regs[second + 0x50] = uint32_t(workspace.gpu_address);
+    gpu.regs[second + 0x52] = uint32_t(workspace.gpu_address >> 32);
+    assert(inspect() == G2D_DEVICE_LOST && !output.heads);
+    assert(find_vega_firmware_copy(gpu.io(), workspace, console, desc, fallback).status == G2D_DEVICE_LOST &&
+           !fallback.bytes);
+    gpu.regs[second + 0x4f] = 0;
+    assert(inspect() == G2D_OK && output.heads == 1);
+    std::puts("PASS Vega10 both output routes reject a scanout or cursor entering the live MEC workspace");
 }
 
 void test_memory()
@@ -808,7 +835,8 @@ void compute_probe(const std::string &dir)
 
 enum class DesktopOutput { CpuGop, Dce, GpuGop };
 
-void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_output, bool limited_bar)
+void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_output, bool limited_bar,
+                   bool pending_at_start)
 {
     const auto boot = firmware_bytes(dir, VegaFirmware::Psp);
     const auto mec  = firmware_bytes(dir, VegaFirmware::Mec);
@@ -864,39 +892,47 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(backend.configure_display(dst_view) == G2D_OK);
     auto shortened = workspace;
     shortened.bytes -= 4 * kMiB;
-    assert(backend.configure_scanout(shortened, console).status == G2D_INVALID);
-    assert(backend.configure_firmware_copy(shortened, console).status == G2D_INVALID);
-    if (direct)
+    assert(backend.configure_output(shortened, console).status == G2D_INVALID);
+    if (pending_at_start)
     {
-        assert(backend.configure_scanout(workspace, console).status == G2D_OK && backend.direct_scanout());
+        gpu.regs[kDcePlane + 0x10] = 4;
+        assert(backend.configure_output(workspace, console).status == G2D_BUSY && !backend.device_display_copy());
+        assert(backend.install() == G2D_BUSY && !g2d_driver_capabilities() && gpu.mec_kicks == 2);
+        assert(backend.configure_display(dst_view) == G2D_BUSY);
+        gpu.regs[kDcePlane + 0x10] = 0;
+        assert(backend.install() == G2D_OK && backend.direct_scanout() && gpu.mec_kicks == 2);
+        std::puts("PASS Vega10 pending startup selects DCE on latch before drawing is published");
+    }
+    else if (direct)
+    {
+        assert(backend.configure_output(workspace, console).status == G2D_OK && backend.direct_scanout());
         gpu.regs[kDcePlane + 0x10] = 4;
         assert(backend.install() == G2D_BUSY && !g2d_driver_capabilities() && gpu.mec_kicks == 2);
         gpu.regs[kDcePlane + 0x10] = 0;
     }
-    else
+    else if (!device_output)
     {
-        assert(backend.configure_scanout(workspace, console).status == G2D_UNSUPPORTED);
-        assert(backend.configure_firmware_copy(workspace, {}).status == G2D_UNSUPPORTED);
+        assert(backend.configure_output(workspace, {}).status == G2D_UNSUPPORTED);
         assert(!backend.device_display_copy());
     }
     if (mode == DesktopOutput::GpuGop)
     {
-        assert(backend.configure_firmware_copy(workspace, {workspace.offset, console.bytes}).status == G2D_UNSUPPORTED);
-        assert(backend.configure_firmware_copy(workspace, {console.offset, console.bytes - 4}).status == G2D_UNSUPPORTED);
+        assert(backend.configure_output(workspace, {workspace.offset, console.bytes}).status == G2D_UNSUPPORTED);
+        assert(backend.configure_output(workspace, {console.offset, console.bytes - 4}).status == G2D_UNSUPPORTED);
         const VegaVramRange outside{workspace.vram_bytes - 4, console.bytes};
-        assert(backend.configure_firmware_copy(workspace, outside).status == G2D_UNSUPPORTED);
+        assert(backend.configure_output(workspace, outside).status == G2D_UNSUPPORTED);
         auto changed = workspace;
         changed.physical_address += 4 * kMiB;
-        assert(backend.configure_firmware_copy(changed, console).status == G2D_UNSUPPORTED);
+        assert(backend.configure_output(changed, console).status == G2D_UNSUPPORTED);
         assert(!backend.device_display_copy() && gpu.mec_kicks == 2);
-        assert(backend.configure_firmware_copy(workspace, console).status == G2D_OK);
+        assert(backend.configure_output(workspace, console).status == G2D_OK);
         assert(!backend.direct_scanout());
         gpu.regs[vega10::kHdpBase] ^= 1;
         assert(backend.install() == G2D_DEVICE_LOST && !g2d_driver_capabilities() && gpu.mec_kicks == 2);
         gpu.regs[vega10::kHdpBase] ^= 1;
     }
     assert(backend.device_display_copy() == device_output);
-    assert(backend.install() == G2D_OK);
+    if (!pending_at_start) assert(backend.install() == G2D_OK);
     auto visible_matches = [&] { return !memcmp(visible, reference.data(), reference.size()); };
     assert(g2d_driver_capabilities() ==
            (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK | G2D_CAP_PRESENT_REGIONS));
@@ -1027,8 +1063,9 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     retire(draw(&clipped, 1), G2D_OK, 0);
     assert(gpu.mec_kicks == completed && g2d_surface_content_version(canvas) == version && visible_matches());
 
-    if (direct)
+    if (device_output)
     {
+        if (!direct) seed_dce_plane(gpu, 0, output);
         const auto caps = g2d_driver_capabilities();
         const G2DCommand deferred[]{
             {sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, patches[0], 0, 0, {41, 8, 187, 255}, 0},
@@ -1050,8 +1087,10 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
         assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
         retire(pending, G2D_OK, 0);
         assert(gpu.mec_kicks == completed + 3 && g2d_driver_capabilities() == caps);
-        assert(visible_matches() && "DCE retry must preserve pixels outside both deferred regions");
-        std::puts("PASS Vega10 DCE synchronous and queued BUSY leave both regions pending; one sparse copy after latch");
+        assert(visible_matches() && "output retry must preserve pixels outside both deferred regions");
+        if (!direct) gpu.regs[kDcePlane] = 0;
+        std::printf("PASS %s synchronous and queued BUSY preserve both regions for one sparse copy after latch\n",
+                    label);
     }
 
     read_app_context = true;
@@ -1210,15 +1249,17 @@ int main(int argc, char **argv)
     if (argc == 3)
     {
         const std::string scenario = argv[1];
-        if (scenario == "desktop" || scenario == "dce" || scenario == "gop-copy" ||
+        if (scenario == "desktop" || scenario == "dce" || scenario == "gop-copy" || scenario == "dce-startup-latch" ||
             scenario == "dce-corrupt" || scenario == "gop-copy-corrupt" ||
             scenario == "dce-small-bar" || scenario == "gop-copy-small-bar")
         {
-            const bool dce = scenario == "dce" || scenario == "dce-corrupt" || scenario == "dce-small-bar";
+            const bool dce = scenario == "dce" || scenario == "dce-corrupt" || scenario == "dce-small-bar" ||
+                             scenario == "dce-startup-latch";
             const auto mode = scenario == "desktop" ? DesktopOutput::CpuGop
                               : dce ? DesktopOutput::Dce : DesktopOutput::GpuGop;
             desktop_probe(argv[2], mode, scenario == "dce-corrupt" || scenario == "gop-copy-corrupt",
-                          scenario == "dce-small-bar" || scenario == "gop-copy-small-bar");
+                          scenario == "dce-small-bar" || scenario == "gop-copy-small-bar",
+                          scenario == "dce-startup-latch");
             std::cout << "PASS Vega10 device frames, retained VRAM, sparse uploads, " << scenario
                       << " regions and late recovery\n";
         }

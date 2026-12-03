@@ -236,15 +236,13 @@ bool run_probe()
             report(desktop.stop());
             return false;
         }
-        const auto scanout = desktop.configure_scanout(layout, console);
-        report(scanout);
-        if (scanout.status == G2D_DEVICE_LOST)
+        const auto output = desktop.configure_output(layout, console);
+        report(output);
+        if (output.status != G2D_OK && output.status != G2D_UNSUPPORTED && output.status != G2D_BUSY)
         {
             report(desktop.stop());
             return false;
         }
-        if (scanout.status == G2D_UNSUPPORTED || scanout.status == G2D_BUSY)
-            report(desktop.configure_firmware_copy(layout, console));
         // The display worker owns registration after it prepares the desktop mirror.
         desktop_io        = io;
         desktop_bios      = bios;
