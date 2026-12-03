@@ -210,7 +210,7 @@ G2DStatus SkylakeBackend::install_display()
     return g2d_register_display(this, &ops.display);
 }
 
-G2DStatus SkylakeBackend::install_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical)
+G2DStatus SkylakeBackend::configure_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical)
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.gen95() || !render_checked_ || device_.display_configured()) return G2D_UNSUPPORTED;
@@ -229,7 +229,14 @@ G2DStatus SkylakeBackend::install_firmware_display(const G2DSurfaceView &framebu
             return copy;
         }
     }
-    result = install_display();
+    return G2D_OK;
+}
+
+G2DStatus SkylakeBackend::install_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical)
+{
+    const auto configured = configure_firmware_display(framebuffer, aperture_physical);
+    if (configured != G2D_OK) return configured;
+    const auto result = install_display();
     if (result != G2D_OK)
     {
         device_.clear_firmware_copy();

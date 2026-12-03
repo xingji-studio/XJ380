@@ -845,7 +845,7 @@ void service_vega_restart(uint64_t now)
 }
 
 G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &pci,
-                              const G2DSurfaceDesc &desc, uint64_t physical, bool startup, bool &scanout,
+                              const G2DSurfaceView &firmware, uint64_t physical, bool startup, bool &scanout,
                               const gpu::IntelRegisterIo *transport)
 {
     scanout = false;
@@ -853,10 +853,20 @@ G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &
     if (startup) write_serial_fmt("gpu desktop: init step=gen95-initialize status=%d\n", int(initialized));
     if (initialized != G2D_OK) return initialized;
     if (!startup && !backend.composite_ready()) return G2D_UNSUPPORTED;
-    const auto display = backend.configure_display(desc, physical);
+    const auto display = backend.configure_display(firmware.desc, physical);
     if (startup) write_serial_fmt("gpu desktop: init step=display-configure status=%d\n", int(display));
     scanout = display == G2D_OK;
-    return display == G2D_UNSUPPORTED ? G2D_OK : display;
+    if (display != G2D_UNSUPPORTED) return display;
+
+    // Configure the GOP mapping while no executor owns this device. Once
+    // drawing is published, display registration only touches the executor.
+    const auto gop = backend.configure_firmware_display(firmware, physical);
+    if (startup)
+    {
+        write_serial_fmt("gpu intel gen9.5: gop-configure status=%d\n", int(gop));
+        if (gop == G2D_UNSUPPORTED || gop == G2D_INVALID) return G2D_OK;
+    }
+    return gop;
 }
 
 void intel_gen95_prepare_worker(void *)
@@ -864,8 +874,10 @@ void intel_gen95_prepare_worker(void *)
     // The self-tests and scanout preparation only write private surfaces.
     // The display worker continues to publish through the current GOP mapping.
     auto &admission = state.gen95;
-    const uint64_t physical = uint64_t(virt_to_phys(uint64_t(state.firmware->frame_buffer)));
-    const auto status = prepare_intel_gen95(state.skylake, state.pci, mirror_view().desc, physical, admission.startup,
+    const auto desc = mirror_view().desc;
+    const G2DSurfaceView firmware{desc, state.firmware->frame_buffer, desc.stride_bytes * desc.height, G2D_ACCESS_WRITE};
+    const uint64_t physical = uint64_t(virt_to_phys(uint64_t(firmware.pixels)));
+    const auto status = prepare_intel_gen95(state.skylake, state.pci, firmware, physical, admission.startup,
                                            admission.scanout, nullptr);
     if (!admission.startup) write_serial_fmt("gpu intel gen9.5: restart self-test status=%d\n", int(status));
     __atomic_store_n(&admission.status, int32_t(status), __ATOMIC_RELEASE);
@@ -934,15 +946,7 @@ void service_intel_gen95_display(uint64_t now)
     bool firmware_render = false;
     if (status == G2D_OK)
     {
-        if (scanout) status = state.skylake.install_display();
-        else
-        {
-            const auto desc = mirror_view().desc;
-            const G2DSurfaceView gop{desc, state.firmware->frame_buffer, desc.stride_bytes * desc.height,
-                                      G2D_ACCESS_WRITE};
-            const uint64_t physical = uint64_t(virt_to_phys(uint64_t(gop.pixels)));
-            status = state.skylake.install_firmware_display(gop, physical);
-        }
+        status = state.skylake.install_display();
         if (retry_busy(status)) return;
         if (startup)
         {

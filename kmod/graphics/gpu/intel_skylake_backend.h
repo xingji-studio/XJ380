@@ -17,6 +17,8 @@ class SkylakeBackend {
     G2DStatus install_display();
     // Gen9.5 can present a resident scene to the same boot-lived GOP buffer
     // used by legacy output, without programming the scanout plane.
+    // Prepare the mapping before publishing the renderer to the G2D executor.
+    G2DStatus configure_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical);
     G2DStatus install_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical);
     bool firmware_device_copy() const { return device_.firmware_copy_configured(); }
     bool composite_ready() const { return checked_ && render_checked_; }

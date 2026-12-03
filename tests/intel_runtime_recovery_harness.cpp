@@ -59,13 +59,6 @@ template <class Backend, bool Skylake> struct DisplayRuntime
             ++displays;
             return block_display ? G2D_BUSY : owner->install_display();
         }
-        G2DStatus install_firmware_display(const G2DSurfaceView &output, uint64_t physical)
-        {
-            ++displays;
-            if constexpr (Skylake)
-                return block_display ? G2D_BUSY : owner->install_firmware_display(output, physical);
-            return G2D_UNSUPPORTED;
-        }
         G2DStatus stop()
         {
             assert(owner);
@@ -581,8 +574,10 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
            !state.skylake.registrations && !g2d_driver_capabilities() && device.memory.empty());
     assert(std::memcmp(initial_frame.data(), mirror.data(), desc.width * 4) == 0);
 
-    const auto prepared = prepare_intel_gen95(backend, pci, display, aperture, true, state.gen95.scanout, &io);
+    const G2DSurfaceView gop_view{display, firmware.frame_buffer, device.firmware.size(), G2D_ACCESS_WRITE};
+    const auto prepared = prepare_intel_gen95(backend, pci, gop_view, aperture, true, state.gen95.scanout, &io);
     assert(prepared == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == initial_frame);
+    assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
     __atomic_store_n(&state.gen95.status, int32_t(prepared), __ATOMIC_RELEASE);
     const uint64_t boot_now = gpu_now_ns();
     state.skylake.block_registration = true;
@@ -647,8 +642,9 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
            !state.registered && state.output == Output::FirmwareCpu);
 
     // The host scheduler adapter runs the exact private restart preparation.
-    const auto result = prepare_intel_gen95(backend, pci, display, aperture, false, state.gen95.scanout, &io);
+    const auto result = prepare_intel_gen95(backend, pci, gop_view, aperture, false, state.gen95.scanout, &io);
     assert(result == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == software);
+    assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
     __atomic_store_n(&state.gen95.status, int32_t(result), __ATOMIC_RELEASE);
 
     state.skylake.block_registration = true;
