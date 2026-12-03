@@ -31,7 +31,7 @@ def read_bundle(path, profile):
         manifest = json.loads(bundle.read("manifest.json"))
         build_id = manifest["module_build_id"]
         evidence_version = manifest.get("native_log_evidence_version", 1)
-        if evidence_version not in range(1, 14):
+        if evidence_version not in range(1, 15):
             raise ValueError("Unsupported native log evidence version")
         if not re.fullmatch(r"[0-9a-f]{40}", build_id) or profile not in manifest["profiles"]:
             raise ValueError("Package manifest does not identify this profile and module")
@@ -415,6 +415,48 @@ def check_sparse_paint_output(checks, session, paint_data, graphics, token, stop
               and values["gpu"] >= 4, evidence)
 
 
+def check_first_partial_paint(checks, session, paint_data, details, graphics, stop):
+    pixels = [fields for _, fields in messages(details, "GFXPERF COLD_PAINT token=")]
+    sample = numbers(pixels[0], ("token", "client_pixels", "mismatches")) if len(pixels) == 1 else None
+    add_check(checks, "cold_paint_pixels", None if not pixels else bool(
+        sample and sample["token"] > 0 and sample["client_pixels"] == 99840 and sample["mismatches"] == 0
+    ), pixels)
+
+    name = "gpu_cold_paint_output"
+    if not sample or paint_data is None or stop is None:
+        add_check(checks, name, None)
+        return
+    match = {"session": session, "token": pixels[0]["token"]}
+    published = [(i, fields) for i, fields in messages(graphics, "GFXPERF PAINT_CROP ") if same_values(fields, **match)]
+    presented = [(i, fields) for i, fields in messages(graphics, "GFXPERF PAINT_OUTPUT ") if same_values(fields, **match)]
+    evidence = {"published": [fields for _, fields in published], "presented": [fields for _, fields in presented]}
+    if len(published) > 1 or len(presented) > 1:
+        add_check(checks, name, False, evidence)
+        return
+    if not published or not presented:
+        add_check(checks, name, None, evidence)
+        return
+    published_index, crop = published[0]
+    presented_index, output = presented[0]
+    values = numbers(output, ("requests", "rects", "pixels", "ready", "direct", "batches", "gpu", "cpu",
+                              "presents", "fallback", "ok"))
+    if not (published_index < presented_index < stop and values and same_values(
+        crop, pid=str(paint_data["pid"]), damage="16,24,176,88", seed_pixels="0", fills="1", blits="1",
+        composites="1", submissions="1", device="3"
+    )):
+        add_check(checks, name, False, evidence)
+        return
+    healthy = (values["ok"] == 1 and values["fallback"] == 0 and values["gpu"] > 0 and values["cpu"] == 0
+               and values["batches"] > 0 and values["presents"] > 0)
+    exact = values["rects"] == 1 and values["pixels"] == 176 * 88
+    if healthy and not exact and values["requests"] > 1:
+        # A different queued update merged with the crop before capture.
+        add_check(checks, name, None, evidence)
+        return
+    add_check(checks, name, healthy and exact and values["requests"] > 0
+              and values["ready"] == values["direct"] == values["presents"] == 1, evidence)
+
+
 def verify_run(checks, profile, summary, serial, graphics, index, evidence_version):
     session, pci, size = (summary.get(key, "") for key in ("session", "pci", "size"))
     commands = numbers(summary, ("device", "cpu", "session"))
@@ -449,13 +491,16 @@ def verify_run(checks, profile, summary, serial, graphics, index, evidence_versi
     ), None if paint_data is None else {key: paint_data[key] for key in ("seeded", "partial")})
     if evidence_version >= 2:
         check_live_draws(checks, session, paint_data, details, graphics, evidence_version)
+    stop = paint[0] if len(paint) == 1 else None
     if evidence_version >= 7:
         paint_layout = check_full_paint_initialization(checks, session, paint_data, graphics)
         if evidence_version >= 8:
             token = check_partial_paint_seed_copy(checks, session, paint_data, graphics, paint_layout,
                                                  sparse=evidence_version >= 9)
             if evidence_version >= 9:
-                check_sparse_paint_output(checks, session, paint_data, graphics, token, paint[0] if len(paint) == 1 else None)
+                check_sparse_paint_output(checks, session, paint_data, graphics, token, stop)
+    if evidence_version >= 14:
+        check_first_partial_paint(checks, session, paint_data, details, graphics, stop)
 
     fences = [tuple(map(int, match.groups())) for line in details if (match := RENDER_FENCE.fullmatch(line))]
     add_check(checks, "gpu_desktop_composition", None if not commands or len(fences) != 1 else
@@ -469,8 +514,7 @@ def verify_run(checks, profile, summary, serial, graphics, index, evidence_versi
                if f"{fields.get('width')}x{fields.get('height')}" == size]
     recovery = [i for i, line in enumerate(serial[:end]) if line.startswith("gpu desktop: CPU display recovery ")]
     add_check(checks, "native_output_active", None if not visible else not recovery or visible[-1] > recovery[-1])
-    check_backend(checks, profile, pci, size, serial[:index], graphics[:paint[0]] if len(paint) == 1 else graphics,
-                  evidence_version)
+    check_backend(checks, profile, pci, size, serial[:index], graphics[:stop], evidence_version)
 
 
 def main():

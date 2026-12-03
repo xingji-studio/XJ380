@@ -135,6 +135,8 @@ class NativeLogTests(unittest.TestCase):
             for version, changes, metadata_crc, expected in (
                 (12, {}, crc, None),
                 (13, {KERNEL: kernel, ROOT_BINDING: binding}, crc, (len(kernel), crc)),
+                (14, {KERNEL: kernel, ROOT_BINDING: binding}, crc, (len(kernel), crc)),
+                (15, {KERNEL: kernel, ROOT_BINDING: binding}, crc, ValueError),
                 (13, {KERNEL: kernel}, crc, KeyError),
                 (13, {KERNEL: kernel, ROOT_BINDING: binding[:-1]}, crc, ValueError),
                 (13, {KERNEL: kernel, ROOT_BINDING: binding}, crc + 1, ValueError),
@@ -149,7 +151,7 @@ class NativeLogTests(unittest.TestCase):
                         "native_log_evidence_version": version,
                         "files": {name: digest(data) for name, data in files.items()},
                     }
-                    if version == 13:
+                    if version >= 13:
                         manifest["kernel_update"] = {
                             "payload": KERNEL, "sha256": digest(kernel),
                             "root_binding": {"payload": ROOT_BINDING, "sha256": digest(binding),
@@ -492,6 +494,47 @@ class NativeLogTests(unittest.TestCase):
                 ):
                     report = verify(profile, BUILD_ID, serial, prefix + rejected, evidence_version=9)
                     self.assertEqual(report["status"], "REJECTED", report)
+
+    def test_v14_binds_the_first_cropped_paint_to_pixel_check_and_display(self):
+        pixel_check = "GFXPERF COLD_PAINT token=50 client_pixels=99840 mismatches=0"
+        crop = ("GFXPERF PAINT_CROP session=2 pid=6 token=50 damage=16,24,176,88 seed_pixels=0 "
+                "fills=1 blits=1 composites=1 submissions=1 device=3\n")
+        output = ("GFXPERF PAINT_OUTPUT session=2 token=50 requests=1 rects=1 pixels=15488 "
+                  "ready=1 direct=1 batches=1 gpu=2 cpu=0 presents=1 fallback=0 ok=1\n")
+        for profile, mode in (("nvidia-open", "hybrid"), ("intel-gen95", "gop"), ("vega10", "dce")):
+            serial, graphics = log_pair(profile, mode)
+            serial = serial.replace("GFXPERF LIVE client_pixels=", pixel_check
+                                    + "\n[xapi-serial task=gfxperf ptr=0x1234] GFXPERF LIVE client_pixels=")
+            older = verify(profile, BUILD_ID, serial, graphics, evidence_version=13)
+            self.assertNotIn("cold_paint_pixels", older["checks"])
+            self.assertNotIn("gpu_cold_paint_output", older["checks"])
+            for details, expected in (
+                (crop + output + PAINT, "pass"),
+                (crop + PAINT, "missing"),
+                (crop.replace("token=50", "token=51") + output + PAINT, "missing"),
+                (crop + output.replace("session=2", "session=1") + PAINT, "missing"),
+                (crop + output.replace("requests=1 rects=1 pixels=15488", "requests=2 rects=2 pixels=17000")
+                 + PAINT, "missing"),
+                (crop.replace("pid=6", "pid=7") + output + PAINT, "fail"),
+                (crop.replace("damage=16,24,176,88", "damage=16,24,480,280") + output + PAINT, "fail"),
+                (crop.replace("seed_pixels=0", "seed_pixels=15488") + output + PAINT, "fail"),
+                (crop.replace("device=3", "device=2") + output + PAINT, "fail"),
+                (crop + output.replace("cpu=0", "cpu=1") + PAINT, "fail"),
+                (crop + output.replace("fallback=0 ok=1", "fallback=1 ok=0") + PAINT, "fail"),
+                (crop + output + output + PAINT, "fail"),
+                (output + crop + PAINT, "fail"),
+                (crop + PAINT + output, "fail"),
+            ):
+                with self.subTest(profile=profile, expected=expected, details=details):
+                    result = verify(profile, BUILD_ID, serial, graphics.replace(PAINT, details), evidence_version=14)
+                    self.assertEqual(result["checks"]["cold_paint_pixels"]["status"], "pass")
+                    self.assertEqual(result["checks"]["gpu_cold_paint_output"]["status"], expected)
+            for observed, expected in ((pixel_check.replace("mismatches=0", "mismatches=4"), "fail"),
+                                       (pixel_check.replace("client_pixels=99840", "client_pixels=15488"), "fail"),
+                                       ("unrelated result", "missing")):
+                result = verify(profile, BUILD_ID, serial.replace(pixel_check, observed),
+                                graphics.replace(PAINT, crop + output + PAINT), evidence_version=14)
+                self.assertEqual(result["checks"]["cold_paint_pixels"]["status"], expected)
 
     def test_live_draws_must_match_the_same_session_pid_and_sparse_copy(self):
         profile = "nvidia-open"

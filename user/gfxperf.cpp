@@ -27,8 +27,9 @@ struct GpuCheck
     unsigned    cpu_outside_writes{};
     unsigned    text_ink_pixels{};
     bool        moved{};
+    uint64_t    cold_token{};
     const char *step = "setup";
-    PixelCheck  live{}, paint{};
+    PixelCheck  cold{}, live{}, paint{};
 };
 
 void receive(UINT64 type, UINT64, UINT64 low)
@@ -223,6 +224,7 @@ void draw_gpu_pattern(HDLE surface, unsigned x, unsigned y, char *png)
 }
 
 bool verify_live_pixels(HDLE window, PixelCheck &check);
+bool paint_first_partial(int stats, bool smoke, char *png, GpuCheck &check);
 
 bool draw_live_text(HDLE window, GpuCheck &check)
 {
@@ -265,6 +267,12 @@ bool paint_gpu_pattern(int stats, bool smoke, HDLE &window, GpuCheck &check)
     const bool written = write(fixture, alpha_png, sizeof(alpha_png)) == sizeof(alpha_png);
     const bool closed  = close(fixture) == 0;
     if (!written || !closed)
+    {
+        unlink(png);
+        return false;
+    }
+    check.step = "first-partial-paint";
+    if (!paint_first_partial(stats, smoke, png, check))
     {
         unlink(png);
         return false;
@@ -419,6 +427,48 @@ bool verify_window_pixels(HDLE window, PixelCheck &check, XCOLORA (*reference)(u
     return check.mismatches == 0;
 }
 
+bool paint_first_partial(int stats, bool smoke, char *png, GpuCheck &check)
+{
+    XWINDOW desc{480, 280, const_cast<char *>("GFXPERF 首次局部绘制"), XWIN_NORMAL};
+    HDLE window{};
+    xapi_CreateWindow(&window, &desc);
+    if (!window) return false;
+
+    constexpr unsigned x1 = 16, y1 = 24, x2 = 192, y2 = 112;
+    constexpr unsigned pattern_x = 24, pattern_y = 32;
+    constexpr unsigned left = 12, top = 27;
+    UINT64 width{}, height{};
+    xapi_GetWindowSize(window, &width, &height);
+    bool success = width >= check_width && height >= check_height;
+    if (success)
+    {
+        // This fill stays on the CPU sheet and crosses the publication boundary.
+        xapi_DrawRect(window, 12, 20, 44, 47, 0x22476dffU, true);
+        memset(live_background, 0, sizeof(live_background));
+        xapi_ReadBufferA(window, 0, 0, check_width, check_height, reinterpret_cast<XCOLOR *>(live_background));
+        xapi_RefreshWindow(window);
+        success = settle(stats, smoke ? 250 : 500);
+    }
+    const INT64 paint = success ? xapi_BeginPaint(window, width, height) : -1;
+    success = paint >= 0;
+    if (success)
+    {
+        const HDLE surface = HDLE(paint);
+        check.cold_token = surface;
+        draw_gpu_pattern(surface, pattern_x, pattern_y, png);
+        xapi_RefreshPartWindow(surface, left + x1, top + y1, left + x2, top + y2);
+        success = xapi_EndPaint(window, surface) == 0 && settle(stats, smoke ? 250 : 500);
+    }
+    if (success)
+        success = verify_window_pixels(window, check.cold, [](unsigned x, unsigned y) {
+            if (x >= pattern_x && x < x2 && y >= pattern_y && y < y2)
+                return expected_pattern(x - pattern_x, y - pattern_y);
+            return live_background[y * check_width + x];
+        });
+    xapi_CloseWindow(window);
+    return success;
+}
+
 bool verify_live_pixels(HDLE window, PixelCheck &check)
 {
     return verify_window_pixels(window, check, [](unsigned x, unsigned y) -> XCOLORA {
@@ -486,6 +536,15 @@ void report(const char *name, bool success, const GpuCheck *gpu)
     line(buffer);
     if (gpu)
     {
+        snprintf(buffer, sizeof(buffer), "GFXPERF COLD_PAINT token=%llu client_pixels=%u mismatches=%u\n",
+                 (unsigned long long)gpu->cold_token, gpu->cold.pixels, gpu->cold.mismatches);
+        line(buffer);
+        if (gpu->cold.mismatches)
+        {
+            snprintf(buffer, sizeof(buffer), "GFXPERF COLD_PAINT first_mismatch x=%u y=%u expected=%08x actual=%08x\n",
+                     gpu->cold.first_x, gpu->cold.first_y, gpu->cold.expected, gpu->cold.actual);
+            line(buffer);
+        }
         snprintf(buffer, sizeof(buffer),
                  "GFXPERF LIVE client_pixels=%u mismatches=%u cpu_outside_writes=%u text_ink_pixels=%u\n",
                  gpu->live.pixels, gpu->live.mismatches, gpu->cpu_outside_writes, gpu->text_ink_pixels);

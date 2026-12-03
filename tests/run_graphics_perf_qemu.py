@@ -117,6 +117,8 @@ def main():
             block = result_block(vm.healthy(), case)
             assert block.group(1) == 'DONE', block.group(0)
             if case == 'gpu':
+                assert re.search(r'GFXPERF COLD_PAINT token=[1-9]\d* client_pixels=99840 mismatches=0',
+                                 block.group(0)), block.group(0)
                 assert ('GFXPERF GPU step=complete frames=3 moved=1 client_pixels=99840 mismatches=0'
                         in block.group(0)), block.group(0)
             time.sleep(2)

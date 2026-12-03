@@ -39,6 +39,11 @@ G 用例使用正常的矩形、位图和半透明 PNG 绘制接口，随后提�
 采样结束后读取窗口像素，核对混色、位图、局部更新边界及未修改的旧像素。成功行含
 `frames=3 moved=1 client_pixels=99840 mismatches=0`。`--gpu` 参数可直接启动 G 用例。
 
+三后端验收包 v14 的 G 用例也会新建一个仍由 CPU 保存像素的窗口，首次只提交 176×88 的
+局部 Paint。程序对照局部提交内外的 99,840 个客户区像素。验收工具用 Paint 令牌关联
+`COLD_PAINT`、`PAINT_CROP` 和 `PAINT_OUTPUT`，确认这块矩形经设备完成填充、位图复制、
+混色及合成输出。试验期间保持鼠标静止，便于记录这块区域的单独呈现。
+
 在 Windows 取回 `XJ380USB` 卷 `var/log/xj380` 下的 `serial-current.log` 和
 `graphics-current.log`。用 `GFXPERF case=gpu` 的设备命令数和 `present-fence` 样本核对本轮
 桌面执行，再对照 `gpu paint: resident` 的 `seed`、`patch` 和三种操作计数，以及 NVIDIA 的

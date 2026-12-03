@@ -914,6 +914,7 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
     int bx = 0, by = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
     GfxRetainedImage *image = nullptr, *retired_image = nullptr;
     PaintBatchCompletion proof{};
+    G2DRect traced_crop{};
     if (commit)
     {
         WINDOW_HANDLE *drawing = &state->target_handle;
@@ -1084,6 +1085,18 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
                                             state->target.width, state->target.height, publication.width,
                                             publication.height, (unsigned long long)proof.seed_pixels,
                                             unsigned(proof.reused), (unsigned long long)token);
+            if (image && uploaded_patch.width && proof.device_commands)
+            {
+                traced_crop = publication;
+                graphics_diagnostics_printf("GFXPERF PAINT_CROP session=%llu pid=%llu token=%llu "
+                                            "damage=%d,%d,%u,%u seed_pixels=%llu "
+                                            "fills=%u blits=%u composites=%u submissions=%u device=%u\n",
+                                            (unsigned long long)perf_session, (unsigned long long)state->owner->pid,
+                                            (unsigned long long)token, x1 - left, y1 - top,
+                                            uploaded_patch.width, uploaded_patch.height,
+                                            (unsigned long long)proof.seed_pixels, proof.fills, proof.blits,
+                                            proof.composites, proof.submissions, proof.device_commands);
+            }
         }
     }
     const bool checkpoint_restored = image && proof.checkpoint_blits && result == 0;
@@ -1154,6 +1167,8 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
             }
             refresh_sheet_regions(sht_img, proof.writes.regions, proof.writes.count, bx, by, perf_session, token);
         }
+        else if (traced_crop.width)
+            refresh_sheet_regions(sht_img, &traced_crop, 1, bx, by, perf_session, token);
         else refresh_part_sheet(sht_img, bx + x1, by + y1, bx + x2, by + y2);
     }
     release_state(state);

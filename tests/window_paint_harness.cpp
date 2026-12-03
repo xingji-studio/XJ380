@@ -231,7 +231,7 @@ static uint64_t refresh_session, refresh_token;
 void refresh_sheet_regions(SHEET_INFO *sht, const G2DRect *regions, uint32_t count, int origin_x, int origin_y,
                            uint64_t session, uint64_t token)
 {
-    assert(!spin_depth && sht == sht_img && regions && count > 1 && count <= G2DDamage::capacity);
+    assert(!spin_depth && sht == sht_img && regions && count && count <= G2DDamage::capacity);
     refresh_writes.count = count;
     refresh_session = session;
     refresh_token = token;
@@ -540,7 +540,17 @@ static void test_first_paint_patch(bool nvidia_uploads)
     static_cast<SHEET_BUFFER *>(source.buffer)[(patch.y - 1) * sw + patch.x] = {7, 8, 9, 10};
     G2DDeviceStats before{}, after{};
     assert(g2d_device_stats(&before) == G2D_OK);
+    const unsigned publications = paint_publications;
+    capture_paint = true;
     assert(!finish_device(token));
+    capture_paint = false;
+    assert(paint_publications == publications + 1);
+    paint_publications = publications;
+    assert(published_paint.partial && !published_paint.seeded && published_paint.device_commands == fills + 3);
+    assert(refresh_session == 17 && refresh_token == uint64_t(token) && refresh_writes.count == 1);
+    const G2DRect &damage = refresh_writes.regions[0];
+    assert(damage.x == source.bx + patch.x && damage.y == source.by + patch.y &&
+           damage.width == patch.width && damage.height == patch.height);
     assert(g2d_device_stats(&after) == G2D_OK);
     if (after.native_batches == before.native_batches)
         std::fprintf(stderr, "first partial Paint produced no native batch (nvidia_uploads=%d)\n", nvidia_uploads);
