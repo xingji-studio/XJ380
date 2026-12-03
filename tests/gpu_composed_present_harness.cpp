@@ -28,6 +28,13 @@ enum class Output
     Lost
 };
 
+enum class ScenePatchRetry
+{
+    None,
+    Render,
+    Present
+};
+
 static unsigned cpu_uploads, cpu_presents;
 static bool     cpu_recovery_enabled;
 
@@ -79,7 +86,7 @@ struct TestDisplayState
     void                   *cpu_scanout{};
     G2DSurface             *surface{}, *composed_surface{}, *overlay_surface{}, *overlay_output{};
     G2DSurface             *composed_patch_surfaces[G2D_DISPLAY_MAX_REGIONS]{};
-    G2DFence               *pending{}, *overlay_pending{}, *pending_optional_overlay{};
+    G2DFence               *pending{}, *overlay_pending{}, *pending_overlay_merge{};
     G2DDamage               composed_damage{};
     GraphicsPerfStamp       pending_performance{};
     struct
@@ -98,11 +105,18 @@ struct TestDisplayState
     bool     nvidia_display_pending{}, vega_display_pending{}, vega_restart_pending{}, registered{}, renderer_stopped{};
     void    *renderer{};
     bool     composed_resync_requested{}, overlay_output_pending{};
-    bool     composed_present_waiting{}, overlay_merge_optional{};
+    bool     composed_present_waiting{}, retain_overlay_merge{};
     bool     composed_update_active{}, composed_full_active{};
     uint64_t composed_full_generation{};
     bool     overlay_output_valid{};
     bool     overlay_partial_announced{};
+    struct
+    {
+        G2DCommand commands[G2D_DISPLAY_MAX_REGIONS]{};
+        uint64_t   previous_generation{};
+        uint32_t   count{};
+        ScenePatchRetry phase{};
+    } scene_patch_retry;
     struct
     {
         G2DFence *merge{}, *present{};
@@ -616,6 +630,157 @@ void optional_panel_memory_pressure(bool with_direct_failure)
     g2d_surface_release(state.surface);
     device.remove();
     assert(live_allocations == 0);
+}
+
+struct LimitedDisplayDevice : FakeDevice
+{
+    bool fail_full_size{};
+    unsigned max_surfaces{unsigned(-1)}, rejected_allocations{};
+
+    static G2DStatus create(void *context, const G2DSurfaceDesc *desc, void **object)
+    {
+        auto &self = static_cast<LimitedDisplayDevice &>(get(context));
+        if ((self.fail_full_size && desc->width == width && desc->height == height) ||
+            self.live >= self.max_surfaces)
+        {
+            *object = nullptr;
+            ++self.rejected_allocations;
+            return G2D_NO_MEMORY;
+        }
+        return FakeDevice::create(context, desc, object);
+    }
+
+    void install()
+    {
+        auto single = ops();
+        single.create_surface = create;
+        const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "limited-display",
+                                 G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+        const G2DDriverOps3 driver{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, enqueue_batch,
+                                   upload_region, upload_regions};
+        const G2DDisplayRegionOps2 display{
+            {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), native_present, native_present_damage},
+             native_present_regions}, G2D_DISPLAY_BUSY_PRESERVES_SCANOUT};
+        auto *context = static_cast<FakeDevice *>(this);
+        assert(g2d_register_driver3(&desc, &driver, context) == G2D_OK);
+        assert(g2d_register_display(context, &display.region.display) == G2D_OK);
+    }
+};
+
+void panel_memory_pressure_with_desktop_patches(uint16_t vendor, uint32_t format, bool warm_panel = false)
+{
+    state = {};
+    state.pci.vendor = vendor;
+    native_format = format;
+    live_paint_enabled = true;
+    overlay_visible = permission_displayed = damage_pending = native_present_busy = false;
+    recoveries = resync_requests = 0;
+    framebuffer_version = overlay_version = 1;
+    LimitedDisplayDevice device;
+    device.fail_download = true;
+    device.install();
+    std::vector<uint8_t> mirror(width * height * 4);
+    state.mirror = {mirror.data(), width, width, height,
+                    format == G2D_BGRA8888 ? PixelFormat::kBGRR : PixelFormat::kRGBR};
+    state.surface = surface(format, width, height);
+    G2DSurface *scene = surface(format, width, height);
+    const auto full = fill(scene, background);
+    G2DFence *render = nullptr;
+    assert(g2d_submit_device_frame(&full, 1, nullptr, 0, &render) == G2D_OK);
+    pump(render);
+    g2d_fence_release(render);
+    if (warm_panel)
+    {
+        overlay_visible = true;
+        paint_panel(overlay_color);
+        assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_PENDING);
+        pump(state.direct_output.merge);
+    }
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK);
+    const unsigned initial_batches = device.native_submits;
+
+    const auto publish = [](const G2DRect &rect, G2DColor color) {
+        auto view = mirror_view();
+        view.access = G2D_ACCESS_WRITE;
+        assert(g2d_fill_rect(&view, &rect, color) == G2D_OK);
+        assert(published_regions.add_exact(rect));
+        damage_pending = true;
+        ++framebuffer_version;
+    };
+    const G2DRect first{2, 3, 3, 4}, second{26, 30, 2, 2};
+    const G2DColor captured{159, 42, 21, 255}, updated{51, 192, 59, 255}, extra{64, 19, 209, 255};
+    publish(first, captured);
+    const uint64_t captured_generation = framebuffer_version;
+    paint_panel(overlay_color);
+    overlay_visible = true;
+    if (warm_panel)
+        device.max_surfaces = device.live; // Capacity includes the previous decorated output.
+    else
+        device.fail_full_size = true;
+    clock_ns += 20000000;
+    graphics_gpu_service();
+    assert(state.pending && !damage_pending);
+    pump(state.pending, G2D_DEPENDENCY_FAILED);
+    assert(device.rejected_allocations && device.presents == 1 && device.native_submits == initial_batches);
+
+    publish(first, updated);
+    publish(second, extra);
+    graphics_gpu_service();
+    assert(state.output == Output::Accelerated && state.composed_surface == scene);
+    assert(!state.overlay_output);
+    assert(state.framebuffer_generation < captured_generation && !graphics_gpu_can_present_composed());
+    assert(graphics_gpu_composed_scene_state() == GraphicsGpuComposedSceneState::Busy);
+    assert(graphics_gpu_begin_full_composition()); // Independent rendering can continue while scanout waits.
+    fail_after = 0;
+    graphics_gpu_service(); // Transient queue allocation failure keeps the same staged inputs.
+    fail_after = -1;
+    assert(device.presents == 1 && !graphics_gpu_can_present_composed());
+    graphics_gpu_service();
+    assert(state.pending && damage_pending);
+    if (vendor == 0x1002)
+    {
+        native_present_busy = true;
+        const unsigned rejected = device.rejected_allocations;
+        pump(state.pending, G2D_BUSY);
+        graphics_gpu_service();
+        assert(device.presents == 1 && device.native_submits == initial_batches + 1 &&
+               !graphics_gpu_can_present_composed());
+        check_pixel(device, first.x, first.y, background);
+        native_present_busy = false;
+        graphics_gpu_service();
+        assert(state.pending && device.rejected_allocations == rejected);
+    }
+    pump(state.pending);
+    assert(device.presents == 2 && device.native_submits == initial_batches + 1);
+    assert(state.framebuffer_generation == captured_generation);
+    check_pixel(device, first.x, first.y, captured);
+    check_pixel(device, second.x, second.y, background);
+    check_pixel(device, overlay_rect.x1, overlay_rect.y1, background);
+    const auto expected = warm_panel ? full.rect : first;
+    assert(native_regions.count == 1 && native_regions.regions[0].x == expected.x &&
+           native_regions.regions[0].y == expected.y && native_regions.regions[0].width == expected.width &&
+           native_regions.regions[0].height == expected.height);
+
+    graphics_gpu_end_full_composition();
+    device.fail_full_size = false;
+    device.max_surfaces = unsigned(-1);
+    service_display();
+    assert(state.framebuffer_generation == framebuffer_version && !damage_pending && state.overlay_output_valid);
+    assert(device.presents == 3 && !device.downloads && !device.quiesces && !recoveries && !resync_requests);
+    check_pixel(device, first.x, first.y, updated);
+    check_pixel(device, second.x, second.y, extra);
+    check_pixel(device, overlay_rect.x1, overlay_rect.y1, overlay_color);
+    check_pixel(device, 20, 20, background);
+    graphics_gpu_invalidate_composed_scene();
+    g2d_surface_release(scene);
+    g2d_surface_release(state.surface);
+    g2d_surface_release(state.overlay_surface);
+    g2d_surface_release(state.overlay_output);
+    device.remove();
+    assert(!live_allocations);
+    std::printf("PASS native panel allocation failure vendor=%04x warm_panel=%u busy_scanout=%u: exact desktop patch "
+                "replay, late pixels retained, no CPU recovery or readback\n",
+                unsigned(vendor), unsigned(warm_panel), unsigned(vendor == 0x1002));
 }
 
 void overlay_after_gpu_only_frame(bool bgra)
@@ -1698,6 +1863,14 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "native-panel-oom") == 0)
+    {
+        panel_memory_pressure_with_desktop_patches(0x10de, G2D_BGRA8888);
+        panel_memory_pressure_with_desktop_patches(0x8086, G2D_RGBA8888);
+        panel_memory_pressure_with_desktop_patches(0x1002, G2D_BGRA8888);
+        panel_memory_pressure_with_desktop_patches(0x10de, G2D_BGRA8888, true);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "present-behind-paints") == 0)
     {
         composed_present_behind_paints(0x10de, ComposedBacklog::Normal);

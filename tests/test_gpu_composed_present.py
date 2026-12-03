@@ -76,6 +76,9 @@ class ComposedPresentTests(unittest.TestCase):
     def test_asynchronous_panel_memory_pressure_keeps_scene_visible(self):
         self.run_runtime(["direct-overlay-oom", "refresh-overlay-oom"])
 
+    def test_native_panel_allocation_failure_retries_desktop_patches(self):
+        self.run_runtime(["native-panel-oom"])
+
     def test_direct_frame_cursor_and_timing_handoff(self):
         self.run_runtime(["cursor", "timing", "nvidia-handoff", "vega-handoff", "full-repaint"])
 

@@ -40,6 +40,14 @@ enum class Output
     FirmwareRender,
     Lost
 };
+
+enum class ScenePatchRetry
+{
+    None,
+    Render,
+    Present
+};
+
 struct DisplayState
 {
     enum class RestartMode
@@ -67,15 +75,25 @@ struct DisplayState
     // replacement; the legacy CPU mirror can still contain an older frame.
     G2DSurface              *composed_surface{}, *overlay_surface{}, *overlay_output{};
     G2DSurface              *composed_patch_surfaces[G2D_DISPLAY_MAX_REGIONS]{};
-    G2DFence                *overlay_pending{}, *pending_optional_overlay{};
+    G2DFence                *overlay_pending{}, *pending_overlay_merge{};
     G2DDamage                composed_damage{};
     uint64_t                 composed_damage_generation{}, overlay_framebuffer_generation{}, overlay_present_generation{};
     bool                     composed_resync_requested{}, overlay_output_pending{};
-    bool                     composed_present_waiting{}, overlay_merge_optional{};
+    bool                     composed_present_waiting{}, retain_overlay_merge{};
     bool                     composed_update_active{}, composed_full_active{};
     uint64_t                 composed_full_generation{};
     bool                     overlay_output_valid{};
     bool                     overlay_partial_announced{};
+    // A panel merge can fail before it writes the scene. Reuse the patches
+    // from that submission while the display worker still owns their staging
+    // surfaces, so new framebuffer writes keep their own generation.
+    struct
+    {
+        G2DCommand commands[G2D_DISPLAY_MAX_REGIONS]{};
+        uint64_t   previous_generation{};
+        uint32_t   count{};
+        ScenePatchRetry phase{};
+    } scene_patch_retry;
     // Keep the clean scene and accepted display work separate until scanout
     // confirms the current composition.
     struct
@@ -1126,6 +1144,17 @@ G2DStatus submit_resident_overlay(G2DSurface *scene, const G2DSurfaceDesc &displ
 
 G2DStatus queue_composed_overlay_present()
 {
+    auto &retry = state.scene_patch_retry;
+    if (retry.phase == ScenePatchRetry::Render)
+    {
+        const G2DStatus result =
+            g2d_submit_device_frame(retry.commands, retry.count, nullptr, 0, &state.overlay_pending);
+        if (result != G2D_OK) return result;
+        retry.count = 0;
+        retry.phase = ScenePatchRetry::Present;
+        state.overlay_output_pending = false;
+        state.overlay_present_generation = 0;
+    }
     // A merge may have been accepted before presentation admission failed.
     // If the panel was then hidden or suppressed, keep the dependency (it
     // may include a scene patch) but submit the clean scene.
@@ -1147,11 +1176,11 @@ G2DStatus queue_composed_overlay_present()
     }
     // Keep enough information to distinguish a panel-only merge failure
     // from a failed scanout or a lost update to the clean scene.
-    if (state.overlay_merge_optional)
-        state.pending_optional_overlay = state.overlay_pending;
+    if (state.retain_overlay_merge)
+        state.pending_overlay_merge = state.overlay_pending;
     else
         g2d_fence_release(state.overlay_pending);
-    state.overlay_merge_optional = false;
+    state.retain_overlay_merge   = false;
     state.overlay_output_valid   = state.overlay_output_pending;
     state.overlay_pending        = nullptr;
     state.overlay_output_pending = false;
@@ -1239,24 +1268,47 @@ G2DStatus present_composed_overlay(const G2DSurfaceView &input, uint64_t framebu
 
     state.overlay_framebuffer_generation =
         patches.count ? state.composed_damage_generation : framebuffer_generation;
-    state.overlay_present_generation = overlay_generation;
+    const bool retry_patches = patches.count && graphics_gpu_live_paint_enabled();
+    bool       with_panel    = bool(panel);
     if (panel)
     {
         const G2DStatus result =
             submit_resident_overlay(state.composed_surface, input.desc, panel, patches, commands, patches.count,
                                     overlay_generation, &state.overlay_pending);
-        if (result != G2D_OK) return result;
+        if (result == G2D_NO_MEMORY && retry_patches)
+        {
+            with_panel = false;
+            g2d_surface_release(state.overlay_output);
+            state.overlay_output = nullptr;
+            state.overlay_output_valid = false;
+        }
+        else if (result != G2D_OK)
+            return result;
     }
-    else if (patches.count)
+    if (!with_panel && patches.count)
     {
         // Patch the retained scene before presenting it. The CPU mirror is
         // deliberately stale outside this damage, so never copy it wholesale.
         const G2DStatus result = g2d_submit_device_frame(commands, patches.count, nullptr, 0, &state.overlay_pending);
         if (result != G2D_OK) return result;
     }
-    state.overlay_merge_optional  = panel && !patches.count;
-    patches = {};
-    state.overlay_output_pending  = bool(panel);
+    if (panel && retry_patches)
+    {
+        auto &retry = state.scene_patch_retry;
+        if (with_panel)
+        {
+            for (uint32_t i = 0; i < patches.count; ++i)
+                retry.commands[i] = commands[i];
+            retry.count = patches.count;
+            retry.previous_generation = state.framebuffer_generation;
+        }
+        else
+            retry.phase = ScenePatchRetry::Present;
+    }
+    state.retain_overlay_merge       = with_panel && (!patches.count || retry_patches);
+    state.overlay_present_generation = with_panel ? overlay_generation : 0;
+    state.overlay_output_pending     = with_panel;
+    patches                         = {};
     return queue_composed_overlay_present();
 }
 
@@ -1370,15 +1422,16 @@ uint32_t graphics_gpu_composed_format()
 
 bool graphics_gpu_can_present_composed()
 {
-    return graphics_gpu_composed_format() && !state.pending && !state.overlay_pending && !state.direct_output.present;
+    return graphics_gpu_composed_format() && !state.pending && !state.overlay_pending && !state.direct_output.present &&
+           state.scene_patch_retry.phase == ScenePatchRetry::None;
 }
 
 GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state()
 {
     if (!graphics_gpu_is_worker() || state.output != Output::Accelerated || !state.composed_surface)
         return GraphicsGpuComposedSceneState::Unavailable;
-    if (state.pending || state.overlay_pending || state.composed_full_active ||
-        state.direct_output.merge || state.direct_output.ready || state.direct_output.present)
+    if (state.pending || state.overlay_pending || state.composed_full_active || state.direct_output.merge ||
+        state.direct_output.ready || state.direct_output.present || state.scene_patch_retry.phase != ScenePatchRetry::None)
         return GraphicsGpuComposedSceneState::Busy;
     return graphics_gpu_composed_format() ? GraphicsGpuComposedSceneState::Ready
                                            : GraphicsGpuComposedSceneState::Unavailable;
@@ -1439,6 +1492,7 @@ void graphics_gpu_invalidate_composed_scene()
     release_composed_patch_surfaces(0);
     state.composed_surface = nullptr;
     state.composed_damage = {};
+    state.scene_patch_retry = {};
     state.composed_resync_requested = false;
     state.composed_present_waiting = state.composed_update_active = false;
     state.composed_full_active = false;
@@ -1451,7 +1505,7 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
     if (!graphics_gpu_is_worker()) return G2D_BAD_CONTEXT;
     state.composed_present_waiting = false;
     if (state.output != Output::Accelerated || !g2d_driver_capabilities()) return G2D_DEVICE_LOST;
-    if (state.pending || state.overlay_pending)
+    if (state.pending || state.overlay_pending || state.scene_patch_retry.phase != ScenePatchRetry::None)
     {
         state.composed_present_waiting = true;
         return G2D_BUSY;
@@ -1901,17 +1955,21 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();
     if (state.output != Output::Accelerated) cursor_handoff.allow(false);
     if (state.output == Output::None || state.output == Output::Lost) return;
-    if (state.overlay_pending)
+    auto &retry = state.scene_patch_retry;
+    const bool retrying_scene = retry.phase != ScenePatchRetry::None;
+    if (state.overlay_pending || (retrying_scene && !state.pending))
     {
         const G2DStatus result = queue_composed_overlay_present();
         if (result != G2D_OK)
         {
-            if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT)
+            if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT ||
+                (retrying_scene && result != G2D_BUSY && result != G2D_NO_MEMORY))
             {
                 g2d_fence_release(state.overlay_pending);
                 state.overlay_pending = nullptr;
                 state.overlay_output_pending = false;
-                state.overlay_merge_optional = false;
+                state.retain_overlay_merge = false;
+                retry = {};
                 state.output = Output::Recovering;
             }
             return;
@@ -1924,11 +1982,11 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         if (result == G2D_PENDING) return;
         const bool scanout_busy = result == G2D_BUSY && graphics_gpu_live_paint_enabled();
         bool panel_out_of_memory = false;
-        if (G2DFence *merge = state.pending_optional_overlay)
+        if (G2DFence *merge = state.pending_overlay_merge)
         {
             panel_out_of_memory = result == G2D_DEPENDENCY_FAILED && g2d_fence_poll(merge) == G2D_NO_MEMORY;
             g2d_fence_release(merge);
-            state.pending_optional_overlay = nullptr;
+            state.pending_overlay_merge = nullptr;
         }
         log_frame_complete(gpu_now_ns(), panel_out_of_memory ? G2D_NO_MEMORY : result, true);
         if (scanout_busy)
@@ -1938,12 +1996,26 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         state.pending_performance = {};
         g2d_fence_release(state.pending);
         state.pending = nullptr;
+        // The scene patches have retired. A busy scanout only needs another
+        // clean display submission, even if the panel still lacks VRAM.
+        if (scanout_busy && retry.phase == ScenePatchRetry::Present) return;
         if (scanout_busy || panel_out_of_memory)
         {
             // No scanout was confirmed. Keep the resident scene, including
             // patches already merged, and retry with the current damage and panel.
             if (panel_out_of_memory) state.overlay_output_valid = false;
             state.overlay_generation = ~uint64_t(0);
+            if (panel_out_of_memory && retry.count && g2d_driver_capabilities())
+            {
+                // The failed batch left the old scene intact. Keep its
+                // generation and make any old decorated output reclaimable
+                // before resubmitting the captured patches.
+                g2d_surface_release(state.overlay_output);
+                state.overlay_output = nullptr;
+                state.framebuffer_generation = retry.previous_generation;
+                retry.phase = ScenePatchRetry::Render;
+                return;
+            }
         }
         else if (result != G2D_OK)
         {
@@ -1968,6 +2040,8 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
                                  state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
             }
         }
+        retry.count = 0;
+        retry.phase = ScenePatchRetry::None;
     }
     if ((state.output == Output::Accelerated || state.output == Output::FirmwareRender) &&
         !g2d_driver_capabilities())
