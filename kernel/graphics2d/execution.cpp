@@ -74,6 +74,7 @@ struct Driver
     G2DImageOps   image_ops;
     G2DDisplayOps display;
     decltype(G2DDisplayRegionOps::present_regions) present_regions;
+    bool display_busy_preserves_scanout;
     G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
     decltype(G2DDriverOps3::upload_region) upload_region;
     decltype(G2DDriverOps3::upload_regions) upload_regions;
@@ -578,9 +579,7 @@ G2DStatus present_device_surface(SurfaceEntry *entry, G2DSurface *surface)
         entry->resident->presented_version = version;
         set_last_presented_surface(surface);
     }
-    else
-        // Even a retryable refusal can alter a private back buffer. Start
-        // the next attempt with full damage, without invalidating the source.
+    else if (status != G2D_BUSY || !driver.display_busy_preserves_scanout)
         set_last_presented_surface(nullptr);
     return status;
 }
@@ -1797,7 +1796,13 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
         if (ops->struct_size >= sizeof(G2DDisplayRegionOps))
             driver.present_regions = reinterpret_cast<const G2DDisplayRegionOps *>(ops)->present_regions;
         if (driver.present_regions)
+        {
+            if (ops->struct_size >= sizeof(G2DDisplayRegionOps2))
+                driver.display_busy_preserves_scanout =
+                    (reinterpret_cast<const G2DDisplayRegionOps2 *>(ops)->flags &
+                     G2D_DISPLAY_BUSY_PRESERVES_SCANOUT) != 0;
             __atomic_store_n(&published_capabilities, driver.capabilities | G2D_CAP_PRESENT_REGIONS, __ATOMIC_RELEASE);
+        }
     }
     leave_executor();
     return status;

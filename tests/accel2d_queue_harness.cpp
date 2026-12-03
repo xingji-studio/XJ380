@@ -393,7 +393,8 @@ struct FakeDevice
         ++self.presents;
         if (self.present_result != G2D_OK)
         {
-            self.active = true; // Fault may leave device work outstanding until reset acknowledgement.
+            // A retryable display refusal does not retain the source.
+            self.active = self.present_result != G2D_BUSY;
             return self.present_result;
         }
         auto &view  = static_cast<DeviceSurface *>(object)->view;
@@ -590,6 +591,20 @@ void test_region_upload_and_display_damage()
     }
     assert(g2d_present_surface(target) == G2D_OK);
     assert(device.uploads == 2 && device.region_uploads == 1 && device.damage_presents == 3);
+    assert(device.last_present_damage.x == full.x && device.last_present_damage.y == full.y &&
+           device.last_present_damage.width == full.width && device.last_present_damage.height == full.height);
+    assert(device.scanout == pixels(target));
+
+    assert(g2d_cpu_begin(target, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    assert(g2d_fill_rect(&map.view, &changed, {34, 71, 93, 255}) == G2D_OK);
+    assert(g2d_cpu_end(&map, &changed) == G2D_OK);
+    device.present_result = G2D_BUSY;
+    assert(g2d_present_surface(target) == G2D_BUSY && device.damage_presents == 4);
+    assert(device.last_present_damage.width == changed.width && device.last_present_damage.height == changed.height);
+    // An older callback can change its private output before returning BUSY.
+    device.scanout[0] ^= 0xff;
+    device.present_result = G2D_OK;
+    assert(g2d_present_surface(target) == G2D_OK && device.damage_presents == 5);
     assert(device.last_present_damage.x == full.x && device.last_present_damage.y == full.y &&
            device.last_present_damage.width == full.width && device.last_present_damage.height == full.height);
     assert(device.scanout == pixels(target));

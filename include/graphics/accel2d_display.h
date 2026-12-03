@@ -12,8 +12,8 @@
 // its scanout storage: it must copy the source and wait for that copy before returning OK.
 // It must never keep the source object, even while the copied image remains on screen.
 // BUSY is retryable only if no outstanding work can access the source and the
-// display remains usable. Private scanout storage may have changed; the core
-// supplies full damage on retry. Lost or ambiguous device state must report
+// display remains usable. By default the core supplies full damage on retry
+// because private scanout storage can have changed. Lost or ambiguous state must report
 // DEVICE_LOST or TIMED_OUT so the core quiesces before releasing resources.
 typedef struct G2DDisplayOps
 {
@@ -36,6 +36,16 @@ typedef struct G2DDisplayRegionOps
     G2DStatus (*present_regions)(void *context, void *source, const G2DSurfaceDesc *desc,
                                  const G2DRect *regions, uint32_t count);
 } G2DDisplayRegionOps;
+
+// Optional tail for a region-aware display whose BUSY paths leave all
+// scanout pixels untouched and queue no writes. The owner must revalidate
+// that the same output is bound before accepting a retry.
+#define G2D_DISPLAY_BUSY_PRESERVES_SCANOUT (1U << 0)
+typedef struct G2DDisplayRegionOps2
+{
+    G2DDisplayRegionOps region;
+    uint32_t flags;
+} G2DDisplayRegionOps2;
 
 #ifdef __cplusplus
 extern "C" {

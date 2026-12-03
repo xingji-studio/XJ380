@@ -959,21 +959,28 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     if (direct)
     {
         const auto caps = g2d_driver_capabilities();
+        const G2DCommand deferred[]{
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, patches[0], 0, 0, {41, 8, 187, 255}, 0},
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, canvas, nullptr, patches[1], 0, 0, {14, 199, 63, 255}, 0},
+        };
         gpu.regs[kDcePlane + 0x10] = 4;
-        assert(g2d_present_surface(canvas) == G2D_BUSY && gpu.mec_kicks == completed && visible_matches());
+        retire(draw(&deferred[0], 1), G2D_OK, 1);
+        assert(g2d_present_surface(canvas) == G2D_BUSY && gpu.mec_kicks == completed + 1 && visible_matches());
+        retire(draw(&deferred[1], 1), G2D_OK, 1);
         G2DFence *pending = nullptr;
         assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
         retire(pending, G2D_BUSY, 0);
-        assert(gpu.mec_kicks == completed && visible_matches() && g2d_driver_capabilities() == caps);
+        assert(gpu.mec_kicks == completed + 2 && visible_matches() && g2d_driver_capabilities() == caps);
         gpu.regs[kDcePlane + 0x10] = 0;
         assert(backend.firmware_output_status() == G2D_OK);
-        // The retry copies a complete frame, including the pixel previously
-        // changed through the CPU alias between two sparse updates.
-        reference[middle] ^= 0x7f;
+        // Both updates must reach scanout. The unrelated pixel changed via
+        // the GOP alias must survive because neither attempt wrote any output.
+        for (const auto &op : deferred) apply_reference(op);
         assert(g2d_submit_present(canvas, nullptr, 0, &pending) == G2D_OK);
         retire(pending, G2D_OK, 0);
-        assert(gpu.mec_kicks == completed + 1 && visible_matches() && g2d_driver_capabilities() == caps);
-        std::puts("PASS Vega10 DCE queued BUSY before DMA, followed by exact scanout after latch");
+        assert(gpu.mec_kicks == completed + 3 && g2d_driver_capabilities() == caps);
+        assert(visible_matches() && "DCE retry must preserve pixels outside both deferred regions");
+        std::puts("PASS Vega10 DCE synchronous and queued BUSY leave both regions pending; one sparse copy after latch");
     }
 
     read_app_context = true;

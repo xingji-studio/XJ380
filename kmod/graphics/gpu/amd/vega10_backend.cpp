@@ -457,11 +457,13 @@ G2DStatus VegaBackend::install_display()
     if (!framebuffer_.pixels) return G2D_UNSUPPORTED;
     const auto checked = firmware_output_status();
     if (checked != G2D_OK) return checked;
-    constexpr G2DDisplayRegionOps ops{
-        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
-        present_regions
+    // The DCE binding check can defer before MEC submits. An accepted
+    // write waits for retirement and reports any later binding failure.
+    const G2DDisplayRegionOps2 ops{
+        {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions},
+        direct_scanout() ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U
     };
-    return g2d_register_display(this, &ops.display);
+    return g2d_register_display(this, &ops.region.display);
 }
 
 G2DStatus VegaBackend::present_device_output(const Surface &surface, const G2DRect *regions, uint32_t count)
