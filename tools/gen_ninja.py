@@ -1682,7 +1682,7 @@ def main() -> None:
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
         all_deps,
-        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+        implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
     )

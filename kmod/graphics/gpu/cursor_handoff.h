@@ -12,6 +12,14 @@ class CursorHandoff
     void allow(bool value) { __atomic_store_n(&allowed_, value, __ATOMIC_RELEASE); }
     bool allowed() const { return __atomic_load_n(&allowed_, __ATOMIC_ACQUIRE); }
     bool has_frame() const { return __atomic_load_n(&has_frame_, __ATOMIC_ACQUIRE); }
+    void request_software_retirement() { __atomic_add_fetch(&software_epoch_, 1ULL, __ATOMIC_ACQ_REL); }
+    uint64_t software_epoch() const { return __atomic_load_n(&software_epoch_, __ATOMIC_ACQUIRE); }
+    void acknowledge_software(uint64_t epoch) { __atomic_store_n(&software_ack_, epoch, __ATOMIC_RELEASE); }
+    bool software_retired() const
+    {
+        const uint64_t epoch = software_epoch();
+        return epoch && __atomic_load_n(&software_ack_, __ATOMIC_ACQUIRE) == epoch;
+    }
 
     void separate(bool value)
     {
@@ -55,6 +63,9 @@ class CursorHandoff
   private:
     bool allowed_{}, has_frame_{}, separated_{};
     uint64_t epoch_{}, visible_epoch_{};
+    // A visit already in flight when the device retired keeps its old
+    // epoch and cannot authorize reuse of the cursor backend.
+    uint64_t software_epoch_{}, software_ack_{};
     // Owned exclusively by the display worker.
     uint64_t frame_epoch_{}, clear_epoch_{}, clear_generation_{};
 };

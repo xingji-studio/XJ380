@@ -11,10 +11,15 @@ namespace gpu {
 // capabilities are admitted independently by exact device pixel readback.
 class SkylakeBackend {
   public:
-    G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
+    G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
     G2DStatus install();
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus install_display();
+    // Gen9.5 can present a resident scene to the same boot-lived GOP buffer
+    // used by legacy output, without programming the scanout plane.
+    G2DStatus install_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical);
+    bool firmware_device_copy() const { return device_.firmware_copy_configured(); }
+    bool composite_ready() const { return checked_ && render_checked_; }
     bool      cursor_available() const
     {
         return device_.cursor_available();
@@ -47,6 +52,8 @@ class SkylakeBackend {
 
   private:
     SkylakeGpu     device_;
+    G2DSurfaceView firmware_output_{};
+    G2DStatus      present_firmware(IntelSurface *surface, const G2DRect *regions, uint32_t count);
     IntelSurface  *scratch_[2]{};
     IntelSurface  *render_test_[2]{};
     G2DDriverFence pending_{};

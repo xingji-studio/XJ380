@@ -32,10 +32,14 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
             "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
             "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
             "G2DStatus start_cpu_output(", "void begin_recovery(",
+            "void service_intel_gen95_restart(",
             "G2DStatus present_accelerated(", "G2DStatus ensure_composed_surface(",
-            "G2DStatus copy_composed_patch(", "G2DStatus upload_display_patch(", "G2DStatus submit_resident_overlay(",
+            "G2DStatus copy_composed_patch(", "G2DStatus upload_display_patch(", "void release_composed_patch_surfaces(",
+            "G2DStatus prepare_composed_patches(",
+            "G2DStatus submit_resident_overlay(", "bool graphics_gpu_live_paint_enabled(",
             "G2DStatus queue_composed_overlay_present(",
-            "G2DStatus present_composed_overlay(", "uint32_t graphics_gpu_composed_format(",
+            "bool take_composed_damage(", "bool stage_composed_damage(", "G2DStatus present_composed_overlay(",
+            "uint32_t graphics_gpu_composed_format(",
             "bool graphics_gpu_can_present_composed(",
             "void graphics_gpu_invalidate_composed_scene(",
             "G2DStatus graphics_gpu_present_composed(", "bool graphics_gpu_restore_composed_scene(",
@@ -58,6 +62,8 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
             (work / "intel_runtime_state.inc").write_text(state)
             (work / "intel_runtime_production.inc").write_text(
                 "\n\n".join(definition(source, signature) for signature in signatures))
+            (work / "intel_gen95_restart_prepare.inc").write_text(
+                definition(source, "G2DStatus prepare_intel_gen95_restart("))
             # Haswell's executable needs the same Gen9 selector called by the
             # runtime, without linking an unused second complete GPU owner.
             selector = definition((ROOT / "kmod/graphics/gpu/intel_skylake_device.cpp").read_text(),

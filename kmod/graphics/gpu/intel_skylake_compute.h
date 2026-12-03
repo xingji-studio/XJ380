@@ -7,7 +7,8 @@ namespace gpu {
 // must own an idle RCS and pin the private GGTT state/surface allocations through
 // completion. PPGTT and the Resource Streamer are disabled. MOCS table index 1
 // must be configured UC in both GAM and L3; L3 must have a valid URB allocation.
-// The 24-EU GT2 maximum is 168 hardware threads, including power-gated EUs.
+// Skylake GT2 uses its established 168-thread configuration. Gen9.5 supplies
+// the thread limit decoded from the actual device fuses.
 //
 // Each dispatch owns an immutable 4 KiB page. Up to sixteen consecutive pages
 // share one SBA/VFE setup; the 16-bit binding-table pointer bounds each group
@@ -15,7 +16,8 @@ namespace gpu {
 // follow it in the same ordered RCS submission with the same pinned storage.
 // Validation is atomic: rejection changes neither the page, commands nor count.
 G2DStatus intel_skylake_compute(const IntelComputeStorage &storage, const IntelPixelDispatch &dispatch,
-                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index = 0);
+                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index = 0,
+                                uint32_t max_threads = 168);
 
 // Twelve DWords: a separate stalling write drain precedes the Gen9 six-DWord
 // PIPE_CONTROL post-sync QWord write, as required in GPGPU mode. The owner still

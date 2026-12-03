@@ -94,3 +94,46 @@ Gen9 模型检查生产 PCI/MMIO/GGTT/BCS/adapter 代码、像素、自检、原
 修正后的 Gen9/RCS 文件需要新的匹配构建和实机验收，不能复用旧二进制哈希冒充新版本。
 
 原始 Intel PRM 与许可来源见 [GPU 文档](GRAPHICS_GPU.md#protocol-sources-and-provenance)。
+
+## Intel Gen9.5 候选
+
+`/config/graphics/backend.conf` 的 `intel-gen95` 选择 Kaby Lake（含 Refresh）、
+Coffee Lake、Whiskey Lake、Amber Lake 或 Comet Lake 的匹配 PCI 设备。配置按 PCI ID
+查找唯一匹配设备，支持同时枚举到独显的机器。Comet Lake 的核显沿用这套接口，例如
+i5-10500 的 UHD 630。具体设备以读回的 PCI ID 为准。
+[Intel 图形 PRM 索引](https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/overview.html) ·
+[Intel i5-10500 规格](https://www.intel.com/content/www/us/en/products/sku/199277/intel-core-i510500-processor-12m-cache-up-to-4-50-ghz/specifications.html)
+
+Gen9.5 使用私有 GGTT、BCS 和 RCS Execlists。RCS 从 slice、subslice 和 EU 熔丝计算
+VFE 线程上限与上下文的 RPCS，通过自检后才注册混色和合成。BCS/RCS 批次共用常驻表面，
+并验证两种跨引擎读写顺序。熔丝不可读时可继续使用通过自检的 BCS。启动日志用
+`gen95 selected` 记录选中的 PCI 地址和 ID，`gen95-initialize` 记录初始化结果，
+`gpu intel gen9.5: render topology` 记录 PCI ID、步进、线程数和 RPCS。
+
+显示接管沿用固件模式、线性主平面和双缓冲，并检查固件帧缓冲区是否位于核显 BAR2、
+活动扫描面是否匹配，以及 PSR2 控制与状态。独显承载固件显示或面板仍在自刷新时，
+保留固件显示。RCS 自检通过时，显示回调在 GPU 完成合成后直接从常驻表面复制损伤区
+到 GOP 帧缓冲区。合成表面可以继续供下一帧使用，输出阶段只复制变化区域的可见像素。
+启用后记录 `gpu intel gen9.5: display-register mode=gop status=0`。停机等待引擎退休和
+显示恢复后释放映射，并恢复本驱动设置的 GT 修正位。DMA 尚未退休时保留其映射。
+
+PCI ID 和硬件寄存器按 Intel PRM 与以下固定版本的 MIT 资料核对。实现使用 XJ380 的
+PCI、GGTT、提交、状态构造和显示代码。
+
+- [i915 PCI ID 表](https://github.com/torvalds/linux/blob/v6.12/include/drm/intel/i915_pciids.h)
+- [i915 熔丝和 RPCS](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_sseu.c)
+- [i915 Gen9 硬件修正](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_workarounds.c) · [GT 寄存器](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gt_regs.h) · [Kaby Lake 步进](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/intel_step.c)
+- [i915 PSR2 寄存器](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/display/intel_psr_regs.h)
+
+宿主模型覆盖 GT1 至 GT4 的线程配置、批量像素、常驻表面、主平面输出和停机恢复。
+GOP 输出分别验证保留 PSR2 与由其他显卡出图的情况，两块独立的损伤区更新时保留中间像素
+和行尾填充。命令执行与显示时序仍需 Gen9.5 实体机验证。
+
+### Gen9.5 的运行时恢复
+
+此前通过 RCS 混色自检并已接管输出的 Gen9.5，在旧队列退役、软件光标确认就绪且
+完整软件画面已显示后，可以重新启动。独立内核任务在私有表面运行 BCS 和 RCS 像素自检，
+桌面在这期间继续通过 GOP 输出。自检通过后重新登记绘图与显示，提交完整桌面刷新。
+整次启动最多尝试三轮，间隔为 2、8、30 秒。重新登记遇到忙碌时，复用已完成的自检和
+已登记的设备。串口的 `gpu intel gen9.5: acceleration restart` 记录结果及当前输出，
+设备直接复制的首帧另外记录像素抽样。

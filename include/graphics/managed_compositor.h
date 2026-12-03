@@ -32,6 +32,9 @@ class ManagedCompositor {
     // scene. The caller must serialize against presentation and retain its own
     // scene reference until this frame is presented or explicitly invalidated.
     G2DStatus begin_gpu_target_async(uint32_t width, uint32_t height, uint32_t format, G2DSurface *target);
+    // The next damaged region may reuse the caller's scratch addresses.
+    // Keep the earlier commands and pin their managed inputs until submission.
+    void next_source_capture();
     G2DStatus fill(const G2DRect &rect, G2DColor color);
     G2DStatus composite(int32_t x, int32_t y, const G2DSurfaceView &source, const G2DRect &rect, uint32_t mode);
     // Retained managed source, including immutable GPU captures. Records no
@@ -41,7 +44,9 @@ class ManagedCompositor {
     G2DStatus composite_surface(int32_t x, int32_t y, G2DSurface *source, const G2DRect &rect, uint32_t mode);
     // Opaque window content ignores source alpha, including premultiplied
     // Wayland images over black. Copies RGB without CPU pixel inspection.
-    G2DStatus copy_surface(int32_t x, int32_t y, G2DSurface *source, const G2DRect &rect);
+    G2DStatus copy_surface(int32_t x, int32_t y, G2DSurface *source, const G2DRect &rect, bool force_opaque = false);
+    // A recorded sheet-mask operation may have marked pixels for Peek resolve.
+    bool peek_mask_recorded() const { return peek_mask_recorded_; }
     // Copies only damage back to the legacy CPU canvas for screenshots/fbdev.
     // The managed output and unchanged source versions remain reusable on GPU.
     G2DStatus finish(G2DSurfaceView &canvas, const G2DRect &damage);
@@ -63,11 +68,11 @@ class ManagedCompositor {
     {
         G2DSurface    *surface;
         const void    *frame_key;
-        const void    *previous_key; // Lookup preference only; bytes are compared every new frame.
+        const void    *previous_key; // Lookup preference only; compare pixels on the first use of a capture.
         G2DSurfaceDesc desc;
         uint64_t       bytes;
         uint64_t       view_stride_bytes; // Borrowed input pitch; desc holds the managed capacity layout.
-        uint32_t       view_width, view_height;
+        uint32_t       view_width, view_height, capture_index;
         bool           opaque, transparent;
     };
     static constexpr uint32_t kSources     = 32;
@@ -81,7 +86,9 @@ class ManagedCompositor {
     GraphicsPerfStamp         pending_performance_{};
     uint64_t                  source_bytes_{};
     uint32_t                  width_{}, height_{}, format_{}, count_{};
+    uint32_t                  capture_index_{};
     bool                      active_{}, asynchronous_{}, draining_{}, native_copy_groups_{}, device_only_{};
+    bool                      peek_mask_recorded_{};
     G2DStatus                 device_error_{G2D_OK};
     ManagedCompositorStats    stats_{};
     G2DStatus                 begin_format(uint32_t width, uint32_t height, uint32_t format, bool native_copy_groups);

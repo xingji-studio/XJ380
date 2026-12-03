@@ -291,6 +291,7 @@ void create_user_thread_from_file(char *path, pcb_t pcb);
 int create_user_process_from_file(char *path, pcb_t pcb, char *argv[]);
 int create_user_process_singleton_from_file(char *path, pcb_t pcb, char *argv[]);
 void PrintPicture(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path);
+uint8_t *decode_picture_blend(char *path, int width, int height);
 void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path);
 bool LoadPicture(SHEET_BUFFER *buffer, int ow, int oh, char *path);
 void LoadPictureOgM(SHEET_BUFFER **buffer, char *path);

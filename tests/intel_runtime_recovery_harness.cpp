@@ -5,6 +5,7 @@
 #include "../kmod/graphics/gpu/intel_skylake_device.h"
 #include <fbdev.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/accel2d_damage.h>
 #include <serial_overlay.h>
 
 // The original entry point is not executed; renaming it removes C++'s special
@@ -23,12 +24,46 @@ namespace gpu {
 #undef main
 #pragma GCC diagnostic pop
 
+struct UnusedExternalRenderer
+{
+    struct StopResult { G2DStatus status; };
+    StopResult stop() { assert(false); return {G2D_INVALID}; }
+    G2DStatus firmware_output_status() const { assert(false); return G2D_INVALID; }
+};
+namespace gpu::nvidia {
+inline constexpr uint16_t kVendor = 0x10de;
+using NvidiaCopyBackend = UnusedExternalRenderer;
+}
+namespace gpu::amd {
+inline constexpr uint16_t kVendor = 0x1002;
+using VegaBackend = UnusedExternalRenderer;
+}
+
 namespace {
 template <class Backend, bool Skylake> struct DisplayRuntime
 {
     struct OwnerSlot
     {
         Backend *owner{};
+        unsigned registrations{}, displays{};
+        bool block_registration{}, block_display{};
+        G2DStatus install()
+        {
+            ++registrations;
+            return block_registration ? G2D_BUSY : owner->install();
+        }
+        G2DStatus install_display()
+        {
+            ++displays;
+            return block_display ? G2D_BUSY : owner->install_display();
+        }
+        G2DStatus install_firmware_display(const G2DSurfaceView &output, uint64_t physical)
+        {
+            ++displays;
+            if constexpr (Skylake)
+                return block_display ? G2D_BUSY : owner->install_firmware_display(output, physical);
+            return G2D_UNSUPPORTED;
+        }
         G2DStatus stop()
         {
             assert(owner);
@@ -43,6 +78,11 @@ template <class Backend, bool Skylake> struct DisplayRuntime
         {
             assert(owner);
             return owner->firmware_output_restored();
+        }
+        bool firmware_device_copy() const
+        {
+            if constexpr (Skylake) return owner->firmware_device_copy();
+            return false;
         }
         bool take_trace(gpu::IntelBatchTime &sample)
         {
@@ -81,13 +121,39 @@ template <class Backend, bool Skylake> struct DisplayRuntime
     void *sht_img{this};
     uint64_t framebuffer_version{1}, overlay_version{1};
     unsigned rebuild_requests{};
+    unsigned restart_workers{};
+    uint64_t physical_aperture{};
     bool worker{true}, overlay_visible{}, update_pending{};
+    bool nvidia_paint_enabled{}, live_paint_enabled{};
     SerialOverlayRect overlay_rect{7, 8, 12, 11};
     uint8_t overlay_pixels[5 * 3 * 4]{};
     FbdevPresentUpdate update{};
 
     bool graphics_gpu_is_worker() { return worker; }
     void graphics_gpu_initialize(const FrameBufferConfig &) { assert(false); }
+    void service_nvidia_display() { assert(false); }
+    void service_nvidia_restart(uint64_t) { assert(false); }
+    void service_vega_display() { assert(false); }
+    void service_vega_restart(uint64_t) { assert(false); }
+    static void intel_gen95_restart_worker(void *) { assert(false); }
+    size_t create_kernel_worker(void *entry, void *arg, const char *name)
+    {
+        assert(entry == (void *)intel_gen95_restart_worker && arg == nullptr && name);
+        assert(!std::strcmp(name, "intel-gen95-restart"));
+        ++restart_workers;
+        return restart_workers;
+    }
+    uint64_t virt_to_phys(uint64_t address)
+    {
+        assert(state.firmware && address == reinterpret_cast<uint64_t>(state.firmware->frame_buffer));
+        return physical_aperture;
+    }
+    G2DStatus g2d_unregister_driver(void *context)
+    {
+        auto &slot = Skylake ? state.skylake : state.haswell;
+        assert(context == &slot && slot.owner);
+        return ::g2d_unregister_driver(slot.owner);
+    }
     void graphics_diagnostics_start() {}
     template <class... Args> void graphics_diagnostics_printf(const char *, Args...) {}
     void restart_acceleration(uint64_t) { assert(false && "Intel has no automatic runtime restart"); }
@@ -105,6 +171,18 @@ template <class Backend, bool Skylake> struct DisplayRuntime
         if (!update_pending) return false;
         *result = update;
         update_pending = false;
+        return true;
+    }
+    bool fbdev_take_present_regions(FbdevPresentRegions *result)
+    {
+        FbdevPresentUpdate current{};
+        if (!fbdev_take_present_update(&current)) return false;
+        *result = {current.generation, {}};
+        if (current.exact || current.complete)
+        {
+            const auto &rect = current.damage;
+            result->damage.add({int32_t(rect.x1), int32_t(rect.y1), rect.x2 - rect.x1, rect.y2 - rect.y1});
+        }
         return true;
     }
     bool fbdev_take_present_damage(FbdevDamageRect *rect)
@@ -149,7 +227,9 @@ void runtime_scene_recovery(Device &device, Backend &backend, const G2DSurfaceDe
     else
         state.haswell.owner = &backend;
     state.pci = device.descriptor();
-    state.renderer = &backend;
+    // The extracted runtime compares its renderer identity to the slot.
+    // Keep that comparison exact while the adapter forwards unregister.
+    state.renderer = Skylake ? &state.skylake : &state.haswell;
     state.registered = state.selected = true;
     state.output = decltype(runtime)::Output::Accelerated;
     std::vector<uint8_t> mirror(display.stride_bytes * display.height, 0x22);
@@ -243,13 +323,13 @@ void runtime_scene_recovery(Device &device, Backend &backend, const G2DSurfaceDe
     assert(g2d_cpu_begin(scene, G2D_ACCESS_READ, &forbidden) == G2D_BUSY);
     runtime.worker = false;
     assert(!runtime.graphics_gpu_composed_format());
-    assert(runtime.graphics_gpu_present_composed(scene, nullptr) == G2D_BAD_CONTEXT);
+    assert(runtime.graphics_gpu_present_composed(scene, nullptr, 0) == G2D_BAD_CONTEXT);
     runtime.worker = true;
     G2DSurfaceDesc incompatible = transfer;
     incompatible.format = display.format == G2D_RGBA8888 ? G2D_BGRA8888 : G2D_RGBA8888;
     G2DSurface *wrong_format{};
     assert(g2d_surface_create(&incompatible, &wrong_format) == G2D_OK);
-    assert(runtime.graphics_gpu_present_composed(wrong_format, nullptr) == G2D_UNSUPPORTED);
+    assert(runtime.graphics_gpu_present_composed(wrong_format, nullptr, 0) == G2D_UNSUPPORTED);
     assert(g2d_driver_capabilities() && state.output == decltype(runtime)::Output::Accelerated);
     g2d_surface_release(wrong_format);
     const auto padding_baseline = device.visible_scanout();
@@ -258,13 +338,13 @@ void runtime_scene_recovery(Device &device, Backend &backend, const G2DSurfaceDe
     runtime.overlay_visible = true;
     ++runtime.overlay_version;
     const uint64_t present_started = gpu_now_ns();
-    G2DStatus submitted = runtime.graphics_gpu_present_composed(scene, nullptr);
+    G2DStatus submitted = runtime.graphics_gpu_present_composed(scene, nullptr, 0);
     assert(submitted == G2D_PENDING);
     for (unsigned i = 0; i < 32 && (submitted == G2D_PENDING || submitted == G2D_BUSY); ++i)
     {
         service();
         assert(device.visible_scanout() == padding_baseline && state.frames == 0);
-        submitted = runtime.graphics_gpu_present_composed(scene, nullptr);
+        submitted = runtime.graphics_gpu_present_composed(scene, nullptr, 0);
     }
     assert(submitted == G2D_OK && state.frames == 1 && state.composed_surface == scene);
     const uint64_t present_completed = gpu_now_ns();
@@ -432,6 +512,153 @@ void healthy_restart(Device &device, Backend &backend, const G2DSurfaceDesc &dis
     std::fprintf(stderr, "Intel runtime healthy-restart: backend=%s format=%u flag_revoked=1 "
                          "healthy_frame_preserved=1 stop_idempotent=1 downloads=0\n", name, display.format);
 }
+#if XJ380_RUNTIME_SKYLAKE
+#include "intel_gen95_restart_prepare.inc"
+
+void gen95_runtime_restart(bool gop)
+{
+    Device device;
+    device.registers[0x229c] = 0;
+    constexpr Gen95Board board{0x5917, 7, 0x02800000, {0xff000000, 0, 0},
+                                168, 0x80000088, 0x02000105, 0x4010, 0x40};
+    const auto pci = device.set_gen95(board);
+    auto io = device.io();
+    const G2DSurfaceDesc display{83, 37, 384, gop ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    const auto aperture = device.firmware_display(display.width, display.height, display.stride_bytes, display.format);
+    if (gop) device.registers[0x70280] = 1U << 31; // Another active plane retains GOP output.
+
+    gpu::SkylakeBackend backend;
+    bool scanout = false;
+    assert(prepare_intel_gen95_restart(backend, pci, display, aperture, scanout, &io) == G2D_OK && scanout == !gop);
+    assert(backend.install() == G2D_OK);
+    const G2DSurfaceView gop_view{display, device.firmware.data(), device.firmware.size(), G2D_ACCESS_WRITE};
+    assert((scanout ? backend.install_display() : backend.install_firmware_display(gop_view, aperture)) == G2D_OK);
+    assert(backend.firmware_device_copy() == gop);
+
+    DisplayRuntime<gpu::SkylakeBackend, true> runtime;
+    auto &state = runtime.state;
+    using Output = decltype(runtime)::Output;
+    using RestartMode = decltype(runtime)::DisplayState::RestartMode;
+    state.skylake.owner = &backend;
+    state.renderer = &state.skylake;
+    state.pci = pci;
+    state.selected = state.registered = true;
+    state.output = Output::Accelerated;
+    state.restart_mode = RestartMode::IntelGen95;
+    std::vector<uint8_t> mirror(display.stride_bytes * display.height, 0x49);
+    const FrameBufferConfig firmware{device.firmware.data(), uint32_t(display.stride_bytes / 4), display.width,
+                                      display.height, gop ? kBGRR : kRGBR};
+    state.firmware = &firmware;
+    state.mirror = {mirror.data(), firmware.pixels_per_scan_line, display.width, display.height, firmware.pixel_format};
+    runtime.physical_aperture = aperture;
+    auto desc = display;
+    desc.stride_bytes = uint64_t(desc.width) * 4;
+    assert(g2d_surface_create(&desc, &state.surface) == G2D_OK);
+    const auto old_cursor_epoch = runtime.cursor_handoff.software_epoch();
+    runtime.cursor_handoff.allow(scanout);
+    runtime.cursor_handoff.separate(scanout);
+
+    runtime.begin_recovery();
+    assert(state.output == Output::FirmwareCpu && state.renderer_stopped && !state.registered &&
+           backend.firmware_output_restored() && !g2d_driver_capabilities() && device.memory.empty());
+    assert(runtime.cursor_handoff.software_epoch() != old_cursor_epoch && !runtime.cursor_handoff.software_retired());
+    state.cpu_rebuild_pending = true;
+    state.cpu_rebuild_generation = runtime.framebuffer_version;
+    const FbdevDamageRect full{0, 0, display.width, display.height};
+    const auto service = [&] {
+        Device::sleep(&device, 20000000);
+        g2d_service();
+        runtime.graphics_gpu_service(false);
+    };
+    runtime.publish(full, true, false);
+    service();
+    assert(!state.cpu_visible && !runtime.restart_workers && !state.retry_after);
+    runtime.publish(full, true, true);
+    service();
+    assert(state.cpu_visible && !state.cpu_rebuild_pending && !runtime.restart_workers);
+    const auto software = device.visible_scanout();
+
+    constexpr uint64_t now = 100000000;
+    constexpr uint64_t delay = 2000000000ULL;
+    runtime.cursor_handoff.acknowledge_software(old_cursor_epoch);
+    runtime.service_intel_gen95_restart(now);
+    assert(!state.retry_after);
+    runtime.cursor_handoff.separate(false);
+    runtime.cursor_handoff.acknowledge_software(runtime.cursor_handoff.software_epoch());
+    runtime.service_intel_gen95_restart(now);
+    runtime.service_intel_gen95_restart(now + delay - 1);
+    assert(state.retry_after == now + delay && !runtime.restart_workers);
+    runtime.service_intel_gen95_restart(now + delay);
+    runtime.service_intel_gen95_restart(now + delay + 1);
+    assert(runtime.restart_workers == 1 && state.gen95_restart_pending && !state.renderer_stopped &&
+           !state.registered && state.output == Output::FirmwareCpu);
+
+    // The host scheduler adapter runs the exact private restart preparation.
+    const auto result = prepare_intel_gen95_restart(backend, pci, display, aperture, state.gen95_restart_scanout, &io);
+    assert(result == G2D_OK && state.gen95_restart_scanout == !gop && device.visible_scanout() == software);
+    __atomic_store_n(&state.gen95_restart_status, int32_t(result), __ATOMIC_RELEASE);
+
+    state.skylake.block_registration = true;
+    runtime.service_intel_gen95_restart(now + delay + 2);
+    assert(!state.registered && !state.skylake.displays && !runtime.live_paint_enabled);
+    state.skylake.block_registration = false;
+    state.skylake.block_display = true;
+    runtime.service_intel_gen95_restart(now + delay + 3);
+    assert(state.registered && state.gen95_restart_pending && state.output == Output::FirmwareCpu &&
+           state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
+    state.skylake.block_display = false;
+    runtime.service_intel_gen95_restart(now + delay + 4);
+    assert(!state.gen95_restart_pending && state.registered && state.output == Output::Accelerated &&
+           state.skylake.registrations == 2 && state.skylake.displays == 2 && runtime.rebuild_requests == 1 &&
+           runtime.restart_workers == 1 && runtime.live_paint_enabled && runtime.cursor_handoff.allowed() == !gop &&
+           device.visible_scanout() == software);
+    assert(backend.firmware_device_copy() == gop && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
+
+    const G2DRect area{0, 0, desc.width, desc.height}, tile{0, 0, 9, 5};
+    const G2DSurfaceDesc tiles{tile.width, tile.height, uint64_t(tile.width) * 4, desc.format, G2D_ALPHA_STRAIGHT};
+    const G2DColor base{29, 141, 20, 255}, bitmap_color{201, 12, 160, 129};
+    G2DSurface *scene{}, *bitmap{};
+    assert(g2d_surface_create_device_target(&desc, &scene) == G2D_OK && g2d_surface_create(&tiles, &bitmap) == G2D_OK);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(bitmap, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    assert(g2d_fill_rect(&map.view, &tile, bitmap_color) == G2D_OK);
+    assert(g2d_cpu_end(&map, &tile) == G2D_OK);
+    const G2DCommand commands[] = {
+        {sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, area, 0, 0, base, 0},
+        {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, scene, bitmap, tile, 7, 11, {}, 0},
+        {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, scene, bitmap, tile, 29, 21, {}, 0},
+    };
+    G2DFence *fence{};
+    assert(g2d_submit_device_frame(commands, 3, nullptr, 0, &fence) == G2D_OK);
+    assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS * 2) == G2D_OK);
+    G2DFenceInfo evidence{};
+    assert(g2d_fence_info(fence, &evidence) == G2D_OK && evidence.device_commands == 3 && !evidence.cpu_commands);
+    assert(g2d_cpu_begin(scene, G2D_ACCESS_READ, &map) == G2D_BUSY);
+    assert(runtime.graphics_gpu_present_composed(scene, nullptr, 0) == G2D_OK);
+
+    auto expected = software;
+    G2DSurfaceView reference{display, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    std::vector<uint8_t> bitmap_pixels(tiles.stride_bytes * tiles.height);
+    G2DSurfaceView source{tiles, bitmap_pixels.data(), bitmap_pixels.size(), G2D_ACCESS_READ_WRITE};
+    assert(g2d_fill_rect(&source, &tile, bitmap_color) == G2D_OK);
+    assert(g2d_fill_rect(&reference, &area, base) == G2D_OK);
+    assert(g2d_blit(&reference, 7, 11, &source, &tile, G2D_COPY_RGBA, 0) == G2D_OK);
+    assert(g2d_composite(&reference, 29, 21, &source, &tile, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+    assert(device.visible_scanout() == expected);
+    G2DDeviceStats stats{};
+    assert(g2d_device_stats(&stats) == G2D_OK && !stats.downloads);
+    g2d_fence_release(fence);
+    g2d_surface_release(bitmap);
+    g2d_surface_release(scene);
+    runtime.graphics_gpu_invalidate_composed_scene();
+    runtime.begin_recovery();
+    assert(state.output == Output::FirmwareCpu && !state.registered && device.memory.empty() &&
+           device.table == device.original && backend.firmware_output_restored());
+    std::printf("PASS Gen9.5 runtime restart mode=%s fresh_cpu_frame=1 stale_cursor_ack_rejected=1 "
+                "worker_count=1 native_commands=3 downloads=0 pixel_mismatches=0\n", gop ? "gop-bcs" : "scanout");
+}
+#endif
+
 } // namespace
 
 int main()
@@ -457,5 +684,9 @@ int main()
         healthy_restart(device, backend, display, aperture, name);
         assert(g2d_trim_device_cache() == G2D_OK && device.memory.empty() && device.table == device.original);
     }
+#if XJ380_RUNTIME_SKYLAKE
+    gen95_runtime_restart(false);
+    gen95_runtime_restart(true);
+#endif
     std::puts("PASS Intel production display worker waits for a complete rebuilt scene after GPU presentation loss");
 }

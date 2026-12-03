@@ -53,20 +53,29 @@ struct Canvas
 };
 
 static unsigned recorded_overlays;
+static unsigned recorded_layers;
 static bool reject_overlay;
 
-static bool composite_overlay(SHEET *sheet, int x, int y, int width, int height, SHEET_BUFFER *pixels)
+static bool composite_overlay(SHEET *sheet, int x, int y, int width, int height,
+                              SHEET_BUFFER *const *layers, unsigned count, void *)
 {
     ++recorded_overlays;
+    recorded_layers = count;
     assert(x >= 0 && width > 0 && x + width <= int(sheet->width));
     assert(y >= 0 && height > 0 && y + height <= int(sheet->height));
     if (reject_overlay) return false;
-    G2DSurfaceView source{}, destination{};
-    assert(g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+    G2DSurfaceView destination{};
     assert(g2d_view_init_packed(&destination, sheet->buffer, sheet->width, sheet->height,
                                G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK);
-    G2DRect area{0, 0, uint32_t(width), uint32_t(height)};
-    return g2d_composite(&destination, x, y, &source, &area, G2D_BLEND_SOURCE_OVER) == G2D_OK;
+    const G2DRect area{0, 0, uint32_t(width), uint32_t(height)};
+    assert(count && count <= ttf_text_composite_layers);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        G2DSurfaceView source{};
+        assert(g2d_view_init_packed(&source, layers[i], width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK);
+        assert(g2d_composite(&destination, x, y, &source, &area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+    }
+    return true;
 }
 
 static void verify_text_compositing()
@@ -81,6 +90,7 @@ static void verify_text_compositing()
         std::memcpy(direct.sheet.buffer, background.sheet.buffer, bytes);
         std::memcpy(deferred.sheet.buffer, background.sheet.buffer, bytes);
         recorded_overlays = 0;
+        recorded_layers = 0;
     };
     XTextRequest request{};
     request.style = {XTEXT_FONT_UI, 23, XTEXT_SIZE_EM_PIXELS, XTEXT_ANCHOR_BASELINE, XTEXT_REFERENCE_AUTO, 0};
@@ -118,6 +128,21 @@ static void verify_text_compositing()
     assert(ttf_text_draw(&direct.sheet, &request, "H\rH", nullptr));
     assert(ttf_text_draw(&deferred.sheet, &request, "H", nullptr, nullptr, composite_overlay));
     assert(std::memcmp(direct.sheet.buffer, deferred.sheet.buffer, bytes));
+
+    for (const char *run : {"H\rH", "H\rA\rH\rH"})
+    {
+        reset();
+        XTextMetrics expected{}, actual{};
+        assert(ttf_text_draw(&direct.sheet, &request, run, &expected));
+        assert(ttf_text_draw(&deferred.sheet, &request, run, &actual, nullptr, composite_overlay, nullptr, 4));
+        assert(recorded_overlays == 1 && recorded_layers == (std::strlen(run) == 3 ? 2U : 4U));
+        assert(!std::memcmp(&expected, &actual, sizeof(expected)));
+        assert(!std::memcmp(direct.sheet.buffer, deferred.sheet.buffer, bytes));
+    }
+    reset();
+    assert(!ttf_text_draw(&deferred.sheet, &request, "H\rH\rH\rH\rH", nullptr, nullptr,
+                          composite_overlay, nullptr, 4));
+    assert(!recorded_overlays && !std::memcmp(background.sheet.buffer, deferred.sheet.buffer, bytes));
 
     reset();
     reject_overlay = true;

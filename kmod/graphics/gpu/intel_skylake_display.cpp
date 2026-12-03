@@ -15,6 +15,7 @@ constexpr uint32_t kSurface = 0x7019c, kFlipTimeoutNs = 100000000, kFlipPollNs =
 constexpr uint32_t kPosition = 0x7018c, kSize = 0x70190;
 constexpr uint32_t kSource = 0x6001c, kPower = 0x45400;
 constexpr uint32_t kFbc = 0x43208, kPsr = 0x6f800, kPsrState = 0x6f840, kDcState = 0x45504;
+constexpr uint32_t kPsr2 = 0x6f900, kPsr2State = 0x6f940, kPsr2StateMask = 15U << 28;
 constexpr uint32_t kScanoutTailPages = 136, kScanoutAlignment = 256 * 1024;
 // PLANE_SURFLIVE[31:12] is the address; low bits are reserved (PRM Vol. 2c p. 606).
 // Read-only observations must not treat unspecified reserved values as address bits.
@@ -36,7 +37,8 @@ void SkylakeBootDisplay::remember(uint32_t offset, uint32_t value, uint32_t mask
 G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
                                         uint32_t table_bytes, uint32_t private_first, uint32_t private_pages,
                                         IntelGgtt &arena,
-                                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render)
+                                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render,
+                                        bool check_psr2)
 {
     if (configured()) return G2D_BUSY;
     const auto &bar = pci.bars[2];
@@ -84,6 +86,11 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
         reject_display(reason, offset, value, expected);
         return false;
     };
+    // Gen9.5 firmware may enter PSR2 even with the legacy PSR fields clear.
+    if (check_psr2 &&
+        (!match(kPsr2, kEnable, 0, "panel-self-refresh-2") ||
+         !match(kPsr2State, kPsr2StateMask, 0, "panel-self-refresh-2-state")))
+        return G2D_UNSUPPORTED;
     if (!match(kOffset, ~0U, 0, "primary-offset") || !match(kPosition, ~0U, 0, "primary-position") ||
         !match(kSize, ~0U, size, "primary-size") ||
         !match(kLive, kLiveAddressMask, uint32_t(address), "primary-live-address") ||
@@ -138,6 +145,11 @@ G2DStatus SkylakeBootDisplay::configure(const GpuPciDevice &pci, const IntelRegi
     remember(kFbc, 0, kEnable);
     remember(kPsr, 0, 3U << 30);
     remember(kPsrState, 0, 7U << 29);
+    if (check_psr2)
+    {
+        remember(kPsr2, 0, kEnable);
+        remember(kPsr2State, 0, kPsr2StateMask);
+    }
     remember(0x68180, 0, kEnable);
     remember(0x68280, 0, kEnable);
     // Ignore reserved readback bits. Only the documented non-mode features

@@ -138,6 +138,10 @@ void      lift_sheet(SHEET_INFO *sht, SHEET *csheet);
 void      delete_sheet(SHEET_INFO *sht, SHEET *csheet);
 void      refresh_sheet(SHEET_INFO *sht);
 void      refresh_part_sheet(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2);
+struct G2DRect;
+// Queue related half-open regions together. Rectangles are relative to the supplied origin.
+void      refresh_sheet_regions(SHEET_INFO *sht, const G2DRect *regions, uint32_t count, int origin_x, int origin_y,
+                               uint64_t perf_session = 0, uint64_t paint_token = 0);
 void      flush_sheet_damage_queue(SHEET_INFO *sht);
 void      flush_sheet_damage_queue_now(SHEET_INFO *sht);
 // The graphics worker yielded CPU recording, rather than waiting on a fence.

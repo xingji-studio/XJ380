@@ -17,6 +17,7 @@
 #include <graphics/text_layout.h>
 #include <syscall/pxapi.h>
 #include <graphics/clipboard.h>
+#include <graphics/retained_image.h>
 #include <graphics/window/paint.h>
 #include <graphics/window_gpu.h>
 #include <graphics/task_dock.h>
@@ -299,7 +300,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     sheet->bx = bx;
     sheet->by = by;
     const uint64_t old_generation = sheet->buffer_generation++;
-    window_gpu_resize_locked(sheet, old_generation, width, height, 12, 27);
+    GfxRetainedImage *retired_image = window_gpu_resize_locked(sheet, old_generation, width, height, 12, 27);
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;
     windowls->width = width;
@@ -308,6 +309,8 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
 
     unlock_sheet_manager();
 
+    window_paint_drop_live_spare(sheet);
+    gfx_retained_image_release(retired_image);
     redraw_window_frame(xwmi, sht, windowls);
     if (is_valid_gui_ptr(old_buffer)) free(old_buffer);
     refresh_part_sheet(sht, old_bx, old_by, old_bx + (int)old_sheet_width, old_by + (int)old_sheet_height);
@@ -1657,3 +1660,13 @@ bool window_lifetime_try_lock()
 
 void window_lifetime_lock() { begin_window_creation(); }
 void window_lifetime_unlock() { clear_window_creation_state(NULL); }
+
+bool window_lifetime_pause()
+{
+    tcb_t current = get_current_task();
+    spin_lock(&window_create_state_lock);
+    const bool owned = current && window_create_lock && window_create_owner == current && window_create_depth == 1;
+    if (owned) release_window_creation_state_locked();
+    spin_unlock(&window_create_state_lock);
+    return owned;
+}

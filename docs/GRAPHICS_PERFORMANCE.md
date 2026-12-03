@@ -18,16 +18,38 @@
 | O | 正常创建、绘制、关闭五次 640×400 窗口 |
 | M | 正常窗口沿两点之间移动四次，使用既有窗口位置动画接口 |
 | D | 记录 15 秒手动操作；请拖动测试窗口并移动鼠标 |
+| G | 同一窗口先绘制完整画面，再提交两处局部更新，移动窗口后逐像素校验 |
 
 固定移动检查合成/显示路径，手动拖动另外覆盖真实鼠标输入。两者不是同一个性能指标。
 测试过程中不输出逐帧日志；结束后统一写入调试框及 `/tmp/gfxperf-full.txt`、
-`gfxperf-open.txt`、`gfxperf-move.txt` 或 `gfxperf-drag.txt`。同一用例再次运行会覆盖其日志。
+`gfxperf-open.txt`、`gfxperf-move.txt`、`gfxperf-drag.txt` 或 `gfxperf-gpu.txt`。同一用例再次运行会覆盖其日志。
 `/tmp` 是运行时目录，重启前保留需要的结果。窗口标题为“图形性能测试 GFXPERF”。
 
 CPU 对照使用同一套二进制，在 `/config/graphics/backend.conf` 写入 `cpu` 后重启；
 `auto` 尝试原生显卡。修改该配置不能热切换驱动。比较时保持分辨率、显示器、供电和用例相同。
-结果 PCI ID 仅标识设备；实际设备命令数、初始化及自测日志用于确认执行路径。
+NVIDIA 注册成功后，`pci` 标识实际的 NVIDIA 绘制设备，包括由核显输出的混合模式。
+跨 NVIDIA 注册或能力变化的采样会标记为 `INCOMPLETE`，结果保留采样开始时的 PCI 标识和能力值。
+实际设备命令数、初始化及自测日志用于确认执行路径。
 Intel 实机仍需记录 BCS/RCS 自测、首个 native frame 和 composition 日志。
+
+### NVIDIA USB 测试
+
+从测试 U 盘启动，登录后在文件管理器打开 `/apps/gfxperf/gfxperf.elf`。全屏测试结束后按 G。
+G 用例使用正常的矩形、位图和半透明 PNG 绘制接口，随后提交两轮有边界的更新，合成并移动窗口。
+采样结束后读取窗口像素，核对混色、位图、局部更新边界及未修改的旧像素。成功行含
+`frames=3 moved=1 client_pixels=99840 mismatches=0`。`--gpu` 参数可直接启动 G 用例。
+
+在 Windows 取回 `XJ380USB` 卷 `var/log/xj380` 下的 `serial-current.log` 和
+`graphics-current.log`。用 `GFXPERF case=gpu` 的设备命令数和 `present-fence` 样本核对本轮
+桌面执行，再对照 `gpu paint: resident` 的 `seed`、`patch` 和三种操作计数，以及 NVIDIA 的
+`gr-readback`、`display-register` 和 `first-present`。窗口内容逐像素校验也可用于 CPU 对照。
+
+取两份日志中 `boot_id` 和 `module_build_id` 一致的记录，再按 `session` 对应
+`GFXPERF PAINT` 与 `GFXPERF case=gpu`。`PAINT` 只统计发起采样的进程成功发布的帧。
+`native_batches` 记录所有命令均经设备执行且已完成的窗口批次。`seeded` 说明继承了上一帧的
+显存图层，`partial` 记录其中的局部发布。`fills/blits/composites` 分别统计矩形填充、位图复制
+和混色，`device` 还包括图层继承所需的设备命令。CPU 发布由 `cpu_published` 统计。
+`GFXPERF case=gpu` 中的设备命令和 `present-fence` 继续用于核对桌面合成和显示。
 
 ## 统计含义
 

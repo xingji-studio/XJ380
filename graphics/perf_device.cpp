@@ -1,8 +1,10 @@
 #include <device.h>
 #include <errno.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/diagnostic_log.h>
 #include <graphics/gpu_platform.h>
 #include <graphics/perf.h>
+#include <task/pcb.h>
 
 namespace {
 size_t read_stats(int, uint8_t *buffer, size_t bytes, size_t)
@@ -25,13 +27,24 @@ size_t control(int, uint8_t *buffer, size_t bytes, size_t)
     memcpy(command, buffer, bytes);
     if (bytes == 6 && !memcmp(command, "start\n", 6))
     {
-        GraphicsPerfSnapshot snapshot{};
-        graphics_perf_snapshot(&snapshot);
-        graphics_perf_output(snapshot.width, snapshot.height, snapshot.vendor, snapshot.device,
-                             g2d_driver_capabilities());
-        return graphics_perf_start() ? bytes : size_t(-EBUSY);
+        const auto *task = get_current_task();
+        const uint64_t pid = task && task->parent_group ? uint64_t(task->parent_group->pid) : 0;
+        return graphics_perf_start(g2d_driver_capabilities(), pid) ? bytes : size_t(-EBUSY);
     }
-    if (bytes == 5 && !memcmp(command, "stop\n", 5)) return graphics_perf_stop() ? bytes : size_t(-EINVAL);
+    if (bytes == 5 && !memcmp(command, "stop\n", 5))
+    {
+        GraphicsPerfPaintSnapshot paint{};
+        if (!graphics_perf_stop(g2d_driver_capabilities(), &paint)) return size_t(-EINVAL);
+        graphics_diagnostics_printf(
+            "GFXPERF PAINT session=%llu pid=%llu native_batches=%llu seeded=%llu partial=%llu cpu_published=%llu "
+            "fills=%llu blits=%llu composites=%llu device=%llu composed_presents=%llu\n",
+            (unsigned long long)paint.session, (unsigned long long)paint.owner_pid,
+            (unsigned long long)paint.native_batches, (unsigned long long)paint.seeded_batches,
+            (unsigned long long)paint.partial_batches, (unsigned long long)paint.cpu_publications,
+            (unsigned long long)paint.fills, (unsigned long long)paint.blits, (unsigned long long)paint.composites,
+            (unsigned long long)paint.device_commands, (unsigned long long)paint.composed_presents);
+        return bytes;
+    }
     return size_t(-EINVAL);
 }
 } // namespace

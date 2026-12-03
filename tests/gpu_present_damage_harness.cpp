@@ -16,6 +16,12 @@
 #include "internal.h"
 #include "../kmod/graphics/gpu/cursor_handoff.h"
 #include "../kmod/graphics/gpu/display_patch.h"
+#include "../kmod/graphics/gpu/intel_gen95.h"
+#include "../kmod/graphics/gpu/nvidia/boot.h"
+
+namespace gpu::amd {
+inline constexpr uint16_t kVendor = 0x1002;
+}
 
 enum class Output
 {
@@ -60,10 +66,7 @@ struct TestDisplayState
 {
     const FrameBufferConfig *firmware{};
     FrameBufferConfig        mirror{};
-    struct
-    {
-        uint16_t vendor{}, device{};
-    } pci;
+    GpuPciDevice            pci{};
     CpuOutput               virtio_cpu, vmware_cpu;
     struct {
         bool take_trace(gpu::IntelBatchTime &) { return false; }
@@ -73,11 +76,13 @@ struct TestDisplayState
     G2DSurface             *surface{};
     G2DFence               *pending{};
     G2DSurface             *composed_surface{}, *overlay_surface{}, *overlay_output{};
-    G2DFence               *overlay_pending{};
-    G2DRect                 composed_damage{};
+    G2DSurface             *composed_patch_surfaces[G2D_DISPLAY_MAX_REGIONS]{};
+    G2DFence               *overlay_pending{}, *pending_optional_overlay{};
+    G2DDamage               composed_damage{};
     uint64_t                composed_damage_generation{}, overlay_framebuffer_generation{}, overlay_present_generation{};
-    bool                    composed_damage_pending{}, composed_resync_requested{}, overlay_output_pending{};
-    bool                    composed_present_waiting{};
+    bool                    composed_resync_requested{}, overlay_output_pending{};
+    bool                    composed_present_waiting{}, overlay_merge_optional{};
+    bool                    composed_update_active{}, composed_full_active{};
     bool                    overlay_output_valid{};
     struct { G2DFence *merge{}; } direct_overlay;
     bool                    cpu_rebuild_pending{};
@@ -93,6 +98,7 @@ struct TestDisplayState
     uint64_t                framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{};
     uint32_t                restart_attempts{};
     bool selected{true}, announced{}, restored_frame_pending{}, cpu_visible{}, accelerated_copy_valid{};
+    bool nvidia_display_pending{}, vega_display_pending{};
 };
 
 static TestDisplayState     state;
@@ -107,6 +113,8 @@ static uint8_t overlay_pixels[overlay_stride * 50];
 static bool overlay_visible;
 static FbdevDamageRect      accumulated_damage;
 static bool                 damage_pending, worker = true;
+static bool                 nvidia_paint_enabled;
+static bool                 live_paint_enabled;
 static unsigned             takes, submissions, recoveries;
 static G2DStatus            next_submit = G2D_OK;
 static uint64_t             capabilities = G2D_CAP_BLIT;
@@ -124,6 +132,7 @@ extern "C" bool serial_overlay_present_frame(SerialOverlayFrame *frame)
     return true;
 }
 bool fbdev_take_present_update(FbdevPresentUpdate *) { assert(false); return false; }
+bool fbdev_take_present_regions(FbdevPresentRegions *) { assert(false); return false; }
 G2DStatus g2d_submit_device_frame(const G2DCommand *, uint32_t, G2DFence *const *, uint32_t, G2DFence **)
 {
     assert(false); // GPU-only overlays are exercised by the production-queue fixture.
@@ -232,6 +241,20 @@ static void begin_recovery()
     state.output = Output::Recovering;
 }
 [[maybe_unused]] static void restart_acceleration(uint64_t)
+{
+    assert(false);
+}
+static void service_nvidia_display()
+{
+    assert(false);
+}
+static void service_nvidia_restart(uint64_t)
+{
+    assert(false);
+}
+static void service_intel_gen95_restart(uint64_t) {}
+static void service_vega_restart(uint64_t) { assert(false); }
+static void service_vega_display()
 {
     assert(false);
 }
@@ -384,9 +407,10 @@ struct Fixture
     }
 };
 
-static void test_pixels_and_counters(uint32_t format, uint16_t vendor = 0x15ad)
+static void test_pixels_and_counters(uint32_t format, uint16_t vendor = 0x15ad, uint64_t caps = G2D_CAP_BLIT)
 {
     Fixture fixture(format, vendor);
+    capabilities = caps;
     fixture.first();
     const FbdevDamageRect first{7, 8, 31, 29}, second{66, 44, 81, 59};
     const uint64_t        initial_bytes = state.present_stats.copied_bytes;
@@ -395,10 +419,13 @@ static void test_pixels_and_counters(uint32_t format, uint16_t vendor = 0x15ad)
     fixture.publish(first);
     fixture.expect(first);
     step();
-    fixture.check_frame();
+    if (state.present_stats.partial_copies != 1)
+        std::fprintf(stderr, "GPU mirror vendor=%04x expected partial copy, observed %llu full copies\n",
+                     unsigned(vendor), static_cast<unsigned long long>(state.present_stats.full_copies));
     assert(state.present_stats.partial_copies == 1);
+    fixture.check_frame();
     assert(state.present_stats.copied_bytes - initial_bytes == uint64_t(31 - 7) * (29 - 8) * 4);
-    std::printf("GPU mirror bytes: format=%u full=%llu partial=%llu\n", format,
+    std::printf("GPU mirror bytes: vendor=%04x format=%u full=%llu partial=%llu\n", unsigned(vendor), format,
                 static_cast<unsigned long long>(initial_bytes),
                 static_cast<unsigned long long>(state.present_stats.copied_bytes - initial_bytes));
     fixture.finish();
@@ -452,9 +479,10 @@ static void test_pending_and_map_busy()
     assert(state.present_stats.partial_copies == 2);
 }
 
-static void test_failures_force_complete_retry()
+static void test_failures_force_complete_retry(uint16_t vendor = 0x15ad, uint64_t caps = G2D_CAP_BLIT)
 {
-    Fixture fixture(G2D_BGRA8888);
+    Fixture fixture(G2D_BGRA8888, vendor);
+    capabilities = caps;
     fixture.first();
     const FbdevDamageRect first{8, 9, 20, 21}, second{70, 50, 82, 62};
     fixture.paint(first, 91);
@@ -555,7 +583,7 @@ static void test_overlay_missing_invalid_and_other_backends()
         fixture.check_frame();
         assert(framebuffer_version == generation && state.present_stats.full_copies == 4);
     }
-    for (uint16_t vendor : {uint16_t(0x1af4)})
+    for (uint16_t vendor : {uint16_t(0x1af4), gpu::nvidia::kVendor})
     {
         Fixture fixture(G2D_RGBA8888, vendor);
         fixture.first();
@@ -647,6 +675,44 @@ static void test_small_compose_policy()
         state.pci.vendor = vendor;
         assert(!graphics_gpu_prefer_cpu_compose(1024));
     }
+}
+
+static void test_peek_mask_policy()
+{
+    Fixture fixture(G2D_RGBA8888);
+    capabilities = G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK;
+    state.pci.class_code = 0x030000;
+    assert(!graphics_gpu_peek_mask_enabled()); // VMware
+    state.pci.vendor = 0x1af4;
+    assert(!graphics_gpu_peek_mask_enabled()); // VirGL
+    state.pci.vendor = 0x8086;
+    for (auto legacy : {0x0416, 0x1916})
+    {
+        state.pci.device = legacy;
+        assert(!graphics_gpu_peek_mask_enabled());
+    }
+    for (auto gen95 : {0x5917, 0x3ea5, 0x9bc8})
+    {
+        state.pci.device = gen95;
+        assert(graphics_gpu_peek_mask_enabled());
+    }
+    state.pci.vendor = gpu::amd::kVendor;
+    state.pci.device = 0x687f;
+    assert(graphics_gpu_peek_mask_enabled());
+    state.pci.vendor = gpu::nvidia::kVendor;
+    state.pci.device = 0x2d05;
+    assert(!graphics_gpu_peek_mask_enabled());
+    nvidia_paint_enabled = true;
+    assert(graphics_gpu_peek_mask_enabled());
+    worker = false;
+    assert(!graphics_gpu_peek_mask_enabled());
+    worker = true;
+    state.output = Output::FirmwareRender;
+    assert(!graphics_gpu_peek_mask_enabled());
+    state.output = Output::Accelerated;
+    capabilities = G2D_CAP_BLIT | G2D_CAP_COMPOSITE;
+    assert(!graphics_gpu_peek_mask_enabled());
+    nvidia_paint_enabled = false;
 }
 
 static void test_firmware_pixels_and_health()
@@ -786,13 +852,18 @@ int main()
     test_pixels_and_counters(G2D_BGRA8888);
     test_pixels_and_counters(G2D_RGBA8888, 0x8086);
     test_pixels_and_counters(G2D_BGRA8888, 0x8086);
+    constexpr uint64_t nvidia_caps = G2D_CAP_BLIT | G2D_CAP_PRESENT_REGIONS;
+    test_pixels_and_counters(G2D_RGBA8888, gpu::nvidia::kVendor, nvidia_caps);
+    test_pixels_and_counters(G2D_BGRA8888, gpu::nvidia::kVendor, nvidia_caps);
     test_pending_and_map_busy();
     test_failures_force_complete_retry();
+    test_failures_force_complete_retry(gpu::nvidia::kVendor, nvidia_caps);
     test_rejected_submission_is_a_failure();
     test_overlay_missing_invalid_and_other_backends();
     test_publication_during_snapshot();
     test_cursor_waits_for_visible_scene();
     test_small_compose_policy();
+    test_peek_mask_policy();
     test_firmware_pixels_and_health();
     std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "
               "recovery and concurrent publication PASS");

@@ -15,7 +15,8 @@
 #undef main
 #pragma GCC diagnostic pop
 
-#include "intel_paint_batch_cases.h"
+#include "gpu_paint_batch_cases.h"
+#include "gpu_live_paint_cases.h"
 
 namespace {
 bool paint_application;
@@ -60,11 +61,14 @@ int main()
         assert(backend.initialize(device.descriptor(), &io) == G2D_OK && backend.install() == G2D_OK);
         assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
         paint_application = true;
-        intel_paint_batch_frames(device, display, name, [] { g2d_platform_sleep(1000000); });
+        verify_gpu_paint_batch_frames(device, display, name, [] { g2d_platform_sleep(1000000); });
         paint_application = false;
         const auto visible = device.visible_scanout();
         assert(g2d_unregister_driver(&backend) == G2D_OK && device.firmware == visible);
         assert(device.memory.empty() && device.table == device.original && backend.firmware_output_preserved());
     }
+#if XJ380_PAINT_SKYLAKE
+    gen95_backend(verify_gpu_live_draws);
+#endif
     std::puts("PASS Intel Paint, retained composition, explicit CPU boundary and native scanout");
 }

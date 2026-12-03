@@ -1,5 +1,7 @@
 #pragma once
 
+#include "intel_gen95.h"
+
 #include "intel_device.h"
 #include "intel_skylake_display.h"
 #include "intel_skylake_render.h"
@@ -12,8 +14,10 @@ namespace gpu {
 // acknowledged Render-only reset. The firmware display remains preserved.
 class SkylakeGpu {
   public:
-    G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr);
+    G2DStatus   start(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
     static bool supports(const GpuPciDevice &pci);
+    bool gen95() const { return gen95_; }
+    uint32_t render_threads() const { return gen95_ ? gen95_render_.threads : 168; }
     static bool supports_surface(const G2DSurfaceDesc &desc);
     G2DStatus   create(const G2DSurfaceDesc &desc, IntelSurface **surface);
     G2DStatus   release(IntelSurface *surface);
@@ -23,6 +27,12 @@ class SkylakeGpu {
                             uint32_t count);
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
+    G2DStatus   configure_firmware_copy(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
+    bool        firmware_copy_configured() const { return firmware_copy_entries_ != nullptr; }
+    // Discard an unpublished binding or one whose BCS writes have retired.
+    void        clear_firmware_copy();
+    G2DStatus   present_firmware_copy(IntelSurface *surface, const void *framebuffer,
+                                      const G2DRect *regions, uint32_t count);
     G2DStatus   present(IntelSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
     bool cursor_available() const { return display_.cursor_available(); }
     G2DStatus update_cursor(const uint32_t *rgba, uint32_t width, uint32_t height, int32_t x, int32_t y, bool visible)
@@ -70,17 +80,22 @@ class SkylakeGpu {
     IntelRegisterIo     io_{};
     volatile uint32_t  *mmio_{};
     IntelGgtt           arena_;
+    IntelGen95Render    gen95_render_{};
+    bool                gen95_{};
     SkylakeBltRing      ring_;
     SkylakeRenderQueue  render_;
     SkylakeBootDisplay  display_;
     volatile uint64_t  *firmware_table_{};
     uint32_t            firmware_table_bytes_{};
+    IntelLinearSurface  firmware_copy_{};
+    uint64_t           *firmware_copy_entries_{};
     IntelGttAllocation *commands_{}, *status_{};
     IntelGttAllocation *render_commands_{}, *render_context_{}, *render_status_{}, *compute_{};
     IntelSurface       *surfaces_{};
     G2DDriverFence      pending_{};
     uint16_t            pci_command_{};
     uint64_t            present_sequence_{};
+    bool                output_verified_{};
     // Each private scanout can be two versions old. Retire only the damage
     // copied into a slot after that slot has successfully become visible.
     G2DScanoutDamage    scanout_damage_[2]{};
@@ -94,6 +109,11 @@ class SkylakeGpu {
     bool                awake() const;
     G2DStatus           idle();
     G2DStatus           lose(G2DStatus status);
+    bool                firmware_aperture_current() const;
+    bool                firmware_copy_linear() const;
+    bool                firmware_pages_match(uint64_t first_byte, uint64_t last_byte) const;
+    uint32_t            verify_scanout_copy(const IntelSurface &surface, const void *output, uint32_t pitch,
+                                            bool output_cached, const G2DRect *regions, uint32_t count) const;
     static G2DStatus    invalidate(void *context);
 };
 } // namespace gpu

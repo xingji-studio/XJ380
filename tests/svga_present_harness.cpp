@@ -16,7 +16,7 @@ std::vector<SvgaGuestSurface *> objects;
 std::vector<uint32_t> visible;
 uint32_t target, source, constants, left, top, right, bottom;
 unsigned protocol_calls, constant_uploads, draws, fail_call;
-G2DRect last_damage;
+std::vector<G2DRect> last_damage;
 
 SvgaGuestSurface *object(uint32_t id)
 {
@@ -113,14 +113,23 @@ G2DStatus VmwareSvga::execute_context(const uint32_t *words, uint32_t count, uin
     return G2D_OK;
 }
 
-G2DStatus SvgaGuest::present(SvgaGuestSurface &surface, const G2DRect *damage)
+G2DStatus SvgaGuest::present(SvgaGuestSurface &surface, const G2DRect *regions, uint32_t count)
 {
     assert(target == uint32_t(-1) && source == uint32_t(-1) && constants == uint32_t(-1));
     const auto status = next_call();
     if (status != G2D_OK) return status;
-    assert(damage);
-    last_damage = *damage;
-    visible.assign(pixels(&surface), pixels(&surface) + surface.desc.width * surface.desc.height);
+    assert(regions && count && count <= G2D_DISPLAY_MAX_REGIONS);
+    last_damage.assign(regions, regions + count);
+    visible.resize(surface.desc.width * surface.desc.height);
+    for (const auto &region : last_damage)
+    {
+        assert(g2d_damage_valid(region, surface.desc));
+        for (uint32_t y = region.y; y < uint32_t(region.y) + region.height; ++y)
+        {
+            const auto offset = y * surface.desc.width + region.x;
+            std::copy_n(pixels(&surface) + offset, region.width, visible.begin() + offset);
+        }
+    }
     return G2D_OK;
 }
 } // namespace gpu
@@ -142,40 +151,59 @@ int main()
     assert(backend.guest_.create(desc, &input) == G2D_OK);
     std::vector<uint32_t> expected(desc.width * desc.height, 0xff182838);
     std::copy(expected.begin(), expected.end(), pixels(input));
+    const auto check_damage = [&](const G2DRect &rect) {
+        assert(last_damage.size() == 1);
+        const auto &published = last_damage.front();
+        assert(published.x == rect.x && published.y == rect.y &&
+               published.width == rect.width && published.height == rect.height);
+    };
+    const auto change = [&](const G2DRect &rect, uint32_t value) {
+        for (uint32_t y = rect.y; y < uint32_t(rect.y) + rect.height; ++y)
+            for (uint32_t x = rect.x; x < uint32_t(rect.x) + rect.width; ++x)
+                expected[y * desc.width + x] = pixels(input)[y * desc.width + x] = value;
+    };
     auto check = [&]() {
         assert(visible == expected);
-        for (auto *scanout : backend.scanout_)
-            assert(std::equal(expected.begin(), expected.end(), pixels(scanout)));
+        const auto *front = pixels(backend.scanout_[backend.scanout_slot_ ^ 1U]);
+        assert(std::equal(expected.begin(), expected.end(), front));
     };
+    const G2DRect full{0, 0, desc.width, desc.height};
     const G2DRect first{2, 3, 4, 5};
     assert(backend.present_damage(&backend, input, &desc, &first) == G2D_OK);
-    assert(last_damage.width == desc.width && last_damage.height == desc.height);
-    assert(protocol_calls == 3 && constant_uploads == 1 && draws == 2);
+    check_damage(full);
+    assert(protocol_calls == 3 && constant_uploads == 1 && draws == 1);
     check();
     for (unsigned frame = 0; frame < 6; ++frame)
     {
         const G2DRect damage{int32_t(2 + frame * 3), int32_t(3 + frame), 2, 2};
-        for (uint32_t y = damage.y; y < uint32_t(damage.y) + damage.height; ++y)
-            for (uint32_t x = damage.x; x < uint32_t(damage.x) + damage.width; ++x)
-                expected[y * desc.width + x] = pixels(input)[y * desc.width + x] = 0xff010203U + frame;
+        change(damage, 0xff010203U + frame);
         const auto before = protocol_calls;
+        const auto before_draws = draws;
         assert(backend.present_damage(&backend, input, &desc, &damage) == G2D_OK);
-        assert(protocol_calls - before == 3 && last_damage.x == damage.x && last_damage.y == damage.y &&
-               last_damage.width == damage.width && last_damage.height == damage.height);
+        check_damage(damage);
+        assert(protocol_calls - before == 3 && draws - before_draws == (frame == 0 ? 1U : 2U));
         check();
     }
+    const G2DRect regions[]{{1, 13, 2, 2}, {20, 2, 2, 2}};
+    for (const auto &rect : regions) change(rect, 0xff454647U);
+    const auto before = protocol_calls;
+    const auto before_draws = draws;
+    assert(backend.present_regions(&backend, input, &desc, regions, 2) == G2D_OK);
+    assert(last_damage.size() == 2 && protocol_calls - before == 3 && draws - before_draws == 3);
+    check();
     for (unsigned failing_stage : {1U, 2U, 3U})
     {
         fail_call = protocol_calls + failing_stage;
         const auto slot = backend.scanout_slot_;
         assert(backend.present_damage(&backend, input, &desc, &first) == G2D_NO_MEMORY);
-        assert(!backend.scanout_valid_[0] && !backend.scanout_valid_[1] && backend.scanout_slot_ == slot);
+        assert(backend.scanout_damage_.count == 0 && backend.scanout_slot_ == slot);
+        assert(visible == expected);
         fail_call = 0;
         // The caller has consumed damage before an admission failure. A later
         // retry must include this unrelated changed pixel through full refresh.
-        expected.back() = pixels(input)[expected.size() - 1] = 0xffabcdef;
+        expected.back() = pixels(input)[expected.size() - 1] = 0xffabcdefU + failing_stage;
         assert(backend.present_damage(&backend, input, &desc, &first) == G2D_OK);
-        assert(last_damage.width == desc.width && last_damage.height == desc.height);
+        check_damage(full);
         check();
     }
     for (auto *entry : objects)

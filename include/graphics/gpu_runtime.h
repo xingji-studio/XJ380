@@ -31,6 +31,12 @@ bool graphics_gpu_is_input_worker();
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);
 // Native Gen9 preserves BCS groups around exact alpha work in the compositor.
 bool graphics_gpu_prefer_copy_groups();
+// The new native backends can resolve the Peek coverage mask on the device.
+bool graphics_gpu_peek_mask_enabled();
+// NVIDIA Open enables cropped first Paint and deferred multi-batch Paint after display registration.
+bool graphics_gpu_nvidia_paint_enabled();
+// The new hardware backends enable device-owned live windows after display registration.
+bool graphics_gpu_live_paint_enabled();
 void graphics_gpu_initialize(const FrameBufferConfig &framebuffer);
 void graphics_gpu_service(bool full_desktop_scene_pending = false);
 // Input-owner-only pointer update, independent of scene CPU/GPU continuations.
@@ -43,14 +49,21 @@ void graphics_gpu_frame_started(uint64_t now);
 void graphics_gpu_frame_ready(const gpu::FrameTime &frame);
 bool graphics_gpu_present_stats(GraphicsGpuPresentStats *stats);
 bool     graphics_gpu_can_present_composed();
+// Reserve publication of a retained live-Paint scene with region-aware output.
+// End a successful reservation by presenting or invalidating the scene.
+bool graphics_gpu_begin_composed_update();
+// A full native repaint uses independent storage and can render behind an
+// accepted present. Defer new side presents until completion or cancellation.
+bool graphics_gpu_begin_full_composition();
+void graphics_gpu_end_full_composition();
 // Worker-only: distinguish a missing/lost scene from a retained scene whose
 // present fence still owns the pixels and must retire before local updates.
 GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state();
-// Worker-only native canvas byte order, or zero while direct output is unavailable.
+// Worker-only native canvas byte order. An accepted present can still be busy.
 uint32_t graphics_gpu_composed_format();
 // Keep the completed canvas across BUSY or PENDING. The latter owns a queued
 // overlay merge; neither status publishes new screen pixels to the caller.
-G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *damage = nullptr);
+G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *damage = nullptr, uint32_t count = 1);
 // Retain the current GPU-authoritative desktop scene for damage-scoped drawing.
 G2DSurface *graphics_gpu_retain_composed_scene();
 // Abandon a scene after a partial device frame fails; the next visible frame

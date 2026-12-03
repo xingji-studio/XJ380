@@ -27,16 +27,23 @@ class ComposedPresentTests(unittest.TestCase):
         source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
         signatures = [
             "void log_frame_complete(", "void report_frame_timing(",
-            "G2DSurfaceView mirror_view(", "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
+            "G2DSurfaceView mirror_view(", "G2DStatus activate_nvidia_display(", "void service_nvidia_display(",
+            "G2DStatus activate_vega_display(", "void service_vega_display(", "void service_vega_restart(",
+            "gpu::DisplayPatch display_overlay(", "G2DStatus present_firmware(",
             "G2DStatus present_accelerated(",
         ]
         for signature in ("G2DStatus ensure_composed_surface(", "G2DStatus copy_composed_patch(",
-                          "G2DStatus upload_display_patch(", "G2DStatus submit_resident_overlay(",
-                          "G2DStatus queue_composed_overlay_present(", "G2DStatus present_composed_overlay("):
+                          "G2DStatus upload_display_patch(", "void release_composed_patch_surfaces(",
+                          "G2DStatus prepare_composed_patches(",
+                          "G2DStatus submit_resident_overlay(", "G2DStatus queue_composed_overlay_present(",
+                          "bool take_composed_damage(", "bool stage_composed_damage(",
+                          "G2DStatus present_composed_overlay("):
             if signature in source:
                 signatures.append(signature)
         signatures += ["void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
                        "uint32_t graphics_gpu_composed_format(", "bool graphics_gpu_can_present_composed(",
+                       "bool graphics_gpu_live_paint_enabled(", "bool graphics_gpu_begin_composed_update(",
+                       "bool graphics_gpu_begin_full_composition(", "void graphics_gpu_end_full_composition(",
                        "GraphicsGpuComposedSceneState graphics_gpu_composed_scene_state(",
                        "void graphics_gpu_invalidate_composed_scene(",
                        "G2DStatus graphics_gpu_present_composed(", "bool graphics_gpu_restore_composed_scene(",
@@ -64,10 +71,13 @@ class ComposedPresentTests(unittest.TestCase):
                         "UBSAN_OPTIONS": "halt_on_error=1"})
 
     def test_overlay_preserves_completed_gpu_scene(self):
-        self.run_runtime(["overlay", "virgl-overlay", "vmware-overlay", "intel-overlay"])
+        self.run_runtime(["overlay", "virgl-overlay", "vmware-overlay", "intel-overlay", "nvidia-overlay", "vega-overlay"])
+
+    def test_asynchronous_panel_memory_pressure_keeps_scene_visible(self):
+        self.run_runtime(["direct-overlay-oom", "refresh-overlay-oom"])
 
     def test_direct_frame_cursor_and_timing_handoff(self):
-        self.run_runtime(["cursor", "timing"])
+        self.run_runtime(["cursor", "timing", "nvidia-handoff", "vega-handoff", "full-repaint"])
 
 
 if __name__ == "__main__":

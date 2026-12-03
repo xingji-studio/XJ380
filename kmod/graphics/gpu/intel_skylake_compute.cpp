@@ -1,4 +1,5 @@
 #include "intel_skylake_compute.h"
+#include "intel_gen95.h"
 #include "intel_pixel_programs.h"
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
@@ -84,9 +85,10 @@ void surface(uint32_t *state, const IntelLinearSurface &source)
 } // namespace
 
 G2DStatus intel_skylake_compute(const IntelComputeStorage &storage, const IntelPixelDispatch &dispatch,
-                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index)
+                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index,
+                                uint32_t max_threads)
 {
-    if (!count) return G2D_INVALID;
+    if (!count || !max_threads || max_threads > kGen95MaxThreads) return G2D_INVALID;
     const Kernel program = select(dispatch);
     if (!program.data) return G2D_UNSUPPORTED;
     const bool fill = dispatch.type == G2D_OP_FILL;
@@ -153,7 +155,7 @@ G2DStatus intel_skylake_compute(const IntelComputeStorage &storage, const IntelP
         stream[n++] = 0x70000007; // Gen9 VFE is nine DWords; HSW GPGPU/gateway bits are reserved.
         stream[n++] = 0;
         stream[n++] = 0;
-        stream[n++] = (167U << 16) | (1U << 8); // 24 EUs x 7 threads; one required URB entry.
+        stream[n++] = ((max_threads - 1) << 16) | (1U << 8); // One required URB entry.
         stream[n++] = 0;
         stream[n++] = 2; // Two CURBE GRFs for the 64-byte-aligned load; only R1 is delivered.
         stream[n++] = 0;

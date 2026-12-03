@@ -21,8 +21,10 @@ if __name__ == "__main__":
 
 try:
     from tools.build_guard import require_unlocked
+    from tools.prepare_nvidia_firmware import prepare as prepare_nvidia_firmware
 except ModuleNotFoundError:
     from build_guard import require_unlocked
+    from prepare_nvidia_firmware import prepare as prepare_nvidia_firmware
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -704,9 +706,19 @@ def portable_usb() -> None:
     # One disposable stage, removed after success or failure. The completed
     # regular image is the only large retained artifact.
     image = ROOT / env("USB_IMAGE", "XJ380-USB.img")
+    nvidia_firmware = env("USB_NVIDIA_FIRMWARE_DIR", "")
     with tempfile.TemporaryDirectory(prefix="xj380-usb-stage-", dir=env("USB_WORK_DIR", "/var/tmp")) as folder:
         root = Path(folder) / "root"
         stage_full_system(root, include_linux_compat=True, filesystem="fat32")
+        if nvidia_firmware:
+            try:
+                prepare_nvidia_firmware(Path(nvidia_firmware), family=env("USB_NVIDIA_FAMILY", "blackwell"),
+                                        system_root=root)
+            except (OSError, ValueError) as error:
+                raise SystemExit(f"NVIDIA USB firmware: {error}") from error
+            profile = root / "config/graphics/backend.conf"
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text("nvidia-open\n", encoding="ascii")
         run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
              "--size-mib", env("USB_SIZE_MIB", "auto"), "--esp-mib", env("USB_ESP_MIB", "64"),
              "--spare-mib", env("USB_SPARE_MIB", "128")])

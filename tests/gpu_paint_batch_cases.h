@@ -8,11 +8,12 @@
 #include <graphics/managed_compositor.h>
 #include <graphics/window/paint_batch.h>
 #include <vector>
+#include "gpu_region_read_cases.h"
 
 // This joins intact product producers and owners. Register/DMA execution is
-// still the independent model, not an Intel-silicon or latency measurement.
+// still the independent device model.
 template <class Device, class Pump>
-void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, const char *name, Pump pump)
+void verify_gpu_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, const char *name, Pump pump)
 {
     const G2DSurfaceDesc desc{193, 97, 800, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     const G2DRect        full{0, 0, desc.width, desc.height};
@@ -31,12 +32,19 @@ void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, con
         return value;
     };
     const auto initial = stats();
-    auto show = [&](G2DSurface *image, const std::vector<uint8_t> &pixels) {
+    auto show = [&](G2DSurface *image, const std::vector<uint8_t> &pixels, bool peek = false) {
         const auto before = stats();
         const G2DColor background{11, 29, 71, 255};
+        const G2DSurfaceView source{desc, const_cast<uint8_t *>(pixels.data()), pixels.size(), G2D_ACCESS_READ};
+        const uint32_t blend = peek ? G2D_BLEND_LEGACY_SHEET_MASK : G2D_BLEND_SOURCE_OVER;
         assert(compositor.begin_gpu_async(display.width, display.height, display.format) == G2D_OK);
         assert(compositor.fill(full, background) == G2D_OK);
-        assert(compositor.composite_surface(0, 0, image, full, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        assert(compositor.composite_surface(0, 0, image, full, blend) == G2D_OK);
+        if (peek)
+        {
+            assert(compositor.peek_mask_recorded());
+            assert(compositor.composite(0, 0, source, full, G2D_BLEND_LEGACY_PEEK_RESOLVE) == G2D_OK);
+        }
         G2DSurface *scene{};
         for (uint32_t attempt = 0;; ++attempt)
         {
@@ -57,15 +65,16 @@ void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, con
         assert(!completion.command_count && !completion.device_commands && !completion.cpu_commands);
         g2d_fence_release(presentation);
         G2DSurfaceView reference{display, visible.data(), visible.size(), G2D_ACCESS_READ_WRITE};
-        const G2DSurfaceView source{desc, const_cast<uint8_t *>(pixels.data()), pixels.size(), G2D_ACCESS_READ};
         assert(g2d_fill_rect(&reference, &full, background) == G2D_OK);
-        assert(g2d_composite(&reference, 0, 0, &source, &full, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+        assert(g2d_composite(&reference, 0, 0, &source, &full, blend) == G2D_OK);
+        if (peek) assert(g2d_composite(&reference, 0, 0, &source, &full, G2D_BLEND_LEGACY_PEEK_RESOLVE) == G2D_OK);
         // Includes the complete visible image and untouched firmware pitch padding.
         assert(device.visible_scanout() == visible);
         const auto after = stats();
         assert(after.native_batches == before.native_batches + 1);
-        assert(after.native_commands == before.native_commands + 2);
-        assert(after.uploads == before.uploads && after.upload_bytes == before.upload_bytes);
+        assert(after.native_commands == before.native_commands + (peek ? 3U : 2U));
+        assert(after.uploads == before.uploads + unsigned(peek));
+        if (!peek) assert(after.upload_bytes == before.upload_bytes);
         assert(after.downloads == before.downloads && after.download_bytes == before.download_bytes);
         g2d_surface_release(scene);
     };
@@ -193,6 +202,9 @@ void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, con
     assert(composed.frames == 12 && composed.batches == 12 && composed.gpu_commands == 24);
     assert(!composed.cpu_commands && !composed.uploads);
 
+    const G2DSurfaceView current{desc, expected.data(), expected.size(), G2D_ACCESS_READ};
+    verify_gpu_region_read(images.back(), current, {18, 13, 11, 5}, name);
+
     // CPU/text/control access explicitly restores only the client from the
     // latest seed, then applies older deferred work in order. Frame bytes and
     // CPU row padding remain untouched; the published seed remains immutable.
@@ -285,16 +297,22 @@ void intel_paint_batch_frames(Device &device, const G2DSurfaceDesc &display, con
     g2d_surface_release(resized_image);
     g2d_surface_release(resize_seed);
     paint_batch_destroy(resize);
-    std::fprintf(stderr, "Intel Paint resize: backend=%s gpu_commands=6 backing_uploads=4 "
+    std::fprintf(stderr, "GPU Paint resize: backend=%s gpu_commands=6 backing_uploads=4 "
                          "seed_downloads=0 compared_pixels=%u pixel_mismatches=0\n", name,
                  new_desc.width * new_desc.height);
 
+    if (g2d_driver_capabilities() & G2D_CAP_PEEK_MASK)
+    {
+        show(images.front(), published.front(), true);
+        std::fprintf(stderr, "PASS native Peek presentation: backend=%s pixels=%u commands=3 downloads=0\n",
+                     name, display.width * display.height);
+    }
     for (auto *image : images) g2d_surface_release(image);
     assert(compositor.close() == G2D_OK);
     assert(g2d_trim_device_cache() == G2D_OK && device.visible_scanout() == visible);
     const auto final = stats();
     assert(!final.resident_surfaces && !final.resident_bytes);
-    std::fprintf(stderr, "Intel Paint integration: backend=%s format=%u frames=6 paint_gpu=%llu scene_gpu=26 cpu=0 "
+    std::fprintf(stderr, "GPU Paint integration: backend=%s format=%u frames=6 paint_gpu=%llu scene_gpu=26 cpu=0 "
                          "source_uploads=%llu source_bytes=%llu target_uploads=0 seed_uploads=0 "
                          "intermediate_downloads=0 immutable_replays=6 partial_publications=3 outside_pixels=%llu "
                          "cpu_barrier_downloads=1 explicit_image_downloads=6 raw_paint_pixels=112326 "

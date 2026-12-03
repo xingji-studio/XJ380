@@ -12,12 +12,15 @@
 #include <fs/vfs/vfs.h>
 #include <global_color.h>
 #include <graphics/GOP.hpp>
+#include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/gpu_runtime.h>
 #include <graphics/sheet.h>
 #include <graphics/svg.h>
 #include <graphics/window/window.h>
 #include <graphics/task_dock.h>
 #include <graphics/window/paint.h>
+#include <graphics/window/paint_batch.h>
 #include <graphics/window_gpu.h>
 #include <krlibc.h>
 #include <mm/frame.h>
@@ -69,12 +72,20 @@ static WINDOW_HANDLE *xapi_get_window_handle(uint64_t handle)
     return window_handle;
 }
 
-static SHEET *xapi_get_window_sheet(WINDOW_HANDLE *handle)
+static SHEET *xapi_find_window_sheet(WINDOW_HANDLE *handle)
 {
     if (handle == NULL || handle->WindowNodePtr == NULL || handle->WindowNodePtr->w_sheet == NULL) return NULL;
-    if (handle->is_paint_surface) return handle->WindowNodePtr->w_sheet;
-    if (window_gpu_materialize(handle->WindowNodePtr)) return NULL;
-    return found_sheet_byid(sht_img, handle->WindowNodePtr->w_sheet);
+    SHEET *sheet = handle->WindowNodePtr->w_sheet;
+    return handle->is_paint_surface ? sheet : found_sheet_byid(sht_img, sheet);
+}
+
+static SHEET *xapi_get_window_sheet(WINDOW_HANDLE *handle, const G2DRect *writes = nullptr,
+                                    uint32_t write_count = 1)
+{
+    SHEET *sheet = xapi_find_window_sheet(handle);
+    if (sheet && !handle->is_paint_surface && window_gpu_materialize(handle->WindowNodePtr, writes, write_count))
+        return NULL;
+    return sheet;
 }
 
 static int xapi_copy_gui_string(char **out, uint64_t user_str)
@@ -110,10 +121,9 @@ static void xgui_append_cstr(char *dst, size_t dst_size, const char *src)
     dst[used + copy_len] = '\0';
 }
 
-static bool clip_window_region(WINDOW_HANDLE *handle, uint32_t *x, uint32_t *y, uint32_t *width, uint32_t *height,
-                               int *base_x, int *base_y, int *xsize_out)
+static bool clip_window_region(WINDOW_HANDLE *handle, const SHEET *sheet, uint32_t *x, uint32_t *y, uint32_t *width,
+                               uint32_t *height, int *base_x, int *base_y)
 {
-    SHEET *sheet = xapi_get_window_sheet(handle);
     if (sheet == NULL) return false;
 
     int xsize = (int)sheet->width;
@@ -140,14 +150,13 @@ static bool clip_window_region(WINDOW_HANDLE *handle, uint32_t *x, uint32_t *y, 
 
     *base_x = content_x;
     *base_y = content_y;
-    *xsize_out = xsize;
     return true;
 }
 
 static bool xapi_window_content_bounds(WINDOW_HANDLE *handle, SHEET **sheet_out, int *base_x, int *base_y,
                                        int *content_w, int *content_h)
 {
-    SHEET *sheet = xapi_get_window_sheet(handle);
+    SHEET *sheet = xapi_find_window_sheet(handle);
     if (sheet == NULL) return false;
 
     int x = 0;
@@ -412,33 +421,27 @@ int do_xapi_GetWindowSize(uint64_t handle, uint64_t w, uint64_t h)
     return true;
 }
 
-int do_xapi_DrawPoint(uint64_t handle, uint32_t x, uint32_t y, uint32_t color)
-{
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return false;
-
-    SHEET *sheet = NULL;
-    int base_x = 0;
-    int base_y = 0;
-    int content_w = 0;
-    int content_h = 0;
-    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
-    if (x >= (uint32_t)content_w || y >= (uint32_t)content_h) return false;
-
-    draw_point(sht_img, sheet, (int)x + base_x, (int)y + base_y,
-               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-                (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_dirty(WindowHandle, (int)x + base_x, (int)y + base_y, (int)x + base_x + 1,
-                           (int)y + base_y + 1);
-
-    return true;
-}
-
 static bool xapi_draw_fills(WINDOW_HANDLE *handle, SHEET *sheet, const G2DRect *rects, uint32_t count, uint32_t color)
 {
     const G2DColor rgba{uint8_t(color >> 24), uint8_t(color >> 16), uint8_t(color >> 8), uint8_t(color)};
-    const bool     recorded = window_paint_fills(handle, rects, count, rgba);
-    if (!recorded && !window_paint_flush(handle)) return false;
+    bool recorded = false;
+    if (handle->is_paint_surface)
+        recorded = window_paint_fills(handle, rects, count, rgba);
+    else if (count && count <= max_live_paint_ops)
+    {
+        G2DOperation ops[max_live_paint_ops]{};
+        for (uint32_t i = 0; i < count; ++i)
+            ops[i] = {G2D_OP_FILL, 0, nullptr, nullptr, rects[i], 0, 0, rgba, 0};
+        const auto result = window_paint_live_draw(handle, ops, count);
+        if (result == WindowDrawResult::Stale) return false;
+        recorded = result == WindowDrawResult::Published;
+    }
+    if (!recorded)
+    {
+        if (!window_paint_flush(handle)) return false;
+        sheet = xapi_get_window_sheet(handle, rects, count);
+        if (!sheet) return false;
+    }
     for (uint32_t i = 0; i < count; ++i)
     {
         const G2DRect &rect   = rects[i];
@@ -448,6 +451,32 @@ static bool xapi_draw_fills(WINDOW_HANDLE *handle, SHEET *sheet, const G2DRect *
             draw_rect(sht_img, sheet, rect.x, rect.y, right - 1, bottom - 1, {rgba.r, rgba.g, rgba.b, rgba.a});
         xapi_mark_window_dirty(handle, rect.x, rect.y, right, bottom);
     }
+    return true;
+}
+
+int do_xapi_DrawPoint(uint64_t handle, uint32_t x, uint32_t y, uint32_t color)
+{
+    const bool defer = graphics_gpu_live_paint_enabled();
+    WINDOW_HANDLE *WindowHandle = defer && window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
+                                                                         : xapi_get_window_handle(handle);
+    if (WindowHandle == NULL) return false;
+
+    SHEET *sheet = NULL;
+    int base_x = 0;
+    int base_y = 0;
+    int content_w = 0;
+    int content_h = 0;
+    if (!xapi_window_content_bounds(WindowHandle, &sheet, &base_x, &base_y, &content_w, &content_h)) return false;
+    if (x >= (uint32_t)content_w || y >= (uint32_t)content_h) return false;
+    const G2DRect area{int32_t(x) + base_x, int32_t(y) + base_y, 1, 1};
+    if (defer) return xapi_draw_fills(WindowHandle, sheet, &area, 1, color);
+    if (!xapi_get_window_sheet(WindowHandle, &area)) return false;
+
+    draw_point(sht_img, sheet, area.x, area.y,
+               {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
+                (uint8_t)((color) & 0xFF)});
+    xapi_mark_window_dirty(WindowHandle, area.x, area.y, area.x + 1, area.y + 1);
+
     return true;
 }
 
@@ -472,12 +501,33 @@ int do_xapi_DrawLine(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
         const G2DRect area{int(x1) + base_x, int(y1) + base_y, x2 - x1 + 1, y2 - y1 + 1};
         return xapi_draw_fills(WindowHandle, sheet, &area, 1, color);
     }
-    if (!window_paint_flush(WindowHandle)) return false;
-    draw_line(sht_img, sheet, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x, (int)y2 + base_y,
-              {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF),
-               (uint8_t)((color) & 0xFF)});
-    xapi_mark_window_dirty(WindowHandle, (int)x1 + base_x, (int)y1 + base_y, (int)x2 + base_x + 1,
-                           (int)y2 + base_y + 1);
+    const G2DRect start{int32_t(x1) + base_x, int32_t(y1) + base_y, 1, 1};
+    const G2DRect end{int32_t(x2) + base_x, int32_t(y2) + base_y, 1, 1};
+    const bool live_gpu = graphics_gpu_live_paint_enabled();
+    G2DRect damage{};
+    if (live_gpu)
+    {
+        damage = g2d_damage_bounds(start, end);
+        const bool major_x = damage.width >= damage.height;
+        // The legacy fixed-point line can step one pixel below its endpoint
+        // on a descending minor axis. Include that pixel before testing overlap.
+        int32_t &minor_origin = major_x ? damage.y : damage.x;
+        if (minor_origin > 0 && (major_x ? end.y < start.y : end.x < start.x))
+        {
+            uint32_t &minor_extent = major_x ? damage.height : damage.width;
+            --minor_origin;
+            ++minor_extent;
+        }
+    }
+    if (!window_paint_flush(WindowHandle) || !xapi_get_window_sheet(WindowHandle, live_gpu ? &damage : nullptr))
+        return false;
+    draw_line(sht_img, sheet, start.x, start.y, end.x, end.y,
+              {uint8_t(color >> 24), uint8_t(color >> 16), uint8_t(color >> 8), uint8_t(color)});
+    if (live_gpu)
+        xapi_mark_window_dirty(WindowHandle, damage.x, damage.y, damage.x + int(damage.width),
+                               damage.y + int(damage.height));
+    else
+        xapi_mark_window_dirty(WindowHandle, start.x, start.y, end.x + 1, end.y + 1);
 
     return true;
 }
@@ -542,12 +592,54 @@ int do_xapi_DrawRect(uint64_t handle, uint32_t x1, uint32_t y1, uint32_t x2, uin
 //     draw_circle(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 5, y + 22, radius, false, {(uint8_t)((color >> 24) & 0xFF), (uint8_t)((color >> 16) & 0xFF), (uint8_t)((color >> 8) & 0xFF), (uint8_t)((color) & 0xFF)});
 // }
 
-static bool record_text_overlay(SHEET *sheet, int x, int y, int width, int height, SHEET_BUFFER *pixels)
+struct TextOverlayTarget
 {
-    G2DSurfaceView source{};
-    if (g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) != G2D_OK) return false;
-    return window_paint_image(sheet, x, y, source, {0, 0, uint32_t(width), uint32_t(height)},
-                              G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER);
+    WINDOW_HANDLE *handle;
+    bool           stale = false;
+};
+
+static bool draw_text_overlay(SHEET *sheet, int x, int y, int width, int height,
+                              SHEET_BUFFER *const *layers, unsigned count, void *context)
+{
+    auto &target = *static_cast<TextOverlayTarget *>(context);
+    if (!count || count > max_live_paint_ops) return false;
+    G2DSurfaceView sources[max_live_paint_ops]{};
+    for (unsigned i = 0; i < count; ++i)
+        if (g2d_view_init_packed(&sources[i], layers[i], width, height, G2D_RGBA8888, G2D_ACCESS_READ) != G2D_OK)
+            return false;
+    const G2DRect rect{0, 0, uint32_t(width), uint32_t(height)};
+    if (target.handle->is_paint_surface)
+        return count == 1
+                   ? window_paint_image(sheet, x, y, sources[0], rect, G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER)
+                   : window_paint_composite_layers(sheet, x, y, sources, count);
+
+    G2DOperation ops[max_live_paint_ops]{};
+    for (unsigned i = 0; i < count; ++i)
+        ops[i] = {G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, nullptr, &sources[i], rect, x, y, {}, 0};
+    const auto result = window_paint_live_draw(target.handle, ops, count);
+    if (result == WindowDrawResult::Published) return true;
+    if (result == WindowDrawResult::Stale)
+    {
+        target.stale = true;
+        return false;
+    }
+
+    // Reuse the prepared glyph pixels. A CPU write outside the retained
+    // rectangle only needs the CPU backing for that area.
+    const G2DRect write{x, y, rect.width, rect.height};
+    G2DSurfaceView backing{};
+    if (!xapi_get_window_sheet(target.handle, &write) ||
+        g2d_view_init_packed(&backing, sheet->buffer, sheet->width, sheet->height, G2D_RGBA8888,
+                             G2D_ACCESS_READ_WRITE) != G2D_OK)
+        return false;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        ops[i].dst = &backing;
+        if (g2d_query_cpu(&ops[i]) != G2D_OK) return false;
+    }
+    for (unsigned i = 0; i < count; ++i)
+        g2d_execute(&ops[i]); // All views were validated before changing the backing.
+    return true;
 }
 
 static int xapi_draw_text_request(XTextRequest *request, const char *text, XTextMetrics *metrics,
@@ -603,11 +695,24 @@ static int xapi_draw_text_request(XTextRequest *request, const char *text, XText
     request->clip_y = (int32_t)top + base_y;
     request->clip_width = (int32_t)(right - left);
     request->clip_height = (int32_t)(bottom - top);
-    bool success = handle->is_paint_surface && (g2d_driver_capabilities() & G2D_CAP_COMPOSITE) &&
-                   ttf_text_draw(sheet, request, text, metrics, face, record_text_overlay);
+    bool use_overlay = handle->is_paint_surface;
+    if (!use_overlay && handle->WindowNodePtr->type == XWIN_NORMAL && graphics_gpu_live_paint_enabled())
+    {
+        lock_sheet_manager();
+        const auto *layer = window_gpu_layer_locked(sheet);
+        use_overlay = layer && layer->preserve_alpha;
+        unlock_sheet_manager();
+    }
+    TextOverlayTarget target{handle};
+    const unsigned layers = graphics_gpu_live_paint_enabled() ? max_live_paint_ops : 1;
+    bool success = use_overlay && (g2d_driver_capabilities() & G2D_CAP_COMPOSITE) &&
+                   ttf_text_draw(sheet, request, text, metrics, face, draw_text_overlay, &target, layers);
+    if (target.stale) return -EAGAIN;
     if (!success)
     {
-        if (!window_paint_flush(handle)) return -EIO;
+        const G2DRect clip{request->clip_x, request->clip_y, uint32_t(request->clip_width),
+                           uint32_t(request->clip_height)};
+        if (!window_paint_flush(handle) || !xapi_get_window_sheet(handle, &clip)) return -EIO;
         success = ttf_text_draw(sheet, request, text, metrics, face);
     }
     if (success && metrics->ink_right > metrics->ink_left && metrics->ink_bottom > metrics->ink_top)
@@ -739,43 +844,72 @@ int do_xapi_DrawSWText(uint64_t handle, uint32_t x, uint32_t y, uint64_t str, ui
     return xapi_draw_legacy_text(handle, x, y, str, size, color, true, 0);
 }
 
-void do_xapi_ReadBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
+static void xapi_copy_window_rows(const SHEET &sheet, const G2DRect &area, uint64_t buffer, bool alpha)
 {
-    WINDOW_HANDLE    *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL || buffer == 0) return;
-    tcb_t task = get_current_task();
-    tcb_t owner = WindowHandle->WindowNodePtr->w_task;
-    if (!task || !owner || task->parent_group != owner->parent_group) return;
-    SHEET_BUFFER_WOA *buf          = (SHEET_BUFFER_WOA *)buffer;
-    int               xsize        = 0;
-    int               base_x       = 0;
-    int               base_y       = 0;
-    if (!clip_window_region(WindowHandle, &x, &y, &width, &height, &base_x, &base_y, &xsize)) return;
-    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle));
-    if (src == NULL) return;
+    const auto *pixels = static_cast<const SHEET_BUFFER *>(sheet.buffer);
+    const size_t pixel_bytes = alpha ? sizeof(SHEET_BUFFER) : sizeof(SHEET_BUFFER_WOA);
+    const size_t row_bytes = size_t(area.width) * pixel_bytes;
     page_directory_t *pagedir = xapi_current_pagedir();
-    for (int wy = 0; wy < (int)height; wy++)
+    for (uint32_t y = 0; y < area.height; ++y)
     {
-        SHEET_BUFFER *src_row = &src[(wy + y + base_y) * xsize + (x + base_x)];
-        size_t dst_offset = 0;
-        if (!xapi_checked_mul_size((size_t)wy, (size_t)width * sizeof(SHEET_BUFFER_WOA), &dst_offset)) return;
-        for (int wx = 0; wx < (int)width; wx++)
+        const auto *source = pixels + (uint64_t(area.y) + y) * sheet.width + area.x;
+        auto *target = reinterpret_cast<uint8_t *>(buffer + uint64_t(y) * row_bytes);
+        if (alpha)
         {
-            SHEET_BUFFER_WOA pixel;
-            pixel.r = src_row[wx].r;
-            pixel.g = src_row[wx].g;
-            pixel.b = src_row[wx].b;
-            if (!copy_to_user_pagedir(pagedir, (uint8_t *)buf + dst_offset + (size_t)wx * sizeof(pixel),
-                                      &pixel, sizeof(pixel)))
-                return;
+            if (!copy_to_user_pagedir(pagedir, target, source, row_bytes)) return;
+        }
+        else
+        {
+            for (uint32_t x = 0; x < area.width; ++x)
+            {
+                const SHEET_BUFFER_WOA pixel{source[x].r, source[x].g, source[x].b};
+                if (!copy_to_user_pagedir(pagedir, target + size_t(x) * sizeof(pixel), &pixel, sizeof(pixel))) return;
+            }
         }
     }
+}
+
+static void xapi_read_window_buffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                                    uint64_t buffer, bool alpha)
+{
+    if (!buffer) return;
+    WindowReadSnapshot snapshot;
+    {
+        WindowLifetimeGuard lifetime(!window_paint_is_handle(handle));
+        WINDOW_HANDLE *window = xapi_get_window_handle(handle);
+        if (!window) return;
+        tcb_t task  = get_current_task();
+        tcb_t owner = window->WindowNodePtr->w_task;
+        if (!task || !owner || task->parent_group != owner->parent_group) return;
+        const SHEET *sheet = xapi_find_window_sheet(window);
+        int base_x = 0, base_y = 0;
+        if (!clip_window_region(window, sheet, &x, &y, &width, &height, &base_x, &base_y)) return;
+        const G2DRect area{int32_t(x) + base_x, int32_t(y) + base_y, width, height};
+        const size_t pixel_bytes = alpha ? sizeof(SHEET_BUFFER) : sizeof(SHEET_BUFFER_WOA);
+        size_t bytes;
+        if (!xapi_checked_mul_size(size_t(width) * pixel_bytes, height, &bytes) ||
+            buffer > ~uint64_t(0) - bytes || !window_snapshot_gpu_pixels(sheet, area, snapshot))
+            return;
+        if (!snapshot.pixels)
+        {
+            xapi_copy_window_rows(*sheet, area, buffer, alpha);
+            return;
+        }
+    }
+    window_read_pixels(snapshot, buffer, alpha);
+}
+
+void do_xapi_ReadBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
+{
+    xapi_read_window_buffer(handle, x, y, width, height, buffer, false);
 }
 
 static int xapi_paint_write_buffer(WINDOW_HANDLE *handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                                    uint64_t buffer, bool alpha)
 {
-    if (!handle->is_paint_surface) return 0;
+    const G2DRect area{int32_t(x), int32_t(y), width, height};
+    const bool live = !handle->is_paint_surface;
+    if (live && !window_paint_accepts_live_bitmap(handle, area)) return 0;
     // Snapshot user memory before deferral. Whole rows avoid a user copy per
     // RGB pixel, and backward expansion preserves the packed legacy layout.
     const uint64_t count = uint64_t(width) * height;
@@ -803,13 +937,39 @@ static int xapi_paint_write_buffer(WINDOW_HANDLE *handle, uint32_t x, uint32_t y
             pixels[i - 1]    = {pixel.r, pixel.g, pixel.b, 255};
         }
     G2DSurfaceView source{};
-    bool           recorded = false;
+    auto result = WindowDrawResult::Fallback;
     if (copied && g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
-        recorded = window_paint_image(handle->WindowNodePtr->w_sheet, int32_t(x), int32_t(y), source,
-                                      {0, 0, width, height}, G2D_OP_BLIT, G2D_COPY_RGBA);
+    {
+        const G2DRect rect{0, 0, width, height};
+        if (live)
+        {
+            const G2DOperation op{G2D_OP_BLIT, G2D_COPY_RGBA, nullptr, &source, rect, area.x, area.y, {}, 0};
+            result = window_paint_live_draw(handle, &op, 1);
+        }
+        else if (window_paint_image(handle->WindowNodePtr->w_sheet, area.x, area.y, source,
+                                    rect, G2D_OP_BLIT, G2D_COPY_RGBA))
+            result = WindowDrawResult::Published;
+    }
+    int written = copied ? int(result == WindowDrawResult::Published) : -EFAULT;
+    if (result == WindowDrawResult::Stale) written = -EAGAIN;
+    if (live && copied && result == WindowDrawResult::Fallback)
+    {
+        // The device wait may have allowed the application to change its
+        // buffer. Fall back using the same pixels accepted before submission.
+        SHEET *sheet = xapi_get_window_sheet(handle, &area);
+        if (sheet && sheet->buffer)
+        {
+            auto *backing = static_cast<SHEET_BUFFER *>(sheet->buffer);
+            for (uint32_t row = 0; row < height; ++row)
+                memcpy(backing + (size_t(y) + row) * sheet->width + x, pixels + size_t(row) * width,
+                       size_t(width) * sizeof(SHEET_BUFFER));
+            written = 1;
+        }
+        else written = -EIO;
+    }
     free(pixels);
-    if (!recorded && !window_paint_flush(handle)) return -EIO;
-    return copied ? int(recorded) : -EFAULT;
+    if (!live && result != WindowDrawResult::Published && !window_paint_flush(handle)) return -EIO;
+    return written;
 }
 
 void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
@@ -818,13 +978,13 @@ void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
                                                                : xapi_get_window_handle(handle);
     if (WindowHandle == NULL || buffer == 0) return;
     SHEET_BUFFER_WOA *buf          = (SHEET_BUFFER_WOA *)buffer;
-    int               xsize        = 0;
     int               base_x       = 0;
     int               base_y       = 0;
-    if (!clip_window_region(WindowHandle, &x, &y, &width, &height, &base_x, &base_y, &xsize)) return;
-    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle));
-    if (src == NULL) return;
-    const int copied = xapi_paint_write_buffer(WindowHandle, x + base_x, y + base_y, width, height, buffer, false);
+    const SHEET      *sheet        = xapi_find_window_sheet(WindowHandle);
+    if (!clip_window_region(WindowHandle, sheet, &x, &y, &width, &height, &base_x, &base_y)) return;
+    const size_t xsize = sheet->width;
+    const G2DRect area{int32_t(x) + base_x, int32_t(y) + base_y, width, height};
+    const int copied = xapi_paint_write_buffer(WindowHandle, area.x, area.y, width, height, buffer, false);
     if (copied < 0) return;
     if (copied > 0)
     {
@@ -832,6 +992,8 @@ void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
                                (int)(y + height) + base_y);
         return;
     }
+    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle, &area));
+    if (src == NULL) return;
     page_directory_t *pagedir = xapi_current_pagedir();
     for (int wy = 0; wy < (int)height; wy++)
     {
@@ -856,28 +1018,7 @@ void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
 
 void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
 {
-    WINDOW_HANDLE *WindowHandle = xapi_get_window_handle(handle);
-    if (WindowHandle == NULL || buffer == 0) return;
-    tcb_t task = get_current_task();
-    tcb_t owner = WindowHandle->WindowNodePtr->w_task;
-    if (!task || !owner || task->parent_group != owner->parent_group) return;
-    SHEET_BUFFER  *buf          = (SHEET_BUFFER *)buffer;
-    int            xsize        = 0;
-    int            base_x       = 0;
-    int            base_y       = 0;
-    if (!clip_window_region(WindowHandle, &x, &y, &width, &height, &base_x, &base_y, &xsize)) return;
-    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle));
-    if (src == NULL) return;
-    page_directory_t *pagedir = xapi_current_pagedir();
-    size_t row_bytes = 0;
-    if (!xapi_checked_mul_size(width, sizeof(SHEET_BUFFER), &row_bytes)) return;
-    for (int wy = 0; wy < (int)height; wy++)
-    {
-        SHEET_BUFFER *src_row = &src[(wy + y + base_y) * xsize + (x + base_x)];
-        size_t dst_offset = 0;
-        if (!xapi_checked_mul_size((size_t)wy, row_bytes, &dst_offset)) return;
-        if (!copy_to_user_pagedir(pagedir, (uint8_t *)buf + dst_offset, src_row, row_bytes)) return;
-    }
+    xapi_read_window_buffer(handle, x, y, width, height, buffer, true);
 }
 
 void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer)
@@ -886,13 +1027,13 @@ void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t widt
                                                                : xapi_get_window_handle(handle);
     if (WindowHandle == NULL || buffer == 0) return;
     SHEET_BUFFER  *buf          = (SHEET_BUFFER *)buffer;
-    int            xsize        = 0;
     int            base_x       = 0;
     int            base_y       = 0;
-    if (!clip_window_region(WindowHandle, &x, &y, &width, &height, &base_x, &base_y, &xsize)) return;
-    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle));
-    if (src == NULL) return;
-    const int copied = xapi_paint_write_buffer(WindowHandle, x + base_x, y + base_y, width, height, buffer, true);
+    const SHEET   *sheet        = xapi_find_window_sheet(WindowHandle);
+    if (!clip_window_region(WindowHandle, sheet, &x, &y, &width, &height, &base_x, &base_y)) return;
+    const size_t xsize = sheet->width;
+    const G2DRect area{int32_t(x) + base_x, int32_t(y) + base_y, width, height};
+    const int copied = xapi_paint_write_buffer(WindowHandle, area.x, area.y, width, height, buffer, true);
     if (copied < 0) return;
     if (copied > 0)
     {
@@ -900,6 +1041,8 @@ void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t widt
                                (int)(y + height) + base_y);
         return;
     }
+    SHEET_BUFFER *src = (SHEET_BUFFER *)get_sheet_buffer(sht_img, xapi_get_window_sheet(WindowHandle, &area));
+    if (src == NULL) return;
     page_directory_t *pagedir = xapi_current_pagedir();
     size_t row_bytes = 0;
     if (!xapi_checked_mul_size(width, sizeof(SHEET_BUFFER), &row_bytes)) return;
@@ -960,13 +1103,22 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
     return copied ? 0 : (uint64_t)-EFAULT;
 }
 
+static SHEET *xapi_prepare_refresh(WINDOW_HANDLE *handle)
+{
+    SHEET *sheet = xapi_find_window_sheet(handle);
+    if (!sheet || handle->is_paint_surface) return sheet;
+    // The shared Dock can receive independent CPU icon updates after refresh.
+    if (handle->WindowNodePtr->type == XWIN_DOCK && window_gpu_materialize(handle->WindowNodePtr)) return nullptr;
+    return redraw_text_input_box_components(sheet) ? sheet : nullptr;
+}
+
 int do_xapi_RefreshWindow(uint64_t handle)
 {
     // Damage registration never consumes private pixels or completes a GPU batch.
     WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
                                                                : xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
-    SHEET *sheet = xapi_get_window_sheet(WindowHandle);
+    SHEET *sheet = xapi_prepare_refresh(WindowHandle);
     if (sheet == NULL) return false;
     // The user Dock paints the background in this shared overlay. Repaint its
     // kernel-managed icons/popup after a full clear or a bottom-bar update.
@@ -995,7 +1147,6 @@ int do_xapi_RefreshWindow(uint64_t handle)
         ex = bx + getXsize(sht_img, sheet);
         ey = by + getYsize(sht_img, sheet);
     }
-    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;
@@ -1007,7 +1158,7 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
                                                                : xapi_get_window_handle(handle);
     if (WindowHandle == NULL) return false;
-    SHEET *sheet = xapi_get_window_sheet(WindowHandle);
+    SHEET *sheet = xapi_prepare_refresh(WindowHandle);
     if (sheet == NULL) return false;
     if (WindowHandle->WindowNodePtr && WindowHandle->WindowNodePtr->type == XWIN_DOCK &&
         (int64_t)y2 > (int64_t)sht_img->scry - 87)
@@ -1017,7 +1168,6 @@ int do_xapi_RefreshPartWindow(uint64_t handle, uint32_t x1, uint32_t y1, uint32_
     int            by           = getBY(sht_img, sheet) + y1;
     int            ex           = getBX(sht_img, sheet) + x2;
     int            ey           = getBY(sht_img, sheet) + y2;
-    redraw_text_input_box_components(sheet);
     refresh_part_sheet(sht_img, bx, by, ex, ey);
 
     return true;
@@ -1107,70 +1257,106 @@ int xapi_doDrawFA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint6
     return ret;
 }
 
-void do_xapi_DrawBMP(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
+static void xapi_blend_decoded_picture(WINDOW_HANDLE *handle, SHEET *sheet, const G2DRect &damage,
+                                       const G2DSurfaceView &source, const G2DRect &rect)
 {
-    WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
-                                                               : xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return;
-    if (xapi_get_window_sheet(WindowHandle) == NULL) return;
-    char          *filepath     = xapi_build_gui_path(path);
-    if (filepath == NULL) return;
-
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 12, y + 27, width, height, filepath);
-    }
+    constexpr uint32_t mode = G2D_BLEND_LEGACY_COVERAGE;
+    bool drawn = false;
+    if (handle->is_paint_surface)
+        drawn = window_paint_image(sheet, damage.x, damage.y, source, rect, G2D_OP_COMPOSITE, mode);
     else
     {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
+        const G2DOperation op{G2D_OP_COMPOSITE, mode, nullptr, &source, rect, damage.x, damage.y, {}, 0};
+        const auto result = window_paint_live_draw(handle, &op, 1);
+        if (result == WindowDrawResult::Stale) return;
+        drawn = result == WindowDrawResult::Published;
     }
+    if (!drawn)
+    {
+        G2DSurfaceView backing{};
+        drawn = window_paint_flush(handle) && xapi_get_window_sheet(handle, &damage) &&
+                g2d_view_init_packed(&backing, sheet->buffer, sheet->width, sheet->height, G2D_RGBA8888,
+                                     G2D_ACCESS_READ_WRITE) == G2D_OK &&
+                g2d_composite(&backing, damage.x, damage.y, &source, &rect, mode) == G2D_OK;
+    }
+    if (drawn)
+        xapi_mark_window_dirty(handle, damage.x, damage.y,
+                               damage.x + int32_t(damage.width), damage.y + int32_t(damage.height));
+}
 
-    xapi_mark_window_full_dirty(WindowHandle);
+static void xapi_draw_picture(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
+{
+    if (!width || !height || uint64_t(width) * height > __INT_MAX__ / sizeof(SHEET_BUFFER)) return;
+    const bool live = !window_paint_is_handle(handle);
+    const auto resolve = [&] { return live ? xapi_get_window_handle(handle) : window_paint_resolve_deferred(handle); };
+    WINDOWLS *window;
+    SHEET *sheet;
+    uint64_t identity, generation;
+    G2DRect damage{};
+    {
+        WindowLifetimeGuard lifetime(live);
+        WINDOW_HANDLE *target = resolve();
+        sheet = xapi_find_window_sheet(target);
+        if (!sheet) return;
+        window = target->WindowNodePtr;
+        identity = window->lifetime_id;
+        if (live) lock_sheet_manager();
+        generation = sheet->buffer_generation;
+        if (window->type == XWIN_NORMAL)
+        {
+            x += 12;
+            y += 27;
+        }
+        damage = g2d_damage_intersection({int32_t(x), int32_t(y), width, height},
+                                         {0, 0, sheet->width, sheet->height});
+        if (live) unlock_sheet_manager();
+        if (!damage.width) return;
+    }
+    char *filepath = xapi_build_gui_path(path);
+    if (!filepath) return;
+    auto *pixels = decode_picture_blend(filepath, int(width), int(height));
     free(filepath);
+    if (!pixels) return;
+    {
+        WindowLifetimeGuard lifetime(live);
+        // Decoding owns no live pointers. Revalidate identity before handing
+        // the copied bitmap to either the GPU recorder or the CPU renderer.
+        WINDOW_HANDLE *target = nullptr;
+        if (!live || (window_contains(xwmii, window) && window->lifetime_id == identity)) target = resolve();
+        bool current = target && target->WindowNodePtr == window && xapi_find_window_sheet(target) == sheet;
+        if (current)
+        {
+            if (live) lock_sheet_manager();
+            current = sheet->buffer_generation == generation;
+            if (live) unlock_sheet_manager();
+        }
+        if (current)
+        {
+            G2DSurfaceView source{};
+            if (g2d_view_init_packed(&source, pixels, width, height, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
+            {
+                const G2DRect rect{int32_t(int64_t(damage.x) - int32_t(x)), int32_t(int64_t(damage.y) - int32_t(y)),
+                                   damage.width, damage.height};
+                xapi_blend_decoded_picture(target, sheet, damage, source, rect);
+            }
+        }
+    }
+    free(pixels);
+}
+
+void do_xapi_DrawBMP(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
+{
+    xapi_draw_picture(handle, x, y, width, height, path);
 }
 
 void do_xapi_DrawPNG(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
 {
-    WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
-                                                               : xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return;
-    if (xapi_get_window_sheet(WindowHandle) == NULL) return;
-    char          *filepath     = xapi_build_gui_path(path);
-    if (filepath == NULL) return;
-
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 12, y + 27, width, height, filepath);
-    }
-    else
-    {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
-    }
-
-    xapi_mark_window_full_dirty(WindowHandle);
-    free(filepath);
+    xapi_draw_picture(handle, x, y, width, height, path);
 }
 
 void do_xapi_DrawPicture(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t path)
 {
-    WINDOW_HANDLE *WindowHandle = window_paint_is_handle(handle) ? window_paint_resolve_deferred(handle)
-                                                               : xapi_get_window_handle(handle);
-    if (WindowHandle == NULL) return;
-    if (xapi_get_window_sheet(WindowHandle) == NULL) return;
-    char          *filepath     = xapi_build_gui_path(path);
-    if (filepath == NULL) return;
-
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
-    {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x + 12, y + 27, width, height, filepath);
-    }
-    else
-    {
-        PrintPicture_blend(sht_img, WindowHandle->WindowNodePtr->w_sheet, x, y, width, height, filepath);
-    }
-
-    xapi_mark_window_full_dirty(WindowHandle);
-    free(filepath);
+    xapi_draw_picture(handle, x, y, width, height, path);
 }
 
 uint64_t do_xapi_LoadPicture(uint64_t buffer, uint32_t width, uint32_t height, uint64_t path)

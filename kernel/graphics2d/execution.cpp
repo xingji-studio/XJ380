@@ -1640,6 +1640,8 @@ bool g2d_surface_can_recycle(const G2DSurface *surface)
     g2d_state_lock();
     const bool ready = frame_admission_status == G2D_OK && surface->resident_generation == frame_admission_generation &&
                        last_presented_surface != surface &&
+                       // A CPU-backed image may be evicted before submission.
+                       !__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE) &&
                        !__atomic_load_n(&surface->access_state, __ATOMIC_ACQUIRE) &&
                        __atomic_load_n(&surface->references, __ATOMIC_ACQUIRE) == 2;
     g2d_state_unlock();

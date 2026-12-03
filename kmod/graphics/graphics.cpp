@@ -542,14 +542,14 @@ static bool graphics_window_present(const char *path)
 
 static bool graphics_window_lifetime_call(uint64_t number)
 {
+    // Text calls pin the window inside xapi_draw_text_request and can release it during the device wait.
     switch (number)
     {
     case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
-    case XAPI_DRAW_RECT_FILL: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L:
-    case XAPI_DRAW_TEXT_SW: case XAPI_DRAW_BMP: case XAPI_DRAW_PNG: case XAPI_DRAW_PICTURE:
+    case XAPI_DRAW_RECT_FILL:
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
-    case XAPI_READBUFFER: case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA:
+    case XAPI_WRITEBUFFER: case XAPI_WRITEBUFFERA:
     case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:

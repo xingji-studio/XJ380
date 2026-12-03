@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--backend', choices=('cpu', 'auto'), default='cpu')
     parser.add_argument('--device', choices=('vga', 'basic'), default='vga')
     parser.add_argument('--memory-mib', type=int, default=1024)
-    parser.add_argument('--cases', nargs='+', choices=('full', 'open', 'move', 'drag'),
+    parser.add_argument('--cases', nargs='+', choices=('full', 'open', 'move', 'drag', 'gpu'),
                         default=['full', 'open', 'move', 'drag'])
     args = parser.parse_args()
     require_unlocked(ROOT)
@@ -108,7 +108,7 @@ def main():
                 panel = next(row for row in state['windows'] if 'GFXPERF' in row['title'])
                 geometry = panel['geometry']
                 vm.click(geometry['bx'] + 120, geometry['by'] + 14)
-                vm.key({'open': 'o', 'move': 'm', 'drag': 'd'}[case])
+                vm.key({'open': 'o', 'move': 'm', 'drag': 'd', 'gpu': 'g'}[case])
                 if case == 'drag':
                     time.sleep(2)
                     vm.drag((geometry['bx'] + 180, geometry['by'] + 14),
@@ -116,6 +116,9 @@ def main():
             vm.wait(lambda: ready(case), 240, case)
             block = result_block(vm.healthy(), case)
             assert block.group(1) == 'DONE', block.group(0)
+            if case == 'gpu':
+                assert ('GFXPERF GPU step=complete frames=3 moved=1 client_pixels=99840 mismatches=0'
+                        in block.group(0)), block.group(0)
             time.sleep(2)
             screenshot = vm.screenshot(case + '-result')
             rows = {}

@@ -11,7 +11,8 @@ class SkylakeBootDisplay {
   public:
     G2DStatus configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
                         uint32_t table_bytes, uint32_t private_first, uint32_t private_pages, IntelGgtt &arena,
-                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false);
+                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false,
+                        bool check_psr2 = false);
     G2DStatus validate() const;
     G2DStatus flip_to_scanout(uint32_t index);
     G2DStatus restore_firmware();
@@ -43,6 +44,10 @@ class SkylakeBootDisplay {
     const IntelLinearSurface &scanout(uint32_t index) const
     {
         return scanouts_[index];
+    }
+    const GpuDmaBuffer &scanout_memory(uint32_t index) const
+    {
+        return scanout_allocations_[index]->memory;
     }
     uint32_t back_scanout_index() const
     {

@@ -1,6 +1,8 @@
 #include "intel_skylake_device.h"
 #include "intel_cache.h"
+#include <graphics/accel2d_display.h>
 #include <graphics/perf.h>
+#include <graphics/scanout_sample.h>
 
 extern void      write_serial_fmt(const char *, ...);
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -15,6 +17,14 @@ constexpr uint32_t kForcewake = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kRenderWake = 0xa278, kRenderAck = 0xd84;
 constexpr uint32_t kArenaFirst = (128U * 1024 * 1024) / 4096;
 constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
+
+void report_first_present(const char *mode, G2DStatus status, const IntelLinearSurface &output, uint32_t regions,
+                          uint32_t samples)
+{
+    write_serial_fmt("gpu intel gen9.5: first-present mode=%s transfer=bcs status=%d "
+                     "width=%u height=%u regions=%u samples=%u\n",
+                     mode, int(status), output.width, output.height, regions, samples);
+}
 
 void synchronize(const void *data, uint64_t pitch, uint64_t row_bytes, uint32_t rows, bool optimized)
 {
@@ -123,10 +133,11 @@ G2DStatus SkylakeGpu::invalidate(void *context)
     return G2D_OK;
 }
 
-G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *transport)
+G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95)
 {
     if (acquired_) return G2D_BUSY;
-    if (!supports(pci)) return G2D_UNSUPPORTED;
+    const bool supported = gen95 ? intel_gen95(pci) != IntelGen95::None : supports(pci);
+    if (!supported) return G2D_UNSUPPORTED;
     if (!gpu_boot_display_ready()) return G2D_BUSY;
     if (!pci.cookie || !pci.bars[0].memory || pci.bars[0].bytes < 16U * 1024 * 1024 ||
         (pci.bars[0].address & ((16U * 1024 * 1024) - 1)) ||
@@ -155,6 +166,9 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     if (result != G2D_OK) return result;
 
     pci_         = pci;
+    gen95_       = gen95;
+    gen95_render_ = {};
+    output_verified_ = false;
     pci_command_ = uint16_t(command);
     mmio_        = static_cast<volatile uint32_t *>(registers);
     io_          = transport
@@ -363,11 +377,23 @@ G2DStatus SkylakeGpu::enable_render()
                      execlist, reset, gdrst);
     if ((control & 1) || (mode & (1U << 9)) || (execlist & 0xc01c) || (reset & 3) || (gdrst & 0x3ff))
         return G2D_UNSUPPORTED;
+    if (gen95_)
+    {
+        const uint32_t fuse = read(kGen95Fuse);
+        uint32_t disable[3]{};
+        if (fuse != ~0U)
+            for (uint32_t slice = 0; slice < 3; ++slice)
+                if (fuse & (1U << (25 + slice))) disable[slice] = read(kGen95EuDisable + slice * 4);
+        gen95_render_ = intel_gen95_render(pci_, fuse, disable);
+        write_serial_fmt("gpu intel gen9.5: render topology pci=%04x rev=%02x fuse=%08x threads=%u rpcs=%08x\n",
+                         pci_.device, pci_.revision, fuse, gen95_render_.threads, gen95_render_.rpcs);
+        if (!gen95_render_.threads) return G2D_UNSUPPORTED;
+    }
     G2DStatus result = render_commands_ ? G2D_OK : arena_.allocate(256 * 1024, &render_commands_);
     if (result == G2D_OK && !render_context_) result = arena_.allocate(20 * 4096, &render_context_);
     if (result == G2D_OK && !render_status_) result = arena_.allocate(4096, &render_status_);
     if (result != G2D_OK) return result; // Partial allocations are retained for a safe retry or stop.
-    result = render_.start(io_, *render_commands_, *render_context_, *render_status_);
+    result = render_.start(io_, *render_commands_, *render_context_, *render_status_, gen95_ ? &gen95_render_ : nullptr);
     if (result != G2D_OK) return lose(result);
     render_enabled_ = true;
     return G2D_OK;
@@ -519,8 +545,16 @@ G2DStatus SkylakeGpu::stop()
         result = display_.restore_firmware();
         if (result != G2D_OK) return result; // Display DMA still owns the scanout pages.
     }
-    const bool firmware_restored = !display_.configured() || display_.validate() == G2D_OK;
-    firmware_output_preserved_   = display_frame_saved && firmware_restored;
+    bool firmware_restored = !display_.configured() || display_.validate() == G2D_OK;
+    if (firmware_copy_configured())
+    {
+        // A failed forcewake release can retry after GGTT teardown. Retain
+        // the last firmware check until the entire stop has completed.
+        firmware_restored = firmware_table_ ? firmware_aperture_current() &&
+                                               firmware_pages_match(0, firmware_copy_.bytes - 1)
+                                             : firmware_output_preserved_;
+    }
+    firmware_output_preserved_ = display_frame_saved && firmware_restored;
     result   = arena_.close_after_stop();
     if (result != G2D_OK) return result;
     display_.close_after_stop();
@@ -553,6 +587,7 @@ G2DStatus SkylakeGpu::stop()
     acquired_ = fault_ = false;
     pending_           = {};
     firmware_output_restored_ = firmware_restored;
+    if (firmware_copy_configured()) clear_firmware_copy();
     return G2D_OK;
 }
 
@@ -562,7 +597,7 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
     G2DStatus result = idle();
     if (result != G2D_OK) return result;
     result = display_.configure(pci_, io_, firmware_table_, firmware_table_bytes_, kArenaFirst, kArenaPages, arena_,
-                                desc, aperture_physical, render_enabled_);
+                                desc, aperture_physical, render_enabled_, gen95_);
     if (result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT) return lose(result);
     if (result == G2D_OK)
         for (auto &damage : scanout_damage_)
@@ -570,6 +605,160 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
             damage = {};
             damage.add({0, 0, desc.width, desc.height});
         }
+    return result;
+}
+
+bool SkylakeGpu::firmware_aperture_current() const
+{
+    const uint32_t low = gpu_pci_read32(&pci_, 0x18), command = gpu_pci_read32(&pci_, 4);
+    if (low == ~0U || command == ~0U || (command & 6) != 6) return false;
+    const uint32_t type = low & 7;
+    if (type != 0 && type != 4) return false;
+    const uint64_t high = type == 4 ? gpu_pci_read32(&pci_, 0x1c) : 0;
+    return (high << 32 | (low & ~15U)) == pci_.bars[2].address;
+}
+
+bool SkylakeGpu::firmware_copy_linear() const
+{
+    // Kaby Lake PRM Vol. 5: CPU aperture accesses honor tiling fences,
+    // whereas linear BLTs don't. Keep CPU output when firmware uses a fence.
+    constexpr uint32_t kFirstFence = 0x100000, kFenceCount = 32;
+    for (uint32_t i = 0; i < kFenceCount; ++i)
+        if (read(kFirstFence + i * 8) & 1U) return false;
+
+    // Keep firmware self-refresh/compression policy and gate the reads on
+    // the same display power conditions used for private scanout admission.
+    const uint32_t power = read(0x45400);
+    if (power == ~0U || !(power & (1U << 28)) || (read(0x45504) & 3U)) return false;
+    if ((read(0x43208) & (1U << 31)) || (read(0x6f800) & (3U << 30)) ||
+        (read(0x6f840) & (7U << 29)) || (read(0x6f900) & (1U << 31)) ||
+        (read(0x6f940) & (15U << 28)))
+        return false;
+    if (power & (1U << 30))
+        for (uint32_t srd = 0x60800; srd <= 0x62800; srd += 0x1000)
+            if ((read(srd) & (3U << 30)) || (read(srd + 0x40) & (7U << 29))) return false;
+    return true;
+}
+
+G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64_t aperture_physical)
+{
+    if (!gen95_ || !render_enabled_ || display_.configured()) return G2D_UNSUPPORTED;
+    if (firmware_copy_configured()) return G2D_BUSY;
+    const auto idle_status = idle();
+    if (idle_status != G2D_OK) return idle_status;
+    const auto &bar = pci_.bars[2];
+    if (!supports_surface(desc) || desc.stride_bytes > 32767 || (desc.stride_bytes & 3) || !bar.memory ||
+        !bar.address || aperture_physical < bar.address)
+        return G2D_UNSUPPORTED;
+    const uint64_t address = aperture_physical - bar.address;
+    const uint64_t bytes = desc.stride_bytes * desc.height;
+    const uint64_t ggtt_bytes = uint64_t(firmware_table_bytes_ / 8) * 4096;
+    if ((address & 4095) || address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
+        bytes > ggtt_bytes - address || (address < uint64_t(kArenaFirst + kArenaPages) * 4096 &&
+                                         uint64_t(kArenaFirst) * 4096 < address + bytes) ||
+        !firmware_aperture_current() || !firmware_copy_linear())
+        return G2D_UNSUPPORTED;
+
+    const uint32_t first = uint32_t(address / 4096), pages = uint32_t((bytes + 4095) / 4096);
+    auto *entries = static_cast<uint64_t *>(malloc(uint64_t(pages) * sizeof(uint64_t)));
+    if (!entries) return G2D_NO_MEMORY;
+    // Snapshot the firmware PTEs without allocating or remapping GGTT pages.
+    // Only present, nonzero physical pages are eligible for device writes.
+    constexpr uint64_t physical_mask = ((1ULL << 39) - 1) & ~4095ULL;
+    for (uint32_t i = 0; i < pages; ++i)
+    {
+        const uint64_t entry = firmware_table_[first + i];
+        if (!(entry & 1) || !(entry & physical_mask) || entry == ~uint64_t(0))
+        {
+            free(entries);
+            return G2D_UNSUPPORTED;
+        }
+        entries[i] = entry;
+    }
+    firmware_copy_ = {address, bytes, desc.width, desc.height, uint32_t(desc.stride_bytes), desc.format};
+    firmware_copy_entries_ = entries;
+    return G2D_OK;
+}
+
+void SkylakeGpu::clear_firmware_copy()
+{
+    free(firmware_copy_entries_);
+    firmware_copy_entries_ = nullptr;
+    firmware_copy_ = {};
+    output_verified_ = false;
+}
+
+bool SkylakeGpu::firmware_pages_match(uint64_t first_byte, uint64_t last_byte) const
+{
+    const uint32_t first_entry = uint32_t(firmware_copy_.address / 4096);
+    for (uint32_t i = uint32_t(first_byte / 4096); i <= last_byte / 4096; ++i)
+        if (firmware_table_[first_entry + i] != firmware_copy_entries_[i]) return false;
+    return true;
+}
+
+uint32_t SkylakeGpu::verify_scanout_copy(const IntelSurface &surface, const void *output, uint32_t pitch,
+                                        bool output_cached, const G2DRect *regions, uint32_t count) const
+{
+    const auto *source = static_cast<const uint8_t *>(surface.allocation->memory.data);
+    const auto *target = static_cast<const uint8_t *>(output);
+    return scanout_samples(regions, count, [&](const G2DRect &row) {
+        const auto *from = source + uint64_t(row.y) * surface.linear.pitch + uint64_t(row.x) * 4;
+        const auto *to   = target + uint64_t(row.y) * pitch + uint64_t(row.x) * 4;
+        // The source and private back buffer are cacheable system pages. The
+        // firmware aperture already uses the boot mapping's MMIO attributes.
+        synchronize(from, surface.linear.pitch, row.width * 4, 1, flushopt_);
+        if (output_cached) synchronize(to, pitch, row.width * 4, 1, flushopt_);
+        return scanout_rgb_matches(reinterpret_cast<const volatile uint32_t *>(from),
+                                    reinterpret_cast<const volatile uint32_t *>(to), row.width);
+    });
+}
+
+G2DStatus SkylakeGpu::present_firmware_copy(IntelSurface *surface, const void *framebuffer,
+                                            const G2DRect *regions, uint32_t count)
+{
+    if (!firmware_copy_configured()) return G2D_UNSUPPORTED;
+    if (!owns(surface) || !framebuffer || (reinterpret_cast<uintptr_t>(framebuffer) & 3) ||
+        !regions || !count || count > G2D_DISPLAY_MAX_REGIONS)
+        return G2D_INVALID;
+    G2DStatus result = idle();
+    if (result != G2D_OK) return result;
+    uint32_t words[10 * G2D_DISPLAY_MAX_REGIONS + 2]{};
+    IntelBltEncoder encoder(IntelGeneration::Skylake, words, sizeof(words) / sizeof(words[0]));
+    uint64_t copied_bytes = 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &rect = regions[i];
+        result = encoder.copy(firmware_copy_, rect.x, rect.y, surface->linear, rect);
+        if (result != G2D_OK) return result;
+        copied_bytes += g2d_damage_pixels(rect) * 4;
+    }
+    const auto binding_current = [&] {
+        if (!firmware_aperture_current() || !firmware_copy_linear()) return false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &rect = regions[i];
+            const uint64_t first = uint64_t(rect.y) * firmware_copy_.pitch + uint64_t(rect.x) * 4;
+            const uint64_t last = first + uint64_t(rect.height - 1) * firmware_copy_.pitch + rect.width * 4 - 1;
+            if (!firmware_pages_match(first, last)) return false;
+        }
+        return true;
+    };
+    if (!binding_current() || present_sequence_ == ~uint64_t(0)) return lose(G2D_DEVICE_LOST);
+    result = encoder.finish(false);
+    if (result != G2D_OK) return result;
+    GraphicsPerfScope copy(GFXPERF_INTEL_COPY);
+    const G2DDriverFence ticket{~uint64_t(93), ++present_sequence_};
+    result = submit(words, encoder.count(), ticket);
+    if (result == G2D_PENDING) result = wait(ticket);
+    if (result == G2D_OK && !binding_current()) result = lose(G2D_DEVICE_LOST);
+    if (result == G2D_OK && !output_verified_)
+    {
+        const uint32_t samples = verify_scanout_copy(*surface, framebuffer, firmware_copy_.pitch, false, regions, count);
+        output_verified_ = samples != 0;
+        if (!output_verified_) result = lose(G2D_DEVICE_LOST);
+        report_first_present("gop", result, firmware_copy_, count, samples);
+    }
+    copy.finish(result == G2D_OK, result == G2D_OK ? copied_bytes : 0);
     return result;
 }
 
@@ -600,6 +789,13 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface, const G2DRect *regions, uin
     IntelBltEncoder encoder(IntelGeneration::Skylake, words, sizeof(words) / sizeof(words[0]));
     if (initialize_scanout)
     {
+        if (gen95_)
+        {
+            // As with a newly created render target, retire the CPU zeroing
+            // before BLT writes into the allocation for the first time.
+            const auto &memory = display_.scanout_memory(back);
+            synchronize(memory.data, memory.bytes, memory.bytes, 1, flushopt_);
+        }
         IntelLinearSurface padded_target = target, padded_scanout = display_.scanout(back);
         padded_target.width = padded_scanout.width = target.pitch / 4;
         result = encoder.copy(padded_scanout, 0, 0, padded_target,
@@ -618,11 +814,33 @@ G2DStatus SkylakeGpu::present(IntelSurface *surface, const G2DRect *regions, uin
     if (result == G2D_OK || result == G2D_PENDING) result = wait(ticket);
     copy_performance.finish(result == G2D_OK, result == G2D_OK ? copied_bytes : 0);
     if (result != G2D_OK) return result;
+    const bool verify_output = gen95_ && !output_verified_;
+    uint32_t samples = 0;
+    if (verify_output)
+    {
+        samples = verify_scanout_copy(*surface, display_.scanout_memory(back).data, target.pitch, true,
+                                      damage.regions, damage.count);
+        if (!samples)
+        {
+            // A copy fence only proves command retirement. Keep the original
+            // front latched until the private back buffer has matching pixels.
+            report_first_present("scanout", G2D_DEVICE_LOST, target, damage.count, 0);
+            return lose(G2D_DEVICE_LOST);
+        }
+    }
     if (initialize_scanout) display_.mark_scanout_initialized(back);
     result = display_.validate();
     GraphicsPerfScope flip_performance(GFXPERF_INTEL_FLIP);
     if (result == G2D_OK) result = display_.flip_to_scanout(back);
-    if (result == G2D_OK) scanout_damage_[back] = {};
+    if (result == G2D_OK)
+    {
+        if (verify_output)
+        {
+            output_verified_ = true;
+            report_first_present("scanout", G2D_OK, target, damage.count, samples);
+        }
+        scanout_damage_[back] = {};
+    }
     flip_performance.finish(result == G2D_OK);
     performance.finish(result == G2D_OK);
     return result == G2D_DEVICE_LOST || result == G2D_TIMED_OUT ? lose(result) : result;

@@ -442,10 +442,10 @@ struct FakeDevice
         assert(!live && !active);
     }
 
-    void install_native(bool damage_aware = false, bool region_lists = false)
+    void install_native(bool damage_aware = false, bool region_lists = false, uint64_t extra_caps = 0)
     {
         G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "native-test-device",
-                           G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE};
+                           G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | extra_caps};
         G2DDriverOps3 callbacks{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), ops(), enqueue_batch,
                                 damage_aware ? upload_region : nullptr, region_lists ? upload_regions : nullptr};
         assert(g2d_register_driver3(&desc, &callbacks, this) == G2D_OK);

@@ -1,5 +1,8 @@
 #include "intel_skylake_backend.h"
+#include <graphics/accel2d_damage.h>
 #include <graphics/cadence_policy.h>
+#include <graphics/diagnostic_log.h>
+#include <graphics/perf.h>
 
 extern void      write_serial_fmt(const char *, ...);
 extern "C" void *malloc(__SIZE_TYPE__);
@@ -72,10 +75,10 @@ Region clip(const G2DDriverOperation &op)
 
 } // namespace
 
-G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport)
+G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95)
 {
     if (checked_ || device_.healthy() || pending_.sequence) return G2D_BUSY;
-    G2DStatus result = device_.start(pci, transport);
+    G2DStatus result = device_.start(pci, transport, gen95);
     write_serial_fmt("gpu skylake: device start status=%d\n", int(result));
     if (result != G2D_OK)
     {
@@ -148,8 +151,10 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
 G2DStatus SkylakeBackend::install()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
+    const char *const name = device_.gen95() ? (render_checked_ ? "Intel Gen9.5 RCS/BLT" : "Intel Gen9.5 BLT") :
+                            render_checked_ ? "Intel Skylake RCS/BLT" : "Intel Skylake BLT";
     const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc),
-                             render_checked_ ? "Intel Skylake RCS/BLT" : "Intel Skylake BLT",
+                             name,
                              G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0) |
                                  (render_checked_ && peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
     const G2DDriverOps3 ops{
@@ -192,16 +197,88 @@ G2DStatus SkylakeBackend::query(void *context, const G2DCommand *command)
 G2DStatus SkylakeBackend::configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical)
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
+    if (firmware_output_.pixels) return G2D_BUSY;
     return device_.configure_display(desc, aperture_physical);
 }
 
 G2DStatus SkylakeBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
-    if (!device_.display_configured()) return G2D_UNSUPPORTED;
+    if (!device_.display_configured() && !firmware_output_.pixels) return G2D_UNSUPPORTED;
     const G2DDisplayRegionOps ops{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
                                   present_regions};
     return g2d_register_display(this, &ops.display);
+}
+
+G2DStatus SkylakeBackend::install_firmware_display(const G2DSurfaceView &framebuffer, uint64_t aperture_physical)
+{
+    if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
+    if (!device_.gen95() || !render_checked_ || device_.display_configured()) return G2D_UNSUPPORTED;
+    if (firmware_output_.pixels) return G2D_BUSY;
+    if (!(framebuffer.access & G2D_ACCESS_WRITE)) return G2D_INVALID;
+    auto result = g2d_surface_wrap(&firmware_output_, &framebuffer.desc, framebuffer.pixels, framebuffer.bytes,
+                                   G2D_ACCESS_WRITE);
+    if (result != G2D_OK) return result;
+    if (!(reinterpret_cast<uintptr_t>(firmware_output_.pixels) & 3) &&
+        firmware_output_.desc.stride_bytes <= firmware_output_.bytes / firmware_output_.desc.height)
+    {
+        const auto copy = device_.configure_firmware_copy(firmware_output_.desc, aperture_physical);
+        if (copy == G2D_DEVICE_LOST || copy == G2D_TIMED_OUT)
+        {
+            firmware_output_ = {};
+            return copy;
+        }
+    }
+    result = install_display();
+    if (result != G2D_OK)
+    {
+        device_.clear_firmware_copy();
+        firmware_output_ = {};
+    }
+    return result;
+}
+
+G2DStatus SkylakeBackend::present_firmware(IntelSurface *surface, const G2DRect *regions, uint32_t count)
+{
+    const auto &output = firmware_output_.desc;
+    if (surface->desc.width != output.width || surface->desc.height != output.height ||
+        surface->desc.format != output.format || surface->desc.alpha_mode != output.alpha_mode)
+        return G2D_UNSUPPORTED;
+
+    const G2DRect full{0, 0, output.width, output.height};
+    if (!regions && count == 1) regions = &full; // The legacy full-present callback passes no rectangle.
+    if (!regions || !count || count > G2D_DISPLAY_MAX_REGIONS) return G2D_INVALID;
+    if (firmware_device_copy())
+    {
+        GraphicsPerfScope performance(GFXPERF_INTEL_PRESENT);
+        const auto result = device_.present_firmware_copy(surface, firmware_output_.pixels, regions, count);
+        performance.finish(result == G2D_OK);
+        return result;
+    }
+    G2DSurfaceView patches[G2D_DISPLAY_MAX_REGIONS]{};
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &rect = regions[i];
+        if (!g2d_damage_valid(rect, output)) return G2D_INVALID;
+        const uint64_t offset = uint64_t(rect.y) * output.stride_bytes + uint64_t(rect.x) * 4;
+        const G2DSurfaceDesc desc{rect.width, rect.height, output.stride_bytes, output.format, output.alpha_mode};
+        const auto result = g2d_surface_wrap(&patches[i], &desc,
+                                             static_cast<uint8_t *>(firmware_output_.pixels) + offset,
+                                             firmware_output_.bytes - offset, G2D_ACCESS_WRITE);
+        if (result != G2D_OK) return result;
+    }
+    GraphicsPerfScope performance(GFXPERF_INTEL_PRESENT);
+    G2DStatus result = G2D_OK;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        result = device_.download(surface, regions[i], patches[i]);
+        if (result != G2D_OK) break;
+        bytes += g2d_damage_pixels(regions[i]) * 4;
+    }
+    __asm__ volatile("sfence" ::: "memory"); // Complete writes to the firmware aperture before acknowledgement.
+    performance.finish(result == G2D_OK, bytes);
+    return result;
 }
 
 G2DStatus SkylakeBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
@@ -225,6 +302,7 @@ G2DStatus SkylakeBackend::present_regions(void *context, void *object, const G2D
         desc->stride_bytes != surface->desc.stride_bytes)
         return G2D_INVALID;
     if (self.pending_.sequence) return G2D_BUSY;
+    if (self.firmware_output_.pixels) return self.present_firmware(surface, regions, count);
     return self.device_.present(surface, regions, count);
 }
 
@@ -512,7 +590,8 @@ G2DStatus SkylakeBackend::encode_compute(const G2DDriverOperation *operations, u
                                         static_cast<uint8_t *>(heap.data) + group_offset};
         uint32_t                  count_words{};
         const auto                status =
-            intel_skylake_compute(state, dispatch, words + used, capacity - used, &count_words, page & 15U);
+            intel_skylake_compute(state, dispatch, words + used, capacity - used, &count_words, page & 15U,
+                                   device_.render_threads());
         if (status == G2D_OK)
         {
             used += count_words;
@@ -769,6 +848,7 @@ G2DStatus SkylakeBackend::stop()
     G2DStatus result                            = device_.stop();
     if (result == G2D_OK)
     {
+        firmware_output_ = {};
         scratch_[0] = scratch_[1] = nullptr;
         render_test_[0] = render_test_[1] = nullptr;
         pending_                          = {};

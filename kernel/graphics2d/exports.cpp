@@ -58,3 +58,4 @@ EXPORT_SYMBOL(gfx_retained_image_from_surface);
 EXPORT_SYMBOL(gfx_retained_image_retain);
 EXPORT_SYMBOL(gfx_retained_image_release);
 EXPORT_SYMBOL(gfx_retained_image_surface);
+EXPORT_SYMBOL(gfx_retained_image_can_recycle);
