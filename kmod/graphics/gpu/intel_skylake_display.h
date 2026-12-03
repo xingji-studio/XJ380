@@ -12,7 +12,7 @@ class SkylakeBootDisplay {
     G2DStatus configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
                         uint32_t table_bytes, IntelGgtt &arena,
                         const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false,
-                        bool check_psr2 = false);
+                        bool gen95 = false);
     G2DStatus validate() const;
     G2DStatus flip_to_scanout(uint32_t index);
     G2DStatus restore_firmware();
@@ -75,7 +75,7 @@ class SkylakeBootDisplay {
     IntelGgtt         *arena_{};
     volatile uint64_t *table_{};
     uint64_t          *entries_{};
-    uint32_t           first_{}, pages_{}, register_count_{}, front_{~uint32_t(0)};
+    uint32_t           first_{}, pages_{}, pipe_offset_{}, register_count_{}, front_{~uint32_t(0)};
     bool               flip_uncertain_{};
     bool               scanout_initialized_[2]{};
     Register           registers_[40]{};

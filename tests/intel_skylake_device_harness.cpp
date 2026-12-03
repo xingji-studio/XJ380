@@ -56,7 +56,7 @@ struct Device
     bool                                 freeze_module_clock{}, regress_module_clock{};
     uint64_t                             frozen_module_clock{};
     bool                                 fail_mixed_preparation{};
-    bool                                 cursor_stalled{};
+    bool                                 vblank_stalled{};
     std::array<uint32_t, 64>             pci{};
     std::vector<uint32_t>                mmio;
     std::map<uint32_t, uint32_t>         registers;
@@ -83,6 +83,8 @@ struct Device
     uint64_t scanout_dma_bytes{};
     unsigned scanout_dma_rejections{};
     bool     refuse_flip{}, corrupt_blt_output{};
+    bool     drop_display_power_on_flip{};
+    uint32_t display_pipe{};
     uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
     uint32_t live_reserved{};
     uint32_t complete_after_head_reads{}, sleep_calls{};
@@ -145,18 +147,20 @@ struct Device
 
     uint64_t firmware_display(uint32_t width = 23, uint32_t height = 17, uint32_t pitch = 128,
                               uint32_t format = G2D_RGBA8888, uint32_t page_offset = 0,
-                              uint32_t ggtt_offset = 8U * 1024 * 1024)
+                              uint32_t ggtt_offset = 8U * 1024 * 1024, uint32_t pipe = 0)
     {
+        display_pipe = pipe;
+        const uint32_t offset = pipe * 0x1000;
         firmware.assign(page_offset + uint64_t(pitch) * height, 0xa7);
-        registers[0x70180] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
-        registers[0x70188] = pitch / 64;
-        registers[0x70190] = (height - 1) << 16 | (width - 1);
-        registers[0x7019c] = ggtt_offset;
-        registers[0x701a4] = 0;
-        registers[0x701ac] = ggtt_offset;
-        registers[0x6001c] = (width - 1) << 16 | (height - 1);
+        registers[0x70180 + offset] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
+        registers[0x70188 + offset] = pitch / 64;
+        registers[0x70190 + offset] = (height - 1) << 16 | (width - 1);
+        registers[0x7019c + offset] = ggtt_offset;
+        registers[0x701a4 + offset] = 0;
+        registers[0x701ac + offset] = ggtt_offset;
+        registers[0x6001c + offset] = (width - 1) << 16 | (height - 1);
         registers[0x43208] = registers[0x6f800] = registers[0x6f840] = registers[0x203c] = 0;
-        registers[0x70080] = registers[0x70280] = registers[0x70380] = 0;
+        registers[0x70080 + offset] = registers[0x70280 + offset] = registers[0x70380 + offset] = 0;
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
             table[ggtt_offset / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
         original = table;
@@ -187,9 +191,11 @@ struct Device
         if ((offset >= 0x70000 && offset < 0x71000) || offset == 0x43208 || offset == 0x6f800 || offset == 0x6f840)
             assert(device.registers[0x45400] & (1U << 28));
         if ((offset >= 0x71000 && offset < 0x73000) || offset == 0x60800 || offset == 0x60840 || offset == 0x61800 ||
-            offset == 0x61840 || offset == 0x62800 || offset == 0x62840)
+            offset == 0x61840 || offset == 0x62800 || offset == 0x62840 || offset == 0x6101c || offset == 0x6201c ||
+            offset == 0x68980 || offset == 0x68a80 || offset == 0x69180)
             assert(device.registers[0x45400] & (1U << 30));
-        return device.registers[offset] | (offset == 0x701ac ? device.live_reserved : 0);
+        assert(offset != 0x69280); // Pipe C only has one scaler.
+        return device.registers[offset] | (offset == 0x701ac + device.display_pipe * 0x1000 ? device.live_reserved : 0);
     }
 
     static void write(void *context, uint32_t offset, uint32_t value)
@@ -206,10 +212,17 @@ struct Device
             return;
         }
         assert(device.registers[kAck] & 1);
-        if (offset == 0x7019c)
+        if (offset == 0x7019c || offset == 0x7119c || offset == 0x7219c)
         {
+            assert(offset == 0x7019c + device.display_pipe * 0x1000);
+            assert(!device.display_pipe || (device.registers[0x45400] & (1U << 30)));
             assert(!(value & ((256U * 1024) - 1)));
             device.registers[offset] = value;
+            if (device.drop_display_power_on_flip)
+            {
+                device.registers[0x45400] &= ~(1U << 30);
+                return;
+            }
             if (device.refuse_flip)
             {
                 device.flip_polls_remaining = 0;
@@ -221,7 +234,7 @@ struct Device
                 device.flip_polls_remaining = device.flip_delay_polls;
                 return;
             }
-            device.registers[0x701ac] = value;
+            device.registers[offset + 0x10] = value;
             return;
         }
         if (offset == kFlush)
@@ -302,13 +315,14 @@ struct Device
         ++device.sleep_calls;
         const auto old_clock  = device.clock;
         device.clock         += ns;
-        if (!device.cursor_stalled && old_clock / 16666666 != device.clock / 16666666)
+        if (!device.vblank_stalled && old_clock / 16666666 != device.clock / 16666666)
         {
-            ++device.registers[0x70040];
-            device.registers[0x700ac] = device.registers[0x70084];
+            const uint32_t offset = device.display_pipe * 0x1000;
+            ++device.registers[0x70040 + offset];
+            device.registers[0x700ac + offset] = device.registers[0x70084 + offset];
         }
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
-            device.registers[0x701ac] = device.flip_target;
+            device.registers[0x701ac + device.display_pipe * 0x1000] = device.flip_target;
         if (device.autonomous_latency)
             device.complete_ready();
         else
@@ -348,7 +362,7 @@ struct Device
     std::vector<uint8_t> visible_scanout()
     {
         std::vector<uint8_t> result(firmware.size());
-        const uint64_t       address = registers[0x701ac];
+        const uint64_t       address = registers[0x701ac + display_pipe * 0x1000];
         for (uint64_t offset = 0; offset < result.size();)
         {
             uint32_t bytes = uint32_t(4096 - (address + offset) % 4096);
@@ -1122,12 +1136,13 @@ void resident_device_frames(uint32_t format)
     assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
 }
 
-void managed_backend(bool render, bool firmware_output = false, const Gen95Board *gen95 = nullptr)
+void managed_backend(bool render, bool firmware_output = false, const Gen95Board *gen95 = nullptr, uint32_t pipe = 0)
 {
     extern bool graphics_perf_test_enabled;
     Device      d;
     if (render) d.registers[0x229c] = 0;
-    const auto aperture = d.firmware_display(83, 37, 384);
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 0, 8U * 1024 * 1024, pipe);
+    if (pipe) d.flip_delay_polls = 3;
     if (firmware_output) d.registers[0x70180] &= ~(1U << 31);
     gpu::SkylakeBackend backend;
     auto                io = d.io();
@@ -1374,8 +1389,8 @@ void managed_backend(bool render, bool firmware_output = false, const Gen95Board
     if (gen95)
     {
         assert(d.registers[0x4090] == 5 && d.registers[0x940c] == 0x4010 && d.registers[0x4ab8] == 0x40);
-        std::printf("PASS Gen9.5 pci=%04x threads=%u rpcs=%08x resident batches and native display\n",
-                    pci.device, gen95->threads, gen95->rpcs);
+        std::printf("PASS Gen9.5 pci=%04x threads=%u rpcs=%08x resident batches and native display pipe=%c\n",
+                    pci.device, gen95->threads, gen95->rpcs, int('A' + pipe));
     }
     g2d_surface_release(src);
     g2d_surface_release(dst);
@@ -2141,9 +2156,9 @@ void independent_cursor_and_primary(bool render)
     assert(gpu.update_cursor(image, 2, 2, 32, 16, true) == G2D_OK);
     assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
     const auto pinned = d.memory.size();
-    d.cursor_stalled  = true;
+    d.vblank_stalled  = true;
     assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
-    d.cursor_stalled = false;
+    d.vblank_stalled = false;
     assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
 }
@@ -2620,6 +2635,59 @@ void gen95_ggtt_firmware_reservations(const Gen95Board &board)
     std::puts("PASS Gen9.5 excludes absent GOP pages, preserves foreign guards and rejects an exhausted GGTT");
 }
 
+void gen95_secondary_pipe_recovery(const Gen95Board &board)
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 0, 8U * 1024 * 1024, 1);
+    const auto original = d.visible_scanout();
+    const auto pci = d.set_gen95(board);
+    auto io = d.io();
+    gpu::SkylakeGpu gpu;
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(pci, &io, true) == G2D_OK);
+    const auto writes = d.writes;
+    const auto allocations = d.allocations;
+    const uint32_t enabled = 1U << 31;
+    for (const auto &[reg, bad] : std::array<std::array<uint32_t, 2>, 9>{{
+             {0x45400, 1U << 28},                  // No reads into the unpowered well.
+             {0x711ac, d.registers[0x711ac] + 4096}, // Live base differs from the boot framebuffer.
+             {0x6101c, d.registers[0x6101c] ^ 1},   // Pipe B source size differs.
+             {0x68980, enabled}, {0x68a80, enabled}, // Both B scalers must be disabled.
+             {0x71280, enabled},                   // An overlay on the selected pipe.
+             {0x70080, 0x27},                      // A cursor on Pipe A.
+             {0x70180, d.registers[0x71180]},       // Another enabled primary.
+             {0x72380, enabled},                   // A plane on Pipe C.
+         }})
+    {
+        const auto saved = d.registers[reg];
+        d.registers[reg] = bad;
+        assert(gpu.configure_display(desc, aperture) == G2D_UNSUPPORTED);
+        assert(d.writes == writes && d.allocations == allocations);
+        d.registers[reg] = saved;
+    }
+    d.vblank_stalled = true;
+    assert(gpu.configure_display(desc, aperture) == G2D_UNSUPPORTED);
+    assert(d.writes == writes && d.allocations == allocations);
+    d.vblank_stalled = false;
+    assert(gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *surface{};
+    std::vector<uint8_t> pixels(d.firmware.size(), 0x93);
+    G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.create(desc, &surface) == G2D_OK && gpu.upload(surface, input) == G2D_OK);
+    d.drop_display_power_on_flip = true;
+    assert(gpu.present(surface) == G2D_DEVICE_LOST && d.visible_scanout() == original);
+    const size_t pinned = d.memory.size();
+    assert(gpu.stop() == G2D_DEVICE_LOST && pinned && d.memory.size() == pinned);
+    d.registers[0x45400] |= 1U << 30;
+    d.drop_display_power_on_flip = false;
+    d.vblank_stalled = true;
+    assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
+    d.vblank_stalled = false;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == original && gpu.firmware_output_preserved());
+    puts("PASS Gen9.5 Pipe B rejects ambiguous or stalled output and pins scanout through power loss");
+}
+
 void gen95_backend(void (*live_draws)(const char *) = nullptr)
 {
     GpuPciDevice id{};
@@ -2651,7 +2719,12 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
         {0x593b, 6, 0x0e800000, {0xff000000, 0xff000000, 0xff000000}, 504, 0x80058088, 0x02000105, 0x4010, 0x40},
         {0x9bc8, 3, 0x02800000, {0xff000000, 0, 0}, 168, 0x80000088, 0x02000005, 0x4010, 0x40},
     };
+    // Fail first on the product registration and end-to-end scanout path if
+    // firmware's single active primary on another pipe is rejected.
+    managed_backend(true, false, &boards[2], 1);
+    managed_backend(true, false, &boards[1], 2);
     for (const auto &board : boards) managed_backend(true, false, &board);
+    gen95_secondary_pipe_recovery(boards[2]);
     gen95_ggtt_firmware_reservations(boards[2]);
     gen95_firmware_composition(boards[2], Gen95Gop::Psr2, live_draws);
     gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
