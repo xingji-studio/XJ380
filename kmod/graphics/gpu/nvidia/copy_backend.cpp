@@ -237,9 +237,12 @@ G2DStatus NvidiaCopyBackend::probe_deferred_console()
 G2DStatus NvidiaCopyBackend::install_display()
 {
     if (!display_.framebuffer.pixels) return G2D_UNSUPPORTED;
-    const G2DDisplayRegionOps ops{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
-                                 present_regions};
-    return g2d_register_display(this, &ops.display);
+    // Permanent GOP output stages all split copies before touching the display.
+    // A console alias or pending transition cannot offer that same guarantee.
+    const uint32_t flags = !native_display() && !deferred_console_.bytes ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U;
+    const G2DDisplayRegionOps2 ops{
+        {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions}, flags};
+    return g2d_register_display(this, &ops.region.display);
 }
 
 G2DStatus NvidiaCopyBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
@@ -270,10 +273,12 @@ G2DStatus NvidiaCopyBackend::present_regions(void *context, void *object, const 
         return G2D_UNSUPPORTED;
     if (self.ticket_.sequence) return G2D_BUSY;
     const auto pixels = surface->pixels(0, 0);
+    const bool fixed_gop = !self.native_display() && !self.deferred_console_.bytes;
     for (;;)
     {
         const auto status = present_scanout(self.channel_, self.display_, pixels, regions, count);
-        if (status != G2D_OK) return status;
+        if (status != G2D_OK)
+            return status == G2D_NO_MEMORY && fixed_gop ? G2D_BUSY : status;
         if (self.display_verified_) break;
 
         const auto verification = verify_scanout_pixels(self.channel_, self.display_, pixels, regions, count);

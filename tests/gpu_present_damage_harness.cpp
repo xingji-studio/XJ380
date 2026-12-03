@@ -37,6 +37,13 @@ enum class Output
     Lost
 };
 
+enum class ScenePatchRetry
+{
+    None,
+    Render,
+    Present
+};
+
 struct G2DFence
 {
     G2DSurface *surface{};
@@ -77,14 +84,25 @@ struct TestDisplayState
     G2DFence               *pending{};
     G2DSurface             *composed_surface{}, *overlay_surface{}, *overlay_output{};
     G2DSurface             *composed_patch_surfaces[G2D_DISPLAY_MAX_REGIONS]{};
-    G2DFence               *overlay_pending{}, *pending_optional_overlay{};
+    G2DFence               *overlay_pending{}, *pending_overlay_merge{};
     G2DDamage               composed_damage{};
     uint64_t                composed_damage_generation{}, overlay_framebuffer_generation{}, overlay_present_generation{};
     bool                    composed_resync_requested{}, overlay_output_pending{};
-    bool                    composed_present_waiting{}, overlay_merge_optional{};
+    bool                    composed_present_waiting{}, retain_overlay_merge{};
     bool                    composed_update_active{}, composed_full_active{};
     bool                    overlay_output_valid{};
-    struct { G2DFence *merge{}; } direct_overlay;
+    struct
+    {
+        G2DCommand      commands[G2D_DISPLAY_MAX_REGIONS]{};
+        uint64_t        previous_generation{};
+        uint32_t        count{};
+        ScenePatchRetry phase{};
+    } scene_patch_retry;
+    struct
+    {
+        G2DFence         *merge{}, *present{};
+        GraphicsPerfStamp performance{};
+    } direct_output;
     bool                    cpu_rebuild_pending{};
     uint64_t                cpu_rebuild_generation{};
     GraphicsPerfStamp        pending_performance{};
@@ -207,8 +225,14 @@ G2DStatus g2d_fence_poll(G2DFence *fence)
 {
     return fence->status;
 }
+G2DStatus g2d_fence_cancel(G2DFence *)
+{
+    assert(false); // This fixture only submits the legacy mirror.
+    return G2D_INVALID;
+}
 void g2d_fence_release(G2DFence *fence)
 {
+    if (!fence) return;
     assert(fence == &completion && fence->surface);
     g2d_surface_unreserve(fence->surface);
     g2d_surface_release(fence->surface);

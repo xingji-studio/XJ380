@@ -34,6 +34,8 @@ void g2d_platform_sleep(uint64_t ns);
 
 namespace {
 using Bytes = std::vector<uint8_t>;
+thread_local size_t scanout_heap_limit = size_t(-1);
+thread_local size_t scanout_heap_requested{};
 
 template <class T>
 T read(const uint8_t *data, size_t offset)
@@ -2454,22 +2456,53 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     assert(model.sequence_writes == 3 * notifications && session.can_submit() && !model.rm_freed);
     compare_output();
 
-    // Compact staging requires multiple CE batches for these disjoint,
-    // offset regions. The complete success case checks all untouched pixels
-    // and padding as well as the changed rows across the batch boundary.
+    // Compact DMA requires two CE batches even though only narrow strips
+    // have changed. The model budgets heap for the changed pixels alone.
     const bool split_hybrid = !native && failure == ReadbackFailure::ReadbackAllocation;
-    constexpr G2DRect large_first{19, 23, 960, 180}, large_second{43, 278, 922, 205};
-    constexpr uint32_t large_bytes = (960 * 180 + 922 * 205) * 4;
+    constexpr G2DRect large_first{3, 9, 180, 520}, large_second{818, 3, 197, 534};
+    constexpr uint32_t large_bytes = (large_first.width * large_first.height +
+                                      large_second.width * large_second.height) * 4;
+    constexpr uint32_t sparse_bounds = (large_second.x + large_second.width - large_first.x) *
+                                       large_second.height * 4;
     static_assert(large_bytes > kCopyStagingBytes && large_bytes < 2 * kCopyStagingBytes);
+    static_assert(sparse_bounds > large_bytes * 2);
     if (split_hybrid)
     {
+        const auto limited_present = [&](size_t budget, G2DStatus expected) {
+            G2DFence *present = queue_present();
+            scanout_heap_requested = 0;
+            scanout_heap_limit = budget;
+            drain(present, expected, 0);
+            scanout_heap_limit = size_t(-1);
+            return scanout_heap_requested;
+        };
         const G2DCommand disjoint[]{fill(large_first, {5, 96, 144, 202}), fill(large_second, {18, 91, 157, 241})};
         compose(disjoint, 2);
         submits = model.writes;
         copied = model.copied_bytes;
-        drain(queue_present(), G2D_OK, 0);
+        assert(limited_present(large_bytes, G2D_OK) == large_bytes);
         assert(model.writes - submits == 2 && model.copied_bytes - copied == large_bytes);
         compare_output();
+
+        // Two overlapping rectangles can share a smaller bounding layout.
+        // Failing before submission must keep both the visible image and the
+        // exact damage history for a retry with the original resident scene.
+        constexpr G2DRect one{19, 23, 545, 294}, two{43, 86, 560, 311};
+        constexpr uint32_t overlapping_bytes = (one.width * one.height + two.width * two.height) * 4;
+        constexpr uint32_t overlapping_bounds = (two.x + two.width - one.x) * (two.y + two.height - one.y) * 4;
+        static_assert(overlapping_bounds > kCopyStagingBytes && overlapping_bounds < overlapping_bytes);
+        const G2DCommand overlapping[]{fill(one, {115, 36, 74, 255}), fill(two, {213, 191, 86, 255})};
+        compose(overlapping, 2);
+        const Bytes before_busy = model.console;
+        submits = model.writes;
+        copied = model.copied_bytes;
+        assert(limited_present(overlapping_bounds - 1, G2D_BUSY) == overlapping_bounds);
+        assert(model.writes == submits && model.console == before_busy && g2d_driver_capabilities());
+        assert(limited_present(overlapping_bounds, G2D_OK) == overlapping_bounds);
+        assert(model.writes - submits == 2 && model.copied_bytes - copied == overlapping_bytes);
+        compare_output();
+        printf("PASS NVIDIA hybrid heap architecture=%u sparse=%u previous_bounds=%u overlapping=%u "
+               "retry_without_full_copy=1\n", unsigned(architecture), large_bytes, sparse_bounds, overlapping_bounds);
     }
 
     const Bytes last_visible = model.console;
@@ -3032,6 +3065,18 @@ void rejected_graphics(Case scenario, const char *stage, G2DStatus status,
     assert(g2d_unregister_driver(&backend) == G2D_OK && m.rm_freed && m.dma.empty());
 }
 } // namespace
+
+extern "C" void *__real_malloc(size_t bytes);
+
+extern "C" void *__wrap_malloc(size_t bytes)
+{
+    if (scanout_heap_limit != size_t(-1))
+    {
+        scanout_heap_requested = std::max(scanout_heap_requested, bytes);
+        if (bytes > scanout_heap_limit) return nullptr;
+    }
+    return __real_malloc(bytes);
+}
 
 void write_serial_fmt(const char *, ...) {}
 

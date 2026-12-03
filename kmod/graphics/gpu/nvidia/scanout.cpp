@@ -128,13 +128,18 @@ G2DStatus present_native(CopyChannel &copy, const Scanout &output, CopyPixels so
     return copy.submit_and_wait(batch).status;
 }
 
+struct PixelRows
+{
+    uint64_t offset, stride;
+};
+
 G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, CopyPixels source,
-                              const G2DRect *regions, uint32_t count, uint8_t *pixels, uint64_t stride,
-                              uint32_t origin_x, uint32_t origin_y)
+                              const G2DRect *regions, uint32_t count, uint8_t *pixels, const PixelRows *output)
 {
     struct Transfer
     {
-        uint32_t x, y, pitch, height, offset;
+        PixelRows rows;
+        uint32_t pitch, height, staging_offset;
     };
     uint32_t region = 0, row = 0;
     while (region < count)
@@ -153,7 +158,9 @@ G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, Co
             const CopyPixels target{readback.gpu_va + used, uint64_t(pitch) * height, pitch};
             const auto status = batch.blit(at(source, x, y), target, rect.width, height);
             if (status != G2D_OK) return status;
-            transfers[transfers_count++] = {x, y, pitch, height, used};
+            transfers[transfers_count++] = {
+                {output[region].offset + uint64_t(row) * output[region].stride, output[region].stride},
+                pitch, height, used};
             used += pitch * height;
             row += height;
             if (row == rect.height)
@@ -167,9 +174,9 @@ G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, Co
         for (uint32_t i = 0; i < transfers_count; ++i)
         {
             const auto &span = transfers[i];
-            auto *output = pixels + uint64_t(span.y - origin_y) * stride + uint64_t(span.x - origin_x) * 4;
+            auto *target = pixels + span.rows.offset;
             for (uint32_t y = 0; y < span.height; ++y)
-                readback.read(output + uint64_t(y) * stride, span.offset + y * span.pitch, span.pitch);
+                readback.read(target + uint64_t(y) * span.rows.stride, span.staging_offset + y * span.pitch, span.pitch);
         }
     }
     return G2D_OK;
@@ -181,43 +188,64 @@ G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, C
     const auto readback = copy.transfer_buffer();
     if (readback.bytes < uint64_t(framebuffer.desc.width) * 4) return G2D_INVALID;
 
+    auto *pixels = static_cast<uint8_t *>(framebuffer.pixels);
+    const uint64_t stride = framebuffer.desc.stride_bytes;
+    PixelRows framebuffer_rows[G2D_DISPLAY_MAX_REGIONS];
     G2DRect bounds{};
     uint64_t bytes_to_read = 0;
     for (uint32_t i = 0; i < count; ++i)
     {
-        bounds = g2d_damage_bounds(bounds, regions[i]);
-        bytes_to_read += g2d_damage_pixels(regions[i]) * 4;
+        const auto &rect = regions[i];
+        framebuffer_rows[i] = {uint64_t(rect.y) * stride + uint64_t(rect.x) * 4, stride};
+        bounds = g2d_damage_bounds(bounds, rect);
+        bytes_to_read += g2d_damage_pixels(rect) * 4;
     }
-    auto *pixels = static_cast<uint8_t *>(framebuffer.pixels);
-    const uint64_t stride = framebuffer.desc.stride_bytes;
     G2DStatus status;
     if (bytes_to_read <= readback.bytes)
     {
         // A single CE batch retires before the first visible store.
-        status = read_hybrid_regions(copy, readback, source, regions, count, pixels, stride, 0, 0);
+        status = read_hybrid_regions(copy, readback, source, regions, count, pixels, framebuffer_rows);
     }
     else
     {
         // Compact DMA staging can be reused several times for one present.
         // Save each completed batch in ordinary memory until all CE fences
         // succeed. A failed or late batch cannot expose a partial frame.
-        const uint64_t staged_stride = uint64_t(bounds.width) * 4;
-        const uint64_t staged_bytes = staged_stride * bounds.height;
+        // Pack far-apart rectangles without the intervening pixels. If
+        // rectangles overlap enough, keep a smaller shared bounding layout.
+        const uint64_t bounds_stride = uint64_t(bounds.width) * 4;
+        const uint64_t bounds_bytes  = bounds_stride * bounds.height;
+        const bool     packed       = bytes_to_read < bounds_bytes;
+        const uint64_t staged_bytes = packed ? bytes_to_read : bounds_bytes;
         if (staged_bytes > kMaxScanoutBytes) return G2D_UNSUPPORTED;
         auto *staged = static_cast<uint8_t *>(malloc(staged_bytes));
         if (!staged) return G2D_NO_MEMORY;
-        status = read_hybrid_regions(copy, readback, source, regions, count, staged, staged_stride, bounds.x, bounds.y);
+        PixelRows staging_rows[G2D_DISPLAY_MAX_REGIONS];
+        uint64_t offset = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &rect = regions[i];
+            if (packed)
+            {
+                const uint64_t pitch = uint64_t(rect.width) * 4;
+                staging_rows[i]      = {offset, pitch};
+                offset += pitch * rect.height;
+            }
+            else
+                staging_rows[i] = {uint64_t(rect.y - bounds.y) * bounds_stride + uint64_t(rect.x - bounds.x) * 4,
+                                   bounds_stride};
+        }
+        status = read_hybrid_regions(copy, readback, source, regions, count, staged, staging_rows);
         if (status == G2D_OK)
         {
             for (uint32_t i = 0; i < count; ++i)
             {
                 const auto &rect = regions[i];
                 const uint32_t pitch = rect.width * 4;
-                const auto *input = staged + uint64_t(rect.y - bounds.y) * staged_stride +
-                                    uint64_t(rect.x - bounds.x) * 4;
-                auto *output = pixels + uint64_t(rect.y) * stride + uint64_t(rect.x) * 4;
+                const auto *input = staged + staging_rows[i].offset;
+                auto *output = pixels + framebuffer_rows[i].offset;
                 for (uint32_t y = 0; y < rect.height; ++y)
-                    memcpy(output + uint64_t(y) * stride, input + uint64_t(y) * staged_stride, pitch);
+                    memcpy(output + uint64_t(y) * stride, input + uint64_t(y) * staging_rows[i].stride, pitch);
             }
         }
         free(staged);

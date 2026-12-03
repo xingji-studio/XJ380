@@ -44,7 +44,7 @@ class NvidiaBlackwellTests(unittest.TestCase):
                             boot_sources + ("copy_engine.cpp", "copy_channel.cpp", "copy_probe.cpp",
                                             "copy_backend.cpp", "compute_engine.cpp", "gr_channel.cpp", "gr_probe.cpp",
                                             "scanout.cpp"),
-                            core, hosted)
+                            core, hosted, link_args=("-Wl,--wrap=malloc",))
 
     @staticmethod
     def compile_harness(compiler, harness, binary, sources, extra_sources=(), hosted=None, link_args=()):
