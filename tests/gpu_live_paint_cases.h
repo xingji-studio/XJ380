@@ -7,6 +7,55 @@
 
 bool g2d_surface_can_recycle(const G2DSurface *surface);
 
+inline void verify_gpu_first_partial_paint(const char *backend)
+{
+    const G2DSurfaceDesc desc{256, 192, 256 * 4 + 16, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    const G2DRect damage{42, 36, 91, 63}, fill{0, 8, 104, 161};
+    const G2DRect bitmap_area{1, 1, 7, 6}, blend_area{3, 2, 9, 7};
+    const G2DColor color{51, 189, 23, 131};
+    std::vector<uint8_t> pixels(desc.stride_bytes * desc.height);
+    for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = uint8_t(i * 27 + i / 13);
+    const auto original = pixels;
+    std::vector<uint8_t> expected = pixels;
+    G2DSurfaceView target{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView reference{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    uint32_t source[16 * 10];
+    for (unsigned i = 0; i < std::size(source); ++i) source[i] = 0x80000000U | (i * 73917U);
+    G2DSurfaceView bitmap{};
+    assert(g2d_view_init_packed(&bitmap, source, 16, 10, G2D_BGRA8888, G2D_ACCESS_READ) == G2D_OK);
+    PaintBatch *batch = nullptr;
+    assert(paint_batch_fill(&batch, target, fill, color));
+    assert(paint_batch_image(&batch, target, 39, 34, bitmap, bitmap_area, G2D_OP_BLIT, G2D_COPY_RGBA));
+    assert(paint_batch_image(&batch, target, 103, 50, bitmap, blend_area, G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER));
+    assert(g2d_fill_rect(&reference, &fill, color) == G2D_OK);
+    assert(g2d_blit(&reference, 39, 34, &bitmap, &bitmap_area, G2D_COPY_RGBA, 0) == G2D_OK);
+    assert(g2d_composite(&reference, 103, 50, &bitmap, &blend_area, G2D_BLEND_SOURCE_OVER) == G2D_OK);
+
+    G2DDeviceStats before{}, after{};
+    G2DSurface *image = nullptr;
+    G2DRect published{};
+    PaintBatchCompletion proof{};
+    assert(g2d_device_stats(&before) == G2D_OK);
+    assert(paint_batch_complete_device(batch, target, &image, &damage, &proof, &published, false, true) == G2D_OK);
+    assert(image && published.x == 0 && published.y == 0 && published.width == damage.width &&
+           published.height == damage.height && pixels == original);
+    assert(proof.fills == 1 && proof.blits == 1 && proof.composites == 1 && proof.submissions == 1 &&
+           proof.device_commands == 3 && !proof.seeded);
+    const uint64_t uploads = (uint64_t(damage.width) * damage.height + bitmap_area.width * bitmap_area.height +
+                              blend_area.width * blend_area.height) * 4;
+    assert(g2d_device_stats(&after) == G2D_OK && after.native_batches == before.native_batches + 1 &&
+           after.native_commands == before.native_commands + 3 && after.upload_bytes == before.upload_bytes + uploads &&
+           after.downloads == before.downloads);
+    const uint64_t offset = uint64_t(damage.y) * desc.stride_bytes + uint64_t(damage.x) * 4;
+    reference.pixels = expected.data() + offset;
+    verify_gpu_region_read(image, reference, published, backend);
+    g2d_surface_release(image);
+    paint_batch_destroy(batch);
+    std::printf("PASS native first partial Paint backend=%s pixels=%u commands=3 batches=1 upload_bytes=%llu "
+                "precomparison_downloads=0 mismatches=0\n", backend, damage.width * damage.height,
+                static_cast<unsigned long long>(uploads));
+}
+
 inline void verify_gpu_full_paint_initialization(const char *backend)
 {
     constexpr uint32_t width = 217, height = 144;
@@ -826,6 +875,7 @@ inline void verify_gpu_live_draws(const char *backend)
     verify_gpu_repair_overwrites(backend);
     verify_gpu_first_blend(backend);
     verify_gpu_live_expansion(backend);
+    verify_gpu_first_partial_paint(backend);
     verify_gpu_full_paint_initialization(backend);
     verify_gpu_partial_paint_reuse(backend);
     verify_gpu_separated_paint_repair(backend);

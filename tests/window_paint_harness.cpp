@@ -498,12 +498,13 @@ static int64_t finish_device(uint64_t token)
     return window_paint_control(XPAINT_COMMIT, window_id, token, 0);
 }
 
-static void test_first_paint_patch()
+static void test_first_paint_patch(bool nvidia_uploads)
 {
     reset_window();
     worker_context = false;
     pump_paint_worker = true;
-    nvidia_paint_enabled = true;
+    nvidia_paint_enabled = nvidia_uploads;
+    live_paint_enabled = true;
     FakeDevice device;
     device.install_native();
     const G2DDisplayOps display{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present, nullptr};
@@ -540,15 +541,18 @@ static void test_first_paint_patch()
     G2DDeviceStats before{}, after{};
     assert(g2d_device_stats(&before) == G2D_OK);
     assert(!finish_device(token));
+    assert(g2d_device_stats(&after) == G2D_OK);
+    if (after.native_batches == before.native_batches)
+        std::fprintf(stderr, "first partial Paint produced no native batch (nvidia_uploads=%d)\n", nvidia_uploads);
+    assert(after.native_batches == before.native_batches + 3);
     WindowGpuLayer first = retained_layer();
     assert(first.x == patch.x && first.y == patch.y && first.source.x == 0 && first.source.y == 0 &&
-           first.source.width == patch.width && first.source.height == patch.height);
-    assert(g2d_device_stats(&after) == G2D_OK &&
-           after.upload_bytes - before.upload_bytes == (patch.width * patch.height + 2 * 6 * 5 + 5 * 5) * 4 &&
-           after.native_batches == before.native_batches + 3 &&
+           first.source.width == patch.width && first.source.height == patch.height &&
+           first.preserve_alpha && first.recover_on_loss);
+    assert(after.upload_bytes - before.upload_bytes == (patch.width * patch.height + 2 * 6 * 5 + 5 * 5) * 4 &&
            after.native_commands == before.native_commands + fills + 3 &&
            after.downloads == before.downloads);
-    assert(after.uploads - before.uploads == 3);
+    assert(after.uploads - before.uploads == (nvidia_uploads ? 3U : 4U));
     assert(g2d_present_surface(gfx_retained_image_surface(first.image)) == G2D_OK);
     std::vector<uint8_t> expected(patch.width * patch.height * 4, 3);
     G2DSurfaceView reference{};
@@ -616,10 +620,12 @@ static void test_first_paint_patch()
     free_window_pixels();
     device.remove();
     assert(!outstanding && !live_allocations && !capture_bytes && !capture_count);
-    nvidia_paint_enabled = false;
+    live_paint_enabled = nvidia_paint_enabled = false;
     pump_paint_worker = false;
     worker_context = true;
-    puts("PASS first partial paint: exact fill, bitmap and alpha, cropped upload and preserved resize overlap");
+    std::printf("PASS first partial Paint nvidia_uploads=%d pixels=%u commands=%u batches=3 "
+                "cropped_upload=1 resize_overlap=1 mismatches=0\n", nvidia_uploads, patch.width * patch.height,
+                fills + 3);
 }
 
 static void test_split_paint_with_retained_seed()
@@ -3294,7 +3300,8 @@ int main()
     test_separated_live_window_draws();
     test_window_recovers_after_native_storage_loss();
     test_full_window_storage_reuse();
-    test_first_paint_patch();
+    test_first_paint_patch(false);
+    test_first_paint_patch(true);
     test_resident_transactions();
     test_resident_strokes();
     test_retained_resize();

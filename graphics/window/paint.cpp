@@ -944,8 +944,8 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
             // If a previous native image still owns live pixels, an earlier
             // private CPU barrier must not let this crop replace that image.
             const bool nvidia_paint = graphics_gpu_nvidia_paint_enabled();
-            const bool crop = !full && !state->source_retained && nvidia_paint;
             const bool native_paint = graphics_gpu_live_paint_enabled();
+            const bool crop = !full && !state->source_retained && (native_paint || nvidia_paint);
             const bool eligible_spare = !full && state->source_aligned && native_paint &&
                                         gfx_retained_image_can_recycle;
             auto spare = eligible_spare ? take_paint_spare(state->source, state->source_identity,
