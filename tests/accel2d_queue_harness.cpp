@@ -460,6 +460,43 @@ G2DFence *frame(const G2DCommand *commands, unsigned count)
     return result;
 }
 
+void test_joint_driver_and_display_registration()
+{
+    FakeDevice device;
+    constexpr uint64_t drawing = G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE;
+    const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "native-test-device", drawing};
+    G2DDisplayRegionOps display{
+        {G2D_DISPLAY_ABI_VERSION + 1, sizeof(display), FakeDevice::present, FakeDevice::present_damage},
+        [](void *context, void *object, const G2DSurfaceDesc *layout, const G2DRect *regions, uint32_t count) {
+            assert(count == 1);
+            return FakeDevice::present_damage(context, object, layout, regions);
+        }};
+    G2DDriverDisplayOps3 tables{
+        {G2D_DRIVER_ABI_VERSION_3, sizeof(tables), device.ops(), FakeDevice::enqueue_batch, nullptr, nullptr},
+        &display.display};
+    assert(g2d_register_driver3(&desc, &tables.driver, &device) == G2D_UNSUPPORTED);
+    assert(!g2d_driver_capabilities());
+    display.display.abi_version = G2D_DISPLAY_ABI_VERSION;
+    display.display.present = nullptr;
+    assert(g2d_register_driver3(&desc, &tables.driver, &device) == G2D_INVALID);
+    assert(!g2d_driver_capabilities());
+    display.display.present = FakeDevice::present;
+    assert(g2d_register_driver3(&desc, &tables.driver, &device) == G2D_OK);
+    assert(g2d_driver_capabilities() == (drawing | G2D_CAP_PRESENT_REGIONS));
+    display = {};
+    tables  = {};
+
+    auto *target = surface();
+    cpu_fill(target, {15, 35, 85, 255});
+    G2DFence *shown{};
+    assert(g2d_submit_present(target, nullptr, 0, &shown) == G2D_OK);
+    pump(shown);
+    assert(device.presents == 1 && device.scanout == pixels(target));
+    g2d_fence_release(shown);
+    device.remove();
+    g2d_surface_release(target);
+}
+
 void test_display_residency_ownership_and_quarantine()
 {
     G2DSurface *target = surface();
@@ -1598,6 +1635,7 @@ int main()
     test_native_frame_recovery_and_cancellation();
     test_native_frame_allocation_and_cache_limit();
     test_orphaned_cache_reclamation();
+    test_joint_driver_and_display_registration();
     test_display_residency_ownership_and_quarantine();
     test_legacy_callback_table_sizes();
     test_region_upload_and_display_damage();

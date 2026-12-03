@@ -1642,11 +1642,38 @@ G2DStatus g2d_queue_stats(G2DQueueStats *stats)
     return G2D_OK;
 }
 
+G2DStatus g2d_check_display_ops(const G2DDisplayOps *ops)
+{
+    constexpr uint32_t required_size = __builtin_offsetof(G2DDisplayOps, present_damage);
+    if (!ops || ops->struct_size < required_size || !ops->present) return G2D_INVALID;
+    if (ops->abi_version != G2D_DISPLAY_ABI_VERSION) return G2D_UNSUPPORTED;
+    return G2D_OK;
+}
+
+static void set_driver_display(const G2DDisplayOps &ops)
+{
+    driver.display = {ops.abi_version, ops.struct_size, ops.present, nullptr};
+    if (ops.struct_size >= __builtin_offsetof(G2DDisplayOps, present_damage) + sizeof(ops.present_damage))
+        driver.display.present_damage = ops.present_damage;
+    if (ops.struct_size >= sizeof(G2DDisplayRegionOps))
+        driver.present_regions = reinterpret_cast<const G2DDisplayRegionOps *>(&ops)->present_regions;
+    if (driver.present_regions && ops.struct_size >= sizeof(G2DDisplayRegionOps2))
+        driver.display_busy_preserves_scanout =
+            (reinterpret_cast<const G2DDisplayRegionOps2 *>(&ops)->flags & G2D_DISPLAY_BUSY_PRESERVES_SCANOUT) != 0;
+}
+
+static void publish_driver_capabilities()
+{
+    const uint64_t capabilities = driver.capabilities | (driver.present_regions ? G2D_CAP_PRESENT_REGIONS : 0);
+    __atomic_store_n(&published_capabilities, capabilities, __ATOMIC_RELEASE);
+}
+
 static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context,
                                 G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t,
                                                           G2DDriverFence),
                                 decltype(G2DDriverOps3::upload_region) upload_region,
-                                decltype(G2DDriverOps3::upload_regions) upload_regions)
+                                decltype(G2DDriverOps3::upload_regions) upload_regions,
+                                const G2DDisplayOps *display = nullptr)
 {
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
@@ -1669,8 +1696,9 @@ static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &o
         for (; i + 1 < sizeof(driver.name) && desc.name[i]; ++i)
             driver.name[i] = desc.name[i];
         driver.name[i] = 0;
+        if (display) set_driver_display(*display);
         publish_frame_admission(submit_batch ? G2D_OK : G2D_UNSUPPORTED);
-        __atomic_store_n(&published_capabilities, desc.capabilities, __ATOMIC_RELEASE);
+        publish_driver_capabilities();
     }
     leave_executor();
     return status;
@@ -1681,9 +1709,10 @@ G2DStatus g2d_install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops,
     return install_driver(desc, ops, context, nullptr, nullptr, nullptr);
 }
 
-G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops, void *context)
+G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops,
+                              const G2DDisplayOps *display, void *context)
 {
-    return install_driver(desc, ops.single, context, ops.submit_batch, ops.upload_region, ops.upload_regions);
+    return install_driver(desc, ops.single, context, ops.submit_batch, ops.upload_region, ops.upload_regions, display);
 }
 
 bool g2d_surface_can_recycle(const G2DSurface *surface)
@@ -1773,9 +1802,8 @@ G2DStatus g2d_remove_driver(void *context)
 G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
 {
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
-    constexpr uint32_t required_size = __builtin_offsetof(G2DDisplayOps, present_damage);
-    if (!ops || ops->struct_size < required_size || !ops->present) return G2D_INVALID;
-    if (ops->abi_version != G2D_DISPLAY_ABI_VERSION) return G2D_UNSUPPORTED;
+    const G2DStatus validated = g2d_check_display_ops(ops);
+    if (validated != G2D_OK) return validated;
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
     if (!driver.registered || driver.context != context || !driver.submit_batch)
@@ -1786,23 +1814,8 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
         status = G2D_BUSY;
     else
     {
-        G2DDisplayOps compatible{};
-        compatible.abi_version = ops->abi_version;
-        compatible.struct_size = ops->struct_size;
-        compatible.present     = ops->present;
-        if (ops->struct_size >= __builtin_offsetof(G2DDisplayOps, present_damage) + sizeof(ops->present_damage))
-            compatible.present_damage = ops->present_damage;
-        driver.display = compatible;
-        if (ops->struct_size >= sizeof(G2DDisplayRegionOps))
-            driver.present_regions = reinterpret_cast<const G2DDisplayRegionOps *>(ops)->present_regions;
-        if (driver.present_regions)
-        {
-            if (ops->struct_size >= sizeof(G2DDisplayRegionOps2))
-                driver.display_busy_preserves_scanout =
-                    (reinterpret_cast<const G2DDisplayRegionOps2 *>(ops)->flags &
-                     G2D_DISPLAY_BUSY_PRESERVES_SCANOUT) != 0;
-            __atomic_store_n(&published_capabilities, driver.capabilities | G2D_CAP_PRESENT_REGIONS, __ATOMIC_RELEASE);
-        }
+        set_driver_display(*ops);
+        publish_driver_capabilities();
     }
     leave_executor();
     return status;

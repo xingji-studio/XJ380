@@ -1,7 +1,7 @@
 // NVIDIA's GSP-backed G2D renderer.
 #pragma once
 
-#include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_display.h>
 
 #include "copy_probe.h"
 #include "gr_channel.h"
@@ -23,6 +23,8 @@ public:
     BootResult restart();
 
 private:
+    G2DDisplayRegionOps2 display_ops() const;
+
     struct Surface
     {
         G2DSurfaceDesc desc;

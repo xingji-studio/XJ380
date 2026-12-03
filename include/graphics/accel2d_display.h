@@ -47,6 +47,16 @@ typedef struct G2DDisplayRegionOps2
     uint32_t flags;
 } G2DDisplayRegionOps2;
 
+// Optional tail of the ABI 3 driver table. Pass &driver with
+// driver.struct_size = sizeof(G2DDriverDisplayOps3). The core copies both
+// tables and publishes them under a single executor acquisition.
+// Older kernels ignore this tail and still accept g2d_register_display().
+typedef struct G2DDriverDisplayOps3
+{
+    G2DDriverOps3 driver;
+    const G2DDisplayOps *display;
+} G2DDriverDisplayOps3;
+
 #ifdef __cplusplus
 extern "C" {
 #endif

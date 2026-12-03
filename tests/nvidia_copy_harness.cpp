@@ -2360,7 +2360,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     assert(confirmed.status == G2D_OK &&
            confirmed.detail == (native ? 128U : staging_only ? kCopyStagingBytes : packed_bytes));
     assert(model.console == initial && backend.native_display() == native);
-    assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+    assert(backend.install() == G2D_OK);
     assert(g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS);
 
     G2DSurface *target = nullptr, *source = nullptr;
@@ -2599,7 +2599,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         assert(restarted.status == G2D_OK && !backend.retired() && !backend.can_restart());
         assert(model.requests.size() > before_restart && model.console == recovery_frame);
         assert(backend.native_display() == native);
-        assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+        assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
 
         g2d_surface_release(target);
         assert(g2d_surface_create_device_target(&layout, &target) == G2D_OK);
@@ -2657,7 +2657,7 @@ void full_surface_transfers(bool native, TransferMemory memory, GspArchitecture 
                                            [](const auto &buffer) { return buffer.bytes == kCopyTransferChunkBytes; });
     assert(full_chunks == (memory == TransferMemory::Fragmented ? frame_bytes / kCopyTransferChunkBytes : 0));
     assert(backend.configure_display(output).status == G2D_OK && backend.native_display() == native);
-    assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+    assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
 
     G2DSurface *source = nullptr, *target = nullptr;
     assert(g2d_surface_create(&host_layout, &source) == G2D_OK);
@@ -2869,7 +2869,7 @@ void product_paint(GspArchitecture architecture, uint32_t format, bool native, c
     model.xid(154);
     assert(backend.initialize(io, session, &compute, output).result.status == G2D_OK && compute.status == G2D_OK);
     assert(backend.configure_display(output).status == G2D_OK && backend.native_display() == native);
-    assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+    assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
 
     model.xid(92);
     PaintOutput pixels{model};
@@ -2929,7 +2929,7 @@ void deferred_console_output(GspArchitecture architecture, ConsoleRoute route, u
     const auto configured = backend.configure_display(output);
     assert(configured.status == G2D_OK && !strcmp(configured.stage, "scanout-console-deferred"));
     assert(!backend.native_display() && visible == initial);
-    assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+    assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
 
     G2DSurface *surface = nullptr;
     assert(g2d_surface_create_device_target(&layout, &surface) == G2D_OK);

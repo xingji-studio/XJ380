@@ -4,6 +4,7 @@
 #include <cstring>
 #include <initializer_list>
 
+#include <graphics/accel2d_display.h>
 #include <graphics/accel2d_queue.h>
 #include <graphics/gpu_platform.h>
 #include <efi/fbc.h>
@@ -19,7 +20,7 @@ unsigned driver_calls, display_calls, retire_calls, unregister_calls, cpu_starts
 unsigned mirror_calls, refresh_calls, reports;
 char registration_line[128];
 G2DStatus startup, driver, display, retirement, restart_result;
-bool mirror_ready, has_scanout, channels_retired;
+bool mirror_ready, has_scanout, channels_retired, joint_admission;
 constexpr uint32_t width = 1024, height = 768, pitch = width + 16;
 constexpr uint64_t first_delay = 2000000000ULL;
 const FrameBufferConfig firmware{nullptr, pitch, width, height, kBGRR};
@@ -130,6 +131,11 @@ struct VegaBackend
 };
 } // namespace gpu::amd
 
+uint64_t g2d_driver_capabilities()
+{
+    return joint_admission && state.registered && has_scanout ? G2D_CAP_PRESENT_REGIONS : 0;
+}
+
 namespace {
 uint64_t gpu_now_ns() { return now; }
 template <class... Args> void write_serial_fmt(const char *format, Args... args)
@@ -191,7 +197,7 @@ void reset()
     mirror_calls = refresh_calls = reports = 0;
     registration_line[0] = 0;
     mirror_ready = has_scanout = true;
-    channels_retired = nvidia_paint_enabled = live_paint_enabled = false;
+    channels_retired = nvidia_paint_enabled = live_paint_enabled = joint_admission = false;
     cursor_handoff.allowed = false;
     startup = restart_result = G2D_PENDING;
     driver = display = retirement = G2D_OK;
@@ -342,6 +348,26 @@ void test_restart()
     assert(unregister_calls == 3 && cpu_starts == 2 && !state.registered && !state.cpu_visible);
     assert(refresh_calls == 1 && !nvidia_paint_enabled && !live_paint_enabled);
 }
+
+void test_joint_admission()
+{
+    reset();
+    startup = G2D_OK;
+    joint_admission = true;
+    display = G2D_BUSY;
+    service_nvidia_display();
+    assert(state.output == Output::Accelerated && state.nvidia_stage == NvidiaStage::Inactive);
+    assert(state.registered && driver_calls == 1 && !display_calls && refresh_calls == 1);
+
+    lose_device_and_wait_for_cpu_frame();
+    joint_admission = true;
+    restart_result = G2D_OK;
+    display = G2D_BUSY;
+    service_nvidia_display();
+    assert(state.output == Output::Accelerated && state.nvidia_stage == NvidiaStage::Inactive);
+    assert(state.registered && state.restored_frame_pending && driver_calls == 2 && display_calls == 1);
+    assert(refresh_calls == 2);
+}
 } // namespace
 
 int main()
@@ -349,5 +375,6 @@ int main()
     test_startup();
     test_firmware_output();
     test_restart();
-    std::puts("PASS NVIDIA startup, bounded registration, firmware output and retired-channel restart policy");
+    test_joint_admission();
+    std::puts("PASS NVIDIA startup, joint registration, firmware output and retired-channel restart policy");
 }

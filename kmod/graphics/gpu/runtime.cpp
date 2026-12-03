@@ -767,7 +767,10 @@ void service_nvidia_display()
     if (state.nvidia_has_scanout)
     {
         const char *mode = backend.native_display() ? "console" : "hybrid";
-        const auto status = backend.install_display();
+        // The matched kernel accepted both tables together. Older kernels
+        // ignore the optional tail and still need the separate registration.
+        const auto status =
+            (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) ? G2D_OK : backend.install_display();
         if (retry_busy(status)) return;
         constexpr char message[] = "gpu nvidia: display-register mode=%s status=%d attempt=%u\n";
         write_serial_fmt(message, mode, int(status), state.restart_attempts);

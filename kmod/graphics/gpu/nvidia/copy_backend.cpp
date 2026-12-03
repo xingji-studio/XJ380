@@ -176,11 +176,13 @@ G2DStatus NvidiaCopyBackend::install()
     }
     const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), name,
                              G2D_CAP_FILL | G2D_CAP_BLIT | graphics_caps};
-    const G2DDriverOps3 ops{
-        G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3),
-        {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
-        batch, upload_region, upload_regions};
-    return g2d_register_driver3(&desc, &ops, this);
+    const auto display = display_ops();
+    const G2DDriverDisplayOps3 ops{
+        {G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDisplayOps3),
+         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
+         batch, upload_region, upload_regions},
+        display_.framebuffer.pixels ? &display.region.display : nullptr};
+    return g2d_register_driver3(&desc, &ops.driver, this);
 }
 
 BootResult NvidiaCopyBackend::configure_display(const Scanout &output)
@@ -234,15 +236,19 @@ G2DStatus NvidiaCopyBackend::probe_deferred_console()
     return channel_.usable() ? G2D_OK : G2D_DEVICE_LOST;
 }
 
-G2DStatus NvidiaCopyBackend::install_display()
+G2DDisplayRegionOps2 NvidiaCopyBackend::display_ops() const
 {
-    if (!display_.framebuffer.pixels) return G2D_UNSUPPORTED;
     // Permanent GOP output stages all split copies before touching the display.
     // A console alias or pending transition cannot offer that same guarantee.
     const uint32_t flags =
         !native_display() && !deferred_console_.pages.bytes ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U;
-    const G2DDisplayRegionOps2 ops{
-        {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions}, flags};
+    return {{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions}, flags};
+}
+
+G2DStatus NvidiaCopyBackend::install_display()
+{
+    if (!display_.framebuffer.pixels) return G2D_UNSUPPORTED;
+    const auto ops = display_ops();
     return g2d_register_display(this, &ops.region.display);
 }
 
