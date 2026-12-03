@@ -88,8 +88,15 @@ CopyProbeResult NvidiaCopyBackend::initialize(const BootRegisters &io, GspSessio
 {
     registers_    = io;
     session_      = &session;
-    retired_      = false;
     architecture_ = session.architecture;
+    return open_channels(graphics, output);
+}
+
+CopyProbeResult NvidiaCopyBackend::open_channels(BootResult *graphics, const Scanout &output)
+{
+    const auto &io = registers_;
+    auto &session = *session_;
+    retired_ = false;
     GrContextLayout layout{};
     if (graphics) *graphics = query_gr_context(io, session, kResidentBytes, layout);
     bool try_gr = graphics && graphics->status == G2D_OK;
@@ -319,7 +326,7 @@ BootResult NvidiaCopyBackend::stop()
 {
     checked_ = false;
     compute_ = false;
-    if (session_ && session_->console_bytes)
+    if (session_ && !retired_)
     {
         // BAR1 may have moved without breaking the BAR0 RM transport. Retire
         // the channels in that case, but leave GOP unavailable to the caller.
@@ -348,6 +355,8 @@ bool NvidiaCopyBackend::can_restart() const
 BootResult NvidiaCopyBackend::restart()
 {
     if (!can_restart()) return {"restart-retirement", G2D_UNSUPPORTED};
+    auto binding = check_active_pci_binding(session_->pci);
+    if (binding.status != G2D_OK) return binding;
     // Check alarms that arrived after the last release acknowledgement,
     // before a new RM client or any device-visible allocation is created.
     auto events = gsp_drain_events(*session_, registers_, "restart-gsp-queue");
@@ -356,11 +365,14 @@ BootResult NvidiaCopyBackend::restart()
         if (events.status == G2D_PENDING) events.status = G2D_BUSY;
         return events;
     }
+    // A sequencer record can change the binding that was just verified.
+    binding = check_active_pci_binding(session_->pci);
+    if (binding.status != G2D_OK) return binding;
     // Retain the selected display route. An alias that failed verification
     // was already cleared and must not be mapped again on a retry.
     const Scanout output{display_.framebuffer, deferred_console_.pages.bytes ? deferred_console_ : display_.console};
     BootResult graphics{};
-    const auto copy = initialize(registers_, *session_, &graphics, output);
+    const auto copy = open_channels(&graphics, output);
     if (copy.result.status != G2D_OK) return copy.result;
     if (graphics.status != G2D_OK) return graphics;
     return configure_display(output);

@@ -292,12 +292,8 @@ void restart_worker(void *)
 {
     // Self-tests operate on private allocations. The desktop can continue to
     // publish through GOP while the new channels are being configured.
-    auto result = check_active_pci_binding(candidate);
-    if (result.status == G2D_OK)
-    {
-        result = renderer.restart();
-        if (result.status != G2D_OK) report(candidate, renderer.stop());
-    }
+    const auto result = renderer.restart();
+    if (result.status != G2D_OK && !renderer.retired()) report(candidate, renderer.stop());
     report(candidate, result);
     __atomic_store_n(&restart_status, int32_t(result.status), __ATOMIC_RELEASE);
 }

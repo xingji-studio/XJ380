@@ -156,7 +156,7 @@ struct Model
     bool missing_optional_gr_contexts{};
     std::array<uint32_t, 64> pci_config{};
     uint32_t bar1_block{};
-    bool move_bar1_on_ce{}, move_bar1_on_sequence{};
+    bool move_bar1_on_ce{}, move_bar1_on_sequence{}, move_bar0_on_sequence{};
     uint64_t corrupt_copy_address = UINT64_MAX;
     uint32_t display_messages{};
     uint32_t console_probe_messages{};
@@ -1254,6 +1254,11 @@ struct Model
                 m.move_bar1_on_sequence = false;
                 ++m.pci_config[bar1_high_config];
             }
+            if (m.move_bar0_on_sequence)
+            {
+                m.move_bar0_on_sequence = false;
+                m.pci_config[bar0_config] += bar_bytes;
+            }
             m.now += m.sequence_write_ns;
             if (m.release_commands_on_sequence)
             {
@@ -2255,7 +2260,7 @@ void console_reservation_test()
 }
 
 enum class QueueTraffic { Normal, Burst, DelayedReplay };
-enum class DisplayRecovery { None, Restart, GspFault, LateGspFault };
+enum class DisplayRecovery { None, Restart, GspFault, LateGspFault, BindingChanged };
 
 void display_output(bool native, bool corrupt = false, GspArchitecture architecture = GspArchitecture::Blackwell,
                     ReadbackFailure failure = ReadbackFailure::None, QueueTraffic traffic = QueueTraffic::Normal,
@@ -2617,7 +2622,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         assert(rejected.status == G2D_DEVICE_LOST && !strcmp(rejected.stage, "gsp-fault"));
         assert(!backend.can_restart() && model.requests.size() == before_restart && model.dma.empty());
     }
-    else if (recovery == DisplayRecovery::Restart)
+    else if (recovery == DisplayRecovery::Restart || recovery == DisplayRecovery::BindingChanged)
     {
         // Finish a CPU frame while the new channels run their self-tests in
         // private memory. No restore path may modify the live framebuffer
@@ -2630,6 +2635,34 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         const auto before_restart = model.requests.size();
         model.hold_ce = false;
         assert(backend.retired() && backend.can_restart());
+        if (recovery == DisplayRecovery::BindingChanged)
+        {
+            const auto config = model.pci_config;
+            const auto sequence_writes = model.sequence_writes;
+            const auto submits = model.submissions();
+            // A sequencer notification can invalidate a binding that passed
+            // the first check. Keep the frame and delay opening any RM client.
+            model.move_bar0_on_sequence = !native;
+            model.move_bar1_on_sequence = native;
+            model.sequence({0, Model::sequence_register, 7});
+            const auto after_events = backend.restart();
+            assert(model.sequence_writes == sequence_writes + 1 && model.requests.size() == before_restart &&
+                   model.submissions() == submits && model.console == recovery_frame &&
+                   backend.retired() && model.dma.empty());
+            assert(after_events.status == G2D_UNSUPPORTED && !strcmp(after_events.stage, "restart-pci-bar"));
+            assert(backend.firmware_output_status() == (native ? G2D_DEVICE_LOST : G2D_OK));
+
+            model.pci_config = config;
+            model.pci_config[Model::bar0_config] += Model::bar_bytes;
+            model.sequence({0, Model::sequence_register, 9});
+            const auto before_events = backend.restart();
+            assert(before_events.status == G2D_UNSUPPORTED && !strcmp(before_events.stage, "restart-pci-bar"));
+            assert(model.sequence_writes == sequence_writes + 1 && model.requests.size() == before_restart);
+            model.pci_config = config;
+            assert(backend.firmware_output_status() == G2D_OK && backend.can_restart());
+            std::printf("PASS NVIDIA warm restart validates %s around GSP notifications before RM allocation\n",
+                        native ? "BAR1" : "BAR0");
+        }
         const auto restarted = backend.restart();
         assert(restarted.status == G2D_OK && !backend.retired() && !backend.can_restart());
         assert(model.requests.size() > before_restart && model.console == recovery_frame);
@@ -2648,6 +2681,14 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         assert(model.gr_writes == batch_before + 1 && model.console == recovery_frame);
         assert(g2d_present_surface(target) == G2D_OK && strstr(model.display_log, "stage=scanout-frame status=0"));
         compare_output();
+        if (recovery == DisplayRecovery::BindingChanged && !native)
+        {
+            const auto before_stop = model.requests.size();
+            model.pci_config[Model::bar0_config] += Model::bar_bytes;
+            assert(g2d_unregister_driver(&backend) == G2D_DEVICE_LOST);
+            assert(model.requests.size() == before_stop && !backend.retired() && !model.dma.empty());
+            model.pci_config[Model::bar0_config] -= Model::bar_bytes;
+        }
         assert(g2d_unregister_driver(&backend) == G2D_OK && model.rm_freed && model.dma.empty());
         printf("PASS NVIDIA display restart architecture=%u native=%u pixels=%u cpu_draws=0\n",
                unsigned(architecture), unsigned(native), width * height);
@@ -3330,6 +3371,14 @@ int main(int argc, const char **argv)
         display_output(false, false, GspArchitecture::Blackwell, ReadbackFailure::None, QueueTraffic::Normal,
                        DisplayRecovery::LateGspFault);
         puts("PASS NVIDIA refuses display restart after a latched GSP hardware fault");
+        return 0;
+    }
+    if (!strcmp(mode, "display-restart-binding"))
+    {
+        display_output(false, false, GspArchitecture::Ada, ReadbackFailure::None, QueueTraffic::Normal,
+                       DisplayRecovery::BindingChanged);
+        display_output(true, false, GspArchitecture::Blackwell, ReadbackFailure::None, QueueTraffic::Normal,
+                       DisplayRecovery::BindingChanged);
         return 0;
     }
     if (!strcmp(mode, "product-paint"))

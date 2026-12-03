@@ -336,9 +336,23 @@ void test_restart()
     service_nvidia_display();
     assert(state.nvidia_stage == NvidiaStage::Inactive && state.output == Output::FirmwareCpu);
     assert(!state.renderer_stopped && !state.registered && state.cpu_visible);
+    const auto previous_retirements = retire_calls;
+    retirement = G2D_BUSY;
     now += 100 * first_delay;
     schedule_nvidia_restart(now);
-    assert(launch_calls == 1 && refresh_calls == 1 && !state.retry_after);
+    assert(retire_calls == previous_retirements + 1 && !state.renderer_stopped && state.cpu_visible);
+    assert(state.output == Output::FirmwareCpu && launch_calls == 1 && refresh_calls == 1 && !state.retry_after);
+    retirement = G2D_OK;
+    schedule_nvidia_restart(now);
+    const uint64_t second_delay = 8000000000ULL;
+    assert(retire_calls == previous_retirements + 2 && state.renderer_stopped && state.cpu_visible);
+    assert(state.output == Output::FirmwareCpu && state.retry_after == now + second_delay);
+    now += second_delay;
+    schedule_nvidia_restart(now);
+    assert(state.nvidia_stage == NvidiaStage::Restarting && launch_calls == 2 && !state.registered);
+    restart_result = G2D_OK;
+    service_nvidia_display();
+    assert(state.output == Output::Accelerated && state.restored_frame_pending && refresh_calls == 2);
 
     lose_device_and_wait_for_cpu_frame();
     restart_result = G2D_OK;

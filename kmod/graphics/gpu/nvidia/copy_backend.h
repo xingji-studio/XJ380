@@ -17,7 +17,11 @@ public:
     BootResult configure_display(const Scanout &output);
     G2DStatus install_display();
     bool native_display() const { return display_.console.pages.bytes != 0; }
-    G2DStatus firmware_output_status() const { return channel_.output_binding().status; }
+    G2DStatus firmware_output_status() const
+    {
+        // The display worker can publish GOP while the CE channel is rebuilt.
+        return session_ ? check_console_binding(registers_, *session_).status : G2D_OK;
+    }
     BootResult stop();
     bool retired() const { return retired_; }
     bool can_restart() const;
@@ -53,11 +57,13 @@ private:
                                      const G2DRect *regions, uint32_t count);
 
     Surface *lookup(void *object);
+    CopyProbeResult open_channels(BootResult *graphics, const Scanout &output);
     G2DStatus encode(CopyBatch &batch, const G2DDriverOperation &op);
     G2DStatus encode_pixel(const G2DDriverOperation &op, PixelDispatch &job);
     G2DStatus probe_deferred_console();
     CopyChannel channel_;
     GrChannel graphics_;
+    // Bound by startup before publication. Warm restart only reopens channels.
     BootRegisters registers_{};
     GspSession *session_{};
     Scanout display_{};

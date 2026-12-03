@@ -153,6 +153,9 @@ class NvidiaBlackwellTests(unittest.TestCase):
         self.run_harness(self.binary, "restart-pci-binding")
         self.run_harness(self.copy_binary, "display-restart")
 
+    def test_display_restart_rechecks_bar_after_gsp_notifications(self):
+        self.run_harness(self.copy_binary, "display-restart-binding")
+
     def test_firmware_busy_free_is_retryable_and_preserves_dma(self):
         self.run_harness(self.copy_binary, "busy-free")
 

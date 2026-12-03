@@ -677,12 +677,16 @@ void begin_recovery()
 void schedule_nvidia_restart(uint64_t now)
 {
     constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
-    if (state.nvidia_stage != NvidiaStage::Inactive || state.registered || !state.renderer_stopped ||
-        !state.cpu_visible || state.cpu_rebuild_pending || state.restart_attempts >= sizeof(delays) / sizeof(delays[0]))
+    if (state.nvidia_stage != NvidiaStage::Inactive || state.registered)
         return;
 
     auto &backend = *static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer);
-    if (!backend.can_restart()) return;
+    // A previous restart can leave private GPU work awaiting a fence or RM
+    // release. Retry retirement while the CPU keeps publishing through GOP.
+    if (!state.renderer_stopped) state.renderer_stopped = backend.stop().status == G2D_OK;
+    if (!state.renderer_stopped || !state.cpu_visible || state.cpu_rebuild_pending ||
+        state.restart_attempts >= sizeof(delays) / sizeof(delays[0]) || !backend.can_restart())
+        return;
     if (!state.retry_after)
     {
         state.retry_after = now + delays[state.restart_attempts];
