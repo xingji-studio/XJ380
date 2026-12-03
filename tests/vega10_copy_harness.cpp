@@ -846,8 +846,6 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
                                              gpu.firmware, gpu.mec, gpu.rlc.image);
     assert(checked.result.status == G2D_OK && checked.completed_batches == 2 && checked.verified_words == 2048);
     assert(!gpu.kernel_ring && gpu.mec_kicks == 2 && gpu.hqd(kHqdActive) == 1);
-    assert(backend.install() == G2D_OK);
-
     std::vector<uint8_t> input_pixels(input_pitch * height), screen(output_pitch * height, 0xd1);
     std::vector<uint8_t> reference = screen;
     for (unsigned i = 0; i < input_pixels.size(); ++i)
@@ -871,6 +869,9 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     if (direct)
     {
         assert(backend.configure_scanout(workspace, console).status == G2D_OK && backend.direct_scanout());
+        gpu.regs[kDcePlane + 0x10] = 4;
+        assert(backend.install() == G2D_BUSY && !g2d_driver_capabilities() && gpu.mec_kicks == 2);
+        gpu.regs[kDcePlane + 0x10] = 0;
     }
     else
     {
@@ -891,11 +892,11 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
         assert(backend.configure_firmware_copy(workspace, console).status == G2D_OK);
         assert(!backend.direct_scanout());
         gpu.regs[vega10::kHdpBase] ^= 1;
-        assert(backend.install_display() == G2D_DEVICE_LOST && gpu.mec_kicks == 2);
+        assert(backend.install() == G2D_DEVICE_LOST && !g2d_driver_capabilities() && gpu.mec_kicks == 2);
         gpu.regs[vega10::kHdpBase] ^= 1;
     }
     assert(backend.device_display_copy() == device_output);
-    assert(backend.install_display() == G2D_OK);
+    assert(backend.install() == G2D_OK);
     auto visible_matches = [&] { return !memcmp(visible, reference.data(), reference.size()); };
     assert(g2d_driver_capabilities() ==
            (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK | G2D_CAP_PRESENT_REGIONS));
@@ -1115,7 +1116,14 @@ void desktop_probe(const std::string &dir, DesktopOutput mode, bool corrupt_outp
     assert(!gpu.kernel_ring && gpu.command_writes == psp_commands && gpu.boot_writes == psp_boots);
     assert(gpu.mec_uploads == 2 && gpu.rlc_uploads == 1 && gpu.mec_kicks == last_gpu_submission + 2);
     assert(!memcmp(visible, saved_screen.data(), screen.size()) && !g2d_driver_capabilities());
-    assert(backend.install() == G2D_OK && backend.install_display() == G2D_OK);
+    if (direct)
+    {
+        gpu.regs[kDcePlane + 0x10] = 4;
+        assert(backend.install() == G2D_BUSY && !g2d_driver_capabilities() &&
+               gpu.mec_kicks == last_gpu_submission + 2);
+        gpu.regs[kDcePlane + 0x10] = 0;
+    }
+    assert(backend.install() == G2D_OK && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
     g2d_surface_release(canvas);
     canvas = nullptr;
     assert(g2d_surface_create_device_target(&target, &canvas) == G2D_OK);

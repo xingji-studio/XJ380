@@ -1,6 +1,5 @@
 #include "vega10_backend.h"
 
-#include <graphics/accel2d_display.h>
 #include <graphics/diagnostic_log.h>
 #include <graphics/scanout_sample.h>
 
@@ -107,17 +106,22 @@ VegaComputeTest VegaBackend::initialize(const VegaIo &io, VegaMecDoorbell doorbe
 G2DStatus VegaBackend::install()
 {
     if (!ready_) return G2D_DEVICE_LOST;
+    const bool combined = framebuffer_.pixels != nullptr;
+    if (combined)
+    {
+        const auto checked = firmware_output_status();
+        if (checked != G2D_OK) return checked;
+    }
     constexpr G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "AMD Vega10 MEC",
                                  G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK};
-    constexpr G2DDriverOps3 ops{
-        G2D_DRIVER_ABI_VERSION_3,
-        sizeof(G2DDriverOps3),
-        {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
-        batch,
-        upload_region,
-        upload_regions
+    const auto display = display_ops();
+    const G2DDriverDisplayOps3 ops{
+        {G2D_DRIVER_ABI_VERSION_3, uint32_t(combined ? sizeof(G2DDriverDisplayOps3) : sizeof(G2DDriverOps3)),
+         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
+         batch, upload_region, upload_regions},
+        combined ? &display.region.display : nullptr
     };
-    return g2d_register_driver3(&desc, &ops, this);
+    return g2d_register_driver3(&desc, &ops.driver, this);
 }
 
 VegaStatus VegaBackend::stop()
@@ -473,17 +477,22 @@ G2DStatus VegaBackend::firmware_output_status() const
     return G2D_OK;
 }
 
+G2DDisplayRegionOps2 VegaBackend::display_ops() const
+{
+    // The DCE binding check can defer before MEC submits. An accepted
+    // write waits for retirement and reports any later binding failure.
+    return {
+        {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions},
+        direct_scanout() ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U
+    };
+}
+
 G2DStatus VegaBackend::install_display()
 {
     if (!framebuffer_.pixels) return G2D_UNSUPPORTED;
     const auto checked = firmware_output_status();
     if (checked != G2D_OK) return checked;
-    // The DCE binding check can defer before MEC submits. An accepted
-    // write waits for retirement and reports any later binding failure.
-    const G2DDisplayRegionOps2 ops{
-        {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions},
-        direct_scanout() ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U
-    };
+    const auto ops = display_ops();
     return g2d_register_display(this, &ops.region.display);
 }
 

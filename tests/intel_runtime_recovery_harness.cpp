@@ -48,11 +48,13 @@ template <class Backend, bool Skylake> struct DisplayRuntime
     {
         Backend *owner{};
         unsigned registrations{}, displays{};
-        bool block_registration{}, block_display{};
-        G2DStatus install()
+        bool block_registration{}, block_display{}, legacy_display{};
+        G2DStatus install(bool include_display = false)
         {
             ++registrations;
-            return block_registration ? G2D_BUSY : owner->install();
+            if (block_registration) return G2D_BUSY;
+            if constexpr (Skylake) return owner->install(include_display && !legacy_display);
+            return owner->install();
         }
         G2DStatus install_display()
         {
@@ -526,7 +528,7 @@ void healthy_restart(Device &device, Backend &backend, const G2DSurfaceDesc &dis
 
 enum class RegistrationTimeout { None, StartupDisplay, RestartDriver };
 
-void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationTimeout::None)
+void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationTimeout::None, bool legacy = false)
 {
     Device device;
     device.registers[0x229c] = 0;
@@ -545,6 +547,8 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
     using RestartMode = decltype(runtime)::DisplayState::RestartMode;
     using Stage = Gen95Stage;
     state.skylake.owner = &backend;
+    legacy |= timeout == RegistrationTimeout::StartupDisplay;
+    state.skylake.legacy_display = legacy;
     state.renderer = &state.skylake;
     state.pci = pci;
     state.selected = true;
@@ -587,8 +591,9 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
     state.skylake.block_registration = false;
     state.skylake.block_display = true;
     runtime.service_intel_gen95_display(boot_now + 1);
-    assert(state.gen95.stage == Stage::Registering && state.output == Output::FirmwareCpu && state.registered &&
-           state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
+    if (legacy)
+        assert(state.gen95.stage == Stage::Registering && state.output == Output::FirmwareCpu && state.registered &&
+               state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
     if (timeout == RegistrationTimeout::StartupDisplay)
     {
         // The native scanout callback could not be registered. Only retire
@@ -600,10 +605,14 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
                device.memory.empty() && backend.firmware_output_restored());
         return;
     }
-    state.skylake.block_display = false;
-    runtime.service_intel_gen95_display(boot_now + 2);
+    if (legacy)
+    {
+        state.skylake.block_display = false;
+        runtime.service_intel_gen95_display(boot_now + 2);
+    }
     assert(state.gen95.stage == Stage::Inactive && state.output == Output::Accelerated && state.registered &&
-           state.skylake.registrations == 2 && state.skylake.displays == 2 && runtime.rebuild_requests == 1 &&
+           state.skylake.registrations == 2 && state.skylake.displays == (legacy ? 2U : 0U) &&
+           runtime.rebuild_requests == 1 && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) &&
            runtime.live_paint_enabled && runtime.cursor_handoff.allowed() == !gop &&
            state.restart_mode == RestartMode::IntelGen95 && device.visible_scanout() == initial_frame);
     assert(runtime.renderer_vendor == pci.vendor && runtime.renderer_device == pci.device);
@@ -661,12 +670,16 @@ void gen95_runtime_display(bool gop, RegistrationTimeout timeout = RegistrationT
     state.skylake.block_registration = false;
     state.skylake.block_display = true;
     runtime.service_intel_gen95_display(now + delay + 3);
-    assert(state.registered && state.gen95.stage == Stage::Registering && state.output == Output::FirmwareCpu &&
-           state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
-    state.skylake.block_display = false;
-    runtime.service_intel_gen95_display(now + delay + 4);
+    if (legacy)
+    {
+        assert(state.registered && state.gen95.stage == Stage::Registering && state.output == Output::FirmwareCpu &&
+               state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
+        state.skylake.block_display = false;
+        runtime.service_intel_gen95_display(now + delay + 4);
+    }
     assert(state.gen95.stage == Stage::Inactive && state.registered && state.output == Output::Accelerated &&
-           state.skylake.registrations == 2 && state.skylake.displays == 2 && runtime.rebuild_requests == 1 &&
+           state.skylake.registrations == 2 && state.skylake.displays == (legacy ? 2U : 0U) &&
+           runtime.rebuild_requests == 1 && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) &&
            runtime.restart_workers == 1 && runtime.live_paint_enabled && runtime.cursor_handoff.allowed() == !gop &&
            device.visible_scanout() == software);
     assert(backend.firmware_device_copy() == gop && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
@@ -744,6 +757,7 @@ int main()
 #if XJ380_RUNTIME_SKYLAKE
     gen95_runtime_display(false);
     gen95_runtime_display(true);
+    gen95_runtime_display(true, RegistrationTimeout::None, true);
     gen95_runtime_display(false, RegistrationTimeout::StartupDisplay);
     gen95_runtime_display(false, RegistrationTimeout::RestartDriver);
 #endif

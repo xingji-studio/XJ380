@@ -403,7 +403,8 @@ bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_t bytes
 
 G2DStatus activate_vega_display(gpu::amd::VegaBackend &backend)
 {
-    const auto result = backend.install_display();
+    const auto result =
+        (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) ? G2D_OK : backend.install_display();
     if (result == G2D_BUSY) return result;
     const char *mode = backend.direct_scanout() ? "dce" : "gop";
     const char *transfer = backend.device_display_copy() ? "mec" : "cpu";
@@ -473,11 +474,12 @@ void service_vega_display()
         state.registered = true;
         graphics_perf_set_renderer(pci.vendor, pci.device);
         state.output = Output::FirmwareRender;
+        state.vega_registration_started = gpu_now_ns();
     }
     const auto result = activate_vega_display(backend);
-    if (result == G2D_BUSY) return;
+    if (result == G2D_BUSY && gpu_now_ns() - state.vega_registration_started < G2D_DEVICE_TIMEOUT_NS) return;
     state.vega_display_pending = false;
-    if (result == G2D_DEVICE_LOST) state.output = Output::Recovering;
+    if (result == G2D_DEVICE_LOST || result == G2D_BUSY) state.output = Output::Recovering;
 }
 
 gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
@@ -814,7 +816,11 @@ void service_vega_restart(uint64_t now)
         state.retry_after = 0;
         ++state.restart_attempts;
         state.vega_restart_pending = gpu::amd::start_vega_restart();
-        if (state.vega_restart_pending) state.renderer_stopped = false;
+        if (state.vega_restart_pending)
+        {
+            state.renderer_stopped = false;
+            state.vega_registration_started = 0;
+        }
         return;
     }
 
@@ -822,14 +828,17 @@ void service_vega_restart(uint64_t now)
     if (status == G2D_PENDING) return;
     if (status == G2D_OK && !state.registered)
     {
+        // The private self-test can outlast the executor admission budget.
+        if (!state.vega_registration_started) state.vega_registration_started = now;
         status = backend.install();
-        if (status == G2D_BUSY) return;
+        if (status == G2D_BUSY && now - state.vega_registration_started < G2D_DEVICE_TIMEOUT_NS) return;
         state.registered = status == G2D_OK;
+        if (state.registered) state.vega_registration_started = now;
     }
     if (status == G2D_OK)
     {
         status = activate_vega_display(backend);
-        if (status == G2D_BUSY) return;
+        if (status == G2D_BUSY && now - state.vega_registration_started < G2D_DEVICE_TIMEOUT_NS) return;
     }
     state.vega_restart_pending = false;
     const char *mode = backend.direct_scanout() ? "dce" : "gop";
@@ -939,7 +948,7 @@ void service_intel_gen95_display(uint64_t now)
     };
     if (status == G2D_OK && !state.registered)
     {
-        status = state.skylake.install();
+        status = state.skylake.install(true);
         if (retry_busy(status)) return;
         if (startup) write_serial_fmt("gpu desktop: init step=driver-register status=%d\n", int(status));
         state.registered = status == G2D_OK;
@@ -949,7 +958,7 @@ void service_intel_gen95_display(uint64_t now)
     bool firmware_render = false;
     if (status == G2D_OK)
     {
-        status = state.skylake.install_display();
+        status = (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) ? G2D_OK : state.skylake.install_display();
         if (retry_busy(status)) return;
         if (startup)
         {

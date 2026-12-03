@@ -12,7 +12,7 @@ namespace gpu {
 class SkylakeBackend {
   public:
     G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
-    G2DStatus install();
+    G2DStatus install(bool include_display = false);
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     G2DStatus install_display();
     // Gen9.5 can present a resident scene to the same boot-lived GOP buffer
@@ -53,6 +53,7 @@ class SkylakeBackend {
     }
 
   private:
+    static G2DDisplayRegionOps display_ops();
     SkylakeGpu     device_;
     G2DSurfaceView firmware_output_{};
     G2DStatus      present_firmware(IntelSurface *surface, const G2DRect *regions, uint32_t count);

@@ -1245,6 +1245,23 @@ void vega_display_handoff()
     state.renderer_stopped = true;
     service_vega_restart(now);
     service_vega_restart(start);
+    // Start the admission budget when the private self-test completes.
+    const uint64_t ready = start + 2 * G2D_DEVICE_TIMEOUT_NS;
+    service_vega_restart(ready - 1);
+    assert(state.vega_restart_pending && !vega_register_calls && !recoveries);
+    vega_worker_pending = vega_channels_retired = false;
+    vega_restart_result = G2D_OK;
+    service_vega_restart(ready);
+    service_vega_restart(ready + G2D_DEVICE_TIMEOUT_NS - 1);
+    assert(state.vega_restart_pending && vega_register_calls == 2 && !recoveries);
+    service_vega_restart(ready + G2D_DEVICE_TIMEOUT_NS);
+    assert(state.output == Output::Recovering && !state.vega_restart_pending && recoveries == 1);
+    assert(!state.registered && vega_register_calls == 3 && !vega_install_calls && !live_paint_enabled);
+
+    retired();
+    state.renderer_stopped = true;
+    service_vega_restart(now);
+    service_vega_restart(start);
     vega_worker_pending = vega_channels_retired = false;
     vega_restart_result = G2D_TIMED_OUT;
     service_vega_restart(start + 1);

@@ -2,7 +2,7 @@
 
 #include "vega10_compute_test.h"
 #include "vega10_memory.h"
-#include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_display.h>
 
 namespace gpu::amd {
 class VegaBackend {
@@ -29,6 +29,8 @@ class VegaBackend {
     VegaComputeTest restart();
 
   private:
+    G2DDisplayRegionOps2 display_ops() const;
+
     struct Surface
     {
         G2DSurfaceDesc desc;

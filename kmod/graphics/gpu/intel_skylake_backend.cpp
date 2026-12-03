@@ -148,7 +148,7 @@ G2DStatus SkylakeBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
     return result;
 }
 
-G2DStatus SkylakeBackend::install()
+G2DStatus SkylakeBackend::install(bool include_display)
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     const char *const name = device_.gen95() ? (render_checked_ ? "Intel Gen9.5 RCS/BLT" : "Intel Gen9.5 BLT") :
@@ -157,15 +157,16 @@ G2DStatus SkylakeBackend::install()
                              name,
                              G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0) |
                                  (render_checked_ && peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
-    const G2DDriverOps3 ops{
-        G2D_DRIVER_ABI_VERSION_3,
-        sizeof(G2DDriverOps3),
-        {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
-        batch,
-        upload_region,
-        upload_regions
+    const bool combined = include_display && device_.gen95() &&
+                          (device_.display_configured() || firmware_output_.pixels);
+    const auto display = display_ops();
+    const G2DDriverDisplayOps3 ops{
+        {G2D_DRIVER_ABI_VERSION_3, uint32_t(combined ? sizeof(G2DDriverDisplayOps3) : sizeof(G2DDriverOps3)),
+         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
+         batch, upload_region, upload_regions},
+        combined ? &display.display : nullptr
     };
-    return g2d_register_driver3(&desc, &ops, this);
+    return g2d_register_driver3(&desc, &ops.driver, this);
 }
 
 G2DStatus SkylakeBackend::query(void *context, const G2DCommand *command)
@@ -201,12 +202,16 @@ G2DStatus SkylakeBackend::configure_display(const G2DSurfaceDesc &desc, uint64_t
     return device_.configure_display(desc, aperture_physical);
 }
 
+G2DDisplayRegionOps SkylakeBackend::display_ops()
+{
+    return {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage}, present_regions};
+}
+
 G2DStatus SkylakeBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured() && !firmware_output_.pixels) return G2D_UNSUPPORTED;
-    const G2DDisplayRegionOps ops{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
-                                  present_regions};
+    const auto ops = display_ops();
     return g2d_register_display(this, &ops.display);
 }
 
