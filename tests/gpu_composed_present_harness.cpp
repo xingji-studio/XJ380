@@ -247,7 +247,7 @@ static void schedule_nvidia_restart(uint64_t)
 {
     assert(state.output == Output::FirmwareCpu && !state.cpu_visible);
 }
-static void service_intel_gen95_restart(uint64_t) {}
+static void service_intel_gen95_display(uint64_t) {}
 
 static unsigned mirror_calls, nvidia_install_calls;
 static bool nvidia_ready, mirror_ok;

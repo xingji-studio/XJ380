@@ -56,6 +56,13 @@ enum class NvidiaStage
     Registering
 };
 
+enum class Gen95Stage
+{
+    Inactive,
+    Preparing,
+    Registering
+};
+
 struct DisplayState
 {
     enum class RestartMode
@@ -138,8 +145,13 @@ struct DisplayState
     bool                     nvidia_has_scanout{};
     bool                     vega_display_pending{}, vega_restart_pending{};
     uint64_t                 vega_registration_started{};
-    bool                     gen95_restart_pending{}, gen95_restart_scanout{};
-    int32_t                  gen95_restart_status{G2D_PENDING};
+    struct
+    {
+        Gen95Stage stage{};
+        int32_t    status{G2D_PENDING};
+        uint64_t   registration_started{};
+        bool       startup{}, scanout{};
+    } gen95;
     // Only the input owner accesses these flags; the display worker uses the
     // atomic handoff below, never the input state or its snapshot storage.
     bool                     cursor_separated{}, cursor_failed{}, cursor_announced{};
@@ -832,40 +844,59 @@ void service_vega_restart(uint64_t now)
     }
 }
 
-G2DStatus prepare_intel_gen95_restart(gpu::SkylakeBackend &backend, const GpuPciDevice &pci,
-                                      const G2DSurfaceDesc &desc, uint64_t physical, bool &scanout,
-                                      const gpu::IntelRegisterIo *transport)
+G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &pci,
+                              const G2DSurfaceDesc &desc, uint64_t physical, bool startup, bool &scanout,
+                              const gpu::IntelRegisterIo *transport)
 {
     scanout = false;
     const auto initialized = backend.initialize(pci, transport, true);
+    if (startup) write_serial_fmt("gpu desktop: init step=gen95-initialize status=%d\n", int(initialized));
     if (initialized != G2D_OK) return initialized;
-    if (!backend.composite_ready()) return G2D_UNSUPPORTED;
+    if (!startup && !backend.composite_ready()) return G2D_UNSUPPORTED;
     const auto display = backend.configure_display(desc, physical);
+    if (startup) write_serial_fmt("gpu desktop: init step=display-configure status=%d\n", int(display));
     scanout = display == G2D_OK;
     return display == G2D_UNSUPPORTED ? G2D_OK : display;
 }
 
-void intel_gen95_restart_worker(void *)
+void intel_gen95_prepare_worker(void *)
 {
-    // Self-tests and private scanout preparation leave the current firmware
-    // buffer writable while the display worker continues to present via GOP.
+    // The self-tests and scanout preparation only write private surfaces.
+    // The display worker continues to publish through the current GOP mapping.
+    auto &admission = state.gen95;
     const uint64_t physical = uint64_t(virt_to_phys(uint64_t(state.firmware->frame_buffer)));
-    const auto status = prepare_intel_gen95_restart(state.skylake, state.pci, mirror_view().desc, physical,
-                                                   state.gen95_restart_scanout, nullptr);
-    write_serial_fmt("gpu intel gen9.5: restart self-test status=%d\n", int(status));
-    __atomic_store_n(&state.gen95_restart_status, int32_t(status), __ATOMIC_RELEASE);
+    const auto status = prepare_intel_gen95(state.skylake, state.pci, mirror_view().desc, physical, admission.startup,
+                                           admission.scanout, nullptr);
+    if (!admission.startup) write_serial_fmt("gpu intel gen9.5: restart self-test status=%d\n", int(status));
+    __atomic_store_n(&admission.status, int32_t(status), __ATOMIC_RELEASE);
 }
 
-void service_intel_gen95_restart(uint64_t now)
+void start_intel_gen95_preparation(bool startup)
 {
-    if (state.restart_mode != DisplayState::RestartMode::IntelGen95) return;
-    constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
-    if (!state.gen95_restart_pending)
+    auto &admission = state.gen95;
+    admission.startup = startup;
+    __atomic_store_n(&admission.status, int32_t(G2D_PENDING), __ATOMIC_RELAXED);
+    const auto worker = int64_t(create_kernel_worker((void *)intel_gen95_prepare_worker, nullptr,
+                                                     startup ? "intel-gen95" : "intel-gen95-restart"));
+    if (worker < 0)
     {
-        // The input owner must visit the disabled state after the old device
-        // retires. An earlier software path cannot acknowledge this request.
-        if (!state.renderer_stopped || state.registered || !state.cpu_visible || state.cpu_rebuild_pending ||
-            !cursor_handoff.software_retired() || state.restart_attempts >= sizeof(delays) / sizeof(delays[0]))
+        write_serial_fmt("gpu intel gen9.5: %s worker rejected status=%lld\n", startup ? "startup" : "restart",
+                         (long long)worker);
+        return;
+    }
+    state.renderer_stopped = false;
+    admission.stage = Gen95Stage::Preparing;
+}
+
+void service_intel_gen95_display(uint64_t now)
+{
+    auto &admission = state.gen95;
+    if (admission.stage == Gen95Stage::Inactive)
+    {
+        constexpr uint64_t delays[] = {2000000000ULL, 8000000000ULL, 30000000000ULL};
+        if (state.restart_mode != DisplayState::RestartMode::IntelGen95 || !state.renderer_stopped ||
+            state.registered || !state.cpu_visible || state.cpu_rebuild_pending || !cursor_handoff.software_retired() ||
+            state.restart_attempts >= sizeof(delays) / sizeof(delays[0]))
             return;
         if (!state.retry_after)
         {
@@ -875,56 +906,98 @@ void service_intel_gen95_restart(uint64_t now)
         if (now < state.retry_after) return;
         state.retry_after = 0;
         ++state.restart_attempts;
-        state.gen95_restart_scanout = false;
-        __atomic_store_n(&state.gen95_restart_status, G2D_PENDING, __ATOMIC_RELAXED);
-        const auto task = int64_t(create_kernel_worker((void *)intel_gen95_restart_worker, nullptr, "intel-gen95-restart"));
-        state.gen95_restart_pending = task >= 0;
-        if (state.gen95_restart_pending)
-            state.renderer_stopped = false;
-        else
-            write_serial_fmt("gpu intel gen9.5: restart worker rejected status=%lld\n", (long long)task);
+        start_intel_gen95_preparation(false);
         return;
     }
 
-    G2DStatus status = G2DStatus(__atomic_load_n(&state.gen95_restart_status, __ATOMIC_ACQUIRE));
-    if (status == G2D_PENDING) return;
+    auto status = G2DStatus(__atomic_load_n(&admission.status, __ATOMIC_ACQUIRE));
+    if (admission.stage == Gen95Stage::Preparing)
+    {
+        if (status == G2D_PENDING) return;
+        admission.stage = Gen95Stage::Registering;
+        admission.registration_started = now;
+    }
+
+    const bool startup = admission.startup, scanout = admission.scanout;
+    const auto retry_busy = [&](G2DStatus result) {
+        return result == G2D_BUSY && now - admission.registration_started < G2D_DEVICE_TIMEOUT_NS;
+    };
     if (status == G2D_OK && !state.registered)
     {
         status = state.skylake.install();
-        if (status == G2D_BUSY) return;
+        if (retry_busy(status)) return;
+        if (startup) write_serial_fmt("gpu desktop: init step=driver-register status=%d\n", int(status));
         state.registered = status == G2D_OK;
+        admission.registration_started = now;
     }
-    const bool scanout = state.gen95_restart_scanout;
+
+    bool firmware_render = false;
     if (status == G2D_OK)
     {
         if (scanout) status = state.skylake.install_display();
         else
         {
             const auto desc = mirror_view().desc;
-            const G2DSurfaceView firmware{desc, state.firmware->frame_buffer, desc.stride_bytes * desc.height,
-                                           G2D_ACCESS_WRITE};
-            const uint64_t physical = uint64_t(virt_to_phys(uint64_t(firmware.pixels)));
-            status = state.skylake.install_firmware_display(firmware, physical);
+            const G2DSurfaceView gop{desc, state.firmware->frame_buffer, desc.stride_bytes * desc.height,
+                                      G2D_ACCESS_WRITE};
+            const uint64_t physical = uint64_t(virt_to_phys(uint64_t(gop.pixels)));
+            status = state.skylake.install_firmware_display(gop, physical);
         }
-        if (status == G2D_BUSY) return;
+        if (retry_busy(status)) return;
+        if (startup)
+        {
+            if (scanout) write_serial_fmt("gpu desktop: init step=display-register status=%d\n", int(status));
+            else
+            {
+                const char *transfer = state.skylake.firmware_device_copy() ? "bcs" : "cpu";
+                constexpr char message[] = "gpu intel gen9.5: display-register mode=gop status=%d transfer=%s\n";
+                write_serial_fmt(message, int(status), transfer);
+                graphics_diagnostics_printf(message, int(status), transfer);
+                // A tested renderer can still serve drawing when GOP cannot
+                // accept a display callback, including a BCS-only startup.
+                firmware_render = status != G2D_OK && status != G2D_DEVICE_LOST && status != G2D_TIMED_OUT;
+                if (firmware_render) status = G2D_OK;
+            }
+        }
     }
-    state.gen95_restart_pending = false;
-    const char *mode = scanout ? "scanout" : "gop";
-    const char *transfer = scanout || state.skylake.firmware_device_copy() ? "bcs" : "cpu";
-    write_serial_fmt("gpu intel gen9.5: acceleration restart attempt=%u mode=%s transfer=%s status=%d\n",
-                     state.restart_attempts, mode, transfer, int(status));
-    graphics_diagnostics_printf("gpu intel gen9.5: acceleration restart attempt=%u mode=%s transfer=%s status=%d\n",
-                                state.restart_attempts, mode, transfer, int(status));
+
+    admission.stage = Gen95Stage::Inactive;
+    if (startup)
+        write_serial_fmt("gpu desktop: initialize vendor=%x device=%x status=%d\n", state.pci.vendor, state.pci.device,
+                         int(status));
+    else
+    {
+        const char *mode = scanout ? "scanout" : "gop";
+        const char *transfer = scanout || state.skylake.firmware_device_copy() ? "bcs" : "cpu";
+        constexpr char message[] = "gpu intel gen9.5: acceleration restart attempt=%u mode=%s transfer=%s status=%d\n";
+        write_serial_fmt(message, state.restart_attempts, mode, transfer, int(status));
+        graphics_diagnostics_printf(message, state.restart_attempts, mode, transfer, int(status));
+    }
     if (status != G2D_OK)
     {
-        begin_recovery();
+        if (startup && !state.registered)
+        {
+            const auto stopped = state.skylake.stop();
+            state.renderer_stopped = stopped == G2D_OK;
+            finish_failed_initialization(stopped, false);
+        }
+        else
+            begin_recovery();
         return;
     }
-    state.output = Output::Accelerated;
+
+    if (startup) graphics_perf_set_renderer(state.pci.vendor, state.pci.device);
+    state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
     state.announced = false;
     state.composed_announced = false;
     state.accelerated_copy_valid = false;
     state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+    if (firmware_render)
+    {
+        write_serial_string("gpu desktop: renderer active; firmware display retained\n");
+        return;
+    }
+    if (startup && state.skylake.composite_ready()) state.restart_mode = DisplayState::RestartMode::IntelGen95;
     cursor_handoff.allow(scanout);
     __atomic_store_n(&live_paint_enabled, true, __ATOMIC_RELEASE);
     if (sht_img) refresh_part_sheet(sht_img, 0, 0, state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
@@ -1876,6 +1949,13 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     }
     state.pci = pci;
     if (!prepare_display_mirror(framebuffer, bytes)) return;
+    if (gen95)
+    {
+        state.renderer = &state.skylake;
+        state.output = Output::FirmwareCpu;
+        start_intel_gen95_preparation(true);
+        return;
+    }
     const G2DSurfaceDesc desc = mirror_view().desc;
     G2DStatus result;
     const auto step = [](const char *phase, G2DStatus status) {
@@ -1899,28 +1979,12 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         state.renderer = &state.skylake;
         const uint64_t physical = uint64_t(virt_to_phys(uint64_t(framebuffer.frame_buffer)));
         const auto surface = mirror_view().desc;
-        const IntelStartup startup = initialize_intel_output(state.skylake, surface, physical,
-                                                              gen95 ? "gen95-initialize" : "skylake-initialize",
-                                                              state.skylake.initialize(pci, nullptr, gen95));
+        const IntelStartup startup = initialize_intel_output(state.skylake, surface, physical, "skylake-initialize",
+                                                              state.skylake.initialize(pci));
         result           = startup.status;
         state.registered = startup.registered;
         firmware_render  = startup.firmware_display;
         intel_scanout    = !firmware_render;
-        if (gen95 && result == G2D_OK && firmware_render)
-        {
-            const G2DSurfaceView gop{surface, framebuffer.frame_buffer, bytes, G2D_ACCESS_WRITE};
-            const G2DStatus display = state.skylake.install_firmware_display(gop, physical);
-            const char *transfer = state.skylake.firmware_device_copy() ? "bcs" : "cpu";
-            write_serial_fmt("gpu intel gen9.5: display-register mode=gop status=%d transfer=%s\n", int(display),
-                             transfer);
-            graphics_diagnostics_printf("gpu intel gen9.5: display-register mode=gop status=%d transfer=%s\n",
-                                        int(display), transfer);
-            if (display == G2D_OK)
-                firmware_render = false;
-            else if (display == G2D_DEVICE_LOST || display == G2D_TIMED_OUT)
-                result = display;
-        }
-        if (gen95 && result == G2D_OK) graphics_perf_set_renderer(pci.vendor, pci.device);
     }
     else if (pci.vendor == 0x8086)
     {
@@ -1948,11 +2012,6 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
-        if (gen95 && !firmware_render)
-        {
-            __atomic_store_n(&live_paint_enabled, true, __ATOMIC_RELEASE);
-            if (state.skylake.composite_ready()) state.restart_mode = DisplayState::RestartMode::IntelGen95;
-        }
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);
@@ -2163,7 +2222,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         schedule_nvidia_restart(now);
     if (state.output == Output::FirmwareCpu && state.pci.vendor == 0x8086)
     {
-        service_intel_gen95_restart(now);
+        service_intel_gen95_display(now);
         if (state.output != Output::FirmwareCpu) return;
     }
     if (state.output == Output::FirmwareCpu && state.pci.vendor == gpu::amd::kVendor)

@@ -279,7 +279,7 @@ static void schedule_nvidia_restart(uint64_t)
 {
     assert(state.output == Output::FirmwareCpu && state.cpu_visible && !state.cpu_rebuild_pending);
 }
-static void service_intel_gen95_restart(uint64_t) {}
+static void service_intel_gen95_display(uint64_t) {}
 static void service_vega_restart(uint64_t) { assert(false); }
 static void service_vega_display()
 {
