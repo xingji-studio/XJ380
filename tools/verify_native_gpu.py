@@ -174,7 +174,16 @@ def check_backend(checks, profile, pci, size, serial, graphics, evidence_version
     add_check(checks, "display_registered",
               None if display is None else display.get("mode") in modes and display.get("status") == "0", display)
     if tag == "nvidia":
-        first = last_message(graphics, prefix + "first-present ")
+        if display and "attempt" in display:
+            # Both streams record the same display-worker registration. Its
+            # first frame may use a different mode after checking the binding.
+            registrations = messages(graphics, prefix + "display-register ")
+            output_graphics = []
+            if registrations:
+                index, companion = registrations[-1]
+                if same_values(companion, **display):
+                    output_graphics = graphics[index + 1:]
+        first = last_message(output_graphics, prefix + "first-present ")
         add_check(checks, "nvidia_scanout_pixels", None if first is None else
                   first.get("mode") in modes and same_values(first, stage="scanout-frame", status="0")
                   and f"{first.get('width')}x{first.get('height')}" == size, first)

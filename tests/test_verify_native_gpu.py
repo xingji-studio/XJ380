@@ -316,6 +316,29 @@ class NativeLogTests(unittest.TestCase):
                     report = verify(profile, BUILD_ID, gpu_serial, graphics.replace(PAINT, proof + PAINT))
                     self.assertEqual(report["status"], status, report)
 
+    def test_nvidia_requires_first_present_after_the_current_display_registration(self):
+        profile = "nvidia-open"
+        serial, graphics = log_pair(profile, "hybrid")
+        original = "gpu nvidia: display-register mode=hybrid status=0"
+        initial = original + " attempt=0\n"
+        restart = "gpu nvidia: display-register mode=console status=0 attempt=1\n"
+        later = restart.replace("attempt=1", "attempt=2")
+        serial = serial.replace(original + "\n", initial + restart)
+        first = next(line for line in graphics.splitlines(keepends=True)
+                     if line.startswith("gpu nvidia: first-present "))
+        graphics = graphics.replace(first, initial + first)
+        for after_first, expected in (
+            (restart + first, "PASS_NATIVE_LOG_EVIDENCE"),
+            (restart, "INCOMPLETE"),
+            ("", "INCOMPLETE"),
+            (later + first, "INCOMPLETE"),
+            (restart + first + later, "INCOMPLETE"),
+            (restart + first.replace("status=0", "status=-5"), "REJECTED"),
+        ):
+            with self.subTest(after_first=after_first):
+                report = verify(profile, BUILD_ID, serial, graphics.replace(PAINT, after_first + PAINT))
+                self.assertEqual(report["status"], expected, report)
+
     def test_complete_backend_evidence_and_output_paths(self):
         for profile, output in (("nvidia-open", "console"), ("nvidia-open", "hybrid"),
                                 ("intel-gen95", "direct"), ("intel-gen95", "gop"),
