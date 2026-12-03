@@ -217,9 +217,10 @@ void worker()
         report(candidate, {"pci-d3hot", G2D_OK, session.pci_restored_bars, nullptr, true});
     if (console_reservation)
     {
-        if (output.console.physical < session.console_base ||
-            output.console.physical - session.console_base >= session.console_bytes ||
-            output.console.bytes > session.console_bytes - (output.console.physical - session.console_base))
+        const auto &pages = output.console.pages;
+        if (pages.physical < session.console_base ||
+            pages.physical - session.console_base >= session.console_bytes ||
+            pages.bytes > session.console_bytes - (pages.physical - session.console_base))
         {
             report(candidate, {"scanout-reservation", G2D_UNSUPPORTED, result.detail, nullptr, true});
             return;
@@ -249,7 +250,7 @@ bool prepare_falcon_output(const GpuPciDevice &device, const FrameBufferConfig &
     if (!framebuffer.frame_buffer || !pixels || pixels > __UINT64_MAX__ / 4)
         return false;
     const uint64_t bytes = pixels * 4;
-    CopyPages console{};
+    ConsoleScanout console{};
     uint64_t reserved = 0;
     const auto mapping = plan_console(device, physical, bytes, render, console, reserved);
     if (mapping.status != G2D_OK)
@@ -262,8 +263,8 @@ bool prepare_falcon_output(const GpuPciDevice &device, const FrameBufferConfig &
     if (!render || !format || !fb.horizontal_resolution || fb.pixels_per_scan_line < fb.horizontal_resolution ||
         fb.horizontal_resolution > 8192 || fb.vertical_resolution > 8192 || bytes > kMaxScanoutBytes ||
         uint64_t(fb.horizontal_resolution) * fb.vertical_resolution > 8U * 1024 * 1024)
-        return !console.bytes; // An idle secondary GPU can still run the compute or CE probe.
-    if (console.bytes && !has_bar(device.bars[0], kCopyBarBytes)) return false;
+        return !console.pages.bytes; // An idle secondary GPU can still run the compute or CE probe.
+    if (console.pages.bytes && !has_bar(device.bars[0], kCopyBarBytes)) return false;
     console_reservation = reserved;
     output = {framebuffer_view(framebuffer, bytes), console};
     return true;
@@ -370,7 +371,7 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
         return false;
     }
     const uint64_t framebuffer_bytes = pixels * 4;
-    CopyPages console{};
+    ConsoleScanout console{};
     uint64_t reserve = 0;
     const auto mapping = plan_console(selected, physical, framebuffer_bytes, render, console, reserve);
     if (mapping.status != G2D_OK)

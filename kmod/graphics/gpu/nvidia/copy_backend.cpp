@@ -101,7 +101,7 @@ CopyProbeResult NvidiaCopyBackend::initialize(const BootRegisters &io, GspSessio
     {
         CopyProbeResult probe{};
         probe.result = channel_.open(io, session, try_gr ? layout.arena_bytes : kResidentBytes,
-                                     try_gr ? kGrArenaAlignment : kPageBytes, output.console, transfer_bytes);
+                                     try_gr ? kGrArenaAlignment : kPageBytes, output.console.pages, transfer_bytes);
         if (probe.result.status != G2D_OK)
         {
             if (try_gr && session.can_submit())
@@ -189,8 +189,8 @@ BootResult NvidiaCopyBackend::configure_display(const Scanout &output)
     if (!compute_) return {"scanout-composite", G2D_UNSUPPORTED};
     auto result = check_scanout(channel_, output);
     Scanout selected = output;
-    CopyPages deferred{};
-    if (output.console.bytes && (result.status == G2D_BUSY || result.status == G2D_UNSUPPORTED))
+    ConsoleScanout deferred{};
+    if (output.console.pages.bytes && (result.status == G2D_BUSY || result.status == G2D_UNSUPPORTED))
     {
         selected.console = {};
         const auto gop = check_scanout(channel_, selected);
@@ -199,7 +199,7 @@ BootResult NvidiaCopyBackend::configure_display(const Scanout &output)
         // Use the firmware mapping while the CE alias lacks pixel proof.
         // A flat or changing console can be rechecked after a frame is visible.
         if (result.status == G2D_BUSY) deferred = output.console;
-        result = {deferred.bytes ? "scanout-console-deferred" : "scanout-console-gop",
+        result = {deferred.pages.bytes ? "scanout-console-deferred" : "scanout-console-gop",
                   G2D_OK, gop.detail, nullptr, channel_.published()};
     }
     if (result.status != G2D_OK) return result;
@@ -212,7 +212,7 @@ BootResult NvidiaCopyBackend::configure_display(const Scanout &output)
 
 G2DStatus NvidiaCopyBackend::probe_deferred_console()
 {
-    if (!deferred_console_.bytes) return G2D_OK;
+    if (!deferred_console_.pages.bytes) return G2D_OK;
     const uint64_t now = gpu_now_ns();
     if (now < next_console_probe_) return G2D_OK;
     next_console_probe_ = now + kConsoleProbeIntervalNs;
@@ -239,7 +239,8 @@ G2DStatus NvidiaCopyBackend::install_display()
     if (!display_.framebuffer.pixels) return G2D_UNSUPPORTED;
     // Permanent GOP output stages all split copies before touching the display.
     // A console alias or pending transition cannot offer that same guarantee.
-    const uint32_t flags = !native_display() && !deferred_console_.bytes ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U;
+    const uint32_t flags =
+        !native_display() && !deferred_console_.pages.bytes ? G2D_DISPLAY_BUSY_PRESERVES_SCANOUT : 0U;
     const G2DDisplayRegionOps2 ops{
         {{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps2), present, present_damage}, present_regions}, flags};
     return g2d_register_display(this, &ops.region.display);
@@ -273,7 +274,7 @@ G2DStatus NvidiaCopyBackend::present_regions(void *context, void *object, const 
         return G2D_UNSUPPORTED;
     if (self.ticket_.sequence) return G2D_BUSY;
     const auto pixels = surface->pixels(0, 0);
-    const bool fixed_gop = !self.native_display() && !self.deferred_console_.bytes;
+    const bool fixed_gop = !self.native_display() && !self.deferred_console_.pages.bytes;
     for (;;)
     {
         const auto status = present_scanout(self.channel_, self.display_, pixels, regions, count);
@@ -338,7 +339,7 @@ BootResult NvidiaCopyBackend::restart()
     }
     // Retain the selected display route. An alias that failed verification
     // was already cleared and must not be mapped again on a retry.
-    const Scanout output{display_.framebuffer, deferred_console_.bytes ? deferred_console_ : display_.console};
+    const Scanout output{display_.framebuffer, deferred_console_.pages.bytes ? deferred_console_ : display_.console};
     BootResult graphics{};
     const auto copy = initialize(registers_, *session_, &graphics, output);
     if (copy.result.status != G2D_OK) return copy.result;

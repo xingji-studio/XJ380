@@ -7,6 +7,7 @@
 namespace gpu::nvidia {
 namespace {
 constexpr uint32_t kSampleSpans = 8, kSampleWords = 16;
+constexpr uint32_t kGopRgbMask = 0x00ffffffU; // The fourth byte of a GOP pixel is reserved.
 constexpr uint32_t kSampleSlotBytes = kSampleWords * sizeof(uint32_t);
 constexpr uint32_t kMaxSampleSpans = kSampleSpans * G2D_DISPLAY_MAX_REGIONS;
 constexpr uint32_t kSampleStorageBytes = kMaxSampleSpans * kSampleSlotBytes;
@@ -16,6 +17,12 @@ CopyPixels at(CopyPixels surface, uint32_t x, uint32_t y)
 {
     const uint64_t offset = uint64_t(y) * surface.pitch + uint64_t(x) * 4;
     return {surface.gpu_va + offset, surface.bytes - offset, surface.pitch};
+}
+
+CopyPixels console_pixels(const Scanout &output)
+{
+    return {kCopyScanoutVa + output.console.first_pixel_offset, output.framebuffer.bytes,
+            uint32_t(output.framebuffer.desc.stride_bytes)};
 }
 
 G2DRect sample(const G2DRect &area, uint32_t index)
@@ -42,7 +49,7 @@ G2DRect find_color_span(const G2DSurfaceDesc &desc, const volatile uint32_t *fra
                                int32_t((desc.height - 1) * y / (grid - 1)), kSampleWords, 1};
             const uint32_t offset = sample_offset(desc, span);
             for (uint32_t word = 0; word < span.width; ++word)
-                if ((framebuffer[offset + word] ^ color) & 0xffffff) return span;
+                if ((framebuffer[offset + word] ^ color) & kGopRgbMask) return span;
         }
     return {};
 }
@@ -66,13 +73,11 @@ ScanoutVerification check_console_mismatch(CopyChannel &copy, const Scanout &out
                                            uint32_t count, uint32_t coordinate)
 {
     const BootResult wrong_pixels{"scanout-frame-pixels", G2D_DEVICE_LOST, coordinate, nullptr, copy.published()};
-    if (!output.console.bytes) return {wrong_pixels};
+    if (!output.console.pages.bytes) return {wrong_pixels};
 
     // Read all submitted regions through the CE's console mapping, keeping
     // the completed render samples in a separate part of the staging buffer.
-    const auto &framebuffer = output.framebuffer;
-    const CopyPixels console{kCopyScanoutVa, framebuffer.bytes, uint32_t(framebuffer.desc.stride_bytes)};
-    const auto status = read_samples(copy, console, spans, count, kSampleStorageBytes);
+    const auto status = read_samples(copy, console_pixels(output), spans, count, kSampleStorageBytes);
     if (status != G2D_OK)
         return {{"scanout-frame-console-read", status, coordinate, nullptr, copy.published()}};
 
@@ -84,7 +89,7 @@ ScanoutVerification check_console_mismatch(CopyChannel &copy, const Scanout &out
             const uint32_t offset = i * kSampleWords + word;
             const uint32_t a = __atomic_load_n(rendered + offset, __ATOMIC_RELAXED);
             const uint32_t b = __atomic_load_n(scanned + offset, __ATOMIC_RELAXED);
-            if ((a ^ b) & 0xffffff) return {wrong_pixels};
+            if ((a ^ b) & kGopRgbMask) return {wrong_pixels};
         }
     return {{"scanout-frame-alias", G2D_UNSUPPORTED, coordinate, nullptr, copy.published()}, true};
 }
@@ -93,10 +98,15 @@ bool valid_output(const Scanout &output)
 {
     const auto &view = output.framebuffer;
     const auto &desc = view.desc;
+    const auto &console = output.console;
+    const bool mapped = !console.pages.bytes ||
+                        (console.first_pixel_offset < kPageBytes && !(console.first_pixel_offset & 3) &&
+                         console.first_pixel_offset <= console.pages.bytes &&
+                         view.bytes <= console.pages.bytes - console.first_pixel_offset);
     G2DSurfaceView checked{};
     return desc.width <= 8192 && desc.height <= 8192 && desc.stride_bytes <= __UINT32_MAX__ &&
            !(desc.stride_bytes & 3) && !(reinterpret_cast<uintptr_t>(view.pixels) & 3) &&
-           view.bytes <= kMaxScanoutBytes && (!output.console.bytes || output.console.bytes >= view.bytes) &&
+           view.bytes <= kMaxScanoutBytes && mapped &&
            g2d_surface_wrap(&checked, &desc, view.pixels, view.bytes, G2D_ACCESS_WRITE) == G2D_OK;
 }
 
@@ -117,7 +127,7 @@ G2DStatus present_native(CopyChannel &copy, const Scanout &output, CopyPixels so
                          const G2DRect *regions, uint32_t count)
 {
     auto batch = copy.begin_batch();
-    const CopyPixels target{kCopyScanoutVa, output.framebuffer.bytes, uint32_t(output.framebuffer.desc.stride_bytes)};
+    const auto target = console_pixels(output);
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto &rect = regions[i];
@@ -257,14 +267,14 @@ G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, C
 } // namespace
 
 BootResult plan_console(const GpuPciDevice &device, uint64_t physical, uint64_t bytes, bool render,
-                        CopyPages &pages, uint64_t &reservation)
+                        ConsoleScanout &console, uint64_t &reservation)
 {
-    pages = {};
+    console = {};
     reservation = 0;
     if (!physical || !bytes || bytes > __UINT64_MAX__ - physical)
         return {"gop-address", G2D_UNSUPPORTED};
 
-    CopyPages console{};
+    ConsoleScanout mapped_console{};
     uint64_t reserved = 0;
     for (uint32_t i = 0; i < sizeof(device.bars) / sizeof(device.bars[0]); ++i)
     {
@@ -273,27 +283,30 @@ BootResult plan_console(const GpuPciDevice &device, uint64_t physical, uint64_t 
             continue;
         if (!render || i != 1 || physical < bar.address) return {"gop-on-target", G2D_UNSUPPORTED, i};
         const uint64_t offset = physical - bar.address;
-        if (offset & (kPageBytes - 1)) return {"gop-on-target", G2D_UNSUPPORTED, i};
+        if (offset & 3) return {"gop-on-target", G2D_UNSUPPORTED, i};
         if (offset >= kMaxScanoutBytes || bytes > kMaxScanoutBytes - offset)
             return {"gop-console-offset", G2D_UNSUPPORTED};
 
-        const uint64_t mapped = (bytes + kPageBytes - 1) & ~(uint64_t(kPageBytes) - 1);
-        // GSP reserves the prefix of video memory. The CE alias includes just
-        // the framebuffer pages inside that reservation.
-        reserved = (offset + mapped + kConsoleAlignment - 1) & ~(kConsoleAlignment - 1);
+        constexpr uint64_t page_mask = kPageBytes - 1;
+        const uint64_t page_begin = offset & ~page_mask;
+        const uint32_t first_pixel = offset & page_mask;
+        const uint64_t mapped = (first_pixel + bytes + page_mask) & ~page_mask;
+        // Reserve every page reached by the visible framebuffer. CE commands
+        // start at the first pixel and leave the rest of those pages untouched.
+        reserved = (page_begin + mapped + kConsoleAlignment - 1) & ~(kConsoleAlignment - 1);
         if (reserved > bar.bytes) return {"gop-on-target", G2D_UNSUPPORTED, i};
-        console = {offset, mapped};
+        mapped_console = {{page_begin, mapped}, first_pixel};
     }
-    pages = console;
+    console = mapped_console;
     reservation = reserved;
-    return {"gop-console", G2D_OK, uint32_t(console.physical)};
+    return {"gop-console", G2D_OK, uint32_t(console.pages.physical + console.first_pixel_offset)};
 }
 
 BootResult check_scanout(CopyChannel &copy, const Scanout &output)
 {
     if (!copy.usable()) return {"scanout-channel", G2D_DEVICE_LOST};
     if (!valid_output(output)) return {"scanout-layout", G2D_UNSUPPORTED};
-    if (!output.console.bytes) return {"scanout-hybrid", G2D_OK, copy.transfer_buffer().bytes};
+    if (!output.console.pages.bytes) return {"scanout-hybrid", G2D_OK, copy.transfer_buffer().bytes};
 
     // Read the very surface GOP is scanning. Compare stable, separated spans
     // and require distinct colors to distinguish the visible framebuffer.
@@ -305,19 +318,18 @@ BootResult check_scanout(CopyChannel &copy, const Scanout &output)
     uint32_t offsets[kSampleSpans];
     G2DRect spans[kSampleSpans];
     const auto *framebuffer = static_cast<const volatile uint32_t *>(view.pixels);
-    const CopyPixels console{kCopyScanoutVa, view.bytes, uint32_t(view.desc.stride_bytes)};
     auto capture = [&](uint32_t index, const G2DRect &span) {
         spans[index] = span;
         offsets[index] = sample_offset(view.desc, span);
         for (uint32_t w = 0; w < kSampleWords; ++w)
-            baseline[index][w] = framebuffer[offsets[index] + w];
+            baseline[index][w] = framebuffer[offsets[index] + w] & kGopRgbMask;
     };
     bool varied = false;
     for (uint32_t i = 0; i < kSampleSpans; ++i)
     {
         capture(i, sample(full, i));
         for (uint32_t w = 0; w < kSampleWords; ++w)
-            varied |= ((baseline[i][w] ^ baseline[0][0]) & 0xffffff) != 0;
+            varied |= baseline[i][w] != baseline[0][0];
     }
     if (!varied)
     {
@@ -325,7 +337,7 @@ BootResult check_scanout(CopyChannel &copy, const Scanout &output)
         if (!witness.width) return {"scanout-probe-uniform", G2D_BUSY};
         capture(kSampleSpans - 1, witness);
     }
-    const auto status = read_samples(copy, console, spans, kSampleSpans);
+    const auto status = read_samples(copy, console_pixels(output), spans, kSampleSpans);
     if (status != G2D_OK) return {"scanout-probe-read", status, 0, nullptr, copy.published()};
     const auto *staging = reinterpret_cast<const uint32_t *>(copy.staging());
     varied = false;
@@ -333,9 +345,11 @@ BootResult check_scanout(CopyChannel &copy, const Scanout &output)
     for (uint32_t i = 0; i < kSampleSpans; ++i)
         for (uint32_t w = 0; w < kSampleWords; ++w)
         {
-            if (framebuffer[offsets[i] + w] != baseline[i][w]) return {"scanout-probe-changed", G2D_BUSY};
-            matched &= __atomic_load_n(staging + i * kSampleWords + w, __ATOMIC_RELAXED) == baseline[i][w];
-            varied |= (baseline[i][w] & 0xffffff) != (baseline[0][0] & 0xffffff);
+            if ((framebuffer[offsets[i] + w] & kGopRgbMask) != baseline[i][w])
+                return {"scanout-probe-changed", G2D_BUSY};
+            const uint32_t observed = __atomic_load_n(staging + i * kSampleWords + w, __ATOMIC_RELAXED);
+            matched &= (observed & kGopRgbMask) == baseline[i][w];
+            varied |= baseline[i][w] != baseline[0][0];
         }
     if (!matched) return {"scanout-probe-pixels", G2D_UNSUPPORTED};
     if (!varied) return {"scanout-probe-uniform", G2D_BUSY};
@@ -369,7 +383,7 @@ ScanoutVerification verify_scanout_pixels(CopyChannel &copy, const Scanout &outp
         for (uint32_t w = 0; w < span.width; ++w)
         {
             const uint32_t expected = __atomic_load_n(staging + i * kSampleWords + w, __ATOMIC_RELAXED);
-            if ((framebuffer[offset + w] ^ expected) & 0xffffff)
+            if ((framebuffer[offset + w] ^ expected) & kGopRgbMask)
             {
                 const uint32_t coordinate = (uint32_t(span.y) << 16) | (uint32_t(span.x) + w);
                 return check_console_mismatch(copy, output, spans, span_count, coordinate);
@@ -390,7 +404,7 @@ G2DStatus present_scanout(CopyChannel &copy, const Scanout &output, CopyPixels s
         source.pitch < uint64_t(desc.width) * 4 ||
         source.bytes < uint64_t(desc.height - 1) * source.pitch + uint64_t(desc.width) * 4)
         return G2D_INVALID;
-    return output.console.bytes ? present_native(copy, output, source, regions, count)
+    return output.console.pages.bytes ? present_native(copy, output, source, regions, count)
                                 : present_hybrid(copy, output.framebuffer, source, regions, count);
 }
 } // namespace gpu::nvidia

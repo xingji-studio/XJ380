@@ -2183,27 +2183,38 @@ void console_reservation_test()
     GpuPciDevice pci{};
     pci.bars[0] = {0xa0000000, 16U << 20, 1};
     pci.bars[1] = {bar, kMaxScanoutBytes, 1};
-    CopyPages pages{};
+    ConsoleScanout console{};
     uint64_t reserved{};
-    assert(plan_console(pci, bar, bytes, true, pages, reserved).status == G2D_OK);
-    assert(!pages.physical && pages.bytes == 0x13000 && reserved == 0x20000);
-    assert(plan_console(pci, bar + offset, bytes, true, pages, reserved).status == G2D_OK);
-    assert(pages.physical == offset && pages.bytes == 0x13000 && reserved == 0x50000);
+    assert(plan_console(pci, bar, bytes, true, console, reserved).status == G2D_OK);
+    assert(!console.pages.physical && console.pages.bytes == 0x13000 && reserved == 0x20000);
+    assert(plan_console(pci, bar + offset, bytes, true, console, reserved).status == G2D_OK);
+    assert(console.pages.physical == offset && console.pages.bytes == 0x13000 && reserved == 0x50000);
+    const auto unaligned = plan_console(pci, bar + offset + 0x200, bytes, true, console, reserved);
+    assert(unaligned.status == G2D_OK && unaligned.detail == offset + 0x200);
+    assert(console.pages.physical == offset && console.pages.bytes == 0x14000 && reserved == 0x50000);
+    assert(console.first_pixel_offset == 0x200);
 
     const auto rejected = [&](uint64_t physical, uint64_t extent, bool render = true) {
-        assert(plan_console(pci, physical, extent, render, pages, reserved).status == G2D_UNSUPPORTED);
-        assert(!pages.physical && !pages.bytes && !reserved);
+        assert(plan_console(pci, physical, extent, render, console, reserved).status == G2D_UNSUPPORTED);
+        assert(!console.pages.physical && !console.pages.bytes && !console.first_pixel_offset && !reserved);
     };
-    rejected(bar + offset + 1, bytes);          // Unaligned GPU page.
+    rejected(bar + offset + 1, bytes);         // A partial pixel cannot be mapped.
     rejected(bar - kPageBytes, bytes);         // Starts outside BAR1 and overlaps it.
     rejected(bar + kMaxScanoutBytes - kPageBytes, kPageBytes + 4);
     rejected(pci.bars[0].address, bytes);      // A different aperture is never a console alias.
     rejected(bar + offset, bytes, false);      // The input-only probe keeps the console.
     rejected(UINT64_MAX - 16, bytes);
-    assert(plan_console(pci, bar + kMaxScanoutBytes - kPageBytes, kPageBytes, true, pages, reserved).status == G2D_OK);
-    assert(reserved == kMaxScanoutBytes && pages.bytes == kPageBytes);
-    assert(plan_console(pci, 0xe0000000, bytes, true, pages, reserved).status == G2D_OK);
-    assert(!pages.physical && !pages.bytes && !reserved); // Other GPU owns GOP.
+    const uint64_t last_page = bar + kMaxScanoutBytes - kPageBytes;
+    assert(plan_console(pci, last_page, kPageBytes, true, console, reserved).status == G2D_OK);
+    assert(reserved == kMaxScanoutBytes && console.pages.bytes == kPageBytes && !console.first_pixel_offset);
+    const uint64_t near_end = bar + kMaxScanoutBytes - 12;
+    assert(plan_console(pci, near_end, 12, true, console, reserved).status == G2D_OK);
+    assert(reserved == kMaxScanoutBytes && console.pages.bytes == kPageBytes);
+    assert(console.first_pixel_offset == kPageBytes - 12);
+    rejected(near_end, 16);
+    // An aperture owned by another GPU keeps the hybrid path.
+    assert(plan_console(pci, 0xe0000000, bytes, true, console, reserved).status == G2D_OK);
+    assert(!console.pages.physical && !console.pages.bytes && !console.first_pixel_offset && !reserved);
     pci.bars[1].bytes = kPageBytes;
     rejected(bar, kPageBytes);
 }
@@ -2248,7 +2259,7 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     GspSession session{};
     model.initialize(session);
     const BootRegisters io{&model, Model::read_register, Model::write_register, Model::bar_bytes};
-    CopyPages alias{};
+    ConsoleScanout alias{};
     uint64_t reserved = 0;
     GpuPciDevice pci{};
     pci.bars[1] = {0xd0000000, kMaxScanoutBytes, 1};
@@ -2256,14 +2267,14 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
     assert(plan_console(pci, gop, visible_bytes, true, alias, reserved).status == G2D_OK);
     if (native)
     {
-        assert(alias.physical == model.console_base && alias.bytes == mapped_bytes);
-        session.console_base = model.ver2() ? 0 : alias.physical;
+        assert(alias.pages.physical == model.console_base && alias.pages.bytes == mapped_bytes);
+        session.console_base = model.ver2() ? 0 : alias.pages.physical;
         session.console_bytes = reserved - session.console_base;
         CopyChannel outside;
         assert(outside.open(io, session, 4096, 4096, {reserved - kPageBytes, 2 * kPageBytes}).status == G2D_UNSUPPORTED);
         assert(model.requests.empty());
     }
-    else assert(!alias.bytes && !reserved);
+    else assert(!alias.pages.bytes && !reserved);
     const Scanout output{{monitor, model.console.data(), visible_bytes, G2D_ACCESS_READ_WRITE}, alias};
     NvidiaCopyBackend backend;
     BootResult gr{};
@@ -2333,6 +2344,16 @@ void display_output(bool native, bool corrupt = false, GspArchitecture architect
         const auto gop = backend.configure_display(invalid_output);
         assert(gop.status == G2D_OK && !strcmp(gop.stage, "scanout-console-gop"));
         assert(!backend.native_display() && model.console[center] != unrelated[center]);
+
+        auto reserved_bytes = model.console;
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+                reserved_bytes[y * scanout_pitch + x * 4 + 3] ^= 0x80;
+        auto color_only = output;
+        color_only.framebuffer.pixels = reserved_bytes.data();
+        const auto accepted = backend.configure_display(color_only);
+        assert(accepted.status == G2D_OK && !strcmp(accepted.stage, "scanout-console"));
+        assert(accepted.detail == 128 && backend.native_display());
     }
     const Bytes initial = model.console;
     const auto confirmed = backend.configure_display(output);
@@ -2622,12 +2643,12 @@ void full_surface_transfers(bool native, TransferMemory memory, GspArchitecture 
     if (memory != TransferMemory::Contiguous) model.reject_dma_size = frame_bytes;
     if (staging_only) model.reject_dma_tail_size = frame_bytes % kCopyTransferChunkBytes;
     const Bytes initial = model.console;
-    const CopyPages alias = native ? CopyPages{model.console_base, mapped_bytes} : CopyPages{};
+    const ConsoleScanout alias = native ? ConsoleScanout{{model.console_base, mapped_bytes}} : ConsoleScanout{};
     const Scanout output{{host_layout, model.console.data(), visible_bytes, G2D_ACCESS_READ_WRITE}, alias};
     GspSession session{};
     model.initialize(session);
-    session.console_base = alias.physical;
-    session.console_bytes = alias.bytes;
+    session.console_base = alias.pages.physical;
+    session.console_bytes = alias.pages.bytes;
     NvidiaCopyBackend backend;
     BootResult gr{};
     const BootRegisters io{&model, Model::read_register, Model::write_register};
@@ -2835,12 +2856,12 @@ void product_paint(GspArchitecture architecture, uint32_t format, bool native, c
     model.console.front() ^= 0x10;
     model.console_base = model.ver2() ? 0 : 0x10000;
     const G2DSurfaceDesc display{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
-    const CopyPages alias = native ? CopyPages{model.console_base, mapped} : CopyPages{};
+    const ConsoleScanout alias = native ? ConsoleScanout{{model.console_base, mapped}} : ConsoleScanout{};
     const Scanout output{{display, model.console.data(), bytes, G2D_ACCESS_READ_WRITE}, alias};
     GspSession session{};
     model.initialize(session);
-    session.console_base = alias.physical;
-    session.console_bytes = alias.bytes;
+    session.console_base = alias.pages.physical;
+    session.console_bytes = alias.pages.bytes;
     NvidiaCopyBackend backend;
     BootResult compute{};
     const BootRegisters io{&model, Model::read_register, Model::write_register};
@@ -2865,7 +2886,7 @@ void product_paint(GspArchitecture architecture, uint32_t format, bool native, c
     assert(g2d_unregister_driver(&backend) == G2D_OK && model.rm_freed && model.dma.empty());
 }
 
-void deferred_console_output(GspArchitecture architecture, ConsoleRoute route)
+void deferred_console_output(GspArchitecture architecture, ConsoleRoute route, uint32_t first_pixel_offset = 0)
 {
     const bool matching = route != ConsoleRoute::Different;
     const bool corrupt = route == ConsoleRoute::Corrupted;
@@ -2873,7 +2894,8 @@ void deferred_console_output(GspArchitecture architecture, ConsoleRoute route)
     Model model(Case::GrDesktop, architecture);
     active = &model;
     constexpr uint32_t width = 96, height = 48, pitch = width * 4 + 16;
-    constexpr uint32_t bytes = pitch * height, mapped = (bytes + 4095) & ~4095U;
+    constexpr uint32_t bytes = pitch * height;
+    const uint32_t mapped = (first_pixel_offset + bytes + kPageBytes - 1) & ~(kPageBytes - 1);
     constexpr G2DRect full{0, 0, width, height};
     const G2DSurfaceDesc layout{width, height, width * 4, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
     const G2DSurfaceDesc monitor{width, height, pitch, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
@@ -2884,13 +2906,22 @@ void deferred_console_output(GspArchitecture architecture, ConsoleRoute route)
     auto &visible = matching ? model.console : unrelated;
     auto expected = initial;
     G2DSurfaceView reference{};
-    assert(g2d_surface_wrap(&reference, &monitor, expected.data(), bytes, G2D_ACCESS_READ_WRITE) == G2D_OK);
+    assert(g2d_surface_wrap(&reference, &monitor, expected.data() + first_pixel_offset, bytes,
+                            G2D_ACCESS_READ_WRITE) == G2D_OK);
 
     GspSession session{};
     model.initialize(session);
+    GpuPciDevice pci{};
+    pci.bars[1] = {0xd0000000, kMaxScanoutBytes, 1};
+    const uint64_t gop = pci.bars[1].address + model.console_base + first_pixel_offset;
+    ConsoleScanout console{};
+    uint64_t reserved = 0;
+    assert(plan_console(pci, gop, bytes, true, console, reserved).status == G2D_OK);
+    assert(console.pages.physical == model.console_base && console.pages.bytes == mapped);
+    assert(console.first_pixel_offset == first_pixel_offset);
     session.console_base = model.console_base;
-    session.console_bytes = mapped;
-    const Scanout output{{monitor, visible.data(), bytes, G2D_ACCESS_READ_WRITE}, {model.console_base, mapped}};
+    session.console_bytes = reserved - model.console_base;
+    const Scanout output{{monitor, visible.data() + first_pixel_offset, bytes, G2D_ACCESS_READ_WRITE}, console};
     NvidiaCopyBackend backend;
     BootResult gr{};
     const auto probe = backend.initialize({&model, Model::read_register, Model::write_register}, session, &gr, output);
@@ -2955,7 +2986,8 @@ void deferred_console_output(GspArchitecture architecture, ConsoleRoute route)
     static_assert(std::size(damage) == G2D_DISPLAY_MAX_REGIONS);
     const uint32_t count = corrupt ? 2 : G2D_DISPLAY_MAX_REGIONS;
     if (corrupt)
-        model.corrupt_copy_address = kCopyScanoutVa + uint64_t(second.y) * pitch + uint64_t(second.x) * 4;
+        model.corrupt_copy_address = kCopyScanoutVa + first_pixel_offset +
+                                     uint64_t(second.y) * pitch + uint64_t(second.x) * 4;
     if (remapped) model.console_alias = model.console;
     const auto status = corrupt ? G2D_DEVICE_LOST : G2D_OK;
     const uint32_t submits = remapped ? 5 : corrupt ? 3 : matching ? 2 : 1;
@@ -3341,7 +3373,7 @@ int main(int argc, const char **argv)
     {
         for (auto arch : {GspArchitecture::Blackwell, GspArchitecture::Ada, GspArchitecture::Ampere,
                           GspArchitecture::Turing})
-            deferred_console_output(arch, ConsoleRoute::Remapped);
+            deferred_console_output(arch, ConsoleRoute::Remapped, 0x200);
         puts("PASS NVIDIA scanout alias recovery preserves the resident renderer on four architectures");
         return 0;
     }
@@ -3372,7 +3404,8 @@ int main(int argc, const char **argv)
     if (argc == 2 && !strcmp(argv[1], "scanout"))
     {
         console_reservation_test();
-        deferred_console_output(GspArchitecture::Blackwell, ConsoleRoute::Corrupted);
+        deferred_console_output(GspArchitecture::Blackwell, ConsoleRoute::Corrupted, 0x200);
+        deferred_console_output(GspArchitecture::Blackwell, ConsoleRoute::Same, 0x200);
         display_output(true);
         display_output(false);
         display_output(true, true);

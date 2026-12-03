@@ -16,7 +16,7 @@ public:
     G2DStatus install();
     BootResult configure_display(const Scanout &output);
     G2DStatus install_display();
-    bool native_display() const { return display_.console.bytes != 0; }
+    bool native_display() const { return display_.console.pages.bytes != 0; }
     BootResult stop();
     bool retired() const { return retired_; }
     bool can_restart() const;
@@ -58,7 +58,7 @@ private:
     BootRegisters registers_{};
     GspSession *session_{};
     Scanout display_{};
-    CopyPages deferred_console_{};
+    ConsoleScanout deferred_console_{};
     uint64_t next_console_probe_{};
     G2DDriverFence ticket_{};
     Surface surfaces_[G2D_DEVICE_CACHE_SURFACES]{};

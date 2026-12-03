@@ -5,12 +5,18 @@
 #include "copy_channel.h"
 
 namespace gpu::nvidia {
+struct ConsoleScanout
+{
+    CopyPages pages{};
+    uint32_t first_pixel_offset{}; // From the start of the mapped page range.
+};
+
 struct Scanout
 {
     G2DSurfaceView framebuffer;
     // On the display-owning GPU this is the GSP-reserved firmware console.
     // On a hybrid system the CE retires its readback before CPU aperture writes.
-    CopyPages console;
+    ConsoleScanout console;
 };
 
 struct ScanoutVerification
@@ -25,7 +31,7 @@ inline bool has_bar(const GpuPciBar &bar, uint64_t bytes)
 }
 
 BootResult plan_console(const GpuPciDevice &device, uint64_t physical, uint64_t bytes, bool render,
-                        CopyPages &pages, uint64_t &reservation);
+                        ConsoleScanout &console, uint64_t &reservation);
 BootResult check_scanout(CopyChannel &copy, const Scanout &output);
 ScanoutVerification verify_scanout_pixels(CopyChannel &copy, const Scanout &output, CopyPixels source,
                                           const G2DRect *regions, uint32_t count);
