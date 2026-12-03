@@ -1275,12 +1275,13 @@ BootResult query_gsp(const GpuPciDevice &pci, const BootRegisters &io, GspSessio
         session.console_base = first.first;
         session.console_bytes = first.last - first.first + 1;
     }
+    session.pci = pci;
     memcpy(result.engine_caps, info.engine_caps, sizeof(info.engine_caps));
     return result;
 }
 } // namespace
 
-BootResult check_active_pci_binding(const GpuPciDevice &pci)
+BootResult check_active_pci_binding(const GpuPciDevice &pci, bool require_bar1)
 {
     const uint32_t command = gpu_pci_read32(&pci, kPciCommand);
     constexpr uint32_t enabled = kPciMemory | kPciBusMaster;
@@ -1290,8 +1291,25 @@ BootResult check_active_pci_binding(const GpuPciDevice &pci)
     if (power.value & kPciPowerMask) return {"restart-pci-power", G2D_UNSUPPORTED, power.value};
     constexpr uint32_t bars[]{0, 1, 3};
     for (const uint32_t bar : bars)
-        if (!matches_bar(pci, bar)) return {"restart-pci-bar", G2D_UNSUPPORTED, bar};
+        if ((require_bar1 || bar != 1) && !matches_bar(pci, bar))
+            return {"restart-pci-bar", G2D_UNSUPPORTED, bar};
     return {"restart-pci-binding", G2D_OK};
+}
+
+BootResult check_console_binding(const BootRegisters &io, const GspSession &session)
+{
+    // A GOP on another adapter has no dependency on this GPU's BAR1 alias.
+    if (session.console_bytes)
+    {
+        const auto pci = check_active_pci_binding(session.pci);
+        if (pci.status != G2D_OK) return {"scanout-pci-binding", G2D_DEVICE_LOST, pci.detail};
+        if (session.architecture != GspArchitecture::Blackwell)
+        {
+            const uint32_t block = read(io, kBar1Block);
+            if (block) return {"scanout-bar1-translation", G2D_DEVICE_LOST, block};
+        }
+    }
+    return {"scanout-binding", G2D_OK};
 }
 
 bool supports_blackwell_pci(uint16_t vendor, uint16_t device)

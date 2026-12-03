@@ -165,6 +165,8 @@ CopyProbeResult NvidiaCopyBackend::initialize(const BootRegisters &io, GspSessio
 G2DStatus NvidiaCopyBackend::install()
 {
     if (!checked_ || !channel_.usable()) return G2D_DEVICE_LOST;
+    const auto binding = firmware_output_status();
+    if (binding != G2D_OK) return binding;
     const uint64_t graphics_caps = compute_ ? G2D_CAP_COMPOSITE | G2D_CAP_PEEK_MASK : 0;
     const char *name = nullptr;
     switch (architecture_)
@@ -248,6 +250,8 @@ G2DDisplayRegionOps2 NvidiaCopyBackend::display_ops() const
 G2DStatus NvidiaCopyBackend::install_display()
 {
     if (!display_.framebuffer.pixels) return G2D_UNSUPPORTED;
+    const auto binding = firmware_output_status();
+    if (binding != G2D_OK) return binding;
     const auto ops = display_ops();
     return g2d_register_display(this, &ops.region.display);
 }
@@ -315,6 +319,15 @@ BootResult NvidiaCopyBackend::stop()
 {
     checked_ = false;
     compute_ = false;
+    if (session_ && session_->console_bytes)
+    {
+        // BAR1 may have moved without breaking the BAR0 RM transport. Retire
+        // the channels in that case, but leave GOP unavailable to the caller.
+        const auto binding = check_active_pci_binding(session_->pci, false);
+        if (binding.status != G2D_OK)
+            return {"stop-pci-binding", G2D_DEVICE_LOST, binding.detail, nullptr,
+                    graphics_.published() || channel_.published()};
+    }
     const auto graphics = graphics_.close();
     // The GR page tables still name the CE allocation until RM releases
     // both graphics clients. Keep its backing even if CE itself is idle.

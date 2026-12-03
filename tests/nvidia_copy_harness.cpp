@@ -139,6 +139,7 @@ struct Model
     uint32_t hold_ce_at_write{};
     uint32_t gr_writes{}, gr_submitted{}, gr_phases{}, gr_jobs{};
     static constexpr uint32_t sequence_register = 0x400000, bar_bytes = 16U << 20;
+    static constexpr uint32_t bar0_config = 0x10 / 4, bar1_high_config = 0x18 / 4;
     static constexpr uint64_t status_delay = 2000000;
     static constexpr uint32_t pm_bytes = 0x7800, pm_alignment = 0x4000;
     static constexpr uint32_t fecs_bytes = 0x9000, fecs_alignment = 0x10000;
@@ -153,6 +154,9 @@ struct Model
     bool corrupt_next_copy{};
     bool release_commands_on_sequence{};
     bool missing_optional_gr_contexts{};
+    std::array<uint32_t, 64> pci_config{};
+    uint32_t bar1_block{};
+    bool move_bar1_on_ce{}, move_bar1_on_sequence{};
     uint64_t corrupt_copy_address = UINT64_MAX;
     uint32_t display_messages{};
     uint32_t console_probe_messages{};
@@ -190,6 +194,18 @@ struct Model
     bool allocated_shared_arena() const { return gr_case() && scenario != Case::GrInvalidLayout; }
 
     uint32_t submissions() const { return writes + gr_writes; }
+
+    GpuPciDevice device()
+    {
+        GpuPciDevice pci{};
+        pci.vendor = 0x10de;
+        pci.device = ver2() ? 0x2782 : 0x2d59;
+        pci.bars[0] = {0xf0000000, bar_bytes, 1};
+        pci.bars[1] = {0x1d0000000ULL, kMaxScanoutBytes, 1};
+        pci.bars[3] = {0xe0000000, 32U << 20, 1};
+        pci.cookie = this;
+        return pci;
+    }
 
     bool reject_under_readback_pressure(ReadbackFailure failure)
     {
@@ -325,6 +341,14 @@ struct Model
 
     void initialize(GspSession &session)
     {
+        const auto pci = device();
+        session.pci = pci;
+        pci_config[0] = (uint32_t(pci.device) << 16) | pci.vendor;
+        pci_config[1] = 6;
+        pci_config[bar0_config] = uint32_t(pci.bars[0].address);
+        pci_config[bar1_high_config - 1] = uint32_t(pci.bars[1].address) | 4U;
+        pci_config[bar1_high_config] = uint32_t(pci.bars[1].address >> 32);
+        pci_config[0x1c / 4] = uint32_t(pci.bars[3].address);
         session.architecture = architecture;
         session.queue.initialize(commands.data(), status.data(), status_snapshot);
         const uint32_t header[8]{0, 0x40000, 4096, 63, 0, 1, 32, 4096};
@@ -1213,6 +1237,7 @@ struct Model
     {
         auto &m = *static_cast<Model *>(context);
         if (offset == sequence_register) return m.sequence_value;
+        if (offset == 0x1704 && m.ver2()) return m.bar1_block;
         assert(!m.ver2() && offset == 0x1040d8);
         return m.gfx_mask;
     }
@@ -1224,6 +1249,11 @@ struct Model
         {
             m.sequence_value = data;
             ++m.sequence_writes;
+            if (m.move_bar1_on_sequence)
+            {
+                m.move_bar1_on_sequence = false;
+                ++m.pci_config[bar1_high_config];
+            }
             m.now += m.sequence_write_ns;
             if (m.release_commands_on_sequence)
             {
@@ -1271,6 +1301,11 @@ struct Model
                 }
                 if (m.scenario != Case::FenceTimeout && !m.hold_ce && m.writes != m.hold_ce_at_write)
                     m.ce_launch();
+                if (m.move_bar1_on_ce)
+                {
+                    m.move_bar1_on_ce = false;
+                    ++m.pci_config[bar1_high_config];
+                }
             }
         }
     }
@@ -3096,6 +3131,77 @@ void rejected_graphics(Case scenario, const char *stage, G2DStatus status,
     assert(backend.install() == G2D_OK && g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
     assert(g2d_unregister_driver(&backend) == G2D_OK && m.rm_freed && m.dma.empty());
 }
+enum class OutputBindingChange { Before, Sequencer, AfterDirect, AfterReadback, LegacyBlock, Transport };
+
+void output_binding_loss(OutputBindingChange change)
+{
+    const bool readback = change == OutputBindingChange::AfterReadback;
+    const auto arch = change == OutputBindingChange::LegacyBlock ? GspArchitecture::Ada : GspArchitecture::Blackwell;
+    Model model(Case::GrDesktop, arch);
+    active = &model;
+    constexpr uint32_t width = 53, height = 29, pitch = 256;
+    constexpr uint32_t visible_bytes = pitch * height;
+    constexpr uint32_t mapped_bytes = (visible_bytes + kPageBytes - 1) & ~(kPageBytes - 1);
+    constexpr G2DRect full{0, 0, width, height};
+    const G2DSurfaceDesc layout{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    const G2DSurfaceDesc monitor{width, height, pitch, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    model.console.assign(mapped_bytes, 0x29);
+    model.console[0] ^= 0x80; // Read-only proof has more than one color.
+    if (readback) model.console_alias.assign(mapped_bytes, 0x84);
+    model.console_base = 0x39000;
+    GspSession session{};
+    model.initialize(session);
+    session.console_bytes = 0x40000;
+    const ConsoleScanout alias{{model.console_base, mapped_bytes}};
+    const Scanout output{{monitor, model.console.data(), visible_bytes, G2D_ACCESS_READ_WRITE}, alias};
+    const BootRegisters io{&model, Model::read_register, Model::write_register, Model::bar_bytes};
+    NvidiaCopyBackend backend;
+    BootResult graphics{};
+    assert(backend.initialize(io, session, &graphics, output).result.status == G2D_OK && graphics.status == G2D_OK);
+    assert(backend.configure_display(output).status == G2D_OK && backend.native_display() == !readback);
+    assert(backend.install() == G2D_OK);
+
+    G2DSurface *scene = nullptr;
+    assert(g2d_surface_create_device_target(&layout, &scene) == G2D_OK);
+    const auto draw = [&](G2DColor color) {
+        const G2DCommand cmd{sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, full, 0, 0, color, 0};
+        G2DFence *fence{};
+        assert(g2d_submit_device_frame(&cmd, 1, nullptr, 0, &fence) == G2D_OK);
+        assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS) == G2D_OK);
+        G2DFenceInfo info{};
+        assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == 1 && !info.cpu_commands);
+        g2d_fence_release(fence);
+    };
+    draw({39, 137, 55, 255});
+    assert(g2d_present_surface(scene) == G2D_OK);
+    const auto visible = model.console;
+    const auto original_config = model.pci_config;
+    const auto doorbells = model.writes;
+    const auto previous_rm_replies = model.freed.size();
+    draw({200, 81, 73, 255});
+    const bool submitted = change == OutputBindingChange::AfterDirect || readback;
+    if (submitted) model.move_bar1_on_ce = true;
+    if (change == OutputBindingChange::Before) ++model.pci_config[Model::bar1_high_config];
+    if (change == OutputBindingChange::Sequencer)
+    {
+        model.move_bar1_on_sequence = true;
+        model.sequence({0, Model::sequence_register, 7});
+    }
+    if (change == OutputBindingChange::LegacyBlock) model.bar1_block = 1U << 31;
+    if (change == OutputBindingChange::Transport) model.pci_config[Model::bar0_config] += Model::bar_bytes;
+    assert(g2d_present_surface(scene) == G2D_DEVICE_LOST);
+    assert(model.writes == doorbells + unsigned(submitted));
+    assert(backend.firmware_output_status() == G2D_DEVICE_LOST);
+    if (change != OutputBindingChange::AfterDirect) assert(model.console == visible);
+    if (change == OutputBindingChange::Transport)
+        assert(model.freed.size() == previous_rm_replies && !model.dma.empty());
+    model.pci_config = original_config;
+    model.bar1_block = 0;
+    assert(backend.firmware_output_status() == G2D_OK);
+    assert(g2d_unregister_driver(&backend) == G2D_OK && model.rm_freed && model.dma.empty());
+    g2d_surface_release(scene);
+    printf("PASS NVIDIA stale console binding case=%d CE submissions=%u\n", int(change), model.writes - doorbells);
+}
 } // namespace
 
 extern "C" void *__real_malloc(size_t bytes);
@@ -3135,7 +3241,11 @@ void graphics_diagnostics_printf(const char *format, ...)
     assert(length > 0 && size_t(length) < size);
     ++(probe ? active->console_probe_messages : active->display_messages);
 }
-extern "C" uint32_t gpu_pci_read32(const GpuPciDevice *, uint32_t) { abort(); }
+extern "C" uint32_t gpu_pci_read32(const GpuPciDevice *device, uint32_t offset)
+{
+    assert(device && active == device->cookie && !(offset & 3) && offset < 256);
+    return active->pci_config[offset / 4];
+}
 extern "C" void gpu_pci_write32(const GpuPciDevice *, uint32_t, uint32_t) { abort(); }
 
 bool g2d_platform_can_run() { return true; }
@@ -3200,6 +3310,14 @@ extern "C" void gpu_dma_release(GpuDmaBuffer *buffer)
 int main(int argc, const char **argv)
 {
     const char *mode = argc == 2 ? argv[1] : "";
+    if (!strcmp(mode, "scanout-binding"))
+    {
+        for (auto change : {OutputBindingChange::Before, OutputBindingChange::Sequencer,
+                            OutputBindingChange::AfterDirect, OutputBindingChange::AfterReadback,
+                            OutputBindingChange::LegacyBlock, OutputBindingChange::Transport})
+            output_binding_loss(change);
+        return 0;
+    }
     if (!strcmp(mode, "display-restart"))
     {
         for (const auto arch : {GspArchitecture::Blackwell, GspArchitecture::Ada, GspArchitecture::Ampere,

@@ -23,6 +23,14 @@ namespace gpu::amd {
 inline constexpr uint16_t kVendor = 0x1002;
 }
 
+namespace gpu::nvidia {
+struct NvidiaCopyBackend
+{
+    G2DStatus binding{G2D_OK};
+    G2DStatus firmware_output_status() const { return binding; }
+};
+}
+
 #include "nvidia_stage.inc"
 
 enum class Output
@@ -76,6 +84,7 @@ struct TestDisplayState
     const FrameBufferConfig *firmware{};
     FrameBufferConfig        mirror{};
     GpuPciDevice            pci{};
+    void                   *renderer{};
     CpuOutput               virtio_cpu, vmware_cpu;
     struct {
         bool take_trace(gpu::IntelBatchTime &) { return false; }
@@ -277,7 +286,7 @@ static void service_nvidia_display()
 }
 static void schedule_nvidia_restart(uint64_t)
 {
-    assert(state.output == Output::FirmwareCpu && state.cpu_visible && !state.cpu_rebuild_pending);
+    assert(state.output == Output::FirmwareCpu);
 }
 static void service_intel_gen95_display(uint64_t) {}
 static void service_vega_restart(uint64_t) { assert(false); }
@@ -816,6 +825,34 @@ static void test_firmware_pixels_and_health()
         }
 }
 
+static void test_nvidia_cpu_output_requires_current_binding()
+{
+    Fixture fixture(G2D_BGRA8888, gpu::nvidia::kVendor);
+    gpu::nvidia::NvidiaCopyBackend backend{};
+    state.renderer = &backend;
+    state.output = Output::FirmwareCpu;
+    step();
+    assert(state.frames == 1 && state.cpu_visible);
+    fixture.check_firmware();
+    const auto previous = fixture.firmware;
+    const FbdevDamageRect changed{0, 0, 16, 16};
+    fixture.paint(changed, 83);
+    fixture.publish(changed);
+    fixture.expect(changed);
+    backend.binding = G2D_DEVICE_LOST;
+    step();
+    assert(state.output == Output::FirmwareCpu && fixture.firmware == previous && state.frames == 1 &&
+           !state.cpu_visible);
+    const FbdevDamageRect newer{30, 42, 71, 53};
+    fixture.paint(newer, 137);
+    fixture.publish(newer);
+    fixture.expect(newer);
+    backend.binding = G2D_OK;
+    step();
+    assert(state.frames == 2 && state.cpu_visible);
+    fixture.check_firmware();
+}
+
 static void test_frame_time_handoff()
 {
     Fixture fixture(G2D_RGBA8888, 0x8086);
@@ -892,6 +929,7 @@ int main()
     test_small_compose_policy();
     test_peek_mask_policy();
     test_firmware_pixels_and_health();
+    test_nvidia_cpu_output_requires_current_binding();
     std::puts("GPU present damage: pixels/padding, partial byte counts, idle/pending leases, retries, overlay, "
               "recovery and concurrent publication PASS");
 }

@@ -395,16 +395,28 @@ CopyBatch CopyChannel::begin_batch()
 
 BootResult CopyChannel::submit(CopyBatch &batch)
 {
-    return submit(batch, nullptr);
+    return submit(batch, nullptr, false);
 }
 
-BootResult CopyChannel::submit(CopyBatch &batch, const uint64_t *started)
+BootResult CopyChannel::output_binding() const
+{
+    auto result = session_ ? check_console_binding(io_, *session_) : BootResult{"scanout-binding", G2D_OK};
+    result.published = published_;
+    return result;
+}
+
+BootResult CopyChannel::submit(CopyBatch &batch, const uint64_t *started, bool scanout)
 {
     if (!usable()) return {"copy-submit", G2D_DEVICE_LOST};
     if (pending_) return {"copy-submit", G2D_BUSY};
     auto *memory = static_cast<uint8_t *>(memory_.data);
     if (batch.words() != reinterpret_cast<const uint32_t *>(memory + kPushOffset))
         return {"copy-submit-buffer", G2D_INVALID};
+    if (scanout)
+    {
+        const auto binding = output_binding();
+        if (binding.status != G2D_OK) return binding;
+    }
 
     // A hardware fault can arrive after the previous fence has retired.
     auto events = gsp_drain_events(*session_, io_, "copy-gsp-queue");
@@ -418,6 +430,12 @@ BootResult CopyChannel::submit(CopyBatch &batch, const uint64_t *started)
     // A drain that started within budget can finish after the deadline.
     if (started && gpu_now_ns() - *started >= kCopyTimeoutNs)
         return {events.stage, G2D_TIMED_OUT, 0, nullptr, true};
+    if (scanout)
+    {
+        // The drain can execute firmware sequencer records before publication.
+        const auto binding = output_binding();
+        if (binding.status != G2D_OK) return binding;
+    }
 
     if (++next_ == 0) ++next_;
     G2DStatus status = batch.finish(kCopySystemVa + kSemaphoreOffset, next_);
@@ -437,11 +455,19 @@ BootResult CopyChannel::submit(CopyBatch &batch, const uint64_t *started)
     return {"copy-fence", G2D_PENDING, pending_, nullptr, true};
 }
 
-BootResult CopyChannel::submit_and_wait(CopyBatch &batch)
+BootResult CopyChannel::submit_and_wait(CopyBatch &batch, bool scanout)
 {
     const uint64_t started = gpu_now_ns();
-    const auto result = submit(batch, &started);
-    return result.status == G2D_PENDING ? wait_from(started) : result;
+    auto result = submit(batch, &started, scanout);
+    if (result.status == G2D_PENDING) result = wait_from(started);
+    if (scanout && result.status == G2D_OK)
+    {
+        // A retired CE batch alone cannot attest that the console is still
+        // bound. The GOP path also uses this check before its first CPU store.
+        const auto binding = output_binding();
+        if (binding.status != G2D_OK) return binding;
+    }
+    return result;
 }
 
 BootResult CopyChannel::poll()

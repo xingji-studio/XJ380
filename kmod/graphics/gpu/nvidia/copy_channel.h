@@ -33,13 +33,14 @@ public:
     BootResult close();
     CopyBatch begin_batch();
     BootResult submit(CopyBatch &batch);
-    BootResult submit_and_wait(CopyBatch &batch);
+    BootResult submit_and_wait(CopyBatch &batch, bool scanout = false);
     BootResult poll();
     BootResult wait();
 
     uint8_t *staging() const;
     uint64_t staging_va() const;
     CopyStaging transfer_buffer() const;
+    BootResult output_binding() const;
     uint32_t engine() const { return engine_; }
     uint32_t runlist() const { return runlist_; }
     uint64_t video_bytes() const { return video_.bytes; }
@@ -53,7 +54,7 @@ private:
     void release_transfer();
     void release_dma();
     BootResult stop_client();
-    BootResult submit(CopyBatch &batch, const uint64_t *started);
+    BootResult submit(CopyBatch &batch, const uint64_t *started, bool scanout);
     BootResult wait_from(uint64_t started);
 
     BootRegisters io_{};

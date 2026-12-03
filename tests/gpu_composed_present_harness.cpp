@@ -271,6 +271,7 @@ public:
         return nvidia_install_status;
     }
     bool native_display() const { return true; }
+    G2DStatus firmware_output_status() const { return G2D_OK; }
 };
 
 static NvidiaCopyBackend blackwell;

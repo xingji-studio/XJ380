@@ -17,6 +17,7 @@ public:
     BootResult configure_display(const Scanout &output);
     G2DStatus install_display();
     bool native_display() const { return display_.console.pages.bytes != 0; }
+    G2DStatus firmware_output_status() const { return channel_.output_binding().status; }
     BootResult stop();
     bool retired() const { return retired_; }
     bool can_restart() const;

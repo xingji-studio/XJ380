@@ -501,6 +501,11 @@ gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
 G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *damage,
                            const gpu::DisplayPatch &panel)
 {
+    if (state.pci.vendor == gpu::nvidia::kVendor)
+    {
+        const auto binding = static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
+        if (binding != G2D_OK) return state.output == Output::FirmwareCpu ? G2D_BUSY : binding;
+    }
     G2DRect area{0, 0, input.desc.width, input.desc.height};
     if (damage)
     {
@@ -564,8 +569,9 @@ G2DStatus start_cpu_output()
     }
     else if (state.pci.vendor == gpu::nvidia::kVendor)
     {
-        // NVIDIA kept the firmware mode and address. Quiesce above drained CE writes.
-        result = G2D_OK;
+        // CE is retired above. Confirm the CPU alias of the old console too.
+        result = static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
+        if (result != G2D_OK) return G2D_BUSY;
         state.output = Output::FirmwareCpu;
     }
     else if (state.pci.vendor == gpu::amd::kVendor)
@@ -2330,6 +2336,14 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         }
         if (result != G2D_OK)
         {
+            if (result == G2D_BUSY && state.pci.vendor == gpu::nvidia::kVendor &&
+                state.output == Output::FirmwareCpu)
+            {
+                // This attempt consumed its damage record. Force the next
+                // usable binding to publish the full mirror, including newer writes.
+                state.cpu_visible = false;
+                return;
+            }
             if (state.output == Output::FirmwareRender)
             {
                 begin_recovery();

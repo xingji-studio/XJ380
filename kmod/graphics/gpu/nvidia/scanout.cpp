@@ -66,7 +66,7 @@ G2DStatus read_samples(CopyChannel &copy, CopyPixels source, const G2DRect *span
         const auto status = commands.blit(at(source, uint32_t(span.x), uint32_t(span.y)), target, span.width, 1);
         if (status != G2D_OK) return status;
     }
-    return copy.submit_and_wait(commands).status;
+    return copy.submit_and_wait(commands, true).status;
 }
 
 ScanoutVerification check_console_mismatch(CopyChannel &copy, const Scanout &output, const G2DRect *spans,
@@ -135,7 +135,7 @@ G2DStatus present_native(CopyChannel &copy, const Scanout &output, CopyPixels so
                                        at(target, uint32_t(rect.x), uint32_t(rect.y)), rect.width, rect.height);
         if (status != G2D_OK) return status;
     }
-    return copy.submit_and_wait(batch).status;
+    return copy.submit_and_wait(batch, true).status;
 }
 
 struct PixelRows
@@ -179,7 +179,7 @@ G2DStatus read_hybrid_regions(CopyChannel &copy, const CopyStaging &readback, Co
                 row = 0;
             }
         }
-        const auto status = copy.submit_and_wait(batch).status;
+        const auto status = copy.submit_and_wait(batch, true).status;
         if (status != G2D_OK) return status;
         for (uint32_t i = 0; i < transfers_count; ++i)
         {
@@ -246,6 +246,7 @@ G2DStatus present_hybrid(CopyChannel &copy, const G2DSurfaceView &framebuffer, C
                                    bounds_stride};
         }
         status = read_hybrid_regions(copy, readback, source, regions, count, staged, staging_rows);
+        if (status == G2D_OK) status = copy.output_binding().status;
         if (status == G2D_OK)
         {
             for (uint32_t i = 0; i < count; ++i)
@@ -306,6 +307,8 @@ BootResult check_scanout(CopyChannel &copy, const Scanout &output)
 {
     if (!copy.usable()) return {"scanout-channel", G2D_DEVICE_LOST};
     if (!valid_output(output)) return {"scanout-layout", G2D_UNSUPPORTED};
+    const auto binding = copy.output_binding();
+    if (binding.status != G2D_OK) return binding;
     if (!output.console.pages.bytes) return {"scanout-hybrid", G2D_OK, copy.transfer_buffer().bytes};
 
     // Read the very surface GOP is scanning. Compare stable, separated spans

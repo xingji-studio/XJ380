@@ -181,6 +181,9 @@ class NvidiaBlackwellTests(unittest.TestCase):
     def test_console_alias_mismatch_republishes_resident_gpu_frame(self):
         self.run_harness(self.copy_binary, "console-alias")
 
+    def test_console_binding_is_checked_before_and_after_native_and_gop_writes(self):
+        self.run_harness(self.copy_binary, "scanout-binding")
+
     def test_full_surface_transfers_reuse_staging_on_direct_and_hybrid_scanout(self):
         self.run_harness(self.copy_binary, "surface-transfer")
 

@@ -42,6 +42,7 @@ struct BootResult
 struct GspSession
 {
     GspQueue queue;
+    GpuPciDevice pci{};
     GspArchitecture architecture{};
     uint32_t internal_client{}, internal_subdevice{};
     uint32_t chip_model{};
@@ -77,7 +78,8 @@ BootResult boot_falcon(const GpuPciDevice &pci, const BootRegisters &registers, 
 // entire allocation set boot-lived, including on failed or timed-out boots.
 BootResult boot_blackwell(const GpuPciDevice &pci, const BootRegisters &registers, const FirmwareFiles &firmware,
                           GspSession &session, uint64_t console_bytes = 0);
-BootResult check_active_pci_binding(const GpuPciDevice &pci);
+BootResult check_active_pci_binding(const GpuPciDevice &pci, bool require_bar1 = true);
+BootResult check_console_binding(const BootRegisters &registers, const GspSession &session);
 
 // One in-flight RPC. Record hardware alarms on the session while waiting
 // for the matched reply that establishes RM ownership.
