@@ -6,12 +6,16 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import zipfile
 
 
 VENDORS = {"nvidia-open": "10de:", "intel-gen95": "8086:", "vega10": "1002:"}
 MODULE = "XJ380USB/system/mod/graphics.sys"
 GFXPERF = "XJ380USB/apps/gfxperf/gfxperf.elf"
+KERNEL = "XJ380-KERNEL/system/kernel.krl"
+ROOT_BINDING = "XJ380-KERNEL/EFI/XJ380/root.bin"
+KERNEL_PROOF_PREFIX = "ROOT: verified FAT32 kernel "
 IDENTITY = re.compile(r"boot_id=([0-9a-f]{32}) module_build_id=([0-9a-f]{40})$")
 FIELD = re.compile(r"\b([a-z][a-z0-9_-]*)=(\S+)")
 SERIAL_PREFIX = re.compile(r"^\[xapi-serial task=gfxperf ptr=[^]]+\] ")
@@ -27,14 +31,32 @@ def read_bundle(path, profile):
         manifest = json.loads(bundle.read("manifest.json"))
         build_id = manifest["module_build_id"]
         evidence_version = manifest.get("native_log_evidence_version", 1)
-        if evidence_version not in range(1, 13):
+        if evidence_version not in range(1, 14):
             raise ValueError("Unsupported native log evidence version")
         if not re.fullmatch(r"[0-9a-f]{40}", build_id) or profile not in manifest["profiles"]:
             raise ValueError("Package manifest does not identify this profile and module")
         hashes = {name: digest(bundle.read(name)) for name in (MODULE, GFXPERF, f"configs/{profile}.conf")}
+        kernel_proof = None
+        if evidence_version >= 13:
+            kernel = bundle.read(KERNEL)
+            binding = bundle.read(ROOT_BINDING)
+            if len(binding) != 96 or binding[:16] != struct.pack("<8sII", b"XJROOT01", 2, 96):
+                raise ValueError("Packaged root binding is not the FAT32 USB format")
+            # The bootloader checks the checksum of the loaded kernel. Read
+            # that same descriptor here and bind it to the ZIP member hashes.
+            kernel_proof = struct.unpack_from("<QI", binding, 80)
+            manifest_kernel = manifest["kernel_update"]
+            manifest_binding = manifest_kernel["root_binding"]
+            hashes.update({KERNEL: digest(kernel), ROOT_BINDING: digest(binding)})
+            if (not kernel or kernel_proof != (len(kernel), manifest_binding["kernel_crc32c"])
+                    or manifest_binding["kernel_bytes"] != len(kernel)
+                    or manifest_kernel["payload"] != KERNEL or manifest_binding["payload"] != ROOT_BINDING
+                    or manifest_kernel["sha256"] != hashes[KERNEL]
+                    or manifest_binding["sha256"] != hashes[ROOT_BINDING]):
+                raise ValueError("Packaged kernel and root binding differ from their manifest")
         if any(manifest["files"].get(name) != sha for name, sha in hashes.items()):
-            raise ValueError("Packaged module, GFXPERF or profile hash differs from its manifest")
-    return build_id, hashes, evidence_version
+            raise ValueError("Packaged file hash differs from its manifest")
+    return build_id, hashes, evidence_version, kernel_proof
 
 
 def messages(lines, prefix):
@@ -167,8 +189,24 @@ def check_backend(checks, profile, pci, size, serial, graphics, evidence_version
             check_output_copy(checks, "amd_scanout_pixels", output_graphics, prefix, mode, "mec", size, sampled=True)
 
 
-def verify(profile, build_id, serial_text, graphics_text, evidence_version=2):
-    serial = [SERIAL_PREFIX.sub("", line.rstrip()) for line in serial_text.splitlines()]
+def check_bound_kernel(checks, raw_serial, expected):
+    records = [(i, line) for i, line in enumerate(raw_serial) if line.startswith(KERNEL_PROOF_PREFIX)]
+    if not records or expected is None:
+        add_check(checks, "packaged_kernel_loaded", None)
+        return
+    first_identity = next((i for i, line in enumerate(raw_serial)
+                           if line.startswith("graphics timing: ") and IDENTITY.search(line)), len(raw_serial))
+    kernel_bytes, crc32c = expected
+    fields = f"bytes={kernel_bytes} crc32c={crc32c:08x}"
+    add_check(checks, "packaged_kernel_loaded",
+              len(records) == 1 and records[0][0] < first_identity
+              and records[0][1] == KERNEL_PROOF_PREFIX + fields,
+              {"expected": fields, "observed": [line for _, line in records]})
+
+
+def verify(profile, build_id, serial_text, graphics_text, evidence_version=2, kernel_proof=None):
+    raw_serial = [line.rstrip() for line in serial_text.splitlines()]
+    serial = [SERIAL_PREFIX.sub("", line) for line in raw_serial]
     graphics = [line.rstrip() for line in graphics_text.splitlines()]
     checks = {}
     report = {"profile": profile, "expected_module_build_id": build_id, "checks": checks}
@@ -182,6 +220,8 @@ def verify(profile, build_id, serial_text, graphics_text, evidence_version=2):
         boot_id, observed = next(iter(serial_ids))
         report.update(boot_id=boot_id, module_build_id=observed)
         add_check(checks, "packaged_module_loaded", build_id == observed, observed)
+    if evidence_version >= 13:
+        check_bound_kernel(checks, raw_serial, kernel_proof)
 
     policy = last_message(serial, "gpu desktop: backend policy=")
     add_check(checks, "requested_profile", None if policy is None else
@@ -440,11 +480,11 @@ def main():
     parser.add_argument("log_directory", type=Path, help="Directory containing both current FAT logs")
     args = parser.parse_args()
     try:
-        build_id, package_files, evidence_version = read_bundle(args.package, args.profile)
+        build_id, package_files, evidence_version, kernel_proof = read_bundle(args.package, args.profile)
         files = [args.log_directory / f"{log}-current.log" for log in ("serial", "graphics")]
         data = [path.read_bytes() for path in files]
         report = verify(args.profile, build_id, *(log.decode("utf-8-sig", errors="replace") for log in data),
-                        evidence_version=evidence_version)
+                        evidence_version=evidence_version, kernel_proof=kernel_proof)
         report["native_log_evidence_version"] = evidence_version
         report["package_files"] = package_files
         report["log_sha256"] = {path.name: digest(content) for path, content in zip(files, data)}

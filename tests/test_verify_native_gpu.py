@@ -1,11 +1,16 @@
 """Check log acceptance using message layouts emitted by the desktop and GFXPERF."""
 
+import json
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from verify_native_gpu import check_backend, check_live_draws, verify
+from verify_native_gpu import (GFXPERF, KERNEL, MODULE, ROOT_BINDING, check_backend, check_live_draws, digest,
+                               read_bundle, verify)
 
 
 BUILD_ID = "a" * 40
@@ -97,6 +102,71 @@ def log_pair(profile, output):
 
 
 class NativeLogTests(unittest.TestCase):
+    def test_v13_binds_the_loaded_kernel_to_the_same_boot(self):
+        profile = "nvidia-open"
+        serial, graphics = log_pair(profile, "hybrid")
+        proof = "ROOT: verified FAT32 kernel bytes=24796776 crc32c=1234abcd\n"
+        result_key = "packaged_kernel_loaded"
+        reported = verify(profile, BUILD_ID, proof + serial, graphics, evidence_version=12)
+        self.assertNotIn(result_key, reported["checks"])
+        for data, expected in (
+            (proof + serial, "pass"),
+            (serial, "missing"),
+            (proof.replace("1234abcd", "1234abce") + serial, "fail"),
+            (proof.replace("24796776", "24796775") + serial, "fail"),
+            (proof + proof + serial, "fail"),
+            (serial + proof, "fail"),
+            ("[xapi-serial task=gfxperf ptr=0x1234] " + proof + serial, "missing"),
+        ):
+            with self.subTest(expected=expected, serial=data):
+                result = verify(profile, BUILD_ID, data, graphics, evidence_version=13,
+                                kernel_proof=(24796776, 0x1234abcd))
+                self.assertEqual(result["checks"][result_key]["status"], expected)
+
+    def test_v13_package_requires_matching_kernel_and_root_binding(self):
+        profile = "nvidia-open"
+        kernel = b"standalone kernel fixture"
+        crc = 0x1234abcd
+        binding = (struct.pack("<8sII", b"XJROOT01", 2, 96) + bytes(64)
+                   + struct.pack("<QII", len(kernel), crc, 0))
+        common = {MODULE: b"graphics", GFXPERF: b"gfxperf", f"configs/{profile}.conf": b"nvidia-open\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "test.zip"
+            for version, changes, metadata_crc, expected in (
+                (12, {}, crc, None),
+                (13, {KERNEL: kernel, ROOT_BINDING: binding}, crc, (len(kernel), crc)),
+                (13, {KERNEL: kernel}, crc, KeyError),
+                (13, {KERNEL: kernel, ROOT_BINDING: binding[:-1]}, crc, ValueError),
+                (13, {KERNEL: kernel, ROOT_BINDING: binding}, crc + 1, ValueError),
+                (13, {KERNEL: kernel + b"x", ROOT_BINDING: binding}, crc, ValueError),
+                (13, {KERNEL: b"x" * len(kernel), ROOT_BINDING: binding}, crc, ValueError),
+            ):
+                with self.subTest(version=version, manifest_crc=metadata_crc, expected=expected):
+                    files = {**common, **changes}
+                    manifest = {
+                        "module_build_id": BUILD_ID,
+                        "profiles": [profile],
+                        "native_log_evidence_version": version,
+                        "files": {name: digest(data) for name, data in files.items()},
+                    }
+                    if version == 13:
+                        manifest["kernel_update"] = {
+                            "payload": KERNEL, "sha256": digest(kernel),
+                            "root_binding": {"payload": ROOT_BINDING, "sha256": digest(binding),
+                                             "kernel_bytes": len(kernel), "kernel_crc32c": metadata_crc},
+                        }
+                    with zipfile.ZipFile(package, "w") as archive:
+                        for name, data in files.items():
+                            archive.writestr(name, data)
+                        archive.writestr("manifest.json", json.dumps(manifest))
+                    if isinstance(expected, type):
+                        with self.assertRaises(expected):
+                            read_bundle(package, profile)
+                    else:
+                        build, hashes, observed, proof = read_bundle(package, profile)
+                        self.assertEqual((build, observed, proof), (BUILD_ID, version, expected))
+                        self.assertEqual(hashes, manifest["files"])
+
     def test_gen95_restart_requires_a_new_sample_for_the_current_output(self):
         serial, graphics = log_pair("intel-gen95", "gop")
         prior = ("gpu intel gen9.5: first-present mode=gop transfer=bcs status=0 "

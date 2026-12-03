@@ -998,6 +998,15 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         boot_debug::begin(fbc, BootStep::MountRoot);
         mount_root();
         boot_debug::returned(fbc, BootStep::MountRoot);
+        if ((BootConfig.boot_flags & BOOT_FLAG_BOUND_ROOT) &&
+            xj_root_binding_filesystem(&BootConfig.root_binding) == XJ_ROOT_FILESYSTEM_FAT32)
+        {
+            // EFI verified these fields against the kernel it loaded. The
+            // FAT32 mount has also checked the system copy before returning.
+            write_serial_fmt("ROOT: verified FAT32 kernel bytes=%llu crc32c=%08x\n",
+                             static_cast<unsigned long long>(xj_root_binding_kernel_bytes(&BootConfig.root_binding)),
+                             unsigned(xj_root_binding_kernel_crc32c(&BootConfig.root_binding)));
+        }
         iso9660fs_automount();
 #if CONFIG_KERNEL_BUSYBOX_ALIASES
         boot_debug::begin(fbc, BootStep::BusyboxAliases);
