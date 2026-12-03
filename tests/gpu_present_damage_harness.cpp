@@ -90,6 +90,15 @@ struct TestDisplayState
     FrameBufferConfig        mirror{};
     GpuPciDevice            pci{};
     void                   *renderer{};
+    struct
+    {
+        bool firmware_binding_ready{};
+        struct
+        {
+            bool current(const GpuPciDevice &, const G2DRect *) const { assert(false); return false; }
+        } firmware_binding;
+    } gen95;
+    uint64_t                retry_after{};
     CpuOutput               virtio_cpu, vmware_cpu;
     struct {
         bool take_trace(gpu::IntelBatchTime &) { return false; }

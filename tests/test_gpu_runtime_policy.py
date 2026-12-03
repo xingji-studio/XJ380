@@ -172,6 +172,7 @@ struct DisplayState
     uint32_t restart_attempts{};
     uint64_t retry_after{}, framebuffer_generation{}, overlay_generation{};
     void *renderer{};
+    struct { bool firmware_binding_ready{}; } gen95{};
 } state;
 static unsigned cpu_starts, target_changes;
 static int firmware, mirror;

@@ -150,7 +150,8 @@ struct DisplayState
         Gen95Stage stage{};
         int32_t    status{G2D_PENDING};
         uint64_t   registration_started{};
-        bool       startup{}, scanout{};
+        bool       startup{}, scanout{}, firmware_binding_ready{};
+        gpu::SkylakeFirmwareBinding firmware_binding;
     } gen95;
     // Only the input owner accesses these flags; the display worker uses the
     // atomic handoff below, never the input state or its snapshot storage.
@@ -498,20 +499,20 @@ gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
     return patch;
 }
 
-G2DStatus firmware_binding_status()
+G2DStatus firmware_binding_status(const G2DRect *damage = nullptr)
 {
     if (state.pci.vendor == gpu::nvidia::kVendor)
         return static_cast<gpu::nvidia::NvidiaCopyBackend *>(state.renderer)->firmware_output_status();
     if (state.pci.vendor == gpu::amd::kVendor)
         return static_cast<gpu::amd::VegaBackend *>(state.renderer)->firmware_output_status();
+    if (state.gen95.firmware_binding_ready && !state.gen95.firmware_binding.current(state.pci, damage))
+        return G2D_DEVICE_LOST;
     return G2D_OK;
 }
 
 G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *damage,
                            const gpu::DisplayPatch &panel)
 {
-    const auto binding = firmware_binding_status();
-    if (binding != G2D_OK) return state.output == Output::FirmwareCpu ? G2D_BUSY : binding;
     G2DRect area{0, 0, input.desc.width, input.desc.height};
     if (damage)
     {
@@ -521,6 +522,8 @@ G2DStatus present_firmware(const G2DSurfaceView &input, const FbdevDamageRect *d
         else
             __atomic_add_fetch(&state.present_stats.damage_fallbacks, 1ULL, __ATOMIC_RELAXED);
     }
+    const auto binding = firmware_binding_status(&area);
+    if (binding != G2D_OK) return state.output == Output::FirmwareCpu ? G2D_BUSY : binding;
     G2DSurfaceView target{};
     const auto    &fbc = *state.firmware;
     G2DStatus result = g2d_surface_wrap(&target, &input.desc, fbc.frame_buffer,
@@ -568,9 +571,15 @@ G2DStatus start_cpu_output()
         // a lost GPU-only scene remains gated by cpu_rebuild_pending below.
         // Never equate an unsuccessful content checkpoint with an unsafe
         // address, or let an unacknowledged stop authorize firmware writes.
-        result = state.renderer == &state.skylake
-                     ? (state.skylake.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST)
-                     : (state.haswell.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST);
+        if (state.renderer == &state.skylake)
+        {
+            // The verified GOP-only route never replaced the firmware plane.
+            // Its aperture can return after stop; present_firmware waits for it.
+            const bool gen95_gop = state.gen95.firmware_binding_ready && !state.gen95.scanout;
+            result = gen95_gop || state.skylake.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST;
+        }
+        else
+            result = state.haswell.firmware_output_restored() ? G2D_OK : G2D_DEVICE_LOST;
         if (result == G2D_OK) state.output = Output::FirmwareCpu;
     }
     else if (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor)
@@ -609,7 +618,7 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
         {
             const bool preserved = state.renderer == &state.skylake ? state.skylake.firmware_output_preserved()
                                                                     : state.haswell.firmware_output_preserved();
-            if (preserved)
+            if (state.gen95.firmware_binding_ready || preserved)
                 start_cpu_output(); // Keep composition in RAM even when no renderer can be registered.
             else
             {
@@ -870,12 +879,14 @@ void service_vega_restart(uint64_t now)
 
 G2DStatus prepare_intel_gen95(gpu::SkylakeBackend &backend, const GpuPciDevice &pci,
                               const G2DSurfaceView &firmware, uint64_t physical, bool startup, bool &scanout,
+                              gpu::SkylakeFirmwareBinding &firmware_binding,
                               const gpu::IntelRegisterIo *transport)
 {
     scanout = false;
     const auto initialized = backend.initialize(pci, transport, true);
     if (startup) write_serial_fmt("gpu desktop: init step=gen95-initialize status=%d\n", int(initialized));
     if (initialized != G2D_OK) return initialized;
+    if (startup) backend.capture_firmware_binding(firmware_binding, firmware.desc, physical, transport);
     if (!startup && !backend.composite_ready()) return G2D_UNSUPPORTED;
     const auto display = backend.configure_display(firmware.desc, physical);
     if (startup) write_serial_fmt("gpu desktop: init step=display-configure status=%d\n", int(display));
@@ -904,7 +915,7 @@ void intel_gen95_prepare_worker(void *)
     const G2DSurfaceView firmware{desc, state.firmware->frame_buffer, desc.stride_bytes * desc.height, G2D_ACCESS_WRITE};
     const uint64_t physical = uint64_t(virt_to_phys(uint64_t(firmware.pixels)));
     const auto status = prepare_intel_gen95(state.skylake, state.pci, firmware, physical, admission.startup,
-                                           admission.scanout, nullptr);
+                                           admission.scanout, admission.firmware_binding, nullptr);
     if (!admission.startup) write_serial_fmt("gpu intel gen9.5: restart self-test status=%d\n", int(status));
     __atomic_store_n(&admission.status, int32_t(status), __ATOMIC_RELEASE);
 }
@@ -926,6 +937,17 @@ void start_intel_gen95_preparation(bool startup)
     admission.stage = Gen95Stage::Preparing;
 }
 
+bool check_gen95_recovery_binding()
+{
+    if (firmware_binding_status() == G2D_OK) return true;
+    if (state.cpu_visible)
+        graphics_diagnostics_printf("gpu intel gen9.5: waiting for original GOP aperture binding\n");
+    state.cpu_visible = false;
+    state.retry_after = 0;
+    state.framebuffer_generation = ~uint64_t(0);
+    return false;
+}
+
 void service_intel_gen95_display(uint64_t now)
 {
     auto &admission = state.gen95;
@@ -941,7 +963,7 @@ void service_intel_gen95_display(uint64_t now)
             state.retry_after = now + delays[state.restart_attempts];
             return;
         }
-        if (now < state.retry_after) return;
+        if (now < state.retry_after || !check_gen95_recovery_binding()) return;
         state.retry_after = 0;
         ++state.restart_attempts;
         start_intel_gen95_preparation(false);
@@ -952,11 +974,22 @@ void service_intel_gen95_display(uint64_t now)
     if (admission.stage == Gen95Stage::Preparing)
     {
         if (status == G2D_PENDING) return;
+        // Startup publishes the snapshot once, with the same acquire as the
+        // prepared queues. It stays immutable while later self-tests run.
+        if (admission.startup) admission.firmware_binding_ready = admission.firmware_binding.captured();
         admission.stage = Gen95Stage::Registering;
         admission.registration_started = now;
     }
 
     const bool startup = admission.startup, scanout = admission.scanout;
+    if (status == G2D_OK && admission.firmware_binding_ready &&
+        (!check_gen95_recovery_binding() || (!startup && !state.cpu_visible)))
+    {
+        // A disconnected aperture is separate from an executor registration
+        // timeout. Preserve the prepared queues until software output is current.
+        admission.registration_started = now;
+        return;
+    }
     const auto retry_busy = [&](G2DStatus result) {
         return result == G2D_BUSY && now - admission.registration_started < G2D_DEVICE_TIMEOUT_NS;
     };
@@ -2309,9 +2342,10 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         FbdevDamageRect fb_damage{};
         const bool     overlay_changed = overlay_generation != state.overlay_generation;
         // A partial fbdev publication can follow the complete scene rebuild.
-        // Publish the whole CPU frame before NVIDIA or Vega can restart.
+        // Publish the whole CPU frame before the native renderer can restart.
         const bool     native_rebuild = state.output == Output::FirmwareCpu && !state.cpu_visible &&
-                                        (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor);
+                                        (state.gen95.firmware_binding_ready || state.pci.vendor == gpu::nvidia::kVendor ||
+                                         state.pci.vendor == gpu::amd::kVendor);
         const bool     full_cpu_present = !state.frames || overlay_changed || native_rebuild;
         bool           have_fb_damage   = false;
         if (state.output == Output::VmwareCpu || state.output == Output::FirmwareCpu ||
@@ -2345,11 +2379,13 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
         if (result != G2D_OK)
         {
             if (result == G2D_BUSY && state.output == Output::FirmwareCpu &&
-                (state.pci.vendor == gpu::nvidia::kVendor || state.pci.vendor == gpu::amd::kVendor))
+                (state.gen95.firmware_binding_ready || state.pci.vendor == gpu::nvidia::kVendor ||
+                 state.pci.vendor == gpu::amd::kVendor))
             {
                 // This attempt consumed its damage record. Force the next
                 // usable binding to publish the full mirror, including newer writes.
                 state.cpu_visible = false;
+                if (state.gen95.firmware_binding_ready) state.retry_after = 0;
                 return;
             }
             if (state.output == Output::FirmwareRender)

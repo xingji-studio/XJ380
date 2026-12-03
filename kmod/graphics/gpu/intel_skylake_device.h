@@ -8,6 +8,23 @@
 #include "intel_skylake_ring.h"
 
 namespace gpu {
+// The display worker keeps this read-only Gen9.5 aperture snapshot across GPU
+// starts and stops. The register and GGTT aliases are boot-lived.
+class SkylakeFirmwareBinding {
+  public:
+    bool captured() const { return table_ != nullptr; }
+    bool current(const GpuPciDevice &pci, const G2DRect *damage) const;
+
+  private:
+    friend class SkylakeGpu;
+    volatile uint64_t *table_{};
+    IntelRegisterIo   registers_{};
+    G2DSurfaceDesc    desc_{};
+    uint64_t          address_{}, bytes_{};
+    // The supported linear surface spans at most 32 MiB, plus its page offset.
+    uint64_t          entries_[32U * 1024 * 1024 / 4096 + 1]{};
+};
+
 // Independent Gen9 owner for the Skylake-U HD 520 first target (PCI 8086:1916).
 // BCS uses independent direct-ring scheduling. RCS uses an original Gen9 logical
 // context/Execlists owner, admitted only after a disabled firmware engine and an
@@ -27,6 +44,8 @@ class SkylakeGpu {
                             uint32_t count);
     G2DStatus   download(IntelSurface *surface, const G2DRect &rect, G2DSurfaceView &target);
     G2DStatus   configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
+    void        capture_firmware_binding(SkylakeFirmwareBinding &binding, const G2DSurfaceDesc &desc,
+                                          uint64_t aperture_physical, const IntelRegisterIo *transport) const;
     G2DStatus   configure_firmware_copy(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
     bool        firmware_copy_configured() const { return firmware_copy_entries_ != nullptr; }
     // Discard an unpublished binding or one whose BCS writes have retired.

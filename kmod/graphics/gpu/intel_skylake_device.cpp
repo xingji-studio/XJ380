@@ -1,5 +1,6 @@
 #include "intel_skylake_device.h"
 #include "intel_cache.h"
+#include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/perf.h>
 #include <graphics/scanout_sample.h>
@@ -72,6 +73,41 @@ bool valid_view(const G2DSurfaceView &view)
 {
     G2DSurfaceView checked{};
     return g2d_surface_wrap(&checked, &view.desc, view.pixels, view.bytes, view.access) == G2D_OK;
+}
+
+bool firmware_bar_matches(const GpuPciDevice &pci, uint32_t index)
+{
+    const uint32_t reg = 0x10 + index * 4;
+    const uint32_t low = gpu_pci_read32(&pci, reg), type = low & 7;
+    if (type != 0 && type != 4) return false;
+    const uint64_t high = type == 4 ? gpu_pci_read32(&pci, reg + 4) : 0;
+    return (high << 32 | (low & ~15U)) == pci.bars[index].address;
+}
+
+bool firmware_fences_clear(const IntelRegisterIo &io, uint64_t address, uint64_t bytes)
+{
+    // CPU aperture accesses through a tiling fence can see a different pixel
+    // order from a linear BLT. The end field identifies the last fenced page.
+    constexpr uint32_t kFirstFence = 0x100000, kFenceCount = 32;
+    for (uint32_t i = 0; i < kFenceCount; ++i)
+    {
+        const uint32_t reg = kFirstFence + i * 8;
+        const uint32_t low = io.read(io.context, reg);
+        if (low == ~0U) return false;
+        if (!(low & 1U)) continue;
+        const uint32_t high = io.read(io.context, reg + 4);
+        if (high == ~0U || io.read(io.context, reg) != low) return false;
+        const uint64_t start = low & ~4095U, end = (high & ~4095U) + 4096ULL;
+        if (start >= end || (start < address + bytes && address < end)) return false;
+    }
+    return true;
+}
+
+bool firmware_page_present(uint64_t entry)
+{
+    // Only present, nonzero physical pages are eligible for writes.
+    constexpr uint64_t physical_mask = ((1ULL << 39) - 1) & ~4095ULL;
+    return (entry & 1) && (entry & physical_mask) && entry != ~uint64_t(0);
 }
 } // namespace
 
@@ -611,28 +647,9 @@ G2DStatus SkylakeGpu::configure_display(const G2DSurfaceDesc &desc, uint64_t ape
 
 bool SkylakeGpu::firmware_aperture_current(uint64_t address, uint64_t bytes) const
 {
-    const uint32_t low = gpu_pci_read32(&pci_, 0x18), command = gpu_pci_read32(&pci_, 4);
-    if (low == ~0U || command == ~0U || (command & 6) != 6) return false;
-    const uint32_t type = low & 7;
-    if (type != 0 && type != 4) return false;
-    const uint64_t high = type == 4 ? gpu_pci_read32(&pci_, 0x1c) : 0;
-    if ((high << 32 | (low & ~15U)) != pci_.bars[2].address) return false;
-    // CPU aperture accesses through a tiling fence can see a different pixel
-    // order from a linear BLT. The end field identifies the last fenced page.
-    constexpr uint32_t kFirstFence = 0x100000, kFenceCount = 32;
-    for (uint32_t i = 0; i < kFenceCount; ++i)
-    {
-        const uint32_t reg = kFirstFence + i * 8;
-        const uint32_t fence_low = read(reg);
-        if (fence_low == ~0U) return false;
-        if (!(fence_low & 1U)) continue;
-        const uint32_t fence_high = read(reg + 4);
-        if (fence_high == ~0U || read(reg) != fence_low) return false;
-        const uint64_t start = fence_low & ~4095U;
-        const uint64_t end = (fence_high & ~4095U) + 4096ULL;
-        if (start >= end || (start < address + bytes && address < end)) return false;
-    }
-    return true;
+    const uint32_t command = gpu_pci_read32(&pci_, 4);
+    return command != ~0U && (command & 6) == 6 && firmware_bar_matches(pci_, 2) &&
+           firmware_fences_clear(io_, address, bytes);
 }
 
 bool SkylakeGpu::firmware_copy_linear() const
@@ -648,6 +665,72 @@ bool SkylakeGpu::firmware_copy_linear() const
     if (power & (1U << 30))
         for (uint32_t srd = 0x60800; srd <= 0x62800; srd += 0x1000)
             if ((read(srd) & (3U << 30)) || (read(srd + 0x40) & (7U << 29))) return false;
+    return true;
+}
+
+void SkylakeGpu::capture_firmware_binding(SkylakeFirmwareBinding &binding, const G2DSurfaceDesc &desc,
+                                          uint64_t aperture_physical, const IntelRegisterIo *transport) const
+{
+    const auto &bar = pci_.bars[2];
+    if (!gen95_ || binding.captured() || !firmware_table_ || !supports_surface(desc) ||
+        !bar.memory || !bar.address || aperture_physical < bar.address ||
+        !firmware_bar_matches(pci_, 0))
+        return;
+    const uint64_t address = aperture_physical - bar.address, bytes = desc.stride_bytes * desc.height;
+    const uint64_t ggtt_bytes = uint64_t(firmware_table_bytes_ / 8) * 4096;
+    if (address >= bar.bytes || bytes > bar.bytes - address || address >= ggtt_bytes ||
+        bytes > ggtt_bytes - address || (address < uint64_t(kArenaFirst + kArenaPages) * 4096 &&
+                                        uint64_t(kArenaFirst) * 4096 < address + bytes) ||
+        !firmware_aperture_current(address, bytes) || !firmware_copy_linear())
+        return;
+
+    const uint32_t first = uint32_t(address / 4096);
+    const uint32_t pages = uint32_t(((address & 4095) + bytes + 4095) / 4096);
+    for (uint32_t i = 0; i < pages; ++i)
+    {
+        const uint64_t entry = firmware_table_[first + i];
+        if (!firmware_page_present(entry)) return;
+        binding.entries_[i] = entry;
+    }
+    binding.desc_ = desc;
+    binding.address_ = address;
+    binding.bytes_ = bytes;
+    // Keep the original read alias, independently of the owner's mutable io_
+    // and mmio_ fields while a warm preparation runs on another worker.
+    if (transport) binding.registers_ = *transport;
+    else
+    {
+        binding.registers_.context = const_cast<uint32_t *>(mmio_);
+        binding.registers_.read = [](void *mapping, uint32_t offset) {
+            return static_cast<volatile uint32_t *>(mapping)[offset / 4];
+        };
+    }
+    binding.table_ = firmware_table_;
+}
+
+bool SkylakeFirmwareBinding::current(const GpuPciDevice &pci, const G2DRect *damage) const
+{
+    if (!captured()) return true;
+    const uint32_t command = gpu_pci_read32(&pci, 4);
+    // The CPU needs memory decode only. Stop restores the firmware's PCI
+    // command word, which may have bus mastering disabled.
+    if (command == ~0U || !(command & 2) ||
+        gpu_pci_read32(&pci, 0) != (uint32_t(pci.device) << 16 | pci.vendor) || !powered(pci) ||
+        !firmware_bar_matches(pci, 0) || !firmware_bar_matches(pci, 2) ||
+        !firmware_fences_clear(registers_, address_, bytes_))
+        return false;
+
+    uint64_t first_byte = 0, last_byte = bytes_ - 1;
+    if (damage)
+    {
+        if (!g2d_damage_valid(*damage, desc_)) return false;
+        first_byte = uint64_t(damage->y) * desc_.stride_bytes + uint64_t(damage->x) * 4;
+        last_byte = first_byte + uint64_t(damage->height - 1) * desc_.stride_bytes + damage->width * 4 - 1;
+    }
+    const uint32_t first = uint32_t(address_ / 4096), bias = uint32_t(address_ & 4095);
+    const uint32_t last = uint32_t((bias + last_byte) / 4096);
+    for (uint32_t i = uint32_t((bias + first_byte) / 4096); i <= last; ++i)
+        if (table_[first + i] != entries_[i]) return false;
     return true;
 }
 
@@ -677,12 +760,10 @@ G2DStatus SkylakeGpu::configure_firmware_copy(const G2DSurfaceDesc &desc, uint64
     auto *entries = static_cast<uint64_t *>(malloc(uint64_t(pages) * sizeof(uint64_t)));
     if (!entries) return G2D_NO_MEMORY;
     // Snapshot the firmware PTEs without allocating or remapping GGTT pages.
-    // Only present, nonzero physical pages are eligible for device writes.
-    constexpr uint64_t physical_mask = ((1ULL << 39) - 1) & ~4095ULL;
     for (uint32_t i = 0; i < pages; ++i)
     {
         const uint64_t entry = firmware_table_[first + i];
-        if (!(entry & 1) || !(entry & physical_mask) || entry == ~uint64_t(0))
+        if (!firmware_page_present(entry))
         {
             free(entries);
             return G2D_UNSUPPORTED;

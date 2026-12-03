@@ -73,6 +73,14 @@ struct TestDisplayState
         device.device = 0x1050;
         return device;
     }();
+    struct
+    {
+        bool firmware_binding_ready{};
+        struct
+        {
+            bool current(const GpuPciDevice &, const G2DRect *) const { assert(false); return false; }
+        } firmware_binding;
+    } gen95;
     CpuOutput virtio_cpu, vmware_cpu;
     struct { uint64_t partial_scanout_pixels() const { return 0; } } virgl;
     struct

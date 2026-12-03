@@ -19,6 +19,11 @@
 #include "intel_device_harness.cpp"
 namespace gpu {
 #include "intel_runtime_skylake_selector.inc"
+bool SkylakeFirmwareBinding::current(const GpuPciDevice &, const G2DRect *) const
+{
+    assert(false && "Haswell must not validate an Intel Gen9.5 firmware binding");
+    return false;
+}
 } // namespace gpu
 #endif
 #undef main
@@ -527,7 +532,7 @@ void healthy_restart(Device &device, Backend &backend, const G2DSurfaceDesc &dis
 #include "intel_gen95_prepare.inc"
 
 enum class RegistrationTimeout { None, StartupDisplay, RestartDriver };
-enum class Gen95Output { Scanout, Gop, ScanoutMemoryPressure };
+enum class Gen95Output { Scanout, Gop, ScanoutMemoryPressure, ExternalGop };
 
 void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = RegistrationTimeout::None,
                            bool legacy = false)
@@ -539,8 +544,10 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     const auto pci = device.set_gen95(board);
     auto io = device.io();
     const bool gop = output != Gen95Output::Scanout;
+    const bool external = output == Gen95Output::ExternalGop;
     const G2DSurfaceDesc display{83, 37, 384, gop ? G2D_BGRA8888 : G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
-    const auto aperture = device.firmware_display(display.width, display.height, display.stride_bytes, display.format);
+    const auto local = device.firmware_display(display.width, display.height, display.stride_bytes, display.format);
+    const auto aperture = external ? 0xc0000000ULL : local;
     if (output == Gen95Output::Gop) device.registers[0x70280] = 1U << 31; // Another active plane retains GOP output.
     if (output == Gen95Output::ScanoutMemoryPressure)
     {
@@ -591,7 +598,8 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     const G2DSurfaceView gop_view{display, firmware.frame_buffer, device.firmware.size(), G2D_ACCESS_WRITE};
     auto prepare = [&](bool startup, const std::vector<uint8_t> &visible) {
         const auto rejected = device.scanout_dma_rejections;
-        const auto result = prepare_intel_gen95(backend, pci, gop_view, aperture, startup, state.gen95.scanout, &io);
+        const auto result = prepare_intel_gen95(backend, pci, gop_view, aperture, startup, state.gen95.scanout,
+                                                state.gen95.firmware_binding, &io);
         if (output == Gen95Output::ScanoutMemoryPressure)
         {
             assert(device.scanout_dma_rejections == rejected + 1);
@@ -600,7 +608,8 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
             }));
         }
         assert(result == G2D_OK && state.gen95.scanout == !gop && device.visible_scanout() == visible);
-        assert(backend.firmware_device_copy() == gop && !g2d_driver_capabilities());
+        assert(backend.firmware_device_copy() == (gop && !external) && !g2d_driver_capabilities());
+        assert(state.gen95.firmware_binding.captured() == !external);
         return result;
     };
     const auto prepared = prepare(true, initial_frame);
@@ -638,23 +647,50 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
            runtime.live_paint_enabled && runtime.cursor_handoff.allowed() == !gop &&
            state.restart_mode == RestartMode::IntelGen95 && device.visible_scanout() == initial_frame);
     assert(runtime.renderer_vendor == pci.vendor && runtime.renderer_device == pci.device);
-    assert(backend.firmware_device_copy() == gop && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
+    assert(backend.firmware_device_copy() == (gop && !external) && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
     state.skylake.registrations = state.skylake.displays = runtime.rebuild_requests = 0;
     const auto old_cursor_epoch = runtime.cursor_handoff.software_epoch();
     runtime.cursor_handoff.separate(!gop);
 
+    const uint32_t first_page = uint32_t((local - pci.bars[2].address) / 4096);
+    const bool changed_at_stop = output == Gen95Output::ScanoutMemoryPressure;
+    if (changed_at_stop) device.table[first_page] ^= 1ULL << 32;
     runtime.begin_recovery();
     assert(state.output == Output::FirmwareCpu && state.renderer_stopped && !state.registered &&
-           backend.firmware_output_restored() && !g2d_driver_capabilities() && device.memory.empty());
+           backend.firmware_output_restored() == !changed_at_stop && !g2d_driver_capabilities() && device.memory.empty());
     assert(runtime.cursor_handoff.software_epoch() != old_cursor_epoch && !runtime.cursor_handoff.software_retired());
     state.cpu_rebuild_pending = true;
     state.cpu_rebuild_generation = runtime.framebuffer_version;
     runtime.publish(full, true, false);
     service();
     assert(!state.cpu_visible && !runtime.restart_workers && !state.retry_after);
-    runtime.publish(full, true, true);
+    const bool change_binding = timeout == RegistrationTimeout::None && !legacy && !external;
+    const auto old_firmware = device.firmware;
+    if (change_binding)
+    {
+        // Also cover a PTE lost only after stop succeeded, before software
+        // output publishes any pixels to the restored firmware plane.
+        if (!changed_at_stop) device.table[first_page] ^= 1ULL << 32;
+        mirror[4] ^= 0x80;
+        runtime.publish(full, true, true);
+        service();
+        assert(device.firmware == old_firmware && !state.cpu_visible && !runtime.restart_workers);
+        // A second write while the binding is unavailable replaces the saved
+        // damage record. Both pixels must appear after the binding returns.
+        mirror[36 * display.stride_bytes + 78 * 4] ^= 0x40;
+        runtime.publish({78, 36, 79, 37}, true, false);
+        service();
+        assert(device.firmware == old_firmware && !state.cpu_visible && !runtime.restart_workers);
+        device.table[first_page] ^= 1ULL << 32;
+    }
+    else runtime.publish(full, true, true);
     service();
     assert(state.cpu_visible && !state.cpu_rebuild_pending && !runtime.restart_workers);
+    if (change_binding)
+    {
+        assert(device.firmware[4] == mirror[4]);
+        assert(device.firmware[36 * display.stride_bytes + 78 * 4] == mirror[36 * display.stride_bytes + 78 * 4]);
+    }
     const auto software = device.visible_scanout();
 
     constexpr uint64_t now = 100000000;
@@ -667,21 +703,50 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     runtime.service_intel_gen95_display(now);
     runtime.service_intel_gen95_display(now + delay - 1);
     assert(state.retry_after == now + delay && !runtime.restart_workers);
-    runtime.service_intel_gen95_display(now + delay);
-    runtime.service_intel_gen95_display(now + delay + 1);
+    uint64_t retry_at = now + delay;
+    if (change_binding)
+    {
+        // A relocated register BAR invalidates the old GGTT alias even
+        // with identical PTE contents. Do not consume a restart attempt.
+        device.pci[0x10 / 4] ^= 0x01000000;
+        runtime.service_intel_gen95_display(retry_at);
+        service();
+        assert(!state.cpu_visible && !state.restart_attempts && !runtime.restart_workers);
+        device.pci[0x10 / 4] ^= 0x01000000;
+        service();
+        assert(state.cpu_visible);
+        runtime.service_intel_gen95_display(retry_at + 1);
+        retry_at = state.retry_after;
+        assert(retry_at && !state.restart_attempts && !runtime.restart_workers);
+    }
+    runtime.service_intel_gen95_display(retry_at);
+    runtime.service_intel_gen95_display(retry_at + 1);
     assert(runtime.restart_workers == 1 && state.gen95.stage == Stage::Preparing && !state.renderer_stopped &&
            !state.registered && state.output == Output::FirmwareCpu);
 
     // The host scheduler adapter runs the exact private restart preparation.
     const auto result = prepare(false, software);
     __atomic_store_n(&state.gen95.status, int32_t(result), __ATOMIC_RELEASE);
+    if (change_binding)
+    {
+        const auto last_page = first_page + uint32_t((device.firmware.size() - 1) / 4096);
+        device.table[last_page] ^= 1ULL << 32;
+        runtime.service_intel_gen95_display(retry_at + 1);
+        assert(!state.cpu_visible && !state.skylake.registrations && !state.registered &&
+               state.gen95.stage == Stage::Registering && state.restart_attempts == 1);
+        device.table[last_page] ^= 1ULL << 32;
+        device.clock = std::max(device.clock, retry_at + 1);
+        service();
+        assert(state.cpu_visible && !state.registered);
+        retry_at = gpu_now_ns();
+    }
 
     state.skylake.block_registration = true;
-    runtime.service_intel_gen95_display(now + delay + 2);
+    runtime.service_intel_gen95_display(retry_at + 2);
     assert(!state.registered && !state.skylake.displays && !runtime.live_paint_enabled);
     if (timeout == RegistrationTimeout::RestartDriver)
     {
-        runtime.service_intel_gen95_display(now + delay + 2 + G2D_DEVICE_TIMEOUT_NS);
+        runtime.service_intel_gen95_display(retry_at + 2 + G2D_DEVICE_TIMEOUT_NS);
         assert(state.gen95.stage == Stage::Inactive && state.renderer_stopped && !state.registered &&
                state.output == Output::FirmwareCpu && !g2d_driver_capabilities() &&
                device.memory.empty() && backend.firmware_output_restored());
@@ -689,20 +754,20 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     }
     state.skylake.block_registration = false;
     state.skylake.block_display = true;
-    runtime.service_intel_gen95_display(now + delay + 3);
+    runtime.service_intel_gen95_display(retry_at + 3);
     if (legacy)
     {
         assert(state.registered && state.gen95.stage == Stage::Registering && state.output == Output::FirmwareCpu &&
                state.skylake.registrations == 2 && state.skylake.displays == 1 && !runtime.live_paint_enabled);
         state.skylake.block_display = false;
-        runtime.service_intel_gen95_display(now + delay + 4);
+        runtime.service_intel_gen95_display(retry_at + 4);
     }
     assert(state.gen95.stage == Stage::Inactive && state.registered && state.output == Output::Accelerated &&
            state.skylake.registrations == 2 && state.skylake.displays == (legacy ? 2U : 0U) &&
            runtime.rebuild_requests == 1 && (g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS) &&
            runtime.restart_workers == 1 && runtime.live_paint_enabled && runtime.cursor_handoff.allowed() == !gop &&
            device.visible_scanout() == software);
-    assert(backend.firmware_device_copy() == gop && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
+    assert(backend.firmware_device_copy() == (gop && !external) && g2d_driver_capabilities() & G2D_CAP_COMPOSITE);
 
     const G2DRect area{0, 0, desc.width, desc.height}, tile{0, 0, 9, 5};
     const G2DSurfaceDesc tiles{tile.width, tile.height, uint64_t(tile.width) * 4, desc.format, G2D_ALPHA_STRAIGHT};
@@ -774,7 +839,10 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
     assert(state.output == Output::FirmwareCpu && !state.registered && device.memory.empty() &&
            device.table == device.original && backend.firmware_output_restored());
     std::printf("PASS Gen9.5 startup/restart mode=%s software_output_during_probe=1 fresh_cpu_frame=1 "
-                "worker_count=1 native_commands=3 downloads=0 pixel_mismatches=0\n", gop ? "gop-bcs" : "scanout");
+                "worker_count=1 native_commands=3 downloads=0 pixel_mismatches=0\n",
+                external ? "external-gop" : gop ? "gop-bcs" : "scanout");
+    if (change_binding)
+        std::puts("PASS Gen9.5 GOP PTE and BAR changes defer CPU copies and GPU readmission until full redraw");
 }
 #endif
 
@@ -807,6 +875,7 @@ int main()
     gen95_runtime_display(Gen95Output::Scanout);
     gen95_runtime_display(Gen95Output::Gop);
     gen95_runtime_display(Gen95Output::ScanoutMemoryPressure);
+    gen95_runtime_display(Gen95Output::ExternalGop);
     gen95_runtime_display(Gen95Output::Gop, RegistrationTimeout::None, true);
     gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::StartupDisplay);
     gen95_runtime_display(Gen95Output::Scanout, RegistrationTimeout::RestartDriver);

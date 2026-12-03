@@ -94,6 +94,7 @@ struct Device
         active              = this;
         pci[0]              = 0x19168086;
         pci[1]              = 0x00100002; // Capabilities + memory, bus mastering initially disabled.
+        pci[0x10 / 4]       = 0xe0000004; // BAR0 is the 64-bit register and GGTT BAR.
         pci[0x18 / 4]       = 0xd000000c; // BAR2 is the firmware's prefetchable 64-bit GGTT aperture.
         pci[0x34 / 4]       = 0xd0;
         pci[0xd0 / 4]       = 1;                     // PCI power management capability.
@@ -176,7 +177,10 @@ struct Device
         if (offset == kHead && device.complete_after_head_reads && device.registers[kHead] != device.registers[kTail] &&
             !--device.complete_after_head_reads)
             device.drain();
-        if (offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
+        // The aperture's tiling fences are uncore registers, outside the
+        // Gen9 GT forcewake ranges. A D0 device exposes them after queue stop.
+        const bool tiling_fence = offset >= 0x100000 && offset < 0x100100;
+        if (!tiling_fence && offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
             assert(device.registers[kAck] & 1);
         if (offset == 0x203c) assert(device.registers[kRenderAck] & 1);
         if ((offset >= 0x70000 && offset < 0x71000) || offset == 0x43208 || offset == 0x6f800 || offset == 0x6f840)

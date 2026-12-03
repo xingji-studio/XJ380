@@ -14,6 +14,11 @@ class SkylakeBackend {
     G2DStatus initialize(const GpuPciDevice &pci, const IntelRegisterIo *transport = nullptr, bool gen95 = false);
     G2DStatus install(bool include_display = false);
     G2DStatus configure_display(const G2DSurfaceDesc &desc, uint64_t aperture_physical);
+    void capture_firmware_binding(SkylakeFirmwareBinding &binding, const G2DSurfaceDesc &desc,
+                                  uint64_t aperture_physical, const IntelRegisterIo *transport) const
+    {
+        device_.capture_firmware_binding(binding, desc, aperture_physical, transport);
+    }
     G2DStatus install_display();
     // Gen9.5 can present a resident scene to the same boot-lived GOP buffer
     // used by legacy output, without programming the scanout plane.
